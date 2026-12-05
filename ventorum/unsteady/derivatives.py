@@ -29,9 +29,10 @@ are:
 * ``C_alpha(k) = Re H_theta(k)`` [1/rad].
 * ``C_q(k) = Im H_pureq(k) / k`` [-] from the pure pitch-rate motion (pitch
   ``theta`` combined with heave ``z = V_inf theta / (i omega)`` so that the
-  incidence stays zero; in loaded ground effect, evaluated directly at
-  constant height so the static height term ``C_h`` does not introduce a
-  ``1 / k^2`` singularity).
+  incidence stays zero; at every loaded mean state, in free air and in
+  ground effect, evaluated directly at constant height with a straight
+  wake, so the static height term ``C_h`` does not introduce a ``1 / k^2``
+  singularity; see the theory page for this model limit).
 * ``C_alpha_dot(k) = Im H_theta(k) / k - C_q(k)`` [-] per unit
   ``(dalpha/dt) c_ref / (2 V_inf)``.
 * ``C_h(k) = Re H_z(k)`` [-] per unit ``h / c_ref`` (zero in free air).
