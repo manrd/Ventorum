@@ -570,7 +570,9 @@ def wind_shear(
     ``height`` is ``ground.height(points)`` [m] in ground effect or, in
     free air, the coordinate along the mean-flight vertical
     ``e_z = lift_direction(alpha)`` from the geometry origin [m]
-    (``points[:, 2]`` at ``alpha = 0``).
+    (``points[:, 2]`` at ``alpha = 0``). In free air the bank angle ``phi``
+    does not tilt this axis, as it does not tilt the mean-flight frame of
+    the time march; in ground effect ``ground.height`` includes ``phi``.
 
     Parameters
     ----------
