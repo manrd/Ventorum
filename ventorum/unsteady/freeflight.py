@@ -85,6 +85,7 @@ from ventorum.unsteady.timedomain import (
     _sample_motion,
     _StepLoads,
     _TimeDomainStepper,
+    _validate_initial_wake_args,
 )
 
 # Gimbal-lock pitch limit [rad] for the 3-2-1 Euler sequence (89 deg, 1 deg below singularity).
@@ -297,6 +298,14 @@ class _FreeFlightResponse:
         Execution device: ``"cpu"`` or ``"gpu"``.
     precision : str
         Kernel arithmetic precision: ``"float64"`` or ``"float32"``.
+    initial_wake : str
+        Start type of the wake: ``"impulsive"`` or ``"steady"``.
+    n_initial_wake : int
+        Number of steady initial wake rows present at ``t = 0`` [-] (0 for
+        ``"impulsive"``).
+    initial_wake_length : float or None
+        Length ``L0`` [m] used to size the steady initial wake, or None for
+        ``"impulsive"``.
     """
 
     time: np.ndarray
@@ -371,6 +380,9 @@ class _FreeFlightResponse:
     steady_moment_imbalance_body: np.ndarray | None = None
     device: str = "cpu"
     precision: str = "float64"
+    initial_wake: str = "impulsive"
+    n_initial_wake: int = 0
+    initial_wake_length: float | None = None
 
 
 _FreeFlightResult = _FreeFlightResponse
@@ -680,6 +692,8 @@ def _solve_free_flight(
     max_subiterations: int = 20,
     aerodynamics_off: bool = False,
     steady_loads: Mapping[str, float] | Callable[..., Any] | None = None,
+    initial_wake: str = "impulsive",
+    initial_wake_length: float | None = None,
 ) -> _FreeFlightResponse:
     """Couple the time-domain vortex-ring solver to the six-DOF rigid-body equations of motion.
 
@@ -769,6 +783,14 @@ def _solve_free_flight(
         It may also be a callable ``steady_loads(controls0)`` of the control
         values at t = 0 [rad] that returns ``(mapping, note)``, where *note*
         is a string or None. Default None.
+    initial_wake : {'impulsive', 'steady'}, optional
+        Start type of the wake. ``"impulsive"`` (default) starts with zero
+        wake rows at ``t = 0``. ``"steady"`` populates ``N0 = ceil(L0 / dx_w)``
+        steady initial wake rows at the mean pose before step 1.
+    initial_wake_length : float or None, optional
+        Length ``L0`` [m] of the steady initial wake (finite and ``> 0``).
+        Allowed only with ``initial_wake="steady"``. None uses
+        ``max(20 * c_ref, 5 * b_ref)`` [m].
 
     Returns
     -------
@@ -784,6 +806,7 @@ def _solve_free_flight(
         ``|pitch|`` reaches the 3-2-1 gimbal-lock limit near 90 deg.
     """
     # 1. Validate rigid-body, DOF and coupling inputs.
+    _validate_initial_wake_args(initial_wake, initial_wake_length)
     dofs_tuple = _validate_dofs(dofs)
     dof_set = set(dofs_tuple)
     mass_val, gravity_val = _validate_mass_and_gravity(mass, gravity)
@@ -898,6 +921,8 @@ def _solve_free_flight(
             te_correction=te_correction,
             wake_alignment=wake_alignment,
             backend=backend,
+            initial_wake=initial_wake,
+            initial_wake_length=initial_wake_length,
         )
     else:
         ctrl_names_list = [] if controls is None else list(controls.keys())
@@ -921,6 +946,8 @@ def _solve_free_flight(
             gust=gust,
             is_stationary=False,
             build_Dynamic_controls=ctrl_names_list if ctrl_names_list else None,
+            initial_wake=initial_wake,
+            initial_wake_length=initial_wake_length,
         )
 
     try:
@@ -1760,4 +1787,7 @@ def _run_free_flight_march(
         steady_moment_imbalance_body=None if steady_imb is None else steady_imb[3],
         device=stepper.device,
         precision=stepper.precision,
+        initial_wake=stepper.initial_wake,
+        n_initial_wake=stepper.n_initial_wake,
+        initial_wake_length=stepper.initial_wake_length,
     )

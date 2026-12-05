@@ -38,13 +38,17 @@ Formulation
    ``dt = dx_TE / V_inf`` [s], where ``dx_TE`` [m] is the strip-width-weighted
    mean trailing-edge panel length (Katz and Plotkin 2001, chapter 13). A note
    is added when a user ``dt`` differs from ``dx_TE / V_inf`` by more than
-   25 %. Starting impulsively from rest of the wake (zero wake rows at
-   ``t = 0``; Katz and Plotkin 2001, section 13.11), each step ``n >= 1`` sheds
-   one wake row behind every strip using the trailing-edge closure
-   ``te_extension_fraction`` and junction topology of
-   :mod:`ventorum.unsteady.harmonic`. Its strength equals the trailing-edge
-   bound ring strength of step ``n - 1`` (unsteady Kutta condition; Katz and
-   Plotkin 2001, section 13.8).
+   25 %. By default (``initial_wake="impulsive"``), the march starts
+   impulsively from rest of the wake (zero wake rows at ``t = 0``; Katz and
+   Plotkin 2001, section 13.11). With ``initial_wake="steady"``, ``N0 =
+   ceil(L0 / dx_w)`` steady initial rows (default ``L0 = max(20 c_ref,
+   5 b_ref)`` [m]) sit behind the mean pose (with the ``t = 0`` control
+   deflections) at ``t = 0`` with the steady trailing-edge strengths of the
+   combined bound-and-wake system. Each step ``n >= 1`` sheds one wake row
+   behind every strip using the trailing-edge closure ``te_extension_fraction``
+   and junction topology of :mod:`ventorum.unsteady.harmonic`. Its strength
+   equals the trailing-edge bound ring strength of step ``n - 1`` (unsteady
+   Kutta condition; Katz and Plotkin 2001, section 13.8).
 4. **Linear system, moving controls and ground effect.** At each step, the
    impermeability condition at the moved collocation points determines the
    bound vortex-ring circulations.
@@ -140,6 +144,56 @@ _LOAD_POINT_CHUNK = 256
 _MAX_CACHE_BYTES = 64 * 1024 * 1024
 # Allowed rigid-body motion axes in the ``motion`` mapping.
 _MOTION_AXES = ("x", "y", "z", "roll", "pitch", "yaw")
+# Allowed start modes of the initial wake.
+_INITIAL_WAKE_OPTIONS = ("impulsive", "steady")
+
+
+def _validate_initial_wake_args(
+    initial_wake: Any,
+    initial_wake_length: Any,
+) -> tuple[str, float | None]:
+    """Validate *initial_wake* and *initial_wake_length* [m] without requiring mesh lengths."""
+    if not isinstance(initial_wake, str) or initial_wake not in _INITIAL_WAKE_OPTIONS:
+        raise InputError(
+            f"initial_wake must be one of {_INITIAL_WAKE_OPTIONS}, got {initial_wake!r}."
+        )
+    if initial_wake == "impulsive":
+        if initial_wake_length is not None:
+            raise InputError(
+                "initial_wake_length is allowed only with initial_wake='steady'."
+            )
+        return "impulsive", None
+    if initial_wake_length is None:
+        return "steady", None
+    if isinstance(initial_wake_length, (bool, str, bytes)) or not isinstance(
+        initial_wake_length, (int, float, np.integer, np.floating)
+    ):
+        raise InputError(
+            f"initial_wake_length must be a positive finite number [m], got {initial_wake_length!r}."
+        )
+    length_val = float(initial_wake_length)
+    if not math.isfinite(length_val) or length_val <= 0.0:
+        raise InputError(
+            f"initial_wake_length must be finite and > 0 [m], got {initial_wake_length!r}."
+        )
+    return "steady", length_val
+
+
+def _resolve_initial_wake(
+    initial_wake: Any,
+    initial_wake_length: Any,
+    *,
+    c_ref: float,
+    b_ref: float,
+    dx_w: float,
+) -> tuple[str, int, float | None]:
+    """Return ``(mode, n_initial_wake, L0)`` for *initial_wake* and *initial_wake_length* [m]."""
+    mode, length_val = _validate_initial_wake_args(initial_wake, initial_wake_length)
+    if mode == "impulsive":
+        return "impulsive", 0, None
+    L0 = max(20.0 * float(c_ref), 5.0 * float(b_ref)) if length_val is None else length_val
+    n0 = max(1, int(math.ceil(L0 / float(dx_w))))
+    return "steady", n0, L0
 
 
 #: Smallest bound ring count for which the automatic device runs a time march
@@ -730,6 +784,14 @@ class _TimeDomainResponse:
         Execution device: ``"cpu"`` or ``"gpu"``.
     precision : str
         Kernel arithmetic precision: ``"float64"`` or ``"float32"``.
+    initial_wake : str
+        Start type of the wake: ``"impulsive"`` or ``"steady"``.
+    n_initial_wake : int
+        Number of steady initial wake rows present at ``t = 0`` [-] (0 for
+        ``"impulsive"``).
+    initial_wake_length : float or None
+        Length ``L0`` [m] used to size the steady initial wake, or None for
+        ``"impulsive"``.
     """
 
     time: np.ndarray
@@ -775,6 +837,9 @@ class _TimeDomainResponse:
     notes: list[str] = field(default_factory=list)
     device: str = "cpu"
     precision: str = "float64"
+    initial_wake: str = "impulsive"
+    n_initial_wake: int = 0
+    initial_wake_length: float | None = None
 
 
 def _eval_gust(
@@ -2250,10 +2315,13 @@ class _TimeDomainStepper:
         gust: Callable[[np.ndarray, float], np.ndarray] | None = None,
         ctrl_rig: _ControlRig | None = None,
         is_stationary: bool = False,
+        at_mean_pose: bool = True,
         m_axes: dict[str, tuple[np.ndarray, np.ndarray]] | None = None,
         ctrl_arrs: dict[str, np.ndarray] | None = None,
         ctrl_dots: dict[str, np.ndarray] | None = None,
         build_Dynamic_controls: Sequence[str] | None = None,
+        initial_wake: str = "impulsive",
+        initial_wake_length: float | None = None,
     ) -> None:
         if isinstance(n_steps, bool) or not isinstance(n_steps, (int, np.integer)):
             raise InputError(f"n_steps must be an integer >= 1, got {n_steps!r}.")
@@ -2338,6 +2406,13 @@ class _TimeDomainStepper:
         dx_w = V_inf * dt_val
         f_te = dx_te / (2.0 * (dx_te + dx_w))
         wake_conv = dx_w * rings.wake_dir
+        initial_wake_mode, n_initial_wake, initial_wake_len = _resolve_initial_wake(
+            initial_wake,
+            initial_wake_length,
+            c_ref=c_ref_f,
+            b_ref=b_ref_f,
+            dx_w=dx_w,
+        )
 
         if gust is not None and not callable(gust):
             raise InputError(f"gust must be a callable gust(points, t) -> velocities or None, got {type(gust).__name__}.")
@@ -2468,7 +2543,7 @@ class _TimeDomainStepper:
         n_eval_u = P_load_u_b.shape[0]
         cache_bound_load = (not controls_vary) and ((n_eval_u * n_p * 24) <= _MAX_CACHE_BYTES)
         is_stationary_eff = bool(is_stationary and (not controls_vary))
-        is_stationary_wake = is_stationary_eff and (gust_fn is None)
+        is_stationary_wake = is_stationary_eff and (gust_fn is None) and (n_initial_wake == 0 or bool(at_mean_pose))
 
         if backend in ("numpy", "numba"):
             device, precision, dev_notes = "cpu", "float64", []
@@ -2510,6 +2585,10 @@ class _TimeDomainStepper:
         self.dx_w = dx_w
         self.f_te = f_te
         self.wake_conv = wake_conv
+        self.initial_wake = initial_wake_mode
+        self.n_initial_wake = n_initial_wake
+        self.initial_wake_length = initial_wake_len
+        self._steady_wake_ready = False
         self.time = time
         self.notes = notes
         self.device = device
@@ -2669,32 +2748,33 @@ class _TimeDomainStepper:
             else None
         )
         is_sw = self._is_stationary_wake
+        n_cap = self.n_initial_wake + n_steps_int
         self.A_wake_stat = (
-            np.empty((n_steps_int, n_p, n_s), dtype=np.float64)
-            if is_sw and (n_steps_int * n_p * n_s * 8) <= _MAX_CACHE_BYTES
+            np.empty((n_cap, n_p, n_s), dtype=np.float64)
+            if is_sw and (n_cap * n_p * n_s * 8) <= _MAX_CACHE_BYTES
             else None
         )
         self.V_wake_load_stat = (
-            np.empty((n_steps_int, n_eval_u, n_s, 3), dtype=np.float64)
-            if is_sw and (n_steps_int * n_eval_u * n_s * 24) <= _MAX_CACHE_BYTES
+            np.empty((n_cap, n_eval_u, n_s, 3), dtype=np.float64)
+            if is_sw and (n_cap * n_eval_u * n_s * 24) <= _MAX_CACHE_BYTES
             else None
         )
         self.V_wake_te_stat = (
-            np.empty((n_steps_int, n_s, n_s, 3), dtype=np.float64)
-            if is_sw and self.te_correction and (n_steps_int * n_s * n_s * 24) <= _MAX_CACHE_BYTES
+            np.empty((n_cap, n_s, n_s, 3), dtype=np.float64)
+            if is_sw and self.te_correction and (n_cap * n_s * n_s * 24) <= _MAX_CACHE_BYTES
             else None
         )
         self.V_bound_img_load_stat = None
         self.V_bound_img_te_stat = None
 
-        self.wake_corners_earth = np.empty((n_steps_int, n_s, 4, 3), dtype=np.float64)
-        self.wake_corners_cur = np.empty((n_steps_int, n_s, 4, 3), dtype=np.float64)
-        self.wake_gamma_buf = np.empty((n_steps_int, n_s), dtype=np.float64)
+        self.wake_corners_earth = np.empty((n_cap, n_s, 4, 3), dtype=np.float64)
+        self.wake_corners_cur = np.empty((n_cap, n_s, 4, 3), dtype=np.float64)
+        self.wake_gamma_buf = np.empty((n_cap, n_s), dtype=np.float64)
         self.wake_l_nodes = (
-            np.empty((n_steps_int + 1, n_s, 3), dtype=np.float64) if self.gust_fn is not None else None
+            np.empty((n_cap + 1, n_s, 3), dtype=np.float64) if self.gust_fn is not None else None
         )
         self.wake_r_nodes = (
-            np.empty((n_steps_int + 1, n_s, 3), dtype=np.float64) if self.gust_fn is not None else None
+            np.empty((n_cap + 1, n_s, 3), dtype=np.float64) if self.gust_fn is not None else None
         )
 
     def _init_with_gpu_fallback(self) -> None:
@@ -2868,38 +2948,39 @@ class _TimeDomainStepper:
             st["V_bound_te_b"] = None
 
         is_sw = self._is_stationary_wake
+        n_cap = self.n_initial_wake + n_steps_int
         st["A_wake_stat"] = (
-            torch.empty((n_steps_int, n_p, n_s), dtype=t_dtype, device=dev)
-            if is_sw and (n_steps_int * n_p * n_s * 8) <= _MAX_CACHE_BYTES
+            torch.empty((n_cap, n_p, n_s), dtype=t_dtype, device=dev)
+            if is_sw and (n_cap * n_p * n_s * 8) <= _MAX_CACHE_BYTES
             else None
         )
         st["V_wake_load_stat"] = (
-            torch.empty((n_steps_int, n_eval_u, n_s, 3), dtype=t_dtype, device=dev)
-            if is_sw and (n_steps_int * n_eval_u * n_s * 24) <= _MAX_CACHE_BYTES
+            torch.empty((n_cap, n_eval_u, n_s, 3), dtype=t_dtype, device=dev)
+            if is_sw and (n_cap * n_eval_u * n_s * 24) <= _MAX_CACHE_BYTES
             else None
         )
         st["V_wake_te_stat"] = (
-            torch.empty((n_steps_int, n_s, n_s, 3), dtype=t_dtype, device=dev)
-            if is_sw and self.te_correction and (n_steps_int * n_s * n_s * 24) <= _MAX_CACHE_BYTES
+            torch.empty((n_cap, n_s, n_s, 3), dtype=t_dtype, device=dev)
+            if is_sw and self.te_correction and (n_cap * n_s * n_s * 24) <= _MAX_CACHE_BYTES
             else None
         )
         st["V_bound_img_load_stat"] = None
         st["V_bound_img_te_stat"] = None
 
         st["wake_corners_earth"] = (
-            torch.empty((n_steps_int, n_s, 4, 3), dtype=torch.float64, device=dev)
+            torch.empty((n_cap, n_s, 4, 3), dtype=torch.float64, device=dev)
             if self.gust_fn is None
             else None
         )
-        st["wake_corners_cur"] = torch.empty((n_steps_int, n_s, 4, 3), dtype=torch.float64, device=dev)
-        st["wake_gamma_buf"] = torch.empty((n_steps_int, n_s), dtype=torch.float64, device=dev)
+        st["wake_corners_cur"] = torch.empty((n_cap, n_s, 4, 3), dtype=torch.float64, device=dev)
+        st["wake_gamma_buf"] = torch.empty((n_cap, n_s), dtype=torch.float64, device=dev)
         st["wake_l_nodes"] = (
-            torch.empty((n_steps_int + 1, n_s, 3), dtype=torch.float64, device=dev)
+            torch.empty((n_cap + 1, n_s, 3), dtype=torch.float64, device=dev)
             if self.gust_fn is not None
             else None
         )
         st["wake_r_nodes"] = (
-            torch.empty((n_steps_int + 1, n_s, 3), dtype=torch.float64, device=dev)
+            torch.empty((n_cap + 1, n_s, 3), dtype=torch.float64, device=dev)
             if self.gust_fn is not None
             else None
         )
@@ -2945,12 +3026,15 @@ class _TimeDomainStepper:
         wake_alignment: str = "freestream",
         backend: str | None = None,
         control_increments: bool = False,
+        initial_wake: str = "impulsive",
+        initial_wake_length: float | None = None,
     ) -> _TimeDomainStepper:
         """Build a :class:`_TimeDomainStepper` with pre-sampled prescribed motion and controls.
 
         With *control_increments* the values of *controls* are increments over
         the built deflection of each surface instead of absolute deflections.
         """
+        _validate_initial_wake_args(initial_wake, initial_wake_length)
         if isinstance(n_steps, bool) or not isinstance(n_steps, (int, np.integer)):
             raise InputError(f"n_steps must be an integer >= 1, got {n_steps!r}.")
         n_steps_int = int(n_steps)
@@ -3075,6 +3159,7 @@ class _TimeDomainStepper:
             (not controls_vary)
             and all(np.all(m_axes[axis][0] == m_axes[axis][0][0]) for axis in _MOTION_AXES)
         )
+        at_mean_pose = bool(all(np.all(m_axes[axis][0] == 0.0) for axis in _MOTION_AXES))
 
         stepper = cls(
             lattice,
@@ -3096,9 +3181,12 @@ class _TimeDomainStepper:
             gust=gust,
             ctrl_rig=ctrl_rig,
             is_stationary=is_stationary,
+            at_mean_pose=at_mean_pose,
             m_axes=m_axes,
             ctrl_arrs=ctrl_arrs,
             ctrl_dots=ctrl_dots,
+            initial_wake=initial_wake,
+            initial_wake_length=initial_wake_length,
         )
         stepper.notes.extend(input_notes)
         return stepper
@@ -3151,6 +3239,7 @@ class _TimeDomainStepper:
     def save_state(self) -> _StepperState:
         """Return a snapshot of the mutable time-marching state before the current step."""
         s = self.step
+        n_lines = self.n_initial_wake + s
         if self._gpu_state is not None:
             st = self._gpu_state.tensors
             wl = st.get("wake_l_nodes")
@@ -3165,8 +3254,8 @@ class _TimeDomainStepper:
                 prev_base_r=None if pbr is None else pbr.clone(),
                 prev_gamma=None if pg is None else pg.clone(),
                 prev2_gamma=None if p2g is None else p2g.clone(),
-                wake_l_nodes=None if (wl is None or s == 0) else wl[:s].clone(),
-                wake_r_nodes=None if (wr is None or s == 0) else wr[:s].clone(),
+                wake_l_nodes=None if (wl is None or n_lines == 0) else wl[:n_lines].clone(),
+                wake_r_nodes=None if (wr is None or n_lines == 0) else wr[:n_lines].clone(),
             )
         return _StepperState(
             step=s,
@@ -3175,10 +3264,10 @@ class _TimeDomainStepper:
             prev_gamma=None if self.prev_gamma is None else self.prev_gamma.copy(),
             prev2_gamma=None if self.prev2_gamma is None else self.prev2_gamma.copy(),
             wake_l_nodes=(
-                None if (self.wake_l_nodes is None or s == 0) else self.wake_l_nodes[:s].copy()
+                None if (self.wake_l_nodes is None or n_lines == 0) else self.wake_l_nodes[:n_lines].copy()
             ),
             wake_r_nodes=(
-                None if (self.wake_r_nodes is None or s == 0) else self.wake_r_nodes[:s].copy()
+                None if (self.wake_r_nodes is None or n_lines == 0) else self.wake_r_nodes[:n_lines].copy()
             ),
         )
 
@@ -3186,6 +3275,9 @@ class _TimeDomainStepper:
         """Restore the time-marching state to *saved* so step ``saved.step`` can be repeated."""
         s = int(saved.step)
         self.step = s
+        n0 = self.n_initial_wake
+        n_lines = n0 + s
+        n_w = n0 + s - 1
         if self._gpu_state is not None:
             st = self._gpu_state.tensors
             st["prev_base_l"] = None if saved.prev_base_l is None else saved.prev_base_l.clone()
@@ -3197,17 +3289,15 @@ class _TimeDomainStepper:
             wcc = st["wake_corners_cur"]
             if wl is not None and saved.wake_l_nodes is not None:
                 assert wr is not None and saved.wake_r_nodes is not None
-                wl[:s] = saved.wake_l_nodes
-                wr[:s] = saved.wake_r_nodes
-                if s >= 2:
-                    n_w = s - 1
+                wl[:n_lines] = saved.wake_l_nodes
+                wr[:n_lines] = saved.wake_r_nodes
+                if s >= 1 and n_w >= 1:
                     wcc[:n_w, :, 0, :] = wl[1 : n_w + 1]
                     wcc[:n_w, :, 1, :] = wr[1 : n_w + 1]
                     wcc[:n_w, :, 2, :] = wr[:n_w]
                     wcc[:n_w, :, 3, :] = wl[:n_w]
-            elif self.gust_fn is None and s >= 2:
-                n_w = s - 1
-                shift_prev_g = float(n_w) * st["wake_conv"]
+            elif self.gust_fn is None and s >= 1 and n_w >= 1:
+                shift_prev_g = float(s - 1) * st["wake_conv"]
                 wcc[:n_w] = st["wake_corners_earth"][:n_w] + shift_prev_g[None, :, None, :]
             return
         self.prev_base_l = None if saved.prev_base_l is None else saved.prev_base_l.copy()
@@ -3215,21 +3305,242 @@ class _TimeDomainStepper:
         self.prev_gamma = None if saved.prev_gamma is None else saved.prev_gamma.copy()
         self.prev2_gamma = None if saved.prev2_gamma is None else saved.prev2_gamma.copy()
         if self.wake_l_nodes is not None and saved.wake_l_nodes is not None:
-            self.wake_l_nodes[:s] = saved.wake_l_nodes
+            self.wake_l_nodes[:n_lines] = saved.wake_l_nodes
             assert self.wake_r_nodes is not None and saved.wake_r_nodes is not None
-            self.wake_r_nodes[:s] = saved.wake_r_nodes
-            if s >= 2:
-                n_w = s - 1
+            self.wake_r_nodes[:n_lines] = saved.wake_r_nodes
+            if s >= 1 and n_w >= 1:
                 assert self.wake_corners_cur is not None
                 self.wake_corners_cur[:n_w, :, 0, :] = self.wake_l_nodes[1 : n_w + 1]
                 self.wake_corners_cur[:n_w, :, 1, :] = self.wake_r_nodes[1 : n_w + 1]
                 self.wake_corners_cur[:n_w, :, 2, :] = self.wake_r_nodes[:n_w]
                 self.wake_corners_cur[:n_w, :, 3, :] = self.wake_l_nodes[:n_w]
-        elif self.gust_fn is None and s >= 2:
-            n_w = s - 1
-            shift_prev = float(n_w) * self.wake_conv
+        elif self.gust_fn is None and s >= 1 and n_w >= 1:
+            shift_prev = float(s - 1) * self.wake_conv
             assert self.wake_corners_cur is not None and self.wake_corners_earth is not None
             self.wake_corners_cur[:n_w] = self.wake_corners_earth[:n_w] + shift_prev[None, :, None, :]
+
+    def _init_steady_wake_cpu(self) -> None:
+        """Populate the ``n_initial_wake`` steady wake rows and steady circulations on the CPU."""
+        n0 = self.n_initial_wake
+        n_s = self.n_strips
+        n_p = self.n_panels
+        backend = self.backend
+        ground = self.ground
+        assert self.wake_corners_cur is not None
+        assert self.wake_corners_earth is not None
+        assert self.wake_gamma_buf is not None
+        assert self.A_bb_real is not None
+
+        ages = np.arange(n0 - 1, -1, -1, dtype=np.float64)[:, None, None]
+        conv = self.wake_conv[None, :, :]
+        lead_l = self.te_left_b[None, :, :] + ages * conv
+        lead_r = self.te_right_b[None, :, :] + ages * conv
+        trail_l = lead_l + conv
+        trail_r = lead_r + conv
+
+        self.wake_corners_cur[:n0, :, 0, :] = lead_l
+        self.wake_corners_cur[:n0, :, 1, :] = lead_r
+        self.wake_corners_cur[:n0, :, 2, :] = trail_r
+        self.wake_corners_cur[:n0, :, 3, :] = trail_l
+        if self.gust_fn is None:
+            self.wake_corners_earth[:n0] = self.wake_corners_cur[:n0]
+        else:
+            assert self.wake_l_nodes is not None and self.wake_r_nodes is not None
+            node_ages = np.arange(n0, -1, -1, dtype=np.float64)[:, None, None]
+            self.wake_l_nodes[: n0 + 1] = self.te_left_b[None, :, :] + node_ages * conv
+            self.wake_r_nodes[: n0 + 1] = self.te_right_b[None, :, :] + node_ages * conv
+
+        A_w_sum = np.zeros((n_p, n_s), dtype=np.float64)
+        for r0 in range(0, n0, _WAKE_ROW_CHUNK):
+            r1 = min(n0, r0 + _WAKE_ROW_CHUNK)
+            n_chunk = r1 - r0
+            wc = self.wake_corners_cur[r0:r1].reshape(-1, 4, 3)
+            rc_c = _tile_wake_rc(self.rc_wake, n_chunk)
+            blk = ring_normal_influence(self.cp_b, self.normal_bc_b, wc, rc_c, backend=backend)
+            if ground is not None:
+                wc_img = ground.reflect_points(wc)
+                blk = blk - ring_normal_influence(self.cp_b, self.normal_bc_b, wc_img, rc_c, backend=backend)
+            blk_3d = blk.reshape(n_p, n_chunk, n_s)
+            if self.A_wake_stat is not None:
+                for k_off in range(n_chunk):
+                    age_k = n0 - 1 - (r0 + k_off)
+                    self.A_wake_stat[age_k] = blk_3d[:, k_off, :]
+            A_w_sum += np.sum(blk_3d, axis=1)
+
+        if ground is None:
+            A_steady = self.A_bb_real.copy()
+        else:
+            img_c0 = ground.reflect_points(self.corners_b)
+            img_sn0 = None if self.side_nodes_b is None else ground.reflect_points(self.side_nodes_b)
+            A_img0 = ring_normal_influence(
+                self.cp_b,
+                self.normal_bc_b,
+                img_c0,
+                self.rc_ring,
+                side_nodes=img_sn0,
+                side_counts=self.rings.side_counts,
+                backend=backend,
+            )
+            A_bb_mean = self.A_bb_real - A_img0
+            self.lu_Abb = sl.lu_factor(A_bb_mean)
+            self.prev_pose_ge = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            A_steady = A_bb_mean.copy()
+
+        A_steady[:, self.te_idx] += A_w_sum
+        rhs_steady = np.sum((-self.V_0[None, :]) * self.normal_bc_b, axis=1)
+        gamma_steady = sl.solve(A_steady, rhs_steady)
+        self.wake_gamma_buf[:n0] = gamma_steady[self.te_idx][None, :]
+        self._steady_wake_ready = True
+
+    def _fill_steady_wake_vel_cache_cpu(
+        self,
+        cache: np.ndarray,
+        P: np.ndarray,
+        rc_wake: np.ndarray | float,
+    ) -> None:
+        """Populate ages ``0 .. n_initial_wake - 1`` of a stationary CPU wake velocity cache."""
+        n0 = self.n_initial_wake
+        n_s = self.n_strips
+        m = P.shape[0]
+        assert self.wake_corners_cur is not None
+        for r0 in range(0, n0, _WAKE_ROW_CHUNK):
+            r1 = min(n0, r0 + _WAKE_ROW_CHUNK)
+            n_chunk = r1 - r0
+            wc = self.wake_corners_cur[r0:r1].reshape(-1, 4, 3)
+            wc_img = None if self.ground is None else self.ground.reflect_points(wc)
+            for i0 in range(0, m, _LOAD_POINT_CHUNK):
+                i1 = min(m, i0 + _LOAD_POINT_CHUNK)
+                Pc = P[i0:i1]
+                rc_c = _tile_wake_rc(_slice_rc_rows(rc_wake, i0, i1), n_chunk)
+                vw = ring_velocity(Pc, wc, rc_c, backend=self.backend)
+                if wc_img is not None:
+                    vw = vw - ring_velocity(Pc, wc_img, rc_c, backend=self.backend)
+                vw_4d = vw.reshape(i1 - i0, n_chunk, n_s, 3)
+                for k_off in range(n_chunk):
+                    age_k = n0 - 1 - (r0 + k_off)
+                    cache[age_k, i0:i1] = vw_4d[:, k_off, :, :]
+
+    def _init_steady_wake_gpu(self) -> None:
+        """Populate the ``n_initial_wake`` steady wake rows and steady circulations on the GPU."""
+        import torch
+
+        from ventorum.gpu import engine
+        from ventorum.gpu import ring_kernels as RK
+
+        assert self._gpu_state is not None
+        st = self._gpu_state.tensors
+        dev = engine._dev()
+        prec = self.precision
+        n0 = self.n_initial_wake
+        n_s = self.n_strips
+        n_p = self.n_panels
+        ground = self.ground
+
+        ages_g = torch.arange(n0 - 1, -1, -1, dtype=torch.float64, device=dev)[:, None, None]
+        conv_g = st["wake_conv"][None, :, :]
+        lead_l_g = st["te_left_b"][None, :, :] + ages_g * conv_g
+        lead_r_g = st["te_right_b"][None, :, :] + ages_g * conv_g
+        trail_l_g = lead_l_g + conv_g
+        trail_r_g = lead_r_g + conv_g
+
+        wcc = st["wake_corners_cur"]
+        wcc[:n0, :, 0, :] = lead_l_g
+        wcc[:n0, :, 1, :] = lead_r_g
+        wcc[:n0, :, 2, :] = trail_r_g
+        wcc[:n0, :, 3, :] = trail_l_g
+        if self.gust_fn is None:
+            st["wake_corners_earth"][:n0] = wcc[:n0]
+        else:
+            node_ages_g = torch.arange(n0, -1, -1, dtype=torch.float64, device=dev)[:, None, None]
+            st["wake_l_nodes"][: n0 + 1] = st["te_left_b"][None, :, :] + node_ages_g * conv_g
+            st["wake_r_nodes"][: n0 + 1] = st["te_right_b"][None, :, :] + node_ages_g * conv_g
+
+        A_w_sum_g = torch.zeros((n_p, n_s), dtype=torch.float64, device=dev)
+        A_wake_stat_g = st["A_wake_stat"]
+        for r0 in range(0, n0, _WAKE_ROW_CHUNK):
+            r1 = min(n0, r0 + _WAKE_ROW_CHUNK)
+            n_chunk = r1 - r0
+            wc_g = wcc[r0:r1].reshape(-1, 4, 3).contiguous()
+            rc_c = _tile_wake_rc_gpu(st["rc_wake"], n_chunk)
+            blk_raw = RK.ring_normal_influence_gpu(
+                st["cp_b"],
+                st["normal_bc_b"],
+                wc_g,
+                rc_c,
+                ground=ground,
+                precision=prec,
+                out_tensor=True,
+            )
+            if A_wake_stat_g is not None:
+                blk_raw_3d = blk_raw.reshape(n_p, n_chunk, n_s)
+                for k_off in range(n_chunk):
+                    age_k = n0 - 1 - (r0 + k_off)
+                    A_wake_stat_g[age_k] = blk_raw_3d[:, k_off, :]
+            blk_f64 = blk_raw.to(torch.float64).reshape(n_p, n_chunk, n_s)
+            A_w_sum_g = A_w_sum_g + torch.sum(blk_f64, dim=1)
+
+        if ground is None:
+            A_bb_mean_g = st["A_bb_real"]
+        else:
+            A_img0_signed = RK.ring_normal_influence_gpu(
+                st["cp_b"],
+                st["normal_bc_b"],
+                st["corners_b"],
+                st["rc_ring"],
+                side_nodes=st["side_nodes_b"],
+                side_counts=st["side_counts"],
+                ground=ground,
+                img_mode=2,
+                precision=prec,
+                out_tensor=True,
+            ).to(torch.float64)
+            A_bb_mean_g = st["A_bb_real"] + A_img0_signed
+            st["lu_Abb"], st["piv_Abb"] = torch.linalg.lu_factor(A_bb_mean_g)
+            self.prev_pose_ge = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+        A_steady_g = A_bb_mean_g.clone()
+        te_idx_g = st["te_idx"]
+        A_steady_g[:, te_idx_g] = A_steady_g[:, te_idx_g] + A_w_sum_g
+        rhs_steady_g = torch.sum((-st["V_0"][None, :]) * st["normal_bc_b"], dim=1)
+        gamma_steady_g = torch.linalg.solve(A_steady_g, rhs_steady_g)
+        st["wake_gamma_buf"][:n0] = gamma_steady_g[te_idx_g].unsqueeze(0).expand(n0, -1)
+        self._steady_wake_ready = True
+
+    def _fill_steady_wake_vel_cache_gpu(
+        self,
+        cache_g: Any,
+        P_g: Any,
+        rc_wake_g: Any,
+    ) -> None:
+        """Populate ages ``0 .. n_initial_wake - 1`` of a stationary GPU wake velocity cache."""
+        from ventorum.gpu import ring_kernels as RK
+
+        assert self._gpu_state is not None
+        st = self._gpu_state.tensors
+        n0 = self.n_initial_wake
+        n_s = self.n_strips
+        m = int(P_g.shape[0])
+        wcc = st["wake_corners_cur"]
+        for r0 in range(0, n0, _WAKE_ROW_CHUNK):
+            r1 = min(n0, r0 + _WAKE_ROW_CHUNK)
+            n_chunk = r1 - r0
+            wc_g = wcc[r0:r1].reshape(-1, 4, 3).contiguous()
+            for i0 in range(0, m, _LOAD_POINT_CHUNK):
+                i1 = min(m, i0 + _LOAD_POINT_CHUNK)
+                Pc_g = P_g[i0:i1].contiguous()
+                rc_c = _tile_wake_rc_gpu(_slice_rc_rows_gpu(rc_wake_g, i0, i1), n_chunk)
+                vw = RK.ring_velocity_gpu(
+                    Pc_g,
+                    wc_g,
+                    rc_c,
+                    ground=self.ground,
+                    precision=self.precision,
+                    out_tensor=True,
+                )
+                vw_4d = vw.reshape(i1 - i0, n_chunk, n_s, 3)
+                for k_off in range(n_chunk):
+                    age_k = n0 - 1 - (r0 + k_off)
+                    cache_g[age_k, i0:i1] = vw_4d[:, k_off, :, :]
 
     def advance_prescribed(self, step: int | None = None) -> _StepLoads:
         """Advance one step using the pre-sampled prescribed motion and control histories."""
@@ -3387,6 +3698,11 @@ class _TimeDomainStepper:
                 self.prev_pose_ge = None
                 ctrl_changed = True
 
+        n0 = self.n_initial_wake
+        n_active = n0 + step
+        if step == 0 and n0 > 0:
+            self._init_steady_wake_cpu()
+
         cp, normal_bc, corners, te_left, te_right, side_nodes = _move_wing_geometry(
             self.cp_b,
             self.normal_bc_b,
@@ -3432,37 +3748,38 @@ class _TimeDomainStepper:
             base_r = te_right - shift_conv
 
             if step > 0:
-                row_idx = step - 1
+                row_idx = n0 + step - 1
                 self.wake_corners_earth[row_idx, :, 0, :] = base_l
                 self.wake_corners_earth[row_idx, :, 1, :] = base_r
                 self.wake_corners_earth[row_idx, :, 2, :] = self.prev_base_r
                 self.wake_corners_earth[row_idx, :, 3, :] = self.prev_base_l
                 self.wake_gamma_buf[row_idx] = self.prev_gamma[self.te_idx]
-                self.wake_corners_cur[:step] = self.wake_corners_earth[:step] + shift_conv[None, :, None, :]
+                self.wake_corners_cur[:n_active] = self.wake_corners_earth[:n_active] + shift_conv[None, :, None, :]
         else:
             assert self.wake_l_nodes is not None and self.wake_r_nodes is not None
             gust_ref_step = _eval_gust(gust_fn, x_ref[None, :], t_now)[0]
             if step == 0:
-                self.wake_l_nodes[0] = te_left
-                self.wake_r_nodes[0] = te_right
+                if n0 == 0:
+                    self.wake_l_nodes[0] = te_left
+                    self.wake_r_nodes[0] = te_right
             else:
                 _advect_wake_nodes_rk4(
                     self.wake_l_nodes,
                     self.wake_r_nodes,
-                    step,
+                    n_active,
                     self.v_base_wake,
                     gust_fn,
                     float(self.time[step - 1]),
                     self.dt,
                     ground,
                 )
-                self.wake_l_nodes[step] = te_left
-                self.wake_r_nodes[step] = te_right
-                self.wake_corners_cur[:step, :, 0, :] = self.wake_l_nodes[1 : step + 1]
-                self.wake_corners_cur[:step, :, 1, :] = self.wake_r_nodes[1 : step + 1]
-                self.wake_corners_cur[:step, :, 2, :] = self.wake_r_nodes[:step]
-                self.wake_corners_cur[:step, :, 3, :] = self.wake_l_nodes[:step]
-                self.wake_gamma_buf[step - 1] = self.prev_gamma[self.te_idx]
+                self.wake_l_nodes[n_active] = te_left
+                self.wake_r_nodes[n_active] = te_right
+                self.wake_corners_cur[:n_active, :, 0, :] = self.wake_l_nodes[1 : n_active + 1]
+                self.wake_corners_cur[:n_active, :, 1, :] = self.wake_r_nodes[1 : n_active + 1]
+                self.wake_corners_cur[:n_active, :, 2, :] = self.wake_r_nodes[:n_active]
+                self.wake_corners_cur[:n_active, :, 3, :] = self.wake_l_nodes[:n_active]
+                self.wake_gamma_buf[n_active - 1] = self.prev_gamma[self.te_idx]
             base_l = None
             base_r = None
 
@@ -3490,25 +3807,26 @@ class _TimeDomainStepper:
         v_onset_cp = self.V_0[None, :] if gust_fn is None else self.V_0[None, :] + _eval_gust(gust_fn, cp, t_now)
         rhs = np.sum((v_surf_cp - v_onset_cp) * normal_bc, axis=1)
 
-        if step > 0:
+        if n_active > 0:
             if self.A_wake_stat is not None:
-                age = step - 1
-                wc_age = self.wake_corners_cur[0]
-                blk = ring_normal_influence(cp, normal_bc, wc_age, self.rc_wake, backend=backend)
-                if ground is not None:
-                    blk -= ring_normal_influence(
-                        cp, normal_bc, ground.reflect_points(wc_age), self.rc_wake, backend=backend,
-                    )
-                self.A_wake_stat[age] = blk
-                gamma_by_age = self.wake_gamma_buf[:step][::-1]
-                rhs -= np.einsum("rms,rs->m", self.A_wake_stat[:step], gamma_by_age)
+                if step > 0:
+                    age = n_active - 1
+                    wc_age = self.wake_corners_cur[0]
+                    blk = ring_normal_influence(cp, normal_bc, wc_age, self.rc_wake, backend=backend)
+                    if ground is not None:
+                        blk -= ring_normal_influence(
+                            cp, normal_bc, ground.reflect_points(wc_age), self.rc_wake, backend=backend,
+                        )
+                    self.A_wake_stat[age] = blk
+                gamma_by_age = self.wake_gamma_buf[:n_active][::-1]
+                rhs -= np.einsum("rms,rs->m", self.A_wake_stat[:n_active], gamma_by_age)
             else:
                 rhs -= _wake_normal_rhs(
                     cp,
                     normal_bc,
                     self.wake_corners_cur,
                     self.wake_gamma_buf,
-                    step,
+                    n_active,
                     self.rc_wake,
                     ground=ground,
                     backend=backend,
@@ -3583,24 +3901,27 @@ class _TimeDomainStepper:
                 image_only=False,
             )
 
-        if step > 0:
+        if n_active > 0:
             if self.V_wake_load_stat is not None:
-                age = step - 1
-                wc_age = self.wake_corners_cur[0]
-                v_row = ring_velocity(P_load_u, wc_age, self.rc_load_u_wake, backend=backend)
-                if ground is not None:
-                    v_row -= ring_velocity(
-                        P_load_u, ground.reflect_points(wc_age), self.rc_load_u_wake, backend=backend,
-                    )
-                self.V_wake_load_stat[age] = v_row
-                gamma_by_age = self.wake_gamma_buf[:step][::-1]
-                v_ind_u = v_ind_u + np.einsum("rmsi,rs->mi", self.V_wake_load_stat[:step], gamma_by_age)
+                if step == 0:
+                    self._fill_steady_wake_vel_cache_cpu(self.V_wake_load_stat, P_load_u, self.rc_load_u_wake)
+                else:
+                    age = n_active - 1
+                    wc_age = self.wake_corners_cur[0]
+                    v_row = ring_velocity(P_load_u, wc_age, self.rc_load_u_wake, backend=backend)
+                    if ground is not None:
+                        v_row -= ring_velocity(
+                            P_load_u, ground.reflect_points(wc_age), self.rc_load_u_wake, backend=backend,
+                        )
+                    self.V_wake_load_stat[age] = v_row
+                gamma_by_age = self.wake_gamma_buf[:n_active][::-1]
+                v_ind_u = v_ind_u + np.einsum("rmsi,rs->mi", self.V_wake_load_stat[:n_active], gamma_by_age)
             else:
                 v_ind_u = v_ind_u + _wake_velocity_at(
                     P_load_u,
                     self.wake_corners_cur,
                     self.wake_gamma_buf,
-                    step,
+                    n_active,
                     self.rc_load_u_wake,
                     ground=ground,
                     backend=backend,
@@ -3645,7 +3966,7 @@ class _TimeDomainStepper:
                 M_tot = M_tot + np.sum(cross3(arm_ring, F_am), axis=0)
             np.add.at(s_lift, rings.panel_strip, F_am @ self.L_0)
 
-        if self.te_correction and step >= 1:
+        if self.te_correction and n_active >= 1:
             if self.V_bound_te_b is not None:
                 v_te_real = self.V_bound_te_b.swapaxes(1, 2) @ gamma_n
                 v_ind_te = _rotate_vecs(v_te_real, R, pitch_only)
@@ -3689,22 +4010,25 @@ class _TimeDomainStepper:
                 )
 
             if self.V_wake_te_stat is not None:
-                age = step - 1
-                wc_age = self.wake_corners_cur[0]
-                v_row_te = ring_velocity(p_te, wc_age, self.rc_te_wake, backend=backend)
-                if ground is not None:
-                    v_row_te -= ring_velocity(
-                        p_te, ground.reflect_points(wc_age), self.rc_te_wake, backend=backend,
-                    )
-                self.V_wake_te_stat[age] = v_row_te
-                gamma_by_age = self.wake_gamma_buf[:step][::-1]
-                v_ind_te = v_ind_te + np.einsum("rmsi,rs->mi", self.V_wake_te_stat[:step], gamma_by_age)
+                if step == 0:
+                    self._fill_steady_wake_vel_cache_cpu(self.V_wake_te_stat, p_te, self.rc_te_wake)
+                else:
+                    age = n_active - 1
+                    wc_age = self.wake_corners_cur[0]
+                    v_row_te = ring_velocity(p_te, wc_age, self.rc_te_wake, backend=backend)
+                    if ground is not None:
+                        v_row_te -= ring_velocity(
+                            p_te, ground.reflect_points(wc_age), self.rc_te_wake, backend=backend,
+                        )
+                    self.V_wake_te_stat[age] = v_row_te
+                gamma_by_age = self.wake_gamma_buf[:n_active][::-1]
+                v_ind_te = v_ind_te + np.einsum("rmsi,rs->mi", self.V_wake_te_stat[:n_active], gamma_by_age)
             else:
                 v_ind_te = v_ind_te + _wake_velocity_at(
                     p_te,
                     self.wake_corners_cur,
                     self.wake_gamma_buf,
-                    step,
+                    n_active,
                     self.rc_te_wake,
                     ground=ground,
                     backend=backend,
@@ -3715,7 +4039,7 @@ class _TimeDomainStepper:
                 v_surf_te = v_surf_te + v_fl_te
             v_onset_te = self.V_0[None, :] if gust_fn is None else self.V_0[None, :] + _eval_gust(gust_fn, p_te, t_now)
             V_te = v_onset_te - v_surf_te + v_ind_te
-            dg_te = self.f_te * (self.wake_gamma_buf[step - 1] - gamma_n[self.te_idx])
+            dg_te = self.f_te * (self.wake_gamma_buf[n_active - 1] - gamma_n[self.te_idx])
             F_te = (self.rho * dg_te)[:, None] * cross3(V_te, l_te)
             F_tot = F_tot + np.sum(F_te, axis=0)
             M_tot = M_tot + np.sum(cross3(arm_te, F_te), axis=0)
@@ -3883,6 +4207,11 @@ class _TimeDomainStepper:
                 self.prev_pose_ge = None
                 ctrl_changed = True
 
+        n0 = self.n_initial_wake
+        n_active = n0 + step
+        if step == 0 and n0 > 0:
+            self._init_steady_wake_gpu()
+
         cp_g, normal_bc_g, corners_g, te_left_g, te_right_g, side_nodes_g = _move_wing_geometry_gpu(
             st["cp_b"],
             st["normal_bc_b"],
@@ -3927,40 +4256,41 @@ class _TimeDomainStepper:
             base_r_g: torch.Tensor | None = te_right_g - shift_conv_g
 
             if step > 0:
-                row_idx = step - 1
+                row_idx = n0 + step - 1
                 wce = st["wake_corners_earth"]
                 wce[row_idx, :, 0, :] = base_l_g
                 wce[row_idx, :, 1, :] = base_r_g
                 wce[row_idx, :, 2, :] = st["prev_base_r"]
                 wce[row_idx, :, 3, :] = st["prev_base_l"]
                 st["wake_gamma_buf"][row_idx] = st["prev_gamma"][st["te_idx"]]
-                st["wake_corners_cur"][:step] = wce[:step] + shift_conv_g[None, :, None, :]
+                st["wake_corners_cur"][:n_active] = wce[:n_active] + shift_conv_g[None, :, None, :]
         else:
             wl_g = st["wake_l_nodes"]
             wr_g = st["wake_r_nodes"]
             gust_ref_step = _eval_gust(gust_fn, x_ref[None, :], t_now)[0]
             if step == 0:
-                wl_g[0] = te_left_g
-                wr_g[0] = te_right_g
+                if n0 == 0:
+                    wl_g[0] = te_left_g
+                    wr_g[0] = te_right_g
             else:
                 _advect_wake_nodes_rk4_gpu(
                     wl_g,
                     wr_g,
-                    step,
+                    n_active,
                     st["v_base_wake"],
                     gust_fn,
                     float(self.time[step - 1]),
                     self.dt,
                     st["g_norm"],
                 )
-                wl_g[step] = te_left_g
-                wr_g[step] = te_right_g
+                wl_g[n_active] = te_left_g
+                wr_g[n_active] = te_right_g
                 wcc = st["wake_corners_cur"]
-                wcc[:step, :, 0, :] = wl_g[1 : step + 1]
-                wcc[:step, :, 1, :] = wr_g[1 : step + 1]
-                wcc[:step, :, 2, :] = wr_g[:step]
-                wcc[:step, :, 3, :] = wl_g[:step]
-                st["wake_gamma_buf"][step - 1] = st["prev_gamma"][st["te_idx"]]
+                wcc[:n_active, :, 0, :] = wl_g[1 : n_active + 1]
+                wcc[:n_active, :, 1, :] = wr_g[1 : n_active + 1]
+                wcc[:n_active, :, 2, :] = wr_g[:n_active]
+                wcc[:n_active, :, 3, :] = wl_g[:n_active]
+                st["wake_gamma_buf"][n_active - 1] = st["prev_gamma"][st["te_idx"]]
             base_l_g = None
             base_r_g = None
 
@@ -3994,30 +4324,31 @@ class _TimeDomainStepper:
             v_onset_cp_g = st["V_0"][None, :] + engine._f64(_eval_gust(gust_fn, cp_g.cpu().numpy(), t_now))
         rhs_g = torch.sum((v_surf_cp_g - v_onset_cp_g) * normal_bc_g, dim=1)
 
-        if step > 0:
+        if n_active > 0:
             A_wake_stat_g = st["A_wake_stat"]
             if A_wake_stat_g is not None:
-                age = step - 1
-                wc_age_g = st["wake_corners_cur"][0]
-                blk = RK.ring_normal_influence_gpu(
-                    cp_g,
-                    normal_bc_g,
-                    wc_age_g,
-                    st["rc_wake"],
-                    ground=ground,
-                    precision=prec,
-                    out_tensor=True,
-                )
-                A_wake_stat_g[age] = blk
-                gamma_by_age_g = torch.flip(st["wake_gamma_buf"][:step], dims=(0,))
-                rhs_g = rhs_g - torch.einsum("rms,rs->m", A_wake_stat_g[:step].to(torch.float64), gamma_by_age_g)
+                if step > 0:
+                    age = n_active - 1
+                    wc_age_g = st["wake_corners_cur"][0]
+                    blk = RK.ring_normal_influence_gpu(
+                        cp_g,
+                        normal_bc_g,
+                        wc_age_g,
+                        st["rc_wake"],
+                        ground=ground,
+                        precision=prec,
+                        out_tensor=True,
+                    )
+                    A_wake_stat_g[age] = blk
+                gamma_by_age_g = torch.flip(st["wake_gamma_buf"][:n_active], dims=(0,))
+                rhs_g = rhs_g - torch.einsum("rms,rs->m", A_wake_stat_g[:n_active].to(torch.float64), gamma_by_age_g)
             else:
                 rhs_g = rhs_g - _wake_normal_rhs_gpu(
                     cp_g,
                     normal_bc_g,
                     st["wake_corners_cur"],
                     st["wake_gamma_buf"],
-                    step,
+                    n_active,
                     st["rc_wake"],
                     ground=ground,
                     precision=prec,
@@ -4100,30 +4431,33 @@ class _TimeDomainStepper:
                 image_only=False,
             )
 
-        if step > 0:
+        if n_active > 0:
             V_wake_load_stat_g = st["V_wake_load_stat"]
             if V_wake_load_stat_g is not None:
-                age = step - 1
-                wc_age_g = st["wake_corners_cur"][0]
-                v_row = RK.ring_velocity_gpu(
-                    P_load_u_g,
-                    wc_age_g,
-                    st["rc_load_u_wake"],
-                    ground=ground,
-                    precision=prec,
-                    out_tensor=True,
-                )
-                V_wake_load_stat_g[age] = v_row
-                gamma_by_age_g = torch.flip(st["wake_gamma_buf"][:step], dims=(0,))
+                if step == 0:
+                    self._fill_steady_wake_vel_cache_gpu(V_wake_load_stat_g, P_load_u_g, st["rc_load_u_wake"])
+                else:
+                    age = n_active - 1
+                    wc_age_g = st["wake_corners_cur"][0]
+                    v_row = RK.ring_velocity_gpu(
+                        P_load_u_g,
+                        wc_age_g,
+                        st["rc_load_u_wake"],
+                        ground=ground,
+                        precision=prec,
+                        out_tensor=True,
+                    )
+                    V_wake_load_stat_g[age] = v_row
+                gamma_by_age_g = torch.flip(st["wake_gamma_buf"][:n_active], dims=(0,))
                 v_ind_u_g = v_ind_u_g + torch.einsum(
-                    "rmsi,rs->mi", V_wake_load_stat_g[:step].to(torch.float64), gamma_by_age_g,
+                    "rmsi,rs->mi", V_wake_load_stat_g[:n_active].to(torch.float64), gamma_by_age_g,
                 )
             else:
                 v_ind_u_g = v_ind_u_g + _wake_velocity_at_gpu(
                     P_load_u_g,
                     st["wake_corners_cur"],
                     st["wake_gamma_buf"],
-                    step,
+                    n_active,
                     st["rc_load_u_wake"],
                     ground=ground,
                     precision=prec,
@@ -4179,7 +4513,7 @@ class _TimeDomainStepper:
                 M_tot_g = M_tot_g + torch.sum(torch.linalg.cross(arm_ring_g, F_am_g, dim=-1), dim=0)
             s_lift_g.index_add_(0, st["panel_strip"], F_am_g @ st["L_0"])
 
-        if self.te_correction and step >= 1:
+        if self.te_correction and n_active >= 1:
             V_bound_te_b_g = st["V_bound_te_b"]
             if V_bound_te_b_g is not None:
                 v_te_real_g = torch.einsum("mni,n->mi", V_bound_te_b_g.to(torch.float64), gamma_n_g)
@@ -4228,27 +4562,30 @@ class _TimeDomainStepper:
 
             V_wake_te_stat_g = st["V_wake_te_stat"]
             if V_wake_te_stat_g is not None:
-                age = step - 1
-                wc_age_g = st["wake_corners_cur"][0]
-                v_row_te = RK.ring_velocity_gpu(
-                    p_te_g,
-                    wc_age_g,
-                    st["rc_te_wake"],
-                    ground=ground,
-                    precision=prec,
-                    out_tensor=True,
-                )
-                V_wake_te_stat_g[age] = v_row_te
-                gamma_by_age_g = torch.flip(st["wake_gamma_buf"][:step], dims=(0,))
+                if step == 0:
+                    self._fill_steady_wake_vel_cache_gpu(V_wake_te_stat_g, p_te_g, st["rc_te_wake"])
+                else:
+                    age = n_active - 1
+                    wc_age_g = st["wake_corners_cur"][0]
+                    v_row_te = RK.ring_velocity_gpu(
+                        p_te_g,
+                        wc_age_g,
+                        st["rc_te_wake"],
+                        ground=ground,
+                        precision=prec,
+                        out_tensor=True,
+                    )
+                    V_wake_te_stat_g[age] = v_row_te
+                gamma_by_age_g = torch.flip(st["wake_gamma_buf"][:n_active], dims=(0,))
                 v_ind_te_g = v_ind_te_g + torch.einsum(
-                    "rmsi,rs->mi", V_wake_te_stat_g[:step].to(torch.float64), gamma_by_age_g,
+                    "rmsi,rs->mi", V_wake_te_stat_g[:n_active].to(torch.float64), gamma_by_age_g,
                 )
             else:
                 v_ind_te_g = v_ind_te_g + _wake_velocity_at_gpu(
                     p_te_g,
                     st["wake_corners_cur"],
                     st["wake_gamma_buf"],
-                    step,
+                    n_active,
                     st["rc_te_wake"],
                     ground=ground,
                     precision=prec,
@@ -4264,7 +4601,7 @@ class _TimeDomainStepper:
             else:
                 v_onset_te_g = st["V_0"][None, :] + engine._f64(_eval_gust(gust_fn, p_te_g.cpu().numpy(), t_now))
             V_te_g = v_onset_te_g - v_surf_te_g + v_ind_te_g
-            dg_te_g = st["f_te"] * (st["wake_gamma_buf"][step - 1] - gamma_n_g[st["te_idx"]])
+            dg_te_g = st["f_te"] * (st["wake_gamma_buf"][n_active - 1] - gamma_n_g[st["te_idx"]])
             F_te_g = (self.rho * dg_te_g)[:, None] * torch.linalg.cross(V_te_g, l_te_g, dim=-1)
             F_tot_g = F_tot_g + torch.sum(F_te_g, dim=0)
             M_tot_g = M_tot_g + torch.sum(torch.linalg.cross(arm_te_g, F_te_g, dim=-1), dim=0)
@@ -4315,8 +4652,9 @@ class _TimeDomainStepper:
         return self.prev_gamma.copy()
 
     def gamma_wake(self, n_marched: int | None = None) -> np.ndarray:
-        """Return wake ring circulations [m^2/s], shape ``(n_marched, n_strips)`` (newest row first)."""
-        nw = max(self.step - 1, 0) if n_marched is None else int(n_marched)
+        """Return wake ring circulations [m^2/s], shape ``(n_wake_rows, n_strips)`` (newest row first)."""
+        base_w = self.n_initial_wake if self._steady_wake_ready else 0
+        nw = base_w + (max(self.step - 1, 0) if n_marched is None else int(n_marched))
         if self._gpu_state is not None:
             if nw == 0:
                 return np.empty((0, self.n_strips), dtype=np.float64)
@@ -4325,8 +4663,9 @@ class _TimeDomainStepper:
         return self.wake_gamma_buf[:nw][::-1].copy()
 
     def wake_corners(self, n_marched: int | None = None) -> np.ndarray:
-        """Return wake ring corners [m], shape ``(n_marched, n_strips, 4, 3)`` (newest row first)."""
-        nw = max(self.step - 1, 0) if n_marched is None else int(n_marched)
+        """Return wake ring corners [m], shape ``(n_wake_rows, n_strips, 4, 3)`` (newest row first)."""
+        base_w = self.n_initial_wake if self._steady_wake_ready else 0
+        nw = base_w + (max(self.step - 1, 0) if n_marched is None else int(n_marched))
         if self._gpu_state is not None:
             if nw == 0:
                 return np.empty((0, self.n_strips, 4, 3), dtype=np.float64)
@@ -4359,6 +4698,8 @@ def _solve_time_rings(
     wake_alignment: str = "freestream",
     backend: str | None = None,
     control_increments: bool = False,
+    initial_wake: str = "impulsive",
+    initial_wake_length: float | None = None,
 ) -> _TimeDomainResponse:
     """March the prescribed-wake time-domain vortex-ring solver for *n_steps* steps.
 
@@ -4446,6 +4787,18 @@ def _solve_time_rings(
     backend : {'auto', 'numba', 'numpy'} or None, optional
         Ring-kernel backend override. None follows
         :mod:`ventorum.aero.vortex`.
+    control_increments : bool, optional
+        Treat *controls* values as increments over the built deflections.
+        Default False.
+    initial_wake : {'impulsive', 'steady'}, optional
+        Start type of the wake. ``"impulsive"`` (default) starts with zero
+        wake rows at ``t = 0``. ``"steady"`` populates ``N0 = ceil(L0 / dx_w)``
+        initial wake rows at the mean pose with the steady solution of the
+        bound-plus-initial-wake system.
+    initial_wake_length : float or None, optional
+        Length ``L0`` [m] of the steady initial wake (finite and ``> 0``).
+        Allowed only with ``initial_wake="steady"``. None uses
+        ``max(20 * c_ref, 5 * b_ref)`` [m].
 
     Returns
     -------
@@ -4485,6 +4838,8 @@ def _solve_time_rings(
         wake_alignment=wake_alignment,
         backend=backend,
         control_increments=control_increments,
+        initial_wake=initial_wake,
+        initial_wake_length=initial_wake_length,
     )
 
     n_steps_int = stepper.n_steps
@@ -4568,4 +4923,7 @@ def _solve_time_rings(
         notes=stepper.notes,
         device=stepper.device,
         precision=stepper.precision,
+        initial_wake=stepper.initial_wake,
+        n_initial_wake=stepper.n_initial_wake,
+        initial_wake_length=stepper.initial_wake_length,
     )

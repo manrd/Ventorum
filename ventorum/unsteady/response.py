@@ -76,7 +76,7 @@ from ventorum.unsteady.derivatives import (
     _json_float,
 )
 from ventorum.unsteady.gusts import sharp_edged
-from ventorum.unsteady.timedomain import _solve_time_rings
+from ventorum.unsteady.timedomain import _solve_time_rings, _validate_initial_wake_args
 
 __all__ = [
     "IndicialResult",
@@ -220,6 +220,21 @@ def _default_dt_for_lattice(lattice: Any, V_inf: float) -> float:
     return dx_te_mean / float(V_inf)
 
 
+def _initial_wake_note(
+    initial_wake: str,
+    n_initial_wake: int,
+    initial_wake_length: float | None,
+) -> str:
+    """Return a note stating the initial wake type of the time-domain march."""
+    if initial_wake == "steady":
+        assert initial_wake_length is not None
+        return (
+            f"Initial wake: steady start with {int(n_initial_wake)} initial wake row(s) "
+            f"(length L0 = {float(initial_wake_length):.6g} m)."
+        )
+    return "Initial wake: impulsive start (no wake rows at t = 0)."
+
+
 def _device_execution_notes(
     device: str,
     precision: str,
@@ -335,6 +350,14 @@ class TimeResponseResult:
     precision : str
         Floating-point precision of the time march (``"float64"`` or
         ``"float32"``).
+    initial_wake : str
+        Start type of the wake: ``"impulsive"`` or ``"steady"``.
+    n_initial_wake : int
+        Number of steady initial wake rows present at ``t = 0`` [-] (0 for
+        ``"impulsive"``).
+    initial_wake_length : float or None
+        Length ``L0`` [m] used to size the steady initial wake, or None for
+        ``"impulsive"``.
     """
 
     time: np.ndarray
@@ -387,6 +410,9 @@ class TimeResponseResult:
     notes: list[str] = field(default_factory=list)
     device: str = "cpu"
     precision: str = "float64"
+    initial_wake: str = "impulsive"
+    n_initial_wake: int = 0
+    initial_wake_length: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a strict JSON-compatible dictionary of the result."""
@@ -438,6 +464,11 @@ class TimeResponseResult:
             },
             "device": str(self.device),
             "precision": str(self.precision),
+            "initial_wake": str(self.initial_wake),
+            "n_initial_wake": int(self.n_initial_wake),
+            "initial_wake_length_m": (
+                None if self.initial_wake_length is None else _json_float(self.initial_wake_length)
+            ),
             "trust": _pack_trust(self.trust),
             "trust_notes": list(self.trust_notes),
             "notes": list(self.notes),
@@ -604,6 +635,8 @@ def time_response(
     controls: Mapping[str, Sequence[float] | np.ndarray | Callable[[float], float]] | None = None,
     gust: Callable[[np.ndarray, float], np.ndarray] | None = None,
     store: str = "loads",
+    initial_wake: str = "impulsive",
+    initial_wake_length: float | None = None,
 ) -> TimeResponseResult:
     """Compute the time-domain aerodynamic response using prescribed-wake vortex rings.
 
@@ -655,6 +688,15 @@ def time_response(
         ``"loads"`` (default) stores time histories and ``strip_cl`` only.
         ``"strengths"`` also stores final ``gamma_bound`` [m^2/s],
         ``gamma_wake`` [m^2/s] and ``wake_corners`` [m].
+    initial_wake : {'impulsive', 'steady'}, optional
+        Start type of the wake. ``"impulsive"`` (default) starts with zero
+        wake rows at ``t = 0``. ``"steady"`` populates ``N0 = ceil(L0 / dx_w)``
+        steady initial wake rows at the mean pose (with the ``t = 0`` control
+        deflections) and the steady bound and wake circulations before step 1.
+    initial_wake_length : float or None, optional
+        Length ``L0`` [m] of the steady initial wake (finite and ``> 0``).
+        Allowed only with ``initial_wake="steady"``. None uses
+        ``max(20 * c_ref, 5 * b_ref)`` [m].
 
     Returns
     -------
@@ -677,6 +719,7 @@ def time_response(
         raise InputError("Give exactly one of t_end [s] or n_steps (not both and not neither).")
     if store not in _STORE_OPTIONS:
         raise InputError(f"store must be one of {_STORE_OPTIONS}, got {store!r}.")
+    _validate_initial_wake_args(initial_wake, initial_wake_length)
     dt_val = None if dt is None else _validate_positive_float(dt, "dt")
     t_end_val = None if t_end is None else _validate_positive_float(t_end, "t_end")
     n_steps_val = None if n_steps is None else _validate_n_steps(n_steps)
@@ -705,6 +748,8 @@ def time_response(
         dt=dt_val,
         ground=ground,
         wake_alignment=sett.wake_alignment,
+        initial_wake=initial_wake,
+        initial_wake_length=initial_wake_length,
     )
 
     base, _ = _solve_steady_base(solver, lattice, condition, sett, ac, rp, geo["main"])
@@ -719,6 +764,12 @@ def time_response(
         k_values=np.array([0.0], dtype=np.float64),
         wake_chords=MIN_TRUST_WAKE_CHORDS,
     )
+
+    wake_note = _initial_wake_note(resp.initial_wake, resp.n_initial_wake, resp.initial_wake_length)
+    if wake_note not in trust_notes:
+        trust_notes.append(wake_note)
+    if trust is not None and wake_note not in trust.warnings:
+        trust.warnings.append(wake_note)
 
     notes: list[str] = [
         "Force coefficients (CL, CD, CY) are in mean wind axes and moment coefficients (Cl, Cm, Cn) "
@@ -786,6 +837,9 @@ def time_response(
         notes=notes,
         device=str(resp.device),
         precision=str(resp.precision),
+        initial_wake=str(resp.initial_wake),
+        n_initial_wake=int(resp.n_initial_wake),
+        initial_wake_length=resp.initial_wake_length,
     )
 
 
