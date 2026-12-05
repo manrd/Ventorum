@@ -158,34 +158,24 @@ def test_cpu_device_fields_notes_and_fallback(monkeypatch):
         gpu.set_device(old_dev)
 
 
-def test_select_time_device_auto_work_rule(monkeypatch):
-    """Auto device selection passes march work n_steps * n_bound * n_wake to gpu.use_gpu."""
-    seen: list[tuple[float, str, int, int | None]] = []
-
-    def fake_use_gpu(work: float, family: str = "vlm", n_cases: int = 1, n_panels=None, return_reason: bool = False):
-        seen.append((float(work), str(family), int(n_cases), n_panels))
-        decision = work >= 5.0e4
-        return (decision, "fake") if return_reason else decision
+def test_select_time_device_auto_bound_ring_rule(monkeypatch):
+    """Auto device runs a march on the GPU from GPU_MIN_BOUND_RINGS bound rings, else on the CPU."""
+    from ventorum.unsteady.timedomain import GPU_MIN_BOUND_RINGS
 
     monkeypatch.setattr(gpu, "get_device", lambda: "auto")
     monkeypatch.setattr(gpu, "available", lambda: True)
     monkeypatch.setattr(gpu, "get_precision", lambda: "float32")
-    monkeypatch.setattr(gpu, "use_gpu", fake_use_gpu)
 
-    # Small march: n_steps=4, n_bound=16, n_strips=4 -> n_wake=16, work=1024 < 5e4 -> CPU.
-    dev_s, prec_s, notes_s = _select_time_device(4, 16, 4, has_ground=False)
-    assert (dev_s, prec_s, notes_s) == ("cpu", "float64", [])
-    assert seen[-1] == (4.0 * 16.0 * 16.0, "vlm", 1, None)
-
-    # Large march: n_steps=20, n_bound=64, n_strips=16 -> n_wake=320, work=409600 >= 5e4 -> GPU.
-    dev_l, prec_l, notes_l = _select_time_device(20, 64, 16, has_ground=False)
-    assert (dev_l, prec_l, notes_l) == ("gpu", "float32", [])
-    assert seen[-1] == (20.0 * 64.0 * 320.0, "vlm", 1, None)
-
-    # Ground effect doubles the work estimate.
-    dev_g, prec_g, notes_g = _select_time_device(10, 32, 8, has_ground=True)
-    assert (dev_g, prec_g, notes_g) == ("gpu", "float32", [])
-    assert seen[-1] == (2.0 * 10.0 * 32.0 * 80.0, "vlm", 1, None)
+    assert GPU_MIN_BOUND_RINGS == 256
+    # Below the limit: CPU for any step count, also in ground effect.
+    assert _select_time_device(4, 255, 4, has_ground=False) == ("cpu", "float64", [])
+    assert _select_time_device(2000, 255, 64, has_ground=True) == ("cpu", "float64", [])
+    # At and above the limit: GPU with the GPU precision, for any step count.
+    assert _select_time_device(1, 256, 16, has_ground=False) == ("gpu", "float32", [])
+    assert _select_time_device(10, 1024, 32, has_ground=True) == ("gpu", "float32", [])
+    # Without a GPU the auto device stays on the CPU.
+    monkeypatch.setattr(gpu, "available", lambda: False)
+    assert _select_time_device(10, 1024, 32, has_ground=False) == ("cpu", "float64", [])
 
 
 # ---------------------------------------------------------------------------
@@ -530,22 +520,22 @@ def test_gpu_free_flight_with_gust_equals_cpu(gpu_device):
 
 
 @pytest.mark.gpu
-def test_auto_device_switches_by_march_work(gpu_device):
-    """Auto device keeps a tiny march on CPU and runs a large march on GPU."""
-    ac = _flapped_wing(n_panels=4)
+def test_auto_device_switches_by_bound_ring_count(gpu_device):
+    """Auto device keeps a 32-ring march on the CPU and runs a 640-ring march on the GPU."""
     st = vt.SolverSettings(solver_type="vlm", n_panels=4, n_chord=4, chord_spacing="uniform")
     cond = vt.FlightCondition(V_inf=20.0, rho=1.225, alpha=math.radians(3.0))
 
     gpu.set_device("auto")
     gpu.set_precision("float32")
 
-    # Small march: 4 steps, 32 bound panels, 8 strips -> work = 4 * 32 * 32 = 4096 < 5e4 -> CPU.
-    r_small = vt.time_response(ac, cond, st, n_steps=4)
+    # 8 strips x 4 chordwise = 32 bound rings: CPU in float64, also for a longer march.
+    r_small = vt.time_response(_flapped_wing(n_panels=4), cond, st, n_steps=40)
     assert r_small.device == "cpu"
     assert r_small.precision == "float64"
 
-    # Larger march: 20 steps, 32 bound panels, 8 strips -> work = 20 * 32 * 160 = 102400 >= 5e4 -> GPU.
-    r_large = vt.time_response(ac, cond, st, n_steps=20)
+    # 80 strips x 8 chordwise = 640 bound rings: GPU with the GPU precision.
+    st_big = vt.SolverSettings(solver_type="vlm", n_panels=40, n_chord=8, chord_spacing="uniform")
+    r_large = vt.time_response(_flapped_wing(n_panels=40), cond, st_big, n_steps=4)
     assert r_large.device == "gpu"
     assert r_large.precision == "float32"
 

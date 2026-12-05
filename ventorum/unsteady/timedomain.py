@@ -142,13 +142,27 @@ _MAX_CACHE_BYTES = 64 * 1024 * 1024
 _MOTION_AXES = ("x", "y", "z", "roll", "pitch", "yaw")
 
 
+#: Smallest bound ring count for which the automatic device runs a time march
+#: on the GPU [-]. A GPU step has a fixed cost of about 15 to 20 ms (kernel
+#: launches and host synchronisations), so a smaller lattice is faster on the
+#: CPU at any step count. Measured on the 2026-11-26 gate machine; a tuned
+#: entry of the machine profile may replace it later.
+GPU_MIN_BOUND_RINGS = 256
+
+
 def _select_time_device(
     n_steps: int,
     n_bound: int,
     n_strips: int,
     has_ground: bool,
 ) -> tuple[str, str, list[str]]:
-    """Return ``(device, precision, fallback_notes)`` for the time-domain ring solver."""
+    """Return ``(device, precision, fallback_notes)`` for the time-domain ring solver.
+
+    With ``ventorum.gpu.set_device("auto")`` the march runs on the GPU (with the
+    GPU precision of ``ventorum.gpu``) when it has at least
+    :data:`GPU_MIN_BOUND_RINGS` bound rings, and on the CPU in float64 below.
+    The step count, the strip count and the ground do not change the choice.
+    """
     from ventorum import gpu
     from ventorum.utils.parallel import _local as _par_local
 
@@ -165,10 +179,7 @@ def _select_time_device(
     # setting == "auto"
     if not gpu.available():
         return "cpu", "float64", []
-    n_wake = n_steps * n_strips
-    work = float(n_steps * n_bound * n_wake) * (2.0 if has_ground else 1.0)
-    use, _ = gpu.use_gpu(work, "vlm", n_cases=1, n_panels=None, return_reason=True)
-    if use:
+    if n_bound >= GPU_MIN_BOUND_RINGS:
         return "gpu", gpu.get_precision(), []
     return "cpu", "float64", []
 
