@@ -201,10 +201,22 @@ def _contour_integrals(
     return I_tr_R, I_tr_L, I_sp0, I_sp1
 
 
+_MAX_WAVE_PANELS = 1024
+
+
+def _n_wave_panels(kappa: float, xi_0: np.ndarray) -> int:
+    """Return the number of wave panels ``ceil(kappa max(xi_0) / 2)``, from 1 to 1024."""
+    if xi_0.size == 0:
+        return 1
+    return int(min(_MAX_WAVE_PANELS, max(1, math.ceil(kappa * float(np.max(xi_0)) / 2.0))))
+
+
 def _graded_segment_nodes(
     xi_0: np.ndarray,
     centers: np.ndarray,
     scales: np.ndarray,
+    kappa: float = 0.0,
+    n_wave: int = 1,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return graded quadrature nodes and weights on the real segment ``[0, xi_0]``.
 
@@ -214,6 +226,10 @@ def _graded_segment_nodes(
     ``t in [0, 1]`` on the map ``delta = b ((1 + H / b)^t - 1)``. ``H`` is the
     panel length and ``b`` is the distance from the anchor to the nearest
     singularity. Thus the nodes cluster at the anchor at the scale ``b``.
+    With ``n_wave > 1`` the segment is also cut at ``j 2 / kappa``,
+    ``j = 1, ..., n_wave - 1`` (cuts beyond ``xi_0`` give empty panels), so
+    that no panel is longer than ``2 / kappa`` and the factor
+    ``exp(-i kappa xi)`` is resolved on long segments.
 
     Parameters
     ----------
@@ -224,15 +240,23 @@ def _graded_segment_nodes(
     scales : numpy.ndarray
         Distances of the singularities from the real axis at the closest
         approach [m], shape ``(n, K)``.
+    kappa : float, optional
+        Spatial wavenumber [1/m] for the wave cuts.
+    n_wave : int, optional
+        Number of wave panels (see :func:`_n_wave_panels`); 1 gives no cut.
 
     Returns
     -------
     tuple of numpy.ndarray
-        Nodes ``xi`` [m] and weights [m], each of shape ``(n, 64 (K + 1))``.
+        Nodes ``xi`` [m] and weights [m], each of shape ``(n, 64 (K + n_wave))``.
     """
     n = xi_0.shape[0]
     clipped = np.clip(centers, 0.0, xi_0[:, None])
-    bp = np.sort(np.concatenate([np.zeros((n, 1)), clipped, xi_0[:, None]], axis=1), axis=1)
+    parts = [np.zeros((n, 1)), clipped, xi_0[:, None]]
+    if n_wave > 1:
+        cuts = np.arange(1, n_wave, dtype=np.float64) * (2.0 / kappa)
+        parts.append(np.minimum(cuts[None, :], xi_0[:, None]))
+    bp = np.sort(np.concatenate(parts, axis=1), axis=1)
     lo = bp[:, :-1]
     hi = bp[:, 1:]
     half = 0.5 * (hi - lo)
@@ -452,7 +476,9 @@ def harmonic_tail_velocity(
                 )
                 n_neg = fields[0].size
                 res = [np.empty(n_neg, dtype=np.complex128) for _ in range(4)]
-                batch = max(1, _TAIL_CHUNK_BYTES // (4 * 64 * 16))
+                xi_0_all = _segment_layout(*fields[:7], fields[10], fields[11])[0]
+                n_wave = _n_wave_panels(kap, xi_0_all)
+                batch = max(1, _TAIL_CHUNK_BYTES // (4 * 64 * (3 + n_wave) * 16))
                 for j0 in range(0, n_neg, batch):
                     j1 = min(n_neg, j0 + batch)
                     aL, aR, r2L, r2R, v0s, v01, v1s, tL, tR, dus, rc2_n, sp = (
@@ -461,7 +487,7 @@ def harmonic_tail_velocity(
                     xi_0, pad, centers, scales = _segment_layout(
                         aL, aR, r2L, r2R, v0s, v01, v1s, rc2_n, sp,
                     )
-                    xi_q, w_q = _graded_segment_nodes(xi_0, centers, scales)
+                    xi_q, w_q = _graded_segment_nodes(xi_0, centers, scales, kap, n_wave)
                     part1 = _real_segment_integrals(
                         aL, aR, r2L, r2R, v0s, v01, v1s, tL, tR, dus, xi_q, w_q, kap, rc2_n,
                     )
@@ -730,14 +756,18 @@ def displaced_steady_tail_velocity(
                     )
                     n_neg = fields[1].size
                     v_n = np.empty((n_neg, 3), dtype=np.complex128)
-                    batch = max(1, _TAIL_CHUNK_BYTES // (4 * 64 * 16))
+                    xi_0_all = -fields[1] + np.maximum(np.sqrt(fields[2] + fields[5]), fields[6])
+                    n_wave = _n_wave_panels(kap, xi_0_all)
+                    batch = max(1, _TAIL_CHUNK_BYTES // (4 * 64 * (1 + n_wave) * 16))
                     for j0 in range(0, n_neg, batch):
                         j1 = min(n_neg, j0 + batch)
                         r_j, a_j, rho2_j, d_j, u_j, rc2_j, sp_j = (f[j0:j1] for f in fields)
                         scale = np.sqrt(rho2_j + rc2_j)
                         pad = np.maximum(scale, sp_j)
                         xi_0 = -a_j + pad
-                        xi_q, w_q = _graded_segment_nodes(xi_0, -a_j[:, None], scale[:, None])
+                        xi_q, w_q = _graded_segment_nodes(
+                            xi_0, -a_j[:, None], scale[:, None], kap, n_wave,
+                        )
                         v_seg = _displaced_ray_real_seg(
                             r_j, a_j, rho2_j, d_j, u_j, xi_q, w_q, kap, L_w, rc2_j,
                         )
