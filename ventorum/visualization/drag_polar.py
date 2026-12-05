@@ -74,7 +74,7 @@ def alpha_sweep(
     if alpha_range is None:
         alpha_range = np.radians(np.arange(-2, 13, 1.0))
     alpha_range = np.asarray(alpha_range, dtype=float)
-    from ventorum.utils.validation import check_alpha_sweep_values
+    from ventorum.utils.validation import check_alpha_sweep_values, checked_conditions
 
     check_alpha_sweep_values(condition, alpha_range)
     b = (backend or "auto").lower()
@@ -131,8 +131,11 @@ def alpha_sweep(
 
     def one(a: float) -> SolverResult:
         cond = dataclasses.replace(condition, alpha=float(a))
-        return solver.solve_lattice(lattice, cond, settings, aircraft.S_ref, aircraft.b_ref, aircraft.c_ref,
-                                    ref_point=rp, main_surface=aircraft.main_surface_index())
+        # check_alpha_sweep_values has checked these cases already; the context
+        # does not reach the worker threads, so mark the case here.
+        with checked_conditions([cond]):
+            return solver.solve_lattice(lattice, cond, settings, aircraft.S_ref, aircraft.b_ref, aircraft.c_ref,
+                                        ref_point=rp, main_surface=aircraft.main_surface_index())
 
     with kernel_cache_scope(lattice), case_executor(plan) as ex:
         results = list(ex.map(one, alpha_range))

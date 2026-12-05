@@ -147,3 +147,18 @@ def test_direct_solve_lattice_still_refuses_a_bad_condition():
     bad = dataclasses.replace(cond, V_inf=-1.0)
     with pytest.raises(InputError, match="V_inf"):
         solver.solve_lattice(lattice, bad, st, ac.S_ref, ac.b_ref, ac.c_ref)
+
+
+def test_parallel_alpha_sweep_checks_the_full_condition_once(monkeypatch):
+    """The worker-pool path of a CPU sweep also checks the full condition only for the first case."""
+    from ventorum import gpu
+
+    old = gpu.get_device()
+    gpu.set_device("cpu")
+    try:
+        calls = _count(monkeypatch)
+        res = vt.analyze_sweep(_wing(), np.linspace(-2.0, 8.0, 11), solver="vlm", n_panels=12, n_jobs=2)
+    finally:
+        gpu.set_device(old)
+    assert len(res) == 11
+    assert len(calls) <= 3
