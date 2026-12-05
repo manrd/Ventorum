@@ -16,11 +16,32 @@ A vortex-lattice mesh (`collocation="vlm"`) with $n_s$ spanwise strips and $n_c$
 \Delta x_w = V_\infty \Delta t.
 ```
 
-Time instants are $t_n = n \Delta t$ [s] for $n = 0, 1, \dots, n_\text{steps}$, and nondimensional distance travelled in semichords is $s_n = 2 V_\infty t_n / c_\text{ref}$ [-]. The run starts impulsively with zero wake rows at $n = 0$ (Katz and Plotkin 2001, section 13.11). At every step $n \ge 1$, one new wake row leaves the instantaneous trailing-edge closure with circulation equal to the trailing-edge bound ring strength of step $n - 1$ (unsteady Kutta condition; Katz and Plotkin 2001, section 13.8):
+Time instants are $t_n = n \Delta t$ [s] for $n = 0, 1, \dots, n_\text{steps}$, and nondimensional distance travelled in semichords is $s_n = 2 V_\infty t_n / c_\text{ref}$ [-]. By default (`initial_wake="impulsive"`), the run starts impulsively with zero wake rows at $n = 0$ (Katz and Plotkin 2001, section 13.11). At every step $n \ge 1$, one new wake row leaves the instantaneous trailing-edge closure with circulation equal to the trailing-edge bound ring strength of step $n - 1$ (unsteady Kutta condition; Katz and Plotkin 2001, section 13.8):
 
 ```{math}
 \Gamma_{w,s}^{(n,1)} = \Gamma_{\text{TE},s}^{(n-1)}.
 ```
+
+#### Optional steady starting wake
+
+With `initial_wake="steady"` on `ventorum.time_response` and `ventorum.free_flight`, the wake buffer holds $N_0$ steady initial rows before step 1 (`ventorum.indicial_response` always keeps the impulsive start):
+
+```{math}
+L_0 = \max(20\,c_\text{ref},\, 5\,b_\text{ref}), \qquad
+N_0 = \left\lceil \frac{L_0}{\Delta x_w} \right\rceil,
+```
+
+where $L_0$ [m] can be overridden with `initial_wake_length` [m] (finite and positive; allowed only with `initial_wake="steady"`). The $N_0$ rows sit at the positions that $N_0$ steps of steady flight at the mean pose produce (convected along the base wake direction with no gust, using the control deflections at $t = 0$). In ground effect, the initial rows and their mirror images follow the same reflection rules as the marched rows.
+
+The bound circulations $\boldsymbol\Gamma^{(0)}$ and uniform initial wake strengths $\Gamma_{w,s}^{(0,j)} = \Gamma_{\text{TE},s}^{(0)}$ ($j = 1, \dots, N_0$) solve the steady discrete system of the bound rings plus these $N_0$ wake rows:
+
+```{math}
+\left(\mathbf A_{bb} - \mathbf A_{bb,\text{img}}\right)\boldsymbol\Gamma^{(0)}
++ \left(\sum_{j=1}^{N_0}\bigl(\mathbf A_{bw}^{(j)} - \mathbf A_{bw,\text{img}}^{(j)}\bigr)\right)\boldsymbol\Gamma_\text{TE}^{(0)}
+= -\mathbf V_0 \cdot \mathbf n_{bc}.
+```
+
+A march at the fixed mean pose then stays steady up to the finite-wake end effect of the far row at distance $L_0$. At step $n \ge 0$, the active wake holds $N_0 + n$ rows, so moving flaps and convected gusts start from the steady state at $t = 0$. The trust record and `notes` state the start type.
 
 ### Six-axis rigid-body kinematics
 
@@ -131,7 +152,7 @@ where $\mathbf a_\text{vel} = \mathbf E^T \mathbf R\bigl((\dot{\mathbf S}\dot{\b
 
 Each step couples the loads and the motion implicitly. The free state at step $n + 1$ is predicted by second-order extrapolation, the loads of step $n + 1$ are computed from the restored solver state, and the equations of motion are integrated from $n$ to $n + 1$ with the trapezoidal rule. The sub-iterations repeat with Aitken dynamic relaxation (Irons and Tuck 1969; Kuttler and Wall 2008) until the relative change of the state is below `coupling_tol` (default $10^{-10}$), with at most `max_subiterations` (default 20) per step. The apparent-mass load makes the plain fixed-point iteration slow or unstable for light bodies; the relaxation removes most of this effect.
 
-The run starts impulsively, so the load at $t = 0$ is not the steady load. The steady imbalance of the result is the steady vortex-lattice load of the mean state (with $C_{D_i}$) plus the weight, about the centre of gravity, without thrust. A constant thrust equal to minus this imbalance trims the mean state. In ground effect, the run stops when a wing or flap node reaches the ground, and the result holds the valid steps.
+By default (`initial_wake="impulsive"`), the run starts impulsively, so the load at $t = 0$ is not the steady load. The steady imbalance of the result is the steady vortex-lattice load of the mean state (with $C_{D_i}$) plus the weight, about the centre of gravity, without thrust. A constant thrust equal to minus this imbalance trims the mean state. With `initial_wake="steady"`, the march starts from the steady flow of the mean state instead of an impulsive start. In ground effect, the run stops when a wing or flap node reaches the ground, and the result holds the valid steps.
 
 ## Assumptions
 
@@ -167,6 +188,7 @@ The run starts impulsively, so the load at $t = 0$ is not the steady load. The s
 - `tests/test_free_flight.py` and `tests/test_agent_free_flight.py`: the public function and the agent tool equal the private coupling to round-off; steady-imbalance trim; the coupling options; JSON output, notes, ground contact and input checks.
 - `tests/test_callable_jumps.py`: smooth, kinked and constant callables keep their rates bit for bit; a step at a sample time and between samples gives the rates of the sampled array and a note; `time_response` and `free_flight` with a step callable equal the run with its sampled array (the free-flight case diverged before); the agent step waveform on a sample time.
 - `tests/test_gpu_time_march.py`: float64 (1e-11 relative) and float32 (float32 floor) GPU against CPU parity for `time_response`, `indicial_response` (`kind="alpha"`) and `free_flight` in free air and at $h/c = 0.5$ with six-axis motion, moving flaps, 1-cosine gusts, cambered rings and stationary ground caches; device-memory release; GPU out-of-memory and CUDA-hidden subprocess fallbacks; CPU device notes and automatic work selection.
+- `tests/test_steady_initial_wake.py`: bit-for-bit parity of the default `"impulsive"` start; `"steady"` start at the fixed mean pose against a direct steady ring solve to round-off and constant loads in free air and at $h/c = 0.5$; `"steady"` $C_L$ at $t = 0$ against `ventorum.analyze`; trimmed `free_flight` drift comparison; moving flaps and gusts from the steady state; `initial_wake_length` scaling and validation; agent tool schema, parity and work-budget checks; and GPU against CPU parity in float64 and float32.
 
 ## References
 

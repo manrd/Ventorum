@@ -8,6 +8,10 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Added
+
+- Optional steady starting wake for `ventorum.time_response`, `ventorum.free_flight` and their agent tools (`ventorum_time_response`, `ventorum_free_flight`) on CPU and GPU: keywords `initial_wake` (`"impulsive"` default or `"steady"`) and `initial_wake_length` [m] (`initial_wake_length_m` in the agent tools; default `L0 = max(20 * c_ref, 5 * b_ref)` [m], `N0 = ceil(L0 / dx_w)` initial rows). With `"steady"`, the wake holds `N0` steady rows behind the mean pose (with the `t = 0` control deflections and ground images) and the steady bound and wake circulations before step 1; the default `"impulsive"` start does not change existing results. Agent work budgets include the `N0` initial rows, and `notes` and `trust.warnings` record the start type.
+
 ### Changed
 
 - RESULT CHANGE. With the automatic device, `time_response`, `indicial_response` and `free_flight` run the time march on the GPU only from 256 bound rings (`GPU_MIN_BOUND_RINGS`) and on the CPU in float64 below. Before, the march work count was compared with the single-solve threshold of the vortex lattice, so almost every march went to the GPU, in float32 with the default precision, although a GPU step has a fixed cost that a small lattice does not recover. Small automatic marches change at the float32 round-off level. `set_device("gpu")` and `set_device("cpu")` do not change.
