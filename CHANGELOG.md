@@ -10,6 +10,9 @@ a minor version can change a public interface.
 
 ### Changed
 
+- RESULT CHANGE. Harmonic far-wake tail: the real segment behind the tail start is also cut every 2 / kappa, so long segments at high reduced frequency are resolved (relative errors far above 1 at kappa 10 for points 20 m aft of the tail start before). Segments with kappa times length of 2 or less do not change.
+- After a release of the GPU data during a time march, a GPU byte count no longer uploads the released state again; lists of device arrays move to the host too; saving, restoring and reading the march state wait for a release from another thread. No result change.
+- Documents: the theory pages state when the pure pitch-rate shortcut is used, that the loaded pure pitch-rate solve with a straight wake is used in free air too, that free-air wind shear does not use the bank angle, and they no longer repeat measured test differences by hand.
 - RESULT CHANGE. With the automatic device, `time_response`, `indicial_response` and `free_flight` run the time march on the GPU only from 256 bound rings (`GPU_MIN_BOUND_RINGS`) and on the CPU in float64 below. Before, the march work count was compared with the single-solve threshold of the vortex lattice, so almost every march went to the GPU, in float32 with the default precision, although a GPU step has a fixed cost that a small lattice does not recover. Small automatic marches change at the float32 round-off level. `set_device("gpu")` and `set_device("cpu")` do not change.
 
 ## [0.7.0] - 2026-12-05
