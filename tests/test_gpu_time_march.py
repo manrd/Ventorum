@@ -679,3 +679,41 @@ def test_gpu_release_between_steps_frees_and_restores_the_march_state(gpu_device
         return out
 
     assert _march(3) == _march(None)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("h_ground", [None, 0.5])
+def test_gpu_long_march_crosses_the_chunks_and_equals_cpu(gpu_device, h_ground):
+    """A 40-step GPU march with a gust and 128 bound rings equals the CPU march in float64.
+
+    The short parity tests use 8 steps and 32 rings. This case crosses the
+    wake-row chunk (more than 32 wake rows) and the load-point chunk (more
+    than 256 load points) of the GPU wake kernels.
+    """
+    from ventorum.unsteady import timedomain as TD
+
+    ac = _flapped_wing(n_panels=16)
+    st = vt.SolverSettings(solver_type="vlm", n_panels=16, n_chord=4, chord_spacing="uniform")
+    cond = vt.FlightCondition(V_inf=20.0, rho=1.225, alpha=math.radians(4.0), h=h_ground)
+    omega = 2.0 * 0.25 * cond.V_inf / ac.c_ref
+    motion = {"pitch": lambda t: math.radians(2.0) * math.sin(omega * t)}
+    controls = {"flap": lambda t: math.radians(4.0) * math.sin(omega * t + 0.3)}
+    gust = one_minus_cosine(amplitude=1.0, length=4.0, direction="vertical", x_front=0.0)
+    n_steps = 40
+
+    lat = build_lattice(ac, st, collocation="vlm", n_chord=4, chord_spacing="uniform")
+    probe = TD._TimeDomainStepper.from_prescribed(
+        lat, cond, S_ref=ac.S_ref, b_ref=ac.b_ref, c_ref=ac.c_ref, ref_point=ac.ref_point, n_steps=1,
+        backend="numpy",
+    )
+    assert n_steps > 32
+    assert probe.P_load_u_b.shape[0] > 256
+
+    gpu.set_device("cpu")
+    ref = vt.time_response(ac, cond, st, n_steps=n_steps, motion=motion, controls=controls, gust=gust)
+    gpu.set_device("gpu")
+    gpu.set_precision("float64")
+    got = vt.time_response(ac, cond, st, n_steps=n_steps, motion=motion, controls=controls, gust=gust)
+    assert got.device == "gpu"
+    for name in ("CL", "CD", "CY", "Cl", "Cm", "Cn"):
+        _assert_rel_close(getattr(got, name), getattr(ref, name), TOL["float64"], f"{name} (h={h_ground})")
