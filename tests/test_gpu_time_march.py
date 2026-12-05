@@ -661,9 +661,12 @@ def test_gpu_release_between_steps_frees_and_restores_the_march_state(gpu_device
     gpu.set_precision("float64")
     gpu.release()
 
+    flap = np.radians(3.0) * np.sin(np.linspace(0.0, 2.0, 7))
+
     def _march(release_at: int | None) -> list:
         stepper = _TimeDomainStepper.from_prescribed(
             lat, cond, S_ref=ac.S_ref, b_ref=ac.b_ref, c_ref=ac.c_ref, ref_point=ac.ref_point, n_steps=6,
+            controls={"flap": flap},
         )
         out = []
         try:
@@ -672,7 +675,9 @@ def test_gpu_release_between_steps_frees_and_restores_the_march_state(gpu_device
                     held = RK.device_bytes()
                     assert held > 0
                     assert gpu.release() >= held
+                    # A byte count does not upload the released state again.
                     assert RK.device_bytes() == 0
+                    assert stepper._gpu_state._host is not None
                 out.append(stepper.advance_prescribed(step).CL)
         finally:
             stepper.release_gpu()

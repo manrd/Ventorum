@@ -184,6 +184,25 @@ def _select_time_device(
     return "cpu", "float64", []
 
 
+def _gpu_step_scoped(method: Callable[..., Any]) -> Callable[..., Any]:
+    """Run a stepper method that reads or writes the GPU state as one step.
+
+    A release of the GPU data from another thread then waits until the
+    method ends, so it never copies a half-written state.
+    """
+    import functools
+
+    @functools.wraps(method)
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        state = getattr(self, "_gpu_state", None)
+        if state is None:
+            return method(self, *args, **kwargs)
+        with state.step_scope():
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
 class _TimeDomainGPUState:
     """Registered container for CUDA arrays held by one :class:`_TimeDomainStepper`.
 
@@ -249,21 +268,27 @@ class _TimeDomainGPUState:
         """Copy the storages to the host, drop the device arrays and return freed bytes [B]."""
         import torch
 
+        from ventorum.gpu import ring_kernels as RK
+
         freed = self.device_bytes()
         storages: dict[int, Any] = {}
-        host: dict[str, Any] = {}
-        for key, val in self._tensors.items():
+
+        def to_host(val: Any) -> Any:
             if isinstance(val, torch.Tensor) and val.is_cuda:
                 st = val.untyped_storage()
                 ptr = int(st.data_ptr())
                 if ptr not in storages:
                     storages[ptr] = st.cpu()
-                host[key] = (ptr, val.dtype, int(val.storage_offset()), tuple(val.shape), tuple(val.stride()))
-            else:
-                host[key] = ("value", val)
-        self._host = host
+                return ("tensor", ptr, val.dtype, int(val.storage_offset()), tuple(val.shape), tuple(val.stride()))
+            if isinstance(val, (list, tuple)):
+                return ("list" if isinstance(val, list) else "tuple", [to_host(v) for v in val])
+            return ("value", val)
+
+        self._host = {key: to_host(val) for key, val in self._tensors.items()}
         self._host_storages = storages
         self._tensors = {}
+        # No device data are left: a byte count must not upload them again.
+        RK.unregister_device_holder(self)
         return freed
 
     def _upload_from_host(self) -> None:
@@ -275,15 +300,20 @@ class _TimeDomainGPUState:
 
         dev = engine._dev()
         dev_storages = {ptr: st.to(device=dev) for ptr, st in self._host_storages.items()}
-        tensors: dict[str, Any] = {}
+
+        def from_host(meta: Any) -> Any:
+            kind = meta[0]
+            if kind == "tensor":
+                _, ptr, dtype, offset, shape, stride = meta
+                return torch.empty((0,), dtype=dtype, device=dev).set_(dev_storages[ptr], offset, shape, stride)
+            if kind == "list":
+                return [from_host(m) for m in meta[1]]
+            if kind == "tuple":
+                return tuple(from_host(m) for m in meta[1])
+            return meta[1]
+
         assert self._host is not None
-        for key, meta in self._host.items():
-            if meta[0] == "value":
-                tensors[key] = meta[1]
-                continue
-            ptr, dtype, offset, shape, stride = meta
-            tensors[key] = torch.empty((0,), dtype=dtype, device=dev).set_(dev_storages[ptr], offset, shape, stride)
-        self._tensors = tensors
+        self._tensors = {key: from_host(meta) for key, meta in self._host.items()}
         self._host = None
         self._host_storages = {}
         RK.register_device_holder(self)
@@ -3148,6 +3178,7 @@ class _TimeDomainStepper:
         idx_min = int(np.argmin(heights))
         return float(heights[idx_min]), pts_s[idx_min].copy()
 
+    @_gpu_step_scoped
     def save_state(self) -> _StepperState:
         """Return a snapshot of the mutable time-marching state before the current step."""
         s = self.step
@@ -3182,6 +3213,7 @@ class _TimeDomainStepper:
             ),
         )
 
+    @_gpu_step_scoped
     def restore_state(self, saved: _StepperState) -> None:
         """Restore the time-marching state to *saved* so step ``saved.step`` can be repeated."""
         s = int(saved.step)
@@ -4303,6 +4335,7 @@ class _TimeDomainStepper:
             M_tot=M_tot,
         )
 
+    @_gpu_step_scoped
     def gamma_bound(self) -> np.ndarray:
         """Return bound ring circulations of the last completed step [m^2/s], shape ``(n_panels,)``."""
         if self._gpu_state is not None:
@@ -4314,6 +4347,7 @@ class _TimeDomainStepper:
             return np.zeros(self.n_panels, dtype=np.float64)
         return self.prev_gamma.copy()
 
+    @_gpu_step_scoped
     def gamma_wake(self, n_marched: int | None = None) -> np.ndarray:
         """Return wake ring circulations [m^2/s], shape ``(n_marched, n_strips)`` (newest row first)."""
         nw = max(self.step - 1, 0) if n_marched is None else int(n_marched)
@@ -4324,6 +4358,7 @@ class _TimeDomainStepper:
         assert self.wake_gamma_buf is not None
         return self.wake_gamma_buf[:nw][::-1].copy()
 
+    @_gpu_step_scoped
     def wake_corners(self, n_marched: int | None = None) -> np.ndarray:
         """Return wake ring corners [m], shape ``(n_marched, n_strips, 4, 3)`` (newest row first)."""
         nw = max(self.step - 1, 0) if n_marched is None else int(n_marched)
