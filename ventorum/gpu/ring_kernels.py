@@ -962,7 +962,18 @@ def _pairs_or_dummy(t64: torch.Tensor, is32: bool) -> tuple[torch.Tensor, torch.
     return z, z
 
 
+# Answers of _has_active_poly for device side-count tensors. The key is the
+# id of the tensor; the entry keeps a weak reference to check that the tensor
+# is the same object (an id can be reused after the tensor is freed) and the
+# version counter (an in-place change gives a new answer). A march calls the
+# ring kernels several times per step with the same side counts, and each
+# device answer costs one host synchronisation.
+_ACTIVE_POLY_CACHE: dict[int, tuple] = {}
+_ACTIVE_POLY_CACHE_MAX = 64
+
+
 def _has_active_poly(n: int, side_nodes, side_counts) -> bool:
+    """Return True when some ring has bent side-edge nodes (polyline side edges)."""
     if side_nodes is None and side_counts is None:
         return False
     if side_nodes is None or side_counts is None:
@@ -970,7 +981,17 @@ def _has_active_poly(n: int, side_nodes, side_counts) -> bool:
     if n == 0 or int(side_nodes.shape[2]) == 0:
         return False
     if isinstance(side_counts, torch.Tensor):
-        return bool((side_counts > 0).any().item())
+        version = int(side_counts._version)
+        with _registry_lock:
+            hit = _ACTIVE_POLY_CACHE.get(id(side_counts))
+        if hit is not None and hit[0]() is side_counts and hit[1] == version:
+            return hit[2]
+        val = bool((side_counts > 0).any().item())
+        with _registry_lock:
+            if len(_ACTIVE_POLY_CACHE) >= _ACTIVE_POLY_CACHE_MAX:
+                _ACTIVE_POLY_CACHE.clear()
+            _ACTIVE_POLY_CACHE[id(side_counts)] = (weakref.ref(side_counts), version, val)
+        return val
     return bool(np.any(np.asarray(side_counts) > 0))
 
 
