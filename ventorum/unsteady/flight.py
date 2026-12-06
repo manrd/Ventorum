@@ -194,9 +194,15 @@ class FreeFlightResult:
         steady state.
     steady_force_imbalance, steady_moment_imbalance : numpy.ndarray
         Net force ``F_aero + F_grav`` [N] and net moment about the centre of
-        gravity [N m] of the steady vortex-lattice load of the mean state
-        (the load of ``base``, with the induced drag ``CDi``), without
-        thrust, in the inertial frame, shape ``(3,)``.
+        gravity [N m] of the steady load of the mean state, without thrust,
+        in the inertial frame, shape ``(3,)``. With
+        ``initial_wake="impulsive"`` the steady load is the steady
+        vortex-lattice load (the load of ``base``, with the induced drag
+        ``CDi``). With ``initial_wake="steady"`` it is the steady load of the
+        ring march itself: the ``t = 0`` load at the mean pose with the
+        steady starting wake. The two differ by the model difference between
+        the steady horseshoe lattice and the ring lattice (small, of the order
+        of the mesh error).
     steady_force_imbalance_body, steady_moment_imbalance_body : numpy.ndarray
         The same steady net force [N] and moment [N m] in body axes at the
         mean pose, shape ``(3,)``. A constant thrust equal to minus these
@@ -793,8 +799,11 @@ def free_flight(
     ``initial_wake="impulsive"``, the body moves a little during the starting
     transient and returns towards the mean state when the motion is stable.
     With ``initial_wake="steady"``, the march starts from the steady flow of
-    the mean state, so the trimmed body stays at rest from ``t = 0`` and a
-    disturbance can start at ``t = 0``.
+    the mean state and the steady imbalance is that of the ring march itself,
+    so the trimmed body stays near rest from ``t = 0`` and a disturbance can
+    start at ``t = 0``. A small drift remains: the far end of the finite
+    starting wake moves aft with the march and changes the induced flow a
+    little. A longer ``initial_wake_length`` makes it smaller.
     """
     if (t_end is None) == (n_steps is None):
         raise InputError("Give exactly one of t_end [s] or n_steps (not both and not neither).")

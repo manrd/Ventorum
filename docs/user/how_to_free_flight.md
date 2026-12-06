@@ -27,7 +27,7 @@ The inertial frame is the mean-flight frame. It translates at the constant mean 
 
 The march starts impulsively: there is no wake at t = 0, and the starting wake forms over the first chord lengths of travel. The load at t = 0 is therefore not the steady load. On the wing-tail aircraft of `examples/15_free_flight.py` at alpha = 2 deg with 8 chordwise panels, CL is 0.046 at t = 0 and the steady CL is 0.160. Do not trim with `initial_force_imbalance_body`: it cancels the load at t = 0 only.
 
-To trim the mean state, use the steady imbalance. `steady_force_imbalance_body` and `steady_moment_imbalance_body` are the steady vortex-lattice load of the mean state (with the induced drag `CDi`) plus the weight, about the centre of gravity, in body axes, without thrust. A constant thrust equal to minus these values trims the mean state:
+To trim the mean state, use the steady imbalance. `steady_force_imbalance_body` and `steady_moment_imbalance_body` are the steady load of the mean state plus the weight, about the centre of gravity, in body axes, without thrust. With the default impulsive start, the steady load is the steady vortex-lattice load (with the induced drag `CDi`). With `initial_wake="steady"`, it is the steady load of the ring march itself at t = 0, so the trim is exact for that march; a small drift from the far end of the finite starting wake remains (a longer `initial_wake_length` makes it smaller). Use the same `initial_wake` in the probe run and in the trimmed run. A constant thrust equal to minus these values trims the mean state:
 
 ```python
 import numpy as np

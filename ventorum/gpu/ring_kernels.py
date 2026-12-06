@@ -68,6 +68,7 @@ import warp as wp
 
 from ventorum.gpu import engine
 from ventorum.gpu import memory as gpu_memory
+from ventorum.unsteady.tail import _n_wave_panels
 
 _INV_4PI = 1.0 / (4.0 * math.pi)
 _FLOORS = {"float64": 1e-300, "float32": 1e-30}
@@ -961,7 +962,18 @@ def _pairs_or_dummy(t64: torch.Tensor, is32: bool) -> tuple[torch.Tensor, torch.
     return z, z
 
 
+# Answers of _has_active_poly for device side-count tensors. The key is the
+# id of the tensor; the entry keeps a weak reference to check that the tensor
+# is the same object (an id can be reused after the tensor is freed) and the
+# version counter (an in-place change gives a new answer). A march calls the
+# ring kernels several times per step with the same side counts, and each
+# device answer costs one host synchronisation.
+_ACTIVE_POLY_CACHE: dict[int, tuple] = {}
+_ACTIVE_POLY_CACHE_MAX = 64
+
+
 def _has_active_poly(n: int, side_nodes, side_counts) -> bool:
+    """Return True when some ring has bent side-edge nodes (polyline side edges)."""
     if side_nodes is None and side_counts is None:
         return False
     if side_nodes is None or side_counts is None:
@@ -969,7 +981,17 @@ def _has_active_poly(n: int, side_nodes, side_counts) -> bool:
     if n == 0 or int(side_nodes.shape[2]) == 0:
         return False
     if isinstance(side_counts, torch.Tensor):
-        return bool((side_counts > 0).any().item())
+        version = int(side_counts._version)
+        with _registry_lock:
+            hit = _ACTIVE_POLY_CACHE.get(id(side_counts))
+        if hit is not None and hit[0]() is side_counts and hit[1] == version:
+            return hit[2]
+        val = bool((side_counts > 0).any().item())
+        with _registry_lock:
+            if len(_ACTIVE_POLY_CACHE) >= _ACTIVE_POLY_CACHE_MAX:
+                _ACTIVE_POLY_CACHE.clear()
+            _ACTIVE_POLY_CACHE[id(side_counts)] = (weakref.ref(side_counts), version, val)
+        return val
     return bool(np.any(np.asarray(side_counts) > 0))
 
 
@@ -1408,6 +1430,8 @@ def _graded_segment_nodes_gpu(
     centers: torch.Tensor,
     scales: torch.Tensor,
     quad: dict,
+    kappa: float = 0.0,
+    n_wave: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return graded nodes and weights [m] on ``[0, xi_0]`` on CUDA.
 
@@ -1416,7 +1440,11 @@ def _graded_segment_nodes_gpu(
     n = int(xi_0.shape[0])
     end = xi_0.unsqueeze(-1)
     clipped = torch.minimum(torch.clamp(centers, min=0.0), end)
-    bp, _ = torch.sort(torch.cat([torch.zeros_like(end), clipped, end], dim=1), dim=1)
+    parts = [torch.zeros_like(end), clipped, end]
+    if n_wave > 1:
+        cuts = torch.arange(1, n_wave, dtype=torch.float64, device=xi_0.device) * (2.0 / kappa)
+        parts.append(torch.minimum(cuts.unsqueeze(0), end))
+    bp, _ = torch.sort(torch.cat(parts, dim=1), dim=1)
     lo = bp[:, :-1]
     hi = bp[:, 1:]
     half = 0.5 * (hi - lo)
@@ -1597,7 +1625,9 @@ def _tail_velocity_single_gpu(
                 )
                 n_neg = int(fields[0].shape[0])
                 res = [torch.empty(n_neg, dtype=torch.complex128, device=dev) for _ in range(4)]
-                batch = max(1, _TAIL_CHUNK_BYTES // (4 * 64 * 16))
+                xi_0_all = _segment_layout_gpu(*fields[:7], fields[10], fields[11])[0]
+                n_wave = _n_wave_panels(kappa, xi_0_all.cpu().numpy())
+                batch = max(1, _TAIL_CHUNK_BYTES // (4 * 64 * (3 + n_wave) * 16))
                 for j0 in range(0, n_neg, batch):
                     j1 = min(n_neg, j0 + batch)
                     aL, aR, r2L, r2R, v0s, v01, v1s, tL, tR, dus, rc2_n, sp = (
@@ -1606,7 +1636,7 @@ def _tail_velocity_single_gpu(
                     xi_0, pad, centers, scales = _segment_layout_gpu(
                         aL, aR, r2L, r2R, v0s, v01, v1s, rc2_n, sp,
                     )
-                    xi_q, w_q = _graded_segment_nodes_gpu(xi_0, centers, scales, quad)
+                    xi_q, w_q = _graded_segment_nodes_gpu(xi_0, centers, scales, quad, kappa, n_wave)
                     part1 = _real_segment_integrals_gpu(
                         aL, aR, r2L, r2R, v0s, v01, v1s, tL, tR, dus, xi_q, w_q, kappa, rc2_n,
                     )
@@ -1988,7 +2018,9 @@ def _displaced_tail_velocity_single_gpu(
                     )
                     n_neg = int(fields[1].shape[0])
                     v_n = torch.empty((n_neg, 3), dtype=torch.complex128, device=dev)
-                    batch = max(1, _TAIL_CHUNK_BYTES // (4 * 64 * 16))
+                    xi_0_all = -fields[1] + torch.maximum(torch.sqrt(fields[2] + fields[5]), fields[6])
+                    n_wave = _n_wave_panels(kappa, xi_0_all.cpu().numpy())
+                    batch = max(1, _TAIL_CHUNK_BYTES // (4 * 64 * (1 + n_wave) * 16))
                     for j0 in range(0, n_neg, batch):
                         j1 = min(n_neg, j0 + batch)
                         r_j, a_j, rho2_j, d_j, u_j, rc2_j, sp_j = (f[j0:j1] for f in fields)
@@ -1996,7 +2028,7 @@ def _displaced_tail_velocity_single_gpu(
                         pad = torch.maximum(scale, sp_j)
                         xi_0 = -a_j + pad
                         xi_q, w_q = _graded_segment_nodes_gpu(
-                            xi_0, -a_j.unsqueeze(-1), scale.unsqueeze(-1), quad,
+                            xi_0, -a_j.unsqueeze(-1), scale.unsqueeze(-1), quad, kappa, n_wave,
                         )
                         v_seg = _displaced_ray_real_seg_gpu(
                             r_j, a_j, rho2_j, d_j, u_j, xi_q, w_q, kappa, L_w, rc2_j,

@@ -55,7 +55,7 @@ def _harmonic_reference(kappa: float, n_fine: int = 8000) -> np.ndarray:
     return v_near + v_far * np.exp(-1j * kappa * (_X_CUT - 3.75))
 
 
-@pytest.mark.parametrize("k", [1e-3, 0.05, 0.2, 1.0])
+@pytest.mark.parametrize("k", [1e-3, 0.05, 0.2, 1.0, 4.0])
 def test_harmonic_tail_aft_points_match_fine_ring_sum(k):
     """The harmonic tail at aft points agrees with a fine ring sum to 1e-4."""
     kappa = 2.0 * k / 0.75

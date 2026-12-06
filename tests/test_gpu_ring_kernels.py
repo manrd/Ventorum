@@ -848,3 +848,23 @@ def test_gpu_dynamic_derivatives_controls_equals_cpu(gpu_device, precision, h_gr
         assert np.max(np.abs(a - b)) <= tol * scale
 
 
+
+
+@pytest.mark.gpu
+def test_active_poly_answer_follows_the_tensor_and_its_changes(gpu_device):
+    """The cached polyline answer is per tensor object and follows in-place changes."""
+    import torch
+
+    from ventorum.gpu import ring_kernels as RK
+
+    nodes = torch.zeros((2, 2, 3, 3), dtype=torch.float64, device="cuda")
+    counts = torch.zeros((2, 2), dtype=torch.int32, device="cuda")
+    assert RK._has_active_poly(2, nodes, counts) is False
+    counts[0, 1] = 2
+    assert RK._has_active_poly(2, nodes, counts) is True
+    other = torch.zeros((2, 2), dtype=torch.int32, device="cuda")
+    assert RK._has_active_poly(2, nodes, other) is False
+    del counts
+    fresh = torch.zeros((2, 2), dtype=torch.int32, device="cuda")
+    fresh[1, 0] = 1
+    assert RK._has_active_poly(2, nodes, fresh) is True

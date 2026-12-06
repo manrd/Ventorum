@@ -238,6 +238,25 @@ def _select_time_device(
     return "cpu", "float64", []
 
 
+def _gpu_step_scoped(method: Callable[..., Any]) -> Callable[..., Any]:
+    """Run a stepper method that reads or writes the GPU state as one step.
+
+    A release of the GPU data from another thread then waits until the
+    method ends, so it never copies a half-written state.
+    """
+    import functools
+
+    @functools.wraps(method)
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        state = getattr(self, "_gpu_state", None)
+        if state is None:
+            return method(self, *args, **kwargs)
+        with state.step_scope():
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
 class _TimeDomainGPUState:
     """Registered container for CUDA arrays held by one :class:`_TimeDomainStepper`.
 
@@ -303,21 +322,27 @@ class _TimeDomainGPUState:
         """Copy the storages to the host, drop the device arrays and return freed bytes [B]."""
         import torch
 
+        from ventorum.gpu import ring_kernels as RK
+
         freed = self.device_bytes()
         storages: dict[int, Any] = {}
-        host: dict[str, Any] = {}
-        for key, val in self._tensors.items():
+
+        def to_host(val: Any) -> Any:
             if isinstance(val, torch.Tensor) and val.is_cuda:
                 st = val.untyped_storage()
                 ptr = int(st.data_ptr())
                 if ptr not in storages:
                     storages[ptr] = st.cpu()
-                host[key] = (ptr, val.dtype, int(val.storage_offset()), tuple(val.shape), tuple(val.stride()))
-            else:
-                host[key] = ("value", val)
-        self._host = host
+                return ("tensor", ptr, val.dtype, int(val.storage_offset()), tuple(val.shape), tuple(val.stride()))
+            if isinstance(val, (list, tuple)):
+                return ("list" if isinstance(val, list) else "tuple", [to_host(v) for v in val])
+            return ("value", val)
+
+        self._host = {key: to_host(val) for key, val in self._tensors.items()}
         self._host_storages = storages
         self._tensors = {}
+        # No device data are left: a byte count must not upload them again.
+        RK.unregister_device_holder(self)
         return freed
 
     def _upload_from_host(self) -> None:
@@ -329,15 +354,20 @@ class _TimeDomainGPUState:
 
         dev = engine._dev()
         dev_storages = {ptr: st.to(device=dev) for ptr, st in self._host_storages.items()}
-        tensors: dict[str, Any] = {}
+
+        def from_host(meta: Any) -> Any:
+            kind = meta[0]
+            if kind == "tensor":
+                _, ptr, dtype, offset, shape, stride = meta
+                return torch.empty((0,), dtype=dtype, device=dev).set_(dev_storages[ptr], offset, shape, stride)
+            if kind == "list":
+                return [from_host(m) for m in meta[1]]
+            if kind == "tuple":
+                return tuple(from_host(m) for m in meta[1])
+            return meta[1]
+
         assert self._host is not None
-        for key, meta in self._host.items():
-            if meta[0] == "value":
-                tensors[key] = meta[1]
-                continue
-            ptr, dtype, offset, shape, stride = meta
-            tensors[key] = torch.empty((0,), dtype=dtype, device=dev).set_(dev_storages[ptr], offset, shape, stride)
-        self._tensors = tensors
+        self._tensors = {key: from_host(meta) for key, meta in self._host.items()}
         self._host = None
         self._host_storages = {}
         RK.register_device_holder(self)
@@ -449,6 +479,61 @@ def _move_wing_geometry_gpu(
         else x_ref_g[None, None, None, :] + (side_nodes_b_g - rp_g[None, None, None, :]) @ rt
     )
     return cp_g, normal_bc_g, corners_g, te_left_g, te_right_g, side_nodes_g
+
+
+def _strip_gather_index(strip_of: np.ndarray, n_strips: int) -> np.ndarray:
+    """Return a padded gather index that sums values per strip in a fixed order.
+
+    Parameters
+    ----------
+    strip_of : numpy.ndarray
+        Strip index of each value, shape ``(n,)``.
+    n_strips : int
+        Number of strips.
+
+    Returns
+    -------
+    numpy.ndarray
+        Index array of shape ``(n_strips, max_count)``. Row ``s`` holds the
+        positions of the values of strip ``s`` in ascending order. The
+        padding entries point to position ``n``, which holds a zero (see
+        :func:`_strip_sum_gpu`).
+    """
+    strip_of = np.asarray(strip_of, dtype=np.int64)
+    n = strip_of.shape[0]
+    counts = np.bincount(strip_of, minlength=n_strips)
+    width = max(int(counts.max()) if counts.size else 0, 1)
+    out = np.full((n_strips, width), n, dtype=np.int64)
+    order = np.argsort(strip_of, kind="stable")
+    starts = np.concatenate([[0], np.cumsum(counts)[:-1]])
+    col = np.arange(n) - np.repeat(starts, counts)
+    out[strip_of[order], col] = order
+    return out
+
+
+def _strip_sum_gpu(values_g: Any, gather_g: Any) -> Any:
+    """Sum CUDA values per strip in a fixed order (same result on every run).
+
+    ``index_add_`` on a CUDA tensor adds with atomic operations, whose order
+    changes from run to run, so the last bits of a strip sum change. A gather
+    into a padded table and a row sum add in the same order every time.
+
+    Parameters
+    ----------
+    values_g : torch.Tensor
+        Values to sum, shape ``(n,)`` (for example strip lift [N]).
+    gather_g : torch.Tensor
+        Padded gather index from :func:`_strip_gather_index` on the same device.
+
+    Returns
+    -------
+    torch.Tensor
+        Sum per strip, shape ``(n_strips,)``, in the unit of *values_g*.
+    """
+    import torch
+
+    padded = torch.cat([values_g, values_g.new_zeros(1)])
+    return padded[gather_g].sum(dim=1)
 
 
 def _rings_to_horseshoe_gpu(gamma_rings_g: Any, n_chord: int) -> Any:
@@ -2866,8 +2951,12 @@ class _TimeDomainStepper:
         st["wake_conv"] = engine._f64(self.wake_conv)
         st["v_base_wake"] = engine._f64(self.v_base_wake)
         st["te_idx"] = torch.as_tensor(self.te_idx, dtype=torch.int64, device=dev)
-        st["eval_strips"] = torch.as_tensor(self.eval_strips, dtype=torch.int64, device=dev)
-        st["panel_strip"] = torch.as_tensor(rings.panel_strip, dtype=torch.int64, device=dev)
+        st["eval_strip_gather"] = torch.as_tensor(
+            _strip_gather_index(self.eval_strips, n_s), dtype=torch.int64, device=dev,
+        )
+        st["panel_strip_gather"] = torch.as_tensor(
+            _strip_gather_index(rings.panel_strip, n_s), dtype=torch.int64, device=dev,
+        )
         st["seg_scale"] = engine._f64(self.seg_scale)
         st["g_norm"] = None if self.ground is None else engine._f64(self.ground.normal)
         st["side_counts"] = (
@@ -3236,6 +3325,7 @@ class _TimeDomainStepper:
         idx_min = int(np.argmin(heights))
         return float(heights[idx_min]), pts_s[idx_min].copy()
 
+    @_gpu_step_scoped
     def save_state(self) -> _StepperState:
         """Return a snapshot of the mutable time-marching state before the current step."""
         s = self.step
@@ -3271,6 +3361,7 @@ class _TimeDomainStepper:
             ),
         )
 
+    @_gpu_step_scoped
     def restore_state(self, saved: _StepperState) -> None:
         """Restore the time-marching state to *saved* so step ``saved.step`` can be repeated."""
         s = int(saved.step)
@@ -4104,7 +4195,6 @@ class _TimeDomainStepper:
 
         assert self._gpu_state is not None
         st = self._gpu_state.tensors
-        dev = engine._dev()
         prec = self.precision
 
         step = self.step
@@ -4491,8 +4581,7 @@ class _TimeDomainStepper:
         F_seg_g = (self.rho * g_all_g * st["seg_scale"])[:, None] * torch.linalg.cross(V_eff_g, seg_vec_g, dim=-1)
         F_tot_g = torch.sum(F_seg_g, dim=0)
         M_tot_g = torch.sum(torch.linalg.cross(arm_all_g, F_seg_g, dim=-1), dim=0)
-        s_lift_g = torch.zeros(self.n_strips, dtype=torch.float64, device=dev)
-        s_lift_g.index_add_(0, st["eval_strips"], F_seg_g @ st["L_0"])
+        s_lift_g = _strip_sum_gpu(F_seg_g @ st["L_0"], st["eval_strip_gather"])
 
         if step >= 2:
             dG_dt_g: torch.Tensor | None = (
@@ -4511,7 +4600,7 @@ class _TimeDomainStepper:
                 M_tot_g = M_tot_g + torch.sum(coef_am_g[:, None] * area_moment_vec_g, dim=0)
             else:
                 M_tot_g = M_tot_g + torch.sum(torch.linalg.cross(arm_ring_g, F_am_g, dim=-1), dim=0)
-            s_lift_g.index_add_(0, st["panel_strip"], F_am_g @ st["L_0"])
+            s_lift_g = s_lift_g + _strip_sum_gpu(F_am_g @ st["L_0"], st["panel_strip_gather"])
 
         if self.te_correction and n_active >= 1:
             V_bound_te_b_g = st["V_bound_te_b"]
@@ -4640,6 +4729,7 @@ class _TimeDomainStepper:
             M_tot=M_tot,
         )
 
+    @_gpu_step_scoped
     def gamma_bound(self) -> np.ndarray:
         """Return bound ring circulations of the last completed step [m^2/s], shape ``(n_panels,)``."""
         if self._gpu_state is not None:
@@ -4651,6 +4741,7 @@ class _TimeDomainStepper:
             return np.zeros(self.n_panels, dtype=np.float64)
         return self.prev_gamma.copy()
 
+    @_gpu_step_scoped
     def gamma_wake(self, n_marched: int | None = None) -> np.ndarray:
         """Return wake ring circulations [m^2/s], shape ``(n_wake_rows, n_strips)`` (newest row first)."""
         base_w = self.n_initial_wake if self._steady_wake_ready else 0
@@ -4662,6 +4753,7 @@ class _TimeDomainStepper:
         assert self.wake_gamma_buf is not None
         return self.wake_gamma_buf[:nw][::-1].copy()
 
+    @_gpu_step_scoped
     def wake_corners(self, n_marched: int | None = None) -> np.ndarray:
         """Return wake ring corners [m], shape ``(n_wake_rows, n_strips, 4, 3)`` (newest row first)."""
         base_w = self.n_initial_wake if self._steady_wake_ready else 0
