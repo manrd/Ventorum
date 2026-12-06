@@ -559,14 +559,18 @@ def _condition_value(res: Any) -> float | None:
 def _check_call_work(estimate: int, hint: str) -> None:
     """Refuse a call whose estimated work is above MAX_CALL_WORK.
 
-    The work of one solve of N panels is N^2 units. The estimate is
-    the sum over all solves of the call. The error type is
+    The work unit is one evaluation of an influence kernel for one
+    target and one source element: the assembly of one solve of N panels
+    is N^2 units. The unsteady estimates also count the wake kernel
+    pairs and the LU factorisations (see :func:`_time_march_work` and
+    :func:`_harmonic_work`). The estimate is the sum over all solves of
+    the call. The error type is
     ``invalid_input``. The message gives the estimate, the budget and
     the input that reduces the work most.
     """
     if int(estimate) > int(MAX_CALL_WORK):
         raise InputError(
-            f"The estimated work is {int(estimate)} units (sum of N^2 over all planned solves), "
+            f"The estimated work is {int(estimate)} units (influence kernel evaluations of all planned solves), "
             f"above the budget {int(MAX_CALL_WORK)} units. "
             f"Reduce the work with {hint}.")
 
@@ -3597,18 +3601,20 @@ def dynamic_derivatives(
     _check_method(ac, sett.solver_type, sett.wake_alignment, c["h_m"] is not None)
     fc = make_flight_condition(c)
 
-    n_work_solves = 1 + len(k_list)
+    def _dd_work(s: SolverSettings) -> int:
+        return _harmonic_work(ac, s, fc, n_k=len(k_list), wake_chords=wc, n_controls=len(ctrl_list))
+
     sett, fit = _fit_span(
         ac,
         sett,
         settings,
         lambda s: _planned_panels(ac, s, fc, cap=False),
-        lambda s: n_work_solves * (_planned_panels(ac, s, fc) ** 2),
+        _dd_work,
     )
     strips = _check_mesh(ac, sett)
     _check_call_work(
-        n_work_solves * (_planned_panels(ac, sett, fc) ** 2),
-        "fewer reduced frequencies k or fewer panels (smaller n_panels or n_chord)",
+        _dd_work(sett),
+        "fewer reduced frequencies k, a shorter wake_chords, fewer controls or fewer panels (smaller n_panels or n_chord)",
     )
     case_sett = _case_settings(ac, sett, strips, fc)
 
@@ -3838,6 +3844,51 @@ def _parse_initial_wake(
     return mode, length_val
 
 
+#: Floating-point operations of one ring-pair evaluation of the vortex-ring
+#: kernels (four Biot-Savart segments of about 50 operations each). It
+#: converts the cost of an LU factorisation (N^3 / 3 operations) into the
+#: work unit of the budget (one kernel pair evaluation, see
+#: :func:`_check_call_work`).
+_RING_PAIR_FLOPS = 200.0
+
+#: Kernel pair evaluations of one time step per bound ring per active wake
+#: ring (wake on the collocation points, the load points and the trailing
+#: edge). Counted once from the kernel calls of the time march.
+_TIME_MARCH_PAIRS_PER_RING = 3.5
+#: Extra pair evaluations per bound ring per active wake ring of one time
+#: step when the aircraft has a control surface (the flap rig kernels).
+_TIME_MARCH_CONTROL_PAIRS = 1.5
+#: Kernel pair evaluations per bound ring pair when the bound influences are
+#: evaluated again (the bound matrix and the bound velocity at the load
+#: points). This happens once, or at each step in ground effect or with a
+#: control surface.
+_TIME_MARCH_BOUND_PAIRS = 4.0
+#: Factor of the ground images on the kernel pair evaluations of a time
+#: march (the image wake and the image bound rings).
+_TIME_MARCH_GROUND_FACTOR = 2.3
+
+#: Kernel pair evaluations of the harmonic solver per bound ring per
+#: discrete wake ring at a loaded mean state (wake influence, wake load
+#: matrices and loaded-mean-state geometry derivatives). An unloaded state
+#: needs about 1.2; the estimate assumes a loaded state (an upper bound).
+_HARMONIC_LOADED_PAIRS = 40.0
+#: Extra harmonic pair evaluations per control mode per bound ring per wake
+#: ring at a loaded mean state.
+_HARMONIC_CONTROL_PAIRS = 45.0
+#: Factor of the ground images on the harmonic pair evaluations.
+_HARMONIC_GROUND_FACTOR = 2.1
+
+
+def _lu_work(n: int) -> float:
+    """Return the budget work of one LU factorisation of an *n* x *n* matrix."""
+    return float(n) ** 3 / (3.0 * _RING_PAIR_FLOPS)
+
+
+def _has_controls(ac: Aircraft) -> bool:
+    """Return True when a surface of *ac* has a control surface."""
+    return any(getattr(srf, "controls", None) for srf in ac.surfaces)
+
+
 def _mean_te_panel_length(ac: Aircraft, sett: SolverSettings, n_chord: int) -> float:
     """Return the strip-width-weighted mean trailing-edge panel length [m] of the planned lattice.
 
@@ -3857,6 +3908,41 @@ def _mean_te_panel_length(ac: Aircraft, sett: SolverSettings, n_chord: int) -> f
     return float(np.sum(width * dx_te) / np.sum(width))
 
 
+def _harmonic_work(
+    ac: Aircraft,
+    sett: SolverSettings,
+    fc: FlightCondition,
+    *,
+    n_k: int,
+    wake_chords: float,
+    n_controls: int,
+) -> int:
+    """Estimate the work of a harmonic dynamic-derivative call in budget units (kernel pair evaluations).
+
+    The discrete wake has ``n_rows = wake_chords * c_ref / dx_w`` rows of
+    ``n_strips`` rings, with ``dx_w`` the mean trailing-edge panel length of
+    the planned lattice [m]. The wake influence, the wake load matrices and
+    the loaded-mean-state geometry derivatives take about
+    ``_HARMONIC_LOADED_PAIRS`` pairs per bound ring per wake ring, plus
+    ``_HARMONIC_CONTROL_PAIRS`` per control mode; ground effect multiplies
+    them by ``_HARMONIC_GROUND_FACTOR``. The estimate assumes a loaded mean
+    state (an upper bound). Each reduced frequency, the ``k = 0`` limit and
+    the small-frequency probe add a solve (``N^2``), and two LU
+    factorisations of the bound matrix are made once.
+    """
+    n_strips = _strip_count(ac, sett)
+    n_bound = _planned_panels(ac, sett, fc)
+    n_chord = max(1, n_bound // max(n_strips, 1))
+    dx_w = _mean_te_panel_length(ac, sett, n_chord)
+    n_rows = max(1, int(round(float(wake_chords) * float(ac.c_ref) / dx_w)))
+    n_wake = n_rows * n_strips
+    g = _HARMONIC_GROUND_FACTOR if fc.h is not None else 1.0
+    per_ring = _HARMONIC_LOADED_PAIRS + _HARMONIC_CONTROL_PAIRS * int(n_controls)
+    pairs = g * per_ring * float(n_bound) * n_wake
+    solves = (int(n_k) + 2) * float(n_bound) ** 2 + 2.0 * _lu_work(n_bound)
+    return int(math.ceil(pairs + solves))
+
+
 def _time_march_work(
     ac: Aircraft,
     sett: SolverSettings,
@@ -3867,8 +3953,23 @@ def _time_march_work(
     dt_s: float | None,
     initial_wake: str = "impulsive",
     initial_wake_length_m: float | None = None,
+    n_marches: int = 1,
 ) -> int:
-    """Estimate time-domain work as ``n_steps * n_bound * n_wake`` (``n_wake = (n0 + n_steps) * n_strips``).
+    """Estimate the work of a time march in budget units (kernel pair evaluations).
+
+    Each step evaluates the active wake (``n0 + step`` rows of ``n_strips``
+    rings) on the bound rings, the load points and the trailing edge:
+    ``_TIME_MARCH_PAIRS_PER_RING`` pairs per bound ring per wake ring, plus
+    ``_TIME_MARCH_CONTROL_PAIRS`` when the aircraft has a control surface.
+    The sum over the steps is ``n_bound * n_strips * (ns * n0 +
+    ns (ns + 1) / 2)``. Ground effect multiplies the pairs by
+    ``_TIME_MARCH_GROUND_FACTOR`` (the images). A steady starting wake adds
+    its ``n0`` rows once. The bound influences (``_TIME_MARCH_BOUND_PAIRS``
+    pairs per bound ring pair) and the LU factorisation of the bound matrix
+    (:func:`_lu_work`) are made once, or at each step in ground effect or
+    with a control surface. The
+    result is for *n_marches* marches (two for an indicial response at a
+    loaded mean state).
 
     The default time step is the one of the solver: the strip-width-weighted
     mean trailing-edge panel length of the planned lattice [m] divided by
@@ -3896,8 +3997,16 @@ def _time_march_work(
         )
         dx_w_est = float(fc.V_inf) * dt_est
         n0 = max(1, int(math.ceil(L0 / dx_w_est)))
-    n_wake = (n0 + ns) * n_strips
-    return int(ns * n_bound * n_wake)
+    controls = _has_controls(ac)
+    ground = fc.h is not None
+    per_ring = _TIME_MARCH_PAIRS_PER_RING + (_TIME_MARCH_CONTROL_PAIRS if controls else 0.0)
+    g = _TIME_MARCH_GROUND_FACTOR if ground else 1.0
+    wake_ring_steps = float(n_strips) * (float(ns) * n0 + 0.5 * float(ns) * (ns + 1))
+    n_lu = ns + 1 if (ground or controls) else 1
+    pairs = g * float(n_bound) * (
+        per_ring * (wake_ring_steps + float(n0) * n_strips) + _TIME_MARCH_BOUND_PAIRS * n_lu * float(n_bound)
+    )
+    return int(math.ceil(int(n_marches) * (pairs + n_lu * _lu_work(n_bound))))
 
 
 _TIME_RESPONSE_AGENT_CASE_KEYS = (
@@ -4398,11 +4507,12 @@ def indicial_response(
         sett,
         settings,
         lambda s: _planned_panels(ac, s, fc, cap=False),
-        lambda s: _time_march_work(ac, s, fc, n_steps=None, t_end_s=t_end_est, dt_s=None),
+        lambda s: _time_march_work(ac, s, fc, n_steps=None, t_end_s=t_end_est, dt_s=None, n_marches=2),
     )
     strips = _check_mesh(ac, sett)
     case_sett = _case_settings(ac, sett, strips, fc)
-    work_est = _time_march_work(ac, case_sett, fc, n_steps=None, t_end_s=t_end_est, dt_s=None)
+    # A loaded mean state runs a second march without the step (an upper bound).
+    work_est = _time_march_work(ac, case_sett, fc, n_steps=None, t_end_s=t_end_est, dt_s=None, n_marches=2)
     _check_call_work(
         work_est,
         "smaller s_end or fewer panels (smaller n_panels or n_chord)",

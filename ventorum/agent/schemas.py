@@ -58,8 +58,11 @@ MAX_TOTAL_PANELS = 4000
 # Largest half-mesh panel count that the 3D panel tool solves [-].
 MAX_PANEL_PANELS = 15000
 
-# Largest total work of one tool call, in work units. One solve of a
-# lattice with N panels costs N^2 units. The work of a call is the sum
+# Largest total work of one tool call, in work units. One unit is one
+# evaluation of an influence kernel for one target and one source
+# element, so one solve of a lattice with N panels costs N^2 units. The
+# unsteady tools also count their wake kernel evaluations and LU
+# factorisations. The work of a call is the sum
 # over all solves that the call will run (sweep points, heights, mesh
 # levels, batch cases, derivative steps). This is about 12 solves of
 # 4000 panels. A call above this budget is refused before any solve.
@@ -1910,7 +1913,9 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "surfaces and convected gusts or horizontal wind shear. Give exactly one of t_end_s or "
             "n_steps. Optional initial_wake ('impulsive' default, or 'steady' with N0 = ceil(L0 / dx_w) "
             "initial rows, default L0 = max(20 c_ref, 5 b_ref)) starts from rest or from steady flow. "
-            "Work estimate is n_steps * n_bound * n_wake (n_wake = (n_initial_wake + n_steps) * n_strips). "
+            "Work estimate: the wake kernel evaluations of all steps (about 3.5 per bound ring per active "
+            "wake ring per step, more with a control surface and about 2.3 times in ground effect) plus the "
+            "bound influences and LU factorisations. "
             "Vortex-lattice solver only; incompressible flow (Mach <= 0.3); runs on the CPU in float64 or on the GPU (device and precision as set by ventorum.gpu)."
         ),
         "parameters": {
@@ -1975,8 +1980,8 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "while the starting wake forms); set initial_wake='steady' to start from the steady flow "
             "of the mean state so a trimmed body stays at rest from t = 0. A run that reaches the "
             "ground stops with a note. Give exactly one of t_end_s or n_steps. Work estimate is "
-            "max_subiterations (default 20) * n_steps * n_bound * n_wake (n_wake = (n_initial_wake + "
-            "n_steps) * n_strips; worst-case coupling sub-iterations). Vortex-lattice solver only; "
+            "max_subiterations (default 20, the worst-case coupling sub-iterations) times the time-march "
+            "estimate of ventorum_time_response. Vortex-lattice solver only; "
             "incompressible flow (Mach <= 0.3); runs on the CPU in float64 or on the GPU (device and precision as set by ventorum.gpu)."
         ),
         "parameters": {
