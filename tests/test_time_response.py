@@ -1032,3 +1032,32 @@ def test_all_input_checks():
             vt.time_response(ac, cond, st_bad, n_steps=2)
         with pytest.raises(InputError, match="vlm"):
             vt.indicial_response(ac, cond, st_bad, kind="alpha", s_end=2.0)
+
+
+def test_ring_corner_below_ground_is_refused_in_the_time_march():
+    """A vortex ring corner below the ground stops the march, also when all lattice nodes are above it.
+
+    With a flap deflected 30 deg at alpha = 10 deg the ring closure aft of the
+    trailing edge is about 1 cm lower than the lowest lattice node. Before,
+    the march checked the lattice nodes only and gave CL = -22 at h = 0.275 m.
+    """
+    flap = vt.ControlSurface(name="flap", eta_start=0.0, eta_end=1.0, hinge_x_c=0.7, deflection=math.radians(30.0))
+    wing = vt.LiftingSurface(
+        name="wing", semi_span=3.0, n_panels=4, controls=[flap],
+        sections=[vt.WingSection(y_frac=0.0, chord=1.0), vt.WingSection(y_frac=1.0, chord=1.0)],
+    )
+    ac = vt.Aircraft(surfaces=[wing], ref_point=[0.25, 0.0, 0.0])
+    ac.compute_reference_values()
+    st = vt.SolverSettings(n_panels=4, n_chord=16)
+    low = vt.FlightCondition(V_inf=25.0, alpha=math.radians(10.0), h=0.275)
+    hold = {"flap": lambda t: math.radians(30.0)}
+    for run in (
+        lambda c: vt.time_response(ac, c, st, n_steps=3),
+        lambda c: vt.time_response(ac, c, st, n_steps=3, controls=hold),
+        lambda c: vt.free_flight(ac, c, st, mass=80.0, inertia=np.diag([16.0, 24.0, 36.0]), dofs=("z",), n_steps=3),
+        lambda c: vt.indicial_response(ac, c, st, kind="alpha", s_end=1.0),
+    ):
+        with pytest.raises(InputError, match="vortex ring node"):
+            run(low)
+    high = vt.FlightCondition(V_inf=25.0, alpha=math.radians(10.0), h=0.29)
+    assert np.isfinite(vt.time_response(ac, high, st, n_steps=3).CL[-1])

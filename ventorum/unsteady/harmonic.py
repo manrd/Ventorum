@@ -108,7 +108,7 @@ from ventorum.aero.vortex_ring import (
     steady_wake_velocity,
 )
 from ventorum.core.datatypes import FlightCondition
-from ventorum.core.errors import InputError
+from ventorum.core.errors import GroundStrikeError, InputError
 from ventorum.geometry.lattice import CROSS_SURFACE_CORE_FRACTION, VortexLattice
 from ventorum.solvers.core import _vlm_rhs
 from ventorum.unsteady.rings import (
@@ -1690,7 +1690,11 @@ class _HarmonicRingSystem:
             pts = np.vstack(pts_list)
             h_min = float(np.min(self.ground.height(pts)))
             if h_min <= 0.0:
-                h_min = float(np.min(self.ground.height(self.lattice.all_points())))
+                raise GroundStrikeError(
+                    f"A vortex ring corner touches or crosses the ground plane (minimum clearance {h_min:.4g} m). "
+                    "The ring lattice extends aft of the trailing edge, so it can reach the ground before the "
+                    "lattice nodes do. No result is computed for a ground strike."
+                )
 
         # Central finite differences use float64 GPU kernels so eps = 1e-5 does not amplify float32 noise.
         if self.ground is not None:
@@ -2474,7 +2478,11 @@ class _HarmonicRingSystem:
             pts = np.vstack(pts_list)
             h_min = float(np.min(self.ground.height(pts)))
             if h_min <= 0.0:
-                h_min = float(np.min(self.ground.height(self.lattice.all_points())))
+                raise GroundStrikeError(
+                    f"A vortex ring corner touches or crosses the ground plane (minimum clearance {h_min:.4g} m). "
+                    "The ring lattice extends aft of the trailing edge, so it can reach the ground before the "
+                    "lattice nodes do. No result is computed for a ground strike."
+                )
 
         # Heave rigid k = 0 loaded-mean-state terms (ground effect only; zero in free air).
         if self.ground is not None:

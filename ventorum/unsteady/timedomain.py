@@ -1935,6 +1935,18 @@ def _deform_body_geometry(
     )
 
 
+def _ring_check_points(corners: np.ndarray, side_nodes: np.ndarray | None) -> np.ndarray:
+    """Return the ring corners and side nodes [m] as an ``(n, 3)`` array for the ground check.
+
+    The ring lattice extends aft of the trailing edge, so a ring corner can
+    reach the ground before the lattice nodes do.
+    """
+    pts = [np.asarray(corners, dtype=np.float64).reshape(-1, 3)]
+    if side_nodes is not None:
+        pts.append(np.asarray(side_nodes, dtype=np.float64).reshape(-1, 3))
+    return np.vstack(pts)
+
+
 def _compute_flap_velocities(
     rig: _ControlRig,
     lattice: VortexLattice,
@@ -2758,7 +2770,9 @@ class _TimeDomainStepper:
 
         if ground is not None:
             if ctrl_rig is None:
-                self._wing_pts_rel: np.ndarray | None = lattice.all_points() - rp[None, :]
+                self._wing_pts_rel: np.ndarray | None = np.vstack(
+                    [lattice.all_points(), _ring_check_points(self.rings.corners, self.rings.side_nodes)]
+                ) - rp[None, :]
                 self._fixed_pts: np.ndarray | None = None
             else:
                 self._wing_pts_rel = None
@@ -3196,7 +3210,9 @@ class _TimeDomainStepper:
             yaw_arr, _ = m_axes["yaw"]
 
             if ctrl_rig is None:
-                wing_pts_rel = lattice.all_points() - rp[None, :]
+                wing_pts_rel = np.vstack(
+                    [lattice.all_points(), _ring_check_points(rings.corners, rings.side_nodes)]
+                ) - rp[None, :]
                 for step in range(n_steps_int + 1):
                     x_ref_s = rp + x_arr[step] * e_x + y_arr[step] * e_y + z_arr[step] * e_z
                     rn, pn, yn = float(roll_arr[step]), float(pitch_arr[step]), float(yaw_arr[step])
@@ -3210,7 +3226,7 @@ class _TimeDomainStepper:
                     h_min = float(np.min(ground.height(pts_s)))
                     if h_min <= 0.0:
                         raise InputError(
-                            f"Wing node reaches or crosses the ground plane at step {step} "
+                            f"Wing or vortex ring node reaches or crosses the ground plane at step {step} "
                             f"(t = {time[step]:.6g} s, minimum height {h_min:.4g} m)."
                         )
             else:
@@ -3222,7 +3238,8 @@ class _TimeDomainStepper:
                         deformed_s = _deform_body_geometry(ctrl_rig, lattice, rings, ctrl_rig.dd_edges[step])
                         a_s, b_s, cp_s = deformed_s[0], deformed_s[1], deformed_s[2]
                         te_lp_s, te_rp_s = deformed_s[7], deformed_s[8]
-                        pts_rel_s = np.vstack([fixed_pts, a_s, b_s, cp_s, te_lp_s, te_rp_s]) - rp[None, :]
+                        ring_pts_s = _ring_check_points(deformed_s[4], deformed_s[9])
+                        pts_rel_s = np.vstack([fixed_pts, a_s, b_s, cp_s, te_lp_s, te_rp_s, ring_pts_s]) - rp[None, :]
                         if not ctrl_rig.deflections_vary:
                             cached_pts_rel = pts_rel_s
                     else:
@@ -3239,7 +3256,7 @@ class _TimeDomainStepper:
                     h_min = float(np.min(ground.height(pts_s)))
                     if h_min <= 0.0:
                         raise InputError(
-                            f"Wing or flap node reaches or crosses the ground plane at step {step} "
+                            f"Wing, flap or vortex ring node reaches or crosses the ground plane at step {step} "
                             f"(t = {time[step]:.6g} s, minimum height {h_min:.4g} m)."
                         )
 
@@ -3306,7 +3323,8 @@ class _TimeDomainStepper:
                 deformed_s = _deform_body_geometry(self.ctrl_rig, self.lattice, self.rings, dd_use)
                 a_s, b_s, cp_s = deformed_s[0], deformed_s[1], deformed_s[2]
                 te_lp_s, te_rp_s = deformed_s[7], deformed_s[8]
-                pts_rel = np.vstack([self._fixed_pts, a_s, b_s, cp_s, te_lp_s, te_rp_s]) - self.rp[None, :]
+                ring_pts = _ring_check_points(deformed_s[4], deformed_s[9])
+                pts_rel = np.vstack([self._fixed_pts, a_s, b_s, cp_s, te_lp_s, te_rp_s, ring_pts]) - self.rp[None, :]
                 if not self.ctrl_rig.deflections_vary and dd_step is None:
                     self._cached_pts_rel = pts_rel
             else:

@@ -1327,7 +1327,7 @@ def _run_free_flight_march(
         assert gc0 is not None
         h_min0, _ = gc0
         if h_min0 <= 0.0:
-            kind_str = "Wing" if stepper.ctrl_rig is None else "Wing or flap"
+            kind_str = "Wing or vortex ring" if stepper.ctrl_rig is None else "Wing, flap or vortex ring"
             raise InputError(
                 f"{kind_str} node reaches or crosses the ground plane at step 0 "
                 f"(t = 0 s, minimum height {h_min0:.4g} m)."
@@ -1487,7 +1487,7 @@ def _run_free_flight_march(
                 assert gc_s is not None
                 if gc_s[0] <= 0.0:
                     raise InputError(
-                        f"Wing or flap node reaches or crosses the ground plane at step {step} "
+                        f"Wing, flap or vortex ring node reaches or crosses the ground plane at step {step} "
                         f"(t = {float(time[step]):.6g} s, minimum height {gc_s[0]:.4g} m)."
                     )
 

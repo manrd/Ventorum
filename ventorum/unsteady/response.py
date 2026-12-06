@@ -910,8 +910,9 @@ def time_response(
     InputError
         If both or neither of *t_end* and *n_steps* are given; if *dt*,
         *store*, *motion*, *controls* or *gust* are invalid; if
-        ``settings.solver_type`` is not VLM; if Mach > 0.3; or if the wing or
-        deflected flap reaches or crosses the ground plane at any step.
+        ``settings.solver_type`` is not VLM; if Mach > 0.3; or if the wing, a
+        deflected flap or a vortex ring corner (the ring lattice extends aft
+        of the trailing edge) reaches or crosses the ground plane at any step.
     GroundStrikeError
         If the mean geometry touches or crosses the ground plane when
         ``condition.h`` is set.

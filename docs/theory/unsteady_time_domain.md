@@ -172,7 +172,7 @@ On the CPU, the cases run across worker threads with the two-level parallel plan
 
 - **Solver scope.** Only `solver_type="vlm"` or `"auto"` is accepted; lifting-line and Fourier solvers raise `InputError`.
 - **Compressibility.** Mach numbers above `MACH_LIMIT_INCOMPRESSIBLE` ($0.3$) raise `InputError`.
-- **Ground clearance.** Any wing or deflected flap node reaching or crossing the ground plane at any step raises `InputError`.
+- **Ground clearance.** Any wing, deflected flap or vortex ring node (ring corners and side nodes; the ring lattice extends aft of the trailing edge) reaching or crossing the ground plane at any step raises `InputError`; `free_flight` stops with a note instead.
 - **Device and precision.** Time-domain marching runs on the CPU (float64) or on a CUDA GPU (`float64` or `float32`, via `ventorum.gpu.set_device` and `ventorum.gpu.set_precision`). With `"auto"`, the march runs on the GPU (with the precision of `ventorum.gpu`) when it has at least `GPU_MIN_BOUND_RINGS` = 256 bound rings, and on the CPU in float64 below. A GPU step has a fixed cost (kernel launches and host synchronisations) that a smaller lattice does not recover at any step count, so the step count and the ground do not change the choice. Requesting `"gpu"` without CUDA, or two GPU out-of-memory errors, falls back to the CPU in float64 with a note in `notes` and `trust.warnings`.
 - **Chordwise resolution.** `n_chord < 8` adds a trust warning while keeping the steady trust score and rating of the mean state.
 

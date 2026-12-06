@@ -232,6 +232,7 @@ and the quasi-steady lift-rate limit as $k \to 0$ is $C_{L_q} = C_{L_\alpha} = 2
 ## Envelope
 
 - **Solver scope.** Only the vortex-lattice solver (`solver_type="vlm"` or `"auto"`) is accepted. Lifting-line and Fourier solvers are refused with `InputError`.
+- **Ground strike.** In ground effect the harmonic solver raises `GroundStrikeError` when a vortex ring corner or side node touches or crosses the ground plane. The ring lattice extends aft of the trailing edge, so with a deflected flap it can reach the ground before the lattice nodes do.
 - **Compressibility.** Mach numbers above `MACH_LIMIT_INCOMPRESSIBLE` ($0.3$), either stated in `condition.mach` or from $V_\infty / a$, are refused with `InputError`.
 - **Ring-lattice geometry.** `ventorum.unsteady.rings.build_ring_lattice` accepts planar wings, cambered mean-line leg chains, deflected chordwise flaps (via bent side polylines) and joined surfaces (such as winglets). Lifting-line collocation (`collocation="llt"`) and section-mode (`n_chord = 1`) control modes are refused with `InputError`.
 - **Ground clearance.** A configuration that touches or crosses the ground plane raises `GroundStrikeError`.

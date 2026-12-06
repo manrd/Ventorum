@@ -659,3 +659,43 @@ def test_dynamic_derivatives_controls_stability_axes():
         assert np.allclose(r_stab.derivatives[f"Cl_{suffix}"], cl_exp, atol=1e-13)
         assert np.allclose(r_stab.derivatives[f"Cn_{suffix}"], cn_exp, atol=1e-13)
 
+
+
+def _flap_near_ground():
+    flap = vt.ControlSurface(name="flap", eta_start=0.0, eta_end=1.0, hinge_x_c=0.7, deflection=math.radians(30.0))
+    wing = vt.LiftingSurface(
+        name="wing", semi_span=3.0, n_panels=4, controls=[flap],
+        sections=[vt.WingSection(y_frac=0.0, chord=1.0), vt.WingSection(y_frac=1.0, chord=1.0)],
+    )
+    ac = vt.Aircraft(surfaces=[wing], ref_point=[0.25, 0.0, 0.0])
+    ac.compute_reference_values()
+    return ac, vt.SolverSettings(n_panels=4, n_chord=16)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)])
+def test_ring_corner_below_ground_is_refused(device):
+    """A ring corner below the ground is a ground strike, also when all lattice nodes are above it.
+
+    The ring lattice extends aft of the trailing edge. With a flap deflected
+    30 deg at alpha = 10 deg the ring closure is about 1 cm lower than the
+    lowest lattice node. Before, the harmonic solver accepted a ring corner
+    below the ground without a message and used the lattice clearance.
+    """
+    from ventorum import gpu
+
+    if device == "gpu" and not gpu.available():
+        pytest.skip(f"The GPU pipelines cannot run: {gpu.unavailable_reason()}")
+    old = gpu.get_device()
+    gpu.set_device(device)
+    try:
+        ac, st = _flap_near_ground()
+        low = vt.FlightCondition(V_inf=25.0, alpha=math.radians(10.0), h=0.275)
+        assert vt.analyze(ac, low, st).totals.CL > 0.0  # all lattice nodes are above the ground
+        with pytest.raises(GroundStrikeError, match="ring corner"):
+            vt.dynamic_derivatives(ac, low, st, k=[0.1])
+        high = vt.FlightCondition(V_inf=25.0, alpha=math.radians(10.0), h=0.29)
+        res = vt.dynamic_derivatives(ac, high, st, k=[0.1])
+        assert math.isfinite(res.k0["CL_q"])
+    finally:
+        gpu.release()
+        gpu.set_device(old)
