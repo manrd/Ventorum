@@ -248,7 +248,7 @@ class _FreeFlightResponse:
     dofs : tuple[str, ...]
         Free degrees of freedom.
     ground_contact : bool
-        True when the run stopped early because a wing or flap node reached the
+        True when the run stopped early because a wing, flap or vortex ring node reached the
         ground plane in free flight.
     ground_contact_step : int or None
         Step index at which ground contact occurred, or None.

@@ -889,7 +889,7 @@ def case_unsteady_rings() -> str:
     }
     dt_q = 0.25 / v_q
     n_q = int(round(5.0 * period / dt_q))
-    kw_q = dict(n_steps=n_q, initial_wake="steady", initial_wake_length=60.0)
+    kw_q = dict(n_steps=n_q, dt=dt_q, initial_wake="steady", initial_wake_length=60.0)
     tr_move = vt.time_response(ac_q, cond_q, st_q, motion=motion_q, **kw_q)
     tr_still = vt.time_response(ac_q, cond_q, st_q, **kw_q)
     t_q = np.asarray(tr_move.time)

@@ -71,18 +71,40 @@ def test_loaded_free_air_q_is_continuous_at_k0():
     assert any("loaded mean state in free air" in n.lower() for n in res.notes)
 
 
+def test_loaded_free_air_q_is_continuous_in_sideslip():
+    """At a loaded free-air state, C_q and C_alpha_dot do not jump when beta leaves zero.
+
+    In free air the combination scales the heave by cos(beta), so it also
+    holds in sideslip. Before this, a sideslip of 1e-4 deg moved the state to
+    the straight-wake direct solve, and CL_q jumped by about 1 %.
+    """
+    ac, _, sett = _loaded_free_air_case()
+    res = {
+        b: vt.dynamic_derivatives(
+            ac, vt.FlightCondition(V_inf=25.0, alpha=math.radians(5.0), beta=math.radians(b)), sett, k=(0.0, 0.3),
+        )
+        for b in (0.0, 1.0e-3)
+    }
+    for key in ("CL_q", "Cm_q", "CL_alpha_dot", "Cm_alpha_dot"):
+        for i in range(2):
+            assert res[1.0e-3].derivatives[key][i] == pytest.approx(res[0.0].derivatives[key][i], rel=1e-6), key
+
+
 @pytest.mark.slow
-def test_loaded_free_air_q_matches_a_time_march():
+@pytest.mark.parametrize("beta_deg", [0.0, 10.0])
+def test_loaded_free_air_q_matches_a_time_march(beta_deg):
     """C_q at a loaded free-air state agrees with a small-amplitude time march of the pure pitch-rate motion.
 
     The motion is pitch ``theta0 sin(omega t)`` with heave
-    ``z = V theta0 (1 - cos(omega t)) / omega``, so the incidence stays
-    constant. The in-phase part of the load change gives ``C_q``. The
+    ``z = cos(beta) V theta0 (1 - cos(omega t)) / omega``, so the incidence
+    stays constant (also in sideslip). The in-phase part of the load change gives ``C_q``. The
     straight-wake direct solve that this state used before differed from
     the march by 0.58 % in CL_q and 0.63 % in Cm_q on this mesh.
     """
-    ac, cond, sett = _loaded_free_air_case()
+    ac, _, sett = _loaded_free_air_case()
+    cond = vt.FlightCondition(V_inf=25.0, alpha=math.radians(5.0), beta=math.radians(beta_deg))
     V, k = 25.0, 0.3
+    cos_beta = math.cos(math.radians(beta_deg))
     res = vt.dynamic_derivatives(ac, cond, sett, k=[k])
 
     omega = 2.0 * k * V / 1.0
@@ -91,7 +113,7 @@ def test_loaded_free_air_q_matches_a_time_march():
     n_steps = int(round(5.0 * period / 0.01))
     motion = {
         "pitch": lambda t: th0 * math.sin(omega * t),
-        "z": lambda t: V * th0 * (1.0 - math.cos(omega * t)) / omega,
+        "z": lambda t: cos_beta * V * th0 * (1.0 - math.cos(omega * t)) / omega,
     }
     kw = dict(n_steps=n_steps, initial_wake="steady", initial_wake_length=60.0)
     moving = vt.time_response(ac, cond, sett, motion=motion, **kw)

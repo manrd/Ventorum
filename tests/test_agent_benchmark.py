@@ -106,7 +106,7 @@ def call_step(name, args):
 # Client, task file, references
 # ---------------------------------------------------------------------------
 
-def test_mcp_client_lists_16_tools(server):
+def test_mcp_client_lists_all_tools(server):
     """The client starts the server and gets 21 tools and protocol 2025-06-18."""
     assert server.protocol_version == "2025-06-18"
     names = [t["name"] for t in server.tools]

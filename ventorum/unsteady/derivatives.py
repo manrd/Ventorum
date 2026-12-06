@@ -29,10 +29,11 @@ are:
 * ``C_alpha(k) = Re H_theta(k)`` [1/rad].
 * ``C_q(k) = Im H_pureq(k) / k`` [-] from the pure pitch-rate motion (pitch
   ``theta`` combined with heave ``z = V_inf theta / (i omega)`` so that the
-  incidence stays zero). In free air, and at an unloaded mean state, this
-  is the combination ``H_theta(k) + H_z(k) / (2 i k)``; at a loaded mean
-  state in free air its ``k -> 0`` value is the value at the probe
-  ``K_ZERO_PROBE``. At a loaded mean state in ground effect, ``C_h`` is
+  incidence stays zero). In free air (also in sideslip and at a loaded
+  mean state), and at an unloaded mean state without sideslip or bank in
+  ground effect, this is the combination ``H_theta(k) + s H_z(k) / (2 i k)``
+  with ``s = cos(beta)`` in free air; at a loaded mean state in free air
+  its ``k -> 0`` value is the value at the probe ``K_ZERO_PROBE``. At a loaded mean state in ground effect, ``C_h`` is
   not zero and the combination is singular, so the response is solved
   directly at constant height with a straight wake (see the theory page
   for this model limit).
@@ -437,16 +438,23 @@ def _solve_pure_pitch_rate_responses(
     ``H_theta(k) + H_z(k) / (2 i k)``, and False when they come from the
     direct solve.
 
-    The combination is used when the heave axis is ``e_h = cos(beta) L_0``
-    and the mean state is unloaded or in free air. It needs no extra linear
-    solve. It cancels the incidence term identically, and at a loaded mean
-    state in free air it keeps the loaded-mean-state terms of the pitch and
-    heave responses (the bound rings move relative to the steady wake, and
-    the wake displacement travels). In free air the static height term
-    ``C_h`` is zero, so the ``1 / k`` heave term has no singularity. With
-    sideslip, or banked in ground effect, ``e_h`` is not ``cos(beta) L_0``
-    and the combination does not cancel the incidence, so these states use
-    the direct solve.
+    In free air the heave axis is along ``L_0`` and the combination is
+    ``H_theta(k) + s H_z(k) / (2 i k)`` with ``s = cos(beta) / (e_h . L_0)``:
+    a pitch rotation about the body y axis gives the normal velocity
+    ``V theta cos(beta)`` along ``L_0``, and the heave of amplitude
+    ``s theta / (2 i k)`` (per unit ``z / c_ref``) cancels it. This holds
+    in sideslip and at a loaded mean state, and it needs no extra linear
+    solve. At a loaded mean state it keeps the loaded-mean-state terms of
+    the pitch and heave responses (the bound rings move relative to the
+    steady wake, and the wake displacement travels). In free air the static
+    height term ``C_h`` is zero, so the ``1 / k`` heave term has no
+    singularity. The combined motion turns the flight path with the pitch,
+    so the real part of ``H_pureq`` holds the rotation of the mean force
+    (for example ``Re CD`` near ``CL_0``); ``C_q`` uses the imaginary part
+    only. In ground effect the combination (with ``s = 1``) is used at an
+    unloaded mean state with ``e_h = cos(beta) L_0``; with sideslip or bank
+    in ground effect the heave does not cancel the incidence, so these
+    unloaded states use the direct solve.
 
     At a loaded mean state in ground effect, ``C_h`` is not zero and the
     combination has a ``-C_h / (2 k^2)`` singularity. These states solve
@@ -460,15 +468,26 @@ def _solve_pure_pitch_rate_responses(
     out = np.zeros((n_k, 6), dtype=np.complex128)
 
     cos_beta = math.hypot(float(system.d_0[0]), float(system.d_0[2]))
-    shortcut_valid = bool(np.allclose(system.e_h, cos_beta * system.L_0, rtol=0.0, atol=1e-12))
-    if shortcut_valid and (not system.has_mean_load or system.ground is None):
+    e_h = np.asarray(system.e_h, dtype=np.float64)
+    L_0 = np.asarray(system.L_0, dtype=np.float64)
+    heave_scale: float | None = None
+    if system.ground is None:
+        # Free air: the heave axis is along L_0. A pitch rotation about the
+        # body y axis gives the normal velocity V theta cos(beta) along L_0,
+        # so the cancelling heave is cos(beta) / (e_h . L_0) times the unit
+        # heave of H_z. This holds in sideslip and at a loaded mean state.
+        if float(np.linalg.norm(np.cross(e_h, L_0))) <= 1e-12:
+            heave_scale = cos_beta / float(np.dot(e_h, L_0))
+    elif not system.has_mean_load and bool(np.allclose(e_h, cos_beta * L_0, rtol=0.0, atol=1e-12)):
+        heave_scale = 1.0
+    if heave_scale is not None:
         for ik, kf in enumerate(k_solve):
             if kf == 0.0:
                 continue
             for ic, name in enumerate(_COEFFS):
                 h_th = getattr(resp.pitch, name)[ik]
                 h_z = getattr(resp.heave, name)[ik]
-                out[ik, ic] = h_th + h_z / (2.0j * kf)
+                out[ik, ic] = h_th + heave_scale * h_z / (2.0j * kf)
         return out, True
 
     zero_v = np.zeros_like(system.P_load)

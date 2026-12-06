@@ -71,7 +71,7 @@ res_shear = vt.time_response(aircraft, cond_ge, settings, n_steps=48, gust=vt.wi
 
 ## Ground effect
 
-Set `condition.h` [m] to run over a flat ground plane. The wing, deflected flaps and wake receive mirror images in the ground plane. If any wing or deflected flap node reaches or crosses the ground plane at any step, the call raises `InputError` naming the step and time.
+Set `condition.h` [m] to run over a flat ground plane. The wing, deflected flaps and wake receive mirror images in the ground plane. If any wing, deflected flap or vortex ring node (the ring lattice extends aft of the trailing edge) reaches or crosses the ground plane at any step, the call raises `InputError` naming the step and time.
 
 When a gust is active in ground effect:
 

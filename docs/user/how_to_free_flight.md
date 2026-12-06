@@ -99,7 +99,7 @@ results = vt.free_flight_batch(
 
 ## Ground effect
 
-With `condition.h` set, the mean state is over flat ground. When a wing or flap node reaches the ground in free flight, the run stops at that step. The result holds the valid steps, `res.ground_contact` is True, `res.ground_contact_step` gives the step, and a note gives the time and the lowest node.
+With `condition.h` set, the mean state is over flat ground. When a wing, flap or vortex ring node (the ring lattice extends aft of the trailing edge) reaches the ground in free flight, the run stops at that step. The result holds the valid steps, `res.ground_contact` is True, `res.ground_contact_step` gives the step, and a note gives the time and the lowest node.
 
 ## Notes and limits
 

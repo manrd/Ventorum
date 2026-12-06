@@ -215,7 +215,7 @@ class FreeFlightResult:
     dofs : tuple[str, ...]
         Free degrees of freedom.
     ground_contact : bool
-        True when the run stopped because a wing or flap node reached the
+        True when the run stopped because a wing, flap or vortex ring node reached the
         ground.
     ground_contact_step : int or None
         Step of the ground contact, or None.
@@ -677,7 +677,8 @@ def free_flight(
     degrees of freedom follow *motion* (default zero). Each step couples the
     loads and the rigid-body equations implicitly with sub-iterations. The
     run is in free air, or over a flat ground plane when ``condition.h`` is
-    set; when a wing or flap node reaches the ground, the run stops and the
+    set; when a wing, flap or vortex ring node (the ring lattice extends aft of the
+    trailing edge) reaches the ground, the run stops and the
     result holds the valid steps.
 
     Parameters

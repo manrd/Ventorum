@@ -739,6 +739,8 @@ class _HarmonicRingSystem:
             wake_dir=wd_in,
             te_extension_fraction=te_extension_fraction,
         )
+        # A ring corner below the ground is a ground strike for every mean state.
+        self._ring_ground_clearance()
         self.img: RingGroundImage | None = (
             None if ground is None else ground_image_rings(self.rings, ground, wake_dir=self.rings.wake_dir)
         )
@@ -1682,19 +1684,7 @@ class _HarmonicRingSystem:
         st["u_pitch_L"] = engine._f64(self.u_pitch_L)
         st["u_pitch_R"] = engine._f64(self.u_pitch_R)
 
-        h_min = None
-        if self.ground is not None:
-            pts_list = [self.lattice.all_points(), rings.corners.reshape(-1, 3)]
-            if rings.side_nodes is not None:
-                pts_list.append(rings.side_nodes.reshape(-1, 3))
-            pts = np.vstack(pts_list)
-            h_min = float(np.min(self.ground.height(pts)))
-            if h_min <= 0.0:
-                raise GroundStrikeError(
-                    f"A vortex ring corner touches or crosses the ground plane (minimum clearance {h_min:.4g} m). "
-                    "The ring lattice extends aft of the trailing edge, so it can reach the ground before the "
-                    "lattice nodes do. No result is computed for a ground strike."
-                )
+        h_min = self._ring_ground_clearance()
 
         # Central finite differences use float64 GPU kernels so eps = 1e-5 does not amplify float32 noise.
         if self.ground is not None:
@@ -2413,6 +2403,32 @@ class _HarmonicRingSystem:
         F_seg_d = (self.rho * self.gamma_0_all * self.seg_scale_all)[:, None] * cross3(V_eff_d, seg_vec_d)
         return v_sys, F_seg_d, arm_d
 
+    def _ring_ground_clearance(self) -> float | None:
+        """Return the smallest height [m] of the lattice nodes, ring corners and side nodes, or None in free air.
+
+        Raises
+        ------
+        GroundStrikeError
+            If a lattice node, a vortex ring corner or a ring side node
+            touches or crosses the ground plane. The ring lattice extends aft
+            of the trailing edge, so it can reach the ground before the
+            lattice nodes do.
+        """
+        if self.ground is None:
+            return None
+        rings = self.rings
+        pts_list = [self.lattice.all_points(), rings.corners.reshape(-1, 3)]
+        if rings.side_nodes is not None:
+            pts_list.append(rings.side_nodes.reshape(-1, 3))
+        h_min = float(np.min(self.ground.height(np.vstack(pts_list))))
+        if h_min <= 0.0:
+            raise GroundStrikeError(
+                f"A lattice node, vortex ring corner or ring side node touches or crosses the ground plane "
+                f"(minimum clearance {h_min:.4g} m). The ring lattice extends aft of the trailing edge, so it "
+                "can reach the ground before the lattice nodes do. No result is computed for a ground strike."
+            )
+        return h_min
+
     def _prepare_loaded_terms(
         self,
         *,
@@ -2470,19 +2486,7 @@ class _HarmonicRingSystem:
         self._init_travelling_wake_displacements()
 
         # 2. Central finite differences of the steady system and steady induced velocity.
-        h_min = None
-        if self.ground is not None:
-            pts_list = [self.lattice.all_points(), rings.corners.reshape(-1, 3)]
-            if rings.side_nodes is not None:
-                pts_list.append(rings.side_nodes.reshape(-1, 3))
-            pts = np.vstack(pts_list)
-            h_min = float(np.min(self.ground.height(pts)))
-            if h_min <= 0.0:
-                raise GroundStrikeError(
-                    f"A vortex ring corner touches or crosses the ground plane (minimum clearance {h_min:.4g} m). "
-                    "The ring lattice extends aft of the trailing edge, so it can reach the ground before the "
-                    "lattice nodes do. No result is computed for a ground strike."
-                )
+        h_min = self._ring_ground_clearance()
 
         # Heave rigid k = 0 loaded-mean-state terms (ground effect only; zero in free air).
         if self.ground is not None:
