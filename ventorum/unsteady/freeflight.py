@@ -85,6 +85,7 @@ from ventorum.unsteady.timedomain import (
     _sample_motion,
     _StepLoads,
     _TimeDomainStepper,
+    _validate_initial_wake_args,
 )
 
 # Gimbal-lock pitch limit [rad] for the 3-2-1 Euler sequence (89 deg, 1 deg below singularity).
@@ -297,6 +298,14 @@ class _FreeFlightResponse:
         Execution device: ``"cpu"`` or ``"gpu"``.
     precision : str
         Kernel arithmetic precision: ``"float64"`` or ``"float32"``.
+    initial_wake : str
+        Start type of the wake: ``"impulsive"`` or ``"steady"``.
+    n_initial_wake : int
+        Number of steady initial wake rows present at ``t = 0`` [-] (0 for
+        ``"impulsive"``).
+    initial_wake_length : float or None
+        Length ``L0`` [m] used to size the steady initial wake, or None for
+        ``"impulsive"``.
     """
 
     time: np.ndarray
@@ -371,6 +380,9 @@ class _FreeFlightResponse:
     steady_moment_imbalance_body: np.ndarray | None = None
     device: str = "cpu"
     precision: str = "float64"
+    initial_wake: str = "impulsive"
+    n_initial_wake: int = 0
+    initial_wake_length: float | None = None
 
 
 _FreeFlightResult = _FreeFlightResponse
@@ -680,6 +692,8 @@ def _solve_free_flight(
     max_subiterations: int = 20,
     aerodynamics_off: bool = False,
     steady_loads: Mapping[str, float] | Callable[..., Any] | None = None,
+    initial_wake: str = "impulsive",
+    initial_wake_length: float | None = None,
 ) -> _FreeFlightResponse:
     """Couple the time-domain vortex-ring solver to the six-DOF rigid-body equations of motion.
 
@@ -768,7 +782,20 @@ def _solve_free_flight(
         imbalance of the mean pose (aerodynamic load plus weight, no thrust).
         It may also be a callable ``steady_loads(controls0)`` of the control
         values at t = 0 [rad] that returns ``(mapping, note)``, where *note*
-        is a string or None. Default None.
+        is a string or None. Default None. With ``initial_wake="steady"``
+        it is not used: the steady imbalance then comes from the steady load
+        of the ring march itself at the mean pose (see *initial_wake*).
+    initial_wake : {'impulsive', 'steady'}, optional
+        Start type of the wake. ``"impulsive"`` (default) starts with zero
+        wake rows at ``t = 0``. ``"steady"`` populates ``N0 = ceil(L0 / dx_w)``
+        steady initial wake rows at the mean pose before step 1. The steady
+        imbalance is then the step-0 load of this march at the mean pose
+        (zero pose and rates, ``t = 0`` control deflections, zero control
+        rates) plus the weight, so it trims the march exactly at ``t = 0``.
+    initial_wake_length : float or None, optional
+        Length ``L0`` [m] of the steady initial wake (finite and ``> 0``).
+        Allowed only with ``initial_wake="steady"``. None uses
+        ``max(20 * c_ref, 5 * b_ref)`` [m].
 
     Returns
     -------
@@ -784,6 +811,7 @@ def _solve_free_flight(
         ``|pitch|`` reaches the 3-2-1 gimbal-lock limit near 90 deg.
     """
     # 1. Validate rigid-body, DOF and coupling inputs.
+    _validate_initial_wake_args(initial_wake, initial_wake_length)
     dofs_tuple = _validate_dofs(dofs)
     dof_set = set(dofs_tuple)
     mass_val, gravity_val = _validate_mass_and_gravity(mass, gravity)
@@ -898,6 +926,8 @@ def _solve_free_flight(
             te_correction=te_correction,
             wake_alignment=wake_alignment,
             backend=backend,
+            initial_wake=initial_wake,
+            initial_wake_length=initial_wake_length,
         )
     else:
         ctrl_names_list = [] if controls is None else list(controls.keys())
@@ -921,6 +951,8 @@ def _solve_free_flight(
             gust=gust,
             is_stationary=False,
             build_Dynamic_controls=ctrl_names_list if ctrl_names_list else None,
+            initial_wake=initial_wake,
+            initial_wake_length=initial_wake_length,
         )
 
     try:
@@ -1292,6 +1324,42 @@ def _run_free_flight_march(
                 f"(t = 0 s, minimum height {h_min0:.4g} m)."
             )
 
+    # With a steady start, the trim reference is the steady load of the ring
+    # march itself: the step-0 load at the mean pose (zero pose and rates),
+    # with the t = 0 control deflections and zero control rates. When the
+    # initial state is not that state, a probe step at the mean pose gives
+    # it, and the stepper goes back to step 0.
+    ring_steady_from_step0 = False
+    ring_steady_loads: _StepLoads | None = None
+    if stepper.initial_wake == "steady" and not aerodynamics_off:
+        rates_zero = not any(float(r) != 0.0 for r in c_rates0.values())
+        if not np.any(q0) and not np.any(qd0) and rates_zero:
+            ring_steady_from_step0 = True
+        else:
+            saved0 = stepper.save_state()
+            dd_probe = rate_probe = None
+            if stepper.ctrl_rig is not None:
+                dd_probe, rate_probe = stepper.ctrl_rig.edges_for_values(
+                    c_vals0, {cname: 0.0 for cname in c_vals0},
+                )
+            ring_steady_loads = stepper.advance(
+                x=0.0,
+                y=0.0,
+                z=0.0,
+                roll=0.0,
+                pitch=0.0,
+                yaw=0.0,
+                x_dot=0.0,
+                y_dot=0.0,
+                z_dot=0.0,
+                roll_dot=0.0,
+                pitch_dot=0.0,
+                yaw_dot=0.0,
+                dd_step=dd_probe,
+                rate_step=rate_probe,
+            )
+            stepper.restore_state(saved0)
+
     if aerodynamics_off:
         loads0 = _zero_loads()
         stepper.step = 1
@@ -1331,8 +1399,19 @@ def _run_free_flight_march(
         init_F_imb_b,
         init_M_imb_b,
     ) = _dynamics_and_diagnostics(0, q0, qd0, loads0, c_vals0)
+    if ring_steady_from_step0:
+        ring_steady_loads = loads0
     steady_src = steady_loads
-    if callable(steady_loads):
+    if ring_steady_loads is not None:
+        steady_src = {
+            "CL": ring_steady_loads.CL,
+            "CD": ring_steady_loads.CD,
+            "CY": ring_steady_loads.CY,
+            "Cl": ring_steady_loads.Cl,
+            "Cm": ring_steady_loads.Cm,
+            "Cn": ring_steady_loads.Cn,
+        }
+    elif callable(steady_loads):
         steady_src, steady_note = steady_loads(dict(c_vals0))
         if steady_note:
             stepper.notes.append(str(steady_note))
@@ -1760,4 +1839,7 @@ def _run_free_flight_march(
         steady_moment_imbalance_body=None if steady_imb is None else steady_imb[3],
         device=stepper.device,
         precision=stepper.precision,
+        initial_wake=stepper.initial_wake,
+        n_initial_wake=stepper.n_initial_wake,
+        initial_wake_length=stepper.initial_wake_length,
     )

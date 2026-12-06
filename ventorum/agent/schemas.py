@@ -1782,7 +1782,9 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "Time-domain aerodynamic response from the prescribed-wake vortex-ring lattice solver, "
             "in free air or flat-ground effect. Supports six-axis rigid-body motion, moving control "
             "surfaces and convected gusts or horizontal wind shear. Give exactly one of t_end_s or "
-            "n_steps. Work estimate is n_steps * n_bound * n_wake (n_wake = n_steps * n_strips). "
+            "n_steps. Optional initial_wake ('impulsive' default, or 'steady' with N0 = ceil(L0 / dx_w) "
+            "initial rows, default L0 = max(20 c_ref, 5 b_ref)) starts from rest or from steady flow. "
+            "Work estimate is n_steps * n_bound * n_wake (n_wake = (n_initial_wake + n_steps) * n_strips). "
             "Vortex-lattice solver only; incompressible flow (Mach <= 0.3); runs on the CPU in float64 or on the GPU (device and precision as set by ventorum.gpu)."
         ),
         "parameters": {
@@ -1812,6 +1814,21 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "description": "'loads' (default) returns time histories only; 'strengths' adds "
                                    "final gamma_bound, gamma_wake and wake_corners.",
                 },
+                "initial_wake": {
+                    "type": "string",
+                    "enum": ["impulsive", "steady"],
+                    "default": "impulsive",
+                    "description": (
+                        "Start type of the wake: 'impulsive' (default, zero wake rows at t = 0) or "
+                        "'steady' (N0 = ceil(L0 / dx_w) steady initial wake rows at the mean pose "
+                        "before step 1)."
+                    ),
+                },
+                "initial_wake_length_m": _num(
+                    "Length L0 [m] of the steady initial wake (N0 = ceil(L0 / dx_w)). Allowed only "
+                    "with initial_wake='steady'. Default: max(20 * c_ref, 5 * b_ref).",
+                    exclusiveMinimum=0,
+                ),
                 "settings": SETTINGS_SCHEMA,
                 "detail_level": {**DETAIL_LEVEL, "default": "standard"},
             },
@@ -1828,11 +1845,13 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "pose and rate histories, coefficients, loads at the CG, energy and work, the initial "
             "force and moment imbalance at t = 0 (initial_imbalance), the steady imbalance of the "
             "mean state (steady_imbalance; minus it as thrust trims the mean state) and the coupling "
-            "statistics. The start is "
-            "impulsive (no wake at t = 0), so the loads change while the starting wake forms. A run that reaches the ground stops with a note. Give exactly one of "
-            "t_end_s or n_steps. Work estimate is max_subiterations (default 20) * n_steps * n_bound "
-            "* n_wake (worst-case coupling sub-iterations). Vortex-lattice solver only; incompressible flow "
-            "(Mach <= 0.3); runs on the CPU in float64 or on the GPU (device and precision as set by ventorum.gpu)."
+            "statistics. By default initial_wake is 'impulsive' (no wake at t = 0, so loads change "
+            "while the starting wake forms); set initial_wake='steady' to start from the steady flow "
+            "of the mean state so a trimmed body stays at rest from t = 0. A run that reaches the "
+            "ground stops with a note. Give exactly one of t_end_s or n_steps. Work estimate is "
+            "max_subiterations (default 20) * n_steps * n_bound * n_wake (n_wake = (n_initial_wake + "
+            "n_steps) * n_strips; worst-case coupling sub-iterations). Vortex-lattice solver only; "
+            "incompressible flow (Mach <= 0.3); runs on the CPU in float64 or on the GPU (device and precision as set by ventorum.gpu)."
         ),
         "parameters": {
             "type": "object",
@@ -1933,6 +1952,21 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "Relative state tolerance of the coupling sub-iterations [-]. Default 1e-10.",
                     minimum=1e-14,
                     maximum=1e-3,
+                ),
+                "initial_wake": {
+                    "type": "string",
+                    "enum": ["impulsive", "steady"],
+                    "default": "impulsive",
+                    "description": (
+                        "Start type of the wake: 'impulsive' (default, zero wake rows at t = 0) or "
+                        "'steady' (N0 = ceil(L0 / dx_w) steady initial wake rows at the mean pose "
+                        "before step 1, so a trimmed body stays at rest from t = 0)."
+                    ),
+                },
+                "initial_wake_length_m": _num(
+                    "Length L0 [m] of the steady initial wake (N0 = ceil(L0 / dx_w)). Allowed only "
+                    "with initial_wake='steady'. Default: max(20 * c_ref, 5 * b_ref).",
+                    exclusiveMinimum=0,
                 ),
                 "settings": SETTINGS_SCHEMA,
                 "detail_level": {**DETAIL_LEVEL, "default": "standard"},

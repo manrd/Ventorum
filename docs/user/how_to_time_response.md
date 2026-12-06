@@ -44,6 +44,7 @@ print("Cm range:", np.min(res.Cm), np.max(res.Cm))
 - `dt` [s] defaults to `dx_TE / V_inf`, where `dx_TE` is the strip-width-weighted mean trailing-edge panel length. A user `dt` that differs from the default by more than 25 % adds a note to `res.notes`.
 - `res.CL`, `res.CD` and `res.CY` are in the mean wind axes. `res.Cl`, `res.Cm` and `res.Cn` are in the body axes of the mean state about the instantaneous reference point. All coefficients use the nominal `V_inf` and `rho` of `condition`.
 - `store="loads"` (default) keeps the motion, control and gust histories, the six coefficients and `strip_cl`. Set `store="strengths"` to also keep the final `gamma_bound`, `gamma_wake` and `wake_corners`.
+- `initial_wake="impulsive"` (default) starts with zero wake rows at `t = 0`. Set `initial_wake="steady"` to start from the steady flow of the mean pose (with the control deflections at `t = 0`), with `N0 = ceil(L0 / dx_w)` steady initial wake rows behind the wing (default `L0 = max(20 * c_ref, 5 * b_ref)` [m]). Use `initial_wake_length` [m] (allowed only with `initial_wake="steady"`) to set another `L0`. Moving flaps and gusts then start from the steady state, and `res.notes` and `res.trust.warnings` state the start type.
 - `res.to_dict()` returns a strict JSON-compatible dictionary.
 
 ## Gusts and horizontal wind shear

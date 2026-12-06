@@ -8,6 +8,10 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Added
+
+- Optional steady starting wake for `ventorum.time_response`, `ventorum.free_flight` and their agent tools (`ventorum_time_response`, `ventorum_free_flight`) on CPU and GPU: keywords `initial_wake` (`"impulsive"` default or `"steady"`) and `initial_wake_length` [m] (`initial_wake_length_m` in the agent tools; default `L0 = max(20 * c_ref, 5 * b_ref)` [m], `N0 = ceil(L0 / dx_w)` initial rows). With `"steady"`, the wake holds `N0` steady rows behind the mean pose (with the `t = 0` control deflections and ground images) and the steady bound and wake circulations before step 1; the default `"impulsive"` start does not change existing results. Agent work budgets include the `N0` initial rows, and `notes` and `trust.warnings` record the start type. With `"steady"`, the steady imbalance of `free_flight` is the steady load of the ring march itself at the mean pose (the t = 0 load with the steady starting wake), so minus it as thrust trims the march exactly at t = 0; a small drift from the far end of the finite starting wake remains.
+
 ### Changed
 
 - RESULT CHANGE (round-off). The GPU time march sums the strip loads in a fixed order, so two GPU runs of the same case give the same bits. Before, the strip sums used atomic adds, and `strip_cl` changed in the last bits (below 1e-15 relative) from run to run. GPU `strip_cl` moves once by one rounding; the six coefficients and the CPU march do not change. No speed change was measured.

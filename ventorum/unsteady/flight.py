@@ -59,6 +59,7 @@ from ventorum.unsteady.response import (
     _STORE_OPTIONS,
     _default_dt_for_lattice,
     _device_execution_notes,
+    _initial_wake_note,
     _pack_1d,
     _pack_nd,
     _pack_trust,
@@ -67,7 +68,7 @@ from ventorum.unsteady.response import (
     _validate_n_steps,
     _validate_positive_float,
 )
-from ventorum.unsteady.timedomain import _MOTION_AXES
+from ventorum.unsteady.timedomain import _MOTION_AXES, _validate_initial_wake_args
 
 __all__ = [
     "FlightState",
@@ -139,18 +140,25 @@ class FreeFlightResult:
         [kg m^2/s], shape ``(n_steps + 1, 3)``.
     initial_force_imbalance, initial_moment_imbalance : numpy.ndarray
         Net force [N] and net moment about the centre of gravity [N m] at
-        ``t = 0`` in the inertial frame, shape ``(3,)``, with the
-        impulsive-start load (no wake at ``t = 0``).
+        ``t = 0`` in the inertial frame, shape ``(3,)`` (the impulsive-start
+        load with ``initial_wake="impulsive"``, or the steady initial-wake
+        load with ``initial_wake="steady"``).
     initial_force_imbalance_body, initial_moment_imbalance_body : numpy.ndarray
         The same net force [N] and moment [N m] in body axes, shape ``(3,)``.
         A constant thrust equal to minus these values cancels the load at
-        ``t = 0``. The start is impulsive, so this does not trim the steady
-        state.
+        ``t = 0``. With ``initial_wake="impulsive"`` this does not trim the
+        steady state.
     steady_force_imbalance, steady_moment_imbalance : numpy.ndarray
         Net force ``F_aero + F_grav`` [N] and net moment about the centre of
-        gravity [N m] of the steady vortex-lattice load of the mean state
-        (the load of ``base``, with the induced drag ``CDi``), without
-        thrust, in the inertial frame, shape ``(3,)``.
+        gravity [N m] of the steady load of the mean state, without thrust,
+        in the inertial frame, shape ``(3,)``. With
+        ``initial_wake="impulsive"`` the steady load is the steady
+        vortex-lattice load (the load of ``base``, with the induced drag
+        ``CDi``). With ``initial_wake="steady"`` it is the steady load of the
+        ring march itself: the ``t = 0`` load at the mean pose with the
+        steady starting wake. The two differ by the model difference between
+        the steady horseshoe lattice and the ring lattice (small, of the order
+        of the mesh error).
     steady_force_imbalance_body, steady_moment_imbalance_body : numpy.ndarray
         The same steady net force [N] and moment [N m] in body axes at the
         mean pose, shape ``(3,)``. A constant thrust equal to minus these
@@ -215,6 +223,14 @@ class FreeFlightResult:
     device, precision : str
         Execution device (``"cpu"`` or ``"gpu"``) and precision
         (``"float64"`` or ``"float32"``).
+    initial_wake : str
+        Start type of the wake: ``"impulsive"`` or ``"steady"``.
+    n_initial_wake : int
+        Number of steady initial wake rows present at ``t = 0`` [-] (0 for
+        ``"impulsive"``).
+    initial_wake_length : float or None
+        Length ``L0`` [m] used to size the steady initial wake, or None for
+        ``"impulsive"``.
     """
 
     time: np.ndarray
@@ -295,6 +311,9 @@ class FreeFlightResult:
     notes: list[str] = field(default_factory=list)
     device: str = "cpu"
     precision: str = "float64"
+    initial_wake: str = "impulsive"
+    n_initial_wake: int = 0
+    initial_wake_length: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a strict JSON-compatible dictionary of the result."""
@@ -382,6 +401,11 @@ class FreeFlightResult:
             },
             "device": str(self.device),
             "precision": str(self.precision),
+            "initial_wake": str(self.initial_wake),
+            "n_initial_wake": int(self.n_initial_wake),
+            "initial_wake_length_m": (
+                None if self.initial_wake_length is None else _json_float(self.initial_wake_length)
+            ),
             "trust": _pack_trust(self.trust),
             "trust_notes": list(self.trust_notes),
             "notes": list(self.notes),
@@ -415,6 +439,8 @@ def free_flight(
     store: str = "loads",
     coupling_tol: float = 1.0e-10,
     max_subiterations: int = 20,
+    initial_wake: str = "impulsive",
+    initial_wake_length: float | None = None,
 ) -> FreeFlightResult:
     """Compute the free-body flight response with the time-domain vortex-ring solver.
 
@@ -501,6 +527,16 @@ def free_flight(
         A step that does not reach *coupling_tol* gets a note, and the run
         continues. Light bodies (large apparent-mass load compared with the
         inertia) can need more sub-iterations.
+    initial_wake : {'impulsive', 'steady'}, optional
+        Start type of the wake. ``"impulsive"`` (default) starts with zero
+        wake rows at ``t = 0``. ``"steady"`` populates ``N0 = ceil(L0 / dx_w)``
+        steady initial wake rows at the mean pose (with the ``t = 0`` control
+        deflections) and the steady bound and wake circulations before step 1,
+        so a trimmed body stays at rest from ``t = 0``.
+    initial_wake_length : float or None, optional
+        Length ``L0`` [m] of the steady initial wake (finite and ``> 0``).
+        Allowed only with ``initial_wake="steady"``. None uses
+        ``max(20 * c_ref, 5 * b_ref)`` [m].
 
     Returns
     -------
@@ -532,14 +568,21 @@ def free_flight(
     It does not trim the steady state: during the starting transient the
     loads change and the body moves. To trim the mean state, use minus
     ``steady_force_imbalance_body`` and ``steady_moment_imbalance_body``
-    (the steady load of the mean state plus the weight). The body then moves
-    a little during the starting transient and returns towards the mean
-    state when the motion is stable.
+    (the steady load of the mean state plus the weight). With the default
+    ``initial_wake="impulsive"``, the body moves a little during the starting
+    transient and returns towards the mean state when the motion is stable.
+    With ``initial_wake="steady"``, the march starts from the steady flow of
+    the mean state and the steady imbalance is that of the ring march itself,
+    so the trimmed body stays near rest from ``t = 0`` and a disturbance can
+    start at ``t = 0``. A small drift remains: the far end of the finite
+    starting wake moves aft with the march and changes the induced flow a
+    little. A longer ``initial_wake_length`` makes it smaller.
     """
     if (t_end is None) == (n_steps is None):
         raise InputError("Give exactly one of t_end [s] or n_steps (not both and not neither).")
     if store not in _STORE_OPTIONS:
         raise InputError(f"store must be one of {_STORE_OPTIONS}, got {store!r}.")
+    _validate_initial_wake_args(initial_wake, initial_wake_length)
     dt_val = None if dt is None else _validate_positive_float(dt, "dt")
     t_end_val = None if t_end is None else _validate_positive_float(t_end, "t_end")
     n_steps_val = None if n_steps is None else _validate_n_steps(n_steps)
@@ -622,6 +665,8 @@ def free_flight(
         steady_loads=steady_loads,
         coupling_tol=coupling_tol,
         max_subiterations=max_subiterations,
+        initial_wake=initial_wake,
+        initial_wake_length=initial_wake_length,
     )
 
     te_idx = np.arange(resp.n_strips, dtype=np.int64) * resp.n_chord + (resp.n_chord - 1)
@@ -633,6 +678,12 @@ def free_flight(
         k_values=np.array([0.0], dtype=np.float64),
         wake_chords=MIN_TRUST_WAKE_CHORDS,
     )
+
+    wake_note = _initial_wake_note(resp.initial_wake, resp.n_initial_wake, resp.initial_wake_length)
+    if wake_note not in trust_notes:
+        trust_notes.append(wake_note)
+    if trust is not None and wake_note not in trust.warnings:
+        trust.warnings.append(wake_note)
 
     notes: list[str] = [
         "Force coefficients (CL, CD, CY) are in mean wind axes and moment coefficients (Cl, Cm, Cn) "
@@ -728,4 +779,7 @@ def free_flight(
         notes=notes,
         device=str(resp.device),
         precision=str(resp.precision),
+        initial_wake=str(resp.initial_wake),
+        n_initial_wake=int(resp.n_initial_wake),
+        initial_wake_length=resp.initial_wake_length,
     )

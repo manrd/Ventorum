@@ -3822,6 +3822,22 @@ def _parse_gust_spec(spec: Any) -> Callable[[np.ndarray, float], np.ndarray]:
     return vt.wind_shear(vt.logarithmic_shear(u_ref=u_ref, z_ref=z_ref, z0=z0), direction=direction)
 
 
+def _parse_initial_wake(
+    initial_wake: Any,
+    initial_wake_length_m: Any,
+) -> tuple[str, float | None]:
+    """Validate agent *initial_wake* and *initial_wake_length_m* [m]."""
+    mode = string(initial_wake, "initial_wake", ("impulsive", "steady"))
+    length_val = (
+        None
+        if initial_wake_length_m is None
+        else number(initial_wake_length_m, "initial_wake_length_m", exclusive_min=0.0)
+    )
+    if mode != "steady" and length_val is not None:
+        raise InputError("'initial_wake_length_m' is allowed only when initial_wake='steady'.")
+    return mode, length_val
+
+
 def _time_march_work(
     ac: Aircraft,
     sett: SolverSettings,
@@ -3830,18 +3846,29 @@ def _time_march_work(
     n_steps: int | None,
     t_end_s: float | None,
     dt_s: float | None,
+    initial_wake: str = "impulsive",
+    initial_wake_length_m: float | None = None,
 ) -> int:
-    """Estimate time-domain work as ``n_steps * n_bound * n_wake`` (``n_wake = n_steps * n_strips``)."""
+    """Estimate time-domain work as ``n_steps * n_bound * n_wake`` (``n_wake = (n0 + n_steps) * n_strips``)."""
     n_strips = _strip_count(ac, sett)
     n_bound = _planned_panels(ac, sett, fc)
     n_chord = max(1, n_bound // max(n_strips, 1))
+    dt_est = float(dt_s) if dt_s is not None else (float(ac.c_ref) / float(n_chord)) / float(fc.V_inf)
     if n_steps is not None:
         ns = int(n_steps)
     else:
         assert t_end_s is not None
-        dt_est = float(dt_s) if dt_s is not None else (float(ac.c_ref) / float(n_chord)) / float(fc.V_inf)
         ns = max(1, int(math.ceil(float(t_end_s) / dt_est - 1.0e-12)))
-    n_wake = ns * n_strips
+    n0 = 0
+    if initial_wake == "steady":
+        L0 = (
+            float(initial_wake_length_m)
+            if initial_wake_length_m is not None
+            else max(20.0 * float(ac.c_ref), 5.0 * float(ac.b_ref))
+        )
+        dx_w_est = float(fc.V_inf) * dt_est
+        n0 = max(1, int(math.ceil(L0 / dx_w_est)))
+    n_wake = (n0 + ns) * n_strips
     return int(ns * n_bound * n_wake)
 
 
@@ -3858,6 +3885,8 @@ def time_response(
     controls: dict[str, Any] | None = None,
     gust: dict[str, Any] | None = None,
     store: str = "loads",
+    initial_wake: str = "impulsive",
+    initial_wake_length_m: float | None = None,
     settings: dict[str, Any] | None = None,
     detail_level: str = "standard",
 ) -> dict[str, Any]:
@@ -3894,6 +3923,11 @@ def time_response(
         ``wind_shear``).
     store : {'loads', 'strengths'}
         ``"loads"`` (default) or ``"strengths"``.
+    initial_wake : {'impulsive', 'steady'}
+        Start type of the wake: ``"impulsive"`` (default) or ``"steady"``.
+    initial_wake_length_m : float or None
+        Length ``L0`` [m] of the steady initial wake (allowed only with
+        ``initial_wake="steady"``). Default ``max(20 * c_ref, 5 * b_ref)``.
     settings : dict or None
         Solver settings. Only VLM (``"vlm"`` or ``"auto"``) is supported.
     detail_level : {'summary', 'standard', 'full'}
@@ -3909,6 +3943,7 @@ def time_response(
     sett = parse_settings(settings)
     dl = parse_detail_level(detail_level)
     store_val = string(store, "store", ("loads", "strengths"))
+    init_wake_val, init_wake_len_val = _parse_initial_wake(initial_wake, initial_wake_length_m)
     base_rp = ac.moment_reference()
     x_cg = number(x_cg_m, "x_cg_m") if x_cg_m is not None else float(base_rp[0])
     ac.ref_point = np.array([x_cg, float(base_rp[1]), float(base_rp[2])])
@@ -3955,15 +3990,36 @@ def time_response(
         sett,
         settings,
         lambda s: _planned_panels(ac, s, fc, cap=False),
-        lambda s: _time_march_work(ac, s, fc, n_steps=n_steps_val, t_end_s=t_end_val, dt_s=dt_val),
+        lambda s: _time_march_work(
+            ac,
+            s,
+            fc,
+            n_steps=n_steps_val,
+            t_end_s=t_end_val,
+            dt_s=dt_val,
+            initial_wake=init_wake_val,
+            initial_wake_length_m=init_wake_len_val,
+        ),
     )
     strips = _check_mesh(ac, sett)
     case_sett = _case_settings(ac, sett, strips, fc)
-    work_est = _time_march_work(ac, case_sett, fc, n_steps=n_steps_val, t_end_s=t_end_val, dt_s=dt_val)
-    _check_call_work(
-        work_est,
-        "fewer time steps (smaller n_steps or t_end_s) or fewer panels (smaller n_panels or n_chord)",
+    work_est = _time_march_work(
+        ac,
+        case_sett,
+        fc,
+        n_steps=n_steps_val,
+        t_end_s=t_end_val,
+        dt_s=dt_val,
+        initial_wake=init_wake_val,
+        initial_wake_length_m=init_wake_len_val,
     )
+    work_hint = (
+        "fewer time steps (smaller n_steps or t_end_s), a shorter initial_wake_length_m, "
+        "or fewer panels (smaller n_panels or n_chord)"
+        if init_wake_val == "steady"
+        else "fewer time steps (smaller n_steps or t_end_s) or fewer panels (smaller n_panels or n_chord)"
+    )
+    _check_call_work(work_est, work_hint)
 
     res = vt.time_response(
         ac,
@@ -3976,6 +4032,8 @@ def time_response(
         controls=controls_arg,
         gust=gust_fn,
         store=store_val,
+        initial_wake=init_wake_val,
+        initial_wake_length=init_wake_len_val,
     )
     data = res.to_dict()
 
@@ -4202,6 +4260,8 @@ def free_flight(
     store: str = "loads",
     max_subiterations: int | None = None,
     coupling_tol: float | None = None,
+    initial_wake: str = "impulsive",
+    initial_wake_length_m: float | None = None,
     settings: dict[str, Any] | None = None,
     detail_level: str = "standard",
 ) -> dict[str, Any]:
@@ -4258,6 +4318,11 @@ def free_flight(
     coupling_tol : float or None
         Relative state tolerance of the coupling sub-iterations [-], 1e-14
         to 1e-3. Default 1e-10.
+    initial_wake : {'impulsive', 'steady'}
+        Start type of the wake: ``"impulsive"`` (default) or ``"steady"``.
+    initial_wake_length_m : float or None
+        Length ``L0`` [m] of the steady initial wake (allowed only with
+        ``initial_wake="steady"``). Default ``max(20 * c_ref, 5 * b_ref)``.
     settings : dict or None
         Solver settings. Only VLM (``"vlm"`` or ``"auto"``) is supported.
     detail_level : {'summary', 'standard', 'full'}
@@ -4273,6 +4338,7 @@ def free_flight(
     sett = parse_settings(settings)
     dl = parse_detail_level(detail_level)
     store_val = string(store, "store", ("loads", "strengths"))
+    init_wake_val, init_wake_len_val = _parse_initial_wake(initial_wake, initial_wake_length_m)
     base_rp = ac.moment_reference()
     x_cg = number(x_cg_m, "x_cg_m") if x_cg_m is not None else float(base_rp[0])
     ac.ref_point = np.array([x_cg, float(base_rp[1]), float(base_rp[2])])
@@ -4365,7 +4431,14 @@ def free_flight(
 
     def _work(s: SolverSettings) -> int:
         return max_sub_val * _time_march_work(
-            ac, s, fc, n_steps=n_steps_val, t_end_s=t_end_val, dt_s=dt_val,
+            ac,
+            s,
+            fc,
+            n_steps=n_steps_val,
+            t_end_s=t_end_val,
+            dt_s=dt_val,
+            initial_wake=init_wake_val,
+            initial_wake_length_m=init_wake_len_val,
         )
 
     sett, fit = _fit_span(
@@ -4377,10 +4450,13 @@ def free_flight(
     )
     strips = _check_mesh(ac, sett)
     case_sett = _case_settings(ac, sett, strips, fc)
-    _check_call_work(
-        _work(case_sett),
-        "fewer time steps (smaller n_steps or t_end_s) or fewer panels (smaller n_panels or n_chord)",
+    work_hint = (
+        "fewer time steps (smaller n_steps or t_end_s), a shorter initial_wake_length_m, "
+        "or fewer panels (smaller n_panels or n_chord)"
+        if init_wake_val == "steady"
+        else "fewer time steps (smaller n_steps or t_end_s) or fewer panels (smaller n_panels or n_chord)"
     )
+    _check_call_work(_work(case_sett), work_hint)
 
     res = vt.free_flight(
         ac,
@@ -4402,6 +4478,8 @@ def free_flight(
         store=store_val,
         coupling_tol=tol_val,
         max_subiterations=max_sub_val,
+        initial_wake=init_wake_val,
+        initial_wake_length=init_wake_len_val,
     )
     data = res.to_dict()
 
