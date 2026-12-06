@@ -39,10 +39,12 @@ core regularisation and precision guards as :mod:`ventorum.gpu.kernels`:
 
 Memory
 ------
-Persistent device-array holders (:class:`DeviceRingSet` and registered
-harmonic solver states) register with this module so that
+Persistent device-array holders register with this module so that
 :func:`ventorum.gpu.release` frees all ring GPU arrays and returns the freed
-byte count.
+byte count. The harmonic and time-march solver states are such holders.
+:class:`DeviceRingSet` is a stand-alone holder of ring geometry with the
+same registration; the solvers keep their own tensors and do not use it at
+present.
 
 References
 ----------
@@ -163,6 +165,12 @@ def _get_tail_quad() -> dict:
 
 class DeviceRingSet:
     """Registered container for vortex-ring geometry tensors on the GPU.
+
+    The solvers do not use this class at present (they keep their own
+    device tensors). It is a stand-alone holder: it uploads the ring
+    corners, the optional side polylines and the optional trailing-edge
+    closure, with the float32 two-term splits when the precision is
+    float32, and :func:`ventorum.gpu.release` frees it.
 
     Attributes
     ----------

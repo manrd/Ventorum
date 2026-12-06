@@ -546,6 +546,47 @@ def test_gpu_release_frees_ring_arrays(gpu_device, precision):
     )
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_device_ring_set_holds_and_releases_ring_geometry(gpu_device, precision):
+    """DeviceRingSet uploads the ring geometry exactly and gpu.release() frees it.
+
+    No solver uses this holder at present; the test keeps it verified.
+    """
+    from ventorum.gpu import ring_kernels as RK
+    from ventorum.unsteady.rings import build_ring_lattice
+
+    gpu.set_device("gpu")
+    gpu.set_precision(precision)
+    gpu.release()
+    gc.collect()
+    assert RK.device_bytes() == 0
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        lat = build_lattice(_cambered_naca4412_wing(n_panels=4), n_chord=4, chord_spacing="uniform")
+    rings = build_ring_lattice(lat)
+    holder = RK.DeviceRingSet(
+        rings.corners, side_nodes=rings.side_nodes, side_counts=rings.side_counts,
+        te_left=rings.te_left, te_right=rings.te_right, wake_dir=rings.wake_dir, precision=precision,
+    )
+    assert holder.n_rings == rings.n_panels
+    np.testing.assert_array_equal(holder.tensors["corners"].cpu().numpy(), rings.corners)
+    np.testing.assert_array_equal(holder.tensors["te_left"].cpu().numpy(), rings.te_left)
+    if precision == "float32":
+        hi = holder.tensors["Ch"].double()
+        lo = holder.tensors["Cl"].double()
+        np.testing.assert_allclose((hi + lo).cpu().numpy(), rings.corners, rtol=0.0, atol=1e-12)
+    held = holder.device_bytes()
+    assert held > 0
+    assert RK.device_bytes() >= held
+    freed = gpu.release()
+    gc.collect()
+    assert freed >= held
+    assert holder.device_bytes() == 0
+    assert RK.device_bytes() == 0
+
+
 # ---------------------------------------------------------------------------
 # 4. Out-of-memory fallback on GPU and CUDA-hidden fallback in a subprocess
 # ---------------------------------------------------------------------------
