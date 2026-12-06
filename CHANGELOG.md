@@ -15,6 +15,7 @@ a minor version can change a public interface.
 
 ### Changed
 
+- RESULT CHANGE. The agent tools `ventorum_stability_derivatives` and `ventorum_derivative_matrix` use the moment reference `[x_cg_m, y_ref, z_ref]`, with `y_ref` and `z_ref` from `aircraft.ref_point_m`, as the library and the unsteady agent tools do. Before, they set `y_ref = 0`, so with `y_ref != 0` the rolling and yawing moments of the offset reference were lost. Results with `y_ref = 0` do not change.
 - RESULT CHANGE (round-off). The GPU time march sums the strip loads in a fixed order, so two GPU runs of the same case give the same bits. Before, the strip sums used atomic adds, and `strip_cl` changed in the last bits (below 1e-15 relative) from run to run. GPU `strip_cl` moves once by one rounding; the six coefficients and the CPU march do not change. No speed change was measured.
 - RESULT CHANGE. Harmonic far-wake tail: the real segment behind the tail start is also cut every 2 / kappa, so long segments at high reduced frequency are resolved (relative errors far above 1 at kappa 10 for points 20 m aft of the tail start before). Segments with kappa times length of 2 or less do not change.
 - After a release of the GPU data during a time march, a GPU byte count no longer uploads the released state again; lists of device arrays move to the host too; saving, restoring and reading the march state wait for a release from another thread. No result change.

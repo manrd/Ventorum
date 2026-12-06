@@ -1909,8 +1909,8 @@ def stability_derivatives(
     """Compute the static stability derivatives about the centre of gravity.
 
     Central differences: alpha +/- 0.5 deg, beta +/- 1 deg. The moment
-    reference point is ``[x_cg_m, 0, z_ref]`` (``z_ref`` from the aircraft
-    reference point). With ``flight_condition.h_m`` the ground is ``h_m``
+    reference point is ``[x_cg_m, y_ref, z_ref]`` (``y_ref`` and ``z_ref``
+    from the aircraft reference point). With ``flight_condition.h_m`` the ground is ``h_m``
     below that point for every case, so the derivatives are at constant
     height. The ``axes`` input selects the axis system of the point
     moments and of the moment derivatives (``"body"`` by default,
@@ -1947,7 +1947,7 @@ def stability_derivatives(
     ax = parse_axes(axes)
     base = ac.moment_reference()
     x_cg = number(x_cg_m, "x_cg_m") if x_cg_m is not None else float(base[0])
-    ac.ref_point = np.array([x_cg, 0.0, float(base[2])])
+    ac.ref_point = np.array([x_cg, float(base[1]), float(base[2])])
     ac.compute_reference_values()
     c_ref = float(ac.c_ref)
     _check_method(ac, sett.solver_type, sett.wake_alignment, c["h_m"] is not None)
@@ -2002,7 +2002,7 @@ def stability_derivatives(
             "h_step_m": rnd(hd.steps["h_m"], 6) if hd is not None else None,
             "alpha_step_deg": 0.5,
             "pivot_point_m": [rnd(v, 5) for v in ac.moment_reference()],
-            "note": f"{_IRODOV_DEFINITION} Here the pivot is the CG point [x_cg_m, 0, z_ref]. Local central "
+            "note": f"{_IRODOV_DEFINITION} Here the pivot is the CG point [x_cg_m, y_ref, z_ref]. Local central "
                     "differences of height_derivatives (alpha +/- 0.5 deg at constant height of the CG, h "
                     "+/- 5 % of the smallest clearance at constant attitude), same chordwise mesh.",
         }
@@ -2088,7 +2088,7 @@ def stability_derivatives(
            else f"not stable (Cn_beta = {Cn_b_sel:.5f}/rad <= 0)")
 
     notes = [
-        "Moments about the CG point [x_cg_m, 0, z_ref]. x is aft. Cl > 0 right wing down, Cm > 0 nose up, "
+        "Moments about the CG point [x_cg_m, y_ref, z_ref]. x is aft. Cl > 0 right wing down, Cm > 0 nose up, "
         "Cn > 0 nose right.",
         "static_margin_fraction = (x_np - x_cg)/c_ref = -Cm_alpha/CL_alpha. Positive = stable.",
         "A wing without a fin has a small Cn_beta; its sign alone says little about directional stability.",
@@ -3368,7 +3368,7 @@ def derivative_matrix(
     ax = parse_axes(axes)
     base = ac.moment_reference()
     x_cg = number(x_cg_m, "x_cg_m") if x_cg_m is not None else float(base[0])
-    ac.ref_point = np.array([x_cg, 0.0, float(base[2])])
+    ac.ref_point = np.array([x_cg, float(base[1]), float(base[2])])
     ac.compute_reference_values()
     in_ground = c["h_m"] is not None
     _check_method(ac, sett.solver_type, sett.wake_alignment, in_ground)
@@ -4679,7 +4679,8 @@ def free_flight(
     x_cg_m : float or None
         Centre-of-gravity x coordinate [m], geometry axes (x aft). The centre
         of gravity, the moment reference and the rotation point are
-        ``[x_cg_m, 0, z_ref]``.
+        ``[x_cg_m, y_ref, z_ref]``, with ``y_ref`` and ``z_ref`` from the
+        aircraft reference point.
     mass_kg : float
         Mass [kg].
     inertia_kg_m2 : dict

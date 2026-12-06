@@ -1536,8 +1536,9 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "wing": _SURFACE_SCHEMA,
                 "aircraft": _AIRCRAFT_SCHEMA,
                 "flight_condition": CONDITION_SCHEMA,
-                "x_cg_m": _num("Centre of gravity x position [m], geometry axes (x aft). Default: the "
-                               "aircraft ref_point_m x, else 0."),
+                "x_cg_m": _num("Centre of gravity x position [m], geometry axes (x aft). The moment "
+                               "reference is [x_cg_m, y_ref, z_ref], with y_ref and z_ref from the aircraft "
+                               "ref_point_m. Default: the aircraft ref_point_m x, else 0."),
                 "settings": SETTINGS_SCHEMA,
                 "detail_level": {**DETAIL_LEVEL, "default": "standard"},
                 "axes": {**AXES_SCHEMA, "default": "body",
@@ -1740,8 +1741,9 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "description": "Optional list of control names to differentiate. Default: all controls.",
                 },
                 "axes": {**AXES_SCHEMA, "default": "body"},
-                "x_cg_m": _num("Centre of gravity x position [m], geometry axes (x aft). Default: the "
-                               "aircraft ref_point_m x, else 0."),
+                "x_cg_m": _num("Centre of gravity x position [m], geometry axes (x aft). The moment "
+                               "reference is [x_cg_m, y_ref, z_ref], with y_ref and z_ref from the aircraft "
+                               "ref_point_m. Default: the aircraft ref_point_m x, else 0."),
                 "detail_level": {**DETAIL_LEVEL, "default": "standard"},
             },
             "additionalProperties": False,
