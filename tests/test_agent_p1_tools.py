@@ -409,7 +409,8 @@ def test_new_schemas_export():
     """All four formats export the new tools; nested arrays keep items in Gemini."""
     for fmt in ("openai", "anthropic", "gemini", "mcp"):
         schemas = get_tool_schemas(fmt)
-        assert len(schemas) == 19  # with the two 2D airfoil tools, the dynamic derivatives and the three time-domain tools
+        # With the two 2D airfoil tools, the dynamic derivatives, the three time-domain tools and their two batch tools.
+        assert len(schemas) == 21
         strict_json(schemas)
     gemini = {t["name"]: t for t in get_tool_schemas("gemini")}
     wing_props = gemini["ventorum_wing_analysis"]["parameters"]["properties"]["wing"]["properties"]
