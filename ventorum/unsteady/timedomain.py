@@ -427,6 +427,61 @@ def _move_wing_geometry_gpu(
     return cp_g, normal_bc_g, corners_g, te_left_g, te_right_g, side_nodes_g
 
 
+def _strip_gather_index(strip_of: np.ndarray, n_strips: int) -> np.ndarray:
+    """Return a padded gather index that sums values per strip in a fixed order.
+
+    Parameters
+    ----------
+    strip_of : numpy.ndarray
+        Strip index of each value, shape ``(n,)``.
+    n_strips : int
+        Number of strips.
+
+    Returns
+    -------
+    numpy.ndarray
+        Index array of shape ``(n_strips, max_count)``. Row ``s`` holds the
+        positions of the values of strip ``s`` in ascending order. The
+        padding entries point to position ``n``, which holds a zero (see
+        :func:`_strip_sum_gpu`).
+    """
+    strip_of = np.asarray(strip_of, dtype=np.int64)
+    n = strip_of.shape[0]
+    counts = np.bincount(strip_of, minlength=n_strips)
+    width = max(int(counts.max()) if counts.size else 0, 1)
+    out = np.full((n_strips, width), n, dtype=np.int64)
+    order = np.argsort(strip_of, kind="stable")
+    starts = np.concatenate([[0], np.cumsum(counts)[:-1]])
+    col = np.arange(n) - np.repeat(starts, counts)
+    out[strip_of[order], col] = order
+    return out
+
+
+def _strip_sum_gpu(values_g: Any, gather_g: Any) -> Any:
+    """Sum CUDA values per strip in a fixed order (same result on every run).
+
+    ``index_add_`` on a CUDA tensor adds with atomic operations, whose order
+    changes from run to run, so the last bits of a strip sum change. A gather
+    into a padded table and a row sum add in the same order every time.
+
+    Parameters
+    ----------
+    values_g : torch.Tensor
+        Values to sum, shape ``(n,)`` (for example strip lift [N]).
+    gather_g : torch.Tensor
+        Padded gather index from :func:`_strip_gather_index` on the same device.
+
+    Returns
+    -------
+    torch.Tensor
+        Sum per strip, shape ``(n_strips,)``, in the unit of *values_g*.
+    """
+    import torch
+
+    padded = torch.cat([values_g, values_g.new_zeros(1)])
+    return padded[gather_g].sum(dim=1)
+
+
 def _rings_to_horseshoe_gpu(gamma_rings_g: Any, n_chord: int) -> Any:
     """Convert CUDA ring circulations [m^2/s] to horseshoe circulations [m^2/s]."""
     import torch
@@ -2816,8 +2871,12 @@ class _TimeDomainStepper:
         st["wake_conv"] = engine._f64(self.wake_conv)
         st["v_base_wake"] = engine._f64(self.v_base_wake)
         st["te_idx"] = torch.as_tensor(self.te_idx, dtype=torch.int64, device=dev)
-        st["eval_strips"] = torch.as_tensor(self.eval_strips, dtype=torch.int64, device=dev)
-        st["panel_strip"] = torch.as_tensor(rings.panel_strip, dtype=torch.int64, device=dev)
+        st["eval_strip_gather"] = torch.as_tensor(
+            _strip_gather_index(self.eval_strips, n_s), dtype=torch.int64, device=dev,
+        )
+        st["panel_strip_gather"] = torch.as_tensor(
+            _strip_gather_index(rings.panel_strip, n_s), dtype=torch.int64, device=dev,
+        )
         st["seg_scale"] = engine._f64(self.seg_scale)
         st["g_norm"] = None if self.ground is None else engine._f64(self.ground.normal)
         st["side_counts"] = (
@@ -3812,7 +3871,6 @@ class _TimeDomainStepper:
 
         assert self._gpu_state is not None
         st = self._gpu_state.tensors
-        dev = engine._dev()
         prec = self.precision
 
         step = self.step
@@ -4189,8 +4247,7 @@ class _TimeDomainStepper:
         F_seg_g = (self.rho * g_all_g * st["seg_scale"])[:, None] * torch.linalg.cross(V_eff_g, seg_vec_g, dim=-1)
         F_tot_g = torch.sum(F_seg_g, dim=0)
         M_tot_g = torch.sum(torch.linalg.cross(arm_all_g, F_seg_g, dim=-1), dim=0)
-        s_lift_g = torch.zeros(self.n_strips, dtype=torch.float64, device=dev)
-        s_lift_g.index_add_(0, st["eval_strips"], F_seg_g @ st["L_0"])
+        s_lift_g = _strip_sum_gpu(F_seg_g @ st["L_0"], st["eval_strip_gather"])
 
         if step >= 2:
             dG_dt_g: torch.Tensor | None = (
@@ -4209,7 +4266,7 @@ class _TimeDomainStepper:
                 M_tot_g = M_tot_g + torch.sum(coef_am_g[:, None] * area_moment_vec_g, dim=0)
             else:
                 M_tot_g = M_tot_g + torch.sum(torch.linalg.cross(arm_ring_g, F_am_g, dim=-1), dim=0)
-            s_lift_g.index_add_(0, st["panel_strip"], F_am_g @ st["L_0"])
+            s_lift_g = s_lift_g + _strip_sum_gpu(F_am_g @ st["L_0"], st["panel_strip_gather"])
 
         if self.te_correction and step >= 1:
             V_bound_te_b_g = st["V_bound_te_b"]

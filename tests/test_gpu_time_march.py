@@ -722,3 +722,46 @@ def test_gpu_long_march_crosses_the_chunks_and_equals_cpu(gpu_device, h_ground):
     assert got.device == "gpu"
     for name in ("CL", "CD", "CY", "Cl", "Cm", "Cn"):
         _assert_rel_close(getattr(got, name), getattr(ref, name), TOL["float64"], f"{name} (h={h_ground})")
+
+
+def test_strip_gather_sum_equals_the_per_strip_sum():
+    """The padded strip gather sums each strip and leaves empty strips at zero (torch on the CPU)."""
+    torch = pytest.importorskip("torch")
+    from ventorum.unsteady.timedomain import _strip_gather_index, _strip_sum_gpu
+
+    rng = np.random.default_rng(3)
+    strip_of = rng.integers(0, 7, size=50)
+    strip_of[strip_of == 4] = 5  # strip 4 is empty
+    values = rng.normal(size=50)
+    gather = _strip_gather_index(strip_of, 8)
+    assert gather.shape[0] == 8
+    got = _strip_sum_gpu(torch.as_tensor(values), torch.as_tensor(gather)).numpy()
+    ref = np.zeros(8)
+    np.add.at(ref, strip_of, values)
+    np.testing.assert_allclose(got, ref, rtol=0.0, atol=1e-14)
+    assert got[4] == 0.0 and got[7] == 0.0
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.parametrize("h_ground", [None, 0.5])
+def test_gpu_march_repeats_bit_for_bit(gpu_device, precision, h_ground):
+    """Two GPU marches of the same case give the same bits, also in the strip loads.
+
+    The strip sums used atomic adds before, whose order changes from run to
+    run; the strip loads then changed in the last bits.
+    """
+    ac = _flapped_wing(n_panels=16)
+    st = vt.SolverSettings(solver_type="vlm", n_panels=16, n_chord=4, chord_spacing="uniform")
+    cond = vt.FlightCondition(V_inf=20.0, rho=1.225, alpha=math.radians(4.0), h=h_ground)
+    omega = 2.0 * 0.25 * cond.V_inf / ac.c_ref
+    motion = {"z": lambda t: 0.03 * math.sin(omega * t), "pitch": lambda t: math.radians(2.0) * math.sin(omega * t)}
+    controls = {"flap": lambda t: math.radians(4.0) * math.sin(omega * t + 0.3)}
+
+    gpu.set_device("gpu")
+    gpu.set_precision(precision)
+    runs = [vt.time_response(ac, cond, st, n_steps=20, motion=motion, controls=controls) for _ in range(3)]
+    assert all(r.device == "gpu" for r in runs)
+    for r in runs[1:]:
+        for name in ("CL", "CD", "CY", "Cl", "Cm", "Cn", "strip_cl"):
+            np.testing.assert_array_equal(getattr(r, name), getattr(runs[0], name), err_msg=name)
