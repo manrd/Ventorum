@@ -29,10 +29,13 @@ are:
 * ``C_alpha(k) = Re H_theta(k)`` [1/rad].
 * ``C_q(k) = Im H_pureq(k) / k`` [-] from the pure pitch-rate motion (pitch
   ``theta`` combined with heave ``z = V_inf theta / (i omega)`` so that the
-  incidence stays zero; at every loaded mean state, in free air and in
-  ground effect, evaluated directly at constant height with a straight
-  wake, so the static height term ``C_h`` does not introduce a ``1 / k^2``
-  singularity; see the theory page for this model limit).
+  incidence stays zero). In free air, and at an unloaded mean state, this
+  is the combination ``H_theta(k) + H_z(k) / (2 i k)``; at a loaded mean
+  state in free air its ``k -> 0`` value is the value at the probe
+  ``K_ZERO_PROBE``. At a loaded mean state in ground effect, ``C_h`` is
+  not zero and the combination is singular, so the response is solved
+  directly at constant height with a straight wake (see the theory page
+  for this model limit).
 * ``C_alpha_dot(k) = Im H_theta(k) / k - C_q(k)`` [-] per unit
   ``(dalpha/dt) c_ref / (2 V_inf)``.
 * ``C_h(k) = Re H_z(k)`` [-] per unit ``h / c_ref`` (zero in free air).
@@ -426,33 +429,39 @@ def _solve_pure_pitch_rate_responses(
     system: _HarmonicRingSystem,
     resp: _HarmonicResponse,
     k_solve: np.ndarray,
-) -> np.ndarray:
-    """Return complex pure pitch-rate responses ``H_pureq(k)`` [1/rad], shape ``(len(k_solve), 6)``.
+) -> tuple[np.ndarray, bool]:
+    """Return complex pure pitch-rate responses ``H_pureq(k)`` [1/rad] and the method flag.
 
-    For an unloaded mean state (``not system.has_mean_load``) with the heave
-    axis ``e_h = cos(beta) L_0``, the exact kinematic combination
-    ``H_theta(k) + H_z(k) / (2 i k)`` cancels the incidence term identically
-    with zero extra linear solves. With sideslip, or banked in ground effect,
-    ``e_h`` is not ``cos(beta) L_0`` and the combination does not cancel the
-    incidence, so these states use the direct solve. For a loaded
-    mean state (especially in ground effect where ``C_h != 0``), solving the
-    pure pitch-rate right-hand side directly on the already-factorised
-    Woodbury system keeps the height fixed and avoids the ``-C_h / (2 k^2)``
-    singularity while agreeing with ``H_theta + H_z / (2 i k)`` to round-off
-    when the mean load is zero.
+    The first output has shape ``(len(k_solve), 6)``. The second output is
+    True when the responses come from the kinematic combination
+    ``H_theta(k) + H_z(k) / (2 i k)``, and False when they come from the
+    direct solve.
 
-    The loaded right-hand side holds the kinematic rotation velocity only. It
-    does not add the loaded-mean-state geometric terms (bound rings moving
-    relative to the steady wake, travelling-wave wake displacement), so the
-    wake stays straight in this response. This is the model of
-    ``rate_derivatives``; the size of the omitted terms is not measured.
+    The combination is used when the heave axis is ``e_h = cos(beta) L_0``
+    and the mean state is unloaded or in free air. It needs no extra linear
+    solve. It cancels the incidence term identically, and at a loaded mean
+    state in free air it keeps the loaded-mean-state terms of the pitch and
+    heave responses (the bound rings move relative to the steady wake, and
+    the wake displacement travels). In free air the static height term
+    ``C_h`` is zero, so the ``1 / k`` heave term has no singularity. With
+    sideslip, or banked in ground effect, ``e_h`` is not ``cos(beta) L_0``
+    and the combination does not cancel the incidence, so these states use
+    the direct solve.
+
+    At a loaded mean state in ground effect, ``C_h`` is not zero and the
+    combination has a ``-C_h / (2 k^2)`` singularity. These states solve
+    the pure pitch-rate right-hand side directly on the already-factorised
+    Woodbury system at constant height. The loaded right-hand side holds
+    the kinematic rotation velocity only. It does not add the
+    loaded-mean-state geometric terms, so the wake stays straight in this
+    response. This is the model of ``rate_derivatives``.
     """
     n_k = k_solve.size
     out = np.zeros((n_k, 6), dtype=np.complex128)
 
     cos_beta = math.hypot(float(system.d_0[0]), float(system.d_0[2]))
     shortcut_valid = bool(np.allclose(system.e_h, cos_beta * system.L_0, rtol=0.0, atol=1e-12))
-    if not system.has_mean_load and shortcut_valid:
+    if shortcut_valid and (not system.has_mean_load or system.ground is None):
         for ik, kf in enumerate(k_solve):
             if kf == 0.0:
                 continue
@@ -460,7 +469,7 @@ def _solve_pure_pitch_rate_responses(
                 h_th = getattr(resp.pitch, name)[ik]
                 h_z = getattr(resp.heave, name)[ik]
                 out[ik, ic] = h_th + h_z / (2.0j * kf)
-        return out
+        return out, True
 
     zero_v = np.zeros_like(system.P_load)
     ey_arm = _ey_cross(system.arm_all)
@@ -505,7 +514,7 @@ def _solve_pure_pitch_rate_responses(
             include_te_correction=system.te_correction,
         )
         out[ik] = coeffs_q
-    return out
+    return out, False
 
 
 def _transform_six_to_stability(
@@ -738,7 +747,7 @@ def dynamic_derivatives(
         wake_alignment=sett.wake_alignment,
     )
     resp = system.solve(k_solve)
-    pureq_solve = _solve_pure_pitch_rate_responses(system, resp, k_solve)
+    pureq_solve, pureq_combined = _solve_pure_pitch_rate_responses(system, resp, k_solve)
 
     # Steady base solve on the identical lattice for the preserved steady trust assessment.
     fixed_sett = sett.clone()
@@ -791,6 +800,14 @@ def dynamic_derivatives(
             k0_ctrl_vec[cname] = _transform_six_to_stability(k0_ctrl_vec[cname], rot_bs, b_ref, c_ref)
 
     # Exact k -> 0 limits for alpha, q, h; small-k probe at k_probe for alpha_dot and h_dot.
+    # At a loaded mean state in free air, C_q(k) comes from the combination
+    # H_theta + H_z / (2 i k), which keeps the loaded-mean-state wake terms.
+    # The straight-wake k = 0 limit does not hold these terms, so the
+    # k -> 0 value of C_q is the probe value of the same combination. Thus
+    # C_q and C_alpha_dot are continuous at k = 0.
+    q_from_probe = bool(pureq_combined and system.has_mean_load)
+    if q_from_probe:
+        k0_q_vec = np.asarray(H_pq_all[probe_idx].imag / k_probe, dtype=np.float64)
     k0_alpha_dot_vec = H_th_all[probe_idx].imag / k_probe - k0_q_vec
     k0_h_dot_vec = H_z_all[probe_idx].imag / (2.0 * k_probe)
     k0_h_dot_ground_vec = k0_h_dot_vec + k0_pitch_vec
@@ -903,6 +920,13 @@ def dynamic_derivatives(
             f"Ground effect at h={float(condition.h):g} m (h/c_ref={float(condition.h) / c_ref:.4g}): "
             "pitch is about ref_point at constant height, heave moves along the ground normal at constant attitude, "
             "and C_q is evaluated from the pure pitch-rate motion at constant height."
+        )
+    if q_from_probe:
+        notes.append(
+            "Loaded mean state in free air: C_q comes from H_theta + H_z / (2 i k), which keeps the "
+            "loaded-mean-state wake terms, and its k -> 0 value is evaluated at the probe "
+            f"k = {k_probe:g}. It differs from the straight-wake steady pitch-rate derivative of "
+            "rate_derivatives by these wake terms."
         )
     notes.extend(trust_notes)
     for note in resp.notes:

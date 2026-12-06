@@ -159,8 +159,24 @@ def test_k0_matches_steady_solvers_default_settings(h_ground):
     tol = 5.0e-3
     assert abs(res.k0["CL_alpha"] - cl_a_ref) <= tol * max(abs(cl_a_ref), 1.0)
     assert abs(res.k0["Cm_alpha"] - cm_a_ref) <= tol * max(abs(cm_a_ref), 1.0)
-    assert abs(res.k0["CL_q"] - rd.derivatives["CL_q"]) <= tol * max(abs(rd.derivatives["CL_q"]), 1.0)
-    assert abs(res.k0["Cm_q"] - rd.derivatives["Cm_q"]) <= tol * max(abs(rd.derivatives["Cm_q"]), 1.0)
+    if h_ground is not None:
+        # In ground effect the loaded pure pitch-rate response keeps the
+        # straight-wake model of rate_derivatives, so the k -> 0 limits agree.
+        assert abs(res.k0["CL_q"] - rd.derivatives["CL_q"]) <= tol * max(abs(rd.derivatives["CL_q"]), 1.0)
+        assert abs(res.k0["Cm_q"] - rd.derivatives["Cm_q"]) <= tol * max(abs(rd.derivatives["Cm_q"]), 1.0)
+    else:
+        # At a loaded mean state in free air, C_q keeps the loaded-mean-state
+        # wake terms that the straight-wake rate_derivatives leaves out, so
+        # the two differ by these terms (about 1 % here). The unloaded state
+        # has no such terms, and there the k -> 0 limits agree.
+        cond_0 = vt.FlightCondition(V_inf=30.0, rho=1.225, alpha=0.0)
+        rd_0 = vt.rate_derivatives(ac, cond_0, st, step=0.01, axes="body")
+        res_0 = vt.dynamic_derivatives(ac, cond_0, st, k=(0.0, 0.1))
+        assert abs(res_0.k0["CL_q"] - rd_0.derivatives["CL_q"]) <= tol * max(abs(rd_0.derivatives["CL_q"]), 1.0)
+        assert abs(res_0.k0["Cm_q"] - rd_0.derivatives["Cm_q"]) <= tol * max(abs(rd_0.derivatives["Cm_q"]), 1.0)
+        for c in ("CL_q", "Cm_q"):
+            rel = abs(res.k0[c] - rd.derivatives[c]) / abs(rd.derivatives[c])
+            assert 1.0e-3 < rel < 3.0e-2, (c, rel)
 
     if h_ground is not None:
         hd = vt.height_derivatives(ac, cond, st, h_step=1.0e-4, alpha_step_deg=1.0e-3, axes="body")
@@ -254,10 +270,22 @@ def test_stability_axes_option():
         assert np.allclose(r_stab.derivatives[f"Cl_{suffix}"], cl_exp, atol=1e-13)
         assert np.allclose(r_stab.derivatives[f"Cn_{suffix}"], cn_exp, atol=1e-13)
 
-    # Stability-axis pitch-rate moment derivatives match rate_derivatives(..., axes='stability') within 5e-3.
+    # The k -> 0 limits follow the same axes rule.
+    for suffix in ("alpha", "q", "alpha_dot"):
+        assert r_stab.k0[f"Cm_{suffix}"] == pytest.approx(r_body.k0[f"Cm_{suffix}"], abs=1e-13)
+        cl_exp = ca * r_body.k0[f"Cl_{suffix}"] + sa * r_body.k0[f"Cn_{suffix}"]
+        cn_exp = -sa * r_body.k0[f"Cl_{suffix}"] + ca * r_body.k0[f"Cn_{suffix}"]
+        assert r_stab.k0[f"Cl_{suffix}"] == pytest.approx(cl_exp, abs=1e-13)
+        assert r_stab.k0[f"Cn_{suffix}"] == pytest.approx(cn_exp, abs=1e-13)
+
+    # This is a loaded mean state in free air: C_q keeps the loaded-mean-state
+    # wake terms that the straight-wake rate_derivatives leaves out. The
+    # stability-axis pitch-rate moment derivatives stay within 5 % of
+    # rate_derivatives(..., axes='stability'), and the difference is not zero.
     for c in ("Cl", "Cm", "Cn"):
         ref = rd_stab.derivatives[f"{c}_q"]
-        assert abs(r_stab.k0[f"{c}_q"] - ref) <= 5.0e-3 * max(abs(ref), 1.0)
+        assert abs(r_stab.k0[f"{c}_q"] - ref) <= 5.0e-2 * max(abs(ref), 1.0)
+    assert abs(r_stab.k0["Cm_q"] - rd_stab.derivatives["Cm_q"]) > 1.0e-3 * abs(rd_stab.derivatives["Cm_q"])
 
 
 # ---------------------------------------------------------------------------

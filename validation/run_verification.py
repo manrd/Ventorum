@@ -844,9 +844,24 @@ def case_unsteady_rings() -> str:
         pairs = [
             ("CL_alpha", res.k0["CL_alpha"], cla),
             ("Cm_alpha", res.k0["Cm_alpha"], cma),
-            ("CL_q", res.k0["CL_q"], rd.derivatives["CL_q"]),
-            ("Cm_q", res.k0["Cm_q"], rd.derivatives["Cm_q"]),
         ]
+        if h_val is None:
+            # At a loaded mean state in free air, C_q keeps the loaded-mean-state
+            # wake terms that the straight-wake rate_derivatives leaves out (see
+            # the time-march check below). At alpha = 0 the mean state is
+            # unloaded, the two models are the same and the limits must agree.
+            cond_q = vt.FlightCondition(V_inf=30.0, rho=1.225, alpha=0.0)
+            res_q = vt.dynamic_derivatives(ac6, cond_q, st6, k=(0.0,))
+            rd_q = vt.rate_derivatives(ac6, cond_q, st6, step=0.01, axes="body")
+            pairs.extend([
+                ("CL_q (alpha = 0)", res_q.k0["CL_q"], rd_q.derivatives["CL_q"]),
+                ("Cm_q (alpha = 0)", res_q.k0["Cm_q"], rd_q.derivatives["Cm_q"]),
+            ])
+        else:
+            pairs.extend([
+                ("CL_q", res.k0["CL_q"], rd.derivatives["CL_q"]),
+                ("Cm_q", res.k0["Cm_q"], rd.derivatives["Cm_q"]),
+            ])
         if h_val is not None:
             hd = vt.height_derivatives(ac6, cond, st6, h_step=1e-4, alpha_step_deg=1e-3, axes="body")
             pairs.extend([
@@ -859,6 +874,35 @@ def case_unsteady_rings() -> str:
                 h_label, name, f"{val:+.6f}", f"{ref:+.6f}",
                 f"{d:.2e}", f"{tol_def:g}", verdict(d < tol_def),
             ])
+
+    # (a2) Loaded pure pitch rate in free air against a small-amplitude time march.
+    ac_q = _unsteady_rect_wing(3.0, n_panels=4)
+    st_q = vt.SolverSettings(solver_type="vlm", n_panels=4, n_chord=4)
+    v_q, k_q, th0 = 25.0, 0.3, np.radians(0.1)
+    cond_q = vt.FlightCondition(V_inf=v_q, rho=1.225, alpha=np.radians(5.0))
+    res_q = vt.dynamic_derivatives(ac_q, cond_q, st_q, k=(k_q,))
+    omega = 2.0 * k_q * v_q / float(ac_q.c_ref)
+    period = 2.0 * np.pi / omega
+    motion_q = {
+        "pitch": lambda t: th0 * np.sin(omega * t),
+        "z": lambda t: v_q * th0 * (1.0 - np.cos(omega * t)) / omega,
+    }
+    dt_q = 0.25 / v_q
+    n_q = int(round(5.0 * period / dt_q))
+    kw_q = dict(n_steps=n_q, initial_wake="steady", initial_wake_length=60.0)
+    tr_move = vt.time_response(ac_q, cond_q, st_q, motion=motion_q, **kw_q)
+    tr_still = vt.time_response(ac_q, cond_q, st_q, **kw_q)
+    t_q = np.asarray(tr_move.time)
+    last = t_q >= t_q[-1] - 3.0 * period
+    basis = np.column_stack([np.cos(omega * t_q[last]), np.sin(omega * t_q[last]), np.ones(int(last.sum()))])
+    tol_q = 3e-3
+    rows_q = []
+    for name in ("CL", "Cm"):
+        dy = np.asarray(getattr(tr_move, name)) - np.asarray(getattr(tr_still, name))
+        ref = float(np.linalg.lstsq(basis, dy[last], rcond=None)[0][0] / (th0 * k_q))
+        val = float(res_q.derivatives[f"{name}_q"][0])
+        d = abs(val - ref) / abs(ref)
+        rows_q.append([f"{name}_q", f"{val:+.6f}", f"{ref:+.6f}", f"{d:.2e}", f"{tol_q:g}", verdict(d < tol_q)])
 
     # (b) Exact-equivalence settings (TE closure at TE, zero core) on AR 6 (24 x 8).
     rows_b = []
@@ -1096,7 +1140,19 @@ def case_unsteady_rings() -> str:
         table(["case", "derivative", "dynamic_derivatives", "steady reference", "difference", "limit", "check"], rows_a), "",
         "Tolerance: scaled difference |val - ref| / max(|ref|, 1) below 5e-3, because the default trailing-edge "
         "ring closure (0.25 dx_TE aft of the trailing edge) and default vortex core differ slightly from the "
-        "steady horseshoe lattice.", "",
+        "steady horseshoe lattice. The free-air pitch-rate rows use alpha = 0 (an unloaded mean state): at a "
+        "loaded mean state in free air, `dynamic_derivatives` keeps the loaded-mean-state wake terms in C_q, "
+        "which the straight-wake `rate_derivatives` leaves out. The next table checks that state.", "",
+        "### Loaded pure pitch rate in free air against a time march", "",
+        "Rectangular AR 6 wing (4 panels per semi-span, 8 strips x 4 chordwise = 32 rings), V = 25 m/s, "
+        "alpha = 5 deg, free air, k = 0.3. `dynamic_derivatives` C_q against a small-amplitude `time_response` "
+        "of the pure pitch-rate motion: pitch 0.1 deg sin(omega t) with heave z = V theta0 (1 - cos(omega t)) / "
+        "omega, so the incidence stays constant, from a steady start (60 m starting wake), 5 periods. The "
+        "reference is the in-phase part of the load change over the last 3 periods, minus a march without "
+        "motion, divided by theta0 k.", "",
+        table(["derivative", "dynamic_derivatives", "time march", "rel. difference", "limit", "check"], rows_q), "",
+        "Tolerance: relative difference below 3e-3, because the march has a finite starting wake and the "
+        "harmonic system a finite discrete wake with a far-wake tail.", "",
         "### Steady limit (exact-equivalence settings)", "",
         "Same AR 6 wing (24 x 8), V = 30 m/s, alpha = 4 deg, with trailing-edge closure at the trailing edge "
         "(`te_extension_fraction = 0`) and zero vortex core (`rc = 0`, `CORE_RADIUS_FRACTION = 0`) via "
