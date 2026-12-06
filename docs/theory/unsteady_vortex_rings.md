@@ -227,6 +227,7 @@ and the quasi-steady lift-rate limit as $k \to 0$ is $C_{L_q} = C_{L_\alpha} = 2
 - Flat, prescribed wake marching along the mean wake direction (no wake roll-up or free-wake deformation).
 - Flat, rigid ground plane with no ground boundary layer when `condition.h` is set.
 - Longitudinal rigid-body motions (pitch $\theta$ and heave $z$) plus named chordwise control deflections. Lateral rigid-body angular rates and sideslip rate are not yet modelled.
+- In sideslip with the free-stream wake (`wake_alignment="freestream"`, the default), the ring lattice and the steady horseshoe lattice are different models. The steady horseshoe legs leave the bound vortex along the free stream; the ring lattice keeps its side edges along the panels and starts the wake at the trailing edge. The lift slopes stay close, but the rolling moment due to alpha differs at large sideslip. With `wake_alignment="body"` the two lattices have the same wake and agree. The verification report (V16, sideslip table) gives both cases.
 
 ## Envelope
 

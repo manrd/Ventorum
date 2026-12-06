@@ -904,6 +904,27 @@ def case_unsteady_rings() -> str:
         d = abs(val - ref) / abs(ref)
         rows_q.append([f"{name}_q", f"{val:+.6f}", f"{ref:+.6f}", f"{d:.2e}", f"{tol_q:g}", verdict(d < tol_q)])
 
+    # (a3) Sideslip: steady ring-march state against the steady vortex lattice.
+    d_side = 1e-3
+    rows_s, rows_s_info = [], []
+    tol_s = 1e-4
+    for wa in ("body", "freestream"):
+        st_s = vt.SolverSettings(solver_type="vlm", n_panels=12, n_chord=8, wake_alignment=wa)
+        vals = []
+        for a_deg in (4.0 - np.degrees(d_side) / 2.0, 4.0 + np.degrees(d_side) / 2.0):
+            cond_s = vt.FlightCondition(V_inf=30.0, rho=1.225, alpha=np.radians(a_deg), beta=np.radians(20.0))
+            r_s = vt.analyze(ac6, cond_s, st_s)
+            tr_s = vt.time_response(ac6, cond_s, st_s, n_steps=1, initial_wake="steady", initial_wake_length=200.0)
+            vals.append((r_s.totals.CL, float(tr_s.CL[0]), r_s.totals.Cl, float(tr_s.Cl[0])))
+        for name, i_vlm, i_ring in (("CL_alpha", 0, 1), ("Cl_alpha", 2, 3)):
+            vlm = (vals[1][i_vlm] - vals[0][i_vlm]) / d_side
+            ring = (vals[1][i_ring] - vals[0][i_ring]) / d_side
+            d = abs(ring - vlm) / abs(vlm)
+            if wa == "body":
+                rows_s.append([name, f"{vlm:+.6f}", f"{ring:+.6f}", f"{d:.2e}", f"{tol_s:g}", verdict(d < tol_s)])
+            else:
+                rows_s_info.append([name, f"{vlm:+.6f}", f"{ring:+.6f}", f"{100.0 * (ring - vlm) / abs(vlm):+.2f} %"])
+
     # (b) Exact-equivalence settings (TE closure at TE, zero core) on AR 6 (24 x 8).
     rows_b = []
     old_crf = lattice_mod.CORE_RADIUS_FRACTION
@@ -1153,6 +1174,18 @@ def case_unsteady_rings() -> str:
         table(["derivative", "dynamic_derivatives", "time march", "rel. difference", "limit", "check"], rows_q), "",
         "Tolerance: relative difference below 3e-3, because the march has a finite starting wake and the "
         "harmonic system a finite discrete wake with a far-wake tail.", "",
+        "### Sideslip: steady ring state against the steady vortex lattice", "",
+        "Same AR 6 wing (24 x 8), V = 30 m/s, alpha = 4 deg, beta = 20 deg, free air. Central differences "
+        "(d_alpha = 1e-3 rad) of `analyze` against the steady state of the ring lattice: step 0 of "
+        "`time_response` with a steady starting wake of 200 m. With the wake along the body x axis "
+        "(`wake_alignment=\"body\"`) the two lattices have the same wake, and they must agree.", "",
+        table(["derivative", "steady lattice", "ring lattice", "rel. difference", "limit", "check"], rows_s), "",
+        "Tolerance: relative difference below 1e-4 (the default trailing-edge ring closure and vortex core).", "",
+        "With the free-stream wake (`wake_alignment=\"freestream\"`, the default) the two lattices differ in "
+        "sideslip: the steady horseshoe legs leave the bound vortex along the free stream, while the ring "
+        "lattice keeps its side edges along the panels and starts the wake at the trailing edge. The rolling "
+        "moment due to alpha is the sensitive output. This table is information, not a check.", "",
+        table(["derivative", "steady lattice", "ring lattice", "ring vs steady"], rows_s_info), "",
         "### Steady limit (exact-equivalence settings)", "",
         "Same AR 6 wing (24 x 8), V = 30 m/s, alpha = 4 deg, with trailing-edge closure at the trailing edge "
         "(`te_extension_fraction = 0`) and zero vortex core (`rc = 0`, `CORE_RADIUS_FRACTION = 0`) via "

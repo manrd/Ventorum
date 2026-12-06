@@ -350,6 +350,24 @@ Rectangular AR 6 wing (4 panels per semi-span, 8 strips x 4 chordwise = 32 rings
 
 Tolerance: relative difference below 3e-3, because the march has a finite starting wake and the harmonic system a finite discrete wake with a far-wake tail.
 
+### Sideslip: steady ring state against the steady vortex lattice
+
+Same AR 6 wing (24 x 8), V = 30 m/s, alpha = 4 deg, beta = 20 deg, free air. Central differences (d_alpha = 1e-3 rad) of `analyze` against the steady state of the ring lattice: step 0 of `time_response` with a steady starting wake of 200 m. With the wake along the body x axis (`wake_alignment="body"`) the two lattices have the same wake, and they must agree.
+
+| derivative | steady lattice | ring lattice | rel. difference | limit | check |
+|---|---|---|---|---|---|
+| CL_alpha | +3.699895 | +3.699840 | 1.48e-05 | 0.0001 | pass |
+| Cl_alpha | -0.171368 | -0.171365 | 1.46e-05 | 0.0001 | pass |
+
+Tolerance: relative difference below 1e-4 (the default trailing-edge ring closure and vortex core).
+
+With the free-stream wake (`wake_alignment="freestream"`, the default) the two lattices differ in sideslip: the steady horseshoe legs leave the bound vortex along the free stream, while the ring lattice keeps its side edges along the panels and starts the wake at the trailing edge. The rolling moment due to alpha is the sensitive output. This table is information, not a check.
+
+| derivative | steady lattice | ring lattice | ring vs steady |
+|---|---|---|---|
+| CL_alpha | +3.663537 | +3.668487 | +0.14 % |
+| Cl_alpha | -0.114288 | -0.122325 | -7.03 % |
+
 ### Steady limit (exact-equivalence settings)
 
 Same AR 6 wing (24 x 8), V = 30 m/s, alpha = 4 deg, with trailing-edge closure at the trailing edge (`te_extension_fraction = 0`) and zero vortex core (`rc = 0`, `CORE_RADIUS_FRACTION = 0`) via `_solve_harmonic_rings`.
@@ -446,4 +464,4 @@ Rectangular AR 6 wing (8 panels per semi-span, 16 strips x 4 chordwise = 64 ring
 
 Tolerance: scaled complex difference |v_5 - v_40| / max(|v_40|, 1) below 5e-5, which bounds the discrete-to-continuous wake transition error between 5 and 40 chords when the 3D harmonic tail closes the wake.
 
-Run time: 61.1 s.
+Run time: 56.0 s.
