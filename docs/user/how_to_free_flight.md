@@ -69,6 +69,30 @@ res_steady = vt.free_flight(
 )
 ```
 
+## Run a batch of cases
+
+Use `ventorum.free_flight_batch` to run many free-flight cases of one aircraft in one call. Ventorum validates the shared inputs and builds the lattice once, then runs each case through the exact solver path of `ventorum.free_flight` so every result equals the single call bit for bit:
+
+```python
+import math
+
+cases = [
+    {"dofs": ("z", "pitch"), "initial_state": {"pitch_dot": math.radians(3.0)}, "thrust": lambda t: (force_b, moment_b)},
+    {"dofs": ("z", "pitch"), "thrust": lambda t: (force_b, moment_b), "controls": {"elevator": lambda t, s: 0.10 * s.pitch_dot}},
+    {"dofs": ("z", "pitch"), "thrust": lambda t: (force_b, moment_b), "gust": vt.one_minus_cosine(1.5, 5.0), "initial_wake": "steady"},
+]
+results = vt.free_flight_batch(
+    aircraft, cond, settings,
+    cases=cases, mass=80.0, inertia=np.diag([16.0, 24.0, 36.0]),
+    n_steps=100, n_jobs="auto",
+)
+```
+
+- Shared arguments (`geometry`, `condition`, `settings`, `mass`, `inertia`, `cg`, `t_end` or `n_steps`, `dt`, `gravity`, `store`, `coupling_tol`, `max_subiterations`) are passed once at the top level.
+- Each dict in `cases` accepts only the per-case keywords: `dofs`, `initial_state`, `motion`, `controls`, `thrust`, `thrust_point`, `gust`, `initial_wake` and `initial_wake_length`. An empty `cases` list raises `InputError`. An unknown key or a shared key inside a case raises `InputError` naming the case index and key.
+- Results return in case order as `list[FreeFlightResult]`. If a case fails, its error is raised with `cases[i]` in the message (no partial list).
+- On the CPU, cases run in parallel worker threads (`n_jobs="auto"` by default), so Python callables (including state-dependent `controls` and `thrust` lambdas) work without pickling. On the GPU, cases run one after another.
+
 ## Results
 
 `res` is a `ventorum.FreeFlightResult`. It holds the histories of the pose and rates, the controls, the thrust, the coefficients `CL, CD, CY` (mean wind axes) and `Cl, Cm, Cn` (body axes of the mean state), the dimensional aerodynamic force and moment at the centre of gravity in the inertial frame, the kinetic and potential energy, the work of the aerodynamic loads and of the thrust, the angular momentum, the initial and steady imbalances, the coupling sub-iterations and residuals per step, the trust record and the notes. `res.to_dict()` gives a JSON-safe dictionary. `store="strengths"` also keeps the final ring strengths and wake corners.

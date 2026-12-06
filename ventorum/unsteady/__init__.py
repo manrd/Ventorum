@@ -16,10 +16,12 @@ interface:
 * :mod:`ventorum.unsteady.gusts`: convected gust and wind-shear fields
   (:func:`sharp_edged`, :func:`one_minus_cosine`, :func:`wind_shear`,
   :func:`linear_shear`, :func:`logarithmic_shear`).
-* :mod:`ventorum.unsteady.response`: public :func:`time_response` and
-  :func:`indicial_response` functions and their result records.
-* :mod:`ventorum.unsteady.flight`: public :func:`free_flight` function, its
-  result :class:`FreeFlightResult` and the state record :class:`FlightState`.
+* :mod:`ventorum.unsteady.response`: public :func:`time_response`,
+  :func:`time_response_batch` and :func:`indicial_response` functions and
+  their result records.
+* :mod:`ventorum.unsteady.flight`: public :func:`free_flight` and
+  :func:`free_flight_batch` functions, their result :class:`FreeFlightResult`
+  and the state record :class:`FlightState`.
 
 References
 ----------
@@ -41,7 +43,12 @@ References
 from __future__ import annotations
 
 from ventorum.unsteady.derivatives import DynamicDerivativesResult, dynamic_derivatives
-from ventorum.unsteady.flight import FlightState, FreeFlightResult, free_flight
+from ventorum.unsteady.flight import (
+    FlightState,
+    FreeFlightResult,
+    free_flight,
+    free_flight_batch,
+)
 from ventorum.unsteady.gusts import (
     linear_shear,
     logarithmic_shear,
@@ -54,6 +61,7 @@ from ventorum.unsteady.response import (
     TimeResponseResult,
     indicial_response,
     time_response,
+    time_response_batch,
 )
 
 __all__ = [
@@ -64,11 +72,13 @@ __all__ = [
     "TimeResponseResult",
     "dynamic_derivatives",
     "free_flight",
+    "free_flight_batch",
     "indicial_response",
     "linear_shear",
     "logarithmic_shear",
     "one_minus_cosine",
     "sharp_edged",
     "time_response",
+    "time_response_batch",
     "wind_shear",
 ]

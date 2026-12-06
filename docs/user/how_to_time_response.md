@@ -79,6 +79,25 @@ When a gust is active in ground effect:
 - The gust field itself is applied as given without mirror reflection. A gust with a component normal to the ground does not satisfy ground impermeability by itself.
 - Both facts are recorded in `res.notes`.
 
+## Run a batch of cases
+
+Use `ventorum.time_response_batch` to run many time-domain cases of one aircraft in one call. Ventorum validates the shared inputs and builds the lattice once, then runs each case with the exact solver path of `ventorum.time_response` so every result equals the single call bit for bit:
+
+```python
+cases = [
+    {"motion": {"pitch": lambda t: math.radians(2.0) * math.sin(omega * t)}},
+    {"controls": {"flap": lambda t: math.radians(5.0) * math.sin(omega * t)}},
+    {"gust": vt.one_minus_cosine(amplitude=2.0, length=6.0, direction="vertical"), "initial_wake": "steady"},
+]
+results = vt.time_response_batch(aircraft, cond, settings, cases=cases, n_steps=48, n_jobs="auto")
+```
+
+- Shared arguments (`geometry`, `condition`, `settings`, `t_end` or `n_steps`, `dt`, `store`) are passed once at the top level.
+- Each dict in `cases` accepts only the per-case keywords: `motion`, `controls`, `gust`, `initial_wake` and `initial_wake_length`. An empty `cases` list raises `InputError`. An unknown key or a shared key inside a case raises `InputError` naming the case index and key.
+- Results return in case order as `list[TimeResponseResult]`. If a case fails, its error is raised with `cases[i]` in the message (no partial list).
+- On the CPU, cases run in parallel worker threads via the two-level parallel plan of `ventorum.utils.parallel` (`n_jobs="auto"` by default, or `1`, `2`, `-1`, `"max"`). Because workers are threads, Python callables (such as lambdas and closures) work without pickling.
+- On the GPU (`ventorum.gpu.set_device("gpu")`, or `"auto"` at 256 or more bound rings), cases run one after another on the GPU.
+
 ## Indicial response helper
 
 `ventorum.indicial_response` returns unit-step responses per radian (or per unit `w_g / V_inf` for `"gust"`) as functions of `s = 2 V_inf t / c_ref` [-]:

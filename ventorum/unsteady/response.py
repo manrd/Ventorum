@@ -76,18 +76,42 @@ from ventorum.unsteady.derivatives import (
     _json_float,
 )
 from ventorum.unsteady.gusts import sharp_edged
-from ventorum.unsteady.timedomain import _solve_time_rings, _validate_initial_wake_args
+from ventorum.unsteady.timedomain import (
+    _select_time_device,
+    _solve_time_rings,
+    _validate_initial_wake_args,
+)
+from ventorum.utils.parallel import run_cases
 
 __all__ = [
     "IndicialResult",
     "TimeResponseResult",
     "indicial_response",
     "time_response",
+    "time_response_batch",
 ]
 
 _COEFFS = ("CL", "CD", "CY", "Cl", "Cm", "Cn")
 _STORE_OPTIONS = ("loads", "strengths")
 _INDICIAL_KINDS = ("alpha", "gust", "control")
+_TIME_RESPONSE_CASE_KEYS = frozenset({
+    "motion",
+    "controls",
+    "gust",
+    "initial_wake",
+    "initial_wake_length",
+})
+_TIME_RESPONSE_SHARED_KEYS = frozenset({
+    "geometry",
+    "condition",
+    "settings",
+    "cases",
+    "t_end",
+    "n_steps",
+    "dt",
+    "store",
+    "n_jobs",
+})
 
 
 def _pack_1d(arr: np.ndarray) -> list[float | None]:
@@ -135,6 +159,82 @@ def _validate_n_steps(value: Any) -> int:
     if n_val < 1:
         raise InputError(f"n_steps must be >= 1, got {n_val}.")
     return n_val
+
+
+def _validate_n_jobs(n_jobs: Any) -> int | str | None:
+    """Validate *n_jobs* for batch parallel execution."""
+    if n_jobs is None:
+        return None
+    if isinstance(n_jobs, bool):
+        raise InputError(f"n_jobs must be a positive integer, -1, 'auto' or 'max', got {n_jobs!r}.")
+    if isinstance(n_jobs, str):
+        low = n_jobs.lower()
+        if low in ("auto", "max"):
+            return low
+        raise InputError(f"n_jobs must be a positive integer, -1, 'auto' or 'max', got {n_jobs!r}.")
+    if isinstance(n_jobs, (int, np.integer)):
+        n_val = int(n_jobs)
+        if n_val == -1 or n_val >= 1:
+            return n_val
+        raise InputError(f"n_jobs must be a positive integer, -1, 'auto' or 'max', got {n_jobs!r}.")
+    raise InputError(f"n_jobs must be a positive integer, -1, 'auto' or 'max', got {n_jobs!r}.")
+
+
+def _reraise_with_case_index(exc: Exception, idx: int) -> None:
+    """Re-raise *exc* with ``cases[idx]`` prepended to its message."""
+    prefix = f"cases[{idx}]: "
+    msg = str(exc)
+    if msg.startswith(prefix):
+        raise exc
+    try:
+        new_exc = type(exc)(f"{prefix}{msg}")
+    except TypeError:
+        raise RuntimeError(f"{prefix}{type(exc).__name__}: {msg}") from exc
+    raise new_exc from exc
+
+
+def _validate_batch_cases(
+    cases: Any,
+    *,
+    allowed_keys: frozenset[str],
+    shared_keys: frozenset[str],
+    caller: str,
+) -> list[dict[str, Any]]:
+    """Validate *cases* as a non-empty sequence of mappings with per-case keys only."""
+    if isinstance(cases, (str, bytes, Mapping)) or not isinstance(cases, Sequence):
+        raise InputError(
+            f"{caller}: cases must be a non-empty sequence of case dicts, got {type(cases).__name__}."
+        )
+    if len(cases) == 0:
+        raise InputError(f"{caller}: cases must not be empty.")
+    validated: list[dict[str, Any]] = []
+    allowed_txt = ", ".join(sorted(allowed_keys))
+    for idx, item in enumerate(cases):
+        if not isinstance(item, Mapping):
+            raise InputError(f"cases[{idx}] must be a mapping of per-case keywords, got {type(item).__name__}.")
+        case_dict: dict[str, Any] = {}
+        for key, val in item.items():
+            if not isinstance(key, str):
+                raise InputError(f"cases[{idx}]: case keys must be strings, got {key!r}.")
+            if key in shared_keys:
+                raise InputError(
+                    f"cases[{idx}]: {key!r} is a shared argument of {caller}, not a per-case key. "
+                    "Pass it at the top level."
+                )
+            if key not in allowed_keys:
+                raise InputError(
+                    f"cases[{idx}]: unknown key {key!r}. Allowed per-case keys: {allowed_txt}."
+                )
+            case_dict[key] = val
+        try:
+            _validate_initial_wake_args(
+                case_dict.get("initial_wake", "impulsive"),
+                case_dict.get("initial_wake_length", None),
+            )
+        except Exception as exc:
+            _reraise_with_case_index(exc, idx)
+        validated.append(case_dict)
+    return validated
 
 
 def _prepare_setup(
@@ -623,6 +723,107 @@ class IndicialResult:
         }
 
 
+def _build_time_response_result(
+    resp: Any,
+    *,
+    lattice: Any,
+    condition: FlightCondition,
+    ac: Aircraft,
+    rp: np.ndarray,
+    ground: Any,
+    base: SolverResult,
+    store: str,
+) -> TimeResponseResult:
+    """Build a :class:`TimeResponseResult` from a solved time-domain march."""
+    te_idx = np.arange(resp.n_strips, dtype=np.int64) * resp.n_chord + (resp.n_chord - 1)
+    dx_te = np.asarray(lattice.panel_length[te_idx], dtype=np.float64)
+    dx_te_ratio = dx_te / resp.dx_w
+    trust, trust_notes = _build_unsteady_trust(
+        base.totals.trust,
+        n_chord=resp.n_chord,
+        dx_te_ratio=dx_te_ratio,
+        k_values=np.array([0.0], dtype=np.float64),
+        wake_chords=MIN_TRUST_WAKE_CHORDS,
+    )
+
+    wake_note = _initial_wake_note(resp.initial_wake, resp.n_initial_wake, resp.initial_wake_length)
+    if wake_note not in trust_notes:
+        trust_notes.append(wake_note)
+    if trust is not None and wake_note not in trust.warnings:
+        trust.warnings.append(wake_note)
+
+    notes: list[str] = [
+        "Force coefficients (CL, CD, CY) are in mean wind axes and moment coefficients (Cl, Cm, Cn) "
+        "are in body axes of the mean state, normalised by the nominal V_inf and rho of condition.",
+    ]
+    notes.extend(_device_execution_notes(resp.device, resp.precision, resp.notes))
+    notes.extend(trust_notes)
+    for note in resp.notes:
+        if note not in notes:
+            notes.append(note)
+        if trust is not None and note not in trust.warnings:
+            trust.warnings.append(note)
+
+    s_arr = (2.0 * float(condition.V_inf) / float(ac.c_ref)) * resp.time
+    keep_str = store == "strengths"
+
+    return TimeResponseResult(
+        time=resp.time,
+        s=s_arr,
+        x=resp.x,
+        y=resp.y,
+        z=resp.z,
+        roll=resp.roll,
+        pitch=resp.pitch,
+        yaw=resp.yaw,
+        x_dot=resp.x_dot,
+        y_dot=resp.y_dot,
+        z_dot=resp.z_dot,
+        roll_dot=resp.roll_dot,
+        pitch_dot=resp.pitch_dot,
+        yaw_dot=resp.yaw_dot,
+        controls=resp.controls,
+        controls_dot=resp.controls_dot,
+        gust_velocity=resp.gust_velocity,
+        CL=resp.CL,
+        CD=resp.CD,
+        CY=resp.CY,
+        Cl=resp.Cl,
+        Cm=resp.Cm,
+        Cn=resp.Cn,
+        strip_cl=resp.strip_cl,
+        gamma_bound=resp.gamma_bound if keep_str else None,
+        gamma_wake=resp.gamma_wake if keep_str else None,
+        wake_corners=resp.wake_corners if keep_str else None,
+        store=store,
+        dt=float(resp.dt),
+        dt_default=float(resp.dt_default),
+        dx_w=float(resp.dx_w),
+        dx_te_mean=float(resp.dx_te_mean),
+        n_steps=int(resp.n_steps),
+        n_panels=int(resp.n_panels),
+        n_strips=int(resp.n_strips),
+        n_chord=int(resp.n_chord),
+        in_ground_effect=ground is not None,
+        h_m=None if condition.h is None else float(condition.h),
+        S_ref=float(ac.S_ref),
+        b_ref=float(ac.b_ref),
+        c_ref=float(ac.c_ref),
+        ref_point=rp.copy(),
+        V_inf=float(condition.V_inf),
+        rho=float(condition.rho),
+        base=base,
+        trust=trust,
+        trust_notes=trust_notes,
+        notes=notes,
+        device=str(resp.device),
+        precision=str(resp.precision),
+        initial_wake=str(resp.initial_wake),
+        n_initial_wake=int(resp.n_initial_wake),
+        initial_wake_length=resp.initial_wake_length,
+    )
+
+
 def time_response(
     geometry: Aircraft | LiftingSurface,
     condition: FlightCondition,
@@ -753,94 +954,165 @@ def time_response(
     )
 
     base, _ = _solve_steady_base(solver, lattice, condition, sett, ac, rp, geo["main"])
-
-    te_idx = np.arange(resp.n_strips, dtype=np.int64) * resp.n_chord + (resp.n_chord - 1)
-    dx_te = np.asarray(lattice.panel_length[te_idx], dtype=np.float64)
-    dx_te_ratio = dx_te / resp.dx_w
-    trust, trust_notes = _build_unsteady_trust(
-        base.totals.trust,
-        n_chord=resp.n_chord,
-        dx_te_ratio=dx_te_ratio,
-        k_values=np.array([0.0], dtype=np.float64),
-        wake_chords=MIN_TRUST_WAKE_CHORDS,
-    )
-
-    wake_note = _initial_wake_note(resp.initial_wake, resp.n_initial_wake, resp.initial_wake_length)
-    if wake_note not in trust_notes:
-        trust_notes.append(wake_note)
-    if trust is not None and wake_note not in trust.warnings:
-        trust.warnings.append(wake_note)
-
-    notes: list[str] = [
-        "Force coefficients (CL, CD, CY) are in mean wind axes and moment coefficients (Cl, Cm, Cn) "
-        "are in body axes of the mean state, normalised by the nominal V_inf and rho of condition.",
-    ]
-    notes.extend(_device_execution_notes(resp.device, resp.precision, resp.notes))
-    notes.extend(trust_notes)
-    for note in resp.notes:
-        if note not in notes:
-            notes.append(note)
-        if trust is not None and note not in trust.warnings:
-            trust.warnings.append(note)
-
-    s_arr = (2.0 * float(condition.V_inf) / float(ac.c_ref)) * resp.time
-    keep_str = store == "strengths"
-
-    return TimeResponseResult(
-        time=resp.time,
-        s=s_arr,
-        x=resp.x,
-        y=resp.y,
-        z=resp.z,
-        roll=resp.roll,
-        pitch=resp.pitch,
-        yaw=resp.yaw,
-        x_dot=resp.x_dot,
-        y_dot=resp.y_dot,
-        z_dot=resp.z_dot,
-        roll_dot=resp.roll_dot,
-        pitch_dot=resp.pitch_dot,
-        yaw_dot=resp.yaw_dot,
-        controls=resp.controls,
-        controls_dot=resp.controls_dot,
-        gust_velocity=resp.gust_velocity,
-        CL=resp.CL,
-        CD=resp.CD,
-        CY=resp.CY,
-        Cl=resp.Cl,
-        Cm=resp.Cm,
-        Cn=resp.Cn,
-        strip_cl=resp.strip_cl,
-        gamma_bound=resp.gamma_bound if keep_str else None,
-        gamma_wake=resp.gamma_wake if keep_str else None,
-        wake_corners=resp.wake_corners if keep_str else None,
-        store=store,
-        dt=float(resp.dt),
-        dt_default=float(resp.dt_default),
-        dx_w=float(resp.dx_w),
-        dx_te_mean=float(resp.dx_te_mean),
-        n_steps=int(resp.n_steps),
-        n_panels=int(resp.n_panels),
-        n_strips=int(resp.n_strips),
-        n_chord=int(resp.n_chord),
-        in_ground_effect=ground is not None,
-        h_m=None if condition.h is None else float(condition.h),
-        S_ref=float(ac.S_ref),
-        b_ref=float(ac.b_ref),
-        c_ref=float(ac.c_ref),
-        ref_point=rp.copy(),
-        V_inf=float(condition.V_inf),
-        rho=float(condition.rho),
+    return _build_time_response_result(
+        resp,
+        lattice=lattice,
+        condition=condition,
+        ac=ac,
+        rp=rp,
+        ground=ground,
         base=base,
-        trust=trust,
-        trust_notes=trust_notes,
-        notes=notes,
-        device=str(resp.device),
-        precision=str(resp.precision),
-        initial_wake=str(resp.initial_wake),
-        n_initial_wake=int(resp.n_initial_wake),
-        initial_wake_length=resp.initial_wake_length,
+        store=store,
     )
+
+
+def time_response_batch(
+    geometry: Aircraft | LiftingSurface,
+    condition: FlightCondition,
+    settings: SolverSettings | None = None,
+    *,
+    cases: Sequence[Mapping[str, Any]],
+    t_end: float | None = None,
+    n_steps: int | None = None,
+    dt: float | None = None,
+    store: str = "loads",
+    n_jobs: int | str | None = "auto",
+) -> list[TimeResponseResult]:
+    """Run many time-domain response cases of one aircraft and return results in case order.
+
+    Validates the shared inputs and builds the vortex lattice once, then runs
+    each case through the same solver path as :func:`time_response`. Each
+    result equals the corresponding single :func:`time_response` call bit for
+    bit.
+
+    On the CPU, cases run in parallel worker threads with the two-level
+    parallel plan of :mod:`ventorum.utils.parallel` (cases across workers and
+    kernel threads per case from the plan). Because workers are threads,
+    unpicklable Python callables in *cases* (``motion``, ``controls``,
+    ``gust``) work without pickling. When the GPU device is active
+    (``ventorum.gpu.get_device() == "gpu"``, or ``"auto"`` with at least
+    :data:`ventorum.unsteady.timedomain.GPU_MIN_BOUND_RINGS` bound rings),
+    cases run one after another on the GPU.
+
+    Parameters
+    ----------
+    geometry : Aircraft or LiftingSurface
+        Shared geometry to analyse. It is not modified. Rotations and moments
+        are about ``Aircraft.ref_point`` [m] (default the origin).
+    condition : FlightCondition
+        Shared mean flight state: ``V_inf`` [m/s], ``rho`` [kg/m^3],
+        ``alpha`` [rad], ``beta`` [rad], ``phi`` [rad], and optional ground
+        height ``h`` [m]. Must satisfy Mach <= 0.3 with zero steady body rates.
+    settings : SolverSettings or None, optional
+        Shared solver settings (default :class:`SolverSettings`). Only the
+        vortex-lattice solver (``"vlm"`` or ``"auto"``) is supported.
+    cases : sequence of mapping
+        Non-empty sequence of per-case keyword dicts. Each dict accepts only
+        per-case keywords of :func:`time_response`: ``motion`` [m, rad],
+        ``controls`` [rad], ``gust`` [m/s], ``initial_wake`` (``"impulsive"``
+        or ``"steady"``), and ``initial_wake_length`` [m]. An empty dict runs
+        the unperturbed mean state. Unknown keys or shared keys inside a case
+        raise :class:`InputError`.
+    t_end : float or None, optional
+        Shared end time [s] (must be ``> 0``). Give exactly one of *t_end* or
+        *n_steps*.
+    n_steps : int or None, optional
+        Shared number of time steps to march (integer ``>= 1``). Give exactly
+        one of *t_end* or *n_steps*.
+    dt : float or None, optional
+        Shared time step [s] (must be ``> 0``). None uses the solver default
+        ``dx_TE / V_inf`` [s].
+    store : {'loads', 'strengths'}, optional
+        Shared storage mode: ``"loads"`` (default) or ``"strengths"``.
+    n_jobs : int, str or None, optional
+        Parallel worker count on the CPU (``"auto"``, ``"max"``, ``-1``, or a
+        positive integer; see :func:`ventorum.utils.parallel.plan_parallel`).
+        Ignored on the GPU, where cases run one after another.
+
+    Returns
+    -------
+    list of TimeResponseResult
+        Results in the same order as *cases*.
+
+    Raises
+    ------
+    InputError
+        If *cases* is empty, contains a non-mapping, an unknown key, a shared
+        key, or an invalid value; if *n_jobs* or any shared argument is
+        invalid; or if a case fails (its error names ``cases[i]`` and no
+        partial list is returned).
+    GroundStrikeError
+        If the mean geometry touches or crosses the ground plane when
+        ``condition.h`` is set.
+    """
+    if (t_end is None) == (n_steps is None):
+        raise InputError("Give exactly one of t_end [s] or n_steps (not both and not neither).")
+    if store not in _STORE_OPTIONS:
+        raise InputError(f"store must be one of {_STORE_OPTIONS}, got {store!r}.")
+    dt_val = None if dt is None else _validate_positive_float(dt, "dt")
+    t_end_val = None if t_end is None else _validate_positive_float(t_end, "t_end")
+    n_steps_val = None if n_steps is None else _validate_n_steps(n_steps)
+    n_jobs_val = _validate_n_jobs(n_jobs)
+    case_list = _validate_batch_cases(
+        cases,
+        allowed_keys=_TIME_RESPONSE_CASE_KEYS,
+        shared_keys=_TIME_RESPONSE_SHARED_KEYS,
+        caller="time_response_batch",
+    )
+
+    ac, sett, solver, geo, rp, lattice, ground = _prepare_setup(
+        geometry, condition, settings, caller="time_response_batch",
+    )
+
+    dt_default = _default_dt_for_lattice(lattice, float(condition.V_inf))
+    dt_eff = dt_default if dt_val is None else dt_val
+    if n_steps_val is None:
+        assert t_end_val is not None
+        n_steps_val = max(1, int(math.ceil(t_end_val / dt_eff - 1.0e-12)))
+
+    base, _ = _solve_steady_base(solver, lattice, condition, sett, ac, rp, geo["main"])
+    device, _, _ = _select_time_device(
+        n_steps_val, int(lattice.n_panels), int(lattice.n_strips), ground is not None,
+    )
+
+    def _run_one(item: tuple[int, dict[str, Any]]) -> TimeResponseResult:
+        idx, case = item
+        try:
+            resp = _solve_time_rings(
+                lattice,
+                condition,
+                S_ref=float(ac.S_ref),
+                b_ref=float(ac.b_ref),
+                c_ref=float(ac.c_ref),
+                ref_point=rp,
+                motion=case.get("motion"),
+                controls=case.get("controls"),
+                gust=case.get("gust"),
+                n_steps=n_steps_val,
+                dt=dt_val,
+                ground=ground,
+                wake_alignment=sett.wake_alignment,
+                initial_wake=case.get("initial_wake", "impulsive"),
+                initial_wake_length=case.get("initial_wake_length"),
+            )
+            return _build_time_response_result(
+                resp,
+                lattice=lattice,
+                condition=condition,
+                ac=ac,
+                rp=rp,
+                ground=ground,
+                base=base,
+                store=store,
+            )
+        except Exception as exc:
+            _reraise_with_case_index(exc, idx)
+            raise  # pragma: no cover
+
+    indexed = list(enumerate(case_list))
+    if device == "gpu":
+        return [_run_one(item) for item in indexed]
+    return run_cases(_run_one, indexed, n_panels=int(lattice.n_panels), n_jobs=n_jobs_val)
 
 
 def _indicial_alpha_steady(

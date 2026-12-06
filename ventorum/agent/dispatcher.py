@@ -37,6 +37,7 @@ from ventorum.agent.tools import (
     dynamic_derivatives,
     error_bars,
     free_flight,
+    free_flight_batch,
     ground_effect,
     indicial_response,
     machine_capabilities,
@@ -45,6 +46,7 @@ from ventorum.agent.tools import (
     polar_sweep,
     stability_derivatives,
     time_response,
+    time_response_batch,
     trim,
     tune_machine,
     undeformed_nodes,
@@ -64,8 +66,10 @@ TOOL_FUNCTIONS: dict[str, Callable[..., dict[str, Any]]] = {
     "ventorum_derivative_matrix": derivative_matrix,
     "ventorum_dynamic_derivatives": dynamic_derivatives,
     "ventorum_time_response": time_response,
+    "ventorum_time_response_batch": time_response_batch,
     "ventorum_indicial_response": indicial_response,
     "ventorum_free_flight": free_flight,
+    "ventorum_free_flight_batch": free_flight_batch,
     "ventorum_batch_evaluate": batch_evaluate,
     "ventorum_mesh_convergence": mesh_convergence,
     "ventorum_trim": trim,
@@ -128,6 +132,13 @@ def _decode_json_text_objects(args: dict[str, Any], schema: dict[str, Any], path
             out[key] = decoded
         elif isinstance(val, dict) and sub.get("properties"):
             out[key] = _decode_json_text_objects(val, sub, f"{where}.")
+        elif isinstance(val, list) and isinstance(sub.get("items"), dict) and sub["items"].get("properties"):
+            item_schema = sub["items"]
+            out[key] = [
+                _decode_json_text_objects(item, item_schema, f"{where}[{idx}].")
+                if isinstance(item, dict) else item
+                for idx, item in enumerate(val)
+            ]
     return out
 
 

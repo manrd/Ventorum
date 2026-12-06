@@ -154,6 +154,12 @@ Each step couples the loads and the motion implicitly. The free state at step $n
 
 By default (`initial_wake="impulsive"`), the run starts impulsively, so the load at $t = 0$ is not the steady load. The steady imbalance of the result is the steady vortex-lattice load of the mean state (with $C_{D_i}$) plus the weight, about the centre of gravity, without thrust. A constant thrust equal to minus this imbalance trims the mean state. With `initial_wake="steady"`, the march starts from the steady flow of the mean state instead of an impulsive start. In ground effect, the run stops when a wing or flap node reaches the ground, and the result holds the valid steps.
 
+### Case batching
+
+`ventorum.time_response_batch` and `ventorum.free_flight_batch` run many time-domain cases of one aircraft in one call. The shared inputs (`geometry`, `condition`, `settings`, `t_end` or `n_steps`, `dt`, `store`, and for free flight `mass`, `inertia`, `cg`, `gravity`, `coupling_tol`, `max_subiterations`) are validated once, and the vortex lattice and steady mean-state base solve are built once. Each case then runs the exact single-call solver path with its own per-case inputs (`motion`, `controls`, `gust`, `initial_wake`, `initial_wake_length`, and for free flight `dofs`, `initial_state`, `thrust`, `thrust_point`), so every result equals the single call bit for bit in case order.
+
+On the CPU, the cases run across worker threads with the two-level parallel plan of `ventorum.utils.parallel` (cases in parallel, kernel threads per case from the plan, controlled by `n_jobs`). Because the workers are threads, Python callables in a case work without pickling. When the GPU device is selected (`"gpu"`, or `"auto"` at or above `GPU_MIN_BOUND_RINGS` bound rings), the cases run one after another on the GPU.
+
 ## Assumptions
 
 - Incompressible, inviscid, attached potential flow (Mach $\le 0.3$).
@@ -174,10 +180,10 @@ By default (`initial_wake="impulsive"`), the run starts impulsively, so the load
 
 - `ventorum.unsteady.timedomain`: `_TimeDomainStepper`, `_solve_time_rings`, `_TimeDomainResponse`, `_select_time_device`, 3-2-1 kinematics, moving control rig, RK4 gust wake convection. On the GPU, `_TimeDomainStepper` uses `ring_velocity_gpu` and `ring_normal_influence_gpu` (`ventorum.gpu.ring_kernels`) in the selected precision (`float64` or `float32`), solves the bound system with PyTorch LU (`torch.linalg.lu_factor` and `torch.linalg.lu_solve`, factorised once when the matrix does not change), keeps the wake corner and circulation buffers on the device (so `save_state` and `restore_state` copy device buffers without host round trips), evaluates Python gust callables on the host per step and copies the velocities to the device, and releases its registered device buffers (`register_device_holder` and `release_gpu`) when the run ends.
 - `ventorum.unsteady.gusts`: `sharp_edged`, `one_minus_cosine`, `wind_shear`, `linear_shear`, `logarithmic_shear`.
-- `ventorum.unsteady.response`: `time_response`, `TimeResponseResult`, `indicial_response`, `IndicialResult`, `_device_execution_notes` (records `device`, `precision` and execution or fallback notes).
+- `ventorum.unsteady.response`: `time_response`, `time_response_batch`, `TimeResponseResult`, `indicial_response`, `IndicialResult`, `_device_execution_notes` (records `device`, `precision` and execution or fallback notes).
 - `ventorum.unsteady.freeflight`: the implicit free-body coupling (`_solve_free_flight`) and `FlightState`.
-- `ventorum.unsteady.flight`: `free_flight` and `FreeFlightResult`.
-- `ventorum.agent.tools`, `ventorum.agent.schemas`, `ventorum.agent.dispatcher`: `ventorum_time_response`, `ventorum_indicial_response` and `ventorum_free_flight` tools.
+- `ventorum.unsteady.flight`: `free_flight`, `free_flight_batch` and `FreeFlightResult`.
+- `ventorum.agent.tools`, `ventorum.agent.schemas`, `ventorum.agent.dispatcher`: `ventorum_time_response`, `ventorum_time_response_batch`, `ventorum_indicial_response`, `ventorum_free_flight` and `ventorum_free_flight_batch` tools.
 
 ## Verification
 
@@ -189,6 +195,7 @@ By default (`initial_wake="impulsive"`), the run starts impulsively, so the load
 - `tests/test_callable_jumps.py`: smooth, kinked and constant callables keep their rates bit for bit; a step at a sample time and between samples gives the rates of the sampled array and a note; `time_response` and `free_flight` with a step callable equal the run with its sampled array (the free-flight case diverged before); the agent step waveform on a sample time.
 - `tests/test_gpu_time_march.py`: float64 (1e-11 relative) and float32 (float32 floor) GPU against CPU parity for `time_response`, `indicial_response` (`kind="alpha"`) and `free_flight` in free air and at $h/c = 0.5$ with six-axis motion, moving flaps, 1-cosine gusts, cambered rings and stationary ground caches; device-memory release; GPU out-of-memory and CUDA-hidden subprocess fallbacks; CPU device notes and automatic work selection.
 - `tests/test_steady_initial_wake.py`: bit-for-bit parity of the default `"impulsive"` start; `"steady"` start at the fixed mean pose against a direct steady ring solve to round-off and constant loads in free air and at $h/c = 0.5$; `"steady"` $C_L$ at $t = 0$ against `ventorum.analyze`; trimmed `free_flight` drift comparison; moving flaps and gusts from the steady state; `initial_wake_length` scaling and validation; agent tool schema, parity and work-budget checks; and GPU against CPU parity in float64 and float32.
+- `tests/test_time_domain_batch.py`: bit-for-bit parity of 3-case `time_response_batch` (with `n_jobs=1` and `n_jobs=2`) and `free_flight_batch` against single calls; input validation (empty list, unknown key, shared key in a case, failed case index); `ventorum_time_response_batch` and `ventorum_free_flight_batch` parity, MCP, Gemini JSON-text controls and summed work-budget refusal; sequential GPU dispatch and GPU batch parity.
 
 ## References
 

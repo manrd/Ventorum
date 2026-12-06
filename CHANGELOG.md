@@ -10,6 +10,7 @@ a minor version can change a public interface.
 
 ### Added
 
+- Case batching for the time-domain unsteady solvers: `ventorum.time_response_batch` and `ventorum.free_flight_batch` (plus agent and MCP tools `ventorum_time_response_batch` and `ventorum_free_flight_batch`). Shared inputs and the lattice are validated and built once, and each case runs the exact single-call path (bit-for-bit identical results in case order) in parallel CPU worker threads via `ventorum.utils.parallel` (callables work without pickling) or sequentially on the GPU. An empty case list, unknown key, shared key inside a case, or failed case raises an error naming the case index (no partial list). The agent batch tools apply the work budget to the sum of the single-case estimates.
 - Optional steady starting wake for `ventorum.time_response`, `ventorum.free_flight` and their agent tools (`ventorum_time_response`, `ventorum_free_flight`) on CPU and GPU: keywords `initial_wake` (`"impulsive"` default or `"steady"`) and `initial_wake_length` [m] (`initial_wake_length_m` in the agent tools; default `L0 = max(20 * c_ref, 5 * b_ref)` [m], `N0 = ceil(L0 / dx_w)` initial rows). With `"steady"`, the wake holds `N0` steady rows behind the mean pose (with the `t = 0` control deflections and ground images) and the steady bound and wake circulations before step 1; the default `"impulsive"` start does not change existing results. Agent work budgets include the `N0` initial rows, and `notes` and `trust.warnings` record the start type.
 
 ### Changed

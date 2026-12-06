@@ -3872,6 +3872,108 @@ def _time_march_work(
     return int(ns * n_bound * n_wake)
 
 
+_TIME_RESPONSE_AGENT_CASE_KEYS = (
+    "motion",
+    "controls",
+    "gust",
+    "initial_wake",
+    "initial_wake_length_m",
+)
+
+
+def _parse_time_response_case(
+    ac: Aircraft,
+    *,
+    motion: Any = None,
+    controls: Any = None,
+    gust: Any = None,
+    initial_wake: Any = "impulsive",
+    initial_wake_length_m: Any = None,
+) -> tuple[dict[str, Any], str, float | None]:
+    """Parse per-case inputs of :func:`time_response` into Python solver keywords."""
+    init_wake_val, init_wake_len_val = _parse_initial_wake(initial_wake, initial_wake_length_m)
+
+    motion_arg: dict[str, Any] | None = None
+    if motion is not None:
+        m_obj = check_keys(motion, list(_MOTION_AGENT_AXES), "motion")
+        motion_arg = {
+            _MOTION_AGENT_AXES[k][0]: _parse_waveform(v, f"motion.{k}", scale=_MOTION_AGENT_AXES[k][1])
+            for k, v in m_obj.items()
+        }
+
+    controls_arg: dict[str, Any] | None = None
+    if controls is not None:
+        if not isinstance(controls, dict):
+            raise InputError(f"'controls' must be a JSON object mapping control names, got {type(controls).__name__}.")
+        known = list(ac.control_names())
+        controls_arg = {}
+        for cname, cspec in controls.items():
+            if not isinstance(cname, str) or cname not in known:
+                raise InputError(f"Unknown control name {cname!r}; available controls: {known}.")
+            if cspec is None:
+                raise InputError(f"controls.{cname} is null. Omit the key to keep the default deflection.")
+            controls_arg[cname] = _parse_waveform(cspec, f"controls.{cname}", scale=math.pi / 180.0)
+
+    gust_fn = None if gust is None else _parse_gust_spec(gust)
+
+    case_kwargs: dict[str, Any] = {
+        "motion": motion_arg,
+        "controls": controls_arg,
+        "gust": gust_fn,
+        "initial_wake": init_wake_val,
+        "initial_wake_length": init_wake_len_val,
+    }
+    return case_kwargs, init_wake_val, init_wake_len_val
+
+
+def _format_time_response_payload(
+    res: vt.TimeResponseResult,
+    ac: Aircraft,
+    c: dict[str, Any],
+    x_cg: float,
+    sett: SolverSettings,
+    case_sett: SolverSettings,
+    fit: _SpanFit | None,
+    dl: str,
+) -> dict[str, Any]:
+    """Build the JSON-safe payload for one :class:`ventorum.TimeResponseResult`."""
+    data = res.to_dict()
+
+    where = "free air" if c["h_m"] is None else f"h={c['h_m']:g} m (h/c={c['h_m'] / res.c_ref:.3f})"
+    summary = (
+        f"[Ventorum RESULT] Time response of {ac.name} at alpha={c['alpha_deg']:g} deg, "
+        f"V={c['V_inf_m_s']:g} m/s, {where} ({res.n_steps} steps, t_end={float(res.time[-1]):.4g} s, "
+        f"dt={res.dt:.4g} s): CL in [{float(np.min(res.CL)):.4f}, {float(np.max(res.CL)):.4f}] "
+        f"(final {float(res.CL[-1]):.4f}), Cm in [{float(np.min(res.Cm)):.4f}, {float(np.max(res.Cm)):.4f}] "
+        f"(final {float(res.Cm[-1]):.4f}) about x_cg={x_cg:.4f} m. "
+        f"{device_summary_text(res.device, res.precision)}"
+    )
+    if res.trust is not None:
+        summary += f" Trust {res.trust.score:.2f} ({res.trust.rating}), {len(res.trust.warnings)} warning(s)."
+
+    trust_out = trust_payload(res.trust)
+    if dl == "summary":
+        trust_out = compact_trust(trust_out)
+
+    settings_used = {
+        **settings_payload(sett, res.base),
+        **_mesh_note(case_sett is not sett, case_sett, fit),
+    }
+    out: dict[str, Any] = {
+        "status": "success",
+        "executive_summary": summary,
+        **data,
+        "condition_used": condition_payload(c),
+        "settings_used": settings_used,
+        "trust": trust_out,
+    }
+    if dl == "summary":
+        out.pop("strip_cl", None)
+    else:
+        out["geometry"] = geometry_payload(ac)
+    return out
+
+
 @_tool
 def time_response(
     wing: Any = None,
@@ -3943,7 +4045,6 @@ def time_response(
     sett = parse_settings(settings)
     dl = parse_detail_level(detail_level)
     store_val = string(store, "store", ("loads", "strengths"))
-    init_wake_val, init_wake_len_val = _parse_initial_wake(initial_wake, initial_wake_length_m)
     base_rp = ac.moment_reference()
     x_cg = number(x_cg_m, "x_cg_m") if x_cg_m is not None else float(base_rp[0])
     ac.ref_point = np.array([x_cg, float(base_rp[1]), float(base_rp[2])])
@@ -3955,28 +4056,14 @@ def time_response(
     n_steps_val = None if n_steps is None else integer(n_steps, "n_steps", minimum=1)
     dt_val = None if dt_s is None else number(dt_s, "dt_s", exclusive_min=0.0)
 
-    motion_arg: dict[str, Any] | None = None
-    if motion is not None:
-        m_obj = check_keys(motion, list(_MOTION_AGENT_AXES), "motion")
-        motion_arg = {
-            _MOTION_AGENT_AXES[k][0]: _parse_waveform(v, f"motion.{k}", scale=_MOTION_AGENT_AXES[k][1])
-            for k, v in m_obj.items()
-        }
-
-    controls_arg: dict[str, Any] | None = None
-    if controls is not None:
-        if not isinstance(controls, dict):
-            raise InputError(f"'controls' must be a JSON object mapping control names, got {type(controls).__name__}.")
-        known = list(ac.control_names())
-        controls_arg = {}
-        for cname, cspec in controls.items():
-            if not isinstance(cname, str) or cname not in known:
-                raise InputError(f"Unknown control name {cname!r}; available controls: {known}.")
-            if cspec is None:
-                raise InputError(f"controls.{cname} is null. Omit the key to keep the default deflection.")
-            controls_arg[cname] = _parse_waveform(cspec, f"controls.{cname}", scale=math.pi / 180.0)
-
-    gust_fn = None if gust is None else _parse_gust_spec(gust)
+    case_kwargs, init_wake_val, init_wake_len_val = _parse_time_response_case(
+        ac,
+        motion=motion,
+        controls=controls,
+        gust=gust,
+        initial_wake=initial_wake,
+        initial_wake_length_m=initial_wake_length_m,
+    )
 
     if resolve_solver_type(sett.solver_type) != "vlm":
         raise InputError(
@@ -4028,48 +4115,182 @@ def time_response(
         t_end=t_end_val,
         n_steps=n_steps_val,
         dt=dt_val,
-        motion=motion_arg,
-        controls=controls_arg,
-        gust=gust_fn,
         store=store_val,
-        initial_wake=init_wake_val,
-        initial_wake_length=init_wake_len_val,
+        **case_kwargs,
     )
-    data = res.to_dict()
+    return _format_time_response_payload(res, ac, c, x_cg, sett, case_sett, fit, dl)
 
-    where = "free air" if c["h_m"] is None else f"h={c['h_m']:g} m (h/c={c['h_m'] / res.c_ref:.3f})"
+
+@_tool
+def time_response_batch(
+    wing: Any = None,
+    aircraft: Any = None,
+    flight_condition: dict[str, Any] | None = None,
+    x_cg_m: float | None = None,
+    t_end_s: float | None = None,
+    n_steps: int | None = None,
+    dt_s: float | None = None,
+    cases: list[dict[str, Any]] | None = None,
+    store: str = "loads",
+    n_jobs: int | str = "auto",
+    settings: dict[str, Any] | None = None,
+    detail_level: str = "standard",
+) -> dict[str, Any]:
+    """Run many time-domain response cases of one aircraft and return per-case outputs in case order.
+
+    Parameters
+    ----------
+    wing : dict or None
+        One surface specification.
+    aircraft : dict or None
+        Multi-surface aircraft specification.
+    flight_condition : dict or None
+        Shared mean flight condition (``V_inf_m_s``, ``alpha_deg``, ``beta_deg``,
+        ``rho_kg_m3`` or ``altitude_m``, optional ``h_m`` for ground effect).
+    x_cg_m : float or None
+        Shared centre-of-gravity x coordinate [m], geometry axes (x aft).
+    t_end_s : float or None
+        Shared end time [s]. Give exactly one of *t_end_s* or *n_steps*.
+    n_steps : int or None
+        Shared number of time steps to march [-]. Give exactly one of
+        *t_end_s* or *n_steps*.
+    dt_s : float or None
+        Shared time step [s]. Default ``dx_TE / V_inf``.
+    cases : list of dict
+        Non-empty list of per-case objects (``motion``, ``controls``, ``gust``,
+        ``initial_wake``, ``initial_wake_length_m``).
+    store : {'loads', 'strengths'}
+        Shared storage mode: ``"loads"`` (default) or ``"strengths"``.
+    n_jobs : int or str
+        Parallel worker threads on the CPU (``"auto"`` or 1 to 64). Ignored on
+        the GPU, where cases run one after another.
+    settings : dict or None
+        Shared solver settings. Only VLM (``"vlm"`` or ``"auto"``) is supported.
+    detail_level : {'summary', 'standard', 'full'}
+        Verbosity of each per-case payload.
+
+    Returns
+    -------
+    dict
+        JSON-safe payload with ``"results"`` (list of single-tool outputs in
+        case order), ``"n_cases"`` and ``"executive_summary"``.
+    """
+    ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft)
+    c = parse_condition(flight_condition)
+    sett = parse_settings(settings)
+    dl = parse_detail_level(detail_level)
+    store_val = string(store, "store", ("loads", "strengths"))
+    workers = "auto" if n_jobs is None else _jobs(n_jobs)
+    base_rp = ac.moment_reference()
+    x_cg = number(x_cg_m, "x_cg_m") if x_cg_m is not None else float(base_rp[0])
+    ac.ref_point = np.array([x_cg, float(base_rp[1]), float(base_rp[2])])
+    ac.compute_reference_values()
+
+    if (t_end_s is None) == (n_steps is None):
+        raise InputError("Give exactly one of 't_end_s' or 'n_steps'.")
+    t_end_val = None if t_end_s is None else number(t_end_s, "t_end_s", exclusive_min=0.0)
+    n_steps_val = None if n_steps is None else integer(n_steps, "n_steps", minimum=1)
+    dt_val = None if dt_s is None else number(dt_s, "dt_s", exclusive_min=0.0)
+
+    if not isinstance(cases, (list, tuple)) or len(cases) == 0:
+        raise InputError("'cases' must be a non-empty array of case objects.")
+
+    parsed_cases: list[dict[str, Any]] = []
+    wake_specs: list[tuple[str, float | None]] = []
+    for idx, raw_case in enumerate(cases):
+        where = f"cases[{idx}]"
+        d = check_keys(raw_case, _TIME_RESPONSE_AGENT_CASE_KEYS, where)
+        try:
+            case_kwargs, iw_val, iwl_val = _parse_time_response_case(
+                ac,
+                motion=d.get("motion"),
+                controls=d.get("controls"),
+                gust=d.get("gust"),
+                initial_wake=d.get("initial_wake", "impulsive"),
+                initial_wake_length_m=d.get("initial_wake_length_m"),
+            )
+        except Exception as exc:
+            msg = str(exc)
+            if not msg.startswith(f"{where}:"):
+                raise type(exc)(f"{where}: {msg}") from exc
+            raise
+        parsed_cases.append(case_kwargs)
+        wake_specs.append((iw_val, iwl_val))
+
+    if resolve_solver_type(sett.solver_type) != "vlm":
+        raise InputError(
+            f"time_response_batch supports only solver 'vlm' (or 'auto'), got {sett.solver_type!r}."
+        )
+    _check_method(ac, sett.solver_type, sett.wake_alignment, c["h_m"] is not None)
+    fc = make_flight_condition(c)
+
+    def _work(s: SolverSettings) -> int:
+        return sum(
+            _time_march_work(
+                ac,
+                s,
+                fc,
+                n_steps=n_steps_val,
+                t_end_s=t_end_val,
+                dt_s=dt_val,
+                initial_wake=iw_v,
+                initial_wake_length_m=iwl_v,
+            )
+            for iw_v, iwl_v in wake_specs
+        )
+
+    sett, fit = _fit_span(
+        ac,
+        sett,
+        settings,
+        lambda s: _planned_panels(ac, s, fc, cap=False),
+        _work,
+    )
+    strips = _check_mesh(ac, sett)
+    case_sett = _case_settings(ac, sett, strips, fc)
+    has_steady = any(iw_v == "steady" for iw_v, _ in wake_specs)
+    work_hint = (
+        "fewer cases, fewer time steps (smaller n_steps or t_end_s), a shorter initial_wake_length_m, "
+        "or fewer panels (smaller n_panels or n_chord)"
+        if has_steady
+        else "fewer cases, fewer time steps (smaller n_steps or t_end_s) or fewer panels (smaller n_panels or n_chord)"
+    )
+    _check_call_work(_work(case_sett), work_hint)
+
+    results = vt.time_response_batch(
+        ac,
+        fc,
+        case_sett,
+        cases=parsed_cases,
+        t_end=t_end_val,
+        n_steps=n_steps_val,
+        dt=dt_val,
+        store=store_val,
+        n_jobs=workers,
+    )
+    case_payloads = [
+        _format_time_response_payload(res, ac, c, x_cg, sett, case_sett, fit, dl)
+        for res in results
+    ]
+
+    first = results[0]
+    where = "free air" if c["h_m"] is None else f"h={c['h_m']:g} m (h/c={c['h_m'] / first.c_ref:.3f})"
+    cl_min = min(float(np.min(r.CL)) for r in results)
+    cl_max = max(float(np.max(r.CL)) for r in results)
     summary = (
-        f"[Ventorum RESULT] Time response of {ac.name} at alpha={c['alpha_deg']:g} deg, "
-        f"V={c['V_inf_m_s']:g} m/s, {where} ({res.n_steps} steps, t_end={float(res.time[-1]):.4g} s, "
-        f"dt={res.dt:.4g} s): CL in [{float(np.min(res.CL)):.4f}, {float(np.max(res.CL)):.4f}] "
-        f"(final {float(res.CL[-1]):.4f}), Cm in [{float(np.min(res.Cm)):.4f}, {float(np.max(res.Cm)):.4f}] "
-        f"(final {float(res.Cm[-1]):.4f}) about x_cg={x_cg:.4f} m. "
-        f"{device_summary_text(res.device, res.precision)}"
+        f"[Ventorum RESULT] Time-response batch of {len(results)} case(s) for {ac.name} at "
+        f"alpha={c['alpha_deg']:g} deg, V={c['V_inf_m_s']:g} m/s, {where} ({first.n_steps} steps, "
+        f"t_end={float(first.time[-1]):.4g} s, dt={first.dt:.4g} s): CL across cases in "
+        f"[{cl_min:.4f}, {cl_max:.4f}]. {device_summary_text(first.device, first.precision)}"
     )
-    if res.trust is not None:
-        summary += f" Trust {res.trust.score:.2f} ({res.trust.rating}), {len(res.trust.warnings)} warning(s)."
-
-    trust_out = trust_payload(res.trust)
-    if dl == "summary":
-        trust_out = compact_trust(trust_out)
-
-    settings_used = {
-        **settings_payload(sett, res.base),
-        **_mesh_note(case_sett is not sett, case_sett, fit),
-    }
-    out: dict[str, Any] = {
+    return {
         "status": "success",
         "executive_summary": summary,
-        **data,
+        "n_cases": len(case_payloads),
+        "results": case_payloads,
         "condition_used": condition_payload(c),
-        "settings_used": settings_used,
-        "trust": trust_out,
+        "settings_used": case_payloads[0]["settings_used"],
     }
-    if dl == "summary":
-        out.pop("strip_cl", None)
-    else:
-        out["geometry"] = geometry_payload(ac)
-    return out
 
 
 @_tool
@@ -4239,6 +4460,157 @@ def _parse_inertia_tensor(spec: Any) -> np.ndarray:
     )
 
 
+_FREE_FLIGHT_AGENT_CASE_KEYS = (
+    "dofs",
+    "initial_state",
+    "motion",
+    "controls",
+    "thrust",
+    "gust",
+    "initial_wake",
+    "initial_wake_length_m",
+)
+
+
+def _parse_free_flight_case(
+    ac: Aircraft,
+    *,
+    dofs: Any = None,
+    initial_state: Any = None,
+    motion: Any = None,
+    controls: Any = None,
+    thrust: Any = None,
+    gust: Any = None,
+    initial_wake: Any = "impulsive",
+    initial_wake_length_m: Any = None,
+) -> tuple[dict[str, Any], str, float | None]:
+    """Parse per-case inputs of :func:`free_flight` into Python solver keywords."""
+    init_wake_val, init_wake_len_val = _parse_initial_wake(initial_wake, initial_wake_length_m)
+
+    if dofs is None:
+        dofs_val: tuple[str, ...] = _FREE_FLIGHT_DOFS
+    else:
+        if not isinstance(dofs, (list, tuple)):
+            raise InputError(f"'dofs' must be an array of names from {list(_FREE_FLIGHT_DOFS)}.")
+        dofs_val = tuple(string(v, "dofs[]", _FREE_FLIGHT_DOFS) for v in dofs)
+        if len(set(dofs_val)) != len(dofs_val):
+            raise InputError(f"'dofs' has repeated names: {list(dofs_val)}.")
+
+    state_arg: dict[str, float] | None = None
+    if initial_state is not None:
+        s_obj = check_keys(initial_state, list(_FREE_FLIGHT_STATE_KEYS), "initial_state")
+        state_arg = {}
+        for k, v in s_obj.items():
+            key, scale = _FREE_FLIGHT_STATE_KEYS[k]
+            base_dof = key[:-4] if key.endswith("_dot") else key
+            if base_dof not in dofs_val:
+                raise InputError(f"initial_state.{k} refers to the frozen DOF {base_dof!r}; use 'motion' for it.")
+            state_arg[key] = number(v, f"initial_state.{k}") * scale
+
+    motion_arg: dict[str, Any] | None = None
+    if motion is not None:
+        m_obj = check_keys(motion, list(_MOTION_AGENT_AXES), "motion")
+        motion_arg = {}
+        for k, v in m_obj.items():
+            axis, scale = _MOTION_AGENT_AXES[k]
+            if axis in dofs_val:
+                raise InputError(
+                    f"motion.{k} refers to the free DOF {axis!r}; remove it from 'dofs' or from 'motion'."
+                )
+            motion_arg[axis] = _parse_waveform(v, f"motion.{k}", scale=scale)
+
+    controls_arg: dict[str, Any] | None = None
+    if controls is not None:
+        if not isinstance(controls, dict):
+            raise InputError(f"'controls' must be a JSON object mapping control names, got {type(controls).__name__}.")
+        known = list(ac.control_names())
+        controls_arg = {}
+        for cname, cspec in controls.items():
+            if not isinstance(cname, str) or cname not in known:
+                raise InputError(f"Unknown control name {cname!r}; available controls: {known}.")
+            if cspec is None:
+                raise InputError(f"controls.{cname} is null. Omit the key to keep the default deflection.")
+            controls_arg[cname] = _parse_waveform(cspec, f"controls.{cname}", scale=math.pi / 180.0)
+
+    thrust_fn = None
+    thrust_point = None
+    if thrust is not None:
+        t_obj = check_keys(thrust, ("force_N", "moment_Nm", "point_m"), "thrust")
+        f_b = vector3(t_obj["force_N"], "thrust.force_N") if "force_N" in t_obj else np.zeros(3)
+        m_b = vector3(t_obj["moment_Nm"], "thrust.moment_Nm") if "moment_Nm" in t_obj else np.zeros(3)
+        thrust_point = vector3(t_obj["point_m"], "thrust.point_m") if "point_m" in t_obj else None
+
+        def thrust_fn(t: float, _f: np.ndarray = f_b, _m: np.ndarray = m_b) -> tuple[np.ndarray, np.ndarray]:
+            return _f, _m
+
+    gust_fn = None if gust is None else _parse_gust_spec(gust)
+
+    case_kwargs: dict[str, Any] = {
+        "dofs": dofs_val,
+        "initial_state": state_arg,
+        "motion": motion_arg,
+        "controls": controls_arg,
+        "thrust": thrust_fn,
+        "thrust_point": thrust_point,
+        "gust": gust_fn,
+        "initial_wake": init_wake_val,
+        "initial_wake_length": init_wake_len_val,
+    }
+    return case_kwargs, init_wake_val, init_wake_len_val
+
+
+def _format_free_flight_payload(
+    res: vt.FreeFlightResult,
+    ac: Aircraft,
+    c: dict[str, Any],
+    x_cg: float,
+    sett: SolverSettings,
+    case_sett: SolverSettings,
+    fit: _SpanFit | None,
+    dl: str,
+) -> dict[str, Any]:
+    """Build the JSON-safe payload for one :class:`ventorum.FreeFlightResult`."""
+    data = res.to_dict()
+
+    where = "free air" if c["h_m"] is None else f"h={c['h_m']:g} m (h/c={c['h_m'] / res.c_ref:.3f})"
+    stop_txt = f" Stopped at step {res.ground_contact_step} by ground contact." if res.ground_contact else ""
+    sub_mean = float(np.mean(res.subiterations[1:])) if res.n_steps > 0 else 0.0
+    summary = (
+        f"[Ventorum RESULT] Free flight of {ac.name} at alpha={c['alpha_deg']:g} deg, "
+        f"V={c['V_inf_m_s']:g} m/s, {where}, free DOFs {list(res.dofs)} ({res.n_steps} steps, "
+        f"t_end={float(res.time[-1]):.4g} s, dt={res.dt:.4g} s): final z={float(res.z[-1]):.4g} m, "
+        f"pitch={math.degrees(float(res.pitch[-1])):.4g} deg, CL={float(res.CL[-1]):.4f}. "
+        f"Initial imbalance: force {float(np.linalg.norm(res.initial_force_imbalance)):.4g} N, "
+        f"moment {float(np.linalg.norm(res.initial_moment_imbalance)):.4g} N m about the CG "
+        f"x={x_cg:.4f} m. Coupling sub-iterations: mean {sub_mean:.2f}, max {int(np.max(res.subiterations))}."
+        f"{stop_txt} {device_summary_text(res.device, res.precision)}"
+    )
+    if res.trust is not None:
+        summary += f" Trust {res.trust.score:.2f} ({res.trust.rating}), {len(res.trust.warnings)} warning(s)."
+
+    trust_out = trust_payload(res.trust)
+    if dl == "summary":
+        trust_out = compact_trust(trust_out)
+
+    settings_used = {
+        **settings_payload(sett, res.base),
+        **_mesh_note(case_sett is not sett, case_sett, fit),
+    }
+    out: dict[str, Any] = {
+        "status": "success",
+        "executive_summary": summary,
+        **data,
+        "condition_used": condition_payload(c),
+        "settings_used": settings_used,
+        "trust": trust_out,
+    }
+    if dl == "summary":
+        out.pop("strip_cl", None)
+    else:
+        out["geometry"] = geometry_payload(ac)
+    return out
+
+
 @_tool
 def free_flight(
     wing: Any = None,
@@ -4338,7 +4710,6 @@ def free_flight(
     sett = parse_settings(settings)
     dl = parse_detail_level(detail_level)
     store_val = string(store, "store", ("loads", "strengths"))
-    init_wake_val, init_wake_len_val = _parse_initial_wake(initial_wake, initial_wake_length_m)
     base_rp = ac.moment_reference()
     x_cg = number(x_cg_m, "x_cg_m") if x_cg_m is not None else float(base_rp[0])
     ac.ref_point = np.array([x_cg, float(base_rp[1]), float(base_rp[2])])
@@ -4358,69 +4729,23 @@ def free_flight(
     )
     tol_val = 1.0e-10 if coupling_tol is None else number(coupling_tol, "coupling_tol", minimum=1.0e-14, maximum=1.0e-3)
 
-    if dofs is None:
-        dofs_val: tuple[str, ...] = _FREE_FLIGHT_DOFS
-    else:
-        if not isinstance(dofs, (list, tuple)):
-            raise InputError(f"'dofs' must be an array of names from {list(_FREE_FLIGHT_DOFS)}.")
-        dofs_val = tuple(string(v, "dofs[]", _FREE_FLIGHT_DOFS) for v in dofs)
-        if len(set(dofs_val)) != len(dofs_val):
-            raise InputError(f"'dofs' has repeated names: {list(dofs_val)}.")
-
     if (t_end_s is None) == (n_steps is None):
         raise InputError("Give exactly one of 't_end_s' or 'n_steps'.")
     t_end_val = None if t_end_s is None else number(t_end_s, "t_end_s", exclusive_min=0.0)
     n_steps_val = None if n_steps is None else integer(n_steps, "n_steps", minimum=1)
     dt_val = None if dt_s is None else number(dt_s, "dt_s", exclusive_min=0.0)
 
-    state_arg: dict[str, float] | None = None
-    if initial_state is not None:
-        s_obj = check_keys(initial_state, list(_FREE_FLIGHT_STATE_KEYS), "initial_state")
-        state_arg = {}
-        for k, v in s_obj.items():
-            key, scale = _FREE_FLIGHT_STATE_KEYS[k]
-            base_dof = key[:-4] if key.endswith("_dot") else key
-            if base_dof not in dofs_val:
-                raise InputError(f"initial_state.{k} refers to the frozen DOF {base_dof!r}; use 'motion' for it.")
-            state_arg[key] = number(v, f"initial_state.{k}") * scale
-
-    motion_arg: dict[str, Any] | None = None
-    if motion is not None:
-        m_obj = check_keys(motion, list(_MOTION_AGENT_AXES), "motion")
-        motion_arg = {}
-        for k, v in m_obj.items():
-            axis, scale = _MOTION_AGENT_AXES[k]
-            if axis in dofs_val:
-                raise InputError(
-                    f"motion.{k} refers to the free DOF {axis!r}; remove it from 'dofs' or from 'motion'."
-                )
-            motion_arg[axis] = _parse_waveform(v, f"motion.{k}", scale=scale)
-
-    controls_arg: dict[str, Any] | None = None
-    if controls is not None:
-        if not isinstance(controls, dict):
-            raise InputError(f"'controls' must be a JSON object mapping control names, got {type(controls).__name__}.")
-        known = list(ac.control_names())
-        controls_arg = {}
-        for cname, cspec in controls.items():
-            if not isinstance(cname, str) or cname not in known:
-                raise InputError(f"Unknown control name {cname!r}; available controls: {known}.")
-            if cspec is None:
-                raise InputError(f"controls.{cname} is null. Omit the key to keep the default deflection.")
-            controls_arg[cname] = _parse_waveform(cspec, f"controls.{cname}", scale=math.pi / 180.0)
-
-    thrust_fn = None
-    thrust_point = None
-    if thrust is not None:
-        t_obj = check_keys(thrust, ("force_N", "moment_Nm", "point_m"), "thrust")
-        f_b = vector3(t_obj["force_N"], "thrust.force_N") if "force_N" in t_obj else np.zeros(3)
-        m_b = vector3(t_obj["moment_Nm"], "thrust.moment_Nm") if "moment_Nm" in t_obj else np.zeros(3)
-        thrust_point = vector3(t_obj["point_m"], "thrust.point_m") if "point_m" in t_obj else None
-
-        def thrust_fn(t: float, _f: np.ndarray = f_b, _m: np.ndarray = m_b) -> tuple[np.ndarray, np.ndarray]:
-            return _f, _m
-
-    gust_fn = None if gust is None else _parse_gust_spec(gust)
+    case_kwargs, init_wake_val, init_wake_len_val = _parse_free_flight_case(
+        ac,
+        dofs=dofs,
+        initial_state=initial_state,
+        motion=motion,
+        controls=controls,
+        thrust=thrust,
+        gust=gust,
+        initial_wake=initial_wake,
+        initial_wake_length_m=initial_wake_length_m,
+    )
 
     if resolve_solver_type(sett.solver_type) != "vlm":
         raise InputError(
@@ -4464,62 +4789,227 @@ def free_flight(
         case_sett,
         mass=mass_val,
         inertia=inertia_val,
-        dofs=dofs_val,
         t_end=t_end_val,
         n_steps=n_steps_val,
         dt=dt_val,
-        initial_state=state_arg,
-        motion=motion_arg,
-        controls=controls_arg,
-        thrust=thrust_fn,
-        thrust_point=thrust_point,
-        gust=gust_fn,
         gravity=gravity_val,
         store=store_val,
         coupling_tol=tol_val,
         max_subiterations=max_sub_val,
-        initial_wake=init_wake_val,
-        initial_wake_length=init_wake_len_val,
+        **case_kwargs,
     )
-    data = res.to_dict()
+    return _format_free_flight_payload(res, ac, c, x_cg, sett, case_sett, fit, dl)
 
-    where = "free air" if c["h_m"] is None else f"h={c['h_m']:g} m (h/c={c['h_m'] / res.c_ref:.3f})"
-    stop_txt = f" Stopped at step {res.ground_contact_step} by ground contact." if res.ground_contact else ""
-    sub_mean = float(np.mean(res.subiterations[1:])) if res.n_steps > 0 else 0.0
+
+@_tool
+def free_flight_batch(
+    wing: Any = None,
+    aircraft: Any = None,
+    flight_condition: dict[str, Any] | None = None,
+    x_cg_m: float | None = None,
+    mass_kg: float | None = None,
+    inertia_kg_m2: dict[str, Any] | None = None,
+    t_end_s: float | None = None,
+    n_steps: int | None = None,
+    dt_s: float | None = None,
+    cases: list[dict[str, Any]] | None = None,
+    gravity_m_s2: float | None = None,
+    store: str = "loads",
+    max_subiterations: int | None = None,
+    coupling_tol: float | None = None,
+    n_jobs: int | str = "auto",
+    settings: dict[str, Any] | None = None,
+    detail_level: str = "standard",
+) -> dict[str, Any]:
+    """Run many free-body flight cases of one aircraft and return per-case outputs in case order.
+
+    Parameters
+    ----------
+    wing : dict or None
+        One surface specification.
+    aircraft : dict or None
+        Multi-surface aircraft specification.
+    flight_condition : dict or None
+        Shared mean flight condition (``V_inf_m_s``, ``alpha_deg``, ``beta_deg``,
+        ``rho_kg_m3`` or ``altitude_m``, optional ``h_m`` for ground effect).
+    x_cg_m : float or None
+        Shared centre-of-gravity x coordinate [m], geometry axes (x aft).
+    mass_kg : float
+        Shared aircraft mass [kg].
+    inertia_kg_m2 : dict
+        Shared inertia tensor entries about the CG [kg m^2]: ``xx``, ``yy``,
+        ``zz`` (required) and optional ``xy``, ``xz``, ``yz``.
+    t_end_s : float or None
+        Shared end time [s]. Give exactly one of *t_end_s* or *n_steps*.
+    n_steps : int or None
+        Shared number of time steps [-]. Give exactly one of *t_end_s* or
+        *n_steps*.
+    dt_s : float or None
+        Shared time step [s]. Default ``dx_TE / V_inf``.
+    cases : list of dict
+        Non-empty list of per-case objects (``dofs``, ``initial_state``,
+        ``motion``, ``controls``, ``thrust``, ``gust``, ``initial_wake``,
+        ``initial_wake_length_m``).
+    gravity_m_s2 : float or None
+        Shared gravitational acceleration [m/s^2]. Default 9.80665.
+    store : {'loads', 'strengths'}
+        Shared storage mode: ``"loads"`` (default) or ``"strengths"``.
+    max_subiterations : int or None
+        Shared maximum coupling sub-iterations per step, 1 to 100. Default 20.
+    coupling_tol : float or None
+        Shared relative state tolerance [-], 1e-14 to 1e-3. Default 1e-10.
+    n_jobs : int or str
+        Parallel worker threads on the CPU (``"auto"`` or 1 to 64). Ignored on
+        the GPU, where cases run one after another.
+    settings : dict or None
+        Shared solver settings. Only VLM (``"vlm"`` or ``"auto"``) is supported.
+    detail_level : {'summary', 'standard', 'full'}
+        Verbosity of each per-case payload.
+
+    Returns
+    -------
+    dict
+        JSON-safe payload with ``"results"`` (list of single-tool outputs in
+        case order), ``"n_cases"`` and ``"executive_summary"``.
+    """
+    ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft)
+    c = parse_condition(flight_condition)
+    sett = parse_settings(settings)
+    dl = parse_detail_level(detail_level)
+    store_val = string(store, "store", ("loads", "strengths"))
+    workers = "auto" if n_jobs is None else _jobs(n_jobs)
+    base_rp = ac.moment_reference()
+    x_cg = number(x_cg_m, "x_cg_m") if x_cg_m is not None else float(base_rp[0])
+    ac.ref_point = np.array([x_cg, float(base_rp[1]), float(base_rp[2])])
+    ac.compute_reference_values()
+
+    if mass_kg is None:
+        raise InputError("'mass_kg' is required.")
+    mass_val = number(mass_kg, "mass_kg", exclusive_min=0.0)
+    if inertia_kg_m2 is None:
+        raise InputError("'inertia_kg_m2' is required (entries xx, yy, zz and optional xy, xz, yz).")
+    inertia_val = _parse_inertia_tensor(inertia_kg_m2)
+    gravity_val = 9.80665 if gravity_m_s2 is None else number(gravity_m_s2, "gravity_m_s2", minimum=0.0)
+    max_sub_val = (
+        _FREE_FLIGHT_MAX_SUBITERATIONS
+        if max_subiterations is None
+        else integer(max_subiterations, "max_subiterations", minimum=1, maximum=100)
+    )
+    tol_val = 1.0e-10 if coupling_tol is None else number(coupling_tol, "coupling_tol", minimum=1.0e-14, maximum=1.0e-3)
+
+    if (t_end_s is None) == (n_steps is None):
+        raise InputError("Give exactly one of 't_end_s' or 'n_steps'.")
+    t_end_val = None if t_end_s is None else number(t_end_s, "t_end_s", exclusive_min=0.0)
+    n_steps_val = None if n_steps is None else integer(n_steps, "n_steps", minimum=1)
+    dt_val = None if dt_s is None else number(dt_s, "dt_s", exclusive_min=0.0)
+
+    if not isinstance(cases, (list, tuple)) or len(cases) == 0:
+        raise InputError("'cases' must be a non-empty array of case objects.")
+
+    parsed_cases: list[dict[str, Any]] = []
+    wake_specs: list[tuple[str, float | None]] = []
+    for idx, raw_case in enumerate(cases):
+        where = f"cases[{idx}]"
+        d = check_keys(raw_case, _FREE_FLIGHT_AGENT_CASE_KEYS, where)
+        try:
+            case_kwargs, iw_val, iwl_val = _parse_free_flight_case(
+                ac,
+                dofs=d.get("dofs"),
+                initial_state=d.get("initial_state"),
+                motion=d.get("motion"),
+                controls=d.get("controls"),
+                thrust=d.get("thrust"),
+                gust=d.get("gust"),
+                initial_wake=d.get("initial_wake", "impulsive"),
+                initial_wake_length_m=d.get("initial_wake_length_m"),
+            )
+        except Exception as exc:
+            msg = str(exc)
+            if not msg.startswith(f"{where}:"):
+                raise type(exc)(f"{where}: {msg}") from exc
+            raise
+        parsed_cases.append(case_kwargs)
+        wake_specs.append((iw_val, iwl_val))
+
+    if resolve_solver_type(sett.solver_type) != "vlm":
+        raise InputError(
+            f"free_flight_batch supports only solver 'vlm' (or 'auto'), got {sett.solver_type!r}."
+        )
+    _check_method(ac, sett.solver_type, sett.wake_alignment, c["h_m"] is not None)
+    fc = make_flight_condition(c)
+
+    def _work(s: SolverSettings) -> int:
+        return sum(
+            max_sub_val
+            * _time_march_work(
+                ac,
+                s,
+                fc,
+                n_steps=n_steps_val,
+                t_end_s=t_end_val,
+                dt_s=dt_val,
+                initial_wake=iw_v,
+                initial_wake_length_m=iwl_v,
+            )
+            for iw_v, iwl_v in wake_specs
+        )
+
+    sett, fit = _fit_span(
+        ac,
+        sett,
+        settings,
+        lambda s: _planned_panels(ac, s, fc, cap=False),
+        _work,
+    )
+    strips = _check_mesh(ac, sett)
+    case_sett = _case_settings(ac, sett, strips, fc)
+    has_steady = any(iw_v == "steady" for iw_v, _ in wake_specs)
+    work_hint = (
+        "fewer cases, fewer time steps (smaller n_steps or t_end_s), a shorter initial_wake_length_m, "
+        "or fewer panels (smaller n_panels or n_chord)"
+        if has_steady
+        else "fewer cases, fewer time steps (smaller n_steps or t_end_s) or fewer panels (smaller n_panels or n_chord)"
+    )
+    _check_call_work(_work(case_sett), work_hint)
+
+    results = vt.free_flight_batch(
+        ac,
+        fc,
+        case_sett,
+        cases=parsed_cases,
+        mass=mass_val,
+        inertia=inertia_val,
+        t_end=t_end_val,
+        n_steps=n_steps_val,
+        dt=dt_val,
+        gravity=gravity_val,
+        store=store_val,
+        coupling_tol=tol_val,
+        max_subiterations=max_sub_val,
+        n_jobs=workers,
+    )
+    case_payloads = [
+        _format_free_flight_payload(res, ac, c, x_cg, sett, case_sett, fit, dl)
+        for res in results
+    ]
+
+    first = results[0]
+    where = "free air" if c["h_m"] is None else f"h={c['h_m']:g} m (h/c={c['h_m'] / first.c_ref:.3f})"
+    n_contact = sum(1 for r in results if r.ground_contact)
+    contact_txt = f" Ground contact in {n_contact} case(s)." if n_contact else ""
     summary = (
-        f"[Ventorum RESULT] Free flight of {ac.name} at alpha={c['alpha_deg']:g} deg, "
-        f"V={c['V_inf_m_s']:g} m/s, {where}, free DOFs {list(res.dofs)} ({res.n_steps} steps, "
-        f"t_end={float(res.time[-1]):.4g} s, dt={res.dt:.4g} s): final z={float(res.z[-1]):.4g} m, "
-        f"pitch={math.degrees(float(res.pitch[-1])):.4g} deg, CL={float(res.CL[-1]):.4f}. "
-        f"Initial imbalance: force {float(np.linalg.norm(res.initial_force_imbalance)):.4g} N, "
-        f"moment {float(np.linalg.norm(res.initial_moment_imbalance)):.4g} N m about the CG "
-        f"x={x_cg:.4f} m. Coupling sub-iterations: mean {sub_mean:.2f}, max {int(np.max(res.subiterations))}."
-        f"{stop_txt} {device_summary_text(res.device, res.precision)}"
+        f"[Ventorum RESULT] Free-flight batch of {len(results)} case(s) for {ac.name} at "
+        f"alpha={c['alpha_deg']:g} deg, V={c['V_inf_m_s']:g} m/s, {where} "
+        f"(dt={first.dt:.4g} s).{contact_txt} {device_summary_text(first.device, first.precision)}"
     )
-    if res.trust is not None:
-        summary += f" Trust {res.trust.score:.2f} ({res.trust.rating}), {len(res.trust.warnings)} warning(s)."
-
-    trust_out = trust_payload(res.trust)
-    if dl == "summary":
-        trust_out = compact_trust(trust_out)
-
-    settings_used = {
-        **settings_payload(sett, res.base),
-        **_mesh_note(case_sett is not sett, case_sett, fit),
-    }
-    out: dict[str, Any] = {
+    return {
         "status": "success",
         "executive_summary": summary,
-        **data,
+        "n_cases": len(case_payloads),
+        "results": case_payloads,
         "condition_used": condition_payload(c),
-        "settings_used": settings_used,
-        "trust": trust_out,
+        "settings_used": case_payloads[0]["settings_used"],
     }
-    if dl == "summary":
-        out.pop("strip_cl", None)
-    else:
-        out["geometry"] = geometry_payload(ac)
-    return out
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

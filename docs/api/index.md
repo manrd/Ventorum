@@ -21,3 +21,13 @@ Generated from the docstrings of the package (NumPy docstring standard).
    ventorum.instance
    ventorum.utils
 ```
+
+## Time-domain case batches
+
+```{eval-rst}
+.. autosummary::
+   :toctree: generated
+
+   ventorum.time_response_batch
+   ventorum.free_flight_batch
+```

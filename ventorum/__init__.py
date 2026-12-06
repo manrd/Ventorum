@@ -94,12 +94,14 @@ from ventorum.unsteady import (  # noqa: F401
     TimeResponseResult,
     dynamic_derivatives,
     free_flight,
+    free_flight_batch,
     indicial_response,
     linear_shear,
     logarithmic_shear,
     one_minus_cosine,
     sharp_edged,
     time_response,
+    time_response_batch,
     wind_shear,
 )
 # The gradient functions load PyTorch: the module __getattr__ (end of this

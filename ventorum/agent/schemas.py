@@ -1309,6 +1309,130 @@ _GUST_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+_INITIAL_WAKE_SCHEMA: dict[str, Any] = {
+    "type": "string",
+    "enum": ["impulsive", "steady"],
+    "default": "impulsive",
+    "description": (
+        "Start type of the wake: 'impulsive' (default, zero wake rows at t = 0) or "
+        "'steady' (N0 = ceil(L0 / dx_w) steady initial wake rows at the mean pose "
+        "before step 1)."
+    ),
+}
+
+_INITIAL_WAKE_LENGTH_SCHEMA: dict[str, Any] = _num(
+    "Length L0 [m] of the steady initial wake (N0 = ceil(L0 / dx_w)). Allowed only "
+    "with initial_wake='steady'. Default: max(20 * c_ref, 5 * b_ref).",
+    exclusiveMinimum=0,
+)
+
+_FREE_FLIGHT_INERTIA_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "description": (
+        "Inertia tensor about the CG in geometry axes [kg m^2]: diagonal entries xx, yy, "
+        "zz (required) and off-diagonal matrix entries xy, xz, yz (default 0). The "
+        "tensor must be positive definite."
+    ),
+    "properties": {
+        "xx": _num("Tensor entry I_xx [kg m^2].", exclusiveMinimum=0),
+        "yy": _num("Tensor entry I_yy [kg m^2].", exclusiveMinimum=0),
+        "zz": _num("Tensor entry I_zz [kg m^2].", exclusiveMinimum=0),
+        "xy": _num("Tensor entry I_xy [kg m^2]. Default 0."),
+        "xz": _num("Tensor entry I_xz [kg m^2]. Default 0."),
+        "yz": _num("Tensor entry I_yz [kg m^2]. Default 0."),
+    },
+    "required": ["xx", "yy", "zz"],
+    "additionalProperties": False,
+}
+
+_FREE_FLIGHT_DOFS_SCHEMA: dict[str, Any] = {
+    "type": "array",
+    "items": {"type": "string", "enum": ["x", "y", "z", "roll", "pitch", "yaw"]},
+    "maxItems": 6,
+    "description": "Free degrees of freedom. Default: all six.",
+}
+
+_FREE_FLIGHT_INITIAL_STATE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "description": (
+        "Initial displacements and rates of the free DOFs (missing entries are zero): "
+        "x_m, y_m, z_m [m], roll_deg, pitch_deg, yaw_deg [deg], x_dot_m_s, y_dot_m_s, "
+        "z_dot_m_s [m/s], roll_dot_deg_s, pitch_dot_deg_s, yaw_dot_deg_s [deg/s]."
+    ),
+    "properties": {
+        key: _num(f"Initial value of {key}.")
+        for key in (
+            "x_m", "y_m", "z_m", "roll_deg", "pitch_deg", "yaw_deg",
+            "x_dot_m_s", "y_dot_m_s", "z_dot_m_s",
+            "roll_dot_deg_s", "pitch_dot_deg_s", "yaw_dot_deg_s",
+        )
+    },
+    "additionalProperties": False,
+}
+
+_FREE_FLIGHT_THRUST_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "description": (
+        "Constant thrust in body axes (geometry axes that turn with the body): force_N "
+        "[N] and moment_Nm [N m] (default zero), applied at point_m [m] in geometry axes "
+        "(default the CG). Minus the body-axes initial imbalance of a first run with "
+        "n_steps=1 cancels the load at t = 0 only; it does not trim the steady state."
+    ),
+    "properties": {
+        "force_N": _vec3("Thrust force in body axes [N]."),
+        "moment_Nm": _vec3("Thrust moment in body axes [N m]."),
+        "point_m": _vec3("Point of the thrust force in geometry axes [m]."),
+    },
+    "additionalProperties": False,
+}
+
+_TIME_RESPONSE_CASE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "description": (
+        "Per-case inputs for one time-domain response run: optional motion, controls, gust, "
+        "initial_wake and initial_wake_length_m. Shared inputs belong at the top level."
+    ),
+    "properties": {
+        "motion": _MOTION_SCHEMA,
+        "controls": _TIME_CONTROLS_SCHEMA,
+        "gust": _GUST_SCHEMA,
+        "initial_wake": _INITIAL_WAKE_SCHEMA,
+        "initial_wake_length_m": _INITIAL_WAKE_LENGTH_SCHEMA,
+    },
+    "additionalProperties": False,
+}
+
+_FREE_FLIGHT_CASE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "description": (
+        "Per-case inputs for one free-flight run: optional dofs, initial_state, motion, "
+        "controls, thrust, gust, initial_wake and initial_wake_length_m. Shared inputs "
+        "belong at the top level."
+    ),
+    "properties": {
+        "dofs": _FREE_FLIGHT_DOFS_SCHEMA,
+        "initial_state": _FREE_FLIGHT_INITIAL_STATE_SCHEMA,
+        "motion": {
+            **_MOTION_SCHEMA,
+            "description": "Prescribed waveforms of the frozen DOFs only. " + _MOTION_SCHEMA["description"],
+        },
+        "controls": _TIME_CONTROLS_SCHEMA,
+        "thrust": _FREE_FLIGHT_THRUST_SCHEMA,
+        "gust": _GUST_SCHEMA,
+        "initial_wake": _INITIAL_WAKE_SCHEMA,
+        "initial_wake_length_m": _INITIAL_WAKE_LENGTH_SCHEMA,
+    },
+    "additionalProperties": False,
+}
+
+_N_JOBS_SCHEMA: dict[str, Any] = {
+    "anyOf": [
+        {"type": "integer", "minimum": 1, "maximum": 64},
+        {"type": "string", "enum": ["auto"]},
+    ],
+    "description": "Parallel worker threads on the CPU (ignored on the GPU). Default 'auto'.",
+}
+
 AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "ventorum_wing_analysis",
@@ -2015,6 +2139,122 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "detail_level": {**DETAIL_LEVEL, "default": "standard"},
             },
             "required": ["kind"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "ventorum_time_response_batch",
+        "description": (
+            "Run many time-domain aerodynamic response cases of one aircraft in one call, "
+            "in parallel on the CPU or sequentially on the GPU, and return the per-case outputs "
+            "in case order plus a short executive summary. Each item in 'cases' holds only "
+            "per-case keys (motion, controls, gust, initial_wake, initial_wake_length_m); "
+            "geometry, condition, settings, t_end_s/n_steps, dt_s and store are shared. "
+            "Work estimate is the sum of the single-case estimates; the work budget applies to the sum."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "wing": _SURFACE_SCHEMA,
+                "aircraft": _AIRCRAFT_SCHEMA,
+                "flight_condition": CONDITION_SCHEMA,
+                "x_cg_m": {
+                    "type": "number",
+                    "description": (
+                        "Centre of gravity x position [m], geometry axes (x aft). The moment "
+                        "reference is [x_cg_m, y_ref, z_ref], with y_ref and z_ref from the aircraft "
+                        "ref_point_m. Default: the aircraft ref_point_m x, else 0."
+                    ),
+                },
+                "t_end_s": _num("Shared end time [s]. Give exactly one of t_end_s or n_steps.", exclusiveMinimum=0),
+                "n_steps": _int("Shared number of time steps to march [-]. Give exactly one of t_end_s or n_steps.", minimum=1),
+                "dt_s": _num("Shared time step [s]. Default: dx_TE / V_inf.", exclusiveMinimum=0),
+                "cases": {
+                    "type": "array",
+                    "items": _TIME_RESPONSE_CASE_SCHEMA,
+                    "minItems": 1,
+                    "description": (
+                        "Non-empty array of per-case input objects (motion, controls, gust, "
+                        "initial_wake, initial_wake_length_m)."
+                    ),
+                },
+                "store": {
+                    "type": "string",
+                    "enum": ["loads", "strengths"],
+                    "default": "loads",
+                    "description": "'loads' (default) returns time histories only; 'strengths' adds "
+                                   "final gamma_bound, gamma_wake and wake_corners.",
+                },
+                "n_jobs": _N_JOBS_SCHEMA,
+                "settings": SETTINGS_SCHEMA,
+                "detail_level": {**DETAIL_LEVEL, "default": "standard"},
+            },
+            "required": ["cases"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "ventorum_free_flight_batch",
+        "description": (
+            "Run many free-body flight cases of one aircraft in one call, in parallel on the CPU "
+            "or sequentially on the GPU, and return the per-case outputs in case order plus a "
+            "short executive summary. Each item in 'cases' holds only per-case keys (dofs, "
+            "initial_state, motion, controls, thrust, gust, initial_wake, initial_wake_length_m); "
+            "geometry, condition, mass_kg, inertia_kg_m2, settings, t_end_s/n_steps, dt_s, "
+            "gravity_m_s2, store and coupling options are shared. Work estimate is the sum of "
+            "the single-case estimates; the work budget applies to the sum."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "wing": _SURFACE_SCHEMA,
+                "aircraft": _AIRCRAFT_SCHEMA,
+                "flight_condition": CONDITION_SCHEMA,
+                "x_cg_m": {
+                    "type": "number",
+                    "description": (
+                        "Centre of gravity x position [m], geometry axes (x aft). The CG, the moment "
+                        "reference and the rotation point are [x_cg_m, y_ref, z_ref], with y_ref and "
+                        "z_ref from the aircraft ref_point_m. Default: the aircraft ref_point_m x, else 0."
+                    ),
+                },
+                "mass_kg": _num("Shared mass [kg].", exclusiveMinimum=0),
+                "inertia_kg_m2": _FREE_FLIGHT_INERTIA_SCHEMA,
+                "t_end_s": _num("Shared end time [s]. Give exactly one of t_end_s or n_steps.", exclusiveMinimum=0),
+                "n_steps": _int("Shared number of time steps to march [-]. Give exactly one of t_end_s or n_steps.", minimum=1),
+                "dt_s": _num("Shared time step [s]. Default: dx_TE / V_inf.", exclusiveMinimum=0),
+                "cases": {
+                    "type": "array",
+                    "items": _FREE_FLIGHT_CASE_SCHEMA,
+                    "minItems": 1,
+                    "description": (
+                        "Non-empty array of per-case input objects (dofs, initial_state, motion, "
+                        "controls, thrust, gust, initial_wake, initial_wake_length_m)."
+                    ),
+                },
+                "gravity_m_s2": _num("Shared gravitational acceleration [m/s^2]. Default 9.80665.", minimum=0),
+                "store": {
+                    "type": "string",
+                    "enum": ["loads", "strengths"],
+                    "default": "loads",
+                    "description": "'loads' (default) returns time histories only; 'strengths' adds "
+                                   "final gamma_bound, gamma_wake and wake_corners.",
+                },
+                "max_subiterations": _int(
+                    "Shared maximum coupling sub-iterations per step. Default 20. The work estimate scales with it.",
+                    minimum=1,
+                    maximum=100,
+                ),
+                "coupling_tol": _num(
+                    "Shared relative state tolerance of the coupling sub-iterations [-]. Default 1e-10.",
+                    minimum=1e-14,
+                    maximum=1e-3,
+                ),
+                "n_jobs": _N_JOBS_SCHEMA,
+                "settings": SETTINGS_SCHEMA,
+                "detail_level": {**DETAIL_LEVEL, "default": "standard"},
+            },
+            "required": ["mass_kg", "inertia_kg_m2", "cases"],
             "additionalProperties": False,
         },
     },

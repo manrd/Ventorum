@@ -54,7 +54,13 @@ from ventorum.unsteady.derivatives import (
     _build_unsteady_trust,
     _json_float,
 )
-from ventorum.unsteady.freeflight import FlightState, _solve_free_flight
+from ventorum.unsteady.freeflight import (
+    FlightState,
+    _solve_free_flight,
+    _validate_inertia,
+    _validate_mass_and_gravity,
+    _validate_point3,
+)
 from ventorum.unsteady.response import (
     _STORE_OPTIONS,
     _default_dt_for_lattice,
@@ -64,17 +70,55 @@ from ventorum.unsteady.response import (
     _pack_nd,
     _pack_trust,
     _prepare_setup,
+    _reraise_with_case_index,
     _solve_steady_base,
+    _validate_batch_cases,
+    _validate_n_jobs,
     _validate_n_steps,
     _validate_positive_float,
 )
-from ventorum.unsteady.timedomain import _MOTION_AXES, _validate_initial_wake_args
+from ventorum.unsteady.timedomain import (
+    _MOTION_AXES,
+    _select_time_device,
+    _validate_initial_wake_args,
+)
+from ventorum.utils.parallel import run_cases
 
 __all__ = [
     "FlightState",
     "FreeFlightResult",
     "free_flight",
+    "free_flight_batch",
 ]
+
+_FREE_FLIGHT_CASE_KEYS = frozenset({
+    "dofs",
+    "initial_state",
+    "motion",
+    "controls",
+    "thrust",
+    "thrust_point",
+    "gust",
+    "initial_wake",
+    "initial_wake_length",
+})
+_FREE_FLIGHT_SHARED_KEYS = frozenset({
+    "geometry",
+    "condition",
+    "settings",
+    "cases",
+    "mass",
+    "inertia",
+    "cg",
+    "t_end",
+    "n_steps",
+    "dt",
+    "gravity",
+    "store",
+    "coupling_tol",
+    "max_subiterations",
+    "n_jobs",
+})
 
 
 @dataclass
@@ -411,6 +455,189 @@ class FreeFlightResult:
         return out
 
 
+def _make_steady_loads_fn(
+    solver: Any,
+    ac: Aircraft,
+    fixed_sett: SolverSettings,
+    condition: FlightCondition,
+    rp: np.ndarray,
+    main_surface: Any,
+    base: SolverResult,
+) -> Callable[[dict[str, float]], tuple[dict[str, float], str | None]]:
+    """Build the ``steady_loads(controls0)`` callback shared by :func:`free_flight` and :func:`free_flight_batch`."""
+
+    def _loads_of(res: Any) -> dict[str, float]:
+        tot = res.totals
+        return {
+            "CL": float(tot.CL),
+            "CD": float(tot.CDi),
+            "CY": float(tot.CY),
+            "Cl": float(tot.Cl),
+            "Cm": float(tot.Cm),
+            "Cn": float(tot.Cn),
+        }
+
+    base_loads = _loads_of(base)
+    geometry_deflection = {
+        (surf.name, cs.name): float(cs.deflection)
+        for surf in ac.surfaces
+        for cs in (getattr(surf, "controls", None) or [])
+    }
+
+    def steady_loads(controls0: dict[str, float]) -> tuple[dict[str, float], str | None]:
+        """Return the steady loads at the t = 0 control values and a note when they are not the geometry ones."""
+        changed = {
+            name: float(val)
+            for name, val in controls0.items()
+            if any(cn == name and float(val) != d for (_, cn), d in geometry_deflection.items())
+        }
+        if not changed:
+            return base_loads, None
+        ac_t0 = ac.clone()
+        for surf in ac_t0.surfaces:
+            for cs in getattr(surf, "controls", None) or []:
+                if cs.name in changed:
+                    cs.deflection = changed[cs.name]
+        lattice_t0 = solver.build(ac_t0, fixed_sett, condition, None, rp)
+        base_t0, _ = _solve_steady_base(solver, lattice_t0, condition, fixed_sett, ac, rp, main_surface)
+        given = ", ".join(f"{name} = {math.degrees(val):.4g} deg" for name, val in changed.items())
+        note = (
+            f"The steady imbalance uses the control values of controls at t = 0 ({given}); "
+            "they differ from the geometry deflections. The values of controls are absolute deflections."
+        )
+        return _loads_of(base_t0), note
+
+    return steady_loads
+
+
+def _build_free_flight_result(
+    resp: Any,
+    *,
+    lattice: Any,
+    condition: FlightCondition,
+    ac: Aircraft,
+    rp: np.ndarray,
+    ground: Any,
+    base: SolverResult,
+    store: str,
+) -> FreeFlightResult:
+    """Build a :class:`FreeFlightResult` from a solved free-flight march."""
+    te_idx = np.arange(resp.n_strips, dtype=np.int64) * resp.n_chord + (resp.n_chord - 1)
+    dx_te = np.asarray(lattice.panel_length[te_idx], dtype=np.float64)
+    trust, trust_notes = _build_unsteady_trust(
+        base.totals.trust,
+        n_chord=resp.n_chord,
+        dx_te_ratio=dx_te / resp.dx_w,
+        k_values=np.array([0.0], dtype=np.float64),
+        wake_chords=MIN_TRUST_WAKE_CHORDS,
+    )
+
+    wake_note = _initial_wake_note(resp.initial_wake, resp.n_initial_wake, resp.initial_wake_length)
+    if wake_note not in trust_notes:
+        trust_notes.append(wake_note)
+    if trust is not None and wake_note not in trust.warnings:
+        trust.warnings.append(wake_note)
+
+    notes: list[str] = [
+        "Force coefficients (CL, CD, CY) are in mean wind axes and moment coefficients (Cl, Cm, Cn) "
+        "are in body axes of the mean state, normalised by the nominal V_inf and rho of condition.",
+        "The inertial frame translates at the mean flight velocity of condition; gravity acts along -z of "
+        "this frame. Dimensional aerodynamic loads at the centre of gravity are in this frame.",
+    ]
+    notes.extend(_device_execution_notes(resp.device, resp.precision, resp.notes))
+    notes.extend(trust_notes)
+    for note in resp.notes:
+        if note not in notes:
+            notes.append(note)
+        if trust is not None and note not in trust.warnings:
+            trust.warnings.append(note)
+
+    keep_str = store == "strengths"
+    return FreeFlightResult(
+        time=resp.time,
+        s=(2.0 * float(condition.V_inf) / float(ac.c_ref)) * resp.time,
+        x=resp.x,
+        y=resp.y,
+        z=resp.z,
+        roll=resp.roll,
+        pitch=resp.pitch,
+        yaw=resp.yaw,
+        x_dot=resp.x_dot,
+        y_dot=resp.y_dot,
+        z_dot=resp.z_dot,
+        roll_dot=resp.roll_dot,
+        pitch_dot=resp.pitch_dot,
+        yaw_dot=resp.yaw_dot,
+        controls=resp.controls,
+        controls_dot=resp.controls_dot,
+        thrust_force=resp.thrust_force,
+        thrust_moment=resp.thrust_moment,
+        gust_velocity=resp.gust_velocity,
+        CL=resp.CL,
+        CD=resp.CD,
+        CY=resp.CY,
+        Cl=resp.Cl,
+        Cm=resp.Cm,
+        Cn=resp.Cn,
+        strip_cl=resp.strip_cl,
+        aero_force_cg=resp.aero_force_cg,
+        aero_moment_cg=resp.aero_moment_cg,
+        kinetic_energy=resp.kinetic_energy,
+        potential_energy=resp.potential_energy,
+        energy=resp.energy,
+        aero_work=resp.aero_work,
+        thrust_work=resp.thrust_work,
+        work=resp.work,
+        angular_momentum=resp.angular_momentum,
+        initial_force_imbalance=resp.initial_force_imbalance,
+        initial_moment_imbalance=resp.initial_moment_imbalance,
+        initial_force_imbalance_body=resp.initial_force_imbalance_body,
+        initial_moment_imbalance_body=resp.initial_moment_imbalance_body,
+        steady_force_imbalance=resp.steady_force_imbalance,
+        steady_moment_imbalance=resp.steady_moment_imbalance,
+        steady_force_imbalance_body=resp.steady_force_imbalance_body,
+        steady_moment_imbalance_body=resp.steady_moment_imbalance_body,
+        subiterations=resp.subiterations,
+        residuals=resp.residuals,
+        dofs=tuple(resp.dofs),
+        ground_contact=bool(resp.ground_contact),
+        ground_contact_step=resp.ground_contact_step,
+        gamma_bound=resp.gamma_bound if keep_str else None,
+        gamma_wake=resp.gamma_wake if keep_str else None,
+        wake_corners=resp.wake_corners if keep_str else None,
+        store=store,
+        dt=float(resp.dt),
+        dt_default=float(resp.dt_default),
+        dx_w=float(resp.dx_w),
+        dx_te_mean=float(resp.dx_te_mean),
+        n_steps=int(resp.n_steps),
+        n_panels=int(resp.n_panels),
+        n_strips=int(resp.n_strips),
+        n_chord=int(resp.n_chord),
+        in_ground_effect=ground is not None,
+        h_m=None if condition.h is None else float(condition.h),
+        S_ref=float(ac.S_ref),
+        b_ref=float(ac.b_ref),
+        c_ref=float(ac.c_ref),
+        ref_point=rp.copy(),
+        cg=np.asarray(resp.cg, dtype=np.float64).copy(),
+        mass=float(resp.mass),
+        inertia=np.asarray(resp.inertia, dtype=np.float64).copy(),
+        gravity=float(resp.gravity),
+        V_inf=float(condition.V_inf),
+        rho=float(condition.rho),
+        base=base,
+        trust=trust,
+        trust_notes=trust_notes,
+        notes=notes,
+        device=str(resp.device),
+        precision=str(resp.precision),
+        initial_wake=str(resp.initial_wake),
+        n_initial_wake=int(resp.n_initial_wake),
+        initial_wake_length=resp.initial_wake_length,
+    )
+
+
 def free_flight(
     geometry: Aircraft | LiftingSurface,
     condition: FlightCondition,
@@ -589,47 +816,7 @@ def free_flight(
         n_steps_val = max(1, int(math.ceil(t_end_val / dt_eff - 1.0e-12)))
 
     base, fixed_sett = _solve_steady_base(solver, lattice, condition, sett, ac, rp, geo["main"])
-
-    def _loads_of(res: Any) -> dict[str, float]:
-        tot = res.totals
-        return {
-            "CL": float(tot.CL),
-            "CD": float(tot.CDi),
-            "CY": float(tot.CY),
-            "Cl": float(tot.Cl),
-            "Cm": float(tot.Cm),
-            "Cn": float(tot.Cn),
-        }
-
-    base_loads = _loads_of(base)
-    geometry_deflection = {
-        (surf.name, cs.name): float(cs.deflection)
-        for surf in ac.surfaces
-        for cs in (getattr(surf, "controls", None) or [])
-    }
-
-    def steady_loads(controls0: dict[str, float]) -> tuple[dict[str, float], str | None]:
-        """Return the steady loads at the t = 0 control values and a note when they are not the geometry ones."""
-        changed = {
-            name: float(val)
-            for name, val in controls0.items()
-            if any(cn == name and float(val) != d for (_, cn), d in geometry_deflection.items())
-        }
-        if not changed:
-            return base_loads, None
-        ac_t0 = ac.clone()
-        for surf in ac_t0.surfaces:
-            for cs in getattr(surf, "controls", None) or []:
-                if cs.name in changed:
-                    cs.deflection = changed[cs.name]
-        lattice_t0 = solver.build(ac_t0, fixed_sett, condition, None, rp)
-        base_t0, _ = _solve_steady_base(solver, lattice_t0, condition, fixed_sett, ac, rp, geo["main"])
-        given = ", ".join(f"{name} = {math.degrees(val):.4g} deg" for name, val in changed.items())
-        note = (
-            f"The steady imbalance uses the control values of controls at t = 0 ({given}); "
-            "they differ from the geometry deflections. The values of controls are absolute deflections."
-        )
-        return _loads_of(base_t0), note
+    steady_loads = _make_steady_loads_fn(solver, ac, fixed_sett, condition, rp, geo["main"], base)
 
     resp = _solve_free_flight(
         lattice,
@@ -660,117 +847,207 @@ def free_flight(
         initial_wake_length=initial_wake_length,
     )
 
-    te_idx = np.arange(resp.n_strips, dtype=np.int64) * resp.n_chord + (resp.n_chord - 1)
-    dx_te = np.asarray(lattice.panel_length[te_idx], dtype=np.float64)
-    trust, trust_notes = _build_unsteady_trust(
-        base.totals.trust,
-        n_chord=resp.n_chord,
-        dx_te_ratio=dx_te / resp.dx_w,
-        k_values=np.array([0.0], dtype=np.float64),
-        wake_chords=MIN_TRUST_WAKE_CHORDS,
-    )
-
-    wake_note = _initial_wake_note(resp.initial_wake, resp.n_initial_wake, resp.initial_wake_length)
-    if wake_note not in trust_notes:
-        trust_notes.append(wake_note)
-    if trust is not None and wake_note not in trust.warnings:
-        trust.warnings.append(wake_note)
-
-    notes: list[str] = [
-        "Force coefficients (CL, CD, CY) are in mean wind axes and moment coefficients (Cl, Cm, Cn) "
-        "are in body axes of the mean state, normalised by the nominal V_inf and rho of condition.",
-        "The inertial frame translates at the mean flight velocity of condition; gravity acts along -z of "
-        "this frame. Dimensional aerodynamic loads at the centre of gravity are in this frame.",
-    ]
-    notes.extend(_device_execution_notes(resp.device, resp.precision, resp.notes))
-    notes.extend(trust_notes)
-    for note in resp.notes:
-        if note not in notes:
-            notes.append(note)
-        if trust is not None and note not in trust.warnings:
-            trust.warnings.append(note)
-
-    keep_str = store == "strengths"
-    return FreeFlightResult(
-        time=resp.time,
-        s=(2.0 * float(condition.V_inf) / float(ac.c_ref)) * resp.time,
-        x=resp.x,
-        y=resp.y,
-        z=resp.z,
-        roll=resp.roll,
-        pitch=resp.pitch,
-        yaw=resp.yaw,
-        x_dot=resp.x_dot,
-        y_dot=resp.y_dot,
-        z_dot=resp.z_dot,
-        roll_dot=resp.roll_dot,
-        pitch_dot=resp.pitch_dot,
-        yaw_dot=resp.yaw_dot,
-        controls=resp.controls,
-        controls_dot=resp.controls_dot,
-        thrust_force=resp.thrust_force,
-        thrust_moment=resp.thrust_moment,
-        gust_velocity=resp.gust_velocity,
-        CL=resp.CL,
-        CD=resp.CD,
-        CY=resp.CY,
-        Cl=resp.Cl,
-        Cm=resp.Cm,
-        Cn=resp.Cn,
-        strip_cl=resp.strip_cl,
-        aero_force_cg=resp.aero_force_cg,
-        aero_moment_cg=resp.aero_moment_cg,
-        kinetic_energy=resp.kinetic_energy,
-        potential_energy=resp.potential_energy,
-        energy=resp.energy,
-        aero_work=resp.aero_work,
-        thrust_work=resp.thrust_work,
-        work=resp.work,
-        angular_momentum=resp.angular_momentum,
-        initial_force_imbalance=resp.initial_force_imbalance,
-        initial_moment_imbalance=resp.initial_moment_imbalance,
-        initial_force_imbalance_body=resp.initial_force_imbalance_body,
-        initial_moment_imbalance_body=resp.initial_moment_imbalance_body,
-        steady_force_imbalance=resp.steady_force_imbalance,
-        steady_moment_imbalance=resp.steady_moment_imbalance,
-        steady_force_imbalance_body=resp.steady_force_imbalance_body,
-        steady_moment_imbalance_body=resp.steady_moment_imbalance_body,
-        subiterations=resp.subiterations,
-        residuals=resp.residuals,
-        dofs=tuple(resp.dofs),
-        ground_contact=bool(resp.ground_contact),
-        ground_contact_step=resp.ground_contact_step,
-        gamma_bound=resp.gamma_bound if keep_str else None,
-        gamma_wake=resp.gamma_wake if keep_str else None,
-        wake_corners=resp.wake_corners if keep_str else None,
-        store=store,
-        dt=float(resp.dt),
-        dt_default=float(resp.dt_default),
-        dx_w=float(resp.dx_w),
-        dx_te_mean=float(resp.dx_te_mean),
-        n_steps=int(resp.n_steps),
-        n_panels=int(resp.n_panels),
-        n_strips=int(resp.n_strips),
-        n_chord=int(resp.n_chord),
-        in_ground_effect=ground is not None,
-        h_m=None if condition.h is None else float(condition.h),
-        S_ref=float(ac.S_ref),
-        b_ref=float(ac.b_ref),
-        c_ref=float(ac.c_ref),
-        ref_point=rp.copy(),
-        cg=np.asarray(resp.cg, dtype=np.float64).copy(),
-        mass=float(resp.mass),
-        inertia=np.asarray(resp.inertia, dtype=np.float64).copy(),
-        gravity=float(resp.gravity),
-        V_inf=float(condition.V_inf),
-        rho=float(condition.rho),
+    return _build_free_flight_result(
+        resp,
+        lattice=lattice,
+        condition=condition,
+        ac=ac,
+        rp=rp,
+        ground=ground,
         base=base,
-        trust=trust,
-        trust_notes=trust_notes,
-        notes=notes,
-        device=str(resp.device),
-        precision=str(resp.precision),
-        initial_wake=str(resp.initial_wake),
-        n_initial_wake=int(resp.n_initial_wake),
-        initial_wake_length=resp.initial_wake_length,
+        store=store,
     )
+
+
+def free_flight_batch(
+    geometry: Aircraft | LiftingSurface,
+    condition: FlightCondition,
+    settings: SolverSettings | None = None,
+    *,
+    cases: Sequence[Mapping[str, Any]],
+    mass: float,
+    inertia: np.ndarray | Sequence[Sequence[float]],
+    cg: np.ndarray | Sequence[float] | None = None,
+    t_end: float | None = None,
+    n_steps: int | None = None,
+    dt: float | None = None,
+    gravity: float = 9.80665,
+    store: str = "loads",
+    coupling_tol: float = 1.0e-10,
+    max_subiterations: int = 20,
+    n_jobs: int | str | None = "auto",
+) -> list[FreeFlightResult]:
+    """Run many free-body flight cases of one aircraft and return results in case order.
+
+    Validates the shared inputs and builds the vortex lattice once, then runs
+    each case through the same solver path as :func:`free_flight`. Each result
+    equals the corresponding single :func:`free_flight` call bit for bit.
+
+    On the CPU, cases run in parallel worker threads with the two-level
+    parallel plan of :mod:`ventorum.utils.parallel` (cases across workers and
+    kernel threads per case from the plan). Because workers are threads,
+    unpicklable Python callables in *cases* (``motion``, ``controls``,
+    ``thrust``, ``gust``) work without pickling. When the GPU device is active
+    (``ventorum.gpu.get_device() == "gpu"``, or ``"auto"`` with at least
+    :data:`ventorum.unsteady.timedomain.GPU_MIN_BOUND_RINGS` bound rings),
+    cases run one after another on the GPU.
+
+    Parameters
+    ----------
+    geometry : Aircraft or LiftingSurface
+        Shared geometry to analyse. It is not modified. The pose, the
+        rotations and the coefficients use ``Aircraft.ref_point`` [m]
+        (default the origin).
+    condition : FlightCondition
+        Shared mean flight state: ``V_inf`` [m/s], ``rho`` [kg/m^3],
+        ``alpha`` [rad], ``beta`` [rad], and optional ground height ``h`` [m].
+        Must satisfy Mach <= 0.3 with zero steady body rates.
+    settings : SolverSettings or None, optional
+        Shared solver settings (default :class:`SolverSettings`). Only the
+        vortex-lattice solver (``"vlm"`` or ``"auto"``) is supported.
+    cases : sequence of mapping
+        Non-empty sequence of per-case keyword dicts. Each dict accepts only
+        per-case keywords of :func:`free_flight`: ``dofs``, ``initial_state``
+        [m, rad, m/s, rad/s], ``motion`` [m, rad], ``controls`` [rad],
+        ``thrust`` [N, N m], ``thrust_point`` [m], ``gust`` [m/s],
+        ``initial_wake`` (``"impulsive"`` or ``"steady"``), and
+        ``initial_wake_length`` [m]. An empty dict runs the default six-DOF
+        case. Unknown keys or shared keys inside a case raise
+        :class:`InputError`.
+    mass : float
+        Shared aircraft mass [kg] (finite, ``> 0``).
+    inertia : array_like
+        Shared inertia tensor about the centre of gravity in geometry axes
+        [kg m^2], shape ``(3, 3)``, symmetric and positive definite.
+    cg : array_like or None, optional
+        Shared centre of gravity [m] in geometry axes, shape ``(3,)``. None
+        uses ``Aircraft.ref_point``.
+    t_end : float or None, optional
+        Shared end time [s] (``> 0``). Give exactly one of *t_end* or
+        *n_steps*.
+    n_steps : int or None, optional
+        Shared number of time steps (``>= 1``). Give exactly one of *t_end*
+        or *n_steps*.
+    dt : float or None, optional
+        Shared time step [s] (``> 0``). None uses the solver default
+        ``dx_TE / V_inf`` [s].
+    gravity : float, optional
+        Shared gravitational acceleration [m/s^2] along ``-e_z``. Default
+        ``9.80665``.
+    store : {'loads', 'strengths'}, optional
+        Shared storage mode: ``"loads"`` (default) or ``"strengths"``.
+    coupling_tol : float, optional
+        Shared relative state convergence tolerance of the implicit coupling
+        sub-iterations [-]. Default ``1e-10``.
+    max_subiterations : int, optional
+        Shared maximum coupling sub-iterations per step (``>= 1``). Default
+        ``20``.
+    n_jobs : int, str or None, optional
+        Parallel worker count on the CPU (``"auto"``, ``"max"``, ``-1``, or a
+        positive integer; see :func:`ventorum.utils.parallel.plan_parallel`).
+        Ignored on the GPU, where cases run one after another.
+
+    Returns
+    -------
+    list of FreeFlightResult
+        Results in the same order as *cases*.
+
+    Raises
+    ------
+    InputError
+        If *cases* is empty, contains a non-mapping, an unknown key, a shared
+        key, or an invalid value; if *n_jobs* or any shared argument is
+        invalid; or if a case fails (its error names ``cases[i]`` and no
+        partial list is returned).
+    GroundStrikeError
+        If the mean geometry touches or crosses the ground plane when
+        ``condition.h`` is set.
+    """
+    if (t_end is None) == (n_steps is None):
+        raise InputError("Give exactly one of t_end [s] or n_steps (not both and not neither).")
+    if store not in _STORE_OPTIONS:
+        raise InputError(f"store must be one of {_STORE_OPTIONS}, got {store!r}.")
+    dt_val = None if dt is None else _validate_positive_float(dt, "dt")
+    t_end_val = None if t_end is None else _validate_positive_float(t_end, "t_end")
+    n_steps_val = None if n_steps is None else _validate_n_steps(n_steps)
+    _validate_mass_and_gravity(mass, gravity)
+    _validate_inertia(inertia)
+    _validate_positive_float(coupling_tol, "coupling_tol")
+    if isinstance(max_subiterations, bool) or not isinstance(max_subiterations, (int, np.integer)):
+        raise InputError(f"max_subiterations must be an integer >= 1, got {max_subiterations!r}.")
+    if int(max_subiterations) < 1:
+        raise InputError(f"max_subiterations must be >= 1, got {int(max_subiterations)}.")
+    n_jobs_val = _validate_n_jobs(n_jobs)
+    case_list = _validate_batch_cases(
+        cases,
+        allowed_keys=_FREE_FLIGHT_CASE_KEYS,
+        shared_keys=_FREE_FLIGHT_SHARED_KEYS,
+        caller="free_flight_batch",
+    )
+
+    ac, sett, solver, geo, rp, lattice, ground = _prepare_setup(
+        geometry, condition, settings, caller="free_flight_batch",
+    )
+    _validate_point3(cg, "cg", rp)
+
+    dt_default = _default_dt_for_lattice(lattice, float(condition.V_inf))
+    dt_eff = dt_default if dt_val is None else dt_val
+    if n_steps_val is None:
+        assert t_end_val is not None
+        n_steps_val = max(1, int(math.ceil(t_end_val / dt_eff - 1.0e-12)))
+
+    base, fixed_sett = _solve_steady_base(solver, lattice, condition, sett, ac, rp, geo["main"])
+    steady_loads = _make_steady_loads_fn(solver, ac, fixed_sett, condition, rp, geo["main"], base)
+    device, _, _ = _select_time_device(
+        n_steps_val, int(lattice.n_panels), int(lattice.n_strips), ground is not None,
+    )
+
+    def _run_one(item: tuple[int, dict[str, Any]]) -> FreeFlightResult:
+        idx, case = item
+        try:
+            resp = _solve_free_flight(
+                lattice,
+                condition,
+                S_ref=float(ac.S_ref),
+                b_ref=float(ac.b_ref),
+                c_ref=float(ac.c_ref),
+                ref_point=rp,
+                mass=mass,
+                inertia=inertia,
+                cg=cg,
+                gravity=gravity,
+                dofs=case.get("dofs", _MOTION_AXES),
+                initial_state=case.get("initial_state"),
+                motion=case.get("motion"),
+                thrust=case.get("thrust"),
+                thrust_point=case.get("thrust_point"),
+                controls=case.get("controls"),
+                gust=case.get("gust"),
+                n_steps=n_steps_val,
+                dt=dt_val,
+                ground=ground,
+                wake_alignment=sett.wake_alignment,
+                steady_loads=steady_loads,
+                coupling_tol=coupling_tol,
+                max_subiterations=max_subiterations,
+                initial_wake=case.get("initial_wake", "impulsive"),
+                initial_wake_length=case.get("initial_wake_length"),
+            )
+            return _build_free_flight_result(
+                resp,
+                lattice=lattice,
+                condition=condition,
+                ac=ac,
+                rp=rp,
+                ground=ground,
+                base=base,
+                store=store,
+            )
+        except Exception as exc:
+            _reraise_with_case_index(exc, idx)
+            raise  # pragma: no cover
+
+    indexed = list(enumerate(case_list))
+    if device == "gpu":
+        return [_run_one(item) for item in indexed]
+    return run_cases(_run_one, indexed, n_panels=int(lattice.n_panels), n_jobs=n_jobs_val)
