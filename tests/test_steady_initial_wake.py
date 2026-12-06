@@ -811,6 +811,88 @@ def test_agent_tools_steady_initial_wake_and_work_budget():
     assert "budget" in r_ff_budget["error"]["message"].lower()
 
 
+def _zero_gust(points, t):
+    """Return a zero gust velocity [m/s] at *points* [m]."""
+    return np.zeros_like(np.asarray(points, dtype=np.float64))
+
+
+@pytest.mark.parametrize("h_ground", [None, 0.5])
+def test_offset_steady_start_wake_is_continuous_without_gust(h_ground):
+    """An offset steady start sheds its first row from the steady wake, with or without a gust field.
+
+    The march without a gust and the march with a zero gust field use two
+    different wake paths. Both must join the first shed row to the leading
+    edge of the steady wake, so they give the same loads to round-off.
+    Before the correction, the path without a gust left a gap and the loads
+    differed by up to 1.8e-3 in CL in free air.
+    """
+    ac = _rect_wing(semi_span=3.0, chord=1.0, n_panels=4, ref_x=0.0)
+    cond = vt.FlightCondition(V_inf=25.0, rho=1.225, alpha=math.radians(4.0), h=h_ground)
+    st = vt.SolverSettings(solver_type="vlm", n_panels=4, n_chord=4, chord_spacing="uniform")
+    motion = {
+        "pitch": lambda t: math.radians(2.0) + math.radians(1.0) * math.sin(8.0 * t),
+        "z": lambda t: 0.05,
+    }
+    kw = dict(n_steps=8, motion=motion, initial_wake="steady", initial_wake_length=12.0)
+
+    r_plain = vt.time_response(ac, cond, st, **kw)
+    r_gust = vt.time_response(ac, cond, st, gust=_zero_gust, **kw)
+
+    for name in ("CL", "CD", "Cm"):
+        a = np.asarray(getattr(r_plain, name))
+        b = np.asarray(getattr(r_gust, name))
+        np.testing.assert_allclose(a, b, rtol=0.0, atol=1e-11, err_msg=name)
+
+
+def test_free_flight_steady_start_trim_leaves_out_the_gust():
+    """A gust active at t = 0 does not enter the steady trim of a steady start.
+
+    The steady wake is solved without the gust, so the trim reference is the
+    ring march load at the mean pose without the gust. A constant 1 m/s
+    upward gust must give the same steady imbalance as no gust.
+    """
+    ac = _wing_tail(n_panels=4, ref_x=-0.15)
+    cond = vt.FlightCondition(V_inf=25.0, rho=1.225, alpha=math.radians(4.0))
+    st = vt.SolverSettings(solver_type="vlm", n_panels=4, n_chord=4, chord_spacing="uniform")
+    kw = dict(mass=80.0, inertia=np.diag([16.0, 24.0, 36.0]), n_steps=1, initial_wake="steady")
+
+    def up_gust(points, t):
+        v = np.zeros_like(np.asarray(points, dtype=np.float64))
+        v[:, 2] = 1.0
+        return v
+
+    plain = vt.free_flight(ac, cond, st, dofs=(), **kw)
+    gusty = vt.free_flight(ac, cond, st, dofs=("z", "pitch"), gust=up_gust, **kw)
+
+    np.testing.assert_allclose(gusty.steady_force_imbalance_body, plain.steady_force_imbalance_body, atol=1e-9)
+    np.testing.assert_allclose(gusty.steady_moment_imbalance_body, plain.steady_moment_imbalance_body, atol=1e-9)
+    # The gust still acts on the march: the t = 0 load differs from the trim.
+    assert not np.allclose(gusty.initial_force_imbalance_body, plain.initial_force_imbalance_body, atol=1e-3)
+
+
+def test_agent_work_estimate_uses_the_solver_wake_row_length():
+    """The agent work estimate sizes the steady starting wake with the solver row length.
+
+    With cosine chordwise spacing the trailing-edge panel is much shorter
+    than c_ref / n_chord. The estimate must use the same mean trailing-edge
+    panel length as the march, so its row count is the row count of the run.
+    """
+    from ventorum.agent.tools import _mean_te_panel_length, _time_march_work
+
+    ac = _rect_wing(semi_span=3.0, chord=1.0, n_panels=4, ref_x=0.0)
+    cond = vt.FlightCondition(V_inf=25.0, rho=1.225, alpha=math.radians(4.0))
+    st = vt.SolverSettings(solver_type="vlm", n_panels=4, n_chord=8, chord_spacing="cosine")
+    res = vt.time_response(ac, cond, st, n_steps=2, initial_wake="steady")
+
+    assert _mean_te_panel_length(ac, st, 8) == pytest.approx(res.dx_w, rel=1e-12)
+    n_steps = 2
+    work = _time_march_work(ac, st, cond, n_steps=n_steps, t_end_s=None, dt_s=None, initial_wake="steady")
+    lat = build_lattice(ac, st, collocation="vlm", n_chord=8, chord_spacing="cosine")
+    n_strips = int(lat.n_strips)
+    n_bound = n_strips * 8
+    assert work == n_steps * n_bound * (int(res.n_initial_wake) + n_steps) * n_strips
+
+
 # ---------------------------------------------------------------------------
 # 8. GPU parity of a "steady" run (marked gpu)
 # ---------------------------------------------------------------------------
@@ -899,3 +981,36 @@ def test_gpu_steady_initial_wake_parity(gpu_device, precision, h_ground):
         ref = np.asarray(getattr(ff_cpu, attr))
         scale = max(float(np.max(np.abs(ref))), 1.0)
         assert float(np.max(np.abs(got - ref))) <= tol * scale, f"free_flight {attr} mismatch"
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.parametrize("h_ground", [None, 0.5])
+def test_gpu_offset_steady_start_without_gust_matches_cpu(gpu_device, precision, h_ground):
+    """The GPU march of an offset steady start without a gust matches the CPU march.
+
+    This path joins the first shed row to the steady wake, and the CPU and
+    GPU must do it in the same way.
+    """
+    ac = _rect_wing(semi_span=3.0, chord=1.0, n_panels=4, ref_x=0.0)
+    cond = vt.FlightCondition(V_inf=25.0, rho=1.225, alpha=math.radians(4.0), h=h_ground)
+    st = vt.SolverSettings(solver_type="vlm", n_panels=4, n_chord=4, chord_spacing="uniform")
+    motion = {
+        "pitch": lambda t: math.radians(2.0) + math.radians(1.0) * math.sin(8.0 * t),
+        "z": lambda t: 0.05,
+    }
+    kw = dict(n_steps=8, motion=motion, initial_wake="steady", initial_wake_length=12.0, store="strengths")
+    tol = GPU_TOL[precision]
+
+    gpu.set_device("cpu")
+    r_cpu = vt.time_response(ac, cond, st, **kw)
+    gpu.set_device("gpu")
+    gpu.set_precision(precision)
+    r_gpu = vt.time_response(ac, cond, st, **kw)
+
+    assert r_gpu.device == "gpu" and r_gpu.precision == precision
+    for attr in ("CL", "CD", "Cm", "gamma_bound", "gamma_wake"):
+        got = np.asarray(getattr(r_gpu, attr))
+        ref = np.asarray(getattr(r_cpu, attr))
+        scale = max(float(np.max(np.abs(ref))), 1.0)
+        assert float(np.max(np.abs(got - ref))) <= tol * scale, f"{attr} mismatch"

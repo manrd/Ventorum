@@ -3837,6 +3837,12 @@ class _TimeDomainStepper:
             shift_conv = float(step) * self.wake_conv
             base_l = te_left - shift_conv
             base_r = te_right - shift_conv
+            if step == 0 and n0 > 0:
+                # The first shed row starts at the leading edge of the steady
+                # wake, so the wake stays continuous when the march starts
+                # away from the mean pose (as in the gust path).
+                base_l = self.wake_corners_earth[n0 - 1, :, 0, :].copy()
+                base_r = self.wake_corners_earth[n0 - 1, :, 1, :].copy()
 
             if step > 0:
                 row_idx = n0 + step - 1
@@ -4344,6 +4350,11 @@ class _TimeDomainStepper:
             shift_conv_g = float(step) * st["wake_conv"]
             base_l_g: torch.Tensor | None = te_left_g - shift_conv_g
             base_r_g: torch.Tensor | None = te_right_g - shift_conv_g
+            if step == 0 and n0 > 0:
+                # The first shed row starts at the leading edge of the steady
+                # wake, so the wake stays continuous (as in the CPU path).
+                base_l_g = st["wake_corners_earth"][n0 - 1, :, 0, :].clone()
+                base_r_g = st["wake_corners_earth"][n0 - 1, :, 1, :].clone()
 
             if step > 0:
                 row_idx = n0 + step - 1

@@ -3838,6 +3838,25 @@ def _parse_initial_wake(
     return mode, length_val
 
 
+def _mean_te_panel_length(ac: Aircraft, sett: SolverSettings, n_chord: int) -> float:
+    """Return the strip-width-weighted mean trailing-edge panel length [m] of the planned lattice.
+
+    This is the length that the time march uses for its default time step
+    and for its wake row length.
+    """
+    from ventorum.unsteady.rings import build_ring_lattice
+
+    chord_spacing = getattr(sett, "chord_spacing", "uniform")
+    key = lattice_cache.lattice_key(ac, sett, "vlm", int(n_chord), chord_spacing)
+    lat = lattice_cache.get_or_build(key, lambda: build_lattice(
+        ac, sett, collocation="vlm", n_chord=int(n_chord), chord_spacing=chord_spacing,
+    ))
+    rings = build_ring_lattice(lat)
+    dx_te = np.asarray(lat.panel_length[rings.te_indices], dtype=np.float64)
+    width = np.asarray(rings.strip_width, dtype=np.float64)
+    return float(np.sum(width * dx_te) / np.sum(width))
+
+
 def _time_march_work(
     ac: Aircraft,
     sett: SolverSettings,
@@ -3849,11 +3868,20 @@ def _time_march_work(
     initial_wake: str = "impulsive",
     initial_wake_length_m: float | None = None,
 ) -> int:
-    """Estimate time-domain work as ``n_steps * n_bound * n_wake`` (``n_wake = (n0 + n_steps) * n_strips``)."""
+    """Estimate time-domain work as ``n_steps * n_bound * n_wake`` (``n_wake = (n0 + n_steps) * n_strips``).
+
+    The default time step is the one of the solver: the strip-width-weighted
+    mean trailing-edge panel length of the planned lattice [m] divided by
+    the speed [m/s]. Thus the step count of *t_end_s* and the number of
+    steady starting-wake rows agree with the march, also for a chordwise
+    spacing that is not uniform.
+    """
     n_strips = _strip_count(ac, sett)
     n_bound = _planned_panels(ac, sett, fc)
     n_chord = max(1, n_bound // max(n_strips, 1))
-    dt_est = float(dt_s) if dt_s is not None else (float(ac.c_ref) / float(n_chord)) / float(fc.V_inf)
+    dt_est = (
+        float(dt_s) if dt_s is not None else _mean_te_panel_length(ac, sett, n_chord) / float(fc.V_inf)
+    )
     if n_steps is not None:
         ns = int(n_steps)
     else:

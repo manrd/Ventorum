@@ -550,6 +550,11 @@ def _validate_point3(pt: Any, name: str, default: np.ndarray) -> np.ndarray:
     return arr.copy()
 
 
+def _zero_gust(points: np.ndarray, t: float) -> np.ndarray:
+    """Return a zero gust velocity [m/s] at *points* [m] (the steady-start trim probe)."""
+    return np.zeros_like(np.asarray(points, dtype=np.float64))
+
+
 def _second_order_diff(arr: np.ndarray, dt: float) -> np.ndarray:
     """Return second-order finite-difference derivative of 1-D *arr* on uniform step *dt* [s]."""
     n_pts = int(arr.size)
@@ -791,7 +796,11 @@ def _solve_free_flight(
         steady initial wake rows at the mean pose before step 1. The steady
         imbalance is then the step-0 load of this march at the mean pose
         (zero pose and rates, ``t = 0`` control deflections, zero control
-        rates) plus the weight, so it trims the march exactly at ``t = 0``.
+        rates, no gust) plus the weight, so it trims the march exactly at
+        ``t = 0``. A gust that acts at ``t = 0`` is not part of the trim,
+        because the steady wake is solved without the gust. When the
+        initial state is not the mean pose, the first shed wake row starts
+        at the leading edge of the steady wake, so the wake is continuous.
     initial_wake_length : float or None, optional
         Length ``L0`` [m] of the steady initial wake (finite and ``> 0``).
         Allowed only with ``initial_wake="steady"``. None uses
@@ -1328,12 +1337,15 @@ def _run_free_flight_march(
     # march itself: the step-0 load at the mean pose (zero pose and rates),
     # with the t = 0 control deflections and zero control rates. When the
     # initial state is not that state, a probe step at the mean pose gives
-    # it, and the stepper goes back to step 0.
+    # it, and the stepper goes back to step 0. The steady wake is solved
+    # without the gust, so the probe step also leaves the gust out: a gust
+    # field is replaced by a zero field for the probe only.
     ring_steady_from_step0 = False
     ring_steady_loads: _StepLoads | None = None
     if stepper.initial_wake == "steady" and not aerodynamics_off:
         rates_zero = not any(float(r) != 0.0 for r in c_rates0.values())
-        if not np.any(q0) and not np.any(qd0) and rates_zero:
+        gust_free = stepper.gust_fn is None
+        if gust_free and not np.any(q0) and not np.any(qd0) and rates_zero:
             ring_steady_from_step0 = True
         else:
             saved0 = stepper.save_state()
@@ -1342,23 +1354,29 @@ def _run_free_flight_march(
                 dd_probe, rate_probe = stepper.ctrl_rig.edges_for_values(
                     c_vals0, {cname: 0.0 for cname in c_vals0},
                 )
-            ring_steady_loads = stepper.advance(
-                x=0.0,
-                y=0.0,
-                z=0.0,
-                roll=0.0,
-                pitch=0.0,
-                yaw=0.0,
-                x_dot=0.0,
-                y_dot=0.0,
-                z_dot=0.0,
-                roll_dot=0.0,
-                pitch_dot=0.0,
-                yaw_dot=0.0,
-                dd_step=dd_probe,
-                rate_step=rate_probe,
-            )
-            stepper.restore_state(saved0)
+            gust_saved = stepper.gust_fn
+            if gust_saved is not None:
+                stepper.gust_fn = _zero_gust
+            try:
+                ring_steady_loads = stepper.advance(
+                    x=0.0,
+                    y=0.0,
+                    z=0.0,
+                    roll=0.0,
+                    pitch=0.0,
+                    yaw=0.0,
+                    x_dot=0.0,
+                    y_dot=0.0,
+                    z_dot=0.0,
+                    roll_dot=0.0,
+                    pitch_dot=0.0,
+                    yaw_dot=0.0,
+                    dd_step=dd_probe,
+                    rate_step=rate_probe,
+                )
+            finally:
+                stepper.gust_fn = gust_saved
+                stepper.restore_state(saved0)
 
     if aerodynamics_off:
         loads0 = _zero_loads()

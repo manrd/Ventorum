@@ -53,7 +53,7 @@ res = vt.free_flight(
 
 The body still moves a little while the starting wake forms. Start a disturbance after this transient, for example a few chord lengths of travel after t = 0.
 
-To trim without the starting transient, set `initial_wake="steady"`. The solver populates `N0 = ceil(L0 / dx_w)` steady initial wake rows at the mean pose (with the `t = 0` control deflections; default `L0 = max(20 * c_ref, 5 * b_ref)` [m], or a custom `initial_wake_length` [m]) and solves the steady bound and wake circulations before step 1. The trimmed body then stays near rest from `t = 0`, and a control input or gust can start at `t = 0`:
+To trim without the starting transient, set `initial_wake="steady"`. The solver populates `N0 = ceil(L0 / dx_w)` steady initial wake rows at the mean pose (with the `t = 0` control deflections; default `L0 = max(20 * c_ref, 5 * b_ref)` [m], or a custom `initial_wake_length` [m]) and solves the steady bound and wake circulations before step 1. The trim is the step-0 load of this march at the mean pose without the gust, because the steady wake is solved without the gust. The trimmed body then stays near rest from `t = 0`, and a control input or gust can start at `t = 0`:
 
 ```python
 res_steady = vt.free_flight(
