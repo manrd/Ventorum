@@ -463,6 +463,11 @@ def derivative_matrix(
     canonical = resolve_solver_type(settings.solver_type)
     if canonical == "fourier":
         raise ValueError("The Fourier solver has no derivative matrix. Use solver_type 'vlm', 'linear' or 'nonlinear'.")
+    if canonical not in ("vlm", "linear", "nonlinear"):
+        raise ValueError(
+            f"derivative_matrix supports solver_type 'vlm', 'linear' or 'nonlinear', got {settings.solver_type!r}. "
+            "For the 3D panel method, run analyze at the stepped conditions and take the differences."
+        )
 
     if axes not in _VALID_AXES:
         raise ValueError(f"'axes' must be one of {list(_VALID_AXES)}, got {axes!r}.")

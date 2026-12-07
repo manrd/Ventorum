@@ -387,9 +387,15 @@ def control_derivatives(
     settings = SolverSettings() if settings is None else settings
     validate_flight_condition(condition)
     validate_solver_settings(settings)
-    if resolve_solver_type(settings.solver_type) == "fourier":
+    canonical = resolve_solver_type(settings.solver_type)
+    if canonical == "fourier":
         raise ValueError("The Fourier solver does not accept a deflected control. "
                          "Use solver_type 'vlm', 'linear' or 'nonlinear'.")
+    if canonical not in ("vlm", "linear", "nonlinear"):
+        raise ValueError(
+            f"control_derivatives supports solver_type 'vlm', 'linear' or 'nonlinear', got {settings.solver_type!r}. "
+            "For the 3D panel method, run analyze at the stepped conditions and take the differences."
+        )
     known = ac.control_names()
     if not known:
         raise ValueError("The aircraft has no control surface.")

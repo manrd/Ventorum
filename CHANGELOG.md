@@ -8,6 +8,13 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Fixed
+
+- `static_derivatives`, `height_derivatives`, `control_derivatives` and `derivative_matrix` refuse
+  `solver_type="panel3d"` with a `ValueError` that names the supported solvers. Before, the first three
+  stopped with an internal `AttributeError`, and `control_derivatives` said that the Fourier solver has no
+  control surfaces.
+
 ## [0.7.1] - 2026-12-07
 
 ### Added
