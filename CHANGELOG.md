@@ -8,6 +8,12 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Fixed
+
+- RESULT CHANGE (polar dicts with different polars on the two halves only). `solve_viscous` solves the
+  full system when a strip and its mirror strip get different polars. Before, the automatic symmetry resolved
+  the right strips only and used their polars on both halves, with no warning.
+
 ## [0.7.1] - 2026-12-07
 
 ### Added

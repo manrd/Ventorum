@@ -545,6 +545,23 @@ class _StripPolars:
     def _candidate(self, lattice: VortexLattice, s: int) -> Any:
         return self._entry(lattice, s)[0]
 
+    def mirror_differs(self, lattice: VortexLattice) -> bool:
+        """Return True when a strip and its mirror strip get different polar entries.
+
+        Only a polar dict can give them different entries. The symmetric half
+        system resolves the right strips only, so it is valid only when every
+        left strip has the same entry (the same object) as its mirror strip.
+        """
+        if not isinstance(self.polars, dict):
+            return False
+        mirror = np.asarray(getattr(lattice, "strip_mirror", np.empty(0)), dtype=int)
+        right = np.asarray(lattice.strip_is_right, dtype=bool)
+        for s in np.flatnonzero(~right):
+            m = int(mirror[s]) if s < mirror.size else -1
+            if m >= 0 and self._entry(lattice, int(s))[0] is not self._entry(lattice, m)[0]:
+                return True
+        return False
+
     def fallback_note(self, lattice: VortexLattice, strips: np.ndarray) -> str | None:
         """Return the trust note of the strips of the last resolve without a dict entry, or None."""
         flags = self.last_fallback
@@ -1335,6 +1352,10 @@ def _solve_condition(
     lattice = solver.build(aircraft, settings, condition, None, ref_point)
     ground, h_min, notes, wd = solver._case_setup(lattice, condition, settings, c_ref, None, ref_point)
     use_sym = getattr(settings, "use_symmetry", True)
+    if use_sym and resolver.mirror_differs(lattice):
+        # Different polars on the two halves: the symmetric half system would
+        # use the right polars on both halves, so solve the full system.
+        use_sym = False
 
     with solve_threads(lattice.n_panels):
         if model == "vlm":
