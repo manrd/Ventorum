@@ -8,6 +8,17 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Fixed
+
+- Input error bars check the dimensionless correlation matrix, so an independent uncertainty with
+  different units cannot hide invalid correlations. A propagated variance that is negative beyond
+  round-off is refused.
+- Error-bar combination refuses different flight conditions or geometries (the meshes of the layers may differ). Each layer
+  keeps a snapshot of its case and the refusal names the part that differs.
+- Input and numerical error bars refuse production solves that did not converge. This includes
+  central-difference perturbations and every mesh level. The fallback for unsupported adjoint
+  configurations stays available.
+
 ## [0.7.2] - 2026-12-07
 
 Fixes from a review of the whole package by several reviewers (night of 2026-12-07). Each fix has a regression

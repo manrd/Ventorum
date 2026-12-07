@@ -326,6 +326,9 @@ class ErrorBarResult:
     levels: list[int] = field(default_factory=list)
     results: list[SolverResult] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    # Immutable snapshots for same-case checks. Like results, these internal
+    # fingerprints are not part of the JSON payload.
+    _case: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         """Return the result as a dict with JSON types only."""
@@ -887,6 +890,39 @@ def _surface_ratio_note(level_aircraft: list[Aircraft], levels: list[int]) -> st
     )
 
 
+def _case_metadata(
+    aircraft: Aircraft,
+    condition: FlightCondition,
+    settings: SolverSettings,
+    result: SolverResult,
+) -> dict[str, Any]:
+    """Snapshot the condition, geometry and fine mesh with the cache fingerprints.
+
+    Use the existing exact surface and mesh keys. Include the resolved
+    reference area [m^2], span [m], chord [m] and moment reference [m].
+    Resolve the chord count from the production lattice, so an automatic
+    count and its explicit value describe the same mesh.
+    """
+    from ventorum.geometry.lattice_cache import _fingerprint, lattice_key, surfaces_fingerprint
+
+    ac = aircraft.clone()
+    ac.compute_reference_values()
+    fingerprint = surfaces_fingerprint(ac)
+    lattice = result.details.get("lattice")
+    collocation = lattice.collocation if lattice is not None else result.solver_type
+    n_chord = lattice.n_chord if lattice is not None else 1
+    # The first two key entries are build helpers and the surface fingerprint.
+    # Geometry is compared separately; helper function identity is not case data.
+    mesh = lattice_key(ac, settings, collocation, n_chord, settings.chord_spacing,
+                       fingerprint=fingerprint)[2:]
+    return {
+        "flight condition": _fingerprint(condition),
+        "geometry": (fingerprint, _fingerprint(
+            (ac.S_ref, ac.b_ref, ac.c_ref, ac.moment_reference()))),
+        "fine mesh": mesh,
+    }
+
+
 def numerical_error_bars(
     geometry: Aircraft | LiftingSurface,
     condition: FlightCondition | None = None,
@@ -945,7 +981,8 @@ def numerical_error_bars(
     ------
     ValueError
         If *axes* is not a known axis system, or if the fine-level panel
-        count is below 16 (the coarse level would be too coarse).
+        count is below 16 (the coarse level would be too coarse), or if
+        a mesh-level production solve does not converge.
     """
     from ventorum import analyze
     from ventorum.geometry.mesh_convergence import _level_aircraft
@@ -998,7 +1035,13 @@ def numerical_error_bars(
         level_settings.n_panels = n_level
         if frozen_chord is not None:
             level_settings.n_chord = frozen_chord
-        level_results.append(analyze(level_aircraft, condition=cond, settings=level_settings))
+        result = analyze(level_aircraft, condition=cond, settings=level_settings)
+        if not result.converged:
+            raise ValueError(
+                f"Cannot compute numerical error bars: the solve at n_panels={n_level} "
+                "did not converge. Every mesh-level solve must converge."
+            )
+        level_results.append(result)
 
     fine = level_results[0]
     notes = [LAYER_NOTE]
@@ -1045,6 +1088,7 @@ def numerical_error_bars(
         levels=levels,
         results=level_results,
         notes=notes,
+        _case=_case_metadata(all_level_aircraft[0], cond, base, fine),
     )
 
 
@@ -1054,9 +1098,11 @@ def combine_error_bars(
 ) -> ErrorBarResult:
     """Combine a layer-1 result and a layer-2 result into one result.
 
-    The two results must come from the same case (same moment axes and
-    same coefficient set). Each combined bar carries both layer
-    contributions. The half-width is the root sum of squares of the
+    The two results must come from the same case (same flight condition,
+    geometry, moment axes and coefficient set). The layers may use
+    different meshes: the input layer is often computed on a coarser mesh
+    than the fine level of the numerical layer. Each combined
+    bar carries both layer contributions. The half-width is the root sum of squares of the
     independent contributions ``sqrt(h_num^2 + h_input^2)``. The
     interval is centred on the fine-level value of layer 1. A bar whose
     layer 1 has no interval keeps no interval, and a note says why. When
@@ -1079,7 +1125,8 @@ def combine_error_bars(
     Raises
     ------
     ValueError
-        If the axes or the solvers differ, or if the coefficient sets
+        If the axes, solvers, flight conditions or geometries
+        differ, if case metadata is absent, or if the coefficient sets
         differ by more than the CD bar.
     """
     if numerical.axes != inputs.axes:
@@ -1100,6 +1147,17 @@ def combine_error_bars(
             f"Cannot combine error bars with different coefficients: "
             f"{sorted(numerical.bars)} and {sorted(inputs.bars)}."
         )
+    for part in ("flight condition", "geometry"):
+        if part not in numerical._case or part not in inputs._case:
+            raise ValueError(
+                f"Cannot combine error bars without {part} metadata. "
+                "Compute both layers for the same case."
+            )
+        if numerical._case[part] != inputs._case[part]:
+            raise ValueError(
+                f"Cannot combine error bars: the {part} differs between the layers. "
+                "The two results must come from the same case."
+            )
     bars: dict[str, ErrorBar] = {}
     for name in COEFFICIENT_NAMES:
         if name not in numerical.bars or name not in inputs.bars:
@@ -1161,4 +1219,5 @@ def combine_error_bars(
         levels=list(numerical.levels),
         results=list(numerical.results),
         notes=notes,
+        _case=dict(numerical._case),
     )
