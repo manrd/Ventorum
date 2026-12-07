@@ -149,12 +149,12 @@ def _tuned_batch_threads(n_panels: int | None, family: str | None = None) -> int
 
     if family not in ("vlm", "linear", "nonlinear"):
         return None
-    try:
-        tuned = tuned_setting("batch_threads", family, size_class(n_panels), default=None)
-        value = int(tuned) if tuned is not None else 0
-    except (TypeError, ValueError):
+    cls = size_class(n_panels)
+    tuned = tuned_setting("batch_threads", family, cls, default=None)
+    if tuned is None:
         return None
-    if value < 1:
+    value = _profile_count(tuned, f"batch_threads.{family}.{cls}")
+    if value is None or value < 1:
         return None
     return max(1, min(value, cpu_cores()))
 
@@ -173,8 +173,12 @@ def single_case_threads(n_panels: int | None, batch: int = 1, family: str | None
         return _tuned_batch_threads(n_panels, family) or cpu_cores()
     from ventorum.hardware.profile import size_class, tuned_setting
 
-    tuned = tuned_setting("single", size_class(n_panels), "threads")
-    return int(tuned) if tuned else cpu_cores()
+    cls = size_class(n_panels)
+    tuned = tuned_setting("single", cls, "threads")
+    if tuned is None:
+        return cpu_cores()
+    value = _profile_count(tuned, f"single.{cls}.threads")
+    return value if value is not None and value >= 1 else cpu_cores()
 
 
 _blas_lock = threading.Lock()

@@ -8,6 +8,13 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Fixed
+
+- A malformed thread count in the machine profile (for example `"many"`, infinity, NaN or a boolean in
+  `settings.single.<class>.threads` or `settings.batch_threads`) stopped a valid solve with `ValueError` or
+  `OverflowError`. It now gives one warning and the default (all cores), as the worker counts of the profile
+  already did. Valid counts are unchanged.
+
 ## [0.7.2] - 2026-12-07
 
 Fixes from a review of the whole package by several reviewers (night of 2026-12-07). Each fix has a regression
