@@ -775,7 +775,8 @@ def case_panel2d_karman_trefftz() -> str:
                 "check"], rows), "",
          "Largest Cp error at the nodes, alpha = 4 deg, all nodes except the trailing-edge node. At a sharp "
          "trailing edge of angle tau the exact speed is zero, but it rises as r^(tau / (2 pi - tau)) with "
-         "the distance r from the edge, so no node value converges to it. The order is the observed order "
+         "the distance r from the edge, so the node values next to the edge converge to it far too slowly for "
+         "these meshes (the exponent is small). The order is the observed order "
          "against the panel count. Limits: error below 0.03 at 200 panels; order at least 1 on each "
          "refinement step.", "",
          table(["panels", "largest Cp error", "check", "order", "order check"], rows_cp), ""]

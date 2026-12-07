@@ -8,6 +8,17 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Fixed
+
+- The cambered-plate ground reference also checks its panel edges, so a plate whose trailing edge is below the
+  ground is refused instead of solved. The report comparator no longer accepts a finite number replaced by an
+  overflowed one (1e309).
+
+### Documentation
+
+- The verification report and the 2D panel theory page say that the node values next to a sharp trailing edge
+  converge to the zero-speed limit far too slowly for the meshes, not that they do not converge.
+
 ## [0.7.2] - 2026-12-07
 
 Fixes from a review of the whole package by several reviewers (night of 2026-12-07). Each fix has a regression
