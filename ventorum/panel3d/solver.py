@@ -428,7 +428,10 @@ def _as_ground(ground) -> tuple[np.ndarray, float] | None:
     k_norm = float(np.linalg.norm(k))
     if not np.isfinite(k_norm) or k_norm <= 0.0:
         raise ValueError(f"The ground normal must be a non-zero vector, got {normal}.")
-    return k / k_norm, float(offset)
+    # The offset [m] scales with the normal, so that the plane stays the same
+    # plane; a unit normal (to round-off) keeps its offset bit for bit.
+    off = float(offset) if abs(k_norm - 1.0) <= 1e-12 else float(offset) / k_norm
+    return k / k_norm, off
 
 
 class PanelSolver:

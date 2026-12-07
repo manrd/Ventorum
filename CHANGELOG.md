@@ -8,6 +8,13 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Fixed
+
+- `GroundPlane` with a normal that is not a unit vector: the normal is scaled to unit length and the offset
+  with it, so the plane stays the same plane. Before, the lattice solvers used the unscaled normal (heights
+  and image points scaled by its length) and the 3D panel solver scaled the normal but not the offset (the
+  plane moved). A unit normal gives the same bits as before.
+
 ## [0.7.1] - 2026-12-07
 
 ### Added
