@@ -39,6 +39,7 @@ import numpy as np
 from ventorum.aero.system import (
     GroundPlane,
     freestream_direction,
+    ground_normal,
     make_ground_plane,
 )
 from ventorum.core.datatypes import (
@@ -263,8 +264,7 @@ def find_bank_strike_limit(
     def margin(phi_deg: float) -> float:
         best = np.inf
         for sgn in (1.0, -1.0):  # either wing down
-            gp = make_ground_plane(probe, h_rp, alpha, beta, sgn * np.radians(phi_deg),
-                                   ref_point=rp, height_ref="ref")
+            gp = _bank_plane(h_rp, alpha, beta, sgn * np.radians(phi_deg), rp)
             best = min(best, float(np.min(gp.height(pts))))
         return best
 
@@ -287,9 +287,20 @@ def find_bank_strike_limit(
     # bank angle, h_rp + a cos(phi) + b sin(phi), so its first contact has a
     # closed form; an earlier contact than the search result is returned.
     first = _first_sinusoid_contact(probe, pts, h_rp, alpha, beta, rp, float(max_bank_deg))
-    if first is not None and first < phi - tol_deg:
+    if first is not None and (not found or first < phi - tol_deg):
         return first
     return phi
+
+
+def _bank_plane(h_rp: float, alpha: float, beta: float, phi: float, rp: np.ndarray) -> GroundPlane:
+    """Return the ground plane banked by *phi* [rad] with the reference point *rp* at the height *h_rp* [m].
+
+    The same plane as ``make_ground_plane(..., height_ref="ref")``, but
+    *h_rp* may be zero or negative: the reference point (for example the
+    centre of gravity) may lie below the ground while the aircraft clears it.
+    """
+    k = ground_normal(alpha, beta, phi)
+    return GroundPlane(normal=k, offset=float(np.asarray(rp, dtype=float) @ k - h_rp))
 
 
 def _first_sinusoid_contact(probe, pts: np.ndarray, h_rp: float, alpha: float, beta: float,
@@ -304,8 +315,7 @@ def _first_sinusoid_contact(probe, pts: np.ndarray, h_rp: float, alpha: float, b
     """
     best = None
     for sgn in (1.0, -1.0):
-        h_of = [make_ground_plane(probe, h_rp, alpha, beta, sgn * np.radians(d), ref_point=rp,
-                                  height_ref="ref").height(pts) for d in (0.0, 90.0, 37.0)]
+        h_of = [_bank_plane(h_rp, alpha, beta, sgn * np.radians(d), rp).height(pts) for d in (0.0, 90.0, 37.0)]
         a = h_of[0] - h_rp
         b = h_of[1] - h_rp
         t = np.radians(37.0)

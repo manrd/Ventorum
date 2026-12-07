@@ -82,3 +82,29 @@ def test_camber_chain_nodes_count_in_the_bank_limit():
     expected = brentq(clearance, 0.0, 5.0, xtol=1e-12)
     limit = find_bank_strike_limit(ac, st, h, 0.0, 0.0, np.zeros(3), "ref", tol_deg=0.02)
     assert abs(limit - expected) <= 0.02
+
+
+def test_reference_point_below_the_ground_is_accepted():
+    # A high wing 1 m above a reference point that lies 0.5 m below the ground.
+    wing = vt.LiftingSurface(name="wing", semi_span=4.0, position=[0.0, 0.0, 1.0],
+                             sections=[vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)])
+    ac = vt.Aircraft(surfaces=[wing], ref_point=[0.0, 0.0, 0.0])
+    st = vt.SolverSettings(n_panels=8, n_chord=4)
+    limit = find_bank_strike_limit(ac, st, 0.5, 0.0, 0.0, np.zeros(3), "min")
+    # Before, a reference point below the ground raised ValueError.
+    assert 0.0 < limit < 60.0
+
+
+def test_contact_within_the_tolerance_of_the_range_end_is_found():
+    phi_min_deg = 59.985
+    z0 = 4.0 / np.tan(np.radians(phi_min_deg))
+    r = float(np.hypot(z0, 4.0))
+    h = r - 1e-8
+    wing = vt.LiftingSurface(name="wing", semi_span=4.0, position=[0.0, 0.0, -z0],
+                             sections=[vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)])
+    ac = vt.Aircraft(surfaces=[wing], ref_point=[0.0, 0.0, 0.0])
+    st = vt.SolverSettings(n_panels=8, n_chord=4)
+    limit = find_bank_strike_limit(ac, st, h, 0.0, 0.0, np.zeros(3), "ref", max_bank_deg=60.0, tol_deg=0.02)
+    expected = float(np.degrees(np.radians(phi_min_deg) - np.arccos(h / r)))
+    assert limit < 60.0  # a contact is found: the end of the range is not the answer
+    assert abs(limit - expected) <= 0.02
