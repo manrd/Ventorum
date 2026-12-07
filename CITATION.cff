@@ -7,5 +7,5 @@ authors:
     given-names: "Manuel Alejandro"
 license: "MIT"
 repository-code: "https://github.com/manrd/Ventorum"
-version: "0.7.1"
+version: "0.7.2"
 abstract: "Ventorum is a set of low-order aerodynamic solvers in Python for wings and aircraft in incompressible flow, in free air and in flat-ground effect. It has Lanchester–Prandtl lifting-line and vortex-lattice methods, a 3D source-doublet panel method, a 2D viscous panel method, and frequency-domain and time-domain unsteady vortex-ring methods. It uses all CPU cores and NVIDIA GPUs, gives adjoint gradients, and states how far each result can be trusted."

@@ -8,6 +8,25 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-07
+
+Fixes from a review of the whole package by several reviewers (night of 2026-12-07). Each fix has a regression
+test that fails on the old code. The verification report does not change.
+
+### Added
+
+- Release setup: a wheel workflow (source distribution and wheels for Linux and Windows, CPython 3.11 to
+  3.13, built with cibuildwheel and tested; manual start or a version tag; no upload step), a Read the Docs
+  configuration, `CITATION.cff` and `.zenodo.json`.
+- A cross-solver consistency test matrix (wing, wing with tailplane, wing with tailplane and fin; several
+  control surfaces; free air and ground effect; steady and unsteady limits, superposition, symmetry, signs,
+  refusals at the ground).
+
+### Changed
+
+- The lattice solvers evaluate the trust score of a batch of cases in one call. The trust result of every
+  case is bit-identical to the case-by-case evaluation.
+
 ### Fixed
 
 - `static_derivatives`, `height_derivatives`, `control_derivatives` and `derivative_matrix` refuse
@@ -17,7 +36,9 @@ a minor version can change a public interface.
 - RESULT CHANGE (first time step only). `free_flight`: the first-step rate of a control that depends on the
   state now includes the change through the initial motion. Before, the state was held fixed in the
   difference, so a command such as `2 z(t)` got a zero initial rate while the equivalent time command got the
-  correct rate. Commands that depend only on time do not change.
+  correct rate. The difference uses one control snapshot, moves the prescribed degrees of freedom with
+  their prescribed accelerations and the time-only controls with their rates. Commands that depend only on
+  time do not change.
 - Agent tool `ventorum_airfoil_polar`: each requested angle takes the closest solved angle, and a solved
   angle serves one requested angle only. Before, two requested angles closer than 1e-4 deg got the result of
   the first one.
@@ -40,7 +61,7 @@ a minor version can change a public interface.
   the default precision also on a machine with no GPU.
 - RESULT CHANGE (`Cn_trefftz` only). The Trefftz yaw diagnostic `Cn_trefftz` of a symmetric flow was set to 0
   also about a moment reference off the plane y = 0 (vortex lattice, lifting lines and the half mesh of the
-  3D panel solver). It now keeps the arm of the drag: `-y_ref CDi / b_ref` for a symmetric wing. The false
+  3D panel solver, also its pressure Kutta and viscous paths). It now keeps the arm of the drag: `-y_ref CDi / b_ref` for a symmetric wing. The false
   near-field and far-field note of those cases goes away.
 - The ground-effect helpers refuse `solver_type="panel3d"` before the solve with a message that names
   `ventorum.analyze` with `FlightCondition(h=...)`. Before, they solved and then stopped with `KeyError`.
@@ -57,6 +78,7 @@ a minor version can change a public interface.
   rose again. Cases with a monotonic clearance keep their value. The search now also includes the nodes of
   the chordwise vortex legs of cambered and flapped strips (RESULT CHANGE for such strips: the limit can be
   smaller), and a narrow contact between whole degrees is found from the closed form of the point heights.
+  A reference point below the ground (a high wing over a low reference point) no longer raises an error.
 - `Ventorum` instances copy the sweep angles they are given. Before, two instances made from one numpy array
   shared it, so a change of the angles of one instance changed the next solve of the other.
 - RESULT CHANGE (polar dicts with different polars on the two halves only). `solve_viscous` solves the
@@ -70,12 +92,6 @@ a minor version can change a public interface.
 - `Ventorum2DPolarSource` maps each requested angle to the closest solved angle within 1e-6, and a solved
   angle serves one requested angle only. Before, two requested angles closer than the relative tolerance of
   np.isclose got the same row (a duplicate angle and a lost solution).
-### Documentation
-
-- Corrected statements that the code does not follow: the free-air height term of the dynamic derivatives
-  (zero only as k -> 0), the fineness trend of the Raymer body form factor, the shoelace area of an open
-  trailing edge, the unsteady capability in the solver overview, the GPU dispatch rule and the trust factors
-  of the 3D panel method, and the wake-array shapes of a steady starting wake.
 - `ventorum.reference.analytic3d.prolate_spheroid_coefficients` uses the stable general form near a sphere
   (`|a - b| < 1e-4 max(a, b)`). Before, the closed forms lost precision there (6 % error at a relative axis
   difference of 1e-10, negative coefficients at 1e-12).
@@ -85,6 +101,13 @@ a minor version can change a public interface.
   length (bound matrices and mean-state derivatives), and the time-march estimate counts the steady start.
   Before, a very short wake or a one-step steady start could be below the counted work. Some such calls
   are now refused or get a coarser automatic mesh.
+
+### Documentation
+
+- Corrected statements that the code does not follow: the free-air height term of the dynamic derivatives
+  (zero only as k -> 0), the fineness trend of the Raymer body form factor, the shoelace area of an open
+  trailing edge, the unsteady capability in the solver overview, the GPU dispatch rule and the trust factors
+  of the 3D panel method, and the wake-array shapes of a steady starting wake.
 
 ## [0.7.1] - 2026-12-07
 
