@@ -59,6 +59,9 @@ a minor version can change a public interface.
   smaller), and a narrow contact between whole degrees is found from the closed form of the point heights.
 - `Ventorum` instances copy the sweep angles they are given. Before, two instances made from one numpy array
   shared it, so a change of the angles of one instance changed the next solve of the other.
+- RESULT CHANGE (polar dicts with different polars on the two halves only). `solve_viscous` solves the
+  full system when a strip and its mirror strip get different polars. Before, the automatic symmetry resolved
+  the right strips only and used their polars on both halves, with no warning.
 
 ## [0.7.1] - 2026-12-07
 
