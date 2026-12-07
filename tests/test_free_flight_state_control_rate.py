@@ -84,3 +84,22 @@ def _run_quad(controls, dofs):
     return vt.free_flight(wing, vt.FlightCondition(V_inf=25.0, rho=1.225, alpha=0.0), settings,
                           mass=400.0, inertia=np.diag([80.0, 120.0, 180.0]), n_steps=3, dt=0.005,
                           dofs=dofs, motion={"z": lambda t: 0.05 * t * t}, controls=controls)
+
+
+def test_state_law_that_reads_a_time_control_gets_its_rate(cpu):
+    wing = vt.LiftingSurface(
+        name="wing", semi_span=3.0, n_panels=4,
+        sections=[vt.WingSection(y_frac=0.0, chord=1.0), vt.WingSection(y_frac=1.0, chord=1.0)],
+        controls=[vt.ControlSurface(name="elev", eta_start=0.0, eta_end=0.5, hinge_x_c=0.75, deflection=0.0),
+                  vt.ControlSurface(name="flap", eta_start=0.5, eta_end=1.0, hinge_x_c=0.75, deflection=0.0)],
+    )
+    settings = vt.SolverSettings(solver_type="vlm", n_panels=4, n_chord=8, chord_spacing="uniform")
+    cond = vt.FlightCondition(V_inf=25.0, rho=1.225, alpha=0.0)
+    kw = dict(mass=400.0, inertia=np.diag([80.0, 120.0, 180.0]), n_steps=3, dt=0.005, dofs=())
+    by_time = vt.free_flight(wing, cond, settings, controls={"elev": lambda t: 0.1 * t, "flap": lambda t: 0.2 * t},
+                             **kw)
+    by_state = vt.free_flight(wing, cond, settings,
+                              controls={"elev": lambda t: 0.1 * t,
+                                        "flap": lambda t, st: 2.0 * st.controls["elev"]}, **kw)
+    np.testing.assert_allclose(by_state.controls_dot["flap"][0], 0.2, rtol=1e-4)
+    np.testing.assert_allclose(by_state.CL, by_time.CL, rtol=1e-4, atol=1e-7)

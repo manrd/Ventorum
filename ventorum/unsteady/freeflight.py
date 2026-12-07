@@ -1154,11 +1154,18 @@ def _run_free_flight_march(
                     # difference does not mix two control states.
                     h_fd = 1.0e-7 * dt_val
                     snap = dict(st_for_ctrl.controls)
+                    # Time-only controls in the record move with their own
+                    # rates; state controls keep the snapshot value.
+                    snap_1, snap_2 = dict(snap), dict(snap)
+                    for other, rate_o in c_rates.items():
+                        if other in snap and not ctrl_takes_state.get(other, False):
+                            snap_1[other] = snap[other] + h_fd * rate_o
+                            snap_2[other] = snap[other] + 2.0 * h_fd * rate_o
                     qdd0 = qdd_presc[0]
                     st_1 = _make_state(t_now + h_fd, q_vec + h_fd * qd_vec + 0.5 * h_fd**2 * qdd0,
-                                       qd_vec + h_fd * qdd0, snap)
+                                       qd_vec + h_fd * qdd0, snap_1)
                     st_2 = _make_state(t_now + 2.0 * h_fd, q_vec + 2.0 * h_fd * qd_vec + 2.0 * h_fd**2 * qdd0,
-                                       qd_vec + 2.0 * h_fd * qdd0, snap)
+                                       qd_vec + 2.0 * h_fd * qdd0, snap_2)
                     v1 = float(spec(t_now + h_fd, st_1))  # type: ignore[misc]
                     v2 = float(spec(t_now + 2.0 * h_fd, st_2))  # type: ignore[misc]
                     rate = (-3.0 * val + 4.0 * v1 - v2) / (2.0 * h_fd)
