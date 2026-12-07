@@ -310,7 +310,7 @@ The methods in this chapter are also verified by tests in the repository test su
 - M. Drela and M. B. Giles, "Viscous-Inviscid Analysis of Transonic and Low Reynolds Number Airfoils", *AIAA Journal*, Vol. 25, No. 10, 1987, pp. 1347-1355.
 - H. Glauert, *The Elements of Aerofoil and Airscrew Theory*, Cambridge University Press, Cambridge, 1926.
 - H. Glauert, "Theoretical Relationships for an Aerofoil with Hinged Flap", Aeronautical Research Committee Reports and Memoranda, R&M 1095, 1927.
-- P. D. Green, D. G. Weeks and J. W. F. Brooman, "Prediction of Turbulent Boundary Layers and Wakes in Compressible Flow by a Lag-Entrainment Method", Aeronautical Research Council Reports and Memoranda, R&M 3791, 1977.
+- J. E. Green, D. J. Weeks and J. W. F. Brooman, "Prediction of Turbulent Boundary Layers and Wakes in Compressible Flow by a Lag-Entrainment Method", Aeronautical Research Council Reports and Memoranda, R&M 3791, 1977.
 - E. N. Jacobs and R. M. Pinkerton, "Tests in the Variable-Density Wind Tunnel of Related Airfoils Having the Maximum Camber Unusually Far Forward", NACA Report 537, 1935.
 - E. N. Jacobs, K. E. Ward and R. M. Pinkerton, "The Characteristics of 78 Related Airfoil Sections from Tests in the Variable-Density Wind Tunnel", NACA Report 460, 1933.
 - J. Katz and A. Plotkin, *Low-Speed Aerodynamics*, 2nd ed., Cambridge University Press, Cambridge, 2001.

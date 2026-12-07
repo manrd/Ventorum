@@ -15,7 +15,7 @@ from the published papers only:
 * T. J. Swafford, "Analytical approximation of two-dimensional separated
   turbulent boundary-layer velocity profiles", AIAA Journal 21(6), 1983,
   pp. 923-926 (the turbulent profile family behind the skin-friction fit).
-* P. D. Green, D. G. Weeks and J. W. F. Brooman, "Prediction of turbulent
+* J. E. Green, D. J. Weeks and J. W. F. Brooman, "Prediction of turbulent
   boundary layers and wakes in compressible flow by a lag-entrainment
   method", ARC R and M 3791, 1977 (the lag-entrainment idea).
 

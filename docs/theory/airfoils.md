@@ -273,7 +273,9 @@ deflections), and that its mesh does not depend on the input points.
 The page {doc}`airfoil_flaps` gives the rules, the limits
 and the tested deviation bound of "repanel".
 
-A zero deflection returns a copy of the input. The input must be in
+At a zero deflection the treatment "none" returns a copy of the input; the
+default "repanel" and "merge" run the construction with a zero rotation,
+so "repanel" moves the nodes (see the flap page). The input must be in
 Selig order. The hinge station lies in (0.05, 0.98) chord units. The
 deflection satisfies |deflection| <= 60 deg. The hinge height fraction
 lies in [0, 1]. The area changes slightly, and the filler arc, the cut

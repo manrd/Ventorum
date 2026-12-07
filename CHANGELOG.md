@@ -25,6 +25,8 @@ a minor version can change a public interface.
   Python 3.13 and a description of all methods.
 - The parasite-drag theory page had a control character in place of the LaTeX approximation command (from a
   correction in 0.7.2). A new test refuses control characters in tracked text files.
+- The lag-entrainment source now names its authors with the initials of the report (J. E. Green and D. J. Weeks),
+  and the airfoil overview says that only the hinge treatment "none" returns a copy at a zero flap deflection.
 
 ## [0.7.2] - 2026-12-07
 
