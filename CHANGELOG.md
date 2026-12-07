@@ -8,6 +8,14 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Fixed
+
+- Trust score (ratings and warnings only; no coefficient changes):
+  - the viscous alpha-correction coupling rates a case with the sweep of the main surface, as the inviscid
+    lattice does (before: the sweep of all surfaces, so an unswept tail made a swept wing look better);
+  - the viscous coupling passes the trailing-edge clearance, so a small clearance gives the CDi warning;
+  - an aspect ratio of NaN or infinity is treated as undefined (before: a perfect score).
+
 ## [0.7.1] - 2026-12-07
 
 ### Added

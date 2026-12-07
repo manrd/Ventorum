@@ -154,6 +154,7 @@ from ventorum.core.trust import (
     polar_gap_note,
     polar_limits,
     polar_stats,
+    trailing_edge_clearance,
 )
 from ventorum.geometry.controls import deflected_airfoil, flap_effectiveness
 from ventorum.geometry.lattice import (
@@ -1525,7 +1526,8 @@ def _solve_condition(
                 branches.append((other, other_loads))
     non_unique = bool(branches)
 
-    sweep_deg = quarter_chord_sweep_deg(lattice)
+    # The sweep of the main surface, as in the inviscid lattice result.
+    sweep_deg = quarter_chord_sweep_deg(lattice, main_surface)
     main_strips = main_surface_strip_count(lattice, main_surface)
     limits = polar_limits(loads_lattice.airfoils)
     solver_name = f"viscous_{model}"
@@ -1562,6 +1564,7 @@ def _solve_condition(
             max_sweep_rad=np.radians(sweep_deg),
             solver_type="vlm" if model == "vlm" else "linear",
             h_over_c=(h_min / c_ref) if (h_min is not None and c_ref) else None,
+            te_clearance=trailing_edge_clearance(lattice, ground),
             n_chord=lattice.n_chord,
             notes=res_notes,
             max_chord_over_c=float(np.max(lattice.chord) / c_ref) if c_ref else 1.0,
