@@ -204,11 +204,25 @@ def ground_normal(alpha: float, beta: float = 0.0, phi: float = 0.0) -> np.ndarr
 class GroundPlane:
     """Flat ground plane in body axes.
 
-    The points x on the plane satisfy ``dot(x, normal) = offset``.
+    The points x on the plane satisfy ``dot(x, normal) = offset``. A
+    normal that is not a unit vector is scaled to unit length, and the
+    offset [m] with it, so that the plane stays the same plane and
+    :meth:`height` is a distance in m.
     """
 
     normal: np.ndarray
     offset: float
+
+    def __post_init__(self) -> None:
+        n = np.asarray(self.normal, dtype=float).reshape(3)
+        n_len = float(np.linalg.norm(n))
+        if not np.isfinite(n_len) or n_len <= 0.0:
+            raise ValueError(f"The ground normal must be a finite non-zero vector, got {self.normal}.")
+        if abs(n_len - 1.0) > 1e-12:
+            # A unit normal (to round-off) is kept as given, so its results do not change.
+            n = n / n_len
+            self.offset = float(self.offset) / n_len
+        self.normal = n
 
     def height(self, pts: np.ndarray) -> np.ndarray:
         """Distance of points above the ground (negative below)."""
