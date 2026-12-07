@@ -50,7 +50,7 @@ For each coefficient `C` in `CL`, `CD`, `CY`, `Cl`, `Cm` and `Cn`, both `res.k0`
 | `<C>_alpha` | `Re H_theta(k)`, pitch incidence derivative | 1/rad |
 | `<C>_q` | `Im H_pureq(k) / k`, pitch-rate derivative per unit `q c_ref / (2 V_inf)` | - |
 | `<C>_alpha_dot` | `Im H_theta(k) / k - C_q(k)`, incidence-rate derivative per unit `(dalpha/dt) c_ref / (2 V_inf)` | - |
-| `<C>_h` | `Re H_z(k)`, height derivative per unit `h / c_ref` (zero in free air) | - |
+| `<C>_h` | `Re H_z(k)`, height derivative per unit `h / c_ref` (in free air zero only in the limit k -> 0; at k > 0 it holds the in-phase heave response) | - |
 | `<C>_h_dot` | `Im H_z(k) / (2 k)`, heave-rate derivative per unit `(dz/dt) / V_inf` | - |
 | `<C>_h_dot_ground` | `C_h_dot(k) + C_alpha(k)`, ground-effect part of the heave-rate derivative | - |
 

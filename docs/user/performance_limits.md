@@ -206,8 +206,10 @@ this entry uses the fixed panel crossover in
 The fallback still cannot fit every GPU. The dispatch reason states whether
 the panel profile or the fixed default decided.
 
-A full tuner run also measures the dense LU factorization of the 3D panel
-method on the CPU with SciPy and PyTorch at the panel workload sizes. The
+A full tuner run on a machine with a usable GPU (and Numba) also measures the
+dense LU factorization of the 3D panel method on the CPU with SciPy and
+PyTorch at the panel workload sizes. This CPU step is part of the panel
+step, so a run without a usable GPU skips it and SciPy stays the default. The
 tuner writes the faster backend to `settings.gpu.panel3d.cpu_lu` (or
 `settings.panel3d.cpu_lu`). Without a profile entry, SciPy is the default.
 The PyTorch path uses `torch.linalg.lu_factor` and `torch.linalg.lu_solve`

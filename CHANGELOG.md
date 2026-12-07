@@ -8,6 +8,17 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Documentation
+
+- Corrected statements that the code does not follow: the README scope (the vortex lattice has a
+  compressibility correction; the vortex-ring solvers model unsteady flow) and its list of agent tools and of
+  the Irodov rule; the free-air height derivative in the dynamic-derivative table; the trim probe of a steady
+  starting wake in the free-flight guide; the solver and the ranges of the Aerosonde example; the sweep
+  warning of the stall example; the moment axes of the time-domain and dynamic-derivative agent tools and of
+  the perturbed cases of the stability tool; the stale derivative-matrix example output of the agent guide;
+  the GPU condition of the CPU LU tuning step; the angle in the mesh-convergence caption of the verification
+  report (now taken from the case). The environment-variable reference now lists `VENTORUM_GPU_CACHE_BYTES`.
+
 ## [0.7.2] - 2026-12-07
 
 Fixes from a review of the whole package by several reviewers (night of 2026-12-07). Each fix has a regression

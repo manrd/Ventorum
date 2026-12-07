@@ -125,7 +125,7 @@ A straight leading edge with taper gives a forward-swept quarter-chord line. Err
 
 ## V6. Mesh convergence and conditioning
 
-Rectangular wing, aspect ratio 8, alpha = 2 deg; 10 / 20 / 40 / 80 / 160 panels per semi-span. The condition number is for 160 panels. (The previous solver had condition numbers up to 1e16 here, from trailing legs that left the bound vortex along the free stream.)
+Rectangular wing, aspect ratio 8, alpha = 0.5 deg; 10 / 20 / 40 / 80 / 160 panels per semi-span. The condition number is for 160 panels. (The previous solver had condition numbers up to 1e16 here, from trailing legs that left the bound vortex along the free stream.)
 
 | solver | spacing | CL_alpha | e | cond(A) |
 |---|---|---|---|---|

@@ -1944,7 +1944,9 @@ def stability_derivatives(
     body-axis Cm_alpha and keep their values in every set. With
     ``detail_level="full"``, ``dispatch`` maps each case of
     ``perturbed_cases`` (``"base"``, ``"a+"``, ``"a-"``, ``"b+"``,
-    ``"b-"``) to its dispatch record. The ``trust`` output covers all five
+    ``"b-"``) to its dispatch record; the moments of each entry of
+    ``perturbed_cases`` are in the axes of that case, turned by its own
+    alpha and beta. The ``trust`` output covers all five
     cases: the score of the weakest case, the warnings of every case, and a
     warning when CY_beta and the CY_beta of the Trefftz plane do not agree
     (see :func:`_stability_trust`). At ``detail_level="summary"`` the
@@ -2126,7 +2128,8 @@ def stability_derivatives(
         f"(alpha_0={a:g} deg, beta_0={b:g} deg), held fixed while alpha and beta change, so each moment "
         "derivative vector is R(alpha_0, beta_0) times the body-axis vector. CL_alpha and CY_beta are "
         "relative to the free stream in every set. The static margin and the neutral point use the "
-        "body-axis Cm_alpha and keep their values in every set.",
+        "body-axis Cm_alpha and keep their values in every set. The moments of each entry of perturbed_cases "
+        "(detail_level 'full') are in the axes of that case, turned by its own alpha and beta.",
     ]
     if c["h_m"] is not None:
         notes.append(f"In ground effect: the CG stays {c['h_m']:g} m above the ground in every case (alpha "

@@ -13,11 +13,11 @@ Ventorum is a Python package for the aerodynamic analysis of wings and aircraft 
 
 The methods are valid for:
 
-- Incompressible flow: Mach number below 0.3 (ISA speed of sound at the air density). There is no compressibility correction. Above Mach 0.3 a case is out of the envelope: `analyze` gives a warning and the trust rating is LOW or UNRELIABLE.
+- Incompressible flow: Mach number below 0.3 (ISA speed of sound at the air density). Above Mach 0.3 a case is out of the envelope: `analyze` gives a warning and the trust rating falls. With `FlightCondition.mach` from 0.3 to below 0.7, the vortex lattice applies the Prandtl-Glauert correction in the form of Goethert, as an estimate rated UNRELIABLE; Mach 0.7 or more is refused. The other solvers refuse `mach > 0` (see `docs/user/solvers.md`).
 - Attached flow. The nonlinear lifting line uses section polars to show the start of stall. Results after stall are not reliable.
 - Thin lifting surfaces. The surfaces have no thickness; section thickness enters only through the section polars.
 
-The package does not model compressibility, leading-edge vortex lift (slender, highly swept wings), wake roll-up, unsteady flow or a fuselage.
+The package does not model leading-edge vortex lift (slender, highly swept wings), wake roll-up or a fuselage. Unsteady flow is modelled only by the vortex-ring solvers (`dynamic_derivatives`, `time_response`, `indicial_response`, `free_flight`), with a prescribed wake; see the unsteady guides in `docs/user/`.
 
 ## Solvers
 
@@ -123,7 +123,7 @@ Ventorum has a tool interface for AI agents and automated design loops (Python c
 
 - **Strict inputs.** Keys carry their unit (`span_m`, `root_chord_m`, `sweep_le_deg`, `tip_twist_deg`, `V_inf_m_s`, `alpha_deg`, `rho_kg_m3` or `altitude_m`, `h_m`, ...). Unknown or ambiguous keys (`alpha`, `aoa`, `washout`, `aspect_ratio`, ...) are refused with a list of the allowed keys. Numbers must be numbers and booleans must be booleans. A mesh larger than 4000 panels is refused. Each call also estimates its total work (the sum of N^2 over all planned solves, with N the panel count of each lattice; the unsteady tools also count their wake kernel evaluations) and refuses a call above the budget of 200000000 units (about 12 solves of 4000 panels); use fewer angles, heights, levels, cases, or panels to stay within it. `get_tool_schemas(format=...)` exports the same schemas for OpenAI, Anthropic, Gemini and MCP.
 - **Honest outputs.** Every result has `status` (`"success"` or `"error"` with `error.type`: `invalid_input`, `ground_strike`, `invalid_method` or `internal`). The output is strict JSON (no NaN). Ground strikes and refused heights are reported per row; failed batch candidates are listed, not dropped. The static margin uses the given CG position.
-- **Tools:** `ventorum_wing_analysis`, `ventorum_polar_sweep`, `ventorum_ground_effect` (one chordwise mesh for all heights and free air; Irodov margins with 2 or more heights; a one-sided difference with 2), `ventorum_stability_derivatives`, `ventorum_batch_evaluate`, `ventorum_mesh_convergence`.
+- **Tools:** `ventorum_wing_analysis`, `ventorum_polar_sweep`, `ventorum_ground_effect` (one chordwise mesh for all heights and free air; the Irodov margin at each valid height from local central differences of `height_derivatives`, so one height is enough), `ventorum_stability_derivatives`, `ventorum_derivative_matrix`, `ventorum_trim`, `ventorum_batch_evaluate`, `ventorum_mesh_convergence`, `ventorum_error_bars`, `ventorum_panel_analysis`, `ventorum_airfoil_geometry`, `ventorum_airfoil_polar`, `ventorum_dynamic_derivatives`, `ventorum_time_response`, `ventorum_time_response_batch`, `ventorum_indicial_response`, `ventorum_free_flight`, `ventorum_free_flight_batch`, `ventorum_undeformed_nodes`, `ventorum_machine_capabilities`, `ventorum_tune_machine`. The full list with schemas is in `docs/agent/index.md`.
 - **Trust score.** The uncertainty bands are heuristic and not calibrated against experiments; do not use them as error bars.
 - **MCP:** `python -m ventorum.agent --mcp` (JSON-RPC 2.0 over stdio). **Command line:** `python -m ventorum.agent --list` and `--tool NAME --args JSON`.
 - **Audit log:** written only if the environment variable `VENTORUM_AGENT_AUDIT_LOG` gives a file path.

@@ -31,6 +31,11 @@ airfoil_2412 = vt.TabulatedAirfoil(
 )
 
 # --- Define wing with this airfoil --------------------------------------------
+# The leading edge is straight (x_le = 0 at both sections) and the chord falls
+# from 2 m to 1 m, so the quarter-chord line has a small sweep (about 2.9 deg).
+# The lifting line then gives a RuntimeWarning: with sweep the method is not
+# grid convergent, and the lift falls a little as panels are added. For
+# accurate linear numbers on a swept quarter-chord line use the VLM solver.
 wing = vt.LiftingSurface(
     name="Wing with NACA2412",
     semi_span=5.0,

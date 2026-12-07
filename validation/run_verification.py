@@ -250,7 +250,7 @@ def case_convergence() -> str:
             rows.append([solver, spacing, " / ".join(f"{c:.4f}" for c, _ in vals),
                          " / ".join(f"{e:.4f}" for _, e in vals), f"{np.linalg.cond(A):.1e}"])
     s = ["## V6. Mesh convergence and conditioning", "",
-         "Rectangular wing, aspect ratio 8, alpha = 2 deg; 10 / 20 / 40 / 80 / 160 panels per semi-span. "
+         f"Rectangular wing, aspect ratio 8, alpha = {np.degrees(ALPHA):g} deg; 10 / 20 / 40 / 80 / 160 panels per semi-span. "
          "The condition number is for 160 panels. (The previous solver had condition numbers up to 1e16 "
          "here, from trailing legs that left the bound vortex along the free stream.)", "",
          table(["solver", "spacing", "CL_alpha", "e", "cond(A)"], rows), "",
