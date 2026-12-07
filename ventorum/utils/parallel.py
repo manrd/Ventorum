@@ -149,12 +149,12 @@ def _tuned_batch_threads(n_panels: int | None, family: str | None = None) -> int
 
     if family not in ("vlm", "linear", "nonlinear"):
         return None
-    try:
-        tuned = tuned_setting("batch_threads", family, size_class(n_panels), default=None)
-        value = int(tuned) if tuned is not None else 0
-    except (TypeError, ValueError):
+    cls = size_class(n_panels)
+    tuned = tuned_setting("batch_threads", family, cls, default=None)
+    if tuned is None:
         return None
-    if value < 1:
+    value = _profile_count(tuned, f"batch_threads.{family}.{cls}")
+    if value is None or value < 1:
         return None
     return max(1, min(value, cpu_cores()))
 
@@ -171,10 +171,23 @@ def single_case_threads(n_panels: int | None, batch: int = 1, family: str | None
         return int(_forced_single[0])
     if batch > 1:
         return _tuned_batch_threads(n_panels, family) or cpu_cores()
+    return _tuned_single_threads(n_panels) or cpu_cores()
+
+
+def _tuned_single_threads(n_panels: int | None) -> int | None:
+    """Return the valid tuned single-case thread count of the profile, or None.
+
+    A missing, malformed, zero or negative value gives None (with one
+    warning for a malformed value), so the caller uses its default.
+    """
     from ventorum.hardware.profile import size_class, tuned_setting
 
-    tuned = tuned_setting("single", size_class(n_panels), "threads")
-    return int(tuned) if tuned else cpu_cores()
+    cls = size_class(n_panels)
+    tuned = tuned_setting("single", cls, "threads")
+    if tuned is None:
+        return None
+    value = _profile_count(tuned, f"single.{cls}.threads")
+    return value if value is not None and value >= 1 else None
 
 
 _blas_lock = threading.Lock()
@@ -465,10 +478,7 @@ def _dispatch_plan(n_panels: int | None, batch: int = 1, family: str | None = No
         return 1, threads, "user"
     if batch > 1:
         return 1, threads, "profile" if _tuned_batch_threads(n_panels, family) else "default"
-    from ventorum.hardware.profile import size_class, tuned_setting
-
-    tuned = tuned_setting("single", size_class(n_panels), "threads")
-    return 1, threads, "profile" if tuned else "default"
+    return 1, threads, "profile" if _tuned_single_threads(n_panels) else "default"
 
 
 def resolve_workers(n_tasks: int, n_jobs: int | str | None = "auto", max_cap: int = 16) -> int:

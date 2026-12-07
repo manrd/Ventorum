@@ -27,6 +27,12 @@ a minor version can change a public interface.
   correction in 0.7.2). A new test refuses control characters in tracked text files.
 - The lag-entrainment source now names its authors with the initials of the report (J. E. Green and D. J. Weeks),
   and the airfoil overview says that only the hinge treatment "none" returns a copy at a zero flap deflection.
+### Fixed
+
+- A malformed thread count in the machine profile (for example `"many"`, infinity, NaN or a boolean in
+  `settings.single.<class>.threads` or `settings.batch_threads`) stopped a valid solve with `ValueError` or
+  `OverflowError`. It now gives one warning and the default (all cores), as the worker counts of the profile
+  already did. Valid counts are unchanged.
 
 ## [0.7.2] - 2026-12-07
 
