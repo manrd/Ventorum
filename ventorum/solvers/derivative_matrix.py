@@ -156,6 +156,59 @@ def mesh_probe_conditions(
     return conds
 
 
+def _mesh_probe_cases(
+    ac: Aircraft,
+    condition: FlightCondition,
+    settings: SolverSettings,
+    groups: list[str],
+    ref_point: np.ndarray,
+    controls: list[str],
+    *,
+    fingerprint: Any = None,
+) -> list[tuple[Aircraft, FlightCondition]]:
+    """Return the geometries and conditions that set the common mesh.
+
+    Static and height steps use the base aircraft. Control steps use the
+    same central or one-sided deflection plan as ``control_derivatives``
+    with its default step of 1 deg. Rate steps use the base geometry and
+    condition. Out of ground effect, control deflections do not change the
+    automatic chordwise count.
+
+    Parameters
+    ----------
+    ac : Aircraft
+        Base geometry with its reference values computed.
+    condition : FlightCondition
+        Base flight condition.
+    settings : SolverSettings
+        Solver settings.
+    groups : list of str
+        Effective derivative groups.
+    ref_point : numpy.ndarray
+        Moment reference point [m], shape (3,).
+    controls : list of str
+        Names of the controls to differentiate.
+    fingerprint : object, optional
+        Lattice-cache fingerprint of the base surfaces.
+
+    Returns
+    -------
+    list of tuple
+        Aircraft and flight condition of each mesh probe, with the base first.
+    """
+    from ventorum.solvers.control_derivatives import _deflections, _difference_plan, _shifted
+
+    cases = [(ac, fc) for fc in mesh_probe_conditions(
+        ac, condition, settings, groups, ref_point, fingerprint=fingerprint)]
+    if condition.h is not None and "control" in groups:
+        step_deg = 1.0
+        step = math.radians(step_deg)
+        for name in controls:
+            _, shifts = _difference_plan(_deflections(ac, name), step, step_deg, name)
+            cases.extend((_shifted(ac, name, shift), condition) for shift in shifts)
+    return cases
+
+
 def _json_float(value: float | None) -> float | None:
     """Return ``float(value)``, or None when the value is None or not finite."""
     if value is None:
@@ -497,8 +550,11 @@ def derivative_matrix(
     # Cost rule: resolve n_chord once so that all groups share the exact same mesh.
     if settings.n_chord is None and solver.collocation == "vlm":
         settings = settings.clone()
-        conds_probe = mesh_probe_conditions(ac, condition, settings, effective_groups, rp, fingerprint=fp)
-        settings.n_chord = max(solver.resolve_n_chord(ac, settings, c, None, rp, fingerprint=fp) for c in conds_probe)
+        cases_probe = _mesh_probe_cases(ac, condition, settings, effective_groups, rp, ctrl_names, fingerprint=fp)
+        settings.n_chord = max(
+            solver.resolve_n_chord(a, settings, c, None, rp, fingerprint=fp if a is ac else None)
+            for a, c in cases_probe
+        )
 
     # Solve the constituent groups in body axes
     body_columns: list[np.ndarray] = []

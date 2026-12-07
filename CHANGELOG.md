@@ -107,6 +107,14 @@ a minor version can change a public interface.
   sign. A positive stall limit no longer disables the fallback for negative lift.
 - Trust score: an absent optional section array on one surface or case no longer hides non-finite
   values in that field on another surface or case. The warning names the affected surface and field.
+### Fixed
+
+- The derivative matrix includes the control-step geometries when it selects the shared automatic
+  chordwise count. The agent tool uses the same probes for its mesh and work limits. Near the ground,
+  the matrix control column now agrees with the standalone control derivative on that mesh.
+- Trim keeps both Jacobian samples inside a narrow alpha interval and uses their actual separation.
+  A stencil outside the interval no longer causes a false ground-strike stop. Full-width stencils
+  keep their previous arithmetic.
 
 ## [0.7.2] - 2026-12-07
 

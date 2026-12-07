@@ -545,7 +545,14 @@ def trim(
         for col in range(n_vars):
             x_plus = x_vec.copy()
             x_minus = x_vec.copy()
-            if x_vec[col] + h_step > upper_bounds[col]:
+            separation = 2.0 * h_step
+            if upper_bounds[col] - lower_bounds[col] < separation:
+                # The interval cannot hold the full stencil. Use its endpoints
+                # and their actual separation. Keep full-width arithmetic unchanged.
+                x_plus[col] = upper_bounds[col]
+                x_minus[col] = lower_bounds[col]
+                separation = x_plus[col] - x_minus[col]
+            elif x_vec[col] + h_step > upper_bounds[col]:
                 x_plus[col] = upper_bounds[col]
                 x_minus[col] = upper_bounds[col] - 2.0 * h_step
             elif x_vec[col] - h_step < lower_bounds[col]:
@@ -563,7 +570,7 @@ def trim(
             if err_minus is not None or R_minus is None:
                 return None, f"Jacobian calculation failed for -step on {unknown_names[col]}: {err_minus}"
 
-            J_mat[:, col] = (R_plus - R_minus) / (2.0 * h_step)
+            J_mat[:, col] = (R_plus - R_minus) / separation
 
         if not np.all(np.isfinite(J_mat)):
             return None, "Jacobian contains non-finite entries."
