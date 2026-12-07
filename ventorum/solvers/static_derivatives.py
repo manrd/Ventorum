@@ -204,6 +204,11 @@ def static_derivatives(
     canonical = resolve_solver_type(settings.solver_type)
     if canonical == "fourier":
         raise ValueError("The Fourier solver has no sideslip model. Use solver_type 'vlm', 'linear' or 'nonlinear'.")
+    if canonical not in ("vlm", "linear", "nonlinear"):
+        raise ValueError(
+            f"static_derivatives supports solver_type 'vlm', 'linear' or 'nonlinear', got {settings.solver_type!r}. "
+            "For the 3D panel method, run analyze at the stepped conditions and take the differences."
+        )
 
     d_alpha_deg = _check_step("alpha_step_deg", alpha_step_deg)
     d_beta_deg = _check_step("beta_step_deg", beta_step_deg)

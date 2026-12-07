@@ -330,6 +330,11 @@ def height_derivatives(
     if canonical == "fourier":
         raise ValueError("The Fourier solver has no ground effect. Use solver_type 'vlm', 'linear' or "
                          "'nonlinear'.")
+    if canonical not in ("vlm", "linear", "nonlinear"):
+        raise ValueError(
+            f"height_derivatives supports solver_type 'vlm', 'linear' or 'nonlinear', got {settings.solver_type!r}. "
+            "For the 3D panel method, run analyze at the stepped conditions and take the differences."
+        )
     h_frac = _check_step("h_step", h_step, 0.5)
     d_alpha = math.radians(_check_step("alpha_step_deg", alpha_step_deg, 5.0))
     d_beta = math.radians(_check_step("beta_step_deg", beta_step_deg, 5.0))
