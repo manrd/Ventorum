@@ -8,6 +8,11 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Fixed
+
+- `Ventorum` instances copy the sweep angles they are given. Before, two instances made from one numpy array
+  shared it, so a change of the angles of one instance changed the next solve of the other.
+
 ## [0.7.1] - 2026-12-07
 
 ### Added
