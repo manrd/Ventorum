@@ -3389,7 +3389,7 @@ def derivative_matrix(
     all groups when it is lower than the base case (else None), and a note
     in ``notes`` names that case.
     """
-    from ventorum.solvers.derivative_matrix import effective_groups_of, mesh_probe_conditions
+    from ventorum.solvers.derivative_matrix import _mesh_probe_cases, effective_groups_of
 
     ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft)
     c = parse_condition(flight_condition)
@@ -3432,20 +3432,25 @@ def derivative_matrix(
         n_solves += 7                       # rate_derivatives: base and 6 steps
     rp_dm = np.asarray(ac.moment_reference(), dtype=float)
 
+    def _dm_settings(s: SolverSettings) -> tuple[SolverSettings, bool]:
+        cases = _mesh_probe_cases(ac, fc, s, eff_groups, rp_dm, ctrl_list)
+        strips = _strip_count(ac, s)
+        planned = [_common_settings(a, s, strips, [cond]) for a, cond in cases]
+        common = max((s_case for s_case, _ in planned), key=lambda s_case: s_case.n_chord or 0)
+        return common, any(capped for _, capped in planned)
+
+    def _dm_panels(s: SolverSettings) -> int:
+        return max(_planned_panels(a, s, cond, cap=False)
+                   for a, cond in _mesh_probe_cases(ac, fc, s, eff_groups, rp_dm, ctrl_list))
+
     def _dm_work(s: SolverSettings) -> int:
         # One mesh for all the cases of the call (static, height, control and rate).
-        conds = mesh_probe_conditions(ac, fc, s, eff_groups, rp_dm)
-        s_case, _ = _common_settings(ac, s, _strip_count(ac, s), conds)
+        s_case, _ = _dm_settings(s)
         return n_solves * (_planned_panels(ac, s_case, fc) ** 2)
 
-    sett, fit = _fit_span(
-        ac, sett, settings,
-        lambda s: _largest_panels(ac, s, [(cond, None, None) for cond in mesh_probe_conditions(
-            ac, fc, s, eff_groups, rp_dm)]),
-        _dm_work)
-    strips = _check_mesh(ac, sett)
-    probe_conds = mesh_probe_conditions(ac, fc, sett, eff_groups, rp_dm)
-    case_sett, capped = _common_settings(ac, sett, strips, probe_conds)
+    sett, fit = _fit_span(ac, sett, settings, _dm_panels, _dm_work)
+    _check_mesh(ac, sett)
+    case_sett, capped = _dm_settings(sett)
     _check_call_work(
         n_solves * (_planned_panels(ac, case_sett, fc) ** 2),
         "fewer panels (smaller n_panels or n_chord), fewer groups or fewer controls",
