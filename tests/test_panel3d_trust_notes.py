@@ -276,8 +276,12 @@ def test_trust_score_numbers_unchanged():
     assert "root_scale" not in factors
 
 
-def test_parity_coefficients_bit_identical():
-    """Aerodynamic totals CL, Cm, CDi are bit-identical whether notes are present or not."""
+def test_repeated_solve_gives_bit_identical_coefficients():
+    """Two uncached solves of one ground case (both with trust notes) give bit-identical CL, Cm, CDi.
+
+    This checks repeatability only. The solver has no switch to suppress the notes, so the test
+    cannot compare a run with notes and a run without them.
+    """
     wing = _straight_wing()
     cond_ground = FlightCondition(V_inf=30.0, alpha=np.radians(3.0), h=0.20)
     settings = SolverSettings(solver_type="panel3d", n_panels=8, n_chord=6, panel_cache=False)

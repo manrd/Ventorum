@@ -457,6 +457,10 @@ def test_sideslip_sign_change():
     res_pos = solver.solve(cond_pos)
     res_neg = solver.solve(cond_neg)
 
+    # The lateral response is not zero (else the odd-symmetry checks below pass trivially):
+    # at beta = 5 deg the measured values are CY 2.2e-4, Cl -9.7e-4 and Cn 1.3e-4.
+    for name in ("CY", "Cl", "Cn"):
+        assert abs(getattr(res_pos, name)) > 2.0e-5, f"{name} at beta = 5 deg is near zero"
     assert abs(res_pos.CY + res_neg.CY) < 1.0e-10, f"CY sign change failed: {res_pos.CY + res_neg.CY}"
     assert abs(res_pos.Cl + res_neg.Cl) < 1.0e-10, f"Cl sign change failed: {res_pos.Cl + res_neg.Cl}"
     assert abs(res_pos.Cn + res_neg.Cn) < 1.0e-10, f"Cn sign change failed: {res_pos.Cn + res_neg.Cn}"
