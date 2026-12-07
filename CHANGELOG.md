@@ -8,6 +8,10 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Fixed
+
+- Refuse invalid physical values, mesh options, polar tables, helper inputs and solver boolean settings before calculation. Keep valid calculations unchanged.
+
 ## [0.7.2] - 2026-12-07
 
 Fixes from a review of the whole package by several reviewers (night of 2026-12-07). Each fix has a regression

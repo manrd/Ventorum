@@ -27,6 +27,21 @@ from typing import Any
 
 import numpy as np
 
+from ventorum.utils.validation import (
+    MIN_SPAN_M,
+    _check_int,
+    _check_positive_length,
+    _finite_value,
+    validate_surface,
+)
+
+
+def _check_count(label: str, value: int) -> None:
+    """Require a positive integer panel count [-]."""
+    _check_int(label, value)
+    if value < 1:
+        raise ValueError(f"{label}={value!r} must be a positive integer.")
+
 
 def _param_mids(n_panels: int) -> np.ndarray:
     """Parameter values half way between the panel edges, t = (k + 1/2) / n."""
@@ -50,6 +65,7 @@ def cosine_spacing(n_panels: int) -> tuple[np.ndarray, np.ndarray]:
         Control-point locations at the mid parameter of each panel
         (the "theta" midpoints, not the mean of the edges).
     """
+    _check_count("n_panels", n_panels)
     y_frac_edges = (1.0 - np.cos(np.linspace(0.0, np.pi, n_panels + 1))) / 2.0
     y_frac_mids = (1.0 - np.cos(np.pi * _param_mids(n_panels))) / 2.0
     return y_frac_edges, y_frac_mids
@@ -68,6 +84,7 @@ def half_cosine_spacing(n_panels: int) -> tuple[np.ndarray, np.ndarray]:
     y_frac_edges : np.ndarray, shape (n_panels + 1,)
     y_frac_mids : np.ndarray, shape (n_panels,)
     """
+    _check_count("n_panels", n_panels)
     y_frac_edges = np.sin(np.linspace(0.0, np.pi / 2.0, n_panels + 1))
     y_frac_mids = np.sin(0.5 * np.pi * _param_mids(n_panels))
     return y_frac_edges, y_frac_mids
@@ -86,6 +103,7 @@ def root_cosine_spacing(n_panels: int) -> tuple[np.ndarray, np.ndarray]:
     y_frac_edges : np.ndarray, shape (n_panels + 1,)
     y_frac_mids : np.ndarray, shape (n_panels,)
     """
+    _check_count("n_panels", n_panels)
     y_frac_edges = 1.0 - np.cos(np.linspace(0.0, np.pi / 2.0, n_panels + 1))
     y_frac_mids = 1.0 - np.cos(0.5 * np.pi * _param_mids(n_panels))
     return y_frac_edges, y_frac_mids
@@ -104,6 +122,7 @@ def uniform_spacing(n_panels: int) -> tuple[np.ndarray, np.ndarray]:
     y_frac_edges : np.ndarray, shape (n_panels + 1,)
     y_frac_mids : np.ndarray, shape (n_panels,)
     """
+    _check_count("n_panels", n_panels)
     y_frac_edges = np.linspace(0.0, 1.0, n_panels + 1)
     y_frac_mids = 0.5 * (y_frac_edges[:-1] + y_frac_edges[1:])
     return y_frac_edges, y_frac_mids
@@ -132,6 +151,15 @@ def power_spacing(
     -------
     y_frac_edges, y_frac_mids
     """
+    _check_count("n_panels", n_panels)
+    _finite_value("power [-]", power)
+    if power < 1.0:
+        raise ValueError(f"power={power!r} [-] must be >= 1.")
+    if not isinstance(clustering, str) or clustering.lower() not in (
+        "tip", "half-cosine", "root", "root-cosine", "both", "symmetric", "cosine"
+    ):
+        raise ValueError(f"clustering={clustering!r} must be 'tip', 'root' or 'both'.")
+    # Check representability with the existing mapping. No exponent limit is needed.
     p = max(1.0, float(power))
     c_mode = clustering.lower()
 
@@ -147,6 +175,8 @@ def power_spacing(
 
     y_frac_edges = mapping(np.linspace(0.0, 1.0, n_panels + 1))
     y_frac_mids = mapping(_param_mids(n_panels))
+    if not np.all(np.diff(y_frac_edges) > 0.0):
+        raise ValueError(f"power={power!r} [-] collapses the n_panels={n_panels} grid.")
     return y_frac_edges, y_frac_mids
 
 
@@ -195,6 +225,10 @@ def determine_optimal_spacing(
     """
     if surf is None:
         return "half-cosine"
+
+    validate_surface(surf)
+    _finite_value("dihedral_threshold_deg [deg]", dihedral_threshold_deg)
+    _finite_value("sweep_threshold_deg [deg]", sweep_threshold_deg)
 
     dih_thresh = np.radians(dihedral_threshold_deg)
     sweep_thresh = np.radians(sweep_threshold_deg)
@@ -265,6 +299,15 @@ def compute_surface_n_panels(
     max_panels : int or None, optional
         Maximum allowed panels per semi-span. If None, defaults to max(500, base_n_panels * 2).
     """
+    validate_surface(surf)
+    for label, value in (("base_n_panels", base_n_panels), ("min_panels", min_panels)):
+        _check_count(label, value)
+    if max_panels is not None:
+        _check_count("max_panels", max_panels)
+        if max_panels < min_panels:
+            raise ValueError("max_panels must be >= min_panels.")
+    if reference_semi_span is not None:
+        _check_positive_length("reference_semi_span", reference_semi_span, MIN_SPAN_M)
     # 1. Explicit user override on surface takes precedence
     user_n = getattr(surf, "n_panels", None)
     if user_n is not None:
@@ -310,6 +353,8 @@ def get_spacing(
     -------
     y_frac_edges, y_frac_mids
     """
+    if not isinstance(method, str):
+        raise ValueError(f"method={method!r} must be a spacing name.")
     m = method.lower().replace("_", "-")
     if m == "auto":
         m = determine_optimal_spacing(surf).replace("_", "-")

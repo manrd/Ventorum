@@ -30,6 +30,10 @@ def plot_convergence(
     -------
     Figure
     """
+    from ventorum.utils.validation import _check_type
+
+    _check_type("result", result, SolverResult)
+
     if ax is None:
         fig, ax = plt.subplots(figsize=(8, 5))
     else:
@@ -100,6 +104,12 @@ def plot_mesh_convergence(
     matplotlib.figure.Figure
         The figure.
     """
+    from ventorum.utils.validation import _check_type
+
+    from ventorum.geometry.mesh_convergence import MeshConvergenceResult
+
+    _check_type("study", study, MeshConvergenceResult)
+
     fig, axes = plt.subplots(2, 2, figsize=figsize)
     plt.subplots_adjust(hspace=0.32, wspace=0.28)
 

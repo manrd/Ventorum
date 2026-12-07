@@ -405,6 +405,9 @@ def control_derivatives(
             raise ValueError(f"Unknown control surface {n!r}; known control names: {known}.")
     if len(set(names)) != len(names):
         raise ValueError(f"Control names must be unique, got {names}.")
+    from ventorum.utils.validation import _finite_value
+
+    _finite_value("step_deg [deg]", step_deg)
     step_deg = float(step_deg)
     if not (math.isfinite(step_deg) and 0.0 < step_deg <= 10.0):
         raise ValueError(f"step_deg must satisfy 0 < step_deg <= 10, got {step_deg}.")

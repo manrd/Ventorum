@@ -44,7 +44,7 @@ def discretize_surface(
     from ventorum.geometry.lattice import build_lattice, lattice_to_discretized
 
     settings = SolverSettings(
-        n_panels=int(n_panels) if n_panels is not None else 80,
+        n_panels=n_panels if n_panels is not None else 80,
         spacing=spacing if spacing is not None else "auto",
     )
     lat = build_lattice(Aircraft(surfaces=[surf]), settings, collocation="vlm", n_chord=1)

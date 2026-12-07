@@ -1786,6 +1786,10 @@ def solve_viscous(
         return _solve_panel_viscous(aircraft, conditions, settings, polars,
                                     int(max_iter), float(tol), float(relaxation))
 
+    from ventorum.utils.validation import validate_solver_settings
+
+    validate_solver_settings(settings)
+
     aircraft_obj = as_aircraft(aircraft)
     validate_aircraft(aircraft_obj)
     aircraft_obj.compute_reference_values()
@@ -1944,9 +1948,16 @@ class _PanelCoupling:
         # Spanwise panel count of the error model: the smallest per-semi-span count of the surfaces, as
         # in the inviscid 3D panel solve.
         self.n_span = min(int(s.n_panels or settings.n_panels) for s in aircraft.surfaces)
-        self.lattice = make_solver("vlm").build(
-            aircraft, dataclasses.replace(settings, n_chord=1), conditions[0], None, solver.ref_point,
-        )
+        from ventorum.geometry import lattice_cache
+        from ventorum.geometry.lattice import _build_lattice
+
+        # The panel solver has checked this geometry and its own mesh rules.
+        metadata_settings = dataclasses.replace(settings, n_chord=1)
+        chord_spacing = metadata_settings.chord_spacing
+        key = lattice_cache.lattice_key(aircraft, metadata_settings, "vlm", 1, chord_spacing)
+        self.lattice = lattice_cache.get_or_build(key, lambda: _build_lattice(
+            aircraft, metadata_settings, n_chord=1, chord_spacing=chord_spacing,
+        ))
         self.strips = (np.flatnonzero(self.lattice.strip_is_right) if solver.mesh.half
                        else np.arange(self.lattice.n_strips))
         self.maps = []

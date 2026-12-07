@@ -2190,6 +2190,9 @@ def aircraft_to_json(ac: Aircraft) -> str:
     A non-finite number is written as ``{"__nonfinite__": "nan" | "inf" | "-inf"}``
     because strict JSON has no NaN or infinity.
     """
+    from ventorum.utils.validation import _check_type
+
+    _check_type("aircraft (Aircraft)", ac, Aircraft)
     surfaces = []
     for surf in ac.surfaces:
         sections = []
@@ -2262,6 +2265,24 @@ def aircraft_from_json(text: str) -> Aircraft:
     strict encoding) is also read.
     """
     data = json.loads(text, object_hook=_decode_json_object)
+    from ventorum.utils.validation import _check_type
+
+    _check_type("aircraft JSON", data, dict)
+    if "surfaces" not in data:
+        raise ValueError("aircraft JSON requires surfaces.")
+    _check_type("surfaces", data["surfaces"], list)
+    for i, sd in enumerate(data["surfaces"]):
+        _check_type(f"surfaces[{i}]", sd, dict)
+        for key in ("semi_span", "sections"):
+            if key not in sd:
+                raise ValueError(f"surfaces[{i}] requires {key}.")
+        _check_type(f"surfaces[{i}].sections", sd["sections"], list)
+        for j, section in enumerate(sd["sections"]):
+            _check_type(f"surfaces[{i}].sections[{j}]", section, dict)
+            for key in ("y_frac", "chord", "airfoil"):
+                if key not in section:
+                    raise ValueError(f"surfaces[{i}].sections[{j}] requires {key}.")
+            _check_type(f"surfaces[{i}].sections[{j}].airfoil", section["airfoil"], dict)
     _reject_boolean_numbers(data.get("ref_point"), "ref_point")
     surfaces = []
     for sd in data["surfaces"]:

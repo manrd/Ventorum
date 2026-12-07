@@ -73,6 +73,10 @@ def plot_aircraft_dashboard(
     -------
     Figure
     """
+    from ventorum.utils.validation import _check_type
+
+    _check_type("aircraft", aircraft, Aircraft | LiftingSurface)
+
     if isinstance(aircraft, LiftingSurface):
         aircraft = Aircraft(name=aircraft.name, surfaces=[aircraft])
 

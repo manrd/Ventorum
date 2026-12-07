@@ -30,6 +30,10 @@ def plot_lift_distribution(
     -------
     Figure
     """
+    from ventorum.utils.validation import _check_type
+
+    _check_type("result", result, SolverResult)
+
     if ax is None:
         fig, ax = plt.subplots(figsize=(10, 5))
     else:
@@ -59,6 +63,10 @@ def plot_cl_distribution(
     ax: plt.Axes | None = None,
 ) -> Figure:
     """Plot local Cl vs spanwise station."""
+    from ventorum.utils.validation import _check_type
+
+    _check_type("result", result, SolverResult)
+
     if ax is None:
         fig, ax = plt.subplots(figsize=(10, 5))
     else:
@@ -82,6 +90,10 @@ def plot_alpha_distribution(
     ax: plt.Axes | None = None,
 ) -> Figure:
     """Plot effective and induced angles of attack along the span."""
+    from ventorum.utils.validation import _check_type
+
+    _check_type("result", result, SolverResult)
+
     if ax is None:
         fig, ax = plt.subplots(figsize=(10, 5))
     else:
@@ -108,6 +120,10 @@ def plot_induced_drag_distribution(
     ax: plt.Axes | None = None,
 ) -> Figure:
     """Plot local Cd_i vs spanwise station."""
+    from ventorum.utils.validation import _check_type
+
+    _check_type("result", result, SolverResult)
+
     if ax is None:
         fig, ax = plt.subplots(figsize=(10, 5))
     else:
@@ -128,6 +144,10 @@ def plot_induced_drag_distribution(
 
 def plot_all_distributions(result: SolverResult) -> Figure:
     """Create a 2×2 subplot of all spanwise distributions."""
+    from ventorum.utils.validation import _check_type
+
+    _check_type("result", result, SolverResult)
+
     fig, axes = plt.subplots(2, 2, figsize=(14, 10))
 
     plot_lift_distribution(result, ax=axes[0, 0])
@@ -234,6 +254,10 @@ def plot_fourier_spectrum(
     -------
     Figure
     """
+    from ventorum.utils.validation import _check_type
+
+    _check_type("result", result, SolverResult)
+
     if ax is None:
         fig, ax = plt.subplots(figsize=(10, 5.5))
     else:
@@ -342,6 +366,10 @@ def plot_component_breakdown(
     -------
     Figure
     """
+    from ventorum.utils.validation import _check_type
+
+    _check_type("result", result, SolverResult)
+
     if ax is None:
         fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5.5))
     else:

@@ -169,6 +169,12 @@ def rate_axes_transform(
     numpy.ndarray
         Derivatives in the target axes, shape (6, 3).
     """
+    from ventorum.utils.validation import MIN_CHORD_M, MIN_SPAN_M, _check_array, _check_positive_length
+
+    _check_positive_length("b_ref", b_ref, MIN_SPAN_M)
+    _check_positive_length("c_ref", c_ref, MIN_CHORD_M)
+    _check_array("matrix_body [-]", matrix_body, (6, 3))
+    _check_array("rotation [-]", rotation, (3, 3))
     m = np.asarray(matrix_body, dtype=float)
     R = np.asarray(rotation, dtype=float)
     L = np.diag([float(b_ref), float(c_ref), float(b_ref)])
@@ -269,6 +275,9 @@ def rate_derivatives(
             "For the 3D panel method, give the body rates p, q, r in the FlightCondition of analyze and take "
             "the differences."
         )
+    from ventorum.utils.validation import _finite_value
+
+    _finite_value("step [-]", step)
     step = float(step)
     if not (math.isfinite(step) and 0.0 < step <= 0.1):
         raise ValueError(f"step must satisfy 0 < step <= 0.1, got {step}.")
