@@ -181,3 +181,24 @@ def test_mean_line_jump_masks_the_control_of_the_right_surface():
     tail_cl = SimpleNamespace(Cl=np.array([0.20, 0.20, 0.20, 0.60]))  # jump at the tail flap only
     # The flap strips of the tail (and their neighbours) are left out, so no jump remains.
     assert mean_line_strip_jump(lattice, [wing_cl, tail_cl]) == 0.0
+
+
+def test_moving_control_built_deflection_found_by_surface_index():
+    """An absolute moving-control input subtracts the built deflection of its own surface, not of a namesake."""
+    def aircraft(duplicate):
+        surfaces = []
+        for i, (span, chord, x, delta) in enumerate(((3.0, 1.0, 0.0, 5.0), (1.0, 0.5, 3.0, -3.0))):
+            surfaces.append(vt.LiftingSurface(
+                name="Wing" if duplicate else f"Surface{i}", semi_span=span,
+                position=np.array([x, 0.0, 0.2 * i]),
+                sections=[vt.WingSection(0.0, chord), vt.WingSection(1.0, chord)],
+                controls=[vt.ControlSurface("flap", 0.0, 1.0, hinge_x_c=0.5, deflection=np.radians(delta))],
+            ))
+        return vt.Aircraft(surfaces=surfaces)
+
+    condition = vt.FlightCondition(V_inf=25.0, alpha=np.radians(4.0))
+    settings = vt.SolverSettings(solver_type="vlm", n_panels=4, n_chord=8)
+    runs = [vt.time_response(aircraft(dup), condition, settings, n_steps=3, controls={"flap": lambda t: 0.0})
+            for dup in (False, True)]
+    np.testing.assert_array_equal(runs[1].CL, runs[0].CL)
+    np.testing.assert_array_equal(runs[1].Cm, runs[0].Cm)
