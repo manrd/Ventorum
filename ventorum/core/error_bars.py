@@ -1082,6 +1082,10 @@ def combine_error_bars(
         If the axes or the solvers differ, or if the coefficient sets
         differ by more than the CD bar.
     """
+    from ventorum.utils.validation import _check_type
+
+    _check_type("numerical", numerical, ErrorBarResult)
+    _check_type("inputs", inputs, ErrorBarResult)
     if numerical.axes != inputs.axes:
         raise ValueError(
             f"Cannot combine error bars with different axes: "

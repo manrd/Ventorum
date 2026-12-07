@@ -37,6 +37,10 @@ def plot_planform_2d(
     -------
     Figure
     """
+    from ventorum.utils.validation import _check_type
+
+    _check_type("aircraft", aircraft, Aircraft | LiftingSurface)
+
     if isinstance(aircraft, LiftingSurface):
         aircraft = Aircraft(name=aircraft.name, surfaces=[aircraft])
 
@@ -279,6 +283,10 @@ def plot_span_loading(
     -------
     Figure
     """
+    from ventorum.utils.validation import _check_type
+
+    _check_type("aircraft", aircraft, Aircraft | LiftingSurface)
+
     if isinstance(aircraft, LiftingSurface):
         aircraft = Aircraft(name=aircraft.name, surfaces=[aircraft])
 

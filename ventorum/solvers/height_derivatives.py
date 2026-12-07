@@ -201,6 +201,9 @@ def _coefficients(res: SolverResult, use_cd_total: bool) -> np.ndarray:
 
 
 def _check_step(name: str, value: float, upper: float) -> float:
+    from ventorum.utils.validation import _finite_value
+
+    _finite_value(name + (" [m]" if name == "h_step" else " [deg]"), value)
     v = float(value)
     if not (math.isfinite(v) and 0.0 < v <= upper):
         raise ValueError(f"{name} must satisfy 0 < {name} <= {upper:g}, got {value}.")

@@ -1657,7 +1657,35 @@ def build_lattice(
     chord_spacing : {"uniform", "cosine"}
         Chordwise panel distribution.
     """
+    from ventorum.geometry.discretization import _check_count
+    from ventorum.utils.validation import _check_type, _validate_mesh_surface
+
     settings = settings or SolverSettings()
+    _check_type("geometry (Aircraft)", aircraft, Aircraft)
+    if not aircraft.surfaces:
+        raise ValueError("Aircraft must have at least one surface for a mesh.")
+    for surf in aircraft.surfaces:
+        _validate_mesh_surface(surf)
+    _check_count("n_panels", settings.n_panels)
+    _check_count("n_chord", n_chord)
+    return _build_lattice(aircraft, settings, collocation=collocation,
+                          n_chord=n_chord, chord_spacing=chord_spacing)
+
+
+def _build_lattice(
+    aircraft: Aircraft,
+    settings: SolverSettings,
+    *,
+    collocation: str = "vlm",
+    n_chord: int = 1,
+    chord_spacing: str = "uniform",
+) -> VortexLattice:
+    """Build from checked geometry and mesh settings.
+
+    The panel solver also uses this path for section metadata after its
+    own mesh checks. Its spanwise count can be below the lattice solver
+    minimum. No lattice aerodynamic solve uses that metadata mesh.
+    """
     if collocation not in ("vlm", "llt"):
         raise ValueError(f"Unknown collocation rule {collocation!r}; use 'vlm' or 'llt'.")
     if collocation == "llt":

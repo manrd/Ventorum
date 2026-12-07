@@ -33,6 +33,7 @@ from ventorum.core.datatypes import FlightCondition
 from ventorum.core.errors import GroundStrikeError
 from ventorum.geometry.lattice import CROSS_SURFACE_CORE_FRACTION, VortexLattice
 from ventorum.utils.vec import cross3
+from ventorum.utils.validation import _check_angle, _check_array, _check_length, _finite_value
 
 
 def freestream_direction(alpha: float, beta: float = 0.0) -> np.ndarray:
@@ -55,6 +56,8 @@ def freestream_direction(alpha: float, beta: float = 0.0) -> np.ndarray:
     Positive sideslip ``beta`` is wind from the right (nose left of the
     velocity vector), the same convention as AVL.
     """
+    _check_angle("alpha", alpha)
+    _check_angle("beta", beta)
     ca, sa = np.cos(alpha), np.sin(alpha)
     cb, sb = np.cos(beta), np.sin(beta)
     return np.array([ca * cb, -sb, sa * cb])
@@ -162,6 +165,7 @@ def lift_direction(alpha: float) -> np.ndarray:
 
     The direction is normal to the free stream and is in the body x-z plane.
     """
+    _check_angle("alpha", alpha)
     return np.array([-np.sin(alpha), 0.0, np.cos(alpha)])
 
 
@@ -194,6 +198,7 @@ def ground_normal(alpha: float, beta: float = 0.0, phi: float = 0.0) -> np.ndarr
     direction (a wind-axis bank angle); positive ``phi`` puts the right wing
     nearer to the ground.
     """
+    _check_angle("phi", phi)
     v = freestream_direction(alpha, beta)
     k0 = lift_direction(alpha)
     k = k0 * np.cos(phi) + cross3(v, k0) * np.sin(phi)
@@ -214,6 +219,8 @@ class GroundPlane:
     offset: float
 
     def __post_init__(self) -> None:
+        _check_array("normal [-]", self.normal, (3,))
+        _finite_value("offset [m]", self.offset)
         n = np.asarray(self.normal, dtype=float).reshape(3)
         n_len = float(np.linalg.norm(n))
         if not np.isfinite(n_len) or n_len <= 0.0:
@@ -269,6 +276,9 @@ def make_ground_plane(
         ``ref_point=Aircraft.root_point('qc')`` (or ``'te'``) with
         ``height_ref='ref'``.
     """
+    _check_length("h", h)
+    if ref_point is not None:
+        _check_array("ref_point [m]", ref_point, (3,))
     if h is None or h <= 0.0:
         raise ValueError(f"Ground height h={h} must be strictly positive.")
     k = ground_normal(alpha, beta, phi)

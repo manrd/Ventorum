@@ -45,6 +45,10 @@ def plot_geometry(
     -------
     Figure
     """
+    from ventorum.utils.validation import _check_type
+
+    _check_type("aircraft", aircraft, Aircraft)
+
     fig = plt.figure(figsize=(12, 8))
     ax = fig.add_subplot(111, projection="3d")
 
@@ -317,6 +321,10 @@ def plot_surface_results(
     -------
     Figure
     """
+    from ventorum.utils.validation import _check_type
+
+    _check_type("aircraft", aircraft, Aircraft)
+
     from mpl_toolkits.mplot3d.art3d import Poly3DCollection
     import matplotlib.colors as mcolors
     import matplotlib.cm as cm

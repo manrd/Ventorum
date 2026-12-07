@@ -49,6 +49,9 @@ a minor version can change a public interface.
   moment and trust value is bit-identical.
 - Add the airfoil, 2D panel, boundary-layer, viscous, 3D panel, unsteady and MDO
   subpackages to the API reference. Fix docstring markup and duplicate object entries.
+### Fixed
+
+- Refuse invalid physical values, mesh options, polar tables, helper inputs and solver boolean settings before calculation. Keep valid calculations unchanged.
 
 ## [0.7.2] - 2026-12-07
 

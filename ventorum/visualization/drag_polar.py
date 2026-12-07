@@ -161,6 +161,17 @@ def plot_drag_polar(
     -------
     Figure
     """
+    from ventorum.utils.validation import _check_type
+
+    try:
+        empty = len(results) == 0
+    except TypeError as exc:
+        raise ValueError("results must be a non-empty sequence of SolverResult.") from exc
+    if empty:
+        raise ValueError("results must contain at least one SolverResult.")
+    for result in results:
+        _check_type("results item", result, SolverResult)
+
     if ax is None:
         fig, ax = plt.subplots(figsize=(8, 6))
     else:
@@ -282,6 +293,17 @@ def plot_sweep_summary(
     alpha_range: np.ndarray,
 ) -> Figure:
     """Create a 1×2 summary: CL-α and drag polar side by side."""
+    from ventorum.utils.validation import _check_type
+
+    try:
+        empty = len(results) == 0
+    except TypeError as exc:
+        raise ValueError("results must be a non-empty sequence of SolverResult.") from exc
+    if empty:
+        raise ValueError("results must contain at least one SolverResult.")
+    for result in results:
+        _check_type("results item", result, SolverResult)
+
     fig, axes = plt.subplots(1, 2, figsize=(14, 6))
     plot_cl_vs_alpha(results, alpha_range, ax=axes[0])
     plot_drag_polar(results, ax=axes[1])

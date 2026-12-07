@@ -36,6 +36,17 @@ def plot_efficiency_curves(
     -------
     Figure
     """
+    from ventorum.utils.validation import _check_type
+
+    try:
+        empty = len(results) == 0
+    except TypeError as exc:
+        raise ValueError("results must be a non-empty sequence of SolverResult.") from exc
+    if empty:
+        raise ValueError("results must contain at least one SolverResult.")
+    for result in results:
+        _check_type("results item", result, SolverResult)
+
     alphas_deg = sweep_alphas_deg(results, alpha_range)
     if ax is None:
         fig, ax1 = plt.subplots(figsize=(10, 6))
@@ -253,6 +264,12 @@ def plot_airfoil_polar(
     -------
     Figure
     """
+    from ventorum.utils.validation import _check_type
+
+    from ventorum.core.datatypes import LinearAirfoil, TabulatedAirfoil
+
+    _check_type("airfoil", airfoil, TabulatedAirfoil | LinearAirfoil)
+
     if alpha_deg_range is not None:
         a_deg = alpha_deg_range
     elif isinstance(airfoil, TabulatedAirfoil) and len(airfoil.alpha) > 0:

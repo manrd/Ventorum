@@ -286,6 +286,9 @@ def analyze(
         settings = settings.clone()
         settings.solver_type = solver
     if use_symmetry is not None:
+        from ventorum.utils.validation import _check_boolean
+
+        _check_boolean("use_symmetry", use_symmetry)
         settings = settings.clone()
         settings.use_symmetry = bool(use_symmetry)
 
@@ -452,6 +455,9 @@ def analyze_sweep(
             settings = settings.clone()
             settings.solver_type = solver
     if use_symmetry is not None:
+        from ventorum.utils.validation import _check_boolean
+
+        _check_boolean("use_symmetry", use_symmetry)
         settings = settings.clone()
         settings.use_symmetry = bool(use_symmetry)
 

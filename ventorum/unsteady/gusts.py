@@ -57,6 +57,7 @@ from ventorum.aero.system import (
 from ventorum.core.datatypes import FlightCondition
 from ventorum.core.errors import InputError
 from ventorum.utils.vec import cross3
+from ventorum.utils.validation import check_flight_condition_values
 
 __all__ = [
     "linear_shear",
@@ -121,6 +122,8 @@ def _flow_basis(
     ground: GroundPlane | None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return mean-flight unit basis ``(e_x, e_y, e_z)`` in geometry axes."""
+    if condition is not None:
+        check_flight_condition_values(condition)
     alpha = 0.0 if condition is None else float(condition.alpha)
     beta = 0.0 if condition is None else float(condition.beta)
     d_0 = freestream_direction(alpha, beta)
@@ -155,7 +158,12 @@ def _resolve_direction_vector(
 
 def _check_points(points: np.ndarray) -> np.ndarray:
     """Validate and return *points* as a 2-D float64 array of shape ``(n, 3)``."""
-    pts = np.asarray(points, dtype=np.float64)
+    try:
+        pts = np.asarray(points, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise InputError("points [m] must be finite numbers with shape (n, 3).") from exc
+    if not np.all(np.isfinite(pts)):
+        raise InputError("points [m] must be finite numbers with shape (n, 3).")
     if pts.ndim != 2 or pts.shape[1] != 3:
         raise InputError(f"points must have shape (n, 3), got {pts.shape}.")
     return pts
@@ -201,6 +209,8 @@ class _SharpEdgedGust:
         )
 
     def __call__(self, points: np.ndarray, t: float) -> np.ndarray:
+        if self._condition is not None:
+            check_flight_condition_values(self._condition)
         pts = _check_points(points)
         t_val = _validate_finite_float(t, "t")
         if self._V_inf is not None:
@@ -264,6 +274,8 @@ class _OneMinusCosineGust:
         )
 
     def __call__(self, points: np.ndarray, t: float) -> np.ndarray:
+        if self._condition is not None:
+            check_flight_condition_values(self._condition)
         pts = _check_points(points)
         t_val = _validate_finite_float(t, "t")
         if self._V_inf is not None:

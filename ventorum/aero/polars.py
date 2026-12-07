@@ -15,6 +15,7 @@ from pathlib import Path
 import numpy as np
 
 from ventorum.core.datatypes import TabulatedAirfoil
+from ventorum.utils.validation import _finite_value, validate_airfoil
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -68,16 +69,19 @@ def load_xfoil_polar(filepath: str | Path) -> TabulatedAirfoil:
                 cols = stripped.split()
                 if len(cols) >= 5:
                     try:
-                        alphas.append(float(cols[0]))
-                        cls.append(float(cols[1]))
-                        cds.append(float(cols[2]))
-                        cms.append(float(cols[4]))
-                    except ValueError:
-                        continue
+                        row = [float(cols[i]) for i in (0, 1, 2, 4)]
+                    except ValueError as exc:
+                        raise ValueError(f"{filepath.name}: polar data row has invalid alpha [deg], Cl [-], Cd [-] or Cm [-].") from exc
+                    alphas.append(row[0])
+                    cls.append(row[1])
+                    cds.append(row[2])
+                    cms.append(row[3])
 
     # XFOIL writes the points in the order it ran them (for example two
     # sweeps from alpha = 0), so sort them. TabulatedAirfoil merges repeated alphas.
     order = np.argsort(np.array(alphas, dtype=float), kind="stable")
+    validate_airfoil(TabulatedAirfoil(alpha=np.radians(alphas), Cl_data=cls, Cd_data=cds, Cm_data=cms),
+                     f"{filepath.name}: polar data")
     return TabulatedAirfoil(
         name=name,
         alpha=np.radians(np.array(alphas, dtype=float)[order]),
@@ -148,6 +152,8 @@ def load_csv_polar(
             warnings.warn(f"{filepath}: no {cm_col!r} column; the section pitching moment is taken as zero.",
                           RuntimeWarning, stacklevel=2)
 
+    validate_airfoil(TabulatedAirfoil(alpha=alphas, Cl_data=data[cl_col], Cd_data=data[cd_col], Cm_data=cm_arr),
+                     f"{filepath.name}: polar data")
     order = np.argsort(alphas)
     return TabulatedAirfoil(
         name=filepath.stem,
@@ -188,6 +194,9 @@ def blend_tabulated(
         when an input polar with a weight above 0 bridges a gap there. The
         mask is None when no interval is marked.
     """
+    _finite_value("weight [-]", weight)
+    if not 0.0 <= weight <= 1.0:
+        raise ValueError(f"weight={weight!r} [-] must be in [0, 1].")
     w = float(np.clip(weight, 0.0, 1.0))
     a1_min, a1_max = float(af1.alpha.min()), float(af1.alpha.max())
     a2_min, a2_max = float(af2.alpha.min()), float(af2.alpha.max())
