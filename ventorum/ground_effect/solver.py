@@ -253,7 +253,11 @@ def find_bank_strike_limit(
     rp = np.asarray(ref_point, dtype=float)
     # Height of the reference point at zero bank, in this height convention.
     gp0, probe = place_ground(aircraft, settings, h, alpha, beta, 0.0, rp, height_ref)
-    pts = probe.all_points()
+    # The nodes of the chordwise vortex legs (cambered and flapped strips)
+    # count as geometry, as in the strike check of the solve.
+    pts = np.vstack([probe.all_points()] + [np.asarray(n).reshape(-1, 3)
+                                            for n in (getattr(probe, "a_kink", None), getattr(probe, "b_kink", None))
+                                            if n is not None and np.size(n)])
     h_rp = float(gp0.height(rp[None, :])[0])
 
     def margin(phi_deg: float) -> float:
@@ -264,18 +268,61 @@ def find_bank_strike_limit(
             best = min(best, float(np.min(gp.height(pts))))
         return best
 
+    def bisect(lo: float, hi: float) -> float:
+        while hi - lo > tol_deg:
+            mid = 0.5 * (lo + hi)
+            if margin(mid) > 0.0:
+                lo = mid
+            else:
+                hi = mid
+        return 0.5 * (lo + hi)
+
     if margin(0.0) <= 0.0:
         return 0.0
-    if margin(max_bank_deg) > 0.0:
-        return float(max_bank_deg)
-    lo, hi = 0.0, float(max_bank_deg)
-    while hi - lo > tol_deg:
-        mid = 0.5 * (lo + hi)
-        if margin(mid) > 0.0:
-            lo = mid
-        else:
-            hi = mid
-    return 0.5 * (lo + hi)
+    found = margin(max_bank_deg) <= 0.0
+    phi = bisect(0.0, float(max_bank_deg)) if found else float(max_bank_deg)
+    # The clearance need not fall monotonically with the bank (a point below
+    # the pivot can touch the ground and rise again), so the search above can
+    # miss an earlier contact. The height of each point is a sinusoid of the
+    # bank angle, h_rp + a cos(phi) + b sin(phi), so its first contact has a
+    # closed form; an earlier contact than the search result is returned.
+    first = _first_sinusoid_contact(probe, pts, h_rp, alpha, beta, rp, float(max_bank_deg))
+    if first is not None and first < phi - tol_deg:
+        return first
+    return phi
+
+
+def _first_sinusoid_contact(probe, pts: np.ndarray, h_rp: float, alpha: float, beta: float,
+                            rp: np.ndarray, max_bank_deg: float) -> float | None:
+    """Return the first bank angle [deg] in (0, max_bank_deg] at which a point of *pts* touches the ground.
+
+    The ground turns about the free stream with the reference point at the
+    height *h_rp* [m], so the height of each point is ``h_rp + a cos(phi) +
+    b sin(phi)`` [m] for each bank direction; *a* and *b* come from the
+    heights at 0 and 90 deg. Returns None when no point touches in the
+    range, or when the heights are not of this form (checked at 37 deg).
+    """
+    best = None
+    for sgn in (1.0, -1.0):
+        h_of = [make_ground_plane(probe, h_rp, alpha, beta, sgn * np.radians(d), ref_point=rp,
+                                  height_ref="ref").height(pts) for d in (0.0, 90.0, 37.0)]
+        a = h_of[0] - h_rp
+        b = h_of[1] - h_rp
+        t = np.radians(37.0)
+        if not np.allclose(h_rp + a * np.cos(t) + b * np.sin(t), h_of[2], rtol=1e-9, atol=1e-9):
+            return None
+        r = np.hypot(a, b)
+        ok = r >= h_rp
+        if not np.any(ok):
+            continue
+        delta = np.arctan2(b[ok], a[ok])
+        half = np.arccos(np.clip(-h_rp / r[ok], -1.0, 1.0))
+        roots = np.concatenate([delta - half, delta + half]) % (2.0 * np.pi)
+        roots = np.degrees(roots[(roots > 0.0) & (roots <= np.radians(max_bank_deg))])
+        if roots.size:
+            cand = float(np.min(roots))
+            best = cand if best is None else min(best, cand)
+    return best
 
 
 def ground_frame_maps(gp: GroundPlane, condition: FlightCondition, h: float):

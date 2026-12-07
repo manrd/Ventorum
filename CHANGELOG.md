@@ -51,6 +51,12 @@ a minor version can change a public interface.
 - The ground-strike check of the lattice solvers includes the nodes of the chordwise vortex legs of cambered
   and flapped strips (`a_kink`, `b_kink`). Before, a case with such a node below the ground plane was solved
   instead of refused. The reported clearance and the ground placement do not change.
+- RESULT CHANGE (only where the clearance is not monotonic in bank). The bank strike limit of the
+  ground-effect analysis is the first contact. Before, the search tested the end of the range first and
+  could report no contact up to the limit when a point below the pivot touched the ground at a small bank and
+  rose again. Cases with a monotonic clearance keep their value. The search now also includes the nodes of
+  the chordwise vortex legs of cambered and flapped strips (RESULT CHANGE for such strips: the limit can be
+  smaller), and a narrow contact between whole degrees is found from the closed form of the point heights.
 
 ## [0.7.1] - 2026-12-07
 
