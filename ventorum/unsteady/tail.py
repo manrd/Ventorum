@@ -10,7 +10,7 @@ Mathematical derivation
 -----------------------
 Consider one wake strip starting at corners ``(p_L, p_R)`` [m] and extending
 along the unit wake direction ``d`` [-] for ``xi in [0, inf)`` with harmonic
-ring (doublet) circulation
+ring (doublet) circulation::
 
     Gamma_tail(xi) = Gamma_0 exp(-i kappa xi),    kappa = omega / V_inf = 2 k / c_ref [1/m].
 
@@ -29,7 +29,7 @@ three parts (per unit ``Gamma_0``):
    and this segment cancels the trailing segment of the last discrete wake ring.
 2. **Two semi-infinite oscillatory trailing filaments** along ``+d`` from ``p_R``
    (strength ``+exp(-i kappa xi)``) and ``p_L`` (strength ``-exp(-i kappa xi)``).
-   With ``r_e = P - p_e``, ``a_e = -(r_e . d)`` and ``rho_e^2 = |d x r_e|^2``:
+   With ``r_e = P - p_e``, ``a_e = -(r_e . d)`` and ``rho_e^2 = |d x r_e|^2``::
 
        v_trail,e(P) = +/- (1 / 4 pi) (d x r_e) int_0^inf exp(-i kappa xi) / ((xi + a_e)^2 + rho_e^2)^(3/2) dxi.
 
@@ -37,7 +37,7 @@ three parts (per unit ``Gamma_0``):
 3. **Continuous oscillatory shed vorticity sheet** of density
    ``gamma_shed(xi) = dGamma_tail/dxi = -i kappa exp(-i kappa xi)`` along the
    unit span vector ``u_s = (p_R - p_L) / |p_R - p_L|``. Integrating along the
-   span segment analytically at fixed ``xi`` yields
+   span segment analytically at fixed ``xi`` yields::
 
        v_span(P) = (-i kappa / 4 pi) int_0^inf exp(-i kappa xi) (v_0 - xi v_1)
                    * [ (-t_R + xi (d . u_s)) / rad_R(xi) - (-t_L + xi (d . u_s)) / rad_L(xi) ]

@@ -46,7 +46,7 @@ mesh does not depend on the input points.
   deflections the hinge-line joint on the compressed side can be a very
   short panel between two corners of about 90 deg, and the inserted
   hinge-station points can make short panels next to the input points.
-* "merge": nodes in the hinge zone (|x - x_hinge| < 0.05 chord units,
+* "merge": nodes in the hinge zone (``abs(x - x_hinge) < 0.05`` chord units,
   never the trailing-edge or the leading-edge nodes) are removed by two
   rules. Rule 1: no panel with a removable end is shorter than 0.5 times
   the mean length of its two neighbour panels; of the two ends of a
@@ -450,7 +450,7 @@ def deflect_plain_flap(coords: np.ndarray, x_hinge: float, deflection: float,
         Hinge chord station [chord units], in (0.05, 0.98).
     deflection : float
         Flap deflection [deg], positive when the trailing edge moves
-        down. Values satisfy |deflection| <= 60.
+        down. Values satisfy ``abs(deflection) <= 60``.
     y_hinge : float
         Hinge height as a fraction [-] of the local thickness at
         ``x_hinge``, from the lower surface (0) to the upper surface
@@ -676,7 +676,7 @@ def _merge_hinge_nodes(out: np.ndarray, xh: float, protect: tuple[int, ...] = ()
 
     The kept nodes do not move.
 
-    The removable nodes lie in the hinge zone |x - xh| < 0.05 [chord
+    The removable nodes lie in the hinge zone ``abs(x - xh) < 0.05`` [chord
     units]; the trailing-edge nodes and the leading-edge node are never
     removed. Two rules apply in turn until neither removes a node:
 

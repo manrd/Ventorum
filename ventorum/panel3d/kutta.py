@@ -226,7 +226,7 @@ def solve_pressure_kutta(
     max_iter : int, default=20
         Maximum Newton steps.
     tol : float, default=1e-6
-        Convergence threshold on max |delta Cp| [-].
+        Convergence threshold on ``max abs(delta Cp)`` [-].
     rates : bool, default=False
         True when the condition has a body rate. Cp then includes the
         kinematic term of the rotating body (see

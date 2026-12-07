@@ -8,6 +8,11 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Documentation
+
+- Add the airfoil, 2D panel, boundary-layer, viscous, 3D panel, unsteady and MDO
+  subpackages to the API reference. Fix docstring markup and duplicate object entries.
+
 ## [0.7.2] - 2026-12-07
 
 Fixes from a review of the whole package by several reviewers (night of 2026-12-07). Each fix has a regression

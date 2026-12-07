@@ -210,7 +210,7 @@ class PanelResult:
     kutta_iters : int
         Number of pressure Kutta Newton updates performed.
     kutta_residual : float
-        Final max |delta Cp| at the trailing-edge pairs [-]: the pressure
+        Final ``max abs(delta Cp)`` at the trailing-edge pairs [-]: the pressure
         jump between the upper and the lower trailing-edge panels. For the
         "morino" option it is a diagnostic only: the Morino condition sets
         the doublet jump, not the pressure jump, so this value does not go
@@ -484,10 +484,6 @@ class PanelSolver:
 
     Attributes
     ----------
-    factorization_count : int
-        Number of dense LU factorizations done so far (CPU or device),
-        including the factorizations of the full-mesh solve that a half
-        mesh uses for asymmetric configurations in ground effect.
     wake_length : float
         Wake length in m.
     gradient_stencil_stats : dict
@@ -723,7 +719,11 @@ class PanelSolver:
 
     @property
     def factorization_count(self) -> int:
-        """Number of dense LU factorizations done so far [-]."""
+        """Number of dense LU factorizations done so far (CPU or device) [-].
+
+        Include the factorizations of the full-mesh solve that a half mesh
+        uses for asymmetric configurations in ground effect.
+        """
         sub = self._full_solver.factorization_count if self._full_solver is not None else 0
         return int(self._own_factorizations + sub)
 

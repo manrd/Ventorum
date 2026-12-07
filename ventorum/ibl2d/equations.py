@@ -70,7 +70,7 @@ def _inv_log_mean(u1: Dual, u2: Dual) -> Dual:
     """Return ln(u2/u1) / (u2 - u1), the inverse logarithmic mean of u.
 
     The series ln(1 + x)/x = 1 - x/2 + x^2/3 - x^3/4 + x^4/5 is used for
-    |x| < 1e-3 with x = u2/u1 - 1.
+    ``abs(x) < 1e-3`` with ``x = u2/u1 - 1``.
     """
     xp = u1.xp
     a = u1.val
