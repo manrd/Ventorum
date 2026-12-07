@@ -264,18 +264,28 @@ def find_bank_strike_limit(
             best = min(best, float(np.min(gp.height(pts))))
         return best
 
+    def bisect(lo: float, hi: float) -> float:
+        while hi - lo > tol_deg:
+            mid = 0.5 * (lo + hi)
+            if margin(mid) > 0.0:
+                lo = mid
+            else:
+                hi = mid
+        return 0.5 * (lo + hi)
+
     if margin(0.0) <= 0.0:
         return 0.0
-    if margin(max_bank_deg) > 0.0:
-        return float(max_bank_deg)
-    lo, hi = 0.0, float(max_bank_deg)
-    while hi - lo > tol_deg:
-        mid = 0.5 * (lo + hi)
-        if margin(mid) > 0.0:
-            lo = mid
-        else:
-            hi = mid
-    return 0.5 * (lo + hi)
+    found = margin(max_bank_deg) <= 0.0
+    phi = bisect(0.0, float(max_bank_deg)) if found else float(max_bank_deg)
+    # The clearance need not fall monotonically with the bank (a point below
+    # the pivot can touch the ground and rise again), so the search above can
+    # miss an earlier contact. Check a 1 deg grid below the result and search
+    # again in the first grid interval that ends at a contact.
+    grid = np.arange(1.0, phi, 1.0)
+    for g_lo, g_hi in zip(np.concatenate([[0.0], grid[:-1]]), grid):
+        if margin(float(g_hi)) <= 0.0:
+            return bisect(float(g_lo), float(g_hi))
+    return phi
 
 
 def ground_frame_maps(gp: GroundPlane, condition: FlightCondition, h: float):

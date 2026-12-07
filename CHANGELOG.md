@@ -8,6 +8,13 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Fixed
+
+- RESULT CHANGE (only where the clearance is not monotonic in bank). The bank strike limit of the
+  ground-effect analysis is the first contact. Before, the search tested the end of the range first and
+  could report no contact up to the limit when a point below the pivot touched the ground at a small bank and
+  rose again. Cases with a monotonic clearance keep their value.
+
 ## [0.7.1] - 2026-12-07
 
 ### Added
