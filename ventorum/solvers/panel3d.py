@@ -565,6 +565,23 @@ def _strip_onset_speed(condition: FlightCondition, points: np.ndarray, ref_point
     return np.linalg.norm(u, axis=1)
 
 
+def _strip_moment_points(solver):
+    """Return panel area centroids [m] without round-off changes on parallelograms.
+
+    A triangle or parallelogram has its area centroid at the collocation
+    point. Keep the original bits there. Compare opposite edges within
+    coordinate round-off to include translated and rotated panels.
+    """
+    corners = solver.body_verts
+    scale = np.max(np.abs(corners), axis=(1, 2))
+    tol = 8.0 * np.finfo(float).eps * scale
+    opposite = (corners[:, 1] - corners[:, 0]) - (corners[:, 2] - corners[:, 3])
+    parallelogram = np.max(np.abs(opposite), axis=1) <= tol
+    triangle = np.all(corners[:, 2] == corners[:, 3], axis=1)
+    return np.where((parallelogram | triangle)[:, None], solver.centroids,
+                    solver._moment_points[:len(solver.areas)])
+
+
 def _spanwise_results_batch(solver, panel_results, conditions, strip_maps, metadata):
     """Integrate all strips and conditions with one shared incidence matrix.
 
@@ -594,7 +611,7 @@ def _spanwise_results_batch(solver, panel_results, conditions, strip_maps, metad
     owner = np.zeros(len(solver.areas), dtype=int)
     owner[col] = row
     quarter_chords = np.asarray(quarter_chords, dtype=float).reshape(-1, 3)
-    arm = solver.centroids - quarter_chords[owner]
+    arm = _strip_moment_points(solver) - quarter_chords[owner]
     out = [[] for _ in conditions]
     size = max(1, panel_solver_module._CONDITION_BATCH_BYTES // solver._condition_bytes())
     for start in range(0, len(conditions), size):
@@ -687,7 +704,7 @@ def _spanwise_reference(solver, p_res, cond, surface_strip_maps, surface_geom_me
     cp_arr = p_res.cp
     areas = solver.areas
     normals = solver.normals
-    centroids = solver.centroids
+    centroids = _strip_moment_points(solver)
 
     # Panel pressure forces in geometry axes: dF = -Cp * q_inf * Area * n
     dF_panel = -cp_arr[:, None] * areas[:, None] * normals * q_inf

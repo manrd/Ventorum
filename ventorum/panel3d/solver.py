@@ -1322,7 +1322,7 @@ class PanelSolver:
         src, dst, n_edges = crossing["crossing_pairs"][0]
         raise ValidityError(
             f"The wake of 3D panel component {src} touches or passes through component {dst} "
-            f"({n_edges} panel edges of component {dst} touch or cross the wake sheet; the "
+            f"({n_edges} body or wake edges touch or cross the other surface; the "
             "component index is the order of the surfaces in the aircraft). The 3D panel "
             "method sheds a rigid flat wake (along the body x axis in free air, along the free "
             "stream in ground effect). A wake sheet inside a closed surface makes the potential "
@@ -2444,17 +2444,27 @@ class PanelSolver:
         results: list[PanelResult | None] = [None] * len(conds)
         for key, indices in groups.items():
             wake_dir, gp = meta[key]
-            if self.mesh.half and not self._symmetric_config(wake_dir, gp):
-                # The wake or the ground breaks the y = 0 symmetry: full mesh.
+            full_indices = []
+            if self.mesh.half:
+                if not self._symmetric_config(wake_dir, gp):
+                    full_indices = indices
+                elif float(self.ref_point[1]) != 0.0:
+                    # Offset roll and yaw onsets contain both parities.
+                    # Use the existing full solve for these conditions only.
+                    full_indices = [i for i in indices if conds[i].p != 0.0 or conds[i].r != 0.0]
+            if full_indices:
                 sub = self._full_mesh_solver()
                 sub_res = sub.solve_conditions(
-                    [conds[i] for i in indices], grounds=[gp] * len(indices)
+                    [conds[i] for i in full_indices], grounds=[gp] * len(full_indices)
                 )
                 self._factors_dropped += sub._factors_dropped
                 self._configurations_evicted += sub._configurations_evicted
-                for idx, res in zip(indices, sub_res):
+                for idx, res in zip(full_indices, sub_res):
                     results[idx] = self._to_half(res)
-                continue
+                full_set = set(full_indices)
+                indices = [i for i in indices if i not in full_set]
+                if not indices:
+                    continue
             cfg = self._configs.get(key)
             if cfg is None:
                 cfg = self._new_config(key, wake_dir, gp)

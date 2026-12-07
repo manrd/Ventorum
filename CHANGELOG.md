@@ -8,6 +8,16 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Fixed
+
+- RESULT CHANGE (strip moments on non-parallelogram panels). The 3D panel solver uses the panel
+  area centroid for each strip force arm. Strip pitching moments now rebuild the total pitching
+  moment. Total loads do not change.
+- The low-level 3D panel solver uses the full mesh for roll or yaw rates about a reference point
+  outside the symmetry plane. The pressures and loads now include both onset symmetries.
+- The 3D panel wake check tests edges in both directions and includes coplanar overlap. It now
+  refuses a narrow wake that passes through the interiors of another component's panels.
+
 ## [0.7.2] - 2026-12-07
 
 Fixes from a review of the whole package by several reviewers (night of 2026-12-07). Each fix has a regression
