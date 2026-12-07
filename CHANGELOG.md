@@ -8,6 +8,14 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Fixed
+
+- `combine_error_bars` refuses a layer 1 and a layer 2 of different solvers (the two results must come
+  from the same case).
+- Documents: the theory page of the time domain gives the full alpha-step input
+  `V_inf cos(beta) lift_direction(alpha) delta_alpha`; the OpenMDAO guide and docstring say that float32 is
+  the default precision also on a machine with no GPU.
+
 ## [0.7.1] - 2026-12-07
 
 ### Added
