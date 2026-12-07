@@ -33,6 +33,10 @@ a minor version can change a public interface.
   `settings.single.<class>.threads` or `settings.batch_threads`) stopped a valid solve with `ValueError` or
   `OverflowError`. It now gives one warning and the default (all cores), as the worker counts of the profile
   already did. Valid counts are unchanged.
+### Changed
+
+- CI also runs the two airfoil examples. The wheel test checks that both compiled kernel modules have OpenMP and
+  runs one vortex-lattice solve with the installed wheel.
 
 ## [0.7.2] - 2026-12-07
 

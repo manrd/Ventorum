@@ -107,7 +107,8 @@ manylinux-x86_64-image = "manylinux_2_28"
 test-requires = ["pytest>=7.0,<10"]
 before-test = 'python -m pip install "torch>=2.2,<3" --index-url https://download.pytorch.org/whl/cpu'
 test-command = [
-    'python -c "import ventorum; from ventorum.aero import vortex_cython, vortex_vjp_cython; assert vortex_cython.openmp_enabled(); print(ventorum.__version__)"',
+    'python -c "import ventorum; from ventorum.aero import vortex_cython, vortex_vjp_cython; assert vortex_cython.openmp_enabled(); assert vortex_vjp_cython.openmp_enabled(); print(ventorum.__version__)"',
+    '''python -c "import ventorum as vt; w = vt.LiftingSurface(name='W', semi_span=5.0, sections=[vt.WingSection(y_frac=0.0, chord=1.0), vt.WingSection(y_frac=1.0, chord=1.0)]); r = vt.analyze(vt.Aircraft(surfaces=[w]), alpha_deg=4.0, settings=vt.SolverSettings(solver_type='vlm', n_panels=8)); assert 0.25 < r.totals.CL < 0.4, r.totals.CL; print(r.totals.CL)"''',
     'python -m pytest -q --import-mode=importlib "{project}/tests/test_naca.py"',
 ]
 environment = { NUMBA_NUM_THREADS = "4", OMP_NUM_THREADS = "4", MKL_NUM_THREADS = "4", OPENBLAS_NUM_THREADS = "4", MPLBACKEND = "Agg", CUDA_VISIBLE_DEVICES = "-1" }
