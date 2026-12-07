@@ -1,0 +1,2 @@
+include CITATION.cff .zenodo.json
+recursive-include ventorum *.pyx
