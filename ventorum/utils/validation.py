@@ -25,6 +25,7 @@ from ventorum.core.datatypes import (
     SolverSettings,
     TabulatedAirfoil,
     WingSection,
+    _reject_boolean_numbers,
 )
 from ventorum.core.errors import InputError
 
@@ -57,6 +58,8 @@ MIN_SPEED_M_S = 0.1
 
 def _is_finite_number(value: object) -> bool:
     """Return True when *value* is a finite number."""
+    if isinstance(value, (bool, np.bool_)):
+        return False
     try:
         return math.isfinite(float(value))
     except (TypeError, ValueError):
@@ -65,6 +68,7 @@ def _is_finite_number(value: object) -> bool:
 
 def _finite_value(label: str, value: float) -> float:
     """Return ``float(value)``; raise ``InputError`` naming *label* when it is not finite."""
+    _reject_boolean_numbers(value, label)
     if not _is_finite_number(value):
         raise InputError(f"{label}: value={value!r} is not a finite number.")
     return float(value)
@@ -92,13 +96,14 @@ def _check_angle(label: str, value: float) -> float:
 
 def _check_int(label: str, value: int) -> int:
     """Return ``int(value)``; refuse ``bool`` and non-integers, naming *label*."""
-    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Integral):
         raise InputError(f"{label}: value={value!r} must be an integer (bool is refused).")
     return int(value)
 
 
 def _finite_table(label: str, value: object) -> np.ndarray:
     """Return *value* as a float array; refuse non-numbers and non-finite values, naming *label*."""
+    _reject_boolean_numbers(value, label)
     try:
         arr = np.asarray(value, dtype=float)
     except (TypeError, ValueError) as exc:
@@ -110,6 +115,25 @@ def _finite_table(label: str, value: object) -> np.ndarray:
             f"{label}: {int(np.count_nonzero(bad))} value(s) are not finite (first: {first!r})."
         )
     return arr
+
+
+def _check_boolean(label: str, value: object) -> None:
+    """Require a Python or numpy boolean, naming *label*."""
+    if not isinstance(value, (bool, np.bool_)):
+        raise InputError(f"{label}: value={value!r} must be a boolean (True or False).")
+
+
+def _check_mach_value(value: object) -> None:
+    """Check a stated Mach number [-], including one changed after construction."""
+    if value is None:
+        return
+    _finite_value("mach", value)
+    try:
+        valid = 0.0 <= value < 1.0
+    except TypeError:
+        valid = False
+    if not valid:
+        raise InputError(f"mach={value!r} must be a finite number with 0 <= mach < 1 (subsonic).")
 
 
 def validate_airfoil(airfoil: object, label: str) -> None:
@@ -146,6 +170,7 @@ def validate_airfoil(airfoil: object, label: str) -> None:
             )
     elif isinstance(airfoil, TabulatedAirfoil):
         tag = f"{label}: tabulated airfoil {airfoil.name!r}"
+        _reject_boolean_numbers(airfoil.Re, f"{tag}: Re")
         for name in ("alpha", "Cl_data", "Cd_data", "Cm_data", "Cl_circulation_data"):
             value = getattr(airfoil, name)
             if value is not None:
@@ -194,16 +219,29 @@ def validate_section(sec: WingSection, idx: int, surface_name: str) -> None:
 
 def validate_surface(surf: LiftingSurface) -> None:
     """Check a :class:`LiftingSurface` for completeness and consistency."""
+    for name in ("is_symmetric", "mirror_y"):
+        _check_boolean(f"[{surf.name}] {name}", getattr(surf, name))
+    for control in surf.controls:
+        tag = f"[{surf.name}] control {control.name!r}"
+        _check_boolean(f"{tag}: symmetric", control.symmetric)
+        for name in ("eta_start", "eta_end", "hinge_x_c", "deflection"):
+            _reject_boolean_numbers(getattr(control, name), f"{tag}: {name}")
+    if surf.node_displacements is not None:
+        for name in ("le", "te", "eta"):
+            _reject_boolean_numbers(
+                getattr(surf.node_displacements, name), f"[{surf.name}] node_displacements.{name}"
+            )
     _check_length(f"[{surf.name}] semi_span", surf.semi_span)
     if surf.semi_span < MIN_SPAN_M:
         raise InputError(
             f"[{surf.name}] semi_span={surf.semi_span} m must be >= {MIN_SPAN_M:g} m."
         )
+    _reject_boolean_numbers(surf.position, f"[{surf.name}] position")
     try:
-        position = np.asarray(surf.position, dtype=float)
+        position = np.asarray(surf.position, dtype=float).reshape(3)
     except (TypeError, ValueError) as exc:
         raise InputError(
-            f"[{surf.name}] position={surf.position!r} is not a number array."
+            f"[{surf.name}] position={surf.position!r} must be 3 finite numbers [m]."
         ) from exc
     for k, comp in enumerate(np.ravel(position)):
         _check_length(f"[{surf.name}] position[{k}]", float(comp))
@@ -322,6 +360,7 @@ def validate_aircraft(ac: Aircraft) -> None:
                 "directions: the coefficients scale with 1/S_ref. Check the unit of S_ref (m^2)."
             )
     if ac.ref_point is not None:
+        _reject_boolean_numbers(ac.ref_point, f"Aircraft '{ac.name}': ref_point")
         try:
             ref = np.asarray(ac.ref_point, dtype=float).reshape(3)
         except (TypeError, ValueError) as exc:
@@ -376,6 +415,7 @@ def check_flight_condition_values(fc: FlightCondition) -> None:
     if fc.rho <= 0:
         raise InputError(f"rho={fc.rho} must be > 0.")
     if fc.h is not None:
+        _reject_boolean_numbers(fc.h, "h")
         if not _is_finite_number(fc.h):
             raise InputError(f"Height h={fc.h} is not a finite number.")
         if fc.h <= 0:
@@ -384,6 +424,7 @@ def check_flight_condition_values(fc: FlightCondition) -> None:
             raise InputError(
                 f"Height h={fc.h} m is above the size limit {LENGTH_LIMIT_M:g} m."
             )
+    _check_mach_value(fc.mach)
     from ventorum.core.trust import check_mach_scope
     check_mach_scope(fc)
 
@@ -496,6 +537,10 @@ def validate_solver_settings(ss: SolverSettings) -> None:
     ss.n_panels = _check_int("n_panels", ss.n_panels)
     if ss.n_panels < 4:
         raise InputError(f"n_panels={ss.n_panels} must be >= 4.")
+    ss.max_iterations = _check_int("max_iterations", ss.max_iterations)
+    if ss.max_iterations < 1:
+        raise InputError(f"max_iterations={ss.max_iterations} must be a positive integer.")
+    _reject_boolean_numbers(ss.panel_wake_length, "panel_wake_length")
     n_chord = getattr(ss, "n_chord", None)
     if n_chord is not None:
         ss.n_chord = _check_int("n_chord", n_chord)

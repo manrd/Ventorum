@@ -23,6 +23,22 @@ from typing import Any, ClassVar, Literal
 import numpy as np
 
 from ventorum.core.constants import RHO_SL
+from ventorum.core.errors import InputError
+
+
+def _reject_boolean_numbers(value: Any, label: str) -> None:
+    """Refuse booleans in numeric input before array conversion loses their type."""
+    if isinstance(value, (bool, np.bool_)):
+        raise InputError(f"{label}: expected numbers, not booleans.")
+    if isinstance(value, np.ndarray):
+        if value.dtype.kind == "b":
+            raise InputError(f"{label}: expected numbers, not booleans.")
+        if value.dtype.kind == "O":
+            for item in value.flat:
+                _reject_boolean_numbers(item, label)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _reject_boolean_numbers(item, label)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -192,6 +208,8 @@ class TabulatedAirfoil:
 
     def clone(self) -> TabulatedAirfoil:
         """Fast explicit clone avoiding reflection."""
+        for name in ("alpha", "Cl_data", "Cd_data", "Cm_data", "Cl_circulation_data"):
+            _reject_boolean_numbers(getattr(self, name), f"airfoil {self.name!r}: {name}")
         inst = TabulatedAirfoil(
             name=self.name,
             alpha=_copy_table(self.alpha),
@@ -727,6 +745,8 @@ class NodeDisplacements:
     eta: np.ndarray | None = None
 
     def __post_init__(self) -> None:
+        for name in ("le", "te", "eta"):
+            _reject_boolean_numbers(getattr(self, name), f"node_displacements.{name}")
         object.__setattr__(self, "le", np.asarray(self.le, dtype=float))
         object.__setattr__(self, "te", np.asarray(self.te, dtype=float))
         if self.eta is not None:
@@ -734,6 +754,8 @@ class NodeDisplacements:
 
     def clone(self) -> NodeDisplacements:
         """Fast explicit clone."""
+        for name in ("le", "te", "eta"):
+            _reject_boolean_numbers(getattr(self, name), f"node_displacements.{name}")
         return NodeDisplacements(
             le=np.asarray(self.le, dtype=float).copy(),
             te=np.asarray(self.te, dtype=float).copy(),
@@ -884,6 +906,7 @@ class LiftingSurface:
 
     def clone(self) -> LiftingSurface:
         """Fast explicit clone."""
+        _reject_boolean_numbers(self.position, f"[{self.name}] position")
         return LiftingSurface(
             name=self.name,
             semi_span=self.semi_span,
@@ -968,6 +991,7 @@ class Aircraft:
 
     def clone(self) -> Aircraft:
         """Fast explicit clone."""
+        _reject_boolean_numbers(self.ref_point, "ref_point")
         out = Aircraft(
             name=self.name,
             surfaces=[surf.clone() for surf in self.surfaces],
@@ -1252,11 +1276,9 @@ class FlightCondition:
     mach: float | None = None  # Mach number [-] (0 <= mach < 1; solvers refuse mach >= 0.7)
 
     def __post_init__(self) -> None:
-        if self.mach is not None:
-            if not (0.0 <= self.mach < 1.0):
-                raise ValueError(
-                    f"mach must satisfy 0 <= mach < 1 (subsonic), got {self.mach}."
-                )
+        from ventorum.utils.validation import _check_mach_value
+
+        _check_mach_value(self.mach)
 
     @property
     def phi_deg(self) -> float:
@@ -2118,6 +2140,9 @@ def _airfoil_from_dict(d: dict) -> AirfoilType:
             Cd0=d.get("Cd0", 0.0),
             Cm0=d.get("Cm0", 0.0),
         )
+    for key, name in (("alpha", "alpha"), ("Cl", "Cl_data"), ("Cd", "Cd_data"),
+                      ("Cm", "Cm_data"), ("Cl_circulation", "Cl_circulation_data")):
+        _reject_boolean_numbers(d.get(key), f"airfoil: {name}")
     gap = d.get("gap_mask")
     return TabulatedAirfoil(
         name=d.get("name", ""),
@@ -2237,8 +2262,10 @@ def aircraft_from_json(text: str) -> Aircraft:
     strict encoding) is also read.
     """
     data = json.loads(text, object_hook=_decode_json_object)
+    _reject_boolean_numbers(data.get("ref_point"), "ref_point")
     surfaces = []
     for sd in data["surfaces"]:
+        _reject_boolean_numbers(sd.get("position"), "position")
         sections = []
         for sec_d in sd["sections"]:
             sections.append(WingSection(
@@ -2265,9 +2292,9 @@ def aircraft_from_json(text: str) -> Aircraft:
         if nd_data is not None:
             eta_data = nd_data.get("eta")
             node_disp = NodeDisplacements(
-                le=np.asarray(nd_data["le"], dtype=float),
-                te=np.asarray(nd_data["te"], dtype=float),
-                eta=None if eta_data is None else np.asarray(eta_data, dtype=float),
+                le=nd_data["le"],
+                te=nd_data["te"],
+                eta=eta_data,
             )
         else:
             node_disp = None

@@ -8,6 +8,10 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Fixed
+
+- Input validation refuses non-boolean geometry and control flags, booleans in numeric fields, malformed surface positions, invalid changed Mach numbers, and non-positive or non-integer iteration limits. Direct solver calls apply the same settings checks as `analyze`. Errors name the field and the required form. Valid inputs keep the same results.
+
 ## [0.7.1] - 2026-12-07
 
 ### Added
