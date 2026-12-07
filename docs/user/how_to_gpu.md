@@ -59,8 +59,11 @@ Each result states its device and precision: `result.details["device"]` is `"gpu
 | Linear lifting line | yes | yes |
 | Nonlinear lifting line | yes | yes |
 | Fourier lifting line | no (CPU) | no (CPU) |
+| 3D panel method (`"panel3d"`) | see the guide | yes (assembly with Warp kernels, dense solve with PyTorch; see [the 3D panel guide](how_to_panel3d)) |
+| Harmonic vortex rings (`dynamic_derivatives`) | the reduced frequencies of one call | yes (see [the dynamic-derivative guide](how_to_dynamic_derivatives)) |
+| Time-domain vortex rings (`time_response`, `free_flight`, `indicial_response`, the batch functions) | the cases of a batch run one after another | yes (see [the time-response guide](how_to_time_response)) |
 
-All of them in free air and in ground effect, symmetric or with sideslip or bank, with linear or tabulated airfoils. A batch with different kinds of cases (symmetric and not, in and out of ground effect) is split into groups, and each group is one GPU batch; a nonlinear sweep with continuation and mixed cases runs on the CPU.
+The lattice and lifting-line rows hold in free air and in ground effect, symmetric or with sideslip or bank, with linear or tabulated airfoils. A batch with different kinds of cases (symmetric and not, in and out of ground effect) is split into groups, and each group is one GPU batch; a nonlinear sweep with continuation and mixed cases runs on the CPU.
 
 These pipelines use the GPU batches:
 

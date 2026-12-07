@@ -18,6 +18,11 @@ a minor version can change a public interface.
   the perturbed cases of the stability tool; the stale derivative-matrix example output of the agent guide;
   the GPU condition of the CPU LU tuning step; the angle in the mesh-convergence caption of the verification
   report (now taken from the case). The environment-variable reference now lists `VENTORUM_GPU_CACHE_BYTES`.
+- Release review: the README lists the 3D panel solver, the 2D viscous section solver and all examples, its
+  ground-effect block runs alone, its links are absolute (they also work on a package index page), and the
+  install commands quote the extras. The GPU guide lists the 3D panel and vortex-ring solvers. The
+  environment reference lists `PYTORCH_NO_CUDA_MEMORY_CACHING`. The package metadata has project URLs,
+  Python 3.13 and a description of all methods.
 
 ## [0.7.2] - 2026-12-07
 

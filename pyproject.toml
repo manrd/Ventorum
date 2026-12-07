@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ventorum"
 version = "0.7.2"
-description = "Vortex-lattice and lifting-line aerodynamics for wings and aircraft in low-speed (incompressible) flow, with flat-ground effect"
+description = "Low-order aerodynamic solvers for wings and aircraft in incompressible flow, in free air and in flat-ground effect: lifting-line, vortex-lattice, 3D and 2D panel, and unsteady vortex-ring methods"
 authors = [
     {name = "Manuel Alejandro Rodriguez Diaz, PhD"}
 ]
@@ -19,6 +19,7 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Physics",
     "Intended Audience :: Science/Research",
 ]
@@ -30,6 +31,12 @@ dependencies = [
     "threadpoolctl>=3.1,<3.8",
     "torch>=2.2,<3",
 ]
+
+[project.urls]
+Homepage = "https://github.com/manrd/Ventorum"
+Repository = "https://github.com/manrd/Ventorum"
+Issues = "https://github.com/manrd/Ventorum/issues"
+Changelog = "https://github.com/manrd/Ventorum/blob/main/CHANGELOG.md"
 
 [project.scripts]
 ventorum-tune = "ventorum.hardware.__main__:main"
