@@ -437,9 +437,20 @@ def analyze_sweep(
 
     if settings is None:
         settings = SolverSettings(solver_type=solver or "auto", n_panels=n_panels, spacing=spacing)
-    elif solver is not None:
-        settings = settings.clone()
-        settings.solver_type = solver
+    else:
+        # The shorthand mesh arguments are not used when settings are given:
+        # refuse a value that differs from its default and from the settings.
+        if n_panels != 80 and n_panels != settings.n_panels:
+            raise InputError(
+                f"analyze_sweep: n_panels={n_panels!r} differs from settings.n_panels={settings.n_panels!r}. "
+                "Give the panel count in one place only: the settings are used, and n_panels would be ignored.")
+        if spacing != "auto" and spacing != settings.spacing:
+            raise InputError(
+                f"analyze_sweep: spacing={spacing!r} differs from settings.spacing={settings.spacing!r}. "
+                "Give the spacing in one place only: the settings are used, and spacing would be ignored.")
+        if solver is not None:
+            settings = settings.clone()
+            settings.solver_type = solver
     if use_symmetry is not None:
         settings = settings.clone()
         settings.use_symmetry = bool(use_symmetry)

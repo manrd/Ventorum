@@ -38,6 +38,16 @@ a minor version can change a public interface.
 - Documents: the theory page of the time domain gives the full alpha-step input
   `V_inf cos(beta) lift_direction(alpha) delta_alpha`; the OpenMDAO guide and docstring say that float32 is
   the default precision also on a machine with no GPU.
+- RESULT CHANGE (`Cn_trefftz` only). The Trefftz yaw diagnostic `Cn_trefftz` of a symmetric flow was set to 0
+  also about a moment reference off the plane y = 0 (vortex lattice, lifting lines and the half mesh of the
+  3D panel solver). It now keeps the arm of the drag: `-y_ref CDi / b_ref` for a symmetric wing. The false
+  near-field and far-field note of those cases goes away.
+- The ground-effect helpers refuse `solver_type="panel3d"` before the solve with a message that names
+  `ventorum.analyze` with `FlightCondition(h=...)`. Before, they solved and then stopped with `KeyError`.
+- The Fourier and 3D panel solvers refuse a symmetric surface whose root is off the plane y = 0, as the
+  lattice solvers do.
+- `analyze_sweep` refuses an `n_panels` or `spacing` argument that differs from the given settings (the
+  settings are used), as `analyze` does.
 
 ## [0.7.1] - 2026-12-07
 

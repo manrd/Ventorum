@@ -558,3 +558,27 @@ def validate_fourier_applicability(ac: Aircraft) -> None:
             f"(dihedral={np.degrees(surf.dihedral):.1f}°). "
             "Use 'vlm' instead."
         )
+
+
+def check_symmetric_root_on_plane(surf) -> None:
+    """Refuse a symmetric surface whose root is not on the plane y = 0.
+
+    A symmetric surface is mirrored about y = 0, so its root must lie on
+    that plane (the rule of the vortex lattice). The root position is
+    ``surf.position[1]`` [m].
+
+    Raises
+    ------
+    ValueError
+        If ``surf.is_symmetric`` is True and the root is off the plane.
+    """
+    if not getattr(surf, "is_symmetric", False):
+        return
+    y_root = float(np.asarray(surf.position, dtype=float).reshape(3)[1])
+    if abs(y_root) > 1e-9 * max(1.0, float(surf.semi_span)):
+        raise ValueError(
+            f"[{surf.name}] is symmetric, but its root is at y = {y_root:.4g} m, not on the plane "
+            "y = 0. A symmetric surface is mirrored about y = 0 and must start there. For a surface "
+            "off the plane (for example twin fins), set is_symmetric=False and add surf.mirrored() "
+            "to the aircraft as the left copy."
+        )

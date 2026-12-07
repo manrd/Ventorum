@@ -2166,7 +2166,10 @@ class PanelSolver:
         cy = _trefftz_side_batch(gamma, speed, lift, drag, self.S_ref, cfg.trefftz_segments)
         if self.mesh.half:
             symmetric = ~np.any(coeffs[:, list(_ASYM_COLS)] != 0.0, axis=1)
-            cn[symmetric] = 0.0
+            # The yaw moment of a symmetric flow is 0 only about a reference
+            # point on the plane y = 0 (off it, the drag has the arm y_ref).
+            if float(self.ref_point[1]) == 0.0:
+                cn[symmetric] = 0.0
             cy[symmetric] = 0.0
         up, lo = cfg.wake.wake_up, cfg.wake.wake_lo
         mu_w = mu[:, up] - mu[:, lo]
