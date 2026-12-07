@@ -131,7 +131,7 @@ from ventorum.panel3d.post import _condition_arrays
 from ventorum.panel3d.solver import PanelResult, PanelSolver
 from ventorum.solvers.base import BaseSolver
 from ventorum.solvers.lattice_base import LatticeSolver, as_aircraft
-from ventorum.utils.validation import check_flight_condition_values, validate_aircraft, validate_solver_settings
+from ventorum.utils.validation import check_flight_condition_values, validate_aircraft, validate_iteration_settings
 
 __all__ = ["PanelMethodSolver"]
 
@@ -1784,7 +1784,10 @@ class PanelMethodSolver(BaseSolver):
         study costs about ``1 + 2 (1.5**3 + 1.5**6)`` (about 30) times one
         base solve. It is off by default.
         """
-        validate_solver_settings(settings)
+        # The lattice mesh rule (n_panels >= 4, a spacing string) does not
+        # apply to the panel mesh; the iteration fields and the condition values
+        # are checked here.
+        validate_iteration_settings(settings)
         is_single = isinstance(condition, FlightCondition)
         cond_list: list[FlightCondition] = [condition] if is_single else list(condition)
         for cond in cond_list:

@@ -603,3 +603,25 @@ def validate_fourier_applicability(ac: Aircraft) -> None:
             f"(dihedral={np.degrees(surf.dihedral):.1f}°). "
             "Use 'vlm' instead."
         )
+
+
+def validate_iteration_settings(ss: SolverSettings) -> None:
+    """Check the iteration fields of *ss* that every solver uses.
+
+    ``max_iterations`` must be a positive integer and ``tolerance`` a
+    finite number > 0. The mesh fields are not checked here (the 3D panel
+    method has its own mesh rules).
+
+    Raises
+    ------
+    InputError
+        If a field is not valid; the message names the field.
+    """
+    _check_int("max_iterations", ss.max_iterations)
+    if ss.max_iterations < 1:
+        raise InputError(f"max_iterations={ss.max_iterations} must be a positive integer.")
+    if ss.tolerance is None:
+        raise InputError("tolerance=None is not valid; give a finite number > 0.")
+    _finite_value("tolerance", ss.tolerance)
+    if ss.tolerance <= 0:
+        raise InputError(f"tolerance={ss.tolerance} must be > 0.")
