@@ -144,10 +144,11 @@ def test_vlm_circular_wing_matches_kinner():
 
 
 @pytest.mark.parametrize("AR", [1.0, 2.0, 6.0, 20.0])
-def test_vlm_elliptic_wing_lift_slope_between_slender_wing_and_lifting_line(AR):
-    """Helmbold's formula is approximate (measured agreement 1 to 4 %); the VLM must
-    also stay below lifting-line theory and above zero-aspect-ratio slender-wing theory
-    at low aspect ratio."""
+def test_vlm_elliptic_wing_lift_slope_near_helmbold_and_below_lifting_line(AR):
+    """The VLM lift slope of an elliptic wing is within 5 % of Helmbold's formula (which is
+    approximate: measured agreement 1 to 4 %) and below Lanchester–Prandtl lifting-line theory.
+    No slender-wing lower bound is checked: at aspect ratio 1 and 2 the finite-angle VLM
+    slope is below the slender-wing value pi AR / 2."""
     ac = _elliptic(AR)
     res = vt.analyze(ac, settings=vt.SolverSettings(solver_type="vlm", n_panels=30, n_chord=8), alpha_deg=1.0)
     cla = res.totals.CL / np.sin(np.radians(1.0))

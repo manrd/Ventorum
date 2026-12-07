@@ -1068,11 +1068,12 @@ def test_any_nonzero_deflection_is_applied():
     solver refuses a very small deflection. A deflection of exactly zero
     changes nothing.
     """
-    def wing(defl, symmetric=True):
+    def wing(defl, symmetric=True, with_control=True):
+        controls = [vt.ControlSurface(name="c", eta_start=0.5, eta_end=1.0, deflection=defl, symmetric=symmetric)]
         return vt.LiftingSurface(
             semi_span=5.0,
             sections=[vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)],
-            controls=[vt.ControlSurface(name="c", eta_start=0.5, eta_end=1.0, deflection=defl, symmetric=symmetric)],
+            controls=controls if with_control else [],
             n_panels=8,
         )
 
@@ -1082,7 +1083,8 @@ def test_any_nonzero_deflection_is_applied():
 
     lat_zero = vt.build_lattice(vt.Aircraft(surfaces=[wing(0.0)]), n_chord=4)
     lat_tiny = vt.build_lattice(vt.Aircraft(surfaces=[wing(tiny)]), n_chord=4)
-    lat_clean = vt.build_lattice(vt.Aircraft(surfaces=[wing(0.0)]), n_chord=4)
+    lat_clean = vt.build_lattice(vt.Aircraft(surfaces=[wing(0.0, with_control=False)]), n_chord=4)
+    assert lat_zero.normal_bc.shape == lat_clean.normal_bc.shape
     assert np.array_equal(lat_zero.normal_bc, lat_clean.normal_bc)
     assert not np.array_equal(lat_tiny.normal_bc, lat_zero.normal_bc)
 

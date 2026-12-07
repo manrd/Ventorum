@@ -252,7 +252,8 @@ def test_ground_effect_increases_roll_damping():
     st = _settings("vlm", 16, 4)
     clp = [vt.rate_derivatives(_rect(6.0), vt.FlightCondition(V_inf=20.0, alpha=np.radians(2.0), h=h), st)
            .derivatives["Cl_p"] for h in (None, 1.0, 0.3)]
-    assert clp[0] < 0.0 and abs(clp[1]) > abs(clp[0]) and abs(clp[2]) > abs(clp[1])
+    assert all(c < 0.0 for c in clp), f"roll damping must be negative at every height: {clp}"
+    assert abs(clp[1]) > abs(clp[0]) and abs(clp[2]) > abs(clp[1])
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
