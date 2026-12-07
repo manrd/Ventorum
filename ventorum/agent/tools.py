@@ -1961,9 +1961,13 @@ def stability_derivatives(
     cases = {"base": (a, b), "a+": (a + d_a, b), "a-": (a - d_a, b), "b+": (a, b + d_b), "b-": (a, b - d_b)}
 
     def _stab_work(s: SolverSettings) -> int:
-        # 5 cases, plus the Irodov cases (height_derivatives) in ground effect.
+        # 5 cases, plus the Irodov cases (height_derivatives) in ground effect,
+        # all on the shared mesh of the cases (see _common_settings below).
+        s_case, _ = _common_settings(
+            ac, s, _strip_count(ac, s),
+            [make_flight_condition(c, alpha_deg=aa, beta_deg=bb) for aa, bb in cases.values()])
         return ((5 + (HEIGHT_DERIVATIVE_SOLVES if in_ground else 0))
-                * (_planned_panels(ac, s, make_flight_condition(c)) ** 2))
+                * (_planned_panels(ac, s_case, make_flight_condition(c)) ** 2))
 
     sett, fit = _fit_span(
         ac, sett, settings,
@@ -1975,6 +1979,9 @@ def stability_derivatives(
     # All cases use one mesh, so that the differences contain no mesh change.
     case_sett, capped = _common_settings(
         ac, sett, strips, [make_flight_condition(c, alpha_deg=aa, beta_deg=bb) for aa, bb in cases.values()])
+    # The shared chordwise count can be larger than the count of the base
+    # case: check the work again with the mesh that the cases use.
+    _check_call_work(_stab_work(case_sett), "fewer panels (smaller n_panels or n_chord)")
 
     def run(item):
         key, (aa, bb) = item
@@ -5581,11 +5588,34 @@ def _check_airfoil_work(n_solves: int, max_iter: int, n_panels: int) -> None:
 
 
 def _match_angles(requested: list[float], solved_deg: np.ndarray) -> list[int | None]:
-    """Return the index of each requested angle [deg] in *solved_deg*, or None."""
-    out: list[int | None] = []
+    """Return the index of each requested angle [deg] in *solved_deg*, or None.
+
+    Each requested angle takes the closest solved angle within 1e-4 deg. A
+    solved row serves one requested angle only: when two requested angles
+    match the same row, the angle that is not the closest gets None (no
+    result), so it never shows the result of another angle.
+    """
+    solved = np.asarray(solved_deg, dtype=float)
+    best: list[int | None] = []
+    dist: list[float] = []
     for a in requested:
-        hits = np.flatnonzero(np.isclose(solved_deg, a, atol=1e-4))
-        out.append(int(hits[0]) if hits.size else None)
+        d = np.abs(solved - float(a))
+        hits = np.flatnonzero(np.isclose(solved, a, atol=1e-4))
+        if hits.size == 0:
+            best.append(None)
+            dist.append(math.inf)
+            continue
+        k = int(hits[np.argmin(d[hits])])
+        best.append(k)
+        dist.append(float(d[k]))
+    out: list[int | None] = list(best)
+    for k in {b for b in best if b is not None}:
+        users = [j for j, b in enumerate(best) if b == k]
+        if len(users) > 1:
+            keep = min(users, key=lambda j: dist[j])
+            for j in users:
+                if j != keep:
+                    out[j] = None
     return out
 
 

@@ -18,6 +18,12 @@ a minor version can change a public interface.
   state now includes the change through the initial motion. Before, the state was held fixed in the
   difference, so a command such as `2 z(t)` got a zero initial rate while the equivalent time command got the
   correct rate. Commands that depend only on time do not change.
+- Agent tool `ventorum_airfoil_polar`: each requested angle takes the closest solved angle, and a solved
+  angle serves one requested angle only. Before, two requested angles closer than 1e-4 deg got the result of
+  the first one.
+- Agent tool `ventorum_stability_derivatives`: the work budget and the automatic span fit use the shared
+  chordwise count of all the cases. Before, a call near a threshold of the automatic count could start its
+  solves above the budget.
 
 ## [0.7.1] - 2026-12-07
 
