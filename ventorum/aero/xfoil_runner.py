@@ -479,7 +479,7 @@ def _run_leg(
         The standard output of XFOIL.
     """
     stdout = _execute(
-        geometry + oper + ["pacc", str(polar_file), "", sweep_cmd, "pacc", "", "quit"],
+        geometry + oper + ["pacc", str(polar_file), ""] + sweep_cmd.splitlines() + ["pacc", "", "quit"],
         executable,
         timeout,
     )
@@ -683,6 +683,14 @@ def run_xfoil(
             )
         if not legs:
             legs = [f"aseq 0.0 0.0 {step_mag}"]
+        # ASEQ stops at the last grid point before the end angle. Continue
+        # that leg with ALFA when the end is not on the grid (Drela and
+        # Youngren, XFOIL 6.99 user guide, OPER commands).
+        for index, leg in enumerate(legs):
+            end = float(leg.split()[2])
+            steps = abs(end) / step_mag
+            if not np.isclose(steps, round(steps), rtol=0.0, atol=1e-12):
+                legs[index] += f"\nalfa {end}"
 
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_path = Path(tmpdir)

@@ -40,7 +40,7 @@ def plot_lift_distribution(
         fig = ax.figure
 
     for sw in result.spanwise:
-        y_norm = sw.y / np.max(np.abs(sw.y)) if np.max(np.abs(sw.y)) > 0 else sw.y
+        y_norm = sw.y / (result.b_ref / 2.0)
         gamma_norm = sw.gamma / np.max(np.abs(sw.gamma)) if np.max(np.abs(sw.gamma)) > 0 else sw.gamma
         ax.plot(y_norm, gamma_norm, "o-", markersize=2, label=sw.surface_name)
 
@@ -73,7 +73,7 @@ def plot_cl_distribution(
         fig = ax.figure
 
     for sw in result.spanwise:
-        y_norm = sw.y / np.max(np.abs(sw.y)) if np.max(np.abs(sw.y)) > 0 else sw.y
+        y_norm = sw.y / (result.b_ref / 2.0)
         ax.plot(y_norm, sw.Cl, "o-", markersize=2, label=sw.surface_name)
 
     ax.set_xlabel("y / (b/2)")
@@ -100,7 +100,7 @@ def plot_alpha_distribution(
         fig = ax.figure
 
     for sw in result.spanwise:
-        y_norm = sw.y / np.max(np.abs(sw.y)) if np.max(np.abs(sw.y)) > 0 else sw.y
+        y_norm = sw.y / (result.b_ref / 2.0)
         ax.plot(y_norm, np.degrees(sw.alpha_eff), "o-", markersize=2,
                 label=f"{sw.surface_name} α_eff")
         ax.plot(y_norm, np.degrees(sw.alpha_i), "s--", markersize=2,
@@ -130,7 +130,7 @@ def plot_induced_drag_distribution(
         fig = ax.figure
 
     for sw in result.spanwise:
-        y_norm = sw.y / np.max(np.abs(sw.y)) if np.max(np.abs(sw.y)) > 0 else sw.y
+        y_norm = sw.y / (result.b_ref / 2.0)
         ax.plot(y_norm, sw.Cd_i, "o-", markersize=2, label=sw.surface_name)
 
     ax.set_xlabel("y / (b/2)")
@@ -406,11 +406,7 @@ def plot_component_breakdown(
         cdis.append(Di_surf)
 
         if sw.Cd_profile is not None:
-            # The chord from 2 Gamma / (V_inf Cl) needs the section lift
-            # coefficient on the free-stream dynamic pressure.
-            cl_ff = np.asarray(sw.Cl_freestream if sw.Cl_freestream is not None else sw.Cl, dtype=float)
-            safe_cl = np.where(np.abs(cl_ff) > 1e-4, np.abs(cl_ff), 1.0)
-            c_local = np.where(np.abs(cl_ff) > 1e-4, 2.0 * np.asarray(sw.gamma, dtype=float) / (V_inf * safe_cl), 0.1)
+            c_local = np.asarray(sw.chord, dtype=float)
             D_prof_prime = q_inf * c_local * np.asarray(sw.Cd_profile, dtype=float)
             cd_tots.append(Di_surf + float(np.sum(D_prof_prime * w)))
         else:

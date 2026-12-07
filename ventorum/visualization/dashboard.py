@@ -23,6 +23,7 @@ from ventorum.visualization.geometry_plot import result_strip_polygons
 from ventorum.visualization.planform_plot import (
     _main_surface_mac_geometry,
     _span_loading_surface_stats,
+    _stability_lift_loading,
 )
 
 
@@ -197,8 +198,8 @@ def plot_aircraft_dashboard(
     # PANEL 3: Dimensional Span Loading L'(y) vs Elliptic & Root Bending Moment
     # ═══════════════════════════════════════════════════════════════════════════
     ax3 = fig.add_subplot(gs[0, 2])
-    for sw in result.spanwise:
-        L_prime = rho * V_inf * sw.gamma
+    for index, sw in enumerate(result.spanwise):
+        L_prime = _stability_lift_loading(result, index)
         ax3.plot(sw.y, L_prime, "o-", markersize=2.5, linewidth=1.8, label=f"{sw.surface_name}")
 
     total_lift_force, surface_moments, y_cp = _span_loading_surface_stats(aircraft, result, rho, V_inf)
@@ -220,6 +221,8 @@ def plot_aircraft_dashboard(
     stat_txt3 = (
         f"$L_{{tot}}$: {total_lift_force:.1f} N\n"
         f"{moment_lines3}\n"
+        "Lift: stability axis\n"
+        "Moments and centroid: local normal load\n"
         f"$y_{{cp}}$: {y_cp:.2f} m"
     )
     ax3.text(

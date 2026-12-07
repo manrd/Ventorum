@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import shutil
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -150,8 +151,8 @@ class XfoilPolarSource:
     The cache key holds every input of the XFOIL run: the section (for a
     coordinate file, its path and the sha256 of its bytes), the Reynolds
     number, the Mach number, the flap, the angle grid, every
-    :func:`run_xfoil` option and the version line of the XFOIL executable
-    that runs the case. The version is read for the executable of each
+    :func:`run_xfoil` option, the resolved path of the executable that runs
+    the case, and its version line. The version is read for the executable of each
     call, so a call with another executable never reads a polar of the
     first one. When the version of the executable is unknown (XFOIL does
     not start or prints no version line), the cache is not used for that
@@ -335,6 +336,7 @@ class XfoilPolarSource:
                         if k != "executable"
                     },
                     "xfoil_version": version,
+                    "xfoil_executable": str(Path(shutil.which(exe) or exe).resolve()),
                 }
                 hit = self._cache.get(payload)
                 if hit is not None:
