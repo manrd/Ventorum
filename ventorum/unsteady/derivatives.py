@@ -39,7 +39,9 @@ are:
   for this model limit).
 * ``C_alpha_dot(k) = Im H_theta(k) / k - C_q(k)`` [-] per unit
   ``(dalpha/dt) c_ref / (2 V_inf)``.
-* ``C_h(k) = Re H_z(k)`` [-] per unit ``h / c_ref`` (zero in free air).
+* ``C_h(k) = Re H_z(k)`` [-] per unit ``h / c_ref``. In free air its static
+  limit (k -> 0) is zero; at k > 0 the real part of the heave response is not
+  zero (apparent mass and wake phase).
 * ``C_h_dot(k) = Im H_z(k) / (2 k)`` [-] per unit ``(dz/dt) / V_inf``. In
   free air at zero mean load, ``C_h_dot = -C_alpha`` as ``k -> 0``.
 * ``C_h_dot_ground(k) = C_h_dot(k) + C_alpha(k)`` [-], the ground-effect part

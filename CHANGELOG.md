@@ -8,6 +8,13 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Documentation
+
+- Corrected statements that the code does not follow: the free-air height term of the dynamic derivatives
+  (zero only as k -> 0), the fineness trend of the Raymer body form factor, the shoelace area of an open
+  trailing edge, the unsteady capability in the solver overview, the GPU dispatch rule and the trust factors
+  of the 3D panel method, and the wake-array shapes of a steady starting wake.
+
 ## [0.7.1] - 2026-12-07
 
 ### Added
