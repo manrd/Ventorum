@@ -57,6 +57,8 @@ a minor version can change a public interface.
   rose again. Cases with a monotonic clearance keep their value. The search now also includes the nodes of
   the chordwise vortex legs of cambered and flapped strips (RESULT CHANGE for such strips: the limit can be
   smaller), and a narrow contact between whole degrees is found from the closed form of the point heights.
+- `Ventorum` instances copy the sweep angles they are given. Before, two instances made from one numpy array
+  shared it, so a change of the angles of one instance changed the next solve of the other.
 
 ## [0.7.1] - 2026-12-07
 

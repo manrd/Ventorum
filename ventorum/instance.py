@@ -160,7 +160,9 @@ class Ventorum:
 
         # Sweep configuration
         if alpha_sweep_deg is not None:
-            self.alpha_sweep_deg = np.asarray(alpha_sweep_deg, dtype=float)
+            # A copy: the instance keeps its own angles [deg], independent of the
+            # array of the caller and of other instances made from it.
+            self.alpha_sweep_deg = np.array(alpha_sweep_deg, dtype=float, copy=True)
         else:
             self.alpha_sweep_deg = None
 
