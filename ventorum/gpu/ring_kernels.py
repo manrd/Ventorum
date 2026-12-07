@@ -1545,6 +1545,58 @@ def _real_segment_integrals_gpu(
     return I_tr_R, I_tr_L, I_sp0, I_sp1
 
 
+def _upstream_integrals_gpu(
+    a_L: torch.Tensor,
+    a_R: torch.Tensor,
+    rho2_L: torch.Tensor,
+    rho2_R: torch.Tensor,
+    v0_sq: torch.Tensor,
+    v0_dot_v1: torch.Tensor,
+    v1_sq: torch.Tensor,
+    tL_0: torch.Tensor,
+    tR_0: torch.Tensor,
+    d_dot_us: torch.Tensor,
+    L_scale: torch.Tensor,
+    kappa: float,
+    quad: dict,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Resolve near-start upstream pairs with the CPU graded-segment rule.
+
+    The segment endpoint [m], zero added core and strict routing boundary
+    match :func:`ventorum.unsteady.tail._upstream_integrals`.
+    """
+    fields = (a_L, a_R, rho2_L, rho2_R, v0_sq, v0_dot_v1, v1_sq, tL_0, tR_0, d_dot_us)
+    a_min = torch.minimum(torch.minimum(a_L, a_R), -v0_dot_v1 / torch.clamp(v1_sq, min=1e-300))
+    selected = (a_min > 0.0) & (a_min < torch.sqrt(torch.maximum(rho2_L, rho2_R)))
+    if not bool(selected.any().item()):
+        return _contour_integrals_gpu(*fields, L_scale, kappa, quad)
+
+    result = [torch.empty(a_L.shape, dtype=torch.complex128, device=a_L.device) for _ in range(4)]
+    safe = ~selected
+    if bool(safe.any().item()):
+        values = _contour_integrals_gpu(*(f[safe] for f in fields), L_scale[safe], kappa, quad)
+        for dest, value in zip(result, values, strict=True):
+            dest[safe] = value
+
+    chosen = [f[selected] for f in fields]
+    rc2 = torch.zeros_like(chosen[0])
+    width = torch.abs(chosen[7] - chosen[8])
+    _, pad, centers, scales = _segment_layout_gpu(*chosen[:7], rc2, width)
+    n_wave = _n_wave_panels(kappa, pad.cpu().numpy())
+    batch = max(1, _TAIL_CHUNK_BYTES // (4 * 64 * (3 + n_wave) * 16))
+    indices = torch.nonzero(selected.reshape(-1), as_tuple=True)[0]
+    for start in range(0, int(indices.numel()), batch):
+        end = min(start + batch, int(indices.numel()))
+        f = [x[start:end] for x in chosen]
+        xi_0 = pad[start:end]
+        xi, weights = _graded_segment_nodes_gpu(xi_0, centers[start:end], scales[start:end], quad, kappa, n_wave)
+        first = _real_segment_integrals_gpu(*f, xi, weights, kappa, rc2[start:end])
+        last = _contour_integrals_gpu(*f, torch.clamp(xi_0, max=2.0 / kappa), kappa, quad, xi_shift=xi_0)
+        for dest, real, contour in zip(result, first, last, strict=True):
+            dest.view(-1)[indices[start:end]] = real + contour
+    return tuple(result)
+
+
 def _tail_velocity_single_gpu(
     P64: torch.Tensor,
     pl64: torch.Tensor,
@@ -1604,7 +1656,7 @@ def _tail_velocity_single_gpu(
         pos = a_min > 0.0
         if bool(pos.all().item()):
             L_scale = torch.clamp(a_min, max=2.0 / kappa)
-            I_tr_R, I_tr_L, I_sp0, I_sp1 = _contour_integrals_gpu(
+            I_tr_R, I_tr_L, I_sp0, I_sp1 = _upstream_integrals_gpu(
                 a_L, a_R, rho2_L, rho2_R, v0_sq, v0_dot_v1, v1_sq_2d,
                 tL_0, tR_0, dus_2d, L_scale, kappa, quad,
             )
@@ -1615,7 +1667,7 @@ def _tail_velocity_single_gpu(
             I_sp1 = torch.empty(a_L.shape, dtype=torch.complex128, device=dev)
             if bool(pos.any().item()):
                 L_p = torch.clamp(a_min[pos], max=2.0 / kappa)
-                rR, rL, s0, s1 = _contour_integrals_gpu(
+                rR, rL, s0, s1 = _upstream_integrals_gpu(
                     a_L[pos], a_R[pos], rho2_L[pos], rho2_R[pos],
                     v0_sq[pos], v0_dot_v1[pos], v1_sq_2d[pos],
                     tL_0[pos], tR_0[pos], dus_2d[pos], L_p, kappa, quad,

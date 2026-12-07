@@ -46,6 +46,45 @@ Beyond row $N_{wx}$ (distance $L_w = N_{wx}\Delta x_w$), the discarded semi-infi
 
 When the tail start lies downstream of the evaluation point along $\hat{\mathbf d}_s$, all poles and branch points lie strictly in the left half-plane $\mathrm{Re}(\xi) < 0$. Rotating the integration contour to $\xi = -\mathrm i u$ ($u \in [0, \infty)$) converts the oscillatory factor $e^{-\mathrm i \kappa \xi}$ into the real decaying exponential $e^{-\kappa u} \in (0, 1]$, which is integrated by 32-point Gauss-Legendre quadrature under $u = L \tan\theta$. At $k = 0$ ($\kappa = 0$), the tail reduces identically to the semi-infinite steady wake closure.
 
+#### Quadrature near the tail start
+
+Analyticity does not ensure that the fixed contour rule resolves a branch
+point close to its path. Define the upstream distances
+$a_e = -(\mathbf P - \mathbf p_e) \cdot \hat{\mathbf d}$ and transverse
+distances $\rho_e = |\hat{\mathbf d} \times (\mathbf P - \mathbf p_e)|$ [m]
+for each strip edge $e \in \{L, R\}$. With unit span vector $\mathbf u_s$,
+set $\mathbf v_0 = \mathbf u_s \times (\mathbf P - \mathbf p_L)$,
+$\mathbf v_1 = \mathbf u_s \times \hat{\mathbf d}$, and
+$a_{\min} = \min(a_L, a_R, -\mathbf v_0 \cdot \mathbf v_1 / |\mathbf v_1|^2)$.
+The CPU and GPU route a target-strip pair to an added real segment only when
+
+```{math}
+0 < a_{\min} < \max(\rho_L, \rho_R).
+```
+
+For these pairs, integrate $[0, p]$ on the real axis, then integrate the
+contour $\xi = p - \mathrm i u$ with scale $\min(p, 2/\kappa)$.
+The pad $p$ [m] is the largest of the strip width and the three geometric
+scales in `_segment_layout`: the distances to the two filament lines and
+the distance to the span-line singularity in the wake coordinate.
+The real segment uses the existing logarithmic grading at the
+closest-approach positions. Wave cuts resolve the harmonic phase.
+Its added core is zero, as in the original upstream contour. The closing
+segment retains its supplied core radius. Nonselected upstream pairs keep
+the original contour. Pairs with $a_{\min} \le 0$ keep the existing aft-point
+segment and core treatment. The exact steady limit is unchanged.
+
+The selective routing is a numerical construction by Manuel Alejandro
+Rodriguez Diaz from the repository Biot-Savart decomposition, attributed
+above to Katz and Plotkin (2001) and Hall (1994). The graded treatment follows
+the nearly singular quadrature principle discussed by P. R. Johnston and
+D. Elliott (2005), "A sinh transformation for evaluating nearly singular
+boundary element integrals", *International Journal for Numerical Methods
+in Engineering* 62, pp. 564-578. The repository uses a logarithmic map,
+not that paper's sinh map. The routing boundary is an implementation rule,
+not a published physical threshold. This change retains the contour order;
+it does not remove all low-frequency contour discretisation error.
+
 ### Rank-$n_s$ Woodbury frequency solve
 
 Let $\mathbf A_{bb} \in \mathbb R^{N \times N}$ [1/m] be the real bound-ring normal-velocity influence matrix (including ground images), and let $\mathbf A_{bw} \in \mathbb R^{N \times N_{wx} \times n_s}$ [1/m] be the real influence tensor of the discrete wake rows. Both depend only on the geometry and ground height and are assembled once. For each reduced frequency $k$, the complex wake normal-velocity matrix $\mathbf W(k) \in \mathbb C^{N \times n_s}$ is

@@ -52,6 +52,12 @@ a minor version can change a public interface.
 ### Fixed
 
 - Refuse invalid physical values, mesh options, polar tables, helper inputs and solver boolean settings before calculation. Keep valid calculations unchanged.
+### Fixed
+
+- RESULT CHANGE. The harmonic far-wake tail uses a graded real segment for
+  targets just upstream of its start, on CPU and GPU. This removes the large
+  contour error in short-wake wing-tail dynamic derivatives. Other upstream
+  pairs and the displaced steady tail retain their existing paths.
 
 ## [0.7.2] - 2026-12-07
 
