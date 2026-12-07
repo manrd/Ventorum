@@ -2724,7 +2724,7 @@ def _evaluate_aerodynamic_trust_case(
 
     # 1. Aspect ratio (a cap: an undefined geometry).
     ar_pen = 0.0
-    if AR <= 0:
+    if not (math.isfinite(float(AR)) and AR > 0):
         ar_pen = 1.0
         warnings.append("Aspect ratio is non-positive or undefined.")
     penalties["aspect_ratio"] = ar_pen
