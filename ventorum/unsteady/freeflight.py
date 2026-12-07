@@ -257,10 +257,11 @@ class _FreeFlightResponse:
         ``(n_panels,)``.
     gamma_wake : numpy.ndarray
         Wake vortex-ring circulations at the last valid step [m^2/s], shape
-        ``(n_steps, n_strips)``.
+        ``(n_wake, n_strips)`` (``n_wake`` is ``n_steps`` plus the
+        rows of a steady starting wake when ``initial_wake="steady"``).
     wake_corners : numpy.ndarray
         Wake vortex-ring corners at the last valid step [m], shape
-        ``(n_steps, n_strips, 4, 3)``.
+        ``(n_wake, n_strips, 4, 3)``.
     gust_velocity : numpy.ndarray
         Gust velocity at the instantaneous reference point in geometry axes
         [m/s], shape ``(n_steps + 1, 3)``.

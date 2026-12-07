@@ -30,4 +30,4 @@ The kernel backends (numpy, Numba, Cython, PyTorch) are measured by the tuner pe
 - The 2D viscous section solver (Ventorum-2D) has a known difference against XFOIL 6.99 at Re 1e6 for NACA 0012: more drag at small angles and less lift at 4 to 5 deg than the test limits allow. At Re 3e6 it is inside the limits. The [theory chapter](../theory/panel2d_viscous.md) gives the comparison with XFOIL.
 - Thin lifting surfaces, except in the 3D panel method. In the other solvers, thickness enters only through the section polars.
 - Compressibility: only the vortex lattice has a correction (Prandtl-Glauert in the form of Goethert, in free air, with `FlightCondition.mach`). The lifting lines, the Fourier solver and the 3D panel method refuse `mach > 0`.
-- Not modelled: leading-edge and side-edge vortex lift, wake roll-up, unsteady flow, a fuselage.
+- Not modelled: leading-edge and side-edge vortex lift, wake roll-up, a fuselage. Unsteady flow is modelled by the vortex-ring solvers only (`dynamic_derivatives`, `time_response`, `indicial_response`, `free_flight`), with a prescribed wake.

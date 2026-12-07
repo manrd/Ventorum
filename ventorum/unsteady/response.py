@@ -399,10 +399,11 @@ class TimeResponseResult:
         ``(n_panels,)`` when ``store="strengths"``, else None.
     gamma_wake : numpy.ndarray or None
         Wake vortex-ring circulations at the last step [m^2/s], shape
-        ``(n_steps, n_strips)`` when ``store="strengths"``, else None.
+        ``(n_wake, n_strips)`` (``n_wake`` is ``n_steps`` plus the
+        rows of a steady starting wake when ``initial_wake="steady"``) when ``store="strengths"``, else None.
     wake_corners : numpy.ndarray or None
         Wake vortex-ring corner coordinates at the last step [m], shape
-        ``(n_steps, n_strips, 4, 3)`` when ``store="strengths"``, else None.
+        ``(n_wake, n_strips, 4, 3)`` when ``store="strengths"``, else None.
     store : str
         Storage mode used: ``"loads"`` or ``"strengths"``.
     dt : float

@@ -17,8 +17,10 @@ Ventorum-2D provides two-dimensional airfoil analysis and section polar generati
 An airfoil section is represented as a two-dimensional floating-point array of shape $(N, 2)$ in Selig order. The coordinates start at the trailing edge, progress along the upper surface forward to the leading edge, and return along the lower surface to the trailing edge. The node sequence is counterclockwise, so the signed shoelace area is positive:
 
 ```{math}
-A_{\text{poly}} = \frac{1}{2} \sum_{i=1}^{N-1} (x_i y_{i+1} - x_{i+1} y_i) > 0.
+A_{\text{poly}} = \frac{1}{2} \sum_{i=1}^{N} (x_i y_{i+1} - x_{i+1} y_i) > 0, \qquad (x_{N+1}, y_{N+1}) = (x_1, y_1).
 ```
+
+The last term closes the polygon from the last point to the first point (the trailing-edge gap of an open trailing edge); it is zero for a closed trailing edge.
 
 A closed trailing edge repeats the same coordinate pair at the first and last indices ($x_1 = x_N, y_1 = y_N$). An open trailing edge contains distinct upper and lower trailing-edge points separated by a finite gap.
 

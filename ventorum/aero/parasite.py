@@ -280,7 +280,8 @@ def form_factor_body(fineness: float, method: str = "raymer") -> float:
 
     ``FF = 1 + 1.5 (d/l)^1.5 + 7 (d/l)^3``.
 
-    Both factors fall with rising fineness.
+    The Hoerner factor falls with rising fineness. The Raymer factor falls up
+    to ``f = 72000**0.25`` (about 16.4) and rises slowly above it.
 
     Parameters
     ----------
