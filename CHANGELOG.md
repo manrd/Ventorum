@@ -8,6 +8,11 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Changed
+
+- CI also runs the two airfoil examples. The wheel test checks that both compiled kernel modules have OpenMP and
+  runs one vortex-lattice solve with the installed wheel.
+
 ## [0.7.2] - 2026-12-07
 
 Fixes from a review of the whole package by several reviewers (night of 2026-12-07). Each fix has a regression
