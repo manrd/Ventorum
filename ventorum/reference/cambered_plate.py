@@ -72,7 +72,11 @@ def cambered_plate(
     def reflect_vectors(vectors):
         return vectors - 2.0 * (vectors @ k)[:, None] * k
 
-    if h is not None and np.min((np.vstack([p, q]) - rp) @ k + h) <= 0.0:
+    # Check the panel edges too (leading and trailing edge included): the
+    # vortex and control points alone can stay above the ground while the
+    # trailing edge is below it.
+    e = np.column_stack([edges, mean_line(edges)])
+    if h is not None and np.min((np.vstack([p, q, e]) - rp) @ k + h) <= 0.0:
         raise ValueError("The cambered plate touches the ground.")
     if h is not None and explicit_mirror:
         pp, qq = np.vstack([p, reflect(p)]), np.vstack([q, reflect(q)])

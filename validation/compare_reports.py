@@ -106,6 +106,10 @@ def numbers_equal(a: float, b: float) -> bool:
         return True
     if a == b:
         return True
+    if abs(a) == float("inf") or abs(b) == float("inf"):
+        # An overflow (for example 1e309) is not a round-off change of a
+        # finite number, and inf - inf <= inf must not count as a match.
+        return False
     if abs(a) < RESIDUAL_LEVEL:
         # A residual: its digits are round-off, but its size is the result.
         return abs(b) <= max(RESIDUAL_FLOOR, RESIDUAL_FACTOR * abs(a))

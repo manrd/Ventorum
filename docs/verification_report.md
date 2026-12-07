@@ -306,7 +306,7 @@ Circle center (-0.07, 0.04), trailing-edge angle tau = 10 deg, inviscid 2D panel
 | 4 | 0.73656 | 0.73650 | -0.009 % | pass | +0.005 % | pass |
 | 8 | 1.21231 | 1.21223 | -0.007 % | pass | +0.005 % | pass |
 
-Largest Cp error at the nodes, alpha = 4 deg, all nodes except the trailing-edge node. At a sharp trailing edge of angle tau the exact speed is zero, but it rises as r^(tau / (2 pi - tau)) with the distance r from the edge, so no node value converges to it. The order is the observed order against the panel count. Limits: error below 0.03 at 200 panels; order at least 1 on each refinement step.
+Largest Cp error at the nodes, alpha = 4 deg, all nodes except the trailing-edge node. At a sharp trailing edge of angle tau the exact speed is zero, but it rises as r^(tau / (2 pi - tau)) with the distance r from the edge, so the node values next to the edge converge to it far too slowly for these meshes (the exponent is small). The order is the observed order against the panel count. Limits: error below 0.03 at 200 panels; order at least 1 on each refinement step.
 
 | panels | largest Cp error | check | order | order check |
 |---|---|---|---|---|
