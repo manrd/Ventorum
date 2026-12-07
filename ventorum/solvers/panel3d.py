@@ -131,7 +131,7 @@ from ventorum.panel3d.post import _condition_arrays
 from ventorum.panel3d.solver import PanelResult, PanelSolver
 from ventorum.solvers.base import BaseSolver
 from ventorum.solvers.lattice_base import LatticeSolver, as_aircraft
-from ventorum.utils.validation import validate_aircraft
+from ventorum.utils.validation import check_symmetric_root_on_plane, validate_aircraft
 
 __all__ = ["PanelMethodSolver"]
 
@@ -1795,6 +1795,7 @@ class PanelMethodSolver(BaseSolver):
         ac = as_aircraft(aircraft)
         validate_aircraft(ac)
         for surf in ac.surfaces:
+            check_symmetric_root_on_plane(surf)
             _check_no_node_displacements(surf)
         ac.compute_reference_values()
 

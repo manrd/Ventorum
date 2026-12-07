@@ -60,6 +60,7 @@ from ventorum.geometry.lattice import _AirfoilBlender, _sorted_sections, airfoil
 from ventorum.solvers.base import BaseSolver
 from ventorum.utils.parallel import blas_single_thread
 from ventorum.utils.validation import (
+    check_symmetric_root_on_plane,
     check_flight_condition_values,
     validate_aircraft,
     validate_fourier_applicability,
@@ -326,6 +327,7 @@ class FourierSolver(BaseSolver):
         # raises ValidityError and gives a message that names
         # solver_type="vlm" for geometry outside the model.
         for _surf in aircraft.surfaces:
+            check_symmetric_root_on_plane(_surf)
             _check_geometry_in_model(_surf)
             # Refuse invalid controls first, with the same message as the
             # lattice solvers; then refuse any deflection that is not zero.

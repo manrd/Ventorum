@@ -428,7 +428,11 @@ def trefftz_lateral_batch(
             same = np.all(np.abs(G[:, left] - G[:, lattice.strip_mirror[left]]) <= 1e-12 * g_max[:, None], axis=1)
             sym = cand & same
             cy[sym] = 0.0
-            cn[sym] = 0.0
+            # The yaw moment of a symmetric drag distribution is 0 only about a
+            # reference point on the plane y = 0; off that plane the drag has
+            # the arm y_ref, and the computed value above is kept.
+            if float(rp[1]) == 0.0:
+                cn[sym] = 0.0
     return cy, cn
 
 

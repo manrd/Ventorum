@@ -425,6 +425,11 @@ def prepare_ground_case(
     canonical = resolve_solver_type(sett.solver_type)
     if canonical == "fourier":
         raise ValidityError("The Fourier solver has no ground effect. Use solver='vlm'.")
+    if canonical == "panel3d":
+        raise ValidityError(
+            "The ground-effect helpers support the lattice solvers ('vlm', 'linear', 'nonlinear'). For the "
+            "3D panel method in ground effect, use ventorum.analyze with FlightCondition(h=...)."
+        )
 
     alpha, beta, phi = np.radians(alpha_deg), np.radians(beta_deg), np.radians(phi_deg)
     rp = aircraft.moment_reference() if ref_point is None else np.asarray(ref_point, dtype=float)
