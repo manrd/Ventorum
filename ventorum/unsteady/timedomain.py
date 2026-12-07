@@ -1651,13 +1651,15 @@ def _validate_control_names_and_extract_coefs(
     info_list = list(getattr(lattice, "control_info", []))
     known_names = {str(entry["name"]) for entry in info_list}
     mode_by_name: dict[str, set[str]] = {}
-    delta0_by_surf_name: dict[tuple[str, str], float] = {}
+    # Built deflection per (surface, control). The surface is its index in the
+    # aircraft: two surfaces can have the same name (the default "Wing").
+    delta0_by_surf: dict[tuple[object, str], float] = {}
     delta0_by_name: dict[str, float] = {}
     for entry in info_list:
         cname = str(entry["name"])
-        sname = str(entry["surface"])
+        skey = entry.get("surface_index", str(entry["surface"]))
         mode_by_name.setdefault(cname, set()).add(str(entry["mode"]))
-        delta0_by_surf_name[(sname, cname)] = float(entry["deflection_rad"])
+        delta0_by_surf[(skey, cname)] = float(entry["deflection_rad"])
         delta0_by_name[cname] = float(entry["deflection_rad"])
 
     for raw_name in control_names:
@@ -1691,11 +1693,15 @@ def _validate_control_names_and_extract_coefs(
             for s in range(n_s):
                 if not np.isfinite(hinge_of[s]):
                     continue
-                surf_name = lattice.surfaces[int(lattice.strip_surface[s])].name
+                s_idx = int(lattice.strip_surface[s])
+                surf_name = lattice.surfaces[s_idx].name
                 c_arr[s, 0] = float(c_arr_raw[s, 0])
                 c_arr[s, 1] = float(c_arr_raw[s, 1])
                 if not increments:
-                    d0_arr[s] = delta0_by_surf_name.get((surf_name, cname), delta0_by_name[cname])
+                    d0 = delta0_by_surf.get((s_idx, cname))
+                    if d0 is None:
+                        d0 = delta0_by_surf.get((surf_name, cname), delta0_by_name[cname])
+                    d0_arr[s] = d0
         ctrl_strip_coefs[cname] = (c_arr, d0_arr)
 
     return hinge_of, ctrl_strip_coefs, delta0_by_name

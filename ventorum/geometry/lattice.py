@@ -1895,6 +1895,7 @@ def build_lattice(
 
             control_info.append({
                 "surface": surf.name,
+                "surface_index": s_idx,
                 "name": c.name,
                 "mode": mode_str,
                 "eta_start_eff": eta_start_eff,
