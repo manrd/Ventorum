@@ -305,7 +305,9 @@ def prolate_spheroid_coefficients(a: float, b: float) -> tuple[float, float, flo
     semi-axes ``b`` (Lamb 1932, article 105). The same article gives both
     the prolate form (``a > b``) and the oblate form (``a < b``); the
     sphere (``a == b``) gives ``2/3`` thrice. The transverse pair follows
-    from ``beta0 = gamma0 = (2 - alpha0) / 2``.
+    from ``beta0 = gamma0 = (2 - alpha0) / 2``. Near a sphere
+    (``|a - b| < 1e-4 max(a, b)``) the stable general form
+    :func:`ellipsoid_coefficients` is used instead.
 
     Parameters
     ----------
@@ -323,6 +325,11 @@ def prolate_spheroid_coefficients(a: float, b: float) -> tuple[float, float, flo
     b = _positive(b, "b")
     if a == b:
         return 2.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0
+    if abs(a - b) < 1e-4 * max(a, b):
+        # Near a sphere the closed forms lose the small difference of two
+        # nearly equal terms (relative error about 3 eps / e^2 for the
+        # eccentricity e); the general elliptic-integral form is stable there.
+        return ellipsoid_coefficients(a, b, b)
     if a > b:
         eccentricity = float(np.sqrt(1.0 - (b / a) ** 2))
         log_term = float(np.log((1.0 + eccentricity) / (1.0 - eccentricity)))

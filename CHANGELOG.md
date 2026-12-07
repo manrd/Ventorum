@@ -8,6 +8,12 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Fixed
+
+- `ventorum.reference.analytic3d.prolate_spheroid_coefficients` uses the stable general form near a sphere
+  (`|a - b| < 1e-4 max(a, b)`). Before, the closed forms lost precision there (6 % error at a relative axis
+  difference of 1e-10, negative coefficients at 1e-12).
+
 ## [0.7.1] - 2026-12-07
 
 ### Added
