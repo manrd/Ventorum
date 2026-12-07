@@ -348,16 +348,13 @@ class AirfoilShape:
         """Split the polygon into upper and lower surfaces from the leading edge.
 
         Each branch runs from the leading edge to one trailing-edge point.
-        The branch with the larger mean y is the upper surface.
+        Selig order puts the upper surface before the leading edge and
+        the lower surface after it. Keep this identity at any node density.
         """
         k = self.leading_edge_index
         branch_a = self.coords[: k + 1][::-1].copy()
         branch_b = self.coords[k:].copy()
-        mean_a = float(np.mean(branch_a[:, 1])) if branch_a.shape[0] else -np.inf
-        mean_b = float(np.mean(branch_b[:, 1])) if branch_b.shape[0] else np.inf
-        if mean_a >= mean_b:
-            return branch_a, branch_b
-        return branch_b, branch_a
+        return branch_a, branch_b
 
     def upper(self) -> np.ndarray:
         """Return the upper surface from the leading edge to the trailing edge.

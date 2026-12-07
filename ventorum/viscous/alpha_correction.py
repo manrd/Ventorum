@@ -201,9 +201,10 @@ SOURCE_ALPHAS_DEG = np.arange(-15.0, 25.0 + 1e-9, 0.5)
 #: so two solutions of the same branch do not count as two branches.
 BRANCH_CL_DIFFERENCE = 1e-3
 
-#: The branch search starts once with every strip this angle [deg] above
-#: the angle of maximum Cl of its polar (stalled start) and once with every
-#: strip this angle below it (attached start). A code setting, not from a
+#: The branch search starts once with every strip this angle [deg] past
+#: the stall extremum of its polar (stalled start) and once with every
+#: strip this angle towards attachment (attached start). At negative stall
+#: the extremum is the Cl minimum and the directions reverse. A code setting, not from a
 #: source; no measurement in the code or its tests supports the value.
 STALL_START_MARGIN_DEG = 5.0
 
@@ -1229,10 +1230,11 @@ def _polar_lift_table(polar: Any, circulation: bool = False) -> tuple[np.ndarray
     return alpha, cl
 
 
-def _alpha_cl_max(polar: Any, circulation: bool = False) -> float | None:
-    """Return the angle [rad] of the largest Cl of a tabulated polar, or None.
+def _alpha_cl_extremum(polar: Any, circulation: bool = False, *, negative: bool = False) -> float | None:
+    """Return the stall angle [rad] of a tabulated polar, or None.
 
-    With *circulation* the largest circulation lift is used. A maximum at
+    Use the Cl minimum at negative stall and the maximum otherwise.
+    With *circulation* the circulation lift is used. An extremum at
     an end of the table is not a stall (the table can stop before the
     stall, for example a ground polar that stops where the section touches
     the ground), so the function returns None for it, as
@@ -1242,10 +1244,15 @@ def _alpha_cl_max(polar: Any, circulation: bool = False) -> float | None:
     if table is None:
         return None
     alpha, cl = table
-    k = int(np.argmax(cl))
+    k = int(np.argmin(cl) if negative else np.argmax(cl))
     if not 0 < k < alpha.size - 1:
         return None
     return float(alpha[k])
+
+
+def _alpha_cl_max(polar: Any, circulation: bool = False) -> float | None:
+    """Return the angle [rad] of the interior Cl maximum, or None."""
+    return _alpha_cl_extremum(polar, circulation)
 
 
 #: Flag of a strip whose section slope is zero or negative past a stall of its polar.
@@ -1523,17 +1530,23 @@ def _solve_condition(
     branches: list[tuple[dict, Any]] = []
     post_stall, _ = _strip_stall_state(polars, primary["alpha_v"], primary["m"], use_circ)
     if primary["converged"] and np.any(post_stall):
-        # The stalled start puts every strip past the angle of its Cl maximum,
-        # the attached start puts every strip below it.
+        # The stalled start puts every strip past its stall extremum.
+        # The attached start moves towards attachment. Reverse both
+        # directions at a negative stall.
         margin = np.radians(STALL_START_MARGIN_DEG)
         up_shift = np.zeros(n_ind)
         down_shift = np.zeros(n_ind)
         for i, p in enumerate(polars):
-            a_max = _alpha_cl_max(p, bool(use_circ[i]))
-            if a_max is not None:
-                a_v = float(primary["alpha_v"][i])
-                up_shift[i] = max(0.0, a_max + margin - a_v)
-                down_shift[i] = max(0.0, a_v - (a_max - margin))
+            a_v = float(primary["alpha_v"][i])
+            negative = a_v < 0.0
+            a_stall = _alpha_cl_extremum(p, bool(use_circ[i]), negative=negative)
+            if a_stall is not None:
+                if negative:
+                    up_shift[i] = -max(0.0, a_v - (a_stall - margin))
+                    down_shift[i] = -max(0.0, a_stall + margin - a_v)
+                else:
+                    up_shift[i] = max(0.0, a_stall + margin - a_v)
+                    down_shift[i] = max(0.0, a_v - (a_stall - margin))
         seeds = [primary["delta"] + up_shift, primary["delta"] - down_shift]
         for seed in seeds:
             if np.allclose(seed, primary["delta"], atol=1e-9):
@@ -2164,10 +2177,12 @@ class _PanelCoupling:
         def branch_seed(state, sign):
             seed = state["x"].copy()
             for j, polar in enumerate(polars):
-                maximum = _alpha_cl_max(polar)
-                if maximum is not None:
-                    shift = maximum + sign * np.radians(STALL_START_MARGIN_DEG) - state["alpha_v"][j]
-                    seed[j] += max(0, shift) if sign == 1 else min(0, shift)
+                negative = state["alpha_v"][j] < 0.0
+                extremum = _alpha_cl_extremum(polar, negative=negative)
+                direction = -sign if negative else sign
+                if extremum is not None:
+                    shift = extremum + direction * np.radians(STALL_START_MARGIN_DEG) - state["alpha_v"][j]
+                    seed[j] += max(0, shift) if direction == 1 else min(0, shift)
             return seed
 
         start = np.zeros(response.shape[1])

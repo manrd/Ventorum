@@ -29,6 +29,12 @@ test that fails on the old code. The verification report does not change.
 
 ### Fixed
 
+- The viscous alpha-correction coupling searches from the interior Cl minimum at negative stall and
+  reverses its branch seeds. Mirrored plateau polars now give mirrored branches and the same branch trust factor.
+- Airfoil surface properties keep the upper and lower surfaces of the Selig traversal. Unequal node
+  sampling on a cambered section no longer swaps the surfaces or reverses the thickness sign.
+- The 2D panel solver uses the geometric section chord to classify a trailing-edge gap. Section rotation
+  no longer changes the sharp-edge classification near the gap threshold.
 - `static_derivatives`, `height_derivatives`, `control_derivatives` and `derivative_matrix` refuse
   `solver_type="panel3d"` with a `ValueError` that names the supported solvers. Before, the first three
   stopped with an internal `AttributeError`, and `control_derivatives` said that the Fourier solver has no
