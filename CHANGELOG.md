@@ -8,6 +8,8 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-07
+
 ### Added
 
 - Case batching for the time-domain unsteady solvers: `ventorum.time_response_batch` and `ventorum.free_flight_batch` (plus agent and MCP tools `ventorum_time_response_batch` and `ventorum_free_flight_batch`). Shared inputs and the lattice are validated and built once, and each case runs the exact single-call path (bit-for-bit identical results in case order) in parallel CPU worker threads via `ventorum.utils.parallel` (callables work without pickling) or sequentially on the GPU. An empty case list, unknown key, shared key inside a case, or failed case raises an error naming the case index (no partial list). The agent batch tools apply the work budget to the sum of the single-case estimates.
