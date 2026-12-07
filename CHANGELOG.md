@@ -76,6 +76,9 @@ a minor version can change a public interface.
   (zero only as k -> 0), the fineness trend of the Raymer body form factor, the shoelace area of an open
   trailing edge, the unsteady capability in the solver overview, the GPU dispatch rule and the trust factors
   of the 3D panel method, and the wake-array shapes of a steady starting wake.
+- `ventorum.reference.analytic3d.prolate_spheroid_coefficients` uses the stable general form near a sphere
+  (`|a - b| < 1e-4 max(a, b)`). Before, the closed forms lost precision there (6 % error at a relative axis
+  difference of 1e-10, negative coefficients at 1e-12).
 
 ## [0.7.1] - 2026-12-07
 
