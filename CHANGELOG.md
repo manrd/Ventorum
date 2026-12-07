@@ -8,6 +8,14 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Fixed
+
+- RESULT CHANGE (spanwise results of `mirror_y` surfaces only). 3D panel solver: the strips of a
+  `mirror_y` surface (the mirror image of its geometry, position included) now lie at y < 0 and run from the
+  left tip to the root, as in the lattice. Before, they kept the +y stations of the unmirrored geometry: wrong
+  `y`, wrong quarter-chord arms of `Cm_section` and, with a yaw or roll rate, the strip dynamic pressure of
+  the opposite station. The totals do not change.
+
 ## [0.7.1] - 2026-12-07
 
 ### Added

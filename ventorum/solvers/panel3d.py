@@ -650,6 +650,12 @@ def _spanwise_results_batch(solver, panel_results, conditions, strip_maps, metad
                           for key, a in arrays.items()}
                 y = np.concatenate([-y[::-1], y])
                 chord = np.concatenate([chord[::-1], chord])
+            elif meta.get("mirror_y", False):
+                # Strips run from the left tip to the root (y increasing), as
+                # in the lattice and on the left half of a symmetric surface.
+                arrays = {key: a[:, ::-1] for key, a in arrays.items()}
+                y = y[::-1]
+                chord = chord[::-1]
             for i in range(len(chunk)):
                 out[start + i].append(SpanwiseResult(
                     y=y, chord=chord, surface_name=meta["name"],
@@ -765,15 +771,17 @@ def _spanwise_reference(solver, p_res, cond, surface_strip_maps, surface_geom_me
             alpha_eff_full = np.concatenate([l_alpha_eff, r_alpha_eff])
             alpha_i_full = np.concatenate([l_alpha_i, r_alpha_i])
         else:
-            y_full = r_mid[:, 1]
-            chord_full = r_chord
-            cl_full = r_cl
-            cdi_full = r_cdi
-            cm_full = r_cm
-            local_lift_full = r_local_lift
-            gamma_full = r_gamma
-            alpha_eff_full = r_alpha_eff
-            alpha_i_full = r_alpha_i
+            # A mirror_y surface runs from the left tip to the root (y increasing).
+            order = slice(None, None, -1) if meta.get("mirror_y", False) else slice(None)
+            y_full = r_mid[order, 1]
+            chord_full = r_chord[order]
+            cl_full = r_cl[order]
+            cdi_full = r_cdi[order]
+            cm_full = r_cm[order]
+            local_lift_full = r_local_lift[order]
+            gamma_full = r_gamma[order]
+            alpha_eff_full = r_alpha_eff[order]
+            alpha_i_full = r_alpha_i[order]
 
         spanwise_list.append(
             SpanwiseResult(
@@ -991,6 +999,11 @@ def _build_geometry(
         x_ref, y_ref, z_ref = surface_reference_line(surf, eta_mid)
         offset = np.asarray(surf.position, dtype=float).reshape(3)
         pos_mid = np.column_stack([x_ref, y_ref, z_ref]) + offset
+        # A mirror_y surface is the mirror image (y -> -y) of its geometry,
+        # position included (as its mesh): its strips lie at y < 0.
+        mirrored = bool(getattr(surf, "mirror_y", False)) and not bool(surf.is_symmetric)
+        if mirrored:
+            pos_mid[:, 1] = -pos_mid[:, 1]
 
         chords_def = np.array([float(s.chord) for s in _sorted_sections(surf)])
         strip_chords = np.interp(eta_mid, fr, chords_def)
@@ -1011,6 +1024,7 @@ def _build_geometry(
         surface_geom_meta.append({
             "name": surf.name,
             "is_symmetric": bool(surf.is_symmetric),
+            "mirror_y": mirrored,
             "pos_mid": pos_mid,
             "chord": strip_chords,
             "width": strip_width,
