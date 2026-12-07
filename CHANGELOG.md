@@ -8,6 +8,12 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Fixed
+
+- The ground-strike check of the lattice solvers includes the nodes of the chordwise vortex legs of cambered
+  and flapped strips (`a_kink`, `b_kink`). Before, a case with such a node below the ground plane was solved
+  instead of refused. The reported clearance and the ground placement do not change.
+
 ## [0.7.1] - 2026-12-07
 
 ### Added

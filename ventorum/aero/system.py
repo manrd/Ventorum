@@ -380,9 +380,17 @@ def check_ground_clearance(lattice: VortexLattice, ground: GroundPlane | None) -
     if ground is None:
         return None
     h_min = float(np.min(ground.height(lattice.all_points())))
-    if h_min <= 0.0:
+    # The chordwise legs of a cambered or flapped strip run through more
+    # nodes (a_kink, b_kink) than the points of all_points(); a node below
+    # the ground is also a strike. They are checked here only, so the
+    # reported clearance and the ground placement do not change.
+    h_check = h_min
+    for nodes in (getattr(lattice, "a_kink", None), getattr(lattice, "b_kink", None)):
+        if nodes is not None and np.size(nodes):
+            h_check = min(h_check, float(np.min(ground.height(np.asarray(nodes).reshape(-1, 3)))))
+    if h_check <= 0.0:
         raise GroundStrikeError(
-            f"Geometry touches or crosses the ground plane (minimum clearance {h_min:.4g} m). "
-            "No result is computed for a ground strike."
+            f"Geometry touches or crosses the ground plane (minimum clearance {h_check:.4g} m, a node of "
+            "the lattice or of a chordwise vortex leg). No result is computed for a ground strike."
         )
     return h_min
