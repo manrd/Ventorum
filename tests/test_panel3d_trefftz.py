@@ -292,6 +292,15 @@ def test_ground_effect_trefftz_rule() -> None:
     # _trefftz_factors + _trefftz_batch must match _trefftz_strip_wash ground branch.
     assert abs(cdi_batch - cdi_direct) / abs(cdi_direct) < 1.0e-13
 
+    # Independent check that the ground images act: the free-air induced drag of the elliptic
+    # load is CL^2 / (pi AR) with CL = pi s Gamma_0 / (V S), and Wieselsberger's (1921) ground
+    # factor 1 - (1 - 1.32 h/b) / (1.05 + 7.4 h/b) is 0.709 at h/b = 0.2.
+    cl_free = np.pi * semi_span * 1.0 / (v_inf * s_ref)
+    cdi_free = cl_free**2 / (np.pi * span**2 / s_ref)
+    h_over_b = height / span
+    wieselsberger = 1.0 - (1.0 - 1.32 * h_over_b) / (1.05 + 7.4 * h_over_b)
+    assert abs(cdi_ref / cdi_free - wieselsberger) < 0.03
+
     mid_40 = 0.5 * (wake_40.p_left + wake_40.p_right)
     gamma_mid_40 = np.sqrt(np.maximum(1.0 - (mid_40[:, 1] / semi_span) ** 2, 0.0))
     cdi_old = _old_rule_trefftz_cdi(wake_40, gamma_mid_40, v_inf, rho, s_ref, ground=ground)

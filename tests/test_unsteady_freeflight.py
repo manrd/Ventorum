@@ -158,6 +158,9 @@ def _fit_damped_sinusoid(
     """
     t0 = float(t[0])
     tau = t - t0
+    # A constant trace has no oscillation to fit: the fit would return the
+    # initial guess (the reference mode) and the comparison would pass.
+    assert float(np.ptp(y)) > 1.0e-9, "the trace does not oscillate; nothing to fit"
     amp0 = max(float(np.max(np.abs(y))), 1.0e-12)
 
     def _residual(p: np.ndarray) -> np.ndarray:
@@ -168,6 +171,11 @@ def _fit_damped_sinusoid(
 
     p0 = np.array([sigma_guess, omega_guess, float(y[0]), 0.0, 0.0], dtype=np.float64)
     res = optimize.least_squares(_residual, p0, ftol=1.0e-13, xtol=1.0e-13, gtol=1.0e-13)
+    # The fitted oscillation must carry the trace: a large residual or a
+    # vanishing amplitude means that the frequency and damping are not identified.
+    rms = float(np.sqrt(np.mean(res.fun ** 2)))
+    assert res.success and rms < 0.05, f"damped-sinusoid fit failed (rms residual {rms:.3g} of the peak)"
+    assert math.hypot(float(res.x[2]), float(res.x[3])) > 0.1 * float(np.ptp(y)), "fitted amplitude is near zero"
     sigma_fit = float(res.x[0])
     omega_d_fit = abs(float(res.x[1]))
     omega_n_fit = math.hypot(sigma_fit, omega_d_fit)
