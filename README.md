@@ -217,5 +217,11 @@ python -m pytest -q
 
 GitHub Actions runs the same checks, the documentation build, the verification script and all examples on every push (`.github/workflows/tests.yml`).
 
+## Cite
+
+Use the citation metadata in [`CITATION.cff`](CITATION.cff) to cite Ventorum.
+The [repository](https://github.com/manrd/Ventorum) provides the source code.
+A release DOI is not available yet.
+
 ## License
 MIT License.
