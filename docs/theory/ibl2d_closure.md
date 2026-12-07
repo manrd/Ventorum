@@ -146,5 +146,5 @@ The relations are valid for $H > 1$ (all relations divide by $H - 1$), $Re_\thet
 - M. Drela and M. B. Giles, "Viscous-inviscid analysis of transonic and low Reynolds number airfoils", AIAA Journal 25(10), 1987, pp. 1347-1355.
 - M. Drela, "Two-dimensional transonic aerodynamic design and analysis using the Euler equations", doctoral thesis, MIT Gas Turbine Laboratory Report 187, 1986.
 - T. J. Swafford, "Analytical approximation of two-dimensional separated turbulent boundary-layer velocity profiles", AIAA Journal 21(6), 1983, pp. 923-926.
-- P. D. Green, D. G. Weeks and J. W. F. Brooman, "Prediction of turbulent boundary layers and wakes in compressible flow by a lag-entrainment method", ARC R and M 3791, 1977.
+- J. E. Green, D. J. Weeks and J. W. F. Brooman, "Prediction of turbulent boundary layers and wakes in compressible flow by a lag-entrainment method", ARC R and M 3791, 1977.
 - V. M. Falkner and S. W. Skan, "Some approximate solutions of the boundary layer equations", ARC R and M 1314, 1930.

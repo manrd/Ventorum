@@ -8,6 +8,26 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Documentation
+
+- Corrected statements that the code does not follow: the README scope (the vortex lattice has a
+  compressibility correction; the vortex-ring solvers model unsteady flow) and its list of agent tools and of
+  the Irodov rule; the free-air height derivative in the dynamic-derivative table; the trim probe of a steady
+  starting wake in the free-flight guide; the solver and the ranges of the Aerosonde example; the sweep
+  warning of the stall example; the moment axes of the time-domain and dynamic-derivative agent tools and of
+  the perturbed cases of the stability tool; the stale derivative-matrix example output of the agent guide;
+  the GPU condition of the CPU LU tuning step; the angle in the mesh-convergence caption of the verification
+  report (now taken from the case). The environment-variable reference now lists `VENTORUM_GPU_CACHE_BYTES`.
+- Release review: the README lists the 3D panel solver, the 2D viscous section solver and all examples, its
+  ground-effect block runs alone, its links are absolute (they also work on a package index page), and the
+  install commands quote the extras. The GPU guide lists the 3D panel and vortex-ring solvers. The
+  environment reference lists `PYTORCH_NO_CUDA_MEMORY_CACHING`. The package metadata has project URLs,
+  Python 3.13 and a description of all methods.
+- The parasite-drag theory page had a control character in place of the LaTeX approximation command (from a
+  correction in 0.7.2). A new test refuses control characters in tracked text files.
+- The lag-entrainment source now names its authors with the initials of the report (J. E. Green and D. J. Weeks),
+  and the airfoil overview says that only the hinge treatment "none" returns a copy at a zero flap deflection.
+
 ## [0.7.2] - 2026-12-07
 
 Fixes from a review of the whole package by several reviewers (night of 2026-12-07). Each fix has a regression

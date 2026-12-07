@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/_static/ventorum_logo.png" alt="Ventorum, Computational Aerodynamics Engine" width="446">
+  <img src="https://raw.githubusercontent.com/manrd/Ventorum/main/docs/_static/ventorum_logo.png" alt="Ventorum, Computational Aerodynamics Engine" width="446">
 </p>
 
 **Author:** Manuel Alejandro Rodriguez Diaz, PhD
@@ -13,11 +13,11 @@ Ventorum is a Python package for the aerodynamic analysis of wings and aircraft 
 
 The methods are valid for:
 
-- Incompressible flow: Mach number below 0.3 (ISA speed of sound at the air density). There is no compressibility correction. Above Mach 0.3 a case is out of the envelope: `analyze` gives a warning and the trust rating is LOW or UNRELIABLE.
+- Incompressible flow: Mach number below 0.3 (ISA speed of sound at the air density). Above Mach 0.3 a case is out of the envelope: `analyze` gives a warning and the trust rating falls. With `FlightCondition.mach` from 0.3 to below 0.7, the vortex lattice applies the Prandtl-Glauert correction in the form of Goethert, as an estimate rated UNRELIABLE; Mach 0.7 or more is refused. The other solvers refuse `mach > 0` (see `docs/user/solvers.md`).
 - Attached flow. The nonlinear lifting line uses section polars to show the start of stall. Results after stall are not reliable.
-- Thin lifting surfaces. The surfaces have no thickness; section thickness enters only through the section polars.
+- Thin lifting surfaces, except in the 3D panel method (`"panel3d"`). In the other solvers the surfaces have no thickness; section thickness enters only through the section polars. The 2D viscous section solver (Ventorum-2D, `ventorum.panel2d`) computes section polars from the section shape; see `docs/theory/ventorum_2d.md`.
 
-The package does not model compressibility, leading-edge vortex lift (slender, highly swept wings), wake roll-up, unsteady flow or a fuselage.
+The package does not model leading-edge vortex lift (slender, highly swept wings), wake roll-up or a fuselage. Unsteady flow is modelled only by the vortex-ring solvers (`dynamic_derivatives`, `time_response`, `indicial_response`, `free_flight`), with a prescribed wake; see the unsteady guides in `docs/user/`.
 
 ## Solvers
 
@@ -27,7 +27,8 @@ The package does not model compressibility, leading-edge vortex lift (slender, h
 | `"vlm"` | Vortex lattice. Each panel has a horseshoe vortex: the bound segment is at the panel quarter chord, the trailing legs follow the surface to the trailing edge and then the wake direction. One or more chordwise panels. Induced drag in the Trefftz plane. | Any planform: sweep, dihedral, taper, twist, several surfaces, ground effect. | Linear section data. A tabulated polar is used through its linear part, with a warning. |
 | `"linear"` | Numerical lifting line (W. F. Phillips and D. O. Snyder, Journal of Aircraft 37(4), 2000) | Unswept wings of moderate to high aspect ratio. | Not grid convergent with sweep or with a kinked quarter-chord line (a warning is given). Refused in ground effect below h_min/c = 1. |
 | `"nonlinear"` | The same lifting line, solved with Newton iteration on the section polars (smooth PCHIP interpolation, line search, restarts; sweeps start from the previous angle) | Start of stall with tabulated polars on unswept wings. Select it explicitly. | As `"linear"`. Far past the maximum lift the lifting line can have more than one solution or none; a case that does not converge is reported (`converged=False`, low trust). |
-| `"fourier"` | Classical Fourier series (H. Glauert, 1926) | One symmetric, unswept, planar wing. | No ground effect. |
+| `"fourier"` | Classical Fourier series (H. Glauert, 1926) | One symmetric, unswept, planar wing. | No sideslip, no ground effect, no body rates, no deflected control, no compressibility. |
+| `"panel3d"` | 3D potential-flow panel method with constant sources and doublets on the closed wing surface (Ventorum-3DP) | Thick wings: the section shape enters the solution; ground effect. | Inviscid and incompressible (`mach > 0` is refused). Dense solve: the cost grows fast with the panel count. |
 
 The solvers run their vortex kernels on all CPU cores. Each kernel gets its backend from the tuner, per kernel and per case size: Cython (the default on Linux and Windows), Numba or numpy, and PyTorch when the machine profile selects it (see `docs/user/how_to_backends.md`). Independent cases (sweeps, batches) run side by side. Run `ventorum-tune` once after installation: it measures the machine and stores the best backend and thread settings. Without it, Ventorum uses defaults that work on any machine. See `docs/user/parallel.md`.
 
@@ -45,13 +46,13 @@ On a machine with an NVIDIA CUDA GPU, the vortex lattice and the linear and nonl
 
 ## Installation
 
-From the root directory:
+From a copy of the repository, in its root directory:
 
 ```bash
 pip install -e .
 ```
 
-Dependencies: `numpy`, `scipy`, `matplotlib`, `numba` and `torch`. On a machine with no GPU, install the CPU build of PyTorch first (`pip install torch --index-url https://download.pytorch.org/whl/cpu`). The Cython kernels are compiled when a C compiler is present; without one, the installation continues with the Numba and numpy kernels. Optional: `pandas` (`pip install -e .[tables]`) for table export; NVIDIA Warp (`pip install -e .[gpu]`) for the GPU pipelines, with the CUDA build of PyTorch. Development: `pip install -e .[dev]` (pytest, pytest-cov, ruff). Documentation: `pip install -e .[docs]`.
+Dependencies: `numpy`, `scipy`, `matplotlib`, `numba`, `threadpoolctl` and `torch`. On a machine with no GPU, install the CPU build of PyTorch first (`pip install torch --index-url https://download.pytorch.org/whl/cpu`). The Cython kernels are compiled when a C compiler is present; without one, the installation continues with the Numba and numpy kernels. Optional: `pandas` (`pip install -e ".[tables]"`) for table export; NVIDIA Warp (`pip install -e ".[gpu]"`) for the GPU pipelines, with the CUDA build of PyTorch. Development: `pip install -e ".[dev]"` (pytest, pytest-cov, ruff). Documentation: `pip install -e ".[docs]"`. Put the quotes around the extras: some shells (for example zsh) read the brackets as a file pattern.
 
 ## Quick Start
 
@@ -88,8 +89,11 @@ plt.show()
 ## Ground Effect
 
 ```python
+import ventorum as vt
 from ventorum.ground_effect import analyze_ground_effect
 
+wing = vt.LiftingSurface(name="Wing", semi_span=5.0,
+                         sections=[vt.WingSection(y_frac=0.0, chord=1.0), vt.WingSection(y_frac=1.0, chord=1.0)])
 res = analyze_ground_effect(wing, h=0.6, alpha_deg=4.0, phi_deg=2.0, height_ref="te")
 print(res.CL, res.CDi, res.Cl, res.h_min_over_c)
 ```
@@ -123,7 +127,7 @@ Ventorum has a tool interface for AI agents and automated design loops (Python c
 
 - **Strict inputs.** Keys carry their unit (`span_m`, `root_chord_m`, `sweep_le_deg`, `tip_twist_deg`, `V_inf_m_s`, `alpha_deg`, `rho_kg_m3` or `altitude_m`, `h_m`, ...). Unknown or ambiguous keys (`alpha`, `aoa`, `washout`, `aspect_ratio`, ...) are refused with a list of the allowed keys. Numbers must be numbers and booleans must be booleans. A mesh larger than 4000 panels is refused. Each call also estimates its total work (the sum of N^2 over all planned solves, with N the panel count of each lattice; the unsteady tools also count their wake kernel evaluations) and refuses a call above the budget of 200000000 units (about 12 solves of 4000 panels); use fewer angles, heights, levels, cases, or panels to stay within it. `get_tool_schemas(format=...)` exports the same schemas for OpenAI, Anthropic, Gemini and MCP.
 - **Honest outputs.** Every result has `status` (`"success"` or `"error"` with `error.type`: `invalid_input`, `ground_strike`, `invalid_method` or `internal`). The output is strict JSON (no NaN). Ground strikes and refused heights are reported per row; failed batch candidates are listed, not dropped. The static margin uses the given CG position.
-- **Tools:** `ventorum_wing_analysis`, `ventorum_polar_sweep`, `ventorum_ground_effect` (one chordwise mesh for all heights and free air; Irodov margins with 2 or more heights; a one-sided difference with 2), `ventorum_stability_derivatives`, `ventorum_batch_evaluate`, `ventorum_mesh_convergence`.
+- **Tools:** `ventorum_wing_analysis`, `ventorum_polar_sweep`, `ventorum_ground_effect` (one chordwise mesh for all heights and free air; the Irodov margin at each valid height from local central differences of `height_derivatives`, so one height is enough), `ventorum_stability_derivatives`, `ventorum_derivative_matrix`, `ventorum_trim`, `ventorum_batch_evaluate`, `ventorum_mesh_convergence`, `ventorum_error_bars`, `ventorum_panel_analysis`, `ventorum_airfoil_geometry`, `ventorum_airfoil_polar`, `ventorum_dynamic_derivatives`, `ventorum_time_response`, `ventorum_time_response_batch`, `ventorum_indicial_response`, `ventorum_free_flight`, `ventorum_free_flight_batch`, `ventorum_undeformed_nodes`, `ventorum_machine_capabilities`, `ventorum_tune_machine`. The full list with schemas is in `docs/agent/index.md`.
 - **Trust score.** The uncertainty bands are heuristic and not calibrated against experiments; do not use them as error bars.
 - **MCP:** `python -m ventorum.agent --mcp` (JSON-RPC 2.0 over stdio). **Command line:** `python -m ventorum.agent --list` and `--tool NAME --args JSON`.
 - **Audit log:** written only if the environment variable `VENTORUM_AGENT_AUDIT_LOG` gives a file path.
@@ -137,7 +141,7 @@ res = call_tool("ventorum_wing_analysis", {
     "detail_level": "summary",
 })
 print(res["executive_summary"])
-# [Ventorum RESULT] Wing: CL=0.4347, CDi=0.00607, CD=0.00607 (CDi only: the airfoils have no profile drag, cd0 = 0), L/D=71.65, e=0.991, Cm=-0.1865 about [0, 0, 0] m. Condition: alpha=5 deg, beta=0 deg, V=45 m/s, free air. Solver: vlm, converged=True. Trust 1.00 (HIGH), 0 warning(s).
+# [Ventorum RESULT] Wing: CL=0.4347, CDi=0.00607, CD=0.00607 (CDi only: the airfoils have no profile drag, cd0 = 0), L/D=71.65, e=0.991, Cm=-0.1865 about [0, 0, 0] m. Condition: alpha=5 deg, beta=0 deg, V=45 m/s, free air. Solver: vlm, converged=True. Computed on cpu in float64. Trust 1.00 (HIGH), 0 warning(s).
 
 bad = call_tool("ventorum_wing_analysis", {"wing": {"span_m": 12.0, "chord_m": 1.4}, "flight_condition": {"aoa": 4.5}})
 print(bad["error"]["message"])
@@ -170,8 +174,14 @@ The `examples/` directory contains these scripts:
 8. `08_multi_instance_parallel.py`: Several independent cases in parallel.
 9. `09_aerosonde_uav.py`: Aerosonde UAV model with plots.
 10. `10_ai_agent_tool_integration.py`: AI agent tool calls, MCP schemas, stability derivatives and trust score.
+11. `11_trim.py`: Trim of a wing, tail and fin with aileron, elevator and rudder.
+12. `12_openmdao_twist.py`: Twist optimisation in OpenMDAO with adjoint gradients (needs the extra `mdo`).
+13. `13_dynamic_derivatives.py`: Frequency-dependent longitudinal dynamic derivatives in free air and ground effect.
+14. `14_time_response.py`: Time-domain response: pitch oscillation with a moving flap, a 1-cosine gust, and head-wind shear in ground effect.
+15. `15_free_flight.py`: Free-body flight with the time-domain solver: an elevator doublet, a pitch damper, and a descent towards the ground.
+16. `airfoil_ground_effect.py` and `airfoil_naca_flap.py`: 2D inviscid sections in ground effect and with a plain flap.
 
-Examples 08 and 09 write their output to `examples/output/` (not kept in git). The other examples print their results.
+Examples 08, 09, 14 and 15 write their output to `examples/output/` (not kept in git), and the two airfoil examples save PNG files. The other examples print their results. The list with more detail is in `docs/user/examples.md`.
 
 ## Geometry System
 
@@ -219,7 +229,7 @@ GitHub Actions runs the same checks, the documentation build, the verification s
 
 ## Cite
 
-Use the citation metadata in [`CITATION.cff`](CITATION.cff) to cite Ventorum.
+Use the citation metadata in [`CITATION.cff`](https://github.com/manrd/Ventorum/blob/main/CITATION.cff) to cite Ventorum.
 The [repository](https://github.com/manrd/Ventorum) provides the source code.
 A release DOI is not available yet.
 

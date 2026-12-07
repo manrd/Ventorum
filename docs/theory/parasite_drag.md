@@ -78,7 +78,7 @@ The alternative is the streamlined-body form factor of S. F. Hoerner, "Fluid-Dyn
 FF = 1 + 1.5\,(d/l)^{3/2} + 7\,(d/l)^3 .
 ```
 
-The Hoerner factor falls with rising fineness for all $f$. The Raymer factor falls up to $f = 72000^{1/4} pprox 16.4$ (where its derivative $-180/f^4 + 1/400$ is zero) and rises slowly above it.
+The Hoerner factor falls with rising fineness for all $f$. The Raymer factor falls up to $f = 72000^{1/4} \approx 16.4$ (where its derivative $-180/f^4 + 1/400$ is zero) and rises slowly above it.
 
 ### Build-up
 

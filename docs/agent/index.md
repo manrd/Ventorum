@@ -15,7 +15,7 @@ Ventorum has a tool interface for AI agents and automated design loops: Python c
 - **No explicit null in the input.** A key with the value `null` is refused with `invalid_input` that names the key, at the top level and in nested objects. Omit the key to get its default.
 - **Mesh limit.** A lattice mesh larger than 4000 panels is refused when the caller set its counts (15000 half-mesh panels for the 3D panel solver). When the spanwise count is automatic, the tools reduce it first (see [Automatic mesh fit](#automatic-mesh-fit)).
 - **Every result has a status:** `"success"`, or `"error"` with `error.type` from the table below.
-- **Moment axes.** Every tool that returns moments takes an optional `axes` input (`"body"`, `"stability"`, `"wind"` or `"all"`, default `"body"`); each success result carries the field `"axes"`. `body` is fixed to the aircraft, `stability` is turned by alpha about y, `wind` is turned by beta about z so that x lies along the free stream (see `docs/user/conventions.md`). `CL`, `CD` and `CY` are relative to the free stream in every set. With `"all"` the result keeps the body-axis values and adds the three sets under `"moments"` (per row for tables). Stability derivatives give the moment derivatives (Cm_alpha, Cl_beta, Cn_beta) in the selected axes: the axes of the reference condition, held fixed while alpha and beta change. CL_alpha and CY_beta are relative to the free stream in every set; static margin and neutral point use the body-axis Cm_alpha.
+- **Moment axes.** Every tool that returns moments takes an optional `axes` input (`"body"`, `"stability"`, `"wind"` or `"all"`, default `"body"`); each success result carries the field `"axes"`. `body` is fixed to the aircraft, `stability` is turned by alpha about y, `wind` is turned by beta about z so that x lies along the free stream (see `docs/user/conventions.md`). `CL`, `CD` and `CY` are relative to the free stream in every set. With `"all"` the result keeps the body-axis values and adds the three sets under `"moments"` (per row for tables). Stability derivatives give the moment derivatives (Cm_alpha, Cl_beta, Cn_beta) in the selected axes: the axes of the reference condition, held fixed while alpha and beta change. CL_alpha and CY_beta are relative to the free stream in every set; static margin and neutral point use the body-axis Cm_alpha. Exceptions: `ventorum_error_bars` does not accept `"all"`; `ventorum_dynamic_derivatives` accepts only `"body"` and `"stability"`, the axes of the mean state held fixed; the time-domain tools (`ventorum_time_response`, `ventorum_time_response_batch`, `ventorum_indicial_response`, `ventorum_free_flight`, `ventorum_free_flight_batch`) have no `axes` input and no `axes` field: their moments are in the body axes of the mean state, and the rotations of the motion input do not change the output axes.
 - **Strict JSON output.** A value that is not defined (for example L/D at zero drag) is `null`.
 - **Audit log:** written only if the environment variable `VENTORUM_AGENT_AUDIT_LOG` gives a file path.
 
@@ -178,14 +178,14 @@ Example output (abridged: the rows CD, CY, Cl and Cn and the keys `rows`, `notes
               "p_hat": "central, 0.01", "q_hat": "central, 0.01", "r_hat": "central, 0.01"},
   "axes": "body",
   "matrix": {
-    "CL": {"alpha_per_rad": 4.828981, "beta_per_rad": 0.0, "delta:elevator_per_rad": 2.697583,
-           "p_hat": -0.0, "q_hat": 7.320158, "r_hat": -0.0},
-    "Cm": {"alpha_per_rad": -1.175825, "beta_per_rad": -0.0, "delta:elevator_per_rad": -1.287283,
-           "p_hat": -0.0, "q_hat": -2.502685, "r_hat": -0.0}
+    "CL": {"alpha_per_rad": 4.829238, "beta_per_rad": 0.0, "delta:elevator_per_rad": 2.911972,
+           "p_hat": -0.0, "q_hat": 7.324672, "r_hat": 0.0},
+    "Cm": {"alpha_per_rad": -1.174044, "beta_per_rad": 0.0, "delta:elevator_per_rad": -1.3419,
+           "p_hat": 0.0, "q_hat": -2.546347, "r_hat": 0.0}
   },
   "diagnostics": {
-    "static_margin_fraction": 0.24349,
-    "neutral_point_x_m": 0.24349,
+    "static_margin_fraction": 0.24311,
+    "neutral_point_x_m": 0.24311,
     "controls": {
       "elevator": {"CY_farfield_delta_per_rad": 0.0, "Cn_trefftz_delta_per_rad": 0.0, "warnings": []}
     }
