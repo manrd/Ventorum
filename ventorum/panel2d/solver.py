@@ -193,7 +193,7 @@ def panel_layout(bodies_np: list) -> PanelLayout:
     n_pan = 0
     for b_id, b in enumerate(bodies_np):
         n = len(b)
-        chord = float(np.max(b[:, 0]) - np.min(b[:, 0]))
+        chord = section_chord(b)
         gap = float(np.hypot(*(b[0] - b[-1])))
         is_sharp = gap <= SHARP_TE_GAP * (chord if chord > 0.0 else 1.0)
         ranges.append((start, start + n))
