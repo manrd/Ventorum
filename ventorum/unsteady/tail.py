@@ -60,6 +60,14 @@ oscillation and overflow at all reduced frequencies and ground heights. The
 substitution ``u = L tan(theta)`` with ``L = min(a_min, 2 / kappa)`` maps
 ``[0, inf)`` to ``[0, pi/2)`` for 32-point Gauss-Legendre quadrature.
 
+Analyticity alone does not ensure that this fixed rule resolves branch
+points near the contour. For ``0 < a_min < max(rho_L, rho_R)``, first
+integrate a graded real segment ``[0, pad]`` with zero added core. Use the
+same geometric pad and grading as below, then start the contour at ``pad``
+with scale ``min(pad, 2 / kappa)``. This selective rule is a numerical
+construction from the Biot-Savart decomposition above, not a new wake model.
+All other upstream pairs retain the original contour.
+
 When an evaluation point lies aft of the tail start (``a_min <= 0``, for
 example a tailplane more than the discrete wake length behind a wing), the
 integral splits into a finite real segment ``[0, xi_0]`` and a
@@ -349,6 +357,59 @@ def _real_segment_integrals(
     return I_tr_R, I_tr_L, I_sp0, I_sp1
 
 
+def _upstream_integrals(
+    a_L: np.ndarray,
+    a_R: np.ndarray,
+    rho2_L: np.ndarray,
+    rho2_R: np.ndarray,
+    v0_sq: np.ndarray,
+    v0_dot_v1: np.ndarray,
+    v1_sq: np.ndarray,
+    tL_0: np.ndarray,
+    tR_0: np.ndarray,
+    d_dot_us: np.ndarray,
+    L_scale: np.ndarray,
+    kappa: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Resolve near-start upstream pairs with a graded real segment [m].
+
+    Only ``0 < a_min < max(rho_L, rho_R)`` uses the added segment. Its
+    endpoint is the existing geometric pad. The added segment has zero
+    core, consistent with the upstream contour. Other pairs use the
+    original contour with the original scale and arithmetic.
+    """
+    fields = (a_L, a_R, rho2_L, rho2_R, v0_sq, v0_dot_v1, v1_sq, tL_0, tR_0, d_dot_us)
+    a_min = np.minimum(np.minimum(a_L, a_R), -v0_dot_v1 / np.maximum(v1_sq, 1e-300))
+    selected = (a_min > 0.0) & (a_min < np.sqrt(np.maximum(rho2_L, rho2_R)))
+    if not np.any(selected):
+        return _contour_integrals(*fields, L_scale, kappa)
+
+    result = [np.empty(a_L.shape, dtype=np.complex128) for _ in range(4)]
+    safe = ~selected
+    if np.any(safe):
+        values = _contour_integrals(*(f[safe] for f in fields), L_scale[safe], kappa)
+        for dest, value in zip(result, values, strict=True):
+            dest[safe] = value
+
+    chosen = [f[selected] for f in fields]
+    rc2 = np.zeros(chosen[0].size)
+    width = np.abs(chosen[7] - chosen[8])
+    _, pad, centers, scales = _segment_layout(*chosen[:7], rc2, width)
+    n_wave = _n_wave_panels(kappa, pad)
+    batch = max(1, _TAIL_CHUNK_BYTES // (4 * 64 * (3 + n_wave) * 16))
+    indices = np.flatnonzero(selected)
+    for start in range(0, indices.size, batch):
+        end = min(start + batch, indices.size)
+        f = [x[start:end] for x in chosen]
+        xi_0 = pad[start:end]
+        xi, weights = _graded_segment_nodes(xi_0, centers[start:end], scales[start:end], kappa, n_wave)
+        first = _real_segment_integrals(*f, xi, weights, kappa, rc2[start:end])
+        last = _contour_integrals(*f, np.minimum(xi_0, 2.0 / kappa), kappa, xi_shift=xi_0)
+        for dest, real, contour in zip(result, first, last, strict=True):
+            dest.flat[indices[start:end]] = real + contour
+    return tuple(result)
+
+
 def harmonic_tail_velocity(
     P: np.ndarray,
     p_left: np.ndarray,
@@ -446,7 +507,7 @@ def harmonic_tail_velocity(
 
         if bool(np.all(a_min > 0.0)):
             L_scale = np.minimum(a_min, 2.0 / kap)
-            I_tr_R, I_tr_L, I_sp0, I_sp1 = _contour_integrals(
+            I_tr_R, I_tr_L, I_sp0, I_sp1 = _upstream_integrals(
                 a_L, a_R, rho2_L, rho2_R, v0_sq, v0_dot_v1, v1_sq_2d,
                 tL_0, tR_0, dus_2d, L_scale, kap,
             )
@@ -458,7 +519,7 @@ def harmonic_tail_velocity(
             pos = a_min > 0.0
             if np.any(pos):
                 L_p = np.minimum(a_min[pos], 2.0 / kap)
-                rR, rL, s0, s1 = _contour_integrals(
+                rR, rL, s0, s1 = _upstream_integrals(
                     a_L[pos], a_R[pos], rho2_L[pos], rho2_R[pos],
                     v0_sq[pos], v0_dot_v1[pos], v1_sq_2d[pos],
                     tL_0[pos], tR_0[pos], dus_2d[pos], L_p, kap,

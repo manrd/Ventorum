@@ -8,6 +8,13 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Fixed
+
+- RESULT CHANGE. The harmonic far-wake tail uses a graded real segment for
+  targets just upstream of its start, on CPU and GPU. This removes the large
+  contour error in short-wake wing-tail dynamic derivatives. Other upstream
+  pairs and the displaced steady tail retain their existing paths.
+
 ## [0.7.2] - 2026-12-07
 
 Fixes from a review of the whole package by several reviewers (night of 2026-12-07). Each fix has a regression
