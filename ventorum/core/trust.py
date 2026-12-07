@@ -913,11 +913,16 @@ def mean_line_strip_jump(lattice: VortexLattice | None, spanwise_list: Sequence 
     camber = lattice.geometric_camber
     control = np.zeros(lattice.n_strips, dtype=bool)
     eta = np.abs(np.asarray(lattice.eta, dtype=float))
-    names = [s.name for s in lattice.surfaces]
     for info in getattr(lattice, "control_info", []) or []:
-        if float(info.get("deflection_rad", 0.0)) == 0.0 or info.get("surface") not in names:
+        if float(info.get("deflection_rad", 0.0)) == 0.0:
             continue
-        sf = lattice.surfaces[names.index(info["surface"])]
+        s_idx = info.get("surface_index")
+        if s_idx is not None:
+            sf = next((s for s in lattice.surfaces if s.index == s_idx), None)
+        else:
+            sf = next((s for s in lattice.surfaces if s.name == info.get("surface")), None)
+        if sf is None:
+            continue
         idx = np.arange(sf.strips.start, sf.strips.stop)
         lo = float(info.get("eta_start_eff", 0.0)) - 0.05
         hi = float(info.get("eta_end_eff", 1.0)) + 0.05

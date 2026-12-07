@@ -161,3 +161,23 @@ def test_ground_effect_tail_elevator_duplicate_surface_names_bit_identical():
     r_dup = _quiet(vt.analyze, ac_dup, cond, st)
     r_ref = _quiet(vt.analyze, ac_ref, cond, st)
     _assert_bit_identical(hinge_moments(r_dup), hinge_moments(r_ref))
+
+
+def test_mean_line_jump_masks_the_control_of_the_right_surface():
+    """The strip-jump diagnostic of the trust score finds the control surface by index, not by name."""
+    from types import SimpleNamespace
+
+    from ventorum.core.trust import mean_line_strip_jump
+
+    wing = SimpleNamespace(name="Wing", index=0, strips=slice(0, 4))
+    tail = SimpleNamespace(name="Wing", index=1, strips=slice(4, 8))
+    lattice = SimpleNamespace(
+        geometric_camber=np.ones(8, dtype=bool), has_camber_offset=True, n_strips=8,
+        eta=np.array([0.125, 0.375, 0.625, 0.875] * 2), surfaces=[wing, tail],
+        control_info=[{"surface": "Wing", "surface_index": 1, "deflection_rad": 0.1,
+                       "eta_start_eff": 0.5, "eta_end_eff": 1.0}],
+    )
+    wing_cl = SimpleNamespace(Cl=np.array([0.50, 0.50, 0.50, 0.50]))
+    tail_cl = SimpleNamespace(Cl=np.array([0.20, 0.20, 0.20, 0.60]))  # jump at the tail flap only
+    # The flap strips of the tail (and their neighbours) are left out, so no jump remains.
+    assert mean_line_strip_jump(lattice, [wing_cl, tail_cl]) == 0.0

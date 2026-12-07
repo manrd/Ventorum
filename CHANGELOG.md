@@ -13,7 +13,9 @@ a minor version can change a public interface.
 - `hinge_moments`: look up each control by the index of its surface in the aircraft (`surface_index` in
   `lattice.control_info`), not by the surface name. Before, when two surfaces shared a name (such as the
   default `"Wing"`), a control on the later surface took the strips and hinge geometry of the first surface
-  with that name. With distinct surface names, every hinge moment is bit-identical.
+  with that name. The strip-jump diagnostic of the trust score on a cambered mean-line lattice had the same
+  defect (it left out the strips of the wrong control surface). With distinct surface names, every hinge
+  moment and trust value is bit-identical.
 
 ## [0.7.2] - 2026-12-07
 
