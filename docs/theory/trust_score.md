@@ -133,6 +133,9 @@ Output structure. An `ErrorBar` holds the coefficient name, the fine-level value
 
 Limits. The bar covers the spanwise discretisation error only; the chordwise error is not in the bar. The bar is about the mesh, not about the model: it is not an error against experiment.
 
+Every mesh-level production solve must converge. If one does not converge, the numerical layer raises
+`ValueError` and names the level. An iterative residual is not spanwise discretisation error.
+
 ### Layer 2: input uncertainty (implemented)
 
 Each of the six force and moment coefficients of a case gets an input-uncertainty bar when the user gives the standard uncertainties (one standard deviation) of the flow inputs and of the linear section properties. The method is first-order (linear) propagation of uncertainty, the law of propagation of uncertainty of the GUM (JCGM 100:2008, section 5.1, equation 10 for independent inputs and equation 13 of section 5.2 with correlations): `u_c(f)^2 = J U J^T` with `J` the gradient of the coefficient with respect to the inputs and `U` the covariance matrix of the inputs. The expanded half-width is `k u_c` with the coverage factor `k` (default 2, GUM section 6). The combination of the numerical layer and the input layer by root sum of squares of independent contributions follows Oberkampf and Roy (2010).
@@ -144,6 +147,18 @@ Gradients. The gradients come from `ventorum.gradients` (discrete adjoint) when 
 Output structure. The layer-2 `LayerContribution` has `layer="input"`, `half_width = k u_c`, a method that names the GUM law and the gradient method, and an empty `values` field. `ErrorBar.coverage` stays None (the bar is not calibrated); a note states that `k = 2` assumes a normal distribution of the output. Each bar also gives the share of each input in `u_c^2` (they sum to 1 when `u_c > 0`; with correlations a share can be negative), so the user sees which input dominates. The layer-2 result has status `"input_only"`. `ventorum.core.error_bars.combine_error_bars` combines a layer-1 result and a layer-2 result of the same case into one `ErrorBarResult` with status `"numerical_and_input"`: the half-width is `sqrt(h_num^2 + h_input^2)` and the interval is centred on the fine-level value of layer 1. A bar whose layer 1 has no interval keeps no interval, and a note says why.
 
 Limits. The bar is first order: it is exact only for small uncertainties of a near-linear response. The coverage factor is not calibrated. Geometry (node) uncertainty is not covered.
+
+Refusals. The positive-semidefinite check uses the dimensionless correlation matrix of inputs with
+positive standard uncertainty. Thus an unrelated uncertainty with different units cannot hide an
+invalid correlation block. A propagated variance that is negative beyond round-off raises `ValueError`.
+The base production solve and every central-difference perturbation must converge. A failed solve
+raises `ValueError`; it cannot authorize the finite-difference fallback.
+
+Combination checks the flight condition and the geometry, as well as the axes and solver. The two layers may use different meshes.
+Each layer keeps an internal snapshot made with the existing exact surface and mesh cache fingerprints.
+The geometry snapshot includes the resolved reference values and moment reference point. The mesh
+snapshot uses the resolved chordwise count. A mismatch raises `ValueError` and names the differing
+part. Missing case metadata is also refused. These internal snapshots do not change the JSON payload.
 
 The later layers are planned:
 

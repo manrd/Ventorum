@@ -54,6 +54,7 @@ from ventorum.core.error_bars import (
     ErrorBar,
     ErrorBarResult,
     LayerContribution,
+    _case_metadata,
 )
 
 #: Flow inputs with an uncertainty, in output order of the shares.
@@ -215,8 +216,10 @@ def _check_covariance(flow: dict[str, float], corr: dict[tuple[str, str], float]
     The covariance of the flow inputs is ``U[i, i] = sigma_i^2`` and
     ``U[i, j] = rho_ij sigma_i sigma_j`` [units of the inputs squared]. A
     pair with an input that has no uncertainty has no effect. The check
-    refuses ``U`` when its smallest eigenvalue is below ``-1e-12`` times
-    its largest eigenvalue.
+    uses the dimensionless correlation matrix of inputs with positive
+    uncertainty. It refuses that matrix when its smallest eigenvalue is
+    below ``-1e-12`` times its largest eigenvalue. Thus the check does not
+    depend on the units or relative sizes of the input uncertainties.
 
     Raises
     ------
@@ -224,17 +227,16 @@ def _check_covariance(flow: dict[str, float], corr: dict[tuple[str, str], float]
         If ``U`` is not positive semi-definite; the message names the
         correlation pairs.
     """
-    used = [pair for pair in corr if pair[0] in flow and pair[1] in flow]
+    order = [key for key, sigma in flow.items() if sigma > 0.0]
+    used = [pair for pair in corr if pair[0] in order and pair[1] in order]
     if not used:
         return
-    order = list(flow)
     index = {key: k for k, key in enumerate(order)}
-    sigma = np.array([flow[key] for key in order], dtype=float)
-    cov = np.diag(sigma ** 2)
+    correlation = np.eye(len(order))
     for first, second in used:
         i, j = index[first], index[second]
-        cov[i, j] = cov[j, i] = corr[(first, second)] * sigma[i] * sigma[j]
-    eig = np.linalg.eigvalsh(cov)
+        correlation[i, j] = correlation[j, i] = corr[(first, second)]
+    eig = np.linalg.eigvalsh(correlation)
     if eig[0] < -1e-12 * max(float(eig[-1]), 0.0):
         pairs = ", ".join(f"{pair!r}: {corr[pair]:g}" for pair in used)
         raise ValueError(
@@ -254,6 +256,11 @@ def _production_coeffs(
     from ventorum import analyze
 
     res = analyze(aircraft.clone(), condition=condition.clone(), settings=settings.clone())
+    if not res.converged:
+        raise ValueError(
+            "Cannot compute input error bars: the production solve did not converge. "
+            "The base solve and each central-difference perturbation must converge."
+        )
     moments = res.moments(axes)
     coeffs = {
         "CL": float(res.totals.CL),
@@ -410,8 +417,20 @@ def _propagate(
     for name in COEFFICIENT_NAMES:
         grad = np.array([float(jacobian[name].get(key, 0.0)) for key in order], dtype=float)
         var = float(grad @ cov @ grad)
-        # The covariance is positive semi-definite (checked at input); a
-        # negative value here is round-off only.
+        # Bound round-off in the two dot products by their absolute terms.
+        # The eigenvalue tolerance at input can still admit a small negative
+        # eigenvalue. It must not become a materially negative output variance.
+        if var < 0.0:
+            eps = np.finfo(float).eps
+            operations = 2 * len(order)
+            roundoff = (operations * eps / (1.0 - operations * eps)
+                        * float(np.abs(grad) @ np.abs(cov) @ np.abs(grad)))
+            if var < -roundoff:
+                raise ValueError(
+                    f"Cannot propagate input uncertainty for {name}: negative variance "
+                    f"{var:.3e} exceeds round-off ({roundoff:.3e}). "
+                    "Correct the input covariance."
+                )
         var = max(var, 0.0)
         u_c[name] = math.sqrt(var)
         if var <= 0.0:
@@ -490,7 +509,8 @@ def input_error_bars(
         a correlation pair given more than once, correlations that give
         an input covariance that is not positive semi-definite, or
         a section input outside the adjoint scope (tabulated airfoils,
-        Fourier solver), which names the limit.
+        Fourier solver), which names the limit. Also if a production solve
+        does not converge, or a propagated variance is negative beyond round-off.
     """
     if axes not in ("body", "stability", "wind"):
         raise ValueError(
@@ -605,4 +625,5 @@ def input_error_bars(
         levels=[],
         results=[base_res],
         notes=notes,
+        _case=_case_metadata(aircraft, cond, base, base_res),
     )
