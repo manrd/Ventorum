@@ -79,6 +79,7 @@ a minor version can change a public interface.
 - `ventorum.reference.analytic3d.prolate_spheroid_coefficients` uses the stable general form near a sphere
   (`|a - b| < 1e-4 max(a, b)`). Before, the closed forms lost precision there (6 % error at a relative axis
   difference of 1e-10, negative coefficients at 1e-12).
+- Ground-effect plots use the selected bank or angle of attack for the derivative panels, with the height data needed for the pivot correction. The ground-effect agent tool reports the lowest trust of the Irodov cases in each Irodov row and in the summary. It names lower-trust steps in the notes.
 
 ## [0.7.1] - 2026-12-07
 

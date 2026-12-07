@@ -1491,7 +1491,9 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                        "spacing of heights_m does not change it; when the work budget is short, only the "
                        "lowest valid height gets a margin (irodov.computed_at). Each row carries "
                        "trust_score, trust_rating, warnings and converged; the summary gives the lowest "
-                       "rating. Two heights closer than "
+                       "rating, including the Irodov cases. Each Irodov row gives trust_score, trust_rating "
+                       "and stepped_trust_min (null when no stepped case has lower trust than its base); "
+                       "irodov.notes names each lower-trust step. Two heights closer than "
                        "1e-6 * c_ref are refused. Fourier solver and wake_alignment 'body' are not allowed.",
         "parameters": {
             "type": "object",

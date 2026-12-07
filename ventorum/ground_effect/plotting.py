@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import functools
 import os
+from dataclasses import replace
 import numpy as np
 import matplotlib.pyplot as plt
 
@@ -54,6 +55,27 @@ def _styled(func):
         with plt.rc_context(STYLE_CONFIG):
             return func(*args, **kwargs)
     return wrapper
+
+
+def _slice_derivatives(
+    sweep: GroundEffectSweepResult,
+    alpha_idx: int | None = None,
+    phi_idx: int | None = None,
+) -> dict:
+    """Compute plot derivatives on the selected angle slice with all heights.
+
+    Keep the clearance and pivot heights [m] on the same slice. The
+    derivative calculation needs them for the pivot-height corrections.
+    """
+    a = slice(None) if alpha_idx is None else slice(alpha_idx, alpha_idx + 1)
+    p = slice(None) if phi_idx is None else slice(phi_idx, phi_idx + 1)
+    arrays = {}
+    for name in ("CL", "Cm", "Cl", "Cn", "CY", "h_min", "h_ref_grid"):
+        value = getattr(sweep, name)
+        if value is not None and value.ndim == 3:
+            arrays[name] = value[:, a, p]
+    selected = replace(sweep, alphas_deg=sweep.alphas_deg[a], phis_deg=sweep.phis_deg[p], **arrays)
+    return selected.compute_stability_derivatives()
 
 
 @_styled
@@ -190,7 +212,7 @@ def plot_roll_effect(
     axs[0].grid(True)
 
     # Subplot 2: Roll stability derivative Cl_phi vs h/c
-    derivs = sweep_result.compute_stability_derivatives()
+    derivs = _slice_derivatives(sweep_result, alpha_idx=a_idx)
     if "Cl_phi_deg" in derivs:
         stiff = -np.asarray(derivs["Cl_phi_deg"], dtype=float)
         ok = np.isfinite(stiff) & (stiff > 0)
@@ -259,7 +281,7 @@ def plot_pitch_stability(
     axs[0].grid(True)
 
     # 2. Pitch and height aerodynamic centres (aft of the reference point) vs h/c
-    derivs = sweep_result.compute_stability_derivatives()
+    derivs = _slice_derivatives(sweep_result, phi_idx=p0_idx)
     c = sweep_result.c_ref if sweep_result.c_ref > 0 else 1.0
     a_mid = len(alphas) // 2
     if "x_alpha" in derivs and "x_h" in derivs:
