@@ -159,9 +159,11 @@ def _probe_reference(aircraft, ref_point, height_ref, probe):
     candidates = strips[probe.strip_is_right[strips] == right]
     if candidates.size:
         strips = candidates
-    distances = np.minimum(np.linalg.norm(probe.le_left[strips] - root_le, axis=1),
-                           np.linalg.norm(probe.le_right[strips] - root_le, axis=1))
-    strip = int(strips[np.argmin(distances)])
+    d_left = np.linalg.norm(probe.le_left[strips] - root_le, axis=1)
+    d_right = np.linalg.norm(probe.le_right[strips] - root_le, axis=1)
+    idx = int(np.argmin(np.minimum(d_left, d_right)))
+    strip = int(strips[idx])
+    side = 0 if d_left[idx] <= d_right[idx] else 1
     fraction = 0.25 if height_ref == "qc" else 1.0
     for info in probe.control_info:
         eta = abs(probe.eta[strip])
@@ -175,6 +177,12 @@ def _probe_reference(aircraft, ref_point, height_ref, probe):
         delta = info["deflection_rad"]
         if not info["symmetric"] and not probe.strip_is_right[strip]:
             delta = -delta
+        if height_ref == "te":
+            # The lattice applies the join angle and the central node axis.
+            # Keep the original arithmetic when the root flap does not turn.
+            angle = probe.geom_cache["flap_field"]["angle"][strip, side]
+            if delta != 0.0 or angle != 0.0:
+                return (probe.te_left[strip] if side == 0 else probe.te_right[strip]).copy(), mode
         point = _rotate_flap_points(point[None, :], origin, axis, delta)[0]
         break
     return point, mode

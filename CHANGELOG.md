@@ -91,6 +91,26 @@ a minor version can change a public interface.
 - An instance summary gives the solver and panel count of the last single run, not the configured ones, when
   `analyze` ran with its own settings. The tuner stores the GPU batch crossover as the first case count where
   the GPU wins (it rounded to the nearest integer), and a quick tuner run passes `quick` to the kernel step.
+- RESULT CHANGE (ground-effect cases with `height_ref="te"` and a deflected root control
+  on a swept or tapered wing, or an antisymmetric control from the root). `analyze_ground_effect` and
+  `place_ground` now place the ground from the actual rotated root trailing-edge node of the lattice (with
+  the join-field deflection and the symmetry-plane hinge axis). Before, `_probe_reference` rotated the root point by the nominal control
+  deflection about the hinge axis of the right-root strip alone. Cases with no control at the root stay
+  bit-identical.
+- RESULT CHANGE (section-mode hinge moments with non-zero body rates `p`, `q`, `r` only). `hinge_moments` in
+  section mode now integrates each strip with its local onset dynamic pressure `q_loc = 0.5 rho |U_qc|^2` at
+  the quarter chord, matching the section loads (`Ch` stays referred to free-stream `q`). Before, section-mode
+  hinge moments always used the free-stream dynamic pressure. Cases with zero body rates stay bit-identical.
+- RESULT CHANGE (two touching chordwise controls that share a boundary strip with nodes at both hinges).
+  `hinge_moments` now keeps
+  each control's own flap panels and evaluates each control's own undeflected mean-surface hinge line on a
+  shared strip. Before, `flap_of[s]` kept only the last control in `surf.controls` and `_hinge_line` returned
+  the single stored `flap_hinges[s]`, so both controls used the wrong panels or hinge line and depended on
+  control list order. Cases with at most one control per strip stay bit-identical.
+- RESULT CHANGE (chordwise hinge moments at `Mach > 0` only). `hinge_moments` in chordwise mode now evaluates
+  the bound-vortex induced velocity with the Goethert mapping (`loads._near_field_velocity`), matching the
+  solve and near-field loads. Before, `_bound_forces` used the incompressible induced velocity with the
+  compressible circulation. Cases at `Mach = 0` stay bit-identical.
 
 ### Documentation
 
