@@ -485,7 +485,12 @@ def _run_leg(
     )
     if not polar_file.exists():
         return None, stdout
-    polar = load_xfoil_polar(polar_file)
+    try:
+        polar = load_xfoil_polar(polar_file)
+    except ValueError:
+        # An unusable generated table is a failed leg. Keep the XFOIL output
+        # for the existing failure diagnostic in run_xfoil.
+        return None, stdout
     if len(polar.alpha) == 0:
         return None, stdout
     return polar, stdout

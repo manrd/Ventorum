@@ -186,7 +186,7 @@ def test_blend_weight(bad):
 
 
 @pytest.mark.parametrize("reader", ["csv", "xfoil"])
-@pytest.mark.parametrize("rows", [[], ["0 0 .01 0 0"],
+@pytest.mark.parametrize("rows", [[],
     ["0 0 -.01 0 0", "5 .5 -.01 0 0"],
     ["0 0 .01 0 0", "5 nan .01 0 0"],
     ["0 0 .01 0 0", "5 BAD .01 0 0", "10 1 .01 0 0"]])
@@ -202,6 +202,33 @@ def test_polar_readers(tmp_path, reader, rows):
     path.write_text(text, encoding="utf-8")
     with pytest.raises(ValueError, match="alpha|Cl|Cd|line|data"):
         fn(path)
+
+
+@pytest.mark.parametrize("reader", [vt.load_csv_polar, vt.load_xfoil_polar])
+def test_single_point_polar_reader(tmp_path, reader):
+    path = tmp_path / "polar.txt"
+    path.write_text("alpha,Cl,Cd,Cm\n0,.2,.01,0\n" if reader is vt.load_csv_polar
+                    else "-----\n0 .2 .01 0 0\n", encoding="utf-8")
+    af = reader(path)
+    V.validate_airfoil(af, "polar data")
+    np.testing.assert_array_equal(af.alpha, [0.])
+    np.testing.assert_array_equal(af.Cl_data, [.2])
+
+
+@pytest.mark.parametrize("n_panels", [1, 2, 3])
+def test_geometry_only_accepts_small_mesh_and_partial_section_heights(n_panels):
+    from ventorum.geometry.lattice import _build_lattice
+
+    ac = aircraft()
+    ac.surfaces[0].n_panels = n_panels
+    ac.surfaces[0].sections[-1].z_le = .5
+    st = vt.SolverSettings(n_panels=n_panels, n_chord=1)
+    expected = _build_lattice(ac, st)
+    actual = vt.build_lattice(ac, st)
+    for field in ("a", "b", "cp", "normal_bc", "panel_length", "area"):
+        np.testing.assert_array_equal(getattr(actual, field), getattr(expected, field))
+    assert vt.compute_surface_n_panels(ac.surfaces[0], min_panels=1) == n_panels
+    assert vt.determine_optimal_spacing(ac.surfaces[0]) in ("cosine", "half-cosine")
 
 
 @pytest.mark.parametrize("kind", ["number", "spacing", "airfoil", "geometry", "polar_rank",

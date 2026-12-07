@@ -28,11 +28,9 @@ from typing import Any
 import numpy as np
 
 from ventorum.utils.validation import (
-    MIN_SPAN_M,
     _check_int,
-    _check_positive_length,
     _finite_value,
-    validate_surface,
+    _validate_mesh_surface,
 )
 
 
@@ -226,7 +224,7 @@ def determine_optimal_spacing(
     if surf is None:
         return "half-cosine"
 
-    validate_surface(surf)
+    _validate_mesh_surface(surf)
     _finite_value("dihedral_threshold_deg [deg]", dihedral_threshold_deg)
     _finite_value("sweep_threshold_deg [deg]", sweep_threshold_deg)
 
@@ -299,7 +297,7 @@ def compute_surface_n_panels(
     max_panels : int or None, optional
         Maximum allowed panels per semi-span. If None, defaults to max(500, base_n_panels * 2).
     """
-    validate_surface(surf)
+    _validate_mesh_surface(surf)
     for label, value in (("base_n_panels", base_n_panels), ("min_panels", min_panels)):
         _check_count(label, value)
     if max_panels is not None:
@@ -307,7 +305,9 @@ def compute_surface_n_panels(
         if max_panels < min_panels:
             raise ValueError("max_panels must be >= min_panels.")
     if reference_semi_span is not None:
-        _check_positive_length("reference_semi_span", reference_semi_span, MIN_SPAN_M)
+        _finite_value("reference_semi_span [m]", reference_semi_span)
+        if reference_semi_span <= 0.0:
+            raise ValueError("reference_semi_span [m] must be > 0.")
     # 1. Explicit user override on surface takes precedence
     user_n = getattr(surf, "n_panels", None)
     if user_n is not None:

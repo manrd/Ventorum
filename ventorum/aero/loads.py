@@ -156,7 +156,7 @@ def trefftz_induced_drag(
     """
     from ventorum.utils.validation import _check_array, _finite_value
 
-    _check_array("strip_gamma [m^2/s]", strip_gamma, (lattice.n_strips,))
+    _check_array("strip_gamma [m^2/s]", strip_gamma, (lattice.n_strips,), finite=False)
     _check_array("wake_dir [-]", wake_dir, (3,))
     _finite_value("rho [kg/m^3]", rho)
     if rho <= 0.0:
@@ -206,7 +206,7 @@ def trefftz_induced_drag_batch(
     """
     from ventorum.utils.validation import _check_array
 
-    _check_array("strip_gammas [m^2/s]", strip_gammas, (None, lattice.n_strips))
+    _check_array("strip_gammas [m^2/s]", strip_gammas, (None, lattice.n_strips), finite=False)
     _check_array("wake_dirs [-]", wake_dirs, (len(strip_gammas), 3))
     _check_array("rho [kg/m^3]", rho, (len(strip_gammas),))
     if np.any(np.asarray(rho) <= 0.0):
@@ -1054,7 +1054,7 @@ def compute_loads(
     """
     from ventorum.utils.validation import _check_array
 
-    _check_array("gamma_panel [m^2/s]", gamma_panel, (lattice.n_panels,))
+    _check_array("gamma_panel [m^2/s]", gamma_panel, (lattice.n_panels,), finite=False)
     return compute_loads_batch(
         lattice, np.asarray(gamma_panel, dtype=float)[None, :], [condition], S_ref, b_ref, c_ref,
         grounds=[ground], ref_point=ref_point,
@@ -1119,13 +1119,14 @@ def compute_loads_batch(
         One result per case.
     """
     from ventorum.utils.validation import (
-        _check_array, _check_reference_values, check_flight_condition_values,
+        _check_array, _check_reference_values, check_flight_condition_values, condition_is_checked,
     )
 
     for condition in conditions:
-        check_flight_condition_values(condition)
+        if not condition_is_checked(condition):
+            check_flight_condition_values(condition)
     _check_reference_values(S_ref, b_ref, c_ref)
-    _check_array("gamma_panels [m^2/s]", gamma_panels, (len(conditions), lattice.n_panels))
+    _check_array("gamma_panels [m^2/s]", gamma_panels, (len(conditions), lattice.n_panels), finite=False)
     if ref_point is not None:
         _check_array("ref_point [m]", ref_point, (3,))
     K = len(conditions)

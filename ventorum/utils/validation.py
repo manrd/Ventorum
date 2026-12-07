@@ -142,9 +142,21 @@ def _check_type(label: str, value: object, expected: type | tuple[type, ...]) ->
         raise InputError(f"{label} must have type {expected!r}; got {type(value).__name__}.")
 
 
-def _check_array(label: str, value: object, shape: tuple[int | None, ...]) -> np.ndarray:
-    """Return finite numeric data with the required shape and named unit."""
-    arr = _finite_table(label, value)
+def _check_array(
+    label: str, value: object, shape: tuple[int | None, ...], *, finite: bool = True,
+) -> np.ndarray:
+    """Return numeric data with the required shape and named unit.
+
+    Computed circulation can be non-finite. The trust score must grade it.
+    """
+    if finite:
+        arr = _finite_table(label, value)
+    else:
+        _reject_boolean_numbers(value, label)
+        try:
+            arr = np.asarray(value, dtype=float)
+        except (TypeError, ValueError) as exc:
+            raise InputError(f"{label}: value is not a number array.") from exc
     if arr.ndim != len(shape) or any(n is not None and n != s for n, s in zip(shape, arr.shape)):
         raise InputError(f"{label} must have shape {shape}; got {arr.shape}.")
     return arr
@@ -203,8 +215,8 @@ def validate_airfoil(airfoil: object, label: str) -> None:
         tag = f"{label}: tabulated airfoil {airfoil.name!r}"
         _reject_boolean_numbers(airfoil.Re, f"{tag}: Re")
         alpha = _check_array(f"{tag}: alpha [rad]", airfoil.alpha, (None,))
-        if alpha.size < 2 or np.unique(alpha).size < 2:
-            raise InputError(f"{tag}: alpha [rad] needs at least 2 distinct data points.")
+        if alpha.size == 0:
+            raise InputError(f"{tag}: alpha [rad] needs at least 1 data point.")
         for name in ("alpha", "Cl_data", "Cd_data", "Cm_data", "Cl_circulation_data"):
             value = getattr(airfoil, name)
             if value is None and name in ("Cl_data", "Cd_data"):
@@ -246,16 +258,51 @@ def validate_section(sec: WingSection, idx: int, surface_name: str) -> None:
         _check_length(f"{tag}: z_le", sec.z_le)
     if isinstance(sec.airfoil, TabulatedAirfoil):
         n = len(sec.airfoil.alpha)
-        if n < 2:
+        if n == 0:
             raise InputError(
                 f"[{surface_name}] Section {idx}: tabulated airfoil "
-                f"'{sec.airfoil.name}' needs at least 2 data points."
+                f"'{sec.airfoil.name}' needs at least 1 data point."
             )
         if len(sec.airfoil.Cl_data) != n or len(sec.airfoil.Cd_data) != n:
             raise InputError(
                 f"[{surface_name}] Section {idx}: tabulated airfoil "
                 f"'{sec.airfoil.name}' has mismatched array lengths."
             )
+
+
+def _validate_mesh_surface(surf: LiftingSurface) -> None:
+    """Check geometry needed for a finite, positive mesh.
+
+    Geometry builders also serve small metadata and unsteady meshes.
+    Solver panel minima and section-height conventions do not apply here.
+    """
+    _check_type("surface", surf, LiftingSurface)
+    tag = f"[{surf.name}]"
+    _finite_value(f"{tag} semi_span [m]", surf.semi_span)
+    if surf.semi_span <= 0.0:
+        raise InputError(f"{tag} semi_span [m] must be > 0.")
+    _check_array(f"{tag} position [m]", surf.position, (3,))
+    for name in ("incidence", "sweep_le", "dihedral"):
+        _finite_value(f"{tag} {name} [rad]", getattr(surf, name))
+    if len(surf.sections) < 2:
+        raise InputError(f"{tag} sections must contain root and tip.")
+    for idx, sec in enumerate(surf.sections):
+        _check_type(f"{tag} section {idx}", sec, WingSection)
+        _finite_value(f"{tag} section {idx} y_frac [-]", sec.y_frac)
+        _finite_value(f"{tag} section {idx} chord [m]", sec.chord)
+        if sec.chord <= 0.0:
+            raise InputError(f"{tag} section {idx} chord [m] must be > 0.")
+        _finite_value(f"{tag} section {idx} twist [rad]", sec.twist)
+        for name in ("x_le", "z_le"):
+            if getattr(sec, name) is not None:
+                _finite_value(f"{tag} section {idx} {name} [m]", getattr(sec, name))
+    fracs = np.array([sec.y_frac for sec in surf.sections])
+    if fracs[0] != 0.0 or fracs[-1] != 1.0 or not np.all(np.diff(fracs) > 0.0):
+        raise InputError(f"{tag} section y_frac [-] must increase from 0 to 1.")
+    if surf.n_panels is not None:
+        _check_int(f"{tag} n_panels", surf.n_panels)
+        if surf.n_panels < 1:
+            raise InputError(f"{tag} n_panels must be > 0.")
 
 
 def validate_surface(surf: LiftingSurface) -> None:

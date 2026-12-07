@@ -1657,14 +1657,17 @@ def build_lattice(
     chord_spacing : {"uniform", "cosine"}
         Chordwise panel distribution.
     """
-    from ventorum.utils.validation import _check_int, validate_aircraft, validate_solver_settings
+    from ventorum.geometry.discretization import _check_count
+    from ventorum.utils.validation import _check_type, _validate_mesh_surface
 
     settings = settings or SolverSettings()
-    validate_aircraft(aircraft)
-    validate_solver_settings(settings)
-    _check_int("n_chord", n_chord)
-    if n_chord < 1:
-        raise ValueError(f"n_chord={n_chord!r} must be a positive integer.")
+    _check_type("geometry (Aircraft)", aircraft, Aircraft)
+    if not aircraft.surfaces:
+        raise ValueError("Aircraft must have at least one surface for a mesh.")
+    for surf in aircraft.surfaces:
+        _validate_mesh_surface(surf)
+    _check_count("n_panels", settings.n_panels)
+    _check_count("n_chord", n_chord)
     return _build_lattice(aircraft, settings, collocation=collocation,
                           n_chord=n_chord, chord_spacing=chord_spacing)
 
