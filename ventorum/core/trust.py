@@ -2220,6 +2220,163 @@ def _error_model_outcome(
     return error_score(k * error), tuple(m_warn), tuple(m_rec)
 
 
+def _trust_geometry(surfaces, max_sweep_rad, solver_type, taper, controls) -> tuple:
+    """Return the solver, sweep [deg], taper [-] and control inputs [rad, -]."""
+    solver = (solver_type or "linear").lower()
+    max_sweep = 0.0
+    if max_sweep_rad is not None:
+        max_sweep = float(abs(max_sweep_rad))
+    elif surfaces:
+        for s in surfaces:
+            if hasattr(s, "sweep_le"):
+                max_sweep = max(max_sweep, abs(float(getattr(s, "sweep_le", 0.0))))
+    sweep_deg = float(np.degrees(max_sweep))
+    if taper is None and surfaces and isinstance(surfaces[0], LiftingSurface):
+        taper = surface_tip_chord_ratio(surfaces[0])
+    return solver, solver in LIFTING_LINE_SOLVERS, sweep_deg, taper, tuple(map(tuple, controls)) if controls else ()
+
+
+def _compressibility_outcome(condition: FlightCondition | None) -> tuple:
+    """Return the Mach penalty [-], warnings and recommendations of one condition."""
+    warnings: list[str] = []
+    recommendations: list[str] = []
+    mach_pen = 0.0
+    if condition is not None:
+        correction_applied = getattr(condition, "mach", None) is not None and condition.mach > 0.0
+        a_sound = isa_speed_of_sound(getattr(condition, "rho", RHO_SL))
+        mach_v = float(condition.V_inf) / a_sound
+        mach = float(condition.mach) if correction_applied else mach_v
+        mismatch = mach_speed_mismatch(condition)
+        mach_rated = max(mach, mach_v) if mismatch is not None else mach
+
+        if mach_rated > MACH_LIMIT_INCOMPRESSIBLE:
+            mach_pen = 0.60 + 0.30 * min(1.0, (mach_rated - MACH_LIMIT_INCOMPRESSIBLE) / 0.35)
+            if correction_applied and mach_rated > mach:
+                warnings.append(
+                    f"Out of the valid envelope: V_inf/a={mach_v:.2f} > {MACH_LIMIT_INCOMPRESSIBLE} (ISA speed "
+                    f"of sound {a_sound:.1f} m/s at the air density). The stated Mach number {mach:.2f} does not "
+                    "agree with it, so the rating uses the larger of the two. The Prandtl-Glauert correction "
+                    "uses the stated Mach number."
+                )
+            elif correction_applied:
+                warnings.append(
+                    f"Out of the valid envelope: Mach={mach:.2f} > {MACH_LIMIT_INCOMPRESSIBLE}. "
+                    "The Prandtl-Glauert correction is applied and is not validated above Mach 0.3."
+                )
+            else:
+                warnings.append(
+                    f"Out of the valid envelope: Mach={mach:.2f} > {MACH_LIMIT_INCOMPRESSIBLE} (ISA speed of "
+                    f"sound {a_sound:.1f} m/s at the air density). The methods are incompressible and no "
+                    "compressibility correction is applied."
+                )
+                recommendations.append("Reduce the speed, or use a compressible method.")
+        if correction_applied and mach > 0.7:
+            warnings.append(
+                f"Mach={mach:.2f} > 0.7: linear theory loses validity near the critical Mach number."
+            )
+        if mismatch is not None:
+            warnings.append(mismatch)
+            recommendations.append("Give a Mach number that agrees with V_inf, or set V_inf from the Mach number.")
+    return mach_pen, tuple(warnings), tuple(recommendations)
+
+
+def _batch_uncertainties(cases: Sequence[dict], results: Sequence[TrustScore], indices: list[int]) -> None:
+    """Set the heuristic bands [-] of native float inputs with the scalar operation order."""
+    if not indices:
+        return
+    cl = np.array([cases[k].get("CL", 0.0) for k in indices])
+    cdi = np.array([cases[k].get("CDi", 0.0) for k in indices])
+    cd_total = np.array([cases[k].get("CD_total") or 0.0 for k in indices])
+    fidelity = 1.0 - np.array([results[k].score for k in indices])
+    # Separate ufuncs keep the scalar order. np.where keeps the first
+    # argument of max(floor, value) when value is NaN, as Python does.
+    with np.errstate(invalid="ignore", over="ignore", divide="ignore"):
+        unc_cl = np.abs(cl) * (0.03 + 0.20 * fidelity) + 0.01 * fidelity
+        unc_cdi = cdi * (0.05 + 0.35 * fidelity) + 0.0003 * fidelity
+        cd_tot = np.where(cd_total > 0.0, cd_total, np.where(cdi > 1e-6, cdi, 0.02))
+        ld_ratio = cl / cd_tot
+        unc_ld = np.abs(ld_ratio) * (0.05 + 0.30 * fidelity)
+    bands = np.stack((np.where(unc_cl > 0.015, unc_cl, 0.015),
+                      np.where(unc_cdi > 0.0004, unc_cdi, 0.0004),
+                      np.where(unc_ld > 0.2, unc_ld, 0.2)), axis=1).tolist()
+    for k, (u_cl, u_cdi, u_ld) in zip(indices, bands):
+        results[k].uncertainty_CL = u_cl
+        results[k].uncertainty_CDi = u_cdi
+        results[k].uncertainty_LD = u_ld
+
+
+def _evaluate_aerodynamic_trust_batch(cases: Sequence[dict]) -> list[TrustScore]:
+    """Evaluate several cases with the exact per-case trust rules.
+
+    Parameters
+    ----------
+    cases : sequence of dict
+        One keyword-argument mapping of :func:`evaluate_aerodynamic_trust`
+        per case. Angles are in rad, speeds in m/s and lengths in m.
+        Coefficients and ratios are dimensionless.
+
+    Returns
+    -------
+    list of TrustScore
+        Independent trust objects in input order. Geometry and Mach
+        outcomes are computed once per distinct set of inputs. The finite
+        test and native float uncertainty bands use numpy across cases.
+        Scalar rules keep their penalty, warning and recommendation order.
+        Numpy float32 inputs keep the scalar uncertainty arithmetic.
+    """
+    if not cases:
+        return []
+    total_names = ("CL", "CY", "Cl", "Cm", "Cn", "Cn_stability", "CDi", "CDp", "CD_total")
+    try:
+        values = np.array([[case.get(name, 0.0) for name in total_names] for case in cases], dtype=float)
+        # None has no check in the scalar path. Its conversion is NaN, so
+        # use a separate presence mask instead of dropping all NaNs.
+        present = np.array([[case.get(name) is not None for name in total_names] for case in cases])
+        finite = (np.isfinite(values) | ~present).all(axis=1)
+    except (TypeError, ValueError, OverflowError):
+        finite = np.zeros(len(cases), dtype=bool)
+    geometry_cache: dict = {}
+    mach_cache: dict = {}
+    # Local caches last only for this call. The existing typed error-model
+    # cache still controls scalar arithmetic and remains available to callers.
+    model_for = functools.lru_cache(maxsize=None, typed=True)(_error_model_outcome)
+    results = []
+    vector_indices = []
+    for k, case in enumerate(cases):
+        surfaces = case.get("surfaces")
+        controls = case.get("controls")
+        control_values = tuple(map(tuple, controls)) if controls else ()
+        geometry_key = (id(surfaces), case.get("max_sweep_rad"), case.get("solver_type"),
+                        case.get("taper"), control_values)
+        if geometry_key not in geometry_cache:
+            geometry_cache[geometry_key] = _trust_geometry(
+                surfaces, case.get("max_sweep_rad"), case.get("solver_type"), case.get("taper"), controls)
+        geometry = geometry_cache[geometry_key]
+        solver, _, sweep_deg, taper, control_values = geometry
+        condition = case.get("condition")
+        mach_values = (() if condition is None else
+                       (condition.V_inf, getattr(condition, "rho", RHO_SL), getattr(condition, "mach", None)))
+        mach_key = tuple((type(v), v) for v in mach_values)
+        if mach_key not in mach_cache:
+            mach_cache[mach_key] = _compressibility_outcome(condition)
+        hc = case.get("h_over_c")
+        model = model_for(
+            solver, case["AR"], sweep_deg, taper, case.get("n_chord"),
+            case.get("n_panels", 80) if case.get("n_span") is None else case["n_span"],
+            None if hc is None or not _is_finite(hc) else float(hc), control_values,
+        )
+        # Keep numpy scalar promotion rules for non-native inputs.
+        vector_bands = all(type(case.get(name, 0.0)) is float or case.get(name, 0.0) is None
+                           for name in ("CL", "CDi", "CD_total"))
+        context = {"geometry": geometry, "mach": mach_cache[mach_key], "model": model,
+                   "finite_totals": bool(finite[k]), "defer_uncertainty": vector_bands}
+        results.append(_evaluate_aerodynamic_trust_case(**case, _batch_context=context))
+        if vector_bands and type(results[-1].score) is float:
+            vector_indices.append(k)
+    _batch_uncertainties(cases, results, vector_indices)
+    return results
+
+
 def evaluate_aerodynamic_trust(
     AR: float,
     surfaces: Sequence[DiscretizedSurface | LiftingSurface] | None = None,
@@ -2407,19 +2564,103 @@ def evaluate_aerodynamic_trust(
     lines; the input checks must stop the known cases first (they refuse
     non-finite inputs and a negative section drag).
     """
+    return _evaluate_aerodynamic_trust_case(
+        AR=AR,
+        surfaces=surfaces,
+        condition=condition,
+        spanwise_list=spanwise_list,
+        CL=CL,
+        CDi=CDi,
+        CD_total=CD_total,
+        converged=converged,
+        n_panels=n_panels,
+        max_sweep_rad=max_sweep_rad,
+        solver_type=solver_type,
+        h_over_c=h_over_c,
+        n_chord=n_chord,
+        notes=notes,
+        max_chord_over_c=max_chord_over_c,
+        spanwise_stats=spanwise_stats,
+        polar=polar,
+        CY=CY,
+        CY_farfield=CY_farfield,
+        Cn_stability=Cn_stability,
+        Cn_trefftz=Cn_trefftz,
+        mesh_stats=mesh_stats,
+        CD_nearfield=CD_nearfield,
+        post_stall_branch=post_stall_branch,
+        te_clearance=te_clearance,
+        mean_line_jump=mean_line_jump,
+        taper=taper,
+        n_span=n_span,
+        controls=controls,
+        condition_number=condition_number,
+        float32_residuals=float32_residuals,
+        CDp=CDp,
+        Cl=Cl,
+        Cm=Cm,
+        Cn=Cn,
+        kutta=kutta,
+        kutta_residual=kutta_residual,
+    )
+
+
+def _evaluate_aerodynamic_trust_case(
+    AR: float,
+    surfaces: Sequence[DiscretizedSurface | LiftingSurface] | None = None,
+    condition: FlightCondition | None = None,
+    spanwise_list: Sequence[SpanwiseResult] | None = None,
+    CL: float = 0.0,
+    CDi: float = 0.0,
+    CD_total: float | None = None,
+    converged: bool = True,
+    n_panels: int = 80,
+    max_sweep_rad: float | None = None,
+    *,
+    solver_type: str | None = None,
+    h_over_c: float | None = None,
+    n_chord: int | None = None,
+    notes: Sequence[str] | None = None,
+    max_chord_over_c: float = 1.0,
+    spanwise_stats: dict | None = None,
+    polar: dict | None = None,
+    CY: float | None = None,
+    CY_farfield: float | None = None,
+    Cn_stability: float | None = None,
+    Cn_trefftz: float | None = None,
+    mesh_stats: dict | None = None,
+    CD_nearfield: float | None = None,
+    post_stall_branch: bool = False,
+    te_clearance: float | None = None,
+    mean_line_jump: float | None = None,
+    taper: float | None = None,
+    n_span: int | None = None,
+    controls: Sequence[tuple[float, float]] | None = None,
+    condition_number: float | None = None,
+    float32_residuals: dict | None = None,
+    CDp: float | None = None,
+    Cl: float | None = None,
+    Cm: float | None = None,
+    Cn: float | None = None,
+    kutta: str | None = None,
+    kutta_residual: float | None = None,
+    _batch_context: dict | None = None,
+) -> TrustScore:
+    """Evaluate one case with optional values from the batch preparation."""
     # Non-finite result guard: any total coefficient that is not a finite
     # number makes the result UNRELIABLE.
     bad_totals: list[str] = []
     totals = (CL, CY, Cl, Cm, Cn, Cn_stability, CDi, CDp, CD_total)
-    for value in totals:
-        # The usual case, a finite float, without the call of _is_finite.
-        if value is not None and not (math.isfinite(value) if isinstance(value, float) else _is_finite(value)):
-            # A value that is not finite: name each of them.
-            for label, v in zip(("CL", "CY", "Cl", "Cm", "Cn", "Cn (stability axes)", "CDi", "CDp", "CD_total"),
-                                totals):
-                if v is not None and not _is_finite(v):
-                    bad_totals.append(f"{label}={v}")
-            break
+    if _batch_context is None or not _batch_context["finite_totals"]:
+        for value in totals:
+            # The usual case, a finite float, without the call of _is_finite.
+            if value is not None and not (math.isfinite(value) if isinstance(value, float) else _is_finite(value)):
+                # A value that is not finite: name each of them.
+                for label, v in zip(("CL", "CY", "Cl", "Cm", "Cn", "Cn (stability axes)", "CDi", "CDp", "CD_total"),
+                                    totals):
+                    if v is not None and not _is_finite(v):
+                        bad_totals.append(f"{label}={v}")
+                break
     for sw in (spanwise_list or ()) if spanwise_stats is None else ():
         arrays = [
             ("gamma", sw.gamma), ("Cl", sw.Cl), ("Cd_i", sw.Cd_i),
@@ -2477,26 +2718,16 @@ def evaluate_aerodynamic_trust(
             "Negative drag (" + ", ".join(negative) + "): a negative total or profile drag is not physical. "
             "Check the section drag inputs (Cd0, Cd_data) and the polars."
         )
-    solver = (solver_type or "linear").lower()
-    is_llt = solver in LIFTING_LINE_SOLVERS
+    geometry = (_trust_geometry(surfaces, max_sweep_rad, solver_type, taper, controls)
+                if _batch_context is None else _batch_context["geometry"])
+    solver, is_llt, sweep_deg, taper, control_values = geometry
 
-    # 1. Aspect ratio (a cap: an undefined geometry) ---------------------------------
-    # The model error of low aspect ratio and sweep is in the calibrated error model (section 9).
+    # 1. Aspect ratio (a cap: an undefined geometry).
     ar_pen = 0.0
     if AR <= 0:
         ar_pen = 1.0
         warnings.append("Aspect ratio is non-positive or undefined.")
     penalties["aspect_ratio"] = ar_pen
-
-    # 2. Sweep (an input of the error model; no penalty) ------------------------------
-    max_sweep = 0.0
-    if max_sweep_rad is not None:
-        max_sweep = float(abs(max_sweep_rad))
-    elif surfaces:
-        for s in surfaces:
-            if hasattr(s, "sweep_le"):
-                max_sweep = max(max_sweep, abs(float(getattr(s, "sweep_le", 0.0))))
-    sweep_deg = float(np.degrees(max_sweep))
 
     # 3. Section lift and stall ---------------------------------------------------
     stall_pen = 0.0
@@ -2588,43 +2819,11 @@ def evaluate_aerodynamic_trust(
     # A stated Mach number that does not agree with V_inf/a gets the penalty of
     # the larger of the two Mach numbers (a cap rule). The correction itself
     # uses the stated Mach number.
-    mach_pen = 0.0
-    if condition is not None:
-        correction_applied = getattr(condition, "mach", None) is not None and condition.mach > 0.0
-        a_sound = isa_speed_of_sound(getattr(condition, "rho", RHO_SL))
-        mach_v = float(condition.V_inf) / a_sound
-        mach = float(condition.mach) if correction_applied else mach_v
-        mismatch = mach_speed_mismatch(condition)
-        mach_rated = max(mach, mach_v) if mismatch is not None else mach
-
-        if mach_rated > MACH_LIMIT_INCOMPRESSIBLE:
-            mach_pen = 0.60 + 0.30 * min(1.0, (mach_rated - MACH_LIMIT_INCOMPRESSIBLE) / 0.35)
-            if correction_applied and mach_rated > mach:
-                warnings.append(
-                    f"Out of the valid envelope: V_inf/a={mach_v:.2f} > {MACH_LIMIT_INCOMPRESSIBLE} (ISA speed "
-                    f"of sound {a_sound:.1f} m/s at the air density). The stated Mach number {mach:.2f} does not "
-                    "agree with it, so the rating uses the larger of the two. The Prandtl-Glauert correction "
-                    "uses the stated Mach number."
-                )
-            elif correction_applied:
-                warnings.append(
-                    f"Out of the valid envelope: Mach={mach:.2f} > {MACH_LIMIT_INCOMPRESSIBLE}. "
-                    "The Prandtl-Glauert correction is applied and is not validated above Mach 0.3."
-                )
-            else:
-                warnings.append(
-                    f"Out of the valid envelope: Mach={mach:.2f} > {MACH_LIMIT_INCOMPRESSIBLE} (ISA speed of "
-                    f"sound {a_sound:.1f} m/s at the air density). The methods are incompressible and no "
-                    "compressibility correction is applied."
-                )
-                recommendations.append("Reduce the speed, or use a compressible method.")
-        if correction_applied and mach > 0.7:
-            warnings.append(
-                f"Mach={mach:.2f} > 0.7: linear theory loses validity near the critical Mach number."
-            )
-        if mismatch is not None:
-            warnings.append(mismatch)
-            recommendations.append("Give a Mach number that agrees with V_inf, or set V_inf from the Mach number.")
+    mach_pen, mach_warnings, mach_recommendations = (
+        _compressibility_outcome(condition) if _batch_context is None else _batch_context["mach"]
+    )
+    warnings.extend(mach_warnings)
+    recommendations.extend(mach_recommendations)
     penalties["compressibility"] = mach_pen
 
     # 5. Ground proximity (stated in h/c): thickness and viscous effects (a cap) ----------
@@ -2749,14 +2948,12 @@ def evaluate_aerodynamic_trust(
     # 9. Calibrated error model -------------------------------------------------------------
     cap_penalty = min(1.0, sum(penalties.values()))
     cap_score = max(0.0, 1.0 - cap_penalty)
-    if taper is None and surfaces and isinstance(surfaces[0], LiftingSurface):
-        taper = surface_tip_chord_ratio(surfaces[0])
-    model = _error_model_outcome(
+    model = (_error_model_outcome(
         solver, AR, sweep_deg, taper, n_chord,
         n_panels if n_span is None else n_span,
         None if h_over_c is None or not _is_finite(h_over_c) else float(h_over_c),
-        tuple(map(tuple, controls)) if controls else (),
-    )
+        control_values,
+    ) if _batch_context is None else _batch_context["model"])
     model_score = 1.0
     if model is not None:
         model_score, m_warn, m_rec = model
@@ -2785,12 +2982,14 @@ def evaluate_aerodynamic_trust(
         rating = "UNRELIABLE"  # the penalty 1.0 gives score 0; kept explicit
 
     # Heuristic bands (not calibrated against data).
-    fidelity_factor = 1.0 - score
-    unc_cl = max(0.015, abs(CL) * (0.03 + 0.20 * fidelity_factor) + 0.01 * fidelity_factor)
-    unc_cdi = max(0.0004, CDi * (0.05 + 0.35 * fidelity_factor) + 0.0003 * fidelity_factor)
-    cd_tot = CD_total if CD_total is not None and CD_total > 0 else (CDi if CDi > 1e-6 else 0.02)
-    ld_ratio = CL / cd_tot if cd_tot > 0 else 0.0
-    unc_ld = max(0.2, abs(ld_ratio) * (0.05 + 0.30 * fidelity_factor))
+    unc_cl = unc_cdi = unc_ld = 0.0
+    if _batch_context is None or not _batch_context["defer_uncertainty"] or type(score) is not float:
+        fidelity_factor = 1.0 - score
+        unc_cl = max(0.015, abs(CL) * (0.03 + 0.20 * fidelity_factor) + 0.01 * fidelity_factor)
+        unc_cdi = max(0.0004, CDi * (0.05 + 0.35 * fidelity_factor) + 0.0003 * fidelity_factor)
+        cd_tot = CD_total if CD_total is not None and CD_total > 0 else (CDi if CDi > 1e-6 else 0.02)
+        ld_ratio = CL / cd_tot if cd_tot > 0 else 0.0
+        unc_ld = max(0.2, abs(ld_ratio) * (0.05 + 0.30 * fidelity_factor))
 
     return TrustScore(
         score=score,

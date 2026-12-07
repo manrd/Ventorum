@@ -39,6 +39,7 @@ from ventorum.core.datatypes import (
 )
 from ventorum.core.errors import ValidityError
 from ventorum.core.trust import (
+    _evaluate_aerodynamic_trust_batch,
     body_rate_note,
     control_chord_note,
     evaluate_aerodynamic_trust,
@@ -339,6 +340,35 @@ def _batch_spanwise_stats(lattice: VortexLattice, loads: list) -> list:
         else:
             arrays[name] = np.stack([np.concatenate(case) for case in parts])
     return spanwise_stats_batch(strips, arrays)
+
+
+class _TrustBatch:
+    """Collect trust inputs while the CPU or GPU builds the result objects.
+
+    The adapter delegates the solve to the original solver. Only the
+    result builder gets a collector. No state is added to the solver or
+    lattice, so concurrent batches have separate inputs. A GPU retry can
+    leave discarded results in the collector; finish uses only the results
+    that the pipeline returns.
+    """
+
+    def __init__(self, solver):
+        self.solver = solver
+        self.inputs: dict[int, dict] = {}
+
+    def __getattr__(self, name):
+        return getattr(self.solver, name)
+
+    def _case_result(self, *args, **kwargs):
+        """Build one result and keep its trust inputs for the batch."""
+        return self.solver._case_result(*args, **kwargs, _trust_inputs=self.inputs)
+
+    def finish(self, results: list[SolverResult]) -> list[SolverResult]:
+        """Set the trust objects of the returned results in one batch call."""
+        trusts = _evaluate_aerodynamic_trust_batch([self.inputs[id(r.totals)] for r in results])
+        for result, trust in zip(results, trusts):
+            result.totals.trust = trust
+        return results
 
 
 class LatticeSolver(BaseSolver):
@@ -690,6 +720,7 @@ class LatticeSolver(BaseSolver):
         spanwise_stats: dict | None = None,
         ref_point: np.ndarray | None = None,
         dispatch: dict | None = None,
+        _trust_inputs: dict | None = None,
     ) -> SolverResult:
         """Return the result object of one case: trust score, details and warnings.
 
@@ -707,6 +738,10 @@ class LatticeSolver(BaseSolver):
         made once per batch (:func:`_cpu_dispatch` on the CPU, the GPU
         pipeline on the GPU). Each case gets its own copy. None makes a CPU
         record of a single case.
+
+        *_trust_inputs* collects the trust keyword arguments by the identity
+        of each totals object. The batch sets trust after result assembly.
+        None evaluates this case directly.
         """
         # The values that depend only on the lattice geometry: computed once per lattice.
         cst = self._cached(lattice, ("case_constants", self.collocation, main_surface),
@@ -731,7 +766,7 @@ class LatticeSolver(BaseSolver):
                 cl_strip[surf.strips] = sw.Cl
                 ae_strip[surf.strips] = sw.alpha_eff
             polar = polar_stats(limits, cl_strip, ae_strip)
-        totals.trust = evaluate_aerodynamic_trust(
+        trust_inputs = dict(
             AR=totals.AR,
             surfaces=None,
             condition=condition,
@@ -763,6 +798,10 @@ class LatticeSolver(BaseSolver):
             condition_number=getattr(info, "condition_number", None),
             **cst["error_inputs"],
         )
+        if _trust_inputs is None:
+            totals.trust = evaluate_aerodynamic_trust(**trust_inputs)
+        else:
+            _trust_inputs[id(totals)] = trust_inputs
         res = SolverResult(
             spanwise=loads.spanwise,
             totals=totals,
@@ -1014,13 +1053,15 @@ class LatticeSolver(BaseSolver):
             dispatch = _cpu_dispatch(lattice.n_panels, len(conditions), gpu_reason, self.name)
             share = (time.perf_counter() - t0) / len(conditions)
             stats = _batch_spanwise_stats(lattice, loads)
+            trust_batch = _TrustBatch(self)
             results = [
-                self._case_result(
+                trust_batch._case_result(
                     lattice, cond, ld, info, g, st[0], st[1], st[2], st[3], b_ref, c_ref, main_surface,
                     t0, execution_time=share, spanwise_stats=sw_stats, ref_point=ref_point, dispatch=dispatch,
                 )
                 for cond, ld, (g, _, info), st, sw_stats in zip(conditions, loads, sols, setups, stats)
             ]
+            trust_batch.finish(results)
             return _out_of_memory_note(_report_condition(results, [info for _, _, info in sols], settings),
                                        gpu_reason)
 
@@ -1068,8 +1109,9 @@ class LatticeSolver(BaseSolver):
             return (None, gpu._REASON_DEVICE_CPU) if return_reason else None
         from ventorum.gpu.pipeline import solve_batch as gpu_solve_batch
 
-        return gpu_solve_batch(
-            self,
+        trust_batch = _TrustBatch(self) if len(conditions) > 1 else None
+        outcome = gpu_solve_batch(
+            self if trust_batch is None else trust_batch,
             lattice,
             conditions,
             settings,
@@ -1084,6 +1126,10 @@ class LatticeSolver(BaseSolver):
             grounds=grounds,
             return_reason=return_reason,
         )
+        results = outcome[0] if return_reason else outcome
+        if trust_batch is not None and results is not None:
+            trust_batch.finish(results)
+        return outcome
 
     def solve_circulation_batch(
         self,
