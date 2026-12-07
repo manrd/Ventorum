@@ -2163,7 +2163,15 @@ def _shape_to_json(shape: Any) -> Any:
     if isinstance(shape, (str, int, float, bool)):
         return shape
     if hasattr(shape, "coords"):
-        return {"name": getattr(shape, "name", "airfoil"), "coords": np.asarray(shape.coords, dtype=float).tolist()}
+        data = {"name": getattr(shape, "name", "airfoil"), "coords": np.asarray(shape.coords, dtype=float).tolist()}
+        reference = getattr(shape, "reference", None)
+        if reference is not None:
+            data["reference"] = {
+                "leading_edge": list(reference.leading_edge),
+                "trailing_edge": list(reference.trailing_edge),
+                "chord_ref": reference.chord_ref,
+            }
+        return data
     if isinstance(shape, np.ndarray):
         return shape.tolist()
     if hasattr(shape, "__fspath__"):
@@ -2176,9 +2184,13 @@ def _shape_from_json(data: Any) -> Any:
     if data is None:
         return None
     if isinstance(data, dict) and "coords" in data:
-        from ventorum.airfoil.geometry import AirfoilShape
+        from ventorum.airfoil.geometry import AirfoilShape, SectionReference
 
-        return AirfoilShape(name=data.get("name", "airfoil"), coords=np.asarray(data["coords"], dtype=float))
+        reference = data.get("reference")
+        return AirfoilShape(
+            name=data.get("name", "airfoil"), coords=np.asarray(data["coords"], dtype=float),
+            reference=None if reference is None else SectionReference(**reference),
+        )
     if isinstance(data, list):
         return np.asarray(data, dtype=float)
     return data

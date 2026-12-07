@@ -73,6 +73,8 @@ def _cf_laminar(re: float) -> float:
 
 def _cf_turbulent(re: float) -> float:
     """Prandtl-Schlichting mean skin friction ``0.455 / (log10 Re)^2.58`` [-]."""
+    if re <= 1.0:
+        raise ValueError(f"Turbulent skin friction needs a Reynolds number above 1, got {re}.")
     return float(0.455 / np.log10(re) ** 2.58)
 
 
@@ -167,7 +169,8 @@ def flat_plate_cf(
     ------
     ValueError
         If *re* is not positive, *x_transition* is outside [0, 1], or
-        *roughness* is given without a positive *length*.
+        *roughness* is given without a positive *length*, or a turbulent
+        evaluation uses a Reynolds number at or below 1.
     """
     re = float(re)
     x_transition = float(x_transition)
@@ -592,6 +595,7 @@ def parasite_drag(
         types.
     condition : FlightCondition
         Flight condition (uses ``V_inf`` [m/s] and ``rho`` [kg/m^3]).
+        The stated ``mach`` [-] must pass the package scope check.
     s_ref : float
         Reference area of the coefficients [m^2]. Must be positive.
     mu : float
@@ -609,7 +613,10 @@ def parasite_drag(
     ------
     ValueError
         If the component list is empty, contains an unknown component
-        type, two names match, or *s_ref* or *mu* is not positive.
+        type, two names match, *s_ref* or *mu* is not positive, or the
+        stated Mach number is invalid.
+    ventorum.core.errors.ValidityError
+        If the stated Mach number is at or above the package refusal limit.
     """
     comps = list(components)
     if not comps:
@@ -627,6 +634,11 @@ def parasite_drag(
         raise ValueError(f"s_ref [m^2] must be positive, got {s_ref}.")
     rho = float(condition.rho)
     v_inf = float(condition.V_inf)
+    from ventorum.core.trust import check_mach_scope
+    from ventorum.utils.validation import _check_mach_value
+
+    _check_mach_value(condition.mach)
+    check_mach_scope(condition)
     if not np.isfinite(rho) or rho <= 0.0:
         raise ValueError(f"condition.rho [kg/m^3] must be positive, got {rho}.")
     if not np.isfinite(v_inf) or v_inf <= 0.0:

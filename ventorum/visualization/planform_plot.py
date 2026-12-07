@@ -52,23 +52,8 @@ def plot_planform_2d(
     for idx, surf in enumerate(aircraft.surfaces):
         col = colors[idx % len(colors)]
         ds = discretize_surface(surf, n_panels=surf.n_panels or 40, spacing=surf.spacing or "auto", surface_index=idx)
-        n_panels = len(ds.chords)
-
-        # Reconstruct LE and TE points
-        le_pts = []
-        te_pts = []
-        for i in range(n_panels):
-            node_A = ds.nodes_qc[i]
-            node_B = ds.nodes_qc[i + 1]
-            vec_c = ds.control_points[i] - 0.5 * (node_A + node_B)
-            if i == 0:
-                le_pts.append(node_A[:2] - 0.5 * vec_c[:2])
-                te_pts.append(node_A[:2] + 1.5 * vec_c[:2])
-            le_pts.append(node_B[:2] - 0.5 * vec_c[:2])
-            te_pts.append(node_B[:2] + 1.5 * vec_c[:2])
-
-        le_pts = np.array(le_pts)
-        te_pts = np.array(te_pts)
+        le_pts = ds.nodes_le[:, :2]
+        te_pts = ds.nodes_te[:, :2]
 
         # Closed boundary polygon: LE (left to right) -> TE (right to left) -> close
         poly_pts = np.vstack([le_pts, te_pts[::-1]])
@@ -176,24 +161,39 @@ def _main_surface_mac_geometry(aircraft: Aircraft) -> tuple[LiftingSurface, floa
     return main_surf, y_mac, x_mac_le
 
 
+def _stability_lift_loading(result: SolverResult, surface_index: int) -> np.ndarray:
+    """Return solved stability-axis lift per strip width [N/m]."""
+    details = result.details or {}
+    lattice = details.get("lattice")
+    loads = details.get("loads")
+    if lattice is not None and loads is not None:
+        from ventorum.aero.system import lift_direction
+
+        sl = lattice.surfaces[surface_index].strips
+        return np.asarray(loads.strip_force[sl]) @ lift_direction(result.condition.alpha) / lattice.width[sl]
+    # Fourier and panel results already store lift per unit strip width.
+    return np.asarray(result.spanwise[surface_index].local_lift, dtype=float)
+
+
 def _span_loading_surface_stats(
     aircraft: Aircraft,
     result: SolverResult,
     rho: float,
     v_inf: float,
 ) -> tuple[float, list[float], float]:
-    """Return total lift [N], per-surface root bending moments [N*m] and main-surface y_cp [m]."""
+    """Return stability lift [N], local normal-load root moments [N*m] and y_cp [m]."""
     lattice = (result.details or {}).get("lattice")
-    total_lift_force = 0.0
+    total_lift_force = result.totals.CL * 0.5 * rho * v_inf**2 * aircraft.S_ref
     surface_moments: list[float] = []
     half_lifts: list[float] = []
 
     for idx, sw in enumerate(result.spanwise):
         surf = aircraft.surfaces[idx] if idx < len(aircraft.surfaces) else aircraft.surfaces[-1]
-        sym_factor = 2.0 if surf.is_symmetric else 1.0
         L_prime = rho * v_inf * np.asarray(sw.gamma, dtype=float)
         y_arr = np.asarray(sw.y, dtype=float)
         y_root = float(surf.position[1])
+        if surf.mirror_y and not surf.is_symmetric:
+            y_root = -y_root
 
         if lattice is not None and idx < len(lattice.surfaces):
             sl = lattice.surfaces[idx].strips
@@ -245,7 +245,6 @@ def _span_loading_surface_stats(
 
         l_half_sum = float(np.sum(L_half * w_half))
         m_surf = float(np.sum(np.abs(y_half - y_root) * L_half * w_half))
-        total_lift_force += sym_factor * l_half_sum
         surface_moments.append(m_surf)
         half_lifts.append(l_half_sum)
 
@@ -265,7 +264,9 @@ def plot_span_loading(
 ) -> Figure:
     """Plot dimensional span loading L'(y) [N/m] vs ideal elliptic load distribution.
 
-    Calculates and displays the wing root bending moment and aerodynamic center of pressure.
+    Display stability-axis lift from all solved strips. Root moments and
+    the load centroid use ``rho * V_inf * gamma`` of each surface. For a
+    symmetric surface, these two statistics describe its right half.
 
     Parameters
     ----------
@@ -294,9 +295,8 @@ def plot_span_loading(
         fig = ax.figure
 
     # Plot each surface
-    for sw in result.spanwise:
-        # L'(y) = rho * V_inf * gamma
-        L_prime = rho * V_inf * sw.gamma
+    for index, sw in enumerate(result.spanwise):
+        L_prime = _stability_lift_loading(result, index)
         ax.plot(sw.y, L_prime, "o-", markersize=3, linewidth=2, label=f"{sw.surface_name} $L'(y)$")
 
     total_lift_force, surface_moments, y_cp = _span_loading_surface_stats(aircraft, result, rho, V_inf)
@@ -322,6 +322,8 @@ def plot_span_loading(
     stat_box = (
         f"Total Lift ($L$): {total_lift_force:.1f} N\n"
         f"{moment_lines}\n"
+        "Lift: stability axis\n"
+        "Moments and centroid: local normal load\n"
         f"Lift Centroid ($y_{{cp}}$): {y_cp:.3f} m ({y_cp/(b_ref/2.0)*100:.1f}% semi-span)"
     )
     ax.text(

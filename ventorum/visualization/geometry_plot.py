@@ -82,18 +82,8 @@ def plot_geometry(
                     color="red", alpha=0.4, arrow_length_ratio=0.3,
                 )
 
-        # Leading and trailing edges (approximate from node data and chords)
-        # LE = node_qc - 0.25*chord_hat, TE = node_qc + 0.75*chord_hat
-        # For simplicity, approximate chord direction as x-axis
-        n_pts = len(ds.y_panels)
-        le_pts = np.zeros((n_pts, 3))
-        te_pts = np.zeros((n_pts, 3))
-        for i in range(n_pts):
-            mid_node = 0.5 * (ds.nodes_qc[i] + ds.nodes_qc[i + 1])
-            le_pts[i] = mid_node.copy()
-            le_pts[i, 0] -= 0.25 * ds.chords[i]
-            te_pts[i] = mid_node.copy()
-            te_pts[i, 0] += 0.75 * ds.chords[i]
+        le_pts = ds.nodes_le
+        te_pts = ds.nodes_te
 
         ax.plot(le_pts[:, 0], le_pts[:, 1], le_pts[:, 2],
                 "--", alpha=0.5, label=f"{surf.name} LE")

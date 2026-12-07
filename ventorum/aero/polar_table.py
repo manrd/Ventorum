@@ -443,7 +443,7 @@ class PolarTable:
         if self.Cl_circulation is not None:
             save_dict["Cl_circulation"] = np.asarray(self.Cl_circulation, dtype=float)
         np.savez(out, **save_dict)
-        return out
+        return out if str(out).endswith(".npz") else Path(str(out) + ".npz")
 
     @classmethod
     def from_npz(cls, path: str | Path) -> PolarTable:

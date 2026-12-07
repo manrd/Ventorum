@@ -40,7 +40,7 @@ def plot_convergence(
                 ha="center", va="center", transform=ax.transAxes, fontsize=12)
         return fig
 
-    iterations = np.arange(1, len(result.residual_history) + 1)
+    iterations = np.arange(len(result.residual_history))
     residuals = np.array(result.residual_history)
 
     ax.semilogy(iterations, residuals, "o-", markersize=3, color="#2563eb",
@@ -55,7 +55,7 @@ def plot_convergence(
                    label=f"NOT converged: {residuals[-1]:.2e}")
 
     ax.set_xlabel("Iteration")
-    ax.set_ylabel("max |ΔΓ| [m²/s]")
+    ax.set_ylabel("Normalized residual [-]")
     ax.set_title(
         f"Nonlinear Solver Convergence - {result.iterations} iterations"
     )

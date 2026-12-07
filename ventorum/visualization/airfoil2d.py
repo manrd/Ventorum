@@ -526,7 +526,7 @@ def plot_ground_effect_cp(
                 label = f"h/c = {height:g}"
             ax.plot(x_b, cp, linewidth=1.8, label=label)
 
-    ax.set_xlabel("x/c [-], body frame, from the leading edge")
+    ax.set_xlabel("x [m], body frame, from the leading edge")
     ax.set_ylabel("Cp [-]")
     ax.set_title(
         f"Ground effect on Cp at alpha = {alpha:.2f} deg"

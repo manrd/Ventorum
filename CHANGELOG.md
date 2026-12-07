@@ -8,6 +8,22 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Fixed
+
+- Aircraft JSON preserves the optional reference geometry of an airfoil shape. Old files still load.
+- The XFOIL polar cache separates executables by their resolved paths, including builds with the same banner.
+- XFOIL sweeps from zero request both end angles when the step does not reach them.
+- Flat-plate skin friction refuses undefined turbulent evaluations, including roughness cutoffs.
+- Parasite drag applies the flight-condition Mach scope check.
+- Nonlinear convergence plots label the normalized residual and start at iteration zero.
+- Component drag plots use the stored strip chord for profile drag, including surfaces with negative lift.
+- Span-loading root moments use the actual root of mirrored surfaces.
+- Span-loading plots and dashboards use solved stability-axis strip loads and the solver total lift.
+- Span-distribution plots use one reference half-span for every surface.
+- Geometry and planform plots draw the discretized leading and trailing edges.
+- Polar-table NPZ export returns the path of the file that was written, including an appended extension.
+- Ground-effect pressure plots label body-frame coordinates in metres.
+
 ## [0.7.2] - 2026-12-07
 
 Fixes from a review of the whole package by several reviewers (night of 2026-12-07). Each fix has a regression
