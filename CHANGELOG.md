@@ -14,6 +14,10 @@ a minor version can change a public interface.
   `solver_type="panel3d"` with a `ValueError` that names the supported solvers. Before, the first three
   stopped with an internal `AttributeError`, and `control_derivatives` said that the Fourier solver has no
   control surfaces.
+- RESULT CHANGE (first time step only). `free_flight`: the first-step rate of a control that depends on the
+  state now includes the change through the initial motion. Before, the state was held fixed in the
+  difference, so a command such as `2 z(t)` got a zero initial rate while the equivalent time command got the
+  correct rate. Commands that depend only on time do not change.
 
 ## [0.7.1] - 2026-12-07
 

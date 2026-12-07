@@ -1145,9 +1145,22 @@ def _run_free_flight_march(
                     )
                 c_vals[cname] = val
                 if step_idx == 0:
+                    # Total rate along the initial motion: the state moves with
+                    # its initial rates and, for the prescribed degrees of
+                    # freedom, its prescribed accelerations over the small
+                    # difference step (free degrees of freedom: acceleration
+                    # not known before the first step, taken as zero). The
+                    # control record is the snapshot that gave *val*, so the
+                    # difference does not mix two control states.
                     h_fd = 1.0e-7 * dt_val
-                    v1 = float(spec(t_now + h_fd, st_for_ctrl))  # type: ignore[misc]
-                    v2 = float(spec(t_now + 2.0 * h_fd, st_for_ctrl))  # type: ignore[misc]
+                    snap = dict(st_for_ctrl.controls)
+                    qdd0 = qdd_presc[0]
+                    st_1 = _make_state(t_now + h_fd, q_vec + h_fd * qd_vec + 0.5 * h_fd**2 * qdd0,
+                                       qd_vec + h_fd * qdd0, snap)
+                    st_2 = _make_state(t_now + 2.0 * h_fd, q_vec + 2.0 * h_fd * qd_vec + 2.0 * h_fd**2 * qdd0,
+                                       qd_vec + 2.0 * h_fd * qdd0, snap)
+                    v1 = float(spec(t_now + h_fd, st_1))  # type: ignore[misc]
+                    v2 = float(spec(t_now + 2.0 * h_fd, st_2))  # type: ignore[misc]
                     rate = (-3.0 * val + 4.0 * v1 - v2) / (2.0 * h_fd)
                 elif step_idx == 1:
                     rate = (val - float(ctrl_hist[cname][0])) / dt_val
