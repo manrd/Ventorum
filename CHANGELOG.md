@@ -115,6 +115,14 @@ a minor version can change a public interface.
 - Trim keeps both Jacobian samples inside a narrow alpha interval and uses their actual separation.
   A stencil outside the interval no longer causes a false ground-strike stop. Full-width stencils
   keep their previous arithmetic.
+### Fixed
+
+- The time-domain and free-flight solvers recover from GPU out-of-memory errors during the march.
+  They release device buffers and restart the march for one retry. After a second error, they
+  restart on the CPU in float64 and report the fallback in the warning and result notes.
+- The harmonic solver rebuilds its matrices, mean state, loaded terms and zero-frequency limits
+  on the CPU after two solve-stage GPU out-of-memory errors. A float32 GPU solve now falls back
+  to CPU float64 data as reported by the result precision.
 
 ## [0.7.2] - 2026-12-07
 

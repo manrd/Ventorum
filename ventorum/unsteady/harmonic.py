@@ -778,6 +778,7 @@ class _HarmonicRingSystem:
         self._gpu_state: _HarmonicGPUState | None = None
         self.lu_Abb = None
         self.lu_Asteady = None
+        self._fd_steps = dict(fd_step_h=fd_step_h, fd_step_theta=fd_step_theta, fd_step_delta=fd_step_delta)
 
         if self.device == "gpu":
             self._init_with_gpu_fallback(
@@ -3381,6 +3382,7 @@ class _HarmonicRingSystem:
                 self.precision = "float64"
                 if NOTE_GPU_OUT_OF_MEMORY not in self.notes:
                     self.notes.append(NOTE_GPU_OUT_OF_MEMORY)
+                self._init_cpu(**self._fd_steps)
 
         for ik, k_val in enumerate(k_arr):
             kf = float(k_val)

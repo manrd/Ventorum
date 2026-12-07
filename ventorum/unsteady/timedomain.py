@@ -2696,6 +2696,7 @@ class _TimeDomainStepper:
         self.notes = notes
         self.device = device
         self.precision = precision
+        self._gpu_oom_count = 0
         self._gpu_state: _TimeDomainGPUState | None = None
         self.gust_fn = gust_fn
         self.leg_normal_0 = leg_normal_0
@@ -2896,9 +2897,14 @@ class _TimeDomainStepper:
                 if not is_out_of_memory(exc):
                     self.release_gpu()
                     raise
+                self._gpu_oom_count += 1
                 message = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
             self.release_gpu()
             gpu_memory.release()
+        self._fallback_to_cpu(message)
+
+    def _fallback_to_cpu(self, message: str) -> None:
+        """Rebuild the CPU float64 matrices after two GPU memory errors."""
         warnings.warn(
             f"The GPU ran out of memory twice ({message}). The time-domain march falls back to the CPU.",
             RuntimeWarning,
@@ -2909,6 +2915,46 @@ class _TimeDomainStepper:
         if NOTE_GPU_OUT_OF_MEMORY not in self.notes:
             self.notes.append(NOTE_GPU_OUT_OF_MEMORY)
         self._init_cpu_matrices()
+
+    def _run_with_gpu_fallback(self, march: Callable[[], Any]) -> Any:
+        """Run a complete march with one GPU retry, then restart on the CPU.
+
+        GPU steps replace host geometry attributes and keep mutable wake,
+        circulation and matrix buffers in ``_gpu_state``. Keep the initial
+        host attributes without that device state. Restore them after an
+        OOM so a retry rebuilds all buffers and starts at t = 0 s. The
+        callback must also restart its output histories and coupling state.
+        """
+        if self.device != "gpu":
+            return march()
+        from ventorum.gpu import memory as gpu_memory
+        from ventorum.gpu.pipeline import is_out_of_memory
+
+        initial = {key: value for key, value in vars(self).items() if key != "_gpu_state"}
+        initial["notes"] = list(self.notes)
+        oom_count = self._gpu_oom_count
+        initialise = False
+        while True:
+            try:
+                if initialise:
+                    self._init_gpu()
+                return march()
+            except Exception as exc:  # noqa: BLE001 - only out-of-memory errors are caught
+                if not is_out_of_memory(exc):
+                    raise
+                oom_count += 1
+                message = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+            # Leave the exception handler before releasing memory. Its
+            # traceback can hold device temporaries from the failed step.
+            self.release_gpu()
+            gpu_memory.release()
+            vars(self).update(initial)
+            self.notes = list(initial["notes"])
+            self._gpu_oom_count = oom_count
+            if oom_count >= 2:
+                self._fallback_to_cpu(message)
+                return march()
+            initialise = True
 
     def _upload_body_geometry_gpu(self) -> None:
         """Upload current body-frame geometry and load arrays to the GPU state."""
@@ -4980,7 +5026,8 @@ def _solve_time_rings(
     strip_cl = np.empty((n_steps_int + 1, n_s), dtype=np.float64)
     gust_ref = np.zeros((n_steps_int + 1, 3), dtype=np.float64)
 
-    try:
+    def march() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Restart the prescribed history from t = 0 s on the current device."""
         for step in range(n_steps_int + 1):
             loads = stepper.advance_prescribed(step)
             CL[step] = loads.CL
@@ -4992,9 +5039,10 @@ def _solve_time_rings(
             strip_cl[step] = loads.strip_cl
             gust_ref[step] = loads.gust_ref
 
-        gamma_bound = stepper.gamma_bound()
-        gamma_wake = stepper.gamma_wake()
-        wake_corners = stepper.wake_corners()
+        return stepper.gamma_bound(), stepper.gamma_wake(), stepper.wake_corners()
+
+    try:
+        gamma_bound, gamma_wake, wake_corners = stepper._run_with_gpu_fallback(march)
     finally:
         stepper.release_gpu()
 

@@ -965,7 +965,8 @@ def _solve_free_flight(
             initial_wake_length=initial_wake_length,
         )
 
-    try:
+    def march() -> _FreeFlightResponse:
+        """Restart the coupled history from t = 0 s on the current device."""
         return _run_free_flight_march(
             stepper,
             condition=condition,
@@ -993,6 +994,9 @@ def _solve_free_flight(
             aerodynamics_off=aerodynamics_off,
             steady_loads=steady_loads,
         )
+
+    try:
+        return stepper._run_with_gpu_fallback(march)
     finally:
         stepper.release_gpu()
 
