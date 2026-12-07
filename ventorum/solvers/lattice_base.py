@@ -323,8 +323,8 @@ def _batch_spanwise_stats(lattice: VortexLattice, loads: list) -> list:
     cases at once (the values that :func:`evaluate_aerodynamic_trust`
     computes from the spanwise results of each case, with the control-edge
     rule of :func:`ventorum.core.trust.lattice_spanwise_stats`). A case
-    whose results do not match the surfaces of the lattice gets None, and
-    the result build then uses the case alone.
+    whose results do not match the surfaces of the lattice or contain a
+    non-finite value gets None. The result build then uses the case alone.
     """
     surfaces = lattice.surfaces
     strips = [sf.strips for sf in surfaces]
@@ -334,13 +334,16 @@ def _batch_spanwise_stats(lattice: VortexLattice, loads: list) -> list:
                         or any(np.size(sw.gamma) != m for sw, m in zip(ld.spanwise, sizes)) for ld in loads):
         return [None] * len(loads)
     arrays: dict[str, np.ndarray | None] = {"control_edge_step": getattr(lattice, "control_edge_step", None)}
+    finite = np.ones(len(loads), dtype=bool)
     for name in ("gamma", "Cl", "Cd_i", "alpha_eff", "alpha_i", "local_lift", "Cd_profile", "Cm_section"):
         parts = [[getattr(sw, name) for sw in ld.spanwise] for ld in loads]
         if any(p is None for case in parts for p in case):
+            # Check each present array before this field is omitted from the batch.
+            finite &= [all(np.isfinite(p).all() for p in case if p is not None) for case in parts]
             arrays[name] = None
         else:
             arrays[name] = np.stack([np.concatenate(case) for case in parts])
-    return spanwise_stats_batch(strips, arrays)
+    return [stats if valid else None for stats, valid in zip(spanwise_stats_batch(strips, arrays), finite)]
 
 
 class _TrustBatch:

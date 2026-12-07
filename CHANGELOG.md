@@ -101,6 +101,12 @@ a minor version can change a public interface.
   outside the symmetry plane. The pressures and loads now include both onset symmetries.
 - The 3D panel wake check tests edges in both directions and includes coplanar overlap. It now
   refuses a narrow wake that passes through the interiors of another component's panels.
+### Fixed
+
+- Trust score: the fixed stall limits apply to each strip whose polar has no stall limit for its lift
+  sign. A positive stall limit no longer disables the fallback for negative lift.
+- Trust score: an absent optional section array on one surface or case no longer hides non-finite
+  values in that field on another surface or case. The warning names the affected surface and field.
 
 ## [0.7.2] - 2026-12-07
 
