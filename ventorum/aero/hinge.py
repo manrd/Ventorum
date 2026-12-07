@@ -113,7 +113,11 @@ class HingeMoment:
 
 def _copies(lattice: VortexLattice, info: dict[str, Any]) -> list[tuple[str, np.ndarray]]:
     """Return ``(side, strips)`` for each copy of the control *info* on the lattice."""
-    surf = next((s for s in lattice.surfaces if s.name == info["surface"]), None)
+    s_idx = info.get("surface_index")
+    if s_idx is not None:
+        surf = next((s for s in lattice.surfaces if s.index == s_idx), None)
+    else:
+        surf = next((s for s in lattice.surfaces if s.name == info["surface"]), None)
     if surf is None:
         raise ValueError(f"Surface {info['surface']!r} of control {info['name']!r} is not in the lattice.")
     strips = np.arange(lattice.n_strips)[surf.strips]

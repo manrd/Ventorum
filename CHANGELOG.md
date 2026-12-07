@@ -8,6 +8,13 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Fixed
+
+- `hinge_moments`: look up each control by the index of its surface in the aircraft (`surface_index` in
+  `lattice.control_info`), not by the surface name. Before, when two surfaces shared a name (such as the
+  default `"Wing"`), a control on the later surface took the strips and hinge geometry of the first surface
+  with that name. With distinct surface names, every hinge moment is bit-identical.
+
 ## [0.7.2] - 2026-12-07
 
 Fixes from a review of the whole package by several reviewers (night of 2026-12-07). Each fix has a regression
