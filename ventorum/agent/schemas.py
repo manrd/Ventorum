@@ -2308,10 +2308,16 @@ def _json_text_schema(schema: dict[str, Any]) -> dict[str, Any]:
     text += " Give this object as JSON text (a string), for example '{\"name\": {...}}'."
     values = schema.get("additionalProperties")
     if isinstance(values, dict) and values.get("properties"):
+        required = [key for key in values.get("required", []) if key in values["properties"]]
         keys = "; ".join(
-            f"{key}: {sub.get('description', '')}".strip() for key, sub in values["properties"].items()
+            f"{key}{' (required)' if key in required else ''}: {sub.get('description', '')}".strip()
+            for key, sub in values["properties"].items()
         )
-        text += f" Each value is an object with these keys (all optional): {keys}"
+        if required:
+            text += (f" Each value is an object with these keys ({', '.join(required)} required, "
+                     f"the others optional): {keys}")
+        else:
+            text += f" Each value is an object with these keys (all optional): {keys}"
     return {"type": "string", "description": text.strip()}
 
 

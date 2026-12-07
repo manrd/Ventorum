@@ -8,6 +8,16 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Fixed
+
+- `ventorum_airfoil_polar` keeps the validity warnings of the 2D viscous solver in its payload (for example a
+  converged angle on a probable false branch with too little circulation). Before, the payload had an empty
+  warning list and a tool client did not see the warning.
+- `ventorum_batch_evaluate` ranks the candidates by the unrounded objective. Before, rounded values could tie
+  and leave the winner to the input order.
+- The Gemini schema text of the control maps of the time-domain tools says that the waveform key `kind` is
+  required.
+
 ## [0.7.2] - 2026-12-07
 
 Fixes from a review of the whole package by several reviewers (night of 2026-12-07). Each fix has a regression

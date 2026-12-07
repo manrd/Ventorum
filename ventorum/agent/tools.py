@@ -16,6 +16,7 @@ import functools
 import inspect
 import math
 import threading
+import warnings
 from typing import Any
 from collections.abc import Callable
 
@@ -2358,6 +2359,9 @@ def batch_evaluate(
             "trust_rating": tot.trust.rating if tot.trust else None,
             "warnings": list(tot.trust.warnings) if tot.trust else [],
             "device": device, "precision": precision,
+            # Unrounded objective values for the ranking (removed before the payload is returned).
+            "_objective": {"CL": float(tot.CL), "CDi": float(tot.CDi),
+                           "L_over_D": None if ld is None else float(ld)},
         }
         ok_results.append(res)
         used_chord = _used_n_chord(res)
@@ -2386,12 +2390,17 @@ def batch_evaluate(
                              failed=failed)
 
     def key(row):
-        v = row["L_over_D"] if obj == "max_L_over_D" else row["CDi"] if obj == "min_CDi" else row["CL"]
-        if v is None:
+        # Sort with the unrounded values: rounded display values can tie and leave the
+        # winner to the input order.
+        o = row["_objective"]
+        v = o["L_over_D"] if obj == "max_L_over_D" else o["CDi"] if obj == "min_CDi" else o["CL"]
+        if v is None or not math.isfinite(v):
             return float("inf")
         return v if obj == "min_CDi" else -v
 
     ranked.sort(key=key)
+    for row in ranked:
+        del row["_objective"]
     for r, row in enumerate(ranked, 1):
         row["rank"] = r
 
@@ -5792,20 +5801,27 @@ def airfoil_polar(
         if flap_tup is not None:
             solved = solved.with_flap(x_hinge=flap_tup[0], deflection=flap_tup[2], y_hinge=flap_tup[1])
         chord_used, moment_used, ref_out = _reference_payload(solved, chord_in, moment_in)
-        res = solve_viscous(
-            solved,
-            np.asarray(alphas, dtype=float),
-            re_val,
-            mach=0.0,
-            chord_ref=chord_used,
-            moment_ref=moment_used,
-            ncrit=ncrit_val,
-            xtr=(xtr_top_val, xtr_bottom_val),
-            height=h_val,
-            max_iter=iters,
-            tol=AIRFOIL_V2D_TOL,
-            backend="numpy",
-        )
+        # The solver gives its validity warnings (for example a converged false branch with
+        # too little circulation) as Python warnings. Keep them for the payload too: a tool
+        # client does not see the warning stream of the server.
+        with warnings.catch_warnings(record=True) as solver_warnings:
+            warnings.simplefilter("always")
+            res = solve_viscous(
+                solved,
+                np.asarray(alphas, dtype=float),
+                re_val,
+                mach=0.0,
+                chord_ref=chord_used,
+                moment_ref=moment_used,
+                ncrit=ncrit_val,
+                xtr=(xtr_top_val, xtr_bottom_val),
+                height=h_val,
+                max_iter=iters,
+                tol=AIRFOIL_V2D_TOL,
+                backend="numpy",
+            )
+        for w in solver_warnings:
+            warnings.warn_explicit(w.message, w.category, w.filename, w.lineno)
         res_alpha = np.atleast_1d(np.asarray(res.alpha, dtype=float))
         res_cl = np.atleast_1d(np.asarray(res.Cl, dtype=float))
         res_cd = np.atleast_1d(np.asarray(res.Cd, dtype=float))
@@ -5832,6 +5848,10 @@ def airfoil_polar(
             "tol": AIRFOIL_V2D_TOL,
         }
         warns = []
+        for w in solver_warnings:
+            text = str(w.message)
+            if text not in warns:
+                warns.append(text)
 
     n_unconv = sum(1 for c in conv if not c)
     if n_unconv:
