@@ -1454,13 +1454,20 @@ def _irodov(ac, ok, alpha, phi, beta, V, rho, rp, fixed, c_ref, dl, only_lowest)
     done = {h: (hd, err) for h, hd, err in run_cases(one, targets, estimate_panels(ac, fixed), "auto")}
     irows = []
     for h, res in ok:
-        row: dict[str, Any] = {"h_m": h, "h_over_c": rnd(h / c_ref, 5), "pivot_h_m": rnd(res.h_ref, 5)}
+        row: dict[str, Any] = {"h_m": h, "h_over_c": rnd(h / c_ref, 5), "pivot_h_m": rnd(res.h_ref, 5),
+                               "trust_score": None, "trust_rating": None, "stepped_trust_min": None}
         if h not in done:
             row.update(x_alpha_m=None, x_h_m=None, x_alpha_over_c=None, x_h_over_c=None, irodov_margin=None,
                        verdict="not computed (work budget: only the lowest valid height)", h_step_m=None)
             irows.append(row)
             continue
         hd, err = done[h]
+        if hd is not None:
+            info = stepped_trust_payload(hd.stepped_trust_min)
+            trust = hd.base.totals.trust
+            row.update(trust_score=rnd(info["score"] if info is not None else trust.score, 3),
+                       trust_rating=info["rating"] if info is not None else trust.rating,
+                       stepped_trust_min=info)
         iro = hd.irodov if hd is not None else {}
         xa, xh, mg = iro.get("x_alpha_m"), iro.get("x_h_m"), iro.get("margin")
         row.update(x_alpha_m=rnd(xa, 5), x_h_m=rnd(xh, 5),
@@ -1487,6 +1494,14 @@ def _irodov(ac, ok, alpha, phi, beta, V, rho, rp, fixed, c_ref, dl, only_lowest)
     if only_lowest:
         notes.append("The work budget does not allow the Irodov cases at every height: the margin is computed "
                      "only at the lowest valid height. Give fewer heights or fewer panels for all heights.")
+    for row in irows:
+        info = row["stepped_trust_min"]
+        if info is not None:
+            notes.append(f"Irodov at h={row['h_m']:g} m: the stepped case '{info['case']}' has a lower trust "
+                         f"({info['rating']}, score {info['score']:.3f}) than the base case "
+                         f"({info['base_rating']}, score {info['base_score']:.3f}); see stepped_trust_min. "
+                         "The Irodov row trust and the summary include this lower trust; "
+                         "the aerodynamic row keeps the base-case trust.")
     failed = [r for r in irows if r["verdict"].startswith("not available")]
     if failed:
         notes.append(f"{len(failed)} height(s) have no margin; the verdict of each row gives the reason.")
@@ -1579,6 +1594,9 @@ def ground_effect(
     not change it. When the work budget does not allow these 9 solves at
     every height, only the lowest valid height gets a margin, and
     ``irodov.computed_at`` says so.
+    Each Irodov row gives ``trust_score`` and ``trust_rating`` of its
+    lowest-trust case, and ``stepped_trust_min`` when a stepped case has
+    lower trust than its base case. The summary includes this lower trust.
     """
     from ventorum.ground_effect import analyze_ground_effect
     from ventorum.ground_effect.solver import place_ground
@@ -1740,10 +1758,12 @@ def ground_effect(
                "See 'rows' for each height.")
         return error_payload(etype, msg, rows=rows)
 
+    irodov, irodov_txt = _irodov(ac, ok, alpha, phi, beta, V, rho, rp, fixed, c_ref, dl,
+                                 irodov_lowest_only)
     h_low, r_low = ok[0]
     low_row = next(r for r in rows if r["h_m"] == h_low)
     ok_rows = [r for r in rows if r["status"] == "ok"]
-    rated = [r for r in ok_rows if r.get("trust_rating") in _RATING_ORDER]
+    rated = [r for r in ok_rows + irodov["rows"] if r.get("trust_rating") in _RATING_ORDER]
     lowest = min(rated, key=lambda r: (_RATING_ORDER[r["trust_rating"]], r["trust_score"])) if rated else None
     summary = {
         "n_heights": len(heights), "n_ok": len(ok), "n_ground_strike": n_strike, "n_refused": n_refused,
@@ -1803,8 +1823,7 @@ def ground_effect(
     out["free_air"]["precision"] = free_precision
 
     # Irodov height-pitch criterion.
-    out["irodov"], irodov_txt = _irodov(ac, ok, alpha, phi, beta, V, rho, rp, fixed, c_ref, dl,
-                                        irodov_lowest_only)
+    out["irodov"] = irodov
 
     fail_txt = ""
     if n_strike or n_refused:

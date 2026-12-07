@@ -8,6 +8,10 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Fixed
+
+- Ground-effect plots use the selected bank or angle of attack for the derivative panels, with the height data needed for the pivot correction. The ground-effect agent tool reports the lowest trust of the Irodov cases in each Irodov row and in the summary. It names lower-trust steps in the notes.
+
 ## [0.7.1] - 2026-12-07
 
 ### Added

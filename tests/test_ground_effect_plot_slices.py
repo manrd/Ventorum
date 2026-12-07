@@ -1,0 +1,80 @@
+# Author: Manuel Alejandro Rodriguez Diaz, PhD
+"""Check the slices of the ground-effect derivative plots with known data."""
+
+import matplotlib
+
+matplotlib.use("Agg")
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pytest
+
+from ventorum.ground_effect.plotting import plot_pitch_stability, plot_roll_effect
+from ventorum.ground_effect.sweep import GroundEffectSweepResult
+
+
+def _sweep(height_ref="ref", n_heights=3):
+    """Make linear coefficients at known pivot heights [m]."""
+    heights = np.arange(1.0, n_heights + 1.0)
+    alphas = np.array([0.0, 4.0, 8.0])
+    phis = np.array([-4.0, 0.0, 4.0])
+    h, a, p = np.meshgrid(heights, alphas, phis, indexing="ij")
+    pivot = h if height_ref == "ref" else h + 0.015 * a + 0.02 * np.abs(p)
+    cl = (2.0 + 0.1 * p) * np.radians(a) - (0.3 + 0.02 * p) * pivot
+    cm = -(0.5 + 0.03 * p) * np.radians(a) + (0.12 + 0.01 * p) * pivot
+    roll = -(0.01 + 0.002 * a) * p + (0.03 + 0.001 * a) * pivot
+    return GroundEffectSweepResult(
+        heights=heights, alphas_deg=alphas, phis_deg=phis,
+        grid_shape=h.shape, CL=cl, Cm=cm, Cl=roll,
+        Cn=roll * 0.1, CY=roll * 0.2, h_min=h.copy(),
+        c_ref=2.0, height_ref=height_ref, h_ref_grid=pivot,
+    )
+
+
+@pytest.mark.parametrize("height_ref", ["ref", "min"])
+@pytest.mark.parametrize("phi_deg, selected_phi", [(0.0, 0.0), (4.0, 4.0), (3.0, 4.0)])
+def test_pitch_panels_use_selected_bank(height_ref, phi_deg, selected_phi):
+    sweep = _sweep(height_ref)
+    original = sweep.CL.copy()
+    fig = plot_pitch_stability(sweep, phi_deg=phi_deg)
+    try:
+        p_idx = int(np.argmin(np.abs(sweep.phis_deg - phi_deg)))
+        for hi in range(len(sweep.heights)):
+            np.testing.assert_allclose(fig.axes[0].lines[hi].get_ydata(), sweep.Cm[hi, :, p_idx])
+        xa = (0.5 + 0.03 * selected_phi) / (2.0 + 0.1 * selected_phi)
+        xh = (0.12 + 0.01 * selected_phi) / (0.3 + 0.02 * selected_phi)
+        np.testing.assert_allclose(fig.axes[1].lines[0].get_ydata(), xa)
+        np.testing.assert_allclose(fig.axes[1].lines[1].get_ydata(), xh)
+        np.testing.assert_allclose(fig.axes[2].lines[0].get_ydata(), xa - xh)
+        np.testing.assert_array_equal(fig.axes[1].lines[0].get_xdata(), sweep.heights / sweep.c_ref)
+        np.testing.assert_array_equal(sweep.CL, original)
+    finally:
+        plt.close(fig)
+
+
+@pytest.mark.parametrize("phi_deg", [4.0, 3.0])
+def test_pitch_single_height_fallback_uses_selected_bank(phi_deg):
+    sweep = _sweep(n_heights=1)
+    fig = plot_pitch_stability(sweep, phi_deg=phi_deg)
+    try:
+        np.testing.assert_allclose(fig.axes[1].lines[0].get_ydata(), (0.5 + 0.03 * 4) / (2 + 0.1 * 4))
+    finally:
+        plt.close(fig)
+
+
+@pytest.mark.parametrize("height_ref", ["ref", "min"])
+@pytest.mark.parametrize("alpha_deg, selected_alpha", [(None, 4.0), (8.0, 8.0), (7.0, 8.0)])
+def test_roll_panels_use_selected_alpha(height_ref, alpha_deg, selected_alpha):
+    sweep = _sweep(height_ref)
+    original = sweep.h_ref_grid.copy()
+    fig = plot_roll_effect(sweep, alpha_deg=alpha_deg)
+    try:
+        a_idx = int(np.argmin(np.abs(sweep.alphas_deg - selected_alpha)))
+        for hi in range(len(sweep.heights)):
+            np.testing.assert_allclose(fig.axes[0].lines[hi].get_ydata(), sweep.Cl[hi, a_idx, :])
+            np.testing.assert_allclose(fig.axes[2].lines[hi].get_ydata(), sweep.Cn[hi, a_idx, :])
+        np.testing.assert_allclose(fig.axes[1].lines[0].get_ydata(), 0.01 + 0.002 * selected_alpha)
+        np.testing.assert_array_equal(fig.axes[1].lines[0].get_xdata(), sweep.heights / sweep.c_ref)
+        np.testing.assert_array_equal(sweep.h_ref_grid, original)
+    finally:
+        plt.close(fig)
