@@ -8,6 +8,13 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Fixed
+
+- RESULT CHANGE (first time step only). `free_flight`: the first-step rate of a control that depends on the
+  state now includes the change through the initial motion. Before, the state was held fixed in the
+  difference, so a command such as `2 z(t)` got a zero initial rate while the equivalent time command got the
+  correct rate. Commands that depend only on time do not change.
+
 ## [0.7.1] - 2026-12-07
 
 ### Added
