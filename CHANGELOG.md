@@ -8,6 +8,12 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Fixed
+
+- `Ventorum2DPolarSource` maps each requested angle to the closest solved angle within 1e-6, and a solved
+  angle serves one requested angle only. Before, two requested angles closer than the relative tolerance of
+  np.isclose got the same row (a duplicate angle and a lost solution).
+
 ## [0.7.1] - 2026-12-07
 
 ### Added

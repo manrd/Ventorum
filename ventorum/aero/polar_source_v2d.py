@@ -582,10 +582,17 @@ class Ventorum2DPolarSource:
         kept_cms: list[float] = []
         kept_circ: list[float] = []
 
+        used: set[int] = set()
         for a in unique_req:
-            matches = np.flatnonzero(np.isclose(res_alphas, a, atol=1e-6))
+            # The closest solved angle within 1e-6 (no relative tolerance), and
+            # each solved row serves one requested angle only: two close
+            # requested angles never share one row.
+            dist = np.abs(res_alphas - a)
+            matches = np.flatnonzero(dist <= 1e-6)
+            matches = matches[[int(m) not in used for m in matches]] if matches.size else matches
             if matches.size > 0:
-                idx = int(matches[0])
+                idx = int(matches[np.argmin(dist[matches])])
+                used.add(idx)
                 if res_usable[idx]:
                     kept_alphas.append(float(res_alphas[idx]))
                     kept_cls.append(float(res_cls[idx]))
