@@ -44,6 +44,16 @@ def test_trefftz_yaw_of_a_symmetric_flow_about_an_offset_reference(solver_type, 
     assert tot.Cn_trefftz == pytest.approx(-1.0 * tot.CDi / float(ac.b_ref), rel=1e-9)
 
 
+@pytest.mark.parametrize("use_symmetry", [True, False])
+def test_trefftz_yaw_of_the_panel_pressure_kutta_about_an_offset_reference(use_symmetry):
+    ac = _aircraft(y_ref=1.0)
+    cond = vt.FlightCondition(V_inf=30.0, alpha=math.radians(5.0))
+    sett = vt.SolverSettings(solver_type="panel3d", n_panels=8, n_chord=8, use_symmetry=use_symmetry,
+                             panel_kutta="pressure", panel_cache=False)
+    tot = make_solver("panel3d").solve(ac, cond, sett).totals
+    assert tot.Cn_trefftz == pytest.approx(-1.0 * tot.CDi / float(ac.b_ref), rel=1e-6)
+
+
 def test_ground_helper_refuses_the_panel_solver_before_the_solve():
     with pytest.raises(ValidityError, match="3D panel method in ground effect"):
         vt.analyze_ground_effect(_aircraft(), h=2.0, alpha_deg=4.0, V_inf=30.0, compute_strike_limit=False,

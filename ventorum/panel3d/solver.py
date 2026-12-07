@@ -1977,7 +1977,10 @@ class PanelSolver:
         cy = _trefftz_side_force(
             cfg.full_wake, mu_full, condition, self.S_ref, wake_dir=cfg.wake_dir, wake_gamma=wake_gamma,
         )
-        if self.mesh.half and not np.any(np.asarray(coeffs)[list(_ASYM_COLS)] != 0.0):
+        # A symmetric flow has no yaw moment only about a reference point on
+        # the plane y = 0 (off it, the drag has the arm y_ref).
+        if (self.mesh.half and not np.any(np.asarray(coeffs)[list(_ASYM_COLS)] != 0.0)
+                and float(self.ref_point[1]) == 0.0):
             cn = 0.0
             cy = 0.0
         return cdi, cn, cy
