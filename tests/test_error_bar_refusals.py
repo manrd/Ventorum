@@ -7,7 +7,8 @@ import pytest
 
 import ventorum as vt
 from ventorum import gpu
-from ventorum.aero.vortex import get_kernel_backend, set_kernel_backend
+from ventorum.aero import vortex
+from ventorum.aero.vortex import set_kernel_backend
 from ventorum.core.error_bars import COEFFICIENT_NAMES, coefficient_error_bar
 from ventorum.core.input_uncertainty import _check_covariance, _propagate
 from ventorum.sensitivity.kernels import get_forced_backend, set_vjp_backend
@@ -17,7 +18,9 @@ from ventorum.sensitivity.kernels import get_forced_backend, set_vjp_backend
 def fixed_precision_and_backends():
     """Use deterministic float64 CPU kernels and restore the previous settings."""
     precision = gpu._precision
-    kernel = get_kernel_backend()
+    # Save the raw setting ("auto" when not forced): get_kernel_backend() gives the
+    # resolved backend, and restoring that would force it for every later test.
+    kernel = vortex._kernel_backend
     vjp = get_forced_backend()
     gpu.set_precision("float64")
     set_kernel_backend("numpy")
