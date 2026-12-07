@@ -55,7 +55,16 @@ The body still moves a little while the starting wake forms. Start a disturbance
 
 To trim without the starting transient, set `initial_wake="steady"`. The solver populates `N0 = ceil(L0 / dx_w)` steady initial wake rows at the mean pose (with the `t = 0` control deflections; default `L0 = max(20 * c_ref, 5 * b_ref)` [m], or a custom `initial_wake_length` [m]) and solves the steady bound and wake circulations before step 1. The trim is the step-0 load of this march at the mean pose without the gust, because the steady wake is solved without the gust. The trimmed body then stays near rest from `t = 0`, and a control input or gust can start at `t = 0`:
 
+The probe run must also use `initial_wake="steady"`: the trim thrust of the impulsive probe above comes from the steady vortex-lattice load, which is not the step-0 load of the steady-start march.
+
 ```python
+probe_steady = vt.free_flight(
+    aircraft, cond, settings, mass=80.0, inertia=np.diag([16.0, 24.0, 36.0]), dofs=(), n_steps=1,
+    initial_wake="steady",
+)
+force_s = -probe_steady.steady_force_imbalance_body
+moment_s = -probe_steady.steady_moment_imbalance_body
+
 res_steady = vt.free_flight(
     aircraft,
     cond,
@@ -64,7 +73,7 @@ res_steady = vt.free_flight(
     inertia=np.diag([16.0, 24.0, 36.0]),
     dofs=("z", "pitch"),
     n_steps=100,
-    thrust=lambda t: (force_b, moment_b),
+    thrust=lambda t: (force_s, moment_s),
     initial_wake="steady",
 )
 ```
