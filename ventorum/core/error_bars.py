@@ -1079,13 +1079,18 @@ def combine_error_bars(
     Raises
     ------
     ValueError
-        If the axes differ, or if the coefficient sets differ by more than
-        the CD bar.
+        If the axes or the solvers differ, or if the coefficient sets
+        differ by more than the CD bar.
     """
     if numerical.axes != inputs.axes:
         raise ValueError(
             f"Cannot combine error bars with different axes: "
             f"{numerical.axes!r} and {inputs.axes!r}."
+        )
+    if numerical.solver and inputs.solver and numerical.solver != inputs.solver:
+        raise ValueError(
+            f"Cannot combine error bars of different solvers: {numerical.solver!r} (layer 1) and "
+            f"{inputs.solver!r} (layer 2). The two results must come from the same case."
         )
     # Layer 1 gives no CD bar when the drag basis changes between the mesh
     # levels. Only a missing CD bar is accepted; it gets a note.

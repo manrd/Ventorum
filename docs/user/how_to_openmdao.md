@@ -137,7 +137,9 @@ follow the global settings of `ventorum.gpu` (`gpu.set_device`,
   analytic partials to 1e-6 relative. Use a small central step (1e-7 for
   coefficients). The strip forces are in N; their smallest entries need a step of
   about 1e-6 and an absolute floor relative to the largest entry.
-* In float32 (the default precision on the GPU) the agreement is about 1e-3
+* In float32 (the default precision, also on a machine with no GPU:
+  `ventorum.gpu.get_precision()` gives `"float32"` unless the machine profile
+  selects float64) the agreement is about 1e-3
   relative: the float32 gate of the gradients. Use a larger difference step
   (about 1e-3) when you check float32 partials.
 

@@ -115,7 +115,7 @@ U(h) = 0 \quad (h \le z_0).
 
 `ventorum.indicial_response` computes unit-step responses per unit step amplitude (subtracting the zero-perturbation baseline transient when the mean state carries lift) as functions of $s = 2 V_\infty t / c_\text{ref}$ [-]:
 
-- `kind="alpha"` (**Wagner**, Wagner 1925): uniform vertical gust $w_g = V_\infty \Delta\alpha$ [m/s] over the whole wing at $t = 0$. Reference 2D approximation (Jones 1940, NACA Report 681):
+- `kind="alpha"` (**Wagner**, Wagner 1925): uniform gust $\mathbf{w}_g = V_\infty \cos\beta \, \hat{\mathbf{k}}(\alpha) \, \Delta\alpha$ [m/s] over the whole wing at $t = 0$, where $\hat{\mathbf{k}}(\alpha)$ is the lift direction (`lift_direction(alpha)`): the change of the free-stream vector for a step $\Delta\alpha$. With no sideslip it is the vertical gust $V_\infty \Delta\alpha$ normal to the free stream. Reference 2D approximation (Jones 1940, NACA Report 681):
 
 ```{math}
 \Phi(s) \approx 1 - 0.165\,e^{-0.0455 s} - 0.335\,e^{-0.300 s}.
