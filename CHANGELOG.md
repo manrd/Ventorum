@@ -67,6 +67,9 @@ a minor version can change a public interface.
     lattice does (before: the sweep of all surfaces, so an unswept tail made a swept wing look better);
   - the viscous coupling passes the trailing-edge clearance, so a small clearance gives the CDi warning;
   - an aspect ratio of NaN or infinity is treated as undefined (before: a perfect score).
+- `Ventorum2DPolarSource` maps each requested angle to the closest solved angle within 1e-6, and a solved
+  angle serves one requested angle only. Before, two requested angles closer than the relative tolerance of
+  np.isclose got the same row (a duplicate angle and a lost solution).
 
 ## [0.7.1] - 2026-12-07
 
