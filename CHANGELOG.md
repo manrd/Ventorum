@@ -23,6 +23,8 @@ a minor version can change a public interface.
   install commands quote the extras. The GPU guide lists the 3D panel and vortex-ring solvers. The
   environment reference lists `PYTORCH_NO_CUDA_MEMORY_CACHING`. The package metadata has project URLs,
   Python 3.13 and a description of all methods.
+- The parasite-drag theory page had a control character in place of the LaTeX approximation command (from a
+  correction in 0.7.2). A new test refuses control characters in tracked text files.
 
 ## [0.7.2] - 2026-12-07
 
