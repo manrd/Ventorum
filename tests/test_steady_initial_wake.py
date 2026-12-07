@@ -877,7 +877,12 @@ def test_agent_work_estimate_uses_the_solver_wake_row_length():
     than c_ref / n_chord. The estimate must use the same mean trailing-edge
     panel length as the march, so its row count is the row count of the run.
     """
-    from ventorum.agent.tools import _TIME_MARCH_PAIRS_PER_RING, _mean_te_panel_length, _time_march_work
+    from ventorum.agent.tools import (
+        _TIME_MARCH_PAIRS_PER_RING,
+        _TIME_MARCH_STEADY_START_PAIRS,
+        _mean_te_panel_length,
+        _time_march_work,
+    )
 
     ac = _rect_wing(semi_span=3.0, chord=1.0, n_panels=4, ref_x=0.0)
     cond = vt.FlightCondition(V_inf=25.0, rho=1.225, alpha=math.radians(4.0))
@@ -892,9 +897,11 @@ def test_agent_work_estimate_uses_the_solver_wake_row_length():
     lat = build_lattice(ac, st, collocation="vlm", n_chord=8, chord_spacing="cosine")
     n_strips = int(lat.n_strips)
     n_bound = n_strips * 8
-    # The starting wake adds its n0 rows to every step and once at the start.
+    # The starting wake adds its n0 rows to every step and once at the start,
+    # and the fixed work of the steady start (no control, free air).
     n0 = int(res.n_initial_wake)
-    extra = _TIME_MARCH_PAIRS_PER_RING * n_bound * n_strips * n0 * (n_steps + 1)
+    extra = (_TIME_MARCH_PAIRS_PER_RING * n_bound * n_strips * n0 * (n_steps + 1)
+             + _TIME_MARCH_STEADY_START_PAIRS * n_bound**2)
     assert work_steady - work_impulsive == pytest.approx(extra, abs=2.0)
 
 

@@ -81,6 +81,10 @@ a minor version can change a public interface.
   difference of 1e-10, negative coefficients at 1e-12).
 - Ground-effect plots use the selected bank or angle of attack for the derivative panels, with the height data needed for the pivot correction. The ground-effect agent tool reports the lowest trust of the Irodov cases in each Irodov row and in the summary. It names lower-trust steps in the notes.
 - Input validation refuses non-boolean geometry and control flags, booleans in numeric fields, malformed surface positions, invalid changed Mach numbers, and non-positive or non-integer iteration limits. Direct solver calls apply the same settings checks as `analyze`. Errors name the field and the required form. Valid inputs keep the same results.
+- Agent work estimates: the dynamic-derivative estimate counts the work that does not shrink with the wake
+  length (bound matrices and mean-state derivatives), and the time-march estimate counts the steady start.
+  Before, a very short wake or a one-step steady start could be below the counted work. Some such calls
+  are now refused or get a coarser automatic mesh.
 
 ## [0.7.1] - 2026-12-07
 
