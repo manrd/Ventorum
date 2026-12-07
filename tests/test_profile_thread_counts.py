@@ -78,3 +78,15 @@ def test_solve_runs_with_a_malformed_profile(monkeypatch):
     with pytest.warns(RuntimeWarning, match="machine profile value"):
         res = vt.analyze(vt.Aircraft(surfaces=[wing]), alpha_deg=4.0, settings=settings)
     assert np.isfinite(res.totals.CL) and res.totals.CL > 0
+
+
+def test_dispatch_record_names_the_default_for_a_bad_count(monkeypatch):
+    """The dispatch record agrees with the threads used: a rejected count is not a profile plan."""
+    fake = _profile_with({"single": {cls: {"threads": "many"} for cls in ("small", "medium", "large")}})
+    monkeypatch.setattr(profile, "active_profile", lambda: fake)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        assert parallel._dispatch_plan(200)[2] == "default"
+    good = _profile_with({"single": {cls: {"threads": 2} for cls in ("small", "medium", "large")}})
+    monkeypatch.setattr(profile, "active_profile", lambda: good)
+    assert parallel._dispatch_plan(200)[2] == "profile"
