@@ -65,6 +65,7 @@ from ventorum.utils.validation import (
     condition_is_checked,
     validate_aircraft,
     validate_flight_condition,
+    validate_solver_settings,
 )
 
 # Out of ground effect, 4 chordwise panels put the aerodynamic centre within
@@ -516,6 +517,7 @@ class LatticeSolver(BaseSolver):
         plane (the reference value). ``totals.CDi_nearfield`` comes from the
         surface forces; it is a diagnostic and is not reliable on swept wings.
         """
+        validate_solver_settings(settings)
         with solve_threads(lattice.n_panels):
             return self._solve_lattice(
                 lattice, condition, settings, S_ref, b_ref, c_ref,
@@ -886,6 +888,7 @@ class LatticeSolver(BaseSolver):
         ValueError
             The flight condition is not valid.
         """
+        validate_solver_settings(settings)
         if not _condition_checked:
             validate_flight_condition(condition)
         aircraft = as_aircraft(aircraft)
@@ -931,6 +934,7 @@ class LatticeSolver(BaseSolver):
         (ValueError, for example for a zero or negative ``V_inf``) before
         the lattice is built.
         """
+        validate_solver_settings(settings)
         aircraft = as_aircraft(aircraft)
         validate_aircraft(aircraft)
         alphas = np.asarray(alpha_range, dtype=float)
@@ -1023,6 +1027,7 @@ class LatticeSolver(BaseSolver):
             share of each case in the batch time.
         """
         t0 = time.perf_counter()
+        validate_solver_settings(settings)
         if not conditions:
             return []
         gpu_reason = None

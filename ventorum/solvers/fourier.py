@@ -64,6 +64,7 @@ from ventorum.utils.validation import (
     check_flight_condition_values,
     validate_aircraft,
     validate_fourier_applicability,
+    validate_solver_settings,
 )
 
 #: Largest quarter-chord sweep on one spanwise interval that the Fourier
@@ -317,6 +318,7 @@ class FourierSolver(BaseSolver):
         return int(surf.n_panels if surf.n_panels is not None else settings.n_panels)
 
     def _prepare(self, aircraft: Aircraft | LiftingSurface, condition: FlightCondition, settings: SolverSettings):
+        validate_solver_settings(settings)
         # The same error checks of the flight condition as the lattice
         # solvers (no warnings: ventorum.analyze gives them once).
         check_flight_condition_values(condition)

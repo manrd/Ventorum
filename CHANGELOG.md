@@ -80,6 +80,7 @@ a minor version can change a public interface.
   (`|a - b| < 1e-4 max(a, b)`). Before, the closed forms lost precision there (6 % error at a relative axis
   difference of 1e-10, negative coefficients at 1e-12).
 - Ground-effect plots use the selected bank or angle of attack for the derivative panels, with the height data needed for the pivot correction. The ground-effect agent tool reports the lowest trust of the Irodov cases in each Irodov row and in the summary. It names lower-trust steps in the notes.
+- Input validation refuses non-boolean geometry and control flags, booleans in numeric fields, malformed surface positions, invalid changed Mach numbers, and non-positive or non-integer iteration limits. Direct solver calls apply the same settings checks as `analyze`. Errors name the field and the required form. Valid inputs keep the same results.
 
 ## [0.7.1] - 2026-12-07
 
