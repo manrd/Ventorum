@@ -42,8 +42,8 @@ Published sources
 Conventions
 -----------
 * Surface velocity: V = V_onset_tangential - grad(mu).
-* Pressure coefficient: Cp = 1 - |V|^2 / V_inf^2 without body rates. With
-  body rates, Cp = (|V_k|^2 - |V|^2) / V_inf^2, where V_k is the onset
+* Pressure coefficient: ``Cp = 1 - |V|^2 / V_inf^2`` without body rates. With
+  body rates, ``Cp = (|V_k|^2 - |V|^2) / V_inf^2``, where V_k is the onset
   velocity at the panel (free stream minus Omega x (x - x_ref)); see
   :func:`compute_surface_velocity_and_cp`.
 * Pressure force on panel: dF = -Cp * q_inf * Area * n.

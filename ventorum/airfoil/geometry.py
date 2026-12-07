@@ -647,7 +647,7 @@ class AirfoilShape:
             Hinge chord station [chord units], in (0.05, 0.98).
         deflection : float
             Flap deflection [deg], positive when the trailing edge moves
-            down. Values satisfy |deflection| <= 60.
+            down. Values satisfy ``abs(deflection) <= 60``.
         y_hinge : float
             Hinge height as a fraction [-] of the local thickness at
             ``x_hinge``, from the lower surface (0) to the upper surface

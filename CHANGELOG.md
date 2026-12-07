@@ -47,6 +47,8 @@ a minor version can change a public interface.
   control in the time-domain solver (an absolute input then subtracted the deflection of the other surface). With
   distinct surface names, every hinge
   moment and trust value is bit-identical.
+- Add the airfoil, 2D panel, boundary-layer, viscous, 3D panel, unsteady and MDO
+  subpackages to the API reference. Fix docstring markup and duplicate object entries.
 
 ## [0.7.2] - 2026-12-07
 

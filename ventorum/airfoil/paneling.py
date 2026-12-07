@@ -114,12 +114,10 @@ class AirfoilSpline:
     coords : array_like, shape (N, 2)
         Airfoil coordinates [chord units] in Selig order (counterclockwise).
 
-    Attributes
-    ----------
-    length : float
-        Total arc length [chord units].
-    s_leading_edge : float
-        Arc length position [chord units] of the leading edge.
+    Notes
+    -----
+    The properties :attr:`length` and :attr:`s_leading_edge` give the total
+    arc length and the leading-edge arc length position [chord units].
     """
 
     def __init__(self, coords: np.ndarray) -> None:
@@ -269,7 +267,7 @@ class AirfoilSpline:
     def curvature(self, s: np.ndarray | float) -> np.ndarray:
         """Evaluate the curvature magnitude at arc length positions.
 
-        The curvature uses kappa = |x' y'' - y' x''| / (x'^2 + y'^2)^1.5.
+        The curvature uses ``kappa = abs(x' y'' - y' x'') / (x'^2 + y'^2)^1.5``.
 
         Parameters
         ----------
