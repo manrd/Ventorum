@@ -138,3 +138,31 @@ def test_indicial_and_free_flight_estimates_cover_the_counted_work(counter, h_gr
     vt.free_flight(ac, cond, _SETT, mass=80.0, inertia=np.diag([16.0, 24.0, 36.0]), dofs=("z", "pitch"), n_steps=15)
     est = 20 * _time_march_work(ac, _SETT, cond, n_steps=15, t_end_s=None, dt_s=None)
     assert counter["work"] <= est
+
+
+@pytest.mark.parametrize("h_ground", [None, 0.5])
+@pytest.mark.parametrize("with_flap", [False, True])
+def test_harmonic_estimate_covers_a_short_wake(counter, h_ground, with_flap):
+    """With one wake row the fixed bound and mean-state work dominates; the estimate still covers it."""
+    ac = _aircraft(with_flap)
+    cond = vt.FlightCondition(V_inf=25.0, alpha=math.radians(4.0), h=h_ground)
+    controls = ("flap",) if with_flap else ()
+    counter["work"] = 0.0
+    vt.dynamic_derivatives(ac, cond, _SETT, k=[0.1], wake_chords=0.1, controls=controls)
+    est = _harmonic_work(ac, _SETT, cond, n_k=1, wake_chords=0.1, n_controls=len(controls))
+    assert counter["work"] <= est <= 4.0 * counter["work"], (est, counter["work"])
+
+
+@pytest.mark.parametrize("h_ground", [None, 0.5])
+@pytest.mark.parametrize("with_flap", [False, True])
+def test_free_flight_steady_start_estimate_covers_one_step(counter, h_ground, with_flap):
+    """A steady start with one step and one sub-iteration stays within the free-flight estimate."""
+    ac = _aircraft(with_flap)
+    cond = vt.FlightCondition(V_inf=25.0, alpha=math.radians(4.0), h=h_ground)
+    kw = {"controls": {"flap": lambda t: 0.02 * math.sin(20.0 * t)}} if with_flap else {}
+    counter["work"] = 0.0
+    vt.free_flight(ac, cond, _SETT, mass=250.0, inertia=np.diag([50.0, 75.0, 100.0]), dofs=("z", "pitch"),
+                   n_steps=1, max_subiterations=1, initial_wake="steady", initial_wake_length=2.0, **kw)
+    est = _time_march_work(ac, _SETT, cond, n_steps=1, t_end_s=None, dt_s=None,
+                           initial_wake="steady", initial_wake_length_m=2.0)
+    assert counter["work"] <= est, (est, counter["work"])

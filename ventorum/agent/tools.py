@@ -3877,6 +3877,17 @@ _HARMONIC_LOADED_PAIRS = 40.0
 _HARMONIC_CONTROL_PAIRS = 45.0
 #: Factor of the ground images on the harmonic pair evaluations.
 _HARMONIC_GROUND_FACTOR = 2.1
+#: Harmonic pair evaluations per bound ring pair that do not depend on the
+#: wake length (bound matrices, load and geometry derivatives of the mean
+#: state), plus the same per control mode. Counted from short-wake calls
+#: (one wake row), where they dominate; times the ground factor.
+_HARMONIC_BOUND_PAIRS = 10.0
+_HARMONIC_BOUND_CONTROL_PAIRS = 12.0
+#: Pair evaluations per bound ring pair of the steady start of a time march
+#: (the steady imbalance and the steady wake set-up), plus the same per
+#: control surface rig; times the ground factor. Counted from one-step runs.
+_TIME_MARCH_STEADY_START_PAIRS = 4.0
+_TIME_MARCH_STEADY_START_CONTROL_PAIRS = 18.0
 
 
 def _lu_work(n: int) -> float:
@@ -3939,6 +3950,8 @@ def _harmonic_work(
     g = _HARMONIC_GROUND_FACTOR if fc.h is not None else 1.0
     per_ring = _HARMONIC_LOADED_PAIRS + _HARMONIC_CONTROL_PAIRS * int(n_controls)
     pairs = g * per_ring * float(n_bound) * n_wake
+    # Work that does not shrink with the wake length (it dominates short wakes).
+    pairs += g * (_HARMONIC_BOUND_PAIRS + _HARMONIC_BOUND_CONTROL_PAIRS * int(n_controls)) * float(n_bound) ** 2
     solves = (int(n_k) + 2) * float(n_bound) ** 2 + 2.0 * _lu_work(n_bound)
     return int(math.ceil(pairs + solves))
 
@@ -4006,6 +4019,9 @@ def _time_march_work(
     pairs = g * float(n_bound) * (
         per_ring * (wake_ring_steps + float(n0) * n_strips) + _TIME_MARCH_BOUND_PAIRS * n_lu * float(n_bound)
     )
+    if initial_wake == "steady":
+        steady_pairs = _TIME_MARCH_STEADY_START_PAIRS + (_TIME_MARCH_STEADY_START_CONTROL_PAIRS if controls else 0.0)
+        pairs += g * steady_pairs * float(n_bound) ** 2
     return int(math.ceil(int(n_marches) * (pairs + n_lu * _lu_work(n_bound))))
 
 

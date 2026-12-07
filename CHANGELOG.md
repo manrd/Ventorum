@@ -8,6 +8,13 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Fixed
+
+- Agent work estimates: the dynamic-derivative estimate counts the work that does not shrink with the wake
+  length (bound matrices and mean-state derivatives), and the time-march estimate counts the steady start.
+  Before, a very short wake or a one-step steady start could be below the counted work. Some such calls
+  are now refused or get a coarser automatic mesh.
+
 ## [0.7.1] - 2026-12-07
 
 ### Added
