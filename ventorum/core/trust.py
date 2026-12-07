@@ -1871,8 +1871,11 @@ def polar_stats(limits: dict[str, np.ndarray] | None, cl: np.ndarray, alpha_eff:
         ``n_past_stall``, ``stall_ratio`` (the largest Cl/Cl_max of the
         strips whose polar has a stall, positive and negative side),
         ``peak_cl`` and ``cl_max_at_peak`` (the strip of that ratio), and
-        ``all_with_stall`` (every strip has a polar with a stall). None if
-        *limits* is None or the arrays are not finite.
+        ``all_with_stall`` (every strip has a polar stall limit for its
+        lift sign). ``fallback_max_local_cl`` [-] and
+        ``fallback_max_alpha_eff_deg`` [deg] are the largest absolute
+        values on strips without that limit (zero if there are none).
+        None if *limits* is None or the arrays are not finite.
     """
     if limits is None:
         return None
@@ -1897,6 +1900,7 @@ def polar_stats(limits: dict[str, np.ndarray] | None, cl: np.ndarray, alpha_eff:
     ratio = np.maximum(r_pos, r_neg)
     k = int(np.argmax(ratio))
     limit_at_k = limits["cl_max"][k] if r_pos[k] >= r_neg[k] else limits["cl_min"][k]
+    fallback = ~(tab & np.where(cl < 0.0, has_min, has_max))
     return {
         "n_strips": int(cl.size),
         "n_tabulated": int(tab.sum()),
@@ -1906,7 +1910,9 @@ def polar_stats(limits: dict[str, np.ndarray] | None, cl: np.ndarray, alpha_eff:
         "stall_ratio": float(ratio[k]),
         "peak_cl": float(cl[k]),
         "cl_max_at_peak": float(limit_at_k),
-        "all_with_stall": bool(tab.all() and has_max.all()),
+        "all_with_stall": bool(not fallback.any()),
+        "fallback_max_local_cl": float(np.abs(cl[fallback]).max(initial=0.0)),
+        "fallback_max_alpha_eff_deg": float(np.degrees(np.abs(ae[fallback]).max(initial=0.0))),
     }
 
 
@@ -2093,7 +2099,13 @@ def lattice_spanwise_stats(lattice: VortexLattice | None, spanwise_list: Sequenc
     arrays: dict[str, np.ndarray | None] = {"control_edge_step": edge}
     for name in ("gamma", "Cl", "Cd_i", "alpha_eff", "alpha_i", "local_lift", "Cd_profile", "Cm_section"):
         parts = [getattr(sw, name) for sw in spanwise_list]
-        arrays[name] = None if any(p is None for p in parts) else np.concatenate(parts)[None, :]
+        if any(p is None for p in parts):
+            # An absent optional field must not hide a bad value on another surface.
+            if any(not np.isfinite(p).all() for p in parts if p is not None):
+                return None
+            arrays[name] = None
+        else:
+            arrays[name] = np.concatenate(parts)[None, :]
     return spanwise_stats_batch(strips, arrays)[0]
 
 
@@ -2747,6 +2759,10 @@ def _evaluate_aerodynamic_trust_case(
         max_local_cl = abs(CL) * 1.25
     linear_model = solver != "nonlinear"
     use_fixed = not (polar is not None and polar["all_with_stall"])
+    if polar is not None and use_fixed:
+        # Apply fixed limits only where the polar has no stall limit for the lift sign.
+        max_local_cl = polar.get("fallback_max_local_cl", max_local_cl)
+        max_alpha_eff_deg = polar.get("fallback_max_alpha_eff_deg", max_alpha_eff_deg)
     if use_fixed and (max_local_cl > 1.55 or max_alpha_eff_deg > 16.0):
         stall_pen = 0.50 + 0.35 * min(1.0, max(0.0, (max_local_cl - 1.55) / 0.5))
         if linear_model:

@@ -8,6 +8,13 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Fixed
+
+- Trust score: the fixed stall limits apply to each strip whose polar has no stall limit for its lift
+  sign. A positive stall limit no longer disables the fallback for negative lift.
+- Trust score: an absent optional section array on one surface or case no longer hides non-finite
+  values in that field on another surface or case. The warning names the affected surface and field.
+
 ## [0.7.2] - 2026-12-07
 
 Fixes from a review of the whole package by several reviewers (night of 2026-12-07). Each fix has a regression
