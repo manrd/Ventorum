@@ -844,49 +844,47 @@ def _leg_force_rules_geometric(lattice: VortexLattice) -> tuple[np.ndarray, np.n
                        JOIN_TOL_CHORD_MAX_FRACTION * chord)
     mid = 0.5 * (start + end)
     n_legs = start.shape[0]
-    parent = np.arange(n_legs)
-
-    def find(i: int) -> int:
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-
-    def on_each_other(i: int, j: int, t: float) -> bool:
-        # The join measure: end points near the other line, and along it near the other end points.
-        ui = seg[i] / length[i]
-        uj = seg[j] / length[j]
-
-        def perp(p, o, u):
-            d = p - o
-            return np.linalg.norm(d - (d @ u) * u)
-
-        gap = max(perp(start[j], start[i], ui), perp(end[j], start[i], ui),
-                  perp(start[i], start[j], uj), perp(end[i], start[j], uj))
-        if not gap < t:
-            return False
-        s0 = (start[j] - start[i]) @ ui
-        s1 = (end[j] - start[i]) @ ui
-        li = length[i]
-        return bool((abs(s0) < t and abs(s1 - li) < t) or (abs(s1) < t and abs(s0 - li) < t))
-
     valid = length > 0.0
     idx = np.flatnonzero(valid)
+    roots = np.arange(n_legs, dtype=np.int64)
     if idx.size > 1:
         tree = cKDTree(mid[idx])
-        for p, q in sorted(tree.query_pairs(float(np.max(tol_join[idx])))):
-            i, j = int(idx[p]), int(idx[q])
-            if strip[i] == strip[j] or group[i] != group[j]:
-                continue
-            if surf[i] == surf[j]:
-                t = JOIN_TOL_CHORD_FRACTION * max(chord[i], chord[j])
-            else:
-                t = min(tol_join[i], tol_join[j])
-            if on_each_other(i, j, t):
-                ri, rj = find(i), find(j)
-                if ri != rj:
-                    parent[max(ri, rj)] = min(ri, rj)
-    roots = np.array([find(i) for i in range(n_legs)], dtype=np.int64)
+        pq = tree.query_pairs(float(np.max(tol_join[idx])), output_type="ndarray")
+        if pq.size:
+            i = idx[pq[:, 0]]
+            j = idx[pq[:, 1]]
+            keep = (strip[i] != strip[j]) & (group[i] == group[j])
+            i, j = i[keep], j[keep]
+            # The join measure: end points near the other line, and along it
+            # near the other end points (all candidate pairs at once).
+            t = np.where(surf[i] == surf[j],
+                         JOIN_TOL_CHORD_FRACTION * np.maximum(chord[i], chord[j]),
+                         np.minimum(tol_join[i], tol_join[j]))
+            ui = seg[i] / length[i][:, None]
+            uj = seg[j] / length[j][:, None]
+
+            def perp(p: np.ndarray, o: np.ndarray, u: np.ndarray) -> np.ndarray:
+                d = p - o
+                along = np.einsum("ij,ij->i", d, u)
+                return np.linalg.norm(d - along[:, None] * u, axis=1)
+
+            gap = np.maximum.reduce([perp(start[j], start[i], ui), perp(end[j], start[i], ui),
+                                     perp(start[i], start[j], uj), perp(end[i], start[j], uj)])
+            s0 = np.einsum("ij,ij->i", start[j] - start[i], ui)
+            s1 = np.einsum("ij,ij->i", end[j] - start[i], ui)
+            li = length[i]
+            match = (gap < t) & (((np.abs(s0) < t) & (np.abs(s1 - li) < t))
+                                 | ((np.abs(s1) < t) & (np.abs(s0 - li) < t)))
+            if np.any(match):
+                from scipy.sparse import coo_matrix
+                from scipy.sparse.csgraph import connected_components
+
+                graph = coo_matrix((np.ones(int(np.sum(match))), (i[match], j[match])), shape=(n_legs, n_legs))
+                _, label = connected_components(graph, directed=False)
+                # The root of each group is its smallest leg index.
+                first = np.full(int(label.max()) + 1, n_legs, dtype=np.int64)
+                np.minimum.at(first, label, np.arange(n_legs, dtype=np.int64))
+                roots = first[label]
     kind = np.full(n_legs, LEG_FREE, dtype=np.int64)
     scale = np.ones(n_legs)
     counts = np.bincount(roots, minlength=n_legs)
