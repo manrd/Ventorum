@@ -582,6 +582,7 @@ def _build_unsteady_trust(
     strip_cl: np.ndarray | None = None,
     alpha_eff: np.ndarray | None = None,
     airfoils: Sequence | None = None,
+    base_totals: Any = None,
 ) -> tuple[TrustScore | None, list[str]]:
     """Add unsteady notes and apply steady stall rules to stored history loads.
 
@@ -636,6 +637,7 @@ def _build_unsteady_trust(
             RATING_SCORE_MODERATE,
             _section_stall_outcome,
             polar_limits,
+            uncertainty_bands,
             polar_stats,
         )
 
@@ -688,6 +690,12 @@ def _build_unsteady_trust(
                         trust_copy.rating = "LOW"
                     else:
                         trust_copy.rating = "UNRELIABLE"
+                    if base_totals is not None:
+                        # The bands follow the score (same rule as the steady trust).
+                        (trust_copy.uncertainty_CL, trust_copy.uncertainty_CDi,
+                         trust_copy.uncertainty_LD) = uncertainty_bands(
+                            float(base_totals.CL), float(base_totals.CDi),
+                            getattr(base_totals, "CD_total", None), float(trust_copy.score))
                 trust_copy.recommendations.extend(
                     msg for msg in worst_recommendations if msg not in trust_copy.recommendations
                 )

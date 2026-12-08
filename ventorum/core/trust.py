@@ -2362,6 +2362,32 @@ def _compressibility_outcome(condition: FlightCondition | None) -> tuple:
     return mach_pen, tuple(warnings), tuple(recommendations)
 
 
+def uncertainty_bands(CL: float, CDi: float, CD_total: float | None, score: float) -> tuple[float, float, float]:
+    """Return the heuristic uncertainty bands of a trust score (not calibrated).
+
+    Parameters
+    ----------
+    CL, CDi : float
+        Lift and induced-drag coefficients [-].
+    CD_total : float or None
+        Total drag coefficient [-], or None.
+    score : float
+        Trust score [-] from 0 to 1.
+
+    Returns
+    -------
+    tuple of float
+        Bands of CL, CDi and L/D [-].
+    """
+    fidelity_factor = 1.0 - score
+    unc_cl = max(0.015, abs(CL) * (0.03 + 0.20 * fidelity_factor) + 0.01 * fidelity_factor)
+    unc_cdi = max(0.0004, CDi * (0.05 + 0.35 * fidelity_factor) + 0.0003 * fidelity_factor)
+    cd_tot = CD_total if CD_total is not None and CD_total > 0 else (CDi if CDi > 1e-6 else 0.02)
+    ld_ratio = CL / cd_tot if cd_tot > 0 else 0.0
+    unc_ld = max(0.2, abs(ld_ratio) * (0.05 + 0.30 * fidelity_factor))
+    return unc_cl, unc_cdi, unc_ld
+
+
 def _batch_uncertainties(cases: Sequence[dict], results: Sequence[TrustScore], indices: list[int]) -> None:
     """Set the heuristic bands [-] of native float inputs with the scalar operation order."""
     if not indices:
@@ -3028,12 +3054,7 @@ def _evaluate_aerodynamic_trust_case(
     # Heuristic bands (not calibrated against data).
     unc_cl = unc_cdi = unc_ld = 0.0
     if _batch_context is None or not _batch_context["defer_uncertainty"] or type(score) is not float:
-        fidelity_factor = 1.0 - score
-        unc_cl = max(0.015, abs(CL) * (0.03 + 0.20 * fidelity_factor) + 0.01 * fidelity_factor)
-        unc_cdi = max(0.0004, CDi * (0.05 + 0.35 * fidelity_factor) + 0.0003 * fidelity_factor)
-        cd_tot = CD_total if CD_total is not None and CD_total > 0 else (CDi if CDi > 1e-6 else 0.02)
-        ld_ratio = CL / cd_tot if cd_tot > 0 else 0.0
-        unc_ld = max(0.2, abs(ld_ratio) * (0.05 + 0.30 * fidelity_factor))
+        unc_cl, unc_cdi, unc_ld = uncertainty_bands(CL, CDi, CD_total, score)
 
     return TrustScore(
         score=score,

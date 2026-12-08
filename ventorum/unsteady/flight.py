@@ -544,6 +544,7 @@ def _build_free_flight_result(
             np.maximum(lattice.a0, 1e-9) / prandtl_glauert_beta([condition])[0]
         )) if resp.strip_cl is not None else None,
         airfoils=lattice.airfoils,
+        base_totals=base.totals,
     )
 
     wake_note = _initial_wake_note(resp.initial_wake, resp.n_initial_wake, resp.initial_wake_length)
