@@ -10,11 +10,17 @@ a minor version can change a public interface.
 
 ### Changed
 
+- Performance: the derivative matrix reuses one base solve for the derivative groups
+  of the lifting-line solvers.
 - CI also runs the two airfoil examples. The wheel test checks that both compiled kernel modules have OpenMP and
   runs one vortex-lattice solve with the installed wheel.
 
 ### Fixed
 
+- Panel mesh studies count the solved pressure panels, including the closed surface.
+- System-matrix diagnostics refuse panel3d when its matrix is not available. Mesh studies report
+  an unknown condition number instead of the lifting-line condition number.
+- Flapped 2D viscous results count failed angle attempts and all Newton attempts of cold deflection steps.
 - A malformed thread count in the machine profile (for example `"many"`, infinity, NaN or a boolean in
   `settings.single.<class>.threads` or `settings.batch_threads`) stopped a valid solve with `ValueError` or
   `OverflowError`. It now gives one warning and the default (all cores), as the worker counts of the profile

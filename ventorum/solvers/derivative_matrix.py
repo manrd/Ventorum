@@ -647,7 +647,9 @@ def derivative_matrix(
 
     # 2. Control group
     if "control" in effective_groups and ctrl_names:
-        c_res = control_derivatives(ac, condition, settings, controls=ctrl_names, axes="body", hinge_alpha=False)
+        # Keep the original VLM base arithmetic, also with shared wake directions.
+        c_res = control_derivatives(ac, condition, settings, controls=ctrl_names, axes="body", hinge_alpha=False,
+                                    _base=base_result if canonical != "vlm" else None)
         devices.add(c_res.device)
         precisions.add(c_res.precision)
         stepped.append(("control", c_res.stepped_trust_min))
@@ -688,7 +690,7 @@ def derivative_matrix(
 
     # 3. Rate group
     if "rate" in effective_groups:
-        r_res = rate_derivatives(ac, condition, settings, axes="body")
+        r_res = rate_derivatives(ac, condition, settings, axes="body", _base=base_result)
         devices.add(r_res.device)
         precisions.add(r_res.precision)
         stepped.append(("rate", r_res.stepped_trust_min))

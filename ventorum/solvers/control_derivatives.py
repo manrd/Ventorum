@@ -318,6 +318,7 @@ def control_derivatives(
     step_deg: float = 1.0,
     axes: str = "body",
     hinge_alpha: bool = True,
+    _base: SolverResult | None = None,
 ) -> ControlDerivativesResult:
     """Compute control derivatives per unit deflection and hinge-moment derivatives.
 
@@ -433,7 +434,11 @@ def control_derivatives(
         labels.append(label)
         return r
 
-    base = solve(ac, condition, "base")
+    # The derivative matrix supplies the base on its shared mesh.
+    base = solve(ac, condition, "base") if _base is None else _base
+    if _base is not None:
+        results.append(base)
+        labels.append("base")
     use_cd_total = base.totals.CD_total is not None
     rot = moment_axes_matrix(float(condition.alpha), float(condition.beta),
                              to=axes, from_axes="body",
