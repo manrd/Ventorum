@@ -44,11 +44,19 @@ from typing import Any
 
 import numpy as np
 
-from ventorum.aero.system import UnknownMap, build_sources, freestream_direction, panel_targets, rotation_velocity
+from ventorum.aero.loads import _near_field_velocity, strip_onset_speed
+from ventorum.aero.system import (
+    UnknownMap,
+    build_sources,
+    freestream_direction,
+    has_rates,
+    panel_targets,
+    rotation_velocity,
+)
 from ventorum.aero.vortex import induced_velocity
 from ventorum.core.datatypes import SolverResult
 from ventorum.geometry.controls import flap_effectiveness, hinge_moment_derivatives
-from ventorum.geometry.lattice import VortexLattice
+from ventorum.geometry.lattice import VortexLattice, _joined_camber_offset
 from ventorum.utils.vec import cross3
 
 __all__ = ["HingeMoment", "hinge_moments"]
@@ -156,10 +164,20 @@ def _bound_forces(result: SolverResult, panels: np.ndarray) -> tuple[np.ndarray,
     gamma = np.asarray(d["gamma"], dtype=float)
     cond = result.condition
     n = lattice.n_panels
-    umap = UnknownMap(unknown_panels=np.arange(n), panel_column=np.arange(n), symmetric=False)
-    src = build_sources(lattice, np.asarray(d["wake_dir"], dtype=float), umap, d.get("ground"))
+    wake_dir = np.asarray(d["wake_dir"], dtype=float)
     P = lattice.force_points[panels]
-    v = induced_velocity(P, src, gamma, panel_targets(lattice, panels))
+    if getattr(cond, "mach", None) is not None and cond.mach > 0.0:
+        # Goethert mapping: use the same compressible induced velocity as the loads.
+        v_all = [np.empty((n, 3))]
+        _near_field_velocity(
+            lattice, gamma, cond, d.get("ground"), wake_dir,
+            [lattice.force_points], [0], False, v_all,
+        )
+        v = v_all[0][panels]
+    else:
+        umap = UnknownMap(unknown_panels=np.arange(n), panel_column=np.arange(n), symmetric=False)
+        src = build_sources(lattice, wake_dir, umap, d.get("ground"))
+        v = induced_velocity(P, src, gamma, panel_targets(lattice, panels))
     U = float(cond.V_inf) * freestream_direction(cond.alpha, cond.beta)[None, :]
     w_rot = rotation_velocity(cond, P, d.get("ref_point"))
     if w_rot is not None:
@@ -173,7 +191,26 @@ def _hinge_line(lattice: VortexLattice, s: int, h: float) -> tuple[np.ndarray, n
     """Return the mid-point [m] and the unit axis of the hinge line of strip *s* (lattice order)."""
     hinges = lattice.geom_cache.get("flap_hinges", {})
     if s in hinges:
-        H_l, H_r = hinges[s]
+        flap_field = lattice.geom_cache.get("flap_field")
+        h_stored = float(flap_field["hinge"][s]) if flap_field is not None else h
+        if not np.isfinite(h_stored) or abs(h_stored - h) <= 1e-12:
+            H_l, H_r = hinges[s]
+        else:
+            frames = lattice.geom_cache.get("camber_frames")
+            if frames is not None:
+                si = int(lattice.strip_surface[s])
+                frame = frames[si]
+                e0 = s - lattice.surfaces[si].strips.start
+                h_arr = np.array(h)
+                H_l = (frame["le"][e0] + h * (frame["te"][e0] - frame["le"][e0])
+                       + _joined_camber_offset(frames, si, e0, h_arr))
+                H_r = (frame["le"][e0 + 1] + h * (frame["te"][e0 + 1] - frame["le"][e0 + 1])
+                       + _joined_camber_offset(frames, si, e0 + 1, h_arr))
+            else:
+                H_l0, H_r0 = hinges[s]
+                ratio = h / h_stored
+                H_l = lattice.le_left[s] + ratio * (H_l0 - lattice.le_left[s])
+                H_r = lattice.le_right[s] + ratio * (H_r0 - lattice.le_right[s])
     else:
         H_l = lattice.le_left[s] + h * (lattice.te_left[s] - lattice.le_left[s])
         H_r = lattice.le_right[s] + h * (lattice.te_right[s] - lattice.le_right[s])
@@ -208,7 +245,8 @@ def hinge_moments(result: SolverResult) -> list[HingeMoment]:
     the rotation about the moment reference point with body rates) and the
     induced velocity ``v`` from a new
     evaluation of the kernel at the force points (as the loads, with the
-    ground images and the wake of the case). The forces on the chordwise
+    ground images, the wake and, at Mach > 0, the Goethert mapping of the
+    case). The forces on the chordwise
     legs are left out: the two legs of one horseshoe carry opposite
     vorticity over the same chordwise interval, so their moments about the
     hinge cancel except for the difference of the induced velocity at the
@@ -217,7 +255,9 @@ def hinge_moments(result: SolverResult) -> list[HingeMoment]:
 
     Section mode: ``alpha_fp = alpha_eff - alpha_L0 - tau delta`` per strip,
     with ``alpha_L0`` the zero-lift angle of the deflected strip section and
-    ``tau`` the flap effectiveness. In the linear range this is
+    ``tau`` the flap effectiveness. With body rates, each strip uses its
+    local onset dynamic pressure ``0.5 rho |U_qc|^2`` at the quarter chord,
+    matching the section loads. In the linear range ``alpha_fp`` is
     ``Cl / a0 - tau delta``. The camber of the base section enters only
     through the strip lift, as the flat-plate angle ``-alpha_L0`` of the base
     section; the hinge-moment term of the camber line itself is not modelled, and thin-airfoil theory does not hold past stall.
@@ -240,26 +280,39 @@ def hinge_moments(result: SolverResult) -> list[HingeMoment]:
             plan.append((info, side, strips))
 
     # One kernel evaluation for the flap panels of all chordwise copies.
-    flap_of: dict[int, np.ndarray] = {}
-    for info, _, strips in plan:
+    # Keyed by (copy index, strip) so touching controls that share a strip
+    # each keep their own chordwise panels.
+    flap_of: dict[tuple[int, int], np.ndarray] = {}
+    seen_panels: set[int] = set()
+    panel_chunks: list[np.ndarray] = []
+    for p_idx, (info, _, strips) in enumerate(plan):
         if info["mode"] != "chordwise":
             continue
         h = float(info["hinge_x_c_eff"])
         for s in strips:
             panels = s * n_c + np.arange(n_c)
             x0 = np.concatenate([[0.0], np.cumsum(lattice.panel_length[panels])[:-1]]) / lattice.chord[s]
-            flap_of[int(s)] = panels[x0 >= h - 1e-9]
-    if flap_of:
-        all_flap = np.concatenate(list(flap_of.values()))
+            sel = panels[x0 >= h - 1e-9]
+            flap_of[(p_idx, int(s))] = sel
+            fresh = [int(p) for p in sel if int(p) not in seen_panels]
+            if fresh:
+                seen_panels.update(fresh)
+                panel_chunks.append(np.asarray(fresh, dtype=panels.dtype))
+    if panel_chunks:
+        all_flap = np.concatenate(panel_chunks)
         P_all, F_all = _bound_forces(result, all_flap)
         row = {int(p): i for i, p in enumerate(all_flap)}
 
     alpha_eff = None
+    q_strip = None
     if any(info["mode"] == "section" for info, _, _ in plan):
         alpha_eff = np.asarray(d["loads"].alpha_eff, dtype=float)
+        if has_rates(cond):
+            speed = strip_onset_speed(lattice, cond, d.get("ref_point"))
+            q_strip = 0.5 * float(cond.rho) * speed * speed
 
     out: list[HingeMoment] = []
-    for info, side, strips in plan:
+    for p_idx, (info, side, strips) in enumerate(plan):
         chordwise = info["mode"] == "chordwise"
         h = float(info["hinge_x_c_eff"] if chordwise else info["hinge_x_c"])
         cf = (1.0 - h) * lattice.chord[strips]
@@ -267,7 +320,7 @@ def hinge_moments(result: SolverResult) -> list[HingeMoment]:
         H = 0.0
         if chordwise:
             for s in strips:
-                rows = [row[int(p)] for p in flap_of[int(s)]]
+                rows = [row[int(p)] for p in flap_of[(p_idx, int(s))]]
                 mid, axis = _hinge_line(lattice, int(s), h)
                 H += float(np.sum(cross3(P_all[rows] - mid, F_all[rows]) @ axis))
         else:
@@ -276,7 +329,8 @@ def hinge_moments(result: SolverResult) -> list[HingeMoment]:
             for i, s in enumerate(strips):
                 dl = _local_deflection(lattice, info, int(s))
                 a_fp = alpha_eff[s] - lattice.alpha_L0[s] - tau * dl
-                H += q * cf[i] ** 2 * w[i] * (ch_a * a_fp + ch_d * dl)
+                q_s = q if q_strip is None else float(q_strip[s])
+                H += q_s * cf[i] ** 2 * w[i] * (ch_a * a_fp + ch_d * dl)
         denom = q * float(np.sum(cf ** 2 * w))
         S_f = float(np.sum(cf * w))
         out.append(HingeMoment(
