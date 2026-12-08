@@ -596,3 +596,24 @@ def test_avl_mirror_copy_equals_yduplicate(tmp_path):
     assert res_m.ok and res_d.ok, (res_m.error, res_d.error)
     for key in ("CLtot", "CDff", "Cmtot", "Cltot", "Cntot", "CYtot"):
         assert res_m.forces[key] == pytest.approx(res_d.forces[key], abs=2e-5), key
+
+
+def test_writer_ground_pitch_incidence_follows_the_local_dihedral():
+    """In ground effect a vertical fin gets no pitch incidence; a dihedral wing gets alpha cos(dihedral)."""
+    from ventorum.core.datatypes import LiftingSurface, WingSection
+
+    dihedral = np.radians(20.0)
+    wing = LiftingSurface(name="wing", semi_span=4.0, dihedral=dihedral,
+                          sections=[WingSection(0.0, 1.0), WingSection(1.0, 1.0)])
+    fin = LiftingSurface(name="fin", semi_span=1.0, is_symmetric=False, dihedral=np.pi / 2,
+                         position=np.array([3.0, 0.0, 0.0]),
+                         sections=[WingSection(0.0, 0.8), WingSection(1.0, 0.6)])
+    alpha_deg = 4.0
+    case = build_case(Aircraft(name="a", surfaces=[wing, fin]), SolverSettings(n_panels=8, n_chord=4),
+                      alpha_deg=alpha_deg, ground_h=2.0)
+    secs = _sections(case.avl_text)
+    assert len(secs) == 4
+    for _x, _y, _z, _chord, ainc in secs[:2]:
+        assert ainc == pytest.approx(alpha_deg * np.cos(dihedral), abs=1e-6)
+    for _x, _y, _z, _chord, ainc in secs[2:]:
+        assert ainc == pytest.approx(0.0, abs=1e-9)
