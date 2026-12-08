@@ -91,8 +91,11 @@ def _checksum(result):
     return count, digest.hexdigest()
 
 
-# Generated from the unchanged solver. Each digest includes every stored array,
-# its field path, dtype and shape, including nested records and control histories.
+# Generated from the solver before the wake-radius cache (numpy entries) and after the
+# fused wake-velocity sum (numba entries: the fused kernel sums in another order, so its
+# bits differ at round-off from the tensor path; tests/test_fused_wake_velocity.py checks
+# that agreement). Each digest includes every stored array, its field path, dtype and
+# shape, including nested records and control histories.
 _REFERENCE = {
     ('numpy', 'time', False, 'impulsive'):
         (199, '44c69343c2f50a07a97b3d00788c41e3ce15c357b714515feb0b3a968b96bbb6'),
@@ -111,21 +114,21 @@ _REFERENCE = {
     ('numpy', 'free', True, 'steady'):
         (223, '48229989b270dd585c250a90326afd7748e85dad50979b527270c3ccd97f80b4'),
     ('numba', 'time', False, 'impulsive'):
-        (199, '4ccb25909911fded727997bfd447c0c99ea4863787f0f27f5b890de0c5c7c0f8'),
+        (199, '2238b5d453516bdf617e4e4da26ea5c7650951e89a71ee9f8e0bf813cbad979f'),
     ('numba', 'time', False, 'steady'):
-        (199, '85de7f9779ca086d01ce639c8684f1e76c6057a2f7992ce605ef55eaecc65cae'),
+        (199, 'aa14019b1643552216238f301b859ee89d4c0ff2d5043a49b9d1f2be77cfff61'),
     ('numba', 'time', True, 'impulsive'):
-        (200, '25867ca39d7f4e6c2aedbde2c7f57bc87477663d252203c034149a9c2fe5bdd4'),
+        (200, '086ed07c696534d2f44de50048dfc8f975e44bd48de853666b7793abe3fc5263'),
     ('numba', 'time', True, 'steady'):
-        (200, '3470468ee831b931c0b530476b723f8a7c5ced88989a2f05d366a01f26155e76'),
+        (200, '08d1afa7c08b229512e9eaea07f92715f1ae1bfbc37ba70f677f0cf1d759e925'),
     ('numba', 'free', False, 'impulsive'):
-        (222, '89f4d2e77f72b58cfdf54f238f4ddc47a37c19342c33f3df85f2395f884b48ad'),
+        (222, 'bcc87312b17bc1e5bd9d2cbd5e25228101a3cb21084430112f0a1bd232ef2eb2'),
     ('numba', 'free', False, 'steady'):
-        (222, '985b420f32a3c26726e3bb95649ccb9e9ba4cb21a78228f877ed48f18a6bb3f6'),
+        (222, '600168f9a7556d4367de4f683c0cafc1600cd5bc3c652216218136f2d26b4dc2'),
     ('numba', 'free', True, 'impulsive'):
-        (223, '9d12dc6c253106d2b409774f786edb2735e62eb26f933321eed2e4348ee367b4'),
+        (223, 'a49832bac7d9569c2d7b59e555dcf1259291d8336ca31191c38a929a9f4b647d'),
     ('numba', 'free', True, 'steady'):
-        (223, '274f7b852446a0cb53b7d3802789a0cdd91c4393f31cf953d4e23c5a09fe99b9'),
+        (223, 'affb7839ec29cdef81dff6d85372573df0d00c6293e22f0596bb3472276df4d7'),
 }
 
 
