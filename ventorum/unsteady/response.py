@@ -52,6 +52,7 @@ from typing import Any
 
 import numpy as np
 
+from ventorum.aero.loads import prandtl_glauert_beta
 from ventorum.aero.system import (
     freestream_direction,
     ground_plane_from_condition,
@@ -441,7 +442,7 @@ class TimeResponseResult:
     base : SolverResult
         Steady vortex-lattice result of the mean state.
     trust : TrustScore or None
-        Trust score of the mean state with unsteady warnings added.
+        Mean-state trust with steady stall rules applied to the stored history.
     trust_notes : list[str]
         Unsteady trust warnings and notes triggered for this run.
     notes : list[str]
@@ -645,7 +646,7 @@ class IndicialResult:
     base : SolverResult
         Steady vortex-lattice result of the mean state.
     trust : TrustScore or None
-        Trust score of the mean state with unsteady warnings added.
+        Mean-state trust with steady stall rules applied before step normalisation.
     trust_notes : list[str]
         Unsteady trust warnings and notes triggered for this run.
     notes : list[str]
@@ -745,6 +746,12 @@ def _build_time_response_result(
         dx_te_ratio=dx_te_ratio,
         k_values=np.array([0.0], dtype=np.float64),
         wake_chords=MIN_TRUST_WAKE_CHORDS,
+        history_time=resp.time,
+        strip_cl=resp.strip_cl,
+        alpha_eff=(lattice.alpha_L0 + resp.strip_cl / (
+            np.maximum(lattice.a0, 1e-9) / prandtl_glauert_beta([condition])[0]
+        )) if resp.strip_cl is not None else None,
+        airfoils=lattice.airfoils,
     )
 
     wake_note = _initial_wake_note(resp.initial_wake, resp.n_initial_wake, resp.initial_wake_length)
@@ -1394,6 +1401,12 @@ def indicial_response(
         dx_te_ratio=dx_te_ratio,
         k_values=np.array([0.0], dtype=np.float64),
         wake_chords=MIN_TRUST_WAKE_CHORDS,
+        history_time=resp_pert.time,
+        strip_cl=resp_pert.strip_cl,
+        alpha_eff=lattice.alpha_L0 + resp_pert.strip_cl / (
+            np.maximum(lattice.a0, 1e-9) / prandtl_glauert_beta([condition])[0]
+        ),
+        airfoils=lattice.airfoils,
     )
 
     notes: list[str] = [

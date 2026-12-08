@@ -1014,6 +1014,52 @@ def _surface_mesh_eta(
     return _surface_eta(surf, int(n_sp), spacing)
 
 
+def _collapsed_control_gap_notes(
+    surf: LiftingSurface,
+    eta_e: np.ndarray,
+    eta_mid: np.ndarray,
+    spacing: str,
+) -> list[str]:
+    """Report separate control edges that share one mesh edge.
+
+    Span fractions ``eta_e`` and ``eta_mid`` are dimensionless. The gap in
+    metres uses the surface semi-span. The recommendation is a surface
+    panel count, so it also applies to proportional aircraft meshes.
+    """
+    controls = sorted(surf.controls, key=lambda control: control.eta_start)
+    notes: list[str] = []
+
+    def strips(control: ControlSurface, mids: np.ndarray) -> np.ndarray:
+        return np.flatnonzero((mids >= control.eta_start - 1e-9) & (mids <= control.eta_end + 1e-9))
+
+    for index, inner in enumerate(controls):
+        for outer in controls[index + 1:]:
+            lo, hi = float(inner.eta_end), float(outer.eta_start)
+            if hi <= lo:
+                continue
+            inner_strips, outer_strips = strips(inner, eta_mid), strips(outer, eta_mid)
+            if not inner_strips.size or not outer_strips.size:
+                continue  # The existing empty-control check reports this case.
+            if inner_strips[-1] + 1 != outer_strips[0]:
+                continue
+            count = len(eta_mid)
+            while True:
+                count += 1
+                edges, mids = _surface_eta(surf, count, spacing)
+                inner_new, outer_new = strips(inner, mids), strips(outer, mids)
+                if (inner_new.size and outer_new.size and inner_new[-1] + 1 < outer_new[0]
+                        and np.any((edges > lo) & (edges < hi))):
+                    break
+            notes.append(
+                f"[{surf.name}] control gap between {inner.name!r} and {outer.name!r} "
+                f"(eta gap = {hi - lo:.6g}, span gap = {(hi - lo) * surf.semi_span:.6g} m) "
+                f"closes on the mesh: both edges snap to eta = {eta_e[outer_strips[0]]:.6g}. "
+                f"Set this surface's n_panels = {count} ({spacing} spacing) to keep a strip edge "
+                "between the controls and resolve the gap."
+            )
+    return notes
+
+
 #: Strips on each side of a control edge whose steps the saw-tooth rule of the
 #: trust score does not count [-] (see :func:`control_edge_steps`).
 CONTROL_EDGE_STRIPS = 2
@@ -1753,6 +1799,12 @@ def _build_lattice(
 
     for s_idx, surf in enumerate(aircraft.surfaces):
         eta_e, eta_mid = _surface_mesh_eta(surf, settings, collocation, ref_semi)
+        if len(surf.controls) > 1:
+            spacing = resolve_spacing(surf.spacing if surf.spacing is not None else settings.spacing,
+                                      surf, collocation)
+            for note in _collapsed_control_gap_notes(surf, eta_e, eta_mid, spacing):
+                mesh_warnings.append(note)
+                warnings.warn(note, RuntimeWarning, stacklevel=2)
         secs = _sorted_sections(surf)
         supplied = [sec.shape is not None for sec in secs]
         # The ground-effect note concerns cambered sections that keep the

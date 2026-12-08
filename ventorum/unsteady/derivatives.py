@@ -578,8 +578,18 @@ def _build_unsteady_trust(
     dx_te_ratio: np.ndarray,
     k_values: np.ndarray,
     wake_chords: float,
+    history_time: np.ndarray | None = None,
+    strip_cl: np.ndarray | None = None,
+    alpha_eff: np.ndarray | None = None,
+    airfoils: Sequence | None = None,
 ) -> tuple[TrustScore | None, list[str]]:
-    """Evaluate unsteady trust rules while preserving the steady trust score and rating."""
+    """Add unsteady notes and apply steady stall rules to stored history loads.
+
+    ``history_time`` [s] selects a time-history check. ``strip_cl`` [-] and
+    ``alpha_eff`` [rad] have one row per stored time and one column per
+    strip. ``airfoils`` holds the section polar of each strip. A caller
+    without a time history retains the mean-state trust.
+    """
     trust_notes: list[str] = []
     trust_copy = copy.deepcopy(base_trust) if base_trust is not None else None
 
@@ -618,6 +628,72 @@ def _build_unsteady_trust(
             f"{MIN_TRUST_WAKE_CHORDS:g} chords. Although the 3D far-wake tail closes the wake, "
             "a shorter discrete wake increases near-wake discretisation error."
         )
+
+    if history_time is not None:
+        from ventorum.core.trust import (
+            RATING_SCORE_HIGH,
+            RATING_SCORE_LOW,
+            RATING_SCORE_MODERATE,
+            _section_stall_outcome,
+            polar_limits,
+            polar_stats,
+        )
+
+        history_notes: list[str] = []
+        if strip_cl is None or np.size(strip_cl) == 0:
+            history_notes.append("The history was not checked for section stall: no stored strip loads.")
+        else:
+            limits = polar_limits(airfoils) if airfoils is not None else None
+            worst_key = (-1.0, False, -1.0, -1.0, -1.0)
+            worst_penalty = 0.0
+            worst_warnings: list[str] = []
+            worst_recommendations: list[str] = []
+            worst_time = 0.0
+            for index, cl in enumerate(strip_cl):
+                # The public builders supply the same linear effective-angle
+                # reconstruction as the steady loads, before normalisation.
+                ae = np.zeros_like(cl) if alpha_eff is None else alpha_eff[index]
+                polar = polar_stats(limits, cl, ae)
+                peak_cl = float(np.max(np.abs(cl)))
+                peak_angle = float(np.degrees(np.max(np.abs(ae))))
+                penalty, messages, advice = _section_stall_outcome(
+                    peak_cl, peak_angle, linear_model=True, polar=polar,
+                )
+                # Equal penalties can occur above the cap. Name the peak
+                # load in that case, not the first time that reaches the cap.
+                # An angle-only approach to stall can have zero penalty;
+                # retain its warning ahead of a state without a warning.
+                key = (penalty, bool(messages), 0.0 if polar is None else polar["stall_ratio"],
+                       peak_cl, peak_angle)
+                if key > worst_key:
+                    worst_key = key
+                    worst_penalty = penalty
+                    worst_warnings = messages
+                    worst_recommendations = advice
+                    worst_time = float(history_time[index])
+            history_notes.extend(f"{msg} History peak at t = {worst_time:.6g} s." for msg in worst_warnings)
+            if trust_copy is not None:
+                old_penalty = trust_copy.factors.get("stall_proximity", 0.0)
+                if worst_penalty > old_penalty:
+                    trust_copy.factors["stall_proximity"] = worst_penalty
+                    cap = max(0.0, 1.0 - min(1.0, sum(
+                        value for name, value in trust_copy.factors.items() if name != "error_model"
+                    )))
+                    trust_copy.score = min(trust_copy.score, cap)
+                    if trust_copy.score >= RATING_SCORE_HIGH:
+                        trust_copy.rating = "HIGH"
+                    elif trust_copy.score >= RATING_SCORE_MODERATE:
+                        trust_copy.rating = "MODERATE"
+                    elif trust_copy.score >= RATING_SCORE_LOW:
+                        trust_copy.rating = "LOW"
+                    else:
+                        trust_copy.rating = "UNRELIABLE"
+                trust_copy.recommendations.extend(
+                    msg for msg in worst_recommendations if msg not in trust_copy.recommendations
+                )
+        trust_notes.extend(history_notes)
+        if trust_copy is not None:
+            trust_copy.warnings.extend(history_notes)
 
     return trust_copy, trust_notes
 

@@ -1921,6 +1921,71 @@ def polar_stats(limits: dict[str, np.ndarray] | None, cl: np.ndarray, alpha_eff:
     }
 
 
+def _section_stall_outcome(
+    max_local_cl: float,
+    max_alpha_eff_deg: float,
+    *,
+    linear_model: bool,
+    polar: dict | None,
+) -> tuple[float, list[str], list[str]]:
+    """Apply the steady section-stall rules to lift [-] and effective angle [deg].
+
+    The optional polar statistics come from :func:`polar_stats`. These are
+    the same empirical trust limits for steady cases and stored histories.
+    """
+    stall_pen = 0.0
+    warnings: list[str] = []
+    recommendations: list[str] = []
+    use_fixed = not (polar is not None and polar["all_with_stall"])
+    if polar is not None and use_fixed:
+        # Apply fixed limits only where the polar has no stall limit for the lift sign.
+        max_local_cl = polar.get("fallback_max_local_cl", max_local_cl)
+        max_alpha_eff_deg = polar.get("fallback_max_alpha_eff_deg", max_alpha_eff_deg)
+    if use_fixed and (max_local_cl > 1.55 or max_alpha_eff_deg > 16.0):
+        stall_pen = 0.50 + 0.35 * min(1.0, max(0.0, (max_local_cl - 1.55) / 0.5))
+        if linear_model:
+            warnings.append(
+                f"Severe stall risk: peak section Cl={max_local_cl:.2f} (alpha_eff={max_alpha_eff_deg:.1f} deg). "
+                "The linear section model has no stall and over-predicts lift here."
+            )
+            recommendations.append("Use solver='nonlinear' with section polars (e.g. from XFOIL).")
+        else:
+            warnings.append(
+                f"Post-stall sections: peak section Cl={max_local_cl:.2f} (alpha_eff={max_alpha_eff_deg:.1f} deg). "
+                "The lifting-line solution past maximum lift is not unique and not validated."
+            )
+    elif use_fixed and (max_local_cl > 1.20 or max_alpha_eff_deg > 12.0):
+        stall_pen = 0.25 * max(0.0, (max_local_cl - 1.20) / 0.35)
+        warnings.append(
+            f"Approaching section stall: peak section Cl={max_local_cl:.2f} (alpha_eff={max_alpha_eff_deg:.1f} deg)."
+        )
+    if polar is not None:
+        # Stall of the tabulated polars: their own maximum Cl and stall angle.
+        ratio = polar["stall_ratio"]
+        if polar["n_past_stall"] > 0:
+            stall_pen = max(stall_pen, 0.50 + 0.35 * min(1.0, max(0.0, (ratio - 1.0) / 0.3)))
+            where = (f"{polar['n_past_stall']} of {polar['n_strips']} strips are past the stall of their "
+                     f"polar (peak section Cl={polar['peak_cl']:.2f}, polar Cl_max={polar['cl_max_at_peak']:.2f})")
+            if linear_model:
+                warnings.append(
+                    f"Severe stall risk: {where}. This solver uses the linear part of the polars and "
+                    "over-predicts lift here."
+                )
+                recommendations.append("Use solver='nonlinear' with the same section polars.")
+            else:
+                warnings.append(
+                    f"Post-stall sections: {where}. The lifting-line solution past maximum lift is not "
+                    "unique and not validated."
+                )
+        elif ratio > 0.9:
+            stall_pen = max(stall_pen, 0.25 * (ratio - 0.9) / 0.1)
+            warnings.append(
+                f"Approaching section stall: peak section Cl={polar['peak_cl']:.2f} is "
+                f"{100.0 * ratio:.0f} % of the polar Cl_max ({polar['cl_max_at_peak']:.2f})."
+            )
+    return stall_pen, warnings, recommendations
+
+
 def _is_finite(value: object) -> bool:
     """Return True when *value* is a finite number."""
     if isinstance(value, float):
@@ -2763,53 +2828,11 @@ def _evaluate_aerodynamic_trust_case(
     if max_local_cl == 0.0 and abs(CL) > 0:
         max_local_cl = abs(CL) * 1.25
     linear_model = solver != "nonlinear"
-    use_fixed = not (polar is not None and polar["all_with_stall"])
-    if polar is not None and use_fixed:
-        # Apply fixed limits only where the polar has no stall limit for the lift sign.
-        max_local_cl = polar.get("fallback_max_local_cl", max_local_cl)
-        max_alpha_eff_deg = polar.get("fallback_max_alpha_eff_deg", max_alpha_eff_deg)
-    if use_fixed and (max_local_cl > 1.55 or max_alpha_eff_deg > 16.0):
-        stall_pen = 0.50 + 0.35 * min(1.0, max(0.0, (max_local_cl - 1.55) / 0.5))
-        if linear_model:
-            warnings.append(
-                f"Severe stall risk: peak section Cl={max_local_cl:.2f} (alpha_eff={max_alpha_eff_deg:.1f} deg). "
-                "The linear section model has no stall and over-predicts lift here."
-            )
-            recommendations.append("Use solver='nonlinear' with section polars (e.g. from XFOIL).")
-        else:
-            warnings.append(
-                f"Post-stall sections: peak section Cl={max_local_cl:.2f} (alpha_eff={max_alpha_eff_deg:.1f} deg). "
-                "The lifting-line solution past maximum lift is not unique and not validated."
-            )
-    elif use_fixed and (max_local_cl > 1.20 or max_alpha_eff_deg > 12.0):
-        stall_pen = 0.25 * max(0.0, (max_local_cl - 1.20) / 0.35)
-        warnings.append(
-            f"Approaching section stall: peak section Cl={max_local_cl:.2f} (alpha_eff={max_alpha_eff_deg:.1f} deg)."
-        )
-    if polar is not None:
-        # Stall of the tabulated polars: their own maximum Cl and stall angle.
-        ratio = polar["stall_ratio"]
-        if polar["n_past_stall"] > 0:
-            stall_pen = max(stall_pen, 0.50 + 0.35 * min(1.0, max(0.0, (ratio - 1.0) / 0.3)))
-            where = (f"{polar['n_past_stall']} of {polar['n_strips']} strips are past the stall of their "
-                     f"polar (peak section Cl={polar['peak_cl']:.2f}, polar Cl_max={polar['cl_max_at_peak']:.2f})")
-            if linear_model:
-                warnings.append(
-                    f"Severe stall risk: {where}. This solver uses the linear part of the polars and "
-                    "over-predicts lift here."
-                )
-                recommendations.append("Use solver='nonlinear' with the same section polars.")
-            else:
-                warnings.append(
-                    f"Post-stall sections: {where}. The lifting-line solution past maximum lift is not "
-                    "unique and not validated."
-                )
-        elif ratio > 0.9:
-            stall_pen = max(stall_pen, 0.25 * (ratio - 0.9) / 0.1)
-            warnings.append(
-                f"Approaching section stall: peak section Cl={polar['peak_cl']:.2f} is "
-                f"{100.0 * ratio:.0f} % of the polar Cl_max ({polar['cl_max_at_peak']:.2f})."
-            )
+    stall_pen, stall_warnings, stall_recommendations = _section_stall_outcome(
+        max_local_cl, max_alpha_eff_deg, linear_model=linear_model, polar=polar,
+    )
+    warnings.extend(stall_warnings)
+    recommendations.extend(stall_recommendations)
     penalties["stall_proximity"] = stall_pen
 
     # 3b. Section angles outside the polar tables --------------------------------------
