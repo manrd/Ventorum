@@ -512,7 +512,9 @@ def _mesh_stats(
     ds = discretize_aircraft_surfaces(aircraft, settings, half_mesh=use_symmetry)
     min_ar = min(float(np.min(d.dy_panels / np.maximum(d.chords, 1e-12))) for d in ds)
     total = sum(len(d.dy_panels) for d in ds)
-    return total, min_ar, total
+    mesh = res.details.get("mesh") if res.details else None
+    panels_solved = len(mesh.panels) if mesh is not None else total
+    return total, min_ar, panels_solved
 
 
 def _span_coordinate(res: SolverResult, s_idx: int) -> np.ndarray:
@@ -868,6 +870,7 @@ def run_mesh_convergence_study(
         Comprehensive result container with points, minimal/recommended meshes, and guidelines.
     """
     from ventorum import analyze
+    from ventorum.solvers.factory import resolve_solver_type
 
     # 1. Unpack case geometry, flight condition, and settings
     is_instance = hasattr(case, "aircraft") and hasattr(case, "settings")
@@ -975,6 +978,8 @@ def run_mesh_convergence_study(
         ref_res = reference_result
         ref_t_ms = 0.0
         ref_cond = 1.0
+        if resolve_solver_type(ref_settings.solver_type) == "panel3d":
+            ref_cond = _condition_number(ref_aircraft, base_cond, ref_settings, "reference")
         ref_min_ar = 0.1
         ref_tot_panels, _, ref_panels_solved = _mesh_stats(ref_res, ref_aircraft, ref_settings, use_symmetry)
     else:

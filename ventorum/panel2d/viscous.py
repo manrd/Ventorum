@@ -1834,6 +1834,7 @@ def solve_viscous_flapped(
 
     def _continue_deflection(alpha: float) -> tuple[dict, tuple | None]:
         total_iterations = 0
+        budget_iterations = 0
         total_linear_solves = 0
         total_solves = 0
         step_history: list[tuple[float, bool, int]] = []
@@ -1864,6 +1865,7 @@ def solve_viscous_flapped(
 
         iters0 = int(row0["newton_iterations"])
         total_iterations += iters0
+        budget_iterations += iters0
         total_linear_solves += int(row0["linear_solves"])
         total_solves += int(row0["newton_solves"])
         step_history.append((0.0, bool(row0["converged"]), iters0))
@@ -1903,7 +1905,7 @@ def solve_viscous_flapped(
             step_to_try = min(current_step, abs(target_d - current_d))
             next_d = current_d + sgn * step_to_try
 
-            if total_cap > 0 and total_iterations >= total_cap:
+            if total_cap > 0 and budget_iterations >= total_cap:
                 reason = f"work budget used up at {current_d:g} deg (reached {current_d:g} deg)"
                 nodes = last_setup.sys.nodes if last_setup is not None and hasattr(last_setup, "sys") else base_shape.coords
                 wake_nodes = last_setup.sys.wake_nodes if last_setup is not None and hasattr(last_setup, "sys") else None
@@ -1919,7 +1921,7 @@ def solve_viscous_flapped(
 
             step_budget = work_budget if work_budget > 0 else 0
             if total_cap > 0 and step_budget > 0:
-                step_budget = min(step_budget, total_cap - total_iterations)
+                step_budget = min(step_budget, total_cap - budget_iterations)
 
             step_rules = StopRules(
                 stall_window=rules.stall_window,
@@ -1950,10 +1952,13 @@ def solve_viscous_flapped(
                     f"exception during solve ({exc})", step_ctl.linear_solves, "error"
                 )
 
-            step_iters = int(res.iterations) if res is not None else step_ctl.iterations
+            # A cold start can make several Newton attempts, including retries.
+            step_iters = step_ctl.iterations + step_ctl.path_iterations
             total_iterations += step_iters
-            total_linear_solves += int(res.linear_solves) if res is not None else step_ctl.linear_solves
-            total_solves += 1
+            # Keep the existing stop decisions. This change only corrects the counters.
+            budget_iterations += int(res.iterations) if res is not None else step_ctl.iterations
+            total_linear_solves += step_ctl.linear_solves
+            total_solves += step_ctl.solves
             step_history.append((float(next_d), bool(res.converged) if res is not None else False, step_iters))
 
             if res is not None and res.converged:
@@ -2021,7 +2026,10 @@ def solve_viscous_flapped(
             if prev is not None:
                 row, state = finish_angle(target_shape, a, Re, prev, tol, max_iter, kw, rules=rules)
                 if not row["converged"]:
+                    failed_work = {key: row[key] for key in ("newton_iterations", "linear_solves", "newton_solves")}
                     row, state = _continue_deflection(a)
+                    for key, value in failed_work.items():
+                        row[key] += value
                 else:
                     row["details"] = {
                         "reached_deflection": float(deflection_deg),
@@ -2040,7 +2048,10 @@ def solve_viscous_flapped(
             if prev is not None:
                 row, state = finish_angle(target_shape, a, Re, prev, tol, max_iter, kw, rules=rules)
                 if not row["converged"]:
+                    failed_work = {key: row[key] for key in ("newton_iterations", "linear_solves", "newton_solves")}
                     row, state = _continue_deflection(a)
+                    for key, value in failed_work.items():
+                        row[key] += value
                 else:
                     row["details"] = {
                         "reached_deflection": float(deflection_deg),

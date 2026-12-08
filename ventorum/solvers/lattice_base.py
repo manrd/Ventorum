@@ -1203,6 +1203,8 @@ def assemble_system_matrix(
 
     The Fourier solver and the nonlinear lifting line report the matrix of the
     linear lifting line (the start of the Newton iteration).
+    The panel3d solver has no matrix builder for these inputs and raises
+    :class:`~ventorum.core.errors.ValidityError`.
     """
     from ventorum.solvers.core import assemble_llt_linear, assemble_vlm
     from ventorum.solvers.factory import resolve_solver_type
@@ -1210,6 +1212,11 @@ def assemble_system_matrix(
     aircraft = as_aircraft(aircraft)
     aircraft.compute_reference_values()
     canonical = resolve_solver_type(settings.solver_type)
+    if canonical == "panel3d":
+        raise ValidityError(
+            "The panel3d system matrix is not available through assemble_system_matrix. "
+            "The panel3d solver has no matrix builder for an aircraft and flight condition."
+        )
     collocation = "vlm" if canonical == "vlm" else "llt"
     if collocation == "vlm":
         from ventorum.solvers.horseshoe import VortexLatticeSolver
