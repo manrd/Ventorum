@@ -333,6 +333,35 @@ if HAVE_NUMBA:
         return out
 
     @njit(cache=True, parallel=True)
+    def ring_velocity_sum_kernel(P, corners, gamma, rc2, rc_is_2d, side_nodes, side_counts, has_poly):
+        """Return strength-weighted ring velocity [m/s], shape ``(M, 3)``.
+
+        Use the Katz and Plotkin ring formula with the Scully core, as in
+        ``_ring_vel_one``. Each point owns its accumulation and output row.
+        """
+        m = P.shape[0]
+        n = corners.shape[0]
+        out = np.empty((m, 3), dtype=np.float64)
+        for i in prange(m):
+            px = P[i, 0]
+            py = P[i, 1]
+            pz = P[i, 2]
+            sx, sy, sz = 0.0, 0.0, 0.0
+            for j in range(n):
+                c2 = rc2[i, j] if rc_is_2d else rc2[0, j]
+                if has_poly:
+                    vx, vy, vz = _ring_vel_poly_one(px, py, pz, corners, side_nodes, side_counts, j, c2)
+                else:
+                    vx, vy, vz = _ring_vel_one(px, py, pz, corners, j, c2)
+                sx += gamma[j] * vx
+                sy += gamma[j] * vy
+                sz += gamma[j] * vz
+            out[i, 0] = sx
+            out[i, 1] = sy
+            out[i, 2] = sz
+        return out
+
+    @njit(cache=True, parallel=True)
     def ring_normal_influence_kernel(P, normals, corners, rc2, rc_is_2d):
         """Return unit-circulation ring normal influence [1/m], shape ``(M, N)``."""
         m = P.shape[0]

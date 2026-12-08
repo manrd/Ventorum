@@ -295,6 +295,91 @@ def ring_velocity(
     return out
 
 
+def _ring_velocity_sum(
+    P: np.ndarray,
+    corners: np.ndarray,
+    rc: np.ndarray | float,
+    gamma: np.ndarray,
+    *,
+    side_nodes: np.ndarray | None = None,
+    side_counts: np.ndarray | None = None,
+    backend: str | None = None,
+) -> np.ndarray:
+    """Sum strength-weighted ring velocities without a full influence tensor.
+
+    Use the Katz and Plotkin Biot-Savart ring formula and Scully core from
+    :func:`ring_velocity`. NumPy contracts one row chunk at a time. Numba
+    accumulates each ring contribution in one parallel pass over points.
+
+    Parameters
+    ----------
+    P : numpy.ndarray
+        Evaluation points [m], shape ``(M, 3)``.
+    corners : numpy.ndarray
+        Ring corner coordinates [m], shape ``(N, 4, 3)``.
+    rc : numpy.ndarray or float
+        Core radius [m], scalar, shape ``(N,)`` or shape ``(M, N)``.
+        An internal prepared core can reuse its packed squares [m^2].
+    gamma : numpy.ndarray
+        Ring circulations [m^2/s], shape ``(N,)``.
+    side_nodes : numpy.ndarray or None, optional
+        Intermediate side-edge nodes [m], shape ``(N, 2, K, 3)``.
+    side_counts : numpy.ndarray or None, optional
+        Active node counts [-], shape ``(N, 2)``.
+    backend : str or None, optional
+        ``"auto"``, ``"numba"`` or ``"numpy"``. None follows the active backend.
+
+    Returns
+    -------
+    numpy.ndarray
+        Total induced velocity [m/s], shape ``(M, 3)``.
+    """
+    P_arr = np.asarray(P, dtype=np.float64)
+    c_arr = np.asarray(corners, dtype=np.float64)
+    g_arr = np.asarray(gamma, dtype=np.float64)
+    if P_arr.ndim != 2 or P_arr.shape[1] != 3:
+        raise ValueError(f"Expected P of shape (M, 3), got {P_arr.shape}.")
+    if c_arr.ndim != 3 or c_arr.shape[1:] != (4, 3):
+        raise ValueError(f"Expected corners of shape (N, 4, 3), got {c_arr.shape}.")
+    m, n = P_arr.shape[0], c_arr.shape[0]
+    if g_arr.shape != (n,):
+        raise ValueError(f"Expected gamma of shape ({n},), got {g_arr.shape}.")
+    sn, sc, has_poly = _validate_side_polylines(n, side_nodes, side_counts)
+    chosen = _ring_backend(backend)
+    if m == 0 or n == 0:
+        return np.zeros((m, 3), dtype=np.float64)
+
+    if chosen == "numba":
+        if isinstance(rc, _PreparedRingCore):
+            if rc.packed is None:
+                rc.packed = _nb.pack_rc2(rc.rc, m, n)
+            rc2, rc_is_2d = rc.packed
+        else:
+            rc2, rc_is_2d = _nb.pack_rc2(rc, m, n)
+        # Empty arrays keep one kernel signature for straight and bent rings.
+        if not has_poly:
+            sn = np.empty((0, 2, 0, 3), dtype=np.float64)
+            sc = np.empty((0, 2), dtype=np.int64)
+        return _nb.ring_velocity_sum_kernel(
+            np.ascontiguousarray(P_arr), np.ascontiguousarray(c_arr),
+            np.ascontiguousarray(g_arr), rc2, rc_is_2d,
+            np.ascontiguousarray(sn), np.ascontiguousarray(sc), has_poly,
+        )
+
+    if isinstance(rc, _PreparedRingCore):
+        rc = rc.rc
+    out = np.empty((m, 3), dtype=np.float64)
+    step = _chunk_rows(m, n)
+    for i0 in range(0, m, step):
+        i1 = min(m, i0 + step)
+        velocity = ring_velocity(
+            P_arr[i0:i1], c_arr, _slice_rc(rc, i0, i1),
+            side_nodes=sn, side_counts=sc, backend="numpy",
+        )
+        out[i0:i1] = velocity.swapaxes(1, 2) @ g_arr
+    return out
+
+
 def ring_normal_influence(
     P: np.ndarray,
     normals: np.ndarray,

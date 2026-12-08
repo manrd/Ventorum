@@ -10,6 +10,8 @@ a minor version can change a public interface.
 
 ### Changed
 
+- Performance: fuse CPU ring velocity evaluation with circulation weighting in
+  the time march. Numba returns the summed velocity without a per-ring tensor.
 - Performance: the time-domain march reuses tiled wake core radii and their packed
   squares across wake calls and ground images. CPU histories stay bit-identical.
 - Performance: batch chordwise flap rotations, hinge mean-line evaluations and leg-force fold checks

@@ -117,7 +117,7 @@ from ventorum.aero.system import (
     side_direction,
 )
 from ventorum.aero.vortex import chain_ends, chain_position
-from ventorum.aero.vortex_ring import _PreparedRingCore, ring_normal_influence, ring_velocity
+from ventorum.aero.vortex_ring import _PreparedRingCore, _ring_velocity_sum, ring_normal_influence, ring_velocity
 from ventorum.core.datatypes import FlightCondition
 from ventorum.core.errors import InputError
 from ventorum.geometry.lattice import CLAF_MAX, CLAF_MIN, VortexLattice
@@ -2186,15 +2186,13 @@ def _bound_velocity_at(
         Pc = P[i0:i1]
         rc_c = _slice_rc_rows(rc_ring, i0, i1)
         if not image_only:
-            vr = ring_velocity(
-                Pc, corners, rc_c, side_nodes=side_nodes, side_counts=side_counts, backend=backend,
+            v_out[i0:i1] += _ring_velocity_sum(
+                Pc, corners, rc_c, gamma, side_nodes=side_nodes, side_counts=side_counts, backend=backend,
             )
-            v_out[i0:i1] += vr.swapaxes(1, 2) @ gamma
         if img_corners is not None:
-            vr_i = ring_velocity(
-                Pc, img_corners, rc_c, side_nodes=img_sn, side_counts=side_counts, backend=backend,
+            v_out[i0:i1] -= _ring_velocity_sum(
+                Pc, img_corners, rc_c, gamma, side_nodes=img_sn, side_counts=side_counts, backend=backend,
             )
-            v_out[i0:i1] -= vr_i.swapaxes(1, 2) @ gamma
     return v_out
 
 
@@ -2253,11 +2251,9 @@ def _wake_velocity_at(
             i1 = min(m, i0 + _LOAD_POINT_CHUNK)
             Pc = P[i0:i1]
             rc_c = core_cache.get(rc_wake, n_chunk, i0, i1)
-            vw = ring_velocity(Pc, wc, rc_c, backend=backend)
-            v_out[i0:i1] += vw.swapaxes(1, 2) @ wg
+            v_out[i0:i1] += _ring_velocity_sum(Pc, wc, rc_c, wg, backend=backend)
             if wc_img is not None:
-                vw_i = ring_velocity(Pc, wc_img, rc_c, backend=backend)
-                v_out[i0:i1] -= vw_i.swapaxes(1, 2) @ wg
+                v_out[i0:i1] -= _ring_velocity_sum(Pc, wc_img, rc_c, wg, backend=backend)
     return v_out
 
 

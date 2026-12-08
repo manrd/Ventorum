@@ -35,29 +35,41 @@ def counter(monkeypatch):
     """Count ring-pair kernel evaluations and LU work of the CPU solvers."""
     old_dev = gpu.get_device()
     gpu.set_device("cpu")
-    box = {"work": 0.0}
+    box = {"work": 0.0, "depth": 0}
+
+    # Count only the outermost kernel call: a ring kernel may call another
+    # counted kernel (for example the fused sum calls ring_velocity, which
+    # calls segment_velocity on the numpy backend).
+    def counted(fn, work):
+        def wrapped(*args, **kwargs):
+            if box["depth"] == 0:
+                box["work"] += work(*args)
+            box["depth"] += 1
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                box["depth"] -= 1
+        return wrapped
 
     def ring_counted(fn, corner_arg):
-        def wrapped(P, *args, **kwargs):
-            corners = args[corner_arg]
-            box["work"] += np.asarray(P).reshape(-1, 3).shape[0] * np.asarray(corners).reshape(-1, 4, 3).shape[0]
-            return fn(P, *args, **kwargs)
-        return wrapped
+        return counted(fn, lambda P, *args: (np.asarray(P).reshape(-1, 3).shape[0]
+                                             * np.asarray(args[corner_arg]).reshape(-1, 4, 3).shape[0]))
 
     def segment_counted(fn):
-        def wrapped(P, A, B, *args, **kwargs):
-            box["work"] += np.asarray(P).reshape(-1, 3).shape[0] * np.asarray(A).reshape(-1, 3).shape[0] / 4.0
-            return fn(P, A, B, *args, **kwargs)
-        return wrapped
+        return counted(fn, lambda P, A, *args: (np.asarray(P).reshape(-1, 3).shape[0]
+                                                * np.asarray(A).reshape(-1, 3).shape[0] / 4.0))
 
     rni = ring_counted(vortex_ring_mod.ring_normal_influence, 1)
     rv = ring_counted(vortex_ring_mod.ring_velocity, 0)
+    rvs = ring_counted(vortex_ring_mod._ring_velocity_sum, 0)
     sv = segment_counted(vortex_mod.segment_velocity)
     for mod in (vortex_ring_mod, harmonic_mod, timedomain_mod, rings_mod, tail_mod):
         if hasattr(mod, "ring_normal_influence"):
             monkeypatch.setattr(mod, "ring_normal_influence", rni)
         if hasattr(mod, "ring_velocity"):
             monkeypatch.setattr(mod, "ring_velocity", rv)
+        if hasattr(mod, "_ring_velocity_sum"):
+            monkeypatch.setattr(mod, "_ring_velocity_sum", rvs)
         if hasattr(mod, "segment_velocity"):
             monkeypatch.setattr(mod, "segment_velocity", sv)
     lu_factor, solve = sl.lu_factor, sl.solve
