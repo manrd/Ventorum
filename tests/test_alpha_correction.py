@@ -668,9 +668,9 @@ def _strip_cl_from_circulation(res):
 def test_known_double_solution_finds_both_branches():
     """Both converged branches are found and each one solves the coupled equations."""
     wing = make_rectangular_wing(aspect_ratio=8.0)
-    settings = SolverSettings(n_panels=2, min_panels=1, spacing="uniform")
+    settings = SolverSettings(n_panels=4, min_panels=1, spacing="uniform")
     polar = plateau_polar()
-    res = solve_viscous(wing, FlightCondition(V_inf=40.0, alpha=np.radians(16.0)), settings, polar)
+    res = solve_viscous(wing, FlightCondition(V_inf=40.0, alpha=np.radians(16.75)), settings, polar)
     assert res.converged
     assert res.details["non_unique"]
     branches = res.details["branches"]
@@ -698,9 +698,9 @@ def test_known_double_solution_finds_both_branches():
 def test_non_converged_primary_gives_no_branch_verdict():
     """Regression: a non-converged state formed branches and a non-unique verdict."""
     wing = make_rectangular_wing(aspect_ratio=8.0)
-    settings = SolverSettings(n_panels=2, min_panels=1, spacing="uniform")
+    settings = SolverSettings(n_panels=4, min_panels=1, spacing="uniform")
     with pytest.warns(RuntimeWarning, match="did not converge"):
-        res = solve_viscous(wing, FlightCondition(V_inf=40.0, alpha=np.radians(16.0)), settings,
+        res = solve_viscous(wing, FlightCondition(V_inf=40.0, alpha=np.radians(16.75)), settings,
                             plateau_polar(), max_iter=1, tol=1e-12)
     assert not res.converged
     assert "branches" not in res.details
