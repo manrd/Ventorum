@@ -12,6 +12,9 @@ a minor version can change a public interface.
 
 - Performance: fuse CPU ring velocity evaluation with circulation weighting in
   the time march. Numba returns the summed velocity without a per-ring tensor.
+- Performance: the GPU time march sums the circulation-weighted ring velocities of the wake and the
+  bound rings in fused Warp kernels (float64 and float32). One launch covers all active wake rows and
+  all points, so the march makes no per-ring velocity tensor and has much less host overhead per step.
 - Performance: the time-domain march reuses tiled wake core radii and their packed
   squares across wake calls and ground images. CPU histories stay bit-identical.
 - Performance: batch chordwise flap rotations, hinge mean-line evaluations and leg-force fold checks
@@ -28,6 +31,9 @@ a minor version can change a public interface.
 
 - History stall checks exclude the strips beside unresolved open control slits and name those strips in one
   trust note. The other strips remain checked. Stored loads and steady results are unchanged.
+- RESULT CHANGE. Seal the vortex-lattice side edge between a deflected control and a control
+  at zero deflection with the control join field. The neutral control keeps its chordwise
+  and hinge nodes. Edges between two deflected controls keep their open-slit treatment.
 - Two controls whose gap or hinge positions differ only by round-off no longer make the lattice build search
   without end; such a pair counts as touching (gap) or as one hinge. The advice searches are bounded.
 - When the stall check of a time history lowers the trust score, the uncertainty bands now follow the new score.

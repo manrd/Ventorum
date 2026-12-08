@@ -980,9 +980,10 @@ class TorchReference:
             # node, so the aft legs and the aft segments of the edge keep a
             # common line; two flap strips with the same hinge share it
             # (see adjoint._aft_line_ids).
-            row_a = torch.searchsorted(s_c, cc["panel_strip"])
-            ea = ea.index_copy(0, cc["panels"], cc["aft_edge"][row_a, 0])
-            eb = eb.index_copy(0, cc["panels"], cc["aft_edge"][row_a, 1])
+            aft_row, aft_col = torch.where(xb_s > hcol)
+            aft_panels = s_c[aft_row] * n_chord + aft_col
+            ea = ea.index_copy(0, aft_panels, cc["aft_edge"][aft_row, 0])
+            eb = eb.index_copy(0, aft_panels, cc["aft_edge"][aft_row, 1])
             kink_panel = kink_geom[2]
             none = torch.full((n_p,), -1, dtype=torch.int64, device=self.device)
             row_k = torch.searchsorted(s_c, panel_strip.clamp_max(int(s_c.max())))

@@ -352,6 +352,10 @@ class ControlJoinField:
     right). The deflection is linear in the control deflections, so its
     derivative is a fixed coefficient per control.
 
+    Within a join to a control at zero deflection, the hinge is that of
+    the deflected control, as at a join to a strip without a control.
+    The lattice keeps the chordwise nodes of the neutral control.
+
     Parameters
     ----------
     controls : list of ControlSurface
@@ -447,6 +451,14 @@ class ControlJoinField:
                     else:
                         terms.append((side[2], side[3] * f))
                 own = left if (eta < b and left is not None) or right is None else right
+                # A neutral neighbour uses the active hinge within the seal,
+                # as a strip without a control does. Keep both active hinges
+                # when both controls are deflected (the existing open slit).
+                if own[2].deflection == 0.0:
+                    for side in (left, right):
+                        if side is not None and side[2].deflection != 0.0:
+                            own = side
+                            break
                 return terms, own[2]
         p = self.piece(eta)
         if p is None:

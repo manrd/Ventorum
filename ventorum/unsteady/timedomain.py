@@ -140,6 +140,9 @@ from ventorum.utils.vec import cross3
 # Chunk sizes for bounded temporary memory in wake and load kernel calls.
 _WAKE_ROW_CHUNK = 32
 _LOAD_POINT_CHUNK = 256
+# Memory cap [B] of the per-point wake core radii tiled over the wake rows of
+# one fused GPU velocity sum launch.
+_FUSED_RC_BYTES = 64 * 1024 * 1024
 # Memory cap [B] for caching reusable velocity influence tensors.
 _MAX_CACHE_BYTES = 64 * 1024 * 1024
 # Allowed rigid-body motion axes in the ``motion`` mapping.
@@ -609,31 +612,25 @@ def _bound_velocity_at_gpu(
     precision: str,
     image_only: bool = False,
 ) -> Any:
-    """Return CUDA induced velocity [m/s] at *P_g* from bound rings (and optional ground images)."""
-    import torch
+    """Return CUDA induced velocity [m/s] at *P_g* from bound rings (and optional ground images).
 
+    One fused kernel launch sums the strength-weighted ring velocities at
+    all points; the ``(M, N, 3)`` influence tensor is not made.
+    """
     from ventorum.gpu import ring_kernels as RK
 
-    m = int(P_g.shape[0])
-    v_out_g = torch.zeros((m, 3), dtype=torch.float64, device=P_g.device)
     img_mode = 2 if image_only else (1 if ground is not None else 0)
-    for i0 in range(0, m, _LOAD_POINT_CHUNK):
-        i1 = min(m, i0 + _LOAD_POINT_CHUNK)
-        Pc_g = P_g[i0:i1].contiguous()
-        rc_c = _slice_rc_rows_gpu(rc_ring_g, i0, i1)
-        vr = RK.ring_velocity_gpu(
-            Pc_g,
-            corners_g,
-            rc_c,
-            side_nodes=side_nodes_g,
-            side_counts=side_counts_g,
-            ground=ground,
-            img_mode=img_mode,
-            precision=precision,
-            out_tensor=True,
-        ).to(torch.float64)
-        v_out_g[i0:i1] = torch.einsum("mni,n->mi", vr, gamma_g)
-    return v_out_g
+    return RK.ring_velocity_sum_gpu(
+        P_g,
+        corners_g,
+        rc_ring_g,
+        gamma_g,
+        side_nodes=side_nodes_g,
+        side_counts=side_counts_g,
+        ground=ground,
+        img_mode=img_mode,
+        precision=precision,
+    )
 
 
 def _wake_normal_rhs_gpu(
@@ -682,31 +679,34 @@ def _wake_velocity_at_gpu(
     ground: GroundPlane | None,
     precision: str,
 ) -> Any:
-    """Return CUDA wake induced velocity [m/s] at *P_g* from the first *n_active* wake rows."""
+    """Return CUDA wake induced velocity [m/s] at *P_g* from the first *n_active* wake rows.
+
+    A fused kernel sums the strength-weighted ring velocities at all points
+    and does not make the ``(M, N, 3)`` influence tensor. One launch covers
+    all active wake rows, except when a per-point core radius tiled over all
+    rows would be larger than :data:`_FUSED_RC_BYTES`; then the rows are
+    split into launches of that size.
+    """
     import torch
 
     from ventorum.gpu import ring_kernels as RK
 
     m = int(P_g.shape[0])
-    v_out_g = torch.zeros((m, 3), dtype=torch.float64, device=P_g.device)
-    for r0 in range(0, n_active, _WAKE_ROW_CHUNK):
-        r1 = min(n_active, r0 + _WAKE_ROW_CHUNK)
-        n_chunk = r1 - r0
-        wc = wake_corners_g[r0:r1].reshape(-1, 4, 3).contiguous()
+    if n_active <= 0 or m == 0:
+        return torch.zeros((m, 3), dtype=torch.float64, device=P_g.device)
+    n_s = int(wake_corners_g.shape[1])
+    rows = n_active
+    if not isinstance(rc_wake_g, float) and getattr(rc_wake_g, "ndim", 0) == 2:
+        rows = max(1, min(n_active, _FUSED_RC_BYTES // max(1, 8 * m * n_s)))
+    v_out_g = None
+    for r0 in range(0, n_active, rows):
+        r1 = min(n_active, r0 + rows)
+        # The wake buffers are contiguous: these row slices are views, not copies.
+        wc = wake_corners_g[r0:r1].reshape(-1, 4, 3)
         wg = wake_gamma_g[r0:r1].reshape(-1)
-        for i0 in range(0, m, _LOAD_POINT_CHUNK):
-            i1 = min(m, i0 + _LOAD_POINT_CHUNK)
-            Pc_g = P_g[i0:i1].contiguous()
-            rc_c = _tile_wake_rc_gpu(_slice_rc_rows_gpu(rc_wake_g, i0, i1), n_chunk)
-            vw = RK.ring_velocity_gpu(
-                Pc_g,
-                wc,
-                rc_c,
-                ground=ground,
-                precision=precision,
-                out_tensor=True,
-            ).to(torch.float64)
-            v_out_g[i0:i1] = v_out_g[i0:i1] + torch.einsum("mni,n->mi", vw, wg)
+        rc_c = _tile_wake_rc_gpu(rc_wake_g, r1 - r0)
+        v = RK.ring_velocity_sum_gpu(P_g, wc, rc_c, wg, ground=ground, precision=precision)
+        v_out_g = v if v_out_g is None else v_out_g + v
     return v_out_g
 
 
