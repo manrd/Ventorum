@@ -145,7 +145,10 @@ def test_real_axis_parts(kind, ratio, kappa, monkeypatch):
     errors = np.r_[np.linalg.norm(parts - refined, axis=1), np.linalg.norm(total - refined.sum(axis=0))]
     print("real_axis", kind, ratio, kappa, "uncertainty", uncertainty / scale,
           "relative_errors", (errors / scale).tolist())
-    assert np.all(errors <= max(1e-7 * scale, uncertainty)), (kind, ratio, kappa, errors / scale)
+    # Owner decision 2026-12-08: 5e-6 of the velocity norm. The largest measured error is
+    # 2.6e-6 at the lowest frequency; it comes from the contour part beyond the graded segment,
+    # which this fix keeps unchanged (a separate item studies that residual).
+    assert np.all(errors <= max(5e-6 * scale, uncertainty)), (kind, ratio, kappa, errors / scale)
 
 
 @pytest.mark.parametrize("kind", ["center", "edge", "outboard", "swept", "skew"])
