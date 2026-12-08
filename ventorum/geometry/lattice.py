@@ -9,9 +9,10 @@ Geometry conventions
   (along the dihedral line). With a dihedral angle G, a station at span
   fraction eta is at ``y = eta*b*cos(G)`` and ``z = eta*b*sin(G)``. So a
   surface with ``dihedral = 90 deg`` is a vertical fin of height ``b``.
-* If any section sets ``z_le`` explicitly, ``semi_span`` is the projected
-  span (y extent): ``y = eta*b`` and ``z`` comes from the sections. Sections
-  without ``z_le`` then get ``z = eta*b*tan(G)``.
+* If the sections set ``z_le`` explicitly, ``semi_span`` is the projected
+  span (y extent): ``y = eta*b`` and ``z`` comes from the sections. The
+  input check requires ``z_le`` on every section of the surface and no
+  dihedral angle in that case (give one of the two, not both).
 * The leading-edge sweep is measured in the plane of the surface:
   ``x_le = eta*b*tan(sweep_le)`` unless a section sets ``x_le``.
 * Twist plus surface incidence rotates each section about its quarter-chord
