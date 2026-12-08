@@ -69,6 +69,7 @@ from ventorum.core.datatypes import (
     TabulatedAirfoil,
     WingSection,
 )
+from ventorum.core.errors import InputError
 from ventorum.geometry.controls import (
     ControlJoinField,
     deflected_airfoil,
@@ -1873,6 +1874,7 @@ def _build_lattice(
         ctrl_for_k: list[ControlSurface | None] = [None] * n_r
         hinge_eff_for_k: list[float | None] = [None] * n_r
         xi_for_k: list[np.ndarray] = [xi] * n_r
+        hinge_controls_for_k: list[dict[int, ControlSurface]] = [{} for _ in range(n_r)]
         snap_of: dict[int, tuple[float | None, np.ndarray]] = {}
 
         for c in controls:
@@ -1937,9 +1939,37 @@ def _build_lattice(
 
             snap_of[id(c)] = (hinge_x_c_eff, ctrl_xi)
             for k in k_ctrl:
+                if is_chordwise:
+                    other = hinge_controls_for_k[k].get(k_hinge)
+                    if other is not None and other.hinge_x_c != c.hinge_x_c:
+                        # A shared strip must keep a separate node for each
+                        # distinct hinge. Do not change the requested mesh.
+                        count = n_chord
+                        while True:
+                            count += 1
+                            candidate = _chordwise_fractions(count, chord_spacing)
+                            k1, fits1 = _hinge_node(candidate, other.hinge_x_c)
+                            k2, fits2 = _hinge_node(candidate, c.hinge_x_c)
+                            if k1 != k2 and fits1 and fits2:
+                                break
+                        raise InputError(
+                            f"Controls {other.name!r} and {c.name!r} on surface {surf.name!r} "
+                            f"need the same chordwise node on a shared strip with n_chord = {n_chord}. "
+                            f"Use n_chord = {count} ({chord_spacing} spacing) to give each hinge its own node."
+                        )
+                    hinge_controls_for_k[k][k_hinge] = c
+                    if ctrl_for_k[k] is None:
+                        xi_for_k[k] = ctrl_xi
+                    else:
+                        # Keep all hinge boundaries, including a node that
+                        # already equals a hinge on the original grid.
+                        combined = xi_for_k[k].copy()
+                        combined[k_hinge] = hinge_x_c_eff
+                        xi_for_k[k] = combined
+                else:
+                    xi_for_k[k] = ctrl_xi
                 ctrl_for_k[k] = c
                 hinge_eff_for_k[k] = hinge_x_c_eff
-                xi_for_k[k] = ctrl_xi
 
         # Chordwise mode: the deflected geometry of the controls and of
         # their joins (sealed side edges, see ControlJoinField). A strip in

@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import re
 import warnings
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -13,7 +15,10 @@ from ventorum.aero.hinge import _hinge_line, hinge_moments
 from ventorum.aero.loads import _near_field_velocity, strip_onset_speed
 from ventorum.aero.system import UnknownMap, build_sources, freestream_direction, make_ground_plane, panel_targets
 from ventorum.aero.vortex import induced_velocity
+from ventorum.airfoil import airfoil
+from ventorum.core.errors import InputError
 from ventorum.geometry.controls import flap_effectiveness, hinge_moment_derivatives
+from ventorum.geometry.lattice import build_lattice
 from ventorum.ground_effect.solver import _probe_reference, analyze_ground_effect, place_ground, plane_reference
 from ventorum.utils.vec import cross3
 
@@ -208,24 +213,79 @@ def _touching_sections(shape: str | None = None) -> list[vt.WingSection]:
     ]
 
 
+def _panel_hinge_reference(res, shape):
+    """Integrate panel forces [N] about each control's hinge on this mesh [m]."""
+    lat = res.details["lattice"]
+    cond = res.condition
+    panels = np.arange(lat.n_panels)
+    umap = UnknownMap(unknown_panels=panels, panel_column=panels, symmetric=False)
+    src = build_sources(lat, res.details["wake_dir"], umap, None)
+    velocity = induced_velocity(lat.force_points, src, res.details["gamma"], panel_targets(lat, panels))
+    onset = cond.V_inf * freestream_direction(cond.alpha, cond.beta)
+    forces = cond.rho * res.details["gamma"][:, None] * cross3(onset + velocity, lat.b - lat.a)
+    reference = {}
+    for info in lat.control_info:
+        h = info["hinge_x_c_eff"]
+        camber = 0.0 if shape is None else float(airfoil(shape).normalized().camber(h))
+        for side, is_right in (("right", True), ("left", False)):
+            strips = np.flatnonzero(
+                (lat.strip_is_right == is_right)
+                & (np.abs(lat.eta) >= info["eta_start_eff"] - 1e-9)
+                & (np.abs(lat.eta) <= info["eta_end_eff"] + 1e-9)
+            )
+            moment = 0.0
+            for s in strips:
+                row = s * lat.n_chord + np.arange(lat.n_chord)
+                x0 = np.r_[0.0, np.cumsum(lat.panel_length[row])[:-1]] / lat.chord[s]
+                aft = row[x0 >= h - 1e-9]
+                le = np.array([lat.le_left[s], lat.le_right[s]])
+                te = np.array([lat.te_left[s], lat.te_right[s]])
+                hinge = le + h * (te - le)
+                hinge[:, 2] += camber * np.linalg.norm(te - le, axis=1)
+                axis = hinge[1] - hinge[0]
+                axis /= np.linalg.norm(axis)
+                moment += float(np.sum(cross3(lat.force_points[aft] - hinge.mean(axis=0), forces[aft]) @ axis))
+            reference[info["name"], side] = moment
+    return reference
+
+
 @pytest.mark.parametrize("shape", [None, "2412"])
-def test_shared_strip_touching_controls_match_alone_at_zero_deflection(shape):
-    """At zero deflection on a shared strip, each control in the pair matches the control alone."""
+@pytest.mark.parametrize("hinges", [(0.6, 0.8), (0.65, 0.85)])
+def test_shared_strip_touching_controls_match_alone_at_zero_deflection(shape, hinges):
+    """Each zero-deflection control matches a reference on the same chord grid."""
     secs = _touching_sections(shape)
-    c_in = vt.ControlSurface("inboard_flap", 0.0, 0.5, hinge_x_c=0.6, deflection=0.0)
-    c_out = vt.ControlSurface("outboard_ail", 0.5, 1.0, hinge_x_c=0.8, deflection=0.0)
+    c_in = vt.ControlSurface("inboard_flap", 0.0, 0.5, hinge_x_c=hinges[0], deflection=0.0)
+    c_out = vt.ControlSurface("outboard_ail", 0.5, 1.0, hinge_x_c=hinges[1], deflection=0.0)
     cond = vt.FlightCondition(V_inf=25.0, alpha=np.radians(4.0))
     st = vt.SolverSettings(solver_type="vlm", n_panels=7, n_chord=5, spacing="uniform", chord_spacing="uniform")
 
     def solve_right(ctrls):
         w = vt.LiftingSurface(name="W", semi_span=5.0, sections=secs, controls=ctrls)
         res = _quiet(vt.analyze, vt.Aircraft(name="W", surfaces=[w]), cond, st)
-        return {m.control: m for m in hinge_moments(res) if m.side == "right"}
+        return res, {m.control: m for m in hinge_moments(res) if m.side == "right"}
 
-    alone_in = solve_right([c_in.clone()])["inboard_flap"]
-    alone_out = solve_right([c_out.clone()])["outboard_ail"]
-    pair_12 = solve_right([c_in.clone(), c_out.clone()])
-    pair_21 = solve_right([c_out.clone(), c_in.clone()])
+    _, single_in = solve_right([c_in.clone()])
+    _, single_out = solve_right([c_out.clone()])
+    alone_in = single_in["inboard_flap"]
+    alone_out = single_out["outboard_ail"]
+    res12, pair_12 = solve_right([c_in.clone(), c_out.clone()])
+    res21, pair_21 = solve_right([c_out.clone(), c_in.clone()])
+    for name in ("a", "b", "cp", "panel_length", "a_kink", "b_kink"):
+        np.testing.assert_array_equal(getattr(res12.details["lattice"], name), getattr(res21.details["lattice"], name))
+    for name in pair_12:
+        assert pair_12[name].H == pair_21[name].H
+        assert pair_12[name].Ch == pair_21[name].Ch
+    if hinges != (0.6, 0.8):
+        # Off-grid hinges change the mesh. Integrate each control alone
+        # from the pair's panel forces on that common mesh.
+        reference = _panel_hinge_reference(res12, shape)
+        alone_in = replace(alone_in, H=reference["inboard_flap", "right"])
+        alone_out = replace(alone_out, H=reference["outboard_ail", "right"])
+
+    for res in (res12, res21):
+        reference = _panel_hinge_reference(res, shape)
+        for item in hinge_moments(res):
+            np.testing.assert_allclose(item.H, reference[item.control, item.side], rtol=1e-5, atol=1e-5)
 
     # Split chordwise vortex legs at different hinge nodes shift gamma by ~1e-6 at zero deflection.
     np.testing.assert_allclose(pair_12["inboard_flap"].H, alone_in.H, rtol=1e-5, atol=1e-5)
@@ -234,11 +294,44 @@ def test_shared_strip_touching_controls_match_alone_at_zero_deflection(shape):
     np.testing.assert_allclose(pair_21["outboard_ail"].H, alone_out.H, rtol=1e-5, atol=1e-5)
 
 
-def test_shared_strip_touching_controls_deflected_order_independent():
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("chord_spacing", ["uniform", "cosine"])
+def test_shared_strip_hinges_need_distinct_nodes(reverse, chord_spacing):
+    """Refuse conflicting hinge nodes and give a chord count that resolves them."""
+    controls = [
+        vt.ControlSurface("inboard_flap", 0.0, 0.5, hinge_x_c=0.61),
+        vt.ControlSurface("outboard_ail", 0.5, 1.0, hinge_x_c=0.64),
+    ]
+    if reverse:
+        controls.reverse()
+    wing = vt.LiftingSurface(name="SharedWing", semi_span=5.0, sections=_touching_sections(), controls=controls)
+    ac = vt.Aircraft(surfaces=[wing])
+    settings = vt.SolverSettings(n_panels=7, spacing="uniform")
+    with pytest.raises(InputError) as caught:
+        _quiet(build_lattice, ac, settings, n_chord=5, chord_spacing=chord_spacing)
+    message = str(caught.value)
+    for name in ("inboard_flap", "outboard_ail", "SharedWing"):
+        assert name in message
+    match = re.search(r"Use n_chord = (\d+)", message)
+    assert match is not None
+    count = int(match[1])
+    assert count > 5
+    lat = _quiet(build_lattice, ac, settings, n_chord=count, chord_spacing=chord_spacing)
+    assert lat.n_chord == count
+    for s in np.flatnonzero(np.isclose(np.abs(lat.eta), 0.5)):
+        panels = s * count + np.arange(count)
+        nodes = np.r_[0.0, np.cumsum(lat.panel_length[panels])] / lat.chord[s]
+        assert np.all(np.diff(nodes) > 0.0)
+        for control in controls:
+            assert np.any(np.isclose(nodes, control.hinge_x_c, rtol=0.0, atol=1e-14))
+
+
+@pytest.mark.parametrize("hinges", [(0.6, 0.8), (0.65, 0.85)])
+def test_shared_strip_touching_controls_deflected_order_independent(hinges):
     """Deflected touching controls sharing a strip are independent of control list order."""
     secs = _touching_sections()
-    c_in = vt.ControlSurface("inboard_flap", 0.0, 0.5, hinge_x_c=0.6, deflection=np.radians(5.0))
-    c_out = vt.ControlSurface("outboard_ail", 0.5, 1.0, hinge_x_c=0.8, deflection=np.radians(5.0))
+    c_in = vt.ControlSurface("inboard_flap", 0.0, 0.5, hinge_x_c=hinges[0], deflection=np.radians(5.0))
+    c_out = vt.ControlSurface("outboard_ail", 0.5, 1.0, hinge_x_c=hinges[1], deflection=np.radians(5.0))
     cond = vt.FlightCondition(V_inf=25.0, alpha=np.radians(4.0))
     st = vt.SolverSettings(solver_type="vlm", n_panels=7, n_chord=5, spacing="uniform", chord_spacing="uniform")
 
@@ -246,6 +339,19 @@ def test_shared_strip_touching_controls_deflected_order_independent():
     w21 = vt.LiftingSurface(name="Order2", semi_span=5.0, sections=secs, controls=[c_out.clone(), c_in.clone()])
     r12 = _quiet(vt.analyze, vt.Aircraft(name="Order1", surfaces=[w12]), cond, st)
     r21 = _quiet(vt.analyze, vt.Aircraft(name="Order2", surfaces=[w21]), cond, st)
+
+    lat12, lat21 = r12.details["lattice"], r21.details["lattice"]
+    for name in ("a", "b", "cp", "panel_length", "a_kink", "b_kink"):
+        np.testing.assert_array_equal(getattr(lat12, name), getattr(lat21, name))
+    for lat_order in (lat12, lat21):
+        shared = np.flatnonzero(np.isclose(np.abs(lat_order.eta), 0.5))
+        assert shared.size == 2
+        for s in shared:
+            panels = s * lat_order.n_chord + np.arange(lat_order.n_chord)
+            nodes = np.concatenate([[0.0], np.cumsum(lat_order.panel_length[panels])]) / lat_order.chord[s]
+            assert np.all(np.diff(nodes) > 0.0)
+            for h in hinges:
+                assert np.any(np.isclose(nodes, h, rtol=0.0, atol=1e-14))
 
     m12 = {(m.control, m.side): m for m in hinge_moments(r12)}
     m21 = {(m.control, m.side): m for m in hinge_moments(r21)}

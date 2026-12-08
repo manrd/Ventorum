@@ -177,6 +177,13 @@ def _probe_reference(aircraft, ref_point, height_ref, probe):
         delta = info["deflection_rad"]
         if not info["symmetric"] and not probe.strip_is_right[strip]:
             delta = -delta
+        if (height_ref == "qc" and surface.is_symmetric and not info["symmetric"]
+                and info["eta_start_eff"] == 0.0 and delta != 0.0):
+            # The antisymmetric root join cancels the root-node rotation.
+            # The quarter chord keeps its original point at that node.
+            angle = probe.geom_cache["flap_field"]["angle"][strip, side]
+            if angle == 0.0:
+                return point, mode
         if height_ref == "te":
             # The lattice applies the join angle and the central node axis.
             # Keep the original arithmetic when the root flap does not turn.

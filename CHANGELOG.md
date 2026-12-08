@@ -95,14 +95,18 @@ a minor version can change a public interface.
   on a swept or tapered wing, or an antisymmetric control from the root). `analyze_ground_effect` and
   `place_ground` now place the ground from the actual rotated root trailing-edge node of the lattice (with
   the join-field deflection and the symmetry-plane hinge axis). Before, `_probe_reference` rotated the root point by the nominal control
-  deflection about the hinge axis of the right-root strip alone. Cases with no control at the root stay
-  bit-identical.
+  deflection about the hinge axis of the right-root strip alone. With `height_ref="qc"`, an antisymmetric
+  root control on a symmetric surface also keeps the quarter-chord point when the hinge is ahead of it:
+  the root join has zero rotation. Other quarter-chord placements and cases with no control at the root
+  stay bit-identical.
 - RESULT CHANGE (section-mode hinge moments with non-zero body rates `p`, `q`, `r` only). `hinge_moments` in
   section mode now integrates each strip with its local onset dynamic pressure `q_loc = 0.5 rho |U_qc|^2` at
   the quarter chord, matching the section loads (`Ch` stays referred to free-stream `q`). Before, section-mode
   hinge moments always used the free-stream dynamic pressure. Cases with zero body rates stay bit-identical.
-- RESULT CHANGE (two touching chordwise controls that share a boundary strip with nodes at both hinges).
-  `hinge_moments` now keeps
+- RESULT CHANGE (two touching chordwise controls that share a boundary strip).
+  The lattice now keeps both effective hinge nodes on the shared strip, independent of control list order.
+  If two distinct hinges need the same node, it raises `InputError` with both control names, the surface
+  name and a chordwise count that gives each hinge its own node. `hinge_moments` now keeps
   each control's own flap panels and evaluates each control's own undeflected mean-surface hinge line on a
   shared strip. Before, `flap_of[s]` kept only the last control in `surf.controls` and `_hinge_line` returned
   the single stored `flap_hinges[s]`, so both controls used the wrong panels or hinge line and depended on
