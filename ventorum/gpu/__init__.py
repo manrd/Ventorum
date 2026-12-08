@@ -88,7 +88,7 @@ KERNEL_BACKENDS = ("auto", "warp", "torch")
 # (ventorum.panel3d.kernels_warp).
 KERNEL_FAMILIES = ("lattice", "ring", "vjp", "panel3d")
 # The kernel families that have PyTorch kernels.
-TORCH_FAMILIES = frozenset({"lattice", "ring"})
+TORCH_FAMILIES = frozenset({"lattice", "ring", "vjp"})
 # Kernel family of each solver family of use_gpu.
 _KERNEL_FAMILY = {"vlm": "lattice", "linear": "lattice", "nonlinear": "lattice", "panel3d": "panel3d"}
 

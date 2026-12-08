@@ -11,8 +11,10 @@ kernel backend:
 * ``"numba"``, ``"cython"`` and ``"numpy"`` on the CPU
   (:mod:`ventorum.aero.vortex_vjp_numba`, :mod:`ventorum.aero.vortex_vjp_cython`
   and the numpy reference :mod:`ventorum.aero.vortex_vjp`);
-* ``"warp"`` on a CUDA GPU (:mod:`ventorum.gpu.vjp_kernels`, float32 and
-  float64).
+* ``"warp"`` on a CUDA GPU (:mod:`ventorum.gpu.vjp_kernels`, NVIDIA Warp,
+  float32 and float64);
+* ``"torch_kernels"`` on any PyTorch GPU, CUDA or ROCm
+  (:mod:`ventorum.gpu.vjp_kernels_torch`, float32 and float64).
 
 The PyTorch reference copy (backend ``"torch"``, path ``"reference"``) stays
 the correctness reference: every backend agrees with it to round-off.
@@ -21,7 +23,8 @@ The backend of a call comes from the ``method`` keyword of the gradient
 functions: ``"reference"`` (the PyTorch copy), ``"kernels"`` (the default
 compiled backend of the device) or ``"auto"`` (the ``grad_vjp`` entry of the
 machine profile for the device and the size class; without a profile the
-default compiled backend: Numba on the CPU, Warp on the GPU).
+default compiled backend: Numba on the CPU; on the GPU the backend that
+:func:`ventorum.gpu.kernel_backend` selects for the ``"vjp"`` family).
 :func:`set_vjp_backend` forces a backend for ``"auto"`` and ``"kernels"``.
 """
 
@@ -44,7 +47,7 @@ except ImportError:  # pragma: no cover - torch is optional
     _HAVE_TORCH = False
 
 CPU_BACKENDS = ("numba", "cython", "numpy")
-GPU_BACKENDS = ("warp",)
+GPU_BACKENDS = ("warp", "torch_kernels")
 BACKENDS = CPU_BACKENDS + GPU_BACKENDS + ("torch",)
 METHODS = ("auto", "kernels", "reference")
 
@@ -57,8 +60,8 @@ def set_vjp_backend(name: str | None) -> None:
     Parameters
     ----------
     name : str or None
-        One of ``"numba"``, ``"cython"``, ``"numpy"``, ``"warp"``, ``"torch"``,
-        or None.
+        One of ``"numba"``, ``"cython"``, ``"numpy"``, ``"warp"``,
+        ``"torch_kernels"``, ``"torch"``, or None.
     """
     global _forced
     if name is None:
@@ -96,6 +99,8 @@ def available(backend: str, device: Any = "cpu") -> bool:
         return False
     if backend == "warp":
         return _warp_ok()
+    if backend == "torch_kernels":
+        return _torch_gpu_ok()
     return False
 
 
@@ -124,14 +129,30 @@ def _warp_ok() -> bool:
     return _warp_state
 
 
+def _torch_gpu_ok() -> bool:
+    """Return True when the PyTorch VJP kernels can run (a CUDA or ROCm GPU of PyTorch)."""
+    return bool(_HAVE_TORCH and torch.cuda.is_available())
+
+
 def default_backend(device: Any) -> str:
     """Return the built-in default VJP backend of *device*.
 
-    Numba on the CPU (else Cython, else numpy); Warp on the GPU when it is
-    available, else the PyTorch reference copy.
+    Numba on the CPU (else Cython, else numpy). On the GPU the kernels of
+    the backend that :func:`ventorum.gpu.kernel_backend` selects for the
+    ``"vjp"`` family: ``"warp"`` (NVIDIA Warp) or ``"torch_kernels"``;
+    without GPU kernels the PyTorch reference copy (``"torch"``).
     """
     if _device_key(device) == "gpu":
-        return "warp" if _warp_ok() else "torch"
+        if not _HAVE_TORCH:
+            return "torch"
+        from ventorum import gpu
+
+        kb = gpu.kernel_backend("vjp")
+        if kb == "warp" and _warp_ok():
+            return "warp"
+        if kb == "torch" and _torch_gpu_ok():
+            return "torch_kernels"
+        return "torch"
     for b in CPU_BACKENDS:
         if available(b, "cpu"):
             return b
@@ -486,11 +507,15 @@ def _cython_impl():  # type: ignore[no-untyped-def]
 
 
 def _gpu_impl(backend: str):  # type: ignore[no-untyped-def]
-    if backend != "warp":
-        raise ValueError(f"Unknown GPU VJP backend {backend!r}.")
-    from ventorum.gpu import vjp_kernels as m
+    if backend == "warp":
+        from ventorum.gpu import vjp_kernels as m
 
-    return m
+        return m
+    if backend == "torch_kernels":
+        from ventorum.gpu import vjp_kernels_torch as mt
+
+        return mt
+    raise ValueError(f"Unknown GPU VJP backend {backend!r}.")
 
 
 class _HorseshoeFn(torch.autograd.Function if _HAVE_TORCH else object):  # type: ignore[misc]
