@@ -571,6 +571,46 @@ def _transform_six_to_stability(
     return out.reshape(arr.shape)
 
 
+def _history_slit_strips(lattice: Any) -> np.ndarray:
+    """Return the strip indices beside the open slits of the base lattice.
+
+    Use the hinge and edge-angle test of ``geometry.lattice._slit_notes``.
+    Surface edge coordinates [m] are the geometry before the flap turn.
+    Do not infer strip indices from the rounded coordinates in its notes.
+    """
+    from ventorum.geometry.lattice import _SLIT_ROUNDOFF_RAD
+
+    field = lattice.geom_cache.get("flap_field")
+    if field is None:
+        return np.empty(0, dtype=int)
+    hinges, angles = field["hinge"], field["angle"]
+    pairs = []
+    ends = []
+    for surface in lattice.surfaces:
+        start, stop = surface.strips.start, surface.strips.stop
+        pairs.extend((s, 1, s + 1, 0, False) for s in range(start, stop - 1))
+        if stop > start:
+            ends.extend(((start, 0, surface, 0), (stop - 1, 1, surface, -1)))
+    for i, (s, side, surface, edge) in enumerate(ends):
+        for q, other_side, other_surface, other_edge in ends[i + 1:]:
+            if surface.index == other_surface.index:
+                continue
+            tol = 1e-9 * max(1.0, float(lattice.chord[s]))
+            if (np.max(np.abs(surface.edge_le[edge] - other_surface.edge_le[other_edge])) <= tol
+                    and np.max(np.abs(surface.edge_te[edge] - other_surface.edge_te[other_edge])) <= tol):
+                pairs.append((s, side, q, other_side, True))
+    excluded = set()
+    for s, side, q, other_side, joint in pairs:
+        h_s, h_q = hinges[s], hinges[q]
+        if np.isnan(h_s) and np.isnan(h_q):
+            continue
+        d_s, d_q = float(angles[s, side]), float(angles[q, other_side])
+        if ((h_s != h_q and max(abs(d_s), abs(d_q)) > _SLIT_ROUNDOFF_RAD)
+                or (joint and abs(d_s - d_q) > _SLIT_ROUNDOFF_RAD)):
+            excluded.update((s, q))
+    return np.asarray(sorted(excluded), dtype=int)
+
+
 def _build_unsteady_trust(
     base_trust: TrustScore | None,
     *,
@@ -583,13 +623,16 @@ def _build_unsteady_trust(
     alpha_eff: np.ndarray | None = None,
     airfoils: Sequence | None = None,
     base_totals: Any = None,
+    lattice: Any = None,
 ) -> tuple[TrustScore | None, list[str]]:
     """Add unsteady notes and apply steady stall rules to stored history loads.
 
     ``history_time`` [s] selects a time-history check. ``strip_cl`` [-] and
     ``alpha_eff`` [rad] have one row per stored time and one column per
     strip. ``airfoils`` holds the section polar of each strip. A caller
-    without a time history retains the mean-state trust.
+    without a time history retains the mean-state trust. With ``lattice``,
+    omit the strips beside its unresolved open slits from the history check.
+    Keep the stored loads and all mean-state trust penalties.
     """
     trust_notes: list[str] = []
     trust_copy = copy.deepcopy(base_trust) if base_trust is not None else None
@@ -646,15 +689,37 @@ def _build_unsteady_trust(
             history_notes.append("The history was not checked for section stall: no stored strip loads.")
         else:
             limits = polar_limits(airfoils) if airfoils is not None else None
+            keep = np.ones(np.shape(strip_cl)[1], dtype=bool)
+            excluded = np.empty(0, dtype=int) if lattice is None else _history_slit_strips(lattice)
+            if excluded.size:
+                keep[excluded] = False
+                labels = []
+                for surface in lattice.surfaces:
+                    indices = excluded[(excluded >= surface.strips.start) & (excluded < surface.strips.stop)]
+                    if indices.size:
+                        labels.append(f"surface {surface.name!r} (index {surface.index}), strips "
+                                      + ", ".join(str(int(s)) for s in indices))
+                history_notes.append(
+                    "History section-stall check excluded the strips beside an unresolved open slit: "
+                    + "; ".join(labels) + " (zero-based lattice indices). "
+                    "Their force-based strip Cl does not resolve section stall. "
+                    + ("The other strips remain checked." if np.any(keep)
+                       else "No strips remain for the history section-stall check.")
+                )
+                if limits is not None:
+                    limits = {name: values[keep] for name, values in limits.items()}
             worst_key = (-1.0, False, -1.0, -1.0, -1.0)
             worst_penalty = 0.0
             worst_warnings: list[str] = []
             worst_recommendations: list[str] = []
             worst_time = 0.0
             for index, cl in enumerate(strip_cl):
+                if not np.any(keep):
+                    break
                 # The public builders supply the same linear effective-angle
                 # reconstruction as the steady loads, before normalisation.
                 ae = np.zeros_like(cl) if alpha_eff is None else alpha_eff[index]
+                cl, ae = cl[keep], ae[keep]
                 polar = polar_stats(limits, cl, ae)
                 peak_cl = float(np.max(np.abs(cl)))
                 peak_angle = float(np.degrees(np.max(np.abs(ae))))

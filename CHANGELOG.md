@@ -24,6 +24,8 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- History stall checks exclude the strips beside unresolved open control slits and name those strips in one
+  trust note. The other strips remain checked. Stored loads and steady results are unchanged.
 - Two controls whose gap or hinge positions differ only by round-off no longer make the lattice build search
   without end; such a pair counts as touching (gap) or as one hinge. The advice searches are bounded.
 - When the stall check of a time history lowers the trust score, the uncertainty bands now follow the new score.
