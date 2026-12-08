@@ -1577,7 +1577,13 @@ class SpanwiseResult:
         Strip chord [m].
     Cm_section : numpy.ndarray or None
         Section pitching moment about the quarter chord [-]. On a lattice
-        strip it uses the local onset ``U_qc`` of ``Cl`` (direction and
+        strip it is only the moment that the solver adds to the panel
+        loads: the section moment of the polar for a strip without a
+        mean-line mesh, and 0 for a strip with a mean-line (camber) mesh,
+        where the panel forces already give the camber moment. So on a
+        lattice it is not the full physical moment of the strip; for a
+        strip torsion, add the moment of the panel forces of the strip.
+        It uses the local onset ``U_qc`` of ``Cl`` (direction and
         dynamic pressure) with body rates. On a 3D panel strip it is the
         strip pressure moment about the strip quarter-chord point over
         ``q S c``, with ``S`` [m^2] the strip area, ``c`` [m] the strip
