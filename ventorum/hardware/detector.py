@@ -53,6 +53,12 @@ class HardwareInfo:
     machine_guid: str
     fingerprint: str
 
+    # GPU vendor and the ROCm data (last, with defaults, so that older code
+    # that makes the class without them keeps working)
+    gpu_vendor: str | None = None
+    hip_version: str | None = None
+    gpu_arch: str | None = None
+
     def public_dict(self) -> dict[str, Any]:
         """Return the hardware data without the machine identifier, the computer name and the fingerprint."""
         d = self.to_dict()
@@ -240,7 +246,14 @@ def _get_physical_cpu_cores(logical_cores: int) -> int:
 
 
 def _detect_gpu_capabilities() -> dict[str, Any]:
-    """Detect NVIDIA CUDA GPU presence and compute specifications."""
+    """Detect a GPU that PyTorch can use (NVIDIA CUDA, AMD ROCm or Apple MPS) and its specifications.
+
+    With ROCm, PyTorch shows the AMD GPU through ``torch.cuda``: then
+    ``"vendor"`` is ``"amd"``, ``"hip_version"`` is ``torch.version.hip``,
+    ``"arch"`` is the gfx architecture (for example ``"gfx1101"``) and
+    ``"cuda_version"`` is None. ``"compute_capability"`` is the value that
+    PyTorch gives for the device.
+    """
     gpu_info: dict[str, Any] = {
         "available": False,
         "name": None,
@@ -248,13 +261,16 @@ def _detect_gpu_capabilities() -> dict[str, Any]:
         "vram_gb": None,
         "cuda_version": None,
         "compute_capability": None,
+        "vendor": None,
+        "hip_version": None,
+        "arch": None,
     }
 
     try:
         import torch
         mps = getattr(getattr(torch, "backends", None), "mps", None)
         if not torch.cuda.is_available() and mps is not None and mps.is_available():
-            gpu_info.update(available=True, name="Apple MPS", count=1)
+            gpu_info.update(available=True, name="Apple MPS", count=1, vendor="apple")
             return gpu_info
         if torch.cuda.is_available():
             gpu_info["available"] = True
@@ -262,7 +278,11 @@ def _detect_gpu_capabilities() -> dict[str, Any]:
             gpu_info["name"] = torch.cuda.get_device_name(0)
             props = torch.cuda.get_device_properties(0)
             gpu_info["vram_gb"] = round(props.total_memory / (1024**3), 2)
-            gpu_info["cuda_version"] = str(torch.version.cuda)
+            hip = getattr(torch.version, "hip", None)
+            if hip is not None:
+                gpu_info.update(vendor="amd", hip_version=str(hip), arch=getattr(props, "gcnArchName", None))
+            else:
+                gpu_info.update(vendor="nvidia", cuda_version=str(torch.version.cuda))
             cap = torch.cuda.get_device_capability(0)
             gpu_info["compute_capability"] = (int(cap[0]), int(cap[1]))
             return gpu_info
@@ -283,6 +303,7 @@ def _detect_gpu_capabilities() -> dict[str, Any]:
             name = parts[0].strip()
             mem_mb = float(parts[1].strip()) if len(parts) > 1 else 0.0
             gpu_info["available"] = True
+            gpu_info["vendor"] = "nvidia"
             gpu_info["name"] = name
             gpu_info["count"] = len(lines)
             gpu_info["vram_gb"] = round(mem_mb / 1024.0, 2)
@@ -356,7 +377,7 @@ def scan_hardware(detect_gpu: bool = True) -> HardwareInfo:
     ram_gb = _get_total_ram_gb()
     gpu_data = _detect_gpu_capabilities() if detect_gpu else {
         "available": False, "name": None, "count": 0, "vram_gb": None,
-        "cuda_version": None, "compute_capability": None,
+        "cuda_version": None, "compute_capability": None, "vendor": None, "hip_version": None, "arch": None,
     }
 
     raw_machine_id = _get_system_machine_id()
@@ -385,6 +406,9 @@ def scan_hardware(detect_gpu: bool = True) -> HardwareInfo:
         cuda_compute_capability=gpu_data["compute_capability"],
         machine_guid=raw_machine_id,
         fingerprint=fingerprint,
+        gpu_vendor=gpu_data.get("vendor"),
+        hip_version=gpu_data.get("hip_version"),
+        gpu_arch=gpu_data.get("arch"),
     )
 
 
