@@ -53,6 +53,19 @@ from ventorum.aero.vortex import ray_velocity, segment_velocity
 _CHUNK_BUDGET = 2_000_000
 
 
+class _PreparedRingCore:
+    """Hold fixed core radii [m] and their packed squares [m^2] for internal reuse.
+
+    The owner must keep the radii fixed and use the same element count and,
+    for pairwise radii, the same evaluation rows. NumPy uses the original
+    radii so that its segment arithmetic stays unchanged.
+    """
+
+    def __init__(self, rc: np.ndarray | float, m: int, n: int, *, backend: str | None) -> None:
+        self.rc = rc
+        self.packed = _nb.pack_rc2(rc, m, n) if _ring_backend(backend) == "numba" else None
+
+
 def _ring_backend(backend: str | None = None) -> str:
     """Return ``"numba"`` or ``"numpy"`` for the ring kernels.
 
@@ -240,7 +253,12 @@ def ring_velocity(
         return np.empty((m, n, 3), dtype=np.float64)
 
     if chosen == "numba":
-        rc2, rc_is_2d = _nb.pack_rc2(rc, m, n)
+        if isinstance(rc, _PreparedRingCore):
+            if rc.packed is None:
+                rc.packed = _nb.pack_rc2(rc.rc, m, n)
+            rc2, rc_is_2d = rc.packed
+        else:
+            rc2, rc_is_2d = _nb.pack_rc2(rc, m, n)
         if has_poly:
             return _nb.ring_poly_velocity_kernel(
                 np.ascontiguousarray(P_arr),
@@ -257,6 +275,8 @@ def ring_velocity(
             rc_is_2d,
         )
 
+    if isinstance(rc, _PreparedRingCore):
+        rc = rc.rc
     c0, c1, c2, c3 = c_arr[:, 0], c_arr[:, 1], c_arr[:, 2], c_arr[:, 3]
     out = np.empty((m, n, 3), dtype=np.float64)
     step = _chunk_rows(m, n)
@@ -333,7 +353,12 @@ def ring_normal_influence(
         return np.empty((m, n), dtype=np.float64)
 
     if chosen == "numba":
-        rc2, rc_is_2d = _nb.pack_rc2(rc, m, n)
+        if isinstance(rc, _PreparedRingCore):
+            if rc.packed is None:
+                rc.packed = _nb.pack_rc2(rc.rc, m, n)
+            rc2, rc_is_2d = rc.packed
+        else:
+            rc2, rc_is_2d = _nb.pack_rc2(rc, m, n)
         if has_poly:
             return _nb.ring_poly_normal_influence_kernel(
                 np.ascontiguousarray(P_arr),
@@ -352,6 +377,8 @@ def ring_normal_influence(
             rc_is_2d,
         )
 
+    if isinstance(rc, _PreparedRingCore):
+        rc = rc.rc
     c0, c1, c2, c3 = c_arr[:, 0], c_arr[:, 1], c_arr[:, 2], c_arr[:, 3]
     out = np.empty((m, n), dtype=np.float64)
     step = _chunk_rows(m, n)

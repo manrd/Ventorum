@@ -117,7 +117,7 @@ from ventorum.aero.system import (
     side_direction,
 )
 from ventorum.aero.vortex import chain_ends, chain_position
-from ventorum.aero.vortex_ring import ring_normal_influence, ring_velocity
+from ventorum.aero.vortex_ring import _PreparedRingCore, ring_normal_influence, ring_velocity
 from ventorum.core.datatypes import FlightCondition
 from ventorum.core.errors import InputError
 from ventorum.geometry.lattice import CLAF_MAX, CLAF_MIN, VortexLattice
@@ -994,6 +994,41 @@ def _tile_wake_rc(rc_wake: np.ndarray | float, n_chunk: int) -> np.ndarray | flo
     if arr.ndim == 1:
         return np.tile(arr, n_chunk)
     return np.tile(arr, (1, n_chunk))
+
+
+class _WakeCoreCache:
+    """Cache fixed wake radii [m] and packed squares [m^2] for one march.
+
+    Sources belong to the stepper and do not change during the march. Keys
+    use the source identity, wake row count and target row bounds. There
+    are at most ``_WAKE_ROW_CHUNK`` wake row counts for each target block,
+    independent of the number of steps and coupling iterations. Ground
+    images use the same entries. The stepper clears them at march cleanup.
+    """
+
+    def __init__(self, n_strips: int, backend: str | None) -> None:
+        self.n_strips = n_strips
+        self.backend = backend
+        self._blocks: dict[tuple[int, int, int, int], _PreparedRingCore] = {}
+
+    def get(self, rc: np.ndarray | float, n_chunk: int, i0: int, i1: int) -> _PreparedRingCore:
+        """Return prepared cores for fixed source *rc* [m] and one block."""
+        row0, row1 = (i0, i1) if np.ndim(rc) == 2 else (0, 0)
+        key = (id(rc), n_chunk, row0, row1)
+        if key not in self._blocks:
+            tiled = _tile_wake_rc(_slice_rc_rows(rc, i0, i1), n_chunk)
+            self._blocks[key] = _PreparedRingCore(
+                tiled, i1 - i0, self.n_strips * n_chunk, backend=self.backend,
+            )
+        return self._blocks[key]
+
+    def reuse(self, old: np.ndarray | float, new: np.ndarray | float) -> np.ndarray | float:
+        """Reuse equal rebuilt load radii [m]; discard blocks when target rows change."""
+        if np.ndim(old) == 2:
+            if np.array_equal(old, new):
+                return old
+            self._blocks = {key: value for key, value in self._blocks.items() if key[0] != id(old)}
+        return new
 
 
 def _sample_motion(
@@ -2153,15 +2188,18 @@ def _wake_normal_rhs(
     *,
     ground: GroundPlane | None,
     backend: str | None,
+    core_cache: _WakeCoreCache | None = None,
 ) -> np.ndarray:
     """Return wake normal velocity [m/s] at *cp* from the first *n_active* wake rows."""
+    if core_cache is None:
+        core_cache = _WakeCoreCache(wake_corners.shape[1], backend)
     vn = np.zeros(cp.shape[0], dtype=np.float64)
     for r0 in range(0, n_active, _WAKE_ROW_CHUNK):
         r1 = min(n_active, r0 + _WAKE_ROW_CHUNK)
         n_chunk = r1 - r0
         wc = wake_corners[r0:r1].reshape(-1, 4, 3)
         wg = wake_gamma[r0:r1].ravel()
-        rc_c = _tile_wake_rc(rc_wake, n_chunk)
+        rc_c = core_cache.get(rc_wake, n_chunk, 0, cp.shape[0])
         vn += ring_normal_influence(cp, normal_bc, wc, rc_c, backend=backend) @ wg
         if ground is not None:
             wc_img = ground.reflect_points(wc)
@@ -2178,8 +2216,11 @@ def _wake_velocity_at(
     *,
     ground: GroundPlane | None,
     backend: str | None,
+    core_cache: _WakeCoreCache | None = None,
 ) -> np.ndarray:
     """Return wake induced velocity [m/s] at *P* from the first *n_active* wake rows."""
+    if core_cache is None:
+        core_cache = _WakeCoreCache(wake_corners.shape[1], backend)
     m = P.shape[0]
     v_out = np.zeros((m, 3), dtype=np.float64)
     for r0 in range(0, n_active, _WAKE_ROW_CHUNK):
@@ -2191,7 +2232,7 @@ def _wake_velocity_at(
         for i0 in range(0, m, _LOAD_POINT_CHUNK):
             i1 = min(m, i0 + _LOAD_POINT_CHUNK)
             Pc = P[i0:i1]
-            rc_c = _tile_wake_rc(_slice_rc_rows(rc_wake, i0, i1), n_chunk)
+            rc_c = core_cache.get(rc_wake, n_chunk, i0, i1)
             vw = ring_velocity(Pc, wc, rc_c, backend=backend)
             v_out[i0:i1] += vw.swapaxes(1, 2) @ wg
             if wc_img is not None:
@@ -2712,6 +2753,7 @@ class _TimeDomainStepper:
         self.rc_load_wake = rc_load_wake
         self.rc_te_ring = rc_te_ring
         self.rc_te_wake = rc_te_wake
+        self._wake_core_cache = _WakeCoreCache(n_s, backend)
         self.strip_area = strip_area
 
         self.a_b = a_b
@@ -3145,7 +3187,8 @@ class _TimeDomainStepper:
         st["prev2_gamma"] = None
 
     def release_gpu(self) -> int:
-        """Release all CUDA tensors held by this stepper and return freed bytes [B]."""
+        """Clear CPU core caches, release CUDA tensors and return freed CUDA bytes [B]."""
+        self._wake_core_cache._blocks.clear()
         if self._gpu_state is None:
             return 0
         from ventorum.gpu import ring_kernels as RK
@@ -3516,7 +3559,7 @@ class _TimeDomainStepper:
             r1 = min(n0, r0 + _WAKE_ROW_CHUNK)
             n_chunk = r1 - r0
             wc = self.wake_corners_cur[r0:r1].reshape(-1, 4, 3)
-            rc_c = _tile_wake_rc(self.rc_wake, n_chunk)
+            rc_c = self._wake_core_cache.get(self.rc_wake, n_chunk, 0, n_p)
             blk = ring_normal_influence(self.cp_b, self.normal_bc_b, wc, rc_c, backend=backend)
             if ground is not None:
                 wc_img = ground.reflect_points(wc)
@@ -3572,7 +3615,7 @@ class _TimeDomainStepper:
             for i0 in range(0, m, _LOAD_POINT_CHUNK):
                 i1 = min(m, i0 + _LOAD_POINT_CHUNK)
                 Pc = P[i0:i1]
-                rc_c = _tile_wake_rc(_slice_rc_rows(rc_wake, i0, i1), n_chunk)
+                rc_c = self._wake_core_cache.get(rc_wake, n_chunk, i0, i1)
                 vw = ring_velocity(Pc, wc, rc_c, backend=self.backend)
                 if wc_img is not None:
                     vw = vw - ring_velocity(Pc, wc_img, rc_c, backend=self.backend)
@@ -3810,6 +3853,7 @@ class _TimeDomainStepper:
                     self.b_kink_b,
                     self.leg_normal_b,
                 ) = _deform_body_geometry(ctrl_rig, lattice, rings, dd_use)
+                old_rc_load_u_wake = self.rc_load_u_wake
                 (
                     self.P_load_u_b,
                     self.arm_b,
@@ -3842,6 +3886,7 @@ class _TimeDomainStepper:
                     self.rc_load_ring,
                     self.rc_load_wake,
                 )
+                self.rc_load_u_wake = self._wake_core_cache.reuse(old_rc_load_u_wake, self.rc_load_u_wake)
                 _update_bound_influence_blocks(
                     self.A_bb_real,
                     ctrl_rig,
@@ -3979,10 +4024,11 @@ class _TimeDomainStepper:
                 if step > 0:
                     age = n_active - 1
                     wc_age = self.wake_corners_cur[0]
-                    blk = ring_normal_influence(cp, normal_bc, wc_age, self.rc_wake, backend=backend)
+                    rc_c = self._wake_core_cache.get(self.rc_wake, 1, 0, cp.shape[0])
+                    blk = ring_normal_influence(cp, normal_bc, wc_age, rc_c, backend=backend)
                     if ground is not None:
                         blk -= ring_normal_influence(
-                            cp, normal_bc, ground.reflect_points(wc_age), self.rc_wake, backend=backend,
+                            cp, normal_bc, ground.reflect_points(wc_age), rc_c, backend=backend,
                         )
                     self.A_wake_stat[age] = blk
                 gamma_by_age = self.wake_gamma_buf[:n_active][::-1]
@@ -3997,6 +4043,7 @@ class _TimeDomainStepper:
                     self.rc_wake,
                     ground=ground,
                     backend=backend,
+                    core_cache=self._wake_core_cache,
                 )
 
         gamma_n = sl.lu_solve(self.lu_Abb, rhs)
@@ -4075,10 +4122,11 @@ class _TimeDomainStepper:
                 else:
                     age = n_active - 1
                     wc_age = self.wake_corners_cur[0]
-                    v_row = ring_velocity(P_load_u, wc_age, self.rc_load_u_wake, backend=backend)
+                    rc_c = self._wake_core_cache.get(self.rc_load_u_wake, 1, 0, P_load_u.shape[0])
+                    v_row = ring_velocity(P_load_u, wc_age, rc_c, backend=backend)
                     if ground is not None:
                         v_row -= ring_velocity(
-                            P_load_u, ground.reflect_points(wc_age), self.rc_load_u_wake, backend=backend,
+                            P_load_u, ground.reflect_points(wc_age), rc_c, backend=backend,
                         )
                     self.V_wake_load_stat[age] = v_row
                 gamma_by_age = self.wake_gamma_buf[:n_active][::-1]
@@ -4092,6 +4140,7 @@ class _TimeDomainStepper:
                     self.rc_load_u_wake,
                     ground=ground,
                     backend=backend,
+                    core_cache=self._wake_core_cache,
                 )
 
         v_ind_load = v_ind_u[self.load_inv_idx]
@@ -4182,10 +4231,11 @@ class _TimeDomainStepper:
                 else:
                     age = n_active - 1
                     wc_age = self.wake_corners_cur[0]
-                    v_row_te = ring_velocity(p_te, wc_age, self.rc_te_wake, backend=backend)
+                    rc_c = self._wake_core_cache.get(self.rc_te_wake, 1, 0, p_te.shape[0])
+                    v_row_te = ring_velocity(p_te, wc_age, rc_c, backend=backend)
                     if ground is not None:
                         v_row_te -= ring_velocity(
-                            p_te, ground.reflect_points(wc_age), self.rc_te_wake, backend=backend,
+                            p_te, ground.reflect_points(wc_age), rc_c, backend=backend,
                         )
                     self.V_wake_te_stat[age] = v_row_te
                 gamma_by_age = self.wake_gamma_buf[:n_active][::-1]
@@ -4199,6 +4249,7 @@ class _TimeDomainStepper:
                     self.rc_te_wake,
                     ground=ground,
                     backend=backend,
+                    core_cache=self._wake_core_cache,
                 )
 
             v_surf_te = v_trans[None, :] + cross3(omega_g[None, :], arm_te)
