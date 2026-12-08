@@ -1243,7 +1243,8 @@ def ring_velocity_sum_gpu(
     velocity of :func:`ring_velocity_gpu` (Katz and Plotkin vortex rings,
     Scully core, ground images inside the kernel). The kernel accumulates the
     sum in float64 for each point and does not make the ``(M, N, 3)`` tensor.
-    The ring kernels use *precision*; the sum is always float64.
+    The ring kernels use *precision*; the sum is always float64. The kernels
+    are those of the selected kernel backend (NVIDIA Warp or PyTorch).
 
     Parameters
     ----------
@@ -1266,7 +1267,7 @@ def ring_velocity_sum_gpu(
         ``0`` real only, ``1`` real plus ground image (default when *ground*
         is given), ``2`` ground image only (with circulation sign ``-1``).
     precision : {'float64', 'float32'}, optional
-        Warp ring kernel arithmetic precision (default ``"float64"``).
+        Ring kernel arithmetic precision (default ``"float64"``).
 
     Returns
     -------
@@ -1297,20 +1298,20 @@ def ring_velocity_sum_gpu(
     outS = torch.empty((n_blocks, m, 3), dtype=torch.float64, device=engine._dev())
 
     head = [
-        engine.view(P64, wp.vec3d), engine.view(Ph, wp.vec3f), engine.view(Pl, wp.vec3f),
-        engine.view(C64, wp.vec3d), engine.view(Ch, wp.vec3f), engine.view(Cl, wp.vec3f),
+        _view(P64, wp.vec3d), _view(Ph, wp.vec3f), _view(Pl, wp.vec3f),
+        _view(C64, wp.vec3d), _view(Ch, wp.vec3f), _view(Cl, wp.vec3f),
     ]
     tail = [
-        engine.view(G64, wp.float64), engine.view(rc2, k.T), rc_is_2d, mode, gk, go, per_block,
-        engine.view(outS, wp.vec3d),
+        _view(G64, wp.float64), _view(rc2, k.T), rc_is_2d, mode, gk, go, per_block,
+        _view(outS, wp.vec3d),
     ]
     if _has_active_poly(n, side_nodes, side_counts):
         SN64 = _as_cuda_f64(side_nodes)
         SC32 = _as_cuda_i32(side_counts)
         SNh, SNl = _pairs_or_dummy(SN64, is32)
         poly = [
-            engine.view(SN64, wp.vec3d), engine.view(SNh, wp.vec3f), engine.view(SNl, wp.vec3f),
-            engine.view(SC32, wp.int32),
+            _view(SN64, wp.vec3d), _view(SNh, wp.vec3f), _view(SNl, wp.vec3f),
+            _view(SC32, wp.int32),
         ]
         engine.launch(k.ring_vel_sum_poly, (n_blocks, m), head + poly + tail)
     else:

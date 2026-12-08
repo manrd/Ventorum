@@ -4,7 +4,8 @@
 This module is the PyTorch backend of the Warp kernels of
 :mod:`ventorum.gpu.ring_kernels`. It has the same kernels, with the same
 names, the same arguments and the same outputs (``ring_vel_quad``,
-``ring_normal_quad``, ``ring_vel_poly``, ``ring_normal_poly``,
+``ring_normal_quad``, ``ring_vel_poly``, ``ring_normal_poly``, the fused
+strength-weighted sums ``ring_vel_sum_quad`` and ``ring_vel_sum_poly``,
 ``steady_wake_vel``, ``steady_wake_normal`` and ``segment_vel``). A kernel
 here is a Python function ``kernel(dim, *inputs)``: *dim* is the launch
 shape ``(n, m)`` of the Warp kernel (n sources, m points) and *inputs* are
@@ -107,24 +108,43 @@ def _build(precision: str) -> SimpleNamespace:  # noqa: C901 - one closure per p
         a, b, d = tl[j0:j1, None], tr[j0:j1, None], wd[j0:j1, None]
         return seg(Pc, a, b, rc) + (ray(Pc, b, d, rc) - ray(Pc, a, d, rc))
 
+    def image_points(P, img_mode, gk, go):
+        # (Pi, gT): the points mirrored in the ground plane and its normal in T (None, None without images).
+        if img_mode == 0:
+            return None, None
+        g = _vec64(gk, P.device)
+        return P - (2.0 * ((P * g).sum(-1) - float(go)))[:, None] * g, g.to(T)
+
+    def block_velocity(fn, P, Pi, gT, img_mode, j0, j1, i0, i1):
+        # Velocity (nc, mc, 3) in T of fn with the ground images of img_mode.
+        v = None
+        if img_mode != 2:
+            v = fn(P, j0, j1, i0, i1)
+        if img_mode != 0:
+            vi = fn(Pi, j0, j1, i0, i1)
+            vi = vi - (2.0 * (vi * gT).sum(-1))[..., None] * gT
+            v = vi if v is None else v + vi
+        return v
+
     def with_images(fn, P, img_mode, gk, go, n, m, per_pair, out, N=None):
         # Write into out the velocity (n, m, 3) in T of fn(P, j0, j1, i0, i1) with the ground
         # images of img_mode, or its component along the normals N (m, 3) when N is given
         # (out (n, m)). Each block is reduced before the next one: no (n, m, 3) temporary.
-        g = gT = Pi = None
-        if img_mode != 0:
-            g = _vec64(gk, P.device)
-            gT = g.to(T)
-            Pi = P - (2.0 * ((P * g).sum(-1) - float(go)))[:, None] * g
+        Pi, gT = image_points(P, img_mode, gk, go)
         for j0, j1, i0, i1 in _chunks(n, m, per_pair, P.device):
-            v = None
-            if img_mode != 2:
-                v = fn(P, j0, j1, i0, i1)
-            if img_mode != 0:
-                vi = fn(Pi, j0, j1, i0, i1)
-                vi = vi - (2.0 * (vi * gT).sum(-1))[..., None] * gT
-                v = vi if v is None else v + vi
+            v = block_velocity(fn, P, Pi, gT, img_mode, j0, j1, i0, i1)
             out[j0:j1, i0:i1] = v if N is None else (v * N[None, i0:i1]).sum(-1)
+
+    def sum_images(fn, P, img_mode, gk, go, n, m, per_pair, gamma, per_block, outS):
+        # Write into outS (n_blocks, m, 3) float64 the sums over the rings of each block of
+        # gamma_j times the velocity of ring j (with images), added in float64.
+        Pi, gT = image_points(P, img_mode, gk, go)
+        outS.zero_()
+        for b in range(outS.shape[0]):
+            b0, b1 = b * per_block, min(n, (b + 1) * per_block)
+            for j0, j1, i0, i1 in _chunks(b1 - b0, m, per_pair, P.device):
+                v = block_velocity(fn, P, Pi, gT, img_mode, b0 + j0, b0 + j1, i0, i1)
+                outS[b, i0:i1] += (gamma[b0 + j0:b0 + j1, None, None] * v.to(torch.float64)).sum(dim=0)
 
     def quad_chain(corners):
         X = corners[:, (0, 1, 2, 3, 0)]
@@ -171,6 +191,29 @@ def _build(precision: str) -> SimpleNamespace:  # noqa: C901 - one closure per p
             X0, X1 = poly_chain(corners, sn, sc)
             ring_eval(P, X0, X1, rc2, rc_is_2d, img_mode, gk, go, int(dim[0]), int(dim[1]), outT, N)
 
+    def ring_sum(P, X0, X1, gamma, rc2, rc_is_2d, img_mode, gk, go, per_block, n, m, outS):
+        def fn(Q, j0, j1, i0, i1):
+            return chain_velocity(Q, X0, X1, rc2, rc_is_2d, j0, j1, i0, i1)
+
+        sum_images(fn, P, img_mode, gk, go, n, m, X0.shape[1], gamma, int(per_block), outS)
+
+    @KT._torch_kernel
+    def ring_vel_sum_quad(dim, P, Ph, Pl, corners, Ch, Cl, gamma, rc2, rc_is_2d, img_mode, gk, go, per_block,
+                          outS):
+        # dim = (ring blocks, points); outS (blocks, m, 3) float64.
+        with torch.no_grad():
+            X0, X1 = quad_chain(corners)
+            ring_sum(P, X0, X1, gamma, rc2, rc_is_2d, img_mode, gk, go, per_block, corners.shape[0],
+                     int(dim[1]), outS)
+
+    @KT._torch_kernel
+    def ring_vel_sum_poly(dim, P, Ph, Pl, corners, Ch, Cl, sn, SNh, SNl, sc, gamma, rc2, rc_is_2d, img_mode, gk,
+                          go, per_block, outS):
+        with torch.no_grad():
+            X0, X1 = poly_chain(corners, sn, sc)
+            ring_sum(P, X0, X1, gamma, rc2, rc_is_2d, img_mode, gk, go, per_block, corners.shape[0],
+                     int(dim[1]), outS)
+
     def steady_eval(P, tl, tr, wd, rc2, rc_is_2d, img_mode, gk, go, n, m, out, N=None):
         def fn(Q, j0, j1, i0, i1):
             return wake_velocity(Q, tl, tr, wd, rc2, rc_is_2d, j0, j1, i0, i1)
@@ -209,6 +252,8 @@ def _build(precision: str) -> SimpleNamespace:  # noqa: C901 - one closure per p
         ring_normal_quad=ring_normal_quad,
         ring_vel_poly=ring_vel_poly,
         ring_normal_poly=ring_normal_poly,
+        ring_vel_sum_quad=ring_vel_sum_quad,
+        ring_vel_sum_poly=ring_vel_sum_poly,
         steady_wake_vel=steady_wake_vel,
         steady_wake_normal=steady_wake_normal,
         segment_vel=segment_vel,
