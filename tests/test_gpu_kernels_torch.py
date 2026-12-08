@@ -234,3 +234,133 @@ def test_torch_kernels_equal_warp_kernels(torch_kernels, precision, solver_type)
     ref = _sweep(solver_type, ac, 1.5, 0.05, "gpu", precision)
     assert all(r.details["dispatch"]["backends"]["loads"] == "warp" for r in ref)
     _assert_close(ref, new, TOL[precision])
+
+
+# ----------------------------------------------------------------------------- ring kernels
+def _bent_rings(seed: int, n: int = 12, max_nodes: int = 2, on_segment: bool = True):
+    """Return random rings with bent sides, points, normals and a ground plane.
+
+    Some points lie on the extended lines of the leading sides. With
+    *on_segment*, some points lie on the straight right sides (a singular
+    point of a filament without a core, so only for a core radius > 0).
+    """
+    rng = np.random.default_rng(seed)
+    x0 = rng.uniform(0.0, 2.0, n)
+    y0 = rng.uniform(-3.0, 3.0, n)
+    dx = rng.uniform(0.2, 0.5, n)
+    dy = rng.uniform(0.2, 0.6, n)
+    z = rng.uniform(0.4, 0.8, n)
+    c0 = np.stack([x0, y0, z], axis=1)
+    c1 = np.stack([x0, y0 + dy, z], axis=1)
+    c2 = np.stack([x0 + dx, y0 + dy, z + 0.05], axis=1)
+    c3 = np.stack([x0 + dx, y0, z + 0.05], axis=1)
+    corners = np.stack([c0, c1, c2, c3], axis=1)
+    counts = rng.integers(0, max_nodes + 1, size=(n, 2))
+    nodes = np.zeros((n, 2, max_nodes, 3))
+    for j in range(n):
+        for side, (a, b) in enumerate(((c1[j], c2[j]), (c3[j], c0[j]))):
+            for k in range(counts[j, side]):
+                t = (k + 1) / (counts[j, side] + 1)
+                nodes[j, side, k] = a + t * (b - a) + np.array([0.0, 0.0, 0.03 * rng.normal()])
+    extra = [c0[:4] + 1.7 * (c1[:4] - c0[:4])]
+    if on_segment:
+        extra.append(c1[4:8] + 0.5 * (c2[4:8] - c1[4:8]))
+    P = np.concatenate([rng.uniform([-1.0, -4.0, 0.1], [3.0, 4.0, 1.2], size=(30, 3))] + extra)
+    normals = rng.normal(size=P.shape)
+    normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+    from ventorum.aero.system import GroundPlane
+
+    ground = GroundPlane(normal=np.array([0.0, 0.0, 1.0]), offset=0.0)
+    return P, normals, corners, nodes, counts, ground
+
+
+def _mirror(X, ground):
+    return X - 2.0 * ((X @ ground.normal) - ground.offset)[..., None] * ground.normal
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.parametrize("rc", [0.0, 0.02])
+@pytest.mark.parametrize("img_mode", [0, 1, 2])
+@pytest.mark.parametrize("budget", [None, 37])
+def test_torch_ring_kernels_equal_numpy(torch_kernels, monkeypatch, precision, rc, img_mode, budget):
+    """The PyTorch ring and steady-wake kernels equal the numpy reference (bent sides, images, small chunks)."""
+    from ventorum.aero import vortex_ring as VR
+    from ventorum.gpu import kernels_torch
+    from ventorum.gpu import ring_kernels as RK
+
+    if budget is not None:
+        monkeypatch.setattr(kernels_torch, "pair_budget", lambda device=None: budget)
+    P, N, C, sn, sc, ground = _bent_rings(31, on_segment=rc > 0.0)
+    g = ground if img_mode else None
+    mode = img_mode if img_mode else None
+
+    mC, msn = _mirror(C, ground), _mirror(sn, ground)
+
+    def ref(fn, *args, bent: bool):
+        # Real rings minus the mirrored rings (the reference evaluates the images as rings).
+        kw = dict(side_nodes=sn, side_counts=sc) if bent else {}
+        mkw = dict(side_nodes=msn, side_counts=sc) if bent else {}
+        out = 0.0
+        if img_mode != 2:
+            out = out + fn(*args, C, rc, backend="numpy", **kw)
+        if img_mode != 0:
+            out = out - fn(*args, mC, rc, backend="numpy", **mkw)
+        return out
+
+    tol = TOL[precision]
+    for bent in (True, False):
+        kw = dict(side_nodes=sn, side_counts=sc) if bent else {}
+        got_v = RK.ring_velocity_gpu(P, C, rc, ground=g, img_mode=mode, precision=precision, **kw)
+        want_v = ref(VR.ring_velocity, P, bent=bent)
+        assert np.max(np.abs(got_v - want_v)) <= tol * max(float(np.max(np.abs(want_v))), 1.0), bent
+        got_a = RK.ring_normal_influence_gpu(P, N, C, rc, ground=g, img_mode=mode, precision=precision, **kw)
+        want_a = ref(VR.ring_normal_influence, P, N, bent=bent)
+        assert np.max(np.abs(got_a - want_a)) <= tol * max(float(np.max(np.abs(want_a))), 1.0), bent
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.parametrize("img_mode", [0, 1, 2])
+def test_torch_steady_wake_kernels_equal_numpy(torch_kernels, precision, img_mode):
+    from ventorum.aero import vortex_ring as VR
+    from ventorum.gpu import ring_kernels as RK
+
+    P, N, C, _, _, ground = _bent_rings(37)
+    tl, tr = C[:, 3], C[:, 2]
+    wd = np.array([np.cos(0.1), 0.0, np.sin(0.1)])
+    rc = 0.01
+    g = ground if img_mode else None
+    mode = img_mode if img_mode else None
+    want_v = 0.0
+    want_a = 0.0
+    if img_mode != 2:
+        want_v = want_v + VR.steady_wake_velocity(P, tl, tr, wd, rc, backend="numpy")
+        want_a = want_a + VR.steady_wake_normal_influence(P, N, tl, tr, wd, rc, backend="numpy")
+    if img_mode != 0:
+        mtl, mtr = _mirror(tl, ground), _mirror(tr, ground)
+        mwd = wd - 2.0 * (wd @ ground.normal) * ground.normal
+        want_v = want_v - VR.steady_wake_velocity(P, mtl, mtr, mwd, rc, backend="numpy")
+        want_a = want_a - VR.steady_wake_normal_influence(P, N, mtl, mtr, mwd, rc, backend="numpy")
+    got_v = RK.steady_wake_velocity_gpu(P, tl, tr, wd, rc, ground=g, img_mode=mode, precision=precision)
+    got_a = RK.steady_wake_normal_influence_gpu(P, N, tl, tr, wd, rc, ground=g, img_mode=mode, precision=precision)
+    tol = TOL[precision]
+    assert np.max(np.abs(got_v - want_v)) <= tol * max(float(np.max(np.abs(want_v))), 1.0)
+    assert np.max(np.abs(got_a - want_a)) <= tol * max(float(np.max(np.abs(want_a))), 1.0)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_torch_ring_kernels_equal_warp_kernels(torch_kernels, precision):
+    """On a machine with NVIDIA Warp, the PyTorch ring kernels give the results of the Warp ring kernels."""
+    if not gpu.warp_available():
+        pytest.skip("NVIDIA Warp cannot run on this machine.")
+    from ventorum.gpu import ring_kernels as RK
+
+    P, N, C, sn, sc, ground = _bent_rings(41)
+    got = RK.ring_normal_influence_gpu(P, N, C, 0.01, side_nodes=sn, side_counts=sc, ground=ground,
+                                       precision=precision)
+    gpu.set_kernel_backend("warp")
+    want = RK.ring_normal_influence_gpu(P, N, C, 0.01, side_nodes=sn, side_counts=sc, ground=ground,
+                                        precision=precision)
+    assert np.max(np.abs(got - want)) <= TOL[precision] * max(float(np.max(np.abs(want))), 1.0)

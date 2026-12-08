@@ -213,7 +213,14 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
     floor = _FLOORS[precision]
 
     def rnorm(r: torch.Tensor) -> torch.Tensor:
-        """1 / sqrt(|r|^2 + floor) in the type T."""
+        """1 / sqrt(|r|^2 + floor) in the type T.
+
+        In float64 the square root and the division are separate operations
+        (each one correctly rounded): the reciprocal square root of some
+        GPUs is not correctly rounded in float64.
+        """
+        if T == _F64:
+            return 1.0 / torch.sqrt(_dot(r, r) + floor)
         return torch.rsqrt(_dot(r, r) + floor)
 
     # ----------------------------------------------------------------------- filaments
@@ -1071,4 +1078,6 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
                            wake_table=wake_table, normal_from_table=normal_from_table,
                            loads_strip=loads_strip, loads_strip_rates=loads_strip_rates, loads_totals=loads_totals,
                            trefftz=trefftz, case_te=case_te, case_points=case_points, trefftz_prep=trefftz_prep,
-                           llt_rhs=llt_rhs, llt_rhs_rates=llt_rhs_rates)
+                           llt_rhs=llt_rhs, llt_rhs_rates=llt_rhs_rates,
+                           # The filament functions (the ring kernels of ventorum.gpu.ring_kernels_torch use them).
+                           seg=seg, ray=ray)

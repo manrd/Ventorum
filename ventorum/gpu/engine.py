@@ -132,15 +132,24 @@ _wp_types: dict = {}
 
 
 def view(t: torch.Tensor, dtype):
+    """Return the kernel argument of the CUDA tensor *t* for the lattice kernels (no copy).
+
+    With the Warp kernels (see :func:`backend`) the result is the Warp
+    array view of *t* (see :func:`warp_view`); with the PyTorch kernels it
+    is *t* itself.
+    """
+    if wp is kernels_torch.TYPES or backend() == "torch":
+        return t
+    return warp_view(t, dtype)
+
+
+def warp_view(t: torch.Tensor, dtype):
     """Return a Warp array view of the CUDA tensor *t* (no copy); the view keeps *t* alive.
 
     *dtype* is a Warp scalar type or a 3-vector type (then the last axis of
-    *t* has length 3 and unit stride). With the PyTorch kernels (see
-    :func:`backend`) the result is *t* itself.
+    *t* has length 3 and unit stride).
     """
     global _wp_device
-    if wp is kernels_torch.TYPES or backend() == "torch":
-        return t
     info = _wp_types.get(dtype)
     if info is None:
         table = {wp.float64: (torch.float64, 1), wp.float32: (torch.float32, 1), wp.int32: (torch.int32, 1),
