@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as _dt
+import math
 import time
 from typing import Any
 
@@ -542,7 +543,9 @@ def crossover_from_rows(rows: list[dict[str, Any]]) -> tuple[dict[str, float], d
         if w is not None:
             min_work[family] = float(w)
         if k is not None:
-            min_cases[family] = max(1, int(round(k)))
+            # The first case count where the GPU strictly wins: above the
+            # interpolated crossover (a tie at an integer is not a win).
+            min_cases[family] = 1 if k <= 1.0 else int(math.floor(k)) + 1
     return min_work, min_cases, details
 
 
@@ -1106,7 +1109,7 @@ def _tune_steps(quick, say, hw, cores, classes, meas, settings, t_start, prof, p
         for cls in classes:
             ac, st = _wing(*_CASES[cls])
             n_pan = par.estimate_panels(ac, st)
-            choices, times = _measure_kernels(cls, ac, st, cores)
+            choices, times = _measure_kernels(cls, ac, st, cores, quick=quick)
             settings["kernels"][cls] = choices
             meas["kernels"][cls] = times
             say(f"{cls:6s} ({n_pan} panels) kernels: " +

@@ -210,6 +210,7 @@ class Ventorum:
             self.sweep_results = None
             self.sweep_alphas_deg = None
             self.last_run_mode = "single"
+            self.last_settings = sett
             self.last_alpha_deg = float(np.degrees(cond.alpha))
         return res
 
@@ -335,6 +336,13 @@ class Ventorum:
                 self.error = str(exc)
             raise
 
+    def _summary_settings(self) -> SolverSettings:
+        """Return the settings of the last single run, else the configured settings."""
+        last = getattr(self, "last_settings", None)
+        if self.last_run_mode == "single" and self.result is not None and last is not None:
+            return last
+        return self.settings
+
     def get_summary(self) -> dict[str, Any]:
         """Return a structured summary of this instance's case and results.
 
@@ -350,8 +358,10 @@ class Ventorum:
                 "execution_time_s": self.execution_time,
                 "n_jobs": self.n_jobs,
                 "backend": self.backend,
-                "solver_type": self.settings.solver_type,
-                "n_panels": self.settings.n_panels,
+                # The settings of the last single run (they can differ from the
+                # configured settings when analyze got its own settings).
+                "solver_type": self._summary_settings().solver_type,
+                "n_panels": self._summary_settings().n_panels,
                 "error": self.error,
             }
 

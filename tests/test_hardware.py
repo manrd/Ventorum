@@ -265,7 +265,7 @@ def test_tuner_uses_its_kernel_choices_without_a_file(config_dir, monkeypatch):
     monkeypatch.setattr(tuner, "_CASES", {"small": (6, 2), "medium": (8, 2), "large": (10, 2)})
     monkeypatch.setattr(tuner, "_REPEATS", {"small": 1, "medium": 1, "large": 1})
     numpy_everywhere = {k: "numpy" for k in V.KERNELS}
-    monkeypatch.setattr(tuner, "_measure_kernels", lambda cls, ac, st, cores: (dict(numpy_everywhere), {}))
+    monkeypatch.setattr(tuner, "_measure_kernels", lambda cls, ac, st, cores, quick=False: (dict(numpy_everywhere), {}))
     seen = []
     real = V.kernel_backend_for
 

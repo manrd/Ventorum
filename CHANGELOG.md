@@ -133,6 +133,11 @@ a minor version can change a public interface.
 
 - The verification report and the 2D panel theory page say that the node values next to a sharp trailing edge
   converge to the zero-speed limit far too slowly for the meshes, not that they do not converge.
+### Fixed
+
+- An instance summary gives the solver and panel count of the last single run, not the configured ones, when
+  `analyze` ran with its own settings. The tuner stores the GPU batch crossover as the first case count where
+  the GPU wins (it rounded to the nearest integer), and a quick tuner run passes `quick` to the kernel step.
 
 ## [0.7.2] - 2026-12-07
 
