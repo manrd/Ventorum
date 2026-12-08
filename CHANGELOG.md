@@ -12,6 +12,9 @@ a minor version can change a public interface.
 
 - Performance: fuse CPU ring velocity evaluation with circulation weighting in
   the time march. Numba returns the summed velocity without a per-ring tensor.
+- Performance: the GPU time march sums the circulation-weighted ring velocities of the wake and the
+  bound rings in fused Warp kernels (float64 and float32). One launch covers all active wake rows and
+  all points, so the march makes no per-ring velocity tensor and has much less host overhead per step.
 - Performance: the time-domain march reuses tiled wake core radii and their packed
   squares across wake calls and ground images. CPU histories stay bit-identical.
 - Performance: batch chordwise flap rotations, hinge mean-line evaluations and leg-force fold checks
