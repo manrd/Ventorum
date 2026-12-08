@@ -36,9 +36,9 @@ def test_negative_plateau_has_the_mirrored_branches_and_trust():
         name="wing", semi_span=4.0,
         sections=[WingSection(y_frac=0.0, chord=1.0), WingSection(y_frac=1.0, chord=1.0)],
     )
-    settings = SolverSettings(n_panels=2, min_panels=1, spacing="uniform")
-    pos = solve_viscous(wing, FlightCondition(V_inf=40.0, alpha=np.radians(16.0)), settings, positive)
-    neg = solve_viscous(wing, FlightCondition(V_inf=40.0, alpha=np.radians(-16.0)), settings, negative)
+    settings = SolverSettings(n_panels=4, min_panels=1, spacing="uniform")
+    pos = solve_viscous(wing, FlightCondition(V_inf=40.0, alpha=np.radians(16.75)), settings, positive)
+    neg = solve_viscous(wing, FlightCondition(V_inf=40.0, alpha=np.radians(-16.75)), settings, negative)
     assert pos.converged and neg.converged
     assert pos.details["non_unique"]
     assert neg.details["non_unique"]
