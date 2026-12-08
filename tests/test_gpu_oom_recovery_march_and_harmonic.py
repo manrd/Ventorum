@@ -7,9 +7,13 @@ import pytest
 
 import ventorum as vt
 from ventorum import gpu
-from ventorum.gpu import ring_kernels as RK
-from ventorum.unsteady import timedomain as td
-from ventorum.unsteady.harmonic import NOTE_GPU_OUT_OF_MEMORY, _HarmonicRingSystem
+
+# The ring kernels need NVIDIA Warp. Skip this module where Warp is not installed.
+pytest.importorskip("warp")
+
+from ventorum.gpu import ring_kernels as RK  # noqa: E402
+from ventorum.unsteady import timedomain as td  # noqa: E402
+from ventorum.unsteady.harmonic import NOTE_GPU_OUT_OF_MEMORY, _HarmonicRingSystem  # noqa: E402
 
 pytestmark = pytest.mark.gpu
 
