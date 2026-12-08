@@ -8,6 +8,90 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Changed
+
+- CI also runs the two airfoil examples. The wheel test checks that both compiled kernel modules have OpenMP and
+  runs one vortex-lattice solve with the installed wheel.
+
+### Fixed
+
+- A malformed thread count in the machine profile (for example `"many"`, infinity, NaN or a boolean in
+  `settings.single.<class>.threads` or `settings.batch_threads`) stopped a valid solve with `ValueError` or
+  `OverflowError`. It now gives one warning and the default (all cores), as the worker counts of the profile
+  already did. Valid counts are unchanged.
+- `hinge_moments`: look up each control by the index of its surface in the aircraft (`surface_index` in
+  `lattice.control_info`), not by the surface name. Before, when two surfaces shared a name (such as the
+  default `"Wing"`), a control on the later surface took the strips and hinge geometry of the first surface
+  with that name. The strip-jump diagnostic of the trust score on a cambered mean-line lattice had the same
+  defect (it left out the strips of the wrong control surface), and so had the built deflection of a moving
+  control in the time-domain solver (an absolute input then subtracted the deflection of the other surface). With
+  distinct surface names, every hinge
+  moment and trust value is bit-identical.
+- Add the airfoil, 2D panel, boundary-layer, viscous, 3D panel, unsteady and MDO
+  subpackages to the API reference. Fix docstring markup and duplicate object entries.
+- Refuse invalid physical values, mesh options, polar tables, helper inputs and solver boolean settings before calculation. Keep valid calculations unchanged.
+- RESULT CHANGE. The harmonic far-wake tail uses a graded real segment for
+  targets just upstream of its start, on CPU and GPU. This removes the large
+  contour error in short-wake wing-tail dynamic derivatives. Other upstream
+  pairs and the displaced steady tail retain their existing paths.
+- Aircraft JSON preserves the optional reference geometry of an airfoil shape. Old files still load.
+- The XFOIL polar cache separates executables by their resolved paths, including builds with the same banner.
+- XFOIL sweeps from zero request both end angles when the step does not reach them.
+- Flat-plate skin friction refuses undefined turbulent evaluations, including roughness cutoffs.
+- Parasite drag applies the flight-condition Mach scope check.
+- Nonlinear convergence plots label the normalized residual and start at iteration zero.
+- Component drag plots use the stored strip chord for profile drag, including surfaces with negative lift.
+- Span-loading root moments use the actual root of mirrored surfaces.
+- Span-loading plots and dashboards use solved stability-axis strip loads and the solver total lift.
+- Span-distribution plots use one reference half-span for every surface.
+- Geometry and planform plots draw the discretized leading and trailing edges.
+- Polar-table NPZ export returns the path of the file that was written, including an appended extension.
+- Ground-effect pressure plots label body-frame coordinates in metres.
+- Input error bars check the dimensionless correlation matrix, so an independent uncertainty with
+  different units cannot hide invalid correlations. A propagated variance that is negative beyond
+  round-off is refused.
+- Error-bar combination refuses different flight conditions or geometries (the meshes of the layers may differ). Each layer
+  keeps a snapshot of its case and the refusal names the part that differs.
+- Input and numerical error bars refuse production solves that did not converge. This includes
+  central-difference perturbations and every mesh level. The fallback for unsupported adjoint
+  configurations stays available.
+- `ventorum_airfoil_polar` keeps the validity warnings of the 2D viscous solver in its payload (for example a
+  converged angle on a probable false branch with too little circulation). Before, the payload had an empty
+  warning list and a tool client did not see the warning.
+- `ventorum_batch_evaluate` ranks the candidates by the unrounded objective. Before, rounded values could tie
+  and leave the winner to the input order.
+- The Gemini schema text of the control maps of the time-domain tools says that the waveform key `kind` is
+  required.
+- RESULT CHANGE (strip moments on non-parallelogram panels). The 3D panel solver uses the panel
+  area centroid for each strip force arm. Strip pitching moments now rebuild the total pitching
+  moment. Total loads do not change.
+- The low-level 3D panel solver uses the full mesh for roll or yaw rates about a reference point
+  outside the symmetry plane. The pressures and loads now include both onset symmetries.
+- The 3D panel wake check tests edges in both directions and includes coplanar overlap. It now
+  refuses a narrow wake that passes through the interiors of another component's panels.
+- Trust score: the fixed stall limits apply to each strip whose polar has no stall limit for its lift
+  sign. A positive stall limit no longer disables the fallback for negative lift.
+- Trust score: an absent optional section array on one surface or case no longer hides non-finite
+  values in that field on another surface or case. The warning names the affected surface and field.
+- The derivative matrix includes the control-step geometries when it selects the shared automatic
+  chordwise count. The agent tool uses the same probes for its mesh and work limits. Near the ground,
+  the matrix control column now agrees with the standalone control derivative on that mesh.
+- Trim keeps both Jacobian samples inside a narrow alpha interval and uses their actual separation.
+  A stencil outside the interval no longer causes a false ground-strike stop. Full-width stencils
+  keep their previous arithmetic.
+- The time-domain and free-flight solvers recover from GPU out-of-memory errors during the march.
+  They release device buffers and restart the march for one retry. After a second error, they
+  restart on the CPU in float64 and report the fallback in the warning and result notes.
+- The harmonic solver rebuilds its matrices, mean state, loaded terms and zero-frequency limits
+  on the CPU after two solve-stage GPU out-of-memory errors. A float32 GPU solve now falls back
+  to CPU float64 data as reported by the result precision.
+- The cambered-plate ground reference also checks its panel edges, so a plate whose trailing edge is below the
+  ground is refused instead of solved. The report comparator no longer accepts a finite number replaced by an
+  overflowed one (1e309).
+- An instance summary gives the solver and panel count of the last single run, not the configured ones, when
+  `analyze` ran with its own settings. The tuner stores the GPU batch crossover as the first case count where
+  the GPU wins (it rounded to the nearest integer), and a quick tuner run passes `quick` to the kernel step.
+
 ### Documentation
 
 - Corrected statements that the code does not follow: the README scope (the vortex lattice has a
@@ -27,117 +111,8 @@ a minor version can change a public interface.
   correction in 0.7.2). A new test refuses control characters in tracked text files.
 - The lag-entrainment source now names its authors with the initials of the report (J. E. Green and D. J. Weeks),
   and the airfoil overview says that only the hinge treatment "none" returns a copy at a zero flap deflection.
-### Fixed
-
-- A malformed thread count in the machine profile (for example `"many"`, infinity, NaN or a boolean in
-  `settings.single.<class>.threads` or `settings.batch_threads`) stopped a valid solve with `ValueError` or
-  `OverflowError`. It now gives one warning and the default (all cores), as the worker counts of the profile
-  already did. Valid counts are unchanged.
-### Changed
-
-- CI also runs the two airfoil examples. The wheel test checks that both compiled kernel modules have OpenMP and
-  runs one vortex-lattice solve with the installed wheel.
-### Fixed
-
-- `hinge_moments`: look up each control by the index of its surface in the aircraft (`surface_index` in
-  `lattice.control_info`), not by the surface name. Before, when two surfaces shared a name (such as the
-  default `"Wing"`), a control on the later surface took the strips and hinge geometry of the first surface
-  with that name. The strip-jump diagnostic of the trust score on a cambered mean-line lattice had the same
-  defect (it left out the strips of the wrong control surface), and so had the built deflection of a moving
-  control in the time-domain solver (an absolute input then subtracted the deflection of the other surface). With
-  distinct surface names, every hinge
-  moment and trust value is bit-identical.
-- Add the airfoil, 2D panel, boundary-layer, viscous, 3D panel, unsteady and MDO
-  subpackages to the API reference. Fix docstring markup and duplicate object entries.
-### Fixed
-
-- Refuse invalid physical values, mesh options, polar tables, helper inputs and solver boolean settings before calculation. Keep valid calculations unchanged.
-### Fixed
-
-- RESULT CHANGE. The harmonic far-wake tail uses a graded real segment for
-  targets just upstream of its start, on CPU and GPU. This removes the large
-  contour error in short-wake wing-tail dynamic derivatives. Other upstream
-  pairs and the displaced steady tail retain their existing paths.
-### Fixed
-
-- Aircraft JSON preserves the optional reference geometry of an airfoil shape. Old files still load.
-- The XFOIL polar cache separates executables by their resolved paths, including builds with the same banner.
-- XFOIL sweeps from zero request both end angles when the step does not reach them.
-- Flat-plate skin friction refuses undefined turbulent evaluations, including roughness cutoffs.
-- Parasite drag applies the flight-condition Mach scope check.
-- Nonlinear convergence plots label the normalized residual and start at iteration zero.
-- Component drag plots use the stored strip chord for profile drag, including surfaces with negative lift.
-- Span-loading root moments use the actual root of mirrored surfaces.
-- Span-loading plots and dashboards use solved stability-axis strip loads and the solver total lift.
-- Span-distribution plots use one reference half-span for every surface.
-- Geometry and planform plots draw the discretized leading and trailing edges.
-- Polar-table NPZ export returns the path of the file that was written, including an appended extension.
-- Ground-effect pressure plots label body-frame coordinates in metres.
-### Fixed
-
-- Input error bars check the dimensionless correlation matrix, so an independent uncertainty with
-  different units cannot hide invalid correlations. A propagated variance that is negative beyond
-  round-off is refused.
-- Error-bar combination refuses different flight conditions or geometries (the meshes of the layers may differ). Each layer
-  keeps a snapshot of its case and the refusal names the part that differs.
-- Input and numerical error bars refuse production solves that did not converge. This includes
-  central-difference perturbations and every mesh level. The fallback for unsupported adjoint
-  configurations stays available.
-### Fixed
-
-- `ventorum_airfoil_polar` keeps the validity warnings of the 2D viscous solver in its payload (for example a
-  converged angle on a probable false branch with too little circulation). Before, the payload had an empty
-  warning list and a tool client did not see the warning.
-- `ventorum_batch_evaluate` ranks the candidates by the unrounded objective. Before, rounded values could tie
-  and leave the winner to the input order.
-- The Gemini schema text of the control maps of the time-domain tools says that the waveform key `kind` is
-  required.
-### Fixed
-
-- RESULT CHANGE (strip moments on non-parallelogram panels). The 3D panel solver uses the panel
-  area centroid for each strip force arm. Strip pitching moments now rebuild the total pitching
-  moment. Total loads do not change.
-- The low-level 3D panel solver uses the full mesh for roll or yaw rates about a reference point
-  outside the symmetry plane. The pressures and loads now include both onset symmetries.
-- The 3D panel wake check tests edges in both directions and includes coplanar overlap. It now
-  refuses a narrow wake that passes through the interiors of another component's panels.
-### Fixed
-
-- Trust score: the fixed stall limits apply to each strip whose polar has no stall limit for its lift
-  sign. A positive stall limit no longer disables the fallback for negative lift.
-- Trust score: an absent optional section array on one surface or case no longer hides non-finite
-  values in that field on another surface or case. The warning names the affected surface and field.
-### Fixed
-
-- The derivative matrix includes the control-step geometries when it selects the shared automatic
-  chordwise count. The agent tool uses the same probes for its mesh and work limits. Near the ground,
-  the matrix control column now agrees with the standalone control derivative on that mesh.
-- Trim keeps both Jacobian samples inside a narrow alpha interval and uses their actual separation.
-  A stencil outside the interval no longer causes a false ground-strike stop. Full-width stencils
-  keep their previous arithmetic.
-### Fixed
-
-- The time-domain and free-flight solvers recover from GPU out-of-memory errors during the march.
-  They release device buffers and restart the march for one retry. After a second error, they
-  restart on the CPU in float64 and report the fallback in the warning and result notes.
-- The harmonic solver rebuilds its matrices, mean state, loaded terms and zero-frequency limits
-  on the CPU after two solve-stage GPU out-of-memory errors. A float32 GPU solve now falls back
-  to CPU float64 data as reported by the result precision.
-### Fixed
-
-- The cambered-plate ground reference also checks its panel edges, so a plate whose trailing edge is below the
-  ground is refused instead of solved. The report comparator no longer accepts a finite number replaced by an
-  overflowed one (1e309).
-
-### Documentation
-
 - The verification report and the 2D panel theory page say that the node values next to a sharp trailing edge
   converge to the zero-speed limit far too slowly for the meshes, not that they do not converge.
-### Fixed
-
-- An instance summary gives the solver and panel count of the last single run, not the configured ones, when
-  `analyze` ran with its own settings. The tuner stores the GPU batch crossover as the first case count where
-  the GPU wins (it rounded to the nearest integer), and a quick tuner run passes `quick` to the kernel step.
 
 ## [0.7.2] - 2026-12-07
 
