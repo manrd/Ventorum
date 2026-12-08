@@ -50,7 +50,6 @@ import threading
 
 import numpy as np
 import torch
-import warp as wp
 
 from ventorum.aero.system import (
     UnknownMap,
@@ -60,7 +59,12 @@ from ventorum.aero.system import (
     side_direction,
 )
 from ventorum.core.datatypes import LinearAirfoil, TabulatedAirfoil
-from ventorum.gpu.kernels import kernels
+from ventorum.gpu import kernels_torch
+
+try:  # NVIDIA Warp is optional: without it the PyTorch kernels run (see ventorum.gpu.kernel_backend).
+    import warp as wp
+except ImportError:  # pragma: no cover - depends on the installation
+    wp = kernels_torch.TYPES
 
 DEVICE = "cuda:0"
 _MIRROR = (1.0, -1.0, 1.0)
@@ -92,9 +96,35 @@ def _wp_stream():
     return s
 
 
+def backend() -> str:
+    """Return the kernel backend of the lattice pipelines: ``"warp"`` or ``"torch"``."""
+    from ventorum import gpu
+
+    return gpu.kernel_backend("lattice") or "torch"
+
+
+def kernels(precision: str, kinks: bool = False):
+    """Return the lattice kernels of *precision* of the selected backend (see :func:`backend`)."""
+    if backend() == "warp":
+        from ventorum.gpu.kernels import kernels as warp_kernels
+
+        return warp_kernels(precision, kinks=kinks)
+    return kernels_torch.kernels(precision, kinks=kinks)
+
+
 def launch(kernel, dim, inputs) -> None:
-    """Launch a Warp kernel on the current PyTorch stream."""
+    """Launch a kernel on the current PyTorch stream (a Warp kernel, or a PyTorch kernel of the same arguments)."""
+    if getattr(kernel, "ventorum_torch_kernel", False):
+        kernel(tuple(dim) if isinstance(dim, (tuple, list)) else (dim,), *inputs)
+        return
     wp.launch(kernel, dim=dim, inputs=inputs, device=DEVICE, stream=_wp_stream())
+
+
+def vec3(k, x):
+    """Return the 3-vector *x* as a kernel argument of the kernels *k* (a Warp vec3d or a float tuple)."""
+    if getattr(k, "backend", "warp") == "torch":
+        return tuple(float(c) for c in x)
+    return wp.vec3d(*x)
 
 
 _wp_device = None
@@ -105,9 +135,12 @@ def view(t: torch.Tensor, dtype):
     """Return a Warp array view of the CUDA tensor *t* (no copy); the view keeps *t* alive.
 
     *dtype* is a Warp scalar type or a 3-vector type (then the last axis of
-    *t* has length 3 and unit stride).
+    *t* has length 3 and unit stride). With the PyTorch kernels (see
+    :func:`backend`) the result is *t* itself.
     """
     global _wp_device
+    if wp is kernels_torch.TYPES or backend() == "torch":
+        return t
     info = _wp_types.get(dtype)
     if info is None:
         table = {wp.float64: (torch.float64, 1), wp.float32: (torch.float32, 1), wp.int32: (torch.int32, 1),
@@ -472,13 +505,13 @@ def device_lattice(lattice, precision: str, mach_transform: MachTransform | None
     :func:`ventorum.gpu.release` removes them (see :mod:`ventorum.gpu.memory`).
     """
     if mach_transform is None:
-        key = ("gpu_lattice", DEVICE, precision)
+        key = ("gpu_lattice", DEVICE, precision, backend())
         dl = lattice.geom_cache.get(key)
         if dl is None:
             dl = DeviceLattice(lattice, precision)
             lattice.geom_cache[key] = dl
         return dl
-    key = ("gpu_lattice_mach", DEVICE, precision)
+    key = ("gpu_lattice_mach", DEVICE, precision, backend())
     held = lattice.geom_cache.get(key)
     if held is not None and held[0] == mach_transform.key:
         return held[1]
@@ -519,7 +552,8 @@ class CaseData:
             GK, GO = _f64(GKh), _f64(GOh)
         self.GK = GK
         self.GO = GO
-        self.pre = dl.precision != "float64"
+        # The float32 pair arrays are inputs of the Warp kernels only.
+        self.pre = dl.precision != "float64" and getattr(dl.k, "backend", "warp") == "warp"
         self.arr: dict[str, torch.Tensor] = {}
         if self.pre:
             a = self.arr
@@ -567,6 +601,8 @@ class CaseData:
         s.GK = self._w["GK"]
         s.GO = self._w["GO"]
         s.n_img = self.n_img
+        if getattr(k, "backend", "warp") == "torch":
+            s.D64 = self.D
         keep = []
         f32 = torch.float32
         z2v, z2s, z3v, z3s = _const("z2v"), _const("z2s"), _const("z3v"), _const("z3s")
@@ -704,6 +740,40 @@ def any_deferred_bad(pending: list) -> bool:
     return any(bool(m.any()) for m in pending)
 
 
+# Largest batch of one batched LU call with ROCm (HIP). The batched LU of
+# hipBLAS can fail with HIPBLAS_STATUS_ALLOC_FAILED for batches of more
+# systems of medium size (seen with ROCm 7.2 on Windows for n of 160 to 400
+# and 24 or more systems); batches of this size or fewer do not fail.
+HIP_LINALG_BATCH = 16
+
+
+def _linalg(fn, *args):
+    """Return ``fn(*args)`` for a batched torch.linalg function, in batches of HIP_LINALG_BATCH with ROCm.
+
+    The tensors in *args* have the batch on their first axis. The results
+    are the same as of one call (each system has its own factorisation).
+    """
+    K = args[0].shape[0]
+    if torch.version.hip is None or K <= HIP_LINALG_BATCH:
+        return fn(*args)
+    parts = [fn(*(a[k0:k0 + HIP_LINALG_BATCH] for a in args)) for k0 in range(0, K, HIP_LINALG_BATCH)]
+    if isinstance(parts[0], torch.Tensor):
+        return torch.cat(parts)
+    return tuple(torch.cat(p) for p in zip(*parts))
+
+
+def _solve(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
+    return _linalg(torch.linalg.solve, A, B)
+
+
+def _lu_factor_ex(A: torch.Tensor):
+    return _linalg(lambda a: tuple(torch.linalg.lu_factor_ex(a)), A)
+
+
+def _lu_solve(LU: torch.Tensor, piv: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
+    return _linalg(torch.linalg.lu_solve, LU, piv, B)
+
+
 def _direct(MT: torch.Tensor, rhs: torch.Tensor, diag64: torch.Tensor | None, kern) -> torch.Tensor:
     """Solve every case with its own factorisation (float64 LU; large float32 systems: LU and two refinements).
 
@@ -714,13 +784,13 @@ def _direct(MT: torch.Tensor, rhs: torch.Tensor, diag64: torch.Tensor | None, ke
     """
     if MT.dtype == torch.float64 or (MT.shape[-1] <= DIRECT64_MAX_N
                                      and MT.shape[0] * MT.shape[-1] ** 2 * 8 <= DIRECT64_MAX_BYTES):
-        return torch.linalg.solve(_system64(MT, diag64), rhs.unsqueeze(-1)).squeeze(-1)
+        return _solve(_system64(MT, diag64), rhs.unsqueeze(-1)).squeeze(-1)
     A = _system(MT, diag64)
-    LU, piv, info = torch.linalg.lu_factor_ex(A)
-    x = torch.linalg.lu_solve(LU, piv, rhs.to(torch.float32).unsqueeze(-1)).squeeze(-1).to(_F64)
+    LU, piv, info = _lu_factor_ex(A)
+    x = _lu_solve(LU, piv, rhs.to(torch.float32).unsqueeze(-1)).squeeze(-1).to(_F64)
     for _ in range(2):
         r = residual(MT, x, rhs, diag64, kern)
-        x = x + torch.linalg.lu_solve(LU, piv, r.to(torch.float32).unsqueeze(-1)).squeeze(-1).to(_F64)
+        x = x + _lu_solve(LU, piv, r.to(torch.float32).unsqueeze(-1)).squeeze(-1).to(_F64)
     # A zero pivot gives inf or NaN without an error: these cases get the float64 LU.
     bad_mask = (info != 0) | ~torch.isfinite(x).all(dim=1)
     pending = _DEFERRED_DIRECT.get()
@@ -729,7 +799,7 @@ def _direct(MT: torch.Tensor, rhs: torch.Tensor, diag64: torch.Tensor | None, ke
         return x
     bad = torch.nonzero(bad_mask).flatten()
     if bad.numel():
-        x[bad] = torch.linalg.solve(_system64(MT[bad], None if diag64 is None else diag64[bad]),
+        x[bad] = _solve(_system64(MT[bad], None if diag64 is None else diag64[bad]),
                                     rhs[bad].unsqueeze(-1)).squeeze(-1)
     return x
 
@@ -907,7 +977,7 @@ def llt_terms(dl: DeviceLattice, md: dict, Dfs: torch.Tensor, V: torch.Tensor,
         rp = np.zeros(3) if ref_point is None else np.asarray(ref_point, dtype=float)
         launch(dl.k.llt_rhs_rates, (K, n), [
             view(Dfs.contiguous(), wp.vec3d), view(V.contiguous(), wp.float64),
-            view(omega.contiguous(), wp.vec3d), wp.vec3d(*rp),
+            view(omega.contiguous(), wp.vec3d), vec3(dl.k, rp),
             cview(md, "p34", wp.vec3d), cview(md, "dl", wp.vec3d), cview(md, "normal", wp.vec3d),
             cview(md, "area", wp.float64), cview(md, "a0", wp.float64), cview(md, "alpha_L0", wp.float64),
             view(diag, wp.float64), view(rhs, wp.float64), view(scale, wp.float64),
@@ -955,11 +1025,11 @@ def newton_solve(JT: torch.Tensor, rhs: torch.Tensor, kern, refine: int | None =
     """
     if refine is None:
         refine = 2 if JT.dtype == torch.float64 else 0
-    LU, piv, info = torch.linalg.lu_factor_ex(JT.transpose(1, 2).to(torch.float32))
-    x = torch.linalg.lu_solve(LU, piv, rhs.to(torch.float32).unsqueeze(-1)).squeeze(-1).to(_F64)
+    LU, piv, info = _lu_factor_ex(JT.transpose(1, 2).to(torch.float32))
+    x = _lu_solve(LU, piv, rhs.to(torch.float32).unsqueeze(-1)).squeeze(-1).to(_F64)
     for _ in range(refine):
         r = residual(JT, x, rhs, None, kern)
-        x = x + torch.linalg.lu_solve(LU, piv, r.to(torch.float32).unsqueeze(-1)).squeeze(-1).to(_F64)
+        x = x + _lu_solve(LU, piv, r.to(torch.float32).unsqueeze(-1)).squeeze(-1).to(_F64)
     bad = (info != 0) | ~torch.isfinite(x).all(dim=1)
     return x, bad
 
@@ -1682,7 +1752,7 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
     if has_rates:
         launch(k.loads_strip_rates, (K, n_s), [
             view(G.contiguous(), wp.float64), view(vm, v3), view(vla, v3), view(vlb, v3), 1 if use_leg else 0,
-            w_D, w_V, w_rho, view(omega.contiguous(), wp.vec3d), wp.vec3d(*rp),
+            w_D, w_V, w_rho, view(omega.contiguous(), wp.vec3d), vec3(k, rp),
             cview(lt, "l_vec", v3), cview(lt, "mid", v3), cview(geo, "lega", v3), cview(geo, "legb", v3),
             cview(geo, "nlega", v3), cview(geo, "nlegb", v3),
             cview(geo, "lmida", v3), cview(geo, "lmidb", v3), int(n_c),
@@ -1694,7 +1764,7 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
     else:
         launch(k.loads_strip, (K, n_s), [
             view(G.contiguous(), wp.float64), view(vm, v3), view(vla, v3), view(vlb, v3), 1 if use_leg else 0,
-            w_D, w_V, w_rho, wp.vec3d(*rp),
+            w_D, w_V, w_rho, vec3(k, rp),
             cview(lt, "l_vec", v3), cview(lt, "mid", v3), cview(geo, "lega", v3), cview(geo, "legb", v3),
             cview(geo, "nlega", v3), cview(geo, "nlegb", v3),
             cview(geo, "lmida", v3), cview(geo, "lmidb", v3), int(n_c),

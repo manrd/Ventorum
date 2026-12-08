@@ -117,12 +117,9 @@ def _warp_ok() -> bool:
     if _warp_state is None:
         ok = False
         if _HAVE_TORCH and torch.cuda.is_available():
-            try:
-                import warp  # noqa: F401
+            from ventorum import gpu
 
-                ok = True
-            except ImportError:
-                ok = False
+            ok = gpu.warp_available()
         _warp_state = ok
     return _warp_state
 

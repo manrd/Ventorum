@@ -423,6 +423,8 @@ def _measure_panel3d(quick: bool, say) -> tuple[dict[str, Any], dict[str, Any]]:
         return {}, {"skipped": "quick mode"}
     if not gpu.available():
         return {}, {"skipped": "GPU is not available"}
+    if not gpu.has_kernels("panel3d"):
+        return {}, {"skipped": gpu.kernels_reason("panel3d")}
     try:
         import numba  # noqa: F401 - the measured CPU backend is required
     except ImportError:
