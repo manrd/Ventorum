@@ -2460,6 +2460,7 @@ def _build_lattice(
         undeflected = (a.copy(), b.copy(), te_l.copy(), te_r.copy(), cp.copy())
         mid_undeflected = None if mid_a is None else (mid_a.copy(), mid_b.copy())
         strip_surf = cat["surface"].astype(int)
+        hinge_points: dict[tuple[int, float], np.ndarray] = {}
 
         def hinge_point(s: int, side: int, h: float) -> np.ndarray:
             # Hinge point [m] at fraction h of the left (0) or right (1) edge
@@ -2471,8 +2472,17 @@ def _build_lattice(
             si = int(strip_surf[s])
             frame = camber_frames[si]
             e = s - surfaces[si].strips.start + side
-            return (frame["le"][e] + h * (frame["te"][e] - frame["le"][e])
-                    + _joined_camber_offset(camber_frames, si, e, np.array(h)))
+            key = (si, h)
+            if key not in hinge_points:
+                # Evaluate the former per-edge mean-line calls together.
+                # Keep the one-member mean and the joined-edge mean order.
+                z = _mean_line_at(frame["sections"], frame["lines"], np.abs(frame["eta"]), np.asarray(h))
+                offsets = frame["chord"][:, None] * z[:, None] * frame["normal"]
+                offsets = np.mean(offsets[None, ...], axis=0)
+                for edge in frame["joined"]:
+                    offsets[edge] = _joined_camber_offset(camber_frames, si, edge, np.array(h))
+                hinge_points[key] = frame["le"] + h * (frame["te"] - frame["le"]) + offsets
+            return hinge_points[key][e]
 
         def unit(v: np.ndarray) -> np.ndarray:
             n = float(np.linalg.norm(v))
@@ -2553,39 +2563,39 @@ def _build_lattice(
             H_f = H_l + f_cp * (H_r - H_l)
             ax_f = unit(ax_l + f_cp * (ax_r - ax_l))
             d_f = d_l + f_cp * (d_r - d_l)
-            for k in range(n_chord):
-                x0_k = strip_xi_arr[s, k]
-                dx_k = strip_xi_arr[s, k + 1] - x0_k
-                xb_k = x0_k + 0.25 * dx_k
-                xc_k = xb_k + 0.5 * dx_k * claf[s]
-                p_idx = s * n_chord + k
-                for points, fraction, H, ax, dd in ((a, xb_k, H_l, ax_l, d_l), (b, xb_k, H_r, ax_r, d_r),
-                                                    (cp, xc_k, H_f, ax_f, d_f)):
-                    if fraction > h and dd != 0.0:
-                        points[p_idx:p_idx + 1] = _rotate_flap_points(points[p_idx:p_idx + 1], H, ax, dd)
-                if mid_a is not None:
-                    # The mean-surface node aft of the hinge turns with the flap.
-                    x1_k = strip_xi_arr[s, k + 1]
-                    if k < n_chord - 1:
-                        xm_k = 0.5 * (xb_k + x1_k + 0.25 * (strip_xi_arr[s, k + 2] - x1_k))
-                    else:
-                        xm_k = xb_k + 0.5 * dx_k
-                    for side, points, H, ax, dd in ((0, mid_a, H_l, ax_l, d_l), (1, mid_b, H_r, ax_r, d_r)):
-                        # A node of a common node set has its own chord fraction.
-                        xm_side = xm_k
-                        if mid_frac is not None and np.isfinite(mid_frac[p_idx, side]):
-                            xm_side = mid_frac[p_idx, side]
-                        if xm_side > h and dd != 0.0:
-                            points[p_idx:p_idx + 1] = _rotate_flap_points(points[p_idx:p_idx + 1], H, ax, dd)
-                if x0_k >= h - 1e-12 and d_f != 0.0:
-                    normal_bc[p_idx] = _rotate(normal_bc[p_idx:p_idx + 1], ax_f[None, :], d_f)[0]
-                # The chordwise legs of the panels ahead of the hinge follow
-                # the deflected mean surface: bound point, hinge point of the
-                # strip edge, deflected trailing edge. The node is there also
-                # at zero deflection (on the straight leg), so the loads and
-                # their derivatives are continuous in the deflection.
-                if xb_k <= h:
-                    leg_kinks[p_idx] = (H_l, H_r)
+            # Turn all chordwise points of this strip together. The former
+            # panel loop used these same fractions and arithmetic order.
+            x0_s = strip_xi_arr[s, :-1]
+            dx_s = strip_xi_arr[s, 1:] - x0_s
+            xb_s = x0_s + 0.25 * dx_s
+            xc_s = xb_s + 0.5 * dx_s * claf[s]
+            panels = s * n_chord + np.arange(n_chord)
+            for points, fractions, H, ax, dd in ((a, xb_s, H_l, ax_l, d_l), (b, xb_s, H_r, ax_r, d_r),
+                                                (cp, xc_s, H_f, ax_f, d_f)):
+                selected = panels[fractions > h]
+                if selected.size and dd != 0.0:
+                    points[selected] = _rotate_flap_points(points[selected], H, ax, dd)
+            if mid_a is not None:
+                # Turn the mean-surface nodes aft of the hinge, including
+                # the separate fractions of nodes in a common node set.
+                xm_s = np.empty(n_chord)
+                x1_s = strip_xi_arr[s, 1:-1]
+                xm_s[:-1] = 0.5 * (xb_s[:-1] + x1_s + 0.25 * (strip_xi_arr[s, 2:] - x1_s))
+                xm_s[-1] = xb_s[-1] + 0.5 * dx_s[-1]
+                for side, points, H, ax, dd in ((0, mid_a, H_l, ax_l, d_l), (1, mid_b, H_r, ax_r, d_r)):
+                    xm_side = xm_s
+                    if mid_frac is not None:
+                        common = mid_frac[panels, side]
+                        xm_side = np.where(np.isfinite(common), common, xm_s)
+                    selected = panels[xm_side > h]
+                    if selected.size and dd != 0.0:
+                        points[selected] = _rotate_flap_points(points[selected], H, ax, dd)
+            selected = panels[x0_s >= h - 1e-12]
+            if selected.size and d_f != 0.0:
+                normal_bc[selected] = _rotate(normal_bc[selected], ax_f[None, :], d_f)
+            # Keep hinge nodes ahead of the hinge also at zero deflection.
+            for p_idx in panels[xb_s <= h]:
+                leg_kinks[p_idx] = (H_l, H_r)
             # The surface edge arrays keep the reference geometry used by
             # the core-group rule.
             if d_l != 0.0:
@@ -2734,37 +2744,19 @@ def _build_lattice(
             normal = normal.copy()
             n_p = panel_strip.size
             for s, (ax_l, d_l, ax_r, d_r, h) in edge_turn.items():
-                xb_s = [strip_xi_arr[s, k] + 0.25 * (strip_xi_arr[s, k + 1] - strip_xi_arr[s, k])
-                        for k in range(n_chord)]
-                for k in range(n_chord):
-                    p_idx = s * n_chord + k
-                    # On a strip with geometric camber every panel has a
-                    # mean-surface node (on the last panel between the bound
-                    # point and the trailing edge, see _leg_nodes).
-                    chained = bool(curved[s])
-                    # Rows 0, 1 are the forward segments of the legs (bound
-                    # point to the first node), rows 2, 3 the aft segments
-                    # (first node to the end of the leg), see leg_segments
-                    # and _leg_nodes. A segment turns when it lies aft of
-                    # the hinge. Aft panel: the forward segments, and on a
-                    # chain also the aft segments (mean-surface node to the
-                    # next bound point or to the trailing edge; without a
-                    # chain the aft segments have zero length). Panel ahead
-                    # of the hinge: the aft
-                    # segments only when the first node is the hinge point.
-                    # On a chain that is only the last panel ahead of the
-                    # hinge: the panels ahead of it have a mean-surface node
-                    # ahead of the hinge, and their legs stay.
-                    if xb_s[k] > h:
-                        rows = ((0, ax_l, d_l), (1, ax_r, d_r)) + (((2, ax_l, d_l), (3, ax_r, d_r)) if chained else ())
-                    elif chained and k < n_chord - 1 and xb_s[k + 1] <= h:
-                        rows = ()
-                    else:
-                        rows = ((2, ax_l, d_l), (3, ax_r, d_r))
-                    for r, ax, dd in rows:
-                        if dd != 0.0:
-                            i = r * n_p + p_idx
-                            normal[i] = _rotate(normal[i:i + 1], ax[None, :], dd)[0]
+                # Batch the former per-panel normal turns by segment row.
+                # Rows 0, 1 run from the bound point to the first node.
+                # Rows 2, 3 run from that node to the end of the leg.
+                xb_s = strip_xi_arr[s, :-1] + 0.25 * np.diff(strip_xi_arr[s])
+                forward = xb_s > h
+                aft = np.ones(n_chord, dtype=bool) if curved[s] else ~forward
+                if curved[s]:
+                    aft[:-1] &= forward[:-1] | (xb_s[1:] > h)
+                for r, ax, dd, mask in ((0, ax_l, d_l, forward), (1, ax_r, d_r, forward),
+                                        (2, ax_l, d_l, aft), (3, ax_r, d_r, aft)):
+                    indices = r * n_p + s * n_chord + np.flatnonzero(mask)
+                    if indices.size and dd != 0.0:
+                        normal[indices] = _rotate(normal[indices], ax[None, :], dd)
             lattice.geom_cache["leg_force_rules"] = (normal, scale, kind)
         else:
             leg_force_rules(lattice)
