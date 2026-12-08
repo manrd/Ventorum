@@ -327,12 +327,14 @@ def _recover_xi(lattice: Any, aircraft: Any = None) -> np.ndarray:
         for k, v in enumerate(_strip_controls(aircraft, lattice)):
             if v is not None and v[1] is not None:
                 hinge[k] = float(v[1])
-        # The strips of a join outside its control have the hinge node of
-        # that control too (see ventorum.geometry.controls.ControlJoinField).
+        # A join outside its control has that control's hinge node too.
+        # A neutral neighbour retains its own chordwise nodes, even when
+        # the seal turns them about the active hinge.
         field = lattice.geom_cache.get("flap_field")
         if field is not None:
             for k in np.flatnonzero(np.isfinite(field["hinge"])):
-                hinge[int(k)] = float(field["hinge"][k])
+                if hinge[int(k)] is None:
+                    hinge[int(k)] = float(field["hinge"][k])
     bases = [_chordwise_fractions(n_c, "uniform"), _chordwise_fractions(n_c, "cosine")]
     for s in range(n_s):
         for base in bases:
@@ -450,11 +452,15 @@ def _control_maps(aircraft: Any, lattice: Any, xi: np.ndarray, names: list[str],
         # it within the round-off, far below the panel size.
         kh = 1 + int(np.argmin(np.abs(xi[k, 1:n_chord] - float(hinge[row]))))
         tol = _XI_NODE_RTOL * float(np.min(np.diff(xi[k])))
-        if abs(float(xi[k, kh]) - float(hinge[row])) > tol:
+        own = per_strip[k]
+        sealed = own is not None and own[1] != float(hinge[row])
+        if not sealed and abs(float(xi[k, kh]) - float(hinge[row])) > tol:
             raise RuntimeError(
                 f"Strip {k}: no chordwise node of the lattice is at the effective hinge fraction "
                 f"{float(hinge[row]):.15g} (nearest {float(xi[k, kh]):.15g}).")
-        for j in range(kh, n_chord):
+        # A sealed neutral strip keeps its own hinge node. Its turn can
+        # use its neighbour's hinge, between two of those chordwise nodes.
+        for j in np.flatnonzero(xi[k, :-1] >= float(hinge[row]) - 1e-12):
             panels.append(k * n_chord + j)
             pstrip.append(k)
     aft_edge = _aft_line_ids(field, strips, strip_edges)
@@ -1339,6 +1345,12 @@ def _adjoint_solve(
     outputs that the forward check also compares.
     Returns (values, jacobian, forward_mismatch, n_adjoint).
 
+    At a join between neutral controls, each control partial uses the
+    hinge of that control. If the hinge selection differs from the base
+    lattice, an extra pass uses the limiting branch of that input. The
+    branch has its own production state and forward check. Its leg
+    quadrature can differ from the quadrature at exactly zero deflection.
+
     With ``"planform"`` in *wrt* and a section break that lies exactly on a
     mesh edge (a coincident break), any nonzero change of the span fraction
     of that section moves the edge and changes the neighbour control
@@ -1348,6 +1360,26 @@ def _adjoint_solve(
     that section.
     """
     values, jacobian, worst, n_adj = _adjoint_pass(prep, wrt, make_targets, vectors)
+    prep["control_join_solves"] = 0
+    if "controls" in wrt:
+        from ventorum.sensitivity.topology import _control_join_branches
+
+        for control, active in _control_join_branches(
+                prep["aircraft"], prep["lattice"], prep["settings"], prep["condition"]):
+            # The seal chooses a hinge for each control partial. Evaluate
+            # that branch at zero added angle. As for a coincident section
+            # break, its hinge nodes can change the base leg quadrature.
+            # Use its production state and keep the forward check active.
+            branch = _prepare_case(
+                active, prep["condition"], prep["settings"], prep["axes"],
+                ("controls",), SCALAR_OUTPUTS + vectors,
+                prep["partials"].split(":", 1)[0])
+            prep["control_join_solves"] += 1
+            _, jac_c, worst_c, n_c = _adjoint_pass(branch, ("controls",), make_targets, vectors)
+            worst = max(worst, worst_c)
+            n_adj += n_c
+            for name in jacobian:
+                jacobian[name]["controls"][control] = jac_c[name]["controls"][control]
     if "planform" in wrt:
         model: TorchReference = prep["model"]
         for surf_name, sec in list(model.b.get("_planform", {}).get("coincident", [])):
@@ -2260,6 +2292,7 @@ def gradients(
         values=values, jacobian=jacobian, device=prep["device"],
         precision_primal=prep["precision_primal"], precision_gradient=prep["precision"],
         partials=prep["partials"], forward_mismatch=worst, n_adjoint=n_adj,
+        n_solves=1 + prep.get("control_join_solves", 0),
         symmetric=prep["symmetric"], notes=notes)
 
 

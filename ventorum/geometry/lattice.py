@@ -2083,8 +2083,13 @@ def _build_lattice(
             for k in range(n_r):
                 hc = None
                 for e in (eta_mid[k], eta_e[k], eta_e[k + 1]):
-                    hc = join_field.at(side_sign * float(e))[1]
-                    if hc is not None:
+                    candidate = join_field.at(side_sign * float(e))[1]
+                    if candidate is not None and (hc is None or candidate.deflection != 0.0):
+                        hc = candidate
+                    # A neutral strip can have an edge inside the seal of
+                    # its active neighbour. Use that hinge for its turn.
+                    # Its own chordwise and hinge nodes stay in xi_for_k.
+                    if hc is not None and hc.deflection != 0.0:
                         break
                 if hc is None:
                     continue
