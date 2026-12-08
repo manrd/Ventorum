@@ -29,7 +29,7 @@ a minor version can change a public interface.
 - When the stall check of a time history lowers the trust score, the uncertainty bands now follow the new score.
 - The wake core cache of the time march keeps only the full wake chunks and the partial chunk of the current
   step, under the byte cap of the module caches. Before, a long march on a mesh with several surfaces could
-  hold more than 1 GB.
+  hold a large amount of memory.
 
 - Trust change only: `time_response`, `free_flight`, their batch variants and `indicial_response` apply the steady
   section-stall limits to the worst stored time step and name its time; coefficients are unchanged.
