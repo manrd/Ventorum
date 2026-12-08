@@ -996,6 +996,11 @@ def _tile_wake_rc(rc_wake: np.ndarray | float, n_chunk: int) -> np.ndarray | flo
     return np.tile(arr, (1, n_chunk))
 
 
+def _prepared_core_bytes(block: _PreparedRingCore) -> int:
+    """Return the bytes of the arrays of one prepared core block."""
+    return sum(int(getattr(arr, "nbytes", 0)) for arr in (block.rc, block.packed) if arr is not None)
+
+
 class _WakeCoreCache:
     """Cache fixed wake radii [m] and packed squares [m^2] for one march.
 
@@ -1010,17 +1015,31 @@ class _WakeCoreCache:
         self.n_strips = n_strips
         self.backend = backend
         self._blocks: dict[tuple[int, int, int, int], _PreparedRingCore] = {}
+        self._bytes = 0
+        self._partial_width = 0
 
     def get(self, rc: np.ndarray | float, n_chunk: int, i0: int, i1: int) -> _PreparedRingCore:
         """Return prepared cores for fixed source *rc* [m] and one block."""
         row0, row1 = (i0, i1) if np.ndim(rc) == 2 else (0, 0)
         key = (id(rc), n_chunk, row0, row1)
-        if key not in self._blocks:
-            tiled = _tile_wake_rc(_slice_rc_rows(rc, i0, i1), n_chunk)
-            self._blocks[key] = _PreparedRingCore(
-                tiled, i1 - i0, self.n_strips * n_chunk, backend=self.backend,
-            )
-        return self._blocks[key]
+        block = self._blocks.get(key)
+        if block is not None:
+            return block
+        tiled = _tile_wake_rc(_slice_rc_rows(rc, i0, i1), n_chunk)
+        block = _PreparedRingCore(tiled, i1 - i0, self.n_strips * n_chunk, backend=self.backend)
+        # Full wake chunks repeat over all steps. The last partial chunk
+        # repeats over the coupling iterations of one step and changes width
+        # at the next step: keep only the partial width of the current step.
+        # The byte cap bounds the memory of 2-D (per target row) radii.
+        if n_chunk != _WAKE_ROW_CHUNK and n_chunk != self._partial_width:
+            for old_key in [k for k in self._blocks if k[1] == self._partial_width]:
+                self._bytes -= _prepared_core_bytes(self._blocks.pop(old_key))
+            self._partial_width = n_chunk
+        size = _prepared_core_bytes(block)
+        if self._bytes + size <= _MAX_CACHE_BYTES:
+            self._blocks[key] = block
+            self._bytes += size
+        return block
 
     def reuse(self, old: np.ndarray | float, new: np.ndarray | float) -> np.ndarray | float:
         """Reuse equal rebuilt load radii [m]; discard blocks when target rows change."""
@@ -1028,6 +1047,7 @@ class _WakeCoreCache:
             if np.array_equal(old, new):
                 return old
             self._blocks = {key: value for key, value in self._blocks.items() if key[0] != id(old)}
+            self._bytes = sum(_prepared_core_bytes(value) for value in self._blocks.values())
         return new
 
 
@@ -3189,6 +3209,7 @@ class _TimeDomainStepper:
     def release_gpu(self) -> int:
         """Clear CPU core caches, release CUDA tensors and return freed CUDA bytes [B]."""
         self._wake_core_cache._blocks.clear()
+        self._wake_core_cache._bytes = 0
         if self._gpu_state is None:
             return 0
         from ventorum.gpu import ring_kernels as RK

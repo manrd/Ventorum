@@ -1014,6 +1014,21 @@ def _surface_mesh_eta(
     return _surface_eta(surf, int(n_sp), spacing)
 
 
+#: Hinge fractions [-] closer than this are one hinge on a shared strip.
+_SAME_HINGE_TOL = 1e-9
+
+#: Largest chordwise panel count [-] that the shared-hinge advice searches.
+_SHARED_HINGE_MAX_CHORD = 200
+
+
+#: Tolerance [-] in span fraction of the control strip selection of
+#: :func:`_collapsed_control_gap_notes`.
+_CONTROL_GAP_TOL = 1e-9
+
+#: Largest surface panel count [-] that the control-gap advice searches.
+_CONTROL_GAP_MAX_PANELS = 1024
+
+
 def _collapsed_control_gap_notes(
     surf: LiftingSurface,
     eta_e: np.ndarray,
@@ -1030,32 +1045,40 @@ def _collapsed_control_gap_notes(
     notes: list[str] = []
 
     def strips(control: ControlSurface, mids: np.ndarray) -> np.ndarray:
-        return np.flatnonzero((mids >= control.eta_start - 1e-9) & (mids <= control.eta_end + 1e-9))
+        return np.flatnonzero((mids >= control.eta_start - _CONTROL_GAP_TOL) & (mids <= control.eta_end + _CONTROL_GAP_TOL))
 
     for index, inner in enumerate(controls):
         for outer in controls[index + 1:]:
             lo, hi = float(inner.eta_end), float(outer.eta_start)
-            if hi <= lo:
+            # The strip selection below accepts 1e-9 on each side, so a
+            # smaller gap is a touching pair (no strip edge can fall in it).
+            if hi - lo <= 2.0 * _CONTROL_GAP_TOL:
                 continue
             inner_strips, outer_strips = strips(inner, eta_mid), strips(outer, eta_mid)
             if not inner_strips.size or not outer_strips.size:
                 continue  # The existing empty-control check reports this case.
             if inner_strips[-1] + 1 != outer_strips[0]:
                 continue
-            count = len(eta_mid)
-            while True:
-                count += 1
+            found = None
+            for count in range(len(eta_mid) + 1, _CONTROL_GAP_MAX_PANELS + 1):
                 edges, mids = _surface_eta(surf, count, spacing)
                 inner_new, outer_new = strips(inner, mids), strips(outer, mids)
                 if (inner_new.size and outer_new.size and inner_new[-1] + 1 < outer_new[0]
                         and np.any((edges > lo) & (edges < hi))):
+                    found = count
                     break
+            advice = (
+                f"Set this surface's n_panels = {found} ({spacing} spacing) to keep a strip edge "
+                "between the controls and resolve the gap."
+                if found is not None else
+                f"No n_panels up to {_CONTROL_GAP_MAX_PANELS} ({spacing} spacing) resolves the gap: "
+                "make the controls touch, or make the gap wider."
+            )
             notes.append(
                 f"[{surf.name}] control gap between {inner.name!r} and {outer.name!r} "
                 f"(eta gap = {hi - lo:.6g}, span gap = {(hi - lo) * surf.semi_span:.6g} m) "
                 f"closes on the mesh: both edges snap to eta = {eta_e[outer_strips[0]]:.6g}. "
-                f"Set this surface's n_panels = {count} ({spacing} spacing) to keep a strip edge "
-                "between the controls and resolve the gap."
+                + advice
             )
     return notes
 
@@ -1993,21 +2016,27 @@ def _build_lattice(
             for k in k_ctrl:
                 if is_chordwise:
                     other = hinge_controls_for_k[k].get(k_hinge)
-                    if other is not None and other.hinge_x_c != c.hinge_x_c:
+                    if other is not None and abs(other.hinge_x_c - c.hinge_x_c) > _SAME_HINGE_TOL:
                         # A shared strip must keep a separate node for each
                         # distinct hinge. Do not change the requested mesh.
-                        count = n_chord
-                        while True:
-                            count += 1
+                        found = None
+                        for count in range(n_chord + 1, _SHARED_HINGE_MAX_CHORD + 1):
                             candidate = _chordwise_fractions(count, chord_spacing)
                             k1, fits1 = _hinge_node(candidate, other.hinge_x_c)
                             k2, fits2 = _hinge_node(candidate, c.hinge_x_c)
                             if k1 != k2 and fits1 and fits2:
+                                found = count
                                 break
+                        advice = (
+                            f"Use n_chord = {found} ({chord_spacing} spacing) to give each hinge its own node."
+                            if found is not None else
+                            f"No n_chord up to {_SHARED_HINGE_MAX_CHORD} ({chord_spacing} spacing) gives each "
+                            "hinge its own node: give the two controls the same hinge, or move the hinges apart."
+                        )
                         raise InputError(
                             f"Controls {other.name!r} and {c.name!r} on surface {surf.name!r} "
-                            f"need the same chordwise node on a shared strip with n_chord = {n_chord}. "
-                            f"Use n_chord = {count} ({chord_spacing} spacing) to give each hinge its own node."
+                            f"need the same chordwise node on a shared strip with n_chord = {n_chord} "
+                            f"(hinges at x/c = {other.hinge_x_c:.6g} and {c.hinge_x_c:.6g}). " + advice
                         )
                     hinge_controls_for_k[k][k_hinge] = c
                     if ctrl_for_k[k] is None:
