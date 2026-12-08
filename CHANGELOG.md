@@ -15,6 +15,10 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Trust change only: `time_response`, `free_flight`, their batch variants and `indicial_response` apply the steady
+  section-stall limits to the worst stored time step and name its time; coefficients are unchanged.
+- A control gap that closes on the spanwise mesh now gives a note and a `RuntimeWarning` with
+  both control names, the input gap and a computed panel count that resolves it with the same spacing.
 - A malformed thread count in the machine profile (for example `"many"`, infinity, NaN or a boolean in
   `settings.single.<class>.threads` or `settings.batch_threads`) stopped a valid solve with `ValueError` or
   `OverflowError`. It now gives one warning and the default (all cores), as the worker counts of the profile

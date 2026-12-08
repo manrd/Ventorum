@@ -40,6 +40,8 @@ from typing import Any
 
 import numpy as np
 
+from ventorum.aero.loads import prandtl_glauert_beta
+
 from ventorum.core.datatypes import (
     Aircraft,
     FlightCondition,
@@ -536,6 +538,12 @@ def _build_free_flight_result(
         dx_te_ratio=dx_te / resp.dx_w,
         k_values=np.array([0.0], dtype=np.float64),
         wake_chords=MIN_TRUST_WAKE_CHORDS,
+        history_time=resp.time,
+        strip_cl=resp.strip_cl,
+        alpha_eff=(lattice.alpha_L0 + resp.strip_cl / (
+            np.maximum(lattice.a0, 1e-9) / prandtl_glauert_beta([condition])[0]
+        )) if resp.strip_cl is not None else None,
+        airfoils=lattice.airfoils,
     )
 
     wake_note = _initial_wake_note(resp.initial_wake, resp.n_initial_wake, resp.initial_wake_length)
