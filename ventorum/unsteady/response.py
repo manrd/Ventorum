@@ -753,6 +753,7 @@ def _build_time_response_result(
         )) if resp.strip_cl is not None else None,
         airfoils=lattice.airfoils,
         base_totals=base.totals,
+        lattice=lattice,
     )
 
     wake_note = _initial_wake_note(resp.initial_wake, resp.n_initial_wake, resp.initial_wake_length)
@@ -1409,6 +1410,7 @@ def indicial_response(
         ),
         airfoils=lattice.airfoils,
         base_totals=base.totals,
+        lattice=lattice,
     )
 
     notes: list[str] = [
