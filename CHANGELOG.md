@@ -12,6 +12,8 @@ a minor version can change a public interface.
 
 - Performance: the time-domain march reuses tiled wake core radii and their packed
   squares across wake calls and ground images. CPU histories stay bit-identical.
+- Performance: batch chordwise flap rotations, hinge mean-line evaluations and leg-force fold checks
+  in the lattice build. Lattice arrays and warning text stay bit-identical.
 - Performance: the join search of the vortex-lattice leg-force rules tests all candidate leg pairs at once
   (NumPy) instead of one pair at a time in Python. The rules are bit-identical. This step took most of the
   lattice build time of aircraft with controls, and so of control and derivative sweeps.

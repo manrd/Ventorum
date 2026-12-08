@@ -890,38 +890,52 @@ def _leg_force_rules_geometric(lattice: VortexLattice) -> tuple[np.ndarray, np.n
     counts = np.bincount(roots, minlength=n_legs)
     shared = valid & (counts[roots] > 1)
     kind[shared] = LEG_SHARED
-    for r in np.unique(roots[shared]):
-        members = np.flatnonzero(roots == r)
-        u = into[members]
-        fold = 0.0
-        for a in range(members.size):
-            for b in range(a + 1, members.size):
-                # The forward panels of a strip share the aft segment of
-                # their legs (hinge node to trailing edge): copies of one
-                # strip are not a fold.
-                if strip[members[a]] == strip[members[b]]:
-                    continue
-                # Angle between u_a and -u_b (no loss of digits near 0).
-                fold = max(fold, float(np.arctan2(np.linalg.norm(np.cross(u[a], u[b])), -(u[a] @ u[b]))))
-        if fold > LEG_KINK_ROUNDOFF_RAD:
-            kind[members] = LEG_KINK
-            scale[members] = max(0.0, 1.0 - fold / LEG_KINK_BLEND_RAD)
+    # Collect pairs from the former per-group fold loop. Copies of one
+    # strip are not a fold, even when they share the same aft segment.
+    pair_left, pair_right = [], []
+    shared_indices = np.flatnonzero(shared)
+    ordered = shared_indices[np.argsort(roots[shared_indices], kind="stable")]
+    group_sizes = counts[np.unique(roots[shared])]
+    group_starts = np.cumsum(group_sizes) - group_sizes
+    for size in np.unique(group_sizes):
+        members = ordered[group_starts[group_sizes == size, None] + np.arange(size)]
+        a, b = np.triu_indices(size, 1)
+        left, right = members[:, a].ravel(), members[:, b].ravel()
+        keep = strip[left] != strip[right]
+        pair_left.append(left[keep])
+        pair_right.append(right[keep])
+    if pair_left:
+        left, right = np.concatenate(pair_left), np.concatenate(pair_right)
+        u, v = into[left], into[right]
+        cross = np.cross(u, v)
+        # Batched vector products retain the scalar dot-product order.
+        sine = np.sqrt((cross[:, None, :] @ cross[:, :, None])[:, 0, 0])
+        cosine = (u[:, None, :] @ v[:, :, None])[:, 0, 0]
+        angle = np.arctan2(sine, -cosine)
+        fold = np.zeros(n_legs)
+        np.maximum.at(fold, roots[left], angle)
+        folded = shared & (fold[roots] > LEG_KINK_ROUNDOFF_RAD)
+        kind[folded] = LEG_KINK
+        scale[folded] = np.maximum(0.0, 1.0 - fold[roots[folded]] / LEG_KINK_BLEND_RAD)
     # A leg that matches no other leg is free only on a boundary edge of its
     # surface that is not joined. On an interior edge (for example at the end
     # of a control, where the chordwise panels of the two strips differ) it
     # keeps the tangential rule. On a joined edge it keeps the tangential rule
     # too, and the lattice gets a warning.
     unmatched = []
-    for i in np.flatnonzero(valid & (kind == LEG_FREE)):
-        sf = lattice.surfaces[int(surf[i])]
-        e = int(edge[i])
-        if 0 < e < np.asarray(sf.edge_le).shape[0] - 1:
-            kind[i] = LEG_SHARED
-            continue
+    # Classify all free legs of each surface together instead of looking
+    # up its edge arrays once for every leg.
+    for si, sf in enumerate(lattice.surfaces):
+        free = np.flatnonzero(valid & (kind == LEG_FREE) & (surf == si))
+        e = edge[free]
+        interior = (e > 0) & (e < np.asarray(sf.edge_le).shape[0] - 1)
+        kind[free[interior]] = LEG_SHARED
         joined = getattr(sf, "edge_joined", None)
-        if joined is not None and bool(joined[e]):
-            kind[i] = LEG_SHARED
-            unmatched.append(sf.name)
+        if joined is not None:
+            on_join = ~interior & joined[e]
+            if np.any(on_join):
+                kind[free[on_join]] = LEG_SHARED
+                unmatched.append(sf.name)
     if unmatched:
         names = ", ".join(f"'{n}'" for n in sorted(set(unmatched)))
         msg = (f"Joined edges of the surfaces {names} have chordwise legs that do not lie on the legs of the "
