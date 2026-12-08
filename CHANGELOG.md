@@ -10,6 +10,9 @@ a minor version can change a public interface.
 
 ### Changed
 
+- Performance: the join search of the vortex-lattice leg-force rules tests all candidate leg pairs at once
+  (NumPy) instead of one pair at a time in Python. The rules are bit-identical. This step took most of the
+  lattice build time of aircraft with controls, and so of control and derivative sweeps.
 - CI also runs the two airfoil examples. The wheel test checks that both compiled kernel modules have OpenMP and
   runs one vortex-lattice solve with the installed wheel.
 
