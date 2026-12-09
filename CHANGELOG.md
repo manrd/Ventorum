@@ -11,8 +11,10 @@ a minor version can change a public interface.
 ### Documentation
 
 - Update the front page with current solver and analysis guides, a runnable
-  trust example, reproducible comparison figures, and provisional benchmark
-  data with explicit accuracy and timing limits.
+  trust example, reproducible comparison figures, and benchmark data from a
+  quiet-machine run, with explicit accuracy and timing limits.
+- The verification report prints a percentage that rounds to zero as
+  "+0.000 %" on every platform.
 
 ### Added
 
