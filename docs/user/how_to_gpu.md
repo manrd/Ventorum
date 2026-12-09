@@ -1,12 +1,13 @@
 # Run solves on the GPU
 
-Ventorum can solve the vortex lattice and the linear and nonlinear lifting lines on an NVIDIA CUDA GPU. The GPU pipelines solve a batch of flight conditions on one lattice together (the angles of a sweep, the cases of `solve_batch`), and also single solves of large lattices. The equations, the checks and the result objects are the same as on the CPU; see [Solvers](solvers.md).
+Ventorum can solve the vortex lattice and the linear and nonlinear lifting lines on a GPU that PyTorch can use: an NVIDIA GPU (CUDA) or an AMD GPU (ROCm). The GPU pipelines solve a batch of flight conditions on one lattice together (the angles of a sweep, the cases of `solve_batch`), and also single solves of large lattices. The equations, the checks and the result objects are the same as on the CPU; see [Solvers](solvers.md).
 
 ## Requirements
 
-* An NVIDIA GPU with a CUDA driver.
-* PyTorch with CUDA (a dependency of Ventorum; install the CUDA build of PyTorch).
-* NVIDIA Warp: `pip install "ventorum[gpu]"` (or `pip install warp-lang`).
+* A GPU that PyTorch can use, with its driver:
+  * an NVIDIA GPU with a CUDA driver and the CUDA build of PyTorch, or
+  * an AMD GPU with a ROCm build of PyTorch (ROCm on Linux, or the ROCm build of PyTorch for Windows). PyTorch shows a ROCm GPU as a `"cuda"` device.
+* NVIDIA Warp (optional, NVIDIA GPUs only): `pip install "ventorum[gpu]"` (or `pip install warp-lang`). Without Warp, the GPU pipelines use their PyTorch kernels.
 
 Check the machine:
 
@@ -36,6 +37,18 @@ The environment variable `VENTORUM_DEVICE` (`auto`, `cpu`, `gpu`) sets the start
 
 Small solves stay on the CPU: the time to start the GPU work is larger than the gain. A large batch of small cases goes to the GPU: each case has a fixed cost on the CPU. `gpu.info()` shows the active values and if a cost model is present.
 
+## Select the kernel backend
+
+The GPU kernels have two backends with the same results to round-off: NVIDIA Warp (CUDA only) and PyTorch tensor code (any GPU of PyTorch, also AMD GPUs).
+
+```python
+gpu.set_kernel_backend("auto")    # default: the profile value, else Warp when it can run, else PyTorch
+gpu.set_kernel_backend("torch")   # the PyTorch kernels
+gpu.set_kernel_backend("warp")    # the Warp kernels (an error when Warp cannot run)
+```
+
+The environment variable `VENTORUM_GPU_KERNELS` (`auto`, `warp`, `torch`) sets the start value. With `"auto"`, the backend is the value that the tuner stored in the machine profile (key `gpu`, `kernels`): where Warp can run, `ventorum-tune` times sweeps with both backends and stores the faster one. `gpu.info()["kernels"]` shows the active backend, and `gpu.kernel_backend(family)` the backend of one kernel family (`"lattice"`, `"ring"`, `"vjp"`, `"panel3d"`).
+
 ## Select the precision
 
 ```python
@@ -59,7 +72,7 @@ Each result states its device and precision: `result.details["device"]` is `"gpu
 | Linear lifting line | yes | yes |
 | Nonlinear lifting line | yes | yes |
 | Fourier lifting line | no (CPU) | no (CPU) |
-| 3D panel method (`"panel3d"`) | see the guide | yes (assembly with Warp kernels, dense solve with PyTorch; see [the 3D panel guide](how_to_panel3d)) |
+| 3D panel method (`"panel3d"`) | see the guide | yes (assembly with the Warp or PyTorch kernels, dense solve with PyTorch; see [the 3D panel guide](how_to_panel3d)) |
 | Harmonic vortex rings (`dynamic_derivatives`) | the reduced frequencies of one call | yes (see [the dynamic-derivative guide](how_to_dynamic_derivatives)) |
 | Time-domain vortex rings (`time_response`, `free_flight`, `indicial_response`, the batch functions) | the cases of a batch run one after another | yes (see [the time-response guide](how_to_time_response)) |
 

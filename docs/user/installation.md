@@ -15,7 +15,7 @@ pip install -e .
 | OpenMDAO | `pip install -e .[mdo]` | `openmdao` (Apache-2.0), for the OpenMDAO components (`ventorum.mdo`; see [How to use Ventorum in OpenMDAO](how_to_openmdao)) |
 | Study | `pip install -e .[study]` | `jax[cpu]`; no module of the package imports it |
 
-The required dependencies are `numpy`, `scipy`, `matplotlib`, `numba` (compiled CPU kernels), `threadpoolctl` (thread limits of the BLAS and OpenMP pools in the parallel plan) and `torch` (GPU kernels and the GPU pipelines). The GPU pipelines also need the `gpu` extra, an NVIDIA GPU with a CUDA driver and the CUDA build of PyTorch (see [Run solves on the GPU](how_to_gpu)). On a machine with no GPU you can install the smaller CPU build of PyTorch first:
+The required dependencies are `numpy`, `scipy`, `matplotlib`, `numba` (compiled CPU kernels), `threadpoolctl` (thread limits of the BLAS and OpenMP pools in the parallel plan) and `torch` (GPU kernels and the GPU pipelines). The GPU pipelines also need a GPU that PyTorch can use: an NVIDIA GPU with a CUDA driver and the CUDA build of PyTorch, or an AMD GPU with a ROCm build of PyTorch. The `gpu` extra (NVIDIA Warp) is optional and adds the Warp kernels on NVIDIA GPUs (see [Run solves on the GPU](how_to_gpu)). On a machine with no GPU you can install the smaller CPU build of PyTorch first:
 
 ```bash
 pip install torch --index-url https://download.pytorch.org/whl/cpu
