@@ -644,29 +644,18 @@ def _wake_normal_rhs_gpu(
     ground: GroundPlane | None,
     precision: str,
 ) -> Any:
-    """Return CUDA wake normal velocity [m/s] at *cp_g* from the first *n_active* wake rows."""
+    """Return CUDA wake normal velocity [m/s] at *cp_g* from the first *n_active* wake rows.
+
+    The normal velocity is the dot product of the normals with the fused
+    strength-weighted wake velocity sum (:func:`_wake_velocity_at_gpu`). The
+    ``(M, N)`` normal influence matrix of the wake is not made.
+    """
     import torch
 
-    from ventorum.gpu import ring_kernels as RK
-
-    vn_g = torch.zeros(int(cp_g.shape[0]), dtype=torch.float64, device=cp_g.device)
-    for r0 in range(0, n_active, _WAKE_ROW_CHUNK):
-        r1 = min(n_active, r0 + _WAKE_ROW_CHUNK)
-        n_chunk = r1 - r0
-        wc = wake_corners_g[r0:r1].reshape(-1, 4, 3).contiguous()
-        wg = wake_gamma_g[r0:r1].reshape(-1)
-        rc_c = _tile_wake_rc_gpu(rc_wake_g, n_chunk)
-        A_w = RK.ring_normal_influence_gpu(
-            cp_g,
-            normal_bc_g,
-            wc,
-            rc_c,
-            ground=ground,
-            precision=precision,
-            out_tensor=True,
-        ).to(torch.float64)
-        vn_g = vn_g + A_w @ wg
-    return vn_g
+    v_g = _wake_velocity_at_gpu(
+        cp_g, wake_corners_g, wake_gamma_g, n_active, rc_wake_g, ground=ground, precision=precision,
+    )
+    return torch.einsum("mi,mi->m", v_g, normal_bc_g.to(torch.float64))
 
 
 def _wake_velocity_at_gpu(

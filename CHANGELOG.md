@@ -15,6 +15,8 @@ a minor version can change a public interface.
 - Performance: the GPU time march sums the circulation-weighted ring velocities of the wake and the
   bound rings in fused Warp kernels (float64 and float32). One launch covers all active wake rows and
   all points, so the march makes no per-ring velocity tensor and has much less host overhead per step.
+  The wake normal velocity of the right-hand side is the normal component of the same fused sum, so
+  the march also makes no wake normal influence matrix.
 - Performance: the time-domain march reuses tiled wake core radii and their packed
   squares across wake calls and ground images. CPU histories stay bit-identical.
 - Performance: batch chordwise flap rotations, hinge mean-line evaluations and leg-force fold checks

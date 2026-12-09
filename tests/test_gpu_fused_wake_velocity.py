@@ -184,6 +184,20 @@ def _old_wake_velocity_at_gpu(P_g, wake_corners_g, wake_gamma_g, n_active, rc_wa
     return v_out_g
 
 
+def _old_wake_normal_rhs_gpu(cp_g, normal_bc_g, wake_corners_g, wake_gamma_g, n_active, rc_wake_g, *,
+                             ground, precision):
+    vn_g = torch.zeros(int(cp_g.shape[0]), dtype=torch.float64, device=cp_g.device)
+    for r0 in range(0, n_active, td._WAKE_ROW_CHUNK):
+        r1 = min(n_active, r0 + td._WAKE_ROW_CHUNK)
+        wc = wake_corners_g[r0:r1].reshape(-1, 4, 3).contiguous()
+        wg = wake_gamma_g[r0:r1].reshape(-1)
+        rc_c = td._tile_wake_rc_gpu(rc_wake_g, r1 - r0)
+        A_w = RK.ring_normal_influence_gpu(cp_g, normal_bc_g, wc, rc_c, ground=ground, precision=precision,
+                                           out_tensor=True).to(torch.float64)
+        vn_g = vn_g + A_w @ wg
+    return vn_g
+
+
 def _case(kind: str, ground: bool):
     lattice_cache.clear()
     wing = vt.LiftingSurface(
@@ -239,6 +253,7 @@ def test_gpu_histories_match_tensor_path(gpu_device, precision, kind, ground, mo
     with monkeypatch.context() as patch:
         patch.setattr(td, "_bound_velocity_at_gpu", _old_bound_velocity_at_gpu)
         patch.setattr(td, "_wake_velocity_at_gpu", _old_wake_velocity_at_gpu)
+        patch.setattr(td, "_wake_normal_rhs_gpu", _old_wake_normal_rhs_gpu)
         expected = dict(_history_arrays(_case(kind, ground)))
     assert actual.keys() == expected.keys()
     tol = 1e-12 if precision == "float64" else TOL["float32"]
@@ -273,3 +288,30 @@ def test_march_helpers_make_no_full_tensor(gpu_device, monkeypatch):
     for a, e in ((got, expected), (got_b, expected_b)):
         e = e.cpu().numpy()
         assert float(np.max(np.abs(a.cpu().numpy() - e))) <= 1e-12 * float(np.max(np.abs(e)))
+
+
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.parametrize("rc_mode", ["scalar", "strip", "point"])
+@pytest.mark.parametrize("with_ground", [False, True])
+def test_wake_normal_rhs_equals_normal_influence_path(gpu_device, precision, rc_mode, with_ground, monkeypatch):
+    """The wake normal velocity from the fused sum equals the normal influence matrix path."""
+    rng = np.random.default_rng(11)
+    n_rows, n_s, m = 9, 4, 13
+    base = rng.normal(scale=0.3, size=(n_rows, n_s, 4, 3)) + np.array([3.0, 0.0, 1.0])
+    wake = torch.as_tensor(base, device="cuda")
+    wgam = torch.as_tensor(rng.normal(size=(n_rows, n_s)), device="cuda")
+    cp = torch.as_tensor(rng.normal(size=(m, 3)), device="cuda")
+    nrm = rng.normal(size=(m, 3))
+    nrm = torch.as_tensor(nrm / np.linalg.norm(nrm, axis=1)[:, None], device="cuda")
+    rc = {"scalar": 0.02,
+          "strip": torch.as_tensor(rng.uniform(0.01, 0.03, size=n_s), device="cuda"),
+          "point": torch.as_tensor(rng.uniform(0.01, 0.03, size=(m, n_s)), device="cuda")}[rc_mode]
+    ground = GroundPlane(normal=np.array([0.0, 0.0, 1.0]), offset=-2.0) if with_ground else None
+    monkeypatch.setattr(td, "_WAKE_ROW_CHUNK", 2)
+    expected = _old_wake_normal_rhs_gpu(cp, nrm, wake, wgam, 7, rc, ground=ground, precision=precision)
+    got = td._wake_normal_rhs_gpu(cp, nrm, wake, wgam, 7, rc, ground=ground, precision=precision)
+    e = expected.cpu().numpy()
+    scale = float(np.max(np.abs(e)))
+    err = float(np.max(np.abs(got.cpu().numpy() - e))) / scale
+    print(f"normal rhs {precision} {rc_mode} ground={with_ground}: error / scale={err:.3e}")
+    assert err <= (1e-12 if precision == "float64" else TOL["float32"])
