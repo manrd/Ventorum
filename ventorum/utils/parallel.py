@@ -10,8 +10,12 @@
 :func:`plan_parallel` decides how many workers to use and how many kernel
 threads each worker gets. It uses the tuned values of the machine profile
 (see :mod:`ventorum.hardware`) when one matches this machine, and the
-built-in defaults otherwise. The product of workers and threads per worker
-never exceeds the number of cores.
+built-in defaults otherwise. With ``n_jobs`` "auto", "max" or -1, the
+product of workers and threads per worker never exceeds the number of
+cores. An explicit integer ``n_jobs`` gives that many workers (at most one
+per task); up to the number of cores the same rule holds. A larger integer
+is the exception: each worker then gets one thread, and the product is
+larger than the number of cores.
 """
 
 from __future__ import annotations

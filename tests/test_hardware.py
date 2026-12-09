@@ -54,14 +54,33 @@ def test_profile_file_does_not_store_the_machine_identity(config_dir):
 
 
 def test_plan_never_oversubscribes_the_cores(config_dir):
+    """Automatic plans keep workers times threads at or below the core count."""
     cores = par.cpu_cores()
-    for n_jobs in ("auto", 1, 2, -1, "max", 64):
+    for n_jobs in ("auto", -1, "max"):
         for n_panels in (None, 100, 1000, 5000):
             p = par.plan_parallel(50, n_panels, n_jobs)
-            assert 1 <= p.workers <= max(cores, 1) or n_jobs == 64
-            assert p.workers * p.threads_per_worker <= max(cores, p.workers)
+            assert 1 <= p.workers <= max(cores, 1)
+            assert p.workers * p.threads_per_worker <= max(cores, 1)
     with pytest.raises(ValueError):
         par.plan_parallel(4, 100, 0)
+
+
+@pytest.mark.parametrize("cores", [1, 2, 8])
+def test_explicit_worker_count_is_the_documented_exception(config_dir, monkeypatch, cores):
+    """An explicit n_jobs gives that many workers, at most one per task.
+
+    Up to the core count the product stays at or below the cores; above it
+    each worker gets one thread (the documented exception).
+    """
+    monkeypatch.setattr(par, "cpu_cores", lambda: cores)
+    for n_jobs in (1, 2, cores, cores + 1, 64):
+        for n_tasks in (1, 10, 100):
+            p = par.plan_parallel(n_tasks, 1000, n_jobs)
+            assert p.workers == min(n_jobs, n_tasks)
+            if p.workers <= cores:
+                assert p.workers * p.threads_per_worker <= cores
+            else:
+                assert p.threads_per_worker == 1
 
 
 def test_no_nested_pools_inside_a_worker(config_dir):

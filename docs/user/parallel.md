@@ -7,7 +7,7 @@ Ventorum uses all the cores of the machine with no manual tuning, at two levels:
 | Inside one case | The compiled vortex kernels (Cython or Numba, as the tuner selects) run on several threads | Ventorum: the tuned thread count of the machine, else all cores |
 | Across cases | Independent cases (sweep angles, batch cases, ground-effect grids, instances) run side by side | Ventorum: the tuned plan, else a default by case size |
 
-The product of the cases in parallel and the threads per case never exceeds the number of cores. A case that runs inside a worker never starts a second pool. Inside a solve, the BLAS library runs on one thread, so that it does not compete with the kernel threads.
+With `n_jobs` `"auto"`, `"max"` or `-1`, the product of the cases in parallel and the threads per case never exceeds the number of cores. An explicit integer `n_jobs` runs that many cases in parallel (at most one worker per case). Up to the number of cores the same rule holds. A larger integer is the exception: each case then gets one kernel thread, and the product is larger than the number of cores. A case that runs inside a worker never starts a second pool. Inside a solve, the BLAS library runs on one thread, so that it does not compete with the kernel threads.
 
 ## Tuning
 

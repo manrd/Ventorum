@@ -89,20 +89,22 @@ histories, including the starting wake, are timed. The default full run uses
 proportional surface allocation. Quick mode uses 64 steps and 4 by 8.
 The prescribed wake has no roll-up. A failed coupling step gets no time.
 
-The hero uses the geometry assignments of examples/11_trim.py, with deflected
-ailerons, elevator and rudder, added inboard flaps, and NACA 0012 sections.
-It stores the solved bound-lattice coordinates and panel pressure difference
-from the Kutta-Joukowski bound-segment force. The full aircraft includes a
-wing, horizontal tail and fin, with no fuselage model. The renderer has no
-load inset or integrated-coefficient label.
+The hero is the illustration aircraft of hero_aircraft in example_data.py: a
+wing with 6 deg dihedral and a mirrored V-tail, both with NACA 0012 sections.
+The ailerons (antisymmetric), the inboard flaps and the ruddervators deflect
+by 12 deg. Each mirrored surface forms one closed body, so no tail surface
+intersects another one. There is no fuselage model. For Ventorum-VLM,
+hero.json stores the solved bound-lattice coordinates and the panel pressure
+difference from the Kutta-Joukowski bound-segment force.
 
-The same aircraft is submitted to Ventorum-3DP. Its closed horizontal tail
-intersects its closed fin. The solver refuses this geometry, so the current
-data contain the refusal and no 3DP pressure values. No surface is moved and
-no contact check is bypassed. The exporter and renderer support both meshes
-when a valid case is supplied; a separated synthetic test fixture checks that
-path but is never published. Control angles, hinge fractions, transition
-rules and the chosen section shape remain explicit in hero.json.
+The same aircraft is solved with Ventorum-3DP. hero.json stores the
+vertices and the surface Cp of each panel; the renderer draws the upper surface.
+If the panel solver refuses a geometry (for example closed surfaces that
+intersect), the data store the refusal and no 3DP pressure values, and the
+caption says so. No surface is moved and no contact check is bypassed.
+Control angles, hinge fractions, transition rules and the chosen section
+shape remain explicit in hero.json. The renderer has no load inset or
+integrated-coefficient label.
 
 The wake animation uses a tapered, swept wing (gust_wing in example_data.py)
 in the 1-cosine upward gust of examples/14_time_response.py: alpha 3 deg,
