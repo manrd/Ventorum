@@ -24,6 +24,7 @@ INK = "#0B4F8A"
 BLUE = "#3A92D3"
 SKY = "#88C8F0"
 PALE = "#E3F4FE"
+TEAL = "#458887"
 MUTED = "#516878"
 COLORS = {"ventorum": INK, "avl": "#667785", "vspaero": "#458887",
           "aerosandbox": "#9AA9B5", "machupx": "#345D70"}
@@ -277,29 +278,77 @@ def hero_figure(data):
     return fig
 
 
+VIEW = (15.0, -20.0)
+
+
+def wind_axes(points, alpha_deg):
+    """Rotate geometry points [m] (x aft, z up) into wind axes [m].
+
+    The wind x axis is along the free stream and the wind z axis is normal
+    to it, upward. Returns the plot order (y, x, z) for the 3D views.
+    """
+    alpha = np.radians(alpha_deg)
+    points = np.asarray(points, dtype=float)
+    x = points[..., 0] * np.cos(alpha) + points[..., 2] * np.sin(alpha)
+    z = -points[..., 0] * np.sin(alpha) + points[..., 2] * np.cos(alpha)
+    return np.stack([points[..., 1], x, z], axis=-1)
+
+
+def shed_strength(frame):
+    """Return the shed spanwise vortex strength [m^2/s] of each wake ring.
+
+    Wake rows are newest first. The downstream edge of ring row i carries
+    gamma[i] - gamma[i + 1]; the oldest row carries the starting vortex.
+    A positive value is shed while the circulation of the wing increases.
+    """
+    gamma = np.asarray(frame["gamma_m2_s"], dtype=float).reshape(frame["rows"], -1)
+    older = np.vstack([gamma[1:], np.zeros((1, gamma.shape[1]))])
+    return (gamma - older).ravel()
+
+
 def wake_animation(data):
     """Render stored ring snapshots and a linear lift history without a solve."""
     fig = plt.figure(figsize=(12, 5.2), facecolor="white")
     fig.text(0.04, 0.92, "G U S T   R E S P O N S E", color=INK, weight="bold", fontsize=12)
-    fig.text(0.04, 0.87, "Ventorum-VLM / unsteady vortex rings", color=MUTED, fontsize=10)
+    fig.text(0.04, 0.87, "Ventorum-VLM / unsteady vortex rings / wind axes", color=MUTED, fontsize=10)
     ax = fig.add_axes([0, 0.08, 0.79, 0.78], projection="3d")
-    bound = np.asarray(data["bound_vertices_m"])[..., [1, 0, 2]]
+    alpha = data["alpha_deg"]
+    bound = wind_axes(data["bound_vertices_m"], alpha)
     ax.add_collection3d(Poly3DCollection(bound, facecolors=SKY, edgecolors=INK, linewidths=0.45, clip_on=False))
     frames = data["frames"]
-    values = np.concatenate([f["gamma_m2_s"] for f in frames])
-    norm = Normalize(float(values.min()), float(values.max()))
-    cmap = LinearSegmentedColormap.from_list("ventorum_wake", [PALE, SKY, BLUE, INK])
-    wake = Poly3DCollection([], linewidths=0.5, clip_on=False)
+    shed = [shed_strength(f) for f in frames]
+    # The starting vortex (oldest row) saturates the colour scale; leave it out of the limit.
+    inner = np.concatenate([s[:-len(s) // f["rows"]] for s, f in zip(shed, frames) if f["rows"] > 1])
+    limit = float(np.percentile(np.abs(inner), 98)) or 1.0
+    norm = Normalize(-limit, limit)
+    cmap = LinearSegmentedColormap.from_list("ventorum_shed", [TEAL, "#A9D3D2", PALE, SKY, INK])
+    wake = Poly3DCollection([], linewidths=0.35, clip_on=False)
     ax.add_collection3d(wake)
-    points = np.concatenate([f["nodes_m"] for f in frames])[..., [1, 0, 2]]
+    points = np.concatenate([wind_axes(f["nodes_m"], alpha) for f in frames])
     low = np.minimum(points.min(axis=0), bound.reshape(-1, 3).min(axis=0))
     high = np.maximum(points.max(axis=0), bound.reshape(-1, 3).max(axis=0))
-    low -= [0.2, 0.2, 0.5]
-    high += [0.2, 0.2, 0.5]
+    # The gust profile is drawn in the symmetry plane above the wake, 1 m high at the peak,
+    # so that its streamwise position lines up with the wing and the wake in the view.
+    line = np.asarray(data["gust_line_m"], dtype=float)
+    side = 0.0
+    lift_off = high[2] + 0.6
+    gust_scale = 1.0 / data["gust_amplitude_m_s"]
+    # Show the gust from upstream of the wing to the end of the wake.
+    keep = line <= high[1] + 0.5
+    line = line[keep]
+    low[1] = min(low[1], line[0])
+    high[2] = lift_off + 1.0
+    low -= [0.2, 0.2, 0.3]
+    high += [0.2, 0.2, 0.3]
     ax.set(xlim=(low[0], high[0]), ylim=(low[1], high[1]), zlim=(low[2], high[2]))
-    ax.set_box_aspect(high - low, zoom=1.45)
-    ax.view_init(elev=32, azim=-60)
+    ax.set_box_aspect(high - low, zoom=1.65)
+    ax.view_init(elev=VIEW[0], azim=VIEW[1])
     ax.set_axis_off()
+    gust_fill = Poly3DCollection([], facecolors=(*matplotlib.colors.to_rgb(BLUE), 0.16),
+                                 edgecolors="none", clip_on=False)
+    ax.add_collection3d(gust_fill)
+    gust_line, = ax.plot([], [], [], color=BLUE, linewidth=1.4, clip_on=False)
+    gust_label = ax.text(side, 0.0, lift_off + 1.2, "", color=BLUE, fontsize=9, ha="center")
     trace = fig.add_axes([0.79, 0.43, 0.17, 0.22])
     times = np.array([f["time_s"] for f in frames])
     lift = np.array([f["CL"] for f in frames])
@@ -312,25 +361,49 @@ def wake_animation(data):
     trace.grid(color=PALE)
     stamp = fig.text(0.79, 0.73, "", fontsize=14, color=INK)
     cax = fig.add_axes([0.79, 0.23, 0.17, 0.018])
-    cb = fig.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=cmap), cax=cax, orientation="horizontal")
-    cb.set_label("Wake circulation [m²/s]", color=MUTED, fontsize=9)
+    cb = fig.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=cmap), cax=cax, orientation="horizontal",
+                      extend="both")
+    cb.set_label("Shed vortex strength [m²/s]\n+ lift rising / - lift falling", color=MUTED, fontsize=9)
     cb.ax.tick_params(labelsize=8)
     cb.outline.set_visible(False)
-    fig.text(0.04, 0.045, "Inviscid, attached flow | prescribed wake, no roll-up | neutral flap | playback slowed",
-             color=MUTED, fontsize=9)
+    fig.text(0.04, 0.045, "Inviscid, attached flow | prescribed wake, no roll-up | gust profile not to scale "
+             "| playback slowed", color=MUTED, fontsize=9)
 
     def draw(index):
         frame = frames[index]
-        vertices = np.asarray(frame["nodes_m"])[frame["rings"]][..., [1, 0, 2]]
-        colors = cmap(norm(frame["gamma_m2_s"]))
+        vertices = wind_axes(np.asarray(frame["nodes_m"])[frame["rings"]], alpha)
+        colors = cmap(norm(shed[index]))
         wake.set_verts(vertices)
-        wake.set_edgecolors(colors)
-        colors[:, 3] = 0.14
+        colors[:, 3] = 0.85
         wake.set_facecolors(colors)
+        edges = colors.copy()
+        edges[:, :3] = 0.6 * edges[:, :3] + 0.4 * np.array(matplotlib.colors.to_rgb(SKY))
+        edges[:, 3] = 0.6
+        wake.set_edgecolors(edges)
+        w = np.asarray(frame["gust_w_m_s"], dtype=float)[keep] * gust_scale
+        inside = np.flatnonzero(w > 1e-6)
+        if inside.size == 0:
+            gust_fill.set_verts([])
+            gust_line.set_data_3d([], [], [])
+            gust_label.set_text("")
+            history.set_data(times[:index + 1], lift[:index + 1])
+            marker.set_data(times[index:index + 1], lift[index:index + 1])
+            stamp.set_text(f"t = {frame['time_s']:.3f} s")
+            return wake, gust_fill, gust_line, history, marker, stamp
+        span = slice(max(inside[0] - 1, 0), min(inside[-1] + 2, w.size))
+        outline = np.column_stack([np.full(w[span].size, side), line[span], lift_off + w[span]])
+        base = outline[::-1].copy()
+        base[:, 2] = lift_off
+        gust_fill.set_verts([np.vstack([outline, base])])
+        gust_line.set_data_3d(outline[:, 0], outline[:, 1], outline[:, 2])
+        peak = int(np.argmax(w))
+        gust_label.set_position((side, line[peak] if w[peak] > 0.3 else line[span][len(line[span]) // 2]))
+        gust_label.set_3d_properties(lift_off + 1.2, None)
+        gust_label.set_text(f"upward gust, {data['gust_amplitude_m_s']:g} m/s peak")
         history.set_data(times[:index + 1], lift[:index + 1])
         marker.set_data(times[index:index + 1], lift[index:index + 1])
         stamp.set_text(f"t = {frame['time_s']:.3f} s")
-        return wake, history, marker, stamp
+        return wake, gust_fill, gust_line, history, marker, stamp
 
     animation = FuncAnimation(fig, draw, frames=len(frames), interval=1000 / 12, blit=False)
     return fig, animation
@@ -473,10 +546,12 @@ def update_illustration_captions(path, data_dir, only):
                             "The panel solver refuses that geometry; no 3DP pressure result is shown.")
         else:
             caption = (
-                "*Ventorum-VLM unsteady vortex rings on the [gust example](examples/14_time_response.py): "
-                f"AR 6 wing, alpha {data['alpha_deg']:g} deg, {data['V_inf_m_s']:g} m/s, "
-                f"neutral flap; 1-cosine vertical gust of {data['gust_amplitude_m_s']:g} m/s over "
-                f"{data['gust_length_m']:g} m. Wake colours show circulation.*<br>\n"
+                f"*Ventorum-VLM unsteady vortex rings: tapered wing, AR {data['wing']['aspect_ratio']:.1f}, "
+                f"taper {data['wing']['taper_ratio']:g}, leading-edge sweep {data['wing']['sweep_le_deg']:g} deg; "
+                f"alpha {data['alpha_deg']:g} deg, {data['V_inf_m_s']:g} m/s; 1-cosine upward gust of "
+                f"{data['gust_amplitude_m_s']:g} m/s over {data['gust_length_m']:g} m. "
+                "Wind axes. The gust moves with the air, so the wake shed inside it rises. "
+                "Wake colours show the shed vortex strength.*<br>\n"
                 f"*Inviscid, attached flow with a prescribed wake and no roll-up. "
                 f"{len(data['frames'])} stored solver snapshots; playback is slowed. "
                 "[Animation data](docs/_static/readme/data/wake.json); "

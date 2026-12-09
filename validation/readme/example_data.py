@@ -153,8 +153,32 @@ def hero_data(n_chord=20, n_panels=None):
             "converged": bool(result.converged), "panel3d": panel_data}
 
 
+def gust_wing():
+    """Build a tapered, swept wing for the gust animation.
+
+    The mirrored wing has semi-span 3 m, root chord 1.4 m, tip chord
+    0.56 m (taper ratio 0.4) and leading-edge sweep 20 deg. It has no
+    twist, no dihedral and no control surface. The root leading edge is
+    at [0, 0, 0] m.
+
+    Returns
+    -------
+    ventorum.Aircraft
+        Illustration geometry in m with reference values computed. This is
+        not a validation case.
+    """
+    wing = vt.LiftingSurface(
+        name="tapered_wing", semi_span=3.0, sweep_le=np.radians(20.0),
+        sections=[vt.WingSection(y_frac=0.0, chord=1.4),
+                  vt.WingSection(y_frac=1.0, chord=0.56)])
+    aircraft = vt.Aircraft(name="tapered gust wing", surfaces=[wing],
+                           ref_point=np.array([0.5, 0.0, 0.0]))
+    aircraft.compute_reference_values()
+    return aircraft
+
+
 def wake_data(frame_steps=None):
-    """Collect public final-step snapshots of the example's vertical gust.
+    """Collect public final-step snapshots of a wing in a vertical gust.
 
     Parameters
     ----------
@@ -164,17 +188,28 @@ def wake_data(frame_steps=None):
     Returns
     -------
     dict
-        Rounded wake nodes [m], ring indices [-], circulation [m^2/s], time
-        [s] and lift coefficient [-]. Each snapshot comes from a complete
-        public time_response call. No timing or wake reconstruction is used.
+        Rounded wake nodes [m], ring indices [-], wake rows [-],
+        circulation [m^2/s], time [s], lift coefficient [-] and the gust
+        velocity [m/s] along the free-stream line through the origin. Each
+        snapshot comes from a complete public time_response call. The gust
+        samples come from the same gust callable. No timing or wake
+        reconstruction is used.
     """
     from ventorum.unsteady.rings import build_ring_lattice
 
-    example = runpy.run_path(str(ROOT / "examples/14_time_response.py"))
-    aircraft = example["_build_wing"]()
+    aircraft = gust_wing()
     settings = vt.SolverSettings(solver_type="vlm", n_panels=6, n_chord=8, chord_spacing="uniform")
-    condition = vt.FlightCondition(V_inf=25.0, rho=1.225, alpha=np.radians(3.0))
-    gust = vt.one_minus_cosine(amplitude=2.0, length=6.0, direction="vertical", x_front=0.0)
+    alpha = np.radians(3.0)
+    condition = vt.FlightCondition(V_inf=25.0, rho=1.225, alpha=alpha)
+    amplitude, length = 2.0, 6.0
+    gust = vt.one_minus_cosine(amplitude=amplitude, length=length, direction="vertical", x_front=0.0)
+    probe = vt.one_minus_cosine(amplitude=amplitude, length=length, direction="vertical", x_front=0.0,
+                                V_inf=condition.V_inf, condition=condition)
+    # Gust samples on the free-stream line through the origin, x aft, z up.
+    stream = np.array([np.cos(alpha), 0.0, np.sin(alpha)])
+    normal = np.array([-np.sin(alpha), 0.0, np.cos(alpha)])
+    distance = np.linspace(-4.0, 16.0, 201)
+    line = distance[:, None] * stream
     steps = list(range(2, 97, 2)) if frame_steps is None else list(frame_steps)
     frames = []
     with selected_device("cpu"):
@@ -186,14 +221,23 @@ def wake_data(frame_steps=None):
             # Shared nodes keep the JSON compact. Rounding is for display only.
             corners = np.round(result.wake_corners.reshape(-1, 4, 3), 5)
             nodes, indices = np.unique(corners.reshape(-1, 3), axis=0, return_inverse=True)
-            frames.append({"step": step, "time_s": float(result.time[-1]),
+            time = float(result.time[-1])
+            velocity = np.asarray(probe(line, time)) @ normal
+            frames.append({"step": step, "time_s": time,
                            "nodes_m": nodes.tolist(), "rings": indices.reshape(-1, 4).tolist(),
+                           "rows": int(result.gamma_wake.shape[0]),
                            "gamma_m2_s": np.round(result.gamma_wake.ravel(), 5).tolist(),
+                           "gust_w_m_s": np.round(velocity, 5).tolist(),
                            "CL": float(result.CL[-1])})
-    return {"source": "examples/14_time_response.py", "case": "1-cosine vertical gust",
+    span = 2.0 * aircraft.surfaces[0].semi_span
+    return {"source": "validation/readme/example_data.py", "case": "1-cosine vertical gust",
             "solver": "Ventorum-VLM unsteady vortex rings", "wake_model": "prescribed; no roll-up",
-            "alpha_deg": 3.0, "V_inf_m_s": 25.0, "gust_amplitude_m_s": 2.0, "gust_length_m": 6.0,
-            "controls": {"flap_deg": 0.0}, "n_chord": 8, "n_strips": lattice.n_strips,
+            "wing": {"span_m": span, "aspect_ratio": round(span ** 2 / aircraft.S_ref, 3),
+                     "taper_ratio": 0.4, "sweep_le_deg": 20.0},
+            "alpha_deg": 3.0, "V_inf_m_s": condition.V_inf, "gust_amplitude_m_s": amplitude,
+            "gust_length_m": length, "gust_line_m": np.round(distance, 5).tolist(),
+            "axes": "geometry: x aft, y right, z up; wake rows newest first",
+            "n_chord": 8, "n_strips": lattice.n_strips,
             "dt_s": result.dt, "bound_vertices_m": np.round(bound, 5).tolist(),
             "coordinate_decimals": 5, "frames": frames}
 

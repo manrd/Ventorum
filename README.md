@@ -42,10 +42,10 @@ Ventorum is a Python package for wings and aircraft in low-speed flow, in free a
 
 ## Unsteady wake in a gust
 
-![Shed vortex rings coloured by circulation during a vertical gust, with a lift history](docs/_static/readme/wake.gif)
+![Shed vortex rings of a tapered wing coloured by shed vortex strength during an upward gust, with a lift history](docs/_static/readme/wake.gif)
 
 <!-- wake-caption:start -->
-*Ventorum-VLM unsteady vortex rings on the [gust example](examples/14_time_response.py): AR 6 wing, alpha 3 deg, 25 m/s, neutral flap; 1-cosine vertical gust of 2 m/s over 6 m. Wake colours show circulation.*<br>
+*Ventorum-VLM unsteady vortex rings: tapered wing, AR 6.1, taper 0.4, leading-edge sweep 20 deg; alpha 3 deg, 25 m/s; 1-cosine upward gust of 2 m/s over 6 m. Wind axes. The gust moves with the air, so the wake shed inside it rises. Wake colours show the shed vortex strength.*<br>
 *Inviscid, attached flow with a prescribed wake and no roll-up. 48 stored solver snapshots; playback is slowed. [Animation data](docs/_static/readme/data/wake.json); [unsteady scope](docs/user/how_to_time_response.md).*
 <!-- wake-caption:end -->
 

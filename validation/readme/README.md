@@ -104,13 +104,18 @@ when a valid case is supplied; a separated synthetic test fixture checks that
 path but is never published. Control angles, hinge fractions, transition
 rules and the chosen section shape remain explicit in hero.json.
 
-The wake animation uses the vertical-gust case of examples/14_time_response.py
-with its neutral flap. Each frame comes from a public time_response call with
+The wake animation uses a tapered, swept wing (gust_wing in example_data.py)
+in the 1-cosine upward gust of examples/14_time_response.py: alpha 3 deg,
+25 m/s, 2 m/s over 6 m. Each frame comes from a public time_response call with
 store="strengths". That API exposes only the last-step wake, so collection
 repeats the same history to each frame's final step. Coordinates and
 circulations are rounded for display; shared nodes reduce the JSON size.
 The prescribed wake convects with free stream and gust without induced roll-up.
-No streamlines or decorative wake paths are invented.
+No streamlines or decorative wake paths are invented. The renderer draws
+the scene in wind axes and colours each ring by its shed spanwise vortex
+strength, the difference of the circulations of two adjacent wake rows. The
+gust profile above the wake comes from the same gust callable, sampled along
+the free-stream line at each frame time; its height is not to scale.
 
 ## Family comparisons
 

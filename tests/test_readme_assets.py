@@ -527,7 +527,10 @@ def test_wake_collector_uses_public_strength_snapshots(monkeypatch):
 
     monkeypatch.setattr(collect.vt, "time_response", capture)
     data = collect.wake_data(frame_steps=[1, 3])
-    assert data["source"] == "examples/14_time_response.py"
+    assert data["source"] == "validation/readme/example_data.py"
+    for frame in data["frames"]:
+        assert len(frame["gust_w_m_s"]) == len(data["gust_line_m"])
+        assert frame["rows"] * data["n_strips"] == len(frame["gamma_m2_s"])
     assert len(data["frames"]) == len(snapshots) == 2
     for frame, result in zip(data["frames"], snapshots):
         corners = np.asarray(frame["nodes_m"])[frame["rings"]]
