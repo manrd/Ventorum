@@ -137,3 +137,36 @@ def test_auto_precision_is_the_profile_precision(profile_settings, monkeypatch):
     monkeypatch.setattr(gpu, "_precision", "float32")
     profile_settings["gpu"] = {"precision": "float64"}
     assert gpu.get_precision() == "float32"
+
+
+def test_tuner_kernel_backend_step(monkeypatch):
+    """The tuner step of the GPU kernel backend: no GPU, no Warp, and the faster of two timed backends."""
+    from ventorum import gpu as gpu_mod
+    from ventorum.hardware import tuner
+
+    say = []
+    monkeypatch.setattr(gpu_mod, "available", lambda: False)
+    monkeypatch.setattr(gpu_mod, "unavailable_reason", lambda: "no GPU (test)")
+    assert tuner._measure_kernel_backend(True, say.append)[0] is None
+
+    monkeypatch.setattr(gpu_mod, "available", lambda: True)
+    monkeypatch.setattr(gpu_mod, "warp_available", lambda: False)
+    choice, meas = tuner._measure_kernel_backend(True, say.append)
+    assert choice == "torch" and "not measured" in meas["reason"]
+
+    # Both backends can run: the smaller sum of the times wins; Warp wins a tie.
+    times = {"warp": 1.0, "torch": 2.0}
+    state = {"kb": "auto", "dev": "cpu"}
+    monkeypatch.setattr(gpu_mod, "warp_available", lambda: True)
+    monkeypatch.setattr(gpu_mod, "get_device", lambda: state["dev"])
+    monkeypatch.setattr(gpu_mod, "set_device", lambda d: state.__setitem__("dev", d))
+    monkeypatch.setattr(gpu_mod, "get_kernel_backend", lambda: state["kb"])
+    monkeypatch.setattr(gpu_mod, "set_kernel_backend", lambda k: state.__setitem__("kb", k))
+    monkeypatch.setattr(tuner, "_time_warm", lambda fn, reps, warm=0.5: times[state["kb"]])
+    choice, meas = tuner._measure_kernel_backend(True, say.append)
+    assert choice == "warp" and set(meas["seconds"]) == {"warp", "torch"}
+    assert state == {"kb": "auto", "dev": "cpu"}
+    times = {"warp": 2.0, "torch": 1.0}
+    assert tuner._measure_kernel_backend(True, say.append)[0] == "torch"
+    times = {"warp": 1.02, "torch": 1.0}
+    assert tuner._measure_kernel_backend(True, say.append)[0] == "warp"
