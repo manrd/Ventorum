@@ -745,20 +745,20 @@ class TorchReference:
             # the side edges of the controls). The node chain carries the
             # motion of the hinge points and of the axes.
             s_c = cc["strip"]
-            hf = cc["hinge"][:, None]
+            hl, hr = cc["edge_hinge"][:, 0:1], cc["edge_hinge"][:, 1:2]
 
-            def _hp(le, te, idx):
+            def _hp(le, te, idx, hf):
                 return le[idx] + hf * (te[idx] - le[idx])
 
-            def _hp_node(node):
+            def _hp_node(node, hf):
                 # Hinge point at the node (strip, side) with the hinge of each flap strip.
                 idx, side = node[:, 0], (node[:, 1] == 1)[:, None]
-                return torch.where(side, _hp(chord_le_r, chord_te_r, idx), _hp(chord_le_l, chord_te_l, idx))
+                return torch.where(side, _hp(chord_le_r, chord_te_r, idx, hf), _hp(chord_le_l, chord_te_l, idx, hf))
 
-            h_l = _hp(chord_le_l, chord_te_l, s_c)
-            h_r = _hp(chord_le_r, chord_te_r, s_c)
-            hp_far0 = _hp_node(cc["far"][:, 0])
-            hp_far1 = _hp_node(cc["far"][:, 1])
+            h_l = _hp(chord_le_l, chord_te_l, s_c, hl)
+            h_r = _hp(chord_le_r, chord_te_r, s_c, hr)
+            hp_far0 = _hp_node(cc["far"][:, 0], cc["far_hinge"][:, 0:1])
+            hp_far1 = _hp_node(cc["far"][:, 1], cc["far_hinge"][:, 1:2])
             if cd is not None and cd["W_hl"] is not None:
                 h_l = h_l + cd["W_hl"] @ V_all
                 h_r = h_r + cd["W_hr"] @ V_all
@@ -785,16 +785,16 @@ class TorchReference:
                 idx = s_c[row] * n_chord + col
                 return points.index_copy(0, idx, H[row] + rod_rot(points[idx] - H[row], ax[row], da[row]))
 
-            a = _turn(a, xb_s > hcol, h_l, ax_l, d_l)
-            bv = _turn(bv, xb_s > hcol, h_r, ax_r, d_r)
+            a = _turn(a, xb_s > hl, h_l, ax_l, d_l)
+            bv = _turn(bv, xb_s > hr, h_r, ax_r, d_r)
             if nb_mid is not None:
                 # The mean-surface leg nodes aft of the hinge turn with the flap.
                 xm_sa, xm_sb = nb_mid[2][0][s_c], nb_mid[2][1][s_c]
-                nb_mid = (_turn(nb_mid[0], xm_sa > hcol, h_l, ax_l, d_l),
-                          _turn(nb_mid[1], xm_sb > hcol, h_r, ax_r, d_r), nb_mid[2])
+                nb_mid = (_turn(nb_mid[0], xm_sa > hl, h_l, ax_l, d_l),
+                          _turn(nb_mid[1], xm_sb > hr, h_r, ax_r, d_r), nb_mid[2])
             # A high CLAF can put the control point of a panel ahead of the
             # hinge aft of it: the point moves, its normal does not turn.
-            cp = _turn(cp, xc_s > hcol, h_f, ax_f, d_f)
+            cp = _turn(cp, xc_s > hl + f_cp * (hr - hl), h_f, ax_f, d_f)
             panels = cc["panels"]
             row_n = torch.searchsorted(s_c, cc["panel_strip"])
             n_bc = n_bc.index_copy(0, panels, rod_rot(n_bc[panels], ax_f[row_n], d_f[row_n]))
@@ -980,10 +980,19 @@ class TorchReference:
             # node, so the aft legs and the aft segments of the edge keep a
             # common line; two flap strips with the same hinge share it
             # (see adjoint._aft_line_ids).
-            aft_row, aft_col = torch.where(xb_s > hcol)
-            aft_panels = s_c[aft_row] * n_chord + aft_col
-            ea = ea.index_copy(0, aft_panels, cc["aft_edge"][aft_row, 0])
-            eb = eb.index_copy(0, aft_panels, cc["aft_edge"][aft_row, 1])
+            edge_ids = []
+            for side, ids, hinge_side in ((0, ea, hl), (1, eb, hr)):
+                aft_row, aft_col = torch.where(xb_s > hinge_side)
+                aft_panels = s_c[aft_row] * n_chord + aft_col
+                ids = ids.index_copy(0, aft_panels, cc["aft_edge"][aft_row, side])
+                # A blended hinge can lie aft of the strip's kink mask.
+                # That leg crosses the turn without a hinge node. It is
+                # not on either common chord line, so only mask itself.
+                row_cross, col_cross = torch.where((xb_s > hcol) & (xb_s <= hinge_side))
+                crossing = s_c[row_cross] * n_chord + col_cross
+                ids = ids.index_copy(0, crossing, -10 - 2 * crossing - side)
+                edge_ids.append(ids)
+            ea, eb = edge_ids
             kink_panel = kink_geom[2]
             none = torch.full((n_p,), -1, dtype=torch.int64, device=self.device)
             row_k = torch.searchsorted(s_c, panel_strip.clamp_max(int(s_c.max())))

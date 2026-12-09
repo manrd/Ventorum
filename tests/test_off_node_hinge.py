@@ -247,15 +247,15 @@ def _slit_notes(notes):
     return [n for n in notes if "open slit" in n]
 
 
-def test_slit_note_between_deflected_controls_with_different_hinges():
-    """Two adjacent deflected controls with different hinges give a trust note that names their edge."""
+def test_sealed_note_between_deflected_controls_with_different_hinges():
+    """Two adjacent deflected controls give a note that names their sealed edge."""
     t = _totals(_wing(_two_hinges(10.0, 10.0), "0012"), 24, n_chord=8)
-    notes = _slit_notes(t.trust.warnings)
+    assert not _slit_notes(t.trust.warnings), t.trust.warnings
+    notes = [note for note in t.trust.warnings if "sealed by a transition strip" in note]
     assert len(notes) == 1, t.trust.warnings
     note = notes[0]
-    assert "'f1'" in note and "'f2'" in note and "does not converge" in note
-    # The edge is at 0.4 semi-span on both wing halves.
-    assert "y = -1.6, 1.6 m" in note, note
+    assert "'f1'" in note and "'f2'" in note and "sealed" in note
+    assert "does not model slot flow" in note, note
 
 
 @pytest.mark.parametrize("controls", ["zero", "opposite", "single"])

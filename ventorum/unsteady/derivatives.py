@@ -576,6 +576,7 @@ def _history_slit_strips(lattice: Any) -> np.ndarray:
     """Return the strip indices beside the open slits of the base lattice.
 
     Use the hinge and edge-angle test of ``geometry.lattice._slit_notes``.
+    Use blended edge hinges when the base lattice has a transition seal.
     Surface edge coordinates [m] are the geometry before the flap turn.
     Do not infer strip indices from the rounded coordinates in its notes.
     """
@@ -585,6 +586,7 @@ def _history_slit_strips(lattice: Any) -> np.ndarray:
     if field is None:
         return np.empty(0, dtype=int)
     hinges, angles = field["hinge"], field["angle"]
+    edge_hinge = field.get("edge_hinge")
     pairs = []
     ends = []
     for surface in lattice.surfaces:
@@ -602,7 +604,8 @@ def _history_slit_strips(lattice: Any) -> np.ndarray:
                 pairs.append((s, side, q, other_side, True))
     excluded = set()
     for s, side, q, other_side, joint in pairs:
-        h_s, h_q = hinges[s], hinges[q]
+        h_s, h_q = ((hinges[s], hinges[q]) if edge_hinge is None
+                    else (edge_hinge[s, side], edge_hinge[q, other_side]))
         if np.isnan(h_s) and np.isnan(h_q):
             continue
         d_s, d_q = float(angles[s, side]), float(angles[q, other_side])

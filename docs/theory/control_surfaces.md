@@ -30,6 +30,50 @@ The chordwise legs of a panel ahead of the hinge run from its bound point to the
 
 Sealed side edges (joins). At a side edge of a control the deflection changes linearly over a join of spanwise length `CONTROL_JOIN` (0.2) times the local chord, centred on the edge (`ventorum.geometry.controls.ControlJoinField`). This is the transition of the 3D panel method (`CONTROL_TRANSITION`), with the same rules: the join is not longer than the control, does not reach past the root or the tip, and shares the room to the next control edge with the join of that edge. A join also lies between two controls with different deflections, and at the root of a symmetric surface under an antisymmetric control. The deflection of a node is a function of its span position only, so the join is the same geometry on every mesh. The strips in a join outside the control take its hinge fraction and its chordwise nodes. Without the join, the separated edge points of a deflected strip and its undeflected neighbour act as an open slit: the circulation next to the side edge falls as the strips become narrower, and a part-span flap does not converge with the spanwise mesh (`test_part_span_flap_spanwise_refinement`).
 
+### Transition between two controls
+
+When two controls share a strip edge, the join field uses the mean of
+their effective hinge fractions $h_L$ and $h_R$:
+
+$$h_e = \frac{h_L + h_R}{2}.$$
+
+The hinge fractions are dimensionless. They do not depend on deflection.
+The rule applies when either or both controls are at zero deflection.
+The deflection, in rad, still
+changes linearly across the join.
+The join uses the existing control transition width. The two strips use the
+same hinge point and axis at their shared node. The lattice records a
+sealed-edge note without a trust penalty. A gap that collapses to one mesh
+edge uses this seal and retains its collapsed-gap note. A single gap strip
+between two controls uses the fixed hinge of the neighbour on each side
+at that endpoint. The hinge position blends linearly across that strip.
+The hinge axes come from the fixed neighbouring hinge points.
+Its endpoint angles keep the existing side-join
+coefficients, multiplied by the actual neighbour deflections. These
+coefficients do not change when a deflection passes through zero. Full
+neighbour angles must not replace them when both controls are deflected.
+A gap with at least two strips between the control
+limits keeps its previous treatment, with a separate join for each control.
+
+The strip hinge selection uses position only. It does not switch to the
+active control when its neighbour is neutral. Thus the hinge points,
+rotation axes and angle coefficients stay fixed as a deflection passes
+through zero. Each control keeps its chordwise nodes. This changes the
+neutral seal when the neighbouring control has a different hinge.
+
+This transition is a Ventorum modelling choice for a sealed control gap.
+It is not a published method, and it does not model gap flow through a
+physical slot. Katz and Plotkin (2001) describe the underlying vortex
+lattice method, not this seal. The seal alone does not establish mesh
+convergence. Check chordwise and spanwise refinement for each application.
+The adjoint and the differentiable reference use the same fixed edge
+and neighbouring hinge fractions. Only the rotation angles depend on
+control deflection, so there is no hinge-weight derivative.
+The node, control point and normal changes go to zero with the
+deflection step, and the one-sided and central difference quotients
+agree to within the round-off of the coefficients
+(`tests/test_open_slit_edge_model.py`).
+
 The wake starts at the deflected trailing edge and follows the selected wake direction. The same geometric model applies in free air and in ground effect. The ground images, clearance check and Trefftz plane use the deflected points. The strip reference chord, area, normal and airfoil data keep their reference values. Hinge moments of cambered sections use the mean-line hinge even at zero deflection; these replace the former chord-line hinge moments. Rigid lattice transforms carry the hinge endpoints and the leg-force rules with the other geometry.
 
 The leg-force rules of a lattice with a chordwise control come from the lattice before the flap turn, which has the same topology, and are kept for every deflection (see [Forces and moments](forces_and_moments.md)). The legs of two strips that turn about slightly different lines separate a little with the deflection; a rule from the deflected points would change when the gap passes the join tolerance, and the loads would jump (`test_leg_rules_from_undeflected_lattice`).
@@ -130,7 +174,7 @@ The control surface model uses these assumptions:
 - No viscous separation effects: profile drag shifts with the effective angle of attack only.
 - A snapped panel can be up to 1.25 times its normal length. The ground-effect rule that limits chordwise panel length to the gap height does not see this extension.
 - At the outer end of a join, the bound vortices of neighbouring strips can end at different chordwise locations (the join strips have the moved hinge node of the control, their neighbours do not). On a cambered mean line the legs follow the mean surface through the bound points of their strip, so the legs of the two strips would not coincide at the join edge, and the leg forces there would not converge with the spanwise mesh, also at zero deflection (test `tests/test_off_node_hinge.py`). At such an edge (also at the coincident end edges of two joined surfaces) the legs of both strips use one common node set: the union of the bound points of the two strips on the edge, on the mean surface. The leg of each panel runs from its bound point to its next bound point (or to the trailing edge) through the one node between them: the bound point of the other strip there, the common mean-surface node where both strips have the same two bound points, or no node (a straight leg) where the union has no node between them. The bound points do not move, and the other edges and all lattices without a moved node do not change. The common nodes need at most one bound point of the other strip between two bound points of a strip; a moved hinge node always meets this. If an edge does not meet it, the edge keeps its own nodes and the lattice gives the former warning. The lattice warns about each moved hinge node of a cambered strip (the panels next to the hinge do not have the chordwise spacing of the other panels); a chordwise count with a node at the hinge keeps that spacing. This warning and the warning of a hinge that snaps to a node are stored on the lattice (`VortexLattice.mesh_warnings`): each solve issues them, also with a lattice from the lattice cache, and the trust score lists them (they do not change its value). The chord fractions of the common nodes are in `geom_cache["leg_mid_frac"]`; the adjoint gradients rebuild the nodes from them.
-- Two adjacent controls with different hinge fractions: the join between them blends the deflection, but each strip keeps the hinge of its own control, so the hinge line jumps at the strip edge nearest to the middle of the join. Each strip turns its edge points about its own hinge point. Where the deflection of that edge is not zero, the two strips have different edge points there: an open slit of about 2e-2 chord at 10 deg (hinges at 0.75 and 0.625 chord). The flap increment of CL then does not converge with the spanwise panels. It converges when the edge deflection is zero (opposite deflections, or a span gap between the controls). The lattice gives a trust note that names each such deflected edge (no penalty).
+- Two controls with different hinge fractions use the fixed transition seal described above when they share a mesh edge or have one gap strip. This approximation does not represent slot flow. Controls that share a mesh strip keep their existing multiple-hinge treatment. The lattice still gives a trust note for an open slit outside the transition seal.
 - A control at the end of a surface that is joined to another surface: the join does not continue across the joint, so the end strip has the full deflection and the strip of the other surface has its own (zero for a clean surface). The two strips then have different edge points at the joint, an open slit, and the flap increment does not converge with the spanwise panels. The lattice gives a trust note that names the deflected joint (no penalty). Two joined surfaces with the same hinge and deflection at the joint turn the joint node about one axis and have no slit.
 - The join is a sealed transition: it models no side gap and no side-edge vortex of a real flap.
 - The aileron side force follows the existing leg rules with the tangential velocity relative to the reference strip normal. This is not a resolved flap-edge flow model. On the rectangular flat-wing test at positive incidence, the near-field side force is positive for right flap down. It is finite and changes sign when the aileron deflection changes sign. The Trefftz plane uses the moved trailing edges. The join at the inboard end of the aileron makes the step of the trailing edge continuous, and the trace then gives a positive far-field side force too (`test_aileron_far_field_side_force_sign`, thin-wing theory). DATCOM (Finck 1978, section 6.2.3) neglects the plain-wing control side force.

@@ -133,36 +133,36 @@ REFERENCE = {
         'cd8235c1c753db521d51c47b2f78e314b22eb89e547caa99fc242c906876d8a4',
     ),
     ('light', 4, 'uniform', False): (
-        '6df00ffd98c968b928998ba90118d17409eca336cee69c2ef00cc28ae3a5dc79',
-        '48603bf6b08e54153f3ee63994c93ea252fbcd274f79e738f64664ef1ee3469b',
+        '9b464ed1f422a39c30a1470dbbe04515e8da651d7137a21ae11dc229fabae12d',
+        '01b00e61d128bc6e0018e5956671b11ae58491d9b367578eb523b67b1608e251',
     ),
     ('light', 4, 'uniform', True): (
-        '0ef4fedf7494805845a2d9466cda93811ed0cf80225fe8c0c9691754642b5864',
-        '51cb596644d523d90d72723fb56dce05d18d8f9a7d81588a4873d9dae65b7593',
+        '7fbb7f07e57fd6dc49242864ec2ba85becfcd5cf8ba76ff474399a8ba9c512be',
+        '2192510f63b8df0f8ab3e86db00af8f2178451e93c7b05c35f39ca1175df8060',
     ),
     ('light', 4, 'cosine', False): (
-        'caef931e359b4375aab2d0c0b950568c1b89fbf674294d939b4d97b14aa1720a',
+        '42882cdb4abf0d5e75643fbda51537a8bb4a3b3169673ed144fece510dbcabd0',
         '1366a3f4cd19bc0ef5448fbc0648f90aa3c7abb19275e253aca1d941945185b0',
     ),
     ('light', 4, 'cosine', True): (
-        'b2fe28e352602d96a5c72d2d23b068efbdc3aef04c1b9b78fc3fd4a79ae9ce24',
-        '53cb03c4b446d6e753b62d82e2bd107083ec96129ea717bed13cec01a15af945',
+        '94119ab55bc487e9f275617f9fb29b510de2d43413f525c480acbb28e6d57e51',
+        'b86a36301d02468cc74fa551791a8df5ea2934adb2db1092d90d9bb23a6df5cb',
     ),
     ('light', 16, 'uniform', False): (
-        '835b0c30969b7566de78300f52b187ade4a27f263fe15f17cc417860f92362be',
-        '71a658a5504339da7be37337cef1efed8f274b645d4fe977e40fbfaf63003f38',
+        '1f62a851166f6ee913a0d48076900c87b58459a7ad5d2442ccf3f7e4d1fcd113',
+        'dff08c04d90e9666fe0dea59da4b31c4d44fd2d028ed9db442b04656dc814b12',
     ),
     ('light', 16, 'uniform', True): (
-        '6a52d0ac5a143a3513347bde32551fb7e8ab713a36012d73db194df744a6bd8b',
-        '7d16e13e5a349d81c0c916c563527435ae74c68ae001ff2d0c21795f8650f672',
+        '83f88c5211eaefbc8c386cc08e933fb04fbec2be3a3385623f42754d2e020f2e',
+        'b3215acb2dfac149377bb0ecd22f47d28781426db0373f93d1bb41e9fcc1a054',
     ),
     ('light', 16, 'cosine', False): (
-        '5cb6b7410ed8fc8136715d543ba254735e1dcbbac9d4be76879f632987237f34',
-        'b0fac62a2e020f8b829431c4c3b215d5417b838e730a86286c06fc2ac859e313',
+        'e99b96ca203c4a86a63630b921ab46b9ba7523d56df90f98589a98ef741431b5',
+        'ab58276e636ea2837fa2770e257196b396a8042ec916d68ed910ea1ac1f8991e',
     ),
     ('light', 16, 'cosine', True): (
-        '6c48813b7a008915a0595ed0245df1b27de9674ab022caf6f9d3ab10a845091a',
-        '1c6a6337a7196ba3d75881055e532f4a80c22534a3cff8c5696450cac766d99f',
+        '4789617a2ac116d47d077823d75f7f9dda1fca3729987cd3ba916e7d7fe87acc',
+        '339f85cfcbc1c9411072602d539219cce2b453d7edf96ec031c8aa91d75e3e95',
     ),
     ('swept', 1, 'uniform', False): (
         'c2937e6bdefccdf02592932ddca22793e9d8cb7d4ead04f61a1ca35d6c7bdebc',
@@ -233,32 +233,32 @@ REFERENCE = {
         '8115a5faa4d6dad174ca8898bcdf8fca2a7338009a586e4d23bf7514fa6eb639',
     ),
     ('touching', 4, 'uniform', True): (
-        'f685094089fe1b8ceb675ee86bb47665eeaa6a5c44de0fc847a98bfe20d6d8ec',
-        'bb07a2f7de7f85e24e313a2053c36f46aac1f6d17495e7b9a516cfb55b65b1b1',
+        '4a021a746c0f89ca2e6212249b63fc86f6f10c2e4d9ee7167f99cff7e217ff00',
+        '55c2831a907d094e37451309940a62a270b509ce1bc9a08d2f713966f3c21a98',
     ),
     ('touching', 4, 'cosine', False): (
-        '1170e879e1c4e43870b2738eccc0e33266f409fe9563f10d3a3882508ca0864b',
+        '4b6b62a63d65a4602d923599fba3862d6fcbd3af467420220524ce63302d5ebc',
         '4fe46961471f491a20b2893dbfd75d064517e0460fabf2eef7c6441c12ea5ad1',
     ),
     ('touching', 4, 'cosine', True): (
-        '399b056f157c8ccae2b4e36b121a316eb3a6dff4fb4716d35c054762b3b2aad8',
-        '8ebc2d174e7143b4b65ca034595f256304481bf69ea57b2a3368e7d8b65f970a',
+        'fa4a785c8561e8304e77b25f14a1c7909c9d848b4afc495f38b3cc9bc13711ad',
+        '3b6576a1ce327574d3c27ebf18d81c3ad8dda58ab4f743cada565f40b4ddc47b',
     ),
     ('touching', 16, 'uniform', False): (
         'ded3c3be120e6dba4872bae8c2eff9408a62bf2a5f21265bb599d041924c9a97',
         'b387650ee862377320778a5ad1c996efa5d36b58e4018c09dec5d35b61d3f392',
     ),
     ('touching', 16, 'uniform', True): (
-        'a8f47837a7c7f8aa7b973b6fff88d359083365e4f88f7ffd5cd65cfadc51b666',
-        'bb48967b373c1171c04a97d6cef7a4fe7df39ca4d3e9aa9cf143ba129ab00922',
+        'd3a5aad8f00f0165928a088794a1fdd9146d913500fc49aeedba51ef0aa41c88',
+        '91b6051323213e4639c2696c64bd26540bd59180c1c37d623a304b7ecd0ce769',
     ),
     ('touching', 16, 'cosine', False): (
-        'c3a00d0b71bfba7c39181dfae48faa5c82a7af4f9517ce5a84a0b132b5a8fdfe',
+        '9f9b595c18bc0b8bc0543e00f3f150c7cac0ca4aca055ed10af0d67449999228',
         '339f01d7cc8158d99da7d09cb7bc33454ca3dda9c59a4cbbb75304763e51e102',
     ),
     ('touching', 16, 'cosine', True): (
-        'fffa46a16c5a02aa3e09fdb966cbf6e88698c36698b2078c8396be1405e5cb4e',
-        'd62acec162426dffd539e988bb562d42cd917d79fce60b7d923a3b245b112e3c',
+        '54dbce85f3c27c621c98ae891b74f1a47d4c87cbcb599b78c63b2fce4af901e4',
+        '70303d4a64788607cfe1910072951717f14258a481ca4cfd61f3089e5b0131a4',
     ),
     ('off_node', 1, 'uniform', False): (
         'dcadf6e4d442d397d2e8984dd45b73156de05181bf03d399cb0f2632549c348a',

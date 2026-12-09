@@ -28,14 +28,31 @@ def _aircraft(*, slit=True):
     return vt.Aircraft(surfaces=[wing])
 
 
-def _run(*, n_chord=3, kind="time_response", slit=True, gust=None):
+def _surface_joint_aircraft():
+    """Return two surfaces with an open slit at their shared edge."""
+    def surface(y, controls):
+        return vt.LiftingSurface(
+            name="wing", semi_span=2.0, is_symmetric=False, position=np.array([0.0, y, 0.0]),
+            sections=[vt.WingSection(y_frac=e, chord=1.0) for e in (0.0, 1.0)], controls=controls,
+        )
+
+    flap = vt.ControlSurface("flap", 0.5, 1.0, 0.75, np.radians(8.0))
+    return vt.Aircraft(surfaces=[surface(0.0, [flap]), surface(2.0, [])])
+
+
+def _run(*, n_chord=3, kind="time_response", slit=True, gust=None, surface_joint=False):
     settings = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=n_chord,
                                  chord_spacing="uniform")
+    aircraft = _aircraft(slit=slit)
+    if surface_joint:
+        aircraft = _surface_joint_aircraft()
+        settings = vt.SolverSettings(solver_type="vlm", n_panels=4, n_chord=n_chord,
+                                     spacing="uniform", chord_spacing="uniform")
     condition = vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
     kwargs = dict(n_steps=4, dt=0.01, initial_wake="steady", store="loads", gust=gust)
     if kind == "free_flight":
         kwargs.update(mass=1000.0, inertia=np.eye(3) * 1000.0, gravity=0.0, dofs=())
-    return getattr(vt, kind)(_aircraft(slit=slit), condition, settings, **kwargs)
+    return getattr(vt, kind)(aircraft, condition, settings, **kwargs)
 
 
 def _slit_note(result):
@@ -50,20 +67,23 @@ def _slit_note(result):
 @pytest.mark.parametrize("n_chord", [3, 8])
 @pytest.mark.parametrize("kind", ["time_response", "free_flight"])
 def test_held_slit_state_keeps_steady_trust(n_chord, kind):
+    """A held sealed edge keeps steady trust without a false stall penalty."""
     result = _run(n_chord=n_chord, kind=kind)
-    # These force-based strip loads remain available as diagnostics.
-    assert np.max(np.abs(result.strip_cl)) > 1.55
+    lattice = result.base.details["lattice"]
+    assert derivatives._history_slit_strips(lattice).size == 0
+    assert not any("open slit" in note for note in lattice.mesh_warnings)
+    assert any("sealed by a transition strip" in note for note in lattice.mesh_warnings)
     assert result.trust.score == result.base.totals.trust.score
     assert result.trust.rating == result.base.totals.trust.rating
     assert result.trust.factors == result.base.totals.trust.factors
-    note = _slit_note(result)
-    assert "strips 4, 5, 10, 11 (zero-based lattice indices)" in note
+    assert result.trust.factors["stall_proximity"] == 0.0
+    assert not any("excluded" in note for note in result.trust_notes)
     assert not any("Severe stall risk" in note for note in result.trust_notes)
 
 
 def test_strong_gust_on_slit_wing_still_lowers_trust():
-    held = _run()
-    gust = _run(gust=vt.one_minus_cosine(18.0, length=2.0))
+    held = _run(surface_joint=True)
+    gust = _run(surface_joint=True, gust=vt.one_minus_cosine(18.0, length=2.0))
     assert gust.trust.score < held.trust.score
     assert gust.trust.factors["stall_proximity"] > held.trust.factors["stall_proximity"]
     assert any("stall" in note and "History peak at t =" in note for note in gust.trust_notes)
@@ -71,7 +91,7 @@ def test_strong_gust_on_slit_wing_still_lowers_trust():
 
 
 def test_plain_flap_and_all_loads_keep_original_values(monkeypatch):
-    slit = _run()
+    slit = _run(surface_joint=True)
     plain = _run(slit=False)
     _slit_note(slit)
     assert not any("excluded" in note for note in plain.trust_notes)
@@ -83,7 +103,7 @@ def test_plain_flap_and_all_loads_keep_original_values(monkeypatch):
 
     monkeypatch.setattr(response, "_build_unsteady_trust", original_history)
     monkeypatch.setattr(flight, "_build_unsteady_trust", original_history)
-    original_slit = _run()
+    original_slit = _run(surface_joint=True)
     original_plain = _run(slit=False)
     assert plain.trust == original_plain.trust
     assert plain.trust_notes == original_plain.trust_notes
@@ -95,9 +115,9 @@ def test_plain_flap_and_all_loads_keep_original_values(monkeypatch):
 
 @pytest.mark.parametrize("peak", [0.2, -2.0, 2.0])
 def test_slit_mask_keeps_polar_limits_aligned_and_checks_other_strips(peak):
-    settings = vt.SolverSettings(n_panels=8, n_chord=8)
-    lattice = build_lattice(_aircraft(), settings, n_chord=8)
-    excluded = np.array([4, 5, 10, 11])
+    settings = vt.SolverSettings(n_panels=4, n_chord=8, spacing="uniform")
+    lattice = build_lattice(_surface_joint_aircraft(), settings, n_chord=8)
+    excluded = np.array([3, 4])
     np.testing.assert_array_equal(derivatives._history_slit_strips(lattice), excluded)
     keep = np.ones(lattice.n_strips, dtype=bool)
     keep[excluded] = False
@@ -133,18 +153,11 @@ def test_slit_mask_keeps_polar_limits_aligned_and_checks_other_strips(peak):
 
 
 def test_surface_joint_mask_uses_surface_indices_and_keeps_sealed_edges():
-    def surface(y, controls):
-        return vt.LiftingSurface(
-            name="wing", semi_span=2.0, is_symmetric=False, position=np.array([0.0, y, 0.0]),
-            sections=[vt.WingSection(y_frac=e, chord=1.0) for e in (0.0, 1.0)], controls=controls,
-        )
-
-    flap = vt.ControlSurface("flap", 0.5, 1.0, 0.75, np.radians(8.0))
-    ac = vt.Aircraft(surfaces=[surface(0.0, [flap]), surface(2.0, [])])
+    ac = _surface_joint_aircraft()
     settings = vt.SolverSettings(n_panels=4, n_chord=8, spacing="uniform")
     lattice = build_lattice(ac, settings, n_chord=8)
     assert any("surface joint" in note and "open slit" in note for note in lattice.mesh_warnings)
     np.testing.assert_array_equal(derivatives._history_slit_strips(lattice), [3, 4])
-    flap.deflection = 0.0
+    ac.surfaces[0].controls[0].deflection = 0.0
     sealed = build_lattice(ac, settings, n_chord=8)
     assert derivatives._history_slit_strips(sealed).size == 0

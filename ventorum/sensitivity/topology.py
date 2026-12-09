@@ -69,7 +69,10 @@ def _control_join_branches(aircraft: Any, lattice: Any, settings: Any,
                     control.deflection = np.finfo(float).tiny
         branch = make_solver(settings.solver_type).build(active, settings.clone(), condition)
         selected = branch.geom_cache["flap_field"]
-        if np.array_equal(field["hinge"], selected["hinge"], equal_nan=True):
+        if (np.array_equal(field["hinge"], selected["hinge"], equal_nan=True)
+                and np.array_equal(
+                    field.get("edge_hinge", np.repeat(field["hinge"][:, None], 2, axis=1)),
+                    selected.get("edge_hinge", np.repeat(selected["hinge"][:, None], 2, axis=1)), equal_nan=True)):
             continue
         yield name, active
 
