@@ -54,7 +54,9 @@ ALPHA = np.radians(0.5)
 # ── helpers ──────────────────────────────────────────────────────────────────
 
 def pct(x: float) -> str:
-    return f"{100.0 * x:+.3f} %"
+    # Round first, then add 0.0: a value that rounds to zero prints as
+    # "+0.000 %" on every platform, not as "-0.000 %".
+    return f"{round(100.0 * x, 3) + 0.0:+.3f} %"
 
 
 def table(header: list[str], rows: list[list[str]]) -> str:
