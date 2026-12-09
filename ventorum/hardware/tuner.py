@@ -18,7 +18,9 @@ It measures, for each case size (see :data:`ventorum.hardware.profile.SIZE_CLASS
   (a 33-case batch of each solver family on one lattice, on the sweep
   path); a cell is written only when it beats all cores by more than 5 %,
   else the sweeps use all cores;
-* with a CUDA GPU and the GPU pipelines (:mod:`ventorum.gpu`), a cost
+* with a GPU and the GPU pipelines (:mod:`ventorum.gpu`, CUDA or ROCm),
+  the kernel backend of the GPU (entry ``gpu.kernels``: ``"warp"`` or
+  ``"torch"``; both are timed only where NVIDIA Warp can run) and a cost
   model of the CPU and GPU paths per solver family (the rule of the
   ``"auto"`` device);
 * in full mode, cold panel solves on three half meshes, with Numba on the
@@ -423,6 +425,8 @@ def _measure_panel3d(quick: bool, say) -> tuple[dict[str, Any], dict[str, Any]]:
         return {}, {"skipped": "quick mode"}
     if not gpu.available():
         return {}, {"skipped": "GPU is not available"}
+    if not gpu.has_kernels("panel3d"):
+        return {}, {"skipped": gpu.kernels_reason("panel3d")}
     try:
         import numba  # noqa: F401 - the measured CPU backend is required
     except ImportError:
@@ -560,6 +564,61 @@ def _tuning_airfoil():
     return vt.TabulatedAirfoil(alpha=a, Cl_data=cl, Cd_data=cd, Cm_data=np.full_like(a, -0.05))
 
 
+# Workloads of the kernel-backend step: (solver family, panels per
+# semi-span, chordwise panels of the vortex lattice) and the cases of a sweep.
+_KERNEL_BACKEND_CASES = [("vlm", 40, 4), ("linear", 160, None)]
+_KERNEL_BACKEND_SWEEP = 33
+
+
+def _measure_kernel_backend(quick: bool, say) -> tuple[str | None, dict[str, Any]]:
+    """Choose the kernel backend of the GPU pipelines; return the choice and the measurements.
+
+    Where NVIDIA Warp and the PyTorch kernels can both run, the step times
+    sweeps of the lattice pipelines on a few lattices with each backend
+    (after a warm-up, the median of the repeats) and chooses the smaller
+    sum of the times; Warp wins a tie (``_TIE``). Elsewhere the choice is
+    ``"torch"`` without a measurement. Without a GPU the choice is None.
+    """
+    import ventorum as vt
+    from ventorum import gpu
+
+    if not gpu.available():
+        return None, {"reason": gpu.unavailable_reason()}
+    if not gpu.warp_available():
+        say("gpu    kernels: torch (NVIDIA Warp cannot run, not measured)")
+        return "torch", {"choice": "torch", "reason": "NVIDIA Warp cannot run: not measured"}
+    solvers = {"vlm": vt.VortexLatticeSolver, "linear": vt.LinearLLTSolver}
+    reps = 3 if quick else 5
+    warm = 0.3 if quick else 0.5
+    old_dev, old_kernels = gpu.get_device(), gpu.get_kernel_backend()
+    seconds: dict[str, dict[str, float]] = {}
+    try:
+        gpu.set_device("gpu")
+        for name in ("warp", "torch"):
+            gpu.set_kernel_backend(name)
+            seconds[name] = {}
+            for family, n, nc in _KERNEL_BACKEND_CASES:
+                wing = vt.LiftingSurface(name="TuningWing", semi_span=5.0, sections=[
+                    vt.WingSection(y_frac=0.0, chord=1.6), vt.WingSection(y_frac=1.0, chord=0.9)])
+                ac = vt.Aircraft(name="TuningWing", surfaces=[wing])
+                st = vt.SolverSettings(solver_type=family, n_panels=n, n_chord=nc)
+                solver = solvers[family]()
+                cond = vt.FlightCondition(V_inf=30.0)
+                alphas = np.radians(np.linspace(-4.0, 10.0, _KERNEL_BACKEND_SWEEP))
+
+                def fn(solver=solver, ac=ac, cond=cond, st=st, alphas=alphas):
+                    return solver.solve_sweep(ac, cond, st, alphas)
+
+                seconds[name][f"{family}_{n}"] = _time_warm(fn, reps, warm)
+    finally:
+        gpu.set_kernel_backend(old_kernels)
+        gpu.set_device(old_dev)
+    total = {name: sum(t.values()) for name, t in seconds.items()}
+    choice = "warp" if total["warp"] <= total["torch"] * (1.0 + _TIE) else "torch"
+    say(f"gpu    kernels: {choice} (" + ", ".join(f"{k} {1e3 * t:.1f} ms" for k, t in total.items()) + ")")
+    return choice, {"choice": choice, "seconds": seconds}
+
+
 def _measure_gpu(quick: bool, say) -> tuple[dict[str, Any], dict[str, Any]]:
     """Measure the cost model of the GPU pipelines; return the GPU settings and the measurements.
 
@@ -678,7 +737,8 @@ def _measure_grad_vjp(cls: str, ac, st, cores: int, say, quick: bool = False) ->
 
     choices: dict[str, str] = {}
     times: dict[str, dict[str, float]] = {}
-    devices = ["cpu"] if quick else ["cpu"] + (["gpu"] if K.available("warp", "cuda") and gpu.available() else [])
+    gpu_vjp = any(K.available(b, "cuda") for b in K.GPU_BACKENDS)
+    devices = ["cpu"] if quick else ["cpu"] + (["gpu"] if gpu_vjp and gpu.available() else [])
     reps = _repeats(cls, quick)
     for dev in devices:
         torch_dev = "cuda" if dev == "gpu" else "cpu"
@@ -694,7 +754,7 @@ def _measure_grad_vjp(cls: str, ac, st, cores: int, say, quick: bool = False) ->
                     times[dev][backend] = _time(lambda b=backend, f=fn: f(b), reps)
         best = min(times[dev].values())
         close = [b for b, t in times[dev].items() if t <= best * (1.0 + _TIE)]
-        order = ("numba", "cython", "warp", "numpy", "torch")
+        order = ("numba", "cython", "warp", "torch_kernels", "numpy", "torch")
         choices[dev] = next(b for b in order if b in close)
         say(f"{cls:6s} gradient VJP {dev}: {choices[dev]} (" + ", ".join(
             f"{b} {1e3 * t:.1f} ms" for b, t in times[dev].items()) + ")")
@@ -1186,10 +1246,17 @@ def _tune_steps(quick, say, hw, cores, classes, meas, settings, t_start, prof, p
 
             # 4. GPU pipelines: the cost model of the CPU and GPU paths. The
             # CPU times use the settings of steps 1 to 3.
-            step3 = _make_profile(prof, {k: dict(settings[k]) for k in ("kernels", "single", "batch")}, {}, hw,
-                                  quick, 0.0, vt)
+            # 4a. Kernel backend of the GPU. The later GPU steps run with it
+            # (the gpu.kernels entry of the in-process profile).
+            kernels_choice, meas["gpu_kernels"] = _measure_kernel_backend(quick, say)
+            step3_settings = {k: dict(settings[k]) for k in ("kernels", "single", "batch")}
+            if kernels_choice is not None:
+                step3_settings["gpu"] = {"kernels": kernels_choice}
+            step3 = _make_profile(prof, step3_settings, {}, hw, quick, 0.0, vt)
             with _profile_in_process(step3):
                 gpu_settings, gpu_meas = _measure_gpu(quick, say)
+                if kernels_choice is not None and gpu_settings.get("available"):
+                    gpu_settings["kernels"] = kernels_choice
                 panel_settings, panel_meas = _measure_panel3d(quick, say)
                 if panel_settings:
                     gpu_settings["panel3d"] = panel_settings

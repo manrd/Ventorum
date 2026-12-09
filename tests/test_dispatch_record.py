@@ -64,7 +64,9 @@ def _assert_dispatch(dispatch: dict, expected_device: str | None = None) -> None
         # The GPU record: the kernel groups that ran and no CPU thread plan.
         assert dispatch["backends"]["dense_solve"] == "torch"
         assert {"trefftz", "loads"} <= set(dispatch["backends"])
-        assert all(v == "warp" for k, v in dispatch["backends"].items() if k != "dense_solve")
+        # The kernel groups name the selected lattice kernel backend ("warp" or "torch").
+        kern = gpu.kernel_backend("lattice")
+        assert all(v == kern for k, v in dispatch["backends"].items() if k != "dense_solve")
         assert dispatch["threads"] is None
         assert dispatch["workers"] is None
         assert dispatch["plan_source"] is None
@@ -458,8 +460,9 @@ def test_gpu_solve_dispatch():
         _assert_dispatch(disp, expected_device="gpu")
         assert disp["device"] == "gpu"
         assert disp["precision"] == "float64"
-        assert disp["backends"] == {"influence": "warp", "induced": "warp", "trefftz": "warp",
-                                    "loads": "warp", "dense_solve": "torch"}
+        kern = gpu.kernel_backend("lattice")
+        assert disp["backends"] == {"influence": kern, "induced": kern, "trefftz": kern,
+                                    "loads": kern, "dense_solve": "torch"}
         # Existing top-level details keys stay intact
         assert res.details["device"] == "gpu"
         assert res.details["precision"] == "float64"
@@ -883,11 +886,12 @@ def test_gpu_record_shape(solver_type):
     """A GPU result names the kernel groups of its family and has no CPU thread plan."""
     if not gpu.available():
         pytest.skip(f"GPU unavailable: {gpu.unavailable_reason()}")
+    kern = gpu.kernel_backend("lattice")
     expected = {
-        "vlm": {"influence": "warp", "induced": "warp", "trefftz": "warp", "loads": "warp",
+        "vlm": {"influence": kern, "induced": kern, "trefftz": kern, "loads": kern,
                 "dense_solve": "torch"},
-        "linear": {"tensor": "warp", "trefftz": "warp", "loads": "warp", "dense_solve": "torch"},
-        "nonlinear": {"tensor": "warp", "newton": "warp", "trefftz": "warp", "loads": "warp",
+        "linear": {"tensor": kern, "trefftz": kern, "loads": kern, "dense_solve": "torch"},
+        "nonlinear": {"tensor": kern, "newton": kern, "trefftz": kern, "loads": kern,
                       "dense_solve": "torch"},
     }[solver_type]
     old_dev = gpu.get_device()

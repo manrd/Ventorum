@@ -230,12 +230,12 @@ def _select_time_device(
     if setting == "auto" and getattr(_par_local, "worker_threads", None) is not None:
         return "cpu", "float64", []
     if setting == "gpu":
-        if gpu.available():
+        if gpu.available() and gpu.has_kernels("ring"):
             return "gpu", gpu.get_precision(), []
-        reason = gpu.unavailable_reason() or "no CUDA GPU is available."
+        reason = gpu.unavailable_reason() or gpu.kernels_reason("ring") or "no CUDA GPU is available."
         return "cpu", "float64", [_note_gpu_unavailable(reason)]
     # setting == "auto"
-    if not gpu.available():
+    if not gpu.available() or not gpu.has_kernels("ring"):
         return "cpu", "float64", []
     if n_bound >= GPU_MIN_BOUND_RINGS:
         return "gpu", gpu.get_precision(), []

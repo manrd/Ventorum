@@ -67,7 +67,7 @@ include = ["ventorum*"]
 testpaths = ["tests"]
 addopts = "-p no:cacheprovider -m 'not benchmark and not slow'"
 markers = [
-    "gpu: tests that need an NVIDIA CUDA GPU",
+    "gpu: tests that need a GPU (NVIDIA CUDA or AMD ROCm through PyTorch)",
     "benchmark: wall-clock timing checks (fail under load; excluded from the default gate)",
     "slow: long tests (tuner runs, new processes, full-size identity sweeps); run at the phase gate and in CI with -m 'not benchmark'",
 ]

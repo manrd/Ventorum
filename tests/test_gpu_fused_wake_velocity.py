@@ -14,7 +14,6 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-pytest.importorskip("warp")
 pytest.importorskip("torch")
 
 import torch  # noqa: E402
@@ -38,6 +37,8 @@ def gpu_device():
     """Run the test with the GPU device selected; restore settings afterwards."""
     if not gpu.available():
         pytest.skip(f"The GPU pipelines cannot run: {gpu.unavailable_reason()}")
+    if not gpu.has_kernels("ring"):
+        pytest.skip(gpu.kernels_reason("ring"))
     old_dev, old_prec = gpu.get_device(), gpu._precision
     yield
     gpu.release()

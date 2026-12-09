@@ -1,5 +1,5 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
-"""CUDA vortex-ring, steady-wake and far-wake tail kernels (NVIDIA Warp and PyTorch).
+"""GPU vortex-ring, steady-wake and far-wake tail kernels (NVIDIA Warp and PyTorch).
 
 This module provides the GPU counterparts of :mod:`ventorum.aero.vortex_ring`
 and :mod:`ventorum.unsteady.tail`:
@@ -16,6 +16,13 @@ and :mod:`ventorum.unsteady.tail`:
 * ``harmonic_tail_velocity_gpu`` and ``harmonic_tail_normal_influence_gpu``:
   closed-form 3D semi-infinite harmonic far-wake tail on the GPU in
   complex128.
+
+The ring and steady-wake kernels have two backends with the same
+arguments: NVIDIA Warp (CUDA only, in this module) and PyTorch (any
+PyTorch GPU, :mod:`ventorum.gpu.ring_kernels_torch`). :func:`kernels`
+gives the kernels of the backend that :func:`ventorum.gpu.kernel_backend`
+selects for the family ``"ring"``. The far-wake tail is PyTorch code for
+both.
 
 Ground images are computed inside the kernels using the exact reflection
 identity of the Biot-Savart law: for a flat ground plane with unit normal
@@ -77,12 +84,14 @@ from types import SimpleNamespace
 
 import numpy as np
 import torch
-import warp as wp
 
 from ventorum.gpu import engine
 from ventorum.gpu import memory as gpu_memory
-from ventorum.gpu.compensated import pair_cross3, pair_dot3, pair_sub3
+from ventorum.gpu import ring_kernels_torch
 from ventorum.unsteady.tail import _n_wave_panels
+
+# NVIDIA Warp when it is installed, else the type tokens of the PyTorch kernels.
+wp = engine.wp
 
 _INV_4PI = 1.0 / (4.0 * math.pi)
 _FLOORS = {"float64": 1e-300, "float32": 1e-30}
@@ -273,8 +282,20 @@ class DeviceRingSet:
 # ---------------------------------------------------------------------------
 
 
+def _torch_backend() -> bool:
+    """Return True when the ring kernels of the PyTorch backend run (see :func:`ventorum.gpu.kernel_backend`)."""
+    from ventorum import gpu
+
+    return wp is engine.kernels_torch.TYPES or gpu.kernel_backend("ring") == "torch"
+
+
+def _view(t: torch.Tensor, dtype):
+    """Return the kernel argument of the tensor *t*: *t* for the PyTorch kernels, else its Warp view."""
+    return t if _torch_backend() else engine.warp_view(t, dtype)
+
+
 def kernels(precision: str) -> SimpleNamespace:
-    """Return the Warp ring kernels for *precision* (``"float32"`` or ``"float64"``).
+    """Return the ring kernels for *precision* (``"float32"`` or ``"float64"``) of the selected backend.
 
     Parameters
     ----------
@@ -284,8 +305,11 @@ def kernels(precision: str) -> SimpleNamespace:
     Returns
     -------
     types.SimpleNamespace
-        Compiled Warp kernel functions and type constants.
+        The kernel functions (compiled Warp kernels, or the PyTorch kernels
+        of :mod:`ventorum.gpu.ring_kernels_torch`) and type constants.
     """
+    if _torch_backend():
+        return ring_kernels_torch.kernels(precision)
     with _lock:
         ns = _built.get(precision)
         if ns is None:
@@ -299,6 +323,9 @@ def kernels(precision: str) -> SimpleNamespace:
 
 
 def _build(precision: str) -> SimpleNamespace:  # noqa: C901 - one Warp closure per precision
+    # Warp code: imported here, so that this module imports without Warp.
+    from ventorum.gpu.compensated import pair_cross3, pair_dot3, pair_sub3
+
     T = wp.float64 if precision == "float64" else wp.float32
     vec = wp.vec3d if precision == "float64" else wp.vec3f
     floor = _FLOORS[precision]
@@ -1131,12 +1158,19 @@ def _pack_rc2_gpu(rc, m: int, n: int, t_dtype: torch.dtype) -> tuple[torch.Tenso
     raise ValueError(f"Expected rc to be scalar, 1-D or 2-D, got shape {arr.shape}.")
 
 
-def _ground_params(ground, img_mode: int | None) -> tuple[int, wp.vec3d, float]:
-    """Return ``(img_mode, gk_vec3d, go_float)`` for a Warp kernel launch."""
+def _vec3d(x, y, z):
+    """Return a 3-vector kernel argument: a Warp vec3d, or a float tuple for the PyTorch kernels."""
+    if _torch_backend():
+        return (float(x), float(y), float(z))
+    return wp.vec3d(x, y, z)
+
+
+def _ground_params(ground, img_mode: int | None):
+    """Return ``(img_mode, gk, go_float)`` for a kernel launch (*gk* from :func:`_vec3d`)."""
     if ground is None:
         if img_mode is not None and img_mode != 0:
             raise ValueError("img_mode != 0 requires a ground plane.")
-        return 0, wp.vec3d(0.0, 0.0, 1.0), 0.0
+        return 0, _vec3d(0.0, 0.0, 1.0), 0.0
     mode = 1 if img_mode is None else int(img_mode)
     if isinstance(ground, tuple):
         gk_arr, go = ground
@@ -1145,7 +1179,7 @@ def _ground_params(ground, img_mode: int | None) -> tuple[int, wp.vec3d, float]:
     else:
         gk_np = np.asarray(ground.normal, dtype=np.float64)
         go_f = float(ground.offset)
-    return mode, wp.vec3d(float(gk_np[0]), float(gk_np[1]), float(gk_np[2])), go_f
+    return mode, _vec3d(float(gk_np[0]), float(gk_np[1]), float(gk_np[2])), go_f
 
 
 def _pairs_or_dummy(t64: torch.Tensor, is32: bool) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1227,7 +1261,7 @@ def ring_velocity_gpu(
         ``0`` real only, ``1`` real plus ground image (default when *ground*
         is given), ``2`` ground image only (with circulation sign ``-1``).
     precision : {'float64', 'float32'}, optional
-        Warp kernel arithmetic precision (default ``"float64"``).
+        Kernel arithmetic precision (default ``"float64"``).
     out_tensor : bool, optional
         When True return a CUDA :class:`torch.Tensor` of shape ``(M, N, 3)``;
         when False (default) return a host float64 :class:`numpy.ndarray`.
@@ -1261,12 +1295,12 @@ def ring_velocity_gpu(
             k.ring_vel_poly,
             (n, m),
             [
-                engine.view(P64, wp.vec3d), engine.view(Ph, wp.vec3f), engine.view(Pl, wp.vec3f),
-                engine.view(C64, wp.vec3d), engine.view(Ch, wp.vec3f), engine.view(Cl, wp.vec3f),
-                engine.view(SN64, wp.vec3d), engine.view(SNh, wp.vec3f), engine.view(SNl, wp.vec3f),
-                engine.view(SC32, wp.int32),
-                engine.view(rc2, k.T), rc_is_2d, mode, gk, go,
-                engine.view(outT, k.vec),
+                _view(P64, wp.vec3d), _view(Ph, wp.vec3f), _view(Pl, wp.vec3f),
+                _view(C64, wp.vec3d), _view(Ch, wp.vec3f), _view(Cl, wp.vec3f),
+                _view(SN64, wp.vec3d), _view(SNh, wp.vec3f), _view(SNl, wp.vec3f),
+                _view(SC32, wp.int32),
+                _view(rc2, k.T), rc_is_2d, mode, gk, go,
+                _view(outT, k.vec),
             ],
         )
     else:
@@ -1274,10 +1308,10 @@ def ring_velocity_gpu(
             k.ring_vel_quad,
             (n, m),
             [
-                engine.view(P64, wp.vec3d), engine.view(Ph, wp.vec3f), engine.view(Pl, wp.vec3f),
-                engine.view(C64, wp.vec3d), engine.view(Ch, wp.vec3f), engine.view(Cl, wp.vec3f),
-                engine.view(rc2, k.T), rc_is_2d, mode, gk, go,
-                engine.view(outT, k.vec),
+                _view(P64, wp.vec3d), _view(Ph, wp.vec3f), _view(Pl, wp.vec3f),
+                _view(C64, wp.vec3d), _view(Ch, wp.vec3f), _view(Cl, wp.vec3f),
+                _view(rc2, k.T), rc_is_2d, mode, gk, go,
+                _view(outT, k.vec),
             ],
         )
 
@@ -1311,7 +1345,8 @@ def ring_velocity_sum_gpu(
     velocity of :func:`ring_velocity_gpu` (Katz and Plotkin vortex rings,
     Scully core, ground images inside the kernel). The kernel accumulates the
     sum in float64 for each point and does not make the ``(M, N, 3)`` tensor.
-    The ring kernels use *precision*; the sum is always float64.
+    The ring kernels use *precision*; the sum is always float64. The kernels
+    are those of the selected kernel backend (NVIDIA Warp or PyTorch).
 
     Parameters
     ----------
@@ -1334,7 +1369,7 @@ def ring_velocity_sum_gpu(
         ``0`` real only, ``1`` real plus ground image (default when *ground*
         is given), ``2`` ground image only (with circulation sign ``-1``).
     precision : {'float64', 'float32'}, optional
-        Warp ring kernel arithmetic precision (default ``"float64"``).
+        Ring kernel arithmetic precision (default ``"float64"``).
 
     Returns
     -------
@@ -1365,20 +1400,20 @@ def ring_velocity_sum_gpu(
     outS = torch.empty((n_blocks, m, 3), dtype=torch.float64, device=engine._dev())
 
     head = [
-        engine.view(P64, wp.vec3d), engine.view(Ph, wp.vec3f), engine.view(Pl, wp.vec3f),
-        engine.view(C64, wp.vec3d), engine.view(Ch, wp.vec3f), engine.view(Cl, wp.vec3f),
+        _view(P64, wp.vec3d), _view(Ph, wp.vec3f), _view(Pl, wp.vec3f),
+        _view(C64, wp.vec3d), _view(Ch, wp.vec3f), _view(Cl, wp.vec3f),
     ]
     tail = [
-        engine.view(G64, wp.float64), engine.view(rc2, k.T), rc_is_2d, mode, gk, go, per_block,
-        engine.view(outS, wp.vec3d),
+        _view(G64, wp.float64), _view(rc2, k.T), rc_is_2d, mode, gk, go, per_block,
+        _view(outS, wp.vec3d),
     ]
     if _has_active_poly(n, side_nodes, side_counts):
         SN64 = _as_cuda_f64(side_nodes)
         SC32 = _as_cuda_i32(side_counts)
         SNh, SNl = _pairs_or_dummy(SN64, is32)
         poly = [
-            engine.view(SN64, wp.vec3d), engine.view(SNh, wp.vec3f), engine.view(SNl, wp.vec3f),
-            engine.view(SC32, wp.int32),
+            _view(SN64, wp.vec3d), _view(SNh, wp.vec3f), _view(SNl, wp.vec3f),
+            _view(SC32, wp.int32),
         ]
         engine.launch(k.ring_vel_sum_poly, (n_blocks, m), head + poly + tail)
     else:
@@ -1420,7 +1455,7 @@ def ring_normal_influence_gpu(
     img_mode : int or None, optional
         ``0`` real only, ``1`` real plus ground image, ``2`` ground image only.
     precision : {'float64', 'float32'}, optional
-        Warp kernel arithmetic precision (default ``"float64"``).
+        Kernel arithmetic precision (default ``"float64"``).
     out_tensor : bool, optional
         When True return a CUDA :class:`torch.Tensor` of shape ``(M, N)``;
         when False (default) return a host float64 :class:`numpy.ndarray`.
@@ -1455,13 +1490,13 @@ def ring_normal_influence_gpu(
             k.ring_normal_poly,
             (n, m),
             [
-                engine.view(P64, wp.vec3d), engine.view(Ph, wp.vec3f), engine.view(Pl, wp.vec3f),
-                engine.view(N_t, k.vec),
-                engine.view(C64, wp.vec3d), engine.view(Ch, wp.vec3f), engine.view(Cl, wp.vec3f),
-                engine.view(SN64, wp.vec3d), engine.view(SNh, wp.vec3f), engine.view(SNl, wp.vec3f),
-                engine.view(SC32, wp.int32),
-                engine.view(rc2, k.T), rc_is_2d, mode, gk, go,
-                engine.view(outT, k.T),
+                _view(P64, wp.vec3d), _view(Ph, wp.vec3f), _view(Pl, wp.vec3f),
+                _view(N_t, k.vec),
+                _view(C64, wp.vec3d), _view(Ch, wp.vec3f), _view(Cl, wp.vec3f),
+                _view(SN64, wp.vec3d), _view(SNh, wp.vec3f), _view(SNl, wp.vec3f),
+                _view(SC32, wp.int32),
+                _view(rc2, k.T), rc_is_2d, mode, gk, go,
+                _view(outT, k.T),
             ],
         )
     else:
@@ -1469,11 +1504,11 @@ def ring_normal_influence_gpu(
             k.ring_normal_quad,
             (n, m),
             [
-                engine.view(P64, wp.vec3d), engine.view(Ph, wp.vec3f), engine.view(Pl, wp.vec3f),
-                engine.view(N_t, k.vec),
-                engine.view(C64, wp.vec3d), engine.view(Ch, wp.vec3f), engine.view(Cl, wp.vec3f),
-                engine.view(rc2, k.T), rc_is_2d, mode, gk, go,
-                engine.view(outT, k.T),
+                _view(P64, wp.vec3d), _view(Ph, wp.vec3f), _view(Pl, wp.vec3f),
+                _view(N_t, k.vec),
+                _view(C64, wp.vec3d), _view(Ch, wp.vec3f), _view(Cl, wp.vec3f),
+                _view(rc2, k.T), rc_is_2d, mode, gk, go,
+                _view(outT, k.T),
             ],
         )
 
@@ -1510,7 +1545,7 @@ def steady_wake_velocity_gpu(
     img_mode : int or None, optional
         ``0`` real only, ``1`` real plus ground image, ``2`` ground image only.
     precision : {'float64', 'float32'}, optional
-        Warp kernel arithmetic precision (default ``"float64"``).
+        Kernel arithmetic precision (default ``"float64"``).
     out_tensor : bool, optional
         When True return a CUDA :class:`torch.Tensor` of shape ``(M, N_s, 3)``;
         when False (default) return a host float64 :class:`numpy.ndarray`.
@@ -1552,12 +1587,12 @@ def steady_wake_velocity_gpu(
         k.steady_wake_vel,
         (n, m),
         [
-            engine.view(P64, wp.vec3d), engine.view(Ph, wp.vec3f), engine.view(Pl, wp.vec3f),
-            engine.view(tl64, wp.vec3d), engine.view(tlh, wp.vec3f), engine.view(tll, wp.vec3f),
-            engine.view(tr64, wp.vec3d), engine.view(trh, wp.vec3f), engine.view(trl, wp.vec3f),
-            engine.view(wd64, wp.vec3d), engine.view(wdh, wp.vec3f), engine.view(wdl, wp.vec3f),
-            engine.view(rc2, k.T), rc_is_2d, mode, gk, go,
-            engine.view(outT, k.vec),
+            _view(P64, wp.vec3d), _view(Ph, wp.vec3f), _view(Pl, wp.vec3f),
+            _view(tl64, wp.vec3d), _view(tlh, wp.vec3f), _view(tll, wp.vec3f),
+            _view(tr64, wp.vec3d), _view(trh, wp.vec3f), _view(trl, wp.vec3f),
+            _view(wd64, wp.vec3d), _view(wdh, wp.vec3f), _view(wdl, wp.vec3f),
+            _view(rc2, k.T), rc_is_2d, mode, gk, go,
+            _view(outT, k.vec),
         ],
     )
     out = outT.transpose(0, 1)
@@ -1596,7 +1631,7 @@ def steady_wake_normal_influence_gpu(
     img_mode : int or None, optional
         ``0`` real only, ``1`` real plus ground image, ``2`` ground image only.
     precision : {'float64', 'float32'}, optional
-        Warp kernel arithmetic precision (default ``"float64"``).
+        Kernel arithmetic precision (default ``"float64"``).
     out_tensor : bool, optional
         When True return a CUDA :class:`torch.Tensor` of shape ``(M, N_s)``;
         when False (default) return a host float64 :class:`numpy.ndarray`.
@@ -1639,13 +1674,13 @@ def steady_wake_normal_influence_gpu(
         k.steady_wake_normal,
         (n, m),
         [
-            engine.view(P64, wp.vec3d), engine.view(Ph, wp.vec3f), engine.view(Pl, wp.vec3f),
-            engine.view(N_t, k.vec),
-            engine.view(tl64, wp.vec3d), engine.view(tlh, wp.vec3f), engine.view(tll, wp.vec3f),
-            engine.view(tr64, wp.vec3d), engine.view(trh, wp.vec3f), engine.view(trl, wp.vec3f),
-            engine.view(wd64, wp.vec3d), engine.view(wdh, wp.vec3f), engine.view(wdl, wp.vec3f),
-            engine.view(rc2, k.T), rc_is_2d, mode, gk, go,
-            engine.view(outT, k.T),
+            _view(P64, wp.vec3d), _view(Ph, wp.vec3f), _view(Pl, wp.vec3f),
+            _view(N_t, k.vec),
+            _view(tl64, wp.vec3d), _view(tlh, wp.vec3f), _view(tll, wp.vec3f),
+            _view(tr64, wp.vec3d), _view(trh, wp.vec3f), _view(trl, wp.vec3f),
+            _view(wd64, wp.vec3d), _view(wdh, wp.vec3f), _view(wdl, wp.vec3f),
+            _view(rc2, k.T), rc_is_2d, mode, gk, go,
+            _view(outT, k.T),
         ],
     )
     out = outT.transpose(0, 1)
@@ -1658,7 +1693,7 @@ def steady_wake_normal_influence_gpu(
 
 
 def _segment_vel_gpu_f64(P64: torch.Tensor, A64: torch.Tensor, B64: torch.Tensor, rc2_T: torch.Tensor, rc_is_2d: int) -> torch.Tensor:
-    """Return float64 segment velocity ``(M, N, 3)`` on CUDA via Warp."""
+    """Return the float64 segment velocity ``(M, N, 3)`` on the GPU (ring kernel ``segment_vel``)."""
     m, n = int(P64.shape[0]), int(A64.shape[0])
     k = kernels("float64")
     outT = torch.empty((n, m, 3), dtype=torch.float64, device=engine._dev())
@@ -1666,8 +1701,8 @@ def _segment_vel_gpu_f64(P64: torch.Tensor, A64: torch.Tensor, B64: torch.Tensor
         k.segment_vel,
         (n, m),
         [
-            engine.view(P64, wp.vec3d), engine.view(A64, wp.vec3d), engine.view(B64, wp.vec3d),
-            engine.view(rc2_T, k.T), rc_is_2d, engine.view(outT, k.vec),
+            _view(P64, wp.vec3d), _view(A64, wp.vec3d), _view(B64, wp.vec3d),
+            _view(rc2_T, k.T), rc_is_2d, _view(outT, k.vec),
         ],
     )
     return outT.transpose(0, 1)

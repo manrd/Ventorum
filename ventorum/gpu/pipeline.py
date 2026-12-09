@@ -478,12 +478,23 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
 # iterations of the nonlinear lifting line, engine.llt_nonlinear),
 # "trefftz" (Trefftz plane, engine.trefftz) and "loads" (engine.loads). The
 # dense solves (engine.batched_solve, engine.newton_solve) use the PyTorch
-# linear algebra (torch.linalg) on the GPU.
+# linear algebra (torch.linalg) on the GPU. The value "warp" is the kernel
+# backend: the dispatch record gives "torch" in its place when the PyTorch
+# kernels run (see ventorum.gpu.kernel_backend).
 GPU_BACKENDS = {
     "vlm": {"influence": "warp", "induced": "warp", "trefftz": "warp", "loads": "warp", "dense_solve": "torch"},
     "linear": {"tensor": "warp", "trefftz": "warp", "loads": "warp", "dense_solve": "torch"},
     "nonlinear": {"tensor": "warp", "newton": "warp", "trefftz": "warp", "loads": "warp", "dense_solve": "torch"},
 }
+
+
+
+def _backends(name: str) -> dict:
+    """Return the kernel backends of the solver *name* (GPU_BACKENDS, with the selected lattice kernel backend)."""
+    from ventorum.gpu import engine
+
+    kern = engine.backend()
+    return {step: (kern if value == "warp" else value) for step, value in GPU_BACKENDS[name].items()}
 
 
 def _results(solver, lattice, conditions, arrays: dict, setups: list, umap, b_ref: float, c_ref: float,
@@ -516,7 +527,7 @@ def _results(solver, lattice, conditions, arrays: dict, setups: list, umap, b_re
     dispatch = {
         "device": "gpu",
         "precision": precision,
-        "backends": dict(GPU_BACKENDS[solver.name]),
+        "backends": _backends(solver.name),
         "threads": None,
         "workers": None,
         "plan_source": None,

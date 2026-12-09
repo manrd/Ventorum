@@ -210,17 +210,19 @@ def test_gradient_vjp_matches_gradients_to_roundoff():
 
 
 @pytest.mark.parametrize("backend", ["numpy", "numba", "cython", "torch",
-                                     pytest.param("warp", marks=pytest.mark.gpu)])
+                                     pytest.param("warp", marks=pytest.mark.gpu),
+                                     pytest.param("torch_kernels", marks=pytest.mark.gpu)])
 def test_vjp_backends_agree_with_torch_path(backend):
     """Every VJP backend gives the same gradients as the reference torch path."""
-    from ventorum.sensitivity.kernels import available, set_vjp_backend
+    from ventorum.sensitivity.kernels import GPU_BACKENDS, available, set_vjp_backend
 
-    device = "cuda" if backend == "warp" else "cpu"
-    if backend == "warp" and not gpu.available():
+    on_gpu = backend in GPU_BACKENDS
+    device = "cuda" if on_gpu else "cpu"
+    if on_gpu and not gpu.available():
         pytest.skip(f"The GPU pipelines cannot run: {gpu.unavailable_reason()}")
     if not available(backend, device):
         pytest.skip(f"Backend '{backend}' is not installed or available.")
-    gpu.set_device("gpu" if backend == "warp" else "cpu")
+    gpu.set_device("gpu" if on_gpu else "cpu")
 
     ac = _cambered_wing(controls=[_flap(10.0)])
     cond = FlightCondition(V_inf=30.0, alpha=0.05)

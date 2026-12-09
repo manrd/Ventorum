@@ -1425,20 +1425,21 @@ def influence_matrices_backend(
     panels : numpy.ndarray
         Panel corner coordinates with shape (M, 4, 3) in m.
     backend : str, default="numpy"
-        Kernel backend: ``"numpy"``, ``"numba"`` or ``"warp"``.
+        Kernel backend: ``"numpy"``, ``"numba"``, ``"warp"`` (NVIDIA Warp)
+        or ``"torch"`` (PyTorch, any GPU of PyTorch).
     device : optional
-        CUDA device of the warp backend (for example ``"cuda:0"``).
+        GPU device of the warp and torch backends (for example ``"cuda:0"``).
         None selects the current CUDA device. Other backends ignore it.
     dtype : optional
         Target dtype of the outputs. None keeps the dtype of the inputs
-        (numpy and numba) or reads the inputs (warp).
+        (numpy and numba) or reads the inputs (warp, torch).
 
     Returns
     -------
     tuple
         (B, C) where B has shape (P, M) for source potentials and C has shape
         (P, M) for doublet potentials. Numpy arrays for ``"numpy"`` and
-        ``"numba"``, PyTorch tensors on the device for ``"warp"``.
+        ``"numba"``, PyTorch tensors on the device for ``"warp"`` and ``"torch"``.
     """
     key = str(backend).strip().lower()
     if key == "numpy":
@@ -1457,4 +1458,8 @@ def influence_matrices_backend(
         from ventorum.panel3d.kernels_warp import influence_matrices_warp
 
         return influence_matrices_warp(collocation, panels, device=device, dtype=dtype)
-    raise ValueError(f"Unknown panel backend {backend!r}; use 'numpy', 'numba' or 'warp'.")
+    if key == "torch":
+        from ventorum.panel3d.kernels_torch import influence_matrices_torch
+
+        return influence_matrices_torch(collocation, panels, device=device, dtype=dtype)
+    raise ValueError(f"Unknown panel backend {backend!r}; use 'numpy', 'numba', 'warp' or 'torch'.")

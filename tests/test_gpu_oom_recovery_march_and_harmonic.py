@@ -8,12 +8,9 @@ import pytest
 import ventorum as vt
 from ventorum import gpu
 
-# The ring kernels need NVIDIA Warp. Skip this module where Warp is not installed.
-pytest.importorskip("warp")
-
-from ventorum.gpu import ring_kernels as RK  # noqa: E402
-from ventorum.unsteady import timedomain as td  # noqa: E402
-from ventorum.unsteady.harmonic import NOTE_GPU_OUT_OF_MEMORY, _HarmonicRingSystem  # noqa: E402
+from ventorum.gpu import ring_kernels as RK
+from ventorum.unsteady import timedomain as td
+from ventorum.unsteady.harmonic import NOTE_GPU_OUT_OF_MEMORY, _HarmonicRingSystem
 
 pytestmark = pytest.mark.gpu
 
@@ -23,6 +20,8 @@ def gpu_device():
     """Restore device settings and release GPU buffers after each test."""
     if not gpu.available():
         pytest.skip(f"The GPU pipelines cannot run: {gpu.unavailable_reason()}")
+    if not gpu.has_kernels("ring"):
+        pytest.skip(gpu.kernels_reason("ring"))
     old_dev, old_prec = gpu.get_device(), gpu._precision
     try:
         yield

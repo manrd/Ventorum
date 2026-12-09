@@ -265,8 +265,9 @@ rows, load points, Trefftz points) are made:
 
 * `"auto"` (the default): the backend that `set_vjp_backend` forces, else the choice of
   the machine profile (`ventorum-tune` measures it per case size and device), else the
-  default backend: Numba (then Cython, then numpy) on the CPU, NVIDIA Warp on the GPU,
-  and the reference copy on a GPU without Warp.
+  default backend: Numba (then Cython, then numpy) on the CPU; on the GPU the kernels of
+  the selected GPU kernel backend (`"warp"`, NVIDIA Warp, or `"torch_kernels"`, PyTorch,
+  any GPU of PyTorch; see [Run solves on the GPU](how_to_gpu)).
 * `"kernels"`: the compiled vector-Jacobian-product kernels of the device (a
   `ValueError` when the device has none).
 * `"reference"`: the PyTorch reference copy (slower; the correctness reference).

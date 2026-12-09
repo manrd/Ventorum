@@ -2,8 +2,12 @@
 """GPU solve path of the 3D source-doublet panel method.
 
 This module runs the dense linear algebra of :mod:`ventorum.panel3d.solver`
-on a CUDA GPU. The influence matrices come from the Warp kernels of
-:mod:`ventorum.panel3d.kernels_warp` (one thread per target-panel pair).
+on a GPU of PyTorch (CUDA or ROCm). The influence matrices come from the
+kernels of the backend that :func:`ventorum.gpu.kernel_backend` selects for
+the ``"panel3d"`` family: the NVIDIA Warp kernels of
+:mod:`ventorum.panel3d.kernels_warp` (one thread per target-panel pair) or
+the PyTorch kernels of :mod:`ventorum.panel3d.kernels_torch` (blocks of
+target rows).
 The factorization uses ``torch.linalg.lu_factor`` on the device, and all
 unit onset right-hand sides are solved in one ``lu_solve`` call per system.
 The influence matrices are assembled in float64 (the on-plane self terms
@@ -70,6 +74,30 @@ __all__ = [
 
 #: Number of unit onset right-hand sides solved together (u, v, w, p, q, r).
 N_ONSETS = 6
+
+
+def _kernel_module():
+    """Return (module, suffix) of the panel kernels of the selected backend.
+
+    The suffix is ``"_warp"`` or ``"_torch"`` (the end of the function
+    names of the module). Without a selected backend (no GPU) the Warp
+    module is returned, as before the PyTorch kernels.
+    """
+    from ventorum import gpu
+
+    if gpu.kernel_backend("panel3d") == "torch":
+        from ventorum.panel3d import kernels_torch as mod
+
+        return mod, "_torch"
+    from ventorum.panel3d import kernels_warp as mod
+
+    return mod, "_warp"
+
+
+def _kernel(name: str):
+    """Return the panel kernel function *name* (without the suffix) of the selected backend."""
+    mod, suffix = _kernel_module()
+    return getattr(mod, name + suffix)
 
 
 def _precision_name(dtype) -> str:
@@ -197,15 +225,16 @@ def required_bytes(
     s = 4 if _precision_name(dtype) == "float32" else 8
     nn = n * n
     if assembly == "fused":
-        from ventorum.panel3d.kernels_warp import BLOCK_BYTES, RHS_CHUNK
+        kmod = _kernel_module()[0]
+        block_bytes, rhs_chunk = kmod.BLOCK_BYTES, kmod.RHS_CHUNK
 
         total = 0 if body_cached else n_sys * nn * s
         if ground:
             total += nn * s
         total += 2 * nn * s + (n_sys - 1) * nn * s
         if s != 8:
-            total += min(BLOCK_BYTES, 8 * nn)
-        total += 8 * n * N_ONSETS * (-(-n // RHS_CHUNK))
+            total += min(block_bytes, 8 * nn)
+        total += 8 * n * N_ONSETS * (-(-n // rhs_chunk))
         total += n_sys * 2 * n * N_ONSETS * s
         return int(total)
     is_half = (n_sys == 2) if half is None else bool(half)
@@ -381,7 +410,7 @@ def influence_matrices_device(
     dtype=None,
     far_ratio: float = 5.0,
 ):
-    """Compute B and C on the device with the Warp kernels.
+    """Compute B and C on the device with the kernels of the selected backend.
 
     Same results as :func:`ventorum.panel3d.kernels.influence_matrices`:
     ``B`` holds the source potentials and ``C`` the doublet potentials.
@@ -405,7 +434,7 @@ def influence_matrices_device(
     tuple of torch.Tensor
         (B, C) on the CUDA device with shapes (P, M).
     """
-    from ventorum.panel3d.kernels_warp import influence_matrices_warp
+    influence_matrices_k = _kernel("influence_matrices")
 
     dev = resolve_device(device)
     torch_dtype = resolve_dtype(dtype)
@@ -421,7 +450,7 @@ def influence_matrices_device(
             f"{free / 2**20:.1f} MiB is free on {dev}. Use a coarser mesh "
             "or a GPU with more memory."
         )
-    return influence_matrices_warp(
+    return influence_matrices_k(
         collocation, panels, far_ratio=far_ratio, device=dev, dtype=torch_dtype
     )
 
@@ -434,7 +463,7 @@ def doublet_potential_device(
     dtype=None,
     far_ratio: float = 5.0,
 ):
-    """Compute the doublet potentials C on the device with the Warp kernels.
+    """Compute the doublet potentials C on the device with the kernels of the selected backend.
 
     Same results as :func:`ventorum.panel3d.kernels.doublet_potential`.
     The doublet pair kernel runs with one panel set, so no source
@@ -468,12 +497,12 @@ def doublet_potential_device(
 
 def _check_pair_memory(dev, n_targets: int, n_sources: int, item: int, item_assembly: int) -> None:
     """Refuse a pair kernel call whose output does not fit in free device memory."""
-    from ventorum.panel3d.kernels_warp import BLOCK_BYTES, RHS_CHUNK
+    kmod = _kernel_module()[0]
 
     need = n_targets * n_sources * item
     if item_assembly != item:
-        need += min(BLOCK_BYTES, n_targets * n_sources * item_assembly)
-    need += 8 * n_targets * N_ONSETS * (-(-n_sources // RHS_CHUNK))
+        need += min(kmod.BLOCK_BYTES, n_targets * n_sources * item_assembly)
+    need += 8 * n_targets * N_ONSETS * (-(-n_sources // kmod.RHS_CHUNK))
     free = free_device_bytes(dev)
     if need > free:
         raise MemoryError(
@@ -498,7 +527,7 @@ def doublet_pair_matrix_device(
     """Compute ``C(points, panels_a) + sign * C(points, panels_b)`` on the device.
 
     Same results as :func:`ventorum.panel3d.kernels.doublet_pair_matrix`.
-    The Warp kernel runs in the assembly precision (float64 by default)
+    The kernel runs in the assembly precision (float64 by default)
     and the output is rounded to *dtype* block by block, so the device
     never holds the full matrix in both precisions.
 
@@ -528,7 +557,7 @@ def doublet_pair_matrix_device(
     """
     import torch
 
-    from ventorum.panel3d.kernels_warp import doublet_pair_matrix_warp
+    doublet_pair_matrix_k = _kernel("doublet_pair_matrix")
 
     dev = resolve_device(device)
     torch_dtype = resolve_dtype(dtype)
@@ -537,7 +566,7 @@ def doublet_pair_matrix_device(
     item_k = 4 if kernel_dtype == torch.float32 else 8
     _check_pair_memory(dev, int(np.asarray(points).shape[0]), int(np.asarray(panels_a).shape[0]),
                        item, item_k)
-    return doublet_pair_matrix_warp(
+    return doublet_pair_matrix_k(
         points, panels_a, panels_b, sign, far_ratio=far_ratio, device=dev, dtype=kernel_dtype,
         out_dtype=torch_dtype,
     )
@@ -556,7 +585,7 @@ def pair_system_device(
 ):
     """Compute one parity system on the device: the doublet pair matrix and the source sums.
 
-    The Warp kernels run in float64 (the on-plane self terms need float64
+    The kernels run in float64 (the on-plane self terms need float64
     coordinates). The doublet matrix ``C_a + sign * C_b`` is rounded to
     *dtype* block by block; the source sums ``(B_a + sign * B_b) @ sigma``
     stay in float64. The source matrix is never stored.
@@ -589,14 +618,14 @@ def pair_system_device(
     """
     import torch
 
-    from ventorum.panel3d.kernels_warp import pair_system_warp
+    pair_system_k = _kernel("pair_system")
 
     dev = resolve_device(device)
     torch_dtype = resolve_dtype(dtype)
     item = 4 if torch_dtype == torch.float32 else 8
     _check_pair_memory(dev, int(np.asarray(points).shape[0]), int(np.asarray(panels_a).shape[0]),
                        item, 8)
-    return pair_system_warp(
+    return pair_system_k(
         points, panels_a, panels_b, sign, sigma, far_ratio=far_ratio, device=dev,
         dtype=torch.float64, out_dtype=torch_dtype,
     )
@@ -614,7 +643,7 @@ def doublet_pair_matvec_device(
 ):
     """Compute ``(C_a + sign * C_b) @ x`` in float64 on the device, one block of rows at a time.
 
-    The Warp doublet pair kernel runs in float64, as in the assembly.
+    The doublet pair kernel runs in float64, as in the assembly.
     Each block of rows is multiplied by *x* and released, so the full
     float64 matrix is never stored. The cost is one more pass of the
     doublet pair kernel over the matrix.
@@ -641,12 +670,13 @@ def doublet_pair_matvec_device(
     torch.Tensor
         Product with shape (P, K) in float64 on the device, in m^2/s.
     """
-    from ventorum.panel3d.kernels_warp import BLOCK_BYTES, doublet_pair_matvec_warp
+    kmod = _kernel_module()[0]
+    doublet_pair_matvec_k = _kernel("doublet_pair_matvec")
 
     dev = resolve_device(device)
     n_targets = int(np.asarray(points).shape[0])
     n_sources = int(np.asarray(panels_a).shape[0])
-    need = min(BLOCK_BYTES, 8 * n_targets * n_sources) + 8 * n_targets * N_ONSETS
+    need = min(kmod.BLOCK_BYTES, 8 * n_targets * n_sources) + 8 * n_targets * N_ONSETS
     free = free_device_bytes(dev)
     if need > free:
         raise MemoryError(
@@ -654,7 +684,7 @@ def doublet_pair_matvec_device(
             f"residual of the {n_targets} x {n_sources} pair matrix, but only "
             f"{free / 2**20:.1f} MiB is free on {dev}."
         )
-    return doublet_pair_matvec_warp(points, panels_a, panels_b, sign, x, far_ratio=far_ratio, device=dev)
+    return doublet_pair_matvec_k(points, panels_a, panels_b, sign, x, far_ratio=far_ratio, device=dev)
 
 
 def add_wake_influence(
