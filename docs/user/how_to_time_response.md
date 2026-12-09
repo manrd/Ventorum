@@ -112,11 +112,24 @@ For `kind="alpha"` and `kind="control"`, `res.steady` gives the steady final der
 
 ## Trust, notes and limits
 
+`time_response`, `free_flight`, their batch variants and `indicial_response` report
+`peak_local_mach` [-] and `peak_local_mach_time` [s]. The peak covers all stored
+steps and all bound-ring control points. It uses the free stream plus gust
+minus local surface velocity, without induced velocity, divided by the ISA
+speed of sound at `condition.rho`. At or above the incompressible Mach limit,
+the run gives one `RuntimeWarning` and a trust note with the peak and its time.
+The history trust uses the steady compressibility penalty for that peak and
+retains all other penalties. The run continues even above the steady refusal
+limit. The loads and coefficients keep the incompressible equations and do
+not receive a compressibility correction. For an indicial response, the peak
+describes the physical step before normalisation. In free flight, the peak
+excludes discarded coupling iterates and steps rejected after ground contact.
+
 - Use at least 8 chordwise panels (`n_chord >= 8`) for unsteady pitching-moment accuracy. Values below 8 add a warning to `res.trust.warnings` and `res.trust_notes` while preserving the steady trust score and rating of `res.base.totals.trust`.
 - **Device and precision.** The time-domain solver runs on the CPU (float64) or on a CUDA GPU (`float64` or `float32`). Select the device with `ventorum.gpu.set_device("auto" | "cpu" | "gpu")` (or `VENTORUM_DEVICE`) and the GPU precision with `ventorum.gpu.set_precision("auto" | "float32" | "float64")` (or `VENTORUM_GPU_PRECISION`). With `"auto"`, small marches stay on the CPU and larger marches run on the GPU. `res.device` and `res.precision` record what ran, and `res.notes` states the device (or the fallback reason if CUDA is unavailable or runs out of memory). On the GPU, a Python `gust` callable runs on the host at every step and copies its velocities to the device, so it adds a host cost per step. Device memory is freed when the call ends.
 - Wind shear is rotational flow. The potential-flow vortex-ring solver feels shear only as an onset velocity at wing and wake nodes; `res.notes` states this whenever `wind_shear` is used.
 - Only the vortex-lattice solver (`solver_type="vlm"` or `"auto"`) is supported. Lifting-line and Fourier solvers raise `InputError`.
-- Incompressible flow only: Mach numbers above 0.3 raise `InputError`.
+- Incompressible flow only: mean Mach numbers above 0.3 raise `InputError`.
 - Prescribed wake only: wake rows convect with the local free-stream plus gust velocity without induced roll-up. No surface pressure coefficient (`Cp`) output is computed.
 
 See `examples/14_time_response.py` for a runnable script (output on an AR 6 flapped wing with `n_panels=6, n_chord=8` at `V_inf = 25 m/s`, `alpha = 3 deg`: pitch plus flap gives `CL` in `[0.090, 0.517]` and `Cm` in `[-0.064, 0.054]`; the 2 m/s 1-cosine gust peaks at `CL = 0.482`; the logarithmic headwind shear at `h/c = 0.6` reaches `CL = 0.353`) and the [time-domain theory chapter](../theory/unsteady_time_domain.md) for the equations and verification.

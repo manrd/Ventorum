@@ -8,6 +8,16 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Added
+
+- Agent flight conditions accept optional `mach` where the Python path accepts it.
+  The solver correction, trust rating, scope refusal and speed mismatch note follow
+  Python. Tools without Mach support keep a refusal that states the reason.
+- Time histories report the peak local onset Mach number and its time. At or
+  above the incompressible limit, prescribed, free-flight, batch and indicial responses
+  give one warning and apply the steady compressibility trust rule. Loads
+  and coefficients are unchanged.
+
 ### Changed
 
 - Performance: fuse CPU ring velocity evaluation with circulation weighting in
