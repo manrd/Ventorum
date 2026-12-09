@@ -120,4 +120,4 @@ The kernel cache of a CPU sweep (about 38 bytes per panel squared) belongs to th
 * A GPU that was idle runs at low clocks for the first part of the next work (on the test machine, about 0.3 s of GPU work). A short solve after an idle time can then take some times longer than the same solve in a series. The tuner measures a GPU in use.
 * A nonlinear sweep past the maximum lift gains little on the GPU: the cases that do not settle are solved on the CPU, in order (see above).
 
-The known speed limits of the GPU pipelines (nonlinear sweeps past the maximum lift, the host work of small cases, the batched LU of small systems) are entries PL-2 to PL-4 of [Known performance limits](performance_limits).
+The known speed limits of the GPU pipelines (nonlinear sweeps past the maximum lift, the host work of small cases, the batched LU of small systems) are entries PL-2 to PL-4 of [Known performance limits](performance_limits). The float64 guard product of the float32 PyTorch kernels and the kernel-backend choice of the tuner are entries PL-11 and PL-12.

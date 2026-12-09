@@ -231,7 +231,7 @@ GPU would be faster. To see the crossovers on a machine, run
 
 **What happens.** The panel kernels decide whether a target point lies on the plane of a panel with a tolerance that follows the precision of the inputs and the size of the panel. In float32 this band is about 1e-5 of the panel scale. A wake panel of the default wake is long (50 times the largest chord), so its float32 band is about 0.3 mm for a 1 m chord. On a fine mesh, the body points near the trailing edge lie closer than that to the wake plane: in float32 their wake influence becomes zero, and the lift of the wing is wrong (by most of its value at the default mesh).
 
-**What Ventorum does now.** The numpy, Numba and Warp panel kernels refuse float32 inputs and float32 kernel arithmetic with a `ValueError`. The panel solver builds its geometry and assembles its matrices in float64 on every backend; on the GPU it rounds the assembled matrix to the solve precision (float32 by default) after the float64 assembly. Results of the solver do not change.
+**What Ventorum does now.** The numpy, Numba, Warp and PyTorch panel kernels refuse float32 inputs and float32 kernel arithmetic with a `ValueError`. The panel solver builds its geometry and assembles its matrices in float64 on every backend; on the GPU it rounds the assembled matrix to the solve precision (float32 by default) after the float64 assembly. Results of the solver do not change.
 
 **Cost.** The GPU assembly runs in float64, which consumer GPUs run at a fraction of their float32 rate.
 
@@ -294,6 +294,51 @@ parallel plan) with the Numba kernels can stop the process.
 is `"workqueue"`, run the cases one at a time (one worker, all kernel
 threads in the case), and give the reason in the dispatch record. A test
 on macOS without libomp or TBB must show it.
+
+## PL-11: The float32 PyTorch GPU kernels compute a float64 guard product
+
+**Cause.** The vortex kernels of the lattice, ring and steady-wake
+families compute the cross product `(b - a) x (P - a)` of a segment. Near
+the line of the segment this product is sensitive to rounding. The float32
+Warp kernels compute it with compensated products of float32 pairs (see
+`ventorum.gpu.compensated`). The float32 PyTorch kernels compute it in
+float64: PyTorch gives no control of the fused multiply-add and of the
+rounding of one product, which the compensated products need.
+
+**What Ventorum does now.** The float32 PyTorch kernels accept the float32
+pair arguments of the Warp kernels and do not read them. Their results are
+as accurate as, or more accurate than, those of the compensated products.
+
+**Cost.** Consumer GPUs run float64 at a small fraction of their float32
+rate (1/16 on AMD RDNA2 and RDNA3 consumer cards, 1/32 or less on most
+NVIDIA consumer cards). The guard product is a large part of the float32
+kernel time, so the float32 PyTorch kernels are slower than they can be.
+On a GPU where the tuner selects the PyTorch kernels (all AMD GPUs), the
+float32 pipelines pay this cost.
+
+**How to remove the limit.** Port the compensated products to PyTorch, with
+tests on each vendor that a plain float32 product fails the same bound. The
+error-free products need a fused multiply-add with one rounding; this must
+be shown on ROCm and on CUDA before the port can replace the float64 product.
+
+## PL-12: The tuner chooses the GPU kernel backend from the lattice pipelines
+
+**Cause.** Where NVIDIA Warp and the PyTorch kernels can both run, the
+tuner (`ventorum-tune`) times sweeps of the lattice pipelines with each
+backend and stores one choice, `gpu.kernels`. The choice applies to the
+four families with PyTorch kernels (lattice, ring, vjp and panel3d).
+
+**What Ventorum does now.** The ring, vjp and panel3d families use the
+backend that the lattice sweeps select. `VENTORUM_GPU_KERNELS` sets the
+backend of all families for a process.
+
+**Cost.** On a GPU where the backends rank differently for another family
+(for example the 3D panel assembly), that family can run on the slower
+backend. Without Warp (AMD GPUs) there is no choice and no cost.
+
+**How to remove the limit.** Time each family with a case of its own and
+store one choice per family, with a test that the stored choice of each
+family is used.
 
 ## Ground-sweep solve
 
