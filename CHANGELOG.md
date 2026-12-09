@@ -20,6 +20,12 @@ a minor version can change a public interface.
 
 ### Changed
 
+- Performance: the float32 GPU kernels (vortex rings, steady wake and the fixed part of the
+  horseshoe lattice) compute the collinearity-sensitive cross product `(b - a) x (P - a)` of a
+  segment as a compensated float32 product of the float32 pairs (error-free transformations
+  TwoSum and TwoProduct with FMA; Dekker 1971; Ogita, Rump and Oishi 2005), and not in float64.
+  The ring steady-wake rays use compensated float32 products for `d x r` and `d . r`. Points
+  on segment lines keep the accuracy of the guard. The float64 kernels do not change.
 - Performance: fuse CPU ring velocity evaluation with circulation weighting in
   the time march. Numba returns the summed velocity without a per-ring tensor.
 - Performance: the GPU time march sums the circulation-weighted ring velocities of the wake and the
