@@ -47,9 +47,16 @@ a minor version can change a public interface.
 
 ### Fixed
 
-- RESULT CHANGE. Seal a shared vortex-lattice edge between two deflected controls
-  with a transition of the hinge fraction and deflection. Resolved gaps retain
-  their previous treatment. The seal does not model flow through a physical slot.
+- RESULT CHANGE. Seal a shared vortex-lattice edge between two deflected
+  controls. The open slit there did not converge with the mesh. The edge uses
+  fixed hinges: the mean of the two hinge fractions at a shared node, and the
+  hinge of each neighbour at the ends of a single gap strip. The hinges and
+  rotation axes do not switch when a deflection passes through zero, so the
+  geometry and the gradients are continuous. This also changes the neutral
+  seal next to a control with a different hinge. The change is small on
+  converged spanwise meshes and larger on coarse ones. Resolved gaps
+  retain their previous treatment. The seal does not model flow through a
+  physical slot.
 - History stall checks exclude the strips beside unresolved open control slits and name those strips in one
   trust note. The other strips remain checked. Stored loads and steady results are unchanged.
 - RESULT CHANGE. Seal the vortex-lattice side edge between a deflected control and a control

@@ -133,15 +133,15 @@ REFERENCE = {
         'cd8235c1c753db521d51c47b2f78e314b22eb89e547caa99fc242c906876d8a4',
     ),
     ('light', 4, 'uniform', False): (
-        '6df00ffd98c968b928998ba90118d17409eca336cee69c2ef00cc28ae3a5dc79',
-        '48603bf6b08e54153f3ee63994c93ea252fbcd274f79e738f64664ef1ee3469b',
+        '9b464ed1f422a39c30a1470dbbe04515e8da651d7137a21ae11dc229fabae12d',
+        '01b00e61d128bc6e0018e5956671b11ae58491d9b367578eb523b67b1608e251',
     ),
     ('light', 4, 'uniform', True): (
-        'f4136601a561c372bcf144594a77fbaee7ef7491e7c6baad2d18cbda3c5de02e',
+        '7fbb7f07e57fd6dc49242864ec2ba85becfcd5cf8ba76ff474399a8ba9c512be',
         '2192510f63b8df0f8ab3e86db00af8f2178451e93c7b05c35f39ca1175df8060',
     ),
     ('light', 4, 'cosine', False): (
-        'caef931e359b4375aab2d0c0b950568c1b89fbf674294d939b4d97b14aa1720a',
+        '42882cdb4abf0d5e75643fbda51537a8bb4a3b3169673ed144fece510dbcabd0',
         '1366a3f4cd19bc0ef5448fbc0648f90aa3c7abb19275e253aca1d941945185b0',
     ),
     ('light', 4, 'cosine', True): (
@@ -149,19 +149,19 @@ REFERENCE = {
         'b86a36301d02468cc74fa551791a8df5ea2934adb2db1092d90d9bb23a6df5cb',
     ),
     ('light', 16, 'uniform', False): (
-        '835b0c30969b7566de78300f52b187ade4a27f263fe15f17cc417860f92362be',
-        '71a658a5504339da7be37337cef1efed8f274b645d4fe977e40fbfaf63003f38',
+        '1f62a851166f6ee913a0d48076900c87b58459a7ad5d2442ccf3f7e4d1fcd113',
+        'dff08c04d90e9666fe0dea59da4b31c4d44fd2d028ed9db442b04656dc814b12',
     ),
     ('light', 16, 'uniform', True): (
-        '1afcf06057bb053c74c652e6d0ff106b33a99ffda91ed559946c8d47350bd9a6',
+        '83f88c5211eaefbc8c386cc08e933fb04fbec2be3a3385623f42754d2e020f2e',
         'b3215acb2dfac149377bb0ecd22f47d28781426db0373f93d1bb41e9fcc1a054',
     ),
     ('light', 16, 'cosine', False): (
-        '5cb6b7410ed8fc8136715d543ba254735e1dcbbac9d4be76879f632987237f34',
-        'b0fac62a2e020f8b829431c4c3b215d5417b838e730a86286c06fc2ac859e313',
+        'e99b96ca203c4a86a63630b921ab46b9ba7523d56df90f98589a98ef741431b5',
+        'ab58276e636ea2837fa2770e257196b396a8042ec916d68ed910ea1ac1f8991e',
     ),
     ('light', 16, 'cosine', True): (
-        '991692b62f91277a888f303995acf4179981c2f831367e476778b893087a2daa',
+        '4789617a2ac116d47d077823d75f7f9dda1fca3729987cd3ba916e7d7fe87acc',
         '339f85cfcbc1c9411072602d539219cce2b453d7edf96ec031c8aa91d75e3e95',
     ),
     ('swept', 1, 'uniform', False): (
@@ -237,7 +237,7 @@ REFERENCE = {
         '55c2831a907d094e37451309940a62a270b509ce1bc9a08d2f713966f3c21a98',
     ),
     ('touching', 4, 'cosine', False): (
-        '1170e879e1c4e43870b2738eccc0e33266f409fe9563f10d3a3882508ca0864b',
+        '4b6b62a63d65a4602d923599fba3862d6fcbd3af467420220524ce63302d5ebc',
         '4fe46961471f491a20b2893dbfd75d064517e0460fabf2eef7c6441c12ea5ad1',
     ),
     ('touching', 4, 'cosine', True): (
@@ -253,7 +253,7 @@ REFERENCE = {
         '91b6051323213e4639c2696c64bd26540bd59180c1c37d623a304b7ecd0ce769',
     ),
     ('touching', 16, 'cosine', False): (
-        'c3a00d0b71bfba7c39181dfae48faa5c82a7af4f9517ce5a84a0b132b5a8fdfe',
+        '9f9b595c18bc0b8bc0543e00f3f150c7cac0ca4aca055ed10af0d67449999228',
         '339f01d7cc8158d99da7d09cb7bc33454ca3dda9c59a4cbbb75304763e51e102',
     ),
     ('touching', 16, 'cosine', True): (
