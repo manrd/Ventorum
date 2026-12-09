@@ -55,6 +55,10 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The float32 check of the batched 3D panel conditions on the GPU compares each
+  scalar coefficient on the scale of the largest force or moment coefficient. A
+  coefficient that passes through zero no longer gets a bound below float32 rounding.
+
 - Tests compare float array reference moments within round-off bounds across
   platforms. Array structure, discrete values and lattice metadata stay exact.
   The neutral-control gradient check accounts for finite-difference round-off.

@@ -37,18 +37,31 @@ def _conditions():
     return [FlightCondition(V_inf=30.0, alpha=float(a)) for a in np.radians(np.arange(-3, 6))]
 
 
-def _close(new, old, tol=1e-12):
-    """Check the array relative rule with an absolute floor near zero."""
+def _close(new, old, tol=1e-12, floor=0.0):
+    """Check the array relative rule with an absolute floor near zero.
+
+    *floor* is a lower bound of the scale [-]; it keeps the bound of a value
+    that passes through zero on the size of the other coefficients.
+    """
     a, b = np.asarray(new), np.asarray(old)
     assert a.shape == b.shape
     if not b.size:
         return
-    scale = float(np.max(np.abs(b)))
+    scale = max(float(np.max(np.abs(b))), floor)
     assert np.max(np.abs(a - b)) <= max(tol * scale, 1e-14)
 
 
-def _panel_equal(new, old, tol=1e-12, bits=False):
-    """Check every field, including the condition and Kutta metadata."""
+def _panel_equal(new, old, tol=1e-12, bits=False, coefficient_floor=False):
+    """Check every field, including the condition and Kutta metadata.
+
+    With *coefficient_floor*, the scale of each scalar field is at least the
+    largest force or moment coefficient of *old*. Two float32 solves agree
+    to the float32 rounding of the largest coefficient, not to a fraction of
+    a coefficient that passes through zero (Cn near zero sideslip moment).
+    """
+    floor = 0.0
+    if coefficient_floor:
+        floor = max(abs(getattr(old, k)) for k in ("CL", "CD_pressure", "CY", "Cl", "Cm", "Cn"))
     for f in fields(old):
         a, b = getattr(new, f.name), getattr(old, f.name)
         if isinstance(b, (float, np.ndarray)):
@@ -56,7 +69,7 @@ def _panel_equal(new, old, tol=1e-12, bits=False):
                 assert np.array_equal(a, b), f.name
             else:
                 try:
-                    _close(a, b, tol)
+                    _close(a, b, tol, floor if isinstance(b, float) else 0.0)
                 except AssertionError as exc:
                     raise AssertionError(f.name) from exc
         else:
@@ -219,11 +232,12 @@ def test_batched_gpu_matches_old_gpu(dtype, monkeypatch):
     solver = _solver(backend="gpu", dtype=dtype)
     conditions = [replace(c, beta=0.02, p=0.03, q=-0.02, r=0.01) for c in _conditions()]
     reference = _scalar_results(solver, conditions)
+    tol, floor = (1e-5, True) if dtype == "float32" else (1e-12, False)
     for a, b in zip(solver.solve_conditions(conditions), reference):
-        _panel_equal(a, b, 1e-5 if dtype == "float32" else 1e-12)
+        _panel_equal(a, b, tol, coefficient_floor=floor)
     monkeypatch.setattr(solver_module, "_CONDITION_BATCH_BYTES", 3 * solver._condition_bytes())
     for a, b in zip(solver.solve_conditions(conditions), reference):
-        _panel_equal(a, b, 1e-5 if dtype == "float32" else 1e-12)
+        _panel_equal(a, b, tol, coefficient_floor=floor)
 
 
 def test_pressure_kutta_unchanged(monkeypatch):
