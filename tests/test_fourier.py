@@ -110,3 +110,54 @@ def test_reported_aspect_ratio_and_e_use_b_ref():
     lin = vt.analyze(vt.Aircraft(surfaces=[wing], b_ref=8.0), cond,
                      settings=vt.SolverSettings(solver_type="linear")).totals
     assert user.AR == pytest.approx(lin.AR, rel=1e-12)
+
+
+def _profile_aircraft(ref, cd0):
+    """Rectangular wing with a constant section Cd0 [-] and the reference point ref [m]."""
+    af = vt.LinearAirfoil(Cd0=cd0)
+    w = vt.LiftingSurface(semi_span=4.0, sections=[vt.WingSection(y_frac=0.0, chord=1.0, airfoil=af),
+                                                   vt.WingSection(y_frac=1.0, chord=1.0, airfoil=af)])
+    return vt.Aircraft(surfaces=[w], ref_point=np.array(ref, dtype=float))
+
+
+@pytest.mark.parametrize("cd0", [0.0, 0.02])
+def test_moment_transfer_to_a_lateral_reference_point(cd0):
+    """All three moments obey M2 = M1 + (p1 - p2) x F for a reference off the centre line.
+
+    Regression: the solver used only the x and z of the reference point, so
+    Cl and Cn stayed zero when the reference point moved along y.
+    """
+    p1, p2 = np.array([0.25, 0.0, 0.0]), np.array([0.25, 1.0, -0.3])
+    cond = vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
+    st = vt.SolverSettings(solver_type="fourier", n_panels=40)
+    r1 = vt.analyze(_profile_aircraft(p1, cd0), cond, st)
+    r2 = vt.analyze(_profile_aircraft(p2, cd0), cond, st)
+    t = r1.totals
+    ca, sa = np.cos(cond.alpha), np.sin(cond.alpha)
+    cd = t.CDi + (t.CDp or 0.0)
+    f = np.array([t.CL * (-sa) + cd * ca, 0.0, t.CL * ca + cd * sa])  # force coefficient, x aft, z up
+    ref = _profile_aircraft(p1, cd0)
+    ref.compute_reference_values()
+    m = np.cross(p1 - p2, f)  # moment change about the new point [m], per q S
+    # AVL signs: Cl = -M_x / (q S b), Cm = M_y / (q S c), Cn = -M_z / (q S b).
+    assert t.Cl == pytest.approx(0.0, abs=1e-14) and t.Cn == pytest.approx(0.0, abs=1e-14)
+    assert r2.totals.Cl == pytest.approx(-m[0] / ref.b_ref, abs=1e-12)
+    assert r2.totals.Cm == pytest.approx(t.Cm + m[1] / ref.c_ref, abs=1e-12)
+    assert r2.totals.Cn == pytest.approx(-m[2] / ref.b_ref, abs=1e-12)
+    assert abs(r2.totals.Cl) > 0.01
+
+
+def test_profile_drag_moment_matches_the_linear_lifting_line():
+    """The profile drag at the quarter chord gives a pitching moment about a point below the wing.
+
+    Regression: the moment used only the lift and the induced drag. At zero
+    lift, a drag CDp with an arm of 1 m above the reference point and a chord
+    of 1 m gives delta Cm = CDp.
+    """
+    cond = vt.FlightCondition(V_inf=30.0, alpha=0.0)
+    ref = [0.25, 0.0, -1.0]
+    for solver in ("fourier", "linear"):
+        st = vt.SolverSettings(solver_type=solver, n_panels=40)
+        d_cm = (vt.analyze(_profile_aircraft(ref, 0.02), cond, st).totals.Cm
+                - vt.analyze(_profile_aircraft(ref, 0.0), cond, st).totals.Cm)
+        assert d_cm == pytest.approx(0.02, abs=1e-12), solver

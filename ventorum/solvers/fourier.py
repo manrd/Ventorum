@@ -298,6 +298,12 @@ def _fourier_system(fingerprint, surf: LiftingSurface, N: int):
         return float(np.sum(h / 6.0 * (f[0:-1:2] + 4.0 * f[1::2] + f[2::2])))
     q_geo["int_c2_cm0"] = 2.0 * simpson(c2cm)   # both halves
     q_geo["int_c_cd0"] = 2.0 * simpson(ccd)
+    # First moments of the profile drag along x and z: x_qc and z_qc are
+    # linear on each interval, so c Cd0 x_qc and c Cd0 z_qc are cubic and
+    # Simpson is exact. The two halves are mirror images, so the first
+    # moment along y is the surface y position times the integral of c Cd0.
+    q_geo["int_c_cd0_x"] = 2.0 * simpson(ccd * sd["x_qc"])
+    q_geo["int_c_cd0_z"] = 2.0 * simpson(ccd * sd["z_qc"])
     for arr in [mu, lhs, *st.values(), *(v for v in q_geo.values() if isinstance(v, np.ndarray))]:
         arr.flags.writeable = False
     hit = (b, theta, st, mu, n_idx, lhs, theta_q, q_geo, sin_n_theta, sin_n_theta_q)
@@ -369,7 +375,9 @@ class FourierSolver(BaseSolver):
         q_data = dict(q_geo)
         ref = aircraft.moment_reference()
         q_data["x_ref"] = float(ref[0])
+        q_data["y_ref"] = float(ref[1])
         q_data["z_ref"] = float(ref[2])
+        q_data["y_surface"] = float(np.asarray(surf.position, dtype=float)[1])
         return aircraft, surf, N, b, theta, st, mu, n_idx, lhs, theta_q, q_data, sin_n_theta, sin_n_theta_q
 
     @staticmethod
@@ -436,16 +444,36 @@ class FourierSolver(BaseSolver):
         F_x = dF * (-sa + alpha_i_q * ca)
         F_z = dF * (ca + alpha_i_q * sa)
         q_inf = 0.5 * rho * V * V
-        lift_moment = float(np.sum((q_data["z_qc"] - q_data["z_ref"]) * F_x
-                                   - (q_data["x_qc"] - q_data["x_ref"]) * F_z))
+        y_q = q_data["y_surface"] + 0.5 * b * np.cos(theta_q)
+        # Moments of the section forces about the full reference point (x aft,
+        # y right, z up): M = r x F with F = (F_x, 0, F_z).
+        r_x = q_data["x_qc"] - q_data["x_ref"]
+        r_y = y_q - q_data["y_ref"]
+        r_z = q_data["z_qc"] - q_data["z_ref"]
+        M_x = float(np.sum(r_y * F_z))
+        M_y = float(np.sum(r_z * F_x - r_x * F_z))
+        M_z = float(np.sum(-r_y * F_x))
+        # The profile drag q c Cd0 dy acts along the free stream, (cos(alpha), 0,
+        # sin(alpha)), at the section quarter chord, as in the lattice loads.
+        drag = q_inf * q_data["int_c_cd0"]
+        drag_x = q_inf * (q_data["int_c_cd0_x"] - q_data["x_ref"] * q_data["int_c_cd0"])
+        drag_y = drag * (q_data["y_surface"] - q_data["y_ref"])
+        drag_z = q_inf * (q_data["int_c_cd0_z"] - q_data["z_ref"] * q_data["int_c_cd0"])
+        M_x += drag_y * sa
+        M_y += drag_z * ca - drag_x * sa
+        M_z -= drag_y * ca
         section_moment = q_inf * q_data["int_c2_cm0"]
-        Cm = float((lift_moment + section_moment) / (q_inf * S * c_ref))
+        Cm = float((M_y + section_moment) / (q_inf * S * c_ref))
+        # AVL signs: Cl > 0 right wing down, Cn > 0 nose right (geometry axes).
+        b_ref = float(aircraft.b_ref)
+        Cl_total = float(-M_x / (q_inf * S * b_ref))
+        Cn_total = float(-M_z / (q_inf * S * b_ref))
         CDp = float(q_data["int_c_cd0"] / S) if has_profile else None
         CD_total = CDi + (CDp if CDp is not None else 0.0)
 
         totals = IntegratedResult(
             CL=CL, CDi=CDi, CDp=CDp, CD_total=CD_total if has_profile else None,
-            e=e, AR=AR_ref, Cm=Cm,
+            e=e, AR=AR_ref, Cm=Cm, Cl=Cl_total, Cn=Cn_total,
         )
         notes = _unused_shape_notes(aircraft) + fourier_convergence_notes(surf, AR, N)
         # The direct solve has no tolerance: it counts as converged when its

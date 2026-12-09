@@ -55,6 +55,11 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The Fourier lifting line gives the rolling and yawing moments about a moment
+  reference point off the plane of symmetry (they were zero), and its moments
+  include the profile drag at the quarter chord along the free stream (Cm left it
+  out). The results agree with the linear lifting line.
+
 - The float32 check of the batched 3D panel conditions on the GPU compares each
   scalar coefficient on the scale of the largest force or moment coefficient. A
   coefficient that passes through zero no longer gets a bound below float32 rounding.

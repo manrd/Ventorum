@@ -46,24 +46,34 @@ with $AR = b^2/S_\text{ref}$, where $b$ is the span of the wing. The reported as
 
 The profile drag uses the section value $C_{d0}$: $C_{Dp} = \frac{1}{S_\text{ref}} \int_{-b/2}^{b/2} c\, C_{d0}\, dy$.
 
-### Pitching moment
+### Moments
 
-The pitching moment about the reference point $(x_\text{ref}, z_\text{ref})$ has two parts.
+The moments are taken about the full reference point $(x_\text{ref}, y_\text{ref}, z_\text{ref})$ (x aft, y right, z up). They have three parts.
 
-1. The section moments: $M_0 = q_\infty \int c^2 C_{m0}\, dy$ [N m].
-2. The moment of the section forces. The force per unit span, $\rho V_\infty \Gamma$ [N/m], is normal to the local flow, which the downwash turns by $\alpha_i$. It acts at the quarter-chord point $(x_{qc}, z_{qc})$ and has a lift part normal to the free stream, along $(-\sin\alpha, 0, \cos\alpha)$, and an induced-drag part $\alpha_i$ times as large along the free stream, $(\cos\alpha, 0, \sin\alpha)$. Thus
-
-```{math}
-dF_x = \rho V_\infty \Gamma\,(-\sin\alpha + \alpha_i \cos\alpha)\, dy, \qquad
-dF_z = \rho V_\infty \Gamma\,(\cos\alpha + \alpha_i \sin\alpha)\, dy,
-```
+1. The section moments: $M_0 = q_\infty \int c^2 C_{m0}\, dy$ [N m], about the y axis.
+2. The moment of the section forces. The force per unit span, $
+ho V_\infty \Gamma$ [N/m], is normal to the local flow, which the downwash turns by $\alpha_i$. It acts at the quarter-chord point $(x_{qc}, y, z_{qc})$ and has a lift part normal to the free stream, along $(-\sin\alpha, 0, \cos\alpha)$, and an induced-drag part $\alpha_i$ times as large along the free stream, $(\cos\alpha, 0, \sin\alpha)$. Thus
 
 ```{math}
-M_y = \int \left[ (z_{qc} - z_\text{ref})\, dF_x - (x_{qc} - x_\text{ref})\, dF_z \right] + M_0,
-\qquad C_m = \frac{M_y}{q_\infty S_\text{ref} c_\text{ref}}.
+dF_x = 
+ho V_\infty \Gamma\,(-\sin\alpha + \alpha_i \cos\alpha)\, dy, \qquad
+dF_z = 
+ho V_\infty \Gamma\,(\cos\alpha + \alpha_i \sin\alpha)\, dy.
 ```
 
-The force integral uses Gauss-Legendre quadrature in $\theta$ with $8N$ points ($dy = \tfrac{b}{2}\sin\theta\, d\theta$). The section data are linear between the given sections, so $c^2 C_{m0}$ is a cubic and $c\,C_{d0}$ a quadratic on each interval; Simpson's rule on each interval gives these integrals exactly.
+3. The moment of the profile drag. The drag per unit span, $q_\infty c\, C_{d0}$ [N/m], acts at the quarter-chord point along the free stream, $(\cos\alpha, 0, \sin\alpha)$, as in the lattice loads.
+
+With $\mathbf{r} = (x_{qc} - x_\text{ref},\ y - y_\text{ref},\ z_{qc} - z_\text{ref})$ and $d\mathbf{F}$ the sum of the force parts 2 and 3, the moment is $\mathbf{M} = \int \mathbf{r} \times d\mathbf{F} + (0, M_0, 0)$. The coefficients use the signs of the lattice solvers (AVL):
+
+```{math}
+C_l = -\frac{M_x}{q_\infty S_\text{ref} b_\text{ref}}, \qquad
+C_m = \frac{M_y}{q_\infty S_\text{ref} c_\text{ref}}, \qquad
+C_n = -\frac{M_z}{q_\infty S_\text{ref} b_\text{ref}}.
+```
+
+The load is symmetric, so $C_l$ and $C_n$ are zero when the reference point is on the plane of symmetry. A reference point off that plane gives the moment of the total force about it.
+
+The force integral uses Gauss-Legendre quadrature in $\theta$ with $8N$ points ($dy = \tfrac{b}{2}\sin\theta\, d\theta$). The section data are linear between the given sections, so $c^2 C_{m0}$, $c\,C_{d0}\,x_{qc}$ and $c\,C_{d0}\,z_{qc}$ are cubics and $c\,C_{d0}$ a quadratic on each interval; Simpson's rule on each interval gives these integrals exactly.
 
 ## Assumptions
 
