@@ -120,6 +120,7 @@ from ventorum.aero.vortex import chain_ends, chain_position
 from ventorum.aero.vortex_ring import _PreparedRingCore, _ring_velocity_sum, ring_normal_influence, ring_velocity
 from ventorum.core.datatypes import FlightCondition
 from ventorum.core.errors import InputError
+from ventorum.core.trust import isa_speed_of_sound
 from ventorum.geometry.lattice import CLAF_MAX, CLAF_MIN, VortexLattice
 from ventorum.unsteady.harmonic import (
     NOTE_GPU_OUT_OF_MEMORY,
@@ -866,6 +867,11 @@ class _TimeDomainResponse:
     initial_wake_length : float or None
         Length ``L0`` [m] used to size the steady initial wake, or None for
         ``"impulsive"``.
+    peak_local_mach : float
+        Peak onset Mach number [-] at the bound-ring control points. Excludes
+        induced velocity and includes gust and surface motion.
+    peak_local_mach_time : float
+        First time [s] at which the peak onset Mach number occurs.
     """
 
     time: np.ndarray
@@ -914,6 +920,8 @@ class _TimeDomainResponse:
     initial_wake: str = "impulsive"
     n_initial_wake: int = 0
     initial_wake_length: float | None = None
+    peak_local_mach: float = 0.0
+    peak_local_mach_time: float = 0.0
 
 
 def _eval_gust(
@@ -2704,6 +2712,10 @@ class _TimeDomainStepper:
 
         self.lattice = lattice
         self.condition = condition
+        self._speed_of_sound = isa_speed_of_sound(float(condition.rho))
+        # Each repeated step overwrites its diagnostic. Coupling iterates and
+        # GPU fallback must not retain a peak from a discarded evaluation.
+        self.local_mach = np.zeros(n_steps_int + 1, dtype=np.float64)
         self.rings = rings
         self.ground = ground
         self.backend = backend
@@ -3752,6 +3764,10 @@ class _TimeDomainStepper:
                     age_k = n0 - 1 - (r0 + k_off)
                     cache_g[age_k, i0:i1] = vw_4d[:, k_off, :, :]
 
+    def _record_local_mach(self, step: int, peak_speed: float) -> None:
+        """Store the peak onset speed [m/s] of one step as a Mach number [-]."""
+        self.local_mach[step] = peak_speed / self._speed_of_sound
+
     def advance_prescribed(self, step: int | None = None) -> _StepLoads:
         """Advance one step using the pre-sampled prescribed motion and control histories."""
         assert self.m_axes is not None
@@ -4023,6 +4039,7 @@ class _TimeDomainStepper:
         if v_fl_cp is not None:
             v_surf_cp = v_surf_cp + v_fl_cp
         v_onset_cp = self.V_0[None, :] if gust_fn is None else self.V_0[None, :] + _eval_gust(gust_fn, cp, t_now)
+        self._record_local_mach(step, float(np.max(np.linalg.norm(v_onset_cp - v_surf_cp, axis=1))))
         rhs = np.sum((v_surf_cp - v_onset_cp) * normal_bc, axis=1)
 
         if n_active > 0:
@@ -4550,6 +4567,9 @@ class _TimeDomainStepper:
             v_onset_cp_g = st["V_0"][None, :]
         else:
             v_onset_cp_g = st["V_0"][None, :] + engine._f64(_eval_gust(gust_fn, cp_g.cpu().numpy(), t_now))
+        self._record_local_mach(step, float(torch.linalg.vector_norm(
+            v_onset_cp_g - v_surf_cp_g, dim=1,
+        ).max().item()))
         rhs_g = torch.sum((v_surf_cp_g - v_onset_cp_g) * normal_bc_g, dim=1)
 
         if n_active > 0:
@@ -5158,4 +5178,6 @@ def _solve_time_rings(
         initial_wake=stepper.initial_wake,
         n_initial_wake=stepper.n_initial_wake,
         initial_wake_length=stepper.initial_wake_length,
+        peak_local_mach=float(np.max(stepper.local_mach)),
+        peak_local_mach_time=float(stepper.time[np.argmax(stepper.local_mach)]),
     )

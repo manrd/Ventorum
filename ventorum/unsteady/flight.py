@@ -262,6 +262,11 @@ class FreeFlightResult:
         Steady vortex-lattice result of the mean state.
     trust : TrustScore or None
         Trust score of the mean state with the unsteady warnings added.
+    peak_local_mach : float
+        Peak onset Mach number [-] over the stored steps and bound-ring
+        control points. Includes gust and motion. Excludes induced velocity.
+    peak_local_mach_time : float
+        First time [s] of the peak local onset Mach number.
     trust_notes : list[str]
         Unsteady trust warnings of this run.
     notes : list[str]
@@ -360,6 +365,8 @@ class FreeFlightResult:
     initial_wake: str = "impulsive"
     n_initial_wake: int = 0
     initial_wake_length: float | None = None
+    peak_local_mach: float = 0.0
+    peak_local_mach_time: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         """Return a strict JSON-compatible dictionary of the result."""
@@ -453,6 +460,8 @@ class FreeFlightResult:
                 None if self.initial_wake_length is None else _json_float(self.initial_wake_length)
             ),
             "trust": _pack_trust(self.trust),
+            "peak_local_mach": float(self.peak_local_mach),
+            "peak_local_mach_time": float(self.peak_local_mach_time),
             "trust_notes": list(self.trust_notes),
             "notes": list(self.notes),
         }
@@ -539,6 +548,8 @@ def _build_free_flight_result(
         k_values=np.array([0.0], dtype=np.float64),
         wake_chords=MIN_TRUST_WAKE_CHORDS,
         history_time=resp.time,
+        peak_local_mach=resp.peak_local_mach,
+        peak_local_mach_time=resp.peak_local_mach_time,
         strip_cl=resp.strip_cl,
         alpha_eff=(lattice.alpha_L0 + resp.strip_cl / (
             np.maximum(lattice.a0, 1e-9) / prandtl_glauert_beta([condition])[0]
@@ -644,6 +655,8 @@ def _build_free_flight_result(
         rho=float(condition.rho),
         base=base,
         trust=trust,
+        peak_local_mach=resp.peak_local_mach,
+        peak_local_mach_time=resp.peak_local_mach_time,
         trust_notes=trust_notes,
         notes=notes,
         device=str(resp.device),
