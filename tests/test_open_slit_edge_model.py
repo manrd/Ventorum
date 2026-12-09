@@ -4,12 +4,17 @@ Lengths use m, velocities use m/s, and deflections use rad. The finite
 increments use a 0.5 deg step about flap 5 deg and aileron 2 deg.
 """
 
-import hashlib
 import warnings
 from dataclasses import fields
 
 import numpy as np
 import pytest
+from test_lattice_build_parity import (
+    _assert_fingerprints,
+    _fingerprint,
+    _read_reference,
+    _write_reference,
+)
 from test_seal_edge_undeflected_control import _commuter, _light
 
 import ventorum as vt
@@ -320,7 +325,10 @@ def test_neutral_aileron_next_to_deflected_flap_gradients(beta_deg, axes):
                 values.append([result.totals.CL, result.totals.CY, moments["Cl"], moments["Cn"]])
             central = (np.asarray(values[1]) - values[0]) / (2 * step)
             actual = [gradient.jacobian[output]["controls"][control.name] for output in outputs]
-            np.testing.assert_allclose(actual, central, rtol=1e-6, atol=1e-9,
+            # Division by the small step magnifies coefficient round-off.
+            scale = np.max(np.abs(values))
+            atol = max(1e-9, 1e-15 * scale / step)
+            np.testing.assert_allclose(actual, central, rtol=1e-6, atol=atol,
                                        err_msg=control.name)
 
 
@@ -356,30 +364,19 @@ def test_neutral_aileron_seal_is_continuous(case):
     np.testing.assert_allclose([left, right], central, rtol=1e-4, atol=max(1e-6, 1e-13 / step))
 
 
-# Generated from the unchanged solver with CPU float64 and two threads.
+# Keep the existing integrated coefficient references and their tolerance.
 _PRESERVED = {
-    "resolved": (
-        "1c435c7528e91dfaf01d65c29e26e7730fb3b954876f6d24473e6dbce568677e",
-        [0.7390493376360641, 0.02459760525903566, -0.009731631775676644,
-         -0.282878366090671, -2.477638287148481e-05],
-    ),
+    "resolved": [0.7390493376360641, 0.02459760525903566, -0.009731631775676644,
+                 -0.282878366090671, -2.477638287148481e-05],
     # The neutral edge between different hinges uses the fixed mean hinge.
-    "neutral": (
-        "bec27fe52bb2689b57da6091ac82235af61d744deebea5f66aa01609a32011c0",
-        [0.7390198503240445, 0.02473020995006598, 6.2333928237248174e-18,
-         -0.2838649704038849, -1.892279964345034e-18],
-    ),
-    "single": (
-        "fba59d96cb174576f9c392c142180786bdfb9b29ac3f5b4d733b71d66633b611",
-        [0.7413686887506188, 0.024869522644695004, 3.1434704503989294e-17,
-         -0.2844154816965931, -1.351675766487258e-18],
-    ),
+    "neutral": [0.7390198503240445, 0.02473020995006598, 6.2333928237248174e-18,
+                -0.2838649704038849, -1.892279964345034e-18],
+    "single": [0.7413686887506188, 0.024869522644695004, 3.1434704503989294e-17,
+               -0.2844154816965931, -1.351675766487258e-18],
 }
 
 
-@pytest.mark.parametrize("variant", ["resolved", "neutral", "single"])
-def test_other_control_cases_preserved(variant):
-    """Keep geometry in bits and integrated coefficients [-] to round-off."""
+def _preserved_result(variant):
     ac, condition = _case("light")
     settings = _settings("light", 12, 16)
     if variant == "resolved":
@@ -391,17 +388,45 @@ def test_other_control_cases_preserved(variant):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         result = vt.analyze(ac, condition, settings)
+    return result
+
+
+@pytest.mark.parametrize("variant", ["resolved", "neutral", "single"])
+def test_other_control_cases_preserved(variant):
+    """Match geometry references and integrated coefficients [-] to round-off."""
+    result = _preserved_result(variant)
     lat = result.details["lattice"]
     assert not any("open slit" in note for note in lat.mesh_warnings)
     if variant == "resolved":
         assert not any("closes on the mesh" in note for note in lat.mesh_warnings)
-    digest = hashlib.sha256()
-    for field in fields(lat):
-        value = getattr(lat, field.name)
-        if isinstance(value, np.ndarray):
-            digest.update(field.name.encode())
-            digest.update(value.tobytes())
-    geometry, expected = _PRESERVED[variant]
-    assert digest.hexdigest() == geometry
+    arrays = [_fingerprint(field.name, getattr(lat, field.name)) for field in fields(lat)
+              if isinstance(getattr(lat, field.name), np.ndarray)]
+    _assert_fingerprints(arrays, _read_reference("open_slit_controls.json")[variant])
+    expected = _PRESERVED[variant]
     actual = [float(getattr(result.totals, key)) for key in ("CL", "CDi", "Cl", "Cm", "Cn")]
     np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-14)
+
+
+def _regenerate():
+    """Run this module directly to regenerate the preserved geometry references."""
+    old_device, old_precision = gpu.get_device(), gpu._precision
+    gpu.set_device("cpu")
+    gpu.set_precision("float64")
+    lattice_cache.clear()
+    try:
+        reference = {}
+        for variant in _PRESERVED:
+            lat = _preserved_result(variant).details["lattice"]
+            reference[variant] = [
+                _fingerprint(field.name, getattr(lat, field.name)) for field in fields(lat)
+                if isinstance(getattr(lat, field.name), np.ndarray)
+            ]
+        _write_reference("open_slit_controls.json", reference)
+    finally:
+        lattice_cache.clear()
+        gpu.set_precision(old_precision)
+        gpu.set_device(old_device)
+
+
+if __name__ == "__main__":
+    _regenerate()

@@ -4,13 +4,22 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
+import json
 from collections import Counter
 from dataclasses import fields, is_dataclass
 
 import numpy as np
 import pytest
+from test_lattice_build_parity import (
+    _assert_fingerprints,
+    _fingerprint,
+    _read_reference,
+    _write_reference,
+)
 
 import ventorum as vt
+from ventorum import gpu
 from ventorum.aero import vortex, vortex_ring_numba
 from ventorum.aero import vortex_ring as vr
 from ventorum.geometry import lattice_cache
@@ -91,53 +100,37 @@ def _checksum(result):
     return count, digest.hexdigest()
 
 
-# Generated from the solver before the wake-radius cache (numpy entries) and after the
-# fused wake-velocity sum (numba entries: the fused kernel sums in another order, so its
-# bits differ at round-off from the tensor path; tests/test_fused_wake_velocity.py checks
-# that agreement). Each digest includes every stored array, its field path, dtype and
-# shape, including nested records and control histories.
-_REFERENCE = {
-    ('numpy', 'time', False, 'impulsive'):
-        (199, '44c69343c2f50a07a97b3d00788c41e3ce15c357b714515feb0b3a968b96bbb6'),
-    ('numpy', 'time', False, 'steady'):
-        (199, 'af25e2568c7eaceeb5f80263ea572a695ee055cb74dfdf2a771abd78e92e378b'),
-    ('numpy', 'time', True, 'impulsive'):
-        (200, 'f000ed772c52c23e5cdea53fb583a9cdd564aeadfbb98fa6eef41908ef4bcec9'),
-    ('numpy', 'time', True, 'steady'):
-        (200, '5e45b5735f14025f43c7ef54caa1eebd448b08dff85094416d885a435258b003'),
-    ('numpy', 'free', False, 'impulsive'):
-        (222, '21884ef4b3e0575047c4bbaf3c7d70407e14fcb41553950d63582b1a387cd8f9'),
-    ('numpy', 'free', False, 'steady'):
-        (222, '68276a86e36647661de4ed8d10f277660a37e33ceaa91efd078e46d352bb2c40'),
-    ('numpy', 'free', True, 'impulsive'):
-        (223, '1989b497cc85e3e712d9bba8e2954950318a409c3a30562ddbb28737e18595de'),
-    ('numpy', 'free', True, 'steady'):
-        (223, '48229989b270dd585c250a90326afd7748e85dad50979b527270c3ccd97f80b4'),
-    ('numba', 'time', False, 'impulsive'):
-        (199, '2238b5d453516bdf617e4e4da26ea5c7650951e89a71ee9f8e0bf813cbad979f'),
-    ('numba', 'time', False, 'steady'):
-        (199, 'aa14019b1643552216238f301b859ee89d4c0ff2d5043a49b9d1f2be77cfff61'),
-    ('numba', 'time', True, 'impulsive'):
-        (200, '086ed07c696534d2f44de50048dfc8f975e44bd48de853666b7793abe3fc5263'),
-    ('numba', 'time', True, 'steady'):
-        (200, '08d1afa7c08b229512e9eaea07f92715f1ae1bfbc37ba70f677f0cf1d759e925'),
-    ('numba', 'free', False, 'impulsive'):
-        (222, 'bcc87312b17bc1e5bd9d2cbd5e25228101a3cb21084430112f0a1bd232ef2eb2'),
-    ('numba', 'free', False, 'steady'):
-        (222, '600168f9a7556d4367de4f683c0cafc1600cd5bc3c652216218136f2d26b4dc2'),
-    ('numba', 'free', True, 'impulsive'):
-        (223, 'a49832bac7d9569c2d7b59e555dcf1259291d8336ca31191c38a929a9f4b647d'),
-    ('numba', 'free', True, 'steady'):
-        (223, 'affb7839ec29cdef81dff6d85372573df0d00c6293e22f0596bb3472276df4d7'),
-}
+def _fingerprints(result):
+    return [_fingerprint(path, array) for path, array in _stored_arrays(result)]
+
+
+def _regenerate():
+    """Run this module directly to regenerate both CPU backend references."""
+    old_backend = vortex._kernel_backend
+    old_device, old_precision = gpu.get_device(), gpu._precision
+    gpu.set_device("cpu")
+    gpu.set_precision("float64")
+    try:
+        for backend in ("numpy", "numba"):
+            vortex.set_kernel_backend(backend)
+            reference = {}
+            for case in itertools.product(("time", "free"), (False, True), ("impulsive", "steady")):
+                reference[json.dumps(case)] = _fingerprints(_case(*case))
+            _write_reference(f"wake_radius_{backend}.json", reference)
+    finally:
+        lattice_cache.clear()
+        vortex.set_kernel_backend(old_backend)
+        gpu.set_precision(old_precision)
+        gpu.set_device(old_device)
 
 
 @pytest.mark.parametrize("kind", ["time", "free"])
 @pytest.mark.parametrize("ground", [False, True])
 @pytest.mark.parametrize("initial_wake", ["impulsive", "steady"])
-def test_stored_histories_match_original_bits(backend, kind, ground, initial_wake):
+def test_stored_histories_match_reference(backend, kind, ground, initial_wake):
     result = _case(kind, ground, initial_wake)
-    assert _checksum(result) == _REFERENCE[backend, kind, ground, initial_wake]
+    expected = _read_reference(f"wake_radius_{backend}.json")[json.dumps((kind, ground, initial_wake))]
+    _assert_fingerprints(_fingerprints(result), expected)
 
 
 def test_wake_packing_once_per_block(backend, monkeypatch):
@@ -245,3 +238,5 @@ def test_control_rebuild_reuses_or_invalidates_cores(backend):
     assert len(cache._blocks) == 1
 
 
+if __name__ == "__main__":
+    _regenerate()

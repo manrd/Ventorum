@@ -3,12 +3,17 @@
 Geometry uses m, velocity uses m/s, and angles use rad.
 """
 
-import hashlib
 import warnings
 from dataclasses import fields
 
 import numpy as np
 import pytest
+from test_lattice_build_parity import (
+    _assert_fingerprints,
+    _fingerprint,
+    _read_reference,
+    _write_reference,
+)
 
 import ventorum as vt
 from ventorum import gpu
@@ -208,41 +213,69 @@ def _preserved_case(both):
 
 
 def _snapshot(both):
-    """Hash geometry, circulation, coefficients and strip loads before the fix."""
+    """Record geometry [m], circulation [m^2/s], coefficients and strip loads."""
     ac, settings = _preserved_case(both)
     result = _solve(ac, vt.FlightCondition(V_inf=55, alpha=np.radians(4)), settings)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         lat = build_lattice(ac, settings, n_chord=16)
-    digest = hashlib.sha256()
+    arrays = []
     for field in fields(lat):
         value = getattr(lat, field.name)
         if isinstance(value, np.ndarray):
-            digest.update(field.name.encode())
-            digest.update(value.tobytes())
-    digest.update(result.details["gamma"].tobytes())
+            arrays.append(_fingerprint(f"lattice.{field.name}", value))
+    arrays.append(_fingerprint("gamma", result.details["gamma"]))
+    metadata = {}
     for field in fields(result.totals):
         if field.name != "trust":
-            digest.update(repr(getattr(result.totals, field.name)).encode())
-    for strip in result.spanwise:
+            value = getattr(result.totals, field.name)
+            if value is None:
+                metadata[field.name] = None
+            else:
+                arrays.append(_fingerprint(f"totals.{field.name}", np.asarray(value)))
+    for index, strip in enumerate(result.spanwise):
         for field in fields(strip):
             value = getattr(strip, field.name)
             if isinstance(value, np.ndarray):
-                digest.update(field.name.encode())
-                digest.update(value.tobytes())
-    return digest.hexdigest(), lat.mesh_warnings
+                arrays.append(_fingerprint(f"spanwise.{index}.{field.name}", value))
+    return dict(arrays=arrays, metadata=metadata), lat.mesh_warnings
+
+
+def _assert_snapshot(actual, expected):
+    assert actual["metadata"] == expected["metadata"]
+    _assert_fingerprints(actual["arrays"], expected["arrays"])
+
+
+def _regenerate():
+    """Run this module directly to regenerate the sealed-control references."""
+    old_device, old_precision = gpu.get_device(), gpu._precision
+    gpu.set_device("cpu")
+    gpu.set_precision("float64")
+    lattice_cache.clear()
+    try:
+        _write_reference("seal_edge_controls.json", {
+            str(both): _snapshot(both)[0] for both in (False, True)
+        })
+    finally:
+        lattice_cache.clear()
+        gpu.set_precision(old_precision)
+        gpu.set_device(old_device)
 
 
 def test_two_deflected_controls_sealed():
-    """Different hinges use a transition seal and retain its exact result."""
-    digest, notes = _snapshot(True)
+    """Different hinges use a transition seal and match the reference."""
+    snapshot, notes = _snapshot(True)
     assert not any("open slit" in note for note in notes)
     assert any("sealed by a transition strip" in note for note in notes)
-    assert digest == "09792ac46ffdfba0fd660bce5457ad4abb55266918691a2b3fef968a5eaf0702"
+    _assert_snapshot(snapshot, _read_reference("seal_edge_controls.json")["True"])
 
 
 def test_single_control_preserved():
-    """A deflected flap without a neighbour retains its exact results."""
-    digest, notes = _snapshot(False)
+    """A deflected flap without a neighbour matches the reference."""
+    snapshot, notes = _snapshot(False)
     assert not any("open slit" in note for note in notes)
-    assert digest == "1f23536fa824ae31e6fc70fd0b2066a4c227a491010120ee1920a0dde720ae26"
+    _assert_snapshot(snapshot, _read_reference("seal_edge_controls.json")["False"])
+
+
+if __name__ == "__main__":
+    _regenerate()
