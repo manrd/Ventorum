@@ -1,0 +1,445 @@
+{
+  "schema_version": 1,
+  "generator": "validation/readme/run_readme_benchmarks.py",
+  "provisional": false,
+  "created_utc": "2026-12-09T16:10:50+00:00",
+  "machine": {
+    "cpu_model": "Intel(R) Xeon(R) CPU E5-2678 v3 @ 2.50GHz",
+    "physical_cores": 12,
+    "logical_cores": 12,
+    "gpu_model": "NVIDIA GeForce GTX 1660 SUPER",
+    "cuda_available": true,
+    "os": "Windows 10",
+    "python": "3.12.10",
+    "torch": "2.6.0+cu124",
+    "ventorum": "0.7.2",
+    "thread_limits": {
+      "NUMBA_NUM_THREADS": null,
+      "OMP_NUM_THREADS": null,
+      "MKL_NUM_THREADS": null,
+      "OPENBLAS_NUM_THREADS": null
+    }
+  },
+  "rows": [
+    {
+      "reference": "elliptic",
+      "AR": 4.0,
+      "a0_fraction": 1.0,
+      "solver": "fourier",
+      "slope_reference_per_rad": 4.188887819537487,
+      "slope_per_rad": 4.188951902928681,
+      "e_reference": 1.0,
+      "e": 0.9999995566881749
+    },
+    {
+      "reference": "elliptic",
+      "AR": 4.0,
+      "a0_fraction": 1.0,
+      "solver": "linear",
+      "slope_reference_per_rad": 4.188887819537487,
+      "slope_per_rad": 4.188153319077876,
+      "e_reference": 1.0,
+      "e": 1.0000305174421207
+    },
+    {
+      "reference": "elliptic",
+      "AR": 4.0,
+      "a0_fraction": 1.0,
+      "solver": "nonlinear",
+      "slope_reference_per_rad": 4.188887819537487,
+      "slope_per_rad": 4.188212018391122,
+      "e_reference": 1.0,
+      "e": 1.000030513460949
+    },
+    {
+      "reference": "elliptic",
+      "AR": 4.0,
+      "a0_fraction": 0.9,
+      "solver": "fourier",
+      "slope_reference_per_rad": 3.8999927364886164,
+      "slope_per_rad": 3.900054522810437,
+      "e_reference": 1.0,
+      "e": 0.9999994686535928
+    },
+    {
+      "reference": "elliptic",
+      "AR": 4.0,
+      "a0_fraction": 0.9,
+      "solver": "linear",
+      "slope_reference_per_rad": 3.8999927364886164,
+      "slope_per_rad": 3.8992858722283015,
+      "e_reference": 1.0,
+      "e": 1.0000314779494477
+    },
+    {
+      "reference": "elliptic",
+      "AR": 4.0,
+      "a0_fraction": 0.9,
+      "solver": "nonlinear",
+      "slope_reference_per_rad": 3.8999927364886164,
+      "slope_per_rad": 3.8993420843559807,
+      "e_reference": 1.0,
+      "e": 1.0000314735723375
+    },
+    {
+      "reference": "elliptic",
+      "AR": 8.0,
+      "a0_fraction": 1.0,
+      "solver": "fourier",
+      "slope_reference_per_rad": 5.026618527709323,
+      "slope_per_rad": 5.02671159423467,
+      "e_reference": 1.0,
+      "e": 0.9999986105353152
+    },
+    {
+      "reference": "elliptic",
+      "AR": 8.0,
+      "a0_fraction": 1.0,
+      "solver": "linear",
+      "slope_reference_per_rad": 5.026618527709323,
+      "slope_per_rad": 5.025583371148995,
+      "e_reference": 1.0,
+      "e": 1.0000084891661114
+    },
+    {
+      "reference": "elliptic",
+      "AR": 8.0,
+      "a0_fraction": 1.0,
+      "solver": "nonlinear",
+      "slope_reference_per_rad": 5.026618527709323,
+      "slope_per_rad": 5.025643880117825,
+      "e_reference": 1.0,
+      "e": 1.000008479935968
+    },
+    {
+      "reference": "elliptic",
+      "AR": 8.0,
+      "a0_fraction": 0.9,
+      "solver": "fourier",
+      "slope_reference_per_rad": 4.61627705234602,
+      "slope_per_rad": 4.6163644076556505,
+      "e_reference": 1.0,
+      "e": 0.9999983659401482
+    },
+    {
+      "reference": "elliptic",
+      "AR": 8.0,
+      "a0_fraction": 0.9,
+      "solver": "linear",
+      "slope_reference_per_rad": 4.61627705234602,
+      "slope_per_rad": 4.615306592571172,
+      "e_reference": 1.0,
+      "e": 1.0000074704531405
+    },
+    {
+      "reference": "elliptic",
+      "AR": 8.0,
+      "a0_fraction": 0.9,
+      "solver": "nonlinear",
+      "slope_reference_per_rad": 4.61627705234602,
+      "slope_per_rad": 4.615363292126417,
+      "e_reference": 1.0,
+      "e": 1.0000074604366453
+    },
+    {
+      "reference": "elliptic",
+      "AR": 16.0,
+      "a0_fraction": 1.0,
+      "solver": "fourier",
+      "slope_reference_per_rad": 5.585096990041672,
+      "slope_per_rad": 5.585213303062231,
+      "e_reference": 1.0,
+      "e": 0.9999962297696512
+    },
+    {
+      "reference": "elliptic",
+      "AR": 16.0,
+      "a0_fraction": 1.0,
+      "solver": "linear",
+      "slope_reference_per_rad": 5.585096990041672,
+      "slope_per_rad": 5.583828087106532,
+      "e_reference": 1.0,
+      "e": 0.9999898902696082
+    },
+    {
+      "reference": "elliptic",
+      "AR": 16.0,
+      "a0_fraction": 1.0,
+      "solver": "nonlinear",
+      "slope_reference_per_rad": 5.585096990041672,
+      "slope_per_rad": 5.58389111993938,
+      "e_reference": 1.0,
+      "e": 0.9999898713407798
+    },
+    {
+      "reference": "elliptic",
+      "AR": 16.0,
+      "a0_fraction": 0.9,
+      "solver": "fourier",
+      "slope_reference_per_rad": 5.083062250776431,
+      "slope_per_rad": 5.0831695284881,
+      "e_reference": 1.0,
+      "e": 0.9999956790328417
+    },
+    {
+      "reference": "elliptic",
+      "AR": 16.0,
+      "a0_fraction": 0.9,
+      "solver": "linear",
+      "slope_reference_per_rad": 5.083062250776431,
+      "slope_per_rad": 5.081894514589272,
+      "e_reference": 1.0,
+      "e": 0.9999860886914776
+    },
+    {
+      "reference": "elliptic",
+      "AR": 16.0,
+      "a0_fraction": 0.9,
+      "solver": "nonlinear",
+      "slope_reference_per_rad": 5.083062250776431,
+      "slope_per_rad": 5.081952819205066,
+      "e_reference": 1.0,
+      "e": 0.9999860689471505
+    },
+    {
+      "reference": "glauert",
+      "AR": 4.0,
+      "taper": 1.0,
+      "solver": "fourier",
+      "slope_reference_per_rad": 4.028386696617903,
+      "slope_per_rad": 4.028386219151214,
+      "e_reference": 0.9723116166751921,
+      "e": 0.9723117975278924
+    },
+    {
+      "reference": "glauert",
+      "AR": 4.0,
+      "taper": 1.0,
+      "solver": "linear",
+      "slope_reference_per_rad": 4.028386696617903,
+      "slope_per_rad": 4.028202242271215,
+      "e_reference": 0.9723116166751921,
+      "e": 0.9722912406818814
+    },
+    {
+      "reference": "glauert",
+      "AR": 4.0,
+      "taper": 0.5,
+      "solver": "fourier",
+      "slope_reference_per_rad": 4.13808390631617,
+      "slope_per_rad": 4.137803446123455,
+      "e_reference": 0.9935921000310862,
+      "e": 0.9935942552665704
+    },
+    {
+      "reference": "glauert",
+      "AR": 4.0,
+      "taper": 0.5,
+      "solver": "linear",
+      "slope_reference_per_rad": 4.13808390631617,
+      "slope_per_rad": 4.137856433516811,
+      "e_reference": 0.9935921000310862,
+      "e": 0.9935784322077307
+    },
+    {
+      "reference": "glauert",
+      "AR": 4.0,
+      "taper": 0.25,
+      "solver": "fourier",
+      "slope_reference_per_rad": 4.14914668396048,
+      "slope_per_rad": 4.1487491718401985,
+      "e_reference": 0.9923781829311304,
+      "e": 0.9924024637162902
+    },
+    {
+      "reference": "glauert",
+      "AR": 4.0,
+      "taper": 0.25,
+      "solver": "linear",
+      "slope_reference_per_rad": 4.14914668396048,
+      "slope_per_rad": 4.1490264690773895,
+      "e_reference": 0.9923781829311304,
+      "e": 0.992394802295158
+    },
+    {
+      "reference": "glauert",
+      "AR": 6.0,
+      "taper": 1.0,
+      "solver": "fourier",
+      "slope_reference_per_rad": 4.530424933875526,
+      "slope_per_rad": 4.530424174112957,
+      "e_reference": 0.953934793453551,
+      "e": 0.9539351834424814
+    },
+    {
+      "reference": "glauert",
+      "AR": 6.0,
+      "taper": 1.0,
+      "solver": "linear",
+      "slope_reference_per_rad": 4.530424933875526,
+      "slope_per_rad": 4.5302217937167635,
+      "e_reference": 0.953934793453551,
+      "e": 0.9539221992402535
+    },
+    {
+      "reference": "glauert",
+      "AR": 6.0,
+      "taper": 0.5,
+      "solver": "fourier",
+      "slope_reference_per_rad": 4.653286892515042,
+      "slope_per_rad": 4.652930373180408,
+      "e_reference": 0.9884544389493094,
+      "e": 0.9884591606478477
+    },
+    {
+      "reference": "glauert",
+      "AR": 6.0,
+      "taper": 0.5,
+      "solver": "linear",
+      "slope_reference_per_rad": 4.653286892515042,
+      "slope_per_rad": 4.653024394252188,
+      "e_reference": 0.9884544389493094,
+      "e": 0.9884486968616134
+    },
+    {
+      "reference": "glauert",
+      "AR": 6.0,
+      "taper": 0.25,
+      "solver": "fourier",
+      "slope_reference_per_rad": 4.668017489339773,
+      "slope_per_rad": 4.667495554280563,
+      "e_reference": 0.9872587413845711,
+      "e": 0.9873006336332343
+    },
+    {
+      "reference": "glauert",
+      "AR": 6.0,
+      "taper": 0.25,
+      "solver": "linear",
+      "slope_reference_per_rad": 4.668017489339773,
+      "slope_per_rad": 4.667865638597856,
+      "e_reference": 0.9872587413845711,
+      "e": 0.9872988233699063
+    },
+    {
+      "reference": "glauert",
+      "AR": 8.0,
+      "taper": 1.0,
+      "solver": "fourier",
+      "slope_reference_per_rad": 4.837703937095124,
+      "slope_per_rad": 4.837702893702452,
+      "e_reference": 0.9366704274947112,
+      "e": 0.936671093850469
+    },
+    {
+      "reference": "glauert",
+      "AR": 8.0,
+      "taper": 1.0,
+      "solver": "linear",
+      "slope_reference_per_rad": 4.837703937095124,
+      "slope_per_rad": 4.837488260871303,
+      "e_reference": 0.9366704274947112,
+      "e": 0.9366612710538968
+    },
+    {
+      "reference": "glauert",
+      "AR": 8.0,
+      "taper": 0.5,
+      "solver": "fourier",
+      "slope_reference_per_rad": 4.963983369954062,
+      "slope_per_rad": 4.963575614277652,
+      "e_reference": 0.9831020074513918,
+      "e": 0.9831097628986811
+    },
+    {
+      "reference": "glauert",
+      "AR": 8.0,
+      "taper": 0.5,
+      "solver": "linear",
+      "slope_reference_per_rad": 4.963983369954062,
+      "slope_per_rad": 4.963696638263878,
+      "e_reference": 0.9831020074513918,
+      "e": 0.9830998121549411
+    },
+    {
+      "reference": "glauert",
+      "AR": 8.0,
+      "taper": 0.25,
+      "solver": "fourier",
+      "slope_reference_per_rad": 4.981089567584279,
+      "slope_per_rad": 4.9804783748950765,
+      "e_reference": 0.9824104693877007,
+      "e": 0.9824698526202112
+    },
+    {
+      "reference": "glauert",
+      "AR": 8.0,
+      "taper": 0.25,
+      "solver": "linear",
+      "slope_reference_per_rad": 4.981089567584279,
+      "slope_per_rad": 4.980908174697518,
+      "e_reference": 0.9824104693877007,
+      "e": 0.9824699091343597
+    },
+    {
+      "reference": "glauert",
+      "AR": 10.0,
+      "taper": 1.0,
+      "solver": "fourier",
+      "slope_reference_per_rad": 5.046790759814714,
+      "slope_per_rad": 5.046789432075197,
+      "e_reference": 0.9208892665629457,
+      "e": 0.920890270810586
+    },
+    {
+      "reference": "glauert",
+      "AR": 10.0,
+      "taper": 1.0,
+      "solver": "linear",
+      "slope_reference_per_rad": 5.046790759814714,
+      "slope_per_rad": 5.046565895428416,
+      "e_reference": 0.9208892665629457,
+      "e": 0.9208818838803939
+    },
+    {
+      "reference": "glauert",
+      "AR": 10.0,
+      "taper": 0.5,
+      "solver": "fourier",
+      "slope_reference_per_rad": 5.172336777128614,
+      "slope_per_rad": 5.1718920271995925,
+      "e_reference": 0.9777951624364217,
+      "e": 0.9778061691857456
+    },
+    {
+      "reference": "glauert",
+      "AR": 10.0,
+      "taper": 0.5,
+      "solver": "linear",
+      "slope_reference_per_rad": 5.172336777128614,
+      "slope_per_rad": 5.172032162904948,
+      "e_reference": 0.9777951624364217,
+      "e": 0.9777948581395777
+    },
+    {
+      "reference": "glauert",
+      "AR": 10.0,
+      "taper": 0.25,
+      "solver": "fourier",
+      "slope_reference_per_rad": 5.190983464194506,
+      "slope_per_rad": 5.1903046841105285,
+      "e_reference": 0.977952607652682,
+      "e": 0.978028768382564
+    },
+    {
+      "reference": "glauert",
+      "AR": 10.0,
+      "taper": 0.25,
+      "solver": "linear",
+      "slope_reference_per_rad": 5.190983464194506,
+      "slope_per_rad": 5.190775960436151,
+      "e_reference": 0.977952607652682,
+      "e": 0.9780288281156084
+    }
+  ]
+}
