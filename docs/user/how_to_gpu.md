@@ -20,6 +20,26 @@ print(gpu.info())
 
 Without a GPU, or without these packages, every solve runs on the CPU and nothing changes.
 
+### AMD GPUs: use a ROCm build that contains your GPU
+
+A ROCm build of PyTorch contains code only for a list of GPU architectures. If the architecture of your GPU is not in the list, PyTorch shows no GPU (`torch.cuda.is_available()` is `False`), and Ventorum uses the CPU. To see the list of a build and the architecture of your GPU:
+
+```python
+import torch
+
+print(torch.cuda.get_arch_list())
+print(torch.cuda.get_device_properties(0).gcnArchName)  # only when PyTorch shows a GPU
+```
+
+AMD publishes the ROCm builds of PyTorch for Windows in two lines:
+
+* the release builds of each ROCm version, for the newer Radeon GPUs (for example, the Radeon RX 7000 series, gfx110x), and
+* the builds for one family of architectures, from the AMD TheRock project. For the Radeon RX 6000 series and the Ryzen graphics of the same generation (RDNA2, gfx1030 to gfx1036), use the `gfx103X-all` package index of AMD. Install the package versions that the AMD release notes give for that index, in a separate virtual environment.
+
+Ventorum needs no change for these builds. Install the build, then do the check above. When the machine has more than one AMD GPU (for example, a Radeon card and the Ryzen graphics), set `HIP_VISIBLE_DEVICES` to the index of the GPU that you want Ventorum to use.
+
+Most consumer Radeon GPUs calculate in float64 at a small fraction of their float32 speed. On such a GPU, some pipelines can be slower than on the CPU. Run `ventorum-tune`: it measures the CPU and the GPU and `"auto"` then selects the faster device (see [Select the device](#select-the-device)).
+
 ## Select the device
 
 ```python
