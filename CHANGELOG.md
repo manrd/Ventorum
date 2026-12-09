@@ -8,13 +8,31 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Added
+
+- Agent flight conditions accept optional `mach` where the Python path accepts it.
+  The solver correction, trust rating, scope refusal and speed mismatch note follow
+  Python. Tools without Mach support keep a refusal that states the reason.
+- Time histories report the peak local onset Mach number and its time. At or
+  above the incompressible limit, prescribed, free-flight, batch and indicial responses
+  give one warning and apply the steady compressibility trust rule. Loads
+  and coefficients are unchanged.
+
 ### Changed
 
+- Performance: the float32 GPU kernels (vortex rings, steady wake and the fixed part of the
+  horseshoe lattice) compute the collinearity-sensitive cross product `(b - a) x (P - a)` of a
+  segment as a compensated float32 product of the float32 pairs (error-free transformations
+  TwoSum and TwoProduct with FMA; Dekker 1971; Ogita, Rump and Oishi 2005), and not in float64.
+  The ring steady-wake rays use compensated float32 products for `d x r` and `d . r`. Points
+  on segment lines keep the accuracy of the guard. The float64 kernels do not change.
 - Performance: fuse CPU ring velocity evaluation with circulation weighting in
   the time march. Numba returns the summed velocity without a per-ring tensor.
 - Performance: the GPU time march sums the circulation-weighted ring velocities of the wake and the
   bound rings in fused Warp kernels (float64 and float32). One launch covers all active wake rows and
   all points, so the march makes no per-ring velocity tensor and has much less host overhead per step.
+  The wake normal velocity of the right-hand side is the normal component of the same fused sum, so
+  the march also makes no wake normal influence matrix.
 - Performance: the time-domain march reuses tiled wake core radii and their packed
   squares across wake calls and ground images. CPU histories stay bit-identical.
 - Performance: batch chordwise flap rotations, hinge mean-line evaluations and leg-force fold checks
@@ -29,6 +47,16 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- RESULT CHANGE. Seal a shared vortex-lattice edge between two deflected
+  controls. The open slit there did not converge with the mesh. The edge uses
+  fixed hinges: the mean of the two hinge fractions at a shared node, and the
+  hinge of each neighbour at the ends of a single gap strip. The hinges and
+  rotation axes do not switch when a deflection passes through zero, so the
+  geometry and the gradients are continuous. This also changes the neutral
+  seal next to a control with a different hinge. The change is small on
+  converged spanwise meshes and larger on coarse ones. Resolved gaps
+  retain their previous treatment. The seal does not model flow through a
+  physical slot.
 - History stall checks exclude the strips beside unresolved open control slits and name those strips in one
   trust note. The other strips remain checked. Stored loads and steady results are unchanged.
 - RESULT CHANGE. Seal the vortex-lattice side edge between a deflected control and a control

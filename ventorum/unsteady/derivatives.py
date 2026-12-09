@@ -80,6 +80,7 @@ from __future__ import annotations
 
 import copy
 import math
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -575,6 +576,7 @@ def _history_slit_strips(lattice: Any) -> np.ndarray:
     """Return the strip indices beside the open slits of the base lattice.
 
     Use the hinge and edge-angle test of ``geometry.lattice._slit_notes``.
+    Use blended edge hinges when the base lattice has a transition seal.
     Surface edge coordinates [m] are the geometry before the flap turn.
     Do not infer strip indices from the rounded coordinates in its notes.
     """
@@ -584,6 +586,7 @@ def _history_slit_strips(lattice: Any) -> np.ndarray:
     if field is None:
         return np.empty(0, dtype=int)
     hinges, angles = field["hinge"], field["angle"]
+    edge_hinge = field.get("edge_hinge")
     pairs = []
     ends = []
     for surface in lattice.surfaces:
@@ -601,7 +604,8 @@ def _history_slit_strips(lattice: Any) -> np.ndarray:
                 pairs.append((s, side, q, other_side, True))
     excluded = set()
     for s, side, q, other_side, joint in pairs:
-        h_s, h_q = hinges[s], hinges[q]
+        h_s, h_q = ((hinges[s], hinges[q]) if edge_hinge is None
+                    else (edge_hinge[s, side], edge_hinge[q, other_side]))
         if np.isnan(h_s) and np.isnan(h_q):
             continue
         d_s, d_q = float(angles[s, side]), float(angles[q, other_side])
@@ -624,6 +628,8 @@ def _build_unsteady_trust(
     airfoils: Sequence | None = None,
     base_totals: Any = None,
     lattice: Any = None,
+    peak_local_mach: float = 0.0,
+    peak_local_mach_time: float = 0.0,
 ) -> tuple[TrustScore | None, list[str]]:
     """Add unsteady notes and apply steady stall rules to stored history loads.
 
@@ -633,6 +639,9 @@ def _build_unsteady_trust(
     without a time history retains the mean-state trust. With ``lattice``,
     omit the strips beside its unresolved open slits from the history check.
     Keep the stored loads and all mean-state trust penalties.
+    ``peak_local_mach`` [-] and ``peak_local_mach_time`` [s] identify the
+    largest local onset Mach number and its time. Apply the steady
+    compressibility penalty without changing the loads or refusing the run.
     """
     trust_notes: list[str] = []
     trust_copy = copy.deepcopy(base_trust) if base_trust is not None else None
@@ -767,6 +776,48 @@ def _build_unsteady_trust(
         trust_notes.extend(history_notes)
         if trust_copy is not None:
             trust_copy.warnings.extend(history_notes)
+
+    if peak_local_mach >= MACH_LIMIT_INCOMPRESSIBLE:
+        from ventorum.core.trust import (
+            RATING_SCORE_HIGH,
+            RATING_SCORE_LOW,
+            RATING_SCORE_MODERATE,
+            _compressibility_penalty,
+            uncertainty_bands,
+        )
+
+        message = (
+            f"Peak local onset Mach = {peak_local_mach:.6g} at t = {peak_local_mach_time:.6g} s "
+            f"is at or above the incompressible limit {MACH_LIMIT_INCOMPRESSIBLE:g}. "
+            "The history uses incompressible equations without a compressibility correction."
+        )
+        warnings.warn(message, RuntimeWarning, stacklevel=2)
+        trust_notes.append(message)
+        # Reuse the steady penalty without its stated-Mach input refusal or
+        # its notes about a steady Prandtl-Glauert correction.
+        penalty = _compressibility_penalty(peak_local_mach)
+        if trust_copy is not None:
+            trust_copy.warnings.append(message)
+            trust_copy.recommendations.append("Reduce the local onset speed, or use a compressible method.")
+            if penalty > trust_copy.factors.get("compressibility", 0.0):
+                trust_copy.factors["compressibility"] = penalty
+                cap = max(0.0, 1.0 - min(1.0, sum(
+                    value for name, value in trust_copy.factors.items() if name != "error_model"
+                )))
+                trust_copy.score = min(trust_copy.score, cap)
+                if trust_copy.score >= RATING_SCORE_HIGH:
+                    trust_copy.rating = "HIGH"
+                elif trust_copy.score >= RATING_SCORE_MODERATE:
+                    trust_copy.rating = "MODERATE"
+                elif trust_copy.score >= RATING_SCORE_LOW:
+                    trust_copy.rating = "LOW"
+                else:
+                    trust_copy.rating = "UNRELIABLE"
+                if base_totals is not None:
+                    (trust_copy.uncertainty_CL, trust_copy.uncertainty_CDi,
+                     trust_copy.uncertainty_LD) = uncertainty_bands(
+                        float(base_totals.CL), float(base_totals.CDi),
+                        getattr(base_totals, "CD_total", None), float(trust_copy.score))
 
     return trust_copy, trust_notes
 

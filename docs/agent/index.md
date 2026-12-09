@@ -12,6 +12,19 @@ Ventorum has a tool interface for AI agents and automated design loops: Python c
 
 - **Keys carry their unit**, for example `span_m`, `root_chord_m`, `sweep_le_deg`, `V_inf_m_s`, `alpha_deg`, `rho_kg_m3`, `h_m`. Unknown or ambiguous keys (`alpha`, `aoa`, `span`, ...) are refused with a hint and the list of allowed keys.
 - **Types are strict.** Numbers must be numbers and booleans must be booleans.
+- **Mach number.** Steady tools that take `flight_condition` accept optional `mach` [-].
+  Omit it for incompressible flow. Free-air VLM uses the same Prandtl-Glauert
+  correction as `FlightCondition.mach` in Python. Trust is UNRELIABLE above
+  `MACH_LIMIT_INCOMPRESSIBLE`; `check_mach_scope` refuses values from
+  `MACH_LIMIT_REFUSED`. A Mach number that disagrees with `V_inf_m_s` gives
+  the Python `mach_speed_mismatch` note. Lifting-line solvers and VLM in
+  ground effect refuse positive Mach, as in Python. The unsteady tools accept
+  optional `mach` within their Python incompressible limit; they have no
+  unsteady compressibility correction. The 3D panel tools refuse the key
+  because that method has no Prandtl-Glauert correction. The dedicated
+  `ventorum_ground_effect` height sweep refuses it because its Python path
+  has no Mach input. See the [tool reference](tool_reference.md) for the
+  current numerical limits and the schema of each tool.
 - **No explicit null in the input.** A key with the value `null` is refused with `invalid_input` that names the key, at the top level and in nested objects. Omit the key to get its default.
 - **Mesh limit.** A lattice mesh larger than 4000 panels is refused when the caller set its counts (15000 half-mesh panels for the 3D panel solver). When the spanwise count is automatic, the tools reduce it first (see [Automatic mesh fit](#automatic-mesh-fit)).
 - **Every result has a status:** `"success"`, or `"error"` with `error.type` from the table below.
@@ -197,7 +210,7 @@ Example output (abridged: the rows CD, CY, Cl and Cn and the keys `rows`, `notes
 
 - `ventorum_dynamic_derivatives` (`wing` or `aircraft`, `flight_condition`, `x_cg_m`, `k`, `wake_chords`, `settings`, `detail_level`, `axes`, `controls`): frequency-dependent longitudinal dynamic derivatives from the harmonic vortex-ring lattice solver, in free air or in flat-ground effect (`flight_condition.h_m`).
 - **Inputs:**
-  - `wing` or `aircraft`, `flight_condition`, `x_cg_m`, `settings` and `detail_level`: same pattern as `ventorum_stability_derivatives`. Only the vortex-lattice solver (`"vlm"` or `"auto"`) and incompressible flow (Mach at most 0.3) are accepted.
+  - `wing` or `aircraft`, `flight_condition`, `x_cg_m`, `settings` and `detail_level`: same pattern as `ventorum_stability_derivatives`. Only the vortex-lattice solver (`"vlm"` or `"auto"`) is accepted. Optional `flight_condition.mach` follows the Python unsteady incompressible limit. It does not add an unsteady compressibility correction.
   - `k`: list of non-negative finite reduced frequencies `k = omega c_ref / (2 V_inf)` [-]. Default `[0.0]` (the `k -> 0` limit only).
   - `wake_chords`: positive discrete wake length in reference chords [-]. Default `5.0`.
   - `axes`: `"body"` (default) or `"stability"` of the mean state.
@@ -232,7 +245,7 @@ print("Cm_alpha_dot(k):", res["derivatives"]["Cm_alpha_dot"])
   - `controls` maps control-surface names to waveform objects [deg] of the same forms.
   - `gust` accepts `{"kind": "sharp_edged", "amplitude_m_s": ..., "direction": "vertical", "x_front_m": 0.0}`, `{"kind": "one_minus_cosine", "amplitude_m_s": ..., "length_m": ..., "direction": "vertical", "x_front_m": 0.0}`, or `{"kind": "wind_shear", "profile": "linear" | "logarithmic", ...}` (`du_dz_per_s` with optional `u0_m_s`, `z_ref_m` for `"linear"`; `u_ref_m_s`, `z_ref_m`, `z0_m` for `"logarithmic"`).
   - `initial_wake` is `"impulsive"` (default, zero wake rows at `t = 0`) or `"steady"` (`N0 = ceil(L0 / dx_w)` steady initial wake rows at the mean pose before step 1, default `L0 = max(20 c_ref, 5 b_ref)` [m]). `initial_wake_length_m` [m] overrides `L0` and is allowed only with `initial_wake="steady"`.
-  - `store` is `"loads"` (default) or `"strengths"` (adds `gamma_bound`, `gamma_wake` and `wake_corners`). Runs on the CPU in float64 or on the GPU (device and precision as set by `ventorum.gpu`); vortex-lattice solver only; incompressible flow (Mach at most 0.3).
+  - `store` is `"loads"` (default) or `"strengths"` (adds `gamma_bound`, `gamma_wake` and `wake_corners`). Runs on the CPU in float64 or on the GPU (device and precision as set by `ventorum.gpu`); vortex-lattice solver only; optional `flight_condition.mach` follows the Python unsteady incompressible limit, with no unsteady compressibility correction.
 - `ventorum_indicial_response` (`wing` or `aircraft`, `flight_condition`, `x_cg_m`, `kind`, optional `s_end`, `amplitude`, `control`, `settings`, `detail_level`): unit-step indicial response as a function of `s = 2 V_inf t / c_ref` [-] for `kind` in `"alpha"` (Wagner), `"gust"` (Kussner), or `"control"` (named control-surface step).
 - `ventorum_free_flight` (`wing` or `aircraft`, `flight_condition`, `x_cg_m`, `mass_kg`, `inertia_kg_m2`, optional `dofs`, `t_end_s` or `n_steps`, `dt_s`, `initial_state`, `motion`, `controls`, `thrust`, `gust`, `gravity_m_s2`, `store`, `max_subiterations`, `coupling_tol`, `initial_wake`, `initial_wake_length_m`, `settings`, `detail_level`): free-body flight with the time-domain vortex-ring solver coupled to the rigid-body equations of motion, in free air or flat-ground effect.
   - The centre of gravity, the moment reference and the rotation point are `[x_cg_m, y_ref, z_ref]`, with `y_ref` and `z_ref` from `aircraft.ref_point_m`. `inertia_kg_m2` gives the tensor entries `xx`, `yy`, `zz` and optional `xy`, `xz`, `yz` [kg m^2] about the centre of gravity.

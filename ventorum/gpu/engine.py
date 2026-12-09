@@ -331,7 +331,8 @@ class DeviceLattice:
         # All panels of a strip with leg nodes take the node path of the
         # kernels (a straight leg has a zero aft segment there). Their legs
         # lie on the oblique lines of the deflected flap, so the float32
-        # kernels compute their cross products in float64.
+        # kernels compute their cross products as compensated products of
+        # the float32 pairs (see ventorum.gpu.compensated).
         kink = np.isin(lattice.panel_strip, lattice.panel_strip[kink])
         # A lattice without leg nodes gets the kernel set without the node
         # code (the same arithmetic for its straight legs, fewer registers).
@@ -380,6 +381,13 @@ class DeviceLattice:
         self.t["kink"] = _i32(kink.astype(np.int32))
         self.t["nxt"] = _i32(nxt)
         self.t["Ah"], self.t["Al"] = split2(self.t["A"])
+        # Pairs of the other points of the compensated cross products of the
+        # float32 kernels (see ventorum.gpu.kernels); float64 does not read them.
+        for name in ("B", "AK", "BK", "AE", "BE"):
+            if precision == "float32":
+                self.t[name + "h"], self.t[name + "l"] = split2(self.t[name])
+            else:
+                self.t[name + "h"], self.t[name + "l"] = self.t["Ah"], self.t["Al"]
         self.TE = torch.stack([self.t["ATE"], self.t["BTE"]], dim=1)   # (n, 2, 3)
         k = self.k
         s = k.Sources()
@@ -387,6 +395,9 @@ class DeviceLattice:
             setattr(s, name, view(self.t[name], wp.vec3d))
         s.Ah = view(self.t["Ah"], wp.vec3f)
         s.Al = view(self.t["Al"], wp.vec3f)
+        for name in ("B", "AK", "BK", "AE", "BE"):
+            setattr(s, name + "h", view(self.t[name + "h"], wp.vec3f))
+            setattr(s, name + "l", view(self.t[name + "l"], wp.vec3f))
         for name in ("r0b", "r0a", "r0t", "r0ka", "r0kb", "r0ta", "r0tb"):
             setattr(s, name, view(self.t[name], k.vec))
         s.AK = view(self.t["AK"], wp.vec3d)

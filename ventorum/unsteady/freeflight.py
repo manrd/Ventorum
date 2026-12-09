@@ -307,6 +307,11 @@ class _FreeFlightResponse:
     initial_wake_length : float or None
         Length ``L0`` [m] used to size the steady initial wake, or None for
         ``"impulsive"``.
+    peak_local_mach : float
+        Peak onset Mach number [-] over the stored steps and bound-ring
+        control points. Includes gust and motion. Excludes induced velocity.
+    peak_local_mach_time : float
+        First time [s] of the peak local onset Mach number.
     """
 
     time: np.ndarray
@@ -384,6 +389,8 @@ class _FreeFlightResponse:
     initial_wake: str = "impulsive"
     n_initial_wake: int = 0
     initial_wake_length: float | None = None
+    peak_local_mach: float = 0.0
+    peak_local_mach_time: float = 0.0
 
 
 _FreeFlightResult = _FreeFlightResponse
@@ -1885,4 +1892,6 @@ def _run_free_flight_march(
         initial_wake=stepper.initial_wake,
         n_initial_wake=stepper.n_initial_wake,
         initial_wake_length=stepper.initial_wake_length,
+        peak_local_mach=float(np.max(stepper.local_mach[:end_idx])),
+        peak_local_mach_time=float(time[np.argmax(stepper.local_mach[:end_idx])]),
     )

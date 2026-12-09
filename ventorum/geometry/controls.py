@@ -352,9 +352,15 @@ class ControlJoinField:
     right). The deflection is linear in the control deflections, so its
     derivative is a fixed coefficient per control.
 
-    Within a join to a control at zero deflection, the hinge is that of
-    the deflected control, as at a join to a strip without a control.
-    The lattice keeps the chordwise nodes of the neutral control.
+    At a shared mesh edge between two controls, the lattice uses the
+    mean of their effective hinge fractions. A single gap strip uses
+    the hinge of each neighbour at its corresponding endpoint. These
+    hinges and their rotation axes do not depend on the deflections,
+    also when one or both controls are neutral. The lattice keeps each
+    control's chordwise nodes and blends the angle across the join. This
+    sealed-gap approximation is a Ventorum modelling choice, not a
+    published method. It does not model the flow through a physical slot.
+    The underlying vortex lattice follows Katz and Plotkin (2001).
 
     Parameters
     ----------
@@ -374,6 +380,9 @@ class ControlJoinField:
     _TOL = 1e-9
 
     def __init__(self, controls: list, kind: str, chord_of, rate_of, width: float = CONTROL_JOIN) -> None:
+        self._chord_of = chord_of
+        self._rate_of = rate_of
+        self._width = width
         self.pieces = []
         for c in controls:
             e0, e1 = float(c.eta_start), float(c.eta_end)
@@ -411,6 +420,70 @@ class ControlJoinField:
             if half > tol:
                 joins.append((b, half, left, right))
         self.joins = joins
+
+    def _seal_deflected_edges(self, eta, controls, hinges, terms, spans):
+        """Blend hinge fractions [-] and angle terms at shared mesh edges.
+
+        ``eta`` contains signed span nodes [-]. ``controls`` and ``hinges``
+        describe the strips. ``spans`` contains their effective control
+        limits [-]. Update the node angle ``terms`` in place.
+        Return the two hinge fractions per strip and the sealed pairs.
+        A shared node uses the mean of the two effective hinges.
+        One gap strip keeps the hinge of its neighbour at each endpoint.
+        Both rules use fixed geometry, including at zero deflection.
+        Two or more gap strips keep their separate side joins.
+        """
+        edge_hinge = np.repeat(np.asarray(hinges, dtype=float)[:, None], 2, axis=1)
+        pairs = []
+
+        for k in range(1, len(controls) - 1):
+            left, right = controls[k - 1], controls[k + 1]
+            if controls[k] is not None or left is None or right is None or left is right:
+                continue
+            end_left = spans[id(left)][1] if eta[k] >= 0.0 else -spans[id(left)][0]
+            start_right = spans[id(right)][0] if eta[k + 1] >= 0.0 else -spans[id(right)][1]
+            if abs(end_left - eta[k]) > self._TOL or abs(start_right - eta[k + 1]) > self._TOL:
+                continue
+            # Keep the side-join angle coefficients at both gap nodes.
+            # A full-angle replacement would jump when a neighbour leaves
+            # zero deflection. Only the common hinge needs adjustment.
+            for j, h in ((k, hinges[k - 1]), (k + 1, hinges[k + 1])):
+                edge_hinge[j - 1, 1] = h
+                edge_hinge[j, 0] = h
+            if hinges[k - 1] != hinges[k + 1] or (left.deflection != 0.0 and right.deflection != 0.0):
+                pairs.append((left.name, right.name))
+        for k in range(1, len(eta) - 1):
+            left, right = controls[k - 1], controls[k]
+            if left is None or right is None or left is right:
+                continue
+            b = float(eta[k])
+            end_left = spans[id(left)][1] if b >= 0.0 else -spans[id(left)][0]
+            start_right = spans[id(right)][0] if b >= 0.0 else -spans[id(right)][1]
+            # Controls that overlap one mesh strip do not share a mesh
+            # edge. Keep that strip's existing multiple-hinge treatment.
+            if abs(end_left - b) > self._TOL or abs(start_right - b) > self._TOL:
+                continue
+            half = 0.5 * self._width * self._chord_of(abs(b)) / max(self._rate_of(abs(b)), 1e-300)
+            for c in (left, right):
+                half = min(half, 0.5 * (c.eta_end - c.eta_start))
+            half = min(half, b - self.lo, self.hi - b)
+            if half <= self._TOL:
+                continue
+            hl, hr = float(hinges[k - 1]), float(hinges[k])
+            for j in np.flatnonzero((eta > b - half) & (eta < b + half)):
+                t = (float(eta[j]) - (b - half)) / (2.0 * half)
+                h = 0.5 * (hl + hr)
+                terms[j] = [
+                    (c, f * (-1.0 if eta[j] < 0.0 and not c.symmetric else 1.0))
+                    for c, f in ((left, 1.0 - t), (right, t))
+                ]
+                if j > 0:
+                    edge_hinge[j - 1, 1] = h
+                if j < len(controls):
+                    edge_hinge[j, 0] = h
+            if hl != hr or (left.deflection != 0.0 and right.deflection != 0.0):
+                pairs.append((left.name, right.name))
+        return edge_hinge, pairs
 
     def piece(self, eta: float):
         """Return ``(start, end, control, side sign)`` of the control at signed span parameter *eta*, or None."""
@@ -451,14 +524,6 @@ class ControlJoinField:
                     else:
                         terms.append((side[2], side[3] * f))
                 own = left if (eta < b and left is not None) or right is None else right
-                # A neutral neighbour uses the active hinge within the seal,
-                # as a strip without a control does. Keep both active hinges
-                # when both controls are deflected (the existing open slit).
-                if own[2].deflection == 0.0:
-                    for side in (left, right):
-                        if side is not None and side[2].deflection != 0.0:
-                            own = side
-                            break
                 return terms, own[2]
         p = self.piece(eta)
         if p is None:
