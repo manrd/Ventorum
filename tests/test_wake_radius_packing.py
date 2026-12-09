@@ -130,7 +130,9 @@ def _regenerate():
 def test_stored_histories_match_reference(backend, kind, ground, initial_wake):
     result = _case(kind, ground, initial_wake)
     expected = _read_reference(f"wake_radius_{backend}.json")[json.dumps((kind, ground, initial_wake))]
-    _assert_fingerprints(_fingerprints(result), expected)
+    # The coupling residuals are round-off below the coupling tolerance
+    # (1e-10), so a bound relative to their own size compares noise.
+    _assert_fingerprints(_fingerprints(result), expected, floors={".residuals": 1e-10})
 
 
 def test_wake_packing_once_per_block(backend, monkeypatch):

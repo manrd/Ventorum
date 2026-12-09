@@ -122,8 +122,12 @@ def _fingerprint(path, array):
     return record
 
 
-def _assert_fingerprints(actual, expected):
-    """Compare exact structure and moments within 1e-10 * reference L1 + 1e-14."""
+def _assert_fingerprints(actual, expected, floors=None):
+    """Compare exact structure and moments within 1e-10 * reference L1 + 1e-14.
+
+    ``floors`` maps a path suffix to a larger absolute floor for arrays whose
+    values are themselves round-off, such as solver residuals.
+    """
     assert len(actual) == len(expected), "array count"
     for current, reference in zip(actual, expected):
         path = reference["path"]
@@ -134,6 +138,9 @@ def _assert_fingerprints(actual, expected):
             assert current["sha256"] == reference["sha256"], f"{path}: exact bytes"
         else:
             tolerance = 1e-10 * reference["sum_abs"] + 1e-14
+            for suffix, floor in (floors or {}).items():
+                if path.endswith(suffix):
+                    tolerance = max(tolerance, floor)
             for key in ("sum", "sum_abs", "weighted_sum"):
                 difference = abs(current[key] - reference[key])
                 assert difference <= tolerance, (
