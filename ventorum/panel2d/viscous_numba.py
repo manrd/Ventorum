@@ -61,8 +61,8 @@ except ImportError:  # pragma: no cover - numba is a dependency
             return args[0]
         return lambda f: f
 
-__all__ = ["HAVE_NUMBA", "evaluate", "newton_matrix", "march_side", "march_wake", "flat_lists",
-           "sheet_velocity"]
+__all__ = ["HAVE_NUMBA", "evaluate", "evaluate_coo", "coo_indices", "newton_matrix", "march_side",
+           "march_wake", "flat_lists", "sheet_velocity"]
 
 #: Interval kind codes, the same as in :mod:`ventorum.ibl2d.equations`.
 LAMINAR, TURBULENT, WAKE, TRANSITION, POST = 0, 1, 2, 3, 4
@@ -866,6 +866,140 @@ def evaluate(interval, sim, te, Xd, UE, re_b, R, J, Ju, need_jac):
                     J[b, row, 3 * gw + j] += d[8 + j]
                 Ju[b, row, gu] += d[3]
                 Ju[b, row, gl] += d[7]
+
+
+@njit(cache=True)
+def evaluate_coo(interval, sim, te, Xd, UE, re_b, R, Jv, Juv):
+    """Fill the residuals and the Jacobian entries of all equations of a batch in coordinate form.
+
+    The same equations as :func:`evaluate`. Equation row k (3 rows per
+    interval, then per similarity station, then per trailing edge, in the
+    order of the flat lists) writes 9 entries of J to Jv[k] and 3 entries of
+    Ju to Juv[k]; :func:`coo_indices` gives their (case, row, column)
+    indices. Unused slots hold zeros (their index repeats a used entry of
+    the row, so a scatter with accumulation adds zero there).
+
+    Parameters
+    ----------
+    interval, sim, te : tuple of array
+        Flat equation lists from :func:`flat_lists`.
+    Xd, UE, re_b : np.ndarray
+        Station values, edge velocities and Reynolds numbers, as in :func:`evaluate`.
+    R : np.ndarray
+        Residuals, shape (B, 3 n) (zeros on input).
+    Jv, Juv : np.ndarray
+        Jacobian entries, shape (K, 9) and (K, 3), K = 3 (number of equations).
+    """
+    kind, ib, ig0, ig1, ig2, idxi, idxi0, iwf, inc = interval
+    n_int = kind.shape[0]
+    for e in range(n_int):
+        b = ib[e]
+        g1 = ig1[e]
+        g2 = ig2[e]
+        re = re_b[b]
+        k = kind[e]
+        s1 = _station(Xd, UE, b, g1, 0)
+        s2 = _station(Xd, UE, b, g2, 4)
+        if k == POST:
+            s0 = _station(Xd, UE, b, ig0[e], 8)
+            r1, r2, r3 = post_transition_residuals(s0, s1, s2, idxi0[e], idxi[e], re, inc[e], iwf[e])
+        elif k == TRANSITION:
+            r1, r2, r3, _ = transition_residuals(s1, s2, idxi[e], re, inc[e], iwf[e])
+        else:
+            r1, r2, r3 = interval_residuals(k, s1, s2, idxi[e], re)
+        for q in range(3):
+            r = r1 if q == 0 else (r2 if q == 1 else r3)
+            R[b, 3 * g2 + q] = r[0]
+            d = r[1]
+            row = 3 * e + q
+            for j in range(3):
+                Jv[row, j] = d[j]
+                Jv[row, 3 + j] = d[4 + j]
+                Jv[row, 6 + j] = d[8 + j] if k == POST else 0.0
+            Juv[row, 0] = d[3]
+            Juv[row, 1] = d[7]
+            Juv[row, 2] = d[11] if k == POST else 0.0
+    sb, sg, sgu, sgl, scu, scl, sds = sim
+    n_sim = sb.shape[0]
+    for e in range(n_sim):
+        b = sb[e]
+        g = sg[e]
+        th = _seed(Xd[b, g, 0], 0)
+        ds = _seed(Xd[b, g, 1], 1)
+        nn = _seed(Xd[b, g, 2], 2)
+        uu = _seed(UE[b, sgu[e]], 3)
+        ul = _seed(UE[b, sgl[e]], 4)
+        a = _divs(_add(_muls(uu, scu[e]), _muls(ul, scl[e])), sds[e])
+        r1, r2, r3 = similarity_residuals(th, ds, nn, a, re_b[b])
+        for q in range(3):
+            r = r1 if q == 0 else (r2 if q == 1 else r3)
+            R[b, 3 * g + q] = r[0]
+            d = r[1]
+            row = 3 * (n_int + e) + q
+            for j in range(9):
+                Jv[row, j] = d[j] if j < 3 else 0.0
+            Juv[row, 0] = d[3]
+            Juv[row, 1] = d[4]
+            Juv[row, 2] = 0.0
+    tb, tgu, tgl, tgw, tgap, ttu, ttl = te
+    for e in range(tb.shape[0]):
+        b = tb[e]
+        gw = tgw[e]
+        up = _station(Xd, UE, b, tgu[e], 0)
+        lo = _station(Xd, UE, b, tgl[e], 4)
+        wk = (_seed(Xd[b, gw, 0], 8), _seed(Xd[b, gw, 1], 9), _seed(Xd[b, gw, 2], 10))
+        r1, r2, r3 = trailing_edge_residuals(up, lo, wk, tgap[e], re_b[b], ttu[e], ttl[e])
+        for q in range(3):
+            r = r1 if q == 0 else (r2 if q == 1 else r3)
+            R[b, 3 * gw + q] = r[0]
+            d = r[1]
+            row = 3 * (n_int + n_sim + e) + q
+            for j in range(3):
+                Jv[row, j] = d[j]
+                Jv[row, 3 + j] = d[4 + j]
+                Jv[row, 6 + j] = d[8 + j]
+            Juv[row, 0] = d[3]
+            Juv[row, 1] = d[7]
+            Juv[row, 2] = 0.0
+
+
+def coo_indices(flat):
+    """Return the (case, row, column) indices of the entries of :func:`evaluate_coo`.
+
+    Parameters
+    ----------
+    flat : tuple
+        Flat equation lists from :func:`flat_lists`.
+
+    Returns
+    -------
+    tuple of np.ndarray
+        For J: case, row and column indices of shape (K, 9); for Ju: case,
+        row and column indices of shape (K, 3).
+    """
+    (kind, ib, ig0, ig1, ig2, *_), (sb, sg, sgu, sgl, *_), (tb, tgu, tgl, tgw, *_) = flat
+    q = np.arange(3)
+    j3 = np.arange(3)
+
+    def rows(b, g):
+        return np.repeat(b, 3), (3 * g[:, None] + q[None, :]).ravel()
+
+    post = kind == POST
+    jc_int = np.concatenate([3 * ig1[:, None] + j3, 3 * ig2[:, None] + j3,
+                             np.where(post[:, None], 3 * ig0[:, None] + j3, 3 * ig1[:, None])], 1)
+    ju_int = np.stack([ig1, ig2, np.where(post, ig0, ig1)], 1)
+    jc_sim = np.concatenate([3 * sg[:, None] + j3, np.repeat(3 * sg[:, None], 6, 1)], 1)
+    ju_sim = np.stack([sgu, sgl, sgu], 1)
+    jc_te = np.concatenate([3 * tgu[:, None] + j3, 3 * tgl[:, None] + j3, 3 * tgw[:, None] + j3], 1)
+    ju_te = np.stack([tgu, tgl, tgu], 1)
+    b_all, r_all = zip(*(rows(b, g) for b, g in ((ib, ig2), (sb, sg), (tb, tgw))))
+    bb = np.concatenate(b_all).astype(np.int64)
+    rr = np.concatenate(r_all).astype(np.int64)
+    jc = np.repeat(np.concatenate([jc_int, jc_sim, jc_te]).astype(np.int64), 3, 0)
+    ju = np.repeat(np.concatenate([ju_int, ju_sim, ju_te]).astype(np.int64), 3, 0)
+    b9 = np.repeat(bb[:, None], 9, 1)
+    r9 = np.repeat(rr[:, None], 9, 1)
+    return b9, r9, jc, b9[:, :3], r9[:, :3], ju
 
 
 @njit(cache=True)

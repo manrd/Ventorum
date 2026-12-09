@@ -78,6 +78,7 @@ with the same node and wake counts, on the CPU or on CUDA).
 
 from __future__ import annotations
 
+import threading
 import warnings
 from dataclasses import dataclass, field
 from typing import NamedTuple
@@ -495,6 +496,8 @@ class _Lists:
     drop: dict
     #: Flat arrays of the compiled equations (see :func:`ventorum.panel2d.viscous_numba.flat_lists`), built when needed.
     flat: tuple | None = None
+    #: Device and device index tensors of the Jacobian entries (see :func:`_evaluate_device`), built when needed.
+    coo: tuple | None = None
 
 
 def _build_lists(setups, states):
@@ -630,6 +633,8 @@ def _torch_module():
 _TORCH = _torch_module()
 #: Smallest matrix size of a host solve that uses the LU factorization of torch (see :func:`_host_solve`).
 HOST_TORCH_MIN = 64
+#: Batches of fewer matrices than this are solved one matrix at a time in :func:`_host_solve`.
+HOST_LOOP_MAX = 8
 
 
 def _host_solve(A, b):
@@ -649,6 +654,10 @@ def _host_solve(A, b):
     At = _TORCH.from_numpy(np.ascontiguousarray(A))
     bt = _TORCH.from_numpy(np.ascontiguousarray(b))[..., None]
     try:
+        if A.ndim == 3 and 1 < A.shape[0] < HOST_LOOP_MAX:
+            # A small batch: one solve per matrix (each with the threads of torch) was faster than the
+            # batched solve (2 matrices of 573 unknowns: 3.2 ms against 5.4 ms, measured).
+            return np.stack([_TORCH.linalg.solve(At[k], bt[k])[..., 0].numpy() for k in range(A.shape[0])])
         return _TORCH.linalg.solve(At, bt)[..., 0].numpy()
     except _TORCH.linalg.LinAlgError as exc:
         raise np.linalg.LinAlgError(str(exc)) from exc
@@ -730,6 +739,27 @@ class _HostBackend(_Backend):
 
 
 _NUMPY_BE = _HostBackend(np)
+_buffers = threading.local()
+
+
+def _jacobian_buffers(nbat: int, nst: int):
+    """Return zeroed Jacobian arrays J (B, 3 n, 3 n) and Ju (B, 3 n, n), reused within a thread.
+
+    The Jacobian of one evaluation is used until the next evaluation with
+    the Jacobian of the same thread (the Newton step, the Levenberg-Marquardt
+    fallback); no caller keeps it longer. Reusing the memory avoids the
+    page faults of a new allocation of several megabytes at each Newton
+    iteration (about 0.9 ms of 1.4 ms per evaluation, 161 nodes, measured).
+    """
+    key = (nbat, nst)
+    if getattr(_buffers, "key", None) != key:
+        _buffers.key = key
+        _buffers.J = np.zeros((nbat, 3 * nst, 3 * nst))
+        _buffers.Ju = np.zeros((nbat, 3 * nst, nst))
+    else:
+        _buffers.J.fill(0.0)
+        _buffers.Ju.fill(0.0)
+    return _buffers.J, _buffers.Ju
 
 
 def _host_float64(be: _Backend) -> bool:
@@ -749,11 +779,13 @@ def _evaluate(be: _Backend, lists: _Lists, Xd, UE, re_b, need_jac: bool):
     ``_FAST``); other arrays (torch on CUDA, float32) use the reference
     code :func:`_evaluate_reference`.
     """
-    if not (_FAST and _vnb.HAVE_NUMBA and _host_float64(be)) or variables is not _SEED_VARIABLES:
+    if not (_FAST and _vnb.HAVE_NUMBA) or variables is not _SEED_VARIABLES:
         # A replaced seed function (an instrumented run) also selects the reference code, which calls it.
         return _evaluate_reference(be, lists, Xd, UE, re_b, need_jac)
     if lists.flat is None:
         lists.flat = _vnb.flat_lists(lists)
+    if not _host_float64(be):
+        return _evaluate_device(be, lists, Xd, UE, re_b, need_jac)
     if be.torch:
         Xn = np.ascontiguousarray(Xd.detach().numpy())
         Un = np.ascontiguousarray(UE.detach().numpy())
@@ -763,8 +795,7 @@ def _evaluate(be: _Backend, lists: _Lists, Xd, UE, re_b, need_jac: bool):
     nbat, nst, _ = Xn.shape
     R = np.zeros((nbat, 3 * nst))
     if need_jac:
-        J = np.zeros((nbat, 3 * nst, 3 * nst))
-        Ju = np.zeros((nbat, 3 * nst, nst))
+        J, Ju = _jacobian_buffers(nbat, nst)
     else:
         J = Ju = np.zeros((1, 1, 1))
     _vnb.evaluate(*lists.flat, Xn, Un, rn, R, J, Ju, need_jac)
@@ -773,6 +804,45 @@ def _evaluate(be: _Backend, lists: _Lists, Xd, UE, re_b, need_jac: bool):
     if be.torch:
         return tuple(None if a is None else be.xp.from_numpy(a) for a in (R, J, Ju))
     return R, J, Ju
+
+
+def _evaluate_device(be: _Backend, lists: _Lists, Xd, UE, re_b, need_jac: bool):
+    """Return the residuals and Jacobians of :func:`_evaluate` for torch arrays on a device or in float32.
+
+    The equations run in the compiled kernels on the host in float64 (the
+    station values are copied to the host). The residuals are copied back
+    to the device; the Jacobians are copied as their nonzero entries (12 per
+    equation row, :func:`ventorum.panel2d.viscous_numba.evaluate_coo`) and
+    scattered into the dense device arrays. In float32 the values are
+    rounded to float32 on the device. This replaces some thousand small
+    device operations of the reference code (about 180 ms per evaluation on
+    a GTX 1660 SUPER, measured) by two copies of the size of the equations.
+    """
+    torch = be.xp
+    Xn = np.ascontiguousarray(Xd.detach().to("cpu", torch.float64).numpy())
+    Un = np.ascontiguousarray(UE.detach().to("cpu", torch.float64).numpy())
+    rn = np.ascontiguousarray(re_b.detach().to("cpu", torch.float64).numpy())
+    nbat, nst, _ = Xn.shape
+    R = np.zeros((nbat, 3 * nst))
+
+    def dev(a):
+        return torch.from_numpy(a).to(device=be.device, dtype=be.dtype)
+
+    if not need_jac:
+        _vnb.evaluate(*lists.flat, Xn, Un, rn, R, np.zeros((1, 1, 1)), np.zeros((1, 1, 1)), False)
+        return dev(R), None, None
+    key = str(be.device)
+    if lists.coo is None or lists.coo[0] != key:
+        lists.coo = (key, tuple(torch.from_numpy(a).to(be.device) for a in _vnb.coo_indices(lists.flat)))
+    jb, jr, jc, ub, ur, uc = lists.coo[1]
+    Jv = np.empty((jb.shape[0], 9))
+    Juv = np.empty((jb.shape[0], 3))
+    _vnb.evaluate_coo(*lists.flat, Xn, Un, rn, R, Jv, Juv)
+    J = be.zeros((nbat, 3 * nst, 3 * nst))
+    Ju = be.zeros((nbat, 3 * nst, nst))
+    J.index_put_((jb, jr, jc), dev(Jv), accumulate=True)
+    Ju.index_put_((ub, ur, uc), dev(Juv), accumulate=True)
+    return dev(R), J, Ju
 
 
 def _evaluate_reference(be: _Backend, lists: _Lists, Xd, UE, re_b, need_jac: bool):

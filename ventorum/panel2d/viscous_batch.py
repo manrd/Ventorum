@@ -313,6 +313,10 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
         return ViscousBatchResult([])
     dev, dt = _resolve(device, dtype)
     bk = {"xp": torch, "device": dev, "dtype": dt}
+    if dev.type == "cpu" and dt == torch.float64 and vii._FAST:
+        # On the CPU in float64 the batch runs on numpy arrays: the same code and the same arithmetic
+        # (compiled equations, LU solves of torch), without the overhead of small torch operations.
+        bk = {"xp": np, "device": None, "dtype": None}
     seqs: dict = {}
     for i, c in enumerate(parsed):
         seqs.setdefault(_seq_key(c), []).append(i)
