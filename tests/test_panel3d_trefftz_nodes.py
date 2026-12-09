@@ -272,7 +272,10 @@ def test_aileron_yaw_agrees_with_the_vortex_lattice():
 def test_gpu_matches_cpu_with_controls(controls):
     """GPU float64 gives the CPU CDi_trefftz and Cn_trefftz of a mesh with sliver strips."""
     torch = pytest.importorskip("torch")
-    pytest.importorskip("warp")
+    from ventorum import gpu as _vgpu
+
+    if not _vgpu.has_kernels("panel3d"):
+        pytest.skip(_vgpu.kernels_reason("panel3d"))
     if not torch.cuda.is_available():
         pytest.skip("A CUDA GPU is not available.")
     conditions = [FlightCondition(V_inf=V_INF, alpha=ALPHA),

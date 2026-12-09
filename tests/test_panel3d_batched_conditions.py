@@ -210,7 +210,10 @@ def test_chunking_gives_same_results(monkeypatch):
 def test_batched_gpu_matches_old_gpu(dtype, monkeypatch):
     """Compare both GPU precisions with the old device evaluation."""
     torch = pytest.importorskip("torch")
-    pytest.importorskip("warp")
+    from ventorum import gpu as _vgpu
+
+    if not _vgpu.has_kernels("panel3d"):
+        pytest.skip(_vgpu.kernels_reason("panel3d"))
     if not torch.cuda.is_available():
         pytest.skip("A CUDA GPU is not available.")
     solver = _solver(backend="gpu", dtype=dtype)
@@ -242,7 +245,10 @@ def test_batch_without_wake_and_with_zero_speed(backend):
     """A closed body has no wake; zero speed keeps zero pressure and loads."""
     if backend == "gpu":
         torch = pytest.importorskip("torch")
-        pytest.importorskip("warp")
+        from ventorum import gpu as _vgpu
+
+        if not _vgpu.has_kernels("panel3d"):
+            pytest.skip(_vgpu.kernels_reason("panel3d"))
         if not torch.cuda.is_available():
             pytest.skip("A CUDA GPU is not available.")
     from ventorum.panel3d.mesh import PanelMesh
@@ -267,7 +273,10 @@ def test_batch_size_keeps_each_result_bit(backend, dtype):
     """Regression: batch-size round-off changed exact mesh-error study reports."""
     if backend == "gpu":
         torch = pytest.importorskip("torch")
-        pytest.importorskip("warp")
+        from ventorum import gpu as _vgpu
+
+        if not _vgpu.has_kernels("panel3d"):
+            pytest.skip(_vgpu.kernels_reason("panel3d"))
         if not torch.cuda.is_available():
             pytest.skip("A CUDA GPU is not available.")
     solver = _solver(backend=backend, dtype=dtype)

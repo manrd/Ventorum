@@ -16,13 +16,30 @@ from ventorum.panel3d import kernels as ref
 from ventorum.panel3d import kernels_numba as nb
 
 
-def _need_cuda():
-    """Skip the test when a CUDA GPU, PyTorch or Warp is missing."""
+class _KernelModule:
+    """The panel kernel module of one backend; a ``*_warp`` name gives the function of that backend."""
+
+    def __init__(self, module, kb: str):
+        self._module = module
+        self._kb = kb
+
+    def __getattr__(self, name: str):
+        if name.endswith("_warp"):
+            name = name[: -len("_warp")] + "_" + self._kb
+        return getattr(self._module, name)
+
+
+def _need_kernels(kb: str):
+    """Return (torch, kernels) of the panel kernel backend *kb* ("warp" or "torch"); skip when it cannot run."""
     torch = pytest.importorskip("torch")
-    pytest.importorskip("warp")
     if not torch.cuda.is_available():
-        pytest.skip("A CUDA GPU is not available.")
-    return torch
+        pytest.skip("A GPU of PyTorch is not available.")
+    if kb == "warp":
+        pytest.importorskip("warp")
+        from ventorum.panel3d import kernels_warp as module
+    else:
+        from ventorum.panel3d import kernels_torch as module
+    return torch, _KernelModule(module, kb)
 
 
 def _random_panels(seed: int = 7) -> np.ndarray:
@@ -259,11 +276,11 @@ def test_backend_selector() -> None:
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("kb", ["warp", "torch"])
 @pytest.mark.parametrize("far_ratio", [5.0, np.inf])
-def test_warp_matrices_equal_numpy_float64(far_ratio: float) -> None:
+def test_warp_matrices_equal_numpy_float64(kb: str, far_ratio: float) -> None:
     """Warp float64 B and C equal numpy to 1e-12 on CUDA."""
-    torch = _need_cuda()
-    from ventorum.panel3d import kernels_warp as wpk
+    torch, wpk = _need_kernels(kb)
 
     panels = _random_panels()
     points = _targets_for(panels)
@@ -276,15 +293,15 @@ def test_warp_matrices_equal_numpy_float64(far_ratio: float) -> None:
 
 
 @pytest.mark.gpu
-def test_warp_float32_floor(unsafe_float32_kernels) -> None:
+@pytest.mark.parametrize("kb", ["warp", "torch"])
+def test_warp_float32_floor(kb: str, unsafe_float32_kernels) -> None:
     """Warp float32 stays within float32 round-off of the float64 reference.
 
     The test measures the error floor and states it. The gate is 1e-4;
     the expected floor is about 1e-6 relative. Exactly on-plane targets
     are excluded (see test_numba_float32_floor).
     """
-    torch = _need_cuda()
-    from ventorum.panel3d import kernels_warp as wpk
+    torch, wpk = _need_kernels(kb)
 
     panels = _random_panels()
     points = _targets_off_plane(panels)
@@ -394,15 +411,15 @@ def test_numba_float32_full_target_set(unsafe_float32_kernels) -> None:
 
 
 @pytest.mark.gpu
-def test_warp_float32_on_plane_and_self_terms(unsafe_float32_kernels) -> None:
+@pytest.mark.parametrize("kb", ["warp", "torch"])
+def test_warp_float32_on_plane_and_self_terms(kb: str, unsafe_float32_kernels) -> None:
     """Warp float32 keeps the on-plane terms and the self terms +1/2 on CUDA.
 
     Same targets as the numpy and Numba float32 test (rotated closed cube,
     collocation points rounded to float32 on their own). The floor is
     measured and printed, gate 1e-4.
     """
-    torch = _need_cuda()
-    from ventorum.panel3d import kernels_warp as wpk
+    torch, wpk = _need_kernels(kb)
 
     panels, colloc, mids = _rotated_cube()
     targets = np.vstack([colloc, mids])
@@ -425,13 +442,14 @@ def test_warp_float32_on_plane_and_self_terms(unsafe_float32_kernels) -> None:
 
 
 @pytest.mark.gpu
-def test_backend_selector_warp() -> None:
-    """The selector routes to warp on CUDA with results equal to numpy."""
-    torch = _need_cuda()
+@pytest.mark.parametrize("kb", ["warp", "torch"])
+def test_backend_selector_warp(kb: str) -> None:
+    """The selector routes to the GPU backend (warp or torch) with results equal to numpy."""
+    torch, _ = _need_kernels(kb)
     panels = _random_panels()[:3]
     points = _targets_for(panels)[:12]
     direct = ref.influence_matrices(points, panels)
-    got_b, got_c = ref.influence_matrices_backend(points, panels, backend="warp", dtype=torch.float64)
+    got_b, got_c = ref.influence_matrices_backend(points, panels, backend=kb, dtype=torch.float64)
     assert isinstance(got_b, torch.Tensor) and got_b.is_cuda
     _assert_parity(got_b.cpu().numpy(), direct[0], 1e-12, "warp selector B")
     _assert_parity(got_c.cpu().numpy(), direct[1], 1e-12, "warp selector C")

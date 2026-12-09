@@ -261,19 +261,49 @@ def test_numba_far_field_parity(far_ratio):
 
 
 def _need_cuda():
+    """Skip the test when PyTorch, a GPU or the panel kernels of the selected backend are missing."""
+    from ventorum import gpu
+
     torch = pytest.importorskip("torch")
-    pytest.importorskip("warp")
     if not torch.cuda.is_available():
-        pytest.skip("CUDA is not available.")
+        pytest.skip("A GPU of PyTorch is not available.")
+    if not gpu.has_kernels("panel3d"):
+        pytest.skip(gpu.kernels_reason("panel3d"))
     return torch
 
 
+class _KernelModule:
+    """The panel kernel module of one backend; a ``*_warp`` name gives the function of that backend."""
+
+    def __init__(self, module, kb: str):
+        self._module = module
+        self._kb = kb
+
+    def __getattr__(self, name: str):
+        if name.endswith("_warp"):
+            name = name[: -len("_warp")] + "_" + self._kb
+        return getattr(self._module, name)
+
+
+def _need_kernels(kb: str):
+    """Return (torch, kernels) of the panel kernel backend *kb* ("warp" or "torch"); skip when it cannot run."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("A GPU of PyTorch is not available.")
+    if kb == "warp":
+        pytest.importorskip("warp")
+        from ventorum.panel3d import kernels_warp as module
+    else:
+        from ventorum.panel3d import kernels_torch as module
+    return torch, _KernelModule(module, kb)
+
+
 @pytest.mark.gpu
+@pytest.mark.parametrize("kb", ["warp", "torch"])
 @pytest.mark.parametrize("far_ratio", [1.0, 5.0])
-def test_warp_far_field_parity(far_ratio):
+def test_warp_far_field_parity(kb: str, far_ratio):
     """The Warp (GPU) kernels agree with the numpy reference to round-off with many far pairs."""
-    _need_cuda()
-    from ventorum.panel3d import kernels_warp as kw
+    _, kw = _need_kernels(kb)
 
     pans, mirror, pts, sigma = _random_panels()
     b_ref, c_ref = K.influence_matrices(pts, pans, far_ratio=far_ratio)

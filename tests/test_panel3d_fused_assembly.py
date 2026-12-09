@@ -34,12 +34,41 @@ _GROUND = (np.array([0.0, 0.0, 1.0]), -0.7)
 
 
 def _need_cuda():
-    """Skip the test when a CUDA GPU, PyTorch or Warp is missing."""
+    """Skip the test when PyTorch, a GPU or the panel kernels of the selected backend are missing."""
+    from ventorum import gpu
+
     torch = pytest.importorskip("torch")
-    pytest.importorskip("warp")
     if not torch.cuda.is_available():
-        pytest.skip("A CUDA GPU is not available.")
+        pytest.skip("A GPU of PyTorch is not available.")
+    if not gpu.has_kernels("panel3d"):
+        pytest.skip(gpu.kernels_reason("panel3d"))
     return torch
+
+
+class _KernelModule:
+    """The panel kernel module of one backend; a ``*_warp`` name gives the function of that backend."""
+
+    def __init__(self, module, kb: str):
+        self._module = module
+        self._kb = kb
+
+    def __getattr__(self, name: str):
+        if name.endswith("_warp"):
+            name = name[: -len("_warp")] + "_" + self._kb
+        return getattr(self._module, name)
+
+
+def _need_kernels(kb: str):
+    """Return (torch, kernels) of the panel kernel backend *kb* ("warp" or "torch"); skip when it cannot run."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("A GPU of PyTorch is not available.")
+    if kb == "warp":
+        pytest.importorskip("warp")
+        from ventorum.panel3d import kernels_warp as module
+    else:
+        from ventorum.panel3d import kernels_torch as module
+    return torch, _KernelModule(module, kb)
 
 
 def _assert_roundoff(new, expected, tol: float, name: str, floor_scale: float = 0.0) -> None:
@@ -218,13 +247,13 @@ def test_numba_pair_kernels_shapes(unsafe_float32_kernels):
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("kb", ["warp", "torch"])
 @pytest.mark.parametrize("far_ratio", [5.0, np.inf])
 @pytest.mark.parametrize("sign", [1.0, -1.0])
 @pytest.mark.parametrize("kind", _KINDS)
-def test_warp_pair_kernels_match_numpy(kind, sign, far_ratio):
+def test_warp_pair_kernels_match_numpy(kb: str, kind, sign, far_ratio):
     """The Warp float64 pair kernels equal the numpy reference to round-off."""
-    torch = _need_cuda()
-    from ventorum.panel3d import kernels_warp as wpk
+    torch, wpk = _need_kernels(kb)
 
     panels_a, panels_b = _pair_sets(kind)
     points = _targets(panels_a)
@@ -247,14 +276,14 @@ def test_warp_pair_kernels_match_numpy(kind, sign, far_ratio):
 
 
 @pytest.mark.gpu
-def test_warp_pair_blocks_round_float64_to_float32():
+@pytest.mark.parametrize("kb", ["warp", "torch"])
+def test_warp_pair_blocks_round_float64_to_float32(kb: str):
     """Float64 kernels with a float32 output round each block of rows once.
 
     Several blocks of rows (block_rows=7) must give the float32 rounding of
     the float64 result, and the source sums keep float64.
     """
-    torch = _need_cuda()
-    from ventorum.panel3d import kernels_warp as wpk
+    torch, wpk = _need_kernels(kb)
 
     panels_a, panels_b = _pair_sets("mirror")
     points = _targets(panels_a)
@@ -277,10 +306,10 @@ def test_warp_pair_blocks_round_float64_to_float32():
 
 
 @pytest.mark.gpu
-def test_warp_source_pair_rhs_is_deterministic():
+@pytest.mark.parametrize("kb", ["warp", "torch"])
+def test_warp_source_pair_rhs_is_deterministic(kb: str):
     """Repeated source sums on the GPU give the same bits (no atomic additions)."""
-    torch = _need_cuda()
-    from ventorum.panel3d import kernels_warp as wpk
+    torch, wpk = _need_kernels(kb)
 
     panels_a, panels_b = _pair_sets("image")
     points = _targets(panels_a)

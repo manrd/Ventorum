@@ -44,12 +44,41 @@ _NORMAL_LIMIT = 5.0e-5
 
 
 def _need_cuda():
-    """Skip the test when a CUDA GPU, PyTorch or Warp is missing."""
+    """Skip the test when PyTorch, a GPU or the panel kernels of the selected backend are missing."""
+    from ventorum import gpu
+
     torch = pytest.importorskip("torch")
-    pytest.importorskip("warp")
     if not torch.cuda.is_available():
-        pytest.skip("A CUDA GPU is not available.")
+        pytest.skip("A GPU of PyTorch is not available.")
+    if not gpu.has_kernels("panel3d"):
+        pytest.skip(gpu.kernels_reason("panel3d"))
     return torch
+
+
+class _KernelModule:
+    """The panel kernel module of one backend; a ``*_warp`` name gives the function of that backend."""
+
+    def __init__(self, module, kb: str):
+        self._module = module
+        self._kb = kb
+
+    def __getattr__(self, name: str):
+        if name.endswith("_warp"):
+            name = name[: -len("_warp")] + "_" + self._kb
+        return getattr(self._module, name)
+
+
+def _need_kernels(kb: str):
+    """Return (torch, kernels) of the panel kernel backend *kb* ("warp" or "torch"); skip when it cannot run."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("A GPU of PyTorch is not available.")
+    if kb == "warp":
+        pytest.importorskip("warp")
+        from ventorum.panel3d import kernels_warp as module
+    else:
+        from ventorum.panel3d import kernels_torch as module
+    return torch, _KernelModule(module, kb)
 
 
 def _naca0012_coordinates(n: int = 41) -> np.ndarray:
@@ -86,10 +115,11 @@ def _only_config(solver: PanelSolver):
 
 
 @pytest.mark.gpu
-def test_blocked_float64_product_matches_the_full_matrix() -> None:
+@pytest.mark.parametrize("kb", ["warp", "torch"])
+def test_blocked_float64_product_matches_the_full_matrix(kb: str) -> None:
     """The blocked float64 product equals the full float64 pair matrix times x to round-off."""
-    torch = _need_cuda()
-    from ventorum.panel3d.kernels_warp import doublet_pair_matrix_warp, doublet_pair_matvec_warp
+    torch, wpk = _need_kernels(kb)
+    doublet_pair_matrix_warp, doublet_pair_matvec_warp = wpk.doublet_pair_matrix_warp, wpk.doublet_pair_matvec_warp
     from ventorum.panel3d.solver import mirror_panels_y
 
     mesh = _wing_mesh(half=True, n_chord=6, n_span=5)
