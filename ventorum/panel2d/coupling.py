@@ -28,12 +28,15 @@ J. Katz and A. Plotkin, Low-Speed Aerodynamics, 2nd ed., 2001.
 
 from __future__ import annotations
 
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 
 import numpy as np
 import scipy.linalg
 
 from ventorum.panel2d import solver as sv
+from ventorum.panel2d import viscous_numba as _vnb
 from ventorum.panel2d.influence import (
     compute_panel_local_coordinates_numpy,
     linear_vortex_velocity_influence,
@@ -41,6 +44,42 @@ from ventorum.panel2d.influence import (
 )
 
 __all__ = ["CouplingSystem", "build_coupling_system", "wake_spacing", "WakeGroundError"]
+
+
+#: Use the fast paths (True), or the numpy reference code (False, for the parity tests). The fast paths
+#: reuse the inviscid matrix of a section in free air for all angles (the nodes do not move with the
+#: angle, so the matrix, its LU factorization and the stream function of the airfoil sources are the
+#: same) and trace the wake with the compiled velocity of :func:`ventorum.panel2d.viscous_numba.sheet_velocity`.
+_FAST = True
+#: Largest number of sections kept in the free-air cache.
+_CACHE_SIZE = 16
+_free_air: OrderedDict = OrderedDict()
+_free_air_lock = threading.Lock()
+
+
+def _free_air_matrices(b, layout):
+    """Return the inviscid matrix LU factorization and the airfoil source stream functions of a section in free air.
+
+    The values are computed once per section (node coordinates) and kept
+    in a small cache; they are the same as a new computation.
+    """
+    key = (b.shape, b.tobytes())
+    if _FAST:
+        with _free_air_lock:
+            hit = _free_air.get(key)
+            if hit is not None:
+                _free_air.move_to_end(key)
+                return hit
+    A = sv.system_matrix(b, layout, ground=False)
+    out = (scipy.linalg.lu_factor(A), sv.body_source_stream_matrix(b, layout, ground=False))
+    for a in (out[0][0], out[0][1], out[1]):
+        a.setflags(write=False)
+    if _FAST:
+        with _free_air_lock:
+            _free_air[key] = out
+            while len(_free_air) > _CACHE_SIZE:
+                _free_air.popitem(last=False)
+    return out
 
 
 class WakeGroundError(ValueError):
@@ -233,6 +272,12 @@ def _velocity_matrices(field, nodes, layout, wake_nodes, ground):
 
 def _vortex_velocity(points, nodes, layout, gamma, ground, v_inf):
     """Return the inviscid velocity at points (free stream plus the gamma sheets)."""
+    if _FAST and _vnb.HAVE_NUMBA and len(layout.node_ranges) == 1:
+        blunt = layout.te_panel[0] >= 0
+        out = [_vnb.sheet_velocity(float(p[0]), float(p[1]), nodes, gamma, float(layout.te_kv[0]),
+                                   float(layout.te_ks[0]), blunt, bool(ground), float(v_inf[0]), float(v_inf[1]))
+               for p in points]
+        return np.array(out, dtype=np.float64)
     vg, _ = _velocity_matrices(points, nodes, layout, np.array([[1.0, 0.0], [2.0, 0.0]]), ground)
     v = vg @ gamma
     return v + v_inf[None, :]
@@ -330,8 +375,12 @@ def build_coupling_system(body, alpha_deg: float, *, height=None, height_referen
         rhs = np.cos(a) * (-nodes[:, 1]) + np.sin(a) * nodes[:, 0]
         e_drag = v_inf.copy()
     e_lift = np.array([-e_drag[1], e_drag[0]])
-    A = sv.system_matrix(nodes, layout, ground=ground)
-    lu = scipy.linalg.lu_factor(A)
+    if ground:
+        A = sv.system_matrix(nodes, layout, ground=ground)
+        lu = scipy.linalg.lu_factor(A)
+        psi_body = None
+    else:
+        lu, psi_body = _free_air_matrices(nodes, layout)
     n = layout.n_nodes
     gamma_inv = scipy.linalg.lu_solve(lu, sv.full_rhs(rhs, layout))[:n]
     ps, pe = sv.panel_ends(nodes, layout)
@@ -340,7 +389,7 @@ def build_coupling_system(body, alpha_deg: float, *, height=None, height_referen
     lengths = wake_spacing(first, wake_length * chord_ref, n_wake)
     wake = _trace_wake(nodes, layout, gamma_inv, ground, v_inf, lengths)
     psi_src = np.concatenate([
-        sv.body_source_stream_matrix(nodes, layout, ground=ground),
+        sv.body_source_stream_matrix(nodes, layout, ground=ground) if psi_body is None else psi_body,
         sv.wake_source_stream_matrix(nodes, wake, ground=ground),
     ], -1)
     gamma_src = scipy.linalg.lu_solve(lu, sv.full_rhs(-psi_src, layout, columns=True))[:n]

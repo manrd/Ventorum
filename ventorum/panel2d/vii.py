@@ -89,6 +89,8 @@ from ventorum.ibl2d import equations as eq
 from ventorum.ibl2d import march as mr
 from ventorum.ibl2d import transition as tr
 from ventorum.ibl2d.dual import variables
+from ventorum.ibl2d.dual import variables as _SEED_VARIABLES
+from ventorum.panel2d import viscous_numba as _vnb
 from ventorum.panel2d.coupling import CouplingSystem
 
 __all__ = ["CaseSetup", "CaseState", "NewtonResult", "newton_solve", "initial_state", "start_residual", "case_outputs"]
@@ -148,6 +150,10 @@ STALL_FACTOR = 0.5
 STALL_FLOOR = 1e3
 #: Growth of the residual over its smallest value at omega = 1 that stops a solve as divergent [-] (0: off).
 DIVERGENCE_FACTOR = 1e4
+#: Use the fast paths (True): the compiled equations and marches of :mod:`ventorum.panel2d.viscous_numba`
+#: for host float64 arrays, the LU solves of torch on the CPU and the reuse of unchanged matrices. False
+#: selects the numpy reference code (for the parity tests); both agree to round-off.
+_FAST = True
 
 
 @dataclass
@@ -342,8 +348,12 @@ def host_edge(setup: CaseSetup, st: CaseState, omega: float = 1.0):
     ue_inv, D = _coupling_matrices(setup, st)
     S = _dstar_mask(setup, st)
     x2 = st.x[:, 1]
-    A = np.eye(setup.n_st) - omega * D * np.where(S, x2, 0.0)[None, :]
-    ue = np.linalg.solve(A, ue_inv + omega * (D @ np.where(S, 0.0, x2)))
+    rhs = ue_inv + omega * (D @ np.where(S, 0.0, x2))
+    if _FAST:
+        ue = _rank2_solver(_NUMPY_BE, (omega * D)[None], S[None].astype(float), x2[None])(rhs[None])[0]
+    else:
+        A = np.eye(setup.n_st) - omega * D * np.where(S, x2, 0.0)[None, :]
+        ue = np.linalg.solve(A, rhs)
     mask = _station_mask(setup, st)
     safe = np.where(mask, ue, 1.0)
     ds = np.where(S, x2, x2 / safe)
@@ -392,8 +402,18 @@ def _coupling_matrices(setup: CaseSetup, st: CaseState):
     the last two midpoints (weights from the panel lengths) at the last
     one.
     """
+    key = (st.i_s, st.drop)
+    cache = setup.__dict__.setdefault("_coupling_cache", {})
+    if _FAST and key in cache:
+        return cache[key]
     P, B = _p_and_b(setup, st)
-    return P @ setup.base, P @ setup.sens @ B
+    out = (P @ setup.base, P @ setup.sens @ B)
+    if _FAST:
+        # The matrices depend on the structure only; the same product is reused (read-only).
+        for a in out:
+            a.setflags(write=False)
+        cache[key] = out
+    return out
 
 
 def _p_and_b(setup: CaseSetup, st: CaseState):
@@ -473,6 +493,8 @@ class _Lists:
     sim: dict
     te: dict
     drop: dict
+    #: Flat arrays of the compiled equations (see :func:`ventorum.panel2d.viscous_numba.flat_lists`), built when needed.
+    flat: tuple | None = None
 
 
 def _build_lists(setups, states):
@@ -596,6 +618,42 @@ def _newton_steps(be, J, R):
     return out, bad
 
 
+def _torch_module():
+    """Return the torch module, or None when it cannot be imported."""
+    try:
+        import torch
+    except ImportError:  # pragma: no cover - torch is a dependency
+        return None
+    return torch
+
+
+_TORCH = _torch_module()
+#: Smallest matrix size of a host solve that uses the LU factorization of torch (see :func:`_host_solve`).
+HOST_TORCH_MIN = 64
+
+
+def _host_solve(A, b):
+    """Solve batched linear systems A x = b of host float64 arrays (b of shape (B, n)).
+
+    With ``_FAST``, a matrix of at least HOST_TORCH_MIN unknowns uses the
+    LU factorization of torch on the CPU (Intel MKL in the usual builds,
+    with the threads of torch): for the Newton matrix (3 times the station
+    count, about 570 unknowns) it was 3 to 4 times faster than
+    numpy.linalg.solve with one OpenBLAS thread on a 12-core machine. Both
+    are LU factorizations with partial pivoting, so the results agree to
+    round-off. A singular matrix raises numpy.linalg.LinAlgError in both
+    cases.
+    """
+    if _TORCH is None or not _FAST or A.shape[-1] < HOST_TORCH_MIN:
+        return np.linalg.solve(A, b[..., None])[..., 0]
+    At = _TORCH.from_numpy(np.ascontiguousarray(A))
+    bt = _TORCH.from_numpy(np.ascontiguousarray(b))[..., None]
+    try:
+        return _TORCH.linalg.solve(At, bt)[..., 0].numpy()
+    except _TORCH.linalg.LinAlgError as exc:
+        raise np.linalg.LinAlgError(str(exc)) from exc
+
+
 class _Backend:
     """Array-module helper (numpy or torch)."""
 
@@ -639,9 +697,9 @@ class _Backend:
             a.index_put_(idx, vals, accumulate=True)
 
     def solve(self, A, b):
-        """Solve batched linear systems A x = b (b of shape (B, n))."""
+        """Solve batched linear systems A x = b (b of shape (B, n)); numpy arrays use :func:`_host_solve`."""
         if not self.torch:
-            return np.linalg.solve(A, b[..., None])[..., 0]
+            return _host_solve(A, b)
         return self.xp.linalg.solve(A, b.unsqueeze(-1)).squeeze(-1)
 
     def solve_mat(self, A, b):
@@ -663,7 +721,61 @@ class _Backend:
         return a.detach().double().cpu().numpy()
 
 
+class _HostBackend(_Backend):
+    """numpy backend of the single-case host functions (host_edge, _shape_and_edge): plain numpy solves."""
+
+    def solve(self, A, b):
+        """Solve batched linear systems A x = b (b of shape (B, n)) with numpy."""
+        return np.linalg.solve(A, b[..., None])[..., 0]
+
+
+_NUMPY_BE = _HostBackend(np)
+
+
+def _host_float64(be: _Backend) -> bool:
+    """Return True when the arrays of a backend are host float64 arrays (numpy, or torch on the CPU)."""
+    if not be.torch:
+        return True
+    return be.device is not None and be.device.type == "cpu" and be.dtype == be.xp.float64
+
+
 def _evaluate(be: _Backend, lists: _Lists, Xd, UE, re_b, need_jac: bool):
+    """Return the residuals (B, 3n) and the Jacobians in the (theta, delta_star, c, ue) variables.
+
+    J (B, 3n, 3n) holds the derivatives with respect to the station values
+    (theta, delta_star, c) at fixed ue; Ju (B, 3n, n) the derivatives with
+    respect to the station edge velocities. Host float64 arrays use the
+    compiled equations of :mod:`ventorum.panel2d.viscous_numba` (when
+    ``_FAST``); other arrays (torch on CUDA, float32) use the reference
+    code :func:`_evaluate_reference`.
+    """
+    if not (_FAST and _vnb.HAVE_NUMBA and _host_float64(be)) or variables is not _SEED_VARIABLES:
+        # A replaced seed function (an instrumented run) also selects the reference code, which calls it.
+        return _evaluate_reference(be, lists, Xd, UE, re_b, need_jac)
+    if lists.flat is None:
+        lists.flat = _vnb.flat_lists(lists)
+    if be.torch:
+        Xn = np.ascontiguousarray(Xd.detach().numpy())
+        Un = np.ascontiguousarray(UE.detach().numpy())
+        rn = np.ascontiguousarray(re_b.detach().numpy())
+    else:
+        Xn, Un, rn = np.ascontiguousarray(Xd), np.ascontiguousarray(UE), np.ascontiguousarray(re_b, dtype=np.float64)
+    nbat, nst, _ = Xn.shape
+    R = np.zeros((nbat, 3 * nst))
+    if need_jac:
+        J = np.zeros((nbat, 3 * nst, 3 * nst))
+        Ju = np.zeros((nbat, 3 * nst, nst))
+    else:
+        J = Ju = np.zeros((1, 1, 1))
+    _vnb.evaluate(*lists.flat, Xn, Un, rn, R, J, Ju, need_jac)
+    if not need_jac:
+        J = Ju = None
+    if be.torch:
+        return tuple(None if a is None else be.xp.from_numpy(a) for a in (R, J, Ju))
+    return R, J, Ju
+
+
+def _evaluate_reference(be: _Backend, lists: _Lists, Xd, UE, re_b, need_jac: bool):
     """Return the residuals (B, 3n) and the Jacobians in the (theta, delta_star, c, ue) variables.
 
     J (B, 3n, 3n) holds the derivatives with respect to the station values
@@ -752,16 +864,68 @@ def _evaluate(be: _Backend, lists: _Lists, Xd, UE, re_b, need_jac: bool):
     return R, J, Ju
 
 
+def _rank2_solver(be: _Backend, D, S, x2):
+    """Return a function that solves (I - D diag(S x2)) y = b for a batch.
+
+    S (B, n) marks the two delta_star stations of each case (the first
+    station of each side, see :func:`_dstar_mask`), so the matrix is the
+    identity minus a rank-2 update: I - U E^T with U = D[:, k] x2[k] (n x 2)
+    and E the two unit columns of the stations k. The Sherman-Morrison-
+    Woodbury formula gives the solution
+    y = b + U (I_2 - E^T U)^-1 E^T b with one 2 x 2 solve per case
+    instead of an LU factorization of the n x n matrix (W. W. Hager,
+    "Updating the inverse of a matrix", SIAM Review 31(2), 1989, pp.
+    221-239). The 2 x 2 matrix is singular exactly when the n x n matrix
+    is singular (the determinant identity), and its solve raises the same
+    linear-algebra error. The result agrees with the LU solve to round-off.
+
+    The returned function takes b of shape (B, n) or (B, n, m).
+    """
+    xp = be.xp
+    nbat, n = x2.shape
+    if be.torch:
+        k = xp.stack([S.argmax(-1), (n - 1) - S.flip(-1).argmax(-1)], -1)
+        U = xp.gather(D, 2, k[:, None, :].expand(nbat, n, 2)) * xp.gather(x2, 1, k)[:, None, :]
+        C = xp.eye(2, dtype=U.dtype, device=U.device)[None] - xp.gather(U, 1, k[:, :, None].expand(nbat, 2, 2))
+
+        def rows(Y):
+            return xp.gather(Y, 1, k[:, :, None].expand(nbat, 2, Y.shape[-1]))
+    else:
+        k = np.stack([S.argmax(-1), (n - 1) - S[..., ::-1].argmax(-1)], -1)
+        ar = np.arange(nbat)[:, None]
+        U = np.swapaxes(D[ar, :, k], 1, 2) * x2[ar, k][:, None, :]
+        C = np.eye(2)[None] - U[ar, k, :]
+
+        def rows(Y):
+            return Y[ar, k]
+
+    def apply(b):
+        if b.ndim == 2:
+            Y = b[..., None]
+            return (Y + U @ be.solve(C, rows(Y)[..., 0])[..., None])[..., 0]
+        return b + U @ be.solve_mat(C, rows(b))
+
+    return apply
+
+
 def _edge(be: _Backend, ue_inv, D, X, S):
-    """Return the station edge velocities and the matrix A of the mixed variables."""
+    """Return the station edge velocities and a solver of the matrix A of the mixed variables.
+
+    A = I - D diag(S x2). The solver takes right-hand sides of shape (B, n)
+    or (B, n, m). With ``_FAST`` it uses the rank-2 form of A (see
+    :func:`_rank2_solver`); otherwise the LU solve of A.
+    """
     x2 = X[:, :, 1]
+    rhs = ue_inv + (D @ ((1.0 - S) * x2)[:, :, None])[:, :, 0]
+    if _FAST:
+        solver = _rank2_solver(be, D, S, x2)
+        return solver(rhs), solver
     n = x2.shape[-1]
     eye = be.zeros((n, n))
     idx = be.arr(np.arange(n), True)
     eye[idx, idx] = 1.0
     A = eye[None] - D * (S * x2)[:, None, :]
-    rhs = ue_inv + (D @ ((1.0 - S) * x2)[:, :, None])[:, :, 0]
-    return be.solve(A, rhs), A
+    return be.solve(A, rhs), (lambda b: be.solve_mat(A, b) if b.ndim == 3 else be.solve(A, b))
 
 
 def _residual_m(be: _Backend, lists: _Lists, X, ue_inv, D, re_b, S, drop_b, drop_g, need_jac: bool):
@@ -773,7 +937,7 @@ def _residual_m(be: _Backend, lists: _Lists, X, ue_inv, D, re_b, S, drop_b, drop
     stagnation node hold the identity (its variables do not change).
     """
     x2 = X[:, :, 1]
-    UE, A = _edge(be, ue_inv, D, X, S)
+    UE, a_solve = _edge(be, ue_inv, D, X, S)
     safe = UE * 1.0
     if drop_b.size:
         db = be.arr(drop_b, True)
@@ -787,12 +951,19 @@ def _residual_m(be: _Backend, lists: _Lists, X, ue_inv, D, re_b, S, drop_b, drop
     if not need_jac:
         return R, None, UE
     coef = S * UE + (1.0 - S)
-    M = be.solve_mat(A, D * coef[:, None, :])
+    M = a_solve(D * coef[:, None, :])
     dd_dx = S + (1.0 - S) / safe
     dd_du = -(1.0 - S) * x2 / (safe * safe)
-    Jd = J[:, :, 1::3]
-    Jm = J * 1.0
-    Jm[:, :, 1::3] = Jd * dd_dx[:, None, :] + (Ju + Jd * dd_du[:, None, :]) @ M
+    if _FAST and _vnb.HAVE_NUMBA and _host_float64(be):
+        # The same terms, with the product by M over the nonzero entries of each row only (see
+        # ventorum.panel2d.viscous_numba.newton_matrix); J is changed in place and returned.
+        h = [a.numpy() if be.torch else a for a in (J, Ju, dd_dx, dd_du, M)]
+        _vnb.newton_matrix(h[0], h[1], *(np.ascontiguousarray(a) for a in h[2:]))
+        Jm = J
+    else:
+        Jd = J[:, :, 1::3]
+        Jm = J * 1.0
+        Jm[:, :, 1::3] = Jd * dd_dx[:, None, :] + (Ju + Jd * dd_du[:, None, :]) @ M
     if drop_b.size:
         for k in range(3):
             Jm[db, 3 * dg + k, :] = 0.0
@@ -819,7 +990,35 @@ def _law(coupling, g):
 
 
 def _march_side(setup: CaseSetup, nodes_idx, ue, a, side: int, coupling=None):
-    """March one side for the first estimate.
+    """March one side for the first estimate (see :func:`_march_side_reference`).
+
+    With ``_FAST`` the march runs in :func:`ventorum.panel2d.viscous_numba.march_side`
+    (the same equations and steps, compiled); otherwise in the reference
+    code. The arguments and the results are those of
+    :func:`_march_side_reference`.
+    """
+    if not (_FAST and _vnb.HAVE_NUMBA):
+        return _march_side_reference(setup, nodes_idx, ue, a, side, coupling)
+    hs = mr.stagnation_shape_factor()
+    f0 = float(cl.laminar_cf_factor(hs)[0])
+    dxi, _ = _side_geometry(setup, nodes_idx)
+    jf, wfv = _forced_interval(setup, side, nodes_idx)
+    ue = np.array(ue, dtype=float)
+    if coupling is None:
+        empty = np.zeros(1)
+        ui, D, mm = empty, np.zeros((1, 1)), empty
+    else:
+        ui, D, mm = coupling
+    out, itr = _vnb.march_side(np.ascontiguousarray(nodes_idx, dtype=np.int64), ue, float(a), float(setup.re_l),
+                               float(hs), f0, np.ascontiguousarray(dxi, dtype=np.float64), float(setup.ncrit),
+                               -1 if jf is None else int(jf), float(wfv), coupling is not None,
+                               np.ascontiguousarray(ui, dtype=np.float64), np.ascontiguousarray(D, dtype=np.float64),
+                               mm)
+    return out, int(itr), ue
+
+
+def _march_side_reference(setup: CaseSetup, nodes_idx, ue, a, side: int, coupling=None):
+    """March one side for the first estimate (numpy reference code).
 
     Returns the station values (theta, delta_star, c), the position of the
     last laminar station and the edge velocities of the march. In direct
@@ -974,8 +1173,13 @@ def initial_state(setup: CaseSetup, sweeps: int = 0, relax: float | None = None)
         xd[n] = (thw, tu[1] + tl[1] + s.te_gap, np.sqrt((tu[0] * cu + tl[0] * cl_) / thw))
         if coupling is not None:
             _march_edge(coupling, _law(coupling, n), ue_all, n, n, xd[n, 1])
+        compiled = _FAST and _vnb.HAVE_NUMBA
+        if compiled:
+            ui_c, D_c, mm_c = coupling if coupling is not None else (np.zeros(1), np.zeros((1, 1)), np.zeros(1))
+            _vnb.march_wake(xd, ue_all, n, np.ascontiguousarray(s.wake_len[:setup.nw - 1], dtype=np.float64),
+                            float(setup.re_l), coupling is not None, ui_c, D_c, mm_c)
         with np.errstate(all="ignore"):  # Rejected trial steps, see _march_side.
-            for j in range(setup.nw - 1):
+            for j in range(0 if compiled else setup.nw - 1):
                 g1, g2 = n + j, n + j + 1
                 law = _law(coupling, g2)
                 st1 = (np.array([xd[g1, 0]]), np.array([xd[g1, 1]]), np.array([xd[g1, 2]]), np.array([ue_all[g1]]))
@@ -1218,8 +1422,12 @@ def _update_structure(setup: CaseSetup, st: CaseState, omega: float = 1.0, trans
 
 def _shape_and_edge(x, ui, D, S, mask):
     """Return the edge velocities and shape factors of station values (numpy)."""
-    A = np.eye(len(x)) - D * (S * x[:, 1])[None, :]
-    u = np.linalg.solve(A, ui + D @ ((1.0 - S) * x[:, 1]))
+    rhs = ui + D @ ((1.0 - S) * x[:, 1])
+    if _FAST:
+        u = _rank2_solver(_NUMPY_BE, D[None], S[None], x[None, :, 1])(rhs[None])[0]
+    else:
+        A = np.eye(len(x)) - D * (S * x[:, 1])[None, :]
+        u = np.linalg.solve(A, rhs)
     us = np.where(mask, u, 1.0)
     return u, (S * x[:, 1] + (1.0 - S) * x[:, 1] / us) / x[:, 0]
 
@@ -1452,6 +1660,7 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
 
     sens = {}
     lists_cache = {}
+    assembled = {}
 
     def lists_for(idx):
         # The equation lists depend on the structure only (stagnation node,
@@ -1475,6 +1684,13 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
             key = (states[i].i_s, states[i].drop)
             if refresh or i not in mats or mats[i][2] != key:
                 mats[i] = (*_p_and_b(setups[i], states[i]), key)
+        X = be.arr(np.stack([states[i].x for i in idx]))
+        # The matrices depend on the cases, their structure (stagnation node and dropped node) and omega only.
+        # The same inputs give the same products, so the last products are reused when these are unchanged
+        # (the result does not change).
+        akey = tuple((i, mats[i][2], float(omega[i])) for i in idx)
+        if _FAST and assembled.get("key") == akey:
+            return (*assembled["mats"][:2], X, *assembled["mats"][2:])
         P = be.arr(np.stack([mats[i][0] for i in idx]))
         B = be.arr(np.stack([mats[i][1] for i in idx]))
         sens_b = be.stack([sens[i][0] for i in idx])
@@ -1482,12 +1698,13 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
         om = be.arr(omega[list(idx)])
         ue_inv = (P @ base_b[:, :, None])[:, :, 0]
         D = (P @ (sens_b @ B)) * om[:, None, None]
-        X = be.arr(np.stack([states[i].x for i in idx]))
         re_b = be.arr(np.array([setups[i].re_l for i in idx]))
         masks = np.stack([_station_mask(setups[i], states[i]) for i in idx])
         drop_b = np.array([k for k, i in enumerate(idx) if states[i].drop >= 0], dtype=int)
         drop_g = np.array([states[i].drop for i in idx if states[i].drop >= 0], dtype=int)
         S = be.arr(np.stack([_dstar_mask(setups[i], states[i]) for i in idx]).astype(float))
+        assembled["key"] = akey
+        assembled["mats"] = (ue_inv, D, re_b, masks, drop_b, drop_g, S)
         return ue_inv, D, X, re_b, masks, drop_b, drop_g, S
 
     def edge(ue_inv, D, X, S):
