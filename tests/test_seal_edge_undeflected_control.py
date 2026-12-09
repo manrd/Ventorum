@@ -233,11 +233,12 @@ def _snapshot(both):
     return digest.hexdigest(), lat.mesh_warnings
 
 
-def test_two_deflected_controls_preserved():
-    """Different hinges retain their open-slit note and bit-identical results."""
+def test_two_deflected_controls_sealed():
+    """Different hinges use a transition seal and retain its exact result."""
     digest, notes = _snapshot(True)
-    assert any("open slit" in note for note in notes)
-    assert digest == "8d0d49088b5a176e84279491b932a8978a339af0b6b4fcd2c040f92fd3053341"
+    assert not any("open slit" in note for note in notes)
+    assert any("sealed by a transition strip" in note for note in notes)
+    assert digest == "09792ac46ffdfba0fd660bce5457ad4abb55266918691a2b3fef968a5eaf0702"
 
 
 def test_single_control_preserved():

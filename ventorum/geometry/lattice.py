@@ -1788,6 +1788,8 @@ def _build_lattice(
     strip_flap_hinge_all: list[float | None] = []
     strip_flap_nominal_all: list[float] = []
     strip_side_terms_all: list[tuple[list, list]] = []
+    strip_edge_hinge_all: list[np.ndarray] = []
+    has_transition_seal = False
     control_info: list[dict[str, Any]] = []
     # Warnings of the mesh construction (VortexLattice.mesh_warnings).
     mesh_warnings: list[str] = []
@@ -1952,6 +1954,7 @@ def _build_lattice(
         xi_for_k: list[np.ndarray] = [xi] * n_r
         hinge_controls_for_k: list[dict[int, ControlSurface]] = [{} for _ in range(n_r)]
         snap_of: dict[int, tuple[float | None, np.ndarray]] = {}
+        spans_of: dict[int, tuple[float, float]] = {}
 
         for c in controls:
             k_ctrl = np.flatnonzero((eta_mid >= c.eta_start - 1e-9) & (eta_mid <= c.eta_end + 1e-9))
@@ -1962,6 +1965,7 @@ def _build_lattice(
                 )
             eta_start_eff = float(eta_e[k_ctrl[0]])
             eta_end_eff = float(eta_e[k_ctrl[-1] + 1])
+            spans_of[id(c)] = (eta_start_eff, eta_end_eff)
             if is_chordwise:
                 k_hinge, fits = _hinge_node(xi, c.hinge_x_c)
                 if fits:
@@ -2260,8 +2264,17 @@ def _build_lattice(
         strip_flap_name_all.extend(flap_name_surf)
         if join_field is not None:
             node_terms = [join_field.at(float(e))[0] for e in node_eta]
+            edge_hinge, sealed = join_field._seal_deflected_edges(
+                np.asarray(node_eta), ctrl_surf, flap_hinge_surf, node_terms, spans_of)
+            has_transition_seal |= bool(sealed)
+            for first, second in sorted({tuple(sorted(pair)) for pair in sealed}):
+                mesh_warnings.append(
+                    f"[{surf.name}] the edge between controls {first!r} and {second!r} "
+                    "is sealed by a transition strip. This approximation does not model slot flow.")
+            strip_edge_hinge_all.extend(edge_hinge)
             strip_side_terms_all.extend((node_terms[j], node_terms[j + 1]) for j in range(len(node_eta) - 1))
         else:
+            strip_edge_hinge_all.extend((np.nan, np.nan) for _ in range(len(node_eta) - 1))
             strip_side_terms_all.extend(([], []) for _ in range(len(node_eta) - 1))
         airfoils.extend(afs)
         # The untwisted reference line has the chord along x: its spanwise
@@ -2571,14 +2584,25 @@ def _build_lattice(
                     far[s, side] = (q, 1 - jq)
                     break
         coef: dict[str, np.ndarray] = {}
+        edge_hinge = np.asarray(strip_edge_hinge_all, dtype=float)
+        far_hinge = np.repeat(hinge_of[:, None], 2, axis=1)
+        for s in range(n_strips):
+            for side in (0, 1):
+                q, jq = partner[s, side]
+                f, jf = far[s, side]
+                if q >= 0 and edge_hinge[s, side] == edge_hinge[q, jq]:
+                    far_hinge[s, side] = edge_hinge[f, jf]
+                elif f < 0:
+                    far_hinge[s, side] = edge_hinge[s, side]
         # Turn of the two edges of each flap strip: (axis, angle) left and right.
         edge_turn: dict[int, tuple] = {}
         for s in range(n_strips):
             h = strip_flap_hinge_all[s]
             if h is None:
                 continue
-            H_l = hinge_point(s, 0, h)
-            H_r = hinge_point(s, 1, h)
+            h_l, h_r = edge_hinge[s]
+            H_l = hinge_point(s, 0, h_l)
+            H_r = hinge_point(s, 1, h_r)
             flap_hinges[s] = (H_l.copy(), H_r.copy())
             # The hinge axis of an edge node is the central difference of
             # the hinge points of its neighbour nodes, so the two strips at
@@ -2586,8 +2610,8 @@ def _build_lattice(
             # no gap between strips (also at the root of a surface with
             # dihedral).
             fl, fr = far[s, 0], far[s, 1]
-            ax_l = unit(H_r - (hinge_point(int(fl[0]), int(fl[1]), h) if fl[0] >= 0 else H_l))
-            ax_r = unit((hinge_point(int(fr[0]), int(fr[1]), h) if fr[0] >= 0 else H_r) - H_l)
+            ax_l = unit(H_r - (hinge_point(int(fl[0]), int(fl[1]), far_hinge[s, 0]) if fl[0] >= 0 else H_l))
+            ax_r = unit((hinge_point(int(fr[0]), int(fr[1]), far_hinge[s, 1]) if fr[0] >= 0 else H_r) - H_l)
             for side, terms in enumerate(strip_side_terms_all[s]):
                 for c, f in terms:
                     angle[s, side] += f * c.deflection
@@ -2595,6 +2619,7 @@ def _build_lattice(
             d_l, d_r = angle[s]
             edge_turn[s] = (ax_l, d_l, ax_r, d_r, h)
             f_cp = float(cat["frac"][s])
+            h_f = h_l + f_cp * (h_r - h_l)
             H_f = H_l + f_cp * (H_r - H_l)
             ax_f = unit(ax_l + f_cp * (ax_r - ax_l))
             d_f = d_l + f_cp * (d_r - d_l)
@@ -2605,9 +2630,10 @@ def _build_lattice(
             xb_s = x0_s + 0.25 * dx_s
             xc_s = xb_s + 0.5 * dx_s * claf[s]
             panels = s * n_chord + np.arange(n_chord)
-            for points, fractions, H, ax, dd in ((a, xb_s, H_l, ax_l, d_l), (b, xb_s, H_r, ax_r, d_r),
-                                                (cp, xc_s, H_f, ax_f, d_f)):
-                selected = panels[fractions > h]
+            for points, fractions, H, ax, dd, hh in (
+                    (a, xb_s, H_l, ax_l, d_l, h_l), (b, xb_s, H_r, ax_r, d_r, h_r),
+                    (cp, xc_s, H_f, ax_f, d_f, h_f)):
+                selected = panels[fractions > hh]
                 if selected.size and dd != 0.0:
                     points[selected] = _rotate_flap_points(points[selected], H, ax, dd)
             if mid_a is not None:
@@ -2622,10 +2648,10 @@ def _build_lattice(
                     if mid_frac is not None:
                         common = mid_frac[panels, side]
                         xm_side = np.where(np.isfinite(common), common, xm_s)
-                    selected = panels[xm_side > h]
+                    selected = panels[xm_side > edge_hinge[s, side]]
                     if selected.size and dd != 0.0:
                         points[selected] = _rotate_flap_points(points[selected], H, ax, dd)
-            selected = panels[x0_s >= h - 1e-12]
+            selected = panels[x0_s >= h_f - 1e-12]
             if selected.size and d_f != 0.0:
                 normal_bc[selected] = _rotate(normal_bc[selected], ax_f[None, :], d_f)
             # Keep hinge nodes ahead of the hinge also at zero deflection.
@@ -2669,11 +2695,13 @@ def _build_lattice(
             if common_off is not None:
                 hinge_off |= common_off
             _slit_notes(hinge_of, angle, strip_surf, ends, coincident, le_l, le_r, surfaces,
-                        strip_flap_name_all, strip_flap_nominal_all, mesh_warnings)
+                        strip_flap_name_all, strip_flap_nominal_all, mesh_warnings, edge_hinge)
             flap_field = {"hinge": hinge_of, "angle": angle, "coef": coef, "partner": partner, "far": far,
                           "strip_angle": angle[:, 0] + frac_s * (angle[:, 1] - angle[:, 0]),
                           "hinge_x_c": np.asarray(strip_flap_nominal_all, dtype=float),
                           "hinge_off": hinge_off}
+            if has_transition_seal:
+                flap_field.update(edge_hinge=edge_hinge, far_hinge=far_hinge)
 
     if hinge_off is None and common_off is not None:
         hinge_off = common_off
@@ -2816,6 +2844,7 @@ def _slit_notes(
     names: list[str | None],
     hinges: list[float],
     notes: list[str],
+    edge_hinge: np.ndarray | None = None,
 ) -> None:
     """Add a note for each deflected strip edge that is an open slit.
 
@@ -2856,6 +2885,9 @@ def _slit_notes(
     notes : list of str
         The function appends the notes here and issues each as a
         RuntimeWarning.
+    edge_hinge : numpy.ndarray or None
+        Effective hinge fractions [-] at the two edges of each strip,
+        shape (n_strips, 2). None uses the constant strip hinge fractions.
     """
     n_s = hinge_of.shape[0]
     pairs = [(s, 1, s + 1, 0) for s in range(n_s - 1) if strip_surf[s] == strip_surf[s + 1]]
@@ -2871,7 +2903,7 @@ def _slit_notes(
 
     found: dict[tuple[str, str, str, bool], list[float]] = {}
     for s, side, q, jq in pairs:
-        h_s, h_q = hinge_of[s], hinge_of[q]
+        h_s, h_q = (hinge_of[s], hinge_of[q]) if edge_hinge is None else (edge_hinge[s, side], edge_hinge[q, jq])
         if np.isnan(h_s) and np.isnan(h_q):
             continue
         d_s, d_q = float(angle[s, side]), float(angle[q, jq])

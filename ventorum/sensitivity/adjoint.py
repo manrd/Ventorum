@@ -441,6 +441,7 @@ def _control_maps(aircraft: Any, lattice: Any, xi: np.ndarray, names: list[str],
     # of each control name (the join factor and the side sign).
     strips = np.flatnonzero(np.isfinite(field["hinge"]))
     hinge = np.asarray(field["hinge"], dtype=float)[strips]
+    edge_hinge = np.asarray(field.get("edge_hinge", np.repeat(field["hinge"][:, None], 2, axis=1)))[strips]
     coef = np.zeros((strips.size, 2, len(names)))
     for name, arr in field["coef"].items():
         coef[:, :, index[name]] = np.asarray(arr)[strips]
@@ -460,11 +461,15 @@ def _control_maps(aircraft: Any, lattice: Any, xi: np.ndarray, names: list[str],
                 f"{float(hinge[row]):.15g} (nearest {float(xi[k, kh]):.15g}).")
         # A sealed neutral strip keeps its own hinge node. Its turn can
         # use its neighbour's hinge, between two of those chordwise nodes.
-        for j in np.flatnonzero(xi[k, :-1] >= float(hinge[row]) - 1e-12):
+        h_l, h_r = edge_hinge[row]
+        h_f = h_l + float(lattice.cp_frac[k]) * (h_r - h_l)
+        for j in np.flatnonzero(xi[k, :-1] >= h_f - 1e-12):
             panels.append(k * n_chord + j)
             pstrip.append(k)
     aft_edge = _aft_line_ids(field, strips, strip_edges)
     chord = {"strip": _t(list(strips), True), "hinge": _t(list(hinge)), "aft_edge": _t(aft_edge, True),
+             "edge_hinge": _t(edge_hinge),
+             "far_hinge": _t(np.asarray(field.get("far_hinge", np.repeat(field["hinge"][:, None], 2, axis=1)))[strips]),
              "angle0": _t(np.asarray(field["angle"], dtype=float)[strips]),
              "coef": torch.as_tensor(coef, dtype=dtype, device=device),
              "far": _t(_far_nodes(field, strips), True),
@@ -499,7 +504,7 @@ def _aft_line_ids(field: dict, strips: np.ndarray, strip_edges: np.ndarray) -> n
     """
     edges = np.asarray(strip_edges, dtype=np.int64)
     n_nodes = int(edges.max()) + 1
-    hinge = np.asarray(field["hinge"], dtype=float)
+    hinge = np.asarray(field.get("edge_hinge", np.repeat(field["hinge"][:, None], 2, axis=1)))
     angle = np.asarray(field["angle"], dtype=float)
     coef = list(field["coef"].values())
     out = np.empty((strips.size, 2), dtype=np.int64)
@@ -512,7 +517,7 @@ def _aft_line_ids(field: dict, strips: np.ndarray, strip_edges: np.ndarray) -> n
                 out[row, side] = node
             elif q < 0:
                 out[row, side] = n_nodes + node
-            elif hinge[q] == hinge[s]:
+            elif hinge[q, jq] == hinge[s, side]:
                 out[row, side] = n_nodes + min(node, int(edges[q, jq]))
             else:
                 out[row, side] = 2 * n_nodes + 2 * int(s) + side
@@ -714,7 +719,8 @@ def _camber_matrices(
     W_hl, W_hr, W_hfar0, W_hfar1 = None, None, None, None
     if chord_map is not None:
         strips = chord_map["strip"].cpu().numpy()
-        hinge = chord_map["hinge"].cpu().numpy()
+        hinge = chord_map["edge_hinge"].cpu().numpy()
+        far_hinge = chord_map["far_hinge"].cpu().numpy()
         far = chord_map["far"].cpu().numpy()
         strip_surf = np.asarray(lattice.strip_surface, dtype=np.int64)
         n_f = len(strips)
@@ -723,22 +729,21 @@ def _camber_matrices(
         W_hfar0_arr = _zeros((n_f, E_total))
         W_hfar1_arr = _zeros((n_f, E_total))
         for row, s in enumerate(strips):
-            h_val = float(hinge[row])
             si_s = int(strip_surf[s])
             e_l = s - lattice.surfaces[si_s].strips.start
             e_r = e_l + 1
-            W_hl_arr[row] = _joined_offset_weights(si_s, e_l, h_val)
-            W_hr_arr[row] = _joined_offset_weights(si_s, e_r, h_val)
+            W_hl_arr[row] = _joined_offset_weights(si_s, e_l, float(hinge[row, 0]))
+            W_hr_arr[row] = _joined_offset_weights(si_s, e_r, float(hinge[row, 1]))
 
             s_f0, side_f0 = int(far[row, 0, 0]), int(far[row, 0, 1])
             si_f0 = int(strip_surf[s_f0])
             e_f0 = s_f0 - lattice.surfaces[si_f0].strips.start + side_f0
-            W_hfar0_arr[row] = _joined_offset_weights(si_f0, e_f0, h_val)
+            W_hfar0_arr[row] = _joined_offset_weights(si_f0, e_f0, float(far_hinge[row, 0]))
 
             s_f1, side_f1 = int(far[row, 1, 0]), int(far[row, 1, 1])
             si_f1 = int(strip_surf[s_f1])
             e_f1 = s_f1 - lattice.surfaces[si_f1].strips.start + side_f1
-            W_hfar1_arr[row] = _joined_offset_weights(si_f1, e_f1, h_val)
+            W_hfar1_arr[row] = _joined_offset_weights(si_f1, e_f1, float(far_hinge[row, 1]))
 
         W_hl = torch.as_tensor(W_hl_arr, dtype=dtype, device=device)
         W_hr = torch.as_tensor(W_hr_arr, dtype=dtype, device=device)

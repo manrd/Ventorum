@@ -31,6 +31,9 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- RESULT CHANGE. Seal a shared vortex-lattice edge between two deflected controls
+  with a transition of the hinge fraction and deflection. Resolved gaps retain
+  their previous treatment. The seal does not model flow through a physical slot.
 - History stall checks exclude the strips beside unresolved open control slits and name those strips in one
   trust note. The other strips remain checked. Stored loads and steady results are unchanged.
 - RESULT CHANGE. Seal the vortex-lattice side edge between a deflected control and a control
