@@ -711,3 +711,25 @@ def test_field_points_with_the_node_count_get_no_per_body_branch(ground):
     rows = np.concatenate([sv.vortex_stream_matrix(nodes, layout, field=field[i:i + 1], ground=ground)
                            for i in range(n)])
     assert np.max(np.abs(full - rows)) <= 1e-14 * np.max(np.abs(rows))
+
+
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+@pytest.mark.parametrize("kwargs", [
+    {"alpha_deg": float("nan")},
+    {"alpha_deg": float("inf")},
+    {"alpha_deg": [2.0, float("nan")]},
+    {"alpha_deg": 2.0, "height": float("nan")},
+    {"alpha_deg": 2.0, "height": float("inf")},
+])
+def test_inviscid_refuses_non_finite_angle_or_height(backend, kwargs):
+    """Regression: a NaN angle or height gave NaN coefficients with no error or warning."""
+    shape = airfoil("2412", n_points=61)
+    with pytest.raises(ValueError, match="finite"):
+        sv.solve_inviscid([shape], backend=backend, **kwargs)
+
+
+def test_ground_placement_refuses_a_nan_height():
+    """Regression: a NaN height passed the ground-contact comparison."""
+    body = np.asarray(airfoil("0012", n_points=41).coords, dtype=float)
+    with pytest.raises(ValueError, match="finite"):
+        sv.place_in_ground_effect([body], 2.0, float("nan"), "pivot", (0.25, 0.0))

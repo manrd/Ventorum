@@ -870,9 +870,12 @@ def place_in_ground_effect(bodies_np, alpha_deg, height, height_reference, pivot
     Raises
     ------
     ValueError
-        If the geometry is under or touches the ground, or the reference is
-        unknown.
+        If the angle or the height is not finite, the geometry is under or
+        touches the ground, or the reference is unknown.
     """
+    # A NaN height passes the ground-contact comparison, so check it first.
+    if not (np.isfinite(float(alpha_deg)) and np.isfinite(float(height))):
+        raise ValueError(f"alpha_deg and height must be finite, got {alpha_deg!r} and {height!r}.")
     px, py = pivot
     a = np.radians(alpha_deg)
     ca, sa = np.cos(a), np.sin(a)
@@ -1048,9 +1051,10 @@ def solve_inviscid(
     Raises
     ------
     ValueError
-        If the backend is unknown, ``chord_ref`` is not positive and
-        finite, ``moment_ref`` (or ``x_ref``) is not a point of two finite
-        numbers, or ``x_ref`` and ``moment_ref`` differ.
+        If the backend is unknown, an angle or the height is not finite,
+        ``chord_ref`` is not positive and finite, ``moment_ref`` (or
+        ``x_ref``) is not a point of two finite numbers, or ``x_ref`` and
+        ``moment_ref`` differ.
     """
     if backend not in ("numpy", "torch"):
         raise ValueError(f"Unknown backend '{backend}'. Supported backends: 'numpy', 'torch'.")
@@ -1064,7 +1068,12 @@ def solve_inviscid(
     is_scalar = np.ndim(alpha_deg) == 0 if not _is_tensor(alpha_deg) else alpha_deg.ndim == 0
     alphas = np.atleast_1d(np.asarray(
         alpha_deg.detach().cpu().numpy() if _is_tensor(alpha_deg) else alpha_deg, dtype=np.float64))
+    # A NaN or infinite input has no physical solution; refuse it before assembly.
+    if not np.all(np.isfinite(alphas)):
+        raise ValueError(f"alpha_deg must be finite, got {alpha_deg!r}.")
     ground = height is not None
+    if ground and not np.isfinite(float(height)):
+        raise ValueError(f"height must be a finite length, got {height!r}.")
     nodes_ref = np.vstack(bodies_np)
     if ground:
         placed = [np.vstack(place_in_ground_effect(bodies_np, a, height, height_reference, pivot))
