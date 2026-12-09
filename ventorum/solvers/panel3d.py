@@ -565,6 +565,21 @@ def _strip_onset_speed(condition: FlightCondition, points: np.ndarray, ref_point
     return np.linalg.norm(u, axis=1)
 
 
+def _max_onset_speed(condition: FlightCondition, solver) -> float | None:
+    """Return the largest onset speed [m/s] at the mesh nodes with body rates, else None.
+
+    The onset is the free stream plus the body-rate velocity about the
+    moment reference point, without the induced velocity. A half mesh also
+    uses its mirror image, because a roll or yaw rate is not symmetric.
+    """
+    if not has_rates(condition):
+        return None
+    nodes = np.asarray(solver.mesh.nodes, dtype=float)
+    if solver.mesh.half:
+        nodes = np.vstack([nodes, nodes * np.array([1.0, -1.0, 1.0])])
+    return float(np.max(_strip_onset_speed(condition, nodes, solver.ref_point)))
+
+
 def _strip_moment_points(solver):
     """Return panel area centroids [m] without round-off changes on parallelograms.
 
@@ -2115,6 +2130,7 @@ class PanelMethodSolver(BaseSolver):
                     # linear solve; the note gives the trailing-edge pressure jump.
                     kutta=kutta,
                     kutta_residual=float(p_res.kutta_residual),
+                    local_speed_max=_max_onset_speed(cond, solver),
                 )
 
                 result = SolverResult(

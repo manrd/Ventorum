@@ -20,7 +20,7 @@ from typing import Literal
 
 import numpy as np
 
-from ventorum.aero.loads import compute_loads, compute_loads_batch
+from ventorum.aero.loads import compute_loads, compute_loads_batch, strip_onset_speed
 from ventorum.aero.vortex import kernel_cache_scope
 from ventorum.aero.system import (
     GroundPlane,
@@ -801,6 +801,9 @@ class LatticeSolver(BaseSolver):
             te_clearance=trailing_edge_clearance(lattice, ground),
             mean_line_jump=mean_line_strip_jump(lattice, loads.spanwise) if cst["mean_line"] else None,
             condition_number=getattr(info, "condition_number", None),
+            # Body rates raise the local onset speed; the Mach rule uses the largest one.
+            local_speed_max=(float(np.max(strip_onset_speed(lattice, condition, ref_point)))
+                             if has_rates(condition) else None),
             **cst["error_inputs"],
         )
         if _trust_inputs is None:

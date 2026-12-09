@@ -132,7 +132,7 @@ from typing import Any, Literal
 import numpy as np
 import scipy.linalg
 
-from ventorum.aero.loads import compute_loads
+from ventorum.aero.loads import compute_loads, strip_onset_speed
 from ventorum.core.constants import MU_SL
 from ventorum.aero.polar_table import PolarTable, source_supports_ground
 from ventorum.aero.polars import blend_tabulated
@@ -1612,6 +1612,9 @@ def _solve_condition(
             Cl=totals.Cl,
             Cm=totals.Cm,
             Cn=totals.Cn,
+            # Body rates raise the local onset speed; the Mach rule uses the largest one.
+            local_speed_max=(float(np.max(strip_onset_speed(lattice, condition, ref_point)))
+                             if has_rates(condition) else None),
             **lattice_error_inputs(lattice, main_surface),
         )
         sol_post, sol_outside = _strip_stall_state(polars, sol["alpha_v"], sol["m"], use_circ)
@@ -2255,7 +2258,7 @@ class _PanelCoupling:
 
     def finish_result(self, result, solver, geometry, aircraft):
         """Add polar drag, the lumped moment correction, and branch reports."""
-        from ventorum.solvers.panel3d import _spanwise_results_batch
+        from ventorum.solvers.panel3d import _max_onset_speed, _spanwise_results_batch
 
         primary, branches, polars, offset, heights, branch_runs, fallback = self.states[id(result.condition)]
         for note in fallback:
@@ -2333,6 +2336,7 @@ class _PanelCoupling:
                 # Near-field and far-field side force, as in the lattice coupling
                 # (no near-field Cn in stability axes there either).
                 CY=res.totals.CY, CY_farfield=res.totals.CY_farfield, Cn_trefftz=res.totals.Cn_trefftz,
+                local_speed_max=_max_onset_speed(res.condition, solver),
                 CDp=res.totals.CDp, Cl=res.totals.Cl, Cm=res.totals.Cm, Cn=res.totals.Cn,
             )
             return res

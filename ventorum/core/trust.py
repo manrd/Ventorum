@@ -2325,8 +2325,13 @@ def _compressibility_penalty(mach: float) -> float:
     return 0.60 + 0.30 * min(1.0, (mach - MACH_LIMIT_INCOMPRESSIBLE) / 0.35)
 
 
-def _compressibility_outcome(condition: FlightCondition | None) -> tuple:
-    """Return the Mach penalty [-], warnings and recommendations of one condition."""
+def _compressibility_outcome(condition: FlightCondition | None, local_speed_max: float | None = None) -> tuple:
+    """Return the Mach penalty [-], warnings and recommendations of one condition.
+
+    *local_speed_max* [m/s] is the largest local onset speed with the body
+    rates. When it is above ``V_inf``, the local Mach number (the rated Mach
+    number times ``local_speed_max / V_inf``) also gets the envelope rule.
+    """
     warnings: list[str] = []
     recommendations: list[str] = []
     mach_pen = 0.0
@@ -2359,6 +2364,19 @@ def _compressibility_outcome(condition: FlightCondition | None) -> tuple:
                     "compressibility correction is applied."
                 )
                 recommendations.append("Reduce the speed, or use a compressible method.")
+        speed = float(condition.V_inf)
+        if (local_speed_max is not None and np.isfinite(local_speed_max) and speed > 0.0
+                and local_speed_max > speed):
+            mach_local = mach_rated * float(local_speed_max) / speed
+            if mach_local > MACH_LIMIT_INCOMPRESSIBLE:
+                mach_pen = max(mach_pen, _compressibility_penalty(mach_local))
+                warnings.append(
+                    f"Out of the valid envelope: the body rates raise the local onset speed to "
+                    f"{float(local_speed_max):.1f} m/s (V_inf {speed:.1f} m/s), local Mach={mach_local:.2f} > "
+                    f"{MACH_LIMIT_INCOMPRESSIBLE}. The methods are incompressible there and no local "
+                    "compressibility correction is applied."
+                )
+                recommendations.append("Reduce the speed or the body rates, or use a compressible method.")
         if correction_applied and mach > 0.7:
             warnings.append(
                 f"Mach={mach:.2f} > 0.7: linear theory loses validity near the critical Mach number."
@@ -2469,11 +2487,13 @@ def _evaluate_aerodynamic_trust_batch(cases: Sequence[dict]) -> list[TrustScore]
         geometry = geometry_cache[geometry_key]
         solver, _, sweep_deg, taper, control_values = geometry
         condition = case.get("condition")
+        local_speed = case.get("local_speed_max")
         mach_values = (() if condition is None else
-                       (condition.V_inf, getattr(condition, "rho", RHO_SL), getattr(condition, "mach", None)))
+                       (condition.V_inf, getattr(condition, "rho", RHO_SL), getattr(condition, "mach", None),
+                        local_speed))
         mach_key = tuple((type(v), v) for v in mach_values)
         if mach_key not in mach_cache:
-            mach_cache[mach_key] = _compressibility_outcome(condition)
+            mach_cache[mach_key] = _compressibility_outcome(condition, local_speed)
         hc = case.get("h_over_c")
         model = model_for(
             solver, case["AR"], sweep_deg, taper, case.get("n_chord"),
@@ -2531,6 +2551,7 @@ def evaluate_aerodynamic_trust(
     Cn: float | None = None,
     kutta: str | None = None,
     kutta_residual: float | None = None,
+    local_speed_max: float | None = None,
 ) -> TrustScore:
     """Evaluate the validity of a solution.
 
@@ -2629,6 +2650,11 @@ def evaluate_aerodynamic_trust(
         Absolute deflection [rad] and hinge ``x/c`` [-] of each deflected
         chordwise control, for the error model of the vortex lattice
         (:func:`lattice_error_inputs`).
+    local_speed_max : float or None, optional
+        Largest local onset speed [m/s] on the lifting surfaces: the free
+        stream and the body rates, without the induced velocity. With body
+        rates it is above ``V_inf``, and the Mach number of the
+        compressibility rule then uses it. None uses ``V_inf`` only.
     condition_number : float or None, optional
         Estimate of the 1-norm condition number of the system matrix [-]
         (``SolveInfo.condition_number``, given only with
@@ -2717,6 +2743,7 @@ def evaluate_aerodynamic_trust(
         Cn=Cn,
         kutta=kutta,
         kutta_residual=kutta_residual,
+        local_speed_max=local_speed_max,
     )
 
 
@@ -2759,6 +2786,7 @@ def _evaluate_aerodynamic_trust_case(
     Cn: float | None = None,
     kutta: str | None = None,
     kutta_residual: float | None = None,
+    local_speed_max: float | None = None,
     _batch_context: dict | None = None,
 ) -> TrustScore:
     """Evaluate one case with optional values from the batch preparation."""
@@ -2897,7 +2925,8 @@ def _evaluate_aerodynamic_trust_case(
     # the larger of the two Mach numbers (a cap rule). The correction itself
     # uses the stated Mach number.
     mach_pen, mach_warnings, mach_recommendations = (
-        _compressibility_outcome(condition) if _batch_context is None else _batch_context["mach"]
+        _compressibility_outcome(condition, local_speed_max) if _batch_context is None
+        else _batch_context["mach"]
     )
     warnings.extend(mach_warnings)
     recommendations.extend(mach_recommendations)
