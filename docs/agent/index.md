@@ -342,6 +342,18 @@ res = call_tool("ventorum_wing_analysis", {
 print(res["executive_summary"])
 ```
 
+Unknown keys are refused. This example, moved from the front page, asks for
+an ambiguous angle key and prints the input error. The allowed-key list
+comes from the current schema.
+
+```python
+bad = call_tool("ventorum_wing_analysis", {
+    "wing": {"span_m": 12.0, "chord_m": 1.4},
+    "flight_condition": {"aoa": 4.5},
+})
+print(bad["error"]["message"])
+```
+
 `get_tool_schemas(format=...)` exports the same schemas for OpenAI, Anthropic, Gemini and MCP.
 
 The Gemini form uses the OpenAPI 3.0 subset that Gemini accepts. Gemini refuses an object without properties, so a tool without arguments has no `parameters`, and a map of names (`input_uncertainties.sections` of `ventorum_error_bars`) is a string of JSON text. The dispatcher decodes this text back into the object.

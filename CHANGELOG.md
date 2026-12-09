@@ -8,6 +8,12 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Documentation
+
+- Update the front page with current solver and analysis guides, a runnable
+  trust example, reproducible comparison figures, and provisional benchmark
+  data with explicit accuracy and timing limits.
+
 ### Added
 
 - Agent flight conditions accept optional `mach` where the Python path accepts it.

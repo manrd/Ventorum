@@ -13,6 +13,16 @@
 | Wake | `wake_alignment="freestream"` (default) sends the wake along the free stream; `"body"` sends it along the x axis, as in AVL. With `mach > 0` both options apply: the solve uses the stretched image of the wake direction (see the compressibility theory page). |
 | Units | SI: m, m/s, kg/m^3, N. |
 
+Reference values that you do not set follow later changes of the geometry.
+The main surface includes its mirror copy. When projected areas tie, the
+first surface in the list is selected. A tail or fin therefore does not
+become the reference merely because it appears first in the list.
+
+Moments use `Aircraft.ref_point` in single analyses, sweeps and ground effect.
+With a body-axis wake in incompressible free air, the wake and system matrix
+do not change with angle of attack. The circulation is then a linear function
+of the free-stream components. See [the vortex-lattice theory](../theory/vortex_lattice.md).
+
 ## Moment axes
 
 A moment vector `M = (Cl, Cm, Cn)` can be expressed in three right-handed

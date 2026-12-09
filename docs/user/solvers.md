@@ -13,6 +13,17 @@
 The kernel backends (numpy, Numba, Cython, PyTorch) are measured by the tuner per kernel and case size. See [Parallel execution and tuning](parallel.md) and [Force a kernel backend](how_to_backends).
 :::
 
+## Method details
+
+The detailed method descriptions formerly on the front page are in the
+theory manual. The [vortex-lattice chapter](../theory/vortex_lattice.md)
+describes the quarter-chord bound vortices, surface-following legs and wake.
+The [numerical lifting-line chapter](../theory/numerical_lifting_line.md)
+describes PCHIP polar interpolation, Newton iteration, line search, restarts
+and continuation from the preceding angle of a sweep. The nonlinear method
+must be selected explicitly. `auto` stays VLM when section data change from
+linear to tabulated.
+
 ## Old names
 
 | Old name | Canonical name | Status |
