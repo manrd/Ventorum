@@ -443,6 +443,11 @@ class TimeResponseResult:
         Steady vortex-lattice result of the mean state.
     trust : TrustScore or None
         Mean-state trust with steady stall rules applied to the stored history.
+    peak_local_mach : float
+        Peak onset Mach number [-] over all bound-ring control points and
+        stored steps. Includes gust and motion. Excludes induced velocity.
+    peak_local_mach_time : float
+        First time [s] of the peak local onset Mach number.
     trust_notes : list[str]
         Unsteady trust warnings and notes triggered for this run.
     notes : list[str]
@@ -515,6 +520,8 @@ class TimeResponseResult:
     initial_wake: str = "impulsive"
     n_initial_wake: int = 0
     initial_wake_length: float | None = None
+    peak_local_mach: float = 0.0
+    peak_local_mach_time: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         """Return a strict JSON-compatible dictionary of the result."""
@@ -572,6 +579,8 @@ class TimeResponseResult:
                 None if self.initial_wake_length is None else _json_float(self.initial_wake_length)
             ),
             "trust": _pack_trust(self.trust),
+            "peak_local_mach": float(self.peak_local_mach),
+            "peak_local_mach_time": float(self.peak_local_mach_time),
             "trust_notes": list(self.trust_notes),
             "notes": list(self.notes),
         }
@@ -647,6 +656,12 @@ class IndicialResult:
         Steady vortex-lattice result of the mean state.
     trust : TrustScore or None
         Mean-state trust with steady stall rules applied before step normalisation.
+    peak_local_mach : float
+        Peak onset Mach number [-] of the physical step before normalisation,
+        over all bound-ring control points. Includes gust and motion.
+        Excludes induced velocity.
+    peak_local_mach_time : float
+        First time [s] of the peak local onset Mach number.
     trust_notes : list[str]
         Unsteady trust warnings and notes triggered for this run.
     notes : list[str]
@@ -687,6 +702,8 @@ class IndicialResult:
     notes: list[str] = field(default_factory=list)
     device: str = "cpu"
     precision: str = "float64"
+    peak_local_mach: float = 0.0
+    peak_local_mach_time: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         """Return a strict JSON-compatible dictionary of the result."""
@@ -720,6 +737,8 @@ class IndicialResult:
             "device": str(self.device),
             "precision": str(self.precision),
             "trust": _pack_trust(self.trust),
+            "peak_local_mach": float(self.peak_local_mach),
+            "peak_local_mach_time": float(self.peak_local_mach_time),
             "trust_notes": list(self.trust_notes),
             "notes": list(self.notes),
         }
@@ -747,6 +766,8 @@ def _build_time_response_result(
         k_values=np.array([0.0], dtype=np.float64),
         wake_chords=MIN_TRUST_WAKE_CHORDS,
         history_time=resp.time,
+        peak_local_mach=resp.peak_local_mach,
+        peak_local_mach_time=resp.peak_local_mach_time,
         strip_cl=resp.strip_cl,
         alpha_eff=(lattice.alpha_L0 + resp.strip_cl / (
             np.maximum(lattice.a0, 1e-9) / prandtl_glauert_beta([condition])[0]
@@ -824,6 +845,8 @@ def _build_time_response_result(
         rho=float(condition.rho),
         base=base,
         trust=trust,
+        peak_local_mach=resp.peak_local_mach,
+        peak_local_mach_time=resp.peak_local_mach_time,
         trust_notes=trust_notes,
         notes=notes,
         device=str(resp.device),
@@ -1404,6 +1427,8 @@ def indicial_response(
         k_values=np.array([0.0], dtype=np.float64),
         wake_chords=MIN_TRUST_WAKE_CHORDS,
         history_time=resp_pert.time,
+        peak_local_mach=resp_pert.peak_local_mach,
+        peak_local_mach_time=resp_pert.peak_local_mach_time,
         strip_cl=resp_pert.strip_cl,
         alpha_eff=lattice.alpha_L0 + resp_pert.strip_cl / (
             np.maximum(lattice.a0, 1e-9) / prandtl_glauert_beta([condition])[0]
@@ -1455,6 +1480,8 @@ def indicial_response(
         ref_point=rp.copy(),
         base=base,
         trust=trust,
+        peak_local_mach=resp_pert.peak_local_mach,
+        peak_local_mach_time=resp_pert.peak_local_mach_time,
         trust_notes=trust_notes,
         notes=notes,
         device=str(resp_pert.device),

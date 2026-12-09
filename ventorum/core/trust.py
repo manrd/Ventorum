@@ -2318,6 +2318,13 @@ def _trust_geometry(surfaces, max_sweep_rad, solver_type, taper, controls) -> tu
     return solver, solver in LIFTING_LINE_SOLVERS, sweep_deg, taper, tuple(map(tuple, controls)) if controls else ()
 
 
+def _compressibility_penalty(mach: float) -> float:
+    """Return the steady compressibility penalty [-] for a Mach number [-]."""
+    if mach <= MACH_LIMIT_INCOMPRESSIBLE:
+        return 0.0
+    return 0.60 + 0.30 * min(1.0, (mach - MACH_LIMIT_INCOMPRESSIBLE) / 0.35)
+
+
 def _compressibility_outcome(condition: FlightCondition | None) -> tuple:
     """Return the Mach penalty [-], warnings and recommendations of one condition."""
     warnings: list[str] = []
@@ -2332,7 +2339,7 @@ def _compressibility_outcome(condition: FlightCondition | None) -> tuple:
         mach_rated = max(mach, mach_v) if mismatch is not None else mach
 
         if mach_rated > MACH_LIMIT_INCOMPRESSIBLE:
-            mach_pen = 0.60 + 0.30 * min(1.0, (mach_rated - MACH_LIMIT_INCOMPRESSIBLE) / 0.35)
+            mach_pen = _compressibility_penalty(mach_rated)
             if correction_applied and mach_rated > mach:
                 warnings.append(
                     f"Out of the valid envelope: V_inf/a={mach_v:.2f} > {MACH_LIMIT_INCOMPRESSIBLE} (ISA speed "
