@@ -44,7 +44,7 @@ from ventorum.core.datatypes import (
     SolverSettings,
     WingSection,
 )
-from ventorum.core.constants import RHO_SL
+from ventorum.core.constants import MACH_LIMIT_INCOMPRESSIBLE, MACH_LIMIT_REFUSED, RHO_SL
 # The tool input does not agree with the schema: the package input error,
 # re-exported here so that the agent name stays valid.
 from ventorum.core.errors import InputError  # noqa: F401
@@ -350,6 +350,10 @@ AIRCRAFT_PROPS: dict[str, dict[str, Any]] = {
 
 CONDITION_PROPS: dict[str, dict[str, Any]] = {
     "V_inf_m_s": _num("Free-stream speed [m/s]. Default 50.", minimum=MIN_SPEED_M_S, maximum=340),
+    "mach": _num("Optional Mach number [-]. Omit for incompressible flow. Free-air VLM applies the "
+                 "Prandtl-Glauert compressibility correction. Trust is UNRELIABLE above Mach "
+                 f"{MACH_LIMIT_INCOMPRESSIBLE}; refused from {MACH_LIMIT_REFUSED}. "
+                 "Other methods keep their Python limits.", minimum=0, exclusiveMaximum=1),
     "alpha_deg": _num("Angle of attack [deg]. Default 5.", minimum=-30, maximum=30),
     "beta_deg": _num("Sideslip [deg], positive = wind from the right. Default 0.", minimum=-30, maximum=30),
     "rho_kg_m3": _num("Air density [kg/m^3]. Default 1.225 (RHO_SL). Do not combine with altitude_m.",
@@ -456,7 +460,6 @@ _HINTS = {
     "method": "use solver in settings",
     "cg": "use x_cg_m (stability tool) or aircraft.ref_point_m",
     "cg_m": "use x_cg_m (stability tool) or aircraft.ref_point_m",
-    "mach": "Mach number is not an input (incompressible flow); give V_inf_m_s",
     "wings": "use the 'aircraft' argument with 'surfaces'",
     "components": "use the 'aircraft' argument with 'surfaces'",
     "parts": "use the 'aircraft' argument with 'surfaces'",
@@ -537,6 +540,8 @@ def _container_from_where(where: str) -> str:
 
 def _get_placement_hint(key: str, where: str, tool: str | None = None) -> str | None:
     tool_name = tool or _ACTIVE_TOOL.get()
+    if key == "mach" and tool_name == "ventorum_ground_effect":
+        return "analyze_ground_effect has no Mach input; this tool models incompressible ground effect"
     key_map = _get_tool_key_map(tool_name)
     if not key_map or key not in key_map:
         return None
@@ -1012,16 +1017,23 @@ def isa_density(altitude_m: float) -> float:
     return RHO_SL * (1.0 - 2.25577e-5 * altitude_m) ** 4.25588
 
 
-def parse_condition(spec: Any, *, allow: tuple[str, ...] | None = None,
+def parse_condition(spec: Any, *, allow: tuple[str, ...] | None = None, allow_mach: bool = True,
                     where: str = "flight_condition") -> dict[str, Any]:
     """Parse a strict flight-condition object.
 
     Returns a dict with ``V_inf_m_s``, ``alpha_deg``, ``beta_deg``,
-    ``rho_kg_m3``, ``density_source`` and ``h_m`` (None in free air).
+    ``rho_kg_m3``, ``density_source``, ``mach`` and ``h_m`` (None in free air).
     *allow* limits the keys (for example a polar sweep does not take
     ``alpha_deg``).
+    Set *allow_mach* to False for the 3D panel tools, which have no
+    compressibility correction.
     """
     props = CONDITION_PROPS if allow is None else {k: v for k, v in CONDITION_PROPS.items() if k in allow}
+    if not allow_mach:
+        props = {k: v for k, v in props.items() if k != "mach"}
+        if isinstance(spec, dict) and "mach" in spec:
+            raise InputError(f"{where}.mach is not an input for the 3D panel tools: "
+                             "the Python 3D panel method has no Prandtl-Glauert correction.")
     d = check_keys({} if spec is None else spec, props, where)
     if "rho_kg_m3" in d and "altitude_m" in d:
         raise InputError(f"{where}: give 'rho_kg_m3' or 'altitude_m', not both.")
@@ -1030,6 +1042,7 @@ def parse_condition(spec: Any, *, allow: tuple[str, ...] | None = None,
         "alpha_deg": _num_key(d, "alpha_deg", CONDITION_PROPS, where, 5.0),
         "beta_deg": _num_key(d, "beta_deg", CONDITION_PROPS, where, 0.0),
         "h_m": _num_key(d, "h_m", CONDITION_PROPS, where, None),
+        "mach": number(d["mach"], f"{where}.mach") if "mach" in d else None,
     }
     if "altitude_m" in d:
         alt = _num_key(d, "altitude_m", CONDITION_PROPS, where)
@@ -1047,7 +1060,7 @@ def make_flight_condition(c: dict[str, Any], alpha_deg: float | None = None,
     a = c["alpha_deg"] if alpha_deg is None else alpha_deg
     b = c["beta_deg"] if beta_deg is None else beta_deg
     return FlightCondition(V_inf=c["V_inf_m_s"], alpha=float(np.radians(a)), beta=float(np.radians(b)),
-                           rho=c["rho_kg_m3"], h=c["h_m"])
+                           rho=c["rho_kg_m3"], h=c["h_m"], mach=c.get("mach"))
 
 
 def build_flight_condition_from_spec(spec: Any) -> FlightCondition:
@@ -1115,6 +1128,16 @@ def _obj(props: dict[str, Any], desc: str) -> dict[str, Any]:
 
 
 CONDITION_SCHEMA = _obj(CONDITION_PROPS, "Flight condition. All keys are optional.")
+_PANEL_CONDITION_SCHEMA = _obj({k: v for k, v in CONDITION_PROPS.items() if k != "mach"},
+                             "Flight condition. No Mach input: the Python 3D panel method has no "
+                             "Prandtl-Glauert correction.")
+_UNSTEADY_CONDITION_SCHEMA = _obj({
+    **CONDITION_PROPS,
+    "mach": _num("Optional Mach number [-]. Incompressible by default. The Python unsteady solver "
+                 f"accepts Mach through {MACH_LIMIT_INCOMPRESSIBLE} and refuses larger values. "
+                 "The unsteady model has no compressibility correction.",
+                 minimum=0, maximum=MACH_LIMIT_INCOMPRESSIBLE),
+}, "Mean flight condition. All keys are optional. The Python unsteady limits apply.")
 SETTINGS_SCHEMA = _obj(SETTINGS_PROPS, "Solver settings. All keys are optional.")
 _POLAR_CONDITION_SCHEMA = _obj({k: v for k, v in CONDITION_PROPS.items() if k != "alpha_deg"},
                                "Flight condition without alpha_deg (the sweep sets alpha).")
@@ -1826,7 +1849,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {
                 "wing": _SURFACE_SCHEMA,
                 "aircraft": _AIRCRAFT_SCHEMA,
-                "flight_condition": CONDITION_SCHEMA,
+                "flight_condition": _PANEL_CONDITION_SCHEMA,
                 "n_chord": _int("Chordwise panel count per surface [-]. Default 40.", minimum=4, maximum=200),
                 "n_span": _int("Spanwise panels per semi-span [-]. Default 80.", minimum=4, maximum=400),
                 "cp": {
@@ -1850,14 +1873,15 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "complex responses H_theta, H_z and H_pureq, mean state (CL0, Cm0), mesh sizes and "
             "trust notes. With 'controls', also the harmonic control-surface mode: C_delta_<name> "
             "and C_delta_dot_<name> per control and the complex responses H_delta. "
-            "Vortex-lattice solver only; incompressible flow (Mach <= 0.3)."
+            "Vortex-lattice solver only; incompressible by default. Optional mach follows the Python "
+            f"unsteady limit (Mach <= {MACH_LIMIT_INCOMPRESSIBLE}), with no unsteady compressibility correction."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "wing": _SURFACE_SCHEMA,
                 "aircraft": _AIRCRAFT_SCHEMA,
-                "flight_condition": CONDITION_SCHEMA,
+                "flight_condition": _UNSTEADY_CONDITION_SCHEMA,
                 "x_cg_m": {
                     "type": "number",
                     "description": (
@@ -1918,14 +1942,16 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "Work estimate: the wake kernel evaluations of all steps (about 3.5 per bound ring per active "
             "wake ring per step, more with a control surface and about 2.3 times in ground effect) plus the "
             "bound influences and LU factorisations. "
-            "Vortex-lattice solver only; incompressible flow (Mach <= 0.3); runs on the CPU in float64 or on the GPU (device and precision as set by ventorum.gpu)."
+            "Vortex-lattice solver only; incompressible by default. Optional mach follows the Python "
+            f"unsteady limit (Mach <= {MACH_LIMIT_INCOMPRESSIBLE}), with no unsteady compressibility correction. "
+            "Runs on the CPU in float64 or on the GPU (device and precision as set by ventorum.gpu)."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "wing": _SURFACE_SCHEMA,
                 "aircraft": _AIRCRAFT_SCHEMA,
-                "flight_condition": CONDITION_SCHEMA,
+                "flight_condition": _UNSTEADY_CONDITION_SCHEMA,
                 "x_cg_m": {
                     "type": "number",
                     "description": (
@@ -1984,14 +2010,16 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "ground stops with a note. Give exactly one of t_end_s or n_steps. Work estimate is "
             "max_subiterations (default 20, the worst-case coupling sub-iterations) times the time-march "
             "estimate of ventorum_time_response. Vortex-lattice solver only; "
-            "incompressible flow (Mach <= 0.3); runs on the CPU in float64 or on the GPU (device and precision as set by ventorum.gpu)."
+            "incompressible by default. Optional mach follows the Python "
+            f"unsteady limit (Mach <= {MACH_LIMIT_INCOMPRESSIBLE}), with no unsteady compressibility correction. "
+            "Runs on the CPU in float64 or on the GPU (device and precision as set by ventorum.gpu)."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "wing": _SURFACE_SCHEMA,
                 "aircraft": _AIRCRAFT_SCHEMA,
-                "flight_condition": CONDITION_SCHEMA,
+                "flight_condition": _UNSTEADY_CONDITION_SCHEMA,
                 "x_cg_m": {
                     "type": "number",
                     "description": (
@@ -2114,7 +2142,9 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "Unit-step indicial aerodynamic response as a function of semichords s = 2 V_inf t / c_ref: "
             "'alpha' (Wagner incidence step), 'gust' (Kussner sharp-edged vertical gust at the leading edge), "
             "or 'control' (named control-surface step). Runs in free air or flat-ground effect. "
-            "Vortex-lattice solver only; incompressible flow (Mach <= 0.3); runs on the CPU in float64 "
+            "Vortex-lattice solver only; incompressible by default. Optional mach follows the Python "
+            f"unsteady limit (Mach <= {MACH_LIMIT_INCOMPRESSIBLE}), with no unsteady compressibility correction. "
+            "Runs on the CPU in float64 "
             "or on the GPU (device and precision as set by ventorum.gpu)."
         ),
         "parameters": {
@@ -2122,7 +2152,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {
                 "wing": _SURFACE_SCHEMA,
                 "aircraft": _AIRCRAFT_SCHEMA,
-                "flight_condition": CONDITION_SCHEMA,
+                "flight_condition": _UNSTEADY_CONDITION_SCHEMA,
                 "x_cg_m": {
                     "type": "number",
                     "description": (
@@ -2166,7 +2196,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {
                 "wing": _SURFACE_SCHEMA,
                 "aircraft": _AIRCRAFT_SCHEMA,
-                "flight_condition": CONDITION_SCHEMA,
+                "flight_condition": _UNSTEADY_CONDITION_SCHEMA,
                 "x_cg_m": {
                     "type": "number",
                     "description": (
@@ -2218,7 +2248,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {
                 "wing": _SURFACE_SCHEMA,
                 "aircraft": _AIRCRAFT_SCHEMA,
-                "flight_condition": CONDITION_SCHEMA,
+                "flight_condition": _UNSTEADY_CONDITION_SCHEMA,
                 "x_cg_m": {
                     "type": "number",
                     "description": (

@@ -893,7 +893,7 @@ def panel_analysis(
             "Use the default Morino Kutta condition."
         )
 
-    c = parse_condition(flight_condition)
+    c = parse_condition(flight_condition, allow_mach=False)
     dl = parse_detail_level(detail_level)
     ax = parse_axes(axes)
 
@@ -1148,7 +1148,7 @@ def polar_sweep(
     if missing:
         raise InputError(f"missing required argument(s): {', '.join(missing)}.")
     c = parse_condition(flight_condition,
-                        allow=("V_inf_m_s", "beta_deg", "rho_kg_m3", "altitude_m", "h_m"))
+                        allow=("V_inf_m_s", "beta_deg", "rho_kg_m3", "altitude_m", "h_m", "mach"))
     sett = parse_settings(settings)
     dl = parse_detail_level(detail_level)
     ax = parse_axes(axes)
@@ -3206,7 +3206,7 @@ def _panel_error_bars(
             "The pressure Kutta condition is not exposed yet in the agent tools. "
             "Use the default Morino Kutta condition."
         )
-    c = parse_condition(flight_condition)
+    c = parse_condition(flight_condition, allow_mach=False)
     dl = parse_detail_level(detail_level)
     ax = string(axes, "axes", ("body", "stability", "wind")) if axes is not None else "body"
 
