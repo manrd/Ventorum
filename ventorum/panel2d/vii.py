@@ -501,7 +501,39 @@ class _Lists:
 
 
 def _build_lists(setups, states):
-    """Return the equation index lists of a batch."""
+    """Return the equation index lists of a batch.
+
+    With ``_FAST`` the lists of each case are kept per structure (stagnation
+    node, dropped node and transition intervals) in its setup and joined;
+    the result is the same as a new build (:func:`_build_lists_reference`).
+    """
+    if not _FAST:
+        return _build_lists_reference(setups, states)
+    parts = []
+    for su, st in zip(setups, states):
+        cache = su.__dict__.setdefault("_lists_cache", {})
+        key = (st.i_s, st.drop, tuple(int(v) for v in st.itr))
+        if key not in cache:
+            cache[key] = _build_lists_reference([su], [st])
+        parts.append(cache[key])
+    if len(parts) == 1:
+        return parts[0]
+
+    def join(dicts):
+        # Empty parts are left out, so the dtypes are those of a new build (an empty list gives float64).
+        out = {}
+        for k in dicts[0]:
+            arrs = [np.full(d[k].size, b, dtype=d[k].dtype) if k == "b" else d[k]
+                    for b, d in enumerate(dicts) if d[k].size]
+            out[k] = np.concatenate(arrs) if arrs else dicts[0][k]
+        return out
+
+    kinds = {kind: join([p.kinds[kind] for p in parts]) for kind in parts[0].kinds}
+    return _Lists(kinds, join([p.sim for p in parts]), join([p.te for p in parts]), join([p.drop for p in parts]))
+
+
+def _build_lists_reference(setups, states):
+    """Return the equation index lists of a batch (numpy reference code)."""
     kinds = {k: {"b": [], "g0": [], "g1": [], "g2": [], "dxi": [], "dxi0": [], "wf": [], "nc": []}
              for k in (eq.LAMINAR, eq.TURBULENT, eq.WAKE, eq.TRANSITION, eq.POST)}
     sim = {"b": [], "g": [], "gu": [], "gl": [], "cu": [], "cl": [], "ds": []}
@@ -774,10 +806,11 @@ def _evaluate(be: _Backend, lists: _Lists, Xd, UE, re_b, need_jac: bool):
 
     J (B, 3n, 3n) holds the derivatives with respect to the station values
     (theta, delta_star, c) at fixed ue; Ju (B, 3n, n) the derivatives with
-    respect to the station edge velocities. Host float64 arrays use the
-    compiled equations of :mod:`ventorum.panel2d.viscous_numba` (when
-    ``_FAST``); other arrays (torch on CUDA, float32) use the reference
-    code :func:`_evaluate_reference`.
+    respect to the station edge velocities. With ``_FAST`` the compiled
+    equations of :mod:`ventorum.panel2d.viscous_numba` are used: directly
+    for host float64 arrays, through :func:`_evaluate_device` for torch
+    arrays on a device or in float32. Otherwise the reference code
+    :func:`_evaluate_reference` runs.
     """
     if not (_FAST and _vnb.HAVE_NUMBA) or variables is not _SEED_VARIABLES:
         # A replaced seed function (an instrumented run) also selects the reference code, which calls it.
@@ -796,11 +829,10 @@ def _evaluate(be: _Backend, lists: _Lists, Xd, UE, re_b, need_jac: bool):
     R = np.zeros((nbat, 3 * nst))
     if need_jac:
         J, Ju = _jacobian_buffers(nbat, nst)
+        _vnb.evaluate(*lists.flat, Xn, Un, rn, R, J, Ju, True)
     else:
-        J = Ju = np.zeros((1, 1, 1))
-    _vnb.evaluate(*lists.flat, Xn, Un, rn, R, J, Ju, need_jac)
-    if not need_jac:
         J = Ju = None
+        _vnb.evaluate_residuals(*lists.flat, Xn, Un, rn, R)
     if be.torch:
         return tuple(None if a is None else be.xp.from_numpy(a) for a in (R, J, Ju))
     return R, J, Ju
@@ -829,7 +861,7 @@ def _evaluate_device(be: _Backend, lists: _Lists, Xd, UE, re_b, need_jac: bool):
         return torch.from_numpy(a).to(device=be.device, dtype=be.dtype)
 
     if not need_jac:
-        _vnb.evaluate(*lists.flat, Xn, Un, rn, R, np.zeros((1, 1, 1)), np.zeros((1, 1, 1)), False)
+        _vnb.evaluate_residuals(*lists.flat, Xn, Un, rn, R)
         return dev(R), None, None
     key = str(be.device)
     if lists.coo is None or lists.coo[0] != key:

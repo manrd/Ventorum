@@ -61,7 +61,7 @@ except ImportError:  # pragma: no cover - numba is a dependency
             return args[0]
         return lambda f: f
 
-__all__ = ["HAVE_NUMBA", "evaluate", "evaluate_coo", "coo_indices", "newton_matrix", "march_side",
+__all__ = ["HAVE_NUMBA", "evaluate", "evaluate_residuals", "evaluate_coo", "coo_indices", "newton_matrix", "march_side",
            "march_wake", "flat_lists", "sheet_velocity"]
 
 #: Interval kind codes, the same as in :mod:`ventorum.ibl2d.equations`.
@@ -790,6 +790,7 @@ def evaluate(interval, sim, te, Xd, UE, re_b, R, J, Ju, need_jac):
         Fill J and Ju.
     """
     kind, ib, ig0, ig1, ig2, idxi, idxi0, iwf, inc = interval
+    # Each interval writes its own rows (those of its downstream station).
     for e in range(kind.shape[0]):
         b = ib[e]
         g0 = ig0[e]
@@ -803,7 +804,7 @@ def evaluate(interval, sim, te, Xd, UE, re_b, R, J, Ju, need_jac):
             s0 = _station(Xd, UE, b, g0, 8)
             r1, r2, r3 = post_transition_residuals(s0, s1, s2, idxi0[e], idxi[e], re, inc[e], iwf[e])
         elif k == TRANSITION:
-            r1, r2, r3, _ = transition_residuals(s1, s2, idxi[e], re, inc[e], iwf[e])
+            r1, r2, r3, _w = transition_residuals(s1, s2, idxi[e], re, inc[e], iwf[e])
         else:
             r1, r2, r3 = interval_residuals(k, s1, s2, idxi[e], re)
         for q in range(3):
@@ -821,6 +822,12 @@ def evaluate(interval, sim, te, Xd, UE, re_b, R, J, Ju, need_jac):
                     for j in range(3):
                         J[b, row, 3 * g0 + j] += d[8 + j]
                     Ju[b, row, g0] += d[11]
+    evaluate_tail(sim, te, Xd, UE, re_b, R, J, Ju, need_jac)
+
+
+@njit(cache=True)
+def evaluate_tail(sim, te, Xd, UE, re_b, R, J, Ju, need_jac):
+    """Fill the rows of the similarity stations and of the trailing edges (see :func:`evaluate`)."""
     sb, sg, sgu, sgl, scu, scl, sds = sim
     for e in range(sb.shape[0]):
         b = sb[e]
@@ -866,6 +873,36 @@ def evaluate(interval, sim, te, Xd, UE, re_b, R, J, Ju, need_jac):
                     J[b, row, 3 * gw + j] += d[8 + j]
                 Ju[b, row, gu] += d[3]
                 Ju[b, row, gl] += d[7]
+
+
+@njit(cache=True)
+def evaluate_residuals(interval, sim, te, Xd, UE, re_b, R):
+    """Fill the residuals of all equations of a batch (no Jacobian).
+
+    The same equations and the same values as :func:`evaluate`, without
+    the Jacobian (the line search and the Levenberg-Marquardt trials need
+    the residuals only).
+    """
+    kind, ib, ig0, ig1, ig2, idxi, idxi0, iwf, inc = interval
+    for e in range(kind.shape[0]):
+        b = ib[e]
+        g2 = ig2[e]
+        re = re_b[b]
+        k = kind[e]
+        s1 = _station(Xd, UE, b, ig1[e], 0)
+        s2 = _station(Xd, UE, b, g2, 4)
+        if k == POST:
+            s0 = _station(Xd, UE, b, ig0[e], 8)
+            r1, r2, r3 = post_transition_residuals(s0, s1, s2, idxi0[e], idxi[e], re, inc[e], iwf[e])
+        elif k == TRANSITION:
+            r1, r2, r3, _w = transition_residuals(s1, s2, idxi[e], re, inc[e], iwf[e])
+        else:
+            r1, r2, r3 = interval_residuals(k, s1, s2, idxi[e], re)
+        R[b, 3 * g2] = r1[0]
+        R[b, 3 * g2 + 1] = r2[0]
+        R[b, 3 * g2 + 2] = r3[0]
+    dummy = np.zeros((1, 1, 1))
+    evaluate_tail(sim, te, Xd, UE, re_b, R, dummy, dummy, False)
 
 
 @njit(cache=True)
@@ -1347,7 +1384,6 @@ def march_wake(xd, ue_all, n, wake_len, re, coupled, ui, D, mm):
 # coupling._velocity_matrices and coupling._vortex_velocity)
 # ---------------------------------------------------------------------------
 
-_INV_2PI = 1.0 / (2.0 * math.pi)
 _TWO_PI = 2.0 * math.pi
 
 

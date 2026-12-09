@@ -162,6 +162,56 @@ def test_compiled_equations_agree_with_a_dropped_stagnation_node():
     np.testing.assert_allclose(R1[finite], R0[finite], rtol=1e-12, atol=1e-14)
 
 
+def test_cached_equation_lists_equal_a_new_build():
+    """The joined per-case lists of a batch equal the lists of a new build (values and dtypes)."""
+    setups = [_setup(alpha=a) for a in (2.0, 6.0)]
+    states = [vii.initial_state(s) for s in setups]
+    fast = vii._build_lists(setups, states)
+    again = vii._build_lists(setups, states)
+    with reference_path():
+        ref = vii._build_lists(setups, states)
+    for a, b in ((fast, ref), (again, ref)):
+        groups = [(a.kinds[k], b.kinds[k]) for k in b.kinds] + [(a.sim, b.sim), (a.te, b.te), (a.drop, b.drop)]
+        for da, db in groups:
+            assert da.keys() == db.keys()
+            for key in db:
+                assert da[key].dtype == db[key].dtype, key
+                np.testing.assert_array_equal(da[key], db[key])
+
+
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_device_equations_agree_with_the_reference(device, dtype):
+    """The host equations copied to a device (or in float32) agree with the reference on the device."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    if device == "cpu" and dtype == torch.float64:
+        pytest.skip("host float64 arrays use the dense compiled path (tested above)")
+    setups = [_setup(alpha=a) for a in (2.0, 6.0)]
+    states = [vii.initial_state(s) for s in setups]
+    be = vii._Backend(torch, torch.device(device), dtype)
+    X = be.arr(np.stack([s.x for s in states]))
+    UE = be.arr(np.stack([np.abs(vii._coupling_matrices(su, st)[0]) for su, st in zip(setups, states)]))
+    re = be.arr(np.array([s.re_l for s in setups]))
+    out = []
+    for fast in (False, True):
+        vii._FAST = fast
+        try:
+            lists = vii._build_lists(setups, states)
+            lists.flat = None
+            with np.errstate(all="ignore"):
+                out.append([be.host(a) for a in vii._evaluate(be, lists, X, UE, re, True)])
+        finally:
+            vii._FAST = True
+    rel = 1e-12 if dtype == torch.float64 else 2e-6
+    for a, b in zip(*out):
+        both = np.isfinite(a) & np.isfinite(b)
+        assert both.mean() > 0.95
+        if dtype == torch.float64:
+            np.testing.assert_array_equal(np.isfinite(a), np.isfinite(b))
+        np.testing.assert_allclose(b[both], a[both], rtol=0.0, atol=rel * np.max(np.abs(a[both])))
+
+
 @pytest.mark.parametrize("sweeps", [0, 2])
 def test_compiled_marches_agree_with_the_reference(sweeps):
     """The direct and the quasi-simultaneous first estimates agree to round-off."""
@@ -279,3 +329,18 @@ def test_gpu_batch_polars_agree_with_the_sequential_polars():
     bat = _batch("cuda")
     for k, code in enumerate(("2412", "0012")):
         _assert_rows_agree(_batch_rows(bat, k), _rows(_polar(code)))
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+def test_gpu_float32_batch_stays_within_the_float32_rule():
+    """The CUDA batch in float32 converges the README angles within the float32 floor of the batch tests."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    bat = _batch("cuda", "float32")
+    for k, code in enumerate(("2412", "0012")):
+        rows, ref = _batch_rows(bat, k), _rows(_polar(code))
+        ok = np.asarray(rows["converged"])
+        assert ok.sum() >= 0.8 * len(ok)
+        assert np.max(np.abs(np.asarray(rows["Cl"])[ok] - ref["Cl"][ok])) < 1e-4
+        assert np.max(np.abs(np.asarray(rows["Cd"])[ok] / ref["Cd"][ok] - 1.0)) < 1e-3
