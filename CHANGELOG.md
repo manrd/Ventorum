@@ -47,6 +47,10 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Tests compare float array reference moments within round-off bounds across
+  platforms. Array structure, discrete values and lattice metadata stay exact.
+  The neutral-control gradient check accounts for finite-difference round-off.
+
 - RESULT CHANGE. Seal a shared vortex-lattice edge between two deflected
   controls. The open slit there did not converge with the mesh. The edge uses
   fixed hinges: the mean of the two hinge fractions at a shared node, and the

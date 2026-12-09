@@ -1,0 +1,1262 @@
+{
+  "resolved": [
+    {
+      "path": "a",
+      "shape": [
+        1280,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 1003.7815457329993,
+      "sum_abs": 4614.029427625872,
+      "weighted_sum": 2680.296270689687
+    },
+    {
+      "path": "b",
+      "shape": [
+        1280,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 1179.7253156899017,
+      "sum_abs": 4613.995459213049,
+      "weighted_sum": 2944.292557959991
+    },
+    {
+      "path": "a_te",
+      "shape": [
+        1280,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 1922.5358410355514,
+      "sum_abs": 5574.756534006718,
+      "weighted_sum": 4055.4617260079967
+    },
+    {
+      "path": "b_te",
+      "shape": [
+        1280,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 2098.191322751249,
+      "sum_abs": 5574.444002688957,
+      "weighted_sum": 4316.85941955173
+    },
+    {
+      "path": "cp",
+      "shape": [
+        1280,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 1149.692416642712,
+      "sum_abs": 4673.326060283725,
+      "weighted_sum": 2899.1030286164314
+    },
+    {
+      "path": "normal_bc",
+      "shape": [
+        1280,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 1315.7821156271773,
+      "sum_abs": 1387.2910628347458,
+      "weighted_sum": 1966.5426098662715
+    },
+    {
+      "path": "panel_strip",
+      "shape": [
+        1280
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "ebe4bedb2ec7bb45ccf196eec6160956e0908265e5db7f535c713372f4d7a2dd"
+    },
+    {
+      "path": "panel_mirror",
+      "shape": [
+        1280
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "60fca11cc26532222f1c8ba09d64a2a4c72f0b16222663d412b926a23d202fc9"
+    },
+    {
+      "path": "panel_length",
+      "shape": [
+        1280
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 119.85689655172412,
+      "sum_abs": 119.85689655172412,
+      "weighted_sum": 179.78461588306462
+    },
+    {
+      "path": "strip_surface",
+      "shape": [
+        80
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "9e132485d5107211de325a45e7917cbe3e4b5b9cde3e4ee91d7d2102317759ee"
+    },
+    {
+      "path": "le_left",
+      "shape": [
+        80,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 4.097666608791215,
+      "sum_abs": 229.56054581101267,
+      "weighted_sum": 79.70524665872635
+    },
+    {
+      "path": "le_right",
+      "shape": [
+        80,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 15.09810537182311,
+      "sum_abs": 229.56054581101267,
+      "weighted_sum": 96.36754599521328
+    },
+    {
+      "path": "te_left",
+      "shape": [
+        80,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 120.15849006472193,
+      "sum_abs": 348.4222833754198,
+      "weighted_sum": 253.28743716344056
+    },
+    {
+      "path": "te_right",
+      "shape": [
+        80,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 131.13695767195304,
+      "sum_abs": 348.4027501680598,
+      "weighted_sum": 269.6242067055672
+    },
+    {
+      "path": "qc_mid",
+      "shape": [
+        80,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 39.12870558631961,
+      "sum_abs": 259.1037055863196,
+      "weighted_sum": 132.20667221038445
+    },
+    {
+      "path": "dl",
+      "shape": [
+        80,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 11.0,
+      "sum_abs": 11.326472378449893,
+      "weighted_sum": 16.581968906506393
+    },
+    {
+      "path": "chord",
+      "shape": [
+        80
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 119.85689655172413,
+      "sum_abs": 119.85689655172413,
+      "weighted_sum": 179.7853448275862
+    },
+    {
+      "path": "twist",
+      "shape": [
+        80
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.9903238910885067,
+      "sum_abs": 1.5414567402311992,
+      "weighted_sum": 1.48548583663276
+    },
+    {
+      "path": "width",
+      "shape": [
+        80
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 11.004843670579366,
+      "sum_abs": 11.004843670579366,
+      "weighted_sum": 16.50726550586905
+    },
+    {
+      "path": "area",
+      "shape": [
+        80
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 16.487256699195267,
+      "sum_abs": 16.487256699195267,
+      "weighted_sum": 24.7308850487929
+    },
+    {
+      "path": "chord_dir",
+      "shape": [
+        80,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 78.99244072133459,
+      "sum_abs": 81.5678208129666,
+      "weighted_sum": 118.15190611890806
+    },
+    {
+      "path": "normal",
+      "shape": [
+        80,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 80.93722312356402,
+      "sum_abs": 83.86109685522038,
+      "weighted_sum": 121.1404889560096
+    },
+    {
+      "path": "normal_bc_strip",
+      "shape": [
+        80,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 80.93722312356402,
+      "sum_abs": 83.86109685522038,
+      "weighted_sum": 121.1404889560096
+    },
+    {
+      "path": "a0",
+      "shape": [
+        80
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 502.6548245743669,
+      "sum_abs": 502.6548245743669,
+      "weighted_sum": 753.9822368615503
+    },
+    {
+      "path": "alpha_L0",
+      "shape": [
+        80
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.0,
+      "sum_abs": 0.0,
+      "weighted_sum": 0.0
+    },
+    {
+      "path": "Cd0",
+      "shape": [
+        80
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.0,
+      "sum_abs": 0.0,
+      "weighted_sum": 0.0
+    },
+    {
+      "path": "Cm0",
+      "shape": [
+        80
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.0,
+      "sum_abs": 0.0,
+      "weighted_sum": 0.0
+    },
+    {
+      "path": "strip_mirror",
+      "shape": [
+        80
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "19ec806316e644d8865311c13826f0e5ffe27b39af49471137b3fbae4103b44b"
+    },
+    {
+      "path": "strip_is_right",
+      "shape": [
+        80
+      ],
+      "dtype": "|b1",
+      "nonfinite": 0,
+      "sha256": "37320c494d16e828878b306c49cf0ed3da0d8c32b304db64d3081568a16f8714"
+    },
+    {
+      "path": "eta",
+      "shape": [
+        80
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": -8.881784197001252e-16,
+      "sum_abs": 39.99545454545455,
+      "weighted_sum": 13.49890678941312
+    },
+    {
+      "path": "cp_frac",
+      "shape": [
+        80
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 40.0,
+      "sum_abs": 40.0,
+      "weighted_sum": 60.0
+    },
+    {
+      "path": "strip_core_group",
+      "shape": [
+        80
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "9e132485d5107211de325a45e7917cbe3e4b5b9cde3e4ee91d7d2102317759ee"
+    },
+    {
+      "path": "geometric_camber",
+      "shape": [
+        80
+      ],
+      "dtype": "|b1",
+      "nonfinite": 0,
+      "sha256": "fb8e69bdfa2ad15be7cc8a346b74e773d059f96cfc92da89e631895422fe966a"
+    },
+    {
+      "path": "a_kink",
+      "shape": [
+        1280,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 1063.9702988962886,
+      "sum_abs": 4675.618715363678,
+      "weighted_sum": 2770.52069238705
+    },
+    {
+      "path": "b_kink",
+      "shape": [
+        1280,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 1239.9035969965332,
+      "sum_abs": 4675.574980418542,
+      "weighted_sum": 3034.4289593847166
+    },
+    {
+      "path": "leg_next",
+      "shape": [
+        1280
+      ],
+      "dtype": "|b1",
+      "nonfinite": 0,
+      "sha256": "0b09c992d9b9387b5821a4d28e5e1161aecdd04428fefff45fb0e4e0f798d908"
+    },
+    {
+      "path": "normal_bc_clean",
+      "shape": [
+        1280,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 1298.7158138707819,
+      "sum_abs": 1370.7535185177162,
+      "weighted_sum": 1939.1137892314005
+    },
+    {
+      "path": "control_edge_step",
+      "shape": [
+        80
+      ],
+      "dtype": "|b1",
+      "nonfinite": 0,
+      "sha256": "c2945c7019dccea654e6ea5ee5dbcde9cbcac92638ccfcb6526cb3bbfbf74b3d"
+    }
+  ],
+  "neutral": [
+    {
+      "path": "a",
+      "shape": [
+        384,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 236.8744720043585,
+      "sum_abs": 1363.4735158361796,
+      "weighted_sum": 721.6746149150221
+    },
+    {
+      "path": "b",
+      "shape": [
+        384,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 412.85342449995994,
+      "sum_abs": 1363.4735158361796,
+      "weighted_sum": 985.8348743473412
+    },
+    {
+      "path": "a_te",
+      "shape": [
+        384,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 507.89143170701493,
+      "sum_abs": 1650.8012253742438,
+      "weighted_sum": 1127.1063436521886
+    },
+    {
+      "path": "b_te",
+      "shape": [
+        384,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 683.8703617099582,
+      "sum_abs": 1650.8012253742438,
+      "weighted_sum": 1389.2869053070008
+    },
+    {
+      "path": "cp",
+      "shape": [
+        384,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 341.8704165472731,
+      "sum_abs": 1380.7336620542546,
+      "weighted_sum": 880.0535839104671
+    },
+    {
+      "path": "normal_bc",
+      "shape": [
+        384,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 393.8336649735371,
+      "sum_abs": 416.3697373683121,
+      "weighted_sum": 588.5061070455656
+    },
+    {
+      "path": "panel_strip",
+      "shape": [
+        384
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "24e4701fa89d113162a504e7371696311f6e7cb3dab75de02eb73343ece44599"
+    },
+    {
+      "path": "panel_mirror",
+      "shape": [
+        384
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "3cf3c9388d14654a34450a182edb1a37be0344e322add3baa48c422650224c26"
+    },
+    {
+      "path": "panel_length",
+      "shape": [
+        384
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 35.3846863686327,
+      "sum_abs": 35.3846863686327,
+      "weighted_sum": 53.07628716639103
+    },
+    {
+      "path": "strip_surface",
+      "shape": [
+        24
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "5d89f056865052bcb89c910d2d62872e029fb273c3db03f8968a52a41593c1b5"
+    },
+    {
+      "path": "le_left",
+      "shape": [
+        24,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": -2.5283675321485486,
+      "sum_abs": 67.79535019549697,
+      "weighted_sum": 19.245150896033266
+    },
+    {
+      "path": "le_right",
+      "shape": [
+        24,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 8.472071230883365,
+      "sum_abs": 67.79535019549695,
+      "weighted_sum": 35.90513601671077
+    },
+    {
+      "path": "te_left",
+      "shape": [
+        24,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 31.743214481688433,
+      "sum_abs": 103.17507658589022,
+      "weighted_sum": 70.28026945395334
+    },
+    {
+      "path": "te_right",
+      "shape": [
+        24,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 42.741897606872385,
+      "sum_abs": 103.17507658589022,
+      "weighted_sum": 86.66507912272658
+    },
+    {
+      "path": "qc_mid",
+      "shape": [
+        24,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 11.704005462860938,
+      "sum_abs": 76.53050071479706,
+      "weighted_sum": 40.54739016917328
+    },
+    {
+      "path": "dl",
+      "shape": [
+        24,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 11.0,
+      "sum_abs": 11.326472378449894,
+      "weighted_sum": 16.58423928500864
+    },
+    {
+      "path": "chord",
+      "shape": [
+        24
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 35.3846863686327,
+      "sum_abs": 35.3846863686327,
+      "weighted_sum": 53.07702955294906
+    },
+    {
+      "path": "twist",
+      "shape": [
+        24
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.23715740194604873,
+      "sum_abs": 0.5148387705942667,
+      "weighted_sum": 0.3557361029190731
+    },
+    {
+      "path": "width",
+      "shape": [
+        24
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 11.004843670579366,
+      "sum_abs": 11.004843670579366,
+      "weighted_sum": 16.507265505869047
+    },
+    {
+      "path": "area",
+      "shape": [
+        24
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 16.487256699195264,
+      "sum_abs": 16.487256699195264,
+      "weighted_sum": 24.7308850487929
+    },
+    {
+      "path": "chord_dir",
+      "shape": [
+        24,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 23.756869114208413,
+      "sum_abs": 24.522973034945842,
+      "weighted_sum": 35.29389388375431
+    },
+    {
+      "path": "normal",
+      "shape": [
+        24,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 24.22046006008779,
+      "sum_abs": 25.20992980041698,
+      "weighted_sum": 36.484678713531345
+    },
+    {
+      "path": "normal_bc_strip",
+      "shape": [
+        24,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 24.22046006008779,
+      "sum_abs": 25.20992980041698,
+      "weighted_sum": 36.484678713531345
+    },
+    {
+      "path": "a0",
+      "shape": [
+        24
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 150.79644737231007,
+      "sum_abs": 150.79644737231007,
+      "weighted_sum": 226.1946710584651
+    },
+    {
+      "path": "alpha_L0",
+      "shape": [
+        24
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.0,
+      "sum_abs": 0.0,
+      "weighted_sum": 0.0
+    },
+    {
+      "path": "Cd0",
+      "shape": [
+        24
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.0,
+      "sum_abs": 0.0,
+      "weighted_sum": 0.0
+    },
+    {
+      "path": "Cm0",
+      "shape": [
+        24
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.0,
+      "sum_abs": 0.0,
+      "weighted_sum": 0.0
+    },
+    {
+      "path": "strip_mirror",
+      "shape": [
+        24
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "f88c136ae4d26b649907f9fe3e934eb931a9f007ab22eafead26681cf5058fb3"
+    },
+    {
+      "path": "strip_is_right",
+      "shape": [
+        24
+      ],
+      "dtype": "|b1",
+      "nonfinite": 0,
+      "sha256": "092e745ec7b393aa548c4ae8e2ac1a19daa6afaf4870b3535531db90286ce882"
+    },
+    {
+      "path": "eta",
+      "shape": [
+        24
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.0,
+      "sum_abs": 11.783361590538195,
+      "weighted_sum": 4.33182561947166
+    },
+    {
+      "path": "cp_frac",
+      "shape": [
+        24
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 12.0,
+      "sum_abs": 12.0,
+      "weighted_sum": 18.331639858987014
+    },
+    {
+      "path": "strip_core_group",
+      "shape": [
+        24
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "5d89f056865052bcb89c910d2d62872e029fb273c3db03f8968a52a41593c1b5"
+    },
+    {
+      "path": "geometric_camber",
+      "shape": [
+        24
+      ],
+      "dtype": "|b1",
+      "nonfinite": 0,
+      "sha256": "5b8b4d29020ea5b1bc427c40a0cab2bf944be057ec482110f1d12b68008cd286"
+    },
+    {
+      "path": "a_kink",
+      "shape": [
+        384,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 254.67778395755647,
+      "sum_abs": 1381.8531499414821,
+      "weighted_sum": 748.3858255566404
+    },
+    {
+      "path": "b_kink",
+      "shape": [
+        384,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 430.6566005619684,
+      "sum_abs": 1381.8531499414821,
+      "weighted_sum": 1012.4845730817681
+    },
+    {
+      "path": "leg_next",
+      "shape": [
+        384
+      ],
+      "dtype": "|b1",
+      "nonfinite": 0,
+      "sha256": "8a4182b4e5b528ef25f394fc833e361b9e05f47f3703640b2899b0e044165ceb"
+    },
+    {
+      "path": "normal_bc_clean",
+      "shape": [
+        384,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 388.6484273911652,
+      "sum_abs": 411.2165391768059,
+      "weighted_sum": 580.652071405
+    },
+    {
+      "path": "control_edge_step",
+      "shape": [
+        24
+      ],
+      "dtype": "|b1",
+      "nonfinite": 0,
+      "sha256": "5d2a5a527560198c6cd7365ce83498e38899fa06def8b45d4d12077d22b2ced4"
+    }
+  ],
+  "single": [
+    {
+      "path": "a",
+      "shape": [
+        384,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 236.89348210124047,
+      "sum_abs": 1363.4924606561358,
+      "weighted_sum": 721.7034064733577
+    },
+    {
+      "path": "b",
+      "shape": [
+        384,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 412.8724073636748,
+      "sum_abs": 1363.4924606561358,
+      "weighted_sum": 985.8631071394493
+    },
+    {
+      "path": "a_te",
+      "shape": [
+        384,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 507.8357216126037,
+      "sum_abs": 1650.742145847796,
+      "weighted_sum": 1127.0207431834137
+    },
+    {
+      "path": "b_te",
+      "shape": [
+        384,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 683.8146516155471,
+      "sum_abs": 1650.7421458477959,
+      "weighted_sum": 1389.2036281088876
+    },
+    {
+      "path": "cp",
+      "shape": [
+        384,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 341.8797069444395,
+      "sum_abs": 1380.7431102743694,
+      "weighted_sum": 880.067426358396
+    },
+    {
+      "path": "normal_bc",
+      "shape": [
+        384,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 393.99776071988424,
+      "sum_abs": 416.478415150667,
+      "weighted_sum": 588.7682384900384
+    },
+    {
+      "path": "panel_strip",
+      "shape": [
+        384
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "24e4701fa89d113162a504e7371696311f6e7cb3dab75de02eb73343ece44599"
+    },
+    {
+      "path": "panel_mirror",
+      "shape": [
+        384
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "3cf3c9388d14654a34450a182edb1a37be0344e322add3baa48c422650224c26"
+    },
+    {
+      "path": "panel_length",
+      "shape": [
+        384
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 35.3846863686327,
+      "sum_abs": 35.3846863686327,
+      "weighted_sum": 53.076191742334125
+    },
+    {
+      "path": "strip_surface",
+      "shape": [
+        24
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "5d89f056865052bcb89c910d2d62872e029fb273c3db03f8968a52a41593c1b5"
+    },
+    {
+      "path": "le_left",
+      "shape": [
+        24,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": -2.5283675321485486,
+      "sum_abs": 67.79535019549697,
+      "weighted_sum": 19.245150896033266
+    },
+    {
+      "path": "le_right",
+      "shape": [
+        24,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 8.472071230883365,
+      "sum_abs": 67.79535019549695,
+      "weighted_sum": 35.90513601671077
+    },
+    {
+      "path": "te_left",
+      "shape": [
+        24,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 31.739732600787733,
+      "sum_abs": 103.17138411548726,
+      "weighted_sum": 70.2748779625972
+    },
+    {
+      "path": "te_right",
+      "shape": [
+        24,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 42.738415725971684,
+      "sum_abs": 103.17138411548726,
+      "weighted_sum": 86.65983475309865
+    },
+    {
+      "path": "qc_mid",
+      "shape": [
+        24,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 11.704005462860938,
+      "sum_abs": 76.53050071479706,
+      "weighted_sum": 40.54739016917328
+    },
+    {
+      "path": "dl",
+      "shape": [
+        24,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 11.0,
+      "sum_abs": 11.326472378449894,
+      "weighted_sum": 16.58423928500864
+    },
+    {
+      "path": "chord",
+      "shape": [
+        24
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 35.3846863686327,
+      "sum_abs": 35.3846863686327,
+      "weighted_sum": 53.07702955294906
+    },
+    {
+      "path": "twist",
+      "shape": [
+        24
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.23715740194604873,
+      "sum_abs": 0.5148387705942667,
+      "weighted_sum": 0.3557361029190731
+    },
+    {
+      "path": "width",
+      "shape": [
+        24
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 11.004843670579366,
+      "sum_abs": 11.004843670579366,
+      "weighted_sum": 16.507265505869047
+    },
+    {
+      "path": "area",
+      "shape": [
+        24
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 16.487256699195264,
+      "sum_abs": 16.487256699195264,
+      "weighted_sum": 24.7308850487929
+    },
+    {
+      "path": "chord_dir",
+      "shape": [
+        24,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 23.756869114208413,
+      "sum_abs": 24.522973034945842,
+      "weighted_sum": 35.29389388375431
+    },
+    {
+      "path": "normal",
+      "shape": [
+        24,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 24.22046006008779,
+      "sum_abs": 25.20992980041698,
+      "weighted_sum": 36.484678713531345
+    },
+    {
+      "path": "normal_bc_strip",
+      "shape": [
+        24,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 24.22046006008779,
+      "sum_abs": 25.20992980041698,
+      "weighted_sum": 36.484678713531345
+    },
+    {
+      "path": "a0",
+      "shape": [
+        24
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 150.79644737231007,
+      "sum_abs": 150.79644737231007,
+      "weighted_sum": 226.1946710584651
+    },
+    {
+      "path": "alpha_L0",
+      "shape": [
+        24
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.0,
+      "sum_abs": 0.0,
+      "weighted_sum": 0.0
+    },
+    {
+      "path": "Cd0",
+      "shape": [
+        24
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.0,
+      "sum_abs": 0.0,
+      "weighted_sum": 0.0
+    },
+    {
+      "path": "Cm0",
+      "shape": [
+        24
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.0,
+      "sum_abs": 0.0,
+      "weighted_sum": 0.0
+    },
+    {
+      "path": "strip_mirror",
+      "shape": [
+        24
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "f88c136ae4d26b649907f9fe3e934eb931a9f007ab22eafead26681cf5058fb3"
+    },
+    {
+      "path": "strip_is_right",
+      "shape": [
+        24
+      ],
+      "dtype": "|b1",
+      "nonfinite": 0,
+      "sha256": "092e745ec7b393aa548c4ae8e2ac1a19daa6afaf4870b3535531db90286ce882"
+    },
+    {
+      "path": "eta",
+      "shape": [
+        24
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 0.0,
+      "sum_abs": 11.783361590538195,
+      "weighted_sum": 4.33182561947166
+    },
+    {
+      "path": "cp_frac",
+      "shape": [
+        24
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 12.0,
+      "sum_abs": 12.0,
+      "weighted_sum": 18.331639858987014
+    },
+    {
+      "path": "strip_core_group",
+      "shape": [
+        24
+      ],
+      "dtype": "<i8",
+      "nonfinite": 0,
+      "sha256": "5d89f056865052bcb89c910d2d62872e029fb273c3db03f8968a52a41593c1b5"
+    },
+    {
+      "path": "geometric_camber",
+      "shape": [
+        24
+      ],
+      "dtype": "|b1",
+      "nonfinite": 0,
+      "sha256": "5b8b4d29020ea5b1bc427c40a0cab2bf944be057ec482110f1d12b68008cd286"
+    },
+    {
+      "path": "a_kink",
+      "shape": [
+        384,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 254.58201742968987,
+      "sum_abs": 1381.7568832597203,
+      "weighted_sum": 748.2456549181361
+    },
+    {
+      "path": "b_kink",
+      "shape": [
+        384,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 430.56037635686454,
+      "sum_abs": 1381.7568832597203,
+      "weighted_sum": 1012.3344430242305
+    },
+    {
+      "path": "leg_next",
+      "shape": [
+        384
+      ],
+      "dtype": "|b1",
+      "nonfinite": 0,
+      "sha256": "8a4182b4e5b528ef25f394fc833e361b9e05f47f3703640b2899b0e044165ceb"
+    },
+    {
+      "path": "normal_bc_clean",
+      "shape": [
+        384,
+        3
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 388.65299632353833,
+      "sum_abs": 411.2211026627494,
+      "weighted_sum": 580.6589519901422
+    },
+    {
+      "path": "control_edge_step",
+      "shape": [
+        24
+      ],
+      "dtype": "|b1",
+      "nonfinite": 0,
+      "sha256": "5d2a5a527560198c6cd7365ce83498e38899fa06def8b45d4d12077d22b2ced4"
+    }
+  ]
+}
