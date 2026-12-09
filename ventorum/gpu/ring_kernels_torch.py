@@ -221,12 +221,12 @@ def _build(precision: str) -> SimpleNamespace:  # noqa: C901 - one closure per p
         with_images(fn, P, img_mode, gk, go, n, m, 3, out, N)
 
     @KT._torch_kernel
-    def steady_wake_vel(dim, P, Ph, Pl, tl, tlh, tll, tr, trh, trl, wd, rc2, rc_is_2d, img_mode, gk, go, outT):
+    def steady_wake_vel(dim, P, Ph, Pl, tl, tlh, tll, tr, trh, trl, wd, wdh, wdl, rc2, rc_is_2d, img_mode, gk, go, outT):
         with torch.no_grad():
             steady_eval(P, tl, tr, wd, rc2, rc_is_2d, img_mode, gk, go, int(dim[0]), int(dim[1]), outT)
 
     @KT._torch_kernel
-    def steady_wake_normal(dim, P, Ph, Pl, N, tl, tlh, tll, tr, trh, trl, wd, rc2, rc_is_2d, img_mode, gk, go,
+    def steady_wake_normal(dim, P, Ph, Pl, N, tl, tlh, tll, tr, trh, trl, wd, wdh, wdl, rc2, rc_is_2d, img_mode, gk, go,
                            outT):
         with torch.no_grad():
             steady_eval(P, tl, tr, wd, rc2, rc_is_2d, img_mode, gk, go, int(dim[0]), int(dim[1]), outT, N)

@@ -331,8 +331,9 @@ class DeviceLattice:
         # All panels of a strip with leg nodes take the node path of the
         # kernels (a straight leg has a zero aft segment there). Their legs
         # lie on the oblique lines of the deflected flap, so the float32
-        # kernels compute their cross products as compensated products of
-        # the float32 pairs (see ventorum.gpu.compensated).
+        # Warp kernels compute their cross products as compensated products
+        # of the float32 pairs (see ventorum.gpu.compensated); the float32
+        # PyTorch kernels compute them in float64.
         kink = np.isin(lattice.panel_strip, lattice.panel_strip[kink])
         # A lattice without leg nodes gets the kernel set without the node
         # code (the same arithmetic for its straight legs, fewer registers).

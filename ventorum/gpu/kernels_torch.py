@@ -126,10 +126,16 @@ class _Struct:
 
 
 class Sources(_Struct):
-    """The panels as sources: the fields of the Warp struct ``Sources`` (see :mod:`ventorum.gpu.kernels`)."""
+    """The panels as sources: the fields of the Warp struct ``Sources`` (see :mod:`ventorum.gpu.kernels`).
+
+    The float32 pairs ``Bh`` to ``BEl`` are inputs of the compensated cross
+    products of the Warp float32 kernels. These kernels do not read them:
+    they compute the collinearity-sensitive cross product in float64.
+    """
 
     _fields = ("A", "B", "ATE", "BTE", "Ah", "Al", "r0b", "r0a", "r0t", "rc2", "group", "n_kink", "kink", "AK",
-               "BK", "r0ka", "r0kb", "r0ta", "r0tb", "n_chain", "nxt", "AE", "BE")
+               "BK", "r0ka", "r0kb", "r0ta", "r0tb", "n_chain", "nxt", "AE", "BE",
+               "Bh", "Bl", "AKh", "AKl", "BKh", "BKl", "AEh", "AEl", "BEh", "BEl")
 
 
 class Points(_Struct):
