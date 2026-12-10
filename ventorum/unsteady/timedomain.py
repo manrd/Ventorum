@@ -1488,9 +1488,8 @@ class _ControlRig:
                 continue
             val = float(ctrl_vals[cname])
             rate = float(ctrl_rates.get(cname, 0.0))
-            dd = val - d0_arr
-            dd_step[:, 0] += c_arr[:, 0] * dd
-            dd_step[:, 1] += c_arr[:, 1] * dd
+            dd_step[:, 0] += c_arr[:, 0] * (val - d0_arr[:, 0])
+            dd_step[:, 1] += c_arr[:, 1] * (val - d0_arr[:, 1])
             rate_step[:, 0] += c_arr[:, 0] * rate
             rate_step[:, 1] += c_arr[:, 1] * rate
         return dd_step, rate_step
@@ -1707,12 +1706,18 @@ def _validate_control_names_and_extract_coefs(
     # aircraft: two surfaces can have the same name (the default "Wing").
     delta0_by_surf: dict[tuple[object, str], float] = {}
     delta0_by_name: dict[str, float] = {}
+    # (surface, name) keys of two or more physical controls with different
+    # built deflections: one value per key cannot hold their baseline.
+    mixed_keys: set[tuple[object, str]] = set()
     for entry in info_list:
         cname = str(entry["name"])
         skey = entry.get("surface_index", str(entry["surface"]))
         mode_by_name.setdefault(cname, set()).add(str(entry["mode"]))
-        delta0_by_surf[(skey, cname)] = float(entry["deflection_rad"])
-        delta0_by_name[cname] = float(entry["deflection_rad"])
+        d0 = float(entry["deflection_rad"])
+        if (skey, cname) in delta0_by_surf and delta0_by_surf[(skey, cname)] != d0:
+            mixed_keys.add((skey, cname))
+        delta0_by_surf[(skey, cname)] = d0
+        delta0_by_name[cname] = d0
 
     for raw_name in control_names:
         if not isinstance(raw_name, str) or raw_name not in known_names:
@@ -1735,13 +1740,16 @@ def _validate_control_names_and_extract_coefs(
     n_s = rings.n_strips
     hinge_of = np.asarray(flap_field["hinge"], dtype=np.float64)
     coef_map = flap_field["coef"]
+    built_map = flap_field.get("built", {})
 
+    # The baseline d0 [rad] is given per strip edge, shape (n_strips, 2).
     ctrl_strip_coefs: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     for cname in control_names:
         c_arr_raw = coef_map.get(cname)
         c_arr = np.zeros((n_s, 2), dtype=np.float64)
-        d0_arr = np.zeros(n_s, dtype=np.float64)
+        d0_arr = np.zeros((n_s, 2), dtype=np.float64)
         if c_arr_raw is not None:
+            built = built_map.get(cname)
             for s in range(n_s):
                 if not np.isfinite(hinge_of[s]):
                     continue
@@ -1749,11 +1757,21 @@ def _validate_control_names_and_extract_coefs(
                 surf_name = lattice.surfaces[s_idx].name
                 c_arr[s, 0] = float(c_arr_raw[s, 0])
                 c_arr[s, 1] = float(c_arr_raw[s, 1])
-                if not increments:
-                    d0 = delta0_by_surf.get((s_idx, cname))
-                    if d0 is None:
-                        d0 = delta0_by_surf.get((surf_name, cname), delta0_by_name[cname])
-                    d0_arr[s] = d0
+                if increments:
+                    continue
+                if ((s_idx, cname) in mixed_keys or (surf_name, cname) in mixed_keys) and built is not None:
+                    # Two physical controls share this name with different
+                    # built deflections: the baseline of each strip edge is
+                    # its built angle over its coefficient, so that
+                    # coef * (value - d0) = coef * value - built angle.
+                    for side in (0, 1):
+                        if c_arr[s, side] != 0.0:
+                            d0_arr[s, side] = float(built[s, side]) / c_arr[s, side]
+                    continue
+                d0 = delta0_by_surf.get((s_idx, cname))
+                if d0 is None:
+                    d0 = delta0_by_surf.get((surf_name, cname), delta0_by_name[cname])
+                d0_arr[s, :] = d0
         ctrl_strip_coefs[cname] = (c_arr, d0_arr)
 
     return hinge_of, ctrl_strip_coefs, delta0_by_name
@@ -1847,10 +1865,9 @@ def _build_control_rig(
             cr = float(c_arr[s, 1])
             if cl == 0.0 and cr == 0.0:
                 continue
-            dd = arr - float(d0_arr[s])
             dt_c = ctrl_dots[cname]
-            dd_edges[:, s, 0] += cl * dd
-            dd_edges[:, s, 1] += cr * dd
+            dd_edges[:, s, 0] += cl * (arr - float(d0_arr[s, 0]))
+            dd_edges[:, s, 1] += cr * (arr - float(d0_arr[s, 1]))
             rate_edges[:, s, 0] += cl * dt_c
             rate_edges[:, s, 1] += cr * dt_c
 

@@ -55,6 +55,10 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- `time_response` and the other time marches give the right loads when two physical
+  controls on one surface share a name and have different built deflections. Before, the
+  last control in the list set the baseline of both, so the result depended on the order.
+
 - The agent work estimate of a harmonic call in ground effect includes the image work
   that grows with the chordwise panel count. It was up to 10 % below the counted work for a
   short wake, so a call near the work budget could pass with an understated cost.

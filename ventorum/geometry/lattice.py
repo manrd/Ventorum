@@ -2580,6 +2580,10 @@ def _build_lattice(
                     far[s, side] = (q, 1 - jq)
                     break
         coef: dict[str, np.ndarray] = {}
+        # Built angle of each control name at each strip edge [rad]: the sum
+        # of f times the deflection of each physical control of that name.
+        # Two controls can share a name with different built deflections.
+        built: dict[str, np.ndarray] = {}
         edge_hinge = np.asarray(strip_edge_hinge_all, dtype=float)
         far_hinge = np.repeat(hinge_of[:, None], 2, axis=1)
         for s in range(n_strips):
@@ -2612,6 +2616,7 @@ def _build_lattice(
                 for c, f in terms:
                     angle[s, side] += f * c.deflection
                     coef.setdefault(c.name, np.zeros((n_strips, 2)))[s, side] += f
+                    built.setdefault(c.name, np.zeros((n_strips, 2)))[s, side] += f * c.deflection
             d_l, d_r = angle[s]
             edge_turn[s] = (ax_l, d_l, ax_r, d_r, h)
             f_cp = float(cat["frac"][s])
@@ -2692,7 +2697,8 @@ def _build_lattice(
                 hinge_off |= common_off
             _slit_notes(hinge_of, angle, strip_surf, ends, coincident, le_l, le_r, surfaces,
                         strip_flap_name_all, strip_flap_nominal_all, mesh_warnings, edge_hinge)
-            flap_field = {"hinge": hinge_of, "angle": angle, "coef": coef, "partner": partner, "far": far,
+            flap_field = {"hinge": hinge_of, "angle": angle, "coef": coef, "built": built,
+                          "partner": partner, "far": far,
                           "strip_angle": angle[:, 0] + frac_s * (angle[:, 1] - angle[:, 0]),
                           "hinge_x_c": np.asarray(strip_flap_nominal_all, dtype=float),
                           "hinge_off": hinge_off}
