@@ -1952,6 +1952,32 @@ class _PanelCoupling:
         self.negative_started = False
         self.last_factorization_count = 0
 
+    @staticmethod
+    def _metadata_lattice(aircraft, settings):
+        """Return the lattice of one chordwise panel that holds the strip metadata."""
+        from ventorum.geometry import lattice_cache
+        from ventorum.geometry.lattice import _build_lattice
+
+        metadata_settings = dataclasses.replace(settings, n_chord=1)
+        chord_spacing = metadata_settings.chord_spacing
+        key = lattice_cache.lattice_key(aircraft, metadata_settings, "vlm", 1, chord_spacing)
+        return lattice_cache.get_or_build(key, lambda: _build_lattice(
+            aircraft, metadata_settings, n_chord=1, chord_spacing=chord_spacing,
+        ))
+
+    def mirror_differs(self, aircraft, settings):
+        """Return True when a strip and its mirror strip get different polar entries.
+
+        The half mesh resolves the right strips only and mirrors their
+        state, so the panel solver must use the full mesh in that case, as
+        the lattice coupling does (:meth:`_StripPolars.mirror_differs`).
+        The panel solver calls this before it chooses the mesh.
+        """
+        if not isinstance(self.polars, dict):
+            return False
+        lattice = self._metadata_lattice(aircraft, settings)
+        return _StripPolars(self.polars, aircraft).mirror_differs(lattice)
+
     def prepare(self, solver, geometry, aircraft, settings, conditions):
         """Prepare strip metadata and 2D Morino references before assembly."""
         import scipy.sparse
@@ -1964,16 +1990,8 @@ class _PanelCoupling:
         # Spanwise panel count of the error model: the smallest per-semi-span count of the surfaces, as
         # in the inviscid 3D panel solve.
         self.n_span = min(int(s.n_panels or settings.n_panels) for s in aircraft.surfaces)
-        from ventorum.geometry import lattice_cache
-        from ventorum.geometry.lattice import _build_lattice
-
         # The panel solver has checked this geometry and its own mesh rules.
-        metadata_settings = dataclasses.replace(settings, n_chord=1)
-        chord_spacing = metadata_settings.chord_spacing
-        key = lattice_cache.lattice_key(aircraft, metadata_settings, "vlm", 1, chord_spacing)
-        self.lattice = lattice_cache.get_or_build(key, lambda: _build_lattice(
-            aircraft, metadata_settings, n_chord=1, chord_spacing=chord_spacing,
-        ))
+        self.lattice = self._metadata_lattice(aircraft, settings)
         self.strips = (np.flatnonzero(self.lattice.strip_is_right) if solver.mesh.half
                        else np.arange(self.lattice.n_strips))
         self.maps = []

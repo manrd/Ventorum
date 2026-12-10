@@ -81,6 +81,18 @@ class _ReferencePolar(LinearAirfoil):
         return self.cm[0] + self.cm[1] * co**2 + self.cm[2] * co * si + self.cm[3] * si**2
 
 
+def _reference_polars(refs, cm=None):
+    """Return a polar dict with one _ReferencePolar per reference curve.
+
+    A strip and its mirror strip share one curve, so they get the same
+    polar object. The coupling then keeps the half mesh, as for the
+    inviscid solve that the tests compare with (different polar objects on
+    the two halves make the coupling solve the full mesh).
+    """
+    shared = {}
+    return {i: shared.setdefault(id(curve), _ReferencePolar(curve, cm)) for i, curve in enumerate(refs)}
+
+
 def _solve(polar=None, *, wing=None, settings=None, conditions=None, **kwargs):
     return solve_viscous(
         _wing() if wing is None else wing,
@@ -191,7 +203,7 @@ def test_identity_polar_gives_zero_correction(monkeypatch):
     # (test_same_mesh_polar_gives_the_mesh_error_correction).
     captured = _capture_references(monkeypatch)
     _solve()
-    polars = {i: _ReferencePolar(curve) for i, curve in enumerate(captured["refs"])}
+    polars = _reference_polars(captured["refs"])
     result = _solve(polars)
     inv = make_solver("panel3d").solve(_wing(), _condition(), _settings())
     assert result.converged
@@ -526,7 +538,7 @@ def test_identity_moment_preserves_all_loads(monkeypatch):
     wing = _wing(shape="2412")
     captured = _capture_references(monkeypatch)
     _solve(wing=wing)
-    polars = {i: _ReferencePolar(curve, cm) for i, curve in enumerate(captured["refs"])}
+    polars = _reference_polars(captured["refs"], cm)
     result = _solve(polars, wing=wing)
     inv = make_solver("panel3d").solve(wing, _condition(), _settings())
     assert result.converged
@@ -602,7 +614,7 @@ def test_coupled_moment_arm_is_the_panel_area_centroid(monkeypatch):
     settings = _settings()
     captured = _capture_references(monkeypatch)
     _solve(wing=wing, conditions=condition, settings=settings)
-    polars = {i: _ReferencePolar(curve) for i, curve in enumerate(captured["refs"])}
+    polars = _reference_polars(captured["refs"])
 
     forces = []
     original = post.integrate_forces_and_moments

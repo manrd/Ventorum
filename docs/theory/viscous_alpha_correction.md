@@ -478,6 +478,12 @@ therefore different factorizations. Free-air sweeps share one body LU.
 The viscous call owns its solver for the sweep; it does not share an
 inviscid solver from the global cache.
 
+When a polar dict gives a strip and its mirror strip different polars,
+`solve_viscous` uses the full mesh, also with `use_symmetry=True`: the half
+mesh resolves the right strips only and would give their polars to the
+left strips. The vortex-lattice and lifting-line couplings use the full
+system in the same case (`tests/test_viscous_asymmetric_strip_polars.py`).
+
 A direct `PanelSolver` call with viscous strips on a half mesh rejects
 asymmetric flow. Use a full mesh for that flow. Only symmetric half-mesh
 responses or full-mesh responses are stored. The pressure-response cache

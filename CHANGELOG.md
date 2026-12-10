@@ -55,6 +55,12 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The viscous 3D panel coupling uses the full mesh when a polar dict gives a strip and
+  its mirror strip different polars. Before, the automatic symmetry chose the half mesh
+  from the geometry and the flight condition only, and the left strips silently got the
+  polars of the right strips (CL 0.386 instead of 0.287 in a test case). The vortex-lattice
+  and lifting-line couplings already used the full system in this case.
+
 - The viscous 3D panel coupling (`solve_viscous(..., model="panel3d")`) adds the moment
   of the profile-drag force to `Cl`, `Cm` and `Cn`. The force of each strip acts along the
   free stream at the strip quarter chord, as in the lattice loads. Before, the profile drag
