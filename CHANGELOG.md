@@ -55,6 +55,12 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The steady force and moment imbalance of `free_flight` and `free_flight_batch` are right
+  when two physical controls on one surface share a name and have different built
+  deflections. Before, the steady trim kept one built deflection per surface and name, so
+  the result depended on the list order (87 N in one case), and a command could give the
+  steady loads of the built geometry although one control changed.
+
 - `time_response` and the other time marches give the right loads when two physical
   controls on one surface share a name and have different built deflections. Before, the
   last control in the list set the baseline of both, so the result depended on the order.

@@ -495,10 +495,13 @@ def _make_steady_loads_fn(
         }
 
     base_loads = _loads_of(base)
+    # Built deflection [rad] of each physical control, keyed by surface index
+    # and control index. Two controls can share a surface name and a control
+    # name with different deflections, so a name key cannot hold them.
     geometry_deflection = {
-        (surf.name, cs.name): float(cs.deflection)
-        for surf in ac.surfaces
-        for cs in (getattr(surf, "controls", None) or [])
+        (i_surf, i_cs): (cs.name, float(cs.deflection))
+        for i_surf, surf in enumerate(ac.surfaces)
+        for i_cs, cs in enumerate(getattr(surf, "controls", None) or [])
     }
 
     def steady_loads(controls0: dict[str, float]) -> tuple[dict[str, float], str | None]:
@@ -506,7 +509,7 @@ def _make_steady_loads_fn(
         changed = {
             name: float(val)
             for name, val in controls0.items()
-            if any(cn == name and float(val) != d for (_, cn), d in geometry_deflection.items())
+            if any(cn == name and float(val) != d for cn, d in geometry_deflection.values())
         }
         if not changed:
             return base_loads, None
