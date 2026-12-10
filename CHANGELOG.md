@@ -55,6 +55,12 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- `AirfoilShape.max_thickness` and `AirfoilShape.max_camber` search over the chord of the
+  section (leading edge to trailing edge of its reference geometry) and give the station
+  as a chord fraction from the leading edge. Before, they searched x in [0, 1] of the
+  stored frame, so a section moved along x gave (0, 0). The values of a section with its
+  leading edge at the origin and a unit chord do not change.
+
 - The steady force and moment imbalance of `free_flight` and `free_flight_batch` are right
   when two physical controls on one surface share a name and have different built
   deflections. Before, the steady trim kept one built deflection per surface and name, so

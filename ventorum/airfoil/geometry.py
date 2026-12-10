@@ -444,35 +444,104 @@ class AirfoilShape:
         out = 0.5 * (yu + yl)
         return float(out[0]) if scalar else out
 
+    def _chord_search_stations(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Return the search stations of :meth:`max_thickness` and :meth:`max_camber`.
+
+        The stations run along x of the stored frame from the leading edge
+        to the trailing edge of the reference geometry
+        (:meth:`reference_geometry`). The shape is not rotated.
+
+        Returns
+        -------
+        fraction : numpy.ndarray
+            Chord fractions [-] from the leading edge, 2001 values in [0, 1].
+        x : numpy.ndarray
+            Stations [chord units] in the stored frame.
+        le : numpy.ndarray
+            Leading-edge point [chord units], shape (2,).
+        te : numpy.ndarray
+            Trailing-edge point [chord units], shape (2,).
+
+        Raises
+        ------
+        AirfoilGeometryError
+            If the leading edge and the trailing edge of the reference
+            geometry have the same x.
+        """
+        ref = self.reference_geometry()
+        le = np.array(ref.leading_edge, dtype=np.float64)
+        te = np.array(ref.trailing_edge, dtype=np.float64)
+        span = float(te[0] - le[0])
+        if span == 0.0:
+            raise AirfoilGeometryError(
+                "The leading edge and the trailing edge of the reference geometry have the same x: "
+                "the section has no chord along x."
+            )
+        fraction = np.linspace(0.0, 1.0, 2001)
+        return fraction, float(le[0]) + span * fraction, le, te
+
     def max_thickness(self) -> tuple[float, float]:
         """Return the largest thickness and its chord station.
+
+        The search runs along x of the stored frame over the chord of the
+        section: from the leading edge to the trailing edge of the reference
+        geometry (:meth:`reference_geometry`). Without a stored reference
+        geometry, these are the point farthest from the trailing-edge
+        midpoint and the trailing-edge midpoint. After :meth:`with_flap`,
+        they are those of the section before the deflection. The shape is
+        not rotated. A translated section (moved along x or y) gives the
+        same values as the section before the translation.
 
         Returns
         -------
         value : float
-            Largest thickness [chord units].
+            Largest thickness (upper y minus lower y) [chord units].
         x : float
-            Chord station of the largest thickness [-], in [0, 1].
+            Chord station of the largest thickness [-]: the x distance from
+            the leading edge over the x distance from the leading edge to
+            the trailing edge of the reference geometry, in [0, 1].
+
+        Raises
+        ------
+        AirfoilGeometryError
+            If the leading edge and the trailing edge of the reference
+            geometry have the same x.
         """
-        xfine = np.linspace(0.0, 1.0, 2001)
+        fraction, xfine, _, _ = self._chord_search_stations()
         t = np.asarray(self.thickness(xfine), dtype=float)
         k = int(np.argmax(t))
-        return float(t[k]), float(xfine[k])
+        return float(t[k]), float(fraction[k])
 
     def max_camber(self) -> tuple[float, float]:
         """Return the largest camber and its chord station.
 
+        The search runs along x of the stored frame over the chord of the
+        section, as in :meth:`max_thickness`. The camber is the mean of the
+        upper and lower y minus the y of the chord line (the straight line
+        from the leading edge to the trailing edge of the reference
+        geometry) at the same x. A translated section (moved along x or y)
+        gives the same values as the section before the translation.
+
         Returns
         -------
         value : float
-            Largest camber [chord units].
+            Largest camber above the chord line [chord units].
         x : float
-            Chord station of the largest camber [-], in [0, 1].
+            Chord station of the largest camber [-]: the x distance from
+            the leading edge over the x distance from the leading edge to
+            the trailing edge of the reference geometry, in [0, 1].
+
+        Raises
+        ------
+        AirfoilGeometryError
+            If the leading edge and the trailing edge of the reference
+            geometry have the same x.
         """
-        xfine = np.linspace(0.0, 1.0, 2001)
-        c = np.asarray(self.camber(xfine), dtype=float)
+        fraction, xfine, le, te = self._chord_search_stations()
+        chord_line = float(le[1]) + float(te[1] - le[1]) * fraction
+        c = np.asarray(self.camber(xfine), dtype=float) - chord_line
         k = int(np.argmax(c))
-        return float(c[k]), float(xfine[k])
+        return float(c[k]), float(fraction[k])
 
     def area(self) -> float:
         """Return the signed polygon area [chord^2] (positive counterclockwise)."""

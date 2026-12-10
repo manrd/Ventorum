@@ -120,6 +120,42 @@ def test_max_thickness_of_12_percent_section():
     assert x == pytest.approx(0.30, abs=2e-3)
 
 
+@pytest.mark.parametrize("shift, scale", [((2.0, 0.0), 1.0), ((-3.5, 0.7), 1.0), ((1.25, -0.4), 2.5)])
+def test_max_thickness_and_camber_of_a_moved_section(shift, scale):
+    """The extrema of a section moved along x are those of the normalized section.
+
+    Regression: the search ran over x in [0, 1] of the stored frame, so a
+    section moved along x gave (0, 0). The search runs over the chord of the
+    section, and the station is a fraction of the chord from the leading
+    edge. The values scale with the section; the stations do not.
+    """
+    base = AirfoilShape.naca("2412", n_points=101)
+    moved = AirfoilShape(name="moved", coords=base.coords * scale + np.array(shift))
+    t_base, xt_base = base.max_thickness()
+    c_base, xc_base = base.max_camber()
+    t_moved, xt_moved = moved.max_thickness()
+    c_moved, xc_moved = moved.max_camber()
+    assert t_base > 0.11 and c_base > 0.019
+    assert t_moved == pytest.approx(scale * t_base, rel=1e-12)
+    assert c_moved == pytest.approx(scale * c_base, rel=1e-10)
+    assert xt_moved == pytest.approx(xt_base, abs=1e-12)
+    assert xc_moved == pytest.approx(xc_base, abs=1e-12)
+    t_norm, xt_norm = moved.normalized().max_thickness()
+    assert t_norm == pytest.approx(t_base, rel=1e-12)
+    assert xt_norm == pytest.approx(xt_base, abs=1e-12)
+    # A flapped section keeps the chord of the section before the deflection
+    # (its stored reference geometry), also after a translation.
+    flapped = base.with_flap(0.75, 20.0)
+    moved_flap = AirfoilShape(name="moved flap", coords=flapped.coords * scale + np.array(shift),
+                              reference=flapped.reference.mapped(-np.array(shift) / scale, np.eye(2), 1.0 / scale))
+    for method in ("max_thickness", "max_camber"):
+        value, station = getattr(moved_flap, method)()
+        value_ref, station_ref = getattr(flapped, method)()
+        assert value == pytest.approx(scale * value_ref, rel=1e-9)
+        assert station == pytest.approx(station_ref, abs=1e-12)
+    assert flapped.max_camber()[1] < 0.5
+
+
 def test_figure_eight_fails_validate():
     t = np.linspace(0.0, 2.0 * np.pi, 40, endpoint=False)
     x = 0.5 + 0.5 * np.sin(t)
