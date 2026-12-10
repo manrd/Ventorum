@@ -709,3 +709,41 @@ def test_profile_drag_force_adds_its_moment_about_the_reference_point():
     np.testing.assert_allclose(actual, expected, rtol=1e-9, atol=1e-13)
     assert dragged.totals.CDp == pytest.approx(0.02 * np.sum(area) / 8.0, rel=1e-12)
     assert dragged.totals.CL == pytest.approx(clean.totals.CL, rel=1e-12)
+
+
+def test_mirrored_one_sided_surface_is_the_reflection_of_its_original():
+    """A one-sided surface and its exact y mirror give reflected viscous panel results.
+
+    Each physical strip keeps its polar: the polar dict of the mirror is
+    reversed, because the strips of a mirrored surface run from the tip to
+    the root. Reflection keeps CL, CDi, CDp and Cm and reverses Cl and Cn
+    (r x F with the axes of the theory manual). Before the fix the panel
+    strips of the mirror ran from the root to the tip, so the maps, areas
+    and polars of different physical strips were paired.
+    """
+    from ventorum.core.datatypes import Aircraft
+
+    wing = LiftingSurface(name="Wing", semi_span=4.0, is_symmetric=False, position=[0.0, 0.5, 0.0],
+                          spacing="uniform",
+                          sections=[WingSection(0.0, 1.0, shape="0012"), WingSection(1.0, 0.6, shape="0012")])
+    normal = LinearAirfoil(name="normal", a0=2 * np.pi, Cd0=0.01, Cm0=-0.02)
+    reduced = LinearAirfoil(name="reduced", a0=np.pi, Cd0=0.03, Cm0=-0.02)
+    physical = [normal, normal, reduced, reduced]
+    out = {}
+    for mirror in (False, True):
+        surface = wing.mirrored() if mirror else wing.clone()
+        aircraft = Aircraft(surfaces=[surface], ref_point=[0.25, 0.0, 0.0], S_ref=3.2, b_ref=4.0, c_ref=0.8)
+        polars = dict(enumerate(physical[::-1] if mirror else physical))
+        out[mirror] = _solve(polars, wing=aircraft, conditions=FlightCondition(V_inf=25.0, alpha=0.06),
+                             settings=_settings(n_panels=4, n_chord=6))
+    right, left = out[False], out[True]
+    assert right.converged and left.converged
+    for key, sign in (("CL", 1), ("CDi", 1), ("CDp", 1), ("Cm", 1), ("Cl", -1), ("Cn", -1)):
+        assert getattr(left.totals, key) == pytest.approx(sign * getattr(right.totals, key), rel=0, abs=1e-10)
+    a, b = right.spanwise[0], left.spanwise[0]
+    np.testing.assert_allclose(b.y, -a.y[::-1], rtol=0, atol=1e-12)
+    for key in ("alpha_eff", "Cl", "Cd_profile", "Cm_section"):
+        np.testing.assert_allclose(getattr(b, key), getattr(a, key)[::-1], rtol=0, atol=1e-10, err_msg=key)
+    for key in ("alpha_eff", "cd_profile", "strip_area", "cl_polar", "delta"):
+        np.testing.assert_allclose(left.details[key], right.details[key][::-1], rtol=0, atol=1e-10,
+                                   err_msg=key)

@@ -1965,6 +1965,20 @@ class _PanelCoupling:
             aircraft, metadata_settings, n_chord=1, chord_spacing=chord_spacing,
         ))
 
+    @staticmethod
+    def _strip_order(meta, n):
+        """Return the permutation from the lattice strip order to the panel map order of one side.
+
+        The panel map of one side runs from the root to the tip. The
+        lattice strips of a one-sided ``mirror_y`` surface run from the tip
+        to the root (y increasing, as on the left half of a symmetric
+        surface). Thus strip k of such a surface has the map n - 1 - k.
+        The other surfaces keep the order.
+        """
+        if meta.get("mirror_y", False):
+            return np.arange(n)[::-1]
+        return np.arange(n)
+
     def mirror_differs(self, aircraft, settings):
         """Return True when a strip and its mirror strip get different polar entries.
 
@@ -1997,9 +2011,10 @@ class _PanelCoupling:
         self.maps = []
         areas = []
         for (right, left), meta in zip(geometry.strip_maps, geometry.geom_meta):
-            self.maps.extend((left or []) + right)
+            order = self._strip_order(meta, len(right))
+            self.maps.extend((left or []) + [right[k] for k in order])
             areas.extend(np.concatenate([meta["area"][::-1], meta["area"]])
-                         if left is not None else meta["area"])
+                         if left is not None else np.asarray(meta["area"])[order])
         self.area = np.asarray(areas)
         self.slope, self.zero, self.moment, self.curves = _panel_section_lines(
             geometry.mesh, self.maps, self.lattice, self.strips, curves=True,
@@ -2012,7 +2027,10 @@ class _PanelCoupling:
                            for sec in s.sections] for s in aircraft.surfaces]
         fine = _build_geometry(aircraft, settings, section_coords, SECTION_REFERENCE_PANELS, "cosine",
                                solver.mesh.half, settings.panel_scale_root_thickness)
-        self.reference_maps = [ids for right, left in fine.strip_maps for ids in (left or []) + right]
+        self.reference_maps = [
+            ids for (right, left), meta in zip(fine.strip_maps, fine.geom_meta)
+            for ids in (left or []) + [right[k] for k in self._strip_order(meta, len(right))]
+        ]
         self.reference_mesh = fine.mesh
         self.reference_memo = {}
         # No thin-airfoil flap offset: the converged and the same-mesh

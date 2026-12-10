@@ -55,6 +55,13 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The viscous 3D panel coupling gives each strip of a one-sided `mirror_y` surface its own
+  panels, area, 2D section reference and polar. The panel strips of such a surface run from
+  the root to the tip and the lattice strips from the tip to the root; the coupling paired
+  them in the wrong order. Before, the exact mirror image of a one-sided wing changed CL,
+  CDi, Cm, Cl and Cn (Cl by about 0.016 in a test case) and reported the effective angles in
+  the wrong strip order. Now the mirror gives the reflected result to round-off.
+
 - The viscous 3D panel coupling uses the full mesh when a polar dict gives a strip and
   its mirror strip different polars. Before, the automatic symmetry chose the half mesh
   from the geometry and the flight condition only, and the left strips silently got the
