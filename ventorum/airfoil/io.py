@@ -95,8 +95,11 @@ def parse_airfoil(text: str, name: str | None = None) -> AirfoilShape:
                 f"Cannot parse airfoil {header!r}: fewer than 3 points (no data lines)."
             )
         second_values = _numbers(data_lines[0][1])
+        # The same structural check as for a file without a name line: a
+        # shifted Selig section can start with a point whose coordinates
+        # are both above 1, so the size of the values alone is not enough.
         if second_values is not None and len(second_values) == 2:
-            if second_values[0] > 1.0 and second_values[1] > 1.0:
+            if _is_lednicer_counts(second_values, len(data_lines) - 1):
                 return _parse_lednicer(header, data_lines, name)
     coords = _parse_point_lines(data_lines, header)
     if coords.shape[0] < 3:

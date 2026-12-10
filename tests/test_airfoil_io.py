@@ -243,3 +243,19 @@ def test_problems_non_monotonic_note_is_not_an_error():
     found = shape.problems()
     assert found == ["note: non-monotonic x on the upper surface"]
     shape.validate()
+
+
+def test_named_shifted_section_round_trips(tmp_path):
+    """Regression: a named Selig file whose first point has both coordinates above 1 was read as Lednicer.
+
+    The name-line branch tested only the size of the first two values; it
+    now uses the same structural count test as a file without a name.
+    """
+    from ventorum.airfoil import AirfoilShape, read_airfoil, write_selig
+
+    base = AirfoilShape.naca("2412", n_points=41)
+    shifted = AirfoilShape(name="shifted", coords=base.coords + np.array([3.0, 2.0]))
+    path = tmp_path / "shifted.dat"
+    write_selig(shifted, path, precision=12)
+    back = read_airfoil(path)
+    np.testing.assert_allclose(back.coords, shifted.coords, atol=1e-11, rtol=0)

@@ -55,6 +55,10 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- `read_airfoil` reads a named Selig file whose first point has both coordinates
+  above 1 (a shifted section written by `write_selig`). Before, it took that point for
+  Lednicer counts and refused the file.
+
 - The AVL output parsers of the validation tools refuse a number with an incomplete
   exponent (for example `1.234E-` in a truncated file). Before, they read its first digits.
 
