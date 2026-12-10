@@ -2284,7 +2284,17 @@ class _PanelCoupling:
                 sw.Cm_section = sw.Cm_section + delta_cm[ids] * axis[ids, 1]
                 sw.alpha_eff = av[ids]
                 sw.alpha_i = res.condition.alpha - sw.alpha_eff
+                sw.Cd_profile = np.array(cd_full[ids], dtype=float)
             moment = np.sum((area * chord * delta_cm)[:, None] * axis, axis=0) / aircraft.S_ref
+            # Profile drag of each strip: a force along the free stream at
+            # the strip quarter chord, as in the lattice loads (Katz and
+            # Plotkin 2001, chapter 12). Its moment r x F about the moment
+            # reference point is added in full. Units: m^2 per unit q,
+            # divided by S_ref below.
+            drag_dir = freestream_direction(res.condition.alpha, res.condition.beta)
+            profile_force = (area * cd_full)[:, None] * drag_dir[None, :]
+            arm = self.lattice.qc_mid - np.asarray(solver.ref_point, dtype=float)[None, :]
+            moment = moment + np.sum(np.cross(arm, profile_force), axis=0) / aircraft.S_ref
             res.totals.Cl -= moment[0] / aircraft.b_ref
             res.totals.Cm += moment[1] / aircraft.c_ref
             res.totals.Cn -= moment[2] / aircraft.b_ref

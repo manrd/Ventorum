@@ -449,6 +449,14 @@ once per configuration. Corrected wake strengths supply the Trefftz drag.
 ### Profile drag, moment, and supported execution
 
 Profile drag is $\sum_j S_j C_{d,j}(\alpha_{v,j})/S_\mathrm{ref}$.
+The profile drag of strip $j$ is a force $q_\infty S_j C_{d,j}\,\mathbf d$
+along the free-stream direction $\mathbf d(\alpha, \beta)$. It acts at the
+quarter-chord point $\mathbf x_{qc,j}$ of the strip, as in the lattice loads
+([](forces_and_moments.md)). Its moment
+$(\mathbf x_{qc,j} - \mathbf x_\mathrm{ref}) \times \mathbf F_j$ about the
+moment reference point is added to `Cl`, `Cm` and `Cn` with the signs of
+the conventions. `SpanwiseResult.Cd_profile` holds $C_{d,j}$ of each strip
+(`tests/test_panel3d_viscous_coupling.py::test_profile_drag_force_adds_its_moment_about_the_reference_point`).
 The lumped section moment correction is
 
 $$\Delta C_{m,j}=C_{m,\mathrm{visc},j}(\alpha_{v,j})

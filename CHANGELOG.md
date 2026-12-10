@@ -55,6 +55,14 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The viscous 3D panel coupling (`solve_viscous(..., model="panel3d")`) adds the moment
+  of the profile-drag force to `Cl`, `Cm` and `Cn`. The force of each strip acts along the
+  free stream at the strip quarter chord, as in the lattice loads. Before, the profile drag
+  changed `CDp` only, so a moment reference point away from the quarter-chord line or an
+  unequal drag on the two wing halves gave wrong moments. `SpanwiseResult.Cd_profile` now
+  holds the strip profile drag; it was None. This changes the moments of viscous panel
+  results with profile drag.
+
 - `time_response` and the other time marches give the right loads when two physical
   controls on one surface share a name and have different built deflections. Before, the
   last control in the list set the baseline of both, so the result depended on the order.

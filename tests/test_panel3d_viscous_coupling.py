@@ -321,7 +321,12 @@ def test_profile_drag_and_moment():
     np.testing.assert_allclose(result.spanwise[0].Cm_section,
                                result.details["cm_section_pressure"] + correction, atol=1e-12)
     assert result.totals.CDp == pytest.approx(np.dot(area, polar.Cd(result.details["alpha_eff"])) / 8)
-    assert result.totals.Cm == pytest.approx(result.details["panel_result"].Cm + np.dot(area, correction) / 8)
+    # The profile drag acts along the free stream at the quarter chord (x = 0.25 m, z = 0)
+    # with the moment reference point at the origin: My = -0.25 m * D sin(alpha).
+    drag = np.dot(area, polar.Cd(result.details["alpha_eff"]))
+    profile_cm = -0.25 * drag * np.sin(result.condition.alpha) / 8
+    assert result.totals.Cm == pytest.approx(
+        result.details["panel_result"].Cm + np.dot(area, correction) / 8 + profile_cm)
 
 
 def test_gpu_request_refused():
@@ -654,3 +659,41 @@ def test_morino_section_line_exact_slope_and_newton_root(monkeypatch):
     assert abs(alpha0_fb - exact_root) < 1.0e-12
 
 
+
+
+def test_profile_drag_force_adds_its_moment_about_the_reference_point():
+    """The profile drag of each strip acts at its quarter chord along the free stream.
+
+    The lift polar is the same in both solves, so the coupled solution does
+    not change. Only the profile drag changes: Cl, Cm and Cn must change by
+    the moment ``r x F`` of the profile-drag force about the moment
+    reference point (Katz and Plotkin 2001, chapter 12), with the signs
+    Cl = -Mx / (q S b), Cm = My / (q S c), Cn = -Mz / (q S b). Before the
+    fix the moments did not change and ``Cd_profile`` was None.
+    """
+    from ventorum.core.datatypes import Aircraft
+
+    ref_point = np.array([0.1, 0.3, -0.5])
+    condition = _condition(alpha=4.0)
+    results = []
+    for cd0 in (0.0, 0.02):
+        aircraft = Aircraft(surfaces=[_wing()], ref_point=ref_point.copy())
+        results.append(_solve(LinearAirfoil(a0=5.0, Cd0=cd0), wing=aircraft, conditions=condition,
+                              settings=_settings(n_chord=6)))
+    clean, dragged = results
+    assert clean.converged and dragged.converged
+    sw = dragged.spanwise[0]
+    np.testing.assert_allclose(sw.Cd_profile, 0.02, rtol=0, atol=1e-15)
+    area = dragged.details["strip_area"]
+    # Rectangular wing of chord 1 m at the origin: quarter chord at x = 0.25 m, z = 0.
+    quarter_chord = np.column_stack([np.full(len(sw.y), 0.25), sw.y, np.zeros(len(sw.y))])
+    direction = np.array([np.cos(condition.alpha), 0.0, np.sin(condition.alpha)])
+    force = (area * 0.02)[:, None] * direction[None, :]  # per unit q [m^2]
+    moment = np.sum(np.cross(quarter_chord - ref_point, force), axis=0) / 8.0
+    expected = np.array([-moment[0] / 8.0, moment[1] / 1.0, -moment[2] / 8.0])
+    actual = np.array([dragged.totals.Cl - clean.totals.Cl, dragged.totals.Cm - clean.totals.Cm,
+                       dragged.totals.Cn - clean.totals.Cn])
+    assert np.max(np.abs(expected)) > 1e-3
+    np.testing.assert_allclose(actual, expected, rtol=1e-9, atol=1e-13)
+    assert dragged.totals.CDp == pytest.approx(0.02 * np.sum(area) / 8.0, rel=1e-12)
+    assert dragged.totals.CL == pytest.approx(clean.totals.CL, rel=1e-12)
