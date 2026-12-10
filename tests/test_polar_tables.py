@@ -153,3 +153,36 @@ def test_strip_section_data_do_not_depend_on_the_table_order():
     ref, new = strips(np.arange(a.size)), strips(order)
     np.testing.assert_allclose(new.Cd0, ref.Cd0, rtol=1e-14)
     np.testing.assert_allclose(new.Cm0, ref.Cm0, rtol=1e-14)
+
+
+def _list_or_array_table(offset, use_lists):
+    """Tabulated airfoil with angles [rad] and coefficients [-], as lists or arrays."""
+    args = dict(alpha=np.array([-0.1, 0.0, 0.1]), Cl_data=np.array([-0.6, 0.0, 0.6]) + offset,
+                Cd_data=np.full(3, 0.01), Cm_data=np.full(3, -0.03))
+    if use_lists:
+        args = {key: value.tolist() for key, value in args.items()}
+    return vt.TabulatedAirfoil(**args)
+
+
+def test_blend_and_solves_accept_list_tables():
+    """Regression: list tables passed validation but the spanwise blend called list.min().
+
+    The list and the array forms of the same tables must give the same blend
+    and the same solver results.
+    """
+    results = {}
+    for use_lists in (False, True):
+        root, tip = _list_or_array_table(0.0, use_lists), _list_or_array_table(0.1, use_lists)
+        blend = vt.blend_tabulated(root, tip, 0.5)
+        ac = vt.Aircraft(surfaces=[vt.LiftingSurface(semi_span=4.0, sections=[
+            vt.WingSection(y_frac=0.0, chord=1.0, airfoil=root),
+            vt.WingSection(y_frac=1.0, chord=1.0, airfoil=tip)])])
+        values = [blend.Cl(0.05)]
+        for solver in ("vlm", "linear", "fourier"):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                values.append(vt.analyze(ac, vt.FlightCondition(V_inf=30.0, alpha=0.05),
+                                         vt.SolverSettings(solver_type=solver, n_panels=8, n_chord=2)).totals.CL)
+        results[use_lists] = values
+    assert results[True] == results[False]
+    assert results[False][0] == pytest.approx(0.35, abs=1e-12)

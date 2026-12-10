@@ -198,8 +198,11 @@ def blend_tabulated(
     if not 0.0 <= weight <= 1.0:
         raise ValueError(f"weight={weight!r} [-] must be in [0, 1].")
     w = float(np.clip(weight, 0.0, 1.0))
-    a1_min, a1_max = float(af1.alpha.min()), float(af1.alpha.max())
-    a2_min, a2_max = float(af2.alpha.min()), float(af2.alpha.max())
+    # A table may hold its angles as a list or an array [rad]; the bounds use an array.
+    alpha1 = np.asarray(af1.alpha, dtype=float)
+    alpha2 = np.asarray(af2.alpha, dtype=float)
+    a1_min, a1_max = float(alpha1.min()), float(alpha1.max())
+    a2_min, a2_max = float(alpha2.min()), float(alpha2.max())
     a_min = max(a1_min, a2_min)
     a_max = min(a1_max, a2_max)
     if a_max <= a_min:
@@ -214,7 +217,7 @@ def blend_tabulated(
         )
     # Common grid: every tabulated point of both polars inside the range they
     # share (no resampling, so a peak at a tabulated point is kept).
-    alpha_common = np.unique(np.concatenate([af1.alpha, af2.alpha]))
+    alpha_common = np.unique(np.concatenate([alpha1, alpha2]))
     alpha_common = alpha_common[(alpha_common >= a_min) & (alpha_common <= a_max)]
 
     def mix(f1, f2):

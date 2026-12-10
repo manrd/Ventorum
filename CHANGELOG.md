@@ -55,6 +55,10 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Blending two tabulated polars whose angles are Python lists no longer fails.
+  The VLM, linear and Fourier solves of a wing with different root and tip tables
+  failed with an `AttributeError`; list and array tables now give the same results.
+
 - The 2D inviscid panel solver refuses a NaN or infinite angle, ground height or
   ground pivot with a `ValueError`. Before, it gave NaN coefficients with no error or
   warning.
