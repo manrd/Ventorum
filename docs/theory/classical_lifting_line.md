@@ -51,14 +51,11 @@ The profile drag uses the section value $C_{d0}$: $C_{Dp} = \frac{1}{S_\text{ref
 The moments are taken about the full reference point $(x_\text{ref}, y_\text{ref}, z_\text{ref})$ (x aft, y right, z up). They have three parts.
 
 1. The section moments: $M_0 = q_\infty \int c^2 C_{m0}\, dy$ [N m], about the y axis.
-2. The moment of the section forces. The force per unit span, $
-ho V_\infty \Gamma$ [N/m], is normal to the local flow, which the downwash turns by $\alpha_i$. It acts at the quarter-chord point $(x_{qc}, y, z_{qc})$ and has a lift part normal to the free stream, along $(-\sin\alpha, 0, \cos\alpha)$, and an induced-drag part $\alpha_i$ times as large along the free stream, $(\cos\alpha, 0, \sin\alpha)$. Thus
+2. The moment of the section forces. The force per unit span, $\rho V_\infty \Gamma$ [N/m], is normal to the local flow, which the downwash turns by $\alpha_i$. It acts at the quarter-chord point $(x_{qc}, y, z_{qc})$ and has a lift part normal to the free stream, along $(-\sin\alpha, 0, \cos\alpha)$, and an induced-drag part $\alpha_i$ times as large along the free stream, $(\cos\alpha, 0, \sin\alpha)$. Thus
 
 ```{math}
-dF_x = 
-ho V_\infty \Gamma\,(-\sin\alpha + \alpha_i \cos\alpha)\, dy, \qquad
-dF_z = 
-ho V_\infty \Gamma\,(\cos\alpha + \alpha_i \sin\alpha)\, dy.
+dF_x = \rho V_\infty \Gamma\,(-\sin\alpha + \alpha_i \cos\alpha)\, dy, \qquad
+dF_z = \rho V_\infty \Gamma\,(\cos\alpha + \alpha_i \sin\alpha)\, dy.
 ```
 
 3. The moment of the profile drag. The drag per unit span, $q_\infty c\, C_{d0}$ [N/m], acts at the quarter-chord point along the free stream, $(\cos\alpha, 0, \sin\alpha)$, as in the lattice loads.
