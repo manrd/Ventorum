@@ -121,7 +121,7 @@ For each requested control name `<name>` and each coefficient `C` in `CL`, `CD`,
 ## Limits
 
 - Only the vortex-lattice solver (`solver_type="vlm"` or `"auto"`) is supported. Lifting-line and Fourier solvers are refused with `InputError`.
-- Incompressible flow only: Mach numbers above 0.3 (either stated in `condition.mach` or from `V_inf / a`) are refused with `InputError`.
+- Incompressible flow only: Mach numbers above 0.3 (either stated in `condition.mach` or from `V_inf / a`) are refused with `InputError`. A stated Mach number up to 0.3 gives no compressibility correction: the harmonic loads and the steady base state `res.base` are both incompressible, also in ground effect. The trust checks use the stated Mach number.
 - Cambered mean-line leg chains, deflected chordwise flaps and joined surfaces (such as winglets) are supported via bent ring side polylines. Harmonic control-surface modes require a chordwise lattice (`n_chord >= 2`); section-mode controls (`n_chord = 1`) raise `InputError`.
 - Longitudinal rigid-body motions (pitch and heave) plus named chordwise control deflections only. Lateral rigid-body dynamic rates (`p`, `r`, `beta_dot`) are not yet included.
 - At a loaded mean state (mean lift not zero) in free air, also in sideslip, the pure pitch-rate response that gives `C_q(k)` and `C_alpha_dot(k)` includes the movement of the wing relative to the steady wake, as the pitch and heave responses do. The straight-wake `C_q` of `rate_derivatives` leaves this term out, so at a loaded free-air state the two differ, also as `k -> 0`; the difference grows with the mean lift.

@@ -121,6 +121,7 @@ from ventorum.aero.vortex_ring import _PreparedRingCore, _ring_velocity_sum, rin
 from ventorum.core.datatypes import FlightCondition
 from ventorum.core.errors import InputError
 from ventorum.core.trust import isa_speed_of_sound
+from ventorum.geometry.controls import MAX_CONTROL_DEFLECTION_DEG
 from ventorum.geometry.lattice import CLAF_MAX, CLAF_MIN, VortexLattice
 from ventorum.unsteady.harmonic import (
     NOTE_GPU_OUT_OF_MEMORY,
@@ -1817,6 +1818,52 @@ def _build_dynamic_control_rig(
     return rig, delta0_by_name
 
 
+def _check_control_command_limit(
+    lattice: VortexLattice,
+    name: str,
+    values: Sequence[float] | np.ndarray,
+    time: Sequence[float] | np.ndarray,
+    *,
+    increments: bool = False,
+) -> None:
+    """Refuse a commanded deflection above the control limit with :class:`InputError`.
+
+    The limit is ``MAX_CONTROL_DEFLECTION_DEG`` [deg], the limit of a built
+    deflection (:func:`ventorum.geometry.controls.validate_controls`). Each
+    physical control with the name *name* is checked. With *increments* the
+    checked deflection [rad] is the built deflection of that control plus
+    the value; else it is the value.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        Lattice with the ``control_info`` of the physical controls.
+    name : str
+        Control name.
+    values : array_like
+        Commanded values [rad], one per time.
+    time : array_like
+        Times [s] of *values*.
+    increments : bool, optional
+        True when the values are increments over the built deflections.
+    """
+    limit = math.radians(MAX_CONTROL_DEFLECTION_DEG) + 1.0e-12
+    vals = np.atleast_1d(np.asarray(values, dtype=np.float64))
+    times = np.atleast_1d(np.asarray(time, dtype=np.float64))
+    for entry in getattr(lattice, "control_info", []):
+        if str(entry["name"]) != name:
+            continue
+        total = vals + float(entry["deflection_rad"]) if increments else vals
+        over = np.flatnonzero(np.abs(total) > limit)
+        if over.size:
+            k = int(over[0])
+            raise InputError(
+                f"Surface {entry['surface']!r}, control {name!r}: commanded deflection magnitude must be "
+                f"<= {MAX_CONTROL_DEFLECTION_DEG:g} deg, got {math.degrees(float(total[k])):.2f} deg "
+                f"at t = {float(times[k]):.6g} s."
+            )
+
+
 def _build_control_rig(
     lattice: VortexLattice,
     rings: RingLattice,
@@ -3323,6 +3370,9 @@ class _TimeDomainStepper:
             lattice, rings, leg_normal_0, controls, time, dt_val, input_notes,
             increments=control_increments,
         )
+        # A commanded deflection meets the limit of a built deflection.
+        for cname, arr in ctrl_arrs.items():
+            _check_control_command_limit(lattice, cname, arr, time, increments=control_increments)
 
         # Validate ground clearance at every step before constructing the stepper.
         if ground is not None:

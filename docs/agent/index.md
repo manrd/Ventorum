@@ -20,7 +20,8 @@ Ventorum has a tool interface for AI agents and automated design loops: Python c
   the Python `mach_speed_mismatch` note. Lifting-line solvers and VLM in
   ground effect refuse positive Mach, as in Python. The unsteady tools accept
   optional `mach` within their Python incompressible limit; they have no
-  unsteady compressibility correction. The 3D panel tools refuse the key
+  unsteady compressibility correction, and their steady base state and
+  trim are incompressible too (also in ground effect). The 3D panel tools refuse the key
   because that method has no Prandtl-Glauert correction. The dedicated
   `ventorum_ground_effect` height sweep refuses it because its Python path
   has no Mach input. See the [tool reference](tool_reference.md) for the
