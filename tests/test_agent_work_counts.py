@@ -152,16 +152,26 @@ def test_indicial_and_free_flight_estimates_cover_the_counted_work(counter, h_gr
     assert counter["work"] <= est
 
 
+@pytest.mark.parametrize("kernel", ["auto", "numpy"])
+@pytest.mark.parametrize("n_chord", [4, 8])
 @pytest.mark.parametrize("h_ground", [None, 0.5])
 @pytest.mark.parametrize("with_flap", [False, True])
-def test_harmonic_estimate_covers_a_short_wake(counter, h_ground, with_flap):
-    """With one wake row the fixed bound and mean-state work dominates; the estimate still covers it."""
+def test_harmonic_estimate_covers_a_short_wake(counter, monkeypatch, h_ground, with_flap, n_chord, kernel):
+    """With one wake row the fixed bound and mean-state work dominates; the estimate still covers it.
+
+    Regression: in ground effect the image work grows with n_bound^2 times
+    the chordwise count. The estimate was up to 10 % low with 8 chordwise
+    panels, and with the numpy kernels (VENTORUM_KERNEL=numpy) also with 4.
+    """
+    monkeypatch.setattr(vortex_mod, "_kernel_backend", vortex_mod._kernel_backend)
+    vortex_mod.set_kernel_backend(kernel)
+    sett = vt.SolverSettings(n_panels=4, n_chord=n_chord, chord_spacing="cosine")
     ac = _aircraft(with_flap)
     cond = vt.FlightCondition(V_inf=25.0, alpha=math.radians(4.0), h=h_ground)
     controls = ("flap",) if with_flap else ()
     counter["work"] = 0.0
-    vt.dynamic_derivatives(ac, cond, _SETT, k=[0.1], wake_chords=0.1, controls=controls)
-    est = _harmonic_work(ac, _SETT, cond, n_k=1, wake_chords=0.1, n_controls=len(controls))
+    vt.dynamic_derivatives(ac, cond, sett, k=[0.1], wake_chords=0.1, controls=controls)
+    est = _harmonic_work(ac, sett, cond, n_k=1, wake_chords=0.1, n_controls=len(controls))
     assert counter["work"] <= est <= 4.0 * counter["work"], (est, counter["work"])
 
 

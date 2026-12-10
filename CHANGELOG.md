@@ -55,6 +55,10 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The agent work estimate of a harmonic call in ground effect includes the image work
+  that grows with the chordwise panel count. It was up to 10 % below the counted work for a
+  short wake, so a call near the work budget could pass with an understated cost.
+
 - `read_airfoil` reads a named Selig file whose first point has both coordinates
   above 1 (a shifted section written by `write_selig`). Before, it took that point for
   Lednicer counts and refused the file.

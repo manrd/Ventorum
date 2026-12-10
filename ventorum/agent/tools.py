@@ -3926,6 +3926,13 @@ _HARMONIC_GROUND_FACTOR = 2.1
 #: (one wake row), where they dominate; times the ground factor.
 _HARMONIC_BOUND_PAIRS = 10.0
 _HARMONIC_BOUND_CONTROL_PAIRS = 12.0
+#: Harmonic pair evaluations in ground effect that grow with the bound ring
+#: pairs times the chordwise count, per mode (the motion plus each control
+#: mode). Counted from short-wake ground calls with the numpy and the
+#: compiled kernels: the work above the other terms was 0.48 to 0.61 times
+#: n_bound^2 n_chord (n_chord 4 and 8, 4 to 12 strips per half), so 0.75
+#: covers it with a margin.
+_HARMONIC_GROUND_CHORD_PAIRS = 0.75
 #: Pair evaluations per bound ring pair of the steady start of a time march
 #: (the steady imbalance and the steady wake set-up), plus the same per
 #: control surface rig; times the ground factor. Counted from one-step runs.
@@ -3980,7 +3987,10 @@ def _harmonic_work(
     ``_HARMONIC_LOADED_PAIRS`` pairs per bound ring per wake ring, plus
     ``_HARMONIC_CONTROL_PAIRS`` per control mode; ground effect multiplies
     them by ``_HARMONIC_GROUND_FACTOR``. The estimate assumes a loaded mean
-    state (an upper bound). Each reduced frequency, the ``k = 0`` limit and
+    state (an upper bound). In ground effect a further term,
+    ``_HARMONIC_GROUND_CHORD_PAIRS`` per mode times ``n_bound^2 n_chord``,
+    covers the image work that grows with the chordwise count. Each reduced
+    frequency, the ``k = 0`` limit and
     the small-frequency probe add a solve (``N^2``), and two LU
     factorisations of the bound matrix are made once.
     """
@@ -3995,6 +4005,8 @@ def _harmonic_work(
     pairs = g * per_ring * float(n_bound) * n_wake
     # Work that does not shrink with the wake length (it dominates short wakes).
     pairs += g * (_HARMONIC_BOUND_PAIRS + _HARMONIC_BOUND_CONTROL_PAIRS * int(n_controls)) * float(n_bound) ** 2
+    if fc.h is not None:
+        pairs += _HARMONIC_GROUND_CHORD_PAIRS * (1 + int(n_controls)) * float(n_bound) ** 2 * n_chord
     solves = (int(n_k) + 2) * float(n_bound) ** 2 + 2.0 * _lu_work(n_bound)
     return int(math.ceil(pairs + solves))
 
