@@ -12,9 +12,13 @@ Jacobian code (:mod:`ventorum.panel2d.vii` and
   each from the converged state of the previous angle).
 * Pass p takes the p-th angle of every sequence. Within a pass, the cases
   with the same node and wake counts are solved together: one batched
-  Newton iteration whose residuals, Jacobians, edge velocities, mass-defect
-  influence matrices and linear solves (``torch.linalg.solve`` on the batch)
-  run on the chosen device. Converged cases leave the active set.
+  Newton iteration whose edge velocities, mass-defect influence matrices
+  and linear solves (``torch.linalg.solve`` on the batch) run on the chosen
+  device. The residuals and Jacobians of the equations are computed on the
+  host by the compiled kernels of :mod:`ventorum.panel2d.viscous_numba`
+  (float64); on a device only their nonzero entries are copied. On the CPU
+  in float64 the batch runs on numpy arrays (the arithmetic of the
+  sequential solver). Converged cases leave the active set.
 * A case whose first attempt fails continues with the fallback steps of
   the sequential solver (halved angle steps, then a cold start), one case
   at a time on the same device. The early stops and the work budget of
@@ -313,6 +317,10 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
         return ViscousBatchResult([])
     dev, dt = _resolve(device, dtype)
     bk = {"xp": torch, "device": dev, "dtype": dt}
+    if dev.type == "cpu" and dt == torch.float64 and vii._FAST:
+        # On the CPU in float64 the batch runs on numpy arrays: the same code and the same arithmetic
+        # (compiled equations, LU solves of torch), without the overhead of small torch operations.
+        bk = {"xp": np, "device": None, "dtype": None}
     seqs: dict = {}
     for i, c in enumerate(parsed):
         seqs.setdefault(_seq_key(c), []).append(i)
