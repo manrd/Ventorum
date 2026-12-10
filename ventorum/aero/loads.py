@@ -1403,6 +1403,43 @@ def strip_onset_speed(
     return np.linalg.norm(U[0], axis=-1)
 
 
+def max_onset_speed(
+    lattice: VortexLattice,
+    condition: FlightCondition,
+    ref_point: np.ndarray | None = None,
+) -> float:
+    """Return the largest onset speed [m/s] on the lifting surfaces of *lattice*.
+
+    The onset is the free stream plus the body-rate velocity about
+    *ref_point* [m], without the induced velocity. It is evaluated at the
+    leading- and trailing-edge nodes and the mean-surface points of
+    :meth:`VortexLattice.all_points` and at the strip quarter chords, on
+    both halves. The speed is the norm of a linear function of the
+    position, so its largest value on a surface is at an extreme point:
+    a pitch rate about the quarter-chord line, for example, gives its
+    largest speed at the leading or trailing edge.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        The lattice of the case.
+    condition : FlightCondition
+        Flight condition with the body rates.
+    ref_point : numpy.ndarray or None
+        Centre of the rotation [m] (the moment reference point); None is the origin.
+
+    Returns
+    -------
+    float
+        The largest onset speed [m/s].
+    """
+    rp = np.zeros(3) if ref_point is None else np.asarray(ref_point, dtype=float)
+    points = np.vstack([lattice.all_points(), lattice.qc_mid])
+    Vd = (float(condition.V_inf) * freestream_direction(condition.alpha, condition.beta)).reshape(1, 1, 3)
+    U = _onset_at([condition], [0] if has_rates(condition) else [], Vd, points, rp)
+    return float(np.max(np.linalg.norm(U[0], axis=-1)))
+
+
 def loads_result(
     lattice: VortexLattice,
     *,

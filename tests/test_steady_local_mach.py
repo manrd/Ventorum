@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 
 import ventorum as vt
-from ventorum.aero.loads import strip_onset_speed
+from ventorum.aero.loads import max_onset_speed, strip_onset_speed
 from ventorum.core.constants import MACH_LIMIT_INCOMPRESSIBLE
 from ventorum.core.trust import _compressibility_outcome, _compressibility_penalty, isa_speed_of_sound
 from ventorum.geometry.lattice import build_lattice
@@ -69,13 +69,15 @@ def test_small_rate_below_the_local_limit_changes_nothing():
     assert rated.rating == plain.rating
 
 
-def test_penalty_uses_the_largest_strip_onset_speed():
-    """The penalty is the steady penalty at the Mach number of the fastest strip."""
+def test_penalty_uses_the_largest_onset_speed_on_the_surface():
+    """The penalty is the steady penalty at the Mach number of the fastest surface point."""
     aircraft = _aircraft()
     condition = vt.FlightCondition(V_inf=V_INF, alpha=np.radians(4.0), r=2.0)
     settings = vt.SolverSettings(solver_type="vlm", n_panels=24, n_chord=4)
     lattice = build_lattice(aircraft, settings, n_chord=4)
-    speed = float(np.max(strip_onset_speed(lattice, condition, REF)))
+    speed = max_onset_speed(lattice, condition, REF)
+    # The edge points include the quarter-chord points, so the speed is not smaller.
+    assert speed >= float(np.max(strip_onset_speed(lattice, condition, REF)))
     mach_local = V_INF / isa_speed_of_sound(1.225) * speed / V_INF
     assert mach_local > MACH_LIMIT_INCOMPRESSIBLE
     penalty, _, _ = _compressibility_outcome(condition, speed)
@@ -88,3 +90,30 @@ def test_no_local_speed_keeps_the_free_stream_rule():
     condition = vt.FlightCondition(V_inf=V_INF, alpha=0.0)
     assert _compressibility_outcome(condition) == _compressibility_outcome(condition, None)
     assert _compressibility_outcome(condition, V_INF) == _compressibility_outcome(condition)
+
+
+@pytest.mark.parametrize("solver", ["vlm", "linear", "nonlinear"])
+def test_pitch_rate_uses_the_edges_not_only_the_quarter_chord(solver):
+    """A pitch rate about the quarter-chord line raises the speed at the edges only.
+
+    Regression: the local speed was sampled at the strip quarter chords, where
+    such a pitch rate adds nothing, so the case got no Mach rule although the
+    trailing edge was above the limit.
+    """
+    aircraft = vt.Aircraft(surfaces=[vt.LiftingSurface(semi_span=4.0, sections=[
+        vt.WingSection(y_frac=0.0, chord=1.0), vt.WingSection(y_frac=1.0, chord=1.0)])],
+        ref_point=REF.copy())
+    a_sound = isa_speed_of_sound(1.225)
+    v_inf = 102.0  # m/s; free-stream Mach 0.2997
+    assert v_inf / a_sound < MACH_LIMIT_INCOMPRESSIBLE
+    # q [rad/s] moves the trailing edge (0.75 m behind the reference) at 7.5 m/s
+    condition = vt.FlightCondition(V_inf=v_inf, alpha=0.0, q=10.0)
+    settings = vt.SolverSettings(solver_type=solver, n_panels=16, n_chord=4)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        trust = vt.analyze(aircraft, condition, settings).totals.trust
+    assert trust.factors["compressibility"] > 0.0
+    assert len(_local_warnings(trust)) == 1
+    lattice = build_lattice(aircraft, vt.SolverSettings(solver_type="vlm", n_panels=16, n_chord=4), n_chord=4)
+    assert float(np.max(strip_onset_speed(lattice, condition, REF))) / a_sound < MACH_LIMIT_INCOMPRESSIBLE
+    assert max_onset_speed(lattice, condition, REF) / a_sound > MACH_LIMIT_INCOMPRESSIBLE

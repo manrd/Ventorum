@@ -61,7 +61,8 @@ a minor version can change a public interface.
 - The trust score of a steady solve with body rates applies the Mach rule to the
   largest local onset speed (free stream and rotation). A yaw or roll rate can raise
   the local Mach number above 0.3 while the free stream is below it; such a case got
-  a HIGH rating and no warning.
+  a HIGH rating and no warning. The lattice solvers take the largest speed over the
+  leading and trailing edges, so a pitch rate is included too.
 
 - The Fourier lifting line gives the rolling and yawing moments about a moment
   reference point off the plane of symmetry (they were zero), and its moments

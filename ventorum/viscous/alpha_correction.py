@@ -132,7 +132,7 @@ from typing import Any, Literal
 import numpy as np
 import scipy.linalg
 
-from ventorum.aero.loads import compute_loads, strip_onset_speed
+from ventorum.aero.loads import compute_loads, max_onset_speed
 from ventorum.core.constants import MU_SL
 from ventorum.aero.polar_table import PolarTable, source_supports_ground
 from ventorum.aero.polars import blend_tabulated
@@ -1613,7 +1613,7 @@ def _solve_condition(
             Cm=totals.Cm,
             Cn=totals.Cn,
             # Body rates raise the local onset speed; the Mach rule uses the largest one.
-            local_speed_max=(float(np.max(strip_onset_speed(lattice, condition, ref_point)))
+            local_speed_max=(max_onset_speed(lattice, condition, ref_point)
                              if has_rates(condition) else None),
             **lattice_error_inputs(lattice, main_surface),
         )
