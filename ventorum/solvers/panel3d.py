@@ -1878,6 +1878,11 @@ class PanelMethodSolver(BaseSolver):
         all_surfs_sym = all(s.is_symmetric for s in ac.surfaces) and not _has_antisymmetric_control(ac)
         all_conds_sym = all(is_symmetric_condition(c, g) for c, g in zip(cond_list, grounds))
         use_half = bool(use_sym_setting and all_surfs_sym and all_conds_sym)
+        coupling = getattr(self, "_viscous_coupling", None)
+        if use_half and coupling is not None and coupling.mirror_differs(ac, settings):
+            # Different polars on the two halves: the half mesh would use the
+            # right polars on both halves, so solve the full mesh.
+            use_half = False
 
         # 1. Section shape extraction and coordinate preparation
         notes: list[str] = []
@@ -1899,7 +1904,6 @@ class PanelMethodSolver(BaseSolver):
 
         # 2. Mesh, strip data and mesh check (from the solver cache when it has them)
         use_cache = bool(getattr(settings, "panel_cache", True))
-        coupling = getattr(self, "_viscous_coupling", None)
         if coupling is not None:
             use_cache = False
         geom_key = None

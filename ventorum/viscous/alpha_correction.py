@@ -136,7 +136,7 @@ from ventorum.aero.loads import compute_loads, max_onset_speed
 from ventorum.core.constants import MU_SL
 from ventorum.aero.polar_table import PolarTable, source_supports_ground
 from ventorum.aero.polars import blend_tabulated
-from ventorum.aero.system import GroundPlane, UnknownMap, freestream_direction, has_rates
+from ventorum.aero.system import GroundPlane, UnknownMap, freestream_direction, has_rates, rotation_velocity
 from ventorum.core.datatypes import (
     Aircraft,
     FlightCondition,
@@ -621,8 +621,13 @@ class _StripPolars:
         strips: np.ndarray,
         condition: FlightCondition,
         ground: GroundPlane | None,
+        speed: np.ndarray | None = None,
     ) -> tuple[list[Any], np.ndarray, np.ndarray]:
         """Return the polar of each strip, the flags "polar uses the height" and the strip h/c [-].
+
+        The Reynolds number of a strip uses the speed ``condition.V_inf``
+        [m/s], or ``speed[i]`` [m/s] of strip ``strips[i]`` when *speed* is
+        given (the local onset speed with body rates).
 
         A strip whose span axis is steeper than :data:`STEEP_STRIP_LIMIT_DEG`
         to the ground plane does not read a polar in ground effect: a source
@@ -661,7 +666,10 @@ class _StripPolars:
         h_read = h_over_c if ground is None else _polar_read_heights(lattice, np.asarray(strips), ground, h_over_c)
         for i, s in enumerate(strips):
             chord = float(lattice.chord[s])
-            re_s = strip_reynolds_number(condition, chord)
+            if speed is None:
+                re_s = strip_reynolds_number(condition, chord)
+            else:
+                re_s = float(condition.rho) * float(speed[i]) * chord / float(MU_SL)
             flap_deg, hinge = _strip_control(lattice, self.aircraft, s)
             cand, self.last_fallback[i] = self._entry(lattice, s)
             if isinstance(cand, PolarTable):
@@ -1128,7 +1136,9 @@ def _section_onset_derivative(direction: np.ndarray, axes: np.ndarray) -> np.nda
     Parameters
     ----------
     direction : numpy.ndarray
-        Unit free-stream direction [-], shape (3,).
+        Unit free-stream direction [-], shape (3,), or the unit local
+        onset direction of each strip [-], shape (n_strips, 3) (with body
+        rates).
     axes : numpy.ndarray
         Unit span axes of the strips [-], shape (n_strips, 3).
 
@@ -1140,6 +1150,9 @@ def _section_onset_derivative(direction: np.ndarray, axes: np.ndarray) -> np.nda
         the section lift direction.
     """
     direction = np.asarray(direction, dtype=float)
+    if direction.ndim == 2:
+        in_plane = direction - np.sum(axes * direction, axis=1)[:, None] * axes
+        return np.cross(in_plane, axes)
     in_plane = direction[None, :] - (axes @ direction)[:, None] * axes
     return np.cross(in_plane, axes)
 
@@ -1148,7 +1161,7 @@ def _rhs_derivative(
     lattice: VortexLattice,
     model: str,
     umap: UnknownMap,
-    V_inf: float,
+    V_inf: float | np.ndarray,
     u_strip: np.ndarray,
     strips: np.ndarray,
 ) -> np.ndarray:
@@ -1160,6 +1173,10 @@ def _rhs_derivative(
     ``u_s`` from :func:`_section_onset_derivative` (one row per strip of
     *strips*, [1/rad]; a single vector applies to all strips). The columns
     are ``d rhs / d delta_s``, shape (n_unknowns, n_strips).
+
+    *V_inf* is the free-stream speed [m/s], or with body rates an array
+    of the local onset speed of each strip of *strips* [m/s]: the
+    correction then turns the local onset of the strip.
     """
     u_strip = np.atleast_2d(np.asarray(u_strip, dtype=float))
     unk_strip = lattice.panel_strip[umap.unknown_panels]
@@ -1169,7 +1186,16 @@ def _rhs_derivative(
     else:
         n_vec = _llt_strip_data(lattice, umap)["normal"]
         sign = -1.0
-    if np.all(u_strip == u_strip[0]):
+    if np.ndim(V_inf) > 0:
+        # Local onset speed of each strip (body rates).
+        speed = np.asarray(V_inf, dtype=float)
+        col_of = np.full(lattice.n_strips, -1)
+        col_of[strips] = np.arange(len(strips))
+        cols = col_of[unk_strip]
+        w = np.zeros(len(unk_strip))
+        own = cols >= 0
+        w[own] = sign * speed[cols[own]] * np.sum(n_vec[own] * u_strip[cols[own]], axis=1)
+    elif np.all(u_strip == u_strip[0]):
         # One onset change for all strips (a planar configuration).
         w = sign * V_inf * (n_vec @ u_strip[0])
     else:
@@ -1373,21 +1399,32 @@ def _solve_condition(
         lu, factorized = fact.get(A)
         strips = np.flatnonzero(lattice.strip_is_right) if umap.symmetric else np.arange(lattice.n_strips)
         # The correction turns the onset in the section plane of each strip.
-        u_strip = _section_onset_derivative(
-            freestream_direction(condition.alpha, condition.beta), _strip_span_axes(lattice, strips),
-        )
-        B = _rhs_derivative(lattice, model, umap, V_inf, u_strip, strips)
+        direction = freestream_direction(condition.alpha, condition.beta)
+        if has_rates(condition):
+            # Body rates: the onset of strip s is the local onset U_qc (free
+            # stream and rotation, no induced velocity) at its quarter-chord
+            # point, the onset of the reported strip Cl = 2 Gamma / (|U_qc| c)
+            # (compute_loads). The residual, the correction response, the
+            # Reynolds number of the polar and the output use its speed.
+            onset = V_inf * direction[None, :] + rotation_velocity(condition, lattice.qc_mid[strips], ref_point)
+            speed = np.linalg.norm(onset, axis=1)
+            u_strip = _section_onset_derivative(onset / speed[:, None], _strip_span_axes(lattice, strips))
+            B = _rhs_derivative(lattice, model, umap, speed, u_strip, strips)
+        else:
+            speed = None
+            u_strip = _section_onset_derivative(direction, _strip_span_axes(lattice, strips))
+            B = _rhs_derivative(lattice, model, umap, V_inf, u_strip, strips)
         G = scipy.linalg.lu_solve(lu, B)
         gamma0 = scipy.linalg.lu_solve(lu, rhs0)
 
     n_ind = len(strips)
     unk_strip = lattice.panel_strip[umap.unknown_panels]
-    scale = 2.0 / (V_inf * np.maximum(lattice.chord[strips], 1e-12))
+    scale = 2.0 / ((V_inf if speed is None else speed) * np.maximum(lattice.chord[strips], 1e-12))
     cl0 = np.array([np.sum(gamma0[unk_strip == s]) for s in strips]) * scale
     # cl_inv(delta) = cl0 - D delta: a correction lowers the lift of the strips.
     D = -np.array([np.sum(G[unk_strip == s, :], axis=0) for s in strips]) * scale[:, None]
 
-    polars, uses_height, h_over_c = resolver.resolve(lattice, strips, condition, ground)
+    polars, uses_height, h_over_c = resolver.resolve(lattice, strips, condition, ground, speed=speed)
     # Circulation with circulation: a ground polar is read with its
     # circulation lift when it has one (see the module notes).
     use_circ = _uses_circulation_lift(polars, uses_height)
@@ -1700,7 +1737,10 @@ def solve_viscous(
     conditions : FlightCondition or sequence of FlightCondition
         One condition or a sweep. The density [kg/m^3] and the speed [m/s]
         of each condition set the strip Reynolds numbers (dynamic
-        viscosity :data:`ventorum.core.constants.MU_SL` [Pa s]).
+        viscosity :data:`ventorum.core.constants.MU_SL` [Pa s]). With
+        body rates the vortex-lattice and lifting-line couplings use the
+        local onset speed [m/s] at the strip quarter chord instead of the
+        speed, in the Reynolds number and in the strip lift coefficient.
     settings : SolverSettings
         Discretisation settings of the lattice.
     polars : PolarTable, SectionPolarSource, TabulatedAirfoil, LinearAirfoil or dict
@@ -1952,6 +1992,46 @@ class _PanelCoupling:
         self.negative_started = False
         self.last_factorization_count = 0
 
+    @staticmethod
+    def _metadata_lattice(aircraft, settings):
+        """Return the lattice of one chordwise panel that holds the strip metadata."""
+        from ventorum.geometry import lattice_cache
+        from ventorum.geometry.lattice import _build_lattice
+
+        metadata_settings = dataclasses.replace(settings, n_chord=1)
+        chord_spacing = metadata_settings.chord_spacing
+        key = lattice_cache.lattice_key(aircraft, metadata_settings, "vlm", 1, chord_spacing)
+        return lattice_cache.get_or_build(key, lambda: _build_lattice(
+            aircraft, metadata_settings, n_chord=1, chord_spacing=chord_spacing,
+        ))
+
+    @staticmethod
+    def _strip_order(meta, n):
+        """Return the permutation from the lattice strip order to the panel map order of one side.
+
+        The panel map of one side runs from the root to the tip. The
+        lattice strips of a one-sided ``mirror_y`` surface run from the tip
+        to the root (y increasing, as on the left half of a symmetric
+        surface). Thus strip k of such a surface has the map n - 1 - k.
+        The other surfaces keep the order.
+        """
+        if meta.get("mirror_y", False):
+            return np.arange(n)[::-1]
+        return np.arange(n)
+
+    def mirror_differs(self, aircraft, settings):
+        """Return True when a strip and its mirror strip get different polar entries.
+
+        The half mesh resolves the right strips only and mirrors their
+        state, so the panel solver must use the full mesh in that case, as
+        the lattice coupling does (:meth:`_StripPolars.mirror_differs`).
+        The panel solver calls this before it chooses the mesh.
+        """
+        if not isinstance(self.polars, dict):
+            return False
+        lattice = self._metadata_lattice(aircraft, settings)
+        return _StripPolars(self.polars, aircraft).mirror_differs(lattice)
+
     def prepare(self, solver, geometry, aircraft, settings, conditions):
         """Prepare strip metadata and 2D Morino references before assembly."""
         import scipy.sparse
@@ -1964,24 +2044,17 @@ class _PanelCoupling:
         # Spanwise panel count of the error model: the smallest per-semi-span count of the surfaces, as
         # in the inviscid 3D panel solve.
         self.n_span = min(int(s.n_panels or settings.n_panels) for s in aircraft.surfaces)
-        from ventorum.geometry import lattice_cache
-        from ventorum.geometry.lattice import _build_lattice
-
         # The panel solver has checked this geometry and its own mesh rules.
-        metadata_settings = dataclasses.replace(settings, n_chord=1)
-        chord_spacing = metadata_settings.chord_spacing
-        key = lattice_cache.lattice_key(aircraft, metadata_settings, "vlm", 1, chord_spacing)
-        self.lattice = lattice_cache.get_or_build(key, lambda: _build_lattice(
-            aircraft, metadata_settings, n_chord=1, chord_spacing=chord_spacing,
-        ))
+        self.lattice = self._metadata_lattice(aircraft, settings)
         self.strips = (np.flatnonzero(self.lattice.strip_is_right) if solver.mesh.half
                        else np.arange(self.lattice.n_strips))
         self.maps = []
         areas = []
         for (right, left), meta in zip(geometry.strip_maps, geometry.geom_meta):
-            self.maps.extend((left or []) + right)
+            order = self._strip_order(meta, len(right))
+            self.maps.extend((left or []) + [right[k] for k in order])
             areas.extend(np.concatenate([meta["area"][::-1], meta["area"]])
-                         if left is not None else meta["area"])
+                         if left is not None else np.asarray(meta["area"])[order])
         self.area = np.asarray(areas)
         self.slope, self.zero, self.moment, self.curves = _panel_section_lines(
             geometry.mesh, self.maps, self.lattice, self.strips, curves=True,
@@ -1994,7 +2067,10 @@ class _PanelCoupling:
                            for sec in s.sections] for s in aircraft.surfaces]
         fine = _build_geometry(aircraft, settings, section_coords, SECTION_REFERENCE_PANELS, "cosine",
                                solver.mesh.half, settings.panel_scale_root_thickness)
-        self.reference_maps = [ids for right, left in fine.strip_maps for ids in (left or []) + right]
+        self.reference_maps = [
+            ids for (right, left), meta in zip(fine.strip_maps, fine.geom_meta)
+            for ids in (left or []) + [right[k] for k in self._strip_order(meta, len(right))]
+        ]
         self.reference_mesh = fine.mesh
         self.reference_memo = {}
         # No thin-airfoil flap offset: the converged and the same-mesh
@@ -2284,7 +2360,17 @@ class _PanelCoupling:
                 sw.Cm_section = sw.Cm_section + delta_cm[ids] * axis[ids, 1]
                 sw.alpha_eff = av[ids]
                 sw.alpha_i = res.condition.alpha - sw.alpha_eff
+                sw.Cd_profile = np.array(cd_full[ids], dtype=float)
             moment = np.sum((area * chord * delta_cm)[:, None] * axis, axis=0) / aircraft.S_ref
+            # Profile drag of each strip: a force along the free stream at
+            # the strip quarter chord, as in the lattice loads (Katz and
+            # Plotkin 2001, chapter 12). Its moment r x F about the moment
+            # reference point is added in full. Units: m^2 per unit q,
+            # divided by S_ref below.
+            drag_dir = freestream_direction(res.condition.alpha, res.condition.beta)
+            profile_force = (area * cd_full)[:, None] * drag_dir[None, :]
+            arm = self.lattice.qc_mid - np.asarray(solver.ref_point, dtype=float)[None, :]
+            moment = moment + np.sum(np.cross(arm, profile_force), axis=0) / aircraft.S_ref
             res.totals.Cl -= moment[0] / aircraft.b_ref
             res.totals.Cm += moment[1] / aircraft.c_ref
             res.totals.Cn -= moment[2] / aircraft.b_ref

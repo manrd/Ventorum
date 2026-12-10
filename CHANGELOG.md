@@ -83,6 +83,34 @@ a minor version can change a public interface.
   deflections. Before, the steady trim kept one built deflection per surface and name, so
   the result depended on the list order (87 N in one case), and a command could give the
   steady loads of the built geometry although one control changed.
+- The viscous vortex-lattice and lifting-line couplings use the local onset speed of each
+  strip with body rates, as the reported strip `Cl` does (`2 Gamma / (|U_qc| c)`). The
+  residual, the correction response, the Reynolds number of the polar and the output now
+  use the same onset. Before, the residual used the free-stream speed, so with a yaw rate
+  the reported `Cl` differed from the polar lift at the reported `alpha_eff` by up to about
+  9 % in a test case, although the coupling had converged. Results without body rates do
+  not change. This changes the viscous lattice results with body rates.
+
+- The viscous 3D panel coupling gives each strip of a one-sided `mirror_y` surface its own
+  panels, area, 2D section reference and polar. The panel strips of such a surface run from
+  the root to the tip and the lattice strips from the tip to the root; the coupling paired
+  them in the wrong order. Before, the exact mirror image of a one-sided wing changed CL,
+  CDi, Cm, Cl and Cn (Cl by about 0.016 in a test case) and reported the effective angles in
+  the wrong strip order. Now the mirror gives the reflected result to round-off.
+
+- The viscous 3D panel coupling uses the full mesh when a polar dict gives a strip and
+  its mirror strip different polars. Before, the automatic symmetry chose the half mesh
+  from the geometry and the flight condition only, and the left strips silently got the
+  polars of the right strips (CL 0.386 instead of 0.287 in a test case). The vortex-lattice
+  and lifting-line couplings already used the full system in this case.
+
+- The viscous 3D panel coupling (`solve_viscous(..., model="panel3d")`) adds the moment
+  of the profile-drag force to `Cl`, `Cm` and `Cn`. The force of each strip acts along the
+  free stream at the strip quarter chord, as in the lattice loads. Before, the profile drag
+  changed `CDp` only, so a moment reference point away from the quarter-chord line or an
+  unequal drag on the two wing halves gave wrong moments. `SpanwiseResult.Cd_profile` now
+  holds the strip profile drag; it was None. This changes the moments of viscous panel
+  results with profile drag.
 
 - `time_response` and the other time marches give the right loads when two physical
   controls on one surface share a name and have different built deflections. Before, the

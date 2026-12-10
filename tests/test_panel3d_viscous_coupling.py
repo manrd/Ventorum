@@ -81,6 +81,18 @@ class _ReferencePolar(LinearAirfoil):
         return self.cm[0] + self.cm[1] * co**2 + self.cm[2] * co * si + self.cm[3] * si**2
 
 
+def _reference_polars(refs, cm=None):
+    """Return a polar dict with one _ReferencePolar per reference curve.
+
+    A strip and its mirror strip share one curve, so they get the same
+    polar object. The coupling then keeps the half mesh, as for the
+    inviscid solve that the tests compare with (different polar objects on
+    the two halves make the coupling solve the full mesh).
+    """
+    shared = {}
+    return {i: shared.setdefault(id(curve), _ReferencePolar(curve, cm)) for i, curve in enumerate(refs)}
+
+
 def _solve(polar=None, *, wing=None, settings=None, conditions=None, **kwargs):
     return solve_viscous(
         _wing() if wing is None else wing,
@@ -191,7 +203,7 @@ def test_identity_polar_gives_zero_correction(monkeypatch):
     # (test_same_mesh_polar_gives_the_mesh_error_correction).
     captured = _capture_references(monkeypatch)
     _solve()
-    polars = {i: _ReferencePolar(curve) for i, curve in enumerate(captured["refs"])}
+    polars = _reference_polars(captured["refs"])
     result = _solve(polars)
     inv = make_solver("panel3d").solve(_wing(), _condition(), _settings())
     assert result.converged
@@ -321,7 +333,12 @@ def test_profile_drag_and_moment():
     np.testing.assert_allclose(result.spanwise[0].Cm_section,
                                result.details["cm_section_pressure"] + correction, atol=1e-12)
     assert result.totals.CDp == pytest.approx(np.dot(area, polar.Cd(result.details["alpha_eff"])) / 8)
-    assert result.totals.Cm == pytest.approx(result.details["panel_result"].Cm + np.dot(area, correction) / 8)
+    # The profile drag acts along the free stream at the quarter chord (x = 0.25 m, z = 0)
+    # with the moment reference point at the origin: My = -0.25 m * D sin(alpha).
+    drag = np.dot(area, polar.Cd(result.details["alpha_eff"]))
+    profile_cm = -0.25 * drag * np.sin(result.condition.alpha) / 8
+    assert result.totals.Cm == pytest.approx(
+        result.details["panel_result"].Cm + np.dot(area, correction) / 8 + profile_cm)
 
 
 def test_gpu_request_refused():
@@ -521,7 +538,7 @@ def test_identity_moment_preserves_all_loads(monkeypatch):
     wing = _wing(shape="2412")
     captured = _capture_references(monkeypatch)
     _solve(wing=wing)
-    polars = {i: _ReferencePolar(curve, cm) for i, curve in enumerate(captured["refs"])}
+    polars = _reference_polars(captured["refs"], cm)
     result = _solve(polars, wing=wing)
     inv = make_solver("panel3d").solve(wing, _condition(), _settings())
     assert result.converged
@@ -597,7 +614,7 @@ def test_coupled_moment_arm_is_the_panel_area_centroid(monkeypatch):
     settings = _settings()
     captured = _capture_references(monkeypatch)
     _solve(wing=wing, conditions=condition, settings=settings)
-    polars = {i: _ReferencePolar(curve) for i, curve in enumerate(captured["refs"])}
+    polars = _reference_polars(captured["refs"])
 
     forces = []
     original = post.integrate_forces_and_moments
@@ -654,3 +671,79 @@ def test_morino_section_line_exact_slope_and_newton_root(monkeypatch):
     assert abs(alpha0_fb - exact_root) < 1.0e-12
 
 
+
+
+def test_profile_drag_force_adds_its_moment_about_the_reference_point():
+    """The profile drag of each strip acts at its quarter chord along the free stream.
+
+    The lift polar is the same in both solves, so the coupled solution does
+    not change. Only the profile drag changes: Cl, Cm and Cn must change by
+    the moment ``r x F`` of the profile-drag force about the moment
+    reference point (Katz and Plotkin 2001, chapter 12), with the signs
+    Cl = -Mx / (q S b), Cm = My / (q S c), Cn = -Mz / (q S b). Before the
+    fix the moments did not change and ``Cd_profile`` was None.
+    """
+    from ventorum.core.datatypes import Aircraft
+
+    ref_point = np.array([0.1, 0.3, -0.5])
+    condition = _condition(alpha=4.0)
+    results = []
+    for cd0 in (0.0, 0.02):
+        aircraft = Aircraft(surfaces=[_wing()], ref_point=ref_point.copy())
+        results.append(_solve(LinearAirfoil(a0=5.0, Cd0=cd0), wing=aircraft, conditions=condition,
+                              settings=_settings(n_chord=6)))
+    clean, dragged = results
+    assert clean.converged and dragged.converged
+    sw = dragged.spanwise[0]
+    np.testing.assert_allclose(sw.Cd_profile, 0.02, rtol=0, atol=1e-15)
+    area = dragged.details["strip_area"]
+    # Rectangular wing of chord 1 m at the origin: quarter chord at x = 0.25 m, z = 0.
+    quarter_chord = np.column_stack([np.full(len(sw.y), 0.25), sw.y, np.zeros(len(sw.y))])
+    direction = np.array([np.cos(condition.alpha), 0.0, np.sin(condition.alpha)])
+    force = (area * 0.02)[:, None] * direction[None, :]  # per unit q [m^2]
+    moment = np.sum(np.cross(quarter_chord - ref_point, force), axis=0) / 8.0
+    expected = np.array([-moment[0] / 8.0, moment[1] / 1.0, -moment[2] / 8.0])
+    actual = np.array([dragged.totals.Cl - clean.totals.Cl, dragged.totals.Cm - clean.totals.Cm,
+                       dragged.totals.Cn - clean.totals.Cn])
+    assert np.max(np.abs(expected)) > 1e-3
+    np.testing.assert_allclose(actual, expected, rtol=1e-9, atol=1e-13)
+    assert dragged.totals.CDp == pytest.approx(0.02 * np.sum(area) / 8.0, rel=1e-12)
+    assert dragged.totals.CL == pytest.approx(clean.totals.CL, rel=1e-12)
+
+
+def test_mirrored_one_sided_surface_is_the_reflection_of_its_original():
+    """A one-sided surface and its exact y mirror give reflected viscous panel results.
+
+    Each physical strip keeps its polar: the polar dict of the mirror is
+    reversed, because the strips of a mirrored surface run from the tip to
+    the root. Reflection keeps CL, CDi, CDp and Cm and reverses Cl and Cn
+    (r x F with the axes of the theory manual). Before the fix the panel
+    strips of the mirror ran from the root to the tip, so the maps, areas
+    and polars of different physical strips were paired.
+    """
+    from ventorum.core.datatypes import Aircraft
+
+    wing = LiftingSurface(name="Wing", semi_span=4.0, is_symmetric=False, position=[0.0, 0.5, 0.0],
+                          spacing="uniform",
+                          sections=[WingSection(0.0, 1.0, shape="0012"), WingSection(1.0, 0.6, shape="0012")])
+    normal = LinearAirfoil(name="normal", a0=2 * np.pi, Cd0=0.01, Cm0=-0.02)
+    reduced = LinearAirfoil(name="reduced", a0=np.pi, Cd0=0.03, Cm0=-0.02)
+    physical = [normal, normal, reduced, reduced]
+    out = {}
+    for mirror in (False, True):
+        surface = wing.mirrored() if mirror else wing.clone()
+        aircraft = Aircraft(surfaces=[surface], ref_point=[0.25, 0.0, 0.0], S_ref=3.2, b_ref=4.0, c_ref=0.8)
+        polars = dict(enumerate(physical[::-1] if mirror else physical))
+        out[mirror] = _solve(polars, wing=aircraft, conditions=FlightCondition(V_inf=25.0, alpha=0.06),
+                             settings=_settings(n_panels=4, n_chord=6))
+    right, left = out[False], out[True]
+    assert right.converged and left.converged
+    for key, sign in (("CL", 1), ("CDi", 1), ("CDp", 1), ("Cm", 1), ("Cl", -1), ("Cn", -1)):
+        assert getattr(left.totals, key) == pytest.approx(sign * getattr(right.totals, key), rel=0, abs=1e-10)
+    a, b = right.spanwise[0], left.spanwise[0]
+    np.testing.assert_allclose(b.y, -a.y[::-1], rtol=0, atol=1e-12)
+    for key in ("alpha_eff", "Cl", "Cd_profile", "Cm_section"):
+        np.testing.assert_allclose(getattr(b, key), getattr(a, key)[::-1], rtol=0, atol=1e-10, err_msg=key)
+    for key in ("alpha_eff", "cd_profile", "strip_area", "cl_polar", "delta"):
+        np.testing.assert_allclose(left.details[key], right.details[key][::-1], rtol=0, atol=1e-10,
+                                   err_msg=key)

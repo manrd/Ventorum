@@ -248,7 +248,12 @@ def test_viscous_coupling_uses_the_rotating_pressure(kutta, monkeypatch):
                               panel_cache=False, panel_kutta=kutta)
     condition = FlightCondition(V_inf=30.0, alpha=np.radians(4.0), q=1.5)
     solve_viscous(wing, condition, settings, LinearAirfoil(a0=5.0), model="panel3d", tol=1e-10)
-    polars = {i: _ConvergedReferencePolar(curve) for i, curve in enumerate(captured["refs"])}
+    # A strip and its mirror strip share one curve and one polar object, so
+    # the coupling keeps the half mesh of the inviscid solve (different
+    # polar objects on the two halves make it solve the full mesh).
+    shared = {}
+    polars = {i: shared.setdefault(id(curve), _ConvergedReferencePolar(curve))
+              for i, curve in enumerate(captured["refs"])}
     result = solve_viscous(wing, condition, settings, polars, model="panel3d", tol=1e-10)
     inviscid = make_solver("panel3d").solve(wing, condition, settings)
     assert result.converged
