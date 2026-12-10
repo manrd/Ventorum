@@ -79,6 +79,7 @@ References
 from __future__ import annotations
 
 import copy
+import dataclasses
 import math
 import warnings
 from collections.abc import Sequence
@@ -381,6 +382,45 @@ _RATE_HINTS = {
     "indicial_response": "The indicial steps start from a mean state without rotation.",
     "free_flight": "Give initial rates through initial_state, for example initial_state={'pitch_dot': q}.",
 }
+
+
+def _incompressible_condition(condition: FlightCondition) -> FlightCondition:
+    """Return *condition* without its stated Mach number, for the steady metadata solves.
+
+    The unsteady tools accept a stated Mach number [-] up to the
+    incompressible limit, and their vortex-ring loads have no compressibility
+    correction. Their steady metadata solves (base state, free-flight trim,
+    indicial steady limits) use the same incompressible model, so they solve
+    this copy. The trust checks keep the stated condition
+    (:func:`_keep_stated_mach_trust`).
+    """
+    if getattr(condition, "mach", None) is None:
+        return condition
+    return dataclasses.replace(condition, mach=None)
+
+
+def _keep_stated_mach_trust(base: SolverResult, condition: FlightCondition) -> None:
+    """Give the steady result *base* of an incompressible solve the stated condition.
+
+    Set ``base.condition`` to *condition* and add the compressibility
+    warnings and recommendations of the stated Mach number [-] (for example
+    a stated Mach number that does not agree with ``V_inf / a``) to the
+    steady trust. The unsteady entry points refuse a Mach number above the
+    incompressible limit and nonzero steady body rates, so the stated Mach
+    number gives no compressibility penalty here, only these notes.
+    """
+    base.condition = condition
+    trust = getattr(base.totals, "trust", None)
+    if trust is None or getattr(condition, "mach", None) is None:
+        return
+    from ventorum.core.trust import _compressibility_outcome
+
+    _, mach_warnings, mach_recommendations = _compressibility_outcome(condition)
+    for index, message in enumerate(m for m in mach_warnings if m not in trust.warnings):
+        trust.warnings.insert(index, message)
+    for message in mach_recommendations:
+        if message not in trust.recommendations:
+            trust.recommendations.append(message)
 
 
 def _check_no_steady_rates(condition: FlightCondition, caller: str) -> None:
@@ -970,13 +1010,15 @@ def dynamic_derivatives(
     resp = system.solve(k_solve)
     pureq_solve, pureq_combined = _solve_pure_pitch_rate_responses(system, resp, k_solve)
 
-    # Steady base solve on the identical lattice for the preserved steady trust assessment.
+    # Steady base solve on the identical lattice for the preserved steady trust
+    # assessment. It is incompressible like the harmonic loads; the trust keeps
+    # the stated Mach number.
     fixed_sett = sett.clone()
     fixed_sett.n_chord = int(lattice.n_chord)
     with kernel_cache_scope(lattice):
         base = solver.solve_batch(
             lattice,
-            [condition],
+            [_incompressible_condition(condition)],
             fixed_sett,
             S_ref,
             b_ref,
@@ -985,7 +1027,7 @@ def dynamic_derivatives(
             main_surface=geo["main"],
             continuation=False,
         )[0]
-    base.condition = condition
+    _keep_stated_mach_trust(base, condition)
 
     # Stack body-axis complex responses (n_solve, 6) and exact k0 vectors (6,).
     n_req = int(k_req.size)

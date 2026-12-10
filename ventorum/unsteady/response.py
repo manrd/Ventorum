@@ -74,7 +74,9 @@ from ventorum.unsteady.derivatives import (
     _build_unsteady_trust,
     _check_incompressible_mach,
     _check_no_steady_rates,
+    _incompressible_condition,
     _json_float,
+    _keep_stated_mach_trust,
 )
 from ventorum.unsteady.gusts import sharp_edged
 from ventorum.unsteady.timedomain import (
@@ -291,13 +293,18 @@ def _solve_steady_base(
     rp: np.ndarray,
     main_surface: Any,
 ) -> tuple[SolverResult, SolverSettings]:
-    """Run the steady VLM base solve on *lattice* to preserve steady trust metadata."""
+    """Run the steady VLM base solve on *lattice* to preserve steady trust metadata.
+
+    The solve is incompressible like the vortex-ring march: a stated Mach
+    number [-] does not apply a correction. The result keeps *condition*
+    and the trust notes of its stated Mach number.
+    """
     fixed_sett = sett.clone()
     fixed_sett.n_chord = int(lattice.n_chord)
     with kernel_cache_scope(lattice):
         base = solver.solve_batch(
             lattice,
-            [condition],
+            [_incompressible_condition(condition)],
             fixed_sett,
             float(ac.S_ref),
             float(ac.b_ref),
@@ -306,7 +313,7 @@ def _solve_steady_base(
             main_surface=main_surface,
             continuation=False,
         )[0]
-    base.condition = condition
+    _keep_stated_mach_trust(base, condition)
     return base, fixed_sett
 
 
@@ -1359,7 +1366,9 @@ def indicial_response(
         ctrl_arg = {control: np.full(n_steps + 1, amp_val, dtype=np.float64)}
         from ventorum.solvers.control_derivatives import control_derivatives
 
-        cd_res = control_derivatives(ac, condition, fixed_sett, controls=[control], axes="body")
+        # Incompressible like the march (a stated Mach number gives no correction).
+        cd_res = control_derivatives(ac, _incompressible_condition(condition), fixed_sett,
+                                     controls=[control], axes="body")
         cd_ctrl = cd_res.derivatives[control]
         steady_map = {
             "CL": float(cd_ctrl.CL),

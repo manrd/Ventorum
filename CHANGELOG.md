@@ -55,6 +55,14 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- `dynamic_derivatives`, `time_response`, `indicial_response`, `free_flight` and their batch
+  variants solve their steady metadata (base state, free-flight steady imbalance, indicial
+  steady limits) without a compressibility correction when `condition.mach` is stated, as
+  their incompressible loads do. Before, a stated subcritical Mach number changed the
+  steady base and trim (2 % of the base CL at Mach 0.25) but not the marched or harmonic
+  loads, and in ground effect these tools raised `ValidityError`. The trust checks keep
+  the stated Mach number.
+
 - `AirfoilShape.max_thickness` and `AirfoilShape.max_camber` search over the chord of the
   section (leading edge to trailing edge of its reference geometry) and give the station
   as a chord fraction from the leading edge. Before, they searched x in [0, 1] of the

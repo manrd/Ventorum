@@ -1,6 +1,6 @@
 # Compute free-body flight with the time-domain solver
 
-`ventorum.free_flight` couples the prescribed-wake vortex-ring lattice solver of `ventorum.time_response` to the rigid-body equations of motion. The aircraft moves freely in the degrees of freedom that you select, under the aerodynamic loads, gravity, a point thrust force and moment, and control deflections that can depend on time or on the state. The run is in free air or over flat ground (`condition.h` set), in incompressible flow (Mach 0.3 or less).
+`ventorum.free_flight` couples the prescribed-wake vortex-ring lattice solver of `ventorum.time_response` to the rigid-body equations of motion. The aircraft moves freely in the degrees of freedom that you select, under the aerodynamic loads, gravity, a point thrust force and moment, and control deflections that can depend on time or on the state. The run is in free air or over flat ground (`condition.h` set), in incompressible flow (Mach 0.3 or less). A stated Mach number (`condition.mach`) up to 0.3 gives no compressibility correction: the march and the steady imbalance are both incompressible, also in ground effect. The trust checks use the stated Mach number.
 
 ## Inputs
 
