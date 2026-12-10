@@ -798,7 +798,8 @@ def _host_float64(be: _Backend) -> bool:
     """Return True when the arrays of a backend are host float64 arrays (numpy, or torch on the CPU)."""
     if not be.torch:
         return True
-    return be.device is not None and be.device.type == "cpu" and be.dtype == be.xp.float64
+    # The device can be given as a string ("cpu") or as a torch.device.
+    return be.device is not None and be.xp.device(be.device).type == "cpu" and be.dtype == be.xp.float64
 
 
 def _evaluate(be: _Backend, lists: _Lists, Xd, UE, re_b, need_jac: bool):
