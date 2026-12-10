@@ -55,6 +55,15 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- `time_response`, `time_response_batch`, `indicial_response`, `free_flight` and
+  `free_flight_batch` refuse a commanded control deflection above the limit of a built
+  deflection (30 deg, `MAX_CONTROL_DEFLECTION_DEG` of `ventorum.geometry.controls`) with
+  `InputError`. The check covers each physical control of the commanded name; an increment
+  input is checked after its addition to the built deflection, and a state-dependent
+  free-flight command when it is evaluated. Before, only the shape and the finiteness of a
+  command were checked, so a 31 deg or a 180 deg command gave loads with a HIGH trust
+  rating.
+
 - `dynamic_derivatives`, `time_response`, `indicial_response`, `free_flight` and their batch
   variants solve their steady metadata (base state, free-flight steady imbalance, indicial
   steady limits) without a compressibility correction when `condition.mach` is stated, as

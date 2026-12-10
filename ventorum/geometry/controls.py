@@ -33,6 +33,7 @@ __all__ = [
     "deflected_airfoil",
     "validate_controls",
     "CONTROL_JOIN",
+    "MAX_CONTROL_DEFLECTION_DEG",
     "ControlJoinField",
 ]
 
@@ -41,6 +42,11 @@ __all__ = [
 #: the 3D panel method (``ventorum.panel3d.mesh.CONTROL_TRANSITION``), so
 #: both models seal the side edge with the same geometry.
 CONTROL_JOIN = 0.2
+
+#: Largest magnitude of a control deflection [deg]: of a built deflection
+#: (:func:`validate_controls`) and of a commanded deflection of the time
+#: marches.
+MAX_CONTROL_DEFLECTION_DEG = 30.0
 
 
 def flap_effectiveness(hinge_x_c: float) -> float:
@@ -311,10 +317,11 @@ def validate_controls(surface: LiftingSurface) -> None:
                 f"Surface {surface.name!r}, control {c.name!r}: field 'hinge_x_c' must satisfy 0 < hinge_x_c < 1, got {c.hinge_x_c}."
             )
 
-        # 5. abs(deflection) <= radians(30)
-        if abs(c.deflection) > np.radians(30.0) + 1e-12:
+        # 5. abs(deflection) <= radians(MAX_CONTROL_DEFLECTION_DEG)
+        if abs(c.deflection) > np.radians(MAX_CONTROL_DEFLECTION_DEG) + 1e-12:
             raise ValueError(
-                f"Surface {surface.name!r}, control {c.name!r}: field 'deflection' magnitude must be <= 30 deg, got {np.degrees(c.deflection):.2f} deg."
+                f"Surface {surface.name!r}, control {c.name!r}: field 'deflection' magnitude must be "
+                f"<= {MAX_CONTROL_DEFLECTION_DEG:g} deg, got {np.degrees(c.deflection):.2f} deg."
             )
 
     # 6. Two controls of one surface must not overlap in span (they may touch)

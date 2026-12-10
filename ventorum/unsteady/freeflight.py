@@ -84,6 +84,7 @@ from ventorum.unsteady.timedomain import (
     _rotation_matrix_321,
     _sample_motion,
     _StepLoads,
+    _check_control_command_limit,
     _TimeDomainStepper,
     _validate_initial_wake_args,
 )
@@ -1070,6 +1071,8 @@ def _run_free_flight_march(
         for cname, spec in controls.items():
             if not ctrl_takes_state[cname]:
                 arr, dot = _sample_motion(spec, time, dt_val, f"controls[{cname!r}]", stepper.notes)
+                # A commanded deflection meets the limit of a built deflection.
+                _check_control_command_limit(stepper.lattice, cname, arr, time)
                 ctrl_hist[cname] = arr
                 ctrl_dot_hist[cname] = dot
             else:
@@ -1155,6 +1158,7 @@ def _run_free_flight_march(
                     raise InputError(
                         f"controls[{cname!r}] callable returned non-finite value {val!r} at t = {t_now:.6g} s."
                     )
+                _check_control_command_limit(stepper.lattice, cname, val, t_now)
                 c_vals[cname] = val
                 if step_idx == 0:
                     # Total rate along the initial motion: the state moves with
