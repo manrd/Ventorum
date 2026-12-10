@@ -36,6 +36,8 @@ $$\mathbf{C}_{l,\text{inv}}(\boldsymbol{\delta}) = \mathbf{C}_{l,\text{inv}}(\ma
 
 Column $k$ of $D$ comes from one back-substitution with the LU factors of $A$ for the right-hand side $\partial \mathbf{b}/\partial \delta_k$. A positive correction lowers the lift of the strip.
 
+**Body rates.** With body rates the onset of strip $j$ is the local onset $\mathbf{U}_{qc,j} = V_\infty \mathbf{d} - \boldsymbol{\Omega} \times (\mathbf{x}_{qc,j} - \mathbf{x}_\text{ref})$ at its quarter-chord mid-point, without the induced velocity ([](rotation_rates.md)). The reported strip coefficient is $2\Gamma_j / (|\mathbf{U}_{qc,j}| c_j)$. The coupling uses this onset in all its parts: $V_\infty$ above becomes $|\mathbf{U}_{qc,j}|$ in $C_{l,\text{inv},j}$ and in $\partial \mathbf{b}/\partial \delta_j$, $\mathbf{u}_j$ comes from the unit local onset $\mathbf{U}_{qc,j}/|\mathbf{U}_{qc,j}|$ instead of $\mathbf{d}$, and the Reynolds number of the polar is $\rho |\mathbf{U}_{qc,j}| c_j / \mu$. The residual, the section relation and the reported values then use one normalisation (`tests/test_viscous_rate_onset.py`). Without rates the arithmetic is the free-stream form above.
+
 ## Section relation of a lattice strip and the effective angle
 
 Each strip of the lattice behaves like a 2D section of the lattice model in its section plane, $C_l = a_j (\alpha_e - \alpha_{0,j})$:

@@ -55,6 +55,14 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The viscous vortex-lattice and lifting-line couplings use the local onset speed of each
+  strip with body rates, as the reported strip `Cl` does (`2 Gamma / (|U_qc| c)`). The
+  residual, the correction response, the Reynolds number of the polar and the output now
+  use the same onset. Before, the residual used the free-stream speed, so with a yaw rate
+  the reported `Cl` differed from the polar lift at the reported `alpha_eff` by up to about
+  9 % in a test case, although the coupling had converged. Results without body rates do
+  not change. This changes the viscous lattice results with body rates.
+
 - The viscous 3D panel coupling gives each strip of a one-sided `mirror_y` surface its own
   panels, area, 2D section reference and polar. The panel strips of such a surface run from
   the root to the tip and the lattice strips from the tip to the root; the coupling paired
