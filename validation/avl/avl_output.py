@@ -13,8 +13,12 @@ from __future__ import annotations
 
 import re
 
-#: Floating-point number in AVL output (handles 0.7758E-01, -0.00000).
-_FLOAT = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?"
+#: Floating-point number in AVL output (handles 0.7758E-01, -0.00000). The
+#: number must end there: a letter, digit or point after it (for example the
+#: incomplete exponent of a truncated "1.234E-") makes the match fail, so the
+#: value is refused instead of read as its first digits. A sign may follow,
+#: because fixed-width columns can join a negative number to the one before.
+_FLOAT = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?(?![0-9A-Za-z.])"
 
 
 def _find(text: str, pattern: str, label: str) -> float:

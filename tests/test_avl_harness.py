@@ -205,6 +205,24 @@ def test_parser_refuses_truncated_output(tmp_path):
         parse_ft(full[:200])
 
 
+@pytest.mark.parametrize("name, label, bad", [
+    ("rect_ft.txt", "CLtot", "1.234E-"),
+    ("rect_ft.txt", "CLtot", "1.234E"),
+    ("rect_st.txt", "CLa", "2.345E+"),
+    ("rect_st.txt", "CLa", "2.345x"),
+])
+def test_parser_refuses_an_incomplete_number(name, label, bad):
+    """Regression: a truncated exponent was read as its mantissa (1.234E- as 1.234)."""
+    import re
+
+    text = (DATA / name).read_text(encoding="utf-8")
+    corrupt, n = re.subn(label + r"(\s*=\s*)\S+", lambda m: label + m.group(1) + bad, text, count=1)
+    assert n == 1
+    parse = parse_ft if name.endswith("ft.txt") else parse_st
+    with pytest.raises(ValueError, match=label):
+        parse(corrupt)
+
+
 def test_out_dir_inside_repository_is_refused(tmp_path):
     """An output folder inside the repository is refused before writing."""
     with pytest.raises(ValueError, match="inside the repository"):

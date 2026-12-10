@@ -55,6 +55,9 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The AVL output parsers of the validation tools refuse a number with an incomplete
+  exponent (for example `1.234E-` in a truncated file). Before, they read its first digits.
+
 - Blending two tabulated polars whose angles are Python lists no longer fails.
   The VLM, linear and Fourier solves of a wing with different root and tip tables
   failed with an `AttributeError`; list and array tables now give the same results.
