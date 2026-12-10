@@ -36,7 +36,10 @@ a minor version can change a public interface.
   matrix, coupling matrices, equation lists, Jacobian memory). The CPU batch in float64 runs on
   numpy arrays; on a GPU and in float32 the equations run on the host and only the nonzero Jacobian
   entries go to the device. The polars agree with the former code to round-off, with the same
-  convergence flags and Newton iteration counts.
+  convergence flags and Newton iteration counts. In float32 the equations are evaluated in float64
+  from the float32 state; at the default tolerance 1e-6 only part of the angles converge (the
+  tolerance is near the float32 round-off of the residual), and the converged angles agree with
+  float64. Use float64 for a full polar.
 - Performance: the float32 GPU kernels (vortex rings, steady wake and the fixed part of the
   horseshoe lattice) compute the collinearity-sensitive cross product `(b - a) x (P - a)` of a
   segment as a compensated float32 product of the float32 pairs (error-free transformations
