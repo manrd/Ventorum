@@ -845,6 +845,17 @@ def _body_list(bodies):
     raise TypeError("bodies must be an (N, 2) array, an AirfoilShape or a list of them.")
 
 
+def _finite_pivot(pivot) -> tuple[float, float]:
+    """Return the pivot as two finite coordinates [m], or raise ValueError."""
+    try:
+        px, py = (float(v) for v in pivot)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"pivot must be a point (x, y) of two finite numbers [m], got {pivot!r}.") from exc
+    if not (np.isfinite(px) and np.isfinite(py)):
+        raise ValueError(f"pivot must be a point (x, y) of two finite numbers [m], got {pivot!r}.")
+    return px, py
+
+
 def place_in_ground_effect(bodies_np, alpha_deg, height, height_reference, pivot):
     """Rotate bodies by alpha about the pivot and place them at the height.
 
@@ -870,13 +881,13 @@ def place_in_ground_effect(bodies_np, alpha_deg, height, height_reference, pivot
     Raises
     ------
     ValueError
-        If the angle or the height is not finite, the geometry is under or
-        touches the ground, or the reference is unknown.
+        If the angle, the height or the pivot is not finite, the geometry is
+        under or touches the ground, or the reference is unknown.
     """
-    # A NaN height passes the ground-contact comparison, so check it first.
+    # A NaN height or pivot passes the ground-contact comparison, so check them first.
     if not (np.isfinite(float(alpha_deg)) and np.isfinite(float(height))):
         raise ValueError(f"alpha_deg and height must be finite, got {alpha_deg!r} and {height!r}.")
-    px, py = pivot
+    px, py = _finite_pivot(pivot)
     a = np.radians(alpha_deg)
     ca, sa = np.cos(a), np.sin(a)
     rot = []
@@ -1051,10 +1062,10 @@ def solve_inviscid(
     Raises
     ------
     ValueError
-        If the backend is unknown, an angle or the height is not finite,
-        ``chord_ref`` is not positive and finite, ``moment_ref`` (or
-        ``x_ref``) is not a point of two finite numbers, or ``x_ref`` and
-        ``moment_ref`` differ.
+        If the backend is unknown, an angle, the height or the ground pivot
+        is not finite, ``chord_ref`` is not positive and finite,
+        ``moment_ref`` (or ``x_ref``) is not a point of two finite numbers,
+        or ``x_ref`` and ``moment_ref`` differ.
     """
     if backend not in ("numpy", "torch"):
         raise ValueError(f"Unknown backend '{backend}'. Supported backends: 'numpy', 'torch'.")
@@ -1074,6 +1085,8 @@ def solve_inviscid(
     ground = height is not None
     if ground and not np.isfinite(float(height)):
         raise ValueError(f"height must be a finite length, got {height!r}.")
+    if ground:
+        pivot = _finite_pivot(pivot)
     nodes_ref = np.vstack(bodies_np)
     if ground:
         placed = [np.vstack(place_in_ground_effect(bodies_np, a, height, height_reference, pivot))

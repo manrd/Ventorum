@@ -733,3 +733,14 @@ def test_ground_placement_refuses_a_nan_height():
     body = np.asarray(airfoil("0012", n_points=41).coords, dtype=float)
     with pytest.raises(ValueError, match="finite"):
         sv.place_in_ground_effect([body], 2.0, float("nan"), "pivot", (0.25, 0.0))
+
+
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+@pytest.mark.parametrize("pivot", [(float("nan"), 0.0), (0.25, float("nan")), (float("inf"), 0.0)])
+def test_ground_pivot_must_be_finite(backend, pivot):
+    """Regression: a NaN ground pivot gave NaN coefficients with no error or warning."""
+    shape = airfoil("0012", n_points=41)
+    with pytest.raises(ValueError, match="pivot"):
+        sv.solve_inviscid([shape], alpha_deg=2.0, height=1.0, pivot=pivot, backend=backend)
+    with pytest.raises(ValueError, match="pivot"):
+        sv.place_in_ground_effect([np.asarray(shape.coords, dtype=float)], 2.0, 1.0, "pivot", pivot)

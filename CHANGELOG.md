@@ -55,8 +55,9 @@ a minor version can change a public interface.
 
 ### Fixed
 
-- The 2D inviscid panel solver refuses a NaN or infinite angle or ground height with
-  a `ValueError`. Before, it gave NaN coefficients with no error or warning.
+- The 2D inviscid panel solver refuses a NaN or infinite angle, ground height or
+  ground pivot with a `ValueError`. Before, it gave NaN coefficients with no error or
+  warning.
 
 - The trust score of a steady solve with body rates applies the Mach rule to the
   largest local onset speed (free stream and rotation). A yaw or roll rate can raise
