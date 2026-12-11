@@ -182,12 +182,16 @@ _GEOMETRY_HELPERS = (
 
 
 def _geometry_helpers() -> tuple:
-    """Return the helper objects of the mesh data (this module and the lattice module)."""
+    """Return the helper objects of the mesh data and its bookkeeping."""
     from ventorum.geometry import lattice as lattice_module
+    from ventorum.panel3d import mesh as mesh_module
 
     module = globals()
     return tuple(module.get(name) for name in _GEOMETRY_HELPERS) + (
         getattr(lattice_module, "compute_surface_n_panels", None),
+        mesh_module._plain_mesh_bookkeeping,
+        mesh_module._finish_mesh,
+        mesh_module._flip_panels,
     )
 
 
@@ -471,6 +475,89 @@ def _assign_strips(
 
 
 def _surface_strip_maps(
+    sub: PanelMesh,
+    surf: LiftingSurface,
+    n_span: int,
+    eta_e: np.ndarray,
+    first_panel: int,
+    half: bool,
+) -> tuple[list[list[int]], list[list[int]] | None]:
+    """Map the panels of one surface to the lattice strips.
+
+    Parameters
+    ----------
+    sub : PanelMesh
+        Mesh of the surface alone.
+    surf : LiftingSurface
+        Surface definition.
+    n_span : int
+        Spanwise strips on the semi-span [-].
+    eta_e : numpy.ndarray
+        Spanwise stations of the strips with shape (n_span + 1,) [-].
+    first_panel : int
+        Index of the first panel of the surface in the combined mesh.
+    half : bool
+        True if the surface is meshed as the right half only.
+
+    Returns
+    -------
+    right_strip_panels : list of list of int
+        Panel indices (combined mesh) of each strip on the right side, root
+        to tip.
+    left_strip_panels : list of list of int or None
+        Panel indices of each strip on the left side, left tip to root, or
+        None on a half mesh or for a surface without a mirror side.
+    """
+    nodes = np.asarray(sub.nodes, dtype=float)
+    panels = np.asarray(sub.panels, dtype=int)
+    centroids = np.mean(nodes[panels], axis=1)
+    # Repeated corners of triangles: use the mean of the distinct corners.
+    repeated = ((panels[:, 0] == panels[:, 1]) | (panels[:, 0] == panels[:, 2])
+                | (panels[:, 0] == panels[:, 3]) | (panels[:, 1] == panels[:, 2])
+                | (panels[:, 1] == panels[:, 3]) | (panels[:, 2] == panels[:, 3]))
+    for i in np.flatnonzero(repeated):
+        row = panels[i]
+        uniq = list(dict.fromkeys(int(a) for a in row))
+        if len(uniq) < 4:
+            centroids[i] = np.mean(nodes[uniq], axis=0)
+    offset = np.asarray(surf.position, dtype=float).reshape(3)
+    symmetric = bool(surf.is_symmetric)
+    mirror_side = symmetric and not half
+    left = np.zeros(panels.shape[0], dtype=bool)
+    c_right = centroids.copy()
+    if mirror_side:
+        # The mirror side of a symmetric surface lies at y < 0.
+        left = centroids[:, 1] < 0.0
+        c_right[left, 1] = -c_right[left, 1]
+    elif bool(getattr(surf, "mirror_y", False)) and not symmetric:
+        c_right[:, 1] = -c_right[:, 1]
+
+    strip = _assign_strips(c_right, surf, eta_e, offset)
+    meta = _strip_metadata(sub)
+    if meta is not None:
+        # Strip index of the mesh builder: a full symmetric surface numbers
+        # its strips from the left tip (0) to the right tip (2 n - 1), a half
+        # mesh or a one-sided surface from the root (0) to the tip (n - 1);
+        # tip and side panels have -1. It is used when its strips are the
+        # lattice strips (the stations of a control can add mesh strips).
+        valid = meta >= 0
+        n_meta = int(np.max(meta[valid])) + 1 if np.any(valid) else 0
+        if mirror_side and n_meta == 2 * n_span:
+            left = np.where(valid, meta < n_span, left)
+            strip = np.where(
+                valid, np.where(meta < n_span, n_span - 1 - meta, meta - n_span), strip
+            )
+        elif not mirror_side and n_meta == n_span:
+            strip = np.where(valid, meta, strip)
+
+    indices = np.arange(len(panels)) + first_panel
+    right = [indices[(strip == j) & ~left].tolist() for j in range(n_span)]
+    left_map = ([indices[(strip == n_span - 1 - j) & left].tolist()
+                 for j in range(n_span)] if mirror_side else None)
+    return right, left_map
+
+
+def _surface_strip_maps_reference(
     sub: PanelMesh,
     surf: LiftingSurface,
     n_span: int,

@@ -414,4 +414,17 @@ def scan_hardware(detect_gpu: bool = True) -> HardwareInfo:
 
 def get_machine_fingerprint() -> str:
     """Return the fingerprint of this machine (no GPU library is imported)."""
-    return scan_hardware(detect_gpu=False).fingerprint
+    # Physical cores and the other display fields do not enter the hash.
+    # Do not query them here: the Windows core query starts PowerShell.
+    sys_name = platform.system()
+    cpu_proc = platform.processor() or "Unknown CPU"
+    log_cores = os.cpu_count() or 1
+    ram_gb = _get_total_ram_gb()
+    raw_machine_id = _get_system_machine_id()
+    return generate_fingerprint(
+        system=sys_name,
+        machine_id=raw_machine_id,
+        cpu_processor=cpu_proc,
+        logical_cores=log_cores,
+        total_ram_gb=ram_gb,
+    )
