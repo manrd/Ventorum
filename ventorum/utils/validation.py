@@ -51,8 +51,10 @@ MAX_S_REF_AREA_RATIO = 100.0
 ANGLE_LIMIT_RAD = math.pi
 #: Margin from a vertical leading edge [rad]. tan(sweep_le) is singular there.
 SWEEP_MARGIN_RAD = 1.0e-6
-#: Maximum bytes of one dense float64 influence matrix (2 GiB).
-MAX_DENSE_MATRIX_BYTES = 2 * 1024**3
+#: Limit [bytes] of one dense float64 influence matrix when the physical
+#: memory of the machine is not known (16 GiB). With a known memory, the
+#: limit is the physical memory: a larger matrix cannot be solved here.
+MAX_DENSE_MATRIX_BYTES = 16 * 1024**3
 #: Largest free-stream speed [m/s].
 SPEED_LIMIT_M_S = 1.0e4
 #: Smallest free-stream speed [m/s] accepted. A smaller speed makes the
@@ -640,19 +642,36 @@ def _check_sweep(surf: LiftingSurface) -> None:
                          f"pi/2 - {SWEEP_MARGIN_RAD:g} rad.")
 
 
+def _dense_matrix_limit() -> int:
+    """Return the limit [bytes] of one dense float64 influence matrix.
+
+    The limit is the physical memory of the machine, or
+    MAX_DENSE_MATRIX_BYTES when the memory is not known.
+    """
+    try:
+        from ventorum.hardware.detector import _get_total_ram_gb
+
+        ram_gb = float(_get_total_ram_gb())
+    except Exception:
+        ram_gb = 0.0
+    return int(ram_gb * 1024**3) if math.isfinite(ram_gb) and ram_gb > 0.0 else MAX_DENSE_MATRIX_BYTES
+
+
 def _check_dense_matrix_size(n_panels: int) -> None:
-    """Refuse a float64 matrix above MAX_DENSE_MATRIX_BYTES = 2 GiB."""
+    """Refuse a float64 influence matrix larger than the physical memory."""
     memory = 8 * int(n_panels)**2
-    if memory > MAX_DENSE_MATRIX_BYTES:
+    limit = _dense_matrix_limit()
+    if memory > limit:
         raise InputError(f"{n_panels} panels need {memory} bytes for one dense float64 matrix; "
-                         f"the limit is {MAX_DENSE_MATRIX_BYTES} bytes.")
+                         f"the limit is {limit} bytes (the physical memory of this machine).")
 
 
 def validate_solver_settings(ss: SolverSettings) -> None:
     """Check :class:`SolverSettings` values.
 
     A symmetric surface with the requested counts must fit one float64
-    influence matrix within MAX_DENSE_MATRIX_BYTES (2 GiB). Automatic
+    influence matrix within the physical memory of the machine
+    (MAX_DENSE_MATRIX_BYTES = 16 GiB when the memory is not known). Automatic
     chordwise counts use their upper bound, MAX_AUTO_N_CHORD. This check
     does not allocate the matrix or account for other solver work arrays.
     """

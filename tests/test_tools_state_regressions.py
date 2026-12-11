@@ -130,3 +130,21 @@ def test_absurd_dense_mesh_is_refused_without_allocation(n, nc):
 def test_dense_mesh_guard_uses_the_resolved_solver_name(solver):
     with pytest.raises(vt.InputError, match="panels.*bytes.*limit"):
         validate_solver_settings(vt.SolverSettings(solver_type=solver, n_panels=80, n_chord=10**5))
+
+
+@pytest.mark.parametrize("ram_gb,refused", [(64.0, False), (0.0, False), (2.0, True)])
+def test_dense_mesh_limit_is_the_physical_memory(monkeypatch, ram_gb, refused):
+    """A 3.4 GB matrix (20480 panels) runs on a machine with the memory for it.
+
+    Regression: a fixed 2 GiB limit refused the fine level of the error-bar
+    test, which ran before. Unknown memory (0) uses the 16 GiB fallback.
+    """
+    from ventorum.hardware import detector
+
+    monkeypatch.setattr(detector, "_get_total_ram_gb", lambda: ram_gb)
+    settings = vt.SolverSettings(n_panels=1280, n_chord=8)
+    if refused:
+        with pytest.raises(vt.InputError, match="panels.*bytes.*limit"):
+            validate_solver_settings(settings)
+    else:
+        validate_solver_settings(settings)

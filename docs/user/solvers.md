@@ -38,8 +38,8 @@ linear to tabulated.
 
 Input validation refuses leading-edge sweep with magnitude at or above
 `pi/2 - SWEEP_MARGIN_RAD`, where `SWEEP_MARGIN_RAD` is 1e-6 rad. Solver settings
-also limit one estimated float64 influence matrix to
-`MAX_DENSE_MATRIX_BYTES = 2 * 1024**3` bytes. The estimate uses both halves of
+also limit one estimated float64 influence matrix to the physical memory of the
+machine (`MAX_DENSE_MATRIX_BYTES = 16 * 1024**3` bytes when the memory is not known). The estimate uses both halves of
 one symmetric surface and the largest automatic chordwise count. It excludes
 other solver arrays. This settings check does not bound the combined mesh of
 several surfaces or their spanwise overrides.
