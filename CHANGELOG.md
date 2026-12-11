@@ -90,6 +90,35 @@ a minor version can change a public interface.
 - Count packed core-radius squares in the wake cache memory limit.
 - State that unsteady loads and their steady metadata use no compressibility
   correction in the warning about a stated Mach number that differs from speed.
+- Viscous section-mode VLM keeps the Glauert flap shift once. A thin-airfoil
+  polar preserves the inviscid lift with one chordwise panel.
+- Viscous chordwise VLM adds only the polar moment departure from the
+  thin-airfoil flap moment already in the lattice forces.
+- Panel strip induced angles include local incidence, twist and onset from
+  body rates.
+- Panel meshes refuse clockwise sections and coordinates without a unit-chord
+  leading-edge and trailing-edge reference.
+- Control gradients resolve the automatic solver before a neutral-control join.
+- Ground-effect gradients use the same free-stream wake as the production solve
+  when the body-wake option is replaced.
+- Repeated surface names now give a clear gradient scope error before the solve.
+- Viscous VLM at nonzero Mach reports the missing section compressibility rule
+  in a runtime warning and the result trust notes. The coupling model is unchanged.
+- Viscous panel polars use partial control deflections at sealed transition strips.
+- With body rates the viscous panel residual, its response, polar Reynolds number, profile drag
+  and section moment use the local strip onset speed and dynamic pressure.
+- Proportional panel meshes give their actual strip counts to the trust error model.
+- Panel cache documentation states round-off agreement for ground GMRES solves.
+- Panel backend and ground-solver descriptions match the implementation.
+  Pressure-Kutta warnings give the actual completed iteration count.
+- Triangle doublet potentials skip the collapsed second triangle near a closing
+  edge in NumPy, Numba, PyTorch and Warp. Equivalent repeated-corner layouts use
+  the same triangle projection frame.
+- `mesh_aircraft(half=True)` refuses one-sided surfaces before it builds a mixed mesh.
+- Panel control geometry documentation allows a rotated trailing edge aft of unit chord.
+- Gradient solve-count and factorization descriptions match the implementation.
+  Coupling warnings give the actual completed iteration count. The panel coupling
+  docstring identifies the result keys that belong to lattice models only.
 
 - `time_response`, `time_response_batch`, `indicial_response`, `free_flight` and
   `free_flight_batch` refuse a commanded control deflection above the limit of a built

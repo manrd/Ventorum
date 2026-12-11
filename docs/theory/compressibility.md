@@ -97,6 +97,14 @@ The vortex-lattice solver reproduces this scaling.
 
 ### Section quantities
 
+These section formulas describe the inviscid lattice result. The viscous
+alpha-correction coupling still uses an incompressible section relation.
+It has no section compressibility rule for the Prandtl-Glauert factor.
+At nonzero Mach it adds a runtime warning and a result trust note. Its
+effective angle and polar lookup can differ from the inviscid formulas
+below, also when the correction angle is zero. A polar made at the flight
+Mach number does not remove this limit.
+
 The Prandtl-Glauert rule scales every section pressure coefficient by $1/\beta$ (Glauert 1928; Anderson, *Fundamentals of Aerodynamics*, chapter on subsonic compressible flow over airfoils). The solve on the stretched lattice gives this scaling to the lift and to the camber lift. Two section quantities are added after the solve, so they get the scaling there:
 
 - The constant section moment $C_{m0}$ of a linear airfoil:

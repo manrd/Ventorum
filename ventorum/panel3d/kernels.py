@@ -275,6 +275,19 @@ def _corner_tolerance(diameter, scale, eps: float):
     return np.maximum(_DEGENERATE_EDGE * diameter, _CORNER_ULP_FACTOR * eps * scale)
 
 
+def _triangle_layout(panels: np.ndarray) -> np.ndarray:
+    """Use (a, b, c, c) for a triangle given as (a, b, c, a), in m.
+
+    Equal triangles then use the same projection frame near their edges.
+    Other panel layouts keep their coordinates.
+    """
+    repeated = np.all(panels[:, 3] == panels[:, 0], axis=1)
+    if np.any(repeated):
+        panels = panels.copy()
+        panels[repeated, 3] = panels[repeated, 2]
+    return panels
+
+
 def _precompute_geometry(panels: np.ndarray, eps: float | None = None) -> _PanelGeometry:
     """Precompute frame, projection, and edge parameters for panels.
 
@@ -293,6 +306,7 @@ def _precompute_geometry(panels: np.ndarray, eps: float | None = None) -> _Panel
     """
     if eps is None:
         eps = _input_eps(panels)
+    panels = _triangle_layout(panels)
     p1 = panels[:, 0, :]
     p2 = panels[:, 1, :]
     p3 = panels[:, 2, :]
@@ -527,7 +541,7 @@ def _solid_angle_triangles(
 
     om1 = tri_angle(0, 1, 2)
     # Triangle 2: corners 0, 2, 3 (no contribution if p4 == p3)
-    om2 = np.where(geom.edge_active[None, :, 3], tri_angle(0, 2, 3), 0.0)
+    om2 = np.where(geom.edge_active[None, :, 2] & geom.edge_active[None, :, 3], tri_angle(0, 2, 3), 0.0)
     total_om = om1 + om2
 
     # Targets in the on-plane band: body-side limit

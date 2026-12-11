@@ -31,8 +31,11 @@ result = vt.gradients(
 print(f"CL = {result.values['CL']:.4f}, dCL/dalpha = {result.jacobian['CL']['alpha']:.4f} per rad")
 ```
 
-The call solves the case once (`n_solves == 1`) and then one adjoint system per output
-(`n_adjoint`). The mesh topology is fixed: spanwise stations, chordwise count and
+The call runs a base production solve and then one adjoint system per output
+(`n_adjoint`). Neutral-control joins can need more production solves.
+`n_solves` counts these production solves; it does not count reference-system solves.
+Surface names must be unique because the input and result dictionaries use them as keys.
+The mesh topology is fixed: spanwise stations, chordwise count and
 fractions do not change. Angles use rad, lengths use m.
 
 ## Inputs and outputs

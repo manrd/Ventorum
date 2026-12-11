@@ -2,8 +2,9 @@
 """Cache of panel solvers across solve calls of the 3D panel method.
 
 A repeated solve of the same geometry with the same settings must reuse the
-mesh, the solver and its factorizations, and give the same bits as a solve
-without the cache. Any change of the geometry or of the settings must miss.
+mesh, the solver and its factorizations. Direct paths give the same bits;
+ground GMRES paths agree to round-off with an uncached solve. Any change
+of the geometry or of the settings must miss.
 """
 
 from __future__ import annotations
@@ -160,6 +161,32 @@ def test_cached_sweep_with_rates_and_ground_equals_uncached(lu_calls):
         _assert_same_bits(a, b)
     for a, b in zip(again, reference[2:], strict=True):
         _assert_same_bits(a, b)
+
+
+def test_cached_ground_angles_run_gmres_and_agree_to_roundoff(monkeypatch):
+    """A reused ground anchor gives the uncached result to round-off."""
+    calls = []
+    original = PanelSolver._ground_gmres_lockstep
+
+    def counted(self, *args, **kwargs):
+        calls.append(1)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(PanelSolver, "_ground_gmres_lockstep", counted)
+    settings = _settings(panel_ground_solver="krylov")
+    _solve(_wing(), _cond(1.0, h=0.6), settings)
+    cached = _solve(_wing(), _cond(5.0, h=0.6), settings)
+    assert calls
+    assert cached.details["dispatch"]["ground_solver"] == "krylov"
+    uncached = _solve(_wing(), _cond(5.0, h=0.6), _uncached(settings))
+    assert uncached.details["dispatch"]["ground_solver"] == "direct"
+    for name in ("CL", "CDi", "CY", "Cl", "Cm", "Cn"):
+        assert getattr(cached.totals, name) == pytest.approx(getattr(uncached.totals, name), rel=1e-12, abs=1e-14)
+    for name in ("cp", "mu", "sigma", "velocity", "mu_w"):
+        expected = getattr(uncached.details["panel_result"], name)
+        floor = max(1e-14, 1e-12 * float(np.max(np.abs(expected))))
+        np.testing.assert_allclose(getattr(cached.details["panel_result"], name), expected, rtol=0, atol=floor)
+    assert cached.totals.trust.score == pytest.approx(uncached.totals.trust.score, abs=1e-14)
 
 
 def test_sideslip_uses_its_own_full_mesh_solver():

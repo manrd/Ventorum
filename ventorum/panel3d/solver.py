@@ -39,7 +39,9 @@ In free air the wake follows the body x axis, so one configuration (and one
 factorization of each system) serves all free-air conditions. In ground
 effect the wake follows the free stream, parallel to the ground, and the
 ground images depend on the attitude and the height, so each (attitude,
-height) group is one configuration with its own factorization. The free-air
+height) group is one configuration. Direct solves factorize each group.
+The default CPU Morino ground solve reuses an anchor LU at the same
+reference-point height and solves later groups with GMRES. The free-air
 wake does not turn with the free stream, so the Trefftz plane is normal to
 the body x axis. The far-field drag is then the induced force along the
 body x axis, not along the free stream: it has a relative term of order
@@ -279,7 +281,7 @@ class _Configuration:
 
     Iteration counts [-] and relative true residuals [-] use unit-onset
     indices (u, v, w, p, q, r). Direct solves have zero iterations.
-    Residuals are checked for eligible opt-in ground solves. Fallbacks
+    Residuals are checked for eligible automatic or explicit Krylov ground solves. Fallbacks
     keep the failed iterative attempt before the direct solve replaces it.
     Matrix passes [-] count lockstep products across all parity systems,
     including residual checks and failed attempts. Direct anchors use none.
@@ -2275,7 +2277,7 @@ class PanelSolver:
         trust_note = ""
         if not kres.converged:
             msg = (
-                "Pressure Kutta did not converge in 20 iterations; "
+                f"Pressure Kutta did not converge in {kres.n_iters} iterations; "
                 f"final max|delta Cp|={kres.residual:.3e}. Treat the trailing edge with care."
             )
             warnings.warn(msg, RuntimeWarning, stacklevel=3)
@@ -2397,8 +2399,10 @@ class PanelSolver:
         Conditions are grouped by configuration: all free-air conditions
         share one configuration; in ground effect each (attitude, height)
         group is one configuration. Each system of a configuration is
-        factorized once with the default direct option. The opt-in Krylov
-        ground option reuses one anchor per ground offset [m].
+        factorized once with the direct option. The default auto option
+        uses GMRES for eligible CPU Morino ground systems. It reuses one
+        anchor per reference-point ground height [m], as the explicit
+        Krylov option does. Other systems use direct solves.
 
         Parameters
         ----------

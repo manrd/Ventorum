@@ -407,6 +407,11 @@ def _split_selig(coords: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         raise ValueError("Each section_coords array needs at least 4 points.")
     if not np.all(np.isfinite(a)):
         raise ValueError("section_coords holds non-finite values.")
+    from ventorum.core.errors import InputError
+
+    area2 = np.sum(a[:, 0] * np.roll(a[:, 1], -1) - a[:, 1] * np.roll(a[:, 0], -1))
+    if area2 < 0.0:
+        raise InputError("section_coords is clockwise; use counterclockwise Selig order.")
     i_le = int(np.argmin(a[:, 0]))
     if i_le == 0 or i_le == a.shape[0] - 1:
         raise ValueError("section_coords has no leading-edge minimum inside the array.")
@@ -476,11 +481,28 @@ def _interp_rows(fr: np.ndarray, mat: np.ndarray, eta: np.ndarray) -> np.ndarray
 def _as_coord_list(section_coords: np.ndarray | Sequence[np.ndarray], n_sec: int) -> list[np.ndarray]:
     """Return one coordinate array per section."""
     if isinstance(section_coords, np.ndarray):
-        return [np.asarray(section_coords, dtype=float) for _ in range(n_sec)]
-    items = list(section_coords)
+        items = [section_coords] * n_sec
+    else:
+        items = list(section_coords)
     if len(items) != n_sec:
         raise ValueError(f"section_coords has {len(items)} arrays for {n_sec} sections.")
-    return [np.asarray(c, dtype=float) for c in items]
+    from ventorum.core.errors import InputError
+
+    arrays = [np.asarray(c, dtype=float) for c in items]
+    for a in arrays:
+        _split_selig(a)
+        # Keep a nominal nose point at the origin. A blunt leading edge
+        # can instead have its minimum-x points centred on the origin.
+        # Cambered sections can have an overhang forward of that point.
+        at_nose = np.any(np.linalg.norm(a, axis=1) <= 1e-12)
+        leading = a[np.abs(a[:, 0] - np.min(a[:, 0])) <= 1e-12]
+        if not at_nose and not np.allclose(np.mean(leading, axis=0), [0.0, 0.0], rtol=0.0, atol=1e-12):
+            raise InputError("section_coords must have unit chord with the leading-edge reference at (0, 0).")
+        # The target stations run from x/c = 0 to 1. The trailing-edge
+        # midpoint defines that reference, including a blunt edge.
+        if not np.allclose(0.5 * (a[0] + a[-1]), [1.0, 0.0], rtol=0.0, atol=1e-12):
+            raise InputError("section_coords must have unit chord with the trailing-edge midpoint at (1, 0).")
+    return arrays
 
 
 def _active_controls(surf) -> list:
@@ -2380,6 +2402,10 @@ def mesh_aircraft(
     surfs = list(aircraft.surfaces)
     for s in surfs:
         _check_no_node_displacements(s)
+    if kw.get("half", False) and any(not s.is_symmetric for s in surfs):
+        from ventorum.core.errors import InputError
+
+        raise InputError("A half aircraft mesh needs every surface to be symmetric.")
     if isinstance(section_coords_by_surface, dict):
         coord_list = []
         for i, s in enumerate(surfs):

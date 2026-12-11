@@ -22,7 +22,8 @@ a node at each active hinge, so both surfaces carry the kink of the flap.
 Forward of the hinge the stations stay at their chord fractions. Aft of the
 hinge the stations of each deflected surface are stretched linearly from the
 hinge to its rotated trailing edge, so no station falls beyond the trailing
-edge (the rotated trailing edge is forward of x = 1 for any deflection). The
+edge. On a cambered section the rotated trailing edge can lie aft of x = 1,
+so the stretch can also increase the station spacing. The
 trailing-edge nodes use the exact rotated trailing-edge point [chord units],
 so the rotation about the hinge line holds to round-off.
 

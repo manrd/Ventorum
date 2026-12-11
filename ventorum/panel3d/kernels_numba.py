@@ -138,7 +138,7 @@ if HAVE_NUMBA:
         r2 = math.sqrt((x - xl[2]) ** 2 + (y - yl[2]) ** 2 + z * z)
         r3 = math.sqrt((x - xl[3]) ** 2 + (y - yl[3]) ** 2 + z * z)
         om = _tri_omega(x, y, z, xl[0], yl[0], xl[1], yl[1], xl[2], yl[2], r0, r1, r2)
-        if act[3]:
+        if act[2] and act[3]:
             om += _tri_omega(x, y, z, xl[0], yl[0], xl[2], yl[2], xl[3], yl[3], r0, r2, r3)
         return om
 
@@ -595,8 +595,10 @@ if HAVE_NUMBA:
 
 def _work_arrays(collocation, panels):
     """Return the target dtype, the float64 work arrays and the input epsilon [-]."""
+    from ventorum.panel3d.kernels import _triangle_layout
+
     pts = np.asarray(collocation)
-    pans = np.asarray(panels)
+    pans = _triangle_layout(np.asarray(panels))
     target_dtype = np.result_type(pts.dtype, pans.dtype)
     eps = _input_eps(pts, pans)
     return (target_dtype,
@@ -803,16 +805,16 @@ def influence_matrices_numba(
 
 def _run_pair_numba(points, panels_a, panels_b, sign, sigma, far_ratio, want_c, want_rhs):
     """Run the compiled pair kernel and return (C, R, target dtype, R dtype)."""
-    from ventorum.panel3d.kernels import _pair_inputs
+    from ventorum.panel3d.kernels import _pair_inputs, _triangle_layout
 
     _require_numba()
     target_dtype, pts, pa, pb, sig, flat, rhs_dtype, eps = _pair_inputs(
         points, panels_a, panels_b, sigma if want_rhs else None
     )
     pts = np.ascontiguousarray(pts)
-    pa = np.ascontiguousarray(pa)
+    pa = np.ascontiguousarray(_triangle_layout(pa))
     has_b = pb is not None
-    pb = np.ascontiguousarray(pb) if has_b else np.empty((0, 4, 3), dtype=np.float64)
+    pb = np.ascontiguousarray(_triangle_layout(pb)) if has_b else np.empty((0, 4, 3), dtype=np.float64)
     n_p, n_m = pts.shape[0], pa.shape[0]
     mat = np.empty((n_p, n_m) if want_c else (1, 1), dtype=np.float64)
     if want_rhs:

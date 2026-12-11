@@ -40,6 +40,13 @@ Column $k$ of $D$ comes from one back-substitution with the LU factors of $A$ fo
 
 ## Section relation of a lattice strip and the effective angle
 
+At nonzero Mach the vortex-lattice coupling keeps this incompressible
+section relation. There is no section compressibility rule for the
+Prandtl-Glauert factor. The result has a trust note and the call gives a
+runtime warning. The effective angle and polar lookup can differ from
+the compressible inviscid result, even at zero correction. See
+[](compressibility.md). This warning does not change the coupling model.
+
 Each strip of the lattice behaves like a 2D section of the lattice model in its section plane, $C_l = a_j (\alpha_e - \alpha_{0,j})$:
 
 - **Vortex-lattice method.** The chordwise bound vortices, the control points and the boundary normals of the strip form a 2D discrete-vortex section (thin-airfoil theory with small angles; Katz and Plotkin 2001). The normals give the panel angles $\theta_k$, which hold the camber (the zero-lift turn of the normals) and the flap (the turn of the panels behind the hinge). Two right-hand sides with one factorization, a unit angle and the panel angles, give the circulations $\Gamma_\alpha$ and $\Gamma_\theta$. Then $a_j = 2 \sum \Gamma_\alpha / c_j$ and $\alpha_{0,j} = -\sum \Gamma_\theta / \sum \Gamma_\alpha$. For a clean thin strip this gives $a_j = 2\pi$ and $\alpha_{0,j} = 0$ to round-off.
@@ -85,6 +92,18 @@ The coupling uses these definitions:
 **Statement of the assumption and its measured size.** A ground polar pitches the section about its quarter chord at the section angle $\alpha_{v,j}$, with the onset parallel to the ground. It does not keep the strip at its attitude. The vortex-lattice and lifting-line couplings accept this difference. One case gives its size: a planar AR 8 flat-plate wing at $\alpha$ = 4 deg (the attitude of its strips). For its most loaded strip, the 2D flat-plate lift at the effective angle (about 3.9 deg) with the ground line of the strip attitude differs from the lift of the pitched section by $-0.089$ % at $h/c = 0.5$ and by $-0.041$ % at $h/c = 0.25$ (`test_size_of_the_polar_attitude_assumption` in `tests/test_alpha_correction_ground_reference.py`, which pins these values). The difference grows with the difference between $\alpha_{v,j}$ and the attitude (large corrections $\delta_j$, for example near stall); these cases are not measured.
 
 ### Reference of a flapped vortex-lattice strip
+
+With one chordwise panel the lattice uses section mode. Its boundary
+normal already has the Glauert flap shift. The thin-airfoil reference
+therefore keeps `alpha0_thin_airfoil = alpha0_section`, as the lifting
+line does. It does not subtract the shift again.
+
+With chordwise flap panels, the lattice forces also give the flap
+pitching moment. The added polar moment is only its departure from the
+Glauert thin-airfoil flap moment: subtract
+`flap_moment_derivative(hinge) * deflection * kappa` from the polar Cm.
+Here `kappa` is the same ground factor as in the lift reference. This
+keeps the flap moment once. A section-mode lattice keeps its polar Cm.
 
 The inviscid flap lift of the vortex lattice converges with the chordwise panel count as $1/n_\text{chord}$: on a coarse chordwise mesh the lattice flap has a smaller zero-lift shift than thin-airfoil theory. A flapped polar carries the full flap effect. If the polar were read as it is, the coupling would replace the flap effect of the lattice by the full flap effect of the polar: with thin-airfoil polars the coupled result would equal the mesh-converged inviscid value and be higher than the inviscid lattice at the same panel count by the chordwise discretization error of the lattice flap, which halves when $n_\text{chord}$ doubles.
 
@@ -378,6 +397,21 @@ difference between the polar and the reference
 (`tests/test_panel3d_v1_ground_reference.py`).
 
 ### Pressure residual and Jacobian
+
+With body rates, the strip pressure lift and its Jacobian use the local
+onset dynamic pressure at the strip quarter chord. The panel Cp and the
+pressure Kutta jump stay on the free-stream dynamic pressure. The strip
+polar Reynolds number uses the same local onset speed. The correction
+response uses the derivative of this local onset, as in the lattice
+coupling. Polar profile drag and section moment use local dynamic
+pressure too. Profile drag follows the local onset. Its wind-axis lift
+and side-force components enter the totals with its moment. Zero rates
+keep the free-stream arithmetic.
+
+At a sealed control side edge, the polar flap deflection follows the
+partial deflection at the cut section. The panel metadata uses the same
+transition rule as the thick mesh. It does not use a full-deflection
+step at the control limit.
 
 The strip lift is the pressure force of the strip panels along the
 section lift direction $\mathbf l_j$ (see "Section plane of a strip"),

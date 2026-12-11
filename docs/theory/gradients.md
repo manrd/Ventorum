@@ -9,15 +9,21 @@ or tabulated airfoils.
 ## Model in one paragraph
 
 The residual of the linear solve is `R(G, x) = A(x) G - b(x)`, with the circulation `G`
-and the inputs `x`. The circulation comes from the normal production solve. One LU
-factor of `A` gives `G` and every adjoint vector `lambda_j` from `A^T lambda_j =
-df_j/dG`. The total derivative of the output `f_j` is the gradient of the Lagrangian
+and the inputs `x`. The circulation comes from the normal production solve. A separate
+solve of the reference matrix gives all adjoint vectors `lambda_j` from `A^T lambda_j =
+df_j/dG`. All adjoint right-hand sides share one factorization. The total derivative
+of the output `f_j` is the gradient of the Lagrangian
 `f_j(G*, x) - lambda_j . (A(x) G* - b(x))` at the fixed converged `G*`. No automatic
 differentiation runs through the linear solve. The nonlinear lifting line has a residual
 `R(G, x)` that is nonlinear in `G`; the same Lagrangian applies with the Newton Jacobian
 `J = dR/dG` at the converged state in place of `A` (see "Nonlinear lifting line" below).
 
 ## Equations
+
+Surface names must be unique. The node and planform inputs and their result
+dictionaries use these names as keys. Repeated names raise `GradientScopeError`
+before the production solve. In ground effect, `wake_alignment="body"` uses
+the free-stream wake in both production and reference systems.
 
 With the partial derivatives at the fixed `G*`:
 
