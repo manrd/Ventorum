@@ -240,7 +240,19 @@ def test_fast_coupling_system_agrees_with_the_reference(height):
 
 
 def test_sheet_velocity_agrees_with_the_velocity_matrices():
-    """The compiled sheet velocity equals the reference velocity (blunt and sharp edges, ground)."""
+    """The compiled sheet velocity equals the reference velocity (blunt and sharp edges, ground).
+
+    The two paths evaluate the same terms with other formulas and in another
+    order, so they can differ by round-off. The bound is the round-off size
+    of the reference itself: the summation bound 2 (n + 8) eps times the
+    sum of the term magnitudes |V_gamma| |gamma| + |V_inf| [m/s], plus 8 times
+    the largest change of the reference when every input coordinate moves
+    by one unit of round-off (8 random moves). Near the trailing edge the
+    terms cancel, so a bound relative to the result alone tests noise: one
+    point 5 % of the chord behind the edge differed by 1.2e-13 on another
+    platform, where a one-unit move of the inputs changes the reference by
+    5.5e-14. The last assertion keeps the bound at the round-off level.
+    """
     rng = np.random.default_rng(3)
     for blunt in (True, False):
         nodes = AirfoilShape.naca("2412", n_points=81).coords.copy()
@@ -256,7 +268,22 @@ def test_sheet_velocity_agrees_with_the_velocity_matrices():
             with reference_path():
                 ref = cp._vortex_velocity(pts + np.array([0.0, shift]), nd, layout, gamma, ground, v_inf)
             new = cp._vortex_velocity(pts + np.array([0.0, shift]), nd, layout, gamma, ground, v_inf)
-            np.testing.assert_allclose(new, ref, rtol=1e-13, atol=1e-14)
+            eps = np.finfo(np.float64).eps
+            p = pts + np.array([0.0, shift])
+            with reference_path():
+                vg, _ = cp._velocity_matrices(p, nd, layout, np.array([[1.0, 0.0], [2.0, 0.0]]), ground)
+                moves = np.random.default_rng(7)
+                spread = np.zeros_like(ref)
+                for _ in range(8):
+                    nd_m = nd * (1.0 + eps * moves.uniform(-1.0, 1.0, nd.shape))
+                    p_m = p * (1.0 + eps * moves.uniform(-1.0, 1.0, p.shape))
+                    moved = cp._vortex_velocity(p_m, nd_m, layout, gamma, ground, v_inf)
+                    spread = np.maximum(spread, np.abs(moved - ref))
+            terms = np.abs(vg) @ np.abs(gamma) + np.abs(v_inf)[None, :]
+            bound = 2.0 * (len(gamma) + 8) * eps * terms + 8.0 * spread
+            assert np.all(np.abs(new - ref) <= bound), (np.abs(new - ref), bound)
+            # The bound must stay a round-off bound, not a loose tolerance.
+            assert np.all(bound < 1e-10 * np.maximum(np.abs(ref), 1.0))
 
 
 # ---------------------------------------------------------------------------
