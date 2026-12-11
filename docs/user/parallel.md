@@ -56,6 +56,14 @@ The full table of all environment variables is in [Environment variables](enviro
 
 When you give the number of cases in parallel, the kernel threads of each case are the cores divided by that number.
 
+The same division applies when a tuned worker count is reduced to the number
+of available cases. `plan_parallel` refuses invalid job counts even for one case. A
+profile with a nonpositive worker or thread count uses the default plan.
+An instance solved directly with `analyze` or `analyze_sweep` has status
+`completed` and clears an earlier error. The case manager can select it as
+an optimum. Constructor shorthand values must agree with an explicit flight
+condition.
+
 ## Old names
 
 | Old name | Canonical name | Status |

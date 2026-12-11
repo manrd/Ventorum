@@ -55,6 +55,7 @@ import numpy as np
 
 from ventorum.core.datatypes import Aircraft, FlightCondition, SolverResult, SolverSettings
 from ventorum.core.errors import GroundStrikeError, ValidityError
+from ventorum.geometry.controls import MAX_CONTROL_DEFLECTION_DEG
 
 # The documented failures of a solve during the iteration. Each one gives the
 # status "not_converged". All other exceptions propagate to the caller.
@@ -454,8 +455,8 @@ def trim(
     n_vars = len(unknown_names)
 
     # Deflection bounds are [-30, 30] deg per control surface convention
-    ctrl_min_rad = math.radians(-30.0)
-    ctrl_max_rad = math.radians(30.0)
+    ctrl_min_rad = math.radians(-MAX_CONTROL_DEFLECTION_DEG)
+    ctrl_max_rad = math.radians(MAX_CONTROL_DEFLECTION_DEG)
     alpha_min_rad = math.radians(alpha_bounds_deg[0])
     alpha_max_rad = math.radians(alpha_bounds_deg[1])
 
@@ -794,7 +795,8 @@ def trim(
                     else:
                         stop_status = "control_limit"
                         ctrl_name = unknown_names[j]
-                        bnd_deg = -30.0 if points_outward_lower else 30.0
+                        bnd_deg = (-MAX_CONTROL_DEFLECTION_DEG if points_outward_lower
+                                   else MAX_CONTROL_DEFLECTION_DEG)
                         notes.append(
                             f"Control surface {ctrl_name!r} reached deflection bound of {bnd_deg:.1f} deg."
                         )

@@ -30,7 +30,11 @@ from pathlib import Path
 
 import numpy as np
 
-from ventorum.airfoil.geometry import AirfoilGeometryError, AirfoilShape
+from ventorum.airfoil.geometry import (
+    AirfoilGeometryError,
+    AirfoilShape,
+    polygon_self_intersection,
+)
 
 
 def _numbers(line: str) -> list[float] | None:
@@ -102,6 +106,9 @@ def parse_airfoil(text: str, name: str | None = None) -> AirfoilShape:
             if _is_lednicer_counts(second_values, len(data_lines) - 1):
                 return _parse_lednicer(header, data_lines, name)
     coords = _parse_point_lines(data_lines, header)
+    values = _numbers(data_lines[0][1])
+    if values is not None and _counts_like(values) and not _selig_structure(coords):
+        return _parse_lednicer(header, data_lines, name)
     if coords.shape[0] < 3:
         who = header if header is not None else "airfoil"
         raise AirfoilGeometryError(
@@ -136,9 +143,24 @@ def _is_lednicer_counts(values: list[float], n_following: int) -> bool:
     counts (for example a first point (6, 6) of a file in other units)
     fails the sum check and stays a data point.
     """
-    a, b = values
-    whole = a == round(a) and b == round(b)
-    return bool(whole and a >= 2.0 and b >= 2.0 and int(a) + int(b) == n_following)
+    return _counts_like(values) and int(sum(values)) == n_following
+
+
+def _counts_like(values: list[float]) -> bool:
+    """Return whether the line can hold two Lednicer counts [-]."""
+    return len(values) == 2 and all(np.isfinite(v) and v >= 2 and v == int(v) for v in values)
+
+
+def _selig_structure(coords: np.ndarray) -> bool:
+    """Recognize a simple outline with both endpoints at the aft ends."""
+    if len(coords) < 3 or not np.all(np.isfinite(coords)):
+        return False
+    k = int(np.argmin(coords[:, 0]))
+    if k == 0 or k == len(coords) - 1 or polygon_self_intersection(coords) is not None:
+        return False
+    tol = 1e-12 * max(1.0, float(np.ptp(coords[:, 0])))
+    return bool(coords[0, 0] >= np.max(coords[:k + 1, 0]) - tol
+                and coords[-1, 0] >= np.max(coords[k:, 0]) - tol)
 
 
 def _parse_lednicer(

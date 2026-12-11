@@ -710,7 +710,8 @@ class AirfoilShape:
         Parameters
         ----------
         x_hinge : float
-            Hinge chord station [chord units], in (0.05, 0.98).
+            Hinge station as a fraction of this section's chord [-], in
+            (0.05, 0.98). Translation and scale do not change the fraction.
         deflection : float
             Flap deflection [deg], positive when the trailing edge moves
             down. Values satisfy ``abs(deflection) <= 60``.

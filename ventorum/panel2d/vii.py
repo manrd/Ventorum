@@ -2094,6 +2094,7 @@ def case_outputs(setup: CaseSetup, st: CaseState, ue: np.ndarray, x_ref=None) ->
     up, lo = _sides(setup, st)
     mask = _station_mask(setup, st)
     th = st.x[:n, 0].copy()
+    th[~mask[:n]] = np.nan
     _, ds_all, _ = host_edge(setup, st)
     ds = np.where(mask[:n], ds_all[:n], np.nan)
     H = ds / th

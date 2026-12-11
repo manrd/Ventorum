@@ -305,6 +305,7 @@ def test_trim_tool_work_estimate_covers_the_passes(monkeypatch):
     """
     import ventorum.agent.tools as tools
     from ventorum.agent.tools import InputError
+    from ventorum.solvers.lattice_base import MAX_AUTO_N_CHORD
     from ventorum.solvers.trimming import GROUND_N_CHORD_MAX_PASSES
 
     seen: list[int] = []
@@ -317,17 +318,18 @@ def test_trim_tool_work_estimate_covers_the_passes(monkeypatch):
     monkeypatch.setattr(tools, "_planned_panels", lambda *args, **kwargs: 100)
     ground = {"alpha_deg": 3.0, "h_m": 2.0}
     cases = [
-        (None, {"n_panels": 8}, 1),
-        (ground, {"n_panels": 8}, GROUND_N_CHORD_MAX_PASSES),
-        (ground, {"n_panels": 8, "n_chord": 4}, 1),
-        (ground, {"n_panels": 8, "solver": "linear"}, 1),
+        (None, {"n_panels": 8}, 1, 100),
+        # Two symmetric surfaces have 4 * 8 strips. Reserve every later pass.
+        (ground, {"n_panels": 8}, GROUND_N_CHORD_MAX_PASSES, 4 * 8 * MAX_AUTO_N_CHORD),
+        (ground, {"n_panels": 8, "n_chord": 4}, 1, 100),
+        (ground, {"n_panels": 8, "solver": "linear"}, 1, 100),
     ]
-    for fc, sett, passes in cases:
+    for fc, sett, passes, panels in cases:
         seen.clear()
         t = trim(aircraft=dict(WING_TAIL), CL_target=0.5, pitch_control="elevator", flight_condition=fc,
                  settings=sett, max_iterations=7)
         assert_error(t, "invalid_input", "stop after the estimate")
-        assert seen == [(7 + passes) * (1 + 2 * 2) * 100 * 100], (fc, sett)
+        assert seen == [(7 + passes) * (1 + 2 * 2) * panels * panels], (fc, sett)
     assert GROUND_N_CHORD_MAX_PASSES == 3
 
 

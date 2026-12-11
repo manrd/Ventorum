@@ -162,6 +162,10 @@ With the vortex lattice and `settings.n_chord` None, the automatic chordwise cou
 
 ## Execution device and precision
 
+The agent trim tool reserves work for the largest automatic chordwise count
+that a ground-effect trim pass can use. If that work exceeds the tool budget,
+give an explicit chordwise count or reduce the spanwise count.
+
 The solves of `trim` run on the device that the settings and the global device select. `res.device` and `res.precision` give the device and the precision of the solves. In `float32` (the default precision of the GPU pipelines) the tolerances `tol_CL` and `tol_moment` are at least `1e-6`, about ten times the `float32` round-off of the coefficients, and a note says so. `trim` does not change the global device setting.
 
 ## Background

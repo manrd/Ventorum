@@ -119,6 +119,40 @@ a minor version can change a public interface.
 - Gradient solve-count and factorization descriptions match the implementation.
   Coupling warnings give the actual completed iteration count. The panel coupling
   docstring identifies the result keys that belong to lattice models only.
+- Refuse clockwise user sections and repeated consecutive points before 2D
+  panel assembly. Keep an explicit internal path for mathematical image bodies.
+- Select the boundary-layer march start for each batch row, on CPU and GPU.
+- Refuse invalid wake counts and lengths at every viscous 2D entry point.
+- Refuse non-finite viscous 2D angles and ground heights before assembly.
+- Refuse leading-edge sweep near 90 deg and solver counts whose estimated
+  dense influence matrix exceeds the stated memory limit.
+- Keep missing source angles as NaN in polar tables. Use an absolute angle
+  match tolerance instead of a fraction of the requested angle spacing.
+- Keep an empty source polar as a NaN table slice.
+- Refuse inconsistent Lednicer counts unless the points form a valid Selig
+  section. Keep Selig sections whose first point resembles a counts line.
+- Resolve relative coordinate paths before the external airfoil process starts.
+- Preserve the fitted lift slope when a section flap shifts a tabulated polar
+  without a zero-lift crossing.
+- Refuse conflicting flight-condition shorthand in solver instances.
+- Budget ground-effect trim for the largest chordwise count of any pass.
+- Warn when an atomic polar-cache replacement fails and keep the solved polar.
+- Mark unsolved stagnation-node momentum thickness and flat-plate leading-edge
+  skin friction as NaN.
+- Refresh the 2D cache revision. Document the march acceptance tolerance and
+  the two trailing-edge extrapolation rows in the node index.
+- Report a singular batch host warm start as a failed angle.
+- Accept odd requested panel counts for NACA section polars.
+- Refuse one-angle polars for interpolation. Keep single-angle source records
+  available to polar builders.
+- Place a flap hinge at the specified fraction of the section's own chord.
+- Preserve circulation lift when a section flap shifts a tabulated polar.
+- Check parallel worker requests before early returns. Reject invalid tuned
+  counts and divide kernel threads among the active workers.
+- Mark direct instance analyses and sweeps as completed for case selection.
+- Return the same polar row for repeated requests of the same angle.
+- Name time-response and free-flight control histories with radian units.
+- Use the shared control-deflection limit in the trim solver.
 
 - `time_response`, `time_response_batch`, `indicial_response`, `free_flight` and
   `free_flight_batch` refuse a commanded control deflection above the limit of a built

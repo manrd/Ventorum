@@ -49,6 +49,10 @@ MIN_AREA_M2 = 1.0e-12
 MAX_S_REF_AREA_RATIO = 100.0
 #: Largest absolute value of an angle [rad].
 ANGLE_LIMIT_RAD = math.pi
+#: Margin from a vertical leading edge [rad]. tan(sweep_le) is singular there.
+SWEEP_MARGIN_RAD = 1.0e-6
+#: Maximum bytes of one dense float64 influence matrix (2 GiB).
+MAX_DENSE_MATRIX_BYTES = 2 * 1024**3
 #: Largest free-stream speed [m/s].
 SPEED_LIMIT_M_S = 1.0e4
 #: Smallest free-stream speed [m/s] accepted. A smaller speed makes the
@@ -194,7 +198,8 @@ def validate_airfoil(airfoil: object, label: str) -> None:
         If a value is not finite, if the lift-curve slope ``a0``
         [1/rad] of a linear airfoil is not positive, or if a profile drag
         coefficient (``Cd0`` of a linear airfoil, a value of ``Cd_data``
-        of a tabulated airfoil) is negative. A negative profile drag has
+        of a tabulated airfoil) is negative, or if a tabulated airfoil has
+        fewer than two distinct angles [rad]. A negative profile drag has
         no physical meaning: it gives a negative total drag and a thrust
         from the viscous layer. The finite-difference check of the
         gradients (``check_gradients``) steps ``Cd0`` one-sided (forward)
@@ -212,27 +217,32 @@ def validate_airfoil(airfoil: object, label: str) -> None:
                 f"{tag}: Cd0={airfoil.Cd0!r} must be >= 0 (a negative profile drag is not physical)."
             )
     elif isinstance(airfoil, TabulatedAirfoil):
-        tag = f"{label}: tabulated airfoil {airfoil.name!r}"
-        _reject_boolean_numbers(airfoil.Re, f"{tag}: Re")
-        alpha = _check_array(f"{tag}: alpha [rad]", airfoil.alpha, (None,))
-        if alpha.size == 0:
-            raise InputError(f"{tag}: alpha [rad] needs at least 1 data point.")
-        for name in ("alpha", "Cl_data", "Cd_data", "Cm_data", "Cl_circulation_data"):
-            value = getattr(airfoil, name)
-            if value is None and name in ("Cl_data", "Cd_data"):
-                raise InputError(f"{tag}: {name} [-] is required.")
-            if value is not None:
-                arr = _finite_table(f"{tag}: {name}", value)
-                # A scalar moment is an existing supported input.
-                if not (name == "Cm_data" and arr.ndim == 0):
-                    unit = "rad" if name == "alpha" else "-"
-                    _check_array(f"{tag}: {name} [{unit}]", value, (alpha.size,))
-                if name == "Cd_data" and np.any(arr < 0.0):
-                    neg = np.ravel(arr)[np.ravel(arr) < 0.0]
-                    raise InputError(
-                        f"{tag}: Cd_data: {neg.size} value(s) are negative (first: {float(neg[0])!r}); "
-                        "a negative profile drag is not physical."
-                    )
+        _validate_polar_data(airfoil, label, min_points=2)
+
+
+def _validate_polar_data(airfoil: TabulatedAirfoil, label: str, *, min_points: int = 1) -> None:
+    """Check source polar values; section interpolation needs two angles [rad]."""
+    tag = f"{label}: tabulated airfoil {airfoil.name!r}"
+    _reject_boolean_numbers(airfoil.Re, f"{tag}: Re")
+    alpha = _check_array(f"{tag}: alpha [rad]", airfoil.alpha, (None,))
+    if np.unique(alpha).size < min_points:
+        raise InputError(f"{tag}: alpha [rad] needs at least {min_points} distinct data points.")
+    for name in ("alpha", "Cl_data", "Cd_data", "Cm_data", "Cl_circulation_data"):
+        value = getattr(airfoil, name)
+        if value is None and name in ("Cl_data", "Cd_data"):
+            raise InputError(f"{tag}: {name} [-] is required.")
+        if value is not None:
+            arr = _finite_table(f"{tag}: {name}", value)
+            # A scalar moment is an existing supported input.
+            if not (name == "Cm_data" and arr.ndim == 0):
+                unit = "rad" if name == "alpha" else "-"
+                _check_array(f"{tag}: {name} [{unit}]", value, (alpha.size,))
+            if name == "Cd_data" and np.any(arr < 0.0):
+                neg = np.ravel(arr)[np.ravel(arr) < 0.0]
+                raise InputError(
+                    f"{tag}: Cd_data: {neg.size} value(s) are negative (first: {float(neg[0])!r}); "
+                    "a negative profile drag is not physical."
+                )
 
 
 def validate_section(sec: WingSection, idx: int, surface_name: str) -> None:
@@ -258,10 +268,10 @@ def validate_section(sec: WingSection, idx: int, surface_name: str) -> None:
         _check_length(f"{tag}: z_le", sec.z_le)
     if isinstance(sec.airfoil, TabulatedAirfoil):
         n = len(sec.airfoil.alpha)
-        if n == 0:
+        if n < 2:
             raise InputError(
                 f"[{surface_name}] Section {idx}: tabulated airfoil "
-                f"'{sec.airfoil.name}' needs at least 1 data point."
+                f"'{sec.airfoil.name}' needs at least 2 data points."
             )
         if len(sec.airfoil.Cl_data) != n or len(sec.airfoil.Cd_data) != n:
             raise InputError(
@@ -284,6 +294,7 @@ def _validate_mesh_surface(surf: LiftingSurface) -> None:
     _check_array(f"{tag} position [m]", surf.position, (3,))
     for name in ("incidence", "sweep_le", "dihedral"):
         _finite_value(f"{tag} {name} [rad]", getattr(surf, name))
+    _check_sweep(surf)
     if len(surf.sections) < 2:
         raise InputError(f"{tag} sections must contain root and tip.")
     for idx, sec in enumerate(surf.sections):
@@ -337,6 +348,7 @@ def validate_surface(surf: LiftingSurface) -> None:
         _check_length(f"[{surf.name}] position[{k}]", float(comp))
     _check_angle(f"[{surf.name}] incidence", surf.incidence)
     _check_angle(f"[{surf.name}] sweep_le", surf.sweep_le)
+    _check_sweep(surf)
     _check_angle(f"[{surf.name}] dihedral", surf.dihedral)
     if len(surf.sections) < 2:
         raise InputError(
@@ -621,13 +633,34 @@ def validate_flight_condition(fc: FlightCondition) -> None:
         warnings.warn(mismatch, RuntimeWarning, stacklevel=3)
 
 
+def _check_sweep(surf: LiftingSurface) -> None:
+    """Refuse leading-edge sweep within SWEEP_MARGIN_RAD of pi/2 [rad]."""
+    if abs(surf.sweep_le) >= math.pi / 2 - SWEEP_MARGIN_RAD:
+        raise InputError(f"[{surf.name}] sweep_le must satisfy |sweep_le| < "
+                         f"pi/2 - {SWEEP_MARGIN_RAD:g} rad.")
+
+
+def _check_dense_matrix_size(n_panels: int) -> None:
+    """Refuse a float64 matrix above MAX_DENSE_MATRIX_BYTES = 2 GiB."""
+    memory = 8 * int(n_panels)**2
+    if memory > MAX_DENSE_MATRIX_BYTES:
+        raise InputError(f"{n_panels} panels need {memory} bytes for one dense float64 matrix; "
+                         f"the limit is {MAX_DENSE_MATRIX_BYTES} bytes.")
+
+
 def validate_solver_settings(ss: SolverSettings) -> None:
-    """Check :class:`SolverSettings` values."""
+    """Check :class:`SolverSettings` values.
+
+    A symmetric surface with the requested counts must fit one float64
+    influence matrix within MAX_DENSE_MATRIX_BYTES (2 GiB). Automatic
+    chordwise counts use their upper bound, MAX_AUTO_N_CHORD. This check
+    does not allocate the matrix or account for other solver work arrays.
+    """
     _check_type("settings", ss, SolverSettings)
     for name in ("use_symmetry", "proportional_panels", "panel_estimate_mesh_error",
                  "panel_scale_root_thickness", "panel_cache", "report_condition"):
         _check_boolean(name, getattr(ss, name))
-    from ventorum.solvers.factory import VALID_SOLVER_NAMES as valid_solvers
+    from ventorum.solvers.factory import VALID_SOLVER_NAMES as valid_solvers, resolve_solver_type
     if str(ss.solver_type).lower() not in valid_solvers:
         raise InputError(
             f"solver_type='{ss.solver_type}' must be one of {valid_solvers}."
@@ -646,6 +679,10 @@ def validate_solver_settings(ss: SolverSettings) -> None:
         ss.n_chord = _check_int("n_chord", n_chord)
         if ss.n_chord < 1:
             raise InputError(f"n_chord={ss.n_chord} must be a positive integer or None (automatic).")
+    from ventorum.solvers.lattice_base import MAX_AUTO_N_CHORD
+
+    chord_count = (ss.n_chord or MAX_AUTO_N_CHORD) if resolve_solver_type(ss.solver_type) == "vlm" else 1
+    _check_dense_matrix_size(2 * ss.n_panels * chord_count)
     min_panels = getattr(ss, "min_panels", None)
     if min_panels is not None:
         ss.min_panels = _check_int("min_panels", min_panels)

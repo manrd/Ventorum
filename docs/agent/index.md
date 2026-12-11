@@ -240,6 +240,11 @@ print("Cm_alpha_dot(k):", res["derivatives"]["Cm_alpha_dot"])
 
 ## Time-domain response, indicial response and free flight
 
+The time-response and free-flight tools, including their batch forms, return
+control histories as `controls_rad` [rad] and `controls_dot_rad_s` [rad/s].
+Input control waveforms remain in degrees. The Python result dictionaries
+keep their existing `controls` and `controls_dot` keys.
+
 - `ventorum_time_response` (`wing` or `aircraft`, `flight_condition`, `x_cg_m`, `t_end_s` or `n_steps`, optional `dt_s`, `motion`, `controls`, `gust`, `store`, `initial_wake`, `initial_wake_length_m`, `settings`, `detail_level`): time-domain prescribed-wake vortex-ring response in free air or flat-ground effect (`flight_condition.h_m`).
   - Give exactly one of `t_end_s` [s] or `n_steps` [-].
   - `motion` takes any subset of `x_m`, `y_m`, `z_m` [m] and `roll_deg`, `pitch_deg`, `yaw_deg` [deg]. Each axis accepts one waveform object: `{"kind": "samples", "values": [...]}` (explicit samples of length `n_steps + 1`), `{"kind": "harmonic", "amplitude": ..., "frequency_hz": ..., "phase_deg": 0.0}`, `{"kind": "step", "amplitude": ..., "t_start_s": 0.0}`, or `{"kind": "ramp", "amplitude": ..., "duration_s": ..., "t_start_s": 0.0}` (all with optional `"offset"`).

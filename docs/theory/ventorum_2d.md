@@ -244,6 +244,17 @@ The protocol `SectionPolarSource` defines the standard interface for 2D section 
 
 `Ventorum2DPolarSource` implements this protocol using the in-house viscous panel solver. It supports automated on-disk caching through `PolarCache`.
 
+NACA names accept odd and even panel counts. The generator uses an odd point
+count and repanels to the requested panel count when needed. A failed atomic
+cache replacement gives a warning and leaves the solved polar available.
+
+A table builder accepts a source angle only within an absolute tolerance of
+1e-6 deg. Missing angles stay NaN, including every angle of an empty source
+polar. A table query drops these angles. One remaining finite angle is refused
+because it cannot define an interpolant. An empty slice returns an empty polar;
+section validation refuses it before a wing solve. Single-angle source records
+can still be loaded and collected into tables.
+
 Paneling. The source solves the section with `n_panels` panels (default 160). A NACA designation is generated with `n_panels + 1` points. A coordinate section with exactly `n_panels + 1` points is solved with its own nodes, at any node spacing. A coordinate section with another point count is repaneled (see [](airfoils.md)). Thus two coordinate sets of one shape can give different polars when only one of them has `n_panels + 1` points. To solve a coordinate section on repaneled nodes, repanel it first with `AirfoilShape.repanel(n_panels=...)`.
 
 Gaps. An angle that does not converge is dropped from the polar, and the PCHIP interpolation of the polar bridges the interval across it. The polar keeps a gap mask (`TabulatedAirfoil.gap_mask`): one flag per interval between neighbouring angles of the sorted table, True when the interval bridges a dropped angle. A lookup strictly inside a bridged interval gives one `RuntimeWarning` per polar: the value there is interpolated, not a solution. `last_dropped` of the source and the polar name give the number of dropped angles. A cached polar gets its mask again from the requested angles, and a polar or a table file without a mask loads with no mask (no known gap). Dropped angles below the first or above the last converged angle are outside the table and mark no interval. A polar made from other polars keeps the gaps: `PolarTable.at` marks the intervals that bridge a dropped (NaN) point of the table, `deflected_airfoil` keeps the mask of its base polar, and `blend_tabulated` marks an interval when a polar with a weight above 0 bridges it.

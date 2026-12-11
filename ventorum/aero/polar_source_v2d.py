@@ -244,7 +244,8 @@ class Ventorum2DPolarSource:
         caching.
     n_panels : int
         Number of panels [-] of the solved section. Default is 160. A NACA
-        designation is generated with ``n_panels + 1`` points. A coordinate
+        designation is generated with an odd point count, then repaneled
+        when needed to give exactly ``n_panels`` panels. A coordinate
         section (points, a coordinate file or an AirfoilShape) with exactly
         ``n_panels + 1`` points is solved with its own nodes, at any node
         spacing; a coordinate section with another point count is repaneled
@@ -488,7 +489,9 @@ class Ventorum2DPolarSource:
         settings = self._settings(dict(options))
 
         if isinstance(section, str) and is_naca_designation(section):
-            shape = airfoil(section, n_points=self._n_panels + 1)
+            # The generator needs an odd point count. The common repanel
+            # step below supplies the exact requested count for odd panels.
+            shape = airfoil(section, n_points=self._n_panels + 1 + self._n_panels % 2)
             key_section: object = section.strip().lower()
         else:
             # Coordinates or a coordinate file: the factory takes no generator

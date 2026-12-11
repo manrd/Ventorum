@@ -276,7 +276,8 @@ def test_ground_effect_properties():
     rot = np.asarray(res_ge.coordinates)
     mirror = rot.copy()
     mirror[:, 1] *= -1.0
-    two = solve_inviscid([rot, mirror], 0.0)
+    # The clockwise body is a mathematical ground image, not user geometry.
+    two = sv._solve_inviscid([rot, mirror], 0.0, _allow_clockwise=True)
     assert abs(res_ge.Cl_circulation - 2.0 * two.circulation[0]) < 1e-10
     assert res_ge.Cl == res_ge.Cl_pressure
     fa = solve_inviscid(coords, 0.0)

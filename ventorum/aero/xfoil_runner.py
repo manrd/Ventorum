@@ -380,11 +380,11 @@ def _geometry_commands(
     (y/t), then for the deflection [deg], positive down.
     """
     if coord_file is not None:
-        cmds = [f"load {coord_file}"]
+        cmds = [f"load {Path(coord_file).resolve()}"]
     elif airfoil.lower().startswith("naca"):
         cmds = [f"{airfoil}"]
     else:
-        cmds = [f"load {airfoil}"]
+        cmds = [f"load {Path(airfoil).resolve()}"]
     if n_panels is not None:
         cmds.extend(["ppar", f"n {int(n_panels)}", "", ""])
     if flap is not None:

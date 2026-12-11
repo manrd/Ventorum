@@ -226,7 +226,8 @@ def station_newton(kind, st1, ue2, dxi, re, guess, *, ncrit=None, w_forced=None,
     tol : float or None
         Convergence limit of the largest absolute residual [-]. None selects
         1e-10 in float64 and 1e-5 (about 100 times the unit round-off) in
-        float32.
+        float32. Newton stops at this target. A final finite residual below
+        1e3 times this target is accepted, also at the iteration limit.
     law : tuple of array, optional
         ``(a, d)``: when given, the downstream edge velocity is not fixed but
         follows the local interaction law ue2 = a + d ue2 delta_star2, that
@@ -397,41 +398,40 @@ def march_direct_batch(s, ue_batch, Re_ref_batch, xp=None, *, ncrit=9.0, forced_
     xsep = 0.0 * re + nan
     stop = (0.0 * re) > 1.0
 
-    # First station.
-    if theta0 is None and bool(xp.all(ue[:, 0] <= 0.0)):
-        hs0 = stagnation_shape_factor()
-        f0 = float(cl.laminar_cf_factor(hs0)[0])
-        a = ue[:, 1] / (sv[1] - sv[0])
-        th1 = xp.sqrt(f0 / ((2.0 + hs0) * re * a))
-        TH[:, 0] = th1
-        TH[:, 1] = th1
-        DS[:, 0] = hs0 * th1
-        DS[:, 1] = hs0 * th1
+    # Each row selects its own first station. The stagnation start fixes
+    # stations 0 and 1; a flat-plate start at positive s fixes only station 0.
+    stag_start = (ue[:, 0] <= 0.0) & (theta0 is None)
+    hb = blasius_shape_factor()
+    fb = float(cl.laminar_cf_factor(hb)[0])
+    if theta0 is not None:
+        TH[:, 0] = arr(theta0) * (1.0 + 0.0 * re)
+        DS[:, 0] = hb * TH[:, 0]
         C[:, 0] = 0.0
+        start = 1
+    elif float(sv[0]) > 0.0:
+        safe_u0 = xp.where(stag_start, 1.0 + 0.0 * re, ue[:, 0])
+        TH[:, 0] = xp.sqrt(2.0 * fb * sv[0] / (re * safe_u0))
+        DS[:, 0] = hb * TH[:, 0]
+        C[:, 0] = 0.0
+        start = 1
+    else:
+        th1 = xp.sqrt(2.0 * fb * (sv[1] - sv[0]) / (re * ue[:, 1]))
+        TH[:, 0] = 0.0
+        DS[:, 0] = 0.0
+        C[:, 0] = 0.0
+        TH[:, 1] = th1
+        DS[:, 1] = hb * th1
         C[:, 1] = 0.0
         start = 2
-    else:
-        hb = blasius_shape_factor()
-        fb = float(cl.laminar_cf_factor(hb)[0])
-        if theta0 is not None:
-            TH[:, 0] = arr(theta0) * (1.0 + 0.0 * re)
-            DS[:, 0] = hb * TH[:, 0]
-            C[:, 0] = 0.0
-            start = 1
-        elif float(sv[0]) > 0.0:
-            TH[:, 0] = xp.sqrt(2.0 * fb * sv[0] / (re * ue[:, 0]))
-            DS[:, 0] = hb * TH[:, 0]
-            C[:, 0] = 0.0
-            start = 1
-        else:
-            th1 = xp.sqrt(2.0 * fb * (sv[1] - sv[0]) / (re * ue[:, 1]))
-            TH[:, 0] = 0.0
-            DS[:, 0] = 0.0
-            C[:, 0] = 0.0
-            TH[:, 1] = th1
-            DS[:, 1] = hb * th1
-            C[:, 1] = 0.0
-            start = 2
+    if bool(xp.any(stag_start)):
+        hs0 = stagnation_shape_factor()
+        f0 = float(cl.laminar_cf_factor(hs0)[0])
+        a = ue[stag_start, 1] / (sv[1] - sv[0])
+        th1 = xp.sqrt(f0 / ((2.0 + hs0) * re[stag_start] * a))
+        for j in (0, 1):
+            TH[stag_start, j] = th1
+            DS[stag_start, j] = hs0 * th1
+            C[stag_start, j] = 0.0
     post = (0.0 * re) > 1.0
     p_th, p_ds, p_n, p_u, p_dx, p_wf = (0.0 * re for _ in range(6))
     for i in range(start, n):
@@ -440,12 +440,12 @@ def march_direct_batch(s, ue_batch, Re_ref_batch, xp=None, *, ncrit=9.0, forced_
         th1, ds1, c1, u1 = TH[:, i - 1], DS[:, i - 1], C[:, i - 1], ue[:, i - 1]
         u2 = ue[:, i]
         dx = (sv[i] - sv[i - 1]) * (1.0 + 0.0 * re)
-        act = ~stop
+        act = ~stop & (~stag_start if i == 1 else True)
         lam = act & ~TURB[:, i - 1]
         trb = act & TURB[:, i - 1]
-        new_th = 0.0 * re + nan
-        new_ds = 0.0 * re + nan
-        new_c = 0.0 * re + nan
+        new_th = TH[:, i] * 1.0
+        new_ds = DS[:, i] * 1.0
+        new_c = C[:, i] * 1.0
         new_turb = TURB[:, i - 1] | False
         failed = (0.0 * re) > 1.0
         sub_s = (th1, ds1, c1, u1)
@@ -516,7 +516,7 @@ def march_direct_batch(s, ue_batch, Re_ref_batch, xp=None, *, ncrit=9.0, forced_
     cf_l = 2.0 * cl.laminar_cf_factor(xp.where(TURB, 2.6 + 0.0 * H, H), xp=xp)[0] / rt
     cf_t = cl.turbulent_cf(xp.where(TURB, H, 1.4 + 0.0 * H), xp.where(TURB, rt, 1e4 + 0.0 * rt), xp=xp)[0]
     Cf = xp.where(TURB, cf_t, cf_l)
-    Cf = xp.where(stag, nan + 0.0 * Cf, Cf)
+    Cf = xp.where(stag | lead, nan + 0.0 * Cf, Cf)
     ctau = xp.where(TURB, C * C, nan + 0.0 * C)
     nn = xp.where(TURB, nan + 0.0 * C, C)
     m = ue * DS

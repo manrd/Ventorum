@@ -26,7 +26,10 @@ surface back to the trailing edge. The output keeps this order.
 The construction has five steps:
 
 1. Hinge point. The function `flap_hinge_point` puts the hinge at the
-   station `x_hinge` in chord units. The height `y_hinge` is a fraction
+   fraction `x_hinge` of the section chord, measured from its leading edge.
+   Translation and scale do not change this fraction. The construction and
+   hinge treatment use unit-chord coordinates, then restore the input frame.
+   The height `y_hinge` is a fraction
    of the local thickness at that station, from the lower surface (0)
    to the upper surface (1); the default 0.5 is the mid-thickness. The
    chapter {doc}`airfoils` states this definition for the whole package.

@@ -4,11 +4,11 @@
 The module supports:
 
 1. Independent Ventorum instances. Each instance has its own geometry,
-   flight condition, solver settings, case specification and worker pool.
+   flight condition, solver settings and case specification.
 2. Concurrent runs of many instances in threads. The instances do not
    share state.
-3. Nested concurrency. Each instance can use many workers for its own
-   computations (for example angle-of-attack sweeps).
+3. An instance that runs alone can use many workers for its sweep.
+   An instance inside a worker runs its cases without a second pool.
 """
 
 from __future__ import annotations
@@ -43,8 +43,8 @@ class Ventorum:
     """An independent instance of the Ventorum solver.
 
     Each instance is a self-contained execution context that encapsulates its own
-    aerodynamic geometry, flight conditions, solver settings, and dedicated internal
-    worker pool. Multiple instances can execute concurrently in threads with
+    aerodynamic geometry, flight conditions and solver settings.
+    Multiple instances can execute concurrently in threads with
     guaranteed thread safety and complete absence of inter-instance interference.
 
     The instance keeps the results of its last run. ``last_run_mode`` is ``"single"``
@@ -83,8 +83,9 @@ class Ventorum:
     n_panels : int or None
         Panels per semi-span. None: 80 if *settings* is None, otherwise the
         value of *settings*.
-    V_inf : float
-        Free-stream velocity [m/s] (default 50.0).
+    V_inf : float or None
+        Free-stream velocity [m/s] (default 50.0 without a condition).
+        A shorthand that conflicts with *condition* is refused.
     alpha_deg : float or None
         Baseline angle of attack in degrees (default 5.0).
     use_symmetry : bool or None
@@ -108,13 +109,16 @@ class Ventorum:
         backend: str = "auto",
         solver: str | None = None,
         n_panels: int | None = None,
-        V_inf: float = 50.0,
+        V_inf: float | None = None,
         alpha_deg: float | None = None,
         use_symmetry: bool | None = None,
         case_id: str | None = None,
         metadata: dict[str, Any] | None = None,
     ):
         from ventorum.utils.deprecation import canonical_settings, canonical_solver
+        from ventorum import _check_shorthand
+
+        _check_shorthand(condition, None, alpha_deg, V_inf, None)
 
         if solver is not None:
             solver = canonical_solver(solver)
@@ -144,7 +148,7 @@ class Ventorum:
             self.condition = condition.clone()
         else:
             alpha_rad = np.radians(alpha_deg) if alpha_deg is not None else np.radians(5.0)
-            self.condition = FlightCondition(V_inf=V_inf, alpha=alpha_rad)
+            self.condition = FlightCondition(V_inf=50.0 if V_inf is None else V_inf, alpha=alpha_rad)
 
         # Build solver settings. The defaults apply only when no settings are given.
         if settings is not None:
@@ -212,6 +216,8 @@ class Ventorum:
             self.last_run_mode = "single"
             self.last_settings = sett
             self.last_alpha_deg = float(np.degrees(cond.alpha))
+            self.status = "completed"
+            self.error = None
         return res
 
     def analyze_sweep(
@@ -224,7 +230,7 @@ class Ventorum:
         progress: bool = False,
         use_symmetry: bool | None = None,
     ) -> list[SolverResult]:
-        """Execute an angle-of-attack sweep using this instance's worker pool.
+        """Execute an angle-of-attack sweep with the shared parallel planner.
 
         Parameters
         ----------
@@ -297,6 +303,8 @@ class Ventorum:
             self.result = None
             self.last_run_mode = "sweep"
             self.last_alpha_deg = None
+            self.status = "completed"
+            self.error = None
         return results
 
     def run(self, progress: bool = False) -> SolverResult | list[SolverResult]:
@@ -551,9 +559,9 @@ def run_parallel_instances(
 ) -> list[Ventorum]:
     """Execute multiple independent Ventorum instances concurrently in parallel.
 
-    Each instance executes its designated aerodynamic case, using its own dedicated
-    worker pool (`instance.n_jobs`), providing full hierarchical / nested
-    parallelism with verified zero-crosstalk.
+    Each instance executes its case inside one worker. Its sweep does not
+    start another pool. ``instance.n_jobs`` applies when the instance runs
+    alone, including a serial instance backend.
 
     Parameters
     ----------

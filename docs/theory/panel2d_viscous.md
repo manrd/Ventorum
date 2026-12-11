@@ -43,6 +43,12 @@ The Jacobian is exact: forward-mode derivatives of the station equations with re
 
 ## Structure updates
 
+All viscous entry points require an integer `n_wake` of at least two and a
+positive, finite `wake_length`. The wake-end extrapolation needs two panels.
+They refuse non-finite angles and heights before assembly. At a dropped
+stagnation node, `theta`, `delta_star`, `H` and `Cf` are NaN: that node has no
+solved boundary-layer station.
+
 Between Newton iterations: the stagnation point is found again from the total $\gamma$ (it follows $\alpha$ and the viscous solution); when it moves to another panel the stations are reassigned ($\theta$, $\delta^*$ and $c$ carried over node by node) and the node-drop decision is made again. On the same panel a node can be dropped (the stagnation point came too close to it) but not restored, so that the decision cannot oscillate. The transition interval of each side is the first interval where $N$ reaches $n_{crit}$ (or the forced position); when the point leaves its interval downstream the new interval is estimated with the growth rate of the last laminar station. With the continuous transition equations of [](ibl2d_march.md) the solution changes continuously when the transition point passes a station: the equations of interval $j$ with the transition fraction $w = 1$ and of interval $j + 1$ with $w = 0$ are the same. The interval is therefore the only discrete choice, and the rule is the condition $0 \le w \le 1$ on the unclipped fraction of the transition interval. The intervals follow the iterate at every Newton iteration; an interval that alternates during the iteration is a transient of the iterate and is not held. A small band decides a point that lies on a station to within the solve tolerance: the current interval is kept while $w \le 1 + \epsilon_w$, and an upstream interval is taken only when its $w \le 1 - \epsilon_w$, with $\epsilon_w = 10^{-4}$ (`EPS_W`). There the two intervals give the same loads; one interval of shift changes $C_l$ by about $10^{-3}$ and $C_d$ by about $10^{-2}$ (relative), so the band changes the loads by less than $10^{-7}$ and $10^{-6}$. Because the convergence test (below) requires that the rule moves no interval, a converged state satisfies the rule. A converged row whose unclipped fraction is still outside $[-\epsilon_w, 1 + \epsilon_w]$ gets a "transition rule" note in its reason and a warning.
 
 ## Newton step control
