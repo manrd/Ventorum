@@ -611,6 +611,102 @@ def harmonic_tail_normal_influence(
     return np.einsum("msi,mi->ms", v, n_arr)
 
 
+def _displaced_contour_integrals(a: np.ndarray, rho2: np.ndarray, kappa: float) -> np.ndarray:
+    """Return J30, J31, J50 and J51 [1/m^2, 1/m, 1/m^4, 1/m^3].
+
+    Use the same 64-node rule as :func:`_displaced_ray_contour`. Select the
+    compiled backend with the existing ring-kernel backend policy.
+    """
+    from ventorum.aero.vortex_ring import _ring_backend
+
+    if _ring_backend() == "numba":
+        from ventorum.unsteady.tail_numba import displaced_contour_integrals
+
+        return displaced_contour_integrals(
+            np.ascontiguousarray(a).ravel(), np.ascontiguousarray(rho2).ravel(),
+            kappa, _TAN2_64, _DTAN2_W_64,
+        ).reshape((*a.shape, 4))
+
+    L_scale = np.minimum(np.sqrt(a * a + rho2), 2.0 / kappa)
+    uv = L_scale[..., None] * _TAN2_64
+    du_w = L_scale[..., None] * _DTAN2_W_64
+    xi = (1.0 - 1.0j) * uv
+    decay = np.exp(-np.minimum(kappa * uv, 700.0))
+    osc = np.exp(-1j * kappa * uv)
+    wt = (1.0 - 1.0j) * du_w * decay * osc
+    s = xi + a[..., None]
+    r2 = s * s + rho2[..., None]
+    inv_r3 = 1.0 / (np.sqrt(r2) * r2)
+    inv_r5 = inv_r3 / r2
+    return np.stack([
+        np.sum(wt * inv_r3, axis=-1), np.sum((wt * xi) * inv_r3, axis=-1),
+        np.sum(wt * inv_r5, axis=-1), np.sum((wt * xi) * inv_r5, axis=-1),
+    ], axis=-1)
+
+
+class _DisplacedTailPlan:
+    """Reuse upstream filament integrals across motions at one frequency.
+
+    Inputs have the units of :func:`displaced_steady_tail_velocity`. Equal
+    start points and directions share the scalar quadrature. Displacements
+    stay separate, including at a control hinge. Aft points retain the
+    original graded real-segment path and its strip-dependent core radii.
+    """
+
+    def __init__(self, P, p_left, p_right, wake_dir, kappa, wake_length, rc):
+        self.args = (P, p_left, p_right, wake_dir)
+        self.kappa, self.wake_length, self.rc = kappa, wake_length, rc
+        self.n_strips = len(p_left)
+        wd = _broadcast_wake_dir(wake_dir, self.n_strips)
+        keys = np.column_stack([np.vstack([p_right, p_left]), np.tile(wd, (2, 1))])
+        unique, self.inverse = np.unique(keys, axis=0, return_inverse=True)
+        self.n_filaments = len(unique)
+        self.d = unique[:, 3:]
+        self.r = np.asarray(P)[:, None, :] - unique[None, :, :3]
+        self.a = -np.einsum("msi,si->ms", self.r, self.d)
+        self.dx = cross3(self.d[None], self.r)
+        rho2 = np.einsum("msi,msi->ms", self.dx, self.dx)
+        self.fallback = kappa == 0.0 or not np.all(self.a > 0.0)
+        self.integrals = None
+        if not self.fallback:
+            self.norm = np.sqrt(self.a * self.a + rho2)
+            self.integrals = np.empty((*self.a.shape, 4), dtype=np.complex128)
+            step = max(1, _TAIL_CHUNK_BYTES // max(1, self.n_filaments * 64 * 16))
+            for i0 in range(0, len(P), step):
+                slc = slice(i0, i0 + step)
+                self.integrals[slc] = _displaced_contour_integrals(self.a[slc], rho2[slc], kappa)
+        self.nbytes = sum(value.nbytes for value in vars(self).values() if isinstance(value, np.ndarray))
+
+    def velocity(self, u_left, u_right):
+        """Combine cached integrals with corner displacements [m or m/rad]."""
+        if self.fallback:
+            return displaced_steady_tail_velocity(
+                *self.args, u_left, u_right, self.kappa, self.wake_length, self.rc,
+            )
+        n = self.n_strips
+        out = np.zeros((self.r.shape[0], n, 3), dtype=np.complex128)
+        for sign, ids, u in ((1.0, self.inverse[:n], u_right), (-1.0, self.inverse[n:], u_left)):
+            u = _broadcast_disp(u, n, "displacement")[None]
+            r, d, a, norm = self.r[:, ids], self.d[None, ids], self.a[:, ids], self.norm[:, ids]
+            dxr = self.dx[:, ids]
+            dxu = cross3(d, u)
+            uxr = cross3(u, r)
+            rdu = np.einsum("...i,...i->...", r, u)
+            ddu = np.einsum("...i,...i->...", d, u)
+            D = norm * (norm + a)
+            dD = -(2.0 + a / norm) * rdu + norm * ddu
+            static = _INV_4PI * (-dxu / D[..., None] - dxr * (dD / (D * D))[..., None])
+            j30, j31, j50, j51 = np.moveaxis(self.integrals[:, ids], -1, 0)
+            kap = self.kappa
+            osc = _INV_4PI * (
+                ((-1j * kap) * uxr - dxu) * j30[..., None]
+                + (1j * kap) * (-dxu) * j31[..., None]
+                + 3.0 * dxr * (rdu * j50 - ddu * j51)[..., None]
+            )
+            out += sign * (np.exp(-1j * kap * self.wake_length) * osc - static)
+        return out
+
+
 def _displaced_ray_contour(
     r: np.ndarray,
     a: np.ndarray,
