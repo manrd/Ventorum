@@ -28,6 +28,18 @@ a minor version can change a public interface.
 
 ### Changed
 
+- Performance: reuse displaced-tail scalar quadrature across harmonic motions and identical
+  filaments. Keep the numpy reference, add a parallel Numba kernel, and reuse the CUDA
+  complex128 integrals. On the measured 512-ring wing and tail case with four frequencies,
+  the CPU speed-up is 2.38x to 4.84x; the GPU speed-up is 1.20x to 1.58x.
+  These ranges cover free air and ground effect, with and without an elevator.
+- Performance: solve direct pure pitch-rate responses as an extra harmonic right-hand side.
+  Reuse the wake-load matrices. On the same loaded ground-effect cases, this gives a further
+  CPU speed-up of 1.71x to 1.76x and GPU speed-up of 1.75x to 1.82x.
+- Performance: merge coincident harmonic load evaluation points when all targets share one
+  core group. Keep the original force, moment and strip-load weights. On a 512-ring single
+  wing in free air and ground effect, the CPU speed-up is 1.29x to 1.31x; the GPU speed-up
+  is 1.25x to 1.27x. All three changes retain results to round-off.
 - Performance: Ventorum-2D viscous polars (`solve_viscous`, `solve_viscous_batch`) compute the
   boundary-layer equations, their exact Jacobians and the marches of the first estimate in compiled
   (Numba) kernels with the order of operations of the numpy code, which stays the reference path.

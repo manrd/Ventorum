@@ -283,6 +283,23 @@ and the quasi-steady lift-rate limit as $k \to 0$ is $C_{L_q} = C_{L_\alpha} = 2
 
 ## Implementation
 
+The harmonic solve reuses motion-independent displaced-tail scalar integrals
+for each frequency. Equal filament starts and directions share the same
+quadrature, but their displacement vectors stay separate. The upstream
+contour uses the existing numpy rule, a parallel Numba implementation, or
+its CUDA complex128 implementation. Points aft of a tail start retain the
+graded real-segment reference path. The cache is bounded and is released
+after the solve.
+
+Direct pure pitch-rate responses use an extra right-hand-side column of the
+frequency solve. They share its wake-load matrices. The free-air heave and
+pitch combination and all zero-frequency rules stay the same.
+
+When all load targets share one core group, coincident kernel evaluation
+points are merged. Force, moment and strip-lift contributions retain their
+original segment weights and strip indices. Multiple core groups retain
+the full target list.
+
 - `ventorum.aero.vortex_ring`: numpy and Numba quadrilateral vortex-ring kernels and steady wake closure.
 - `ventorum.unsteady.rings`: `RingLattice`, `RingGroundImage`, `build_ring_lattice`, `ground_image_rings`.
 - `ventorum.unsteady.tail`: `harmonic_tail_velocity`, `harmonic_tail_normal_influence`, `displaced_steady_tail_velocity`, and `displaced_steady_tail_normal_influence` (closed-form 3D semi-infinite harmonic wake tail and travelling-wave displaced steady far wake with contour rotation).

@@ -478,6 +478,24 @@ def _check_incompressible_mach(condition: FlightCondition) -> None:
             )
 
 
+def _pure_pitch_heave_scale(system: _HarmonicRingSystem) -> float | None:
+    """Return the heave scale [-] when it cancels pitch incidence."""
+    cos_beta = math.hypot(float(system.d_0[0]), float(system.d_0[2]))
+    e_h = np.asarray(system.e_h, dtype=np.float64)
+    L_0 = np.asarray(system.L_0, dtype=np.float64)
+    heave_scale: float | None = None
+    if system.ground is None:
+        # Free air: the heave axis is along L_0. A pitch rotation about the
+        # body y axis gives the normal velocity V theta cos(beta) along L_0,
+        # so the cancelling heave is cos(beta) / (e_h . L_0) times the unit
+        # heave of H_z. This holds in sideslip and at a loaded mean state.
+        if float(np.linalg.norm(np.cross(e_h, L_0))) <= 1e-12:
+            heave_scale = cos_beta / float(np.dot(e_h, L_0))
+    elif not system.has_mean_load and bool(np.allclose(e_h, cos_beta * L_0, rtol=0.0, atol=1e-12)):
+        heave_scale = 1.0
+    return heave_scale
+
+
 def _solve_pure_pitch_rate_responses(
     system: _HarmonicRingSystem,
     resp: _HarmonicResponse,
@@ -519,19 +537,7 @@ def _solve_pure_pitch_rate_responses(
     n_k = k_solve.size
     out = np.zeros((n_k, 6), dtype=np.complex128)
 
-    cos_beta = math.hypot(float(system.d_0[0]), float(system.d_0[2]))
-    e_h = np.asarray(system.e_h, dtype=np.float64)
-    L_0 = np.asarray(system.L_0, dtype=np.float64)
-    heave_scale: float | None = None
-    if system.ground is None:
-        # Free air: the heave axis is along L_0. A pitch rotation about the
-        # body y axis gives the normal velocity V theta cos(beta) along L_0,
-        # so the cancelling heave is cos(beta) / (e_h . L_0) times the unit
-        # heave of H_z. This holds in sideslip and at a loaded mean state.
-        if float(np.linalg.norm(np.cross(e_h, L_0))) <= 1e-12:
-            heave_scale = cos_beta / float(np.dot(e_h, L_0))
-    elif not system.has_mean_load and bool(np.allclose(e_h, cos_beta * L_0, rtol=0.0, atol=1e-12)):
-        heave_scale = 1.0
+    heave_scale = _pure_pitch_heave_scale(system)
     if heave_scale is not None:
         for ik, kf in enumerate(k_solve):
             if kf == 0.0:
@@ -541,6 +547,9 @@ def _solve_pure_pitch_rate_responses(
                 h_z = getattr(resp.heave, name)[ik]
                 out[ik, ic] = h_th + heave_scale * h_z / (2.0j * kf)
         return out, True
+
+    if resp.pure_pitch_rate is not None:
+        return resp.pure_pitch_rate, False
 
     zero_v = np.zeros_like(system.P_load)
     ey_arm = _ey_cross(system.arm_all)
@@ -1025,7 +1034,7 @@ def dynamic_derivatives(
         controls=ctrl_names,
         wake_alignment=sett.wake_alignment,
     )
-    resp = system.solve(k_solve)
+    resp = system.solve(k_solve, _pure_pitch_rate=_pure_pitch_heave_scale(system) is None)
     pureq_solve, pureq_combined = _solve_pure_pitch_rate_responses(system, resp, k_solve)
 
     # Steady base solve on the identical lattice for the preserved steady trust
