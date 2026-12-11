@@ -8,6 +8,14 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Performance
+
+- Reuse per-strip wake cores in Numba and GPU ring calls. For the measured
+  pitch march (512 bound rings, 200 steps), CPU float64 time falls from
+  26.945 s to 19.853 s (1.36x, 12 threads). Warp float32 time falls from
+  2.463 s to 1.975 s (1.25x). Each time is the median of three warm runs.
+  The NumPy reference and the summation order stay unchanged.
+
 ### Documentation
 
 - Update the front page with current solver and analysis guides, a runnable

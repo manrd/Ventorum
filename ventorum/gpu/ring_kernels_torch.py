@@ -161,6 +161,10 @@ def _build(precision: str) -> SimpleNamespace:  # noqa: C901 - one closure per p
         return X[:, :-1].contiguous(), X[:, 1:].contiguous()
 
     def ring_eval(P, X0, X1, rc2, rc_is_2d, img_mode, gk, go, n, m, out, N=None):
+        # Square and cast one strip row before expansion for vectorised blocks.
+        if rc2.shape[0] != n:
+            rc2 = rc2.repeat(n // rc2.shape[0], 1)
+
         def fn(Q, j0, j1, i0, i1):
             return chain_velocity(Q, X0, X1, rc2, rc_is_2d, j0, j1, i0, i1)
 
@@ -192,6 +196,9 @@ def _build(precision: str) -> SimpleNamespace:  # noqa: C901 - one closure per p
             ring_eval(P, X0, X1, rc2, rc_is_2d, img_mode, gk, go, int(dim[0]), int(dim[1]), outT, N)
 
     def ring_sum(P, X0, X1, gamma, rc2, rc_is_2d, img_mode, gk, go, per_block, n, m, outS):
+        if rc2.shape[0] != n:
+            rc2 = rc2.repeat(n // rc2.shape[0], 1)
+
         def fn(Q, j0, j1, i0, i1):
             return chain_velocity(Q, X0, X1, rc2, rc_is_2d, j0, j1, i0, i1)
 

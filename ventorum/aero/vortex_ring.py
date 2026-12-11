@@ -56,14 +56,22 @@ _CHUNK_BUDGET = 2_000_000
 class _PreparedRingCore:
     """Hold fixed core radii [m] and their packed squares [m^2] for internal reuse.
 
-    The owner must keep the radii fixed and use the same element count and,
-    for pairwise radii, the same evaluation rows. NumPy uses the original
-    radii so that its segment arithmetic stays unchanged.
+    The owner must keep the radii fixed and, for pairwise radii, use the
+    same evaluation rows. Internal wake calls can repeat the columns over
+    complete strip rows. NumPy expands these columns so that its segment
+    arithmetic stays unchanged.
     """
 
     def __init__(self, rc: np.ndarray | float, m: int, n: int, *, backend: str | None) -> None:
         self.rc = rc
         self.packed = _nb.pack_rc2(rc, m, n) if _ring_backend(backend) == "numba" else None
+
+    def numpy_radii(self, n: int) -> np.ndarray | float:
+        """Expand internal strip radii [m] to *n* ring columns for NumPy."""
+        if np.ndim(self.rc) == 0 or self.rc.shape[-1] == n:
+            return self.rc
+        repeats = n // self.rc.shape[-1]
+        return np.tile(self.rc, repeats if self.rc.ndim == 1 else (1, repeats))
 
 
 def _ring_backend(backend: str | None = None) -> str:
@@ -276,7 +284,7 @@ def ring_velocity(
         )
 
     if isinstance(rc, _PreparedRingCore):
-        rc = rc.rc
+        rc = rc.numpy_radii(n)
     c0, c1, c2, c3 = c_arr[:, 0], c_arr[:, 1], c_arr[:, 2], c_arr[:, 3]
     out = np.empty((m, n, 3), dtype=np.float64)
     step = _chunk_rows(m, n)
@@ -367,7 +375,7 @@ def _ring_velocity_sum(
         )
 
     if isinstance(rc, _PreparedRingCore):
-        rc = rc.rc
+        rc = rc.numpy_radii(n)
     out = np.empty((m, 3), dtype=np.float64)
     step = _chunk_rows(m, n)
     for i0 in range(0, m, step):
@@ -463,7 +471,7 @@ def ring_normal_influence(
         )
 
     if isinstance(rc, _PreparedRingCore):
-        rc = rc.rc
+        rc = rc.numpy_radii(n)
     c0, c1, c2, c3 = c_arr[:, 0], c_arr[:, 1], c_arr[:, 2], c_arr[:, 3]
     out = np.empty((m, n), dtype=np.float64)
     step = _chunk_rows(m, n)
