@@ -15,6 +15,11 @@ Velocities follow from $u = \partial\psi/\partial y$, $v = -\partial\psi/\partia
 
 ## Panel influences
 
+User bodies must have finite coordinates, positive consecutive panel lengths,
+and positive signed area in Selig order. The solver refuses a clockwise body
+or a repeated consecutive point before assembly. An internal test route
+accepts clockwise mathematical ground images explicitly.
+
 Local panel frame: $\xi$ along the panel from its start point, $\eta$ along the left normal (for a body in Selig order the left normal points into the body), panel length $L$.
 
 **Linear vortex panel.** With $\gamma(t) = \gamma_1(1 - t/L) + \gamma_2\,t/L$ and $\psi = \frac{1}{4\pi}\int_0^L \gamma(t)\ln\big((\xi - t)^2 + \eta^2\big)\,dt$ (positive $\gamma$ turns clockwise). With the antiderivatives $F_0(u) = u\ln(u^2 + \eta^2) - 2u + 2\eta\arctan(u/\eta)$ and $F_1(u) = \tfrac12(u^2 + \eta^2)\big(\ln(u^2 + \eta^2) - 1\big)$, $I_0 = F_0(\xi) - F_0(\xi - L)$ and $\Delta F_1 = F_1(\xi) - F_1(\xi - L)$:
@@ -49,7 +54,7 @@ where $P_0 = \int_0^L \ln r^2\,dt$ and $P_1 = \int_0^L (t - L/2)\ln r^2\,dt$. Bo
 
 At each node $\psi = \psi_b$ (the constant of body $b$, an extra unknown). Kutta condition per body: $\gamma_{first} + \gamma_{last} = 0$.
 
-**Sharp trailing edge** (gap at or below $10^{-4}$ chord, `ventorum.panel2d.solver.SHARP_TE_GAP`): the first and last nodes coincide and their two stream-function equations would be the same. Both are replaced by linear extrapolation conditions, $\gamma_1 - 2\gamma_2 + \gamma_3 = 0$ and $\gamma_N - 2\gamma_{N-1} + \gamma_{N-2} = 0$: the trailing-edge values are the linear extrapolations of the next two nodes on each side, and the Kutta condition makes the extrapolated speeds equal. This keeps the symmetry of the problem and is well conditioned also for a cusped edge (a single replaced row is singular there: two coincident sheets of opposite strength at the cusp are invisible to the node conditions). Drela (1989) replaces the equation of the last node by an extrapolation of the mean vorticity; the form used here is the author's and is to be checked against that paper.
+**Sharp trailing edge** (gap at or below $10^{-4}$ chord, `ventorum.panel2d.solver.SHARP_TE_GAP`): the first and last nodes coincide and their two stream-function equations would be the same. Both are replaced by linear extrapolation conditions, $\gamma_1 - 2\gamma_2 + \gamma_3 = 0$ and $\gamma_N - 2\gamma_{N-1} + \gamma_{N-2} = 0$: the trailing-edge values are the linear extrapolations in the node index of the next two nodes on each side, and the Kutta condition makes the extrapolated speeds equal. This keeps the symmetry of the problem and is well conditioned also for a cusped edge (a single replaced row is singular there: two coincident sheets of opposite strength at the cusp are invisible to the node conditions). Drela (1989) replaces the equation of the last node by an extrapolation of the mean vorticity; the form used here is the author's and is to be checked against that paper.
 
 **Blunt trailing edge**: a gap panel from the last node to the first node carries a constant vortex sheet $\gamma_{TE} = -\tfrac12(\gamma_{first} - \gamma_{last})(\hat s\cdot\hat t)$ and a constant source sheet $\sigma_{TE} = \tfrac12(\gamma_{first} - \gamma_{last})(\hat t\cdot\hat n_{out})$, where $\hat s$ is the unit vector along the gap panel, $\hat t$ the trailing-edge bisector and $\hat n_{out}$ the outer normal of the gap panel (Drela 1989; the signs follow from the jump conditions of this convention: the flow leaves the gap with the trailing-edge speed along the bisector). The gap panel is not a wall: it is not in the pressure integral.
 

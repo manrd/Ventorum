@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import tempfile
+import warnings
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -160,7 +161,8 @@ class PolarCache:
         Returns
         -------
         Path
-            The cache file written.
+            The intended cache path. A failed atomic replace emits a warning;
+            the solved polar remains usable and the prior entry stays intact.
         """
         path = self.path_for(payload)
         text = json.dumps(_polar_to_dict(polar), indent=2)
@@ -170,7 +172,15 @@ class PolarCache:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(text)
-            os.replace(tmp_name, path)
+            try:
+                os.replace(tmp_name, path)
+            except OSError as error:
+                warnings.warn(f"Could not replace polar cache entry: {error}",
+                              UserWarning, stacklevel=2)
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
         except BaseException:
             try:
                 os.unlink(tmp_name)

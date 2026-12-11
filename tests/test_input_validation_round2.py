@@ -210,7 +210,8 @@ def test_single_point_polar_reader(tmp_path, reader):
     path.write_text("alpha,Cl,Cd,Cm\n0,.2,.01,0\n" if reader is vt.load_csv_polar
                     else "-----\n0 .2 .01 0 0\n", encoding="utf-8")
     af = reader(path)
-    V.validate_airfoil(af, "polar data")
+    with pytest.raises(vt.InputError, match="at least 2"):
+        V.validate_airfoil(af, "polar data")
     np.testing.assert_array_equal(af.alpha, [0.])
     np.testing.assert_array_equal(af.Cl_data, [.2])
 

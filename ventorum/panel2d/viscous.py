@@ -469,6 +469,8 @@ def trace_wake_streamline(bodies, alpha_deg: float, wake_length: float = 1.0, n_
         Wake node coordinates, shape (n_wake_panels + 1, 2) [m].
     """
     body = _single_body(bodies)
+    cp.check_wake_inputs(n_wake_panels, wake_length)
+    cp.check_flow_inputs(alpha_deg, height)
     return cp.build_coupling_system(body, alpha_deg, height=height, wake_length=wake_length,
                                     n_wake=n_wake_panels).wake_nodes
 
@@ -519,6 +521,9 @@ def resolve_body(bodies, chord_ref=None, moment_ref=None):
     body = _single_body(bodies)
     chord, moment, pivot = resolve_reference(body, check_chord_ref(chord_ref), moment_ref)
     coords = body.coords if isinstance(body, AirfoilShape) else body
+    from ventorum.panel2d.solver import _check_body_geometry
+
+    _check_body_geometry(coords)
     return coords, chord, moment, pivot
 
 
@@ -795,7 +800,9 @@ def solve_viscous(
         The loads and distributions of an angle that did not converge are
         NaN.
     """
-    if abs(mach) > 1e-12:
+    cp.check_wake_inputs(n_wake, wake_length)
+    cp.check_flow_inputs(alpha_deg, height)
+    if not np.isfinite(mach) or abs(mach) > 1e-12:
         raise ValueError(f"Only mach=0.0 is supported in solve_viscous, got mach={mach}.")
     if backend != "numpy":
         raise ValueError(f"backend '{backend}' is not supported by solve_viscous; use 'numpy' "
@@ -1764,7 +1771,9 @@ def solve_viscous_flapped(
         Loads, distributions, convergence status and work counters at the
         final deflection.
     """
-    if abs(mach) > 1e-12:
+    cp.check_wake_inputs(options.get("n_wake", 30), options.get("wake_length", 1.0))
+    cp.check_flow_inputs(alpha_deg, options.get("height"))
+    if not np.isfinite(mach) or abs(mach) > 1e-12:
         raise ValueError(f"Only mach=0.0 is supported in solve_viscous_flapped, got mach={mach}.")
     if not np.isfinite(Re) or Re <= 0.0:
         raise ValueError(f"Reynolds number must be positive, got {Re}.")

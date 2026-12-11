@@ -226,7 +226,9 @@ def _case(c) -> ViscousCase:
         out = ViscousCase(**c)
     else:
         out = ViscousCase(**{k: getattr(c, k) for k in ViscousCase.__dataclass_fields__ if hasattr(c, k)})
-    if abs(out.mach) > 1e-12:
+    cp.check_wake_inputs(out.n_wake, out.wake_length)
+    cp.check_flow_inputs(out.alpha, out.height)
+    if not np.isfinite(out.mach) or abs(out.mach) > 1e-12:
         raise ValueError(f"Only mach=0.0 is supported, got mach={out.mach}.")
     if not np.isfinite(out.Re) or out.Re <= 0.0:
         raise ValueError(f"Reynolds number must be positive, got {out.Re}.")
@@ -383,10 +385,14 @@ def _pass(items, bk, upward):
             continue
         try:
             setup = vs.prepare_case(plan["body"], alpha, c.Re, **plan["kw"])
+            start = vs.warm_state(setup, plan["prev"][0], plan["prev"][1])
         except cp.WakeGroundError as exc:
             plan["rows"][float(alpha)] = vs._failed_row(alpha, plan["body"], str(exc))
             continue
-        start = vs.warm_state(setup, plan["prev"][0], plan["prev"][1])
+        except vii.linalg_errors(bk["xp"]) as exc:
+            reason = f"singular: a linear system of the angle setup is singular ({exc}) before a solve at this angle"
+            plan["rows"][float(alpha)] = vs._failed_row(alpha, plan["body"], reason)
+            continue
         work.append((plan, alpha, setup, start))
     groups: dict = {}
     for w in work:

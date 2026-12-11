@@ -175,13 +175,29 @@ class PanelLayout:
         return len(self.idx1)
 
 
-def panel_layout(bodies_np: list) -> PanelLayout:
+def _check_body_geometry(body, *, allow_clockwise=False) -> None:
+    """Check finite points [m], positive panel lengths and counterclockwise order."""
+    b = np.asarray(body, dtype=float)
+    if b.ndim != 2 or b.shape[1] != 2 or len(b) < 3 or not np.all(np.isfinite(b)):
+        raise ValueError("Each body must hold at least 3 finite (x, y) points [m].")
+    if np.any(np.hypot(*np.diff(b, axis=0).T) <= 0.0):
+        raise ValueError("Panel lengths must be positive: repeated consecutive body points.")
+    x, y = (b - b[0]).T
+    area = float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
+    if area == 0.0 or (area < 0.0 and not allow_clockwise):
+        raise ValueError("Body points must run counterclockwise in Selig order with positive area.")
+
+
+def panel_layout(bodies_np: list, *, _allow_clockwise=False) -> PanelLayout:
     """Return the panel index structure of a list of (N, 2) bodies.
 
     Parameters
     ----------
     bodies_np : list of np.ndarray
         Body coordinates in Selig order [m].
+    _allow_clockwise : bool
+        Internal path for mathematical image bodies. User sections must be
+        counterclockwise and every panel must have positive length [m].
 
     Returns
     -------
@@ -192,6 +208,7 @@ def panel_layout(bodies_np: list) -> PanelLayout:
     start = 0
     n_pan = 0
     for b_id, b in enumerate(bodies_np):
+        _check_body_geometry(b, allow_clockwise=_allow_clockwise)
         n = len(b)
         chord = section_chord(b)
         gap = float(np.hypot(*(b[0] - b[-1])))
@@ -696,9 +713,9 @@ def system_matrix(nodes, layout: PanelLayout, ground: bool = False):
     """Return the influence matrix of the stream-function formulation.
 
     Unknowns: the nodal gamma (N values) and the stream-function constant of
-    each body. Rows: the stream-function condition at each node (the last
-    node of a body with a sharp trailing edge holds the extrapolation
-    condition instead), then the Kutta condition of each body.
+    each body. Rows: the stream-function condition at each node (both end
+    nodes of a body with a sharp trailing edge hold extrapolation conditions
+    in the node index instead), then the Kutta condition of each body.
 
     Parameters
     ----------
@@ -1065,13 +1082,25 @@ def solve_inviscid(
         If the backend is unknown, an angle, the height or the ground pivot
         is not finite, ``chord_ref`` is not positive and finite,
         ``moment_ref`` (or ``x_ref``) is not a point of two finite numbers,
-        or ``x_ref`` and ``moment_ref`` differ.
+        or ``x_ref`` and ``moment_ref`` differ. Also if a body does not have
+        positive signed area in Selig order or has a zero-length panel.
     """
+    return _solve_inviscid(
+        bodies, alpha_deg, height=height, height_reference=height_reference, pivot=pivot,
+        sigma=sigma, x_ref=x_ref, chord_ref=chord_ref, moment_ref=moment_ref,
+        backend=backend, device=device, dtype=dtype,
+    )
+
+
+def _solve_inviscid(bodies, alpha_deg, *, height=None, height_reference="pivot", pivot=None,
+                    sigma=None, x_ref=None, chord_ref=None, moment_ref=None,
+                    backend="numpy", device=None, dtype=None, _allow_clockwise=False):
+    """Solve after input checks; allow clockwise image bodies only for internal checks."""
     if backend not in ("numpy", "torch"):
         raise ValueError(f"Unknown backend '{backend}'. Supported backends: 'numpy', 'torch'.")
     blist = _body_list(bodies)
     bodies_np = [_as_numpy(b) for b in blist]
-    layout = panel_layout(bodies_np)
+    layout = panel_layout(bodies_np, _allow_clockwise=_allow_clockwise)
     moment_ref = _moment_alias(x_ref, moment_ref)
     chord_ref, x_ref, quarter = resolve_reference(blist[0], chord_ref, moment_ref)
     if pivot is None:

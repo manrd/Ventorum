@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import numbers
 import os
 import threading
 import warnings
@@ -316,12 +317,21 @@ def plan_parallel(n_tasks: int, n_panels: int | None = None, n_jobs: int | str |
     n_jobs : int, str or None
         ``"auto"`` (or None): the tuned plan of this machine, else the
         built-in default. A positive integer: that many workers. ``-1`` or
-        ``"max"``: one worker per core. ``1``: one case at a time. In every
-        case the kernel threads per worker are the cores divided by the
-        workers.
+        ``"max"``: one worker per core. ``1``: one case at a time. Explicit
+        and default plans divide the cores among the workers. A tuned plan
+        keeps its thread count unless the active worker count is reduced;
+        then the kernel threads per worker are the cores divided by the workers.
     """
     from ventorum.hardware.profile import size_class, tuned_setting
 
+    if n_jobs is not None:
+        if isinstance(n_jobs, str):
+            valid_jobs = n_jobs.lower() in ("auto", "max")
+        else:
+            valid_jobs = (not isinstance(n_jobs, bool) and isinstance(n_jobs, numbers.Integral)
+                          and (n_jobs == -1 or n_jobs >= 1))
+        if not valid_jobs:
+            raise ValueError(f"n_jobs={n_jobs!r} must be a positive integer, -1, 'auto' or 'max'.")
     cores = cpu_cores()
     inner = getattr(_local, "worker_threads", None)
     if inner is not None:
@@ -335,12 +345,20 @@ def plan_parallel(n_tasks: int, n_panels: int | None = None, n_jobs: int | str |
         if isinstance(tuned, dict) and tuned.get("workers") is not None:
             # A profile value that is not a finite number gives the default with one warning.
             workers = _profile_count(tuned["workers"], f"batch.{cls}.workers")
-            if workers:
+            threads = tuned.get("threads")
+            t_value = None if threads is None else _profile_count(threads, f"batch.{cls}.threads")
+            if (workers is not None and workers >= 1
+                    and (t_value is None or t_value >= 1)):
                 w = max(1, min(workers, n_tasks, cores))
-                threads = tuned.get("threads")
-                t_value = None if threads is None else _profile_count(threads, f"batch.{cls}.threads")
-                t = max(1, min(cores // w if t_value is None else t_value, cores // w))
+                # Fewer active workers need a new division of the core budget.
+                # Otherwise keep the valid tuned thread count.
+                t = max(1, cores // w if w < workers or t_value is None
+                        else min(t_value, cores // w))
                 return ParallelPlan(w, t, "profile")
+            if ((workers is not None and workers < 1)
+                    or (t_value is not None and t_value < 1)):
+                _warn_once(f"batch.{cls}.counts", "The machine profile batch counts must be positive; "
+                           "Ventorum uses the default.")
         w, t = _default_plan(n_tasks, n_panels, cores)
         return ParallelPlan(w, t, "default")
     if isinstance(n_jobs, str):

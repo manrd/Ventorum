@@ -105,6 +105,7 @@ from scipy.ndimage import gaussian_filter1d
 
 from ventorum.airfoil.geometry import (
     AirfoilGeometryError,
+    AirfoilShape,
     leading_edge_index,
     polygon_self_intersection,
 )
@@ -155,7 +156,7 @@ def _check_station(x_hinge: float) -> float:
     except (TypeError, ValueError):
         raise ValueError("x_hinge must be a scalar in (0.05, 0.98).") from None
     if not math.isfinite(xh) or not (_X_HINGE_MIN < xh < _X_HINGE_MAX):
-        raise ValueError("x_hinge must lie in (0.05, 0.98) chord units.")
+        raise ValueError("x_hinge must lie in (0.05, 0.98) as a fraction of the section chord.")
     return xh
 
 
@@ -246,7 +247,7 @@ def flap_hinge_point(coords: np.ndarray, x_hinge: float, y_hinge: float = 0.5) -
     coords : numpy.ndarray
         Airfoil coordinates [chord units], shape (N, 2), in Selig order.
     x_hinge : float
-        Hinge chord station [chord units], in (0.05, 0.98).
+        Hinge station as a fraction of the section chord [-], in (0.05, 0.98).
     y_hinge : float
         Hinge height as a fraction [-] of the local thickness at
         ``x_hinge``, from the lower surface (0) to the upper surface
@@ -258,7 +259,8 @@ def flap_hinge_point(coords: np.ndarray, x_hinge: float, y_hinge: float = 0.5) -
         Hinge point [chord units], shape (2,).
     """
     arr = _as_coords(coords)
-    xh = _check_station(x_hinge)
+    origin, scale = AirfoilShape(name="flap", coords=arr).unit_chord_map()
+    xh = origin[0] + scale * _check_station(x_hinge)
     yh = _check_fraction(y_hinge)
     upper, lower = _surfaces(arr)
     return _hinge_from_surfaces(upper, lower, xh, yh)
@@ -271,6 +273,17 @@ def _hinge_from_surfaces(upper: np.ndarray, lower: np.ndarray, xh: float, yh: fl
     y_up = float(np.interp(xh, upper[ku:, 0], upper[ku:, 1]))
     y_lo = float(np.interp(xh, lower[kl:, 0], lower[kl:, 1]))
     return np.array([xh, y_lo + yh * (y_up - y_lo)])
+
+
+def _restore_frame(points, normalized, original, origin, scale):
+    """Restore coordinates [m] and keep surviving input points bit for bit."""
+    result = points * scale + origin
+    kept = {tuple(p): q for p, q in zip(normalized, original)}
+    for i, p in enumerate(points):
+        q = kept.get(tuple(p))
+        if q is not None:
+            result[i] = q
+    return result
 
 
 def _rotate_points(pts: np.ndarray, hinge: np.ndarray, cos_t: float, sin_t: float) -> np.ndarray:
@@ -447,7 +460,7 @@ def deflect_plain_flap(coords: np.ndarray, x_hinge: float, deflection: float,
     coords : numpy.ndarray
         Airfoil coordinates [chord units], shape (N, 2), in Selig order.
     x_hinge : float
-        Hinge chord station [chord units], in (0.05, 0.98).
+        Hinge station as a fraction of the section chord [-], in (0.05, 0.98).
     deflection : float
         Flap deflection [deg], positive when the trailing edge moves
         down. Values satisfy ``abs(deflection) <= 60``.
@@ -505,6 +518,9 @@ def deflect_plain_flap(coords: np.ndarray, x_hinge: float, deflection: float,
     n_rep = _check_panel_count(n_panels, treatment)
     if delta == 0.0 and treatment == "none":
         return arr.copy()
+    origin, scale = AirfoilShape(name="flap", coords=arr).unit_chord_map()
+    original = arr
+    arr = (arr - origin) / scale
     # "repanel" and "merge" build the section also at a zero deflection: the
     # construction then adds the hinge node of each surface and the rotation
     # is zero, so the node set and the result are continuous in the deflection.
@@ -517,7 +533,7 @@ def deflect_plain_flap(coords: np.ndarray, x_hinge: float, deflection: float,
     out = np.vstack([upper_new[::-1], lower_new[1:]])
     _check_output(out, xh, delta, yh)
     if treatment == "none":
-        return out
+        return _restore_frame(out, arr, original, origin, scale)
     i_le = upper_new.shape[0] - 1
     k_up = int(np.argmin(np.linalg.norm(out[: i_le + 1] - hinge_up, axis=1)))
     k_lo = i_le + int(np.argmin(np.linalg.norm(out[i_le:] - hinge_lo, axis=1)))
@@ -528,7 +544,7 @@ def deflect_plain_flap(coords: np.ndarray, x_hinge: float, deflection: float,
     else:
         result = out[_merge_hinge_nodes(out, xh)]
     _check_output(result, xh, delta, yh)
-    return result
+    return _restore_frame(result, arr, original, origin, scale)
 
 
 def _split_at_breaks(grid: np.ndarray, weight: np.ndarray, breaks: np.ndarray,

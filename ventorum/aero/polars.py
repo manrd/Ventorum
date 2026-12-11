@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 
 from ventorum.core.datatypes import TabulatedAirfoil
-from ventorum.utils.validation import _finite_value, validate_airfoil
+from ventorum.utils.validation import _finite_value, _validate_polar_data
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -80,8 +80,8 @@ def load_xfoil_polar(filepath: str | Path) -> TabulatedAirfoil:
     # XFOIL writes the points in the order it ran them (for example two
     # sweeps from alpha = 0), so sort them. TabulatedAirfoil merges repeated alphas.
     order = np.argsort(np.array(alphas, dtype=float), kind="stable")
-    validate_airfoil(TabulatedAirfoil(alpha=np.radians(alphas), Cl_data=cls, Cd_data=cds, Cm_data=cms),
-                     f"{filepath.name}: polar data")
+    _validate_polar_data(TabulatedAirfoil(alpha=np.radians(alphas), Cl_data=cls, Cd_data=cds, Cm_data=cms),
+                         f"{filepath.name}: polar data")
     return TabulatedAirfoil(
         name=name,
         alpha=np.radians(np.array(alphas, dtype=float)[order]),
@@ -152,8 +152,8 @@ def load_csv_polar(
             warnings.warn(f"{filepath}: no {cm_col!r} column; the section pitching moment is taken as zero.",
                           RuntimeWarning, stacklevel=2)
 
-    validate_airfoil(TabulatedAirfoil(alpha=alphas, Cl_data=data[cl_col], Cd_data=data[cd_col], Cm_data=cm_arr),
-                     f"{filepath.name}: polar data")
+    _validate_polar_data(TabulatedAirfoil(alpha=alphas, Cl_data=data[cl_col], Cd_data=data[cd_col], Cm_data=cm_arr),
+                         f"{filepath.name}: polar data")
     order = np.argsort(alphas)
     return TabulatedAirfoil(
         name=filepath.stem,

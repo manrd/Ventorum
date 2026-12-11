@@ -721,7 +721,7 @@ def test_polar_cache_put_uses_atomic_replace(monkeypatch, tmp_path):
 
     monkeypatch.setattr(polar_cache.os, "replace", fail_replace)
     bad_payload = {"airfoil": "naca 2412", "Re": 2e6}
-    with pytest.raises(OSError, match="simulated crash"):
+    with pytest.warns(UserWarning, match="simulated crash"):
         cache.put(bad_payload, _flat_polar())
     assert not cache.path_for(bad_payload).exists()
     assert list(cache.directory.iterdir()) == [out]

@@ -2730,6 +2730,13 @@ def _trim_solve_count(max_iterations: int, n_unknowns: int, passes: int) -> int:
     return int((int(max_iterations) + int(passes)) * (1 + 2 * int(n_unknowns)))
 
 
+def _trim_planned_panels(ac: Aircraft, sett: SolverSettings, condition: FlightCondition) -> int:
+    """Return the largest panel count [-] that any trim pass can use."""
+    if _trim_passes(ac, sett, condition) > 1:
+        return int(_strip_count(ac, sett) * MAX_AUTO_N_CHORD)
+    return _planned_panels(ac, sett, condition, cap=False)
+
+
 @_tool
 def trim(
     wing: Any = None,
@@ -2818,13 +2825,16 @@ def trim(
 
     def _trim_work(s: SolverSettings) -> int:
         # The passes depend only on an automatic n_chord, not on the spanwise count.
-        n_here = _planned_panels(ac, s, fc)
+        n_here = _trim_planned_panels(ac, s, fc)
         return _trim_solve_count(max_iter, n_unknowns, _trim_passes(ac, s, fc)) * n_here * n_here
 
-    sett, fit = _fit_span(ac, sett, settings, lambda s: _planned_panels(ac, s, fc, cap=False), _trim_work)
+    sett, fit = _fit_span(ac, sett, settings, lambda s: _trim_planned_panels(ac, s, fc), _trim_work)
     strips = _check_mesh(ac, sett)
-    case_sett = _case_settings(ac, sett, strips, fc)
-    n_panels = _planned_panels(ac, sett, fc)
+    case_sett = sett if _trim_passes(ac, sett, fc) > 1 else _case_settings(ac, sett, strips, fc)
+    n_panels = _trim_planned_panels(ac, case_sett, fc)
+    if n_panels > MAX_TOTAL_PANELS:
+        raise InputError(f"A trim pass can use {n_panels} panels; the limit is {MAX_TOTAL_PANELS}. "
+                         "Use fewer spanwise panels or an explicit n_chord.")
     _check_call_work(
         _trim_solve_count(max_iter, n_unknowns, _trim_passes(ac, case_sett, fc)) * n_panels * n_panels,
         "fewer panels (smaller n_panels or n_chord) or a smaller max_iterations")
@@ -4146,6 +4156,8 @@ def _format_time_response_payload(
 ) -> dict[str, Any]:
     """Build the JSON-safe payload for one :class:`ventorum.TimeResponseResult`."""
     data = res.to_dict()
+    data["controls_rad"] = data.pop("controls", {})
+    data["controls_dot_rad_s"] = data.pop("controls_dot", {})
 
     where = "free air" if c["h_m"] is None else f"h={c['h_m']:g} m (h/c={c['h_m'] / res.c_ref:.3f})"
     summary = (
@@ -4780,6 +4792,8 @@ def _format_free_flight_payload(
 ) -> dict[str, Any]:
     """Build the JSON-safe payload for one :class:`ventorum.FreeFlightResult`."""
     data = res.to_dict()
+    data["controls_rad"] = data.pop("controls", {})
+    data["controls_dot_rad_s"] = data.pop("controls_dot", {})
 
     where = "free air" if c["h_m"] is None else f"h={c['h_m']:g} m (h/c={c['h_m'] / res.c_ref:.3f})"
     stop_txt = f" Stopped at step {res.ground_contact_step} by ground contact." if res.ground_contact else ""
@@ -5655,16 +5669,17 @@ def _match_angles(requested: list[float], solved_deg: np.ndarray) -> list[int | 
     """Return the index of each requested angle [deg] in *solved_deg*, or None.
 
     Each requested angle takes the closest solved angle within 1e-4 deg. A
-    solved row serves one requested angle only: when two requested angles
+    solved row serves one distinct requested angle only: when two requested angles
     match the same row, the angle that is not the closest gets None (no
-    result), so it never shows the result of another angle.
+    result), so it never shows the result of another angle. Repeated requests
+    of the same angle share its row.
     """
     solved = np.asarray(solved_deg, dtype=float)
     best: list[int | None] = []
     dist: list[float] = []
     for a in requested:
         d = np.abs(solved - float(a))
-        hits = np.flatnonzero(np.isclose(solved, a, atol=1e-4))
+        hits = np.flatnonzero(np.isclose(solved, a, atol=1e-4, rtol=0.0))
         if hits.size == 0:
             best.append(None)
             dist.append(math.inf)
@@ -5678,7 +5693,7 @@ def _match_angles(requested: list[float], solved_deg: np.ndarray) -> list[int | 
         if len(users) > 1:
             keep = min(users, key=lambda j: dist[j])
             for j in users:
-                if j != keep:
+                if requested[j] != requested[keep]:
                     out[j] = None
     return out
 

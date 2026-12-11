@@ -261,7 +261,8 @@ class PolarTable:
         ValueError
             If the query lies outside the table range, or if ``h_over_c``
             is missing for a table with a height axis, or given for a
-            free-air table. No extrapolation is done.
+            free-air table, or if only one finite angle remains. An empty
+            slice returns an empty polar. No extrapolation is done.
         """
         polar, dropped = self._at_with_dropped(Re, flap_deg, h_over_c=h_over_c)
         self._dropped_local.value = dropped
@@ -379,6 +380,8 @@ class PolarTable:
             f"table(Re={query_re:.6g}, flap={query_flap:.6g} deg{name_suffix}, "
             f"{dropped} of {self.alpha_deg.size} alpha dropped)"
         )
+        if keep.size == 1:
+            raise ValueError(f"{name}: need at least 2 finite angles for interpolation.")
         # An interval between two kept angles that holds a dropped (NaN)
         # angle bridges a gap: its values come from the interpolation of the
         # polar across the gap, not from a solution of the source. The gap
@@ -776,6 +779,8 @@ def _place_on_grid(
     if polar is None:
         return cl, cd, cm
     tab_alpha, tab_cl, tab_cd, tab_cm = polar.tables()
+    if tab_alpha.size == 0:
+        return cl, cd, cm
     if tab_cm is None:
         tab_cm = np.zeros_like(tab_cl)
     gap = np.abs(tab_alpha.reshape(-1, 1) - alpha_rad.reshape(1, -1))
@@ -873,7 +878,8 @@ def build_polar_table(
     run in a pool of threads (see *workers*); the XFOIL source starts
     one XFOIL process per call, so its calls run in parallel processes.
     A case that fails to converge becomes a NaN slice; any other error
-    stops the build.
+    stops the build. A source angle must match within 1e-6 deg (absolute).
+    An absent angle, including every angle of an empty polar, becomes NaN.
 
     Parameters
     ----------
@@ -966,11 +972,7 @@ def build_polar_table(
     res = res[order_re]
     flap_sorted = np.sort(requested_flap)
     alpha_rad = np.radians(requested_alpha)
-    if requested_alpha.size > 1:
-        step = float(np.diff(np.sort(np.unique(requested_alpha))).min())
-        tolerance_rad = float(np.radians(0.25 * step))
-    else:
-        tolerance_rad = 1e-6
+    tolerance_rad = float(np.radians(1e-6))
 
     if h_sorted is None:
         grid_items = [

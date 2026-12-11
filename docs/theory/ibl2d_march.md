@@ -58,7 +58,15 @@ With the edge velocity given, the kinetic-energy equation is singular where $dH^
 
 Each station is solved by Newton iteration on $(\theta, \delta^*, c)$ with the exact Jacobian (forward-mode derivatives of the closures). The step is limited so that $\theta$, $\delta^*$ and $c$ change by at most 50 % and $H - 1$ falls by at most 50 %. The tolerance is 1e-10 in float64 and 1e-5 in float32.
 
+The final acceptance check permits a finite residual below `1e3 * tol`,
+including an iteration that reaches its iteration limit. This is a separate,
+looser check than the Newton stopping target. It is an existing code setting,
+not an accuracy guarantee for the integrated solution.
+
 `march_direct_batch` marches many surfaces at once: the station loop is sequential and the work at each station is vectorized over the batch, with numpy or torch (CPU or CUDA).
+Each row selects its own stagnation or flat-plate start. A mixed batch gives
+the same start values as separate marches. At a flat-plate leading edge with
+zero momentum thickness, `Cf` is NaN because no finite friction value exists.
 
 ## Assumptions and envelope
 

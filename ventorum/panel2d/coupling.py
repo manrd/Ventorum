@@ -29,6 +29,7 @@ J. Katz and A. Plotkin, Low-Speed Aerodynamics, 2nd ed., 2001.
 from __future__ import annotations
 
 import threading
+import operator
 from collections import OrderedDict
 from dataclasses import dataclass
 
@@ -185,6 +186,29 @@ class CouplingSystem:
         return len(self.wake_nodes)
 
 
+def check_wake_inputs(n_wake, wake_length) -> None:
+    """Require at least two wake panels and a positive finite wake length [- or m]."""
+    try:
+        n = operator.index(n_wake)
+    except TypeError:
+        raise ValueError("n_wake must be an integer of at least 2.") from None
+    if isinstance(n_wake, (bool, np.bool_)) or n < 2:
+        raise ValueError("n_wake must be an integer of at least 2.")
+    if not np.isfinite(wake_length) or wake_length <= 0.0:
+        raise ValueError("wake_length must be positive and finite.")
+
+
+def check_flow_inputs(alpha_deg, height=None, pivot=None) -> None:
+    """Refuse non-finite angles [deg], height [m] and ground pivot [m]."""
+    if not np.all(np.isfinite(np.asarray(alpha_deg, dtype=float))):
+        raise ValueError("alpha_deg must be finite.")
+    if height is not None:
+        if not np.isfinite(float(height)):
+            raise ValueError("height must be a finite length.")
+        if pivot is not None:
+            sv._finite_pivot(pivot)
+
+
 def wake_spacing(first: float, total: float, n: int) -> np.ndarray:
     """Return n wake panel lengths that grow geometrically from ``first``.
 
@@ -199,13 +223,16 @@ def wake_spacing(first: float, total: float, n: int) -> np.ndarray:
     total : float
         Wake length [m].
     n : int
-        Number of panels.
+        Number of panels, an integer of at least 2.
 
     Returns
     -------
     np.ndarray
         Panel lengths [m], shape (n,).
     """
+    check_wake_inputs(n, total)
+    if not np.isfinite(first) or first <= 0.0:
+        raise ValueError("The first wake panel length must be positive and finite.")
     if first * n >= total:
         return np.full(n, total / n)
 
@@ -348,6 +375,8 @@ def build_coupling_system(body, alpha_deg: float, *, height=None, height_referen
     CouplingSystem
         The inviscid data.
     """
+    check_wake_inputs(n_wake, wake_length)
+    check_flow_inputs(alpha_deg, height, pivot)
     chord_ref, x_ref, quarter = sv.resolve_reference(body, chord_ref, moment_ref)
     b = sv._as_numpy(body)
     layout = sv.panel_layout([b])

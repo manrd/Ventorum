@@ -1286,7 +1286,8 @@ _TIME_CONTROLS_SCHEMA: dict[str, Any] = {
     "type": "object",
     "description": (
         "Prescribed control-surface deflections [deg], mapping ControlSurface name to a "
-        "waveform object [deg] (harmonic, step, ramp, or samples of length n_steps + 1)."
+        "waveform object [deg] (harmonic, step, ramp, or samples of length n_steps + 1). "
+        "Output histories use controls_rad [rad] and controls_dot_rad_s [rad/s]."
     ),
     "additionalProperties": _WAVEFORM_SCHEMA,
 }
