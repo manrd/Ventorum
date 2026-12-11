@@ -2,8 +2,9 @@
 """Adjoint gradients of the vortex lattice and the linear and nonlinear lifting lines.
 
 Discrete adjoint: residual R(G, x) = A(x) G - b(x) for the linear solvers.
-The circulation G comes from the normal production solve. One LU factor of
-A gives G and every adjoint vector: A^T lambda_j = df_j/dG. The total
+The circulation G comes from the normal production solve. A separate solve
+of the reference matrix gives all adjoint vectors: A^T lambda_j = df_j/dG.
+All adjoint right-hand sides share one factorization. The total
 derivative is the gradient of the Lagrangian f_j(G*, x) - lambda_j . R(G*, x)
 at the fixed converged G* (Martins and Hwang 2013; Martins and Ning 2021,
 ch. 6). No automatic differentiation runs through the solve. The nonlinear
@@ -180,6 +181,12 @@ def _refuse_configuration(ac: Any, condition: Any, settings: Any, canonical: str
     """
     from ventorum.core.datatypes import TabulatedAirfoil
 
+    names = [surface.name for surface in ac.surfaces]
+    if len(set(names)) != len(names):
+        raise GradientScopeError(
+            "Adjoint gradients require unique surface names. The geometry has repeated surface "
+            "names, but the node and planform inputs and results use surface names as keys. "
+            "Give each surface a unique name before the gradient call.")
     mach = getattr(condition, "mach", None)
     mach_on = mach is not None and float(mach) > 0.0
     if "mach" in wrt and mach is None:
@@ -890,7 +897,8 @@ def build_reference(
         "n_chord": n_chord,
         "n_unknowns": n_u,
         "n_sources": n_p,
-        "wake_body": str(getattr(settings, "wake_alignment", "freestream")) == "body",
+        "wake_body": (str(getattr(settings, "wake_alignment", "freestream")) == "body"
+                      and condition.h is None),
         "surfaces": surfaces,
         "strip_edges": _l(strip_edges),
         "xi": _t("xi", xi),
@@ -1197,7 +1205,8 @@ class GradientResult:
         Largest relative difference between the differentiated reference
         copy and the production result (see :func:`gradients`).
     n_solves : int
-        Number of production solves (always 1).
+        Number of production solves: the base solve and any neutral-control
+        join branch solves. Reference-system solves are not included.
     n_adjoint : int
         Number of adjoint solves (one per output).
     symmetric : bool

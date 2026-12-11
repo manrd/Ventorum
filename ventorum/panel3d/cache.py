@@ -35,8 +35,9 @@ Rules (see ``docs/design/performance_architecture.md``, section "Caches"):
   does not wait. The second solver is not cached.
 * The arrays of a cached mesh are read-only. The factory gives each call
   its own copies of the strip data and of the mesh statistics. The
-  results of a cached solve are bit-identical to those of an uncached
-  solve with the same thread settings.
+  results of a cached solve agree to round-off with an uncached solve
+  with the same thread settings. Ground GMRES can reuse a different
+  anchor and give a different last digit.
 * A solve that raises an error drops the solver that it used.
 
 :func:`clear_cache` (also ``ventorum.panel3d.clear_cache``) removes all

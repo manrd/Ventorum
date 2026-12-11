@@ -49,7 +49,7 @@ def _control_join_branches(aircraft: Any, lattice: Any, settings: Any,
     field = lattice.geom_cache.get("flap_field")
     if field is None:
         return
-    from ventorum.solvers.factory import make_solver
+    from ventorum.solvers.factory import make_solver, resolve_solver_type
 
     candidates = set()
     for entry in lattice.control_info:
@@ -67,7 +67,7 @@ def _control_join_branches(aircraft: Any, lattice: Any, settings: Any,
             for control in surface.controls:
                 if control.name == name and control.deflection == 0.0:
                     control.deflection = np.finfo(float).tiny
-        branch = make_solver(settings.solver_type).build(active, settings.clone(), condition)
+        branch = make_solver(resolve_solver_type(settings.solver_type)).build(active, settings.clone(), condition)
         selected = branch.geom_cache["flap_field"]
         if (np.array_equal(field["hinge"], selected["hinge"], equal_nan=True)
                 and np.array_equal(

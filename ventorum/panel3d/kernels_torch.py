@@ -230,7 +230,7 @@ def _solid_angle(x, y, z, g: _Geometry):
     yl = [g.yl[None, :, k] for k in range(4)]
     om = _tri_omega(x, y, z, xl[0], yl[0], xl[1], yl[1], xl[2], yl[2], r[0], r[1], r[2])
     om4 = _tri_omega(x, y, z, xl[0], yl[0], xl[2], yl[2], xl[3], yl[3], r[0], r[2], r[3])
-    om = om + torch.where(g.act[None, :, 3], om4, zero)
+    om = om + torch.where(g.act[None, :, 2] & g.act[None, :, 3], om4, zero)
     return torch.where(torch.abs(z) <= tol, wind, om)
 
 

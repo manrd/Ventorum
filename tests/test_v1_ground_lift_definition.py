@@ -172,7 +172,9 @@ def test_pressure_only_ground_polar_keeps_the_old_rule_and_gets_a_note(ideal_gro
 # Free air and polars without circulation data: same bits as before
 # ═══════════════════════════════════════════════════════════════════════════════
 
-#: Values from the code before the change (same machine-independent inputs).
+#: Values from the code before the circulation-lift change (same inputs).
+#: The flap Cm reference excludes the thin-airfoil flap moment already in
+#: the lattice forces.
 _BEFORE = {
     "vlm_free_tab": dict(CL=0.5435441783124823, CDi=0.012147506851064837, CD_total=0.020203446828669952,
                          Cm=-0.18173593236450547, delta_sum=-0.3664367899874704),
@@ -181,7 +183,7 @@ _BEFORE = {
     "vlm_free_table": dict(CL=0.47092298023484497, CDi=0.009110489619031542, CD_total=0.019110489619031543,
                            Cm=-0.15425799436047063, delta_sum=-0.3956453482234822),
     "vlm_free_flap": dict(CL=0.5068129961262599, CDi=0.012096230002177653, CD_total=0.020155506731226944,
-                          Cm=-0.2685390020257866, delta_sum=-0.37021462987759),
+                          Cm=-0.22067439143616738, delta_sum=-0.37021462987759),
     "vlm_ground_freepolar": dict(CL=0.48437998186320635, CDi=0.0040376687036339735,
                                  CD_total=0.012084837411244677, Cm=-0.17726797265903152,
                                  delta_sum=-0.3759016353990824),

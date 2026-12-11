@@ -26,7 +26,8 @@ and its :class:`ventorum.panel3d.solver.PanelSolver` with the factorized
 systems in the cache of :mod:`ventorum.panel3d.cache`. A later solve of the
 same geometry with the same mesh and solver settings uses them again: a
 new angle of attack, sideslip or body rate in free air needs no new
-factorization. The results are the same bits as without the cache.
+factorization. Cached and uncached results agree to round-off. Ground
+GMRES solves can differ in their last digits when they reuse another anchor.
 ``ventorum.panel3d.clear_cache()`` frees the cache.
 
 The mesh uses the defaults of :func:`ventorum.panel3d.mesh.mesh_lifting_surface`:
@@ -41,10 +42,10 @@ Backend selection
 ``"cpu"`` keeps the solve on the CPU; inside a CPU worker thread the
 ``"auto"`` device stays on the CPU; otherwise :func:`ventorum.gpu.use_gpu`
 decides with the work of the dense systems (influence evaluations,
-``N^2`` per system, twice in ground effect). The panel method has no cost
-model of its own yet, so the decision uses the thresholds of the vortex
-lattice. On the GPU the precision is :func:`ventorum.gpu.get_precision`.
-On the CPU the numpy reference kernels are used.
+``N^2`` per system, twice in ground effect) and the panel cost rule.
+On the GPU the precision is :func:`ventorum.gpu.get_precision`.
+On the CPU auto selection uses Numba when installed, and the numpy
+reference kernels otherwise.
 
 Published sources
 -----------------
@@ -108,6 +109,7 @@ from ventorum.geometry.lattice import (
     _surface_eta,
     airfoil_linear_properties,
     resolve_spacing,
+    surface_edge_geometry,
     surface_reference_line,
 )
 from ventorum.panel3d.images import (
@@ -551,6 +553,23 @@ def _surface_strip_maps(
     return right, (left_map if mirror_side else None)
 
 
+def _strip_geometric_angle(condition, meta, ref_point, *, left=False):
+    """Return the strip onset angle [rad] in its chord-normal plane.
+
+    With body rates use the onset at the three-quarter chord [m], as in
+    the lattice strip output (Katz and Plotkin 2001).
+    """
+    chord_dir, normal = meta["chord_dir"], meta["normal"]
+    points = meta["qc_mid"] + 0.5 * meta["chord"][:, None] * chord_dir
+    if left:
+        mirror = np.array([1.0, -1.0, 1.0])
+        chord_dir, normal, points = chord_dir[::-1] * mirror, normal[::-1] * mirror, points[::-1] * mirror
+    onset = float(condition.V_inf) * freestream_direction(condition.alpha, condition.beta)
+    if has_rates(condition):
+        onset = onset + rotation_velocity(condition, points, ref_point)
+    return np.arctan2(np.sum(normal * onset, axis=1), np.sum(chord_dir * onset, axis=1))
+
+
 def _strip_onset_speed(condition: FlightCondition, points: np.ndarray, ref_point: np.ndarray) -> np.ndarray:
     """Return the onset speed [m/s] at the strip quarter-chord *points* (m, 3) [m].
 
@@ -654,13 +673,13 @@ def _spanwise_results_batch(solver, panel_results, conditions, strip_maps, metad
         strip_moment = reduce_panels(moment)
         lift = np.sum(strip_force * lift_axis[:, None, :], axis=-1)
         drag = np.sum(strip_force * drag_axis[:, None, :], axis=-1)
-        alpha = np.array([c.alpha for c in chunk])[:, None]
         for meta, (first, n, has_left) in zip(metadata, surfaces):
             stop = first + n * (2 if has_left else 1)
             ids = np.arange(first, stop)
             area, chord, width = meta["area"], meta["chord"], meta["width"]
             a0, alpha0 = meta["a0"], meta["alpha_L0"]
             y = meta["pos_mid"][:, 1]
+            geometric = np.array([_strip_geometric_angle(c, meta, solver.ref_point) for c in chunk])
             if has_left:
                 # The incidence rows are right then left. Public strips
                 # are left tip to right tip.
@@ -671,6 +690,9 @@ def _spanwise_results_batch(solver, panel_results, conditions, strip_maps, metad
                 a0 = np.concatenate([a0[::-1], a0])
                 alpha0 = np.concatenate([alpha0[::-1], alpha0])
                 y = np.concatenate([-y[::-1], y])
+                geometric_left = np.array([_strip_geometric_angle(c, meta, solver.ref_point, left=True)
+                                           for c in chunk])
+                geometric = np.concatenate([geometric_left, geometric], axis=1)
             cl = lift[:, ids] / np.maximum(q_strip[:, ids] * area, 1e-300)
             cdi = drag[:, ids] / np.maximum(q[:, None] * area, 1e-300)
             cm = strip_moment[:, ids, 1] / np.maximum(q_strip[:, ids] * area * chord, 1e-300)
@@ -679,7 +701,7 @@ def _spanwise_results_batch(solver, panel_results, conditions, strip_maps, metad
             # 2 Gamma / (V_inf c) = local_lift / (q_inf c): the free-stream rule of the lattice.
             cl_ff = 2.0 * gamma / np.maximum(speed[:, None] * chord, 1e-300)
             effective = alpha0 + cl / np.maximum(a0, 1e-9)
-            induced = alpha - effective
+            induced = geometric - effective
             arrays = dict(Cl=cl, Cd_i=cdi, Cm_section=cm, local_lift=local,
                           gamma=gamma, alpha_eff=effective, alpha_i=induced, Cl_freestream=cl_ff)
             if meta["is_symmetric"] and not has_left:
@@ -759,7 +781,7 @@ def _spanwise_reference(solver, p_res, cond, surface_strip_maps, surface_geom_me
         r_local_lift = r_lift / np.maximum(r_width, 1e-300)
         r_gamma = r_local_lift / max(float(cond.rho) * v_inf, 1e-300)
         r_alpha_eff = meta["alpha_L0"] + r_cl / np.maximum(meta["a0"], 1e-9)
-        r_alpha_i = alpha - r_alpha_eff
+        r_alpha_i = _strip_geometric_angle(cond, meta, solver.ref_point) - r_alpha_eff
 
         if meta["is_symmetric"]:
             if l_map is not None:
@@ -786,7 +808,7 @@ def _spanwise_reference(solver, p_res, cond, surface_strip_maps, surface_geom_me
                 l_local_lift = l_lift / np.maximum(r_width[::-1], 1e-300)
                 l_gamma = l_local_lift / max(float(cond.rho) * v_inf, 1e-300)
                 l_alpha_eff = meta["alpha_L0"][::-1] + l_cl / np.maximum(meta["a0"][::-1], 1e-9)
-                l_alpha_i = alpha - l_alpha_eff
+                l_alpha_i = _strip_geometric_angle(cond, meta, solver.ref_point, left=True) - l_alpha_eff
             else:
                 # Symmetric flow reflection on half mesh
                 l_lift = r_lift[::-1]
@@ -1058,6 +1080,16 @@ def _build_geometry(
         a0 = np.array([p[0] for p in props], dtype=float)
         alpha_L0 = np.array([p[1] for p in props], dtype=float)
 
+        edges = surface_edge_geometry(surf, eta_e)
+        cdir = edges["chord_dir"][:-1] + edges["chord_dir"][1:]
+        cdir /= np.linalg.norm(cdir, axis=1)[:, None]
+        normal = np.cross(cdir, np.diff(edges["qc"], axis=0))
+        normal /= np.linalg.norm(normal, axis=1)[:, None]
+        qc_mid = 0.5 * (edges["qc"][:-1] + edges["qc"][1:])
+        if mirrored:
+            mirror = np.array([1.0, -1.0, 1.0])
+            cdir, normal, qc_mid = cdir * mirror, normal * mirror, qc_mid * mirror
+
         surface_geom_meta.append({
             "name": surf.name,
             "is_symmetric": bool(surf.is_symmetric),
@@ -1068,6 +1100,9 @@ def _build_geometry(
             "area": strip_area,
             "a0": a0,
             "alpha_L0": alpha_L0,
+            "chord_dir": cdir,
+            "normal": normal,
+            "qc_mid": qc_mid,
         })
 
         sub_meshes.append(sub)
@@ -2073,8 +2108,7 @@ class PanelMethodSolver(BaseSolver):
                     all_notes.append(p_res.trust_note)
                 # The spanwise count of the main surface (largest projected
                 # area), not of the first surface in the list.
-                main_surf = ac.surfaces[ac.main_surface_index()]
-                main_surf_n_span = main_surf.n_panels or settings.n_panels
+                main_surf_n_span = len(geometry.strip_maps[ac.main_surface_index()][0])
                 far_ratio_active = solver.far_ratio
                 if math.isfinite(far_ratio_active):
                     if gnd is not None:
@@ -2118,7 +2152,7 @@ class PanelMethodSolver(BaseSolver):
                     max_chord_over_c=max_chord_over_c,
                     mesh_stats=mesh_stats,
                     CD_nearfield=totals.CDi_nearfield,
-                    n_span=min(int(s.n_panels or settings.n_panels) for s in ac.surfaces),
+                    n_span=min(len(right) for right, _ in geometry.strip_maps),
                     float32_residuals=dict(cfg.float64_residuals),
                     # Near-field and far-field lateral rule, as for the lattice
                     # (CY in wind axes, Cn in stability axes).

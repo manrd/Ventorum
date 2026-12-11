@@ -182,7 +182,7 @@ def _kernels(precision: str):
                 r3 = wp.sqrt((x - xloc[j, 3]) * (x - xloc[j, 3]) + (y - yloc[j, 3]) * (y - yloc[j, 3]) + z * z)
                 om = tri_omega(x, y, z, xloc[j, 0], yloc[j, 0], xloc[j, 1], yloc[j, 1],
                                xloc[j, 2], yloc[j, 2], r0, r1, r2)
-                if act[j, 3] != 0:
+                if act[j, 2] != 0 and act[j, 3] != 0:
                     om = om + tri_omega(x, y, z, xloc[j, 0], yloc[j, 0], xloc[j, 2], yloc[j, 2],
                                         xloc[j, 3], yloc[j, 3], r0, r2, r3)
             return om

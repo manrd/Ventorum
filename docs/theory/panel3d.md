@@ -4,6 +4,17 @@ This document describes the theory, boundary conditions, wake model, unit-onset 
 
 ## Overview
 
+Section coordinates must use counterclockwise Selig order and unit chord,
+with the leading-edge reference at (0, 0) and the trailing-edge midpoint
+at (1, 0). Clockwise sections raise
+`InputError` before the panel mesh is built. A half aircraft mesh requires
+every surface to be symmetric; a one-sided surface raises `InputError`.
+
+The reported strip induced angle is the local geometric angle minus the
+effective angle. The geometric angle uses the strip chord direction and
+normal. With body rates it uses the onset at the strip three-quarter chord,
+as the lattice strip output does. Incidence and twist are included.
+
 Ventorum-3DP solves the steady, incompressible, inviscid potential flow around arbitrary three-dimensional lifting configurations and non-lifting bodies. The method discretizes the surface into planar quadrilateral and triangular panels. Each body panel carries a constant source distribution of strength $\sigma$ and a constant doublet distribution of strength $\mu$.
 
 The total velocity potential $\Phi$ in the fluid is the sum of the onset potential $\Phi_{\infty}$ and the perturbation potential $\phi$:
@@ -330,7 +341,7 @@ The wake image follows the wake: each wake panel is reflected across the ground 
 
 In ground effect, the relative orientation and distance between the aircraft and the ground depend on the attitude $(\alpha, \beta, \phi)$ and height $h$, and the wake follows the free stream. Consequently, the influence matrix depends on attitude and height. Linear superposition of the six unit onsets remains valid for a fixed attitude and height.
 
-The method `solve_conditions` groups flight conditions by configuration (ground normal, ground offset and wake direction), factorizes the system once per group, and evaluates all conditions within that group. This is the direct ground solve. The default ground solve (`panel_ground_solver="auto"`) uses a Krylov method for CPU configurations with the Morino Kutta condition: the first configuration at each ground offset is factorized as an anchor, and GMRES, preconditioned by the anchor LU, solves the later configurations at that offset without a new factorization. Free air, the GPU backend and the pressure Kutta condition use the direct solve (see the Ventorum-3DP chapter, section *Krylov solve in ground effect*).
+The method `solve_conditions` groups flight conditions by configuration (ground normal, ground offset and wake direction), factorizes the system once per group, and evaluates all conditions within that group. This is the direct ground solve. The default ground solve (`panel_ground_solver="auto"`) uses a Krylov method for CPU configurations with the Morino Kutta condition: the first configuration at each reference-point ground height is factorized as an anchor, and GMRES, preconditioned by the anchor LU, solves the later configurations at that reference-point height without a new factorization. Free air, the GPU backend and the pressure Kutta condition use the direct solve (see the Ventorum-3DP chapter, section *Krylov solve in ground effect*).
 
 Any geometry or wake touching or crossing below the ground plane raises a `GroundStrikeError` (a `ValueError`).
 
