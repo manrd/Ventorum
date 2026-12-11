@@ -220,7 +220,10 @@ def test_gpu_wake_table_matches_unmerged(monkeypatch, kernel, precision, symmetr
     monkeypatch.setattr(engine, "launch", counted)
     new = engine.vlm_system(dl, md, cs, 0, 1, lat).cpu().numpy()
     assert calls == [(1, lat.n_strips, umap.n)] * (2 if ground else 1)
-    if not ground:
+    # In float32 the wake-table path and the plain path of the existing GPU
+    # twin round differently (one float32 unit), also before the CPU change;
+    # float64 is exact in free air.
+    if not ground and precision == "float64":
         np.testing.assert_array_equal(new, ref)
     else:
         tol = 1e-12 if precision == "float64" else 1e-5
