@@ -478,6 +478,10 @@ def _interp_rows(fr: np.ndarray, mat: np.ndarray, eta: np.ndarray) -> np.ndarray
     return out
 
 
+# Tolerance [chord units] of the unit-chord check of section coordinates.
+_UNIT_CHORD_TOL = 1e-6
+
+
 def _as_coord_list(section_coords: np.ndarray | Sequence[np.ndarray], n_sec: int) -> list[np.ndarray]:
     """Return one coordinate array per section."""
     if isinstance(section_coords, np.ndarray):
@@ -494,13 +498,16 @@ def _as_coord_list(section_coords: np.ndarray | Sequence[np.ndarray], n_sec: int
         # Keep a nominal nose point at the origin. A blunt leading edge
         # can instead have its minimum-x points centred on the origin.
         # Cambered sections can have an overhang forward of that point.
-        at_nose = np.any(np.linalg.norm(a, axis=1) <= 1e-12)
-        leading = a[np.abs(a[:, 0] - np.min(a[:, 0])) <= 1e-12]
-        if not at_nose and not np.allclose(np.mean(leading, axis=0), [0.0, 0.0], rtol=0.0, atol=1e-12):
+        # The check refuses a section in other units or another frame. A
+        # tolerance of 1e-6 chord accepts coordinates whose nose point is
+        # rounded or guarded (for example a square root kept above 1e-12).
+        at_nose = np.any(np.linalg.norm(a, axis=1) <= _UNIT_CHORD_TOL)
+        leading = a[np.abs(a[:, 0] - np.min(a[:, 0])) <= _UNIT_CHORD_TOL]
+        if not at_nose and not np.allclose(np.mean(leading, axis=0), [0.0, 0.0], rtol=0.0, atol=_UNIT_CHORD_TOL):
             raise InputError("section_coords must have unit chord with the leading-edge reference at (0, 0).")
         # The target stations run from x/c = 0 to 1. The trailing-edge
         # midpoint defines that reference, including a blunt edge.
-        if not np.allclose(0.5 * (a[0] + a[-1]), [1.0, 0.0], rtol=0.0, atol=1e-12):
+        if not np.allclose(0.5 * (a[0] + a[-1]), [1.0, 0.0], rtol=0.0, atol=_UNIT_CHORD_TOL):
             raise InputError("section_coords must have unit chord with the trailing-edge midpoint at (1, 0).")
     return arrays
 
