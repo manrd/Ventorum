@@ -71,12 +71,18 @@ def test_gpu_triangle_closing_edge(backend):
     else:
         from ventorum.panel3d import kernels_torch as module
     points, triangle, equivalent, normal = _case()
-    pts = torch.as_tensor(points, device="cuda")
-    tri = torch.as_tensor(triangle, device="cuda")
-    ref = torch.as_tensor(equivalent, device="cuda")
     influence = getattr(module, "influence_matrices_" + backend)
-    actual = influence(pts, tri, far_ratio=np.inf)[1].cpu().numpy()
-    expected = influence(pts, ref, far_ratio=np.inf)[1].cpu().numpy()
+
+    def host(value):
+        # The kernels take host arrays and can return device tensors.
+        return value.cpu().numpy() if hasattr(value, "cpu") else np.asarray(value)
+
+    actual = host(influence(points, triangle, far_ratio=np.inf)[1])
+    expected = host(influence(points, equivalent, far_ratio=np.inf)[1])
     np.testing.assert_allclose(actual, expected, atol=1e-6, rtol=0)
+    # Against numpy, the GPU kernels agree to about 1.5e-5 at the points
+    # 1e-12 above the edge, also before the closing-edge fix (a property of
+    # the existing GPU arithmetic in this singular limit). The defect was an
+    # error of 0.25, so 1e-4 still detects it.
     np.testing.assert_allclose(actual, kernels.doublet_potential(points, equivalent, far_ratio=np.inf),
-                               atol=1e-6, rtol=0)
+                               atol=1e-4, rtol=0)
