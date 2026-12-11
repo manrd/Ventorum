@@ -7,8 +7,8 @@ wake direction. The panels of one strip therefore share their pair of
 semi-infinite wake rays when they also share the core radius and the core
 group (bit for bit). The helper ``ventorum.aero.vortex._wake_pair_groups``
 finds these shared pairs, and :func:`ventorum.aero.vortex.induced_velocity`
-evaluates each shared pair once with the summed circulation. The assembly
-keeps the unmerged path. The results must equal the unmerged code to
+evaluates each shared pair once with the summed circulation. Cached
+assembly shares the pair values and keeps the source order. The results must equal the unmerged code to
 round-off.
 
 The gradient code (``ventorum.sensitivity``) has its own kernels and does

@@ -106,6 +106,17 @@ Consumer GPUs run float64 at 1/32 of the float32 rate or less. The compensated p
 
 ## Implementation
 
+Cached influence matrices reuse coincident wake-ray pairs. Adjacent sources
+share a pair only when their trailing-edge points, wake direction, core
+radius and core group match. The compiled kernel evaluates each pair once
+per target. Numba and Cython fold the pair table in compiled loops. The
+fold applies source signs and adds contributions in the original source
+order. The fixed part of the matrix is then added as before. The numpy
+reference and the uncached assembly keep their full horseshoe calculation.
+The GPU lattice pipelines already use wake tables for this operation.
+`tests/test_influence_wake_pairs.py` checks the source counts, the core
+rule, and parity against the numpy reference and the unmerged paths.
+
 - `ventorum.aero.vortex`: `segment_velocity`, `ray_velocity` and `horseshoe_velocity_tensor` (numpy reference); `influence_matrix`, `velocity_tensor_unknowns`, `induced_velocity`.
 - Compiled backends with the same equations: `ventorum.aero.vortex_numba` (Numba), `ventorum.aero.vortex_cython` (Cython), `ventorum.aero.vortex_torch` (PyTorch), and the GPU kernels in `ventorum.gpu.kernels` (NVIDIA Warp). Parity tests compare each backend with the numpy reference (`tests/test_kernels.py`).
 - `ventorum.aero.vortex.HorseshoeSet` (sources) and `Targets` (core groups of the evaluation points).
