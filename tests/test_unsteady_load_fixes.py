@@ -1,0 +1,192 @@
+# Author: Manuel Alejandro Rodriguez Diaz, PhD
+"""Regression checks for section moments, control seals and ground images."""
+
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+import ventorum as vt
+from ventorum import gpu
+from ventorum.aero.loads import leg_force_rules, leg_segments
+from ventorum.geometry.lattice import build_lattice
+from ventorum.unsteady.rings import build_ring_lattice
+from ventorum.unsteady.timedomain import _build_control_rig, _compute_flap_velocities, _deform_body_geometry
+
+pytestmark = pytest.mark.filterwarnings("ignore::RuntimeWarning")
+
+SETTINGS = vt.SolverSettings(n_panels=4, n_chord=4, spacing="uniform", chord_spacing="uniform")
+CONDITION = vt.FlightCondition(V_inf=25.0, alpha=np.radians(3.0))
+
+
+@pytest.fixture(params=["cpu", pytest.param("gpu", marks=pytest.mark.gpu)])
+def device(request):
+    if request.param == "gpu" and not gpu.available():
+        pytest.skip("CUDA is not available")
+    previous, precision = gpu.get_device(), gpu._precision
+    gpu.set_device(request.param)
+    gpu.set_precision("float64")
+    yield request.param
+    gpu.release()
+    gpu.set_device(previous)
+    gpu.set_precision(precision)
+
+
+def _aircraft(cm0=0.0, *, shape=None, tabulated=False, cm_slope=0.0):
+    if tabulated:
+        alpha = np.linspace(-0.3, 0.3, 13)
+        airfoil = vt.TabulatedAirfoil(
+            alpha=alpha, Cl_data=2 * np.pi * alpha, Cd_data=np.zeros_like(alpha),
+            Cm_data=cm0 + cm_slope * alpha,
+        )
+    else:
+        airfoil = vt.LinearAirfoil(Cm0=cm0)
+    wing = vt.LiftingSurface(
+        semi_span=3.0,
+        sections=[vt.WingSection(0.0, 1.0, airfoil=airfoil, shape=shape),
+                  vt.WingSection(1.0, 1.0, airfoil=airfoil, shape=shape)],
+    )
+    return vt.Aircraft(surfaces=[wing], ref_point=np.array([0.25, 0.0, 0.0]))
+
+
+@pytest.mark.parametrize("tabulated", [False, True])
+def test_polar_section_moment_matches_steady_increment(device, tabulated):
+    runs = [vt.time_response(_aircraft(cm, tabulated=tabulated), CONDITION, SETTINGS,
+                             n_steps=2, initial_wake="steady", initial_wake_length=3.0)
+            for cm in (0.0, -0.05)]
+    expected = runs[1].base.totals.Cm - runs[0].base.totals.Cm
+    assert expected == pytest.approx(-0.05, abs=1e-13)
+    np.testing.assert_allclose(runs[1].Cm - runs[0].Cm, expected, rtol=1e-11, atol=1e-13)
+    assert runs[1].device == device
+
+
+def test_geometric_camber_does_not_add_polar_moment(device):
+    runs = [vt.time_response(_aircraft(cm, shape="2412"), CONDITION, SETTINGS, n_steps=1)
+            for cm in (0.0, -0.05)]
+    np.testing.assert_array_equal(runs[1].Cm, runs[0].Cm)
+
+
+def test_section_moment_uses_local_onset_pressure(device):
+    # A forward speed of 5 m/s raises the relative onset from 25 to 30 m/s.
+    runs = [vt.time_response(_aircraft(cm), CONDITION, SETTINGS, n_steps=2,
+                             motion={"x": lambda t: -5.0 * t})
+            for cm in (0.0, -0.05)]
+    np.testing.assert_allclose(runs[1].Cm - runs[0].Cm, -0.05 * (30.0 / 25.0) ** 2,
+                               rtol=1e-8, atol=1e-12)
+
+
+@pytest.mark.parametrize("motion", [{"z": lambda t: 0.3}, {"pitch": lambda t: 0.02}])
+def test_frozen_flight_offset_matches_prescribed_ground_loads(device, motion):
+    condition = vt.FlightCondition(V_inf=25.0, alpha=np.radians(4.0), h=0.5)
+    args = (_aircraft(), condition, SETTINGS)
+    kwargs = dict(n_steps=2, motion=motion, initial_wake="steady", initial_wake_length=3.0)
+    prescribed = vt.time_response(*args, **kwargs)
+    frozen = vt.free_flight(*args, mass=80.0, inertia=np.diag([16.0, 24.0, 36.0]), dofs=(), **kwargs)
+    for name in ("CL", "CD", "CY", "Cl", "Cm", "Cn"):
+        np.testing.assert_allclose(getattr(frozen, name), getattr(prescribed, name), rtol=1e-11, atol=1e-13)
+    assert frozen.device == device
+
+
+def _sealed_controls(inner=0.0, outer=0.0, *, shape=None):
+    wing = vt.LiftingSurface(
+        semi_span=3.0,
+        controls=[vt.ControlSurface("inner", 0.0, 0.5, 0.6, inner),
+                  vt.ControlSurface("outer", 0.5, 1.0, 0.8, outer)],
+        sections=[vt.WingSection(0.0, 1.0, shape=shape), vt.WingSection(1.0, 1.0, shape=shape)],
+    )
+    return vt.Aircraft(surfaces=[wing], ref_point=np.array([0.25, 0.0, 0.0]))
+
+
+@pytest.mark.parametrize("shape", [None, "2412"])
+@pytest.mark.parametrize("initial,command", [((0.0, 0.0), (0.05, 0.15)), ((0.05, 0.15), (0.0, 0.0))])
+def test_transition_control_geometry_matches_builder(shape, initial, command):
+    settings = vt.SolverSettings(n_panels=4, n_chord=10, spacing="uniform", chord_spacing="uniform")
+    old, new = [build_lattice(_sealed_controls(*angles, shape=shape), settings,
+                              n_chord=10, chord_spacing="uniform") for angles in (initial, command)]
+    old_rings, new_rings = build_ring_lattice(old), build_ring_lattice(new)
+    rig, _, _ = _build_control_rig(
+        old, old_rings, leg_force_rules(old)[0],
+        dict(zip(("inner", "outer"), [np.full(3, value) for value in command], strict=True)),
+        np.arange(3, dtype=float), 1.0,
+    )
+    moved = _deform_body_geometry(rig, old, old_rings, rig.dd_edges[0])
+    expected = (new.a, new.b, new.cp, new.normal_bc, new_rings.corners,
+                new_rings.te_left, new_rings.te_right, new.te_left, new.te_right,
+                new_rings.side_nodes, new.a_kink, new.b_kink, leg_force_rules(new)[0])
+    for actual, reference in zip(moved, expected, strict=True):
+        if reference is not None:
+            np.testing.assert_allclose(actual, reference, rtol=1e-12, atol=1e-13)
+
+
+def test_transition_control_loads_match_builder(device):
+    settings = vt.SolverSettings(n_panels=4, n_chord=10, spacing="uniform", chord_spacing="uniform")
+    commanded = vt.time_response(_sealed_controls(), CONDITION, settings, n_steps=2,
+                                 controls={"outer": np.full(3, 0.15)})
+    built = vt.time_response(_sealed_controls(outer=0.15), CONDITION, settings, n_steps=2)
+    for name in ("CL", "CD", "CY", "Cl", "Cm", "Cn"):
+        np.testing.assert_allclose(getattr(commanded, name), getattr(built, name), rtol=1e-12, atol=1e-13)
+
+
+@pytest.mark.parametrize("shape", [None, "2412"])
+def test_transition_control_velocities_differentiate_the_geometry(shape):
+    settings = vt.SolverSettings(n_panels=4, n_chord=10, spacing="uniform", chord_spacing="uniform")
+    lattice = build_lattice(_sealed_controls(shape=shape), settings, n_chord=10, chord_spacing="uniform")
+    rings = build_ring_lattice(lattice)
+    time = np.arange(3, dtype=float)
+    rig, _, _ = _build_control_rig(
+        lattice, rings, leg_force_rules(lattice)[0],
+        {"inner": 0.02 * time, "outer": 0.1 + 0.03 * time}, time, 1.0,
+    )
+    dd, rate = rig.dd_edges[1], rig.rate_edges[1]
+    moved = _deform_body_geometry(rig, lattice, rings, dd)
+    actual = _compute_flap_velocities(rig, lattice, rings, rate,
+                                      moved[0], moved[1], moved[2], moved[7], moved[8], moved[10], moved[11])
+
+    def points(angles):
+        geom = _deform_body_geometry(rig, lattice, rings, angles)
+        deformed = replace(lattice, a=geom[0], b=geom[1], cp=geom[2],
+                           te_left=geom[7], te_right=geom[8],
+                           a_te=geom[7][rings.panel_strip], b_te=geom[8][rings.panel_strip],
+                           a_kink=geom[10], b_kink=geom[11], geom_cache={})
+        starts, ends = leg_segments(deformed)
+        load = np.vstack([deformed.force_points, 0.5 * (starts + ends)])
+        te = geom[7] + lattice.cp_frac[:, None] * (geom[8] - geom[7])
+        return geom[2], load, te
+
+    # The angular increments stay below 3e-5 rad. This step also keeps
+    # cancellation in the metre-scale coordinates below the tolerance.
+    eps = 1e-3
+    plus, minus = points(dd + eps * rate), points(dd - eps * rate)
+    for velocity, p_plus, p_minus in zip(actual, plus, minus, strict=True):
+        np.testing.assert_allclose(velocity, (p_plus - p_minus) / (2 * eps), rtol=1e-7, atol=2e-11)
+
+
+def test_free_flight_trim_keeps_the_polar_section_moment(device):
+    result = vt.free_flight(
+        _aircraft(-0.05), CONDITION, SETTINGS, mass=80.0, inertia=np.eye(3) * 20.0,
+        dofs=(), n_steps=1, initial_wake="steady", initial_wake_length=3.0,
+    )
+    qsc = 0.5 * CONDITION.rho * CONDITION.V_inf ** 2 * result.S_ref * result.c_ref
+    assert result.steady_moment_imbalance_body[1] / qsc == pytest.approx(result.Cm[0], abs=1e-13)
+
+
+def test_tabulated_moment_uses_the_current_effective_angle(device):
+    aircraft = _aircraft(-0.05, tabulated=True, cm_slope=0.02)
+    result = vt.time_response(aircraft, CONDITION, SETTINGS, n_steps=2, store="strengths")
+    clean = vt.time_response(_aircraft(0.0, tabulated=True), CONDITION, SETTINGS, n_steps=2)
+    lattice = build_lattice(aircraft, SETTINGS, n_chord=4, chord_spacing="uniform")
+    gamma = result.gamma_bound.reshape(lattice.n_strips, lattice.n_chord)[:, -1]
+    alpha_eff = lattice.alpha_L0 + 2 * gamma / (CONDITION.V_inf * lattice.chord * lattice.a0)
+    expected = np.sum(lattice.width * lattice.chord ** 2 * (-0.05 + 0.02 * alpha_eff))
+    expected /= result.S_ref * result.c_ref
+    assert result.Cm[-1] - clean.Cm[-1] == pytest.approx(expected, abs=1e-13)
+
+
+def test_polar_moment_axis_follows_a_rolled_wing(device):
+    angle = 0.2
+    condition = vt.FlightCondition(V_inf=25.0, alpha=0.0)
+    runs = [vt.time_response(_aircraft(cm), condition, SETTINGS, n_steps=1,
+                             motion={"roll": np.full(2, angle)}) for cm in (0.0, -0.05)]
+    np.testing.assert_allclose(runs[1].Cm - runs[0].Cm, -0.05 * np.cos(angle), atol=1e-13, rtol=1e-12)
+    np.testing.assert_allclose(runs[1].Cn - runs[0].Cn, -0.05 * np.sin(angle) / runs[1].b_ref,
+                               atol=1e-13, rtol=1e-12)

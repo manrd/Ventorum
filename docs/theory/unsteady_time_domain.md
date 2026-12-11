@@ -43,6 +43,8 @@ The bound circulations $\boldsymbol\Gamma^{(0)}$ and uniform initial wake streng
 
 A march at the fixed mean pose then stays steady up to the finite-wake end effect of the far row at distance $L_0$. At step $n \ge 0$, the active wake holds $N_0 + n$ rows, so moving flaps and convected gusts start from the steady state at $t = 0$. The trust record and `notes` state the start type.
 
+The persistent wake buffers have a memory limit of 1 GiB per device (`_MAX_WAKE_BYTES`). The estimate counts both corner arrays, circulation and, for a gust, both node arrays, using float64 bytes also for GPU runs. A larger request raises `InputError` before allocation and states `dt`, the row count and the byte count. Influence caches have separate limits.
+
 ### Six-axis rigid-body kinematics
 
 Geometry axes are $x$ aft, $y$ right and $z$ up. The mean free stream is $\mathbf V_0 = V_\infty \mathbf d_0$ [m/s]. Translations $(x, y, z)$ [m] move the reference point $\mathbf x_{\text{ref},0}$ along the mean-flight basis $(\mathbf e_x, \mathbf e_y, \mathbf e_z)$, where $\mathbf e_x = \mathbf d_0$, $\mathbf e_z$ is `lift_direction(alpha)` in free air or `ground.normal` in ground effect, and $\mathbf e_y = \mathbf e_z \times \mathbf e_x$ (unit vector pointing right).
@@ -57,7 +59,7 @@ where $\boldsymbol\omega(t)$ [rad/s] comes from the 3-2-1 Euler-angle rates (Etk
 
 #### Input rates
 
-The rate of an array input comes from second-order finite differences on the time grid (one-sided at the two ends). The rate of a callable input comes from a central difference of the callable with the step $h = 10^{-7}\,\Delta t$ (one-sided at $t = 0$). A jump in a callable has no finite rate, so the solver tests the samples. With the sampled values $v_i$, the rates $\dot v_i$ and $\Delta v_i = |v_i - v_{i-1}|$:
+The rate of an array input comes from second-order finite differences on the time grid (one-sided at the two ends). The rate of a callable input comes from a central difference of the callable with the step $h = 10^{-7}\,\Delta t$ (second-order one-sided at both ends). The solver does not sample the callable beyond the run interval. Errors from a motion or control callable become `InputError` with the input name and sample time. A jump in a callable has no finite rate, so the solver tests the samples. With the sampled values $v_i$, the rates $\dot v_i$ and $\Delta v_i = |v_i - v_{i-1}|$:
 
 1. A rate is too large at $t_i$ when $|\dot v_i|\,\Delta t > 100 \max(\Delta v_i, \Delta v_{i+1})$ (a jump at $t_i$; a smooth or kinked input gives a ratio near 1, a jump about $5 \times 10^6$). The samples $i-1$, $i$ and $i+1$ are marked.
 2. A change is too large on $[t_{i-1}, t_i]$ when $\Delta v_i > 2\,\Delta t \max(|\dot v_{i-1}|, |\dot v_i|)$ (a jump between the two samples; a resolved smooth input gives about $1 + (\omega \Delta t)^2/8$, a kink at most 1). The samples $i-1$ and $i$ are marked.
@@ -67,6 +69,8 @@ Both tests have a round-off floor of $10^{-9} \max_i |v_i|$. A marked sample tak
 ### Moving control surfaces
 
 Time-varying control deflections $\delta(t)$ [rad] rotate the vortex-ring corners, collocation points, boundary normals, side polylines and physical trailing edges aft of the hinge line about each strip hinge axis by $\Delta\delta(t) = \delta(t) - \delta_0$, using Rodrigues' rotation formula and the sealed hinge geometry of `ventorum.geometry.lattice`. Points on the moving flap add the hinge rotation velocity $\mathbf v_\text{flap} = \boldsymbol\omega_\text{hinge} \times (\mathbf p - \mathbf H)$ [m/s] (rotated into mean-flight axes).
+
+At a transition between controls with different hinges, each edge uses its own hinge fraction and the far neighbour hinge of the lattice builder. Bound points, collocation points and normals use the same selection rules as a built deflection. A constant command therefore reproduces the built geometry to round-off.
 
 In free air with rigid-body motion only, the real bound influence matrix $\mathbf A_{bb}$ is invariant and LU-factorised once. When a control surface deflects, only the columns of rings whose corners move and the rows of moved flap collocation points are recomputed in $\mathbf A_{bb}$ before refactorisation. In ground effect, the mirror image of the moved wing, flaps and wake updates at every step where the pose or flap deflections change.
 
@@ -91,6 +95,10 @@ This local onset enters three places at every step:
 3. **Trailing-edge boundary load correction** at the moved physical trailing edge for $n \ge 1$, with $\Delta\gamma_{\text{TE},s} = f_{\text{TE},s}(\Gamma_{w,s}^{(n,1)} - \Gamma_{\text{TE},s}^{(n)})$ and $f_{\text{TE},s} = \Delta x_{\text{TE},s} / (2(\Delta x_{\text{TE},s} + \Delta x_w))$.
 
 Apparent-mass loads add $\rho\,(\mathrm d\Gamma_p / \mathrm dt)\,\mathbf A_p$ over each physical ring area vector $\mathbf A_p$ [m$^2$], using a second-order backward difference for $n \ge 2$ and a first-order backward difference at $n = 1$ (zero at $n = 0$; Katz and Plotkin 2001, chapter 13). Force coefficients $(C_L, C_D, C_Y)$ project onto mean wind axes and moment coefficients $(C_l, C_m, C_n)$ use body axes of the mean state about $\mathbf x_\text{ref}(t)$, all normalised by the nominal $V_\infty$ and $\rho$ of the mean condition.
+
+Strips without a geometric mean line also add the polar section moment, as in the steady loads (Katz and Plotkin 2001): $q_s c_s^2 w_s C_{m,s}$ [N m] about the unit axis $\mathbf n_{L,s}\times\mathbf d_s$. Here $\mathbf d_s$ is the local relative onset direction at the moved quarter chord, $q_s=\rho |\mathbf U_s|^2/2$, and $\mathbf n_{L,s}$ is the unit vector along $\mathbf d_s\times\mathbf l_s$. A linear polar uses `Cm0`; a table uses $C_m(\alpha_\text{eff})$ with $\alpha_\text{eff}=\alpha_{L0}+2\Gamma_{\text{TE}}/(|\mathbf U_s|c_s a_0)$. The onset includes rigid-body velocity and gust velocity. Geometric camber supplies its moment through the vortex loads and receives no additional polar moment. This rule also applies on the GPU and in free flight.
+
+With `wake_alignment="body"` in free air, the harmonic pitch response is not in general the periodic limit of this march. The harmonic pitch geometry keeps the steady wake aligned with the body, but the march convects shed rows in a direction fixed in space. Use `wake_alignment="freestream"` for a periodic comparison of pitch or plunge motions.
 
 Without a gust, wake nodes convect with the uniform base wake velocity $V_\infty \hat{\mathbf d}_s$ [m/s]. When a gust is given, the stationary wake-row cache is turned off and existing wake node lines advect from $t_{n-1}$ to $t_n$ by classical fourth-order Runge-Kutta (RK4) integration of:
 
@@ -172,7 +180,7 @@ On the CPU, the cases run across worker threads with the two-level parallel plan
 
 - **Solver scope.** Only `solver_type="vlm"` or `"auto"` is accepted; lifting-line and Fourier solvers raise `InputError`.
 - **Compressibility.** Mach numbers above `MACH_LIMIT_INCOMPRESSIBLE` ($0.3$) raise `InputError`. A stated Mach number up to this limit gives no correction: the march and its steady metadata solves (base state, free-flight steady imbalance, indicial steady limits) use the same incompressible model, also in ground effect. The trust checks use the stated Mach number.
-- **Ground clearance.** Any wing, deflected flap or vortex ring node (ring corners and side nodes; the ring lattice extends aft of the trailing edge) reaching or crossing the ground plane at any step raises `InputError`; `free_flight` stops with a note instead.
+- **Ground clearance.** A mean geometry at or below the ground raises `GroundStrikeError`. A wing, deflected flap or vortex ring node (ring corners and side nodes; the ring lattice extends aft of the trailing edge) reaching or crossing the plane during prescribed motion raises `InputError`; `free_flight` stops with a note instead.
 - **Device and precision.** Time-domain marching runs on the CPU (float64) or on a CUDA GPU (`float64` or `float32`, via `ventorum.gpu.set_device` and `ventorum.gpu.set_precision`). With `"auto"`, the march runs on the GPU (with the precision of `ventorum.gpu`) when it has at least `GPU_MIN_BOUND_RINGS` = 256 bound rings, and on the CPU in float64 below. A GPU step has a fixed cost (kernel launches and host synchronisations) that a smaller lattice does not recover at any step count, so the step count and the ground do not change the choice. Requesting `"gpu"` without CUDA, or two GPU out-of-memory errors, falls back to the CPU in float64 with a note in `notes` and `trust.warnings`.
 - **Chordwise resolution.** `n_chord < 8` adds a trust warning while keeping the steady trust score and rating of the mean state.
 

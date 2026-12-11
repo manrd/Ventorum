@@ -485,7 +485,9 @@ def linear_shear(
     """Build a linear height-dependent wind speed profile ``profile(height) -> speed`` [m/s].
 
     Evaluates ``u(h) = u0 + du_dz * (h - z_ref)`` [m/s], where *h* is the
-    height above the ground [m] (or geometry ``z`` [m] in free air).
+    height above the ground [m]. In free air, ``wind_shear`` uses the
+    coordinate along ``lift_direction(alpha)`` from the geometry origin
+    [m], which equals geometry ``z`` only at ``alpha = 0``.
 
     Parameters
     ----------

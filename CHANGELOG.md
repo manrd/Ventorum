@@ -67,6 +67,30 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Add polar section moments to each CPU and GPU time step when the strip has
+  no geometric camber. Free-flight trim and marching loads use the same term.
+- Match moving control geometry and velocities to the lattice builder at
+  transition seals between controls with different hinge fractions.
+- Clear stationary ground-image load caches when a time step is restored,
+  including the mean-pose trim probe in frozen free flight.
+- State the mean-attitude moment axes of harmonic incidence derivatives and
+  their roll and yaw offsets from derivatives on moving body axes.
+- State the free-air body-wake limit of harmonic pitch and plunge responses
+  and add the limit to the result notes.
+- Use a one-sided callable rate at the last time sample and report callable
+  failures as input errors with the input name and time.
+- Refuse a time march before allocation when its persistent wake buffers
+  exceed the documented memory limit.
+- Raise `GroundStrikeError` for a mean geometry in the ground in both single
+  and batch time-response calls.
+- Return the finite zero-frequency pure pitch response using the same
+  heave-rate limit as the dynamic derivatives.
+- Correct the free-air height axis in the shear guide and docstring.
+- Name the existing GPU ring kernels in the kernel module docstrings.
+- Count packed core-radius squares in the wake cache memory limit.
+- State that unsteady loads and their steady metadata use no compressibility
+  correction in the warning about a stated Mach number that differs from speed.
+
 - `time_response`, `time_response_batch`, `indicial_response`, `free_flight` and
   `free_flight_batch` refuse a commanded control deflection above the limit of a built
   deflection (30 deg, `MAX_CONTROL_DEFLECTION_DEG` of `ventorum.geometry.controls`) with

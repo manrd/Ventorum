@@ -144,6 +144,14 @@ NOTE_GPU_OUT_OF_MEMORY = (
     "GPU out of memory: the GPU ran out of memory twice, so this case was solved on the CPU."
 )
 
+#: The free-air body wake uses different pitch geometry in the two solvers.
+NOTE_BODY_WAKE_LIMIT = (
+    "With wake_alignment='body' in free air, the harmonic pitch response is not "
+    "in general the periodic limit of the time march. The harmonic pitch geometry keeps "
+    "the steady wake aligned with the body; the march convects shed rows in a direction "
+    "fixed in space. Use wake_alignment='freestream' when comparing pitch or plunge motions."
+)
+
 
 def _note_gpu_unavailable(reason: str) -> str:
     """Return the CPU fallback note when a GPU solve was requested without CUDA."""
@@ -775,6 +783,8 @@ class _HarmonicRingSystem:
         self.device, self.precision, self.notes = _select_harmonic_device(
             self.rings.n_panels, self.n_wake_rows, self.rings.n_strips, self.ground is not None,
         )
+        if wake_alignment == "body" and ground is None:
+            self.notes.append(NOTE_BODY_WAKE_LIMIT)
         self._gpu_state: _HarmonicGPUState | None = None
         self.lu_Abb = None
         self.lu_Asteady = None

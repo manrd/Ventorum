@@ -7,8 +7,8 @@ parallel pass (``prange``) over the evaluation points with no ``(M, N, 3)``
 intermediate arrays. Each corner displacement vector and norm of a ring is
 computed once per pair and shared between its two adjacent segments.
 
-Cython and GPU (NVIDIA Warp) backends for the ring kernels are planned for a
-later step.
+The GPU (NVIDIA Warp) kernels are in :mod:`ventorum.gpu.ring_kernels`.
+A Cython backend for the ring kernels is not implemented.
 
 References
 ----------

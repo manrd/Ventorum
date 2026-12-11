@@ -27,8 +27,8 @@ All segments and semi-infinite rays use the same finite-filament Scully core
 regularisation as :mod:`ventorum.aero.vortex` (``segment_velocity`` and
 ``ray_velocity``).
 
-Cython and GPU (NVIDIA Warp) backends for the ring kernels are planned for a
-later step.
+The GPU (NVIDIA Warp) kernels are in :mod:`ventorum.gpu.ring_kernels`.
+A Cython backend for the ring kernels is not implemented.
 
 References
 ----------

@@ -82,7 +82,10 @@ Formulation
    * the trailing-edge boundary load correction of
      :mod:`ventorum.unsteady.harmonic`, ``Delta gamma_TE,s = f_TE,s *
      (Gamma_w1,s - Gamma_TE,s)`` with ``f_TE,s = dx_TE,s / (2 * (dx_TE,s +
-     dx_w))`` applied at the moved physical trailing edge for ``n >= 1``.
+     dx_w))`` applied at the moved physical trailing edge for ``n >= 1``;
+   * the polar section moment on strips without geometric camber, using
+     ``Cm0`` or ``Cm(alpha_eff)`` and the relative onset dynamic pressure
+     at the quarter chord, as in the steady section loads.
 
    Force coefficients ``(CL, CD, CY)`` are projected onto the mean wind axes
    and moment coefficients ``(Cl, Cm, Cn)`` are reported in the body axes of
@@ -109,7 +112,7 @@ from typing import Any
 import numpy as np
 from scipy import linalg as sl
 
-from ventorum.aero.loads import leg_force_rules, leg_segments, leg_strength
+from ventorum.aero.loads import group_strips_by_airfoil, leg_force_rules, leg_segments, leg_strength
 from ventorum.aero.system import (
     GroundPlane,
     freestream_direction,
@@ -118,12 +121,13 @@ from ventorum.aero.system import (
 )
 from ventorum.aero.vortex import chain_ends, chain_position
 from ventorum.aero.vortex_ring import _PreparedRingCore, _ring_velocity_sum, ring_normal_influence, ring_velocity
-from ventorum.core.datatypes import FlightCondition
+from ventorum.core.datatypes import FlightCondition, LinearAirfoil
 from ventorum.core.errors import InputError
 from ventorum.core.trust import isa_speed_of_sound
 from ventorum.geometry.controls import MAX_CONTROL_DEFLECTION_DEG
-from ventorum.geometry.lattice import CLAF_MAX, CLAF_MIN, VortexLattice
+from ventorum.geometry.lattice import CLAF_MAX, CLAF_MIN, VortexLattice, section_cm
 from ventorum.unsteady.harmonic import (
+    NOTE_BODY_WAKE_LIMIT,
     NOTE_GPU_OUT_OF_MEMORY,
     _eval_pair_cores,
     _note_gpu_unavailable,
@@ -147,6 +151,8 @@ _LOAD_POINT_CHUNK = 256
 _FUSED_RC_BYTES = 64 * 1024 * 1024
 # Memory cap [B] for caching reusable velocity influence tensors.
 _MAX_CACHE_BYTES = 64 * 1024 * 1024
+# Memory cap [B] for the persistent wake buffers on one device.
+_MAX_WAKE_BYTES = 1024 * 1024 * 1024
 # Allowed rigid-body motion axes in the ``motion`` mapping.
 _MOTION_AXES = ("x", "y", "z", "roll", "pitch", "yaw")
 # Allowed start modes of the initial wake.
@@ -197,8 +203,37 @@ def _resolve_initial_wake(
     if mode == "impulsive":
         return "impulsive", 0, None
     L0 = max(20.0 * float(c_ref), 5.0 * float(b_ref)) if length_val is None else length_val
-    n0 = max(1, int(math.ceil(L0 / float(dx_w))))
+    ratio = L0 / float(dx_w)
+    if math.isfinite(ratio):
+        n0 = max(1, int(math.ceil(ratio)))
+    else:
+        # Keep an integer row count for the memory refusal even when the
+        # positive length ratio exceeds the floating-point range.
+        length_num, length_den = float(L0).as_integer_ratio()
+        dx_num, dx_den = float(dx_w).as_integer_ratio()
+        numerator, denominator = length_num * dx_den, length_den * dx_num
+        n0 = (numerator + denominator - 1) // denominator
     return "steady", n0, L0
+
+
+def _check_wake_memory(n_rows: int, n_strips: int, dt: float, has_gust: bool) -> None:
+    """Refuse persistent wake buffers above ``_MAX_WAKE_BYTES`` (1 GiB).
+
+    Count both corner buffers, strengths and, with a gust, both node buffers.
+    Use float64 bytes also for a float32 GPU run so a CPU fallback fits the
+    same limit. *dt* is the time step [s]; row and strip counts are unitless.
+    Influence caches have a separate limit.
+    """
+    count = n_rows * n_strips * (2 * 4 * 3 + 1)
+    if has_gust:
+        count += 2 * (n_rows + 1) * n_strips * 3
+    size = count * 8
+    if size > _MAX_WAKE_BYTES:
+        raise InputError(
+            f"dt = {dt:.6g} s requires {n_rows} wake rows and {size} bytes of wake buffers; "
+            f"the memory limit is {_MAX_WAKE_BYTES} bytes (1 GiB). "
+            "Increase dt or reduce initial_wake_length or the step count."
+        )
 
 
 #: Smallest bound ring count for which the automatic device runs a time march
@@ -996,7 +1031,8 @@ def _tile_wake_rc(rc_wake: np.ndarray | float, n_chunk: int) -> np.ndarray | flo
 
 def _prepared_core_bytes(block: _PreparedRingCore) -> int:
     """Return the bytes of the arrays of one prepared core block."""
-    return sum(int(getattr(arr, "nbytes", 0)) for arr in (block.rc, block.packed) if arr is not None)
+    packed_bytes = 0 if block.packed is None else int(block.packed[0].nbytes)
+    return int(getattr(block.rc, "nbytes", 0)) + packed_bytes
 
 
 class _WakeCoreCache:
@@ -1059,8 +1095,8 @@ def _sample_motion(
     """Sample motion *motion* and its time derivative at *time* [s].
 
     Callable motions are differentiated with tiny finite differences on the
-    continuous function (right-sided second-order at ``t = 0``, central for
-    ``t > 0``). Array motions of length ``n_steps + 1`` are differentiated with
+    continuous function (one-sided second-order at both ends, central at
+    interior samples). Array motions of length ``n_steps + 1`` are differentiated with
     second-order finite differences on the time grid (first-order when
     ``n_steps == 1``).
 
@@ -1078,22 +1114,33 @@ def _sample_motion(
     """
     n_pts = int(time.size)
     if callable(motion):
+        def sample(t: float) -> float:
+            try:
+                return float(motion(t))
+            except Exception as exc:
+                raise InputError(f"Motion {name} failed at t = {t:.16g} s: {exc}") from exc
+
         vals = np.empty(n_pts, dtype=np.float64)
         dots = np.empty(n_pts, dtype=np.float64)
         eps_base = 1.0e-7 * dt
         for i, ti in enumerate(time):
             tf = float(ti)
-            v = float(motion(tf))
+            v = sample(tf)
             vals[i] = v
             if i == 0:
                 h = eps_base
-                v1 = float(motion(tf + h))
-                v2 = float(motion(tf + 2.0 * h))
+                v1 = sample(tf + h)
+                v2 = sample(tf + 2.0 * h)
                 dots[i] = (-3.0 * v + 4.0 * v1 - v2) / (2.0 * h)
+            elif i == n_pts - 1:
+                h = min(eps_base, 0.25 * (tf - float(time[0])))
+                v1 = sample(tf - h)
+                v2 = sample(tf - 2.0 * h)
+                dots[i] = (3.0 * (v - v1) - (v1 - v2)) / (2.0 * h)
             else:
                 h = min(eps_base, 0.25 * tf)
-                vp = float(motion(tf + h))
-                vm = float(motion(tf - h))
+                vp = sample(tf + h)
+                vm = sample(tf - h)
                 dots[i] = (vp - vm) / (2.0 * h)
         if not np.all(np.isfinite(vals)) or not np.all(np.isfinite(dots)):
             raise InputError(f"Motion {name} returned non-finite values.")
@@ -1439,6 +1486,9 @@ class _ControlStripMap:
     ax_l: np.ndarray
     ax_r: np.ndarray
     ax_f: np.ndarray
+    a_rot_panels: np.ndarray
+    b_rot_panels: np.ndarray
+    normal_rot_panels: np.ndarray
     cp_rot_panels: tuple[int, ...]
     akink_rot_panels: tuple[int, ...]
     bkink_rot_panels: tuple[int, ...]
@@ -1514,6 +1564,8 @@ def _assemble_control_rig(
     n_c = rings.n_chord
     n_p = rings.n_panels
     hinge_of = np.asarray(flap_field["hinge"], dtype=np.float64)
+    edge_hinge = np.asarray(flap_field.get("edge_hinge", np.repeat(hinge_of[:, None], 2, axis=1)))
+    far_hinge = np.asarray(flap_field.get("far_hinge", np.repeat(hinge_of[:, None], 2, axis=1)))
     far = np.asarray(flap_field["far"], dtype=np.int64)
     hinge_off = flap_field.get("hinge_off")
     leg_mid_frac = lattice.geom_cache.get("leg_mid_frac")
@@ -1521,7 +1573,7 @@ def _assemble_control_rig(
     def _far_hinge_pt(q: int, side_q: int, h_val: float) -> np.ndarray | None:
         if q < 0:
             return None
-        if np.isfinite(hinge_of[q]) and hinge_of[q] == h_val and q in flap_hinges:
+        if np.isfinite(edge_hinge[q, side_q]) and edge_hinge[q, side_q] == h_val and q in flap_hinges:
             return np.asarray(flap_hinges[q][side_q], dtype=np.float64)
         sf = lattice.surfaces[int(lattice.strip_surface[q])]
         edge_idx = q - sf.strips.start + side_q
@@ -1546,7 +1598,9 @@ def _assemble_control_rig(
         xi_s[0] = 0.0
         xi_s[1:] = np.cumsum(d_xi)
         xi_s[-1] = 1.0
-        kh = 1 + int(np.argmin(np.abs(xi_s[1:n_c] - h)))
+        xb_s = xi_s[:-1] + 0.25 * np.diff(xi_s)
+        kh = int(np.searchsorted(xb_s, h, side="right"))
+        h_l, h_r = edge_hinge[s]
 
         H_l = np.asarray(flap_hinges[s][0], dtype=np.float64)
         H_r = np.asarray(flap_hinges[s][1], dtype=np.float64)
@@ -1554,11 +1608,12 @@ def _assemble_control_rig(
         hinge_pts_list.append(H_r)
 
         fl, fr = far[s, 0], far[s, 1]
-        p_fl = _far_hinge_pt(int(fl[0]), int(fl[1]), h)
-        p_fr = _far_hinge_pt(int(fr[0]), int(fr[1]), h)
+        p_fl = _far_hinge_pt(int(fl[0]), int(fl[1]), float(far_hinge[s, 0]))
+        p_fr = _far_hinge_pt(int(fr[0]), int(fr[1]), float(far_hinge[s, 1]))
         ax_l = _unit_vec(H_r - (p_fl if p_fl is not None else H_l))
         ax_r = _unit_vec((p_fr if p_fr is not None else H_r) - H_l)
         f_cp = float(cp_frac[s])
+        h_f = h_l + f_cp * (h_r - h_l)
         H_f = H_l + f_cp * (H_r - H_l)
         ax_f = _unit_vec(ax_l + f_cp * (ax_r - ax_l))
         claf_s = float(np.clip(a0_arr[s] / (2.0 * np.pi), CLAF_MIN, CLAF_MAX))
@@ -1566,6 +1621,9 @@ def _assemble_control_rig(
         p0 = s * n_c
         is_chain = (leg_next is not None) and bool(np.any(leg_next[p0 : p0 + n_c]))
         cp_rot: list[int] = []
+        a_rot: list[int] = []
+        b_rot: list[int] = []
+        normal_rot: list[int] = []
         akink_rot: list[int] = []
         bkink_rot: list[int] = []
         sn_r_rot: list[tuple[int, int]] = []
@@ -1581,13 +1639,20 @@ def _assemble_control_rig(
             xc_k = xb_k + 0.5 * dx_k * claf_s
             is_aft = k >= kh
 
-            if xc_k > h:
+            if xb_k > h_l:
+                a_rot.append(p)
+            if xb_k > h_r:
+                b_rot.append(p)
+            if xc_k > h_f:
                 cp_rot.append(p)
                 row_set.add(p)
-            if is_aft:
+            if x0_k >= h_f - 1e-12:
+                normal_rot.append(p)
                 row_set.add(p)
-            if k >= kh - 1:
+            if k >= kh - 1 or xb_k > min(h_l, h_r):
                 col_set.add(p)
+                if k > 0:
+                    col_set.add(p - 1)
 
             # Leg-force normal rotation matches ventorum.geometry.lattice.build_lattice.
             if is_aft:
@@ -1610,12 +1675,14 @@ def _assemble_control_rig(
                 xm_r = float(leg_mid_frac[p, 1]) if (leg_mid_frac is not None and np.isfinite(leg_mid_frac[p, 1])) else xm_k
                 is_hinge_l = (k == kh - 1) and (hinge_off is None or not bool(hinge_off[s, 0]))
                 is_hinge_r = (k == kh - 1) and (hinge_off is None or not bool(hinge_off[s, 1]))
-                rot_al = (not is_hinge_l) and (xm_l > h)
-                rot_br = (not is_hinge_r) and (xm_r > h)
+                rot_al = (not is_hinge_l) and (xm_l > h_l)
+                rot_br = (not is_hinge_r) and (xm_r > h_r)
                 if rot_al:
                     akink_rot.append(p)
+                    col_set.add(p)
                 if rot_br:
                     bkink_rot.append(p)
+                    col_set.add(p)
                 if sc is not None:
                     cr_p = int(sc[p, 0])
                     cl_p = int(sc[p, 1])
@@ -1645,6 +1712,9 @@ def _assemble_control_rig(
                 ax_l=ax_l,
                 ax_r=ax_r,
                 ax_f=ax_f,
+                a_rot_panels=np.asarray(a_rot, dtype=np.int64),
+                b_rot_panels=np.asarray(b_rot, dtype=np.int64),
+                normal_rot_panels=np.asarray(normal_rot, dtype=np.int64),
                 cp_rot_panels=tuple(cp_rot),
                 akink_rot_panels=tuple(akink_rot),
                 bkink_rot_panels=tuple(bkink_rot),
@@ -1992,17 +2062,17 @@ def _deform_body_geometry(
         p_aft = slice(p0 + kh, p0 + n_c)
 
         if dd_l != 0.0:
-            a_b[p_aft] = _rodrigues_pts(a_b[p_aft], st.H_l, st.ax_l, dd_l)
+            a_b[st.a_rot_panels] = _rodrigues_pts(a_b[st.a_rot_panels], st.H_l, st.ax_l, dd_l)
             te_l_phys_b[s] = _rodrigues_pts(te_l_phys_b[s], st.H_l, st.ax_l, dd_l)
             te_left_b[s] = _rodrigues_pts(te_left_b[s], st.H_l, st.ax_l, dd_l)
         if dd_r != 0.0:
-            b_b[p_aft] = _rodrigues_pts(b_b[p_aft], st.H_r, st.ax_r, dd_r)
+            b_b[st.b_rot_panels] = _rodrigues_pts(b_b[st.b_rot_panels], st.H_r, st.ax_r, dd_r)
             te_r_phys_b[s] = _rodrigues_pts(te_r_phys_b[s], st.H_r, st.ax_r, dd_r)
             te_right_b[s] = _rodrigues_pts(te_right_b[s], st.H_r, st.ax_r, dd_r)
 
-        corners_b[p_aft, 0] = a_b[p_aft]
-        corners_b[p_aft, 1] = b_b[p_aft]
-        for k in range(kh - 1, n_c - 1):
+        corners_b[p0:p0 + n_c, 0] = a_b[p0:p0 + n_c]
+        corners_b[p0:p0 + n_c, 1] = b_b[p0:p0 + n_c]
+        for k in range(n_c - 1):
             p = p0 + k
             corners_b[p, 2] = b_b[p + 1]
             corners_b[p, 3] = a_b[p + 1]
@@ -2013,7 +2083,7 @@ def _deform_body_geometry(
         if dd_f != 0.0:
             for p in st.cp_rot_panels:
                 cp_b[p] = _rodrigues_pts(cp_b[p], st.H_f, st.ax_f, dd_f)
-            normal_bc_b[p_aft] = _rodrigues_dirs(normal_bc_b[p_aft], st.ax_f, dd_f)
+            normal_bc_b[st.normal_rot_panels] = _rodrigues_dirs(normal_bc_b[st.normal_rot_panels], st.ax_f, dd_f)
 
         if not st.is_chain:
             a_kink_b[p_aft] = te_l_phys_b[s]
@@ -2039,6 +2109,13 @@ def _deform_body_geometry(
         if dd_r != 0.0:
             for idx_row in st.leg_norm_right_rot:
                 leg_normal_b[idx_row] = _rodrigues_dirs(leg_normal_b[idx_row], st.ax_r, dd_r)
+
+    if side_nodes_b is not None:
+        # Unused slots follow their padding corner, as in build_ring_lattice.
+        for slot in range(side_nodes_b.shape[2]):
+            for side, corner in ((0, 2), (1, 0)):
+                unused = rings.side_counts[:, side] <= slot
+                side_nodes_b[unused, side, slot] = corners_b[unused, corner]
 
     return (
         a_b,
@@ -2110,7 +2187,7 @@ def _compute_flap_velocities(
                 v_cp_b[p] = np.cross(w_f, cp_b[p] - st.H_f)
         if r_l != 0.0:
             w_l = r_l * st.ax_l
-            v_a_b[p_aft] = cross3(w_l[None, :], a_b[p_aft] - st.H_l[None, :])
+            v_a_b[st.a_rot_panels] = cross3(w_l[None, :], a_b[st.a_rot_panels] - st.H_l[None, :])
             v_te_l_b[s] = np.cross(w_l, te_l_phys_b[s] - st.H_l)
             if not st.is_chain:
                 v_a_kink_b[p_aft] = v_te_l_b[s]
@@ -2119,7 +2196,7 @@ def _compute_flap_velocities(
                     v_a_kink_b[p] = np.cross(w_l, a_kink_b[p] - st.H_l)
         if r_r != 0.0:
             w_r = r_r * st.ax_r
-            v_b_b[p_aft] = cross3(w_r[None, :], b_b[p_aft] - st.H_r[None, :])
+            v_b_b[st.b_rot_panels] = cross3(w_r[None, :], b_b[st.b_rot_panels] - st.H_r[None, :])
             v_te_r_b[s] = np.cross(w_r, te_r_phys_b[s] - st.H_r)
             if not st.is_chain:
                 v_b_kink_b[p_aft] = v_te_r_b[s]
@@ -2612,6 +2689,9 @@ class _TimeDomainStepper:
         dt_default = dx_te_mean / V_inf
 
         notes: list[str] = []
+        if wake_alignment == "body" and ground is None:
+            if m_axes is None or any(np.any(m_axes[axis][0]) for axis in ("z", "pitch")):
+                notes.append(NOTE_BODY_WAKE_LIMIT)
         if dt is None:
             dt_val = dt_default
         else:
@@ -2625,6 +2705,8 @@ class _TimeDomainStepper:
                 )
 
         dx_w = V_inf * dt_val
+        if dx_w == 0.0:
+            raise InputError(f"dt = {dt_val:.6g} s gives zero wake-row length and unbounded wake rows.")
         f_te = dx_te / (2.0 * (dx_te + dx_w))
         wake_conv = dx_w * rings.wake_dir
         initial_wake_mode, n_initial_wake, initial_wake_len = _resolve_initial_wake(
@@ -2634,6 +2716,7 @@ class _TimeDomainStepper:
             b_ref=b_ref_f,
             dx_w=dx_w,
         )
+        _check_wake_memory(n_initial_wake + n_steps_int, n_s, dt_val, gust is not None)
 
         if gust is not None and not callable(gust):
             raise InputError(f"gust must be a callable gust(points, t) -> velocities or None, got {type(gust).__name__}.")
@@ -2836,6 +2919,14 @@ class _TimeDomainStepper:
         self.rc_te_wake = rc_te_wake
         self._wake_core_cache = _WakeCoreCache(n_s, backend)
         self.strip_area = strip_area
+        self._section_moment_groups = []
+        for airfoil, indices in group_strips_by_airfoil(lattice.airfoils):
+            if isinstance(airfoil, LinearAirfoil) and airfoil.Cm0 == 0.0:
+                continue
+            if lattice.geometric_camber is not None:
+                indices = indices[~lattice.geometric_camber[indices]]
+            if indices.size:
+                self._section_moment_groups.append((airfoil, indices))
 
         self.a_b = a_b
         self.b_b = b_b
@@ -3564,11 +3655,17 @@ class _TimeDomainStepper:
         """Restore the time-marching state to *saved* so step ``saved.step`` can be repeated."""
         s = int(saved.step)
         self.step = s
+        # A repeated step can use a different pose, including the mean-pose
+        # trim probe of a frozen free-flight run. Its ground images change.
+        self.V_bound_img_load_stat = None
+        self.V_bound_img_te_stat = None
         n0 = self.n_initial_wake
         n_lines = n0 + s
         n_w = n0 + s - 1
         if self._gpu_state is not None:
             st = self._gpu_state.tensors
+            st["V_bound_img_load_stat"] = None
+            st["V_bound_img_te_stat"] = None
             st["prev_base_l"] = None if saved.prev_base_l is None else saved.prev_base_l.clone()
             st["prev_base_r"] = None if saved.prev_base_r is None else saved.prev_base_r.clone()
             st["prev_gamma"] = None if saved.prev_gamma is None else saved.prev_gamma.clone()
@@ -3858,6 +3955,68 @@ class _TimeDomainStepper:
             dd_step=dd_s,
             rate_step=rate_s,
         )
+
+    def _section_moment(
+        self,
+        strip_gamma: np.ndarray,
+        R: np.ndarray | None,
+        x_ref: np.ndarray,
+        v_trans: np.ndarray,
+        omega: np.ndarray,
+        time: float,
+    ) -> np.ndarray:
+        """Return the polar section moment [N m] on the mean-state axes.
+
+        Use the steady section-load rule of Katz and Plotkin (2001):
+        ``q_local c^2 width Cm(alpha_eff)`` about ``n_lift x onset``.
+        Here ``q_local`` is pressure [Pa], ``c`` and ``width`` are lengths
+        [m], ``Cm`` is unitless and ``alpha_eff`` is an angle [rad].
+        The onset [m/s] at the moved quarter chord includes the gust and
+        rigid-body velocity. Geometric camber already supplies its section
+        moment.
+
+        Parameters
+        ----------
+        strip_gamma : numpy.ndarray
+            Strip circulation [m^2/s], shape (n_strips,).
+        R : numpy.ndarray or None
+            Body-to-mean rotation [-], shape (3, 3), or None for identity.
+        x_ref : numpy.ndarray
+            Moved reference point [m], shape (3,).
+        v_trans : numpy.ndarray
+            Body translation velocity [m/s], shape (3,).
+        omega : numpy.ndarray
+            Body angular velocity [rad/s] in mean axes, shape (3,).
+        time : float
+            Sample time [s].
+
+        Returns
+        -------
+        numpy.ndarray
+            Section moment [N m] in mean axes, shape (3,).
+        """
+        lattice = self.lattice
+        arm = np.asarray(lattice.qc_mid) - self.rp
+        dl = np.asarray(lattice.dl)
+        if R is not None:
+            arm = arm @ R.T
+            dl = dl @ R.T
+        onset = self.V_0 - v_trans - cross3(omega[None, :], arm)
+        if self.gust_fn is not None:
+            onset = onset + _eval_gust(self.gust_fn, x_ref + arm, time)
+        speed = np.linalg.norm(onset, axis=1)
+        direction = onset / np.maximum(speed[:, None], 1e-300)
+        cl = 2.0 * strip_gamma / (np.maximum(speed, 1e-300) * lattice.chord)
+        alpha_eff = lattice.alpha_L0 + cl / np.maximum(lattice.a0, 1e-9)
+        cm = np.zeros(self.n_strips, dtype=np.float64)
+        for airfoil, indices in self._section_moment_groups:
+            cm[indices] = section_cm(airfoil, alpha_eff[indices])
+        normal = cross3(direction, dl)
+        normal /= np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-300)
+        axis = cross3(normal, direction)
+        axis /= np.maximum(np.linalg.norm(axis, axis=1, keepdims=True), 1e-300)
+        moments = 0.5 * self.rho * speed ** 2 * lattice.chord ** 2 * lattice.width * cm
+        return np.sum(moments[:, None] * axis, axis=0)
 
     def advance(
         self,
@@ -4252,6 +4411,8 @@ class _TimeDomainStepper:
         F_seg = (self.rho * g_all * self.seg_scale)[:, None] * cross3(V_eff, seg_vec)
         F_tot = np.sum(F_seg, axis=0)
         M_tot = np.sum(cross3(arm_all, F_seg), axis=0)
+        if self._section_moment_groups:
+            M_tot += self._section_moment(gamma_n[self.te_idx], R, x_ref, v_trans, omega_g, t_now)
         s_lift = np.zeros(self.n_strips, dtype=np.float64)
         np.add.at(s_lift, self.eval_strips, F_seg @ self.L_0)
 
@@ -4806,6 +4967,11 @@ class _TimeDomainStepper:
         F_seg_g = (self.rho * g_all_g * st["seg_scale"])[:, None] * torch.linalg.cross(V_eff_g, seg_vec_g, dim=-1)
         F_tot_g = torch.sum(F_seg_g, dim=0)
         M_tot_g = torch.sum(torch.linalg.cross(arm_all_g, F_seg_g, dim=-1), dim=0)
+        if self._section_moment_groups:
+            moment = self._section_moment(
+                gamma_n_g[st["te_idx"]].cpu().numpy(), R, x_ref, v_trans, omega_g, t_now,
+            )
+            M_tot_g = M_tot_g + engine._f64(moment)
         s_lift_g = _strip_sum_gpu(F_seg_g @ st["L_0"], st["eval_strip_gather"])
 
         if step >= 2:

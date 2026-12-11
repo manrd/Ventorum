@@ -66,12 +66,22 @@ res_shear = vt.time_response(aircraft, cond_ge, settings, n_steps=48, gust=vt.wi
 ```
 
 - `direction` accepts `"vertical"` (`lift_direction(alpha)` in free air or `ground.normal` in ground effect; positive upward), `"head"` (along the mean free stream `d_0`; positive adds airspeed), `"side"` (towards the right wingtip), or a unit 3-vector in geometry axes.
-- `wind_shear` models horizontal winds (`"head"`, `"side"`, or a unit 3-vector) whose speed depends on height above the ground (`ground.height`) or `z` in free air. Use `linear_shear(u0, du_dz, z_ref=0.0)`, `logarithmic_shear(u_ref, z_ref, z0)` (Stull 1988), or any user callable `profile(height) -> speed` [m/s] with an optional `time_factor(t)`.
+- `wind_shear` models horizontal winds (`"head"`, `"side"`, or a unit 3-vector) whose speed depends on height above the ground (`ground.height`). In free air, height is the coordinate along `lift_direction(alpha)` from the geometry origin [m], which equals `z` only at `alpha = 0`. Use `linear_shear(u0, du_dz, z_ref=0.0)`, `logarithmic_shear(u_ref, z_ref, z0)` (Stull 1988), or any user callable `profile(height) -> speed` [m/s] with an optional `time_factor(t)`.
 - You can also pass any custom callable `gust(points, t) -> velocities` directly.
+
+## Input rates, wake memory and load limits
+
+Callable motion and control rates use one-sided differences at both ends of the run. The solver does not sample them beyond the run interval. A callable failure raises `InputError` with the input name and sample time.
+
+The persistent wake buffers have a limit of 1 GiB per device. An excessive request raises `InputError` with `dt`, the required row count and memory. Increase `dt` or reduce the initial wake length or step count.
+
+Strips without geometric camber add their polar section moment at each step. The moment uses the local relative onset at the quarter chord. Strips with a mean-line shape already supply the camber moment through their vortex loads.
+
+In free air, the harmonic pitch response with `wake_alignment="body"` is not in general the periodic limit of this march. The two solvers use different steady-wake pitch geometry. Use `wake_alignment="freestream"` when comparing pitch or plunge motions.
 
 ## Ground effect
 
-Set `condition.h` [m] to run over a flat ground plane. The wing, deflected flaps and wake receive mirror images in the ground plane. If any wing, deflected flap or vortex ring node (the ring lattice extends aft of the trailing edge) reaches or crosses the ground plane at any step, the call raises `InputError` naming the step and time.
+Set `condition.h` [m] to run over a flat ground plane. The wing, deflected flaps and wake receive mirror images in the ground plane. A mean geometry that touches or crosses the ground raises `GroundStrikeError`, in both single and batch calls. If prescribed motion puts any wing, deflected flap or vortex ring node (the ring lattice extends aft of the trailing edge) at or below the ground, the call raises `InputError` naming the step and time.
 
 When a gust is active in ground effect:
 

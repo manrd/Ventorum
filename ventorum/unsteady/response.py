@@ -976,6 +976,7 @@ def time_response(
         assert t_end_val is not None
         n_steps_val = max(1, int(math.ceil(t_end_val / dt_eff - 1.0e-12)))
 
+    base, _ = _solve_steady_base(solver, lattice, condition, sett, ac, rp, geo["main"])
     resp = _solve_time_rings(
         lattice,
         condition,
@@ -994,7 +995,6 @@ def time_response(
         initial_wake_length=initial_wake_length,
     )
 
-    base, _ = _solve_steady_base(solver, lattice, condition, sett, ac, rp, geo["main"])
     return _build_time_response_result(
         resp,
         lattice=lattice,
