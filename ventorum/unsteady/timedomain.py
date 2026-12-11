@@ -120,7 +120,13 @@ from ventorum.aero.system import (
     side_direction,
 )
 from ventorum.aero.vortex import chain_ends, chain_position
-from ventorum.aero.vortex_ring import _PreparedRingCore, _ring_velocity_sum, ring_normal_influence, ring_velocity
+from ventorum.aero.vortex_ring import (
+    _PreparedRingCore,
+    _ring_backend,
+    _ring_velocity_sum,
+    ring_normal_influence,
+    ring_velocity,
+)
 from ventorum.core.datatypes import FlightCondition, LinearAirfoil
 from ventorum.core.errors import InputError
 from ventorum.core.trust import isa_speed_of_sound
@@ -146,8 +152,8 @@ from ventorum.utils.vec import cross3
 # Chunk sizes for bounded temporary memory in wake and load kernel calls.
 _WAKE_ROW_CHUNK = 32
 _LOAD_POINT_CHUNK = 256
-# Memory cap [B] of the per-point wake core radii tiled over the wake rows of
-# one fused GPU velocity sum launch.
+# Logical core-array budget [B] for the wake rows of one fused GPU sum.
+# Keep the launch partitions fixed when the kernels read compact strip cores.
 _FUSED_RC_BYTES = 64 * 1024 * 1024
 # Memory cap [B] for caching reusable velocity influence tensors.
 _MAX_CACHE_BYTES = 64 * 1024 * 1024
@@ -455,12 +461,12 @@ def _slice_rc_rows_gpu(rc_g: Any, i0: int, i1: int) -> Any:
 
 
 def _tile_wake_rc_gpu(rc_g: Any, n_chunk: int) -> Any:
-    """Repeat per-strip CUDA wake core radii *rc_g* [m] across *n_chunk* wake rows."""
+    """Keep CUDA wake radii [m] by strip for repeated complete wake rows."""
     if isinstance(rc_g, float):
         return rc_g
-    if rc_g.ndim == 1:
-        return rc_g.repeat(n_chunk)
-    return rc_g.repeat(1, n_chunk)
+    from ventorum.gpu.ring_kernels import _StripCore
+
+    return _StripCore(rc_g)
 
 
 def _slice_rc_sub_gpu(rc_g: Any, rows_g: Any | None, cols_g: Any | None) -> Any:
@@ -709,9 +715,9 @@ def _wake_velocity_at_gpu(
 
     A fused kernel sums the strength-weighted ring velocities at all points
     and does not make the ``(M, N, 3)`` influence tensor. One launch covers
-    all active wake rows, except when a per-point core radius tiled over all
-    rows would be larger than :data:`_FUSED_RC_BYTES`; then the rows are
-    split into launches of that size.
+    all active wake rows, except when the logical per-point core array would
+    exceed :data:`_FUSED_RC_BYTES`. Keep these launch partitions with compact
+    cores so that the order of the strength sums does not change.
     """
     import torch
 
@@ -1038,11 +1044,11 @@ def _prepared_core_bytes(block: _PreparedRingCore) -> int:
 class _WakeCoreCache:
     """Cache fixed wake radii [m] and packed squares [m^2] for one march.
 
-    Sources belong to the stepper and do not change during the march. Keys
-    use the source identity, wake row count and target row bounds. There
-    are at most ``_WAKE_ROW_CHUNK`` wake row counts for each target block,
-    independent of the number of steps and coupling iterations. Ground
-    images use the same entries. The stepper clears them at march cleanup.
+    Sources belong to the stepper and do not change during the march. Numba
+    reuses one strip block at all wake row counts. NumPy also keys on the
+    wake row count and retains only the current partial width. Both use
+    source identity and target row bounds. Ground images use the same
+    entries. The stepper clears them at march cleanup.
     """
 
     def __init__(self, n_strips: int, backend: str | None) -> None:
@@ -1054,18 +1060,26 @@ class _WakeCoreCache:
 
     def get(self, rc: np.ndarray | float, n_chunk: int, i0: int, i1: int) -> _PreparedRingCore:
         """Return prepared cores for fixed source *rc* [m] and one block."""
+        compact = _ring_backend(self.backend) == "numba"
         row0, row1 = (i0, i1) if np.ndim(rc) == 2 else (0, 0)
-        key = (id(rc), n_chunk, row0, row1)
+        key = (id(rc), 0 if compact else n_chunk, row0, row1)
         block = self._blocks.get(key)
         if block is not None:
             return block
-        tiled = _tile_wake_rc(_slice_rc_rows(rc, i0, i1), n_chunk)
-        block = _PreparedRingCore(tiled, i1 - i0, self.n_strips * n_chunk, backend=self.backend)
+        radii = _slice_rc_rows(rc, i0, i1)
+        width = self.n_strips
+        if compact:
+            # Own one strip row. Do not retain a target slice of the source.
+            radii = _tile_wake_rc(radii, 1)
+        else:
+            radii = _tile_wake_rc(radii, n_chunk)
+            width *= n_chunk
+        block = _PreparedRingCore(radii, i1 - i0, width, backend=self.backend)
         # Full wake chunks repeat over all steps. The last partial chunk
         # repeats over the coupling iterations of one step and changes width
         # at the next step: keep only the partial width of the current step.
         # The byte cap bounds the memory of 2-D (per target row) radii.
-        if n_chunk != _WAKE_ROW_CHUNK and n_chunk != self._partial_width:
+        if not compact and n_chunk != _WAKE_ROW_CHUNK and n_chunk != self._partial_width:
             for old_key in [k for k in self._blocks if k[1] == self._partial_width]:
                 self._bytes -= _prepared_core_bytes(self._blocks.pop(old_key))
             self._partial_width = n_chunk

@@ -45,6 +45,11 @@ A march at the fixed mean pose then stays steady up to the finite-wake end effec
 
 The persistent wake buffers have a memory limit of 1 GiB per device (`_MAX_WAKE_BYTES`). The estimate counts both corner arrays, circulation and, for a gust, both node arrays, using float64 bytes also for GPU runs. A larger request raises `InputError` before allocation and states `dt`, the row count and the byte count. Influence caches have separate limits.
 
+Numba and Warp ring kernels read repeated wake core radii by strip. The
+PyTorch backend squares and casts the strip cores before expansion. All
+backends keep per-target cores for interactions between different surfaces.
+The NumPy reference expands the radii and keeps its segment law.
+
 ### Six-axis rigid-body kinematics
 
 Geometry axes are $x$ aft, $y$ right and $z$ up. The mean free stream is $\mathbf V_0 = V_\infty \mathbf d_0$ [m/s]. Translations $(x, y, z)$ [m] move the reference point $\mathbf x_{\text{ref},0}$ along the mean-flight basis $(\mathbf e_x, \mathbf e_y, \mathbf e_z)$, where $\mathbf e_x = \mathbf d_0$, $\mathbf e_z$ is `lift_direction(alpha)` in free air or `ground.normal` in ground effect, and $\mathbf e_y = \mathbf e_z \times \mathbf e_x$ (unit vector pointing right).

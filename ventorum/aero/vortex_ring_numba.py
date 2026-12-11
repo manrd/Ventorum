@@ -324,8 +324,12 @@ if HAVE_NUMBA:
             px = P[i, 0]
             py = P[i, 1]
             pz = P[i, 2]
+            k = 0
             for j in range(n):
-                c2 = rc2[i, j] if rc_is_2d else rc2[0, j]
+                c2 = rc2[i, k] if rc_is_2d else rc2[0, k]
+                k += 1
+                if k == rc2.shape[1]:
+                    k = 0
                 vx, vy, vz = _ring_vel_one(px, py, pz, corners, j, c2)
                 out[i, j, 0] = vx
                 out[i, j, 1] = vy
@@ -347,8 +351,12 @@ if HAVE_NUMBA:
             py = P[i, 1]
             pz = P[i, 2]
             sx, sy, sz = 0.0, 0.0, 0.0
+            k = 0
             for j in range(n):
-                c2 = rc2[i, j] if rc_is_2d else rc2[0, j]
+                c2 = rc2[i, k] if rc_is_2d else rc2[0, k]
+                k += 1
+                if k == rc2.shape[1]:
+                    k = 0
                 if has_poly:
                     vx, vy, vz = _ring_vel_poly_one(px, py, pz, corners, side_nodes, side_counts, j, c2)
                 else:
@@ -374,8 +382,12 @@ if HAVE_NUMBA:
             nx = normals[i, 0]
             ny = normals[i, 1]
             nz = normals[i, 2]
+            k = 0
             for j in range(n):
-                c2 = rc2[i, j] if rc_is_2d else rc2[0, j]
+                c2 = rc2[i, k] if rc_is_2d else rc2[0, k]
+                k += 1
+                if k == rc2.shape[1]:
+                    k = 0
                 vx, vy, vz = _ring_vel_one(px, py, pz, corners, j, c2)
                 out[i, j] = vx * nx + vy * ny + vz * nz
         return out
@@ -390,8 +402,12 @@ if HAVE_NUMBA:
             px = P[i, 0]
             py = P[i, 1]
             pz = P[i, 2]
+            k = 0
             for j in range(n):
-                c2 = rc2[i, j] if rc_is_2d else rc2[0, j]
+                c2 = rc2[i, k] if rc_is_2d else rc2[0, k]
+                k += 1
+                if k == rc2.shape[1]:
+                    k = 0
                 vx, vy, vz = _ring_vel_poly_one(px, py, pz, corners, side_nodes, side_counts, j, c2)
                 out[i, j, 0] = vx
                 out[i, j, 1] = vy
@@ -411,8 +427,12 @@ if HAVE_NUMBA:
             nx = normals[i, 0]
             ny = normals[i, 1]
             nz = normals[i, 2]
+            k = 0
             for j in range(n):
-                c2 = rc2[i, j] if rc_is_2d else rc2[0, j]
+                c2 = rc2[i, k] if rc_is_2d else rc2[0, k]
+                k += 1
+                if k == rc2.shape[1]:
+                    k = 0
                 vx, vy, vz = _ring_vel_poly_one(px, py, pz, corners, side_nodes, side_counts, j, c2)
                 out[i, j] = vx * nx + vy * ny + vz * nz
         return out

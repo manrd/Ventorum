@@ -825,7 +825,8 @@ def _build(precision: str) -> SimpleNamespace:  # noqa: C901 - one Warp closure 
         outT: wp.array2d(dtype=vec),
     ):
         j, i = wp.tid()
-        c2 = rc2[j, i] if rc_is_2d != 0 else rc2[j, 0]
+        k = j % rc2.shape[0]
+        c2 = rc2[k, i] if rc_is_2d != 0 else rc2[k, 0]
         ph = wp.vec3f()
         pl = wp.vec3f()
         if wp.static(not is64):
@@ -850,7 +851,8 @@ def _build(precision: str) -> SimpleNamespace:  # noqa: C901 - one Warp closure 
         outT: wp.array2d(dtype=T),
     ):
         j, i = wp.tid()
-        c2 = rc2[j, i] if rc_is_2d != 0 else rc2[j, 0]
+        k = j % rc2.shape[0]
+        c2 = rc2[k, i] if rc_is_2d != 0 else rc2[k, 0]
         ph = wp.vec3f()
         pl = wp.vec3f()
         if wp.static(not is64):
@@ -879,7 +881,8 @@ def _build(precision: str) -> SimpleNamespace:  # noqa: C901 - one Warp closure 
         outT: wp.array2d(dtype=vec),
     ):
         j, i = wp.tid()
-        c2 = rc2[j, i] if rc_is_2d != 0 else rc2[j, 0]
+        k = j % rc2.shape[0]
+        c2 = rc2[k, i] if rc_is_2d != 0 else rc2[k, 0]
         ph = wp.vec3f()
         pl = wp.vec3f()
         if wp.static(not is64):
@@ -910,7 +913,8 @@ def _build(precision: str) -> SimpleNamespace:  # noqa: C901 - one Warp closure 
         outT: wp.array2d(dtype=T),
     ):
         j, i = wp.tid()
-        c2 = rc2[j, i] if rc_is_2d != 0 else rc2[j, 0]
+        k = j % rc2.shape[0]
+        c2 = rc2[k, i] if rc_is_2d != 0 else rc2[k, 0]
         ph = wp.vec3f()
         pl = wp.vec3f()
         if wp.static(not is64):
@@ -952,7 +956,8 @@ def _build(precision: str) -> SimpleNamespace:  # noqa: C901 - one Warp closure 
             pl = Pl[i]
         acc = wp.vec3d()
         for j in range(j0, j1):
-            c2 = rc2[j, i] if rc_is_2d != 0 else rc2[j, 0]
+            k = j % rc2.shape[0]
+            c2 = rc2[k, i] if rc_is_2d != 0 else rc2[k, 0]
             v = eval_quad_with_img(P64, ph, pl, corners, Ch, Cl, j, c2, img_mode, gk, go)
             acc = acc + gamma[j] * wp.vec3d(v)
         outS[b, i] = acc
@@ -990,7 +995,8 @@ def _build(precision: str) -> SimpleNamespace:  # noqa: C901 - one Warp closure 
             pl = Pl[i]
         acc = wp.vec3d()
         for j in range(j0, j1):
-            c2 = rc2[j, i] if rc_is_2d != 0 else rc2[j, 0]
+            k = j % rc2.shape[0]
+            c2 = rc2[k, i] if rc_is_2d != 0 else rc2[k, 0]
             v = eval_poly_with_img(
                 P64, ph, pl, corners, Ch, Cl, sn, SNh, SNl, sc, j, c2, img_mode, gk, go,
             )
@@ -1128,8 +1134,17 @@ def _broadcast_wake_dir(wake_dir, n: int) -> np.ndarray:
     raise ValueError(f"Expected wake_dir of shape (3,) or ({n}, 3), got {wd.shape}.")
 
 
+class _StripCore:
+    """Hold CUDA core radii [m] that repeat over complete wake strip rows."""
+
+    def __init__(self, radii: torch.Tensor) -> None:
+        self.radii = radii
+
+
 def _pack_rc2_gpu(rc, m: int, n: int, t_dtype: torch.dtype) -> tuple[torch.Tensor, int]:
-    """Pack squared core radius [m^2] on GPU as shape ``(n, 1)`` or ``(n, m)``."""
+    """Pack squared core radii [m^2] by ring, or by strip for internal wake calls."""
+    if isinstance(rc, _StripCore):
+        return _pack_rc2_gpu(rc.radii, m, int(rc.radii.shape[-1]), t_dtype)
     dev = engine._dev()
     if isinstance(rc, torch.Tensor):
         t = rc.to(device=dev, dtype=torch.float64)
