@@ -501,6 +501,10 @@ class _StripPolars:
         self._memo: dict[Any, TabulatedAirfoil] = {}
         self._source_dropped: dict[Any, int] = {}
         self._last_dropped: dict[int, int] = {}
+        self._table_memo: dict[Any, tuple[TabulatedAirfoil, bool, int]] = {}
+        self._deflected_memo: dict[Any, Any] = {}
+        self._memo_inputs: dict[int, Any] = {}
+        self._polar_counts: dict[int, int] = {}
         self._keys_checked = False
         self.last_fallback = np.zeros(0, dtype=bool)
         self.last_steep = np.zeros(0, dtype=bool)
@@ -619,9 +623,12 @@ class _StripPolars:
         for parts, a in zip(comps, np.atleast_1d(np.asarray(alpha_v, dtype=float))):
             if any(getattr(p, "has_gaps", False) and bool(p.in_gap(float(a))) for p in parts):
                 reads += 1
-        dropped = sum(self._last_dropped.get(k, 0) for k in polars)
+        # Equal memo inputs share an object. Keep the diagnostic count of
+        # the separate strip polars that these objects replace.
+        dropped = sum(self._last_dropped.get(k, 0) * self._polar_counts.get(k, 1) for k in polars)
         return polar_gap_note(reads, len(comps), dropped,
-                              sum(1 for p in polars.values() if getattr(p, "has_gaps", False)))
+                              sum(self._polar_counts.get(k, 1) for k, p in polars.items()
+                                  if getattr(p, "has_gaps", False)))
 
     def resolve(
         self,
@@ -655,6 +662,7 @@ class _StripPolars:
         self.last_steep = np.zeros(n, dtype=bool)
         self.last_components = [[] for _ in range(n)]
         self._last_dropped = {}
+        self._polar_counts = {}
         steep = np.zeros(n, dtype=bool)
         tilt_deg = np.zeros(n)
         if ground is not None and n > 0:
@@ -689,10 +697,31 @@ class _StripPolars:
                         f"this surface in the polar dict (strips steeper than {STEEP_STRIP_LIMIT_DEG:g} deg "
                         "do not read ground tables)."
                     )
-                out[i], uses_height[i] = self._from_table(cand, re_s, flap_deg, hinge, h_read[i], ground)
-                self._last_dropped[id(out[i])] = int(cand.last_dropped)
+                # Keep exact inputs. A free-air table does not read height.
+                height = None if cand.h_over_c is None else float(h_read[i])
+                key = (id(cand), re_s, flap_deg, hinge, height, ground is None)
+                if key not in self._table_memo:
+                    self._memo_inputs[id(cand)] = cand
+                    polar, uses = self._from_table(cand, re_s, flap_deg, hinge, h_read[i], ground)
+                    self._table_memo[key] = (polar, uses, int(cand.last_dropped))
+                out[i], uses_height[i], dropped = self._table_memo[key]
+                cand.last_dropped = dropped
+                ident = id(out[i])
+                self._last_dropped[ident] = dropped
+                self._polar_counts[ident] = self._polar_counts.get(ident, 0) + 1
             elif isinstance(cand, (TabulatedAirfoil, LinearAirfoil)):
-                out[i] = cand if flap_deg == 0.0 else deflected_airfoil(cand, np.radians(flap_deg), hinge)
+                if flap_deg == 0.0:
+                    out[i] = cand
+                else:
+                    key = (id(cand), flap_deg, hinge)
+                    if key not in self._deflected_memo:
+                        # A blended section can be temporary. Keep it alive
+                        # so another section cannot reuse its identity.
+                        self._memo_inputs[id(cand)] = cand
+                        self._deflected_memo[key] = deflected_airfoil(cand, np.radians(flap_deg), hinge)
+                    out[i] = self._deflected_memo[key]
+                    ident = id(out[i])
+                    self._polar_counts[ident] = self._polar_counts.get(ident, 0) + 1
             elif callable(getattr(cand, "polar", None)):
                 with_height = ground is not None and source_supports_ground(cand)
                 if with_height and steep[i]:

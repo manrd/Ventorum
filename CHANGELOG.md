@@ -10,6 +10,17 @@ a minor version can change a public interface.
 
 ### Performance
 
+- Assemble only the system in the float64 gradient boundary check. On the
+  wing and tail case with 640 panels and six outputs, CPU Numba time falls
+  from 1.265 s to 0.530 s (2.39x). GPU Warp time falls from
+  0.439 s to 0.232 s (1.89x). The saved gradients are identical.
+  These are medians of five warm runs with 12 CPU threads and float32 gradients.
+
+- Memoize equal strip polar reads for one viscous call. A rectangular VLM
+  sweep with 160 full-wing strips and 20 angles falls from
+  1.048 s to 0.531 s (1.97x, CPU Numba, 12 threads).
+  These are medians of five warm runs. The saved numerical outputs are identical.
+
 - Reuse shared wake-ray pairs in cached CPU lattice assembly. For a
   wing and tail sweep of 17 angles with 2560 panels and symmetry,
   Numba falls from 2.187 s to 2.000 s (1.09x);

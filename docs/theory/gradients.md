@@ -492,6 +492,13 @@ the gradients), only for the check, and computes `omega` of the production circu
 in this float64 system. Nothing is solved in float64: the gradients and the adjoint
 solves keep their precision. The result notes give both backward errors.
 
+This assembly stops after the system matrix and right-hand side. It skips
+the load points and the Trefftz plane. It uses the compiled row backend of
+the gradient call. A reference call uses the default compiled backend of
+its device for this check when one is available. It keeps the PyTorch
+fallback otherwise. The full PyTorch forward pass stays available
+as the parity reference.
+
 The limit of the float64 check comes from the round-off floor of the production state.
 By the theorem of Oettli and Prager, `omega` is the smallest componentwise relative
 perturbation of `A` and `b` for which the state is an exact solution, so the `omega` of a

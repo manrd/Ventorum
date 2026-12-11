@@ -152,6 +152,13 @@ The Reynolds number of strip $j$ is $Re_j = \rho V_\infty c_j / \mu$, with the d
 
 ## Factorizations and sweeps
 
+Strip polar interpolation is memoized for the duration of one viscous call.
+The key uses the polar identity, exact Reynolds number, flap deflection and
+hinge, and the height when the table has a height axis. A deflected single
+airfoil uses its identity, deflection and hinge. Equal inputs share a polar
+object across strips and conditions. Gap notes keep the counts of the
+separate strip reads. The memo does not persist between viscous calls.
+
 Each condition assembles the system matrix of its lattice. When the matrix is the same as in the previous condition, its LU factors are used again; otherwise it is factorized. With the default free-stream wake the wake direction, and so the matrix, depends on the angle of attack: a sweep factorizes once per condition. With `wake_alignment="body"` out of ground effect the matrix does not change, and a sweep factorizes once. The result reports the real count (`details["factorization_count"]`, the number of factorizations of the whole call, and `details["factorized"]` per condition). Within one condition, the response matrix $D$, the iteration and the branch search use the same factors.
 
 A sweep runs from the angle nearest to zero upward and from there downward. Each condition starts from the corrections of its converged neighbour.

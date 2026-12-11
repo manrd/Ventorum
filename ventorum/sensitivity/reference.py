@@ -547,6 +547,8 @@ class TorchReference:
         self,
         t: dict,
         g_unknown: torch.Tensor,
+        *,
+        system_only: bool = False,
     ) -> tuple[dict, torch.Tensor, torch.Tensor]:
         """Return (outputs, A, rhs) for the inputs *t* and circulation *g_unknown*.
 
@@ -556,12 +558,16 @@ class TorchReference:
             Torch input tensors (nodes per surface, scalars, sections, reference).
         g_unknown : torch.Tensor
             Circulation of each unknown [m^2/s], shape (n,).
+        system_only : bool, optional
+            Return an empty output dict after the system assembly. Skip
+            the near-field and far-field loads. Default False.
 
         Returns
         -------
         outputs : dict
             Torch scalars for each scalar output, plus ``strip_force``
-            (n_strips, 3) and ``section_cl`` (n_strips,).
+            (n_strips, 3) and ``section_cl`` (n_strips,). Empty when
+            *system_only* is True.
         A : torch.Tensor
             System matrix, shape (n, n). For the nonlinear lifting line it
             is the Newton Jacobian dR/dG at *g_unknown* (no graph).
@@ -1117,6 +1123,13 @@ class TorchReference:
                     rhs_terms = torch.abs(V) * ((torch.abs(normal_u) * torch.abs(d)).sum(-1)
                                                 + torch.abs(aL0_u))
 
+        # Store the uncancelled terms also when the check skips the loads.
+        # The nonlinear system stores its terms in _nonlinear_system.
+        if rhs_terms is not None:
+            b["_rhs_terms"] = rhs_terms.detach()
+        if system_only:
+            return {}, A, rhs
+
         # --- near-field loads ------------------------------------------------
         f_frac = b["cp_frac_panel"]
         mid = a + f_frac[:, None] * (bv - a)
@@ -1343,12 +1356,6 @@ class TorchReference:
                    "Cl": coef[0], "Cm": coef[1], "Cn": coef[2],
                    "strip_force": f_strip, "section_cl": cl_strip}
         _ = alpha_geom, alpha_eff, w_n
-        # Magnitude of the terms of each right-hand-side row before they
-        # cancel (no graph), for the backward error of the residual check
-        # (ventorum.sensitivity.adjoint._backward_error). The nonlinear
-        # lifting line sets it in _nonlinear_system.
-        if rhs_terms is not None:
-            b["_rhs_terms"] = rhs_terms.detach()
         return outputs, A, rhs
 
     def _strips(self, t: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
