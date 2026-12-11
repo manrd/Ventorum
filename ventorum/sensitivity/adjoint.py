@@ -1739,9 +1739,12 @@ def float64_check_system(prep: dict, with_terms: bool = False) -> tuple:
 
     The reference model is built again from the geometry of the production
     lattice with float64 tensors, on the device of the gradients, and one
-    forward pass at the base point gives the system. Nothing is solved: the
-    production circulation is the state of the check, and the gradient
-    computation keeps its precision.
+    system-only pass at the base point gives the system. The compiled
+    backend of the gradients assembles the rows. A reference gradient
+    call uses the default compiled backend of its device when available.
+    Otherwise the check keeps the PyTorch fallback.
+    Nothing is solved. The production circulation is the state of the
+    check, and the gradient computation keeps its precision.
 
     Parameters
     ----------
@@ -1766,14 +1769,18 @@ def float64_check_system(prep: dict, with_terms: bool = False) -> tuple:
     """
     import torch
 
+    from ventorum.sensitivity.kernels import default_backend
+
     model, base = build_reference(prep["aircraft"], prep["condition"], prep["settings"], prep["lattice"],
                                   prep["axes"], prep["device"], "float64", prep["symmetric"])
     model.b["rates"] = bool(prep["model"].b.get("rates", False))
+    backend = prep["model"].b.get("vjp_backend") or default_backend(prep["device"])
+    model.b["vjp_backend"] = None if backend == "torch" else backend
     t = make_input_tensors(model, base, (), prep["device"], "float64", prep)
     g = torch.as_tensor(np.ascontiguousarray(prep["g_unknown"]), dtype=torch.float64,
                         device=model.b["device"])
     with torch.no_grad():
-        _, A, rhs = model.forward(t, g)
+        _, A, rhs = model.forward(t, g, system_only=True)
     if with_terms:
         return A, rhs, g, model.b.get("_rhs_terms")
     return A, rhs, g
