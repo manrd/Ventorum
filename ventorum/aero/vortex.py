@@ -132,6 +132,7 @@ _CY_OPENMP = bool(_HAVE_CYTHON and _cy.openmp_enabled())
 
 # Arguments of each Cython kernel that have one row per evaluation point.
 _CY_ROW_ARGS = {
+    "fold_wake_kernel": (0,),
     "induced_velocity_kernel": (0, 9, 10),
     "normal_influence_kernel": (0, 1, 12, 13),
     "velocity_tensor_kernel": (0, 9, 10),
@@ -1158,6 +1159,34 @@ def _wake_pair_table(P: np.ndarray, rep: HorseshoeSet, tg: Targets | None = None
     return ray_velocity(P, rep.b_te, rep.wake_dir, rc) - ray_velocity(P, rep.a_te, rep.wake_dir, rc)
 
 
+def _wake_influence(backend: str, args: tuple, kin: tuple, hs: HorseshoeSet) -> np.ndarray:
+    """Return the wake influence [1/m], with each shared pair evaluated once.
+
+    The representative kernel uses the same target cores and normal
+    projection as the full source set. The fold reads each source's pair
+    value, so signs and additions retain their original source order.
+    The unmerged path remains available when no pair can be shared.
+    """
+    if backend == "cython" and not hasattr(_cy, "fold_wake_kernel"):
+        return _normal_influence(backend, args, 2, kin)
+    grouped = _wake_pair_groups(hs)
+    if grouped is None:
+        return _normal_influence(backend, args, 2, kin)
+    rep, inverse = grouped
+    if args[0].shape[0] * rep.n * 8 > _CACHE_LIMIT_BYTES:
+        return _normal_influence(backend, args, 2, kin)
+    a, b, a_te, b_te, d, rc2, grp, sign = _nb.pack_sources(rep)
+    pair_args = (args[0], args[1], a, b, a_te, b_te, d, rc2, grp, sign,
+                 np.ascontiguousarray(rep.column, dtype=np.int64), rep.n, *args[12:])
+    table = _normal_influence(backend, pair_args, 2, _nb.pack_kinks(rep))
+    fold_args = (table, inverse, args[9], args[10], args[11])
+    if backend == "numba":
+        return _nb.fold_wake_kernel(*fold_args)
+    if backend == "cython":
+        return _cy_call("fold_wake_kernel", *fold_args)
+    return _fold_columns(np.take(table, inverse, axis=1) * hs.sign[None, :], hs.column, args[11])
+
+
 def horseshoe_velocity_tensor(P: np.ndarray, hs: HorseshoeSet, targets: Targets | None = None) -> np.ndarray:
     """Velocity at *P* per source horseshoe, with the source sign applied.
 
@@ -1248,7 +1277,9 @@ def influence_matrix(
     the bound vortices and the chordwise legs is computed once and kept;
     only the wake legs are computed again. The caller must use the same key
     only for the same points, normals, sources and targets (the wake
-    direction can change).
+    direction can change). The compiled backends evaluate each shared
+    wake-ray pair once per target, then add its signed contributions in
+    source order. The numpy reference keeps the full horseshoe calculation.
     """
     m, n = P.shape[0], hs.n
     backend = kernel_backend_for("influence", n)
@@ -1264,7 +1295,7 @@ def influence_matrix(
             if fixed is None:
                 fixed = _normal_influence(backend, args, 1, kin)
                 cache[("A", cache_key)] = fixed
-            return fixed + _normal_influence(backend, args, 2, kin)
+            return fixed + _wake_influence(backend, args, kin, hs)
         return _normal_influence(backend, args, 0, kin)
     A_src = np.empty((m, n))
     step = _chunk_rows(m, n)

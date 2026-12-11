@@ -10,6 +10,13 @@ a minor version can change a public interface.
 
 ### Performance
 
+- Reuse shared wake-ray pairs in cached CPU lattice assembly. For a
+  wing and tail sweep of 17 angles with 2560 panels and symmetry,
+  Numba falls from 2.187 s to 2.000 s (1.09x);
+  Cython falls from 2.251 s to 2.037 s (1.11x).
+  These are medians of five warm runs with 12 kernel threads. The
+  saved numerical outputs and the source addition order stay unchanged.
+
 - Reuse per-strip wake cores in Numba and GPU ring calls. For the measured
   pitch march (512 bound rings, 200 steps), CPU float64 time falls from
   26.945 s to 19.853 s (1.36x, 12 threads). Warp float32 time falls from
