@@ -10,6 +10,23 @@ a minor version can change a public interface.
 
 ### Performance
 
+- Vectorize 3D panel mesh bookkeeping and strip maps. At 1584 full-wing panels,
+  mesh construction falls from 11.124 ms to 4.467 ms (2.49x);
+  strip mapping falls from 6.561 ms to 1.835 ms (3.58x).
+  At 6480 panels the stage speed-ups are 4.60x and 3.59x.
+  These are medians of seven interleaved warm runs with 12 CPU threads.
+  Mesh fields and CPU/GPU results keep their bits. Full-solve gains remain within the sample spread.
+
+- Drop the body influence cache before evicting a panel solver that exceeds
+  the host budget. Keep its solved unit fields when they fit. In a reduced-budget
+  experiment at 1584 full-wing panels, repeated Numba solves fall from
+  124.913 ms to 4.911 ms (25.44x).
+  These are medians of five warm runs with 12 CPU threads. Results keep their bits.
+
+- Read only the machine fingerprint inputs. Avoid the unrelated Windows
+  physical-core query. The unchanged hash takes 0.143 ms instead of
+  474.669 ms in five interleaved warm runs with 12 CPU threads.
+
 - Assemble only the system in the float64 gradient boundary check. On the
   wing and tail case with 640 panels and six outputs, CPU Numba time falls
   from 1.265 s to 0.530 s (2.39x). GPU Warp time falls from

@@ -27,6 +27,8 @@ Rules (see ``docs/design/performance_architecture.md``, section "Caches"):
 * At most :data:`MAX_SOLVERS` solvers, at most :data:`MAX_BYTES` bytes of
   host memory in all cached solvers, and at most :data:`MAX_GPU_SOLVERS`
   solver with device arrays. The least recently used solver goes first.
+  A solver above the host budget first drops its body influence cache.
+  Its configurations and unit solutions stay if the solver then fits.
   An evicted solver drops its matrices, factorizations and device arrays.
   A call that builds a new device solver first evicts the cached device
   solvers, so that the new solve has the device memory.
@@ -379,7 +381,15 @@ def _enforce_bounds(latest: _Entry) -> list[_Entry]:
     """
     evicted: list[_Entry] = []
     if latest.host_bytes > MAX_BYTES:
-        # A solver larger than the whole budget is not kept.
+        # A known configuration needs only its unit solutions. A new
+        # configuration can rebuild the body influences when needed.
+        solver = latest.solver
+        for part in (solver, getattr(solver, "_full_solver", None)):
+            if part is not None:
+                part._body_parts = None
+        latest.host_bytes, latest.device_bytes = solver_bytes(solver)
+    if latest.host_bytes > MAX_BYTES:
+        # The unit solutions and other retained data still exceed the budget.
         _remove(latest)
         return [latest]
     if latest.gpu:

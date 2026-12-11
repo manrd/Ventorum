@@ -1880,7 +1880,7 @@ def _mesh_with_controls(
     )
 
 
-def _finish_mesh(built: dict, ns: int, half: bool, tip: str, mirror_full: bool, mirror_flip: bool, root_scale_warning: bool = False) -> PanelMesh:
+def _finish_mesh_reference(built: dict, ns: int, half: bool, tip: str, mirror_full: bool, mirror_flip: bool, root_scale_warning: bool = False) -> PanelMesh:
     """Mirror a one-sided build when needed and return the PanelMesh.
 
     Parameters
@@ -1965,6 +1965,222 @@ def _finish_mesh(built: dict, ns: int, half: bool, tip: str, mirror_full: bool, 
         root_scale_warning=bool(root_scale_warning),
         wake_cp_frac=None if wake_cp is None else np.array(wake_cp, dtype=float),
     )
+
+
+def _plain_mesh_bookkeeping_reference(upper, lower, sharp, tip, symmetric, wake_cp_frac):
+    """Retain scalar mesh indexing for bit-parity tests; section rows are in m."""
+    ns, nc1 = upper.shape[:2]
+    n_chord = nc1 - 1
+    nodes: list[np.ndarray] = []
+    station_of: list[int] = []
+
+    def add_node(p: np.ndarray, station: int) -> int:
+        nodes.append(np.asarray(p, dtype=float).reshape(3))
+        station_of.append(int(station))
+        return len(nodes) - 1
+
+    uid = np.full((ns, nc1), -1, dtype=np.int64)
+    lid = np.full((ns, nc1), -1, dtype=np.int64)
+    for j in range(ns):
+        uid[j, 0] = lid[j, 0] = add_node(0.5 * (upper[j, 0] + lower[j, 0]), j)
+        for k in range(1, n_chord):
+            uid[j, k] = add_node(upper[j, k], j)
+            lid[j, k] = add_node(lower[j, k], j)
+        if sharp[j]:
+            uid[j, n_chord] = lid[j, n_chord] = add_node(0.5 * (upper[j, n_chord] + lower[j, n_chord]), j)
+        else:
+            uid[j, n_chord] = add_node(upper[j, n_chord], j)
+            lid[j, n_chord] = add_node(lower[j, n_chord], j)
+
+    panels: list[list[int]] = []
+    kinds: list[str] = []
+    strip_of: list[int] = []
+    chord_of: list[int] = []
+    side_of: list[int] = []
+    up_pan = np.full((ns - 1, n_chord), -1, dtype=np.int64)
+    lo_pan = np.full((ns - 1, n_chord), -1, dtype=np.int64)
+
+    def add_panel(row: list[int], kind: str, s: int, k: int, sd: int) -> int:
+        panels.append([int(v) for v in row])
+        kinds.append(kind)
+        strip_of.append(s)
+        chord_of.append(k)
+        side_of.append(sd)
+        return len(panels) - 1
+
+    for j in range(ns - 1):
+        for k in range(n_chord):
+            up_pan[j, k] = add_panel([uid[j, k], uid[j, k + 1], uid[j + 1, k + 1], uid[j + 1, k]], "surface", j, k, 1)
+            lo_pan[j, k] = add_panel([lid[j, k], lid[j + 1, k], lid[j + 1, k + 1], lid[j, k + 1]], "surface", j, k, -1)
+        if sharp[j] and sharp[j + 1]:
+            pass
+        else:
+            add_panel([uid[j, n_chord], lid[j, n_chord], lid[j + 1, n_chord], uid[j + 1, n_chord]], "base", j, n_chord, 0)
+
+    def add_cap(station: int, flip: bool) -> None:
+        """Flat cap of the airfoil loop at one spanwise station."""
+        u = uid[station]
+        v = lid[station]
+        if n_chord == 1:
+            q: list[tuple[int, int, int, int]] = [(u[0], u[1], v[1], v[1])]
+        else:
+            q = [(u[0], u[1], v[1], v[1])]
+            for k in range(1, n_chord - 1):
+                q.append((u[k], u[k + 1], v[k + 1], v[k]))
+            if sharp[station]:
+                q.append((u[n_chord - 1], u[n_chord], v[n_chord - 1], v[n_chord - 1]))
+            else:
+                q.append((u[n_chord - 1], u[n_chord], v[n_chord], v[n_chord - 1]))
+        for row in q:
+            add_panel(_flip_panel(row) if flip else list(row), "tip", -1, -1, 0)
+
+    if tip == "flat":
+        add_cap(ns - 1, flip=False)
+        if not symmetric:
+            add_cap(0, flip=True)
+
+    wake: list[list[int]] = []
+    for j in range(ns - 1):
+        wake.append([int(up_pan[j, n_chord - 1]), int(lo_pan[j, n_chord - 1]), int(uid[j, n_chord]), int(uid[j + 1, n_chord])])
+
+    built = {
+        "nodes": nodes,
+        "station_of": station_of,
+        "panels": panels,
+        "kinds": kinds,
+        "strip": strip_of,
+        "chord_index": chord_of,
+        "side": side_of,
+        "wake": wake,
+        "wake_cp_frac": wake_cp_frac,
+        "n_strips": ns - 1,
+    }
+    return built
+
+
+def _plain_mesh_bookkeeping(upper, lower, sharp, tip, symmetric, wake_cp_frac):
+    """Build ordered node and panel arrays from section rows in m.
+
+    Keep the scalar builder's station, upper/lower and cap order. Merge
+    the leading edge and each sharp trailing edge before panel indexing.
+    """
+    ns, nc1 = upper.shape[:2]
+    nc = nc1 - 1
+    width = 2 * nc + 1
+    keep_nodes = np.ones((ns, width), dtype=bool)
+    keep_nodes[sharp, -1] = False
+    raw_nodes = np.empty((ns, width, 3))
+    raw_nodes[:, 0] = 0.5 * (upper[:, 0] + lower[:, 0])
+    raw_nodes[:, 1::2] = upper[:, 1:]
+    raw_nodes[:, 2::2] = lower[:, 1:]
+    raw_nodes[sharp, -2] = 0.5 * (upper[sharp, -1] + lower[sharp, -1])
+    starts = np.concatenate(([0], np.cumsum(width - sharp)[:-1]))
+    uid = starts[:, None] + np.concatenate(([0], np.arange(1, width, 2)))
+    lid = starts[:, None] + np.arange(0, width, 2)
+    lid[sharp, -1] = uid[sharp, -1]
+
+    base = ~(sharp[:-1] & sharp[1:])
+    keep_panels = np.ones((ns - 1, width), dtype=bool)
+    keep_panels[:, -1] = base
+    raw_panels = np.empty((ns - 1, width, 4), dtype=np.int64)
+    raw_panels[:, :2 * nc:2] = np.stack(
+        (uid[:-1, :-1], uid[:-1, 1:], uid[1:, 1:], uid[1:, :-1]), axis=-1,
+    )
+    raw_panels[:, 1:2 * nc:2] = np.stack(
+        (lid[:-1, :-1], lid[1:, :-1], lid[1:, 1:], lid[:-1, 1:]), axis=-1,
+    )
+    raw_panels[:, -1] = np.column_stack((uid[:-1, -1], lid[:-1, -1], lid[1:, -1], uid[1:, -1]))
+    panels = raw_panels[keep_panels]
+    counts = 2 * nc + base
+    panel_starts = np.concatenate(([0], np.cumsum(counts)[:-1]))
+    up_te = panel_starts + 2 * (nc - 1)
+    kinds = np.full(keep_panels.shape, "surface", dtype="U7")
+    kinds[:, -1] = "base"
+    strips = np.repeat(np.arange(ns - 1), counts)
+    chord_row = np.concatenate((np.repeat(np.arange(nc), 2), [nc]))
+    chord_i = np.broadcast_to(chord_row, keep_panels.shape)[keep_panels]
+    side_row = np.concatenate((np.tile([1, -1], nc), [0]))
+    sides = np.broadcast_to(side_row, keep_panels.shape)[keep_panels]
+    kinds = kinds[keep_panels]
+
+    if tip == "flat":
+        caps = []
+        for station in ([ns - 1] if symmetric else [ns - 1, 0]):
+            u, v = uid[station], lid[station]
+            cap = np.column_stack((u[:-1], u[1:], v[1:], v[:-1]))
+            cap[0] = [u[0], u[1], v[1], v[1]]
+            if nc > 1 and sharp[station]:
+                cap[-1] = [u[-2], u[-1], v[-2], v[-2]]
+            caps.append(_flip_panels(cap) if station == 0 else cap)
+        cap_panels = np.concatenate(caps)
+        panels = np.concatenate((panels, cap_panels))
+        kinds = np.concatenate((kinds, np.full(len(cap_panels), "tip")))
+        strips = np.concatenate((strips, np.full(len(cap_panels), -1)))
+        chord_i = np.concatenate((chord_i, np.full(len(cap_panels), -1)))
+        sides = np.concatenate((sides, np.zeros(len(cap_panels), dtype=np.int64)))
+    return {
+        "nodes": raw_nodes[keep_nodes],
+        "station_of": np.repeat(np.arange(ns), width - sharp),
+        "panels": panels, "kinds": kinds, "strip": strips,
+        "chord_index": chord_i, "side": sides,
+        "wake": np.column_stack((up_te, up_te + 1, uid[:-1, -1], uid[1:, -1])),
+        "wake_cp_frac": wake_cp_frac, "n_strips": ns - 1,
+    }
+
+
+def _flip_panels(panels):
+    """Reverse panel index rows and keep repeated triangle corners last."""
+    flipped = panels[:, [0, 3, 2, 1]].copy()
+    triangles = panels[:, 2] == panels[:, 3]
+    flipped[triangles] = panels[triangles][:, [0, 2, 1, 1]]
+    return flipped
+
+
+def _finish_mesh(built: dict, ns: int, half: bool, tip: str, mirror_full: bool, mirror_flip: bool, root_scale_warning: bool = False) -> PanelMesh:
+    """Mirror ordered mesh arrays with nodes in m and return the panel mesh."""
+    nodes = np.array(built["nodes"], dtype=float, copy=True).reshape(-1, 3)
+    station = np.asarray(built["station_of"], dtype=np.int64)
+    panels = np.array(built["panels"], dtype=np.int64).reshape(-1, 4)
+    kinds = np.asarray(built["kinds"], dtype=str)
+    strip = np.array(built["strip"], dtype=np.int64)
+    chord_i = np.asarray(built["chord_index"], dtype=np.int64)
+    side = np.asarray(built["side"], dtype=np.int64)
+    wake = np.array(built["wake"], dtype=np.int64).reshape(-1, 4)
+    wake_cp = built.get("wake_cp_frac")
+    if wake_cp is not None:
+        wake_cp = np.array(wake_cp, dtype=float)
+    if mirror_full:
+        mirrored = np.flatnonzero(station != 0)
+        index_map = np.arange(len(nodes), dtype=np.int64)
+        index_map[mirrored] = len(nodes) + np.arange(len(mirrored))
+        image = nodes[mirrored].copy()
+        image[:, 1] = -image[:, 1]
+        nodes = np.concatenate((nodes, image))
+        node_station = np.concatenate((ns - 1 + station, ns - 1 - station[mirrored]))
+        n_right = len(panels)
+        panels = np.concatenate((panels, _flip_panels(index_map[panels])))
+        kinds = np.tile(kinds, 2)
+        chord_i = np.tile(chord_i, 2)
+        side = np.tile(side, 2)
+        n_s = int(built["n_strips"])
+        strip = np.concatenate((np.where(strip >= 0, n_s + strip, strip),
+                                np.where(strip >= 0, n_s - 1 - strip, -1)))
+        wake_m = np.column_stack((wake[:, :2] + n_right, index_map[wake[:, 2:]]))
+        wake = np.concatenate((wake, wake_m))
+        if wake_cp is not None:
+            wake_cp = np.tile(wake_cp, 2)
+    else:
+        node_station = station.copy()
+        if mirror_flip:
+            nodes[:, 1] = -nodes[:, 1]
+            panels = _flip_panels(panels)
+    return PanelMesh(
+        nodes=nodes, panels=panels, component=np.zeros(len(panels), dtype=np.int64),
+        kind=kinds, wake_edges=wake, half=bool(half), tip=str(tip),
+        strip=strip, chord_index=chord_i, side=side, node_station=node_station,
+        root_scale_warning=bool(root_scale_warning), wake_cp_frac=wake_cp,
+    )
+
 
 
 def _has_nonzero_node_displacements(surf) -> bool:
@@ -2239,91 +2455,10 @@ def mesh_lifting_surface(
         upper[j] = qc[j] + chord_e[j] * ((xt - 0.25)[:, None] * cdir[j] + yu_e[j][:, None] * ndir[j])
         lower[j] = qc[j] + chord_e[j] * ((xt - 0.25)[:, None] * cdir[j] + yl_e[j][:, None] * ndir[j])
 
-    nodes: list[np.ndarray] = []
-    station_of: list[int] = []
-
-    def add_node(p: np.ndarray, station: int) -> int:
-        nodes.append(np.asarray(p, dtype=float).reshape(3))
-        station_of.append(int(station))
-        return len(nodes) - 1
-
-    uid = np.full((ns, nc1), -1, dtype=np.int64)
-    lid = np.full((ns, nc1), -1, dtype=np.int64)
-    for j in range(ns):
-        uid[j, 0] = lid[j, 0] = add_node(0.5 * (upper[j, 0] + lower[j, 0]), j)
-        for k in range(1, n_chord):
-            uid[j, k] = add_node(upper[j, k], j)
-            lid[j, k] = add_node(lower[j, k], j)
-        if sharp[j]:
-            uid[j, n_chord] = lid[j, n_chord] = add_node(0.5 * (upper[j, n_chord] + lower[j, n_chord]), j)
-        else:
-            uid[j, n_chord] = add_node(upper[j, n_chord], j)
-            lid[j, n_chord] = add_node(lower[j, n_chord], j)
-
-    panels: list[list[int]] = []
-    kinds: list[str] = []
-    strip_of: list[int] = []
-    chord_of: list[int] = []
-    side_of: list[int] = []
-    up_pan = np.full((ns - 1, n_chord), -1, dtype=np.int64)
-    lo_pan = np.full((ns - 1, n_chord), -1, dtype=np.int64)
-
-    def add_panel(row: list[int], kind: str, s: int, k: int, sd: int) -> int:
-        panels.append([int(v) for v in row])
-        kinds.append(kind)
-        strip_of.append(s)
-        chord_of.append(k)
-        side_of.append(sd)
-        return len(panels) - 1
-
-    for j in range(ns - 1):
-        for k in range(n_chord):
-            up_pan[j, k] = add_panel([uid[j, k], uid[j, k + 1], uid[j + 1, k + 1], uid[j + 1, k]], "surface", j, k, 1)
-            lo_pan[j, k] = add_panel([lid[j, k], lid[j + 1, k], lid[j + 1, k + 1], lid[j, k + 1]], "surface", j, k, -1)
-        if sharp[j] and sharp[j + 1]:
-            pass
-        else:
-            add_panel([uid[j, n_chord], lid[j, n_chord], lid[j + 1, n_chord], uid[j + 1, n_chord]], "base", j, n_chord, 0)
-
-    def add_cap(station: int, flip: bool) -> None:
-        """Flat cap of the airfoil loop at one spanwise station."""
-        u = uid[station]
-        v = lid[station]
-        if n_chord == 1:
-            q: list[tuple[int, int, int, int]] = [(u[0], u[1], v[1], v[1])]
-        else:
-            q = [(u[0], u[1], v[1], v[1])]
-            for k in range(1, n_chord - 1):
-                q.append((u[k], u[k + 1], v[k + 1], v[k]))
-            if sharp[station]:
-                q.append((u[n_chord - 1], u[n_chord], v[n_chord - 1], v[n_chord - 1]))
-            else:
-                q.append((u[n_chord - 1], u[n_chord], v[n_chord], v[n_chord - 1]))
-        for row in q:
-            add_panel(_flip_panel(row) if flip else list(row), "tip", -1, -1, 0)
-
     symmetric = bool(surf.is_symmetric)
-    if tip == "flat":
-        add_cap(ns - 1, flip=False)
-        if not symmetric:
-            add_cap(0, flip=True)
-
-    wake: list[list[int]] = []
-    for j in range(ns - 1):
-        wake.append([int(up_pan[j, n_chord - 1]), int(lo_pan[j, n_chord - 1]), int(uid[j, n_chord]), int(uid[j + 1, n_chord])])
-
-    built = {
-        "nodes": nodes,
-        "station_of": station_of,
-        "panels": panels,
-        "kinds": kinds,
-        "strip": strip_of,
-        "chord_index": chord_of,
-        "side": side_of,
-        "wake": wake,
-        "wake_cp_frac": _strip_cp_fractions(eta_e, eta_mids),
-        "n_strips": ns - 1,
-    }
+    built = _plain_mesh_bookkeeping(
+        upper, lower, sharp, tip, symmetric, _strip_cp_fractions(eta_e, eta_mids),
+    )
     mirror = bool(getattr(surf, "mirror_y", False))
     return _finish_mesh(
         built, ns, half=bool(half and symmetric), tip=tip,
