@@ -55,8 +55,13 @@ For each coefficient `C` in `CL`, `CD`, `CY`, `Cl`, `Cm` and `Cn`, both `res.k0`
 | `<C>_h_dot_ground` | `C_h_dot(k) + C_alpha(k)`, ground-effect part of the heave-rate derivative | - |
 
 - `axes="body"` (default) returns moments in the body axes of the mean state. `axes="stability"` rotates the moments by `alpha` about the `y` axis (leaving `CL`, `CD`, `CY` and `Cm` unchanged).
+- These axes stay fixed at the mean attitude during a pitch motion. At zero sideslip in free air, the same steady load model gives `Cl_alpha = dCl/dalpha + Cn_0` and `Cn_alpha = dCn/dalpha - Cl_0` [1/rad]. The derivatives on the right use axes that follow the aircraft, as in `analyze`. The extra terms rotate the mean moment.
 - Pitch rotation is about `Aircraft.ref_point` (default the origin) at constant height. Set `ref_point` to the centre of gravity.
 - For a symmetric configuration in symmetric flight, the lateral keys (`CY_*`, `Cl_*`, `Cn_*`) are zero.
+
+With `wake_alignment="body"` in free air, the harmonic pitch response is not in general the periodic limit of `time_response`. The harmonic pitch geometry keeps the steady wake aligned with the body. The time march convects shed rows in a direction fixed in space. Results carry a note about this limit. Use `wake_alignment="freestream"` when comparing pitch or plunge motions in the two solvers.
+
+At `k = 0`, `H_pureq` contains its finite real limit. When pitch and heave are combined, this is `C_alpha(0) + s C_h_dot(0)`, with the heave scale `s` from the theory page. It uses the existing small-frequency probe for `C_h_dot(0)`. The direct pitch-rate solve has zero response at zero frequency.
 
 ## Control-surface modes and control-rate derivatives
 

@@ -163,7 +163,9 @@ class DynamicDerivativesResult:
     H_pureq : dict[str, numpy.ndarray]
         Complex pure pitch-rate response [1/rad] (zero incidence, so
         ``Im H_pureq / k = C_q``) for each coefficient, shape ``(n_k,)``,
-        dtype ``complex128``.
+        dtype ``complex128``. At zero frequency, the combined motion uses
+        ``C_alpha(0) + s C_h_dot(0)`` with the same heave-rate probe as
+        ``k0``; the direct pitch-rate motion has zero response.
     mean_state : dict[str, float]
         Steady mean-state load coefficients ``CL, CD, CY, Cl, Cm, Cn`` [-] in
         the requested ``axes``.
@@ -416,6 +418,13 @@ def _keep_stated_mach_trust(base: SolverResult, condition: FlightCondition) -> N
     from ventorum.core.trust import _compressibility_outcome
 
     _, mach_warnings, mach_recommendations = _compressibility_outcome(condition)
+    mach_warnings = [
+        message.replace(
+            "The compressibility correction uses the stated Mach number;",
+            "The unsteady loads and their steady metadata use no compressibility correction;",
+        )
+        for message in mach_warnings
+    ]
     for index, message in enumerate(m for m in mach_warnings if m not in trust.warnings):
         trust.warnings.insert(index, message)
     for message in mach_recommendations:
@@ -881,6 +890,15 @@ def dynamic_derivatives(
     (Rodden and Giesing 1970) at every requested reduced frequency ``k`` and in
     the ``k -> 0`` limit.
 
+    With ``axes="body"``, moment axes stay fixed at the mean attitude.
+    They do not follow the instantaneous body rotation. For the same steady
+    load model in free air at zero sideslip, the incidence limits are
+    ``Cl_alpha = dCl/dalpha + Cn_0`` and ``Cn_alpha = dCn/dalpha - Cl_0``
+    [1/rad], where the derivatives on the right use body axes that follow
+    the aircraft, as in ``analyze``. The added terms are the rotation of the
+    mean moment. Ring closure and core choices can add discretisation
+    differences when comparing with the steady horseshoe lattice.
+
     Parameters
     ----------
     geometry : Aircraft or LiftingSurface
@@ -1073,6 +1091,13 @@ def dynamic_derivatives(
         k0_q_vec = np.asarray(H_pq_all[probe_idx].imag / k_probe, dtype=np.float64)
     k0_alpha_dot_vec = H_th_all[probe_idx].imag / k_probe - k0_q_vec
     k0_h_dot_vec = H_z_all[probe_idx].imag / (2.0 * k_probe)
+    if pureq_combined:
+        # H_z(0) is zero here. Its first frequency derivative gives the
+        # finite real limit of H_theta + s H_z / (2 i k). Use the same
+        # small-frequency probe as the reported heave-rate limit.
+        scale = (math.hypot(float(system.d_0[0]), float(system.d_0[2])) / float(np.dot(system.e_h, system.L_0))
+                 if ground is None else 1.0)
+        H_pq_all[k_solve == 0.0] = k0_pitch_vec + scale * k0_h_dot_vec
     k0_h_dot_ground_vec = k0_h_dot_vec + k0_pitch_vec
 
     k0_map: dict[str, float] = {}
