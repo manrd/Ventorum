@@ -10,7 +10,6 @@ import numpy as np
 import pytest
 
 from ventorum.airfoil.flap import deflect_plain_flap, flap_hinge_point
-from ventorum.airfoil.geometry import AirfoilShape
 
 HINGES = [0.6, 0.7, 0.8]
 DEFLECTIONS = [-30.0, -10.0, 5.0, 10.0, 20.0, 30.0, 45.0]
@@ -169,19 +168,17 @@ def test_deflected_section_stays_valid(name, hinge_x, delta):
 def test_hinge_point_uses_thickness_fraction(name):
     base = _sections()[name]
     xh = 0.7
-    origin, chord = AirfoilShape(name="base", coords=base).unit_chord_map()
-    x_station = origin[0] + xh * chord
     le = int(np.argmin(base[:, 0]))
     upper = base[:le + 1][::-1]
     lower = base[le:]
-    y_up = float(np.interp(x_station, upper[:, 0], upper[:, 1]))
-    y_lo = float(np.interp(x_station, lower[:, 0], lower[:, 1]))
+    y_up = float(np.interp(xh, upper[:, 0], upper[:, 1]))
+    y_lo = float(np.interp(xh, lower[:, 0], lower[:, 1]))
     hinge = flap_hinge_point(base, xh, 0.5)
     assert hinge.shape == (2,)
-    assert hinge[0] == pytest.approx(x_station)
+    assert hinge[0] == pytest.approx(xh)
     assert hinge[1] == pytest.approx(0.5 * (y_up + y_lo))
-    np.testing.assert_allclose(flap_hinge_point(base, xh, 0.0), [x_station, y_lo], rtol=0.0, atol=0.0)
-    np.testing.assert_allclose(flap_hinge_point(base, xh, 1.0), [x_station, y_up], rtol=0.0, atol=0.0)
+    np.testing.assert_allclose(flap_hinge_point(base, xh, 0.0), [xh, y_lo], rtol=0.0, atol=0.0)
+    np.testing.assert_allclose(flap_hinge_point(base, xh, 1.0), [xh, y_up], rtol=0.0, atol=0.0)
 
 
 @pytest.mark.parametrize("y_hinge", [0.0, 1.0])

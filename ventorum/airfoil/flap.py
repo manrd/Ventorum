@@ -259,7 +259,7 @@ def flap_hinge_point(coords: np.ndarray, x_hinge: float, y_hinge: float = 0.5) -
         Hinge point [chord units], shape (2,).
     """
     arr = _as_coords(coords)
-    origin, scale = AirfoilShape(name="flap", coords=arr).unit_chord_map()
+    origin, scale = _chord_frame(arr)
     xh = origin[0] + scale * _check_station(x_hinge)
     yh = _check_fraction(y_hinge)
     upper, lower = _surfaces(arr)
@@ -273,6 +273,34 @@ def _hinge_from_surfaces(upper: np.ndarray, lower: np.ndarray, xh: float, yh: fl
     y_up = float(np.interp(xh, upper[ku:, 0], upper[ku:, 1]))
     y_lo = float(np.interp(xh, lower[kl:, 0], lower[kl:, 1]))
     return np.array([xh, y_lo + yh * (y_up - y_lo)])
+
+
+# Tolerances [chord units] of the unit-chord frame test of a section: the
+# trailing-edge midpoint must be at (1, 0) to round-off, and the leading
+# edge of the reference geometry within 1 % chord of (0, 0).
+_UNIT_TE_TOL = 1e-6
+_UNIT_LE_TOL = 1e-2
+
+
+def _chord_frame(arr: np.ndarray) -> tuple[np.ndarray, float]:
+    """Return the leading edge [chord units] and the chord of the section frame.
+
+    A section in the unit-chord frame (trailing-edge midpoint at (1, 0) and
+    leading edge near (0, 0), as the generated, the re-panelled and the
+    normalized sections) keeps the station as given, so the hinge node
+    stays exactly at the stated station. The farthest-point rule of the
+    reference geometry puts the leading edge of a cambered or re-panelled
+    section a little away from (0, 0), so it does not move such a station.
+    A section in another frame (moved or scaled) gets the map of
+    :meth:`AirfoilShape.unit_chord_map`, so that the hinge station is a
+    fraction of its own chord.
+    """
+    origin, scale = AirfoilShape(name="flap", coords=arr).unit_chord_map()
+    te_mid = 0.5 * (arr[0] + arr[-1])
+    if (np.all(np.abs(te_mid - np.array([1.0, 0.0])) <= _UNIT_TE_TOL)
+            and np.all(np.abs(origin) <= _UNIT_LE_TOL)):
+        return np.zeros(2), 1.0
+    return origin, scale
 
 
 def _restore_frame(points, normalized, original, origin, scale):
@@ -518,7 +546,7 @@ def deflect_plain_flap(coords: np.ndarray, x_hinge: float, deflection: float,
     n_rep = _check_panel_count(n_panels, treatment)
     if delta == 0.0 and treatment == "none":
         return arr.copy()
-    origin, scale = AirfoilShape(name="flap", coords=arr).unit_chord_map()
+    origin, scale = _chord_frame(arr)
     original = arr
     arr = (arr - origin) / scale
     # "repanel" and "merge" build the section also at a zero deflection: the
