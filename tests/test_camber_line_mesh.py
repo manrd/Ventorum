@@ -98,6 +98,87 @@ def test_flap_shape_keeps_the_clean_chord():
     assert shaped.totals.CL == pytest.approx(separate.totals.CL, rel=0.05)
 
 
+@pytest.mark.parametrize("angle_deg", [10.0, 20.0])
+@pytest.mark.parametrize("spacing", ["uniform", "cosine"])
+@pytest.mark.parametrize("n_chord", [16, 32])
+def test_flap_shape_at_large_deflection(angle_deg, spacing, n_chord):
+    """Check the drop [m], lift and slope through the last panel of a 1 m chord."""
+    angle = np.radians(angle_deg)
+    shape = airfoil("0012").with_flap(0.75, angle_deg)
+    controlled = _aircraft("0012")
+    controlled.surfaces[0].controls = [ControlSurface(hinge_x_c=0.75, deflection=angle)]
+    settings = SolverSettings(n_panels=6, n_chord=n_chord, chord_spacing=spacing)
+    cond = FlightCondition(V_inf=30.0, alpha=0.0)
+    solver = VortexLatticeSolver()
+    shaped = solver.solve(_aircraft(shape), cond, settings)
+    # Use a fixed reference with a node at 0.75 chord for both spacings.
+    # Moving a coarse cosine node onto the hinge changes the control load.
+    reference = SolverSettings(n_panels=6, n_chord=48, chord_spacing=spacing)
+    separate = solver.solve(controlled, cond, reference)
+    np.testing.assert_allclose(shaped.details["lattice"].a_te[:, 2], -0.25 * np.sin(angle), atol=1e-12)
+    assert shaped.totals.CL == pytest.approx(separate.totals.CL, rel=0.05)
+    slope = _MeanLine(shape).at(np.linspace(0.9, 1.0, 101), derivative=True)
+    assert np.all(slope < 0.0)
+    # Also compare equal counts on the aligned grid and the refined grid.
+    if spacing == "uniform" or n_chord == 32:
+        same_count = solver.solve(controlled, cond, settings)
+        assert shaped.totals.CL == pytest.approx(same_count.totals.CL, rel=0.05)
+
+
+@pytest.mark.parametrize("digits", [None, 6, 5, 4])
+def test_naca_nose_stays_close_to_the_section(digits):
+    """Check the height [chord units] and the first cosine panel slope [-]."""
+    points = airfoil("2412", n_points=161).coords
+    if digits is not None:
+        points = np.round(points, digits)
+    section = airfoil(points).to_unit_chord()
+    x = 0.0003
+    assert abs(_MeanLine(points).at(x) - section.camber(x)) < 5e-4
+    lat = build_lattice(_aircraft(points), SolverSettings(n_panels=2), n_chord=32, chord_spacing="cosine")
+    cp = lat.cp[0, 0]
+    # Both surfaces are locally linear here. Check against the polygon itself.
+    slope = (section.camber(cp + 1e-6) - section.camber(cp - 1e-6)) / 2e-6
+    assert abs(-lat.normal_bc[0, 0] / lat.normal_bc[0, 2] - slope) < 0.15
+
+
+def test_merge_close_mean_line_stations():
+    """Two stations half a millionth of a chord apart must give one knot."""
+    x = np.insert(np.linspace(0.0, 1.0, 21), 11, 0.5000005)
+    z = x * (1.0 - x)
+    points = np.column_stack((np.r_[x[::-1], x[1:]], np.r_[0.20 * z[::-1], 0.12 * z[1:]]))
+    line = _MeanLine(points)
+    assert np.min(np.diff(line.x)) >= 1e-6
+    assert len(line.x) == len(x) - 1
+    np.testing.assert_allclose(line.at(x, derivative=True), 0.16 * (1.0 - 2.0 * x), rtol=0, atol=1e-13)
+
+
+@pytest.mark.parametrize("name", ["2412", "4412", "6409", "23012"])
+def test_naca_thin_airfoil_integrals(name):
+    """Compare zero-lift angle [rad] and quarter-chord moment coefficient [-].
+
+    Integrate the NACA slopes with the thin-airfoil weights of Katz and
+    Plotkin (2001). NACA applies thickness normal to the mean line. Allow
+    0.1 deg and 0.002 for the vertical mean of the sampled sections.
+    """
+    from scipy.integrate import simpson
+
+    from ventorum.airfoil import naca4_camber, naca5_camber
+
+    theta = np.linspace(0.0, np.pi, 16385)
+    x = 0.5 * (1.0 - np.cos(theta))
+    if len(name) == 5:
+        _, slope = naca5_camber(x, name)
+    else:
+        _, slope = naca4_camber(x, int(name[0]) / 100.0, 0.4)
+    alpha = simpson(slope * (1.0 - np.cos(theta)), x=theta) / np.pi
+    moment_weight = 0.5 * (np.cos(2.0 * theta) - np.cos(theta))
+    moment = simpson(slope * moment_weight, x=theta)
+    line = _MeanLine(name)
+    assert abs(line.alpha_l0() - alpha) < np.radians(0.1)
+    actual = simpson(line.at(x, derivative=True) * moment_weight, x=theta)
+    assert abs(actual - moment) < 0.002
+
+
 def test_section_point_count_does_not_turn_the_wing():
     """Changing the nose station must not reset the section incidence [rad]."""
     angles = [_MeanLine(airfoil("23012", n_points=n)).alpha_l0() for n in (41, 81, 161, 321)]
@@ -169,13 +250,23 @@ def test_control_point_shift_note_checks_each_surface():
 
 
 def _reference_mean_line(name):
-    """Interpolate the vertical mean [chord units] in a B-spline basis."""
-    from scipy.interpolate import make_interp_spline
+    """Compute the NACA mean [chord units] with a separate nose interval."""
+    from scipy.interpolate import CubicSpline
 
     section = airfoil(name).to_unit_chord()
-    x = np.unique(np.clip(np.r_[section.coords[:, 0], 0.0, 1.0], 0.0, 1.0))
-    curve = make_interp_spline(x, section.camber(x))
-    return lambda xi: curve(np.clip(xi, 0.0, 1.0))
+    x = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, section.n_points // 2 + 1)))
+    upper, lower = section.upper(), section.lower()
+    zu = np.interp(x, upper[:, 0], upper[:, 1])
+    zl = np.interp(x, lower[:, 0], lower[:, 1])
+    z = 0.5 * (zu + zl)
+    curve = CubicSpline(x[1:], z[1:])
+
+    def height(xi):
+        # Match the value and the first two derivatives at the first interior station.
+        xi = np.clip(xi, 0.0, 1.0)
+        return curve(xi) + (z[0] - curve(0.0)) * np.maximum(1.0 - xi / x[1], 0.0) ** 3
+
+    return height
 
 
 def test_points_on_mean_surface():

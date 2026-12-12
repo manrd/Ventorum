@@ -56,14 +56,20 @@ matrix. Other solver arrays need additional memory.
   value. It checks the quadrature work matrices and sine tables before setup.
 
 The VLM uses a section mean line when every section of a surface has a
-shape and `n_chord` is at least 2. The automatic VLM count is at least 16
-if any surface has a mean line or a control. A smaller explicit count
-can give a poor pitching moment. Check the moment on a finer mesh.
-With one panel the VLM uses the section polar.
+shape and `n_chord` is at least 2. If one surface has shapes at all its
+sections or has a control, the automatic minimum is 16 chordwise panels
+for the whole aircraft. This includes symmetric sections with a flat
+mean line. At the same spanwise counts, 16 instead of the free-air
+default of 4 gives 4 times as many panels. The dense matrix needs about
+16 times as much memory. A smaller explicit count can give a poor
+pitching moment. Check the moment on a finer mesh. With one panel the
+VLM uses the section polar.
 
 The lattice keeps the section angle and uses the reference chord of the
-shape. For a flap given as a shape, keep the reference of the clean
-section. The lattice cache checks the coordinates and the stored
+shape. The zero-lift angle now depends much less on the section point
+count. For a flap given as a shape, keep the reference of the clean
+section. The lattice maps a shortened outline to the last panel edge
+and keeps the flap drop. The lattice cache checks the coordinates and the stored
 reference geometry. It checks the contents of a section file on each read.
 
 - With a positive `FlightCondition.mach` the VLM applies the Prandtl-Glauert correction in the form of Goethert in free air. The compressibility penalty starts above 0.3. At Mach 0.3 the rule gives no penalty. Above 0.3 and below 0.7 the VLM gives an estimate outside the valid range. The rating is normally UNRELIABLE. Just above the limit the score can round to 0.40 (LOW). A Mach number of 0.7 or more is refused with `ValidityError`. A speed above Mach 0.3 with `mach` None or 0 is outside the envelope too: `analyze` gives a warning and the trust score gives the same compressibility penalty as a stated Mach number. A stated Mach number that differs from `V_inf` divided by the ISA speed of sound at the flight-condition density (340.29 m/s at sea level) by more than 0.05 gives a warning and a trust note, and the trust score then gives the compressibility penalty of the larger of the two Mach numbers. With body rates (p, q, r), the onset speed at the surfaces is above `V_inf`; the trust score applies the same rule to the largest local onset speed (free stream and rotation, without the induced velocity) and gives a warning when its Mach number is above 0.3.

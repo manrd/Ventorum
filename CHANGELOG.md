@@ -122,11 +122,16 @@ a minor version can change a public interface.
 
 ### Fixed
 
-- Keep the section angle and reference chord in the VLM mean line. Include
-  the stored reference in the cache key so a flap keeps its clean chord.
-- Use one smooth curve for VLM mean-line heights and slopes. Merge
-  stations that differ only by round-off. In gradients, identify shared
-  leg segments to avoid cancellation errors on cambered wings.
+- Keep the section angle and reference chord in the VLM mean line.
+  The zero-lift angle depends much less on the section point count.
+  Include the stored reference geometry in the lattice cache key.
+- Map the trailing edge of a deflected section to the last panel edge.
+  This keeps the flap drop and prevents a false slope reversal.
+- Sample both sides of a section on one grid and merge close stations.
+  Give the nose its own cubic on the resampled grid to limit oscillations
+  in the VLM mean-line height and slope.
+- Identify shared leg segments in gradients to avoid cancellation errors
+  on cambered wings.
 - Use at least 16 automatic chordwise panels for a VLM mean line.
   Add a trust note when a smaller mesh can miss the camber moment.
 - Flag a control point shift that can change camber lift, flap effectiveness

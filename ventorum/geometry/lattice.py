@@ -1388,6 +1388,10 @@ def _validated_shape(spec: Any):
     return shape
 
 
+#: Minimum separation of mean-line stations [reference chord units].
+_MEAN_LINE_TOL = 1e-6
+
+
 class _MeanLine:
     """Smooth section mean line in reference chord units.
 
@@ -1397,18 +1401,41 @@ class _MeanLine:
     """
 
     def __init__(self, spec: Any):
-        from scipy.interpolate import CubicSpline
+        from scipy.interpolate import CubicSpline, make_interp_spline
 
         shape = _validated_shape(spec).to_unit_chord()
-        # The two grids can differ by round-off. Merge their stations at
-        # the tolerance of AirfoilShape._surface_y and keep both chord ends.
-        x = np.sort(np.r_[0.0, shape.coords[:, 0], 1.0])
-        x = x[(x >= 0.0) & (x <= 1.0)]
-        self.x = x[np.r_[True, np.diff(x) > 1e-14]]
-        self.x[-1] = 1.0
-        self.z = np.asarray(shape.camber(self.x))
+        upper, lower = shape._split_surfaces()
+        xu, xl = upper[:, 0], lower[:, 0]
+        # If the outline ends short of the reference chord, map each
+        # trailing-edge point to the last panel edge. Keep its height.
+        # Otherwise use the vertical mean at the reference stations.
+        if 0.0 < min(xu[-1], xl[-1]) and max(xu[-1], xl[-1]) < 1.0:
+            xu /= xu[-1]
+            xl /= xl[-1]
+
+        # Keep a common input grid. Otherwise sample each side at the same
+        # cosine fractions. The union can give a pair of close nose knots.
+        tol = _MEAN_LINE_TOL
+        common = xu.shape == xl.shape and np.all(np.abs(xu - xl) <= tol)
+        if common:
+            x = np.sort(0.5 * (xu + xl))
+        else:
+            x = _chordwise_fractions(shape.n_points // 2, "cosine")
+        x = x[(x > tol) & (x < 1.0 - tol)]
+        self.x = np.r_[0.0, x[np.diff(x, prepend=0.0) > tol], 1.0]
+
+        zu = shape._surface_y(upper, self.x)
+        zl = shape._surface_y(lower, self.x)
+        self.z = 0.5 * (zu + zl)
         self.slope = np.diff(self.z) / np.diff(self.x)  # Secants for section diagnostics.
-        self._spline = CubicSpline(self.x, self.z)
+        if common or self.x.size < 5:
+            self._spline = CubicSpline(self.x, self.z)
+        else:
+            # Give the first interval its own cubic. Apply the usual
+            # not-a-knot condition one station later so the steep nose
+            # secant cannot change the slope on the rest of the chord.
+            knots = np.r_[np.zeros(4), self.x[1], self.x[3:-2], np.ones(4)]
+            self._spline = make_interp_spline(self.x, self.z, t=knots)
 
     def at(self, xi: np.ndarray, *, derivative: bool = False) -> np.ndarray:
         """Return height [chord units] or slope [-] at chord fractions *xi*."""

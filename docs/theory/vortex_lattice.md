@@ -55,7 +55,11 @@ The lattice checks each supplied `WingSection.shape` with `AirfoilShape.validate
 
 When all defining sections give `WingSection.shape` and the vortex lattice has more than one chordwise panel, it uses the section mean lines. The lattice translates the reference leading edge to the origin and divides the coordinates by the reference chord (`AirfoilShape.to_unit_chord()`). It keeps the section angle. A flap made with `with_flap` keeps the clean reference chord (H. Glauert, 1927). Without a stored reference, `reference_geometry()` derives the origin and length from the points.
 
-At the combined upper and lower stations in the unit chord, the mean-line height $z_c(\xi)$ [chord units] is the mean of the two surface ordinates. The lattice includes both chord ends and merges stations within $10^{-14}$ chord to remove round-off intervals. A cubic spline through these values gives the height. Its derivative gives the slope. Outside the chord the height stays at the end value and the slope is zero. Heights at a fixed chord fraction are interpolated linearly between the defining spanwise sections.
+If both sides end short of the reference trailing edge, the lattice scales the chordwise coordinates of each side so that its last point is at $\xi = 1$. The heights stay the same. This maps the trailing-edge midpoint to the last panel edge with the correct flap drop. A flat extension would change the slope on the last panels.
+
+The lattice takes the mean of the two surface ordinates at one set of stations. It keeps a shared input grid. If the grids differ, it interpolates both sides linearly at cosine stations. The number of intervals is half the outline point count, rounded down. The lattice keeps both ends and merges stations within $10^{-6}$ chord.
+
+A cubic spline gives the height $z_c(\xi)$ [chord units]. Its derivative gives the slope. On a resampled grid with at least five stations, the first interval has its own cubic. The next two intervals share a cubic. This keeps a steep first secant at the nose from changing the slopes farther aft. The value and the first two derivatives remain continuous. Outside the chord the height stays at the end value and the slope is zero. Heights at a fixed chord fraction are interpolated linearly between the defining spanwise sections.
 
 The bound-vortex endpoints and the control points move from their chord-plane positions to
 
@@ -99,7 +103,7 @@ The forces on a geometric mean surface already produce its camber moment. The CP
 \alpha_{L0} = \frac{1}{\pi}\int_0^\pi z'_c((1-\cos\theta)/2)(1-\cos\theta)\,d\theta.
 ```
 
-A difference greater than 0.5 deg gives one warning per defining section. The shape sets the inviscid boundary condition.
+A difference greater than 0.5 deg gives one warning per defining section. The shape sets the inviscid boundary condition. The zero-lift angle depends much less on the section point count when the lattice keeps the section angle. Sampling still affects the surface ordinates. The vertical mean can also differ from the analytic NACA mean line because NACA applies the thickness normal to that line (Abbott and von Doenhoff, 1959, sections 6.4 and 6.5).
 
 A surface with a missing section shape retains the zero-lift-line approximation over the whole surface. Its boundary-condition normal is the geometric normal of the strip turned nose up by $-\alpha_{L0}$ about the spanwise axis in the y-z plane. Its section pitching moment is still added. A mix of supplied and missing shapes adds a result note in free air and in ground effect. Lifting-line collocation and a vortex lattice with one chordwise panel retain this model, including their section-mode controls.
 

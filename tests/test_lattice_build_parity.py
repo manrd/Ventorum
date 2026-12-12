@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from scipy.interpolate import CubicSpline
+from scipy.interpolate import BSpline, CubicSpline
 
 from ventorum.core.datatypes import Aircraft, ControlSurface, LiftingSurface, SolverSettings, WingSection
 from ventorum.geometry.lattice import build_lattice
@@ -92,6 +92,9 @@ def _arrays(value, path="lattice"):
         # Check the knots and polynomial coefficients. The spline also
         # holds references to modules, which can contain cycles.
         yield f"{path}.x", value.x
+        yield f"{path}.c", value.c
+    elif isinstance(value, BSpline):
+        yield f"{path}.t", value.t
         yield f"{path}.c", value.c
     elif is_dataclass(value):
         for field in fields(value):
