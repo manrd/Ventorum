@@ -47,10 +47,14 @@ from ventorum import gpu
 
 gpu.set_device("auto")   # default: the GPU for large solves, the CPU for small ones
 gpu.set_device("gpu")    # the GPU for every solve that the GPU pipelines support
-gpu.set_device("cpu")    # never the GPU
+gpu.set_device("cpu")    # use the CPU for these pipelines
 ```
 
-The environment variable `VENTORUM_DEVICE` (`auto`, `cpu`, `gpu`) sets the start value. An unknown value gives a warning, and Ventorum uses `auto`. With `"auto"`, the choice depends on the solver family (`"vlm"`, `"linear"` or `"nonlinear"`), the panel count and the number of cases:
+Three choices can still use a GPU with `"cpu"`. An explicit `panel_backend="gpu"` selects the GPU for the 3D panel method. `solve_viscous_batch` defaults to CUDA when available. The `torch` vortex kernel backend follows `VENTORUM_TORCH_DEVICE` and defaults to CUDA when available.
+
+The environment variable `VENTORUM_DEVICE` (`auto`, `cpu`, `gpu`) sets the start value. An unknown value gives a warning, and Ventorum uses `auto`. When `VENTORUM_DEVICE=gpu` requests an unavailable GPU, the first lattice solve warns once and runs on the CPU. A direct call to `gpu.set_device("gpu")` raises `ValueError` if the GPU is unavailable.
+
+With `"auto"`, the choice depends on the solver family (`"vlm"`, `"linear"` or `"nonlinear"`), the panel count and the number of cases.
 
 * After `ventorum-tune` on a machine with a GPU, the profile holds a cost model of the machine: the times of batches of a few sizes, on the CPU and on the GPU, at a few panel counts. `"auto"` estimates the two times of the solve from the model and selects the faster device.
 * Without a cost model, a solve runs on the GPU when its work is at least `gpu.min_work(family)` horseshoe evaluations (the number of control points times the number of panels times the number of cases; twice that in ground effect), or when the batch has at least `gpu.min_cases(family)` cases.
@@ -80,9 +84,11 @@ gpu.set_precision("auto")      # default: the profile precision, else float32
 The environment variable `VENTORUM_GPU_PRECISION` (`auto`, `float32`, `float64`) sets the start value. An unknown value gives a warning, and Ventorum uses `auto`. With `"auto"`, the precision is the value that the tuner stored in the machine profile (key `gpu`, `precision`). When the profile has no valid value (`float32` or `float64`), the precision is float32. A profile tuned with `VENTORUM_GPU_PRECISION=float64` therefore makes `"auto"` float64.
 
 * `float64` gives the results of the CPU solvers to round-off (the order of the sums differs).
-* `float32` computes the vortex kernels in single precision. The kernels keep the digits that matter in float64 (point differences, the distance of a wake leg to a point, a point on the line of a bound vortex). The linear systems are solved with float64 residuals until the error of the solve is far below the float32 error of the matrix; the Newton steps of the nonlinear lifting line use the float32 factorisation of the Jacobian (its entries have float32 errors of the same size). The relative error of the coefficients is of the order of 1e-7 to 1e-6, small against the errors of the methods. Consumer GPUs have much less float64 than float32 throughput, so `float32` is much faster there.
+* `float32` computes the vortex kernels in single precision. The kernels keep the digits that matter in float64 (point differences, the distance of a wake leg to a point, a point on the line of a bound vortex). The linear systems are solved with float64 residuals until the error of the solve is far below the float32 error of the matrix; the Newton steps of the nonlinear lifting line use the float32 factorisation of the Jacobian (its entries have float32 errors of the same size). With float32, relative differences are about 1e-7 to 1e-6 for small lattices, up to about 2e-5 on larger lattices and sweeps (the parity tolerance of the GPU tests). Consumer GPUs have much less float64 than float32 throughput, so `float32` is much faster there.
 
-Each result states its device and precision: `result.details["device"]` is `"gpu"` and `result.details["precision"]` is `"float32"` or `"float64"` for a GPU solve (the keys are absent for a CPU solve).
+An individual coefficient can have a larger relative difference than the test tolerance. Use `float64` when you need to compare a sweep with the CPU results to round-off.
+
+For a lattice solve on the GPU, `result.details["device"]` is `"gpu"` and `result.details["precision"]` is `"float32"` or `"float64"`. These keys are absent for a CPU solve. On both devices, `result.details["dispatch"]["profile"]` is a boolean that indicates whether a tuning profile was active.
 
 ## What runs on the GPU
 
@@ -107,7 +113,7 @@ These pipelines use the GPU batches:
 
 A solve inside a pool of CPU workers (cases in parallel) stays on the CPU with the `"auto"` device: the pool was chosen for the CPU.
 
-The nonlinear lifting line on the GPU solves all cases together with the Newton method of the CPU solver. A sweep out of ground effect starts each case from the solution of the case before it (continuation); the GPU repeats the solves until no case changes its root, and the cases that do not settle or do not converge are solved on the CPU in order, with the restarts of the CPU solver. The results are therefore those of the CPU sweep.
+The nonlinear lifting line on the GPU solves all cases together with the Newton method of the CPU solver. A sweep out of ground effect starts each case from the solution of the case before it (continuation); the GPU repeats the solves until no case changes its root, and the cases that do not settle or do not converge are solved on the CPU in order, with the restarts of the CPU solver. Only a float64 sweep gives the CPU sweep results to round-off. Past maximum lift, a CPU restart can take its starting solution from the previous float32 GPU case. A small change in that solution can lead to a different root, even when the CPU repeats the solve in float64.
 
 ## Memory
 

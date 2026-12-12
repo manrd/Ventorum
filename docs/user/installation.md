@@ -36,7 +36,7 @@ Ventorum runs XFOIL headless on every platform, also on a server without a displ
 
 ## After installation
 
-Run the tuner once. It measures the machine and stores the best thread settings for it (about half a minute):
+Run the tuner once to measure the machine and store the best thread settings. A full run takes many minutes (more than ten on the reference machine). Use `ventorum-tune --quick` for a shorter run. Tuning through `ventorum_tune_machine` blocks the agent server until the run ends.
 
 ```bash
 ventorum-tune

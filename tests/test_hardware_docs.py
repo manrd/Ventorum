@@ -1,0 +1,100 @@
+"""Check the tuning and GPU guidance against the settings and work estimates."""
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from ventorum import gpu
+from ventorum.agent import tools
+from ventorum.agent.schemas import AGENT_TOOL_DEFINITIONS
+from ventorum.gpu import memory
+from ventorum.hardware import profile, tuner
+from ventorum.panel3d import kernels
+
+_DOCS = Path(__file__).resolve().parents[1] / "docs"
+_TUNE = next(tool for tool in AGENT_TOOL_DEFINITIONS if tool["name"] == "ventorum_tune_machine")
+
+
+def _page(name):
+    return (_DOCS / f"{name}.md").read_text(encoding="utf-8")
+
+
+def test_tuning_guidance_gives_no_fixed_duration_or_speed_ratio():
+    for text in (_page("user/installation"), _page("user/parallel"), _page("agent/index"),
+                 _TUNE["description"], tools.tune_machine.__doc__):
+        text = " ".join(text.lower().split())
+        assert "many minutes" in text and "more than ten" in text
+        assert "agent server" in text and "shorter" in text
+        assert "half a minute" not in text and "two minutes" not in text
+    assert "under 60 s" not in tuner.__doc__ + tuner.tune_machine.__doc__
+    assert "3 times faster" not in _TUNE["parameters"]["properties"]["quick"]["description"]
+    assert "3 times faster" not in tools.tune_machine.__doc__
+
+
+def test_float32_guidance_distinguishes_larger_lattices_and_sweeps(monkeypatch):
+    monkeypatch.setattr(tuner, "tune_machine", lambda **kwargs: {"settings": {}, "tuning_seconds": 0.0})
+    summary = tools.tune_machine(save=False)["executive_summary"]
+    for text in (_page("user/how_to_gpu"), _page("user/how_to_tune"), _page("user/parallel"),
+                 _page("design/index"), _page("agent/index"), gpu.__doc__, tuner.__doc__,
+                 _TUNE["description"], tools.tune_machine.__doc__, summary):
+        text = " ".join(text.split())
+        assert "1e-7 to 1e-6 for small lattices" in text
+        assert "2e-5 on larger lattices and sweeps" in text and "parity tolerance" in text
+
+
+def test_design_describes_the_current_panel_profile():
+    text = _page("design/index")
+    assert f"SCHEMA_VERSION = {profile.SCHEMA_VERSION}" in text
+    for key in ("settings.gpu.panel3d.<precision>", "crossover_panels", "cpu_lu", "measurements.panel3d"):
+        assert key in text
+
+
+def test_agent_guide_includes_all_harmonic_work_terms():
+    text = _page("agent/index").split("## Work budget")[1].split("## ")[0]
+    for term in (
+        f"({tools._HARMONIC_LOADED_PAIRS:g} + {tools._HARMONIC_CONTROL_PAIRS:g} * n_c) * N * n_wake",
+        f"({tools._HARMONIC_BOUND_PAIRS:g} + {tools._HARMONIC_BOUND_CONTROL_PAIRS:g} * n_c) * N^2",
+        f"{tools._HARMONIC_GROUND_CHORD_PAIRS:g} * (1 + n_c) * N^2 * n_chord",
+        f"{tools._HARMONIC_GROUND_FACTOR:g} in ground effect",
+        f"(n_k + 2) * N^2 + 2 * N^3 / {3 * tools._RING_PAIR_FLOPS:g}",
+        "max(1, round(wake_chords * c_ref / dx_w))",
+    ):
+        assert term in text
+
+
+def test_panel_plane_band_uses_input_precision():
+    band = kernels._PLANE_TOL_FACTOR * np.finfo(np.float32).eps
+    text = _page("user/performance_limits").split("## PL-7:")[1].split("## ")[0]
+    assert f"{band:.1e}".replace("e-0", "e-") in text
+    assert "centroid" in text and "diameter" in text
+
+
+def test_environment_lists_gpu_kernel_backends():
+    row = next(line for line in _page("user/environment").splitlines() if "`VENTORUM_GPU_KERNELS`" in line)
+    assert all(f"`{value}`" in row for value in gpu.KERNEL_BACKENDS)
+
+
+def test_gpu_cache_size_in_both_precisions():
+    assert "twice that in float64" not in memory.__doc__
+    assert "float32 and float64" in memory.__doc__
+
+
+def test_pipeline_requirements_in_performance_limits():
+    text = _page("user/performance_limits").split("## PL-9:")[1].split("## ")[0]
+    assert "Warp is optional" in text and "ROCm" in text
+
+
+def test_cpu_device_exceptions():
+    for text in (_page("user/how_to_gpu"), gpu.__doc__):
+        assert 'panel_backend="gpu"' in text and "solve_viscous_batch" in text and "VENTORUM_TORCH_DEVICE" in text
+
+
+def test_post_stall_cpu_restart_precision():
+    text = _page("user/how_to_gpu").split("The nonlinear lifting line on the GPU")[1].split("## ")[0]
+    assert "float64" in text and "float32" in text and "starting" in text
+
+
+@pytest.mark.parametrize("item", ["64-character", "sysctl", "Accelerate", "efficiency cores", "2.2.2", "~/.cache"])
+def test_macos_limits_are_recorded(item):
+    assert item in _page("user/performance_limits")

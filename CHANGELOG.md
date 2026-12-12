@@ -122,6 +122,27 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Report GPU pipeline availability and the reason for a CPU fallback
+  separately from GPU detection. Warn once when `VENTORUM_DEVICE=gpu`
+  requests an unavailable GPU.
+- Report an active profile as a boolean in CPU and GPU lattice dispatch
+  records. Return only the profile file name from the tuning tool.
+- Refuse tuning when `VENTORUM_DISABLE_AUTOTUNE` prevents candidate
+  settings from taking effect.
+- Describe the loaded profile and its Ventorum version in the machine
+  report. Flag a newer file. Include detected GPUs in new profiles and
+  warn if a cost model belongs to a different GPU.
+- Correct the tuning duration guidance and remove the fixed speed ratio
+  for quick runs. Explain when tuning blocks the agent server.
+- Document profile schema 4 and the panel cost model. Include the bound
+  rings, image work and both LU factorisations in the agent work estimate.
+- Correct the float32 guidance for large lattices and sweeps. Explain why
+  a CPU restart past maximum lift can depend on the GPU precision.
+- Correct the panel plane tolerance and the GPU lattice cache estimate.
+  Document `VENTORUM_GPU_KERNELS`, optional Warp kernels and the GPU
+  choices that are independent of the CPU setting.
+- Record the macOS limits for XFOIL paths, memory checks, Accelerate,
+  core types, PyTorch wheels and the polar cache.
 - Check transition and Newton settings before 2D viscous solves and polar
   cache lookups. Reject invalid batch precision and flap steps.
 - Check station data, Reynolds numbers and initial momentum thickness before

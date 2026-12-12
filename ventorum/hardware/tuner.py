@@ -3,9 +3,9 @@
 
 The tuner runs only when it is called: at setup (``ventorum-tune``), or when a
 user or an AI agent asks for it (:func:`tune_machine`). It never runs before
-an ordinary analysis. A quick run stays under 60 s: it skips the large cases
-and trims the repeats, the GPU batches and the gradient devices. The full
-mode measures everything and reports its time.
+an ordinary analysis. A full run takes many minutes (more than ten on the
+reference machine). A quick run is shorter. It skips the large cases and
+reduces the repeats, the GPU batches and the number of gradient devices.
 
 It measures, for each case size (see :data:`ventorum.hardware.profile.SIZE_CLASSES`):
 
@@ -38,9 +38,10 @@ solver family (``min_work`` at 1 case, ``min_cases`` at 33 cases). The full
 mode also times the chunk caps of the CPU ground-effect batch and of the
 adjoint gradients per path (a quick run keeps the defaults).
 
-It also records the GPUs that it finds. Tuning changes the speed; the device
-choice can change results at the float32 round-off level (about 1e-7 to 1e-6
-relative).
+It also records the GPUs that it finds. Tuning changes the speed. With
+float32, relative differences can reach 1e-7 to 1e-6 for small lattices,
+up to about 2e-5 on larger lattices and sweeps (the parity tolerance of
+the GPU tests).
 
 The design (fingerprint, stored profile, safe defaults) follows the original
 Ventorum tuner (ventorum.legacy.hardware).
@@ -63,7 +64,7 @@ _CASES = {
     "large": (100, 16),   # 3200 panels
 }
 _REPEATS = {"small": 7, "medium": 3, "large": 2}
-# Repeats of a quick run (quick must stay under 60 s on the owner machine).
+# Repeats of a quick run.
 _QUICK_REPEATS = {"small": 3, "medium": 2}
 _TIE = 0.03  # a setting with fewer threads wins if it is less than 3 % slower
 
@@ -635,7 +636,7 @@ def _measure_gpu(quick: bool, say) -> tuple[dict[str, Any], dict[str, Any]]:
     if not gpu.available():
         return {"available": False, "reason": gpu.unavailable_reason()}, {}
     # A quick run keeps two batch sizes (the cost model needs at least two),
-    # a shorter warm-up and fewer repeats, so that it stays under 60 s.
+    # a shorter warm-up and fewer repeats.
     batches = {"cpu": _GPU_BATCHES["cpu"], "gpu": _GPU_BATCHES["gpu"][:2] if quick else _GPU_BATCHES["gpu"]}
     warm = 0.3 if quick else 0.5
     gpu_reps = 3 if quick else 5
@@ -1102,8 +1103,7 @@ def tune_machine(quick: bool = False, save: bool = True, verbose: bool = True) -
     ----------
     quick : bool
         Skip the large cases and trim the repeats, the GPU batches and the
-        gradient devices, so that the run stays under 60 s. The full mode
-        measures everything and reports its time.
+        gradient devices. The full mode measures everything.
     save : bool
         Write the profile to the user configuration folder (see
         :func:`ventorum.hardware.profile.profile_path`).
@@ -1115,6 +1115,11 @@ def tune_machine(quick: bool = False, save: bool = True, verbose: bool = True) -
     dict
         The profile (schema, version, fingerprint, hardware, settings and
         the raw measurements).
+
+    Raises
+    ------
+    InputError
+        If VENTORUM_DISABLE_AUTOTUNE prevents the use of candidate settings.
 
     Notes
     -----
@@ -1132,13 +1137,17 @@ def tune_machine(quick: bool = False, save: bool = True, verbose: bool = True) -
     import warnings
 
     import ventorum as vt
+    from ventorum.core.errors import InputError
     from ventorum.hardware import profile as prof
     from ventorum.hardware.detector import scan_hardware
     from ventorum.utils import parallel as par
 
+    if prof.autotune_disabled():
+        raise InputError("Unset VENTORUM_DISABLE_AUTOTUNE before tuning. "
+                         "The tuner must apply each candidate profile to measure it.")
     t_start = time.perf_counter()
     say = print if verbose else (lambda *a, **k: None)
-    hw = scan_hardware(detect_gpu=False)
+    hw = scan_hardware(detect_gpu=True)
     cores = par.cpu_cores()
     classes = ["small", "medium"] if quick else ["small", "medium", "large"]
     meas: dict[str, Any] = {"single": {}, "batch": {}, "kernels": {}, "grad_vjp": {},

@@ -254,7 +254,7 @@ def _cpu_dispatch(n_panels: int, batch: int, reason: str | None, family: str | N
         "threads": threads,
         "workers": workers,
         "plan_source": plan_source,
-        "profile": prof.get("fingerprint") if isinstance(prof, dict) else None,
+        "profile": prof is not None,
         "reason": reason or "CPU path selected",
     }
 

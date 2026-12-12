@@ -531,7 +531,7 @@ def _results(solver, lattice, conditions, arrays: dict, setups: list, umap, b_re
         "threads": None,
         "workers": None,
         "plan_source": None,
-        "profile": prof.get("fingerprint") if isinstance(prof, dict) else None,
+        "profile": prof is not None,
         "reason": dispatch_reason,
     }
     totals = arrays["totals"].tolist()

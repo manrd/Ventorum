@@ -22,13 +22,18 @@ Selection
 ---------
 * :func:`set_device` (or the environment variable ``VENTORUM_DEVICE``):
   ``"auto"`` (default) runs a solve on the GPU when the GPU is available and
-  the work of the solve is large enough to gain from it; ``"cpu"`` never uses
-  the GPU; ``"gpu"`` uses the GPU for every solve that the GPU pipelines
-  support.
+  the work of the solve is large enough to gain from it. ``"gpu"`` requests
+  the GPU for every supported solve. If the GPU is unavailable,
+  ``VENTORUM_DEVICE=gpu`` gives one warning at the first fallback to the CPU.
+  ``"cpu"`` selects the CPU for these pipelines. Three choices are independent
+  of it. An explicit ``panel_backend="gpu"`` selects the panel GPU backend.
+  ``solve_viscous_batch`` defaults to CUDA when available. The ``torch``
+  vortex kernel backend follows ``VENTORUM_TORCH_DEVICE``.
 * :func:`set_precision` (or ``VENTORUM_GPU_PRECISION``): ``"float64"`` gives
   the results of the CPU solvers to round-off; ``"float32"`` is faster on
-  most GPUs, and its error is about 1e-7 to 1e-6 relative (the owner
-  accepts float32 for the GPU paths). ``"auto"`` is the precision that the
+  most GPUs. Relative differences are about 1e-7 to 1e-6 for small lattices,
+  up to about 2e-5 on larger lattices and sweeps (the parity tolerance of
+  the GPU tests). ``"auto"`` is the precision that the
   tuner stored in the machine profile (key ``"gpu"``, ``"precision"``: the
   precision of the tuning run), or ``"float32"`` when the profile has no
   valid value (see :func:`get_precision`).
@@ -74,6 +79,7 @@ import math
 import os
 import threading
 import warnings
+from functools import lru_cache
 
 from ventorum.gpu.memory import cache_bytes, get_cache_limit, release, set_cache_limit  # noqa: F401 - public API
 
@@ -144,7 +150,7 @@ _lock = threading.Lock()
 _status: tuple[bool, str | None] | None = None
 # (Warp can run, reason) of this process; None before the test.
 _warp_status: tuple[bool, str | None] | None = None
-# Keys of the profile warnings already given (one warning per key and process).
+# Keys of the warnings already given (one warning per key and process).
 _warned: set[str] = set()
 
 
@@ -436,6 +442,18 @@ def _valid_times(table, n_rows: int) -> bool:
         return False
 
 
+@lru_cache(maxsize=1)
+def _check_model_gpu(name: str) -> None:
+    """Check the GPU name at first use of a cost model for this device."""
+    import torch
+
+    current = torch.cuda.get_device_name(0)
+    if name != current:
+        _warn_once("model.gpu_name",
+                   f"The profile cost model is for {name}, but the current GPU is {current}. "
+                   "Ventorum still uses the model. Run ventorum-tune again.")
+
+
 def cost_model(family: str):
     """Return the tuned cost model of *family* for the GPU precision, or None.
 
@@ -451,14 +469,16 @@ def cost_model(family: str):
     """
     from ventorum.hardware.profile import tuned_setting
 
-    if family == "panel3d":
-        model = tuned_setting("gpu", "panel3d", get_precision(), default=None)
-        return model if _valid_panel3d_model(model) else None
     precision = get_precision()
-    model = tuned_setting("gpu", "model", family, precision, default=None)
+    if family == "panel3d":
+        model = tuned_setting("gpu", "panel3d", precision, default=None)
+        if not _valid_panel3d_model(model):
+            return None
+    else:
+        model = tuned_setting("gpu", "model", family, precision, default=None)
     if model is None:
         return None
-    if not _valid_lattice_model(model):
+    if family != "panel3d" and not _valid_lattice_model(model):
         # A model that the dispatch cannot use (for example a repeated panel
         # count, which divides by zero in the interpolation) is ignored: the
         # dispatch uses the built-in rule.
@@ -467,6 +487,9 @@ def cost_model(family: str):
                    "(it needs finite, strictly increasing panel counts n >= 1 and finite, positive times); "
                    "Ventorum ignores it and uses the built-in dispatch rule. Run ventorum-tune again.")
         return None
+    name = tuned_setting("gpu", "name", default=None)
+    if isinstance(name, str) and name and available():
+        _check_model_gpu(name)
     return model
 
 
@@ -634,6 +657,7 @@ def use_gpu(
         if available() and has_kernels(kfam):
             return (True, "device setting is gpu") if return_reason else True
         why = unavailable_reason() or kernels_reason(kfam)
+        _warn_once("device.gpu", f"VENTORUM_DEVICE=gpu requested a GPU, but Ventorum uses the CPU. {why}")
         return (False, f"GPU requested but unavailable: {why}") if return_reason else False
     if not available() or not has_kernels(kfam):
         why = unavailable_reason() or kernels_reason(kfam)

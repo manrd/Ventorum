@@ -7,7 +7,7 @@ legs) in ``lattice.geom_cache``. The lattice cache
 (:mod:`ventorum.geometry.lattice_cache`) keeps up to
 :data:`ventorum.geometry.lattice_cache.MAX_ENTRIES` lattices, so without a
 limit their GPU data stay on the GPU for the life of the process: about
-300 MiB for a lattice of 4000 panels in float32, twice that in float64.
+300 MiB for a lattice of 4000 panels in both float32 and float64.
 
 Rules:
 
