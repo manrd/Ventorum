@@ -13,7 +13,58 @@ import numpy as np
 import pytest
 import torch
 
+from ventorum.core.errors import InputError
 from ventorum.ibl2d import march as mr
+
+
+@pytest.mark.parametrize("backend", ["single", "numpy", "torch", pytest.param("cuda", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize("name,value", [
+    ("stations", 0), ("stations", 1),
+    ("s", 0.1), ("s", 0.05), ("s", np.nan), ("s", np.inf),
+    ("ue", np.nan), ("ue", -np.inf),
+    ("Re_ref", 0.0), ("Re_ref", -1.0), ("Re_ref", np.nan), ("Re_ref", np.inf),
+    ("theta0", 0.0), ("theta0", -1e-4), ("theta0", np.nan), ("theta0", np.inf),
+])
+def test_invalid_march_inputs(backend, name, value):
+    """Reject a bad station or a bad second surface before the march."""
+    if backend == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    s = np.array([0.0, 0.1, 0.2])
+    ue = np.ones((2, 3))
+    re = np.full(2, 1e6)
+    theta = np.full(2, 1e-4)
+    if name == "stations":
+        s, ue = s[:value], ue[:, :value]
+    elif name == "s":
+        s[-1] = value
+    elif name == "ue":
+        ue[-1, -1] = value
+    elif name == "Re_ref":
+        re[-1] = value
+    else:
+        theta[-1] = value
+    with pytest.raises(InputError, match=rf"\b{name}\b"):
+        if backend == "single":
+            mr.march_direct(s, ue[-1], re[-1], theta0=theta[-1])
+        else:
+            kwargs = {} if backend == "numpy" else {"xp": torch, "device": "cuda" if backend == "cuda" else "cpu"}
+            mr.march_direct_batch(s, ue, re, theta0=theta, **kwargs)
+
+
+@pytest.mark.parametrize("s,ue", [([0.0], [1.0, 1.0]), ([0.0, 0.1], [1.0]), ([0.0, 0.1, 0.2], [1.0, 1.0])])
+def test_march_needs_one_velocity_per_station(s, ue):
+    with pytest.raises(InputError, match="stations"):
+        mr.march_direct(s, ue, 1e6)
+
+
+def test_two_stations_with_given_thickness():
+    """Two increasing stations and positive initial thickness [m] are valid."""
+    s = [0.0, 0.01]
+    ue = [1.0, 1.0]
+    single = mr.march_direct(s, ue, 1e6, theta0=1e-4)
+    batch = mr.march_direct_batch(s, [ue, ue], 1e6, theta0=1e-4)
+    assert single.theta[0] == 1e-4 and single.theta[1] > single.theta[0]
+    np.testing.assert_array_equal(batch.theta, [single.theta, single.theta])
 
 
 @pytest.mark.parametrize("re", [1e5, 1e6])

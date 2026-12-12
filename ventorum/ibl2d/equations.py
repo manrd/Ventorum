@@ -7,7 +7,8 @@ and the coupled viscous-inviscid Newton solver of
 :mod:`ventorum.panel2d.vii` call the same functions, so both solve the same
 equations with the same closures.
 
-Equations (incompressible, Drela and Giles 1987)::
+The incompressible equations follow M. Drela and M. B. Giles (1987).
+The shear-stress lag equation follows M. Drela (1989), eq. (23)::
 
     d(theta)/dxi + (2 + H) (theta/ue) due/dxi = Cf/2                      (momentum)
     theta dH*/dxi + H* (1 - H) (theta/ue) due/dxi = 2 CD - H* Cf/2        (kinetic energy)
@@ -134,6 +135,7 @@ def laminar_terms(th: Dual, ds: Dual, nn: Dual, ue: Dual, re: float) -> dict:
 def turbulent_terms(th: Dual, ds: Dual, c: Dual, ue: Dual, re: float, wake: bool = False) -> dict:
     """Return the station terms of the turbulent or wake equations.
 
+    The lag term follows M. Drela (1989), eq. (23), with c = sqrt(Ctau).
     In the wake (``wake=True``) the skin friction is zero and the
     dissipation coefficient is doubled, because the wake has two shear
     layers (Drela and Giles 1987).
@@ -517,12 +519,10 @@ def trailing_edge_residuals(up, lo, wk, gap, re: float, up_turb, lo_turb):
     The wake starts with theta_w = theta_upper + theta_lower and
     delta_star_w = delta_star_upper + delta_star_lower + h, with h the
     trailing-edge gap normal to the bisector (Drela 1989). The initial
-    shear-stress coefficient of the wake is the theta-weighted mean of the
-    two sides; a side that is still laminar at the trailing edge enters
-    with TRANSITION_CTAU_FACTOR * Ctau_eq (it transitions at the edge).
-    The theta weighting is a code setting, not from a source: no source
-    for it is confirmed (docs/theory/panel2d_viscous.md: "to be checked
-    against the source").
+    shear-stress coefficient of the wake is the theta-weighted mean of
+    the two sides, as in M. Drela (1989), eq. (29). A side that is still
+    laminar at the trailing edge enters with
+    ``TRANSITION_CTAU_FACTOR * Ctau_eq`` (it transitions at the edge).
 
     Parameters
     ----------
@@ -558,7 +558,7 @@ def trailing_edge_residuals(up, lo, wk, gap, re: float, up_turb, lo_turb):
     cl_ = side_ctau(lo, lo_turb)
     thw, dsw, cw = wk
     th_sum = up[0] + lo[0]
-    # Theta-weighted mean of Ctau: a code setting, not from a source.
+    # Drela (1989), eq. (29), weights Ctau before the square root.
     cmix = ((up[0] * cu + lo[0] * cl_) / th_sum).sqrt()
     r1 = 1.0 - th_sum / thw
     r2 = 1.0 - (up[1] + lo[1] + gap) / dsw

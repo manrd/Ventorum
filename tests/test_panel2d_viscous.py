@@ -452,6 +452,26 @@ def test_against_xfoil(re):
         )
 
 
+def test_failed_angle_separation_flags_require_convergence():
+    """A failure has a status and reason even when both flags are False."""
+    from ventorum.panel2d.viscous import ViscousResult
+    from ventorum.panel2d.viscous_batch import ViscousBatchResult, ViscousCase, solve_viscous_batch
+
+    coords = _naca("0012", 60)
+    with pytest.warns(UserWarning, match="did not converge"):
+        sweep = solve_viscous(coords, [2.0], 1e6, max_iter=1, work_budget=1)
+    case = ViscousCase(coords, 2.0, 1e6, max_iter=1, work_budget=1)
+    with pytest.warns(UserWarning, match="did not converge"):
+        batch = solve_viscous_batch([case], device="cpu")
+    for result in (sweep, batch):
+        assert not result.converged[0]
+        assert "work budget" in result.reason[0]
+        assert result.separation_flags[0] == (False, False)
+    flags_doc = ViscousResult.__doc__.split("separation_flags :")[1].split("Cp :")[0]
+    assert "converged" in flags_doc
+    assert "converged" in ViscousBatchResult.separation_flags.__doc__
+
+
 def test_failed_angle_has_nan_loads():
     """A failed angle has NaN loads and distributions; its flag, reason, residual and work counters stay.
 
@@ -542,12 +562,24 @@ def test_singular_newton_matrix_stops_with_a_reason(monkeypatch):
 
 def test_singular_newton_matrix_uses_the_fallback(monkeypatch):
     """A singular Newton matrix is a failed step: the Levenberg-Marquardt fallback continues the solve."""
+    from ventorum.panel2d import vii
+
+    accepted = []
+    lm_step = vii._lm_step
+
+    def record_step(*args, **kwargs):
+        result = lm_step(*args, **kwargs)
+        accepted.append(result[0] is not None)
+        return result
+
+    monkeypatch.setattr(vii, "_lm_step", record_step)
     c = _naca("0012", 60)
     _singular_newton_matrix(monkeypatch, len(c), lm_fails=False)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         r = solve_viscous(c, 0.0, 1e6)
     assert r.converged or r.reason
+    assert any(accepted), "The fallback must find a step that decreases the residual."
     assert r.linear_solves > r.newton_iterations
 
 

@@ -160,7 +160,8 @@ def test_failure_at_zero_deflection_reports_details():
     assert r.details["reached_deflection"] == 0.0
     assert isinstance(r.step_history, list)
     assert len(r.step_history) == 1
-    assert r.step_history[0] == (0.0, False, r.step_history[0][2])
+    assert r.step_history[0] == (0.0, False, r.newton_iterations)
+    assert r.newton_iterations == 1
     assert isinstance(r.step_history[0][2], (int, np.integer))
 
 

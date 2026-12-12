@@ -33,13 +33,12 @@ not parallel to the x axis the two angle frames differ by that angle (about
 0.2 deg for NACA 4412, whose farthest point from the trailing edge is not
 the NACA leading edge).
 
-Lift definitions. In ground effect the 2D solver gives two lift
-coefficients: ``Cl`` is the surface pressure (force) lift and
-``Cl_circulation`` is ``2 Gamma / c`` of the total circulation. They
-differ near a wall (Coulliette and Plotkin 1996). A polar in ground effect
-keeps the pressure lift in ``Cl_data`` and stores the circulation lift in
-``Cl_circulation_data``. A free-air polar has only ``Cl_data``: there the
-two definitions are equal.
+Lift definitions. The polar stores the pressure lift in ground effect
+and the circulation lift in free air in ``Cl_data`` [-]. The two
+definitions can differ even in free air, and the choice of a common
+definition remains open. In ground effect the polar also stores the
+circulation lift ``2 Gamma / c`` [-] in ``Cl_circulation_data``
+(Coulliette and Plotkin 1996). In free air this field is None.
 
 The cache key holds the package version, the solver revision
 (``ventorum.panel2d.SOLVER_REVISION``) and a sha256 fingerprint of the source
@@ -73,7 +72,7 @@ from ventorum.airfoil import airfoil
 from ventorum.airfoil.naca import is_naca_designation
 from ventorum.core.datatypes import TabulatedAirfoil
 from ventorum.panel2d.solver import check_point
-from ventorum.panel2d.viscous import check_chord_ref, solve_viscous
+from ventorum.panel2d.viscous import CONTINUATION_STEP, _check_viscous_inputs, check_chord_ref, solve_viscous
 
 #: Start texts of the notes of :func:`ventorum.panel2d.viscous.row_from_result` that
 #: mark a converged angle whose loads must not be used: a near-wake sawtooth (a
@@ -303,36 +302,17 @@ class Ventorum2DPolarSource:
             ) from None
         if n_pan < 2:
             raise ValueError(f"n_panels must be at least 2, got {n_pan}.")
-        try:
-            nc = float(ncrit)
-        except (TypeError, ValueError):
-            raise ValueError(f"ncrit must be a float, got {ncrit!r}.") from None
-        if not np.isfinite(nc) or nc <= 0.0:
-            raise ValueError(f"ncrit must be positive, got {ncrit}.")
-        try:
-            xtr_tup = (float(xtr[0]), float(xtr[1]))
-        except (TypeError, ValueError, IndexError):
-            raise ValueError(
-                f"xtr must be a sequence of 2 floats, got {xtr!r}."
-            ) from None
-        if not (0.0 <= xtr_tup[0] <= 1.0 and 0.0 <= xtr_tup[1] <= 1.0):
-            raise ValueError(f"xtr elements must lie in [0, 1], got {xtr_tup}.")
+        _check_viscous_inputs(ncrit=ncrit, xtr=xtr)
         if backend != "numpy":
             raise ValueError(f"backend must be 'numpy', got {backend!r}.")
         self._n_panels = n_pan
-        self._ncrit = nc
-        self._xtr = xtr_tup
+        self._ncrit = float(ncrit)
+        self._xtr = (float(xtr[0]), float(xtr[1]))
         self._backend = str(backend)
         self.last_dropped: int = 0
 
     def _settings(self, options: dict[str, object]) -> dict[str, Any]:
         """Return the solver keywords of one call (defaults, then *options*)."""
-        unknown = set(options) - _SOLVER_OPTIONS
-        if unknown:
-            raise ValueError(
-                f"Unknown Ventorum-2D option(s) {sorted(unknown)}; allowed: "
-                f"{sorted(_SOLVER_OPTIONS)}."
-            )
         settings: dict[str, Any] = {
             "ncrit": self._ncrit,
             "xtr": self._xtr,
@@ -341,6 +321,15 @@ class Ventorum2DPolarSource:
             "max_iter": 50,
         }
         settings.update(options)
+        _check_viscous_inputs(ncrit=settings["ncrit"], xtr=settings["xtr"],
+                              tol=settings["tol"], max_iter=settings["max_iter"],
+                              step_deg=settings.get("step_deg", CONTINUATION_STEP))
+        unknown = set(options) - _SOLVER_OPTIONS
+        if unknown:
+            raise ValueError(
+                f"Unknown Ventorum-2D option(s) {sorted(unknown)}; allowed: "
+                f"{sorted(_SOLVER_OPTIONS)}."
+            )
         settings["ncrit"] = float(settings["ncrit"])
         settings["xtr"] = tuple(float(v) for v in settings["xtr"])  # type: ignore[union-attr]
         settings["backend"] = str(settings["backend"])
@@ -450,10 +439,11 @@ class Ventorum2DPolarSource:
             angles, and the gap
             mask of the polar marks each table interval that bridges a
             dropped angle (a lookup there gives a warning, once per
-            polar). ``Cl_data`` is
-            the pressure lift. With a *height*, ``Cl_circulation_data``
-            holds the circulation lift ``2 Gamma / c`` [-]; in free air it
-            is None.
+            polar). ``Cl_data`` [-] holds the pressure lift in ground effect
+            and the circulation lift in free air. The two definitions can
+            differ, and the choice of a common definition remains open.
+            With a *height*, ``Cl_circulation_data`` holds the circulation
+            lift ``2 Gamma / c`` [-]. In free air it is None.
         """
         try:
             mach_val = float(mach)

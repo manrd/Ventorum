@@ -3,14 +3,12 @@
 
 The checks: analytic derivatives against central differences, exact
 flat-plate (Blasius) values, the Ludwieg-Tillmann turbulent skin friction,
-the published closed forms of the transition relations (Drela and Giles
-1987, written again in this file), continuity at the branch points, and
+independent reference values for the transition and turbulent relations
+(Drela and Giles 1987), continuity at the branch points, and
 numpy/torch agreement.
 """
 
 from __future__ import annotations
-
-import math
 
 import numpy as np
 import pytest
@@ -125,28 +123,30 @@ def test_turbulent_cf_ludwieg_tillmann():
 
 
 def test_published_closed_forms():
-    """Implemented relations equal the published closed forms (Drela and Giles 1987)."""
-    for h in (2.216, 2.6, 3.0):
-        u = 1.0 / (h - 1.0)
-        log10_r0 = (1.415 * u - 0.489) * math.tanh(20.0 * u - 12.9) + 3.295 * u + 0.44
-        r0 = 10.0**log10_r0
+    """Check the relations of M. Drela and M. B. Giles (AIAA Journal 25, 1987, pp. 1347-1355).
+
+    The tables use E1, E2, C5 and C4 in docs/theory/ibl2d_closure.md.
+    A separate calculation used 60 decimal digits and evaluated tanh
+    with exponentials. Only the final values were rounded to float64.
+    All quantities are dimensionless.
+    """
+    # H, critical Re_theta, dN/dRe_theta.
+    for h, r0, rate in (
+        (2.216, 6656.363024425248, 0.007449852314009601),
+        (2.6, 223.43575877072735, 0.010754287530669475),
+        (3.0, 74.18550338496392, 0.03167499663665853),
+    ):
         got = float(tr.critical_re_theta(h)[0])
         assert abs(got / r0 - 1.0) < 1e-12, (h, got, r0)
-        b = 2.4 * h - 3.7 + 2.5 * math.tanh(1.5 * h - 4.65)
-        rate = 0.01 * math.sqrt(b * b + 0.25)
         assert abs(float(tr.amplification_rate(h)[0]) / rate - 1.0) < 1e-12
-    # Turbulent skin friction and energy shape factor, both branches.
-    for h, rt in ((1.4, 1e4), (2.5, 3e3), (5.0, 2e3), (3.5, 300.0)):
-        cf = 0.3 * math.exp(-1.33 * h) * math.log10(rt) ** (-1.74 - 0.31 * h) + 0.00011 * (
-            math.tanh(4.0 - h / 0.875) - 1.0
-        )
+    # H, Re_theta, Cf, H*. Include both branches of H*.
+    for h, rt, cf, hs in (
+        (1.4, 1e4, 0.002286891790259128, 1.7402596393316658),
+        (2.5, 3e3, 0.00044950325281450953, 1.5324870583767731),
+        (5.0, 2e3, -0.00020545564628387725, 1.5647762173092352),
+        (3.5, 300.0, 0.00011007941131356056, 1.5251781823104988),
+    ):
         assert abs(float(cl.turbulent_cf(h, rt)[0]) / cf - 1.0) < 1e-12
-        h0 = 3.0 + 400.0 / rt if rt > 400.0 else 4.0
-        if h < h0:
-            hs = 1.505 + 4.0 / rt + (0.165 - 1.6 / math.sqrt(rt)) * (h0 - h) ** 1.6 / h
-        else:
-            lr = math.log(rt)
-            hs = 1.505 + 4.0 / rt + (h - h0) ** 2 * (0.04 / h + 0.007 * lr / (h - h0 + 4.0 / lr) ** 2)
         assert abs(float(cl.turbulent_h_star(h, rt)[0]) / hs - 1.0) < 1e-12
 
 

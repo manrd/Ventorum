@@ -63,12 +63,16 @@ The Aeronautical Journal 100, 1996.
 
 from __future__ import annotations
 
+import math
 import warnings
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+from numbers import Integral, Real
 
 import numpy as np
 
 from ventorum.airfoil.geometry import AirfoilShape
+from ventorum.core.errors import InputError
 from ventorum.panel2d import coupling as cp
 from ventorum.panel2d import vii
 from ventorum.panel2d.solver import resolve_reference
@@ -80,6 +84,8 @@ __all__ = ["ViscousResult", "StopRules", "solve_viscous", "solve_viscous_flapped
            "transition_rule_note", "warn_transition_rule",
            "WAKE_LENGTH_LIMIT", "WAKE_SAWTOOTH_LIMIT", "WAKE_SAWTOOTH_STATIONS", "WORK_BUDGET", "COLD_START_BUDGET", "STEP_BUDGET"]
 
+#: Largest accepted tolerance of the Newton residual [-].
+MAX_TOL = 1e-3
 #: Number of times the angle step of a warm start may be halved.
 SUBSTEP_DEPTH = 3
 #: Largest angle step of the continuation from the zero-lift angle [deg].
@@ -350,7 +356,10 @@ class ViscousResult:
         chord line of the reference geometry, the same measure as the
         forced transition ``xtr`` of :func:`solve_viscous`.
     separation_flags : tuple of bool or list of tuple
-        True when the skin friction is negative at a station of the side.
+        Check ``converged`` for each angle first. For a converged angle,
+        each flag is True if skin friction is negative at a station on
+        that side (upper, lower). For a failed angle, the flags
+        ``(False, False)`` have no meaning. See ``reason`` for the cause.
     Cp : np.ndarray or list of np.ndarray
         Pressure coefficient at the nodes [-].
     H : np.ndarray or list of np.ndarray
@@ -438,7 +447,7 @@ class ViscousResult:
 
     @property
     def separated(self):
-        """Return the separation flags (alias of separation_flags)."""
+        """Return separation_flags. Use them only where converged is True."""
         return self.separation_flags
 
 
@@ -527,6 +536,30 @@ def resolve_body(bodies, chord_ref=None, moment_ref=None):
     return coords, chord, moment, pivot
 
 
+def _finite_real(value):
+    """Return True for a finite real scalar that is not a boolean."""
+    try:
+        return isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _check_viscous_inputs(*, ncrit=9.0, xtr=(1.0, 1.0), tol=1e-6, max_iter=50, step_deg=2.5):
+    """Check transition, Newton settings and the flap step [deg] before a solve."""
+    if not _finite_real(ncrit) or ncrit <= 0:
+        raise InputError(f"ncrit must be finite and positive, got {ncrit!r}.")
+    if (not isinstance(xtr, (Sequence, np.ndarray)) or isinstance(xtr, (str, bytes))
+            or (isinstance(xtr, np.ndarray) and xtr.ndim != 1) or len(xtr) != 2
+            or not all(_finite_real(x) and 0 <= x <= 1 for x in xtr)):
+        raise InputError(f"Give xtr as a pair (upper, lower) of finite values in [0, 1], got {xtr!r}.")
+    if not _finite_real(tol) or not 0 < tol <= MAX_TOL:
+        raise InputError(f"tol must be finite and in (0, {MAX_TOL:g}], got {tol!r}.")
+    if not isinstance(max_iter, Integral) or isinstance(max_iter, bool) or max_iter < 1:
+        raise InputError(f"max_iter must be an integer of at least 1, got {max_iter!r}.")
+    if not _finite_real(step_deg) or step_deg <= 0:
+        raise InputError(f"step_deg must be finite and positive [deg], got {step_deg!r}.")
+
+
 def prepare_case(body, alpha, re, *, ncrit, xtr, height, height_reference, wake_length, n_wake, chord_ref=None,
                  moment_ref=None, pivot=None, reference=None, wake_weights="length"):
     """Return the CaseSetup of one angle, or raise a ValueError with the reason.
@@ -539,6 +572,7 @@ def prepare_case(body, alpha, re, *, ncrit, xtr, height, height_reference, wake_
     stations (see :class:`ventorum.panel2d.vii.CaseSetup`); only the
     wake-weight continuation of :func:`finish_angle` uses "first_mean".
     """
+    _check_viscous_inputs(ncrit=ncrit, xtr=xtr)
     if reference is not None and not isinstance(body, AirfoilShape):
         body = AirfoilShape(coords=body, reference=reference)
     sys_ = cp.build_coupling_system(body, alpha, height=height, height_reference=height_reference, pivot=pivot,
@@ -696,13 +730,13 @@ def solve_viscous(
     mach : float
         Free-stream Mach number [-]; only 0 is supported.
     ncrit : float
-        Critical amplification exponent of the e^N method [-]. The default
+        Positive finite critical amplification exponent of the e^N method [-]. The default
         9 is the usual value of the e^N method for a low-disturbance wind
         tunnel. It is a code setting: no source in this repository
         confirms it yet.
     xtr : tuple of float
-        Forced transition x/c on the upper and lower side [-]; 1.0 (or
-        more) means free transition only. x/c is the projection of the
+        Forced transition x/c pair (upper, lower) in [0, 1] [-].
+        A value of 1.0 means free transition only. x/c is the projection of the
         point on the chord line of the reference geometry (see
         :func:`ventorum.panel2d.solver.section_reference`), from the
         leading edge le towards the trailing-edge midpoint te, over the
@@ -723,9 +757,10 @@ def solve_viscous(
         on the chord line of the reference geometry, by default), or None
         for free air.
     max_iter : int
-        Largest number of Newton iterations per angle.
+        Largest number of Newton iterations per angle [-], at least 1.
     tol : float
-        Convergence limit of the largest absolute residual [-].
+        Positive convergence limit of the largest absolute residual [-].
+        The default is 1e-6. The upper limit is :data:`MAX_TOL` (1e-3).
     wake_length : float
         Wake length over the chord [-]. The default 1 is a code setting,
         not from a source. Measured reason: the Squire-Young drag changes
@@ -800,6 +835,7 @@ def solve_viscous(
         The loads and distributions of an angle that did not converge are
         NaN.
     """
+    _check_viscous_inputs(ncrit=ncrit, xtr=xtr, tol=tol, max_iter=max_iter)
     cp.check_wake_inputs(n_wake, wake_length)
     cp.check_flow_inputs(alpha_deg, height)
     if not np.isfinite(mach) or abs(mach) > 1e-12:
@@ -1777,8 +1813,11 @@ def solve_viscous_flapped(
         raise ValueError(f"Only mach=0.0 is supported in solve_viscous_flapped, got mach={mach}.")
     if not np.isfinite(Re) or Re <= 0.0:
         raise ValueError(f"Reynolds number must be positive, got {Re}.")
-    if not np.isfinite(step_deg) or step_deg <= 0.0:
-        raise ValueError(f"step_deg must be positive, got {step_deg}.")
+    ncrit = options.pop("ncrit", 9.0)
+    xtr = options.pop("xtr", (1.0, 1.0))
+    max_iter = options.pop("max_iter", 50)
+    tol = options.pop("tol", 1e-6)
+    _check_viscous_inputs(ncrit=ncrit, xtr=xtr, tol=tol, max_iter=max_iter, step_deg=step_deg)
 
     hinge_treatment = options.pop("hinge_treatment", "repanel")
     n_arc = options.pop("n_arc", None)
@@ -1796,12 +1835,7 @@ def solve_viscous_flapped(
     moment_ref_opt = options.pop("moment_ref", None)
     _, chord_ref, moment_ref, pivot = resolve_body(base_shape, chord_ref_opt, moment_ref_opt)
 
-    # Default ncrit 9 and wake length 1 c: the origins are in solve_viscous.
-    ncrit = options.pop("ncrit", 9.0)
-    xtr = options.pop("xtr", (1.0, 1.0))
     height = options.pop("height", None)
-    max_iter = options.pop("max_iter", 50)
-    tol = options.pop("tol", 1e-6)
     wake_length = options.pop("wake_length", 1.0)
     n_wake = options.pop("n_wake", 30)
     height_reference = options.pop("height_reference", "pivot")

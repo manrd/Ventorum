@@ -5,9 +5,9 @@
 Ventorum-2D provides two-dimensional airfoil analysis and section polar generation for the Ventorum aerodynamic solver suite. The system consists of six integrated parts:
 1. Airfoil geometry tools that read standard coordinate formats, generate analytical NACA 4-digit and 5-digit profiles, resample nodes with curvature-adapted splines, and deflect plain trailing-edge flaps.
 2. A potential-flow panel solver that uses a stream-function Dirichlet formulation with linear-strength vortex panels and constant-strength source panels. The solver models free-air flow by two-right-hand-side superposition and ground effect by the method of images.
-3. An integral boundary layer with the published closures of Drela and Giles (1987): the momentum and kinetic-energy integral equations, the shear-stress lag equation and the envelope $e^N$ transition model.
+3. An integral boundary layer with the momentum and kinetic-energy equations, the shear-stress lag equation and the envelope $e^N$ transition model (Drela and Giles 1987, Drela 1989).
 4. A fully simultaneous viscous-inviscid solver: one global Newton iteration on the boundary-layer variables of both surfaces and of the wake, with the edge velocity eliminated through the source sensitivities of the panel method (wall and wake transpiration, Lighthill 1958).
-5. A batched solver that runs the same equations for many cases with torch on the CPU or on a CUDA GPU.
+5. A batched solver that runs the same equations for many cases on a CPU or with a CUDA GPU.
 6. A polar pipeline that encapsulates section solvers behind a standard protocol and builds multidimensional interpolation tables over Reynolds number, flap deflection, ground height, and angle of attack.
 
 ## Coordinate convention and geometry
@@ -207,7 +207,7 @@ The full description, with the closed-form influences, the branch cuts of the so
 
 The closures are in [](ibl2d_closure.md) and the discrete equations, the start conditions and the direct march in [](ibl2d_march.md). Summary:
 
-- Momentum and kinetic-energy integral equations, the shear-stress lag equation in turbulent flow and in the wake (the lag-entrainment idea of Green, Weeks and Brooman 1977), and the envelope $e^N$ equation in laminar flow (Drela and Giles 1987; Drela 1986).
+- The momentum and kinetic-energy equations and the laminar $e^N$ envelope follow Drela and Giles (1987) and Drela (1986). Turbulent flow and the wake use the shear-stress lag equation of Drela (1989), eq. (23), based on the lag-entrainment concept of Green, Weeks and Brooman (1977).
 - Laminar closures of the Falkner-Skan family, turbulent closures of the Swafford profile family, wake closures with zero skin friction and doubled dissipation. Each closure returns analytic partial derivatives and runs with numpy or torch.
 - One implementation of the discrete equations (`ventorum/ibl2d/equations.py`) for the direct march and for the coupled solver: logarithmic differences, trapezoidal source terms with the logarithmic mean of $1/u_e$, a stagnation-point similarity start, a transition interval split at the transition point, and an amplification increase that integrates the switch of the published growth rate exactly.
 
@@ -219,16 +219,20 @@ The full description is in [](panel2d_viscous.md). Summary:
 - The edge velocity is eliminated: $u_e = u_{e,inv} + D\,m$, with $D$ built from the source sensitivities of the factorized inviscid system (with images in ground effect).
 - One global Newton iteration on $(\theta, m, c)$ at all stations of both sides and of the wake (fully simultaneous coupling; Drela and Giles 1987), with the exact Jacobian. The stagnation point and the transition intervals are updated between iterations.
 - The first wake station takes $\theta_w = \theta_u + \theta_l$ and $\delta^*_w = \delta^*_u + \delta^*_l + h_{TE}$ (Drela 1989).
+- The initial wake shear-stress coefficient is the mean of the two surface values weighted by momentum thickness, $C_{\tau,w} = (\theta_u C_{\tau,u} + \theta_l C_{\tau,l}) / (\theta_u + \theta_l)$, from Drela (1989), eq. (29).
 - Lift: `Cl` is the surface pressure lift (`Cl_pressure`) in ground effect, as in the inviscid solver (Coulliette and Plotkin 1996, eq. 30; see [](panel2d.md)). `Cl_circulation` keeps $2\Gamma/c$ in both solvers. In free air, the viscous `Cl` stays equal to `Cl_circulation`, with the same bits as before. The sequential and batched solvers use this rule.
 - Drag: Squire-Young at the wake end (Squire and Young 1938). The skin-friction drag and the surface-pressure drag are given separately as a check.
 - A case that does not converge returns `converged=False`, its residual, its work counters and a reason; its loads and distributions are NaN (the last iterate is not a solution). A singular linear system gives a failed angle with a reason, not an exception. There are no result overrides and no fallback to other models.
+- Check `converged` for each angle before you use `separation_flags`. For a failed angle the pair `(False, False)` has no meaning. It gives no evidence of attached flow. See `reason` for the cause of failure.
 - One body only: more bodies raise `ValueError`. A plain flap is part of the single-element geometry.
 
 Only the quasi-simultaneous first estimate of a cold start may retry. The cold start at the zero-lift angle of an angle continuation does not retry: in the test sample no retry there converged, and each retry used its full stage limit. A retry requires a residual-window stagnation stop. It retries once from that state, with only the residual-window rule off. The retry retains the coupling factor, transition history, damping, equations and tolerance. The attempt and retry together use the same stage iteration limit and the remaining work budget of the angle. Direct first estimates, warm starts and angle-continuation stages keep their original stop rules. A failed line search with a failed Levenberg-Marquardt fallback, divergence or another failure does not start a retry. The reason names the first stop and the retry outcome. The iteration and linear-solve counts include all retry work. A stage that converges without this stop follows the same path and keeps the same result bits.
 
 ## Batched execution and angle continuation
 
-`ventorum.panel2d.viscous_batch.solve_viscous_batch` runs the same algorithm and the same equations with torch on the CPU or on CUDA. Cases with the same geometry and settings form angle sequences. Each pass solves one angle of each sequence, and the cases with equal node and wake counts share one batched Newton iteration (`torch.linalg.solve`). The first angle of a sequence and the failed first attempts use the fallback path of the sequential solver. In float64 the batch equals the sequential solver.
+`ventorum.panel2d.viscous_batch.solve_viscous_batch` groups cases with the same geometry and settings into angle sequences. Each pass solves one angle of each sequence. Cases with equal node and wake counts share a batched Newton iteration. The first angle of a sequence and failed first attempts use the fallback path of the sequential solver.
+
+The compiled kernels evaluate the boundary-layer residuals and Jacobians on the host in float64. On CUDA, the solver copies the station values to the host. It sends the residuals and the nonzero Jacobian entries back to the device. The device assembles the dense matrices and computes the edge velocities and Newton steps. The compiled CPU path uses numpy arrays in float64 and torch for the linear solves.
 
 The sequential solver solves the angles $\ge 0$ upwards and the angles $< 0$ downwards, each from the converged state of the previous angle, with halved angle steps when needed. An angle without a converged neighbour first tries one solve at the angle from the quasi-simultaneous first estimate (the angle probe, see [](panel2d_viscous.md)); when that fails, it starts cold at the inviscid zero-lift angle and continues to the angle in steps of at most 2 deg.
 

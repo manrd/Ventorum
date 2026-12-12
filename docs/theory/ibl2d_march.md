@@ -4,17 +4,17 @@
 
 Ventorum-2D has one implementation of the discrete boundary-layer equations (`ventorum/ibl2d/equations.py`). The direct march (`ventorum/ibl2d/march.py`, edge velocity given) and the coupled viscous-inviscid Newton solver (`ventorum/panel2d/vii.py`) use the same functions, so both solve the same equations with the same closures ([](ibl2d_closure.md)).
 
-Equations (incompressible; Drela and Giles 1987), with the surface coordinate $\xi$ from the stagnation point:
+The incompressible momentum and kinetic-energy equations follow Drela and Giles (1987). The surface coordinate $\xi$ starts at the stagnation point.
 
 ```{math}
 \frac{d\theta}{d\xi} + (2 + H)\,\frac{\theta}{u_e}\frac{du_e}{d\xi} = \frac{C_f}{2},
 ```
 
 ```{math}
-\theta\,\frac{dH^*}{d\xi} + H^*(1 - H)\,\frac{\theta}{u_e}\frac{du_e}{d\xi} = 2C_D - H^*\frac{C_f}{2},
+\theta\,\frac{dH^*}{d\xi} + H^*(1 - H)\,\frac{\theta}{u_e}\frac{du_e}{d\xi} = 2C_D - H^*\frac{C_f}{2}.
 ```
 
-the lag equation (C9) in turbulent flow and in the wake, and the envelope equation $dN/d\xi$ (E4) in laminar flow.
+Turbulent flow and the wake use the lag equation (C9) of Drela (1989), eq. (23). Laminar flow uses the envelope equation $dN/d\xi$ (E4).
 
 Variables per station: $\theta$, $\delta^*$ (the coupled solver uses the mass defect $m = u_e\delta^*$ instead, see [](panel2d_viscous.md)) and a third variable $c$: $N$ in laminar flow and $\sqrt{C_\tau}$ in turbulent flow and in the wake.
 
@@ -56,7 +56,7 @@ With the edge velocity given, the kinetic-energy equation is singular where $dH^
 
 ## Station solution and batch mode
 
-Each station is solved by Newton iteration on $(\theta, \delta^*, c)$ with the exact Jacobian (forward-mode derivatives of the closures). The step is limited so that $\theta$, $\delta^*$ and $c$ change by at most 50 % and $H - 1$ falls by at most 50 %. The tolerance is 1e-10 in float64 and 1e-5 in float32.
+Each station uses Newton iteration on $(\theta, \delta^*, c)$ with the exact Jacobian (forward-mode derivatives of the closures). Each step limits changes in $\theta$ and $\delta^*$ to 50 % and the decrease in $H - 1$ to 50 %. In laminar intervals, $c = N$ has no relative limit of its own. In all other intervals, the 50 % limit also applies to $c = \sqrt{C_\tau}$. The tolerance is 1e-10 in float64 and 1e-5 in float32.
 
 The final acceptance check permits a finite residual below `1e3 * tol`,
 including an iteration that reaches its iteration limit. This is a separate,
@@ -87,6 +87,7 @@ Direct mode only (no separated flow). The surface coordinate must increase; the 
 ## References
 
 - M. Drela and M. B. Giles, "Viscous-inviscid analysis of transonic and low Reynolds number airfoils", AIAA Journal 25(10), 1987, pp. 1347-1355.
+- M. Drela, "XFOIL: An analysis and design system for low Reynolds number airfoils", Lecture Notes in Engineering 54, Springer, 1989, pp. 1-12.
 - M. Drela, doctoral thesis, MIT Gas Turbine Laboratory Report 187, 1986.
 - K. Hiemenz, "Die Grenzschicht an einem in den gleichformigen Flussigkeitsstrom eingetauchten geraden Kreiszylinder", Dinglers Polytechnisches Journal 326, 1911.
 - H. Schlichting and K. Gersten, Boundary-Layer Theory, 9th ed., Springer, 2017 (Blasius and Hiemenz solutions, turbulent flat-plate friction).
