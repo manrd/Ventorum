@@ -364,15 +364,15 @@ def test_neutral_aileron_seal_is_continuous(case):
     np.testing.assert_allclose([left, right], central, rtol=1e-4, atol=max(1e-6, 1e-13 / step))
 
 
-# Keep the existing integrated coefficient references and their tolerance.
+# Use the smooth mean line in the reference frame for the control cases.
 _PRESERVED = {
-    "resolved": [0.7390493376360641, 0.02459760525903566, -0.009731631775676644,
-                 -0.282878366090671, -2.477638287148481e-05],
+    "resolved": [0.7404341028757107, 0.024685343188482152, -0.009731652002457335,
+                 -0.28281053247360644, -2.342141466273329e-05],
     # The neutral edge between different hinges uses the fixed mean hinge.
-    "neutral": [0.7390198503240445, 0.02473020995006598, 6.2333928237248174e-18,
-                -0.2838649704038849, -1.892279964345034e-18],
-    "single": [0.7413686887506188, 0.024869522644695004, 3.1434704503989294e-17,
-               -0.2844154816965931, -1.351675766487258e-18],
+    "neutral": [0.7403888161626668, 0.02481849689919436, 4.4715949792846184e-18,
+                -0.2837949221337707, -7.39839404374911e-19],
+    "single": [0.7427836973960665, 0.024960093583701687, -1.822981480651434e-17,
+               -0.28435545879950924, 1.3279592570428707e-19],
 }
 
 

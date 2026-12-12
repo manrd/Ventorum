@@ -40,7 +40,8 @@ def _cpu():
 
 
 def _inverted_4412():
-    coords = airfoil("4412").coords.copy()
+    # Reverse the reflected polygon to keep Selig order.
+    coords = airfoil("4412").coords[::-1].copy()
     coords[:, 1] *= -1.0
     return coords
 
@@ -54,7 +55,7 @@ def _wing(shape) -> Aircraft:
 
 def _mean_line_depth() -> float:
     """Return the depth [m] of the mean line below the chord line (chord 1 m)."""
-    shape = airfoil(_inverted_4412()).normalized()
+    shape = airfoil(_inverted_4412()).to_unit_chord()
     x = np.linspace(0.0, 1.0, 2001)
     return -float(np.min(shape.camber(x)))
 

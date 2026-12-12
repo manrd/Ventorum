@@ -159,9 +159,9 @@ def test_flap_points_on_rotated_surface(shape, symmetric):
         base = mesh_mod.build_lattice(ac, _settings(), n_chord=10)
         ac.set_deflection("flap", delta)
         lat = mesh_mod.build_lattice(ac, _settings(), n_chord=10)
-    from ventorum.airfoil import airfoil
+    from test_camber_line_mesh import _reference_mean_line
 
-    zh = 0.0 if shape is None else airfoil(shape).normalized().camber(0.7)
+    zh = 0.0 if shape is None else _reference_mean_line(shape)(0.7)
     # An antisymmetric control through the root has a join there (from -delta
     # to +delta over 0.2 chords, see test_root_join_antisymmetric); the strips
     # next to the root are checked there.
@@ -316,10 +316,10 @@ def test_hinge_moment_axis():
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         result = _solve(_aircraft(0.2, shape="2412"))
-    from ventorum.airfoil import airfoil
+    from test_camber_line_mesh import _reference_mean_line
 
     lat = result.details["lattice"]
-    zh = airfoil("2412").normalized().camber(0.7)
+    zh = _reference_mean_line("2412")(0.7)
     expected_moments = {}
     for side, right in (("right", True), ("left", False)):
         moment = 0.0

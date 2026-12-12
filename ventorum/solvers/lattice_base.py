@@ -55,7 +55,7 @@ from ventorum.core.trust import (
     trailing_edge_clearance,
 )
 from ventorum.geometry import lattice_cache
-from ventorum.geometry.lattice import VortexLattice, build_lattice
+from ventorum.geometry.lattice import VortexLattice, _check_lattice_size, build_lattice
 from ventorum.solvers.base import BaseSolver
 from ventorum.utils.parallel import solve_threads
 from ventorum.utils.validation import (
@@ -84,7 +84,11 @@ MAX_AUTO_N_CHORD = 32
 # flap (hinge at 0.75 c), Glauert's tau is 0.6090 and the lattice gives
 # 0.549, 0.578, 0.595 and 0.603 at 4, 8, 16 and 32 chordwise panels (an
 # error of about 40/n_chord %). With 16 panels the error is about 2.5 %.
+# Use the control floor also for the pitching moment of a section mean line.
 CONTROL_MIN_AUTO_N_CHORD = 16
+
+# This limit on the control-point shift is advisory. It does not change a0.
+_CLAF_NOTE_DEVIATION = 0.05
 _CAMBER_GROUND_NOTE = (
     "camber modelled by a turned normal (no mean line given); near the ground the chordwise "
     "load and the camber height are approximate"
@@ -124,6 +128,32 @@ def _has_mean_line(aircraft: Aircraft) -> bool:
     :func:`ventorum.geometry.lattice.build_lattice`).
     """
     return any(s.sections and all(sec.shape is not None for sec in s.sections) for s in aircraft.surfaces)
+
+
+def _chordwise_notes(lattice: VortexLattice) -> list[str]:
+    """Return trust notes for the mean-line mesh and the control-point shift."""
+    if lattice.collocation != "vlm" or lattice.n_chord < 2:
+        return []
+    controls = {info["surface_index"] for info in lattice.control_info if info["mode"] == "chordwise"}
+    notes = []
+    for surface in lattice.surfaces:
+        strips = surface.strips
+        shaped = lattice.geometric_camber is not None and np.any(lattice.geometric_camber[strips])
+        if shaped and lattice.n_chord < CONTROL_MIN_AUTO_N_CHORD:
+            notes.append(
+                f"[{surface.name}] The mean line has {lattice.n_chord} chordwise panels. "
+                f"Use at least {CONTROL_MIN_AUTO_N_CHORD} to resolve the camber moment. "
+                "The lattice replaces the polar Cm0 with the moment of the panel loads."
+            )
+        if shaped or surface.index in controls:
+            claf = lattice.a0[strips] / (2.0 * np.pi)
+            if np.any((claf < 1.0 - _CLAF_NOTE_DEVIATION) | (claf > 1.0 + _CLAF_NOTE_DEVIATION)):
+                notes.append(
+                    f"[{surface.name}] CLAF = a0/(2 pi) differs from 1 by more than {_CLAF_NOTE_DEVIATION:g}. "
+                    "The control point shift can change camber lift, flap effectiveness and the "
+                    "aerodynamic centre. Check the sensitivity to the section lift slope."
+                )
+    return notes
 
 
 def ground_probe_count(aircraft: Aircraft, settings: SolverSettings, chordwise: bool | None = None) -> int:
@@ -401,7 +431,8 @@ class LatticeSolver(BaseSolver):
         has a control surface (any deflection, zero included), the
         automatic count is at least ``CONTROL_MIN_AUTO_N_CHORD`` (16), for a
         flap effectiveness within about 2.5 % of the converged value and one
-        mesh for all cases of a control derivative.
+        mesh for all cases of a control derivative. A surface with a mean
+        line needs the same minimum count to resolve the camber moment.
 
         The automatic count is an integer, so CL(h) and the other results
         jump at the heights (and attitudes) where the count changes. For a
@@ -436,9 +467,12 @@ class LatticeSolver(BaseSolver):
             return max(1, int(settings.n_chord))
         # A control needs more chordwise panels for its flap effectiveness
         # (see CONTROL_MIN_AUTO_N_CHORD), also at zero deflection.
-        floor = CONTROL_MIN_AUTO_N_CHORD if _has_control(aircraft) else DEFAULT_N_CHORD
+        needs_resolution = _has_control(aircraft) or _has_mean_line(aircraft)
+        floor = CONTROL_MIN_AUTO_N_CHORD if needs_resolution else DEFAULT_N_CHORD
         if ground is None and condition.h is None:
             return floor
+        # Refuse an oversized minimum mesh before the ground probe.
+        _check_lattice_size(aircraft, settings, floor)
         # In ground effect a chordwise panel should not be longer than the gap.
         # The gap comes from the geometry of the solve: the mean line of
         # sections with a shape and the deflected controls.
@@ -476,9 +510,7 @@ class LatticeSolver(BaseSolver):
             aircraft, settings, collocation=self.collocation,
             n_chord=n_chord, chord_spacing=chord_spacing,
         ))
-        # The settings check uses the free-air chordwise count. Check the
-        # real lattice also when it comes from the cache: the memory limit
-        # can be lower now than when the lattice was built.
+        # The memory limit can be lower now than when the lattice was cached.
         _check_dense_matrix_size(lattice.n_panels)
         return lattice
 
@@ -527,6 +559,7 @@ class LatticeSolver(BaseSolver):
         surface forces; it is a diagnostic and is not reliable on swept wings.
         """
         validate_solver_settings(settings)
+        _check_dense_matrix_size(lattice.n_panels)
         with solve_threads(lattice.n_panels):
             return self._solve_lattice(
                 lattice, condition, settings, S_ref, b_ref, c_ref,
@@ -682,6 +715,7 @@ class LatticeSolver(BaseSolver):
                 "analysis use the VLM solver."
             )
         conv_notes, conv_warnings = lattice_convergence_notes(lattice, self.collocation == "llt", main_surface)
+        conv_notes.extend(_chordwise_notes(lattice))
         return {
             "sweep_deg": sweep_deg,
             "max_sweep_rad": np.radians(sweep_deg),
@@ -1042,6 +1076,7 @@ class LatticeSolver(BaseSolver):
         validate_solver_settings(settings)
         if not conditions:
             return []
+        _check_dense_matrix_size(lattice.n_panels)
         gpu_reason = None
         if not _cpu_only:
             gpu_results, gpu_reason = self._gpu_batch(

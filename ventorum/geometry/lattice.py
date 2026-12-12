@@ -30,8 +30,9 @@ Two collocation rules are available:
 
 * ``"vlm"``: the control point is at ``1/4 + CLAF/2`` of the panel length,
   with ``CLAF = a0 / (2 pi)``. For a flat plate (``CLAF = 1``) this is the
-  classical 3/4-chord point. Moving the point gives the section lift slope
-  ``a0`` in two-dimensional flow.
+  classical 3/4-chord point. The shift gives the section lift slope
+  ``a0`` for one flat panel in two-dimensional flow. With more panels
+  the shift can change the camber load and the aerodynamic centre.
 * ``"llt"``: one panel per strip and the control point on the bound vortex
   (Phillips & Snyder 2000).
 
@@ -985,6 +986,28 @@ def _surface_eta(surf: LiftingSurface, n_panels: int, spacing: str) -> tuple[np.
     return edges, mids
 
 
+def _surface_count(surf: LiftingSurface, settings: SolverSettings, ref_semi: float) -> int:
+    """Return the strip count of one side, with reference semi-span *ref_semi* [m]."""
+    if surf.n_panels is not None:
+        return int(surf.n_panels)
+    if getattr(settings, "proportional_panels", False):
+        return compute_surface_n_panels(
+            surf, base_n_panels=settings.n_panels, reference_semi_span=ref_semi,
+            min_panels=getattr(settings, "min_panels", 8),
+        )
+    return int(settings.n_panels)
+
+
+def _check_lattice_size(aircraft: Aircraft, settings: SolverSettings, n_chord: int) -> None:
+    """Check the effective panel count before the mesh allocates any arrays."""
+    from ventorum.utils.validation import _check_dense_matrix_size
+
+    ref_semi = max(s.semi_span for s in aircraft.surfaces)
+    strips = sum((2 if s.is_symmetric else 1) * _surface_count(s, settings, ref_semi)
+                 for s in aircraft.surfaces)
+    _check_dense_matrix_size(strips * int(n_chord))
+
+
 def _surface_mesh_eta(
     surf: LiftingSurface,
     settings: SolverSettings,
@@ -1017,15 +1040,9 @@ def _surface_mesh_eta(
         The edge stations ``eta_e`` (n_edges,) and the control-point
         stations ``eta_mid`` (n_edges - 1,), as fractions of the semi-span.
     """
-    if getattr(settings, "proportional_panels", False) and surf.n_panels is None:
-        n_sp = compute_surface_n_panels(
-            surf, base_n_panels=settings.n_panels, reference_semi_span=ref_semi,
-            min_panels=getattr(settings, "min_panels", 8),
-        )
-    else:
-        n_sp = surf.n_panels if surf.n_panels is not None else settings.n_panels
+    n_sp = _surface_count(surf, settings, ref_semi)
     spacing = resolve_spacing(surf.spacing if surf.spacing is not None else settings.spacing, surf, collocation)
-    return _surface_eta(surf, int(n_sp), spacing)
+    return _surface_eta(surf, n_sp, spacing)
 
 
 #: Hinge fractions [-] closer than this are one hinge on a shared strip.
@@ -1372,34 +1389,48 @@ def _validated_shape(spec: Any):
 
 
 class _MeanLine:
-    """Piecewise linear section mean line in chord units.
+    """Smooth section mean line in reference chord units.
 
     Katz and Plotkin (2001) place the lumped vortices on this line.
-    The union of the two surface grids gives the exact slope of
-    ``AirfoilShape.camber`` between its knots.
+    Keep the section angle, including the flap angle about the clean
+    chord (Glauert, 1927). Use one cubic spline for heights and slopes.
     """
 
     def __init__(self, spec: Any):
-        shape = _validated_shape(spec).normalized()
-        self.x = np.unique(np.concatenate([shape.upper()[:, 0], shape.lower()[:, 0], [0.0, 1.0]]))
+        from scipy.interpolate import CubicSpline
+
+        shape = _validated_shape(spec).to_unit_chord()
+        # The two grids can differ by round-off. Merge their stations at
+        # the tolerance of AirfoilShape._surface_y and keep both chord ends.
+        x = np.sort(np.r_[0.0, shape.coords[:, 0], 1.0])
+        x = x[(x >= 0.0) & (x <= 1.0)]
+        self.x = x[np.r_[True, np.diff(x) > 1e-14]]
+        self.x[-1] = 1.0
         self.z = np.asarray(shape.camber(self.x))
-        self.slope = np.diff(self.z) / np.diff(self.x)
+        self.slope = np.diff(self.z) / np.diff(self.x)  # Secants for section diagnostics.
+        self._spline = CubicSpline(self.x, self.z)
 
     def at(self, xi: np.ndarray, *, derivative: bool = False) -> np.ndarray:
         """Return height [chord units] or slope [-] at chord fractions *xi*."""
         if derivative:
-            k = np.clip(np.searchsorted(self.x, xi, side="right") - 1, 0, self.slope.size - 1)
-            return np.where((xi < self.x[0]) | (xi > self.x[-1]), 0.0, self.slope[k])
-        return np.interp(xi, self.x, self.z)
+            return np.where((xi < 0.0) | (xi > 1.0), 0.0, self._spline(xi, 1))
+        return self._spline(np.clip(xi, 0.0, 1.0))
 
     def alpha_l0(self) -> float:
         """Return the thin-airfoil zero-lift angle [rad].
 
-        Integrate each constant slope exactly with x = (1 - cos(theta))/2
-        (Katz and Plotkin, 2001, thin-airfoil Fourier coefficients).
+        Integrate the slope on each spline interval by Gauss-Legendre
+        quadrature with x = (1 - cos(theta))/2 (Katz and Plotkin, 2001,
+        thin-airfoil Fourier coefficients).
         """
-        theta = np.arccos(1.0 - 2.0 * np.clip(self.x, 0.0, 1.0))
-        return float(np.sum(self.slope * np.diff(theta - np.sin(theta))) / np.pi)
+        theta = np.arccos(1.0 - 2.0 * self.x)
+        half = 0.5 * np.diff(theta)[:, None]
+        nodes, weights = _MEAN_LINE_QUADRATURE
+        twice_x = 1.0 - np.cos(theta[:-1, None] + half * (1.0 + nodes))
+        return float(np.sum(half * weights * twice_x * self._spline(0.5 * twice_x, 1)) / np.pi)
+
+
+_MEAN_LINE_QUADRATURE = np.polynomial.legendre.leggauss(16)
 
 
 def _mean_line_at(
@@ -1784,11 +1815,10 @@ def build_lattice(
                     _validated_shape(sec.shape)
     _check_count("n_panels", settings.n_panels)
     _check_count("n_chord", n_chord)
+    _check_lattice_size(aircraft, settings, 1 if collocation == "llt" else n_chord)
     lattice = _build_lattice(aircraft, settings, collocation=collocation,
                              n_chord=n_chord, chord_spacing=chord_spacing)
-    # The settings check cannot see the automatic chordwise count of a
-    # ground or control case or the sum over surfaces. Check the real
-    # lattice before a solver assembles its dense influence matrix.
+    # Check the built lattice before a solver assembles its dense matrix.
     from ventorum.utils.validation import _check_dense_matrix_size
 
     _check_dense_matrix_size(lattice.n_panels)

@@ -11,6 +11,7 @@ derivatives with no flag in the result. The result now has
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -34,6 +35,35 @@ TOOLS = {
     "height": (lambda: vt.height_derivatives(_ac(), vt.FlightCondition(V_inf=30.0, alpha=0.05, h=0.3), SETT), 9,
                "alpha -"),
 }
+
+
+@pytest.mark.parametrize("tool", ["rate", "height"])
+def test_profile_drag_on_one_step_only(tool):
+    """Compare the drag row with total drag differences across the zero plateau."""
+    ac = _ac()
+    angles = np.radians([-8.0, -2.0, 0.0, 0.05, 1.0, 3.0, 8.0])
+    for section in ac.surfaces[0].sections:
+        section.airfoil = vt.TabulatedAirfoil(
+            alpha=angles, Cl_data=2.0 * np.pi * angles, Cd_data=np.maximum(angles - angles[3], 0.0),
+        )
+    fc = vt.FlightCondition(V_inf=30.0, alpha=0.0, h=0.6)
+    if tool == "rate":
+        result = vt.rate_derivatives(ac, fc, SETT)
+        step = result.step
+        change = {"q": step * 2 * fc.V_inf / result.c_ref}
+        column = 1
+    else:
+        result = vt.height_derivatives(ac, fc, SETT)
+        step = np.radians(result.steps["alpha_deg"])
+        change = {"alpha": step}
+        column = 0
+    plus = vt.analyze(ac, replace(fc, **change), SETT).totals
+    minus = vt.analyze(ac, replace(fc, **{k: -v for k, v in change.items()}), SETT).totals
+    assert result.base.totals.CD_total is None and minus.CD_total is None
+    assert plus.CDp > 0.0
+    expected = (plus.CD_total - minus.CDi) / (2 * step)
+    assert result.matrix[1, column] == pytest.approx(expected, rel=1e-12, abs=1e-14)
+    assert result.drag_basis == "CD_total"
 
 
 @pytest.mark.parametrize("tool", list(TOOLS))

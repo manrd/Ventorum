@@ -122,6 +122,21 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Keep the section angle and reference chord in the VLM mean line. Include
+  the stored reference in the cache key so a flap keeps its clean chord.
+- Use one smooth curve for VLM mean-line heights and slopes. Merge
+  stations that differ only by round-off. In gradients, identify shared
+  leg segments to avoid cancellation errors on cambered wings.
+- Use at least 16 automatic chordwise panels for a VLM mean line.
+  Add a trust note when a smaller mesh can miss the camber moment.
+- Flag a control point shift that can change camber lift, flap effectiveness
+  or the aerodynamic centre on a chordwise lattice.
+- Clarify that the compressibility penalty starts above Mach 0.3.
+- Include profile drag in rate and height derivatives when it occurs
+  only at a stepped condition.
+- Check the effective lattice size before mesh construction. A large
+  unused spanwise default no longer prevents a small solve.
+
 - Reject unknown Ventorum-2D polar options before checking their values.
   Only the flap solver accepts the continuation step.
 - Accept `double` and `float` again as batch precision names for float64 and float32.

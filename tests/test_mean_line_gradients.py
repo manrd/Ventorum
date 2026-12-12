@@ -97,6 +97,19 @@ def test_no_old_refusal_for_cambered_mean_line():
     assert np.isfinite(res.jacobian["CL"]["alpha"])
 
 
+@pytest.mark.parametrize("shape", ["4412", "0012"])
+@pytest.mark.parametrize("n_chord", [4, None])
+def test_mean_line_planform_with_dihedral_in_float32(shape, n_chord):
+    """Compare the planform chain with production differences at a root fold."""
+    gpu.set_precision("float32")
+    ac = _cambered_wing(shape, dihedral_deg=5.0, sweep_deg=0.0, twist_tip_deg=0.0)
+    report = check_gradients(
+        ac, FlightCondition(V_inf=30.0, alpha=np.radians(3.0)), SolverSettings(n_panels=6, n_chord=n_chord),
+        wrt=("alpha", "planform"), outputs=("CL", "Cm"),
+    )
+    assert report["pass"], report["reasons"]
+
+
 @pytest.mark.parametrize("h", [None, 0.3])
 def test_cambered_wing_alpha_and_nodes_check_gradients(h):
     """Check gradients of alpha and nodes in free air and in ground effect."""

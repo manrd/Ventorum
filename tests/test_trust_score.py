@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import time
 import warnings
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -18,6 +19,23 @@ from ventorum.core.trust import (
     evaluate_aerodynamic_trust,
     spanwise_stats_batch,
 )
+
+
+def test_mach_boundary_and_user_manuals():
+    """The penalty starts strictly above the stated Mach limit [-]."""
+    from ventorum.core.constants import A_SL, MACH_LIMIT_INCOMPRESSIBLE
+
+    limit = MACH_LIMIT_INCOMPRESSIBLE
+    wing = LiftingSurface(semi_span=4.0, sections=[WingSection(0, 1.0), WingSection(1, 1.0)])
+    for m in (np.nextafter(limit, 0.0), limit, np.nextafter(limit, 1.0), 0.31):
+        fc = FlightCondition(mach=m, V_inf=A_SL * m, alpha=np.radians(4.0))
+        trust = vt.analyze(wing, fc, vt.SolverSettings(n_panels=8, n_chord=4)).totals.trust
+        assert (trust.factors["compressibility"] > 0) == (m > limit)
+        assert trust.rating == ("HIGH" if m <= limit else "LOW" if m < 0.31 else "UNRELIABLE")
+    for page in ("conventions.md", "solvers.md"):
+        manual = (Path(__file__).parents[1] / "docs" / "user" / page).read_text(encoding="utf-8").lower()
+        assert f"from {limit} to below" not in manual
+        assert f"above {limit}" in manual
 
 
 def test_trust_score_high_aspect_ratio_straight_wing():

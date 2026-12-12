@@ -52,7 +52,7 @@ still set the reported aspect ratio and the coefficient references.
 | `stall_proximity` | all | Cap: linear sections have no stall. With tabulated polars, each polar gives its own lift limit and stall angle. The fixed limits apply only to strips without a polar stall limit for their lift sign | [Numerical lifting line](numerical_lifting_line.md) |
 | `polar_range` | tabulated polars | An effective angle lies outside the table. Table lookups use the end values. The Fourier solver extrapolates its fitted lift law. | [Numerical lifting line](numerical_lifting_line.md) |
 | `side_edge_vortex` | vortex lattice | Cap: a wing of low aspect ratio at high angle of attack gets side-edge vortex lift, which potential flow does not model (Lamar 1974) | [Vortex-lattice method](vortex_lattice.md) |
-| `compressibility` | all | Cap: the methods are incompressible. The Mach number uses the speed of sound of the ISA atmosphere at the given air density. When a stated Mach number and V_inf/a differ by more than 0.05, the larger of the two is rated | [Conventions](conventions.md) |
+| `compressibility` | all | Cap: the methods are incompressible. The penalty starts above 0.3. The Mach number uses the speed of sound of the ISA atmosphere at the given air density. When a stated Mach number and V_inf/a differ by more than 0.05, the larger of the two is rated | [Conventions](conventions.md) |
 | `ground_proximity` | all in ground effect | Cap: thickness and viscous effects grow at small $h_\text{min}/c$ (penalty 0.20 below 0.3, 0.45 below 0.1). Chordwise panels longer than the gap (vortex lattice, 3D panel method) give a warning without a penalty; the ground term of the error model rates them for the vortex lattice | [Ground effect](ground_effect.md) |
 | `numerical` | all | Cap: no convergence; a saw-tooth in the spanwise circulation (see *Saw-tooth rule* below). A coarse spanwise mesh (fewer than 8 panels) gives a warning without a penalty | all |
 | `mesh_adequacy` | 3D panel method | Cap: panel validity: skewed panels (the median panel), warped panels, a mesh that is not watertight, folded (non-convex) panels, a surface that intersects itself or its mirror image. Elongated panels give a warning without a penalty | [Ventorum-3DP](panel3d.md) |
@@ -63,7 +63,10 @@ still set the reported aspect ratio and the coefficient references.
 
 The penalty values and the thresholds of the caps are in the code; they are design settings, not calibrated values (the drag rule and the panel shape rules of the 3D panel method come from the mesh-error study below). The cap score is $1 - \min(1, \sum \text{penalties})$ over the caps; the score is the smaller of the cap score and the error-model score. The uncertainty bands grow with $1 - \text{score}$, with fixed coefficients; this is why they are not error bars. The notes of the solver (for example a lifting line near the ground) are added to the warnings.
 
-Four checks add a warning and no penalty:
+The following checks add a warning without a penalty.
+
+- On a [vortex lattice](vortex_lattice.md) with a mean line, an explicit count of 2 to 15 chordwise panels gives a note about the camber moment. The panel loads supply the moment in place of the polar `Cm0`. The automatic count is at least 16.
+- On a surface with a mean line or a chordwise control, a strip with $|a_0/(2\pi)-1| > 0.05$ gives a note about the control point shift. This shift can change camber lift, flap effectiveness and the aerodynamic centre.
 
 - The near-field side force and yawing moment are compared with the far-field values of the Trefftz plane (`CY_farfield`, `Cn_trefftz`). The rule and its reason are in [Forces and moments](forces_and_moments.md) (section *Far-field lateral diagnostics*).
 - Small trailing-edge clearance: the lattice solvers warn when the smallest trailing-edge height above the ground is below 0.15 of the local chord. At small trailing-edge clearance the Trefftz induced drag CDi depends on the height of the far wake.
