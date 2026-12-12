@@ -1,5 +1,5 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
-"""Tests of the batched viscous solver (torch, CPU and CUDA).
+"""Tests of the batched viscous solver (numpy and torch, CPU and CUDA).
 
 The batch runs the same algorithm and the same residual and Jacobian code
 as the sequential solver. These tests use the tolerance 1e-10 on the
@@ -51,7 +51,7 @@ def _sequential(sweeps):
 
 @pytest.mark.slow
 def test_batch_cpu_float64_equals_sequential():
-    """torch float64 on the CPU equals the sequential numpy solver per case to 1e-8."""
+    """The float64 CPU batch uses numpy on the fast path and agrees with each sequential case to 1e-8."""
     cases, sweeps = _cases()
     seq = _sequential(sweeps)
     with warnings.catch_warnings():
@@ -210,7 +210,7 @@ def test_batch_takes_shapes_and_reference_values():
 
     The shape cases, the point-array cases with the undeflected chord and quarter-chord point given, and
     the shape cases with another moment point form separate sequences; each equals the sequential solver
-    to 1e-8 (torch float64 on the CPU).
+    to 1e-8 (float64 on the CPU, numpy arrays on the fast path).
     """
     flapped = airfoil("0012", n_points=121).with_flap(x_hinge=0.75, deflection=3.0)
     alphas = [0.0, 2.0]

@@ -122,6 +122,15 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Check transition and Newton settings before 2D viscous solves and polar
+  cache lookups. Reject invalid batch precision and flap steps.
+- Check station data, Reynolds numbers and initial momentum thickness before
+  a direct boundary-layer march.
+- Clarify the 2D lift definitions, the meaning of separation flags after a
+  failed solve, batch execution and the laminar Newton step limit. Correct
+  the sources of the shear-stress lag equation and wake initialization.
+- Check both stagnation similarity Jacobians, the flap iteration count and
+  independent reference values for the boundary-layer closures.
 - Add polar section moments to each CPU and GPU time step when the strip has
   no geometric camber. Free-flight trim and marching loads use the same term.
 - Match moving control geometry and velocities to the lattice builder at

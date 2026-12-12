@@ -40,6 +40,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ventorum.core.errors import InputError
 from ventorum.ibl2d import closure as cl
 from ventorum.ibl2d import equations as eq
 from ventorum.ibl2d.dual import constant, variables
@@ -365,6 +366,14 @@ def march_direct_batch(s, ue_batch, Re_ref_batch, xp=None, *, ncrit=9.0, forced_
     -------
     BoundaryLayerResult
         Arrays of shape (B, n).
+
+    Raises
+    ------
+    InputError
+        Each surface needs at least two stations with finite, increasing
+        arc lengths [m] and finite edge velocities [-]. The Reynolds
+        number [-] and any given initial thickness [m] must be finite
+        and positive.
     """
     xp = np if xp is None else xp
     if xp is np:
@@ -380,8 +389,21 @@ def march_direct_batch(s, ue_batch, Re_ref_batch, xp=None, *, ncrit=9.0, forced_
     ue = arr(ue_batch)
     if ue.ndim == 1:
         ue = ue[None, :]
+    if sv.ndim != 1 or sv.shape[0] < 2 or ue.ndim != 2 or ue.shape[1] != sv.shape[0]:
+        raise InputError("Give at least two stations with one edge velocity ue per arc length s.")
+    if not bool(xp.all(xp.isfinite(sv))) or not bool(xp.all(sv[1:] > sv[:-1])):
+        raise InputError("Arc lengths s [m] must be finite and strictly increasing.")
+    if not bool(xp.all(xp.isfinite(ue))):
+        raise InputError("Edge velocities ue must be finite.")
     nb, n = ue.shape
-    re = arr(Re_ref_batch) * (1.0 + 0.0 * ue[:, 0])
+    re = arr(Re_ref_batch)
+    if not bool(xp.all(xp.isfinite(re) & (re > 0))):
+        raise InputError("The Reynolds number Re_ref must be finite and positive.")
+    if theta0 is not None:
+        theta0 = arr(theta0)
+        if not bool(xp.all(xp.isfinite(theta0) & (theta0 > 0))):
+            raise InputError("The initial momentum thickness theta0 [m] must be finite and positive.")
+    re = re * (1.0 + 0.0 * ue[:, 0])
     nc = arr(ncrit) * (1.0 + 0.0 * ue[:, 0])
     big = 1e300
     sf = arr(big if forced_transition_s is None else forced_transition_s) * (1.0 + 0.0 * ue[:, 0])
@@ -404,7 +426,7 @@ def march_direct_batch(s, ue_batch, Re_ref_batch, xp=None, *, ncrit=9.0, forced_
     hb = blasius_shape_factor()
     fb = float(cl.laminar_cf_factor(hb)[0])
     if theta0 is not None:
-        TH[:, 0] = arr(theta0) * (1.0 + 0.0 * re)
+        TH[:, 0] = theta0 * (1.0 + 0.0 * re)
         DS[:, 0] = hb * TH[:, 0]
         C[:, 0] = 0.0
         start = 1
@@ -564,6 +586,12 @@ def march_direct(s, ue, Re_ref, *, ncrit=9.0, forced_transition_s=None, theta0=N
     -------
     BoundaryLayerResult
         Arrays of shape (n,).
+
+    Raises
+    ------
+    InputError
+        The stations, edge velocities, Reynolds number or initial
+        thickness fail the checks of :func:`march_direct_batch`.
     """
     r = march_direct_batch(
         s,

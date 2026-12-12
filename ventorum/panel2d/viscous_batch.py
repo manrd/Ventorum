@@ -50,6 +50,7 @@ import numpy as np
 import torch
 
 from ventorum.airfoil.geometry import AirfoilShape
+from ventorum.core.errors import InputError
 from ventorum.panel2d import coupling as cp
 from ventorum.panel2d import vii
 from ventorum.panel2d import viscous as vs
@@ -86,7 +87,8 @@ class ViscousCase:
     max_iter : int
         Largest number of Newton iterations.
     tol : float
-        Convergence limit of the largest absolute residual [-].
+        Positive convergence limit of the largest absolute residual [-].
+        The upper limit is :data:`ventorum.panel2d.viscous.MAX_TOL` (1e-3).
     wake_length : float
         Wake length over the chord [-].
     n_wake : int
@@ -209,7 +211,11 @@ class ViscousBatchResult(list):
 
     @property
     def separation_flags(self) -> list:
-        """Return the separation flag pairs."""
+        """Return the separation flag pairs.
+
+        Check ``converged`` for each case first. The flags of a failed
+        case have no meaning. See ``reason`` for the cause.
+        """
         return [r.separation_flags for r in self]
 
     @property
@@ -226,6 +232,7 @@ def _case(c) -> ViscousCase:
         out = ViscousCase(**c)
     else:
         out = ViscousCase(**{k: getattr(c, k) for k in ViscousCase.__dataclass_fields__ if hasattr(c, k)})
+    vs._check_viscous_inputs(ncrit=out.ncrit, xtr=out.xtr, tol=out.tol, max_iter=out.max_iter)
     cp.check_wake_inputs(out.n_wake, out.wake_length)
     cp.check_flow_inputs(out.alpha, out.height)
     if not np.isfinite(out.mach) or abs(out.mach) > 1e-12:
@@ -270,10 +277,12 @@ def _resolve(device, dtype):
         device = "cuda" if torch.cuda.is_available() else "cpu"
     device = torch.device(device)
     if dtype is None:
-        dtype = torch.float64
-    elif isinstance(dtype, str):
-        dtype = getattr(torch, dtype)
-    return device, dtype
+        return device, torch.float64
+    for name, scalar, precision in (("float32", np.float32, torch.float32), ("float64", np.float64, torch.float64)):
+        if (dtype is precision or dtype is scalar or (isinstance(dtype, str) and dtype == name)
+                or (isinstance(dtype, np.dtype) and dtype.type is scalar)):
+            return device, precision
+    raise InputError(f"dtype must be float32 or float64, got {dtype!r}.")
 
 
 def _seq_key(c: ViscousCase):
@@ -300,8 +309,8 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
     device : str or torch.device, optional
         "cpu", "cuda" or "cuda:k". Default: CUDA when available, else the
         CPU.
-    dtype : torch.dtype or str, optional
-        torch.float64 (default) or torch.float32.
+    dtype : torch.dtype, numpy dtype or str, optional
+        float64 (default) or float32.
 
     Returns
     -------
@@ -314,10 +323,10 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
     """
     if backend != "torch":
         raise ValueError(f"backend '{backend}' is not supported; solve_viscous_batch runs on 'torch'.")
+    dev, dt = _resolve(device, dtype)
     parsed = [_case(c) for c in cases]
     if not parsed:
         return ViscousBatchResult([])
-    dev, dt = _resolve(device, dtype)
     bk = {"xp": torch, "device": dev, "dtype": dt}
     if dev.type == "cpu" and dt == torch.float64 and vii._FAST:
         # On the CPU in float64 the batch runs on numpy arrays: the same code and the same arithmetic

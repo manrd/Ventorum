@@ -4,7 +4,7 @@
 
 The integral boundary layer of Ventorum-2D solves the momentum equation, the kinetic-energy (shape-parameter) equation and, in turbulent flow, the shear-stress lag equation (see [](ibl2d_march.md)). These equations need closure relations: the energy shape factor $H^*$, the skin friction $C_f$, the dissipation coefficient $C_D$, the equilibrium shear-stress coefficient $C_{\tau,EQ}$ and the boundary-layer thickness $\delta$, as functions of the shape factor $H = \delta^*/\theta$ and the momentum-thickness Reynolds number $Re_\theta = u_e \theta / \nu$. Transition comes from the envelope $e^N$ method.
 
-All relations are written from the published papers: Drela and Giles (1987) and Drela (1986). No program source code was read or used. The flow is incompressible (edge Mach number 0), so the kinematic shape factor $H_k$ of the papers equals $H$ and the density shape factor $H^{**}$ is zero.
+The relations follow Drela and Giles (1987) and Drela (1986, 1989). No program source code was read or used. The flow is incompressible (edge Mach number 0), so the kinematic shape factor $H_k$ of the papers equals $H$ and the density shape factor $H^{**}$ is zero.
 
 The code is in `ventorum/ibl2d/closure.py` (labels C1 to C10) and `ventorum/ibl2d/transition.py` (labels E1 to E4). Each function returns the value and its analytic partial derivatives, and takes an `xp` argument (numpy or torch).
 
@@ -75,7 +75,7 @@ C_D = \frac{C_f}{2}\,U_s + C_\tau\,(1 - U_s).
 
 In the wake the skin friction is zero and the dissipation is doubled (two shear layers): $C_D = 2\,C_\tau (1 - U_s)$.
 
-(C9) Shear-stress lag equation (the lag-entrainment idea of Green, Weeks and Brooman 1977, in the form of Drela and Giles 1987), with the constants $K_C = 5.6$ and $A = 6.7$:
+(C9) The shear-stress lag equation follows Drela (1989), eq. (23), with $K_C = 5.6$ and $A = 6.7$. The lag-entrainment concept comes from Green, Weeks and Brooman (1977).
 
 ```{math}
 \frac{\delta}{C_\tau}\frac{dC_\tau}{d\xi} = 5.6\left(C_{\tau,EQ}^{1/2} - C_\tau^{1/2}\right)
@@ -137,13 +137,14 @@ The relations are valid for $H > 1$ (all relations divide by $H - 1$), $Re_\thet
 - Blasius ($H = 2.591$): $H^*$ and $Re_\theta C_f/2$ within 1 % of 1.5725 and 0.2205;
 - exact Falkner-Skan profiles, solved in the test for $\beta$ = 1, 0.3, 0, -0.1, -0.16: $H^*$ within 0.2 %, the dissipation factor within 1 %, the skin-friction factor within 0.01;
 - Ludwieg-Tillmann at $H = 1.4$, $Re_\theta = 10^4$: within 15 %;
-- $Re_{\theta 0}$ against the published closed form written in the test at $H$ = 2.216, 2.6, 3.0 (1e-12), and the other turbulent relations against their closed forms;
+- $Re_{\theta 0}$, the amplification rate, $C_f$ and $H^*$ against independent values from E1, E2, C5 and C4 to 1e-12 relative accuracy.
 - $Re_{\theta 0}$ rises as $H$ falls from 3 to 2.2; the growth rate is zero below $Re_{\theta 0}$ and positive above;
 - continuity at all branch points; numpy and torch agree to 1e-12; CUDA float32 values within 1e-5 relative (marked gpu).
 
 ## References
 
 - M. Drela and M. B. Giles, "Viscous-inviscid analysis of transonic and low Reynolds number airfoils", AIAA Journal 25(10), 1987, pp. 1347-1355.
+- M. Drela, "XFOIL: An analysis and design system for low Reynolds number airfoils", Lecture Notes in Engineering 54, Springer, 1989, pp. 1-12.
 - M. Drela, "Two-dimensional transonic aerodynamic design and analysis using the Euler equations", doctoral thesis, MIT Gas Turbine Laboratory Report 187, 1986.
 - T. J. Swafford, "Analytical approximation of two-dimensional separated turbulent boundary-layer velocity profiles", AIAA Journal 21(6), 1983, pp. 923-926.
 - J. E. Green, D. J. Weeks and J. W. F. Brooman, "Prediction of turbulent boundary layers and wakes in compressible flow by a lag-entrainment method", ARC R and M 3791, 1977.

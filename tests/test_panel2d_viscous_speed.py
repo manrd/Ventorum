@@ -147,16 +147,28 @@ def test_compiled_equations_agree_with_the_reference(alpha):
     np.testing.assert_allclose(J1, J0, rtol=0.0, atol=1e-12 * np.nanmax(np.abs(J0)))
 
 
-def test_compiled_equations_agree_with_a_dropped_stagnation_node():
-    """The similarity rows of a dropped stagnation node agree (gu = gl)."""
-    setup = _setup(alpha=2.0)
+@pytest.mark.parametrize("code,alpha", [("2412", 2.0), ("0012", 0.0)])
+def test_compiled_equations_agree_with_a_dropped_stagnation_node(code, alpha):
+    """Check both similarity residuals and Jacobians next to the dropped node."""
+    setup = _setup(code=code, alpha=alpha)
     st = vii.initial_state(setup)
     st2 = st.copy()
+    if code == "0012":
+        assert st2.drop >= 0
     if st2.drop < 0:
         st2.drop = st2.i_s + 1
         vii.to_mixed(setup, st2, np.column_stack([st.x[:, 0], np.abs(st.x[:, 1]), st.x[:, 2]]),
                      np.ones(setup.n_st))
+    sim = vii._build_lists([setup], [st2]).sim
+    neighbours = st2.drop + np.array([-1, 1])
+    for key in ("g", "gu", "gl"):
+        np.testing.assert_array_equal(sim[key], neighbours)
     (R0, J0), (R1, J1) = _evaluate_both(setup, st2)
+    rows = (3 * neighbours[:, None] + np.arange(3)).ravel()
+    assert np.isfinite(R0[0, rows]).all()
+    assert np.isfinite(J0[0, rows]).all()
+    scale = np.maximum(1.0, np.max(np.abs(J0[0, rows]), axis=1))
+    assert np.all(np.abs(J1[0, rows] - J0[0, rows]) <= 1e-12 * scale[:, None])
     finite = np.isfinite(R0)
     np.testing.assert_array_equal(finite, np.isfinite(R1))
     np.testing.assert_allclose(R1[finite], R0[finite], rtol=1e-12, atol=1e-14)
@@ -185,8 +197,6 @@ def test_device_equations_agree_with_the_reference(device, dtype):
     """The host equations copied to a device (or in float32) agree with the reference on the device."""
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA is not available")
-    if device == "cpu" and dtype == torch.float64:
-        pytest.skip("host float64 arrays use the dense compiled path (tested above)")
     setups = [_setup(alpha=a) for a in (2.0, 6.0)]
     states = [vii.initial_state(s) for s in setups]
     be = vii._Backend(torch, torch.device(device), dtype)
@@ -341,7 +351,7 @@ def _batch_rows(res, k):
 
 @pytest.mark.slow
 def test_cpu_batch_polars_agree_with_the_sequential_polars():
-    """The CPU batch (torch float64) gives the sequential polars of both sections to round-off."""
+    """The compiled CPU batch on numpy float64 arrays gives both sequential polars to round-off."""
     bat = _batch("cpu")
     for k, code in enumerate(("2412", "0012")):
         _assert_rows_agree(_batch_rows(bat, k), _rows(_polar(code)))
