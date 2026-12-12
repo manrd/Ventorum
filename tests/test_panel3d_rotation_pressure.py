@@ -343,9 +343,9 @@ def test_results_without_rates_are_unchanged(case):
 #: against -0.002886; near-field Cn_r -0.002537 against -0.001702 (+49 %,
 #: the known limit below: the first upper leading-edge panel row of a
 #: 16-panel cosine chord is too slow, see the theory manual envelope);
-#: far-field Cn_r (from Cn_trefftz) -0.001777 against the lattice
-#: near-field -0.001702 (+4.4 %) and the lattice far-field -0.001629
-#: (+9.1 %). The far-field value does not use the surface gradient.
+#: far-field Cn_r (from Cn_trefftz) -0.001962 against the lattice
+#: near-field -0.001702 (+15.2 %) and the lattice far-field -0.001629
+#: (+20.4 %). The far-field value does not use the surface gradient.
 YAW_TOLERANCE = 0.25
 
 

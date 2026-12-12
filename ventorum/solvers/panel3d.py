@@ -134,10 +134,13 @@ from ventorum.panel3d.solver import PanelResult, PanelSolver
 from ventorum.solvers.base import BaseSolver
 from ventorum.solvers.lattice_base import LatticeSolver, as_aircraft
 from ventorum.utils.validation import (
+    _check_array,
+    _check_dense_matrix_size,
+    _check_length,
+    _validate_solver_settings,
     check_flight_condition_values,
     check_symmetric_root_on_plane,
     validate_aircraft,
-    validate_iteration_settings,
 )
 
 __all__ = ["PanelMethodSolver"]
@@ -1118,6 +1121,11 @@ def _build_geometry(
         else:
             n_span = surf.n_panels if surf.n_panels is not None else settings.n_panels
 
+        # Check the basic mesh before allocating its nodes. Controls can
+        # add stations and panels, so the solve also checks the final count.
+        halves = 2 if surf.is_symmetric and not use_half else 1
+        caps = halves if surf.is_symmetric else 2
+        _check_dense_matrix_size(n_panels_total + (2 * halves * int(n_span) + caps) * n_chord)
         sub = mesh_lifting_surface(
             surf,
             coords,
@@ -1908,7 +1916,8 @@ class PanelMethodSolver(BaseSolver):
         condition : FlightCondition or sequence of FlightCondition
             Operating free-stream condition(s).
         settings : SolverSettings
-            Discretization and solution knobs. The chordwise count
+            Discretization and solution settings. The chordwise count
+            must be at least 2. The count
             ``n_chord`` [-] (40 when None) also goes to the trust score:
             it sets the chordwise rule of
             :func:`ventorum.core.trust.panel3d_mesh_checks` and, in ground
@@ -1924,7 +1933,8 @@ class PanelMethodSolver(BaseSolver):
         -------
         SolverResult or list of SolverResult
             ``details["cp"]`` holds the panel pressure coefficients of the
-            solved mesh, ``details["dispatch"]`` the backend, device,
+            solved mesh. The keys ``device`` and ``precision`` in ``details``
+            give the values from ``details["dispatch"]``. This record gives the backend, device,
             precision, the factorizations of this call
             (``factorization_count``) and whether the call used a cached
             solver (``cached_solver``). On the float32 GPU path,
@@ -1957,10 +1967,9 @@ class PanelMethodSolver(BaseSolver):
         study costs about ``1 + 2 (1.5**3 + 1.5**6)`` (about 30) times one
         base solve. It is off by default.
         """
-        # The lattice mesh rule (n_panels >= 4, a spacing string) does not
-        # apply to the panel mesh; the iteration fields and the condition values
-        # are checked here.
-        validate_iteration_settings(settings)
+        ac = as_aircraft(aircraft)
+        validate_aircraft(ac)
+        _validate_solver_settings(settings, panel_surfaces=ac.surfaces)
         is_single = isinstance(condition, FlightCondition)
         cond_list: list[FlightCondition] = [condition] if is_single else list(condition)
         for cond in cond_list:
@@ -1971,8 +1980,6 @@ class PanelMethodSolver(BaseSolver):
                 "Prandtl-Glauert correction. Use solver='vlm' for a compressible case, or mach=None."
             )
 
-        ac = as_aircraft(aircraft)
-        validate_aircraft(ac)
         for surf in ac.surfaces:
             check_symmetric_root_on_plane(surf)
             _check_no_node_displacements(surf)
@@ -1981,7 +1988,12 @@ class PanelMethodSolver(BaseSolver):
         s_ref = ac.S_ref
         b_ref = ac.b_ref
         c_ref = ac.c_ref
-        rp = ac.moment_reference() if ref_point is None else np.asarray(ref_point, dtype=float)
+        if ref_point is None:
+            rp = ac.moment_reference()
+        else:
+            rp = _check_array("ref_point [m]", ref_point, (3,))
+            for k, comp in enumerate(rp):
+                _check_length(f"ref_point[{k}]", comp)
 
         kutta = _option(settings, "panel_kutta", "morino", _KUTTA_OPTIONS)
         ground_solver = _option(settings, "panel_ground_solver", "auto", ("auto", "direct", "krylov"))
@@ -2044,6 +2056,7 @@ class PanelMethodSolver(BaseSolver):
             )
         mesh = geometry.mesh
         n_panels_total = geometry.n_panels
+        _check_dense_matrix_size(n_panels_total)
         surface_strip_maps = geometry.strip_maps
         # Each call gets its own strip data and mesh statistics: the results
         # hold these arrays, and the cached ones must not change.
@@ -2218,7 +2231,9 @@ class PanelMethodSolver(BaseSolver):
                 # The configuration of this case: its solve records (also the
                 # float64 residuals of a float32 GPU solve for the trust).
                 config_solver = solver
-                config_key, wake_dir, gp = solver._config_key(cond, gnd)
+                # Use the same input as solve_conditions. Passing the derived
+                # plane here would normalize its normal a second time.
+                config_key, wake_dir, gp = solver._config_key(cond, ground)
                 if solver.mesh.half and not solver._symmetric_config(wake_dir, gp):
                     config_solver = solver._full_solver
                 cfg = config_solver._configs[config_key]
@@ -2280,6 +2295,8 @@ class PanelMethodSolver(BaseSolver):
                     "mesh_stats": mesh_stats,
                     "h_min": h_min,
                     "notes": all_notes,
+                    "device": dispatch["device"],
+                    "precision": dispatch["precision"],
                     "dispatch": dict(dispatch),
                     "panel": panel_options,
                 }

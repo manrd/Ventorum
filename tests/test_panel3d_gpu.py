@@ -153,8 +153,8 @@ def test_unknown_backend_raises() -> None:
         PanelSolver(mesh, backend="cuda-please")
 
 
-def test_required_bytes_reports_size() -> None:
-    """The memory estimate matches the documented terms of one configuration.
+def test_required_bytes_reports_size(monkeypatch) -> None:
+    """The Warp memory estimate matches the documented terms of one configuration.
 
     For N = 100 panels: the float64 assembly pair 2 N^2 8 = 160000 bytes;
     the kept body matrices (2 on a full mesh, 4 on a half mesh); the
@@ -163,8 +163,10 @@ def test_required_bytes_reports_size() -> None:
     is factorized, plus the LU of the other system; 2 N 6 per system for
     the right-hand sides and solutions.
     """
+    from ventorum import gpu
     from ventorum.panel3d.gpu import required_bytes
 
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family: "warp")
     nn = 100 * 100
     # Full mesh, free air, float64.
     assert required_bytes(100, "float64") == 2 * nn * 8 + 2 * nn * 8 + 3 * nn * 8 + 2 * 100 * 6 * 8

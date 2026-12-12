@@ -1,0 +1,88 @@
+"""Check solver memory limits with small meshes and a fixed byte budget."""
+
+import numpy as np
+import pytest
+
+import ventorum as vt
+from ventorum.solvers import fourier, panel3d
+from ventorum.solvers.lattice_base import DEFAULT_N_CHORD
+from ventorum.utils import validation
+
+
+def _wing():
+    return vt.LiftingSurface(
+        semi_span=3.0, sections=[vt.WingSection(0, 1.0, shape="0012"), vt.WingSection(1, 1.0, shape="0012")],
+    )
+
+
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("half", [False, True])
+def test_panel_limit_counts_built_mesh(monkeypatch, direct, half):
+    """Include the tip, added control stations and the actual number of halves."""
+    wing = _wing()
+    wing.n_panels = 6
+    wing.controls = [vt.ControlSurface(eta_start=0.2, eta_end=0.8, hinge_x_c=0.7, deflection=0.1)]
+    st = vt.SolverSettings(n_panels=4, n_chord=6, use_symmetry=half, panel_backend="numpy")
+    condition = vt.FlightCondition(V_inf=30.0, alpha=0.05)
+
+    def solve():
+        if direct:
+            return panel3d.PanelMethodSolver().solve(wing, condition, st)
+        return vt.analyze(wing, condition, st, solver="panel3d")
+
+    n = len(solve().details["mesh"].panels)
+    assert n > (2 * wing.n_panels + 1) * st.n_chord * (1 if half else 2)
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 8 * n**2)
+    assert solve().converged
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 8 * n**2 - 1)
+    monkeypatch.setattr(panel3d.PanelMethodSolver, "_resolve_backend", lambda *a: pytest.fail("late size check"))
+    with pytest.raises(vt.InputError, match=f"{n} panels.*bytes"):
+        solve()
+
+
+def test_panel_limit_before_large_mesh(monkeypatch):
+    """Refuse an oversized surface before the mesh builder allocates its arrays."""
+    wing = _wing()
+    wing.n_panels = 20
+    st = vt.SolverSettings(n_panels=4, n_chord=8, panel_cache=False)
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 8 * 300**2)
+    monkeypatch.setattr(panel3d, "mesh_lifting_surface", lambda *a, **kw: pytest.fail("late size check"))
+    with pytest.raises(vt.InputError, match="panels.*bytes"):
+        panel3d.PanelMethodSolver().solve(wing, vt.FlightCondition(), st)
+
+
+def test_panel_settings_include_both_sides_and_tip(monkeypatch):
+    """The smallest symmetric mesh has an upper side, a lower side and a tip."""
+    st = vt.SolverSettings(solver_type="3dp", n_panels=8, n_chord=6)
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 8 * (17 * 6)**2 - 1)
+    with pytest.raises(vt.InputError, match="panels.*bytes"):
+        validation.validate_solver_settings(st)
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_fourier_quadrature_and_tables(monkeypatch, override):
+    """Check the quadrature work matrices and the sine tables before set-up."""
+    n = 16
+    wing = _wing()
+    for section in wing.sections:
+        section.shape = None
+    if override:
+        wing.n_panels = n
+    st = vt.SolverSettings(solver_type="fourier", n_panels=4 if override else n)
+    q = 8 * n
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 8 * (2 * q**2 + q * n - 1))
+    monkeypatch.setattr(fourier, "_fourier_basis", lambda *a: pytest.fail("late size check"))
+    with pytest.raises(vt.InputError, match="Fourier.*bytes.*limit"):
+        vt.analyze(wing, vt.FlightCondition(), st)
+
+
+def test_free_air_lattice_uses_default_count(monkeypatch):
+    """The automatic count fits exactly in free air without controls."""
+    st = vt.SolverSettings(solver_type="lattice", n_panels=8)
+    limit = 8 * (2 * st.n_panels * DEFAULT_N_CHORD)**2
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: limit)
+    result = vt.analyze(_wing(), vt.FlightCondition(alpha=0.05), st)
+    assert np.isfinite(result.totals.CL)
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: limit - 1)
+    with pytest.raises(vt.InputError, match="panels.*bytes"):
+        validation.validate_solver_settings(st)

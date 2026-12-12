@@ -920,6 +920,9 @@ def _gradient_operator_arrays(
     nrm = np.asarray(normals, dtype=float)
     area = np.asarray(areas, dtype=float)
     n_p = pan.shape[0]
+    kind_arr = None if kinds is None else np.asarray(kinds).reshape(-1)
+    if kind_arr is not None and kind_arr.size != n_p:
+        raise ValueError(f"kinds must have one entry per panel. Expected {n_p}, got {kind_arr.size}.")
     n_p64 = np.int64(n_p)
     w_rows = (
         np.empty((0, 4), dtype=np.int64)
@@ -967,8 +970,7 @@ def _gradient_operator_arrays(
     w_lo = np.minimum(w_rows[:, 2], w_rows[:, 3])
     w_hi = np.maximum(w_rows[:, 2], w_rows[:, 3])
     is_wake_key = np.isin(keys, w_lo * n_code + w_hi)
-    kind_arr = None if kinds is None else np.asarray(kinds).reshape(-1)
-    use_kinds = kind_arr is not None and kind_arr.shape[0] == n_p and np.unique(kind_arr).size > 1
+    use_kinds = kind_arr is not None and np.unique(kind_arr).size > 1
     if use_kinds:
         sharp_pair = np.asarray(kind_arr[pa] != kind_arr[pb], dtype=bool)
     else:
@@ -1529,7 +1531,7 @@ def integrate_forces_and_moments(
 
     # Aerodynamic force coefficients
     ref_force = q_inf * S_ref
-    if ref_force > 1.0e-14:
+    if ref_force != 0.0:
         cl_val = float(np.dot(total_force, l_hat) / ref_force)
         cy_val = float(np.dot(total_force, y_hat) / ref_force)
         cd_val = float(np.dot(total_force, u_hat) / ref_force)
@@ -1545,7 +1547,7 @@ def integrate_forces_and_moments(
     total_moment = np.sum(panel_moments, axis=0)
 
     # Convert to AVL flight-dynamics body axis moment coefficients
-    if ref_force > 1.0e-14 and b_ref > 1.0e-14 and c_ref > 1.0e-14:
+    if ref_force != 0.0 and b_ref > 1.0e-14 and c_ref > 1.0e-14:
         c_roll = float(-total_moment[0] / (ref_force * b_ref))
         c_pitch = float(+total_moment[1] / (ref_force * c_ref))
         c_yaw = float(-total_moment[2] / (ref_force * b_ref))
@@ -1632,7 +1634,7 @@ def _force_coefficients_batch(force, moment, speed, rho, lift, drag, S_ref, b_re
     conventions of :func:`integrate_forces_and_moments`.
     """
     ref = 0.5 * rho * speed**2 * S_ref
-    valid = ref > 1e-14
+    valid = ref != 0.0
     out = {}
     for name, axis in (("CL", lift), ("CY", np.cross(lift, drag)), ("CD_pressure", drag)):
         out[name] = np.divide(np.sum(force * axis, axis=-1), ref,
