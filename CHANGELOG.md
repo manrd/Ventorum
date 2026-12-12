@@ -152,6 +152,13 @@ a minor version can change a public interface.
 - Generate the README quick start, flight examples, 3D panel yaw damping
   and spanwise convergence values with `validation/document_numbers.py`.
   Use `--check` to detect stale results.
+- Resolve panel lift in the strip section plane and pitch about the strip
+  span axis. The stall check now sees the loads on fins and V tails.
+- Weight the trailing-edge gradient equations by inverse distance to reduce
+  the pressure Kutta error at a root kink.
+- Keep full-rank panel node fits to prevent pressure spikes at swept wing roots.
+- Report a panel wake below two main surface spans in the trust notes.
+  Refuse a wake below half a span because it can reduce lift and induced drag.
 - Reject unknown Ventorum-2D polar options before checking their values.
   Only the flap solver accepts the continuation step.
 - Accept `double` and `float` again as batch precision names for float64 and float32.

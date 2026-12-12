@@ -85,7 +85,7 @@ from ventorum.aero.system import (
     rotation_velocity,
 )
 from ventorum.airfoil import airfoil
-from ventorum.core.errors import ValidityError
+from ventorum.core.errors import InputError, ValidityError
 from ventorum.core.datatypes import (
     Aircraft,
     FlightCondition,
@@ -155,6 +155,10 @@ _TRUST_NOTES_NO_WARN = {
 #: method chose the smallest count for which no test wing gets the mesh
 #: warning of the trust score.
 _DEFAULT_N_CHORD = 40
+
+#: Wake length limits in spans of the main surface [-].
+_MIN_WAKE_SPANS = 0.5
+_WARN_WAKE_SPANS = 2.0
 
 #: Accepted values of the panel options of :class:`SolverSettings`.
 _KUTTA_OPTIONS = ("morino", "pressure")
@@ -660,8 +664,32 @@ def _strip_geometric_angle(condition, meta, ref_point, *, left=False):
     return np.arctan2(np.sum(normal * onset, axis=1), np.sum(chord_dir * onset, axis=1))
 
 
-def _strip_onset_speed(condition: FlightCondition, points: np.ndarray, ref_point: np.ndarray) -> np.ndarray:
-    """Return the onset speed [m/s] at the strip quarter-chord *points* (m, 3) [m].
+def _strip_span_axes(meta):
+    """Return unit pitch axes [-] in strip order, normal to the section planes."""
+    span = np.cross(meta["normal"], meta["chord_dir"])
+    span /= np.linalg.norm(span, axis=1)[:, None]
+    # Use the same planar limit as the panel section coupling.
+    planar = (np.abs(span[:, 0]) < 1e-12) & (np.abs(span[:, 2]) < 1e-12) & (span[:, 1] > 0.0)
+    span[planar] = (0.0, 1.0, 0.0)
+    return span
+
+
+def _strip_lift_axes(span, direction, lift_axis):
+    """Return section lift directions [-] normal to the in-plane onset.
+
+    The direction is the unit onset crossed with the section span axis
+    (Katz and Plotkin 2001). A purely spanwise onset gives zero lift.
+    Strips whose span axis is +y keep the aircraft lift axis, also with body rates.
+    """
+    axis = np.cross(direction, span)
+    norm = np.linalg.norm(axis, axis=-1, keepdims=True)
+    axis = np.divide(axis, norm, out=np.zeros_like(axis), where=norm > 1e-12)
+    planar = np.all(span == (0.0, 1.0, 0.0), axis=-1)
+    return np.where(planar[:, None], lift_axis, axis)
+
+
+def _strip_onset(condition: FlightCondition, points: np.ndarray, ref_point: np.ndarray) -> np.ndarray:
+    """Return the onset velocity [m/s] at the strip quarter-chord *points* (m, 3) [m].
 
     The onset is the free stream plus the velocity of the body rates about
     *ref_point* [m] (:func:`ventorum.aero.system.rotation_velocity`), without
@@ -671,7 +699,7 @@ def _strip_onset_speed(condition: FlightCondition, points: np.ndarray, ref_point
     rot = rotation_velocity(condition, points, ref_point)
     if rot is not None:
         u = u + rot
-    return np.linalg.norm(u, axis=1)
+    return u
 
 
 def _max_onset_speed(condition: FlightCondition, solver) -> float | None:
@@ -686,7 +714,7 @@ def _max_onset_speed(condition: FlightCondition, solver) -> float | None:
     nodes = np.asarray(solver.mesh.nodes, dtype=float)
     if solver.mesh.half:
         nodes = np.vstack([nodes, nodes * np.array([1.0, -1.0, 1.0])])
-    return float(np.max(_strip_onset_speed(condition, nodes, solver.ref_point)))
+    return float(np.max(np.linalg.norm(_strip_onset(condition, nodes, solver.ref_point), axis=1)))
 
 
 def _strip_moment_points(solver):
@@ -713,19 +741,25 @@ def _spanwise_results_batch(solver, panel_results, conditions, strip_maps, metad
     per-condition SpanwiseResult objects with their documented SI units.
     Quarter-chord arms are formed before reduction, as in the scalar path.
     """
-    maps, quarter_chords, surfaces = [], [], []
+    maps, quarter_chords, spans, surfaces = [], [], [], []
     for (right, left), meta in zip(strip_maps, metadata):
         first = len(maps)
         qc = meta["pos_mid"].copy()
         qc[:, 0] += 0.25 * meta["chord"]
         maps.extend(right)
         quarter_chords.extend(qc)
+        span = _strip_span_axes(meta)
+        spans.append(span)
         if left is not None:
             qc_left = qc[::-1].copy()
             qc_left[:, 1] *= -1
             maps.extend(left)
             quarter_chords.extend(qc_left)
+            # The pitch axis is an axial vector. Reflection reverses x and z.
+            spans.append(span[::-1] * [-1.0, 1.0, -1.0])
         surfaces.append((first, len(right), left is not None))
+    spans = np.concatenate(spans)
+    tilted = np.any(spans != (0.0, 1.0, 0.0))
     lengths = np.fromiter(map(len, maps), dtype=int)
     row = np.repeat(np.arange(len(maps)), lengths)
     col = np.concatenate([np.asarray(ids, dtype=int) for ids in maps])
@@ -748,9 +782,14 @@ def _spanwise_results_batch(solver, panel_results, conditions, strip_maps, metad
         # quarter-chord point, the rule of the lattice strips. Cd_i stays on
         # q_inf (a part of the total induced drag).
         q_strip = np.broadcast_to(q[:, None], (len(chunk), len(maps))).copy()
+        direction = np.broadcast_to(drag_axis[:, None, :], (*q_strip.shape, 3)).copy() if tilted else None
         for i, c in enumerate(chunk):
             if has_rates(c):
-                q_strip[i] = 0.5 * rho[i] * _strip_onset_speed(c, quarter_chords, solver.ref_point) ** 2
+                onset = _strip_onset(c, quarter_chords, solver.ref_point)
+                u = np.linalg.norm(onset, axis=1)
+                q_strip[i] = 0.5 * rho[i] * u**2
+                if tilted:
+                    direction[i] = onset / np.maximum(u[:, None], 1e-300)
         cp = np.array([r.cp for r in panel_results[start:start + size]])
         force = -cp[..., None] * solver.areas[:, None] * solver.normals * q[:, None, None]
         moment = np.cross(arm, force)
@@ -761,7 +800,11 @@ def _spanwise_results_batch(solver, panel_results, conditions, strip_maps, metad
 
         strip_force = reduce_panels(force)
         strip_moment = reduce_panels(moment)
-        lift = np.sum(strip_force * lift_axis[:, None, :], axis=-1)
+        lift_axis = lift_axis[:, None, :]
+        if tilted:
+            lift_axis = _strip_lift_axes(spans, direction, lift_axis)
+        lift = np.sum(strip_force * lift_axis, axis=-1)
+        pitch = np.sum(strip_moment * spans, axis=-1) if tilted else strip_moment[..., 1]
         drag = np.sum(strip_force * drag_axis[:, None, :], axis=-1)
         for meta, (first, n, has_left) in zip(metadata, surfaces):
             stop = first + n * (2 if has_left else 1)
@@ -785,7 +828,7 @@ def _spanwise_results_batch(solver, panel_results, conditions, strip_maps, metad
                 geometric = np.concatenate([geometric_left, geometric], axis=1)
             cl = lift[:, ids] / np.maximum(q_strip[:, ids] * area, 1e-300)
             cdi = drag[:, ids] / np.maximum(q[:, None] * area, 1e-300)
-            cm = strip_moment[:, ids, 1] / np.maximum(q_strip[:, ids] * area * chord, 1e-300)
+            cm = pitch[:, ids] / np.maximum(q_strip[:, ids] * area * chord, 1e-300)
             local = lift[:, ids] / np.maximum(width, 1e-300)
             gamma = local / np.maximum(rho * speed, 1e-300)[:, None]
             # 2 Gamma / (V_inf c) = local_lift / (q_inf c): the free-stream rule of the lattice.
@@ -819,12 +862,17 @@ def _spanwise_reference(solver, p_res, cond, surface_strip_maps, surface_geom_me
     q_inf = 0.5 * float(cond.rho) * v_inf**2
     rated = has_rates(cond)
 
-    def q_cl(points: np.ndarray) -> np.ndarray | float:
-        """Dynamic pressure [Pa] of the strip Cl and Cm_section at the quarter-chord *points* (lattice rule)."""
-        if not rated:
-            return q_inf
-        return 0.5 * float(cond.rho) * _strip_onset_speed(cond, points, solver.ref_point) ** 2
     l_hat, d_hat = lift_direction(alpha), freestream_direction(alpha, beta)
+
+    def section_data(points, span):
+        """Return dynamic pressure [Pa] and lift directions [-] at the quarter chords [m]."""
+        if not rated:
+            return np.full(len(points), q_inf), _strip_lift_axes(span, d_hat, l_hat)
+        onset = _strip_onset(cond, points, solver.ref_point)
+        speed = np.linalg.norm(onset, axis=1)
+        direction = onset / np.maximum(speed[:, None], 1e-300)
+        return 0.5 * float(cond.rho) * speed**2, _strip_lift_axes(span, direction, l_hat)
+
     x_hat = np.array([1.0, 0.0, 0.0])
     # Evaluate forces on mesh panels
     # p_res.cp corresponds to solver.mesh panels (half mesh if use_half)
@@ -852,21 +900,21 @@ def _spanwise_reference(solver, p_res, cond, surface_strip_maps, surface_geom_me
         r_drag = np.empty(n_sp)
         r_cm = np.empty(n_sp)
         r_qc = r_mid + 0.25 * r_chord[:, None] * x_hat[None, :]
-        r_q = np.broadcast_to(q_cl(r_qc), (n_sp,))
+        r_span = _strip_span_axes(meta)
+        r_q, r_axis = section_data(r_qc, r_span)
         for j in range(n_sp):
             p_ids = r_map[j]
             fj = np.sum(dF_panel[p_ids], axis=0) if p_ids else np.zeros(3)
-            r_lift[j] = float(np.dot(fj, l_hat))
+            r_lift[j] = float(np.dot(fj, r_axis[j]))
             r_drag[j] = float(np.dot(fj, d_hat))
 
             # Quarter-chord point
             qc_j = r_mid[j] + 0.25 * r_chord[j] * x_hat
             arm = centroids[p_ids] - qc_j[None, :] if p_ids else np.zeros((0, 3))
             mj = np.sum(np.cross(arm, dF_panel[p_ids]), axis=0) if p_ids else np.zeros(3)
-            # Pitching moment (nose up): My in body axes
-            r_cm[j] = float(mj[1]) / max(float(r_q[j]) * r_area[j] * r_chord[j], 1e-300)
+            r_cm[j] = float(mj @ r_span[j]) / max(float(r_q[j]) * r_area[j] * r_chord[j], 1e-300)
 
-        r_cl = r_lift / np.maximum(q_cl(r_qc) * r_area, 1e-300)
+        r_cl = r_lift / np.maximum(r_q * r_area, 1e-300)
         r_cdi = r_drag / np.maximum(q_inf * r_area, 1e-300)
         r_local_lift = r_lift / np.maximum(r_width, 1e-300)
         r_gamma = r_local_lift / max(float(cond.rho) * v_inf, 1e-300)
@@ -880,20 +928,21 @@ def _spanwise_reference(solver, p_res, cond, surface_strip_maps, surface_geom_me
                 l_drag = np.empty(n_sp)
                 l_cm = np.empty(n_sp)
                 l_qc = r_qc[::-1] * np.array([1.0, -1.0, 1.0])
-                l_q = np.broadcast_to(q_cl(l_qc), (n_sp,))
+                l_span = r_span[::-1] * [-1.0, 1.0, -1.0]
+                l_q, l_axis = section_data(l_qc, l_span)
                 for k in range(n_sp):
                     p_ids = l_map[k]
                     j = n_sp - 1 - k
                     fk = np.sum(dF_panel[p_ids], axis=0) if p_ids else np.zeros(3)
-                    l_lift[k] = float(np.dot(fk, l_hat))
+                    l_lift[k] = float(np.dot(fk, l_axis[k]))
                     l_drag[k] = float(np.dot(fk, d_hat))
 
                     qc_k = np.array([r_mid[j, 0], -r_mid[j, 1], r_mid[j, 2]]) + 0.25 * r_chord[j] * x_hat
                     arm = centroids[p_ids] - qc_k[None, :] if p_ids else np.zeros((0, 3))
                     mk = np.sum(np.cross(arm, dF_panel[p_ids]), axis=0) if p_ids else np.zeros(3)
-                    l_cm[k] = float(mk[1]) / max(float(l_q[k]) * r_area[j] * r_chord[j], 1e-300)
+                    l_cm[k] = float(mk @ l_span[k]) / max(float(l_q[k]) * r_area[j] * r_chord[j], 1e-300)
 
-                l_cl = l_lift / np.maximum(q_cl(l_qc) * r_area[::-1], 1e-300)
+                l_cl = l_lift / np.maximum(l_q * r_area[::-1], 1e-300)
                 l_cdi = l_drag / np.maximum(q_inf * r_area[::-1], 1e-300)
                 l_local_lift = l_lift / np.maximum(r_width[::-1], 1e-300)
                 l_gamma = l_local_lift / max(float(cond.rho) * v_inf, 1e-300)
@@ -1922,6 +1971,8 @@ class PanelMethodSolver(BaseSolver):
             it sets the chordwise rule of
             :func:`ventorum.core.trust.panel3d_mesh_checks` and, in ground
             effect, the rule for chordwise panels longer than the gap.
+            The wake length [m] must be at least half the span of the
+            main surface. A length below two spans gives a trust note.
         ground : GroundPlane or None, optional
             Ground plane of all conditions (normal and offset in m). If
             None, ``condition.h`` sets the ground, as for the vortex
@@ -2118,6 +2169,14 @@ class PanelMethodSolver(BaseSolver):
         factorizations_before = int(solver.factorization_count)
         solve_ok = False
         try:
+            # Use the physical span also when the user sets another b_ref.
+            # The solver has resolved the default length from the mesh here.
+            span = auto["b_ref"]
+            if solver.wake_length < _MIN_WAKE_SPANS * span:
+                raise InputError(
+                    f"panel_wake_length={solver.wake_length} m is below {_MIN_WAKE_SPANS:g} "
+                    f"span of the main surface ({span:g} m). Use at least {_MIN_WAKE_SPANS * span:g} m."
+                )
             panel_results: list[PanelResult] = solver.solve_conditions(
                 cond_list, grounds=None if ground is None else [ground] * len(cond_list)
             )
@@ -2174,6 +2233,12 @@ class PanelMethodSolver(BaseSolver):
             # Measured mesh-convergence limits (notes, no penalty): the chordwise
             # bias of the method and a dihedral break inside a surface.
             convergence_notes = panel3d_convergence_notes(ac.surfaces, int(n_chord))
+            if solver.wake_length < _WARN_WAKE_SPANS * span:
+                convergence_notes.append(
+                    f"The wake length ({solver.wake_length:g} m) is below {_WARN_WAKE_SPANS:g} spans "
+                    f"of the main surface ({span:g} m). Lift and induced drag can be too low. "
+                    f"Use a wake of at least {_WARN_WAKE_SPANS * span:g} m."
+                )
 
             for case_index, (cond, gnd, p_res) in enumerate(zip(cond_list, grounds, panel_results)):
 

@@ -2482,7 +2482,9 @@ class _PanelCoupling:
             av = self.full(state["alpha_v"])
             for surf, sw in zip(self.lattice.surfaces, res.spanwise):
                 ids = surf.strips
-                sw.Cm_section = sw.Cm_section + delta_cm[ids] * axis[ids, 1]
+                # Cm_section is the moment about the strip span axis, so the
+                # section increment adds directly (also on fins and dihedral).
+                sw.Cm_section = sw.Cm_section + delta_cm[ids]
                 alpha_geo = sw.alpha_i + sw.alpha_eff
                 sw.alpha_eff = av[ids]
                 sw.alpha_i = alpha_geo - sw.alpha_eff
