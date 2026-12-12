@@ -666,15 +666,31 @@ def _check_dense_matrix_size(n_panels: int) -> None:
                          f"the limit is {limit} bytes (the physical memory of this machine).")
 
 
-def validate_solver_settings(ss: SolverSettings) -> None:
-    """Check :class:`SolverSettings` values.
+def _check_fourier_size(n_terms: int) -> None:
+    """Check the float64 quadrature work matrices and sine tables before set-up."""
+    n = int(n_terms)
+    q = 8 * n
+    # Gauss-Legendre companion matrix and eigenvalue work matrix. The
+    # Fourier basis has sine tables at the quadrature and collocation points.
+    memory = 8 * (2 * q**2 + q * n + n**2)
+    limit = _dense_matrix_limit()
+    if memory > limit:
+        raise InputError(f"Fourier set-up with n_panels={n} needs {memory} bytes for quadrature "
+                         f"and sine tables. The limit is {limit} bytes (the physical memory of this machine).")
 
-    A symmetric surface with the requested counts must fit one float64
-    influence matrix within the physical memory of the machine
-    (MAX_DENSE_MATRIX_BYTES = 16 GiB when the memory is not known). Automatic
-    chordwise counts use their upper bound, MAX_AUTO_N_CHORD. This check
-    does not allocate the matrix or account for other solver work arrays.
+
+def validate_solver_settings(ss: SolverSettings) -> None:
+    """Check :class:`SolverSettings` values and the requested matrix size.
+
+    Use the free-air lattice default for an automatic chordwise count.
+    Check the Fourier set-up or the nominal panel mesh for those solvers.
+    The panel solver also checks the actual mesh before assembly.
     """
+    _validate_solver_settings(ss)
+
+
+def _validate_solver_settings(ss: SolverSettings, *, panel_surfaces: Sequence[LiftingSurface] | None = None) -> None:
+    """Apply the shared checks to settings or to a direct 3D panel call."""
     _check_type("settings", ss, SolverSettings)
     for name in ("use_symmetry", "proportional_panels", "panel_estimate_mesh_error",
                  "panel_scale_root_thickness", "panel_cache", "report_condition"):
@@ -684,11 +700,16 @@ def validate_solver_settings(ss: SolverSettings) -> None:
         raise InputError(
             f"solver_type='{ss.solver_type}' must be one of {valid_solvers}."
         )
+    # The direct panel solver accepts a single spanwise strip. The lattice
+    # minimum still applies at the common analysis entry point.
+    direct_panel = panel_surfaces is not None
+    solver = "panel3d" if direct_panel else resolve_solver_type(ss.solver_type)
+    minimum = 1 if direct_panel else 4
     if ss.n_panels is None:
-        raise InputError("n_panels=None is not valid; give an integer >= 4.")
+        raise InputError(f"n_panels=None is not valid; give an integer >= {minimum}.")
     ss.n_panels = _check_int("n_panels", ss.n_panels)
-    if ss.n_panels < 4:
-        raise InputError(f"n_panels={ss.n_panels} must be >= 4.")
+    if ss.n_panels < minimum:
+        raise InputError(f"n_panels={ss.n_panels} must be >= {minimum}.")
     ss.max_iterations = _check_int("max_iterations", ss.max_iterations)
     if ss.max_iterations < 1:
         raise InputError(f"max_iterations={ss.max_iterations} must be a positive integer.")
@@ -698,10 +719,22 @@ def validate_solver_settings(ss: SolverSettings) -> None:
         ss.n_chord = _check_int("n_chord", n_chord)
         if ss.n_chord < 1:
             raise InputError(f"n_chord={ss.n_chord} must be a positive integer or None (automatic).")
-    from ventorum.solvers.lattice_base import MAX_AUTO_N_CHORD
+    if solver == "panel3d":
+        if ss.n_chord is not None and ss.n_chord < 2:
+            raise InputError(f"n_chord={ss.n_chord} must be >= 2 for the 3D panel method.")
+        if not direct_panel:
+            from ventorum.solvers.panel3d import _DEFAULT_N_CHORD
 
-    chord_count = (ss.n_chord or MAX_AUTO_N_CHORD) if resolve_solver_type(ss.solver_type) == "vlm" else 1
-    _check_dense_matrix_size(2 * ss.n_panels * chord_count)
+            # One symmetric surface, upper and lower panels and a flat tip.
+            half = (2 * ss.n_panels + 1) * (ss.n_chord or _DEFAULT_N_CHORD)
+            _check_dense_matrix_size(half if ss.use_symmetry else 2 * half)
+    elif solver == "fourier":
+        _check_fourier_size(ss.n_panels)
+    else:
+        from ventorum.solvers.lattice_base import DEFAULT_N_CHORD
+
+        chord_count = (ss.n_chord or DEFAULT_N_CHORD) if solver == "vlm" else 1
+        _check_dense_matrix_size(2 * ss.n_panels * chord_count)
     min_panels = getattr(ss, "min_panels", None)
     if min_panels is not None:
         ss.min_panels = _check_int("min_panels", min_panels)
@@ -717,11 +750,15 @@ def validate_solver_settings(ss: SolverSettings) -> None:
         "root", "root-cosine", "root_cosine", "root-clustered",
         "uniform", "power", "stretched",
     )
-    if not isinstance(ss.spacing, str):
+    spacing = ss.spacing
+    if spacing is None and direct_panel and all(s.spacing is not None for s in panel_surfaces):
+        # A direct call can specify the spacing on each surface.
+        spacing = "auto"
+    if not isinstance(spacing, str):
         raise InputError(
             f"spacing={ss.spacing!r} is invalid; give a string, for example 'auto' or 'cosine'."
         )
-    if ss.spacing.lower() not in valid_spacings:
+    if spacing.lower() not in valid_spacings:
         raise InputError(
             f"spacing='{ss.spacing}' is invalid. Options: 'auto', 'cosine', 'half-cosine', 'root', 'uniform', 'power'."
         )
@@ -748,6 +785,8 @@ def validate_fourier_applicability(ac: Aircraft) -> None:
             f"Got {len(ac.surfaces)} surfaces. Use 'vlm' instead."
         )
     surf = ac.surfaces[0]
+    if surf.n_panels is not None:
+        _check_fourier_size(surf.n_panels)
     if not surf.is_symmetric:
         raise InputError(
             "The Fourier solver requires a symmetric surface "

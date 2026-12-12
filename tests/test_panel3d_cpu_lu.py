@@ -54,6 +54,16 @@ def config_dir(tmp_path, monkeypatch):
     prof.reset_profile_cache()
 
 
+@pytest.mark.parametrize("lu", ["scipy", "torch"])
+def test_cpu_lu_zero_pivot(lu):
+    """Both CPU factorizations must stop before a solve with a zero pivot."""
+    if lu == "torch":
+        pytest.importorskip("torch")
+    solver = PanelSolver(_small_mesh(), backend="numpy", cpu_lu=lu)
+    with pytest.raises(RuntimeError, match="zero"):
+        solver._factorize(np.ones((2, 2), order="F"))
+
+
 def test_cpu_lu_direct_parity():
     """Verify parity of direct Morino solve between SciPy and PyTorch CPU LU."""
     pytest.importorskip("torch")

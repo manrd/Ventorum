@@ -152,6 +152,11 @@ def required_bytes(
     or one attitude and height in ground effect). Let ``N`` be the number
     of solved panels and ``s`` the bytes of the solve dtype (4 or 8).
 
+    For both assemblies the PyTorch kernels also need one block of
+    float64 work tensors. Count ``PAIR_VALUES`` per target and source
+    panel up to ``WORK_BYTES``. A fused half mesh includes the mirror
+    sources in the same block.
+
     With ``assembly="fused"`` (the assembly of
     :class:`ventorum.panel3d.solver.PanelSolver`) the pair kernels give
     only the systems that are factorized. The terms are:
@@ -224,8 +229,13 @@ def required_bytes(
         return 0
     s = 4 if _precision_name(dtype) == "float32" else 8
     nn = n * n
+    is_half = (n_sys == 2) if half is None else bool(half)
+    kmod, suffix = _kernel_module()
+    work = 0
+    if suffix == "_torch":
+        pairs = 2 * nn if is_half and assembly == "fused" else nn
+        work = min(kmod.WORK_BYTES, 8 * pairs * kmod.PAIR_VALUES)
     if assembly == "fused":
-        kmod = _kernel_module()[0]
         block_bytes, rhs_chunk = kmod.BLOCK_BYTES, kmod.RHS_CHUNK
 
         total = 0 if body_cached else n_sys * nn * s
@@ -236,8 +246,7 @@ def required_bytes(
             total += min(block_bytes, 8 * nn)
         total += 8 * n * N_ONSETS * (-(-n // rhs_chunk))
         total += n_sys * 2 * n * N_ONSETS * s
-        return int(total)
-    is_half = (n_sys == 2) if half is None else bool(half)
+        return int(total + work)
     n_body = 4 if is_half else 2
     total = 2 * nn * 8
     if not body_cached:
@@ -248,7 +257,7 @@ def required_bytes(
         total += 2 * nn * s
     total += 3 * nn * s + (n_sys - 1) * nn * s
     total += n_sys * 2 * n * N_ONSETS * s
-    return int(total)
+    return int(total + work)
 
 
 def resolve_device(device=None):

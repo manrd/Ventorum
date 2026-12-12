@@ -141,3 +141,13 @@ def test_panel3d_guide_numbers_match_the_code() -> None:
     assert f"default: {wake.DEFAULT_WAKE_CHORDS:.0f} times the largest streamwise chord" in text
     assert f"default: {panel3d._DEFAULT_N_CHORD} when None" in text
     assert f"default: {SolverSettings().n_panels})" in text
+
+
+def test_chordwise_bias_matches_the_trust_rule() -> None:
+    """The two pages give the lift bias of the default mesh in percent."""
+    from ventorum.core.trust import PANEL3D_CHORD_BIAS_COEFFICIENTS
+    from ventorum.solvers.panel3d import _DEFAULT_N_CHORD
+
+    lo, hi = (c / _DEFAULT_N_CHORD for c in PANEL3D_CHORD_BIAS_COEFFICIENTS)
+    for path in (GUIDE_PATH, DOCS_DIR.parent / "theory" / "ventorum_3dp.md"):
+        assert f"{lo:.1f} to {hi:.1f} % low" in path.read_text(encoding="utf-8")

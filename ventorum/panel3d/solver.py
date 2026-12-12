@@ -99,7 +99,7 @@ import scipy.sparse.linalg
 
 from ventorum.aero.system import freestream_direction, has_rates, rotation_velocity
 from ventorum.core.datatypes import FlightCondition
-from ventorum.core.errors import GroundStrikeError, ValidityError
+from ventorum.core.errors import GroundStrikeError, InputError, ValidityError
 from ventorum.panel3d.images import (
     _corner_limit,
     _repeated_corner,
@@ -449,6 +449,7 @@ class PanelSolver:
     ----------
     mesh : PanelMesh
         Surface mesh containing nodes, panels, and wake shedding edges.
+        A lifting surface needs at least two panels along the chord on each side.
     wake_length : float or None, optional
         Length of the wake in m. If None, defaults to 50 times the largest
         streamwise chord of the mesh (see
@@ -514,6 +515,12 @@ class PanelSolver:
         cpu_lu: str | None = None,
         _reuse_full_from: PanelSolver | None = None,
     ) -> None:
+        # The trailing-edge index is n_chord - 1. With one panel on
+        # each side, the two sides of a closed section coincide.
+        if mesh.chord_index is not None and len(mesh.wake_edges):
+            upper = np.asarray(mesh.wake_edges)[:, 0]
+            if np.any(np.asarray(mesh.chord_index)[upper] == 0):
+                raise InputError("n_chord must be at least 2 for the 3D panel method.")
         if kutta not in ("morino", "pressure"):
             raise ValueError(f"Unknown kutta option {kutta!r}; use 'morino' or 'pressure'.")
         key = str(backend).strip().lower()
@@ -872,7 +879,12 @@ class PanelSolver:
             piv = torch.empty(t.shape[0], dtype=torch.int32, device=t.device)
             torch.linalg.lu_factor(t, out=(t, piv))
             return (t, piv)
-        return scipy.linalg.lu_factor(mat_a, overwrite_a=True)
+        # SciPy warns on a zero pivot and returns unusable factors.
+        # Stop before lu_solve, as the torch factorization does.
+        factors = scipy.linalg.lu_factor(mat_a, overwrite_a=True)
+        if np.any(factors[0].diagonal() == 0.0):
+            raise RuntimeError("The panel system is singular. The LU factorization has a zero pivot.")
+        return factors
 
     def _lu_solve(self, lu_info, rhs):
         """Solve with stored LU factors (numpy or torch right-hand sides)."""

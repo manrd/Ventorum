@@ -114,7 +114,7 @@ Ventorum-3DP adds notes or warnings to `totals.trust` for specific aerodynamic a
 
 ### Estimate the chordwise error
 
-The constant-strength panels give a lift that is low by about $(55 \text{ to } 85)/n_\text{chord}$ percent at a trailing edge with a finite angle (-1.5 to -2.1 % at the default `n_chord` of 40, for $t/c$ from 6 to 24 %). The Richardson extrapolation in `n_chord` estimates this error for your wing. Run the mesh convergence study and read its chordwise direction:
+The constant-strength panels give a lift that is low by about $(55 \text{ to } 85)/n_\text{chord}$ percent at a trailing edge with a finite angle for $t/c$ from 6 to 24 %. At the default `n_chord` of 40 the rule gives a lift 1.4 to 2.1 % low. The Richardson extrapolation in `n_chord` estimates this error for your wing. Run the mesh convergence study and read its chordwise direction:
 
 ```python
 from ventorum.panel3d.convergence import panel_mesh_convergence
@@ -178,7 +178,7 @@ print(f"GPU solve precision: {gpu.get_precision()}")
 
 The panel solver accepts the following knobs in `SolverSettings`:
 
-* `n_chord`: chordwise panel count per surface (default: 40 when None).
+* `n_chord`: chordwise panel count per surface (default: 40 when None). Use at least 2 panels per side of the section.
 * `n_panels`: spanwise panel count per semi-span (default: 80).
 * `panel_chord_spacing`: `"cosine"` (default, clustered at leading and trailing edges) or `"uniform"`.
 * `panel_kutta`: `"morino"` (default, linear potential jump condition) or `"pressure"` (iterative non-linear zero pressure jump condition). With `"morino"` there is no Kutta iteration: `result.converged` (from `kutta_converged`) is always True and `result.iterations` (`kutta_iters`) is 0, so `converged` refers only to the linear solve. The trailing-edge pressure jump that the Morino condition leaves is `result.details["panel_result"].kutta_residual` (the largest $|\Delta C_p|$ between the upper and the lower trailing-edge panels, also `result.residual_history[0]`). With `"pressure"`, `converged` is True when this jump falls below the tolerance of the iteration.

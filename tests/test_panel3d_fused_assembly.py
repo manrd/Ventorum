@@ -351,11 +351,13 @@ def test_device_pair_wrappers_and_memory_refusal(monkeypatch):
         gpu.check_device_memory(1000, "float32", n_systems=2, half=True, assembly="fused")
 
 
-def test_required_bytes_of_the_fused_assembly():
-    """The fused estimate matches its documented terms and is below the parts estimate."""
+def test_required_bytes_of_the_fused_assembly(monkeypatch):
+    """The Warp fused estimate matches its documented terms and is below the parts estimate."""
+    from ventorum import gpu
     from ventorum.panel3d.gpu import N_ONSETS, required_bytes
     from ventorum.panel3d.kernels_warp import BLOCK_BYTES, RHS_CHUNK
 
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family: "warp")
     n = 1000
     nn = n * n
     partial = 8 * n * N_ONSETS * (-(-n // RHS_CHUNK))

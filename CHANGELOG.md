@@ -122,6 +122,26 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Use the same ground input for the 3D panel solve and its result. A bank
+  angle near a rounding boundary could prevent a configuration lookup.
+- Check the size of the 3D panel mesh before dense assembly, including
+  surface counts, control panels, tips and symmetry.
+- Include the quadrature matrices and sine tables in the Fourier memory
+  check. Check the term count of the surface as well as the settings.
+- Use the free-air chordwise default in the automatic lattice size check.
+- Refuse a single chordwise panel on the 3D panel path. Stop the SciPy
+  solve on a zero pivot before it returns non-finite strengths.
+- Check settings and the moment reference point on direct 3D panel calls.
+- Keep the pressure force and moment coefficients when the reference
+  force is positive and very small.
+- Clarify the round-off agreement of cached ground solves with GMRES.
+- Refuse a panel kind count that differs from the surface panel count.
+- Describe the 3D trailing-edge length used for the Trefftz node core.
+- Report the device and precision in each 3D panel result so that trim
+  applies the float32 tolerance floor on the GPU.
+- Include the PyTorch work tensors in the panel GPU memory estimate.
+- Update the far-field yaw damping values for the current Trefftz rule.
+- Give the default lift bias from the chordwise panel rule in both manuals.
 - Check transition and Newton settings before 2D viscous solves and polar
   cache lookups. Reject invalid batch precision and flap steps.
 - Check station data, Reynolds numbers and initial momentum thickness before
