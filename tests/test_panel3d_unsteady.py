@@ -410,6 +410,13 @@ def test_resolved_wagner_against_jones():
 @pytest.mark.parametrize("spacing", ["cosine", "uniform"])
 @pytest.mark.parametrize("nc", [16, 20])
 def test_wagner_time_refinement(spacing, nc):
+    """Successive time-step refinements change the response less and less.
+
+    This does not show convergence to the right value: at a fixed chord
+    mesh the limit carries the chord error, and a smaller step alone can
+    move the result away from the lattice reference. Convergence needs
+    the time step and the chord mesh refined together.
+    """
     ratios = [_wagner(nc, sub, spacing) for sub in (None, 2 * nc, 4 * nc)]
     print("Wagner, time refinement", spacing, nc, ratios)
     d1, d2 = np.diff(ratios, axis=0)

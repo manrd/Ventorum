@@ -61,7 +61,10 @@ a minor version can change a public interface.
 
 ### Added
 
-- Add a private CPU time stepper for rigid 3D panel meshes in free air.
+- Add a private CPU time stepper for rigid 3D panel meshes in free air. It sheds
+  the new wake line a quarter step behind the trailing edge, as the lattice
+  time march does. Refine the time step together with the chord mesh: a
+  smaller step alone can increase the error.
   It reuses the body factorization and sheds a prescribed Morino wake.
   The public time-response and free-flight functions are unchanged.
 
@@ -125,13 +128,6 @@ a minor version can change a public interface.
   runs one vortex-lattice solve with the installed wheel.
 
 ### Fixed
-
-- Place the shed vorticity a quarter step behind the trailing edge in
-  the private 3D panel time march. This reduces the error in transient
-  lift and pitching moment.
-- Check the 3D panel lift response against the same finite wing on the
-  lattice. Match the lattice step to its trailing-edge panels. Include
-  cancellation of panel moments in the roll round-off check.
 
 - Reject unknown Ventorum-2D polar options before checking their values.
   Only the flap solver accepts the continuation step.
