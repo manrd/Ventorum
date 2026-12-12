@@ -37,6 +37,10 @@ def test_panel_cache_accuracy():
 def test_far_field_yaw_damping_values():
     """Check the far-field values from the yaw-rate test on the three square meshes."""
     text = (DOCS / "ventorum_3dp.md").read_text(encoding="utf-8")
+    assert ":::{include} ../_measured.inc" in text
+    assert ":start-after: <!-- yaw-damping:start -->" in text
+    text = (DOCS.parent / "_measured.inc").read_text(encoding="utf-8")
+    text = text.split("<!-- yaw-damping:start -->")[1].split("<!-- yaw-damping:end -->")[0]
     for count, value in ((16, -0.001962), (24, -0.001934), (32, -0.001924)):
         assert f"{value:.6f} on {count} x {count}" in text
     comment = (Path(__file__).parent / "test_panel3d_rotation_pressure.py").read_text(encoding="utf-8")

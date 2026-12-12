@@ -21,6 +21,7 @@ larger than the number of cores.
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import math
 import numbers
 import os
@@ -76,12 +77,31 @@ def _profile_count(value, name: str) -> int | None:
     return int(number)
 
 
-def cpu_cores() -> int:
-    """Return the number of CPU cores that Ventorum may use."""
+def _affinity_count() -> int:
+    """Count the logical processors in the process mask, or use the system count."""
     try:
-        return max(1, len(os.sched_getaffinity(0)))
-    except AttributeError:  # not available on Windows and macOS
-        return max(1, os.cpu_count() or 1)
+        return len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        pass
+    try:
+        kernel = ctypes.windll.kernel32
+        process, system = ctypes.c_size_t(), ctypes.c_size_t()
+        handle = ctypes.c_void_p(kernel.GetCurrentProcess())
+        if kernel.GetProcessAffinityMask(handle, ctypes.byref(process), ctypes.byref(system)) and process.value:
+            return process.value.bit_count()
+    except (AttributeError, OSError):
+        pass
+    return os.cpu_count() or 1
+
+
+def cpu_cores() -> int:
+    """Return the CPU budget after process affinity and the Numba thread limit."""
+    cores = max(1, _affinity_count())
+    try:
+        limit = int(os.environ.get("NUMBA_NUM_THREADS", "0"))
+    except ValueError:
+        return cores
+    return min(cores, limit) if limit > 0 else cores
 
 
 def _blas_controller():
@@ -176,7 +196,8 @@ def single_case_threads(n_panels: int | None, batch: int = 1, family: str | None
         return int(_forced_single[0])
     if batch > 1:
         return _tuned_batch_threads(n_panels, family) or cpu_cores()
-    return _tuned_single_threads(n_panels) or cpu_cores()
+    cores = cpu_cores()
+    return min(_tuned_single_threads(n_panels) or cores, cores)
 
 
 def _tuned_single_threads(n_panels: int | None) -> int | None:
@@ -264,7 +285,9 @@ def solve_threads(n_panels: int | None = None, batch: int = 1, family: str | Non
     try:
         old_threads = None
         if get_kernel_backend() in ("numba", "cython") and getattr(_local, "worker_threads", None) is None:
-            old_threads = _set_kernel_threads(single_case_threads(n_panels, batch, family))
+            plan = getattr(_local, "plan", None)
+            threads = plan.threads_per_worker if plan else single_case_threads(n_panels, batch, family)
+            old_threads = _set_kernel_threads(threads)
         try:
             # BLAS on one thread for every kernel backend: the dense solves of
             # Ventorum are small, and a multi-threaded OpenBLAS solve of 100 to
@@ -306,7 +329,10 @@ def _default_plan(n_tasks: int, n_panels: int | None, cores: int) -> tuple[int, 
 
 
 def plan_parallel(n_tasks: int, n_panels: int | None = None, n_jobs: int | str | None = "auto") -> ParallelPlan:
-    """Return the parallel plan for *n_tasks* independent cases of about *n_panels* panels each.
+    """Return the plan for a sweep of *n_tasks* cases of about *n_panels* panels each.
+
+    A sweep can share a lattice and solve all angles as one batch.
+    :func:`run_cases` uses a separate plan for independent cases.
 
     Parameters
     ----------
@@ -322,6 +348,11 @@ def plan_parallel(n_tasks: int, n_panels: int | None = None, n_jobs: int | str |
         keeps its thread count unless the active worker count is reduced;
         then the kernel threads per worker are the cores divided by the workers.
     """
+    return _plan_parallel(n_tasks, n_panels, n_jobs, "sweep")
+
+
+def _plan_parallel(n_tasks: int, n_panels: int | None, n_jobs: int | str | None, entry: str) -> ParallelPlan:
+    """Read the worker split for the requested workload and apply the process limits."""
     from ventorum.hardware.profile import size_class, tuned_setting
 
     if n_jobs is not None:
@@ -341,12 +372,16 @@ def plan_parallel(n_tasks: int, n_panels: int | None = None, n_jobs: int | str |
         return ParallelPlan(1, cores, "default")
     if n_jobs is None or (isinstance(n_jobs, str) and n_jobs.lower() == "auto"):
         cls = size_class(n_panels)
-        tuned = tuned_setting("batch", cls)
+        tuned = tuned_setting(entry, cls)
+        # Profiles with only the original batch entry have no separate sweep plan.
+        if entry == "sweep" and not isinstance(tuned, dict):
+            entry = "batch"
+            tuned = tuned_setting(entry, cls)
         if isinstance(tuned, dict) and tuned.get("workers") is not None:
             # A profile value that is not a finite number gives the default with one warning.
-            workers = _profile_count(tuned["workers"], f"batch.{cls}.workers")
+            workers = _profile_count(tuned["workers"], f"{entry}.{cls}.workers")
             threads = tuned.get("threads")
-            t_value = None if threads is None else _profile_count(threads, f"batch.{cls}.threads")
+            t_value = None if threads is None else _profile_count(threads, f"{entry}.{cls}.threads")
             if (workers is not None and workers >= 1
                     and (t_value is None or t_value >= 1)):
                 w = max(1, min(workers, n_tasks, cores))
@@ -357,7 +392,7 @@ def plan_parallel(n_tasks: int, n_panels: int | None = None, n_jobs: int | str |
                 return ParallelPlan(w, t, "profile")
             if ((workers is not None and workers < 1)
                     or (t_value is not None and t_value < 1)):
-                _warn_once(f"batch.{cls}.counts", "The machine profile batch counts must be positive; "
+                _warn_once(f"{entry}.{cls}.counts", f"The machine profile {entry} counts must be positive; "
                            "Ventorum uses the default.")
         w, t = _default_plan(n_tasks, n_panels, cores)
         return ParallelPlan(w, t, "default")
@@ -422,7 +457,7 @@ def run_cases(func, items, n_panels: int | None = None, n_jobs: int | str | None
     (see :func:`_dispatch_plan`).
     """
     items = list(items)
-    plan = plan_parallel(len(items), n_panels, n_jobs)
+    plan = _plan_parallel(len(items), n_panels, n_jobs, "batch")
     if plan.workers <= 1:
         if plan.source not in ("user", "profile"):
             return [func(it) for it in items]
@@ -510,4 +545,4 @@ def resolve_workers(n_tasks: int, n_jobs: int | str | None = "auto", max_cap: in
     :func:`plan_parallel` and :func:`case_executor`, which also set the
     kernel threads of each worker.
     """
-    return min(plan_parallel(n_tasks, None, n_jobs).workers, max(1, max_cap))
+    return min(_plan_parallel(n_tasks, None, n_jobs, "batch").workers, max(1, max_cap))

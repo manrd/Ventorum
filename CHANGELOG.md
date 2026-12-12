@@ -122,6 +122,14 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Tune independent cases through `run_cases`. Store a separate worker plan
+  for sweeps on one lattice. Limit automatic plans to the process affinity
+  mask and the Numba thread limit.
+- Include the GPU name in the machine fingerprint. Ventorum now ignores
+  old profiles and gives a reminder to retune once on a quiet machine.
+- Generate the README quick start, flight examples, 3D panel yaw damping
+  and spanwise convergence values with `validation/document_numbers.py`.
+  Use `--check` to detect stale results.
 - Reject unknown Ventorum-2D polar options before checking their values.
   Only the flap solver accepts the continuation step.
 - Accept `double` and `float` again as batch precision names for float64 and float32.

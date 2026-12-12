@@ -53,6 +53,8 @@ def test_bad_batch_thread_count_gives_none(monkeypatch, bad):
 
 @pytest.mark.parametrize("good, expected", [(2, 2), ("3", 3), (2.7, 2)])
 def test_valid_counts_are_unchanged(monkeypatch, good, expected):
+    # Test the conversion on a machine where all these counts fit.
+    monkeypatch.setattr(parallel, "cpu_cores", lambda: 8)
     fake = _profile_with({"single": {cls: {"threads": good} for cls in ("small", "medium", "large")},
                           "batch_threads": {"vlm": {cls: good for cls in ("small", "medium", "large")}}})
     monkeypatch.setattr(profile, "active_profile", lambda: fake)

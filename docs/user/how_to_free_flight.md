@@ -25,7 +25,14 @@ The inertial frame is the mean-flight frame. It translates at the constant mean 
 
 ## Trim the mean state
 
-The march starts impulsively: there is no wake at t = 0, and the starting wake forms over the first chord lengths of travel. The load at t = 0 is therefore not the steady load. For the aircraft and settings in `examples/15_free_flight.py` at alpha = 4 deg with 8 chordwise panels, CL is 0.092 at t = 0 and the steady CL is 0.320. Do not trim with `initial_force_imbalance_body`: it cancels the load at t = 0 only.
+The march starts impulsively: there is no wake at t = 0, and the starting wake forms over the first chord lengths of travel. The load at t = 0 is therefore not the steady load.
+
+:::{include} ../_measured.inc
+:start-after: <!-- start-load:start -->
+:end-before: <!-- start-load:end -->
+:::
+
+Do not trim with `initial_force_imbalance_body`: it cancels the load at t = 0 only.
 
 To trim the mean state, use the steady imbalance. `steady_force_imbalance_body` and `steady_moment_imbalance_body` are the steady load of the mean state plus the weight, about the centre of gravity, in body axes, without thrust. With the default impulsive start, the steady load is the steady vortex-lattice load with induced drag `CDi`. The force excludes profile drag. The moment also excludes the moment of profile drag, for every moment reference, so the force and the moment describe one load. The separate steady result `res.base` retains the full section loads. With `initial_wake="steady"`, it is the steady load of the ring march itself at t = 0, so the trim is exact for that march; a small drift from the far end of the finite starting wake remains (a longer `initial_wake_length` makes it smaller). Use the same `initial_wake` in the probe run and in the trimmed run. A constant thrust equal to minus these values trims the mean state:
 
@@ -120,4 +127,9 @@ With `condition.h` set, the mean state is over flat ground. When a wing, flap or
 - Use at least 8 chordwise panels for the unsteady pitching moment; fewer panels give a trust warning.
 - The wake is prescribed: it convects with the free stream plus the gust, with no roll-up. Only the vortex-lattice solver is supported.
 
-See `examples/15_free_flight.py` for a runnable script. On the example wing-tail aircraft (80 kg, I_yy = 24 kg m^2, V_inf = 25 m/s, alpha = 4 deg, z and pitch free, trimmed with the steady imbalance), a 2 deg sine elevator doublet gives a pitch excursion of -0.237 deg; with the pitch damper `delta = doublet + 0.10 pitch_dot` the excursion is -0.189 deg. Pass `initial_wake="steady"` to `ventorum.free_flight` if you want to run the same cases from the steady mean flow without the starting transient. The [time-domain theory chapter](../theory/unsteady_time_domain.md) gives the equations and the verification.
+:::{include} ../_measured.inc
+:start-after: <!-- free-flight:start -->
+:end-before: <!-- free-flight:end -->
+:::
+
+Pass `initial_wake="steady"` to `ventorum.free_flight` if you want to run the same cases from the steady mean flow without the starting transient. The [time-domain theory chapter](../theory/unsteady_time_domain.md) gives the equations and the verification.

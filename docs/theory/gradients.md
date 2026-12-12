@@ -485,7 +485,7 @@ unknowns, lifting lines up to 1000 unknowns). In float64, an angle error of 0.01
 one boundary condition is above the limit; float32 finds only large errors.
 
 In float32 the check above is coarse: the float32 data of `A` and `b` of the reference
-copy give a backward error of up to 2.4e-3 for a correct state, more than the 2.8e-5 of a
+copy give a backward error of up to 2.4e-3 for a correct state (measured on 2026-11-07), more than the 2.8e-5 of a
 0.01 deg angle error. So when the gradients or the production solve are in float32, a
 second check assembles `A` and `b` once in float64 from the geometry (on the device of
 the gradients), only for the check, and computes `omega` of the production circulation

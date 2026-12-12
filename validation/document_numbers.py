@@ -1,0 +1,234 @@
+"""Refresh measured values in the README and manuals on the CPU.
+
+Run ``python validation/document_numbers.py`` from the repository root.
+Add ``--check`` to report stale output without changing the files.
+The examples stop before plotting. The script runs no tuner, timing
+comparison or external solver.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import math
+import os
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+
+import ventorum as vt
+from ventorum import gpu
+from ventorum.core.axes import rotation_body_to_stability
+from ventorum.solvers.factory import make_solver
+from ventorum.solvers.rate_derivatives import rate_axes_transform
+from ventorum.utils.parallel import blas_single_thread
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def quick_start() -> str:
+    """Return the printed output of the README wing at 4 deg and 50 m/s."""
+    wing = vt.LiftingSurface(name="Wing", semi_span=4.0, sections=[
+        vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0),
+    ])
+    result = vt.analyze(wing, alpha_deg=4.0, V_inf=50.0,
+                        settings=vt.SolverSettings(solver_type="vlm", n_panels=24, n_chord=4))
+    totals = result.totals
+    return "\n".join([
+        f"CL = {totals.CL:.4f}, CDi = {totals.CDi:.6f}",
+        f"Converged: {result.converged}",
+        totals.trust.summary_str(),
+        *totals.trust.warnings,
+    ])
+
+
+def update_readme(text: str, output: str) -> str:
+    """Replace only the marked quick-start output. Refuse ambiguous markers."""
+    start = "<!-- quickstart-output:start -->"
+    end = "<!-- quickstart-output:end -->"
+    if text.count(start) != 1 or text.count(end) != 1 or text.index(start) > text.index(end):
+        raise ValueError("Expected one ordered pair of quickstart-output markers.")
+    return text[:text.index(start) + len(start)] + f"\n```text\n{output}\n```\n" + text[text.index(end):]
+
+
+def _example(name: str, count: int):
+    """Run the example and collect the actual histories before it rounds the summaries."""
+    path = ROOT / "examples" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    results = []
+
+    class Complete(Exception):
+        """Stop before the unused descent case and the plots."""
+
+    def collect(title, result):
+        results.append(result)
+        if len(results) == count:
+            raise Complete
+
+    module._print_summary = collect
+    try:
+        with blas_single_thread():
+            module.main()
+    except Complete:
+        return module, results
+    raise ValueError(f"Expected {count} histories from {path.name}.")
+
+
+def _flight_examples() -> dict[str, str]:
+    """Return the lift, moment and pitch excursions [deg] of the two flight examples."""
+    _, (pitch, gust, shear) = _example("14_time_response", 3)
+    flight, (free, damped) = _example("15_free_flight", 2)
+    return {
+        "time-response": (
+            "In `examples/14_time_response.py`, the flapped wing has aspect ratio 6, "
+            "`n_panels=6, n_chord=8`, `V_inf = 25 m/s` and `alpha = 3 deg`. "
+            f"With pitch and flap motion, `CL` ranges from {min(pitch.CL):.3f} to {max(pitch.CL):.3f} "
+            f"and `Cm` ranges from {min(pitch.Cm):.3f} to {max(pitch.Cm):.3f}. "
+            f"The 2 m/s 1-cosine gust gives a peak `CL` of {max(gust.CL):.3f}. "
+            f"The logarithmic headwind shear at `h/c = 0.6` gives a peak `CL` of {max(shear.CL):.3f}."
+        ),
+        "start-load": (
+            f"For the aircraft in `examples/15_free_flight.py` at alpha = {math.degrees(flight.ALPHA):g} deg "
+            f"with 8 chordwise panels, CL is {free.CL[0]:.3f} at t = 0 and the steady CL is {free.base.totals.CL:.3f}."
+        ),
+        "free-flight": (
+            f"In `examples/15_free_flight.py`, the wing-tail aircraft has a mass of {flight.MASS:g} kg "
+            f"and I_yy = {flight.INERTIA[1, 1]:g} kg m^2. It flies at {flight.V_INF:g} m/s "
+            f"and alpha = {math.degrees(flight.ALPHA):g} deg with z and pitch free. "
+            f"With steady trim, a {math.degrees(flight.DOUBLET_AMPLITUDE):g} deg sine elevator doublet "
+            f"gives a minimum pitch of {math.degrees(min(free.pitch)):.3f} deg. "
+            f"With the pitch damper `delta = doublet + {flight.PITCH_DAMPER_GAIN:.2f} pitch_dot`, "
+            f"the minimum is {math.degrees(min(damped.pitch)):.3f} deg."
+        ),
+    }
+
+
+def _yaw_rates(aircraft, condition, settings) -> tuple[float, float]:
+    """Return near-field and Trefftz yaw damping [-] in stability axes.
+
+    Use the central differences of tests/test_panel3d_rotation_pressure.py.
+    The body rates are in rad/s. The step is in units of 2 V / b.
+    """
+    step = 0.01
+    rate = step * 2.0 * condition.V_inf / aircraft.b_ref
+
+    def solve(p, r):
+        state = replace(condition, p=p * rate, r=r * rate)
+        return vt.analyze(aircraft, condition=state, settings=settings).totals
+
+    # Rotate the body derivatives, including the roll moment and roll rate.
+    matrix = np.zeros((6, 3))
+    for column, p, r in ((0, 1, 0), (2, 0, 1)):
+        pos, neg = solve(p, r), solve(-p, -r)
+        matrix[3, column] = (pos.Cl - neg.Cl) / (2 * step)
+        matrix[5, column] = (pos.Cn - neg.Cn) / (2 * step)
+    rotation = rotation_body_to_stability(condition.alpha)
+    near = rate_axes_transform(matrix, rotation, aircraft.b_ref, aircraft.c_ref)[5, 2]
+    # Cn_trefftz is already in stability axes. Apply a pure stability yaw rate.
+    p, r = -math.sin(condition.alpha), math.cos(condition.alpha)
+    far = (solve(p, r).Cn_trefftz - solve(-p, -r).Cn_trefftz) / (2 * step)
+    return near, far
+
+
+def _yaw_damping() -> str:
+    """Compare yaw damping [-] at 4 deg on the NACA 0012 wing of span 8 m."""
+    wing = vt.LiftingSurface(semi_span=4.0, sections=[
+        vt.WingSection(eta, 1.0, x_le=-0.25, shape="0012") for eta in (0.0, 1.0)
+    ])
+    aircraft = vt.Aircraft(surfaces=[wing])
+    aircraft.compute_reference_values()
+    condition = vt.FlightCondition(V_inf=30.0, alpha=math.radians(4.0))
+    lattice = vt.SolverSettings(solver_type="vlm", n_panels=40, n_chord=8)
+    vlm_near, vlm_far = _yaw_rates(aircraft, condition, lattice)
+    rates = {}
+    for span, chord in ((16, 16), (24, 24), (32, 32), (16, 32)):
+        settings = vt.SolverSettings(solver_type="panel3d", n_panels=span, n_chord=chord, panel_backend="numba")
+        rates[span, chord] = _yaw_rates(aircraft, condition, settings)
+    near, far = rates[16, 16]
+    return (
+        f"The near-field stability $C_{{n_r}}$ is {near:.6f} on the 16 x 16 mesh and {vlm_near:.6f} "
+        "on the 40 x 8 vortex lattice (a known limit, marked `xfail` in `tests/test_panel3d_rotation_pressure.py`). "
+        f"With chord refinement it is {rates[24, 24][0]:.6f} on 24 x 24, {rates[32, 32][0]:.6f} on 32 x 32 "
+        f"and {rates[16, 32][0]:.6f} on 16 x 32. The far-field value from `Cn_trefftz` does not use the surface "
+        f"gradient. It is {far:.6f} on 16 x 16, {rates[24, 24][1]:.6f} on 24 x 24 and {rates[32, 32][1]:.6f} on 32 x 32. "
+        f"On 16 x 16 its magnitude exceeds the lattice near-field value by {100 * (far / vlm_near - 1):.1f} % "
+        f"and the lattice far-field value by {100 * (far / vlm_far - 1):.1f} %."
+    )
+
+
+def _span_convergence() -> str:
+    """Return Trefftz induced drag [-] and the observed orders at 4 deg."""
+    condition = vt.FlightCondition(alpha=math.radians(4.0))
+    rows = ["| wing | $C_{Di}$, 8 / 16 / 32 / 64 panels | observed order |", "| --- | --- | --- |"]
+    for name, span, sweep, taper in (
+        ("rectangular, AR 8", 8.0, 0.0, 1.0),
+        ("swept 30 deg, AR 5", 5.0, 30.0, 1.0),
+        ("tapered 0.5, AR 8", 1.0, 0.0, 0.5),
+    ):
+        root = 1.0 if taper == 1 else 2 * span / (8 * (1 + taper))
+        sections = [
+            vt.WingSection(eta, chord, x_le=-0.25 * chord if taper != 1 else None, shape="0012")
+            for eta, chord in ((0.0, root), (1.0, root * taper))
+        ]
+        wing = vt.LiftingSurface(semi_span=span / 2, sweep_le=math.radians(sweep), sections=sections)
+        aircraft = vt.Aircraft(surfaces=[wing])
+        aircraft.compute_reference_values()
+        drag = []
+        for count in (8, 16, 32, 64):
+            settings = vt.SolverSettings(solver_type="panel3d", n_panels=count, n_chord=16,
+                                         panel_kutta="morino", panel_backend="numba")
+            drag.append(make_solver("panel3d").solve(aircraft, condition, settings).totals.CDi)
+        increments = np.diff(drag)
+        orders = np.log2(increments[:-1] / increments[1:])
+        values = " / ".join(f"{value:.7f}" for value in drag)
+        rows.append(f"| {name} | {values} | {orders[0]:.2f}, {orders[1]:.2f} |")
+    return "\n".join(rows)
+
+
+def measurements() -> dict[str, str]:
+    """Return the sections of the manual include file."""
+    return {**_flight_examples(), "yaw-damping": _yaw_damping(), "span-convergence": _span_convergence()}
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Write the two outputs or return a nonzero status if they differ."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true", help="compare only")
+    args = parser.parse_args(argv)
+    readme = ROOT / "README.md"
+    include = ROOT / "docs" / "_measured.inc"
+    device = gpu.get_device()
+    disabled = os.environ.get("VENTORUM_DISABLE_AUTOTUNE")
+    try:
+        gpu.set_device("cpu")
+        os.environ["VENTORUM_DISABLE_AUTOTUNE"] = "1"
+        updated = update_readme(readme.read_text(encoding="utf-8"), quick_start())
+        sections = measurements()
+    finally:
+        if disabled is None:
+            os.environ.pop("VENTORUM_DISABLE_AUTOTUNE", None)
+        else:
+            os.environ["VENTORUM_DISABLE_AUTOTUNE"] = disabled
+        gpu.set_device(device)
+    blocks = ["<!-- Generated by validation/document_numbers.py. -->"]
+    for key, body in sections.items():
+        blocks.append(f"<!-- {key}:start -->\n{body}\n<!-- {key}:end -->")
+    stale = False
+    for path, text in ((include, "\n\n".join(blocks) + "\n"), (readme, updated)):
+        name = path.relative_to(ROOT).as_posix()
+        if path.exists() and path.read_text(encoding="utf-8") == text:
+            print(f"Current {name}")
+        elif args.check:
+            print(f"Stale {name}")
+            stale = True
+        else:
+            path.write_text(text, encoding="utf-8", newline="\n")
+            print(f"Updated {name}")
+    return int(stale)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

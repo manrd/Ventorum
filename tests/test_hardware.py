@@ -35,7 +35,8 @@ def test_profile_is_used_only_on_its_own_machine(config_dir):
     assert prof.active_profile() is not None
     assert par.plan_parallel(8, 100).source == "profile"
     prof.save_profile(_profile("another-machine"))
-    assert prof.active_profile() is None
+    with pytest.warns(RuntimeWarning, match="retune"):
+        assert prof.active_profile() is None
     assert par.plan_parallel(8, 100).source == "default"
 
 
@@ -58,7 +59,7 @@ def test_disabled_tuner_refuses_before_measurements(config_dir, monkeypatch, cap
     assert not prof.profile_path().exists()
 
 
-def test_tuner_scans_the_gpu_without_changing_the_fingerprint(config_dir, monkeypatch):
+def test_tuner_and_profile_check_use_the_same_gpu(config_dir, monkeypatch):
     from ventorum.hardware import detector, tuner
 
     monkeypatch.setattr(detector, "_detect_gpu_capabilities", lambda: {

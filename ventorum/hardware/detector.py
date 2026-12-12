@@ -3,7 +3,7 @@
 
 Scans the CPU, the memory and the GPUs of the machine, and makes a
 fingerprint: a hash of the operating system, the machine identifier, the CPU,
-the core count and the memory. Ventorum uses the fingerprint to check that a
+the core count, the memory and the GPU name. Ventorum checks that a
 stored tuning profile belongs to this machine. The raw machine identifier and
 the computer name are not stored anywhere; only the hash is.
 
@@ -337,8 +337,7 @@ def generate_fingerprint(
         Total system RAM. Bucketed to nearest whole GB to prevent false
         mismatches from dynamic OS memory reservations.
     gpu_name : str or None, optional
-        GPU name to include in the hash. Both machine scans and profile
-        checks omit this argument. They always hash "none" for the GPU.
+        Name of the detected GPU, or None if no GPU was found.
 
     Returns
     -------
@@ -353,7 +352,9 @@ def generate_fingerprint(
         "cpu_processor": cpu_processor.strip(),
         "logical_cores": int(logical_cores),
         "ram_gb": int(ram_bucket),
-        "gpu": (gpu_name or "none").strip().lower(),
+        # The previous "gpu" field was always "none". Change the key so a
+        # CPU-only machine also discards the old sweep-based batch plan.
+        "gpu_name": gpu_name.strip().lower() if gpu_name else None,
     }
     raw_str = json.dumps(canonical, sort_keys=True)
     return hashlib.sha256(raw_str.encode("utf-8")).hexdigest()[:32]
@@ -362,9 +363,8 @@ def generate_fingerprint(
 def scan_hardware(detect_gpu: bool = True) -> HardwareInfo:
     """Scan the machine and return a :class:`HardwareInfo`.
 
-    The fingerprint uses the CPU, the memory, the operating system and the
-    machine identifier only, so it is cheap to compute at each start (no GPU
-    library is imported). With ``detect_gpu=False`` the GPU fields are empty.
+    With ``detect_gpu=False`` the GPU fields are empty. The fingerprint
+    then describes a machine without a GPU. Use the full scan for tuning.
     """
     sys_name = platform.system()
     sys_release = platform.release()
@@ -388,6 +388,7 @@ def scan_hardware(detect_gpu: bool = True) -> HardwareInfo:
         cpu_processor=cpu_proc,
         logical_cores=log_cores,
         total_ram_gb=ram_gb,
+        gpu_name=gpu_data["name"],
     )
 
     return HardwareInfo(
@@ -414,7 +415,7 @@ def scan_hardware(detect_gpu: bool = True) -> HardwareInfo:
 
 
 def get_machine_fingerprint() -> str:
-    """Return the fingerprint of this machine (no GPU library is imported)."""
+    """Return the current fingerprint with the same GPU name as a full scan."""
     # Physical cores and the other display fields do not enter the hash.
     # Do not query them here: the Windows core query starts PowerShell.
     sys_name = platform.system()
@@ -428,4 +429,5 @@ def get_machine_fingerprint() -> str:
         cpu_processor=cpu_proc,
         logical_cores=log_cores,
         total_ram_gb=ram_gb,
+        gpu_name=_detect_gpu_capabilities()["name"],
     )
