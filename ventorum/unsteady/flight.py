@@ -200,8 +200,9 @@ class FreeFlightResult:
         gravity [N m] of the steady load of the mean state, without thrust,
         in the inertial frame, shape ``(3,)``. With
         ``initial_wake="impulsive"`` the steady load is the steady
-        vortex-lattice load with induced drag ``CDi``. For a moment reference
-        above or below z = 0 m, it also excludes the profile-drag moment.
+        vortex-lattice load with induced drag ``CDi``. For every moment
+        reference it also excludes the profile-drag moment, so the force
+        and the moment describe one load, as in the ring march.
         With ``initial_wake="steady"`` it is the steady load of the
         ring march itself: the ``t = 0`` load at the mean pose with the
         steady starting wake. The two differ by the model difference between
