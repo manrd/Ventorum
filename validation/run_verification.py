@@ -746,10 +746,13 @@ def case_panel2d_karman_trefftz() -> str:
     rows = []
     for i, a in enumerate(alphas):
         _, cl_ex = karman_trefftz_solution(center, tau, n_points=201, alpha_deg=a)
-        e_cl = res.Cl[i] / cl_ex - 1.0
-        e_p = res.Cl_pressure[i] / res.Cl[i] - 1.0
-        rows.append([f"{a:g}", f"{cl_ex:.5f}", f"{res.Cl[i]:.5f}", pct(e_cl), verdict(abs(e_cl) < 1e-3),
-                     pct(e_p), verdict(abs(e_p) < 1e-2)])
+        pressure, circulation = res.Cl_pressure[i], res.Cl_circulation[i]
+        e_p = pressure / cl_ex - 1.0
+        e_c = circulation / cl_ex - 1.0
+        e_ratio = pressure / circulation - 1.0
+        rows.append([f"{a:g}", f"{cl_ex:.5f}", f"{pressure:.5f}", pct(e_p), verdict(abs(e_p) < 1e-3),
+                     f"{circulation:.5f}", pct(e_c), verdict(abs(e_c) < 1e-3),
+                     pct(e_ratio), verdict(abs(e_ratio) < 1e-2)])
     rows_cp = []
     errs = []
     levels = (100, 200, 400)
@@ -770,11 +773,12 @@ def case_panel2d_karman_trefftz() -> str:
          "Aerodynamics, 4th ed., 1958; Katz and Plotkin, Low-Speed Aerodynamics, 2nd ed., 2001, section "
          "6.6). Evaluation in `ventorum.reference.karman_trefftz`.", "",
          "Circle center (-0.07, 0.04), trailing-edge angle tau = 10 deg, inviscid 2D panel solver "
-         "(`ventorum.panel2d.solver.solve_inviscid`) on the exact section nodes. Cl_pressure is the lift "
-         "from the integrated surface pressure. Limits: Cl within 0.1 % of exact, Cl_pressure within 1 % "
-         "of Cl.", "",
-         table(["alpha [deg]", "Cl exact", "Cl (200 panels)", "error", "check", "Cl_pressure vs Cl",
-                "check"], rows), "",
+         "(`ventorum.panel2d.solver.solve_inviscid`) on the exact section nodes with 200 panels. "
+         "Cl_pressure comes from the surface pressure integral. Cl_circulation comes from the total "
+         "circulation. Each lift must be within 0.1 % of the exact lift. The ratio of pressure lift "
+         "to circulation lift must be within 1 % of unity.", "",
+         table(["alpha [deg]", "Cl exact", "Cl_pressure", "pressure error", "check", "Cl_circulation",
+                "circulation error", "check", "Cl_pressure / Cl_circulation - 1", "check"], rows), "",
          "Largest Cp error at the nodes, alpha = 4 deg, all nodes except the trailing-edge node. At a sharp "
          "trailing edge of angle tau the exact speed is zero, but it rises as r^(tau / (2 pi - tau)) with "
          "the distance r from the edge, so the node values next to the edge converge to it far too slowly for "

@@ -40,7 +40,7 @@ from ventorum.aero.system import (
     side_direction,
 )
 from ventorum.aero.vortex import HorseshoeSet, influence_matrix, velocity_tensor_unknowns
-from ventorum.core.datatypes import FlightCondition
+from ventorum.core.datatypes import FlightCondition, TabulatedAirfoil
 from ventorum.core.errors import ValidityError
 from ventorum.core.trust import check_mach_scope
 from ventorum.geometry.lattice import VortexLattice, section_cl, section_cl_slope
@@ -895,22 +895,36 @@ def solve_llt_nonlinear(
     # One airfoil on all strips (the usual case): no gather and scatter.
     single_af = groups[0][0] if len(groups) == 1 and groups[0][1].size == umap.n else None
 
+    # The lifting line matches the strip circulation to the section lift.
+    # A polar that also holds the circulation lift (Ventorum-2D) gives that
+    # lift here, in free air and in ground effect, so that the circulation
+    # is matched with circulation (as in the viscous coupling).
+    def _circ(af) -> bool:
+        return isinstance(af, TabulatedAirfoil) and af.has_circulation_lift
+
+    def _cl(af, alpha):
+        return np.asarray(af.Cl_circulation(alpha), dtype=float) if _circ(af) else section_cl(af, alpha)
+
+    def _dcl(af, alpha):
+        return (np.asarray(af.Cl_circulation_slope(alpha), dtype=float) if _circ(af)
+                else section_cl_slope(af, alpha))
+
     def section_cl_all(alpha: np.ndarray) -> np.ndarray:
         if single_af is not None:
-            return section_cl(single_af, alpha)
+            return _cl(single_af, alpha)
         cl = np.empty_like(alpha)
         for af, idx in groups:
-            cl[idx] = section_cl(af, alpha[idx])
+            cl[idx] = _cl(af, alpha[idx])
         return cl
 
     def cl_and_slope(alpha: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         if single_af is not None:
-            return section_cl(single_af, alpha), section_cl_slope(single_af, alpha)
+            return _cl(single_af, alpha), _dcl(single_af, alpha)
         cl = np.empty_like(alpha)
         dcl = np.empty_like(alpha)
         for af, idx in groups:
-            cl[idx] = section_cl(af, alpha[idx])
-            dcl[idx] = section_cl_slope(af, alpha[idx])
+            cl[idx] = _cl(af, alpha[idx])
+            dcl[idx] = _dcl(af, alpha[idx])
         return cl, dcl
 
     onset = llt_onset(lattice, umap, condition, ref_point)

@@ -42,8 +42,9 @@ Lift definitions: in ground effect a section has a pressure (force) lift
 and a circulation lift ``2 Gamma / c``, and they differ near a wall
 (Coulliette and Plotkin 1996). ``Cl`` holds the lift that the source
 reports. The optional array ``Cl_circulation`` holds the circulation lift
-when every source polar of the table gives it (the in-house 2D solver in
-ground effect). It is interpolated like ``Cl``.
+when every converged source polar gives it. It is interpolated like ``Cl``.
+Ventorum-2D supplies both arrays in free air and in ground effect. Its
+``Cl`` is always the pressure lift.
 
 Sources: Drela, M., 1989, XFOIL: An analysis and design system for low
 Reynolds number airfoils; Abbott, I. H. and Von Doenhoff, A. E., 1959,
@@ -62,7 +63,9 @@ import inspect
 import json
 import operator
 import os
+import re
 import threading
+import warnings
 import zipfile
 import zlib
 from dataclasses import dataclass, field
@@ -78,6 +81,10 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from ventorum.aero.polar_source import SectionPolarSource
+
+
+#: First Ventorum-2D solver revision that reports pressure lift in free air.
+_FREE_AIR_PRESSURE_REVISION = ("2026-12-12", 1)
 
 
 def _axis(values: Sequence[float] | np.ndarray, name: str) -> np.ndarray:
@@ -127,9 +134,8 @@ class PolarTable:
     Cl_circulation : np.ndarray or None
         Circulation lift coefficients ``2 Gamma / (V c)`` [-], the shape
         of ``Cl`` (optional). None means that the table gives no
-        circulation lift. In ground effect ``Cl`` is then the lift that
-        the source reports (for the in-house 2D solver, the pressure
-        lift).
+        circulation lift. ``Cl`` holds the lift that the source reports
+        (for Ventorum-2D, the pressure lift at all heights).
 
     Notes
     -----
@@ -471,6 +477,12 @@ class PolarTable:
         PolarTable
             The stored table.
 
+        Warns
+        -----
+        UserWarning
+            If an old Ventorum-2D free-air table stores circulation lift
+            in Cl. The reader keeps the stored coefficients.
+
         Raises
         ------
         ValueError
@@ -478,9 +490,21 @@ class PolarTable:
             a valid table.
         """
         try:
-            return cls._read_npz(path)
+            table = cls._read_npz(path)
         except (OSError, EOFError, TypeError, ValueError, zipfile.BadZipFile, zlib.error) as exc:
             raise ValueError(f"Cannot read polar table {path}: {exc}.") from exc
+        info = table.source_info
+        if (table.h_over_c is None and table.Cl_circulation is None
+                and info.get("source") == "Ventorum2DPolarSource"):
+            # The version string also contains the package version and a fingerprint.
+            match = re.search(r"\bsolver revision (\d{4}-\d{2}-\d{2})\.(\d+)(?:,|$)", str(info.get("version")))
+            if match and (match[1], int(match[2])) < _FREE_AIR_PRESSURE_REVISION:
+                warnings.warn(
+                    f"This free-air table from Ventorum-2D solver revision {match[1]}.{match[2]} "
+                    "stores circulation lift in Cl. Rebuild the table to use pressure lift in Cl.",
+                    UserWarning, stacklevel=2,
+                )
+        return table
 
     @classmethod
     def _read_npz(cls, path: str | Path) -> PolarTable:
@@ -941,8 +965,8 @@ def build_polar_table(
     PolarTable
         The built table, with NaN where the source did not converge.
         ``Cl_circulation`` is set when every converged source polar
-        gives the circulation lift (the in-house 2D solver in ground
-        effect), else it is None.
+        gives the circulation lift (as Ventorum-2D does in free air
+        and in ground effect), else it is None.
         ``source_info`` holds the source name, the section, the options
         (the options of ``source.describe()`` when the source has that
         method, plus ``x_hinge``, ``y_hinge`` and ``h_over_c``) and the

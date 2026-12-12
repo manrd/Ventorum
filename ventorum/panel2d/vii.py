@@ -470,6 +470,35 @@ def _forced_interval(setup: CaseSetup, side: int, nodes_idx):
     return None, 2.0
 
 
+def _failed_trip_note(setup: CaseSetup, result: NewtonResult) -> str | None:
+    """Identify a low Re_theta [-] at a forced transition in a failed iterate.
+
+    Interpolate theta [m] and ue [-] as in the transition residual. In
+    the turbulent H* relation of M. Drela and M. B. Giles (1987), eq. (18),
+    the coefficient of the branch below H0 changes sign at low Re_theta.
+    This is a diagnostic only. It sets no limit on the trip or the solve.
+    """
+    if result.state is None or result.ue is None or min(setup.xtr) >= 1.0:
+        return None
+    st = result.state
+    trips = []
+    for side, nodes in enumerate(_sides(setup, st)):
+        j, w = _forced_interval(setup, side, nodes)
+        if j is None or j != st.itr[side] or j + 1 >= len(nodes):
+            continue
+        a, b = nodes[j:j + 2]
+        theta = st.x[a, 0] + w * (st.x[b, 0] - st.x[a, 0])
+        ue = result.ue[a] + w * (result.ue[b] - result.ue[a])
+        rt = ue * theta * setup.re_l
+        if 0 < rt and 0.165 * np.sqrt(rt) <= 1.6:
+            name = ("upper", "lower")[side]
+            trips.append(f"{name} side at x/c = {setup.xtr[side]:g} (Re_theta = {rt:.3g})")
+    if not trips:
+        return None
+    return (f"The last iterate has low Re_theta at forced transition on the {' and '.join(trips)}. "
+            "The turbulent H* closure can prevent convergence here. Try a trip farther downstream")
+
+
 def _third_turbulent(setup: CaseSetup, st: CaseState):
     """Return the stations whose third variable is sqrt(Ctau) (turbulent and wake)."""
     up, lo = _sides(setup, st)
@@ -2092,7 +2121,7 @@ def case_outputs(setup: CaseSetup, st: CaseState, ue: np.ndarray, x_ref=None) ->
     Returns
     -------
     dict
-        Cl, Cl_pressure, Cd (Squire-Young at the wake end), Cd_friction,
+        Cl (surface pressure), Cl_pressure, Cl_circulation, Cd (Squire-Young at the wake end), Cd_friction,
         Cd_pressure, Cm, transition x/c per side, the transition fraction
         per side (``transition_fraction``: the unclipped position of the
         transition point in its interval, 0 at the upstream station and 1 at
@@ -2165,7 +2194,8 @@ def case_outputs(setup: CaseSetup, st: CaseState, ue: np.ndarray, x_ref=None) ->
     hw = st.x[wk, 1] / (uew * thw)
     cd_sy = float(2.0 * thw[-1] * uew[-1] ** (0.5 * (hw[-1] + 5.0)) / c)
     return {
-        "Cl": float(cl_[0]),
+        "Cl": float(clp[0]),
+        "Cl_circulation": float(cl_[0]),
         "Cl_pressure": float(clp[0]),
         "Cd": cd_sy,
         "Cd_friction": cdf,

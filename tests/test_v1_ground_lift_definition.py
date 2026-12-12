@@ -4,10 +4,9 @@
 The strip lift of the lattice is a circulation lift ``2 Gamma / (V c)``. In
 ground effect a 2D section has a pressure lift and a circulation lift, and
 they differ near a wall (Coulliette and Plotkin 1996). The coupling must
-compare circulation with circulation: a ground polar that holds the
-circulation lift is read with it. These tests check that rule, the data
-path of the circulation lift (polar, table, cache, source) and that free
-air does not change.
+compare circulation with circulation whenever the polar provides it.
+These tests check that rule in free air and ground effect and the data
+path of the circulation lift (polar, table, cache, source).
 """
 
 from __future__ import annotations
@@ -242,14 +241,19 @@ def test_circulation_equal_to_cl_gives_the_same_result_without_the_note():
         assert got[key] == pytest.approx(value, rel=REL_SAME, abs=ABS_SAME), key
 
 
-def test_free_air_table_with_circulation_is_read_with_cl():
-    """In free air the residual reads Cl, also when the polar has circulation data."""
+def test_free_air_table_uses_circulation_when_available():
+    """Changing only the pressure lift must leave the lattice loads unchanged."""
     wing, cond, _, _ = _case("vlm_free_table")
-    table = _table(with_circulation=True)
-    table.Cl_circulation[...] = 0.5 * table.Cl  # never read in free air
-    res = solve_viscous(wing, cond, SolverSettings(n_panels=12, n_chord=4), table, model="vlm")
+    settings = SolverSettings(n_panels=12, n_chord=4)
+    res = solve_viscous(wing, cond, settings, _table(), model="vlm")
     assert not np.any(res.details["strip_circulation_lift"])
     assert res.totals.CL == pytest.approx(_BEFORE["vlm_free_table"]["CL"], rel=REL_SAME, abs=ABS_SAME)
+    table = _table(with_circulation=True)
+    table.Cl *= 0.5
+    coupled = solve_viscous(wing, cond, settings, table, model="vlm")
+    assert coupled.converged
+    assert np.all(coupled.details["strip_circulation_lift"])
+    assert _summary(coupled) == pytest.approx(_summary(res), rel=REL_SAME, abs=ABS_SAME)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -330,7 +334,7 @@ def test_table_interpolates_cl_circulation_like_cl(tmp_path):
 def _fake_result(alpha_deg, height):
     alphas = np.atleast_1d(np.asarray(alpha_deg, dtype=float))
     cl = 2.0 * np.pi * np.radians(alphas)
-    shift = 0.0 if height is None else 0.05 / float(height)
+    shift = 0.001 if height is None else 0.05 / float(height)
     return SimpleNamespace(alpha=alphas, Cl=cl - shift, Cl_circulation=cl + shift, Cd=np.full(alphas.shape, 0.01),
                            Cm=np.zeros(alphas.shape), converged=np.ones(alphas.shape, dtype=bool))
 
@@ -349,10 +353,12 @@ def fake_2d(monkeypatch):
     return calls
 
 
-def test_ventorum2d_source_stores_the_circulation_lift_in_ground_effect(tmp_path, fake_2d):
+def test_ventorum2d_source_stores_both_lifts_at_each_height(tmp_path, fake_2d):
     source = Ventorum2DPolarSource(cache=PolarCache(tmp_path))
     free = source.polar("naca 0012", 1e6, [0.0, 4.0])
-    assert free.Cl_circulation_data is None
+    free_ref = _fake_result([0.0, 4.0], None)
+    np.testing.assert_array_equal(free.Cl_data, free_ref.Cl)
+    np.testing.assert_array_equal(free.Cl_circulation_data, free_ref.Cl_circulation)
     ground = source.polar("naca 0012", 1e6, [0.0, 4.0], height=0.25)
     ref = _fake_result([0.0, 4.0], 0.25)
     np.testing.assert_array_equal(ground.Cl_data, ref.Cl)
@@ -365,11 +371,16 @@ def test_ventorum2d_source_stores_the_circulation_lift_in_ground_effect(tmp_path
     # A table of ground polars carries the circulation lift.
     table = build_polar_table(source, "naca 0012", [1e6], [0.0, 4.0], h_over_c=[0.25, 0.5], workers=1)
     np.testing.assert_array_equal(table.Cl_circulation[0, 0, 0], ref.Cl_circulation)
-    assert build_polar_table(source, "naca 0012", [1e6], [0.0, 4.0], workers=1).Cl_circulation is None
+    free_table = build_polar_table(source, "naca 0012", [1e6], [0.0, 4.0], workers=1)
+    np.testing.assert_array_equal(free_table.Cl_circulation[0, 0], free_ref.Cl_circulation)
+    sliced = free_table.at(1e6, 0.0)
+    np.testing.assert_array_equal(sliced.Cl_data, free_ref.Cl)
+    np.testing.assert_array_equal(sliced.Cl_circulation_data, free_ref.Cl_circulation)
+    assert len(fake_2d) == 3
 
 
-def test_old_ground_cache_entry_without_circulation_is_solved_again(tmp_path, fake_2d):
-    """Regression guard: a ground entry of the older format has no circulation lift; it is a miss."""
+def test_old_cache_entry_without_circulation_is_solved_again(tmp_path, fake_2d):
+    """A cache entry without the second lift is a miss at any height."""
     cache = PolarCache(tmp_path)
     source = Ventorum2DPolarSource(cache=cache)
     source.polar("naca 0012", 1e6, [0.0, 4.0], height=0.4)
@@ -381,10 +392,13 @@ def test_old_ground_cache_entry_without_circulation_is_solved_again(tmp_path, fa
         path.write_text(json.dumps(data))
     ground = source.polar("naca 0012", 1e6, [0.0, 4.0], height=0.4)
     assert len(fake_2d) == 3 and ground.Cl_circulation_data is not None
-    source.polar("naca 0012", 1e6, [0.0, 4.0])  # a free-air entry stays a hit
-    assert len(fake_2d) == 3
+    free = source.polar("naca 0012", 1e6, [0.0, 4.0])
+    assert len(fake_2d) == 4 and free.Cl_circulation_data is not None
     source.polar("naca 0012", 1e6, [0.0, 4.0], height=0.4)  # the new entry is a hit
-    assert len(fake_2d) == 3
+    assert len(fake_2d) == 4
+    again = source.polar("naca 0012", 1e6, [0.0, 4.0])
+    assert len(fake_2d) == 4
+    np.testing.assert_array_equal(again.Cl_circulation_data, free.Cl_circulation_data)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -691,7 +705,7 @@ def test_steep_strip_with_a_ground_source_reads_free_air(tmp_path, fake_2d):
     res, texts = _steep_case(60.5, Ventorum2DPolarSource(cache=PolarCache(tmp_path)))
     assert res.converged
     assert fake_2d and all(call.get("height") is None for call in fake_2d)
-    assert not np.any(res.details["strip_circulation_lift"])
+    assert np.all(res.details["strip_circulation_lift"])
     np.testing.assert_allclose(res.details["lift_slope_section"], _free_air_slope(60.5), rtol=1e-12)
     n_ind = int(np.sum(res.details["lattice"].strip_is_right))
     note = (f"{n_ind} of {n_ind} strips are steeper than 60 deg to the ground plane; "
@@ -796,3 +810,35 @@ def test_planar_strip_read_height_is_the_vertical_height_bit_for_bit():
     ground = GroundPlane(np.array([np.sin(0.07), 0.0, np.cos(0.07)]), -0.4)
     hc = ground.height(lat.qc_mid) / lat.chord
     assert np.array_equal(_polar_read_heights(lat, strips, ground, hc), hc)
+
+
+def test_nonlinear_lifting_line_matches_circulation_with_circulation():
+    """Regression: the nonlinear lifting line read the pressure lift of a polar with both lifts.
+
+    The solver matches the strip circulation to the section lift, so a polar
+    that holds the circulation lift must give the same result as a polar whose
+    Cl is that circulation lift, in free air and in ground effect.
+    """
+    import numpy as np
+
+    import ventorum as vt
+
+    a = np.radians(np.linspace(-8.0, 16.0, 25))
+    circ = 2 * np.pi * (a + np.radians(2.0)) * (1 - 0.02 * a**2)
+    both = vt.TabulatedAirfoil(name="both", alpha=a, Cl_data=0.98 * circ, Cd_data=0.01 + 0.0 * a,
+                               Cm_data=-0.05 + 0.0 * a, Cl_circulation_data=circ)
+    only = vt.TabulatedAirfoil(name="only", alpha=a, Cl_data=circ, Cd_data=0.01 + 0.0 * a,
+                               Cm_data=-0.05 + 0.0 * a)
+
+    def wing(af):
+        return vt.LiftingSurface(semi_span=4.0, sections=[vt.WingSection(0, 1.0, airfoil=af),
+                                                          vt.WingSection(1, 1.0, airfoil=af)])
+
+    st = vt.SolverSettings(n_panels=12)
+    for h in (None, 2.0):
+        cond = vt.FlightCondition(alpha=np.radians(4.0), h=h)
+        r_both = vt.analyze(wing(both), cond, st, solver="nonlinear")
+        r_only = vt.analyze(wing(only), cond, st, solver="nonlinear")
+        # Same to the convergence tolerance of the nonlinear solve (the start
+        # guess uses the fitted slope of the plain lift table).
+        assert abs(r_both.totals.CL - r_only.totals.CL) <= 1e-6 * abs(r_only.totals.CL)

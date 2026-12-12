@@ -174,6 +174,30 @@ a minor version can change a public interface.
 - The steady viscous coupling now warns that the post-stall solution can
   depend on the starting angles. It no longer recommends a change to the
   nonlinear lifting line. All trust penalties stay the same.
+- The nonlinear lifting line matches the strip circulation to the circulation
+  lift of a polar that holds it (Ventorum-2D), in free air and in ground effect,
+  as the viscous coupling does.
+- Use surface pressure for Ventorum-2D lift in free air and in ground effect.
+  This changes free-air `Cl` in both `solve_inviscid` and `solve_viscous`.
+  Both solvers and their polars keep circulation lift separately.
+  The 3D panel viscous coupling now uses inviscid pressure lift for its
+  section reference curve in free air as it already did in ground effect.
+  For a NACA 0012 with 161 points at 4 deg, the free-air reference lift
+  decreases by 0.05 %.
+- Use circulation lift when available in the lifting-line and vortex-lattice
+  viscous couplings at all heights. This restores the free-air result and
+  removes the spurious lift increment far from the ground.
+- Check both 2D lift values against the exact Karman-Trefftz solution.
+  Compare pressure lift with circulation lift in the verification report.
+- Warn when a saved Ventorum-2D free-air table records an old solver
+  revision that used circulation lift for `Cl`. Rebuild it for pressure lift.
+- Explain failed trips when the last iterate has a low momentum-thickness
+  Reynolds number at forced transition. A trip at zero remains valid.
+  If the flap solver uses up its work budget at zero deflection, the
+  message now includes the original reason for the failure.
+- Warn below a chord Reynolds number of 1e5 in viscous section solves.
+  Keep the warning for converged angles in `ventorum_airfoil_polar`.
+  Give the measured convergence counts in the Ventorum-2D manual.
 - Reject unknown Ventorum-2D polar options before checking their values.
   Only the flap solver accepts the continuation step.
 - Accept `double` and `float` again as batch precision names for float64 and float32.

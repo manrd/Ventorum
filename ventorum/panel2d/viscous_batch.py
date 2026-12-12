@@ -73,7 +73,7 @@ class ViscousCase:
     alpha : float
         Angle of attack [deg].
     Re : float
-        Reynolds number of the chord [-].
+        Reynolds number of the chord [-]. Values below 1e5 give a warning.
     mach : float
         Mach number [-]; only 0 is supported.
     ncrit : float
@@ -157,7 +157,7 @@ class ViscousBatchResult(list):
 
     @property
     def Cl(self) -> np.ndarray:
-        """Return the lift coefficients [-]."""
+        """Return the surface pressure lift coefficients [-]."""
         return self._arr("Cl")
 
     @property
@@ -367,6 +367,7 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
         length = vs._wake_in_chords(c.coordinates, p["kw"]["chord_ref"], c.wake_length)
         note = vs.warn_long_wake(length, "solve_viscous_batch")
         vs.add_note(p["rows"].values(), note)
+        vs._warn_low_re(p["rows"].values(), c.Re, "solve_viscous_batch")
         vs.warn_wake_sawtooth(p["rows"].values(), "solve_viscous_batch")
         vs.warn_transition_rule(p["rows"].values(), "solve_viscous_batch")
         for a in dict.fromkeys(float(parsed[i].alpha) for i in p["idx"]):

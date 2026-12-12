@@ -75,24 +75,19 @@ $$\alpha_{v,j} = \alpha_{e,j} + \delta_j.$$
 
 The ground plane of a condition is parallel to the free stream, so in the section frame it is tilted by the attitude of the strip. A polar with a height axis is a pitch curve: the section pitches about its quarter chord at a fixed height, with the onset parallel to the ground. The vortex-lattice section is linear in the angle (small angles) and keeps the image positions of the attitude. Its line therefore has the value of the section at its own attitude, but its slope is the slope at a fixed ground line, not the slope of the pitch curve. An identity polar from a converged flat-plate pitch curve thus leaves a small correction that is proportional to the downwash of the strip; it converges to a small value when the mesh is refined. The thick-surface coupling inverts the pitch curve itself (see "The thick section reference" below).
 
-### Lift definitions in ground effect
+### Lift definitions in free air and ground effect
 
-A 2D section near a wall has two lift coefficients. The circulation lift is $C_{l,\Gamma} = 2\Gamma/(V_\infty c)$, from the total circulation $\Gamma$ of the section. The pressure lift $C_{l,p}$ is the integral of the surface pressure: it is the force on the section. In free air the Kutta-Joukowski relation makes the two equal for a single section. Near a wall it does not give the force from the total circulation, and the two differ (Coulliette and Plotkin 1996, eq. 30). Ventorum-2D reports $C_{l,p}$ as `Cl` in ground effect and keeps $C_{l,\Gamma}$ as `Cl_circulation` (see [](panel2d.md)).
+The circulation lift is $C_{l,\Gamma} = 2\Gamma/(V_\infty c)$, from the total circulation $\Gamma$ of the section. The pressure lift $C_{l,p}$ comes from the surface pressure integral. The two can differ in a discrete solution or with boundary-layer displacement, even in free air. Near a wall the total circulation alone does not give the force (Coulliette and Plotkin 1996, eq. 30). Ventorum-2D reports $C_{l,p}$ as `Cl` and keeps $C_{l,\Gamma}$ as `Cl_circulation` at all heights (see [](panel2d.md)).
 
-**The 2D lift coefficient of a polar.** The lift of a section polar has one of two definitions:
+`Ventorum2DPolarSource` stores circulation lift in `TabulatedAirfoil.Cl_circulation_data`.
+`build_polar_table` stores it in `PolarTable.Cl_circulation`.
+`PolarTable.at` interpolates it separately from `Cl`.
 
-- A free-air polar gives the circulation lift as `Cl`. In free air the circulation lift and the pressure lift are equal, so this `Cl` is also the pressure lift.
-- A ground polar (a polar with the ground height) gives the pressure lift as `Cl` and, when its source has it, the circulation lift as `Cl_circulation`.
-- The vortex-lattice and lifting-line couplings use the circulation lift in ground effect: they read `Cl_circulation` when the ground polar has it, and `Cl` with a trust note when it does not. In free air they read `Cl`. The thick-surface coupling (`model="panel3d"`) reads `Cl`, the pressure lift, also in ground effect (see the list below).
-
-The coupling uses these definitions:
-
-- **Residual: circulation with circulation.** The strip lift $C_{l,\text{inv},j} = 2\Gamma_j/(V_\infty c_j)$ of the lattice is a circulation lift. The section relation $(a_j, \alpha_{0,j})$ of a vortex-lattice strip with images, and the ground factor $\kappa_j$ of the flap shift, also come from sums of circulations. On a strip whose polar holds the ground height, the residual therefore reads the circulation lift of the polar, $C_{l,\Gamma,\text{visc}}$, and its slope in the Jacobian. A ground polar of Ventorum-2D has it: `Ventorum2DPolarSource` stores it in `TabulatedAirfoil.Cl_circulation_data`, `build_polar_table` stores it in `PolarTable.Cl_circulation`, and `PolarTable.at` interpolates it as `Cl`. The branch search uses the angle of the largest circulation lift. `details["strip_circulation_lift"]` marks these strips.
+- **Lattice residual.** The strip lift $C_{l,\text{inv},j} = 2\Gamma_j/(V_\infty c_j)$ of the lattice is a circulation lift. The vortex-lattice and lifting-line couplings use the polar circulation lift $C_{l,\Gamma,\text{visc}}$ whenever it is available. This keeps the same lift definition on both sides of the residual in free air and in ground effect. The Jacobian uses its slope. The branch search uses its extrema. `details["strip_circulation_lift"]` marks these strips.
 - **The ground factor is consistent.** $\kappa_j$ is the ratio of two zero-lift shifts of a 2D discrete-vortex section, and each shift is a ratio of circulation sums. It is thus a circulation quantity, and it agrees with a polar that gives the circulation lift. No change of $\kappa_j$ is necessary for this definition.
-- **Reported loads: the force.** The loads of the result are the Kutta-Joukowski forces on the bound vortices with the local velocity, the velocity of the ground images included ([](forces_and_moments.md)). This is the force on the wing, the 3D equivalent of the pressure lift. The polar `Cl` (the pressure lift in ground effect) stays in the polar for reports.
-- **Polar without circulation lift.** A ground polar without circulation lift data (for example a user table with a height axis) is read with its `Cl`, as before. The result then gets a trust note and one `RuntimeWarning` per call: when that `Cl` is a pressure lift, the residual compares two lift definitions, and the coupled lift is too low at small $h/c$.
-- **Free air.** A free-air polar is read with `Cl`. A free-air polar of Ventorum-2D has no circulation lift data, because there the two definitions are equal. Free-air results do not change.
-- **Thick-surface panel coupling.** `model="panel3d"` matches the pressure lift of each strip with the polar `Cl`: pressure with pressure. It does not read the circulation lift.
+- **Reported loads.** The lattice reports the Kutta-Joukowski forces on the bound vortices with the local velocity, including the velocity of the ground images ([](forces_and_moments.md)). This is the force on the wing. The Ventorum-2D polar keeps pressure lift in `Cl` for section reports.
+- **Polar without circulation lift.** The lattice residual uses `Cl`. If the polar includes the ground height, the result gets a trust note and one `RuntimeWarning` per call. When that `Cl` is a pressure lift, the residual compares two lift definitions and the coupled lift is too low at small $h/c$.
+- **Thick-surface panel coupling.** In free air and ground effect, `model="panel3d"` matches the pressure lift of each strip with the polar `Cl`. Its inviscid section reference also uses pressure lift.
 
 **Assumption: the pitch of the polar section.** A ground-effect polar is a set of 2D solutions at one height $h/c$ of the reference point. Ventorum-2D turns the section about its quarter-chord point on the chord line and keeps the height of that point. The coupling reads the polar at the section-plane height of the strip quarter-chord point and at the viscous section angle $\alpha_{v,j}$. So it assumes that the strip section has the attitude of the polar section: pitched about $c/4$ to $\alpha_{v,j}$. The lattice strip has its geometric attitude, and $\alpha_{v,j}$ differs from it by the induced angle and the correction $\delta_j$. Near the ground the height of the trailing edge, and so the 2D ground effect, therefore differ between the strip and the polar section. The vortex-lattice and lifting-line couplings have no correction for this difference; the thick-surface coupling reads its effective angle on the pitch curve of the strip section (see "The thick section reference" below).
 
@@ -147,7 +142,7 @@ In the one-variable model the residual of strip $j$ is
 
 $$r_j(\boldsymbol{\delta}) = C_{l,\text{inv},j}(\boldsymbol{\delta}) - C_{l,\text{visc},j}(\alpha_{v,j}(\boldsymbol{\delta}), Re_j) + a_j\left(\alpha_{0,j} - \alpha_{0,\text{TA},j}\right).$$
 
-The last term is the constant flap offset of a vortex-lattice strip with a deflected control (zero elsewhere), so it does not change the Jacobian. On a strip whose polar holds the ground height and has circulation lift data, $C_{l,\text{visc},j}$ is the circulation lift of the polar (see "Lift definitions in ground effect").
+The last term is the constant flap offset of a vortex-lattice strip with a deflected control (zero elsewhere), so it does not change the Jacobian. At any height, $C_{l,\text{visc},j}$ is the circulation lift of the polar when available (see "Lift definitions in free air and ground effect").
 
 With $\partial \alpha_{v,j} / \partial \delta_k = -D_{jk}/a_j + \delta_{jk}$ and the polar slope $m_j = \mathrm{d}C_{l,\text{visc},j}/\mathrm{d}\alpha$ at $\alpha_{v,j}$, $M = \operatorname{diag}(m_j)$, the Jacobian is
 
@@ -430,9 +425,8 @@ spanwise mesh, controls and root treatment) with
 side, and Ventorum-2D (`ventorum.panel2d.solver.solve_inviscid`,
 linear-strength vortex panels, second order in the panel size) solves
 this polygon with the unit chord and the pivot and moment reference at
-the quarter chord. Its `Cl` is the lift of a Ventorum-2D polar: the
-circulation lift in free air, the pressure lift in ground effect, where
-the section pitches about the quarter chord at the height of the strip
+the quarter chord. Its `Cl` gives the pressure lift at every height.
+In ground effect, the section pitches about the quarter chord at the height of the strip
 section (the same pitch curve as the same-mesh reference). The solves
 are at knots every `SECTION_REFERENCE_STEP` (0.5 deg) when they are first
 needed, joined by a cubic Hermite interpolation with central-difference

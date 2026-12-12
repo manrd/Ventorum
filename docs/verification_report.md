@@ -298,13 +298,13 @@ Rectangular wing of semi-span 2 m and chord 1 m, NACA 0012, 6 spanwise panels pe
 
 Reference: exact potential flow about a Karman-Trefftz section by conformal mapping of the flow about a circle, with the Kutta condition at the trailing edge (L. M. Milne-Thomson, Theoretical Aerodynamics, 4th ed., 1958; Katz and Plotkin, Low-Speed Aerodynamics, 2nd ed., 2001, section 6.6). Evaluation in `ventorum.reference.karman_trefftz`.
 
-Circle center (-0.07, 0.04), trailing-edge angle tau = 10 deg, inviscid 2D panel solver (`ventorum.panel2d.solver.solve_inviscid`) on the exact section nodes. Cl_pressure is the lift from the integrated surface pressure. Limits: Cl within 0.1 % of exact, Cl_pressure within 1 % of Cl.
+Circle center (-0.07, 0.04), trailing-edge angle tau = 10 deg, inviscid 2D panel solver (`ventorum.panel2d.solver.solve_inviscid`) on the exact section nodes with 200 panels. Cl_pressure comes from the surface pressure integral. Cl_circulation comes from the total circulation. Each lift must be within 0.1 % of the exact lift. The ratio of pressure lift to circulation lift must be within 1 % of unity.
 
-| alpha [deg] | Cl exact | Cl (200 panels) | error | check | Cl_pressure vs Cl | check |
-|---|---|---|---|---|---|---|
-| 0 | 0.25722 | 0.25717 | -0.018 % | pass | +0.003 % | pass |
-| 4 | 0.73656 | 0.73650 | -0.009 % | pass | +0.005 % | pass |
-| 8 | 1.21231 | 1.21223 | -0.007 % | pass | +0.005 % | pass |
+| alpha [deg] | Cl exact | Cl_pressure | pressure error | check | Cl_circulation | circulation error | check | Cl_pressure / Cl_circulation - 1 | check |
+|---|---|---|---|---|---|---|---|---|---|
+| 0 | 0.25722 | 0.25718 | -0.015 % | pass | 0.25717 | -0.018 % | pass | +0.003 % | pass |
+| 4 | 0.73656 | 0.73653 | -0.004 % | pass | 0.73650 | -0.009 % | pass | +0.005 % | pass |
+| 8 | 1.21231 | 1.21230 | -0.001 % | pass | 1.21223 | -0.007 % | pass | +0.005 % | pass |
 
 Largest Cp error at the nodes, alpha = 4 deg, all nodes except the trailing-edge node. At a sharp trailing edge of angle tau the exact speed is zero, but it rises as r^(tau / (2 pi - tau)) with the distance r from the edge, so the node values next to the edge converge to it far too slowly for these meshes (the exponent is small). The order is the observed order against the panel count. Limits: error below 0.03 at 200 panels; order at least 1 on each refinement step.
 
@@ -464,4 +464,4 @@ Rectangular AR 6 wing (8 panels per semi-span, 16 strips x 4 chordwise = 64 ring
 
 Tolerance: scaled complex difference |v_5 - v_40| / max(|v_40|, 1) below 5e-5, which bounds the discrete-to-continuous wake transition error between 5 and 40 chords when the 3D harmonic tail closes the wake.
 
-Run time: 36.6 s.
+Run time: 35.2 s.

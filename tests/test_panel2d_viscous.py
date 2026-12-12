@@ -1037,6 +1037,61 @@ def test_low_ground_height_does_not_raise():
     assert any(t.startswith("solve_viscous: alpha = 4 deg did not converge") for t in texts)
 
 
+@pytest.mark.parametrize("trip,re", [(0.0, 1e6), (0.01, 1e6), (0.05, 2e5)])
+def test_failed_early_trip_names_low_momentum_thickness_reynolds_number(trip, re):
+    """An early trip can put the turbulent closure at low Re_theta."""
+    with pytest.warns(UserWarning, match="forced transition.*Re_theta.*turbulent"):
+        result = solve_viscous(_naca("0012", 80), 2.0, re, xtr=(1.0, trip), work_budget=3)
+    assert not result.converged and np.isnan(result.Cl)
+    assert "lower" in result.reason and f"x/c = {trip:g}" in result.reason
+    assert "low Re_theta" in result.reason and "leading edge" not in result.reason
+    assert result.reason.startswith("The last iterate has low Re_theta")
+    assert ". work budget" not in result.reason
+    assert "work budget" in result.reason and result.newton_iterations == 3
+
+
+@pytest.mark.parametrize("xtr", [(1.0, 1.0), (0.3, 0.3)])
+def test_budget_failure_alone_does_not_imply_an_early_trip(xtr):
+    with pytest.warns(UserWarning, match="work budget"):
+        result = solve_viscous(_naca("0012", 80), 2.0, 1e6, xtr=xtr, work_budget=3)
+    assert not result.converged
+    assert "Re_theta" not in result.reason
+
+
+def test_low_reynolds_warning_keeps_converged_angle():
+    """The chord Reynolds number warning also applies to a converged polar point."""
+    with pytest.warns(UserWarning, match="Re = 30000.*100000"):
+        result = solve_viscous(_naca("0012", 140), [0.0, 2.0], 3e4)
+    assert np.all(result.converged)
+    assert np.all(np.isfinite(result.Cl))
+    assert all("Re = 30000" in reason for reason in result.reason)
+
+
+def test_low_reynolds_warning_is_strict_and_per_batch_case():
+    from ventorum.panel2d.viscous_batch import ViscousCase, solve_viscous_batch
+
+    body = _naca("0012", 80)
+    cases = [ViscousCase(body, 0.0, re, work_budget=1) for re in (1e5, np.nextafter(1e5, 0.0))]
+    with pytest.warns(UserWarning, match="Re = 99999.*100000"):
+        result = solve_viscous_batch(cases, device="cpu")
+    assert "100000" not in result[0].reason
+    assert "Re = 99999" in result[1].reason
+    assert "work budget" in result[1].reason
+
+
+def test_flap_start_keeps_trip_and_low_reynolds_diagnostics():
+    from ventorum.panel2d import solve_viscous_flapped
+
+    with pytest.warns(UserWarning, match="Re = 30000.*100000"):
+        result = solve_viscous_flapped(_naca("0012", 80), 2.0, 3e4, x_hinge=0.75,
+                                       deflection_deg=5.0, xtr=(0.0, 0.0), work_budget=3)
+    assert not result.converged
+    assert "work budget" in result.reason and "Re_theta" in result.reason
+    assert "leading edge" not in result.reason and ". work budget" not in result.reason
+    assert "work budget of 3 Newton iterations" in result.reason
+    assert "Re = 30000" in result.reason
+
+
 def test_forced_transition_ahead_of_stagnation_point_is_on_the_upper_surface():
     """A forced transition at x/c smaller than the stagnation-point x/c is placed on the upper surface after the leading edge.
 
@@ -1068,6 +1123,8 @@ def test_forced_transition_ahead_of_stagnation_point_is_on_the_upper_surface():
     assert (1.0 - wf) * x_up[jf] + wf * x_up[jf + 1] == pytest.approx(0.01, abs=1e-15)
     ue, _, _ = vii.host_edge(setup, st)
     out = vii.case_outputs(setup, st, ue)
+    assert out["Cl"] == out["Cl_pressure"]
+    assert out["Cl_circulation"] != out["Cl"]
     assert out["xtr"][0] == pytest.approx(0.01, abs=1e-12)
     assert x_up[st.itr[0]] < 0.01 <= x_up[st.itr[0] + 1]
 
@@ -1075,7 +1132,8 @@ def test_forced_transition_ahead_of_stagnation_point_is_on_the_upper_surface():
         warnings.simplefilter("ignore")
         ref = solve_viscous(airfoil("2412", n_points=121).coords, 2.0, 1e6, xtr=(0.3, 0.3))
     assert ref.converged
-    assert float(ref.Cl) == pytest.approx(0.4516078794667566, rel=1e-12, abs=1e-15)
+    assert float(ref.Cl_circulation) == pytest.approx(0.4516078794667566, rel=1e-12, abs=1e-15)
+    assert float(ref.Cl) == pytest.approx(0.4503046720109166, rel=1e-12, abs=1e-15)
     assert float(ref.Cd) == pytest.approx(0.009341715472419515, rel=1e-12, abs=1e-12)
     assert float(ref.Cm) == pytest.approx(-0.04809352125389983, rel=1e-12, abs=1e-12)
     assert ref.transition_positions == (0.3, 0.3)

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import warnings
 
 import numpy as np
 import pytest
@@ -766,6 +767,43 @@ def test_polar_table_at_validates_h_over_c():
         table_g.at(1e6, 0.0, h_over_c=0.1)
     with pytest.raises(ValueError, match="outside the table range"):
         table_g.at(1e6, 0.0, h_over_c=0.8)
+
+
+def test_old_free_air_table_warns_about_circulation_lift_on_load(tmp_path, monkeypatch):
+    """An old Ventorum-2D table still loads with the original lift values."""
+    from ventorum import panel2d
+    from ventorum.aero.polar_source_v2d import Ventorum2DPolarSource
+
+    table = _std_table(workers=1)
+    monkeypatch.setattr(panel2d, "SOLVER_REVISION", "2026-12-11.1")
+    table.source_info = Ventorum2DPolarSource(cache=False).describe()
+    path = table.to_npz(tmp_path / "old.npz")
+    with pytest.warns(UserWarning, match=r"2026-12-11\.1.*circulation lift.*pressure lift") as caught:
+        loaded = PolarTable.from_npz(path)
+    assert len(caught) == 1
+    np.testing.assert_array_equal(loaded.Cl, table.Cl)
+    assert loaded.Cl_circulation is None
+    np.testing.assert_array_equal(loaded.at(1e6, 0.0).Cl_data, table.at(1e6, 0.0).Cl_data)
+
+
+@pytest.mark.parametrize("source,revision,ground,both", [
+    ("Ventorum2DPolarSource", "2026-12-12.1", False, False),
+    ("Ventorum2DPolarSource", "2026-12-12.10", False, False),
+    ("Ventorum2DPolarSource", "unknown", False, False),
+    ("Ventorum2DPolarSource", "2026-12-11.1", True, False),
+    ("Ventorum2DPolarSource", "2026-12-11.1", False, True),
+    ("OtherSource", "2026-12-11.1", False, False),
+])
+def test_table_load_does_not_infer_an_old_lift_definition(tmp_path, source, revision, ground, both):
+    table = (_std_table(source=_AnalyticGroundSource(), h_over_c=[0.5], workers=1)
+             if ground else _std_table(workers=1))
+    table.source_info = {"source": source, "version": f"ventorum 0.1, solver revision {revision}, fingerprint abc"}
+    if both:
+        table.Cl_circulation = table.Cl.copy()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        loaded = PolarTable.from_npz(table.to_npz(tmp_path / "table.npz"))
+    np.testing.assert_array_equal(loaded.Cl, table.Cl)
 
 
 def test_polar_table_npz_roundtrip_and_backward_compatibility(tmp_path):

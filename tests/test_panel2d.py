@@ -137,10 +137,33 @@ def test_image_source_influence_against_quadrature():
             assert abs(got[i, j] - ref) < 1e-10 * max(abs(ref), 1e-3)
 
 
+def test_karman_trefftz_report_checks_each_lift_and_their_ratio(monkeypatch):
+    """Give each lift a separate error, then make the ratio fail too."""
+    import warnings
+    from types import SimpleNamespace
+
+    with warnings.catch_warnings():
+        from validation.run_verification import case_panel2d_karman_trefftz
+
+    def solve(coords, angles):
+        if np.isscalar(angles):
+            return solve_inviscid(coords, angles)
+        result = solve_inviscid(coords, angles)
+        pressure = result.Cl_pressure * [1.002, 1.0, 1.02]
+        circulation = result.Cl_circulation * [1.0, 1.002, 1.0]
+        return SimpleNamespace(Cl=pressure, Cl_pressure=pressure, Cl_circulation=circulation)
+
+    monkeypatch.setattr(sv, "solve_inviscid", solve)
+    rows = [line for line in case_panel2d_karman_trefftz().splitlines() if line.startswith("| ")]
+    checks = [[cell.strip() for cell in row.split("|") if cell.strip() in ("pass", "FAIL")]
+              for row in rows[1:4]]
+    assert checks == [["FAIL", "pass", "pass"], ["pass", "FAIL", "pass"], ["FAIL", "pass", "FAIL"]]
+
+
 def test_exact_karman_trefftz_checks():
     """Karman-Trefftz airfoil: Cl, pressure integration and Cp convergence.
 
-    Cl within 0.5 % of exact at 200 panels (alpha 0, 4, 8 deg); Cl and
+    Both lifts within 0.1 % of exact at 200 panels (alpha 0, 4, 8 deg). Cl_circulation and
     Cl_pressure within 1 %; free-air Cd_pressure below 1e-3; the largest Cp
     error decreases from 100 to 200 to 400 panels with an observed order of
     at least 1. The Cp error is taken over all nodes except the trailing-edge
@@ -155,8 +178,9 @@ def test_exact_karman_trefftz_checks():
     assert isinstance(res, Panel2DResult)
     for i, a in enumerate((0.0, 4.0, 8.0)):
         _, cl_ex = karman_trefftz_solution(center, tau, n_points=201, alpha_deg=a)
-        assert abs(res.Cl[i] / cl_ex - 1.0) < 0.005
-        assert abs(res.Cl_pressure[i] / res.Cl[i] - 1.0) < 0.01
+        assert abs(res.Cl[i] / cl_ex - 1.0) < 0.001
+        assert abs(res.Cl_circulation[i] / cl_ex - 1.0) < 0.001
+        assert abs(res.Cl_pressure[i] / res.Cl_circulation[i] - 1.0) < 0.01
         assert abs(res.Cd_pressure[i]) < 1e-3
     errs = []
     for n in (100, 200, 400):
@@ -288,11 +312,11 @@ def test_ground_effect_properties():
 
 
 def test_multi_element_well_separated():
-    """Two sections 20 chords apart give each its free-air Cl within 1e-3."""
+    """Each of two sections 20 chords apart keeps its circulation lift within 1e-3."""
     c0 = karman_trefftz_airfoil((-0.1, 0.0), 0.0, n_points=51)
     c1 = c0.copy()
     c1[:, 1] += 20.0
-    single = solve_inviscid(c0, 4.0).Cl
+    single = solve_inviscid(c0, 4.0).Cl_circulation
     two = solve_inviscid([c0, c1], 4.0)
     assert abs(2.0 * two.circulation[0] - single) < 1e-3
     assert abs(2.0 * two.circulation[1] - single) < 1e-3
@@ -662,10 +686,12 @@ def test_tandem_blunt_trailing_edge_smooth_across_gap_strip():
     c_open = airfoil("0012", n_points=161, closed_te=False).coords
     c_closed = airfoil("0012", n_points=161, closed_te=True).coords
     single = solve_inviscid(c_open, 4.0)
-    assert single.Cl == pytest.approx(0.4833872055976377, rel=1e-12, abs=1e-15)
+    assert single.Cl_circulation == pytest.approx(0.4833872055976377, rel=1e-12, abs=1e-15)
+    assert single.Cl == pytest.approx(0.4831576831334884, rel=1e-12, abs=1e-15)
     assert single.Cm == pytest.approx(-0.005692871112782457, rel=1e-12, abs=1e-12)
     single_60 = solve_inviscid(airfoil("0012").repanel(n_panels=60).coords, 4.0)
-    assert single_60.Cl == pytest.approx(0.4823610625516911, rel=1e-12, abs=1e-15)
+    assert single_60.Cl_circulation == pytest.approx(0.4823610625516911, rel=1e-12, abs=1e-15)
+    assert single_60.Cl == pytest.approx(0.4814296725585327, rel=1e-12, abs=1e-15)
     assert single_60.Cm == pytest.approx(-0.005925925706023662, rel=1e-12, abs=1e-12)
 
     dys = np.array([-0.004, -0.001, 0.0, 0.001, 0.004])

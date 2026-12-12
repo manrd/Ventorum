@@ -76,8 +76,8 @@ class Panel2DResult:
     alpha : float, np.ndarray, or torch.Tensor
         Angle of attack [deg].
     Cl : float, np.ndarray, or torch.Tensor
-        Lift coefficient [-] (in free air from the total circulation,
-        in ground effect from surface pressure integration).
+        Surface pressure lift coefficient [-] in free air and in ground
+        effect. This is the same value as ``Cl_pressure``.
     Cl_circulation : float, np.ndarray, or torch.Tensor
         Lift coefficient from the total circulation (Kutta-Joukowski,
         2 Gamma / c) [-].
@@ -945,7 +945,7 @@ def _sigma_vector(sigma, n_panels, xp, like=None):
 
 
 def _loads(xp, gamma, nodes, nodes_ref, layout, chord_ref, x_ref, alpha_rad, ground):
-    """Return Cl, Cl_pressure, Cd_pressure, Cm and the circulation per body.
+    """Return Cl_circulation, Cl_pressure, Cd_pressure, Cm, circulation per body and Cp.
 
     ``gamma`` has shape (..., N). ``nodes`` are the solved coordinates,
     ``nodes_ref`` the body-frame coordinates before rotation (moment).
@@ -1212,7 +1212,7 @@ def _pack(xp, alphas, is_scalar, layout, cl, clp, cdp, cm, circ, cp, gamma, coor
         return Panel2DResult(
             alpha=float(alphas[0]) if xp is np else xp.as_tensor(alphas[0], dtype=gamma.dtype,
                                                                      device=gamma.device),
-            Cl=num(clp[0]) if ground else num(cl[0]),
+            Cl=num(clp[0]),
             Cl_circulation=num(cl[0]),
             Cl_pressure=num(clp[0]),
             Cd_pressure=num(cdp[0]),
@@ -1226,7 +1226,7 @@ def _pack(xp, alphas, is_scalar, layout, cl, clp, cdp, cm, circ, cp, gamma, coor
     alpha_out = alphas if xp is np else xp.as_tensor(alphas, dtype=gamma.dtype, device=gamma.device)
     return Panel2DResult(
         alpha=alpha_out,
-        Cl=clp if ground else cl,
+        Cl=clp,
         Cl_circulation=cl,
         Cl_pressure=clp,
         Cd_pressure=cdp,

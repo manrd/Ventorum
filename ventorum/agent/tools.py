@@ -5825,7 +5825,7 @@ def _polar_solver_notes(result, angles, converged) -> list[str]:
             # A validity note can contain several clauses. Keep the full
             # note, including the instruction about use of the loads.
             for part in reason.split("; "):
-                if part.startswith(("near-wake sawtooth:", "transition rule:", "Forced transition at ")):
+                if part.startswith(("near-wake sawtooth:", "transition rule:", "Forced transition at ", "chord Re = ")):
                     text = reason[reason.index(part):].rstrip(".")
                     notes.append(f"{label}: {text}.")
                     break

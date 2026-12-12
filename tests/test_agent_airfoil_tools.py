@@ -235,6 +235,19 @@ def test_overlapping_polar_calls_read_their_own_solver_notes(monkeypatch):
         assert f"check {re}; do not use its loads" in result["warnings"][0]
 
 
+def test_airfoil_polar_keeps_low_reynolds_warning_for_converged_angles():
+    """The payload gives the low chord Reynolds number warning at each angle."""
+    with pytest.warns(UserWarning, match="chord Re = 30000"):
+        result = call_tool("ventorum_airfoil_polar", {
+            "section": "0012", "Re": 3e4, "alphas_deg": [0.0, 2.0], "n_panels": 140,
+        })
+    assert result["status"] == "success", result
+    assert result["converged"] == [True, True]
+    for angle in result["alpha_deg"]:
+        note = f"alpha = {angle:g} deg: chord Re = 30000 is below 100000"
+        assert any(note in message and "Convergence is uncertain" in message for message in result["warnings"])
+
+
 def test_airfoil_polar_keeps_the_unused_trip_warning():
     """A trip past the deflected section still gives a payload warning."""
     with pytest.warns(UserWarning, match="downstream of the last station"):
