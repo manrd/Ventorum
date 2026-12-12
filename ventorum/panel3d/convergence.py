@@ -93,8 +93,15 @@ import numpy as np
 
 from ventorum.aero.system import GroundPlane
 from ventorum.core.datatypes import Aircraft, FlightCondition, LiftingSurface, SolverResult, SolverSettings
-from ventorum.core.error_bars import ORDER_LOWER, ORDER_UPPER, coefficient_error_bar
-from ventorum.geometry.mesh_convergence import _level_aircraft
+from ventorum.core.error_bars import (
+    FLOAT32_FLOOR,
+    ORDER_LOWER,
+    ORDER_UPPER,
+    _coefficient_error_bar,
+    _level_precision,
+    _precision_note,
+)
+from ventorum.geometry.mesh_convergence import _level_aircraft, _refinement_counts
 
 __all__ = [
     "ConvergenceReport",
@@ -432,6 +439,17 @@ def order_and_extrapolation(
         Observed order, Richardson value, the bar of the finest level, the
         error estimate of the base mesh and the asymptotic-range flag.
     """
+    return _order_and_extrapolation(values, levels, quantity, base_value, [])
+
+
+def _order_and_extrapolation(
+    values: Sequence[float],
+    levels: Sequence[int],
+    quantity: str,
+    base_value: float | None,
+    precisions: list[str],
+) -> QuantityConvergence:
+    """Use the precision of the finest three solves and the base mesh."""
     vals = [float(v) for v in values]
     counts = [int(n) for n in levels]
     if len(vals) != 3 or len(counts) != 3:
@@ -440,7 +458,7 @@ def order_and_extrapolation(
         )
     if not (counts[2] > counts[1] > counts[0] >= 1):
         raise ValueError(f"levels={counts} must be strictly increasing positive panel counts, coarse first.")
-    bar = coefficient_error_bar(str(quantity), vals[::-1], counts[::-1])
+    bar = _coefficient_error_bar(str(quantity), vals[::-1], counts[::-1], precisions[-3:][::-1])
     layer = bar.layers["numerical"]
     f_fine = vals[2]
     f_base = vals[0] if base_value is None else float(base_value)
@@ -455,6 +473,8 @@ def order_and_extrapolation(
         base_err = float(layer.safety_factor) * abs(f_ext - f_base)
     elif half is not None:
         base_err = abs(f_fine - f_base) + float(half)
+    if base_err is not None and "float32" in precisions:
+        base_err = max(base_err, FLOAT32_FLOOR * max(1.0, abs(f_base), *map(abs, vals)))
     base_rel = None if base_err is None else base_err / max(ref, 1e-300)
 
     in_range = bool(
@@ -501,6 +521,7 @@ def _direction_convergence(
     levels: Sequence[int],
     quantity: str,
     direction: str,
+    precisions: list[str],
 ) -> QuantityConvergence:
     """Return the convergence of one direction: the three finest levels and the base-mesh estimate."""
     vals = [float(v) for v in values]
@@ -510,7 +531,7 @@ def _direction_convergence(
             f"The {direction} refinement needs at least 3 values and one count per value, "
             f"got {len(vals)} values and {len(counts)} counts."
         )
-    conv = order_and_extrapolation(vals[-3:], counts[-3:], quantity=quantity, base_value=vals[0])
+    conv = _order_and_extrapolation(vals[-3:], counts[-3:], quantity, vals[0], precisions)
     conv.values = vals
     conv.note = f"{direction.capitalize()} refinement, {conv.note}"
     return conv
@@ -561,6 +582,19 @@ def directional_estimate(
         not strictly increasing, or when the two sequences do not start at
         the same base value.
     """
+    return _directional_estimate(chord_values, chord_levels, span_values, span_levels, quantity, [], [])
+
+
+def _directional_estimate(
+    chord_values: Sequence[float],
+    chord_levels: Sequence[int],
+    span_values: Sequence[float],
+    span_levels: Sequence[int],
+    quantity: str,
+    chord_precisions: list[str],
+    span_precisions: list[str],
+) -> MeshErrorEstimate:
+    """Combine the two refinements with a precision floor in each direction."""
     c_vals = [float(v) for v in chord_values]
     s_vals = [float(v) for v in span_values]
     if c_vals and s_vals and not math.isclose(c_vals[0], s_vals[0], rel_tol=_BASE_REL_TOL, abs_tol=1e-15):
@@ -568,8 +602,8 @@ def directional_estimate(
             f"The chordwise and the spanwise refinement must start at the same base mesh: base values "
             f"{c_vals[0]!r} and {s_vals[0]!r} differ."
         )
-    chord = _direction_convergence(c_vals, chord_levels, quantity, "chordwise")
-    span = _direction_convergence(s_vals, span_levels, quantity, "spanwise")
+    chord = _direction_convergence(c_vals, chord_levels, quantity, "chordwise", chord_precisions)
+    span = _direction_convergence(s_vals, span_levels, quantity, "spanwise", span_precisions)
     f0 = c_vals[0]
 
     err = None
@@ -595,6 +629,9 @@ def directional_estimate(
         return text
 
     note = f"{quantity}: {describe(chord, 'chordwise')}, {describe(span, 'spanwise')}."
+    for direction, precisions in (("chordwise", chord_precisions), ("spanwise", span_precisions)):
+        if "float32" in precisions:
+            note += " " + _precision_note(precisions, f"{direction}, coarse to fine")
     if not in_range:
         note += f" A direction is not in the asymptotic range (monotonic, order in [{ORDER_LOWER}, {ORDER_UPPER}])."
     if err is not None:
@@ -759,6 +796,9 @@ def panel_mesh_convergence(
     base.solver_type = "panel3d"
     base.panel_estimate_mesh_error = False
     n_base = max(int(settings.n_panels), 1)
+    span_counts = _refinement_counts(ac, spans, n_base)
+    report_meshes = [(span_counts[0], nc) for nc in chords]
+    report_meshes += [(ns, chords[0]) for ns in span_counts[1:]]
 
     # The factory solves a half mesh only when every condition of the call is
     # symmetric. Solve the symmetric and the asymmetric conditions in separate
@@ -798,14 +838,16 @@ def panel_mesh_convergence(
     reports: list[ConvergenceReport] = []
     for condition_results in zip(*level_results):
         results = list(condition_results)
+        precisions = [_level_precision(res) for res in results]
         totals = [int(np.size(res.details.get("cp", []))) for res in results]
         if any(n <= 0 for n in totals):
-            totals = [2 * ns * nc for ns, nc in meshes]
+            totals = [2 * ns * nc for ns, nc in report_meshes]
         estimates: dict[str, MeshErrorEstimate] = {}
         for name in names:
             series = [_quantity_value(res, name) for res in results]
-            est = directional_estimate(
-                [series[i] for i in chord_idx], chords, [series[i] for i in span_idx], spans, quantity=name,
+            est = _directional_estimate(
+                [series[i] for i in chord_idx], chords, [series[i] for i in span_idx], span_counts, name,
+                [precisions[i] for i in chord_idx], [precisions[i] for i in span_idx],
             )
             est.chordwise.total_panels = [int(totals[i]) for i in chord_idx]
             est.spanwise.total_panels = [int(totals[i]) for i in span_idx]
@@ -815,15 +857,15 @@ def panel_mesh_convergence(
         cost = float(sum((n / n0) ** 3 for n in totals))
         header = (
             f"Panel mesh convergence (chordwise and spanwise refinement, {n_lv} levels each, ratio "
-            f"{float(ratio):.3f}): chord panels {chords} at {spans[0]} span panels, span panels {spans} at "
+            f"{float(ratio):.3f}): chord panels {chords} at {span_counts[0]} span panels, span panels {span_counts} at "
             f"{chords[0]} chord panels, cost factor {cost:.1f} relative to one base solve (dense LU work)."
         )
         notes = [header] + [est.note for est in estimates.values()]
         reports.append(ConvergenceReport(
             quantities=estimates,
-            n_span_levels=[int(n) for n in spans],
+            n_span_levels=[int(n) for n in span_counts],
             n_chord_levels=[int(n) for n in chords],
-            meshes=[(int(a), int(b)) for a, b in meshes],
+            meshes=report_meshes.copy(),
             total_panels=[int(n) for n in totals],
             levels=n_lv,
             ratio=float(ratio),

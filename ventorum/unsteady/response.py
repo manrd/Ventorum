@@ -317,6 +317,29 @@ def _solve_steady_base(
     return base, fixed_sett
 
 
+def _steady_moment_coefficients(
+    result: SolverResult, condition: FlightCondition, ac: Aircraft, rp: np.ndarray,
+) -> tuple[float, float, float]:
+    """Return the steady body moment coefficients [-] for the march.
+
+    Keep the base moment for a reference on the z = 0 plane. For a
+    reference above or below that plane, remove the moment of profile
+    drag about *rp* [m]. Keep the section pitching couples. The mean
+    body rates are zero, so all strips use the free-stream direction.
+    """
+    t = result.totals
+    if t.CDp is None or rp[2] == 0.0:
+        return float(t.Cl), float(t.Cm), float(t.Cn)
+    lattice = result.details["lattice"]
+    cd = np.concatenate([span.Cd_profile for span in result.spanwise])
+    direction = freestream_direction(condition.alpha, condition.beta)
+    # Divide out the common dynamic pressure. Roll and yaw have the
+    # opposite signs in geometry and flight-dynamics body axes.
+    drag = (lattice.chord * lattice.width * cd)[:, None] * direction
+    mx, my, mz = np.sum(np.cross(lattice.qc_mid - rp, drag), axis=0) / ac.S_ref
+    return float(t.Cl + mx / ac.b_ref), float(t.Cm - my / ac.c_ref), float(t.Cn + mz / ac.b_ref)
+
+
 def _default_dt_for_lattice(lattice: Any, V_inf: float) -> float:
     """Return the default convective time step ``dx_TE_mean / V_inf`` [s] for *lattice*."""
     n_c = int(lattice.n_chord)
@@ -1217,7 +1240,7 @@ def _indicial_alpha_steady(
         )
         return np.array([
             force @ axes0[2], force @ axes0[0], force @ axes0[1],
-            float(t.Cl), float(t.Cm), float(t.Cn),
+            *_steady_moment_coefficients(res, cond, ac, rp),
         ])
 
     diff = (_fixed_axes(results[0], conds[0]) - _fixed_axes(results[1], conds[1])) / (2.0 * d_a)
@@ -1452,6 +1475,12 @@ def indicial_response(
         "normalised by the nominal V_inf and rho of condition.",
     ]
     notes.extend(_device_execution_notes(resp_pert.device, resp_pert.precision, solver_notes))
+    if resp_pert.precision == "float32":
+        notes.append(
+            "Division by the step amplitude can amplify float32 round-off when the response "
+            "subtracts two marches. At the default amplitude of 1e-4, expect errors of order "
+            "1e-4 to 1e-2 of the history scale. Use float64 for small differences."
+        )
     notes.extend(extra_notes)
     notes.extend(trust_notes)
     for note in solver_notes:

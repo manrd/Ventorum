@@ -1936,7 +1936,8 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "ventorum_time_response",
         "description": (
             "Time-domain aerodynamic response from the prescribed-wake vortex-ring lattice solver, "
-            "in free air or flat-ground effect. Supports six-axis rigid-body motion, moving control "
+            "in free air or flat-ground effect. Returns gust_velocity_m_s [m/s] and peak_local_mach_time_s [s]. "
+            "Supports six-axis rigid-body motion, moving control "
             "surfaces and convected gusts or horizontal wind shear. Give exactly one of t_end_s or "
             "n_steps. Optional initial_wake ('impulsive' default, or 'steady' with N0 = ceil(L0 / dx_w) "
             "initial rows, default L0 = max(20 c_ref, 5 b_ref)) starts from rest or from steady flow. "
@@ -2005,7 +2006,8 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "pose and rate histories, coefficients, loads at the CG, energy and work, the initial "
             "force and moment imbalance at t = 0 (initial_imbalance), the steady imbalance of the "
             "mean state (steady_imbalance; minus it as thrust trims the mean state) and the coupling "
-            "statistics. By default initial_wake is 'impulsive' (no wake at t = 0, so loads change "
+            "statistics. Histories include gust_velocity_m_s [m/s] and peak_local_mach_time_s [s]. "
+            "By default initial_wake is 'impulsive' (no wake at t = 0, so loads change "
             "while the starting wake forms); set initial_wake='steady' to start from the steady flow "
             "of the mean state so a trimmed body stays at rest from t = 0. A run that reaches the "
             "ground stops with a note. Give exactly one of t_end_s or n_steps. Work estimate is "
@@ -2187,7 +2189,8 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "description": (
             "Run many time-domain aerodynamic response cases of one aircraft in one call, "
             "in parallel on the CPU or sequentially on the GPU, and return the per-case outputs "
-            "in case order plus a short executive summary. Each item in 'cases' holds only "
+            "in case order plus a short executive summary. Each result includes gust_velocity_m_s [m/s] "
+            "and peak_local_mach_time_s [s]. Each item in 'cases' holds only "
             "per-case keys (motion, controls, gust, initial_wake, initial_wake_length_m); "
             "geometry, condition, settings, t_end_s/n_steps, dt_s and store are shared. "
             "Work estimate is the sum of the single-case estimates; the work budget applies to the sum."
@@ -2238,7 +2241,8 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "description": (
             "Run many free-body flight cases of one aircraft in one call, in parallel on the CPU "
             "or sequentially on the GPU, and return the per-case outputs in case order plus a "
-            "short executive summary. Each item in 'cases' holds only per-case keys (dofs, "
+            "short executive summary. Each result includes gust_velocity_m_s [m/s] and peak_local_mach_time_s [s]. "
+            "Each item in 'cases' holds only per-case keys (dofs, "
             "initial_state, motion, controls, thrust, gust, initial_wake, initial_wake_length_m); "
             "geometry, condition, mass_kg, inertia_kg_m2, settings, t_end_s/n_steps, dt_s, "
             "gravity_m_s2, store and coupling options are shared. Work estimate is the sum of "

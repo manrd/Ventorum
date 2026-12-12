@@ -74,6 +74,7 @@ from ventorum.unsteady.response import (
     _prepare_setup,
     _reraise_with_case_index,
     _solve_steady_base,
+    _steady_moment_coefficients,
     _validate_batch_cases,
     _validate_n_jobs,
     _validate_n_steps,
@@ -199,8 +200,9 @@ class FreeFlightResult:
         gravity [N m] of the steady load of the mean state, without thrust,
         in the inertial frame, shape ``(3,)``. With
         ``initial_wake="impulsive"`` the steady load is the steady
-        vortex-lattice load (the load of ``base``, with the induced drag
-        ``CDi``). With ``initial_wake="steady"`` it is the steady load of the
+        vortex-lattice load with induced drag ``CDi``. For a moment reference
+        above or below z = 0 m, it also excludes the profile-drag moment.
+        With ``initial_wake="steady"`` it is the steady load of the
         ring march itself: the ``t = 0`` load at the mean pose with the
         steady starting wake. The two differ by the model difference between
         the steady horseshoe lattice and the ring lattice (small, of the order
@@ -485,13 +487,14 @@ def _make_steady_loads_fn(
 
     def _loads_of(res: Any) -> dict[str, float]:
         tot = res.totals
+        cl, cm, cn = _steady_moment_coefficients(res, condition, ac, rp)
         return {
             "CL": float(tot.CL),
             "CD": float(tot.CDi),
             "CY": float(tot.CY),
-            "Cl": float(tot.Cl),
-            "Cm": float(tot.Cm),
-            "Cn": float(tot.Cn),
+            "Cl": cl,
+            "Cm": cm,
+            "Cn": cn,
         }
 
     base_loads = _loads_of(base)

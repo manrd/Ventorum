@@ -33,7 +33,14 @@ from ventorum.core.datatypes import (
     SolverResult,
     SolverSettings,
 )
-from ventorum.core.error_bars import ORDER_LOWER, ORDER_UPPER, observed_order
+from ventorum.core.error_bars import (
+    FLOAT32_FLOOR,
+    ORDER_LOWER,
+    ORDER_UPPER,
+    _level_precision,
+    _precision_note,
+    observed_order,
+)
 from ventorum.geometry.processing import discretize_aircraft_surfaces
 
 
@@ -462,6 +469,32 @@ class MeshConvergenceResult:
 # Core Study Engine
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def _scaled_count(count: int, n_level: int, n_base: int) -> int:
+    """Return the spanwise count of one surface at a study level."""
+    return max(4, int(round(count * (n_level / max(int(n_base), 1)))))
+
+
+def _refinement_counts(aircraft: Aircraft, levels: list[int], n_base: int) -> list[int]:
+    """Check each override and return the counts for the refinement ratios.
+
+    The nominal count represents the main surface. When every surface
+    overrides it, use the actual counts of the main surface instead.
+    """
+    for surface in aircraft.surfaces:
+        if surface.n_panels is None:
+            continue
+        counts = [_scaled_count(surface.n_panels, n, n_base) for n in levels]
+        if len(set(counts)) != len(counts):
+            raise ValueError(
+                f"Surface {surface.name!r} has the same panel count at two levels {counts}. "
+                "Use a larger spanwise count or a larger refinement ratio."
+            )
+    if all(s.n_panels is not None for s in aircraft.surfaces):
+        main = aircraft.surfaces[aircraft.main_surface_index()]
+        return [_scaled_count(main.n_panels, n, n_base) for n in levels]
+    return levels
+
+
 def _level_aircraft(aircraft: Aircraft, n_level: int, n_base: int) -> Aircraft:
     """Aircraft for one mesh level.
 
@@ -474,10 +507,9 @@ def _level_aircraft(aircraft: Aircraft, n_level: int, n_base: int) -> Aircraft:
     if all(s.n_panels is None for s in aircraft.surfaces):
         return aircraft
     out = aircraft.clone()
-    scale = n_level / max(int(n_base), 1)
     for surf in out.surfaces:
         if surf.n_panels is not None:
-            surf.n_panels = max(4, int(round(surf.n_panels * scale)))
+            surf.n_panels = _scaled_count(surf.n_panels, n_level, n_base)
     return out
 
 
@@ -669,6 +701,7 @@ def _monotonic_gci_pct(
     f_fine: float,
     r32: float,
     r21: float,
+    float32: bool = False,
 ) -> float | None:
     """Return the relative Grid Convergence Index [%] for a monotonic triplet.
 
@@ -684,6 +717,8 @@ def _monotonic_gci_pct(
         Refinement ratio of medium to coarse (``n_med / n_coarse``) [-].
     r21 : float
         Refinement ratio of fine to medium (``n_fine / n_med``) [-].
+    float32 : bool
+        Whether any level used float32 arithmetic.
 
     Returns
     -------
@@ -695,6 +730,10 @@ def _monotonic_gci_pct(
     e12 = f_med - f_coarse
     if (e23 * e12) <= 0.0 or abs(e23) == 0.0:
         return None
+    if float32:
+        floor = FLOAT32_FLOOR * max(1.0, abs(f_coarse), abs(f_med), abs(f_fine))
+        if max(abs(e23), abs(e12)) <= floor:
+            return None
     order = observed_order(f_fine, f_med, f_coarse, r21, r32)
     if order is None:
         return None
@@ -707,10 +746,17 @@ def _monotonic_gci_pct(
     denom = (r21 ** p_used) - 1.0
     if denom <= 1e-6:
         return None
-    return float((safety * abs(e23 / max(abs(f_fine), 1e-6)) / denom) * 100.0)
+    scale = max(abs(f_fine), 1e-6)
+    gci = safety * abs(e23 / scale) / denom
+    return float((max(gci, floor / scale) if float32 else gci) * 100.0)
 
 
-def _compute_gci_triplets(points_by_spacing: dict[str, list[MeshConvergencePoint]]) -> None:
+def _compute_gci_triplets(
+    points_by_spacing: dict[str, list[MeshConvergencePoint]],
+    aircraft: Aircraft | None = None,
+    n_base: int = 1,
+    notes: list[str] | None = None,
+) -> None:
     """Compute observed order and Grid Convergence Index (GCI) for monotonic triplets."""
     for _sp, pts in points_by_spacing.items():
         if len(pts) < 3:
@@ -719,14 +765,26 @@ def _compute_gci_triplets(points_by_spacing: dict[str, list[MeshConvergencePoint
         sorted_pts = sorted(pts, key=lambda p: p.n_panels)
         for i in range(len(sorted_pts) - 2):
             p1, p2, p3 = sorted_pts[i], sorted_pts[i + 1], sorted_pts[i + 2]
-            n1, n2, n3 = p1.n_panels, p2.n_panels, p3.n_panels
+            counts = [p1.n_panels, p2.n_panels, p3.n_panels]
+            if aircraft is not None:
+                try:
+                    counts = _refinement_counts(aircraft, counts, n_base)
+                except ValueError as exc:
+                    if notes is not None:
+                        notes.append(f"No GCI for {_sp} levels {counts}. {exc}")
+                    continue
+            n1, n2, n3 = counts
             r12 = n2 / max(n1, 1)
             r23 = n3 / max(n2, 1)
             if r12 < 1.15 or r23 < 1.15:
                 continue
 
-            p3.gci_cl = _monotonic_gci_pct(p1.CL, p2.CL, p3.CL, r12, r23)
-            p3.gci_cdi = _monotonic_gci_pct(p1.CDi, p2.CDi, p3.CDi, r12, r23)
+            precisions = [_level_precision(p.result) for p in (p1, p2, p3) if p.result is not None]
+            single = "float32" in precisions
+            if single and notes is not None:
+                notes.append(f"GCI for {_sp} levels {counts}. " + _precision_note(precisions, "coarse to fine"))
+            p3.gci_cl = _monotonic_gci_pct(p1.CL, p2.CL, p3.CL, r12, r23, single)
+            p3.gci_cdi = _monotonic_gci_pct(p1.CDi, p2.CDi, p3.CDi, r12, r23, single)
 
 
 def _cost_key(p: MeshConvergencePoint) -> tuple[int, int]:
@@ -1115,7 +1173,7 @@ def run_mesh_convergence_study(
     t_cands_done = time.perf_counter()
 
     # 4. Compute GCI for triplets
-    _compute_gci_triplets(points_by_spacing)
+    _compute_gci_triplets(points_by_spacing, aircraft, n_base, notes)
 
     # 5. Identify Minimal Mesh
     # Must be accurate and safe. Among those, minimum total_panels, then

@@ -28,6 +28,23 @@ def _quiet(fn, *args, **kwargs):
         return fn(*args, **kwargs)
 
 
+def test_static_drag_basis_includes_profile_drag_only_present_on_a_step():
+    """The total drag difference includes a nonzero profile term on the positive step."""
+    alpha = np.radians([-5.0, -1.0, 0.0, 0.1, 1.0, 5.0])
+    foil = vt.TabulatedAirfoil(alpha=alpha, Cl_data=2 * np.pi * alpha,
+                               Cd_data=np.array([0.0, 0.0, 0.0, 0.0, 0.009, 0.02]))
+    wing = vt.LiftingSurface(semi_span=3.0, sections=[vt.WingSection(y, 1.0, airfoil=foil) for y in (0.0, 1.0)])
+    settings = vt.SolverSettings(n_panels=8, n_chord=2)
+    base = vt.FlightCondition(alpha=0.0)
+    step = math.radians(0.5)
+    minus, plus = [_quiet(vt.analyze, wing, vt.FlightCondition(alpha=a), settings).totals for a in (-step, step)]
+    result = _quiet(static_derivatives, wing, base, settings)
+    assert result.base.totals.CDp is None and minus.CDp is None and plus.CDp > 0.0
+    assert result.drag_basis == "CD_total"
+    expected = (plus.CD_total - minus.CDi) / (2 * step)
+    assert result.derivatives["CD_alpha"] == pytest.approx(expected, rel=1e-12, abs=1e-14)
+
+
 def _wing_two_controls(semi_span: float = 4.0) -> vt.LiftingSurface:
     sec = [vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)]
     ctrls = [

@@ -93,6 +93,29 @@ def test_panel_error_bar_value_is_the_user_mesh_value(panel_bars):
     assert bars["Cm"]["value"] == pytest.approx(direct["metrics"]["Cm"], abs=1e-6)
 
 
+def test_panel_tool_keeps_float32_floor_on_both_directions(monkeypatch):
+    """The agent rebuilds each bar from the same precision records as the panel study."""
+    import ventorum as vt
+
+    solve = vt.analyze
+
+    def with_single_precision(*args, **kwargs):
+        result = solve(*args, **kwargs)
+        result.details["dispatch"]["precision"] = "float32"
+        result.totals.CY = 0.0
+        return result
+
+    monkeypatch.setattr(vt, "analyze", with_single_precision)
+    out = error_bars(wing=RECT, method="panel3d", panel_settings={"n_chord": 4, "n_panels": 4})
+    assert out["status"] == "success"
+    bar = out["error_bars"]["bars"]["CY"]
+    assert bar["layers"]["numerical"]["state"] == "estimate"
+    assert bar["layers"]["numerical"]["half_width"] == pytest.approx(2e-6)
+    assert "float32" in bar["notes"][0]
+    assert bar["interval_low"] == pytest.approx(-2e-6)
+    assert bar["interval_high"] == pytest.approx(2e-6)
+
+
 def test_panel_error_bars_refuse_over_budget_before_any_solve():
     """A study above the panel work budget is refused before any solve."""
     with patch("ventorum.panel3d.convergence.panel_mesh_convergence") as study, \

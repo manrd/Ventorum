@@ -3047,7 +3047,7 @@ def error_bars(
     if panel_settings is not None:
         raise InputError("'panel_settings' is only for method 'panel3d'. Use 'settings' for the lattice solvers.")
 
-    from ventorum.core.error_bars import MIN_FINE_PANELS
+    from ventorum.core.error_bars import MIN_FINE_PANELS, _interval_format
     from ventorum.core.error_bars import mesh_levels as _mesh_levels
 
     ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft)
@@ -3081,10 +3081,10 @@ def error_bars(
     sett, fit = _fit_span(ac, sett, settings, lambda s: _planned_panels(ac, s, fc, cap=False), _bars_work,
                           floor=MIN_FINE_PANELS)
     strips = _check_mesh(ac, sett)
-    levels = _mesh_levels(int(sett.n_panels))
     case_sett = _case_settings(ac, sett, strips, fc)
     _check_call_work(_bars_work(sett, case_sett), "fewer panels (smaller n_panels)")
     res = vt.numerical_error_bars(ac, condition=fc, settings=case_sett, axes=ax)
+    levels = res.levels
 
     status_of_bars = "numerical_only"
     if parsed_unc is not None:
@@ -3100,8 +3100,9 @@ def error_bars(
             lines.append(f"{name}: no bar (the drag basis is not the same at the three levels)")
             continue
         state = bar.layers["numerical"].state if "numerical" in bar.layers else None
-        lines.append(f"{name}={fmt(bar.value, '.6f')} [{fmt(bar.interval_low, '.6f')}, "
-                     f"{fmt(bar.interval_high, '.6f')}] ({state})")
+        spec = _interval_format(bar.interval_low, bar.interval_high)
+        lines.append(f"{name}={fmt(bar.value, spec)} [{fmt(bar.interval_low, spec)}, "
+                     f"{fmt(bar.interval_high, spec)}] ({state})")
 
     layer_note = (
         "Numerical and input layers included (combined by root sum of squares)."
@@ -3196,9 +3197,9 @@ def _panel_error_bars(
         Tool payload with the same fields as the lattice error bars, plus
         ``chord_levels``, ``meshes`` and ``mesh_convergence``.
     """
-    from ventorum.core.error_bars import ErrorBar, ErrorBarResult, LayerContribution
+    from ventorum.core.error_bars import ErrorBar, ErrorBarResult, LayerContribution, _interval_format, _level_precision
     from ventorum.geometry.mesh_convergence import _level_aircraft
-    from ventorum.panel3d.convergence import directional_estimate, level_counts, panel_mesh_convergence
+    from ventorum.panel3d.convergence import _directional_estimate, level_counts, panel_mesh_convergence
 
     ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft)
     for surf in ac.surfaces:
@@ -3271,6 +3272,9 @@ def _panel_error_bars(
     report = panel_mesh_convergence(ac, fc, solver_sett, levels=PANEL_BAR_LEVELS, ratio=PANEL_BAR_RATIO,
                                     quantities=("CL", "CDi"))
     results = list(report.results)
+    spans = report.n_span_levels
+    meshes = report.meshes
+    precisions = [_level_precision(res) for res in results]
 
     # Per mesh the six coefficients, the moments in the requested axes.
     series: list[dict[str, float]] = []
@@ -3292,9 +3296,10 @@ def _panel_error_bars(
     estimates: dict[str, Any] = {}
     lines = []
     for name in ("CL", "CD", "CY", "Cl", "Cm", "Cn"):
-        est = directional_estimate(
+        est = _directional_estimate(
             [series[i][name] for i in chord_idx], chords,
-            [series[i][name] for i in span_idx], spans, quantity=name,
+            [series[i][name] for i in span_idx], spans, name,
+            [precisions[i] for i in chord_idx], [precisions[i] for i in span_idx],
         )
         estimates[name] = est
         err = est.base_abs_error
@@ -3310,13 +3315,18 @@ def _panel_error_bars(
             layers={"numerical": LayerContribution(
                 layer="numerical",
                 half_width=None if err is None else float(err),
-                method=PANEL_BAR_METHOD,
+                method={
+                    "monotonic": PANEL_BAR_METHOD,
+                    "estimate": "Sum of the chordwise and spanwise error estimates",
+                    "no_estimate": "Incomplete directional estimates, no interval",
+                }[est.state],
                 state=str(est.state),
                 f_extrapolated=est.f_extrapolated,
             )},
             notes=[str(est.note)],
         )
-        lines.append(f"{name}={fmt(value, '.6f')} [{fmt(low, '.6f')}, {fmt(high, '.6f')}] ({est.state})")
+        spec = _interval_format(low, high)
+        lines.append(f"{name}={fmt(value, spec)} [{fmt(low, spec)}, {fmt(high, spec)}] ({est.state})")
 
     notes = [PANEL_BAR_NOTE] + list(report.notes[:1])
     airfoil_note = _panel_ignored_airfoil_note(wing, aircraft, ac)
@@ -4144,6 +4154,16 @@ def _parse_time_response_case(
     return case_kwargs, init_wake_val, init_wake_len_val
 
 
+def _history_payload(res: vt.TimeResponseResult | vt.FreeFlightResult) -> dict[str, Any]:
+    """Add units to the history keys of the single and batch tools."""
+    data = res.to_dict()
+    data["controls_rad"] = data.pop("controls", {})
+    data["controls_dot_rad_s"] = data.pop("controls_dot", {})
+    data["gust_velocity_m_s"] = data.pop("gust_velocity")
+    data["peak_local_mach_time_s"] = data.pop("peak_local_mach_time")
+    return data
+
+
 def _format_time_response_payload(
     res: vt.TimeResponseResult,
     ac: Aircraft,
@@ -4155,9 +4175,7 @@ def _format_time_response_payload(
     dl: str,
 ) -> dict[str, Any]:
     """Build the JSON-safe payload for one :class:`ventorum.TimeResponseResult`."""
-    data = res.to_dict()
-    data["controls_rad"] = data.pop("controls", {})
-    data["controls_dot_rad_s"] = data.pop("controls_dot", {})
+    data = _history_payload(res)
 
     where = "free air" if c["h_m"] is None else f"h={c['h_m']:g} m (h/c={c['h_m'] / res.c_ref:.3f})"
     summary = (
@@ -4791,9 +4809,7 @@ def _format_free_flight_payload(
     dl: str,
 ) -> dict[str, Any]:
     """Build the JSON-safe payload for one :class:`ventorum.FreeFlightResult`."""
-    data = res.to_dict()
-    data["controls_rad"] = data.pop("controls", {})
-    data["controls_dot_rad_s"] = data.pop("controls_dot", {})
+    data = _history_payload(res)
 
     where = "free air" if c["h_m"] is None else f"h={c['h_m']:g} m (h/c={c['h_m'] / res.c_ref:.3f})"
     stop_txt = f" Stopped at step {res.ground_contact_step} by ground contact." if res.ground_contact else ""
