@@ -82,6 +82,11 @@ axes and the condition in `to_dict("summary")`.
 
 ## Mach number and compressibility
 
+The indicial response agent tool (`ventorum_indicial_response`) gives
+`peak_local_mach_time_s` in seconds. This is the time of the peak local
+onset Mach number in the perturbed motion, before step normalization.
+The Python result stores the same time in `peak_local_mach_time` [s].
+
 `FlightCondition` holds an optional `mach` field (`float | None = None`). When `mach` is `None` or `0.0`, the flow is incompressible. Scope: incompressible flow, Mach number below 0.3. With `FlightCondition.mach` from 0.3 to below 0.7, the vortex lattice applies the Prandtl-Glauert correction in the form of Goethert; the result is an estimate with the trust rating UNRELIABLE. A Mach number of 0.7 or more is refused with `ValidityError`. The constructor of `FlightCondition` accepts $0 \le M < 1$; the validity check of `analyze` and the solvers refuse $M \ge 0.7$.
 
 When `mach > 0`, `analyze` compares it with `V_inf / a`, where `a` is the ISA speed of sound at the flight-condition density `rho` (340.29 m/s at sea level), the same value as in the envelope check of the speed. If the two differ by more than 0.05, `analyze` gives a `RuntimeWarning` and the trust score gets a note. The correction always uses the stated Mach number; the trust score gives the compressibility penalty of the larger of the two Mach numbers.

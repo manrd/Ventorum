@@ -120,6 +120,23 @@ def test_reuse_of_condition_preserves_wind_moments_and_summary(direct):
     assert result.condition is not cond
 
 
+@pytest.mark.parametrize("solve", [vt.static_derivatives, vt.rate_derivatives,
+                                   vt.height_derivatives, vt.dynamic_derivatives])
+def test_derivative_base_keeps_the_solved_condition(solve):
+    ac = _aircraft(4.0)
+    ac.ref_point = np.array([0.0, 0.75, 0.0])
+    st = vt.SolverSettings(n_panels=6, n_chord=4, chord_spacing="uniform")
+    cond = vt.FlightCondition(alpha=0.08, V_inf=30.0, h=2.0 if solve is vt.height_derivatives else None)
+    base = solve(ac, cond, st).base
+    moments = base.moments("wind")
+    summary = base.to_dict("summary")["condition"]
+    cond.alpha, cond.beta = 0.02, 0.1
+    assert vt.analyze(ac, cond, st).condition == cond
+    assert base.moments("wind") == moments
+    assert base.to_dict("summary")["condition"] == summary
+    assert base.condition is not cond
+
+
 def test_spanwise_angle_documentation_identifies_the_zero_lift_reference():
     angles = vt.SpanwiseResult.__doc__.split("alpha_eff, alpha_i :")[1].split("local_lift :")[0]
     assert "mean line" in angles and "polar" in angles and "alpha_L0" in angles

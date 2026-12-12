@@ -48,6 +48,11 @@ def test_float32_indicial_roundoff_note(wing, kind):
     result = vt.indicial_response(wing, cond, settings, **kw)
     assert result.device == "gpu" and result.precision == "float32"
     assert any("float32 round-off" in n and "amplitude" in n for n in result.notes)
+    unit = "[-]" if kind == "gust" else "[rad]"
+    assert any(f"{result.amplitude:g} {unit}" in n and "float32 round-off" in n for n in result.notes)
+    other = vt.indicial_response(wing, cond, settings, amplitude=0.002, **kw)
+    assert other.device == "gpu" and other.precision == "float32"
+    assert any(f"0.002 {unit}" in n and "float32 round-off" in n for n in other.notes)
     gpu.set_device("cpu")
     ref = vt.indicial_response(wing, cond, settings, **kw)
     for name in ("CL", "Cm", "strip_cl"):

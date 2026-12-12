@@ -4573,6 +4573,7 @@ def indicial_response(
     -------
     dict
         JSON-safe payload built from :meth:`ventorum.IndicialResult.to_dict`.
+        The time of the peak local Mach number is ``peak_local_mach_time_s`` [s].
     """
     if kind is None:
         raise InputError("missing required argument 'kind' ('alpha', 'gust' or 'control').")
@@ -4628,6 +4629,7 @@ def indicial_response(
         control=ctrl_val,
     )
     data = res.to_dict()
+    data["peak_local_mach_time_s"] = data.pop("peak_local_mach_time")
 
     where = "free air" if c["h_m"] is None else f"h={c['h_m']:g} m (h/c={c['h_m'] / res.c_ref:.3f})"
     steady_txt = "" if res.steady is None else f" (steady CL={res.steady['CL']:.4f}/rad)"
@@ -5572,7 +5574,7 @@ def _reference_payload(shape: Any, chord_ref: float | None = None,
     from ventorum.panel2d.solver import resolve_reference
 
     chord, point, _ = resolve_reference(shape, chord_ref, moment_ref)
-    return chord, point, {"chord_ref": rnd(chord, 7), "moment_ref": [rnd(point[0], 7), rnd(point[1], 7)]}
+    return chord, point, {"chord_ref": rnd(chord, 7), "moment_ref": [rnd(v, 7) + 0.0 for v in point]}
 
 
 @_tool

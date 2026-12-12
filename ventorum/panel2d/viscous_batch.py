@@ -279,8 +279,9 @@ def _resolve(device, dtype):
     device = torch.device(device)
     if dtype is None:
         return device, torch.float64
-    for name, scalar, precision in (("float32", np.float32, torch.float32), ("float64", np.float64, torch.float64)):
-        if (dtype is precision or dtype is scalar or (isinstance(dtype, str) and dtype == name)
+    for names, scalar, precision in ((("float32", "float"), np.float32, torch.float32),
+                                     (("float64", "double"), np.float64, torch.float64)):
+        if (dtype is precision or dtype is scalar or (isinstance(dtype, str) and dtype in names)
                 or (isinstance(dtype, np.dtype) and dtype.type is scalar)):
             return device, precision
     raise InputError(f"dtype must be float32 or float64, got {dtype!r}.")

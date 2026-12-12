@@ -122,12 +122,40 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Reject unknown Ventorum-2D polar options before checking their values.
+  Only the flap solver accepts the continuation step.
+- Accept `double` and `float` again as batch precision names for float64 and float32.
+- Check the Newton tolerance and iteration limit in `finish_angle` and
+  `restart_false_branches`.
+- Describe the lattice, panel and Fourier memory checks in the solver guide.
+- Check the effective surface counts for panel and Fourier solves so a larger
+  unused default does not prevent a solve.
+- Allow a direct panel solve without a default spanwise count when every
+  surface supplies its own count.
+- Include the additional eigenvalue work matrix in the Fourier memory check.
+- Check the real lattice size after the automatic chordwise count, also for a cached lattice.
+- Keep the base flight condition of static, rate, height and dynamic derivatives
+  when the caller reuses the input.
+- Reuse section designations and unchanged shape files in the lattice cache.
+- Use the projected main-wing aspect ratio for trust in the 3D panel solver
+  and viscous coupling. Keep coefficient references unchanged.
+- Match viscous panel states to the input conditions before returning the
+  results with their own copies.
+- Keep the main-wing aspect ratio when a rigid transform moves the lattice.
+- Include profile drag in control derivatives when it occurs only on a step.
+- Give the peak Mach time in seconds as `peak_local_mach_time_s` in the
+  indicial response agent tool.
+- Give the actual step amplitude in the float32 indicial response note.
+- Describe the dispatch field `profile` as a boolean in both guides.
+- Report whether a machine profile was active in each 3D panel dispatch record.
+- Keep library paths out of GPU availability messages. Give the exception type.
+- Report positive zero for rounded airfoil moment reference coordinates.
 - Use the same ground input for the 3D panel solve and its result. A bank
   angle near a rounding boundary could prevent a configuration lookup.
 - Check the size of the 3D panel mesh before dense assembly, including
   surface counts, control panels, tips and symmetry.
 - Include the quadrature matrices and sine tables in the Fourier memory
-  check. Check the term count of the surface as well as the settings.
+  check for the selected term count.
 - Use the free-air chordwise default in the automatic lattice size check.
 - Refuse a single chordwise panel on the 3D panel path. Stop the SciPy
   solve on a zero pivot before it returns non-finite strengths.

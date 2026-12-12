@@ -234,6 +234,10 @@ def test_agent_indicial_response_and_mcp_server():
     assert body["kind"] == "control"
     assert body["steady"] is not None
     assert body["executive_summary"].startswith("[Ventorum RESULT]")
+    assert "peak_local_mach_time" not in body
+    assert body["peak_local_mach_time_s"] in body["time"]
+    schema = next(t for t in listed["result"]["tools"] if t["name"] == "ventorum_indicial_response")
+    assert "peak_local_mach_time_s [s]" in schema["description"]
 
     # Also test kind="alpha" and kind="gust" via call_tool.
     for kind in ("alpha", "gust"):
@@ -250,6 +254,8 @@ def test_agent_indicial_response_and_mcp_server():
         _strict_json(res)
         assert res["status"] == "success", res
         assert res["kind"] == kind
+        assert "peak_local_mach_time" not in res
+        assert res["peak_local_mach_time_s"] in res["time"]
 
 
 def test_agent_time_response_input_checks_and_work_budget_refusal():

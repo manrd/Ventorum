@@ -21,6 +21,33 @@ def test_reference_changes_keep_the_physical_aspect_ratio_for_trust(solver):
     assert scaled.trust.warnings == auto.trust.warnings
 
 
+@pytest.mark.parametrize("solver,viscous", [("panel3d", False), ("panel3d", True), ("vlm", True)])
+def test_trust_uses_projected_span_with_custom_references(monkeypatch, solver, viscous):
+    from ventorum.solvers import panel3d
+    from ventorum.viscous import alpha_correction
+
+    module = alpha_correction if viscous else panel3d
+    evaluate = module.evaluate_aerodynamic_trust
+    ratios = []
+
+    def record(**kwargs):
+        ratios.append(kwargs["AR"])
+        return evaluate(**kwargs)
+
+    monkeypatch.setattr(module, "evaluate_aerodynamic_trust", record)
+    wing = vt.LiftingSurface(semi_span=3.0, dihedral=np.radians(10.0), sections=[
+        vt.WingSection(y, 1.0, shape="0012") for y in (0, 1)])
+    st = vt.SolverSettings(solver_type=solver, n_panels=4, n_chord=8, panel_backend="numpy")
+    fc = vt.FlightCondition(V_inf=30.0, alpha=0.05)
+    ac = vt.Aircraft(surfaces=[wing], b_ref=3.0, S_ref=2.0)
+    if viscous:
+        result = alpha_correction.solve_viscous(ac, fc, st, vt.LinearAirfoil(a0=5.0), model=solver)
+    else:
+        result = vt.analyze(ac, fc, st)
+    assert result.totals.AR == 4.5
+    assert ratios == pytest.approx([6.0 * np.cos(wing.dihedral)], rel=1e-12)
+
+
 def _check_projected_wing_batch():
     # Dihedral reduces the projected span from 2.2 m to less than 2 m.
     wing = vt.LiftingSurface(semi_span=1.1, dihedral=np.radians(30.0),

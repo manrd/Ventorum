@@ -312,8 +312,6 @@ def rate_derivatives(
     with kernel_cache_scope(lattice):
         results = solver.solve_batch(lattice, solve_conds, settings, ac.S_ref, b_ref, c_ref, ref_point=rp,
                                      main_surface=geo["main"], continuation=False)
-    for r, c in zip(results, solve_conds):
-        r.condition = c
     if _base is not None:
         results.insert(0, _base)
     base = results[0]

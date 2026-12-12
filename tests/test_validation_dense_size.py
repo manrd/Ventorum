@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 import ventorum as vt
+from ventorum.geometry import lattice_cache
 from ventorum.solvers import fourier, panel3d
 from ventorum.solvers.lattice_base import DEFAULT_N_CHORD
 from ventorum.utils import validation
@@ -51,12 +52,49 @@ def test_panel_limit_before_large_mesh(monkeypatch):
         panel3d.PanelMethodSolver().solve(wing, vt.FlightCondition(), st)
 
 
-def test_panel_settings_include_both_sides_and_tip(monkeypatch):
+def test_panel_limit_includes_both_sides_and_tip(monkeypatch):
     """The smallest symmetric mesh has an upper side, a lower side and a tip."""
     st = vt.SolverSettings(solver_type="3dp", n_panels=8, n_chord=6)
     monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 8 * (17 * 6)**2 - 1)
     with pytest.raises(vt.InputError, match="panels.*bytes"):
-        validation.validate_solver_settings(st)
+        vt.analyze(_wing(), vt.FlightCondition(), st)
+
+
+@pytest.mark.parametrize("solver", ["panel3d", "fourier", "direct_fourier"])
+def test_small_surface_count_overrides_large_default(monkeypatch, solver):
+    wing = _wing()
+    wing.n_panels = 4
+    st = vt.SolverSettings(n_panels=200, n_chord=6, panel_backend="numpy")
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 8 * 100**2)
+    if solver == "direct_fourier":
+        result = fourier.FourierSolver().solve(wing, vt.FlightCondition(alpha=0.05), st)
+    else:
+        result = vt.analyze(wing, vt.FlightCondition(alpha=0.05), st, solver=solver)
+    assert result.converged and np.isfinite(result.totals.CL)
+
+
+def test_direct_panel_count_can_come_from_each_surface():
+    wing = _wing()
+    wing.n_panels = 4
+    st = vt.SolverSettings(n_panels=None, n_chord=6, panel_backend="numpy")
+    solver = panel3d.PanelMethodSolver()
+    fc = vt.FlightCondition(alpha=0.05)
+    explicit = solver.solve(wing, fc, vt.SolverSettings(n_panels=4, n_chord=6, panel_backend="numpy"))
+    assert solver.solve(wing, fc, st).totals.CL == pytest.approx(explicit.totals.CL, rel=1e-12, abs=1e-14)
+    wing.n_panels = None
+    with pytest.raises(vt.InputError, match="n_panels"):
+        solver.solve(wing, fc, st)
+
+
+def test_fourier_eigenvalue_workspace(monkeypatch):
+    n = 8
+    q = 8 * n
+    size = 8 * (3 * q**2 + q * n + n**2)
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: size)
+    validation._check_fourier_size(n)
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: size - 1)
+    with pytest.raises(vt.InputError, match=f"Fourier.*{size} bytes"):
+        validation._check_fourier_size(n)
 
 
 @pytest.mark.parametrize("override", [False, True])
@@ -88,7 +126,8 @@ def test_free_air_lattice_uses_default_count(monkeypatch):
         validation.validate_solver_settings(st)
 
 
-def test_automatic_ground_count_checks_the_real_lattice(monkeypatch):
+@pytest.mark.parametrize("cached", [True, False])
+def test_automatic_ground_count_checks_the_real_lattice(monkeypatch, cached):
     """The settings check assumes the free-air count; the lattice check sees the ground count.
 
     Regression: an automatic chordwise count raised near the ground (up to
@@ -100,7 +139,11 @@ def test_automatic_ground_count_checks_the_real_lattice(monkeypatch):
     lattice = vt.analyze(_wing(), condition, st).details["lattice"]
     n_real = lattice.n_panels
     assert lattice.n_chord > DEFAULT_N_CHORD
+    if not cached:
+        lattice_cache.clear()
     # The budget fits the free-air count of the settings check, not the real lattice.
     monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 8 * (2 * st.n_panels * DEFAULT_N_CHORD) ** 2)
     with pytest.raises(vt.InputError, match=f"{n_real} panels.*bytes"):
         vt.analyze(_wing(), condition, st)
+    # A fresh build must fail before the cache can admit the oversized lattice.
+    assert any(lat.n_panels == n_real for lat in lattice_cache.entries()) is cached

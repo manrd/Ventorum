@@ -688,6 +688,17 @@ def test_airfoil_polar_refuses_reference_values_out_of_bounds(monkeypatch):
     assert schema["moment_ref"]["minItems"] == schema["moment_ref"]["maxItems"] == 2
 
 
+def test_ground_polar_rounds_moment_reference_to_positive_zero(monkeypatch):
+    _recording_solver(monkeypatch)
+    res = call_tool("ventorum_airfoil_polar", {
+        "section": "NACA 2412", "Re": 1e6, "alphas_deg": [0.0, 2.0], "h_c": 1.0,
+        "moment_ref": [0.25, -1e-10],
+    })
+    assert res["status"] == "success", res
+    assert res["moment_ref"] == [0.25, 0.0]
+    assert not np.signbit(res["moment_ref"][1])
+
+
 def test_airfoil_geometry_reports_the_reference_values():
     """The geometry tool states the default reference chord and moment point (undeflected with a flap)."""
     clean = call_tool("ventorum_airfoil_geometry", {"section": "NACA 2412"})

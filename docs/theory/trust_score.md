@@ -35,7 +35,8 @@ Messages. When $kE$ is 2 % or more, the result gets a warning with the predicted
 
 Limits. $kE$ is a probable bound of the error against a converged inviscid solution of the same method family, in attached flow. It does not include the model error of potential flow (viscous effects, separation, compressibility); the caps handle the limits of the envelope. The model holds for the kind of cases of the study.
 
-For the lattice and Fourier solvers, the aspect ratio for trust uses
+For the lattice, Fourier and 3D panel solvers, including viscous coupling
+on the lattice and 3D panels, the aspect ratio for trust uses
 the projected span squared divided by the projected area of the main
 wing, including its mirror copies. User values of `b_ref` and `S_ref`
 still set the reported aspect ratio and the coefficient references.

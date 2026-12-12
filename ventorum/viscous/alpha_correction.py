@@ -1681,7 +1681,7 @@ def _solve_condition(
                 ae_strip[surf.strips] = sw.alpha_eff
             polar = polar_stats(limits, cl_strip, ae_strip)
         totals.trust = evaluate_aerodynamic_trust(
-            AR=totals.AR,
+            AR=lattice.geom_cache["main_aspect_ratio"],
             surfaces=None,
             condition=condition,
             spanwise_list=loads.spanwise,
@@ -2546,7 +2546,7 @@ class _PanelCoupling:
                 res.details["notes"].append("Non-unique post-stall solution; see details['branches'].")
             limits = polar_limits(list(self.full(np.asarray(polars, dtype=object))))
             res.totals.trust = evaluate_aerodynamic_trust(
-                AR=res.totals.AR, condition=res.condition, spanwise_list=res.spanwise,
+                AR=self.lattice.geom_cache["main_aspect_ratio"], condition=res.condition, spanwise_list=res.spanwise,
                 CL=res.totals.CL, CDi=res.totals.CDi, CD_total=res.totals.CD_total,
                 converged=res.converged, n_panels=len(self.maps), solver_type="panel3d",
                 n_chord=res.details["panel"]["n_chord"], mesh_stats=geometry.mesh_stats,

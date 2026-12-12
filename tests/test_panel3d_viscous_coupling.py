@@ -213,6 +213,18 @@ def test_identity_polar_gives_zero_correction(monkeypatch):
         assert getattr(result.totals, key) == pytest.approx(getattr(inv.totals, key), abs=1e-12)
 
 
+def test_coupling_keeps_a_copy_of_each_condition():
+    conditions = [_condition(alpha) for alpha in (2.0, 5.0)]
+    results = _solve(conditions=conditions)
+    assert len(results) == len(conditions)
+    for result, condition in zip(results, conditions, strict=True):
+        assert result.condition == condition
+        assert result.condition is not condition
+        alpha = condition.alpha
+        condition.alpha = 0.0
+        assert result.condition.alpha == alpha
+
+
 def test_cl_matches_polar():
     # The strip lift now matches the defect-corrected polar (polar minus the
     # converged 2D section plus the same-mesh 2D section), not the polar

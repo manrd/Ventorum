@@ -21,6 +21,33 @@ from ventorum import gpu
 from ventorum.hardware import profile as profile_mod
 
 
+@pytest.mark.parametrize("package", ["torch", "warp"])
+def test_unavailable_reason_omits_import_paths(monkeypatch, package):
+    import builtins
+    import importlib.util
+    from types import SimpleNamespace
+
+    original = builtins.__import__
+
+    def broken_import(name, *args, **kwargs):
+        if name == package:
+            raise ImportError("Missing library in /private/lib or C:\\private\\lib")
+        if name == "torch":
+            return SimpleNamespace(version=SimpleNamespace(hip=None))
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(gpu, "_status", None if package == "torch" else (True, None))
+    monkeypatch.setattr(gpu, "_warp_status", None)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(builtins, "__import__", broken_import)
+    if package == "torch":
+        reason = gpu.unavailable_reason()
+    else:
+        reason = gpu._check_warp()[1]
+    assert "ImportError" in reason
+    assert "private" not in reason and "Missing library" not in reason
+
+
 def _good_model(n=(100, 1000)):
     return {"n": list(n),
             "cpu": {"k": [1, 33], "t": [[1e-3, 3e-2], [1e-2, 3e-1]]},

@@ -1224,6 +1224,7 @@ def finish_angle(body, alpha, re, prev, tol, max_iter, kw, bk=None, first=None, 
     The callers then try a warm start from a lower angle (see
     :func:`restart_false_branches`).
     """
+    _check_viscous_inputs(tol=tol, max_iter=max_iter)
     ctl = _AngleWork(alpha, StopRules() if rules is None else rules)
     if first is not None:
         ctl.add(first[0], first[1], ctl.cap(max_iter), max_iter)
@@ -1397,6 +1398,7 @@ def restart_false_branches(rows, states, body, re, tol, max_iter, kw, bk=None, r
     rules : StopRules, optional
         Stop rules (default values when None).
     """
+    _check_viscous_inputs(tol=tol, max_iter=max_iter)
     rules = StopRules() if rules is None else rules
     angles = sorted(rows)
     up, down = sweep_order(angles)

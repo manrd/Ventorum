@@ -2149,6 +2149,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "Unit-step indicial aerodynamic response as a function of semichords s = 2 V_inf t / c_ref: "
             "'alpha' (Wagner incidence step), 'gust' (Kussner sharp-edged vertical gust at the leading edge), "
             "or 'control' (named control-surface step). Runs in free air or flat-ground effect. "
+            "Returns peak_local_mach_time_s [s] for the time of the peak local Mach number. "
             "Vortex-lattice solver only; incompressible by default. Optional mach follows the Python "
             f"unsteady limit (Mach <= {MACH_LIMIT_INCOMPRESSIBLE}), with no unsteady compressibility correction. "
             "Runs on the CPU in float64 "

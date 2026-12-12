@@ -8,8 +8,9 @@ lattice instead of building it again.
 
 * The key is a fingerprint of every public field of the surfaces, sections
   and airfoils (walked generically, so a new field is covered), plus the mesh
-  settings, the collocation rule and the chordwise panel count. Any change of
-  the geometry or the settings gives a new key.
+  settings, the collocation rule and the chordwise panel count. A shape
+  file is read again when its resolved path, modification time or size
+  changes. Call :func:`clear` after a rewrite that preserves all three.
 * The cache keeps the last :data:`MAX_ENTRIES` lattices (least recently used
   out). The arrays of a cached lattice are read-only, so that a write into a
   shared lattice raises an error instead of changing later solves.
@@ -39,6 +40,8 @@ import sys
 import threading
 import warnings
 from collections import OrderedDict
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 from collections.abc import Callable
 
@@ -53,6 +56,16 @@ _cache: OrderedDict[tuple, Any] = OrderedDict()
 _lock = threading.Lock()
 
 
+@lru_cache(maxsize=4 * MAX_ENTRIES)
+def _file_shape(path: Path, mtime_ns: int, size: int):
+    """Read one file version, keyed by resolved path, modification time [ns] and size [bytes]."""
+    from ventorum.airfoil import airfoil
+
+    shape = airfoil(path)
+    shape.coords.flags.writeable = False
+    return shape
+
+
 def _fingerprint(obj: Any) -> Any:
     """Return a hashable value that changes when any public field of *obj* changes."""
     if obj is None or isinstance(obj, (bool, int, float, str)):
@@ -64,11 +77,13 @@ def _fingerprint(obj: Any) -> Any:
     if isinstance(obj, (list, tuple)):
         return tuple(_fingerprint(x) for x in obj)
     if isinstance(obj, WingSection) and obj.shape is not None:
+        from ventorum.airfoil.naca import is_naca_designation
         from ventorum.geometry.lattice import _section_shape
 
-        # A file can change in place. Equal points also share the key
-        # across files, arrays and airfoil objects.
-        obj = dataclasses.replace(obj, shape=_section_shape(obj.shape).coords)
+        # WingSection uses the default generator keywords for a designation.
+        # A file, an array and a shape with the same points share a lattice.
+        if not is_naca_designation(obj.shape):
+            obj = dataclasses.replace(obj, shape=_section_shape(obj.shape).coords)
     if dataclasses.is_dataclass(obj):
         return (type(obj).__qualname__,) + tuple(
             _fingerprint(getattr(obj, f.name)) for f in dataclasses.fields(obj) if not f.name.startswith("_")
@@ -242,4 +257,5 @@ def clear() -> None:
         evicted = list(_cache.values())
         _cache.clear()
         _info.clear()
+        _file_shape.cache_clear()
     _drop_device_data(evicted)

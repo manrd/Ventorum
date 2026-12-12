@@ -1476,10 +1476,12 @@ def indicial_response(
     ]
     notes.extend(_device_execution_notes(resp_pert.device, resp_pert.precision, solver_notes))
     if resp_pert.precision == "float32":
+        unit = "[-]" if kind == "gust" else "[rad]"
+        estimate = (" Expect errors of order 1e-4 to 1e-2 of the history scale."
+                    if amp_val == 1e-4 else "")
         notes.append(
-            "Division by the step amplitude can amplify float32 round-off when the response "
-            "subtracts two marches. At the default amplitude of 1e-4, expect errors of order "
-            "1e-4 to 1e-2 of the history scale. Use float64 for small differences."
+            f"Division by the step amplitude of {amp_val:g} {unit} can amplify float32 round-off "
+            f"when the response subtracts two marches.{estimate} Use float64 for small differences."
         )
     notes.extend(extra_notes)
     notes.extend(trust_notes)

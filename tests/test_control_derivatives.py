@@ -186,6 +186,25 @@ def test_hinge_moments_refuse_fourier_and_no_controls():
 # 3. Control derivatives
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def test_control_drag_includes_profile_drag_only_present_on_a_step():
+    alpha = np.radians([-5.0, -1.0, 0.0, 0.1, 1.0, 5.0])
+    foil = vt.TabulatedAirfoil(alpha=alpha, Cl_data=2 * np.pi * alpha,
+                               Cd_data=np.array([0.0, 0.0, 0.0, 0.0, 0.009, 0.02]))
+    st = vt.SolverSettings(n_panels=8, n_chord=1)
+    fc = vt.FlightCondition(alpha=0.0)
+    step = np.radians(1.0)
+
+    def wing(delta):
+        return _wing([vt.ControlSurface("flap", 0.0, 1.0, 0.7, delta)], airfoil=foil)
+
+    result = _quiet(control_derivatives, wing(0.0), fc, st, hinge_alpha=False)
+    minus, plus = [_quiet(vt.analyze, wing(d), fc, st).totals for d in (-step, step)]
+    assert result.base.totals.CDp is None and minus.CDp is None and plus.CDp > 0.0
+    assert result.drag_basis == "CD_total"
+    expected = (plus.CD_total - minus.CDi) / (2 * step)
+    assert result.derivatives["flap"].CD == pytest.approx(expected, rel=1e-12, abs=1e-14)
+
+
 def test_lifting_line_flap_derivative_is_tau_times_lift_slope():
     """Full-span flap on a linear lifting line: dCL/ddelta is close to tau CL_alpha."""
     h = 0.7

@@ -171,6 +171,22 @@ def test_indicial_reports_the_unnormalised_onset_peak(kind):
     assert result.to_dict()["peak_local_mach"] == result.peak_local_mach
 
 
+def test_indicial_float32_note_names_the_step_amplitude(monkeypatch):
+    from ventorum.unsteady import response
+
+    march = response._solve_time_rings
+
+    def report_float32(*args, **kwargs):
+        result = march(*args, **kwargs)
+        result.precision = "float32"
+        return result
+
+    monkeypatch.setattr(response, "_solve_time_rings", report_float32)
+    result = vt.indicial_response(*_inputs(), kind="alpha", amplitude=0.002, s_end=1.0)
+    note = next(n for n in result.notes if "float32 round-off" in n)
+    assert "0.002" in note and "default amplitude" not in note
+
+
 def test_batch_warns_once_for_each_history():
     wing, condition, settings = _inputs()
     increment = 0.1 * isa_speed_of_sound(condition.rho)

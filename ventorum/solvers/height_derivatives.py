@@ -407,8 +407,6 @@ def height_derivatives(
         h_solve.append(hm)
     results = solver.solve_batch(lattice, conds, settings, ac.S_ref, b_ref, c_ref, ref_point=rp,
                                  main_surface=geo["main"], continuation=False)
-    for r, c in zip(results, conds):
-        r.condition = c
     base = results[0]
     use_cd_total = base.totals.CD_total is not None
     coeffs = [_coefficients(r, use_cd_total) for r in results]
