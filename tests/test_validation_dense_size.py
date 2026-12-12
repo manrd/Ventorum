@@ -86,3 +86,21 @@ def test_free_air_lattice_uses_default_count(monkeypatch):
     monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: limit - 1)
     with pytest.raises(vt.InputError, match="panels.*bytes"):
         validation.validate_solver_settings(st)
+
+
+def test_automatic_ground_count_checks_the_real_lattice(monkeypatch):
+    """The settings check assumes the free-air count; the lattice check sees the ground count.
+
+    Regression: an automatic chordwise count raised near the ground (up to
+    MAX_AUTO_N_CHORD) passed the settings check and nothing checked the
+    real lattice before the dense influence matrix was assembled.
+    """
+    st = vt.SolverSettings(solver_type="vlm", n_panels=8)
+    condition = vt.FlightCondition(alpha=0.05, h=0.15)
+    lattice = vt.analyze(_wing(), condition, st).details["lattice"]
+    n_real = lattice.n_panels
+    assert lattice.n_chord > DEFAULT_N_CHORD
+    # The budget fits the free-air count of the settings check, not the real lattice.
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 8 * (2 * st.n_panels * DEFAULT_N_CHORD) ** 2)
+    with pytest.raises(vt.InputError, match=f"{n_real} panels.*bytes"):
+        vt.analyze(_wing(), condition, st)

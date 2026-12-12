@@ -1739,8 +1739,15 @@ def build_lattice(
         _validate_mesh_surface(surf)
     _check_count("n_panels", settings.n_panels)
     _check_count("n_chord", n_chord)
-    return _build_lattice(aircraft, settings, collocation=collocation,
-                          n_chord=n_chord, chord_spacing=chord_spacing)
+    lattice = _build_lattice(aircraft, settings, collocation=collocation,
+                             n_chord=n_chord, chord_spacing=chord_spacing)
+    # The settings check cannot see the automatic chordwise count of a
+    # ground or control case or the sum over surfaces. Check the real
+    # lattice before a solver assembles its dense influence matrix.
+    from ventorum.utils.validation import _check_dense_matrix_size
+
+    _check_dense_matrix_size(lattice.n_panels)
+    return lattice
 
 
 def _build_lattice(

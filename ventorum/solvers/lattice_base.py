@@ -59,6 +59,7 @@ from ventorum.geometry.lattice import VortexLattice, build_lattice
 from ventorum.solvers.base import BaseSolver
 from ventorum.utils.parallel import solve_threads
 from ventorum.utils.validation import (
+    _check_dense_matrix_size,
     check_alpha_sweep_values,
     check_flight_condition_values,
     checked_conditions,
@@ -471,10 +472,15 @@ class LatticeSolver(BaseSolver):
         # it for repeated solves (see ventorum.geometry.lattice_cache).
         key = lattice_cache.lattice_key(aircraft, settings, self.collocation, n_chord, chord_spacing,
                                         fingerprint=fingerprint)
-        return lattice_cache.get_or_build(key, lambda: build_lattice(
+        lattice = lattice_cache.get_or_build(key, lambda: build_lattice(
             aircraft, settings, collocation=self.collocation,
             n_chord=n_chord, chord_spacing=chord_spacing,
         ))
+        # The settings check uses the free-air chordwise count. Check the
+        # real lattice also when it comes from the cache: the memory limit
+        # can be lower now than when the lattice was built.
+        _check_dense_matrix_size(lattice.n_panels)
+        return lattice
 
     # ------------------------------------------------------------------ solve
     def solve_circulation(
