@@ -75,6 +75,9 @@ a minor version can change a public interface.
 - Set `profile_drag=True` to include section drag and its moment in time
   response, indicial response and free flight. Free-flight trim uses the
   same option. Batch cases and agent tools accept it. The default is off.
+- Set `decambering="two_variable"` in `solve_viscous` to match section lift
+  and quarter-chord moment with a vortex lattice that has at least two
+  panels along the chord. The default still matches lift only.
 - Agent flight conditions accept optional `mach` where the Python path accepts it.
   The solver correction, trust rating, scope refusal and speed mismatch note follow
   Python. Tools without Mach support keep a refusal that states the reason.
@@ -159,6 +162,18 @@ a minor version can change a public interface.
 - Keep full-rank panel node fits to prevent pressure spikes at swept wing roots.
 - Report a panel wake below two main surface spans in the trust notes.
   Refuse a wake below half a span because it can reduce lift and induced drag.
+- Include the zero-lift shift of both decambering modes in the section
+  angle and its derivative. A change in the polar moment alone could
+  cause a large error in lift, even on a straight wing.
+- Reject two-variable decambering for the lifting line and for a vortex
+  lattice with `n_chord=1`. Their single bound vortex cannot give the
+  section pitching moment about the quarter chord.
+- At severe stall risk, the steady viscous coupling now warns that a
+  linear section polar has no stall and the coupling over-predicts lift.
+  The penalty stays the same.
+- The steady viscous coupling now warns that the post-stall solution can
+  depend on the starting angles. It no longer recommends a change to the
+  nonlinear lifting line. All trust penalties stay the same.
 - Reject unknown Ventorum-2D polar options before checking their values.
   Only the flap solver accepts the continuation step.
 - Accept `double` and `float` again as batch precision names for float64 and float32.

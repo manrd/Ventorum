@@ -4,19 +4,26 @@ This page describes the first viscous variant (V1) of the lattice solvers: an an
 
 ## Overview
 
-The inviscid solvers give linear lift curves and no stall. The coupling gives each spanwise strip $j$ one correction angle $\delta_j$ [rad]. The correction changes only the right-hand side of the strip (a uniform change of its section angle of attack); the system matrix does not change. The coupling finds the corrections for which the lift of every strip in the lattice equals the lift of its viscous section polar at the effective angle of the strip.
+The inviscid solvers give linear lift curves and no stall. By default the
+coupling gives each spanwise strip $j$ one correction angle $\delta_j$ [rad].
+It changes the right-hand side of the strip by a uniform change in its
+section angle of attack. The coupling matches the lift of each strip to
+the target from its section polar. With at least two panels along the
+chord, the vortex lattice can also match the pitching moment about the
+quarter chord. Both models keep the same system matrix.
 
 ## Published sources
 
 1. J. B. Tseng and C. E. Lan, NASA TP-2828, 1988: alpha-reduction coupling of a vortex lattice with section data.
 2. C. P. van Dam, J. C. Vander Kam and P. C. Paris, "Design-Oriented High-Lift Methodology for General Aviation and Civil Transport Aircraft", *Journal of Aircraft*, 38(6), 2001, pp. 1076-1084.
 3. S. Gallay and E. Laurendeau, "Nonlinear Generalized Lifting-Line Coupling Algorithms for Pre/Poststall Flows", *AIAA Journal*, 53(7), 2015, pp. 1784-1792.
-4. R. Mukherjee and A. Gopalarathnam, "Poststall Prediction of Multiple-Lifting-Surface Configurations Using a Decambering Approach", *Journal of Aircraft*, 43(3), 2006, pp. 660-668 (decambering: the correction is the departure of the section data from the linear model).
+4. R. Mukherjee and A. Gopalarathnam, ["Poststall Prediction of Multiple-Lifting-Surface Configurations Using a Decambering Approach"](https://doi.org/10.2514/1.15149), *Journal of Aircraft*, 43(3), 2006, pp. 660-668 (two-variable decambering and the simultaneous lift and moment residuals).
 5. H. Glauert, "Theoretical Relationships for an Aerofoil with Hinged Flap", ARC R&M 1095, 1927 (thin-airfoil flap shift); H. Glauert, *The Elements of Aerofoil and Airscrew Theory*, Cambridge University Press, 1926 (thin-airfoil theory, flap effectiveness).
 6. J. Katz and A. Plotkin, *Low-Speed Aerodynamics*, 2nd ed., Cambridge University Press, 2001 (discrete vortex method, method of images).
 7. ISO 2533:1975, Standard Atmosphere (dynamic viscosity of air at sea level).
 8. C. Coulliette and A. Plotkin, ["Aerofoil ground effect revisited"](https://www.cambridge.org/core/journals/aeronautical-journal/article/abs/aerofoil-ground-effectrevisited/561E5C4DD13ED87435EF7B438859EE20), *The Aeronautical Journal* 100, 1996 (the surface pressure lift of a section in ground effect, eq. 30, and its difference from the circulation lift).
 9. R. P. Brent, *Algorithms for Minimization without Derivatives*, Prentice-Hall, 1973, chapter 4 (bracketed root finder; the inversion of the 2D ground pitch curve of the thick-surface coupling).
+10. R. Mukherjee, A. Gopalarathnam and S. Kim, [AIAA Paper 2003-1097](https://ntrs.nasa.gov/citations/20040085758), 2003, Eq. 10 and the paragraph that follows it (the section angle and the single-variable rule).
 
 ## Section plane of a strip
 
@@ -56,7 +63,7 @@ The effective angle of strip $j$, measured from the chord of the clean section, 
 
 $$\alpha_{e,j} = \alpha_{0,j} + \frac{C_{l,\text{inv},j}}{a_j},$$
 
-and the viscous polar is read at the viscous section angle
+and the one-variable model reads the polar at the viscous section angle
 
 $$\alpha_{v,j} = \alpha_{e,j} + \delta_j.$$
 
@@ -100,7 +107,7 @@ line does. It does not subtract the shift again.
 
 With chordwise flap panels, the lattice forces also give the flap
 pitching moment. The added polar moment is only its departure from the
-Glauert thin-airfoil flap moment: subtract
+Glauert thin-airfoil flap moment in the default model. Subtract
 `flap_moment_derivative(hinge) * deflection * kappa` from the polar Cm.
 Here `kappa` is the same ground factor as in the lift reference. This
 keeps the flap moment once. A section-mode lattice keeps its polar Cm.
@@ -123,7 +130,7 @@ The departure of the polar from its thin-airfoil value, $C_{l,\text{visc},j}(\al
 
 $$C_{l,\text{target},j} = C_{l,\text{visc},j}(\alpha_{v,j}) - a_j\left(\alpha_{0,j} - \alpha_{0,\text{TA},j}\right).$$
 
-The constant $a_j(\alpha_{0,j} - \alpha_{0,\text{TA},j})$ is the flap lift that the lattice section lacks against thin-airfoil theory. Properties:
+The constant $a_j(\alpha_{0,j} - \alpha_{0,\text{TA},j})$ is the flap lift that the lattice section lacks against thin-airfoil theory. The following properties apply to the default one-variable model.
 
 - A polar that equals thin-airfoil theory gives $\boldsymbol{\delta} = 0$ at any chordwise panel count, so the coupled result equals the inviscid lattice at the same panel count (`tests/test_alpha_correction.py` checks full-span and partial-span flaps at $n_\text{chord}$ = 4, 8 and 16 and $\alpha$ = 0 and 4 deg).
 - A polar with another flap effect, viscous losses or stall gives the correction of its departure from thin-airfoil theory. This correction does not depend on the chordwise panel count (a test with half of the Glauert flap shift gets $\delta_j = \tau\phi/2$ on every flapped strip at $n_\text{chord}$ = 4 and 16).
@@ -136,7 +143,7 @@ The constant $a_j(\alpha_{0,j} - \alpha_{0,\text{TA},j})$ is the flap lift that 
 
 ## Residual and Newton iteration
 
-The residual of strip $j$ is
+In the one-variable model the residual of strip $j$ is
 
 $$r_j(\boldsymbol{\delta}) = C_{l,\text{inv},j}(\boldsymbol{\delta}) - C_{l,\text{visc},j}(\alpha_{v,j}(\boldsymbol{\delta}), Re_j) + a_j\left(\alpha_{0,j} - \alpha_{0,\text{TA},j}\right).$$
 
@@ -149,6 +156,109 @@ $$J = \frac{\partial \mathbf{r}}{\partial \boldsymbol{\delta}} = -\left(I - M \o
 The Newton step $\omega J^{-1}(-\mathbf{r})$ has the under-relaxation factor $\omega \in (0, 1]$ (input `relaxation`, default 1) and a backtracking line search on $\frac{1}{2}\|\mathbf{r}\|_2^2$. When no Newton step lowers the residual, a damped fixed-point step $\boldsymbol{\delta} + \omega' (D^{-1}\mathbf{r})$ is tried. The iteration stops when $\max_j |r_j|$ is below `tol` (default $10^{-6}$) or after `max_iter` iterations (default 50).
 
 The Reynolds number of strip $j$ is $Re_j = \rho V_\infty c_j / \mu$, with the density $\rho$ [kg/m^3] and the speed $V_\infty$ [m/s] of the flight condition and the dynamic viscosity $\mu$ = `MU_SL`, the single ISA sea-level constant of the package (`ventorum.aero.parasite`, ISO 2533). The flight condition has no viscosity field.
+
+## Two-variable decambering
+
+Use `solve_viscous(..., model="vlm", decambering="two_variable")` with at
+least two panels along the chord. The default is
+`decambering="one_variable"`. The thick-surface solver keeps its own
+moment correction and rejects the two-variable option.
+
+Mukherjee and Gopalarathnam (2006) use two changes in the camber line
+to match section lift and moment at the same polar angle. They use a
+hinged aft segment. Ventorum uses the linear slope of a parabolic
+camber line (Glauert 1926, Katz and Plotkin 2001). This gives a second
+mode on any lattice with at least two panels along the chord.
+
+On each strip the first angle $\delta_1$ [rad] is the uniform correction.
+The second angle $\delta_2$ [rad] sets the change in slope along the
+chord. At control point $i$, let $\xi_i$ be the distance from the
+leading edge along the strip chord, divided by the chord. The change
+in the onset angle [rad] is
+
+$$-\left[\delta_1+(\xi_i-1/2)\delta_2\right].$$
+
+The second set of right-hand sides is the first set multiplied row by
+row by $\xi_i-1/2$. The same LU factors give both sets of circulation
+responses. The lift uses the sum of the bound circulations. Their first
+moment gives the strip pitching-moment coefficient
+
+$$C_{m,j}=-\frac{2}{U_j c_j}
+\sum_{i\in j}\Gamma_i\left(\xi_{b,i}-1/4\right),$$
+
+where $\xi_{b,i}$ uses the midpoint of the bound vortex and $U_j$ [m/s]
+is the onset speed at the strip quarter chord. A force aft of the quarter
+chord gives a negative moment for positive lift. The final loads use the
+vortex forces with the local velocity. They include no additional polar
+couple. Thus `Cm_section`, which reports only the added couple on a
+lattice, is zero here. The circulation moment used in the residual can
+differ from the moment of the three-dimensional forces.
+
+**Lifting line and one chordwise panel.** A single bound vortex at the
+quarter chord has no moment arm about that point. Its circulation cannot
+give the section pitching moment. Mukherjee, Gopalarathnam and Kim (2003)
+set $\delta_2=0$ in this case. Use `decambering="one_variable"` for the
+lifting line and for a vortex lattice with `n_chord=1`. An explicit
+request for two variables raises `InputError`.
+
+**Zero-lift shift.** Both modes change the zero-lift angle. In
+Glauert's thin-airfoil theory the slope $\xi-1/2=-\cos\theta/2$ gives
+$\Delta C_l=-\pi\delta_2/2$ and $\Delta C_m=\pi\delta_2/8$.
+With a lift slope of $2\pi$ per radian, the second mode therefore
+shifts the zero-lift angle by $\delta_2/4$ [rad].
+
+For each strip, use the same discrete 2D section that gives $a_j$ and
+$\alpha_{0,j}$. Include its ground images when the polar uses height.
+Let $\Gamma_\alpha$ be its response to unit incidence. Solve one more
+right-hand side with the same factors. Multiply the unit incidence
+right-hand side at each section control point by $\xi_i-1/2$ to get
+the response $\Gamma_2$. The ratio of the two lift responses is
+
+$$k_j=\frac{\sum_{i\in j}\Gamma_{2,i}}{\sum_{i\in j}\Gamma_{\alpha,i}}.$$
+
+Following Eq. 10 of Mukherjee, Gopalarathnam and Kim (2003), include
+both zero-lift shifts in the section angle. With Ventorum's sign for
+the onset turn and its linear slope mode, both polar reads use
+
+$$\alpha_{v,j}=\alpha_{0,j}+\frac{C_{l,\mathrm{inv},j}}{a_j}
++\delta_{1,j}+k_j\delta_{2,j}.$$
+
+If the polar lift follows the section lift law, the lift residual
+requires $\delta_{1,j}+k_j\delta_{2,j}=0$. Omitting the second shift
+adds a false change in lift when the moment changes. This error also
+occurs on a straight wing.
+
+**Polar targets.** Supply a quarter-chord moment curve (`Cm_data` on a
+tabulated polar) or a constant `Cm0` on a linear airfoil. The lift
+target keeps its flap offset. The moment target is
+
+$$C_{m,\mathrm{target}}=C_{m,\mathrm{polar}}(\alpha_v)
++\Delta C_{m,\mathrm{mesh}}-\Delta C_{m,\mathrm{TA}}.$$
+
+For a chordwise flap, the mesh increment is the flapped minus clean
+moment at zero incidence from the same discrete section used for the
+lift reference. The thin-airfoil increment is the Glauert moment
+derivative times $\phi\kappa$. This keeps the mesh error in the flap
+moment out of the camber correction. Both increments are zero without a
+chordwise flap.
+
+Write $x=(\delta_1,\delta_2)$ and stack the lift and moment coefficients
+as $f=f_0-Dx$. Write $D_l$ for the lift rows of $D$. The derivative of
+the polar angles is
+$H=[I\;\operatorname{diag}(k)]-\operatorname{diag}(1/a)D_l$.
+For either coefficient $q$ with polar slope $m_q$ [1/rad], the residual is the
+computed coefficient minus its target. Its Jacobian rows are
+$-D_q-\operatorname{diag}(m_q)H$. The polar slopes are zero outside
+the table. The largest absolute residual of either coefficient must
+fall below `tol`. A sweep carries both angles forward. The branch search
+changes the starting value of $\delta_1$ and keeps the current $\delta_2$.
+
+The result stores both angles in `details["delta"]` and `details["delta2"]`
+[rad]. The arrays `cm_inviscid`, `cm_viscous` and `cm_flap_offset` in
+`details` give the computed moment, the target and the offset added to the
+polar moment. All three are dimensionless. The tests in
+`tests/test_viscous_decambering.py` check the circulation moments on a
+swept wing with a flap and the change in pitching moment through stall.
 
 ## Factorizations and sweeps
 
@@ -164,6 +274,13 @@ Each condition assembles the system matrix of its lattice. When the matrix is th
 A sweep runs from the angle nearest to zero upward and from there downward. Each condition starts from the corrections of its converged neighbour.
 
 ## Post-stall branches and honesty
+
+The trust score uses the error model of the base solver. The stall
+warning identifies the viscous coupling and the risk that different
+starting angles give different solutions. When a polar has no stall
+limit for the loaded side, the fixed limits still apply. At severe
+stall risk with linear section polars, the warning states that the
+polar has no stall and the coupling over-predicts lift.
 
 A strip with $m_j \le 0$ at the solution has the flag `"post-stall, non-unique"`. Then the solver also runs from a stalled start (every strip $5$ deg above the angle of the Cl maximum of its polar) and from an attached start (every strip $5$ deg below it). Only an interior Cl maximum of a table is a stall. A maximum at an end of the table is not a stall: the table can stop before the stall, for example a ground polar that stops where the section touches the ground. A strip with such a polar keeps its angle in the two starts.
 
