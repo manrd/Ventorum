@@ -84,14 +84,14 @@ Potential flow; the Kutta condition fixes the circulation. Ground effect is the 
 
 ## Verification
 
-[V15](../verification_report.md) in the verification report: Karman-Trefftz section (circle center (-0.07, 0.04), trailing-edge angle 10 deg), pressure lift against the exact solution, and the observed order of the largest $C_p$ error without the trailing-edge node.
+[V15](../verification_report.md) checks a Karman-Trefftz section with circle center (-0.07, 0.04) and trailing-edge angle 10 deg. It compares pressure lift and circulation lift with the exact lift and checks their ratio. It also gives the observed order of the largest $C_p$ error without the trailing-edge node.
 
 The exact $C_l$ uses the chord of the smooth section: the leading edge is the point of the mapped circle with the smallest $x$, found by a bounded 1D minimisation over the circle angle. Thus the exact $C_l$ does not depend on the number of contour points (`tests/test_karman_trefftz.py`). The section coordinates keep the unit chord of their own nodes.
 
 Tests in `tests/test_panel2d.py`, `tests/test_karman_trefftz.py`:
 
 - closed-form stream-function and velocity influences against composite Gauss quadrature (break points at $t = \xi$), 0.1 to 5 panel lengths away, 1e-10 relative; image source influences likewise;
-- Karman-Trefftz airfoil (10 deg trailing edge): pressure and circulation lift each within 0.5 % of exact at 200 panels and within 1 % of each other, $|C_{d,pressure}| < 10^{-3}$; the largest $C_p$ error over all nodes except the trailing-edge node decreases from 100 to 200 to 400 panels with an observed order of at least 1 (at a sharp edge of angle $\tau$ the exact speed is zero but rises as $r^{\tau/(2\pi - \tau)}$, here $r^{0.029}$, so the node values next to the edge converge to it far too slowly for these meshes);
+- For the Karman-Trefftz airfoil with a 10 deg trailing edge, pressure and circulation lift must each be within 0.1 % of the exact lift at 200 panels. Their ratio must be within 1 % of unity and $|C_{d,pressure}| < 10^{-3}$. The largest $C_p$ error over all nodes except the trailing-edge node decreases from 100 to 200 to 400 panels with an observed order of at least 1. At a sharp edge of angle $\tau$ the exact speed is zero but rises as $r^{\tau/(2\pi - \tau)}$ away from the edge. The node values next to the edge converge too slowly on these meshes.
 - symmetric Joukowski section at $\alpha = 0$: $|C_l| < 10^{-10}$; superposition equals a direct solve to 1e-12;
 - prescribed sources against an independent dense assembly by quadrature (written in the test), in free air and in ground effect, sharp and blunt sections, 1e-10; a uniform source sheet on a circle leaves the surface speed unchanged;
 - ground effect against an explicit mirror body (1e-10), $h/c$ = 1000 against free air (1e-4), suction near the ground, geometry under the ground;

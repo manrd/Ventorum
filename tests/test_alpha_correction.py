@@ -622,8 +622,8 @@ def test_ventorum2d_source_works_in_the_coupling(monkeypatch, tmp_path):
 
     def fake_solve(bodies, alpha_deg, Re, **kwargs):
         a = np.atleast_1d(np.asarray(alpha_deg, dtype=float))
-        return SimpleNamespace(alpha=a, Cl=2.0 * np.pi * np.radians(a), Cd=np.full(a.shape, 0.01),
-                               Cl_circulation=np.pi * np.radians(a),
+        return SimpleNamespace(alpha=a, Cl=np.pi * np.radians(a), Cd=np.full(a.shape, 0.01),
+                               Cl_circulation=2.0 * np.pi * np.radians(a),
                                Cm=np.zeros(a.shape), converged=np.ones(a.shape, dtype=bool))
 
     monkeypatch.setattr(v2d, "solve_viscous", fake_solve)
@@ -632,7 +632,29 @@ def test_ventorum2d_source_works_in_the_coupling(monkeypatch, tmp_path):
     cond = FlightCondition(V_inf=40.0, alpha=np.radians(3.0))
     res = solve_viscous(wing, cond, SolverSettings(), source, model="llt")
     assert res.converged
+    assert np.all(res.details["strip_circulation_lift"])
     assert np.all(np.abs(res.details["delta"]) < 1e-8)
+
+
+def test_far_ground_lift_increment_with_ventorum2d_polars(monkeypatch):
+    """The lift increment tends to zero for an AR 8 wing far from the ground."""
+    import ventorum.viscous.alpha_correction as coupling
+    from ventorum.aero.polar_source_v2d import Ventorum2DPolarSource
+
+    monkeypatch.setattr(coupling, "SOURCE_ALPHAS_DEG", np.array([0.0, 2.0, 4.0, 6.0]))
+    source = Ventorum2DPolarSource(cache=False, n_panels=120)
+    wing = make_rectangular_wing(shape="0012")
+    settings = SolverSettings(n_panels=12, n_chord=1)
+
+    def solve(height):
+        cond = FlightCondition(V_inf=15.0, alpha=np.radians(4.0), h=height)
+        return solve_viscous(wing, cond, settings, source, model="llt")
+
+    free, far = solve(None), solve(1000.0)
+    assert free.converged and far.converged
+    assert abs(far.totals.CL - free.totals.CL) < 5e-5
+    for result in (free, far):
+        assert np.all(result.details["strip_circulation_lift"])
 
 
 # ── Branches and convergence ─────────────────────────────────────────────────

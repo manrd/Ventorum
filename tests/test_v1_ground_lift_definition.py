@@ -4,10 +4,9 @@
 The strip lift of the lattice is a circulation lift ``2 Gamma / (V c)``. In
 ground effect a 2D section has a pressure lift and a circulation lift, and
 they differ near a wall (Coulliette and Plotkin 1996). The coupling must
-compare circulation with circulation: a ground polar that holds the
-circulation lift is read with it. These tests check that rule, the data
-path of the circulation lift (polar, table, cache, source) and that free
-air does not change.
+compare circulation with circulation whenever the polar provides it.
+These tests check that rule in free air and ground effect and the data
+path of the circulation lift (polar, table, cache, source).
 """
 
 from __future__ import annotations
@@ -242,14 +241,19 @@ def test_circulation_equal_to_cl_gives_the_same_result_without_the_note():
         assert got[key] == pytest.approx(value, rel=REL_SAME, abs=ABS_SAME), key
 
 
-def test_free_air_table_with_circulation_is_read_with_cl():
-    """In free air the residual reads Cl, also when the polar has circulation data."""
+def test_free_air_table_uses_circulation_when_available():
+    """Changing only the pressure lift must leave the lattice loads unchanged."""
     wing, cond, _, _ = _case("vlm_free_table")
-    table = _table(with_circulation=True)
-    table.Cl_circulation[...] = 0.5 * table.Cl  # never read in free air
-    res = solve_viscous(wing, cond, SolverSettings(n_panels=12, n_chord=4), table, model="vlm")
+    settings = SolverSettings(n_panels=12, n_chord=4)
+    res = solve_viscous(wing, cond, settings, _table(), model="vlm")
     assert not np.any(res.details["strip_circulation_lift"])
     assert res.totals.CL == pytest.approx(_BEFORE["vlm_free_table"]["CL"], rel=REL_SAME, abs=ABS_SAME)
+    table = _table(with_circulation=True)
+    table.Cl *= 0.5
+    coupled = solve_viscous(wing, cond, settings, table, model="vlm")
+    assert coupled.converged
+    assert np.all(coupled.details["strip_circulation_lift"])
+    assert _summary(coupled) == pytest.approx(_summary(res), rel=REL_SAME, abs=ABS_SAME)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -701,7 +705,7 @@ def test_steep_strip_with_a_ground_source_reads_free_air(tmp_path, fake_2d):
     res, texts = _steep_case(60.5, Ventorum2DPolarSource(cache=PolarCache(tmp_path)))
     assert res.converged
     assert fake_2d and all(call.get("height") is None for call in fake_2d)
-    assert not np.any(res.details["strip_circulation_lift"])
+    assert np.all(res.details["strip_circulation_lift"])
     np.testing.assert_allclose(res.details["lift_slope_section"], _free_air_slope(60.5), rtol=1e-12)
     n_ind = int(np.sum(res.details["lattice"].strip_is_right))
     note = (f"{n_ind} of {n_ind} strips are steeper than 60 deg to the ground plane; "

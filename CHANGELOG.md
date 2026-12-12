@@ -123,11 +123,25 @@ a minor version can change a public interface.
 ### Fixed
 
 - Use surface pressure for Ventorum-2D lift in free air and in ground effect.
-  This gives both terms of a ground-effect increment the same definition.
-  Keep circulation lift as a separate result in both solvers and their polars.
-- Explain failed trips near the leading edge when the last iterate has a
-  low momentum-thickness Reynolds number. A trip at zero remains valid.
+  This changes free-air `Cl` in both `solve_inviscid` and `solve_viscous`.
+  Both solvers and their polars keep circulation lift separately.
+  The 3D panel viscous coupling now uses inviscid pressure lift for its
+  section reference curve in free air as it already did in ground effect.
+  For a NACA 0012 with 161 points at 4 deg, the free-air reference lift
+  decreases by 0.05 %.
+- Use circulation lift when available in the lifting-line and vortex-lattice
+  viscous couplings at all heights. This restores the free-air result and
+  removes the spurious lift increment far from the ground.
+- Check both 2D lift values against the exact Karman-Trefftz solution.
+  Compare pressure lift with circulation lift in the verification report.
+- Warn when a saved Ventorum-2D free-air table records an old solver
+  revision that used circulation lift for `Cl`. Rebuild it for pressure lift.
+- Explain failed trips when the last iterate has a low momentum-thickness
+  Reynolds number at forced transition. A trip at zero remains valid.
+  If the flap solver uses up its work budget at zero deflection, the
+  message now includes the original reason for the failure.
 - Warn below a chord Reynolds number of 1e5 in viscous section solves.
+  Keep the warning for converged angles in `ventorum_airfoil_polar`.
   Give the measured convergence counts in the Ventorum-2D manual.
 - Reject unknown Ventorum-2D polar options before checking their values.
   Only the flap solver accepts the continuation step.

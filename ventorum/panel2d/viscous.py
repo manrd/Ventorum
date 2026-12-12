@@ -1718,6 +1718,12 @@ def _solve_angle(body, alpha, re, prev, tol, max_iter, kw, rules=None, cache=Non
     return finish_angle(body, alpha, re, prev, tol, max_iter, kw, rules=rules, cache=cache)
 
 
+def _trip_failure_reason(setup, res, reason: str) -> str:
+    """Show the trip diagnostic before a possibly long solver message."""
+    trip = vii._failed_trip_note(setup, res)
+    return f'{trip}. The solver reported "{reason}"' if trip else reason
+
+
 def row_from_result(setup, res, alpha) -> dict:
     """Return the output row of a Newton result.
 
@@ -1728,8 +1734,7 @@ def row_from_result(setup, res, alpha) -> dict:
     stay.
     """
     if not res.converged:
-        trip = vii._failed_trip_note(setup, res)
-        reason = f"{trip}. {res.reason}" if trip else res.reason
+        reason = _trip_failure_reason(setup, res, res.reason)
         row = _failed_row(alpha, setup.sys.nodes, reason, wake_x=setup.sys.wake_nodes)
         row.update(iterations=int(res.iterations), residual=float(res.residual))
         _add_trip_notes(setup, row)
@@ -2085,9 +2090,7 @@ def solve_viscous_flapped(
                         )
                     wake_nodes = setup.sys.wake_nodes if setup is not None and hasattr(setup, "sys") else None
                     if setup is not None and res is not None:
-                        trip = vii._failed_trip_note(setup, res)
-                        if trip:
-                            reason = f"{trip}. {reason}"
+                        reason = _trip_failure_reason(setup, res, reason)
                     nodes = setup.sys.nodes if setup is not None and hasattr(setup, "sys") else base_shape.coords
                     row = _failed_row(alpha, nodes, reason, wake_x=wake_nodes)
                     row["newton_iterations"] = total_iterations

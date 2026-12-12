@@ -69,17 +69,15 @@ free-air section data (a source runs without the height) and a section
 relation without images, with a trust note. A ground table has no
 free-air data, so a steep strip with a ground table is refused.
 
-Lift definitions in ground effect. The lift ``cl_inv`` of a lattice strip
+Lift definitions. The lift ``cl_inv`` of a lattice strip
 is its circulation lift ``2 Gamma / (V c)``, and the section relation and
 the ground factor ``kappa`` also come from circulations. Near a wall the
 force (pressure) lift of a section differs from its circulation lift
-(Coulliette and Plotkin 1996). So on a strip whose polar holds the ground
-height, the residual reads the circulation lift of the polar
-(``TabulatedAirfoil.Cl_circulation``) when the polar has it. A ground
-polar without circulation data is read with its ``Cl`` as before, and the
-result gets a trust note. In free air the residual reads ``Cl``.
-For Ventorum-2D this is the pressure lift, which can differ from the
-circulation lift even in free air. The reported loads are the Kutta-Joukowski
+(Coulliette and Plotkin 1996). The two can differ even in free air.
+At all heights the lattice residual uses ``TabulatedAirfoil.Cl_circulation``
+when available. Otherwise it uses ``Cl``. A ground polar without
+circulation data also gives a trust note.
+The reported loads are the Kutta-Joukowski
 forces of the lattice with the local velocity, images included: the force
 on the wing.
 
@@ -1387,17 +1385,10 @@ def _strip_flag_names(post_stall: np.ndarray, outside: np.ndarray) -> np.ndarray
     return np.where(post_stall, FLAG_POST_STALL, np.where(outside, FLAG_OUTSIDE_TABLE, FLAG_ATTACHED))
 
 
-def _uses_circulation_lift(polars: Sequence[Any], uses_height: np.ndarray) -> np.ndarray:
-    """Return True for the strips whose residual reads the circulation lift of the polar.
-
-    A strip reads the circulation lift when its polar holds the ground
-    height and has circulation lift data.
-    """
+def _uses_circulation_lift(polars: Sequence[Any]) -> np.ndarray:
+    """Select circulation lift for each lattice strip whose polar supplies it."""
     return np.array(
-        [
-            bool(h) and isinstance(p, TabulatedAirfoil) and p.has_circulation_lift
-            for p, h in zip(polars, uses_height)
-        ],
+        [isinstance(p, TabulatedAirfoil) and p.has_circulation_lift for p in polars],
         dtype=bool,
     )
 
@@ -1466,9 +1457,7 @@ def _solve_condition(
     D = -np.array([np.sum(G[unk_strip == s, :], axis=0) for s in strips]) * scale[:, None]
 
     polars, uses_height, h_over_c = resolver.resolve(lattice, strips, condition, ground, speed=speed)
-    # Circulation with circulation: a ground polar is read with its
-    # circulation lift when it has one (see the module notes).
-    use_circ = _uses_circulation_lift(polars, uses_height)
+    use_circ = _uses_circulation_lift(polars)
     if np.any(uses_height & ~use_circ) and _GROUND_LIFT_NOTE not in notes:
         notes.append(_GROUND_LIFT_NOTE)
     fallback = resolver.fallback_note(lattice, strips)
@@ -1837,7 +1826,7 @@ def solve_viscous(
         differs from ``alpha0_section`` only on a vortex-lattice strip with
         a deflected control), ``strip_h_over_c`` [-],
         ``strip_circulation_lift`` (lattice models only: True on a strip
-        whose residual reads the circulation lift of a ground-effect polar),
+        whose residual reads the circulation lift of its polar),
         ``post_stall_strips``, ``outside_table_strips`` (True on a strip
         whose angle is outside its polar table and not past a stall of the
         table), ``strip_flags`` (``"post-stall, non-unique"``,
@@ -1876,12 +1865,10 @@ def solve_viscous(
     shift) then gives the inviscid vortex-lattice result at the same
     chordwise panel count, not the mesh-converged flap effect.
 
-    In ground effect the strip lift of the lattice is a circulation lift.
-    A polar that holds the ground height is read with its circulation lift
-    (``Cl_circulation_data``, which the in-house 2D source and its tables
-    give) when it has one. A ground polar without it is read with its
-    ``Cl``, and the result gets a trust note: the pressure lift of a
-    section near the ground is smaller than its circulation lift.
+    The lattice compares circulation lift with circulation lift in free
+    air and in ground effect. It uses ``Cl_circulation_data`` when the polar
+    supplies it. Otherwise it uses ``Cl``. A ground polar without circulation
+    data also gives a trust note. The thick-surface coupling uses ``Cl``.
 
     A strip steeper than :data:`STEEP_STRIP_LIMIT_DEG` to the ground plane
     (a fin) uses free-air section data, with a trust note. A steep strip

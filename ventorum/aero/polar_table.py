@@ -63,7 +63,9 @@ import inspect
 import json
 import operator
 import os
+import re
 import threading
+import warnings
 import zipfile
 import zlib
 from dataclasses import dataclass, field
@@ -79,6 +81,10 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from ventorum.aero.polar_source import SectionPolarSource
+
+
+#: First Ventorum-2D solver revision that reports pressure lift in free air.
+_FREE_AIR_PRESSURE_REVISION = ("2026-12-12", 1)
 
 
 def _axis(values: Sequence[float] | np.ndarray, name: str) -> np.ndarray:
@@ -471,6 +477,12 @@ class PolarTable:
         PolarTable
             The stored table.
 
+        Warns
+        -----
+        UserWarning
+            If an old Ventorum-2D free-air table stores circulation lift
+            in Cl. The reader keeps the stored coefficients.
+
         Raises
         ------
         ValueError
@@ -478,9 +490,21 @@ class PolarTable:
             a valid table.
         """
         try:
-            return cls._read_npz(path)
+            table = cls._read_npz(path)
         except (OSError, EOFError, TypeError, ValueError, zipfile.BadZipFile, zlib.error) as exc:
             raise ValueError(f"Cannot read polar table {path}: {exc}.") from exc
+        info = table.source_info
+        if (table.h_over_c is None and table.Cl_circulation is None
+                and info.get("source") == "Ventorum2DPolarSource"):
+            # The version string also contains the package version and a fingerprint.
+            match = re.search(r"\bsolver revision (\d{4}-\d{2}-\d{2})\.(\d+)(?:,|$)", str(info.get("version")))
+            if match and (match[1], int(match[2])) < _FREE_AIR_PRESSURE_REVISION:
+                warnings.warn(
+                    f"This free-air table from Ventorum-2D solver revision {match[1]}.{match[2]} "
+                    "stores circulation lift in Cl. Rebuild the table to use pressure lift in Cl.",
+                    UserWarning, stacklevel=2,
+                )
+        return table
 
     @classmethod
     def _read_npz(cls, path: str | Path) -> PolarTable:

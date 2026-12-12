@@ -1037,14 +1037,16 @@ def test_low_ground_height_does_not_raise():
     assert any(t.startswith("solve_viscous: alpha = 4 deg did not converge") for t in texts)
 
 
-@pytest.mark.parametrize("trip", [0.0, 0.01])
-def test_failed_early_trip_names_low_momentum_thickness_reynolds_number(trip):
+@pytest.mark.parametrize("trip,re", [(0.0, 1e6), (0.01, 1e6), (0.05, 2e5)])
+def test_failed_early_trip_names_low_momentum_thickness_reynolds_number(trip, re):
     """An early trip can put the turbulent closure at low Re_theta."""
     with pytest.warns(UserWarning, match="forced transition.*Re_theta.*turbulent"):
-        result = solve_viscous(_naca("0012", 80), 2.0, 1e6, xtr=(1.0, trip), work_budget=3)
+        result = solve_viscous(_naca("0012", 80), 2.0, re, xtr=(1.0, trip), work_budget=3)
     assert not result.converged and np.isnan(result.Cl)
     assert "lower" in result.reason and f"x/c = {trip:g}" in result.reason
-    assert "Re_theta" in result.reason and "leading edge" in result.reason
+    assert "low Re_theta" in result.reason and "leading edge" not in result.reason
+    assert result.reason.startswith("The last iterate has low Re_theta")
+    assert ". work budget" not in result.reason
     assert "work budget" in result.reason and result.newton_iterations == 3
 
 
@@ -1085,6 +1087,8 @@ def test_flap_start_keeps_trip_and_low_reynolds_diagnostics():
                                        deflection_deg=5.0, xtr=(0.0, 0.0), work_budget=3)
     assert not result.converged
     assert "work budget" in result.reason and "Re_theta" in result.reason
+    assert "leading edge" not in result.reason and ". work budget" not in result.reason
+    assert "work budget of 3 Newton iterations" in result.reason
     assert "Re = 30000" in result.reason
 
 

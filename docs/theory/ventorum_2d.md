@@ -250,9 +250,17 @@ The protocol `SectionPolarSource` defines the standard interface for 2D section 
 
 The polar stores pressure lift in `Cl_data` and circulation lift in
 `Cl_circulation_data` for free air and ground effect. `PolarTable`
-interpolates `Cl` and `Cl_circulation` separately. Rebuild saved free-air
-tables from earlier versions to use pressure lift. The polar cache
-checks the solver revision automatically.
+interpolates `Cl` and `Cl_circulation` separately. The lifting-line and
+vortex-lattice viscous couplings use circulation lift at all heights when
+available. The thick-surface coupling uses pressure lift.
+
+Rebuild free-air polars and tables from before solver revision
+`2026-12-12.1` to use pressure lift in `Cl`. These files stored circulation
+lift in `Cl` alone. `PolarTable.from_npz` warns when the stored Ventorum-2D
+revision identifies such a table. It keeps the original values.
+An aircraft JSON file does not record the solver revision of a
+`TabulatedAirfoil`. Check the origin of these polars before use.
+The polar cache checks the solver revision automatically.
 
 Both sources translate section points to put the leading edge at the origin
 and scale them to unit chord. They keep the angle of the section axes.

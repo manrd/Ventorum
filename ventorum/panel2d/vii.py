@@ -495,9 +495,8 @@ def _failed_trip_note(setup: CaseSetup, result: NewtonResult) -> str | None:
             trips.append(f"{name} side at x/c = {setup.xtr[side]:g} (Re_theta = {rt:.3g})")
     if not trips:
         return None
-    return (f"forced transition near the leading edge on the {' and '.join(trips)}. "
-            "The last iterate has low Re_theta at the trip. The turbulent H* closure "
-            "can prevent convergence here. Try a trip farther downstream")
+    return (f"The last iterate has low Re_theta at forced transition on the {' and '.join(trips)}. "
+            "The turbulent H* closure can prevent convergence here. Try a trip farther downstream")
 
 
 def _third_turbulent(setup: CaseSetup, st: CaseState):
