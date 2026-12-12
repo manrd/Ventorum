@@ -58,6 +58,50 @@ def test_valid_cost_model_is_used(profile_settings):
     assert not _runtime_warnings(record)
 
 
+@pytest.mark.parametrize("family", ["vlm", "panel3d"])
+def test_cost_model_warns_once_for_another_gpu(profile_settings, monkeypatch, family):
+    import torch
+
+    model = _good_model()
+    if family == "panel3d":
+        model = {"n": [100], "cpu": [0.01], "gpu": [0.02], "winner": ["cpu"], "crossover_panels": None}
+    settings = {"name": f"Previous GPU ({family})", "model": {"vlm": {"float32": model}}, "panel3d": {"float32": model}}
+    profile_settings["gpu"] = settings
+    monkeypatch.setattr(gpu, "available", lambda: True)
+    queries = []
+
+    def name(index):
+        queries.append(index)
+        return "Current GPU"
+
+    monkeypatch.setattr(torch.cuda, "get_device_name", name)
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        assert gpu.cost_model(family) is model
+        assert gpu.cost_model(family) is model
+    msgs = _runtime_warnings(record)
+    assert len(msgs) == 1 and "Previous GPU" in msgs[0] and "Current GPU" in msgs[0]
+    assert "ventorum-tune" in msgs[0]
+    assert queries == [0]
+
+
+def test_forced_gpu_warns_once_at_first_solve(profile_settings, monkeypatch):
+    monkeypatch.setenv("VENTORUM_DEVICE", "gpu")
+    monkeypatch.setattr(gpu, "_device", gpu._env("VENTORUM_DEVICE", gpu.DEVICES, "auto"))
+    monkeypatch.setattr(gpu, "_status", (False, "No test GPU."))
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        assert not gpu.available() and not gpu.info()["available"]
+        assert not _runtime_warnings(record)
+        use, reason = gpu.use_gpu(1.0, return_reason=True)
+        assert not use and "No test GPU." in reason
+        assert len(_runtime_warnings(record)) == 1
+        assert not gpu.use_gpu(2.0, "panel3d")
+    msgs = _runtime_warnings(record)
+    assert len(msgs) == 1
+    assert "VENTORUM_DEVICE=gpu" in msgs[0] and "No test GPU." in msgs[0] and "CPU" in msgs[0]
+
+
 @pytest.mark.parametrize("bad", [
     _good_model(n=(100, 100)),                       # repeated panel count
     _good_model(n=(1000, 100)),                      # decreasing panel count

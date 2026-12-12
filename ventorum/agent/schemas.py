@@ -1782,8 +1782,9 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "ventorum_machine_capabilities",
         "description": "Hardware capabilities of this machine: public hardware data (never a machine "
                        "identifier or a fingerprint), available kernel backends, Cython thread mode, "
-                       "torch device, GPU data, GPU pipeline device and precision, and tuning profile "
-                       "status, with one sentence of advice. Takes no input.",
+                       "torch device, detected GPUs, GPU pipeline availability, reason, device and precision. "
+                       "Reports the active profile status and Ventorum version and warns of a newer file. "
+                       "Takes no input.",
         "parameters": {
             "type": "object",
             "properties": {},
@@ -1793,18 +1794,19 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "ventorum_tune_machine",
         "description": "Measure this machine and write its tuning profile (same result as ventorum-tune). "
-                       "Takes about half a minute with quick true and up to two minutes with quick false. "
-                       "Tuning changes the speed; the device choice can change results at the float32 "
-                       "round-off level (about 1e-7 to 1e-6 relative). This tool is outside the work "
-                       "budget: its duration is stated here instead.",
+                       "The tool is outside the work budget. Tuning blocks the agent server. A full run "
+                       "takes many minutes (more than ten on the reference machine). A quick run is shorter. "
+                       "Unset VENTORUM_DISABLE_AUTOTUNE before tuning. Tuning changes the speed. With float32, "
+                       "relative differences are about 1e-7 to 1e-6 for small lattices, up to about 2e-5 on "
+                       "larger lattices and sweeps (the parity tolerance of the GPU tests).",
         "parameters": {
             "type": "object",
             "properties": {
                 "quick": {"type": "boolean", "default": True,
-                          "description": "Skip the large cases (about 3 times faster). Default true."},
+                          "description": "Skip the large cases. Default true."},
                 "save": {"type": "boolean", "default": True,
                          "description": "Write the profile to the user configuration folder. "
-                                        "Default true."},
+                                        "Return only the file name in profile_path. Default true."},
             },
             "additionalProperties": False,
         },

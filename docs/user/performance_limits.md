@@ -191,7 +191,7 @@ small batches run on the CPU even on GPUs that would win them.
 on the machine from its GPU step, without extra timing: the smallest work
 where the GPU median beats the CPU median at 1 case (`min_work`), and the
 smallest winning case count from the 1 and 33 case timings at the smallest
-measured lattice (`min_cases`), stored in the profile (schema 3). The cost
+measured lattice (`min_cases`), stored since profile schema 3. The cost
 model decides whenever the panel count is known; the thresholds only decide
 when it is not known.
 
@@ -229,7 +229,7 @@ GPU would be faster. To see the crossovers on a machine, run
 
 ## PL-7: The 3D panel kernels run in float64 only
 
-**What happens.** The panel kernels decide whether a target point lies on the plane of a panel with a tolerance that follows the precision of the inputs and the size of the panel. In float32 this band is about 1e-5 of the panel scale. A wake panel of the default wake is long (50 times the largest chord), so its float32 band is about 0.3 mm for a 1 m chord. On a fine mesh, the body points near the trailing edge lie closer than that to the wake plane: in float32 their wake influence becomes zero, and the lift of the wing is wrong (by most of its value at the default mesh).
+**What happens.** The panel kernels use a tolerance to decide whether a target point lies on a panel plane. The half-width of the band is 32 times the machine epsilon of the input type times the panel scale. The scale is the distance from the origin to the centroid plus the panel diameter. In float32 the half-width is about 3.8e-6 of that scale. The default wake length is 50 times the largest chord. On a fine mesh, body points near the trailing edge can lie inside the band of a long wake panel. Their wake influence then becomes zero, which can remove most of the computed lift.
 
 **What Ventorum does now.** The numpy, Numba, Warp and PyTorch panel kernels refuse float32 inputs and float32 kernel arithmetic with a `ValueError`. The panel solver builds its geometry and assembles its matrices in float64 on every backend; on the GPU it rounds the assembled matrix to the solve precision (float32 by default) after the float64 assembly. Results of the solver do not change.
 
@@ -247,30 +247,17 @@ GPU would be faster. To see the crossovers on a machine, run
 
 **How to remove the limit.** The work regression is removed. The remaining extra work of a failed probe is a known cost.
 
-## PL-9: `machine_capabilities` reports Apple MPS as a usable GPU (macOS)
+## PL-9: A detected GPU can be unavailable to the pipelines
 
-**Cause.** The hardware scan (`ventorum/hardware/detector.py`,
-`_detect_gpu_capabilities`) sets the GPU as available when PyTorch finds
-the Apple MPS device, and also when `nvidia-smi` lists a GPU but PyTorch
-has no CUDA build. The agent tool `machine_capabilities`
-(`ventorum/agent/tools.py`) copies this value to `gpu.available`, and its
-summary gives, for example, "GPU: Apple MPS". The GPU pipelines of the
-lattice solvers need CUDA and NVIDIA Warp. On these machines
-`gpu_pipeline.available` is false, and every solve runs on the CPU.
+**Cause.** The hardware scan can find an Apple MPS device or a GPU that
+only `nvidia-smi` sees. The GPU pipelines require a CUDA or ROCm device
+that PyTorch can use. NVIDIA Warp is optional.
 
-**What Ventorum does now.** Nothing more. The `gpu_pipeline` part of the
-payload is correct; only `gpu.available` and the summary text can make an
-agent or a user expect GPU solves.
-
-**Cost.** No solve becomes slower. An agent can plan for GPU speed that
-the machine does not give (for example large batches that it expects on
-the GPU). It is not tested on macOS.
-
-**How to remove the limit.** Options to study: state in `gpu` that the
-device is not usable by the GPU pipelines (for example a separate key for
-the pipelines, or the reason from `ventorum.gpu.unavailable_reason()` in
-the summary), and say "no CUDA GPU" in the summary when only MPS or
-`nvidia-smi` finds a device.
+**What Ventorum does now.** The agent tool `ventorum_machine_capabilities`
+reports detection in `gpu.available`. Its summary gives the pipeline
+availability and the reason when the pipelines cannot run. Check
+`gpu_pipeline.available` before you plan a GPU batch. With MPS alone,
+the lattice solvers run on the CPU. The macOS case is untested.
 
 ## PL-10: Parallel cases with Numba kernels need a thread-safe threading layer (macOS)
 
@@ -339,6 +326,46 @@ backend. Without Warp (AMD GPUs) there is no choice and no cost.
 **How to remove the limit.** Time each family with a case of its own and
 store one choice per family, with a test that the stored choice of each
 family is used.
+
+## Other macOS limits
+
+The following items have not been tested on macOS.
+
+### PL-13: XFOIL file paths
+
+The 64-character path limit in XFOIL can prevent a run when the macOS
+temporary folder has a long name. The limit applies to the full path,
+including the file name.
+
+### PL-14: Memory checks
+
+Each solver settings check runs `sysctl` to read physical memory.
+Repeated checks start a new process each time. If the query fails,
+Ventorum assumes 8 GB. This fallback can cause a false refusal on a
+machine with more memory.
+
+### PL-15: Accelerate BLAS
+
+`threadpoolctl` cannot limit the threads of Accelerate BLAS.
+Parallel cases can therefore use more threads than the plan assigns.
+
+### PL-16: Core types
+
+The parallel plan counts efficiency cores and performance cores equally.
+Without processor affinity, it cannot assign work to a specific core type.
+Cases with the same work can finish at different times.
+
+### PL-17: PyTorch on Intel Macs
+
+Ventorum requires PyTorch 2.2 or later. PyTorch releases after 2.2.2
+have no macOS x86_64 wheels. This limits the versions that an Intel Mac
+can install from wheels.
+
+### PL-18: Polar cache location
+
+The default polar cache is `~/.cache/ventorum/polars` on macOS too.
+This folder works but is outside the usual macOS cache folder.
+Set `VENTORUM_CACHE` to select a different parent folder.
 
 ## Ground-sweep solve
 

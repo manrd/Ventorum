@@ -46,6 +46,36 @@ def test_profile_can_be_disabled(config_dir, monkeypatch):
     assert prof.active_profile() is None
 
 
+def test_disabled_tuner_refuses_before_measurements(config_dir, monkeypatch, capsys):
+    from ventorum.hardware import __main__, detector, tuner
+
+    monkeypatch.setenv("VENTORUM_DISABLE_AUTOTUNE", "1")
+    monkeypatch.setattr(detector, "scan_hardware", lambda **kwargs: pytest.fail("The tuner started."))
+    with pytest.raises(ValueError, match="VENTORUM_DISABLE_AUTOTUNE"):
+        tuner.tune_machine(save=False)
+    assert __main__.main(["tune", "--quick"]) != 0
+    assert "VENTORUM_DISABLE_AUTOTUNE" in capsys.readouterr().err
+    assert not prof.profile_path().exists()
+
+
+def test_tuner_scans_the_gpu_without_changing_the_fingerprint(config_dir, monkeypatch):
+    from ventorum.hardware import detector, tuner
+
+    monkeypatch.setattr(detector, "_detect_gpu_capabilities", lambda: {
+        "available": True, "name": "Test GPU", "count": 1, "vram_gb": 8.0,
+        "cuda_version": None, "compute_capability": None,
+    })
+
+    def no_measurements(quick, say, hw, *args):
+        return tuner._make_profile(prof, {}, {}, hw, quick, 0.0, vt)
+
+    monkeypatch.setattr(tuner, "_tune_steps", no_measurements)
+    data = tuner.tune_machine(save=False, verbose=False)
+    assert data["hardware"]["gpu_available"] is True
+    assert data["hardware"]["gpu_name"] == "Test GPU"
+    assert data["fingerprint"] == get_machine_fingerprint()
+
+
 def test_profile_file_does_not_store_the_machine_identity(config_dir):
     from ventorum.hardware.detector import scan_hardware
 

@@ -11,15 +11,21 @@ With `n_jobs` `"auto"`, `"max"` or `-1`, the product of the cases in parallel an
 
 ## Tuning
 
-Run the tuner once after installation, and again after a hardware change:
+Run the tuner once after installation. Run it again after a hardware change.
+
+A full run takes many minutes (more than ten on the reference machine). Use `ventorum-tune --quick` for a shorter run. Tuning through `ventorum_tune_machine` blocks the agent server until the run ends.
 
 ```bash
-ventorum-tune            # up to two minutes (--quick: about half a minute); or: python -m ventorum.hardware tune
+ventorum-tune            # full run, also available as python -m ventorum.hardware tune
 ventorum-tune --quick    # skips the large cases
 ventorum-tune show       # prints the stored profile and says if it matches this machine
 ```
 
-The tuner measures, for small, medium and large cases, the kernel backend for each kernel function (tensor, influence, induced, trefftz), the best thread count for one case, and the best split of the cores for batches. With a CUDA GPU it also measures the cost model of the CPU and GPU paths (profile key `gpu`), and it measures the VJP backend of the adjoint gradients (`grad_vjp`). It stores a profile in the user configuration folder (`ventorum-tune path` prints it). The tuner never runs before an ordinary analysis. Ventorum does not depend on it: without a profile, or when the profile belongs to another machine, it uses built-in defaults that work on any machine. Tuning changes the speed; the device choice can change results at the float32 round-off level (about 1e-7 to 1e-6 relative). The profile also stores `torch_device`, the torch device of the tuning run.
+The tuner measures the kernel backend for each kernel function (tensor, influence, induced, trefftz), the best thread count for one case and the best split of the cores for batches. It checks small, medium and large cases. The quick run skips large cases. With a supported GPU, it also measures the cost model of the CPU and GPU paths (profile key `gpu`). It measures the VJP backend of the adjoint gradients (`grad_vjp`) and records the torch device (`torch_device`).
+
+The tuner stores the profile in the user configuration folder. Run `ventorum-tune path` to see the path. Ventorum never starts the tuner before an ordinary analysis. Without a matching profile it uses built-in defaults.
+
+Tuning can change the device and the speed. With float32, relative differences are about 1e-7 to 1e-6 for small lattices, up to about 2e-5 on larger lattices and sweeps (the parity tolerance of the GPU tests).
 
 ## Kernel backend choice
 
@@ -36,7 +42,7 @@ The default of the platform is Numba where it is installed on macOS (the Cython 
 | Environment variable | Effect |
 | --- | --- |
 | `VENTORUM_CONFIG_DIR` | Folder of the profile |
-| `VENTORUM_DISABLE_AUTOTUNE=1` | Ignore the profile; use the defaults |
+| `VENTORUM_DISABLE_AUTOTUNE=1` | Ignore the profile, use the defaults and refuse tuning runs |
 | `VENTORUM_KERNEL=numpy` | Force the numpy reference kernels for all kernel functions (overrides the profile) |
 | `VENTORUM_KERNEL=numba` | Force the compiled Numba kernels for all kernel functions (overrides the profile) |
 | `VENTORUM_KERNEL=cython` | Force the compiled Cython kernels for all kernel functions (OpenMP threads; Python threads on macOS, see [known performance limits](performance_limits)) |

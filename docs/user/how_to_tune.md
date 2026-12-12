@@ -9,6 +9,8 @@ ventorum-tune show       # prints the stored profile and says if it matches this
 ventorum-tune path       # prints the profile file path
 ```
 
+A full run takes many minutes (more than ten on the reference machine). Use `ventorum-tune --quick` for a shorter run. Tuning through `ventorum_tune_machine` blocks the agent server until the run ends. Unset `VENTORUM_DISABLE_AUTOTUNE` before you start. When this flag is active, the tuner refuses to run because it cannot apply candidate profiles.
+
 ## What the tuner measures
 
 The tuner (`ventorum.hardware.tuner`) measures in this order:
@@ -29,11 +31,15 @@ The tuner writes a JSON profile (schema 4; schema-2 and schema-3 profiles still 
 
 The panel entry is `settings.gpu.panel3d.<precision>`. It stores panel counts (`n`), cold solve times in seconds (`cpu`, `gpu`), the `winner` at each size and `crossover_panels`. The crossover interpolates the time ratio on logarithmic axes with the 5 % gain gate; it is null when no measured size passes the gate. Dispatch interpolates each device time as a power law in panel count, as for the lattice cost models. Each ground configuration counts one assembly and factorization. The dispatch reason names this profile entry. Older profiles, a quick run, or a missing entry for the selected precision use the fixed panel crossover in `ventorum.gpu.DEFAULT_PANEL3D_CROSSOVER`, and the reason names the default. The panel method never uses the VLM model.
 
-A profile with an unsupported schema is ignored; run `ventorum-tune` again. A profile of another machine is ignored (fingerprint check). Ventorum never runs the tuner by itself and never depends on the profile: without a matching profile it uses built-in defaults that work on any machine.
+Ventorum ignores profiles with an unsupported schema or a different machine fingerprint. It never starts the tuner on its own. Without a matching profile it uses built-in defaults.
+
+The fingerprint excludes the GPU. At first use of a cost model, Ventorum compares `settings.gpu.name` with the current GPU name when both are available. If they differ, it warns once and keeps the model. Run `ventorum-tune` again after a GPU change.
 
 ## Effect on results
 
-Tuning changes the speed; the device choice can change results at the float32 round-off level (about 1e-7 to 1e-6 relative). All backends agree with the numpy reference to round-off. Check the active profile with `ventorum-tune show`. Disable it for one run with `VENTORUM_DISABLE_AUTOTUNE=1`.
+Tuning can change the device and the speed. With float32, relative differences are about 1e-7 to 1e-6 for small lattices, up to about 2e-5 on larger lattices and sweeps (the parity tolerance of the GPU tests).
+
+Run `ventorum-tune show` to check the stored file. A running process keeps the profile it loaded, even if another process writes a new one. Restart the process to load the new file. Set `VENTORUM_DISABLE_AUTOTUNE=1` to ignore the profile.
 
 ## Tuning inside a running program
 

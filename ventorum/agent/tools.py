@@ -5241,29 +5241,35 @@ def free_flight_batch(
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def _profile_status(hw_fingerprint: str) -> tuple[dict[str, Any], str]:
-    """Return the tuning profile status and one sentence of advice.
+    """Return the profile status of this process and advice on the profile file.
 
     The status is ``"disabled"`` (autotuning switched off), ``"none"`` (no
-    profile file), ``"old schema"``, ``"other machine"`` or ``"valid"`` (with
-    the creation date and whether the run was quick). *hw_fingerprint* is the
-    fingerprint of this machine.
+    active profile), ``"old schema"``, ``"other machine"`` or ``"valid"`` (with
+    the Ventorum version, creation date and quick flag). Use *hw_fingerprint*
+    only to explain why the process rejected a file.
     """
     from ventorum.hardware import profile as _prof
 
     if _prof.autotune_disabled():
         return ({"status": "disabled"},
                 "Autotuning is disabled by VENTORUM_DISABLE_AUTOTUNE, so no tuning profile is used.")
-    data = _prof.read_profile()
-    if data is None:
-        return ({"status": "none"}, "Run ventorum_tune_machine to measure this machine.")
-    if data.get("schema") not in _prof.ACCEPTED_SCHEMAS:
-        return ({"status": "old schema"}, "Run ventorum_tune_machine to measure this machine.")
-    if data.get("fingerprint") != hw_fingerprint:
-        return ({"status": "other machine"}, "Run ventorum_tune_machine to measure this machine.")
-    return ({"status": "valid", "created_utc": data.get("created_utc"),
-             "quick": bool(data.get("quick", False))},
-            "This machine has a valid tuning profile. Run ventorum_tune_machine again after a "
-            "hardware change.")
+    data = _prof.active_profile()
+    newer = _prof._profile_file_newer()
+    if data is not None:
+        status = {"status": "valid", "created_utc": data.get("created_utc"),
+                  "ventorum_version": data.get("ventorum_version"), "quick": bool(data.get("quick", False))}
+        advice = "Run ventorum_tune_machine again after a hardware change."
+    else:
+        status = {"status": "none"}
+        advice = "Run ventorum_tune_machine to measure this machine."
+        if not newer and (stored := _prof.read_profile()) is not None:
+            if stored.get("schema") not in _prof.ACCEPTED_SCHEMAS:
+                status["status"] = "old schema"
+            elif stored.get("fingerprint") != hw_fingerprint:
+                status["status"] = "other machine"
+    if newer:
+        advice = "The profile file is newer than the state in this process. Restart the server to read it."
+    return status, advice
 
 
 @_tool
@@ -5273,7 +5279,9 @@ def machine_capabilities() -> dict[str, Any]:
     Takes no input. The hardware data never contains a machine identifier
     or a fingerprint hash. The profile status is ``"none"``,
     ``"valid"``, ``"other machine"``, ``"old schema"`` or ``"disabled"``.
-    The GPU pipeline device and precision come from ``ventorum.gpu.info()``.
+    The profile status describes the loaded state. The advice identifies a
+    newer file. The hardware scan can find a GPU that the pipelines cannot
+    use. See ``gpu_pipeline.available`` and ``gpu_pipeline.reason``.
 
     Returns
     -------
@@ -5303,11 +5311,16 @@ def machine_capabilities() -> dict[str, Any]:
     gpu_pipeline = _gpu.info()
     profile, advice = _profile_status(hw.fingerprint)
     gpu_txt = hw.gpu_name if hw.gpu_available else "no GPU"
+    pipeline_txt = "available"
+    if not gpu_pipeline["available"]:
+        pipeline_txt = f"unavailable. {gpu_pipeline['reason']}"
+        if hw.gpu_available:
+            gpu_txt = f"{gpu_txt} (not usable by PyTorch for these pipelines)"
     summary = (
         f"[Ventorum RESULT] Machine: {hw.system} {hw.machine}, {hw.logical_cores} threads "
         f"({hw.physical_cores} cores), {hw.total_ram_gb:g} GB RAM, GPU: {gpu_txt}. "
         f"Kernel backends: {', '.join(backends)}. Cython threads: {cython_threads}. "
-        f"Torch device: {torch_device}. GPU pipeline: device {gpu_pipeline['device']}, "
+        f"Torch device: {torch_device}. GPU pipeline: {pipeline_txt.rstrip('.')}. Device {gpu_pipeline['device']}, "
         f"precision {gpu_pipeline['precision']}. Profile: {profile['status']}. {advice}"
     )
     return {
@@ -5332,16 +5345,18 @@ def tune_machine(quick: bool = True, save: bool = True) -> dict[str, Any]:
     tuner sets the device, the precision and the machine profile for the
     whole process while it measures. So a call while other tool calls run
     in this process is refused with ``"invalid_input"``, and other tool
-    calls are refused while the tuning run is in progress. This
-    tool is outside the work budget: it takes about half a minute with
-    *quick* true and up to two minutes with *quick* false. Tuning changes
-    the speed; the device choice can change results at the float32
-    round-off level (about 1e-7 to 1e-6 relative).
+    calls are refused while the tuning run is in progress. The tool is
+    outside the work budget. Tuning blocks the agent server. A full run
+    takes many minutes (more than ten on the reference machine). A quick
+    run is shorter. Unset ``VENTORUM_DISABLE_AUTOTUNE`` before tuning.
+    Tuning changes the speed. With float32, relative differences are about
+    1e-7 to 1e-6 for small lattices, up to about 2e-5 on larger lattices
+    and sweeps (the parity tolerance of the GPU tests).
 
     Parameters
     ----------
     quick : bool
-        Skip the large cases (about 3 times faster). Default True.
+        Skip the large cases. Default True.
     save : bool
         Write the profile to the user configuration folder. Default True.
 
@@ -5351,7 +5366,8 @@ def tune_machine(quick: bool = True, save: bool = True) -> dict[str, Any]:
         Payload with ``"status"``, ``"executive_summary"``, the kernel
         choices per size class (``"kernels"``), the thread and batch settings
         (``"single"``, ``"batch"``) and the tuning time
-        (``"tuning_seconds"``).
+        (``"tuning_seconds"``). When saved, ``"profile_path"`` gives only
+        the file name.
     """
     q = boolean(quick, "quick")
     s = boolean(save, "save")
@@ -5384,8 +5400,9 @@ def tune_machine(quick: bool = True, save: bool = True) -> dict[str, Any]:
         "executive_summary": (
             f"[Ventorum RESULT] Tuned this machine in {fmt(seconds, '.1f')} s "
             f"(quick={q}, saved={s}): kernel backends per size class for "
-            f"{', '.join(sorted(kernels))}. Tuning changes the speed; the device choice can "
-            "change results at the float32 round-off level (about 1e-7 to 1e-6 relative)."
+            f"{', '.join(sorted(kernels))}. Tuning changes the speed. With float32, relative differences "
+            "are about 1e-7 to 1e-6 for small lattices, up to about 2e-5 on larger lattices and sweeps "
+            "(the parity tolerance of the GPU tests)."
         ),
         "kernels": kernels,
         "single": settings.get("single", {}),
@@ -5396,7 +5413,7 @@ def tune_machine(quick: bool = True, save: bool = True) -> dict[str, Any]:
     if s:
         from ventorum.hardware.profile import profile_path
 
-        out["profile_path"] = str(profile_path())
+        out["profile_path"] = profile_path().name
     return out
 
 

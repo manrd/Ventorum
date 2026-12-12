@@ -16,6 +16,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--quick", action="store_true", help="skip the large cases")
     args = parser.parse_args(argv)
 
+    from ventorum.core.errors import InputError
     from ventorum.hardware import active_profile, profile_path, read_profile, tune_machine
 
     if args.command == "path":
@@ -29,7 +30,11 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(data, indent=2, sort_keys=True))
         print("Matches this machine:", active_profile() is not None)
         return 0
-    tune_machine(quick=args.quick)
+    try:
+        tune_machine(quick=args.quick)
+    except InputError as exc:
+        print(f"ventorum-tune: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 

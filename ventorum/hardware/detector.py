@@ -336,8 +336,9 @@ def generate_fingerprint(
     total_ram_gb : float
         Total system RAM. Bucketed to nearest whole GB to prevent false
         mismatches from dynamic OS memory reservations.
-    gpu_name : str or None
-        Primary GPU name, or 'none' if no GPU is active.
+    gpu_name : str or None, optional
+        GPU name to include in the hash. Both machine scans and profile
+        checks omit this argument. They always hash "none" for the GPU.
 
     Returns
     -------
