@@ -29,6 +29,7 @@ from ventorum.unsteady.timedomain import (
 )
 
 _DEFAULT_N_CHORD = 20
+_SHED_FRACTION = 0.25  # Katz and Plotkin (2001, chapter 13).
 _WAKE_BLOCK_BYTES = 64 * 2**20
 
 
@@ -127,6 +128,7 @@ class _PanelStepper:
         # Keep the orientation of the steady wake, also on mirrored surfaces.
         self._reverse = np.all(wake.panels[:, 1] == self._te[:, 1], axis=1)
         self._previous_edge = None
+        self._previous_shed = None
         self._rows: list[np.ndarray] = []
         self._strengths: list[np.ndarray] = []
         self._steady = initial_wake == "steady"
@@ -238,19 +240,44 @@ class _PanelStepper:
             body = (panels - origin) @ rot + solver.ref_point
             rhs -= solver._doublet(solver.centroids, body) @ np.concatenate(self._strengths[i:i + size])
 
-    def _wake_row(self, origin, rot, steady):
-        """Return the new row in the body and convecting frames [m]."""
-        solver = self.solver
-        edge = (self._te - solver.ref_point) @ rot.T + origin
-        if not len(edge) or (not self.step and not self._steady):
-            return edge, None, None
-        if steady or not self.step:
-            first = solver.wake.panels
-            return edge, first, (first - solver.ref_point) @ rot.T + origin
-        back = self._previous_edge
+    def _wake_row(self, edge, back):
+        """Join two lines [m] with the panel orientation of the steady wake."""
         row = np.stack((edge[:, 0], back[:, 0], back[:, 1], edge[:, 1]), axis=1)
         row[self._reverse] = row[self._reverse][:, [0, 3, 2, 1]]
-        return edge, (row - origin) @ rot + solver.ref_point, row
+        return row
+
+    def _attached_row(self, rhs, origin, rot, starting_sheet):
+        """Apply the shed wake to the RHS [m^2/s] and return the attached panels [m]."""
+        solver = self.solver
+        if not len(self._te):
+            return None
+        edge = (self._te - solver.ref_point) @ rot.T + origin
+        previous = self._previous_edge
+        self._previous_edge = edge
+        if starting_sheet:
+            # Solve the full starting sheet. Store only the part aft of
+            # the first shed line so the sheet stays continuous at release.
+            length = min(_SHED_FRACTION * self.speed * self.dt, solver.wake_length)
+            self._previous_shed = edge + length * rot[:, 0]
+            self._rows.clear()
+            self._strengths.clear()
+            if length < solver.wake_length:
+                far = edge + solver.wake_length * rot[:, 0]
+                self._rows.append(self._wake_row(self._previous_shed, far))
+            return solver.wake.panels
+        if previous is None:
+            return None
+
+        # In convecting coordinates the old edge has already moved with
+        # the air. Trace one quarter of the local step along this path.
+        shed = edge + _SHED_FRACTION * (previous - edge)
+        if self._previous_shed is not None:
+            self._rows.append(self._wake_row(shed, self._previous_shed))
+            wake = solver.wake
+            self._strengths.append(self._prev_mu[wake.wake_up] - self._prev_mu[wake.wake_lo])
+            self._old_wake_rhs(rhs, origin, rot)
+        self._previous_shed = shed
+        return (self._wake_row(edge, shed) - origin) @ rot + solver.ref_point
 
     def _gust(self, time):
         """Return the uniform gust [m/s] at time [s]."""
@@ -306,9 +333,8 @@ class _PanelStepper:
         # Keep the finite, flat steady wake compressed up to the first
         # disturbance. Release it as a single material row at that point.
         steady = self._steady and at_rest and not np.any(self._convection[1:])
-        edge, first, row = self._wake_row(origin, rot, steady)
-        if self._rows and not steady:
-            self._old_wake_rhs(rhs, origin, rot)
+        starting_sheet = self._steady and (steady or not self.step)
+        first = self._attached_row(rhs, origin, rot, starting_sheet)
         mu = self._solve(rhs, first)
         jump = mu[solver.wake.wake_up] - mu[solver.wake.wake_lo]
         if self.step == 0:
@@ -323,15 +349,10 @@ class _PanelStepper:
         )
         cp += (2 / self.speed**2) * mu_dot
         loads = self._loads(rot, gust, cp, surface, solver._unit_sigma @ weights, mu, mu_dot, jump)
-        if first is not None:
-            if steady:
-                self._rows.clear()
-                self._strengths.clear()
-            self._rows.append(row)
+        if starting_sheet and self._rows:
             self._strengths.append(jump.copy())
         self._steady = steady
         self._prev2_mu, self._prev_mu = self._prev_mu, mu.copy()
-        self._previous_edge = edge
         self._shift, self._prev_gust = shift, gust.copy()
         self.step += 1
         return loads

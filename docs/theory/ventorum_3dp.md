@@ -696,22 +696,37 @@ strip. The new row carries $g=E\mu$ [m$^2$/s] at the current time.
 Each older row keeps its strength at release. A body without a
 trailing edge needs only the solve for $y$.
 
-The new row joins the current trailing edge to the previous edge after
-convection. The free stream convects all shed rows. Body alignment uses
-the same speed along the mean body $x$ axis. For a uniform gust, the
-stepper integrates the added displacement with Simpson's rule.
+Let $\mathbf e_n$ be a trailing-edge point [m] and let
+$\mathbf a_n$ be the wake displacement [m] over the last step.
+The attached row ends at the shed line
+
+$$
+\mathbf s_n = \mathbf e_n +
+f(\mathbf e_{n-1}+\mathbf a_n-\mathbf e_n),\qquad f=0.25 .
+$$
+
+For a fixed wing in a uniform stream the length is $V_\infty\Delta t/4$.
+This places the shed vorticity in the range given by Katz and Plotkin
+(2001, chapter 13). The same fraction sets the lattice closure when
+the last panel length equals the wake step. The row between
+$\mathbf s_n$ and $\mathbf s_{n-1}+\mathbf a_n$ carries $g_{n-1}$.
+Thus the change in circulation lies on the current shed line. Each
+older row moves with the free stream. Body alignment uses the same
+speed along the mean body $x$ axis. For a uniform gust, the stepper
+integrates the added displacement with Simpson's rule.
 There is no wake roll-up. The solver uses the steady flat-panel projection
 for each wake quadrilateral. Use motions for which the wake stays clear
 of the body. The steady starting sheet has a crossing check. The moving
 sheet has no general crossing check.
 
-An impulsive start has no wake at the first sample. A steady start uses
-one body-axis panel per strip with the steady solver's wake length [m].
+An impulsive start has no wake at the first sample. The next sample
+has only the attached row. A steady start uses one body-axis panel
+per strip with the steady solver's wake length [m].
 While the wing stays at rest and convection is along that sheet, the
 stepper keeps the finite sheet compressed. This keeps its downstream
-end at the steady cut. At the first change it releases the sheet as one
-row and joins the new row to it. For steady comparisons at nonzero
-incidence, use body alignment.
+end at the steady cut. At release the part aft of the initial shed line
+moves as one row. The initial shed line lies at most as far aft as the
+steady cut. For steady comparisons at nonzero incidence, use body alignment.
 
 ### Pressure and loads
 
@@ -749,11 +764,20 @@ second-order convergence of a shed wake.
 `tests/test_panel3d_unsteady.py` compares the body solution with a
 direct solve and the added mass and pressure with H. Lamb (1932,
 *Hydrodynamics*, articles 92 and 114). It also compares thin wings
-with the lattice time march, H. Wagner (1925) in the approximation of
-R. T. Jones (1940, NACA Report 681), and T. Theodorsen (1935, NACA
-Report 496). The default mesh overpredicts early lift in the Wagner
-case. The harmonic phase and the moment due to a change in incidence
-also need refinement. The default is provisional.
+with the lattice time march and T. Theodorsen (1935, NACA Report 496).
+For the incidence step, each solver divides the midspan lift by its
+own steady value on the same finite wing. Tip relief reduces this
+denominator. The ratio can therefore exceed the two-dimensional
+Wagner curve (H. Wagner, 1925, as approximated by R. T. Jones, 1940,
+NACA Report 681). The tests report this bias separately.
+
+For harmonic motion, check the chord count and time step together.
+The linear Morino condition makes the potential jump continuous at
+the trailing edge. A pressure jump can remain there. A smaller time
+step alone can increase the error in the quarter-chord moment due to
+a change in incidence. The default cosine mesh meets the harmonic
+test bounds at its mean-length step. The same chord count with uniform
+spacing can miss them. Check convergence for the motion of interest.
 
 ### Additional sources for the time march
 

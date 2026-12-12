@@ -126,6 +126,13 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Place the shed vorticity a quarter step behind the trailing edge in
+  the private 3D panel time march. This reduces the error in transient
+  lift and pitching moment.
+- Check the 3D panel lift response against the same finite wing on the
+  lattice. Match the lattice step to its trailing-edge panels. Include
+  cancellation of panel moments in the roll round-off check.
+
 - Reject unknown Ventorum-2D polar options before checking their values.
   Only the flap solver accepts the continuation step.
 - Accept `double` and `float` again as batch precision names for float64 and float32.

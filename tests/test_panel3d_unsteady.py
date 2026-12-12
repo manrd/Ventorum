@@ -23,6 +23,8 @@ from ventorum.reference.analytic3d import (
 )
 from ventorum.unsteady.timedomain import _angular_velocity_321, _rotation_matrix_321, _solve_time_rings
 
+_AMPLITUDE = 0.005  # Heave [m] or pitch [rad] on a unit chord.
+
 
 def _wing(ar=6, section="0006", n_span=3, tip=1.0):
     """Rectangular or tapered wing with root chord 1 m and quarter-chord pivot."""
@@ -40,8 +42,8 @@ def _march(ac, cond, nc=None, spacing="cosine", backend="numba", **kw):
     return _PanelStepper.from_aircraft(ac, cond, settings, backend=backend, **kw)
 
 
-def _roundoff(actual, expected):
-    scale = np.max(np.abs(expected))
+def _roundoff(actual, expected, *, scale_floor=0.0):
+    scale = max(scale_floor, np.max(np.abs(expected)))
     np.testing.assert_allclose(actual, expected, atol=max(1e-14, 1e-12 * scale), rtol=0)
 
 
@@ -97,7 +99,8 @@ def test_six_axis_direct_solve_and_backend_parity(initial, n_span):
     trans, rates = np.array([0.3, 0.1, -0.5]), np.array([0.15, 0.7, -0.28])
     q = 0.5 * cond.rho * speed**2
     old_rows, old_strength, history = [], [], []
-    prev_te = None
+    prev_te = prev_shed = None
+    drift = dt * speed * wind[0]
     for i in range(5):
         time = i * dt
         angles = time * rates
@@ -107,7 +110,7 @@ def test_six_axis_direct_solve_and_backend_parity(initial, n_span):
         params = dict(zip(("x", "y", "z", "roll", "pitch", "yaw"), time * np.r_[trans, rates]))
         params.update(zip(("x_dot", "y_dot", "z_dot", "roll_dot", "pitch_dot", "yaw_dot"), np.r_[trans, rates]))
         a, n = ref.advance(**params), compiled.advance(**params)
-        for name in ("mu", "mu_w", "sigma", "cp", "velocity", "strip_cl", "F_tot", "M_tot"):
+        for name in ("mu", "mu_w", "sigma", "cp", "velocity", "strip_cl", "F_tot"):
             _roundoff(getattr(n, name), getattr(a, name))
         _roundoff(_coeffs(n), _coeffs(a))
 
@@ -119,18 +122,31 @@ def test_six_axis_direct_solve_and_backend_parity(initial, n_span):
         mat = c.copy()
         edge = np.stack([wake.p_left, wake.p_right], axis=1)
         te = (edge - ac.ref_point) @ rot.T + offset
-        for j, row in enumerate(old_rows):
-            row += dt * speed * wind[0]
-            rhs -= doublet_potential(x, (row - offset) @ rot + ac.ref_point) @ old_strength[j]
+        for row in old_rows:
+            row += drift
         if i or initial == "steady":
-            back = prev_te + dt * speed * wind[0] if i else te + [solver.wake_length, 0, 0]
+            if i == 0:
+                # The steady solve includes the whole sheet. Only the part
+                # downstream of the initial shed line moves with the air.
+                shed = te + [0.25 * dt * speed, 0, 0]
+                back = te + [solver.wake_length, 0, 0]
+                old_rows.append(np.stack([shed[:, 0], back[:, 0], back[:, 1], shed[:, 1]], axis=1))
+                old_strength.append(a.mu_w)
+            else:
+                shed = 0.75 * te + 0.25 * (prev_te + drift)
+                if prev_shed is not None:
+                    far = prev_shed + drift
+                    old_rows.append(np.stack([shed[:, 0], far[:, 0], far[:, 1], shed[:, 1]], axis=1))
+                    old_strength.append(history[-1][up] - history[-1][lo])
+                for row, strength in zip(old_rows, old_strength):
+                    rhs -= doublet_potential(x, (row - offset) @ rot + ac.ref_point) @ strength
+                back = shed
+            prev_shed = shed
             row = np.stack([te[:, 0], back[:, 0], back[:, 1], te[:, 1]], axis=1)
             block = doublet_potential(x, (row - offset) @ rot + ac.ref_point)
             mat[:, up] += block
             mat[:, lo] -= block
-            old_rows.append(row)
-            old_strength.append(a.mu[up] - a.mu[lo])
-            _roundoff(a.mu_w, old_strength[-1])
+            _roundoff(a.mu_w, a.mu[up] - a.mu[lo])
         prev_te = te
         _roundoff(a.mu, np.linalg.solve(mat, rhs))
         history.append(a.mu)
@@ -144,11 +160,34 @@ def test_six_axis_direct_solve_and_backend_parity(initial, n_span):
         _roundoff(a.cp, cp)
         force = (-q * cp * solver.areas)[:, None] * (normals @ rot.T)
         _roundoff(a.F_tot, force.sum(axis=0))
-        moment = np.cross((solver._moment_points - ac.ref_point) @ rot.T, force).sum(axis=0)
+        moments = np.cross((solver._moment_points - ac.ref_point) @ rot.T, force)
+        moment = moments.sum(axis=0)
+        # The two wings give large roll moments of opposite sign.
+        scale = np.max(abs(a.M_tot))
+        _roundoff(n.M_tot[0], a.M_tot[0], scale_floor=max(scale, abs(moments[:, 0]).sum()))
+        _roundoff(n.M_tot[1:], a.M_tot[1:], scale_floor=scale)
         _roundoff(a.M_tot, moment)
         _roundoff(_coeffs(a), np.r_[wind[[2, 0, 1]] @ a.F_tot,
                                    moment / [-ac.b_ref, ac.c_ref, -ac.b_ref]] / (q * ac.S_ref))
     assert ref.solver.factorization_count == compiled.solver.factorization_count == 1
+
+
+def test_shed_lines_and_strengths_at_rest():
+    """The short attached row leaves a full step between successive shed lines."""
+    cond = vt.FlightCondition(V_inf=10, alpha=0.04)
+    march = _march(_wing(), cond, 8, wake_alignment="body")
+    dx = cond.V_inf * march.dt
+    march.advance()
+    previous = march.advance()
+    for i in range(2, 6):
+        current = march.advance()
+        assert len(march._rows) == i - 1
+        _roundoff(march._strengths[-1], previous.mu_w)
+        for age, row in enumerate(reversed(march._rows)):
+            x = np.sort(row[:, :, 0] + march.solver.ref_point[0] + i * dx, axis=1)
+            expected = 1 + (np.array([0.25, 0.25, 1.25, 1.25]) + age) * dx
+            _roundoff(x, np.broadcast_to(expected, x.shape))
+        previous = current
 
 
 def test_uniform_gust_equals_opposite_translation():
@@ -200,6 +239,22 @@ def test_steady_release_after_a_hold():
         a, b = early.advance(pitch=pitch), late.advance(pitch=pitch)
         _roundoff(a.cp, b.cp)
         _roundoff(_coeffs(a), _coeffs(b))
+
+
+def test_steady_cut_inside_the_attached_row():
+    """A short initial sheet ends before the usual shed line."""
+    ac = _wing(section="2412")
+    cond = vt.FlightCondition(V_inf=10, alpha=0.0)
+    settings = vt.SolverSettings(solver_type="panel3d", n_chord=8, panel_wake_length=0.01)
+    march = _PanelStepper.from_aircraft(ac, cond, settings, backend="numba", initial_wake="steady")
+    initial = march.advance()
+    _roundoff(initial.mu, march.solver.solve(cond).mu)
+    assert not march._rows
+    march.advance(z=0.001)
+    assert len(march._rows) == 1
+    _roundoff(march._strengths[0], initial.mu_w)
+    end = np.max(march._rows[0][:, :, 0]) + ac.ref_point[0]
+    assert end == pytest.approx(1 + settings.panel_wake_length)
 
 
 def test_zero_gust_keeps_steady_state():
@@ -280,31 +335,65 @@ def test_impulse_approaches_steady_panel_lift_and_moment():
     assert loads[4].CL < loads[20].CL < loads[-1].CL
 
 
-def _wagner(nc, subdivisions, spacing="cosine"):
+def _wagner(nc, subdivisions=None, spacing="cosine"):
     """Return the midspan lift ratio at 1, 2, 5 and 10 semichords."""
     ac = _wing(ar=40, section="0004")
     cond = vt.FlightCondition(V_inf=20, alpha=np.radians(2))
-    dt = 1 / (subdivisions * cond.V_inf)
+    dt = None if subdivisions is None else 1 / (subdivisions * cond.V_inf)
     result = _march(ac, cond, nc, spacing, dt=dt)
+    if subdivisions is None:
+        subdivisions = nc
+        assert result.dt == pytest.approx(1 / (nc * cond.V_inf))
     index = np.array([1, 2, 5, 10]) * subdivisions // 2
     lift = [result.advance().strip_cl[3] for _ in range(index[-1] + 1)]
     steady = _march(ac, cond, nc, spacing, initial_wake="steady").advance().strip_cl[3]
     return np.array(lift)[index] / steady
 
 
+def _wagner_rings(nc):
+    """Use the same finite wing, step [s] and steady wake length [m]."""
+    ac = _wing(ar=40, section="0004")
+    cond = vt.FlightCondition(V_inf=20, alpha=np.radians(2))
+    lattice = build_lattice(ac, n_chord=nc, chord_spacing="uniform")
+    kw = dict(S_ref=ac.S_ref, b_ref=ac.b_ref, c_ref=ac.c_ref, ref_point=ac.ref_point, backend="numba")
+    rings = _solve_time_rings(lattice, cond, **kw, n_steps=5 * nc)
+    steady = _solve_time_rings(lattice, cond, **kw, n_steps=1, initial_wake="steady", initial_wake_length=50.0)
+    mid = np.argmin(abs(lattice.qc_mid[:, 1]))
+    index = np.array([1, 2, 5, 10]) * nc // 2
+    np.testing.assert_allclose(2 * cond.V_inf * rings.time[index], [1, 2, 5, 10], rtol=1e-12)
+    return rings.strip_cl[index, mid] / steady.strip_cl[0, mid]
+
+
 def test_wagner_against_jones_and_chord_refinement():
     # H. Wagner (1925) and R. T. Jones (1940), NACA Report 681.
     s = np.array([1, 2, 5, 10])
     jones = 1 - 0.165 * np.exp(-0.0455 * s) - 0.335 * np.exp(-0.3 * s)
-    ratios = np.array([_wagner(nc, 20) for nc in (8, 16, 20, 32)])
-    print("Wagner, Jones and chord refinement", jones, ratios)
+    rings = _wagner_rings(20)
+    ratios = np.array([_wagner(nc) for nc in (8, 16, 20, 32)])
+    # The lower finite-wing steady lift raises the ratio above the 2D fit.
+    print("Wagner, lattice, bias from Jones and chord refinement", rings, rings - jones, ratios)
+    assert np.all(rings > jones)
+    assert np.max(abs(rings - jones)) < 0.05
     errors = np.linalg.norm(ratios[:-1] - ratios[-1], axis=1)
     assert errors[2] < errors[1] < errors[0]
     assert np.max(abs(ratios[2] - ratios[-1])) < 0.01
     assert np.all(np.diff(abs(ratios - jones), axis=0) < 0)
+    assert np.all(np.diff(abs(ratios - rings), axis=0) < 0)
     for row in ratios[1:]:
         assert np.all(np.diff(row) > 0)
         assert np.max(abs(row - jones)) < 0.05
+        assert np.max(abs(row - rings)) < 0.05
+
+
+def test_wagner_chord_refinement_at_fixed_step():
+    """Isolate the chord error with a fixed wake step of 0.05 chord."""
+    ratios = np.array([_wagner(nc, 20) for nc in (8, 16, 20, 32, 48)])
+    print("Wagner, fixed wake step", ratios)
+    errors = np.linalg.norm(ratios[:-1] - ratios[-1], axis=1)
+    assert np.all(np.diff(errors) < 0)
+    assert np.all(np.diff(ratios, axis=0) < 0)
+    assert np.all(np.diff(ratios, axis=1) > 0)
+    assert np.max(abs(ratios[-2] - ratios[-1])) < 0.01
 
 
 @pytest.mark.slow
@@ -319,37 +408,37 @@ def test_resolved_wagner_against_jones():
 
 
 @pytest.mark.parametrize("spacing", ["cosine", "uniform"])
-def test_wagner_time_refinement(spacing):
-    ratios = [_wagner(16, sub, spacing) for sub in (16, 32, 64)]
-    print("Wagner, time refinement", spacing, ratios)
+@pytest.mark.parametrize("nc", [16, 20])
+def test_wagner_time_refinement(spacing, nc):
+    ratios = [_wagner(nc, sub, spacing) for sub in (None, 2 * nc, 4 * nc)]
+    print("Wagner, time refinement", spacing, nc, ratios)
     d1, d2 = np.diff(ratios, axis=0)
     assert np.linalg.norm(d2) < np.linalg.norm(d1)
     assert np.max(abs(d1)) < 0.025
 
 
-def _harmonic(ac, axis, k, steps_per_period, nc=16):
-    """March through two cycles and return the last cycle and its phase [rad]."""
+def _harmonic(ac, axis, k, steps_per_period, nc=16, *, default_step=False):
+    """Return the motion, phase [rad] and loads for two cycles."""
     cond = vt.FlightCondition(V_inf=10, alpha=0)
-    omega = 2 * k * cond.V_inf
+    omega = 2 * k * cond.V_inf / ac.c_ref
     dt = 2 * np.pi / (steps_per_period * omega)
-    phase = np.arange(2 * steps_per_period + 1) * (omega * dt)
-    amp = 0.005
-    motion = amp * np.sin(phase)
-    rate = amp * omega * np.cos(phase)
-    march = _march(ac, cond, nc, dt=dt)
+    march = _march(ac, cond, nc, dt=None if default_step else dt)
+    assert march.dt == pytest.approx(dt)
+    phase = np.arange(2 * steps_per_period + 1) * (omega * march.dt)
+    motion = _AMPLITUDE * np.sin(phase)
+    rate = _AMPLITUDE * omega * np.cos(phase)
     loads = [march.advance(**{axis: a, axis + "_dot": b}) for a, b in zip(motion, rate)]
-    return cond, dt, motion, phase, loads
+    return cond, march.dt, motion, phase, loads
 
 
-def _theodorsen_response(nc, samples):
+def _theodorsen_response(nc, samples, k=0.5, *, default_step=False):
     """Use exp(i omega t) and normalize the rates by c / (2 V)."""
     ac = _wing(ar=40, section="0004", n_span=2)
-    k = 0.5
-    _, _, _, phase, heave = _harmonic(ac, "z", k, samples, nc)
-    _, _, _, _, pitch = _harmonic(ac, "pitch", k, samples, nc)
+    _, _, _, phase, heave = _harmonic(ac, "z", k, samples, nc, default_step=default_step)
+    _, _, _, _, pitch = _harmonic(ac, "pitch", k, samples, nc, default_step=default_step)
 
     def amplitude(y):
-        return 2j * np.mean(np.exp(-1j * phase[-samples:]) * np.array(y[-samples:])) / 0.005
+        return 2j * np.mean(np.exp(-1j * phase[-samples:]) * np.array(y[-samples:])) / _AMPLITUDE
 
     cl = amplitude([r.strip_cl[2] for r in heave])
     ck = (cl - 2 * np.pi * k**2) / (-4j * np.pi * k)
@@ -357,13 +446,20 @@ def _theodorsen_response(nc, samples):
     cm_alpha = amplitude([r.Cm for r in heave]) / (-2j * k)
     cm_adot = cm_alpha.imag / k
     cm_q = (amplitude([r.Cm for r in pitch]) - cm_alpha).imag / k
-    print("Theodorsen computed, exact, Cm_q and Cm_alpha_dot", ck, exact, cm_q, cm_adot)
+    print("Theodorsen", nc, samples, "computed, exact, Cm_q and Cm_alpha_dot", ck, exact, cm_q, cm_adot)
     return ck, exact, cm_q, cm_adot
 
 
 def test_theodorsen_heave_and_quarter_chord_moment():
     """T. Theodorsen (1935), NACA Report 496."""
-    ck, exact, cm_q, cm_adot = _theodorsen_response(16, 100)
+    # Check the actual default chord count at the same step as the
+    # coarse mesh. The incidence-rate moment needs more than 16 panels.
+    coarse, exact, q_coarse, adot_coarse = _theodorsen_response(16, 100)
+    assert abs(coarse - exact) < 0.1 * abs(exact)
+    assert q_coarse == pytest.approx(-np.pi / 4, rel=0.15)
+    ck, exact, cm_q, cm_adot = _theodorsen_response(None, 100)
+    assert abs(ck - exact) < abs(coarse - exact)
+    assert abs(cm_adot + np.pi / 4) < abs(adot_coarse + np.pi / 4)
     assert abs(ck - exact) < 0.1 * abs(exact)
     assert cm_q == pytest.approx(-np.pi / 4, rel=0.15)
     assert cm_adot == pytest.approx(-np.pi / 4, rel=0.15)
@@ -371,9 +467,16 @@ def test_theodorsen_heave_and_quarter_chord_moment():
 
 @pytest.mark.slow
 def test_theodorsen_time_refinement():
-    """Check the raw errors and the Richardson limit on a finer chord mesh."""
+    """Check time refinement alone and the joint space and time limit."""
     samples = [50, 100, 200]
-    results = [_theodorsen_response(32, n) for n in samples]
+    fixed = [_theodorsen_response(32, n) for n in samples]
+    for ck, exact, cm_q, cm_adot in fixed:
+        assert abs(ck - exact) < 0.1 * abs(exact)
+        assert cm_q == pytest.approx(-np.pi / 4, rel=0.15)
+        assert cm_adot == pytest.approx(-np.pi / 4, rel=0.15)
+    # At fixed chord count the time limit retains a spatial error. For
+    # the thin-airfoil limit refine both at a constant wake to chord step ratio.
+    results = [_theodorsen_response(8, 50), _theodorsen_response(16, 100), fixed[-1]]
     ck, exact, cm_q, cm_adot = results[-1]
     assert all(abs(row[2] + np.pi / 4) < 0.15 * np.pi / 4 for row in results)
     errors = np.array([[abs(row[0] - exact), abs(row[3] + np.pi / 4)] for row in results])
@@ -381,7 +484,7 @@ def test_theodorsen_time_refinement():
 
     def limit(values):
         estimate = order_and_extrapolation(values, samples)
-        print("Time order and limit", estimate.observed_order, estimate.f_extrapolated)
+        print("Joint order and limit", estimate.observed_order, estimate.f_extrapolated)
         assert estimate.state == "monotonic"
         return estimate.f_extrapolated
 
@@ -392,6 +495,22 @@ def test_theodorsen_time_refinement():
     assert cm_adot == pytest.approx(-np.pi / 4, rel=0.15)
 
 
+@pytest.mark.slow
+def test_theodorsen_default_step_convergence():
+    """Use a frequency close to k = 0.5 with full cycles on all three grids."""
+    k = 4 * np.pi / 25
+    results = [_theodorsen_response(nc, samples, k, default_step=True)
+               for nc, samples in ((16, 100), (None, 125), (32, 200))]
+    errors = np.array([[abs(ck / exact - 1), abs(4 * adot / np.pi + 1)]
+                       for ck, exact, _, adot in results])
+    print("Default step, relative errors in C(k) and Cm_alpha_dot", errors)
+    assert np.all(np.diff(errors, axis=0) < 0)
+    for ck, exact, cm_q, cm_adot in results[1:]:
+        assert abs(ck - exact) < 0.1 * abs(exact)
+        assert cm_q == pytest.approx(-np.pi / 4, rel=0.15)
+        assert cm_adot == pytest.approx(-np.pi / 4, rel=0.15)
+
+
 @pytest.mark.parametrize("axis,refine", [
     ("impulsive", False), ("z", False), ("pitch", False),
     pytest.param("z", True, marks=pytest.mark.slow),
@@ -399,34 +518,46 @@ def test_theodorsen_time_refinement():
 ])
 def test_thin_wing_against_time_rings(axis, refine):
     ac = _wing(ar=6, section="0004", n_span=4)
+    k = 0.5
+    coarse = None
     if axis == "impulsive":
         cond = vt.FlightCondition(V_inf=10, alpha=0.03)
         march = _march(ac, cond, 16)
         loads = [march.advance() for _ in range(81)]
-        dt, motion = march.dt, {}
+        dt = march.dt
         start = 8
-        coarse = None
     else:
-        cond, dt, pose, _, loads = _harmonic(ac, axis, 0.5, 80)
-        coarse = None
+        cond, dt, _, _, loads = _harmonic(ac, axis, k, 80)
         if refine:
             coarse = loads
-            _, _, _, _, fine = _harmonic(ac, axis, 0.5, 160, nc=32)
+            _, _, _, _, fine = _harmonic(ac, axis, k, 160, nc=32)
             loads = fine[::2]
-        motion = {axis: pose}
         start = 81
-    lattice = build_lattice(ac, n_chord=8, chord_spacing="uniform")
+    # March the rings at their exact default step. Sample the same motion
+    # on that grid and interpolate the loads at the panel sample times.
+    nc = round(ac.c_ref / (cond.V_inf * dt))
+    lattice = build_lattice(ac, n_chord=nc, chord_spacing="uniform")
+    times = np.arange(len(loads)) * dt
+    ring_dt = ac.c_ref / (cond.V_inf * nc)
+    steps = int(np.ceil(times[-1] / ring_dt))
+    motion = {}
+    if axis != "impulsive":
+        omega = 2 * k * cond.V_inf / ac.c_ref
+        motion = {axis: _AMPLITUDE * np.sin(omega * np.arange(steps + 1) * ring_dt)}
     rings = _solve_time_rings(
         lattice, cond, S_ref=ac.S_ref, b_ref=ac.b_ref, c_ref=ac.c_ref,
-        ref_point=ac.ref_point, n_steps=len(loads) - 1, dt=dt, motion=motion, backend="numba",
+        ref_point=ac.ref_point, n_steps=steps, motion=motion, backend="numba",
     )
+    assert rings.time[1] == pytest.approx(ring_dt)
+    assert rings.time[-1] >= times[-1] - 1e-12
+    peak = np.max(abs(np.interp(times[start:], rings.time, rings.CL)))
     for name in ("CL", "Cm", "strip_cl"):
         panel = np.array([getattr(r, name) for r in loads[start:]])
-        ring = getattr(rings, name)[start:]
+        ring = getattr(rings, name)
         if name == "strip_cl":
             panel = panel[:, 4]
             ring = ring[:, np.argmin(abs(lattice.qc_mid[:, 1]))]
-        peak = np.max(abs(rings.CL[start:]))
+        ring = np.interp(times[start:], rings.time, ring)
         diff = np.max(abs(panel - ring)) / peak
         print("AR 6", axis, name, "max difference / peak CL", diff)
         if coarse is not None:
