@@ -18,12 +18,15 @@ import dataclasses
 import json
 import warnings
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import numpy as np
 
 from ventorum.core.constants import RHO_SL
 from ventorum.core.errors import InputError
+
+if TYPE_CHECKING:
+    from ventorum.bodies import SlenderBody
 
 
 def _reject_boolean_numbers(value: Any, label: str) -> None:
@@ -946,7 +949,7 @@ class LiftingSurface:
 
 @dataclass(slots=True)
 class Aircraft:
-    """Collection of lifting surfaces.
+    """Collection of lifting surfaces and optional slender bodies.
 
     Parameters
     ----------
@@ -966,6 +969,9 @@ class Aircraft:
         Moment reference point [m] in geometry axes (for example the centre
         of gravity). If *None*, the origin. In ground effect, the height
         ``h`` is the height of this point (``height_ref='ref'``).
+    bodies : list[SlenderBody]
+        Body geometry for :mod:`ventorum.bodies`. The lifting surfaces
+        alone set the automatic reference values.
     """
 
     name: str = "Aircraft"
@@ -976,6 +982,7 @@ class Aircraft:
     b_ref: float | None = None
     c_ref: float | None = None
     ref_point: np.ndarray | None = None
+    bodies: list[SlenderBody] = field(default_factory=list)
     # Names of the reference values that were filled automatically. A value
     # that the user assigns is removed from this set (see __setattr__).
     _auto_ref: set = field(default_factory=set, init=False, repr=False, compare=False)
@@ -999,6 +1006,7 @@ class Aircraft:
             b_ref=self.b_ref,
             c_ref=self.c_ref,
             ref_point=None if self.ref_point is None else np.asarray(self.ref_point, dtype=float).copy(),
+            bodies=[body.clone() for body in self.bodies],
         )
         out._auto_ref = set(self._auto_ref)
         return out
@@ -2283,6 +2291,13 @@ def aircraft_to_json(ac: Aircraft) -> str:
         "c_ref": None if "c_ref" in ac._auto_ref else ac.c_ref,
         "ref_point": None if ac.ref_point is None else np.asarray(ac.ref_point, dtype=float).tolist(),
     }
+    _check_type("bodies", ac.bodies, list)
+    if ac.bodies:
+        from ventorum.bodies import validate_body
+
+        for body in ac.bodies:
+            validate_body(body)
+        data["bodies"] = [dataclasses.asdict(body) for body in ac.bodies]
     # Strict JSON: a non-finite number is written as an object (see _encode_json).
     return json.dumps(_encode_json(data), indent=2, allow_nan=False)
 
@@ -2314,6 +2329,18 @@ def aircraft_from_json(text: str) -> Aircraft:
                     raise ValueError(f"surfaces[{i}].sections[{j}] requires {key}.")
             _check_type(f"surfaces[{i}].sections[{j}].airfoil", section["airfoil"], dict)
     _reject_boolean_numbers(data.get("ref_point"), "ref_point")
+    bodies = []
+    body_data = data.get("bodies", [])
+    _check_type("bodies", body_data, list)
+    if body_data:
+        from ventorum.bodies import SlenderBody
+
+        for i, item in enumerate(body_data):
+            _check_type(f"bodies[{i}]", item, dict)
+            try:
+                bodies.append(SlenderBody(**item))
+            except TypeError as exc:
+                raise InputError(f"Invalid bodies[{i}] in aircraft JSON. {exc}") from exc
     surfaces = []
     for sd in data["surfaces"]:
         _reject_boolean_numbers(sd.get("position"), "position")
@@ -2367,6 +2394,7 @@ def aircraft_from_json(text: str) -> Aircraft:
     return Aircraft(
         name=data.get("name", "Aircraft"),
         surfaces=surfaces,
+        bodies=bodies,
         S_ref=data.get("S_ref"),
         b_ref=data.get("b_ref"),
         c_ref=data.get("c_ref"),

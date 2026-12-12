@@ -61,6 +61,10 @@ a minor version can change a public interface.
 
 ### Added
 
+- Add optional elliptic bodies to aircraft geometry, copies and JSON.
+  The new `ventorum.bodies` package computes isolated loads, ground clearance
+  and geometry inputs for parasite drag. Solver totals still cover the lifting
+  surfaces alone.
 - Agent flight conditions accept optional `mach` where the Python path accepts it.
   The solver correction, trust rating, scope refusal and speed mismatch note follow
   Python. Tools without Mach support keep a refusal that states the reason.
