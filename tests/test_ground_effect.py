@@ -310,6 +310,21 @@ def test_sweep_refuses_non_finite_angles(small_wing):
         GroundEffectSweep(small_wing, settings=_mesh(12, 2)).run_sweep([0.5], [float("nan")])
 
 
+@pytest.mark.parametrize("bank", [-2.0, 0.0, 2.0])
+def test_tip_clearance_includes_the_flap_hinge(small_wing, bank):
+    """The hinge of a raised flap is below both ends of each tip [m]."""
+    small_wing.controls = [vt.ControlSurface("flap", hinge_x_c=0.75, deflection=np.radians(-10.0))]
+    result = analyze_ground_effect(
+        small_wing, h=0.6, alpha_deg=5.0, phi_deg=bank, height_ref="ref",
+        settings=_mesh(8, 8), compute_strike_limit=False,
+    )
+    phi = np.radians(bank)
+    centre = 0.6 - 0.75 * np.sin(np.radians(5.0)) * np.cos(phi)
+    dy = small_wing.semi_span * np.sin(phi)
+    assert result.h_tip_left == pytest.approx(centre + dy, abs=1e-12)
+    assert result.h_tip_right == pytest.approx(centre - dy, abs=1e-12)
+
+
 def test_mirrored_half_wings_tip_clearance(small_wing):
     """Two mirrored half wings give the same tip clearances as one symmetric wing."""
     half = vt.LiftingSurface(

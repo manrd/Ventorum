@@ -112,6 +112,30 @@ def _assert_rel_close(got: np.ndarray, ref: np.ndarray, tol: float, label: str) 
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("kind", ["gust", "control"])
+def test_indicial_note_uses_actual_march_precision(kind, monkeypatch):
+    """Exercise the float32 note on CPU with the precision of the march replaced."""
+    from ventorum.unsteady import response
+
+    march = response._solve_time_rings
+
+    def reported_float32(*args, **kwargs):
+        result = march(*args, **kwargs)
+        result.precision = "float32"
+        return result
+
+    ac = _flapped_wing()
+    cond = vt.FlightCondition(alpha=0.04)
+    settings = vt.SolverSettings(n_panels=4, n_chord=4)
+    kw = {"kind": kind, "s_end": 2.0, "control": "flap" if kind == "control" else None}
+    reference = vt.indicial_response(ac, cond, settings, **kw)
+    assert not any("float32 round-off" in note for note in reference.notes)
+    monkeypatch.setattr(response, "_solve_time_rings", reported_float32)
+    result = vt.indicial_response(ac, cond, settings, **kw)
+    assert any("float32 round-off" in n and "amplitude" in n and "1e-2" in n for n in result.notes)
+    np.testing.assert_array_equal(result.CL, reference.CL)
+
+
 def test_cpu_device_fields_notes_and_fallback(monkeypatch):
     """CPU runs record device, precision and CPU notes; unavailable GPU adds a fallback note."""
     ac = _flapped_wing(n_panels=4)

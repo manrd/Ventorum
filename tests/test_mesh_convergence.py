@@ -351,6 +351,33 @@ def _wing_and_tail(tail_n_panels: int | None = 10, tail_spacing: str | None = No
     return vt.Aircraft(name="WingTail", surfaces=[wing, tail])
 
 
+def test_gci_recognises_float32_noise():
+    from ventorum.core.datatypes import SolverResult
+    from ventorum.geometry.mesh_convergence import MeshConvergencePoint, _compute_gci_triplets
+
+    points = []
+    for n in (10, 20, 40):
+        result = SolverResult(details={"dispatch": {"precision": "float32"}})
+        points.append(MeshConvergencePoint(
+            n_panels=n, spacing="auto", total_panels=n, panels_solved=n, result=result,
+            CL=0.3 + 1e-6 / n, CDi=0.01 + 0.01 / n,
+        ))
+    _compute_gci_triplets({"auto": points})
+    assert points[-1].gci_cl is None
+    assert points[-1].gci_cdi is not None
+
+
+def test_gci_skips_repeated_surface_counts(planar_rectangular_wing):
+    """A nominal refinement cannot supply an order when the surface mesh repeats."""
+    planar_rectangular_wing.n_panels = 16
+    study = run_mesh_convergence_study(
+        planar_rectangular_wing, panel_counts=(10, 20, 40), ref_n_panels=80,
+        spacing_schemes="uniform", solver_type="linear",
+    )
+    assert any("same panel count" in note for note in study.notes)
+    assert study.points[-1].gci_cl is None and study.points[-1].gci_cdi is None
+
+
 def test_surface_n_panels_override_is_refined_with_level():
     """A surface with its own n_panels is refined at each level (no false convergence)."""
     ac = _wing_and_tail(tail_n_panels=40, tail_spacing="uniform")

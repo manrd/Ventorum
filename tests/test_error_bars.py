@@ -25,6 +25,8 @@ from ventorum.core.error_bars import (
     NON_FINITE_NOTE,
     NOT_CONVERGED_ORDER_NOTE,
     ErrorBar,
+    ErrorBarResult,
+    LayerContribution,
     coefficient_error_bar,
     mesh_levels,
     monotonic_ratio_limit,
@@ -169,7 +171,48 @@ def test_divergent_state():
     assert bar.interval_low is None
     assert bar.interval_high is None
     assert bar.status == "numerical_only"
-    assert any("diverges with mesh refinement" in n for n in bar.notes)
+    assert any("no positive order" in n and "three levels" in n for n in bar.notes)
+
+
+def test_method_describes_the_state():
+    samples = {
+        "monotonic": ([1.0, 1.02, 1.06], "GCI"),
+        "oscillatory": ([1.0, 1.1, 0.95], "range"),
+        "roundoff": ([0.0, 1e-17, 0.0], "round-off"),
+        "divergent": ([1.0, 0.9, 0.85], "no interval"),
+        "not_converged_order": ([1.0, 1.0, 1.05], "difference"),
+    }
+    for state, (values, text) in samples.items():
+        layer = coefficient_error_bar("CL", values, [40, 28, 20]).layers["numerical"]
+        assert layer.state == state
+        assert text in layer.method
+
+
+def test_nonfinite_input_shares_are_json_null():
+    bar = ErrorBar(input_shares={"alpha": math.nan, "beta": math.inf, "h": 0.75})
+    data = json.loads(json.dumps(bar.to_dict(), allow_nan=False))
+    assert data["input_shares"] == {"alpha": None, "beta": None, "h": 0.75}
+
+
+@pytest.mark.parametrize("centre", [0.4, 0.0])
+def test_summary_resolves_a_narrow_interval(centre):
+    bar = coefficient_error_bar("CL", [centre, centre + 1e-9, centre + 4e-9], [40, 28, 20])
+    row = ErrorBarResult(bars={"CL": bar}).summary().splitlines()[-1].split("|")
+    value, low, high = map(float, row[2:5])
+    assert low < value < high
+
+
+def test_panel_bar_documentation():
+    assert all(state in LayerContribution.__doc__ for state in ('"estimate"', '"no_estimate"'))
+    assert "coarse" in ErrorBarResult.__doc__ and "panel" in ErrorBarResult.__doc__
+    assert "coarse" in ErrorBar.__doc__
+    assert all(name in numerical_error_bars.__doc__ for name in ('"auto"', '"panel3d"', "spanwise"))
+
+
+@pytest.mark.parametrize("nv,nl", [(2, 3), (4, 3), (3, 2), (3, 4)])
+def test_bar_requires_three_values_and_counts(nv, nl):
+    with pytest.raises(ValueError, match="three"):
+        coefficient_error_bar("CL", [1.0] * nv, [40, 28, 20, 14][:nl])
 
 
 def test_roundoff_state():
@@ -219,6 +262,71 @@ def _rectangular_wing_ar8():
             WingSection(y_frac=1.0, chord=1.25),
         ],
     )
+
+
+@pytest.mark.parametrize("count", [40.7, "40", None, True])
+def test_validate_panel_count_before_conversion(count):
+    settings = SolverSettings(n_panels=count, n_chord=2)
+    with pytest.raises(vt.InputError, match="n_panels"):
+        numerical_error_bars(_rectangular_wing_ar8(), settings=settings)
+
+
+@pytest.mark.parametrize("bad", [{"geometry": None}, {"settings": {}}, {"condition": "bad"},
+                                 {"use_symmetry": "no"}])
+def test_validate_bar_arguments(bad):
+    with pytest.raises(vt.InputError):
+        numerical_error_bars(**{"geometry": _rectangular_wing_ar8(), **bad})
+
+
+def test_ground_bar_checks_size_before_automatic_chord_count(monkeypatch):
+    from ventorum.solvers.horseshoe import VortexLatticeSolver
+    from ventorum.utils import validation
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("The ground probe ran before the mesh size check.")
+
+    monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 100_000)
+    monkeypatch.setattr(VortexLatticeSolver, "resolve_n_chord", unexpected)
+    with pytest.raises(vt.InputError, match="dense"):
+        numerical_error_bars(_rectangular_wing_ar8(), FlightCondition(h=1.0), SolverSettings(n_panels=16))
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_bar_uses_dispatch_precision_on_every_level(monkeypatch, mixed):
+    solve = vt.analyze
+
+    def solve_with_roundoff(*args, **kwargs):
+        result = solve(*args, **kwargs)
+        n = kwargs["settings"].n_panels
+        result.details["dispatch"]["precision"] = "float32" if n == 11 or not mixed else "float64"
+        result.totals.CY = {16: 2e-8, 11: -1e-8, 8: 1e-8}[n]
+        result.totals.Cn = {16: 0.0, 11: 1e-8, 8: 3e-6}[n]
+        return result
+
+    monkeypatch.setattr(vt, "analyze", solve_with_roundoff)
+    res = numerical_error_bars(_rectangular_wing_ar8(), settings=SolverSettings(n_panels=16, n_chord=2))
+    assert res.bars["CY"].state == "roundoff"
+    for name in ("CY", "Cn"):
+        bar = res.bars[name]
+        assert bar.half_width >= 1e-6
+        assert bar.interval_high == bar.value + bar.half_width
+        assert bar.interval_low == bar.value - bar.half_width
+        assert any("float32" in note and ("float64" in note) == mixed for note in bar.notes)
+    assert any("float32" in note for note in res.notes)
+
+
+def test_default_spacing_covers_refined_monotonic_values():
+    wing = _rectangular_wing_ar8()
+    wing.n_panels = 57
+    cond = FlightCondition(alpha=np.radians(5.0))
+    result = numerical_error_bars(wing, cond, SolverSettings(n_panels=80))
+    assert result.levels == [57, 41, 28]
+    wing.n_panels = 160
+    ref = vt.analyze(wing, cond).totals
+    for name, target in (("CL", ref.CL), ("CD", ref.CDi), ("Cm", ref.Cm)):
+        bar = result.bars[name]
+        assert bar.state == "monotonic"
+        assert bar.interval_low <= target <= bar.interval_high
 
 
 def test_rectangular_wing_bars_contain_the_fine_reference():
@@ -465,7 +573,7 @@ def test_own_surface_panels_note_global_ratios():
     # the coarse levels, but the bar uses the global ratios r21 and r32. The
     # result says so and gives the panel counts of that surface.
     aircraft = _wing_and_tail()
-    aircraft.surfaces[1].n_panels = 10
+    aircraft.surfaces[1].n_panels = 18
     condition = FlightCondition(alpha=np.radians(5.0))
     settings = SolverSettings(solver_type="vlm", n_panels=24)
     result = numerical_error_bars(aircraft, condition=condition, settings=settings)
@@ -473,6 +581,36 @@ def test_own_surface_panels_note_global_ratios():
     ratio_notes = [n for n in result.notes if "global panel counts" in n]
     assert len(ratio_notes) == 1
     assert "'tail'" in ratio_notes[0]
-    assert "[10, 7, 5]" in ratio_notes[0]
+    assert "[18, 13, 9]" in ratio_notes[0]
     plain = numerical_error_bars(_wing_and_tail(), condition=condition, settings=settings)
     assert not any("global panel counts" in n for n in plain.notes)
+
+
+@pytest.mark.parametrize("tail", [False, True])
+def test_surface_fine_count_must_reach_floor(tail):
+    ac = _wing_and_tail() if tail else Aircraft(surfaces=[_rectangular_wing_ar8()])
+    ac.surfaces[-1].n_panels = 5 if tail else 15
+    with pytest.raises(ValueError, match="16"):
+        numerical_error_bars(ac, settings=SolverSettings(n_panels=32, n_chord=2))
+
+
+def test_all_overrides_use_solved_ratios_of_main_surface():
+    ac = _wing_and_tail()
+    ac.surfaces.reverse()
+    ac.surfaces[0].n_panels = 16
+    ac.surfaces[1].n_panels = 21
+    result = numerical_error_bars(ac, settings=SolverSettings(n_panels=40, n_chord=2))
+    actual = [r.details["lattice"].surfaces[1].strips for r in result.results]
+    counts = [(s.stop - s.start) // 2 for s in actual]
+    assert result.levels == counts == [21, 15, 10]
+    for name, bar in result.bars.items():
+        layer = bar.layers["numerical"]
+        assert layer.to_dict() == coefficient_error_bar(name, layer.values, counts).layers["numerical"].to_dict()
+    assert not any("global panel counts" in n for n in result.notes)
+
+
+def test_unused_setting_does_not_set_the_panel_floor():
+    wing = _rectangular_wing_ar8()
+    wing.n_panels = 24
+    result = numerical_error_bars(wing, settings=SolverSettings(n_panels=8, n_chord=2))
+    assert result.levels[0] == 24

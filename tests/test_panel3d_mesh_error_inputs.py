@@ -36,6 +36,39 @@ def settings():
     )
 
 
+def test_panel_error_uses_dispatch_precision(aircraft, settings, monkeypatch):
+    solve = vt.analyze
+
+    def mixed_solve(*args, **kwargs):
+        result = solve(*args, **kwargs)
+        result.details["dispatch"]["precision"] = "float32" if kwargs["settings"].n_panels == 6 else "float64"
+        result.totals.CL = 0.0
+        return result
+
+    monkeypatch.setattr(vt, "analyze", mixed_solve)
+    report = panel_mesh_convergence(aircraft, vt.FlightCondition(), settings, quantities=("CL",))
+    estimate = report.quantities["CL"]
+    assert estimate.spanwise.abs_error >= 1e-6
+    assert estimate.chordwise.abs_error == 0.0
+    assert estimate.base_abs_error >= 1e-6
+    assert "float32" in estimate.note and "float64" in estimate.note
+
+
+def test_panel_error_uses_actual_span_ratios(aircraft, settings):
+    aircraft.surfaces[0].n_panels = 5
+    report = panel_mesh_convergence(aircraft, vt.FlightCondition(), settings, quantities=("CL",))
+    assert report.n_span_levels == [5, 8, 11]
+    assert report.quantities["CL"].spanwise.r21 == 11 / 8
+    assert report.quantities["CL"].spanwise.r32 == 8 / 5
+
+
+def test_panel_error_refuses_repeated_surface_count(aircraft, settings):
+    aircraft.surfaces[0].n_panels = 4
+    settings.n_panels = 16
+    with pytest.raises(ValueError, match="same panel count"):
+        panel_mesh_convergence(aircraft, vt.FlightCondition(), settings, ratio=1.05, quantities=("CL",))
+
+
 def _assert_same_bits(actual, expected):
     if isinstance(expected, dict):
         assert actual.keys() == expected.keys()

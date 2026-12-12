@@ -46,7 +46,7 @@ from ventorum.core.datatypes import (
     SolverSettings,
 )
 
-#: Method string stored in every layer contribution of this module.
+#: Method of a monotonic numerical layer.
 METHOD = "GCI, Roache (1998); observed order, Celik et al. (2008)"
 
 #: Allowed values of ``ErrorBar.status``. Layer 1 sets only
@@ -91,7 +91,7 @@ COMBINED_NOTE = (
 
 #: Note of a bar without an interval (divergent convergence).
 DIVERGENT_NOTE = (
-    "no numerical error bar: the coefficient diverges with mesh refinement"
+    "no numerical error bar because these three levels give no positive order of convergence"
 )
 
 #: Note of a bar with a value that is not finite at one mesh level.
@@ -112,10 +112,28 @@ NOT_CONVERGED_ORDER_NOTE = (
 #: Smallest fine-level panel count. Below it the coarse level is too coarse.
 MIN_FINE_PANELS = 16
 
+#: Same coefficient floor as the float32 trim tolerance (about ten times round-off).
+FLOAT32_FLOOR = 1e-6
+
 #: Trusted range of the observed order. Outside it the safety factor is 3.0
 #: and the order is clipped to this range (project decision).
 ORDER_LOWER = 0.5
 ORDER_UPPER = 4.0
+
+
+def _level_precision(result: SolverResult) -> str:
+    """Read the precision of the solve. Fourier has no dispatch record and uses float64."""
+    return (result.details.get("dispatch") or {}).get("precision", "float64")
+
+
+def _precision_note(precisions: list[str], order: str) -> str:
+    """Describe the precision of each level and the float32 floor [-]."""
+    prefix = "Mixed precision" if len(set(precisions)) > 1 else "Precision"
+    return (
+        f"{prefix} ({order}): {', '.join(precisions)}. "
+        f"The round-off limit and minimum half-width use {FLOAT32_FLOOR:g} "
+        "times the largest absolute coefficient or 1, whichever is larger."
+    )
 
 
 def _json_float(value: float | None) -> float | None:
@@ -127,6 +145,13 @@ def _json_float(value: float | None) -> float | None:
         return None
     number = float(value)
     return number if math.isfinite(number) else None
+
+
+def _interval_format(low: float | None, high: float | None) -> str:
+    """Keep six decimals unless they hide a nonzero interval."""
+    if low is not None and high is not None and low != high and round(low, 6) == round(high, 6):
+        return ""
+    return ".6f"
 
 
 @dataclass(slots=True)
@@ -146,20 +171,22 @@ class LayerContribution:
     state : str
         Convergence state of layer 1: ``"roundoff"``, ``"monotonic"``,
         ``"oscillatory"``, ``"divergent"`` or ``"not_converged_order"``.
+        The directional panel bar uses ``"monotonic"``, ``"estimate"``
+        or ``"no_estimate"``.
         Layer 2 uses ``"propagated"``.
     observed_order : float or None
         Observed order of convergence, when found (layer 1 only).
     safety_factor : float or None
         Safety factor used in the half-width, when one applies (layer 1 only).
     f_extrapolated : float or None
-        Richardson-extrapolated value (information only; the interval is
-        centred on the fine-level value, not on this value; layer 1 only).
+        Richardson-extrapolated value for information only (layer 1).
+        The interval uses the fine mesh or the directional panel base mesh.
     levels : list[int]
-        Spanwise panel counts [N1, N2, N3], index 1 is the fine mesh
-        (layer 1 only; layer 2 leaves it empty).
+        Spanwise counts from fine to coarse. The directional panel bar
+        and layer 2 leave this list empty.
     values : list[float]
-        Coefficient values [f1, f2, f3], index 1 is the fine mesh
-        (layer 1 only; layer 2 leaves it empty).
+        Coefficients from fine to coarse. The directional panel bar
+        and layer 2 leave this list empty.
     """
 
     layer: str = "numerical"
@@ -201,7 +228,8 @@ class ErrorBar:
         ``"Cm"`` or ``"Cn"``).
     value : float
         Coefficient value [-] on the fine mesh (f1). The combined bar uses
-        the fine-level value of layer 1.
+        the fine-level value of layer 1. The directional panel bar uses
+        the coarse base mesh that starts both refinements.
     interval_low : float or None
         Lower bound of the interval [-], or None without an interval.
     interval_high : float or None
@@ -287,7 +315,7 @@ class ErrorBar:
             "coverage": _json_float(self.coverage),
             "layers": {k: v.to_dict() for k, v in self.layers.items()},
             "notes": [str(n) for n in self.notes],
-            "input_shares": {str(k): float(v) for k, v in self.input_shares.items()},
+            "input_shares": {str(k): _json_float(v) for k, v in self.input_shares.items()},
             "gradient_methods": {str(k): str(v) for k, v in self.gradient_methods.items()},
         }
 
@@ -311,10 +339,12 @@ class ErrorBarResult:
     solver : str
         Solver that produced the three mesh levels.
     levels : list[int]
-        Spanwise panel counts [N1, N2, N3], index 1 is the fine mesh.
+        Spanwise panel counts from fine to coarse. The directional panel
+        tool lists them from the coarse base mesh to the fine mesh.
     results : list[SolverResult]
-        Solver results of the fine, medium and coarse levels. They are
-        not part of ``to_dict``.
+        Solver results from fine to coarse. The directional panel tool
+        gives the base, then chordwise and spanwise refinements, each
+        from coarse to fine. These results stay out of ``to_dict``.
     notes : list[str]
         Human-readable notes about this result.
     """
@@ -351,10 +381,11 @@ class ErrorBarResult:
             bar = self.bars.get(name)
             if bar is None:
                 continue
-            low = "n/a" if bar.interval_low is None else f"{bar.interval_low:.6f}"
-            high = "n/a" if bar.interval_high is None else f"{bar.interval_high:.6f}"
+            spec = _interval_format(bar.interval_low, bar.interval_high)
+            low = "n/a" if bar.interval_low is None else format(bar.interval_low, spec)
+            high = "n/a" if bar.interval_high is None else format(bar.interval_high, spec)
             lines.append(
-                f"| {bar.name} | {bar.value:.6f} | {low} | {high} | {bar.state} |"
+                f"| {bar.name} | {bar.value:{spec}} | {low} | {high} | {bar.state} |"
             )
         return "\n".join(lines)
 
@@ -627,7 +658,7 @@ def coefficient_error_bar(
       ``3.0 * 0.5 * (max - min)`` of the three values (project decision).
     * ``"divergent"`` (``R >= R_lim``, or ``eps32 = 0`` with
       ``eps21 != 0``): the equation of Celik et al. has no positive order,
-      the change does not fall with refinement, so there is no interval.
+      so these three levels give no interval.
       With unequal ratios a sequence with ``1 <= R < R_lim`` (possible
       when ``r21 > r32``) converges at an order below 1 and is monotonic.
     * ``"not_converged_order"``: monotonic values (``0 <= R < R_lim``)
@@ -658,9 +689,18 @@ def coefficient_error_bar(
     Raises
     ------
     ValueError
-        If *levels* is not strictly decreasing (``N1 > N2 > N3 >= 1``,
-        fine level first).
+        If there are not three values and three counts, or if the counts
+        are not strictly decreasing (``N1 > N2 > N3 >= 1``, fine level first).
     """
+    return _coefficient_error_bar(name, values, levels, [])
+
+
+def _coefficient_error_bar(
+    name: str, values: list[float], levels: list[int], precisions: list[str],
+) -> ErrorBar:
+    """Build a bar from three levels, with the precision of each solve when available."""
+    if len(values) != 3 or len(levels) != 3:
+        raise ValueError("A numerical error bar needs three values and three panel counts.")
     f1, f2, f3 = (float(values[0]), float(values[1]), float(values[2]))
     n1, n2, n3 = (int(levels[0]), int(levels[1]), int(levels[2]))
     if not (n1 > n2 > n3 >= 1):
@@ -670,11 +710,14 @@ def coefficient_error_bar(
         )
     r21, r32 = refinement_ratios([n1, n2, n3])
     notes: list[str] = []
+    if "float32" in precisions:
+        notes.append(_precision_note(precisions, "fine to coarse"))
 
     if not (math.isfinite(f1) and math.isfinite(f2) and math.isfinite(f3)):
         layer = LayerContribution(
             half_width=None,
             state="divergent",
+            method="No numerical estimate, no interval",
             levels=[n1, n2, n3],
             values=[f1, f2, f3],
         )
@@ -692,11 +735,13 @@ def coefficient_error_bar(
     scale = max(1.0, abs(f1), abs(f2), abs(f3))
     spread = max(abs(eps21), abs(eps32))
 
-    if spread <= 1e-12 * scale:
-        half = 3.0 * spread
+    floor = FLOAT32_FLOOR * scale if "float32" in precisions else 0.0
+    if spread <= max(1e-12 * scale, floor):
+        half = max(3.0 * spread, floor)
         layer = LayerContribution(
             half_width=half,
             state="roundoff",
+            method="Three times the largest adjacent difference at round-off",
             levels=[n1, n2, n3],
             values=[f1, f2, f3],
         )
@@ -721,6 +766,7 @@ def coefficient_error_bar(
         layer = LayerContribution(
             half_width=half,
             state="oscillatory",
+            method="Three times half the range of the three values",
             levels=[n1, n2, n3],
             values=[f1, f2, f3],
         )
@@ -740,6 +786,7 @@ def coefficient_error_bar(
         layer = LayerContribution(
             half_width=None,
             state="divergent",
+            method="No numerical estimate, no interval",
             levels=[n1, n2, n3],
             values=[f1, f2, f3],
         )
@@ -761,9 +808,11 @@ def coefficient_error_bar(
             half = 3.0 * max(abs(eps21), abs(eps32))
         else:
             half = 3.0 * abs(eps21)
+        half = max(half, floor)
         layer = LayerContribution(
             half_width=half,
             state="not_converged_order",
+            method="Three times the fine difference, or the coarse difference if the fine one is zero",
             levels=[n1, n2, n3],
             values=[f1, f2, f3],
         )
@@ -784,7 +833,7 @@ def coefficient_error_bar(
     else:
         safety = 3.0
         p_used = min(max(order, ORDER_LOWER), ORDER_UPPER)
-    half = safety * abs(eps21) / (r21**p_used - 1.0)
+    half = max(safety * abs(eps21) / (r21**p_used - 1.0), floor)
     f_ext = richardson_extrapolate(f1, f2, r21, p_used)
     layer = LayerContribution(
         half_width=half,
@@ -855,8 +904,8 @@ def _surface_clip_note(
 def _surface_ratio_note(level_aircraft: list[Aircraft], levels: list[int]) -> str | None:
     """Note when a surface with its own ``n_panels`` has other refinement ratios, or None.
 
-    The GCI of a total coefficient uses one pair of refinement ratios, from
-    the global panel counts. A surface with its own ``n_panels`` is scaled
+    The GCI of a total coefficient uses one pair of refinement ratios. A
+    surface with its own ``n_panels`` is scaled
     and rounded at each level, so its own ratios can differ.
 
     Parameters
@@ -864,7 +913,7 @@ def _surface_ratio_note(level_aircraft: list[Aircraft], levels: list[int]) -> st
     level_aircraft : list[Aircraft]
         Aircraft of the fine, medium and coarse levels.
     levels : list[int]
-        Global spanwise panel counts [N1, N2, N3].
+        Spanwise counts used for the GCI [N1, N2, N3].
 
     Returns
     -------
@@ -883,9 +932,12 @@ def _surface_ratio_note(level_aircraft: list[Aircraft], levels: list[int]) -> st
         parts.append(f"{surf.name!r} {counts} (ratios {s21:.4f}, {s32:.4f})")
     if not parts:
         return None
+    source = "global panel counts"
+    if len(parts) == len(level_aircraft[0].surfaces):
+        source = "main surface panel counts"
     return (
         f"the refinement ratios r21={r21:.4f} and r32={r32:.4f} come from the "
-        f"global panel counts {list(levels)}; surfaces with their own n_panels "
+        f"{source} {list(levels)}. Surfaces with their own n_panels "
         f"have the panel counts {'; '.join(parts)}"
     )
 
@@ -911,13 +963,16 @@ def _case_metadata(
     lattice = result.details.get("lattice")
     collocation = lattice.collocation if lattice is not None else result.solver_type
     n_chord = lattice.n_chord if lattice is not None else 1
-    # The first two key entries are build helpers and the surface fingerprint.
-    # Geometry is compared separately; helper function identity is not case data.
+    # Keep the complete surface key with the mesh. Exclude only the build helpers.
     mesh = lattice_key(ac, settings, collocation, n_chord, settings.chord_spacing,
-                       fingerprint=fingerprint)[2:]
+                       fingerprint=fingerprint)[1:]
+    # The layers can have different discretisations of the same physical surfaces.
+    for surface in ac.surfaces:
+        surface.n_panels = None
+        surface.spacing = None
     return {
         "flight condition": _fingerprint(condition),
-        "geometry": (fingerprint, _fingerprint(
+        "geometry": (surfaces_fingerprint(ac), _fingerprint(
             (ac.S_ref, ac.b_ref, ac.c_ref, ac.moment_reference()))),
         "fine mesh": mesh,
     }
@@ -946,10 +1001,12 @@ def numerical_error_bars(
     as the user gave them. An automatic chordwise count is resolved one
     time on the fine level and then used for all three levels, because
     in ground effect it can depend on the mesh. A surface with its own
-    ``n_panels`` is scaled in the same way; its counts are rounded, but
-    the bar uses the global refinement ratios, and a note gives the
-    counts of that surface. The bar covers the spanwise discretisation
-    error only.
+    ``n_panels`` must have at least 16 panels per semi-span. The bar
+    uses the rounded counts of the main surface for the ratios when
+    all surfaces have their own counts. A note lists the overrides.
+    The bar covers only the spanwise discretisation error, also for
+    the 3D panel solver. A float32 solve sets a floor on the round-off
+    limit and the half-width. The notes give the precision by level.
 
     Parameters
     ----------
@@ -965,8 +1022,8 @@ def numerical_error_bars(
         Moment axis system of the Cl, Cm and Cn bars: ``"body"``,
         ``"stability"`` or ``"wind"``. ``"all"`` is refused.
     solver : str or None
-        Solver name (``"vlm"``, ``"linear"``, ``"nonlinear"`` or
-        ``"fourier"``). When None, the solver of *settings* is used.
+        Solver name (``"auto"``, ``"vlm"``, ``"linear"``, ``"nonlinear"``,
+        ``"fourier"`` or ``"panel3d"``). None uses the solver of *settings*.
     use_symmetry : bool or None
         Use the y = 0 symmetry plane when the geometry and flow allow
         it. When None, the value of *settings* is used.
@@ -985,8 +1042,16 @@ def numerical_error_bars(
         a mesh-level production solve does not converge.
     """
     from ventorum import analyze
-    from ventorum.geometry.mesh_convergence import _level_aircraft
+    from ventorum.geometry.mesh_convergence import _level_aircraft, _refinement_counts
     from ventorum.solvers.factory import resolve_solver_type
+    from ventorum.utils.deprecation import canonical_settings
+    from ventorum.utils.validation import (
+        _check_boolean,
+        _check_type,
+        validate_aircraft,
+        validate_flight_condition,
+        validate_solver_settings,
+    )
 
     if axes not in ("body", "stability", "wind"):
         raise ValueError(
@@ -997,29 +1062,43 @@ def numerical_error_bars(
         if isinstance(geometry, LiftingSurface)
         else geometry
     )
+    if condition is not None:
+        _check_type("condition", condition, FlightCondition)
+    if settings is not None:
+        _check_type("settings", settings, SolverSettings)
     cond = condition.clone() if condition is not None else FlightCondition()
     base = settings.clone() if settings is not None else SolverSettings()
     if solver is not None:
         base.solver_type = solver
     if use_symmetry is not None:
+        _check_boolean("use_symmetry", use_symmetry)
         base.use_symmetry = bool(use_symmetry)
 
-    n1 = int(base.n_panels)
-    if n1 < MIN_FINE_PANELS:
-        raise ValueError(
-            f"n_panels={n1} is too coarse for a three-level error bar; "
-            f"use at least {MIN_FINE_PANELS} spanwise panels."
-        )
-    levels = mesh_levels(n1)
+    validate_flight_condition(cond)
+    base = canonical_settings(base)
+    validate_solver_settings(base)
     canonical = resolve_solver_type(base.solver_type)
+    validate_aircraft(aircraft)
+    for surface in aircraft.surfaces:
+        if surface.n_panels is not None and surface.n_panels < MIN_FINE_PANELS:
+            raise ValueError(
+                f"Surface {surface.name!r} has n_panels={surface.n_panels}. "
+                f"Use at least {MIN_FINE_PANELS} spanwise panels for a three-level error bar."
+            )
+    n1 = base.n_panels
+    if n1 < MIN_FINE_PANELS and all(s.n_panels is not None for s in aircraft.surfaces):
+        # No surface uses the nominal count. Scale from the main surface instead.
+        n1 = aircraft.surfaces[aircraft.main_surface_index()].n_panels
+    nominal = mesh_levels(n1)
+    levels = _refinement_counts(aircraft, nominal, n1)
 
     frozen_chord: int | None = None
     if canonical == "vlm" and base.n_chord is None:
         from ventorum.solvers.horseshoe import VortexLatticeSolver
 
-        fine_aircraft = _level_aircraft(aircraft, levels[0], n1)
+        fine_aircraft = _level_aircraft(aircraft, nominal[0], n1)
         probe = base.clone()
-        probe.n_panels = levels[0]
+        probe.n_panels = nominal[0]
         frozen_chord = int(
             VortexLatticeSolver().resolve_n_chord(
                 fine_aircraft, probe, cond, None, fine_aircraft.moment_reference()
@@ -1028,7 +1107,7 @@ def numerical_error_bars(
 
     level_results: list[SolverResult] = []
     all_level_aircraft: list[Aircraft] = []
-    for n_level in levels:
+    for n_level in nominal:
         level_aircraft = _level_aircraft(aircraft, n_level, n1)
         all_level_aircraft.append(level_aircraft)
         level_settings = base.clone()
@@ -1069,8 +1148,11 @@ def numerical_error_bars(
         series["Cm"].append(float(moments["Cm"]))
         series["Cn"].append(float(moments["Cn"]))
 
+    precisions = [_level_precision(res) for res in level_results]
+    if "float32" in precisions:
+        notes.append(_precision_note(precisions, "fine to coarse"))
     bars = {
-        name: coefficient_error_bar(name, series[name], levels)
+        name: _coefficient_error_bar(name, series[name], levels, precisions)
         for name in COEFFICIENT_NAMES
         if name != "CD" or drag_ok
     }

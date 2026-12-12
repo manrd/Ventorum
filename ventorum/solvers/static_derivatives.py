@@ -249,7 +249,8 @@ def static_derivatives(
     for r, c in zip(results, conds):
         r.condition = c
     base = results[0]
-    use_cd_total = base.totals.CD_total is not None
+    # A zero profile drag at the base does not imply zero drag at both steps.
+    use_cd_total = any(r.totals.CD_total is not None for r in results)
     coeffs = [_coefficients(r, use_cd_total) for r in results]
 
     body = np.empty((6, 2))

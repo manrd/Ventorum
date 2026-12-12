@@ -403,6 +403,26 @@ def _strip_dispatch_keys(payload: dict) -> dict:
     return {k: v for k, v in payload.items() if k not in ("tool", "execution_time_ms")}
 
 
+@pytest.mark.parametrize("name", ["ventorum_time_response", "ventorum_free_flight"])
+def test_tool_history_units(name):
+    """The single and batch tools give velocity [m/s] and peak time [s] with units."""
+    shared = {"wing": RECT, "settings": FAST, "n_steps": 3}
+    if "free_flight" in name:
+        shared.update(mass_kg=250.0, inertia_kg_m2=INERTIA)
+    case = {"gust": {"kind": "sharp_edged", "amplitude_m_s": 1.25, "x_front_m": 1.0}}
+    single = call_tool(name, {**shared, **case})
+    batch = call_tool(name + "_batch", {**shared, "cases": [case]})
+    assert single["status"] == batch["status"] == "success"
+    for data in (single, batch["results"][0]):
+        assert "gust_velocity" not in data and "peak_local_mach_time" not in data
+        assert len(data["gust_velocity_m_s"]) == data["n_steps"] + 1
+        assert data["peak_local_mach_time_s"] in data["time"]
+    for schema in get_tool_schemas("mcp"):
+        if schema["name"] in (name, name + "_batch"):
+            assert "gust_velocity_m_s" in schema["description"]
+            assert "peak_local_mach_time_s" in schema["description"]
+
+
 def test_agent_time_response_batch_matches_single_tools():
     """ventorum_time_response_batch matches ventorum_time_response per case in order."""
     shared = {

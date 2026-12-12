@@ -108,6 +108,10 @@ results = vt.time_response_batch(aircraft, cond, settings, cases=cases, n_steps=
 - On the CPU, cases run in parallel worker threads via the two-level parallel plan of `ventorum.utils.parallel` (`n_jobs="auto"` by default, or `1`, `2`, `-1`, `"max"`). Because workers are threads, Python callables (such as lambdas and closures) work without pickling.
 - On the GPU (`ventorum.gpu.set_device("gpu")`, or `"auto"` at 256 or more bound rings), cases run one after another on the GPU.
 
+The `ventorum_time_response` and `ventorum_time_response_batch` tools report
+`gust_velocity_m_s` [m/s] and `peak_local_mach_time_s` [s] for each case.
+In Python, the corresponding fields are `gust_velocity` and `peak_local_mach_time`.
+
 ## Indicial response helper
 
 `ventorum.indicial_response` returns unit-step responses per radian (or per unit `w_g / V_inf` for `"gust"`) as functions of `s = 2 V_inf t / c_ref` [-]:
@@ -119,6 +123,12 @@ flap_step = vt.indicial_response(aircraft, cond, settings, kind="control", contr
 ```
 
 For `kind="alpha"` and `kind="control"`, `res.steady` gives the steady final derivatives from the steady VLM solver on the same lattice.
+For an incidence step, the steady force excludes profile drag. The steady
+moment also excludes the moment of profile drag, for every moment reference.
+
+On a loaded wing the solver subtracts two histories and divides by the step
+amplitude. In float32 this can amplify round-off. The result notes give the
+expected error scale for the default step. Use float64 for small differences.
 
 ## Trust, notes and limits
 

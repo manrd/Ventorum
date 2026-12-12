@@ -212,7 +212,8 @@ def clearance_info(
     The tip clearances are at the spanwise edges with the smallest and the
     largest y of the reference surfaces (*surface_indices*, the main surface
     and its mirror copies), so that a pair of mirrored half wings gives the
-    two real tips.
+    two real tips. Use all the chordwise nodes on each selected edge,
+    including the hinge of a deflected flap.
     """
     pts = probe.all_points()
     heights = gp.height(pts)
@@ -221,13 +222,24 @@ def clearance_info(
     le = np.vstack([probe.le_left[strips], probe.le_right[strips]])
     te = np.vstack([probe.te_left[strips], probe.te_right[strips]])
     i_l, i_r = int(np.argmin(le[:, 1])), int(np.argmax(le[:, 1]))
-    tip_l = float(min(gp.height(le[[i_l]])[0], gp.height(te[[i_l]])[0]))
-    tip_r = float(min(gp.height(le[[i_r]])[0], gp.height(te[[i_r]])[0]))
+
+    def tip_height(index: int) -> float:
+        """Return the minimum height [m] on one strip edge."""
+        side, offset = divmod(index, len(strips))
+        strip = int(strips[offset])
+        panels = probe.panel_strip == strip
+        bound, trailing = (probe.a, probe.a_te) if side == 0 else (probe.b, probe.b_te)
+        nodes = [le[index], te[index], bound[panels], trailing[panels]]
+        hinge = probe.geom_cache.get("flap_hinges", {}).get(strip)
+        if hinge is not None:
+            nodes.append(hinge[side])
+        return float(np.min(gp.height(np.vstack(nodes))))
+
     return {
         "h_min": float(np.min(heights)),
         "h_ref": float(gp.height(np.asarray(ref_point, dtype=float)[None, :])[0]),
-        "h_tip_left": tip_l,
-        "h_tip_right": tip_r,
+        "h_tip_left": tip_height(i_l),
+        "h_tip_right": tip_height(i_r),
     }
 
 

@@ -212,6 +212,32 @@ a minor version can change a public interface.
 - State the iteration limit per Newton solve in the airfoil tool and guide.
 - Read airfoil polar warnings from the solver rows so concurrent calls
   keep their own warnings and leave the process warning settings intact.
+- Use the precision of each solve for the numerical error bars. Apply a
+  float32 round-off floor and identify mixed precision.
+- Check surface panel counts and use the main surface refinement ratios
+  when all surfaces override the spanwise count. Flag repeated meshes.
+- Validate error-bar inputs before mesh construction. Require three values
+  and three panel counts for a coefficient bar.
+- Limit the convergence warning to the three levels of the bar.
+- Export non-finite input variance shares as JSON null.
+- Describe the method used for each convergence state.
+- Document the directional panel bar states and the order of the levels.
+- Check error-bar coverage with the default spacing and test float32 bars.
+- Show narrow intervals in summaries. Document the automatic solver and
+  the spanwise error bar of the 3D panel solver.
+- Accept different surface mesh overrides when both error-bar layers
+  describe the same physical geometry.
+- Exclude the profile-drag moment for free-flight trim and the incidence
+  step response for every moment reference, so that the steady force and
+  moment describe one load.
+- Include hinge and intermediate chordwise nodes in each tip clearance.
+- Include profile drag in static drag derivatives when it occurs only
+  at a stepped condition.
+- Explain the amplification of float32 round-off in indicial responses.
+- Give the gust velocity and the time of peak local Mach number unit
+  suffixes in single and batch time-response and free-flight tool results.
+- Use the example incidence for the starting and steady lift coefficients
+  in the free-flight guide.
 
 - Check transition and Newton settings before 2D viscous solves and polar
   cache lookups. Reject invalid batch precision and flap steps.
