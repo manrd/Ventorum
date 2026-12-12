@@ -75,7 +75,27 @@ Callable motion and control rates use one-sided differences at both ends of the 
 
 The persistent wake buffers have a limit of 1 GiB per device. An excessive request raises `InputError` with `dt`, the required row count and memory. Increase `dt` or reduce the initial wake length or step count.
 
-Strips without geometric camber add their polar section moment at each step. The moment uses the local relative onset at the quarter chord. Strips with a mean-line shape already supply the camber moment through their vortex loads.
+### Section loads
+
+Set `profile_drag=True` in `time_response` to include profile drag. The default
+is off. Supply a `LinearAirfoil` with a nonzero `Cd0` or a `TabulatedAirfoil`
+with `Cd_data`. For example, use the wing and condition above.
+
+```python
+for section in wing.sections:
+    section.airfoil = vt.LinearAirfoil(Cd0=0.008)
+with_drag = vt.time_response(aircraft, cond, settings, n_steps=64, profile_drag=True)
+```
+
+The force acts along the relative wind at each strip quarter chord. It
+includes the effects of translation, rotation and gusts. A table uses the
+effective angle from the current strip circulation. The force can project
+onto all three mean wind axes. It contributes to `strip_cl` and to the
+moment about the moving reference. At prescribed motion the option leaves
+the ring strengths and wake unchanged. The polar is quasi-steady. Use it
+in attached flow. It has no dynamic stall or extra wall correction.
+
+Strips without geometric camber add their polar section moment at each step. The moment uses the local relative onset at the quarter chord. Strips with a mean-line shape already supply the camber moment through their vortex loads. Both types of strip can have profile drag.
 
 In free air, the harmonic pitch response with `wake_alignment="body"` is not in general the periodic limit of this march. The two solvers use different steady-wake pitch geometry. Use `wake_alignment="freestream"` when comparing pitch or plunge motions.
 
@@ -103,7 +123,7 @@ results = vt.time_response_batch(aircraft, cond, settings, cases=cases, n_steps=
 ```
 
 - Shared arguments (`geometry`, `condition`, `settings`, `t_end` or `n_steps`, `dt`, `store`) are passed once at the top level.
-- Each dict in `cases` accepts only the per-case keywords: `motion`, `controls`, `gust`, `initial_wake` and `initial_wake_length`. An empty `cases` list raises `InputError`. An unknown key or a shared key inside a case raises `InputError` naming the case index and key.
+- Each dict in `cases` accepts `motion`, `controls`, `gust`, `profile_drag`, `initial_wake` and `initial_wake_length`. An empty `cases` list raises `InputError`. An unknown key or a shared key inside a case raises `InputError` naming the case index and key.
 - Results return in case order as `list[TimeResponseResult]`. If a case fails, its error is raised with `cases[i]` in the message (no partial list).
 - On the CPU, cases run in parallel worker threads via the two-level parallel plan of `ventorum.utils.parallel` (`n_jobs="auto"` by default, or `1`, `2`, `-1`, `"max"`). Because workers are threads, Python callables (such as lambdas and closures) work without pickling.
 - On the GPU (`ventorum.gpu.set_device("gpu")`, or `"auto"` at 256 or more bound rings), cases run one after another on the GPU.
@@ -123,8 +143,11 @@ flap_step = vt.indicial_response(aircraft, cond, settings, kind="control", contr
 ```
 
 For `kind="alpha"` and `kind="control"`, `res.steady` gives the steady final derivatives from the steady VLM solver on the same lattice.
-For an incidence step, the steady force excludes profile drag. The steady
-moment also excludes the moment of profile drag, for every moment reference.
+Use `profile_drag=True` in `indicial_response` to include the profile force
+and moment in both marches. Even at zero lift, the solver subtracts the
+mean drag before it divides by the step. The steady incidence derivative
+uses the same option and projects the force on the original wind axes.
+The steady control derivative retains the steady solver's drag convention.
 
 On a loaded wing the solver subtracts two histories and divides by the step
 amplitude. In float32 this can amplify round-off. The result notes give the

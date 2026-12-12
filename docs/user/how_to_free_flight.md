@@ -13,6 +13,7 @@
 - `controls`: control deflections [rad] keyed by control name, as arrays, callables `fn(t)` or callables `fn(t, state)`. The values are absolute deflections: they replace the geometry deflection from t = 0, and the steady imbalance uses the values at t = 0. A commanded deflection above the limit of a built deflection (`MAX_CONTROL_DEFLECTION_DEG`, 30 deg) raises `InputError`: a time history before the march, a state-dependent value when it is evaluated.
 - `thrust`: a callable `thrust(t)` or `thrust(t, state)` that returns `(force, moment)` in body axes [N, N m]. `thrust_point` [m] is the point of the force (default the centre of gravity).
 - `gust`: a gust field from `ventorum.unsteady.gusts`, as in `ventorum.time_response`.
+- Set `profile_drag=True` to include quasi-steady section drag and its moment in the motion and trim. The default is off. Specify `Cd0` on a linear section or supply a tabulated polar. The default linear section has zero drag.
 - `gravity` [m/s^2]: default 9.80665.
 - `initial_wake`: `"impulsive"` (default, no wake at `t = 0`) or `"steady"` (starts from the steady flow of the mean state with `N0 = ceil(L0 / dx_w)` steady initial wake rows).
 - `initial_wake_length` [m]: optional length `L0` [m] of the steady initial wake (default `max(20 * c_ref, 5 * b_ref)` [m]); allowed only with `initial_wake="steady"`.
@@ -27,7 +28,18 @@ The inertial frame is the mean-flight frame. It translates at the constant mean 
 
 The march starts impulsively: there is no wake at t = 0, and the starting wake forms over the first chord lengths of travel. The load at t = 0 is therefore not the steady load. For the aircraft and settings in `examples/15_free_flight.py` at alpha = 4 deg with 8 chordwise panels, CL is 0.092 at t = 0 and the steady CL is 0.320. Do not trim with `initial_force_imbalance_body`: it cancels the load at t = 0 only.
 
-To trim the mean state, use the steady imbalance. `steady_force_imbalance_body` and `steady_moment_imbalance_body` are the steady load of the mean state plus the weight, about the centre of gravity, in body axes, without thrust. With the default impulsive start, the steady load is the steady vortex-lattice load with induced drag `CDi`. The force excludes profile drag. The moment also excludes the moment of profile drag, for every moment reference, so the force and the moment describe one load. The separate steady result `res.base` retains the full section loads. With `initial_wake="steady"`, it is the steady load of the ring march itself at t = 0, so the trim is exact for that march; a small drift from the far end of the finite starting wake remains (a longer `initial_wake_length` makes it smaller). Use the same `initial_wake` in the probe run and in the trimmed run. A constant thrust equal to minus these values trims the mean state:
+Use the same `profile_drag`, `initial_wake` and starting wake length in the
+probe and the trimmed run. Negate `steady_force_imbalance_body` and
+`steady_moment_imbalance_body` to get the trim force and moment at the
+centre of gravity. The imbalance includes weight and excludes thrust.
+
+With an impulsive start, the steady VLM supplies the trim loads. By
+default these exclude the profile force and its moment. With
+`profile_drag=True`, trim uses total drag and includes the moment of
+each strip drag force about the centre of gravity. The separate steady
+result `res.base` always retains the full section loads. With a steady
+start the ring march supplies its own trim loads, including profile drag
+when selected. A longer starting wake reduces the small drift after trim.
 
 ```python
 import numpy as np
@@ -55,12 +67,15 @@ The body still moves a little while the starting wake forms. Start a disturbance
 
 To trim without the starting transient, set `initial_wake="steady"`. The solver populates `N0 = ceil(L0 / dx_w)` steady initial wake rows at the mean pose (with the `t = 0` control deflections; default `L0 = max(20 * c_ref, 5 * b_ref)` [m], or a custom `initial_wake_length` [m]) and solves the steady bound and wake circulations before step 1. The trim is the step-0 load of this march at the mean pose without the gust, because the steady wake is solved without the gust. The trimmed body then stays near rest from `t = 0`, and a control input or gust can start at `t = 0`:
 
-The probe run must also use `initial_wake="steady"`: the trim thrust of the impulsive probe above comes from the steady vortex-lattice load, which is not the step-0 load of the steady-start march.
+For example, add profile drag to the example aircraft and trim the steady start.
 
 ```python
+for surface in aircraft.surfaces:
+    for section in surface.sections:
+        section.airfoil = vt.LinearAirfoil(Cd0=0.008)
 probe_steady = vt.free_flight(
     aircraft, cond, settings, mass=80.0, inertia=np.diag([16.0, 24.0, 36.0]), dofs=(), n_steps=1,
-    initial_wake="steady",
+    initial_wake="steady", profile_drag=True,
 )
 force_s = -probe_steady.steady_force_imbalance_body
 moment_s = -probe_steady.steady_moment_imbalance_body
@@ -75,6 +90,7 @@ res_steady = vt.free_flight(
     n_steps=100,
     thrust=lambda t: (force_s, moment_s),
     initial_wake="steady",
+    profile_drag=True,
 )
 ```
 
@@ -88,7 +104,8 @@ import math
 cases = [
     {"dofs": ("z", "pitch"), "initial_state": {"pitch_dot": math.radians(3.0)}, "thrust": lambda t: (force_b, moment_b)},
     {"dofs": ("z", "pitch"), "thrust": lambda t: (force_b, moment_b), "controls": {"elevator": lambda t, s: 0.10 * s.pitch_dot}},
-    {"dofs": ("z", "pitch"), "thrust": lambda t: (force_b, moment_b), "gust": vt.one_minus_cosine(1.5, 5.0), "initial_wake": "steady"},
+    {"dofs": ("z", "pitch"), "thrust": lambda t: (force_s, moment_s), "gust": vt.one_minus_cosine(1.5, 5.0),
+     "initial_wake": "steady", "profile_drag": True},
 ]
 results = vt.free_flight_batch(
     aircraft, cond, settings,
@@ -98,7 +115,7 @@ results = vt.free_flight_batch(
 ```
 
 - Shared arguments (`geometry`, `condition`, `settings`, `mass`, `inertia`, `cg`, `t_end` or `n_steps`, `dt`, `gravity`, `store`, `coupling_tol`, `max_subiterations`) are passed once at the top level.
-- Each dict in `cases` accepts only the per-case keywords: `dofs`, `initial_state`, `motion`, `controls`, `thrust`, `thrust_point`, `gust`, `initial_wake` and `initial_wake_length`. An empty `cases` list raises `InputError`. An unknown key or a shared key inside a case raises `InputError` naming the case index and key.
+- Each dict in `cases` accepts `dofs`, `initial_state`, `motion`, `controls`, `thrust`, `thrust_point`, `gust`, `profile_drag`, `initial_wake` and `initial_wake_length`. An empty `cases` list raises `InputError`. An unknown key or a shared key inside a case raises `InputError` naming the case index and key.
 - Results return in case order as `list[FreeFlightResult]`. If a case fails, its error is raised with `cases[i]` in the message (no partial list).
 - On the CPU, cases run in parallel worker threads (`n_jobs="auto"` by default), so Python callables (including state-dependent `controls` and `thrust` lambdas) work without pickling. On the GPU, cases run one after another.
 

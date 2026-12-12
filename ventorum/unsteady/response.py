@@ -83,6 +83,7 @@ from ventorum.unsteady.timedomain import (
     _select_time_device,
     _solve_time_rings,
     _validate_initial_wake_args,
+    _validate_profile_drag,
 )
 from ventorum.utils.parallel import run_cases
 
@@ -101,6 +102,7 @@ _TIME_RESPONSE_CASE_KEYS = frozenset({
     "motion",
     "controls",
     "gust",
+    "profile_drag",
     "initial_wake",
     "initial_wake_length",
 })
@@ -230,6 +232,7 @@ def _validate_batch_cases(
                 )
             case_dict[key] = val
         try:
+            _validate_profile_drag(case_dict.get("profile_drag", False))
             _validate_initial_wake_args(
                 case_dict.get("initial_wake", "impulsive"),
                 case_dict.get("initial_wake_length", None),
@@ -319,16 +322,17 @@ def _solve_steady_base(
 
 def _steady_moment_coefficients(
     result: SolverResult, condition: FlightCondition, ac: Aircraft, rp: np.ndarray,
+    *, profile_drag: bool = False,
 ) -> tuple[float, float, float]:
     """Return the steady body moment coefficients [-] for the march.
 
-    Remove the moment of profile drag about *rp* [m], for every
+    Unless *profile_drag* is on, remove its moment about *rp* [m] for every
     reference point, so that the moment and the induced-drag force
     describe one load. Keep the section pitching couples. The mean
     body rates are zero, so all strips use the free-stream direction.
     """
     t = result.totals
-    if t.CDp is None:
+    if profile_drag or t.CDp is None:
         return float(t.Cl), float(t.Cm), float(t.Cn)
     lattice = result.details["lattice"]
     cd = np.concatenate([span.Cd_profile for span in result.spanwise])
@@ -901,6 +905,7 @@ def time_response(
     store: str = "loads",
     initial_wake: str = "impulsive",
     initial_wake_length: float | None = None,
+    profile_drag: bool = False,
 ) -> TimeResponseResult:
     """Compute the time-domain aerodynamic response using prescribed-wake vortex rings.
 
@@ -961,6 +966,9 @@ def time_response(
         Length ``L0`` [m] of the steady initial wake (finite and ``> 0``).
         Allowed only with ``initial_wake="steady"``. None uses
         ``max(20 * c_ref, 5 * b_ref)`` [m].
+    profile_drag : bool, optional
+        Include quasi-steady strip drag from the section polars and its
+        moment about the moving reference point. Default False.
 
     Returns
     -------
@@ -985,6 +993,7 @@ def time_response(
     if store not in _STORE_OPTIONS:
         raise InputError(f"store must be one of {_STORE_OPTIONS}, got {store!r}.")
     _validate_initial_wake_args(initial_wake, initial_wake_length)
+    _validate_profile_drag(profile_drag)
     dt_val = None if dt is None else _validate_positive_float(dt, "dt")
     t_end_val = None if t_end is None else _validate_positive_float(t_end, "t_end")
     n_steps_val = None if n_steps is None else _validate_n_steps(n_steps)
@@ -1016,6 +1025,7 @@ def time_response(
         wake_alignment=sett.wake_alignment,
         initial_wake=initial_wake,
         initial_wake_length=initial_wake_length,
+        profile_drag=profile_drag,
     )
 
     return _build_time_response_result(
@@ -1074,7 +1084,8 @@ def time_response_batch(
         Non-empty sequence of per-case keyword dicts. Each dict accepts only
         per-case keywords of :func:`time_response`: ``motion`` [m, rad],
         ``controls`` [rad], ``gust`` [m/s], ``initial_wake`` (``"impulsive"``
-        or ``"steady"``), and ``initial_wake_length`` [m]. An empty dict runs
+        or ``"steady"``), ``initial_wake_length`` [m] and ``profile_drag``
+        (default False). An empty dict runs
         the unperturbed mean state. Unknown keys or shared keys inside a case
         raise :class:`InputError`.
     t_end : float or None, optional
@@ -1158,6 +1169,7 @@ def time_response_batch(
                 wake_alignment=sett.wake_alignment,
                 initial_wake=case.get("initial_wake", "impulsive"),
                 initial_wake_length=case.get("initial_wake_length"),
+                profile_drag=case.get("profile_drag", False),
             )
             return _build_time_response_result(
                 resp,
@@ -1188,6 +1200,8 @@ def _indicial_alpha_steady(
     rp: np.ndarray,
     main_surface: int,
     ground: Any,
+    *,
+    profile_drag: bool = False,
 ) -> dict[str, float]:
     """Return the steady limit of the indicial alpha step per radian.
 
@@ -1233,14 +1247,17 @@ def _indicial_alpha_steady(
     def _fixed_axes(res: Any, cond: FlightCondition) -> np.ndarray:
         t = res.totals
         a, b = float(cond.alpha), float(cond.beta)
+        cd = float(t.CDi_nearfield)
+        if profile_drag and t.CDp is not None:
+            cd += float(t.CDp)
         force = (
-            float(t.CDi_nearfield) * freestream_direction(a, b)
+            cd * freestream_direction(a, b)
             + float(t.CY) * side_direction(a, b)
             + float(t.CL) * lift_direction(a)
         )
         return np.array([
             force @ axes0[2], force @ axes0[0], force @ axes0[1],
-            *_steady_moment_coefficients(res, cond, ac, rp),
+            *_steady_moment_coefficients(res, cond, ac, rp, profile_drag=profile_drag),
         ])
 
     diff = (_fixed_axes(results[0], conds[0]) - _fixed_axes(results[1], conds[1])) / (2.0 * d_a)
@@ -1256,6 +1273,7 @@ def indicial_response(
     s_end: float = 20.0,
     amplitude: float = 1.0e-4,
     control: str | None = None,
+    profile_drag: bool = False,
 ) -> IndicialResult:
     """Compute unit-step indicial aerodynamic responses as functions of semichords ``s``.
 
@@ -1296,6 +1314,9 @@ def indicial_response(
     control : str or None, optional
         Control surface name. Required when ``kind="control"`` and refused for
         other kinds.
+    profile_drag : bool, optional
+        Include quasi-steady strip drag and its moment in the perturbed
+        and mean marches. Default False.
 
     Returns
     -------
@@ -1310,6 +1331,7 @@ def indicial_response(
         If *kind*, *s_end*, *amplitude* or *control* are invalid; if
         ``settings.solver_type`` is not VLM; or if Mach > 0.3.
     """
+    _validate_profile_drag(profile_drag)
     if not isinstance(kind, str) or kind not in _INDICIAL_KINDS:
         raise InputError(f"kind must be one of {_INDICIAL_KINDS}, got {kind!r}.")
     s_end_val = _validate_positive_float(s_end, "s_end")
@@ -1332,9 +1354,10 @@ def indicial_response(
 
     base, fixed_sett = _solve_steady_base(solver, lattice, condition, sett, ac, rp, geo["main"])
 
-    # Determine whether the mean state carries nonzero steady lift/circulation.
+    # A wing with zero circulation can still have a steady drag load.
     has_mean_load = bool(
-        abs(float(base.totals.CL)) > 1.0e-13
+        (profile_drag and base.totals.CDp is not None)
+        or abs(float(base.totals.CL)) > 1.0e-13
         or abs(float(base.totals.Cm)) > 1.0e-13
         or abs(float(base.totals.CY)) > 1.0e-13
         or abs(float(base.totals.Cl)) > 1.0e-13
@@ -1367,6 +1390,7 @@ def indicial_response(
         gust_arg = _uniform_vertical
         steady_map = _indicial_alpha_steady(
             solver, lattice, condition, fixed_sett, ac, rp, geo["main"], ground,
+            profile_drag=profile_drag,
         )
         if ground is not None:
             extra_notes.append(
@@ -1415,6 +1439,7 @@ def indicial_response(
         ground=ground,
         wake_alignment=sett.wake_alignment,
         control_increments=True,
+        profile_drag=profile_drag,
     )
 
     solver_notes = list(resp_pert.notes)
@@ -1429,6 +1454,7 @@ def indicial_response(
             n_steps=n_steps,
             ground=ground,
             wake_alignment=sett.wake_alignment,
+            profile_drag=profile_drag,
         )
         for note in resp_base.notes:
             if note not in solver_notes:

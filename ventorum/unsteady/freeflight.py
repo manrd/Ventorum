@@ -659,7 +659,10 @@ def _steady_imbalance(
     if not isinstance(steady_loads, Mapping):
         raise InputError(f"steady_loads must be a mapping of coefficients, got {type(steady_loads).__name__}.")
     vals: dict[str, float] = {}
-    for key in ("CL", "CD", "CY", "Cl", "Cm", "Cn"):
+    keys = ("CL", "CD", "CY", "Cl", "Cm", "Cn")
+    if "CD_nearfield" in steady_loads:
+        keys += ("CD_nearfield",)
+    for key in keys:
         if key not in steady_loads:
             raise InputError(f"steady_loads needs the key {key!r}.")
         val = float(steady_loads[key])
@@ -668,7 +671,13 @@ def _steady_imbalance(
         vals[key] = val
     F_aero_g = qS * (vals["CD"] * d_0 + vals["CY"] * S_0 + vals["CL"] * L_0)
     M_ref_g = np.array([-qS * b_ref * vals["Cl"], qS * c_ref * vals["Cm"], -qS * b_ref * vals["Cn"]], dtype=np.float64)
-    M_cg_g = M_ref_g - np.cross(r_cg_rel_b, F_aero_g)
+    # Transfer the steady VLM moment with the force that produced it.
+    # The difference between Trefftz and near-field drag has no arm at
+    # the CG. A ring load already uses one force for both quantities.
+    force_for_arm = F_aero_g
+    if "CD_nearfield" in vals:
+        force_for_arm = qS * (vals["CD_nearfield"] * d_0 + vals["CY"] * S_0 + vals["CL"] * L_0)
+    M_cg_g = M_ref_g - np.cross(r_cg_rel_b, force_for_arm)
     F_net_g = F_aero_g + F_grav_g
     return (E_mat.T @ F_net_g, E_mat.T @ M_cg_g, F_net_g.copy(), M_cg_g.copy())
 
@@ -708,6 +717,7 @@ def _solve_free_flight(
     steady_loads: Mapping[str, float] | Callable[..., Any] | None = None,
     initial_wake: str = "impulsive",
     initial_wake_length: float | None = None,
+    profile_drag: bool = False,
 ) -> _FreeFlightResponse:
     """Couple the time-domain vortex-ring solver to the six-DOF rigid-body equations of motion.
 
@@ -794,6 +804,8 @@ def _solve_free_flight(
         ``'CY'`` (mean wind axes) and ``'Cl'``, ``'Cm'``, ``'Cn'`` (body axes
         about *ref_point*) [-]. When given, the result holds the steady
         imbalance of the mean pose (aerodynamic load plus weight, no thrust).
+        The optional ``CD_nearfield`` [-] gives the drag coefficient of
+        the forces that produced the moment about *ref_point*.
         It may also be a callable ``steady_loads(controls0)`` of the control
         values at t = 0 [rad] that returns ``(mapping, note)``, where *note*
         is a string or None. Default None. With ``initial_wake="steady"``
@@ -814,6 +826,8 @@ def _solve_free_flight(
         Length ``L0`` [m] of the steady initial wake (finite and ``> 0``).
         Allowed only with ``initial_wake="steady"``. None uses
         ``max(20 * c_ref, 5 * b_ref)`` [m].
+    profile_drag : bool, optional
+        Include quasi-steady section drag and its moment. Default False.
 
     Returns
     -------
@@ -946,6 +960,7 @@ def _solve_free_flight(
             backend=backend,
             initial_wake=initial_wake,
             initial_wake_length=initial_wake_length,
+            profile_drag=profile_drag,
         )
     else:
         ctrl_names_list = [] if controls is None else list(controls.keys())
@@ -971,6 +986,7 @@ def _solve_free_flight(
             build_Dynamic_controls=ctrl_names_list if ctrl_names_list else None,
             initial_wake=initial_wake,
             initial_wake_length=initial_wake_length,
+            profile_drag=profile_drag,
         )
 
     def march() -> _FreeFlightResponse:

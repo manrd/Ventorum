@@ -1338,6 +1338,15 @@ _GUST_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+_PROFILE_DRAG_SCHEMA: dict[str, Any] = {
+    "type": "boolean",
+    "default": False,
+    "description": (
+        "Include section profile drag from airfoil.cd0 and its moment in the march. "
+        "In free flight this also applies to the steady imbalance. Default false."
+    ),
+}
+
 _INITIAL_WAKE_SCHEMA: dict[str, Any] = {
     "type": "string",
     "enum": ["impulsive", "steady"],
@@ -1418,13 +1427,14 @@ _FREE_FLIGHT_THRUST_SCHEMA: dict[str, Any] = {
 _TIME_RESPONSE_CASE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "description": (
-        "Per-case inputs for one time-domain response run: optional motion, controls, gust, "
+        "Each time response case can specify motion, controls, gust, profile_drag, "
         "initial_wake and initial_wake_length_m. Shared inputs belong at the top level."
     ),
     "properties": {
         "motion": _MOTION_SCHEMA,
         "controls": _TIME_CONTROLS_SCHEMA,
         "gust": _GUST_SCHEMA,
+        "profile_drag": _PROFILE_DRAG_SCHEMA,
         "initial_wake": _INITIAL_WAKE_SCHEMA,
         "initial_wake_length_m": _INITIAL_WAKE_LENGTH_SCHEMA,
     },
@@ -1434,8 +1444,8 @@ _TIME_RESPONSE_CASE_SCHEMA: dict[str, Any] = {
 _FREE_FLIGHT_CASE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "description": (
-        "Per-case inputs for one free-flight run: optional dofs, initial_state, motion, "
-        "controls, thrust, gust, initial_wake and initial_wake_length_m. Shared inputs "
+        "Each free-flight case can specify dofs, initial_state, motion, controls, "
+        "thrust, gust, profile_drag, initial_wake and initial_wake_length_m. Shared inputs "
         "belong at the top level."
     ),
     "properties": {
@@ -1448,6 +1458,7 @@ _FREE_FLIGHT_CASE_SCHEMA: dict[str, Any] = {
         "controls": _TIME_CONTROLS_SCHEMA,
         "thrust": _FREE_FLIGHT_THRUST_SCHEMA,
         "gust": _GUST_SCHEMA,
+        "profile_drag": _PROFILE_DRAG_SCHEMA,
         "initial_wake": _INITIAL_WAKE_SCHEMA,
         "initial_wake_length_m": _INITIAL_WAKE_LENGTH_SCHEMA,
     },
@@ -1972,6 +1983,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "motion": _MOTION_SCHEMA,
                 "controls": _TIME_CONTROLS_SCHEMA,
                 "gust": _GUST_SCHEMA,
+                "profile_drag": _PROFILE_DRAG_SCHEMA,
                 "store": {
                     "type": "string",
                     "enum": ["loads", "strengths"],
@@ -2102,6 +2114,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "additionalProperties": False,
                 },
                 "gust": _GUST_SCHEMA,
+                "profile_drag": _PROFILE_DRAG_SCHEMA,
                 "gravity_m_s2": _num("Gravitational acceleration [m/s^2]. Default 9.80665.", minimum=0),
                 "store": {
                     "type": "string",
@@ -2182,6 +2195,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Control surface name. Required when kind='control'; refused otherwise.",
                 },
+                "profile_drag": _PROFILE_DRAG_SCHEMA,
                 "settings": SETTINGS_SCHEMA,
                 "detail_level": {**DETAIL_LEVEL, "default": "standard"},
             },
@@ -2196,8 +2210,8 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "in parallel on the CPU or sequentially on the GPU, and return the per-case outputs "
             "in case order plus a short executive summary. Each result includes gust_velocity_m_s [m/s] "
             "and peak_local_mach_time_s [s]. Each item in 'cases' holds only "
-            "per-case keys (motion, controls, gust, initial_wake, initial_wake_length_m); "
-            "geometry, condition, settings, t_end_s/n_steps, dt_s and store are shared. "
+            "per-case keys (motion, controls, gust, profile_drag, initial_wake, initial_wake_length_m). "
+            "Geometry, condition, settings, t_end_s/n_steps, dt_s and store are shared. "
             "Work estimate is the sum of the single-case estimates; the work budget applies to the sum."
         ),
         "parameters": {
@@ -2223,7 +2237,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "minItems": 1,
                     "description": (
                         "Non-empty array of per-case input objects (motion, controls, gust, "
-                        "initial_wake, initial_wake_length_m)."
+                        "profile_drag, initial_wake, initial_wake_length_m)."
                     ),
                 },
                 "store": {
@@ -2248,8 +2262,8 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "or sequentially on the GPU, and return the per-case outputs in case order plus a "
             "short executive summary. Each result includes gust_velocity_m_s [m/s] and peak_local_mach_time_s [s]. "
             "Each item in 'cases' holds only per-case keys (dofs, "
-            "initial_state, motion, controls, thrust, gust, initial_wake, initial_wake_length_m); "
-            "geometry, condition, mass_kg, inertia_kg_m2, settings, t_end_s/n_steps, dt_s, "
+            "initial_state, motion, controls, thrust, gust, profile_drag, initial_wake, initial_wake_length_m). "
+            "Geometry, condition, mass_kg, inertia_kg_m2, settings, t_end_s/n_steps, dt_s, "
             "gravity_m_s2, store and coupling options are shared. Work estimate is the sum of "
             "the single-case estimates; the work budget applies to the sum."
         ),
@@ -2278,7 +2292,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "minItems": 1,
                     "description": (
                         "Non-empty array of per-case input objects (dofs, initial_state, motion, "
-                        "controls, thrust, gust, initial_wake, initial_wake_length_m)."
+                        "controls, thrust, gust, profile_drag, initial_wake, initial_wake_length_m)."
                     ),
                 },
                 "gravity_m_s2": _num("Shared gravitational acceleration [m/s^2]. Default 9.80665.", minimum=0),

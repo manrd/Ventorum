@@ -4103,6 +4103,7 @@ _TIME_RESPONSE_AGENT_CASE_KEYS = (
     "motion",
     "controls",
     "gust",
+    "profile_drag",
     "initial_wake",
     "initial_wake_length_m",
 )
@@ -4114,6 +4115,7 @@ def _parse_time_response_case(
     motion: Any = None,
     controls: Any = None,
     gust: Any = None,
+    profile_drag: Any = False,
     initial_wake: Any = "impulsive",
     initial_wake_length_m: Any = None,
 ) -> tuple[dict[str, Any], str, float | None]:
@@ -4147,6 +4149,7 @@ def _parse_time_response_case(
         "motion": motion_arg,
         "controls": controls_arg,
         "gust": gust_fn,
+        "profile_drag": boolean(profile_drag, "profile_drag"),
         "initial_wake": init_wake_val,
         "initial_wake_length": init_wake_len_val,
     }
@@ -4228,6 +4231,7 @@ def time_response(
     initial_wake_length_m: float | None = None,
     settings: dict[str, Any] | None = None,
     detail_level: str = "standard",
+    profile_drag: bool = False,
 ) -> dict[str, Any]:
     """Compute the time-domain aerodynamic response via prescribed-wake vortex rings.
 
@@ -4271,6 +4275,8 @@ def time_response(
         Solver settings. Only VLM (``"vlm"`` or ``"auto"``) is supported.
     detail_level : {'summary', 'standard', 'full'}
         Verbosity of the payload.
+    profile_drag : bool, optional
+        Include section profile drag and its moment in the march. Default False.
 
     Returns
     -------
@@ -4298,6 +4304,7 @@ def time_response(
         motion=motion,
         controls=controls,
         gust=gust,
+        profile_drag=profile_drag,
         initial_wake=initial_wake,
         initial_wake_length_m=initial_wake_length_m,
     )
@@ -4395,7 +4402,7 @@ def time_response_batch(
         Shared time step [s]. Default ``dx_TE / V_inf``.
     cases : list of dict
         Non-empty list of per-case objects (``motion``, ``controls``, ``gust``,
-        ``initial_wake``, ``initial_wake_length_m``).
+        ``profile_drag``, ``initial_wake``, ``initial_wake_length_m``).
     store : {'loads', 'strengths'}
         Shared storage mode: ``"loads"`` (default) or ``"strengths"``.
     n_jobs : int or str
@@ -4443,6 +4450,7 @@ def time_response_batch(
                 motion=d.get("motion"),
                 controls=d.get("controls"),
                 gust=d.get("gust"),
+                profile_drag=d.get("profile_drag", False),
                 initial_wake=d.get("initial_wake", "impulsive"),
                 initial_wake_length_m=d.get("initial_wake_length_m"),
             )
@@ -4542,6 +4550,7 @@ def indicial_response(
     control: str | None = None,
     settings: dict[str, Any] | None = None,
     detail_level: str = "standard",
+    profile_drag: bool = False,
 ) -> dict[str, Any]:
     """Compute unit-step indicial aerodynamic responses (Wagner, Kussner, control step).
 
@@ -4568,6 +4577,8 @@ def indicial_response(
         Solver settings. Only VLM (``"vlm"`` or ``"auto"``) is supported.
     detail_level : {'summary', 'standard', 'full'}
         Verbosity of the payload.
+    profile_drag : bool, optional
+        Include section profile drag and its moment in the step response. Default False.
 
     Returns
     -------
@@ -4580,6 +4591,7 @@ def indicial_response(
     kind_val = string(kind, "kind", ("alpha", "gust", "control"))
     s_end_val = number(s_end, "s_end", exclusive_min=0.0, maximum=200.0)
     amp_val = number(amplitude, "amplitude", exclusive_min=0.0, maximum=1.0)
+    drag_val = boolean(profile_drag, "profile_drag")
     ctrl_val = None if control is None else string(control, "control")
     if kind_val == "control" and (ctrl_val is None or not ctrl_val.strip()):
         raise InputError("kind='control' requires a non-empty 'control' name.")
@@ -4627,6 +4639,7 @@ def indicial_response(
         s_end=s_end_val,
         amplitude=amp_val,
         control=ctrl_val,
+        profile_drag=drag_val,
     )
     data = res.to_dict()
     data["peak_local_mach_time_s"] = data.pop("peak_local_mach_time")
@@ -4707,6 +4720,7 @@ _FREE_FLIGHT_AGENT_CASE_KEYS = (
     "controls",
     "thrust",
     "gust",
+    "profile_drag",
     "initial_wake",
     "initial_wake_length_m",
 )
@@ -4721,6 +4735,7 @@ def _parse_free_flight_case(
     controls: Any = None,
     thrust: Any = None,
     gust: Any = None,
+    profile_drag: Any = False,
     initial_wake: Any = "impulsive",
     initial_wake_length_m: Any = None,
 ) -> tuple[dict[str, Any], str, float | None]:
@@ -4793,6 +4808,7 @@ def _parse_free_flight_case(
         "thrust": thrust_fn,
         "thrust_point": thrust_point,
         "gust": gust_fn,
+        "profile_drag": boolean(profile_drag, "profile_drag"),
         "initial_wake": init_wake_val,
         "initial_wake_length": init_wake_len_val,
     }
@@ -4876,6 +4892,7 @@ def free_flight(
     initial_wake_length_m: float | None = None,
     settings: dict[str, Any] | None = None,
     detail_level: str = "standard",
+    profile_drag: bool = False,
 ) -> dict[str, Any]:
     """Compute the free-body flight response via the time-domain vortex-ring solver.
 
@@ -4940,6 +4957,9 @@ def free_flight(
         Solver settings. Only VLM (``"vlm"`` or ``"auto"``) is supported.
     detail_level : {'summary', 'standard', 'full'}
         Verbosity of the payload.
+    profile_drag : bool, optional
+        Include section profile drag and its moment in the march and the
+        steady imbalance. Default False.
 
     Returns
     -------
@@ -4984,6 +5004,7 @@ def free_flight(
         controls=controls,
         thrust=thrust,
         gust=gust,
+        profile_drag=profile_drag,
         initial_wake=initial_wake,
         initial_wake_length_m=initial_wake_length_m,
     )
@@ -5089,8 +5110,8 @@ def free_flight_batch(
         Shared time step [s]. Default ``dx_TE / V_inf``.
     cases : list of dict
         Non-empty list of per-case objects (``dofs``, ``initial_state``,
-        ``motion``, ``controls``, ``thrust``, ``gust``, ``initial_wake``,
-        ``initial_wake_length_m``).
+        ``motion``, ``controls``, ``thrust``, ``gust``, ``profile_drag``,
+        ``initial_wake``, ``initial_wake_length_m``).
     gravity_m_s2 : float or None
         Shared gravitational acceleration [m/s^2]. Default 9.80665.
     store : {'loads', 'strengths'}
@@ -5161,6 +5182,7 @@ def free_flight_batch(
                 controls=d.get("controls"),
                 thrust=d.get("thrust"),
                 gust=d.get("gust"),
+                profile_drag=d.get("profile_drag", False),
                 initial_wake=d.get("initial_wake", "impulsive"),
                 initial_wake_length_m=d.get("initial_wake_length_m"),
             )

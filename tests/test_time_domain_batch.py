@@ -423,6 +423,47 @@ def test_tool_history_units(name):
             assert "peak_local_mach_time_s" in schema["description"]
 
 
+@pytest.mark.parametrize("name", ["ventorum_time_response", "ventorum_free_flight"])
+def test_agent_profile_drag_per_case(name):
+    """A flat wing at zero incidence gives the requested drag in each single and batch call."""
+    cd = 0.015
+    shared = {
+        "wing": {**RECT, "airfoil": {"cd0": cd}},
+        "flight_condition": {"V_inf_m_s": 20.0, "alpha_deg": 0.0, "rho_kg_m3": 1.225},
+        "settings": FAST,
+        "n_steps": 2,
+    }
+    case = {}
+    if name == "ventorum_free_flight":
+        shared.update(mass_kg=250.0, inertia_kg_m2=INERTIA)
+        case["dofs"] = []
+    cases = [case, {**case, "profile_drag": True}, {**case, "profile_drag": False}]
+    batch = call_tool(name + "_batch", {**shared, "cases": cases, "n_jobs": 1})
+    assert batch["status"] == "success", batch
+    off, on, explicit_off = batch["results"]
+    assert off == explicit_off
+    np.testing.assert_allclose(off["CD"], 0.0, atol=1e-14)
+    np.testing.assert_allclose(on["CD"], cd, rtol=1e-12)
+    if name == "ventorum_free_flight":
+        drag = 0.5 * 1.225 * 20.0**2 * RECT["span_m"] * RECT["chord_m"] * cd
+        assert on["steady_imbalance"]["force_body_N"][0] == pytest.approx(drag, rel=1e-12)
+        assert off["steady_imbalance"]["force_body_N"][0] == pytest.approx(0.0, abs=1e-12)
+    for args, result in zip(cases, batch["results"], strict=True):
+        assert _strip_dispatch_keys(call_tool(name, {**shared, **args})) == result
+
+    schemas = {s["name"]: s["inputSchema"]["properties"] for s in get_tool_schemas("mcp")}
+    for props in (schemas[name], schemas[name + "_batch"]["cases"]["items"]["properties"]):
+        assert props["profile_drag"]["type"] == "boolean"
+        assert props["profile_drag"]["default"] is False
+    bad = {"profile_drag": "false"}
+    for tool, args in ((name, bad), (name + "_batch", {"cases": [case, bad]})):
+        error = call_tool(tool, {**shared, **args})["error"]
+        assert error["type"] == "invalid_input"
+        assert "profile_drag" in error["message"]
+        if tool.endswith("_batch"):
+            assert "cases[1]" in error["message"]
+
+
 def test_agent_time_response_batch_matches_single_tools():
     """ventorum_time_response_batch matches ventorum_time_response per case in order."""
     shared = {

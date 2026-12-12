@@ -103,6 +103,52 @@ Apparent-mass loads add $\rho\,(\mathrm d\Gamma_p / \mathrm dt)\,\mathbf A_p$ ov
 
 Strips without a geometric mean line also add the polar section moment, as in the steady loads (Katz and Plotkin 2001): $q_s c_s^2 w_s C_{m,s}$ [N m] about the unit axis $\mathbf n_{L,s}\times\mathbf d_s$. Here $\mathbf d_s$ is the local relative onset direction at the moved quarter chord, $q_s=\rho |\mathbf U_s|^2/2$, and $\mathbf n_{L,s}$ is the unit vector along $\mathbf d_s\times\mathbf l_s$. A linear polar uses `Cm0`; a table uses $C_m(\alpha_\text{eff})$ with $\alpha_\text{eff}=\alpha_{L0}+2\Gamma_{\text{TE}}/(|\mathbf U_s|c_s a_0)$. The onset includes rigid-body velocity and gust velocity. Geometric camber supplies its moment through the vortex loads and receives no additional polar moment. This rule also applies on the GPU and in free flight.
 
+#### Optional profile drag
+
+Set `profile_drag=True` to add a quasi-steady force on each physical
+strip, including strips with geometric camber. The default is off.
+[S. Düssler and R. Palacios (2024), equations 9 to 15](https://doi.org/10.2514/1.J063174)
+add polar drag to the vortex loads and include its quarter-chord moment.
+[A. Li, M. Gaunaa, G. R. Pirrung, A. Meyer Forsting and S. González Horcas (2022), sections 2.2.4 and 2.3](https://doi.org/10.5194/wes-7-1341-2022)
+explain the choice of quarter-chord direction for rotating sections.
+
+Ventorum uses the same local onset and circulation-based effective angle
+as for the section couple. This differs in detail from Düssler and Palacios,
+who take the incidence from the total section lift with a $2\pi$ slope and an
+averaged section velocity: Ventorum uses the circulatory lift, without the
+added-mass part, at the quarter chord, so that the steady VLM and the march
+agree. Let $\mathbf r_s$ [m] be the rotated arm from
+the moving reference to the strip quarter-chord midpoint. With reference
+velocity $\dot{\mathbf x}_\text{ref}$ [m/s] and angular velocity
+$\boldsymbol\omega$ [rad/s], the onset [m/s] is
+
+```{math}
+\mathbf U_s = \mathbf V_0 + \mathbf v_g(\mathbf x_\text{ref}+\mathbf r_s,t)
+ - \dot{\mathbf x}_\text{ref} - \boldsymbol\omega\times\mathbf r_s.
+```
+
+Use `Cd0` for a linear section or interpolate the table at
+$\alpha_\text{eff}$ [rad]. The strip force [N] and moment [N m] are
+
+```{math}
+\mathbf F_{p,s} = q_s c_s w_s C_{d,s}(\alpha_\text{eff})\,
+\frac{\mathbf U_s}{|\mathbf U_s|}, \qquad
+\mathbf M_{p,s} = \mathbf r_s\times\mathbf F_{p,s}.
+```
+
+Zero local speed gives zero force. Induced velocity affects the polar
+through circulation. It does not enter the onset a second time. The
+projection on the mean lift axis also enters `strip_cl`. The CPU and GPU
+march use the same host polar lookup. The force changes free motion but
+leaves circulation unchanged at a prescribed pose and wake.
+
+Ground images change the circulation, as in the mirror model of
+[W. F. Phillips and D. F. Hunsaker (2013), Fig. 1](https://doi.org/10.2514/1.C032152).
+Only the real wing receives drag. The polar has no extra height correction
+or dynamic stall model. The ring drag is a near-field force. Even in
+steady flow, the finite wake and the difference between near-field and
+Trefftz drag can leave a difference from the steady solver's `CD_total`.
+
 With `wake_alignment="body"` in free air, the harmonic pitch response is not in general the periodic limit of this march. The harmonic pitch geometry keeps the steady wake aligned with the body, but the march convects shed rows in a direction fixed in space. Use `wake_alignment="freestream"` for a periodic comparison of pitch or plunge motions.
 
 Without a gust, wake nodes convect with the uniform base wake velocity $V_\infty \hat{\mathbf d}_s$ [m/s]. When a gust is given, the stationary wake-row cache is turned off and existing wake node lines advect from $t_{n-1}$ to $t_n$ by classical fourth-order Runge-Kutta (RK4) integration of:
@@ -126,7 +172,7 @@ U(h) = 0 \quad (h \le z_0).
 
 ### Indicial response definitions
 
-On a loaded wing the solver subtracts two marches and divides the difference by the step amplitude. This division amplifies round-off. The float32 result notes give the expected size of this effect at the default amplitude. The usual dispatch rules apply.
+On a loaded wing the solver subtracts two marches and divides the difference by the step amplitude. With profile drag on, the baseline includes drag even at zero lift. The steady incidence derivative uses the same option for the projected near-field force and moment. This division amplifies round-off. The float32 result notes give the expected size of this effect at the default amplitude. The usual dispatch rules apply.
 
 `ventorum.indicial_response` computes unit-step responses per unit step amplitude (subtracting the zero-perturbation baseline transient when the mean state carries lift) as functions of $s = 2 V_\infty t / c_\text{ref}$ [-]:
 
@@ -167,11 +213,32 @@ where $\mathbf a_\text{vel} = \mathbf E^T \mathbf R\bigl((\dot{\mathbf S}\dot{\b
 
 Each step couples the loads and the motion implicitly. The free state at step $n + 1$ is predicted by second-order extrapolation, the loads of step $n + 1$ are computed from the restored solver state, and the equations of motion are integrated from $n$ to $n + 1$ with the trapezoidal rule. The sub-iterations repeat with Aitken dynamic relaxation (Irons and Tuck 1969; Kuttler and Wall 2008) until the relative change of the state is below `coupling_tol` (default $10^{-10}$), with at most `max_subiterations` (default 20) per step. The apparent-mass load makes the plain fixed-point iteration slow or unstable for light bodies; the relaxation removes most of this effect.
 
-By default (`initial_wake="impulsive"`), the run starts impulsively, so the load at $t = 0$ is not the steady load. The steady imbalance of the result is the steady vortex-lattice load of the mean state (with $C_{D_i}$) plus the weight, about the centre of gravity, without thrust. The steady force excludes profile drag. For every moment reference, the solver removes the moment of each strip's profile drag at its quarter chord before transfer to the centre of gravity, so the force and the moment describe one load. It keeps the section pitching moments. The steady limit of the incidence step uses the same rule. A constant thrust equal to minus this imbalance trims the mean state. With `initial_wake="steady"`, the march starts from the steady flow of the mean state instead of an impulsive start, and the steady imbalance is the $t = 0$ load of the ring march at the mean pose (zero pose and rates, $t = 0$ control deflections, zero control rates) plus the weight. It trims the discrete ring march exactly at $t = 0$; the steady horseshoe lattice differs from it by the model difference of the two lattices. The far end of the finite starting wake moves aft during the march and leaves a small drift that decreases with the starting-wake length $L_0$. In ground effect, the run stops when a wing or flap node reaches the ground, and the result holds the valid steps.
+The steady imbalance is the steady aerodynamic load plus weight, without
+thrust, about the centre of gravity. A constant thrust force and moment
+equal to minus this imbalance trim the mean state. Both starts retain the
+section pitching couples.
+
+With `initial_wake="impulsive"` the initial load differs from the steady
+load. The steady VLM supplies the trim load at the initial control settings.
+By default the force uses induced drag and the moment excludes profile
+drag at every reference. With `profile_drag=True` the force uses
+$C_{D_i}+C_{D_p}$. The solver transfers the full steady moment to the
+centre of gravity with the near-field force that produced it, including
+profile drag. Thus the difference between Trefftz and near-field induced
+drag has no moment arm about the centre of gravity. Moving the reference
+does not change the trim at a fixed centre of gravity and ground plane.
+
+With `initial_wake="steady"` the march supplies its own trim load at the
+mean pose and zero rates with the initial control deflections and no
+gust. This trims the discrete march exactly at $t=0$ in undisturbed flow.
+The far end of the finite starting wake moves aft during the march and
+leaves a small drift that decreases with starting-wake length $L_0$.
+In ground effect, the run stops when a wing or flap node reaches the
+ground, and the result holds the valid steps.
 
 ### Case batching
 
-`ventorum.time_response_batch` and `ventorum.free_flight_batch` run many time-domain cases of one aircraft in one call. The shared inputs (`geometry`, `condition`, `settings`, `t_end` or `n_steps`, `dt`, `store`, and for free flight `mass`, `inertia`, `cg`, `gravity`, `coupling_tol`, `max_subiterations`) are validated once, and the vortex lattice and steady mean-state base solve are built once. Each case then runs the exact single-call solver path with its own per-case inputs (`motion`, `controls`, `gust`, `initial_wake`, `initial_wake_length`, and for free flight `dofs`, `initial_state`, `thrust`, `thrust_point`), so every result equals the single call bit for bit in case order.
+`ventorum.time_response_batch` and `ventorum.free_flight_batch` run many time-domain cases of one aircraft in one call. The shared inputs (`geometry`, `condition`, `settings`, `t_end` or `n_steps`, `dt`, `store`, and for free flight `mass`, `inertia`, `cg`, `gravity`, `coupling_tol`, `max_subiterations`) are validated once, and the vortex lattice and steady mean-state base solve are built once. Each case then runs the exact single-call solver path with its own per-case inputs (`motion`, `controls`, `gust`, `profile_drag`, `initial_wake`, `initial_wake_length`, and for free flight `dofs`, `initial_state`, `thrust`, `thrust_point`), so every result equals the single call bit for bit in case order.
 
 On the CPU, the cases run across worker threads with the two-level parallel plan of `ventorum.utils.parallel` (cases in parallel, kernel threads per case from the plan, controlled by `n_jobs`). Because the workers are threads, Python callables in a case work without pickling. When the GPU device is selected (`"gpu"`, or `"auto"` at or above `GPU_MIN_BOUND_RINGS` bound rings), the cases run one after another on the GPU.
 
