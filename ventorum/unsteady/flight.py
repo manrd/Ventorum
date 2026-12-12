@@ -84,6 +84,7 @@ from ventorum.unsteady.timedomain import (
     _MOTION_AXES,
     _select_time_device,
     _validate_initial_wake_args,
+    _validate_profile_drag,
 )
 from ventorum.utils.parallel import run_cases
 
@@ -102,6 +103,7 @@ _FREE_FLIGHT_CASE_KEYS = frozenset({
     "thrust",
     "thrust_point",
     "gust",
+    "profile_drag",
     "initial_wake",
     "initial_wake_length",
 })
@@ -200,9 +202,9 @@ class FreeFlightResult:
         gravity [N m] of the steady load of the mean state, without thrust,
         in the inertial frame, shape ``(3,)``. With
         ``initial_wake="impulsive"`` the steady load is the steady
-        vortex-lattice load with induced drag ``CDi``. For every moment
-        reference it also excludes the profile-drag moment, so the force
-        and the moment describe one load, as in the ring march.
+        vortex-lattice load with induced drag ``CDi``. With
+        ``profile_drag=True`` it also includes the profile drag and its
+        moment about the centre of gravity.
         With ``initial_wake="steady"`` it is the steady load of the
         ring march itself: the ``t = 0`` load at the mean pose with the
         steady starting wake. The two differ by the model difference between
@@ -483,13 +485,15 @@ def _make_steady_loads_fn(
     rp: np.ndarray,
     main_surface: Any,
     base: SolverResult,
+    *,
+    profile_drag: bool = False,
 ) -> Callable[[dict[str, float]], tuple[dict[str, float], str | None]]:
     """Build the ``steady_loads(controls0)`` callback shared by :func:`free_flight` and :func:`free_flight_batch`."""
 
     def _loads_of(res: Any) -> dict[str, float]:
         tot = res.totals
-        cl, cm, cn = _steady_moment_coefficients(res, condition, ac, rp)
-        return {
+        cl, cm, cn = _steady_moment_coefficients(res, condition, ac, rp, profile_drag=profile_drag)
+        loads = {
             "CL": float(tot.CL),
             "CD": float(tot.CDi),
             "CY": float(tot.CY),
@@ -497,6 +501,12 @@ def _make_steady_loads_fn(
             "Cm": cm,
             "Cn": cn,
         }
+        if profile_drag:
+            if tot.CD_total is not None:
+                loads["CD"] = float(tot.CD_total)
+            # The steady moments come from the near-field strip forces.
+            loads["CD_nearfield"] = float(tot.CDi_nearfield) + float(tot.CDp or 0.0)
+        return loads
 
     base_loads = _loads_of(base)
     # Built deflection [rad] of each physical control, keyed by surface index
@@ -698,6 +708,7 @@ def free_flight(
     max_subiterations: int = 20,
     initial_wake: str = "impulsive",
     initial_wake_length: float | None = None,
+    profile_drag: bool = False,
 ) -> FreeFlightResult:
     """Compute the free-body flight response with the time-domain vortex-ring solver.
 
@@ -795,6 +806,9 @@ def free_flight(
         Length ``L0`` [m] of the steady initial wake (finite and ``> 0``).
         Allowed only with ``initial_wake="steady"``. None uses
         ``max(20 * c_ref, 5 * b_ref)`` [m].
+    profile_drag : bool, optional
+        Include quasi-steady section drag and its moment in the march
+        and the steady imbalance. Use the same value for trim. Default False.
 
     Returns
     -------
@@ -841,6 +855,7 @@ def free_flight(
     if store not in _STORE_OPTIONS:
         raise InputError(f"store must be one of {_STORE_OPTIONS}, got {store!r}.")
     _validate_initial_wake_args(initial_wake, initial_wake_length)
+    _validate_profile_drag(profile_drag)
     dt_val = None if dt is None else _validate_positive_float(dt, "dt")
     t_end_val = None if t_end is None else _validate_positive_float(t_end, "t_end")
     n_steps_val = None if n_steps is None else _validate_n_steps(n_steps)
@@ -856,7 +871,9 @@ def free_flight(
         n_steps_val = max(1, int(math.ceil(t_end_val / dt_eff - 1.0e-12)))
 
     base, fixed_sett = _solve_steady_base(solver, lattice, condition, sett, ac, rp, geo["main"])
-    steady_loads = _make_steady_loads_fn(solver, ac, fixed_sett, condition, rp, geo["main"], base)
+    steady_loads = _make_steady_loads_fn(
+        solver, ac, fixed_sett, condition, rp, geo["main"], base, profile_drag=profile_drag,
+    )
 
     resp = _solve_free_flight(
         lattice,
@@ -885,6 +902,7 @@ def free_flight(
         max_subiterations=max_subiterations,
         initial_wake=initial_wake,
         initial_wake_length=initial_wake_length,
+        profile_drag=profile_drag,
     )
 
     return _build_free_flight_result(
@@ -950,8 +968,9 @@ def free_flight_batch(
         per-case keywords of :func:`free_flight`: ``dofs``, ``initial_state``
         [m, rad, m/s, rad/s], ``motion`` [m, rad], ``controls`` [rad],
         ``thrust`` [N, N m], ``thrust_point`` [m], ``gust`` [m/s],
-        ``initial_wake`` (``"impulsive"`` or ``"steady"``), and
-        ``initial_wake_length`` [m]. An empty dict runs the default six-DOF
+        ``initial_wake`` (``"impulsive"`` or ``"steady"``),
+        ``initial_wake_length`` [m] and ``profile_drag`` (default False).
+        An empty dict runs the default six-DOF
         case. Unknown keys or shared keys inside a case raise
         :class:`InputError`.
     mass : float
@@ -1037,7 +1056,10 @@ def free_flight_batch(
         n_steps_val = max(1, int(math.ceil(t_end_val / dt_eff - 1.0e-12)))
 
     base, fixed_sett = _solve_steady_base(solver, lattice, condition, sett, ac, rp, geo["main"])
-    steady_loads = _make_steady_loads_fn(solver, ac, fixed_sett, condition, rp, geo["main"], base)
+    trim_by_drag = {
+        enabled: _make_steady_loads_fn(solver, ac, fixed_sett, condition, rp, geo["main"], base, profile_drag=enabled)
+        for enabled in {case.get("profile_drag", False) for case in case_list}
+    }
     device, _, _ = _select_time_device(
         n_steps_val, int(lattice.n_panels), int(lattice.n_strips), ground is not None,
     )
@@ -1045,6 +1067,7 @@ def free_flight_batch(
     def _run_one(item: tuple[int, dict[str, Any]]) -> FreeFlightResult:
         idx, case = item
         try:
+            profile_drag = case.get("profile_drag", False)
             resp = _solve_free_flight(
                 lattice,
                 condition,
@@ -1067,11 +1090,12 @@ def free_flight_batch(
                 dt=dt_val,
                 ground=ground,
                 wake_alignment=sett.wake_alignment,
-                steady_loads=steady_loads,
+                steady_loads=trim_by_drag[profile_drag],
                 coupling_tol=coupling_tol,
                 max_subiterations=max_subiterations,
                 initial_wake=case.get("initial_wake", "impulsive"),
                 initial_wake_length=case.get("initial_wake_length"),
+                profile_drag=profile_drag,
             )
             return _build_free_flight_result(
                 resp,

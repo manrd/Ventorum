@@ -86,6 +86,9 @@ Formulation
    * the polar section moment on strips without geometric camber, using
      ``Cm0`` or ``Cm(alpha_eff)`` and the relative onset dynamic pressure
      at the quarter chord, as in the steady section loads.
+   * With ``profile_drag=True``, the profile force along the relative
+     onset and its moment about the moving reference point (Düssler
+     and Palacios 2024, Li et al. 2022).
 
    Force coefficients ``(CL, CD, CY)`` are projected onto the mean wind axes
    and moment coefficients ``(Cl, Cm, Cn)`` are reported in the body axes of
@@ -99,6 +102,11 @@ References
 * B. Etkin and L. D. Reid, "Dynamics of Flight: Stability and Control", 3rd
   ed., Wiley, 1996, chapter 4 (3-2-1 Euler rotation sequence and kinematic
   angular-velocity relation).
+* S. Düssler and R. Palacios, AIAA Journal, 2024, doi:10.2514/1.J063174
+  (section forces and moments in the unsteady vortex-lattice method).
+* A. Li, M. Gaunaa, G. R. Pirrung, A. Meyer Forsting and S. González
+  Horcas, Wind Energy Science, 2022, doi:10.5194/wes-7-1341-2022
+  (quarter-chord direction of drag).
 """
 
 from __future__ import annotations
@@ -131,7 +139,7 @@ from ventorum.core.datatypes import FlightCondition, LinearAirfoil
 from ventorum.core.errors import InputError
 from ventorum.core.trust import isa_speed_of_sound
 from ventorum.geometry.controls import MAX_CONTROL_DEFLECTION_DEG
-from ventorum.geometry.lattice import CLAF_MAX, CLAF_MIN, VortexLattice, section_cm
+from ventorum.geometry.lattice import CLAF_MAX, CLAF_MIN, VortexLattice, section_cd, section_cm
 from ventorum.unsteady.harmonic import (
     NOTE_BODY_WAKE_LIMIT,
     NOTE_GPU_OUT_OF_MEMORY,
@@ -163,6 +171,12 @@ _MAX_WAKE_BYTES = 1024 * 1024 * 1024
 _MOTION_AXES = ("x", "y", "z", "roll", "pitch", "yaw")
 # Allowed start modes of the initial wake.
 _INITIAL_WAKE_OPTIONS = ("impulsive", "steady")
+
+
+def _validate_profile_drag(profile_drag: bool) -> None:
+    """Require a boolean before the steady solve or the ring march."""
+    if not isinstance(profile_drag, (bool, np.bool_)):
+        raise InputError(f"profile_drag must be a boolean, got {profile_drag!r}.")
 
 
 def _validate_initial_wake_args(
@@ -2634,7 +2648,9 @@ class _TimeDomainStepper:
         build_Dynamic_controls: Sequence[str] | None = None,
         initial_wake: str = "impulsive",
         initial_wake_length: float | None = None,
+        profile_drag: bool = False,
     ) -> None:
+        _validate_profile_drag(profile_drag)
         if isinstance(n_steps, bool) or not isinstance(n_steps, (int, np.integer)):
             raise InputError(f"n_steps must be an integer >= 1, got {n_steps!r}.")
         n_steps_int = int(n_steps)
@@ -2703,6 +2719,9 @@ class _TimeDomainStepper:
         dt_default = dx_te_mean / V_inf
 
         notes: list[str] = []
+        if profile_drag:
+            notes.append("Profile drag uses the static section polars at the local effective angle. "
+                         "It does not model dynamic stall.")
         if wake_alignment == "body" and ground is None:
             if m_axes is None or any(np.any(m_axes[axis][0]) for axis in ("z", "pitch")):
                 notes.append(NOTE_BODY_WAKE_LIMIT)
@@ -2934,7 +2953,11 @@ class _TimeDomainStepper:
         self._wake_core_cache = _WakeCoreCache(n_s, backend)
         self.strip_area = strip_area
         self._section_moment_groups = []
+        self._section_drag_groups = []
         for airfoil, indices in group_strips_by_airfoil(lattice.airfoils):
+            # Geometric camber supplies a pitch couple but no profile drag.
+            if profile_drag and (not isinstance(airfoil, LinearAirfoil) or airfoil.Cd0 != 0.0):
+                self._section_drag_groups.append((airfoil, indices))
             if isinstance(airfoil, LinearAirfoil) and airfoil.Cm0 == 0.0:
                 continue
             if lattice.geometric_camber is not None:
@@ -3413,6 +3436,7 @@ class _TimeDomainStepper:
         control_increments: bool = False,
         initial_wake: str = "impulsive",
         initial_wake_length: float | None = None,
+        profile_drag: bool = False,
     ) -> _TimeDomainStepper:
         """Build a :class:`_TimeDomainStepper` with pre-sampled prescribed motion and controls.
 
@@ -3578,6 +3602,7 @@ class _TimeDomainStepper:
             ctrl_dots=ctrl_dots,
             initial_wake=initial_wake,
             initial_wake_length=initial_wake_length,
+            profile_drag=profile_drag,
         )
         stepper.notes.extend(input_notes)
         return stepper
@@ -3970,7 +3995,7 @@ class _TimeDomainStepper:
             rate_step=rate_s,
         )
 
-    def _section_moment(
+    def _section_loads(
         self,
         strip_gamma: np.ndarray,
         R: np.ndarray | None,
@@ -3978,16 +4003,20 @@ class _TimeDomainStepper:
         v_trans: np.ndarray,
         omega: np.ndarray,
         time: float,
-    ) -> np.ndarray:
-        """Return the polar section moment [N m] on the mean-state axes.
+    ) -> tuple[np.ndarray | None, np.ndarray]:
+        """Return polar forces [N] and their total moment [N m] in mean axes.
 
-        Use the steady section-load rule of Katz and Plotkin (2001):
+        Use the steady section moment rule of Katz and Plotkin (2001):
         ``q_local c^2 width Cm(alpha_eff)`` about ``n_lift x onset``.
         Here ``q_local`` is pressure [Pa], ``c`` and ``width`` are lengths
         [m], ``Cm`` is unitless and ``alpha_eff`` is an angle [rad].
         The onset [m/s] at the moved quarter chord includes the gust and
         rigid-body velocity. Geometric camber already supplies its section
-        moment.
+        moment. For profile drag, add the polar force along that onset
+        and its quarter-chord moment (Düssler and Palacios, 2024, equations
+        9 to 15, and Li et al., 2022, section 2.2.4). As in the steady
+        VLM, infer the effective angle from circulation and the section
+        slope. This correction does not change the ring strengths.
 
         Parameters
         ----------
@@ -4006,8 +4035,10 @@ class _TimeDomainStepper:
 
         Returns
         -------
-        numpy.ndarray
-            Section moment [N m] in mean axes, shape (3,).
+        drag : numpy.ndarray or None
+            Profile force [N] per strip, shape (n_strips, 3), or None.
+        moment : numpy.ndarray
+            Sum of pitch couples and drag moments [N m], shape (3,).
         """
         lattice = self.lattice
         arm = np.asarray(lattice.qc_mid) - self.rp
@@ -4022,6 +4053,16 @@ class _TimeDomainStepper:
         direction = onset / np.maximum(speed[:, None], 1e-300)
         cl = 2.0 * strip_gamma / (np.maximum(speed, 1e-300) * lattice.chord)
         alpha_eff = lattice.alpha_L0 + cl / np.maximum(lattice.a0, 1e-9)
+        drag = None
+        if self._section_drag_groups:
+            cd = np.zeros(self.n_strips)
+            for airfoil, indices in self._section_drag_groups:
+                cd[indices] = section_cd(airfoil, alpha_eff[indices])
+            magnitude = 0.5 * self.rho * speed**2 * lattice.chord * lattice.width * cd
+            drag = magnitude[:, None] * direction
+            drag_moment = np.sum(cross3(arm, drag), axis=0)
+            if not self._section_moment_groups:
+                return drag, drag_moment
         cm = np.zeros(self.n_strips, dtype=np.float64)
         for airfoil, indices in self._section_moment_groups:
             cm[indices] = section_cm(airfoil, alpha_eff[indices])
@@ -4030,7 +4071,10 @@ class _TimeDomainStepper:
         axis = cross3(normal, direction)
         axis /= np.maximum(np.linalg.norm(axis, axis=1, keepdims=True), 1e-300)
         moments = 0.5 * self.rho * speed ** 2 * lattice.chord ** 2 * lattice.width * cm
-        return np.sum(moments[:, None] * axis, axis=0)
+        moment = np.sum(moments[:, None] * axis, axis=0)
+        if drag is not None:
+            moment += drag_moment
+        return drag, moment
 
     def advance(
         self,
@@ -4425,10 +4469,14 @@ class _TimeDomainStepper:
         F_seg = (self.rho * g_all * self.seg_scale)[:, None] * cross3(V_eff, seg_vec)
         F_tot = np.sum(F_seg, axis=0)
         M_tot = np.sum(cross3(arm_all, F_seg), axis=0)
-        if self._section_moment_groups:
-            M_tot += self._section_moment(gamma_n[self.te_idx], R, x_ref, v_trans, omega_g, t_now)
         s_lift = np.zeros(self.n_strips, dtype=np.float64)
         np.add.at(s_lift, self.eval_strips, F_seg @ self.L_0)
+        if self._section_moment_groups or self._section_drag_groups:
+            drag, moment = self._section_loads(gamma_n[self.te_idx], R, x_ref, v_trans, omega_g, t_now)
+            M_tot += moment
+            if drag is not None:
+                F_tot += drag.sum(axis=0)
+                s_lift += drag @ self.L_0
 
         if step >= 2:
             dG_dt = (3.0 * gamma_n - 4.0 * self.prev_gamma + self.prev2_gamma) / (2.0 * self.dt)
@@ -4981,12 +5029,16 @@ class _TimeDomainStepper:
         F_seg_g = (self.rho * g_all_g * st["seg_scale"])[:, None] * torch.linalg.cross(V_eff_g, seg_vec_g, dim=-1)
         F_tot_g = torch.sum(F_seg_g, dim=0)
         M_tot_g = torch.sum(torch.linalg.cross(arm_all_g, F_seg_g, dim=-1), dim=0)
-        if self._section_moment_groups:
-            moment = self._section_moment(
+        s_lift_g = _strip_sum_gpu(F_seg_g @ st["L_0"], st["eval_strip_gather"])
+        if self._section_moment_groups or self._section_drag_groups:
+            drag, moment = self._section_loads(
                 gamma_n_g[st["te_idx"]].cpu().numpy(), R, x_ref, v_trans, omega_g, t_now,
             )
             M_tot_g = M_tot_g + engine._f64(moment)
-        s_lift_g = _strip_sum_gpu(F_seg_g @ st["L_0"], st["eval_strip_gather"])
+            if drag is not None:
+                drag_g = engine._f64(drag)
+                F_tot_g = F_tot_g + torch.sum(drag_g, dim=0)
+                s_lift_g = s_lift_g + drag_g @ st["L_0"]
 
         if step >= 2:
             dG_dt_g: torch.Tensor | None = (
@@ -5197,6 +5249,7 @@ def _solve_time_rings(
     control_increments: bool = False,
     initial_wake: str = "impulsive",
     initial_wake_length: float | None = None,
+    profile_drag: bool = False,
 ) -> _TimeDomainResponse:
     """March the prescribed-wake time-domain vortex-ring solver for *n_steps* steps.
 
@@ -5296,6 +5349,8 @@ def _solve_time_rings(
         Length ``L0`` [m] of the steady initial wake (finite and ``> 0``).
         Allowed only with ``initial_wake="steady"``. None uses
         ``max(20 * c_ref, 5 * b_ref)`` [m].
+    profile_drag : bool, optional
+        Include quasi-steady strip drag and its moment. Default False.
 
     Returns
     -------
@@ -5337,6 +5392,7 @@ def _solve_time_rings(
         control_increments=control_increments,
         initial_wake=initial_wake,
         initial_wake_length=initial_wake_length,
+        profile_drag=profile_drag,
     )
 
     n_steps_int = stepper.n_steps

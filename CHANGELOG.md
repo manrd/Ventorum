@@ -61,6 +61,9 @@ a minor version can change a public interface.
 
 ### Added
 
+- Set `profile_drag=True` to include section drag and its moment in time
+  response, indicial response and free flight. Free-flight trim uses the
+  same option. Batch cases and agent tools accept it. The default is off.
 - Agent flight conditions accept optional `mach` where the Python path accepts it.
   The solver correction, trust rating, scope refusal and speed mismatch note follow
   Python. Tools without Mach support keep a refusal that states the reason.

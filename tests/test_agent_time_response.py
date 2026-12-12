@@ -258,6 +258,36 @@ def test_agent_indicial_response_and_mcp_server():
         assert res["peak_local_mach_time_s"] in res["time"]
 
 
+def test_agent_indicial_profile_drag():
+    """The incidence step turns the drag force and subtracts the mean profile drag."""
+    cd, amplitude = 0.015, 0.001
+    args = {
+        "wing": {**RECT, "airfoil": {"cd0": cd}},
+        "flight_condition": {"V_inf_m_s": 20.0, "alpha_deg": 0.0},
+        "settings": FAST,
+        "kind": "alpha",
+        "s_end": 1.0,
+        "amplitude": amplitude,
+    }
+    name = "ventorum_indicial_response"
+    off = call_tool(name, args)
+    on = call_tool(name, {**args, "profile_drag": True})
+    assert off["status"] == on["status"] == "success"
+    speed_ratio = math.hypot(1.0, amplitude)
+    np.testing.assert_allclose(np.array(on["CL"]) - off["CL"], cd * speed_ratio, rtol=1e-11)
+    np.testing.assert_allclose(
+        np.array(on["CD"]) - off["CD"], cd * (speed_ratio - 1.0) / amplitude, atol=1e-13, rtol=0,
+    )
+    assert on["steady"]["CL"] - off["steady"]["CL"] == pytest.approx(cd, rel=1e-8)
+    error = call_tool(name, {**args, "profile_drag": 1})["error"]
+    assert error["type"] == "invalid_input"
+    assert "profile_drag" in error["message"]
+    listed = _rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    tool = next(t for t in listed["result"]["tools"] if t["name"] == name)
+    prop = tool["inputSchema"]["properties"]["profile_drag"]
+    assert prop["type"] == "boolean" and prop["default"] is False
+
+
 def test_agent_time_response_input_checks_and_work_budget_refusal():
     """Invalid inputs and calls exceeding the work budget are refused with invalid_input."""
     bad_tr = [
