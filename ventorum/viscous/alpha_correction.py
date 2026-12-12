@@ -11,9 +11,10 @@ correction angle ``delta_j`` [rad] per spanwise strip changes the
 right-hand side of that strip (a uniform change of its section angle of
 attack: the onset turns about the span axis ``n x c`` of the strip, in
 the plane of its 2D section).
-For the lattice solvers, two-variable decambering also matches the
-quarter-chord moment (Mukherjee and Gopalarathnam 2006). It uses a
-linear camber slope (Glauert 1926) as the second mode.
+For a vortex lattice with at least two panels along the chord,
+two-variable decambering also matches the quarter-chord moment
+(Mukherjee and Gopalarathnam 2006). It uses a linear camber slope
+(Glauert 1926) as the second mode.
 The system matrix does not change, so its LU factorization is reused in
 every iteration, for the response matrix of the corrections, for the
 second branch of a post-stall case and for every condition of a sweep
@@ -32,7 +33,10 @@ airfoil of the lattice (its ``a0`` and ``alpha_L0``, with the Glauert flap
 shift on a deflected strip). The effective angle of strip j is then
 ``alpha_e,j = alpha0_j + cl_inv,j / a_j``, measured from the chord of the
 clean section, and the viscous polar of the strip (flapped when the strip
-has a deflected control) is read at ``alpha_v,j = alpha_e,j + delta_j``.
+has a deflected control) is read at ``alpha_v,j = alpha_e,j + delta_j``
+by default. With two modes, the zero-lift shift is
+``delta1_j + k_j delta2_j`` [rad]. Both polar reads include this shift
+(Mukherjee, Gopalarathnam and Kim 2003, Eq. 10).
 The flap is thus counted once: the lattice gives the inviscid flap effect
 in ``cl_inv``, and ``alpha0_j`` takes it out of the effective angle.
 
@@ -108,6 +112,8 @@ References
 * R. Mukherjee and A. Gopalarathnam, "Poststall Prediction of
   Multiple-Lifting-Surface Configurations Using a Decambering Approach",
   Journal of Aircraft 43(3), 2006, pp. 660-668.
+* R. Mukherjee, A. Gopalarathnam and S. Kim, AIAA Paper 2003-1097,
+  Eq. 10 and the single-variable rule for methods without section moments.
 * H. Glauert, "Theoretical Relationships for an Aerofoil with Hinged
   Flap", ARC R&M 1095, 1927 (thin-airfoil flap shift).
 * H. Glauert, "The Elements of Aerofoil and Airscrew Theory", Cambridge
@@ -150,6 +156,7 @@ from ventorum.core.datatypes import (
     TabulatedAirfoil,
     _LiftLookup,
 )
+from ventorum.core.errors import InputError
 from ventorum.core.trust import (
     evaluate_aerodynamic_trust,
     lattice_error_inputs,
@@ -930,6 +937,7 @@ def _vlm_section_lines(
     ground: GroundPlane | None,
     with_images: np.ndarray,
     flap_cm: np.ndarray | None = None,
+    mode2_shift: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return the lift slope [1/rad] and zero-lift angle [rad] of each VLM strip section.
 
@@ -943,6 +951,9 @@ def _vlm_section_lines(
     ``with_images`` the section has its image vortices in the ground plane.
     If supplied, fill ``flap_cm`` with the change in the quarter-chord
     moment coefficient [-] at zero incidence due to the flap.
+    If supplied, fill ``mode2_shift`` with the ratio of the lift responses
+    to a linear slope and a uniform turn [-]. Use the same section points
+    and images for both modes.
 
     Returns
     -------
@@ -994,9 +1005,14 @@ def _vlm_section_lines(
         if on_mean_line:
             nb_c = lattice.normal_bc_clean[pidx]
             rhs.append(np.arctan2(-(nb_c @ cdir), nb_c @ nrm))
+        if mode2_shift is not None:
+            # Apply x/c - 1/2 to the unit incidence column.
+            rhs.append(0.5 - xp / lattice.chord[s])
         # One factorization for all right-hand sides.
         g = np.linalg.solve(M, np.column_stack(rhs))
         g_alpha, g_theta = g[:, 0].sum(), g[:, 1].sum()
+        if mode2_shift is not None:
+            mode2_shift[i] = g[:, -1].sum() / g_alpha
         a_out[i] = 2.0 * g_alpha / float(lattice.chord[s])
         a0_out[i] = -g_theta / g_alpha
         if on_mean_line:
@@ -1437,18 +1453,10 @@ def _two_mode_response(
     """Return the strip Cl and Cm intercepts [-] and negative derivatives [1/rad].
 
     Mukherjee and Gopalarathnam (2006) match lift and quarter-chord
-    moment. For a resolved chord, integrate each bound vortex with its
-    moment arm. In section mode the first variable is the zero-lift
-    shift [rad]. Glauert's linear camber slope gives a quarter-chord
-    moment increment of pi/8 per radian of the second variable.
+    moment. Integrate each bound vortex with its moment arm.
     The columns of G give the change in circulation [m^2/s] per
     radian. The scale is twice the inverse of speed times chord [s/m^2].
     """
-    if lattice.n_chord == 1:
-        n = len(strips)
-        zeros = np.zeros_like(D)
-        return np.r_[cl0, lattice.Cm0[strips]], np.block([[D, zeros], [zeros, -np.pi / 8 * np.eye(n)]])
-
     midpoint = 0.5 * (lattice.a[panels] + lattice.b[panels])
     arm = _chord_position(lattice, panels, midpoint) - 0.25
     cm0 = np.empty_like(cl0)
@@ -1544,8 +1552,7 @@ def _solve_condition(
             speed = None
             u_strip = _section_onset_derivative(direction, _strip_span_axes(lattice, strips))
             B = _rhs_derivative(lattice, model, umap, V_inf, u_strip, strips)
-        resolved = two_variable and lattice.n_chord > 1
-        if resolved:
+        if two_variable:
             # Linear camber slope at each collocation point (Glauert 1926).
             panels = umap.unknown_panels
             shape = _chord_position(lattice, panels, lattice.cp[panels]) - 0.5
@@ -1589,8 +1596,11 @@ def _solve_condition(
                             notes.append(_THICK_GROUND_FLAP_NOTE)
                         break
     if model == "vlm":
-        flap_cm = np.empty(n_ind) if resolved else None
-        a_sec, alpha0, alpha0_clean = _vlm_section_lines(lattice, strips, ground, uses_height, flap_cm)
+        flap_cm = np.empty(n_ind) if two_variable else None
+        mode2_shift = np.empty(n_ind) if two_variable else None
+        a_sec, alpha0, alpha0_clean = _vlm_section_lines(
+            lattice, strips, ground, uses_height, flap_cm, mode2_shift,
+        )
         if lattice.n_chord == 1:
             # Section mode already includes the Glauert shift in its normal.
             alpha0_ta = alpha0.copy()
@@ -1615,20 +1625,22 @@ def _solve_condition(
     if two_variable:
         moment = _MomentLookup(polars, strips)
         cm_offset = np.zeros(n_ind)
-        if resolved:
-            for i, s in enumerate(strips):
-                flap_deg, hinge = _strip_control(lattice, aircraft, int(s))
-                if flap_deg != 0.0 and hinge is not None:
-                    tau = flap_effectiveness(hinge)
-                    shift = (alpha0_clean[i] - alpha0_ta[i]) / tau if tau != 0.0 else 0.0
-                    cm_offset[i] = flap_cm[i] - flap_moment_derivative(hinge) * shift
+        for i, s in enumerate(strips):
+            flap_deg, hinge = _strip_control(lattice, aircraft, int(s))
+            if flap_deg != 0.0 and hinge is not None:
+                tau = flap_effectiveness(hinge)
+                shift = (alpha0_clean[i] - alpha0_ta[i]) / tau if tau != 0.0 else 0.0
+                cm_offset[i] = flap_cm[i] - flap_moment_derivative(hinge) * shift
         # Both polar slopes multiply the same derivative of the lookup angle.
         d_alpha = np.eye(n_ind, 2 * n_ind) - D[:n_ind] / a_sec[:, None]
+        d_alpha[:, n_ind:] += np.diag(mode2_shift)
 
     def evaluate(delta: np.ndarray):
         values = base - D @ delta
         cl_inv = values[:n_ind]
         alpha_v = alpha0 + cl_inv / a_sec + delta[:n_ind]
+        if two_variable:
+            alpha_v += mode2_shift * delta[n_ind:]
         cl_v, m = lookup(alpha_v)
         for i in unhandled:
             p, a = polars[i], alpha_v[i]
@@ -1715,7 +1727,7 @@ def _solve_condition(
         lattice, airfoils=list(lattice.airfoils),
         geom_cache={k: lattice.geom_cache[k] for k in keep if k in lattice.geom_cache}, kernel_cache=None,
     )
-    if resolved:
+    if two_variable:
         # The bound vortices now carry the whole section moment.
         loads_lattice.geometric_camber = np.ones(lattice.n_strips, dtype=bool)
     for i, s in enumerate(strips):
@@ -1746,20 +1758,9 @@ def _solve_condition(
         return out
 
     def loads_of(sol: dict):
-        gamma_unk = gamma0 + G @ sol["delta"][:G.shape[1]]
-        load_input = loads_lattice
-        if two_variable and not resolved:
-            # A single vortex has no moment arm. Apply the solved section
-            # couple, including on a branch that did not converge.
-            airfoils = []
-            for af, cm in zip(loads_lattice.airfoils, full(sol["cm"])):
-                if isinstance(af, LinearAirfoil):
-                    airfoils.append(dataclasses.replace(af, Cm0=float(cm)))
-                else:
-                    airfoils.append(dataclasses.replace(af, Cm_data=np.full_like(af.alpha, cm, dtype=float)))
-            load_input = dataclasses.replace(loads_lattice, airfoils=airfoils, geom_cache=loads_lattice.geom_cache.copy())
+        gamma_unk = gamma0 + G @ sol["delta"]
         return compute_loads(
-            load_input, gamma_unk[umap.panel_column], condition, S_ref, b_ref, c_ref,
+            loads_lattice, gamma_unk[umap.panel_column], condition, S_ref, b_ref, c_ref,
             ground=ground, ref_point=ref_point, alpha_eff_strip=full(sol["alpha_v"]), wake_dir=wd,
         ), gamma_unk
 
@@ -1967,7 +1968,7 @@ def solve_viscous(
     decambering : {"one_variable", "two_variable"}
         By default, match strip lift only. With ``"two_variable"``, also
         match the polar quarter-chord moment. This requires section Cm
-        data and a lattice model (``"vlm"`` or ``"llt"``).
+        data and ``model="vlm"`` with at least two panels along the chord.
     max_iter : int
         Largest number of Newton iterations per condition.
     tol : float
@@ -2030,8 +2031,8 @@ def solve_viscous(
     minus ``lift_slope_section * (alpha0_section - alpha0_thin_airfoil)``.
     In the default model, a polar that follows thin-airfoil theory
     (slope 2 pi, Glauert flap shift) gives the inviscid vortex-lattice
-    lift at the same chordwise panel count. With two variables, the
-    moment correction can also change the lift of a swept wing.
+    lift at the same chordwise panel count. With two variables, both
+    polar reads include the zero-lift shift of both modes.
 
     In ground effect the strip lift of the lattice is a circulation lift.
     A polar that holds the ground height is read with its circulation lift
@@ -2052,6 +2053,13 @@ def solve_viscous(
         raise ValueError(f"decambering must be 'one_variable' or 'two_variable', got {decambering!r}.")
     if model_str == "panel3d" and decambering == "two_variable":
         raise ValueError("Two-variable decambering is not available for model='panel3d'.")
+    if decambering == "two_variable" and (model_str == "llt" or settings.n_chord == 1):
+        method = "model='llt'" if model_str == "llt" else "model='vlm', n_chord=1"
+        raise InputError(
+            f"Two-variable decambering requires a resolved chord. With {method}, a single bound vortex "
+            "cannot give the section pitching moment about the quarter chord. Use decambering='one_variable' "
+            "as in Mukherjee, Gopalarathnam and Kim (2003), or use model='vlm' with n_chord >= 2."
+        )
     if not 0.0 < float(relaxation) <= 1.0:
         raise ValueError(f"relaxation must lie in (0, 1], got {relaxation}.")
     if int(max_iter) < 0:

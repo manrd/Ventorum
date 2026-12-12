@@ -62,8 +62,8 @@ a minor version can change a public interface.
 ### Added
 
 - Set `decambering="two_variable"` in `solve_viscous` to match section lift
-  and quarter-chord moment with the vortex lattice or the lifting line.
-  The default still matches lift only.
+  and quarter-chord moment with a vortex lattice that has at least two
+  panels along the chord. The default still matches lift only.
 - Agent flight conditions accept optional `mach` where the Python path accepts it.
   The solver correction, trust rating, scope refusal and speed mismatch note follow
   Python. Tools without Mach support keep a refusal that states the reason.
@@ -125,6 +125,15 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Include the zero-lift shift of both decambering modes in the section
+  angle and its derivative. A change in the polar moment alone could
+  cause a large error in lift, even on a straight wing.
+- Reject two-variable decambering for the lifting line and for a vortex
+  lattice with `n_chord=1`. Their single bound vortex cannot give the
+  section pitching moment about the quarter chord.
+- At severe stall risk, the steady viscous coupling now warns that a
+  linear section polar has no stall and the coupling over-predicts lift.
+  The penalty stays the same.
 - The steady viscous coupling now warns that the post-stall solution can
   depend on the starting angles. It no longer recommends a change to the
   nonlinear lifting line. All trust penalties stay the same.

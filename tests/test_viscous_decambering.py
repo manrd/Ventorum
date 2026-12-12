@@ -10,6 +10,7 @@ from ventorum.aero.polar_table import PolarTable
 from ventorum.core.datatypes import (
     Aircraft, ControlSurface, FlightCondition, LiftingSurface, LinearAirfoil, SolverSettings, TabulatedAirfoil, WingSection,
 )
+from ventorum.core.errors import InputError
 from ventorum.geometry.controls import flap_effectiveness, flap_moment_derivative
 from ventorum.solvers.core import assemble_vlm
 from ventorum.viscous.alpha_correction import _MomentLookup, solve_viscous
@@ -66,8 +67,12 @@ def test_pitch_up_and_section_balance(model, n_chord):
     settings = SolverSettings(n_panels=6, n_chord=n_chord, wake_alignment="body")
     polar = _pitch_up_polar()
     aircraft = Aircraft(surfaces=[_wing()], ref_point=np.array([0.25, 0.0, 0.0]))
+    if n_chord == 1:
+        with pytest.raises(InputError, match="section pitching moment"):
+            solve_viscous(aircraft, [_case(20), _case(4)], settings, polar, model=model, decambering="two_variable")
     stalled, attached = solve_viscous(
-        aircraft, [_case(20), _case(4)], settings, polar, model=model, decambering="two_variable", tol=1e-11,
+        aircraft, [_case(20), _case(4)], settings, polar, model=model,
+        decambering="one_variable" if n_chord == 1 else "two_variable", tol=1e-11,
     )
     assert not attached.details["post_stall"]
     assert stalled.details["post_stall"]
@@ -80,20 +85,38 @@ def test_pitch_up_and_section_balance(model, n_chord):
             assert d["factorization_count"] == 1
         else:
             assert d["factorization_count"] == sum(r.details["factorized"] for r in (attached, stalled))
-        assert np.max(np.abs(d["delta2"])) > 0.01
         av = d["alpha_eff"]
         cl, cm = _vortex_coefficients(result)
         np.testing.assert_allclose(cl, polar.Cl(av), rtol=0, atol=1e-11)
-        np.testing.assert_allclose(av, d["alpha0_section"] + cl / d["lift_slope_section"] + d["delta"],
+        shift = d["delta"]
+        if n_chord > 1:
+            assert np.max(np.abs(d["delta2"])) > 0.01
+            # On a flat strip with uniform panels, the second mode shifts zero lift by delta2/4.
+            shift = shift + d["delta2"] / 4
+        np.testing.assert_allclose(av, d["alpha0_section"] + cl / d["lift_slope_section"] + shift,
                                    rtol=0, atol=1e-14)
-        np.testing.assert_allclose(d["cm_inviscid"], polar.Cm(av), rtol=0, atol=1e-11)
         np.testing.assert_allclose(result.spanwise[0].Cd_profile, polar.Cd(av), rtol=1e-12, atol=1e-14)
         if n_chord == 1:
-            np.testing.assert_allclose(np.pi / 8 * d["delta2"], polar.Cm(av), rtol=0, atol=1e-11)
-            np.testing.assert_allclose(result.spanwise[0].Cm_section, d["cm_inviscid"], rtol=1e-12, atol=1e-14)
+            assert "delta2" not in d
+            np.testing.assert_allclose(result.spanwise[0].Cm_section, polar.Cm(av), rtol=1e-12, atol=1e-14)
         else:
+            np.testing.assert_allclose(d["cm_inviscid"], polar.Cm(av), rtol=0, atol=1e-11)
             np.testing.assert_allclose(cm, polar.Cm(av), rtol=0, atol=1e-11)
             assert np.all(result.spanwise[0].Cm_section == 0.0)
+
+
+def test_moment_change_alone_preserves_high_aspect_ratio_lift():
+    wing = replace(_wing(), semi_span=40.0)
+    polar = LinearAirfoil(Cm0=-0.05)
+    settings = SolverSettings(n_panels=12, n_chord=8)
+    one = solve_viscous(wing, _case(4), settings, polar, tol=1e-11)
+    two = solve_viscous(wing, _case(4), settings, polar, decambering="two_variable", tol=1e-11)
+    assert one.converged and two.converged
+    assert two.iterations == 1
+    np.testing.assert_allclose(_vortex_coefficients(two)[1], polar.Cm0, rtol=0, atol=1e-11)
+    # The wing has finite span. The change in total lift must stay below one percent.
+    assert two.totals.CL == pytest.approx(one.totals.CL, rel=0.01)
+    np.testing.assert_allclose(two.details["delta"], -two.details["delta2"] / 4, rtol=1e-12, atol=1e-14)
 
 
 def test_vlm_changes_the_chord_load_and_counts_the_moment_once():
@@ -120,18 +143,32 @@ def test_vlm_changes_the_chord_load_and_counts_the_moment_once():
     np.testing.assert_allclose(matrix @ d["gamma"][panels], expected, rtol=1e-12, atol=1e-14)
 
 
-def test_lifting_line_uses_the_reference_moment_and_reuses_both_angles():
+def test_lifting_line_requires_one_variable_even_with_more_chord_panels():
     wing = _wing()
     for section in wing.sections:
         section.airfoil = LinearAirfoil(Cm0=-0.03)
     polar = LinearAirfoil(Cm0=0.02)
-    results = solve_viscous(wing, [_case(5), _case(5)], SolverSettings(n_panels=4), polar,
-                            model="llt", decambering="two_variable", tol=1e-11)
+    settings = SolverSettings(n_panels=4, n_chord=4)
+    with pytest.raises(InputError, match="llt.*section pitching moment.*one_variable"):
+        solve_viscous(wing, _case(5), settings, polar, model="llt", decambering="two_variable")
+    results = solve_viscous(wing, [_case(5), _case(5)], settings, polar, model="llt", tol=1e-11)
     for result in results:
         d = result.details
         assert d["factorization_count"] == 1
-        np.testing.assert_allclose(d["delta2"], (0.02 + 0.03) * 8 / np.pi, rtol=1e-12, atol=1e-14)
+        assert "delta2" not in d
         np.testing.assert_allclose(result.spanwise[0].Cm_section, polar.Cm0, rtol=1e-12, atol=1e-14)
+    assert results[1].iterations == 0
+
+
+def test_vlm_reuses_both_angles():
+    results = solve_viscous(_wing(), [_case(5), _case(5)], SolverSettings(n_panels=4, n_chord=4),
+                            LinearAirfoil(Cm0=0.02), decambering="two_variable", tol=1e-11)
+    for result in results:
+        assert result.details["factorization_count"] == 1
+        np.testing.assert_allclose(_vortex_coefficients(result)[1], 0.02, rtol=1e-12, atol=1e-14)
+    for key in ("delta", "delta2"):
+        assert np.max(np.abs(results[0].details[key])) > 0.01
+        np.testing.assert_array_equal(results[1].details[key], results[0].details[key])
     assert results[1].iterations == 0
 
 
@@ -186,16 +223,20 @@ def test_flap_moment_offset_uses_the_mesh_increment():
 
 
 @pytest.mark.parametrize("model", ["vlm", "llt"])
-def test_two_variable_half_and_full_mesh_agree(model):
+def test_half_and_full_mesh_agree(model):
     wing = _wing()
     polar = _pitch_up_polar()
     case = _case(6)
     case.h = 1.5 if model == "llt" else 0.7
     settings = SolverSettings(n_panels=6, n_chord=4)
+    mode = "two_variable" if model == "vlm" else "one_variable"
     half, full = [solve_viscous(wing, case, replace(settings, use_symmetry=sym), polar, model=model,
-                                decambering="two_variable", tol=1e-11) for sym in (True, False)]
+                                decambering=mode, tol=1e-11) for sym in (True, False)]
     assert half.symmetry_used and not full.symmetry_used
-    for key in ("delta", "delta2", "gamma", "alpha_eff", "cm_inviscid"):
+    keys = ("delta", "gamma", "alpha_eff")
+    if model == "vlm":
+        keys += ("delta2", "cm_inviscid")
+    for key in keys:
         np.testing.assert_allclose(half.details[key], full.details[key], rtol=1e-12, atol=1e-14)
 
 
@@ -213,12 +254,28 @@ def test_ground_polar_with_body_rates_uses_local_speed_and_circulation_lift():
                            decambering="two_variable", tol=1e-11)
     d = result.details
     assert result.converged and np.all(d["strip_circulation_lift"])
+    # Both polar curves are linear. The full Jacobian must solve both rows in one step.
+    assert result.iterations == 1
     assert not result.symmetry_used
     ratio = case.V_inf / strip_onset_speed(d["lattice"], case, d["ref_point"])
     assert np.ptp(ratio) > 0.01
     cl, cm = _vortex_coefficients(result)
     np.testing.assert_allclose(ratio * cl, 6.0 * d["alpha_eff"], atol=1e-11, rtol=0)
     np.testing.assert_allclose(ratio * cm, -0.04 + 0.1 * d["alpha_eff"], atol=1e-11, rtol=0)
+    # Solve the flat unit chord in the x-z plane with its ground images.
+    lat = d["lattice"]
+    strip = lat.panel_strip == 0
+    bound = 0.5 * (lat.a[strip] + lat.b[strip])
+    x = lat.cp[strip, 0]
+    image = d["ground"].reflect_points(bound)
+    dx = x[:, None] - image[:, 0]
+    influence = 1 / (x[:, None] - bound[:, 0]) - dx / (dx**2 + image[:, 2]**2)
+    responses = np.linalg.solve(influence, np.column_stack((np.ones_like(x), x - 0.5)))
+    k = responses[:, 1].sum() / responses[:, 0].sum()
+    assert abs(k - 0.25) > 1e-4
+    shift = d["delta"] + k * d["delta2"]
+    av = d["alpha0_section"] + ratio * cl / d["lift_slope_section"] + shift
+    np.testing.assert_allclose(d["alpha_eff"], av, rtol=0, atol=1e-14)
 
 
 def test_both_residuals_set_convergence():
@@ -230,10 +287,10 @@ def test_both_residuals_set_convergence():
     assert "branches" not in result.details
 
 
-def test_unconverged_lifting_line_keeps_the_computed_couple():
+def test_unconverged_vlm_keeps_the_computed_moment():
     with pytest.warns(RuntimeWarning, match="Cl or Cm"):
-        result = solve_viscous(_wing(), _case(0), SolverSettings(n_panels=4), LinearAirfoil(Cm0=-0.05),
-                               model="llt", decambering="two_variable", max_iter=0)
+        result = solve_viscous(_wing(), _case(0), SolverSettings(n_panels=4, n_chord=4), LinearAirfoil(Cm0=-0.05),
+                               model="vlm", decambering="two_variable", max_iter=0)
     assert not result.converged
     np.testing.assert_array_equal(result.details["cm_viscous"], -0.05)
     np.testing.assert_array_equal(result.details["cm_inviscid"], 0.0)

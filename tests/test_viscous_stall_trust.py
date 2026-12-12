@@ -63,4 +63,17 @@ def test_severe_stall_risk_without_a_polar_maximum_keeps_the_base_penalty():
     assert trust.factors["stall_proximity"] == base.factors["stall_proximity"]
     assert any("linear section model" in w for w in base.warnings)
     assert any("viscous coupling" in w for w in trust.warnings)
+    assert any("section polar has no stall" in w and "over-predicts lift" in w for w in trust.warnings)
+    assert not any("Check the section data" in w for w in trust.warnings)
     assert not any("solver='nonlinear'" in r for r in trust.recommendations)
+
+
+def test_a_table_that_ends_before_stall_keeps_the_section_data_warning():
+    angles = np.radians([-20.0, 0.0, 20.0])
+    polar = TabulatedAirfoil(alpha=angles, Cl_data=6.0 * angles, Cd_data=np.full_like(angles, 0.01))
+    condition = FlightCondition(V_inf=30.0, alpha=np.radians(24))
+    result = solve_viscous(_wing(), condition, SolverSettings(n_panels=5, n_chord=4), polar)
+    trust = result.totals.trust
+    assert trust.factors["stall_proximity"] >= 0.5
+    assert any("Check the section data" in w for w in trust.warnings)
+    assert not any("section polar has no stall" in w for w in trust.warnings)

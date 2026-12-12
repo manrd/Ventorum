@@ -1946,9 +1946,13 @@ def _section_stall_outcome(
     if use_fixed and (max_local_cl > 1.55 or max_alpha_eff_deg > 16.0):
         stall_pen = 0.50 + 0.35 * min(1.0, max(0.0, (max_local_cl - 1.55) / 0.5))
         if viscous:
+            # With only linear airfoils, polar_limits returns None.
+            if polar is None:
+                message = "The section polar has no stall. The viscous coupling over-predicts lift here."
+            else:
+                message = "The viscous coupling has no polar stall limit for some strips. Check the section data."
             warnings.append(
-                f"Severe stall risk: peak section Cl={max_local_cl:.2f} (alpha_eff={max_alpha_eff_deg:.1f} deg). "
-                "The viscous coupling has no polar stall limit for some strips. Check the section data."
+                f"Severe stall risk: peak section Cl={max_local_cl:.2f} (alpha_eff={max_alpha_eff_deg:.1f} deg). {message}"
             )
         elif linear_model:
             warnings.append(

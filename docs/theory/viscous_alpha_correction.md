@@ -8,9 +8,9 @@ The inviscid solvers give linear lift curves and no stall. By default the
 coupling gives each spanwise strip $j$ one correction angle $\delta_j$ [rad].
 It changes the right-hand side of the strip by a uniform change in its
 section angle of attack. The coupling matches the lift of each strip to
-the target from its section polar. The optional two-variable model also
-matches the pitching moment about the quarter chord. Both models keep
-the same system matrix.
+the target from its section polar. With at least two panels along the
+chord, the vortex lattice can also match the pitching moment about the
+quarter chord. Both models keep the same system matrix.
 
 ## Published sources
 
@@ -23,6 +23,7 @@ the same system matrix.
 7. ISO 2533:1975, Standard Atmosphere (dynamic viscosity of air at sea level).
 8. C. Coulliette and A. Plotkin, ["Aerofoil ground effect revisited"](https://www.cambridge.org/core/journals/aeronautical-journal/article/abs/aerofoil-ground-effectrevisited/561E5C4DD13ED87435EF7B438859EE20), *The Aeronautical Journal* 100, 1996 (the surface pressure lift of a section in ground effect, eq. 30, and its difference from the circulation lift).
 9. R. P. Brent, *Algorithms for Minimization without Derivatives*, Prentice-Hall, 1973, chapter 4 (bracketed root finder; the inversion of the 2D ground pitch curve of the thick-surface coupling).
+10. R. Mukherjee, A. Gopalarathnam and S. Kim, [AIAA Paper 2003-1097](https://ntrs.nasa.gov/citations/20040085758), 2003, Eq. 10 and the paragraph that follows it (the section angle and the single-variable rule).
 
 ## Section plane of a strip
 
@@ -62,7 +63,7 @@ The effective angle of strip $j$, measured from the chord of the clean section, 
 
 $$\alpha_{e,j} = \alpha_{0,j} + \frac{C_{l,\text{inv},j}}{a_j},$$
 
-and the viscous polar is read at the viscous section angle
+and the one-variable model reads the polar at the viscous section angle
 
 $$\alpha_{v,j} = \alpha_{e,j} + \delta_j.$$
 
@@ -158,8 +159,8 @@ The Reynolds number of strip $j$ is $Re_j = \rho V_\infty c_j / \mu$, with the d
 
 ## Two-variable decambering
 
-Use `solve_viscous(..., model="vlm", decambering="two_variable")` or
-set `model="llt"` with the same option. The default is
+Use `solve_viscous(..., model="vlm", decambering="two_variable")` with at
+least two panels along the chord. The default is
 `decambering="one_variable"`. The thick-surface solver keeps its own
 moment correction and rejects the two-variable option.
 
@@ -194,20 +195,42 @@ lattice, is zero here. The circulation moment used in the residual can
 differ from the moment of the three-dimensional forces.
 
 **Lifting line and one chordwise panel.** A single bound vortex at the
-quarter chord has no moment arm. In this section model $\delta_1$ is the
-net zero-lift shift. Only this shift enters the circulation equation.
-The linear slope $\xi-1/2=-\cos\theta/2$ changes the first Fourier
-coefficient of the camber slope by $-\delta_2/2$. Glauert's quarter-chord
-moment then gives $C_{m,j}=C_{m0,j}+\pi\delta_{2,j}/8$, where $C_{m0,j}$
-is the lattice section moment, including any flap. This relation supplies
-the moment row of the same Newton solve. The loads include the solved
-section couple once. There is no chordwise redistribution of circulation
-in this limit.
+quarter chord has no moment arm about that point. Its circulation cannot
+give the section pitching moment. Mukherjee, Gopalarathnam and Kim (2003)
+set $\delta_2=0$ in this case. Use `decambering="one_variable"` for the
+lifting line and for a vortex lattice with `n_chord=1`. An explicit
+request for two variables raises `InputError`.
+
+**Zero-lift shift.** Both modes change the zero-lift angle. In
+Glauert's thin-airfoil theory the slope $\xi-1/2=-\cos\theta/2$ gives
+$\Delta C_l=-\pi\delta_2/2$ and $\Delta C_m=\pi\delta_2/8$.
+With a lift slope of $2\pi$ per radian, the second mode therefore
+shifts the zero-lift angle by $\delta_2/4$ [rad].
+
+For each strip, use the same discrete 2D section that gives $a_j$ and
+$\alpha_{0,j}$. Include its ground images when the polar uses height.
+Let $\Gamma_\alpha$ be its response to unit incidence. Solve one more
+right-hand side with the same factors. Multiply the unit incidence
+right-hand side at each section control point by $\xi_i-1/2$ to get
+the response $\Gamma_2$. The ratio of the two lift responses is
+
+$$k_j=\frac{\sum_{i\in j}\Gamma_{2,i}}{\sum_{i\in j}\Gamma_{\alpha,i}}.$$
+
+Following Eq. 10 of Mukherjee, Gopalarathnam and Kim (2003), include
+both zero-lift shifts in the section angle. With Ventorum's sign for
+the onset turn and its linear slope mode, both polar reads use
+
+$$\alpha_{v,j}=\alpha_{0,j}+\frac{C_{l,\mathrm{inv},j}}{a_j}
++\delta_{1,j}+k_j\delta_{2,j}.$$
+
+If the polar lift follows the section lift law, the lift residual
+requires $\delta_{1,j}+k_j\delta_{2,j}=0$. Omitting the second shift
+adds a false change in lift when the moment changes. This error also
+occurs on a straight wing.
 
 **Polar targets.** Supply a quarter-chord moment curve (`Cm_data` on a
-tabulated polar) or a constant `Cm0` on a linear airfoil. At each iteration
-both polar reads use $\alpha_v=\alpha_0+C_l/a+\delta_1$. The lift target
-keeps its flap offset. The moment target is
+tabulated polar) or a constant `Cm0` on a linear airfoil. The lift
+target keeps its flap offset. The moment target is
 
 $$C_{m,\mathrm{target}}=C_{m,\mathrm{polar}}(\alpha_v)
 +\Delta C_{m,\mathrm{mesh}}-\Delta C_{m,\mathrm{TA}}.$$
@@ -217,16 +240,15 @@ moment at zero incidence from the same discrete section used for the
 lift reference. The thin-airfoil increment is the Glauert moment
 derivative times $\phi\kappa$. This keeps the mesh error in the flap
 moment out of the camber correction. Both increments are zero without a
-chordwise flap. The second mode can change the downwash on other strips
-of a swept wing. Even with a thin-airfoil lift curve, matching a different
-moment can then change the total lift.
+chordwise flap.
 
 Write $x=(\delta_1,\delta_2)$ and stack the lift and moment coefficients
 as $f=f_0-Dx$. Write $D_l$ for the lift rows of $D$. The derivative of
-the polar angles is $H=[I\;0]-\operatorname{diag}(1/a)D_l$. For either
-coefficient $k$ with polar slope $m_k$ [1/rad], the residual is the
+the polar angles is
+$H=[I\;\operatorname{diag}(k)]-\operatorname{diag}(1/a)D_l$.
+For either coefficient $q$ with polar slope $m_q$ [1/rad], the residual is the
 computed coefficient minus its target. Its Jacobian rows are
-$-D_k-\operatorname{diag}(m_k)H$. The polar slopes are zero outside
+$-D_q-\operatorname{diag}(m_q)H$. The polar slopes are zero outside
 the table. The largest absolute residual of either coefficient must
 fall below `tol`. A sweep carries both angles forward. The branch search
 changes the starting value of $\delta_1$ and keeps the current $\delta_2$.
@@ -256,7 +278,9 @@ A sweep runs from the angle nearest to zero upward and from there downward. Each
 The trust score uses the error model of the base solver. The stall
 warning identifies the viscous coupling and the risk that different
 starting angles give different solutions. When a polar has no stall
-limit for the loaded side, the fixed limits still apply.
+limit for the loaded side, the fixed limits still apply. At severe
+stall risk with linear section polars, the warning states that the
+polar has no stall and the coupling over-predicts lift.
 
 A strip with $m_j \le 0$ at the solution has the flag `"post-stall, non-unique"`. Then the solver also runs from a stalled start (every strip $5$ deg above the angle of the Cl maximum of its polar) and from an attached start (every strip $5$ deg below it). Only an interior Cl maximum of a table is a stall. A maximum at an end of the table is not a stall: the table can stop before the stall, for example a ground polar that stops where the section touches the ground. A strip with such a polar keeps its angle in the two starts.
 
