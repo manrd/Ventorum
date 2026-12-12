@@ -183,7 +183,7 @@ def _check() -> tuple[bool, str | None]:
                 if not torch.cuda.is_available():
                     reason = "PyTorch finds no GPU (CUDA or ROCm)."
             except Exception as exc:  # noqa: BLE001 - a broken installation
-                reason = f"PyTorch cannot be imported: {exc}"
+                reason = f"PyTorch cannot be imported ({type(exc).__name__})."
         _status = (reason is None, reason)
         return _status
 
@@ -212,7 +212,7 @@ def _check_warp() -> tuple[bool, str | None]:
                 if not wp.is_cuda_available():
                     reason = "NVIDIA Warp finds no CUDA device."
             except Exception as exc:  # noqa: BLE001 - a broken installation
-                reason = f"NVIDIA Warp cannot be initialised: {exc}"
+                reason = f"NVIDIA Warp cannot be initialised ({type(exc).__name__})."
         _warp_status = (reason is None, reason)
         return _warp_status
 

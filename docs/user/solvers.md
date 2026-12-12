@@ -37,12 +37,26 @@ linear to tabulated.
 ## Scope
 
 Input validation refuses leading-edge sweep with magnitude at or above
-`pi/2 - SWEEP_MARGIN_RAD`, where `SWEEP_MARGIN_RAD` is 1e-6 rad. Solver settings
-also limit one estimated float64 influence matrix to the physical memory of the
-machine (`MAX_DENSE_MATRIX_BYTES = 16 * 1024**3` bytes when the memory is not known). The estimate uses both halves of
-one symmetric surface and the largest automatic chordwise count. It excludes
-other solver arrays. This settings check does not bound the combined mesh of
-several surfaces or their spanwise overrides.
+`pi/2 - SWEEP_MARGIN_RAD`, where `SWEEP_MARGIN_RAD` is 1e-6 rad.
+
+The size checks use the physical memory of the machine as the limit
+(`MAX_DENSE_MATRIX_BYTES = 16 * 1024**3` bytes when the memory is unknown).
+For lattice and panel solvers the limit applies to one dense float64 influence
+matrix. Other solver arrays need additional memory.
+
+- The lattice settings check counts both halves of one symmetric surface.
+  For an automatic vortex-lattice mesh it uses the free-air default chordwise
+  count. Before assembly the solver checks the actual count on all surfaces,
+  including any increase for ground effect or controls. It also checks a cached lattice.
+- The 3D panel solver uses the spanwise count of each surface to check the
+  nominal mesh before it builds that surface. It checks the complete mesh
+  before assembly, including tips and extra panels at controls.
+- The Fourier solver uses the surface `n_panels` when set, else the settings
+  value. It checks the quadrature work matrices and sine tables before setup.
+
+The lattice cache reads a section file again when its resolved path,
+modification time or size changes. If a rewrite keeps all three values,
+call `ventorum.geometry.lattice_cache.clear()` before the next solve.
 
 - Scope: incompressible flow, Mach number below 0.3. With `FlightCondition.mach` from 0.3 to below 0.7, the vortex lattice applies the Prandtl-Glauert correction in the form of Goethert; the result is an estimate with the trust rating UNRELIABLE. A Mach number of 0.7 or more is refused with `ValidityError`. A speed above Mach 0.3 with `mach` None or 0 is outside the envelope too: `analyze` gives a warning and the trust score gives the same compressibility penalty as a stated Mach number. A stated Mach number that differs from `V_inf` divided by the ISA speed of sound at the flight-condition density (340.29 m/s at sea level) by more than 0.05 gives a warning and a trust note, and the trust score then gives the compressibility penalty of the larger of the two Mach numbers. With body rates (p, q, r), the onset speed at the surfaces is above `V_inf`; the trust score applies the same rule to the largest local onset speed (free stream and rotation, without the induced velocity) and gives a warning when its Mach number is above 0.3.
 - Attached flow. Results after stall are not reliable.

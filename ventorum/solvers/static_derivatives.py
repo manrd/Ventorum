@@ -246,8 +246,6 @@ def static_derivatives(
         lattice, conds, settings, ac.S_ref, b_ref, c_ref,
         ref_point=rp, main_surface=geo["main"], continuation=False,
     )
-    for r, c in zip(results, conds):
-        r.condition = c
     base = results[0]
     # A zero profile drag at the base does not imply zero drag at both steps.
     use_cd_total = any(r.totals.CD_total is not None for r in results)

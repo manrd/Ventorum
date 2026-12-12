@@ -72,7 +72,7 @@ from ventorum.airfoil import airfoil
 from ventorum.airfoil.naca import is_naca_designation
 from ventorum.core.datatypes import TabulatedAirfoil
 from ventorum.panel2d.solver import check_point
-from ventorum.panel2d.viscous import CONTINUATION_STEP, _check_viscous_inputs, check_chord_ref, solve_viscous
+from ventorum.panel2d.viscous import _check_viscous_inputs, check_chord_ref, solve_viscous
 
 #: Start texts of the notes of :func:`ventorum.panel2d.viscous.row_from_result` that
 #: mark a converged angle whose loads must not be used: a near-wake sawtooth (a
@@ -320,16 +320,15 @@ class Ventorum2DPolarSource:
             "tol": 1e-6,
             "max_iter": 50,
         }
-        settings.update(options)
-        _check_viscous_inputs(ncrit=settings["ncrit"], xtr=settings["xtr"],
-                              tol=settings["tol"], max_iter=settings["max_iter"],
-                              step_deg=settings.get("step_deg", CONTINUATION_STEP))
         unknown = set(options) - _SOLVER_OPTIONS
         if unknown:
             raise ValueError(
                 f"Unknown Ventorum-2D option(s) {sorted(unknown)}; allowed: "
                 f"{sorted(_SOLVER_OPTIONS)}."
             )
+        settings.update(options)
+        _check_viscous_inputs(ncrit=settings["ncrit"], xtr=settings["xtr"],
+                              tol=settings["tol"], max_iter=settings["max_iter"])
         settings["ncrit"] = float(settings["ncrit"])
         settings["xtr"] = tuple(float(v) for v in settings["xtr"])  # type: ignore[union-attr]
         settings["backend"] = str(settings["backend"])

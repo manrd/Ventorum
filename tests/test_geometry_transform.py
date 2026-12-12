@@ -123,6 +123,7 @@ def test_input_not_changed():
 
     new_lattice = transform_lattice(lattice, rotation=R, about=about, translation=trans)
     assert new_lattice is not lattice
+    assert new_lattice.geom_cache["main_aspect_ratio"] == lattice.geom_cache["main_aspect_ratio"]
 
     for attr in array_attr_names:
         current = getattr(lattice, attr)

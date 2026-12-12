@@ -66,12 +66,13 @@ from ventorum.geometry.lattice import _AirfoilBlender, _sorted_sections, airfoil
 from ventorum.solvers.base import BaseSolver
 from ventorum.utils.parallel import blas_single_thread
 from ventorum.utils.validation import (
+    _check_fourier_size,
     _validate_mesh_surface,
+    _validate_solver_settings,
     check_symmetric_root_on_plane,
     check_flight_condition_values,
     validate_aircraft,
     validate_fourier_applicability,
-    validate_solver_settings,
 )
 
 #: Largest quarter-chord sweep on one spanwise interval that the Fourier
@@ -360,10 +361,12 @@ class FourierSolver(BaseSolver):
 
     @staticmethod
     def _n_terms(surf: LiftingSurface, settings: SolverSettings) -> int:
-        return int(surf.n_panels if surf.n_panels is not None else settings.n_panels)
+        n = int(surf.n_panels if surf.n_panels is not None else settings.n_panels)
+        _check_fourier_size(n)
+        return n
 
     def _prepare(self, aircraft: Aircraft | LiftingSurface, condition: FlightCondition, settings: SolverSettings):
-        validate_solver_settings(settings)
+        _validate_solver_settings(settings, direct_fourier=True)
         # The same error checks of the flight condition as the lattice
         # solvers (no warnings: ventorum.analyze gives them once).
         check_flight_condition_values(condition)

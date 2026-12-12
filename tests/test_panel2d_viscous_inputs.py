@@ -80,9 +80,32 @@ def test_invalid_continuation_step(section, step):
     with pytest.raises(InputError, match="step_deg") as error:
         vs.solve_viscous_flapped(section, 2.0, 1e6, x_hinge=0.75, deflection_deg=5.0, step_deg=step)
     assert repr(step) in str(error.value)
-    with pytest.raises(InputError, match="step_deg") as error:
-        polar.Ventorum2DPolarSource(cache=False).polar(section, 1e6, [0.0, 2.0], step_deg=step)
-    assert repr(step) in str(error.value)
+
+
+@pytest.mark.parametrize("step", [0, -0.1, np.nan, np.inf, None, 1.0])
+def test_polar_rejects_unknown_options_first(section, step):
+    source = polar.Ventorum2DPolarSource(cache=False)
+    with pytest.raises(ValueError, match="Unknown Ventorum-2D option.*step_deg"):
+        source.polar(section, 1e6, [0.0, 2.0], step_deg=step)
+    with pytest.raises(ValueError, match="Unknown Ventorum-2D option.*step_deg"):
+        source.describe(step_deg=step, tol=0)
+
+
+@pytest.mark.parametrize("name,value", _NEWTON)
+@pytest.mark.parametrize("entry", ["finish_angle", "restart_false_branches"])
+def test_angle_helpers_check_newton_options(monkeypatch, entry, name, value):
+    def unexpected(*args):
+        pytest.fail("An invalid option reached the angle calculation.")
+
+    monkeypatch.setattr(vs, "ground_contact", unexpected)
+    options = {"tol": 1e-6, "max_iter": 50, name: value}
+    body = AirfoilShape.naca("0012", n_points=41)
+    with pytest.raises(InputError, match=name) as error:
+        if entry == "finish_angle":
+            vs.finish_angle(body, 2.0, 1e6, None, kw={}, **options)
+        else:
+            vs.restart_false_branches({}, {}, body, 1e6, kw={}, **options)
+    assert repr(value) in str(error.value)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, np.dtype("int32"), np.float16, "float16", "int32", "bad"])
@@ -97,6 +120,11 @@ def test_batch_precision_names_and_types(name):
     expected = getattr(torch, name)
     for value in (name, expected, np.dtype(name), np.dtype(name).type):
         assert vb._resolve("cpu", value) == (torch.device("cpu"), expected)
+
+
+@pytest.mark.parametrize("alias,expected", [("double", torch.float64), ("float", torch.float32)])
+def test_batch_precision_aliases(alias, expected):
+    assert vb._resolve("cpu", alias) == (torch.device("cpu"), expected)
 
 
 def test_option_bounds():

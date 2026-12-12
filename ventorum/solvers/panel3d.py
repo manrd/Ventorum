@@ -1983,7 +1983,9 @@ class PanelMethodSolver(BaseSolver):
         for surf in ac.surfaces:
             check_symmetric_root_on_plane(surf)
             _check_no_node_displacements(surf)
-        ac.compute_reference_values()
+        auto = ac._auto_reference_values()
+        ac.compute_reference_values(auto=auto)
+        main_ar = auto["b_ref"] ** 2 / auto["S_ref"]
 
         s_ref = ac.S_ref
         b_ref = ac.b_ref
@@ -2120,6 +2122,8 @@ class PanelMethodSolver(BaseSolver):
                 cond_list, grounds=None if ground is None else [ground] * len(cond_list)
             )
 
+            from ventorum.hardware.profile import active_profile
+
             dispatch = {
                 "backend": backend,
                 "device": device,
@@ -2133,7 +2137,7 @@ class PanelMethodSolver(BaseSolver):
                 "threads": 1,
                 "workers": 1,
                 "plan_source": "default",
-                "profile": None,
+                "profile": active_profile() is not None,
                 "reason": reason,
             }
 
@@ -2239,7 +2243,7 @@ class PanelMethodSolver(BaseSolver):
                 cfg = config_solver._configs[config_key]
 
                 totals.trust = evaluate_aerodynamic_trust(
-                    AR=ar,
+                    AR=main_ar,
                     condition=cond,
                     spanwise_list=spanwise_list,
                     CL=totals.CL,
@@ -2311,7 +2315,14 @@ class PanelMethodSolver(BaseSolver):
                     "fallbacks": copy.deepcopy(cfg.fallbacks),
                 })
                 if coupling is not None:
-                    coupling.finish_result(result, solver, geometry, ac)
+                    # The coupling indexes its state by the input condition.
+                    # Keep the result's own copy after the lookup and load update.
+                    snapshot = result.condition
+                    result.condition = cond
+                    try:
+                        coupling.finish_result(result, solver, geometry, ac)
+                    finally:
+                        result.condition = snapshot
                 for msg in all_notes:
                     # Trust notes only, no Python warning (as for the far-field notes).
                     if msg in _TRUST_NOTES_NO_WARN or msg in convergence_notes:

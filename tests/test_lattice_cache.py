@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 from pathlib import Path
 
@@ -62,6 +63,82 @@ def test_shape_file_changes_invalidate_the_lattice(shape_file, as_string):
     for sec in wing.sections:
         sec.shape = airfoil(path).coords
     assert vt.analyze(wing, settings=st).details["lattice"].cp is after.cp
+
+
+def test_designation_cache_hit_skips_generation(monkeypatch):
+    from ventorum.airfoil import AirfoilShape
+
+    lattice_cache.clear()
+    calls = []
+    generate = AirfoilShape.naca
+
+    def record(designation, **kwargs):
+        calls.append(designation)
+        return generate(designation, **kwargs)
+
+    monkeypatch.setattr(AirfoilShape, "naca", staticmethod(record))
+    wing = _wing()
+    for sec in wing.sections:
+        sec.shape = "2412"
+    st = vt.SolverSettings(n_panels=8, n_chord=3)
+    first = vt.analyze(wing, settings=st)
+    generated = len(calls)
+    assert generated > 0
+    second = vt.analyze(wing, settings=st)
+    assert first.details["lattice"].cp is second.details["lattice"].cp
+    assert len(calls) == generated
+
+
+def test_shape_file_read_once_per_version(shape_file, monkeypatch):
+    import importlib
+
+    module = importlib.import_module("ventorum.airfoil")
+    read = module.read_airfoil
+    calls = []
+
+    def record(path):
+        calls.append(path)
+        return read(path)
+
+    monkeypatch.setattr(module, "read_airfoil", record)
+    lattice_cache.clear()
+    wing = _wing()
+    wing.sections[0].shape = shape_file
+    wing.sections[1].shape = str(shape_file)
+    # A file is parsed once per content: a new time stamp alone does not
+    # parse it again, and new content with the same time and size does.
+    stamp = 1_000_000_000
+    for name, expected_reads in (("2412", 1), ("2412", 1), ("4412", 2)):
+        airfoil(name, n_points=41).to_file(shape_file)
+        os.utime(shape_file, (stamp, stamp))
+        for nc in (3, 3, 4):
+            vt.analyze(wing, settings=vt.SolverSettings(n_panels=8, n_chord=nc))
+        assert len(calls) == expected_reads
+
+
+def test_same_time_and_size_rewrite_gives_the_new_shape(shape_file):
+    """Regression: a version key of file time and size gave the old shape after a quick rewrite."""
+    lattice_cache.clear()
+    wing = _wing()
+    for sec in wing.sections:
+        sec.shape = shape_file
+    st = vt.SolverSettings(n_panels=8, n_chord=3)
+    stamp = 1_000_000_000
+    airfoil("0012", n_points=41).to_file(shape_file)
+    os.utime(shape_file, (stamp, stamp))
+    size = shape_file.stat().st_size
+    cl_0012 = vt.analyze(wing, settings=st).totals.CL
+    airfoil("2412", n_points=41).to_file(shape_file)
+    os.utime(shape_file, (stamp, stamp))
+    assert shape_file.stat().st_size == size
+    lattice_cache.clear()
+    fresh_2412 = vt.analyze(wing, settings=st).totals.CL
+    airfoil("0012", n_points=41).to_file(shape_file)
+    os.utime(shape_file, (stamp, stamp))
+    assert vt.analyze(wing, settings=st).totals.CL == cl_0012
+    airfoil("2412", n_points=41).to_file(shape_file)
+    os.utime(shape_file, (stamp, stamp))
+    assert vt.analyze(wing, settings=st).totals.CL == fresh_2412 != cl_0012
 
 
 @pytest.mark.parametrize("linear_at_tip", [False, True])

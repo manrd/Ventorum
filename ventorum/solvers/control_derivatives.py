@@ -144,7 +144,7 @@ class ControlDerivativesResult:
         Axes of the moment derivatives: ``"body"``, ``"stability"`` or
         ``"wind"`` of the base condition, held fixed.
     drag_basis : str
-        ``"CD_total"`` if the sections have profile drag, else ``"CDi"``.
+        ``"CD_total"`` if the base or a control step has profile drag, else ``"CDi"``.
     base : SolverResult
         Result of the base case.
     device : str
@@ -291,14 +291,14 @@ def _common_n_chord(
     return out
 
 
-def _coefficients(res: SolverResult, use_cd_total: bool) -> np.ndarray:
+def _coefficients(res: SolverResult) -> np.ndarray:
     """Return ``[CL, CD, CY, Cl, Cm, Cn, CY_farfield, Cn_trefftz]`` of a result.
 
     The moments ``Cl, Cm, Cn`` are in body axes; ``Cn_trefftz`` is in
     stability axes. A far-field value that the result does not give is NaN.
     """
     t = res.totals
-    cd = t.CD_total if (use_cd_total and t.CD_total is not None) else t.CDi
+    cd = t.CD_total if t.CD_total is not None else t.CDi
     cy_ff = math.nan if t.CY_farfield is None else t.CY_farfield
     cn_tr = math.nan if t.Cn_trefftz is None else t.Cn_trefftz
     return np.array([t.CL, cd, t.CY, t.Cl, t.Cm, t.Cn, cy_ff, cn_tr], dtype=float)
@@ -439,13 +439,12 @@ def control_derivatives(
     if _base is not None:
         results.append(base)
         labels.append("base")
-    use_cd_total = base.totals.CD_total is not None
     rot = moment_axes_matrix(float(condition.alpha), float(condition.beta),
                              to=axes, from_axes="body",
                              b_ref=float(base.b_ref), c_ref=float(base.c_ref))
 
     def coeffs(r: SolverResult) -> np.ndarray:
-        c = _coefficients(r, use_cd_total)
+        c = _coefficients(r)
         c[3:6] = rot @ c[3:6]
         return c
 
@@ -488,6 +487,8 @@ def control_derivatives(
         for k in keys:
             ch_delta[k][name] = float(dch[k])
 
+    # The alpha steps below affect only the hinge moments.
+    use_cd_total = any(r.totals.CD_total is not None for r in results)
     ch_alpha = {k: float("nan") for k in keys}
     if hinge_alpha:
         r_ap = solve(ac, _with_alpha(condition, float(condition.alpha) + da), "alpha +")

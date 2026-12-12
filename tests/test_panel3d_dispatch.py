@@ -15,6 +15,16 @@ def _wing():
     )
 
 
+@pytest.mark.parametrize("active", [False, True])
+def test_panel_dispatch_reports_active_profile(monkeypatch, active):
+    from ventorum.hardware import profile
+
+    st = vt.SolverSettings(n_panels=4, n_chord=6, panel_backend="numpy")
+    monkeypatch.setattr(profile, "active_profile", lambda: {} if active else None)
+    result = PanelMethodSolver().solve(_wing(), vt.FlightCondition(), st)
+    assert result.details["dispatch"]["profile"] is active
+
+
 @pytest.mark.parametrize("device,precision", [("cpu", "float64"), ("gpu", "float32")])
 def test_result_reports_dispatch(monkeypatch, device, precision):
     """Every result of a batch reports the selected device and precision."""

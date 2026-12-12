@@ -147,7 +147,7 @@ Lattice solver results record dispatch decisions in `result.details["dispatch"]`
 * `threads`: the kernel threads of the thread that solved the case (read inside `solve_threads`).
 * `workers`: the cases that ran at the same time. `case_executor` keeps the `ParallelPlan` of its pool in each worker thread (`parallel._local.plan`), and the record reads it. A case or a batch that runs alone records 1.
 * `plan_source`: `"user"`, `"profile"`, `"default"` or `"nested"`, for the plan that ran. In a pool worker it is the source of the pool plan. A serial `run_cases` with a plan of the user or the profile keeps that plan while the cases run. A single solve gives `"profile"` when its threads come from the tuned single-case setting, and a batch gives `"profile"` when its threads come from the tuned `batch_threads` setting, else `"default"`. `"nested"` is a worker thread without a known pool plan.
-* `profile`: active machine profile fingerprint, or None.
+* `profile` is a boolean. It is `True` if a machine profile was active during the solve.
 * `reason`: plain sentence describing the dispatch decision or the fallback reason (such as the device setting, a CPU worker thread, unsupported polars or unknown maps, the nonlinear continuation, or the cost model). The CPU batch of a ground-effect sweep records the reason of the GPU decision of the sweep (`sweep._gpu_batch`).
 
 

@@ -404,14 +404,14 @@ def _incompressible_condition(condition: FlightCondition) -> FlightCondition:
 def _keep_stated_mach_trust(base: SolverResult, condition: FlightCondition) -> None:
     """Give the steady result *base* of an incompressible solve the stated condition.
 
-    Set ``base.condition`` to *condition* and add the compressibility
+    Store a copy of *condition* in ``base.condition`` and add the compressibility
     warnings and recommendations of the stated Mach number [-] (for example
     a stated Mach number that does not agree with ``V_inf / a``) to the
     steady trust. The unsteady entry points refuse a Mach number above the
     incompressible limit and nonzero steady body rates, so the stated Mach
     number gives no compressibility penalty here, only these notes.
     """
-    base.condition = condition
+    base.condition = condition.clone()
     trust = getattr(base.totals, "trust", None)
     if trust is None or getattr(condition, "mach", None) is None:
         return

@@ -56,6 +56,7 @@ import bisect
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -1347,6 +1348,10 @@ def _section_shape(spec: Any):
     from ventorum.airfoil import airfoil
 
     try:
+        if isinstance(spec, Path) or (isinstance(spec, str) and Path(spec).suffix):
+            from ventorum.geometry.lattice_cache import _file_shape
+
+            return _file_shape(Path(spec).resolve())
         return airfoil(spec)
     except (TypeError, ValueError, OSError) as exc:
         raise InputError(f"Invalid section shape: {exc}") from exc
@@ -1787,10 +1792,6 @@ def build_lattice(
     from ventorum.utils.validation import _check_dense_matrix_size
 
     _check_dense_matrix_size(lattice.n_panels)
-    # Trust uses the projected wing before deformation or control motion.
-    # Load coefficients keep the reference lengths and area of each solve.
-    refs = aircraft._auto_reference_values()
-    lattice.geom_cache["main_aspect_ratio"] = refs["b_ref"] ** 2 / refs["S_ref"]
     return lattice
 
 
@@ -2876,6 +2877,10 @@ def _build_lattice(
             lattice.geom_cache["leg_force_rules"] = (normal, scale, kind)
         else:
             leg_force_rules(lattice)
+    # The viscous panel method also builds its strip metadata here.
+    # Trust uses the projected wing before deformation or control motion.
+    refs = aircraft._auto_reference_values()
+    lattice.geom_cache["main_aspect_ratio"] = refs["b_ref"] ** 2 / refs["S_ref"]
     return lattice
 
 
