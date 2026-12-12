@@ -410,8 +410,21 @@ def spanwise_payload(res: SolverResult) -> list[dict[str, Any]]:
 
 def condition_payload(c: dict[str, Any]) -> dict[str, Any]:
     """Return the flight condition that the tool used."""
+    from ventorum.agent.schemas import _ACTIVE_TOOL, _UNSTEADY_CONDITION_SCHEMA, AGENT_TOOL_DEFINITIONS
+
+    mach = c.get("mach")
+    # The unsteady tools accept a stated Mach number for the validity
+    # check only. The steady solvers refuse unsupported corrections.
+    active = _ACTIVE_TOOL.get()
+    unsteady = any(
+        tool["name"] == active
+        and tool["parameters"]["properties"].get("flight_condition") is _UNSTEADY_CONDITION_SCHEMA
+        for tool in AGENT_TOOL_DEFINITIONS
+    )
     return {
         "V_inf_m_s": rnd(c["V_inf_m_s"], 4),
+        "mach": mach,
+        "compressibility_correction_active": mach is not None and mach > 0.0 and not unsteady,
         "alpha_deg": rnd(c.get("alpha_deg"), 4),
         "beta_deg": rnd(c["beta_deg"], 4),
         "rho_kg_m3": rnd(c["rho_kg_m3"], 5),

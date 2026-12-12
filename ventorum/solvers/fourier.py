@@ -52,7 +52,13 @@ from ventorum.core.datatypes import (
 )
 from ventorum.aero.system import has_rates
 from ventorum.core.errors import ValidityError
-from ventorum.core.trust import evaluate_aerodynamic_trust, fourier_convergence_notes, surface_tip_chord_ratio
+from ventorum.core.trust import (
+    evaluate_aerodynamic_trust,
+    fourier_convergence_notes,
+    polar_limits,
+    polar_stats,
+    surface_tip_chord_ratio,
+)
 from ventorum.geometry import lattice_cache
 from ventorum.geometry.controls import validate_controls
 from ventorum.geometry.discretization import fourier_collocation_angles
@@ -60,6 +66,7 @@ from ventorum.geometry.lattice import _AirfoilBlender, _sorted_sections, airfoil
 from ventorum.solvers.base import BaseSolver
 from ventorum.utils.parallel import blas_single_thread
 from ventorum.utils.validation import (
+    _validate_mesh_surface,
     check_symmetric_root_on_plane,
     check_flight_condition_values,
     validate_aircraft,
@@ -229,8 +236,12 @@ def _fourier_basis(N: int) -> tuple[np.ndarray, ...]:
     return hit
 
 
-def _section_data(surf: LiftingSurface, y_frac: np.ndarray) -> dict[str, np.ndarray]:
-    """Chord, twist (with incidence), a0, alpha_L0, Cd0, Cm0, x_qc and z_qc at span fractions."""
+def _section_data(surf: LiftingSurface, y_frac: np.ndarray, *, station_airfoils: list | None = None) -> dict[str, np.ndarray]:
+    """Return station geometry [m], angles [rad], slope [1/rad] and coefficients [-].
+
+    For tabulated sections, keep the blended polars in *station_airfoils*
+    when the caller needs their limits for trust.
+    """
     secs = _sorted_sections(surf)
     fr = np.array([s.y_frac for s in secs])
     eta = np.asarray(y_frac, dtype=float)
@@ -247,7 +258,10 @@ def _section_data(surf: LiftingSurface, y_frac: np.ndarray) -> dict[str, np.ndar
         props = np.column_stack([a0, alpha_l0, cd0, cm0])
     else:
         blender = _AirfoilBlender(secs)
-        props = np.array([airfoil_linear_properties(blender.at(float(e))) for e in eta]).reshape(-1, 4)
+        airfoils = [blender.at(float(e)) for e in eta]
+        if station_airfoils is not None:
+            station_airfoils.extend(airfoils)
+        props = np.array([airfoil_linear_properties(af) for af in airfoils]).reshape(-1, 4)
     x_le, _, z_le = surface_reference_line(surf, eta)
     pos = np.asarray(surf.position, dtype=float)
     # The sections twist about the quarter chord, so z_qc does not change with the twist.
@@ -261,13 +275,49 @@ _SYSTEM_CACHE: OrderedDict = OrderedDict()
 _SYSTEM_LOCK = threading.Lock()
 
 
+def _profile_integrals(surf: LiftingSurface) -> np.ndarray:
+    """Integrate section moment [m^3], drag [m^2] and its first moments [m^3].
+
+    Simpson's rule is exact for the linear section model. For a polar
+    table, the fitted zero-lift angle can cross a knot inside an interval.
+    Use adaptive Gauss-Kronrod quadrature of the same law as the stations.
+    """
+    secs = _sorted_sections(surf)
+    fr = np.array([s.y_frac for s in secs])
+
+    def terms(eta):
+        sd = _section_data(surf, eta)
+        ccd = sd["chord"] * sd["Cd0"]
+        return np.array([sd["chord"] ** 2 * sd["Cm0"], ccd, ccd * sd["x_qc"], ccd * sd["z_qc"]])
+
+    if all(isinstance(sec.airfoil, LinearAirfoil) for sec in secs):
+        e3 = np.sort(np.concatenate([fr, 0.5 * (fr[:-1] + fr[1:])]))
+        f = terms(e3)
+        h = np.diff(fr) * surf.semi_span
+        return 2.0 * np.sum(h / 6.0 * (f[:, 0:-1:2] + 4.0 * f[:, 1::2] + f[:, 2::2]), axis=1)
+
+    from scipy.integrate import quad_vec
+
+    # Scale out the geometry so the tolerance applies to coefficients
+    # for a wing of any size. Split at each defining section.
+    chord = max(sec.chord for sec in secs)
+    scale = np.array([chord ** 2, chord, chord ** 2, chord ** 2])
+    integral, error, info = quad_vec(
+        lambda eta: terms(np.array([eta]))[:, 0] / scale,
+        0.0, 1.0, points=fr[1:-1], epsabs=1e-14, epsrel=1e-12, norm="max", full_output=True,
+    )
+    if not info.success:
+        raise RuntimeError(f"Fourier section integrals did not converge (estimated error {error:.3g}).")
+    return 2.0 * surf.semi_span * scale * integral
+
+
 def _fourier_system(fingerprint, surf: LiftingSurface, N: int):
     """Return the Fourier system of one surface with N terms, cached by the surfaces fingerprint.
 
     Returns ``(b, theta, st, mu, n_idx, lhs, theta_q, q_geo, sin_n_theta,
     sin_n_theta_q)``; the arrays are read-only. *q_geo* holds the quadrature
-    weights, the section data at the quadrature points and the exact span
-    integrals of ``c^2 Cm0`` and ``c Cd0``.
+    weights, the section data at the quadrature points, the station polar
+    limits and the span integrals of ``c^2 Cm0`` and ``c Cd0``.
     """
     key = (fingerprint, int(N), _section_data, surface_reference_line)
     with _SYSTEM_LOCK:
@@ -279,31 +329,20 @@ def _fourier_system(fingerprint, surf: LiftingSurface, N: int):
     # The angles and the sine tables depend only on N (cached, read-only);
     # the quadrature for the moment of the lift is Gauss-Legendre in theta.
     theta, sin_theta, n_idx, sin_n_theta, theta_q, sin_n_theta_q, weights_q = _fourier_basis(N)
-    st = _section_data(surf, np.abs(np.cos(theta)))
+    station_airfoils = []
+    st = _section_data(surf, np.abs(np.cos(theta)), station_airfoils=station_airfoils)
     mu = st["chord"] * st["a0"] / (4.0 * b)
     lhs = sin_n_theta * (1.0 + (mu / sin_theta)[:, None] * n_idx[None, :])
     q_geo = _section_data(surf, np.abs(np.cos(theta_q)))
     q_geo["weights"] = weights_q
-    # Exact span integrals of piecewise-linear section data (Simpson on each
-    # section interval is exact for the cubic c^2 Cm0 and the quadratic c Cd0).
-    secs = _sorted_sections(surf)
-    fr = np.array([s_.y_frac for s_ in secs])
-    e3 = np.sort(np.concatenate([fr, 0.5 * (fr[:-1] + fr[1:])]))
-    sd = _section_data(surf, e3)
-    h = np.diff(fr) * surf.semi_span  # interval lengths along the span
-    c2cm = sd["chord"] ** 2 * sd["Cm0"]
-    ccd = sd["chord"] * sd["Cd0"]
-
-    def simpson(f):
-        return float(np.sum(h / 6.0 * (f[0:-1:2] + 4.0 * f[1::2] + f[2::2])))
-    q_geo["int_c2_cm0"] = 2.0 * simpson(c2cm)   # both halves
-    q_geo["int_c_cd0"] = 2.0 * simpson(ccd)
-    # First moments of the profile drag along x and z: x_qc and z_qc are
-    # linear on each interval, so c Cd0 x_qc and c Cd0 z_qc are cubic and
-    # Simpson is exact. The two halves are mirror images, so the first
-    # moment along y is the surface y position times the integral of c Cd0.
-    q_geo["int_c_cd0_x"] = 2.0 * simpson(ccd * sd["x_qc"])
-    q_geo["int_c_cd0_z"] = 2.0 * simpson(ccd * sd["z_qc"])
+    # Theta increases from the right tip. The result runs from left to right.
+    limits = polar_limits(station_airfoils[::-1]) if station_airfoils else None
+    if limits is not None:
+        for arr in limits.values():
+            arr.flags.writeable = False
+    q_geo["polar_limits"] = limits
+    keys = ("int_c2_cm0", "int_c_cd0", "int_c_cd0_x", "int_c_cd0_z")
+    q_geo.update(zip(keys, map(float, _profile_integrals(surf)), strict=True))
     for arr in [mu, lhs, *st.values(), *(v for v in q_geo.values() if isinstance(v, np.ndarray))]:
         arr.flags.writeable = False
     hit = (b, theta, st, mu, n_idx, lhs, theta_q, q_geo, sin_n_theta, sin_n_theta_q)
@@ -335,6 +374,7 @@ class FourierSolver(BaseSolver):
         # raises ValidityError and gives a message that names
         # solver_type="vlm" for geometry outside the model.
         for _surf in aircraft.surfaces:
+            _validate_mesh_surface(_surf)
             check_symmetric_root_on_plane(_surf)
             _check_geometry_in_model(_surf)
             # Refuse invalid controls first, with the same message as the
@@ -364,15 +404,18 @@ class FourierSolver(BaseSolver):
         # surfaces and N: computed once per geometry (same fingerprint as the
         # lattice cache), read-only. The moment reference point is per call.
         fp = lattice_cache.surfaces_fingerprint(aircraft)
-        aircraft.compute_reference_values(auto=lattice_cache.geometry_info(fp, aircraft)["auto_ref"])
+        refs = lattice_cache.geometry_info(fp, aircraft)["auto_ref"]
+        aircraft.compute_reference_values(auto=refs)
+        main_ar = refs["b_ref"] ** 2 / refs["S_ref"]
         surf = aircraft.surfaces[0]
         N = self._n_terms(surf, settings)
         b, theta, st, mu, n_idx, lhs, theta_q, q_geo, sin_n_theta, sin_n_theta_q = _fourier_system(fp, surf, N)
         # The term-count warning is also a run-time warning (once per call);
         # without a surface the function gives only that warning.
-        for msg in fourier_convergence_notes(None, b * b / aircraft.S_ref, N):
+        for msg in fourier_convergence_notes(None, main_ar, N):
             warnings.warn(msg, RuntimeWarning, stacklevel=3)
         q_data = dict(q_geo)
+        q_data["main_ar"] = main_ar
         ref = aircraft.moment_reference()
         q_data["x_ref"] = float(ref[0])
         q_data["y_ref"] = float(ref[1])
@@ -475,12 +518,13 @@ class FourierSolver(BaseSolver):
             CL=CL, CDi=CDi, CDp=CDp, CD_total=CD_total if has_profile else None,
             e=e, AR=AR_ref, Cm=Cm, Cl=Cl_total, Cn=Cn_total,
         )
-        notes = _unused_shape_notes(aircraft) + fourier_convergence_notes(surf, AR, N)
+        notes = _unused_shape_notes(aircraft) + fourier_convergence_notes(surf, q_data["main_ar"], N)
         # The direct solve has no tolerance: it counts as converged when its
         # coefficients and totals are finite numbers.
         converged = bool(np.all(np.isfinite(A)) and np.all(np.isfinite([CL, CDi, Cm])))
         totals.trust = evaluate_aerodynamic_trust(
-            AR=AR, condition=condition, spanwise_list=[spanwise], CL=CL, CDi=CDi,
+            AR=q_data["main_ar"], condition=condition, spanwise_list=[spanwise], CL=CL, CDi=CDi,
+            polar=polar_stats(q_data["polar_limits"], Cl, alpha_eff),
             CD_total=totals.CD_total, converged=converged, n_panels=N, max_sweep_rad=0.0,
             solver_type="fourier", notes=notes,
             taper=surface_tip_chord_ratio(surf) if surf is not None else None,
@@ -535,18 +579,18 @@ class FourierSolver(BaseSolver):
         Each angle [rad] gets the error checks of the flight condition
         (:func:`ventorum.utils.validation.check_flight_condition_values`).
         """
-        for a in np.asarray(alpha_range, dtype=float).ravel():
-            check_flight_condition_values(dataclasses.replace(condition, alpha=float(a)))
+        alphas = np.atleast_1d(np.asarray(alpha_range, dtype=float)).ravel()
+        conditions = [dataclasses.replace(condition, alpha=float(a)) for a in alphas]
+        for cond in conditions:
+            check_flight_condition_values(cond)
         aircraft, surf, N, b, theta, st, mu, n_idx, lhs, theta_q, q_data, sin_n, sin_n_q = self._prepare(
             aircraft, condition, settings)
-        alphas = np.asarray(alpha_range, dtype=float)
         rhs = mu[:, None] * (alphas[None, :] + st["twist"][:, None] - st["alpha_L0"][:, None])
         with blas_single_thread():
             A_all = np.linalg.solve(lhs, rhs)
         stations = self._stations(b, theta, st, sin_n, theta_q)
         out = []
-        for i, a in enumerate(alphas):
-            cond = FlightCondition(V_inf=condition.V_inf, alpha=float(a), beta=condition.beta, rho=condition.rho)
+        for i, cond in enumerate(conditions):
             out.append(self._result(aircraft, surf, N, b, theta, st, mu, n_idx, A_all[:, i], theta_q, q_data,
-                                    sin_n, sin_n_q, float(a), cond, stations=stations))
+                                    sin_n, sin_n_q, cond.alpha, cond, stations=stations))
         return out

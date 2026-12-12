@@ -772,7 +772,7 @@ class LatticeSolver(BaseSolver):
                 ae_strip[surf.strips] = sw.alpha_eff
             polar = polar_stats(limits, cl_strip, ae_strip)
         trust_inputs = dict(
-            AR=totals.AR,
+            AR=lattice.geom_cache.get("main_aspect_ratio", totals.AR),
             surfaces=None,
             condition=condition,
             spanwise_list=loads.spanwise,

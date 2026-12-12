@@ -1396,8 +1396,9 @@ class SolverSettings:
         and its factorized systems of the last solves
         (:mod:`ventorum.panel3d.cache`), so that a repeated solve of the same
         geometry with the same mesh settings skips the setup and, for a
-        known configuration, the factorization. The results are the same
-        bits as without the cache. False builds everything again for each
+        known configuration, the factorization. In ground effect, reuse of
+        a factorization can change the solution by round-off when the solver
+        uses GMRES in place of a direct solve. False builds everything again for each
         solve. ``ventorum.panel3d.clear_cache()`` frees the cache. The other
         solvers ignore it.
     panel_ground_solver : str
@@ -1567,6 +1568,10 @@ class SpanwiseResult:
         and the Trefftz plane stay along the free stream).
     alpha_eff, alpha_i : numpy.ndarray
         Effective and induced angle of attack of each strip [rad].
+        On a lattice strip with a mean line, both angles use the polar
+        zero-lift angle ``alpha_L0`` [rad]. The mean line sets the boundary
+        condition. A change of the polar zero-lift angle can thus change
+        these angles with no change of circulation.
     local_lift : numpy.ndarray
         Lift per unit span [N/m]. On a lattice strip it is
         ``rho |U_qc| Gamma``, with the same onset ``U_qc`` as ``Cl``, so
@@ -1842,6 +1847,8 @@ class SolverResult:
 
     Attributes
     ----------
+    condition : FlightCondition or None
+        A copy of the solved condition for the moment axes and the summary.
     converged : bool
         True when the solver met its convergence rule. For the 3D panel
         solver with the "morino" Kutta option there is no iteration: True
@@ -1883,6 +1890,11 @@ class SolverResult:
     #: (solver objects: the cached lattice, the loads and the ground plane).
     SHARED_DETAILS: ClassVar[tuple[str, ...]] = ("lattice", "loads", "ground")
 
+    def __post_init__(self) -> None:
+        """Keep the solved condition when the caller uses the input again."""
+        if self.condition is not None:
+            self.condition = self.condition.clone()
+
     def clone(self) -> SolverResult:
         """Return a copy that shares no mutable data with this result.
 
@@ -1912,7 +1924,7 @@ class SolverResult:
             iterations=self.iterations,
             residual_history=list(self.residual_history),
             fourier_coefficients=self.fourier_coefficients.copy() if self.fourier_coefficients is not None else None,
-            condition=self.condition.clone() if self.condition is not None else None,
+            condition=self.condition,
             execution_time=self.execution_time,
             symmetry_used=self.symmetry_used,
             details={},

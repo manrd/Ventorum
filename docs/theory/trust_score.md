@@ -35,6 +35,11 @@ Messages. When $kE$ is 2 % or more, the result gets a warning with the predicted
 
 Limits. $kE$ is a probable bound of the error against a converged inviscid solution of the same method family, in attached flow. It does not include the model error of potential flow (viscous effects, separation, compressibility); the caps handle the limits of the envelope. The model holds for the kind of cases of the study.
 
+For the lattice and Fourier solvers, the aspect ratio for trust uses
+the projected span squared divided by the projected area of the main
+wing, including its mirror copies. User values of `b_ref` and `S_ref`
+still set the reported aspect ratio and the coefficient references.
+
 ## Rules
 
 `ventorum.core.trust.evaluate_aerodynamic_trust` applies the error model and these rules.
@@ -44,7 +49,7 @@ Limits. $kE$ is a probable bound of the error against a converged inviscid solut
 | `error_model` | lifting line, vortex lattice, 3D panel method | The calibrated error model (see above): $1 - \text{score}(kE)$. It replaced the former rules of the aspect ratio and of the sweep of the lifting line, the slender-wing rule of the vortex lattice, the penalty of the coarse spanwise mesh, the penalty of "chordwise panels longer than the ground gap", the chordwise-count rule of the 3D panel method and the penalty of its elongated-panel rule | this chapter |
 | `aspect_ratio` | all | Cap: a non-positive or undefined aspect ratio gives the full penalty | |
 | `stall_proximity` | all | Cap: linear sections have no stall. With tabulated polars, each polar gives its own lift limit and stall angle. The fixed limits apply only to strips without a polar stall limit for their lift sign | [Numerical lifting line](numerical_lifting_line.md) |
-| `polar_range` | tabulated polars | Cap: a section angle outside the table uses the end values of the table | [Numerical lifting line](numerical_lifting_line.md) |
+| `polar_range` | tabulated polars | An effective angle lies outside the table. Table lookups use the end values. The Fourier solver extrapolates its fitted lift law. | [Numerical lifting line](numerical_lifting_line.md) |
 | `side_edge_vortex` | vortex lattice | Cap: a wing of low aspect ratio at high angle of attack gets side-edge vortex lift, which potential flow does not model (Lamar 1974) | [Vortex-lattice method](vortex_lattice.md) |
 | `compressibility` | all | Cap: the methods are incompressible. The Mach number uses the speed of sound of the ISA atmosphere at the given air density. When a stated Mach number and V_inf/a differ by more than 0.05, the larger of the two is rated | [Conventions](conventions.md) |
 | `ground_proximity` | all in ground effect | Cap: thickness and viscous effects grow at small $h_\text{min}/c$ (penalty 0.20 below 0.3, 0.45 below 0.1). Chordwise panels longer than the gap (vortex lattice, 3D panel method) give a warning without a penalty; the ground term of the error model rates them for the vortex lattice | [Ground effect](ground_effect.md) |

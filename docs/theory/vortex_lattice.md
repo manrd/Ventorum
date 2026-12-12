@@ -49,6 +49,8 @@ Derivation of the shift: consider one panel of chord $c$ in two-dimensional flow
 
 ### Camber
 
+The lattice checks each supplied `WingSection.shape` with `AirfoilShape.validate()`. A point array must give both surfaces in Selig order with an interior leading edge. The lattice cache uses the coordinates, so a change of the points in a file changes the key.
+
 When all defining sections give `WingSection.shape` and the vortex lattice has more than one chordwise panel, it uses the section mean lines. The shape is normalized to the chord from the leading edge to the trailing-edge midpoint. The mean-line height $z_c(\xi)$ [chord units] is the mean of the two surface ordinates at the same chord fraction. Heights at a fixed chord fraction are interpolated linearly between the defining spanwise sections.
 
 The bound-vortex endpoints and the control points move from their chord-plane positions to
@@ -93,7 +95,7 @@ A surface with a missing section shape retains the zero-lift-line approximation 
 
 At a joined edge, each distinct incident edge contributes its camber offset to one arithmetic mean. Vortex endpoints and the hinge line use that shared offset. A difference above the lower geometric join tolerance adds a warning. The mean changes the offset only; the chord reference points keep the existing join rule. Node displacements change the chord length and the local frame before the offset is applied. The control-point offset uses the chord at its span station.
 
-Mean-line camber offsets carry through the adjoint gradient chains (`nodes`, `planform`, `controls`) just like geometric flaps. The section pitching moment $C_{m0}$ is dropped on cambered strips because the camber line carries it. Surfaces where all sections have a shape given refuse the `sections` input with `GradientScopeError` until section shapes admit shape derivatives. Node and planform gradients remain available for the turned-normal fallback and for one-panel lattices. Their checks compare with differences of production results.
+Mean-line camber offsets carry through the adjoint gradient chains (`nodes`, `planform`, `controls`) just like geometric flaps. A flat mean line also sets the boundary condition and replaces the polar pitching moment. The planform derivatives of lift and moment with respect to the polar zero-lift angle are then zero. Surfaces where all sections have a shape given refuse the `sections` input with `GradientScopeError` until section shapes admit shape derivatives. Node and planform gradients remain available for the turned-normal fallback and for one-panel lattices. Their checks compare with differences of production results.
 
 The mean-surface and lumped-vortex models follow J. Katz and A. Plotkin (2001). C. Coulliette and A. Plotkin (1996) apply discrete vortices on a real camber line in ground effect. The mean-plane approximation has additional limits near the ground (S. E. Widnall and T. M. Barrows, 1970). The independent two-dimensional reference in `ventorum.reference.cambered_plate` solves both the image-reduced system and an explicit two-plate system.
 
