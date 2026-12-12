@@ -61,6 +61,9 @@ a minor version can change a public interface.
 
 ### Added
 
+- Set `decambering="two_variable"` in `solve_viscous` to match section lift
+  and quarter-chord moment with the vortex lattice or the lifting line.
+  The default still matches lift only.
 - Agent flight conditions accept optional `mach` where the Python path accepts it.
   The solver correction, trust rating, scope refusal and speed mismatch note follow
   Python. Tools without Mach support keep a refusal that states the reason.
@@ -122,6 +125,9 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The steady viscous coupling now warns that the post-stall solution can
+  depend on the starting angles. It no longer recommends a change to the
+  nonlinear lifting line. All trust penalties stay the same.
 - Reject unknown Ventorum-2D polar options before checking their values.
   Only the flap solver accepts the continuation step.
 - Accept `double` and `float` again as batch precision names for float64 and float32.

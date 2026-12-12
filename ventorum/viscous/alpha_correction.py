@@ -6,11 +6,14 @@ two-dimensional section polars: the vortex-lattice method
 (``model="vlm"``), the linear lifting line (``model="llt"``) and the 3D
 panel method of the thick surface (``model="panel3d"``, strip lift from
 the surface pressure). The nonlinear lifting line is not a model of this
-coupling: it reads the section polars itself. One
+coupling: it reads the section polars itself. By default, one
 correction angle ``delta_j`` [rad] per spanwise strip changes the
 right-hand side of that strip (a uniform change of its section angle of
 attack: the onset turns about the span axis ``n x c`` of the strip, in
 the plane of its 2D section).
+For the lattice solvers, two-variable decambering also matches the
+quarter-chord moment (Mukherjee and Gopalarathnam 2006). It uses a
+linear camber slope (Glauert 1926) as the second mode.
 The system matrix does not change, so its LU factorization is reused in
 every iteration, for the response matrix of the corrections, for the
 second branch of a post-stall case and for every condition of a sweep
@@ -47,10 +50,10 @@ polar flap (hinge ``x_h`` [-], deflection ``phi_j`` [rad]) and, when the
 polar holds the ground height, the ground factor ``kappa_j`` of the flap
 shift from a converged 2D discrete-vortex section with images (1 in free
 air). The target lift is
-``cl_target = cl_visc(alpha_v) - a_j (alpha0_j - alpha0_TA,j)``. A polar
-that equals thin-airfoil theory then gives zero correction at any
-chordwise panel count, and the coupled result equals the inviscid lattice
-at the same panel count (the reference that the owner chose). Strips
+``cl_target = cl_visc(alpha_v) - a_j (alpha0_j - alpha0_TA,j)``. In the
+one-variable model a thin-airfoil polar then gives zero correction at
+any chordwise panel count. The two-variable model also requires the
+moment residual to vanish for this identity to hold. Strips
 without a deflected control and the lifting line (whose strip airfoil
 already has the Glauert shift) have ``alpha0_TA,j = alpha0_j``: no change.
 
@@ -82,7 +85,7 @@ the residual reads ``Cl``. The reported loads are the Kutta-Joukowski
 forces of the lattice with the local velocity, images included: the force
 on the wing.
 
-Residual and Newton iteration::
+Residual and Newton iteration for the one-variable model::
 
     cl_inv(delta) = cl_inv(0) - D delta
     alpha_v(delta) = alpha0 + cl_inv(delta) / a + delta
@@ -637,12 +640,15 @@ class _StripPolars:
         condition: FlightCondition,
         ground: GroundPlane | None,
         speed: np.ndarray | None = None,
+        require_cm: bool = False,
     ) -> tuple[list[Any], np.ndarray, np.ndarray]:
         """Return the polar of each strip, the flags "polar uses the height" and the strip h/c [-].
 
         The Reynolds number of a strip uses the speed ``condition.V_inf``
         [m/s], or ``speed[i]`` [m/s] of strip ``strips[i]`` when *speed* is
         given (the local onset speed with body rates).
+        With ``require_cm``, check for base moment data before the flap
+        shift can supply a constant flap moment on its own.
 
         A strip whose span axis is steeper than :data:`STEEP_STRIP_LIMIT_DEG`
         to the ground plane does not read a polar in ground effect: a source
@@ -710,6 +716,8 @@ class _StripPolars:
                 self._last_dropped[ident] = dropped
                 self._polar_counts[ident] = self._polar_counts.get(ident, 0) + 1
             elif isinstance(cand, (TabulatedAirfoil, LinearAirfoil)):
+                if require_cm and isinstance(cand, TabulatedAirfoil) and cand.Cm_data is None:
+                    raise ValueError(f"Two-variable decambering needs Cm data on strip {s}.")
                 if flap_deg == 0.0:
                     out[i] = cand
                 else:
@@ -921,7 +929,8 @@ def _vlm_section_lines(
     strips: np.ndarray,
     ground: GroundPlane | None,
     with_images: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
+    flap_cm: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return the lift slope [1/rad] and zero-lift angle [rad] of each VLM strip section.
 
     The chordwise bound vortices and control points of the strip form a 2D
@@ -932,6 +941,8 @@ def _vlm_section_lines(
     ``a = 2 sum(Gamma_alpha) / c`` and the zero-lift angle is
     ``alpha0 = -sum(Gamma_theta) / sum(Gamma_alpha)``. With
     ``with_images`` the section has its image vortices in the ground plane.
+    If supplied, fill ``flap_cm`` with the change in the quarter-chord
+    moment coefficient [-] at zero incidence due to the flap.
 
     Returns
     -------
@@ -993,6 +1004,10 @@ def _vlm_section_lines(
         else:
             nb_clean = lattice.normal_bc_strip[s]
             clean_out[i] = float(np.arctan2(-(nb_clean @ cdir), nb_clean @ nrm))
+        if flap_cm is not None:
+            g_clean = g[:, 2] if on_mean_line else -clean_out[i] * g[:, 0]
+            chord = float(lattice.chord[s])
+            flap_cm[i] = -2.0 / chord * ((xq / chord - 0.25) @ (g[:, 1] - g_clean))
     return a_out, a0_out, clean_out
 
 
@@ -1273,10 +1288,11 @@ class _Factorization:
 
 def _not_converged_note(sol: dict, max_iter: int, tol: float) -> str:
     """Return the warning text of a coupling that did not converge."""
+    coefficient = "Cl or Cm" if "delta2" in sol else "Cl"
     return (
         f"The alpha-correction coupling did not converge in "
         f"{sol.get('primary_iterations', len(sol['hist']) - 1)} iterations "
-        f"(largest strip Cl residual {sol['hist'][-1]:.2e}, tolerance {tol:.1e}). "
+        f"(largest strip {coefficient} residual {sol['hist'][-1]:.2e}, tolerance {tol:.1e}). "
         "The result is not reliable; no branch search was run."
     )
 
@@ -1401,6 +1417,79 @@ def _uses_circulation_lift(polars: Sequence[Any], uses_height: np.ndarray) -> np
     )
 
 
+def _chord_position(lattice: VortexLattice, panels: np.ndarray, points: np.ndarray) -> np.ndarray:
+    """Return x/c [-] of panel points [m] along each strip chord."""
+    s = lattice.panel_strip[panels]
+    le = 0.5 * (lattice.le_left[s] + lattice.le_right[s])
+    return np.sum((points - le) * lattice.chord_dir[s], axis=1) / lattice.chord[s]
+
+
+def _two_mode_response(
+    lattice: VortexLattice,
+    panels: np.ndarray,
+    strips: np.ndarray,
+    gamma0: np.ndarray,
+    G: np.ndarray,
+    scale: np.ndarray,
+    cl0: np.ndarray,
+    D: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the strip Cl and Cm intercepts [-] and negative derivatives [1/rad].
+
+    Mukherjee and Gopalarathnam (2006) match lift and quarter-chord
+    moment. For a resolved chord, integrate each bound vortex with its
+    moment arm. In section mode the first variable is the zero-lift
+    shift [rad]. Glauert's linear camber slope gives a quarter-chord
+    moment increment of pi/8 per radian of the second variable.
+    The columns of G give the change in circulation [m^2/s] per
+    radian. The scale is twice the inverse of speed times chord [s/m^2].
+    """
+    if lattice.n_chord == 1:
+        n = len(strips)
+        zeros = np.zeros_like(D)
+        return np.r_[cl0, lattice.Cm0[strips]], np.block([[D, zeros], [zeros, -np.pi / 8 * np.eye(n)]])
+
+    midpoint = 0.5 * (lattice.a[panels] + lattice.b[panels])
+    arm = _chord_position(lattice, panels, midpoint) - 0.25
+    cm0 = np.empty_like(cl0)
+    dm = np.empty_like(D)
+    panel_strip = lattice.panel_strip[panels]
+    for i, s in enumerate(strips):
+        mask = panel_strip == s
+        weight = scale[i] * arm[mask]
+        cm0[i] = -weight @ gamma0[mask]
+        dm[i] = weight @ G[mask]
+    return np.r_[cl0, cm0], np.vstack((D, dm))
+
+
+class _MomentLookup:
+    """Read each distinct moment polar once per iteration."""
+
+    def __init__(self, polars: Sequence[Any], strips: np.ndarray) -> None:
+        self.constant = np.zeros(len(polars))
+        groups = {}
+        for i, p in enumerate(polars):
+            if isinstance(p, LinearAirfoil):
+                self.constant[i] = p.Cm0
+            else:
+                if p.Cm_data is None:
+                    raise ValueError(f"Two-variable decambering needs Cm data on strip {strips[i]}.")
+                groups.setdefault(id(p), []).append(i)
+        self.groups = [(polars[idx[0]], np.asarray(idx)) for idx in groups.values()]
+
+    def __call__(self, alpha: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Return polar Cm [-] and its slope [1/rad] at the section angles [rad]."""
+        cm = self.constant.copy()
+        slope = np.zeros_like(cm)
+        for polar, idx in self.groups:
+            angles = alpha[idx]
+            cm[idx] = polar.Cm(angles)
+            knots = polar.tables()[0]
+            inside = (angles >= knots[0]) & (angles <= knots[-1])
+            slope[idx[inside]] = polar._pchip()["Cm"](angles[inside], nu=1)
+        return cm, slope
+
+
 def _solve_condition(
     solver: Any,
     model: str,
@@ -1416,6 +1505,7 @@ def _solve_condition(
     tol: float,
     relaxation: float,
     warned: set[str] | None = None,
+    two_variable: bool = False,
 ) -> SolverResult:
     """Solve one condition with the alpha-correction coupling."""
     t0 = time.perf_counter()
@@ -1454,6 +1544,12 @@ def _solve_condition(
             speed = None
             u_strip = _section_onset_derivative(direction, _strip_span_axes(lattice, strips))
             B = _rhs_derivative(lattice, model, umap, V_inf, u_strip, strips)
+        resolved = two_variable and lattice.n_chord > 1
+        if resolved:
+            # Linear camber slope at each collocation point (Glauert 1926).
+            panels = umap.unknown_panels
+            shape = _chord_position(lattice, panels, lattice.cp[panels]) - 0.5
+            B = np.hstack((B, shape[:, None] * B))
         G = scipy.linalg.lu_solve(lu, B)
         gamma0 = scipy.linalg.lu_solve(lu, rhs0)
 
@@ -1463,8 +1559,13 @@ def _solve_condition(
     cl0 = np.array([np.sum(gamma0[unk_strip == s]) for s in strips]) * scale
     # cl_inv(delta) = cl0 - D delta: a correction lowers the lift of the strips.
     D = -np.array([np.sum(G[unk_strip == s, :], axis=0) for s in strips]) * scale[:, None]
+    base = cl0
+    if two_variable:
+        base, D = _two_mode_response(lattice, umap.unknown_panels, strips, gamma0, G, scale, cl0, D)
 
-    polars, uses_height, h_over_c = resolver.resolve(lattice, strips, condition, ground, speed=speed)
+    polars, uses_height, h_over_c = resolver.resolve(
+        lattice, strips, condition, ground, speed=speed, require_cm=two_variable,
+    )
     # Circulation with circulation: a ground polar is read with its
     # circulation lift when it has one (see the module notes).
     use_circ = _uses_circulation_lift(polars, uses_height)
@@ -1488,7 +1589,8 @@ def _solve_condition(
                             notes.append(_THICK_GROUND_FLAP_NOTE)
                         break
     if model == "vlm":
-        a_sec, alpha0, alpha0_clean = _vlm_section_lines(lattice, strips, ground, uses_height)
+        flap_cm = np.empty(n_ind) if resolved else None
+        a_sec, alpha0, alpha0_clean = _vlm_section_lines(lattice, strips, ground, uses_height, flap_cm)
         if lattice.n_chord == 1:
             # Section mode already includes the Glauert shift in its normal.
             alpha0_ta = alpha0.copy()
@@ -1510,26 +1612,47 @@ def _solve_condition(
     # are those of the per-strip reads. The other strips read their polar.
     lookup = _LiftLookup(polars, use_circ)
     unhandled = np.flatnonzero(~lookup.handled)
+    if two_variable:
+        moment = _MomentLookup(polars, strips)
+        cm_offset = np.zeros(n_ind)
+        if resolved:
+            for i, s in enumerate(strips):
+                flap_deg, hinge = _strip_control(lattice, aircraft, int(s))
+                if flap_deg != 0.0 and hinge is not None:
+                    tau = flap_effectiveness(hinge)
+                    shift = (alpha0_clean[i] - alpha0_ta[i]) / tau if tau != 0.0 else 0.0
+                    cm_offset[i] = flap_cm[i] - flap_moment_derivative(hinge) * shift
+        # Both polar slopes multiply the same derivative of the lookup angle.
+        d_alpha = np.eye(n_ind, 2 * n_ind) - D[:n_ind] / a_sec[:, None]
 
     def evaluate(delta: np.ndarray):
-        cl_inv = cl0 - D @ delta
-        alpha_v = alpha0 + cl_inv / a_sec + delta
+        values = base - D @ delta
+        cl_inv = values[:n_ind]
+        alpha_v = alpha0 + cl_inv / a_sec + delta[:n_ind]
         cl_v, m = lookup(alpha_v)
         for i in unhandled:
             p, a = polars[i], alpha_v[i]
             cl_v[i] = float(p.Cl_circulation(a)) if use_circ[i] else float(section_cl(p, a))
             m[i] = float(p.Cl_circulation_slope(a)) if use_circ[i] else float(section_cl_slope(p, a))
-        return cl_inv - (cl_v - cl_offset), cl_inv, alpha_v, m
+        residual = cl_inv - (cl_v - cl_offset)
+        if two_variable:
+            cm_v, cm_slope = moment(alpha_v)
+            residual = np.r_[residual, values[n_ind:] - (cm_v + cm_offset)]
+            return residual, cm_slope, alpha_v, m
+        return residual, None, alpha_v, m
 
     def newton(start: np.ndarray):
         delta = start.copy()
-        r, cl_inv, alpha_v, m = evaluate(delta)
+        r, cm_slope, alpha_v, m = evaluate(delta)
         hist = [float(np.max(np.abs(r)))]
         conv = hist[-1] < tol
         it = 0
         while not conv and it < max_iter:
             it += 1
-            J = -(1.0 - (m / a_sec))[:, None] * D - np.diag(m)
+            if two_variable:
+                J = -D - np.vstack((m[:, None] * d_alpha, cm_slope[:, None] * d_alpha))
+            else:
+                J = -(1.0 - (m / a_sec))[:, None] * D - np.diag(m)
             f0 = 0.5 * float(r @ r)
             accepted = False
             try:
@@ -1542,7 +1665,7 @@ def _solve_condition(
                     trial = evaluate(delta + lam * step)
                     if 0.5 * float(trial[0] @ trial[0]) <= (1.0 - 1e-4 * lam) * f0:
                         delta = delta + lam * step
-                        r, cl_inv, alpha_v, m = trial
+                        r, cm_slope, alpha_v, m = trial
                         accepted = True
                         break
                     lam *= 0.5
@@ -1561,17 +1684,22 @@ def _solve_condition(
                     trial = evaluate(trial_delta)
                     if 0.5 * float(trial[0] @ trial[0]) < f0:
                         delta = trial_delta
-                        r, cl_inv, alpha_v, m = trial
+                        r, cm_slope, alpha_v, m = trial
                         accepted = True
                         break
             if not accepted:
                 break
             hist.append(float(np.max(np.abs(r))))
             conv = hist[-1] < tol
-        return {"delta": delta, "alpha_v": alpha_v, "m": m, "hist": hist, "converged": bool(conv)}
+        sol = {"delta": delta, "alpha_v": alpha_v, "m": m, "hist": hist, "converged": bool(conv)}
+        if two_variable:
+            sol["delta2"] = delta[n_ind:]
+            sol["cm"] = base[n_ind:] - D[n_ind:] @ delta
+            sol["cm_target"] = sol["cm"] - r[n_ind:]
+        return sol
 
-    start = np.zeros(n_ind)
-    if delta0 is not None and np.asarray(delta0).shape == (n_ind,):
+    start = np.zeros(D.shape[1])
+    if delta0 is not None and np.asarray(delta0).shape == start.shape:
         start = np.asarray(delta0, dtype=float).copy()
     primary = newton(start)
     gap_note = resolver.gap_note(primary["alpha_v"])
@@ -1587,9 +1715,12 @@ def _solve_condition(
         lattice, airfoils=list(lattice.airfoils),
         geom_cache={k: lattice.geom_cache[k] for k in keep if k in lattice.geom_cache}, kernel_cache=None,
     )
+    if resolved:
+        # The bound vortices now carry the whole section moment.
+        loads_lattice.geometric_camber = np.ones(lattice.n_strips, dtype=bool)
     for i, s in enumerate(strips):
         polar = polars[i]
-        if model == "vlm" and lattice.n_chord > 1:
+        if not two_variable and model == "vlm" and lattice.n_chord > 1:
             flap_deg, hinge = _strip_control(lattice, aircraft, int(s))
             if flap_deg != 0.0 and hinge is not None:
                 # Glauert (1927): add only the polar moment departure from
@@ -1615,9 +1746,20 @@ def _solve_condition(
         return out
 
     def loads_of(sol: dict):
-        gamma_unk = gamma0 + G @ sol["delta"]
+        gamma_unk = gamma0 + G @ sol["delta"][:G.shape[1]]
+        load_input = loads_lattice
+        if two_variable and not resolved:
+            # A single vortex has no moment arm. Apply the solved section
+            # couple, including on a branch that did not converge.
+            airfoils = []
+            for af, cm in zip(loads_lattice.airfoils, full(sol["cm"])):
+                if isinstance(af, LinearAirfoil):
+                    airfoils.append(dataclasses.replace(af, Cm0=float(cm)))
+                else:
+                    airfoils.append(dataclasses.replace(af, Cm_data=np.full_like(af.alpha, cm, dtype=float)))
+            load_input = dataclasses.replace(loads_lattice, airfoils=airfoils, geom_cache=loads_lattice.geom_cache.copy())
         return compute_loads(
-            loads_lattice, gamma_unk[umap.panel_column], condition, S_ref, b_ref, c_ref,
+            load_input, gamma_unk[umap.panel_column], condition, S_ref, b_ref, c_ref,
             ground=ground, ref_point=ref_point, alpha_eff_strip=full(sol["alpha_v"]), wake_dir=wd,
         ), gamma_unk
 
@@ -1629,8 +1771,8 @@ def _solve_condition(
         # The attached start moves towards attachment. Reverse both
         # directions at a negative stall.
         margin = np.radians(STALL_START_MARGIN_DEG)
-        up_shift = np.zeros(n_ind)
-        down_shift = np.zeros(n_ind)
+        up_shift = np.zeros_like(start)
+        down_shift = np.zeros_like(start)
         for i, p in enumerate(polars):
             a_v = float(primary["alpha_v"][i])
             negative = a_v < 0.0
@@ -1691,7 +1833,7 @@ def _solve_condition(
             converged=sol["converged"],
             n_panels=main_strips,
             max_sweep_rad=np.radians(sweep_deg),
-            solver_type="vlm" if model == "vlm" else "linear",
+            solver_type=solver_name,
             h_over_c=(h_min / c_ref) if (h_min is not None and c_ref) else None,
             te_clearance=trailing_edge_clearance(lattice, ground),
             n_chord=lattice.n_chord,
@@ -1736,7 +1878,7 @@ def _solve_condition(
             "gamma": gamma_unk[umap.panel_column],
             "wake_dir": wd,
             "ref_point": np.asarray(ref_point, dtype=float),
-            "delta": full(sol["delta"]),
+            "delta": full(sol["delta"][:n_ind]),
             "alpha_eff": full(sol["alpha_v"]),
             "alpha0_section": full(alpha0),
             "alpha0_thin_airfoil": full(alpha0_ta),
@@ -1752,6 +1894,11 @@ def _solve_condition(
             "viscous_iterations": len(sol["hist"]) - 1,
             "viscous_residual_history": list(sol["hist"]),
         }
+        if two_variable:
+            res.details.update(
+                delta2=full(sol["delta2"]), cm_inviscid=full(sol["cm"]),
+                cm_flap_offset=full(cm_offset), cm_viscous=full(sol["cm_target"]),
+            )
         return res
 
     result = make_result(primary, primary_loads, True)
@@ -1782,6 +1929,7 @@ def solve_viscous(
     polars: Any,
     *,
     model: Literal["vlm", "llt", "panel3d"] = "vlm",
+    decambering: Literal["one_variable", "two_variable"] = "one_variable",
     max_iter: int = 50,
     tol: float = 1e-6,
     relaxation: float = 1.0,
@@ -1816,10 +1964,15 @@ def solve_viscous(
     model : {"vlm", "llt", "panel3d"}
         Potential-flow solver. The panel method matches surface-pressure
         strip lift and also closes the pressure Kutta residual when selected.
+    decambering : {"one_variable", "two_variable"}
+        By default, match strip lift only. With ``"two_variable"``, also
+        match the polar quarter-chord moment. This requires section Cm
+        data and a lattice model (``"vlm"`` or ``"llt"``).
     max_iter : int
         Largest number of Newton iterations per condition.
     tol : float
-        Tolerance on the largest strip Cl residual [-].
+        Tolerance on the largest strip Cl residual [-] and, for two
+        variables, the largest strip Cm residual [-].
     relaxation : float
         Under-relaxation factor of the Newton step, in (0, 1]. Default 1.
 
@@ -1845,6 +1998,10 @@ def solve_viscous(
         solution), ``factorized`` (True when this condition needed a new
         factorization) and ``factorization_count`` (the number of LU
         factorizations of the system matrix in the whole call).
+        Two-variable results also give ``delta2`` [rad] (the linear
+        camber-slope coefficient), ``cm_inviscid`` and ``cm_viscous`` [-]
+        (the solved and target section moments), and ``cm_flap_offset``
+        [-] (the mesh flap increment minus the thin-airfoil increment).
 
     Notes
     -----
@@ -1871,9 +2028,10 @@ def solve_viscous(
     On a vortex-lattice strip with a deflected control the polar is read
     relative to its thin-airfoil model: the target lift is the polar lift
     minus ``lift_slope_section * (alpha0_section - alpha0_thin_airfoil)``.
-    A polar that follows thin-airfoil theory (slope 2 pi, Glauert flap
-    shift) then gives the inviscid vortex-lattice result at the same
-    chordwise panel count, not the mesh-converged flap effect.
+    In the default model, a polar that follows thin-airfoil theory
+    (slope 2 pi, Glauert flap shift) gives the inviscid vortex-lattice
+    lift at the same chordwise panel count. With two variables, the
+    moment correction can also change the lift of a swept wing.
 
     In ground effect the strip lift of the lattice is a circulation lift.
     A polar that holds the ground height is read with its circulation lift
@@ -1890,6 +2048,10 @@ def solve_viscous(
     model_str = str(model).lower()
     if model_str not in ("vlm", "llt", "panel3d"):
         raise ValueError(f"model must be 'vlm', 'llt' or 'panel3d', got {model!r}.")
+    if decambering not in ("one_variable", "two_variable"):
+        raise ValueError(f"decambering must be 'one_variable' or 'two_variable', got {decambering!r}.")
+    if model_str == "panel3d" and decambering == "two_variable":
+        raise ValueError("Two-variable decambering is not available for model='panel3d'.")
     if not 0.0 < float(relaxation) <= 1.0:
         raise ValueError(f"relaxation must lie in (0, 1], got {relaxation}.")
     if int(max_iter) < 0:
@@ -1930,6 +2092,7 @@ def solve_viscous(
             res = _solve_condition(
                 solver, model_str, aircraft_obj, cond_list[i], settings, resolver, fact, rp,
                 main_surface, delta, int(max_iter), float(tol), float(relaxation), warned,
+                decambering == "two_variable",
             )
             results[i] = res
             if res.converged:
@@ -1947,10 +2110,11 @@ def solve_viscous(
 def _independent(res: SolverResult) -> np.ndarray:
     """Return the corrections of the independent strips of a result."""
     lattice = res.details["lattice"]
-    delta = res.details["delta"]
-    if res.symmetry_used:
-        return np.asarray(delta[np.flatnonzero(lattice.strip_is_right)], dtype=float)
-    return np.asarray(delta, dtype=float)
+    idx = np.flatnonzero(lattice.strip_is_right) if res.symmetry_used else slice(None)
+    delta = np.asarray(res.details["delta"][idx], dtype=float)
+    if "delta2" in res.details:
+        return np.r_[delta, res.details["delta2"][idx]]
+    return delta
 
 
 def _panel_residual(x, velocity0, dv, speed, incidence, weights, area,
@@ -2548,7 +2712,7 @@ class _PanelCoupling:
             res.totals.trust = evaluate_aerodynamic_trust(
                 AR=self.lattice.geom_cache["main_aspect_ratio"], condition=res.condition, spanwise_list=res.spanwise,
                 CL=res.totals.CL, CDi=res.totals.CDi, CD_total=res.totals.CD_total,
-                converged=res.converged, n_panels=len(self.maps), solver_type="panel3d",
+                converged=res.converged, n_panels=len(self.maps), solver_type=res.solver_type,
                 n_chord=res.details["panel"]["n_chord"], mesh_stats=geometry.mesh_stats,
                 h_over_c=None if res.details["h_min"] is None else res.details["h_min"] / aircraft.c_ref,
                 notes=res.details["notes"], CD_nearfield=res.totals.CDi_nearfield,

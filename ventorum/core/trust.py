@@ -1928,6 +1928,7 @@ def _section_stall_outcome(
     linear_model: bool,
     polar: dict | None,
     fourier: bool = False,
+    viscous: bool = False,
 ) -> tuple[float, list[str], list[str]]:
     """Apply the steady section-stall rules to lift [-] and effective angle [deg].
 
@@ -1944,7 +1945,12 @@ def _section_stall_outcome(
         max_alpha_eff_deg = polar.get("fallback_max_alpha_eff_deg", max_alpha_eff_deg)
     if use_fixed and (max_local_cl > 1.55 or max_alpha_eff_deg > 16.0):
         stall_pen = 0.50 + 0.35 * min(1.0, max(0.0, (max_local_cl - 1.55) / 0.5))
-        if linear_model:
+        if viscous:
+            warnings.append(
+                f"Severe stall risk: peak section Cl={max_local_cl:.2f} (alpha_eff={max_alpha_eff_deg:.1f} deg). "
+                "The viscous coupling has no polar stall limit for some strips. Check the section data."
+            )
+        elif linear_model:
             warnings.append(
                 f"Severe stall risk: peak section Cl={max_local_cl:.2f} (alpha_eff={max_alpha_eff_deg:.1f} deg). "
                 "The linear section model has no stall and over-predicts lift here."
@@ -1967,7 +1973,12 @@ def _section_stall_outcome(
             stall_pen = max(stall_pen, 0.50 + 0.35 * min(1.0, max(0.0, (ratio - 1.0) / 0.3)))
             where = (f"{polar['n_past_stall']} of {polar['n_strips']} strips are past the stall of their "
                      f"polar (peak section Cl={polar['peak_cl']:.2f}, polar Cl_max={polar['cl_max_at_peak']:.2f})")
-            if linear_model:
+            if viscous:
+                warnings.append(
+                    f"Post-stall sections: {where}. The viscous coupling uses the section polars. "
+                    "The solution can depend on the starting angles and is not validated past stall."
+                )
+            elif linear_model:
                 model = ("The Fourier solver extrapolates the fitted linear lift law"
                          if fourier else "This solver uses the linear part of the polars")
                 warnings.append(f"Severe stall risk: {where}. {model} and over-predicts lift here.")
@@ -2302,9 +2313,13 @@ def _error_model_outcome(
     return error_score(k * error), tuple(m_warn), tuple(m_rec)
 
 
+_VISCOUS_BASE = {"viscous_llt": "linear", "viscous_vlm": "vlm", "viscous_panel3d": "panel3d"}
+
+
 def _trust_geometry(surfaces, max_sweep_rad, solver_type, taper, controls) -> tuple:
     """Return the solver, sweep [deg], taper [-] and control inputs [rad, -]."""
     solver = (solver_type or "linear").lower()
+    solver = _VISCOUS_BASE.get(solver, solver)
     max_sweep = 0.0
     if max_sweep_rad is not None:
         max_sweep = float(abs(max_sweep_rad))
@@ -2586,7 +2601,10 @@ def evaluate_aerodynamic_trust(
         model).
     solver_type : str, optional
         ``"vlm"``, ``"linear"``, ``"nonlinear"``, ``"fourier"`` or
-        ``"panel3d"``. If not given, the lifting-line rules are used.
+        ``"panel3d"``. The viscous coupling passes ``"viscous_vlm"``,
+        ``"viscous_llt"`` or ``"viscous_panel3d"`` for its stall messages.
+        Each uses the error model of its base solver. If not given, the
+        lifting-line rules are used.
     h_over_c : float, optional
         Smallest ground clearance divided by the reference chord.
     n_chord : int, optional
@@ -2891,7 +2909,7 @@ def _evaluate_aerodynamic_trust_case(
     linear_model = solver != "nonlinear"
     stall_pen, stall_warnings, stall_recommendations = _section_stall_outcome(
         max_local_cl, max_alpha_eff_deg, linear_model=linear_model, polar=polar,
-        fourier=solver == "fourier",
+        fourier=solver == "fourier", viscous=(solver_type or "").lower() in _VISCOUS_BASE,
     )
     warnings.extend(stall_warnings)
     recommendations.extend(stall_recommendations)
