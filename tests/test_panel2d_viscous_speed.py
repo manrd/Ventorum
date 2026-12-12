@@ -191,6 +191,26 @@ def test_cached_equation_lists_equal_a_new_build():
                 np.testing.assert_array_equal(da[key], db[key])
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_singular_trial_keeps_the_other_residual(device):
+    """A failed evaluation in a joint line search leaves the other case intact."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    setups = [_setup(alpha=a, n_points=81) for a in (0.0, 2.0)]
+    states = [vii.initial_state(s) for s in setups]
+    be = vii._Backend(torch, torch.device(device), torch.float32)
+    lists = vii._build_lists(setups, states)
+    x = be.arr(np.stack([st.x for st in states]))
+    ue = be.arr(np.stack([np.abs(vii._coupling_matrices(s, st)[0]) for s, st in zip(setups, states)]))
+    re = be.arr(np.array([s.re_l for s in setups]))
+    reference = vii._evaluate(be, lists, x, ue, re, False)[0]
+    assert torch.isfinite(reference[1]).all()
+    x[0, :, 1] = x[0, :, 0]
+    trial = vii._evaluate(be, lists, x, ue, re, False)[0]
+    assert not torch.isfinite(trial[0]).all()
+    assert torch.equal(trial[1], reference[1])
+
+
 @pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
 def test_device_equations_agree_with_the_reference(device, dtype):

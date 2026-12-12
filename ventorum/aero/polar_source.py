@@ -23,19 +23,29 @@ import hashlib
 import inspect
 import shutil
 from collections.abc import Sequence
+from numbers import Integral
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 
+from ventorum.aero import xfoil_runner
 from ventorum.aero.polar_cache import PolarCache
+from ventorum.aero.polar_source_v2d import gap_mask
 from ventorum.aero.xfoil_runner import (
+    _is_naca,
+    _run_xfoil as run_xfoil,
     check_flap,
     resolve_xfoil_executable,
-    run_xfoil,
     xfoil_version,
 )
+from ventorum.airfoil import AirfoilShape
 from ventorum.core.datatypes import TabulatedAirfoil
+from ventorum.core.errors import InputError
+from ventorum.panel2d.viscous import _check_viscous_inputs, _finite_real
+
+#: Change the key when a runner change can affect a polar.
+XFOIL_RUNNER_REVISION = 1
 
 #: Inputs of :func:`run_xfoil` that :meth:`XfoilPolarSource.polar` sets
 #: itself from its named arguments. They are not accepted as options.
@@ -58,7 +68,7 @@ _NAMED_INPUTS = frozenset(
 #: covers every input of the run.
 _RUN_XFOIL_OPTION_DEFAULTS: dict[str, Any] = {
     name: param.default
-    for name, param in inspect.signature(run_xfoil).parameters.items()
+    for name, param in inspect.signature(xfoil_runner.run_xfoil).parameters.items()
     if name not in _NAMED_INPUTS and param.default is not inspect.Parameter.empty
 }
 
@@ -86,7 +96,7 @@ class SectionPolarSource(Protocol):
 
     def polar(
         self,
-        section: str | np.ndarray,
+        section: str | Path | np.ndarray,
         Re: float,
         alphas_deg: Sequence[float] | np.ndarray,
         *,
@@ -98,16 +108,19 @@ class SectionPolarSource(Protocol):
 
         Parameters
         ----------
-        section : str or np.ndarray
-            A NACA name (for example ``"naca 0012"``) or points (N, 2) in
+        section : str, Path or np.ndarray
+            A NACA name (for example ``"naca 0012"``), a coordinate file
+            path for sources that accept it, or points (N, 2) in
             Selig order: from the trailing edge along the upper surface to
             the leading edge, then along the lower surface back to the
-            trailing edge.
+            trailing edge. Sources translate the points to put the leading
+            edge at the origin and scale them to unit chord. They do not
+            rotate the section (see AirfoilShape.to_unit_chord).
         Re : float
             Reynolds number [-].
         alphas_deg : sequence of float
-            Requested angles of attack [deg]. The returned polar covers this
-            range; intermediate angles come from its interpolation.
+            Requested angles of attack [deg]. The polar keeps the solved
+            angles. It marks intervals that span missing angles.
         mach : float
             Mach number [-].
         flap : tuple or None
@@ -152,8 +165,8 @@ class XfoilPolarSource:
     coordinate file, its path and the sha256 of its bytes), the Reynolds
     number, the Mach number, the flap, the angle grid, every
     :func:`run_xfoil` option, the resolved path of the executable that runs
-    the case, and its version line. The version is read for the executable of each
-    call, so a call with another executable never reads a polar of the
+    the case, its version line and the runner revision. Each call checks
+    the version, so a call with another executable never reads a polar of the
     first one. When the version of the executable is unknown (XFOIL does
     not start or prints no version line), the cache is not used for that
     call.
@@ -170,12 +183,12 @@ class XfoilPolarSource:
             raise TypeError(
                 f"cache must be True, False, None or a PolarCache, got {cache!r}."
             )
-        self._check_option_names(xfoil_options)
+        self._check_options(xfoil_options)
         self._xfoil_options = dict(xfoil_options)
 
     @staticmethod
-    def _check_option_names(options: dict[str, object]) -> None:
-        """Refuse option names that are named inputs or unknown to run_xfoil."""
+    def _check_options(options: dict[str, object]) -> None:
+        """Check the names and values before a version probe or a solve."""
         clash = _NAMED_INPUTS & set(options)
         if clash:
             raise ValueError(
@@ -188,6 +201,12 @@ class XfoilPolarSource:
                 f"Unknown XFOIL option(s) {sorted(unknown)}; allowed: "
                 f"{sorted(_RUN_XFOIL_OPTION_DEFAULTS)}."
             )
+        panels = options.get("n_panels")
+        if panels is not None and (not isinstance(panels, Integral) or panels < 2):
+            raise ValueError(f"n_panels must be an integer of at least 2, got {panels!r}.")
+        _check_viscous_inputs(ncrit=options.get("ncrit", 9.0),
+                              xtr=(options.get("xtr_top", 1.0), options.get("xtr_bottom", 1.0)),
+                              max_iter=options.get("max_iter", 150))
 
     def effective_options(self, **options: object) -> dict[str, Any]:
         """Return every :func:`run_xfoil` option that a call would use.
@@ -203,7 +222,7 @@ class XfoilPolarSource:
             The function defaults, then the constructor options, then
             *options*. The sweep default of the source is ``"from_zero"``.
         """
-        self._check_option_names(options)
+        self._check_options(options)
         settings: dict[str, Any] = dict(_RUN_XFOIL_OPTION_DEFAULTS)
         settings["sweep"] = SOURCE_DEFAULT_SWEEP
         settings.update(self._xfoil_options)
@@ -231,7 +250,7 @@ class XfoilPolarSource:
         """
         settings = self.effective_options(**options)
         exe = resolve_xfoil_executable(settings.get("executable"))
-        opts = {k: v for k, v in settings.items() if k != "executable"}
+        opts = {k: _json_value(v) for k, v in settings.items() if k != "executable"}
         return {
             "source": type(self).__name__,
             "options": opts,
@@ -240,7 +259,7 @@ class XfoilPolarSource:
 
     def polar(
         self,
-        section: str | np.ndarray,
+        section: str | Path | np.ndarray,
         Re: float,
         alphas_deg: Sequence[float] | np.ndarray,
         *,
@@ -252,20 +271,23 @@ class XfoilPolarSource:
 
         Parameters
         ----------
-        section : str or np.ndarray
+        section : str, Path or np.ndarray
             A NACA name (for example ``"naca 0012"``), the path of a
             coordinate file for the XFOIL LOAD command, or points (N, 2) in
-            Selig order. The cache key of a NACA name is the name in lower
-            case; the key of a file is its path as given and the sha256 of
-            its bytes (a file that cannot be read is not cached).
+            Selig order. The source maps the points to unit chord without
+            rotation. It copies a file as given. The cache key uses the
+            lower-case NACA name or the file path and the sha256 of its
+            bytes. The file must be readable.
         Re : float
             Reynolds number [-].
         alphas_deg : sequence of float
-            Requested angles of attack [deg]. XFOIL runs a uniform sweep
-            from the smallest to the largest value; the returned polar
-            covers that range and interpolates between its points.
+            Requested angles of attack [deg]. The default sweep runs from
+            zero outwards on each side. A linear sweep runs in ascending
+            order. A uniform grid that includes zero uses ASEQ. Other
+            grids use one ALFA command per distinct angle. The source
+            matches printed angles to the requests within 0.0005 deg.
         mach : float
-            Mach number [-].
+            Mach number [-] in [0, 1).
         flap : tuple or None
             ``(x_hinge, y_hinge, deflection_deg)``: hinge position as a
             fraction of the chord [-], hinge height as a fraction of the
@@ -282,27 +304,34 @@ class XfoilPolarSource:
             The section polar over the requested range.
         """
         settings = self.effective_options(**options)
+        if not _finite_real(Re) or Re <= 0:
+            raise ValueError(f"Re must be finite and positive, got {Re!r}.")
+        if not _finite_real(mach) or not 0 <= mach < 1:
+            raise ValueError(f"mach must be finite and in [0, 1), got {mach!r}.")
         alphas = np.atleast_1d(np.asarray(alphas_deg, dtype=float))
+        if alphas.ndim != 1:
+            raise ValueError(f"alphas_deg must be one-dimensional, got shape {alphas.shape}.")
         if alphas.size == 0:
             raise ValueError("alphas_deg must hold at least one angle [deg].")
         if not np.all(np.isfinite(alphas)):
             raise ValueError("alphas_deg must hold finite values only.")
         flap_tuple = check_flap(flap)
         use_cache = self._cache is not None
-        if isinstance(section, str):
-            airfoil = section
+        if isinstance(section, (str, Path)):
+            airfoil = str(section)
             coordinates = None
-            if section.lower().startswith("naca"):
+            if isinstance(section, str) and _is_naca(section):
                 key_section: object = section.strip().lower()
             else:
                 # A coordinate file: the key holds the path as given and
                 # the sha256 of the file bytes, so an edited file misses.
                 try:
                     digest = hashlib.sha256(Path(section).read_bytes()).hexdigest()
-                except OSError:
-                    use_cache = False
-                    digest = None
-                key_section = {"file": section, "sha256": digest}
+                except FileNotFoundError:
+                    raise
+                except OSError as exc:
+                    raise InputError(f"Cannot read coordinate file {section}: {exc}") from exc
+                key_section = {"file": str(section), "sha256": digest}
         else:
             coordinates = np.asarray(section, dtype=float)
             if coordinates.ndim != 2 or coordinates.shape[1] != 2:
@@ -311,6 +340,7 @@ class XfoilPolarSource:
                     f"got {coordinates.shape}."
                 )
             airfoil = "coordinates"
+            coordinates = AirfoilShape(coords=coordinates).to_unit_chord().coords
             key_section = [
                 [round(float(v), 9) for v in row] for row in coordinates
             ]
@@ -324,6 +354,7 @@ class XfoilPolarSource:
             if version != "unknown":
                 payload = {
                     "source": type(self).__name__,
+                    "runner_revision": XFOIL_RUNNER_REVISION,
                     "section": key_section,
                     "Re": float(Re),
                     "mach": float(mach),
@@ -340,6 +371,7 @@ class XfoilPolarSource:
                 }
                 hit = self._cache.get(payload)
                 if hit is not None:
+                    hit.gap_mask = gap_mask(uniq, np.degrees(hit.alpha))
                     return hit
         polar = run_xfoil(
             airfoil,
@@ -347,11 +379,13 @@ class XfoilPolarSource:
             lo,
             hi,
             step,
-            mach=mach,
+            requested=uniq,
+            mach=float(mach),
             flap=flap_tuple,
             coordinates=coordinates,
             **settings,
         )
+        polar.gap_mask = gap_mask(uniq, np.degrees(polar.alpha))
         if payload is not None and self._cache is not None:
             self._cache.put(payload, polar)
         return polar

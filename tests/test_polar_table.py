@@ -464,6 +464,61 @@ def test_from_npz_rejects_bad_input(tmp_path):
         PolarTable.from_npz(wrong)
 
 
+@pytest.mark.parametrize("defect", ["empty", "truncated", "npy", "metadata", "axis"])
+def test_bad_archive_names_the_file(tmp_path, defect):
+    path = _std_table(workers=1).to_npz(tmp_path / "bad_table.npz")
+    if defect == "empty":
+        path.write_bytes(b"")
+    elif defect == "truncated":
+        path.write_bytes(path.read_bytes()[:-10])
+    elif defect == "npy":
+        with path.open("wb") as stream:
+            np.save(stream, np.zeros(1))
+    else:
+        with np.load(path, allow_pickle=False) as stored:
+            data = dict(stored)
+        if defect == "metadata":
+            data["source_info"] = "null"
+        else:
+            data["Re"] = data["Re"][::-1]
+        np.savez(path, **data)
+    with pytest.raises(ValueError, match=path.name):
+        PolarTable.from_npz(path)
+
+
+def test_source_info_uses_plain_json_values(tmp_path):
+    import json
+
+    class Source(_AnalyticSource):
+        def describe(self):
+            return {"options": {"count": np.int64(30), "inputs": (np.float32(0.5), np.array([1, 2]))}}
+
+    table = _std_table(source=Source(), x_hinge=np.float32(0.75), workers=1)
+    info = table.source_info
+    assert info["options"]["inputs"] == [0.5, [1, 2]]
+    assert json.loads(json.dumps(info, allow_nan=False)) == info
+    assert PolarTable.from_npz(table.to_npz(tmp_path / "polar.npz")).source_info == info
+
+
+@pytest.mark.parametrize("axis", ["Re_values", "flap_deg", "alpha_deg", "h_over_c"])
+def test_build_refuses_matrix_axes_before_the_first_call(axis):
+    source = _AnalyticSource()
+    source.supports_ground = True
+    with pytest.raises(ValueError, match=axis):
+        _std_table(source=source, workers=1, **{axis: [[1.0, 2.0]]})
+    assert not source.calls
+
+
+@pytest.mark.parametrize("value", [None, object()])
+def test_build_refuses_invalid_source_results(value):
+    class Source(_AnalyticSource):
+        def polar(self, *args, **kwargs):
+            return value
+
+    with pytest.raises(TypeError, match="TabulatedAirfoil"):
+        _std_table(source=Source(), workers=1)
+
+
 def test_table_rejects_bad_axes():
     good = {
         "Re": np.array([5e5, 1e6]),
@@ -530,6 +585,7 @@ def test_xfoil_table_covers_range_and_shows_flap_and_reynolds_effects():
         list(range(-2, 9)),
         flap_deg=[0.0, 10.0],
         x_hinge=0.75,
+        workers=2,
     )
     cov = table.coverage()
     assert cov.shape == (2, 2)
@@ -540,6 +596,10 @@ def test_xfoil_table_covers_range_and_shows_flap_and_reynolds_effects():
     cd_low = table.at(5e5, 0.0).Cd(np.radians(2.0))
     cd_high = table.at(1e6, 0.0).Cd(np.radians(2.0))
     assert float(cd_low) > float(cd_high)
+    angles = [-2 / 3, 0.0, 1 / 3, 1.5]
+    fractional = build_polar_table(source, "naca 0012", [1e6], angles, workers=1)
+    np.testing.assert_array_equal(fractional.alpha_deg, angles)
+    assert np.isfinite(fractional.Cl).all()
 
 
 class _AnalyticGroundSource(_AnalyticSource):

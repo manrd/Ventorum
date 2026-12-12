@@ -86,7 +86,8 @@ def test_xfoil_cache_separates_executable_paths(tmp_path, monkeypatch):
     assert len(calls) == 2
 
 
-@pytest.mark.parametrize("angles", [[1.0, 3.0, 5.0], [-5.0, -3.0, -1.0], [-3.0, 1.0, 5.0], [0.3], [0.0, 1.5, 4.0]])
+@pytest.mark.parametrize("angles", [[1.0, 3.0, 5.0], [-5.0, -3.0, -1.0], [-3.0, 1.0, 5.0], [0.3], [0.0, 1.5, 4.0],
+                                   [-2 / 3, 0.0, 2 / 3], [-1.5, -0.5, 0.5, 1.5]])
 def test_xfoil_from_zero_includes_end_angles(angles, monkeypatch):
     def start(exe, commands, timeout, check):
         polar_path = Path(commands[commands.index("pacc") + 1])
@@ -94,7 +95,8 @@ def test_xfoil_from_zero_includes_end_angles(angles, monkeypatch):
         for command in commands:
             if command.startswith("aseq "):
                 lo, hi, step = map(float, command.split()[1:])
-                count = int(np.floor((hi - lo) / step + 1e-9)) + 1
+                # XFOIL 6.99 can pass the end angle on an incomplete step.
+                count = int(np.ceil((hi - lo) / step - 1e-9)) + 1
                 points.extend(lo + np.arange(count) * step)
             elif command.startswith("alfa "):
                 points.append(float(command.split()[1]))
@@ -104,7 +106,7 @@ def test_xfoil_from_zero_includes_end_angles(angles, monkeypatch):
             " alpha CL CD CDp CM Top_Xtr Bot_Xtr",
             " ------ -------- --------- --------- -------- -------- --------",
         ]
-        lines.extend(f" {a:.6f} {0.11*a:.6f} 0.006 0.001 -0.05 0.5 0.5" for a in points)
+        lines.extend(f" {a:.3f} {0.11*a:.6f} 0.006 0.001 -0.05 0.5 0.5" for a in points)
         polar_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return SimpleNamespace(returncode=0, stdout="XFOIL Version 6.99\n G raphics-enable flag: F\n", stderr="")
 
@@ -112,6 +114,8 @@ def test_xfoil_from_zero_includes_end_angles(angles, monkeypatch):
     source = polar_source.XfoilPolarSource(cache=False, executable="mock_xfoil")
     polar = source.polar("naca 0012", 1e6, angles)
     np.testing.assert_allclose(np.degrees(polar.alpha)[[0, -1]], [min(angles), max(angles)], atol=1e-6)
+    np.testing.assert_array_equal(polar.alpha, np.radians(angles))
+    np.testing.assert_allclose(polar.Cl_data, 0.11 * np.array(angles), rtol=0, atol=5e-7)
 
 
 @pytest.mark.parametrize("re,kwargs", [(1.0, {}), (0.5, {}), (1e6, {"roughness": 0.5, "length": 0.01})])

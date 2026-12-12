@@ -459,16 +459,14 @@ def _forced_interval(setup: CaseSetup, side: int, nodes_idx):
     for j in range(j0, len(x) - 1):
         if x[j] < xf <= x[j + 1]:
             return j, (xf - x[j]) / (x[j + 1] - x[j])
-    warned = setup.__dict__.setdefault("_xtr_warned", set())
+    warned = setup.__dict__.setdefault("_xtr_warned", {})
     if side not in warned:
-        warned.add(side)
-        warnings.warn(
+        warned[side] = (
             f"Forced transition at x/c = {xf:.6g} on the {('upper', 'lower')[side]} side is downstream of the "
             f"last station of that side (x/c = {float(x[-1]):.6g}). The forced point is not used: that side "
-            f"has free transition.",
-            UserWarning,
-            stacklevel=2,
+            "has free transition."
         )
+        warnings.warn(warned[side], UserWarning, stacklevel=2)
     return None, 2.0
 
 
@@ -802,6 +800,28 @@ def _host_float64(be: _Backend) -> bool:
     return be.device is not None and be.xp.device(be.device).type == "cpu" and be.dtype == be.xp.float64
 
 
+def _trial_residuals(flat, Xd, UE, re_b, R):
+    """Fill the residuals. Refuse only the trials that divide by zero."""
+    try:
+        _vnb.evaluate_residuals(*flat, Xd, UE, re_b, R)
+    except ZeroDivisionError:
+        # A float32 trial can round delta_star / theta to exactly one.
+        # The line search and the damping step both refuse infinite norms.
+        if len(R) == 1:
+            R.fill(np.inf)
+            return
+        # Only on failure, evaluate each case separately. Keep the batch
+        # indices in the interval, similarity and trailing-edge equations.
+        for i, row in enumerate(R):
+            row.fill(0.0)
+            equations = [tuple(column[group[b] == i] for column in group)
+                         for group, b in zip(flat, (1, 0, 0))]
+            try:
+                _vnb.evaluate_residuals(*equations, Xd, UE, re_b, R)
+            except ZeroDivisionError:
+                row.fill(np.inf)
+
+
 def _evaluate(be: _Backend, lists: _Lists, Xd, UE, re_b, need_jac: bool):
     """Return the residuals (B, 3n) and the Jacobians in the (theta, delta_star, c, ue) variables.
 
@@ -833,7 +853,7 @@ def _evaluate(be: _Backend, lists: _Lists, Xd, UE, re_b, need_jac: bool):
         _vnb.evaluate(*lists.flat, Xn, Un, rn, R, J, Ju, True)
     else:
         J = Ju = None
-        _vnb.evaluate_residuals(*lists.flat, Xn, Un, rn, R)
+        _trial_residuals(lists.flat, Xn, Un, rn, R)
     if be.torch:
         return tuple(None if a is None else be.xp.from_numpy(a) for a in (R, J, Ju))
     return R, J, Ju
@@ -862,7 +882,7 @@ def _evaluate_device(be: _Backend, lists: _Lists, Xd, UE, re_b, need_jac: bool):
         return torch.from_numpy(a).to(device=be.device, dtype=be.dtype)
 
     if not need_jac:
-        _vnb.evaluate_residuals(*lists.flat, Xn, Un, rn, R)
+        _trial_residuals(lists.flat, Xn, Un, rn, R)
         return dev(R), None, None
     key = str(be.device)
     if lists.coo is None or lists.coo[0] != key:

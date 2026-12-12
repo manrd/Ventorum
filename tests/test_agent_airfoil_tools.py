@@ -175,6 +175,75 @@ def test_airfoil_polar_with_flap_and_ground():
     strict_json(res)
     assert res["status"] == "success", res
     assert len(res["Cl"]) == 2
+    assert res["converged"] == [True, True], res
+    assert res["Cl"][1] > res["Cl"][0] > 0
+    assert all(cd > 0 for cd in res["Cd"])
+    assert res["h_c"] == 1.0 and res["flap"]["deflection_deg"] == 5.0
+
+
+@pytest.mark.parametrize("chord", [0.25, 2.0])
+def test_airfoil_polar_uses_section_chords_for_wake_and_transition(chord):
+    """Hold the physical flow fixed. Even a trip aft of chord_ref must apply."""
+    from ventorum.panel2d.viscous import solve_viscous
+
+    shape = airfoil("2412").normalized().repanel(n_panels=120)
+    angles = [0.0, 4.0]
+    direct = solve_viscous(shape, angles, 1e6, chord_ref=1.0, moment_ref=(0.25, 0.0),
+                           xtr=(0.4, 1.0), wake_length=1.0, tol=1e-4)
+    assert direct.converged.all()
+    result = call_tool("ventorum_airfoil_polar", {
+        "section": "2412", "Re": 1e6 * chord, "alphas_deg": angles, "chord_ref": chord,
+        "moment_ref": [0.25, 0.0], "xtr_top": 0.4, "n_panels": 120,
+    })
+    strict_json(result)
+    assert result["converged"] == [True, True], result
+    assert not any("wake length" in w for w in result["warnings"])
+    for key, scale, digits in (("Cl", chord, 6), ("Cd", chord, 7), ("Cm", chord**2, 6)):
+        np.testing.assert_allclose(result[key], getattr(direct, key) / scale, rtol=0, atol=0.5 * 10**-digits)
+    np.testing.assert_allclose(result["transition_positions"], direct.transition_positions, rtol=0, atol=5e-6)
+
+
+def test_overlapping_polar_calls_read_their_own_solver_notes(monkeypatch):
+    import threading
+    import warnings
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    from ventorum.panel2d import viscous
+
+    barrier = threading.Barrier(2, timeout=10)
+    filters = warnings.filters
+
+    def solve(shape, angles, re, **kwargs):
+        barrier.wait()
+        assert warnings.filters is filters
+        return SimpleNamespace(alpha=angles, Cl=[0.2], Cd=[0.01], Cm=[0.0], converged=[True],
+                               transition_positions=[(0.5, 0.5)],
+                               reason=[f"converged; near-wake sawtooth: check {re:g}; do not use its loads"])
+
+    monkeypatch.setattr(viscous, "solve_viscous", solve)
+
+    def call(re):
+        return call_tool("ventorum_airfoil_polar", {"section": "0012", "Re": re, "alphas_deg": [0.0]})
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(call, [500000, 600000]))
+    assert warnings.filters is filters
+    for result, re in zip(results, [500000, 600000]):
+        assert result["status"] == "success", result
+        assert len(result["warnings"]) == 1
+        assert f"check {re}; do not use its loads" in result["warnings"][0]
+
+
+def test_airfoil_polar_keeps_the_unused_trip_warning():
+    """A trip past the deflected section still gives a payload warning."""
+    with pytest.warns(UserWarning, match="downstream of the last station"):
+        result = call_tool("ventorum_airfoil_polar", {
+            "section": "0012", "Re": 1e6, "alphas_deg": [0.0], "n_panels": 120,
+            "flap": {"x_hinge": 0.75, "deflection_deg": 10.0}, "xtr_top": 0.9985,
+        })
+    assert result["status"] == "success", result
+    assert any("downstream of the last station" in message for message in result["warnings"])
 
 
 def test_airfoil_polar_budget_refusal():
@@ -478,6 +547,10 @@ def test_agent_guide_agrees_with_the_code():
     assert f"{schemas.MIN_AIRFOIL_H_C:g}" in section
     assert f"{int(schemas.MAX_CALL_WORK)}" in section
     assert f"{schemas.AIRFOIL_XFOIL_TIMEOUT_S:g} s" in section
+    assert "per Newton solve" in section
+    assert "per Newton solve" in schemas.AIRFOIL_POLAR_PROPS["max_iter"]["description"]
+    for key in ("xtr_top", "xtr_bottom"):
+        assert "section chord" in schemas.AIRFOIL_POLAR_PROPS[key]["description"]
     for key in list(schemas.AIRFOIL_POLAR_PROPS) + list(schemas.AIRFOIL_GEOMETRY_PROPS):
         assert f"`{key}`" in section, key
     for key in schemas.AIRFOIL_FLAP_PROPS:
@@ -567,8 +640,9 @@ def test_airfoil_polar_reports_and_forwards_the_reference_values(monkeypatch):
 
     res = call_tool("ventorum_airfoil_polar", base)
     assert res["status"] == "success", res
-    # The repaneled nose of the cambered section moves the leading edge by about 1e-3 chord.
-    chord, point, _ = resolve_reference(airfoil("NACA 2412").normalized().repanel(n_panels=160))
+    normalized = airfoil("NACA 2412").normalized()
+    chord, point, _ = resolve_reference(normalized)
+    assert res["chord_ref"] == 1.0 and res["moment_ref"] == [0.25, 0.0]
     assert res["chord_ref"] == pytest.approx(chord, abs=1e-7) and abs(chord - 1.0) < 1e-3
     assert res["moment_ref"] == pytest.approx(list(point), abs=1e-7)
     assert res["moment_ref"] == pytest.approx([0.25, 0.0], abs=2e-3)
@@ -580,12 +654,14 @@ def test_airfoil_polar_reports_and_forwards_the_reference_values(monkeypatch):
     assert res_flap["chord_ref"] == res["chord_ref"] and res_flap["moment_ref"] == res["moment_ref"]
     shape = calls[-1]["bodies"]
     assert isinstance(shape, AirfoilShape) and shape.reference is not None
-    assert shape.reference.chord_ref == pytest.approx(chord, abs=1e-12)
+    panel_chord, _, _ = resolve_reference(normalized.repanel(n_panels=160))
+    assert shape.reference.chord_ref == pytest.approx(panel_chord, abs=1e-12)
     given = call_tool("ventorum_airfoil_polar", {**base, "flap": flap, "chord_ref": 0.8, "moment_ref": [0.4, 0.02]})
     strict_json(given)
     assert given["status"] == "success", given
     assert given["chord_ref"] == 0.8 and given["moment_ref"] == [0.4, 0.02]
     assert calls[-1]["chord_ref"] == 0.8 and calls[-1]["moment_ref"] == (0.4, 0.02)
+    assert calls[-1]["wake_length"] == pytest.approx(1.0 / 0.8, abs=1e-12)
 
 
 def test_airfoil_polar_refuses_reference_values_out_of_bounds(monkeypatch):

@@ -68,6 +68,7 @@ import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from numbers import Integral, Real
+from typing import NamedTuple
 
 import numpy as np
 
@@ -75,7 +76,7 @@ from ventorum.airfoil.geometry import AirfoilShape
 from ventorum.core.errors import InputError
 from ventorum.panel2d import coupling as cp
 from ventorum.panel2d import vii
-from ventorum.panel2d.solver import resolve_reference
+from ventorum.panel2d.solver import resolve_reference, section_reference
 from ventorum.utils.parallel import blas_single_thread
 
 __all__ = ["ViscousResult", "StopRules", "solve_viscous", "solve_viscous_flapped", "trace_wake_streamline", "prepare_case", "warm_state",
@@ -560,6 +561,13 @@ def _check_viscous_inputs(*, ncrit=9.0, xtr=(1.0, 1.0), tol=1e-6, max_iter=50, s
         raise InputError(f"step_deg must be finite and positive [deg], got {step_deg!r}.")
 
 
+class _UnitChordTransition(NamedTuple):
+    """Trip positions [-] on the normalized section of the airfoil tool."""
+
+    upper: float
+    lower: float
+
+
 def prepare_case(body, alpha, re, *, ncrit, xtr, height, height_reference, wake_length, n_wake, chord_ref=None,
                  moment_ref=None, pivot=None, reference=None, wake_weights="length"):
     """Return the CaseSetup of one angle, or raise a ValueError with the reason.
@@ -578,7 +586,14 @@ def prepare_case(body, alpha, re, *, ncrit, xtr, height, height_reference, wake_
     sys_ = cp.build_coupling_system(body, alpha, height=height, height_reference=height_reference, pivot=pivot,
                                     chord_ref=chord_ref, moment_ref=moment_ref, wake_length=wake_length,
                                     n_wake=n_wake)
-    return vii.CaseSetup(sys_, float(re), float(ncrit), (float(xtr[0]), float(xtr[1])), wake_weights=wake_weights)
+    if isinstance(xtr, _UnitChordTransition):
+        # Convert the station coordinates once for both the input and the
+        # output. This keeps 1 as the free-transition flag even when the
+        # trip is aft of a short coefficient reference chord.
+        sys_.x_over_c *= sys_.chord_ref
+    else:
+        xtr = (float(xtr[0]), float(xtr[1]))
+    return vii.CaseSetup(sys_, float(re), float(ncrit), xtr, wake_weights=wake_weights)
 
 
 def warm_state(setup: vii.CaseSetup, prev_setup: vii.CaseSetup, prev: vii.CaseState) -> vii.CaseState:
@@ -757,16 +772,17 @@ def solve_viscous(
         on the chord line of the reference geometry, by default), or None
         for free air.
     max_iter : int
-        Largest number of Newton iterations per angle [-], at least 1.
+        Largest number of iterations per Newton solve [-], at least 1.
+        One angle can require several solves.
     tol : float
         Positive convergence limit of the largest absolute residual [-].
         The default is 1e-6. The upper limit is :data:`MAX_TOL` (1e-3).
     wake_length : float
-        Wake length over the chord [-]. The default 1 is a code setting,
+        Wake length over the reference chord [-]. The default 1 is a code setting,
         not from a source. Measured reason: the Squire-Young drag changes
         by less than 0.1 % from 0.5 to 1.5 chords (NACA 4412, Re 1e6,
         4 deg; tests/test_panel2d_viscous_wake.py). A wake longer than
-        :data:`WAKE_LENGTH_LIMIT` (1.5) gives a UserWarning and a note in
+        :data:`WAKE_LENGTH_LIMIT` (1.5 section chords) gives a UserWarning and a note in
         the reason of each angle: it does not converge, because the wake
         shape factor of the wake model reaches 1 at a finite distance
         behind the trailing edge (see ``docs/theory/panel2d_viscous.md``).
@@ -849,7 +865,7 @@ def solve_viscous(
                       work_budget=work_budget, lm_trials=lm_trials)
     body, chord_ref, moment_ref, pivot = resolve_body(bodies, chord_ref, moment_ref)
     reference = getattr(_single_body(bodies), "reference", None)
-    wake_note = warn_long_wake(wake_length, "solve_viscous")
+    wake_note = warn_long_wake(_wake_in_chords(_single_body(bodies), chord_ref, wake_length), "solve_viscous")
     is_scalar = np.ndim(alpha_deg) == 0
     alphas = np.atleast_1d(np.asarray(alpha_deg, dtype=np.float64))
     order_up, order_dn = sweep_order(alphas)
@@ -935,13 +951,20 @@ def check_chord_ref(chord_ref):
     return c
 
 
+def _wake_in_chords(body, chord_ref, wake_length):
+    """Return the physical wake length over the section chord [-]."""
+    ref = section_reference(body)
+    dx, dy = np.subtract(ref.trailing_edge, ref.leading_edge)
+    return float(wake_length) * (chord_ref / np.hypot(dx, dy))
+
+
 def wake_length_note(wake_length) -> str | None:
     """Return the note of a wake longer than :data:`WAKE_LENGTH_LIMIT`, or None.
 
     Parameters
     ----------
     wake_length : float
-        Wake length over the reference chord [-].
+        Wake length over the section chord [-].
 
     Returns
     -------
@@ -963,7 +986,7 @@ def warn_long_wake(wake_length, solver: str, stacklevel: int = 3) -> str | None:
     Parameters
     ----------
     wake_length : float
-        Wake length over the reference chord [-].
+        Wake length over the section chord [-].
     solver : str
         Name of the calling solver (for the message).
     stacklevel : int
@@ -1687,6 +1710,7 @@ def row_from_result(setup, res, alpha) -> dict:
     if not res.converged:
         row = _failed_row(alpha, setup.sys.nodes, res.reason, wake_x=setup.sys.wake_nodes)
         row.update(iterations=int(res.iterations), residual=float(res.residual))
+        _add_trip_notes(setup, row)
         return row
     o = vii.case_outputs(setup, res.state, res.ue)
     row = {
@@ -1716,7 +1740,16 @@ def row_from_result(setup, res, alpha) -> dict:
     for note in (wake_sawtooth_note(row), transition_rule_note(o["transition_fraction"])):
         if note is not None:
             row["reason"] = f"{row['reason']}; {note}" if row["reason"] else note
+    _add_trip_notes(setup, row)
     return row
+
+
+def _add_trip_notes(setup, row):
+    """Keep the unused trip warnings in the airfoil tool's result row."""
+    warnings_by_side = getattr(setup, "_xtr_warned", {})
+    if warnings_by_side and isinstance(setup.xtr, _UnitChordTransition):
+        for note in warnings_by_side.values():
+            add_note([row], note)
 
 
 def _failed_row(alpha, body, reason, wake_x=None) -> dict:
@@ -1853,7 +1886,7 @@ def solve_viscous_flapped(
 
     rules = StopRules(stall_window=stall_window, stall_factor=stall_factor, divergence_factor=divergence_factor,
                       work_budget=work_budget, lm_trials=lm_trials)
-    wake_note = warn_long_wake(wake_length, "solve_viscous_flapped")
+    wake_note = warn_long_wake(_wake_in_chords(base_shape, chord_ref, wake_length), "solve_viscous_flapped")
     # Work cap of the whole deflection path: 20 angle budgets. A code
     # setting, not from a source; no measurement in the code or its tests
     # supports the factor 20.
