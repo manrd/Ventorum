@@ -108,6 +108,14 @@ def test_elliptic_wing_vlm_has_elliptic_loading():
 # 2. Glauert monoplane equation (independent solution), rectangular and tapered
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def test_glauert_reference_resolves_printed_digits():
+    """Double the reference term count for the most tapered wing at AR 10."""
+    reference = glauert_monoplane(10.0, 0.25)
+    refined = glauert_monoplane(10.0, 0.25, n_terms=800)
+    assert [f"{x:.4f}" for x in reference] == [f"{x:.4f}" for x in refined]
+    assert reference == pytest.approx(glauert_monoplane(10.0, 0.25, n_terms=400), rel=1e-12)
+
+
 @pytest.mark.parametrize("AR", [4.0, 6.0, 10.0])
 @pytest.mark.parametrize("taper", [1.0, 0.5, 0.25])
 def test_lifting_line_matches_glauert_monoplane(AR, taper):

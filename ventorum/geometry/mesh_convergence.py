@@ -35,8 +35,9 @@ from ventorum.core.datatypes import (
 )
 from ventorum.core.error_bars import (
     FLOAT32_FLOOR,
+    HIGH_ORDER_NOTE,
     ORDER_LOWER,
-    ORDER_UPPER,
+    _above_formal_order,
     _level_precision,
     _precision_note,
     observed_order,
@@ -702,6 +703,8 @@ def _monotonic_gci_pct(
     r32: float,
     r21: float,
     float32: bool = False,
+    notes: list[str] | None = None,
+    label: str = "",
 ) -> float | None:
     """Return the relative Grid Convergence Index [%] for a monotonic triplet.
 
@@ -719,6 +722,10 @@ def _monotonic_gci_pct(
         Refinement ratio of fine to medium (``n_fine / n_med``) [-].
     float32 : bool
         Whether any level used float32 arithmetic.
+    notes : list of str or None
+        Collect the reason for a conservative interval.
+    label : str
+        Coefficient, spacing and counts for the note.
 
     Returns
     -------
@@ -737,16 +744,16 @@ def _monotonic_gci_pct(
     order = observed_order(f_fine, f_med, f_coarse, r21, r32)
     if order is None:
         return None
-    if ORDER_LOWER <= order <= ORDER_UPPER:
-        safety = 1.25
-        p_used = order
-    else:
-        safety = 3.0
-        p_used = min(max(order, ORDER_LOWER), ORDER_UPPER)
+    scale = max(abs(f_fine), 1e-6)
+    if _above_formal_order(order):
+        if notes is not None:
+            notes.append(f"{label}: {HIGH_ORDER_NOTE}.")
+        return float(3.0 * max(abs(e23), abs(e12)) / scale * 100.0)
+    safety = 1.25 if order >= ORDER_LOWER else 3.0
+    p_used = max(order, ORDER_LOWER)
     denom = (r21 ** p_used) - 1.0
     if denom <= 1e-6:
         return None
-    scale = max(abs(f_fine), 1e-6)
     gci = safety * abs(e23 / scale) / denom
     return float((max(gci, floor / scale) if float32 else gci) * 100.0)
 
@@ -783,8 +790,9 @@ def _compute_gci_triplets(
             single = "float32" in precisions
             if single and notes is not None:
                 notes.append(f"GCI for {_sp} levels {counts}. " + _precision_note(precisions, "coarse to fine"))
-            p3.gci_cl = _monotonic_gci_pct(p1.CL, p2.CL, p3.CL, r12, r23, single)
-            p3.gci_cdi = _monotonic_gci_pct(p1.CDi, p2.CDi, p3.CDi, r12, r23, single)
+            label = f"for {_sp} levels {counts}"
+            p3.gci_cl = _monotonic_gci_pct(p1.CL, p2.CL, p3.CL, r12, r23, single, notes, f"CL {label}")
+            p3.gci_cdi = _monotonic_gci_pct(p1.CDi, p2.CDi, p3.CDi, r12, r23, single, notes, f"CDi {label}")
 
 
 def _cost_key(p: MeshConvergencePoint) -> tuple[int, int]:

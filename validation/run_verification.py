@@ -142,7 +142,7 @@ def case_glauert() -> str:
                 rows.append([f"{AR:g}", f"{taper:g}", solver, f"{cla_ref:.4f}", pct(ecl), f"{e_ref:.4f}", pct(ee)])
     s = ["## V2. Rectangular and tapered wings (Glauert's monoplane equation)", "",
          f"Reference: {REFERENCES['glauert_monoplane']} Solved independently in "
-         "`ventorum.reference.glauert_monoplane` (odd terms, 60 terms, converged to 5 digits).", "",
+         "`ventorum.reference.glauert_monoplane` (400 odd terms).", "",
          "Straight quarter-chord line, alpha = 0.5 deg, a0 = 2 pi.", "",
          table(["AR", "taper", "solver", "CL_alpha ref", "CL_alpha error", "e ref", "e error"], rows), "",
          f"Largest error: Fourier {100 * worst['fourier']:.3f} %, lifting line {100 * worst['linear']:.3f} %.", ""]

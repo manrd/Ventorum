@@ -8,7 +8,7 @@ Celik et al. (2008) for non-constant refinement ratios. The convergence
 states (monotonic, oscillatory, divergent) follow Oberkampf and Roy
 (2010); monotonic values are divergent only when the equation of Celik
 et al. (2008) with the actual ratios has no positive order. The
-oscillatory rule, the order limits 0.5 and 4.0, and the "roundoff" and
+oscillatory rule, the order limits 0.5 and 2.0, and the "roundoff" and
 "not_converged_order" rules are project decisions
 (conservative choices), not results of these sources.
 
@@ -115,10 +115,21 @@ MIN_FINE_PANELS = 16
 #: Same coefficient floor as the float32 trim tolerance (about ten times round-off).
 FLOAT32_FLOOR = 1e-6
 
-#: Trusted range of the observed order. Outside it the safety factor is 3.0
-#: and the order is clipped to this range (project decision).
+#: Trusted range of the observed order for the GCI.
 ORDER_LOWER = 0.5
-ORDER_UPPER = 4.0
+ORDER_UPPER = 2.0
+_ORDER_TOL = 1e-10
+#: Keep the previous limit for the diagnostic Richardson value only.
+_EXTRAPOLATION_ORDER_MAX = 4.0
+HIGH_ORDER_NOTE = (
+    "the observed order exceeds the formal order of 2. "
+    "The half-width is three times the largest adjacent difference"
+)
+
+
+def _above_formal_order(order: float) -> bool:
+    """Allow for the stopping tolerance of the order iteration at order two."""
+    return order > ORDER_UPPER + _ORDER_TOL
 
 
 def _level_precision(result: SolverResult) -> str:
@@ -581,7 +592,7 @@ def observed_order(
         p_new = abs(log_abs + q) / log_r21
         if not math.isfinite(p_new):
             break
-        if abs(p_new - p) < 1e-10:
+        if abs(p_new - p) < _ORDER_TOL:
             if s < 0.0:
                 return float(p_new)
             # Accept only the root of the equation without the absolute value.
@@ -651,11 +662,10 @@ def coefficient_error_bar(
     * ``"roundoff"``: the changes are at round-off level. The half-width
       is ``3 * max(|eps21|, |eps32|)``.
     * ``"monotonic"`` (``0 < R < R_lim``, and the order is found): with
-      ``0.5 <= p <= 4.0`` the safety factor is 1.25, else it is 3.0 with
-      the order clipped to [0.5, 4.0]. The half-width is
-      ``Fs * |eps21| / (r21^p_used - 1)``.
-    * ``"oscillatory"`` (``R < 0``): the half-width is
-      ``3.0 * 0.5 * (max - min)`` of the three values (project decision).
+      ``0.5 <= p <= 2`` the half-width is ``1.25 * |eps21| / (r21^p - 1)``.
+      Below 0.5 use 0.5 and a safety factor of 3. Above the formal order
+      of 2 use ``3 * max(|eps21|, |eps32|)``.
+    * ``"oscillatory"`` (``R < 0``): three levels give no interval.
     * ``"divergent"`` (``R >= R_lim``, or ``eps32 = 0`` with
       ``eps21 != 0``): the equation of Celik et al. has no positive order,
       so these three levels give no interval.
@@ -761,36 +771,16 @@ def _coefficient_error_bar(
     # set to +inf (divergent).
     big_r = math.inf if eps32 == 0.0 else eps21 / eps32
 
-    if big_r < 0.0:
-        half = 1.5 * (max(f1, f2, f3) - min(f1, f2, f3))
-        layer = LayerContribution(
-            half_width=half,
-            state="oscillatory",
-            method="Three times half the range of the three values",
-            levels=[n1, n2, n3],
-            values=[f1, f2, f3],
-        )
-        return ErrorBar(
-            name=name,
-            value=f1,
-            interval_low=f1 - half,
-            interval_high=f1 + half,
-            status="numerical_only",
-            layers={"numerical": layer},
-            notes=notes,
-        )
-
-    # Divergent: no positive order of the Celik et al. (2008) equation with
-    # the actual ratios (R at or above its limit for p -> 0).
-    if big_r >= monotonic_ratio_limit(r21, r32):
+    oscillatory = big_r < 0.0
+    if oscillatory or big_r >= monotonic_ratio_limit(r21, r32):
         layer = LayerContribution(
             half_width=None,
-            state="divergent",
+            state="oscillatory" if oscillatory else "divergent",
             method="No numerical estimate, no interval",
             levels=[n1, n2, n3],
             values=[f1, f2, f3],
         )
-        notes.append(DIVERGENT_NOTE)
+        notes.append("no numerical interval because the three values oscillate" if oscillatory else DIVERGENT_NOTE)
         return ErrorBar(
             name=name,
             value=f1,
@@ -827,17 +817,21 @@ def _coefficient_error_bar(
             notes=notes,
         )
 
-    if ORDER_LOWER <= order <= ORDER_UPPER:
-        safety = 1.25
-        p_used = order
-    else:
-        safety = 3.0
-        p_used = min(max(order, ORDER_LOWER), ORDER_UPPER)
-    half = max(safety * abs(eps21) / (r21**p_used - 1.0), floor)
+    p_used = min(max(order, ORDER_LOWER), _EXTRAPOLATION_ORDER_MAX)
     f_ext = richardson_extrapolate(f1, f2, r21, p_used)
+    if _above_formal_order(order):
+        safety = 3.0
+        half = safety * spread
+        method = "Three times the largest adjacent difference above the formal order"
+        notes.append(HIGH_ORDER_NOTE)
+    else:
+        safety = 1.25 if order >= ORDER_LOWER else 3.0
+        half = max(safety * abs(eps21) / (r21**p_used - 1.0), floor)
+        method = METHOD
     layer = LayerContribution(
         half_width=half,
         state="monotonic",
+        method=method,
         observed_order=order,
         safety_factor=safety,
         f_extrapolated=f_ext,

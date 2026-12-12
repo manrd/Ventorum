@@ -11,7 +11,7 @@ For each requested quantity and each direction the module stores the
 values per level, the observed order of convergence, the
 Richardson-extrapolated value, the error bar of the finest level, and the
 error estimate of the base mesh. A direction whose observed order falls
-outside [0.5, 4.0] is flagged as outside the asymptotic range.
+outside [0.5, 2.0] is flagged as outside the asymptotic range.
 
 Reason for the separate directions. On a thick wing the chordwise error
 and the spanwise error of the lift have opposite signs (too little lift
@@ -40,10 +40,10 @@ come from :func:`ventorum.core.error_bars.coefficient_error_bar` (Roache
 1998; Celik et al. 2008), the layer-1 numerical error bar of Ventorum;
 this module does not copy its rules. The three finest levels of a
 direction go to the error bar. The error estimate of the base mesh in one
-direction is ``Fs * |f_ext - f_0|`` for a monotonic convergence, with the
-safety factor of the error bar; in the other states with an error bar
-(round-off, oscillatory, order not found) it is ``|f_fine - f_0|`` plus the
-half-width of the finest level. A divergent direction gives no estimate,
+direction is ``Fs * |f_ext - f_0|`` for monotonic convergence up to the
+formal order of 2. Above that order, at round-off or with no order found,
+it is ``|f_fine - f_0|`` plus the half-width of the finest level.
+An oscillatory or divergent direction gives no estimate,
 and then the combined estimate is not given either. Per-level scaling of
 surfaces with their own spanwise count reuses the level helper of
 :mod:`ventorum.geometry.mesh_convergence`.
@@ -97,6 +97,7 @@ from ventorum.core.error_bars import (
     FLOAT32_FLOOR,
     ORDER_LOWER,
     ORDER_UPPER,
+    _above_formal_order,
     _coefficient_error_bar,
     _level_precision,
     _precision_note,
@@ -173,7 +174,7 @@ class QuantityConvergence:
         abs_error divided by the reference value [-] (the Richardson value
         when there is one, else the finest value).
     in_asymptotic_range : bool
-        True for a monotonic convergence with the order in [0.5, 4.0].
+        True for a monotonic convergence with the order in [0.5, 2.0].
     state : str
         ``"monotonic"``, ``"roundoff"``, ``"oscillatory"``,
         ``"divergent"`` or ``"not_converged_order"``.
@@ -249,7 +250,7 @@ class MeshErrorEstimate:
         value when there is one, else the base value).
     in_asymptotic_range : bool
         True when both directions converge monotonically with an order in
-        [0.5, 4.0].
+        [0.5, 2.0].
     state : str
         ``"monotonic"`` (both directions monotonic), ``"estimate"`` (both
         directions give an estimate, at least one is not monotonic) or
@@ -468,8 +469,9 @@ def _order_and_extrapolation(
     ref = abs(f_ext) if f_ext is not None else abs(f_fine)
     rel = None if half is None else half / max(ref, 1e-300)
 
+    high_order = order is not None and _above_formal_order(order)
     base_err = None
-    if layer.state == "monotonic" and f_ext is not None and layer.safety_factor is not None:
+    if layer.state == "monotonic" and not high_order and f_ext is not None and layer.safety_factor is not None:
         base_err = float(layer.safety_factor) * abs(f_ext - f_base)
     elif half is not None:
         base_err = abs(f_fine - f_base) + float(half)
@@ -478,7 +480,7 @@ def _order_and_extrapolation(
     base_rel = None if base_err is None else base_err / max(ref, 1e-300)
 
     in_range = bool(
-        layer.state == "monotonic" and order is not None and ORDER_LOWER <= order <= ORDER_UPPER
+        layer.state == "monotonic" and order is not None and ORDER_LOWER <= order and not high_order
     )
     if order is not None:
         note = f"{quantity}: observed order {order:.3f}"
@@ -626,6 +628,8 @@ def _directional_estimate(
         text = f"{direction} refinement {conv.state}"
         if conv.observed_order is not None:
             text += f" (observed order {conv.observed_order:.3f})"
+            if _above_formal_order(conv.observed_order):
+                text += " above the formal order of 2, with three times the largest change for the fine interval"
         return text
 
     note = f"{quantity}: {describe(chord, 'chordwise')}, {describe(span, 'spanwise')}."

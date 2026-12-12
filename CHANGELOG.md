@@ -136,6 +136,14 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Use both mesh changes for numerical error bars above the formal order of
+  two. Give no interval when the three mesh values oscillate.
+- Use 400 odd terms in Glauert's monoplane reference to resolve the printed
+  lift slope of tapered wings.
+- Report fixed trim settings by surface when controls with the same name
+  have different deflections. Keep a single setting when they agree.
+- Check the dense LU work of Ventorum-2D polar calls against a separate
+  budget. Include retries, damping trials and continuation steps.
 - Reject unknown Ventorum-2D polar options before checking their values.
   Only the flap solver accepts the continuation step.
 - Accept `double` and `float` again as batch precision names for float64 and float32.

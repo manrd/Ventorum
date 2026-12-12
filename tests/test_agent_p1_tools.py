@@ -259,6 +259,37 @@ def test_node_displacements_errors():
 
 # 7. Trim equals the Python trim ───────────────────────────────────────────────
 
+def test_trim_tool_replays_different_settings_of_one_control():
+    """Restore the fixed flaps and elevator from the response alone."""
+    wing, tail = WING_TAIL["surfaces"]
+    foreplane = {"name": "foreplane", "span_m": 2.5, "chord_m": 0.5, "position_m": [-2.0, 0.0, 0.4]}
+    surfaces = [
+        dict(wing, controls=[{"name": "flap", "deflection_deg": 3.0}]),
+        dict(tail, controls=[dict(tail["controls"][0])]),
+        dict(foreplane, controls=[{"name": "flap", "deflection_deg": -1.0}]),
+    ]
+    spec = dict(WING_TAIL, surfaces=surfaces)
+    settings = dict(FAST, n_chord=6)
+    result = strict_json(call_tool("ventorum_trim", {
+        "aircraft": spec, "pitch_control": "elevator", "CL_target": 0.35, "settings": settings,
+    }))
+    assert result["trimmed"], result
+    shared = result["deflections_deg"]
+    assert set(shared) == {"elevator"}
+    for surface in surfaces:
+        for control in surface["controls"]:
+            control["deflection_deg"] = shared.get(control["name"], 0.0)
+    for row in result["surface_deflections"]:
+        surface = surfaces[row["surface_index"]]
+        assert surface["name"] == row["surface"] and row["control"] == "flap"
+        surface["controls"][0]["deflection_deg"] = row["deflection_deg"]
+    assert "wing.flap=+3.000 deg" in result["executive_summary"]
+    assert "foreplane.flap=-1.000 deg" in result["executive_summary"]
+    replay = wing_analysis(aircraft=spec, flight_condition={"alpha_deg": result["alpha_deg"]}, settings=settings)
+    assert replay["metrics"]["CL"] == pytest.approx(result["CL"], abs=5e-7)
+    assert replay["metrics"]["Cm"] == pytest.approx(result["Cm"], abs=5e-7)
+
+
 def test_trim_tool_equals_python_trim():
     """ventorum_trim with CL_target 0.5 equals vt.trim."""
     t = trim(aircraft=dict(WING_TAIL), CL_target=0.5, pitch_control="elevator", settings={"n_panels": 8})

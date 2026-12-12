@@ -119,7 +119,10 @@ AIRFOIL_PROPS: dict[str, dict[str, Any]] = {
 MAX_AIRFOIL_PANELS = 1000
 #: Largest number of 2D solves (angles x flaps x heights) of one polar call.
 MAX_AIRFOIL_SOLVES = 61
-#: Largest number of viscous iterations per angle [-].
+#: Dense LU work units for 61 angles at 160 panels with the default
+#: iteration limits and continuation across the full angle range.
+MAX_AIRFOIL_CALL_WORK = 5.0e12
+#: Iterations per Newton solve for Ventorum-2D or per angle for XFOIL [-].
 MAX_AIRFOIL_ITER = 200
 #: Smallest and largest height above the ground in chords [-].
 MIN_AIRFOIL_H_C = 0.05
@@ -1683,7 +1686,9 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                        "angle of attack [deg] and the control deflections [deg] for a target lift "
                        "coefficient [-] with zero aerodynamic moments. A target that is not reached is "
                        "not an error: the payload gives trim_status and trimmed false. The solves run on "
-                       "the selected device; the payload states the device and the precision.",
+                       "the selected device; the payload states the device and the precision. "
+                       "deflections_deg gives shared settings by name. For different settings of one "
+                       "name, surface_deflections gives the surface, control and deflection_deg.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -1839,9 +1844,10 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "ventorum_airfoil_polar",
         "description": "Lift, drag and pitching moment polar of an airfoil section (ventorum2d viscous "
                        "panel solver, also in ground effect, or the XFOIL of the server), with transition "
-                       f"positions and convergence status. Budget: at most {MAX_AIRFOIL_SOLVES} angles, and "
-                       "angles x max_iter x n_panels^2 at most "
-                       f"{int(MAX_CALL_WORK)} work units per call.",
+                       f"positions and convergence status. At most {MAX_AIRFOIL_SOLVES} angles. "
+                       f"Ventorum-2D allows {int(MAX_AIRFOIL_CALL_WORK)} dense LU work units per call "
+                       "including retries and continuation. XFOIL allows angles x max_iter x n_panels^2 "
+                       f"up to {int(MAX_CALL_WORK)} work units per call.",
         "parameters": {
             "type": "object",
             "properties": AIRFOIL_POLAR_PROPS,

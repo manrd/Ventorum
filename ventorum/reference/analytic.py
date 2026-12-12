@@ -61,7 +61,7 @@ def glauert_monoplane(
     AR: float,
     taper: float = 1.0,
     a0: float = 2.0 * np.pi,
-    n_terms: int = 60,
+    n_terms: int = 400,
 ) -> tuple[float, float]:
     """Independent solution of the monoplane equation for a straight tapered wing.
 

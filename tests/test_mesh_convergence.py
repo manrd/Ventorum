@@ -698,7 +698,7 @@ def test_gci_triplets_non_constant_ratios_and_order_limit():
         assert pt.gci_cl is not None and pt.gci_cl >= true_err_pct
         assert pt.gci_cdi is not None and pt.gci_cdi >= true_err_pct
 
-    # High-order triplet (p = 8) must have its order clipped to ORDER_UPPER = 4.0.
+    # A high order (p = 8) must cover both differences.
     pts_high = [
         MeshConvergencePoint(
             n_panels=n,
@@ -710,13 +710,18 @@ def test_gci_triplets_non_constant_ratios_and_order_limit():
         )
         for n in (10, 20, 40)
     ]
-    _compute_gci_triplets({"auto": pts_high})
+    notes = []
+    _compute_gci_triplets({"auto": pts_high}, notes=notes)
     e23_high = abs(pts_high[2].CL - pts_high[1].CL) / abs(pts_high[2].CL)
     gci_unclipped = 125.0 * e23_high / (2.0**8 - 1.0)
     gci_clipped_min = 125.0 * e23_high / (2.0**ORDER_UPPER - 1.0)
     assert pts_high[2].gci_cl is not None
     assert pts_high[2].gci_cl >= gci_clipped_min
     assert pts_high[2].gci_cl > gci_unclipped
+    expected = 300.0 * abs(pts_high[1].CL - pts_high[0].CL) / abs(pts_high[2].CL)
+    assert pts_high[2].gci_cl == pytest.approx(expected, rel=1e-12)
+    assert pts_high[2].gci_cdi == pytest.approx(expected, rel=1e-12)
+    assert any("formal order" in note for note in notes)
     assert "Richardson limit" not in (mc.__doc__ or "")
 
 

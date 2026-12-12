@@ -55,6 +55,7 @@ from ventorum.agent.schemas import (
     AIRFOIL_GEOMETRY_PROPS,
     AIRFOIL_POLAR_PROPS,
     AIRFOIL_XFOIL_TIMEOUT_S,
+    MAX_AIRFOIL_CALL_WORK,
     MAX_AIRFOIL_INPUT_POINTS,
     MAX_AIRFOIL_SOLVES,
     MAX_AIRFOIL_TEXT_CHARS,
@@ -2856,7 +2857,11 @@ def trim(
     else:
         device, precision = str(tr.device), str(tr.precision)
     dev_txt = device_summary_text(device, precision)
-    defl_txt = ", ".join(f"{k}={v:+.3f} deg" for k, v in sorted(tr.deflections_deg.items()))
+    settings_text = [f"{k}={v:+.3f} deg" for k, v in sorted(tr.deflections_deg.items())]
+    settings_text.extend(
+        f"{row['surface']}.{row['control']}={row['deflection_deg']:+.3f} deg" for row in tr.surface_deflections
+    )
+    defl_txt = ", ".join(settings_text)
     if trimmed:
         summary = (
             f"[Ventorum RESULT] Trimmed {ac.name}: alpha={tr.alpha_deg:.4f} deg, {defl_txt}, "
@@ -2877,6 +2882,7 @@ def trim(
         "trimmed": bool(trimmed),
         "alpha_deg": float(tr.alpha_deg),
         "deflections_deg": {k: float(v) for k, v in tr.deflections_deg.items()},
+        "surface_deflections": tr.surface_deflections,
         "CL": float(tr.CL),
         "CD": float(tr.CD),
         "drag_basis": tr.drag_basis,
@@ -5460,8 +5466,9 @@ def tune_machine(quick: bool = True, save: bool = True) -> dict[str, Any]:
 # Airfoil geometry and polar tools
 # ═══════════════════════════════════════════════════════════════════════════════
 
-#: Default viscous iterations per angle of each polar source [-].
+#: Default iterations per Newton solve for Ventorum-2D and per angle for XFOIL [-].
 AIRFOIL_DEFAULT_MAX_ITER = {"ventorum2d": 50, "xfoil": 100}
+_AIRFOIL_WAKE_PANELS = 30
 
 #: Convergence tolerance of the Ventorum-2D solves of the polar tool [-]
 #: (fixed: not a tool input).
@@ -5703,21 +5710,74 @@ def _polar_angles(
     return [round(a0 + k * da, 10) for k in range(n_a)]
 
 
-def _check_airfoil_work(n_solves: int, max_iter: int, n_panels: int) -> None:
-    """Refuse a polar call above the work budget.
+def _check_airfoil_work(
+    n_solves: int, max_iter: int, n_panels: int, *, source: str = "ventorum2d", steps: int = 0,
+) -> None:
+    """Check the work at the requested angles, then include the longest continuation path."""
+    if source == "xfoil":
+        per_angle = max_iter * n_panels**2
+        limit = MAX_CALL_WORK
+        method = "angles x max_iter x n_panels^2"
+    else:
+        from ventorum.panel2d import vii, viscous
 
-    The estimate is ``n_solves * max_iter * n_panels^2`` units.
-    A Ventorum-2D angle can require several Newton solves.
-    """
-    estimate = int(n_solves) * int(max_iter) * int(n_panels) ** 2
-    if estimate > int(MAX_CALL_WORK):
-        per_call = max(1, int(MAX_CALL_WORK // (int(max_iter) * int(n_panels) ** 2)))
+        # Each warm path can visit both halves at every subdivision.
+        warm = ((1 << (viscous.SUBSTEP_DEPTH + 1)) - 1) * max_iter
+        # The false-branch restart has its own angle budget.
+        iterations = viscous.WORK_BUDGET + min(warm, viscous.WORK_BUDGET)
+        if steps:
+            # Each of the two wake weights can require a cold start (three
+            # initial states) and a separate budget for each path step.
+            cold = min(3 * max_iter, viscous.COLD_START_BUDGET)
+            iterations += 2 * (cold + steps * min(warm, viscous.STEP_BUDGET))
+        # Three unknowns at every section node and every wake node.
+        size = 3 * (n_panels + 1 + _AIRFOIL_WAKE_PANELS + 1)
+        per_angle = iterations * (1 + vii.LM_TRIALS) * _lu_work(size)
+        limit = MAX_AIRFOIL_CALL_WORK
+        stage = "including continuation" if steps else "before continuation"
+        method = f"{n_solves} angles, {iterations} Newton iterations each {stage}, dense LU of size {size}"
+    estimate = math.ceil(n_solves * per_angle)
+    if estimate > limit:
+        per_call = int(limit // per_angle)
+        split = f"Split the request into calls of at most {per_call} angles. " if per_call else ""
+        if per_call and source == "ventorum2d" and not steps:
+            split += "Continuation can lower this limit. "
         raise InputError(
-            f"The estimated work is {estimate} units (solves x max_iter x n_panels^2 = "
-            f"{n_solves} x {max_iter} x {n_panels}^2), above the budget {int(MAX_CALL_WORK)} units. "
-            f"Split the request into calls of at most {per_call} angles, or use fewer panels "
-            "(n_panels) or a smaller max_iter."
+            f"The estimated work is {estimate} units ({method}), above the budget {int(limit)} units. "
+            f"{split}Use fewer panels (n_panels) or a smaller max_iter."
         )
+
+
+def _airfoil_path_steps(shape, alphas, chord_ref, moment_ref, height) -> int:
+    """Return the largest step count from the inviscid zero-lift angle.
+
+    Parameters
+    ----------
+    shape : AirfoilShape
+        Section after repaneling and flap deflection.
+    alphas : list of float
+        Requested angles [deg].
+    chord_ref : float
+        Reference chord in section chords [-].
+    moment_ref : tuple of float
+        Moment reference point in section chords [-].
+    height : float or None
+        Ground height in section chords [-]. None gives free air.
+
+    Returns
+    -------
+    int
+        Steps in the longest continuation path [-].
+    """
+    from ventorum.panel2d import viscous
+
+    body, chord, moment, pivot = viscous.resolve_body(shape, chord_ref, moment_ref)
+    options = dict(chord_ref=chord, moment_ref=moment, pivot=pivot, height=height)
+    # The solver skips the path if a probe angle puts the body in the ground.
+    if any(viscous.ground_contact(body, a, options) for a in viscous.ZERO_LIFT_PROBE_ANGLES):
+        return 0
+    a0 = viscous.zero_lift_angle(body, options)
+    return max(viscous._continuation_steps(a, a0) for a in alphas)
 
 
 def _match_angles(requested: list[float], solved_deg: np.ndarray) -> list[int | None]:
@@ -5869,7 +5929,7 @@ def airfoil_polar(
     moment_in = _parse_moment_ref(moment_ref, props)
 
     n_solves = len(alphas)  # one flap and one height per call
-    _check_airfoil_work(n_solves, iters, n_pan)
+    _check_airfoil_work(n_solves, iters, n_pan, source=src_name)
     shape = _parse_section(section).normalized()
 
     if src_name == "xfoil":
@@ -5914,6 +5974,9 @@ def airfoil_polar(
         # The flapped shape holds the reference geometry of the section before the deflection.
         if flap_tup is not None:
             solved = solved.with_flap(x_hinge=flap_tup[0], deflection=flap_tup[2], y_hinge=flap_tup[1])
+        steps = _airfoil_path_steps(solved, alphas, chord_used, moment_used, h_val)
+        if steps:
+            _check_airfoil_work(n_solves, iters, n_pan, steps=steps)
         res = solve_viscous(
             solved,
             np.asarray(alphas, dtype=float),
@@ -5922,6 +5985,7 @@ def airfoil_polar(
             chord_ref=chord_used,
             moment_ref=moment_used,
             wake_length=1.0 / chord_used,
+            n_wake=_AIRFOIL_WAKE_PANELS,
             ncrit=ncrit_val,
             xtr=_UnitChordTransition(xtr_top_val, xtr_bottom_val),
             height=h_val,

@@ -94,7 +94,10 @@ class TrimResult:
     alpha_deg : float
         Angle of attack at the reported point [deg].
     deflections_deg : dict[str, float]
-        Control surface deflections at the reported point [deg].
+        Deflection [deg] by control name when all settings of that name agree.
+    surface_deflections : list of dict
+        Settings that differ for one control name. Each record gives the
+        zero-based surface index, surface name, control name and deflection [deg].
     CL : float
         Lift coefficient at the reported point [-]. NaN when no solve succeeded.
     CD : float
@@ -165,6 +168,7 @@ class TrimResult:
     device: str = "none"
     precision: str = "none"
     pass_residual_histories: list[list[float]] = field(default_factory=list)
+    surface_deflections: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-compatible dictionary without result and aircraft objects.
@@ -177,6 +181,9 @@ class TrimResult:
             "converged": bool(self.converged),
             "alpha_deg": _json_float(self.alpha_deg),
             "deflections_deg": {k: _json_float(v) for k, v in self.deflections_deg.items()},
+            "surface_deflections": [
+                {**row, "deflection_deg": _json_float(row["deflection_deg"])} for row in self.surface_deflections
+            ],
             "CL": _json_float(self.CL),
             "CD": _json_float(self.CD),
             "drag_basis": str(self.drag_basis),
@@ -613,11 +620,23 @@ def trim(
         _set_deflections(x_final)
         final_x[:] = [float(v) for v in x_final]
 
-        # Collect deflections from all surfaces
+        # A command by name sets every matching control to the same angle.
+        by_name: dict[str, list[tuple[int, float]]] = {}
+        for index, surface in enumerate(ac_clone.surfaces):
+            for control in surface.controls:
+                by_name.setdefault(control.name, []).append((index, float(control.deflection)))
         defs_deg: dict[str, float] = {}
-        for s in ac_clone.surfaces:
-            for c in getattr(s, "controls", []):
-                defs_deg[c.name] = float(np.degrees(c.deflection))
+        surface_deflections = []
+        for name, settings in by_name.items():
+            angle = settings[0][1]
+            if all(value == angle for _, value in settings):
+                defs_deg[name] = float(np.degrees(angle))
+            else:
+                for index, value in settings:
+                    surface_deflections.append({
+                        "surface_index": index, "surface": ac_clone.surfaces[index].name,
+                        "control": name, "deflection_deg": float(np.degrees(value)),
+                    })
 
         if last_sol is None:
             # No solve succeeded: report NaN, never false zeros.
@@ -640,6 +659,7 @@ def trim(
             converged=converged_flag,
             alpha_deg=float(np.degrees(x_final[0])),
             deflections_deg=defs_deg,
+            surface_deflections=surface_deflections,
             CL=CL,
             CD=CD,
             drag_basis=basis,
