@@ -810,3 +810,35 @@ def test_planar_strip_read_height_is_the_vertical_height_bit_for_bit():
     ground = GroundPlane(np.array([np.sin(0.07), 0.0, np.cos(0.07)]), -0.4)
     hc = ground.height(lat.qc_mid) / lat.chord
     assert np.array_equal(_polar_read_heights(lat, strips, ground, hc), hc)
+
+
+def test_nonlinear_lifting_line_matches_circulation_with_circulation():
+    """Regression: the nonlinear lifting line read the pressure lift of a polar with both lifts.
+
+    The solver matches the strip circulation to the section lift, so a polar
+    that holds the circulation lift must give the same result as a polar whose
+    Cl is that circulation lift, in free air and in ground effect.
+    """
+    import numpy as np
+
+    import ventorum as vt
+
+    a = np.radians(np.linspace(-8.0, 16.0, 25))
+    circ = 2 * np.pi * (a + np.radians(2.0)) * (1 - 0.02 * a**2)
+    both = vt.TabulatedAirfoil(name="both", alpha=a, Cl_data=0.98 * circ, Cd_data=0.01 + 0.0 * a,
+                               Cm_data=-0.05 + 0.0 * a, Cl_circulation_data=circ)
+    only = vt.TabulatedAirfoil(name="only", alpha=a, Cl_data=circ, Cd_data=0.01 + 0.0 * a,
+                               Cm_data=-0.05 + 0.0 * a)
+
+    def wing(af):
+        return vt.LiftingSurface(semi_span=4.0, sections=[vt.WingSection(0, 1.0, airfoil=af),
+                                                          vt.WingSection(1, 1.0, airfoil=af)])
+
+    st = vt.SolverSettings(n_panels=12)
+    for h in (None, 2.0):
+        cond = vt.FlightCondition(alpha=np.radians(4.0), h=h)
+        r_both = vt.analyze(wing(both), cond, st, solver="nonlinear")
+        r_only = vt.analyze(wing(only), cond, st, solver="nonlinear")
+        # Same to the convergence tolerance of the nonlinear solve (the start
+        # guess uses the fitted slope of the plain lift table).
+        assert abs(r_both.totals.CL - r_only.totals.CL) <= 1e-6 * abs(r_only.totals.CL)

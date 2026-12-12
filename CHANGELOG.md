@@ -122,6 +122,9 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The nonlinear lifting line matches the strip circulation to the circulation
+  lift of a polar that holds it (Ventorum-2D), in free air and in ground effect,
+  as the viscous coupling does.
 - Use surface pressure for Ventorum-2D lift in free air and in ground effect.
   This changes free-air `Cl` in both `solve_inviscid` and `solve_viscous`.
   Both solvers and their polars keep circulation lift separately.
