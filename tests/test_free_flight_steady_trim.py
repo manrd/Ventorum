@@ -119,3 +119,26 @@ def test_free_flight_guide_uses_the_example_angle_and_start_load():
                             dofs=(), n_steps=1)
     assert f"alpha = {math.degrees(cond.alpha):g} deg with 8 chordwise panels" in guide
     assert f"CL is {result.CL[0]:.3f} at t = 0 and the steady CL is {result.base.totals.CL:.3f}" in guide
+
+
+def test_steady_moment_about_the_cg_does_not_depend_on_the_reference_with_profile_drag():
+    """At nonzero incidence, profile drag must not change the steady moment [N m] about the CG.
+
+    Regression: the profile-drag moment was removed only for a reference
+    above or below z = 0 m. At z = 0 m the moment about the centre of
+    gravity changed with Cd0 and with the x of the reference.
+    """
+    cond = vt.FlightCondition(V_inf=20.0, alpha=math.radians(4.0))
+    cg = np.array([0.25, 0.0, 0.0])
+    args = dict(mass=80.0, inertia=_INERTIA, cg=cg, dofs=(), n_steps=1)
+
+    def moment(rp, cd0):
+        ac = _wing_tail()
+        ac.ref_point = np.array(rp, dtype=float)
+        for surf in ac.surfaces:
+            for section in surf.sections:
+                section.airfoil = vt.LinearAirfoil(Cd0=cd0)
+        return vt.free_flight(ac, cond, _SETT, **args).steady_moment_imbalance_body[1]
+
+    for rp in ([0.25, 0.0, 0.0], [-0.5, 0.0, 0.0], [0.25, 0.0, 0.4]):
+        np.testing.assert_allclose(moment(rp, 0.01), moment(rp, 0.0), rtol=1e-12, atol=1e-9)

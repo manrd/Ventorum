@@ -138,7 +138,8 @@ a minor version can change a public interface.
 - Accept different surface mesh overrides when both error-bar layers
   describe the same physical geometry.
 - Exclude the profile-drag moment for free-flight trim and the incidence
-  step response when the moment reference is above or below z = 0 m.
+  step response for every moment reference, so that the steady force and
+  moment describe one load.
 - Include hinge and intermediate chordwise nodes in each tip clearance.
 - Include profile drag in static drag derivatives when it occurs only
   at a stepped condition.

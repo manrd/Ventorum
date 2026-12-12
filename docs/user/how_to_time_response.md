@@ -123,9 +123,8 @@ flap_step = vt.indicial_response(aircraft, cond, settings, kind="control", contr
 ```
 
 For `kind="alpha"` and `kind="control"`, `res.steady` gives the steady final derivatives from the steady VLM solver on the same lattice.
-For an incidence step, the steady force excludes profile drag. With the
-moment reference above or below z = 0 m, the steady moment also excludes
-the moment of profile drag. At z = 0 m it keeps the full steady moment.
+For an incidence step, the steady force excludes profile drag. The steady
+moment also excludes the moment of profile drag, for every moment reference.
 
 On a loaded wing the solver subtracts two histories and divides by the step
 amplitude. In float32 this can amplify round-off. The result notes give the

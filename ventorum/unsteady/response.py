@@ -322,13 +322,13 @@ def _steady_moment_coefficients(
 ) -> tuple[float, float, float]:
     """Return the steady body moment coefficients [-] for the march.
 
-    Keep the base moment for a reference on the z = 0 plane. For a
-    reference above or below that plane, remove the moment of profile
-    drag about *rp* [m]. Keep the section pitching couples. The mean
+    Remove the moment of profile drag about *rp* [m], for every
+    reference point, so that the moment and the induced-drag force
+    describe one load. Keep the section pitching couples. The mean
     body rates are zero, so all strips use the free-stream direction.
     """
     t = result.totals
-    if t.CDp is None or rp[2] == 0.0:
+    if t.CDp is None:
         return float(t.Cl), float(t.Cm), float(t.Cn)
     lattice = result.details["lattice"]
     cd = np.concatenate([span.Cd_profile for span in result.spanwise])
