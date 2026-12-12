@@ -65,6 +65,13 @@ a minor version can change a public interface.
   The new `ventorum.bodies` package computes isolated loads, ground clearance
   and geometry inputs for parasite drag. Solver totals still cover the lifting
   surfaces alone.
+- Add a private CPU time stepper for rigid 3D panel meshes in free air. It sheds
+  the new wake line a quarter step behind the trailing edge, as the lattice
+  time march does. Refine the time step together with the chord mesh: a
+  smaller step alone can increase the error.
+  It reuses the body factorization and sheds a prescribed Morino wake.
+  The public time-response and free-flight functions are unchanged.
+
 - Agent flight conditions accept optional `mach` where the Python path accepts it.
   The solver correction, trust rating, scope refusal and speed mismatch note follow
   Python. Tools without Mach support keep a refusal that states the reason.
