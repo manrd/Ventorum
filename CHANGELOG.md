@@ -122,6 +122,13 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Use surface pressure for Ventorum-2D lift in free air and in ground effect.
+  This gives both terms of a ground-effect increment the same definition.
+  Keep circulation lift as a separate result in both solvers and their polars.
+- Explain failed trips near the leading edge when the last iterate has a
+  low momentum-thickness Reynolds number. A trip at zero remains valid.
+- Warn below a chord Reynolds number of 1e5 in viscous section solves.
+  Give the measured convergence counts in the Ventorum-2D manual.
 - Reject unknown Ventorum-2D polar options before checking their values.
   Only the flap solver accepts the continuation step.
 - Accept `double` and `float` again as batch precision names for float64 and float32.

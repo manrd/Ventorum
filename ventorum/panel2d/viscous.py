@@ -20,9 +20,8 @@ Newton iteration (see :mod:`ventorum.panel2d.vii`).
   carries the mirror image of the real boundary layer and wake (equal
   source strengths), and there is no boundary layer on the ground. There is
   no height limit: a large height gives the free-air result by computation.
-  ``Cl`` is the surface pressure lift in ground effect (Coulliette and
-  Plotkin 1996, eq. 30). ``Cl_circulation`` keeps 2 Gamma / c. In free air
-  ``Cl`` stays equal to ``Cl_circulation``.
+  ``Cl`` is the surface pressure lift in free air and in ground effect
+  (Coulliette and Plotkin 1996, eq. 30). ``Cl_circulation`` keeps 2 Gamma / c.
 * Alpha sweeps: the angles are solved from the angle closest to zero
   upwards and downwards; each solve starts from the converged solution of
   the previous angle (warm start), with the angle step halved (up to
@@ -107,6 +106,8 @@ COLD_START_BUDGET = 200
 #: that value with a margin of about 1.3. It is also above the former budget of the whole angle (250),
 #: so a step that the former budget allowed is not cut.
 STEP_BUDGET = 300
+#: Chord Reynolds number [-] below which convergence is uncertain in the section sweeps.
+_LOW_RE_WARNING = 1e5
 #: Largest wake length over the chord [-] without a warning. The far-wake model drives the wake shape
 #: factor H to 1 at a finite distance behind the trailing edge, so no state exists beyond, and a longer
 #: wake does not converge. Measured at Re 1e6 with the default settings (NACA 0012 and 4412, 0, 4 and
@@ -336,8 +337,7 @@ class ViscousResult:
     alpha : float or np.ndarray
         Angle of attack [deg].
     Cl : float or np.ndarray
-        Lift coefficient [-]: circulation lift in free air, surface
-        pressure lift in ground effect.
+        Surface pressure lift coefficient [-] in free air and in ground effect.
     Cl_circulation : float or np.ndarray
         Lift coefficient from the total circulation (2 Gamma / c) [-].
     Cd : float or np.ndarray
@@ -741,7 +741,7 @@ def solve_viscous(
     alpha_deg : float or array_like
         Angle of attack [deg].
     Re : float
-        Reynolds number of the reference chord [-].
+        Reynolds number of the reference chord [-]. Values below 1e5 give a warning.
     mach : float
         Free-stream Mach number [-]; only 0 is supported.
     ncrit : float
@@ -751,7 +751,10 @@ def solve_viscous(
         confirms it yet.
     xtr : tuple of float
         Forced transition x/c pair (upper, lower) in [0, 1] [-].
-        A value of 1.0 means free transition only. x/c is the projection of the
+        A value of 1.0 means free transition only. A value of zero
+        requests a trip at the leading edge. Low Re_theta at the trip
+        can prevent convergence of the turbulent layer.
+        x/c is the projection of the
         point on the chord line of the reference geometry (see
         :func:`ventorum.panel2d.solver.section_reference`), from the
         leading edge le towards the trailing-edge midpoint te, over the
@@ -892,6 +895,7 @@ def solve_viscous(
         restart_false_branches(out, states, body, Re, tol, max_iter, kw, rules=rules)
     rows = [out[float(a)] for a in alphas]
     add_note(rows, wake_note)
+    _warn_low_re(rows, Re, "solve_viscous")
     bad = [r for r in rows if not r["converged"]]
     for r in bad:
         warnings.warn(f"solve_viscous: alpha = {r['alpha']:g} deg did not converge: {r['reason']}",
@@ -1117,6 +1121,16 @@ def warn_transition_rule(rows, solver: str, stacklevel: int = 3):
                 if part.startswith("transition rule:"):
                     warnings.warn(f"{solver}: alpha = {r['alpha']:g} deg: {part}.", UserWarning,
                                   stacklevel=stacklevel)
+
+
+def _warn_low_re(rows, re: float, solver: str):
+    """Warn once per sweep and keep the chord Reynolds number [-] warning on each row."""
+    if re < _LOW_RE_WARNING:
+        value = np.format_float_positional(float(re), trim="-")
+        note = (f"chord Re = {value} is below {_LOW_RE_WARNING:g}. Convergence is uncertain "
+                "and the boundary layer can separate over much of the chord")
+        add_note(rows, note)
+        warnings.warn(f"{solver}: {note}.", UserWarning, stacklevel=3)
 
 
 def add_note(rows, note: str | None):
@@ -1488,7 +1502,10 @@ def ground_contact(body, alpha, kw) -> str | None:
 
 
 def zero_lift_angle(body, kw) -> float:
-    """Return the inviscid zero-lift angle of a section [deg] (free air or ground effect).
+    """Estimate the inviscid zero-lift angle [deg] for the cold start.
+
+    Keep the original continuation path. Use zero circulation in free
+    air and zero pressure lift in ground effect for this estimate only.
 
     Parameters
     ----------
@@ -1516,7 +1533,8 @@ def zero_lift_angle(body, kw) -> float:
     opts = {} if h is None else {"height": h, "height_reference": kw.get("height_reference", "pivot"),
                                  "pivot": kw.get("pivot")}
     a_hi = ZERO_LIFT_PROBE_ANGLES[1]
-    cl = solve_inviscid(body, list(ZERO_LIFT_PROBE_ANGLES), chord_ref=kw.get("chord_ref"), **opts).Cl
+    probe = solve_inviscid(body, list(ZERO_LIFT_PROBE_ANGLES), chord_ref=kw.get("chord_ref"), **opts)
+    cl = probe.Cl_circulation if h is None else probe.Cl_pressure
     # The first probe angle is 0 deg.
     return float(-a_hi * cl[0] / (cl[1] - cl[0]))
 
@@ -1710,15 +1728,17 @@ def row_from_result(setup, res, alpha) -> dict:
     stay.
     """
     if not res.converged:
-        row = _failed_row(alpha, setup.sys.nodes, res.reason, wake_x=setup.sys.wake_nodes)
+        trip = vii._failed_trip_note(setup, res)
+        reason = f"{trip}. {res.reason}" if trip else res.reason
+        row = _failed_row(alpha, setup.sys.nodes, reason, wake_x=setup.sys.wake_nodes)
         row.update(iterations=int(res.iterations), residual=float(res.residual))
         _add_trip_notes(setup, row)
         return row
     o = vii.case_outputs(setup, res.state, res.ue)
     row = {
         "alpha": float(alpha),
-        "Cl": o["Cl_pressure"] if setup.sys.ground else o["Cl"],
-        "Cl_circulation": o["Cl"],
+        "Cl": o["Cl"],
+        "Cl_circulation": o["Cl_circulation"],
         "Cd": o["Cd"],
         "Cd_friction": o["Cd_friction"],
         "Cd_pressure": o["Cd_pressure"],
@@ -1813,7 +1833,7 @@ def solve_viscous_flapped(
     alpha_deg : float or array_like
         Angle of attack [deg].
     Re : float
-        Reynolds number of the reference chord [-].
+        Reynolds number of the reference chord [-]. Values below 1e5 give a warning.
     x_hinge : float
         Hinge chord station [chord units], in (0.05, 0.98).
     deflection_deg : float
@@ -1951,7 +1971,7 @@ def solve_viscous_flapped(
         if not row0["converged"]:
             reason_0 = row0["reason"]
             if "work budget" in reason_0 or row0.get("reason") == "budget":
-                row0["reason"] = "work budget used up at 0 deg (reached 0 deg)"
+                row0["reason"] = f"work budget used up at 0 deg (reached 0 deg): {reason_0}"
             else:
                 row0["reason"] = f"continuation did not converge at deflection 0 deg (reached 0 deg): {reason_0}"
             row0["details"] = {
@@ -2064,6 +2084,10 @@ def solve_viscous_flapped(
                             f"(reached {current_d:g} deg): {res_reason}"
                         )
                     wake_nodes = setup.sys.wake_nodes if setup is not None and hasattr(setup, "sys") else None
+                    if setup is not None and res is not None:
+                        trip = vii._failed_trip_note(setup, res)
+                        if trip:
+                            reason = f"{trip}. {reason}"
                     nodes = setup.sys.nodes if setup is not None and hasattr(setup, "sys") else base_shape.coords
                     row = _failed_row(alpha, nodes, reason, wake_x=wake_nodes)
                     row["newton_iterations"] = total_iterations
@@ -2144,6 +2168,7 @@ def solve_viscous_flapped(
 
     rows = [out[float(a)] for a in alphas]
     add_note(rows, wake_note)
+    _warn_low_re(rows, Re, "solve_viscous_flapped")
     bad = [r for r in rows if not r["converged"]]
     for r in bad:
         warnings.warn(f"solve_viscous_flapped: alpha = {r['alpha']:g} deg did not converge: {r['reason']}",

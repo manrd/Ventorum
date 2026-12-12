@@ -22,20 +22,22 @@ from ventorum.reference.cambered_plate import cambered_plate
 from ventorum.reference.karman_trefftz import karman_trefftz_airfoil
 
 
-def test_free_air_bits_unchanged():
-    """In free air Cl keeps the circulation lift and equals Cl_circulation."""
+def test_free_air_reports_pressure_and_keeps_circulation():
+    """In free air Cl equals the wall pressure lift. Keep the circulation bits."""
     coords = karman_trefftz_airfoil((-0.07, 0.04), 10.0, n_points=81)
     alpha_scalar = 4.0
     r_scalar = solve_inviscid(coords, alpha_scalar, chord_ref=1.0)
     cl_circ_scalar = 2.0 * float(r_scalar.circulation)
-    assert r_scalar.Cl == cl_circ_scalar
-    assert r_scalar.Cl_circulation == r_scalar.Cl
+    assert r_scalar.Cl_circulation == cl_circ_scalar
+    assert r_scalar.Cl == r_scalar.Cl_pressure
+    assert r_scalar.Cl != cl_circ_scalar
 
     alphas = np.array([-2.0, 0.0, 4.0, 8.0])
     r_vec = solve_inviscid(coords, alphas, chord_ref=1.0)
     cl_circ_vec = 2.0 * np.asarray(r_vec.circulation)
-    assert np.array_equal(r_vec.Cl, cl_circ_vec)
-    assert np.array_equal(r_vec.Cl_circulation, r_vec.Cl)
+    assert np.array_equal(r_vec.Cl_circulation, cl_circ_vec)
+    assert np.array_equal(r_vec.Cl, r_vec.Cl_pressure)
+    assert not np.array_equal(r_vec.Cl, cl_circ_vec)
 
 
 def test_ground_effect_cl_equals_cl_pressure():
@@ -53,14 +55,15 @@ def test_ground_effect_cl_equals_cl_pressure():
     assert not np.array_equal(r_vec.Cl, r_vec.Cl_circulation)
 
 
-def test_ground_effect_torch_backend():
-    """Torch backend reports Cl as Cl_pressure in ground effect."""
+@pytest.mark.parametrize("height", [None, 0.4])
+def test_ground_effect_torch_backend(height):
+    """The torch backend reports pressure lift with or without the ground."""
     torch = pytest.importorskip("torch")
     coords = karman_trefftz_airfoil((-0.07, 0.04), 10.0, n_points=81)
     alphas = np.array([0.0, 4.0])
-    r_torch = solve_inviscid(coords, alphas, height=0.4, backend="torch", dtype=torch.float64)
+    r_torch = solve_inviscid(coords, alphas, height=height, backend="torch", dtype=torch.float64)
     assert torch.equal(r_torch.Cl, r_torch.Cl_pressure)
-    r_np = solve_inviscid(coords, alphas, height=0.4, backend="numpy")
+    r_np = solve_inviscid(coords, alphas, height=height, backend="numpy")
     assert np.allclose(r_torch.Cl.numpy(), r_np.Cl, atol=1e-10, rtol=0.0)
     assert np.allclose(r_torch.Cl_circulation.numpy(), r_np.Cl_circulation, atol=1e-10, rtol=0.0)
 
@@ -96,31 +99,51 @@ def test_thin_flat_plate_matches_discrete_vortex_reference():
     assert circ_diff > 0.08
 
 
-def _check_viscous_lift(result, height):
-    """Check the lift field rule of a viscous result.
-
-    In free air Cl is the circulation lift; in ground effect Cl is the
-    surface pressure lift; Cl_circulation keeps the circulation lift in
-    both. (The circulation lift itself is checked against the mirror-image
-    solve in test_panel2d.py.)
-    """
+def _check_viscous_lift(result):
+    """Check both lift fields of a viscous result."""
     assert np.all(result.converged)
     cl = np.atleast_1d(result.Cl)
     circulation = np.atleast_1d(result.Cl_circulation)
     pressure = np.atleast_1d(result.Cl_pressure)
     assert np.all(np.isfinite(circulation)) and np.all(np.isfinite(pressure))
-    assert np.array_equal(cl, pressure if height is not None else circulation)
+    assert np.array_equal(cl, pressure)
     assert not np.array_equal(circulation, pressure)
+
+
+def test_viscous_ground_increment_uses_pressure_at_both_heights():
+    """The difference from free air must use the same force at both ends."""
+    shape = airfoil("4412").repanel(n_panels=140).coords
+    free = solve_viscous(shape, 3.0, 1e6)
+    _check_viscous_lift(free)
+    for height in (2.0, 0.5):
+        ground = solve_viscous(shape, 3.0, 1e6, height=height)
+        _check_viscous_lift(ground)
+        assert ground.Cl - free.Cl == ground.Cl_pressure - free.Cl_pressure
+        assert ground.Cl - free.Cl != ground.Cl_pressure - free.Cl_circulation
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_free_air_batch_pressure_lift(device):
+    """The batch must also use pressure lift on the warm start."""
+    torch = pytest.importorskip("torch")
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    body = airfoil("0012").repanel(n_panels=80).coords
+    cases = [ViscousCase(body, alpha, 1e6) for alpha in (2.0, 3.0)]
+    results = solve_viscous_batch(cases, device=device, dtype=torch.float64)
+    assert np.array_equal(results.Cl, [r.Cl_pressure for r in results])
+    for result in results:
+        _check_viscous_lift(result)
 
 
 @pytest.mark.slow
 @pytest.mark.parametrize("height", [None, 0.2])
 @pytest.mark.parametrize("alphas", [4.0, [4.0, 5.0]], ids=["scalar", "sweep"])
 def test_viscous_lift_field_choice(height, alphas):
-    """Keep circulation lift exactly, and report pressure lift near the ground."""
+    """Keep circulation lift and report pressure lift at every height."""
     shape = airfoil("4412", n_points=81)
     result = solve_viscous(shape, alphas, 1e6, height=height)
-    _check_viscous_lift(result, height)
+    _check_viscous_lift(result)
 
 
 @pytest.mark.slow
@@ -134,8 +157,8 @@ def test_viscous_batch_lift_field_choice(device):
     cases = [ViscousCase(shape, a, 1e6, height=h)
              for h in (None, 0.2) for a in (4.0, 5.0)]
     results = solve_viscous_batch(cases, device=device, dtype=torch.float64)
-    for case, result in zip(cases, results):
-        _check_viscous_lift(result, case.height)
+    for result in results:
+        _check_viscous_lift(result)
 
 
 @pytest.mark.parametrize("mode", ["scalar", "sweep", "batch"])
@@ -168,3 +191,4 @@ def test_polar_source_uses_reported_viscous_lift(monkeypatch, height):
     monkeypatch.setattr("ventorum.aero.polar_source_v2d.solve_viscous", solve)
     polar = Ventorum2DPolarSource(cache=False).polar("4412", 1e6, [4.0], height=height)
     assert np.array_equal(polar.Cl_data, [0.5])
+    assert np.array_equal(polar.Cl_circulation_data, [0.6])

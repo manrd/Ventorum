@@ -77,8 +77,9 @@ force (pressure) lift of a section differs from its circulation lift
 height, the residual reads the circulation lift of the polar
 (``TabulatedAirfoil.Cl_circulation``) when the polar has it. A ground
 polar without circulation data is read with its ``Cl`` as before, and the
-result gets a trust note. In free air the two definitions are equal and
-the residual reads ``Cl``. The reported loads are the Kutta-Joukowski
+result gets a trust note. In free air the residual reads ``Cl``.
+For Ventorum-2D this is the pressure lift, which can differ from the
+circulation lift even in free air. The reported loads are the Kutta-Joukowski
 forces of the lattice with the local velocity, images included: the force
 on the wing.
 

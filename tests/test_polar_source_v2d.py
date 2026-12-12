@@ -27,6 +27,21 @@ def test_source_implements_the_polar_protocol():
     assert isinstance(source, SectionPolarSource)
 
 
+def test_cached_polar_keeps_the_low_reynolds_warning(tmp_path, monkeypatch):
+    source = Ventorum2DPolarSource(cache=PolarCache(tmp_path), n_panels=140)
+    with pytest.warns(UserWarning, match="Re = 30000.*100000"):
+        fresh = source.polar("naca 0012", 3e4, [0.0, 2.0])
+
+    def unexpected_solve(*args, **kwargs):
+        pytest.fail("The polar must come from the cache.")
+
+    monkeypatch.setattr("ventorum.aero.polar_source_v2d.solve_viscous", unexpected_solve)
+    with pytest.warns(UserWarning, match="Re = 30000.*100000"):
+        cached = source.polar("naca 0012", 3e4, [0.0, 2.0])
+    np.testing.assert_array_equal(cached.Cl_data, fresh.Cl_data)
+    np.testing.assert_array_equal(cached.Cl_circulation_data, fresh.Cl_circulation_data)
+
+
 def test_concurrent_free_air_polars_use_private_pivots(monkeypatch):
     """Two calls for one section reuse the LU matrix and give the sequential bits."""
     import threading
@@ -275,7 +290,7 @@ def test_height_polars():
 #: changes Cl by about Cl^2 c / (4 pi h) = 8e-5 here (the inviscid 2D
 #: solver gives 4e-5). The bound adds the coupling tolerance of the
 #: viscous solve with margin.
-HEIGHT_50_CL_TOLERANCE = 2e-3
+HEIGHT_50_CL_TOLERANCE = 1e-4
 
 
 @pytest.mark.slow

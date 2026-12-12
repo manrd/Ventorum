@@ -330,7 +330,7 @@ def test_table_interpolates_cl_circulation_like_cl(tmp_path):
 def _fake_result(alpha_deg, height):
     alphas = np.atleast_1d(np.asarray(alpha_deg, dtype=float))
     cl = 2.0 * np.pi * np.radians(alphas)
-    shift = 0.0 if height is None else 0.05 / float(height)
+    shift = 0.001 if height is None else 0.05 / float(height)
     return SimpleNamespace(alpha=alphas, Cl=cl - shift, Cl_circulation=cl + shift, Cd=np.full(alphas.shape, 0.01),
                            Cm=np.zeros(alphas.shape), converged=np.ones(alphas.shape, dtype=bool))
 
@@ -349,10 +349,12 @@ def fake_2d(monkeypatch):
     return calls
 
 
-def test_ventorum2d_source_stores_the_circulation_lift_in_ground_effect(tmp_path, fake_2d):
+def test_ventorum2d_source_stores_both_lifts_at_each_height(tmp_path, fake_2d):
     source = Ventorum2DPolarSource(cache=PolarCache(tmp_path))
     free = source.polar("naca 0012", 1e6, [0.0, 4.0])
-    assert free.Cl_circulation_data is None
+    free_ref = _fake_result([0.0, 4.0], None)
+    np.testing.assert_array_equal(free.Cl_data, free_ref.Cl)
+    np.testing.assert_array_equal(free.Cl_circulation_data, free_ref.Cl_circulation)
     ground = source.polar("naca 0012", 1e6, [0.0, 4.0], height=0.25)
     ref = _fake_result([0.0, 4.0], 0.25)
     np.testing.assert_array_equal(ground.Cl_data, ref.Cl)
@@ -365,11 +367,16 @@ def test_ventorum2d_source_stores_the_circulation_lift_in_ground_effect(tmp_path
     # A table of ground polars carries the circulation lift.
     table = build_polar_table(source, "naca 0012", [1e6], [0.0, 4.0], h_over_c=[0.25, 0.5], workers=1)
     np.testing.assert_array_equal(table.Cl_circulation[0, 0, 0], ref.Cl_circulation)
-    assert build_polar_table(source, "naca 0012", [1e6], [0.0, 4.0], workers=1).Cl_circulation is None
+    free_table = build_polar_table(source, "naca 0012", [1e6], [0.0, 4.0], workers=1)
+    np.testing.assert_array_equal(free_table.Cl_circulation[0, 0], free_ref.Cl_circulation)
+    sliced = free_table.at(1e6, 0.0)
+    np.testing.assert_array_equal(sliced.Cl_data, free_ref.Cl)
+    np.testing.assert_array_equal(sliced.Cl_circulation_data, free_ref.Cl_circulation)
+    assert len(fake_2d) == 3
 
 
-def test_old_ground_cache_entry_without_circulation_is_solved_again(tmp_path, fake_2d):
-    """Regression guard: a ground entry of the older format has no circulation lift; it is a miss."""
+def test_old_cache_entry_without_circulation_is_solved_again(tmp_path, fake_2d):
+    """A cache entry without the second lift is a miss at any height."""
     cache = PolarCache(tmp_path)
     source = Ventorum2DPolarSource(cache=cache)
     source.polar("naca 0012", 1e6, [0.0, 4.0], height=0.4)
@@ -381,10 +388,13 @@ def test_old_ground_cache_entry_without_circulation_is_solved_again(tmp_path, fa
         path.write_text(json.dumps(data))
     ground = source.polar("naca 0012", 1e6, [0.0, 4.0], height=0.4)
     assert len(fake_2d) == 3 and ground.Cl_circulation_data is not None
-    source.polar("naca 0012", 1e6, [0.0, 4.0])  # a free-air entry stays a hit
-    assert len(fake_2d) == 3
+    free = source.polar("naca 0012", 1e6, [0.0, 4.0])
+    assert len(fake_2d) == 4 and free.Cl_circulation_data is not None
     source.polar("naca 0012", 1e6, [0.0, 4.0], height=0.4)  # the new entry is a hit
-    assert len(fake_2d) == 3
+    assert len(fake_2d) == 4
+    again = source.polar("naca 0012", 1e6, [0.0, 4.0])
+    assert len(fake_2d) == 4
+    np.testing.assert_array_equal(again.Cl_circulation_data, free.Cl_circulation_data)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

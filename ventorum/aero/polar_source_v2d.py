@@ -33,12 +33,10 @@ not parallel to the x axis the two angle frames differ by that angle (about
 0.2 deg for NACA 4412, whose farthest point from the trailing edge is not
 the NACA leading edge).
 
-Lift definitions. The polar stores the pressure lift in ground effect
-and the circulation lift in free air in ``Cl_data`` [-]. The two
-definitions can differ even in free air, and the choice of a common
-definition remains open. In ground effect the polar also stores the
-circulation lift ``2 Gamma / c`` [-] in ``Cl_circulation_data``
-(Coulliette and Plotkin 1996). In free air this field is None.
+In free air and in ground effect the polar stores the surface pressure
+lift in ``Cl_data`` [-] and the circulation lift ``2 Gamma / c`` [-] in
+``Cl_circulation_data``. These values can differ even in free air. Use
+``Cl_data`` at both heights to compute the ground effect on the force.
 
 The cache key holds the package version, the solver revision
 (``ventorum.panel2d.SOLVER_REVISION``) and a sha256 fingerprint of the source
@@ -72,7 +70,7 @@ from ventorum.airfoil import airfoil
 from ventorum.airfoil.naca import is_naca_designation
 from ventorum.core.datatypes import TabulatedAirfoil
 from ventorum.panel2d.solver import check_point
-from ventorum.panel2d.viscous import _check_viscous_inputs, check_chord_ref, solve_viscous
+from ventorum.panel2d.viscous import _check_viscous_inputs, _warn_low_re, check_chord_ref, solve_viscous
 
 #: Start texts of the notes of :func:`ventorum.panel2d.viscous.row_from_result` that
 #: mark a converged angle whose loads must not be used: a near-wake sawtooth (a
@@ -438,11 +436,9 @@ class Ventorum2DPolarSource:
             angles, and the gap
             mask of the polar marks each table interval that bridges a
             dropped angle (a lookup there gives a warning, once per
-            polar). ``Cl_data`` [-] holds the pressure lift in ground effect
-            and the circulation lift in free air. The two definitions can
-            differ, and the choice of a common definition remains open.
-            With a *height*, ``Cl_circulation_data`` holds the circulation
-            lift ``2 Gamma / c`` [-]. In free air it is None.
+            polar). In free air and in ground effect, ``Cl_data`` holds
+            the pressure lift [-] and ``Cl_circulation_data`` holds the
+            circulation lift ``2 Gamma / c`` [-].
         """
         try:
             mach_val = float(mach)
@@ -534,14 +530,14 @@ class Ventorum2DPolarSource:
                 "options": {k: _json_value(v) for k, v in sorted(settings.items())},
             }
             hit = self._cache.get(payload)
-            # A ground-effect entry written before the circulation lift was
-            # stored is a miss: the solver runs again and replaces it.
-            if hit is not None and (h_val is None or hit.Cl_circulation_data is not None):
+            # An old free-air entry can hold circulation lift in Cl_data.
+            if hit is not None and hit.Cl_circulation_data is not None:
                 # The cached polar holds the converged angles only: the requested
                 # angles give the dropped angles and the gap mask again.
                 self.last_dropped = int(unique_req.size - np.atleast_1d(hit.alpha).size)
                 if self.last_dropped:
                     hit.gap_mask = gap_mask(unique_req, np.degrees(np.atleast_1d(hit.alpha)))
+                _warn_low_re((), re_val, "Ventorum2DPolarSource.polar")
                 return hit
 
         res = solve_viscous(
@@ -557,10 +553,7 @@ class Ventorum2DPolarSource:
         res_cls = np.atleast_1d(np.asarray(res.Cl, dtype=float))
         res_cds = np.atleast_1d(np.asarray(res.Cd, dtype=float))
         res_cms = np.atleast_1d(np.asarray(res.Cm, dtype=float))
-        # The circulation lift is stored in ground effect only (equal to Cl in free air).
-        res_circ = (
-            None if h_val is None else np.atleast_1d(np.asarray(res.Cl_circulation, dtype=float))
-        )
+        res_circ = np.atleast_1d(np.asarray(res.Cl_circulation, dtype=float))
         res_conv = np.atleast_1d(np.asarray(res.converged, dtype=bool))
         reasons = getattr(res, "reason", None)
         if reasons is None or isinstance(reasons, str):
@@ -590,8 +583,7 @@ class Ventorum2DPolarSource:
                     kept_cls.append(float(res_cls[idx]))
                     kept_cds.append(float(res_cds[idx]))
                     kept_cms.append(float(res_cms[idx]))
-                    if res_circ is not None:
-                        kept_circ.append(float(res_circ[idx]))
+                    kept_circ.append(float(res_circ[idx]))
 
         n_requested = unique_req.size
         dropped = n_requested - len(kept_alphas)
@@ -612,7 +604,7 @@ class Ventorum2DPolarSource:
             Cd_data=np.asarray(kept_cds, dtype=float),
             Cm_data=np.asarray(kept_cms, dtype=float),
             Re=re_val,
-            Cl_circulation_data=None if h_val is None else np.asarray(kept_circ, dtype=float),
+            Cl_circulation_data=np.asarray(kept_circ, dtype=float),
             gap_mask=gap_mask(unique_req, kept_alphas) if dropped else None,
         )
 

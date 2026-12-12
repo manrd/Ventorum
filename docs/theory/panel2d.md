@@ -66,7 +66,9 @@ Ground effect (flat ground $y = 0$): each body has a mirror image with opposite 
 
 ## Forces and moments
 
-In free air, $C_l$ is the circulation lift from Kutta-Joukowski ($2\Gamma/c$), including the gap-panel vortex. In ground effect, near a wall the Kutta-Joukowski relation does not hold; $C_l$ is the surface pressure lift ($C_{l,pressure}$, Coulliette and Plotkin 1996, eq. 30). The field $C_{l,circulation}$ keeps the circulation lift ($2\Gamma/c$) in both cases. Pressure forces: $C_p = 1 - \gamma^2$, integrated exactly over each wall panel for $\gamma$ linear on the panel (panel mean $1 - (\gamma_1^2 + \gamma_1\gamma_2 + \gamma_2^2)/3$). $C_m$ about the moment reference point in the body-0 frame before rotation, nose up positive.
+In free air and in ground effect, `Cl` is the surface pressure lift (`Cl_pressure`). Use this force at both heights to calculate a ground-effect increment. `Cl_circulation` gives $2\Gamma/c$ for unit free-stream speed and includes the gap-panel vortex. A finite mesh can give different values even in free air. Near a wall the total circulation alone does not give the force (Coulliette and Plotkin 1996, eq. 30).
+
+Pressure forces: $C_p = 1 - \gamma^2$, integrated exactly over each wall panel for $\gamma$ linear on the panel (panel mean $1 - (\gamma_1^2 + \gamma_1\gamma_2 + \gamma_2^2)/3$). $C_m$ about the moment reference point in the body-0 frame before rotation, nose up positive.
 
 Reference geometry: the chord line from the leading edge to the trailing-edge midpoint, and the reference chord $c$. Body 0 gives it (`section_reference`). An `AirfoilShape` can hold one; `AirfoilShape.with_flap` stores the one of the section before the deflection, the reference of thin-airfoil theory (Glauert 1927). Otherwise it is the one of body 0 as given: the leading edge is the point farthest from the trailing-edge midpoint (the definition of `ventorum.airfoil`), and $c$ is the distance between them (`section_chord`). A plain flap moves the trailing edge, so a deflected section given as an array is shorter than the section before the deflection and its chord line is tilted; give the flapped shape, or the explicit values.
 
@@ -82,14 +84,14 @@ Potential flow; the Kutta condition fixes the circulation. Ground effect is the 
 
 ## Verification
 
-[V15](../verification_report.md) in the verification report: Karman-Trefftz section (circle center (-0.07, 0.04), trailing-edge angle 10 deg), $C_l$ and $C_{l,pressure}$ against the exact solution, and the observed order of the largest $C_p$ error without the trailing-edge node.
+[V15](../verification_report.md) in the verification report: Karman-Trefftz section (circle center (-0.07, 0.04), trailing-edge angle 10 deg), pressure lift against the exact solution, and the observed order of the largest $C_p$ error without the trailing-edge node.
 
 The exact $C_l$ uses the chord of the smooth section: the leading edge is the point of the mapped circle with the smallest $x$, found by a bounded 1D minimisation over the circle angle. Thus the exact $C_l$ does not depend on the number of contour points (`tests/test_karman_trefftz.py`). The section coordinates keep the unit chord of their own nodes.
 
 Tests in `tests/test_panel2d.py`, `tests/test_karman_trefftz.py`:
 
 - closed-form stream-function and velocity influences against composite Gauss quadrature (break points at $t = \xi$), 0.1 to 5 panel lengths away, 1e-10 relative; image source influences likewise;
-- Karman-Trefftz airfoil (10 deg trailing edge): $C_l$ within 0.5 % of exact at 200 panels, $C_l$ and $C_{l,pressure}$ within 1 %, $|C_{d,pressure}| < 10^{-3}$; the largest $C_p$ error over all nodes except the trailing-edge node decreases from 100 to 200 to 400 panels with an observed order of at least 1 (at a sharp edge of angle $\tau$ the exact speed is zero but rises as $r^{\tau/(2\pi - \tau)}$, here $r^{0.029}$, so the node values next to the edge converge to it far too slowly for these meshes);
+- Karman-Trefftz airfoil (10 deg trailing edge): pressure and circulation lift each within 0.5 % of exact at 200 panels and within 1 % of each other, $|C_{d,pressure}| < 10^{-3}$; the largest $C_p$ error over all nodes except the trailing-edge node decreases from 100 to 200 to 400 panels with an observed order of at least 1 (at a sharp edge of angle $\tau$ the exact speed is zero but rises as $r^{\tau/(2\pi - \tau)}$, here $r^{0.029}$, so the node values next to the edge converge to it far too slowly for these meshes);
 - symmetric Joukowski section at $\alpha = 0$: $|C_l| < 10^{-10}$; superposition equals a direct solve to 1e-12;
 - prescribed sources against an independent dense assembly by quadrature (written in the test), in free air and in ground effect, sharp and blunt sections, 1e-10; a uniform source sheet on a circle leaves the surface speed unchanged;
 - ground effect against an explicit mirror body (1e-10), $h/c$ = 1000 against free air (1e-4), suction near the ground, geometry under the ground;

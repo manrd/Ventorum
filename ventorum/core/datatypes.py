@@ -156,14 +156,13 @@ class TabulatedAirfoil:
         Reynolds number this polar was generated / measured at.
     Cl_circulation_data : np.ndarray | None
         Circulation lift coefficient ``2 Gamma / (V c)`` [-] at *alpha*
-        (optional, same length as *alpha*). A section in ground effect has
-        two lift definitions: ``Cl_data`` holds the force (pressure) lift,
-        this array the lift of the total circulation. They differ near a
+        (optional, same length as *alpha*). Ventorum-2D gives the surface
+        pressure lift in ``Cl_data`` and the lift of the total circulation
+        in this array. These values can differ in free air. They differ near a
         wall because the Kutta-Joukowski relation on the total circulation
         does not give the force there (C. Coulliette and A. Plotkin,
         "Aerofoil ground effect revisited", The Aeronautical Journal 100,
-        1996). None (default) means that the polar gives no circulation lift. In free
-        air the two definitions are equal for a single section.
+        1996). None (default) means that the polar gives no circulation lift.
     gap_mask : np.ndarray | None
         Gap mask of the table (optional): one bool per interval between
         neighbouring angles of the sorted table (see :meth:`tables`),

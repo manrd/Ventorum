@@ -200,7 +200,7 @@ The full description, with the closed-form influences, the branch cuts of the so
 - Exact closed forms of all influences, with an equivalent far-field form (log1p and atan2) that keeps float32 accuracy.
 - Free air: one LU factorization per geometry, two right-hand sides superposed for any angle. Sources add right-hand-side columns only.
 - Ground effect: the method of images about the flat ground $y = 0$ (mirror vortices of opposite sign, mirror sources of the same sign); the geometry is rotated about the pivot, and `height_reference="pivot"` places the pivot (default the quarter chord) at the given height.
-- $C_l$ by Kutta-Joukowski of the total circulation in free air, and by surface pressure integration in ground effect ($C_{l,circulation}$ keeps the circulation lift); pressure forces by exact integration of $C_p = 1 - \gamma^2$ over each wall panel.
+- The solver integrates $C_p = 1 - \gamma^2$ exactly over each wall panel. It reports pressure lift as `Cl` in free air and in ground effect. `Cl_circulation` gives the lift from the total circulation.
 - Reference values: the reference chord (`chord_ref`) and the moment reference point (`moment_ref`) are inputs of the solvers, the batch solver, the polar source and the agent tool. By default they come from the reference geometry of the section: the chord line from the leading edge to the trailing-edge midpoint of the section as given, its length, and the quarter-chord point on it. A flapped `AirfoilShape` holds the reference geometry of the section before the deflection, as in thin-airfoil theory (Glauert 1927); the polar source and the agent tool pass the flapped shape. The default pivot of the ground-effect placement is the same quarter-chord point.
 
 ## Integral boundary layer
@@ -220,7 +220,7 @@ The full description is in [](panel2d_viscous.md). Summary:
 - One global Newton iteration on $(\theta, m, c)$ at all stations of both sides and of the wake (fully simultaneous coupling; Drela and Giles 1987), with the exact Jacobian. The stagnation point and the transition intervals are updated between iterations.
 - The first wake station takes $\theta_w = \theta_u + \theta_l$ and $\delta^*_w = \delta^*_u + \delta^*_l + h_{TE}$ (Drela 1989).
 - The initial wake shear-stress coefficient is the mean of the two surface values weighted by momentum thickness, $C_{\tau,w} = (\theta_u C_{\tau,u} + \theta_l C_{\tau,l}) / (\theta_u + \theta_l)$, from Drela (1989), eq. (29).
-- Lift: `Cl` is the surface pressure lift (`Cl_pressure`) in ground effect, as in the inviscid solver (Coulliette and Plotkin 1996, eq. 30; see [](panel2d.md)). `Cl_circulation` keeps $2\Gamma/c$ in both solvers. In free air, the viscous `Cl` stays equal to `Cl_circulation`, with the same bits as before. The sequential and batched solvers use this rule.
+- The sequential and batched solvers report surface pressure lift (`Cl_pressure`) as `Cl` at all heights. `Cl_circulation` keeps $2\Gamma/c$ for unit free-stream speed. The two values can differ even in free air. Use `Cl` in both terms of the ground-effect increment.
 - Drag: Squire-Young at the wake end (Squire and Young 1938). The skin-friction drag and the surface-pressure drag are given separately as a check.
 - A case that does not converge returns `converged=False`, its residual, its work counters and a reason; its loads and distributions are NaN (the last iterate is not a solution). A singular linear system gives a failed angle with a reason, not an exception. There are no result overrides and no fallback to other models.
 - Check `converged` for each angle before you use `separation_flags`. For a failed angle the pair `(False, False)` has no meaning. It gives no evidence of attached flow. See `reason` for the cause of failure.
@@ -234,7 +234,7 @@ Only the quasi-simultaneous first estimate of a cold start may retry. The cold s
 
 The compiled kernels evaluate the boundary-layer residuals and Jacobians on the host in float64. On CUDA, the solver copies the station values to the host. It sends the residuals and the nonzero Jacobian entries back to the device. The device assembles the dense matrices and computes the edge velocities and Newton steps. The compiled CPU path uses numpy arrays in float64 and torch for the linear solves.
 
-The sequential solver solves the angles $\ge 0$ upwards and the angles $< 0$ downwards, each from the converged state of the previous angle, with halved angle steps when needed. An angle without a converged neighbour first tries one solve at the angle from the quasi-simultaneous first estimate (the angle probe, see [](panel2d_viscous.md)); when that fails, it starts cold at the inviscid zero-lift angle and continues to the angle in steps of at most 2 deg.
+The sequential solver solves the angles $\ge 0$ upwards and the angles $< 0$ downwards, each from the converged state of the previous angle, with halved angle steps when needed. An angle without a converged neighbour first tries one solve at the angle from the quasi-simultaneous first estimate (the angle probe, see [](panel2d_viscous.md)); when that fails, it starts cold at the inviscid zero-lift angle and continues to the angle in steps of at most 2 deg. The starting angle uses zero circulation in free air and zero pressure lift in ground effect. This choice keeps the continuation path unchanged.
 
 ## Polar sources and tables
 
@@ -247,6 +247,12 @@ The protocol `SectionPolarSource` defines the standard interface for 2D section 
 ```
 
 `Ventorum2DPolarSource` implements this protocol using the in-house viscous panel solver. It supports automated on-disk caching through `PolarCache`.
+
+The polar stores pressure lift in `Cl_data` and circulation lift in
+`Cl_circulation_data` for free air and ground effect. `PolarTable`
+interpolates `Cl` and `Cl_circulation` separately. Rebuild saved free-air
+tables from earlier versions to use pressure lift. The polar cache
+checks the solver revision automatically.
 
 Both sources translate section points to put the leading edge at the origin
 and scale them to unit chord. They keep the angle of the section axes.
@@ -299,10 +305,30 @@ Gaps. An angle that does not converge is dropped from the polar, and the PCHIP i
 
 - Angles of attack within the attached and mildly separated pre-stall regime.
 - Mach number below 0.3.
-- Chord Reynolds numbers from $10^4$ to $10^8$.
+- Use chord Reynolds numbers from $10^5$ to $10^7$ as a guide for convergence. Check each angle. Below $10^5$ the solver warns and keeps the result. The table below gives the measured coverage.
+- A trip at or near the leading edge can give a low momentum-thickness Reynolds number at transition. See [](panel2d_viscous.md) for the failure reason.
+- After stall or at large flap deflections, the solver can converge with large boundary-layer shape factors. Check the separation flags and the shape factors before you use the loads. There is no automatic upper-limit check on the shape factors.
 - Any ground height where the geometry stays above the ground; there is no height limit. A wake line that reaches the ground stops the case with a reason.
 - Strongly flapped sections (10 deg or more) can have more than one converged solution: in a study of 72 angles one angle had a second solution with $|\Delta C_l|$ 2.6e-3, found only by a warm start from the higher angle. The start path decides which one the solver returns; there is no warning. See [](panel2d_viscous.md), "Multi-element and flaps".
 - Also without flaps, two start paths can end at two close converged solutions ($|\Delta C_l|$ up to 1.4e-5 measured in ground effect). A change of the start strategy can move a converged result by this amount. See [](panel2d_viscous.md), "Multi-element and flaps".
+
+### Convergence by chord Reynolds number
+
+The free-air sweeps used the default viscous settings and repaneled sections.
+The first four rows cover NACA 0012, 2412 and 4412 from -2 to 8 deg in
+steps of 2 deg. The last two cover NACA 0012 at 0, 2 and 4 deg and NACA
+4412 at 0 and 4 deg. These counts measure numerical convergence only.
+A smaller angle step, a different panel count or a different section can
+change the outcome.
+
+| Chord $Re$ | Converged / requested | Panels |
+| ---: | ---: | ---: |
+| 1e4 | 0 / 18 | 160 |
+| 3e4 | 13 / 18 | 160 |
+| 1e5 | 17 / 18 | 160 |
+| 2e5 | 17 / 18 | 160 |
+| 1e7 | 5 / 5 | 140 |
+| 1e8 | 3 / 5 | 140 |
 
 ## Implementation
 

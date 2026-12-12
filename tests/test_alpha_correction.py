@@ -623,6 +623,7 @@ def test_ventorum2d_source_works_in_the_coupling(monkeypatch, tmp_path):
     def fake_solve(bodies, alpha_deg, Re, **kwargs):
         a = np.atleast_1d(np.asarray(alpha_deg, dtype=float))
         return SimpleNamespace(alpha=a, Cl=2.0 * np.pi * np.radians(a), Cd=np.full(a.shape, 0.01),
+                               Cl_circulation=np.pi * np.radians(a),
                                Cm=np.zeros(a.shape), converged=np.ones(a.shape, dtype=bool))
 
     monkeypatch.setattr(v2d, "solve_viscous", fake_solve)
