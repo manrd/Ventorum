@@ -17,7 +17,7 @@ The tuner (`ventorum.hardware.tuner`) measures in this order:
 
 1. For each size class (small, medium, large unless `--quick`), the fastest kernel backend for each kernel function (`tensor`, `influence`, `induced`, `trefftz`). Within 3 % of the fastest, Numba wins, then Cython, then PyTorch, then numpy.
 2. With those backends active, the best thread count for one case that runs alone. An entry is written only when its median time beats all cores by more than 5 % (median of at least 5 repeats); else single solves use all cores.
-3. With those backends active, the best split of the cores for batches (cases in parallel against threads per case).
+3. With those backends active, the best split of the cores for batches of independent cases (cases in parallel against threads per case), measured through the case runner, and, as a separate entry, the best choice for sweeps on one lattice (one batched sweep or a worker pool).
 3b. With those backends active, for each solver family (`vlm`, `linear`, `nonlinear`) and size class, the kernel threads of one case inside a 33-case batch on the sweep path (`solve_batch` with the CPU path). A cell is written (`batch_threads[family][size_class]`) only when its median time beats all cores by more than 5 % (median of 3 repeats); else the sweeps use all cores. A profile with the old flat form (per size class, without the family) still loads; the reader ignores that form and uses all cores.
 4. With a CUDA GPU and the GPU pipelines (see [Run solves on the GPU](how_to_gpu)), the cost model of the `"auto"` device: for the vortex lattice and the linear and nonlinear lifting lines, at a few panel counts, the times of sweeps of a few batch sizes on the CPU (with the settings of steps 1 to 3) and on the GPU.
 4b. In a full run, the separate `panel3d` cost model. It measures one free-air condition on three half meshes, from small to the factory default mesh. Each call builds a new `PanelSolver` directly, so assembly, factorization and evaluation run on every repeat. The CPU uses Numba. The GPU assembles in float64 and solves in the selected precision. Both paths get a warm-up; GPU timings follow the active-clock warm-up. Each timing is the median of three repeats. A GPU winner must beat the CPU by more than 5 % and pass a separate measurement with the device order reversed. The model keeps the smaller CPU median and the larger GPU median. A quick run skips this step.
@@ -33,7 +33,7 @@ The panel entry is `settings.gpu.panel3d.<precision>`. It stores panel counts (`
 
 Ventorum ignores profiles with an unsupported schema or a different machine fingerprint. It never starts the tuner on its own. Without a matching profile it uses built-in defaults.
 
-The fingerprint excludes the GPU. At first use of a cost model, Ventorum compares `settings.gpu.name` with the current GPU name when both are available. If they differ, it warns once and keeps the model. Run `ventorum-tune` again after a GPU change.
+The fingerprint includes the GPU name. After a GPU change, the old profile no longer matches: Ventorum warns once, uses the built-in defaults and asks you to run `ventorum-tune` again.
 
 ## Effect on results
 
