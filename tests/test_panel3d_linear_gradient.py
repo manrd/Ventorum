@@ -33,7 +33,8 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from ventorum.core.datatypes import LiftingSurface, WingSection
+from ventorum.airfoil import airfoil
+from ventorum.core.datatypes import FlightCondition, LiftingSurface, WingSection
 from ventorum.panel3d.kernels import _precompute_geometry
 from ventorum.panel3d.mesh import mesh_lifting_surface
 from ventorum.panel3d.post import (
@@ -44,7 +45,7 @@ from ventorum.panel3d.post import (
     build_surface_gradient_operator,
     surface_gradient,
 )
-from ventorum.panel3d.solver import _standardize_panels
+from ventorum.panel3d.solver import PanelSolver, _standardize_panels
 from ventorum.reference.analytic3d import sphere_quad_mesh
 
 G_VECTORS = (np.array([0.3, -0.7, 0.5]), np.array([1.0, 0.0, 0.0]), np.array([0.0, 0.0, 1.0]))
@@ -310,11 +311,29 @@ def test_node_weights_rules():
     # Collinear centroids: rank 2, the node keeps the inverse-distance weights.
     line = np.column_stack([np.linspace(-1.0, 1.0, 4), 0.5 * np.linspace(-1.0, 1.0, 4), np.zeros(4)])
     assert not _linear_node_weights(line, nrm[:4])[1]
-    # A node far outside its centroids: weights larger than the limit.
+    # A rank-three fit must reproduce the field even outside the centroids.
     far = np.array([[10.0, 0.0, 0.0], [11.0, 0.0, 0.0], [10.0, 1.0, 0.0]])
     w_far, valid_far = _linear_node_weights(far, nrm[:3])
     assert np.max(np.abs(w_far)) > NODE_WEIGHT_LIMIT
-    assert not valid_far
+    assert valid_far
+    np.testing.assert_allclose(w_far @ far, 0.0, atol=1e-12)
+
+
+def test_swept_wing_root_pressure_is_smooth():
+    """Check the chordwise second difference of Cp away from the nose and the wake."""
+    wing = LiftingSurface(
+        semi_span=3.0, sweep_le=np.radians(25.0),
+        sections=[WingSection(y_frac=eta, chord=1.0) for eta in (0.0, 1.0)],
+    )
+    mesh = mesh_lifting_surface(wing, airfoil("0012").coords, n_chord=40, n_span=12,
+                                spacing="uniform", half=True)
+    solver = PanelSolver(mesh, backend="numba")
+    cp = solver.solve(FlightCondition(V_inf=30.0, alpha=np.radians(4.0))).cp
+    root = (mesh.kind == "surface") & (mesh.strip == 0) & (mesh.side == 1)
+    rows = np.argsort(mesh.chord_index[root])
+    assert len(rows) == 40
+    # The central panel differs from its two neighbours' mean by half the second difference.
+    assert np.max(np.abs(np.diff(cp[root][rows][3:-1], n=2))) < 0.2
 
 
 def _sphere_cp_error(nodes, panels, builder) -> tuple[float, float]:

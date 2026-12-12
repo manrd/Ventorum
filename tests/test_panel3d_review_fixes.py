@@ -56,6 +56,23 @@ def _area_centres(corners):
             + area2[:, None] * (a + c + d) / 3) / (area1 + area2)[:, None]
 
 
+def test_fin_strips_recover_side_force_and_yaw(backend):
+    """At zero incidence the fin lift is along negative wind y and pitch is about z."""
+    fin = _wing()
+    fin.is_symmetric = False
+    fin.dihedral = np.pi / 2
+    ac = Aircraft(surfaces=[fin], ref_point=[0.25, 0.0, 0.0])
+    settings = SolverSettings(n_panels=6, n_chord=10, spacing="uniform", panel_backend=backend,
+                              panel_cache=False)
+    cases = [FlightCondition(V_inf=30.0, alpha=0.0, beta=np.radians(b)) for b in (-5.0, 5.0)]
+    for result in factory.PanelMethodSolver().solve(ac, cases, settings):
+        # All strips have the same area and chord. The quarter chords lie on one vertical line.
+        strip = result.spanwise[0]
+        assert np.mean(strip.Cl) == pytest.approx(-result.totals.CY, rel=1e-12, abs=1e-14)
+        yaw = -np.mean(strip.Cm_section) * ac.c_ref / ac.b_ref
+        assert yaw == pytest.approx(result.totals.Cn, rel=1e-12, abs=1e-14)
+
+
 @pytest.mark.parametrize("half", [True, False])
 @pytest.mark.parametrize("scalar", [False, True])
 def test_strip_moments_use_area_centres(backend, half, scalar, monkeypatch):

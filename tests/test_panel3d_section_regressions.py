@@ -22,6 +22,68 @@ def _wing():
     )
 
 
+@pytest.mark.parametrize("dihedral_deg", [45.0, 90.0], ids=["v_tail", "fin"])
+@pytest.mark.parametrize("scalar", [False, True])
+def test_panel_strip_loads_rotate_with_the_surface(dihedral_deg, scalar, monkeypatch):
+    """Rotate one surface and its free stream together about x. The strip loads stay the same."""
+    if scalar:
+        monkeypatch.setattr(factory, "_spanwise_results_batch", lambda s, rs, cs, maps, meta: [
+            factory._spanwise_reference(s, r, c, maps, meta) for r, c in zip(rs, cs)
+        ])
+    # Uniform cells limit the round-off of the independent rotated panel solves.
+    settings = vt.SolverSettings(n_panels=5, n_chord=12, panel_backend="numpy", panel_cache=False,
+                                 spacing="uniform", panel_chord_spacing="uniform")
+    wing = vt.LiftingSurface(semi_span=3.0, is_symmetric=False, sections=[
+        vt.WingSection(y_frac=eta, chord=1.0, shape="0012") for eta in (0.0, 1.0)
+    ])
+    angles = np.radians([5.0, 25.0])
+
+    def rotated(angle):
+        conditions = [
+            vt.FlightCondition(V_inf=30.0, alpha=np.arctan2(np.sin(a) * np.cos(angle), np.cos(a)),
+                               beta=np.arcsin(np.sin(a) * np.sin(angle)))
+            for a in angles
+        ]
+        # Use the same coefficient references [m^2, m, m] after rotation.
+        ac = vt.Aircraft(surfaces=[replace(wing, dihedral=angle)], S_ref=3.0, b_ref=3.0, c_ref=1.0)
+        return factory.PanelMethodSolver().solve(ac, conditions, settings)
+
+    flat = rotated(0.0)
+    tilted = rotated(np.radians(dihedral_deg))
+    for ref, res in zip(flat, tilted):
+        for name in ("Cl", "Cm_section", "local_lift", "gamma", "Cl_freestream", "alpha_eff", "alpha_i"):
+            expected = getattr(ref.spanwise[0], name)
+            actual = getattr(res.spanwise[0], name)
+            np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12, err_msg=name)
+    assert abs(tilted[0].totals.CL) < 0.8 * flat[0].totals.CL
+    assert flat[1].totals.trust.factors["stall_proximity"] > 0.0
+    assert tilted[1].totals.trust.factors["stall_proximity"] == pytest.approx(
+        flat[1].totals.trust.factors["stall_proximity"], abs=1e-11,
+    )
+
+
+def test_v_tail_strip_axes_on_both_halves(monkeypatch):
+    """The full V tail gives the same strip pitch and lift as the reflected half."""
+    wing = replace(_wing(), dihedral=np.radians(35.0))
+    settings = vt.SolverSettings(n_panels=5, n_chord=10, panel_backend="numpy", panel_cache=False)
+    solver = factory.PanelMethodSolver()
+    cond = vt.FlightCondition(V_inf=25.0, alpha=np.radians(5.0))
+    half = solver.solve(wing, cond, settings).spanwise[0]
+    full = solver.solve(wing, cond, replace(settings, use_symmetry=False)).spanwise[0]
+    # The two arms of the V have equal pitch moments about their local span axes.
+    for name in ("Cl", "Cm_section", "alpha_i"):
+        np.testing.assert_allclose(getattr(full, name), getattr(half, name), rtol=1e-10, atol=1e-12)
+    cases = [replace(cond, beta=0.08), replace(cond, p=0.3, r=0.2)]
+    batch = solver.solve(wing, cases, settings)
+    monkeypatch.setattr(factory, "_spanwise_results_batch", lambda s, rs, cs, maps, meta: [
+        factory._spanwise_reference(s, r, c, maps, meta) for r, c in zip(rs, cs)
+    ])
+    for a, b in zip(batch, solver.solve(wing, cases, settings)):
+        for name in ("Cl", "Cm_section", "alpha_i"):
+            np.testing.assert_allclose(getattr(a.spanwise[0], name), getattr(b.spanwise[0], name),
+                                       rtol=1e-12, atol=1e-14)
+
+
 @pytest.mark.parametrize("half", [True, False])
 @pytest.mark.parametrize("rates", [{}, dict(p=0.2, q=0.3, r=0.1)])
 def test_panel_induced_angle_uses_the_strip_frame(half, rates, monkeypatch):

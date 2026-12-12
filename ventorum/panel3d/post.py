@@ -19,8 +19,9 @@ panels at a node, planform kinks, cosine end strips). On a panel with a
 corner on a wake shedding edge or on a mesh border, a node value would
 sit about half a panel away from the node, and a node value is blind to
 a spanwise saw-tooth of the trailing-edge doublets; these panels use the
-edge-neighbour least-squares fit of :func:`compute_surface_gradient`,
-anchored at the panel value. No step differentiates across the doublet
+edge-neighbour least-squares fit anchored at the panel value. At the
+trailing edge each equation uses the inverse distance in the panel plane
+(Blazek 2015, chapter 5). No step differentiates across the doublet
 jump of the wake. The previous operator (inverse-distance node values,
 Shepard 1968) is kept for comparison in
 ``_build_surface_gradient_operator_shepard``.
@@ -522,9 +523,24 @@ def _stencil_pinv(
     return pinv
 
 
-#: Largest magnitude of a least-squares node weight [-]. A node with a larger
-#: weight keeps the inverse-distance weights (a node far outside its panel
-#: centroids). This is a method choice, not a tuned value.
+def _border_pinv(dr_t, row_only, trailing_edge):
+    """Return border gradient weights [1/m] and ranks for in-plane offsets [m].
+
+    At the trailing edge divide both sides of each equation by the
+    centroid distance in the panel plane (Blazek 2015, chapter 5).
+    Otherwise the long spanwise offsets can suppress the short chordwise
+    difference at a kink. A zero offset gives no direction.
+    """
+    if not np.any(trailing_edge):
+        return _stencil_pinv(dr_t, row_only, return_rank=True)
+    length = np.linalg.norm(dr_t, axis=-1)
+    weight = np.divide(1.0, length, out=np.ones_like(length),
+                       where=np.asarray(trailing_edge)[..., None] & (length > 0.0))
+    pinv, rank = _stencil_pinv(dr_t * weight[..., None], row_only, return_rank=True)
+    return pinv * weight[..., None, :], rank
+
+
+#: Former weight limit [-]. Kept for regression comparisons only.
 NODE_WEIGHT_LIMIT = 2.0
 
 
@@ -541,8 +557,9 @@ def _linear_node_weights(dd: np.ndarray, nrm: np.ndarray) -> tuple[np.ndarray, n
     projected displacements, so that the threshold LS_RCOND does not
     depend on the panel size. They sum to 1, and they give the exact node
     value of every field that is linear in the node tangent plane. A
-    group is valid when the matrix has rank 3 and no weight is larger
-    than NODE_WEIGHT_LIMIT in magnitude.
+    group is valid when the matrix has rank 3. A large weight alone does
+    not invalidate the fit. A switch of method between two adjacent nodes
+    can give a pressure spike at the root of a swept wing.
 
     Parameters
     ----------
@@ -568,7 +585,7 @@ def _linear_node_weights(dd: np.ndarray, nrm: np.ndarray) -> tuple[np.ndarray, n
     large = sv > LS_RCOND * sv[..., :1]
     inv = np.where(large, 1.0 / np.where(large, sv, 1.0), 0.0)
     weights = np.einsum("...j,...j,...kj->...k", vt[..., :, 0], inv, u)
-    valid = (np.sum(large, axis=-1) >= 3) & (np.max(np.abs(weights), axis=-1) <= NODE_WEIGHT_LIMIT)
+    valid = np.sum(large, axis=-1) >= 3
     return weights, valid
 
 
@@ -606,8 +623,7 @@ def _list_node_weights(
         list that is not valid keeps them.
     counts : dict or None, optional
         When given, the key "n_node_fallback" gets the count of the lists
-        that keep the inverse-distance weights (rank below 3, or a weight
-        larger than ``NODE_WEIGHT_LIMIT`` in magnitude).
+        that keep the inverse-distance weights (rank below 3).
 
     Returns
     -------
@@ -638,6 +654,7 @@ def _least_squares_entries(
     cen: np.ndarray,
     nrm: np.ndarray,
     n_p: int,
+    trailing_edge: np.ndarray,
     row_only: np.ndarray | None = None,
     counts: dict | None = None,
 ) -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray]]:
@@ -659,6 +676,9 @@ def _least_squares_entries(
         Panel unit normals with shape (Np, 3) [-].
     n_p : int
         Count of panels.
+    trailing_edge : numpy.ndarray
+        Flag of each panel with shape (Np,). A wake pair uses the
+        inverse-distance fit on each side of the trailing edge.
     row_only : numpy.ndarray or None, optional
         Flag of each panel with shape (Np,): True keeps only the gradient
         along the row of neighbours (see :func:`_stencil_pinv`). None
@@ -699,7 +719,7 @@ def _least_squares_entries(
         # Displacement directions below LS_RCOND of the largest are round-off
         # (a row of collinear centroids gives the gradient along the row).
         # A tip cap keeps only the direction along its row.
-        pinv, rank = _stencil_pinv(dr_t, row_only[ps], return_rank=True)
+        pinv, rank = _border_pinv(dr_t, row_only[ps], trailing_edge[ps])
         n_reduced += int(np.count_nonzero((rank < 2) & ~row_only[ps]))
         mat = np.concatenate([pinv, -np.sum(pinv, axis=2, keepdims=True)], axis=2)
         idx = np.concatenate([nb, ps[:, None]], axis=1)
@@ -764,7 +784,7 @@ def build_surface_gradient_operator(
        nodes with three panels, planform kinks and cosine end strips,
        where the weighted centroids do not average to the node. A group
        whose fit has rank below 3 (fewer than three panels or collinear
-       centroids) or a weight larger than NODE_WEIGHT_LIMIT in magnitude
+       centroids)
        keeps the inverse-distance weights (Shepard 1968, weight 1 / d with
        d the distance from the node to the panel centroid). The
        Green-Gauss theorem on the panel polygon then gives
@@ -774,9 +794,11 @@ def build_surface_gradient_operator(
        With exact node values the theorem is exact for a linear field on
        a planar polygon.
     3. Border panels (a corner group is open). The gradient is the
-       edge-neighbour least-squares fit of :func:`compute_surface_gradient`
+       edge-neighbour least-squares fit
        in the panel plane, anchored at the panel value, over the panels
-       that share an edge that is not cut. It is exact for
+       that share an edge that is not cut. Panels of a wake pair use
+       inverse-distance weights in the panel plane (Blazek 2015,
+       chapter 5). The fit is exact for
        a linear doublet field on a flat stencil, and the trailing-edge
        pressure stays sensitive to the strength of each wake strip, which
        the pressure Kutta iteration needs.
@@ -819,8 +841,7 @@ def build_surface_gradient_operator(
           fewer than two in-plane directions (see ``LS_RCOND``); the flat
           tip caps, which keep one direction by design, are not counted.
         * "n_node_fallback": node value lists that keep the inverse-distance
-          weights (rank below 3, or a weight larger than
-          ``NODE_WEIGHT_LIMIT`` in magnitude).
+          weights (rank below 3).
 
     Returns
     -------
@@ -1101,8 +1122,9 @@ def _gradient_operator_arrays(
     # Border panels: edge-neighbour least squares, anchored at the panel value.
     ls = np.nonzero(has_row & (open_corners > 0))[0]
     if ls.size > 0:
+        trailing_edge = np.isin(np.arange(n_p), w_rows[:, :2])
         ls_rows, ls_cols, ls_vals = _least_squares_entries(
-            ls, nb_codes // n_p64, nb_codes % n_p64, cen, nrm, n_p, row_only, counts
+            ls, nb_codes // n_p64, nb_codes % n_p64, cen, nrm, n_p, trailing_edge, row_only, counts
         )
         rows.extend(ls_rows)
         cols.extend(ls_cols)
@@ -1276,7 +1298,7 @@ def _build_surface_gradient_operator_reference(
                 # round-off (a row of collinear centroids gives the gradient
                 # along the row). A tip cap keeps only the direction along its row.
                 row = kind_arr is not None and kind_arr.shape[0] == n_p and kind_arr[p] == ROW_GRADIENT_KIND
-                pinv = _stencil_pinv(dr_t, bool(row))
+                pinv, _ = _border_pinv(dr_t, bool(row), p in partner)
                 idx = np.concatenate([nb, [p]])
                 mat = np.hstack([pinv, -np.sum(pinv, axis=1, keepdims=True)])
                 ls_cache[p] = (idx, mat)

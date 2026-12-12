@@ -11,6 +11,7 @@ import math
 import warnings
 
 import numpy as np
+import pytest
 
 import ventorum as vt
 from ventorum.core.datatypes import ControlSurface, FlightCondition, LiftingSurface, SolverSettings, WingSection
@@ -42,6 +43,29 @@ def _straight_wing(dihedral_deg: float = 0.0, semi_span: float = 4.0) -> Lifting
             WingSection(y_frac=1.0, chord=1.0, shape="0012"),
         ],
     )
+
+
+@pytest.mark.parametrize("length", [1.0, np.nextafter(3.0, 0.0)])
+def test_refuse_panel_wake_below_half_span(length):
+    """The minimum length uses the main wing span of 6 m even with a smaller reference."""
+    ac = vt.Aircraft(surfaces=[_straight_wing(semi_span=3.0)], b_ref=1.0)
+    settings = SolverSettings(solver_type="panel3d", n_panels=4, n_chord=8, panel_backend="numpy",
+                              panel_wake_length=length)
+    with pytest.raises(ValueError, match="panel_wake_length.*span"):
+        vt.analyze(ac, alpha_deg=4.0, settings=settings)
+
+
+@pytest.mark.parametrize("length, warn", [(3.0, True), (np.nextafter(12.0, 0.0), True),
+                                          (12.0, False), (None, False)])
+def test_panel_wake_length_note(length, warn):
+    """Report a wake below two physical spans in each case of a batch."""
+    ac = vt.Aircraft(surfaces=[_straight_wing(semi_span=3.0)], b_ref=12.0)
+    settings = SolverSettings(n_panels=4, n_chord=8, panel_backend="numpy", panel_wake_length=length)
+    cases = [FlightCondition(V_inf=30.0, alpha=np.radians(a)) for a in (2.0, 4.0)]
+    for res in make_solver("panel3d").solve(ac, cases, settings):
+        assert res.details["panel"]["wake_length"] == pytest.approx(50.0 if length is None else length)
+        for notes in (res.totals.trust.warnings, res.details["notes"]):
+            assert any("wake length" in msg.lower() and "span" in msg for msg in notes) == warn
 
 
 def _exact_far_field(monkeypatch):

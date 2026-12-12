@@ -351,9 +351,10 @@ def test_gpu_solver_far_field_parity():
 #: CDi_trefftz was stored again after the merge of the trailing vortices
 #: per trace node with one core per node from the shortest adjacent strip
 #: (old: 0.008485552032604631 free air, 0.0060317342158080125 ground).
+#: CL and Cm now include the inverse-distance trailing-edge fit.
 _EXACT_STORED = {
-    None: (0.4068085517769171, -0.07038023749417746, 0.008485847403669873),
-    0.5: (0.49795371023247337, -0.09053863168037617, 0.006032239794437574),
+    None: (0.4057588947572763, -0.06931171606281748, 0.008485847403669873),
+    0.5: (0.4963111766160663, -0.08888453811592091, 0.006032239794437574),
 }
 
 

@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 import scipy.linalg
 
+from ventorum.airfoil import airfoil
 from ventorum.core.datatypes import FlightCondition, LiftingSurface, WingSection
 from ventorum.panel3d.mesh import mesh_lifting_surface
 from ventorum.panel3d.solver import PanelSolver
@@ -86,6 +87,25 @@ def _te_jump(solver: PanelSolver, cp: np.ndarray) -> float:
     return float(np.max(np.abs(cp[up_idx] - cp[lo_idx])))
 
 
+def test_pressure_kutta_at_a_tapered_wing_root():
+    """A trailing-edge kink must not cause a large pressure jump or unload the root."""
+    wing = LiftingSurface(
+        semi_span=3.0,
+        sections=[WingSection(y_frac=0.0, chord=1.0, x_le=0.0),
+                  WingSection(y_frac=1.0, chord=0.4, x_le=0.0)],
+    )
+    mesh = mesh_lifting_surface(wing, airfoil("2412").coords, n_chord=12, n_span=6, half=True)
+    cond = FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
+    morino = PanelSolver(mesh, backend="numpy")
+    linear = morino.solve(cond)
+    pressure = PanelSolver(mesh, backend="numpy", kutta="pressure").solve(cond)
+    assert _te_jump(morino, linear.cp) < 0.05
+    assert pressure.kutta_converged
+    assert pressure.CL == pytest.approx(linear.CL, rel=0.04)
+    assert pressure.CDi_trefftz == pytest.approx(linear.CDi_trefftz, rel=0.08)
+    np.testing.assert_allclose(pressure.mu_w, linear.mu_w, rtol=0.05)
+
+
 # Default (Morino) run stored after the change to the node-based surface
 # gradient with sharp edges at the panel kind changes. The doublets and the
 # Trefftz drag equal the run of the first solver version; the pressure
@@ -101,17 +121,19 @@ def _te_jump(solver: PanelSolver, cp: np.ndarray) -> float:
 # (old: 0.004233828611102339). It was stored again after the merge of the
 # trailing vortices per trace node with one core per node from the
 # shortest adjacent strip (old: 0.004823228167026525).
+# The pressure and velocity values now use the inverse-distance fit at
+# the trailing edge. The Morino doublets and Trefftz drag stay the same.
 _STORED_MORINO = {
-    "CL": 0.3317867672685191,
-    "CD_pressure": 0.007978170567468013,
+    "CL": 0.3317974706715392,
+    "CD_pressure": 0.007981718526931357,
     "CDi_trefftz": 0.004823340431486218,
-    "Cm": -0.07968338690585908,
-    "cp_sum": -32.93577724926796,
-    "cp_abs_sum": 68.0982534507028,
+    "Cm": -0.07969409964863494,
+    "cp_sum": -32.95248345967039,
+    "cp_abs_sum": 68.08154724030038,
     "cp_0": -0.9291652303547266,
     "cp_100": -0.40772955528941224,
     "mu_abs_sum": 783.0904197027365,
-    "velocity_abs_sum": 16296.597383994233,
+    "velocity_abs_sum": 16302.217467392584,
 }
 
 

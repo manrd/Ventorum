@@ -227,6 +227,12 @@ The source strengths $\sigma_j$ are known directly from the surface geometry and
 
 Lifting surfaces shed flat vortex sheets from their trailing edges, one strip of panels per trailing-edge panel pair. The default wake length is 50 times the largest streamwise chord of the mesh (the largest x extent of a section). In free air the wake panels extend downstream along the body $+x$ axis, so the influence matrix does not change with the flight condition and one factorization serves a whole sweep. The free-air wake does not turn with the free stream, so the Trefftz plane is normal to the body $x$ axis. The far-field drag is then the induced force along the body $x$ axis, not along the free stream. Its relative difference to the drag of a wake along the free stream is of order $\sin^2 \alpha$ (an estimate, not a measured value: about 1 % of $C_{D_i}$ at $\alpha = 6$ deg and 7 % at 15 deg). The solver has no option for a free-stream wake in free air. In ground effect the wake follows the free stream, parallel to the ground: the matrix depends on the attitude in ground effect anyway, and no wake panel goes below the ground plane.
 
+The aircraft solver uses the physical span of the main surface to check
+the wake length, including the default. It uses the automatic span even
+if the user changes `b_ref`. Below two spans the result includes a trust
+note because the short wake can reduce lift and induced drag. Below
+half a span the solver refuses the case.
+
 1. Morino Kutta condition (`kutta="morino"`):
 The doublet strength of each wake strip $\mu_w$ equals the difference between upper and lower surface doublet strengths at the trailing edge:
 
@@ -370,7 +376,7 @@ On the outer surface of a closed body with zero internal perturbation potential,
 \mathbf{v}_{\text{pert}, t} = -\nabla_s \mu.
 ```
 
-The surface gradient is a sparse linear operator built once per mesh. Around each corner node, the group of a panel is the set of panels that it reaches through edges that are not cut; wake shedding edges are cut, and so are sharp edges (in a mesh with panel kinds, the edges between the surface, tip, base and side panels, which meet at about 90 deg; in a mesh with one kind, folds above 45 deg, a method choice). The folds between surface panels stay connected, because a coarse leading edge can fold by more than 90 deg on a smooth surface. On an interior panel (all corner groups closed), the doublet values are reconstructed at the corner nodes with a least-squares linear fit in the node tangent plane (Blazek, 2015), which is exact for a field that is linear in that plane on any mesh (also at nodes with three panels, planform kinks and cosine end strips). A degenerate group (fit of rank below 3, or a weight larger than 2 in magnitude) keeps inverse distance weights (Shepard, 1968). The Green-Gauss theorem on the panel polygon (Blazek, 2015) then gives
+The surface gradient is a sparse linear operator built once per mesh. Around each corner node, the group of a panel is the set of panels that it reaches through edges that are not cut; wake shedding edges are cut, and so are sharp edges (in a mesh with panel kinds, the edges between the surface, tip, base and side panels, which meet at about 90 deg; in a mesh with one kind, folds above 45 deg, a method choice). The folds between surface panels stay connected, because a coarse leading edge can fold by more than 90 deg on a smooth surface. On an interior panel (all corner groups closed), the doublet values are reconstructed at the corner nodes with a least-squares linear fit in the node tangent plane (Blazek, 2015), which is exact for a field that is linear in that plane on any mesh (also at nodes with three panels, planform kinks and cosine end strips). Only a group with a fit of rank below 3 keeps inverse-distance weights (Shepard, 1968). A large weight in a full-rank fit can occur at a swept root. Switching to a different reconstruction there can cause a pressure spike. The Green-Gauss theorem on the panel polygon (Blazek, 2015) then gives
 
 ```{math}
 \nabla_s \mu_i = \frac{1}{A_i} \sum_{e = (a, b)} \frac{\mu_a + \mu_b}{2} \, (\mathbf{p}_b - \mathbf{p}_a) \times \hat{\mathbf{n}}_i.
@@ -381,6 +387,12 @@ The node values smooth the doublet error of the thin triangle fans at the poles 
 ```{math}
 \Delta \mathbf{r}_{ij, t} = \Delta \mathbf{r}_{ij} - (\Delta \mathbf{r}_{ij} \cdot \hat{\mathbf{n}}_i) \hat{\mathbf{n}}_i, \qquad \Delta \mathbf{r}_{ij, t} \cdot \nabla_s \mu_i \approx \mu_j - \mu_i.
 ```
+
+At each panel of a wake pair the solver divides both sides by the
+in-plane centroid distance $\lVert\Delta\mathbf{r}_{ij,t}\rVert$
+(Blazek, 2015, chapter 5). This gives the chordwise neighbour its
+directional weight even at a trailing-edge kink with long spanwise
+offsets. A zero offset contributes no direction.
 
 The minimum-norm solution stays in the panel plane; displacement directions below $10^{-5}$ of the largest are treated as round-off. The anchored fit keeps the trailing-edge pressure sensitive to each wake strip, which the pressure Kutta iteration needs.
 
@@ -446,7 +458,25 @@ C_m = +\frac{M_y}{q_\infty S_{\text{ref}} c_{\text{ref}}}, \qquad
 C_n = -\frac{M_z}{q_\infty S_{\text{ref}} b_{\text{ref}}}.
 ```
 
-Spanwise strips. The panels of each spanwise strip $j$ (width $w_j$ in the $y$-$z$ plane, chord $c_j$ at the strip mid span fraction, area $S_j$ from the mean of the edge chords) give the strip lift $L_j = \mathbf{F}_j \cdot \hat{\mathbf{l}}_{\text{wind}}$ [N]. The strip outputs are:
+Spanwise strips. Each strip $j$ has width $w_j$ [m] in the $y$-$z$ plane,
+chord $c_j$ [m] at its mid span fraction and area $S_j$ [m$^2$] from the
+mean of the edge chords. The unit span axis $\hat{\mathbf e}_j$ is the
+normalized cross product of the strip normal and chord direction. On
+an inclined strip the section lift direction is normal to the onset in
+the section plane (Katz and Plotkin, 2001).
+
+```{math}
+\hat{\mathbf l}_j =
+\frac{\mathbf U_{qc,j} \times \hat{\mathbf e}_j}
+     {\lVert \mathbf U_{qc,j} \times \hat{\mathbf e}_j \rVert}, \qquad
+L_j = \mathbf F_j \cdot \hat{\mathbf l}_j .
+```
+
+A purely spanwise onset gives zero section lift on an inclined strip.
+Horizontal strips retain the aircraft lift direction, also with body
+rates. The total lift uses the aircraft lift direction on all panels.
+The stall check uses the strip lift coefficient. For strip lift $L_j$
+[N] the solver reports the following quantities.
 
 ```{math}
 C_{l, j} = \frac{L_j}{q_j S_j}, \qquad
@@ -456,7 +486,7 @@ L'_j = \frac{L_j}{w_j}, \qquad
 C_{l, j}^{\infty} = \frac{2 \Gamma_j}{V_\infty c_j} = \frac{L'_j}{q_\infty c_j}.
 ```
 
-$\mathbf{U}_{qc, j}$ is the onset velocity (the free stream and the velocity of the body rates about the moment reference point, without the induced velocity) at the strip quarter-chord point, the leading edge of the strip at its mid span fraction plus $c_j / 4$ in $x$. This is the rule of the lattice strip $C_l$ (see the [rotation rates page](rotation_rates.md)). Without body rates $q_j = q_\infty$. $C_{l, j}$ is `Cl`, and the effective angle $\alpha_{L0} + C_{l, j} / a_0$ uses it. $C_{l, j}^{\infty}$ is `Cl_freestream`, with the same rule as the lattice strips: `Cl_freestream * q_inf * c` is $\rho_\infty V_\infty \Gamma_j$. It stays on $q_\infty$ also with body rates. The strip `Cm_section` is the strip pressure moment $M_{y, j}$ about the strip quarter-chord point over $q_j S_j c_j$, on the same local dynamic pressure as $C_{l, j}$ (the lattice section moment also uses the local onset). The strip `Cd_i` stays on $q_\infty$ also with body rates: it is a part of the total induced drag, which uses $q_\infty$. With body rates $C_{l, j} = C_{l, j}^{\infty} \, (V_\infty / \lVert \mathbf{U}_{qc, j} \rVert)^2 \, w_j c_j / S_j$. A yaw rate changes $\lVert \mathbf{U}_{qc} \rVert$ to first order in $r y / V_\infty$, so the two coefficients then differ by a relative amount of about $2 \lvert r y \rvert / V_\infty$ at the span station $y$. Without body rates $C_{l, j}$ and $C_{l, j}^{\infty}$ differ only by $S_j / (w_j c_j)$: they are equal when the chord at the strip mid span fraction is the mean of the edge chords (constant chord, or a linear taper with uniform spacing). With a taper and a cosine spacing the strip mid span fraction is not the middle of the strip, and the two differ slightly (most at the tip strip): on a taper 0.4 wing with cosine spacing and 16 strips per semi-span the difference is 0.36 % at the tip strip. The difference is kept on purpose: $C_{l, j}$ is the pressure lift of the real strip area $S_j$, and $C_{l, j}^{\infty}$ keeps the identity `Cl_freestream * q_inf * c` $= \rho_\infty V_\infty \Gamma_j$ of the lattice strips.
+$\mathbf{U}_{qc, j}$ is the onset velocity (the free stream and the velocity of the body rates about the moment reference point, without the induced velocity) at the strip quarter-chord point, the leading edge of the strip at its mid span fraction plus $c_j / 4$ in $x$. This is the rule of the lattice strip $C_l$ (see the [rotation rates page](rotation_rates.md)). Without body rates $q_j = q_\infty$. $C_{l, j}$ is `Cl`, and the effective angle $\alpha_{L0} + C_{l, j} / a_0$ uses it. $C_{l, j}^{\infty}$ is `Cl_freestream`, with the same rule as the lattice strips: `Cl_freestream * q_inf * c` is $\rho_\infty V_\infty \Gamma_j$. It stays on $q_\infty$ also with body rates. The strip `Cm_section` is $\mathbf M_{qc,j} \cdot \hat{\mathbf e}_j / (q_j S_j c_j)$. The pressure moment $\mathbf M_{qc,j}$ [N m] is about the strip quarter chord. The local dynamic pressure is the same as for $C_{l,j}$. The strip `Cd_i` stays on $q_\infty$ also with body rates: it is a part of the total induced drag, which uses $q_\infty$. With body rates $C_{l, j} = C_{l, j}^{\infty} \, (V_\infty / \lVert \mathbf{U}_{qc, j} \rVert)^2 \, w_j c_j / S_j$. A yaw rate changes $\lVert \mathbf{U}_{qc} \rVert$ to first order in $r y / V_\infty$, so the two coefficients then differ by a relative amount of about $2 \lvert r y \rvert / V_\infty$ at the span station $y$. Without body rates $C_{l, j}$ and $C_{l, j}^{\infty}$ differ only by $S_j / (w_j c_j)$: they are equal when the chord at the strip mid span fraction is the mean of the edge chords (constant chord, or a linear taper with uniform spacing). With a taper and a cosine spacing the strip mid span fraction is not the middle of the strip, and the two differ slightly (most at the tip strip): on a taper 0.4 wing with cosine spacing and 16 strips per semi-span the difference is 0.36 % at the tip strip. The difference is kept on purpose: $C_{l, j}$ is the pressure lift of the real strip area $S_j$, and $C_{l, j}^{\infty}$ keeps the identity `Cl_freestream * q_inf * c` $= \rho_\infty V_\infty \Gamma_j$ of the lattice strips.
 
 ### Trefftz-plane induced drag
 

@@ -140,10 +140,11 @@ def test_solved_wing_spanwise_order_and_cl() -> None:
     # 4e-13 (round-off of the linear solve). A change of the Trefftz rule does
     # not touch CL, and a real change of the solve is many orders larger than
     # the tolerance.
+    # The lift values now include the inverse-distance trailing-edge fit.
     pinned_cl = {
-        20: 0.33778004568886427,
-        40: 0.33701279298982434,
-        80: 0.3366197562777946,
+        20: 0.3377820248534071,
+        40: 0.3370144844178363,
+        80: 0.336621016691331,
     }
     surf = _rect_wing(semi_span=4.0, chord=1.0)
     ac = Aircraft(surfaces=[surf])

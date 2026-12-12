@@ -98,6 +98,13 @@ print(f"Device: {dispatch['device']}")
 print(f"Factorizations in this call: {dispatch['factorization_count']}")
 ```
 
+On a fin or a V tail, `strip.Cl` measures lift in the local section plane.
+The positive lift direction is normal to the flow in that plane and points
+towards the upper side at small angles. The stall check uses this value.
+`strip.Cm_section` gives the pitch moment coefficient about the strip span
+axis at the quarter chord. Use `totals.CL` for aircraft lift. The strip
+lift directions can differ between surfaces.
+
 ### 3DP trust notes and warnings
 
 Ventorum-3DP adds notes or warnings to `totals.trust` for specific aerodynamic and geometric edge cases:
@@ -186,6 +193,10 @@ The panel solver accepts the following knobs in `SolverSettings`:
 * `panel_ground_solver`: `"auto"` (default), `"direct"`, or `"krylov"`. Reuses an anchor LU factorization with GMRES for CPU ground sweeps with Morino Kutta. Free air, GPU backends, and pressure Kutta use direct LU solves.
 * `panel_cache`: `True` (default) or `False`. Caches mesh, mesh check, and factorized solvers in memory. Free the cache with `ventorum.panel3d.clear_cache()`.
 * `panel_wake_length`: wake length [m] (default: 50 times the largest streamwise chord).
+  Use at least two spans of the main surface.
+  A shorter wake can give too little lift and induced drag. It gives a
+  trust note without a score penalty. The solver refuses a length below
+  half a span. A user value of `b_ref` does not change these limits.
 * `panel_estimate_mesh_error`: `False` (default) or `True`. Runs a directional mesh convergence study (three levels each in chordwise and spanwise directions) and attaches Richardson error estimates to the trust score.
 
 ```python
