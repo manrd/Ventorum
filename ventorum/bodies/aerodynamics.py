@@ -1,0 +1,216 @@
+"""Isolated slender bodies in incompressible potential flow.
+
+M. M. Munk (NACA Report 184), R. T. Jones (NACA Report 835) and
+J. R. Spreiter (NACA Report 962) give the cross-flow momentum method.
+H. Multhopp (NACA TM 1036) uses the square of the local fuselage width
+in the pitching moment integral. See the theory chapter on bodies.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from ventorum.aero.system import freestream_direction, rotation_velocity
+from ventorum.bodies.geometry import SlenderBody, validate_body
+from ventorum.core.datatypes import FlightCondition
+from ventorum.core.errors import InputError
+from ventorum.reference.analytic3d import ellipsoid_coefficients
+from ventorum.utils.validation import (
+    _check_array,
+    _check_reference_values,
+    _finite_value,
+    check_flight_condition_values,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class BodyLoads:
+    """Isolated loads about the specified reference point.
+
+    Attributes
+    ----------
+    force : numpy.ndarray
+        Force [N] in geometry axes.
+    moment : numpy.ndarray
+        Moment [N m] in geometry axes.
+    CL, CY : float
+        Lift and side force coefficients [-] to first order in flow angle.
+    Cl, Cm, Cn : float
+        Roll, pitch and yaw moment coefficients [-] in flight-dynamics axes.
+    """
+
+    force: np.ndarray
+    moment: np.ndarray
+    CL: float
+    CY: float
+    Cl: float
+    Cm: float
+    Cn: float
+
+
+def lamb_factor(fineness: float) -> float:
+    """Return the apparent-mass difference k2 - k1 [-] of a prolate spheroid.
+
+    Use the axial and transverse integrals of H. Lamb, Hydrodynamics
+    (1932), article 114. The fineness [-] is length divided by diameter.
+    """
+    f = _finite_value("fineness", fineness)
+    if f < 1:
+        raise InputError("The fineness of a prolate spheroid must be at least one.")
+    axial, transverse, _ = ellipsoid_coefficients(f, 1.0, 1.0)
+    return transverse / (2 - transverse) - axial / (2 - axial)
+
+
+def isolated_loads(
+    body: SlenderBody,
+    condition: FlightCondition,
+    S_ref: float,
+    b_ref: float,
+    c_ref: float,
+    ref_point: np.ndarray | None = None,
+) -> BodyLoads:
+    """Compute the isolated free-air loads by cross-flow momentum.
+
+    Use Munk's moment and the added mass of an elliptic section. The
+    vertical added mass gives Multhopp's width-squared integral. Integrate
+    by parts to retain the exact endpoint terms at a blunt base.
+
+    Parameters
+    ----------
+    body : SlenderBody
+        Body geometry [m] and attitude [rad].
+    condition : FlightCondition
+        Speed [m/s], angles [rad], rates [rad/s] and density [kg/m^3].
+        This free-air contribution excludes ground and wing interference.
+    S_ref : float
+        Reference area [m^2].
+    b_ref, c_ref : float
+        Reference span and chord [m].
+    ref_point : array_like or None
+        Moment and rotation centre [m] in geometry axes. None uses the origin.
+
+    Returns
+    -------
+    BodyLoads
+        Forces [N], moments [N m] and coefficients [-].
+    """
+    validate_body(body)
+    check_flight_condition_values(condition)
+    _check_reference_values(S_ref, b_ref, c_ref)
+    ref = np.zeros(3) if ref_point is None else _check_array("ref_point [m]", ref_point, (3,))
+    origin, axes = body._frame()
+    x = body.x
+    if body.separation_x is not None:
+        x = np.append(x[x < body.separation_x], body.separation_x)
+    z = np.zeros_like(x) if body.centerline_z is None else np.interp(x, body.x, body.centerline_z)
+    dx, dz = np.diff(x), np.diff(z)
+    arms = (origin - ref) + np.outer(x, axes[:, 0]) + np.outer(z, axes[:, 2])
+    # Resolve the stream in the body frame. Keep the small angles in rad
+    # so that the linear lift and moment slopes are independent of angle.
+    u = freestream_direction(condition.alpha, condition.beta) @ axes
+    angles = np.array([np.arcsin(np.clip(u[1], -1, 1)), np.arctan2(u[2], u[0])])
+    onset = np.broadcast_to(angles, (len(x), 2)).copy()
+    rotation = rotation_velocity(condition, arms)
+    if rotation is not None:
+        onset += (rotation @ axes[:, 1:]) / condition.V_inf
+
+    # A local change of slope can give two cross-flow values at one
+    # station. Use the slope of each interval on its two ends.
+    slope = dz / dx
+    flow = np.stack((onset[:-1], (onset[:-1] + onset[1:]) / 2, onset[1:]), axis=1)
+    flow[:, :, 1] -= slope[:, None]
+    stations = np.column_stack((x[:-1], (x[:-1] + x[1:]) / 2, x[1:]))
+    if body.profile == "spheroid":
+        added = body.area(stations)[..., None]
+    else:
+        height = np.interp(stations, body.x, body.height)
+        width = np.interp(stations, body.x, body.width)
+        added = np.pi / 4 * np.stack((height**2, width**2), axis=-1)
+    momentum = (condition.rho * condition.V_inf**2 * added * flow) @ axes[:, 1:].T
+
+    # The integral of r cross dP is [r cross P] - integral(dr cross P).
+    # P is cubic at most on each interval. Simpson integration is exact.
+    nose, base = momentum[0, 0], momentum[-1, -1]
+    force = base - nose
+    mean = (momentum[:, 0] + 4 * momentum[:, 1] + momentum[:, 2]) / 6
+    dr = np.outer(dx, axes[:, 0]) + np.outer(dz, axes[:, 2])
+    moment = np.cross(arms[-1], base) - np.cross(arms[0], nose) - np.cross(dr, mean).sum(axis=0)
+    if body.profile == "spheroid" and x[-1] == body.x[-1]:
+        moment *= lamb_factor(body.fineness())
+
+    scale = 0.5 * condition.rho * condition.V_inf**2 * S_ref
+    return BodyLoads(
+        force=force, moment=moment,
+        CL=float(force[2] / scale), CY=float(force[1] / scale),
+        Cl=float(-moment[0] / (scale * b_ref)), Cm=float(moment[1] / (scale * c_ref)),
+        Cn=float(-moment[2] / (scale * b_ref)),
+    )
+
+
+def interference_factors(tau: float) -> tuple[float, float]:
+    """Return the mid-wing factors K_W(B) and K_B(W) [-] for diagnostics.
+
+    J. R. Spreiter (NACA Report 962) and W. C. Pitts, J. N. Nielsen and
+    G. E. Kaattari (NACA Report 1307) use the exposed wing as the reference.
+    The radius divided by total semi-span is 0 <= tau < 1 [-].
+    """
+    t = _finite_value("tau", tau)
+    if not 0 <= t < 1:
+        raise InputError("The radius ratio tau must satisfy 0 <= tau < 1.")
+    d = 1 - t
+    total = (1 + t)**2
+    if t <= 0.5:
+        body = 2 * ((1 + t*t)**2 * np.arctan(t) + t * (1 - t*t) - np.pi * t*t) / (np.pi * d*d)
+    else:
+        # Write atan(t) = pi/4 - atan(x). Cancel the common d^2 before
+        # division. The remainder x - atan(x) starts with x^3/3.
+        x = d / (1 + t)
+        if x < 0.02:
+            y = x*x
+            remainder = x**3 * (1/3 - y * (1/5 - y * (1/7 - y * (1/9 - y/11))))
+        else:
+            remainder = x - np.arctan(x)
+        body = total / 2 + 2 / np.pi * ((1 + t*t)**2 * remainder / d**2 - x * (1 + t + t*t))
+    return float(total - body), float(body)
+
+
+def line_velocity(
+    targets: np.ndarray, points: np.ndarray, sources: np.ndarray, doublets: np.ndarray,
+) -> np.ndarray:
+    """Sum the velocity of discrete line sources and doublets.
+
+    Use the free-space potential of J. Katz and A. Plotkin, Low-Speed
+    Aerodynamics (2001). Include each axial quadrature weight in the
+    strength. A circular cylinder has doublet density 2 S v_perp [m^3/s].
+
+    Parameters
+    ----------
+    targets : array_like
+        Evaluation points [m], shape (m, 3). Keep them off the singularities.
+    points : array_like
+        Quadrature points on the body axis [m], shape (n, 3).
+    sources : array_like
+        Volume fluxes [m^3/s], shape (n,). Positive is outward.
+    doublets : array_like
+        Vector doublet strengths [m^4/s], shape (n, 3).
+
+    Returns
+    -------
+    numpy.ndarray
+        Induced velocity [m/s] in geometry axes, shape (m, 3).
+    """
+    targets = _check_array("targets [m]", targets, (None, 3))
+    points = _check_array("points [m]", points, (None, 3))
+    sources = _check_array("sources [m^3/s]", sources, (len(points),))
+    doublets = _check_array("doublets [m^4/s]", doublets, (len(points), 3))
+    velocity = np.empty_like(targets)
+    for i, target in enumerate(targets):
+        delta = target - points
+        r2 = np.einsum("ij,ij->i", delta, delta)
+        if np.any(r2 == 0):
+            raise InputError("A velocity target coincides with a line singularity.")
+        radial = sources - 3 * np.einsum("ij,ij->i", doublets, delta) / r2
+        velocity[i] = np.sum((radial[:, None] * delta + doublets) / (r2 * np.sqrt(r2))[:, None], axis=0)
+    return velocity / (4 * np.pi)
