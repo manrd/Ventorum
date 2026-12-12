@@ -27,6 +27,45 @@ def test_source_implements_the_polar_protocol():
     assert isinstance(source, SectionPolarSource)
 
 
+def test_concurrent_free_air_polars_use_private_pivots(monkeypatch):
+    """Two calls for one section reuse the LU matrix and give the sequential bits."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from ventorum.panel2d import coupling
+
+    source = Ventorum2DPolarSource(cache=False, n_panels=80)
+
+    def polar(re):
+        return source.polar("naca 0012", re, [0.0], tol=1e-4)
+
+    reynolds = [1e6, 2e6]
+    expected = list(map(polar, reynolds))
+    assert all(len(p.alpha) == 1 for p in expected)
+    (lu, piv), _ = next(reversed(coupling._free_air.values()))
+    solve = coupling.scipy.linalg.lu_solve
+    barrier = threading.Barrier(2, timeout=10)
+    threads = set()
+
+    def checked_solve(pair, rhs, **kwargs):
+        if pair[0] is lu:
+            # Check before the call. Sharing the pivot buffer can corrupt the heap.
+            assert not np.shares_memory(pair[1], piv)
+            thread = threading.get_ident()
+            if thread not in threads:
+                threads.add(thread)
+                barrier.wait()
+        return solve(pair, rhs, **kwargs)
+
+    monkeypatch.setattr(coupling.scipy.linalg, "lu_solve", checked_solve)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(polar, reynolds))
+    assert len(threads) == 2
+    for got, ref in zip(results, expected):
+        for a, b in zip(got.tables(), ref.tables()):
+            np.testing.assert_array_equal(a, b)
+
+
 @pytest.mark.slow
 def test_naca0012_re1e6_sweep_minus4_to_8():
     source = Ventorum2DPolarSource(cache=False)

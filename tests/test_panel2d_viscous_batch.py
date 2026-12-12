@@ -22,6 +22,37 @@ from ventorum.panel2d.viscous_batch import ViscousCase, solve_viscous_batch
 TOL = 1e-10
 
 
+def test_float32_singular_trial_does_not_stop_the_batch(monkeypatch):
+    """A rounded shape factor of one must fail only the trial that uses it."""
+    from ventorum.panel2d import vii
+
+    evaluate = vii._evaluate_device
+    injected = False
+
+    def singular_trial(be, lists, xd, ue, re_b, need_jac):
+        nonlocal injected
+        if not need_jac and not injected:
+            # Force the float32 rounding case on all BLAS builds.
+            injected = True
+            xd = xd.clone()
+            xd[0, :, 1] = xd[0, :, 0]
+            result = evaluate(be, lists, xd, ue, re_b, need_jac)
+            assert not torch.isfinite(result[0][0]).all()
+            return result
+        return evaluate(be, lists, xd, ue, re_b, need_jac)
+
+    monkeypatch.setattr(vii, "_evaluate_device", singular_trial)
+    coords = airfoil("4412").repanel(n_panels=80).coords
+    cases = [ViscousCase(coords, 0.0, 1e6, tol=TOL, work_budget=5),
+             ViscousCase(coords, 2.0, 1e6, tol=1e-4)]
+    with pytest.warns(UserWarning, match="did not converge"):
+        result = solve_viscous_batch(cases, device="cpu", dtype=torch.float32)
+    assert injected
+    assert result.converged.tolist() == [False, True]
+    assert np.isfinite(result.residual[0]) and result.residual[0] > TOL
+    assert np.isnan(result.Cl[0]) and np.isfinite(result.Cl[1])
+
+
 def _cases():
     """Return the batch cases and the sequential sweeps they correspond to."""
     sweeps = []
@@ -34,6 +65,31 @@ def _cases():
     cases = [ViscousCase(coordinates=c, alpha=a, Re=re, height=h, tol=TOL)
              for c, re, h, alphas in sweeps for a in alphas]
     return cases, sweeps
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_long_wake_warning_uses_the_section_chord(batch):
+    coords = airfoil("0012", n_points=81).coords
+    settings = dict(chord_ref=2.0, wake_length=1.0, max_iter=1, work_budget=1)
+    with pytest.warns(UserWarning) as notes:
+        if batch:
+            result = solve_viscous_batch([ViscousCase(coords, 0.0, 1e6, **settings)], device="cpu")[0]
+        else:
+            result = solve_viscous(coords, 0.0, 1e6, **settings)
+    assert any("wake length 2 chords" in str(w.message) for w in notes)
+    assert "wake length 2 chords" in result.reason
+
+
+def test_stored_coefficient_chord_does_not_set_the_wake_limit():
+    from ventorum.airfoil.geometry import AirfoilShape, SectionReference
+    from ventorum.panel2d.viscous import solve_viscous_flapped
+
+    shape = AirfoilShape(coords=airfoil("0012", n_points=81).coords,
+                         reference=SectionReference((0, 0), (1, 0), chord_ref=2.0))
+    with pytest.warns(UserWarning) as notes:
+        result = solve_viscous_flapped(shape, 0.0, 1e6, x_hinge=0.75, deflection_deg=0.0, max_iter=1, work_budget=1)
+    assert any("wake length 2 chords" in str(w.message) for w in notes)
+    assert "wake length 2 chords" in result.reason
 
 
 def _sequential(sweeps):

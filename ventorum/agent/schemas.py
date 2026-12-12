@@ -191,15 +191,17 @@ AIRFOIL_POLAR_PROPS: dict[str, dict[str, Any]] = {
     },
     "n_panels": _int("Panel count [-]. Default 160.", minimum=10, maximum=MAX_AIRFOIL_PANELS),
     "ncrit": _num("Critical amplification exponent of free transition [-]. Default 9.", minimum=1.0, maximum=20.0),
-    "xtr_top": _num("Forced transition on the upper surface, fraction of the chord [-]. Default 1 (free).",
+    "xtr_top": _num("Upper trip x/c [-] as a fraction of the section chord, independent of chord_ref. Default 1 (free).",
                     minimum=0.0, maximum=1.0),
-    "xtr_bottom": _num("Forced transition on the lower surface, fraction of the chord [-]. Default 1 (free).",
+    "xtr_bottom": _num("Lower trip x/c [-] as a fraction of the section chord, independent of chord_ref. Default 1 (free).",
                        minimum=0.0, maximum=1.0),
-    "max_iter": _int("Viscous iterations per angle [-]. Default 50 (ventorum2d) or 100 (xfoil).",
+    "max_iter": _int("Iterations per Newton solve [-] for ventorum2d (default 50). One angle can require several "
+                     "solves. For xfoil, viscous iterations per angle (default 100).",
                      minimum=1, maximum=MAX_AIRFOIL_ITER),
     "chord_ref": _num("Reference chord of the coefficients and of the Reynolds number, in chords of the "
                       "section [-]. Default: the chord of the section (with a flap, the chord before the "
-                      "deflection). Only source 'ventorum2d'.",
+                      "deflection). The wake stays one section chord long. Input and output transition positions "
+                      "use the section chord. Only source 'ventorum2d'.",
                       minimum=MIN_AIRFOIL_CHORD_REF, maximum=MAX_AIRFOIL_CHORD_REF),
     "moment_ref": {
         "type": "array",

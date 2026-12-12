@@ -101,6 +101,14 @@ How the defaults were chosen: a sample of NACA 0012, 2412 and 4415 sections, 120
 - $C_{d,friction}$: $\int C_f u_e^2\,(\hat t_{flow}\cdot\hat e_D)\,ds/c$ over both sides, from the stagnation point.
 - $C_{d,pressure}$: surface pressure integral over the wall panels (exact for $\gamma$ linear on each panel).
 
+The airfoil polar tool takes the default chord and moment point from the
+normalized section before repaneling. It keeps the wake one section chord
+long and uses section chord fractions for the transition inputs and outputs.
+The solver input `wake_length` is a multiple of the reference chord.
+The warning limit below uses the physical wake length divided by the
+distance from the leading edge to the trailing-edge midpoint of the
+undeflected section.
+
 $C_{d,friction} + C_{d,pressure}$ is an independent check of $C_d$; nothing replaces one by the other. At small lift they agree; as the lift grows the surface sum falls below the Squire-Young drag, also on a finer panel mesh. The difference grows with the lift; it is the difference between the thin-layer surface pressure and the momentum deficit of the wake model, and no correction is applied.
 
 Wake length: the Squire-Young drag changes very little with the wake length. For NACA 4412 at Re 1e6 and 4 deg it changes by less than 0.1 % from a wake of 0.5 c to 1.5 c (`tests/test_panel2d_viscous_wake.py`). A much longer wake does not converge. The wake equations have no skin friction and an outer dissipation $2\,C_\tau(1 - U_s)$ that stays positive as $H$ approaches 1, and the lag equation relaxes $C_\tau$ more and more slowly because the layer thickness $\delta$ grows as $1/(H - 1)$. The wake shape factor thus reaches 1 at a finite distance behind the trailing edge, and past that point the station equations have no solution with $H > 1$. A finer wake mesh does not change this. Measured at Re 1e6 with the default settings (NACA 0012 and 4412 at 0, 4 and 8 deg, wakes up to 3 c), the distance where $H$ reaches 1 is about 1.8 c for NACA 4412 and 2.1 c for NACA 0012 at 4 deg, 2.3 to 2.7 c at 0 deg, and more than 3 c at 8 deg; a wake that goes past this distance does not converge (`test_wake_shape_factor_reaches_one_behind_the_limit` pins the 4 deg values). Use a wake of at most 1.5 c, which is below all these distances; the default wake of 1 c ends at $H \approx 1.03$ at 4 deg. A requested wake longer than 1.5 c (`WAKE_LENGTH_LIMIT`) is not refused: `solve_viscous`, `solve_viscous_flapped` and `solve_viscous_batch` give a `UserWarning`, and the reason of each angle gets a note with the limit and its cause.

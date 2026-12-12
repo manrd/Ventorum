@@ -51,7 +51,9 @@ from pathlib import Path
 import numpy as np
 
 from ventorum.aero.polars import load_xfoil_polar
+from ventorum.airfoil.naca import is_naca_designation
 from ventorum.core.datatypes import TabulatedAirfoil
+from ventorum.core.errors import InputError
 
 
 #: First command lines of every XFOIL session: open the plotting-options
@@ -194,9 +196,25 @@ def _start_xfoil(
     if XFOIL_CREATION_FLAGS:
         kwargs["creationflags"] = XFOIL_CREATION_FLAGS
     with tempfile.TemporaryDirectory(prefix="ventorum_xfoil_") as workdir:
+        # XFOIL can truncate long paths. Give it only short local names,
+        # even when the temporary folder itself has a long path.
+        local = list(commands)
+        folder = Path(workdir)
+        if local[0].startswith("load "):
+            path = local[0][5:]
+            try:
+                shutil.copyfile(path, folder / "section.dat")
+            except OSError as exc:
+                raise InputError(f"Cannot read coordinate file {path}: {exc}") from exc
+            local[0] = "load section.dat"
+        output = None
+        if "pacc" in local:
+            index = local.index("pacc") + 1
+            output = Path(local[index])
+            local[index] = "polar.txt"
         result = subprocess.run(
             [executable],
-            input=xfoil_input(commands),
+            input=xfoil_input(local),
             text=True,
             check=check,
             capture_output=True,
@@ -204,6 +222,8 @@ def _start_xfoil(
             cwd=workdir,
             **kwargs,
         )
+        if output is not None and (folder / "polar.txt").is_file():
+            shutil.copyfile(folder / "polar.txt", output)
     if not check_graphics_disabled(result.stdout or ""):
         _warn_no_graphics_flag()
     return result
@@ -366,6 +386,11 @@ def check_flap(flap: object) -> tuple[float, float, float] | None:
     return (x_hinge, y_hinge, deflection_deg)
 
 
+def _is_naca(section: str) -> bool:
+    """Distinguish a NACA command from a file name such as naca0012.dat."""
+    return section.strip().lower().startswith("naca") and is_naca_designation(section.strip())
+
+
 def _geometry_commands(
     airfoil: str,
     coord_file: str | None,
@@ -381,8 +406,8 @@ def _geometry_commands(
     """
     if coord_file is not None:
         cmds = [f"load {Path(coord_file).resolve()}"]
-    elif airfoil.lower().startswith("naca"):
-        cmds = [f"{airfoil}"]
+    elif _is_naca(airfoil):
+        cmds = [airfoil.strip()]
     else:
         cmds = [f"load {Path(airfoil).resolve()}"]
     if n_panels is not None:
@@ -484,7 +509,7 @@ def _run_leg(
         timeout,
     )
     if not polar_file.exists():
-        return None, stdout
+        raise RuntimeError(f"XFOIL did not generate a polar file.\nXFOIL Output:\n{stdout}")
     try:
         polar = load_xfoil_polar(polar_file)
     except ValueError:
@@ -501,6 +526,7 @@ def _merge_runs(
     name: str,
     lo_deg: float,
     hi_deg: float,
+    requested: np.ndarray | None = None,
 ) -> TabulatedAirfoil:
     """Merge the polars of the sweep legs, sorted, clipped and deduplicated.
 
@@ -513,6 +539,8 @@ def _merge_runs(
     lo_deg, hi_deg : float
         Requested angle range [deg]. Points outside are dropped, so a sweep
         that starts at 0 keeps only the requested range.
+    requested : np.ndarray or None
+        Sorted requested angles [deg] of a section source.
 
     Returns
     -------
@@ -536,8 +564,19 @@ def _merge_runs(
         if all(c is not None for c in cms_list)
         else None
     )
-    lo, hi = np.radians(min(lo_deg, hi_deg)), np.radians(max(lo_deg, hi_deg))
-    keep = (alphas >= lo - 1e-12) & (alphas <= hi + 1e-12)
+    if requested is None:
+        lo, hi = np.radians(min(lo_deg, hi_deg)), np.radians(max(lo_deg, hi_deg))
+        keep = (alphas >= lo - 1e-12) & (alphas <= hi + 1e-12)
+    else:
+        # XFOIL prints three decimals. Match before clipping the endpoints.
+        # Each printed angle can supply at most one distinct request.
+        deg = np.degrees(alphas)
+        right = np.searchsorted(requested, deg).clip(0, len(requested) - 1)
+        left = np.maximum(right - 1, 0)
+        nearest = np.where(abs(deg - requested[left]) < abs(deg - requested[right]), left, right)
+        target = requested[nearest]
+        keep = abs(deg - target) <= 0.0005 + 2 * np.spacing(abs(target))
+        alphas = np.radians(target)
     alphas, cls, cds = alphas[keep], cls[keep], cds[keep]
     cms = None if cms is None else cms[keep]
     order = np.argsort(alphas, kind="stable")
@@ -561,7 +600,7 @@ def _merge_runs(
 
 
 def run_xfoil(
-    airfoil: str,
+    airfoil: str | Path,
     Re: float,
     alpha_start: float = -5.0,
     alpha_end: float = 15.0,
@@ -582,8 +621,8 @@ def run_xfoil(
 
     Parameters
     ----------
-    airfoil : str
-        The airfoil specification. If it starts with 'naca' (e.g., 'naca 2412'),
+    airfoil : str or Path
+        If the name is a NACA designation with a prefix (for example 'naca 2412'),
         XFOIL's internal NACA generator is used. Otherwise, it is treated as a
         file path to a coordinate file to LOAD. When *coordinates* is given,
         this string only names the polar. It must be one line: a line break
@@ -628,11 +667,11 @@ def run_xfoil(
     sweep : str
         Order of the angle-of-attack runs [deg]. ``"linear"`` (default, the
         behaviour of earlier versions) runs one sweep from *alpha_start*
-        to *alpha_end*. ``"from_zero"`` runs alpha from 0 up to
-        *alpha_end* and, in a new XFOIL start, from 0 down to
-        *alpha_start*, then merges and sorts (better convergence near
-        stall). :class:`ventorum.aero.polar_source.XfoilPolarSource` uses
-        ``"from_zero"`` by default.
+        to *alpha_end*. ``"from_zero"`` runs from 0 towards each nonzero
+        endpoint in a separate process, then merges and sorts the
+        results. Two zero endpoints give a single point.
+        :class:`ventorum.aero.polar_source.XfoilPolarSource` uses
+        ``"from_zero"`` by default and runs its exact grid.
 
     Returns
     -------
@@ -650,6 +689,25 @@ def run_xfoil(
         If *sweep* is not ``"from_zero"`` or ``"linear"``, if *airfoil*
         holds a control character, or if *flap* is not valid.
     """
+    return _run_xfoil(airfoil, Re, alpha_start, alpha_end, alpha_step, mach=mach,
+                      max_iter=max_iter, timeout=timeout, coordinates=coordinates, ncrit=ncrit,
+                      xtr_top=xtr_top, xtr_bottom=xtr_bottom, n_panels=n_panels, flap=flap,
+                      executable=executable, sweep=sweep)
+
+
+def _requested_legs(angles: np.ndarray, sweep: str) -> list[str]:
+    """Return ALFA commands for the requested angles [deg] in continuation order."""
+    if sweep == "linear":
+        groups = [angles]
+    else:
+        groups = [angles[angles >= 0], angles[angles < 0][::-1]]
+    return ["\n".join(f"alfa {float(a)}" for a in group) for group in groups if group.size]
+
+
+def _run_xfoil(airfoil, Re, alpha_start, alpha_end, alpha_step, *, mach, max_iter, timeout,
+               coordinates, ncrit, xtr_top, xtr_bottom, n_panels, flap, executable, sweep,
+               requested=None):
+    """Run a range or the exact grid of a section source [deg]."""
     if sweep not in ("from_zero", "linear"):
         raise ValueError(
             f"Unknown sweep {sweep!r}; use 'from_zero' or 'linear'."
@@ -659,16 +717,20 @@ def run_xfoil(
             "The airfoil text must be one line without control characters."
         )
     flap = check_flap(flap)
+    airfoil = str(airfoil)
     exe = resolve_xfoil_executable(executable)
     step_mag = abs(float(alpha_step))
     if step_mag == 0.0:
         raise ValueError("alpha_step must not be zero.")
-    if airfoil.lower().startswith("naca"):
-        name = airfoil.upper()
+    if _is_naca(airfoil):
+        name = airfoil.strip().upper()
     else:
         name = Path(airfoil).stem
 
-    if sweep == "linear":
+    if requested is not None and (0.0 not in requested or not np.allclose(
+            np.diff(requested), step_mag, rtol=1e-12, atol=0.0)):
+        legs = _requested_legs(requested, sweep)
+    elif sweep == "linear":
         step = step_mag if alpha_end >= alpha_start else -step_mag
         legs = [f"aseq {alpha_start} {alpha_end} {step}"]
     else:
@@ -683,9 +745,8 @@ def run_xfoil(
             )
         if not legs:
             legs = [f"aseq 0.0 0.0 {step_mag}"]
-        # ASEQ stops at the last grid point before the end angle. Continue
-        # that leg with ALFA when the end is not on the grid (Drela and
-        # Youngren, XFOIL 6.99 user guide, OPER commands).
+        # XFOIL 6.99 can step past an off-grid endpoint. Request the
+        # endpoint explicitly with ALFA for a range sweep.
         for index, leg in enumerate(legs):
             end = float(leg.split()[2])
             steps = abs(end) / step_mag
@@ -711,10 +772,10 @@ def run_xfoil(
                 polars.append(polar)
         if not polars:
             raise RuntimeError(
-                "XFOIL did not generate a polar file. It likely failed to "
-                f"converge.\nXFOIL Output:\n{last_stdout}"
+                "XFOIL did not generate a polar file with usable points. "
+                f"No point converged.\nXFOIL Output:\n{last_stdout}"
             )
-        merged = _merge_runs(polars, name, alpha_start, alpha_end)
+        merged = _merge_runs(polars, name, alpha_start, alpha_end, requested)
         if len(merged.alpha) == 0:
             raise RuntimeError(
                 "XFOIL generated an empty polar file. It failed to converge "

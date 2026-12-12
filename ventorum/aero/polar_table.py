@@ -63,6 +63,8 @@ import json
 import operator
 import os
 import threading
+import zipfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -78,13 +80,21 @@ if TYPE_CHECKING:
     from ventorum.aero.polar_source import SectionPolarSource
 
 
-def _as_sorted_axis(values: Sequence[float] | np.ndarray, name: str) -> np.ndarray:
-    """Return *values* as a float array, strictly ascending and finite."""
+def _axis(values: Sequence[float] | np.ndarray, name: str) -> np.ndarray:
+    """Return one finite axis. Keep the input order."""
     axis = np.atleast_1d(np.asarray(values, dtype=float))
+    if axis.ndim != 1:
+        raise ValueError(f"{name} must be one-dimensional, got shape {axis.shape}.")
     if axis.size == 0:
         raise ValueError(f"{name} must hold at least one value.")
     if not np.all(np.isfinite(axis)):
         raise ValueError(f"{name} must hold finite values only.")
+    return axis
+
+
+def _as_sorted_axis(values: Sequence[float] | np.ndarray, name: str) -> np.ndarray:
+    """Return *values* as a float array, strictly ascending and finite."""
+    axis = _axis(values, name)
     if np.any(np.diff(axis) <= 0.0):
         raise ValueError(f"{name} must be strictly ascending, got {axis}.")
     return axis
@@ -171,11 +181,7 @@ class PolarTable:
         object.__setattr__(
             self, "flap_deg", _as_sorted_axis(self.flap_deg, "flap_deg")
         )
-        alpha = np.atleast_1d(np.asarray(self.alpha_deg, dtype=float))
-        if alpha.size == 0:
-            raise ValueError("alpha_deg must hold at least one value.")
-        if not np.all(np.isfinite(alpha)):
-            raise ValueError("alpha_deg must hold finite values only.")
+        alpha = _axis(self.alpha_deg, "alpha_deg")
         if np.unique(alpha).size != alpha.size:
             raise ValueError("alpha_deg must hold unique values.")
         object.__setattr__(self, "alpha_deg", alpha)
@@ -202,7 +208,7 @@ class PolarTable:
                     f"Cl_circulation has shape {arr.shape}, expected {shape}."
                 )
             object.__setattr__(self, "Cl_circulation", arr)
-        object.__setattr__(self, "source_info", dict(self.source_info))
+        object.__setattr__(self, "source_info", _plain_metadata(dict(self.source_info)))
 
     def coverage(self) -> np.ndarray:
         """Return the converged fraction of alpha points.
@@ -472,9 +478,16 @@ class PolarTable:
             a valid table.
         """
         try:
-            stored = np.load(path, allow_pickle=False)
-        except (OSError, ValueError) as exc:
+            return cls._read_npz(path)
+        except (OSError, EOFError, TypeError, ValueError, zipfile.BadZipFile, zlib.error) as exc:
             raise ValueError(f"Cannot read polar table {path}: {exc}.") from exc
+
+    @classmethod
+    def _read_npz(cls, path: str | Path) -> PolarTable:
+        """Read the archive and validate its contents before closing it."""
+        stored = np.load(path, allow_pickle=False)
+        if not isinstance(stored, np.lib.npyio.NpzFile):
+            raise ValueError("Expected an npz archive.")
         with stored:
             keys = set(stored.files)
             missing = {
@@ -487,15 +500,13 @@ class PolarTable:
                 "source_info",
             } - keys
             if missing:
-                raise ValueError(
-                    f"Polar table {path} misses {sorted(missing)}."
-                )
+                raise ValueError(f"Missing arrays {sorted(missing)}.")
             try:
                 info = json.loads(str(stored["source_info"]))
             except (ValueError, TypeError) as exc:
-                raise ValueError(
-                    f"Polar table {path} has unreadable source_info."
-                ) from exc
+                raise ValueError("Unreadable source_info.") from exc
+            if not isinstance(info, dict):
+                raise ValueError("source_info must be a JSON object.")
             h_over_c = (
                 np.asarray(stored["h_over_c"], dtype=float)
                 if "h_over_c" in keys
@@ -517,6 +528,19 @@ class PolarTable:
                 h_over_c=h_over_c,
                 Cl_circulation=cl_circ,
             )
+
+
+def _plain_metadata(value: Any) -> Any:
+    """Convert numpy values and tuples to the plain types of JSON."""
+    if isinstance(value, dict):
+        return {key: _plain_metadata(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain_metadata(item) for item in value]
+    if isinstance(value, np.ndarray):
+        return _plain_metadata(value.tolist())
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
 
 
 def _bracket(
@@ -744,7 +768,10 @@ def _source_failed_as_gap(error: BaseException) -> bool:
         True for a convergence RuntimeError, which becomes a NaN gap.
         Any other error propagates to the caller.
     """
-    return isinstance(error, RuntimeError) and "converg" in str(error).lower()
+    # The XFOIL log can mention convergence settings even when the run
+    # failed to open the output file. Check only the runner diagnostic.
+    message = str(error).partition("\nXFOIL Output:")[0]
+    return isinstance(error, RuntimeError) and "converg" in message.lower()
 
 
 def _place_on_grid(
@@ -862,7 +889,7 @@ def source_supports_ground(source: Any) -> bool:
 
 def build_polar_table(
     source: SectionPolarSource,
-    section: str | np.ndarray,
+    section: str | Path | np.ndarray,
     Re_values: Sequence[float] | np.ndarray,
     alpha_deg: Sequence[float] | np.ndarray,
     flap_deg: Sequence[float] | np.ndarray = (0.0,),
@@ -875,8 +902,8 @@ def build_polar_table(
 
     One ``source.polar`` call runs per grid point: (Re, flap) for free
     air or (Re, flap, height) when a height axis is requested. The calls
-    run in a pool of threads (see *workers*); the XFOIL source starts
-    one XFOIL process per call, so its calls run in parallel processes.
+    run in a pool of threads (see *workers*). The XFOIL source starts
+    a separate process for each sweep leg on a cache miss.
     A case that fails to converge becomes a NaN slice; any other error
     stops the build. A source angle must match within 1e-6 deg (absolute).
     An absent angle, including every angle of an empty polar, becomes NaN.
@@ -884,11 +911,10 @@ def build_polar_table(
     Parameters
     ----------
     source : SectionPolarSource
-        Section polar provider (XFOIL now, the in-house 2D solver
-        later).
-    section : str or np.ndarray
-        A NACA name or points (N, 2) in Selig order (unit chord, the
-        leading edge at (0, 0), the trailing-edge midpoint at (1, 0)).
+        Section polar provider, for example XFOIL or Ventorum-2D.
+    section : str, Path or np.ndarray
+        A NACA name, the path of a coordinate file for a source that
+        supports it, or points (N, 2) in Selig order [any length unit].
     Re_values : sequence of float
         Reynolds numbers [-], at least one positive value. Sorted
         ascending in the table.
@@ -925,30 +951,20 @@ def build_polar_table(
     Raises
     ------
     ValueError
-        If ``h_over_c`` is requested but ``source`` does not support
-        ground effect.
+        If a grid axis is invalid or the source does not support the
+        requested ground effect.
+    TypeError
+        If the source returns a value other than a TabulatedAirfoil.
     """
-    res = np.atleast_1d(np.asarray(Re_values, dtype=float))
-    if res.size == 0:
-        raise ValueError("Re_values must hold at least one value.")
-    if not np.all(np.isfinite(res)):
-        raise ValueError("Re_values must hold finite values only.")
+    res = _axis(Re_values, "Re_values")
     if np.any(res <= 0.0):
         raise ValueError("Re_values must hold positive values only.")
     if np.unique(res).size != res.size:
         raise ValueError("Re_values must hold unique values.")
-    requested_flap = np.atleast_1d(np.asarray(flap_deg, dtype=float))
-    if requested_flap.size == 0:
-        raise ValueError("flap_deg must hold at least one value.")
-    if not np.all(np.isfinite(requested_flap)):
-        raise ValueError("flap_deg must hold finite values only.")
+    requested_flap = _axis(flap_deg, "flap_deg")
     if np.unique(requested_flap).size != requested_flap.size:
         raise ValueError("flap_deg must hold unique values.")
-    requested_alpha = np.atleast_1d(np.asarray(alpha_deg, dtype=float))
-    if requested_alpha.size == 0:
-        raise ValueError("alpha_deg must hold at least one value.")
-    if not np.all(np.isfinite(requested_alpha)):
-        raise ValueError("alpha_deg must hold finite values only.")
+    requested_alpha = _axis(alpha_deg, "alpha_deg")
     if np.unique(requested_alpha).size != requested_alpha.size:
         raise ValueError("alpha_deg must hold unique values.")
     if workers is None:
@@ -1035,7 +1051,7 @@ def build_polar_table(
         opts["h_over_c"] = [float(v) for v in h_sorted]
     info: dict[str, Any] = {
         "source": str(described.get("source", type(source).__name__)),
-        "section": section if isinstance(section, str) else "coordinates",
+        "section": str(section) if isinstance(section, (str, Path)) else "coordinates",
         "options": opts,
         "version": str(described.get("version", "unknown")),
     }
@@ -1125,7 +1141,7 @@ def _describe_source(source: Any) -> dict[str, Any]:
 
 def _run_cases(
     source: SectionPolarSource,
-    section: str | np.ndarray,
+    section: str | Path | np.ndarray,
     requested_alpha: np.ndarray,
     grid_items: list[tuple[int, int, int | None, float, float, float | None]],
     flaps: list[tuple[float, float, float] | None],
@@ -1137,8 +1153,8 @@ def _run_cases(
     ----------
     source : SectionPolarSource
         Section polar provider.
-    section : str or np.ndarray
-        A NACA name or points (N, 2) in Selig order.
+    section : str, Path or np.ndarray
+        A NACA name, a file path or points (N, 2) in Selig order.
     requested_alpha : np.ndarray
         Requested angles of attack [deg].
     grid_items : list
@@ -1159,17 +1175,16 @@ def _run_cases(
     def run_one(args: tuple[float, tuple[float, float, float] | None, float | None]):
         re, flap, h = args
         try:
-            if h is None:
-                return source.polar(
-                    section, re, requested_alpha, flap=flap
-                )
-            return source.polar(
-                section, re, requested_alpha, flap=flap, height=h
-            )
+            options = {} if h is None else {"height": h}
+            polar = source.polar(section, re, requested_alpha, flap=flap, **options)
         except RuntimeError as exc:
             if _source_failed_as_gap(exc):
                 return None
             raise
+        if not isinstance(polar, TabulatedAirfoil):
+            raise TypeError(f"{type(source).__name__}.polar() must return a TabulatedAirfoil, "
+                            f"got {type(polar).__name__}.")
+        return polar
 
     jobs = [(re, flap, h) for (_, _, _, re, _, h), flap in zip(grid_items, flaps)]
     if workers == 1:

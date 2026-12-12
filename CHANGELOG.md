@@ -122,6 +122,31 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Keep the cached free-air LU factors and give each 2D case private pivot
+  indices. Concurrent polar calls now give the sequential values.
+- Refuse a singular trial in a float32 viscous batch. Keep the residual of
+  a failed case and continue the other cases.
+- Run the requested XFOIL angles and match the printed angles before
+  clipping the range. Check fractional grids with XFOIL and the test double.
+- Mark intervals across failed XFOIL angles on fresh and cached polars.
+- Check coordinate files before starting XFOIL. Use short local file names
+  and report a missing polar file separately from a convergence failure.
+- Map section points to unit chord without rotation in the XFOIL source.
+- Check XFOIL source conditions, angle dimensions and solver options before
+  a run. Accept coordinate file paths as Path objects and document the sweep.
+- Include the XFOIL runner revision in the polar cache key.
+- Report invalid polar archives with a ValueError that names the file.
+- Store numpy values in polar table metadata as plain JSON values.
+- Refuse multidimensional table axes and invalid source return types.
+- Explain how an empty table slice affects viscous coupling.
+- Keep the airfoil tool wake and transition fractions in section chords.
+  Check the physical wake length in single, flapped and batch solves.
+- Set the airfoil polar defaults from the normalized section before
+  repaneling. Check the tool against the viscous solver.
+- State the iteration limit per Newton solve in the airfoil tool and guide.
+- Read airfoil polar warnings from the solver rows so concurrent calls
+  keep their own warnings and leave the process warning settings intact.
+
 - Check transition and Newton settings before 2D viscous solves and polar
   cache lookups. Reject invalid batch precision and flap steps.
 - Check station data, Reynolds numbers and initial momentum thickness before

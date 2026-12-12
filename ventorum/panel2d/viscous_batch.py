@@ -85,12 +85,13 @@ class ViscousCase:
     height : float or None
         Height above the ground [m], or None for free air.
     max_iter : int
-        Largest number of Newton iterations.
+        Largest number of iterations per Newton solve [-].
     tol : float
         Positive convergence limit of the largest absolute residual [-].
         The upper limit is :data:`ventorum.panel2d.viscous.MAX_TOL` (1e-3).
     wake_length : float
-        Wake length over the chord [-].
+        Wake length over the reference chord [-]. The warning limit
+        uses the section chord.
     n_wake : int
         Number of wake panels.
     stall_window : int
@@ -361,7 +362,9 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
                                       rules=p["rules"])
     out = [None] * len(parsed)
     for p in plans:
-        note = vs.warn_long_wake(p["case"].wake_length, "solve_viscous_batch")
+        c = p["case"]
+        length = vs._wake_in_chords(c.coordinates, p["kw"]["chord_ref"], c.wake_length)
+        note = vs.warn_long_wake(length, "solve_viscous_batch")
         vs.add_note(p["rows"].values(), note)
         vs.warn_wake_sawtooth(p["rows"].values(), "solve_viscous_batch")
         vs.warn_transition_rule(p["rows"].values(), "solve_viscous_batch")

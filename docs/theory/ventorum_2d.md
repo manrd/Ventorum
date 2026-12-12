@@ -248,6 +248,20 @@ The protocol `SectionPolarSource` defines the standard interface for 2D section 
 
 `Ventorum2DPolarSource` implements this protocol using the in-house viscous panel solver. It supports automated on-disk caching through `PolarCache`.
 
+Both sources translate section points to put the leading edge at the origin
+and scale them to unit chord. They keep the angle of the section axes.
+`XfoilPolarSource` copies a coordinate file as given. Supply a unit-chord file
+or pass the points as an array.
+
+The XFOIL source runs the requested angles. Its default sweep starts with
+the angles nearest zero and proceeds outwards on each side. The linear
+sweep runs in ascending order. A uniform grid that includes zero uses
+`ASEQ`. Other grids use one `ALFA` command per distinct angle. XFOIL prints
+angles to three decimal places. The source restores the requested angle
+within half a printed step before the table builder checks the grid.
+The source marks gaps on new polars and on cache hits. The cache key
+includes the runner revision.
+
 NACA names accept odd and even panel counts. The generator uses an odd point
 count and repanels to the requested panel count when needed. A failed atomic
 cache replacement gives a warning and leaves the solved polar available.
@@ -255,9 +269,11 @@ cache replacement gives a warning and leaves the solved polar available.
 A table builder accepts a source angle only within an absolute tolerance of
 1e-6 deg. Missing angles stay NaN, including every angle of an empty source
 polar. A table query drops these angles. One remaining finite angle is refused
-because it cannot define an interpolant. An empty slice returns an empty polar;
-section validation refuses it before a wing solve. Single-angle source records
-can still be loaded and collected into tables.
+because it cannot define an interpolant. An empty slice returns an empty polar.
+Check that the slice has at least two finite angles before a wing solve.
+An empty slice can reach the interpolator in viscous coupling and cause a
+`ValueError`. Single-angle source records can still be loaded and collected
+into tables.
 
 Paneling. The source solves the section with `n_panels` panels (default 160). A NACA designation is generated with `n_panels + 1` points. A coordinate section with exactly `n_panels + 1` points is solved with its own nodes, at any node spacing. A coordinate section with another point count is repaneled (see [](airfoils.md)). Thus two coordinate sets of one shape can give different polars when only one of them has `n_panels + 1` points. To solve a coordinate section on repaneled nodes, repanel it first with `AirfoilShape.repanel(n_panels=...)`.
 

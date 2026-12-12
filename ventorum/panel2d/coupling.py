@@ -410,6 +410,9 @@ def build_coupling_system(body, alpha_deg: float, *, height=None, height_referen
         psi_body = None
     else:
         lu, psi_body = _free_air_matrices(nodes, layout)
+        # The solve can change the pivot indices temporarily. Only the two
+        # successive solves of this case may share the same pivot buffer.
+        lu = (lu[0], lu[1].copy())
     n = layout.n_nodes
     gamma_inv = scipy.linalg.lu_solve(lu, sv.full_rhs(rhs, layout))[:n]
     ps, pe = sv.panel_ends(nodes, layout)

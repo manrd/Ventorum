@@ -16,7 +16,6 @@ import functools
 import inspect
 import math
 import threading
-import warnings
 from typing import Any
 from collections.abc import Callable
 
@@ -5650,9 +5649,8 @@ def _polar_angles(
 def _check_airfoil_work(n_solves: int, max_iter: int, n_panels: int) -> None:
     """Refuse a polar call above the work budget.
 
-    The work of one viscous iteration on N panels is N^2 units, so a call
-    costs ``n_solves * max_iter * N^2`` units; the budget is
-    :data:`MAX_CALL_WORK`, the same as for the lattice tools.
+    The estimate is ``n_solves * max_iter * n_panels^2`` units.
+    A Ventorum-2D angle can require several Newton solves.
     """
     estimate = int(n_solves) * int(max_iter) * int(n_panels) ** 2
     if estimate > int(MAX_CALL_WORK):
@@ -5696,6 +5694,25 @@ def _match_angles(requested: list[float], solved_deg: np.ndarray) -> list[int | 
                 if requested[j] != requested[keep]:
                     out[j] = None
     return out
+
+
+def _polar_solver_notes(result, angles, converged) -> list[str]:
+    """Read the notes of this call from its result rows. Angles are in deg."""
+    reasons = getattr(result, "reason", [])
+    notes = []
+    for angle, ok, reason in zip(angles, converged, np.atleast_1d(reasons)):
+        label = f"solve_viscous: alpha = {angle:g} deg"
+        if not ok:
+            notes.append(f"{label} did not converge: {reason}")
+        else:
+            # A validity note can contain several clauses. Keep the full
+            # note, including the instruction about use of the loads.
+            for part in reason.split("; "):
+                if part.startswith(("near-wake sawtooth:", "transition rule:", "Forced transition at ")):
+                    text = reason[reason.index(part):].rstrip(".")
+                    notes.append(f"{label}: {text}.")
+                    break
+    return list(dict.fromkeys(notes))
 
 
 @_tool
@@ -5744,10 +5761,12 @@ def airfoil_polar(
     ncrit : float
         Critical amplification exponent [-]. Default 9.
     xtr_top, xtr_bottom : float
-        Forced transition positions, fraction of the chord [-]. Default 1.
+        Forced transition positions as fractions of the section chord [-],
+        independent of ``chord_ref``. Default 1 gives free transition.
     max_iter : int, optional
-        Viscous iterations per angle [-]. Default 50 (ventorum2d) or 100
-        (xfoil).
+        Iterations per Newton solve [-] for Ventorum-2D (default 50).
+        One angle can require several solves. For XFOIL this limits
+        viscous iterations per angle (default 100).
     chord_ref : float, optional
         Reference chord of the coefficients and of the Reynolds number,
         in chords of the section [-]. Default: the chord of the section;
@@ -5766,10 +5785,12 @@ def airfoil_polar(
         ``transition_positions``, ``converged``, ``source``, ``chord_ref``
         and ``moment_ref`` (the values used; null for XFOIL),
         ``options`` and ``warnings``.
+        Ventorum-2D uses one section chord for the wake. The transition
+        positions are fractions of the section chord before flap deflection.
     """
     from ventorum.aero.polar_cache import PolarCache
     from ventorum.aero.polar_source import XfoilPolarSource
-    from ventorum.panel2d.viscous import solve_viscous
+    from ventorum.panel2d.viscous import _UnitChordTransition, solve_viscous
 
     props = AIRFOIL_POLAR_PROPS
     if section is None:
@@ -5831,32 +5852,26 @@ def airfoil_polar(
         warns: list[str] = []
         ref_out: dict[str, Any] = {"chord_ref": None, "moment_ref": None}
     else:
+        chord_used, moment_used, ref_out = _reference_payload(shape, chord_in, moment_in)
         solved = shape.repanel(n_panels=n_pan)
         # The flapped shape holds the reference geometry of the section before the deflection.
         if flap_tup is not None:
             solved = solved.with_flap(x_hinge=flap_tup[0], deflection=flap_tup[2], y_hinge=flap_tup[1])
-        chord_used, moment_used, ref_out = _reference_payload(solved, chord_in, moment_in)
-        # The solver gives its validity warnings (for example a converged false branch with
-        # too little circulation) as Python warnings. Keep them for the payload too: a tool
-        # client does not see the warning stream of the server.
-        with warnings.catch_warnings(record=True) as solver_warnings:
-            warnings.simplefilter("always")
-            res = solve_viscous(
-                solved,
-                np.asarray(alphas, dtype=float),
-                re_val,
-                mach=0.0,
-                chord_ref=chord_used,
-                moment_ref=moment_used,
-                ncrit=ncrit_val,
-                xtr=(xtr_top_val, xtr_bottom_val),
-                height=h_val,
-                max_iter=iters,
-                tol=AIRFOIL_V2D_TOL,
-                backend="numpy",
-            )
-        for w in solver_warnings:
-            warnings.warn_explicit(w.message, w.category, w.filename, w.lineno)
+        res = solve_viscous(
+            solved,
+            np.asarray(alphas, dtype=float),
+            re_val,
+            mach=0.0,
+            chord_ref=chord_used,
+            moment_ref=moment_used,
+            wake_length=1.0 / chord_used,
+            ncrit=ncrit_val,
+            xtr=_UnitChordTransition(xtr_top_val, xtr_bottom_val),
+            height=h_val,
+            max_iter=iters,
+            tol=AIRFOIL_V2D_TOL,
+            backend="numpy",
+        )
         res_alpha = np.atleast_1d(np.asarray(res.alpha, dtype=float))
         res_cl = np.atleast_1d(np.asarray(res.Cl, dtype=float))
         res_cd = np.atleast_1d(np.asarray(res.Cd, dtype=float))
@@ -5882,11 +5897,7 @@ def airfoil_polar(
             "max_iter": iters,
             "tol": AIRFOIL_V2D_TOL,
         }
-        warns = []
-        for w in solver_warnings:
-            text = str(w.message)
-            if text not in warns:
-                warns.append(text)
+        warns = _polar_solver_notes(res, res_alpha, res_conv)
 
     n_unconv = sum(1 for c in conv if not c)
     if n_unconv:
