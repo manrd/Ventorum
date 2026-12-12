@@ -113,7 +113,11 @@ add polar drag to the vortex loads and include its quarter-chord moment.
 explain the choice of quarter-chord direction for rotating sections.
 
 Ventorum uses the same local onset and circulation-based effective angle
-as for the section couple. Let $\mathbf r_s$ [m] be the rotated arm from
+as for the section couple. This differs in detail from Düssler and Palacios,
+who take the incidence from the total section lift with a $2\pi$ slope and an
+averaged section velocity: Ventorum uses the circulatory lift, without the
+added-mass part, at the quarter chord, so that the steady VLM and the march
+agree. Let $\mathbf r_s$ [m] be the rotated arm from
 the moving reference to the strip quarter-chord midpoint. With reference
 velocity $\dot{\mathbf x}_\text{ref}$ [m/s] and angular velocity
 $\boldsymbol\omega$ [rad/s], the onset [m/s] is

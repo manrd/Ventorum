@@ -4016,7 +4016,11 @@ class _TimeDomainStepper:
         and its quarter-chord moment (Düssler and Palacios, 2024, equations
         9 to 15, and Li et al., 2022, section 2.2.4). As in the steady
         VLM, infer the effective angle from circulation and the section
-        slope. This correction does not change the ring strengths.
+        slope. Düssler and Palacios take the incidence from the total
+        section lift with a 2 pi slope and an averaged section velocity;
+        here the circulatory lift (no added-mass part) at the quarter
+        chord is used, so that the steady VLM and the march agree. This
+        correction does not change the ring strengths.
 
         Parameters
         ----------
