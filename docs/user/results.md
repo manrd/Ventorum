@@ -87,11 +87,13 @@ bars = vt.numerical_error_bars(wing, settings=vt.SolverSettings(n_panels=40))
 print(bars.summary())
 ```
 
-Each `bars.bars[name]` holds the fine-mesh value, the interval bounds (`None` when these three levels give no positive order or a value is non-finite), the status (always `"numerical_only"` in layer 1), the coverage (always `None` until a calibrated layer exists) and the numerical layer contribution (state, observed order, safety factor, levels and values). The notes in `bars.notes` state the scope: spanwise discretisation error only, not an error against experiment. The moments use the selected axes (`axes="body"`, `"stability"` or `"wind"`). With proportional panels, a note names a surface that `min_panels` holds at the same panel count on two mesh levels. When the fine level has profile drag but a coarser level has no `CD_total`, the result has no `"CD"` bar and a note says why.
+Each `bars.bars[name]` holds the fine-mesh value, the interval bounds (`None` when the values oscillate, give no positive order or include a non-finite value), the status (always `"numerical_only"` in layer 1), the coverage (always `None` until a calibrated layer exists) and the numerical layer contribution (state, observed order, safety factor, levels and values). The notes in `bars.notes` state the scope: spanwise discretisation error only, not an error against experiment. The moments use the selected axes (`axes="body"`, `"stability"` or `"wind"`). With proportional panels, a note names a surface that `min_panels` holds at the same panel count on two mesh levels. When the fine level has profile drag but a coarser level has no `CD_total`, the result has no `"CD"` bar and a note says why.
 
 Use at least 16 panels per semi-span for the fine count and for each explicit surface count. If every surface sets its own count, the bar uses the main surface's actual counts for the refinement ratios. The notes give the counts of the other surfaces. A float32 solve sets a minimum half-width and a round-off limit. The notes identify the precision of each level, including a mix of float32 and float64.
 
 With `solver="panel3d"` this Python function still varies only the spanwise count. The `ventorum_error_bars` tool with `method="panel3d"` refines both directions from the user mesh. Its levels run from coarse to fine. Its states are `monotonic`, `estimate` and `no_estimate`.
+
+For a monotonic sequence with an observed order above 2, the half-width is three times the larger absolute change between adjacent meshes. The bar has a note. An oscillatory sequence gives no interval from three levels. The mesh convergence study applies the same rule to its relative error estimates. In a directional panel study, either direction can prevent a combined estimate.
 
 ## Input-uncertainty bars
 
@@ -109,6 +111,10 @@ print(bars.summary())
 Each `bars.bars[name]` holds the production value, the interval `[value - k u_c, value + k u_c]`, the status `"input_only"`, the coverage (always `None`, not calibrated) and the input layer contribution. `bars.bars[name].input_shares` gives the share of each input in `u_c^2` (they sum to 1 when `u_c > 0`; with correlations a share can be negative), and `gradient_methods` states the gradient method per input (`"adjoint"` or `"central differences"`). Outside the adjoint scope (nonlinear lifting line, tabulated airfoils, deflected controls, body rates, Fourier solver) the flow inputs use central differences and section inputs are refused. A `V_inf` or `rho` uncertainty is refused when the condition has a Mach number (`condition.mach`): the gradients are taken at the stated Mach number, so the change of the Mach number with the speed and the air temperature would be missing from the bars. Remove the uncertainty, or set `condition.mach=None` for the propagation. `ventorum.combine_error_bars(numerical, inputs)` combines a layer-1 result and a layer-2 result of the same case: the half-width is `sqrt(h_num^2 + h_input^2)`, centred on the fine-level value of layer 1, with status `"numerical_and_input"`.
 
 The two layers can use different panel counts and spacings, including surface overrides. The physical surfaces, references, condition, axes and solver must agree. Non-finite input shares become `null` in JSON.
+
+## Trim settings
+
+Use `TrimResult.deflections_deg` for controls that have one setting per name [deg]. If a name has different settings, use `TrimResult.surface_deflections` for that name. Each record gives the zero-based `surface_index`, the `surface` name, the `control` name and its `deflection_deg`. Set that control on that surface only. The Python result also gives the aircraft at the reported point in `TrimResult.aircraft`.
 
 ## Mesh convergence study
 

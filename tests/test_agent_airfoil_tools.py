@@ -512,6 +512,48 @@ def test_xfoil_refuses_ground_height(monkeypatch):
     assert res["error"]["type"] == "invalid_method"
 
 
+def test_airfoil_work_allows_default_and_blocks_large_lu_before_solve(monkeypatch):
+    """Small Newton limits still allow many solves per angle."""
+    from ventorum.panel2d import viscous
+
+    calls = _recording_solver(monkeypatch)
+    args = {"section": "0012", "Re": 1e6, "alpha_start_deg": -15.0, "alpha_end_deg": 15.0,
+            "alpha_step_deg": 0.5}
+    default = call_tool("ventorum_airfoil_polar", args)
+    assert default["status"] == "success" and len(default["Cl"]) == 61
+    assert len(calls) == 1 and calls[0]["max_iter"] == 50
+    monkeypatch.setattr(viscous, "zero_lift_angle", lambda *_: pytest.fail("Unexpected inviscid probe"))
+    for limit in (3, 50):
+        large = call_tool("ventorum_airfoil_polar", dict(args, n_panels=1000, max_iter=limit))
+        assert len(calls) == 1
+        assert large["error"]["type"] == "invalid_input"
+        assert "LU" in large["error"]["message"] and "budget" in large["error"]["message"]
+
+    # The solver omits continuation if the ground cuts the section at a probe angle.
+    grounded = call_tool("ventorum_airfoil_polar", dict(args, h_c=0.05))
+    assert grounded["status"] == "success" and len(calls) == 2
+
+
+def test_airfoil_work_counts_newton_and_damped_solves(monkeypatch):
+    """Use the dense system size and the limits of both continuation paths."""
+    from ventorum.agent import tools
+    from ventorum.panel2d import vii, viscous
+
+    calls = _recording_solver(monkeypatch)
+    args = {"section": "0012", "Re": 1e6, "alphas_deg": [0.0, 4.0], "max_iter": 100}
+    # At 4 deg the symmetric section can need two continuation steps.
+    iters = 2 * viscous.WORK_BUDGET + 2 * (viscous.COLD_START_BUDGET + 2 * viscous.STEP_BUDGET)
+    lu = tools._lu_work(3 * (161 + 31))
+    work = int(np.ceil(2 * iters * (1 + vii.LM_TRIALS) * lu))
+    monkeypatch.setattr(tools, "MAX_AIRFOIL_CALL_WORK", work)
+    assert call_tool("ventorum_airfoil_polar", args)["status"] == "success"
+    monkeypatch.setattr(tools, "MAX_AIRFOIL_CALL_WORK", work - 1)
+    refused = call_tool("ventorum_airfoil_polar", args)
+    assert refused["error"]["type"] == "invalid_input"
+    assert str(work) in refused["error"]["message"]
+    assert len(calls) == 1
+
+
 def test_work_budget_counts_iterations_and_panels():
     res = call_tool("ventorum_airfoil_polar", {
         "section": "NACA 0012", "Re": 1e6, "alpha_start_deg": -15.0, "alpha_end_deg": 15.0,
@@ -519,8 +561,8 @@ def test_work_budget_counts_iterations_and_panels():
     assert res["status"] == "error"
     msg = res["error"]["message"]
     assert "budget" in msg and "split" in msg.lower()
-    # 2e8 / (200 * 400^2) = 6 angles per call.
-    assert "at most 6 angles" in msg
+    # The longest path has eight steps from zero lift.
+    assert "at most 18 angles" in msg
     too_low = call_tool("ventorum_airfoil_polar", {
         "section": "NACA 0012", "Re": 1e6, "alphas_deg": [0.0], "h_c": 0.01})
     assert too_low["status"] == "error" and "h_c" in too_low["error"]["message"]
@@ -546,6 +588,7 @@ def test_agent_guide_agrees_with_the_code():
     assert f"{schemas.MAX_AIRFOIL_ITER}" in section
     assert f"{schemas.MIN_AIRFOIL_H_C:g}" in section
     assert f"{int(schemas.MAX_CALL_WORK)}" in section
+    assert f"{int(schemas.MAX_AIRFOIL_CALL_WORK)}" in section
     assert f"{schemas.AIRFOIL_XFOIL_TIMEOUT_S:g} s" in section
     assert "per Newton solve" in section
     assert "per Newton solve" in schemas.AIRFOIL_POLAR_PROPS["max_iter"]["description"]

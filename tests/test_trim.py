@@ -88,6 +88,30 @@ def test_longitudinal_trim_wing_tail():
     assert abs(check_sol.totals.Cm) <= 1.0e-7
 
 
+@pytest.mark.parametrize("other_deg", [2.0, -2.0])
+def test_trim_groups_only_equal_deflections(other_deg):
+    """A common command can reproduce only equal fixed deflections."""
+    ac = _build_wing_tail_aircraft()
+    wing, tail = ac.surfaces
+    wing.controls = [vt.ControlSurface(name="flap", deflection=np.radians(2.0))]
+    tail.controls[0].eta_start = 0.5
+    tail.controls.append(vt.ControlSurface(name="flap", eta_end=0.5, deflection=np.radians(other_deg)))
+    res = vt.trim(ac, vt.FlightCondition(), vt.SolverSettings(n_chord=4), CL_target=0.35, pitch_control="elevator")
+    assert res.converged
+    data = json.loads(json.dumps(res.to_dict(), allow_nan=False))
+    assert data["deflections_deg"] == res.deflections_deg
+    assert "elevator" in res.deflections_deg
+    if other_deg == 2.0:
+        assert res.deflections_deg["flap"] == 2.0
+        assert not res.surface_deflections
+    else:
+        assert "flap" not in res.deflections_deg
+        assert data["surface_deflections"] == res.surface_deflections == [
+            {"surface_index": 0, "surface": "wing", "control": "flap", "deflection_deg": 2.0},
+            {"surface_index": 1, "surface": "tail", "control": "flap", "deflection_deg": -2.0},
+        ]
+
+
 def test_trim_matches_linear_prediction():
     """Verify trim result is within 0.05 deg of linear prediction from derivatives."""
     ac = _build_wing_tail_aircraft()

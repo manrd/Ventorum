@@ -54,7 +54,7 @@ def test_observed_order_recovers_p_with_unequal_ratios():
         bar = coefficient_error_bar("CL", [f1, f2, f3], levels)
         layer = bar.layers["numerical"]
         assert layer.state == "monotonic"
-        assert layer.safety_factor == pytest.approx(1.25)
+        assert layer.safety_factor == pytest.approx(3.0 if p > 2.0 else 1.25)
         assert layer.f_extrapolated == pytest.approx(1.7, abs=1e-10)
 
 
@@ -74,6 +74,7 @@ def test_order_and_state_with_constant_and_unequal_ratios(levels, p):
     assert layer.observed_order == pytest.approx(p, abs=1e-8)
     assert layer.f_extrapolated == pytest.approx(0.43, abs=1e-10)
     assert layer.safety_factor == pytest.approx(1.25)
+    assert layer.half_width == pytest.approx(1.25 * abs(f2 - f1) / (r21**p - 1.0), rel=1e-9)
 
 
 def test_order_below_one_with_unequal_ratios_is_monotonic():
@@ -131,9 +132,7 @@ def test_gci_formula():
     #   (r21^p0 = 2 by construction of p0).
     # p1 = (0.69314718 + 0.08012684) / 0.35667494 = 2.16800770.
     # The fixed point is p = 2.17614283 (change below 1e-10 after 8 steps).
-    # With 0.5 <= p <= 4.0: Fs = 1.25,
-    # U = 1.25 * 0.02 / ((40/28)^2.17614283 - 1) = 0.025 / 1.17311906
-    #   = 0.02131023.
+    # This order exceeds the formal order. Use both differences.
     f1, f2, f3 = 1.0, 1.02, 1.06
     levels = [40, 28, 20]
     r21, r32 = refinement_ratios(levels)
@@ -141,12 +140,15 @@ def test_gci_formula():
     assert r32 == pytest.approx(28.0 / 20.0)
     order = observed_order(f1, f2, f3, r21, r32)
     assert order is not None
-    expected_u = 1.25 * abs(f2 - f1) / (r21**order - 1.0)
+    assert order == pytest.approx(2.17614283, abs=1e-8)
+    expected_u = 3.0 * max(abs(f2 - f1), abs(f3 - f2))
     bar = coefficient_error_bar("CL", [f1, f2, f3], levels)
     layer = bar.layers["numerical"]
     assert layer.state == "monotonic"
     assert layer.half_width == pytest.approx(expected_u)
-    assert layer.half_width == pytest.approx(0.021310, abs=5e-6)
+    assert layer.half_width == pytest.approx(0.12, abs=5e-6)
+    assert "largest adjacent difference" in layer.method
+    assert any("formal order" in note for note in bar.notes)
     assert bar.interval_low == pytest.approx(f1 - expected_u)
     assert bar.interval_high == pytest.approx(f1 + expected_u)
 
@@ -155,11 +157,12 @@ def test_oscillatory_state():
     bar = coefficient_error_bar("CL", [1.0, 1.1, 0.95], [40, 28, 20])
     layer = bar.layers["numerical"]
     assert layer.state == "oscillatory"
-    assert layer.half_width == pytest.approx(3.0 * 0.5 * 0.15)
+    assert layer.half_width is None
     assert layer.observed_order is None
     assert layer.f_extrapolated is None
-    assert bar.interval_low == pytest.approx(1.0 - 3.0 * 0.5 * 0.15)
-    assert bar.interval_high == pytest.approx(1.0 + 3.0 * 0.5 * 0.15)
+    assert bar.interval_low is None
+    assert bar.interval_high is None
+    assert any("oscillat" in note for note in bar.notes)
 
 
 def test_divergent_state():
@@ -176,8 +179,8 @@ def test_divergent_state():
 
 def test_method_describes_the_state():
     samples = {
-        "monotonic": ([1.0, 1.02, 1.06], "GCI"),
-        "oscillatory": ([1.0, 1.1, 0.95], "range"),
+        "monotonic": ([1.0, 1.02, 1.05], "GCI"),
+        "oscillatory": ([1.0, 1.1, 0.95], "no interval"),
         "roundoff": ([0.0, 1e-17, 0.0], "round-off"),
         "divergent": ([1.0, 0.9, 0.85], "no interval"),
         "not_converged_order": ([1.0, 1.0, 1.05], "difference"),
@@ -235,8 +238,24 @@ def test_order_outside_limits_uses_safety_factor_3():
     assert layer.state == "monotonic"
     assert layer.safety_factor == pytest.approx(3.0)
     assert layer.observed_order == pytest.approx(6.0, abs=1e-6)
-    expected_u = 3.0 * abs(f2 - f1) / (r21**4.0 - 1.0)
+    expected_u = 3.0 * max(abs(f2 - f1), abs(f3 - f2))
     assert layer.half_width == pytest.approx(expected_u)
+    assert "largest" in layer.method
+
+
+def test_default_spacing_high_order_covers_refined_lift_and_pitch():
+    """A small fine step can hide the error on a rectangular wing."""
+    wing = _rectangular_wing_ar8()
+    condition = FlightCondition(alpha=np.radians(5.0))
+    result = numerical_error_bars(wing, condition, SolverSettings(n_panels=20))
+    ref = vt.analyze(wing, condition, SolverSettings(n_panels=80)).totals
+    for name in ("CL", "Cm"):
+        bar = result.bars[name]
+        layer = bar.layers["numerical"]
+        assert layer.observed_order > 2.0
+        assert bar.value == getattr(result.results[0].totals, name)
+        assert bar.interval_low <= getattr(ref, name) <= bar.interval_high
+        assert any("formal order" in note for note in bar.notes)
 
 
 def test_status_values_are_checked():

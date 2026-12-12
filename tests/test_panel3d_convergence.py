@@ -146,6 +146,23 @@ def test_known_order_two_recovered():
     assert conv.base_abs_error == pytest.approx(1.25 * abs(values[0] - 1.0), rel=1e-6)
 
 
+def test_high_order_uses_both_changes_and_oscillation_has_no_estimate():
+    """Carry the finest interval to the base mesh in each direction."""
+    levels = [4, 8, 16]
+    values = [1.0, 1.08, 1.09]
+    conv = order_and_extrapolation(values, levels)
+    assert conv.observed_order == pytest.approx(3.0)
+    assert not conv.in_asymptotic_range
+    assert conv.abs_error == pytest.approx(3 * 0.08)
+    assert conv.base_abs_error == pytest.approx(0.09 + 3 * 0.08)
+    assert "formal order" in conv.note
+    est = directional_estimate(values, levels, [1.0, 0.9, 0.95], levels)
+    assert "formal order" in est.note
+    assert est.spanwise.state == "oscillatory"
+    assert est.spanwise.abs_error is None and est.spanwise.base_abs_error is None
+    assert est.state == "no_estimate" and est.base_abs_error is None
+
+
 def test_separable_errors_of_opposite_sign_are_recovered():
     """A separable function with opposite directional errors gives its limit and a bound.
 
