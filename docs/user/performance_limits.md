@@ -172,7 +172,7 @@ the outside law only where it is needed), measured with the same method
 5 per run, in ms): 12.5 to 10.9 at 20x4, 177.1 to 142.2 at 80x4, 750.2 to
 585.8 at 80x8, 6560 to 4987 at 160x12, so 13 % to 24 % faster. The same
 change made the PyTorch CPU kernel slower at small sizes, so it was not
-applied there. The limit remains.
+applied there. The limit remains. The kernel costs were measured on 2026-10-14.
 
 **How to remove the limit.** Fuse the projection and the core factor into
 one pass of the numpy and PyTorch kernels (fewer temporary arrays), and
@@ -245,7 +245,7 @@ GPU would be faster. To see the crossovers on a machine, run
 
 **Cost.** A failed probe adds about one stagnation window (12 to 50 Newton iterations) to an angle that then takes the continuation path, for example at 10 deg in ground effect. In the stop-rule sample of the theory manual the total work rises by 7 % (failed angles); the work of the converged angles falls by 17 %.
 
-**How to remove the limit.** The work regression is removed. The remaining extra work of a failed probe is a known cost.
+**How to remove the limit.** The work regression is removed. The remaining extra work of a failed probe is a known cost. The iteration counts were measured on 2026-11-11.
 
 ## PL-9: A detected GPU can be unavailable to the pipelines
 

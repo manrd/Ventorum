@@ -175,4 +175,9 @@ excludes discarded coupling iterates and steps rejected after ground contact.
 - Incompressible flow only: mean Mach numbers above 0.3 raise `InputError`. A stated Mach number (`condition.mach`) up to 0.3 gives no compressibility correction: the march and the steady metadata solves (the base state `res.base`, the free-flight steady imbalance and the indicial steady limits) are all incompressible, also in ground effect. The trust checks use the stated Mach number.
 - Prescribed wake only: wake rows convect with the local free-stream plus gust velocity without induced roll-up. No surface pressure coefficient (`Cp`) output is computed.
 
-See `examples/14_time_response.py` for a runnable script (output on an AR 6 flapped wing with `n_panels=6, n_chord=8` at `V_inf = 25 m/s`, `alpha = 3 deg`: pitch plus flap gives `CL` in `[0.090, 0.517]` and `Cm` in `[-0.064, 0.054]`; the 2 m/s 1-cosine gust peaks at `CL = 0.482`; the logarithmic headwind shear at `h/c = 0.6` reaches `CL = 0.353`) and the [time-domain theory chapter](../theory/unsteady_time_domain.md) for the equations and verification.
+:::{include} ../_measured.inc
+:start-after: <!-- time-response:start -->
+:end-before: <!-- time-response:end -->
+:::
+
+The [time-domain theory chapter](../theory/unsteady_time_domain.md) gives the equations and verification.

@@ -270,13 +270,12 @@ Reason for the control-point fraction, and its limits. The vortex lattice evalua
 
 Measured spanwise convergence (NACA 0012 sections, $\alpha = 4$ deg, Morino Kutta condition, 16 chordwise panels, default spanwise spacing, 8, 16, 32 and 64 spanwise panels per semi-span; wings of the verification report: the rectangular wing of V13, the swept wing of V4 at 30 deg and the tapered wing of V2 with taper 0.5). The observed order is $p = \log_2((f_n - f_{2n}) / (f_{2n} - f_{4n}))$ of the Trefftz $C_{Di}$, for the pairs 8-16-32 and 16-32-64:
 
-| wing | $C_{Di}$, 8 / 16 / 32 / 64 panels | observed order |
-| --- | --- | --- |
-| rectangular, AR 8 | 0.0051231 / 0.0048252 / 0.0046962 / 0.0046478 | 1.21, 1.41 |
-| swept 30 deg, AR 5 | 0.0057129 / 0.0053103 / 0.0051355 / 0.0050785 | 1.20, 1.62 |
-| tapered 0.5, AR 8 | 0.0051525 / 0.0049087 / 0.0047972 / 0.0047509 | 1.13, 1.27 |
+:::{include} ../_measured.inc
+:start-after: <!-- span-convergence:start -->
+:end-before: <!-- span-convergence:end -->
+:::
 
-The order is between 1 and 2 and rises with the panel count, so the meshes are not yet in a clear asymptotic range. The values come from a study script (not in the repository) that runs `make_solver("panel3d").solve` on these wings.
+The order is between 1 and 2 and rises with the panel count, so the meshes are not yet in a clear asymptotic range. The script `validation/document_numbers.py` runs `make_solver("panel3d").solve` on these wings.
 
 The far-field induced drag and yawing moment use the same evaluation points $\mathbf{q}_s$:
 

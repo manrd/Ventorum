@@ -114,6 +114,10 @@ def test_free_flight_guide_uses_the_example_angle_and_start_load():
     root = Path(__file__).resolve().parents[1]
     ex = runpy.run_path(str(root / "examples/15_free_flight.py"))
     guide = (root / "docs/user/how_to_free_flight.md").read_text(encoding="utf-8")
+    assert ":::{include} ../_measured.inc" in guide
+    assert ":start-after: <!-- start-load:start -->" in guide
+    guide = (root / "docs/_measured.inc").read_text(encoding="utf-8")
+    guide = guide.split("<!-- start-load:start -->")[1].split("<!-- start-load:end -->")[0]
     cond = vt.FlightCondition(V_inf=ex["V_INF"], rho=1.225, alpha=ex["ALPHA"])
     result = vt.free_flight(ex["_build_aircraft"](), cond, _SETT, mass=ex["MASS"], inertia=ex["INERTIA"],
                             dofs=(), n_steps=1)

@@ -12,8 +12,8 @@ It measures, for each case size (see :data:`ventorum.hardware.profile.SIZE_CLASS
 * the kernel backend for each kernel function (tensor, influence, induced,
   trefftz), among the available compiled backends and numpy;
 * the best number of kernel threads for one case that runs alone;
-* the best split of the cores between cases in parallel and threads per
-  case, for batches (sweeps, design studies);
+* the split of workers and threads per worker for independent cases
+  (``batch``), and separately for angles on one lattice (``sweep``);
 * the kernel threads of one case inside a multi-case batch that runs alone
   (a 33-case batch of each solver family on one lattice, on the sweep
   path); a cell is written only when it beats all cores by more than 5 %,
@@ -782,6 +782,38 @@ _CHUNK_CANDIDATES_MIB = (64.0, 256.0, 1024.0)
 _DEFAULT_CHUNK_MIB = 256.0
 
 
+def _measure_plans(cls, ac, st, n_panels, cores, settings, meas, say):
+    """Measure independent solves and shared-lattice sweeps in cases per second."""
+    import ventorum as vt
+    from ventorum.utils import parallel as par
+
+    count = {"small": 4 * cores, "medium": 2 * cores, "large": max(2, cores)}[cls]
+    alphas = np.linspace(-4.0, 10.0, count)
+    # Give each worker its own aircraft. A solve can fill its reference values.
+    cases = [(*_wing(*_CASES[cls]), angle) for angle in alphas]
+
+    def solve(case):
+        aircraft, options, alpha = case
+        return vt.analyze(aircraft, alpha_deg=alpha, settings=options)
+
+    def batch(workers):
+        return par.run_cases(solve, cases, n_panels, n_jobs=workers)
+
+    def sweep(workers):
+        return vt.analyze_sweep(ac, alphas, settings=st, n_jobs=workers)
+
+    # With one worker only the sweep can use solve_sweep. Warm each path
+    # before its measurement so compilation does not decide the winner.
+    for key, run in (("batch", batch), ("sweep", sweep)):
+        rates = {}
+        for workers in _thread_candidates(cores):
+            rates[workers] = count / _time(lambda run=run, workers=workers: run(workers), 1)
+        best = max(rates, key=rates.get)
+        settings[key][cls] = {"workers": best, "threads": cores // best}
+        meas[key][cls] = {"panels": n_panels, "cases_per_second": {str(k): v for k, v in rates.items()}}
+        say(f"{cls:6s} {key}: {best} cases in parallel x {cores // best} threads, {rates[best]:.0f} cases/s")
+
+
 def _batch_threads_keep(timings: dict[int, float], cores: int) -> int | None:
     """Return the thread count to write, or None for all cores (no entry).
 
@@ -1040,7 +1072,7 @@ def _self_check_single_threads(settings, hw, quick, say, prof, vt) -> dict[str, 
     if quick or not settings.get("single"):
         return {"skipped": "quick mode" if quick else "no single entries measured"}
     workloads = _self_check_single_workloads()
-    full = {k: dict(v) for k, v in settings.items() if k in ("kernels", "single", "batch", "batch_threads")}
+    full = {k: dict(v) for k, v in settings.items() if k in ("kernels", "single", "batch", "sweep", "batch_threads")}
     times: dict[str, tuple[float, float]] = {}
     with _profile_in_process(_make_profile(prof, full, {}, hw, quick, 0.0, vt)):
         with_times = {name: _time(fn, _SINGLE_THREADS_REPEATS) for name, fn in workloads.items()}
@@ -1075,7 +1107,7 @@ def _self_check_batch_threads(settings, hw, quick, say, prof, vt) -> dict[str, A
     if quick or not settings.get("batch_threads"):
         return {"skipped": "quick mode" if quick else "no batch entries measured"}
     workloads = _self_check_workloads()
-    full = {k: dict(v) for k, v in settings.items() if k in ("kernels", "single", "batch", "batch_threads")}
+    full = {k: dict(v) for k, v in settings.items() if k in ("kernels", "single", "batch", "sweep", "batch_threads")}
     times: dict[str, tuple[float, float]] = {}
     with _profile_in_process(_make_profile(prof, full, {}, hw, quick, 0.0, vt)):
         with_times = {name: _time(fn, _BATCH_THREADS_REPEATS) for name, fn in workloads.items()}
@@ -1150,9 +1182,9 @@ def tune_machine(quick: bool = False, save: bool = True, verbose: bool = True) -
     hw = scan_hardware(detect_gpu=True)
     cores = par.cpu_cores()
     classes = ["small", "medium"] if quick else ["small", "medium", "large"]
-    meas: dict[str, Any] = {"single": {}, "batch": {}, "kernels": {}, "grad_vjp": {},
+    meas: dict[str, Any] = {"single": {}, "batch": {}, "sweep": {}, "kernels": {}, "grad_vjp": {},
                              "batch_threads": {}, "crossover": {}, "chunks": {}}
-    settings: dict[str, Any] = {"single": {}, "batch": {}, "kernels": {}, "grad_vjp": {},
+    settings: dict[str, Any] = {"single": {}, "batch": {}, "sweep": {}, "kernels": {}, "grad_vjp": {},
                                 "batch_threads": {}}
 
     from ventorum import gpu
@@ -1219,22 +1251,8 @@ def _tune_steps(quick, say, hw, cores, classes, meas, settings, t_start, prof, p
                     say(f"{cls:6s} ({n_pan} panels) one case: {best_t} threads, {1e3 * single[best_t]:.1f} ms "
                         f"(all cores {1e3 * single[cores]:.1f} ms)")
 
-                # 3. Batch: workers x threads per worker.
-                n_tasks = {"small": 4 * cores, "medium": 2 * cores, "large": max(2, cores)}[cls]
-                alphas = np.linspace(-4.0, 10.0, n_tasks)
-                # Warm-up: the first sweep builds the lattice and compiles
-                # the batch path. Without it the first candidate pays that
-                # one-time cost, which biases the choice and wastes time.
-                vt.analyze_sweep(ac, alphas, settings=st, n_jobs=min(2, cores))
-                batch = {}
-                for w in _thread_candidates(cores):
-                    t0 = time.perf_counter()
-                    vt.analyze_sweep(ac, alphas, settings=st, n_jobs=w)
-                    batch[w] = n_tasks / (time.perf_counter() - t0)
-                best_w = max(batch, key=batch.get)
-                settings["batch"][cls] = {"workers": best_w, "threads": max(1, cores // best_w)}
-                meas["batch"][cls] = {"panels": n_pan, "cases_per_second": {str(k): v for k, v in batch.items()}}
-                say(f"{cls:6s} batch: {best_w} cases in parallel x {cores // best_w} threads, {batch[best_w]:.0f} cases/s")
+                # 3. Independent cases and sweeps have different worker costs.
+                _measure_plans(cls, ac, st, n_pan, cores, settings, meas, say)
 
                 # 3b. Threads of one case inside a multi-case batch that runs
                 # alone (a 33-case batch of each solver family on one
@@ -1258,7 +1276,7 @@ def _tune_steps(quick, say, hw, cores, classes, meas, settings, t_start, prof, p
             # 4a. Kernel backend of the GPU. The later GPU steps run with it
             # (the gpu.kernels entry of the in-process profile).
             kernels_choice, meas["gpu_kernels"] = _measure_kernel_backend(quick, say)
-            step3_settings = {k: dict(settings[k]) for k in ("kernels", "single", "batch")}
+            step3_settings = {k: dict(settings[k]) for k in ("kernels", "single", "batch", "sweep")}
             if kernels_choice is not None:
                 step3_settings["gpu"] = {"kernels": kernels_choice}
             step3 = _make_profile(prof, step3_settings, {}, hw, quick, 0.0, vt)

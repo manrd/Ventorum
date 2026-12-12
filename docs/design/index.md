@@ -57,7 +57,7 @@ ventorum-tune path       # prints the profile file path
 
 The tuner (`hardware/tuner.py`) measures in this order. First, for each size class (small, medium, large unless `quick=True`), it times each available backend for each of the four kernels directly, with all cores. It skips numpy at medium and large when a compiled backend exists. Within 3 % of the fastest, Numba wins, then Cython, then PyTorch, then numpy. Next, with the selected backends active, it measures the best thread count for one case alone, and the best split of the cores for batches. It also records the GPUs that it finds and the torch device of the run.
 
-`ventorum.hardware.profile` defines `SCHEMA_VERSION = 4`. Ventorum also reads schemas 2 and 3. It uses built-in defaults for missing entries. It ignores a profile with an unsupported schema or a different machine fingerprint. The fingerprint excludes the GPU. A change in the GPU name gives a warning at first use of the cost model.
+`ventorum.hardware.profile` defines `SCHEMA_VERSION = 4`. Ventorum also reads schemas 2 and 3. It uses built-in defaults for missing entries. It ignores a profile with an unsupported schema or a different machine fingerprint. The fingerprint includes the GPU name, so a GPU change makes the profile not match: Ventorum warns once and uses the defaults until `ventorum-tune` runs again.
 
 - `settings["kernels"][size_class][kernel]` stores the backend. `measurements["kernels"][size_class][kernel][backend]` stores the raw times in seconds.
 - `settings` also stores `cython_threads` (`"openmp"`, `"python"` or `None`), `torch_device`, `single`, `batch`, `grad_vjp`, `chunk_mib` per path and the GPU settings. The latter include `min_work` and `min_cases` per lattice solver family.

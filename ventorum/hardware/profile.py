@@ -23,6 +23,7 @@ import os
 import platform
 import tempfile
 import threading
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -159,13 +160,23 @@ def active_profile() -> dict[str, Any] | None:
             return _cached
         _loaded_mtime_ns = _profile_mtime_ns()
         data = read_profile()
-        if data is not None:
+        mismatch = False
+        if data is not None and data.get("schema") in ACCEPTED_SCHEMAS:
             from ventorum.hardware.detector import get_machine_fingerprint
 
-            ok = data.get("schema") in ACCEPTED_SCHEMAS and data.get("fingerprint") == get_machine_fingerprint()
-            data = data if ok else None
+            mismatch = data.get("fingerprint") != get_machine_fingerprint()
+            if mismatch:
+                data = None
+        else:
+            data = None
         _cached, _cached_loaded = data, True
-        return _cached
+    if mismatch:
+        warnings.warn(
+            "The machine profile has an old or different fingerprint. The fingerprint now includes the GPU name. "
+            "Ventorum uses the defaults. Run ventorum-tune once on a quiet machine to retune.",
+            RuntimeWarning, stacklevel=2,
+        )
+    return data
 
 
 def tuned_setting(*keys: str, default: Any = None) -> Any:
