@@ -650,3 +650,116 @@ The 3D panel method implementation is also verified by tests in the test suite:
 - A. van Oosterom and J. Strackee, "The Solid Angle of a Plane Triangle", *IEEE Transactions on Biomedical Engineering*, Vol. BME-30, No. 2, 1983, pp. 125-126.
 - E. Trefftz, "Prandtlsche Tragflaechen- und Propeller-Theorie", *Zeitschrift fuer angewandte Mathematik und Mechanik*, Vol. 1, 1921.
 - C. Wieselsberger, "Wing Resistance Near the Ground", NACA TM-77, 1922; translated from *Zeitschrift fuer Flugtechnik und Motorluftschiffahrt*, Vol. 12, No. 10, 1921.
+
+## Time march for a rigid body in free air
+
+The private CPU stepper in `ventorum.panel3d.unsteady` uses a full, fixed
+surface mesh. It follows L. Morino and C. C. Kuo (1974), L. Morino,
+L. T. Chen and E. O. Suciu (1975), and L. Morino and M. Gennaretti (1992).
+For time stepping and unsteady pressure, see J. Katz and B. Maskew (1988)
+and J. Katz and A. Plotkin (2001, chapter 13).
+
+### Body system and wake
+
+Let $R$ rotate body geometry axes into the mean flight frame. Translation
+inputs use the mean wind axes. The 3-2-1 angles and angle rates use the
+convention of the [lattice time march](unsteady_time_domain.md).
+In body axes the onset velocity at displacement $\mathbf r$ [m] from the
+moving reference point is
+
+$$
+\mathbf V_k = R^T(\mathbf V_0+\mathbf v_g-\mathbf v_{\rm ref})
+              - (R^T\boldsymbol\omega)\times\mathbf r,\qquad
+\sigma=-\mathbf V_k\cdot\hat{\mathbf n}.
+$$
+
+The velocities and source strength $\sigma$ are in m/s. The angular
+velocity $\boldsymbol\omega$ is in rad/s. A uniform gust acts like the
+opposite rigid translation. It also convects the wake. There is no
+background pressure gradient or Froude-Krylov force.
+
+The body doublet matrix $C$, source operator $B$ and surface gradient
+are fixed. The solver assembles the six columns of $-B\sigma$ for unit
+translations and rates once. It factors $C$ once. Let $E$ take the upper
+minus lower doublet jump at each trailing edge. Let $D$ contain the
+influences of the attached wake row. With $b$ equal to the source
+right-hand side minus the potential of the older rows, the Morino
+condition gives
+
+$$
+(C + DE)\mu=b,\quad y=C^{-1}b,\quad Z=C^{-1}D,\quad
+(I+EZ)g=Ey,\quad \mu=y-Zg .
+$$
+
+This is the Woodbury identity. The small system has one unknown per
+strip. The new row carries $g=E\mu$ [m$^2$/s] at the current time.
+Each older row keeps its strength at release. A body without a
+trailing edge needs only the solve for $y$.
+
+The new row joins the current trailing edge to the previous edge after
+convection. The free stream convects all shed rows. Body alignment uses
+the same speed along the mean body $x$ axis. For a uniform gust, the
+stepper integrates the added displacement with Simpson's rule.
+There is no wake roll-up. The solver uses the steady flat-panel projection
+for each wake quadrilateral. Use motions for which the wake stays clear
+of the body. The steady starting sheet has a crossing check. The moving
+sheet has no general crossing check.
+
+An impulsive start has no wake at the first sample. A steady start uses
+one body-axis panel per strip with the steady solver's wake length [m].
+While the wing stays at rest and convection is along that sheet, the
+stepper keeps the finite sheet compressed. This keeps its downstream
+end at the steady cut. At the first change it releases the sheet as one
+row and joins the new row to it. For steady comparisons at nonzero
+incidence, use body alignment.
+
+### Pressure and loads
+
+The external perturbation potential is $-\mu$. The chain rule along a
+moving body point gives the pressure coefficient
+
+$$
+C_p=\frac{\|\mathbf V_k\|^2-\|\mathbf V_{\rm surf}\|^2+2\dot\mu}
+          {V_\infty^2}.
+$$
+
+Here $\mathbf V_{\rm surf}$ [m/s] is the tangential onset minus the
+surface gradient of $\mu$. The derivative follows the same panel.
+The first sample omits the impulse at the start and uses zero.
+The next sample uses a backward difference. Later samples use
+$(3\mu_n-4\mu_{n-1}+\mu_{n-2})/(2\Delta t)$ [m$^2$/s$^2$].
+
+The pressure force acts at each panel's area centroid. The stepper
+rotates the net force [N] and moment [N m] about the moving reference
+point into the mean flight frame. It projects forces on the mean wind
+axes and moments on the mean body axes. Drag comes from pressure
+integration. The steady Trefftz construction does not include the
+energy of the shed spanwise vorticity.
+
+### Resolution and checks
+
+The step [s] is uniform. Its default is
+$\Delta t=\sum_s A_s/(V_\infty n_c\sum_s w_s)$, with strip areas
+$A_s$ [m$^2$], widths $w_s$ [m] and chordwise count $n_c$. Thus a cosine
+mesh uses the mean chordwise panel length. Its last panel can be much
+shorter. Refine the time step and chord count independently. The
+second-order derivative on a smooth closed body does not imply
+second-order convergence of a shed wake.
+
+`tests/test_panel3d_unsteady.py` compares the body solution with a
+direct solve and the added mass and pressure with H. Lamb (1932,
+*Hydrodynamics*, articles 92 and 114). It also compares thin wings
+with the lattice time march, H. Wagner (1925) in the approximation of
+R. T. Jones (1940, NACA Report 681), and T. Theodorsen (1935, NACA
+Report 496). The default mesh overpredicts early lift in the Wagner
+case. The harmonic phase and the moment due to a change in incidence
+also need refinement. The default is provisional.
+
+### Additional sources for the time march
+
+- L. Morino, L. T. Chen and E. O. Suciu, "Steady and Oscillatory Subsonic and Supersonic Aerodynamics around Complex Configurations", *AIAA Journal*, 1975.
+- L. Morino and M. Gennaretti, "Boundary Integral Equation Methods for Aerodynamics", *Computational Nonlinear Mechanics in Aerospace Engineering*, AIAA, 1992.
+- J. Katz and B. Maskew, "Unsteady Low-Speed Aerodynamic Model for Complete Aircraft Configurations", *Journal of Aircraft*, 1988.
+- H. Wagner, "Uber die Entstehung des dynamischen Auftriebes von Tragflugeln", *ZAMM*, 1925.
+- R. T. Jones, "The Unsteady Lift of a Wing of Finite Aspect Ratio", NACA Report 681, 1940.
+- T. Theodorsen, "General Theory of Aerodynamic Instability and the Mechanism of Flutter", NACA Report 496, 1935.
