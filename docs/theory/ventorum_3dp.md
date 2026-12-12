@@ -473,7 +473,7 @@ L_j = \mathbf F_j \cdot \hat{\mathbf l}_j .
 ```
 
 A purely spanwise onset gives zero section lift on an inclined strip.
-Horizontal strips retain the aircraft lift direction, also with body
+Strips whose span axis is +y retain the aircraft lift direction, also with body
 rates. The total lift uses the aircraft lift direction on all panels.
 The stall check uses the strip lift coefficient. For strip lift $L_j$
 [N] the solver reports the following quantities.

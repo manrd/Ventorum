@@ -160,3 +160,33 @@ def test_dihedral_half_mesh_matches_full_mesh(kutta):
     np.testing.assert_allclose(half.details["delta"], full.details["delta"], rtol=0, atol=1e-11)
     for key in ("CL", "CDi", "Cm"):
         assert getattr(half.totals, key) == pytest.approx(getattr(full.totals, key), abs=1e-11)
+
+
+def test_panel_section_moment_is_frame_invariant():
+    """Regression: the viscous Cm_section increment was projected on y.
+
+    After the strip frame change the inviscid Cm_section is the moment
+    about the strip span axis, so a surface turned together with its
+    onset must keep its viscous strip moments.
+    """
+    from dataclasses import replace
+
+    polar = LinearAirfoil(a0=5.5, Cm0=-0.1)
+    settings = SolverSettings(solver_type="panel3d", n_panels=5, n_chord=12, panel_backend="numpy",
+                              panel_cache=False, spacing="uniform", panel_chord_spacing="uniform")
+    wing = LiftingSurface(semi_span=3.0, is_symmetric=False,
+                          sections=[WingSection(y_frac=e, chord=1.0, shape="0012") for e in (0.0, 1.0)])
+    a = np.radians(5.0)
+    cms = []
+    for deg in (0.0, 45.0, 90.0):
+        ang = np.radians(deg)
+        cond = FlightCondition(V_inf=30.0, alpha=np.arctan2(np.sin(a) * np.cos(ang), np.cos(a)),
+                               beta=np.arcsin(np.sin(a) * np.sin(ang)))
+        ac = Aircraft(surfaces=[replace(wing, dihedral=ang)], S_ref=3.0, b_ref=3.0, c_ref=1.0)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            res = solve_viscous(ac, cond, settings, polar, model="panel3d", tol=1e-10)
+        assert res.converged
+        cms.append(np.asarray(res.spanwise[0].Cm_section))
+    np.testing.assert_allclose(cms[1], cms[0], rtol=0, atol=1e-6)
+    np.testing.assert_allclose(cms[2], cms[0], rtol=0, atol=1e-6)

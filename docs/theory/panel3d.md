@@ -21,7 +21,7 @@ inclined strip is the pressure force in the section plane normal to the
 quarter-chord onset (Katz and Plotkin, 2001). The strip pitch moment is
 the moment about the span axis through the quarter chord. The stall
 check uses this section lift coefficient and its effective angle.
-Horizontal strips keep the aircraft lift direction.
+Strips whose span axis is +y keep the aircraft lift direction. A swept wing with twist or incidence has slightly tilted span axes, so its strips use the strip frame; the effect is small (about 0.5 % at the tip without body rates).
 
 Ventorum-3DP solves the steady, incompressible, inviscid potential flow around arbitrary three-dimensional lifting configurations and non-lifting bodies. The method discretizes the surface into planar quadrilateral and triangular panels. Each body panel carries a constant source distribution of strength $\sigma$ and a constant doublet distribution of strength $\mu$.
 

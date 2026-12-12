@@ -679,7 +679,7 @@ def _strip_lift_axes(span, direction, lift_axis):
 
     The direction is the unit onset crossed with the section span axis
     (Katz and Plotkin 2001). A purely spanwise onset gives zero lift.
-    Horizontal strips keep the aircraft lift axis, also with body rates.
+    Strips whose span axis is +y keep the aircraft lift axis, also with body rates.
     """
     axis = np.cross(direction, span)
     norm = np.linalg.norm(axis, axis=-1, keepdims=True)
