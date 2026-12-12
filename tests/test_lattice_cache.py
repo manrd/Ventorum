@@ -3,10 +3,14 @@
 
 from __future__ import annotations
 
+import tempfile
+from pathlib import Path
+
 import numpy as np
 import pytest
 
 import ventorum as vt
+from ventorum.airfoil import airfoil
 from ventorum.geometry import lattice as lattice_module
 from ventorum.geometry import lattice_cache
 
@@ -31,6 +35,52 @@ def test_equal_geometry_reuses_the_lattice():
     assert a is not b
     assert a.cp is b.cp
     assert a.kernel_cache is None
+
+
+@pytest.fixture
+def shape_file():
+    with tempfile.NamedTemporaryFile(suffix=".dat", delete=False) as stream:
+        path = Path(stream.name)
+    try:
+        yield path
+    finally:
+        path.unlink()
+
+
+@pytest.mark.parametrize("as_string", [False, True])
+def test_shape_file_changes_invalidate_the_lattice(shape_file, as_string):
+    path = shape_file
+    wing = _wing()
+    for sec in wing.sections:
+        sec.shape = str(path) if as_string else path
+    st = vt.SolverSettings(n_panels=8, n_chord=3)
+    airfoil("0012").to_file(path)
+    before = vt.analyze(wing, settings=st).details["lattice"]
+    airfoil("2412").to_file(path)
+    after = vt.analyze(wing, settings=st).details["lattice"]
+    assert not np.array_equal(before.cp, after.cp)
+    for sec in wing.sections:
+        sec.shape = airfoil(path).coords
+    assert vt.analyze(wing, settings=st).details["lattice"].cp is after.cp
+
+
+@pytest.mark.parametrize("linear_at_tip", [False, True])
+def test_mixed_section_types_blend_on_the_table_angles(linear_at_tip):
+    a = np.linspace(-0.2, 0.2, 15)
+    linear = vt.LinearAirfoil(a0=5.0, alpha_L0=0.03, Cd0=0.01, Cm0=-0.03)
+    table = vt.TabulatedAirfoil(alpha=a, Cl_data=6.0 * a, Cd_data=0.02 + a ** 2,
+                                Cm_data=np.zeros_like(a))
+    pair = (table, linear) if linear_at_tip else (linear, table)
+    wing = _wing()
+    for sec, af in zip(wing.sections, pair, strict=True):
+        sec.airfoil = af
+    lat = _lattice(wing)
+    for eta, af in zip(np.abs(lat.eta), lat.airfoils, strict=True):
+        assert isinstance(af, vt.TabulatedAirfoil)
+        np.testing.assert_array_equal(af.alpha, a)
+        for prop in ("Cl", "Cd", "Cm"):
+            expected = (1 - eta) * getattr(pair[0], prop)(a) + eta * getattr(pair[1], prop)(a)
+            np.testing.assert_allclose(getattr(af, prop)(a), expected, rtol=1e-12, atol=1e-14)
 
 
 def test_geometry_change_gives_a_new_lattice():

@@ -245,6 +245,13 @@ def surface_edge_geometry(surf: LiftingSurface, eta: np.ndarray) -> dict[str, np
 # Section aerodynamic properties along the span
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def _linear_table(linear: LinearAirfoil, table: TabulatedAirfoil) -> TabulatedAirfoil:
+    """Sample the linear section on the angles [rad] of the adjacent polar."""
+    alpha = table.tables()[0]
+    return TabulatedAirfoil(name=linear.name, alpha=alpha, Cl_data=linear.Cl(alpha),
+                            Cd_data=linear.Cd(alpha), Cm_data=linear.Cm(alpha))
+
+
 class _AirfoilBlender:
     """Interpolate section airfoils along the span (with a cache)."""
 
@@ -257,6 +264,7 @@ class _AirfoilBlender:
             self._single_airfoil = None
         self.fr = [float(s.y_frac) for s in sections]
         self._cache: dict[tuple[int, int, float], AirfoilType] = {}
+        self._pairs: dict[int, tuple[TabulatedAirfoil, TabulatedAirfoil]] = {}
 
     def at(self, eta: float) -> AirfoilType:
         if self._single_airfoil is not None:
@@ -283,14 +291,18 @@ class _AirfoilBlender:
                 Cd0=(1 - w) * af1.Cd0 + w * af2.Cd0,
                 Cm0=(1 - w) * af1.Cm0 + w * af2.Cm0,
             )
-        if isinstance(af1, TabulatedAirfoil) and isinstance(af2, TabulatedAirfoil):
-            key = (id(af1), id(af2), round(w, 6))
-            if key not in self._cache:
-                from ventorum.aero.polars import blend_tabulated
-                self._cache[key] = blend_tabulated(af1, af2, w)
-            return self._cache[key]
-        # Mixed airfoil types: use the nearer section.
-        return af1 if w < 0.5 else af2
+        if j not in self._pairs:
+            if isinstance(af1, LinearAirfoil):
+                af1 = _linear_table(af1, af2)
+            elif isinstance(af2, LinearAirfoil):
+                af2 = _linear_table(af2, af1)
+            self._pairs[j] = af1, af2
+        af1, af2 = self._pairs[j]
+        key = (id(af1), id(af2), round(w, 6))
+        if key not in self._cache:
+            from ventorum.aero.polars import blend_tabulated
+            self._cache[key] = blend_tabulated(af1, af2, w)
+        return self._cache[key]
 
 
 def airfoil_linear_properties(af: AirfoilType) -> tuple[float, float, float, float]:
@@ -1330,6 +1342,30 @@ def _common_edge_plan(xb_own: np.ndarray, xb_other: np.ndarray) -> list[tuple[st
     return plan
 
 
+def _section_shape(spec: Any):
+    """Read a section shape in chord units and report input errors consistently."""
+    from ventorum.airfoil import airfoil
+
+    try:
+        return airfoil(spec)
+    except (TypeError, ValueError, OSError) as exc:
+        raise InputError(f"Invalid section shape: {exc}") from exc
+
+
+def _validated_shape(spec: Any):
+    """Check the outline before the mean line uses the two surfaces."""
+    shape = _section_shape(spec)
+    try:
+        shape.validate()
+    except ValueError as exc:
+        raise InputError(f"Invalid section shape: {exc}") from exc
+    # A single surface can form a simple polygon when closed. It still
+    # lacks one side of the leading edge in the original point list.
+    if shape.leading_edge_index in (0, shape.n_points - 1):
+        raise InputError("A section shape needs an interior leading edge and both surfaces in Selig order.")
+    return shape
+
+
 class _MeanLine:
     """Piecewise linear section mean line in chord units.
 
@@ -1339,9 +1375,7 @@ class _MeanLine:
     """
 
     def __init__(self, spec: Any):
-        from ventorum.airfoil import airfoil
-
-        shape = airfoil(spec).normalized()
+        shape = _validated_shape(spec).normalized()
         self.x = np.unique(np.concatenate([shape.upper()[:, 0], shape.lower()[:, 0], [0.0, 1.0]]))
         self.z = np.asarray(shape.camber(self.x))
         self.slope = np.diff(self.z) / np.diff(self.x)
@@ -1737,6 +1771,12 @@ def build_lattice(
         raise ValueError("Aircraft must have at least one surface for a mesh.")
     for surf in aircraft.surfaces:
         _validate_mesh_surface(surf)
+        # A mean line checks its own shape. Check the other supplied
+        # shapes here, including sections on a partially shaped surface.
+        if collocation != "vlm" or n_chord == 1 or any(sec.shape is None for sec in surf.sections):
+            for sec in surf.sections:
+                if sec.shape is not None:
+                    _validated_shape(sec.shape)
     _check_count("n_panels", settings.n_panels)
     _check_count("n_chord", n_chord)
     lattice = _build_lattice(aircraft, settings, collocation=collocation,
@@ -1747,6 +1787,10 @@ def build_lattice(
     from ventorum.utils.validation import _check_dense_matrix_size
 
     _check_dense_matrix_size(lattice.n_panels)
+    # Trust uses the projected wing before deformation or control motion.
+    # Load coefficients keep the reference lengths and area of each solve.
+    refs = aircraft._auto_reference_values()
+    lattice.geom_cache["main_aspect_ratio"] = refs["b_ref"] ** 2 / refs["S_ref"]
     return lattice
 
 

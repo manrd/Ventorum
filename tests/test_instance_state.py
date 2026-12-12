@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 import ventorum as vt
+from ventorum.core.errors import InputError
 from ventorum.instance import Ventorum
 
 
@@ -24,6 +25,34 @@ def rect_wing():
             vt.WingSection(y_frac=1.0, chord=1.5),
         ],
     )
+
+
+@pytest.mark.parametrize("settings", [
+    {"n_panels": 12.5}, {"n_panels": "12"}, {"n_panels": True},
+    {"use_symmetry": "False"}, {"use_symmetry": 0}, {"backend": 5},
+    {"V_inf": "30"}, {"alpha_deg": "5"}, {"alpha_sweep_deg": 5.0},
+    {"alpha_sweep_deg": []}, {"alpha_sweep_deg": [0.0, True]},
+])
+def test_instance_refuses_invalid_input_types(settings):
+    with pytest.raises(InputError, match=next(iter(settings))):
+        Ventorum(**settings)
+
+
+@pytest.mark.parametrize("options", [
+    {"max_concurrent_instances": 1.5}, {"max_concurrent_instances": True},
+    {"max_concurrent_instances": "1"}, {"max_concurrent_instances": 0},
+    {"max_concurrent_instances": -1}, {"instance_backend": None},
+])
+def test_parallel_instances_refuse_invalid_worker_settings(options):
+    with pytest.raises(InputError, match=next(iter(options))):
+        vt.run_parallel_instances([Ventorum()], show_progress=False, **options)
+
+
+def test_parallel_instances_check_all_items_before_the_first_run():
+    first = Ventorum()
+    with pytest.raises(InputError, match=r"instances\[1\]"):
+        vt.run_parallel_instances([first, object()], instance_backend="serial", show_progress=False)
+    assert first.status == "idle"
 
 
 def test_summary_after_sweep_then_single(rect_wing):

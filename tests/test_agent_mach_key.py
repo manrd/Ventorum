@@ -84,6 +84,9 @@ def test_omitted_mach_keeps_incompressible_bits():
     assert omitted["status"] == zero["status"] == "success", (omitted, zero)
     for payload in (omitted, zero):
         payload.pop("execution_time_ms")
+        assert payload["condition_used"]["compressibility_correction_active"] is False
+    assert omitted["condition_used"].pop("mach") is None
+    assert zero["condition_used"].pop("mach") == 0.0
     assert omitted == zero
     fc = make_flight_condition(parse_condition(spec))
     assert fc.mach is None
@@ -163,6 +166,8 @@ def test_polar_mach_matches_single_python_solves():
         "alpha_start_deg": 2.0, "alpha_end_deg": 4.0, "alpha_step_deg": 2.0, "settings": SETTINGS,
     })
     assert got["status"] == "success", got
+    assert got["condition_used"]["mach"] == 0.25
+    assert got["condition_used"]["compressibility_correction_active"] is True
     for row in got["polar_table"]:
         fc = _condition(0.25)
         fc.alpha = np.radians(row["alpha_deg"])
@@ -203,3 +208,11 @@ def test_unsteady_mach_keeps_python_limits(tool, extra):
         "flight_condition": {"mach": 0.25, "V_inf_m_s": A_SL * 0.25}, **extra,
     })
     assert accepted["status"] == "success", accepted
+    assert accepted["condition_used"]["mach"] == 0.25
+    assert accepted["condition_used"]["compressibility_correction_active"] is False
+
+
+def test_condition_records_the_stated_mach_without_rounding():
+    got = _tool_result({"mach": 0.23456789, "V_inf_m_s": 80.0})
+    assert got["condition_used"]["mach"] == 0.23456789
+    assert got["condition_used"]["compressibility_correction_active"] is True

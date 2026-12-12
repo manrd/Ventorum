@@ -304,7 +304,6 @@ def analyze(
         result = solver_obj.solve(aircraft, condition, settings, _condition_checked=True)
     else:
         result = solver_obj.solve(aircraft, condition, settings)
-    result.condition = condition
     return result
 
 

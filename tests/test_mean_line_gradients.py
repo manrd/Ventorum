@@ -264,6 +264,19 @@ def test_vjp_backends_agree_with_torch_path(backend):
         )
 
 
+def test_flat_mean_line_has_zero_planform_zero_lift_derivatives():
+    ac = _cambered_wing("0012", sweep_deg=0.0, twist_tip_deg=0.0)
+    cond = FlightCondition(V_inf=30.0, alpha=0.05)
+    st = SolverSettings(n_panels=6, n_chord=4)
+    outputs = ("CL", "Cm")
+    report = check_gradients(ac, cond, st, wrt=("planform",), outputs=outputs)
+    assert report["pass"], report.get("reasons")
+    jac = gradients(ac, cond, st, wrt=("planform",), outputs=outputs).jacobian
+    for output in outputs:
+        for section in jac[output]["planform"]["wing"]["sections"]:
+            assert section["alpha_L0"] == 0.0
+
+
 def test_refusal_sections_on_shaped_surface():
     """Input 'sections' on a shaped surface must still raise GradientScopeError."""
     ac = _cambered_wing()

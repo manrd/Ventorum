@@ -12,6 +12,7 @@ from ventorum import gpu
 from ventorum.aero import vortex
 from ventorum.aero.system import GroundPlane, build_sources, make_unknown_map
 from ventorum.airfoil import airfoil
+from ventorum.core.errors import InputError
 from ventorum.core.datatypes import Aircraft, FlightCondition, LiftingSurface, LinearAirfoil, SolverSettings, WingSection
 from ventorum.geometry.lattice import build_lattice
 from ventorum.geometry.transform import rotation_matrix, transform_lattice
@@ -58,6 +59,29 @@ def test_uncambered_bit_identical(h, slope_factor):
     assert a.details["h_min"] == b.details["h_min"]
     for name in ("CL", "CDi", "Cm", "CY", "Cl", "Cn"):
         assert getattr(a.totals, name) == getattr(b.totals, name)
+
+
+@pytest.mark.parametrize("defect", ["lednicer", "lower", "short", "crossing"])
+def test_lattice_refuses_invalid_section_outlines(defect):
+    points = airfoil("0012").coords.copy()
+    nose = np.argmin(points[:, 0])
+    if defect == "lednicer":
+        points = np.vstack((points[nose::-1], points[nose:]))
+    elif defect == "lower":
+        points = points[nose:]
+    elif defect == "short":
+        points = points[[0, 12, nose, -1]]
+    else:
+        points[10:20] = points[10:20][::-1]
+    with pytest.raises(InputError, match="shape"):
+        _solve(_aircraft(points), n_chord=3, n_span=4)
+
+
+def test_invalid_shape_on_a_partly_shaped_surface_is_refused():
+    ac = _aircraft(None)
+    ac.surfaces[0].sections[0].shape = np.zeros((4, 2))
+    with pytest.raises(InputError, match="shape"):
+        build_lattice(ac, SolverSettings(n_panels=4), n_chord=1)
 
 
 def test_points_on_mean_surface():

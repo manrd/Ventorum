@@ -216,9 +216,7 @@ def _refuse_configuration(ac: Any, condition: Any, settings: Any, canonical: str
             "Input 'h' needs a height in the flight condition (FlightCondition h [m], ground "
             "effect); the condition has h=None.")
     lattice_mean_line = canonical == "vlm" and getattr(settings, "n_chord", None) != 1
-    shapes_given = lattice_mean_line and any(
-        surf.sections and all(sec.shape is not None for sec in surf.sections) for surf in ac.surfaces
-    )
+    shapes_given = lattice_mean_line and any(_uses_mean_line(surf) for surf in ac.surfaces)
     if "sections" in wrt:
         if shapes_given:
             raise GradientScopeError(
@@ -262,27 +260,9 @@ def _refuse_configuration(ac: Any, condition: Any, settings: Any, canonical: str
 
 
 
-def _has_camber_offset(surf) -> bool:
-    """Return True if a fully shaped surface needs the mean-line offset model.
-
-    As in the lattice: when every section gives a shape, the mean line sets
-    the boundary condition and the polar alpha_L0 and Cm0 do not enter. The
-    chord-line model equals this model only if every mean line is flat and
-    every polar has alpha_L0 = 0 rad and Cm0 = 0 [-].
-    """
-    from ventorum.core.datatypes import LinearAirfoil
-
-    if not surf.sections or any(sec.shape is None for sec in surf.sections):
-        return False
-    from ventorum.geometry.lattice import _MeanLine
-
-    for sec in surf.sections:
-        if bool(np.any(_MeanLine(sec.shape).z != 0.0)):
-            return True
-        af = sec.airfoil
-        if not isinstance(af, LinearAirfoil) or float(af.alpha_L0) != 0.0 or float(af.Cm0) != 0.0:
-            return True
-    return False
+def _uses_mean_line(surf) -> bool:
+    """Return True if all sections give a shape, including a flat mean line."""
+    return bool(surf.sections) and all(sec.shape is not None for sec in surf.sections)
 
 # Relative tolerance (to the smallest chordwise panel fraction of the strip)
 # within which a recovered chordwise fraction is the same node as a
@@ -590,8 +570,8 @@ def _camber_matrices(
     if camber_frames is None:
         return None
     mean_surfaces = lattice.geom_cache.get("mean_surfaces")
-    if not getattr(lattice, "has_camber_offset", False):
-        return None
+    # A flat mean line still replaces the polar zero-lift angle and moment.
+    # Its strip mask must reach the planform derivatives at zero offset.
     if not any(all(line is not None for line in lines) for _, lines, _ in mean_surfaces):
         return None
 

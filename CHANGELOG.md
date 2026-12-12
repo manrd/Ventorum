@@ -142,6 +142,31 @@ a minor version can change a public interface.
 - Include the PyTorch work tensors in the panel GPU memory estimate.
 - Update the far-field yaw damping values for the current Trefftz rule.
 - Give the default lift bias from the chordwise panel rule in both manuals.
+- Keep a copy of the solved flight condition in each result. A later
+  change to the input no longer changes the moment axes or the summary.
+- Use the projected main wing for the aspect ratio in lattice and Fourier
+  trust checks. Keep the user references for coefficients and span efficiency.
+- Check the Fourier station lift and effective angle against each local
+  polar. Warn when the fitted lift law extends past stall or the table.
+- Integrate Fourier profile drag, its moments and the section moment
+  across changes in the tabulated law between wing sections.
+- Include the stated Mach number and the correction status in agent
+  condition records.
+- Reject invalid section outlines before the lattice uses their mean lines.
+- Use section coordinates in lattice cache keys so changes to a shape
+  file take effect on the next solve.
+- Blend linear and tabulated sections on the table angles along the span.
+- Keep the mean-line boundary condition in planform gradients for
+  symmetric sections with a flat mean line.
+- Explain that the strip angles on a mean line use the polar zero-lift angle.
+- Correct the description of round-off with the 3D panel ground solver cache.
+- Give the measured difference in induced drag of rectangular wings at
+  equal lift with the aspect ratios of the comparison.
+- Keep the bank angle and stated Mach number in each Fourier sweep result.
+- Reject repeated section span fractions before the Fourier sweep check.
+- Accept a single angle in a direct Fourier sweep.
+- Check instance inputs before type conversion. Check all instance objects
+  and worker settings before parallel execution.
 - Check transition and Newton settings before 2D viscous solves and polar
   cache lookups. Reject invalid batch precision and flap steps.
 - Check station data, Reynolds numbers and initial momentum thickness before

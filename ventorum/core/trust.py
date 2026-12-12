@@ -1458,8 +1458,8 @@ def finite_tip_note(ratio: float) -> str:
     """
     return (
         f"Finite tip chord (tip chord {100.0 * float(ratio):.0f} % of the largest chord): the lifting-line "
-        "induced drag is above the lifting-surface (VLM) value, 4 to 7 % for a rectangular wing. The "
-        "difference in the span efficiency e falls only like 1/ln(A) as the aspect ratio A grows. Elliptic "
+        "induced drag of rectangular wings at equal CL exceeded the vortex-lattice (VLM) value by "
+        "about 1 % at AR 2 and 5 % at AR 20 to 30. Elliptic "
         "wings show no difference. For the induced drag of a wing with blunt tips use the VLM solver."
     )
 
@@ -1927,6 +1927,7 @@ def _section_stall_outcome(
     *,
     linear_model: bool,
     polar: dict | None,
+    fourier: bool = False,
 ) -> tuple[float, list[str], list[str]]:
     """Apply the steady section-stall rules to lift [-] and effective angle [deg].
 
@@ -1967,10 +1968,9 @@ def _section_stall_outcome(
             where = (f"{polar['n_past_stall']} of {polar['n_strips']} strips are past the stall of their "
                      f"polar (peak section Cl={polar['peak_cl']:.2f}, polar Cl_max={polar['cl_max_at_peak']:.2f})")
             if linear_model:
-                warnings.append(
-                    f"Severe stall risk: {where}. This solver uses the linear part of the polars and "
-                    "over-predicts lift here."
-                )
+                model = ("The Fourier solver extrapolates the fitted linear lift law"
+                         if fourier else "This solver uses the linear part of the polars")
+                warnings.append(f"Severe stall risk: {where}. {model} and over-predicts lift here.")
                 recommendations.append("Use solver='nonlinear' with the same section polars.")
             else:
                 warnings.append(
@@ -2568,7 +2568,7 @@ def evaluate_aerodynamic_trust(
     Parameters
     ----------
     AR : float
-        Reference aspect ratio ``b^2 / S``.
+        Aspect ratio of the projected main wing, ``b^2 / S`` [-].
     surfaces : optional
         Used only to find the sweep when *max_sweep_rad* is not given.
     condition : FlightCondition, optional
@@ -2891,6 +2891,7 @@ def _evaluate_aerodynamic_trust_case(
     linear_model = solver != "nonlinear"
     stall_pen, stall_warnings, stall_recommendations = _section_stall_outcome(
         max_local_cl, max_alpha_eff_deg, linear_model=linear_model, polar=polar,
+        fourier=solver == "fourier",
     )
     warnings.extend(stall_warnings)
     recommendations.extend(stall_recommendations)
@@ -2900,10 +2901,12 @@ def _evaluate_aerodynamic_trust_case(
     range_pen = 0.0
     if polar is not None and polar["n_out_of_table"] > 0:
         range_pen = 0.30
+        use = ("The Fourier solver extrapolates the fitted linear lift law. "
+               "It uses drag and moment at the fitted zero-lift angle."
+               if solver == "fourier" else "The end values of the table (Cl, Cd, Cm) are used there.")
         warnings.append(
             f"Outside the polar data: {polar['n_out_of_table']} of {polar['n_strips']} strips have an "
-            f"effective angle up to {polar['max_excess_deg']:.1f} deg outside their polar table; the end "
-            "values of the table (Cl, Cd, Cm) are used there."
+            f"effective angle up to {polar['max_excess_deg']:.1f} deg outside their polar table. {use}"
         )
         recommendations.append("Extend the section polars over the range of alpha_eff.")
     penalties["polar_range"] = range_pen

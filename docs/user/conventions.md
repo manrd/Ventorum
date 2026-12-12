@@ -76,6 +76,9 @@ gives `(3, 2, -1)` in stability and wind axes. At `alpha = 0` and
 `ventorum.core.axes.transform_moments` applies these maps, and
 `SolverResult.moments(axes=...)` returns the stored body-axis moments in
 the selected system (`axes="all"` returns the three sets).
+Each `SolverResult` keeps a copy of the solved `FlightCondition`. If you
+change the input for a later solve, the first result keeps its moment
+axes and the condition in `to_dict("summary")`.
 
 ## Mach number and compressibility
 

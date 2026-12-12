@@ -44,6 +44,8 @@ from collections.abc import Callable
 
 import numpy as np
 
+from ventorum.core.datatypes import WingSection
+
 #: Number of lattices kept.
 MAX_ENTRIES = 8
 
@@ -61,6 +63,12 @@ def _fingerprint(obj: Any) -> Any:
         return obj.item()
     if isinstance(obj, (list, tuple)):
         return tuple(_fingerprint(x) for x in obj)
+    if isinstance(obj, WingSection) and obj.shape is not None:
+        from ventorum.geometry.lattice import _section_shape
+
+        # A file can change in place. Equal points also share the key
+        # across files, arrays and airfoil objects.
+        obj = dataclasses.replace(obj, shape=_section_shape(obj.shape).coords)
     if dataclasses.is_dataclass(obj):
         return (type(obj).__qualname__,) + tuple(
             _fingerprint(getattr(obj, f.name)) for f in dataclasses.fields(obj) if not f.name.startswith("_")

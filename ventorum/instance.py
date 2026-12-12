@@ -29,7 +29,17 @@ from ventorum.core.datatypes import (
     SolverResult,
     SolverSettings,
 )
+from ventorum.core.errors import InputError
 from ventorum.utils.progress import MultiInstanceProgressTracker
+from ventorum.utils.validation import _check_boolean, _check_int, _check_type, _finite_table, _finite_value
+
+
+def _sweep_angles(values) -> np.ndarray:
+    """Check the sweep angles [deg] before conversion to radians."""
+    angles = _finite_table("alpha_sweep_deg", values)
+    if angles.ndim != 1 or angles.size == 0:
+        raise InputError("alpha_sweep_deg must be a nonempty one-dimensional sequence of angles [deg].")
+    return angles
 
 
 def _lift_to_drag(res: SolverResult) -> float:
@@ -118,6 +128,12 @@ class Ventorum:
         from ventorum.utils.deprecation import canonical_settings, canonical_solver
         from ventorum import _check_shorthand
 
+        if alpha_deg is not None:
+            _finite_value("alpha_deg [deg]", alpha_deg)
+        if V_inf is not None:
+            _finite_value("V_inf [m/s]", V_inf)
+        if backend is not None:
+            _check_type("backend", backend, str)
         _check_shorthand(condition, None, alpha_deg, V_inf, None)
 
         if solver is not None:
@@ -158,15 +174,16 @@ class Ventorum:
         if solver is not None:
             self.settings.solver_type = solver
         if n_panels is not None:
-            self.settings.n_panels = int(n_panels)
+            self.settings.n_panels = _check_int("n_panels", n_panels)
         if use_symmetry is not None:
+            _check_boolean("use_symmetry", use_symmetry)
             self.settings.use_symmetry = bool(use_symmetry)
 
         # Sweep configuration
         if alpha_sweep_deg is not None:
             # A copy: the instance keeps its own angles [deg], independent of the
             # array of the caller and of other instances made from it.
-            self.alpha_sweep_deg = np.array(alpha_sweep_deg, dtype=float, copy=True)
+            self.alpha_sweep_deg = _sweep_angles(alpha_sweep_deg).copy()
         else:
             self.alpha_sweep_deg = None
 
@@ -201,12 +218,13 @@ class Ventorum:
 
         cond = condition.clone() if condition is not None else self.condition.clone()
         if alpha_deg is not None:
-            cond.alpha = float(np.radians(alpha_deg))
+            cond.alpha = float(np.radians(_finite_value("alpha_deg [deg]", alpha_deg)))
         if V_inf is not None:
-            cond.V_inf = float(V_inf)
+            cond.V_inf = _finite_value("V_inf [m/s]", V_inf)
 
         sett = settings.clone() if settings is not None else self.settings.clone()
         if use_symmetry is not None:
+            _check_boolean("use_symmetry", use_symmetry)
             sett.use_symmetry = bool(use_symmetry)
         res = package_analyze(self.aircraft, condition=cond, settings=sett)
         with self._lock:
@@ -264,7 +282,7 @@ class Ventorum:
             raise ValueError(f"Instance '{self.name}' has no geometry assigned.")
 
         alphas = (
-            np.asarray(alpha_deg_range, dtype=float)
+            _sweep_angles(alpha_deg_range)
             if alpha_deg_range is not None
             else self.alpha_sweep_deg
         )
@@ -272,14 +290,17 @@ class Ventorum:
             raise ValueError("No alpha range provided for sweep.")
 
         workers = n_jobs if n_jobs is not None else self.n_jobs
+        if backend is not None:
+            _check_type("backend", backend, str)
         b_end = backend.lower() if backend is not None else self.backend
 
         cond = self.condition.clone()
         if V_inf is not None:
-            cond.V_inf = float(V_inf)
+            cond.V_inf = _finite_value("V_inf [m/s]", V_inf)
 
         sett = self.settings.clone()
         if use_symmetry is not None:
+            _check_boolean("use_symmetry", use_symmetry)
             sett.use_symmetry = bool(use_symmetry)
 
         alpha_rad = np.radians(alphas)
@@ -586,15 +607,19 @@ def run_parallel_instances(
     list[Ventorum]
         The completed instances in original input order with results populated.
     """
+    for index, instance in enumerate(instances):
+        _check_type(f"instances[{index}]", instance, Ventorum)
+    _check_type("instance_backend", instance_backend, str)
     if not instances:
         return []
 
     total_instances = len(instances)
     if max_concurrent_instances is not None and max_concurrent_instances != "auto":
-        max_workers = int(max_concurrent_instances)
+        max_workers = _check_int("max_concurrent_instances", max_concurrent_instances)
+        if max_workers < 1:
+            raise InputError("max_concurrent_instances must be a positive integer.")
     else:
         max_workers = min(total_instances, os.cpu_count() or 1)
-    max_workers = max(1, max_workers)
 
     effective_backend = "thread" if instance_backend.lower() == "auto" else instance_backend.lower()
     if effective_backend not in ("thread", "serial"):

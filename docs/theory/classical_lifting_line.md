@@ -70,13 +70,15 @@ C_n = -\frac{M_z}{q_\infty S_\text{ref} b_\text{ref}}.
 
 The load is symmetric, so $C_l$ and $C_n$ are zero when the reference point is on the plane of symmetry. A reference point off that plane gives the moment of the total force about it.
 
-The force integral uses Gauss-Legendre quadrature in $\theta$ with $8N$ points ($dy = \tfrac{b}{2}\sin\theta\, d\theta$). The section data are linear between the given sections, so $c^2 C_{m0}$, $c\,C_{d0}\,x_{qc}$ and $c\,C_{d0}\,z_{qc}$ are cubics and $c\,C_{d0}$ a quadratic on each interval; Simpson's rule on each interval gives these integrals exactly.
+The force integral uses Gauss-Legendre quadrature in $\theta$ with $8N$ points ($dy = \tfrac{b}{2}\sin\theta\, d\theta$). With linear airfoils, $c^2 C_{m0}$, $c\,C_{d0}\,x_{qc}$ and $c\,C_{d0}\,z_{qc}$ are cubics and $c\,C_{d0}$ is a quadratic on each section interval. Simpson's rule integrates these polynomials exactly.
+
+With tabulated data, the solver reads $C_{d0}$ and $C_{m0}$ at the fitted zero-lift angle of the local polar. A change of that angle across a table knot can give a corner between two sections. The solver integrates the station law by adaptive Gauss-Kronrod quadrature with a break at each section. It checks convergence before it uses the drag, its first moments and the section moment.
 
 ## Assumptions
 
 - One lifting surface, symmetric about the x-z plane, with a straight and unswept quarter-chord line in one plane.
 - The trailing vortices are straight, in the plane of the wing, and parallel to the free stream; small angles ($\alpha_i \ll 1$).
-- Linear section data. A tabulated polar enters through its lift slope and zero-lift angle from a linear fit (see [Numerical lifting line](numerical_lifting_line.md)).
+- A linear lift law. The solver fits the lift slope and zero-lift angle of a tabulated polar (see [Numerical lifting line](numerical_lifting_line.md)). It extrapolates the fit beyond the table. Trust compares the lift and effective angle at each station with the local polar range and stall limits.
 - Inviscid, incompressible flow; high aspect ratio (each section acts as in two-dimensional flow).
 
 ## Envelope
@@ -94,7 +96,7 @@ The solver also refuses a deflected control surface, with the error `ValueError`
 
 Inside the envelope, the model has the limits of Lanchester–Prandtl lifting-line theory: low aspect ratio, stall and compressibility are outside it. The trust score lowers the rating for them (see [Trust score](trust_score.md)).
 
-Tips with a finite chord: for a rectangular wing the induced drag of the Fourier solution is 4 to 7 % above the lifting-surface value. To leading order $1/e = (\ln A + k)/4$, and the lifting line and a lifting surface have different constants $k$, so the difference in $e$ falls only like $1/\ln A$ as the aspect ratio $A$ grows (see [Numerical lifting line](numerical_lifting_line.md), Envelope). Elliptic wings show no difference. A surface with a tip chord above `ventorum.core.trust.FINITE_TIP_CHORD_RATIO` (0.1) times its largest chord gets a trust note (no penalty).
+**Tips with a finite chord.** For a rectangular wing at equal $C_L$, the Fourier and linear lifting-line solvers gave more induced drag than the vortex lattice. The excess was 0.94 % at $A = 2$, 5.10 % at $A = 20$ and 5.30 % at $A = 30$. See [Numerical lifting line](numerical_lifting_line.md) for the comparison. A main surface with a tip chord above `ventorum.core.trust.FINITE_TIP_CHORD_RATIO` (0.1) times its largest chord gets a trust note (no penalty).
 
 Number of terms: at a large aspect ratio the series needs about 50 terms or more. The number of terms is `n_panels`. Fewer than `ventorum.core.trust.FOURIER_MIN_TERMS` (50) terms at an aspect ratio above `ventorum.core.trust.FOURIER_TERMS_AR` (20) give a trust warning (no penalty).
 
@@ -102,7 +104,7 @@ Number of terms: at a large aspect ratio the series needs about 50 terms or more
 
 - `ventorum.solvers.fourier.FourierSolver`: `solve` (one angle) and `solve_sweep` (one factorisation, many right-hand sides).
 - `ventorum.geometry.discretization.fourier_collocation_angles`: the stations $\theta_k$.
-- `_fourier_system`: the matrix of equation {eq}`eq-monoplane`, the quadrature data and the exact span integrals; cached per geometry and $N$.
+- `_fourier_system` caches the matrix of equation {eq}`eq-monoplane`, the quadrature data, the polar limits and the span integrals for each geometry and $N$.
 - `_check_geometry_in_model`: the geometry refusal.
 - The number of terms $N$ is the panel count of the surface (`LiftingSurface.n_panels`), or `SolverSettings.n_panels` when the surface does not set it.
 - An independent solution of the same equation, with odd terms only, is `ventorum.reference.glauert_monoplane`; the verification uses it.
