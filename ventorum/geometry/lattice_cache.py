@@ -36,14 +36,14 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import hashlib
 import sys
 import threading
 import warnings
 from collections import OrderedDict
-from functools import lru_cache
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from collections.abc import Callable
 
 import numpy as np
 
@@ -56,13 +56,36 @@ _cache: OrderedDict[tuple, Any] = OrderedDict()
 _lock = threading.Lock()
 
 
-@lru_cache(maxsize=4 * MAX_ENTRIES)
-def _file_shape(path: Path, mtime_ns: int, size: int):
-    """Read one file version, keyed by resolved path, modification time [ns] and size [bytes]."""
+#: Parsed section files, keyed by resolved path and a hash of the bytes.
+_file_shapes: OrderedDict[tuple, Any] = OrderedDict()
+
+
+def _file_shape(path: Path):
+    """Return the shape of a section file, parsed once per file content.
+
+    The key is the resolved path and the SHA-256 hash of the file bytes.
+    A file time or size can stay the same when a file is written again
+    (quick writes, copies that keep the time stamp, coarse file systems),
+    so the content decides. Reading the bytes costs much less than
+    parsing them.
+    """
     from ventorum.airfoil import airfoil
 
+    data = path.read_bytes()
+    key = (path, hashlib.sha256(data).hexdigest())
+    with _lock:
+        shape = _file_shapes.get(key)
+        if shape is not None:
+            _file_shapes.move_to_end(key)
+            return shape
     shape = airfoil(path)
     shape.coords.flags.writeable = False
+    # Store the shape only if the file did not change while it was parsed.
+    if path.read_bytes() == data:
+        with _lock:
+            _file_shapes[key] = shape
+            while len(_file_shapes) > 4 * MAX_ENTRIES:
+                _file_shapes.popitem(last=False)
     return shape
 
 
@@ -257,5 +280,5 @@ def clear() -> None:
         evicted = list(_cache.values())
         _cache.clear()
         _info.clear()
-        _file_shape.cache_clear()
+        _file_shapes.clear()
     _drop_device_data(evicted)

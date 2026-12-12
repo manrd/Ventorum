@@ -1351,9 +1351,7 @@ def _section_shape(spec: Any):
         if isinstance(spec, Path) or (isinstance(spec, str) and Path(spec).suffix):
             from ventorum.geometry.lattice_cache import _file_shape
 
-            path = Path(spec).resolve()
-            stat = path.stat()
-            return _file_shape(path, stat.st_mtime_ns, stat.st_size)
+            return _file_shape(Path(spec).resolve())
         return airfoil(spec)
     except (TypeError, ValueError, OSError) as exc:
         raise InputError(f"Invalid section shape: {exc}") from exc
