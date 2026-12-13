@@ -95,7 +95,8 @@ def test_trim_budget_covers_later_automatic_chord_counts(monkeypatch):
 @pytest.mark.parametrize("formatter", [tools._format_time_response_payload,
                                       tools._format_free_flight_payload])
 def test_time_tool_control_histories_name_their_units(monkeypatch, formatter):
-    data = {"controls": {"flap": [0.1]}, "controls_dot": {"flap": [0.2]}}
+    data = {"controls": {"flap": [0.1]}, "controls_dot": {"flap": [0.2]},
+            "gust_velocity": [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]], "peak_local_mach_time": 0.5}
     res = SimpleNamespace(
         to_dict=lambda: dict(data), c_ref=1, n_steps=1, time=[0, 1], dt=1,
         CL=[0, 1], Cm=[0, 0], device="cpu", precision="float64", trust=None, base=None,
@@ -111,6 +112,8 @@ def test_time_tool_control_histories_name_their_units(monkeypatch, formatter):
     assert "controls" not in out and "controls_dot" not in out
     assert out["controls_rad"] == data["controls"]
     assert out["controls_dot_rad_s"] == data["controls_dot"]
+    assert "gust_velocity" not in out and out["gust_velocity_m_s"] == data["gust_velocity"]
+    assert "peak_local_mach_time" not in out and out["peak_local_mach_time_s"] == data["peak_local_mach_time"]
 
 
 @pytest.mark.parametrize("sweep", [90, -90, 90 - 1e-8, 100])

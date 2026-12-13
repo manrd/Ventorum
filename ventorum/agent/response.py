@@ -449,11 +449,17 @@ def settings_payload(s: Any, res: SolverResult | None = None) -> dict[str, Any]:
     ``n_panels`` (spanwise strips per semi-span, the meaning of the
     surface key ``n_panels``) and ``n_strips`` (spanwise strips of the
     surface in the lattice, both halves of a symmetric surface).
+
+    ``spacing`` is the spanwise spacing of the settings. The Fourier
+    solver has no spanwise panels. If it gets a spacing other than
+    ``"auto"``, ``spacing_note`` says that the solver ignored it.
     """
+    spacing = getattr(s, "spacing", None) or "auto"
     out = {
         "solver_requested": s.solver_type,
         "n_panels": int(s.n_panels),
         "n_chord": s.n_chord if s.n_chord is not None else "auto",
+        "spacing": spacing,
         "wake_alignment": s.wake_alignment,
         "report_condition": bool(getattr(s, "report_condition", False)),
     }
@@ -473,6 +479,10 @@ def settings_payload(s: Any, res: SolverResult | None = None) -> dict[str, Any]:
         mesh = surface_mesh_payload(lat)
         if mesh:
             out["surface_mesh"] = mesh
+    solver = str(out.get("solver_used", s.solver_type)).lower()
+    if solver == "fourier" and str(spacing).lower() != "auto":
+        out["spacing_note"] = (f"The Fourier solver has no spanwise panels. It ignored the spacing "
+                               f"{spacing!r}.")
     return out
 
 

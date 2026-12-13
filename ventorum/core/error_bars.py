@@ -198,6 +198,9 @@ class LayerContribution:
     values : list[float]
         Coefficients from fine to coarse. The directional panel bar
         and layer 2 leave this list empty.
+    order_clamped_low : bool
+        True when the numerical bar uses 0.5 because the observed order
+        is lower. The bar notes give the spread of the three values [-].
     """
 
     layer: str = "numerical"
@@ -209,6 +212,7 @@ class LayerContribution:
     f_extrapolated: float | None = None
     levels: list[int] = field(default_factory=list)
     values: list[float] = field(default_factory=list)
+    order_clamped_low: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Return the contribution as a dict with JSON types only.
@@ -221,6 +225,7 @@ class LayerContribution:
             "method": str(self.method),
             "state": str(self.state),
             "observed_order": _json_float(self.observed_order),
+            "order_clamped_low": bool(self.order_clamped_low),
             "safety_factor": _json_float(self.safety_factor),
             "f_extrapolated": _json_float(self.f_extrapolated),
             "levels": [int(n) for n in self.levels],
@@ -663,7 +668,9 @@ def coefficient_error_bar(
       is ``3 * max(|eps21|, |eps32|)``.
     * ``"monotonic"`` (``0 < R < R_lim``, and the order is found): with
       ``0.5 <= p <= 2`` the half-width is ``1.25 * |eps21| / (r21^p - 1)``.
-      Below 0.5 use 0.5 and a safety factor of 3. Above the formal order
+      Below 0.5 use 0.5 and a safety factor of 3. The numerical layer
+      sets ``order_clamped_low``. A note gives the raw spread (maximum
+      minus minimum) of the three coefficients. Above the formal order
       of 2 use ``3 * max(|eps21|, |eps32|)``.
     * ``"oscillatory"`` (``R < 0``): three levels give no interval.
     * ``"divergent"`` (``R >= R_lim``, or ``eps32 = 0`` with
@@ -819,20 +826,29 @@ def _coefficient_error_bar(
 
     p_used = min(max(order, ORDER_LOWER), _EXTRAPOLATION_ORDER_MAX)
     f_ext = richardson_extrapolate(f1, f2, r21, p_used)
+    order_clamped_low = order < ORDER_LOWER
     if _above_formal_order(order):
         safety = 3.0
         half = safety * spread
         method = "Three times the largest adjacent difference above the formal order"
         notes.append(HIGH_ORDER_NOTE)
     else:
-        safety = 1.25 if order >= ORDER_LOWER else 3.0
+        safety = 3.0 if order_clamped_low else 1.25
         half = max(safety * abs(eps21) / (r21**p_used - 1.0), floor)
         method = METHOD
+        if order_clamped_low:
+            raw_spread = max(f1, f2, f3) - min(f1, f2, f3)
+            notes.append(
+                f"the observed order {order:.6g} is below the lower limit {p_used:g} (formal order {ORDER_UPPER:g}). "
+                f"The bar uses order {p_used:g} and safety factor {safety:g}. "
+                f"The raw spread of the three levels (maximum minus minimum) is {raw_spread:.6g}"
+            )
     layer = LayerContribution(
         half_width=half,
         state="monotonic",
         method=method,
         observed_order=order,
+        order_clamped_low=order_clamped_low,
         safety_factor=safety,
         f_extrapolated=f_ext,
         levels=[n1, n2, n3],

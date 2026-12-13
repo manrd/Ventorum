@@ -55,6 +55,18 @@ def test_panel3d_guide_in_toctree() -> None:
     assert "how_to_panel3d" in text, "how_to_panel3d is not in docs/user/index.md"
 
 
+def test_panel3d_guide_contact_and_wake_rules() -> None:
+    """Check the contact limit and the two wake directions in the guide."""
+    from ventorum.panel3d.mesh import CONTACT_GAP_FRACTION
+
+    text = GUIDE_PATH.read_text(encoding="utf-8")
+    section = text.split("## Geometries the 3D panel method refuses")[1].split("## ")[0]
+    section = " ".join(section.lower().split())
+    assert all(term in section for term in ("winglet", "endplate", "fin", "centroid", "wake", "validityerror"))
+    assert f"{CONTACT_GAP_FRACTION:g} times the local panel size" in section
+    assert all(term in text.lower() for term in ("body-fixed", "+x", "incidence", "twist", "parallel to the ground"))
+
+
 def _extract_python_blocks() -> list[str]:
     """Extract all python code blocks from the user guide."""
     text = GUIDE_PATH.read_text(encoding="utf-8")
