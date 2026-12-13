@@ -773,13 +773,14 @@ class TorchReference:
             ax_l = _norm_rows(h_r - hp_far0)
             ax_r = _norm_rows(hp_far1 - h_l)
             ang = cc["angle0"]
+            d_f = cc["strip_angle0"]
             if inc is not None:
                 ang = ang + torch.einsum("fsc,c->fs", cc["coef"], inc)
+                d_f = d_f + cc["strip_coef"] @ inc
             d_l, d_r = ang[:, 0], ang[:, 1]
             f_cp = frac[s_c][:, None]
             h_f = h_l + f_cp * (h_r - h_l)
             ax_f = _norm_rows(ax_l + f_cp * (ax_r - ax_l))
-            d_f = d_l + f_cp[:, 0] * (d_r - d_l)
             x0_s = xi[s_c, :-1]
             dx_s = xi[s_c, 1:] - x0_s
             xb_s = x0_s + 0.25 * dx_s

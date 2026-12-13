@@ -1274,6 +1274,17 @@
       "weighted_sum": 0.0
     },
     {
+      "path": ".base.details.lattice.geom_cache.flap_field.strip_coef.flap",
+      "shape": [
+        16
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 8.0,
+      "sum_abs": 8.0,
+      "weighted_sum": 9.866666666666667
+    },
+    {
       "path": ".base.details.lattice.geom_cache.flap_hinges.0.0",
       "shape": [
         3
@@ -3458,6 +3469,17 @@
       "sum": 0.0,
       "sum_abs": 0.0,
       "weighted_sum": 0.0
+    },
+    {
+      "path": ".base.details.lattice.geom_cache.flap_field.strip_coef.flap",
+      "shape": [
+        16
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 8.0,
+      "sum_abs": 8.0,
+      "weighted_sum": 9.866666666666667
     },
     {
       "path": ".base.details.lattice.geom_cache.flap_hinges.0.0",
@@ -5657,6 +5679,17 @@
       "weighted_sum": 0.0
     },
     {
+      "path": ".base.details.lattice.geom_cache.flap_field.strip_coef.flap",
+      "shape": [
+        16
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 8.0,
+      "sum_abs": 8.0,
+      "weighted_sum": 9.866666666666667
+    },
+    {
       "path": ".base.details.lattice.geom_cache.flap_hinges.0.0",
       "shape": [
         3
@@ -7852,6 +7885,17 @@
       "sum": 0.0,
       "sum_abs": 0.0,
       "weighted_sum": 0.0
+    },
+    {
+      "path": ".base.details.lattice.geom_cache.flap_field.strip_coef.flap",
+      "shape": [
+        16
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 8.0,
+      "sum_abs": 8.0,
+      "weighted_sum": 9.866666666666667
     },
     {
       "path": ".base.details.lattice.geom_cache.flap_hinges.0.0",
@@ -10297,6 +10341,17 @@
       "weighted_sum": 0.0
     },
     {
+      "path": ".base.details.lattice.geom_cache.flap_field.strip_coef.flap",
+      "shape": [
+        16
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 8.0,
+      "sum_abs": 8.0,
+      "weighted_sum": 9.866666666666667
+    },
+    {
       "path": ".base.details.lattice.geom_cache.flap_hinges.0.0",
       "shape": [
         3
@@ -12738,6 +12793,17 @@
       "sum": 0.0,
       "sum_abs": 0.0,
       "weighted_sum": 0.0
+    },
+    {
+      "path": ".base.details.lattice.geom_cache.flap_field.strip_coef.flap",
+      "shape": [
+        16
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 8.0,
+      "sum_abs": 8.0,
+      "weighted_sum": 9.866666666666667
     },
     {
       "path": ".base.details.lattice.geom_cache.flap_hinges.0.0",
@@ -15194,6 +15260,17 @@
       "weighted_sum": 0.0
     },
     {
+      "path": ".base.details.lattice.geom_cache.flap_field.strip_coef.flap",
+      "shape": [
+        16
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 8.0,
+      "sum_abs": 8.0,
+      "weighted_sum": 9.866666666666667
+    },
+    {
       "path": ".base.details.lattice.geom_cache.flap_hinges.0.0",
       "shape": [
         3
@@ -17646,6 +17723,17 @@
       "sum": 0.0,
       "sum_abs": 0.0,
       "weighted_sum": 0.0
+    },
+    {
+      "path": ".base.details.lattice.geom_cache.flap_field.strip_coef.flap",
+      "shape": [
+        16
+      ],
+      "dtype": "<f8",
+      "nonfinite": 0,
+      "sum": 8.0,
+      "sum_abs": 8.0,
+      "weighted_sum": 9.866666666666667
     },
     {
       "path": ".base.details.lattice.geom_cache.flap_hinges.0.0",

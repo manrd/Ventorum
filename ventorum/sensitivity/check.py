@@ -1,15 +1,15 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
 """Richardson check of the adjoint gradients against finite differences.
 
-The reference is Richardson-extrapolated central differences of the
-production solve with steps h and h/2, with the error estimate
-abs(FD(h) - FD(h/2)) / 3. A component is compared only where the estimate is
-below 1/10 of the tolerance.
+The reference uses Richardson extrapolation of differences of the
+production solve. Small control derivatives can need a second level of
+extrapolation. Both levels use the same comparison thresholds.
 """
 
 from __future__ import annotations
 
 import dataclasses
+from functools import cache
 from typing import Any
 
 import numpy as np
@@ -26,6 +26,7 @@ _SECTION_STEP_FLOOR = {"a0": 1e-4 * 2.0 * np.pi, "alpha_L0": 1e-4, "Cd0": 1e-6, 
 # round-off).
 _NODE_STEP_FACTORS = (1.0,)
 _STEP_FACTORS = (1.0, 0.3, 0.1)
+_CONTROL_STEP = 1e-4  # rad
 
 # Base node step of the lifting line as a fraction of its smallest strip
 # width; the steps are this base step times _STEP_FACTORS. The lifting-line
@@ -194,6 +195,59 @@ def _ladder(get: Any, x0: float, h: float, factors: tuple[float, ...], outs: tup
     return out
 
 
+def _control_ladder(get: Any, deflections: list[float], outs: tuple[str, ...],
+                    eps: float, rtol: float, side: int,
+                    ) -> dict[str, list[tuple[float, float, float, float]]]:
+    """Add a second Richardson level for unresolved central control differences.
+
+    Use the deferred approach to the limit of L. F. Richardson and
+    J. A. Gaunt (1927). The first extrapolation R(h) cancels the h^2
+    term. Its leading error scales as h^4. The next extrapolation
+    (16 R(h/2) - R(h)) / 15 cancels that term. Estimate the correction
+    by |R(h/2) - R(h)| / 15. The weights of the three central differences
+    at h, h/2 and h/4 are (1, -20, 64) / 45. Their absolute sample
+    weights sum to (1 + 40 + 256) / (45 h).
+
+    For a unit angular scale [rad], balance h^6 and eps/h at eps^(1/7).
+    Start at twice that step. Halve it down to a quarter of the step
+    to check the truncation estimate. Keep the spread to a neighbour
+    in the bound. All probes use the production solve and its topology
+    check. Stay inside the control limits [rad].
+    """
+    fd = _ladder(get, 0.0, _CONTROL_STEP, _STEP_FACTORS, outs, eps, side=side)
+    if side or eps > np.finfo(float).eps:
+        return fd
+    unresolved = tuple(
+        o for o in outs
+        if any(abs(ref) > _ZERO_FACTOR * max(est, rnd) for _, ref, est, rnd in fd[o])
+        and not any(ref != 0.0 and max(est, rnd) <= 0.1 * rtol * abs(ref)
+                    for _, ref, est, rnd in fd[o])
+    )
+    h = eps ** (1.0 / 7.0)
+    margin = _DEFLECTION_LIMIT - max(map(abs, deflections))
+    steps = [step for step in (2 * h, h, h / 2, h / 4) if step <= margin]
+    if not unresolved or len(steps) < 2:
+        return fd
+
+    # Adjacent stencils share all but one pair of production solves.
+    sample = cache(get)
+    first = [_richardson(sample, 0.0, step, unresolved, eps) for step in (*steps, steps[-1] / 2)]
+    for o in unresolved:
+        refs = []
+        bounds = []
+        for coarse, fine in zip(first[:-1], first[1:]):
+            diff = fine[o][0] - coarse[o][0]
+            refs.append(fine[o][0] + diff / 15.0)
+            # _richardson gives 2 eps max|f| / step for each pair of
+            # differences. Take the maximum over all six samples.
+            rnd = (297.0 / 90.0) * max(coarse[o][2], 0.5 * fine[o][2])
+            bounds.append((abs(diff) / 15.0, rnd))
+        for k, (ref, (est, rnd)) in enumerate(zip(refs, bounds)):
+            spread = min(abs(ref - refs[j]) for j in (k - 1, k + 1) if 0 <= j < len(refs))
+            fd[o].append((steps[k], ref, est, max(rnd, spread)))
+    return fd
+
+
 def check_gradients(
     geometry: Any,
     condition: Any,
@@ -309,7 +363,10 @@ def check_gradients(
     step of either solver. The other inputs use the steps 1, 0.3 and
     0.1 times the base step (1e-4 of the base value, angles 1e-4 rad, with
     an absolute floor per section property for a zero base value); each
-    component uses the step with the smallest error bound.
+    component uses the step with the smallest error bound. For unresolved
+    nonzero control derivatives in float64, a second Richardson level
+    uses larger central steps when the deflection limits permit them.
+    See :func:`_control_ladder` for the step and error estimates.
 
     The check fails when a component fails, and also when an input group
     (each scalar input, ``"sections"``, ``"reference"``, ``"nodes"``) has
@@ -496,10 +553,9 @@ def check_gradients(
         from ventorum.sensitivity.adjoint import control_names
 
         for name in control_names(ac):
-            h = 1e-4
             defl = [float(c.deflection) for s in ac.surfaces for c in getattr(s, "controls", [])
                     if c.name == name]
-            side = _control_side(name, defl, h * max(_STEP_FACTORS))
+            side = _control_side(name, defl, _CONTROL_STEP * max(_STEP_FACTORS))
 
             def _get(v: float, _n: str = name) -> dict[str, float]:
                 ac3 = ac.clone()
@@ -509,7 +565,7 @@ def check_gradients(
                             c.deflection = float(c.deflection) + float(v)
                 return _evaluate(ac3, condition, f"controls.{_n}", v)
 
-            fd = _ladder(_get, 0.0, h, _STEP_FACTORS, outs, eps, side=side)
+            fd = _control_ladder(_get, defl, outs, eps, rtol, side)
             _record("controls", f"controls.{name}",
                     {o: float(jac[o]["controls"][name]) for o in outs}, fd, 1.0)
             if side:

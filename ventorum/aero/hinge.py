@@ -119,7 +119,8 @@ class HingeMoment:
         }
 
 
-def _copies(lattice: VortexLattice, info: dict[str, Any]) -> list[tuple[str, np.ndarray]]:
+def _copies(lattice: VortexLattice, info: dict[str, Any],
+            coverage: dict[int, float] | None = None) -> list[tuple[str, np.ndarray]]:
     """Return ``(side, strips)`` for each copy of the control *info* on the lattice."""
     s_idx = info.get("surface_index")
     if s_idx is not None:
@@ -134,6 +135,8 @@ def _copies(lattice: VortexLattice, info: dict[str, Any]) -> list[tuple[str, np.
     tol = 1e-9
     inside = (eta > info["eta_start_eff"] - tol) & (eta < info["eta_end_eff"] + tol)
     sel = strips[inside]
+    if coverage is not None:
+        sel = np.fromiter(coverage, dtype=int)
     if surf.is_symmetric:
         right = sel[lattice.strip_is_right[sel]]
         left = sel[~lattice.strip_is_right[sel]]
@@ -141,7 +144,7 @@ def _copies(lattice: VortexLattice, info: dict[str, Any]) -> list[tuple[str, np.
     else:
         copies = [("single", sel)]
     for side, idx in copies:
-        if idx.size != info["n_strips"]:
+        if coverage is None and idx.size != info["n_strips"]:
             raise RuntimeError(
                 f"Control {info['name']!r} on {info['surface']!r} ({side}): found {idx.size} strips, "
                 f"the lattice has {info['n_strips']}."
@@ -253,6 +256,12 @@ def hinge_moments(result: SolverResult) -> list[HingeMoment]:
     two legs. The hinge moment converges slowly with the number of
     chordwise panels (the thin-airfoil load is logarithmic at the hinge).
 
+    When a control limit cuts a strip, use the fraction of its width
+    inside the control for both the moment and the area sums. This assumes
+    a constant moment per unit span [N m/m] on a strip. If a cut strip
+    lacks the required hinge node, the lattice gives a warning and the
+    sums use the effective limits of the control.
+
     Section mode: ``alpha_fp = alpha_eff - alpha_L0 - tau delta`` per strip,
     with ``alpha_L0`` the zero-lift angle of the deflected strip section and
     ``tau`` the flap effectiveness. With body rates, each strip uses its
@@ -274,10 +283,13 @@ def hinge_moments(result: SolverResult) -> list[HingeMoment]:
     q = 0.5 * float(cond.rho) * float(cond.V_inf) ** 2
     n_c = lattice.n_chord
 
-    plan: list[tuple[dict, str, np.ndarray]] = []
-    for info in infos:
-        for side, strips in _copies(lattice, info):
-            plan.append((info, side, strips))
+    coverage = lattice.geom_cache.get("flap_field", {}).get("hinge_coverage", {})
+    plan: list[tuple[dict, str, np.ndarray, np.ndarray | None]] = []
+    for index, info in enumerate(infos):
+        fractions = coverage.get(index)
+        for side, strips in _copies(lattice, info, fractions):
+            weights = None if fractions is None else np.array([fractions[s] for s in strips])
+            plan.append((info, side, strips, weights))
 
     # One kernel evaluation for the flap panels of all chordwise copies.
     # Keyed by (copy index, strip) so touching controls that share a strip
@@ -285,7 +297,7 @@ def hinge_moments(result: SolverResult) -> list[HingeMoment]:
     flap_of: dict[tuple[int, int], np.ndarray] = {}
     seen_panels: set[int] = set()
     panel_chunks: list[np.ndarray] = []
-    for p_idx, (info, _, strips) in enumerate(plan):
+    for p_idx, (info, _, strips, _) in enumerate(plan):
         if info["mode"] != "chordwise":
             continue
         h = float(info["hinge_x_c_eff"])
@@ -305,24 +317,27 @@ def hinge_moments(result: SolverResult) -> list[HingeMoment]:
 
     alpha_eff = None
     q_strip = None
-    if any(info["mode"] == "section" for info, _, _ in plan):
+    if any(info["mode"] == "section" for info in infos):
         alpha_eff = np.asarray(d["loads"].alpha_eff, dtype=float)
         if has_rates(cond):
             speed = strip_onset_speed(lattice, cond, d.get("ref_point"))
             q_strip = 0.5 * float(cond.rho) * speed * speed
 
     out: list[HingeMoment] = []
-    for p_idx, (info, side, strips) in enumerate(plan):
+    for p_idx, (info, side, strips, weights) in enumerate(plan):
         chordwise = info["mode"] == "chordwise"
         h = float(info["hinge_x_c_eff"] if chordwise else info["hinge_x_c"])
         cf = (1.0 - h) * lattice.chord[strips]
         w = lattice.width[strips]
+        if weights is not None:
+            w = w * weights
         H = 0.0
         if chordwise:
-            for s in strips:
+            for i, s in enumerate(strips):
                 rows = [row[int(p)] for p in flap_of[(p_idx, int(s))]]
                 mid, axis = _hinge_line(lattice, int(s), h)
-                H += float(np.sum(cross3(P_all[rows] - mid, F_all[rows]) @ axis))
+                moment = float(np.sum(cross3(P_all[rows] - mid, F_all[rows]) @ axis))
+                H += moment if weights is None else weights[i] * moment
         else:
             ch_a, ch_d = hinge_moment_derivatives(h)
             tau = flap_effectiveness(h)

@@ -1635,7 +1635,12 @@ class _ControlStripMap:
 
 @dataclass(slots=True)
 class _ControlRig:
-    """Precomputed hinge map, deflection histories and moving-block indices for controls."""
+    """Hinge map, deflection histories and moving-block indices for controls.
+
+    The last axis of each angle [rad] and rate [rad/s] array gives the
+    left edge, right edge and strip mean. The first two turn the nodes.
+    The mean turns the control point and its boundary normal.
+    """
 
     strips: list[_ControlStripMap]
     dd_edges: np.ndarray
@@ -1665,19 +1670,16 @@ class _ControlRig:
         ctrl_vals: Mapping[str, float],
         ctrl_rates: Mapping[str, float],
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Return ``(dd_step, rate_step)`` of shape ``(n_strips, 2)`` for control values and rates."""
-        n_s = self.dd_edges.shape[1]
-        dd_step = np.zeros((n_s, 2), dtype=np.float64)
-        rate_step = np.zeros((n_s, 2), dtype=np.float64)
-        for cname, (c_arr, d0_arr) in self.ctrl_strip_coefs.items():
+        """Return the three increments [rad] and rates [rad/s] per strip."""
+        dd_step = np.zeros(self.dd_edges.shape[1:], dtype=np.float64)
+        rate_step = np.zeros_like(dd_step)
+        for cname, (gain, built) in self.ctrl_strip_coefs.items():
             if cname not in ctrl_vals:
                 continue
             val = float(ctrl_vals[cname])
             rate = float(ctrl_rates.get(cname, 0.0))
-            dd_step[:, 0] += c_arr[:, 0] * (val - d0_arr[:, 0])
-            dd_step[:, 1] += c_arr[:, 1] * (val - d0_arr[:, 1])
-            rate_step[:, 0] += c_arr[:, 0] * rate
-            rate_step[:, 1] += c_arr[:, 1] * rate
+            dd_step += gain * val - built
+            rate_step += gain * rate
         return dd_step, rate_step
 
 
@@ -1946,62 +1948,29 @@ def _validate_control_names_and_extract_coefs(
     value is an increment over the built deflection of each surface (not an
     absolute deflection).
     """
-    info_list = list(getattr(lattice, "control_info", []))
-    # Built deflection per (surface, control). The surface is its index in the
-    # aircraft: two surfaces can have the same name (the default "Wing").
-    delta0_by_surf: dict[tuple[object, str], float] = {}
-    delta0_by_name: dict[str, float] = {}
-    # (surface, name) keys of two or more physical controls with different
-    # built deflections: one value per key cannot hold their baseline.
-    mixed_keys: set[tuple[object, str]] = set()
-    for entry in info_list:
-        cname = str(entry["name"])
-        skey = entry.get("surface_index", str(entry["surface"]))
-        d0 = float(entry["deflection_rad"])
-        if (skey, cname) in delta0_by_surf and delta0_by_surf[(skey, cname)] != d0:
-            mixed_keys.add((skey, cname))
-        delta0_by_surf[(skey, cname)] = d0
-        delta0_by_name[cname] = d0
-
     _check_control_names(lattice, control_names)
     flap_field = lattice.geom_cache["flap_field"]
-
+    delta0_by_name = {str(e["name"]): float(e["deflection_rad"]) for e in lattice.control_info}
     n_s = rings.n_strips
     hinge_of = np.asarray(flap_field["hinge"], dtype=np.float64)
-    coef_map = flap_field["coef"]
-    built_map = flap_field.get("built", {})
-
-    # The baseline d0 [rad] is given per strip edge, shape (n_strips, 2).
+    # The reference chord and join are fixed. The mean of a sum of
+    # commands is the sum of their means. Its time derivative therefore
+    # uses the same weights as the angle (see lattice._strip_join_terms).
     ctrl_strip_coefs: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     for cname in control_names:
-        c_arr_raw = coef_map.get(cname)
-        c_arr = np.zeros((n_s, 2), dtype=np.float64)
-        d0_arr = np.zeros((n_s, 2), dtype=np.float64)
-        if c_arr_raw is not None:
-            built = built_map.get(cname)
-            for s in range(n_s):
-                if not np.isfinite(hinge_of[s]):
-                    continue
-                s_idx = int(lattice.strip_surface[s])
-                surf_name = lattice.surfaces[s_idx].name
-                c_arr[s, 0] = float(c_arr_raw[s, 0])
-                c_arr[s, 1] = float(c_arr_raw[s, 1])
-                if increments:
-                    continue
-                if ((s_idx, cname) in mixed_keys or (surf_name, cname) in mixed_keys) and built is not None:
-                    # Two physical controls share this name with different
-                    # built deflections: the baseline of each strip edge is
-                    # its built angle over its coefficient, so that
-                    # coef * (value - d0) = coef * value - built angle.
-                    for side in (0, 1):
-                        if c_arr[s, side] != 0.0:
-                            d0_arr[s, side] = float(built[s, side]) / c_arr[s, side]
-                    continue
-                d0 = delta0_by_surf.get((s_idx, cname))
-                if d0 is None:
-                    d0 = delta0_by_surf.get((surf_name, cname), delta0_by_name[cname])
-                d0_arr[s, :] = d0
-        ctrl_strip_coefs[cname] = (c_arr, d0_arr)
+        gain = np.empty((n_s, 3), dtype=np.float64)
+        gain[:, :2] = flap_field["coef"].get(cname, 0.0)
+        gain[:, 2] = flap_field["strip_coef"].get(cname, 0.0)
+        built = np.zeros_like(gain)
+        if not increments:
+            # Subtract the weighted built angle directly. Opposite signs
+            # can give zero gain and a nonzero baseline at the same node.
+            if cname in flap_field.get("strip_built", {}):
+                built[:, :2] = flap_field["built"].get(cname, 0.0)
+                built[:, 2] = flap_field["strip_built"][cname]
+            else:
+                built[:] = gain * delta0_by_name[cname]
+        ctrl_strip_coefs[cname] = (gain, built)
 
     return hinge_of, ctrl_strip_coefs, delta0_by_name
 
@@ -2024,15 +1993,12 @@ def _build_dynamic_control_rig(
         s
         for s in range(n_s)
         if np.isfinite(hinge_of[s])
-        and any(
-            ctrl_strip_coefs[cname][0][s, 0] != 0.0 or ctrl_strip_coefs[cname][0][s, 1] != 0.0
-            for cname in control_names
-        )
+        and any(np.any(gain[s]) or np.any(built[s]) for gain, built in ctrl_strip_coefs.values())
     ]
     if not active_strip_ids:
         return None, delta0_by_name
-    dd_edges = np.zeros((n_pts, n_s, 2), dtype=np.float64)
-    rate_edges = np.zeros((n_pts, n_s, 2), dtype=np.float64)
+    dd_edges = np.zeros((n_pts, n_s, 3), dtype=np.float64)
+    rate_edges = np.zeros_like(dd_edges)
     rig = _assemble_control_rig(
         lattice,
         rings,
@@ -2129,22 +2095,17 @@ def _build_control_rig(
 
     n_pts = int(time.size)
     n_s = rings.n_strips
-    dd_edges = np.zeros((n_pts, n_s, 2), dtype=np.float64)
-    rate_edges = np.zeros((n_pts, n_s, 2), dtype=np.float64)
+    dd_edges = np.zeros((n_pts, n_s, 3), dtype=np.float64)
+    rate_edges = np.zeros_like(dd_edges)
     for s in range(n_s):
         if not np.isfinite(hinge_of[s]):
             continue
         for cname, arr in ctrl_arrs.items():
-            c_arr, d0_arr = ctrl_strip_coefs[cname]
-            cl = float(c_arr[s, 0])
-            cr = float(c_arr[s, 1])
-            if cl == 0.0 and cr == 0.0:
+            gain, built = ctrl_strip_coefs[cname]
+            if not np.any(gain[s]) and not np.any(built[s]):
                 continue
-            dt_c = ctrl_dots[cname]
-            dd_edges[:, s, 0] += cl * (arr - float(d0_arr[s, 0]))
-            dd_edges[:, s, 1] += cr * (arr - float(d0_arr[s, 1]))
-            rate_edges[:, s, 0] += cl * dt_c
-            rate_edges[:, s, 1] += cr * dt_c
+            dd_edges[:, s] += arr[:, None] * gain[s] - built[s]
+            rate_edges[:, s] += ctrl_dots[cname][:, None] * gain[s]
 
     active_strip_ids = [
         s
@@ -2211,7 +2172,7 @@ def _deform_body_geometry(
         s = st.strip
         dd_l = float(dd_step[s, 0])
         dd_r = float(dd_step[s, 1])
-        dd_f = dd_l + st.f_cp * (dd_r - dd_l)
+        dd_f = float(dd_step[s, 2])
         if dd_l == 0.0 and dd_r == 0.0 and dd_f == 0.0:
             continue
 
@@ -2333,7 +2294,7 @@ def _compute_flap_velocities(
         s = st.strip
         r_l = float(rate_step[s, 0])
         r_r = float(rate_step[s, 1])
-        r_f = r_l + st.f_cp * (r_r - r_l)
+        r_f = float(rate_step[s, 2])
         if r_l == 0.0 and r_r == 0.0 and r_f == 0.0:
             continue
 

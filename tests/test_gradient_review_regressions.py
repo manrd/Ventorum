@@ -27,6 +27,39 @@ def _wing():
     )
 
 
+def test_neutral_aileron_checks_the_hinge_inside_the_gap(monkeypatch):
+    """Check the limiting branch when only the mean turns about a different hinge."""
+    from ventorum.geometry.lattice import build_lattice
+    from ventorum.sensitivity.topology import _control_join_branches
+    from ventorum.solvers import factory
+
+    wing = _wing()
+    wing.controls = [vt.ControlSurface("flap", 0.2, 0.55, 0.75, 0.05),
+                     vt.ControlSurface("aileron", 0.6, 0.95, 0.4, symmetric=False)]
+    ac = vt.Aircraft(surfaces=[wing])
+    st = vt.SolverSettings(n_panels=6, n_chord=8)
+    lat = build_lattice(ac, st, n_chord=8, chord_spacing=st.chord_spacing)
+    field = lat.geom_cache["flap_field"]
+    gap = np.flatnonzero((lat.eta > 0.55) & (lat.eta < 0.6)).item()
+    assert field["hinge"][gap] == 0.4
+    np.testing.assert_array_equal(field["edge_hinge"][gap], [0.75, 0.4])
+    assert field["coef"]["aileron"][gap, 0] == 0.0
+    assert field["strip_coef"]["aileron"][gap] > 0.0
+
+    builds = []
+    original = factory.make_solver
+
+    def counted(solver):
+        builds.append(solver)
+        return original(solver)
+
+    monkeypatch.setattr(factory, "make_solver", counted)
+    cond = vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
+    # The trial geometry has the same hinges. It needs no extra solve.
+    assert list(_control_join_branches(ac, lat, st, cond)) == []
+    assert builds == ["vlm"]
+
+
 @pytest.mark.parametrize("end,n_panels,n_chord", [(0.55, 6, 8), (0.6, 8, 8)])
 def test_auto_solver_resolves_neutral_control_join(end, n_panels, n_chord, monkeypatch):
     import ventorum.solvers.factory as factory
