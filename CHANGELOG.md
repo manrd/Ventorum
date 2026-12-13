@@ -105,6 +105,8 @@ a minor version can change a public interface.
 
 ### Changed
 
+- The 3D panel mesh fits each section side with a monotone cubic Hermite curve through the input points (square-root coordinate near the nose, split at corners and slope breaks) instead of straight segments, so a sparsely sampled section no longer gives a flat, badly shaped nose. On a 45 deg swept AR 5 NACA 0012 wing at 10 deg the first lower root Cp with a 25-point section was -11.0 and is now 0.54, the value of the analytic section; 21, 25 and 161 input points give the same loads to about 1e-5. Panel results of curved sections change between input knots; the changed stored values are listed in the tests.
+- The swept-leading-edge note of the 3D panel method appears only when, on a symmetric surface, the leading edge moves aft by more than 5 root nose radii across half of the root strip (for example wide uniform root strips). Wide root strips can give a false suction peak on the first root nose panels. A side of a section with a reversal of x keeps the polygon, and the other side keeps its fit. A small smooth turn near an inflection is no longer a corner.
 - Performance: reuse displaced-tail scalar quadrature across harmonic motions and identical
   filaments. Keep the numpy reference, add a parallel Numba kernel, and reuse the CUDA
   complex128 integrals. On the measured 512-ring wing and tail case with four frequencies,

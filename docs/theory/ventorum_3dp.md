@@ -184,6 +184,11 @@ The section planes are normal to the span, except the root section of a symmetri
 
 ### Deflected plain control surfaces
 
+The [section fit](panel3d.md#section-resampling) uses a square-root coordinate at a rounded nose
+(Heletkanycz, Coder and Thurman, 2025) and monotone cubic Hermite segments
+(Fritsch and Carlson, 1980). It keeps separate slopes at detected corners, including adjacent corners.
+The lattice mean line and the two-dimensional panel nodes use separate geometry paths.
+
 Plain control surfaces deflect the section geometry inside the specified span range using `ventorum.airfoil.flap.deflect_plain_flap`. Positive deflection rotates the trailing edge downward. Chordwise node distributions insert a node at the hinge line, preserving the geometric corner. Trailing-edge points rotate about the hinge line to floating-point roundoff.
 
 At a lateral spanwise boundary of the control surface that borders an undeflected part, the deflection changes linearly over a transition of 0.2 local chords centred on the boundary (default `control_edge="transition"`), so the surface stays continuous. With `control_edge="gap"`, and at a boundary between two deflected controls, the mesh inserts two spanwise stations at the same span station $y$, one deflected and one undeflected, and flat side panels close the gap between the two curves. The gap closure leaves a window of fluid between the two outlines near the trailing edge, and the flapped wing does not converge with spanwise refinement; the [controls page](panel3d_controls.md) gives the reasons. Neither closure models gap leakage flow.

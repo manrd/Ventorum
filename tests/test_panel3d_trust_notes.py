@@ -1,8 +1,7 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
 """
-Tests for 3DP trust notes: far-field kernel bias, outer-strip Cl,
-root thickness scaling above 75 deg dihedral, and a steep root dihedral
-with and without the root thickness scaling.
+Tests for 3DP trust notes on the far field, outer-strip Cl, root
+thickness, steep dihedral, swept leading edges and adjacent controls.
 """
 
 from __future__ import annotations
@@ -14,6 +13,7 @@ import numpy as np
 import pytest
 
 import ventorum as vt
+from ventorum.airfoil import airfoil
 from ventorum.core.datatypes import ControlSurface, FlightCondition, LiftingSurface, SolverSettings, WingSection
 from ventorum.core.trust import (
     PANEL3D_ADJACENT_CONTROLS_NOTE,
@@ -24,10 +24,13 @@ from ventorum.core.trust import (
     PANEL3D_ROOT_SCALE_WARNING,
     PANEL3D_STEEP_ROOT_CONVERGENCE_NOTE,
     PANEL3D_STEEP_ROOT_UNSCALED_WARNING,
+    panel3d_convergence_notes,
     panel3d_mesh_checks,
+    panel3d_root_nose_offset,
+    panel3d_swept_nose_notes,
     surface_has_adjacent_deflected_controls,
 )
-from ventorum.panel3d.mesh import STEEP_ROOT_DIHEDRAL_DEG, mesh_lifting_surface
+from ventorum.panel3d.mesh import STEEP_ROOT_DIHEDRAL_DEG, mesh_lifting_surface, section_nose_radius
 from ventorum.solvers.factory import make_solver
 
 
@@ -404,6 +407,85 @@ def test_steep_root_mesh_checks_direct():
     assert pen["mesh_adequacy"] == 0.0
     assert PANEL3D_STEEP_ROOT_UNSCALED_WARNING not in warns
     assert PANEL3D_STEEP_ROOT_CONVERGENCE_NOTE not in warns
+
+
+@pytest.mark.parametrize("kutta", ["morino", "pressure"])
+def test_swept_nose_pressure_note(kutta):
+    """Keep the local Cp warning separate from the score for integrated loads."""
+    wing = _straight_wing(semi_span=2.5)
+    wing.sweep_le = np.radians(45.0)
+    wing.sections[0].shape = airfoil("0012", n_points=21).coords
+    cond = FlightCondition(V_inf=30.0, alpha=np.radians(10.0))
+    settings = SolverSettings(n_panels=6, n_chord=36, spacing="uniform", panel_backend="numpy", panel_kutta=kutta)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = make_solver("panel3d").solve(vt.Aircraft(surfaces=[wing]), [cond], settings)[0]
+    trust = result.totals.trust
+    notes = [w for w in trust.warnings if "Swept leading edge" in w]
+    assert len(notes) == 1
+    note = notes[0]
+    assert "Cp" in note and "root" in note and "nose radii" in note and "cosine" in note
+    assert "section coordinates" not in note
+    assert note in result.details["notes"]
+    assert not any(note in str(w.message) for w in caught)
+
+    wing.spacing = "uniform"
+    coords = [airfoil(s.shape).coords for s in wing.sections]
+    mesh = mesh_lifting_surface(wing, coords, n_chord=36, n_span=6, half=True)
+    assert note in panel3d_swept_nose_notes([wing], mesh, [coords])
+    assert note not in panel3d_convergence_notes([wing], 36)
+    inputs = dict(AR=5.0, CL=0.6, CDi=0.02, solver_type="panel3d", n_chord=36, n_span=22)
+    ref = vt.evaluate_aerodynamic_trust(**inputs)
+    new = vt.evaluate_aerodynamic_trust(**inputs, notes=[note])
+    assert ref.rating == "MODERATE"
+    assert (new.score, new.rating, new.factors) == (ref.score, ref.rating, ref.factors)
+
+
+def _root_note(wing: LiftingSurface, ns: int, nc: int = 36) -> list[str]:
+    """Return the swept-root notes for the right half mesh of *wing*."""
+    coords = [airfoil(s.shape).coords for s in wing.sections]
+    mesh = mesh_lifting_surface(wing, coords, n_chord=nc, n_span=ns, half=True)
+    return panel3d_swept_nose_notes([wing], mesh, [coords])
+
+
+def test_swept_root_offset_uses_section_leading_edges():
+    """Use the mesh leading edge [m], also with section offsets that override the sweep [rad]."""
+    wing = _straight_wing(semi_span=2.5)
+    wing.spacing = "uniform"
+    assert _root_note(wing, 6) == []
+    wing.sections[1].x_le = 2.5
+    notes = _root_note(wing, 6)
+    assert len(notes) == 1 and "Swept leading edge at the root" in notes[0]
+    wing.is_symmetric = False
+    assert _root_note(wing, 6) == []
+    wing.is_symmetric = True
+    coords = [airfoil(s.shape).coords for s in wing.sections]
+    mesh = mesh_lifting_surface(wing, coords, n_chord=36, n_span=6, half=True)
+    # Half of the first strip of 2.5/6 m moves the leading edge by 1.25/6 m.
+    radius = section_nose_radius(coords[0])
+    expected = 1.25 / 6.0 / radius
+    assert panel3d_root_nose_offset(wing, mesh, 0, coords[0]) == pytest.approx(expected, rel=1e-9)
+    assert panel3d_root_nose_offset(wing, mesh, 1, coords[0]) == 0.0
+
+
+@pytest.mark.parametrize("sweep,spacing,ns,nc,warn", [
+    (45.0, "uniform", 6, 36, True),
+    (45.0, "uniform", 11, 36, True),
+    (45.0, "uniform", 22, 72, False),
+    (45.0, None, 16, 36, False),
+    (45.0, None, 22, 36, False),
+    (0.0, "uniform", 6, 36, False),
+])
+def test_swept_root_note_depends_on_root_strip_width(sweep, spacing, ns, nc, warn):
+    """Only a root strip that is wide compared with the nose radius needs the note."""
+    wing = _straight_wing(semi_span=2.5)
+    wing.sweep_le = np.radians(sweep)
+    assert not any("Swept leading edge" in w for w in panel3d_convergence_notes([wing], nc))
+    kwargs = {} if spacing is None else {"spacing": spacing}
+    settings = SolverSettings(n_panels=ns, n_chord=nc, panel_backend="numba", **kwargs)
+    res = make_solver("panel3d").solve(wing, FlightCondition(V_inf=30., alpha=0.), settings)
+    for notes in (res.details["notes"], res.totals.trust.warnings):
+        assert sum("Swept leading edge" in w for w in notes) == int(warn)
 
 
 def _wing_with_controls(*controls: tuple[float, float, float, bool]) -> LiftingSurface:
