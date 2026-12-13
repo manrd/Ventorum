@@ -1,7 +1,3 @@
----
-orphan: true
----
-
 # Estimate unsteady work and follow progress
 
 Set `estimate_only=True` to compare two proposed runs before you start
@@ -31,8 +27,10 @@ print(vt.indicial_response(*case, kind="gust", s_end=4.0, estimate_only=True))
 
 The functions use the agent tools' work formulas with the mesh selected
 for the Python call. They build the lattice and skip the steady and
-unsteady solves. An estimate does not sample the input histories or
-check the flight path for ground contact.
+unsteady solves. A time-response estimate checks the motion, control
+and gust inputs and the wake memory limit as a solve does. It does not
+call a motion, control or gust callable. It does not check the control
+deflection limits or the flight path for ground contact.
 
 ## What increases the work
 

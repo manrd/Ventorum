@@ -116,7 +116,7 @@ For each requested control name `<name>` and each coefficient `C` in `CL`, `CD`,
 
 - Use at least 8 chordwise panels (`n_chord >= 8`) for unsteady pitching-moment derivatives (`Cm_q`, `Cm_alpha_dot`). A chordwise count below 8 adds a warning to `res.trust.warnings` and `res.trust_notes`, while keeping the steady trust score and rating of the mean state (`res.base.totals.trust`).
 - The default discrete wake length is `wake_chords=5.0` reference chords, closed to infinity by the exact 3D harmonic far-wake tail. Values below 5 chords add a note to `res.trust_notes`.
-- All strips share one wake time step `dt = dx_w / V_inf`. When a strongly tapered wing gives a trailing-edge panel length ratio `dx_TE,s / dx_w` outside `[0.8, 1.25]`, `res.trust_notes` records the span of the ratio.
+- All strips share one wake time step `dt = dx_w / V_inf`. When a strongly tapered wing gives a trailing-edge panel length ratio `dx_TE,s / dx_w` outside `[0.8, 1.25]`, a warning in `res.trust.warnings` and `res.trust_notes` gives the span of the ratio. The steady trust score and rating do not change.
 - Reduced frequencies above `k = 1.0` add a note that the frequency is outside the verified test range.
 
 ## Device and GPU execution

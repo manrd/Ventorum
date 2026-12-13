@@ -106,6 +106,34 @@ def test_progress_during_solve(monkeypatch):
         assert calls == expected
 
 
+def _never_called(t):
+    pytest.fail("An estimate called a motion or control callable.")
+
+
+@pytest.mark.parametrize("kwargs, match", [
+    (dict(motion={"pitch": "x"}), "Motion pitch must be a 1-D array"),
+    (dict(motion={"bogus": _never_called}), "Unknown motion axis"),
+    (dict(motion={"pitch": [0.0, 0.1]}), "must have length n_steps \\+ 1 = 3"),
+    (dict(controls={"nope": _never_called}), "Unknown control surface"),
+    (dict(gust=5), "gust must be a callable"),
+    (dict(initial_wake="steady", initial_wake_length=1.0e9), "memory limit"),
+])
+def test_estimate_refuses_the_inputs_of_a_march(kwargs, match):
+    """Regression: the time-response estimate accepted inputs that the march refuses."""
+    for estimate_only in (True, False):
+        with pytest.raises(InputError, match=match):
+            vt.time_response(*_inputs(), n_steps=2, estimate_only=estimate_only, **kwargs)
+
+
+def test_estimate_accepts_callables_without_calling_them():
+    wing, fc, st = _inputs()
+    wing.controls = [vt.ControlSurface(name="flap", eta_start=0.0, eta_end=1.0, hinge_x_c=0.75, deflection=0.0)]
+    work = vt.time_response(wing, fc, st, n_steps=2, estimate_only=True,
+                            motion={"pitch": _never_called, "z": np.zeros(3)},
+                            controls={"flap": _never_called}, gust=lambda points, t: pytest.fail("gust called"))
+    assert work > 0
+
+
 @pytest.mark.parametrize("solve, kwargs", [
     (vt.dynamic_derivatives, {}), (vt.time_response, dict(n_steps=1)), (vt.indicial_response, dict(kind="gust")),
 ])

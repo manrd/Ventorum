@@ -82,6 +82,9 @@ from ventorum.unsteady.derivatives import (
 )
 from ventorum.unsteady.gusts import sharp_edged
 from ventorum.unsteady.timedomain import (
+    _check_prescribed_inputs,
+    _check_wake_memory,
+    _resolve_initial_wake,
     _select_time_device,
     _solve_time_rings,
     _validate_initial_wake_args,
@@ -975,7 +978,9 @@ def time_response(
         moment about the moving reference point. Default False.
     estimate_only : bool, optional
         Return the agent work estimate in equivalent kernel pair evaluations
-        [-]. Skip the solves and the evaluation of motion, controls and gust.
+        [-] without a solve. Check *motion*, *controls*, *gust* and the wake
+        memory limit as the march does, but do not call a callable or check
+        the ground clearance of the flight path.
     progress : bool or callable, optional
         Call ``progress(completed, total)`` after each step. Exclude the
         initial sample at 0 s. True prints and flushes one line on stderr
@@ -1025,6 +1030,14 @@ def time_response(
     if estimate_only:
         from ventorum.agent.tools import _time_march_work
 
+        # Refuse the inputs that the march refuses before its first step,
+        # without a call to a motion, control or gust callable.
+        _check_prescribed_inputs(lattice, motion=motion, controls=controls, gust=gust, n_pts=n_steps_val + 1)
+        _, n_initial_wake, _ = _resolve_initial_wake(
+            initial_wake, initial_wake_length, c_ref=float(ac.c_ref), b_ref=float(ac.b_ref),
+            dx_w=float(condition.V_inf) * dt_eff,
+        )
+        _check_wake_memory(n_initial_wake + n_steps_val, int(lattice.n_strips), dt_eff, gust is not None)
         sett.n_chord = int(lattice.n_chord)
         return _time_march_work(
             ac, sett, condition, n_steps=n_steps_val, t_end_s=None, dt_s=dt_eff,

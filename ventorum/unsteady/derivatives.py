@@ -752,7 +752,7 @@ def _build_unsteady_trust(
     r_max = float(np.max(dx_te_ratio))
     if r_min < DX_TE_RATIO_MIN or r_max > DX_TE_RATIO_MAX:
         ratio_note = (
-            f"Note: trailing-edge panel length ratio dx_TE/dx_w spans [{r_min:.3f}, {r_max:.3f}], "
+            f"Warning: trailing-edge panel length ratio dx_TE/dx_w spans [{r_min:.3f}, {r_max:.3f}], "
             f"outside [{DX_TE_RATIO_MIN:g}, {DX_TE_RATIO_MAX:g}]. All strips share one wake time step "
             "dt = dx_w / V_inf; strong taper causes local phase-step mismatch at the trailing edge."
         )
