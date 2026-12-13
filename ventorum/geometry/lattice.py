@@ -2896,6 +2896,13 @@ def _build_lattice(
         # of f times the deflection of each physical control of that name.
         # Two controls can share a name with different built deflections.
         built: dict[str, np.ndarray] = {}
+        # Only mixed commands need a separate mean baseline [rad]. For
+        # the other names it is the strip coefficient times one deflection.
+        deflections: dict[str, set[float]] = {}
+        for info in control_info:
+            deflections.setdefault(info["name"], set()).add(info["deflection_rad"])
+        strip_built = {name: np.zeros(n_strips) for name, values in deflections.items()
+                       if len(values) > 1}
         edge_hinge = np.asarray(strip_edge_hinge_all, dtype=float)
         far_hinge = np.repeat(hinge_of[:, None], 2, axis=1)
         for s in range(n_strips):
@@ -2940,6 +2947,8 @@ def _build_lattice(
                 if c.name not in strip_coef:
                     strip_coef[c.name] = np.zeros(n_strips)
                 strip_coef[c.name][s] += weight
+                if c.name in strip_built:
+                    strip_built[c.name][s] += weight * c.deflection
             d_f = strip_angle[s]
             # Turn all chordwise points of this strip together. The former
             # panel loop used these same fractions and arithmetic order.
@@ -3017,6 +3026,8 @@ def _build_lattice(
                           "hinge_coverage": hinge_coverage,
                           "hinge_x_c": np.asarray(strip_flap_nominal_all, dtype=float),
                           "hinge_off": hinge_off}
+            if strip_built:
+                flap_field["strip_built"] = strip_built
             if has_transition_seal:
                 flap_field.update(edge_hinge=edge_hinge, far_hinge=far_hinge)
 

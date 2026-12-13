@@ -51,15 +51,27 @@ def _control_join_branches(aircraft: Any, lattice: Any, settings: Any,
         return
     from ventorum.solvers.factory import make_solver, resolve_solver_type
 
+    # The strip mean can turn the control point about a blended hinge
+    # even if the only moving edge uses the control's own hinge. Use the
+    # same geometric fraction as the production builder for this test.
+    hinge_cp = field["hinge"]
+    if "edge_hinge" in field:
+        left, right = field["edge_hinge"].T
+        hinge_cp = left + lattice.cp_frac * (right - left)
     candidates = set()
     for entry in lattice.control_info:
         name = entry["name"]
-        if entry["deflection_rad"] != 0.0 or name not in field["coef"]:
+        if entry["deflection_rad"] != 0.0:
             continue
         surface = next(s for s in lattice.surfaces if s.name == entry["surface"])
         strips = surface.strips
-        moving = np.any(field["coef"][name][strips] != 0.0, axis=1)
-        if np.any(moving & (field["hinge"][strips] != entry["hinge_x_c_eff"])):
+        hinge = entry["hinge_x_c_eff"]
+        if name in field["coef"]:
+            moving = np.any(field["coef"][name][strips] != 0.0, axis=1)
+            if np.any(moving & (field["hinge"][strips] != hinge)):
+                candidates.add(name)
+        mean = field["strip_coef"].get(name)
+        if mean is not None and np.any((mean[strips] != 0.0) & (hinge_cp[strips] != hinge)):
             candidates.add(name)
     for name in sorted(candidates):
         active = aircraft.clone()

@@ -45,6 +45,31 @@ def gpu_device():
         yield
 
 
+def test_control_reference_resolves_small_slope():
+    """Recover a small slope [1/rad] under a large cubic term and a constant offset."""
+    from ventorum.sensitivity.check import _control_ladder
+
+    slope = 8e-6
+    steps = []
+
+    def values(x):
+        steps.append(abs(x))
+        return {"Cm": 0.2 + x * (slope + x**2 * (0.5 + x**2))}
+
+    eps = np.finfo(float).eps
+    fd = _control_ladder(values, [0.0], ("Cm",), eps, 1e-6, 0)["Cm"]
+    assert max(steps) > 1e-4
+    step, ref, est, rnd = min(fd, key=lambda c: max(c[2], c[3]) / abs(c[1]))
+    assert abs(ref - slope) <= 1e-7 * slope
+    assert max(est, rnd) <= 1e-7 * abs(ref)
+    assert rnd >= 6.6 * eps * 0.2 / step
+
+    # No larger probe fits when the command is close to the limit [rad].
+    steps.clear()
+    _control_ladder(values, [np.radians(30) - 1.1e-4], ("Cm",), eps, 1e-6, 0)
+    assert max(steps) == 1e-4
+
+
 def _linear_section() -> vt.LinearAirfoil:
     return vt.LinearAirfoil(
         name="GradSec", a0=2.0 * np.pi, alpha_L0=np.radians(-2.0), Cd0=0.008, Cm0=-0.05)

@@ -10,8 +10,14 @@ import ventorum as vt
 from ventorum import gpu
 from ventorum.aero.loads import leg_force_rules, leg_segments
 from ventorum.geometry.lattice import build_lattice
+from ventorum.unsteady.harmonic import _HarmonicRingSystem
 from ventorum.unsteady.rings import build_ring_lattice
-from ventorum.unsteady.timedomain import _build_control_rig, _compute_flap_velocities, _deform_body_geometry
+from ventorum.unsteady.timedomain import (
+    _build_control_rig,
+    _build_dynamic_control_rig,
+    _compute_flap_velocities,
+    _deform_body_geometry,
+)
 
 pytestmark = pytest.mark.filterwarnings("ignore::RuntimeWarning")
 
@@ -125,6 +131,63 @@ def test_transition_control_loads_match_builder(device):
     built = vt.time_response(_sealed_controls(outer=0.15), CONDITION, settings, n_steps=2)
     for name in ("CL", "CD", "CY", "Cl", "Cm", "Cn"):
         np.testing.assert_allclose(getattr(commanded, name), getattr(built, name), rtol=1e-12, atol=1e-13)
+
+
+def test_shared_command_keeps_each_signed_baseline():
+    """Cancel opposite gains at the left join without losing the built turn [rad]."""
+    def build(inner, outer):
+        ac = _sealed_controls(inner, outer)
+        controls = ac.surfaces[0].controls
+        controls[1].name = controls[0].name
+        controls[1].symmetric = False
+        return build_lattice(ac, SETTINGS, n_chord=4)
+
+    lat = build(0.08, -0.04)
+    rings = build_ring_lattice(lat)
+    normal = leg_force_rules(lat)[0]
+    dynamic, _ = _build_dynamic_control_rig(lat, rings, normal, ["inner"], 3)
+    dd, rate = dynamic.edges_for_values({"inner": 0.03}, {"inner": 0.02})
+    time = np.arange(3, dtype=float)
+    sampled, _, _ = _build_control_rig(lat, rings, normal, {"inner": 0.01 + 0.02 * time}, time, 1.0)
+    np.testing.assert_allclose(dd, sampled.dd_edges[1], rtol=0, atol=1e-15)
+    np.testing.assert_allclose(rate, sampled.rate_edges[1], rtol=0, atol=1e-15)
+    increments, _, _ = _build_control_rig(
+        lat, rings, normal, {"inner": np.full(3, 0.03)}, time, 1.0, increments=True,
+    )
+    for rig, turns, target in ((dynamic, dd, build(0.03, 0.03)),
+                               (increments, increments.dd_edges[0], build(0.11, -0.01))):
+        moved = _deform_body_geometry(rig, lat, rings, turns)
+        for i, expected in ((0, target.a), (1, target.b), (2, target.cp), (3, target.normal_bc)):
+            np.testing.assert_allclose(moved[i], expected, rtol=1e-12, atol=1e-13)
+
+
+def test_harmonic_join_matches_steady_derivatives(device):
+    """Differentiate the built normals [-] and points [m] on a tapered wing."""
+    ac = _sealed_controls(0.05, -0.03, shape="2412")
+    wing = ac.surfaces[0]
+    wing.sections[1].chord = 0.55
+    wing.sweep_le = 0.2
+    wing.controls[1].symmetric = False
+    ac.compute_reference_values()
+    settings = vt.SolverSettings(n_panels=5, n_chord=10)
+    lat = build_lattice(ac, settings, n_chord=10)
+    system = _HarmonicRingSystem(lat, CONDITION, S_ref=ac.S_ref, b_ref=ac.b_ref, c_ref=ac.c_ref,
+                                 ref_point=ac.ref_point, controls=("outer",))
+    assert system.device == device
+    mode = system._flap_modes["outer"]
+    h = 1e-5  # rad
+
+    def shifted(offset):
+        copy = ac.clone()
+        copy.set_deflection("outer", -0.03 + offset)
+        return build_lattice(copy, settings, n_chord=10)
+
+    plus, minus = shifted(h), shifted(-h)
+    dn = (plus.normal_bc - minus.normal_bc) / (2 * h)
+    velocity = (plus.cp - minus.cp) / (2 * h)
+    np.testing.assert_allclose(mode.rhs_onset, -dn @ system.V_0, rtol=1e-8, atol=1e-10)
+    np.testing.assert_allclose(mode.rhs_rate_coeff, np.sum(velocity * lat.normal_bc, axis=1),
+                               rtol=1e-8, atol=1e-10)
 
 
 @pytest.mark.parametrize("shape", [None, "2412"])

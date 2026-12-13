@@ -846,7 +846,6 @@ class _HarmonicRingSystem:
         rings = self.rings
         n_p = rings.n_panels
         n_s = rings.n_strips
-        n_c = rings.n_chord
         time_probe = np.array([0.0, 1.0], dtype=np.float64)
 
         for cname in self.control_names:
@@ -862,7 +861,7 @@ class _HarmonicRingSystem:
                 self._flap_modes[cname] = _FlapModeState(
                     name=cname,
                     rig=None,
-                    unit_edges=np.zeros((n_s, 2), dtype=np.float64),
+                    unit_edges=np.zeros((n_s, 3), dtype=np.float64),
                     rhs_onset=np.zeros(n_p, dtype=np.float64),
                     rhs_rate_coeff=np.zeros(n_p, dtype=np.float64),
                     v_load_unit=np.zeros_like(self.P_load),
@@ -884,12 +883,13 @@ class _HarmonicRingSystem:
                 s = st_map.strip
                 c_l = float(unit_edges[s, 0])
                 c_r = float(unit_edges[s, 1])
-                c_f = c_l + st_map.f_cp * (c_r - c_l)
+                c_f = float(unit_edges[s, 2])
                 if c_f != 0.0:
-                    p0 = s * n_c
-                    p_aft = slice(p0 + st_map.k_hinge, p0 + n_c)
+                    # The blended hinge at the control point can cross
+                    # a panel boundary. Use the steady normal mask.
+                    p_aft = st_map.normal_rot_panels
                     dn_bc[p_aft] = cross3(
-                        np.broadcast_to((c_f * st_map.ax_f)[None, :], (n_c - st_map.k_hinge, 3)),
+                        np.broadcast_to((c_f * st_map.ax_f)[None, :], (p_aft.size, 3)),
                         rings.normal_bc[p_aft],
                     )
                 if c_l != 0.0:
