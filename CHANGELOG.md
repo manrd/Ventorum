@@ -77,6 +77,7 @@ a minor version can change a public interface.
 - Report completed frequencies and time steps of long unsteady solves through a callback or a flushed line on stderr (`progress=`).
 - Show a trailing-edge panel to wake row length ratio outside [0.8, 1.25] in the trust warnings of unsteady results.
 
+- `AirfoilShape.problems()` gives advisory notes for irregular leading-edge spacing, curvature sign changes and slope jumps, a reversal of x near the nose (in the surface-order note), and local oscillation of the mean line (with its ratio to the limit), so a bad coordinate file is seen before a polar sweep.
 - Add optional elliptic bodies to aircraft geometry, copies and JSON.
   The new `ventorum.bodies` package computes isolated loads, ground clearance
   and geometry inputs for parasite drag. Solver totals still cover the lifting

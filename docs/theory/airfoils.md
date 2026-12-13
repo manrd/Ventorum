@@ -44,11 +44,11 @@ the tool works with:
   maximum raises an error instead of a silent fallback. `repanel` and
   `repanel_cosine` put a node at this point.
 
-On a clean section the stored point and the minimum-x point agree. On a
-deflected section they can differ: the trailing-edge midpoint moves, so
-the farthest point moves up the nose. The flap tools therefore split the
-surfaces at the farthest point and accept a short run of decreasing x
-forward of the hinge.
+The farthest point has minimum x in the normalized frame. A rotation
+can change the point of minimum x in the input frame. A flap deflection
+can also move the trailing-edge midpoint and thus the farthest point.
+The flap tools split the surfaces at the farthest point and accept a
+short run of decreasing x forward of the hinge.
 
 The paneling functions accept coordinates in any consistent length
 unit. A physical wing section uses m. A unit section uses chord units.
@@ -74,18 +74,19 @@ same points to the written precision.
 
 ## Geometry checks
 
-`problems` lists the defects of a shape and is empty when the shape is
-good:
+`problems()` lists hard defects and advisory notes. A section can pass
+`validate()` and still have notes. Only four defects cause
+`AirfoilGeometryError` during validation. These are fewer than 10 points,
+consecutive points at most 1e-12 chord units apart, clockwise order
+and self-intersection of the closed polygon.
 
-- fewer than 10 points;
-- repeated consecutive points (distance below 1e-12 chord units);
-- clockwise order (negative signed area);
-- self-intersection of the polygon (segment pair test on the closed ring, the trailing-edge edge included; edges that cross or touch fail);
-- a surface whose x is not monotonic (a note, not an error).
-
-`validate` raises `AirfoilGeometryError` when any hard defect is
-present. The non-monotonic x notes do not raise, because a real
-section can have a locally vertical tangent near the leading edge.
+The notes identify decreasing surface x, irregular panel spacing,
+changes in curvature sign, isolated slope jumps at the nose and
+oscillations of the mean line. A rotated section can have decreasing
+x on one surface of a smooth nose. A flap hinge can change the slope
+of the mean line by design. Check the original points before you
+redistribute them. See {doc}`airfoil_geometry` for the limits, their
+basis and the work of Campbell (1992) and Li and Krist (2008).
 
 ## NACA thickness distribution
 
