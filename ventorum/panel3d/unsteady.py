@@ -17,7 +17,7 @@ import numpy as np
 from ventorum.aero.system import freestream_direction, lift_direction, side_direction
 from ventorum.airfoil import airfoil
 from ventorum.core.datatypes import Aircraft, FlightCondition, SolverSettings
-from ventorum.core.errors import InputError
+from ventorum.core.errors import InputError, ValidityError
 from ventorum.panel3d.post import compute_surface_velocity_and_cp, surface_gradient
 from ventorum.panel3d.solver import PanelSolver
 from ventorum.solvers.panel3d import _build_geometry
@@ -69,6 +69,7 @@ class _PanelStepper:
         the extent of the single starting row for a steady start.
     condition : FlightCondition
         Mean speed [m/s], density [kg/m^3], alpha and beta [rad].
+        Use mach=None or mach=0 for incompressible flow.
     dt : float
         Positive uniform time step [s].
     strip_area : numpy.ndarray, optional
@@ -97,6 +98,11 @@ class _PanelStepper:
             raise InputError("Use a full CPU mesh with Morino Kutta and one starting panel per strip.")
         if condition.h is not None or condition.p or condition.q or condition.r:
             raise InputError("Use free air and supply the body motion to advance().")
+        if condition.mach is not None and float(condition.mach) > 0.0:
+            raise ValidityError(
+                "The 3D panel method does not support compressibility (mach > 0): it has no "
+                "Prandtl-Glauert correction. Use solver='vlm' for a compressible case, or mach=None."
+            )
         for name, value in (("dt", dt), ("V_inf", condition.V_inf), ("rho", condition.rho),
                             ("S_ref", solver.S_ref), ("b_ref", solver.b_ref), ("c_ref", solver.c_ref)):
             if not np.isfinite(value) or value <= 0:

@@ -155,6 +155,10 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The GPU nonlinear lifting line uses the circulation lift and slope of a polar that has both lift definitions, as the CPU does; it used the pressure lift (1.6 % lower CL on the test wing).
+- The free-flight trim moment is transferred to the centre of gravity with the near-field drag in all cases, so it no longer depends on the aircraft reference point when profile drag is off.
+- A linear section next to a tabulated section gives its analytic lift to both the pressure and the circulation channel, so the blend keeps the circulation curve.
+- The private unsteady 3D panel stepper refuses a positive Mach number before the factorization, as the steady panel solver does.
 - The two-variable viscous lattice coupling uses the clean control points for the second mode in both the section and the lattice, after Mukherjee and Gopalarathnam (2006); on flapped strips the lattice used the turned points, which added an onset change with no matching section term. The section chord at the control station is the projection of the clean edge vectors on the strip chord axis, so the linear identity holds to round-off on twisted wings (it held to about 1e-4).
 - Continue installation with Numba and numpy if compiler setup or the Cython kernel build fails.
 - Add the repository root to the pytest search path so tests can import `validation` from another folder.

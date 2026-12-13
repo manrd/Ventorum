@@ -341,7 +341,7 @@ def test_results_without_rates_are_unchanged(case):
 #: near-field Cn_r is a small difference of near-field pressure drag
 #: terms, so only a loose agreement is expected. On the 16 x 16 mesh, with
 #: the least-squares node values of the surface gradient: CY_r -0.003067
-#: against -0.002886; near-field Cn_r -0.002537 against -0.001702 (+49 %,
+#: against -0.002886; near-field Cn_r -0.002538 against -0.001702 (+49 %,
 #: the known limit below: the first upper leading-edge panel row of a
 #: 16-panel cosine chord is too slow, see the theory manual envelope);
 #: far-field Cn_r (from Cn_trefftz) -0.001962 against the lattice
@@ -368,7 +368,7 @@ def _rate_matrix(aircraft, condition, settings, step=0.01):
 @pytest.mark.slow
 @pytest.mark.xfail(strict=True, reason=(
     "Known limit: since the least-squares node values of the 3D panel surface "
-    "gradient, the 3D panel Cn_r is -0.002537 against the lattice -0.001702 "
+    "gradient, the 3D panel Cn_r is -0.002538 against the lattice -0.001702 "
     "(+49 %, outside the 25 % tolerance). With the previous inverse-distance "
     "node values it was -0.001557. CY_r still agrees. The cause is under study."))
 def test_yaw_rate_derivatives_agree_with_the_vortex_lattice():

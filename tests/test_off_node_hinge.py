@@ -113,7 +113,7 @@ def test_off_node_hinge_follows_on_node_hinge():
     on = np.array([float(_totals(_wing([_flap(0.75, 10.0, span)]), ns).CL) for ns in _SPANS])
     # The spread of CL (2 %) comes from the flap side edges, which do not
     # fall on strip edges; it is the same for both hinges. Their difference
-    # changes by less than 0.1 % of CL (formerly 0.53 to 1.08 against 0.48
+    # changes by less than 0.15 % of CL (formerly 0.53 to 1.08 against 0.48
     # to 0.49). The smooth camber slope of the mean line on the last
     # chordwise panel moves the 24-strip difference: the spread is 0.13 %
     # of CL (0.088 % before the smooth slope). Owner decision (2026-12-12):
