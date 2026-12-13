@@ -432,6 +432,9 @@ def _control_maps(aircraft: Any, lattice: Any, xi: np.ndarray, names: list[str],
     coef = np.zeros((strips.size, 2, len(names)))
     for name, arr in field["coef"].items():
         coef[:, :, index[name]] = np.asarray(arr)[strips]
+    strip_coef = np.zeros((strips.size, len(names)))
+    for name, arr in field["strip_coef"].items():
+        strip_coef[:, index[name]] = arr[strips]
     panels, pstrip = [], []
     for row, k in enumerate(strips):
         # The mesh builder turns the panels whose leading node is the hinge
@@ -459,6 +462,8 @@ def _control_maps(aircraft: Any, lattice: Any, xi: np.ndarray, names: list[str],
              "far_hinge": _t(np.asarray(field.get("far_hinge", np.repeat(field["hinge"][:, None], 2, axis=1)))[strips]),
              "angle0": _t(np.asarray(field["angle"], dtype=float)[strips]),
              "coef": torch.as_tensor(coef, dtype=dtype, device=device),
+             "strip_angle0": _t(field["strip_angle"][strips]),
+             "strip_coef": _t(strip_coef),
              "far": _t(_far_nodes(field, strips), True),
              "panels": _t(panels, True), "panel_strip": _t(pstrip, True)}
     return None, chord

@@ -197,22 +197,20 @@ def test_flap_and_aileron_on_6409():
     assert float(both.Cl) < -0.01
 
 
-# Results of the code before the change (CL, CDi, Cm, CY, Cl, Cn) at 24
-# spanwise panels and alpha 2 deg. A clean cambered wing and a symmetric
-# wing with a flap do not have an edge where the fix applies, so the
-# results stay the same. rtol 1e-10 and an absolute floor of 1e-12 accept
-# other BLAS builds (CI).
+# CL, CDi, Cm, CY, Cl and Cn at 24 spanwise panels and alpha 2 deg.
+# The flapped wings use the cubic stations and area mean of the join.
+# rtol 1e-10 and an absolute floor of 1e-12 accept other BLAS builds.
 # The clean cambered values use the smooth mean line in the reference frame.
 _STORED = {
     "clean_2412": ("2412", (), (0.3344556066165876, 0.0046235159416986955, -0.12837040226555546,
                                 -4.028020043991498e-19, 2.2749069257240066e-18, 2.3283303116834397e-19)),
     "clean_6409": ("6409", (), (0.677072950636956, 0.019066573024321617, -0.30539497779156183,
                                 -1.2084060131974492e-18, 1.7116331657636917e-17, 1.128455322382872e-18)),
-    "flap_0012": ("0012", ("flap",), (0.3021835647263291, 0.0047381579972962055, -0.10544650849510419,
-                                      -8.732621579747192e-20, -1.3333474064076837e-18, 2.858246416027368e-20)),
+    "flap_0012": ("0012", ("flap",), (0.3119124659270927, 0.005429513304865736, -0.11016350631095473,
+                                      -1.3138268502862894e-19, 2.3340094659202687e-18, -1.4509417491553022e-19)),
     "flap_aileron_0012": ("0012", ("flap", "aileron"),
-                          (0.3026449283185084, 0.008478667932783063, -0.10563274302283415,
-                           0.000800473196709901, -0.04464131186976753, -0.0007321139529711561)),
+                          (0.3119432063974749, 0.009302719642906333, -0.11024763083546066,
+                           0.000779136350598463, -0.04485334718492962, -0.0007420878158456014)),
 }
 
 

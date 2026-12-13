@@ -364,15 +364,29 @@ def test_neutral_aileron_seal_is_continuous(case):
     np.testing.assert_allclose([left, right], central, rtol=1e-4, atol=max(1e-6, 1e-13 / step))
 
 
-# Use the smooth mean line in the reference frame for the control cases.
+def test_two_gap_strips_share_the_hinge_of_the_join():
+    """The cubic moves the common edge of the gap strips into the aileron join."""
+    ac, _ = _case("light")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        lat = build_lattice(ac, _settings("light", 40, 16, True), n_chord=16)
+    field = lat.geom_cache["flap_field"]
+    for j in (17, 63):
+        assert field["hinge"][j - 1] != field["hinge"][j]
+        assert field["angle"][j, 0] != 0.0
+        assert field["edge_hinge"][j - 1, 1] == field["edge_hinge"][j, 0] == 0.75
+        np.testing.assert_allclose(lat.te_right[j - 1], lat.te_left[j], rtol=0, atol=1e-14)
+
+
+# Use the smooth mean line and the strip mean of each control join.
 _PRESERVED = {
-    "resolved": [0.7392353001610561, 0.02460791479471021, -0.009731717052401233,
-                 -0.2826732193022717, -2.4478508177989582e-05],
+    "resolved": [0.7390537401233148, 0.02459687506964232, -0.009732824355146899,
+                 -0.2826199743886792, -2.4612851536870914e-05],
     # The neutral edge between different hinges uses the fixed mean hinge.
-    "neutral": [0.7392199172471632, 0.024741245701074385, -1.521128986928584e-17,
-                -0.2836643595938763, -1.1557459968264835e-18],
-    "single": [0.7415079464094604, 0.024877883257094363, 9.68955760073546e-18,
-               -0.2842051859445017, -6.602610120580297e-19],
+    "neutral": [0.7330538189292393, 0.024441831931825343, -1.600161982164166e-17,
+                -0.2807680793052087, 1.3106057135469775e-19],
+    "single": [0.7347041722167201, 0.024548567682127063, -1.1980886429564627e-17,
+               -0.28115707599495565, 1.153019011419986e-18],
 }
 
 

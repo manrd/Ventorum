@@ -244,7 +244,9 @@ def _panel_hinge_reference(res, shape):
                 hinge[:, 2] += camber * np.linalg.norm(te - le, axis=1)
                 axis = hinge[1] - hinge[0]
                 axis /= np.linalg.norm(axis)
-                moment += float(np.sum(cross3(lat.force_points[aft] - hinge.mean(axis=0), forces[aft]) @ axis))
+                # The common strip runs from 3/7 to 4/7. Each control covers half.
+                fraction = 0.5 if abs(abs(lat.eta[s]) - 0.5) < 1e-12 else 1.0
+                moment += fraction * float(np.sum(cross3(lat.force_points[aft] - hinge.mean(axis=0), forces[aft]) @ axis))
             reference[info["name"], side] = moment
     return reference
 
@@ -385,7 +387,8 @@ def test_shared_strip_touching_controls_deflected_order_independent(hinges):
             H_r = lat.le_right[s] + (h / h_stored) * (H_r0 - lat.le_right[s])
             ax = (H_r - H_l) / np.linalg.norm(H_r - H_l)
             mid = 0.5 * (H_l + H_r)
-            H_direct += float(np.sum(cross3(P_all[fp] - mid, F_all[fp]) @ ax))
+            fraction = 0.5 if abs(lat.eta[s] - 0.5) < 1e-12 else 1.0
+            H_direct += fraction * float(np.sum(cross3(P_all[fp] - mid, F_all[fp]) @ ax))
         np.testing.assert_allclose(m12[(info["name"], "right")].H, H_direct, rtol=1e-13, atol=1e-13)
 
     # Kink-free 4-control case where mid_a (h=0.6) and mid_b (h=0.8) share only one strip.

@@ -38,14 +38,13 @@ _N_CHORD = 4
 #: Spanwise panel counts of the convergence checks [-].
 _SPANS = (16, 24, 48, 80)
 #: Largest CL spread over the spanwise panel counts, as a fraction of CL at
-#: the finest mesh [-]. With the hinge on a node the spread is 0.85 % (flap
-#: from 0 to 0.5 semi-span, 10 deg) and 0.06 % (zero deflection).
+#: the finest mesh [-].
 _SPREAD_TOL = 0.01
 
-# CL with the smooth mean line at 16, 24, 48 and 80 spanwise panels:
+# CL with the smooth mean line and control join at 16, 24, 48 and 80 spanwise panels.
 # NACA 2412 wing, flap from 0 to 0.5 semi-span with the hinge on a node
 # (0.75 chord), 10 deg, alpha 2 deg, CPU. rtol 1e-10 accepts other BLAS builds.
-_ON_NODE_CL = (0.5793260389765987, 0.5840725719043316, 0.5842949150341464, 0.5840682253638392)
+_ON_NODE_CL = (0.584672930294251, 0.5845294913967907, 0.5844100880804771, 0.5843635290566368)
 # CL, CDi, Cm, CY, Cl, Cn of the clean NACA 2412 wing (24 panels) with the smooth mean line.
 _CLEAN = (0.3344556066165876, 0.0046235159416986955, -0.12837040226555546,
           -4.028020043991498e-19, 2.2749069257240066e-18, 2.3283303116834397e-19)
@@ -111,19 +110,33 @@ def test_off_node_hinge_follows_on_node_hinge():
     span = (0.1, 0.4)
     off = np.array([float(_totals(_wing([_flap(0.7, 10.0, span)]), ns).CL) for ns in _SPANS])
     on = np.array([float(_totals(_wing([_flap(0.75, 10.0, span)]), ns).CL) for ns in _SPANS])
-    # The spread of CL (2 %) comes from the flap side edges, which do not
-    # fall on strip edges; it is the same for both hinges. Their difference
-    # changes by less than 0.1 % of CL (formerly 0.53 to 1.08 against 0.48
-    # to 0.49). The smooth camber slope of the mean line on the last
-    # chordwise panel moves the 24-strip difference: the spread is 0.13 %
-    # of CL (0.088 % before the smooth slope). Owner decision (2026-12-12):
-    # allow 0.15 % here; the part-span control-edge rule is a separate study.
+    # The smooth station shift and strip mean reduce the spread of the
+    # lift difference below 0.10 % of CL with the smooth mean-line slope.
     diff = off - on
-    assert np.ptp(diff) < 1.5e-3 * abs(off[-1]), (off, on)
+    assert np.ptp(diff) < 1.0e-3 * abs(off[-1]), (off, on)
+
+
+@pytest.mark.parametrize("hinge", [0.70, 0.75])
+def test_control_edge_refinement(hinge):
+    """Bound the range and adjacent changes of CL, Cm, CDi and H [N m]."""
+    wing = _wing([_flap(hinge, span=(0.1, 0.4))])
+    cond = vt.FlightCondition(V_inf=30.0, alpha=np.radians(2.0))
+    values = []
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        for n in range(16, 41):
+            st = vt.SolverSettings(n_panels=n, n_chord=_N_CHORD)
+            res = vt.VortexLatticeSolver().solve(wing, cond, st)
+            t = res.totals
+            values.append([t.CL, t.Cm, t.CDi, vt.hinge_moments(res)[0].H])
+    spread = np.ptp(values, axis=0)
+    step = np.max(np.abs(np.diff(values, axis=0)), axis=0)
+    assert np.all(spread < [0.0022, 0.001, 0.00015, 0.25]), spread
+    assert np.all(step < [0.0022, 0.001, 0.00015, 0.085]), step
 
 
 def test_on_node_hinge_and_clean_wing_unchanged():
-    """A hinge on a node and a clean wing give the results of the code before the change."""
+    """Check the root flap with the new join and the unchanged clean wing."""
     cl = [float(_totals(_wing([_flap(0.75)]), ns).CL) for ns in _SPANS]
     np.testing.assert_allclose(cl, _ON_NODE_CL, rtol=1e-10, atol=0.0)
     t = _totals(_wing(), 24)
@@ -346,7 +359,7 @@ def test_kernel_parity(h, backend):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("h", [None, 0.2])
-@pytest.mark.parametrize("precision,tol", [("float64", 1e-11), ("float32", 1e-5)])
+@pytest.mark.parametrize("precision,tol", [("float64", 1e-12), ("float32", 1e-5)])
 def test_gpu_parity(h, precision, tol):
     """The GPU pipeline agrees with the CPU solve on a lattice with a common node set."""
     if not gpu.available():
@@ -361,6 +374,10 @@ def test_gpu_parity(h, precision, tol):
         gpu.set_precision(precision)
         res = vt.VortexLatticeSolver().solve(wing, cond, st)
     assert res.details["device"] == "gpu"
+    for key in ("cp", "normal_bc"):
+        np.testing.assert_array_equal(getattr(res.details["lattice"], key), getattr(ref.details["lattice"], key))
+    g = ref.details["gamma"]
+    np.testing.assert_allclose(res.details["gamma"], g, rtol=0, atol=max(tol * np.max(abs(g)), 1e-14))
     for name in ("CL", "CDi", "Cm", "CY", "Cl", "Cn"):
         a, b = getattr(ref.totals, name), getattr(res.totals, name)
         assert abs(a - b) <= max(tol * abs(a), 1e-13), name

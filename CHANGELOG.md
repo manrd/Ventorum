@@ -88,6 +88,13 @@ a minor version can change a public interface.
 
 ### Changed
 
+- Smooth the spanwise station shifts at chordwise vortex-lattice controls.
+  Use the area mean of the sealed join for the control point and its normal.
+  This reduces changes in lift and hinge moment between nearby strip counts.
+  The control adjoint uses the same weights. If a control cuts a strip,
+  hinge loads and their normalization use the covered width when the grid
+  resolves the hinge. Regenerate node displacements for the new stations.
+
 - Performance: reuse displaced-tail scalar quadrature across harmonic motions and identical
   filaments. Keep the numpy reference, add a parallel Numba kernel, and reuse the CUDA
   complex128 integrals. On the measured 512-ring wing and tail case with four frequencies,
