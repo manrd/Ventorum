@@ -147,6 +147,27 @@ Ventorum-3DP adds notes or warnings to `totals.trust` for specific aerodynamic a
 * **Dihedral break**: a dihedral break of more than 5 deg inside a surface (a gull wing) gets a note: the strip lift peak at the break grows with refinement, so use the integrated loads.
 * **Self-intersection**: with `panel_scale_root_thickness=False` the solver also counts the self-intersections of the mesh and refuses a surface that passes through itself or its mirror image. With the default scaling the solver skips this count to save time; call `ventorum.panel3d.mesh.check_mesh` on the mesh to run it.
 
+### Resolve the pressure at a rounded nose
+
+For local pressure, use cosine chord spacing. Fit three complete panels on each side
+between the nose and a point one nose radius aft. With the standard section coordinates,
+the starting counts per side are 76 for NACA 0006, 51 for NACA 0009, 38 for NACA 0012 and 37 for NACA 2412.
+Keep a higher count if you already use one. The default stays at 40.
+The [mesh rule and convergence table](../theory/panel3d.md#chordwise-resolution-of-a-rounded-nose)
+give the calculation for other sections.
+
+The trust note gives the largest starting count for the rounded sections when that count
+exceeds the default. The swept-root warning also gives this guidance.
+The count applies to cosine spacing. Uniform spacing can leave the first pressure sample
+well aft of the nose. The rule does not apply to a sharp edge.
+
+1. Increase `n_chord`. Compare $C_p$ at the same span fraction and local $x/c$ on the same side.
+2. On a swept wing, check the span spacing separately. If the leading edge moves more than
+   five nose radii across half the root strip, use cosine span spacing or increase `n_panels`
+   to narrow that strip. Compare the pressure again at the same positions.
+3. Check lift, pitching moment and induced drag separately. Their trust score does not
+   bound the local pressure error.
+
 ### Estimate the chordwise error
 
 The constant-strength panels give a lift that is low by about $(55 \text{ to } 85)/n_\text{chord}$ percent at a trailing edge with a finite angle for $t/c$ from 6 to 24 %. At the default `n_chord` of 40 the rule gives a lift 1.4 to 2.1 % low. The Richardson extrapolation in `n_chord` estimates this error for your wing. Run the mesh convergence study and read its chordwise direction:

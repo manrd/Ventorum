@@ -64,6 +64,7 @@ a minor version can change a public interface.
   "+0.000 %" on every platform.
 
 ### Added
+- The 3D panel trust notes give the chordwise count per side that puts three cosine panels within the fitted nose radius (76 for NACA 0006, 51 for 0009, 38 for 0012) when the mesh has fewer, so that thin sections get a resolved nose pressure; the default spacing and all results do not change.
 - The spanwise mesh-convergence study checks its reference level against the trend of the finest levels and says when the reference is a possible outlier, instead of advising more refinement.
 - The mesh-convergence study reports the chordwise counts it holds fixed and warns when they are below the solver guidance; it is a spanwise study only.
 - The mesh-convergence study accepts lateral coefficients and their sideslip derivatives as targets (Python API).

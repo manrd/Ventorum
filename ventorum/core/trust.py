@@ -1674,6 +1674,20 @@ def surface_has_adjacent_deflected_controls(surface: LiftingSurface) -> bool:
     return False
 
 
+@functools.lru_cache(maxsize=64)
+def _fitted_nose_radius(shape: tuple[int, ...], points: bytes) -> float:
+    """Reuse the fitted radius [-] for equal float64 section coordinates [-]."""
+    from ventorum.panel3d.mesh import section_nose_radius
+
+    return section_nose_radius(np.frombuffer(points, dtype=float).reshape(shape))
+
+
+def _panel3d_nose_radius(coords: np.ndarray) -> float:
+    """Key the radius [-] by the input values so that edits invalidate the fit."""
+    points = np.asarray(coords, dtype=float)
+    return _fitted_nose_radius(points.shape, points.tobytes())
+
+
 def panel3d_root_nose_offset(surface: LiftingSurface, mesh: PanelMesh, component: int,
                              coords: np.ndarray) -> float:
     """Return the leading-edge offset across half of the root strip in nose radii [-].
@@ -1700,8 +1714,6 @@ def panel3d_root_nose_offset(surface: LiftingSurface, mesh: PanelMesh, component
         The ratio [-]. It is 0 if the surface has no root on the symmetry
         plane, and infinite for a nose radius of zero.
     """
-    from ventorum.panel3d.mesh import section_nose_radius
-
     if not getattr(surface, "is_symmetric", False) or mesh.strip is None:
         return 0.0
     surf = (np.asarray(mesh.component) == component) & (np.asarray(mesh.kind) == "surface")
@@ -1731,20 +1743,29 @@ def panel3d_root_nose_offset(surface: LiftingSurface, mesh: PanelMesh, component
         offset = 0.5 * abs(float(pts[outer, 0].min() - pts[inner, 0].min()))
     if offset == 0.0:
         return 0.0
-    radius = section_nose_radius(coords) * float(np.ptp(pts[inner, 0]))
+    radius = _panel3d_nose_radius(coords) * float(np.ptp(pts[inner, 0]))
     return offset / radius if radius > 0.0 else math.inf
 
 
 def panel3d_swept_nose_notes(surfaces: Sequence[LiftingSurface], mesh: PanelMesh,
-                             section_coords: Sequence[Sequence[np.ndarray]]) -> list[str]:
-    """Return one note if a swept root strip is wide compared with the nose radius.
+                             section_coords: Sequence[Sequence[np.ndarray]],
+                             n_chord: int | None = None) -> list[str]:
+    """Give local Cp guidance for thin sections and wide swept root strips.
+
+    Katz and Plotkin (2001, chapter 11) use full cosine spacing. Maskew
+    (1987, NASA CR-4023, figure 22) compares panel densities on a thin
+    swept wing. Ventorum fits three complete intervals inside one nose
+    radius. The third node is at x/c = sin(3 pi / (2 n_chord))**2.
+    Give the starting count when it exceeds the chordwise count of the
+    mesh (40 when the count is not given), also on an unswept wing.
 
     At a swept symmetry root, the panel centres on both sides of the plane
     lie aft of the nose nodes of the root strip. Extrapolation to these
     nodes can give a false suction peak. Directional differences on the
     first rows leave the pressure aft of those rows unchanged. Keep the
     note whenever :func:`panel3d_root_nose_offset` exceeds
-    ``PANEL3D_ROOT_NOSE_OFFSET_RATIO``.
+    ``PANEL3D_ROOT_NOSE_OFFSET_RATIO``. Include the count in this note
+    also for a thick section.
 
     Parameters
     ----------
@@ -1755,26 +1776,50 @@ def panel3d_swept_nose_notes(surfaces: Sequence[LiftingSurface], mesh: PanelMesh
     section_coords : sequence of sequence of numpy.ndarray
         Section coordinates of each surface in the order of its sections,
         chord units [-].
+    n_chord : int or None, optional
+        Chordwise panels per side of the mesh [-]. The count advice appears
+        only when the needed count exceeds it. None means the default 40.
 
     Returns
     -------
     list of str
         The local pressure note, or an empty list.
     """
+    from ventorum.panel3d.mesh import _NOSE_RADIUS_STEP
+
     worst = 0.0
+    count = 0
     for i, surface in enumerate(surfaces):
         root = int(np.argmin([s.y_frac for s in surface.sections]))
         ratio = panel3d_root_nose_offset(surface, mesh, i, section_coords[i][root])
         worst = max(worst, ratio)
-    if worst <= PANEL3D_ROOT_NOSE_OFFSET_RATIO:
+        for coords in section_coords[i]:
+            radius = _panel3d_nose_radius(coords)
+            # A sharp wedge also gives a small positive estimate. Do not
+            # infer a count for a radius shorter than the sampling step.
+            if radius >= _NOSE_RADIUS_STEP:
+                angle = math.asin(math.sqrt(min(radius, 1.0)))
+                count = max(count, math.ceil(1.5 * math.pi / angle))
+    wide = worst > PANEL3D_ROOT_NOSE_OFFSET_RATIO
+    used = 40 if n_chord is None else int(n_chord)
+    if not wide and count <= used:
         return []
+    note = ""
+    if wide:
+        note = (
+            f"Swept leading edge at the root. Across half of the first strip the leading edge moves by "
+            f"{worst:.3g} nose radii (limit {PANEL3D_ROOT_NOSE_OFFSET_RATIO:g}). The first resolved nose rows "
+            "at the root use directional differences. Rows aft of them can still have large Cp errors. "
+            "Use a narrower root strip, for example the default cosine span spacing. "
+        )
+    if count:
+        note += (
+            f"For nose Cp on rounded sections, start with cosine chord spacing and n_chord >= {count} "
+            "per side to fit three panels within one nose radius. "
+        )
     return [
-        f"Swept leading edge at the root. Across half of the first strip the leading edge moves by "
-        f"{worst:.3g} nose radii (limit {PANEL3D_ROOT_NOSE_OFFSET_RATIO:g}). The first resolved nose rows "
-        "at the root use directional differences. Rows aft of them can still have large Cp errors. "
-        "The predicted error covers integrated loads only. Use a narrower root strip, for example "
-        "the default cosine span spacing. "
-        "Compare Cp at the same position on the same side of the wing."
+        note + "The predicted error covers integrated loads only. "
+        "Refine the mesh and compare Cp at the same position on the same side of the wing."
     ]
 
 

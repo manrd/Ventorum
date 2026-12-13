@@ -455,6 +455,146 @@ def _root_note(wing: LiftingSurface, ns: int, nc: int = 36) -> list[str]:
     return panel3d_swept_nose_notes([wing], mesh, [coords])
 
 
+@pytest.mark.parametrize("section", ["0006", "0009", "0012", "2412"])
+def test_nose_panel_count_from_radius(section):
+    """Fit three complete cosine intervals in one radius on each side of the section."""
+    wing = _straight_wing(semi_span=2.5)
+    for sec in wing.sections:
+        sec.shape = section
+    radius = section_nose_radius(airfoil(section).coords)
+    # Find the first count that puts the third node at or ahead of the limit.
+    count = next(n for n in range(3, 120) if 0.5 * (1.0 - np.cos(3 * np.pi / n)) <= radius)
+    notes = _root_note(wing, 6, nc=40)
+    if section in ("0012", "2412"):
+        assert count <= 40
+        assert notes == []
+    else:
+        assert count > 40
+        assert len(notes) == 1
+        assert f"n_chord >= {count} " in notes[0]
+        assert "Swept leading edge" not in notes[0]
+
+    wing.spacing = "uniform"
+    wing.sweep_le = np.radians(45.)
+    swept = _root_note(wing, 6)
+    assert len(swept) == 1
+    assert "narrower root strip" in swept[0]
+    assert "cosine chord" in swept[0] and f"n_chord >= {count} " in swept[0]
+    assert "three" in swept[0] and "nose radius" in swept[0]
+
+
+def test_nose_count_uses_the_smallest_input_radius():
+    """Use the input coordinates, including a thin tip with a different chord [m]."""
+    wing = _straight_wing()
+    wing.sections[1].chord = 0.4
+    wing.sections[1].shape = airfoil("0006", n_points=21).coords
+    notes = _root_note(wing, 6)
+    assert len(notes) == 1 and "n_chord >= 77 " in notes[0]
+    wing.sections[1].shape[:, 1] *= 2.
+    assert _root_note(wing, 6) == []
+    wing.sections[1].shape = np.array([[1., 0.], [0.5, 0.05], [0., 0.], [0.5, -0.05], [1., 0.]])
+    # A straight wedge has no rounded nose to which the count applies.
+    assert not any("n_chord >=" in note for note in _root_note(wing, 6))
+    wing.sections[0].shape = wing.sections[1].shape
+    wing.sweep_le = np.radians(45.)
+    notes = _root_note(wing, 6)
+    assert len(notes) == 1 and "narrower root strip" in notes[0] and "n_chord >=" not in notes[0]
+
+
+@pytest.mark.parametrize("spacing", ["cosine", "uniform"])
+def test_nose_count_is_a_reference_for_refinement(spacing):
+    """Give the same cosine starting count on a finer mesh and on a uniform mesh."""
+    wing = _straight_wing()
+    coords = [airfoil("0009").coords, airfoil("0012").coords]
+    mesh = mesh_lifting_surface(wing, coords, n_span=6, n_chord=76, chord_spacing=spacing, half=True)
+    notes = panel3d_swept_nose_notes([wing], mesh, [coords])
+    assert len(notes) == 1
+    assert "cosine chord spacing" in notes[0] and "n_chord >= 51 " in notes[0]
+    assert "Refine" in notes[0] and "Cp" in notes[0]
+
+
+def test_thin_nose_fixed_probes():
+    """Check the unswept NACA 0006 at fixed x/c and span fraction on both sides."""
+    from ventorum.panel3d.solver import PanelSolver
+
+    wing = _straight_wing(semi_span=2.5)
+    cond = FlightCondition(V_inf=30., alpha=np.radians(4.))
+    probes = np.sqrt([.001, .002, .003, .005, .0075, .01, .015, .02, .03, .05, .075, .1])
+    values = []
+    for n in (36, 76, 128):
+        mesh = mesh_lifting_surface(wing, airfoil("0006").coords, n_span=6, n_chord=n, half=True)
+        solver = PanelSolver(mesh, backend="numba", ref_point=np.array([.25, 0., 0.]))
+        result = solver.solve(cond)
+        cp = []
+        for side in (1, -1):
+            root = (mesh.kind == "surface") & (mesh.strip == 0) & (mesh.side == side)
+            x = np.sqrt(solver.centroids[root, 0])
+            assert x[0] < probes[0] and probes[-1] < x[-1]
+            cp.extend(np.interp(probes, x, result.cp[root]))
+        values.append((np.array(cp), result.CL, result.Cm, result.CDi_trefftz))
+    for coarse, advised, fine in zip(*values, strict=True):
+        assert np.linalg.norm(advised - fine) < np.linalg.norm(coarse - fine)
+
+
+@pytest.mark.parametrize("section", ["0006", "0012", "2412"])
+def test_nose_guidance_preserves_default_solution(section, monkeypatch):
+    """Keep the same mesh, pressures, loads and score with or without the advice."""
+    import ventorum.solvers.panel3d as p3
+
+    wing = _straight_wing(semi_span=2.5)
+    for sec in wing.sections:
+        sec.shape = section
+    cond = FlightCondition(V_inf=30., alpha=np.radians(4.))
+    settings = SolverSettings(n_panels=6, panel_backend="numba", panel_cache=False)
+    result = make_solver("panel3d").solve(wing, cond, settings)
+    assert result.details["panel"]["n_chord"] == 40
+    assert result.details["panel"]["chord_spacing"] == "cosine"
+    notes = [s for s in result.details["notes"] if "n_chord >=" in s]
+    assert len(notes) == int(section == "0006")
+    assert all(note in result.totals.trust.warnings for note in notes)
+
+    monkeypatch.setattr(p3, "panel3d_swept_nose_notes", lambda *args, **kwargs: [])
+    baseline = make_solver("panel3d").solve(wing, cond, settings)
+    np.testing.assert_array_equal(result.details["cp"], baseline.details["cp"])
+    for name in ("CL", "Cm", "CDi"):
+        assert getattr(result.totals, name) == getattr(baseline.totals, name)
+    actual, ref = result.totals.trust, baseline.totals.trust
+    assert (actual.score, actual.rating, actual.factors) == (ref.score, ref.rating, ref.factors)
+    if not notes:
+        assert actual.warnings == ref.warnings
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision,tol", [("float64", 1e-10), ("float32", 1e-5)])
+def test_thin_nose_gpu(precision, tol, monkeypatch):
+    """Compare the thin swept wing on the CPU and GPU with the same chordwise count."""
+    from ventorum import gpu
+
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or not gpu.has_kernels("panel3d"):
+        pytest.skip("The CUDA panel kernels are not available.")
+    monkeypatch.setattr(gpu, "get_precision", lambda: precision)
+    wing = _straight_wing(semi_span=2.5)
+    wing.sweep_le = np.radians(45.)
+    for sec in wing.sections:
+        sec.shape = "0006"
+    cond = FlightCondition(V_inf=30., alpha=np.radians(4.))
+
+    def solve(backend):
+        settings = SolverSettings(n_panels=6, n_chord=36, panel_backend=backend, panel_cache=False)
+        return make_solver("panel3d").solve(wing, cond, settings)
+
+    cpu, cuda = solve("numba"), solve("gpu")
+    assert cuda.details["dispatch"]["backend"] == "gpu"
+    assert cuda.details["dispatch"]["precision"] == precision
+    notes = [s for s in cpu.totals.trust.warnings if "n_chord >= 76 " in s]
+    assert len(notes) == 1 and notes[0] in cuda.totals.trust.warnings
+    for name in ("cp", "CL", "Cm", "CDi_trefftz"):
+        ref = np.asarray(getattr(cpu.details["panel_result"], name))
+        value = getattr(cuda.details["panel_result"], name)
+        assert np.max(np.abs(value - ref)) <= max(1e-14, tol * np.max(np.abs(ref))), name
+
+
 def test_swept_root_note_uses_the_nose_on_a_tilted_station():
     """The point farthest from the root can be at maximum thickness."""
     wing = _straight_wing(dihedral_deg=8., semi_span=2.5)
@@ -559,3 +699,19 @@ def test_adjacent_deflected_controls_trust_note():
         res = vt.analyze(_wing_with_controls((0.0, 0.4, 10.0, True), (0.5, 1.0, 5.0, False)),
                          condition=cond, settings=settings)
     assert PANEL3D_ADJACENT_CONTROLS_NOTE not in res.totals.trust.warnings
+
+
+def test_thin_nose_count_advice_follows_the_mesh_count():
+    """The count advice appears only when the mesh has fewer chordwise panels than needed."""
+    from ventorum.airfoil import airfoil
+    from ventorum.core.trust import panel3d_swept_nose_notes
+    from ventorum.panel3d.mesh import mesh_lifting_surface
+
+    coords = airfoil("0006").coords
+    wing = vt.LiftingSurface(name="w", semi_span=2.5, sections=[vt.WingSection(0.0, 1.0, shape=airfoil("0006")),
+                                                               vt.WingSection(1.0, 1.0, shape=airfoil("0006"))])
+    mesh = mesh_lifting_surface(wing, [coords, coords], n_span=8, n_chord=40)
+    coarse = panel3d_swept_nose_notes([wing], mesh, [[coords, coords]], n_chord=40)
+    fine = panel3d_swept_nose_notes([wing], mesh, [[coords, coords]], n_chord=96)
+    assert coarse and "n_chord >=" in coarse[0]
+    assert not fine

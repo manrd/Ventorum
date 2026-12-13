@@ -178,6 +178,60 @@ These geometric tests are Ventorum choices.
 The control builder inserts the hinge before deflection and keeps its corner.
 The trailing-edge closure follows resampling.
 
+### Chordwise resolution of a rounded nose
+
+Flat panels need closer spacing where the surface turns rapidly.
+See [J. L. Hess (1990)](https://doi.org/10.1146/annurev.fl.22.010190.001351) for a review of panel methods.
+[B. Maskew (1987), NASA CR-4023, figure 22](https://ntrs.nasa.gov/api/citations/19900004884/downloads/19900004884.pdf)
+shows how the local panel density affects pressure near the leading edge of a thin swept wing.
+The full cosine spacing of [J. Katz and A. Plotkin (2001), chapter 11](https://www.cambridge.org/core/books/lowspeed-aerodynamics/077FAF851C4582F1B7593809752C44AE)
+puts node $j$ at $x_j/c=\sin^2(j\pi/(2n))$ for $n$ panels per side.
+
+Let $r=r_{\mathrm{LE}}/c$ be the fitted radius in chord units.
+Ventorum uses the three rows of the swept-root gradient as a guide to the local mesh density.
+For a refinement study, fit **three complete chordwise intervals per side** within one radius.
+This is a Ventorum choice. It puts even the aft end of the third interval inside the radius,
+whereas the gradient uses the midpoint of each root edge and a radius from the mesh.
+The lowest cosine count that gives $x_3/c \le r$ is
+
+$$n_*=\left\lceil\frac{3\pi}{2\arcsin\sqrt{\min(r,1)}}\right\rceil.$$
+
+The trust note uses the largest count from the input sections.
+It omits radii below the fit distance of 0.001 chord because a sharp wedge can give such an estimate.
+It gives the count when it exceeds the default of 40 or when the swept-root offset warning applies.
+The advice depends on the geometry. It stays visible during refinement.
+It changes neither the mesh nor the score for integrated loads.
+
+#### Chordwise refinement at fixed probes
+
+The wing has a chord of 1 m, a semi-span of 2.5 m and 16 cosine strips per semi-span.
+The free stream is 30 m/s at 4 and 10 deg incidence. The sections have 161 input points.
+The calculation uses the Morino condition and the root quarter chord for the moment.
+At the centre of the first strip, interpolate $C_p$ linearly in $\sqrt{x/c}$ between panel centres
+on each side. Use local $x/c$ of 0.001, 0.002, 0.003, 0.005, 0.0075, 0.01, 0.015, 0.02, 0.03, 0.05, 0.075 and 0.1.
+
+All differences use 160 cosine panels per side at the same span resolution as the reference.
+The Cp columns give the RMS difference over both sides, all probes and both incidences.
+The last three columns give the largest absolute changes over the two incidences
+from $n_*$ to 160 panels. Induced drag comes from the Trefftz plane.
+
+| NACA | Sweep (deg) | $r$ | $n_*$ | Cp at 40 | Cp at $n_*$ | Cp at 128 | $\Delta C_L$ | $\Delta C_m$ | $\Delta C_{Di}$ |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 0006 | 0 | 0.00386 | 76 | 0.3266 | 0.0730 | 0.0124 | 0.001937 | 0.000674 | 0.000202 |
+| 0006 | 45 | 0.00386 | 76 | 0.1002 | 0.0808 | 0.0509 | 0.001877 | 0.002670 | 0.000172 |
+| 0009 | 0 | 0.00869 | 51 | 0.1769 | 0.1108 | 0.0040 | 0.004383 | 0.001403 | 0.000462 |
+| 0009 | 45 | 0.00869 | 51 | 0.0675 | 0.0697 | 0.0314 | 0.004365 | 0.006242 | 0.000412 |
+| 0012 | 0 | 0.01544 | 38 | 0.1237 | 0.1352 | 0.0030 | 0.007563 | 0.002263 | 0.000802 |
+| 0012 | 45 | 0.01544 | 38 | 0.0333 | 0.0357 | 0.0066 | 0.007671 | 0.010955 | 0.000742 |
+| 2412 | 0 | 0.01624 | 37 | 0.0943 | 0.1080 | 0.0352 | 0.011509 | 0.003602 | 0.001526 |
+| 2412 | 45 | 0.01624 | 37 | 0.0641 | 0.0660 | 0.0189 | 0.011166 | 0.016193 | 0.001335 |
+
+The reference still has discretization error. The geometric count starts a convergence check.
+For example, the swept NACA 0009 has a slightly larger pressure difference at the recommended
+count than at the default. Further refinement reduces that difference.
+On a swept wing, check the root strip width separately. A change in chordwise count can move
+a fixed probe between rows with different gradient reconstructions.
+
 ### Finite (blunt) Trailing Edge
 
 The mesh builder closes an open trailing edge by default (`trailing_edge="close"` of `mesh_lifting_surface`). With the trailing-edge gap $g$ (in chord units) of a section, the upper and the lower ordinates move toward the mid point of the gap:
