@@ -385,7 +385,13 @@ def _wide_root_solvers(kutta, precision, ns, sweep):
 @pytest.mark.parametrize("kutta", ["morino", "pressure"])
 @pytest.mark.parametrize("precision,tol", [("float64", 1e-12), ("float32", 1e-5)])
 def test_wide_root_gpu_post(kutta, precision, tol, ns, sweep):
-    """Use common unit solutions to isolate the surface pressure and velocity calculations."""
+    """Check the returned pressures and velocities against the returned doublets.
+
+    The Morino case rebuilds them from the GPU unit solutions. The pressure
+    Kutta case rebuilds them from the returned doublets with the body gradient
+    on all panels outside the trailing-edge pairs, and checks the pressure jump
+    on the pairs.
+    """
     cpu, cuda, cond = _wide_root_solvers(kutta, precision, ns, sweep)
     mesh = cpu.mesh
     for key in ("indptr", "indices", "data"):
@@ -393,31 +399,28 @@ def test_wide_root_gpu_post(kutta, precision, tol, ns, sweep):
     result = cuda.solve(cond)
     assert result.kutta_converged
     assert np.all(result.cp[_root(mesh)] > -1.)
-    cfg, = cuda._configs.values()
+    keep = np.ones(len(result.cp), dtype=bool)
     if kutta == "morino":
         # Morino differentiates the unit solutions before it combines them.
         # The returned float32 doublets already include the final rounding.
+        cfg, = cuda._configs.values()
         mu = cpu._full_unit_mu(cfg.unit_mu) @ cpu._condition_coeffs(cond)
         np.testing.assert_allclose(result.mu, mu[:len(mesh.panels)], rtol=tol, atol=tol)
-        geom = cpu._full_geom
-        grad = surface_gradient(cpu._grad_op, mu)
-        onset = cpu._condition_velocity(cond, geom.centroid)
-        velocity, cp = compute_surface_velocity_and_cp(onset, geom.normal, grad, cond.V_inf)
     else:
-        # Give the CPU only the two linear solve outputs. Repeat the pressure
-        # iteration because the body gradient alone omits the edge potential
-        # from the wake correction.
-        common = cpu._new_config(*cpu._config_key(cond, None))
-        common.unit_mu = cfg.unit_mu
-        common.pressure_wake["sym"] = cfg.pressure_wake["sym"]
-        reference = cpu._evaluate_pressure_result(common, cond)
-        assert reference.kutta_converged
-        # Both backends use the same edge fit. Check its pressure jump too.
+        # The edge potential of the pressure Kutta condition changes only
+        # the gradient on the trailing-edge pairs. This correction is host
+        # code that both backends share. Rebuild all other panels from the
+        # returned doublets with the body gradient only.
+        mu = np.tile(result.mu, 2)
         up, lo = mesh.wake_edges[:, :2].T
+        keep[mesh.wake_edges[:, :2].ravel()] = False
         assert np.max(np.abs(result.cp[up] - result.cp[lo])) < 1e-6
-        velocity, cp = reference.velocity, reference.cp
+    geom = cpu._full_geom
+    grad = surface_gradient(cpu._grad_op, mu)
+    onset = cpu._condition_velocity(cond, geom.centroid)
+    velocity, cp = compute_surface_velocity_and_cp(onset, geom.normal, grad, cond.V_inf)
     for ref, actual in ((cp, result.cp), (velocity, result.velocity)):
-        ref = ref[:len(actual)]
+        ref, actual = ref[:len(actual)][keep], actual[keep]
         assert np.max(np.abs(actual - ref)) <= tol * np.max(np.abs(ref))
 
 
@@ -432,7 +435,7 @@ def test_wide_root_gpu_post(kutta, precision, tol, ns, sweep):
     )),
 ])
 def test_wide_root_pressure_solve(precision, tol, ns, sweep):
-    """Compare the public pressure Kutta results from independent solves."""
+    """Compare the pressures and velocities of independent CPU and GPU pressure Kutta solves."""
     cpu, cuda, cond = _wide_root_solvers("pressure", precision, ns, sweep)
     reference = cpu.solve(cond)
     result = cuda.solve(cond)
@@ -442,6 +445,8 @@ def test_wide_root_pressure_solve(precision, tol, ns, sweep):
         # Measure the symmetric unit system with the wake in its edge columns.
         # Each dense solve has a round-off scale of n * eps / 2. Use twice
         # this scale times cond_2(A) as a regression bound for the two solves.
+        # This is not a rigorous bound for the surface gradients. On the
+        # 6-strip mesh the margin is about 4. Check it at the GPU gate.
         cfg, = cpu._configs.values()
         cpu._config_strips(cfg)
         body, _ = cpu._body_system("sym")
