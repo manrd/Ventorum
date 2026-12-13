@@ -145,7 +145,7 @@ def _chordwise_notes(lattice: VortexLattice) -> list[str]:
                 f"Use at least {CONTROL_MIN_AUTO_N_CHORD} to resolve the camber moment. "
                 "The lattice replaces the polar Cm0 with the moment of the panel loads."
             )
-        if shaped or surface.index in controls:
+        if not lattice.fixed_control_points and (shaped or surface.index in controls):
             claf = lattice.a0[strips] / (2.0 * np.pi)
             if np.any((claf < 1.0 - _CLAF_NOTE_DEVIATION) | (claf > 1.0 + _CLAF_NOTE_DEVIATION)):
                 notes.append(

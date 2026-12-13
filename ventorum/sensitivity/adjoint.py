@@ -663,7 +663,10 @@ def _camber_matrices(
     slope = _zeros((n_s, n_chord))
     strip_camber = np.zeros(n_s, dtype=bool)
 
-    claf = np.clip(np.asarray(lattice.a0, dtype=float) / (2.0 * np.pi), 0.2, 2.0)
+    if lattice.fixed_control_points:
+        claf = np.ones(n_s)
+    else:
+        claf = np.clip(np.asarray(lattice.a0, dtype=float) / (2.0 * np.pi), 0.2, 2.0)
     for si, (sf, (_secs, lines, _eta_e)) in enumerate(zip(lattice.surfaces, mean_surfaces)):
         active = all(line is not None for line in lines)
         frame = camber_frames[si]
@@ -876,6 +879,7 @@ def build_reference(
         "device": torch.device(device),
         "dtype": dtype,
         "collocation": collocation,
+        "fixed_control_points": lattice.fixed_control_points,
         "axes": axes,
         "n_strips": n_s,
         "n_panels": n_p,

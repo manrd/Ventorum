@@ -463,6 +463,8 @@ def settings_payload(s: Any, res: SolverResult | None = None) -> dict[str, Any]:
         "wake_alignment": s.wake_alignment,
         "report_condition": bool(getattr(s, "report_condition", False)),
     }
+    if getattr(s, "fixed_control_points", False):
+        out["fixed_control_points"] = True
     device, precision = result_device_precision(res)
     out["device"] = device
     out["precision"] = precision

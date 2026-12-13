@@ -1330,7 +1330,57 @@ def to_panels(lattice, md: dict, g: torch.Tensor, v: torch.Tensor | None) -> tup
 
 
 # --------------------------------------------------------------------------- vortex lattice
+def check_section_ground(matrix: torch.Tensor, rows: torch.Tensor, *, rings: bool = False) -> None:
+    """Test the strip response of a real ground system [1/m] on its device.
+
+    As in :func:`ventorum.aero.section_slope.check_ground`, use the sum of
+    horseshoes or the last ring. Transfer only the reduced matrix for the
+    eigenvalue test.
+    """
+    from ventorum.aero.section_slope import check_feedback
+    from ventorum.core.errors import ValidityError
+
+    ns, nc = rows.shape
+    forcing = rows.new_zeros((ns * nc, ns))
+    i = torch.arange(ns * nc, device=rows.device)
+    forcing[i, i // nc] = rows.flatten()
+    try:
+        u = torch.linalg.solve(matrix.to(_F64), forcing).reshape(ns, nc, ns)
+    except torch.linalg.LinAlgError as exc:
+        raise ValidityError("The ground system is singular before the section slope correction.") from exc
+    response = u[:, -1] if rings else u.sum(1)
+    check_feedback(response.cpu().numpy(), torch.finfo(matrix.dtype).eps)
+
+
 def vlm_system(dl: DeviceLattice, md: dict, cs: CaseData, k0: int, k1: int, lattice=None) -> torch.Tensor:
+    """Return the transposed VLM systems [1/m] including the strip correction."""
+    matrix = _vlm_influence(dl, md, cs, k0, k1, lattice)
+    if lattice is None or not lattice.fixed_control_points:
+        return matrix
+    from ventorum.aero.section_slope import steady_rows
+
+    rows = md.get("slope_rows")
+    if rows is None:
+        rows = md["slope_rows"] = _f64(steady_rows(lattice))
+    nc = rows.shape[1]
+    if cs.n_img:
+        # Check the full system, including antisymmetric modes. Transfer
+        # only the reduced response to the host for its eigenvalues.
+        from ventorum.aero.system import make_unknown_map
+
+        full = dl.unknown_map(lattice, make_unknown_map(lattice, False)) if md["symmetric"] else md
+        for j in range(k0, k1):
+            raw = _vlm_influence(dl, full, cs, j, j + 1, lattice)[0] if md["symmetric"] else matrix[j - k0]
+            check_section_ground(raw.T, rows)
+    # The kernels store A[i, j] at [j, i]. Each row couples to all
+    # strengths of its own strip, once, also on a folded lattice.
+    terms = rows.reshape(-1)[md["unknown_panels"]].reshape(-1, nc)
+    ids = torch.arange(md["n"], device=rows.device).reshape(-1, nc)
+    matrix[:, ids[:, :, None], ids[:, None, :]] += terms[:, None, :].to(matrix.dtype)
+    return matrix
+
+
+def _vlm_influence(dl: DeviceLattice, md: dict, cs: CaseData, k0: int, k1: int, lattice=None) -> torch.Tensor:
     """Return the transposed normal-velocity influence matrices (K, n, n) of the vortex lattice for cases k0..k1.
 
     The bound vortices and chordwise legs come from the GPU kernel cache;

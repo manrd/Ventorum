@@ -1567,7 +1567,10 @@ def _solve_condition(
 
     with solve_threads(lattice.n_panels):
         if model == "vlm":
-            A, rhs0, umap = assemble_vlm(lattice, condition, ground, use_sym, wd, ref_point)
+            # Keep the fixed points. The viscous residual supplies its own
+            # incidence correction, so it needs the raw influence matrix.
+            raw = dataclasses.replace(lattice, fixed_control_points=False) if lattice.fixed_control_points else lattice
+            A, rhs0, umap = assemble_vlm(raw, condition, ground, use_sym, wd, ref_point)
         else:
             A, rhs0, umap, _ = _assemble_llt_linear(lattice, condition, ground, use_sym, wd, ref_point)
         lu, factorized = fact.get(A)
@@ -2051,6 +2054,10 @@ def solve_viscous(
     of ground effect). With the default free-stream wake the matrix
     depends on the angle of attack, so a sweep factorizes once per
     condition. The method runs on the CPU.
+
+    On a fixed control point mesh, the viscous coupling uses the same
+    points as the steady lattice. The section polar sets the lift law.
+    The steady linear incidence correction would count the slope twice.
 
     For ``panel3d``, free-air conditions share the fixed panel wake and
     one body factorization. Strip lift comes from surface pressure. The

@@ -115,6 +115,8 @@ from ventorum.unsteady.rings import (
     RingGroundImage,
     RingLattice,
     _ring_pair_cores,
+    _ring_slope_rows,
+    _ring_system,
     build_ring_lattice,
     ground_image_rings,
 )
@@ -1061,6 +1063,9 @@ class _HarmonicRingSystem:
 
         A_steady_g = A_bb_g.clone()
         A_steady_g[:, te_idx_g] += A_bw_steady_g
+        rows = _ring_slope_rows(self.lattice)
+        A_steady_g = _ring_system(A_steady_g, rows, self.ground)
+        A_bb_g = _ring_system(A_bb_g, rows, self.ground)
         lu_Abb_g, piv_Abb_g = torch.linalg.lu_factor(A_bb_g)
         lu_Asteady_g, piv_Asteady_g = torch.linalg.lu_factor(A_steady_g)
 
@@ -1544,6 +1549,17 @@ class _HarmonicRingSystem:
 
         return dA_g.cpu().numpy(), dFM_g.cpu().numpy(), dSL_g.cpu().numpy()
 
+    def _add_flap_slope(
+        self,
+        velocity: np.ndarray,
+        geometry: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    ) -> None:
+        """Include the change in the section tangent in the flap residual [m/s]."""
+        rows = _ring_slope_rows(self.lattice, geometry)
+        if rows is not None:
+            gamma = self.Gamma_0[self.rings.te_indices]
+            velocity += (rows * gamma[:, None]).ravel()
+
     def _flap_steady_state_eval_gpu(
         self,
         fm: _FlapModeState,
@@ -1600,6 +1616,7 @@ class _HarmonicRingSystem:
             ground=self.ground, precision="float64", out_tensor=True,
         )
         v_sys = (a_r @ Gamma_0_g + a_w @ g_te_g).cpu().numpy()
+        self._add_flap_slope(v_sys, (a_d, b_d, cp_d, nbc_d))
 
         (
             P_load_u,
@@ -2060,10 +2077,12 @@ class _HarmonicRingSystem:
                 rings.cp, rings.normal_bc, self.img.te_left, self.img.te_right, self.img.wake_dir, self.rc_wake,
             )
 
-        self.A_bb = A_bb
+        rows = _ring_slope_rows(self.lattice)
         self.A_bw_steady = A_bw_steady
         self.A_steady = A_bb.copy()
         self.A_steady[:, te_idx] += A_bw_steady
+        self.A_steady = _ring_system(self.A_steady, rows, self.ground)
+        self.A_bb = _ring_system(A_bb, rows, self.ground)
         self.lu_Abb = sl.lu_factor(self.A_bb)
         self.lu_Asteady = sl.lu_factor(self.A_steady)
 
@@ -2387,6 +2406,7 @@ class _HarmonicRingSystem:
                 @ self.Gamma_0
                 + steady_wake_normal_influence(cp_d, nbc_d, img_tl, img_tr, img_wd, self.rc_wake) @ g_te
             )
+        self._add_flap_slope(v_sys, (a_d, b_d, cp_d, nbc_d))
 
         (
             P_load_u,

@@ -395,6 +395,10 @@ SETTINGS_PROPS: dict[str, dict[str, Any]] = {
     "wake_alignment": {"type": "string", "enum": ["freestream", "body"],
                        "description": "Wake direction. 'freestream' (default) or 'body' (as in AVL; not "
                                       "allowed in ground effect)."},
+    "fixed_control_points": {"type": "boolean", "default": False,
+                             "description": "Use a strip incidence correction for the section lift slope "
+                                            "in multi-row VLM. Keep the control points at three quarters "
+                                            "of each panel. Ground images can make this model singular."},
     "report_condition": {"type": "boolean", "default": False,
                          "description": "Estimate the 1-norm condition number of the system matrix (LAPACK "
                                         "estimate, a lower bound within about 3x). Default false. Only the "
@@ -1119,7 +1123,12 @@ def parse_spacing(value: Any, where: str = "settings") -> str:
 def parse_settings(spec: Any, where: str = "settings") -> SolverSettings:
     """Parse a strict settings object into :class:`SolverSettings`."""
     d = check_keys({} if spec is None else spec, SETTINGS_PROPS, where)
-    s = SolverSettings()
+    if "fixed_control_points" in d:
+        from ventorum.solvers.vlm_settings import VLMSettings
+
+        s = VLMSettings(fixed_control_points=boolean(d["fixed_control_points"], f"{where}.fixed_control_points"))
+    else:
+        s = SolverSettings()
     if "solver" in d:
         s.solver_type = string(d["solver"], f"{where}.solver", SETTINGS_PROPS["solver"]["enum"])
     if "n_panels" in d:
