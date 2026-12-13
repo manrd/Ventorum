@@ -49,8 +49,8 @@ ALPHA = np.radians(3.0)
 # CL, CD_pressure and Cm include the inverse-distance fit at the trailing
 # edge. The tip cap still uses its original row fit. Its Cp changes
 # because the mesh follows the smooth section between input stations.
-# At 10 deg dihedral the interior Green-Gauss gradient changes CL,
-# pressure drag and Cm. The row fit on the cap stays the same.
+# At 10 deg dihedral the new section geometry between input stations
+# changes CL, pressure drag and Cm. The row fit on the cap stays the same.
 _BASE_0012 = {
     0.0: (
         (0.2511583274234266, 0.00443521712324013, 0.0028201047641297676, -0.06093365221646695,

@@ -352,8 +352,8 @@ def test_gpu_solver_far_field_parity():
 #: per trace node with one core per node from the shortest adjacent strip
 #: (old: 0.008485552032604631 free air, 0.0060317342158080125 ground).
 #: CL and Cm now include the inverse-distance trailing-edge fit.
-#: The stations coincide with the input knots. Restoring Green-Gauss
-#: on interior panels restores CL and Cm. The Trefftz drag is unchanged.
+#: The stations coincide with the input knots, so the smooth section
+#: fit does not change these values.
 _EXACT_STORED = {
     None: (0.4057588947572763, -0.06931171606281748, 0.008485847403669873),
     0.5: (0.4963111766160663, -0.08888453811592091, 0.006032239794437574),

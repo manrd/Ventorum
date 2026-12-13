@@ -235,6 +235,7 @@ __all__ = [
     "combine_wake_cp_frac",
     "mesh_aircraft",
     "mesh_lifting_surface",
+    "section_nose_radius",
 ]
 
 #: Trailing-edge gap over local chord below which the edge counts as sharp.
@@ -248,6 +249,12 @@ _CTRL_TOL = 1e-9
 _NODE_MERGE_REL = 1e-9
 #: Parameter tolerance [-] of segment crossings in the side closure.
 _PARAM_TOL = 1e-9
+#: Smallest change of the secant slope dy/dx [-] at a section corner. A
+#: Ventorum choice: about 0.6 deg. On NACA 4412 with 41 uniform points the
+#: smooth inflection of the lower side gives a change below 0.006.
+_MIN_CORNER_TURN = 1e-2
+#: Distance aft of the nose [chord units] for the nose radius estimate.
+_NOSE_RADIUS_STEP = 1e-3
 #: Half-mesh root edges: |y| below this fraction of the mesh size [-].
 _Y_ROOT_REL = 1e-9
 #: Outward: component volume above this fraction of its size cubed [-].
@@ -461,6 +468,10 @@ def _section_side(side: np.ndarray, target: np.ndarray) -> np.ndarray:
 
     # Compare a turn with its neighbours, or a pair with the two
     # outside neighbours. At an end only one neighbour is available.
+    # A cut also needs a change of the secant slope dy/dx above
+    # _MIN_CORNER_TURN. Near an inflection the neighbours are almost
+    # straight, and a small smooth turn can pass the ratio test.
+    turn = np.abs(np.diff(np.diff(y) / np.diff(x))) > _MIN_CORNER_TURN
     curvature = np.abs(np.diff(np.diff(y) / np.diff(t))) / (t[2:] - t[:-2])
     nearby = np.r_[0., curvature, 0.]
     corners = curvature > 4.0 * np.maximum(np.maximum(nearby[:-2], nearby[2:]), 1e-12)
@@ -475,7 +486,7 @@ def _section_side(side: np.ndarray, target: np.ndarray) -> np.ndarray:
             pairs[0] = False
         corners[:-1] |= pairs
         corners[1:] |= pairs
-    cuts = np.flatnonzero(corners) + 1
+    cuts = np.flatnonzero(corners & turn) + 1
     limits = np.r_[0, cuts, len(t) - 1]
     out = np.empty_like(q)
     for start, end in zip(limits[:-1], limits[1:]):
@@ -497,12 +508,44 @@ def _resample_section(coords: np.ndarray, x_target: np.ndarray) -> tuple[np.ndar
 
     Split at the minimum x of the Selig coordinates. Keep the input
     frame, including any overhang ahead of the nominal nose. A vertical
-    edge or a reversal of x on a side has no single-valued spline.
+    edge or a reversal of x on a side has no single-valued spline. That
+    side keeps the polygon. The other side keeps its fit.
     """
     up, lo = _split_selig(coords)
-    if np.any(np.diff(up[:, 0]) <= 0.) or np.any(np.diff(lo[:, 0]) <= 0.):
-        return _resample_section_linear(coords, x_target)
-    return _section_side(up, x_target), _section_side(lo, x_target)
+    return tuple(
+        np.interp(x_target, side[:, 0], side[:, 1]) if np.any(np.diff(side[:, 0]) <= 0.)
+        else _section_side(side, x_target)
+        for side in (up, lo)
+    )
+
+
+def section_nose_radius(coords: np.ndarray) -> float:
+    """Estimate the leading-edge radius of a section from its fitted sides.
+
+    The half thickness of a rounded nose is approximately
+    ``sqrt(2 r dx)`` at a distance ``dx`` aft of the nose. Evaluate the
+    fitted sides (see :func:`_resample_section`) at ``dx`` equal to
+    ``_NOSE_RADIUS_STEP`` aft of the minimum x and solve for ``r``. For
+    NACA 4-digit sections the result is close to ``1.1019 t**2`` (Abbott
+    and von Doenhoff, 1959, Theory of Wing Sections, section 6.4). A
+    sharp nose gives a small radius.
+
+    Parameters
+    ----------
+    coords : numpy.ndarray
+        Section coordinates in Selig order with shape (N, 2), in chord
+        units [-].
+
+    Returns
+    -------
+    float
+        Leading-edge radius in chord units [-].
+    """
+    up, _ = _split_selig(coords)
+    dx = _NOSE_RADIUS_STEP
+    yu, yl = _resample_section(coords, np.array([up[0, 0] + dx]))
+    half = 0.5 * float(yu[0] - yl[0])
+    return half * half / (2.0 * dx)
 
 
 def _rotate_vecs(v: np.ndarray, axis: np.ndarray, angle: np.ndarray | float) -> np.ndarray:

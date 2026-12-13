@@ -2233,7 +2233,7 @@ class PanelMethodSolver(BaseSolver):
             results: list[SolverResult] = []
             # Mesh convergence and local pressure limits give notes without a penalty.
             convergence_notes = panel3d_convergence_notes(ac.surfaces, int(n_chord))
-            convergence_notes.extend(panel3d_swept_nose_notes(ac.surfaces, mesh, mesh_stats))
+            convergence_notes.extend(panel3d_swept_nose_notes(ac.surfaces, mesh, section_coords_by_surface))
             if solver.wake_length < _WARN_WAKE_SPANS * span:
                 convergence_notes.append(
                     f"The wake length ({solver.wake_length:g} m) is below {_WARN_WAKE_SPANS:g} spans "

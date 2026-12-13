@@ -10,7 +10,7 @@ import pytest
 from ventorum.airfoil import airfoil
 from ventorum.airfoil.naca import naca4_thickness
 from ventorum.core.datatypes import FlightCondition, LiftingSurface, WingSection
-from ventorum.panel3d.mesh import _resample_section, mesh_lifting_surface
+from ventorum.panel3d.mesh import _resample_section, _split_selig, mesh_lifting_surface, section_nose_radius
 from ventorum.panel3d.post import compute_surface_velocity_and_cp, surface_gradient
 from ventorum.panel3d.solver import PanelSolver
 
@@ -94,6 +94,44 @@ def test_blunt_nose_and_repeated_abscissae_keep_the_polygon():
     up, lo = _resample_section(coords, x)
     np.testing.assert_allclose(up, [.01, .03, .05, 0.], atol=1e-14)
     np.testing.assert_allclose(lo, -up, atol=1e-14)
+
+
+def _slope_jumps(coords, k):
+    """Return the relative slope jump [-] of side k at each interior input point."""
+    side = _split_selig(coords)[k]
+    jumps = []
+    for j in range(1, len(side) - 1):
+        h = 1e-7 * min(side[j, 0] - side[j - 1, 0], side[j + 1, 0] - side[j, 0])
+        y = _resample_section(coords, side[j, 0] + h * np.array([-2., -1., 1., 2.]))[k]
+        left, right = (y[1] - y[0]) / h, (y[3] - y[2]) / h
+        jumps.append(abs(left - right) / max(abs(left), abs(right), 1e-3))
+    return np.array(jumps)
+
+
+def test_smooth_inflection_is_not_a_corner():
+    """A small turn near an inflection of a smooth side gives no cut."""
+    coords = airfoil("4412", n_points=41, spacing="uniform").coords
+    for k in (0, 1):
+        assert np.all(_slope_jumps(coords, k) < 1e-3)
+
+
+def test_folded_side_keeps_the_fit_on_the_other_side():
+    """A reversal of x on one side keeps the polygon on that side only."""
+    coords = airfoil("0012").with_flap(0.75, 10.0, hinge_treatment="none").coords
+    up, lo = _split_selig(coords)
+    assert np.all(np.diff(up[:, 0]) > 0.) and np.any(np.diff(lo[:, 0]) <= 0.)
+    x = np.geomspace(1e-6, 0.01, 50)
+    yu, yl = _resample_section(coords, x)
+    np.testing.assert_allclose(yu, naca4_thickness(x, 0.12), rtol=1e-3)
+    np.testing.assert_array_equal(yl, np.interp(x, lo[:, 0], lo[:, 1]))
+
+
+@pytest.mark.parametrize("name,points", [("0006", 25), ("0012", 41), ("0024", 161)])
+def test_nose_radius_of_symmetric_sections(name, points):
+    """Compare with the NACA 4-digit radius 1.1019 t**2 (Abbott and von Doenhoff, 1959)."""
+    t = int(name) / 100.
+    radius = section_nose_radius(airfoil(name, n_points=points).coords)
+    assert radius == pytest.approx(1.1019 * t * t, rel=0.05)
 
 
 def _root(mesh):

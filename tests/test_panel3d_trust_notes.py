@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import math
 import warnings
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -27,10 +26,11 @@ from ventorum.core.trust import (
     PANEL3D_STEEP_ROOT_UNSCALED_WARNING,
     panel3d_convergence_notes,
     panel3d_mesh_checks,
+    panel3d_root_nose_offset,
     panel3d_swept_nose_notes,
     surface_has_adjacent_deflected_controls,
 )
-from ventorum.panel3d.mesh import STEEP_ROOT_DIHEDRAL_DEG, check_mesh, mesh_lifting_surface
+from ventorum.panel3d.mesh import STEEP_ROOT_DIHEDRAL_DEG, mesh_lifting_surface, section_nose_radius
 from ventorum.solvers.factory import make_solver
 
 
@@ -424,14 +424,15 @@ def test_swept_nose_pressure_note(kutta):
     notes = [w for w in trust.warnings if "Swept leading edge" in w]
     assert len(notes) == 1
     note = notes[0]
-    assert "Cp" in note and "root" in note and "spanwise" in note and "chordwise" in note
-    assert "section coordinates" in note
+    assert "Cp" in note and "root" in note and "nose radii" in note and "cosine" in note
+    assert "section coordinates" not in note
     assert note in result.details["notes"]
     assert not any(note in str(w.message) for w in caught)
 
     wing.spacing = "uniform"
-    mesh = mesh_lifting_surface(wing, wing.sections[0].shape, n_chord=36, n_span=6, half=True)
-    assert note in panel3d_swept_nose_notes([wing], mesh, check_mesh(mesh))
+    coords = [airfoil(s.shape).coords for s in wing.sections]
+    mesh = mesh_lifting_surface(wing, coords, n_chord=36, n_span=6, half=True)
+    assert note in panel3d_swept_nose_notes([wing], mesh, [coords])
     assert note not in panel3d_convergence_notes([wing], 36)
     inputs = dict(AR=5.0, CL=0.6, CDi=0.02, solver_type="panel3d", n_chord=36, n_span=22)
     ref = vt.evaluate_aerodynamic_trust(**inputs)
@@ -440,42 +441,51 @@ def test_swept_nose_pressure_note(kutta):
     assert (new.score, new.rating, new.factors) == (ref.score, ref.rating, ref.factors)
 
 
-@pytest.mark.parametrize("metric", ["aspect_ratio", "skew", "warp"])
-def test_swept_nose_note_uses_section_leading_edges(metric):
-    """Use the actual leading edge, including section offsets [m] that override sweep [rad]."""
-    wing = _straight_wing(semi_span=2.5)
-    wing.sections[0].shape = airfoil("0012", n_points=25).coords
-    surfaces = [_straight_wing(), wing, wing]
-    mesh = SimpleNamespace(component=np.array([0, 1, 2, 1, 1]), chord_index=np.array([0, 0, 0, 1, 0]),
-                           kind=np.array(["surface", "surface", "surface", "surface", "tip"]))
-    stats = dict(aspect_ratio=np.ones(5), skew=np.zeros(5), warp=np.zeros(5))
-    stats[metric][:] = 31. if metric == "aspect_ratio" else .9
-    straight = panel3d_swept_nose_notes(surfaces, mesh, stats)
-    assert not any("Swept leading edge" in w for w in straight)
-    wing.sections[1].x_le = 2.5
-    notes = panel3d_swept_nose_notes(surfaces, mesh, stats)
-    assert sum("Swept leading edge" in w for w in notes) == 1
-    wing.sweep_le = np.radians(45.0)
-    wing.sections[1].x_le = 0.0
-    assert panel3d_swept_nose_notes(surfaces, mesh, stats) == straight
-    wing.sections[1].x_le = 2.5
-    stats[metric][1:3] = 1. if metric == "aspect_ratio" else 0.
-    assert panel3d_swept_nose_notes(surfaces, mesh, stats) == []
+def _root_note(wing: LiftingSurface, ns: int, nc: int = 36) -> list[str]:
+    """Return the swept-root notes for the right half mesh of *wing*."""
+    coords = [airfoil(s.shape).coords for s in wing.sections]
+    mesh = mesh_lifting_surface(wing, coords, n_chord=nc, n_span=ns, half=True)
+    return panel3d_swept_nose_notes([wing], mesh, [coords])
 
 
-@pytest.mark.parametrize("points", [25, 161])
-def test_swept_nose_note_depends_on_local_resolution(points):
-    """A smooth section needs the note only when a nose panel has poor shape."""
+def test_swept_root_offset_uses_section_leading_edges():
+    """Use the mesh leading edge [m], also with section offsets that override the sweep [rad]."""
     wing = _straight_wing(semi_span=2.5)
-    wing.sweep_le = np.radians(45.)
-    for section in wing.sections:
-        section.shape = airfoil("0012", n_points=points).coords
-    assert not any("Swept leading edge" in w for w in panel3d_convergence_notes([wing], 36))
-    for ns, warn in ((6, True), (22, False)):
-        settings = SolverSettings(n_panels=ns, n_chord=36, spacing="uniform", panel_backend="numba")
-        res = make_solver("panel3d").solve(wing, FlightCondition(V_inf=30., alpha=0.), settings)
-        for notes in (res.details["notes"], res.totals.trust.warnings):
-            assert sum("Swept leading edge" in w for w in notes) == int(warn)
+    wing.spacing = "uniform"
+    assert _root_note(wing, 6) == []
+    wing.sections[1].x_le = 2.5
+    notes = _root_note(wing, 6)
+    assert len(notes) == 1 and "Swept leading edge at the root" in notes[0]
+    wing.is_symmetric = False
+    assert _root_note(wing, 6) == []
+    wing.is_symmetric = True
+    coords = [airfoil(s.shape).coords for s in wing.sections]
+    mesh = mesh_lifting_surface(wing, coords, n_chord=36, n_span=6, half=True)
+    # Half of the first strip of 2.5/6 m moves the leading edge by 1.25/6 m.
+    radius = section_nose_radius(coords[0])
+    expected = 1.25 / 6.0 / radius
+    assert panel3d_root_nose_offset(wing, mesh, 0, coords[0]) == pytest.approx(expected, rel=1e-9)
+    assert panel3d_root_nose_offset(wing, mesh, 1, coords[0]) == 0.0
+
+
+@pytest.mark.parametrize("sweep,spacing,ns,nc,warn", [
+    (45.0, "uniform", 6, 36, True),
+    (45.0, "uniform", 11, 36, True),
+    (45.0, "uniform", 22, 72, False),
+    (45.0, None, 16, 36, False),
+    (45.0, None, 22, 36, False),
+    (0.0, "uniform", 6, 36, False),
+])
+def test_swept_root_note_depends_on_root_strip_width(sweep, spacing, ns, nc, warn):
+    """Only a root strip that is wide compared with the nose radius needs the note."""
+    wing = _straight_wing(semi_span=2.5)
+    wing.sweep_le = np.radians(sweep)
+    assert not any("Swept leading edge" in w for w in panel3d_convergence_notes([wing], nc))
+    kwargs = {} if spacing is None else {"spacing": spacing}
+    settings = SolverSettings(n_panels=ns, n_chord=nc, panel_backend="numba", **kwargs)
+    res = make_solver("panel3d").solve(wing, FlightCondition(V_inf=30., alpha=0.), settings)
+    for notes in (res.details["notes"], res.totals.trust.warnings):
+        assert sum("Swept leading edge" in w for w in notes) == int(warn)
 
 
 def _wing_with_controls(*controls: tuple[float, float, float, bool]) -> LiftingSurface:

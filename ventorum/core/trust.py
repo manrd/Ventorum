@@ -167,6 +167,14 @@ PANEL3D_PENALTY_WARP = 0.20
 PANEL3D_PENALTY_WATERTIGHT = 0.35
 PANEL3D_PENALTY_NONCONVEX = 0.60
 
+#: Limit [-] of the leading-edge offset across half of a swept root strip,
+#: in root nose radii (:func:`panel3d_root_nose_offset`). A Ventorum choice
+#: from uniform-span NACA 0012 and 0006 wings at 30 and 45 deg sweep and
+#: 6 deg incidence, with 36 and 72 chord panels. At a ratio up to 4.9 the
+#: first root nose panels had Cp of 0.28 or more. At 5.6 the Cp dropped
+#: on some meshes, and at 7.2 and above every mesh had a false suction peak.
+PANEL3D_ROOT_NOSE_OFFSET_RATIO = 5.0
+
 #: Discretization-error indicators of the 3D panel method (calibrated as
 #: above). Near-field pressure drag against far-field Trefftz induced drag:
 #: relative difference ``|CD_nearfield - CDi| / |CDi|`` of the warning and of
@@ -1665,49 +1673,96 @@ def surface_has_adjacent_deflected_controls(surface: LiftingSurface) -> bool:
     return False
 
 
-def _has_swept_leading_edge(surface: LiftingSurface) -> bool:
-    """Check the leading-edge positions [m], including sections that override sweep [rad]."""
-    if all(s.x_le is None for s in surface.sections):
-        return surface.sweep_le != 0.0
+def panel3d_root_nose_offset(surface: LiftingSurface, mesh: PanelMesh, component: int,
+                             coords: np.ndarray) -> float:
+    """Return the leading-edge offset across half of the root strip in nose radii [-].
 
-    from ventorum.geometry.lattice import surface_reference_line
+    The root strip is the surface strip next to the symmetry plane. The
+    offset is half of the x change [m] of the leading edge across that
+    strip. The radius [m] is :func:`ventorum.panel3d.mesh.section_nose_radius`
+    of the root section times the root chord of the mesh.
 
-    x, _, _ = surface_reference_line(surface, np.array([s.y_frac for s in surface.sections]))
-    return bool(np.any(np.diff(x)))
+    Parameters
+    ----------
+    surface : LiftingSurface
+        The surface of the mesh component.
+    mesh : PanelMesh
+        Solver mesh with strip indices.
+    component : int
+        Mesh component index of the surface [-].
+    coords : numpy.ndarray
+        Root section coordinates in Selig order, chord units [-].
+
+    Returns
+    -------
+    float
+        The ratio [-]. It is 0 if the surface has no root on the symmetry
+        plane, and infinite for a nose radius of zero.
+    """
+    from ventorum.panel3d.mesh import section_nose_radius
+
+    if not getattr(surface, "is_symmetric", False) or mesh.strip is None:
+        return 0.0
+    surf = (np.asarray(mesh.component) == component) & (np.asarray(mesh.kind) == "surface")
+    if not np.any(surf):
+        return 0.0
+    panels = np.asarray(mesh.panels)
+    ids = np.flatnonzero(surf)
+    mid_y = np.array([np.mean(np.abs(mesh.nodes[c[c >= 0], 1])) for c in panels[ids]])
+    root = surf & (np.asarray(mesh.strip) == mesh.strip[ids[np.argmin(mid_y)]])
+    used = np.unique(panels[root].ravel())
+    pts = mesh.nodes[used[used >= 0]]
+    ay = np.abs(pts[:, 1])
+    tol = 1e-9 * max(1.0, float(np.max(np.abs(mesh.nodes[:, :2]))))
+    if ay.min() > tol:
+        return 0.0
+    inner = ay <= ay.min() + tol
+    outer = ay >= ay.max() - tol
+    offset = 0.5 * abs(float(pts[outer, 0].min() - pts[inner, 0].min()))
+    if offset == 0.0:
+        return 0.0
+    radius = section_nose_radius(coords) * float(np.ptp(pts[inner, 0]))
+    return offset / radius if radius > 0.0 else math.inf
 
 
-def panel3d_swept_nose_notes(surfaces: Sequence[LiftingSurface], mesh: PanelMesh, stats: dict) -> list[str]:
-    """Return one note if a swept surface has a poor first chordwise panel.
+def panel3d_swept_nose_notes(surfaces: Sequence[LiftingSurface], mesh: PanelMesh,
+                             section_coords: Sequence[Sequence[np.ndarray]]) -> list[str]:
+    """Return one note if a swept root strip is wide compared with the nose radius.
+
+    At a swept symmetry root, the panel centres on both sides of the plane
+    lie aft of the nose nodes of the root strip. Extrapolation to these
+    nodes can give a false suction peak on the first nose panels. The
+    note appears if :func:`panel3d_root_nose_offset` exceeds
+    ``PANEL3D_ROOT_NOSE_OFFSET_RATIO``.
 
     Parameters
     ----------
     surfaces : sequence of LiftingSurface
         Surfaces in mesh component order.
     mesh : PanelMesh
-        Solver mesh with chordwise indices.
-    stats : dict
-        Panel aspect ratio, skew and warp [-] from the mesh check.
+        Solver mesh with strip indices.
+    section_coords : sequence of sequence of numpy.ndarray
+        Section coordinates of each surface in the order of its sections,
+        chord units [-].
 
     Returns
     -------
     list of str
-        The local pressure note, or an empty list if no panel exceeds a limit.
+        The local pressure note, or an empty list.
     """
+    worst = 0.0
     for i, surface in enumerate(surfaces):
-        if not _has_swept_leading_edge(surface):
-            continue
-        nose = (mesh.component == i) & (mesh.kind == "surface") & (mesh.chord_index == 0)
-        if (np.any(stats["aspect_ratio"][nose] > PANEL3D_MAX_ASPECT_RATIO)
-                or np.any(stats["skew"][nose] > PANEL3D_MAX_SKEW)
-                or np.any(stats["warp"][nose] > PANEL3D_MAX_WARP)):
-            return [
-                "Swept leading edge. A nose panel exceeds the limit for aspect ratio, skew or warp. "
-                "The predicted error covers integrated loads only. Check Cp near the nose, especially at the root. "
-                "Check that the section coordinates resolve the nose curvature. "
-                "Refine the spanwise and chordwise meshes separately. Compare Cp at the same "
-                "position on the same side of the wing."
-            ]
-    return []
+        root = int(np.argmin([s.y_frac for s in surface.sections]))
+        worst = max(worst, panel3d_root_nose_offset(surface, mesh, i, section_coords[i][root]))
+    if worst <= PANEL3D_ROOT_NOSE_OFFSET_RATIO:
+        return []
+    return [
+        f"Swept leading edge at the root. Across half of the first strip the leading edge moves aft by "
+        f"{worst:.3g} nose radii (limit {PANEL3D_ROOT_NOSE_OFFSET_RATIO:g}). The first nose panels at the "
+        "root can show a false suction peak. The predicted error covers integrated loads only. "
+        "Check Cp near the nose at the root. Use a narrower root strip, for example cosine spacing. "
+        "Compare Cp at the same position on the same side of the wing."
+    ]
 
 
 def panel3d_convergence_notes(surfaces: Sequence[LiftingSurface] | None, n_chord: int | None) -> list[str]:

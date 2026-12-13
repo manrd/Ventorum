@@ -159,7 +159,8 @@ If two successive segments just after either turn have the same slope in $x$ to 
 the builder uses $x$ to keep the straight face and the finite nose slope.
 This local test cannot always distinguish an intentional corner from a poorly sampled curve.
 With fewer than four points on a side, it keeps the segments on that side.
-For a vertical edge or a reversal in $x$ it keeps the previous polygon interpolation.
+For a vertical edge or a reversal in $x$ on a side, that side keeps the previous polygon interpolation.
+The other side keeps its fit.
 
 On each smooth run a cubic spline gives the knot derivatives.
 The Hermite fit limits each derivative to the interval between zero and three times each adjacent secant slope.
@@ -171,6 +172,8 @@ It also splits at two adjacent knots if both differences exceed the two outside 
 At either end it compares with the one available neighbour.
 At a rounded nose it keeps the first interior knot smooth.
 On a cambered section the sampled minimum can shift the origin of $t$ and give a large first difference.
+A cut also needs a change of the secant slope $dy/dx$ above $10^{-2}$ at the knot.
+Near an inflection of a smooth side the neighbours are almost straight, and a small turn can pass the ratio test.
 These geometric tests are Ventorum choices.
 The control builder inserts the hinge before deflection and keeps its corner.
 The trailing-edge closure follows resampling.
@@ -268,10 +271,19 @@ where $\mathbf{V}_{\text{onset}, t} = \mathbf{V}_{\text{onset}} - (\mathbf{V}_{\
 
 At a swept root the panel centres on both sides of the symmetry plane can lie aft of a corner.
 Extrapolation to that corner can give a false suction peak on a short nose panel.
-The solver adds a note if a first surface panel on a swept component exceeds the limit
-for aspect ratio, skew or warp. The trust score covers integrated loads.
+Let $\Delta x_{\mathrm{LE}}$ be the change of the leading-edge $x$ across the root strip,
+and $r_{\mathrm{LE}}$ the nose radius of the root section times the root chord.
+The mesh builder estimates the radius from the fitted section: the half thickness at $\delta x = 10^{-3}$ chord
+aft of the nose is approximately $\sqrt{2 r_{\mathrm{LE}} \delta x}$ (`section_nose_radius`).
+For NACA 4-digit sections the estimate is within 4 % of $1.1019\,t^2$ (Abbott and von Doenhoff, 1959, section 6.4).
+A sharp nose gives a small radius.
+The solver adds a note if $|\Delta x_{\mathrm{LE}}|/2 > 5\, r_{\mathrm{LE}}$ on a symmetric surface.
+The limit 5 is a Ventorum choice. On uniform-span NACA 0012 and 0006 wings at 30 and 45 deg sweep,
+the first root nose panels had no false suction peak up to a ratio of 4.9 and had one from 7.2.
+The ratio does not change with the chordwise panel count, and the peak can grow when the chord mesh is refined.
+The trust score covers integrated loads.
 Compare pressure at fixed local $x/c$ and span fraction on the same side of the wing.
-Refine the span and chord separately. Check the width of the first strip at the root.
+Use a narrower root strip, for example cosine spacing.
 
 Without body rates, the local pressure coefficient $C_p$ is determined from Bernoulli's equation:
 
