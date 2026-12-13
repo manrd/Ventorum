@@ -125,23 +125,31 @@ viscous-inviscid iterations. The NPARC Alliance recommends monitoring
 the quantities of interest because they can converge at different rates.
 For the simultaneous Newton method of Drela and Giles (1987), Ventorum
 uses the following additional test. Let
-$q=(C_l,C_d,C_m,(x/c)_{tr,u},(x/c)_{tr,l})$. For a full Newton step from
+$q=(C_l,C_d,C_m,(x/c)_{tr,u},(x/c)_{tr,l})$. For the accepted step from
 iterate $k-1$ to $k$, require finite outputs and
 
 ```{math}
-\max_j |q_{j,k} - q_{j,k-1}| < \mathtt{tol}.
+s_k \max_j |q_{j,k} - q_{j,k-1}| < \mathtt{tol}.
 ```
+
+The step scale $s_k$ is 1 for a full Newton step and $1/\lambda$ for a
+Newton step damped by the factor $\lambda$. For a Levenberg-Marquardt
+step, $s_k = \max(1, \|\Delta x_N\| / \|\Delta x\|)$, with the Newton
+correction $\Delta x_N$ and the applied step $\Delta x$. The scale
+extrapolates the change of a short step linearly to the full Newton
+correction.
 
 All five quantities are dimensionless. The absolute limit also applies
 at zero lift and zero moment. Ventorum uses the requested tolerance
 for both tests. The output test uses the same pressure integration,
 wake drag and transition interpolation as the result. The solver checks
-these values only after the residual and structure tests pass. Only a full
-Newton step can confirm convergence. A failed, damped or
-Levenberg-Marquardt step moves the outputs by only a part of the
-correction, so a small change after it is no evidence. A small change
-after a full step measures the stability
-of the last step. It does not prove uniqueness or bound the error in
+these values only after the residual and structure tests pass. A failed
+step cannot confirm convergence. A damped or Levenberg-Marquardt step
+moves the outputs by only a part of the correction, so its change is
+scaled as above. A full Newton step alone would not do: in float32 on
+a GPU, steps near the round-off level are often damped, and five of 18
+cases of `test_batch_cuda` then did not converge. A small scaled change
+measures the stability of the last step. It does not prove uniqueness or bound the error in
 the physical model.
 
 If no attempt meets the tests, the solver returns `converged=False`,

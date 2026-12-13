@@ -193,8 +193,9 @@ a minor version can change a public interface.
   positions before Ventorum-2D accepts a Newton solution. A small
   residual alone could give inconsistent lift near stall. An angle
   that exhausts its attempts returns a failure reason and NaN loads.
-  Only a full Newton step can confirm this test. Converged loads change
-  within the tolerance. On the 284-point review grid the flags do not
+  The change of a damped or Levenberg-Marquardt step is scaled to the
+  full Newton correction, so a short step cannot confirm the test.
+  Converged loads change within the tolerance. On the 284-point review grid the flags do not
   change, and the largest changes are 7.5e-7 in Cl, 1.2e-7 in Cd,
   7.7e-8 in Cm and 1.9e-7 in transition x/c. The final Newton solve
   takes one more iteration at 141 of 250 converged angles. NACA 2412

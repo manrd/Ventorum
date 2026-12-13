@@ -47,8 +47,10 @@ term D m scaled by omega = 1/64 and doubles omega whenever the largest
 residual is below OMEGA_STEP_RESIDUAL, until omega is 1 (continuation in
 the coupling strength). Convergence requires two evaluations at omega = 1
 without a structure change. The largest absolute residual and each change
-in Cl, Cd, Cm and transition x/c across a full Newton step must be below
+in Cl, Cd, Cm and transition x/c across the accepted step must be below
 ``tol`` (output monitoring after P. C. Bavitz 1975 and the NPARC Alliance).
+The change of a damped or Levenberg-Marquardt step is scaled to the full
+Newton correction.
 The residuals are relative (logarithmic
 differences and ratios), except the amplification equation, which is
 absolute in N.
@@ -1792,11 +1794,16 @@ def _early_stop(res, level_min, smallest, no_step, at_one, stall_window, stall_f
 
 
 def _output_change(setup, state, ue, previous):
-    """Measure output changes across one full Newton step on a fixed structure.
+    """Estimate the output changes of one full Newton step on a fixed structure.
 
     P. C. Bavitz (1975, NASA TN D-7718, pp. 10-11) checks lift between
     viscous-inviscid iterations. Apply the NPARC Alliance guidance on
     iterative convergence to all five outputs of interest here.
+
+    A damped or Levenberg-Marquardt step applies only a part of the
+    Newton correction. Its output change is multiplied by the ratio of
+    the Newton correction to the applied step (linear extrapolation to
+    the full correction). A short step then cannot confirm convergence.
 
     Parameters
     ----------
@@ -1807,24 +1814,26 @@ def _output_change(setup, state, ue, previous):
     ue : np.ndarray
         Current edge speeds divided by the free-stream speed [-].
     previous : tuple or None
-        Previous station variables ([m], [m], [-]) and edge speed ratios
-        [-]. None means that no full Newton step at full coupling is available.
+        Previous station variables ([m], [m], [-]), edge speed ratios [-]
+        and the step scale [-], at least 1 (1 for a full Newton step).
+        None means that no accepted step at full coupling is available.
 
     Returns
     -------
     float
         Largest absolute change in Cl, Cd, Cm and both transition positions
-        x/c [-]. Return infinity if the comparison is unavailable.
+        x/c [-], multiplied by the step scale. Return infinity if the
+        comparison is unavailable.
     """
     if previous is None:
         return np.inf
-    x0, ue0 = previous
+    x0, ue0, scale = previous
     with np.errstate(all="ignore"):
         before = case_outputs(setup, replace(state, x=x0), ue0)
         after = case_outputs(setup, state, ue)
         changes = [after[key] - before[key] for key in ("Cl", "Cd", "Cm")]
         changes.extend(np.subtract(after["xtr"], before["xtr"]))
-        largest = np.max(np.abs(changes))
+        largest = scale * np.max(np.abs(changes))
     return float(largest) if np.isfinite(largest) else np.inf
 
 
@@ -2120,7 +2129,7 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
                               f"(largest residual {res[k]:.3e})")
                     if candidate:
                         reason += (f". Largest output change {change:.3e}" if np.isfinite(change)
-                                   else ". No valid output comparison across a full Newton step")
+                                   else ". No valid output comparison across an accepted step")
                     results[i] = NewtonResult(states[i], ue_h[k], False, it, float(res[k]), reason,
                                               int(n_lin[i]), "max_iter")
                     done.append(k)
@@ -2177,13 +2186,13 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
                 # The update replaces x. Keep its old array and edge speeds
                 # by case index when the active batch shrinks. Only evaluate
                 # the outputs once the residual and structure tests pass.
-                # Only a full Newton step can confirm output convergence. A
-                # damped or Levenberg-Marquardt step moves the outputs by a
-                # part of the correction, so its small change is no evidence.
+                # A damped or Levenberg-Marquardt step moves the outputs by
+                # a part of the Newton correction. Scale its output change
+                # to the full correction (see _output_change).
                 previous[i] = None
                 if accept[k] and lam[k] >= LM_SWITCH and not singular[k]:
-                    if omega[i] == 1.0 and lam[k] == 1.0:
-                        previous[i] = (states[i].x, ue_k[k])
+                    if omega[i] == 1.0:
+                        previous[i] = (states[i].x, ue_k[k], 1.0 / lam[k])
                     states[i].x = X_h[k] + lam[k] * dx_h[k]
                     lm_mu[i] = max(lm_mu[i] * 0.1, 1e-12)
                     no_step[i] = 0
@@ -2197,9 +2206,15 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
                     # Near the tolerance (round-off level of float32) a failed step does not set the cap.
                     lm_failed[i] = lm_failed[i] or (xn is None and res_k[k] > STALL_FLOOR * tol)
                     if xn is not None:
+                        applied = float(np.linalg.norm(xn - X_h[k]))
+                        if omega[i] == 1.0 and not singular[k] and applied > 0.0:
+                            ratio = float(np.linalg.norm(dx_h[k])) / applied
+                            previous[i] = (states[i].x, ue_k[k], max(1.0, ratio))
                         states[i].x = xn
                         no_step[i] = 0
                     elif accept[k] and lam[k] > 0.0 and not singular[k]:
+                        if omega[i] == 1.0:
+                            previous[i] = (states[i].x, ue_k[k], 1.0 / lam[k])
                         states[i].x = X_h[k] + lam[k] * dx_h[k]
                         no_step[i] = 0
                     else:

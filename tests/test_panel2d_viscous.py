@@ -140,20 +140,37 @@ def test_damped_step_cannot_confirm_output_convergence(monkeypatch):
     solved = vii.newton_solve([setup], [start], omega0=[1.])[0]
     assert solved.converged
     state = solved.state.copy()
-    # A small error keeps the residual below the tolerance but far above round-off.
-    state.x = state.x * (1. + 1e-8)
+    # An error of 1e-9 m in one momentum thickness keeps the residual
+    # below the tolerance. A test output moves by 1e-5 per full correction.
+    state.x[0, 0] += 1e-9
+    outputs = vii.case_outputs
+
+    def sensitive(setup, st, ue):
+        row = dict(outputs(setup, st, ue))
+        row["Cl"] = row["Cl"] + 1e4 * st.x[0, 0]
+        return row
+
     steps = []
 
     def short(*args):
         steps.append(True)
         return 0.05
 
-    # Each step is accepted, but only at 5 % of the Newton correction.
+    # Each step is accepted, but only at 5 % of the Newton correction. Its
+    # output change (5e-7) is below the tolerance, the full change is not.
+    monkeypatch.setattr(vii, "case_outputs", sensitive)
     monkeypatch.setattr(vii, "_limit_step", short)
     result = vii.newton_solve([setup], [state], omega0=[1.], max_iter=4)[0]
     assert not result.converged and "output" in result.reason
     assert result.residual < 1e-6
     assert len(steps) >= 3
+    shifted = solved.state.copy()
+    shifted.x = shifted.x.copy()
+    shifted.x[0, 0] += 1e-11
+    change = vii._output_change(setup, shifted, solved.ue, (solved.state.x, solved.ue, 1.))
+    scaled = vii._output_change(setup, shifted, solved.ue, (solved.state.x, solved.ue, 20.))
+    assert 0. < change < 1e-6
+    assert scaled == pytest.approx(20. * change, rel=1e-12)
 
 
 @pytest.mark.slow
