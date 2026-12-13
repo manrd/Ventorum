@@ -188,8 +188,9 @@ def blend_tabulated(
         Blended polar evaluated on the common alpha range. If the input polars
         have different alpha ranges, a RuntimeWarning is issued giving both
         ranges and the kept range in degrees. The blend has circulation lift
-        data only when both polars have it. Each interval of the blend lies
-        inside one interval of each input polar; its gap mask
+        data when either polar has it. A polar without these data supplies
+        its section lift instead. Each interval of the blend lies
+        inside one interval of each input polar. Its gap mask
         (:attr:`ventorum.core.datatypes.TabulatedAirfoil.gap_mask`) marks it
         when an input polar with a weight above 0 bridges a gap there. The
         mask is None when no interval is marked.
@@ -230,8 +231,9 @@ def blend_tabulated(
         warnings.warn("Only one of the blended polars has Cm data; the blend has no Cm.", RuntimeWarning, stacklevel=2)
     re_val = af1.Re if af1.Re == af2.Re else None
     cl_circ = None
-    if af1.Cl_circulation_data is not None and af2.Cl_circulation_data is not None:
-        cl_circ = np.asarray(mix(af1.Cl_circulation, af2.Cl_circulation), dtype=float)
+    if af1.has_circulation_lift or af2.has_circulation_lift:
+        cl_circ = mix(af1.Cl_circulation if af1.has_circulation_lift else af1.Cl,
+                      af2.Cl_circulation if af2.has_circulation_lift else af2.Cl)
 
     # The grid holds every point of both polars, so the midpoint of a blend
     # interval is strictly inside the one interval of each polar that the

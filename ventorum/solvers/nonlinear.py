@@ -67,7 +67,7 @@ class NonlinearLLTSolver(LatticeSolver):
 
         If the solve does not converge, the method starts again from the
         linear solution and from scaled linear solutions. It keeps the
-        result with the smallest residual. The velocity tensor per unknown
+        result with the smallest finite residual. The velocity tensor per unknown
         (*Vt*, computed here if None) is shared by all starts. *ref_point*
         [m] is the moment reference point, the centre of the body rates of
         *condition* (the origin if None).
@@ -107,7 +107,9 @@ class NonlinearLLTSolver(LatticeSolver):
             starts = ([None] if gamma0 is not None else []) + [f * g_lin for f in (0.85, 0.7, 0.55, 1.15)]
             for g_start in starts:
                 g2, a2, i2 = solve_llt_nonlinear(lattice, condition, ground, gamma0=g_start, **kw)
-                if i2.residual_history[-1] < info.residual_history[-1]:
+                candidate = i2.residual_history[-1]
+                best = info.residual_history[-1]
+                if np.isfinite(candidate) and (not np.isfinite(best) or candidate < best):
                     gamma, alpha_eff, info = g2, a2, i2
                 if info.converged:
                     break

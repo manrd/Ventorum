@@ -62,7 +62,7 @@ For `time_response`, `free_flight`, their batch variants and `indicial_response`
 
 - Stall: with tabulated section polars, the limits are the maximum Cl and the stall angle of each polar. With linear sections, the limits are a section Cl of 1.55 and an effective angle of 16 deg.
 - Polar range: a section angle outside its polar table lowers the score. The end values of the table are used there.
-- Low aspect ratio: the vortex lattice does not model the vortex lift of the side edges of a wing with aspect ratio below 2 at more than 10 deg, for a sweep of at most 55 deg (Polhamus 1966; Lamar 1974). This check applies to the vortex lattice only.
+- For a wing with aspect ratio below 2, the vortex lattice lowers the rating when the absolute angle of attack exceeds 10 deg at any sweep. Potential flow omits vortex lift at the side edges (Lamar 1974) and leading-edge vortex lift at high sweep (Polhamus 1966).
 - Mach number: the speed of sound is the ISA value at the air density of the flight condition.
 - Near field and far field: a warning when the near-field `CY` (wind axes) or `Cn` (stability axes) differs from `CY_farfield` or `Cn_trefftz` by more than 5 % and more than a floor (0.001 for `CY`, 0.0002 for `Cn`). `Cn` is compared only when each available side force, near and far, is at or below the `CY` floor. The warning does not change the score. A probable cause is a junction of surfaces that the mesh does not resolve, or a deflected control (the Trefftz-plane trace does not include its trailing-edge displacement). See [Forces and moments](../theory/forces_and_moments.md).
 - Small trailing-edge clearance: the lattice solvers warn when the smallest trailing-edge height above the ground is below 0.15 of the local chord. At small trailing-edge clearance the Trefftz induced drag CDi depends on the height of the far wake. The warning does not change the score.
@@ -108,7 +108,11 @@ bars = vt.input_error_bars(
 print(bars.summary())
 ```
 
-Each `bars.bars[name]` holds the production value, the interval `[value - k u_c, value + k u_c]`, the status `"input_only"`, the coverage (always `None`, not calibrated) and the input layer contribution. `bars.bars[name].input_shares` gives the share of each input in `u_c^2` (they sum to 1 when `u_c > 0`; with correlations a share can be negative), and `gradient_methods` states the gradient method per input (`"adjoint"` or `"central differences"`). Outside the adjoint scope (nonlinear lifting line, tabulated airfoils, deflected controls, body rates, Fourier solver) the flow inputs use central differences and section inputs are refused. A `V_inf` or `rho` uncertainty is refused when the condition has a Mach number (`condition.mach`): the gradients are taken at the stated Mach number, so the change of the Mach number with the speed and the air temperature would be missing from the bars. Remove the uncertainty, or set `condition.mach=None` for the propagation. `ventorum.combine_error_bars(numerical, inputs)` combines a layer-1 result and a layer-2 result of the same case: the half-width is `sqrt(h_num^2 + h_input^2)`, centred on the fine-level value of layer 1, with status `"numerical_and_input"`.
+Each `bars.bars[name]` holds the production value, the interval `[value - k u_c, value + k u_c]`, the status `"input_only"`, the coverage (always `None`, not calibrated) and the input layer contribution. `bars.bars[name].input_shares` gives the share of each input in `u_c^2` (they sum to 1 when `u_c > 0`; with correlations a share can be negative), and `gradient_methods` states the gradient method per input (`"adjoint"` or `"central differences"`).
+
+`ventorum.gradients` uses the discrete adjoint for the VLM and the linear and nonlinear lifting lines. It supports linear or tabulated airfoils, control deflections and body rates. For the Fourier solver, central differences of the production solve give the flow-input gradients. The Fourier solver does not accept section inputs. Section inputs are also unavailable on tabulated airfoils because the table sets the section properties.
+
+A `V_inf` or `rho` uncertainty is refused when the condition has a Mach number (`condition.mach`): the gradients are taken at the stated Mach number, so the change of the Mach number with the speed and the air temperature would be missing from the bars. Remove the uncertainty, or set `condition.mach=None` for the propagation. `ventorum.combine_error_bars(numerical, inputs)` combines a layer-1 result and a layer-2 result of the same case: the half-width is `sqrt(h_num^2 + h_input^2)`, centred on the fine-level value of layer 1, with status `"numerical_and_input"`.
 
 The two layers can use different panel counts and spacings, including surface overrides. The physical surfaces, references, condition, axes and solver must agree. Non-finite input shares become `null` in JSON.
 
@@ -124,5 +128,9 @@ Use `TrimResult.deflections_deg` for controls that have one setting per name [de
 study = vt.run_mesh_convergence_study(wing, tolerance_pct=0.5, panel_counts=(10, 20, 40))
 print(study.summary())
 ```
+
+Each panel count must be below `ref_n_panels`. Give smaller counts if none of the defaults qualify. A supplied `reference_result` provides the primary condition. The study still solves the other sweep angles on the reference mesh.
+
+If the study meets the tolerance but no accurate mesh passes the safety checks, the summary warns about the fallback mesh. The fallback minimizes the largest checked error for the target and any requested sweep. Check `recommended_mesh.is_safe` before you use the mesh.
 
 The selection uses a deterministic cost: the total panel count, then the number of panels solved. When two levels have the same cost, the level that is evaluated first is kept (order of `spacing_schemes`, then of `panel_counts`). The measured solve times are not used, so the same case gives the same recommendation on every run and on every machine. The solve times stay in the result as information. The `efficiency_score` of a level is `(N_ref / N)^2 / (1 + e)`, with `N` the number of panels solved, `N_ref` the number of panels solved on the reference mesh and `e` the mean of the CL and CDi errors in percent.

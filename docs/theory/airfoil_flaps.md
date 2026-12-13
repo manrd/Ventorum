@@ -111,36 +111,58 @@ default is "repanel".
   corners by node removal; the stretch limit of rule 2 stops it when the
   new panel would be too long.
 - "repanel": rule 1 of "merge" removes the short panels, with the hinge
-  node of each surface kept. The hinge node is the crossing point on a
-  cut side, else the point of the surface at the hinge station. A
-  parametric not-a-knot cubic spline (de Boor, 1978, chapter IV) then
-  goes through the remaining points, and the nodes are distributed
-  again along its arc length in one pass of the equidistribution of
-  `repanel` (same weight function and default values). The trailing-edge
-  points, the leading edge of the spline and the two hinge nodes are
-  breakpoints of the equidistribution, so they stay nodes; the
-  trailing-edge and hinge nodes are the exact input points. The
-  curvature term of the weight uses the peak curvature of the fixed part
-  as reference and is clipped at 1, so a corner at the hinge gets the
-  node density of the leading edge without a change of the density
-  elsewhere. The panel count is the input count, or the argument
-  `n_panels`. The repeated passes of `repanel` are not used, because
-  each new spline through the last nodes moves the surface further from
-  the outline at the hinge corners.
+  node of each surface and the nose node of the input kept. The hinge
+  node is the crossing point on a cut side, else the point of the
+  surface at the hinge station. The input nodes ahead of the hinge zone
+  ($x < x_h - 0.05$ chord units), the nose node included, stay in the
+  result bit for bit. A parametric not-a-knot cubic spline (de Boor,
+  1978, chapter IV) goes through the remaining points. Only the two
+  free parts of each surface get new nodes on this spline: the blend
+  from the last kept input node to the hinge node, and the flap from the
+  hinge node to the trailing edge. The nodes of these parts follow one
+  pass of the equidistribution of `repanel` (same weight function and
+  default values). The breakpoints of the equidistribution are the
+  trailing-edge points, the two hinge nodes and the two ends of the kept
+  input nodes, so all of them stay nodes, and the trailing-edge and
+  hinge nodes are the exact points of the construction. The curvature
+  term of the weight uses the peak curvature of the fixed part as
+  reference and is clipped at 1, so a corner at the hinge gets the node
+  density of the leading edge without a change of the density
+  elsewhere. The weight is smoothed until the adjacent panel length
+  ratio is at most 1.5 on the free parts and at the two joins with the
+  kept input nodes. The ratios inside the kept input nodes are the ones
+  of the input. The panel count of a blend part is limited, so that its
+  mean panel is not shorter than the kept input panel next to it divided
+  by 1.5. The panels above this limit go to the flap on the same side.
+  The panel count is the input count, or the argument `n_panels`. When
+  the panel count cannot hold all input nodes ahead of the hinge zone
+  plus one panel next to each hinge and trailing-edge node, a subset of
+  the input nodes stays, spaced in proportion on each side of the nose,
+  and the nose node is always kept. The repeated passes of `repanel` are
+  not used, because each new spline through the last nodes moves the
+  surface further from the outline at the hinge corners.
 
   The spline rounds the corners at the hinge, so the surface there
   moves away from the deflected outline. The tests measure the largest
   distance from a node of the result to the outline of "none" on NACA
   0012, 2412 and 4415 sections with 120 to 240 panels and the 161
   generator points, hinges from 0.6 to 0.85 and deflections from -20 to
-  20 deg: it stays below $2 \times 10^{-3}$ chord units. The deviation
+  20 deg: it stays below $2 	imes 10^{-3}$ chord units. The deviation
   is largest at the large deflections, where the cut side has a real
   corner.
 
+  The kept nose node keeps the mean line of the section at the nose: on
+  a symmetric section the camber and the mean-line slope at the nose are
+  zero for every deflection, and the first chordwise panel of the vortex
+  lattice stays aligned with the clean chord as it gets shorter
+  (`tests/test_camber_line_mesh.py`). A spline nose would move the nose
+  node a little, and the lattice would see a spurious camber there.
+
 All treatments keep the trailing-edge points as the exact rotated input
 points, keep the flap rotation exact, and check that the result is a
-simple polygon with a positive area. "none" and "merge" keep the fixed
-part ($x < x_h - 0.05$) unchanged. A zero deflection returns a copy of
+simple polygon with a positive area. All three keep the fixed part
+($x < x_h - 0.05$) unchanged when the panel count of "repanel" can hold
+it. A zero deflection returns a copy of
 the input with "none". "merge" and "repanel" run the same construction
 as at a nonzero deflection, with a zero rotation: a node is added at the
 hinge station of each surface, and then the treatment applies. The node
@@ -150,9 +172,37 @@ derivatives are continuous in the deflection ("merge" returns the input
 outline with these two nodes, less the nodes that its short-panel rule
 removes).
 
-The default is "repanel". A study of the method found that it makes
-the viscous solution converge where "none" fails (small deflections),
-and that its mesh does not depend on the input points.
+The default is "repanel". It keeps the input section ahead of the hinge
+zone and its nose node, so the flap changes only the hinge zone and the
+flap, and it removes the short panels and the hinge-line step of "none"
+that stop the viscous solution at small deflections. The mesh of the
+fixed part is the input mesh, so it depends on the input points. The
+2D viscous tests of flapped sections use the default treatment.
+
+## Stored hinge station
+
+`AirfoilShape.with_flap` stores the hinge station in the reference
+geometry of the result (`SectionReference.hinge_x_c`): the projection of
+the hinge point on the clean chord line, measured from the leading edge,
+as a fraction of the reference chord. The copies of the shape, its
+normalized form and the aircraft JSON files keep it. The mean line of
+the vortex lattice maps the flap part of the shorter surface from this
+station: it uses the station of the hinge node of the stretched side
+when that node lies within $5 	imes 10^{-4}$ chord units of the stored
+station, else the stored station.
+
+A section given only by its points (a file, an array or an older JSON
+file) has no stored station. The lattice then searches the corner on
+the compressed side: the node with the largest turn is a corner when
+its removal lowers the turn at its neighbours. A fine grid can spread
+the corner over two nodes; the two nodes are a corner when the turn
+after the removal of both is below 0.95 times the sum of their turns. A
+smooth arc of constant curvature gives a ratio of 1. When neither rule
+finds the hinge, the lattice maps only the last chord interval. It gives
+a mesh warning, which is also a note of the trust score, when the
+trailing edge is deflected: any drop from the reference trailing edge,
+or, for a section without a reference geometry, a chord-line
+inclination above 1 deg (clean NACA sections reach about 0.5 deg).
 
 ## Limits
 
@@ -195,9 +245,16 @@ formulas, with 81 cosine-spaced points per surface:
   the exact trailing-edge rotation on NACA 0012, 2412 and 4415, hinges
   from 0.6 to 0.85 and deflections from -20 to 20 deg; "merge" keeps
   only outline nodes, keeps the fixed part and leaves no short panel in
-  the hinge zone; "repanel" keeps the panel count, a node at the hinge
-  on both surfaces, and stays inside the deviation bound above; both
-  remove the hinge-line step of the small-deflection case.
+  the hinge zone; "repanel" keeps the panel count, the fixed part and
+  its nose node, a node at the hinge on both surfaces, an adjacent panel
+  length ratio of at most 1.5 at the joins, and stays inside the
+  deviation bound above; both remove the hinge-line step of the
+  small-deflection case;
+- on NACA 0012, 2412 and 4412 with 81, 161 and 241 points, hinges at
+  0.65, 0.75 and 0.85 and deflections from -25 to 25 deg, the stored
+  hinge station and the corner search of the vortex lattice both give
+  the hinge, and the lift of a wing with a 25 deg flap changes by less
+  than 3 % between the point counts (`tests/test_camber_line_mesh.py`).
 
 ## References
 

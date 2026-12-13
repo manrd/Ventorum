@@ -52,6 +52,17 @@ def _same_bits(actual, expected):
         assert actual == expected
 
 
+@pytest.mark.parametrize("ratio", [0.95, 1.05])
+@pytest.mark.parametrize("sign, label", [(-1, "Cl_min"), (1, "Cl_max")])
+def test_stall_warning_names_the_polar_limit(ratio, sign, label):
+    limits = tr.polar_limits([_polar(both_sides=True)])
+    limit = limits["cl_min" if sign < 0 else "cl_max"][0]
+    stats = tr.polar_stats(limits, np.array([ratio * limit]), np.radians([sign * ratio * 10.0]))
+    trust = tr.evaluate_aerodynamic_trust(AR=8.0, solver_type="vlm", polar=stats)
+    expected = f"{label}={limit:.2f}" if ratio > 1 else f"{label} ({limit:.2f})"
+    assert any(expected in warning for warning in trust.warnings)
+
+
 def test_public_vlm_negative_lift_keeps_missing_stall_fallback():
     airfoil = _polar()
     result = _solve(airfoil, -22.0)

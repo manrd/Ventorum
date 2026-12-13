@@ -155,6 +155,10 @@ class ControlDerivativesResult:
         Number of solves done.
     notes : list[str]
         Notes on the method and its limits.
+    case_converged : list[bool]
+        Convergence flags in solve order. The base comes first, then
+        two steps per control in derivative order, then the positive
+        and negative angle steps if requested. A note names failed cases.
     stepped_trust_min : dict or None
         The stepped case with the lowest trust, when its trust rating or
         score is lower than that of the base case: ``case`` (its name),
@@ -175,6 +179,7 @@ class ControlDerivativesResult:
     n_solves: int
     notes: list[str] = field(default_factory=list)
     stepped_trust_min: dict[str, Any] | None = None
+    case_converged: list[bool] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-compatible dictionary without the result object."""
@@ -187,6 +192,7 @@ class ControlDerivativesResult:
             "precision": self.precision,
             "n_solves": int(self.n_solves),
             "notes": list(self.notes),
+            "case_converged": [bool(v) for v in self.case_converged],
             "stepped_trust_min": None if self.stepped_trust_min is None else dict(self.stepped_trust_min),
         }
 
@@ -520,6 +526,11 @@ def control_derivatives(
     if "section" in modes:
         notes.append("Section hinge moments use thin-airfoil theory of a plain flap on a flat plate: no camber "
                      "term, no gap, attached flow only.")
+    case_converged = [bool(r.converged) for r in results]
+    failed = [label for label, ok in zip(labels, case_converged) if not ok]
+    if failed:
+        notes.append(f"Not all cases of the differences converged ({', '.join(failed)}). "
+                     "The derivatives that use these cases are not reliable.")
     stepped = stepped_trust_minimum(results, labels)
     if stepped is not None:
         notes.append(stepped_trust_note(stepped))
@@ -528,7 +539,7 @@ def control_derivatives(
         base=base,
         device=devices.pop() if len(devices) == 1 else "mixed",
         precision=precisions.pop() if len(precisions) == 1 else "mixed",
-        n_solves=len(results), notes=notes, stepped_trust_min=stepped,
+        n_solves=len(results), notes=notes, stepped_trust_min=stepped, case_converged=case_converged,
     )
 
 

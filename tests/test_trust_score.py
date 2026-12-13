@@ -346,6 +346,20 @@ def test_low_ar_high_alpha():
     assert any("Polhamus 1966" in m for m in t20.warnings)
 
 
+@pytest.mark.parametrize("sweep_deg", [50.0, 56.0, 60.0])
+@pytest.mark.parametrize("alpha_deg", [12.0, -20.0])
+def test_low_ar_vortex_lift_at_all_sweeps(sweep_deg, alpha_deg):
+    """The sweep changes the warning but keeps the vortex-lift penalty."""
+    trust = evaluate_aerodynamic_trust(
+        AR=1.5, max_sweep_rad=np.radians(sweep_deg), solver_type="vlm", n_chord=16,
+        condition=FlightCondition(alpha=np.radians(alpha_deg)), CL=0.4, CDi=0.04,
+    )
+    assert trust.factors["side_edge_vortex"] == 0.25
+    assert trust.rating != "HIGH"
+    edge = "side edges" if sweep_deg == 50.0 else "leading-edge vortex lift"
+    assert any(edge in warning and "Polhamus" in warning for warning in trust.warnings)
+
+
 def test_mach_uses_altitude():
     """The Mach check uses the ISA speed of sound of the air density (A6)."""
     from ventorum.core.constants import A_SL, RHO_SL

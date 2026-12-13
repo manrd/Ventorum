@@ -37,7 +37,7 @@ def undeformed_nodes(
         Discretisation settings. Defaults are used if None.
     solver : str
         Solver name. All the names that ``SolverSettings.solver_type``
-        accepts are valid, except the Fourier solver. ``"vlm"`` uses the
+        accepts are valid, except the Fourier and 3D panel solvers. ``"vlm"`` uses the
         vortex-lattice collocation; ``"linear"`` and ``"nonlinear"`` use the
         lifting-line collocation (the ``"auto"`` spacing depends on it).
 
@@ -51,14 +51,15 @@ def undeformed_nodes(
     ------
     ValueError
         If surface names are not unique, if the solver name is unknown, or
-        if the solver is the Fourier solver.
+        if the solver does not accept node displacements.
     """
     from ventorum.solvers.factory import resolve_solver_type
 
     canonical = resolve_solver_type(solver)
     if canonical not in _COLLOCATION:
+        name = "Fourier" if canonical == "fourier" else canonical
         raise ValueError(
-            "The Fourier solver does not accept node displacements; use 'vlm', 'linear' or 'nonlinear'."
+            f"The {name} solver does not accept node displacements. Use 'vlm', 'linear' or 'nonlinear'."
         )
     collocation = _COLLOCATION[canonical]
 

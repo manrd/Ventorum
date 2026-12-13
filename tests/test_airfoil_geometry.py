@@ -68,6 +68,16 @@ def test_hinge_is_not_noise(code, hinge, deflection):
     _check_surface_notes(AirfoilShape.naca(code).with_flap(hinge, deflection))
 
 
+def test_surface_order_uses_the_reference_nose_after_repaneling():
+    """Both branches start at the nearest point even if the reference nose is off the grid."""
+    shape = AirfoilShape.naca("0012", n_points=321).with_flap(0.75, 25.0)
+    k = np.argmin(np.linalg.norm(shape.coords - shape.reference.leading_edge, axis=1))
+    assert k != shape.leading_edge_index
+    np.testing.assert_array_equal(shape.upper(), shape.coords[k::-1])
+    np.testing.assert_array_equal(shape.lower(), shape.coords[k:])
+    _check_surface_notes(shape)
+
+
 def _rotate(shape, angle_deg):
     angle = np.deg2rad(angle_deg)
     c, s = np.cos(angle), np.sin(angle)

@@ -86,6 +86,29 @@ def test_invalid_shape_on_a_partly_shaped_surface_is_refused():
         build_lattice(ac, SolverSettings(n_panels=4), n_chord=1)
 
 
+@pytest.mark.parametrize("angle_deg", [-25.0, 25.0])
+@pytest.mark.parametrize("treatment, points", [("repanel", 161), ("none", 321), ("merge", 321)])
+def test_flap_shape_keeps_the_reference_nose(angle_deg, treatment, points):
+    """A flap leaves the symmetric nose and its mean-line slope unchanged."""
+    shape = airfoil("0012", n_points=points).with_flap(0.75, angle_deg, hinge_treatment=treatment)
+    assert shape.camber(0.0) == 0.0
+    for side in (shape.upper(), shape.lower()):
+        np.testing.assert_array_equal(side[0], shape.reference.leading_edge)
+    assert _MeanLine(shape).at(0.0, derivative=True) == pytest.approx(0.0, abs=1e-14)
+
+
+@pytest.mark.parametrize("treatment, points", [("repanel", 161), ("none", 321), ("merge", 321)])
+def test_flap_shape_first_panel_tilt_under_refinement(treatment, points):
+    """The first cosine panel stays horizontal as its length tends to zero."""
+    shape = airfoil("0012", n_points=points).with_flap(0.75, 25.0, hinge_treatment=treatment)
+    ac = _aircraft(shape)
+    for n_chord in (16, 32, 64, 128):
+        lat = build_lattice(ac, SolverSettings(n_panels=2), n_chord=n_chord, chord_spacing="cosine")
+        normal = lat.normal_bc[0]
+        tilt = np.arctan2(-normal[0], normal[2])
+        assert abs(tilt) < 1e-14
+
+
 def test_flap_shape_keeps_the_clean_chord():
     """A flap given in the points keeps its drop [m] and its lift."""
     shape = airfoil("0012").with_flap(0.75, 5.0)
@@ -96,6 +119,106 @@ def test_flap_shape_keeps_the_clean_chord():
     drop = -0.25 * np.sin(np.radians(5.0))
     np.testing.assert_allclose(shaped.details["lattice"].a_te[:, 2], drop, atol=1e-12)
     assert shaped.totals.CL == pytest.approx(separate.totals.CL, rel=0.05)
+
+
+@pytest.mark.parametrize("angle_deg", [-8.0, 8.0])
+def test_repanel_keeps_the_hinge_in_the_mean_line(angle_deg):
+    """The short surface uses the fixed hinge as the start of the chord map."""
+    from ventorum.geometry.lattice import _flap_station
+
+    shape = airfoil("0012", n_points=161).with_flap(0.75, angle_deg)
+    assert _flap_station(shape.upper(), shape.lower(), 0.0) == 0.75
+
+
+_HINGE_GRID_DELTAS = (-25.0, 1.0, 8.0, 10.0, 25.0)
+
+
+@pytest.mark.parametrize("name", ["0012", "2412", "4412"])
+@pytest.mark.parametrize("points", [81, 161, 241])
+def test_flap_hinge_is_found_on_the_probe_grid(name, points):
+    """The stored hinge and the corner search both give the flap hinge."""
+    from ventorum.geometry.lattice import _flap_station
+
+    for hinge in (0.65, 0.75, 0.85):
+        for angle in _HINGE_GRID_DELTAS:
+            shape = airfoil(name, n_points=points).with_flap(hinge, angle)
+            line = _MeanLine(shape)
+            assert not line.hinge_missing
+            unit = shape.to_unit_chord()
+            stored = unit.reference.hinge_station()
+            assert stored == pytest.approx(hinge, abs=1e-4)
+            # The corner search without the stored hinge (section points).
+            upper, lower = unit._split_surfaces()
+            found = _flap_station(upper, lower, unit.reference.trailing_edge[1])
+            assert found == pytest.approx(stored, abs=2e-4), (hinge, angle)
+
+
+@pytest.mark.parametrize("name", ["0012", "4412"])
+def test_flap_shape_lift_does_not_depend_on_the_point_count(name):
+    """A 25 deg flap from 81, 161 and 241 points gives the lift of the lattice control."""
+    lifts = [_solve(_aircraft(airfoil(name, n_points=n).with_flap(0.75, 25.0)), alpha=0.0, n_chord=16).totals.CL
+             for n in (81, 161, 241)]
+    controlled = _aircraft(name)
+    controlled.surfaces[0].controls = [ControlSurface(hinge_x_c=0.75, deflection=np.radians(25.0))]
+    reference = _solve(controlled, alpha=0.0, n_chord=16).totals.CL
+    assert max(lifts) - min(lifts) < 0.03 * reference
+    for lift in lifts:
+        assert lift == pytest.approx(reference, rel=0.05)
+
+
+def test_two_node_corner_without_a_stored_hinge(monkeypatch):
+    """Section points of a fine flapped grid spread the hinge corner over two nodes."""
+    from ventorum.airfoil.flap import _turn_after_removal
+    from ventorum.geometry import lattice
+
+    shape = airfoil("0012", n_points=241).with_flap(0.75, 25.0)
+    upper, lower = shape.upper(), shape.lower()
+    # The compressed (lower) side: the turn of one node is not isolated.
+    dx, dz = np.diff(lower, axis=0).T
+    turn = np.diff(np.unwrap(np.arctan2(dz, dx)))
+    i = 1 + int(np.argmax(turn))
+    assert _turn_after_removal(lower, i) >= turn[i - 1]
+    assert lattice._flap_station(upper, lower, 0.0) == pytest.approx(0.75, rel=0, abs=1e-15)
+    points = airfoil(shape.coords)
+    assert points.reference is None and not _MeanLine(points).hinge_missing
+    # The single-node rule alone does not find the hinge.
+    monkeypatch.setattr(lattice, "_TWO_NODE_CORNER_RATIO", 0.0)
+    assert lattice._flap_station(upper, lower, 0.0) is None
+
+
+def test_smooth_arc_is_not_a_two_node_corner():
+    from ventorum.geometry.lattice import _two_node_corner
+
+    t = np.linspace(0.0, 0.6, 61)
+    arc = np.column_stack((np.sin(t), 1.0 - np.cos(t)))
+    dx, dz = np.diff(arc, axis=0).T
+    turn = np.diff(np.unwrap(np.arctan2(dz, dx)))
+    assert not any(_two_node_corner(arc, turn, i) for i in range(3, 57))
+
+
+def test_missing_hinge_is_a_trust_warning(monkeypatch):
+    """A deflected section without a stored or detectable hinge gives a mesh warning."""
+    import dataclasses
+
+    from ventorum.airfoil.geometry import AirfoilShape
+    from ventorum.geometry import lattice
+
+    # Without the two-node rule the corner search fails on this grid.
+    monkeypatch.setattr(lattice, "_TWO_NODE_CORNER_RATIO", 0.0)
+    flapped = airfoil("0012", n_points=241).with_flap(0.75, 25.0)
+    shape = AirfoilShape(coords=flapped.coords, reference=dataclasses.replace(flapped.reference, hinge_x_c=None))
+    assert _MeanLine(shape).hinge_missing
+    with pytest.warns(RuntimeWarning, match="flap hinge was not found"):
+        res = _solve(_aircraft(shape), alpha=0.0, n_chord=8, n_span=4)
+    notes = [w for w in res.totals.trust.warnings if "flap hinge was not found" in w]
+    assert len(notes) == 2 and notes[0] in res.details["lattice"].mesh_warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        stored = _solve(_aircraft(flapped), alpha=0.0, n_chord=8, n_span=4)
+    assert not any("flap hinge" in w for w in stored.totals.trust.warnings)
+    # A clean cambered section with a slanted base is not a deflected flap.
+    for name in ("4415", "23015"):
+        assert not _MeanLine(airfoil(name, n_points=81)).hinge_missing
 
 
 @pytest.mark.parametrize("angle_deg", [20.0, -20.0, 0.5, -0.5])
