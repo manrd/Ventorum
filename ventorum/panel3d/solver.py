@@ -72,6 +72,8 @@ Kutta options
 * "morino" (default): linear Morino condition.
 * "pressure": Newton iteration on the wake strip strengths with residual
   Cp_upper - Cp_lower at each trailing-edge pair, starting from Morino.
+  If necessary, retry with the auxiliary edge potential of Rose (1994).
+  Raise ValidityError if the pressure condition cannot be closed.
 
 Backends
 --------
@@ -121,7 +123,13 @@ from ventorum.panel3d.kernels import (
     influence_matrices,
     pair_system,
 )
-from ventorum.panel3d.kutta import solve_pressure_kutta, strip_influence_matrix
+from ventorum.panel3d.kutta import (
+    _edge_gradient,
+    _iterate_pressure,
+    _surface_cp,
+    solve_pressure_kutta,
+    strip_influence_matrix,
+)
 from ventorum.panel3d.mesh import PanelMesh
 from ventorum.panel3d.post import (
     _condition_arrays,
@@ -216,7 +224,7 @@ class PanelResult:
     kutta : str
         Kutta option used for this result ("morino" or "pressure").
     kutta_iters : int
-        Number of pressure Kutta Newton updates performed.
+        Number of pressure Kutta Newton steps, including any retry.
     kutta_residual : float
         Final ``max abs(delta Cp)`` at the trailing-edge pairs [-]: the pressure
         jump between the upper and the lower trailing-edge panels. For the
@@ -233,7 +241,7 @@ class PanelResult:
         solution because the Jacobian was singular. Zero for the Morino
         option.
     trust_note : str
-        Note on the trust of the result. Empty when converged.
+        Note on the auxiliary edge potential if the pressure solve needed it.
     mu_w : numpy.ndarray or None
         Wake strip strengths on the solved mesh with shape (Ns,) in m^2/s.
     Cn_trefftz : float or None
@@ -2335,22 +2343,55 @@ class PanelSolver:
             v_inf,
             rates=has_rates(condition),
         )
-        mu_solve = mu_solve0 + z_solve @ kres.delta
-        mu_full = kres.mu_full
-
+        edge = None
         trust_note = ""
+        if not kres.converged and np.isfinite(kres.residual):
+            # The independent panel gradients do not constrain the potential
+            # jump at the edge. Retry from Morino with that constraint.
+            rates = has_rates(condition)
+            velocity, _ = _surface_cp(
+                self._grad_op, mu_full0, v_onset_full, self._full_geom.normal, v_inf, rates,
+            )
+            edge = _edge_gradient(
+                self._full_mesh, self._full_geom, cfg.full_wake, expand(np.arange(len(up))),
+                velocity, v_onset_full, rates,
+            )
+            if edge is not None:
+                first = kres
+                kres = _iterate_pressure(
+                    mu_full0, z_full, self._grad_op, up, lo, self._full_geom.normal,
+                    v_onset_full, v_inf, rates, edge=edge,
+                )
+                kres.n_iters += first.n_iters
+                kres.lstsq_steps += first.lstsq_steps
+                trust_note = (
+                    "Pressure Kutta required an auxiliary edge potential. "
+                    "Check the trailing-edge pressures and the wake strengths with mesh refinement."
+                )
         if not kres.converged:
             msg = (
-                f"Pressure Kutta did not converge in {kres.n_iters} iterations; "
-                f"final max|delta Cp|={kres.residual:.3e}. Treat the trailing edge with care."
+                f"Pressure Kutta did not converge in {kres.n_iters} iterations. "
+                f"Final max|delta Cp|={kres.residual:.3e}. "
+                "No closed pressure solution was found on this mesh. Check the trailing-edge mesh."
             )
             warnings.warn(msg, RuntimeWarning, stacklevel=3)
-            trust_note = msg
+            raise ValidityError(msg)
 
+        mu_solve = mu_solve0 + z_solve @ kres.delta
+        mu_full = kres.mu_full
         grad_full = surface_gradient(self._grad_op, mu_full)
+        if edge is not None:
+            edge.apply(grad_full, kres.delta)
         v_surf_full, cp_full = compute_surface_velocity_and_cp(
             v_onset_full, self._full_geom.normal, grad_full, v_inf, has_rates(condition)
         )
+        if edge is not None and not edge.outflow(v_surf_full):
+            msg = (
+                "Pressure Kutta found equal pressures without outflow on both sides of the "
+                "trailing edge. The attached-flow solution is invalid. Check the mesh and the incidence."
+            )
+            warnings.warn(msg, RuntimeWarning, stacklevel=3)
+            raise ValidityError(msg)
         forces = integrate_forces_and_moments(
             cp=cp_full,
             areas=self._full_geom.area,

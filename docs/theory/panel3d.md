@@ -134,7 +134,26 @@ where $\mathbf{D}_{:, t}$ sums the wake doublet influences of strip $t$ (and of 
 
 $$J_{s, t} = \frac{2 \left( \mathbf{V}_{\text{upper}(s)} \cdot \mathbf{g}_{t, \text{upper}(s)} - \mathbf{V}_{\text{lower}(s)} \cdot \mathbf{g}_{t, \text{lower}(s)} \right)}{V_{\infty}^2}$$
 
-The surface gradient is a sparse linear operator (see below), so all columns $\mathbf{g}_t$ come from one sparse product. The solver takes at most 20 Newton steps with backtracking (at most five halvings of the step) and stops when $\max |R_s| < 10^{-6}$. The result reports the step count and the final residual. Non-convergence gives a `RuntimeWarning` and a trust note in the result, not an exception. Broyden rank updates are allowed after the first exact Jacobian; the present code recomputes the exact Jacobian at each step.
+The surface gradient is a sparse linear operator (see below), so all columns $\mathbf{g}_t$ come from one sparse product. The solver uses the iterative pressure condition of Kinnas and Hsin (1992). It computes the exact Jacobian at each step. Each solve has a limit of 20 Newton steps with up to five halvings per step. The stopping test is $\max |R_s| < 10^{-6}$.
+
+#### Pressure closure at a wing tip
+
+The crossflow can be large near the end of the trailing edge. Chouliaras, Kaklis, Kostas, Ginnis and Politis (2021, [section 4.2](https://doi.org/10.1016/j.cma.2020.113556)) discuss the tip singularity. The pressure jump contains the difference of two squared crossflow speeds. The two independent panel gradients can give a stationary pressure residual away from zero. A smaller Newton step alone cannot remove this error. Ground images and the change in wake direction can move a strip into this regime.
+
+The first solve keeps the original panel gradients. If it fails, the solver starts again at the Morino solution and reuses the same factors and sensitivities. The retry uses the auxiliary edge potential of Neil Rose (1994, *Explicit Kutta Condition for an Unsteady Two-Dimensional Constant Potential Panel Method*, AIAA Journal 32, pp. 1078-1080). The following construction extends that idea to three dimensions. It retains the velocity along the edge on each side and solves the full nonlinear pressure condition.
+
+Let $\mathbf r_i$ point from panel centroid $i$ to the common edge midpoint [m]. The linear estimate of the doublet there is $\mu_i+\mathbf r_i\cdot\mathbf g_i$, where $\mathbf g_i=\nabla_s\mu_i$ [m/s]. The wake strength is $\mu_u-\mu_l+\delta_s$ [m$^2$/s]. Thus the missing jump in the edge estimates is
+
+$$e_s=\delta_s-\mathbf r_u\cdot\mathbf g_u+\mathbf r_l\cdot\mathbf g_l.$$
+
+Let $\mathbf t_i$ be the unit vector in the panel plane, perpendicular to the edge and towards it. Select one panel $i$ of the pair and use
+
+$$\mathbf g_i^*=\mathbf g_i+\epsilon_i\,\mathbf t_i\,\frac{e_s}{\mathbf t_i\cdot\mathbf r_i},
+\qquad \epsilon_u=+1,\quad \epsilon_l=-1.$$
+
+The edge estimates now differ by exactly the wake strength. To select the panel, set the transverse speed to zero in Bernoulli's equation on each side. This gives the largest attainable $C_p$ for each fixed along-edge speed. Adjust the side with the larger maximum. It can match the other pressure with a real transverse speed at the initial state. Keep this choice fixed during the retry. For Jacobian column $t$, apply the same formula to the gradients of $\mathbf z_t$ with $\partial\delta_s/\partial\delta_t$ equal to the identity matrix entry. Apply the correction also to the velocities used for the reported pressures and loads.
+
+The retry accepts only a decrease of the maximum pressure jump. Both transverse velocities must point out of the body surface towards the edge. The result gives the total step count, the final pressure residual and a trust note that recommends a mesh check. If the panels have no common edge, the retry is unavailable. If closure fails or the retry gives reverse flow, the solver issues a `RuntimeWarning` and raises `ValidityError`. Failure on a mesh does not prove that the continuous problem has no solution.
 
 With symmetry folding the residual uses the strips of the full wake:
 * Symmetric condition on a half mesh: one correction per right strip, which also applies to its mirror strip; the sensitivities come from the symmetric system.

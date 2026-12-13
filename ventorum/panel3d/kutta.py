@@ -20,6 +20,10 @@ step, which is the stronger option. The surface gradient is a linear
 operator (see :func:`ventorum.panel3d.post.build_surface_gradient_operator`),
 so the gradients of all sensitivity columns come from one sparse product.
 
+If the panel gradients do not give a pressure root, PanelSolver retries
+with an auxiliary potential at the shedding edge (Rose, 1994). The retry
+keeps the three-dimensional crossflow and the nonlinear pressure equation.
+
 On a half mesh the solver gives the sensitivity of the full-mesh doublets
 to each unknown: for a symmetric flow one correction per right strip that
 also applies to its mirror strip; for an asymmetric flow one correction per
@@ -35,6 +39,11 @@ Published sources
 * Katz, J. and Plotkin, A., 2001, Low-Speed Aerodynamics, 2nd ed.,
   Cambridge University Press, section 12.4 (the Kutta condition).
 * Maskew, B., 1987, Program VSAERO Theory Document, NASA CR-4023.
+* Rose, N., 1994, Explicit Kutta condition for an unsteady two-dimensional
+  constant potential panel method, AIAA Journal, 32(5), pp. 1078-1080.
+* Chouliaras, S. P., Kaklis, P. D., Kostas, K. V., Ginnis, A. I. and
+  Politis, C. G., 2021, An isogeometric boundary element method for 3D
+  lifting flows using T-splines, section 4.2 (tip singularity).
 * Golub, G. H. and Van Loan, C. F., 2013, Matrix Computations, 4th ed.,
   Johns Hopkins University Press, section 5.4.1 (numerical rank from the
   singular values; the test of a singular Newton Jacobian).
@@ -61,7 +70,7 @@ __all__ = [
     "solve_pressure_kutta",
 ]
 
-#: Largest number of Newton steps of the pressure Kutta iteration.
+#: Largest number of Newton steps per pressure Kutta solve.
 MAX_ITERATIONS = 20
 
 #: Convergence threshold on the largest trailing-edge pressure jump [-].
@@ -164,6 +173,76 @@ def _surface_cp(grad_op, mu_full, v_onset, normals, v_inf, rates=False):
     return compute_surface_velocity_and_cp(v_onset, normals, grad, v_inf, rates)
 
 
+@dataclass(slots=True)
+class _EdgeGradient:
+    """Linear reconstruction of the wake jump at a closed trailing edge.
+
+    Each row represents one full-wake strip. The pair holds its upper
+    and lower panel indices. Offsets run from the centroids to the edge
+    midpoint [m]. The transverse directions [1/m] point towards the edge.
+    The weight [1/m] has the sign of the target side in the jump. Strip
+    maps each row to the corresponding independent wake correction.
+    """
+
+    pair: np.ndarray
+    offsets: np.ndarray
+    transverse: np.ndarray
+    target: np.ndarray
+    weight: np.ndarray
+    strip: np.ndarray
+
+    def apply(self, grad, delta):
+        """Fit the edge potentials in place for a field or its sensitivity columns.
+
+        The gradient is in m/s and the wake correction is in m^2/s.
+        Their derivatives with respect to the correction are in 1/m and
+        dimensionless, respectively.
+        """
+        along = np.einsum("sij,sij...->si...", self.offsets, grad[self.pair])
+        defect = delta[self.strip] - (along[:, 0] - along[:, 1])
+        grad[self.target] += np.einsum("sj,s...->sj...", self.weight, defect)
+
+    def outflow(self, velocity):
+        """Check flow towards the edge on both sides from the velocity in m/s."""
+        return np.all(np.sum(velocity[self.pair] * self.transverse, axis=2) > 0.0)
+
+
+def _edge_gradient(mesh, geom, wake, strip, velocity, onset, rates):
+    """Construct the auxiliary edge potential of Rose (1994) for a 3D wake.
+
+    Use the full mesh and the Morino velocity and onset in m/s. Keep the
+    derivative along the edge on each side. Fit the transverse derivative
+    on the side with the larger attainable Cp. This choice permits a real
+    outgoing speed there even when the crossflow is large. Hold the choice
+    fixed for the Newton solve. A base or a repeated panel does not give
+    two independent traces at a common edge.
+    """
+    pair = wake.wake_edges[:, :2]
+    nodes = wake.wake_edges[:, 2:]
+    shared = np.any(mesh.panels[pair, :, None] == nodes[:, None, None, :], axis=2)
+    if np.unique(pair).size != pair.size or not np.all(shared):
+        return None
+    ends = mesh.nodes[nodes]
+    offsets = ends.mean(axis=1)[:, None] - geom.centroid[pair]
+    edge = ends[:, 1] - ends[:, 0]
+    transverse = np.cross(edge[:, None], geom.normal[pair])
+    scale = np.sum(transverse * offsets, axis=2)
+    if np.any(scale == 0.0):
+        return None
+    # The dot product with the centroid-to-edge offset is now one.
+    transverse /= scale[:, :, None]
+    unit = transverse / np.linalg.norm(transverse, axis=2, keepdims=True)
+    v = velocity[pair]
+    parallel = v - np.sum(v * unit, axis=2, keepdims=True) * unit
+    limit = -np.sum(parallel**2, axis=2)
+    if rates:
+        limit += np.sum(onset[pair]**2, axis=2)
+    side = np.argmax(limit, axis=1)
+    rows = np.arange(len(pair))
+    weight = transverse[rows, side] * (1 - 2 * side[:, None])
+    return _EdgeGradient(pair, offsets, transverse, pair[rows, side], weight, strip)
+
+
 def _numerically_singular(jac: np.ndarray) -> bool:
     """Return True if the square matrix *jac* is singular to float64 round-off.
 
@@ -247,22 +326,45 @@ def solve_pressure_kutta(
     lo_idx = np.asarray(wake_lo, dtype=int).reshape(-1)
     v_on = np.asarray(v_onset_full, dtype=float)
     v_inf_f = float(v_inf)
-    delta = np.zeros(n_u, dtype=float)
 
     if n_u == 0 or v_inf_f <= 1.0e-12:
-        return PressureKuttaResult(delta, mu_f, 0, 0.0, True)
+        return PressureKuttaResult(np.zeros(n_u), mu_f, 0, 0.0, True)
     if up_idx.shape[0] != n_u or lo_idx.shape[0] != n_u:
         raise ValueError(
             f"The pressure Kutta system needs one residual per unknown: "
             f"{up_idx.shape[0]} residuals for {n_u} unknowns."
         )
 
+    return _iterate_pressure(
+        mu_f, z_f, grad_op, up_idx, lo_idx, normals_full, v_on, v_inf_f, rates, max_iter, tol,
+    )
+
+
+def _iterate_pressure(
+    mu_f, z_f, grad_op, up_idx, lo_idx, normals_full, v_on, v_inf_f, rates,
+    max_iter=MAX_ITERATIONS, tol=TOLERANCE, edge=None,
+):
+    """Start Newton at Morino, with an optional auxiliary edge potential.
+
+    Body doublets are in m^2/s. Onset and free-stream speeds are in m/s.
+    """
+    delta = np.zeros(z_f.shape[1], dtype=float)
+
+    def evaluate(mu, correction):
+        if edge is None:
+            return _surface_cp(grad_op, mu, v_on, normals_full, v_inf_f, rates)
+        grad = surface_gradient(grad_op, mu)
+        edge.apply(grad, correction)
+        return compute_surface_velocity_and_cp(v_on, normals_full, grad, v_inf_f, rates)
+
     # Gradients of all sensitivity columns: shape (Nf, 3, Nu).
     g_z = surface_gradient(grad_op, z_f)
+    if edge is not None:
+        edge.apply(g_z, np.eye(len(delta)))
     g_up = g_z[up_idx]
     g_lo = g_z[lo_idx]
 
-    v_surf, cp = _surface_cp(grad_op, mu_f, v_on, normals_full, v_inf_f, rates)
+    v_surf, cp = evaluate(mu_f, delta)
     resid = trailing_edge_residual(cp, up_idx, lo_idx)
     max_res = float(np.max(np.abs(resid)))
     if max_res < tol:
@@ -294,20 +396,23 @@ def solve_pressure_kutta(
                 lstsq_steps += 1
         n_iters += 1
 
-        # Backtracking: accept the first halving that lowers the residual,
-        # else take the full step.
+        # Keep the original search on the first pass. A full step can
+        # cross a stationary point. On the retry require a decrease.
         frac_used = 1.0
         for halve in range(6):
             frac = 0.5**halve
             trial = mu_f + z_f @ (frac * step)
-            _, cp_try = _surface_cp(grad_op, trial, v_on, normals_full, v_inf_f, rates)
+            _, cp_try = evaluate(trial, delta + frac * step)
             m_try = float(np.max(np.abs(trailing_edge_residual(cp_try, up_idx, lo_idx))))
             if m_try < max_res:
                 frac_used = frac
                 break
+        else:
+            if edge is not None:
+                break
         delta = delta + frac_used * step
         mu_f = mu_f + z_f @ (frac_used * step)
-        v_surf, cp = _surface_cp(grad_op, mu_f, v_on, normals_full, v_inf_f, rates)
+        v_surf, cp = evaluate(mu_f, delta)
         resid = trailing_edge_residual(cp, up_idx, lo_idx)
         max_res = float(np.max(np.abs(resid)))
         if max_res < tol:

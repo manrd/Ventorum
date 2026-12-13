@@ -158,6 +158,7 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The pressure Kutta condition of the 3D panel method no longer returns an unconverged result when its Newton iteration fails near the tip (for example AR 8 at h 0.6 m, jump 139.6): it starts again from the Morino solution with an auxiliary potential at the common trailing edge (Rose 1994, three-dimensional extension), which closed 73 of 84 failing cases of a 756-case map; a case whose only equal-pressure root has reverse flow at the trailing edge is refused with an error. Converged cases do not change.
 - The GPU nonlinear lifting line uses the circulation lift and slope of a polar that has both lift definitions, as the CPU does; it used the pressure lift (1.6 % lower CL on the test wing).
 - The free-flight trim moment is transferred to the centre of gravity with the near-field drag in all cases, so it no longer depends on the aircraft reference point when profile drag is off.
 - A linear section next to a tabulated section gives its analytic lift to both the pressure and the circulation channel, so the blend keeps the circulation curve.

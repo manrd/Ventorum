@@ -161,8 +161,11 @@ def test_pressure_kutta_warning_uses_the_actual_iteration_count(monkeypatch):
         return replace(state, n_iters=2, converged=False)
 
     monkeypatch.setattr(module, "solve_pressure_kutta", failed)
+    # No common shedding edge is available for the second solve.
+    monkeypatch.setattr(module, "_edge_gradient", lambda *args: None)
     with pytest.warns(RuntimeWarning, match="Pressure Kutta did not converge in 2 iterations"):
-        vt.analyze(_wing(), alpha_deg=4.0, settings=vt.SolverSettings(
-            solver_type="panel3d", n_panels=4, n_chord=6, panel_backend="numpy", panel_cache=False,
-            panel_kutta="pressure",
-        ))
+        with pytest.raises(module.ValidityError, match="Pressure Kutta did not converge in 2 iterations"):
+            vt.analyze(_wing(), alpha_deg=4.0, settings=vt.SolverSettings(
+                solver_type="panel3d", n_panels=4, n_chord=6, panel_backend="numpy", panel_cache=False,
+                panel_kutta="pressure",
+            ))
