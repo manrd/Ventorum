@@ -210,11 +210,12 @@ edge is always a node. The weight is smoothed until the adjacent panel
 length ratio stays at most 1.5. The limit of the smoothing is the
 uniform weight; when even the uniform weight cannot meet the 1.5 bound
 (very few panels), the function warns and returns the nodes. The
-fit-and-equidistribute pass repeats until the set stops moving, so
-repaneling an already repaneled set returns the same nodes; it fits a
-spline through the nodes, so `n_panels` is at least 3. A closed trailing
-edge stays closed; an open trailing edge keeps its two end points
-exactly.
+fit-and-equidistribute pass repeats until the largest node shift meets
+the tolerance or the pass limit triggers a warning. The tolerance is a
+fraction of the distance from the leading edge of the input spline to the
+trailing-edge midpoint. Each pass fits a spline through the nodes, so
+`n_panels` is at least 3. A closed trailing edge stays closed. An open
+trailing edge keeps its two end points exactly.
 
 The accuracy of the nodes depends on the input sampling. For an ellipse
 of thickness ratio 0.12 sampled uniformly in eccentric angle (721

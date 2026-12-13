@@ -104,6 +104,37 @@ def _solve(polar=None, *, wing=None, settings=None, conditions=None, **kwargs):
     )
 
 
+@pytest.mark.parametrize("flap", [False, True])
+def test_missing_moment_keeps_pressure_moment(flap):
+    wing = _wing(shape="4412")
+    if flap:
+        wing.controls = [ControlSurface("flap", 0.0, 1.0, 0.75, np.radians(5.0))]
+    alpha = np.radians(np.arange(-15.0, 21.0))
+    polar = TabulatedAirfoil(alpha=alpha, Cl_data=2 * np.pi * (alpha + np.radians(4.0)),
+                             Cd_data=np.zeros_like(alpha), Cm_data=None)
+    result = _solve(polar, wing=wing)
+    assert result.converged
+    pressure = result.details["cm_section_pressure"]
+    assert np.max(abs(pressure)) > 0.05
+    np.testing.assert_array_equal(result.spanwise[0].Cm_section, pressure)
+    assert result.totals.Cm == result.details["panel_result"].Cm
+    if not flap:
+        # A measured zero still requires the full inviscid subtraction.
+        zero = _solve(replace(polar, Cm_data=np.zeros_like(alpha)), wing=wing)
+        assert zero.converged
+        expected = zero.details["cm_section_pressure"] - zero.details["cm_section_inviscid"]
+        np.testing.assert_allclose(zero.spanwise[0].Cm_section, expected, rtol=1e-12, atol=1e-14)
+
+
+@pytest.mark.parametrize("symmetry", [False, True])
+def test_panel_trust_counts_main_semispan(symmetry):
+    wing = _wing()
+    wing.n_panels = 6
+    result = _solve(wing=wing, settings=_settings(n_panels=10, use_symmetry=symmetry))
+    assert result.symmetry_used == symmetry
+    assert any("Coarse spanwise mesh (n_panels=6 < 8)" in msg for msg in result.totals.trust.warnings)
+
+
 @pytest.mark.parametrize("backend", ["numpy", "numba"])
 @pytest.mark.parametrize("half", [True, False])
 def test_partition_identity(backend, half):
@@ -434,7 +465,20 @@ def test_negative_sweep_starts_from_nearest_positive(monkeypatch):
 
 
 @pytest.mark.parametrize("kutta", ["morino", "pressure"])
-def test_stall_branch(kutta):
+@pytest.mark.parametrize("mark_branch", [False, True])
+def test_stall_branch(kutta, mark_branch, monkeypatch):
+    from ventorum.viscous import alpha_correction as module
+
+    # Flag only the branch that lies entirely on the flat part of the polar.
+    residual = module._panel_residual
+
+    def mark_stalled_branch(*args):
+        state = residual(*args)
+        state["curve_outside"][:] = np.all(state["alpha_v"] > np.radians(13.0))
+        return state
+
+    if mark_branch:
+        monkeypatch.setattr(module, "_panel_residual", mark_stalled_branch)
     angles = np.radians(np.arange(-20.0, 41.0))
     cl = np.where(angles <= np.radians(12), 6.3 * angles,
                   np.where(angles >= np.radians(13), 0.5,
@@ -447,6 +491,9 @@ def test_stall_branch(kutta):
     assert result.details["branch_search_runs"] == 2
     for branch in result.details.get("branches", [result]):
         assert branch.converged
+        if mark_branch:
+            flagged = any("attached branch" in msg for msg in branch.totals.trust.warnings)
+            assert flagged == np.all(branch.details["alpha_eff"] > np.radians(13.0))
         if kutta == "pressure":
             panel = branch.details["panel_result"]
             assert panel.kutta_residual < 1e-8
@@ -456,13 +503,12 @@ def test_stall_branch(kutta):
             branch.totals.CL**2 / (np.pi * branch.totals.AR * branch.totals.CDi))
         # Defect-corrected polar (see test_cl_matches_polar).
         np.testing.assert_allclose(branch.spanwise[0].Cl, _defect_corrected(branch, polar), atol=1e-10)
-    # With the converged 2D reference, the target lift differs from the
-    # polar by the mesh error of the section, and the primary Newton
-    # solution is now a mixed branch (tip strips attached). The fully
-    # stalled solution is still one of the branches; before, it was the
-    # primary solution.
+    # The polar has a flat part beyond the drop at stall and a sloped
+    # part during that drop. The solutions use different parts at the tip.
     branches = result.details.get("branches", [result])
     assert len(branches) > 1
+    if mark_branch:
+        assert {bool(np.all(b.details["alpha_eff"] > np.radians(13.0))) for b in branches} == {False, True}
     assert any(all(flag == "post-stall, non-unique" for flag in b.details["strip_flags"]) for b in branches)
 
 

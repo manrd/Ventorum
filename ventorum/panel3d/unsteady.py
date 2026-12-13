@@ -18,6 +18,8 @@ from ventorum.aero.system import freestream_direction, lift_direction, side_dire
 from ventorum.airfoil import airfoil
 from ventorum.core.datatypes import Aircraft, FlightCondition, SolverSettings
 from ventorum.core.errors import InputError, ValidityError
+from ventorum.geometry.lattice import _sorted_sections, _surface_eta, resolve_spacing, surface_reference_line
+from ventorum.panel3d.mesh import CONTROL_TRANSITION, _active_controls, _transition_edge_lists
 from ventorum.panel3d.post import compute_surface_velocity_and_cp, surface_gradient
 from ventorum.panel3d.solver import PanelSolver
 from ventorum.solvers.panel3d import _build_geometry
@@ -31,6 +33,29 @@ from ventorum.unsteady.timedomain import (
 _DEFAULT_N_CHORD = 20
 _SHED_FRACTION = 0.25  # Katz and Plotkin (2001, chapter 13).
 _WAKE_BLOCK_BYTES = 64 * 2**20
+
+
+def _strip_dimensions(surf, meta, spacing):
+    """Return the mesh strip areas [m^2] and widths [m] from root to tip."""
+    controls = _active_controls(surf)
+    if not controls:
+        return meta["area"], meta["width"]
+    # The steady load report uses the requested stations. The wake also
+    # has strips at the ends of the control transitions.
+    rule = resolve_spacing(surf.spacing if surf.spacing is not None else spacing, surf, "vlm")
+    base, _ = _surface_eta(surf, len(meta["area"]), rule)
+    sections = _sorted_sections(surf)
+    fr = [s.y_frac for s in sections]
+    chords = [s.chord for s in sections]
+    edges, _, _ = _transition_edge_lists(
+        surf, base, controls, lambda eta: float(np.interp(eta, fr, chords)), CONTROL_TRANSITION,
+    )
+    # The two stations of a side closure do not enclose a wake strip.
+    edges = np.unique(edges)
+    _, y, z = surface_reference_line(surf, edges)
+    width = np.hypot(np.diff(y), np.diff(z))
+    chord = np.interp(edges, fr, chords)
+    return 0.5 * (chord[:-1] + chord[1:]) * width, width
 
 
 @dataclass(slots=True)
@@ -75,9 +100,11 @@ class _PanelStepper:
     strip_area : numpy.ndarray, optional
         Planform areas [m^2] in mesh strip order. Omit for a body without a wake.
     initial_wake : str
-        "impulsive" starts with no wake. "steady" starts with one long row.
+        "impulsive" starts with no wake. "steady" starts with one long row
+        at the mean flight condition before any motion or gust.
     wake_alignment : str
         Convect along the mean "freestream" or the mean "body" x axis.
+        Use "body" to keep the steady sheet fixed at nonzero incidence.
     uniform_gust : callable, optional
         Uniform air velocity in mean geometry axes [m/s] at time t [s].
         Treat it as opposite rigid translation.
@@ -194,11 +221,12 @@ class _PanelStepper:
         # Mesh strips run left tip to right tip for a symmetric surface.
         areas = []
         total_width = 0.0
-        for meta in geometry.geom_meta:
+        for surf, meta in zip(aircraft.surfaces, geometry.geom_meta):
+            area, width = _strip_dimensions(surf, meta, settings.spacing)
             if meta["is_symmetric"]:
-                areas.append(meta["area"][::-1])
-            areas.append(meta["area"])
-            total_width += (2 if meta["is_symmetric"] else 1) * np.sum(meta["width"])
+                areas.append(area[::-1])
+            areas.append(area)
+            total_width += (2 if meta["is_symmetric"] else 1) * np.sum(width)
         strip_area = np.concatenate(areas)
         if dt is None:
             if not condition.V_inf > 0:
@@ -292,6 +320,18 @@ class _PanelStepper:
             raise InputError("The uniform gust must give a finite velocity vector [m/s].")
         return gust
 
+    def _start_steady(self, gust):
+        """Solve one mean sample before a disturbance at time zero."""
+        # Use the same Simpson step as after a hold. The gust is zero
+        # before time zero. Store the old sheet in convecting coordinates.
+        origin = self.dt * (self._convection + gust / 6)
+        rhs = self._unit_rhs @ np.r_[self._stream, np.zeros(3)]
+        sheet = self._attached_row(rhs, origin, np.eye(3), starting_sheet=True)
+        self._prev_mu = self._solve(rhs, sheet)
+        if self._rows:
+            wake = self.solver.wake
+            self._strengths.append(self._prev_mu[wake.wake_up] - self._prev_mu[wake.wake_lo])
+
     def advance(
         self, *, x=0.0, y=0.0, z=0.0, roll=0.0, pitch=0.0, yaw=0.0,
         x_dot=0.0, y_dot=0.0, z_dot=0.0, roll_dot=0.0, pitch_dot=0.0, yaw_dot=0.0,
@@ -336,16 +376,18 @@ class _PanelStepper:
         at_rest = (not np.any(gust) and not np.any(mid)
                    and not any((x, y, z, roll, pitch, yaw, x_dot, y_dot, z_dot, roll_dot, pitch_dot, yaw_dot)))
         self._fixed = self._fixed and at_rest
+        if self._steady and self.step == 0 and not at_rest:
+            self._start_steady(gust)
         # Keep the finite, flat steady wake compressed up to the first
         # disturbance. Release it as a single material row at that point.
         steady = self._steady and at_rest and not np.any(self._convection[1:])
-        starting_sheet = self._steady and (steady or not self.step)
+        starting_sheet = steady or (self._steady and self._prev_mu is None)
         first = self._attached_row(rhs, origin, rot, starting_sheet)
         mu = self._solve(rhs, first)
         jump = mu[solver.wake.wake_up] - mu[solver.wake.wake_lo]
-        if self.step == 0:
+        if self._prev_mu is None:
             mu_dot = np.zeros_like(mu)
-        elif self.step == 1:
+        elif self._prev2_mu is None:
             mu_dot = (mu - self._prev_mu) / self.dt
         else:
             mu_dot = (3 * mu - 4 * self._prev_mu + self._prev2_mu) / (2 * self.dt)

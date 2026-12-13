@@ -43,6 +43,7 @@ import numpy as np
 from ventorum.core.errors import InputError
 from ventorum.ibl2d import closure as cl
 from ventorum.ibl2d import equations as eq
+from ventorum.ibl2d import transition as tr
 from ventorum.ibl2d.dual import constant, variables
 
 __all__ = [
@@ -214,7 +215,8 @@ def station_newton(kind, st1, ue2, dxi, re, guess, *, ncrit=None, w_forced=None,
     guess : tuple of array
         First estimate of ``(theta, delta_star, c)`` downstream.
     ncrit, w_forced : array, optional
-        Transition data for the TRANSITION kind.
+        Transition data for the TRANSITION kind. When ncrit is None,
+        w_forced holds the fraction from the laminar prediction.
     h_fix : array, optional
         When given, the kinetic-energy equation is replaced by H = h_fix
         (used only to build a first estimate past a separation point).
@@ -331,6 +333,23 @@ def _turbulent_ceq_sqrt(xp, th, ds, ue, re):
     us = cl.slip_velocity(h, hs, xp=xp)[0]
     ceq = cl.equilibrium_shear_coefficient(h, hs, us, xp=xp)[0]
     return xp.sqrt(eq.TRANSITION_CTAU_FACTOR * ceq)
+
+
+def _march_fraction(xp, st1, n2, dx, re, ncrit, forced):
+    """Invert the laminar amplification increase before a turbulent step.
+
+    The rate is constant on the active part of the interval. If growth
+    starts inside it, count back from N2. Otherwise count from N1. When
+    the laminar prediction does not reach ncrit, only the trip applies.
+    """
+    th, ds, n1, ue = st1
+    h = ds / th
+    active = ue * th * re > tr.critical_re_theta(h, xp=xp)[0]
+    rate = tr.amplification_rate(h, xp=xp)[0] * tr.growth_factor(h, xp=xp)[0] / th
+    reaches = (n2 >= ncrit) & (rate > 0.0)
+    inc = xp.where(reaches, dx * rate, 1.0)
+    w = xp.where(active, (ncrit - n1) / inc, 1.0 - (n2 - ncrit) / inc)
+    return xp.where(reaches & (w < forced), w, forced)
 
 
 def march_direct_batch(s, ue_batch, Re_ref_batch, xp=None, *, ncrit=9.0, forced_transition_s=None,
@@ -489,10 +508,10 @@ def march_direct_batch(s, ue_batch, Re_ref_batch, xp=None, *, ncrit=9.0, forced_
             if bool(xp.any(go)):
                 jdx = idx[go]
                 stj = tuple(a[jdx] for a in sub_s)
+                w = _march_fraction(xp, stj, n2[go], dx[jdx], re[jdx], nc[jdx], wf[go])
                 g_c = _turbulent_ceq_sqrt(xp, t2[go], d2[go], u2[jdx], re[jdx])
                 t3, d3, c3, ok3, w3 = station_newton(eq.TRANSITION, stj, u2[jdx], dx[jdx], re[jdx],
-                                                     (t2[go], d2[go], g_c), ncrit=nc[jdx],
-                                                     w_forced=wf[go])
+                                                     (t2[go], d2[go], g_c), w_forced=w)
                 new_th[jdx] = t3
                 new_ds[jdx] = d3
                 new_c[jdx] = c3
@@ -501,7 +520,7 @@ def march_direct_batch(s, ue_batch, Re_ref_batch, xp=None, *, ncrit=9.0, forced_
                 post[jdx] = True
                 p_th[jdx], p_ds[jdx], p_n[jdx], p_u[jdx] = stj[0], stj[1], stj[2], stj[3]
                 p_dx[jdx] = dx[jdx]
-                p_wf[jdx] = wf[go]
+                p_wf[jdx] = w
                 wcl = xp.where(w3 < 0.0, 0.0 * w3, xp.where(w3 > 1.0, 1.0 + 0.0 * w3, w3))
                 xtr[jdx] = s1v + wcl * (sv[i] - s1v)
         for kind, sel in ((eq.POST, trb & post_prev), (eq.TURBULENT, trb & ~post_prev)):
@@ -511,8 +530,7 @@ def march_direct_batch(s, ue_batch, Re_ref_batch, xp=None, *, ncrit=9.0, forced_
             st = tuple(a[idx] for a in sub_s)
             extra = {}
             if kind == eq.POST:
-                extra = dict(st0=(p_th[idx], p_ds[idx], p_n[idx], p_u[idx]), dxi0=p_dx[idx], ncrit=nc[idx],
-                             w_forced=p_wf[idx])
+                extra = dict(st0=(p_th[idx], p_ds[idx], p_n[idx], p_u[idx]), dxi0=p_dx[idx], w_forced=p_wf[idx])
             t2, d2, c2, ok, _ = station_newton(kind, st, u2[idx], dx[idx], re[idx], (st[0], st[1], st[2]),
                                                **extra)
             new_th[idx] = t2
@@ -543,9 +561,9 @@ def march_direct_batch(s, ue_batch, Re_ref_batch, xp=None, *, ncrit=9.0, forced_
     nn = xp.where(TURB, nan + 0.0 * C, C)
     m = ue * DS
     if xp is np:
-        trans = np.gradient(m, sv, axis=1) if n > 2 else (m[:, 1:] - m[:, :-1]) / (sv[1:] - sv[:-1])
+        trans = np.gradient(m, sv, axis=1)
     else:
-        trans = xp.gradient(m, spacing=(sv,), dim=1)[0] if n > 2 else (m[:, 1:] - m[:, :-1]) / (sv[1:] - sv[:-1])
+        trans = xp.gradient(m, spacing=(sv,), dim=1)[0]
     return BoundaryLayerResult(
         s=sv,
         ue=ue,

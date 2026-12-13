@@ -223,6 +223,29 @@ a minor version can change a public interface.
   result by 6e-8 to 1e-5.
 - The lift-slope clamp warning is kept on cached lattices and reaches the trust
   warnings.
+- Ground validity, the lifting-line ground refusal and the ground trust rules use
+  the largest physical chord, so a small reference chord no longer hides ground
+  proximity. The ground results keep h_over_c on the reference chord and report
+  the physical ratio in h_min_over_c.
+  For a tapered wing with the default reference chord (the mean aerodynamic
+  chord), the lifting-line refusal now uses the root chord and starts at a
+  larger height.
+- Two-variable decambering of the viscous coupling is bounded at the tip, and a
+  trust warning reports the remaining tip moment error when it grows with
+  refinement.
+- The viscous 3D panel coupling keeps the pressure moments when a polar has no
+  Cm data, follows the attached branch of the section curve near its peak, and
+  uses the actual main strip count for its trust checks.
+- The 3D panel time stepper includes the transition strips of part-span flaps
+  and starts a steady case from the converged solution.
+- The slender-body crossflow factor applies at every separation station, and
+  slender-body forces are reported in wind axes.
+- `AirfoilShape.max_camber()` returns the camber of largest magnitude with its
+  sign and position: an inverted section can give a negative value, and a
+  deflected flap can move the maximum aft.
+- The repanel tolerance scales with the chord. The 2D boundary-layer march gives
+  a transpiration value at each station and uses the onset of amplification
+  for free transition in the direct march.
 
 - The tuner checks the free memory (and the free commit on Windows) before each batch trial and reduces or skips the trial instead of failing with a MemoryError; a MemoryError ends the larger trials and keeps the completed ones. Without a memory reading (macOS) it tries all worker counts.
 - The tuner self-check compares thread counts in interleaved pairs with a minimum sample time and a noise allowance (two noise standard deviations from the median absolute deviation, divided by the square root of the pair count), so timing noise at millisecond case times no longer drops good entries; the profile records the proposed, confirmed and kept counts.

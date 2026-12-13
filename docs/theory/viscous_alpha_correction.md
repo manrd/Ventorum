@@ -290,6 +290,24 @@ the table. The largest absolute residual of either coefficient must
 fall below `tol`. A sweep carries both angles forward. The branch search
 changes the starting value of $\delta_1$ and keeps the current $\delta_2$.
 
+**Limit near a free tip.** A finite polar moment can require a large
+change of camber as the tip strip narrows. Mukherjee, Gopalarathnam and
+Kim (2003, Eqs. 1 and 2) use the viscous minus potential difference for
+an isolated airfoil. For a finite wing, Mukherjee and Gopalarathnam
+(2006, steps 4 and 7) compare the moment of each strip with the polar
+moment. Both schemes keep a constant polar moment as the target.
+
+Ventorum checks the maximum absolute change of angle on the chord,
+$|\delta_1|+|\delta_2|/2$ [rad]. A turn of at least 90 deg gives a
+trust warning. If a trial leaves the principal range of signed angles
+($-\pi$ to $\pi$), the solver limits this trial and all later trials of
+this solve to the forward half-plane. On each strip that exceeds 90 deg,
+it scales both modes by the same factor to reach 90 deg. This numerical
+guard leaves the polar targets unchanged. The solver evaluates the
+original lift and moment residuals after the limit. A residual above
+the tolerance means the solution did not converge. Check the strip
+loads and residuals when you refine the mesh.
+
 The result stores both angles in `details["delta"]` and `details["delta2"]`
 [rad]. The arrays `cm_inviscid`, `cm_viscous` and `cm_flap_offset` in
 `details` give the computed moment, the target and the offset added to the
@@ -537,15 +555,24 @@ In ground effect this is the pitch curve $C_l(\alpha; h_j)$, with one
 three points of the tangent). In free air one Morino factorization gives
 the lift at any onset angle and its exact derivative. A bracketed root
 finder (Brent 1973) solves this equation to the round-off of the curve
-(absolute tolerance $10^{-15}$ rad). The inversion of the
-tangent, $\alpha_{0,j,2D}+c_{l,j}/a_{j,2D}$, is the start value; the
-bracket grows from it in steps that double. The Newton Jacobian uses
+(absolute tolerance $10^{-15}$ rad). The search follows the attached
+branch from zero incidence. It brackets the first zero of the lift
+slope before it searches for a lift root in an interval that contains
+an extremum. This selects the attached root when two angles give the
+same lift. The Newton Jacobian uses
 $\partial\alpha_{e,j}/\partial c_{l,j}=1/C_l'(\alpha_{e,j})$, with a
 central difference of $10^{-5}$ rad on the pitch curve
 (`GROUND_CURVE_STEP`) and the exact derivative in free air. The search stays at the attitudes between $-90$
-and $+90$ deg at which the cut section clears the ground. A lift outside
-the range of these attitudes gets the tangent continuation from the
-last attitude of the range and a trust note. The reported section line
+and $+90$ deg at which the cut section clears the ground. At a lift
+extremum the angle stays at the extremum for any further increase in
+the requested lift magnitude. The Jacobian uses the zero derivative
+of this constant continuation. When ground contact comes first, the
+solver continues the last clear tangent. If the slope vanishes in the
+last search interval before contact, the solver uses the section-line
+slope for the continuation from that extremum. If the section touches
+the ground at zero incidence, or if its lift slope there is not
+positive, the solver uses the section line alone.
+A request outside the branch gives a trust note. The reported section line
 (`lift_slope_section`, `alpha0_section`) and the moment quadratic stay
 those of the tangent; the inviscid section moment is read at the
 inverted angle.
@@ -656,9 +683,12 @@ the conventions. `SpanwiseResult.Cd_profile` holds $C_{d,j}$ of each strip
 The lumped section moment correction is
 
 $$\Delta C_{m,j}=C_{m,\mathrm{visc},j}(\alpha_{v,j})
--C_{m,2D,\mathrm{inv},j}(\alpha_{e,j}),\qquad
-\alpha_{e,j}=\alpha_{0,j,2D}+C_{l,p,j}/a_{j,2D}.$$
+-C_{m,2D,\mathrm{inv},j}(\alpha_{e,j}).$$
 
+Here $\alpha_{e,j}$ is the angle from the attached branch above. If
+the polar has no moment data, $\Delta C_{m,j}=0$. The strip keeps its
+pressure moment, including the effect of a deflected flap. A supplied
+zero moment is a valid target and differs from missing data.
 The strip moment receives this correction about its local span axis.
 The area-and-chord integral corrects the total body moments. The pressure
 distribution itself keeps its one-variable correction. A polar with the
