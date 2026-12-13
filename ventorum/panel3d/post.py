@@ -22,8 +22,9 @@ a spanwise saw-tooth of the trailing-edge doublets; these panels use the
 edge-neighbour least-squares fit anchored at the panel value. At the
 trailing edge each equation uses the inverse distance in the panel plane
 (Blazek 2015, chapter 5). No step differentiates across the doublet
-jump of the wake. At a wide swept root, the first resolved nose panels
-use differences along the two panel medians (Maskew 1987, section 3.4).
+jump of the wake. At a swept root, the first resolved nose rows blend
+Green-Gauss with differences along the two panel medians (Maskew 1987,
+section 3.4). The weight depends only on the mesh.
 The previous operator (inverse-distance node values,
 Shepard 1968) is kept for comparison in
 ``_build_surface_gradient_operator_shepard``.
@@ -72,7 +73,6 @@ import scipy.spatial
 
 from ventorum.aero.system import freestream_direction, lift_direction
 from ventorum.core.datatypes import FlightCondition
-from ventorum.core.trust import PANEL3D_ROOT_NOSE_OFFSET_RATIO
 from ventorum.geometry.lattice import CORE_RADIUS_FRACTION
 from ventorum.panel3d.wake import PanelWake
 
@@ -749,6 +749,17 @@ def _gradient_matrix(rows: list, cols: list, vals: list, n_p: int) -> scipy.spar
     return op
 
 
+def _swept_nose_weight(offset: float, radius: float) -> float:
+    """Return the directional weight for a half-strip offset and nose radius [m].
+
+    The ramp minimises the root pressure error on the swept NACA 0012
+    meshes in the theory manual. A zero radius leaves no resolved row.
+    """
+    if radius <= 0.:
+        return 0.
+    return float(np.clip((offset / radius - 4.3) / 1.1, 0., 1.))
+
+
 def _swept_nose_rows(pts, ids, quad, wake):
     """Select at most three rows inside one mesh nose radius [m].
 
@@ -793,7 +804,8 @@ def _swept_nose_rows(pts, ids, quad, wake):
         if np.argmin(local[:, 0]) != mid:
             continue
         radius = chord * section_nose_radius(local[::-1])
-        if offset <= PANEL3D_ROOT_NOSE_OFFSET_RATIO * radius:
+        weight = _swept_nose_weight(offset, radius)
+        if weight == 0.:
             continue
         for step in (-1, 1):
             for j in range(3):
@@ -804,9 +816,9 @@ def _swept_nose_rows(pts, ids, quad, wake):
                 front, rear = path[a], path[b]
                 if (front, rear) not in edge or (rear, front) not in edge:
                     break
-                targets.append(edge[front, rear])
+                targets.append((*edge[front, rear], weight))
                 i, q = edge[rear, front]
-                targets.append((i, q[[1, 0, 3, 2]]))
+                targets.append((i, q[[1, 0, 3, 2]], weight))
     return targets
 
 
@@ -814,8 +826,8 @@ def _swept_nose_stencils(pts, pan, kinds, wake):
     """Find the nose panels of wide swept roots on the full mesh [m].
 
     Return each panel, its corners in chord and span order, its four
-    edge neighbours and two more chord neighbours. A missing, cut or
-    ambiguous edge excludes the row.
+    edge neighbours, two more chord neighbours and the directional weight.
+    A missing, cut or ambiguous edge excludes the row.
     """
     if kinds is None or not len(wake) or not np.any(kinds != "surface"):
         return []
@@ -846,7 +858,7 @@ def _swept_nose_stencils(pts, pan, kinds, wake):
         return None
 
     stencils = []
-    for i, q in targets:
+    for i, q, weight in targets:
         sides = q[[[0, 3], [1, 2], [0, 1], [3, 2]]]
         neighbours = [across(i, a, b) for a, b in sides]
         if None in neighbours:
@@ -855,20 +867,21 @@ def _swept_nose_stencils(pts, pan, kinds, wake):
             far = set(pan[j]).difference(edge)
             neighbours.append(across(j, *far))
         if None not in neighbours:
-            stencils.append((i, q, neighbours))
+            stencils.append((i, q, neighbours, weight))
     return stencils
 
 
 def _nose_gradient_entries(stencils, pts, cen):
     """Return sparse gradient entries [1/m] for the swept nose panels.
 
-    Maskew (1987), NASA CR-4023, section 3.4, equations (48) and (49).
+    Maskew (1987), NASA CR-4023, section 3.4, equations (48) and (49)
+    give the three-point derivative and the tangential components.
     Measure distances through the shared edge midpoints [m], also across
     the symmetry plane. The actual opposite doublet retains the odd part
     of the solution in sideslip and roll. In the chord direction use a
-    five-point quadratic fit on the nonuniform arc (Gorry 1991).
+    least-squares quadratic, as in Gorry (1991), on five arc positions.
     """
-    ids, corners, neighbours = (np.asarray(a) for a in zip(*stencils))
+    ids, corners, neighbours, weight = (np.asarray(a) for a in zip(*stencils))
     # The neighbours are fore, aft, inboard, outboard, then the next
     # fore and aft panels. At the nose the fore panel is on the other side.
     vertices = pts[corners]
@@ -900,8 +913,7 @@ def _nose_gradient_entries(stencils, pts, cen):
     # Use differences from the panel value to keep a constant field exact.
     coeff = np.concatenate([coeff, -coeff.sum(axis=1, keepdims=True)], axis=1)
     cols = np.column_stack([neighbours[:, [4, 0, 1, 5, 2, 3]], ids])
-    rows = 3 * ids[:, None, None] + np.arange(3)
-    return ids, np.broadcast_to(rows, coeff.shape).ravel(), np.repeat(cols, 3), coeff.ravel()
+    return ids, cols, coeff, weight
 
 
 def build_surface_gradient_operator(
@@ -965,9 +977,10 @@ def build_surface_gradient_operator(
        a linear doublet field on a flat stencil, and the trailing-edge
        pressure stays sensitive to the strength of each wake strip, which
        the pressure Kutta iteration needs.
-    4. Wide swept roots. On resolved nose rows, use the two directions
-       of Maskew (1987, section 3.4) with a five-point chordwise fit
-       (Gorry 1991). See :func:`_swept_nose_stencils` for the gate.
+    4. Wide swept roots. Blend the Green-Gauss rows with the directional
+       rows of :func:`_nose_gradient_entries`. The weight increases from
+       zero to one as the half-strip offset increases from 4.3 to 5.4
+       mesh nose radii. See :func:`_swept_nose_stencils` for the gate.
 
     The previous operator (inverse-distance node values for all groups) is
     kept in :func:`_build_surface_gradient_operator_shepard` for
@@ -1269,24 +1282,32 @@ def _gradient_operator_arrays(
     cols: list[np.ndarray] = []
     vals: list[np.ndarray] = []
 
-    # Select directional rows before the Green-Gauss sum. All other
-    # panels keep the same node values and the same order of the sum.
+    # Blend the two gradients before the velocity and pressure calculation.
+    # Only full-weight stencils replace the Green-Gauss rows completely.
     interior = has_row & (open_corners == 0)
+    mixed = None
     if swept_nose and use_kinds:
         stencils = _swept_nose_stencils(pts, pan, kind_arr, w_rows)
         selected = [s for s in stencils if interior[s[0]]]
         if selected:
-            ids, r, c, v = _nose_gradient_entries(selected, pts, cen)
-            interior[ids] = False
-            rows.append(r)
-            cols.append(c)
-            vals.append(v)
+            ids, col, coeff, weight = _nose_gradient_entries(selected, pts, cen)
+            partial = weight < 1.
+            interior[ids[~partial]] = False
+            if np.any(partial):
+                mixed = ids[partial], 1. - weight[partial]
+            row = 3 * ids[:, None, None] + np.arange(3)
+            rows.append(np.broadcast_to(row, coeff.shape).ravel())
+            cols.append(np.repeat(col, 3))
+            vals.append((weight[:, None, None] * coeff).ravel())
     # Interior panels: node values and Green-Gauss (Blazek 2015). A corner
     # weight component that is exactly zero gives no entry.
     gg = np.nonzero(interior)[0].astype(np.int64, copy=False)
     if gg.size > 0:
         c_gg = corner[gg]
         corner_w = _green_gauss_corner_weights(pts, c_gg, n_corner[gg], nrm[gg], area[gg])
+        if mixed is not None:
+            ids, fraction = mixed
+            corner_w[np.searchsorted(gg, ids)] *= fraction[:, None, None]
         g_slot, g_pos = np.nonzero(has_corner[gg])
         g_inc = np.searchsorted(inc_codes, c_gg[g_slot, g_pos] * n_p64 + gg[g_slot])
         owner, entry = _csr_expand(all_ptr, list_of_inc[g_inc])
@@ -1528,6 +1549,9 @@ def _build_surface_gradient_operator_reference(
             node_cache[key] = (g_idx, w, closed)
         return node_cache[key]
 
+    nose = {}
+    if use_kinds and not shepard:
+        nose = {s[0]: s for s in _swept_nose_stencils(pts, pan, kind_arr, w_rows)}
     rows: list[int] = []
     cols: list[int] = []
     vals: list[float] = []
@@ -1555,6 +1579,17 @@ def _build_surface_gradient_operator_reference(
                 cols.extend(idx.tolist())
                 vals.extend(mat[comp].tolist())
             continue
+        # Assemble one closed panel at a time, including the zero entries.
+        weight = 0.
+        if i in nose:
+            _, col, coeff, weights = _nose_gradient_entries([nose[i]], pts, cen)
+            weight = weights[0]
+            for comp in range(3):
+                rows.extend([3 * i + comp] * col.shape[1])
+                cols.extend(col[0].tolist())
+                vals.extend((weight * coeff[0, :, comp]).tolist())
+            if weight == 1.:
+                continue
         n_i = nrm[i]
         corner_w = np.zeros((k, 3))
         for e in range(k):
@@ -1562,6 +1597,8 @@ def _build_surface_gradient_operator_reference(
             ev = np.cross(pts[vs[b]] - pts[vs[e]], n_i) * (0.5 / area[i])
             corner_w[e] += ev
             corner_w[b] += ev
+        if weight:
+            corner_w *= 1. - weight
         for kk in range(k):
             g_idx, w = corner_nodes[kk]
             for comp in range(3):

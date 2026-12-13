@@ -395,17 +395,17 @@ The node values smooth the doublet error of the thin triangle fans at the poles 
 
 At a wide swept root the corner fit can extrapolate across the nose.
 The [directional gradient](panel3d.md#directional-gradient-at-a-swept-root)
-applies when half the leading-edge offset exceeds five root nose radii.
-It covers only the first three rows with root edge midpoints within one radius of the nose.
-These limits are Ventorum choices.
+enters the Green-Gauss operator with a weight that rises linearly from zero to one
+as the half-strip leading-edge offset increases from 4.3 to 5.4 mesh nose radii.
+It covers only complete interior stencils in the first three rows with root edge midpoints within one radius.
 The span derivative uses the opposite half and the next strip at the same chord index
-(B. Maskew, NASA CR-4023, 1987, section 3.4).
-The chord derivative uses a quadratic fit to five panel values along the same strip
-([P. A. Gorry, 1991](https://doi.org/10.1021/ac00005a031)).
+(B. Maskew, NASA CR-4023, 1987, section 3.4, equations 48 and 49).
+The chord derivative uses five panel values along the strip.
+It uses a least-squares quadratic, as in [P. A. Gorry (1991)](https://doi.org/10.1021/ac00005a031).
 The two unit medians give the basis for the tangent-plane gradient.
-The rule changes only complete interior stencils in the common sparse operator.
-If the nose is unresolved, the local pressure note remains.
-Refine in span to check pressure aft of these rows.
+The blend can slightly increase the error for an odd span field compared with the full directional fit.
+The solver warns when the offset exceeds five input nose radii. Large errors can remain aft of these rows.
+Use a narrower root strip, for example the default cosine span spacing.
 
 At each panel of a wake pair the solver divides both sides by the
 in-plane centroid distance $\lVert\Delta\mathbf{r}_{ij,t}\rVert$

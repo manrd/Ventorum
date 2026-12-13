@@ -410,11 +410,11 @@ def test_steep_root_mesh_checks_direct():
 
 
 @pytest.mark.parametrize("kutta", ["morino", "pressure"])
-@pytest.mark.parametrize("nc", [8, 36])
-def test_swept_nose_pressure_note(kutta, nc):
+@pytest.mark.parametrize("sweep,nc", [(45., 8), (45., 36), (10., 36)])
+def test_swept_nose_pressure_note(kutta, sweep, nc):
     """Keep the local Cp warning separate from the score for integrated loads."""
     wing = _straight_wing(semi_span=2.5)
-    wing.sweep_le = np.radians(45.0)
+    wing.sweep_le = np.radians(sweep)
     wing.sections[0].shape = airfoil("0012", n_points=21).coords
     cond = FlightCondition(V_inf=30.0, alpha=np.radians(10.0))
     settings = SolverSettings(n_panels=6, n_chord=nc, spacing="uniform", panel_backend="numpy", panel_kutta=kutta)
@@ -423,14 +423,15 @@ def test_swept_nose_pressure_note(kutta, nc):
         result = make_solver("panel3d").solve(vt.Aircraft(surfaces=[wing]), [cond], settings)[0]
     trust = result.totals.trust
     notes = [w for w in trust.warnings if "Swept leading edge" in w]
-    if nc == 36:
+    if sweep == 10.:
         assert notes == []
         assert not any("Swept leading edge" in w for w in result.details["notes"])
         return
-    # The first mesh interval misses the rounded nose. Keep the warning.
+    # A resolved nose still has pressure errors aft of the first rows.
     assert len(notes) == 1
     note = notes[0]
     assert "Cp" in note and "root" in note and "nose radii" in note and "cosine" in note
+    assert "directional differences" in note and "aft" in note and "narrower root strip" in note
     assert "section coordinates" not in note
     assert note in result.details["notes"]
     assert not any(note in str(w.message) for w in caught)
@@ -460,7 +461,8 @@ def test_swept_root_note_uses_the_nose_on_a_tilted_station():
     wing.spacing = "uniform"
     assert _root_note(wing, 6) == []
     wing.sweep_le = np.radians(45.)
-    assert _root_note(wing, 6) == []
+    assert _root_note(wing, 22) == []
+    assert len(_root_note(wing, 6)) == 1
     assert len(_root_note(wing, 6, nc=8)) == 1
 
 
@@ -470,7 +472,8 @@ def test_swept_root_offset_uses_section_leading_edges():
     wing.spacing = "uniform"
     assert _root_note(wing, 6) == []
     wing.sections[1].x_le = 2.5
-    assert _root_note(wing, 6) == []
+    assert _root_note(wing, 22) == []
+    assert len(_root_note(wing, 6)) == 1
     notes = _root_note(wing, 6, nc=8)
     assert len(notes) == 1 and "Swept leading edge at the root" in notes[0]
     wing.is_symmetric = False
@@ -489,8 +492,10 @@ def test_swept_root_offset_uses_section_leading_edges():
 @pytest.mark.parametrize("sweep,spacing,ns,nc,warn", [
     (45.0, "uniform", 6, 8, True),
     (45.0, "uniform", 11, 8, True),
-    (45.0, "uniform", 6, 36, False),
-    (45.0, "uniform", 11, 36, False),
+    (45.0, "uniform", 6, 36, True),
+    (45.0, "uniform", 11, 36, True),
+    (45.0, "uniform", 16, 36, True),
+    (45.0, "uniform", 17, 36, False),
     (45.0, "uniform", 22, 72, False),
     (45.0, None, 16, 36, False),
     (45.0, None, 22, 36, False),

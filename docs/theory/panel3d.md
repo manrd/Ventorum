@@ -281,39 +281,61 @@ A sharp nose gives a small radius.
 The gradient operator follows the root contour from one trailing-edge panel to the other.
 The two sides have equal panel counts, so the middle node is the nose even on a rotated section.
 The operator estimates $r_{\mathrm{LE}}$ from this mesh contour in the local chord frame.
-If $|\Delta x_{\mathrm{LE}}|/2 > 5\,r_{\mathrm{LE}}$, it uses directional differences on
-rows 0, 1 and 2 whose root edge midpoints lie within one radius aft of the nose.
-The limit of five radii comes from the onset of false suction on uniform-span swept wings.
-The limits on offset, distance and row count are Ventorum choices.
-They confine the change to the nose of the two strips next to the symmetry plane.
+The rule applies to rows 0, 1 and 2 of the two strips next to the symmetry plane.
+The midpoint of the root edge must lie within one radius aft of the nose.
+An open corner, a cut edge or an incomplete set of surface quadrilaterals keeps the original gradient.
+For a resolved row let $R=|\Delta x_{\mathrm{LE}}|/(2 r_{\mathrm{LE}})$.
+Blend the Green-Gauss row $G_i$ and the directional row $H_i$ before the velocity calculation.
 
-Follow the panel medians in the chord and span directions
-([B. Maskew, 1987, NASA CR-4023](https://ntrs.nasa.gov/citations/19900004884), sections 3.1.2 and 3.4,
-equations 48 and 49). Measure each distance between centres as the sum of the two
-distances to their shared edge midpoint. This follows the surface around the nose and across the sweep kink.
-With inboard and outboard distances $a,b$ and doublets $\mu_-,\mu_+$, the span derivative is
+$$w=\operatorname{clip}\left(\frac{R-4.3}{1.1},0,1\right),\qquad
+\nabla_s\mu_i=[(1-w)G_i+wH_i]\boldsymbol{\mu}.$$
+
+The weight depends only on geometry. The gradient stays linear in the doublets.
+At fixed row eligibility the operator varies continuously with the sweep offset.
+The row limits and the ramp are Ventorum choices.
+
+To form $H_i$, follow the two panel medians
+([B. Maskew, 1987, NASA CR-4023](https://ntrs.nasa.gov/api/citations/19900004884/downloads/19900004884.pdf#page=62),
+sections 3.1.2 and 3.4). Measure the distance between centres through the shared edge midpoint.
+This follows the surface around the nose and across the sweep kink.
+For inboard and outboard distances $a,b$ and doublets $\mu_-,\mu_+$, equation (48) gives the span derivative
 
 $$D_v = \frac{b(\mu_i-\mu_-)/a + a(\mu_+-\mu_i)/b}{a+b}.$$
 
 Use the actual doublet of the opposite half for $\mu_-$. This retains the odd part in sideslip and roll.
 In the chord direction use the two neighbours on each side of the panel, all in the same strip.
-Fit $A+B s+C s^2$ by least squares at the five signed arc positions $s$ measured from the panel centre
-([P. A. Gorry, 1991](https://doi.org/10.1021/ac00005a031), differentiation on a nonuniform grid).
-The larger set reduces sensitivity to errors in individual doublets on the short arcs.
-It preserves a quadratic in arc length. The chord derivative is $D_u=B$.
+Fit a least-squares quadratic, as in [P. A. Gorry (1991)](https://doi.org/10.1021/ac00005a031).
+Ventorum uses five signed arc positions $s$ from the panel centre to reduce sensitivity to individual doublet errors.
+For $A+B s+C s^2$ the chord derivative is $D_u=B$.
 
-Let $U$ have the two unit median vectors as rows. The minimum-norm solution
-$\nabla_s\mu_i=U^+ (D_u,D_v)^\mathsf{T}$ resolves both derivatives in the panel plane
-even when the medians are oblique. Both fits give weights in the same sparse operator.
-The CPU and GPU use it for both Kutta conditions. The wake strengths and the Trefftz drag do not change.
+Maskew resolves the derivatives into tangential components in equation (49).
+In Ventorum's normalisation, let $U$ have the two unit median vectors as rows.
+The minimum-norm solution $H_i\boldsymbol{\mu}=U^+ (D_u,D_v)^\mathsf{T}$
+gives the tangent-plane gradient even when the medians are oblique.
+The CPU and GPU use the same sparse operator for both Kutta conditions.
+The wake strengths and the Trefftz drag do not change.
 
-An open corner, a cut edge or an incomplete set of surface quadrilaterals keeps the original gradient.
+The calibration used a rectangular AR 5 NACA 0012 wing at 10 deg angle of attack.
+It covered 30 and 45 deg sweep, 6, 11, 16, 17, 22 and 44 uniform strips per half-span,
+and 36 and 72 panels per side of the section.
+The reference used cubic splines of the doublets on a 60 by 112 cosine mesh at span fraction 0.005.
+The comparison used the local $x/c$ of each of the first three panel centres on both sides.
+The search used steps of 0.1 radius. It kept the node gradient on the narrow-strip check
+and the full directional derivative on the wide cosine-strip check.
+The lowest root-mean-square error in $C_p$ was 0.595 for the ramp from 4.3 to 5.4 radii.
+The five-radius switch gave 0.609. Green-Gauss alone gave 3.928 and the directional fit alone gave 0.612.
+The optimum depends on the sample positions.
+
+For the odd field $\mu=y$ with unit slope, the exact gradient is
+$\mathbf{e}_y-n_y\mathbf{n}$. At 45 deg sweep with 16 uniform strips and 36 chord panels,
+the blend raises the root-mean-square vector error on these rows from round-off
+with the full directional fit to 0.00185. Green-Gauss alone gives 0.00597.
+
 The trust check estimates the radius from the input section, which can differ slightly from the mesh fit.
-It retains the local warning above the offset limit if the first upper and lower panels on both halves
-do not all have the directional stencil. The trust score covers integrated loads.
-At fixed coarse span spacing, chord refinement can move the error to rows aft of the gate.
+It warns whenever the half-strip offset exceeds five input nose radii, even with the directional fit.
+The trust score covers integrated loads. Large local pressure errors can remain aft of the first rows.
 Compare pressure at fixed local $x/c$ and span fraction on the same side of the wing.
-Use a narrower root strip, for example cosine spacing.
+Use a narrower root strip, for example the default cosine span spacing.
 
 ### Pressure Coefficient
 

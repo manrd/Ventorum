@@ -14,6 +14,7 @@ from ventorum.panel3d.mesh import _resample_section, _split_selig, mesh_lifting_
 from ventorum.panel3d.post import (
     FOLD_ANGLE_DEG,
     _gradient_operator_arrays,
+    _swept_nose_weight,
     build_surface_gradient_operator,
     compute_surface_velocity_and_cp,
     surface_gradient,
@@ -235,9 +236,49 @@ def test_swept_nose_unequal_span_steps():
     np.testing.assert_allclose(grad[nose], exact[nose], rtol=0., atol=1e-12)
 
 
+def test_swept_nose_continuity_at_warning_limit():
+    """The warning limit must not switch gradient rows abruptly."""
+    assert _swept_nose_weight(0.2, 0.) == 0.
+    ns, nc = 11, 36
+    section = airfoil("0012", n_points=73).coords
+    radius = section_nose_radius(section)
+    gradients = []
+    for ratio in (5. - 1e-7, 5. + 1e-7):
+        sweep = np.degrees(np.arctan(2. * ratio * radius * ns / 2.5))
+        solver = PanelSolver(_mesh(73, ns, nc, sweep=sweep), backend="numba")
+        gradients.append(solver._grad_op[:18].toarray())
+    scale = np.max(np.abs(gradients))
+    assert np.max(np.abs(gradients[0] - gradients[1])) < 1e-6 * scale
+
+
+@pytest.mark.parametrize("ratio", [4.2, 4.3, 4.575, 4.85, 5., 5.125, 5.4, 5.5])
+def test_swept_nose_ramp(ratio):
+    """Recover the blend from a field that the directional fit differentiates exactly."""
+    ns, nc = 11, 36
+    radius = section_nose_radius(airfoil("0012", n_points=73).coords)
+    sweep = np.degrees(np.arctan(2. * ratio * radius * ns / 2.5))
+    solver = PanelSolver(_mesh(73, ns, nc, sweep=sweep), backend="numba")
+    mesh, geom = solver._full_mesh, solver._full_geom
+    # The finite trailing edge of the input section closes on the mesh.
+    strip = solver.body_verts[:2 * nc]
+    contour = np.vstack([strip[::2, 1][::-1], strip[0, 0], strip[1::2, 3]])
+    offset = 0.5 * abs(strip[0, 3, 0] - strip[0, 0, 0])
+    actual = offset / section_nose_radius(contour[:, ::2])
+    assert actual == pytest.approx(ratio, rel=1e-9)
+    weight = np.clip((actual - 4.3) / 1.1, 0., 1.)
+    gate = np.isin(mesh.strip, [ns - 1, ns]) & (mesh.chord_index < 3)
+    y = geom.centroid[:, 1]
+    exact = np.array([0., 1., 0.]) - geom.normal[:, 1, None] * geom.normal
+    old = surface_gradient(_node_operator(solver), y)
+    new = surface_gradient(solver._grad_op, y)
+    assert np.max(np.abs(old[gate] - exact[gate])) > 1e-3
+    np.testing.assert_allclose(new[gate], (1. - weight) * old[gate] + weight * exact[gate], rtol=0., atol=1e-12)
+    np.testing.assert_array_equal(new[~gate], old[~gate])
+
+
 @pytest.mark.parametrize("sweep,half,nc", [(45., True, 36), (-45., False, 36), (45., True, 72)])
 def test_swept_nose_manufactured_fields(sweep, half, nc):
-    """Check both halves with an angle and a quadratic in signed arc and span."""
+    """Check an angle, a quadratic and an odd span field on both halves."""
     ns = 6
     solver = PanelSolver(_mesh(73, ns, nc, sweep=sweep, half=half), backend="numba")
     mesh, geom = solver._full_mesh, solver._full_geom
@@ -269,6 +310,7 @@ def test_swept_nose_manufactured_fields(sweep, half, nc):
     for field, dx, dy, dz in (
         (angle, z / rr, 0., (radius - local) / rr),
         (poly, ds * tx, 0.3 - 2. * y + 0.7 * s, ds * tz),
+        (y, np.zeros_like(y), np.ones_like(y), np.zeros_like(y)),
     ):
         exact = np.column_stack([dx, dy - slope * np.sign(y) * dx, dz])
         exact -= geom.normal * (exact * geom.normal).sum(axis=1)[:, None]
@@ -277,21 +319,22 @@ def test_swept_nose_manufactured_fields(sweep, half, nc):
         np.testing.assert_array_equal(new[~gate], before[~gate])
         error = np.linalg.norm(new - exact, axis=1)
         assert np.all(error[gate] < np.linalg.norm(before - exact, axis=1)[gate])
-        if field is poly:
+        if field is poly or field is y:
             np.testing.assert_allclose(new[gate], exact[gate], rtol=0., atol=1e-12)
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("ns,sweep", [(6, 45.), (11, 33.)])
 @pytest.mark.parametrize("kutta", ["morino", "pressure"])
 @pytest.mark.parametrize("precision,tol", [("float64", 1e-12), ("float32", 1e-5)])
-def test_wide_root_gpu_post(kutta, precision, tol):
+def test_wide_root_gpu_post(kutta, precision, tol, ns, sweep):
     """Use the same doublets to isolate the CPU and GPU pressure calculations."""
     torch = pytest.importorskip("torch")
     from ventorum import gpu
 
     if not torch.cuda.is_available() or not gpu.has_kernels("panel3d"):
         pytest.skip("The CUDA panel kernels are not available.")
-    mesh = _mesh(73, 6, 36)
+    mesh = _mesh(73, ns, 36, sweep=sweep)
     cpu = PanelSolver(mesh, backend="numba", kutta=kutta)
     cuda = PanelSolver(mesh, backend="gpu", dtype=getattr(torch, precision), kutta=kutta)
     for key in ("indptr", "indices", "data"):

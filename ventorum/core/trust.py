@@ -170,7 +170,8 @@ PANEL3D_PENALTY_NONCONVEX = 0.60
 #: Limit [-] of the leading-edge offset across half of a swept root strip,
 #: in root nose radii (:func:`panel3d_root_nose_offset`). A Ventorum choice
 #: from uniform-span NACA 0012 and 0006 wings at 30 and 45 deg sweep and
-#: 6 deg incidence, with 36 and 72 chord panels. At a ratio up to 4.9 the
+#: 6 deg incidence, with 36 and 72 chord panels. With the original node
+#: reconstruction, at a ratio up to 4.9 the
 #: first root nose panels had Cp of 0.28 or more. At 5.6 the Cp dropped
 #: on some meshes, and at 7.2 and above every mesh had a false suction peak.
 PANEL3D_ROOT_NOSE_OFFSET_RATIO = 5.0
@@ -1740,10 +1741,10 @@ def panel3d_swept_nose_notes(surfaces: Sequence[LiftingSurface], mesh: PanelMesh
 
     At a swept symmetry root, the panel centres on both sides of the plane
     lie aft of the nose nodes of the root strip. Extrapolation to these
-    nodes can give a false suction peak on the first nose panels. The
-    note appears if :func:`panel3d_root_nose_offset` exceeds
-    ``PANEL3D_ROOT_NOSE_OFFSET_RATIO`` and the first nose panels do not
-    have the directional stencil of Maskew (1987, NASA CR-4023).
+    nodes can give a false suction peak. Directional differences on the
+    first rows leave the pressure aft of those rows unchanged. Keep the
+    note whenever :func:`panel3d_root_nose_offset` exceeds
+    ``PANEL3D_ROOT_NOSE_OFFSET_RATIO``.
 
     Parameters
     ----------
@@ -1760,33 +1761,19 @@ def panel3d_swept_nose_notes(surfaces: Sequence[LiftingSurface], mesh: PanelMesh
     list of str
         The local pressure note, or an empty list.
     """
-    from ventorum.panel3d.images import reconstruct_full_mesh
-    from ventorum.panel3d.post import _swept_nose_stencils
-
-    corrected = None
     worst = 0.0
     for i, surface in enumerate(surfaces):
         root = int(np.argmin([s.y_frac for s in surface.sections]))
         ratio = panel3d_root_nose_offset(surface, mesh, i, section_coords[i][root])
-        if ratio <= PANEL3D_ROOT_NOSE_OFFSET_RATIO:
-            continue
-        if corrected is None:
-            full = reconstruct_full_mesh(mesh)
-            stencils = _swept_nose_stencils(full.nodes, full.panels, full.kind, full.wake_edges)
-            corrected = set()
-            if full.chord_index is not None:
-                first = [j for j, _, _ in stencils if full.chord_index[j] == 0]
-                components, counts = np.unique(full.component[first], return_counts=True)
-                corrected.update(components[counts == 4])
-        if i not in corrected:
-            worst = max(worst, ratio)
+        worst = max(worst, ratio)
     if worst <= PANEL3D_ROOT_NOSE_OFFSET_RATIO:
         return []
     return [
         f"Swept leading edge at the root. Across half of the first strip the leading edge moves by "
-        f"{worst:.3g} nose radii (limit {PANEL3D_ROOT_NOSE_OFFSET_RATIO:g}). The first nose panels at the "
-        "root can show a false suction peak. The predicted error covers integrated loads only. "
-        "Check Cp near the nose at the root. Use a narrower root strip, for example cosine spacing. "
+        f"{worst:.3g} nose radii (limit {PANEL3D_ROOT_NOSE_OFFSET_RATIO:g}). The first resolved nose rows "
+        "at the root use directional differences. Rows aft of them can still have large Cp errors. "
+        "The predicted error covers integrated loads only. Use a narrower root strip, for example "
+        "the default cosine span spacing. "
         "Compare Cp at the same position on the same side of the wing."
     ]
 
