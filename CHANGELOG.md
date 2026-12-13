@@ -53,6 +53,8 @@ a minor version can change a public interface.
 
 ### Documentation
 
+- Explain how to set up the Windows compiler, including Visual Studio 2026 Build Tools.
+- Show how to check both compiled kernel modules in `ventorum.aero` after installation.
 - Update the front page with current solver and analysis guides, a runnable
   trust example, reproducible comparison figures, and benchmark data from a
   quiet-machine run, with explicit accuracy and timing limits.
@@ -60,10 +62,12 @@ a minor version can change a public interface.
   "+0.000 %" on every platform.
 
 ### Added
+- The spanwise mesh-convergence study checks its reference level against the trend of the finest levels and says when the reference is a possible outlier, instead of advising more refinement.
+- The mesh-convergence study reports the chordwise counts it holds fixed and warns when they are below the solver guidance; it is a spanwise study only.
+- The mesh-convergence study accepts lateral coefficients and their sideslip derivatives as targets (Python API).
 - Agent tools: a wing or section `shape` accepts airfoil coordinate text (Selig or Lednicer) as the 2D airfoil tools do; file paths are documented.
 - Agent tools: the 3D panel analysis accepts the pressure Kutta condition, settings accept the spanwise spacing schemes of the Python API, and the panel analysis can return the node coordinates and panel indices (`return_mesh`).
 - Agent tools: a null condition estimate comes with `condition_number_reason`; `get_tool_schemas` has a compact export for clients with a small context.
-
 - Add optional elliptic bodies to aircraft geometry, copies and JSON.
   The new `ventorum.bodies` package computes isolated loads, ground clearance
   and geometry inputs for parasite drag. Solver totals still cover the lifting
@@ -142,6 +146,9 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Continue installation with Numba and numpy if compiler setup or the Cython kernel build fails.
+- Add the repository root to the pytest search path so tests can import `validation` from another folder.
+- Probe XFOIL before the runner and agent integration tests. Report missing or unusable polars with the XFOIL output.
 - The control schema gives `hinge_x_c` an exclusive maximum of 1, as the parser requires.
 - Use both mesh changes for numerical error bars above the formal order of
   two. Give no interval when the three mesh values oscillate.

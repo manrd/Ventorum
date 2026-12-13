@@ -73,6 +73,10 @@ _GRAPHICS_FLAG_WARNED = False
 _GRAPHICS_FLAG_LOCK = threading.Lock()
 
 
+class _XfoilPolarError(RuntimeError):
+    """XFOIL finished but supplied no usable polar for the requested angles."""
+
+
 def xfoil_input(commands: list[str] | tuple[str, ...]) -> str:
     """Return the standard input text of one headless XFOIL session.
 
@@ -452,7 +456,7 @@ def _oper_commands(
 
 
 def _execute(commands: list[str], executable: str, timeout: float | None) -> str:
-    """Send the command lines to XFOIL and return its standard output.
+    """Send the command lines to XFOIL and return its output.
 
     Parameters
     ----------
@@ -467,7 +471,7 @@ def _execute(commands: list[str], executable: str, timeout: float | None) -> str
     Returns
     -------
     str
-        The standard output of XFOIL.
+        The standard output of XFOIL and any standard error text.
     """
     try:
         result = _start_xfoil(executable, commands, timeout=timeout, check=True)
@@ -483,7 +487,10 @@ def _execute(commands: list[str], executable: str, timeout: float | None) -> str
         raise FileNotFoundError(
             "XFOIL executable not found. Ensure 'xfoil' is in your system PATH."
         ) from e
-    return result.stdout
+    output = result.stdout or ""
+    if result.stderr:
+        output += f"\nXFOIL stderr:\n{result.stderr}"
+    return output
 
 
 def _run_leg(
@@ -501,24 +508,29 @@ def _run_leg(
     TabulatedAirfoil or None
         The polar, or None when XFOIL wrote no usable point.
     str
-        The standard output of XFOIL.
+        The output of XFOIL, including any standard error text.
     """
-    stdout = _execute(
+    output = _execute(
         geometry + oper + ["pacc", str(polar_file), ""] + sweep_cmd.splitlines() + ["pacc", "", "quit"],
         executable,
         timeout,
     )
     if not polar_file.exists():
-        raise RuntimeError(f"XFOIL did not generate a polar file.\nXFOIL Output:\n{stdout}")
+        # A missing file is an execution error. A polar table must not
+        # treat it as a gap due to a point that did not converge.
+        raise _XfoilPolarError(
+            "XFOIL did not generate a polar file after PACC. "
+            f"This can indicate an unsupported XFOIL build.\nXFOIL Output:\n{output}"
+        )
     try:
         polar = load_xfoil_polar(polar_file)
     except ValueError:
         # An unusable generated table is a failed leg. Keep the XFOIL output
         # for the existing failure diagnostic in run_xfoil.
-        return None, stdout
+        return None, output
     if len(polar.alpha) == 0:
-        return None, stdout
-    return polar, stdout
+        return None, output
+    return polar, output
 
 
 def _merge_runs(
@@ -762,24 +774,26 @@ def _run_xfoil(airfoil, Re, alpha_start, alpha_end, alpha_step, *, mach, max_ite
         geometry = _geometry_commands(airfoil, coord_file, n_panels, flap)
         oper = _oper_commands(Re, mach, max_iter, ncrit, xtr_top, xtr_bottom)
         polars: list[TabulatedAirfoil] = []
-        last_stdout = ""
+        last_output = ""
         for index, leg in enumerate(legs):
             polar_file = tmp_path / f"polar_{index}.txt"
-            polar, last_stdout = _run_leg(
+            polar, last_output = _run_leg(
                 geometry, oper, leg, polar_file, exe, timeout
             )
             if polar is not None:
                 polars.append(polar)
         if not polars:
-            raise RuntimeError(
+            raise _XfoilPolarError(
                 "XFOIL did not generate a polar file with usable points. "
-                f"No point converged.\nXFOIL Output:\n{last_stdout}"
+                "Possible causes include an unsupported XFOIL build or no convergence."
+                f"\nXFOIL Output:\n{last_output}"
             )
         merged = _merge_runs(polars, name, alpha_start, alpha_end, requested)
         if len(merged.alpha) == 0:
-            raise RuntimeError(
-                "XFOIL generated an empty polar file. It failed to converge "
-                f"for any point.\nXFOIL Output:\n{last_stdout}"
+            raise _XfoilPolarError(
+                "XFOIL generated an empty polar file for the requested angles. "
+                "Possible causes include an unsupported XFOIL build or no convergence."
+                f"\nXFOIL Output:\n{last_output}"
             )
         return merged
 

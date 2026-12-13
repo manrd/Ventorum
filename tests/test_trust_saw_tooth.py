@@ -4,8 +4,10 @@
 The rule flags a spanwise circulation whose strip-to-strip step changes
 sign on three or more consecutive steps (the strips alternate up and down).
 This is the odd-even oscillation of an ill-conditioned system, for example
-the former mean-line lattice with straight horseshoe legs (an AR 8 NACA 6409
-wing with the default 80 spanwise panels gave CL 7.74 at alpha 0).
+the mean-line lattice with straight horseshoe legs (with the former mean line,
+an AR 8 NACA 6409 wing with the default 80 spanwise panels gave CL 7.74 at
+alpha 0; with the smooth mean line the same oscillation starts at a finer
+spanwise mesh).
 
 A former rule counted all local extrema of the circulation. Each part-span
 control adds physical extrema at its edges, so a smooth, mesh-converged
@@ -178,8 +180,12 @@ def straight_legs(monkeypatch):
 
 @pytest.mark.parametrize("shape,alpha", [("6409", 0.0), ("4412", 0.0), ("6409", 2.0)])
 def test_straight_legs_saw_tooth_is_flagged(straight_legs, shape, alpha):
-    """The former ill-conditioned mean-line lattice (default 80 panels) oscillates at the tips: flagged."""
-    res = _solve(_wing(shape=shape), "vlm", 80, alpha_deg=alpha)
+    """The lattice with straight legs on the mean line is ill-conditioned and oscillates at the tips: flagged.
+
+    With the smooth mean line (no turn at the trailing edge) the straight legs still oscillate at 160 spanwise
+    panels; at 80 panels they no longer do.
+    """
+    res = _solve(_wing(shape=shape), "vlm", 160, alpha_deg=alpha)
     assert res.details["lattice"].leg_next is None
     assert _flagged(res)
     assert res.totals.trust.factors["numerical"] >= 0.40
@@ -221,7 +227,7 @@ def test_batch_and_single_paths_agree_on_controls():
 
 
 def test_batch_and_single_paths_agree_on_a_saw_tooth(straight_legs):
-    out = _batch_and_single(_wing(shape="6409"), vt.SolverSettings(solver_type="vlm", n_panels=80), [0.0, 2.0])
+    out = _batch_and_single(_wing(shape="6409"), vt.SolverSettings(solver_type="vlm", n_panels=160), [0.0, 2.0])
     assert all(any(_KEY in w for w in t.warnings) for t in out)
 
 
