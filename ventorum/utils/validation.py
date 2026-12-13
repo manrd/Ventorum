@@ -680,11 +680,10 @@ def _check_fourier_size(n_terms: int) -> None:
 
 
 def validate_solver_settings(ss: SolverSettings) -> None:
-    """Check :class:`SolverSettings` values and the requested matrix size.
+    """Check :class:`SolverSettings` values.
 
-    Use the free-air lattice default for an automatic chordwise count.
-    The Fourier and panel solvers check the size after they resolve the
-    surface counts. The panel solver also checks the mesh before assembly.
+    Each solver checks the matrix size after it resolves the surface
+    counts. The settings alone can give an unused default panel count.
     """
     _validate_solver_settings(ss)
 
@@ -729,11 +728,6 @@ def _validate_solver_settings(ss: SolverSettings, *, panel_surfaces: Sequence[Li
     if solver == "panel3d":
         if ss.n_chord is not None and ss.n_chord < 2:
             raise InputError(f"n_chord={ss.n_chord} must be >= 2 for the 3D panel method.")
-    elif solver != "fourier":
-        from ventorum.solvers.lattice_base import DEFAULT_N_CHORD
-
-        chord_count = (ss.n_chord or DEFAULT_N_CHORD) if solver == "vlm" else 1
-        _check_dense_matrix_size(2 * ss.n_panels * chord_count)
     min_panels = getattr(ss, "min_panels", None)
     if min_panels is not None:
         ss.min_panels = _check_int("min_panels", min_panels)

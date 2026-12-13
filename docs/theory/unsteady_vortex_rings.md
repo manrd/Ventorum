@@ -279,9 +279,12 @@ and the quasi-steady lift-rate limit as $k \to 0$ is $C_{L_q} = C_{L_\alpha} = 2
 - **Compressibility.** Mach numbers above `MACH_LIMIT_INCOMPRESSIBLE` ($0.3$), either stated in `condition.mach` or from $V_\infty / a$, are refused with `InputError`. A stated Mach number up to this limit gives no correction: the harmonic loads and the steady base state use the same incompressible model, also in ground effect. The trust checks use the stated Mach number.
 - **Ring-lattice geometry.** `ventorum.unsteady.rings.build_ring_lattice` accepts planar wings, cambered mean-line leg chains, deflected chordwise flaps (via bent side polylines) and joined surfaces (such as winglets). Lifting-line collocation (`collocation="llt"`) and section-mode (`n_chord = 1`) control modes are refused with `InputError`.
 - **Ground clearance.** A configuration that touches or crosses the ground plane raises `GroundStrikeError`.
-- **Trust notes.** The steady trust score and rating of the mean state (`base.totals.trust`) are preserved. Unsteady diagnostic rules add a warning when $n_c < 8$, and notes when $\Delta x_{\text{TE},s} / \Delta x_w \notin [0.8, 1.25]$, when $k > 1.0$, or when `wake_chords < 5.0` (see [Trust score and error bars](trust_score.md)).
+- **Trust notes.** The solver keeps the steady score and rating of the mean state (`base.totals.trust`). It adds a warning to `trust.warnings` and `trust_notes` when $n_c < 8$ or any strip has $\Delta x_{\text{TE},s} / \Delta x_w \notin [0.8, 1.25]$. The ratio warning gives the range over all strips. The solver adds notes when $k > 1.0$ or `wake_chords < 5.0` (see [Trust score and error bars](trust_score.md)).
 
 ## Implementation
+
+See [Estimate unsteady work and follow progress](../user/unsteady_work.md)
+for the effect of panel count, wake length and frequency count on work.
 
 The harmonic solve reuses motion-independent displaced-tail scalar integrals
 for each frequency. Equal filament starts and directions share the same

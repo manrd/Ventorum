@@ -64,6 +64,7 @@ where = ["."]
 include = ["ventorum*"]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests"]
 addopts = "-p no:cacheprovider -m 'not benchmark and not slow'"
 markers = [

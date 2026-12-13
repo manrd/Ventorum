@@ -114,7 +114,7 @@ The two layers can use different panel counts and spacings, including surface ov
 
 ## Trim settings
 
-Use `TrimResult.deflections_deg` for controls that have one setting per name [deg]. If a name has different settings, use `TrimResult.surface_deflections` for that name. Each record gives the zero-based `surface_index`, the `surface` name, the `control` name and its `deflection_deg`. Set that control on that surface only. The Python result also gives the aircraft at the reported point in `TrimResult.aircraft`.
+Use `TrimResult.deflections_deg` for controls that have one setting per name [deg]. If a name has different settings, use `TrimResult.surface_deflections` for that name. Each record gives the zero-based `surface_index`, the `surface` name, the zero-based `control_index` in `surface.controls`, the `control` name and its `deflection_deg`. Set that control on that surface only. The control index identifies the control when one surface has two controls with the same name. The Python result also gives the aircraft at the reported point in `TrimResult.aircraft`.
 
 ## Mesh convergence study
 

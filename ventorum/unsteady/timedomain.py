@@ -1184,6 +1184,33 @@ def _sample_motion(
                 )
         return vals, dots
 
+    arr = _check_motion_array(motion, name, n_pts)
+    return arr.copy(), _grid_rates(arr, dt)
+
+
+def _check_motion_array(motion: Any, name: str, n_pts: int) -> np.ndarray:
+    """Return a motion or control history as an array after its checks.
+
+    Parameters
+    ----------
+    motion : array_like
+        History values at the ``n_steps + 1`` sample times [m or rad].
+    name : str
+        Name of the history in the error message.
+    n_pts : int
+        Number of sample times, ``n_steps + 1`` [-].
+
+    Returns
+    -------
+    numpy.ndarray
+        The history as a float64 array. It is not a copy when the input is
+        a float64 array.
+
+    Raises
+    ------
+    InputError
+        If the history is not a finite 1-D array of length *n_pts*.
+    """
     try:
         arr = np.asarray(motion, dtype=np.float64)
     except (TypeError, ValueError) as exc:
@@ -1194,8 +1221,88 @@ def _sample_motion(
         )
     if not np.all(np.isfinite(arr)):
         raise InputError(f"Motion array {name} must contain only finite numbers.")
+    return arr
 
-    return arr.copy(), _grid_rates(arr, dt)
+
+def _check_prescribed_inputs(
+    lattice: VortexLattice,
+    *,
+    motion: Any,
+    controls: Any,
+    gust: Any,
+    n_pts: int,
+    z: Any = None,
+    theta: Any = None,
+) -> None:
+    """Check the prescribed motion, controls and gust without a call to a callable.
+
+    The prescribed march calls this function before it samples the
+    histories. A work estimate calls it in place of the march. Thus both
+    refuse the same inputs.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        Lattice of the march. It gives the known control names.
+    motion : Mapping or None
+        Axis name to history: an array of *n_pts* values [m or rad] or a
+        callable of the time [s].
+    controls : Mapping or None
+        Control name to deflection history: an array of *n_pts* values
+        [rad] or a callable of the time [s].
+    gust : callable or None
+        Gust velocity function ``gust(points, t)`` [m/s].
+    n_pts : int
+        Number of sample times, ``n_steps + 1`` [-].
+    z, theta : array_like, callable or None, optional
+        Heave [m] and pitch [rad] histories given outside *motion*.
+
+    Raises
+    ------
+    InputError
+        If *gust* is not callable, if *motion* or *controls* is not a
+        mapping, if an axis or a control name is unknown, if an axis is set
+        two times, or if an array history has the wrong length or a value
+        that is not finite.
+    """
+    if gust is not None and not callable(gust):
+        raise InputError(
+            f"gust must be a callable gust(points, t) -> velocities or None, got {type(gust).__name__}."
+        )
+    if motion is not None and not isinstance(motion, Mapping):
+        raise InputError(f"motion must be a mapping from axis name to history, got {type(motion).__name__}.")
+    m_map: Mapping[str, Any] = {} if motion is None else motion
+    for key in m_map:
+        if key not in _MOTION_AXES:
+            raise InputError(f"Unknown motion axis {key!r}; allowed axes are {_MOTION_AXES}.")
+    if z is not None and "z" in m_map:
+        raise InputError("Motion axis 'z' cannot be set in both z and motion.")
+    if theta is not None and "pitch" in m_map:
+        raise InputError("Motion axis 'pitch' cannot be set in both theta and motion.")
+    for axis in _MOTION_AXES:
+        if axis == "z" and z is not None:
+            spec, name = z, "z"
+        elif axis == "pitch" and theta is not None:
+            spec, name = theta, "theta"
+        elif axis in m_map:
+            spec, name = m_map[axis], axis
+        else:
+            continue
+        if not callable(spec):
+            _check_motion_array(spec, name, n_pts)
+
+    if controls is None:
+        return
+    if not isinstance(controls, Mapping):
+        raise InputError(
+            f"controls must be a mapping from control name to deflection history, got {type(controls).__name__}."
+        )
+    if len(controls) == 0:
+        return
+    _check_control_names(lattice, list(controls.keys()))
+    for raw_name, spec in controls.items():
+        if not callable(spec):
+            _check_motion_array(spec, f"controls[{raw_name!r}]", n_pts)
 
 
 def _grid_rates(arr: np.ndarray, dt: float) -> np.ndarray:
@@ -1785,38 +1892,27 @@ def _assemble_control_rig(
     )
 
 
-def _validate_control_names_and_extract_coefs(
-    lattice: VortexLattice,
-    rings: RingLattice,
-    control_names: Sequence[str],
-    *,
-    increments: bool = False,
-) -> tuple[np.ndarray, dict[str, tuple[np.ndarray, np.ndarray]], dict[str, float]]:
-    """Validate *control_names* against *lattice* and return ``(hinge_of, ctrl_strip_coefs, delta0_by_name)``.
+def _check_control_names(lattice: VortexLattice, control_names: Sequence[str]) -> None:
+    """Refuse control names that the lattice cannot move.
 
-    With *increments* the base deflection of every strip is 0, so a control
-    value is an increment over the built deflection of each surface (not an
-    absolute deflection).
+    Parameters
+    ----------
+    lattice : VortexLattice
+        Lattice of the march.
+    control_names : sequence of str
+        Names of the moving control surfaces.
+
+    Raises
+    ------
+    InputError
+        If a name is unknown, if a control uses section mode, or if the
+        lattice has no chordwise flap hinge geometry.
     """
     info_list = list(getattr(lattice, "control_info", []))
     known_names = {str(entry["name"]) for entry in info_list}
     mode_by_name: dict[str, set[str]] = {}
-    # Built deflection per (surface, control). The surface is its index in the
-    # aircraft: two surfaces can have the same name (the default "Wing").
-    delta0_by_surf: dict[tuple[object, str], float] = {}
-    delta0_by_name: dict[str, float] = {}
-    # (surface, name) keys of two or more physical controls with different
-    # built deflections: one value per key cannot hold their baseline.
-    mixed_keys: set[tuple[object, str]] = set()
     for entry in info_list:
-        cname = str(entry["name"])
-        skey = entry.get("surface_index", str(entry["surface"]))
-        mode_by_name.setdefault(cname, set()).add(str(entry["mode"]))
-        d0 = float(entry["deflection_rad"])
-        if (skey, cname) in delta0_by_surf and delta0_by_surf[(skey, cname)] != d0:
-            mixed_keys.add((skey, cname))
-        delta0_by_surf[(skey, cname)] = d0
-        delta0_by_name[cname] = d0
+        mode_by_name.setdefault(str(entry["name"]), set()).add(str(entry["mode"]))
 
     for raw_name in control_names:
         if not isinstance(raw_name, str) or raw_name not in known_names:
@@ -1835,6 +1931,40 @@ def _validate_control_names_and_extract_coefs(
         raise InputError(
             "Lattice does not hold chordwise flap hinge geometry; build with n_chord >= 2."
         )
+
+
+def _validate_control_names_and_extract_coefs(
+    lattice: VortexLattice,
+    rings: RingLattice,
+    control_names: Sequence[str],
+    *,
+    increments: bool = False,
+) -> tuple[np.ndarray, dict[str, tuple[np.ndarray, np.ndarray]], dict[str, float]]:
+    """Validate *control_names* against *lattice* and return ``(hinge_of, ctrl_strip_coefs, delta0_by_name)``.
+
+    With *increments* the base deflection of every strip is 0, so a control
+    value is an increment over the built deflection of each surface (not an
+    absolute deflection).
+    """
+    info_list = list(getattr(lattice, "control_info", []))
+    # Built deflection per (surface, control). The surface is its index in the
+    # aircraft: two surfaces can have the same name (the default "Wing").
+    delta0_by_surf: dict[tuple[object, str], float] = {}
+    delta0_by_name: dict[str, float] = {}
+    # (surface, name) keys of two or more physical controls with different
+    # built deflections: one value per key cannot hold their baseline.
+    mixed_keys: set[tuple[object, str]] = set()
+    for entry in info_list:
+        cname = str(entry["name"])
+        skey = entry.get("surface_index", str(entry["surface"]))
+        d0 = float(entry["deflection_rad"])
+        if (skey, cname) in delta0_by_surf and delta0_by_surf[(skey, cname)] != d0:
+            mixed_keys.add((skey, cname))
+        delta0_by_surf[(skey, cname)] = d0
+        delta0_by_name[cname] = d0
+
+    _check_control_names(lattice, control_names)
+    flap_field = lattice.geom_cache["flap_field"]
 
     n_s = rings.n_strips
     hinge_of = np.asarray(flap_field["hinge"], dtype=np.float64)
@@ -3486,10 +3616,9 @@ class _TimeDomainStepper:
             if not math.isfinite(dt_val) or dt_val <= 0.0:
                 raise InputError(f"dt must be finite and > 0, got {dt!r}.")
 
-        if gust is not None and not callable(gust):
-            raise InputError(
-                f"gust must be a callable gust(points, t) -> velocities or None, got {type(gust).__name__}."
-            )
+        _check_prescribed_inputs(
+            lattice, motion=motion, controls=controls, gust=gust, n_pts=n_steps_int + 1, z=z, theta=theta,
+        )
 
         time = np.arange(n_steps_int + 1, dtype=np.float64) * dt_val
         input_notes: list[str] = []
@@ -5254,6 +5383,7 @@ def _solve_time_rings(
     initial_wake: str = "impulsive",
     initial_wake_length: float | None = None,
     profile_drag: bool = False,
+    progress: Callable[[int], None] | None = None,
 ) -> _TimeDomainResponse:
     """March the prescribed-wake time-domain vortex-ring solver for *n_steps* steps.
 
@@ -5355,6 +5485,8 @@ def _solve_time_rings(
         ``max(20 * c_ref, 5 * b_ref)`` [m].
     profile_drag : bool, optional
         Include quasi-steady strip drag and its moment. Default False.
+    progress : callable or None, optional
+        Report the completed step index. Exclude the initial sample at 0 s.
 
     Returns
     -------
@@ -5422,6 +5554,8 @@ def _solve_time_rings(
             Cn[step] = loads.Cn
             strip_cl[step] = loads.strip_cl
             gust_ref[step] = loads.gust_ref
+            if progress is not None and step > 0:
+                progress(step)
 
         return stepper.gamma_bound(), stepper.gamma_wake(), stepper.wake_corners()
 

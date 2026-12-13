@@ -59,6 +59,34 @@ Each strip of the lattice behaves like a 2D section of the lattice model in its 
 - **Vortex-lattice method.** The chordwise bound vortices, the control points and the boundary normals of the strip form a 2D discrete-vortex section (thin-airfoil theory with small angles; Katz and Plotkin 2001). The normals give the panel angles $\theta_k$, which hold the camber (the zero-lift turn of the normals) and the flap (the turn of the panels behind the hinge). Two right-hand sides with one factorization, a unit angle and the panel angles, give the circulations $\Gamma_\alpha$ and $\Gamma_\theta$. Then $a_j = 2 \sum \Gamma_\alpha / c_j$ and $\alpha_{0,j} = -\sum \Gamma_\theta / \sum \Gamma_\alpha$. For a clean thin strip this gives $a_j = 2\pi$ and $\alpha_{0,j} = 0$ to round-off.
 - **Linear lifting line.** The section relation is the strip airfoil of the lattice: its $a_0$ and $\alpha_{L0}$. On a strip with a deflected control, $\alpha_{L0}$ already has the Glauert flap shift.
 
+Take the section at the span fraction $f$ of the control points $P_f$.
+Interpolate each bound point $Q_f$ between its two ends before the flap
+turn. On a non-uniform span mesh, $f$ can differ from $1/2$. On a swept
+wing, a distance from the bound midpoint to $P_f$ would then include
+part of the leading-edge sweep.
+
+Interpolate the endpoints $L_f$ and $T_f$ of the clean chord line at the
+same station, before the camber offset and flap turn. With twist, the two
+edge chords point in different directions. The projection of the
+interpolated vector on the strip chord axis gives $c_f$ [m].
+
+$$\mathbf d_f=T_f-L_f=(1-f)(T_L-L_L)+f(T_R-L_R),
+\qquad c_f=\mathbf d_f\cdot\mathbf c_j.$$
+
+For either clean point $X_f$ ($Q_f$ or $P_f$), set
+$\xi=(X_f-L_f)\cdot\mathbf c_j/c_f$. Its section coordinates [m] are
+
+$$x=c_j\xi,\qquad
+z=\frac{c_j}{c_f}(X_f-L_f-\xi\mathbf d_f)\cdot\mathbf n_j.$$
+
+The cut can tilt relative to the strip chord. Subtracting the height
+of the chord line keeps the camber and gives $z=0$ everywhere on a
+flat section. Its chord runs from $x=0$ to $x=c_j$, so the section
+keeps the prescribed vortex and control point spacing even with twist.
+Place $x=c_j/4$, $z=0$ at the strip quarter-chord midpoint for the
+ground images and the flap reference. This keeps the height and chord
+of the ground polar. The 3D lattice keeps its actual geometry.
+
 The effective angle of strip $j$, measured from the chord of the clean section, is
 
 $$\alpha_{e,j} = \alpha_{0,j} + \frac{C_{l,\text{inv},j}}{a_j},$$
@@ -167,15 +195,28 @@ mode on any lattice with at least two panels along the chord.
 
 On each strip the first angle $\delta_1$ [rad] is the uniform correction.
 The second angle $\delta_2$ [rad] sets the change in slope along the
-chord. At control point $i$, let $\xi_i$ be the distance from the
-leading edge along the strip chord, divided by the chord. The change
-in the onset angle [rad] is
+chord. In steps 2 and 3 of Mukherjee and Gopalarathnam (2006, Eq. 12),
+the section angle follows from the lift law of the same decambered
+section that sets the lattice boundary condition. Thus the zero-lift
+shift must come from the slope applied to the panels.
+
+In Ventorum the linear section includes the flap turn in its panel
+angles. Its points stay on the clean mean line. The slope at panel $i$
+is therefore $g_i=\xi_i-1/2$, with $\xi_i$ from the clean control point
+$P_f$ above. Apply this slope to the same panel in 3D. The change in
+onset angle [rad] is
 
 $$-\left[\delta_1+(\xi_i-1/2)\delta_2\right].$$
 
 The second set of right-hand sides is the first set multiplied row by
-row by $\xi_i-1/2$. The same LU factors give both sets of circulation
-responses. The lift uses the sum of the bound circulations. Their first
+row by $g_i$. Using the turned point to compute $g_i$ would add a turn
+of $-(\xi_{i,\mathrm{turned}}-\xi_i)\delta_2$ behind the hinge with no
+corresponding term in the section law. Only the slope uses the clean
+coordinate. The 3D influence matrix, boundary normals and moment arms
+still use the deflected lattice.
+
+The same LU factors give both sets of circulation responses.
+The lift uses the sum of the bound circulations. Their first
 moment gives the strip pitching-moment coefficient
 
 $$C_{m,j}=-\frac{2}{U_j c_j}
@@ -206,14 +247,15 @@ For each strip, use the same discrete 2D section that gives $a_j$ and
 $\alpha_{0,j}$. Include its ground images when the polar uses height.
 Let $\Gamma_\alpha$ be its response to unit incidence. Solve one more
 right-hand side with the same factors. Multiply the unit incidence
-right-hand side at each section control point by $\xi_i-1/2$ to get
+right-hand side at each section control point by the same $g_i$ to get
 the response $\Gamma_2$. The ratio of the two lift responses is
 
 $$k_j=\frac{\sum_{i\in j}\Gamma_{2,i}}{\sum_{i\in j}\Gamma_{\alpha,i}}.$$
 
-Following Eq. 10 of Mukherjee, Gopalarathnam and Kim (2003), include
-both zero-lift shifts in the section angle. With Ventorum's sign for
-the onset turn and its linear slope mode, both polar reads use
+With Ventorum's sign for the onset turn, the change of section lift
+at fixed angle is $-a_j(\delta_{1,j}+k_j\delta_{2,j})$. Invert this
+section law as in Mukherjee, Gopalarathnam and Kim (2003, Eq. 10) and
+Mukherjee and Gopalarathnam (2006, Eq. 12). Both polar reads use
 
 $$\alpha_{v,j}=\alpha_{0,j}+\frac{C_{l,\mathrm{inv},j}}{a_j}
 +\delta_{1,j}+k_j\delta_{2,j}.$$

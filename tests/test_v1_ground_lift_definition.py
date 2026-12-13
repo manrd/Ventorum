@@ -842,3 +842,34 @@ def test_nonlinear_lifting_line_matches_circulation_with_circulation():
         # Same to the convergence tolerance of the nonlinear solve (the start
         # guess uses the fitted slope of the plain lift table).
         assert abs(r_both.totals.CL - r_only.totals.CL) <= 1e-6 * abs(r_only.totals.CL)
+
+
+@pytest.mark.parametrize("h", [None, 2.0])
+def test_linear_root_preserves_the_tabulated_tip_circulation(h):
+    """Only the pressure blend changes when the tip pressure lift changes."""
+    import ventorum as vt
+
+    alpha = np.radians(np.linspace(-8.0, 16.0, 25))
+    circ = 2 * np.pi * alpha
+    settings = SolverSettings(n_panels=12)
+    cond = FlightCondition(alpha=np.radians(4.0), h=h)
+
+    def solve(factor):
+        wing = _wing()
+        wing.sections[1].airfoil = TabulatedAirfoil(
+            alpha=alpha, Cl_data=factor * circ, Cl_circulation_data=circ,
+            Cd_data=np.zeros_like(alpha), Cm_data=np.zeros_like(alpha),
+        )
+        result = vt.analyze(wing, cond, settings, solver="nonlinear")
+        assert result.converged
+        return result
+
+    ref, changed = solve(1.0), solve(0.98)
+    gamma = ref.spanwise[0].gamma
+    np.testing.assert_allclose(changed.spanwise[0].gamma, gamma, rtol=0,
+                               atol=settings.tolerance * np.max(np.abs(gamma)))
+    assert abs(changed.totals.CL - ref.totals.CL) <= settings.tolerance * abs(ref.totals.CL)
+    for af in changed.details["lattice"].airfoils:
+        assert af.has_circulation_lift
+        np.testing.assert_allclose(af.Cl_circulation(alpha), circ, rtol=REL_SAME, atol=ABS_SAME)
+        assert 0.98 * circ[-1] < af.Cl(alpha[-1]) < circ[-1]

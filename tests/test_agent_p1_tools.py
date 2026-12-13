@@ -282,7 +282,7 @@ def test_trim_tool_replays_different_settings_of_one_control():
     for row in result["surface_deflections"]:
         surface = surfaces[row["surface_index"]]
         assert surface["name"] == row["surface"] and row["control"] == "flap"
-        surface["controls"][0]["deflection_deg"] = row["deflection_deg"]
+        surface["controls"][row["control_index"]]["deflection_deg"] = row["deflection_deg"]
     assert "wing.flap=+3.000 deg" in result["executive_summary"]
     assert "foreplane.flap=-1.000 deg" in result["executive_summary"]
     replay = wing_analysis(aircraft=spec, flight_condition={"alpha_deg": result["alpha_deg"]}, settings=settings)

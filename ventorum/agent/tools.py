@@ -64,6 +64,7 @@ from ventorum.agent.schemas import (
     MAX_CALL_WORK,
     MAX_PANEL_CALL_WORK,
     MAX_PANEL_PANELS,
+    PANEL_BAR_SETTINGS_PROPS,
     PANEL_SETTINGS_PROPS,
     MAX_TOTAL_PANELS,
     MIN_ALPHA_STEP_DEG,
@@ -80,6 +81,7 @@ from ventorum.agent.schemas import (
     parse_condition,
     parse_detail_level,
     parse_settings,
+    parse_spacing,
     string,
     vector3,
 )
@@ -557,6 +559,35 @@ def _condition_value(res: Any) -> float | None:
     return float(kappa) if kappa is not None and np.isfinite(kappa) else None
 
 
+def _condition_fields(res: Any) -> dict[str, Any]:
+    """Give the condition estimate [-] and explain a missing value."""
+    value = _condition_value(res)
+    if value is not None:
+        return {"condition_number": value}
+    device, precision = result_device_precision(res)
+    if res is None:
+        reason = "No solve gave a result."
+    elif isinstance(res.details, dict) and res.details.get("condition_number") is not None:
+        reason = "The condition estimate is not finite."
+    elif device == "gpu":
+        reason = f"The GPU solve ({precision}) does not compute the CPU condition estimate."
+    else:
+        reason = f"The {res.solver_type} solver did not give a condition estimate."
+    return {"condition_number": None, "condition_number_reason": reason}
+
+
+def _condition_max(rows: list[dict[str, Any]], axis: str) -> dict[str, Any]:
+    """Give the largest estimate [-] and its angle [deg] or height [m] over the valid rows."""
+    valid = [row for row in rows if row["status"] == "ok"]
+    available = [row for row in valid if row["condition_number"] is not None]
+    key = f"condition_number_{axis}_at_max"
+    if available:
+        top = max(available, key=lambda row: row["condition_number"])
+        return {"condition_number_max": top["condition_number"], key: top[axis]}
+    reasons = dict.fromkeys(row["condition_number_reason"] for row in valid)
+    return {"condition_number_max": None, key: None, "condition_number_reason": " ".join(reasons)}
+
+
 def _check_call_work(estimate: int, hint: str) -> None:
     """Refuse a call whose estimated work is above MAX_CALL_WORK.
 
@@ -607,10 +638,11 @@ def wing_analysis(
         ``V_inf_m_s``, ``alpha_deg``, ``beta_deg``, ``rho_kg_m3`` or
         ``altitude_m``, ``h_m`` (ground effect).
     settings : dict or None
-        ``solver``, ``n_panels``, ``n_chord``, ``wake_alignment``,
+        ``solver``, ``n_panels``, ``n_chord``, ``spacing``, ``wake_alignment``,
         ``report_condition``. With ``report_condition`` true,
         ``metrics["condition_number"]`` is the 1-norm condition estimate
-        of the system matrix [-] (None when the solve does not give it).
+        of the system matrix [-]. If it is None, ``condition_number_reason``
+        gives the reason.
     detail_level : 'summary', 'standard' or 'full'
         ``full`` adds the spanwise arrays and ``dispatch``: the dispatch
         record of the solve (device, backends, threads, plan and reason),
@@ -652,7 +684,7 @@ def wing_analysis(
             res.totals.Cl, res.totals.Cm, res.totals.Cn, c["alpha_deg"], c["beta_deg"],
             b_ref=b_ref, c_ref=c_ref)
     if sett.report_condition:
-        m["condition_number"] = _condition_value(res)
+        m.update(_condition_fields(res))
     trust = trust_payload(res.totals.trust)
     rp = ac.moment_reference()
     where = "free air" if c["h_m"] is None else f"h={c['h_m']:g} m above the ground"
@@ -851,6 +883,7 @@ def panel_analysis(
     settings: dict[str, Any] | None = None,
     detail_level: str = "standard",
     axes: str = "body",
+    return_mesh: bool = False,
 ) -> dict[str, Any]:
     """Aerodynamic analysis with the 3D potential-flow panel method (Ventorum-3DP).
 
@@ -869,11 +902,14 @@ def panel_analysis(
     cp : bool, default=False
         True to return panel pressure coefficients Cp [-] and panel centroids [m] in the result.
     settings : dict or None
-        Panel solver settings (n_chord, n_panels, panel_kutta, panel_backend, panel_ground_solver, panel_cache).
+        Panel solver settings (n_chord, n_panels, spacing, panel_kutta, panel_backend, panel_ground_solver, panel_cache).
     detail_level : 'summary', 'standard' or 'full'
         Detail level of the output.
     axes : 'body', 'stability', 'wind' or 'all'
         Axis system of the moment coefficients.
+    return_mesh : bool, default=False
+        Include the solved mesh. Its ``nodes_m`` are coordinates [m] in
+        geometry axes. Its ``panels`` are zero-based node indices in Cp order.
     """
     ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft)
     for surf in ac.surfaces:
@@ -884,14 +920,11 @@ def panel_analysis(
             )
 
     include_cp = boolean(cp, "cp") if cp is not None else False
+    include_mesh = boolean(return_mesh, "return_mesh")
     sett_dict = check_keys({} if settings is None else settings, PANEL_SETTINGS_PROPS, "settings")
 
-    kutta = string(sett_dict.get("panel_kutta", "morino"), "settings.panel_kutta", ["morino", "pressure"]).lower()
-    if kutta == "pressure":
-        raise InputError(
-            "The pressure Kutta condition is not exposed yet in the agent tools. "
-            "Use the default Morino Kutta condition."
-        )
+    kutta = string(sett_dict.get("panel_kutta", "morino"), "settings.panel_kutta", PANEL_SETTINGS_PROPS["panel_kutta"]["enum"])
+    spacing = parse_spacing(sett_dict.get("spacing", "auto"))
 
     c = parse_condition(flight_condition, allow_mach=False)
     dl = parse_detail_level(detail_level)
@@ -950,7 +983,8 @@ def panel_analysis(
         solver_type="panel3d",
         n_panels=ns,
         n_chord=nc,
-        panel_kutta="morino",
+        panel_kutta=kutta,
+        spacing=spacing,
         panel_backend=backend,
         panel_ground_solver=ground_solver,
         panel_cache=cache,
@@ -1030,6 +1064,8 @@ def panel_analysis(
             "solver": "panel3d",
             "n_chord": nc,
             "n_span": ns,
+            "spacing": solver_sett.spacing,
+            "panel_kutta": solver_sett.panel_kutta,
             "solved_panels": solved_panels,
             "half_mesh_panels": total_half_panels,
             "panel_backend": solver_sett.panel_backend,
@@ -1038,6 +1074,10 @@ def panel_analysis(
         },
         "axes": ax,
     }
+    if include_mesh:
+        mesh = res.details["mesh"]
+        nodes = [[rnd(coord, 6) for coord in point] for point in np.asarray(mesh.nodes)]
+        out["mesh"] = {"nodes_m": nodes, "panels": np.asarray(mesh.panels).tolist()}
     if include_cp:
         raw_cp = res.details.get("cp")
         out["cp"] = raw_cp.tolist() if hasattr(raw_cp, "tolist") else raw_cp
@@ -1253,7 +1293,7 @@ def polar_sweep(
         if in_ground:
             row["n_chord"] = _used_n_chord(res)
         if sett.report_condition:
-            row["condition_number"] = _condition_value(res)
+            row.update(_condition_fields(res))
         if ax == "all":
             row["moments"] = moments_all_sets(
                 res.totals.Cl, res.totals.Cm, res.totals.Cn, a, c["beta_deg"],
@@ -1319,11 +1359,7 @@ def polar_sweep(
     summary["warnings"] = union
     summary["warnings_not_shown"] = n_more
     if sett.report_condition:
-        kappas = [(a, _condition_value(r)) for a, r in ok]
-        kappas = [(a, k) for a, k in kappas if k is not None]
-        top = max(kappas, key=lambda it: it[1]) if kappas else None
-        summary["condition_number_max"] = top[1] if top else None
-        summary["condition_number_alpha_deg_at_max"] = top[0] if top else None
+        summary.update(_condition_max(table, "alpha_deg"))
     summary["trust_note"] = ("warnings lists each kind of warning once: the text at the angle with the "
                              "lowest trust score, and every angle that has it. The rows give the short "
                              "labels of their warnings.")
@@ -1747,7 +1783,7 @@ def ground_effect(
                 res.Cl_body, res.Cm_body, res.Cn_body, alpha, beta,
                 b_ref=b_ref, c_ref=c_ref)
         if sett.report_condition:
-            row["condition_number"] = _condition_value(res.solver_result)
+            row.update(_condition_fields(res.solver_result))
         rows.append(row)
         ok.append((h, res))
 
@@ -1786,10 +1822,7 @@ def ground_effect(
                              "(CDi/CL^2)_free_air; below 1 means less induced drag for the same lift.",
     }
     if sett.report_condition:
-        kappas = [(r["h_m"], r["condition_number"]) for r in ok_rows if r["condition_number"] is not None]
-        top = max(kappas, key=lambda t: t[1]) if kappas else None
-        summary["condition_number_max"] = top[1] if top else None
-        summary["condition_number_h_m_at_max"] = top[0] if top else None
+        summary.update(_condition_max(rows, "h_m"))
     b_ref, c_ref = float(ac.b_ref), float(ac.c_ref)
     _, free_cm, _ = _apply_axes(
         free.totals.Cl, free.totals.Cm, free.totals.Cn, alpha, beta, ax,
@@ -1798,7 +1831,7 @@ def ground_effect(
                 "L_over_D": rnd(drag_and_ld(free.totals)[2], 3), "e": rnd(free.totals.e, 4),
                 "note": "Free air at the same alpha and beta, bank angle 0, same mesh."}
     if sett.report_condition:
-        free_air["condition_number"] = _condition_value(free)
+        free_air.update(_condition_fields(free))
     if ax == "all":
         free_air["moments"] = moments_all_sets(
             free.totals.Cl, free.totals.Cm, free.totals.Cn, alpha, beta,
@@ -2666,7 +2699,7 @@ def undeformed_nodes(
     aircraft : dict or None
         Several surfaces with reference values (see the tool schema).
     settings : dict or None
-        ``solver``, ``n_panels``, ``n_chord``, ``wake_alignment``. The solver
+        ``solver``, ``n_panels``, ``n_chord``, ``spacing``, ``wake_alignment``. The solver
         selects the station rule (``"fourier"`` is refused).
     """
     from ventorum.geometry.deformation import undeformed_nodes as _geom_undeformed_nodes
@@ -2783,7 +2816,7 @@ def trim(
         Maximum Newton iterations, the total over all passes of a trim in
         ground effect with the automatic chordwise count. Default 20.
     settings : dict or None
-        ``solver``, ``n_panels``, ``n_chord``, ``wake_alignment``,
+        ``solver``, ``n_panels``, ``n_chord``, ``spacing``, ``wake_alignment``,
         ``report_condition``. With ``report_condition`` true, the payload
         gives ``condition_number``, the 1-norm condition estimate [-] of
         the system matrix of the solve of the reported trim point (None
@@ -2901,7 +2934,7 @@ def trim(
         "axes": ax,
     }
     if sett.report_condition:
-        out["condition_number"] = _condition_value(tr.result)
+        out.update(_condition_fields(tr.result))
     if ax == "all" and all(np.isfinite(v) for v in vals):
         out["moments"] = moments_all_sets(tr.Cl, tr.Cm, tr.Cn, tr.alpha_deg, c["beta_deg"],
                                           b_ref=b_ref, c_ref=c_ref)
@@ -3190,7 +3223,7 @@ def _panel_error_bars(
         Flight condition (speed [m/s], angles [deg], density [kg/m^3] or
         altitude [m], optional height [m]).
     panel_settings : dict or None
-        Panel settings (see ``PANEL_SETTINGS_PROPS``).
+        Panel settings (see ``PANEL_BAR_SETTINGS_PROPS``).
     axes : 'body', 'stability' or 'wind'
         Moment axis system of the Cl, Cm and Cn bars.
     detail_level : 'summary', 'standard' or 'full'
@@ -3213,13 +3246,13 @@ def _panel_error_bars(
                 "The controls of the panel method are not exposed yet in the agent tools. "
                 "Remove 'controls' from the surface definition."
             )
-    sett_dict = check_keys({} if panel_settings is None else panel_settings, PANEL_SETTINGS_PROPS,
+    sett_dict = check_keys({} if panel_settings is None else panel_settings, PANEL_BAR_SETTINGS_PROPS,
                            "panel_settings")
     kutta = string(sett_dict.get("panel_kutta", "morino"), "panel_settings.panel_kutta",
                    ["morino", "pressure"]).lower()
     if kutta == "pressure":
         raise InputError(
-            "The pressure Kutta condition is not exposed yet in the agent tools. "
+            "The pressure Kutta condition is not exposed yet for panel error bars. "
             "Use the default Morino Kutta condition."
         )
     c = parse_condition(flight_condition, allow_mach=False)
@@ -4263,10 +4296,10 @@ def time_response(
         Prescribed six-axis rigid-body motion (``x_m``, ``y_m``, ``z_m`` [m];
         ``roll_deg``, ``pitch_deg``, ``yaw_deg`` [deg]), each a waveform object
         (``harmonic``, ``step``, ``ramp``, or ``samples`` with explicit
-        ``values`` of length ``n_steps + 1``).
+        ``values`` of length ``n_steps + 1``) or a bare array of that length.
     controls : dict or None
         Prescribed control deflections [deg] keyed by control name, each a
-        waveform object as for *motion*.
+        waveform object or sample array as for *motion*.
     gust : dict or None
         Named gust specification (``sharp_edged``, ``one_minus_cosine``, or
         ``wind_shear``).
@@ -5536,7 +5569,7 @@ def _parse_section(section: Any) -> Any:
                 shape = parse_airfoil(text)
             except Exception as exc:  # noqa: BLE001 - reported as invalid input
                 raise InputError(
-                    f"Could not parse airfoil section: {exc}. Give a NACA designation or "
+                    f"Could not parse airfoil section: {str(exc).rstrip('.')}. Give a NACA designation or "
                     "coordinate text in Selig or Lednicer format."
                 ) from exc
     elif isinstance(section, (list, tuple, np.ndarray)):

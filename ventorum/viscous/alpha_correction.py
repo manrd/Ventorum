@@ -15,6 +15,8 @@ For a vortex lattice with at least two panels along the chord,
 two-variable decambering also matches the quarter-chord moment
 (Mukherjee and Gopalarathnam 2006). It uses a linear camber slope
 (Glauert 1926) as the second mode.
+The lattice and the zero-lift shift use the same slope at the clean
+control point of each panel (Mukherjee and Gopalarathnam 2006, Eq. 12).
 The system matrix does not change, so its LU factorization is reused in
 every iteration, for the response matrix of the corrections, for the
 second branch of a post-stall case and for every condition of a sweep
@@ -930,6 +932,31 @@ def _polar_read_heights(
     return out
 
 
+def _clean_section_points(lattice: VortexLattice) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the bound endpoints and control points [m] before the flap turn."""
+    return lattice.geom_cache.get("flap_points_clean", (lattice.a, lattice.b, lattice.cp))
+
+
+def _control_chords(lattice: VortexLattice) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the clean leading edge [m], projected chord [m] and chord slope [-] at each control station."""
+    le = np.full_like(lattice.le_left, np.nan)
+    cut = np.full_like(le, np.nan)
+    for surface in lattice.surfaces:
+        strips = surface.strips
+        f = lattice.cp_frac[strips, None]
+        # Interpolate the clean chord vectors. Twist changes their direction.
+        start = surface.edge_le_chord if surface.edge_le_chord is not None else surface.edge_le
+        end = surface.edge_te_chord if surface.edge_te_chord is not None else surface.edge_te
+        edge = end - start
+        le[strips] = start[:-1] + f * np.diff(start, axis=0)
+        cut[strips] = edge[:-1] + f * np.diff(edge, axis=0)
+    if np.isnan(cut).any():
+        raise ValueError("Some lattice strips belong to no surface slice; the section chords are not defined.")
+    chord = np.sum(cut * lattice.chord_dir, axis=1)
+    slope = np.sum(cut * lattice.normal, axis=1) / chord
+    return le, chord, slope
+
+
 def _vlm_section_lines(
     lattice: VortexLattice,
     strips: np.ndarray,
@@ -941,7 +968,9 @@ def _vlm_section_lines(
     """Return the lift slope [1/rad] and zero-lift angle [rad] of each VLM strip section.
 
     The chordwise bound vortices and control points of the strip form a 2D
-    discrete-vortex section (thin-airfoil theory, small angles). The
+    discrete-vortex section (Katz and Plotkin 2001, small angles). Take
+    the section at the span fraction of the control points. Express it
+    on the strip chord [m] for the lift and the ground images. The
     boundary normals give the panel angles ``theta_k`` (camber and flap).
     Two right-hand sides with one factorization give ``Gamma_alpha`` (unit
     angle) and ``Gamma_theta`` (the panel angles): the slope is
@@ -971,24 +1000,33 @@ def _vlm_section_lines(
     a_out = np.empty(len(strips))
     a0_out = np.empty(len(strips))
     clean_out = np.empty(len(strips))
-    clean = lattice.geom_cache.get("flap_points_clean")
+    # Use the points before the flap turn. The boundary normals supply the turn.
+    pa, pb, pc = _clean_section_points(lattice)
+    le, chord_at_cp, slope = _control_chords(lattice)
     for i, s in enumerate(strips):
         pidx = np.flatnonzero(lattice.panel_strip == s)
         cdir = lattice.chord_dir[s]
         nrm = lattice.normal[s]
-        origin = 0.5 * (lattice.le_left[s] + lattice.le_right[s])
-        # The section is linear (thin-airfoil theory): the points before the
-        # turn of a chordwise flap, the flap in the boundary normals.
-        pa, pb, pc = clean if clean is not None else (lattice.a, lattice.b, lattice.cp)
-        q = 0.5 * (pa[pidx] + pb[pidx])
-        p = pc[pidx]
-
-        xq, zq = _section_frame(q, origin, cdir, nrm)
-        xp, zp = _section_frame(p, origin, cdir, nrm)
+        # A swept strip has a different leading edge at each span station.
+        # Take both offsets at the control station, then scale them together
+        # to the reference section of the strip polar and its ground images.
+        bound = pa[pidx] + lattice.cp_frac[s] * (pb[pidx] - pa[pidx])
+        chord = float(lattice.chord[s])
+        scale = chord / chord_at_cp[s]
+        # Measure camber from the clean cut. Its tilt relative to the
+        # strip chord is part of the twist and gives no camber.
+        xq, zq = _section_frame(bound, le[s], cdir, nrm)
+        xp, zp = _section_frame(pc[pidx], le[s], cdir, nrm)
+        zq = (zq - xq * slope[s]) * scale
+        zp = (zp - xp * slope[s]) * scale
+        xq *= scale
+        xp *= scale
         rx = xp[:, None] - xq[None, :]
         rz = zp[:, None] - zq[None, :]
         M = -rx / (2.0 * np.pi * (rx * rx + rz * rz))
         if ground is not None and with_images[i]:
+            origin = lattice.qc_mid[s] - 0.25 * chord * cdir
+            q = origin + xq[:, None] * cdir + zq[:, None] * nrm
             xi, zi = _section_frame(_section_images(ground, q, cdir, nrm), origin, cdir, nrm)
             rxi = xp[:, None] - xi[None, :]
             rzi = zp[:, None] - zi[None, :]
@@ -1006,13 +1044,13 @@ def _vlm_section_lines(
             rhs.append(np.arctan2(-(nb_c @ cdir), nb_c @ nrm))
         if mode2_shift is not None:
             # Apply x/c - 1/2 to the unit incidence column.
-            rhs.append(0.5 - xp / lattice.chord[s])
+            rhs.append(0.5 - xp / chord)
         # One factorization for all right-hand sides.
         g = np.linalg.solve(M, np.column_stack(rhs))
         g_alpha, g_theta = g[:, 0].sum(), g[:, 1].sum()
         if mode2_shift is not None:
             mode2_shift[i] = g[:, -1].sum() / g_alpha
-        a_out[i] = 2.0 * g_alpha / float(lattice.chord[s])
+        a_out[i] = 2.0 * g_alpha / chord
         a0_out[i] = -g_theta / g_alpha
         if on_mean_line:
             clean_out[i] = -g[:, 2].sum() / g_alpha
@@ -1021,7 +1059,6 @@ def _vlm_section_lines(
             clean_out[i] = float(np.arctan2(-(nb_clean @ cdir), nb_clean @ nrm))
         if flap_cm is not None:
             g_clean = g[:, 2] if on_mean_line else -clean_out[i] * g[:, 0]
-            chord = float(lattice.chord[s])
             flap_cm[i] = -2.0 / chord * ((xq / chord - 0.25) @ (g[:, 1] - g_clean))
     return a_out, a0_out, clean_out
 
@@ -1035,8 +1072,8 @@ def _section_flap_shift(
 ) -> float:
     """Return the zero-lift shift per unit flap angle of a converged 2D strip section.
 
-    The section is the undeflected chord line of strip *s* (from the mean
-    leading edge along the chord direction, one chord long) with
+    The section is the undeflected chord line of strip *s* (one chord
+    long, at the strip quarter-chord height) with
     *n_panels* lumped vortices (vortex at the quarter point and control
     point at the three-quarter point of each panel; thin-airfoil theory,
     Katz and Plotkin 2001), a panel edge at the hinge and a unit panel
@@ -1076,9 +1113,9 @@ def _section_flap_shift(
     n1 = int(np.clip(round(n_panels * x_hinge), 1, n_panels - 1))
     edges = np.concatenate([np.linspace(0.0, x_hinge, n1 + 1), np.linspace(x_hinge, 1.0, n_panels - n1 + 1)[1:]])
     x0, dx = edges[:-1], np.diff(edges)
-    le = 0.5 * (lattice.le_left[s] + lattice.le_right[s])
     cdir = lattice.chord_dir[s]
     nrm = lattice.normal[s]
+    le = lattice.qc_mid[s] - 0.25 * float(lattice.chord[s]) * cdir
     # The section is on the undeflected chord line: the chord direction and
     # the chord of the strip before the flap turn. The flap is only in the
     # panel angles, as in the lattice section of _vlm_section_lines.
@@ -1425,11 +1462,17 @@ def _uses_circulation_lift(polars: Sequence[Any]) -> np.ndarray:
     )
 
 
-def _chord_position(lattice: VortexLattice, panels: np.ndarray, points: np.ndarray) -> np.ndarray:
-    """Return x/c [-] of panel points [m] along each strip chord."""
+def _chord_position(
+    lattice: VortexLattice, panels: np.ndarray, points: np.ndarray, *, at_control: bool = False
+) -> np.ndarray:
+    """Return x/c [-] at the control station or at the bound-vortex midpoint."""
     s = lattice.panel_strip[panels]
-    le = 0.5 * (lattice.le_left[s] + lattice.le_right[s])
-    return np.sum((points - le) * lattice.chord_dir[s], axis=1) / lattice.chord[s]
+    if at_control:
+        le, chord, _ = _control_chords(lattice)
+    else:
+        le = 0.5 * (lattice.le_left + lattice.le_right)
+        chord = lattice.chord
+    return np.sum((points - le[s]) * lattice.chord_dir[s], axis=1) / chord[s]
 
 
 def _two_mode_response(
@@ -1545,9 +1588,11 @@ def _solve_condition(
             u_strip = _section_onset_derivative(direction, _strip_span_axes(lattice, strips))
             B = _rhs_derivative(lattice, model, umap, V_inf, u_strip, strips)
         if two_variable:
-            # Linear camber slope at each collocation point (Glauert 1926).
+            # Eq. 12 of Mukherjee and Gopalarathnam (2006) inverts the
+            # section law for the same mode that turns the 3D onset.
             panels = umap.unknown_panels
-            shape = _chord_position(lattice, panels, lattice.cp[panels]) - 0.5
+            pc = _clean_section_points(lattice)[2]
+            shape = _chord_position(lattice, panels, pc[panels], at_control=True) - 0.5
             B = np.hstack((B, shape[:, None] * B))
         G = scipy.linalg.lu_solve(lu, B)
         gamma0 = scipy.linalg.lu_solve(lu, rhs0)

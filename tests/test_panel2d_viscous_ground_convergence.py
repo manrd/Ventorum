@@ -316,7 +316,8 @@ def test_no_angle_probe_without_a_path_or_with_the_mean_weights(monkeypatch, alp
         "newton_iterations": 19, "linear_solves": 19, "newton_solves": 1,
     }),
     (None, [0.0, 2.0, 4.0], {
-        "Cl": [-6.375108774214766e-16, 0.20651733529175564, 0.41447571631957375],
+        "Cl_circulation": [-6.375108774214766e-16, 0.20651733529175564, 0.41447571631957375],
+        "Cl": [-4.694595406862234e-16, 0.2062074550177676, 0.4134976202727278],
         "Cd": [0.005991106907818574, 0.0064649960462908425, 0.007888126934412442],
         "Cm": [1.3720578492804059e-16, 0.004291754868394739, 0.008347585741137413],
         "iterations": [16, 17, 18], "newton_iterations": [16, 17, 18],
@@ -333,11 +334,13 @@ def test_unstopped_cold_and_warm_results_keep_their_values(height, alphas, expec
     """
     # Generated with the length weights of the interior wake stations (solver revision 2026-11-11.1).
     # NACA 0012: 61 nodes, Re 1e6, default solver settings, one-thread environment.
+    # The free-air Cl vector uses Cl_pressure from the same sweep with two threads.
     result = vs.solve_viscous(airfoil("0012", n_points=61), alphas, 1e6, height=height)
     assert np.all(result.converged), result.reason
+    assert np.array_equal(result.Cl, result.Cl_pressure)
     for name, values in expected.items():
         got = np.asarray(getattr(result, name), dtype=float)
-        if name in ("Cl", "Cd", "Cm"):
+        if name in ("Cl", "Cl_circulation", "Cd", "Cm"):
             assert np.allclose(got, values, rtol=1e-5, atol=1e-9), name
         elif name == "newton_solves":
             assert np.array_equal(got, values), name

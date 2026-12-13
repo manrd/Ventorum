@@ -329,8 +329,9 @@ def test_airfoil_polar_budget_refusal():
     assert "limit" in res_panels["error"]["message"].lower()
 
 
+@pytest.mark.usefixtures("supported_xfoil")
 def test_airfoil_polar_xfoil_skips_when_absent():
-    """XFOIL source runs when installed, or skips cleanly when absent."""
+    """The agent also needs a version banner from the working XFOIL build."""
     exe = resolve_xfoil_executable()
     ver = xfoil_version(exe)
     if ver == "unknown":

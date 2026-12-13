@@ -21,9 +21,51 @@ The required dependencies are `numpy`, `scipy`, `matplotlib`, `numba` (compiled 
 pip install torch --index-url https://download.pytorch.org/whl/cpu
 ```
 
-The installation also compiles the Cython kernels when a C compiler is present. Without a compiler the installation continues, and Ventorum uses the Numba and numpy kernels. XFOIL is optional: Ventorum can call it to make section polars (`ventorum.run_xfoil`, `ventorum.aero.polar_source.XfoilPolarSource`) when it is installed.
+The Cython kernels are optional. If the compiler setup, compilation or link
+step fails, the build prints one note with the cause. The installation
+continues. Ventorum can use the Numba and numpy kernels.
+
+## Build the Cython kernels on Windows
+
+Use this procedure if the build cannot find a compatible Visual Studio
+installation. It also applies to Visual Studio 2026 Build Tools.
+
+1. Install the Visual Studio Build Tools with the C++ build tools and a Windows SDK.
+2. Open Command Prompt (`cmd.exe`) in the repository root.
+3. Find `VC\Auxiliary\Build\vcvars64.bat` in your Build Tools installation.
+   Replace the example path below with its full path.
+4. Run these commands in order in the same prompt. The batch file sets up
+   the x64 compiler. The two variables tell the build to use that environment.
+
+```bat
+call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+set DISTUTILS_USE_SDK=1
+set MSSdk=1
+python -m pip install -v -e .
+```
+
+To check both compiled modules, run this command in the same prompt.
+
+```bat
+python -c "from ventorum.aero import vortex_cython, vortex_vjp_cython"
+```
+
+If the import fails, check the verbose build output for the compiler message.
+
+## Run tests from another folder
+
+Install the development extra first. Give pytest the path to the tests in
+the checkout. The pytest settings add the repository root to the Python
+search path so that tests can import `validation`.
+
+```bash
+python -m pytest -q --collect-only path/to/Ventorum/tests/test_agent_benchmark.py
+```
 
 ## XFOIL
+
+XFOIL is optional. Ventorum can call it to make section polars
+(`ventorum.run_xfoil`, `ventorum.aero.polar_source.XfoilPolarSource`).
 
 Ventorum finds XFOIL in this order: the `executable` argument of a library call, the environment variable `VENTORUM_XFOIL`, then the program `xfoil` on the PATH (`xfoil.exe` on Windows). The agent tools never take an executable from their input; they use only `VENTORUM_XFOIL` or the PATH.
 
@@ -34,7 +76,17 @@ Ventorum runs XFOIL headless on every platform, also on a server without a displ
 - `G` is a toggle. Ventorum does not assume the start state: it reads the graphics-enable flag that XFOIL prints in the plotting-options menu. If the last printed flag is not `F`, the call stops with an error. If the XFOIL build prints no flag, Ventorum continues and gives one warning.
 - On Windows the process starts without a console window. On other platforms Ventorum changes no environment variable (for example `DISPLAY`).
 
+The runner and agent integration tests first request one NACA 0012 point
+at 0 deg. If XFOIL finishes without a usable polar, these tests skip with
+`unsupported XFOIL build`. A library call still raises an error. Check the
+XFOIL output in the error message. A missing file can indicate that the
+build did not process `PACC`. A file with no usable points can also mean
+that the calculation did not converge.
+
 ## After installation
+
+The first call that uses the Numba kernels after installation compiles
+them. This can take tens of seconds. Later calls reuse the compiled kernels.
 
 Run the tuner once to measure the machine and store the best thread settings. A full run takes many minutes (more than ten on the reference machine). Use `ventorum-tune --quick` for a shorter run. Tuning through `ventorum_tune_machine` blocks the agent server until the run ends.
 
@@ -43,3 +95,7 @@ ventorum-tune
 ```
 
 Ventorum also works without this step, with defaults that suit any machine. Run it again after a hardware change. See [Parallel execution and tuning](parallel.md).
+
+After you re-tune with `ventorum-tune`, restart each Python process that
+already uses Ventorum, including any notebook kernel or agent server.
+Each process keeps its machine profile in memory until it restarts.

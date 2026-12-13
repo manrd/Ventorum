@@ -3,14 +3,13 @@
 
 Unit tests replace ``subprocess.run`` with a fake that records the command
 stream and writes a canned polar file, so they need no XFOIL binary.
-Integration tests use the real XFOIL and skip when no executable is found.
+Integration tests need an XFOIL executable that can write a polar.
 """
 
 from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -465,12 +464,14 @@ def test_from_zero_single_point_runs_alpha_zero(monkeypatch):
 
 def test_failed_runs_raise_with_xfoil_output(monkeypatch):
     def fake_empty(argv, **kwargs):
-        return subprocess.CompletedProcess(argv, 0, stdout="fake fail", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="fake fail", stderr="unknown PACC")
 
     monkeypatch.setattr(xfoil_runner.subprocess, "run", fake_empty)
     with pytest.raises(RuntimeError, match="did not generate a polar file") as error:
         xfoil_runner.run_xfoil("naca 0012", Re=1e6, sweep="linear")
     assert "converg" not in str(error.value).lower()
+    assert "unsupported XFOIL build" in str(error.value)
+    assert "fake fail" in str(error.value) and "unknown PACC" in str(error.value)
 
     def fake_header_only(argv, **kwargs):
         path = _polar_path_from_stream(kwargs.get("input", ""))
@@ -479,8 +480,10 @@ def test_failed_runs_raise_with_xfoil_output(monkeypatch):
         return subprocess.CompletedProcess(argv, 0, stdout="fake fail", stderr="")
 
     monkeypatch.setattr(xfoil_runner.subprocess, "run", fake_header_only)
-    with pytest.raises(RuntimeError, match="did not generate a polar file"):
+    with pytest.raises(RuntimeError, match="did not generate a polar file") as error:
         xfoil_runner.run_xfoil("naca 0012", Re=1e6, sweep="linear")
+    assert "unsupported XFOIL build or no convergence" in str(error.value)
+    assert "usable points" in str(error.value) and "fake fail" in str(error.value)
 
 
 def test_filtered_empty_merge_raises(monkeypatch):
@@ -490,7 +493,7 @@ def test_filtered_empty_merge_raises(monkeypatch):
     monkeypatch.setattr(
         xfoil_runner.subprocess, "run", _make_fake_run(fake_zero_only)
     )
-    with pytest.raises(RuntimeError, match="empty polar file"):
+    with pytest.raises(RuntimeError, match="empty polar file") as error:
         xfoil_runner.run_xfoil(
             "naca 0012",
             Re=1e6,
@@ -499,6 +502,55 @@ def test_filtered_empty_merge_raises(monkeypatch):
             alpha_step=1.0,
             sweep="linear",
         )
+    assert "unsupported XFOIL build or no convergence" in str(error.value)
+    assert "requested" in str(error.value) and "fake xfoil" in str(error.value)
+
+
+@pytest.mark.parametrize("rows", [None, []])
+def test_probe_skips_an_unsupported_xfoil_build(monkeypatch, xfoil_probe, rows):
+    record = []
+    monkeypatch.setattr(xfoil_runner.subprocess, "run", _make_fake_run(rows, record))
+    monkeypatch.setattr(xfoil_runner, "xfoil_version", lambda *a, **k: "XFOIL Version 6.97 (custom build)")
+    monkeypatch.delenv("VENTORUM_REQUIRE_XFOIL", raising=False)
+    with pytest.raises(pytest.skip.Exception, match="unsupported XFOIL build"):
+        xfoil_probe()
+    assert len(record) == 1
+    assert len(_aseq_rows(record[0]["input"])) == 1
+    assert record[0]["timeout"] is not None
+
+
+@pytest.mark.parametrize("version,require", [("XFOIL Version 6.99", None), ("XFOIL Version 6.97", "1")])
+def test_probe_fails_on_a_supported_or_required_xfoil(monkeypatch, xfoil_probe, version, require):
+    """A missing polar from a supported build is a runner regression: the probe must not skip."""
+    monkeypatch.setattr(xfoil_runner.subprocess, "run", _make_fake_run(None, []))
+    monkeypatch.setattr(xfoil_runner, "xfoil_version", lambda *a, **k: version)
+    if require is None:
+        monkeypatch.delenv("VENTORUM_REQUIRE_XFOIL", raising=False)
+    else:
+        monkeypatch.setenv("VENTORUM_REQUIRE_XFOIL", require)
+    with pytest.raises(xfoil_runner._XfoilPolarError):
+        xfoil_probe()
+
+
+def test_probe_accepts_a_polar_and_skips_a_missing_executable(monkeypatch, xfoil_probe):
+    monkeypatch.setattr(xfoil_runner.subprocess, "run", _make_fake_run(_aseq_rows))
+    xfoil_probe()
+
+    def missing(*args, **kwargs):
+        raise FileNotFoundError("no such file")
+
+    monkeypatch.setattr(xfoil_runner.subprocess, "run", missing)
+    with pytest.raises(pytest.skip.Exception, match="XFOIL executable not found"):
+        xfoil_probe()
+
+
+def test_probe_keeps_other_errors_visible(monkeypatch, xfoil_probe):
+    def fail(*args, **kwargs):
+        raise RuntimeError("XFOIL graphics could not be disabled")
+
+    monkeypatch.setattr(xfoil_runner, "_start_xfoil", fail)
+    with pytest.raises(RuntimeError, match="graphics could not be disabled"):
+        xfoil_probe()
 
 
 def test_subprocess_errors_are_reported(monkeypatch):
@@ -1135,12 +1187,7 @@ def test_xfoil_uses_local_names_and_accepts_paths(monkeypatch, tmp_path):
 
 # ── Integration with the real XFOIL ──────────────────────────────────────────
 
-_XFOIL_EXE = shutil.which(
-    os.environ.get("VENTORUM_XFOIL", "xfoil")
-)
-needs_xfoil = pytest.mark.skipif(
-    _XFOIL_EXE is None, reason="XFOIL executable not found"
-)
+needs_xfoil = pytest.mark.usefixtures("supported_xfoil")
 
 
 def _naca0012_coordinates(n: int = 120) -> np.ndarray:

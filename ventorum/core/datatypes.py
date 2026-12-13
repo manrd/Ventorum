@@ -884,7 +884,8 @@ class LiftingSurface:
         not on the plane y = 0 (for example twin fins); ``is_symmetric`` must
         then be *False*.
     controls : list[ControlSurface]
-        Hinged control surfaces defined on this surface.
+        Hinged control surfaces defined on this surface. Controls with the
+        same name move together, also two controls on one surface.
     node_displacements : NodeDisplacements | None
         Displacements [m] of the leading- and trailing-edge nodes of the defining half.
     """

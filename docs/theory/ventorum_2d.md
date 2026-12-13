@@ -47,14 +47,18 @@ Comment lines starting with `#` and blank lines are ignored. Files stored in clo
 
 ### Geometry validation
 
-The function `problems` checks candidate airfoil polygons for five geometric defects:
-1. Point count fewer than 10 nodes.
-2. Consecutive duplicated nodes with distance smaller than $10^{-12}$ chord units.
-3. Clockwise vertex ordering (negative signed area).
-4. Self-intersecting perimeter segments.
-5. Non-monotonic chordwise distributions along individual surfaces.
+`AirfoilShape.problems()` reports hard defects and advisory notes.
+`validate()` raises `AirfoilGeometryError` for fewer than 10 nodes,
+consecutive nodes at most $10^{-12}$ chord units apart, clockwise
+order or intersecting perimeter segments.
 
-The function `validate` raises an `AirfoilGeometryError` when any hard defect (1 to 4) is present. Non-monotonic chordwise points generate diagnostic notes because real leading edges can possess locally vertical tangents.
+A valid polygon can still have a kink that affects the viscous solution.
+Inspect notes about decreasing surface x, irregular nose spacing,
+changes in curvature sign, isolated slope jumps and local oscillations
+of the mean line. The checks leave the solver input unchanged.
+See {doc}`airfoil_geometry` for the limits and the sources on curvature
+and camber (Campbell 1992, Li and Krist 2008). See
+{doc}`/user/how_to_check_airfoil` for a section with a disturbed nose.
 
 ## NACA airfoils
 

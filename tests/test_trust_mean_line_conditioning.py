@@ -57,7 +57,7 @@ def test_default_settings_on_strong_camber_do_not_warn(shape):
 
 @pytest.mark.parametrize("shape", ["6409", "4412"])
 def test_straight_legs_on_strong_camber_warn(monkeypatch, shape):
-    """With the former straight legs (no node chains) the default mesh oscillates and gets the warning."""
+    """The former straight legs and four chordwise panels give oscillations and a warning."""
     from ventorum.geometry import lattice as mesh_mod
     from ventorum.geometry import lattice_cache
 
@@ -69,7 +69,7 @@ def test_straight_legs_on_strong_camber_warn(monkeypatch, shape):
     monkeypatch.setattr(mesh_mod, "_leg_nodes", straight)
     lattice_cache.clear()
     try:
-        res = _solve(_wing(shape), SolverSettings())
+        res = _solve(_wing(shape), SolverSettings(n_chord=4))
     finally:
         lattice_cache.clear()
     lattice = res.details["lattice"]

@@ -195,6 +195,58 @@ def test_torch_kernels_equal_cpu(torch_kernels, precision, solver_type, h, beta,
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("backend", ["warp", "torch"])
+@pytest.mark.parametrize("h", [None, 2.0])
+def test_nonlinear_newton_uses_circulation_lift(torch_kernels, backend, h):
+    """Match the CPU circulation solution and keep pressure lift for loads."""
+    from ventorum.geometry import lattice_cache
+    from ventorum.gpu import engine
+
+    if backend == "warp" and not gpu.warp_available():
+        pytest.skip("NVIDIA Warp cannot run on this machine.")
+    gpu.set_kernel_backend(backend)
+    gpu.set_precision("float64")
+    lattice_cache.clear()
+    alpha = np.radians(np.linspace(-8.0, 16.0, 25))
+    circ = 2 * np.pi * (alpha + np.radians(2.0)) * (1 - 0.02 * alpha**2)
+    pressure = 0.98 * circ
+    cond = vt.FlightCondition(alpha=np.radians(4.0), h=h)
+    settings = vt.SolverSettings(n_panels=12)
+
+    def solve(device, cl, circulation=None):
+        gpu.set_device(device)
+        af = vt.TabulatedAirfoil(alpha=alpha, Cl_data=cl, Cl_circulation_data=circulation,
+                                 Cd_data=0.01 + 0.0 * alpha, Cm_data=-0.05 + 0.0 * alpha)
+        wing = vt.LiftingSurface(semi_span=4.0, sections=[vt.WingSection(f, 1.0, airfoil=af) for f in (0, 1)])
+        result = vt.analyze(wing, cond, settings, solver="nonlinear")
+        dispatch = result.details["dispatch"]
+        assert dispatch["device"] == device
+        if device == "gpu":
+            assert dispatch["backends"]["newton"] == backend
+            assert dispatch["precision"] == "float64"
+        assert result.converged
+        return result
+
+    ref = solve("cpu", pressure, circ)
+    both = solve("gpu", pressure, circ)
+    only = solve("gpu", circ)
+    pressure_only = solve("gpu", pressure)
+    assert abs(both.totals.CL - only.totals.CL) <= 1e-6 * abs(only.totals.CL)
+    assert abs(both.totals.CL - pressure_only.totals.CL) > 0.01 * abs(only.totals.CL)
+    _assert_close([ref], [both], 1e-12)
+
+    # The two lift definitions must stay separate even with the same cache role.
+    lattice = both.details["lattice"]
+    dl = engine.device_lattice(lattice, "float64")
+    for use_circ, control in ((True, only), (False, pressure_only)):
+        _, tables = engine.polar_struct(dl, lattice.airfoils, role="all", circulation=use_circ)
+        polar = control.details["lattice"].airfoils[0]._pchip()
+        for name, key in (("ccl", "Cl"), ("cdcl", "dCl")):
+            coeff = polar[key].c.T
+            np.testing.assert_array_equal(tables[name][0, :, -coeff.shape[1]:].cpu().numpy(), coeff)
+
+
+@pytest.mark.gpu
 @pytest.mark.parametrize("precision", ["float64", "float32"])
 def test_torch_kernels_equal_cpu_with_mach(torch_kernels, precision):
     ac = _wing(False)

@@ -20,6 +20,12 @@ def _page(name):
     return (_DOCS / f"{name}.md").read_text(encoding="utf-8")
 
 
+def test_installation_explains_first_call_and_profile_reload():
+    text = " ".join(_page("user/installation").lower().split())
+    assert all(term in text for term in ("first call", "numba kernels", "tens of seconds"))
+    assert "restart" in text and "process" in text and "re-tune" in text
+
+
 def test_tuning_guidance_gives_no_fixed_duration_or_speed_ratio():
     for text in (_page("user/installation"), _page("user/parallel"), _page("agent/index"),
                  _TUNE["description"], tools.tune_machine.__doc__):

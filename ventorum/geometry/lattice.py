@@ -30,8 +30,9 @@ Two collocation rules are available:
 
 * ``"vlm"``: the control point is at ``1/4 + CLAF/2`` of the panel length,
   with ``CLAF = a0 / (2 pi)``. For a flat plate (``CLAF = 1``) this is the
-  classical 3/4-chord point. Moving the point gives the section lift slope
-  ``a0`` in two-dimensional flow.
+  classical 3/4-chord point. The shift gives the section lift slope
+  ``a0`` for one flat panel in two-dimensional flow. With more panels
+  the shift can change the camber load and the aerodynamic centre.
 * ``"llt"``: one panel per strip and the control point on the bound vortex
   (Phillips & Snyder 2000).
 
@@ -249,7 +250,9 @@ def surface_edge_geometry(surf: LiftingSurface, eta: np.ndarray) -> dict[str, np
 def _linear_table(linear: LinearAirfoil, table: TabulatedAirfoil) -> TabulatedAirfoil:
     """Sample the linear section on the angles [rad] of the adjacent polar."""
     alpha = table.tables()[0]
-    return TabulatedAirfoil(name=linear.name, alpha=alpha, Cl_data=linear.Cl(alpha),
+    # The linear law gives both lifts so the blend can keep the circulation curve.
+    cl = linear.Cl(alpha)
+    return TabulatedAirfoil(name=linear.name, alpha=alpha, Cl_data=cl, Cl_circulation_data=cl,
                             Cd_data=linear.Cd(alpha), Cm_data=linear.Cm(alpha))
 
 
@@ -985,6 +988,28 @@ def _surface_eta(surf: LiftingSurface, n_panels: int, spacing: str) -> tuple[np.
     return edges, mids
 
 
+def _surface_count(surf: LiftingSurface, settings: SolverSettings, ref_semi: float) -> int:
+    """Return the strip count of one side, with reference semi-span *ref_semi* [m]."""
+    if surf.n_panels is not None:
+        return int(surf.n_panels)
+    if getattr(settings, "proportional_panels", False):
+        return compute_surface_n_panels(
+            surf, base_n_panels=settings.n_panels, reference_semi_span=ref_semi,
+            min_panels=getattr(settings, "min_panels", 8),
+        )
+    return int(settings.n_panels)
+
+
+def _check_lattice_size(aircraft: Aircraft, settings: SolverSettings, n_chord: int) -> None:
+    """Check the effective panel count before the mesh allocates any arrays."""
+    from ventorum.utils.validation import _check_dense_matrix_size
+
+    ref_semi = max(s.semi_span for s in aircraft.surfaces)
+    strips = sum((2 if s.is_symmetric else 1) * _surface_count(s, settings, ref_semi)
+                 for s in aircraft.surfaces)
+    _check_dense_matrix_size(strips * int(n_chord))
+
+
 def _surface_mesh_eta(
     surf: LiftingSurface,
     settings: SolverSettings,
@@ -1017,15 +1042,9 @@ def _surface_mesh_eta(
         The edge stations ``eta_e`` (n_edges,) and the control-point
         stations ``eta_mid`` (n_edges - 1,), as fractions of the semi-span.
     """
-    if getattr(settings, "proportional_panels", False) and surf.n_panels is None:
-        n_sp = compute_surface_n_panels(
-            surf, base_n_panels=settings.n_panels, reference_semi_span=ref_semi,
-            min_panels=getattr(settings, "min_panels", 8),
-        )
-    else:
-        n_sp = surf.n_panels if surf.n_panels is not None else settings.n_panels
+    n_sp = _surface_count(surf, settings, ref_semi)
     spacing = resolve_spacing(surf.spacing if surf.spacing is not None else settings.spacing, surf, collocation)
-    return _surface_eta(surf, int(n_sp), spacing)
+    return _surface_eta(surf, n_sp, spacing)
 
 
 #: Hinge fractions [-] closer than this are one hinge on a shared strip.
@@ -1371,35 +1390,133 @@ def _validated_shape(spec: Any):
     return shape
 
 
+#: Minimum separation of mean-line stations [reference chord units].
+_MEAN_LINE_TOL = 1e-6
+
+
+def _flap_station(upper: np.ndarray, lower: np.ndarray, z_ref: float | None) -> float | None:
+    """Locate the fixed hinge station [chord units] of a deflected outline.
+
+    The plain flap (Glauert, 1927) leaves a concave corner on the
+    compressed side. The cut can put this corner ahead of the hinge.
+    The stretched side keeps the fixed hinge station at the start of
+    the filler arc. The drop from the clean trailing-edge height
+    `z_ref` [chord units] identifies the compressed side. See
+    `ventorum.airfoil.flap`.
+    """
+    from ventorum.airfoil.flap import _turn_after_removal
+
+    x_te, z_te = 0.5 * (upper[-1] + lower[-1])
+    drop = (0.0 if z_ref is None else z_ref) - z_te
+    if abs(drop) <= _MEAN_LINE_TOL:
+        return None
+    fixed, cut = (upper, lower) if drop > 0.0 else (lower, upper)
+    dx, dz = np.diff(cut, axis=0).T
+    turn = -np.sign(drop) * np.diff(np.unwrap(np.arctan2(dz, dx)))
+    if not turn.size or np.max(turn) <= CAMBER_FOLD_TOL_RAD:
+        return None
+    i = 1 + int(np.argmax(turn))
+    # Without a reference, a flap must bend more than the inclination
+    # of the whole chord. A small turn in the clean camber can remain
+    # where the curvature changes.
+    if z_ref is None and turn[i - 1] <= np.arctan2(abs(drop), x_te):
+        return None
+    # At an isolated corner, omitting the point reduces the local turn.
+    # On a smooth arc the longer segment increases it.
+    if _turn_after_removal(cut, i) >= turn[i - 1]:
+        return None
+    corner = cut[i, 0]
+    x = fixed[1:-1, 0]
+    inside = (x > 0.0) & (x < min(upper[-1, 0], lower[-1, 0]))
+    candidates = x[inside & (x >= corner - _MEAN_LINE_TOL)]
+    return float(candidates[0]) if candidates.size else None
+
+
+def _surface_stations(x: np.ndarray, end: float, hinge: float | None) -> np.ndarray:
+    """Return the outline stations [chord units] for the mean-line grid."""
+    if not 0.0 < end < 1.0:
+        return x
+    # Without a known hinge keep all samples before the short end.
+    start = hinge if hinge is not None else x[np.searchsorted(x, end) - 1]
+    station = x.copy()
+    aft = x > start
+    station[aft] = start + (x[aft] - start) * ((end - start) / (1.0 - start))
+    station[-1] = end
+    return station
+
+
 class _MeanLine:
-    """Piecewise linear section mean line in chord units.
+    """Smooth section mean line in reference chord units.
 
     Katz and Plotkin (2001) place the lumped vortices on this line.
-    The union of the two surface grids gives the exact slope of
-    ``AirfoilShape.camber`` between its knots.
+    Keep the section angle, including the flap angle about the clean
+    chord (Glauert, 1927). Use one cubic spline for heights and slopes.
     """
 
     def __init__(self, spec: Any):
-        shape = _validated_shape(spec).normalized()
-        self.x = np.unique(np.concatenate([shape.upper()[:, 0], shape.lower()[:, 0], [0.0, 1.0]]))
-        self.z = np.asarray(shape.camber(self.x))
-        self.slope = np.diff(self.z) / np.diff(self.x)
+        from scipy.interpolate import CubicSpline, make_interp_spline
+
+        shape = _validated_shape(spec).to_unit_chord()
+        upper, lower = shape._split_surfaces()
+        xu, xl = upper[:, 0], lower[:, 0]
+
+        # Keep a common input grid. Otherwise sample each side at the same
+        # cosine fractions. The union can give a pair of close nose knots.
+        tol = _MEAN_LINE_TOL
+        common = xu.shape == xl.shape and np.all(np.abs(xu - xl) <= tol)
+        x = np.sort(0.5 * (xu + xl)) if common else _chordwise_fractions(shape.n_points // 2, "cosine")
+        hinge = None
+        end = min(xu[-1], xl[-1])
+        if 0.0 < end < 1.0:
+            z_ref = shape.reference.trailing_edge[1] if shape.reference is not None else None
+            hinge = _flap_station(upper, lower, z_ref)
+            if hinge is None and shape.reference is None and max(xu[-1], xl[-1]) < 1.0:
+                # A tilted section without a flap keeps its projected
+                # chord map from the leading edge.
+                hinge = 0.0
+            if common and x[-1] < 1.0:
+                # The last input station becomes the last panel edge.
+                if hinge is not None:
+                    aft = x > hinge
+                    x[aft] = hinge + (x[aft] - hinge) * ((1.0 - hinge) / (x[-1] - hinge))
+                x[-1] = 1.0
+        x = x[(x > tol) & (x < 1.0 - tol)]
+        self.x = np.r_[0.0, x[np.diff(x, prepend=0.0) > tol], 1.0]
+
+        zu = shape._surface_y(upper, _surface_stations(self.x, xu[-1], hinge))
+        zl = shape._surface_y(lower, _surface_stations(self.x, xl[-1], hinge))
+        self.z = 0.5 * (zu + zl)
+        self.slope = np.diff(self.z) / np.diff(self.x)  # Secants for section diagnostics.
+        if common or self.x.size < 5:
+            self._spline = CubicSpline(self.x, self.z)
+        else:
+            # Give the first interval its own cubic. Apply the usual
+            # not-a-knot condition one station later so the steep nose
+            # secant cannot change the slope on the rest of the chord.
+            knots = np.r_[np.zeros(4), self.x[1], self.x[3:-2], np.ones(4)]
+            self._spline = make_interp_spline(self.x, self.z, t=knots)
 
     def at(self, xi: np.ndarray, *, derivative: bool = False) -> np.ndarray:
         """Return height [chord units] or slope [-] at chord fractions *xi*."""
         if derivative:
-            k = np.clip(np.searchsorted(self.x, xi, side="right") - 1, 0, self.slope.size - 1)
-            return np.where((xi < self.x[0]) | (xi > self.x[-1]), 0.0, self.slope[k])
-        return np.interp(xi, self.x, self.z)
+            return np.where((xi < 0.0) | (xi > 1.0), 0.0, self._spline(xi, 1))
+        return self._spline(np.clip(xi, 0.0, 1.0))
 
     def alpha_l0(self) -> float:
         """Return the thin-airfoil zero-lift angle [rad].
 
-        Integrate each constant slope exactly with x = (1 - cos(theta))/2
-        (Katz and Plotkin, 2001, thin-airfoil Fourier coefficients).
+        Integrate the slope on each spline interval by Gauss-Legendre
+        quadrature with x = (1 - cos(theta))/2 (Katz and Plotkin, 2001,
+        thin-airfoil Fourier coefficients).
         """
-        theta = np.arccos(1.0 - 2.0 * np.clip(self.x, 0.0, 1.0))
-        return float(np.sum(self.slope * np.diff(theta - np.sin(theta))) / np.pi)
+        theta = np.arccos(1.0 - 2.0 * self.x)
+        half = 0.5 * np.diff(theta)[:, None]
+        nodes, weights = _MEAN_LINE_QUADRATURE
+        twice_x = 1.0 - np.cos(theta[:-1, None] + half * (1.0 + nodes))
+        return float(np.sum(half * weights * twice_x * self._spline(0.5 * twice_x, 1)) / np.pi)
+
+
+_MEAN_LINE_QUADRATURE = np.polynomial.legendre.leggauss(16)
 
 
 def _mean_line_at(
@@ -1784,11 +1901,10 @@ def build_lattice(
                     _validated_shape(sec.shape)
     _check_count("n_panels", settings.n_panels)
     _check_count("n_chord", n_chord)
+    _check_lattice_size(aircraft, settings, 1 if collocation == "llt" else n_chord)
     lattice = _build_lattice(aircraft, settings, collocation=collocation,
                              n_chord=n_chord, chord_spacing=chord_spacing)
-    # The settings check cannot see the automatic chordwise count of a
-    # ground or control case or the sum over surfaces. Check the real
-    # lattice before a solver assembles its dense influence matrix.
+    # Check the built lattice before a solver assembles its dense matrix.
     from ventorum.utils.validation import _check_dense_matrix_size
 
     _check_dense_matrix_size(lattice.n_panels)

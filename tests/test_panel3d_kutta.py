@@ -121,19 +121,20 @@ def test_pressure_kutta_at_a_tapered_wing_root():
 # (old: 0.004233828611102339). It was stored again after the merge of the
 # trailing vortices per trace node with one core per node from the
 # shortest adjacent strip (old: 0.004823228167026525).
-# The pressure and velocity values now use the inverse-distance fit at
-# the trailing edge. The Morino doublets and Trefftz drag stay the same.
+# The pressure and velocity values use the inverse-distance fit at
+# the trailing edge. Smooth section interpolation changes the mesh
+# between input stations, so the doublets and Trefftz drag also change.
 _STORED_MORINO = {
-    "CL": 0.3317974706715392,
-    "CD_pressure": 0.007981718526931357,
-    "CDi_trefftz": 0.004823340431486218,
-    "Cm": -0.07969409964863494,
-    "cp_sum": -32.95248345967039,
-    "cp_abs_sum": 68.08154724030038,
-    "cp_0": -0.9291652303547266,
-    "cp_100": -0.40772955528941224,
-    "mu_abs_sum": 783.0904197027365,
-    "velocity_abs_sum": 16302.217467392584,
+    "CL": 0.33177065331434835,
+    "CD_pressure": 0.008032930866348507,
+    "CDi_trefftz": 0.004823618722812586,
+    "Cm": -0.07969232033658903,
+    "cp_sum": -32.96724435758726,
+    "cp_abs_sum": 68.07946796355539,
+    "cp_0": -0.927502312096439,
+    "cp_100": -0.40749777704814605,
+    "mu_abs_sum": 783.1417036824207,
+    "velocity_abs_sum": 16302.441491172614,
 }
 
 

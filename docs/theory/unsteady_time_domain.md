@@ -190,6 +190,28 @@ On a loaded wing the solver subtracts two marches and divides the difference by 
 
 - `kind="control"`: step deflection $\Delta\delta$ [rad] of a named control surface at $t = 0$ with zero hinge rate for $t \ge 0^+$.
 
+### Gust front sampling
+
+On a fixed wing the sharp front switches the gust velocity at a
+collocation point when the front reaches that point. During one step
+the front travels $V_\infty\Delta t$ [m]. With strong taper this distance
+can span several local panels near the tip and less than one near the
+root. Some strips then get no new gust input while others get several
+new points in the same step. The apparent-mass force depends on the
+backward difference of circulation. It can amplify these jumps and give
+a sawtooth in the early lift history. The difference at the next step
+still uses the last change after the front clears the wing.
+
+Check the first few semichords when you refine the mesh. Reducing
+$\Delta t$ alone can increase the jumps in the circulation derivative.
+If the physical gust has a finite rise, use a gust callable in
+`time_response` to prescribe that rise. Thormann, Bekemeyer and Timme
+(2016, section 3.2) used a linear ramp in a CFD study. A ramp of length
+$L$ [m] multiplies the final velocity by
+$\min(1,\max(0,\xi/L))$. It spreads the onset over several samples
+when $L > V_\infty\Delta t$ and delays the lift response.
+`indicial_response(kind="gust")` retains the sharp step.
+
 ### Free-body flight coupling
 
 `ventorum.free_flight` replaces the prescribed pose of the selected degrees of freedom with the rigid-body equations of motion (`ventorum.unsteady.freeflight`). The inertial frame is the mean-flight frame $(\mathbf e_x, \mathbf e_y, \mathbf e_z)$ above; it translates at $\mathbf V_0$ [m/s]. Gravity acts along $-\mathbf e_z$ with $g$ [m/s^2]. The loads on the body are the aerodynamic force and moment of the step (from the coefficients with the nominal $q_\infty S_\text{ref}$, moved from the reference point to the centre of gravity), the weight, and the thrust force $\mathbf F_T$ [N] and moment $\mathbf M_T$ [N m] in body axes at the point $\mathbf r_T$ [m].
@@ -222,9 +244,9 @@ With `initial_wake="impulsive"` the initial load differs from the steady
 load. The steady VLM supplies the trim load at the initial control settings.
 By default the force uses induced drag and the moment excludes profile
 drag at every reference. With `profile_drag=True` the force uses
-$C_{D_i}+C_{D_p}$. The solver transfers the full steady moment to the
-centre of gravity with the near-field force that produced it, including
-profile drag. Thus the difference between Trefftz and near-field induced
+$C_{D_i}+C_{D_p}$. In both modes the solver transfers the full steady
+moment to the centre of gravity with the near-field force that produced it
+(with profile drag only when `profile_drag=True`). Thus the difference between Trefftz and near-field induced
 drag has no moment arm about the centre of gravity. Moving the reference
 does not change the trim at a fixed centre of gravity and ground plane.
 
@@ -257,8 +279,12 @@ On the CPU, the cases run across worker threads with the two-level parallel plan
 - **Ground clearance.** A mean geometry at or below the ground raises `GroundStrikeError`. A wing, deflected flap or vortex ring node (ring corners and side nodes; the ring lattice extends aft of the trailing edge) reaching or crossing the plane during prescribed motion raises `InputError`; `free_flight` stops with a note instead.
 - **Device and precision.** Time-domain marching runs on the CPU (float64) or on a CUDA GPU (`float64` or `float32`, via `ventorum.gpu.set_device` and `ventorum.gpu.set_precision`). With `"auto"`, the march runs on the GPU (with the precision of `ventorum.gpu`) when it has at least `GPU_MIN_BOUND_RINGS` = 256 bound rings, and on the CPU in float64 below. A GPU step has a fixed cost (kernel launches and host synchronisations) that a smaller lattice does not recover at any step count, so the step count and the ground do not change the choice. Requesting `"gpu"` without CUDA, or two GPU out-of-memory errors, falls back to the CPU in float64 with a note in `notes` and `trust.warnings`.
 - **Chordwise resolution.** `n_chord < 8` adds a trust warning while keeping the steady trust score and rating of the mean state.
+- **Wake step.** A strip with `dx_TE/dx_w` outside `[0.8, 1.25]` adds the ratio range to `trust.warnings` and `trust_notes`. This warning does not change the score or rating.
 
 ## Implementation
+
+See [Estimate unsteady work and follow progress](../user/unsteady_work.md)
+for the wake row count, step count and work of one or two marches.
 
 - `ventorum.unsteady.timedomain`: `_TimeDomainStepper`, `_solve_time_rings`, `_TimeDomainResponse`, `_select_time_device`, 3-2-1 kinematics, moving control rig, RK4 gust wake convection. On the GPU, `_TimeDomainStepper` uses `ring_velocity_gpu`, `ring_velocity_sum_gpu` and `ring_normal_influence_gpu` (`ventorum.gpu.ring_kernels`) in the selected precision (`float64` or `float32`); `ring_velocity_sum_gpu` adds the circulation-weighted velocities of the wake and bound rings at the load points in float64 inside the kernel, so the march makes no full velocity tensor for these sums. It solves the bound system with PyTorch LU (`torch.linalg.lu_factor` and `torch.linalg.lu_solve`, factorised once when the matrix does not change), keeps the wake corner and circulation buffers on the device (so `save_state` and `restore_state` copy device buffers without host round trips), evaluates Python gust callables on the host per step and copies the velocities to the device, and releases its registered device buffers (`register_device_holder` and `release_gpu`) when the run ends.
 - `ventorum.unsteady.gusts`: `sharp_edged`, `one_minus_cosine`, `wind_shear`, `linear_shear`, `logarithmic_shear`.
@@ -294,5 +320,6 @@ On the CPU, the cases run across worker threads with the two-level parallel plan
 - W. R. Sears and B. O. Sparks, "On the Reaction of an Elastic Wing to Vertical Gusts", *Journal of the Aeronautical Sciences* 9(2), 1941, pp. 64-67 (two-exponential Kussner approximation).
 - R. L. Bisplinghoff, H. Ashley and R. L. Halfman, *Aeroelasticity*, Addison-Wesley, 1955, chapter 5 (Wagner, Kussner and discrete gust response).
 - F. M. Hoblit, *Gust Loads on Aircraft: Concepts and Applications*, AIAA, 1988, chapter 2 (1-cosine discrete gust profile).
+- R. Thormann, P. Bekemeyer and S. Timme, [Reduced Order Modelling of Gust Analysis Using Computational Fluid Dynamics](https://files.eccomasproceedia.org/papers/eccomas-congress-2016/5441.pdf?mtime=20170308164805#page=9), ECCOMAS Congress, 2016, section 3.2 (linear gust ramp).
 - R. B. Stull, *An Introduction to Boundary Layer Meteorology*, Kluwer Academic Publishers, 1988, chapter 9 (logarithmic wind profile of the neutral atmospheric surface layer).
 - J. R. Garratt, *The Atmospheric Boundary Layer*, Cambridge University Press, 1992, chapter 3 (atmospheric surface-layer logarithmic wind profile).

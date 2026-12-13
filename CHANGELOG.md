@@ -10,6 +10,7 @@ a minor version can change a public interface.
 
 ### Performance
 
+- The yaw-damping numbers of the documentation solve both lattice parities in one batch and the panel cases in one batch per mesh (fewer factorizations; same numbers to round-off).
 - Reduce the Ventorum-2D CPU Newton system to one unknown per station
   above Re 1e5 in compiled float64 solves. Check the full equations and
   use full LU if necessary. `NewtonResult.linear_solves` counts each
@@ -66,6 +67,9 @@ a minor version can change a public interface.
 
 ### Documentation
 
+- Explain how to set up the Windows compiler, including Visual Studio 2026 Build Tools.
+- Show how to check both compiled kernel modules in `ventorum.aero` after installation.
+- Document the main-wing root height, the ground-strike check without a bank search, the geometries that the 3D panel method refuses, its body-fixed free-air wake, the first-call compile time and the restart after a re-tune.
 - Update the front page with current solver and analysis guides, a runnable
   trust example, reproducible comparison figures, and benchmark data from a
   quiet-machine run, with explicit accuracy and timing limits.
@@ -73,7 +77,20 @@ a minor version can change a public interface.
   "+0.000 %" on every platform.
 
 ### Added
+- The spanwise mesh-convergence study checks its reference level against the trend of the finest levels and says when the reference is a possible outlier, instead of advising more refinement.
+- The mesh-convergence study reports the chordwise counts it holds fixed and warns when they are below the solver guidance; it is a spanwise study only.
+- The mesh-convergence study accepts lateral coefficients and their sideslip derivatives as targets (Python API).
+- `GroundEffectResult.totals` returns the solver totals, so ground-effect and solver results share one interface.
+- Static derivative results name the moment reference point and say that the static margin is a CG margin only when that point is the CG.
+- Error bars flag an observed order clamped at its lower limit (`order_clamped_low`) and report the raw spread of the mesh values; the bar is unchanged.
+- Agent tools: a wing or section `shape` accepts airfoil coordinate text (Selig or Lednicer) as the 2D airfoil tools do; file paths are documented. The parser checks the outline of the text, so each solver refuses a bad outline with the same message.
+- Agent tools: the 3D panel analysis accepts the pressure Kutta condition, settings accept the spanwise spacing schemes of the Python API, and the panel analysis can return the node coordinates (rounded to 6 decimal places) and panel indices (`return_mesh`). `settings_used` repeats the spacing, with a note when the Fourier solver ignores it.
+- Agent tools: a null condition estimate comes with `condition_number_reason`; `get_tool_schemas` has a compact export for clients with a small context.
+- Estimate the work of dynamic derivatives, time histories and indicial responses before a solve (`estimate_only=True`).
+- Report completed frequencies and time steps of long unsteady solves through a callback or a flushed line on stderr (`progress=`).
+- Show a trailing-edge panel to wake row length ratio outside [0.8, 1.25] in the trust warnings of unsteady results.
 
+- `AirfoilShape.problems()` gives advisory notes for irregular leading-edge spacing, curvature sign changes and slope jumps, a reversal of x near the nose (in the surface-order note), and local oscillation of the mean line (with its ratio to the limit), so a bad coordinate file is seen before a polar sweep.
 - Add optional elliptic bodies to aircraft geometry, copies and JSON.
   The new `ventorum.bodies` package computes isolated loads, ground clearance
   and geometry inputs for parasite drag. Solver totals still cover the lifting
@@ -101,6 +118,8 @@ a minor version can change a public interface.
 
 ### Changed
 
+- The 3D panel mesh fits each section side with a monotone cubic Hermite curve through the input points (square-root coordinate near the nose, split at corners and slope breaks) instead of straight segments, so a sparsely sampled section no longer gives a flat, badly shaped nose. On a 45 deg swept AR 5 NACA 0012 wing at 10 deg the first lower root Cp with a 25-point section was -11.0 and is now 0.54, the value of the analytic section; 21, 25 and 161 input points give the same loads to about 1e-5. Panel results of curved sections change between input knots; the changed stored values are listed in the tests.
+- The swept-leading-edge note of the 3D panel method appears only when, on a symmetric surface, the leading edge moves aft by more than 5 root nose radii across half of the root strip (for example wide uniform root strips). Wide root strips can give a false suction peak on the first root nose panels. A side of a section with a reversal of x keeps the polygon, and the other side keeps its fit. A small smooth turn near an inflection is no longer a corner.
 - Performance: reuse displaced-tail scalar quadrature across harmonic motions and identical
   filaments. Keep the numpy reference, add a parallel Numba kernel, and reuse the CUDA
   complex128 integrals. On the measured 512-ring wing and tail case with four frequencies,
@@ -152,6 +171,19 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The GPU nonlinear lifting line uses the circulation lift and slope of a polar that has both lift definitions, as the CPU does; it used the pressure lift (1.6 % lower CL on the test wing).
+- The free-flight trim moment is transferred to the centre of gravity with the near-field drag in all cases, so it no longer depends on the aircraft reference point when profile drag is off.
+- A linear section next to a tabulated section gives its analytic lift to both the pressure and the circulation channel, so the blend keeps the circulation curve.
+- The private unsteady 3D panel stepper refuses a positive Mach number before the factorization, as the steady panel solver does.
+- The two-variable viscous lattice coupling uses the clean control points for the second mode in both the section and the lattice, after Mukherjee and Gopalarathnam (2006); on flapped strips the lattice used the turned points, which added an onset change with no matching section term. The section chord at the control station is the projection of the clean edge vectors on the strip chord axis, so the linear identity holds to round-off on twisted wings (it held to about 1e-4).
+- Continue installation with Numba and numpy if compiler setup or the Cython kernel build fails.
+- Add the repository root to the pytest search path so tests can import `validation` from another folder.
+- Probe XFOIL before the runner and agent integration tests. Report missing or unusable polars with the XFOIL output.
+- A ground-effect sweep refuses the 3D panel and Fourier solvers before it starts, with the same message as a single case (it returned NaN with the message in its errors).
+- The viscous lattice coupling projects each strip section at its control station with one chord scale. On swept wings with non-uniform spanwise spacing the vortex and the control point were projected at different span fractions, which added a false chordwise offset and changed the section slope (up to 0.64 per rad on a 45 deg swept cosine mesh). Unswept and uniform meshes do not change.
+- The control schema gives `hinge_x_c` an exclusive maximum of 1, as the parser requires.
+- Each trim record in `surface_deflections` gives the zero-based `control_index` of the control in its surface. Two controls with the same name on one surface of the Python interface then give records that can be told apart.
+- The 3D panel theory manual and the compressibility page state the current GCI range and Mach limits.
 - Check the change in lift, drag, pitching moment and both transition
   positions before Ventorum-2D accepts a Newton solution. A small
   residual alone could give inconsistent lift near stall. An angle
@@ -215,6 +247,31 @@ a minor version can change a public interface.
 - Warn below a chord Reynolds number of 1e5 in viscous section solves.
   Keep the warning for converged angles in `ventorum_airfoil_polar`.
   Give the measured convergence counts in the Ventorum-2D manual.
+- A clean section whose side ends just short of the chord (the lower side of a
+  cambered NACA section in the unturned frame) gets the same end mapping of the
+  mean line as a deflected flap; default 161-point designations do not change.
+- Keep the section angle and reference chord in the VLM mean line.
+  The zero-lift angle depends much less on the section point count.
+  Include the stored reference geometry in the lattice cache key.
+- Map each short side of a deflected section to the last panel edge.
+  Keep the forward part and hinge station fixed. This preserves the
+  flap drop and prevents a false slope reversal.
+- Sample both sides of a section on one grid and merge close stations.
+  Give the nose its own cubic on the resampled grid to limit oscillations
+  in the VLM mean-line height and slope.
+- Identify shared leg segments in gradients to avoid cancellation errors
+  on cambered wings.
+- Use at least 16 automatic chordwise panels for a VLM mean line.
+  Add a trust note when a smaller mesh can miss the camber moment.
+- Flag a control point shift that can change camber lift, flap effectiveness
+  or the aerodynamic centre on a chordwise lattice.
+- Clarify in the solver and compressibility guides that the penalty
+  starts above Mach 0.3. At the limit the rule gives no penalty.
+- Include profile drag in rate and height derivatives when it occurs
+  only at a stepped condition.
+- Check the effective lattice size before mesh construction. A large
+  unused spanwise default no longer prevents a small solve.
+
 - Reject unknown Ventorum-2D polar options before checking their values.
   Only the flap solver accepts the continuation step.
 - Accept `double` and `float` again as batch precision names for float64 and float32.

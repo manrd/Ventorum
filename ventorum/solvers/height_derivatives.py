@@ -103,7 +103,7 @@ class HeightDerivativesResult:
         Steps of the differences: ``alpha_deg``, ``beta_deg``, ``phi_deg``
         [deg] and ``h_m`` [m].
     drag_basis : str
-        ``"CD_total"`` if the sections have profile drag, else ``"CDi"``.
+        ``"CD_total"`` if the base or any stepped case has profile drag, else ``"CDi"``.
     h_m : float
         Height of the pivot above the ground in the base state [m].
     h_min_m : float
@@ -191,7 +191,7 @@ class HeightDerivativesResult:
 def _coefficients(res: SolverResult, use_cd_total: bool) -> np.ndarray:
     """Return ``[CL, CD, CY, Cl, Cm, Cn]`` (body-axis moments) of a result.
 
-    The base case sets *use_cd_total* once for all the cases. A case has
+    All cases together set *use_cd_total* for the matrix. A case has
     no ``CD_total`` only when its profile drag is exactly zero, so then
     ``CD_total = CDi + 0`` and the value ``CDi`` keeps the same drag basis.
     """
@@ -408,7 +408,7 @@ def height_derivatives(
     results = solver.solve_batch(lattice, conds, settings, ac.S_ref, b_ref, c_ref, ref_point=rp,
                                  main_surface=geo["main"], continuation=False)
     base = results[0]
-    use_cd_total = base.totals.CD_total is not None
+    use_cd_total = any(r.totals.CD_total is not None for r in results)
     coeffs = [_coefficients(r, use_cd_total) for r in results]
     denominators = (2.0 * d_alpha, 2.0 * d_beta, 2.0 * d_phi, 2.0 * d_h / c_ref)
     body = np.empty((6, 4))

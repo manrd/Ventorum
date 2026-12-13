@@ -107,9 +107,51 @@ def test_trim_groups_only_equal_deflections(other_deg):
     else:
         assert "flap" not in res.deflections_deg
         assert data["surface_deflections"] == res.surface_deflections == [
-            {"surface_index": 0, "surface": "wing", "control": "flap", "deflection_deg": 2.0},
-            {"surface_index": 1, "surface": "tail", "control": "flap", "deflection_deg": -2.0},
+            {"surface_index": 0, "surface": "wing", "control_index": 0, "control": "flap", "deflection_deg": 2.0},
+            {"surface_index": 1, "surface": "tail", "control_index": 1, "control": "flap", "deflection_deg": -2.0},
         ]
+
+
+@pytest.mark.parametrize("other_deg", [2.0, -2.0])
+def test_trim_records_each_control_of_one_name_on_one_surface(other_deg):
+    """Two controls with one name on one surface give two records that can be told apart.
+
+    Regression: the record gave only the surface and the control name, so
+    the two controls of the wing had the same key. The control index of
+    each record must select the control in ``surface.controls``, and its
+    deflection [deg] must be the deflection of that control.
+    """
+    ac = _build_wing_tail_aircraft()
+    wing = ac.surfaces[0]
+    wing.controls = [vt.ControlSurface("flap", eta_start=0.5, deflection=np.radians(other_deg)),
+                     vt.ControlSurface("flap", eta_end=0.5, deflection=np.radians(2.0))]
+    res = vt.trim(ac, vt.FlightCondition(), vt.SolverSettings(n_chord=4), CL_target=0.35, pitch_control="elevator")
+    assert res.converged
+    data = json.loads(json.dumps(res.to_dict(), allow_nan=False))
+    if other_deg == 2.0:
+        assert res.deflections_deg["flap"] == 2.0
+        assert not res.surface_deflections
+        return
+    assert "flap" not in res.deflections_deg
+    assert data["surface_deflections"] == res.surface_deflections == [
+        {"surface_index": 0, "surface": "wing", "control_index": 0, "control": "flap", "deflection_deg": -2.0},
+        {"surface_index": 0, "surface": "wing", "control_index": 1, "control": "flap", "deflection_deg": 2.0},
+    ]
+    keys = {(row["surface_index"], row["control_index"]) for row in res.surface_deflections}
+    assert len(keys) == len(res.surface_deflections)
+    for row in res.surface_deflections:
+        control = res.aircraft.surfaces[row["surface_index"]].controls[row["control_index"]]
+        assert control.name == row["control"]
+        assert np.degrees(control.deflection) == pytest.approx(row["deflection_deg"], abs=1e-12)
+    # Replay: the records set each control of the input aircraft to the trim point.
+    replay = ac.clone()
+    replay.set_deflection("elevator", np.radians(res.deflections_deg["elevator"]))
+    for row in res.surface_deflections:
+        replay.surfaces[row["surface_index"]].controls[row["control_index"]].deflection = np.radians(
+            row["deflection_deg"])
+    check = vt.analyze(replay, vt.FlightCondition(alpha=np.radians(res.alpha_deg)), vt.SolverSettings(n_chord=4))
+    assert check.totals.CL == pytest.approx(res.CL, abs=1e-9)
+    assert check.totals.Cm == pytest.approx(res.Cm, abs=1e-9)
 
 
 def test_trim_matches_linear_prediction():

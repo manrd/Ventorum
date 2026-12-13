@@ -19,7 +19,11 @@ import numpy as np
 
 import ventorum as vt
 from ventorum import gpu
+from ventorum.aero.vortex import kernel_cache_scope
+from ventorum.airfoil import airfoil
 from ventorum.core.axes import rotation_body_to_stability
+from ventorum.panel3d.mesh import mesh_lifting_surface
+from ventorum.panel3d.solver import PanelSolver
 from ventorum.solvers.factory import make_solver
 from ventorum.solvers.rate_derivatives import rate_axes_transform
 from ventorum.utils.parallel import blas_single_thread
@@ -115,21 +119,41 @@ def _yaw_rates(aircraft, condition, settings) -> tuple[float, float]:
     step = 0.01
     rate = step * 2.0 * condition.V_inf / aircraft.b_ref
 
-    def solve(p, r):
-        state = replace(condition, p=p * rate, r=r * rate)
-        return vt.analyze(aircraft, condition=state, settings=settings).totals
+    # The last pair applies a pure stability yaw rate for Cn_trefftz.
+    axes = [(1, 0), (0, 1), (-math.sin(condition.alpha), math.cos(condition.alpha))]
+    states = [replace(condition, p=sign * p * rate, r=sign * r * rate)
+              for p, r in axes for sign in (1, -1)]
+    rp = aircraft.moment_reference()
+    if settings.solver_type == "panel3d":
+        # The wing and free-air wake are symmetric. PanelSolver solves
+        # both parities on the half mesh, including the roll and yaw rates.
+        (wing,) = aircraft.surfaces
+        mesh = mesh_lifting_surface(
+            wing, [airfoil(section.shape).coords for section in wing.sections],
+            n_chord=settings.n_chord, n_span=settings.n_panels, spacing=settings.spacing,
+            chord_spacing=settings.panel_chord_spacing, half=settings.use_symmetry,
+        )
+        panel = PanelSolver(mesh, S_ref=aircraft.S_ref, b_ref=aircraft.b_ref, c_ref=aircraft.c_ref,
+                            ref_point=rp, kutta=settings.panel_kutta, backend=settings.panel_backend)
+        totals = panel.solve_conditions(states)
+    else:
+        # All six right-hand sides share one vortex-lattice matrix.
+        solver = make_solver(settings.solver_type)
+        lattice = solver.build(aircraft, settings, condition, ref_point=rp)
+        with kernel_cache_scope(lattice):
+            results = solver.solve_batch(lattice, states, settings, aircraft.S_ref, aircraft.b_ref,
+                                         aircraft.c_ref, ref_point=rp, continuation=False)
+        totals = [result.totals for result in results]
 
     # Rotate the body derivatives, including the roll moment and roll rate.
     matrix = np.zeros((6, 3))
-    for column, p, r in ((0, 1, 0), (2, 0, 1)):
-        pos, neg = solve(p, r), solve(-p, -r)
+    for column in (0, 2):
+        pos, neg = totals[column], totals[column + 1]
         matrix[3, column] = (pos.Cl - neg.Cl) / (2 * step)
         matrix[5, column] = (pos.Cn - neg.Cn) / (2 * step)
     rotation = rotation_body_to_stability(condition.alpha)
     near = rate_axes_transform(matrix, rotation, aircraft.b_ref, aircraft.c_ref)[5, 2]
-    # Cn_trefftz is already in stability axes. Apply a pure stability yaw rate.
-    p, r = -math.sin(condition.alpha), math.cos(condition.alpha)
-    far = (solve(p, r).Cn_trefftz - solve(-p, -r).Cn_trefftz) / (2 * step)
+    far = (totals[4].Cn_trefftz - totals[5].Cn_trefftz) / (2 * step)
     return near, far
 
 
@@ -144,8 +168,11 @@ def _yaw_damping() -> str:
     lattice = vt.SolverSettings(solver_type="vlm", n_panels=40, n_chord=8)
     vlm_near, vlm_far = _yaw_rates(aircraft, condition, lattice)
     rates = {}
-    for span, chord in ((16, 16), (24, 24), (32, 32), (16, 32)):
-        settings = vt.SolverSettings(solver_type="panel3d", n_panels=span, n_chord=chord, panel_backend="numba")
+    # On 16 x 32, folding changes the central difference beyond the
+    # round-off tolerance. Keep the full system for this mesh.
+    for span, chord, fold in ((16, 16, True), (24, 24, True), (32, 32, True), (16, 32, False)):
+        settings = vt.SolverSettings(solver_type="panel3d", n_panels=span, n_chord=chord,
+                                     panel_backend="numba", use_symmetry=fold)
         rates[span, chord] = _yaw_rates(aircraft, condition, settings)
     near, far = rates[16, 16]
     return (

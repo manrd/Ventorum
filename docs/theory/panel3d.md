@@ -142,6 +142,42 @@ With symmetry folding the residual uses the strips of the full wake:
 
 The Trefftz drag of a pressure Kutta result uses the corrected wake strengths $\mu_w = \mu_{\text{upper}} - \mu_{\text{lower}} + \delta_s$.
 
+### Section resampling
+
+The section coordinates specify a unit chord. The mesh builder splits the outline at its minimum $x$.
+It keeps the given reference frame and the two trailing-edge points. The upper and lower sides have independent fits.
+At a rounded nose, the ordinate varies approximately as the square root of the distance aft of the nose.
+Linear interpolation in $x$ replaces this part of the section by a wedge.
+
+Ventorum uses the magnitude of the square-root coordinate of
+[Heletkanycz, Coder and Thurman (2025), equation 10](https://ntrs.nasa.gov/citations/20250003963)
+on each rounded side, $t=\sqrt{x-x_{\min}}$ in chord units.
+It predicts the first interior ordinate from the nose and the next interior point.
+It uses $t$ only if a line in $t$ predicts that ordinate more closely than a line in $x$.
+The first one or two turns of a wedge can also satisfy this test.
+If two successive segments just after either turn have the same slope in $x$ to within $10^{-12}$,
+the builder uses $x$ to keep the straight face and the finite nose slope.
+This local test cannot always distinguish an intentional corner from a poorly sampled curve.
+With fewer than four points on a side, it keeps the segments on that side.
+For a vertical edge or a reversal in $x$ on a side, that side keeps the previous polygon interpolation.
+The other side keeps its fit.
+
+On each smooth run a cubic spline gives the knot derivatives.
+The Hermite fit limits each derivative to the interval between zero and three times each adjacent secant slope.
+This is a sufficient monotonicity condition from
+[Fritsch and Carlson (1980)](https://doi.org/10.1137/0717021).
+Thus the ordinate stays between its two input values.
+The builder splits the fit where an absolute second divided difference exceeds each neighbour by a factor of four.
+It also splits at two adjacent knots if both differences exceed the two outside neighbours by this factor.
+At either end it compares with the one available neighbour.
+At a rounded nose it keeps the first interior knot smooth.
+On a cambered section the sampled minimum can shift the origin of $t$ and give a large first difference.
+A cut also needs a change of the secant slope $dy/dx$ above $10^{-2}$ at the knot.
+Near an inflection of a smooth side the neighbours are almost straight, and a small turn can pass the ratio test.
+These geometric tests are Ventorum choices.
+The control builder inserts the hinge before deflection and keeps its corner.
+The trailing-edge closure follows resampling.
+
 ### Finite (blunt) Trailing Edge
 
 The mesh builder closes an open trailing edge by default (`trailing_edge="close"` of `mesh_lifting_surface`). With the trailing-edge gap $g$ (in chord units) of a section, the upper and the lower ordinates move toward the mid point of the gap:
@@ -232,6 +268,22 @@ $$\mathbf{V}_{\text{surf}, i} = \mathbf{V}_{\text{onset}, t}(\mathbf{c}_i) - \na
 where $\mathbf{V}_{\text{onset}, t} = \mathbf{V}_{\text{onset}} - (\mathbf{V}_{\text{onset}} \cdot \hat{\mathbf{n}}_i) \hat{\mathbf{n}}_i$.
 
 ### Pressure Coefficient
+
+At a swept root the panel centres on both sides of the symmetry plane can lie aft of a corner.
+Extrapolation to that corner can give a false suction peak on a short nose panel.
+Let $\Delta x_{\mathrm{LE}}$ be the change of the leading-edge $x$ across the root strip,
+and $r_{\mathrm{LE}}$ the nose radius of the root section times the root chord.
+The mesh builder estimates the radius from the fitted section: the half thickness at $\delta x = 10^{-3}$ chord
+aft of the nose is approximately $\sqrt{2 r_{\mathrm{LE}} \delta x}$ (`section_nose_radius`).
+For NACA 4-digit sections the estimate is within 4 % of $1.1019\,t^2$ (Abbott and von Doenhoff, 1959, section 6.4).
+A sharp nose gives a small radius.
+The solver adds a note if $|\Delta x_{\mathrm{LE}}|/2 > 5\, r_{\mathrm{LE}}$ on a symmetric surface.
+The limit 5 is a Ventorum choice. On uniform-span NACA 0012 and 0006 wings at 30 and 45 deg sweep,
+the first root nose panels had no false suction peak up to a ratio of 4.9 and had one from 7.2.
+The ratio does not change with the chordwise panel count, and the peak can grow when the chord mesh is refined.
+The trust score covers integrated loads.
+Compare pressure at fixed local $x/c$ and span fraction on the same side of the wing.
+Use a narrower root strip, for example cosine spacing.
 
 Without body rates, the local pressure coefficient $C_p$ is determined from Bernoulli's equation:
 
@@ -440,7 +492,7 @@ Ventorum-3DP connects to the solver architecture of Ventorum through the class `
 ### Inputs
 
 The solver takes three standard input objects:
-* `Aircraft`: One or more lifting surfaces. Each surface definition contains wing sections. The optional field `WingSection.shape` specifies the airfoil geometry (NACA designation, point array, or `AirfoilShape`). When `shape` is None, the solver defaults to NACA 0012 and reports a warning in the result notes. The functions `aircraft_to_json` and `aircraft_from_json` serialize and restore this field. The mesh interpolates each section linearly at its chordwise stations (`ventorum.panel3d.mesh._resample_section`), so the section shape is never finer than its points. A NACA designation gives 161 points (80 intervals per side, `ventorum.airfoil.naca.naca`). Thus, with a NACA designation, an `n_chord` above about 80 does not refine the section shape: the section area error of NACA 0012 stops at the value of 80 panels (`test_section_shape_does_not_refine_above_source_points` in `tests/test_panel3d_mesh.py`). For a finer shape, give more points, for example `airfoil("0012").repanel(n_panels=...)`.
+* `Aircraft`: One or more lifting surfaces. Each surface definition contains wing sections. The optional field `WingSection.shape` specifies the airfoil geometry (NACA designation, point array, or `AirfoilShape`). When `shape` is None, the solver defaults to NACA 0012 and reports a warning in the result notes. The functions `aircraft_to_json` and `aircraft_from_json` serialize and restore this field. The mesh fits the section in chord units. See [Section resampling](#section-resampling). A finer mesh resolves the fitted curve. A finer input can still change its curvature.
 * Reference values: `ventorum.solvers.panel3d` passes the reference values of the `Aircraft`. A `PanelSolver` made without `S_ref` uses the area of the panels projected on the x-y plane (the panels that face up). If that area is zero (for example a vertical fin alone), it uses pi/4 times the y extent times the x extent of the mesh, the area of an elliptic planform with that span and root chord. This fallback is a code setting, not from a source.
 * `FlightCondition`: Free-stream velocity $V_{\infty}$, angles $\alpha$ and $\beta$, density $\rho$, optional ground height $h$, bank angle $\phi$, and angular rates $p, q, r$. The solver also accepts a sequence of flight conditions to execute batch evaluations and sweeps. The keyword `ground` (a `GroundPlane`) replaces `condition.h` for all conditions.
 * `SolverSettings`: `n_panels` (spanwise panels per semi-span, as the lattice), `n_chord` (chordwise panels per surface, at least 2, 40 when None), and the panel fields `panel_kutta` ("morino" or "pressure"), `panel_backend` ("auto", "numpy", "numba" or "gpu"), `panel_wake_length` (m; None gives 50 largest chords), `panel_chord_spacing` ("cosine", the default, or "uniform"), `panel_estimate_mesh_error` (False by default), `panel_scale_root_thickness` (True by default; see the root section above), `panel_ground_solver` ("auto", the default, "direct" or "krylov"; see the ground effect section above) and `panel_cache` (True by default; keeps the mesh, the solver and its factorized systems of the last solves). The other solvers ignore the panel fields.

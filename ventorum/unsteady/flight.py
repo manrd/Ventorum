@@ -496,6 +496,8 @@ def _make_steady_loads_fn(
         loads = {
             "CL": float(tot.CL),
             "CD": float(tot.CDi),
+            # Transfer the moment with the near-field forces that produced it.
+            "CD_nearfield": float(tot.CDi_nearfield),
             "CY": float(tot.CY),
             "Cl": cl,
             "Cm": cm,
@@ -504,8 +506,7 @@ def _make_steady_loads_fn(
         if profile_drag:
             if tot.CD_total is not None:
                 loads["CD"] = float(tot.CD_total)
-            # The steady moments come from the near-field strip forces.
-            loads["CD_nearfield"] = float(tot.CDi_nearfield) + float(tot.CDp or 0.0)
+            loads["CD_nearfield"] += float(tot.CDp or 0.0)
         return loads
 
     base_loads = _loads_of(base)

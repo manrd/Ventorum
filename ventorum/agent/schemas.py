@@ -219,6 +219,11 @@ AIRFOIL_POLAR_PROPS: dict[str, dict[str, Any]] = {
 }
 
 
+_SHAPE_DESCRIPTION = (
+    "Give a NACA designation (for example '2412'), coordinate text in Selig or Lednicer format "
+    f"(up to {MAX_AIRFOIL_INPUT_POINTS} points), or a file path with an extension (for example 'wing.dat'). "
+)
+
 SECTION_PROPS: dict[str, dict[str, Any]] = {
     "y_frac": _num("Span station as a fraction of the semi-span: 0 = root, 1 = tip.", minimum=0, maximum=1),
     "chord_m": _num("Local chord [m].", exclusiveMinimum=0),
@@ -230,8 +235,7 @@ SECTION_PROPS: dict[str, dict[str, Any]] = {
                    "Default: from dihedral_deg. If set, the semi-span is the projected (y) span."),
     "airfoil": {"type": "object", "properties": AIRFOIL_PROPS, "additionalProperties": False,
                 "description": "Linear airfoil model of this section. Default: the surface airfoil."},
-    "shape": {"type": "string",
-              "description": "Airfoil section shape (e.g. NACA designation '0012' or '2412'). Default: NACA 0012."},
+    "shape": {**_SECTION_PROP, "description": _SHAPE_DESCRIPTION + "Default is the surface shape."},
 }
 
 CONTROL_PROPS: dict[str, dict[str, Any]] = {
@@ -242,7 +246,7 @@ CONTROL_PROPS: dict[str, dict[str, Any]] = {
                       "Default 0.", minimum=0, maximum=1),
     "eta_end": _num("End of the control as a fraction of the semi-span [-]: 0 = root, 1 = tip. "
                     "Default 1.", minimum=0, maximum=1),
-    "hinge_x_c": {"type": "number", "exclusiveMinimum": 0, "maximum": 1,
+    "hinge_x_c": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1,
                   "description": "Hinge position as a fraction of the local chord from the leading edge [-]. "
                                  "Default 0.75. Must be larger than 0 and smaller than 1."},
     "deflection_deg": _num("Deflection [deg]. Positive = right-hand rotation about the hinge axis "
@@ -335,9 +339,9 @@ SURFACE_PROPS: dict[str, dict[str, Any]] = {
                        "equal the number of strip edges of the defining half for the solver and settings "
                        "of the call; use ventorum_undeformed_nodes to get them.",
     },
-    "shape": {"type": "string",
-              "description": "Airfoil section shape for all sections of this surface (e.g. '0012' or '2412'). "
-                             "Default: NACA 0012."},
+    "shape": {**_SECTION_PROP,
+              "description": _SHAPE_DESCRIPTION + "Applies to all sections unless overridden. "
+                             "The panel solver defaults to NACA 0012."},
 }
 
 AIRCRAFT_PROPS: dict[str, dict[str, Any]] = {
@@ -373,7 +377,17 @@ SETTINGS_PROPS: dict[str, dict[str, Any]] = {
     "solver": {"type": "string", "enum": ["auto", "vlm", "linear", "nonlinear", "fourier"],
                "description": "Solver. 'auto' (default) = vortex-lattice method (vlm). 'linear' and "
                               "'nonlinear' are lifting-line methods; 'fourier' is the classical series "
-                              "(unswept planar wing, no ground effect)."},
+                              "(unswept planar wing, no ground effect). Use ventorum_panel_analysis "
+                              "for the 3D panel method."},
+    "spacing": {
+        "type": "string", "default": "auto",
+        "enum": ["auto", "cosine", "full-cosine", "full_cosine", "both",
+                 "half-cosine", "half_cosine", "tip", "tip-clustered",
+                 "root", "root-cosine", "root_cosine", "root-clustered",
+                 "uniform", "power", "stretched"],
+        "description": "Spanwise panel spacing. 'auto' selects the spacing for the method and surface. "
+                       "The 'fourier' solver has no spanwise panels and ignores this value.",
+    },
     "n_panels": _int("Spanwise panels per semi-span. Default 80. " + _MESH_LIMIT_TXT, minimum=4, maximum=400),
     "n_chord": _int("Chordwise panels of the vortex-lattice method. Default: automatic (4 in free air, "
                     "more near the ground; the tool reduces the automatic value if the mesh is larger "
@@ -385,7 +399,8 @@ SETTINGS_PROPS: dict[str, dict[str, Any]] = {
                          "description": "Estimate the 1-norm condition number of the system matrix (LAPACK "
                                         "estimate, a lower bound within about 3x). Default false. Only the "
                                         "vortex-lattice and linear lifting-line solves on the CPU give it; "
-                                        "other solvers and the GPU give null. Above 1e10 the trust gets a "
+                                        "other solvers and the GPU give null with condition_number_reason. "
+                                        "Above 1e10 the trust gets a "
                                         "warning (about 10 of the 16 float64 digits can be lost). "
                                         "ventorum_wing_analysis gives it in metrics.condition_number, "
                                         "ventorum_polar_sweep in each row of polar_table and as "
@@ -808,6 +823,28 @@ def _parse_node_displacements(val: Any, where: str) -> NodeDisplacements:
     return NodeDisplacements(le=np.array(le, dtype=float), te=np.array(te, dtype=float), eta=eta)
 
 
+def _parse_shape(value: Any, where: str) -> Any:
+    """Parse and check coordinate text [chord units].
+
+    Keep designations and file paths for the solver. Check the outline of
+    coordinate text here, so that each solver refuses a bad outline with
+    the same message, which names the field.
+    """
+    text = string(value, where)
+    if len(text) > MAX_AIRFOIL_TEXT_CHARS:
+        raise InputError(f"'{where}' exceeds the limit of {MAX_AIRFOIL_TEXT_CHARS} characters.")
+    if "\n" not in text and "\r" not in text:
+        return text
+    from ventorum.agent.tools import _parse_section
+
+    try:
+        shape = _parse_section(text)
+        shape.validate()
+    except ValueError as exc:
+        raise InputError(f"'{where}': {exc}") from exc
+    return shape
+
+
 def parse_surface(spec: Any, where: str = "wing", index: int = 0) -> list[LiftingSurface]:
     """Build one surface (two if ``mirror`` is true) from a strict surface object.
 
@@ -836,7 +873,7 @@ def parse_surface(spec: Any, where: str = "wing", index: int = 0) -> list[Liftin
         semi_span = _num_key(d, "semi_span_m", SURFACE_PROPS, where)
 
     default_af = parse_airfoil(d["airfoil"], f"{where}.airfoil") if "airfoil" in d else LinearAirfoil()
-    default_shape = string(d["shape"], f"{where}.shape") if "shape" in d else None
+    default_shape = _parse_shape(d["shape"], f"{where}.shape") if "shape" in d else None
 
     # Chords and twist
     has_const = "chord_m" in d
@@ -922,7 +959,7 @@ def _parse_sections(val: Any, where: str, default_af: LinearAirfoil, default_sha
                 raise InputError(f"{w}: '{req}' is required.")
         x_le = _num_key(d, "x_le_m", SECTION_PROPS, w)
         z_le = _num_key(d, "z_le_m", SECTION_PROPS, w)
-        shape = string(d["shape"], f"{w}.shape") if "shape" in d else default_shape
+        shape = _parse_shape(d["shape"], f"{w}.shape") if "shape" in d else default_shape
         out.append(WingSection(
             y_frac=_num_key(d, "y_frac", SECTION_PROPS, w),
             chord=_num_key(d, "chord_m", SECTION_PROPS, w),
@@ -1073,6 +1110,12 @@ def build_flight_condition_from_spec(spec: Any) -> FlightCondition:
     return make_flight_condition(parse_condition(spec))
 
 
+def parse_spacing(value: Any, where: str = "settings") -> str:
+    """Check the spanwise spacing name and its aliases as in the Python solver."""
+    key = f"{where}.spacing"
+    return string(value.lower() if isinstance(value, str) else value, key, SETTINGS_PROPS["spacing"]["enum"])
+
+
 def parse_settings(spec: Any, where: str = "settings") -> SolverSettings:
     """Parse a strict settings object into :class:`SolverSettings`."""
     d = check_keys({} if spec is None else spec, SETTINGS_PROPS, where)
@@ -1081,6 +1124,8 @@ def parse_settings(spec: Any, where: str = "settings") -> SolverSettings:
         s.solver_type = string(d["solver"], f"{where}.solver", SETTINGS_PROPS["solver"]["enum"])
     if "n_panels" in d:
         s.n_panels = integer(d["n_panels"], f"{where}.n_panels", minimum=4, maximum=400)
+    if "spacing" in d:
+        s.spacing = parse_spacing(d["spacing"], where)
     if "n_chord" in d:
         if d["n_chord"] is None:
             raise InputError(f"'{where}.n_chord' is null. Omit the key for the automatic value; "
@@ -1206,10 +1251,11 @@ INPUT_UNCERTAINTIES_SCHEMA: dict[str, Any] = {
 PANEL_SETTINGS_PROPS: dict[str, dict[str, Any]] = {
     "n_chord": _int("Chordwise panels per surface [-]. Default 40.", minimum=4, maximum=200),
     "n_panels": _int("Spanwise panels per semi-span [-]. Default 80.", minimum=4, maximum=400),
+    "spacing": SETTINGS_PROPS["spacing"],
     "panel_kutta": {
         "type": "string",
         "enum": ["morino", "pressure"],
-        "description": "Kutta condition: 'morino' (default) or 'pressure' (not exposed yet).",
+        "description": "Kutta condition. Use 'morino' (default) or 'pressure' for the iterative pressure condition.",
     },
     "panel_backend": {
         "type": "string",
@@ -1234,13 +1280,19 @@ PANEL_SETTINGS_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+# The error-bar study has a separate panel_settings argument.
+PANEL_BAR_SETTINGS_PROPS = {
+    **{key: prop for key, prop in PANEL_SETTINGS_PROPS.items() if key != "spacing"},
+    "panel_kutta": {"type": "string", "enum": ["morino"], "description": "The study uses the Morino Kutta condition."},
+}
+
 _WAVEFORM_OBJECT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "description": (
         "Time waveform in the unit of the axis: 'harmonic' (amplitude, frequency_hz, optional "
         "phase_deg, offset), 'step' (amplitude, optional t_start_s, offset), 'ramp' (amplitude, "
         "duration_s, optional t_start_s, offset), or 'samples' (values: explicit array of length "
-        "n_steps + 1)."
+        "n_steps + 1). The parser also accepts a bare array of n_steps + 1 numbers in the same unit."
     ),
     "properties": {
         "kind": {
@@ -1274,7 +1326,7 @@ _MOTION_SCHEMA: dict[str, Any] = {
     "description": (
         "Prescribed six-axis rigid-body motion of ref_point: translations x_m, y_m, z_m [m] "
         "along mean-flight axes and rotations roll_deg, pitch_deg, yaw_deg [deg] (3-2-1 sequence, "
-        "AVL signs). Each axis takes a waveform object (harmonic, step, ramp, or samples)."
+        "AVL signs). Each axis takes a waveform object or a bare array of n_steps + 1 samples."
     ),
     "properties": {
         "x_m": _WAVEFORM_SCHEMA,
@@ -1291,7 +1343,7 @@ _TIME_CONTROLS_SCHEMA: dict[str, Any] = {
     "type": "object",
     "description": (
         "Prescribed control-surface deflections [deg], mapping ControlSurface name to a "
-        "waveform object [deg] (harmonic, step, ramp, or samples of length n_steps + 1). "
+        "waveform object or a bare array of n_steps + 1 samples [deg]. "
         "Output histories use controls_rad [rad] and controls_dot_rad_s [rad/s]."
     ),
     "additionalProperties": _WAVEFORM_SCHEMA,
@@ -1688,7 +1740,8 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                        "not an error: the payload gives trim_status and trimmed false. The solves run on "
                        "the selected device; the payload states the device and the precision. "
                        "deflections_deg gives shared settings by name. For different settings of one "
-                       "name, surface_deflections gives the surface, control and deflection_deg.",
+                       "name, surface_deflections gives the surface, control_index (zero-based index "
+                       "in the controls of that surface), control and deflection_deg.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -1756,6 +1809,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "panel_settings": {
                     **PANEL_SETTINGS_SCHEMA,
+                    "properties": PANEL_BAR_SETTINGS_PROPS,
                     "description": "Solver settings for the 3D panel method (only with method 'panel3d'). "
                                    "n_chord and n_panels give the user mesh, the coarsest level of the study.",
                 },
@@ -1858,14 +1912,13 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "ventorum_panel_analysis",
         "description": "Aerodynamic analysis with the 3D source-doublet potential-flow panel method "
-                       "(Ventorum-3DP, Morino Kutta condition). Computes CL, CD (the Trefftz-plane CDi, "
+                       "(Ventorum-3DP, Morino or pressure Kutta condition). Computes CL, CD (the Trefftz-plane CDi, "
                        "no profile drag), CD_pressure (the surface pressure integral), L_over_D = CL/CD, "
                        "CY, Cl, Cm and Cn, the trust score, and the execution dispatch record. Ground effect "
                        "is supported through flight_condition.h_m. Factorization work is N^3 / 3 operations "
                        f"for N solved panels (the full mesh with sideslip or an asymmetric surface). Refuses "
                        f"meshes above {MAX_PANEL_PANELS} half-mesh panels "
-                       f"and calls above {int(MAX_PANEL_CALL_WORK):.0e} operations. Not exposed yet: "
-                       "the pressure Kutta condition and control surfaces are not supported and are refused.",
+                       f"and calls above {int(MAX_PANEL_CALL_WORK):.0e} operations. Control surfaces are refused.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -1877,6 +1930,11 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "cp": {
                     "type": "boolean",
                     "description": "True to include the panel pressure coefficients Cp and centroids in the result. Default false.",
+                },
+                "return_mesh": {
+                    "type": "boolean", "default": False,
+                    "description": "Return mesh.nodes_m [x, y, z] in metres and mesh.panels with four "
+                                   "zero-based node indices per solved panel, in Cp order.",
                 },
                 "settings": PANEL_SETTINGS_SCHEMA,
                 "detail_level": {**DETAIL_LEVEL, "default": "standard"},
@@ -2384,8 +2442,8 @@ def _json_text_schema(schema: dict[str, Any]) -> dict[str, Any]:
 def _to_gemini(schema: Any) -> Any:
     """Translate a JSON schema to the OpenAPI 3.0 subset of Gemini (:data:`GEMINI_SCHEMA_KEYS`).
 
-    ``anyOf`` is merged into one schema, ``exclusiveMinimum`` becomes
-    ``minimum`` plus a sentence in the description, and other keywords
+    ``anyOf`` is merged into one schema. An exclusive bound becomes
+    an inclusive bound plus a sentence in the description. Other keywords
     (``additionalProperties``, ``default``) are removed. An object without
     named properties (a map such as ``input_uncertainties.sections``)
     becomes a string of JSON text, because Gemini refuses an object with
@@ -2408,39 +2466,84 @@ def _to_gemini(schema: Any) -> Any:
             out[key] = _to_gemini(val)
         elif key in GEMINI_SCHEMA_KEYS:
             out[key] = copy.deepcopy(val)
-    if "exclusiveMinimum" in schema:
-        lim = schema["exclusiveMinimum"]
-        out.setdefault("minimum", lim)
-        out["description"] = f"{out.get('description', '')} Must be larger than {lim}.".strip()
+    for exclusive, bound, comparison in (("exclusiveMinimum", "minimum", "larger"),
+                                         ("exclusiveMaximum", "maximum", "smaller")):
+        if exclusive in schema:
+            lim = schema[exclusive]
+            out.setdefault(bound, lim)
+            out["description"] = f"{out.get('description', '')} Must be {comparison} than {lim}.".strip()
     return out
 
 
-def get_tool_schemas(format: Literal["openai", "anthropic", "gemini", "mcp"] = "openai") -> list[dict[str, Any]]:
+def _compact_parameters(parameters: dict[str, Any], *, references: bool) -> dict[str, Any]:
+    """Copy the input rules and share repeated objects within one tool schema."""
+    definitions: dict[str, Any] = {}
+    shared = {
+        id(SURFACE_PROPS): "surface",
+        id(AIRFOIL_PROPS): "airfoil",
+        id(_WAVEFORM_SCHEMA["properties"]): "waveform",
+    }
+
+    def visit(node: Any) -> Any:
+        if isinstance(node, list):
+            return [visit(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        name = shared.get(id(node.get("properties"))) if references else None
+        if name is not None:
+            if name not in definitions:
+                definitions[name] = {k: visit(v) for k, v in node.items() if k != "description"}
+            return {"$ref": f"#/$defs/{name}"}
+        return {k: visit(v) for k, v in node.items() if k != "description"}
+
+    result = visit(parameters)
+    if definitions:
+        result["$defs"] = definitions
+    return result
+
+
+def get_tool_schemas(format: Literal["openai", "anthropic", "gemini", "mcp"] = "openai",
+                     *, compact: bool = False) -> list[dict[str, Any]]:
     """Tool schemas for an LLM framework.
 
-    ``openai``: function-calling tools. ``anthropic``: tools with
-    ``input_schema``. ``mcp``: tools with ``inputSchema``. ``gemini``:
-    function declarations in the OpenAPI 3.0 subset of Gemini
-    (:data:`GEMINI_SCHEMA_KEYS`); see :func:`_to_gemini`. A Gemini
-    declaration of a tool without arguments has no ``parameters``. The
-    tools still refuse unknown keys and values out of range.
+    Parameters
+    ----------
+    format : {'openai', 'anthropic', 'gemini', 'mcp'}
+        OpenAI functions, Anthropic tools with ``input_schema``, Gemini
+        declarations or MCP tools with ``inputSchema``. A Gemini declaration
+        without arguments has no ``parameters``.
+    compact : bool, default=False
+        Keep the first sentence of each tool description. Omit parameter
+        descriptions and share common definitions through local references.
+        Gemini keeps objects inline and adds its compatibility hints.
+
+    Returns
+    -------
+    list of dict
+        Independent declarations. Both forms use the same input checks.
     """
+    compact = boolean(compact, "compact")
     out: list[dict[str, Any]] = []
     for tool in AGENT_TOOL_DEFINITIONS:
-        params = copy.deepcopy(tool["parameters"])
+        description = tool["description"]
+        if compact:
+            description = description.split(". ", 1)[0].rstrip(".") + "."
+            params = _compact_parameters(tool["parameters"], references=format != "gemini")
+        else:
+            params = copy.deepcopy(tool["parameters"])
         if format == "openai":
             out.append({"type": "function", "function": {
-                "name": tool["name"], "description": tool["description"], "parameters": params}})
+                "name": tool["name"], "description": description, "parameters": params}})
         elif format == "anthropic":
-            out.append({"name": tool["name"], "description": tool["description"], "input_schema": params})
+            out.append({"name": tool["name"], "description": description, "input_schema": params})
         elif format == "gemini":
-            decl = {"name": tool["name"], "description": tool["description"]}
+            decl = {"name": tool["name"], "description": description}
             if params.get("properties"):
                 # Gemini refuses an OBJECT parameter schema with no properties.
                 decl["parameters"] = _to_gemini(params)
             out.append(decl)
         elif format == "mcp":
-            out.append({"name": tool["name"], "description": tool["description"], "inputSchema": params})
+            out.append({"name": tool["name"], "description": description, "inputSchema": params})
         else:
             raise InputError(f"format must be 'openai', 'anthropic', 'gemini' or 'mcp', got {format!r}.")
     return out

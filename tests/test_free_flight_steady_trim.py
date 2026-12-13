@@ -146,3 +146,27 @@ def test_steady_moment_about_the_cg_does_not_depend_on_the_reference_with_profil
 
     for rp in ([0.25, 0.0, 0.0], [-0.5, 0.0, 0.0], [0.25, 0.0, 0.4]):
         np.testing.assert_allclose(moment(rp, 0.01), moment(rp, 0.0), rtol=1e-12, atol=1e-9)
+
+
+def test_impulsive_trim_moment_is_independent_of_the_aircraft_reference():
+    """Moving the moment reference [m] must keep the moment [N m] about the fixed CG."""
+    cg = np.array([0.25, 0.0, 0.0])
+
+    def moments(ac, rp):
+        ac.ref_point = np.array(rp)
+        return [
+            vt.free_flight(ac, _COND, _SETT, mass=80.0, inertia=_INERTIA, cg=cg, dofs=(),
+                           n_steps=1, initial_wake="impulsive", profile_drag=enabled).steady_moment_imbalance_body
+            for enabled in (False, True)
+        ]
+
+    for cd0 in (0.0, 0.01):
+        ac = _wing_tail()
+        for surf in ac.surfaces:
+            for section in surf.sections:
+                section.airfoil = vt.LinearAirfoil(Cd0=cd0)
+        reference = moments(ac, cg)
+        if cd0 == 0.0:
+            np.testing.assert_allclose(reference[1], reference[0], rtol=0, atol=1e-10)
+        for rp in ([-0.5, 0.0, 0.0], [0.25, 0.0, 0.4]):
+            np.testing.assert_allclose(moments(ac, rp), reference, rtol=0, atol=1e-10)

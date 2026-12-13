@@ -97,7 +97,10 @@ class TrimResult:
         Deflection [deg] by control name when all settings of that name agree.
     surface_deflections : list of dict
         Settings that differ for one control name. Each record gives the
-        zero-based surface index, surface name, control name and deflection [deg].
+        zero-based surface index, surface name, zero-based control index in
+        ``surface.controls``, control name and deflection [deg]. The two
+        indices identify the control also when one surface has two controls
+        with the same name.
     CL : float
         Lift coefficient at the reported point [-]. NaN when no solve succeeded.
     CD : float
@@ -621,21 +624,24 @@ def trim(
         final_x[:] = [float(v) for v in x_final]
 
         # A command by name sets every matching control to the same angle.
-        by_name: dict[str, list[tuple[int, float]]] = {}
+        # One surface can have two controls with one name, so each record
+        # also gives the index of the control in surface.controls.
+        by_name: dict[str, list[tuple[int, int, float]]] = {}
         for index, surface in enumerate(ac_clone.surfaces):
-            for control in surface.controls:
-                by_name.setdefault(control.name, []).append((index, float(control.deflection)))
+            for position, control in enumerate(surface.controls):
+                by_name.setdefault(control.name, []).append((index, position, float(control.deflection)))
         defs_deg: dict[str, float] = {}
         surface_deflections = []
         for name, settings in by_name.items():
-            angle = settings[0][1]
-            if all(value == angle for _, value in settings):
+            angle = settings[0][2]
+            if all(value == angle for _, _, value in settings):
                 defs_deg[name] = float(np.degrees(angle))
             else:
-                for index, value in settings:
+                for index, position, value in settings:
                     surface_deflections.append({
                         "surface_index": index, "surface": ac_clone.surfaces[index].name,
-                        "control": name, "deflection_deg": float(np.degrees(value)),
+                        "control_index": position, "control": name,
+                        "deflection_deg": float(np.degrees(value)),
                     })
 
         if last_sol is None:

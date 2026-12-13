@@ -184,6 +184,11 @@ The section planes are normal to the span, except the root section of a symmetri
 
 ### Deflected plain control surfaces
 
+The [section fit](panel3d.md#section-resampling) uses a square-root coordinate at a rounded nose
+(Heletkanycz, Coder and Thurman, 2025) and monotone cubic Hermite segments
+(Fritsch and Carlson, 1980). It keeps separate slopes at detected corners, including adjacent corners.
+The lattice mean line and the two-dimensional panel nodes use separate geometry paths.
+
 Plain control surfaces deflect the section geometry inside the specified span range using `ventorum.airfoil.flap.deflect_plain_flap`. Positive deflection rotates the trailing edge downward. Chordwise node distributions insert a node at the hinge line, preserving the geometric corner. Trailing-edge points rotate about the hinge line to floating-point roundoff.
 
 At a lateral spanwise boundary of the control surface that borders an undeflected part, the deflection changes linearly over a transition of 0.2 local chords centred on the boundary (default `control_edge="transition"`), so the surface stays continuous. With `control_edge="gap"`, and at a boundary between two deflected controls, the mesh inserts two spanwise stations at the same span station $y$, one deflected and one undeflected, and flat side panels close the gap between the two curves. The gap closure leaves a window of fluid between the two outlines near the trailing edge, and the flapped wing does not converge with spanwise refinement; the [controls page](panel3d_controls.md) gives the reasons. Neither closure models gap leakage flow.
@@ -547,14 +552,15 @@ The solver family layer selects the backend with `panel_backend="auto"` as the l
 The module `ventorum.panel3d.convergence` estimates the mesh error of the base mesh (the mesh of the user, $n_s$ spanwise and $n_c$ chordwise panels) with a refinement in each direction separately:
 - Chordwise refinement: the chordwise count is multiplied by a constant ratio $r$ (default 1.5) over three or four levels at the base spanwise count. Spanwise refinement: the spanwise count is multiplied by $r$ at the base chordwise count. The base mesh is the first level of both sequences.
 - Reason. On a thick wing the chordwise error and the spanwise error of the lift have opposite signs (too little lift from the chordwise discretization, too much from the spanwise one). When both counts grow together, the two errors partly cancel, and the sequence is often not monotonic: a refinement in both directions at once gives no reliable order or Richardson value. Each direction alone has one sign of error, so its sequence is monotonic once that direction is in its asymptotic range.
-- For each direction, the three finest levels go to the layer-1 numerical error bar of Ventorum (`ventorum.core.error_bars.coefficient_error_bar`, Roache 1998; Celik et al. 2008). It classifies the convergence (monotonic, oscillatory, divergent, round-off, order not found), computes the observed order $p$ by the fixed-point iteration of Celik et al. for non-constant ratios, the Richardson value (Richardson and Gaunt 1927)
+- For each direction, Ventorum classifies the three finest levels with `ventorum.core.error_bars.coefficient_error_bar` (Roache 1998, Celik et al. 2008). For monotonic convergence, it estimates the observed order $p$. For unequal refinement ratios it uses the fixed-point iteration of Celik et al.
+- The Richardson value (Richardson and Gaunt 1927) uses the fine value $f_1$, the medium value $f_2$ and their refinement ratio $r_{21}$. The solver limits the order $p_{\text{used}}$ in this formula to $[0.5, 4.0]$.
 
 ```{math}
-f_{\text{extrap}} = \frac{r_{21}^{p} f_1 - f_2}{r_{21}^{p} - 1},
+f_{\text{extrap}} = \frac{r_{21}^{p_{\text{used}}} f_1 - f_2}{r_{21}^{p_{\text{used}}} - 1}.
 ```
 
-and the bar of the finest level with the safety factor $F_s$ (1.25 inside the asymptotic range $p \in [0.5, 4.0]$; 3.0 outside it).
-- The error estimate of the base mesh in one direction is $e = F_s \, |f_{\text{extrap}} - f_0|$ for a monotonic convergence, and $|f_1 - f_0|$ plus the bar of the finest level in the other states with a bar. A divergent direction gives no estimate.
+- The grid convergence index (GCI) uses the safety factor $F_s = 1.25$ in the asymptotic range $p \in [0.5, 2.0]$. Below this range, it uses $p_{\text{used}} = 0.5$ and $F_s = 3.0$. In both cases the base mesh error estimate in that direction is $e = F_s \, |f_{\text{extrap}} - f_0|$.
+- Above the formal order of 2, the Richardson value is diagnostic only. The fine mesh error bar has a half-width of 3 times the largest adjacent difference among the three levels. Add this half-width to $|f_1 - f_0|$ to estimate the base mesh error. At round-off, or when the order cannot be found, add the half-width of the fine mesh error bar of that state to $|f_1 - f_0|$ (see `ventorum.core.error_bars.coefficient_error_bar`). Oscillatory and divergent sequences give no estimate.
 - Separable error model. The error is modelled as the sum of a spanwise and a chordwise term,
 
 ```{math}
@@ -612,7 +618,7 @@ page and equation numbers for right preconditioning: to be checked.
 
 ## Envelope
 
-- Pre-stall flight conditions at Mach below 0.3.
+- Use pre-stall conditions at a speed of Mach 0.3 or less. The panel method refuses a positive `FlightCondition.mach`. See the [compressibility envelope](compressibility.md#envelope).
 - Closed, watertight surface meshes without self-intersections.
 - In ground effect, ground clearance of the body and the wake above zero (ground strikes raise `GroundStrikeError`, a `ValueError`).
 - No wake sheet touches or crosses another closed surface: the wake is rigid and flat, so a surface directly behind another surface at the same height is refused with `ValidityError` (see the panel solver chapter, section *Wake Through Another Surface*). The solver keeps this refusal. A wake that ends at a body and continues from it (the wake model of B. Maskew, "Program VSAERO theory document", NASA CR-4023, 1987) is not modelled.

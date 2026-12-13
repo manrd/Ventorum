@@ -8,10 +8,31 @@ print(res.CL, res.CDi, res.Cl, res.h_min_over_c)
 ```
 
 - The ground is flat and rigid. The method of images makes the velocity normal to the ground zero. The wake leaves the trailing edge parallel to the ground.
-- `height_ref` sets the definition of h: `"ref"` (the moment reference point), `"min"` (the lowest edge point), `"qc"` or `"te"` (the root quarter-chord or trailing-edge point of the main surface).
+- Read `res.totals` for the same integrated results as `res.solver_result.totals`. This read-only property gives `Cl` and `Cn` in body axes. The fields `res.Cl` and `res.Cn` use stability axes.
 - Contact with the ground raises `GroundStrikeError`. The lifting-line solvers raise `ValidityError` below h_min/c = 1. Both are subclasses of `ValueError`.
 - `GroundEffectSweep` runs grids of heights, angles of attack and bank angles. It uses one chordwise mesh for all cases. `compute_stability_derivatives()` gives the pitch and height aerodynamic centres and the Irodov margin `(x_alpha - x_h)/c` (stable if larger than 0; R. D. Irodov 1970). The criterion applies when the moment reference point is the centre of gravity: give it as `ref_point`. The height derivatives are differences on the height grid: when the height step is more than 0.1 of the smallest clearance, the result has a warning in `warnings` (see `h_step_over_clearance`). For the margin of one flight state with a small step, use `height_derivatives`.
-- `vt.analyze(..., condition=vt.FlightCondition(..., h=...))` uses the same convention: h is the height of the moment reference point.
+
+## Height and ground contact
+
+By default, `height_ref="ref"` sets the height `h` [m] of the moment
+reference point. Use `"min"` to set the smallest clearance. Use `"qc"` for
+the root quarter chord or `"te"` for the root trailing edge of the main
+surface. Ventorum selects the surface with the largest planform area
+projected onto the x-y plane, including its mirror copies. For `"qc"` and
+`"te"`, the height point moves with a root flap if it lies aft of the
+effective hinge.
+
+With `height_ref="te"`, a banked wingtip or a lower tail can still strike
+the ground at a positive `h`. Check `res.h_min` [m] for the smallest
+clearance. Setting `compute_strike_limit=False` skips only the search for
+the bank angle at first contact. A single analysis still raises
+`GroundStrikeError`. A sweep still refuses the affected case and sets
+`is_strike`.
+
+Both `analyze_ground_effect` and `GroundEffectSweep` raise `ValidityError`
+for `solver="panel3d"`. For the [3D panel method](how_to_panel3d.md), use
+`vt.analyze(wing, condition=vt.FlightCondition(h=h), solver="panel3d")`.
+Here `h` [m] is the height of the moment reference point.
 
 ## Mesh selection and refused cases
 

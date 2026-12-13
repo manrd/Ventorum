@@ -1,0 +1,91 @@
+# Estimate unsteady work and follow progress
+
+Set `estimate_only=True` to compare two proposed runs before you start
+either solve. The return value is an integer in equivalent kernel pair
+evaluations. One pair represents the influence of one ring at one point.
+The estimate also assigns work to matrix factorisations and solves.
+Use it to compare the work on different meshes or for different histories.
+It gives no duration in seconds.
+
+```python
+import ventorum as vt
+
+wing = vt.LiftingSurface(
+    name="wing", semi_span=3.0,
+    sections=[vt.WingSection(y_frac=0.0, chord=1.0),
+              vt.WingSection(y_frac=1.0, chord=0.3)],
+)
+condition = vt.FlightCondition(V_inf=20.0, alpha=0.0)
+settings = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=8)
+case = (wing, condition, settings)
+
+for steps in (10, 20):
+    print(steps, vt.time_response(*case, n_steps=steps, estimate_only=True))
+print(vt.dynamic_derivatives(*case, k=[0.0, 0.2], estimate_only=True))
+print(vt.indicial_response(*case, kind="gust", s_end=4.0, estimate_only=True))
+```
+
+The functions use the agent tools' work formulas with the mesh selected
+for the Python call. They build the lattice and skip the steady and
+unsteady solves. A time-response estimate checks the motion, control
+and gust inputs and the wake memory limit as a solve does. It does not
+call a motion, control or gust callable. It does not check the control
+deflection limits or the flight path for ground contact.
+
+## What increases the work
+
+Let $S$ be the total strip count, $C$ the chordwise count and $N = SC$
+the bound panel count. Include both halves of a symmetric wing in $S$.
+The default wake row length $d$ [m] is the strip-width-weighted mean
+trailing-edge panel length. The default time step is $d/V_\infty$ [s].
+Short trailing-edge panels can increase the work even at fixed $N$.
+
+- **Dynamic derivatives.** The discrete wake has about
+  $R = \mathtt{wake\_chords}\,c_\text{ref}/d$ rows of $S$ rings each.
+  The wake term grows as $NSR$. The estimate assumes a loaded mean state.
+  It includes bound work proportional to $N^2$, two dense factorisations
+  of order $N^3$ and a solve term proportional to $(K+2)N^2$ for $K$
+  requested frequencies, the zero limit and the probe. Each control mode
+  adds work. Ground images add work that includes a term of order $N^2 C$.
+- **Time response.** With $M$ steps and $R_0$ initial rows, the wake
+  ends with $R_0+M$ rows. The wake term grows as
+  $NS[(M+1)R_0 + M(M+1)/2]$. Doubling a long impulsive march thus
+  gives about four times the wake work. A steady start adds
+  $R_0=\lceil L_0/(V_\infty\Delta t)\rceil$ rows for length $L_0$ [m].
+  The estimate counts one bound factorisation in free air without
+  controls. In ground effect or with control surfaces it allows one
+  per sample, even if the solver can reuse a matrix.
+- **Indicial response.** The end time is
+  $s_\text{end} c_\text{ref}/(2 V_\infty)$ [s]. The estimate allows
+  two time marches. A loaded case subtracts a second history without
+  the step. An unloaded case needs only the first march.
+
+## Follow a solve
+
+Progress is off by default. Set `progress=True` to write and flush a line
+on stderr after each requested frequency or time step. To use your own
+display, pass a function that accepts two integers.
+
+```python
+def report(completed, total):
+    print(f"{completed}/{total}", flush=True)
+
+derivatives = vt.dynamic_derivatives(*case, k=[0.0, 0.2], progress=True)
+history = vt.time_response(*case, n_steps=10, progress=report)
+gust = vt.indicial_response(*case, kind="gust", s_end=4.0, progress=report)
+print(gust.trust.warnings)
+```
+
+The count starts at one. A time history excludes the initial sample at
+0 s. An indicial run counts both marches together when it needs two.
+Repeated steps after a GPU restart do not advance the count twice.
+The harmonic count includes repeated requests and excludes an extra
+internal probe. GPU batch assembly and solution can precede the first
+frequency update. The solver can still have work after the last update.
+
+Check `trust.warnings` even for a HIGH rating. If any strip has
+`dx_TE/dx_w` outside `[0.8, 1.25]`, the warning gives the range.
+The warning alone leaves the score and rating unchanged. A sharp gust
+can give alternating lift increments as the front crosses a tapered wing.
+See [gust front sampling](../theory/unsteady_time_domain.md#gust-front-sampling)
+and the [harmonic wake](../theory/unsteady_vortex_rings.md#harmonic-wake-and-3d-far-wake-tail).

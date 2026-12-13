@@ -26,6 +26,8 @@ how_to_tune
 how_to_backends
 how_to_gpu
 how_to_sweeps
+how_to_mesh_convergence
+how_to_check_airfoil
 how_to_ground_effect
 how_to_trim
 how_to_control_derivatives
@@ -33,6 +35,7 @@ how_to_rate_derivatives
 how_to_height_derivatives
 how_to_dynamic_derivatives
 how_to_time_response
+unsteady_work
 how_to_free_flight
 derivative_matrix
 how_to_gradients
