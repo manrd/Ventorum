@@ -407,7 +407,7 @@ def vlm_error_terms(
     sweep_qc_rad : float
         Quarter-chord sweep [rad].
     h_over_c : float or None
-        Smallest ground clearance divided by the reference chord [-]; None
+        Smallest ground clearance divided by the largest physical chord [-]. None
         in free air.
     controls : sequence of (float, float)
         For each deflected chordwise control: the absolute deflection
@@ -596,7 +596,7 @@ def predicted_error(
         Spanwise strip count per semi-span [-] (vortex lattice and 3D panel
         method). None leaves out the spanwise term of the 3D panel method.
     h_over_c : float or None
-        Smallest ground clearance over the reference chord [-] (vortex
+        Smallest ground clearance over the largest physical chord [-] (vortex
         lattice).
     controls : sequence of (float, float)
         Absolute deflection [rad] and hinge ``x/c`` [-] of each deflected
@@ -2792,15 +2792,15 @@ def evaluate_aerodynamic_trust(
         Each uses the error model of its base solver. If not given, the
         lifting-line rules are used.
     h_over_c : float, optional
-        Smallest ground clearance divided by the reference chord.
+        Smallest ground clearance divided by the largest physical chord [-].
     n_chord : int, optional
         Chordwise panels of the vortex lattice (None is 1 in the error
         model), or chordwise panels per surface of the 3D panel method.
     notes : list of str, optional
         Extra warnings from the solver.
     max_chord_over_c : float
-        Largest strip chord divided by the reference chord (for the
-        chordwise panel check in ground effect).
+        Largest chord divided by the chord used for h_over_c [-]. The
+        solvers use the largest physical chord for both lengths.
     spanwise_stats : dict or None
         The statistics of the spanwise results from
         :func:`spanwise_stats_batch` (all arrays finite). A batch computes
@@ -3175,7 +3175,7 @@ def _evaluate_aerodynamic_trust_case(
             )
         if not is_llt and n_chord is not None and n_chord > 0 and (max_chord_over_c / n_chord) > hc:
             warnings.append(
-                f"Chordwise panels ({n_chord} on the largest chord, {max_chord_over_c:.2f} c_ref) are longer "
+                f"Chordwise panels ({n_chord} on the largest chord) are longer "
                 f"than the ground gap (h_min/c={hc:.3f})."
             )
             recommendations.append("Increase n_chord so that c/n_chord < h_min.")

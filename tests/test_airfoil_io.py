@@ -120,6 +120,17 @@ def test_max_thickness_of_12_percent_section():
     assert x == pytest.approx(0.30, abs=2e-3)
 
 
+def test_max_camber_keeps_the_sign_of_an_inverted_section():
+    shape = AirfoilShape.naca("4412", n_points=161)
+    inverted = AirfoilShape("inverted", shape.coords[::-1] * [1.0, -1.0])
+    value, station = shape.max_camber()
+    inverted_value, inverted_station = inverted.max_camber()
+    assert inverted_value == pytest.approx(-value, rel=1e-12)
+    assert inverted_station == station
+    assert inverted_value == pytest.approx(-0.04, abs=0.003)
+    assert inverted_station == pytest.approx(0.40, abs=0.05)
+
+
 @pytest.mark.parametrize("shift, scale", [((2.0, 0.0), 1.0), ((-3.5, 0.7), 1.0), ((1.25, -0.4), 2.5)])
 def test_max_thickness_and_camber_of_a_moved_section(shift, scale):
     """The extrema of a section moved along x are those of the normalized section.
@@ -153,7 +164,14 @@ def test_max_thickness_and_camber_of_a_moved_section(shift, scale):
         value_ref, station_ref = getattr(flapped, method)()
         assert value == pytest.approx(scale * value_ref, rel=1e-9)
         assert station == pytest.approx(station_ref, abs=1e-12)
-    assert flapped.max_camber()[1] < 0.5
+    # The positive peak stays ahead of mid-chord. The downward flap gives
+    # a larger negative peak near the trailing edge of the original chord.
+    stations = np.linspace(0.0, 1.0, 2001)
+    camber = flapped.camber(stations)
+    assert stations[np.argmax(camber)] < 0.5
+    signed_peak, station = flapped.max_camber()
+    assert signed_peak < -np.max(camber)
+    assert station > 0.95
 
 
 def test_figure_eight_fails_validate():

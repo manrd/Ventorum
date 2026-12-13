@@ -164,7 +164,7 @@ class GroundEffectResult:
     transformed_surfaces: list[DiscretizedSurface] = field(default_factory=list)
     solver_result: SolverResult | None = None
     execution_time: float = 0.0
-    h_min_over_c: float = 0.0  # Smallest clearance / c_ref (the validity parameter)
+    h_min_over_c: float = 0.0  # Smallest clearance / largest physical chord
     n_chord: int = 1           # Chordwise panels used by the lattice
     solver_type: str = ""
     vertical_force_coefficient: float = 0.0  # Force normal to the ground / (q S)

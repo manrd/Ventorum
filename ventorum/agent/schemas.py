@@ -1902,7 +1902,8 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "ventorum_airfoil_geometry",
         "description": "Normalized geometry, thickness, camber, trailing-edge gap and defects of an "
-                       "airfoil section (NACA designation or coordinate text in Selig or Lednicer format).",
+                       "airfoil section (NACA designation or coordinate text in Selig or Lednicer format). "
+                       "max_camber is signed: a peak below the chord line gives a negative value.",
         "parameters": {
             "type": "object",
             "properties": AIRFOIL_GEOMETRY_PROPS,
