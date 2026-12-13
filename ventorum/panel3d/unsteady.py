@@ -1,4 +1,4 @@
-"""Private time march for rigid, closed source-doublet meshes.
+"""Private time march for closed source-doublet meshes with sealed controls.
 
 L. Morino and C. C. Kuo (1974) give the internal Dirichlet condition.
 L. Morino, L. T. Chen and E. O. Suciu (1975) give the unsteady potential
@@ -12,7 +12,7 @@ For discrete gusts see R. L. Bisplinghoff, H. Ashley and R. L. Halfman
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -22,6 +22,7 @@ from ventorum.airfoil import airfoil
 from ventorum.core.datatypes import Aircraft, FlightCondition, SolverSettings
 from ventorum.core.errors import InputError, ValidityError
 from ventorum.geometry.lattice import _sorted_sections, _surface_eta, resolve_spacing, surface_reference_line
+from ventorum.panel3d._moving_controls import _ControlRig, _move_geometry, _proposed_geometry, _rig_aircraft
 from ventorum.panel3d.images import check_ground_clearance, mirror_panels_y, mirror_points_y, reflect_panels_plane
 from ventorum.panel3d.mesh import CONTROL_TRANSITION, _active_controls, _transition_edge_lists
 from ventorum.panel3d.post import compute_surface_velocity_and_cp, surface_gradient
@@ -76,9 +77,9 @@ class _PanelLoads(_StepLoads):
     sigma : numpy.ndarray
         Body sources [m/s].
     velocity : numpy.ndarray
-        Surface velocity relative to the body [m/s].
+        Surface velocity relative to the local material [m/s].
     mu_dot : numpy.ndarray
-        Time derivative of the doublets at fixed body points [m^2/s^2].
+        Time derivative of the doublets along the mesh [m^2/s^2].
     cp : numpy.ndarray
         Unsteady pressure coefficient [-].
     """
@@ -92,7 +93,7 @@ class _PanelLoads(_StepLoads):
 
 
 class _PanelStepper:
-    """March a rigid body and its prescribed wake in free air or over flat ground.
+    """March a body and its prescribed wake in free air or over flat ground.
 
     Parameters
     ----------
@@ -121,6 +122,8 @@ class _PanelStepper:
     ground : GroundPlane, optional
         Fixed plane in mean geometry axes. Supply it for ground effect,
         including when the condition specifies a height [m].
+    rig : _ControlRig, optional
+        Sealed controls on the mesh owned by the aircraft builder.
     """
 
     def __init__(
@@ -135,6 +138,7 @@ class _PanelStepper:
         uniform_gust: Callable[[float], np.ndarray] | None = None,
         gust: Callable[[np.ndarray, float], np.ndarray] | None = None,
         ground: GroundPlane | None = None,
+        rig: _ControlRig | None = None,
     ) -> None:
         if solver.backend == "gpu" or solver.kutta != "morino" or solver.n_wake != 1:
             raise InputError("Use a CPU mesh with Morino Kutta and one starting panel per strip.")
@@ -160,6 +164,7 @@ class _PanelStepper:
             raise InputError("Use 'freestream' or 'body' for wake_alignment.")
 
         self.solver = solver
+        self._rig = rig
         self.dt = float(dt)
         self.step = 0
         self.initial_wake = initial_wake
@@ -209,18 +214,19 @@ class _PanelStepper:
         if self.strip_area.size and solver.mesh.strip is None:
             raise InputError("Strip loads need panel strip indices.")
 
+        self._dense_sources = self._field is not None or rig is not None
         body, self._sources = self._system(solver.body_verts)
         self._plane = None
-        if ground is None:
-            self._lu = solver._factorize(np.asfortranarray(body))
-        else:
+        if ground is not None or rig is not None:
             self._body = body
+        if ground is None:
+            self._lu = solver._factorize(body.copy(order="F") if rig else np.asfortranarray(body))
 
     @classmethod
     def from_aircraft(
         cls, aircraft: Aircraft, condition: FlightCondition, settings: SolverSettings,
         *, backend: str, dt: float | None = None, longitudinal: bool = False,
-        ground: GroundPlane | None = None, **kwargs,
+        ground: GroundPlane | None = None, moving_controls: Sequence[str] = (), **kwargs,
     ) -> _PanelStepper:
         """Build the steady geometry and use the mean panel length for dt.
 
@@ -242,6 +248,9 @@ class _PanelStepper:
             permits a half mesh if the settings and geometry allow it.
         ground : GroundPlane, optional
             Fixed plane in mean geometry axes.
+        moving_controls : sequence of str, optional
+            Names of controls that can move. Their initial deflections
+            [rad] define the trim mesh, including the neutral stations.
         **kwargs
             Other arguments of the stepper.
 
@@ -252,6 +261,8 @@ class _PanelStepper:
         """
         if backend not in ("numpy", "numba") or settings.panel_kutta != "morino":
             raise InputError("The panel march needs CPU kernels and Morino Kutta.")
+        if moving_controls:
+            aircraft, trim = _rig_aircraft(aircraft, moving_controls)
         nc = _DEFAULT_N_CHORD if settings.n_chord is None else settings.n_chord
         coords = [[airfoil(sec.shape if sec.shape is not None else "0012").coords
                    for sec in surf.sections] for surf in aircraft.surfaces]
@@ -282,23 +293,52 @@ class _PanelStepper:
             c_ref=aircraft.c_ref, ref_point=aircraft.ref_point, wake_length=settings.panel_wake_length,
         )
         kwargs.setdefault("wake_alignment", settings.wake_alignment)
-        return cls(solver, condition, dt=dt, strip_area=strip_area, ground=ground, **kwargs)
+        rig = _ControlRig(aircraft, trim, coords, geometry, settings, nc) if moving_controls else None
+        return cls(solver, condition, dt=dt, strip_area=strip_area, ground=ground, rig=rig, **kwargs)
 
     def _system(self, panels):
         """Return C and either B [m] or its products with six unit sources."""
         solver = self.solver
         mirror = mirror_panels_y(panels) if solver.mesh.half else None
-        if self._field is None:
+        if not self._dense_sources:
             return solver._pair_system(panels, mirror, 1.0, range(6))
-        # A spatial field need not be a sum of the six rigid onsets.
-        b, c = solver._matrices(solver.centroids, panels)
+        # Assemble trim in the same panel order as the steady solver.
+        # A spatial field or hinge rate need not be a sum of the six rigid onsets.
+        return self._block(solver.centroids, panels, mirror)
+
+    def _block(self, points, panels, mirror):
+        """Return one block of C and B [m] with its symmetry image."""
+        b, c = self.solver._matrices(points, panels)
         if mirror is not None:
-            bm, cm = solver._matrices(solver.centroids, mirror)
+            bm, cm = self.solver._matrices(points, mirror)
             b += bm
             c += cm
         return c, b
 
-    def _body_plane(self, rot, x, z):
+    def _update_blocks(self, moved, panels, c, b):
+        """Refresh moved rows and the remaining entries of moved columns."""
+        points = self.solver.centroids
+        ids = np.arange(len(panels))
+        partner = self._rig.partner if panels is self.solver.body_verts else None
+        if partner is not None:
+            # Opposite corner orders can give different round-off near
+            # the trailing edge. The time difference amplifies this error.
+            # Reuse the influences only for exact pairs. The two halves
+            # still have independent unknowns and can have different loads.
+            ids = ids[ids < partner]
+        for rows, cols in ((ids[moved[ids]], np.arange(len(panels))), (ids[~moved[ids]], np.flatnonzero(moved))):
+            if not len(rows) or not len(cols):
+                continue
+            block = panels[cols]
+            mirror = mirror_panels_y(block) if self.solver.mesh.half else None
+            cc, bb = self._block(points[rows], block, mirror)
+            target = np.ix_(rows, cols)
+            c[target], b[target] = cc, bb
+            if partner is not None:
+                image = np.ix_(partner[rows], partner[cols])
+                c[image], b[image] = cc, bb
+
+    def _body_plane(self, rot, x, z, mesh=None):
         """Check the proposed pose and return the plane in body axes [m]."""
         if self.ground is None:
             return None
@@ -310,25 +350,39 @@ class _PanelStepper:
         slope = normal @ self._axes[0]
         if abs(slope) > 1e-12:
             level -= x * slope
-        check_ground_clearance(self.solver._full_mesh.nodes, local, level)
+        nodes = self.solver._full_mesh.nodes if mesh is None else mesh.nodes
+        check_ground_clearance(nodes, local, level)
+        if mesh is not None and mesh.half:
+            check_ground_clearance(mirror_points_y(nodes), local, level)
         return local, level
 
-    def _set_ground(self, plane):
+    def _set_ground(self, plane, moved=None):
         """Factor the sum of real and image C once per relative pose."""
-        if plane is None:
-            return
-        if self._plane is not None and plane[1] == self._plane[1] and np.array_equal(plane[0], self._plane[0]):
-            return
         solver = self.solver
+        if plane is None:
+            if moved is not None:
+                self._lu = solver._factorize(self._body.copy(order="F"))
+            return
+        same = self._plane is not None and plane[1] == self._plane[1] and np.array_equal(plane[0], self._plane[0])
+        if same and moved is None:
+            return
         image = reflect_panels_plane(solver.body_verts, *plane)
-        c, self._image_sources = self._system(image)
-        c += self._body
+        if same:
+            self._update_blocks(moved, image, self._image_body, self._image_sources)
+            c = self._image_body + self._body
+        else:
+            c, self._image_sources = self._system(image)
+            if self._rig is not None:
+                self._image_body = c
+                c = c + self._body
+            else:
+                c += self._body
         self._lu = solver._factorize(np.asfortranarray(c))
         self._plane = plane
 
     def _source_rhs(self, weights, sigma):
         """Apply the real and image source operators [m^2/s]."""
-        vector = weights if self._field is None else sigma
+        vector = sigma if self._dense_sources else weights
         rhs = -(self._sources @ vector)
         if self.ground is not None:
             rhs -= self._image_sources @ vector
@@ -502,6 +556,7 @@ class _PanelStepper:
     def advance(
         self, *, x=0.0, y=0.0, z=0.0, roll=0.0, pitch=0.0, yaw=0.0,
         x_dot=0.0, y_dot=0.0, z_dot=0.0, roll_dot=0.0, pitch_dot=0.0, yaw_dot=0.0,
+        controls=None, controls_dot=None,
     ) -> _PanelLoads:
         """Solve at the next sample, starting at time zero.
 
@@ -516,6 +571,12 @@ class _PanelStepper:
             Pivot velocity along the same axes [m/s].
         roll_dot, pitch_dot, yaw_dot : float
             Euler angle rates [rad/s].
+        controls, controls_dot : mapping of str to float, optional
+            Absolute control angles [rad] and rates [rad/s]. Omitted
+            values use the aircraft trim angles and zero rates. The
+            stepper does not calculate the rates from the angles. Supply
+            rates that agree with the angle history. If an angle changes
+            with a zero rate, the surface moves without hinge velocity.
 
         Returns
         -------
@@ -526,7 +587,13 @@ class _PanelStepper:
         if solver.mesh.half and any((y, roll, yaw, y_dot, roll_dot, yaw_dot)):
             raise InputError("Use a full mesh for lateral motion, roll or yaw.")
         rot = _rotation_matrix_321(roll, pitch, yaw)
-        plane = self._body_plane(rot, x, z)
+        rig = self._rig
+        mesh = None
+        if rig is not None:
+            mesh, angles = rig.pose(solver.mesh, controls or {}, controls_dot or {})
+        elif controls or controls_dot:
+            raise InputError("Declare moving controls when building the panel stepper.")
+        plane = self._body_plane(rot, x, z, mesh)
         omega = _angular_velocity_321(pitch, yaw, roll_dot, pitch_dot, yaw_dot)
         offset = np.array([x, y, z]) @ self._axes
         velocity = np.array([x_dot, y_dot, z_dot]) @ self._axes
@@ -540,33 +607,57 @@ class _PanelStepper:
                 mid = self._gust((self.step - 0.5) * self.dt)
                 avg = (self._prev_gust + 4 * mid + gust) / 6
                 shift = self._shift + self.dt * (self._convection + self._parallel(avg))
+        # Only the uniform gust belongs to the six rigid onsets. The
+        # field sample at the pivot below is for the load report.
         weights = np.concatenate((
             (self._stream + gust - velocity) @ rot, (omega @ rot) * [-1, 1, -1],
         ))
-        onset = np.einsum("i,ijk->jk", weights, solver._v_unit)
-        sigma = solver._unit_sigma @ weights
         at_rest = (not np.any(gust) and not np.any(mid)
                    and not any((x, y, z, roll, pitch, yaw, x_dot, y_dot, z_dot, roll_dot, pitch_dot, yaw_dot)))
+        centres = solver.centroids
+        if rig is not None:
+            material, grid = rig.velocities(mesh, angles, controls_dot or {})
+            at_rest = at_rest and angles == rig.trim and not np.any(material)
+            if mesh is not solver.mesh:
+                full, geom = _proposed_geometry(solver, mesh)
+                centres = geom.centroid[:len(centres)]
         if self._field is not None:
             pivot = solver.ref_point + offset
-            points = pivot + (solver.centroids - solver.ref_point) @ rot.T
+            points = pivot + (centres - solver.ref_point) @ rot.T
             field = self._sample_field(np.vstack((points, pivot)), time)
             gust = field[-1]
-            onset += field[:-1] @ rot
-            sigma = -np.sum(onset * solver.normals, axis=1)
             at_rest = at_rest and not np.any(field)
             shift = np.zeros(3)
 
-        # The field can reach the old sheet before it reaches the body.
-        # Include that sheet in the first RK step from the mean state.
+        # Start from trim before a command at time zero moves the edge.
+        # A field can reach the old sheet before it reaches the body.
         if self._steady and self.step == 0 and (not at_rest or self._field is not None):
             self._start_steady(gust)
-        self._set_ground(plane)
+        moved = None
+        if rig is not None:
+            self._grid_velocity = grid
+            if mesh is not solver.mesh:
+                moved = _move_geometry(solver, mesh, full, geom)
+                self._update_blocks(moved, solver.body_verts, self._body, self._sources)
+                self._te = mesh.nodes[mesh.wake_edges[:, 2:]]
+                rig.current = angles
+        self._set_ground(plane, moved)
+        onset = np.einsum("i,ijk->jk", weights, solver._v_unit)
+        if rig is not None:
+            # The steady construction deforms the panels at the hinge
+            # notch and on the ramps. Take the normal velocity from the
+            # moving grid, so the sources match the discrete surface.
+            # Keep the tangential hinge velocity for the pressure.
+            normals = solver.normals
+            material = material + normals * np.sum((grid - material) * normals, axis=1)[:, None]
+            onset -= material
         if self._field is not None:
+            onset += field[:-1] @ rot
             disturbed = self._advect_field()
             at_rest = at_rest and not disturbed
             if self.step == 0 and at_rest:
                 self._prev_mu = None
+        sigma = -np.sum(onset * solver.normals, axis=1) if self._dense_sources else solver._unit_sigma @ weights
         rhs = self._source_rhs(weights, sigma)
         origin = offset - shift
         self._fixed = self._fixed and at_rest
@@ -581,6 +672,9 @@ class _PanelStepper:
             mu_dot = np.zeros_like(mu)
         elif self._prev2_mu is None:
             mu_dot = (mu - self._prev_mu) / self.dt
+        elif rig is not None:
+            # Difference first so a held deflection gives exactly zero.
+            mu_dot = (3 * (mu - self._prev_mu) - (self._prev_mu - self._prev2_mu)) / (2 * self.dt)
         else:
             mu_dot = (3 * mu - 4 * self._prev_mu + self._prev2_mu) / (2 * self.dt)
         full_mu = np.tile(mu, 2) if solver.mesh.half else mu
@@ -589,6 +683,9 @@ class _PanelStepper:
             onset, solver.normals, gradient, self.speed, rates=True,
         )
         cp += (2 / self.speed**2) * mu_dot
+        if rig is not None:
+            # Convert the derivative along the grid to a material derivative.
+            cp -= (2 / self.speed**2) * np.sum((self._grid_velocity - material) * gradient, axis=1)
         loads = self._loads(rot, gust, cp, surface, sigma, mu, mu_dot, jump)
         if starting_sheet and self._rows:
             self._strengths.append(jump.copy())
