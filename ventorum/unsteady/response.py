@@ -807,10 +807,10 @@ def _build_time_response_result(
         history_time=resp.time,
         peak_local_mach=resp.peak_local_mach,
         peak_local_mach_time=resp.peak_local_mach_time,
-        strip_cl=resp.strip_cl,
-        alpha_eff=(lattice.alpha_L0 + resp.strip_cl / (
+        strip_cl=resp.local_cl,
+        alpha_eff=lattice.alpha_L0 + resp.local_cl / (
             np.maximum(lattice.a0, 1e-9) / prandtl_glauert_beta([condition])[0]
-        )) if resp.strip_cl is not None else None,
+        ),
         airfoils=lattice.airfoils,
         base_totals=base.totals,
         lattice=lattice,
@@ -1547,8 +1547,8 @@ def indicial_response(
         history_time=resp_pert.time,
         peak_local_mach=resp_pert.peak_local_mach,
         peak_local_mach_time=resp_pert.peak_local_mach_time,
-        strip_cl=resp_pert.strip_cl,
-        alpha_eff=lattice.alpha_L0 + resp_pert.strip_cl / (
+        strip_cl=resp_pert.local_cl,
+        alpha_eff=lattice.alpha_L0 + resp_pert.local_cl / (
             np.maximum(lattice.a0, 1e-9) / prandtl_glauert_beta([condition])[0]
         ),
         airfoils=lattice.airfoils,

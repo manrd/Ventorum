@@ -602,6 +602,24 @@ def test_steady_check_exact_equivalence_deflected_flap(monkeypatch, h_over_c):
     assert rel <= 1e-10
 
 
+def test_steady_equivalence_at_a_sealed_join(monkeypatch):
+    """Compare circulation [m^2/s] when the strip and edge hinges differ."""
+    ac = _planar_rect_wing(n_panels=5)
+    ac.surfaces[0].controls = [
+        vt.ControlSurface("flap", 0.0, 0.5, 0.5, np.radians(5.0)),
+        vt.ControlSurface("aileron", 0.5, 1.0, 0.875, symmetric=False),
+    ]
+    st = vt.SolverSettings(n_panels=5, n_chord=8, spacing="uniform", chord_spacing="uniform")
+    monkeypatch.setattr(lattice_mod, "CORE_RADIUS_FRACTION", 0.0)
+    lat = build_lattice(ac, st, n_chord=8, chord_spacing="uniform")
+    cond = vt.FlightCondition(V_inf=20.0, alpha=np.radians(3.0))
+    wd = freestream_direction(cond.alpha, cond.beta)
+    steady, _ = solve_vlm(lat, cond, use_symmetry=False, wake_dir=wd, ref_point=ac.ref_point)
+    _, rings = _solve_steady_rings(lat, cond, wake_dir=wd, ref_point=ac.ref_point,
+                                   te_extension_fraction=0.0, rc=0.0)
+    np.testing.assert_allclose(rings, steady, rtol=1e-12, atol=1e-12)
+
+
 def test_steady_check_exact_equivalence_cambered_with_flap(monkeypatch):
     """Cambered NACA 4412 wing with 20 deg deflected flap (n_chord = 8): rings equal VLM to <= 1e-10."""
     with warnings.catch_warnings():

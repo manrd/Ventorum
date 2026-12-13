@@ -253,3 +253,118 @@ def test_polar_moment_axis_follows_a_rolled_wing(device):
     np.testing.assert_allclose(runs[1].Cm - runs[0].Cm, -0.05 * np.cos(angle), atol=1e-13, rtol=1e-12)
     np.testing.assert_allclose(runs[1].Cn - runs[0].Cn, -0.05 * np.sin(angle) / runs[1].b_ref,
                                atol=1e-13, rtol=1e-12)
+
+
+@pytest.mark.parametrize("alpha_deg,n_chord", [(3, 8), (6, 8), (3, 16), (6, 16)])
+def test_sealed_flap_derivatives_at_incidence(device, alpha_deg, n_chord):
+    """Check lift and pitch slopes [1/rad] on both chordwise meshes."""
+    ac = _aircraft()
+    ac.surfaces[0].controls = [
+        vt.ControlSurface("flap", 0.0, 0.5, 0.5),
+        vt.ControlSurface("aileron", 0.5, 1.0, 0.875, symmetric=False),
+    ]
+    settings = vt.SolverSettings(n_panels=5, n_chord=n_chord, spacing="uniform", chord_spacing="uniform")
+    condition = vt.FlightCondition(V_inf=20.0, alpha=np.radians(alpha_deg))
+    steady = vt.control_derivatives(ac, condition, settings, controls=["flap"], step_deg=0.5,
+                                    hinge_alpha=False).derivatives["flap"]
+    # At the join the finite turn changes the leg velocities nonlinearly.
+    # Use a small step for the derivative at zero deflection.
+    linear = vt.control_derivatives(ac, condition, settings, controls=["flap"], step_deg=0.01,
+                                    hinge_alpha=False).derivatives["flap"]
+    step = np.radians(0.5)
+    minus, plus = [vt.time_response(ac, condition, settings, n_steps=1, initial_wake="steady",
+                                    controls={"flap": np.full(2, angle)}) for angle in (-step, step)]
+    harmonic = vt.dynamic_derivatives(ac, condition, settings, controls=["flap"])
+    assert minus.device == plus.device == harmonic.device == device
+    slopes = [(getattr(plus, c)[0] - getattr(minus, c)[0]) / (2 * step) for c in ("CL", "Cm")]
+    limits = [harmonic.k0[f"{c}_delta_flap"] for c in ("CL", "Cm")]
+    # The ring wake starts a quarter panel aft of the physical trailing edge.
+    np.testing.assert_allclose(slopes, [steady.CL, steady.Cm], rtol=1e-3, atol=1e-4)
+    np.testing.assert_allclose(limits, [linear.CL, linear.Cm], rtol=1e-3, atol=1e-4)
+
+
+@pytest.mark.parametrize("tabulated,alpha_deg", [(False, 5), (True, 0), (True, 5)])
+def test_harmonic_section_moment_and_slope(device, tabulated, alpha_deg):
+    """Compare the mean Cm [-] and incidence derivative [1/rad] with the steady VLM."""
+    ac = _aircraft(0.0 if alpha_deg == 0 else -0.08, tabulated=tabulated, cm_slope=-0.15)
+    condition = vt.FlightCondition(V_inf=20.0, alpha=np.radians(alpha_deg))
+    settings = vt.SolverSettings(n_panels=6, n_chord=8, spacing="uniform", chord_spacing="uniform")
+    steady = vt.static_derivatives(ac, condition, settings)
+    harmonic = vt.dynamic_derivatives(ac, condition, settings)
+    assert harmonic.device == device
+    # Allow the small difference between the ring and horseshoe wake origins.
+    assert harmonic.Cm0 == pytest.approx(harmonic.base.totals.Cm, abs=5e-5)
+    assert harmonic.k0["Cm_alpha"] == pytest.approx(steady.derivatives["Cm_alpha"], abs=5e-4)
+    assert harmonic.H_theta["Cm"][0] == pytest.approx(harmonic.k0["Cm_alpha"], abs=1e-12)
+
+
+@pytest.mark.parametrize("alpha_deg", [0.0, 5.0])
+def test_harmonic_section_pressure(device, alpha_deg):
+    """A pitch rate about a point above the wing changes the local speed [m/s]."""
+    k = 0.2
+    height = 0.25  # m
+    condition = vt.FlightCondition(V_inf=20.0, alpha=np.radians(alpha_deg))
+    runs = []
+    for cm in (0.0, -0.08):
+        ac = _aircraft(cm)
+        ac.ref_point[2] = height
+        runs.append(vt.dynamic_derivatives(ac, condition, SETTINGS, k=[k]))
+    clean, polar = runs
+    expected = 2 * (-0.08) * 2 * height * np.cos(condition.alpha) / polar.c_ref
+    assert polar.k0["Cm_q"] - clean.k0["Cm_q"] == pytest.approx(expected, abs=1e-12)
+    assert polar.H_theta["Cm"][0] - clean.H_theta["Cm"][0] == pytest.approx(1j * k * expected, abs=1e-12)
+
+
+def test_harmonic_camber_excludes_polar_couple(device):
+    """The camber line already supplies the section moment."""
+    clean, polar = [vt.dynamic_derivatives(_aircraft(cm, shape="2412", tabulated=True, cm_slope=slope),
+                                           CONDITION, SETTINGS, k=[0.0, 0.2])
+                    for cm, slope in ((0.0, 0.0), (-0.08, -0.15))]
+    assert clean.Cm0 == pytest.approx(polar.Cm0, abs=1e-13)
+    np.testing.assert_allclose(clean.H_theta["Cm"], polar.H_theta["Cm"], rtol=1e-12, atol=1e-13)
+
+
+def test_harmonic_couple_follows_the_strip_axis(device):
+    """Check the rotation of a swept strip and its couple [N m] in mean axes."""
+    ac = _aircraft(-0.08)
+    wing = ac.surfaces[0]
+    wing.is_symmetric = False
+    wing.dihedral = np.radians(12.0)
+    wing.sweep_le = np.radians(20.0)
+    condition = vt.FlightCondition(V_inf=25.0, alpha=0.0)
+    # Subtract the vortex loads. The steady initial wake uses the mean pose.
+    step = 1e-5  # rad
+    increments = []
+    for cm in (0.0, -0.08):
+        for section in wing.sections:
+            section.airfoil = vt.LinearAirfoil(Cm0=cm)
+        harmonic = vt.dynamic_derivatives(ac, condition, SETTINGS)
+        minus, plus = [vt.time_response(ac, condition, SETTINGS, n_steps=1,
+                                        motion={"pitch": np.full(2, angle)}) for angle in (-step, step)]
+        increments.append([(harmonic.k0[f"{c}_alpha"],
+                            (getattr(plus, c)[0] - getattr(minus, c)[0]) / (2 * step))
+                           for c in ("Cl", "Cm", "Cn")])
+    delta = np.subtract(increments[1], increments[0])
+    np.testing.assert_allclose(delta[:, 0], delta[:, 1], rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.parametrize("free", [False, True])
+def test_headwind_keeps_local_stall_margin(device, free):
+    """A headwind raises the onset from 20 to 50 m/s at constant incidence [rad]."""
+    alpha = np.radians(5.0)
+    condition = vt.FlightCondition(V_inf=20.0, alpha=alpha)
+    settings = vt.SolverSettings(n_panels=8, n_chord=8, chord_spacing="uniform")
+
+    def gust(points, time):
+        return np.broadcast_to(30.0 * np.array([np.cos(alpha), 0.0, np.sin(alpha)]), points.shape)
+
+    solve = vt.free_flight if free else vt.time_response
+    kwargs = dict(mass=1000.0, inertia=np.eye(3) * 1000.0, dofs=()) if free else {}
+    result = solve(_aircraft(), condition, settings, n_steps=8, gust=gust, store="strengths", **kwargs)
+    assert result.device == device
+    assert np.max(result.strip_cl) > 1.55
+    gamma = result.gamma_bound.reshape(result.n_strips, result.n_chord)[:, -1]
+    assert np.max(2 * gamma / 50.0) < 0.6  # Unit chord [m].
+    assert result.trust.factors["stall_proximity"] == 0.0
+    assert result.trust.rating == result.base.totals.trust.rating == "HIGH"
+    assert not any("stall risk" in note for note in result.trust.warnings)

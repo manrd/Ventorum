@@ -839,6 +839,8 @@ class _TimeDomainResponse:
     strip_cl : numpy.ndarray
         Per-strip section lift coefficient per step [-], shape
         ``(n_steps + 1, n_strips)``.
+    local_cl : numpy.ndarray
+        Circulatory lift coefficient [-] at the local onset speed per strip and step.
     gamma_bound : numpy.ndarray
         Bound vortex-ring circulations at the last step [m^2/s], shape
         ``(n_panels,)``.
@@ -942,6 +944,7 @@ class _TimeDomainResponse:
     Cm: np.ndarray
     Cn: np.ndarray
     strip_cl: np.ndarray
+    local_cl: np.ndarray
     gamma_bound: np.ndarray
     gamma_wake: np.ndarray
     wake_corners: np.ndarray
@@ -1833,9 +1836,17 @@ def _assemble_control_rig(
                         sn_l_rot.append((p, 0))
                         if rot_al:
                             sn_l_rot.append((p, 1))
-            elif is_aft:
-                akink_rot.append(p)
-                bkink_rot.append(p)
+            else:
+                if is_aft:
+                    akink_rot.append(p)
+                    bkink_rot.append(p)
+                # A sealed side can return through the physical trailing
+                # edge. Only that node moves. The hinge stays fixed.
+                if sc is not None and kh - 1 <= k < n_c - 1:
+                    if h_l != h and sc[p, 1]:
+                        sn_l_rot.append((p, 0))
+                    if h_r != h and sc[p, 0]:
+                        sn_r_rot.append((p, int(sc[p, 0]) - 1))
 
         strip_maps.append(
             _ControlStripMap(
@@ -2214,13 +2225,13 @@ def _deform_body_geometry(
             if dd_r != 0.0:
                 for p in st.bkink_rot_panels:
                     b_kink_b[p] = _rodrigues_pts(b_kink_b[p], st.H_r, st.ax_r, dd_r)
-            if side_nodes_b is not None:
-                if dd_r != 0.0:
-                    for p, slot in st.sn_right_rot:
-                        side_nodes_b[p, 0, slot] = _rodrigues_pts(side_nodes_b[p, 0, slot], st.H_r, st.ax_r, dd_r)
-                if dd_l != 0.0:
-                    for p, slot in st.sn_left_rot:
-                        side_nodes_b[p, 1, slot] = _rodrigues_pts(side_nodes_b[p, 1, slot], st.H_l, st.ax_l, dd_l)
+        if side_nodes_b is not None:
+            if dd_r != 0.0:
+                for p, slot in st.sn_right_rot:
+                    side_nodes_b[p, 0, slot] = _rodrigues_pts(side_nodes_b[p, 0, slot], st.H_r, st.ax_r, dd_r)
+            if dd_l != 0.0:
+                for p, slot in st.sn_left_rot:
+                    side_nodes_b[p, 1, slot] = _rodrigues_pts(side_nodes_b[p, 1, slot], st.H_l, st.ax_l, dd_l)
 
         if dd_l != 0.0:
             for idx_row in st.leg_norm_left_rot:
@@ -2987,6 +2998,7 @@ class _TimeDomainStepper:
         # Each repeated step overwrites its diagnostic. Coupling iterates and
         # GPU fallback must not retain a peak from a discarded evaluation.
         self.local_mach = np.zeros(n_steps_int + 1, dtype=np.float64)
+        self.local_cl = np.zeros((n_steps_int + 1, n_s), dtype=np.float64)
         self.rings = rings
         self.ground = ground
         self.backend = backend
@@ -4093,8 +4105,8 @@ class _TimeDomainStepper:
         v_trans: np.ndarray,
         omega: np.ndarray,
         time: float,
-    ) -> tuple[np.ndarray | None, np.ndarray]:
-        """Return polar forces [N] and their total moment [N m] in mean axes.
+    ) -> tuple[np.ndarray | None, np.ndarray | None]:
+        """Record local Cl [-] and return polar loads [N, N m] in mean axes.
 
         Use the steady section moment rule of Katz and Plotkin (2001):
         ``q_local c^2 width Cm(alpha_eff)`` about ``n_lift x onset``.
@@ -4131,21 +4143,23 @@ class _TimeDomainStepper:
         -------
         drag : numpy.ndarray or None
             Profile force [N] per strip, shape (n_strips, 3), or None.
-        moment : numpy.ndarray
-            Sum of pitch couples and drag moments [N m], shape (3,).
+        moment : numpy.ndarray or None
+            Sum of pitch couples and drag moments [N m], shape (3,), or None.
         """
         lattice = self.lattice
         arm = np.asarray(lattice.qc_mid) - self.rp
-        dl = np.asarray(lattice.dl)
         if R is not None:
             arm = arm @ R.T
-            dl = dl @ R.T
         onset = self.V_0 - v_trans - cross3(omega[None, :], arm)
         if self.gust_fn is not None:
             onset = onset + _eval_gust(self.gust_fn, x_ref + arm, time)
         speed = np.linalg.norm(onset, axis=1)
-        direction = onset / np.maximum(speed[:, None], 1e-300)
         cl = 2.0 * strip_gamma / (np.maximum(speed, 1e-300) * lattice.chord)
+        self.local_cl[self.step] = cl
+        if not self._section_moment_groups and not self._section_drag_groups:
+            return None, None
+
+        direction = onset / np.maximum(speed[:, None], 1e-300)
         alpha_eff = lattice.alpha_L0 + cl / np.maximum(lattice.a0, 1e-9)
         drag = None
         if self._section_drag_groups:
@@ -4160,6 +4174,9 @@ class _TimeDomainStepper:
         cm = np.zeros(self.n_strips, dtype=np.float64)
         for airfoil, indices in self._section_moment_groups:
             cm[indices] = section_cm(airfoil, alpha_eff[indices])
+        dl = np.asarray(lattice.dl)
+        if R is not None:
+            dl = dl @ R.T
         normal = cross3(direction, dl)
         normal /= np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-300)
         axis = cross3(normal, direction)
@@ -4565,8 +4582,8 @@ class _TimeDomainStepper:
         M_tot = np.sum(cross3(arm_all, F_seg), axis=0)
         s_lift = np.zeros(self.n_strips, dtype=np.float64)
         np.add.at(s_lift, self.eval_strips, F_seg @ self.L_0)
-        if self._section_moment_groups or self._section_drag_groups:
-            drag, moment = self._section_loads(gamma_n[self.te_idx], R, x_ref, v_trans, omega_g, t_now)
+        drag, moment = self._section_loads(gamma_n[self.te_idx], R, x_ref, v_trans, omega_g, t_now)
+        if moment is not None:
             M_tot += moment
             if drag is not None:
                 F_tot += drag.sum(axis=0)
@@ -5124,7 +5141,8 @@ class _TimeDomainStepper:
         F_tot_g = torch.sum(F_seg_g, dim=0)
         M_tot_g = torch.sum(torch.linalg.cross(arm_all_g, F_seg_g, dim=-1), dim=0)
         s_lift_g = _strip_sum_gpu(F_seg_g @ st["L_0"], st["eval_strip_gather"])
-        if self._section_moment_groups or self._section_drag_groups:
+        polar_loads = bool(self._section_moment_groups or self._section_drag_groups)
+        if polar_loads:
             drag, moment = self._section_loads(
                 gamma_n_g[st["te_idx"]].cpu().numpy(), R, x_ref, v_trans, omega_g, t_now,
             )
@@ -5247,11 +5265,17 @@ class _TimeDomainStepper:
             M_tot_g = M_tot_g + torch.sum(torch.linalg.cross(arm_te_g, F_te_g, dim=-1), dim=0)
             s_lift_g = s_lift_g + (F_te_g @ st["L_0"])
 
-        # Copy only the step loads back to the host.
-        loads_host = torch.cat([F_tot_g, M_tot_g, s_lift_g], dim=0).cpu().numpy()
+        # Without polar loads, copy strip circulation with the loads for
+        # the stall check. This keeps one transfer per step.
+        outputs = [F_tot_g, M_tot_g, s_lift_g]
+        if not polar_loads:
+            outputs.append(gamma_n_g[st["te_idx"]])
+        loads_host = torch.cat(outputs, dim=0).cpu().numpy()
         F_tot = loads_host[:3].copy()
         M_tot = loads_host[3:6].copy()
-        s_lift = loads_host[6:]
+        s_lift = loads_host[6:6 + self.n_strips]
+        if not polar_loads:
+            self._section_loads(loads_host[6 + self.n_strips:], R, x_ref, v_trans, omega_g, t_now)
 
         CL_step = float((F_tot @ self.L_0) / self.qS)
         CD_step = float((F_tot @ self.d_0) / self.qS)
@@ -5546,6 +5570,7 @@ def _solve_time_rings(
         Cm=Cm,
         Cn=Cn,
         strip_cl=strip_cl,
+        local_cl=stepper.local_cl,
         gamma_bound=gamma_bound,
         gamma_wake=gamma_wake,
         wake_corners=wake_corners,

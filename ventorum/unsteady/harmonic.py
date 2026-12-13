@@ -57,6 +57,9 @@ Formulation
      induced velocity);
    * the moved geometry of the mean load in pitch (rotation of the mean force
      and moment arm about ``ref_point``);
+   * the section pitch couple and its variation with circulation and local
+     onset at the quarter chord, except where geometric camber supplies it
+     (Katz and Plotkin 2001).
    * the apparent-mass load ``rho (i omega Gamma) A_p n_p`` integrated over the
      physical surface quadrilateral covered by each bound ring;
    * the trailing-edge boundary correction ``Delta gamma_TE,s = f_TE,s
@@ -91,7 +94,7 @@ from typing import Any
 import numpy as np
 from scipy import linalg as sl
 
-from ventorum.aero.loads import leg_force_rules, leg_segments, leg_strength
+from ventorum.aero.loads import group_strips_by_airfoil, leg_force_rules, leg_segments, leg_strength
 from ventorum.aero.system import (
     GroundPlane,
     check_ground_clearance,
@@ -107,9 +110,9 @@ from ventorum.aero.vortex_ring import (
     steady_wake_normal_influence,
     steady_wake_velocity,
 )
-from ventorum.core.datatypes import FlightCondition
+from ventorum.core.datatypes import FlightCondition, TabulatedAirfoil
 from ventorum.core.errors import GroundStrikeError, InputError
-from ventorum.geometry.lattice import CROSS_SURFACE_CORE_FRACTION, VortexLattice
+from ventorum.geometry.lattice import CROSS_SURFACE_CORE_FRACTION, VortexLattice, section_cm
 from ventorum.solvers.core import _vlm_rhs
 from ventorum.unsteady.rings import (
     RingGroundImage,
@@ -1195,9 +1198,7 @@ class _HarmonicRingSystem:
         self.F_seg_0 = (self.rho * self.gamma_0_all * self.seg_scale_all)[:, None] * cross3(
             self.V_eff_0_all, self.seg_vec_all,
         )
-        self.F_total_0 = np.sum(self.F_seg_0, axis=0)
-        self.M_total_0 = np.sum(cross3(self.arm_all, self.F_seg_0), axis=0)
-        self.mean_state = self._to_steady_loads(self.F_total_0, self.M_total_0)
+        self._finish_mean_loads()
 
     def _contract_load_vel_gpu(self, v_chunk_g, i0: int, i1: int, fm_out_g, sl_out_g) -> None:
         """Accumulate CUDA velocity chunk ``(chunk_m, n_src, 3)`` into ``fm_out_g`` and ``sl_out_g``."""
@@ -1837,6 +1838,7 @@ class _HarmonicRingSystem:
         )
         c_q0, _ = self._evaluate_linearised_loads(
             G_q0, k=0.0, dU_load=dU_q_load, dv_geo_load=zero_v,
+            pitch_rate=q_dim,
             rotate_mean_geometry=False, FM_wake_k=self.FM_steady_wake_mat,
             SL_wake_k=self.SL_steady_wake_mat, include_apparent_mass=False, include_te_correction=False,
         )
@@ -2182,9 +2184,69 @@ class _HarmonicRingSystem:
         self.F_seg_0 = (self.rho * self.gamma_0_all * self.seg_scale_all)[:, None] * cross3(
             self.V_eff_0_all, self.seg_vec_all,
         )
+        self._finish_mean_loads()
+
+    def _finish_mean_loads(self) -> None:
+        """Sum the mean loads [N, N m] and prepare section moment derivatives."""
         self.F_total_0 = np.sum(self.F_seg_0, axis=0)
         self.M_total_0 = np.sum(cross3(self.arm_all, self.F_seg_0), axis=0)
+        self._prepare_section_moments()
         self.mean_state = self._to_steady_loads(self.F_total_0, self.M_total_0)
+
+    def _prepare_section_moments(self) -> None:
+        """Add the mean section couples [N m] and linearise the time-march rule.
+
+        Each strip gives q c^2 w Cm about the projection of its span onto
+        the plane normal to the onset (Katz and Plotkin, 2001). Here q is
+        the local dynamic pressure [Pa], c and w are lengths [m] and Cm
+        is dimensionless. The effective angle [rad] uses the circulation
+        [m^2/s] of the last ring and the quarter-chord onset [m/s].
+        """
+        lat = self.lattice
+        angle_gain = 2.0 / (self.V_inf * lat.chord * np.maximum(lat.a0, 1e-9))
+        incidence = angle_gain * self.Gamma_0[self.rings.te_indices]
+        alpha_eff = lat.alpha_L0 + incidence
+        cm = np.zeros(lat.n_strips)
+        slope = np.zeros_like(cm)
+        for airfoil, idx in group_strips_by_airfoil(lat.airfoils):
+            if lat.geometric_camber is not None:
+                idx = idx[~lat.geometric_camber[idx]]
+            if not idx.size:
+                continue
+            angles = alpha_eff[idx]
+            cm[idx] = section_cm(airfoil, angles)
+            if isinstance(airfoil, TabulatedAirfoil) and airfoil.Cm_data is not None:
+                # The polar holds the end values outside the table.
+                knots = airfoil.tables()[0]
+                inside = (angles >= knots[0]) & (angles <= knots[-1])
+                slope[idx[inside]] = airfoil._pchip()["Cm"](angles[inside], nu=1)
+
+        self._moment_gamma = None
+        if not (np.any(cm) or np.any(slope)):
+            return
+        direction = self.d_0
+        normal = cross3(direction, lat.dl)
+        span = np.maximum(np.linalg.norm(normal, axis=1), 1e-300)
+        normal /= span[:, None]
+        axis = cross3(normal, direction)
+        scale = self.q_inf * lat.chord ** 2 * lat.width
+        self.M_total_0 += (scale * cm) @ axis
+        self._moment_gamma = (scale * slope * angle_gain)[:, None] * axis
+
+        def onset_moment(du: np.ndarray) -> np.ndarray:
+            """Return the couple change [N m] for an onset increment [m/s]."""
+            v = du / self.V_inf
+            # Differentiate the unit projection of dl. Only the components
+            # along the onset and the lift normal can change its direction.
+            turn = (lat.dl @ direction) / span * np.sum(normal * v, axis=1)
+            d_axis = -np.sum(axis * v, axis=1)[:, None] * direction - turn[:, None] * normal
+            # Pressure varies as speed squared. Incidence varies as 1/speed.
+            d_cm = (2.0 * cm - slope * incidence) * (v @ direction)
+            return (scale * d_cm) @ axis + (scale * cm) @ d_axis
+
+        self._moment_alpha = onset_moment(-_ey_cross(self.V_0))
+        self._moment_pitch_rate = onset_moment(-_ey_cross(lat.qc_mid - self.ref_point))
+        self._moment_heave_rate = onset_moment(-self.e_h)
 
     def _assemble_travelling_wake_one_motion(
         self,
@@ -3259,10 +3321,16 @@ class _HarmonicRingSystem:
         SL_wake_k: np.ndarray | None,
         include_apparent_mass: bool,
         include_te_correction: bool,
+        pitch_rate: complex = 0.0,
+        heave_rate: complex = 0.0,
         FM_extra: np.ndarray | None = None,
         SL_extra: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Compute complex ``([CL, CD, CY, Cl, Cm, Cn], strip_cl)`` for one motion."""
+        """Compute complex ``([CL, CD, CY, Cl, Cm, Cn], strip_cl)`` for one motion.
+
+        The pitch rate [rad/s] and heave rate [m/s] give the onset at
+        the strip quarter chords for the polar couples.
+        """
         rings = self.rings
         omega = 2.0 * k * self.V_inf / self.c_ref
         n_s = self._n_strips
@@ -3297,8 +3365,16 @@ class _HarmonicRingSystem:
             if SL_extra is not None:
                 strip_lift += SL_extra
 
+        # A polar can give a couple even at zero mean circulation. Control
+        # motion changes the strip circulation but not the rigid onset.
+        if self._moment_gamma is not None:
+            M_tot += Gamma_hat[rings.te_indices] @ self._moment_gamma
+            M_tot += pitch_rate * self._moment_pitch_rate + heave_rate * self._moment_heave_rate
+            if rotate_mean_geometry:
+                M_tot += self._moment_alpha
+
         # 3. Moved geometry of the mean load in pitch (rotation of mean force and moment arm about ref_point).
-        if rotate_mean_geometry and self.has_mean_load:
+        if rotate_mean_geometry and (self.has_mean_load or self._moment_gamma is not None):
             F_rot = _ey_cross(self.F_total_0)
             M_rot = _ey_cross(self.M_total_0)
             F_tot += F_rot
@@ -3390,6 +3466,7 @@ class _HarmonicRingSystem:
         )
         c_q0, _ = self._evaluate_linearised_loads(
             G_q0, k=0.0, dU_load=dU_q_load, dv_geo_load=zero_v,
+            pitch_rate=q_dim,
             rotate_mean_geometry=False, FM_wake_k=self.FM_steady_wake_mat,
             SL_wake_k=self.SL_steady_wake_mat, include_apparent_mass=False, include_te_correction=False,
         )
@@ -3533,12 +3610,14 @@ class _HarmonicRingSystem:
 
             heave_c[ik], heave_scl[ik] = self._evaluate_linearised_loads(
                 G_heave, k=kf, dU_load=dU_heave_load, dv_geo_load=self.dv_load_heave_geo,
+                heave_rate=1j * omega * self.c_ref,
                 rotate_mean_geometry=False, FM_wake_k=FM_wake_k, SL_wake_k=SL_wake_k,
                 include_apparent_mass=True, include_te_correction=te_on,
                 FM_extra=dFM_h, SL_extra=dSL_h,
             )
             pitch_c[ik], pitch_scl[ik] = self._evaluate_linearised_loads(
                 G_pitch, k=kf, dU_load=dU_pitch_load, dv_geo_load=self.dv_load_pitch_geo,
+                pitch_rate=1j * omega,
                 rotate_mean_geometry=True, FM_wake_k=FM_wake_k, SL_wake_k=SL_wake_k,
                 include_apparent_mass=True, include_te_correction=te_on,
                 FM_extra=dFM_p, SL_extra=dSL_p,
@@ -3547,6 +3626,7 @@ class _HarmonicRingSystem:
             if pureq_c is not None and kf != 0.0:
                 pureq_c[ik], _ = self._evaluate_linearised_loads(
                     G_mat[:, -1], k=kf, dU_load=-(1j * omega) * ey_arm_load,
+                    pitch_rate=1j * omega,
                     dv_geo_load=zero_v, rotate_mean_geometry=False,
                     FM_wake_k=FM_wake_k, SL_wake_k=SL_wake_k,
                     include_apparent_mass=True, include_te_correction=te_on,

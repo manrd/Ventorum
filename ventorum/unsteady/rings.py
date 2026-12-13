@@ -250,7 +250,8 @@ def _build_side_polylines(
       ``a_kink[p]`` on its left edge ``3 -> 0``.
     * On a non-chain strip with chordwise flap hinge nodes (``a_kink``,
       ``b_kink``), only the ring whose side edge crosses the hinge carries the
-      hinge node.
+      hinge node. At a sealed join the edge hinge can differ from the
+      strip hinge. Keep both steady leg paths on that edge.
     * On a trailing-edge ring with ``te_extension_fraction > 0`` that also has
       an intermediate leg node ahead of the trailing edge, the physical
       trailing-edge node (``b_te[p]`` / ``a_te[p]``) is included so the side
@@ -274,6 +275,8 @@ def _build_side_polylines(
         else np.asarray(lattice.leg_next, dtype=bool)
     )
     panel_len = np.asarray(lattice.panel_length, dtype=np.float64)
+    flap = lattice.geom_cache.get("flap_field")
+    edge_hinge = None if flap is None else flap.get("edge_hinge")
 
     right_lists: list[list[np.ndarray]] = [[] for _ in range(n_panels)]
     left_lists: list[list[np.ndarray]] = [[] for _ in range(n_panels)]
@@ -321,6 +324,22 @@ def _build_side_polylines(
                 left_lists[p] = l_nodes
                 if len(l_nodes) > max_nodes:
                     max_nodes = len(l_nodes)
+
+            if not is_chain and not is_te and edge_hinge is not None:
+                # Ring p is the difference of horseshoes p and p + 1.
+                # The strip hinge selects the leg nodes. The edge hinge
+                # turns the bound points. When they differ, a straight
+                # side can omit a turn through the hinge or trailing edge.
+                # Keep the nodes also at zero command for moving controls.
+                h = flap["hinge"][s]
+                for side, kinks, nodes in ((0, a_kink, left_lists), (1, b_kink, right_lists)):
+                    if not np.isfinite(h) or edge_hinge[s, side] == h:
+                        continue
+                    path = [kinks[p]]
+                    if _point_distinct(kinks[p], kinks[p + 1], tol):
+                        path.append(kinks[p + 1])
+                    nodes[p] = path if side == 1 else path[::-1]
+                    max_nodes = max(max_nodes, len(path))
 
     if max_nodes == 0:
         return None, None

@@ -11,7 +11,7 @@ import pytest
 import ventorum as vt
 from ventorum.core import trust as tr
 from ventorum.geometry import lattice as lat
-from ventorum.unsteady import derivatives, response
+from ventorum.unsteady import derivatives, response, timedomain
 
 
 def _wing(airfoil=None):
@@ -27,9 +27,9 @@ def _settings(n_panels=8):
                              spacing="cosine", chord_spacing="uniform")
 
 
-def _run(kind, amplitude, airfoil=None):
+def _run(kind, amplitude, airfoil=None, *, alpha_deg=5.0):
     wing = _wing(airfoil)
-    condition = vt.FlightCondition(V_inf=20.0)
+    condition = vt.FlightCondition(V_inf=20.0, alpha=np.radians(alpha_deg))
     case = {"gust": vt.one_minus_cosine(amplitude, length=2.0)}
     kwargs = dict(n_steps=16, dt=0.0125)
     if kind.startswith("free_flight"):
@@ -42,11 +42,29 @@ def _run(kind, amplitude, airfoil=None):
 
 @pytest.mark.parametrize("kind", ["time_response", "time_response_batch", "free_flight", "free_flight_batch"])
 def test_strong_history_stall_and_weak_history_parity(monkeypatch, kind):
-    strong = _run(kind, 12.0)
+    # The peak of the force includes added mass. Find the stall peak
+    # independently from circulation and onset on this translating wing.
+    local = {}
+    section_loads = timedomain._TimeDomainStepper._section_loads
+
+    def record(self, strip_gamma, R, x_ref, v_trans, omega, time):
+        onset = self.V_0 - v_trans + self.gust_fn(x_ref + self.lattice.qc_mid - self.rp, time)
+        speed = np.linalg.norm(onset, axis=1)
+        local[self.step] = 2.0 * strip_gamma / (speed * self.lattice.chord)
+        return section_loads(self, strip_gamma, R, x_ref, v_trans, omega, time)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(timedomain._TimeDomainStepper, "_section_loads", record)
+        strong = _run(kind, 12.0)
     weak = _run(kind, 0.05)
     assert np.max(np.abs(strong.strip_cl)) > 1.55
     assert strong.trust.rating != "HIGH"
-    peak_step = np.unravel_index(np.argmax(np.abs(strong.strip_cl)), strong.strip_cl.shape)[0]
+    load_peak = np.unravel_index(np.argmax(np.abs(strong.strip_cl)), strong.strip_cl.shape)[0]
+    peak_step = max(local, key=lambda i: np.max(np.abs(local[i])))
+    peak_cl = np.max(np.abs(local[peak_step]))
+    assert peak_step != load_peak
+    assert peak_cl > 1.55
+    assert any(f"peak section Cl={peak_cl:.2f}" in note for note in strong.trust.warnings)
     assert any("Severe stall risk" in note and f"t = {strong.time[peak_step]:.6g} s" in note
                for note in strong.trust.warnings)
     old_builder = derivatives._build_unsteady_trust
@@ -74,7 +92,16 @@ def test_history_uses_both_polar_stall_limits(sign):
     cl = np.sign(alpha) * np.where(np.abs(alpha) <= stall, 2 * np.pi * np.abs(alpha),
                                   2 * np.pi * stall - 1.5 * (np.abs(alpha) - stall))
     polar = vt.TabulatedAirfoil(alpha=alpha, Cl_data=cl, Cd_data=np.full_like(alpha, 0.01))
-    result = _run("time_response", sign * 12.0, polar)
+    if sign < 0:
+        # At positive incidence the negative gust exceeds the polar limit
+        # only in the force history. Circulation approaches the limit.
+        opposed = _run("time_response", -12.0, polar)
+        assert np.max(-opposed.strip_cl) > np.max(cl)
+        assert 0.0 < opposed.trust.factors["stall_proximity"] < 0.5
+        assert any("Approaching section stall" in note for note in opposed.trust.warnings)
+        assert not any("past the stall of their polar" in note for note in opposed.trust.warnings)
+    # Mirror both the gust and the incidence to cross each polar limit.
+    result = _run("time_response", sign * 12.0, polar, alpha_deg=sign * 5.0)
     assert np.max(sign * result.strip_cl) > np.max(cl)
     assert result.trust.factors["stall_proximity"] >= 0.5
     assert any("past the stall of their polar" in note and "t = " in note

@@ -616,6 +616,7 @@ def _solve_pure_pitch_rate_responses(
         coeffs_q, _ = system._evaluate_linearised_loads(
             G_q,
             k=k_val,
+            pitch_rate=1j * omega,
             dU_load=dU_q_load,
             dv_geo_load=zero_v,
             rotate_mean_geometry=False,
@@ -722,8 +723,8 @@ def _build_unsteady_trust(
 ) -> tuple[TrustScore | None, list[str]]:
     """Add unsteady notes and apply steady stall rules to stored history loads.
 
-    ``history_time`` [s] selects a time-history check. ``strip_cl`` [-] and
-    ``alpha_eff`` [rad] have one row per stored time and one column per
+    ``history_time`` [s] selects a time-history check. The local circulatory
+    ``strip_cl`` [-] and ``alpha_eff`` [rad] have one row per time and one column per
     strip. ``airfoils`` holds the section polar of each strip. A caller
     without a time history retains the mean-state trust. With ``lattice``,
     omit the strips beside its unresolved open slits from the history check.
@@ -803,7 +804,7 @@ def _build_unsteady_trust(
                 history_notes.append(
                     "History section-stall check excluded the strips beside an unresolved open slit: "
                     + "; ".join(labels) + " (zero-based lattice indices). "
-                    "Their force-based strip Cl does not resolve section stall. "
+                    "Their strip circulation does not resolve section stall. "
                     + ("The other strips remain checked." if np.any(keep)
                        else "No strips remain for the history section-stall check.")
                 )
