@@ -228,7 +228,7 @@ def test_invalid_commands_and_ground_strike_leave_history_intact():
         _march(ac, cond, 8, **kw)
 
 
-@pytest.mark.parametrize("gap", [1e-6, 0.04])
+@pytest.mark.parametrize("gap", [1e-6, 0.04, 0.06])
 def test_overlapping_transitions_are_refused(gap):
     """A small gap gave sliver panels and lift coefficients near -2e4."""
     ac = _wing(ar=8, section="0012", n_span=6)
@@ -238,9 +238,10 @@ def test_overlapping_transitions_are_refused(gap):
     ]
     cond = vt.FlightCondition(V_inf=10, alpha=0)
     # Each transition is 0.2 chords long, that is 0.05 in span parameter.
-    with pytest.raises(InputError, match="transitions do not overlap"):
+    # The gap must hold both half widths and a strip of 0.0125.
+    with pytest.raises(InputError, match=r"transitions do not overlap.*0\.0625"):
         _march(ac, cond, 8, backend="numpy", moving_controls=["flap", "aileron"])
-    ac.surfaces[0].controls[1].eta_start = 0.56
+    ac.surfaces[0].controls[1].eta_start = 0.5625
     march = _march(ac, cond, 8, backend="numpy", moving_controls=["flap", "aileron"])
     assert march.solver.mesh.chord_index.max() == 8
 

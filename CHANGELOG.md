@@ -236,6 +236,13 @@ a minor version can change a public interface.
   error with a chord count that resolves them. Short fitted panels, large
   spanwise length jumps and long fitted panels in ground effect give
   warnings.
+- The steady 3D panel mesh refuses two deflected controls on one surface whose
+  nominal transitions would overlap across a small positive gap, or leave a
+  strip narrower than a quarter of the smaller transition width between them;
+  the error names both controls and gives the minimum gap. Before, the
+  builder made a narrow sliver strip and could return loads wrong by orders
+  of magnitude. The moving-control rig applies the same minimum gap. Exactly
+  shared edges and explicit gap closures are unchanged.
 - Two-variable decambering of the VLM viscous coupling matches the equivalent
   airfoil moment (Stadlberger 2016) instead of the polar moment, so the free
   wing tips can unload. It now converges with mesh refinement on rectangular,
