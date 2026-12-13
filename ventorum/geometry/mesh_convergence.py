@@ -784,7 +784,7 @@ def _reference_outlier(
             if abs(change) <= max(layer.half_width, floor * max(1.0, abs(values[0]))):
                 continue
             angle = f" at alpha {angles[i - 1]:g} deg" if i else ""
-            trend = "monotonic Richardson trend" if layer.state == "monotonic" else "agreement to round-off"
+            trend = "a monotonic Richardson trend" if layer.state == "monotonic" else "agreement to round-off"
             return (
                 f"The reference (N={ref_n}) is a possible outlier for {name}{angle}. "
                 f"Levels {finest[::-1]} show {trend}. The reference value {ref.values[name]:.6g} "
@@ -1086,7 +1086,9 @@ def run_mesh_convergence_study(
     ref_spacing : str
         Spacing scheme for the reference solution (default 'auto').
     reference_result : SolverResult or None
-        Optional user-provided reference solution.
+        Optional user-provided reference solution. With a lateral sideslip-derivative target or an alpha
+        sweep, the study still solves the reference derivative steps and sweep angles at ``ref_n_panels``
+        and ``ref_spacing``, not on the mesh of the given result.
     proportional_panels : bool
         If True, scales panel counts proportionally across surfaces based on relative span.
         A surface with its own ``n_panels`` is refined too: its count is taken as the
@@ -1149,6 +1151,11 @@ def run_mesh_convergence_study(
     # Override solver settings if requested
     if solver_type is not None:
         base_settings.solver_type = solver_type
+    if target_metric not in ("both", "CL", "CDi", "circulation", *_LATERAL):
+        raise ValueError(
+            f"target_metric {target_metric!r} is not known. Use 'both', 'CL', 'CDi', 'circulation' or one of "
+            f"{', '.join(_LATERAL)} (case sensitive: 'Cl' is the rolling moment, 'CL' the lift)."
+        )
     lateral = target_metric in _LATERAL
     canonical = resolve_solver_type(base_settings.solver_type)
     if lateral and canonical == "fourier":
@@ -1244,6 +1251,14 @@ def run_mesh_convergence_study(
     angles = sweep_angles if do_sweep and len(sweep_angles) > 1 and (reference_result is None or lateral) else []
     ref_samples = _level_samples(ref_aircraft, base_cond, ref_settings, ref_res, angles, target_metric)
     ref_lateral = ref_samples[0].values[target_metric] if lateral else None
+    if lateral and not target_metric.endswith("_beta") and abs(ref_lateral) < _LATERAL_FLOOR:
+        msg = (
+            f"The reference {target_metric} = {ref_lateral:.3g} is below {_LATERAL_FLOOR:g}, so the errors use "
+            f"{_LATERAL_FLOOR:g} as divisor and every level can look converged. In symmetric flow (zero "
+            "sideslip) select a sideslip derivative target, for example 'Cl_beta'."
+        )
+        warnings.warn(msg, UserWarning, stacklevel=2)
+        notes.append(msg)
     # Use the envelope maximum to avoid a singularity at a zero crossing.
     floors = {target_metric: _LATERAL_FLOOR} if lateral else {"CL": 0.2, "CDi": 0.005}
     sweep_scales = {

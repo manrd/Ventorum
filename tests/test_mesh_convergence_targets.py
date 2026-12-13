@@ -255,3 +255,31 @@ def test_lateral_fallback_and_progress(wing, levels, monkeypatch, capsys):
     assert "CY err" in capsys.readouterr().out
     assert study.recommended_mesh.n_panels == 16
     assert "CY" in study.generalization.explanation
+
+
+def test_close_finest_counts_give_no_outlier_call(wing, levels):
+    """Finest levels closer than the refinement-ratio guard give no outlier diagnosis."""
+    values, _ = levels
+    for n in (8, 20, 22, 24, 40):
+        values[n, 5.0] = {"CDi": 0.01 - 0.1 / n**2}
+    values[40, 5.0]["CDi"] += 0.002
+    study = vt.run_mesh_convergence_study(
+        wing, panel_counts=(8, 20, 22, 24), ref_n_panels=40, spacing_schemes="auto",
+    )
+    assert not study.converged
+    assert "outlier" not in study.diagnosis.lower()
+
+
+def test_lateral_target_near_zero_is_flagged(wing, levels):
+    """A lateral coefficient that is zero in symmetric flow gives a note, not a silent convergence."""
+    with pytest.warns(UserWarning, match="sideslip derivative"):
+        study = vt.run_mesh_convergence_study(
+            wing, panel_counts=(8, 12), ref_n_panels=16, spacing_schemes="auto", target_metric="Cl",
+        )
+    assert any("sideslip derivative" in note for note in study.notes)
+
+
+@pytest.mark.parametrize("metric", ["cl", "Cy", "CL_beta", "lift"])
+def test_unknown_target_is_refused(wing, metric):
+    with pytest.raises(ValueError, match="target_metric"):
+        vt.run_mesh_convergence_study(wing, panel_counts=(8,), ref_n_panels=12, target_metric=metric)

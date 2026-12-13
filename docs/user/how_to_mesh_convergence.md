@@ -1,7 +1,3 @@
----
-orphan: true
----
-
 # Check spanwise mesh convergence
 
 Use `ventorum.run_mesh_convergence_study` to compare spanwise counts and
