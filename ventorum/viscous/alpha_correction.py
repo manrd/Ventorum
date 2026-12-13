@@ -939,16 +939,19 @@ def _clean_section_points(lattice: VortexLattice) -> tuple[np.ndarray, np.ndarra
 
 def _control_chords(lattice: VortexLattice) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return the clean leading edge [m], projected chord [m] and chord slope [-] at each control station."""
-    le = np.empty_like(lattice.le_left)
-    cut = np.empty_like(le)
+    le = np.full_like(lattice.le_left, np.nan)
+    cut = np.full_like(le, np.nan)
     for surface in lattice.surfaces:
         strips = surface.strips
         f = lattice.cp_frac[strips, None]
         # Interpolate the clean chord vectors. Twist changes their direction.
-        start = surface.edge_le_chord
-        edge = surface.edge_te_chord - start
+        start = surface.edge_le_chord if surface.edge_le_chord is not None else surface.edge_le
+        end = surface.edge_te_chord if surface.edge_te_chord is not None else surface.edge_te
+        edge = end - start
         le[strips] = start[:-1] + f * np.diff(start, axis=0)
         cut[strips] = edge[:-1] + f * np.diff(edge, axis=0)
+    if np.isnan(cut).any():
+        raise ValueError("Some lattice strips belong to no surface slice; the section chords are not defined.")
     chord = np.sum(cut * lattice.chord_dir, axis=1)
     slope = np.sum(cut * lattice.normal, axis=1) / chord
     return le, chord, slope
