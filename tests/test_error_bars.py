@@ -297,17 +297,21 @@ def test_validate_bar_arguments(bad):
         numerical_error_bars(**{"geometry": _rectangular_wing_ar8(), **bad})
 
 
-def test_ground_bar_checks_size_before_automatic_chord_count(monkeypatch):
-    from ventorum.solvers.horseshoe import VortexLatticeSolver
+@pytest.mark.parametrize("override", [None, 16])
+def test_ground_bar_checks_size_before_automatic_chord_count(monkeypatch, override):
+    from ventorum.solvers import lattice_base
     from ventorum.utils import validation
 
     def unexpected(*args, **kwargs):
         pytest.fail("The ground probe ran before the mesh size check.")
 
     monkeypatch.setattr(validation, "_dense_matrix_limit", lambda: 100_000)
-    monkeypatch.setattr(VortexLatticeSolver, "resolve_n_chord", unexpected)
+    # The count resolver now checks all surfaces before it probes the gap.
+    monkeypatch.setattr(lattice_base, "ground_probe_lattice", unexpected)
+    wing = _rectangular_wing_ar8()
+    wing.n_panels = override
     with pytest.raises(vt.InputError, match="dense"):
-        numerical_error_bars(_rectangular_wing_ar8(), FlightCondition(h=1.0), SolverSettings(n_panels=16))
+        numerical_error_bars(wing, FlightCondition(h=1.0), SolverSettings(n_panels=16 if override is None else 4))
 
 
 @pytest.mark.parametrize("mixed", [False, True])

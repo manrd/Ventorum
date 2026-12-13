@@ -9,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from scipy.interpolate import BSpline, CubicSpline
 
 from ventorum.core.datatypes import Aircraft, ControlSurface, LiftingSurface, SolverSettings, WingSection
 from ventorum.geometry.lattice import build_lattice
@@ -87,6 +88,14 @@ def _arrays(value, path="lattice"):
     """Include nested arrays in surface slices, frames and geometry caches."""
     if isinstance(value, np.ndarray):
         yield path, value
+    elif isinstance(value, CubicSpline):
+        # Check the knots and polynomial coefficients. The spline also
+        # holds references to modules, which can contain cycles.
+        yield f"{path}.x", value.x
+        yield f"{path}.c", value.c
+    elif isinstance(value, BSpline):
+        yield f"{path}.t", value.t
+        yield f"{path}.c", value.c
     elif is_dataclass(value):
         for field in fields(value):
             yield from _arrays(getattr(value, field.name), f"{path}.{field.name}")

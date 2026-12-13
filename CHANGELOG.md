@@ -198,6 +198,31 @@ a minor version can change a public interface.
 - Warn below a chord Reynolds number of 1e5 in viscous section solves.
   Keep the warning for converged angles in `ventorum_airfoil_polar`.
   Give the measured convergence counts in the Ventorum-2D manual.
+- A clean section whose side ends just short of the chord (the lower side of a
+  cambered NACA section in the unturned frame) gets the same end mapping of the
+  mean line as a deflected flap; default 161-point designations do not change.
+- Keep the section angle and reference chord in the VLM mean line.
+  The zero-lift angle depends much less on the section point count.
+  Include the stored reference geometry in the lattice cache key.
+- Map each short side of a deflected section to the last panel edge.
+  Keep the forward part and hinge station fixed. This preserves the
+  flap drop and prevents a false slope reversal.
+- Sample both sides of a section on one grid and merge close stations.
+  Give the nose its own cubic on the resampled grid to limit oscillations
+  in the VLM mean-line height and slope.
+- Identify shared leg segments in gradients to avoid cancellation errors
+  on cambered wings.
+- Use at least 16 automatic chordwise panels for a VLM mean line.
+  Add a trust note when a smaller mesh can miss the camber moment.
+- Flag a control point shift that can change camber lift, flap effectiveness
+  or the aerodynamic centre on a chordwise lattice.
+- Clarify in the solver and compressibility guides that the penalty
+  starts above Mach 0.3. At the limit the rule gives no penalty.
+- Include profile drag in rate and height derivatives when it occurs
+  only at a stepped condition.
+- Check the effective lattice size before mesh construction. A large
+  unused spanwise default no longer prevents a small solve.
+
 - Reject unknown Ventorum-2D polar options before checking their values.
   Only the flap solver accepts the continuation step.
 - Accept `double` and `float` again as batch precision names for float64 and float32.

@@ -1005,25 +1005,31 @@ class TorchReference:
             row_k = torch.where(kink_panel, row_k, torch.zeros_like(row_k))
             eka = torch.where(kink_panel, cc["aft_edge"][row_k, 0], none)
             ekb = torch.where(kink_panel, cc["aft_edge"][row_k, 1], none)
-        if cd is not None:
-            # On a strip with mean-line camber offsets, the chordwise horseshoe
-            # legs curve along chord with the non-linear mean line. The legs of
-            # different panels on that edge do not share a common line, and only
-            # each panel's own leg contains its leg mid-point. Assign unique
-            # negative line ids to cambered panels so only each panel's own leg
-            # is masked on itself, matching the production near-field velocity.
-            c_mask = cd["camber_panel_mask"]
-            ea = torch.where(c_mask, -10 - 2 * pid, ea)
-            eb = torch.where(c_mask, -11 - 2 * pid, eb)
+        # A symmetric section has a mean line but no leg chain. Keep
+        # the common line of its straight legs, as in the production mesh.
         if chain_geom is not None:
-            # The aft segments of the chain legs (node to the next bound
-            # point) are curved like the forward ones: unique ids too.
-            if cc is None:
-                eka = torch.full((n_p,), -1, dtype=torch.int64, device=self.device)
-                ekb = eka.clone()
             on_chain = chain_geom[2]
-            eka = torch.where(on_chain, -(10 + 2 * n_p) - 2 * pid, eka)
-            ekb = torch.where(on_chain, -(11 + 2 * n_p) - 2 * pid, ekb)
+            if cc is not None:
+                # A hinge can split the two sides of an edge. Keep a
+                # separate id for each forward and aft chain segment.
+                ea = torch.where(on_chain, -10 - 2 * pid, ea)
+                eb = torch.where(on_chain, -11 - 2 * pid, eb)
+                eka = torch.where(on_chain, -(10 + 2 * n_p) - 2 * pid, eka)
+                ekb = torch.where(on_chain, -(11 + 2 * n_p) - 2 * pid, ekb)
+            else:
+                # Without hinges, adjacent strips share both segments at
+                # each chord station of their common edge. A segment induces
+                # zero velocity at its own midpoint for every node motion.
+                # Mask both copies there to avoid cancellation of large
+                # partials in float32 (see _horseshoe). Keep the forward
+                # and aft segments distinct, also at the last panel.
+                station = pid % n_chord
+                left = -10 - 2 * (ea * n_chord + station)
+                right = -10 - 2 * (eb * n_chord + station)
+                ea = torch.where(on_chain, left, ea)
+                eb = torch.where(on_chain, right, eb)
+                eka = torch.where(on_chain, left - 1, -1)
+                ekb = torch.where(on_chain, right - 1, -1)
         edge_l_panel, edge_r_panel = ea, eb
         src_kink = None
         if kink_geom is not None:

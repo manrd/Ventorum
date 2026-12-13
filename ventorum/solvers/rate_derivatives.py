@@ -70,7 +70,7 @@ class RateDerivativesResult:
     step : float
         Step of the nondimensional rates in the differences [-].
     drag_basis : str
-        ``"CD_total"`` if the sections have profile drag, else ``"CDi"``.
+        ``"CD_total"`` if the base or any stepped case has profile drag, else ``"CDi"``.
     b_ref : float
         Reference span of the nondimensional rates p b/(2V), r b/(2V) [m].
     c_ref : float
@@ -315,7 +315,7 @@ def rate_derivatives(
     if _base is not None:
         results.insert(0, _base)
     base = results[0]
-    use_cd_total = base.totals.CD_total is not None
+    use_cd_total = any(r.totals.CD_total is not None for r in results)
     coeffs = [_coefficients(r, use_cd_total) for r in results]
     body = np.empty((6, 3))
     for j in range(3):

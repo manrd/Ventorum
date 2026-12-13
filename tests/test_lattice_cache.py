@@ -38,6 +38,23 @@ def test_equal_geometry_reuses_the_lattice():
     assert a.kernel_cache is None
 
 
+def test_section_reference_changes_the_mean_line_cache_key():
+    """The same points can have a different reference origin [chord units]."""
+    from ventorum.airfoil.geometry import SectionReference
+
+    wing = _wing()
+    shape = airfoil("0012")
+    for sec in wing.sections:
+        sec.shape = shape
+    settings = vt.SolverSettings(n_chord=4)
+    first = vt.analyze(wing, settings=settings).details["lattice"]
+    shape.reference = SectionReference((0.0, 0.01), (1.0, 0.01))
+    second = vt.analyze(wing, settings=settings).details["lattice"]
+    assert second.cp is not first.cp
+    assert np.all(second.cp[:, 2] < first.cp[:, 2])
+    assert vt.analyze(wing, settings=settings).details["lattice"].cp is second.cp
+
+
 @pytest.fixture
 def shape_file():
     with tempfile.NamedTemporaryFile(suffix=".dat", delete=False) as stream:

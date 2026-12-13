@@ -44,21 +44,38 @@ The size checks use the physical memory of the machine as the limit
 For lattice and panel solvers the limit applies to one dense float64 influence
 matrix. Other solver arrays need additional memory.
 
-- The lattice settings check counts both halves of one symmetric surface.
-  For an automatic vortex-lattice mesh it uses the free-air default chordwise
-  count. Before assembly the solver checks the actual count on all surfaces,
-  including any increase for ground effect or controls. It also checks a cached lattice.
+- The lattice solver checks the sum of the panel counts before it builds
+  the mesh. Each surface uses its own spanwise count if given. Otherwise
+  it uses the settings count with any proportional scaling. The check
+  counts both halves of a symmetric surface and uses the selected
+  chordwise count. The solver also checks cached lattices before assembly.
 - The 3D panel solver uses the spanwise count of each surface to check the
   nominal mesh before it builds that surface. It checks the complete mesh
   before assembly, including tips and extra panels at controls.
 - The Fourier solver uses the surface `n_panels` when set, else the settings
   value. It checks the quadrature work matrices and sine tables before setup.
 
-The lattice cache reads a section file again when its resolved path,
-modification time or size changes. If a rewrite keeps all three values,
-call `ventorum.geometry.lattice_cache.clear()` before the next solve.
+The VLM uses a section mean line when every section of a surface has a
+shape and `n_chord` is at least 2. If one surface has shapes at all its
+sections or has a control, the automatic minimum is 16 chordwise panels
+for the whole aircraft. This includes symmetric sections with a flat
+mean line. At the same spanwise counts, 16 instead of the free-air
+default of 4 gives 4 times as many panels. The dense matrix needs about
+16 times as much memory. A smaller explicit count can give a poor
+pitching moment. Check the moment on a finer mesh. With one panel the
+VLM uses the section polar.
 
-- Scope: incompressible flow, Mach number below 0.3. With `FlightCondition.mach` from 0.3 to below 0.7, the vortex lattice applies the Prandtl-Glauert correction in the form of Goethert; the result is an estimate with the trust rating UNRELIABLE. A Mach number of 0.7 or more is refused with `ValidityError`. A speed above Mach 0.3 with `mach` None or 0 is outside the envelope too: `analyze` gives a warning and the trust score gives the same compressibility penalty as a stated Mach number. A stated Mach number that differs from `V_inf` divided by the ISA speed of sound at the flight-condition density (340.29 m/s at sea level) by more than 0.05 gives a warning and a trust note, and the trust score then gives the compressibility penalty of the larger of the two Mach numbers. With body rates (p, q, r), the onset speed at the surfaces is above `V_inf`; the trust score applies the same rule to the largest local onset speed (free stream and rotation, without the induced velocity) and gives a warning when its Mach number is above 0.3.
+The lattice keeps the section angle and uses the reference chord of the
+shape. The zero-lift angle now depends much less on the section point
+count. For a flap given as a shape, keep the reference of the clean
+section. The lattice maps each short side from the hinge to the last
+panel edge. This keeps the forward part fixed and preserves the flap
+drop. The lattice estimates the hinge station from the flap corner.
+Check the mean line if the outline has lost this corner.
+The lattice cache checks the coordinates and the stored
+reference geometry. It checks the contents of a section file on each read.
+
+- With a positive `FlightCondition.mach` the VLM applies the Prandtl-Glauert correction in the form of Goethert in free air. The compressibility penalty starts above 0.3. At Mach 0.3 the rule gives no penalty. Above 0.3 and below 0.7 the VLM gives an estimate outside the valid range. The rating is normally UNRELIABLE. Just above the limit the score can round to 0.40 (LOW). A Mach number of 0.7 or more is refused with `ValidityError`. A speed above Mach 0.3 with `mach` None or 0 is outside the envelope too: `analyze` gives a warning and the trust score gives the same compressibility penalty as a stated Mach number. A stated Mach number that differs from `V_inf` divided by the ISA speed of sound at the flight-condition density (340.29 m/s at sea level) by more than 0.05 gives a warning and a trust note, and the trust score then gives the compressibility penalty of the larger of the two Mach numbers. With body rates (p, q, r), the onset speed at the surfaces is above `V_inf`; the trust score applies the same rule to the largest local onset speed (free stream and rotation, without the induced velocity) and gives a warning when its Mach number is above 0.3.
 - Attached flow. Results after stall are not reliable.
 - Ventorum-2D reports surface pressure lift as `Cl` at all heights. Use this field for both terms of a ground-effect increment. `Cl_circulation` gives the separate circulation lift.
 - For viscous sections, check convergence at each angle. Below a chord Reynolds number of 1e5 the solver gives a warning. A trip at the leading edge can prevent convergence. See the [measured range](../theory/ventorum_2d.md#convergence-by-chord-reynolds-number).

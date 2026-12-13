@@ -202,13 +202,12 @@ def test_flap_and_aileron_on_6409():
 # wing with a flap do not have an edge where the fix applies, so the
 # results stay the same. rtol 1e-10 and an absolute floor of 1e-12 accept
 # other BLAS builds (CI).
-# The clean cambered values come from the lattice with the blended camber
-# offset at folds and the mean-surface node on the last panel's legs.
+# The clean cambered values use the smooth mean line in the reference frame.
 _STORED = {
-    "clean_2412": ("2412", (), (0.33640884030827095, 0.004677109685232716, -0.12815500732586582,
-                                4.028020043991498e-19, 9.486449403165572e-18, -1.6054059379433887e-20)),
-    "clean_6409": ("6409", (), (0.6611982936074127, 0.018187794679258042, -0.3007990358655166,
-                                0.0, 9.94378112227159e-18, -2.881666780983468e-18)),
+    "clean_2412": ("2412", (), (0.3344556066165876, 0.0046235159416986955, -0.12837040226555546,
+                                -4.028020043991498e-19, 2.2749069257240066e-18, 2.3283303116834397e-19)),
+    "clean_6409": ("6409", (), (0.677072950636956, 0.019066573024321617, -0.30539497779156183,
+                                -1.2084060131974492e-18, 1.7116331657636917e-17, 1.128455322382872e-18)),
     "flap_0012": ("0012", ("flap",), (0.3021835647263291, 0.0047381579972962055, -0.10544650849510419,
                                       -8.732621579747192e-20, -1.3333474064076837e-18, 2.858246416027368e-20)),
     "flap_aileron_0012": ("0012", ("flap", "aileron"),
@@ -219,7 +218,7 @@ _STORED = {
 
 @pytest.mark.parametrize("case", sorted(_STORED))
 def test_unaffected_cases_keep_their_results(case):
-    """Clean cambered wings and flapped symmetric wings give the results of the code before the change."""
+    """Check the stored loads of clean cambered wings and flapped symmetric wings."""
     shape, names, expected = _STORED[case]
     controls = [{"flap": _flap, "aileron": _aileron}[n]() for n in names]
     t = _totals(shape, 24, controls)

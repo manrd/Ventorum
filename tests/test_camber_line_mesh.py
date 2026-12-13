@@ -13,8 +13,10 @@ from ventorum.aero import vortex
 from ventorum.aero.system import GroundPlane, build_sources, make_unknown_map
 from ventorum.airfoil import airfoil
 from ventorum.core.errors import InputError
-from ventorum.core.datatypes import Aircraft, FlightCondition, LiftingSurface, LinearAirfoil, SolverSettings, WingSection
-from ventorum.geometry.lattice import build_lattice
+from ventorum.core.datatypes import (
+    Aircraft, ControlSurface, FlightCondition, LiftingSurface, LinearAirfoil, SolverSettings, WingSection,
+)
+from ventorum.geometry.lattice import _MeanLine, build_lattice
 from ventorum.geometry.transform import rotation_matrix, transform_lattice
 from ventorum.solvers.core import assemble_vlm
 from ventorum.solvers.horseshoe import VortexLatticeSolver
@@ -84,20 +86,322 @@ def test_invalid_shape_on_a_partly_shaped_surface_is_refused():
         build_lattice(ac, SolverSettings(n_panels=4), n_chord=1)
 
 
+def test_flap_shape_keeps_the_clean_chord():
+    """A flap given in the points keeps its drop [m] and its lift."""
+    shape = airfoil("0012").with_flap(0.75, 5.0)
+    shaped = _solve(_aircraft(shape), alpha=0.0, n_span=6, n_chord=16)
+    controlled = _aircraft("0012")
+    controlled.surfaces[0].controls = [ControlSurface(hinge_x_c=0.75, deflection=np.radians(5.0))]
+    separate = _solve(controlled, alpha=0.0, n_span=6, n_chord=16)
+    drop = -0.25 * np.sin(np.radians(5.0))
+    np.testing.assert_allclose(shaped.details["lattice"].a_te[:, 2], drop, atol=1e-12)
+    assert shaped.totals.CL == pytest.approx(separate.totals.CL, rel=0.05)
+
+
+@pytest.mark.parametrize("angle_deg", [20.0, -20.0, 0.5, -0.5])
+def test_flap_shape_keeps_forward_stations_and_hinge(angle_deg):
+    """Map each short side from the hinge to the panel edge [chord units]."""
+    hinge = 0.75
+    # The cosine grid with 78 intervals has a station at the hinge.
+    shape = airfoil("0012").with_flap(hinge, angle_deg, n_panels=156)
+    section = shape.to_unit_chord()
+    line = _MeanLine(shape)
+    assert np.min(abs(line.x - hinge)) < 1e-15
+    forward = line.x <= hinge + 1e-15
+    np.testing.assert_allclose(line.z[forward], section.camber(line.x[forward]), rtol=0, atol=1e-14)
+    # The small deflections shorten just one side. Check both signs.
+    sides = (section.upper(), section.lower())
+    assert sum(side[-1, 0] < 1.0 for side in sides) == (1 if abs(angle_deg) < 1 else 2)
+    aft = line.x[~forward]
+    expected = np.zeros_like(aft)
+    for side in sides:
+        end = min(side[-1, 0], 1.0)
+        station = hinge + (aft - hinge) * (end - hinge) / (1.0 - hinge)
+        expected += 0.5 * np.interp(station, side[:, 0], side[:, 1])
+    np.testing.assert_allclose(line.z[~forward], expected, rtol=0, atol=1e-14)
+
+
+def test_short_side_without_a_flap_reference():
+    """Keep the sampled profile up to the last station before a short end."""
+    # Only the lower side ends short. The trailing-edge midpoint is at (1, 0).
+    x = np.linspace(0.0, 1.0, 41)
+    upper = np.column_stack((1.02 * x, 0.08 * x * (1.0 - x) + 0.02 * x))
+    lower = np.column_stack((0.98 * x, -0.08 * x * (1.0 - x) - 0.02 * x))
+    shape = airfoil(np.vstack((upper[::-1], lower[1:])))
+    line = _MeanLine(shape)
+    fixed = line.x < lower[-1, 0]
+    np.testing.assert_allclose(line.z[fixed], shape.camber(line.x[fixed]), rtol=0, atol=1e-14)
+    # A flat clamp repeats the last lower ordinate on several stations.
+    z_lower = 2.0 * line.z - np.interp(line.x, *upper.T)
+    assert np.all(np.diff(z_lower[~fixed]) > 0.0)
+    assert z_lower[-1] == pytest.approx(lower[-1, 1], rel=0, abs=1e-14)
+
+
+@pytest.mark.parametrize("name, count", [("3412", 161), ("4412", 321), ("6409", 321)])
+def test_smooth_camber_is_not_a_flap_corner(name, count):
+    """Keep the forward samples of a clean section with a slanted base."""
+    shape = airfoil(name, n_points=count)
+    section = shape.to_unit_chord()
+    line = _MeanLine(shape)
+    short = min(section.coords[0, 0], section.coords[-1, 0])
+    if count == 321:
+        assert line.x[-2] > short
+    x = line.x[line.x < short]
+    np.testing.assert_allclose(line.at(x), section.camber(x), rtol=0, atol=1e-14)
+
+
+def test_inclined_plate_has_no_interior_hinge():
+    """Both straight sides of a tilted plate start at the leading edge."""
+    angle = np.radians(3.0)
+    x = np.linspace(0.0, 1.0, 21)
+    z = -x * np.sin(angle)
+    x *= np.cos(angle)
+    plate = np.column_stack((np.r_[x[::-1], x[1:]], np.r_[z[::-1] + 0.002 * x[::-1], z[1:] - 0.002 * x[1:]]))
+    line = _MeanLine(plate)
+    np.testing.assert_allclose(line.at(x, derivative=True), -np.sin(angle), rtol=0, atol=1e-14)
+
+
+@pytest.mark.parametrize("angle", [20.0, -20.0])
+def test_flap_points_without_reference_keep_the_end_slope(angle):
+    """A section file keeps the flap corner but loses the clean chord."""
+    points = airfoil("0012").with_flap(0.75, angle).coords
+    section = airfoil(points).to_unit_chord()
+    line = _MeanLine(points)
+    before = line.x < 0.75
+    np.testing.assert_allclose(line.z[before], section.camber(line.x[before]), rtol=0, atol=1e-14)
+    assert np.all(angle * line.at(np.linspace(0.9, 1.0, 101), derivative=True) < 0.0)
+
+
+@pytest.mark.parametrize("name, hinge, angle", [("4412", 0.75, 20.0), ("2412", 0.7, 10.0)])
+def test_cambered_flap_mapping_starts_at_the_fixed_corner(name, hinge, angle):
+    """Check the fixed corner of a cambered section at a deflection [deg]."""
+    shape = airfoil(name).with_flap(hinge, angle)
+    origin, scale = shape.unit_chord_map()
+    h = (hinge - origin[0]) / scale
+    section = shape.to_unit_chord()
+    line = _MeanLine(shape)
+    aft = line.x > h
+    expected = np.zeros_like(line.x[aft])
+    for side in (section.upper(), section.lower()):
+        x, z = side.T
+        # The cut can cross the hinge between two points. Keep that
+        # ordinate fixed before moving the stations behind it.
+        mapped = np.interp(x[x > h], [h, x[-1]], [h, 1.0])
+        height = np.r_[np.interp(h, x, z), z[x > h]]
+        expected += 0.5 * np.interp(line.x[aft], np.r_[h, mapped], height)
+    np.testing.assert_allclose(line.z[aft], expected, rtol=0, atol=1e-14)
+
+
+def test_flap_on_a_shared_grid_keeps_the_fixed_stations():
+    """A common grid stretches only behind its hinge [chord units]."""
+    shape = airfoil("0012", n_points=21, spacing="uniform")
+    shape.reference = shape.reference_geometry()
+    x, z = shape.coords.T
+    aft = x > 0.6
+    angle = np.radians(20.0)
+    z[aft] -= (x[aft] - 0.6) * np.sin(angle)
+    x[aft] = 0.6 + (x[aft] - 0.6) * np.cos(angle)
+    line = _MeanLine(shape)
+    np.testing.assert_allclose(line.x, np.linspace(0.0, 1.0, 11), rtol=0, atol=1e-14)
+    np.testing.assert_allclose(line.z, -np.maximum(line.x - 0.6, 0.0) * np.sin(angle),
+                               rtol=0, atol=1e-14)
+
+
+@pytest.mark.parametrize("angle_deg", [10.0, 20.0])
+@pytest.mark.parametrize("spacing", ["uniform", "cosine"])
+@pytest.mark.parametrize("n_chord", [16, 32])
+def test_flap_shape_at_large_deflection(angle_deg, spacing, n_chord):
+    """Check the drop [m], lift and slope through the last panel of a 1 m chord."""
+    angle = np.radians(angle_deg)
+    shape = airfoil("0012").with_flap(0.75, angle_deg)
+    controlled = _aircraft("0012")
+    controlled.surfaces[0].controls = [ControlSurface(hinge_x_c=0.75, deflection=angle)]
+    settings = SolverSettings(n_panels=6, n_chord=n_chord, chord_spacing=spacing)
+    cond = FlightCondition(V_inf=30.0, alpha=0.0)
+    solver = VortexLatticeSolver()
+    shaped = solver.solve(_aircraft(shape), cond, settings)
+    # Use a fixed reference with a node at 0.75 chord for both spacings.
+    # Moving a coarse cosine node onto the hinge changes the control load.
+    reference = SolverSettings(n_panels=6, n_chord=48, chord_spacing=spacing)
+    separate = solver.solve(controlled, cond, reference)
+    np.testing.assert_allclose(shaped.details["lattice"].a_te[:, 2], -0.25 * np.sin(angle), atol=1e-12)
+    # The shaped section samples a smooth geometric bend. The control
+    # rotates the flap panels and their normals at a sharp hinge. The
+    # extra slope ahead of the hinge can raise lift. The mesh can also
+    # reverse the difference. Allow 0.3 percentage points above 3.2 %.
+    assert shaped.totals.CL == pytest.approx(separate.totals.CL, rel=0.035)
+    slope = _MeanLine(shape).at(np.linspace(0.9, 1.0, 101), derivative=True)
+    assert np.all(slope < 0.0)
+    # Also compare equal counts on the aligned grid and the refined grid.
+    if spacing == "uniform" or n_chord == 32:
+        same_count = solver.solve(controlled, cond, settings)
+        # Allow 0.35 percentage points above the measured 1.65 %.
+        assert shaped.totals.CL == pytest.approx(same_count.totals.CL, rel=0.02)
+
+
+@pytest.mark.parametrize("digits", [None, 6, 5, 4])
+def test_naca_nose_stays_close_to_the_section(digits):
+    """Check the height [chord units] and the first cosine panel slope [-]."""
+    points = airfoil("2412", n_points=161).coords
+    if digits is not None:
+        points = np.round(points, digits)
+    section = airfoil(points).to_unit_chord()
+    x = 0.0003
+    assert abs(_MeanLine(points).at(x) - section.camber(x)) < 5e-4
+    lat = build_lattice(_aircraft(points), SolverSettings(n_panels=2), n_chord=32, chord_spacing="cosine")
+    cp = lat.cp[0, 0]
+    # Both surfaces are locally linear here. Check against the polygon itself.
+    slope = (section.camber(cp + 1e-6) - section.camber(cp - 1e-6)) / 2e-6
+    assert abs(-lat.normal_bc[0, 0] / lat.normal_bc[0, 2] - slope) < 0.15
+
+
+def test_merge_close_mean_line_stations():
+    """Two stations half a millionth of a chord apart must give one knot."""
+    x = np.insert(np.linspace(0.0, 1.0, 21), 11, 0.5000005)
+    z = x * (1.0 - x)
+    points = np.column_stack((np.r_[x[::-1], x[1:]], np.r_[0.20 * z[::-1], 0.12 * z[1:]]))
+    line = _MeanLine(points)
+    assert np.min(np.diff(line.x)) >= 1e-6
+    assert len(line.x) == len(x) - 1
+    np.testing.assert_allclose(line.at(x, derivative=True), 0.16 * (1.0 - 2.0 * x), rtol=0, atol=1e-13)
+
+
+@pytest.mark.parametrize("n_points", [81, 161, 321])
+@pytest.mark.parametrize("name", ["2412", "4412", "6409", "23012"])
+def test_naca_thin_airfoil_integrals(name, n_points):
+    """Compare zero-lift angle [rad] and quarter-chord moment coefficient [-].
+
+    Integrate the NACA slopes with the thin-airfoil weights of Katz and
+    Plotkin (2001). NACA applies thickness normal to the mean line.
+    Allow 0.1 deg for the vertical mean of the sampled sections.
+    """
+    from scipy.integrate import simpson
+
+    from ventorum.airfoil import naca4_camber, naca5_camber
+
+    theta = np.linspace(0.0, np.pi, 16385)
+    x = 0.5 * (1.0 - np.cos(theta))
+    if len(name) == 5:
+        _, slope = naca5_camber(x, name)
+    else:
+        _, slope = naca4_camber(x, int(name[0]) / 100.0, 0.4)
+    alpha = simpson(slope * (1.0 - np.cos(theta)), x=theta) / np.pi
+    moment_weight = 0.5 * (np.cos(2.0 * theta) - np.cos(theta))
+    moment = simpson(slope * moment_weight, x=theta)
+    line = _MeanLine(airfoil(name, n_points=n_points))
+    assert abs(line.alpha_l0() - alpha) < np.radians(0.1)
+    actual = simpson(line.at(x, derivative=True) * moment_weight, x=theta)
+    # One limit for all sections and point counts: the sampled mean line is
+    # the vertical mean of the two surfaces, while NACA applies thickness
+    # normal to the mean line, which moves Cm by up to 1.96e-3 here (23012 at
+    # 81 points); 2.5e-3 keeps a margin without fitting one sampling.
+    assert abs(actual - moment) < 2.5e-3
+
+
+def test_section_point_count_does_not_turn_the_wing():
+    """Changing the nose station must not reset the section incidence [rad]."""
+    angles = [_MeanLine(airfoil("23012", n_points=n)).alpha_l0() for n in (41, 81, 161, 321)]
+    assert np.ptp(angles) < np.radians(0.1)
+
+
+@pytest.mark.parametrize("near_pair", [False, True])
+def test_parabolic_mean_line_slope(near_pair):
+    """Recover the parabola and its derivative even at nearly equal stations."""
+    x = np.linspace(0.0, 1.0, 21)
+    upper = x[::-1].copy()
+    if near_pair:
+        upper[1:-1] = np.nextafter(upper[1:-1], 1.0)
+    # The vertical thickness cancels from the mean.
+    points = np.vstack((np.column_stack((upper, 0.20 * upper * (1.0 - upper))),
+                        np.column_stack((x[1:], 0.12 * x[1:] * (1.0 - x[1:])))))
+    line = _MeanLine(points)
+    assert len(line.x) == len(x)
+    xi = np.linspace(0.0, 1.0, 81)
+    np.testing.assert_allclose(line.at(xi), 0.16 * xi * (1.0 - xi), rtol=0, atol=1e-14)
+    np.testing.assert_allclose(line.at(xi, derivative=True), 0.16 * (1.0 - 2.0 * xi), rtol=0, atol=1e-13)
+    # Thin-airfoil theory gives alpha_L0 = -2 times the maximum camber [rad].
+    assert line.alpha_l0() == pytest.approx(-0.08, abs=1e-13, rel=0)
+
+
+@pytest.mark.parametrize("shape", ["23012", "0012"])
+@pytest.mark.parametrize("h", [None, 0.6])
+def test_automatic_count_resolves_mean_line(shape, h):
+    auto = _solve(_aircraft(shape), h=h, n_chord=None, n_span=5)
+    fixed = _solve(_aircraft(shape), h=h, n_chord=16, n_span=5)
+    assert auto.details["lattice"].n_chord == 16
+    assert auto.totals.Cm == fixed.totals.Cm
+    assert not any("camber moment" in note for note in auto.totals.trust.warnings)
+    coarse = _solve(_aircraft(shape), h=h, n_chord=4, n_span=5)
+    assert coarse.details["lattice"].n_chord == 4
+    assert any("camber moment" in note and "16" in note for note in coarse.totals.trust.warnings)
+    partial = _aircraft(shape)
+    partial.surfaces[0].sections[1].shape = None
+    assert _solve(partial, h=h, n_chord=None, n_span=5).details["lattice"].n_chord == 4
+
+
+@pytest.mark.parametrize("kind", ["mean line", "control", "plain"])
+@pytest.mark.parametrize("ratio", [0.9, 0.95, 1.05, 1.1])
+def test_control_point_shift_note(kind, ratio):
+    ac = _aircraft("4412" if kind == "mean line" else None, polar=LinearAirfoil(a0=ratio * 2 * np.pi))
+    if kind == "control":
+        ac.surfaces[0].controls = [ControlSurface(hinge_x_c=0.75)]
+    for n in (1, 4):
+        result = _solve(ac, n_chord=n, n_span=5)
+        notes = [m for m in result.totals.trust.warnings if "CLAF" in m]
+        expected = kind != "plain" and n > 1 and (ratio < 0.95 or ratio > 1.05)
+        assert len(notes) == int(expected)
+        if expected:
+            assert "wing" in notes[0] and "control point" in notes[0]
+        assert result.details["lattice"].cp[0, 0] == pytest.approx((0.25 + 0.5 * ratio) / n)
+
+
+def test_control_point_shift_note_checks_each_surface():
+    ac = _aircraft(None, polar=LinearAirfoil(a0=1.2 * 2 * np.pi))
+    tail = _aircraft("0012").surfaces[0]
+    tail.name = "tail"
+    tail.position = np.array([3.0, 0.0, 0.5])
+    ac.surfaces.append(tail)
+    result = _solve(ac, n_span=4)
+    assert not any("CLAF" in note for note in result.totals.trust.warnings)
+    tail.sections[0].airfoil = LinearAirfoil(a0=0.8 * 2 * np.pi)
+    notes = _solve(ac, n_span=4).totals.trust.warnings
+    assert any("CLAF" in note and "tail" in note for note in notes)
+
+
+def _reference_mean_line(name):
+    """Compute the NACA mean [chord units] with a separate nose interval."""
+    from scipy.interpolate import CubicSpline
+
+    section = airfoil(name).to_unit_chord()
+    x = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, section.n_points // 2 + 1)))
+    upper, lower = section.upper(), section.lower()
+    zu = np.interp(x, upper[:, 0], upper[:, 1])
+    zl = np.interp(x, lower[:, 0], lower[:, 1])
+    z = 0.5 * (zu + zl)
+    curve = CubicSpline(x[1:], z[1:])
+
+    def height(xi):
+        # Match the value and the first two derivatives at the first interior station.
+        xi = np.clip(xi, 0.0, 1.0)
+        return curve(xi) + (z[0] - curve(0.0)) * np.maximum(1.0 - xi / x[1], 0.0) ** 3
+
+    return height
+
+
 def test_points_on_mean_surface():
     lat = build_lattice(_aircraft(), SolverSettings(n_panels=4), n_chord=7)
-    shape = airfoil("4412").normalized()
+    camber = _reference_mean_line("4412")
     for name in ("a", "b", "cp", "a_te", "b_te"):
         p = getattr(lat, name)
-        np.testing.assert_allclose(p[:, 2], shape.camber(p[:, 0]), rtol=0, atol=2e-15)
+        np.testing.assert_allclose(p[:, 2], camber(p[:, 0]), rtol=0, atol=2e-15)
     assert np.max(lat.a[:, 2]) > 0.03
 
 
 def test_normals_of_mean_surface():
     lat = build_lattice(_aircraft(), SolverSettings(n_panels=4), n_chord=7)
-    shape = airfoil("4412").normalized()
+    camber = _reference_mean_line("4412")
     x = lat.cp[:, 0]
-    slope = (shape.camber(x + 1e-7) - shape.camber(x - 1e-7)) / 2e-7
+    slope = (camber(x + 1e-7) - camber(x - 1e-7)) / 2e-7
     tangent = np.column_stack([np.ones_like(x), np.zeros_like(x), slope])
     np.testing.assert_allclose(np.sum(lat.normal_bc * tangent, axis=1), 0, atol=1e-9)
     np.testing.assert_allclose(lat.normal_bc[:, 1], 0, atol=1e-15)
@@ -234,9 +538,9 @@ def test_high_aspect_ratio_moment_against_2d(h):
     from ventorum.reference.cambered_plate import cambered_plate
 
     alpha = np.radians(5.0)
-    shape = airfoil("2402").normalized()
-    slope = lambda x: (shape.camber(x + 1e-7) - shape.camber(x - 1e-7)) / 2e-7  # noqa: E731
-    plate = cambered_plate(shape.camber, slope, alpha=alpha, h=h, n_panels=16)["Cm"]
+    camber = _reference_mean_line("2402")
+    slope = lambda x: (camber(x + 1e-7) - camber(x - 1e-7)) / 2e-7  # noqa: E731
+    plate = cambered_plate(camber, slope, alpha=alpha, h=h, n_panels=16)["Cm"]
     panel2d = float(solve_inviscid(airfoil("2402").coords, 5.0, height=h, backend="numpy").Cm)
     cm = {}
     for ar, n_span in ((20, 42), (40, 60), (80, 85)):
@@ -288,9 +592,9 @@ def test_cm0_not_counted_twice():
     assert a.totals.Cm == b.totals.Cm
     from ventorum.reference.cambered_plate import cambered_plate
 
-    shape = airfoil("4412").normalized()
-    slope = lambda x: (shape.camber(x + 1e-7) - shape.camber(x - 1e-7)) / 2e-7  # noqa: E731
-    ref = cambered_plate(shape.camber, slope, alpha=-0.07, n_panels=128)
+    camber = _reference_mean_line("4412")
+    slope = lambda x: (camber(x + 1e-7) - camber(x - 1e-7)) / 2e-7  # noqa: E731
+    ref = cambered_plate(camber, slope, alpha=-0.07, n_panels=128)
     assert abs(a.totals.Cm - ref["Cm"]) < 0.01
 
 
@@ -412,19 +716,19 @@ def test_span_varying_mean_lines():
     ac.surfaces[0].sections[1].shape = "4412"
     ac.surfaces[0].sections[1].chord = 0.7
     lat = build_lattice(ac, SolverSettings(n_panels=5), n_chord=5)
-    lo, hi = airfoil("2412").normalized(), airfoil("4412").normalized()
+    lo, hi = _reference_mean_line("2412"), _reference_mean_line("4412")
     for name in ("a", "b", "cp", "a_te", "b_te"):
         p = getattr(lat, name)
         eta = np.abs(p[:, 1]) / ac.surfaces[0].semi_span
         chord = 1.0 - 0.3 * eta
         xi = p[:, 0] / chord
-        expected = chord * ((1.0 - eta) * lo.camber(xi) + eta * hi.camber(xi))
+        expected = chord * ((1.0 - eta) * lo(xi) + eta * hi(xi))
         np.testing.assert_allclose(p[:, 2], expected, rtol=0, atol=2e-15)
     p = lat.cp
     eta = np.abs(p[:, 1]) / ac.surfaces[0].semi_span
     xi = p[:, 0] / (1.0 - 0.3 * eta)
-    slope = ((1 - eta) * (lo.camber(xi + 1e-7) - lo.camber(xi - 1e-7))
-             + eta * (hi.camber(xi + 1e-7) - hi.camber(xi - 1e-7))) / 2e-7
+    slope = ((1 - eta) * (lo(xi + 1e-7) - lo(xi - 1e-7))
+             + eta * (hi(xi + 1e-7) - hi(xi - 1e-7))) / 2e-7
     tangent = np.column_stack([np.ones(len(p)), np.zeros(len(p)), slope])
     np.testing.assert_allclose(np.sum(lat.normal_bc * tangent, axis=1), 0.0, atol=1e-9)
 
@@ -469,7 +773,7 @@ def test_displaced_chord_scales_camber_height():
     chord_vec = (1 - f) * (flat.te_left[s] - flat.le_left[s]) + f * (flat.te_right[s] - flat.le_right[s])
     chord = np.linalg.norm(chord_vec, axis=1)
     xi = (np.tile(np.arange(5), flat.n_strips) + 0.75) / 5.0
-    z = airfoil("4412").normalized().camber(xi)
+    z = _reference_mean_line("4412")(xi)
     expected = chord[:, None] * z[:, None] * flat.normal[s]
     np.testing.assert_allclose(shaped.cp - flat.cp, expected, rtol=1e-12, atol=1e-14)
 
@@ -483,10 +787,10 @@ def test_mean_line_moment_at_exact_zero_lift():
     alpha = brentq(lambda a: _solve(ac, alpha=a).totals.CL, -0.15, 0.0, xtol=1e-14)
     wing = _solve(ac, alpha=alpha).totals
     assert abs(wing.CL) < 1e-12
-    shape = airfoil("4412").normalized()
-    slope = lambda x: (shape.camber(x + 1e-7) - shape.camber(x - 1e-7)) / 2e-7  # noqa: E731
-    alpha2d = brentq(lambda a: cambered_plate(shape.camber, slope, alpha=a, n_panels=128)["CL"], -0.15, 0.0)
-    section = cambered_plate(shape.camber, slope, alpha=alpha2d, n_panels=128)
+    camber = _reference_mean_line("4412")
+    slope = lambda x: (camber(x + 1e-7) - camber(x - 1e-7)) / 2e-7  # noqa: E731
+    alpha2d = brentq(lambda a: cambered_plate(camber, slope, alpha=a, n_panels=128)["CL"], -0.15, 0.0)
+    section = cambered_plate(camber, slope, alpha=alpha2d, n_panels=128)
     assert abs(section["CL"]) < 1e-10
     assert abs(wing.Cm - section["Cm"]) < 0.01
 
@@ -509,7 +813,7 @@ def test_joined_edges_use_mean_camber_offset():
     oa = np.arange(outer.strips.start * 5, (outer.strips.start + 1) * 5)
     np.testing.assert_array_equal(lat.b[ib], lat.a[oa])
     x = lat.b[ib, 0]
-    z = 0.5 * (airfoil("2412").normalized().camber(x) + airfoil("4412").normalized().camber(x))
+    z = 0.5 * (_reference_mean_line("2412")(x) + _reference_mean_line("4412")(x))
     np.testing.assert_allclose(lat.b[ib, 2], z, rtol=0, atol=2e-15)
     assert any("camber offsets" in text and "inner" in text and "outer" in text for text in lat.join_warnings)
     transformed = transform_lattice(lat, rotation=rotation_matrix(roll=0.1, pitch=0.2))
@@ -686,7 +990,7 @@ def test_joined_fallback_edge_contributes_zero_offset():
     ib = np.arange((inner.strips.stop - 1) * 5, inner.strips.stop * 5)
     oa = np.arange(outer.strips.start * 5, (outer.strips.start + 1) * 5)
     np.testing.assert_array_equal(lat.b[ib], lat.a[oa])
-    np.testing.assert_allclose(lat.b[ib, 2], 0.5 * airfoil("4412").normalized().camber(lat.b[ib, 0]),
+    np.testing.assert_allclose(lat.b[ib, 2], 0.5 * _reference_mean_line("4412")(lat.b[ib, 0]),
                                rtol=0, atol=2e-15)
     assert not np.any(lat.geometric_camber[inner.strips])
 
@@ -707,8 +1011,8 @@ def test_three_joined_edges_each_contribute_once():
     np.testing.assert_array_equal(root_right, root_left)
     np.testing.assert_array_equal(root_right, root_fin)
     x = root_right[:, 0]
-    expected_z = (airfoil("2412").normalized().camber(x) + airfoil("4412").normalized().camber(x)) / 3.0
-    expected_y = -airfoil("3412").normalized().camber(x) / 3.0
+    expected_z = (_reference_mean_line("2412")(x) + _reference_mean_line("4412")(x)) / 3.0
+    expected_y = -_reference_mean_line("3412")(x) / 3.0
     np.testing.assert_allclose(root_right[:, 2], expected_z, rtol=0, atol=2e-15)
     np.testing.assert_allclose(root_right[:, 1], expected_y, rtol=0, atol=2e-15)
 
@@ -718,7 +1022,7 @@ def test_claf_normals_follow_clamped_mean_line_outside_chord():
     lat = build_lattice(ac, SolverSettings(n_panels=4), n_chord=5)
     outside = lat.cp[:, 0] > 1.0
     assert np.any(outside)
-    z = airfoil("4412").normalized().camber(lat.cp[outside, 0])
+    z = _reference_mean_line("4412")(lat.cp[outside, 0])
     np.testing.assert_allclose(lat.cp[outside, 2], z, rtol=0, atol=2e-15)
     np.testing.assert_allclose(lat.normal_bc[outside], lat.normal[lat.panel_strip[outside]], rtol=0, atol=2e-15)
 
@@ -835,7 +1139,7 @@ def test_mean_surface_does_not_depend_on_the_mesh():
         coarse = build_lattice(ac, SolverSettings(n_panels=8, spacing="uniform"), n_chord=4)
         fine = build_lattice(ac, SolverSettings(n_panels=16, spacing="uniform"), n_chord=4)
     # The blend reaches past the first node of the coarse mesh.
-    length = 3.0 * np.radians(30.0) * float(np.max(np.abs(airfoil("6409").normalized().camber(np.linspace(0, 1, 401)))))
+    length = 3.0 * np.radians(30.0) * float(np.max(np.abs(_reference_mean_line("6409")(np.linspace(0, 1, 401)))))
     assert coarse.width[coarse.n_strips // 2] < length
     le_c = coarse.surfaces[0].edge_le
     le_f = fine.surfaces[0].edge_le[::2]
@@ -859,10 +1163,10 @@ def test_last_panel_legs_pass_through_the_control_point_station():
     """The legs of the last panel pass through the mean-surface node at the chord fraction of its control point."""
     lat = build_lattice(_aircraft("6409"), SolverSettings(n_panels=6, spacing="uniform"), n_chord=4)
     last = np.arange(lat.n_strips) * lat.n_chord + lat.n_chord - 1
-    shape = airfoil("6409").normalized()
+    camber = _reference_mean_line("6409")
     np.testing.assert_allclose(lat.a_kink[last, 0], 0.875 + 0.0625, rtol=0, atol=1e-15)
-    np.testing.assert_allclose(lat.a_kink[last, 2], shape.camber(lat.a_kink[last, 0]), rtol=0, atol=2e-15)
-    np.testing.assert_allclose(lat.b_kink[last, 2], shape.camber(lat.b_kink[last, 0]), rtol=0, atol=2e-15)
+    np.testing.assert_allclose(lat.a_kink[last, 2], camber(lat.a_kink[last, 0]), rtol=0, atol=2e-15)
+    np.testing.assert_allclose(lat.b_kink[last, 2], camber(lat.b_kink[last, 0]), rtol=0, atol=2e-15)
     # The control point (CLAF = 1) lies on the straight line between the two leg nodes.
     f = lat.cp_frac[:, None]
     np.testing.assert_allclose(lat.cp[last], lat.a_kink[last] + f * (lat.b_kink[last] - lat.a_kink[last]),

@@ -42,13 +42,13 @@ _SPANS = (16, 24, 48, 80)
 #: from 0 to 0.5 semi-span, 10 deg) and 0.06 % (zero deflection).
 _SPREAD_TOL = 0.01
 
-# CL of the code before the change at 16, 24, 48 and 80 spanwise panels:
+# CL with the smooth mean line at 16, 24, 48 and 80 spanwise panels:
 # NACA 2412 wing, flap from 0 to 0.5 semi-span with the hinge on a node
 # (0.75 chord), 10 deg, alpha 2 deg, CPU. rtol 1e-10 accepts other BLAS builds.
-_ON_NODE_CL = (0.5812785870574789, 0.5860239408085428, 0.5862462400739522, 0.5860191892387581)
-# CL, CDi, Cm, CY, Cl, Cn of the clean NACA 2412 wing (24 panels) before the change.
-_CLEAN = (0.33640884030827095, 0.004677109685232716, -0.12815500732586582,
-          4.028020043991498e-19, 9.486449403165572e-18, -1.6054059379433887e-20)
+_ON_NODE_CL = (0.5793260389765987, 0.5840725719043316, 0.5842949150341464, 0.5840682253638392)
+# CL, CDi, Cm, CY, Cl, Cn of the clean NACA 2412 wing (24 panels) with the smooth mean line.
+_CLEAN = (0.3344556066165876, 0.0046235159416986955, -0.12837040226555546,
+          -4.028020043991498e-19, 2.2749069257240066e-18, 2.3283303116834397e-19)
 
 
 @pytest.fixture(autouse=True)
@@ -114,9 +114,12 @@ def test_off_node_hinge_follows_on_node_hinge():
     # The spread of CL (2 %) comes from the flap side edges, which do not
     # fall on strip edges; it is the same for both hinges. Their difference
     # changes by less than 0.1 % of CL (formerly 0.53 to 1.08 against 0.48
-    # to 0.49).
+    # to 0.49). The smooth camber slope of the mean line on the last
+    # chordwise panel moves the 24-strip difference: the spread is 0.13 %
+    # of CL (0.088 % before the smooth slope). Owner decision (2026-12-12):
+    # allow 0.15 % here; the part-span control-edge rule is a separate study.
     diff = off - on
-    assert np.ptp(diff) < 1e-3 * abs(off[-1]), (off, on)
+    assert np.ptp(diff) < 1.5e-3 * abs(off[-1]), (off, on)
 
 
 def test_on_node_hinge_and_clean_wing_unchanged():

@@ -71,13 +71,19 @@ def test_resolve_n_chord_rules():
     assert solver.resolve_n_chord(_wing(0.05), st, cond, None) == CONTROL_MIN_AUTO_N_CHORD
     # A control at zero deflection gets the same count (one mesh for control derivatives).
     assert solver.resolve_n_chord(_wing(0.0), st, cond, None) == CONTROL_MIN_AUTO_N_CHORD
-    # No control: the default count, as before.
-    assert solver.resolve_n_chord(_wing(0.0, with_control=False), st, cond, None) == DEFAULT_N_CHORD
+    # A mean line needs the same floor, even with no controls.
+    shaped = _wing(0.0, with_control=False)
+    plain = _wing(0.0, with_control=False)
+    for section in plain.surfaces[0].sections:
+        section.shape = None
+    assert solver.resolve_n_chord(shaped, st, cond, None) == CONTROL_MIN_AUTO_N_CHORD
+    assert solver.resolve_n_chord(plain, st, cond, None) == DEFAULT_N_CHORD
     # A count that the user sets is used as given.
     assert solver.resolve_n_chord(_wing(0.05), vt.SolverSettings(n_panels=20, n_chord=4), cond, None) == 4
     # In ground effect the deflected control keeps the minimum of 16 (gap rule gives less here).
     cond_ge = vt.FlightCondition(V_inf=30.0, alpha=0.0, h=2.0)
-    assert solver.resolve_n_chord(_wing(0.0, with_control=False), st, cond_ge, None) == DEFAULT_N_CHORD
+    assert solver.resolve_n_chord(shaped, st, cond_ge, None) == CONTROL_MIN_AUTO_N_CHORD
+    assert solver.resolve_n_chord(plain, st, cond_ge, None) == DEFAULT_N_CHORD
     assert solver.resolve_n_chord(_wing(0.0), st, cond_ge, None) == CONTROL_MIN_AUTO_N_CHORD
     assert solver.resolve_n_chord(_wing(0.05), st, cond_ge, None) == CONTROL_MIN_AUTO_N_CHORD
     # Near the ground the gap rule can ask for more, up to the maximum.
@@ -164,10 +170,13 @@ def test_derivative_matrix_control_column_equals_control_derivatives():
     assert dm.base.details["lattice"].n_chord == CONTROL_MIN_AUTO_N_CHORD
 
 
-def test_case_without_controls_unchanged():
-    """A case without a deflected control keeps n_chord 4 and the same result as n_chord 4 set by hand."""
+@pytest.mark.parametrize("shape,count", [("0012", CONTROL_MIN_AUTO_N_CHORD), (None, DEFAULT_N_CHORD)])
+def test_case_without_controls_unchanged(shape, count):
+    """The automatic count gives the same lift as the explicit count."""
     ac = _wing(0.0, with_control=False)
+    for section in ac.surfaces[0].sections:
+        section.shape = shape
     cl_auto, r_auto = _cl(ac, 3.0, vt.SolverSettings(n_panels=20))
-    cl_set, _ = _cl(ac, 3.0, vt.SolverSettings(n_panels=20, n_chord=DEFAULT_N_CHORD))
-    assert r_auto.details["lattice"].n_chord == DEFAULT_N_CHORD
+    cl_set, _ = _cl(ac, 3.0, vt.SolverSettings(n_panels=20, n_chord=count))
+    assert r_auto.details["lattice"].n_chord == count
     assert cl_auto == cl_set

@@ -9,8 +9,8 @@ lattice instead of building it again.
 * The key is a fingerprint of every public field of the surfaces, sections
   and airfoils (walked generically, so a new field is covered), plus the mesh
   settings, the collocation rule and the chordwise panel count. A shape
-  file is read again when its resolved path, modification time or size
-  changes. Call :func:`clear` after a rewrite that preserves all three.
+  contributes its coordinates and stored reference geometry. The cache
+  checks the contents of a section file on each read.
 * The cache keeps the last :data:`MAX_ENTRIES` lattices (least recently used
   out). The arrays of a cached lattice are read-only, so that a write into a
   shared lattice raises an error instead of changing later solves.
@@ -104,9 +104,11 @@ def _fingerprint(obj: Any) -> Any:
         from ventorum.geometry.lattice import _section_shape
 
         # WingSection uses the default generator keywords for a designation.
-        # A file, an array and a shape with the same points share a lattice.
+        # A stored reference sets the origin and scale of the mean line.
+        # Without it, a file, an array and a shape can still share a lattice.
         if not is_naca_designation(obj.shape):
-            obj = dataclasses.replace(obj, shape=_section_shape(obj.shape).coords)
+            shape = _section_shape(obj.shape)
+            obj = dataclasses.replace(obj, shape=(shape.coords, shape.reference))
     if dataclasses.is_dataclass(obj):
         return (type(obj).__qualname__,) + tuple(
             _fingerprint(getattr(obj, f.name)) for f in dataclasses.fields(obj) if not f.name.startswith("_")
