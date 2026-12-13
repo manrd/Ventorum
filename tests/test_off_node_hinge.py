@@ -114,9 +114,12 @@ def test_off_node_hinge_follows_on_node_hinge():
     # The spread of CL (2 %) comes from the flap side edges, which do not
     # fall on strip edges; it is the same for both hinges. Their difference
     # changes by less than 0.1 % of CL (formerly 0.53 to 1.08 against 0.48
-    # to 0.49).
+    # to 0.49). The smooth camber slope of the mean line on the last
+    # chordwise panel moves the 24-strip difference: the spread is 0.13 %
+    # of CL (0.088 % before the smooth slope). Owner decision (2026-12-12):
+    # allow 0.15 % here; the part-span control-edge rule is a separate study.
     diff = off - on
-    assert np.ptp(diff) < 1e-3 * abs(off[-1]), (off, on)
+    assert np.ptp(diff) < 1.5e-3 * abs(off[-1]), (off, on)
 
 
 def test_on_node_hinge_and_clean_wing_unchanged():

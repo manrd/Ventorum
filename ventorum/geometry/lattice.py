@@ -1392,6 +1392,57 @@ def _validated_shape(spec: Any):
 _MEAN_LINE_TOL = 1e-6
 
 
+def _flap_station(upper: np.ndarray, lower: np.ndarray, z_ref: float | None) -> float | None:
+    """Locate the fixed hinge station [chord units] of a deflected outline.
+
+    The plain flap (Glauert, 1927) leaves a concave corner on the
+    compressed side. The cut can put this corner ahead of the hinge.
+    The stretched side keeps the fixed hinge station at the start of
+    the filler arc. The drop from the clean trailing-edge height
+    `z_ref` [chord units] identifies the compressed side. See
+    `ventorum.airfoil.flap`.
+    """
+    from ventorum.airfoil.flap import _turn_after_removal
+
+    x_te, z_te = 0.5 * (upper[-1] + lower[-1])
+    drop = (0.0 if z_ref is None else z_ref) - z_te
+    if abs(drop) <= _MEAN_LINE_TOL:
+        return None
+    fixed, cut = (upper, lower) if drop > 0.0 else (lower, upper)
+    dx, dz = np.diff(cut, axis=0).T
+    turn = -np.sign(drop) * np.diff(np.unwrap(np.arctan2(dz, dx)))
+    if not turn.size or np.max(turn) <= CAMBER_FOLD_TOL_RAD:
+        return None
+    i = 1 + int(np.argmax(turn))
+    # Without a reference, a flap must bend more than the inclination
+    # of the whole chord. A small turn in the clean camber can remain
+    # where the curvature changes.
+    if z_ref is None and turn[i - 1] <= np.arctan2(abs(drop), x_te):
+        return None
+    # At an isolated corner, omitting the point reduces the local turn.
+    # On a smooth arc the longer segment increases it.
+    if _turn_after_removal(cut, i) >= turn[i - 1]:
+        return None
+    corner = cut[i, 0]
+    x = fixed[1:-1, 0]
+    inside = (x > 0.0) & (x < min(upper[-1, 0], lower[-1, 0]))
+    candidates = x[inside & (x >= corner - _MEAN_LINE_TOL)]
+    return float(candidates[0]) if candidates.size else None
+
+
+def _surface_stations(x: np.ndarray, end: float, hinge: float | None) -> np.ndarray:
+    """Return the outline stations [chord units] for the mean-line grid."""
+    if not 0.0 < end < 1.0:
+        return x
+    # Without a known hinge keep all samples before the short end.
+    start = hinge if hinge is not None else x[np.searchsorted(x, end) - 1]
+    station = x.copy()
+    aft = x > start
+    station[aft] = start + (x[aft] - start) * ((end - start) / (1.0 - start))
+    station[-1] = end
+    return station
+
+
 class _MeanLine:
     """Smooth section mean line in reference chord units.
 
@@ -1406,26 +1457,32 @@ class _MeanLine:
         shape = _validated_shape(spec).to_unit_chord()
         upper, lower = shape._split_surfaces()
         xu, xl = upper[:, 0], lower[:, 0]
-        # If the outline ends short of the reference chord, map each
-        # trailing-edge point to the last panel edge. Keep its height.
-        # Otherwise use the vertical mean at the reference stations.
-        if 0.0 < min(xu[-1], xl[-1]) and max(xu[-1], xl[-1]) < 1.0:
-            xu /= xu[-1]
-            xl /= xl[-1]
 
         # Keep a common input grid. Otherwise sample each side at the same
         # cosine fractions. The union can give a pair of close nose knots.
         tol = _MEAN_LINE_TOL
         common = xu.shape == xl.shape and np.all(np.abs(xu - xl) <= tol)
-        if common:
-            x = np.sort(0.5 * (xu + xl))
-        else:
-            x = _chordwise_fractions(shape.n_points // 2, "cosine")
+        x = np.sort(0.5 * (xu + xl)) if common else _chordwise_fractions(shape.n_points // 2, "cosine")
+        hinge = None
+        end = min(xu[-1], xl[-1])
+        if 0.0 < end < 1.0:
+            z_ref = shape.reference.trailing_edge[1] if shape.reference is not None else None
+            hinge = _flap_station(upper, lower, z_ref)
+            if hinge is None and shape.reference is None and max(xu[-1], xl[-1]) < 1.0:
+                # A tilted section without a flap keeps its projected
+                # chord map from the leading edge.
+                hinge = 0.0
+            if common and x[-1] < 1.0:
+                # The last input station becomes the last panel edge.
+                if hinge is not None:
+                    aft = x > hinge
+                    x[aft] = hinge + (x[aft] - hinge) * ((1.0 - hinge) / (x[-1] - hinge))
+                x[-1] = 1.0
         x = x[(x > tol) & (x < 1.0 - tol)]
         self.x = np.r_[0.0, x[np.diff(x, prepend=0.0) > tol], 1.0]
 
-        zu = shape._surface_y(upper, self.x)
-        zl = shape._surface_y(lower, self.x)
+        zu = shape._surface_y(upper, _surface_stations(self.x, xu[-1], hinge))
+        zl = shape._surface_y(lower, _surface_stations(self.x, xl[-1], hinge))
         self.z = 0.5 * (zu + zl)
         self.slope = np.diff(self.z) / np.diff(self.x)  # Secants for section diagnostics.
         if common or self.x.size < 5:

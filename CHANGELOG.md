@@ -125,8 +125,9 @@ a minor version can change a public interface.
 - Keep the section angle and reference chord in the VLM mean line.
   The zero-lift angle depends much less on the section point count.
   Include the stored reference geometry in the lattice cache key.
-- Map the trailing edge of a deflected section to the last panel edge.
-  This keeps the flap drop and prevents a false slope reversal.
+- Map each short side of a deflected section to the last panel edge.
+  Keep the forward part and hinge station fixed. This preserves the
+  flap drop and prevents a false slope reversal.
 - Sample both sides of a section on one grid and merge close stations.
   Give the nose its own cubic on the resampled grid to limit oscillations
   in the VLM mean-line height and slope.
@@ -136,7 +137,8 @@ a minor version can change a public interface.
   Add a trust note when a smaller mesh can miss the camber moment.
 - Flag a control point shift that can change camber lift, flap effectiveness
   or the aerodynamic centre on a chordwise lattice.
-- Clarify that the compressibility penalty starts above Mach 0.3.
+- Clarify in the solver and compressibility guides that the penalty
+  starts above Mach 0.3. At the limit the rule gives no penalty.
 - Include profile drag in rate and height derivatives when it occurs
   only at a stepped condition.
 - Check the effective lattice size before mesh construction. A large

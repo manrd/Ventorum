@@ -32,8 +32,8 @@ def test_mach_boundary_and_user_manuals():
         trust = vt.analyze(wing, fc, vt.SolverSettings(n_panels=8, n_chord=4)).totals.trust
         assert (trust.factors["compressibility"] > 0) == (m > limit)
         assert trust.rating == ("HIGH" if m <= limit else "LOW" if m < 0.31 else "UNRELIABLE")
-    for page in ("conventions.md", "solvers.md"):
-        manual = (Path(__file__).parents[1] / "docs" / "user" / page).read_text(encoding="utf-8").lower()
+    for page in ("user/conventions.md", "user/solvers.md", "theory/compressibility.md"):
+        manual = (Path(__file__).parents[1] / "docs" / page).read_text(encoding="utf-8").lower()
         assert f"from {limit} to below" not in manual
         assert f"above {limit}" in manual
 

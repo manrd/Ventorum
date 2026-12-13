@@ -98,6 +98,115 @@ def test_flap_shape_keeps_the_clean_chord():
     assert shaped.totals.CL == pytest.approx(separate.totals.CL, rel=0.05)
 
 
+@pytest.mark.parametrize("angle_deg", [20.0, -20.0, 0.5, -0.5])
+def test_flap_shape_keeps_forward_stations_and_hinge(angle_deg):
+    """Map each short side from the hinge to the panel edge [chord units]."""
+    hinge = 0.75
+    # The cosine grid with 78 intervals has a station at the hinge.
+    shape = airfoil("0012").with_flap(hinge, angle_deg, n_panels=156)
+    section = shape.to_unit_chord()
+    line = _MeanLine(shape)
+    assert np.min(abs(line.x - hinge)) < 1e-15
+    forward = line.x <= hinge + 1e-15
+    np.testing.assert_allclose(line.z[forward], section.camber(line.x[forward]), rtol=0, atol=1e-14)
+    # The small deflections shorten just one side. Check both signs.
+    sides = (section.upper(), section.lower())
+    assert sum(side[-1, 0] < 1.0 for side in sides) == (1 if abs(angle_deg) < 1 else 2)
+    aft = line.x[~forward]
+    expected = np.zeros_like(aft)
+    for side in sides:
+        end = min(side[-1, 0], 1.0)
+        station = hinge + (aft - hinge) * (end - hinge) / (1.0 - hinge)
+        expected += 0.5 * np.interp(station, side[:, 0], side[:, 1])
+    np.testing.assert_allclose(line.z[~forward], expected, rtol=0, atol=1e-14)
+
+
+def test_short_side_without_a_flap_reference():
+    """Keep the sampled profile up to the last station before a short end."""
+    # Only the lower side ends short. The trailing-edge midpoint is at (1, 0).
+    x = np.linspace(0.0, 1.0, 41)
+    upper = np.column_stack((1.02 * x, 0.08 * x * (1.0 - x) + 0.02 * x))
+    lower = np.column_stack((0.98 * x, -0.08 * x * (1.0 - x) - 0.02 * x))
+    shape = airfoil(np.vstack((upper[::-1], lower[1:])))
+    line = _MeanLine(shape)
+    fixed = line.x < lower[-1, 0]
+    np.testing.assert_allclose(line.z[fixed], shape.camber(line.x[fixed]), rtol=0, atol=1e-14)
+    # A flat clamp repeats the last lower ordinate on several stations.
+    z_lower = 2.0 * line.z - np.interp(line.x, *upper.T)
+    assert np.all(np.diff(z_lower[~fixed]) > 0.0)
+    assert z_lower[-1] == pytest.approx(lower[-1, 1], rel=0, abs=1e-14)
+
+
+@pytest.mark.parametrize("name, count", [("3412", 161), ("4412", 321), ("6409", 321)])
+def test_smooth_camber_is_not_a_flap_corner(name, count):
+    """Keep the forward samples of a clean section with a slanted base."""
+    shape = airfoil(name, n_points=count)
+    section = shape.to_unit_chord()
+    line = _MeanLine(shape)
+    short = min(section.coords[0, 0], section.coords[-1, 0])
+    if count == 321:
+        assert line.x[-2] > short
+    x = line.x[line.x < short]
+    np.testing.assert_allclose(line.at(x), section.camber(x), rtol=0, atol=1e-14)
+
+
+def test_inclined_plate_has_no_interior_hinge():
+    """Both straight sides of a tilted plate start at the leading edge."""
+    angle = np.radians(3.0)
+    x = np.linspace(0.0, 1.0, 21)
+    z = -x * np.sin(angle)
+    x *= np.cos(angle)
+    plate = np.column_stack((np.r_[x[::-1], x[1:]], np.r_[z[::-1] + 0.002 * x[::-1], z[1:] - 0.002 * x[1:]]))
+    line = _MeanLine(plate)
+    np.testing.assert_allclose(line.at(x, derivative=True), -np.sin(angle), rtol=0, atol=1e-14)
+
+
+@pytest.mark.parametrize("angle", [20.0, -20.0])
+def test_flap_points_without_reference_keep_the_end_slope(angle):
+    """A section file keeps the flap corner but loses the clean chord."""
+    points = airfoil("0012").with_flap(0.75, angle).coords
+    section = airfoil(points).to_unit_chord()
+    line = _MeanLine(points)
+    before = line.x < 0.75
+    np.testing.assert_allclose(line.z[before], section.camber(line.x[before]), rtol=0, atol=1e-14)
+    assert np.all(angle * line.at(np.linspace(0.9, 1.0, 101), derivative=True) < 0.0)
+
+
+@pytest.mark.parametrize("name, hinge, angle", [("4412", 0.75, 20.0), ("2412", 0.7, 10.0)])
+def test_cambered_flap_mapping_starts_at_the_fixed_corner(name, hinge, angle):
+    """Check the fixed corner of a cambered section at a deflection [deg]."""
+    shape = airfoil(name).with_flap(hinge, angle)
+    origin, scale = shape.unit_chord_map()
+    h = (hinge - origin[0]) / scale
+    section = shape.to_unit_chord()
+    line = _MeanLine(shape)
+    aft = line.x > h
+    expected = np.zeros_like(line.x[aft])
+    for side in (section.upper(), section.lower()):
+        x, z = side.T
+        # The cut can cross the hinge between two points. Keep that
+        # ordinate fixed before moving the stations behind it.
+        mapped = np.interp(x[x > h], [h, x[-1]], [h, 1.0])
+        height = np.r_[np.interp(h, x, z), z[x > h]]
+        expected += 0.5 * np.interp(line.x[aft], np.r_[h, mapped], height)
+    np.testing.assert_allclose(line.z[aft], expected, rtol=0, atol=1e-14)
+
+
+def test_flap_on_a_shared_grid_keeps_the_fixed_stations():
+    """A common grid stretches only behind its hinge [chord units]."""
+    shape = airfoil("0012", n_points=21, spacing="uniform")
+    shape.reference = shape.reference_geometry()
+    x, z = shape.coords.T
+    aft = x > 0.6
+    angle = np.radians(20.0)
+    z[aft] -= (x[aft] - 0.6) * np.sin(angle)
+    x[aft] = 0.6 + (x[aft] - 0.6) * np.cos(angle)
+    line = _MeanLine(shape)
+    np.testing.assert_allclose(line.x, np.linspace(0.0, 1.0, 11), rtol=0, atol=1e-14)
+    np.testing.assert_allclose(line.z, -np.maximum(line.x - 0.6, 0.0) * np.sin(angle),
+                               rtol=0, atol=1e-14)
+
+
 @pytest.mark.parametrize("angle_deg", [10.0, 20.0])
 @pytest.mark.parametrize("spacing", ["uniform", "cosine"])
 @pytest.mark.parametrize("n_chord", [16, 32])
@@ -116,13 +225,18 @@ def test_flap_shape_at_large_deflection(angle_deg, spacing, n_chord):
     reference = SolverSettings(n_panels=6, n_chord=48, chord_spacing=spacing)
     separate = solver.solve(controlled, cond, reference)
     np.testing.assert_allclose(shaped.details["lattice"].a_te[:, 2], -0.25 * np.sin(angle), atol=1e-12)
-    assert shaped.totals.CL == pytest.approx(separate.totals.CL, rel=0.05)
+    # The shaped section samples a smooth geometric bend. The control
+    # rotates the flap panels and their normals at a sharp hinge. The
+    # extra slope ahead of the hinge can raise lift. The mesh can also
+    # reverse the difference. Allow 0.3 percentage points above 3.2 %.
+    assert shaped.totals.CL == pytest.approx(separate.totals.CL, rel=0.035)
     slope = _MeanLine(shape).at(np.linspace(0.9, 1.0, 101), derivative=True)
     assert np.all(slope < 0.0)
     # Also compare equal counts on the aligned grid and the refined grid.
     if spacing == "uniform" or n_chord == 32:
         same_count = solver.solve(controlled, cond, settings)
-        assert shaped.totals.CL == pytest.approx(same_count.totals.CL, rel=0.05)
+        # Allow 0.35 percentage points above the measured 1.65 %.
+        assert shaped.totals.CL == pytest.approx(same_count.totals.CL, rel=0.02)
 
 
 @pytest.mark.parametrize("digits", [None, 6, 5, 4])
@@ -157,8 +271,8 @@ def test_naca_thin_airfoil_integrals(name):
     """Compare zero-lift angle [rad] and quarter-chord moment coefficient [-].
 
     Integrate the NACA slopes with the thin-airfoil weights of Katz and
-    Plotkin (2001). NACA applies thickness normal to the mean line. Allow
-    0.1 deg and 0.002 for the vertical mean of the sampled sections.
+    Plotkin (2001). NACA applies thickness normal to the mean line.
+    Allow 0.1 deg for the vertical mean of the sampled sections.
     """
     from scipy.integrate import simpson
 
@@ -176,7 +290,9 @@ def test_naca_thin_airfoil_integrals(name):
     line = _MeanLine(name)
     assert abs(line.alpha_l0() - alpha) < np.radians(0.1)
     actual = simpson(line.at(x, derivative=True) * moment_weight, x=theta)
-    assert abs(actual - moment) < 0.002
+    # Limits include about 5 % above the measured absolute differences.
+    cm_limit = {"2412": 2.3e-6, "4412": 7.4e-4, "6409": 1.76e-3, "23012": 1.87e-3}
+    assert abs(actual - moment) < cm_limit[name]
 
 
 def test_section_point_count_does_not_turn_the_wing():
