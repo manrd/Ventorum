@@ -53,6 +53,8 @@ a minor version can change a public interface.
 
 ### Documentation
 
+- Explain how to set up the Windows compiler, including Visual Studio 2026 Build Tools.
+- Show how to check both compiled kernel modules in `ventorum.aero` after installation.
 - Update the front page with current solver and analysis guides, a runnable
   trust example, reproducible comparison figures, and benchmark data from a
   quiet-machine run, with explicit accuracy and timing limits.
@@ -139,6 +141,9 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Continue installation with Numba and numpy if compiler setup or the Cython kernel build fails.
+- Add the repository root to the pytest search path so tests can import `validation` from another folder.
+- Probe XFOIL before the runner and agent integration tests. Report missing or unusable polars with the XFOIL output.
 - Use both mesh changes for numerical error bars above the formal order of
   two. Give no interval when the three mesh values oscillate.
 - Use 400 odd terms in Glauert's monoplane reference to resolve the printed

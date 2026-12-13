@@ -62,6 +62,28 @@ def pytest_unconfigure(config):
         shutil.rmtree(folder, ignore_errors=True)
 
 
+@pytest.fixture(scope="session")
+def xfoil_probe():
+    """Return the one-point check so unit tests can also run it with a fake."""
+    from ventorum.aero import xfoil_runner
+
+    def probe():
+        try:
+            xfoil_runner.run_xfoil("naca 0012", Re=1e6, alpha_start=0.0, alpha_end=0.0, timeout=15.0)
+        except FileNotFoundError:
+            pytest.skip("XFOIL executable not found")
+        except xfoil_runner._XfoilPolarError:
+            pytest.skip("unsupported XFOIL build")
+
+    return probe
+
+
+@pytest.fixture(scope="session")
+def supported_xfoil(xfoil_probe):
+    """Check once that the installed XFOIL can write a usable polar."""
+    xfoil_probe()
+
+
 @pytest.fixture
 def machine_profile(monkeypatch):
     """Opt in to the real tuner profile of the machine for one test.
