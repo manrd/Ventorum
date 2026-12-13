@@ -438,7 +438,90 @@ It is reported as `totals.CDp`, apart from the induced drag `totals.CDi` (Trefft
 - A single `TabulatedAirfoil` or `LinearAirfoil`: used on every strip, with the Glauert flap shift on a deflected strip.
 - A dict: maps a strip index, a surface name, a section airfoil name or `"default"` to one of the polars above. A key that matches none of them (for example a misspelt surface name) raises a `ValueError` that lists the valid keys. A strip without an entry uses the airfoil of its wing section; the result then has a trust note (and the lattice paths a `RuntimeWarning`).
 
-**Gaps of a section polar.** A section polar source drops the angles that do not converge, and the polar interpolates across them (the gap mask of the polar, see [](ventorum_2d.md)). When a polar of the condition has a bridged interval, the result gets a trust note with the number of strips that read their polar inside a bridged interval at the solution, the number of polars with gaps and the number of dropped angles (`last_dropped` of the sources and tables). The polar also gives one `RuntimeWarning` when the coupling reads it inside a gap. A strip with two bracketing sections counts when one of its two polars has a gap at its angle. The note has no penalty in the trust score. The polars that the coupling makes from other polars keep the gaps: the interpolation of a `PolarTable` at one operating point (`PolarTable.at`) marks each interval that bridges a dropped (NaN) point, a flap deflection (`deflected_airfoil`) keeps the mask of its base polar, and a blend of two polars (`blend_tabulated`) marks an interval when a polar with a weight above 0 bridges it.
+### Coverage of the section angles
+
+The load falls towards zero at a free tip. A section table can stop at
+positive lift even when it includes negative angles. In this case a
+constant end value can prevent the strip from unloading. The error can
+change circulation and induced drag across the wing.
+
+The coupling first solves with the supplied data. It checks the final
+strip reads, including those of a stopped iteration. A trial step alone
+does not change a polar. If a read lies outside a table or in a failed
+interval, the coupling can request more points from a live source.
+This includes a polar from the section source and an in-memory table
+from `build_polar_table`. A file without the provider remains a fixed
+table. The coupling does not infer settings from an airfoil name.
+
+A live polar or table keeps its source link in memory. `copy.copy`,
+`copy.deepcopy` and `clone()` keep the link, for a source polar and for
+a table. A pickled, saved or loaded table, a polar made from new data
+(for example with `dataclasses.replace`) and a table made with the
+constructor hold data only. These are fixed. `PolarTable.at` of a live
+table and the `polar` method of the Ventorum-2D and XFOIL sources return
+a private subclass of `TabulatedAirfoil` that keeps the link. It has the
+same data, the same interpolation and the same vectorised lookup as a
+`TabulatedAirfoil`.
+
+The source repeats the section calculation at the same Reynolds number,
+flap, height and transition settings. The request uses the source angle
+grid on the missing side. It includes the branch through zero lift and
+angles for continuation from zero incidence. When a read lies past the
+end of the source grid, the request continues at the grid step up to
+that read. Thus no long interval without a solution enters the table.
+A table repeats the solves at its grid nodes before interpolation in
+Reynolds number, flap and height. The solver keeps the original valid knots. Ventorum-2D drops
+failed points and rejects results with a near-wake sawtooth or a
+transition rule violation. See [](ventorum_2d.md).
+
+The extra section solves run in a thread pool with one worker less
+than the CPU count. With Ventorum-2D sources and a measured
+`panel2d_batch` plan in the machine profile, they use that plan. The
+split does not change a result. A source failure that is a convergence
+failure keeps the hold or the gap. Any other error of the source (for
+example a missing executable) stops the solve and goes to the caller.
+
+With new data the coupling repeats the iteration from the original
+start. It reuses the wing response. A solve with all reads inside valid
+intervals keeps its original interpolants. This matters because a new
+knot can change the cubic slope in an adjacent interval.
+
+An angle outside the available range uses the end values. An interval
+across a failed request uses interpolation. `PolarTable.at` marks each
+interval that bridges a missing grid point. A flap shift keeps the mask.
+A blend counts a gap in either component with positive weight. The polar
+warns once on a read in a gap. The existing diagnostic gives the strip,
+polar and dropped angle counts, even if no final read lies in the gap.
+
+Each branch reports `outside_table_strips` and `polar_gap_strips` in
+full strip order. A read at an exact knot counts as neither. A hold
+counts even when the stall flag takes precedence. The four fractions
+in `details["polar_coverage"]` are dimensionless.
+
+| Read | Fraction of span | Fraction of absolute lift |
+| --- | --- | --- |
+| Held at an end | `held_span` | `held_lift` |
+| Inside a failed interval | `gap_span` | `gap_lift` |
+
+Span uses the sum of strip widths [m]. Lift uses the sum of the
+absolute local lift [N/m] times strip width [m]. This keeps opposite
+loads from cancelling. With zero absolute lift the lift fractions are
+zero. A refused pressure solve has no strip solution and reports
+`None` for coverage.
+
+When the coupling extends a polar, the result has a note and
+`details["polar_extended"]`: one entry for each extended polar with its
+name, its Reynolds number and the new knots `new_alpha_deg` [deg]. The
+list is empty when no extension occurred. The data of the user's polar
+or table object do not change.
+
+The [trust score](trust_score.md) gives the full range penalty of 0.30
+when any strip holds an end value. A held tip can change the
+circulation and the induced drag of the whole wing, so a small held
+span fraction does not give a small error. Reads inside failed intervals
+alone give 0.30 times the larger of `gap_span` and `gap_lift`. There the
+value comes from an interpolation between two solved neighbours. A
+converged iteration can still have a coverage penalty.
 
 ## Hardware
 

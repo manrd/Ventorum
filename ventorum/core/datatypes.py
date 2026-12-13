@@ -495,6 +495,19 @@ _TABLE_FIELDS = frozenset({"alpha", "Cl_data", "Cd_data", "Cm_data", "Cl_circula
 # Interpolation of many tabulated airfoils together (private)
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def _same_interpolation(af: Any) -> bool:
+    """Return True if *af* reads its tables as :class:`TabulatedAirfoil` does.
+
+    A subclass can change the lookup. Only the exact type and a subclass
+    that sets the class attribute ``_same_interpolation = True`` (it
+    adds data only, for example the source link of a live section
+    polar) use the shared vectorised lookup.
+    """
+    return type(af) is TabulatedAirfoil or (
+        isinstance(af, TabulatedAirfoil) and getattr(type(af), "_same_interpolation", False) is True
+    )
+
+
 def _build_pchip_batch(airfoils: Any) -> None:
     """Build the cached interpolation of many tabulated airfoils together.
 
@@ -509,14 +522,16 @@ def _build_pchip_batch(airfoils: Any) -> None:
     ----------
     airfoils : sequence
         Airfoil models. Only the instances of :class:`TabulatedAirfoil`
-        (not of a subclass) without a cached interpolation are used.
+        without a cached interpolation are used: the exact type, or a
+        subclass that keeps its tables and interpolation (see
+        :func:`_same_interpolation`).
     """
     from scipy.interpolate import PchipInterpolator, PPoly
 
     groups: dict[tuple, list[TabulatedAirfoil]] = {}
     seen: set[int] = set()
     for af in airfoils:
-        if type(af) is not TabulatedAirfoil or af._interp is not None or id(af) in seen:
+        if not _same_interpolation(af) or af._interp is not None or id(af) in seen:
             continue
         seen.add(id(af))
         a, _, _, cm = af._prepare_arrays()
@@ -609,12 +624,12 @@ class _LiftLookup:
     def __init__(self, airfoils: Any, circulation: Any) -> None:
         airfoils = list(airfoils)
         circ = np.asarray(circulation, dtype=bool)
-        _build_pchip_batch([af for af, c in zip(airfoils, circ) if type(af) is TabulatedAirfoil])
+        _build_pchip_batch([af for af, c in zip(airfoils, circ) if _same_interpolation(af)])
         self.n = len(airfoils)
         self.handled = np.zeros(self.n, dtype=bool)
         groups: dict[tuple, dict] = {}
         for idx, (af, c) in enumerate(zip(airfoils, circ)):
-            if type(af) is not TabulatedAirfoil:
+            if not _same_interpolation(af):
                 continue
             if c and af.Cl_circulation_data is None:
                 raise ValueError(f"TabulatedAirfoil {af.name!r} has no circulation lift data.")

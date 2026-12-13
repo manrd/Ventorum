@@ -32,6 +32,7 @@ import numpy as np
 from ventorum.aero import xfoil_runner
 from ventorum.aero.polar_cache import PolarCache
 from ventorum.aero.polar_source_v2d import gap_mask
+from ventorum.aero.polar_table import _SourcePolar
 from ventorum.aero.xfoil_runner import (
     _is_naca,
     _run_xfoil as run_xfoil,
@@ -346,6 +347,8 @@ class XfoilPolarSource:
             ]
         lo, hi = float(alphas.min()), float(alphas.max())
         uniq = np.unique(alphas)
+        inputs = dict(section=section if coordinates is None else np.array(section, copy=True),
+                      Re=float(Re), mach=float(mach), flap=flap_tuple, **settings)
         step = 0.5 if uniq.size == 1 else float(np.diff(uniq).min())
         payload: dict[str, object] | None = None
         if use_cache:
@@ -372,7 +375,7 @@ class XfoilPolarSource:
                 hit = self._cache.get(payload)
                 if hit is not None:
                     hit.gap_mask = gap_mask(uniq, np.degrees(hit.alpha))
-                    return hit
+                    return _SourcePolar.wrap(hit, self, uniq, **inputs)
         polar = run_xfoil(
             airfoil,
             float(Re),
@@ -388,4 +391,4 @@ class XfoilPolarSource:
         polar.gap_mask = gap_mask(uniq, np.degrees(polar.alpha))
         if payload is not None and self._cache is not None:
             self._cache.put(payload, polar)
-        return polar
+        return _SourcePolar.wrap(polar, self, uniq, **inputs)

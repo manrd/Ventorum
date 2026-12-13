@@ -59,6 +59,8 @@ University Press.
 from __future__ import annotations
 
 import concurrent.futures
+import copy
+import hashlib
 import inspect
 import json
 import operator
@@ -85,6 +87,61 @@ if TYPE_CHECKING:
 
 #: First Ventorum-2D solver revision that reports pressure lift in free air.
 _FREE_AIR_PRESSURE_REVISION = ("2026-12-12", 1)
+
+
+def _section_digest(section):
+    """Identify the contents of a coordinate file used by a live provider."""
+    if isinstance(section, (str, Path)) and Path(section).is_file():
+        return hashlib.sha256(Path(section).read_bytes()).digest()
+    return None
+
+
+class _SourcePolar(TabulatedAirfoil):
+    """Keep the live provider and its inputs with a section polar.
+
+    Only the provider can repeat a solve. A saved table contains data
+    alone. Never infer a provider from the name or the file metadata.
+    """
+
+    __slots__ = ("provider", "requested_deg", "inputs", "_file_digest")
+    # The subclass adds the source link only. The tables, the lookup and
+    # the vectorised interpolation are those of TabulatedAirfoil.
+    _same_interpolation = True
+
+    def __post_init__(self):
+        # A dataclass replacement can change any coefficient or angle.
+        # Only the source can attach the original inputs to the new data.
+        self.provider = None
+
+    @classmethod
+    def wrap(cls, polar, provider, requested_deg, **inputs):
+        """Attach the original request [deg] without changing the source data."""
+        result = cls(name=polar.name, alpha=polar.alpha, Cl_data=polar.Cl_data,
+                     Cd_data=polar.Cd_data, Cm_data=polar.Cm_data, Re=polar.Re,
+                     Cl_circulation_data=polar.Cl_circulation_data, gap_mask=polar.gap_mask)
+        result.provider = provider
+        result.requested_deg = np.unique(requested_deg)
+        result.inputs = inputs
+        result._file_digest = _section_digest(inputs.get("section"))
+        return result
+
+    def can_extend(self):
+        """Return True if the original provider and section are still available."""
+        if self.provider is None:
+            return False
+        if isinstance(self.provider, PolarTable):
+            if self.provider._builder is None:
+                return False
+            inputs, digest = self.provider._builder
+        else:
+            inputs, digest = self.inputs, self._file_digest
+        return digest is None or digest == _section_digest(inputs["section"])
+
+    def clone(self):
+        """Copy the polar and keep its provider."""
+        if not self.can_extend():
+            return super().clone()
+        return self.wrap(super().clone(), self.provider, self.requested_deg, **self.inputs)
 
 
 def _axis(values: Sequence[float] | np.ndarray, name: str) -> np.ndarray:
@@ -139,6 +196,16 @@ class PolarTable:
 
     Notes
     -----
+    A table from :func:`build_polar_table` keeps its source and section
+    in memory (a live table). The viscous coupling can then request more
+    angles from the source (see the viscous coupling chapter of the
+    theory manual). ``copy.copy`` and ``copy.deepcopy`` keep this link, as
+    a copy of a source polar keeps its provider. A pickled, saved or
+    loaded table, and a table made with the constructor, holds data only
+    (a fixed table). For a live table, :meth:`at` returns a private
+    subclass of :class:`~ventorum.core.datatypes.TabulatedAirfoil` that
+    keeps the link. It has the same data and the same interpolation.
+
     The height axis uses linear interpolation in 1/h because the
     aerodynamic ground effect from image singularities scales roughly
     inversely with the ground height (Drela, 1989; Wieselsberger, 1921).
@@ -156,6 +223,7 @@ class PolarTable:
     _dropped_local: threading.local = field(
         default_factory=threading.local, init=False, repr=False, compare=False
     )
+    _builder: tuple[dict, bytes | None] | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def last_dropped(self) -> int:
@@ -173,12 +241,31 @@ class PolarTable:
     def __getstate__(self) -> dict[str, Any]:
         # A threading.local cannot be copied or pickled. The state holds the
         # data fields only; __setstate__ makes a new per-thread store.
-        return {name: getattr(self, name) for name in self.__dataclass_fields__ if name != "_dropped_local"}
+        return {name: getattr(self, name) for name in self.__dataclass_fields__
+                if name not in ("_dropped_local", "_builder")}
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         for name, value in state.items():
             object.__setattr__(self, name, value)
         object.__setattr__(self, "_dropped_local", threading.local())
+        object.__setattr__(self, "_builder", None)
+
+    def __copy__(self) -> PolarTable:
+        # A copy in the same process keeps the live builder, as a copy of
+        # a source polar keeps its provider. Only pickle gives a fixed table.
+        new = object.__new__(type(self))
+        new.__setstate__(self.__getstate__())
+        object.__setattr__(new, "_builder", self._builder)
+        return new
+
+    def __deepcopy__(self, memo: dict) -> PolarTable:
+        new = object.__new__(type(self))
+        memo[id(self)] = new
+        new.__setstate__(copy.deepcopy(self.__getstate__(), memo))
+        # The builder holds the provider and a private copy of the section.
+        # Share it: the provider repeats the same solve for both tables.
+        object.__setattr__(new, "_builder", self._builder)
+        return new
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "Re", _as_sorted_axis(self.Re, "Re"))
@@ -278,7 +365,33 @@ class PolarTable:
         """
         polar, dropped = self._at_with_dropped(Re, flap_deg, h_over_c=h_over_c)
         self._dropped_local.value = dropped
+        if self._builder is not None:
+            return _SourcePolar.wrap(polar, self, self.alpha_deg, Re=Re, flap_deg=flap_deg, h_over_c=h_over_c)
         return polar
+
+    def _extend(self, angles_deg: np.ndarray) -> PolarTable:
+        """Compute more angles [deg] on the same grid. Keep the original finite rows."""
+        extra = build_polar_table(**self._builder[0], Re_values=self.Re, flap_deg=self.flap_deg,
+                                  h_over_c=self.h_over_c, alpha_deg=angles_deg)
+        angles = np.union1d(self.alpha_deg, angles_deg)
+        old = np.searchsorted(angles, self.alpha_deg)
+        new = np.searchsorted(angles, angles_deg)
+        valid = np.isfinite(self.Cl) & np.isfinite(self.Cd) & np.isfinite(self.Cm)
+        if self.Cl_circulation is not None:
+            valid &= np.isfinite(self.Cl_circulation)
+
+        def merge(before, after):
+            values = np.full((*before.shape[:-1], len(angles)), np.nan)
+            if after is not None:
+                values[..., new] = after
+            values[..., old] = np.where(valid, before, values[..., old])
+            return values
+
+        return PolarTable(
+            self.Re, self.flap_deg, angles, merge(self.Cl, extra.Cl), merge(self.Cd, extra.Cd),
+            merge(self.Cm, extra.Cm), self.source_info, self.h_over_c,
+            None if self.Cl_circulation is None else merge(self.Cl_circulation, extra.Cl_circulation),
+        )
 
     def _at_with_dropped(
         self, Re: float, flap_deg: float, h_over_c: float | None = None
@@ -1080,7 +1193,7 @@ def build_polar_table(
         "options": opts,
         "version": str(described.get("version", "unknown")),
     }
-    return PolarTable(
+    table = PolarTable(
         Re=res,
         flap_deg=flap_sorted,
         alpha_deg=requested_alpha,
@@ -1091,6 +1204,10 @@ def build_polar_table(
         h_over_c=h_sorted,
         Cl_circulation=cl_circ,
     )
+    inputs = dict(source=source, section=copy.deepcopy(section), x_hinge=x_hinge,
+                  y_hinge=y_hinge, workers=workers)
+    table._builder = inputs, _section_digest(section)
+    return table
 
 
 def _circulation_grid(
