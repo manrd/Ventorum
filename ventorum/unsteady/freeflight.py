@@ -202,7 +202,7 @@ class _FreeFlightResponse:
         Per-strip section lift coefficient [-], shape
         ``(n_steps + 1, n_strips)``.
     local_cl : numpy.ndarray
-        Circulatory lift coefficient [-] at the local onset speed per strip and step.
+        Lagged potential normal-force coefficient [-] per strip and step.
     aero_force_cg : numpy.ndarray
         Dimensional aerodynamic force at the centre of gravity in the inertial
         mean-flight frame [N], shape ``(n_steps + 1, 3)``.
@@ -1866,7 +1866,7 @@ def _run_free_flight_march(
         Cm=Cm[:end_idx].copy(),
         Cn=Cn[:end_idx].copy(),
         strip_cl=strip_cl[:end_idx].copy(),
-        local_cl=stepper.local_cl[:end_idx],
+        local_cl=stepper.local_cl[:end_idx].copy(),
         aero_force_cg=aero_force_cg_hist[:end_idx].copy(),
         aero_moment_cg=aero_moment_cg_hist[:end_idx].copy(),
         kinetic_energy=kin_out,

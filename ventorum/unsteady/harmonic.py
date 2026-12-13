@@ -118,6 +118,7 @@ from ventorum.unsteady.rings import (
     RingGroundImage,
     RingLattice,
     _ring_pair_cores,
+    _seal_core_paths,
     build_ring_lattice,
     ground_image_rings,
 )
@@ -633,6 +634,8 @@ def _steady_velocity_at(
             vw_i = steady_wake_velocity(Pc, img.te_left, img.te_right, img.wake_dir, rc_w)
             v_out[i0:i1] += img.sign * np.einsum("mni,n->mi", vr_i, gamma_rings)
             v_out[i0:i1] += img.sign * np.einsum("msi,s->mi", vw_i, g_te)
+        if rings._seal is not None:
+            rings._seal.add(v_out[i0:i1], Pc, rc_r, gamma=gamma_rings, ground=ground, image_only=image_only)
     return v_out
 
 
@@ -1057,6 +1060,8 @@ class _HarmonicRingSystem:
             cp_g, nbc_g, corners_g, self.rc_ring,
             side_nodes=sn_g, side_counts=sc_g, ground=self.ground, precision=prec, out_tensor=True,
         ).to(torch.float64)
+        if rings._seal is not None:
+            rings._seal.add(A_bb_g, cp_g, self.rc_ring, normals=nbc_g, ground=self.ground, precision=prec)
         A_bw_steady_g = RK.steady_wake_normal_influence_gpu(
             cp_g, nbc_g, te_l_g, te_r_g, wd_g, self.rc_wake,
             ground=self.ground, precision=prec, out_tensor=True,
@@ -1156,6 +1161,9 @@ class _HarmonicRingSystem:
                 ground=ground, img_mode=img_mode, precision=prec, out_tensor=True,
             ).to(torch.float64)
             v_out_g[i0:i1] = torch.einsum("mni,n->mi", vr, gamma_rings_g) + torch.einsum("msi,s->mi", vw, g_te_g)
+            if self.rings._seal is not None:
+                self.rings._seal.add(v_out_g[i0:i1], Pc_g, rc_r, gamma=gamma_rings_g, ground=ground,
+                                     image_only=img_mode == 2, precision=prec)
         return v_out_g.cpu().numpy()
 
     def _solve_mean_state_gpu(self) -> None:
@@ -1269,6 +1277,8 @@ class _HarmonicRingSystem:
                 Pc_g, te_l_g, te_r_g, wd_g, rc_w,
                 ground=self.ground, precision=prec, out_tensor=True,
             )
+            if rings._seal is not None:
+                rings._seal.add(vr, Pc_g, rc_r, ground=self.ground, precision=prec)
             self._contract_load_vel_gpu(vr, i0, i1, FM_bound_g, SL_bound_g)
             self._contract_load_vel_gpu(vw, i0, i1, FM_sw_g, SL_sw_g)
 
@@ -1319,6 +1329,8 @@ class _HarmonicRingSystem:
             st["cp"], st["normal_bc"], st["te_left"], st["te_right"], st["wake_dir"], self.rc_wake,
             ground=ground, img_mode=2, precision="float64", out_tensor=True,
         )
+        if self.rings._seal is not None:
+            self.rings._seal.add(a_r, st["cp"], self.rc_ring, normals=st["normal_bc"], ground=ground, image_only=True)
         return (a_r @ Gamma_0_g + a_w @ g_te_g).cpu().numpy()
 
     def _varying_steady_matvec_gpu(self, ground: GroundPlane | None, wd: np.ndarray) -> np.ndarray:
@@ -1349,6 +1361,9 @@ class _HarmonicRingSystem:
                 st["cp"], st["normal_bc"], st["te_left"], st["te_right"], wd_g, self.rc_wake,
                 ground=ground, img_mode=2, precision="float64", out_tensor=True,
             )
+            if self.rings._seal is not None:
+                self.rings._seal.add(a_ri, st["cp"], self.rc_ring, normals=st["normal_bc"],
+                                     ground=ground, image_only=True)
             v_g = v_g + a_ri @ Gamma_0_g + a_wi @ g_te_g
         return v_g.cpu().numpy()
 
@@ -1387,6 +1402,8 @@ class _HarmonicRingSystem:
                     Pc_g, st["te_left"], st["te_right"], wd_g, rc_w,
                     ground=ground, img_mode=2, precision="float64", out_tensor=True,
                 )
+                if self.rings._seal is not None:
+                    self.rings._seal.add(vr_i, Pc_g, rc_r, ground=ground, image_only=True)
                 v_out_g[i0:i1] += torch.einsum("mni,n->mi", vr_i, Gamma_0_g)
                 v_out_g[i0:i1] += torch.einsum("msi,s->mi", vw_i, g_te_g)
         return v_out_g.cpu().numpy()
@@ -1600,6 +1617,9 @@ class _HarmonicRingSystem:
             cp_g, nbc_g, te_l_g, te_r_g, wd_g, self.rc_wake,
             ground=self.ground, precision="float64", out_tensor=True,
         )
+        seal = _seal_core_paths(self.lattice, rings, corners_d, ak_d, bk_d)
+        if seal is not None:
+            seal.add(a_r, cp_g, self.rc_ring, normals=nbc_g, ground=self.ground)
         v_sys = (a_r @ Gamma_0_g + a_w @ g_te_g).cpu().numpy()
 
         (
@@ -1649,6 +1669,8 @@ class _HarmonicRingSystem:
                 Pc_g, te_l_g, te_r_g, wd_g, rc_w,
                 ground=self.ground, precision="float64", out_tensor=True,
             )
+            if seal is not None:
+                seal.add(vr, Pc_g, rc_r, ground=self.ground)
             v_ind_u_g[i0:i1] = torch.einsum("mni,n->mi", vr, Gamma_0_g) + torch.einsum("msi,s->mi", vw, g_te_g)
 
         v_ind_d = v_ind_u_g.cpu().numpy()[load_inv_idx]
@@ -2062,6 +2084,8 @@ class _HarmonicRingSystem:
                 rings.cp, rings.normal_bc, self.img.te_left, self.img.te_right, self.img.wake_dir, self.rc_wake,
             )
 
+        if rings._seal is not None:
+            rings._seal.add(A_bb, rings.cp, self.rc_ring, normals=rings.normal_bc, ground=self.ground)
         self.A_bb = A_bb
         self.A_bw_steady = A_bw_steady
         self.A_steady = A_bb.copy()
@@ -2433,6 +2457,9 @@ class _HarmonicRingSystem:
             @ self.Gamma_0
             + steady_wake_normal_influence(cp_d, nbc_d, te_l_d, te_r_d, wd, self.rc_wake) @ g_te
         )
+        seal = _seal_core_paths(self.lattice, rings, corners_d, ak_d, bk_d)
+        if seal is not None:
+            seal.add(v_sys, cp_d, self.rc_ring, normals=nbc_d, gamma=self.Gamma_0, ground=self.ground)
         img_corners = None
         img_sn = None
         img_tl = None
@@ -2490,6 +2517,8 @@ class _HarmonicRingSystem:
             rc_r = _slice_rc_rows(rc_load_u_ring, i0, i1)
             rc_w = _slice_rc_rows(rc_load_u_wake, i0, i1)
             vr = ring_velocity(Pc, corners_d, rc_r, side_nodes=sn_d, side_counts=sc)
+            if seal is not None:
+                seal.add(vr, Pc, rc_r, ground=self.ground)
             vw = steady_wake_velocity(Pc, te_l_d, te_r_d, wd, rc_w)
             v_ind_u[i0:i1] += np.einsum("mni,n->mi", vr, self.Gamma_0)
             v_ind_u[i0:i1] += np.einsum("msi,s->mi", vw, g_te)
@@ -2694,6 +2723,9 @@ class _HarmonicRingSystem:
                 rings.cp, rings.normal_bc, img.te_left, img.te_right, img.wake_dir, self.rc_wake,
             ) @ self.Gamma_0[rings.te_indices]
         )
+        if rings._seal is not None:
+            rings._seal.add(v, rings.cp, self.rc_ring, normals=rings.normal_bc,
+                            gamma=self.Gamma_0, ground=ground, image_only=True)
         return v
 
     def _varying_steady_matvec(self, ground: GroundPlane | None, wd: np.ndarray) -> np.ndarray:
@@ -2718,6 +2750,9 @@ class _HarmonicRingSystem:
                     rings.cp, rings.normal_bc, img.te_left, img.te_right, img.wake_dir, self.rc_wake,
                 ) @ g_te
             )
+            if rings._seal is not None:
+                rings._seal.add(v, rings.cp, self.rc_ring, normals=rings.normal_bc,
+                                gamma=self.Gamma_0, ground=ground, image_only=True)
         return v
 
     def _varying_steady_load_vel(self, ground: GroundPlane | None, wd: np.ndarray) -> np.ndarray:
@@ -2742,6 +2777,8 @@ class _HarmonicRingSystem:
                 vw_i = steady_wake_velocity(Pc, img.te_left, img.te_right, img.wake_dir, rc_w)
                 v_out[i0:i1] += img.sign * np.einsum("mni,n->mi", vr_i, self.Gamma_0)
                 v_out[i0:i1] += img.sign * np.einsum("msi,s->mi", vw_i, g_te)
+                if rings._seal is not None:
+                    rings._seal.add(v_out[i0:i1], Pc, rc_r, gamma=self.Gamma_0, ground=ground, image_only=True)
         return v_out
 
     def _contract_load_vel(
@@ -2790,6 +2827,8 @@ class _HarmonicRingSystem:
                 vw += self.img.sign * steady_wake_velocity(
                     Pc, self.img.te_left, self.img.te_right, self.img.wake_dir, rc_w,
                 )
+            if rings._seal is not None:
+                rings._seal.add(vr, Pc, rc_r, ground=self.ground)
             self._contract_load_vel(vr, i0, i1, FM_bound, SL_bound)
             self._contract_load_vel(vw, i0, i1, FM_sw, SL_sw)
 

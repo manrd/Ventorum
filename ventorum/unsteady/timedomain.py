@@ -153,6 +153,7 @@ from ventorum.unsteady.harmonic import (
 from ventorum.unsteady.rings import (
     RingLattice,
     _ring_pair_cores,
+    _seal_core_paths,
     build_ring_lattice,
 )
 from ventorum.utils.vec import cross3
@@ -160,6 +161,9 @@ from ventorum.utils.vec import cross3
 # Chunk sizes for bounded temporary memory in wake and load kernel calls.
 _WAKE_ROW_CHUNK = 32
 _LOAD_POINT_CHUNK = 256
+#: Leading-edge pressure lag in semichord times for NACA 0012.
+#: J. G. Leishman and T. S. Beddoes (1989), J. American Helicopter Society 34(3).
+_PRESSURE_LAG_TP = 1.7
 # Logical core-array budget [B] for the wake rows of one fused GPU sum.
 # Keep the launch partitions fixed when the kernels read compact strip cores.
 _FUSED_RC_BYTES = 64 * 1024 * 1024
@@ -840,7 +844,7 @@ class _TimeDomainResponse:
         Per-strip section lift coefficient per step [-], shape
         ``(n_steps + 1, n_strips)``.
     local_cl : numpy.ndarray
-        Circulatory lift coefficient [-] at the local onset speed per strip and step.
+        Lagged potential normal-force coefficient [-] per strip and step.
     gamma_bound : numpy.ndarray
         Bound vortex-ring circulations at the last step [m^2/s], shape
         ``(n_panels,)``.
@@ -1873,6 +1877,10 @@ def _assemble_control_rig(
             )
         )
 
+    # Each corrected column depends on the return path to the closure.
+    # Refresh the entire column before adding its new core difference.
+    if rings._seal is not None:
+        col_set.update(rings._seal.columns)
     moving_row_panels = np.array(sorted(row_set), dtype=np.int64)
     moving_col_panels = np.array(sorted(col_set), dtype=np.int64)
     col_mask = np.ones(n_p, dtype=bool)
@@ -2999,6 +3007,11 @@ class _TimeDomainStepper:
         # GPU fallback must not retain a peak from a discarded evaluation.
         self.local_mach = np.zeros(n_steps_int + 1, dtype=np.float64)
         self.local_cl = np.zeros((n_steps_int + 1, n_s), dtype=np.float64)
+        # A coupling retry can overwrite the current slot. It always reads
+        # the previous accepted step from the other slot.
+        self._potential_cn = np.zeros((2, n_s), dtype=np.float64)
+        self._strip_speed = np.zeros((2, n_s), dtype=np.float64)
+        self._qc_arm = np.asarray(lattice.qc_mid) - rp
         self.rings = rings
         self.ground = ground
         self.backend = backend
@@ -3081,6 +3094,7 @@ class _TimeDomainStepper:
         self.a_kink_b = a_kink_b
         self.b_kink_b = b_kink_b
         self.leg_normal_b = leg_normal_b
+        self._seal_b = _seal_core_paths(lattice, rings, corners_b, a_kink_b, b_kink_b)
 
         self.P_load_u_b = P_load_u_b
         self.arm_b = arm_b
@@ -3181,6 +3195,8 @@ class _TimeDomainStepper:
                 backend=backend,
             )
 
+        if self._seal_b is not None:
+            self._seal_b.add(A_bb_real, self.cp_b, self.rc_ring, normals=self.normal_bc_b, backend=backend)
         self.A_bb_real = A_bb_real
         self.lu_Abb = sl.lu_factor(A_bb_real) if (self.ground is None and not self.controls_vary) else None
         self.V_bound_load_b = (
@@ -3367,6 +3383,7 @@ class _TimeDomainStepper:
         st["rp"] = engine._f64(self.rp)
         st["V_0"] = engine._f64(self.V_0)
         st["L_0"] = engine._f64(self.L_0)
+        st["strip_normal"] = engine._f64(self.lattice.normal)
         st["f_te"] = engine._f64(self.f_te)
         st["wake_conv"] = engine._f64(self.wake_conv)
         st["v_base_wake"] = engine._f64(self.v_base_wake)
@@ -3421,6 +3438,8 @@ class _TimeDomainStepper:
             precision=prec,
             out_tensor=True,
         ).to(torch.float64)
+        if self._seal_b is not None:
+            self._seal_b.add(A_bb_real_g, st["cp_b"], self.rc_ring, normals=st["normal_bc_b"], precision=prec)
         st["A_bb_real"] = A_bb_real_g
         if self.ground is None and not self.controls_vary:
             st["lu_Abb"], st["piv_Abb"] = torch.linalg.lu_factor(A_bb_real_g)
@@ -3909,6 +3928,9 @@ class _TimeDomainStepper:
                 backend=backend,
             )
             A_bb_mean = self.A_bb_real - A_img0
+            if self._seal_b is not None:
+                self._seal_b.add(A_bb_mean, self.cp_b, self.rc_ring, normals=self.normal_bc_b,
+                                 ground=ground, image_only=True, backend=backend)
             self.lu_Abb = sl.lu_factor(A_bb_mean)
             self.prev_pose_ge = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
             A_steady = A_bb_mean.copy()
@@ -4022,6 +4044,9 @@ class _TimeDomainStepper:
                 out_tensor=True,
             ).to(torch.float64)
             A_bb_mean_g = st["A_bb_real"] + A_img0_signed
+            if self._seal_b is not None:
+                self._seal_b.add(A_bb_mean_g, st["cp_b"], self.rc_ring, normals=st["normal_bc_b"],
+                                 ground=ground, image_only=True, precision=prec)
             st["lu_Abb"], st["piv_Abb"] = torch.linalg.lu_factor(A_bb_mean_g)
             self.prev_pose_ge = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
@@ -4097,16 +4122,61 @@ class _TimeDomainStepper:
             rate_step=rate_s,
         )
 
-    def _section_loads(
+    def _record_stall(self, normal_force: np.ndarray, speed: np.ndarray) -> None:
+        """Lag the potential normal load [N] at the local strip speed [m/s].
+
+        Use the pressure deficiency of J. G. Leishman and T. S. Beddoes
+        (1989). Integrate speed over the step [s] with the trapezoidal
+        rule. Apply the change of normal coefficient [-] at mid-step.
+        The first sample has no pressure deficiency.
+        """
+        i = self.step
+        slot = i % 2
+        self._strip_speed[slot] = speed
+        cn = self._potential_cn[slot]
+        q_area = 0.5 * self.rho * speed**2 * self.strip_area
+        cn.fill(0.0)
+        np.divide(normal_force, q_area, out=cn, where=q_area > 0.0)
+        if i == 0:
+            self.local_cl[i] = cn
+            return
+        previous = self._potential_cn[1 - slot]
+        ds = self.dt * (speed + self._strip_speed[1 - slot]) / self.lattice.chord
+        half = np.exp(-0.5 * ds / _PRESSURE_LAG_TP)
+        deficiency = (previous - self.local_cl[i - 1]) * half**2 + (cn - previous) * half
+        self.local_cl[i] = cn - deficiency
+
+    def _section_flow(
         self,
-        strip_gamma: np.ndarray,
         R: np.ndarray | None,
         x_ref: np.ndarray,
         v_trans: np.ndarray,
         omega: np.ndarray,
         time: float,
-    ) -> tuple[np.ndarray | None, np.ndarray | None]:
-        """Record local Cl [-] and return polar loads [N, N m] in mean axes.
+        load_points: np.ndarray | None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+        """Get quarter-chord arms [m], onset and speed [m/s] and the load gust [m/s].
+
+        Evaluate the gust at the load points and quarter chords in one batch.
+        """
+        arm = self._qc_arm if R is None else self._qc_arm @ R.T
+        onset = self.V_0 - v_trans - cross3(omega[None, :], arm)
+        gust_load = None
+        if self.gust_fn is not None:
+            gust = _eval_gust(self.gust_fn, np.vstack((load_points, x_ref + arm)), time)
+            onset += gust[-self.n_strips:]
+            gust_load = gust[:-self.n_strips]
+        return arm, onset, np.linalg.norm(onset, axis=1), gust_load
+
+    def _section_loads(
+        self,
+        strip_gamma: np.ndarray,
+        R: np.ndarray | None,
+        arm: np.ndarray,
+        onset: np.ndarray,
+        speed: np.ndarray,
+    ) -> tuple[np.ndarray | None, np.ndarray]:
+        """Return polar loads [N, N m] in mean axes.
 
         Use the steady section moment rule of Katz and Plotkin (2001):
         ``q_local c^2 width Cm(alpha_eff)`` about ``n_lift x onset``.
@@ -4130,34 +4200,22 @@ class _TimeDomainStepper:
             Strip circulation [m^2/s], shape (n_strips,).
         R : numpy.ndarray or None
             Body-to-mean rotation [-], shape (3, 3), or None for identity.
-        x_ref : numpy.ndarray
-            Moved reference point [m], shape (3,).
-        v_trans : numpy.ndarray
-            Body translation velocity [m/s], shape (3,).
-        omega : numpy.ndarray
-            Body angular velocity [rad/s] in mean axes, shape (3,).
-        time : float
-            Sample time [s].
+        arm : numpy.ndarray
+            Quarter-chord moment arms [m], shape (n_strips, 3).
+        onset : numpy.ndarray
+            Relative onset velocities [m/s], shape (n_strips, 3).
+        speed : numpy.ndarray
+            Relative onset speeds [m/s], shape (n_strips,).
 
         Returns
         -------
         drag : numpy.ndarray or None
             Profile force [N] per strip, shape (n_strips, 3), or None.
-        moment : numpy.ndarray or None
-            Sum of pitch couples and drag moments [N m], shape (3,), or None.
+        moment : numpy.ndarray
+            Sum of pitch couples and drag moments [N m], shape (3,).
         """
         lattice = self.lattice
-        arm = np.asarray(lattice.qc_mid) - self.rp
-        if R is not None:
-            arm = arm @ R.T
-        onset = self.V_0 - v_trans - cross3(omega[None, :], arm)
-        if self.gust_fn is not None:
-            onset = onset + _eval_gust(self.gust_fn, x_ref + arm, time)
-        speed = np.linalg.norm(onset, axis=1)
         cl = 2.0 * strip_gamma / (np.maximum(speed, 1e-300) * lattice.chord)
-        self.local_cl[self.step] = cl
-        if not self._section_moment_groups and not self._section_drag_groups:
-            return None, None
 
         direction = onset / np.maximum(speed[:, None], 1e-300)
         alpha_eff = lattice.alpha_L0 + cl / np.maximum(lattice.a0, 1e-9)
@@ -4315,6 +4373,10 @@ class _TimeDomainStepper:
                     self.rc_ring,
                     backend=backend,
                 )
+                if self._seal_b is not None:
+                    self._seal_b = _seal_core_paths(lattice, rings, self.corners_b, self.a_kink_b, self.b_kink_b)
+                    self._seal_b.add(self.A_bb_real, self.cp_b, self.rc_ring, normals=self.normal_bc_b,
+                                     backend=backend)
                 if ground is None:
                     self.lu_Abb = sl.lu_factor(self.A_bb_real)
                 self.prev_dd = dd_use.copy()
@@ -4412,6 +4474,7 @@ class _TimeDomainStepper:
             base_l = None
             base_r = None
 
+        seal = None if self._seal_b is None else self._seal_b.moved(rp, x_ref, R)
         if ground is not None:
             pose_key = (xn, yn, zn, roll_n, pitch_n, yaw_n)
             pose_changed = (self.prev_pose_ge is None) or (pose_key != self.prev_pose_ge) or ctrl_changed
@@ -4427,7 +4490,11 @@ class _TimeDomainStepper:
                     side_counts=rings.side_counts,
                     backend=backend,
                 )
-                self.lu_Abb = sl.lu_factor(self.A_bb_real - A_img)
+                bound = self.A_bb_real - A_img
+                if seal is not None:
+                    seal.add(bound, cp, self.rc_ring, normals=normal_bc, ground=ground,
+                             image_only=True, backend=backend)
+                self.lu_Abb = sl.lu_factor(bound)
                 self.prev_pose_ge = pose_key
 
         v_surf_cp = v_trans[None, :] + cross3(omega_g[None, :], cp - x_ref[None, :])
@@ -4561,15 +4628,15 @@ class _TimeDomainStepper:
                     core_cache=self._wake_core_cache,
                 )
 
+        if seal is not None:
+            seal.add(v_ind_u, P_load_u, self.rc_load_u_ring, gamma=gamma_n, ground=ground, backend=backend)
         v_ind_load = v_ind_u[self.load_inv_idx]
 
         v_surf_load = v_trans[None, :] + cross3(omega_g[None, :], arm_all)
         if v_fl_load is not None:
             v_surf_load = v_surf_load + v_fl_load
-        if gust_fn is None:
-            v_onset_load = self.V_0[None, :]
-        else:
-            v_onset_load = self.V_0[None, :] + _eval_gust(gust_fn, P_load_u, t_now)[self.load_inv_idx]
+        arm_qc, onset, speed, gust_load = self._section_flow(R, x_ref, v_trans, omega_g, t_now, P_load_u)
+        v_onset_load = self.V_0[None, :] if gust_load is None else self.V_0[None, :] + gust_load[self.load_inv_idx]
         V_tot = v_onset_load - v_surf_load + v_ind_load
         V_eff = V_tot - np.sum(V_tot * seg_normal, axis=1, keepdims=True) * seg_normal
 
@@ -4582,8 +4649,11 @@ class _TimeDomainStepper:
         M_tot = np.sum(cross3(arm_all, F_seg), axis=0)
         s_lift = np.zeros(self.n_strips, dtype=np.float64)
         np.add.at(s_lift, self.eval_strips, F_seg @ self.L_0)
-        drag, moment = self._section_loads(gamma_n[self.te_idx], R, x_ref, v_trans, omega_g, t_now)
-        if moment is not None:
+        # The potential load excludes the polar drag. Each set of segments
+        # has the same strip and chord order as the bound panels.
+        strip_force = F_seg.reshape(-1, self.n_strips, rings.n_chord, 3).sum(axis=(0, 2))
+        if self._section_moment_groups or self._section_drag_groups:
+            drag, moment = self._section_loads(gamma_n[self.te_idx], R, arm_qc, onset, speed)
             M_tot += moment
             if drag is not None:
                 F_tot += drag.sum(axis=0)
@@ -4605,6 +4675,7 @@ class _TimeDomainStepper:
             else:
                 M_tot = M_tot + np.sum(cross3(arm_ring, F_am), axis=0)
             np.add.at(s_lift, rings.panel_strip, F_am @ self.L_0)
+            strip_force += F_am.reshape(self.n_strips, rings.n_chord, 3).sum(axis=1)
 
         if self.te_correction and n_active >= 1:
             if self.V_bound_te_b is not None:
@@ -4676,6 +4747,8 @@ class _TimeDomainStepper:
                     core_cache=self._wake_core_cache,
                 )
 
+            if seal is not None:
+                seal.add(v_ind_te, p_te, self.rc_te_ring, gamma=gamma_n, ground=ground, backend=backend)
             v_surf_te = v_trans[None, :] + cross3(omega_g[None, :], arm_te)
             if v_fl_te is not None:
                 v_surf_te = v_surf_te + v_fl_te
@@ -4686,7 +4759,10 @@ class _TimeDomainStepper:
             F_tot = F_tot + np.sum(F_te, axis=0)
             M_tot = M_tot + np.sum(cross3(arm_te, F_te), axis=0)
             s_lift = s_lift + (F_te @ self.L_0)
+            strip_force += F_te
 
+        normal = lattice.normal if R is None else lattice.normal @ R.T
+        self._record_stall(np.sum(strip_force * normal, axis=1), speed)
         CL_step = float((F_tot @ self.L_0) / self.qS)
         CD_step = float((F_tot @ self.d_0) / self.qS)
         CY_step = float((F_tot @ self.S_0) / self.qS)
@@ -4842,6 +4918,10 @@ class _TimeDomainStepper:
                     st["rc_ring"],
                     precision=prec,
                 )
+                if self._seal_b is not None:
+                    self._seal_b = _seal_core_paths(lattice, rings, self.corners_b, self.a_kink_b, self.b_kink_b)
+                    self._seal_b.add(st["A_bb_real"], st["cp_b"], self.rc_ring, normals=st["normal_bc_b"],
+                                     precision=prec)
                 if ground is None:
                     st["lu_Abb"], st["piv_Abb"] = torch.linalg.lu_factor(st["A_bb_real"])
                 self.prev_dd = dd_use.copy()
@@ -4940,6 +5020,7 @@ class _TimeDomainStepper:
             base_l_g = None
             base_r_g = None
 
+        seal = None if self._seal_b is None else self._seal_b.moved(rp, x_ref, R)
         if ground is not None:
             pose_key = (xn, yn, zn, roll_n, pitch_n, yaw_n)
             pose_changed = (self.prev_pose_ge is None) or (pose_key != self.prev_pose_ge) or ctrl_changed
@@ -4956,6 +5037,9 @@ class _TimeDomainStepper:
                     precision=prec,
                     out_tensor=True,
                 ).to(torch.float64)
+                if seal is not None:
+                    seal.add(A_img_signed, cp_g, self.rc_ring, normals=normal_bc_g,
+                             ground=ground, image_only=True, precision=prec)
                 st["lu_Abb"], st["piv_Abb"] = torch.linalg.lu_factor(st["A_bb_real"] + A_img_signed)
                 self.prev_pose_ge = pose_key
 
@@ -5112,6 +5196,8 @@ class _TimeDomainStepper:
                     precision=prec,
                 )
 
+        if seal is not None:
+            seal.add(v_ind_u_g, P_load_u_g, self.rc_load_u_ring, gamma=gamma_n_g, ground=ground, precision=prec)
         v_ind_load_g = v_ind_u_g[st["load_inv_idx"]]
 
         v_surf_load_g = v_trans_g[None, :] + torch.linalg.cross(
@@ -5119,10 +5205,13 @@ class _TimeDomainStepper:
         )
         if v_fl_load_g is not None:
             v_surf_load_g = v_surf_load_g + v_fl_load_g
-        if gust_fn is None:
+        arm_qc, onset, speed, gust_load = self._section_flow(
+            R, x_ref, v_trans, omega_g, t_now, None if gust_fn is None else P_load_u_g.cpu().numpy(),
+        )
+        if gust_load is None:
             v_onset_load_g = st["V_0"][None, :]
         else:
-            vg_load_g = engine._f64(_eval_gust(gust_fn, P_load_u_g.cpu().numpy(), t_now))
+            vg_load_g = engine._f64(gust_load)
             v_onset_load_g = st["V_0"][None, :] + vg_load_g[st["load_inv_idx"]]
         V_tot_g = v_onset_load_g - v_surf_load_g + v_ind_load_g
         V_eff_g = V_tot_g - torch.sum(V_tot_g * seg_normal_g, dim=1, keepdim=True) * seg_normal_g
@@ -5141,10 +5230,11 @@ class _TimeDomainStepper:
         F_tot_g = torch.sum(F_seg_g, dim=0)
         M_tot_g = torch.sum(torch.linalg.cross(arm_all_g, F_seg_g, dim=-1), dim=0)
         s_lift_g = _strip_sum_gpu(F_seg_g @ st["L_0"], st["eval_strip_gather"])
+        strip_force_g = F_seg_g.reshape(-1, self.n_strips, rings.n_chord, 3).sum(dim=(0, 2))
         polar_loads = bool(self._section_moment_groups or self._section_drag_groups)
         if polar_loads:
             drag, moment = self._section_loads(
-                gamma_n_g[st["te_idx"]].cpu().numpy(), R, x_ref, v_trans, omega_g, t_now,
+                gamma_n_g[st["te_idx"]].cpu().numpy(), R, arm_qc, onset, speed,
             )
             M_tot_g = M_tot_g + engine._f64(moment)
             if drag is not None:
@@ -5170,6 +5260,7 @@ class _TimeDomainStepper:
             else:
                 M_tot_g = M_tot_g + torch.sum(torch.linalg.cross(arm_ring_g, F_am_g, dim=-1), dim=0)
             s_lift_g = s_lift_g + _strip_sum_gpu(F_am_g @ st["L_0"], st["panel_strip_gather"])
+            strip_force_g += F_am_g.reshape(self.n_strips, rings.n_chord, 3).sum(dim=1)
 
         if self.te_correction and n_active >= 1:
             V_bound_te_b_g = st["V_bound_te_b"]
@@ -5249,6 +5340,8 @@ class _TimeDomainStepper:
                     precision=prec,
                 )
 
+            if seal is not None:
+                seal.add(v_ind_te_g, p_te_g, self.rc_te_ring, gamma=gamma_n_g, ground=ground, precision=prec)
             v_surf_te_g = v_trans_g[None, :] + torch.linalg.cross(
                 omega_g_g[None, :].expand_as(arm_te_g), arm_te_g, dim=-1,
             )
@@ -5264,18 +5357,16 @@ class _TimeDomainStepper:
             F_tot_g = F_tot_g + torch.sum(F_te_g, dim=0)
             M_tot_g = M_tot_g + torch.sum(torch.linalg.cross(arm_te_g, F_te_g, dim=-1), dim=0)
             s_lift_g = s_lift_g + (F_te_g @ st["L_0"])
+            strip_force_g += F_te_g
 
-        # Without polar loads, copy strip circulation with the loads for
-        # the stall check. This keeps one transfer per step.
-        outputs = [F_tot_g, M_tot_g, s_lift_g]
-        if not polar_loads:
-            outputs.append(gamma_n_g[st["te_idx"]])
+        # Copy the normal force with the reported loads in one transfer.
+        normal_g = _rotate_vecs_gpu(st["strip_normal"], R_g)
+        outputs = [F_tot_g, M_tot_g, s_lift_g, (strip_force_g * normal_g).sum(dim=1)]
         loads_host = torch.cat(outputs, dim=0).cpu().numpy()
         F_tot = loads_host[:3].copy()
         M_tot = loads_host[3:6].copy()
         s_lift = loads_host[6:6 + self.n_strips]
-        if not polar_loads:
-            self._section_loads(loads_host[6 + self.n_strips:], R, x_ref, v_trans, omega_g, t_now)
+        self._record_stall(loads_host[6 + self.n_strips:], speed)
 
         CL_step = float((F_tot @ self.L_0) / self.qS)
         CD_step = float((F_tot @ self.d_0) / self.qS)

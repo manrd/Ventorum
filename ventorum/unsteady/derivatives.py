@@ -714,6 +714,7 @@ def _build_unsteady_trust(
     wake_chords: float,
     history_time: np.ndarray | None = None,
     strip_cl: np.ndarray | None = None,
+    force_cl: np.ndarray | None = None,
     alpha_eff: np.ndarray | None = None,
     airfoils: Sequence | None = None,
     base_totals: Any = None,
@@ -723,8 +724,10 @@ def _build_unsteady_trust(
 ) -> tuple[TrustScore | None, list[str]]:
     """Add unsteady notes and apply steady stall rules to stored history loads.
 
-    ``history_time`` [s] selects a time-history check. The local circulatory
-    ``strip_cl`` [-] and ``alpha_eff`` [rad] have one row per time and one column per
+    ``history_time`` [s] selects a time-history check. Use the lagged potential
+    normal coefficient ``strip_cl`` [-] for stall. Use the nominal force coefficient
+    ``force_cl`` [-] only for a note. Both and the equivalent angle
+    ``alpha_eff`` [rad] have one row per time and one column per
     strip. ``airfoils`` holds the section polar of each strip. A caller
     without a time history retains the mean-state trust. With ``lattice``,
     omit the strips beside its unresolved open slits from the history check.
@@ -804,7 +807,7 @@ def _build_unsteady_trust(
                 history_notes.append(
                     "History section-stall check excluded the strips beside an unresolved open slit: "
                     + "; ".join(labels) + " (zero-based lattice indices). "
-                    "Their strip circulation does not resolve section stall. "
+                    "Their strip loads do not resolve section stall. "
                     + ("The other strips remain checked." if np.any(keep)
                        else "No strips remain for the history section-stall check.")
                 )
@@ -840,7 +843,26 @@ def _build_unsteady_trust(
                     worst_warnings = messages
                     worst_recommendations = advice
                     worst_time = float(history_time[index])
-            history_notes.extend(f"{msg} History peak at t = {worst_time:.6g} s." for msg in worst_warnings)
+            history_notes.extend(
+                f"{msg} History peak at t = {worst_time:.6g} s. The section check uses the lagged normal force."
+                for msg in worst_warnings
+            )
+            if force_cl is not None and np.any(keep) and worst_penalty < 0.5:
+                # Test both signs against the same static coefficient limits.
+                # A nominal force coefficient cannot give an effective angle.
+                for extreme in (np.max, np.min):
+                    peak = extreme(force_cl, axis=0)[keep]
+                    stats = polar_stats(limits, peak, np.zeros_like(peak))
+                    penalty, _, _ = _section_stall_outcome(
+                        float(np.max(np.abs(peak))), 0.0, linear_model=True, polar=stats,
+                    )
+                    if penalty >= 0.5:
+                        history_notes.append(
+                            "The force coefficient strip_cl exceeds a static stall limit at nominal "
+                            "dynamic pressure. The lagged potential normal force at local dynamic "
+                            "pressure stays within the stall limits. Trust uses the lagged value."
+                        )
+                        break
             if trust_copy is not None:
                 old_penalty = trust_copy.factors.get("stall_proximity", 0.0)
                 if worst_penalty > old_penalty:

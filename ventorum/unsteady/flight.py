@@ -569,6 +569,7 @@ def _build_free_flight_result(
         peak_local_mach=resp.peak_local_mach,
         peak_local_mach_time=resp.peak_local_mach_time,
         strip_cl=resp.local_cl,
+        force_cl=resp.strip_cl,
         alpha_eff=lattice.alpha_L0 + resp.local_cl / (
             np.maximum(lattice.a0, 1e-9) / prandtl_glauert_beta([condition])[0]
         ),

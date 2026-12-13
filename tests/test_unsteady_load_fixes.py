@@ -17,6 +17,7 @@ from ventorum.unsteady.timedomain import (
     _build_dynamic_control_rig,
     _compute_flap_velocities,
     _deform_body_geometry,
+    _solve_time_rings,
 )
 
 pytestmark = pytest.mark.filterwarnings("ignore::RuntimeWarning")
@@ -255,15 +256,29 @@ def test_polar_moment_axis_follows_a_rolled_wing(device):
                                atol=1e-13, rtol=1e-12)
 
 
-@pytest.mark.parametrize("alpha_deg,n_chord", [(3, 8), (6, 8), (3, 16), (6, 16)])
-def test_sealed_flap_derivatives_at_incidence(device, alpha_deg, n_chord):
-    """Check lift and pitch slopes [1/rad] on both chordwise meshes."""
+@pytest.mark.parametrize("alpha_deg,n_chord,swept", [
+    (3, 8, False), (6, 8, False), (3, 16, False), (6, 16, False),
+    (6, 6, False), (6, 6, True),
+])
+def test_sealed_flap_derivatives_at_incidence(device, alpha_deg, n_chord, swept):
+    """Check control slopes [1/rad] with fixed and moved chordwise nodes."""
     ac = _aircraft()
-    ac.surfaces[0].controls = [
-        vt.ControlSurface("flap", 0.0, 0.5, 0.5),
-        vt.ControlSurface("aileron", 0.5, 1.0, 0.875, symmetric=False),
+    wing = ac.surfaces[0]
+    if n_chord == 6:
+        ac.ref_point[0] = 0.3
+    if swept:
+        wing.sweep_le = np.radians(20.0)
+        wing.dihedral = np.radians(5.0)
+        wing.sections[0].chord, wing.sections[1].chord = 1.2, 0.7
+        wing.sections[1].twist = np.radians(-2.0)
+        for section in wing.sections:
+            section.airfoil = vt.LinearAirfoil(alpha_L0=np.radians(-2.0), Cm0=-0.05)
+    wing.controls = [
+        vt.ControlSurface("flap", 0.0, 0.5, 0.7 if swept else 0.5),
+        vt.ControlSurface("aileron", 0.5, 1.0, 0.8 if swept else 0.875, symmetric=False),
     ]
-    settings = vt.SolverSettings(n_panels=5, n_chord=n_chord, spacing="uniform", chord_spacing="uniform")
+    settings = vt.SolverSettings(n_panels=6 if n_chord == 6 else 5, n_chord=n_chord,
+                                 spacing="uniform", chord_spacing="uniform")
     condition = vt.FlightCondition(V_inf=20.0, alpha=np.radians(alpha_deg))
     steady = vt.control_derivatives(ac, condition, settings, controls=["flap"], step_deg=0.5,
                                     hinge_alpha=False).derivatives["flap"]
@@ -274,13 +289,63 @@ def test_sealed_flap_derivatives_at_incidence(device, alpha_deg, n_chord):
     step = np.radians(0.5)
     minus, plus = [vt.time_response(ac, condition, settings, n_steps=1, initial_wake="steady",
                                     controls={"flap": np.full(2, angle)}) for angle in (-step, step)]
-    harmonic = vt.dynamic_derivatives(ac, condition, settings, controls=["flap"])
+    names = ["flap", "aileron"] if swept else ["flap"]
+    harmonic = vt.dynamic_derivatives(ac, condition, settings, controls=names)
     assert minus.device == plus.device == harmonic.device == device
     slopes = [(getattr(plus, c)[0] - getattr(minus, c)[0]) / (2 * step) for c in ("CL", "Cm")]
     limits = [harmonic.k0[f"{c}_delta_flap"] for c in ("CL", "Cm")]
     # The ring wake starts a quarter panel aft of the physical trailing edge.
     np.testing.assert_allclose(slopes, [steady.CL, steady.Cm], rtol=1e-3, atol=1e-4)
     np.testing.assert_allclose(limits, [linear.CL, linear.Cm], rtol=1e-3, atol=1e-4)
+    if swept:
+        steady, linear = [
+            vt.control_derivatives(ac, condition, settings, controls=["aileron"], step_deg=d,
+                                   hinge_alpha=False).derivatives["aileron"] for d in (0.5, 0.01)
+        ]
+        minus, plus = [vt.time_response(ac, condition, settings, n_steps=1, initial_wake="steady",
+                                       controls={"aileron": np.full(2, angle)}) for angle in (-step, step)]
+        assert minus.device == plus.device == device
+        slopes = [(getattr(plus, c)[0] - getattr(minus, c)[0]) / (2 * step) for c in ("Cl", "Cn")]
+        limits = [harmonic.k0[f"{c}_delta_aileron"] for c in ("Cl", "Cn")]
+        np.testing.assert_allclose(slopes, limits, rtol=1e-3, atol=1e-4)
+        np.testing.assert_allclose([slopes[1], limits[1]], [steady.Cn, linear.Cn], rtol=1e-3, atol=1e-4)
+
+        # The offset alone changes the outboard roll slope by 0.2 % even
+        # without a flap. Compare both moments at the horseshoe wake origin
+        # as in test_k0_flap_limit_matches_control_derivatives.
+        ac.compute_reference_values()
+        lattice = build_lattice(ac, settings, n_chord=n_chord, chord_spacing="uniform")
+        refs = dict(S_ref=ac.S_ref, b_ref=ac.b_ref, c_ref=ac.c_ref,
+                    ref_point=ac.ref_point, te_extension_fraction=0.0)
+        system = _HarmonicRingSystem(lattice, condition, controls=("aileron",), **refs)
+        minus, plus = [_solve_time_rings(lattice, condition, n_steps=1, initial_wake="steady",
+                                         controls={"aileron": np.full(2, angle)}, **refs)
+                       for angle in (-step, step)]
+        assert minus.device == plus.device == system.device == device
+        slopes = [(getattr(plus, c)[0] - getattr(minus, c)[0]) / (2 * step) for c in ("Cl", "Cn")]
+        limits = [getattr(system.k0_controls["aileron"], c) for c in ("Cl", "Cn")]
+        np.testing.assert_allclose(slopes, [steady.Cl, steady.Cn], rtol=1e-3, atol=1e-4)
+        np.testing.assert_allclose(limits, [linear.Cl, linear.Cn], rtol=1e-3, atol=1e-4)
+
+
+@pytest.mark.parametrize("height", [None, 0.7])
+def test_moving_off_grid_seal_matches_built_turn(device, height):
+    """Check the first turn and the control increment [rad] at each pose."""
+    settings = vt.SolverSettings(n_panels=4, n_chord=6, spacing="uniform", chord_spacing="uniform")
+    condition = vt.FlightCondition(V_inf=20.0, alpha=np.radians(6.0), h=height)
+    command = np.radians([2.0, 2.0, 2.0, 3.0])
+    args = dict(n_steps=3, initial_wake="steady", initial_wake_length=4.0,
+                motion={"pitch": np.radians([0.0, 0.0, 0.1, 0.2])})
+    varying = vt.time_response(_sealed_controls(), condition, settings, controls={"inner": command}, **args)
+    built = vt.time_response(_sealed_controls(inner=command[0]), condition, settings, **args)
+    assert varying.device == built.device == device
+    for name in ("CL", "Cm", "strip_cl"):
+        np.testing.assert_allclose(getattr(varying, name)[:2], getattr(built, name)[:2], rtol=1e-11, atol=1e-13)
+    assert abs(varying.Cm[-1] - built.Cm[-1]) > 1e-5
+    if height is not None:
+        dynamic = vt.dynamic_derivatives(_sealed_controls(), condition, settings, controls=["inner"])
+        assert dynamic.device == device
+        assert np.isfinite(dynamic.k0["Cm_delta_inner"])
 
 
 @pytest.mark.parametrize("tabulated,alpha_deg", [(False, 5), (True, 0), (True, 5)])
@@ -348,6 +413,33 @@ def test_harmonic_couple_follows_the_strip_axis(device):
     np.testing.assert_allclose(delta[:, 0], delta[:, 1], rtol=1e-10, atol=1e-10)
 
 
+def test_harmonic_nonlinear_couple_on_swept_wing(device):
+    """Isolate the section contribution to Cm [-] and its derivatives [1/rad]."""
+    alpha = np.linspace(-0.4, 0.4, 33)
+    cl = 0.95 * 2 * np.pi * (alpha + np.radians(2.0)) - 0.6 * alpha**3
+    settings = vt.SolverSettings(n_panels=8, n_chord=6, spacing="uniform", chord_spacing="uniform")
+    condition = vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0), beta=np.radians(3.0))
+    results = []
+    for cm in (np.zeros_like(alpha), -0.08 - 0.12 * alpha + 0.9 * alpha**2):
+        af = vt.TabulatedAirfoil(alpha=alpha, Cl_data=cl, Cd_data=np.zeros_like(alpha), Cm_data=cm)
+        wing = vt.LiftingSurface(
+            semi_span=3.0, sweep_le=np.radians(25.0), dihedral=np.radians(8.0),
+            sections=[vt.WingSection(0.0, 1.2, airfoil=af),
+                      vt.WingSection(1.0, 0.6, twist=np.radians(-3.0), airfoil=af)],
+        )
+        ac = vt.Aircraft(surfaces=[wing], ref_point=np.array([0.5, 0.0, 0.3]))
+        harmonic = vt.dynamic_derivatives(ac, condition, settings)
+        assert harmonic.device == device
+        results.append([(harmonic.Cm0, harmonic.base.totals.Cm),
+                        (harmonic.k0["Cm_alpha"], vt.static_derivatives(ac, condition, settings).derivatives["Cm_alpha"]),
+                        (harmonic.k0["Cm_q"], vt.rate_derivatives(ac, condition, settings).derivatives["Cm_q"])])
+    delta = np.subtract(results[1], results[0])
+    # The wake offset and the steady finite step on the curved polar give
+    # differences of 1.23 % in the incidence slope and 0.77 % in the rate slope.
+    np.testing.assert_allclose(delta[0, 0], delta[0, 1], rtol=2e-5, atol=1e-14)
+    np.testing.assert_allclose(delta[1:, 0], delta[1:, 1], rtol=0.013, atol=1e-14)
+
+
 @pytest.mark.parametrize("free", [False, True])
 def test_headwind_keeps_local_stall_margin(device, free):
     """A headwind raises the onset from 20 to 50 m/s at constant incidence [rad]."""
@@ -368,3 +460,32 @@ def test_headwind_keeps_local_stall_margin(device, free):
     assert result.trust.factors["stall_proximity"] == 0.0
     assert result.trust.rating == result.base.totals.trust.rating == "HIGH"
     assert not any("stall risk" in note for note in result.trust.warnings)
+    assert any("strip_cl" in note and "lagged" in note for note in result.trust_notes)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("device", ["gpu"], indirect=True)
+def test_gpu_stall_check_reuses_gust_batch(device, monkeypatch):
+    """A march without polar loads needs no separate strip gust evaluation."""
+    from ventorum.unsteady.timedomain import _TimeDomainStepper
+
+    calls = []
+    polar_calls = []
+    original = _TimeDomainStepper._section_loads
+
+    def record(*args, **kwargs):
+        polar_calls.append(1)
+        return original(*args, **kwargs)
+
+    def gust(points, time):
+        calls.append(points.copy())
+        return np.zeros_like(points)
+
+    monkeypatch.setattr(_TimeDomainStepper, "_section_loads", record)
+    result = vt.time_response(_aircraft(), CONDITION, SETTINGS, n_steps=3, gust=gust)
+    assert result.device == "gpu"
+    assert not polar_calls
+    # Every quarter chord lies at x = 0.25 m. The trailing edge is at x = 1 m.
+    assert not any(len(p) == result.n_strips and np.allclose(p[:, 0], 0.25) for p in calls)
+    assert sum(np.count_nonzero(np.isclose(p[:, 0], 0.25)) for p in calls
+               if len(p) > result.n_strips) == result.n_strips * len(result.time)

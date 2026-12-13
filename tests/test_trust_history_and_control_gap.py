@@ -27,11 +27,11 @@ def _settings(n_panels=8):
                              spacing="cosine", chord_spacing="uniform")
 
 
-def _run(kind, amplitude, airfoil=None, *, alpha_deg=5.0):
+def _run(kind, amplitude, airfoil=None, *, alpha_deg=5.0, length=2.0, n_steps=16):
     wing = _wing(airfoil)
     condition = vt.FlightCondition(V_inf=20.0, alpha=np.radians(alpha_deg))
-    case = {"gust": vt.one_minus_cosine(amplitude, length=2.0)}
-    kwargs = dict(n_steps=16, dt=0.0125)
+    case = {"gust": vt.one_minus_cosine(amplitude, length=length)}
+    kwargs = dict(n_steps=n_steps, dt=0.0125)
     if kind.startswith("free_flight"):
         kwargs.update(mass=1000.0, inertia=np.eye(3) * 1000.0, gravity=0.0)
         case["dofs"] = ("z",)
@@ -40,22 +40,76 @@ def _run(kind, amplitude, airfoil=None, *, alpha_deg=5.0):
     return getattr(vt, kind)(wing, condition, _settings(), **case, **kwargs)
 
 
+def _pressure_lag(cn, speed, dt):
+    """Apply the Leishman and Beddoes (1989) pressure lag for unit chord [m]."""
+    lagged = cn.copy()
+    deficiency = np.zeros_like(cn[0])
+    for i in range(1, len(cn)):
+        ds = dt * (speed[i] + speed[i - 1])
+        deficiency = (deficiency * np.exp(-ds / 1.7)
+                      + (cn[i] - cn[i - 1]) * np.exp(-ds / 3.4))
+        lagged[i] -= deficiency
+    return lagged
+
+
+@pytest.mark.parametrize("alpha_deg", [0.0, 5.0])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)])
+def test_short_gust_stays_below_lagged_stall(monkeypatch, device, alpha_deg):
+    from ventorum import gpu
+
+    if device == "gpu" and not gpu.available():
+        pytest.skip("CUDA is not available")
+    saved = gpu.get_device(), gpu._precision
+    measured = {}
+    builder = response._build_unsteady_trust
+
+    def capture(base, **kwargs):
+        measured["lagged"] = kwargs["strip_cl"]
+        return builder(base, **kwargs)
+
+    monkeypatch.setattr(response, "_build_unsteady_trust", capture)
+    try:
+        gpu.set_device(device)
+        gpu.set_precision("float64")
+        result = _run("time_response", 12.0, alpha_deg=alpha_deg, n_steps=24)
+    finally:
+        gpu.release()
+        gpu.set_device(saved[0])
+        gpu.set_precision(saved[1])
+    assert result.device == device
+    assert np.max(result.strip_cl) > 1.55
+    if alpha_deg == 0.0:
+        # At zero incidence the strip normal is the lift axis. The gust
+        # reaches the quarter chord after it travels 0.25 m.
+        xi = np.clip(20.0 * result.time - 0.25, 0.0, 2.0)
+        speed = np.hypot(20.0, 6.0 * (1.0 - np.cos(np.pi * xi)))
+        cn = result.strip_cl * (20.0 / speed[:, None])**2
+        expected = _pressure_lag(cn, speed, 0.0125)
+        np.testing.assert_allclose(measured["lagged"], expected, rtol=1e-12, atol=1e-14)
+    # Both lagged peaks stay below the fixed approach limits of the linear section.
+    assert np.max(np.abs(measured["lagged"])) < 1.20
+    assert np.max(np.abs(measured["lagged"])) / (2 * np.pi) < np.radians(12.0)
+    assert result.trust.factors["stall_proximity"] == 0.0
+    assert result.trust.rating == "HIGH"
+    assert any("strip_cl" in note and "lagged" in note for note in result.trust_notes)
+
+
 @pytest.mark.parametrize("kind", ["time_response", "time_response_batch", "free_flight", "free_flight_batch"])
 def test_strong_history_stall_and_weak_history_parity(monkeypatch, kind):
-    # The peak of the force includes added mass. Find the stall peak
-    # independently from circulation and onset on this translating wing.
-    local = {}
-    section_loads = timedomain._TimeDomainStepper._section_loads
+    # A longer gust crosses the limit after the pressure lag. Record only
+    # the last normal force [N] and speed [m/s] at each accepted step.
+    samples = {}
+    record_stall = timedomain._TimeDomainStepper._record_stall
 
-    def record(self, strip_gamma, R, x_ref, v_trans, omega, time):
-        onset = self.V_0 - v_trans + self.gust_fn(x_ref + self.lattice.qc_mid - self.rp, time)
-        speed = np.linalg.norm(onset, axis=1)
-        local[self.step] = 2.0 * strip_gamma / (speed * self.lattice.chord)
-        return section_loads(self, strip_gamma, R, x_ref, v_trans, omega, time)
+    def record(self, normal_force, speed):
+        samples[self.step] = (normal_force / (0.5 * self.rho * self.strip_area * speed**2), speed.copy())
+        record_stall(self, normal_force, speed)
 
     with monkeypatch.context() as patch:
-        patch.setattr(timedomain._TimeDomainStepper, "_section_loads", record)
-        strong = _run(kind, 12.0)
+        patch.setattr(timedomain._TimeDomainStepper, "_record_stall", record)
+        strong = _run(kind, 12.0, length=4.0)
+    cn, speed = np.array([samples[i] for i in range(len(strong.time))]).transpose(1, 0, 2)
+    local = dict(enumerate(_pressure_lag(cn, speed, 0.0125)))
     weak = _run(kind, 0.05)
     assert np.max(np.abs(strong.strip_cl)) > 1.55
     assert strong.trust.rating != "HIGH"
@@ -77,7 +131,7 @@ def test_strong_history_stall_and_weak_history_parity(monkeypatch, kind):
     from ventorum.unsteady import flight
     monkeypatch.setattr(flight, "_build_unsteady_trust", mean_only)
     old_weak = _run(kind, 0.05)
-    old_strong = _run(kind, 12.0)
+    old_strong = _run(kind, 12.0, length=4.0)
     assert weak.trust == old_weak.trust
     assert weak.trust_notes == old_weak.trust_notes
     for key in ("CL", "CD", "CY", "Cl", "Cm", "Cn", "strip_cl"):
@@ -94,14 +148,15 @@ def test_history_uses_both_polar_stall_limits(sign):
     polar = vt.TabulatedAirfoil(alpha=alpha, Cl_data=cl, Cd_data=np.full_like(alpha, 0.01))
     if sign < 0:
         # At positive incidence the negative gust exceeds the polar limit
-        # only in the force history. Circulation approaches the limit.
-        opposed = _run("time_response", -12.0, polar)
+        # only in the force history. The lagged load approaches the limit.
+        opposed = _run("time_response", -12.0, polar, length=4.0)
         assert np.max(-opposed.strip_cl) > np.max(cl)
+        assert any("strip_cl" in note and "lagged" in note for note in opposed.trust_notes)
         assert 0.0 < opposed.trust.factors["stall_proximity"] < 0.5
         assert any("Approaching section stall" in note for note in opposed.trust.warnings)
         assert not any("past the stall of their polar" in note for note in opposed.trust.warnings)
     # Mirror both the gust and the incidence to cross each polar limit.
-    result = _run("time_response", sign * 12.0, polar, alpha_deg=sign * 5.0)
+    result = _run("time_response", sign * 12.0, polar, alpha_deg=sign * 5.0, length=4.0)
     assert np.max(sign * result.strip_cl) > np.max(cl)
     assert result.trust.factors["stall_proximity"] >= 0.5
     assert any("past the stall of their polar" in note and "t = " in note
@@ -111,7 +166,10 @@ def test_history_uses_both_polar_stall_limits(sign):
 def test_indicial_uses_actual_loads_before_step_normalization():
     condition = vt.FlightCondition(V_inf=20.0)
     small = vt.indicial_response(_wing(), condition, _settings(), kind="alpha", s_end=2.0)
-    large = vt.indicial_response(_wing(), condition, _settings(), kind="alpha", s_end=2.0, amplitude=0.5)
+    early = vt.indicial_response(_wing(), condition, _settings(), kind="alpha", s_end=2.0, amplitude=0.5)
+    assert 0.0 < early.trust.factors["stall_proximity"] < 0.5
+    large = vt.indicial_response(_wing(), condition, _settings(), kind="alpha", s_end=4.0, amplitude=0.5)
+    np.testing.assert_array_equal(early.strip_cl, large.strip_cl[:early.time.size])
     assert np.max(np.abs(small.strip_cl)) > 1.55
     assert small.trust.factors["stall_proximity"] == 0.0
     assert large.trust.factors["stall_proximity"] >= 0.5

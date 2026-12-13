@@ -185,16 +185,22 @@ a minor version can change a public interface.
 ### Fixed
 
 - Unsteady ring lattices keep both steady vortex legs at a sealed control join
-  where the edge hinge and the strip hinge differ. Time-domain and harmonic
-  control derivatives at incidence now agree with the steady VLM difference at
-  the same control step (before: up to a factor 2 low for a flap at 6 deg).
+  where the edge hinge and the strip hinge differ, and use the same vortex core
+  on both copies of each sealed return leg, also when a hinge lies between
+  chordwise grid lines. Time-domain and harmonic control derivatives at
+  incidence now follow the steady VLM difference (before: CL_delta 0.74 instead
+  of 1.78, and Cm_delta with the wrong sign, for a flap at 6 deg on 6 chordwise
+  panels).
 - The harmonic solver adds the section quarter-chord couple (polar Cm0 and
   dCm/dalpha) to the mean and perturbation moments. Rate, control and
   finite-frequency moments change; forces and ring strengths do not.
-- The unsteady stall checks of time, indicial and free-flight histories use the
-  local circulatory section Cl at the local dynamic pressure, not the reported
-  strip_cl, which includes apparent mass and uses the nominal dynamic pressure.
-  Stall penalties, warnings and ratings can change. The public strip_cl does
+- The section stall checks of time, indicial and free-flight histories use the
+  criterion of Leishman and Beddoes (1989): the potential normal-force
+  coefficient (circulatory and apparent mass, at the local dynamic pressure)
+  passes through a first-order lag with the NACA 0012 time constant and is
+  compared with the static stall limits. A short gust can now pass without a
+  stall penalty; a note says when the nominal strip_cl alone crosses a limit.
+  Stall penalties, warnings and ratings can change. The forces and strip_cl do
   not change.
 
 - The GPU nonlinear lifting line uses the circulation lift and slope of a polar that has both lift definitions, as the CPU does; it used the pressure lift (1.6 % lower CL on the test wing).

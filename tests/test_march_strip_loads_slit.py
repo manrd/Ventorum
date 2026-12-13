@@ -83,9 +83,15 @@ def test_held_slit_state_keeps_steady_trust(n_chord, kind):
 
 def test_strong_gust_on_slit_wing_still_lowers_trust():
     held = _run(surface_joint=True)
-    # The initial force peak includes added mass. Follow the same gust
-    # until the circulation on the resolved strips reaches its peak.
+    # The short gust approaches stall. The existing mesh penalty already
+    # limits the score more than this pressure peak does.
     field = vt.one_minus_cosine(18.0, length=2.0)
+    short = _run(surface_joint=True, gust=field, n_steps=12)
+    assert 0.0 < short.trust.factors["stall_proximity"] < 0.5
+    assert short.trust.score == held.trust.score
+    _slit_note(short)
+    # A longer gust gives the pressure time to reach the stall limit.
+    field = vt.one_minus_cosine(18.0, length=4.0)
     early = _run(surface_joint=True, gust=field)
     assert np.max(np.abs(early.strip_cl)) > 1.55
     assert early.trust.factors["stall_proximity"] == held.trust.factors["stall_proximity"]

@@ -808,6 +808,7 @@ def _build_time_response_result(
         peak_local_mach=resp.peak_local_mach,
         peak_local_mach_time=resp.peak_local_mach_time,
         strip_cl=resp.local_cl,
+        force_cl=resp.strip_cl,
         alpha_eff=lattice.alpha_L0 + resp.local_cl / (
             np.maximum(lattice.a0, 1e-9) / prandtl_glauert_beta([condition])[0]
         ),
@@ -1548,6 +1549,7 @@ def indicial_response(
         peak_local_mach=resp_pert.peak_local_mach,
         peak_local_mach_time=resp_pert.peak_local_mach_time,
         strip_cl=resp_pert.local_cl,
+        force_cl=resp_pert.strip_cl,
         alpha_eff=lattice.alpha_L0 + resp_pert.local_cl / (
             np.maximum(lattice.a0, 1e-9) / prandtl_glauert_beta([condition])[0]
         ),
