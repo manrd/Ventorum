@@ -78,8 +78,8 @@ from ventorum.airfoil.geometry import AirfoilShape
 from ventorum.core.errors import InputError
 from ventorum.panel2d import coupling as cp
 from ventorum.panel2d import vii
-from ventorum.panel2d._conditioning import _viscous_input
-from ventorum.panel2d.solver import resolve_reference, section_reference
+from ventorum.panel2d._conditioning import _sparse_mesh, _viscous_input
+from ventorum.panel2d.solver import place_in_ground_effect, resolve_reference, section_reference
 from ventorum.utils.parallel import _panel2d_lu, blas_single_thread
 
 __all__ = ["ViscousResult", "StopRules", "solve_viscous", "solve_viscous_flapped", "trace_wake_streamline", "prepare_case", "warm_state",
@@ -397,7 +397,8 @@ class ViscousResult:
     converged : bool or np.ndarray
         True when the residual, structure and output tests pass at full coupling.
     coordinates : np.ndarray or list of np.ndarray
-        Node coordinates as solved [m].
+        Node coordinates of the returned distributions [m]. See
+        ``return_solve_mesh`` in :func:`solve_viscous`.
     reason : str or list of str
         Convergence status or failure reason. A station comparison gives
         the absolute gaps in Cl, Cd and Cm [-] or states why they are unavailable.
@@ -419,7 +420,11 @@ class ViscousResult:
     newton_solves : int or np.ndarray
         Number of Newton solves (attempts) of the angle [-].
     details : dict or list of dict
-        Continuation details (reached deflection and step history).
+        Continuation details (reached deflection and step history). After
+        an internal mesh of a sparse section, ``"internal_mesh"`` gives the
+        node counts of the solve mesh and of a finer check mesh, and the
+        differences of Cl, Cd and Cm [-] (finer minus solve, NaN when the
+        check did not converge).
     """
 
     alpha: float | np.ndarray
@@ -788,14 +793,14 @@ def solve_viscous(
     chord_ref: float | None = None,
     moment_ref: tuple[float, float] | None = None,
     check_input: bool = True,
+    return_solve_mesh: bool = False,
 ) -> ViscousResult:
     """Solve 2D viscous flow with fully simultaneous boundary-layer coupling.
 
-    The solver checks for local curvature errors before the first march
-    (see ``check_input``). A warning and the result reason identify each
-    correction. The result coordinates show the section used for the
-    solve. The original section sets the reference values and does not
-    change.
+    The solver checks for local curvature errors and sparse nose spacing
+    before the first march (see ``check_input``). A warning and the result
+    reason identify each change. The original section sets the reference
+    values and does not change.
 
     Parameters
     ----------
@@ -918,8 +923,17 @@ def solve_viscous(
     check_input : bool
         True (default) checks the section for an isolated coordinate
         error near the leading edge and corrects it locally before the
-        solve (see the theory manual, "Local curvature errors in the
-        input"). False solves the section as given.
+        solve. It also checks sparse sections for uneven nose spacing
+        (see the theory manual). False solves the section as given.
+    return_solve_mesh : bool
+        True returns the coordinates and distributions on the solve
+        mesh. By default the solver returns one value per input node.
+        After redistribution it interpolates each surface field linearly
+        in the spline parameter [m]. The loads, wake, transition and
+        convergence data always come from the solve mesh. After
+        redistribution the solver also solves a finer internal mesh and
+        reports the load differences as an uncertainty of the fixed
+        internal mesh (``details`` and ``reason``).
 
     Returns
     -------
@@ -936,43 +950,75 @@ def solve_viscous(
     if backend != "numpy":
         raise ValueError(f"backend '{backend}' is not supported by solve_viscous; use 'numpy' "
                          "(solve_viscous_batch runs on torch).")
+    if not isinstance(return_solve_mesh, (bool, np.bool_)):
+        raise TypeError(f"return_solve_mesh must be True or False, got {return_solve_mesh!r}.")
     if not np.isfinite(Re) or Re <= 0.0:
         raise ValueError(f"Reynolds number must be positive, got {Re}.")
     rules = StopRules(stall_window=stall_window, stall_factor=stall_factor, divergence_factor=divergence_factor,
                       work_budget=work_budget, lm_trials=lm_trials)
     original, chord_ref, moment_ref, pivot = resolve_body(bodies, chord_ref, moment_ref)
     reference = getattr(_single_body(bodies), "reference", None)
-    body, input_note = _viscous_input(original, reference, check=check_input)
-    if input_note is not None:
+    surface, input_note = _viscous_input(original, reference, check=check_input)
+    mesh = _sparse_mesh(surface) if check_input and reference is None else None
+    body = surface
+    mesh_note = None
+    if mesh is not None:
+        body, stations, samples = mesh
+        mesh_note = (f"The viscous solver used {len(body)} spline nodes for a sparse section "
+                     f"with {len(surface)} input points.")
+        warnings.warn(mesh_note, UserWarning, stacklevel=2)
+    if input_note is not None or mesh is not None:
         reference = section_reference(original)
     wake_note = warn_long_wake(_wake_in_chords(_single_body(bodies), chord_ref, wake_length), "solve_viscous")
     is_scalar = np.ndim(alpha_deg) == 0
     alphas = np.atleast_1d(np.asarray(alpha_deg, dtype=np.float64))
     order_up, order_dn = sweep_order(alphas)
-    out: dict[float, dict] = {}
     kw = dict(ncrit=ncrit, xtr=xtr, height=height, height_reference=height_reference,
               wake_length=wake_length, n_wake=n_wake, chord_ref=chord_ref, moment_ref=moment_ref, pivot=pivot,
               reference=reference)
-    cache: dict = {"smoothed": input_note is not None}
-    states: dict = {}
-    lu = _panel2d_lu() if Re > vii._FULL_LU_RE else contextlib.nullcontext()
-    with lu, blas_single_thread():
-        first_state = None
-        prev = None
-        for a in order_up:
-            out[a], state = _solve_angle(body, a, Re, prev, tol, max_iter, kw, rules, cache)
-            if out[a]["converged"]:
-                prev = states[a] = state
-                if first_state is None:
-                    first_state = state
-        prev = first_state
-        for a in order_dn:
-            out[a], state = _solve_angle(body, a, Re, prev, tol, max_iter, kw, rules, cache)
-            if out[a]["converged"]:
-                prev = states[a] = state
-        restart_false_branches(out, states, body, Re, tol, max_iter, kw, rules=rules)
+
+    def sweep(nodes):
+        """Solve all angles on one mesh and return the rows by angle."""
+        rows_by_angle: dict[float, dict] = {}
+        cache: dict = {"smoothed": input_note is not None}
+        if mesh is not None and height is not None:
+            cache["input_surface"] = surface
+        states: dict = {}
+        lu = _panel2d_lu() if Re > vii._FULL_LU_RE else contextlib.nullcontext()
+        with lu, blas_single_thread():
+            first_state = None
+            prev = None
+            for a in order_up:
+                rows_by_angle[a], state = _solve_angle(nodes, a, Re, prev, tol, max_iter, kw, rules, cache)
+                if rows_by_angle[a]["converged"]:
+                    prev = states[a] = state
+                    if first_state is None:
+                        first_state = state
+            prev = first_state
+            for a in order_dn:
+                rows_by_angle[a], state = _solve_angle(nodes, a, Re, prev, tol, max_iter, kw, rules, cache)
+                if rows_by_angle[a]["converged"]:
+                    prev = states[a] = state
+            restart_false_branches(rows_by_angle, states, nodes, Re, tol, max_iter, kw, rules=rules)
+        return rows_by_angle
+
+    out = sweep(body)
+    if mesh is not None:
+        # Give the input notes before the uncertainty note.
+        add_note(list(out.values()), input_note)
+        add_note(list(out.values()), mesh_note)
+        _internal_mesh_check(out, surface, len(body), sweep)
+    if mesh is not None and not return_solve_mesh:
+        for row in out.values():
+            coords = surface
+            if height is not None and row["wake"]:
+                coords = place_in_ground_effect([surface], row["alpha"], height, height_reference, pivot)[0]
+            row["coordinates"] = coords
+            for field_name in ("Cp", "ue", "H", "Cf", "theta", "delta_star"):
+                row[field_name] = np.interp(samples, stations, row[field_name])
     rows = [out[float(a)] for a in alphas]
     add_note(rows, input_note)
+    add_note(rows, mesh_note)
     add_note(rows, wake_note)
     _warn_low_re(rows, Re, "solve_viscous")
     bad = [r for r in rows if not r["converged"]]
@@ -981,10 +1027,13 @@ def solve_viscous(
                       UserWarning, stacklevel=2)
     warn_wake_sawtooth(rows, "solve_viscous")
     warn_transition_rule(rows, "solve_viscous")
+    # Only the internal mesh path adds details. Other results keep the default.
+    extra = {} if mesh is None else {"details": rows[0]["details"] if is_scalar else [r["details"] for r in rows]}
     if is_scalar:
         r = rows[0]
-        return ViscousResult(**{k: r[k] for k in _FIELDS})
+        return ViscousResult(**{k: r[k] for k in _FIELDS}, **extra)
     return ViscousResult(
+        **extra,
         alpha=alphas,
         Cl=np.array([r["Cl"] for r in rows]),
         Cl_circulation=np.array([r["Cl_circulation"] for r in rows]),
@@ -1858,8 +1907,67 @@ def _path_note(ctl, text: str):
         ctl.note("continuation path: " + text)
 
 
+#: Panel count ratio of the second internal mesh of a sparse section [-].
+_MESH_CHECK_RATIO = 1.6
+
+
+def _internal_mesh_check(out, surface, n_nodes, sweep):
+    """Compare the loads of a sparse section with a finer internal mesh (in place).
+
+    Solve the sweep again on the same spline with ``_MESH_CHECK_RATIO``
+    times the panel count. Each row gets ``details["internal_mesh"]`` with
+    the node counts and the signed differences (finer minus solve) of Cl,
+    Cd and Cm [-]. A converged row also gets a note with the absolute
+    differences, or a note that the check is not available.
+
+    Parameters
+    ----------
+    out : dict
+        Result rows of the solve mesh by angle [deg]; changed in place.
+    surface : np.ndarray
+        Checked input points [m].
+    n_nodes : int
+        Node count of the solve mesh [-].
+    sweep : callable
+        Solves all angles on given nodes [m] and returns rows by angle.
+    """
+    check = _sparse_mesh(surface, refine=_MESH_CHECK_RATIO)
+    fine = None
+    if check is not None:
+        # The notes below report the outcome of the second sweep.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            fine = sweep(check[0])
+    n_check = None if check is None else len(check[0])
+    advice = "Check the section with repanel() and return_solve_mesh=True."
+    nan = float("nan")
+    for a, row in out.items():
+        info = {"solve_nodes": int(n_nodes), "check_nodes": n_check, "check_converged": False,
+                "dCl": nan, "dCd": nan, "dCm": nan}
+        other = None if fine is None else fine[a]
+        if other is not None and other["converged"]:
+            info.update(check_converged=True, dCl=other["Cl"] - row["Cl"], dCd=other["Cd"] - row["Cd"],
+                        dCm=other["Cm"] - row["Cm"])
+            note = (f"Uncertainty of the fixed internal mesh: a second internal mesh with {n_check} nodes "
+                    f"gives |dCl| = {abs(info['dCl']):.3g}, |dCd| = {abs(info['dCd']):.3g}, "
+                    f"|dCm| = {abs(info['dCm']):.3g}. {advice}")
+        elif check is None:
+            note = f"No second internal mesh is available, so the uncertainty of the internal mesh is unknown. {advice}"
+        else:
+            note = (f"The second internal mesh with {n_check} nodes did not converge, so the uncertainty "
+                    f"of the internal mesh is unknown. {advice}")
+        row["details"] = {"internal_mesh": info}
+        if row["converged"]:
+            add_note([row], note)
+
+
 def _solve_angle(body, alpha, re, prev, tol, max_iter, kw, rules=None, cache=None):
     """Solve one angle with the numpy backend (see :func:`finish_angle`)."""
+    if cache is not None and "input_surface" in cache:
+        # A panel between two new stations can miss a contact at an input node.
+        contact = ground_contact(cache["input_surface"], alpha, kw)
+        if contact is not None:
+            return _failed_row(alpha, body, contact), None
     return finish_angle(body, alpha, re, prev, tol, max_iter, kw, rules=rules, cache=cache)
 
 

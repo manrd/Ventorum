@@ -103,7 +103,7 @@ original file if a moved point defines a real corner or local camber.
 A converged result describes the smoothed section. It cannot establish
 whether the original point was an error.
 
-The solver skips sections with a stored reference, including deflected
+The local check skips sections with a stored reference, including deflected
 flaps. It also skips a contour with more than two candidate peaks on
 one surface, because the error is then not isolated. A coarse mesh can
 also escape the check. The check corrects only a narrow class of
@@ -113,6 +113,55 @@ the file is correct. To solve the section exactly as given, use
 `ViscousCase(..., check_input=False)`. The separate inviscid solver
 and `repanel()` keep their original input rules. See
 {doc}`/theory/panel2d_viscous` for the fit and its limits.
+
+## Inspect a sparse section
+
+With the default input check, `solve_viscous` also looks for uneven
+spacing across the nose of a sparse section. If it redistributes the
+panels, a warning and each `reason` give both node counts. The default
+result still has one entry per input point in `coordinates`, `Cp`, `ue`,
+`theta`, `delta_star`, `H` and `Cf`. These samples can miss a pressure
+peak or a short region of negative skin friction.
+
+Use the solve mesh to inspect the stations that gave the loads.
+
+```python
+fine = solve_viscous(section, 0.0, 7.6e6, return_solve_mesh=True)
+print(fine.converged, fine.reason)
+if fine.converged:
+    print(len(fine.coordinates), fine.Cp.min())
+```
+
+The option changes only the returned surface arrays. Both views give
+the same integrated loads, transition positions, separation flags and
+wake. Use the reported loads directly. Integration of the sparse samples
+can give a different value.
+
+The internal mesh has a fixed resolution, and it is not mesh-converged
+for every section. In a review study on a section with a cusped
+trailing edge and high aft camber, lift and pitching moment changed
+noticeably as the internal mesh became finer. Convergence of an angle
+also changed with the panel count. The solver therefore solves a
+second internal mesh with 1.6 times the panel count. The reason of
+each converged angle and `details["internal_mesh"]` give the
+differences of Cl, Cd and Cm between the two meshes, or state that the
+second mesh did not converge.
+
+```python
+row = solve_viscous(section, 4.0, 2e6)
+print(row.details["internal_mesh"])
+```
+
+Treat these differences as an estimate of the discretization error,
+not a bound. To check sensitivity to the mesh, compare with an explicit
+`section.repanel()` at several panel counts and check convergence at
+each angle. Extra nodes cannot recover shape details absent from the
+file.
+
+The automatic redistribution and `return_solve_mesh` apply to
+`solve_viscous`. The batch solver retains its local correction and
+uses the supplied station count. Sections with a stored reference,
+including deflected flaps, keep their mesh.
 
 ## Sources
 

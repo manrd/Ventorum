@@ -246,6 +246,13 @@ a minor version can change a public interface.
 - Ventorum-2D predicts laminar onset inside the coupled transition interval
   (Drela and Giles 1987; Drela 1989; Fidkowski 2022), so the interval no longer
   alternates between two stations at a low critical amplification factor.
+- Ventorum-2D solves sparse or unevenly spaced coordinate files on an internal
+  spline mesh with curvature-based spacing when the input panels are too
+  uneven near the nose, and maps the results back to the input nodes. The
+  returned coordinates keep the input node count. A second, finer internal
+  mesh gives an uncertainty of the loads in the result details and reasons.
+  Public sections with 61 and 97 points that failed at every angle now
+  converge; dense clean sections are unchanged.
 - Two-variable decambering of the VLM viscous coupling matches the equivalent
   airfoil moment (Stadlberger 2016) instead of the polar moment, so the free
   wing tips can unload. It now converges with mesh refinement on rectangular,

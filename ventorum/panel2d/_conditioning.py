@@ -1,4 +1,4 @@
-"""Local polynomial smoothing of irregular coordinates for the viscous solver.
+"""Local smoothing and spline panel spacing for the viscous solver.
 
 R. L. Campbell (NASA TP-3260, 1992) uses local polynomial fits to smooth
 airfoil surfaces and the nose mean line. A. Heletkanycz, J. Coder and
@@ -17,8 +17,10 @@ import warnings
 
 import numpy as np
 from scipy import stats
+from scipy.ndimage import gaussian_filter1d
 
 from ventorum.airfoil.geometry import leading_edge_index, polygon_self_intersection
+from ventorum.airfoil.paneling import AirfoilSpline, _MAX_RATIO, _split_equidistribute
 
 # Limits of a local coordinate correction [chord units].
 _MIN_SHIFT = 1.e-4
@@ -31,6 +33,71 @@ _NEIGHBOURS = 8
 _T_CRIT = float(stats.t.ppf(0.995, _NEIGHBOURS - _DEGREE - 1))
 # Largest number of candidate peaks on one surface for an isolated error [-].
 _MAX_PEAKS = 2
+
+
+def _sparse_mesh(points, refine=1.):
+    """Return solve nodes and both sets of spline parameters [m], or None.
+
+    Use the cubic spline of C. de Boor (1978, chapter IV). Equidistribute
+    the square root of curvature with a floor (J. A. Mackenzie, M. Nolan,
+    C. F. Rowlatt and R. H. Insall, 2019, section 2). The screen, filter
+    and extra density at each trailing edge are Ventorum settings.
+
+    Parameters
+    ----------
+    points : ndarray
+        Checked points in Selig order [m].
+    refine : float
+        Ratio of the panel count to the count that the turn check
+        selects [-]. A ratio above one gives a finer mesh on the same
+        spline and weight for a discretization check.
+
+    Returns
+    -------
+    tuple or None
+        Solve points [m], their spline parameters [m] and the parameters
+        of the input nodes [m]. None keeps the given mesh.
+    """
+    if len(points) > 120:
+        return None
+    nose = leading_edge_index(points)
+    if min(nose, len(points) - 1 - nose) < 8:
+        return None
+    lengths = np.linalg.norm(np.diff(points, axis=0), axis=1)
+    pair = lengths[nose - 1:nose + 1]
+    if pair.max() <= _MAX_RATIO * pair.min():
+        return None
+    chord = np.linalg.norm(points[nose] - 0.5 * (points[0] + points[-1]))
+    if polygon_self_intersection((points - points[nose]) / chord) is not None:
+        return None
+    try:
+        curve = AirfoilSpline(points)
+    except ValueError:
+        # A valid polygon need not have a unique spline nose.
+        return None
+    grid = np.linspace(0., curve.length, 4097)
+    density = gaussian_filter1d(np.sqrt(curve.curvature(grid)), 0.004 * (len(grid) - 1))
+    end = np.minimum(grid, curve.length - grid) / (0.03 * curve.length)
+    # Aim for at least eight intervals per half turn. If one turn
+    # is too large, give curvature more weight on a finer mesh.
+    # Sample the original spline again to avoid changing the shape.
+    for count, factor in ((160, 1.), (200, 2.)):
+        weight = 1. + factor * density / density.mean() + np.exp(-end**2)
+        stations = _split_equidistribute(grid, weight, curve.s_leading_edge, curve.length, count)
+        nodes = curve(stations)
+        nodes[[0, -1]] = points[[0, -1]]
+        dx, dy = np.diff(nodes, axis=0).T
+        turns = np.diff(np.unwrap(np.arctan2(dy, dx)))
+        if np.max(np.abs(turns)) <= np.pi / 8.:
+            break
+    if refine != 1.:
+        stations = _split_equidistribute(grid, weight, curve.s_leading_edge, curve.length,
+                                         int(round(refine * count)))
+        nodes = curve(stations)
+        nodes[[0, -1]] = points[[0, -1]]
+    if polygon_self_intersection((nodes - points[nose]) / chord) is not None:
+        return None
+    return nodes, stations, np.r_[0., lengths.cumsum()]
 
 
 def _fit(t, values, query):

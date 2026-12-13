@@ -51,8 +51,8 @@ settings. They are not taken from a published method.
    magnitude that changes sign at an adjacent station. A candidate peak
    is such a point where the error magnitude is a local maximum. One
    displaced point gives one peak. If a surface has more than two
-   candidate peaks, the contour is broadly irregular, and the solver
-   does not change the section.
+   candidate peaks, the contour is broadly irregular. The local check
+   leaves the coordinates unchanged.
 3. Fit a polynomial of degree four to the other eight points of a
    nine-point window. Centre the window on the suspect node where
    possible. Predict its ordinate without that node.
@@ -125,6 +125,102 @@ eight subdivisions of the halving rule. Each step can use the remaining
 levels of step halving. These solutions give intermediate estimates of
 transition. The same angle budget includes these solves.
 The tolerance and the convergence tests do not change.
+
+## Solve mesh for sparse sections
+
+Large intervals on either side of stagnation can put the first
+boundary-layer stations at very different distances from it. The
+velocity change in one interval can then span much of the acceleration
+around the nose. At the other end, the lengths of the last two surface
+panels also set the first wake interval. A denser mesh alone does not
+ensure a good start or a converged transition position.
+
+After the local check, `solve_viscous` checks sections with fewer than
+120 panels and at least eight panels on each side. It skips a section
+with a stored reference. At the input point farthest from the
+trailing-edge midpoint, compare the two adjacent panel lengths.
+Redistribute only if their ratio (longer over shorter) exceeds 1.5,
+the adjacent length limit of the airfoil panel generator. This test
+keeps balanced coarse noses and dense inputs on their given grids.
+Reject redistribution if either polygon intersects itself or the
+spline fit cannot locate a nose.
+
+Use the cumulative length $s$ [m] of the input segments, from the
+upper trailing edge to the lower trailing edge. Fit the two coordinates
+as cubic splines of $s$ with not-a-knot end conditions (C. de Boor,
+*A Practical Guide to Splines*, 1978, chapter IV). The splines pass
+through the points. They can still overshoot between points.
+
+J. A. Mackenzie, M. Nolan, C. F. Rowlatt and R. H. Insall
+([2019, section 2](https://doi.org/10.1137/18M1211969)) derive a
+node density proportional to the square root of the curvature
+magnitude from the local error of a straight segment. They add a
+floor to resolve flat regions. Here the spline parameter approximates
+arc length. Sample $\sqrt{|\kappa|}$ on a uniform grid of 4096
+intervals. Apply a Gaussian filter with standard deviation $0.004L$
+to this density only, where $L$ [m] is the total input length.
+Divide the filtered values by their mean to obtain $q(s)$ [-].
+Use the dimensionless weight
+
+$$
+w(s) = 1 + a q(s) + \exp[-(\min(s,L-s)/(0.03L))^2].
+$$
+
+Start with 160 panels and $a=1$. Split the integral of $w$ at the
+spline nose. Give each side a share of the panels in proportion to
+its integral. On each side, use equal increments of the integral.
+Keep the two trailing-edge points.
+
+Check the magnitude of the turn between consecutive panels. The
+target is at least eight intervals per half turn. If a turn exceeds
+$\pi/8$ rad, sample the same spline once more with 200 panels and
+$a=2$. This gives more stations to regions of high curvature. The
+target is a refinement trigger. The final mesh can still have larger
+turns. The screen, resolutions, filter and density weights are Ventorum
+settings. The spline geometry determines which resolution to use.
+The choice uses neither a flow solution nor the number of input
+points after the screen.
+
+Use this one mesh for the entire sweep. Keep the reference chord,
+pivot, moment point and transition axis of the original input. In
+ground effect, check both sets of points for contact. After all
+restarts, interpolate each surface distribution linearly in $s$ at
+the original stations of the locally checked section. The two ends
+have distinct parameters even at a closed trailing edge. A missing
+station leaves the adjacent interpolation intervals undefined.
+Failed angles keep their NaNs. The loads, transition positions,
+separation flags, wake and work counts are those of the solve.
+`return_solve_mesh=True` omits the interpolation.
+`check_input=False` bypasses both input checks.
+
+### Uncertainty of the fixed internal mesh
+
+The internal mesh has a fixed resolution. A review study refined this
+mesh on the same spline on two public sparse sections, from fewer
+panels than the default to several times the default count. On the
+thinner section, the loads changed little with refinement. On the
+section with a cusped trailing edge and high aft camber, lift and
+pitching moment changed in one direction as the mesh became finer.
+At the default resolution, the lift difference was larger than most
+differences to an independent panel code. Convergence of a given angle
+also changed with the panel count, on finer and on coarser meshes. The
+default resolution is thus not mesh-converged, and the convergence of
+an angle on it does not show that the angle converges on all meshes.
+
+To show this uncertainty for each result, the solver solves the sweep
+again on a second internal mesh. This mesh uses the same spline, the
+same weight $w(s)$ and 1.6 times the selected panel count. It does not
+change the reported loads or distributions. `details["internal_mesh"]`
+gives both node counts and the differences of Cl, Cd and Cm (second
+mesh minus solve mesh). The reason of each converged angle gives the
+absolute differences. If the second mesh does not converge at an
+angle, the reason says that the uncertainty is unknown. The second
+sweep approximately doubles the cost of a sparse section. The
+difference of two meshes is an estimate, not a bound: the study above
+shows changes beyond the second mesh. Check important results with an
+explicit `repanel()` at several panel counts and with
+`return_solve_mesh=True`. `tests/test_panel2d_sparse_input.py` checks
+the second mesh and the reported differences.
 
 ## Inviscid data of a case
 
