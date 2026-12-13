@@ -13,6 +13,50 @@ Every result carries a trust score from 0 to 1 and a rating (HIGH, MODERATE, LOW
 
 The score is the smaller of the two, $\min(\text{score}(kE),\ 1 - \min(1, \sum \text{penalties}))$, and the rating follows from fixed bands of the score (HIGH from 0.85, MODERATE from 0.65, LOW from 0.40). A result of another solver has only the envelope rules.
 
+The VLM can override the rating directly. With
+`report_condition=True`, the CPU reports an estimate of the 1-norm
+condition number of the circulation matrix. An estimate above
+`CONDITION_NUMBER_WARNING` ($10^{10}$), or a non-finite estimate,
+sets the rating to UNRELIABLE. The warning explains the loss of
+accuracy. A small residual alone does not establish an accurate
+solution. This override leaves the calibrated score, penalty factors
+and bands unchanged. The linear lifting line keeps its warning only.
+If the estimate is absent, this check cannot apply.
+
+A separate check uses the largest absolute jump $J$ in section lift
+coefficient between neighbouring strips on a cambered lattice.
+The check excludes strips at deflected controls and their neighbours.
+The warning limit is $J_w=0.3$. Consider a common local lift estimate
+$m$ for two neighbours with coefficients $a$ and $b$. Then
+
+$$
+\max(|a-m|, |b-m|) \geq |a-b|/2 .
+$$
+
+Even the midpoint estimate has an error of $J/2$ on this pair.
+If $J>2J_w$, the VLM sets the rating to UNRELIABLE. The rule uses
+the computed loads on both devices. It needs no condition estimate
+or assumption about strip spacing. The limit is a heuristic. A large
+physical change near the tip can also trigger it. Check a second
+mesh even if the integrated lift changes little.
+
+The [wake outflow check](vortex_lattice.md) records a projected fold
+in the case notes and the trust warnings. The rigid free-stream wake
+then crosses the planform, and the tip loads can change with the mesh.
+The fold has no penalty, but a HIGH VLM rating becomes MODERATE. The
+score and the factors do not change. The note recommends the body-axis
+wake or a relaxed wake. For the separate core check, let $\mathbf r$ [m] go from the
+ray origin to a control point. For a unit wake direction $\mathbf d$
+the gap is $\|\mathbf r-\max(0,\mathbf r\cdot\mathbf d)\mathbf d\|$ [m].
+The maximum excludes the upstream extension of the ray. Compare the
+gap with the source core radius. For a different core group add the
+target radius in quadrature, as in [Vortex filaments](vortex_kernels.md).
+
+The shared CPU and GPU setup keeps each hit in `details["notes"]`
+with the wake direction for that case. A hit also gives a trust
+warning if the absolute condition check or the strip jump overrides
+the rating. A later case on the same lattice checks its own rays.
+
 ## Calibrated error model
 
 `ventorum.core.trust.predicted_error` gives the predicted error $E$ (a fraction) and the factor $k$ of each method family. The coefficients are the module constants `ERROR_*` of `ventorum.core.trust`.

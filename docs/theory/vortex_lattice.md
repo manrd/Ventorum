@@ -73,6 +73,37 @@ its reference line, or if the two span vectors in the y-z plane have
 a nonpositive dot product. Exclude the chordwise increments because
 they can be large and opposite near an elliptic tip.
 
+For an undeformed planar wing the standard VLM uses the span direction of
+the reference line in the y-z plane for the strip section. The chord
+direction $\mathbf c$ and the section normal $\mathbf c\times\mathbf e_y$
+give the section moment axis $\mathbf e_y$. The swept quarter-chord
+vector has a component along x. Using it to define the section would
+tilt the moment axis when the section has twist. The flow-tangency
+condition still uses the normal of the swept surface. The optional
+fixed control points keep the swept normal for the section feedback
+in the system matrix. In that mode the reported strip normal can
+still give a tilted moment axis. The 3D panel solver also uses the
+reference span direction for planar strip metadata. Its physical
+panels and their boundary normals stay on the surface.
+
+### Close sides at a turned root
+
+At a symmetric root with an acute opening, the distance from a point
+on one reference ray to the opposite ray is $s\sin(2|\Gamma_0|)$ [m].
+As the opening decreases, the opposite vortex sheet acts at a distance
+smaller than the local strip width. The root chord turns about y.
+The incidence then loads the fold even on nearly vertical sides.
+The near-field bound-vortex load at the apex can grow with each mesh
+refinement. The two edges can also cross the symmetry plane for
+one sign of the turn.
+
+For nonzero total root incidence the VLM refuses the joined root when
+the opening is acute and this separation is less than $s/2$. This
+geometric limit uses the half-width margin of the root blend. It is a
+Ventorum validity check. It gives no guarantee of convergence outside
+the limit. A single fin has no opposite sheet. Zero total root
+incidence does not turn the root chord.
+
 ### Stations and angles at a sealed control edge
 
 For a chordwise control, keep the strip count and the indices of the root, tip and accepted edges. Let $t_i$ be the inverse spacing function at fixed index $i$. Between fixed indices $i$ and $j$, interpolate $t$ with a cubic Hermite polynomial in the index. The secant is $(t_j-t_i)/(j-i)$. At an interior knot with adjacent secants $a$ and $b$, use the slope $2ab/(a+b)$. At each end use the adjacent secant. Apply the spacing function to this polynomial at integer indices for the edges and at half indices for the control points. This spreads the shift over the nearby strips. If no edge moves, keep the original stations. Apply the cubic only on a surface with a control limit that is not at the root or the tip. A control from the root to the tip has no side join, so its surface keeps the stations of a surface without controls. A neutral control uses the same mesh as a deflected control.
@@ -393,6 +424,119 @@ The left half of a symmetric surface and a mirror copy (`mirrored()`) get the mi
 
 The reference values $S_{\text{ref}}$, $b_{\text{ref}}$ and $c_{\text{ref}}$ stay on the undeformed geometry. In ground effect the height is measured from `Aircraft.ref_point` (the default), or from `Aircraft.root_point` (`height_ref='qc'` or `'te'`), which is computed on the undeformed geometry; with `height_ref='min'` it is the height of the lowest deformed node. The strip twist array keeps the undeformed (jig) twist; the displaced nodes and the normals hold the deformed shape. The wake leaves the deformed trailing edge along the free stream or the body axis, as for an undeformed surface.
 
+## Wake outflow in sideslip
+
+The bound legs follow the wing to the trailing edge. The free legs
+start there, as in the sideslip lattice of Miranda, Elliot and Baker
+(1977, figure 7). On a rounded tip the trailing edge can turn far
+enough for the projected wake to run back over the wing. To see this,
+let $\mathbf t$ [m] go from the left end to the right end of a
+trailing-edge segment. Let $\mathbf d$ be the unit wake direction.
+The signed transverse width in plan view, up to a positive scale, is
+
+$$
+w = d_x t_y - d_y t_x .
+$$
+
+For example, at a right tip in positive sideslip, $d_y<0$. The
+trailing edge moves forward towards the tip, so $t_x<0$. When
+$d_y t_x>d_x t_y$, a ray from the right end passes ahead of the
+trailing edge as it moves inboard. The transverse order of the rays
+reverses. A tip strip can then lose much of its normal influence.
+The circulation can be very sensitive to the mesh even with a small
+linear solve residual. The ray can pass above the surface in three
+dimensions. A test of core clearance alone cannot detect this fold.
+
+The CPU and GPU check the physical trailing edge once in each case
+setup. A resolved change from positive to nonpositive width, or the
+reverse, on connected segments of a curved edge gives a trust note.
+The case keeps the note in `details["notes"]`. The solve proceeds with
+the selected wake. The rigid free-stream wake then crosses the planform.
+This is a limit of the model, so the VLM rating is at most MODERATE.
+Use the body-axis wake or a relaxed wake for such a case. The
+[condition and strip checks](trust_score.md) can set the rating to
+UNRELIABLE independently of the fold.
+
+Check the tip load and the totals on successive meshes. In free air,
+compare with `wake_alignment="body"`. The body wake omits the lateral
+motion of the wake. A highly tapered cambered tip can give unstable
+loads even with a body wake or zero sideslip.
+
+### Camber at a strongly tapered tip
+
+At a rounded tip the chord can change much faster than the span
+coordinate. The two ends of a bound vortex then have very different
+camber heights, even for identical section profiles. The control point
+and a leg can be close in plan view but far apart in height. For a
+long streamwise filament at transverse distance $d$ [m] and height
+difference $h$ [m], the vertical velocity from the Biot-Savart law
+has a factor $d/(d^2+h^2)$. Relative to the coplanar value the factor
+is $d^2/(d^2+h^2)$. A height difference equal to the transverse
+distance halves that contribution. Weak normal influence on the tip
+can make a combination of chord rows nearly singular.
+
+[W. H. Mason, *Applied Computational Aerodynamics*, equations 6-91
+to 6-97 and section 6.8](https://archive.aoe.vt.edu/mason/Mason_f/CAtxtChap6.pdf#page=27)
+gives the reference-plane approximation with camber slope in the
+boundary condition. He also cautions against short span intervals
+at highly swept edges. The following continuous blend between the
+mean surface and the chord plane is a Ventorum approximation.
+It has no calibrated error bound.
+
+Use the input sections of the untwisted half wing. Write $w_i$ [m]
+for each interval length in the y-z plane and $s_i$ [m] for the
+distance from station $i$ to the tip along that line. Let $m_i$ be
+the largest absolute mean-line ordinate in chord units at the spline
+knots. Set $H=\max_i c_i m_i$ [m]. A flat profile needs no correction.
+
+Let $a$ be the positive part of the mean leading-edge slope
+$\Delta x_{LE}/\sum w_i$ from root to tip. Let $b$ be the positive
+part of $-\Delta x_{TE}/\sum w_i$. Estimate the part of the camber
+change due to both edges turning inwards, relative to the width, by
+
+$$
+q_i = 2\max(m_i,m_{i+1})\min\left(
+  \frac{\Delta x_{LE,i}}{w_i}-a,\,
+  -\frac{\Delta x_{TE,i}}{w_i}-b\right).
+$$
+
+The smaller of the two turns gives the common inward displacement.
+The factor two counts both edges. A straight leading or trailing edge
+needs no blend. Define $B(t)=u^2(3-2u)$ with $u$ clipped to $[0,1]$
+from $t$, and $P(d)=B((d-H)/(3H))$. This uses the same length factor
+as the camber blend at a fold. Use $q=\max_i q_i[1-P(s_{i+1})]$
+to exclude turns far from the tip.
+
+The long filament loses the fraction $L(q)=q^2/(1+q^2)$ of its
+coplanar normal influence. Start to reduce the height at a quarter
+width and reach the chord plane at one width. These limits correspond
+to losses of $1/17$ and $1/2$. For $q>1/4$, set
+
+$$
+A=B\left(\frac{L(q)-1/17}{1/2-1/17}\right),\qquad
+f_i=1-A\left[1-\max(P(s_i),P(w_{i-1}))\right].
+$$
+
+Keep $f=1$ at the root and use $f=1-A$ at the tip. Otherwise use
+$f=1$ everywhere when $q\leq1/4$. The width term keeps the physical
+height at a station that ends a wide inboard interval. The geometry
+of the input sections sets the blend independently of the mesh.
+
+Interpolate $f_i z_i(\xi)$ for the height at each edge, leg node and
+control point. Two legs at a shared edge use the same ordinate.
+Interpolate the original section slopes for the tangency equation.
+The ring lattice uses these same points and normals. Ground clearance
+uses samples of the physical profile as well. Compare results on
+different meshes in ground effect. Reduced height changes induction
+near the ground. It cannot prevent instability of a free wake that
+turns back over a strongly swept tip.
+
+The adjoint uses the reduced chordwise derivative of height and the
+original derivative of the boundary slope. For planform derivatives it
+also differentiates the section factors. It evaluates the same formula
+in PyTorch from the section stations, chords, leading-edge positions,
+span, sweep and dihedral. The section mean lines stay fixed data.
+
 ## Equations
 
 The flow-tangency condition at the control point $\mathbf P_i$ of panel $i$ is
@@ -405,7 +549,7 @@ The flow-tangency condition at the control point $\mathbf P_i$ of panel $i$ is
 
 where $\mathbf v_{ij}$ [1/m] is the velocity at $\mathbf P_i$ from the horseshoe $j$ with unit circulation, including its mirror and ground images when they apply (see [Symmetry](symmetry.md) and [Ground effect](ground_effect.md)). The system is solved with one dense LU factorisation (LAPACK through `numpy.linalg.solve`).
 
-With `SolverSettings.report_condition = True` (default False), the CPU solve uses the LU factorisation of `scipy.linalg.lu_factor` and estimates the 1-norm condition number $\kappa_1(A) = \|A\|_1 \|A^{-1}\|_1$ with the LAPACK routine `xGECON` (`ventorum.solvers.core.lu_solve_with_condition`). The routine uses the estimate of W. W. Hager (1984) as refined by N. J. Higham (1988): a lower bound of $\kappa_1$, normally within a factor of 3 of it. It costs a few solves with the LU factors, $O(n^2)$ against $O(n^3)$ for the factorisation. The estimate is in `SolveInfo.condition_number` and `result.details["condition_number"]`. The GPU pipelines do not give it. Thus the automatic device keeps a solve that asks for the estimate on the CPU; with the device "gpu" the value is None and a note says so. With the default the solve is `numpy.linalg.solve` and the results do not change. With the estimate, a value above $10^{10}$ (`ventorum.core.trust.CONDITION_NUMBER_WARNING`), or a value that is not finite, gives a trust warning (no penalty). The reason: the relative error of the solution of a backward-stable solve is bounded by about $\kappa u$, with $u = 1.1 \times 10^{-16}$ the unit round-off of float64 (N. J. Higham, *Accuracy and Stability of Numerical Algorithms*, 2nd ed., SIAM, 2002, chapter 7). At $\kappa = 10^{10}$ the bound is $10^{-6}$: about 10 of the 16 significant float64 digits of the circulation can be lost, and about 6 remain.
+With `SolverSettings.report_condition = True` (default False), the CPU solve uses the LU factorisation of `scipy.linalg.lu_factor` and estimates the 1-norm condition number $\kappa_1(A) = \|A\|_1 \|A^{-1}\|_1$ with the LAPACK routine `xGECON` (`ventorum.solvers.core.lu_solve_with_condition`). The routine uses the estimate of W. W. Hager (1984) as refined by N. J. Higham (1988): a lower bound of $\kappa_1$, normally within a factor of 3 of it. It costs a few solves with the LU factors, $O(n^2)$ against $O(n^3)$ for the factorisation. The estimate is in `SolveInfo.condition_number` and `result.details["condition_number"]`. The GPU pipelines do not give it. Thus the automatic device keeps a solve that asks for the estimate on the CPU; with the device "gpu" the value is None and a note says so. With the default the solve is `numpy.linalg.solve` and the results do not change. With the estimate, a value above $10^{10}$ (`ventorum.core.trust.CONDITION_NUMBER_WARNING`), or a value that is not finite, sets the VLM trust rating to UNRELIABLE and gives a warning. The numeric score stays the same. The relative error of the solution of a backward-stable solve is bounded by about $\kappa u$, with $u = 1.1 \times 10^{-16}$ the unit round-off of float64 (N. J. Higham, *Accuracy and Stability of Numerical Algorithms*, 2nd ed., SIAM, 2002, chapter 7). At $\kappa = 10^{10}$ the bound is $10^{-6}$: about 10 of the 16 significant float64 digits of the circulation can be lost, and about 6 remain.
 
 ## Section moments with one chordwise panel
 
@@ -510,6 +654,7 @@ C_{n,\mathrm{drag}}-C_{n,T}
 
 ## References
 
+- L. R. Miranda, R. D. Elliot and W. M. Baker, [*A Generalized Vortex Lattice Method for Subsonic and Supersonic Flow Applications*](https://ntrs.nasa.gov/citations/19780008059), NASA CR-2865, 1977, figure 7.
 - V. M. Falkner, "The calculation of aerodynamic loading on surfaces of any shape", Aeronautical Research Council, R&M 1910, 1943.
 - E. Pistolesi, "Betrachtungen über die gegenseitige Beeinflussung von Tragflügelsystemen", *Gesammelte Vorträge der Hauptversammlung 1937 der Lilienthal-Gesellschaft für Luftfahrtforschung*, 1937.
 - J. Katz and A. Plotkin, [*Low-Speed Aerodynamics*](https://www.cambridge.org/core/books/lowspeed-aerodynamics/077FAF851C4582F1B7593809752C44AE), 2nd ed., Cambridge University Press, 2001, sections 5.5 and 12.1.

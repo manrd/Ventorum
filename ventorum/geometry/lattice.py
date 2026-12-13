@@ -43,6 +43,9 @@ spacing function (the "theta" midpoint for cosine spacing), not at the mean
 of the strip edges. See :mod:`ventorum.geometry.discretization`.
 
 Known section mean lines carry the vortex lattice and its local normals.
+At a sharply tapered rounded tip the lattice can use the chord plane
+with the mean-line slopes (W. H. Mason, Applied Computational
+Aerodynamics, 1998, sections 6.7 and 6.8).
 Sections without a shape keep the zero-lift line: the boundary-condition
 normal is the geometric normal turned nose-up by ``-alpha_L0``.
 
@@ -74,7 +77,7 @@ from ventorum.core.datatypes import (
     TabulatedAirfoil,
     WingSection,
 )
-from ventorum.core.errors import InputError
+from ventorum.core.errors import InputError, ValidityError
 from ventorum.geometry.controls import (
     ControlJoinField,
     deflected_airfoil,
@@ -316,6 +319,28 @@ def surface_edge_geometry(surf: LiftingSurface, eta: np.ndarray, paired: bool = 
     le = qc - 0.25 * chord[:, None] * chord_dir
     te = qc + 0.75 * chord[:, None] * chord_dir
     return {"le": le, "te": te, "qc": qc, "chord": chord, "twist": twist, "chord_dir": chord_dir}
+
+
+def _check_root_fold(surf: LiftingSurface, sections: list[WingSection], paired: bool) -> None:
+    """Check the separation of the two sides of a turned VLM root.
+
+    At distance s [m] from the apex, the distance to the opposite
+    half is s sin(2 |dihedral|) [m] for an acute opening. Compare
+    this distance with the half-width margin of the root blend.
+    """
+    root = sections[0]
+    if not _root_on_plane(surf, paired) or root.twist + surf.incidence == 0.0:
+        return
+    angle = abs(surf.dihedral)
+    if root.z_le is not None:
+        other = sections[1]
+        angle = np.arctan2(abs(other.z_le - root.z_le), surf.semi_span * (other.y_frac - root.y_frac))
+    if angle > np.pi / 4 and np.sin(2 * angle) < 0.5:
+        raise ValidityError(
+            f"[{surf.name}] VLM root with {np.degrees(angle):g} deg dihedral and nonzero total "
+            "root incidence. The two sides are too close for reliable mesh convergence. "
+            "Reduce the root dihedral or set root twist plus incidence to zero."
+        )
 
 
 def _check_strip_orientation(surf: LiftingSurface, eta: np.ndarray, le: np.ndarray, te: np.ndarray) -> None:
@@ -647,6 +672,15 @@ class VortexLattice:
             pts.extend(s.edge_te for s in self.surfaces)
         if self.has_camber_offset or deflected:
             pts.extend([self.a, self.b, self.cp, self.a_te, self.b_te])
+        for frame in self.camber_frames or ():
+            if "profile_points" in frame:
+                # The frame follows rigid motion. Keep the clearance of
+                # the physical mean line when induction uses its projection.
+                xi, height = frame["profile_points"]
+                vec = frame["te"] - frame["le"]
+                points = (frame["le"][:, None] + xi[None, :, None] * vec[:, None]
+                          + height[..., None] * frame["normal"][:, None])
+                pts.append(points.reshape(-1, 3))
         return np.vstack(pts)
 
     def can_fold_symmetry(self) -> bool:
@@ -2046,8 +2080,79 @@ class _MeanLine:
 _MEAN_LINE_QUADRATURE = np.polynomial.legendre.leggauss(16)
 
 
+class _ChordPlaneLine:
+    """Blend towards the chord plane and keep the physical slope (W. H. Mason, 1998)."""
+
+    def __init__(self, profile: _MeanLine, factor: float):
+        self.profile = profile
+        self.factor = factor
+        self.x, self.z = profile.x, profile.z
+
+    def at(self, xi: np.ndarray, *, derivative: bool = False) -> np.ndarray:
+        """Return height [chord units] or boundary slope [-]."""
+        if derivative:
+            return self.profile.at(xi, derivative=True)
+        return self.factor * self.profile.at(xi)
+
+    def _spline(self, xi: np.ndarray, order: int) -> np.ndarray:
+        """Give the adjoint the change of height or slope per chord fraction [-]."""
+        # A moving point follows the reduced height. Its boundary slope
+        # still changes with the physical profile curvature (order 2).
+        if order == 1:
+            return self.factor * self.profile._spline(xi, 1)
+        return self.profile._spline(xi, order)
+
+
+def _tip_camber_factors(
+    surf: LiftingSurface, secs: list[WingSection], lines: list[_MeanLine],
+) -> np.ndarray | None:
+    """Return the fraction of camber height to keep at each input section.
+
+    W. H. Mason (Applied Computational Aerodynamics, 1998, sections
+    6.7 and 6.8) gives chord-plane tangency and cautions against narrow
+    intervals on swept edges. The blend is a Ventorum approximation.
+    Use the input sections so that refinement cannot change the blend.
+    """
+    if len(secs) < 3:
+        return None
+    x, y, z = surface_reference_line(surf, np.array([s.y_frac for s in secs]))
+    width = np.hypot(np.diff(y), np.diff(z))
+    chord = np.array([s.chord for s in secs])
+    te = x + chord
+    # Use the part of the taper where both edges turn inwards. Subtract
+    # the mean inward sweep so a straight edge contributes nothing.
+    rearward = np.diff(x) - max(0., (x[-1] - x[0]) / width.sum()) * width
+    forward = -np.diff(te) + min(0., (te[-1] - te[0]) / width.sum()) * width
+    taper = 2.0 * np.minimum(rearward, forward)
+    height = np.array([np.max(np.abs(line.z)) for line in lines])
+    ratio = taper * np.maximum(height[:-1], height[1:]) / width
+    if np.max(ratio) <= 0.25:
+        return None
+
+    def blend(t):
+        u = np.clip(t, 0.0, 1.0)
+        return u * u * (3.0 - 2.0 * u)
+
+    # A long leg retains 16/17 of its normal influence at a quarter
+    # width and half at one width. Blend between those limits.
+    distance = np.r_[np.cumsum(width[::-1])[::-1], 0.0]
+    h = np.max(chord * height)
+    length = CAMBER_FOLD_BLEND_FACTOR * h
+    local = blend((distance - h) / length)
+    severity = np.max(ratio * (1.0 - local[1:]))
+    if severity <= 0.25:
+        return None
+    loss = 1.0 - 1.0 / (1.0 + severity**2)
+    strength = blend((loss - 1.0 / 17.0) / (0.5 - 1.0 / 17.0))
+    # A section basis extends to the previous station. Keep the physical
+    # profile there if a wide inboard interval ends at the tip cap.
+    local[0] = 1.0
+    local[1:-1] = np.maximum(local[1:-1], blend((width[:-1] - h) / length))
+    return 1.0 - strength * (1.0 - local)
+
+
 def _mean_line_at(
-    sections: list[WingSection], lines: list[_MeanLine | None], eta: np.ndarray, xi: np.ndarray,
+    sections: list[WingSection], lines: list[_MeanLine | _ChordPlaneLine | None], eta: np.ndarray, xi: np.ndarray,
     *, derivative: bool = False,
 ) -> np.ndarray:
     """Interpolate mean-line heights [chord units] or slopes [-] at fixed *xi*."""
@@ -2307,6 +2412,7 @@ def _camber_edge_frames(
     if not any(all(line is not None for line in lines) for _, lines, _ in mean_surfaces):
         return None, []
     frames = []
+    warnings_out = []
     parent = {}
     for si, (sf, (secs, lines, eta_e)) in enumerate(zip(surfaces, mean_surfaces)):
         edge_c = np.linalg.norm(sf.edge_te - sf.edge_le, axis=1)
@@ -2318,6 +2424,24 @@ def _camber_edge_frames(
             eta = eta_e
         frames.append({"sections": secs, "lines": lines, "eta": eta, "chord": edge_c,
                        "le": sf.edge_le.copy(), "te": sf.edge_te.copy(), "joined": {}})
+        factors = None
+        if all(line is not None for line in lines):
+            factors = _tip_camber_factors(aircraft.surfaces[sf.index], secs, lines)
+        if factors is not None:
+            # Keep the section profiles for clearance checks. Store the
+            # offsets [m] in the local frame so they follow rigid motion.
+            xi = np.unique(np.concatenate([line.x for line in lines]))
+            fr = [s.y_frac for s in secs]
+            heights = np.array([line.at(xi) for line in lines])
+            z = np.column_stack([np.interp(abs(eta), fr, v) for v in heights.T])
+            frames[-1]["profile_points"] = (xi, edge_c[:, None] * z)
+            # Interpolate one height field at the edges and control points.
+            # Both legs at a shared edge then use exactly the same profile.
+            lines[:] = [_ChordPlaneLine(line, f) if f < 1. else line for line, f in zip(lines, factors)]
+            warnings_out.append(
+                f"[{sf.name}] The VLM reduces camber height towards the chord plane near the "
+                "tapered tip. It keeps the section slopes. Check mesh convergence near the ground."
+            )
         for e in range(len(eta)):
             parent[si, e] = (si, e)
 
@@ -2345,7 +2469,6 @@ def _camber_edge_frames(
     frac = [np.asarray(strip_frac[sf.strips], dtype=float) for sf in surfaces]
     s_node, s_cp, lengths = camber_span_field(
         _NumpyOps, [f["le"] for f in frames], [f["te"] for f in frames], frac, folds)
-    warnings_out = []
     for si, frame in enumerate(frames):
         edge_vec = frame["te"] - frame["le"]
         edge_dir = edge_vec / np.maximum(frame["chord"][:, None], 1e-300)
@@ -2561,6 +2684,8 @@ def _build_lattice(
                 mesh_warnings.append(note)
                 warnings.warn(note, RuntimeWarning, stacklevel=2)
         secs = _sorted_sections(surf)
+        if collocation == "vlm":
+            _check_root_fold(surf, secs, root_pairs[s_idx])
         supplied = [sec.shape is not None for sec in secs]
         # The ground-effect note concerns cambered sections that keep the
         # turned normal: a section without a mean line and with a nonzero
@@ -3066,9 +3191,9 @@ def _build_lattice(
 
     normal_bc = normal_bc_strip[panel_strip].copy()
     geometric_camber = np.zeros(n_strips, dtype=bool)
-    # Strips whose bound points have a non-zero mean-line offset: their legs
-    # follow the curved mean surface (see _leg_nodes). A zero mean line
-    # (a symmetric section) keeps the straight legs, bit for bit.
+    # Retain the leg nodes of a cambered strip also on the chord plane.
+    # Short segments limit float32 cancellation in stretched coordinates.
+    # A symmetric section keeps its straight legs, bit for bit.
     curved = np.zeros(n_strips, dtype=bool)
     # Mean-surface node of the leg of each panel between its bound point and
     # the bound point of the next panel of its strip [m] (see _leg_nodes).
@@ -3102,7 +3227,8 @@ def _build_lattice(
                 off_l[e] = _joined_camber_offset(camber_frames, si, e, xb[e])
             if e > 0:
                 off_r[e - 1] = _joined_camber_offset(camber_frames, si, e, xb[e - 1])
-        curved[idx] = known & (np.any(off_l != 0.0, axis=(1, 2)) | np.any(off_r != 0.0, axis=(1, 2)))
+        curved[idx] = known & (("profile_points" in frame) | np.any(off_l != 0.0, axis=(1, 2))
+                               | np.any(off_r != 0.0, axis=(1, 2)))
         if n_chord > 1:
             # The node at the middle chord fraction between two bound points,
             # on the mean line of the strip edge. On the last panel the node
@@ -3541,6 +3667,17 @@ def _build_lattice(
             lattice.geom_cache["leg_force_rules"] = (normal, scale, kind)
         else:
             leg_force_rules(lattice)
+    if collocation == "vlm" and not lattice.fixed_control_points:
+        # Flow tangency, the leg forces above and the fixed-point slope
+        # correction use the swept normal. For the standard VLM the
+        # remaining uses are section quantities. On a planar wing the
+        # section span axis stays along y. Use the original quarter
+        # chords to avoid round-off in their heights.
+        for surface in surfaces:
+            sl = surface.strips
+            if (aircraft.surfaces[surface.index].node_displacements is None
+                    and np.all(surface.strip_span_def[:, 2] == 0.0)):
+                lattice.normal[sl] = cross3(cdir[sl], surface.strip_span_def)
     # The viscous panel method also builds its strip metadata here.
     # Trust uses the projected wing before deformation or control motion.
     refs = aircraft._auto_reference_values()

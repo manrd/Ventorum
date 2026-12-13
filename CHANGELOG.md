@@ -222,6 +222,27 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- VLM in sideslip: when the tip rays of a free-stream wake fold back over the
+  planform (faired, strongly tapered tips; geometry of Miranda, Elliot and
+  Baker, NASA CR-2865), the result has a trust note and its rating is at most
+  MODERATE, because the tip loads then depend on the mesh. Use the body-axis
+  wake or a relaxed wake. Before, such cases gave arbitrary loads rated HIGH
+  (CL -1289 on a faired tip of aspect ratio 0.9).
+- On narrow cambered tip strips, the camber height is reduced continuously
+  toward the chord plane over a spanwise window, with a factor from the loss
+  of normal influence (chord-plane approximation, Mason); section slopes and
+  inboard heights do not change. Faired tips now give mesh-converged loads
+  with the body wake (before: CL -108 at 80 strips). Results of such tips
+  change slightly (CL by 0.2 % or less in free air); ordinary wings are
+  unchanged. Planform gradients include the reduction factors.
+- The VLM strip-lift jump trust rule uses a limit that does not depend on the
+  mesh, so ordinary cosine meshes are no longer rated UNRELIABLE; a large jump
+  or an ill-conditioned solve still gives UNRELIABLE. A wake ray that passes
+  within one core radius of a control point gives a trust note.
+- The span axis of planar swept twisted sections no longer tilts (VLM and 3D
+  panel strip metadata), so a pure section moment adds no spurious roll or
+  yaw. A joined root with an acute opening (for example 80 deg dihedral with
+  incidence) is refused.
 - The vortex lattice puts a chordwise panel edge exactly at every control hinge
   and at the stored hinge station of a flapped section, for uniform and cosine
   spacing, with the requested chord count. A hinge no longer snaps to the

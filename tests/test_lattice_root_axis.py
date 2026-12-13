@@ -5,6 +5,7 @@ import pytest
 
 import ventorum as vt
 from ventorum import gpu
+from ventorum.core.errors import ValidityError
 from ventorum.geometry.lattice import build_lattice, surface_edge_geometry, surface_reference_line
 
 
@@ -215,3 +216,105 @@ def test_no_blend_for_negative_cosine():
                                   surface_edge_geometry(left, eta)["te"])
     flow = vt.FlightCondition(V_inf=50.0, alpha=np.radians(5.0))
     assert np.isfinite(vt.analyze(vt.Aircraft(surfaces=[right, left]), flow, _settings(12)).totals.CL)
+
+
+def test_swept_planar_section_moment_axis():
+    """Sweep must not turn a section moment into roll or yaw on a twisted wing."""
+    wing = _wing(0.0, 0.0)
+    wing.sections[0].twist = np.radians(7.0)
+    wing.sections[1].twist = np.radians(-4.0)
+    lat = build_lattice(vt.Aircraft(surfaces=[wing]), _settings(8), n_chord=4)
+    axis = np.cross(lat.normal, lat.chord_dir)
+    np.testing.assert_allclose(axis, np.tile([0., 1., 0.], (lat.n_strips, 1)), atol=1e-14, rtol=0)
+    # Apply unequal moments [N m] so that symmetry cannot cancel a tilted axis.
+    moment = np.arange(1, lat.n_strips + 1) @ axis
+    np.testing.assert_allclose(moment[[0, 2]], 0.0, atol=1e-14)
+    # Tangency still uses the physical surface, including the sweep.
+    np.testing.assert_allclose((lat.normal_bc_strip * lat.dl).sum(axis=1), 0.0, atol=1e-14)
+
+
+@pytest.mark.parametrize("use_half", [True, False])
+def test_panel3d_swept_planar_section_axis(use_half):
+    """A swept, twisted panel mesh keeps the section pitch axis along y."""
+    from ventorum.airfoil import airfoil
+    from ventorum.solvers.panel3d import _build_geometry
+
+    wing = _wing(0.0, 0.0)
+    wing.sections[0].twist = np.radians(10.0)
+    wing.sections[1].twist = np.radians(-10.0)
+    settings = vt.SolverSettings(solver_type="panel3d", n_panels=4, n_chord=8, panel_backend="numpy")
+    coords = [[airfoil("0012").coords for _ in wing.sections]]
+    geom = _build_geometry(vt.Aircraft(surfaces=[wing]), settings, coords, 8, "cosine",
+                           use_half=use_half, scale_root_thickness=False)
+    meta = geom.geom_meta[0]
+    axis = np.cross(meta["normal"], meta["chord_dir"])
+    np.testing.assert_allclose(axis, np.tile([0., 1., 0.], (4, 1)), atol=1e-14, rtol=0)
+
+
+@pytest.mark.parametrize("mach", [None, 0.1])
+def test_fixed_point_feedback_keeps_the_swept_normal(mach):
+    """The moment correction must not change the fixed-point system at zero sideslip."""
+    from dataclasses import replace
+
+    from ventorum.solvers.core import assemble_vlm
+    from ventorum.solvers.vlm_settings import VLMSettings
+
+    wing = _wing(0., 6.)
+    wing.sections[1].twist = np.radians(-4.)
+    settings = VLMSettings(n_panels=8, n_chord=4, fixed_control_points=True)
+    lat = build_lattice(vt.Aircraft(surfaces=[wing]), settings, n_chord=4)
+    flow = vt.FlightCondition(V_inf=30., alpha=0.04, mach=mach)
+    span = lat.dl / np.linalg.norm(lat.dl, axis=1, keepdims=True)
+    normal = np.cross(lat.chord_dir, span)
+    normal /= np.linalg.norm(normal, axis=1, keepdims=True)
+    reference = replace(lat, normal=normal, geom_cache={})
+    matrix, rhs, _ = assemble_vlm(lat, flow)
+    ref_matrix, ref_rhs, _ = assemble_vlm(reference, flow)
+    np.testing.assert_allclose(matrix, ref_matrix, rtol=1e-12, atol=1e-14)
+    np.testing.assert_array_equal(rhs, ref_rhs)
+
+
+def test_swept_section_pitch_does_not_change_roll_or_yaw():
+    """Check an isolated moment increment on one swept, twisted half wing."""
+    from ventorum.viscous.alpha_correction import solve_viscous
+
+    wing = _wing(0.0, 6.0, symmetric=False)
+    wing.sections[1].chord = wing.sections[0].chord
+    for section in wing.sections:
+        section.shape = "0012"
+    ac = vt.Aircraft(surfaces=[wing], S_ref=10., b_ref=5., c_ref=2.)
+    settings = vt.SolverSettings(solver_type="panel3d", n_panels=5, n_chord=8,
+                                 panel_backend="numpy", use_symmetry=False)
+    flow = vt.FlightCondition(V_inf=30., alpha=np.radians(-3.0))
+    loads = []
+    for moment in (0., -0.1):
+        polar = vt.LinearAirfoil(a0=2 * np.pi, Cm0=moment)
+        r = solve_viscous(ac, flow, settings=settings, polars=polar, model="panel3d")
+        assert r.converged
+        loads.append([r.totals.Cl, r.totals.Cm, r.totals.Cn])
+    np.testing.assert_allclose(np.subtract(*loads), [0., 0.1, 0.], rtol=1e-12, atol=1e-14)
+
+
+@pytest.mark.parametrize("spacing", ["cosine", "uniform"])
+@pytest.mark.parametrize("pair", [False, True])
+def test_steep_join_with_incidence(spacing, pair):
+    """Reject near-vertical joined panels with a turned root on either mesh."""
+    settings = vt.SolverSettings(solver_type="vlm", n_panels=12, n_chord=4, spacing=spacing)
+    wing = _pair(80.0) if pair else _wing(80.0)
+    with pytest.raises(ValidityError, match="root.*dihedral.*incidence"):
+        vt.analyze(wing, vt.FlightCondition(V_inf=30.0, alpha=0.04), settings)
+
+
+def test_steep_join_with_explicit_heights_and_root_twist():
+    """Use the first segment and the sum of root twist and incidence [rad]."""
+    wing = _wing(0.0, 0.0)
+    wing.sections[0].z_le = 0.0
+    wing.sections[1].z_le = -wing.semi_span * np.tan(np.radians(80.0))
+    wing.sections[0].twist = -0.05
+    ac = vt.Aircraft(surfaces=[wing])
+    with pytest.raises(ValidityError, match="root.*dihedral.*incidence"):
+        build_lattice(ac, _settings(12), n_chord=4)
+    wing.incidence = 0.05
+    assert build_lattice(ac, _settings(12), n_chord=4).n_strips == 24
+    assert np.isfinite(vt.analyze(_wing(80.0, 0.0), vt.FlightCondition(V_inf=30., alpha=0.04),
+                                  _settings(12)).totals.CL)

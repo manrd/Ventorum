@@ -83,6 +83,7 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from ventorum.aero import vortex_numba as _nb
+from ventorum.core.errors import ValidityError
 from ventorum.hardware.profile import size_class as _size_class
 from ventorum.hardware.profile import tuned_setting as _tuned_setting
 from ventorum.utils.parallel import _local as _parallel_local
@@ -1259,6 +1260,41 @@ def kernel_cache_scope(lattice):
         yield cache
     finally:
         lattice.kernel_cache = previous
+
+
+_WAKE_FOLD_MESSAGE = (
+    "The projected VLM wake turns back over the wing at a curved trailing edge. "
+    "Check the tip load on a second mesh. In free air, compare with wake_alignment='body'."
+)
+
+
+def _check_wake_outflow(left: np.ndarray, right: np.ndarray, direction: np.ndarray) -> None:
+    """Report a projected fold to the case setup for its trust notes.
+
+    Use the bound and free legs of L. R. Miranda, R. D. Elliot and
+    W. M. Baker (NASA CR-2865, 1977, Fig. 7). The outflow check is
+    specific to Ventorum. Project the left and right ends [m] onto
+    the transverse axis of the wake direction [-] in the x-y plane.
+    A change of order in this projection need not be a crossing in 3D.
+    """
+    edge = right[:, :2] - left[:, :2]
+    width = direction[0] * edge[:, 1] - direction[1] * edge[:, 0]
+    if np.all(width > 0.0):
+        return
+    # Only consecutive strips share an end point. Repeated chord
+    # rows and separate surfaces do not form a bend at that point.
+    # A sharp apex between opposite sweeps is not a rounded edge.
+    turn = np.flatnonzero((width[:-1] > 0.0) != (width[1:] > 0.0))
+    joined = np.all(right[turn] == left[turn + 1], axis=1)
+    u, v = edge[turn], edge[turn + 1]
+    forward = np.sum(u * v, axis=1) > 0.0
+    # Two straight tangent strips can have opposite widths at round-off.
+    # Include the scale of the end points in the subtraction error [m].
+    size = np.maximum(np.abs(left[:, :2]), np.abs(right[:, :2])).sum(axis=1)
+    tol = 8 * np.finfo(float).eps * size
+    resolved = (abs(width[turn]) > tol[turn]) | (abs(width[turn + 1]) > tol[turn + 1])
+    if np.any(joined & forward & resolved):
+        raise ValidityError(_WAKE_FOLD_MESSAGE)
 
 
 def influence_matrix(

@@ -20,6 +20,7 @@ from typing import Literal
 
 import numpy as np
 
+from ventorum.aero import vortex
 from ventorum.aero.loads import compute_loads, compute_loads_batch, max_onset_speed
 from ventorum.aero.vortex import kernel_cache_scope
 from ventorum.aero.system import (
@@ -39,7 +40,10 @@ from ventorum.core.datatypes import (
 )
 from ventorum.core.errors import ValidityError
 from ventorum.core.trust import (
+    _WAKE_CORE_PREFIX,
+    _WAKE_FOLD_NOTE,
     _evaluate_aerodynamic_trust_batch,
+    _wake_core_warning,
     body_rate_note,
     control_chord_note,
     evaluate_aerodynamic_trust,
@@ -731,6 +735,17 @@ class LatticeSolver(BaseSolver):
             if self.collocation == "vlm" and (float(condition.p) != 0.0 or float(condition.r) != 0.0):
                 notes.append(tip_edge_suction_note())
         wd = wake_direction(condition, ground, getattr(settings, "wake_alignment", "freestream"))
+        if self.collocation == "vlm":
+            # Keep the note with this case and its actual wake direction.
+            # The CPU and GPU share this setup. Other cases share only the lattice.
+            if wd[1] != 0.0:
+                try:
+                    vortex._check_wake_outflow(lattice.te_left, lattice.te_right, wd)
+                except ValidityError:
+                    notes.append(_WAKE_FOLD_NOTE)
+            note = _wake_core_warning(lattice, wd)
+            if note is not None:
+                notes.append(note)
         return ground, h_min, notes, wd
 
     @staticmethod
@@ -935,7 +950,7 @@ class LatticeSolver(BaseSolver):
             res.details["section_feedback_margin"] = margin
         mesh = getattr(lattice, "mesh_warnings", ())
         for msg in notes:
-            if msg == _CAMBER_GROUND_NOTE or msg in quiet:
+            if msg in (_CAMBER_GROUND_NOTE, _WAKE_FOLD_NOTE) or msg in quiet or msg.startswith(_WAKE_CORE_PREFIX):
                 continue  # This is a result trust note, not a run-time warning.
             if msg in mesh:
                 continue  # Issued by build_lattice or by the lattice cache.

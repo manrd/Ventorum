@@ -1230,7 +1230,12 @@ def _build_geometry(
         edges = surface_edge_geometry(surf, eta_e, root_pairs[s_idx])
         cdir = edges["chord_dir"][:-1] + edges["chord_dir"][1:]
         cdir /= np.linalg.norm(cdir, axis=1)[:, None]
-        normal = np.cross(cdir, np.diff(edges["qc"], axis=0))
+        span = np.diff(edges["qc"], axis=0)
+        if np.all(span[:, 2] == 0.0):
+            # On a planar wing each section lies at constant y. Sweep
+            # moves the quarter chord but does not turn the pitch axis.
+            span[:, 0] = 0.0
+        normal = np.cross(cdir, span)
         normal /= np.linalg.norm(normal, axis=1)[:, None]
         qc_mid = 0.5 * (edges["qc"][:-1] + edges["qc"][1:])
         if mirrored:

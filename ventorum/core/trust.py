@@ -83,8 +83,13 @@ _CDI_TE_CLEARANCE = 0.15
 #: conditioning warning [-]. Converged cambered wings stay below about 0.25 (NACA 2412 to 6409).
 _MEAN_LINE_STRIP_JUMP = 0.3
 
+#: If two neighbours differ by more than twice the warning scale,
+#: at least one differs from their mean by more than that scale [-].
+_UNRELIABLE_STRIP_JUMP = 2.0 * _MEAN_LINE_STRIP_JUMP
+
 #: Estimate of the 1-norm condition number of the system matrix [-] above which the result
-#: gets a trust warning (``SolverSettings.report_condition``; no penalty). The relative error
+#: gets a trust warning (``SolverSettings.report_condition``) and the VLM rating
+#: becomes UNRELIABLE. The relative error
 #: of a solution of a linear system is bounded by about ``kappa * u`` (N. J. Higham, Accuracy and
 #: Stability of Numerical Algorithms, 2nd ed., SIAM, 2002, chapter 7: the forward error of a
 #: backward-stable solve), with ``u = 1.1e-16`` the unit round-off of float64. Above 1e10 the bound is 1e-6: about 10
@@ -853,6 +858,55 @@ def near_far_lateral_warnings(
                 )
             out.append(text)
     return out
+
+
+_WAKE_CORE_PREFIX = "VLM wake ray from strip "
+
+#: Trust note of a projected fold of the rigid VLM wake at a curved
+#: trailing edge (``ventorum.aero.vortex._check_wake_outflow``). With
+#: this note a HIGH VLM rating becomes MODERATE.
+_WAKE_FOLD_NOTE = (
+    "The projected VLM wake turns back over the wing at a curved trailing edge. "
+    "The rigid free-stream wake crosses the planform, so the tip loads can change with the mesh. "
+    "Use wake_alignment='body' or a relaxed wake. The VLM rating is at most MODERATE."
+)
+
+
+def _wake_core_warning(lattice: VortexLattice, direction: np.ndarray) -> str | None:
+    """Return the VLM trust note for a control point inside a wake core.
+
+    Use the unit ray direction [-] of this case in body axes. Distances
+    and core radii are in m. All chord rows of a strip shed the same
+    two rays. Check the largest source core and add the target core in
+    quadrature only between different sheets, as in the velocity kernel.
+    """
+    from ventorum.geometry.lattice import CROSS_SURFACE_CORE_FRACTION
+
+    source = lattice.rc.reshape(-1, lattice.n_chord).max(axis=1)
+    groups = lattice.strip_core_group
+    if groups is None:
+        groups = lattice.strip_surface
+    # Limit the temporary arrays even for a lattice with many strips.
+    block = max(1, 65536 // lattice.n_strips)
+    for start in range(0, lattice.n_panels, block):
+        rows = slice(start, start + block)
+        strips = lattice.panel_strip[rows]
+        other = groups[strips, None] != groups
+        target = CROSS_SURFACE_CORE_FRACTION * lattice.width[strips, None]
+        rc2 = source**2 + other * target**2
+        for origins in (lattice.te_left, lattice.te_right):
+            delta = lattice.cp[rows, None] - origins
+            delta -= np.maximum(delta @ direction, 0.0)[..., None] * direction
+            distance2 = np.einsum("ijk,ijk->ij", delta, delta)
+            hit = distance2 < rc2
+            if hit.any():
+                i, j = np.unravel_index(hit.argmax(), hit.shape)
+                return (
+                    f"{_WAKE_CORE_PREFIX}{j} passes within one core radius of control point "
+                    f"{start + i}. The gap is {math.sqrt(distance2[i, j]):.4g} m and the core "
+                    f"radius is {math.sqrt(rc2[i, j]):.4g} m. Check the loads on a second mesh."
+                )
+    return None
 
 
 def trailing_edge_clearance(lattice: VortexLattice | None, ground: GroundPlane | None) -> float | None:
@@ -2850,6 +2904,8 @@ def evaluate_aerodynamic_trust(
     mean_line_jump : float or None, optional
         Largest change of the strip lift coefficient between neighbouring
         strips of a mean-line lattice [-] (see :func:`mean_line_strip_jump`).
+        A jump above twice the warning limit gives an UNRELIABLE VLM
+        rating even without a condition estimate.
         None when no surface lies on a cambered mean line.
     taper : float or None, optional
         Tip chord divided by the root chord of the main surface [-], for
@@ -2873,7 +2929,8 @@ def evaluate_aerodynamic_trust(
         (``SolveInfo.condition_number``, given only with
         ``SolverSettings.report_condition``). Above
         :data:`CONDITION_NUMBER_WARNING` (1e10), or when it is not finite,
-        the result gets a warning (no penalty): the relative error of the
+        the result gets a warning. The VLM rating becomes UNRELIABLE.
+        The numeric score and factors do not change. The relative error of the
         circulation can be up to about ``kappa * 1.1e-16``, so about
         ``log10(kappa)`` of the 16 significant float64 digits can be lost
         (about 6 remain at 1e10). None gives no check.
@@ -3213,7 +3270,9 @@ def _evaluate_aerodynamic_trust_case(
         )
 
     # 5c. Mean-line lattice conditioning (oscillating strip loads on the mean surface)
-    if mean_line_jump is not None and _is_finite(mean_line_jump) and float(mean_line_jump) > _MEAN_LINE_STRIP_JUMP:
+    strip_jump = (mean_line_jump is not None and _is_finite(mean_line_jump)
+                  and float(mean_line_jump) > _MEAN_LINE_STRIP_JUMP)
+    if strip_jump:
         warnings.append(
             f"Cambered mean-line lattice: the strip lift changes by up to {float(mean_line_jump):.3g} between "
             "neighbouring strips. The solve on the curved mean surface can be ill-conditioned, so the loads "
@@ -3251,9 +3310,11 @@ def _evaluate_aerodynamic_trust_case(
             )
     penalties["numerical"] = num_pen
 
-    # 6b. Condition number of the system matrix (a warning only, no penalty) ---------------------
+    # 6b. Condition number of the system matrix ----------------------------------------------
+    unreliable_vlm = False
     if condition_number is not None:
         kappa = float(condition_number)
+        unreliable_vlm = solver == "vlm" and (not math.isfinite(kappa) or kappa > CONDITION_NUMBER_WARNING)
         if not math.isfinite(kappa):
             warnings.append(
                 "Singular system matrix: the condition number estimate of the circulation solve is not "
@@ -3268,6 +3329,14 @@ def _evaluate_aerodynamic_trust_case(
                 f"float64 digits can be lost (about {max(0.0, 16.0 - lost):.0f} remain). Check the geometry "
                 "for coincident or nearly coincident panels and control points."
             )
+        if unreliable_vlm:
+            warnings[-1] += " The VLM rating is UNRELIABLE even if the solve residual is small."
+    if solver == "vlm" and strip_jump and float(mean_line_jump) > _UNRELIABLE_STRIP_JUMP:
+        unreliable_vlm = True
+        warnings.append(
+            f"The strip lift jump exceeds {_UNRELIABLE_STRIP_JUMP:g}. The VLM rating is "
+            "UNRELIABLE regardless of the condition number. Check the loads on a second mesh."
+        )
 
     # 6c. Float64 residual of the float32 GPU solve (a warning only, no penalty) ----------------
     warnings.extend(float32_residual_warnings(float32_residuals))
@@ -3328,6 +3397,8 @@ def _evaluate_aerodynamic_trust_case(
 
     if notes:
         for msg in notes:
+            if msg.startswith(_WAKE_CORE_PREFIX) and not unreliable_vlm:
+                continue
             if msg not in warnings:
                 warnings.append(msg)
 
@@ -3345,6 +3416,12 @@ def _evaluate_aerodynamic_trust_case(
         rating = "UNRELIABLE"
     if non_finite_result or negative_drag:
         rating = "UNRELIABLE"  # the penalty 1.0 gives score 0; kept explicit
+    if unreliable_vlm:
+        rating = "UNRELIABLE"
+    if solver == "vlm" and rating == "HIGH" and notes and _WAKE_FOLD_NOTE in notes:
+        # A rigid wake that crosses the planform is a model limit. The
+        # score and factors do not change.
+        rating = "MODERATE"
 
     # Heuristic bands (not calibrated against data).
     unc_cl = unc_cdi = unc_ld = 0.0

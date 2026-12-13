@@ -563,6 +563,61 @@ def _airfoil_tables(lattice: Any, unknown_panels: np.ndarray, device: str,
     return tables, torch.as_tensor(lin, dtype=dtype, device=device)
 
 
+def _tip_camber_factors_torch(tr: Any, p: dict, lines: list) -> Any:
+    """Return the camber height factors [-] of one surface as torch tensors.
+
+    This is the torch form of ``ventorum.geometry.lattice._tip_camber_factors``
+    for the planform derivatives. The section mean lines are fixed data.
+    The factors change with the section stations, chords, leading-edge
+    positions [m], span [m], sweep [rad] and dihedral [rad].
+    """
+    import torch
+
+    from ventorum.geometry.lattice import CAMBER_FOLD_BLEND_FACTOR
+
+    secs = p["sec"]
+    fr = torch.stack([d["y_frac"] for d in secs])
+    b, sweep, dih = p["semi_span"], p["sweep_le"], p["dihedral"]
+    if any(tr.sec_has_x):
+        x = torch.stack([d["x_le"] if d["x_le"] is not None else d["y_frac"] * b * torch.tan(sweep)
+                         for d in secs])
+    else:
+        x = fr * b * torch.tan(sweep)
+    if tr.has_z:
+        y = fr * b
+        z = torch.stack([d["z_le"] if d["z_le"] is not None else d["y_frac"] * b * torch.tan(dih)
+                         for d in secs])
+    else:
+        y = fr * b * torch.cos(dih)
+        z = fr * b * torch.sin(dih)
+    width = torch.hypot(torch.diff(y), torch.diff(z))
+    chord = torch.stack([d["chord"] for d in secs])
+    te = x + chord
+    total = width.sum()
+    rearward = torch.diff(x) - torch.clamp((x[-1] - x[0]) / total, min=0.0) * width
+    forward = -torch.diff(te) + torch.clamp((te[-1] - te[0]) / total, max=0.0) * width
+    taper = 2.0 * torch.minimum(rearward, forward)
+    height = torch.as_tensor([float(np.max(np.abs(line.z))) for line in lines],
+                             dtype=chord.dtype, device=chord.device)
+    ratio = taper * torch.maximum(height[:-1], height[1:]) / width
+
+    def blend(t: Any) -> Any:
+        u = torch.clamp(t, 0.0, 1.0)
+        return u * u * (3.0 - 2.0 * u)
+
+    distance = torch.cat((torch.flip(torch.cumsum(torch.flip(width, (0,)), 0), (0,)),
+                          torch.zeros_like(width[:1])))
+    h = torch.max(chord * height)
+    length = CAMBER_FOLD_BLEND_FACTOR * h
+    local = blend((distance - h) / length)
+    severity = torch.max(ratio * (1.0 - local[1:]))
+    loss = 1.0 - 1.0 / (1.0 + severity**2)
+    strength = blend((loss - 1.0 / 17.0) / (0.5 - 1.0 / 17.0))
+    inner = torch.maximum(local[1:-1], blend((width[:-1] - h) / length))
+    local = torch.cat((torch.ones_like(local[:1]), inner, local[-1:]))
+    return 1.0 - strength * (1.0 - local)
+
+
 def _camber_matrices(
     lattice: Any,
     xi: np.ndarray,
@@ -611,6 +666,7 @@ def _camber_matrices(
         return torch.zeros(shape, dtype=dtype, device=device)
 
     section_fr, edge_eta = [], []
+    tip_factor: dict = {}
     strip_eta = _tensor(np.abs(np.asarray(lattice.eta, dtype=float)))
     if planform is not None:
         geom, pt, a0 = planform
@@ -630,10 +686,19 @@ def _camber_matrices(
                 eta = eta.flip(0)
             edge_eta.append(eta)
             strip_eta[sf.strips] = pt.strips[name]["eta"][tr.full_perm]
+            if "profile_points" in camber_frames[si]:
+                # The forward model reduces the camber height near the tip.
+                # Differentiate those factors with the planform.
+                tip_factor[si] = _tip_camber_factors_torch(tr, pt.params[name],
+                                                           camber_frames[si]["lines"])
 
     def _mean_at(si: int, eta: Any, xi_val: Any, *, derivative: bool = False, dxi: Any = None) -> Any:
         xi_arr = np.asarray(xi_val, dtype=float)
         lines = camber_frames[si]["lines"]
+        factor = tip_factor.get(si)
+        if factor is not None and not derivative:
+            # Use the physical profile and the differentiable height factor.
+            lines = [getattr(line, "profile", line) for line in lines]
         values = _tensor(np.array([
             np.zeros_like(xi_arr) if line is None else line.at(xi_arr, derivative=derivative)
             for line in lines
@@ -648,6 +713,8 @@ def _camber_matrices(
                 for line in lines
             ]))
             values = values + tangent * dxi
+        if factor is not None and not derivative:
+            values = values * factor.reshape((-1,) + (1,) * (values.dim() - 1))
         fr = section_fr[si]
         eta = torch.broadcast_to(eta, values.shape[1:]).contiguous()
         j = torch.clamp(torch.searchsorted(fr.detach(), eta.detach(), right=True) - 1,
