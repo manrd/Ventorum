@@ -555,7 +555,7 @@ f_{\text{extrap}} = \frac{r_{21}^{p_{\text{used}}} f_1 - f_2}{r_{21}^{p_{\text{u
 ```
 
 - The grid convergence index (GCI) uses the safety factor $F_s = 1.25$ in the asymptotic range $p \in [0.5, 2.0]$. Below this range, it uses $p_{\text{used}} = 0.5$ and $F_s = 3.0$. In both cases the base mesh error estimate in that direction is $e = F_s \, |f_{\text{extrap}} - f_0|$.
-- Above the formal order of 2, the Richardson value is diagnostic only. The fine mesh error bar has a half-width of 3 times the largest adjacent difference among the three levels. Add this half-width to $|f_1 - f_0|$ to estimate the base mesh error. The same addition applies at round-off or when the order cannot be found. Oscillatory and divergent sequences give no estimate.
+- Above the formal order of 2, the Richardson value is diagnostic only. The fine mesh error bar has a half-width of 3 times the largest adjacent difference among the three levels. Add this half-width to $|f_1 - f_0|$ to estimate the base mesh error. At round-off, or when the order cannot be found, add the half-width of the fine mesh error bar of that state to $|f_1 - f_0|$ (see `ventorum.core.error_bars.coefficient_error_bar`). Oscillatory and divergent sequences give no estimate.
 - Separable error model. The error is modelled as the sum of a spanwise and a chordwise term,
 
 ```{math}

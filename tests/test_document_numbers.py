@@ -50,6 +50,27 @@ def test_panel_manual_uses_the_formal_order_for_the_grid_convergence_index():
     assert "Oscillatory and divergent sequences give no estimate" in section
 
 
+def test_panel_manual_states_the_error_bar_factors_of_the_code():
+    """Get the order limit and the safety factors [-] from the error bar of the code."""
+    from ventorum.core.error_bars import _EXTRAPOLATION_ORDER_MAX, ORDER_LOWER, coefficient_error_bar
+
+    def layer(order):
+        # Three levels with a refinement ratio of 2 and the given observed order.
+        changes = [0.01, 0.01 * 2.0**order]
+        bar = coefficient_error_bar("CL", [1.0, 1.0 + changes[0], 1.0 + sum(changes)], [32, 16, 8])
+        return bar.layers["numerical"], max(changes)
+
+    (inside, _), (below, _), (above, spread) = layer(1.0), layer(0.3), layer(3.0)
+    assert inside.state == below.state == above.state == "monotonic"
+    high = round(above.half_width / spread, 12)
+    manual = (DOCS / "theory/ventorum_3dp.md").read_text(encoding="utf-8")
+    section = manual.split("## Mesh convergence and Richardson extrapolation")[1].split("\n## ")[0]
+    assert rf"$p_{{\text{{used}}}}$ in this formula to $[{ORDER_LOWER}, {_EXTRAPOLATION_ORDER_MAX}]$" in section
+    assert rf"safety factor $F_s = {inside.safety_factor}$" in section
+    assert rf"$p_{{\text{{used}}}} = {ORDER_LOWER}$ and $F_s = {below.safety_factor}$" in section
+    assert f"half-width of {high:g} times the largest adjacent difference" in section
+
+
 def test_compressibility_manual_includes_the_mach_limit():
     """The penalty applies to the rated Mach number strictly above the limit."""
     from ventorum.core.constants import MACH_LIMIT_INCOMPRESSIBLE, MACH_LIMIT_REFUSED
