@@ -529,7 +529,7 @@ The coupling runs on the CPU. A GPU path is planned for a later version.
 
 ## Thick-surface panel coupling
 
-`solve_viscous(..., model="panel3d")` matches the pressure-integrated lift of
+By default, `solve_viscous(..., model="panel3d")` matches the pressure-integrated lift of
 each reporting strip. It uses the existing body panel partition, including
 tip and control closure panels. Its area-weighted strip lift is the lift
 reported in `totals.CL`. The vortex-lattice and lifting-line paths keep
@@ -822,7 +822,7 @@ pressure derivatives. Thus lift matching and pressure Kutta closure are
 solved together. The wake response uses the same body LU and is cached
 once per configuration. Corrected wake strengths supply the Trefftz drag.
 
-### Profile drag, moment, and supported execution
+### Profile drag and moment with one-variable decambering
 
 Profile drag is $\sum_j S_j C_{d,j}(\alpha_{v,j})/S_\mathrm{ref}$.
 The profile drag of strip $j$ is a force $q_\infty S_j C_{d,j}\,\mathbf d$
@@ -848,8 +848,92 @@ distribution itself keeps its one-variable correction. A polar with the
 section lift line gives zero angle correction; matching the inviscid
 moment and zero profile drag also reproduces all inviscid loads.
 
+### Section moment at fixed pressure loads
+
+Use `solve_viscous(..., model="panel3d", decambering="moment_only")` to
+estimate the change in pitch from the section couple alone. This option
+is a published post-process that keeps the lift. It is not a better
+pitch prediction: no improvement against reference data is shown yet.
+The panel
+solver first computes the inviscid pressure loads with the selected
+Kutta condition. The pressure field, wake, strip forces and induced drag
+stay fixed. There is no profile drag force or drag arm. `CDp` and
+`Cd_profile` stay `None`. The convergence flag and residuals refer to the
+inviscid solve.
+
+[S. Düssler and R. Palacios (2024)](https://doi.org/10.2514/1.J063174),
+[Eqs. 11 and 12](https://spiral.imperial.ac.uk/server/api/core/bitstreams/6bee5a8b-bdfe-4577-a682-f4dc2d051022/content#page=11)
+and [Eq. 15](https://spiral.imperial.ac.uk/server/api/core/bitstreams/6bee5a8b-bdfe-4577-a682-f4dc2d051022/content#page=12),
+infer the effective angle from the strip lift of a vortex lattice.
+They separate the quarter-chord couple from the drag arm and make the
+lift change optional. Their Eq. 15 adds the full polar moment to the
+lattice moment. Ventorum adapts the couple to a thick wing. It uses the
+same cut section as the panel coupling in place of the thin-airfoil
+lift line. The pressure load already includes an inviscid section
+moment. Thus Ventorum subtracts the inviscid 2D moment of the same-mesh
+cut section once. This keeps the 3D part of the moment, including the
+effect of sweep. The subtraction is a Ventorum step. It is not in the
+paper.
+
+For each strip $j$, invert the attached inviscid curve at its original
+pressure lift. Read both moments at that angle [rad].
+
+$$
+C_{l,\mathrm{mesh},j}(\alpha_{e,j})=C_{l,\mathrm{pressure},j},\qquad
+\delta_j=0,\qquad
+\Delta C_{m,j}=C_{m,\mathrm{polar},j}(\alpha_{e,j})
+              -C_{m,2D,\mathrm{inv},j}(\alpha_{e,j}).
+$$
+
+Add $\Delta C_{m,j}$ to `Cm_section`. The change in body moment [N m] is
+
+$$
+\Delta\mathbf M=\sum_j q_j S_j c_j\,\Delta C_{m,j}\,\mathbf e_{s,j}.
+$$
+
+Here $q_j$ [Pa] is the onset dynamic pressure of strip $j$. Without
+body rates, $q_j = q_\infty = \tfrac12\rho V_\infty^2$. With body rates,
+$q_j = \tfrac12\rho\,|\mathbf U_j|^2$, where $\mathbf U_j$ [m/s] is the
+onset velocity (free stream and rotation) at the strip quarter chord.
+$S_j$ is the strip area [$\mathrm{m}^2$], $c_j$ the chord at the
+reporting station [m] and $\mathbf e_{s,j}$ the unit span axis. The
+coefficient changes are
+
+$$
+\Delta C_l=-\frac{\Delta M_x}{q_\infty S_\mathrm{ref} b_\mathrm{ref}},\qquad
+\Delta C_m=\frac{\Delta M_y}{q_\infty S_\mathrm{ref} c_\mathrm{ref}},\qquad
+\Delta C_n=-\frac{\Delta M_z}{q_\infty S_\mathrm{ref} b_\mathrm{ref}}.
+$$
+
+The signs follow the body axes (x aft, y right, z up): $C_l > 0$ right
+wing down, $C_m > 0$ nose up, $C_n > 0$ nose right. A couple has no
+force arm. It cannot change lift.
+
+`details["delta_cm"]` gives the applied increments. A false entry in
+`moment_applied` means the strip keeps its pressure moment. Check
+`strip_flags` for missing moment data, a gap, a read outside the table,
+a nonpositive polar lift slope or an invalid section inversion.
+Reverse flow at the trailing edge suppresses the correction for the
+condition. A measured zero moment remains valid. Thus a polar with
+`Cm0 = 0` (the `LinearAirfoil` default) removes the inviscid 2D moment
+of a cambered section. Use the correction
+only for attached flow. It cannot predict changes in separation or in
+the span load. The inviscid trust score does not quantify the error in
+the polar moment.
+
+An alternative by [J. C. Sivells and R. H. Neely (1947), NACA Report 865,
+Eqs. 18 and 19](https://ntrs.nasa.gov/api/citations/19930091938/downloads/19930091938.pdf#page=11)
+reads the polar moment at the prescribed strip lift. That read can give
+a different angle when the lift slopes differ. The option here uses
+the inviscid angle. It does not invert a viscous polar across stall.
+Two-variable decambering matches the viscous lift target as well as
+the moment. A displacement model also changes the flow boundary and
+can change lift, as in [M. Drela and M. B. Giles (1987)](https://doi.org/10.2514/3.9789).
+
+### Supported execution
+
 NumPy and Numba CPU backends are supported. A GPU request raises an error.
-In ground effect, `auto` selects one direct LU per configuration and
+In ground effect with one-variable decambering, `auto` selects one direct LU per configuration and
 records this choice in the dispatch report. An explicit `krylov` request
 raises an error because that mode does not supply the required direct
 strip responses. Different ground attitudes can have different wakes and
