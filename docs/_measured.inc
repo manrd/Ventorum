@@ -13,7 +13,7 @@ In `examples/15_free_flight.py`, the wing-tail aircraft has a mass of 80 kg and 
 <!-- free-flight:end -->
 
 <!-- yaw-damping:start -->
-The near-field stability $C_{n_r}$ is -0.002537 on the 16 x 16 mesh and -0.001702 on the 40 x 8 vortex lattice (a known limit, marked `xfail` in `tests/test_panel3d_rotation_pressure.py`). With chord refinement it is -0.002277 on 24 x 24, -0.002164 on 32 x 32 and -0.002234 on 16 x 32. The far-field value from `Cn_trefftz` does not use the surface gradient. It is -0.001962 on 16 x 16, -0.001934 on 24 x 24 and -0.001924 on 32 x 32. On 16 x 16 its magnitude exceeds the lattice near-field value by 15.2 % and the lattice far-field value by 20.4 %.
+The near-field stability $C_{n_r}$ is -0.002538 on the 16 x 16 mesh and -0.001702 on the 40 x 8 vortex lattice (a known limit, marked `xfail` in `tests/test_panel3d_rotation_pressure.py`). With chord refinement it is -0.002277 on 24 x 24, -0.002164 on 32 x 32 and -0.002234 on 16 x 32. The far-field value from `Cn_trefftz` does not use the surface gradient. It is -0.001962 on 16 x 16, -0.001934 on 24 x 24 and -0.001924 on 32 x 32. On 16 x 16 its magnitude exceeds the lattice near-field value by 15.2 % and the lattice far-field value by 20.4 %.
 <!-- yaw-damping:end -->
 
 <!-- span-convergence:start -->
