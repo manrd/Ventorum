@@ -41,12 +41,9 @@ References
 - H. Glauert, "Theoretical relationships for an aerofoil with hinged
   flap", ARC R&M 1095, 1927 (the chord of the undeflected section is the
   reference chord of a flapped section).
-- M. S. Selig, A. Gopalarathnam, P. Giguere and C. A. Lyon, "Systematic
-  Airfoil Design Studies at Low Reynolds Numbers", AIAA, 2001, chapter 8
-  (point spacing near the leading edge).
 - R. L. Campbell, "An Approach to Constrained Aerodynamic Design with
-  Application to Airfoils", NASA TP-3260, 1992, pp. 3-4 (surface
-  curvature and smoothness of the nose camber line).
+  Application to Airfoils", NASA TP-3260, 1992 (changes to surface
+  curvature and smoothing of the surface and nose camber line).
 - W. Li and S. Krist, "Spline-Based Smoothing of Airfoil Curvatures",
   NASA Tech Briefs, September 2008 (curvature oscillations).
 """
@@ -563,8 +560,10 @@ class AirfoilShape:
         Hard defects are fewer than 10 points, repeated consecutive points,
         clockwise order and self-intersection. Notes cover non-monotonic x,
         irregular spacing, order, curvature or slope at the leading edge
-        and local oscillations of the mean line. The limits are Ventorum
-        screening criteria. See :doc:`/user/how_to_check_airfoil`.
+        and local oscillations of the mean line. See Campbell (1992)
+        and Li and Krist (2008) on surface and camber smoothness.
+        The limits are Ventorum screening criteria. See
+        :doc:`/theory/airfoil_geometry` and :doc:`/user/how_to_check_airfoil`.
 
         Returns
         -------
@@ -586,15 +585,16 @@ class AirfoilShape:
         if pair is not None:
             i, j = pair
             out.append(f"self-intersection between segments {i}-{i + 1} and {j}-{j + 1}")
-        upper, lower = self._split_surfaces()
-        if upper.shape[0] >= 2 and np.any(np.diff(upper[:, 0]) < -1e-12):
-            out.append("note: non-monotonic x on the upper surface")
-        if lower.shape[0] >= 2 and np.any(np.diff(lower[:, 0]) < -1e-12):
-            out.append("note: non-monotonic x on the lower surface")
-        if n >= 10 and min(len(upper), len(lower)) >= 2 and np.all(diffs > 1e-12):
-            k = len(upper) - 1
-            out.extend(_leading_edge_notes(self.coords, k, self.chord, diffs))
-            out.extend(_mean_line_notes(self.normalized().coords, k))
+        k = self.leading_edge_index
+        screen = n >= 10 and 0 < k < n - 1 and np.all(diffs > 1e-12)
+        coords = self.normalized().coords if screen else None
+        out.extend(_leading_edge_notes(self.coords[:, 0], k, coords))
+        # A deflected flap keeps the original trailing edge in the reference.
+        if coords is not None and (
+            self.reference is None
+            or np.linalg.norm(self._te_midpoint - self.reference.trailing_edge) <= 1e-12 * self.chord
+        ):
+            out.extend(_mean_line_notes(coords, k))
         return out
 
     def validate(self) -> None:
@@ -814,25 +814,45 @@ class AirfoilShape:
         return polygon_self_intersection(self.coords)
 
 
-def _leading_edge_notes(coords: np.ndarray, k: int, chord: float, lengths: np.ndarray) -> list[str]:
-    """Check point order and panel turns in the first 5 percent of the chord.
+def _leading_edge_notes(stored_x: np.ndarray, k: int, coords: np.ndarray | None) -> list[str]:
+    """Check surface order and the spacing and turns near the leading edge.
 
-    Coordinates, chord and panel lengths use the same length unit. Index
-    k identifies the point farthest from the trailing-edge midpoint.
-    Use the stored x axis for the order checks, as in the surface split.
+    Parameters
+    ----------
+    stored_x : numpy.ndarray
+        Input abscissas [chord units], shape (N,).
+    k : int
+        Index of the point farthest from the trailing-edge midpoint [-].
+    coords : numpy.ndarray or None
+        Normalized points [chord units], shape (N, 2). With None, check
+        only the order of the input abscissas.
+
+    Returns
+    -------
+    list of str
+        Advisory notes with zero-based point or panel indices [-].
     """
-    notes = []
+    order = {}
+    for side, xs in (("upper", stored_x[k::-1]), ("lower", stored_x[k:])):
+        if np.any(np.diff(xs) < -1e-12):
+            order[side] = f"note: non-monotonic x on the {side} surface"
+    if coords is None:
+        return list(order.values())
+
     x = coords[:, 0]
-    if x[k] - x.min() > 1e-6 * chord:
-        notes.append(f"note: leading-edge point {k} differs from the point of minimum x ({x.argmin()})")
-
-    nose = x <= x[k] + 0.05 * chord
-    dx = np.diff(x)
+    nose = x <= 0.05
+    panels = np.diff(coords, axis=0)
+    dx = panels[:, 0].copy()
     dx[:k] *= -1
-    reverse = nose[:-1] & nose[1:] & (dx < -1e-6 * chord)
-    if reverse.any():
-        notes.append(f"note: leading-edge x reversal on panel {reverse.argmax()}")
+    reverse = nose[:-1] & nose[1:] & (dx < -1e-12)
+    for side, start, stop in (("upper", 0, k), ("lower", k, len(dx))):
+        if reverse[start:stop].any():
+            i = start + reverse[start:stop].argmax()
+            detail = f"leading-edge x reversal on panel {i}"
+            order[side] = f"{order[side]} ({detail})" if side in order else f"note: {detail}"
 
+    notes = []
+    lengths = np.linalg.norm(panels, axis=1)
     short = np.minimum(lengths[:-1], lengths[1:])
     long = np.maximum(lengths[:-1], lengths[1:])
     uneven = nose[1:-1] & (long > 4.0 * short)
@@ -840,58 +860,94 @@ def _leading_edge_notes(coords: np.ndarray, k: int, chord: float, lengths: np.nd
         notes.append(f"note: irregular leading-edge spacing at point {uneven.argmax() + 1}")
 
     # Signed turns give the curvature sign even at a vertical tangent.
-    vx, vy = np.diff(coords, axis=0).T
+    vx, vy = panels.T
     cross = vx[:-1] * vy[1:] - vy[:-1] * vx[1:]
     dot = vx[:-1] * vx[1:] + vy[:-1] * vy[1:]
-    turn = np.degrees(np.arctan2(cross, dot))
+    radians = np.arctan2(cross, dot)
+    turn = np.degrees(radians)
     at_nose = nose[1:-1]
     concave = at_nose & (turn < -2.0)
     if concave.any() and np.any(at_nose & (turn > 2.0)):
         notes.append(f"note: leading-edge curvature changes sign near point {concave.argmax() + 1}")
 
-    # A smooth, coarsely sampled nose can have a large turn. Check for
-    # an isolated turn between short panels, relative to its neighbours.
-    angle = np.abs(turn)
+    # The signed inverse radius of the circle through three points is
+    # 2 sin(turn) divided by the distance between the two outer points.
+    # A smooth nose can have a large peak. A kink also gives a dip in
+    # curvature beside the peak, where the displaced panel ends.
+    span = np.linalg.norm(coords[2:] - coords[:-2], axis=1)
+    curvature = np.divide(2 * np.sin(radians), span, out=np.zeros_like(span), where=span > 0)
+    dip = (curvature[1:-3] < curvature[:-4]) | (curvature[3:-1] < curvature[4:])
     jump = (
-        at_nose[1:-1]
-        & (long[1:-1] <= 0.01 * chord)
-        & (angle[1:-1] > 25.0)
-        & (angle[1:-1] > angle[:-2] + angle[2:])
+        at_nose[2:-2]
+        & (turn[2:-2] > 25.0)
+        & (curvature[2:-2] > 2 * np.maximum(abs(curvature[1:-3]), abs(curvature[3:-1])))
+        & dip
     )
     if jump.any():
-        notes.append(f"note: leading-edge slope jump at point {jump.argmax() + 2}")
-    return notes
+        i = jump.argmax() + 3
+        notes.append(f"note: leading-edge slope jump at point {i}")
+        # Rotation alone can move the minimum of the stored x. Give both
+        # locations only when a kink affects the split between surfaces.
+        raw_min = stored_x.argmin()
+        side = "upper" if raw_min < k else "lower"
+        if i == k and raw_min != k and side in order:
+            order[side] += f" (minimum x at point {raw_min} in input axes, {x.argmin()} in chord axes)"
+    return [*order.values(), *notes]
 
 
 def _mean_line_notes(coords: np.ndarray, k: int) -> list[str]:
-    """Check for a narrow camber peak or trough on a unit chord [-].
+    """Check for an isolated departure from the local camber trend.
 
-    Use the knots of both piecewise linear surfaces. A surface that
-    doubles back has no unique ordinate at each station.
+    Parameters
+    ----------
+    coords : numpy.ndarray
+        Normalized points [chord units], shape (N, 2).
+    k : int
+        Leading-edge index [-].
+
+    Returns
+    -------
+    list of str
+        One note at the largest relative departure, with x/c [-],
+        or an empty list.
     """
     upper, lower = coords[k::-1], coords[k:]
     if np.any(np.diff(upper[:, 0]) <= 0) or np.any(np.diff(lower[:, 0]) <= 0):
         return []
-    x = np.unique(coords[:, 0])
-    x = x[x <= min(upper[-1, 0], lower[-1, 0])]
-    yu = np.interp(x, upper[:, 0], upper[:, 1])
-    yl = np.interp(x, lower[:, 0], lower[:, 1])
-    thickness = np.max(yu - yl)
-    camber = 0.5 * (yu + yl)
 
-    # Unequal first stations can produce a false peak when one straight
-    # panel spans the other surface's first station at a round nose.
-    if abs(upper[1, 0] - lower[1, 0]) > 1e-12:
-        start = np.searchsorted(x, max(upper[1, 0], lower[1, 0]))
-        x, camber = x[start:], camber[start:]
-    if len(x) < 3 or thickness <= 0.0:
-        return []
-    left = camber - np.interp(x - 0.01, x, camber)
-    right = camber - np.interp(x + 0.01, x, camber)
-    excursion = np.where(left * right > 0, np.minimum(abs(left), abs(right)), 0.0)
-    i = excursion.argmax()
-    if excursion[i] > 0.005 * thickness:
-        return [f"note: mean-line oscillation near x/c = {x[i]:.5g} exceeds 0.5% of the maximum thickness"]
+    # Keep the two grids separate. Two nearly coincident knots from
+    # opposite surfaces would give a poor estimate of the local trend.
+    first = max(upper[1, 0], lower[1, 0])
+    last = min(upper[-1, 0], lower[-1, 0])
+    peak = station = 0.0
+    for surface in (upper, lower):
+        x = surface[1:, 0]
+        # Do not use an ordinate interpolated across the opposite nose
+        # panel, even as a neighbour. Allow for rotation round-off.
+        x = x[(x >= first - 1e-12) & (x <= last)]
+        if len(x) < 4:
+            continue
+        yu = np.interp(x, upper[:, 0], upper[:, 1])
+        yl = np.interp(x, lower[:, 0], lower[:, 1])
+        thickness = yu - yl
+        if thickness.max() <= 0:
+            continue
+        camber = 0.5 * (yu + yl)
+        # A second difference for unequal intervals. A smooth bend has
+        # the same sign at adjacent stations. A local spike reverses it.
+        weight = (x[1:-1] - x[:-2]) / (x[2:] - x[:-2])
+        trend = camber[:-2] + weight * (camber[2:] - camber[:-2])
+        residual = camber[1:-1] - trend
+        residual[abs(residual) <= 1e-12] = 0.0
+        reversal = residual[1:] * residual[:-1] < 0
+        isolated = np.r_[True, reversal] & np.r_[reversal, True]
+        scale = np.maximum(0.005 * thickness.max(), 0.0075 * thickness[1:-1])
+        score = np.where(isolated, abs(residual) / scale, 0.0)
+        i = score.argmax()
+        if score[i] > peak:
+            peak, station = score[i], x[i + 1]
+    if peak > 1.0:
+        return [f"note: mean-line oscillation near x/c = {station:.5g} exceeds the thickness limit"]
     return []
 
 

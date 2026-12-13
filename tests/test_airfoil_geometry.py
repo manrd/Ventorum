@@ -23,6 +23,132 @@ def test_smooth_nose_and_camber(code, n_points):
     shape.validate()
 
 
+def _check_surface_notes(shape):
+    """Only the stored x axis can give a note on these smooth sections."""
+    expected = [
+        f"note: non-monotonic x on the {name} surface"
+        for name, surface in (("upper", shape.upper()), ("lower", shape.lower()))
+        if np.any(np.diff(surface[:, 0]) < -1e-12)
+    ]
+    assert shape.problems() == expected
+
+
+@pytest.mark.parametrize("code", ["0006", "2206", "23006"])
+@pytest.mark.parametrize("n_points", [41, 61])
+def test_coarse_thin_nose(code, n_points):
+    assert AirfoilShape.naca(code, n_points=n_points).problems() == []
+
+
+def test_uniform_thin_nose():
+    assert AirfoilShape.naca("0006", spacing="uniform", n_points=321).problems() == []
+
+
+@pytest.mark.parametrize("code", ["23012", "4412", "4415", "2424", "4421", "6418"])
+@pytest.mark.parametrize("n_points", [41, 81, 101, 161, 321])
+def test_uniform_cambered_nose(code, n_points):
+    _check_surface_notes(AirfoilShape.naca(code, spacing="uniform", n_points=n_points))
+
+
+@pytest.mark.parametrize("code", ["0006", "0009", "2412", "2424", "4421", "6418"])
+@pytest.mark.parametrize("panels", [40, 60, 80, 100, 160, 200, 300, 400])
+def test_repanel_smooth_nose(code, panels):
+    _check_surface_notes(AirfoilShape.naca(code).repanel(panels))
+
+
+@pytest.mark.parametrize("code", ["0006", "0009", "2412", "2424", "4421", "6418"])
+@pytest.mark.parametrize("per_side", [40, 80])
+def test_cosine_smooth_nose(code, per_side):
+    _check_surface_notes(AirfoilShape.naca(code).repanel_cosine(per_side))
+
+
+@pytest.mark.parametrize("code", ["0006", "2412", "4415"])
+@pytest.mark.parametrize("hinge", [0.6, 0.7, 0.8, 0.9])
+@pytest.mark.parametrize("deflection", [-30, -10, 0, 10, 30, 45, 60])
+def test_hinge_is_not_noise(code, hinge, deflection):
+    _check_surface_notes(AirfoilShape.naca(code).with_flap(hinge, deflection))
+
+
+def _rotate(shape, angle_deg):
+    angle = np.deg2rad(angle_deg)
+    c, s = np.cos(angle), np.sin(angle)
+    return AirfoilShape(coords=shape.coords @ np.array([[c, s], [-s, c]]))
+
+
+@pytest.mark.parametrize("angle_deg", [-5, 2, 5, 10])
+def test_rotated_cambered_nose(angle_deg):
+    _check_surface_notes(_rotate(AirfoilShape.naca("2412"), angle_deg))
+
+
+@pytest.mark.parametrize("n_points", [61, 97, 201])
+def test_smooth_mapped_section(n_points):
+    from ventorum.reference.karman_trefftz import karman_trefftz_airfoil
+
+    coords = karman_trefftz_airfoil((-0.07, 0.04), 10.0, n_points)
+    _check_surface_notes(AirfoilShape(coords=coords))
+
+
+def test_rotation_can_hide_a_reversal_in_the_input_axes():
+    shape = AirfoilShape.naca("0009")
+    k = shape.leading_edge_index
+    shape.coords[k - 2, 0] = 0.5 * shape.coords[k - 1, 0]
+    rotated = _rotate(shape, -5)
+    assert np.all(np.diff(rotated.upper()[:, 0]) > 0)
+    assert any("leading-edge x reversal" in note for note in rotated.problems())
+
+
+def test_flat_nose():
+    shape = AirfoilShape.naca("0009")
+    k = shape.leading_edge_index
+    shape.coords[k - 1:k + 2, 0] = 0.0
+    assert any("leading-edge" in note for note in shape.problems())
+    assert any("slope jump" in note for note in shape.problems())
+    shape.validate()
+
+
+def test_short_common_grid_has_no_mean_line_comparison():
+    """A long first panel can leave too few stations for two differences."""
+    shape = AirfoilShape.naca("0009", n_points=17)
+    k = shape.leading_edge_index
+    sparse = AirfoilShape(coords=np.vstack((shape.coords[:2], shape.coords[k:])))
+    assert not any("mean-line" in note for note in sparse.problems())
+    sparse.validate()
+
+
+@pytest.mark.parametrize("angle_deg", [-5, 0, 5, 10])
+def test_first_station_is_not_a_mean_line_peak(angle_deg):
+    shape = AirfoilShape.naca("0009")
+    k = shape.leading_edge_index
+    shape.coords[[k - 1, k + 1], 1] += 0.001
+    assert not any("mean-line" in note for note in _rotate(shape, angle_deg).problems())
+
+
+@pytest.mark.parametrize("n_points", [81, 161, 321])
+@pytest.mark.parametrize("angle_deg", [0, 5])
+@pytest.mark.parametrize("both", [True, False])
+def test_mean_line_bump_on_different_meshes(n_points, angle_deg, both):
+    shape = AirfoilShape.naca("0012", n_points=n_points)
+    k = shape.leading_edge_index
+    j = np.argmin(abs(shape.upper()[:, 0] - 0.3))
+    shape.coords[k - j, 1] += 0.002
+    if both:
+        shape.coords[k + j, 1] += 0.002
+    notes = _rotate(shape, angle_deg).problems()
+    assert any("mean-line oscillation" in note for note in notes)
+
+
+def test_mean_line_bump_on_staggered_surfaces():
+    shape = AirfoilShape.naca("2412")
+    j = np.argmin(abs(shape.coords[:shape.leading_edge_index, 0] - 0.3))
+    shape.coords[j, 1] += 0.002
+    assert any("mean-line oscillation" in note for note in shape.problems())
+
+
+def test_flap_does_not_hide_nose_damage():
+    shape = AirfoilShape.naca("0009").with_flap(0.75, 15, hinge_treatment="none")
+    shape.coords[shape.leading_edge_index - 2, 1] += 0.001
+    assert any("leading-edge curvature" in note for note in shape.problems())
+
+
 def test_small_nose_perturbation():
     """One displaced point can change curvature without reversing x."""
     shape = AirfoilShape.naca("0009")
@@ -73,6 +199,7 @@ def test_leading_edge_reversal(side):
     notes = shape.problems()
     assert any("non-monotonic" in note for note in notes)
     assert any("leading-edge" in note and "reversal" in note for note in notes)
+    assert sum("non-monotonic" in note or "reversal" in note for note in notes) == 1
     shape.validate()
 
 
@@ -84,6 +211,7 @@ def test_leading_edge_differs_from_minimum_x():
     assert shape.leading_edge_index == k - 1
     assert np.argmin(shape.coords[:, 0]) == k
     assert any("minimum x" in note for note in shape.problems())
+    assert sum("non-monotonic" in note or "minimum x" in note for note in shape.problems()) == 1
     shape.validate()
 
 

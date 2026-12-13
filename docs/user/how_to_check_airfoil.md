@@ -29,44 +29,44 @@ of the unit of length. Point and panel indices start at zero. Panel `i`
 joins points `i` and `i + 1`.
 
 - **Point order.** The leading edge is the point farthest from the
-  trailing-edge midpoint. Check its location if its stored x exceeds
-  the minimum x by more than 0.000001 chord. A rotated section can give
-  this note. Check for a reversal if x decreases by more than 0.000001
-  chord on either surface as you go aft from the leading edge.
-  The existing monotonicity check covers the full surface.
+  trailing-edge midpoint. It has minimum x in chord axes. Rotation
+  can move the minimum x in the input file. A decrease of more than
+  1e-12 chord units in input x from nose to tail gives one note per
+  surface. If x also reverses near the nose in chord axes, the note
+  identifies the panel. Check its neighbours for a point out of order.
 - **Spacing.** Check for a missing or misplaced point if one panel is
   more than four times as long as its neighbour.
 - **Curvature.** The signed angle between consecutive panels gives the
   turn even at a vertical tangent. A turn above 2 deg and another below
   -2 deg indicate a change in the sign of curvature.
-- **Slope.** A kink can cause an isolated large turn. The absolute turn
-  must exceed 25 deg and the sum of the two adjacent absolute turns.
-  Each panel at the kink must be at most 0.01 chord long. These conditions
-  let a smooth nose turn through a large angle on a coarse mesh.
+- **Slope.** A coarse mesh can give a large turn on a smooth nose.
+  Check for a kink if the turn exceeds 25 deg, the local curvature
+  exceeds twice the magnitude on each side and the curvature dips
+  next to the peak. The check uses the circle through each group of
+  three successive points.
 
 The spacing, reversal and turn checks use the first 5 percent of the
-chord along the stored x axis. The reversal check requires both ends
-of the panel in this region.
+normalized chord. A nose reversal requires both ends of the panel in
+this region. Rotation can also hide a reversal in the original file.
 
 ## Check the mean line
 
-The check uses a copy with unit chord. It requires both surfaces to
-increase strictly in x from the leading edge. Correct any reversal first.
-The check uses all stations from both surfaces in their common x range.
-It interpolates each ordinate linearly. The mean line is the average of
-the ordinates. The maximum thickness is the largest difference between
-the upper and lower ordinates.
+Check the original section before you call `with_flap()`. The mean-line
+check skips a deflected flap with a stored reference trailing edge.
+The slope change at the hinge is intentional. A coordinate file loses
+the reference. The nose checks still apply.
 
-At each station, compare the mean line with its values 0.01 chord ahead
-and aft. Use the end of the range if a comparison point falls outside it.
-When the first two surface stations after the nose differ by more than
-1e-12 chord, start the comparison at the later station. This avoids a
-false peak from interpolation across the nose.
+Both surfaces must increase strictly in normalized x. The check uses
+each surface grid in turn. It interpolates the opposite surface and
+averages the two ordinates. It excludes the nose and the first station
+from the search for a peak. At each interior station it compares the
+camber with a straight line through its two neighbours.
 
-The check reports the largest peak or trough if it differs from **both**
-neighbours in the same direction by more than 0.5 percent of the maximum
-thickness. A smooth, highly cambered section can have a large camber
-without a local oscillation.
+An oscillation changes the sign of this difference at the adjacent
+stations. The difference must exceed both 0.5 percent of the maximum
+thickness and 0.75 percent of the local thickness. The check reports
+the station with the largest relative excess. See
+{doc}`/theory/airfoil_geometry` for the basis of the limits.
 
 Inspect the original points near the reported station. Compare them with
 the section definition. `repanel()` redistributes points on a spline.
@@ -76,13 +76,10 @@ warnings does not guarantee convergence.
 
 ## Sources
 
-- M. S. Selig, A. Gopalarathnam, P. Giguère and C. A. Lyon,
-  [Systematic Airfoil Design Studies at Low Reynolds Numbers](https://m-selig.ae.illinois.edu/pubs/SeligGopalarathnamGiguereLyon-2001-AIAA-Fixed-and-Flapping-Wing-MAVs-HiRes.pdf),
-  AIAA, 2001, chapter 8. The authors describe close spacing near the nose.
 - R. L. Campbell, [An Approach to Constrained Aerodynamic Design with
   Application to Airfoils](https://ntrs.nasa.gov/citations/19930003133),
-  NASA TP-3260, 1992, pp. 3-4. The method checks surface curvature and
-  smooths the nose camber line.
+  NASA TP-3260, 1992. The method modifies surface curvature and
+  smooths the surface and the nose camber line.
 - W. Li and S. Krist, [Spline-Based Smoothing of Airfoil Curvatures](https://ntrs.nasa.gov/citations/20080048204),
   NASA Tech Briefs, September 2008. The authors discuss curvature
   oscillations near the ends of a section.
