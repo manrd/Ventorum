@@ -310,7 +310,7 @@ def test_shared_strip_hinges_need_distinct_nodes(reverse, chord_spacing):
     ac = vt.Aircraft(surfaces=[wing])
     settings = vt.SolverSettings(n_panels=7, spacing="uniform")
     with pytest.raises(InputError) as caught:
-        _quiet(build_lattice, ac, settings, n_chord=5, chord_spacing=chord_spacing)
+        _quiet(build_lattice, ac, settings, n_chord=2, chord_spacing=chord_spacing)
     message = str(caught.value)
     for name in ("inboard_flap", "outboard_ail", "SharedWing"):
         assert name in message
@@ -318,6 +318,9 @@ def test_shared_strip_hinges_need_distinct_nodes(reverse, chord_spacing):
     assert match is not None
     count = int(match[1])
     assert count > 5
+    # Two rows at 0.03 chord apart are too close on the five-panel grid.
+    with pytest.raises(InputError, match=f"Use n_chord = {count} or more"):
+        _quiet(build_lattice, ac, settings, n_chord=5, chord_spacing=chord_spacing)
     lat = _quiet(build_lattice, ac, settings, n_chord=count, chord_spacing=chord_spacing)
     assert lat.n_chord == count
     for s in np.flatnonzero(np.isclose(np.abs(lat.eta), 0.5)):

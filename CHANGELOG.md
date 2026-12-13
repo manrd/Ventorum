@@ -222,6 +222,20 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The vortex lattice puts a chordwise panel edge exactly at every control hinge
+  and at the stored hinge station of a flapped section, for uniform and cosine
+  spacing, with the requested chord count. A hinge no longer snaps to the
+  nearest edge: on a NACA 0012 wing with a hinge at 0.85 chord and 16 uniform
+  panels the control flap derivative was 13 % low before. Control and shape
+  flaps now agree within about 3 % and converge with refinement. Results of
+  controls whose hinge was not on an edge change; clean wings and one-row
+  lattices do not. Where a set of flap strips with more than one hinge
+  meets a clean strip or a joined surface, each strip moves one node, so
+  that the legs at the strip edges coincide on cambered sections. Two hinge
+  rows on one strip closer than 0.25 times the local panel give an input
+  error with a chord count that resolves them. Short fitted panels, large
+  spanwise length jumps and long fitted panels in ground effect give
+  warnings.
 - Two-variable decambering of the VLM viscous coupling matches the equivalent
   airfoil moment (Stadlberger 2016) instead of the polar moment, so the free
   wing tips can unload. It now converges with mesh refinement on rectangular,

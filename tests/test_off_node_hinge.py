@@ -242,14 +242,16 @@ def test_common_nodes_are_the_bound_points_of_both_strips():
                 assert np.min(np.abs(union - x)) < 1e-12 or x == 1.0, x
 
 
-def test_moved_hinge_warning_text():
-    """The warning about a moved hinge node says that the legs use a common node set."""
+def test_fitted_hinge_needs_no_warning():
+    """A cambered flap uses the common node set without a mesh warning."""
     lat = _lattice(_wing([_flap(0.7)]))
-    msgs = [m for m in lat.mesh_warnings if "moves a chordwise node" in m]
-    assert len(msgs) == 1
-    assert "common node set" in msgs[0] and "converge" in msgs[0]
-    # The example counts have a node at the hinge (0.7 chord) without a move.
-    assert "n_chord = 10, 20, 30." in msgs[0], msgs[0]
+    msgs = [m for m in lat.mesh_warnings if "hinge" in m or "common leg" in m]
+    assert len(msgs) == 0, msgs
+    assert "leg_mid_frac" in lat.geom_cache and np.isfinite(lat.geom_cache["leg_mid_frac"]).any()
+    assert lat.control_info[0]["hinge_x_c_eff"] == 0.7
+    for n in (10, 20, 30):
+        aligned = _lattice(_wing([_flap(0.7)]), n_panels=6, n_chord=n)
+        assert "leg_mid_frac" not in aligned.geom_cache
 
 
 # --- slit note -------------------------------------------------------------------
