@@ -1740,7 +1740,8 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                        "not an error: the payload gives trim_status and trimmed false. The solves run on "
                        "the selected device; the payload states the device and the precision. "
                        "deflections_deg gives shared settings by name. For different settings of one "
-                       "name, surface_deflections gives the surface, control and deflection_deg.",
+                       "name, surface_deflections gives the surface, control_index (zero-based index "
+                       "in the controls of that surface), control and deflection_deg.",
         "parameters": {
             "type": "object",
             "properties": {

@@ -884,8 +884,8 @@ class LiftingSurface:
         not on the plane y = 0 (for example twin fins); ``is_symmetric`` must
         then be *False*.
     controls : list[ControlSurface]
-        Hinged controls. Use each control name only once on this surface.
-        Controls on different surfaces can share a name.
+        Hinged control surfaces defined on this surface. Controls with the
+        same name move together, also two controls on one surface.
     node_displacements : NodeDisplacements | None
         Displacements [m] of the leading- and trailing-edge nodes of the defining half.
     """
@@ -1018,25 +1018,8 @@ class Aircraft:
         return self.clone()
 
     def control_names(self) -> list[str]:
-        """Return the sorted, unique control names across all surfaces.
-
-        Raises
-        ------
-        InputError
-            If two controls on one surface have the same name.
-        """
-        names = set()
-        for surface in self.surfaces:
-            # Check the current list. The user can edit it before trim.
-            local = set()
-            for control in surface.controls:
-                if control.name in local:
-                    raise InputError(
-                        f"Surface {surface.name!r}: duplicate control name {control.name!r}. "
-                        "Give each control on this surface a different name."
-                    )
-                local.add(control.name)
-            names.update(local)
+        """Return the sorted, unique control surface names across all surfaces."""
+        names = {c.name for surf in self.surfaces for c in getattr(surf, "controls", [])}
         return sorted(names)
 
     def set_deflection(self, name: str, deflection: float) -> int:
