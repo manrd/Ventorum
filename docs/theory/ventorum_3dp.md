@@ -811,12 +811,17 @@ sheet has no general crossing check.
 
 An impulsive start has no wake at the first sample. The next sample
 has only the attached row. A steady start uses one body-axis panel
-per strip with the steady solver's wake length [m].
+per strip with the steady solver's wake length [m]. The stepper solves
+the mean condition without motion or gust. If a disturbance starts
+at time zero, this steady solution supplies the previous sample. The
+gust is zero before time zero, including at the preceding half step.
 While the wing stays at rest and convection is along that sheet, the
 stepper keeps the finite sheet compressed. This keeps its downstream
 end at the steady cut. At release the part aft of the initial shed line
 moves as one row. The initial shed line lies at most as far aft as the
-steady cut. For steady comparisons at nonzero incidence, use body alignment.
+steady cut. At nonzero incidence or sideslip, free-stream convection
+moves the initial sheet away from the body axis. The loads can then
+change even on a fixed wing. Use body alignment for a steady comparison.
 
 ### Pressure and loads
 
@@ -830,8 +835,9 @@ $$
 
 Here $\mathbf V_{\rm surf}$ [m/s] is the tangential onset minus the
 surface gradient of $\mu$. The derivative follows the same panel.
-The first sample omits the impulse at the start and uses zero.
-The next sample uses a backward difference. Later samples use
+With no previous sample the derivative is zero. With one previous
+sample the stepper uses a backward difference. This includes a
+disturbance at time zero after a steady start. Later samples use
 $(3\mu_n-4\mu_{n-1}+\mu_{n-2})/(2\Delta t)$ [m$^2$/s$^2$].
 
 The pressure force acts at each panel's area centroid. The stepper
@@ -846,10 +852,12 @@ energy of the shed spanwise vorticity.
 The step [s] is uniform. Its default is
 $\Delta t=\sum_s A_s/(V_\infty n_c\sum_s w_s)$, with strip areas
 $A_s$ [m$^2$], widths $w_s$ [m] and chordwise count $n_c$. Thus a cosine
-mesh uses the mean chordwise panel length. Its last panel can be much
-shorter. Refine the time step and chord count independently. The
-second-order derivative on a smooth closed body does not imply
-second-order convergence of a shed wake.
+mesh uses the mean chordwise panel length. The step and strip lift use
+the actual mesh strips, including the strips at the ends of a deflected
+control. The last chordwise panel can be much shorter than the mean.
+Refine the time step and chord count independently. The second-order
+derivative on a smooth closed body does not imply second-order
+convergence of a shed wake.
 
 `tests/test_panel3d_unsteady.py` compares the body solution with a
 direct solve and the added mass and pressure with H. Lamb (1932,

@@ -44,6 +44,33 @@ def _vortex_coefficients(result):
     return np.bincount(s, cl), np.bincount(s, -cl * x)
 
 
+def test_tip_correction_stays_bounded_on_refinement():
+    """The last strip must unload when its width tends to zero."""
+    polar = LinearAirfoil(alpha_L0=np.radians(-2.0), Cm0=-0.10)
+    wing = _wing()
+    for section in wing.sections:
+        section.airfoil = polar
+    tip, residuals = [], []
+    for n in (16, 32, 64):
+        with pytest.warns(RuntimeWarning, match="Cl or Cm"):
+            result = solve_viscous(wing, _case(4), SolverSettings(n_panels=n, n_chord=8),
+                                   polar, decambering="two_variable")
+        d = result.details
+        assert np.max(abs(d["delta"]) + 0.5 * abs(d["delta2"])) <= np.pi / 2 + 1e-14
+        assert any("tip" in note and "refin" in note for note in result.totals.trust.warnings)
+        assert not result.converged
+        cl, cm = _vortex_coefficients(result)
+        np.testing.assert_allclose(cm, d["cm_inviscid"], atol=1e-14, rtol=1e-12)
+        error = max(np.max(abs(cl - polar.Cl(d["alpha_eff"]))), np.max(abs(cm - polar.Cm0)))
+        assert result.residual_history[-1] == pytest.approx(error, abs=1e-12)
+        tip.append([abs(cl[-1]), abs(cm[-1])])
+        residuals.append(abs(cm[-1] - polar.Cm0))
+    loads = np.asarray(tip)
+    assert np.all(np.diff(loads, axis=0) < 0.0)
+    assert np.all(loads[-1] < 0.5 * loads[0])
+    assert np.all(np.diff(residuals) > 0)
+
+
 @pytest.mark.parametrize("model", ["vlm", "llt"])
 def test_one_variable_remains_the_default(model):
     wing, polar = _wing(), _pitch_up_polar()

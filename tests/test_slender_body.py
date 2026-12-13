@@ -59,13 +59,42 @@ def test_spheroid_geometry_and_limits():
         check_body_clearance(body, vt.GroundPlane(n, -0.1))
 
 
+def test_spheroid_loads_are_continuous_at_the_tail():
+    body = SlenderBody(x=[0, 2, 4], width=[0, 2, 0], height=[0, 2, 0], profile="spheroid")
+    complete = _loads(body, alpha=0.1, beta=0.05, ref=[2, 0, 0])
+    for station in (4.0, np.nextafter(4.0, 0.0)):
+        body.separation_x = station
+        cut = _loads(body, alpha=0.1, beta=0.05, ref=[2, 0, 0])
+        np.testing.assert_allclose([cut.CL, cut.CY, cut.Cm, cut.Cn],
+                                   [complete.CL, complete.CY, complete.Cm, complete.Cn],
+                                   rtol=1e-12, atol=1e-14)
+
+
+def test_pitched_cone_force_in_wind_axes():
+    pitch, alpha, beta = np.radians([15.0, 10.0, 5.0])
+    body = SlenderBody(x=[0, 2], width=[0, 1], height=[0, 1], pitch=pitch)
+    result = _loads(body, alpha=alpha, beta=beta)
+    # Resolve the two transverse loads from the cone frame to wind axes.
+    incidence = alpha + pitch
+    scale = 2 * np.pi * 0.25 / 13
+    assert result.CL == pytest.approx(scale * incidence * np.cos(incidence), rel=1e-12)
+    side = incidence * np.sin(incidence) * np.sin(beta) - beta * np.cos(beta)
+    assert result.CY == pytest.approx(scale * side, rel=1e-12)
+
+
 def test_cone_and_cut_off_afterbody():
     body = SlenderBody(x=[0, 6], width=[0, 1], height=[0, 1], position=[2, 0, 0])
-    result = _loads(body, alpha=0.04, beta=0.03, ref=[2, 0, 0])
-    assert result.CL == pytest.approx(2 * np.pi * 0.25 * 0.04 / 13, rel=1e-12)
-    assert result.CY == pytest.approx(-2 * np.pi * 0.25 * 0.03 / 13, rel=1e-12)
-    assert -1.5 * result.Cm / result.CL == pytest.approx(2 * 6 / 3, rel=1e-12)
-    assert -9 * result.Cn / result.CY == pytest.approx(2 * 6 / 3, rel=1e-12)
+    alpha, beta = 0.04, 0.03
+    result = _loads(body, alpha=alpha, beta=beta, ref=[2, 0, 0])
+    fc = vt.FlightCondition(alpha=alpha, beta=beta)
+    scale = 0.5 * fc.rho * fc.V_inf**2 * 13
+    _, cy, cz = result.force / scale
+    assert cz == pytest.approx(2 * np.pi * 0.25 * 0.04 / 13, rel=1e-12)
+    assert cy == pytest.approx(-2 * np.pi * 0.25 * 0.03 / 13, rel=1e-12)
+    assert result.CL == pytest.approx(cz * np.cos(alpha), rel=1e-12)
+    assert result.CY == pytest.approx(cy * np.cos(beta) + cz * np.sin(alpha) * np.sin(beta), rel=1e-12)
+    assert -1.5 * result.Cm / cz == pytest.approx(2 * 6 / 3, rel=1e-12)
+    assert -9 * result.Cn / cy == pytest.approx(2 * 6 / 3, rel=1e-12)
     aft = _loads(body, alpha=0.04, ref=[6, 0, 0])
     assert abs(aft.Cm) < 1e-14
     closed = SlenderBody(x=[0, 6, 9], width=[0, 1, 0], height=[0, 1, 0])
@@ -73,7 +102,7 @@ def test_cone_and_cut_off_afterbody():
     closed.separation_x = 3
     cut = _loads(closed, alpha=0.04)
     assert cut.CL == pytest.approx(result.CL / 4, rel=1e-12)
-    assert -1.5 * cut.Cm / cut.CL == pytest.approx(2, rel=1e-12)
+    assert -1.5 * cut.Cm / (cut.force[2] / scale) == pytest.approx(2, rel=1e-12)
     assert closed.base_area() == 0.0
 
 
@@ -82,7 +111,9 @@ def test_truncated_spheroid_uses_effective_base_and_partial_volume():
     body = SlenderBody(x=[0, 3, 6], width=[0, 1, 0], height=[0, 1, 0], profile="spheroid", separation_x=3)
     fc = vt.FlightCondition(alpha=0.04, V_inf=25, rho=1.1)
     result = isolated_loads(body, fc, S_ref=7, b_ref=4, c_ref=2)
-    lift = fc.rho * fc.V_inf**2 * fc.alpha * np.pi / 4
+    axial, transverse, _ = prolate_spheroid_coefficients(3, 0.5)
+    factor = transverse / (2 - transverse) - axial / (2 - axial)
+    lift = factor * fc.rho * fc.V_inf**2 * fc.alpha * np.pi / 4
     np.testing.assert_allclose(result.force, [0, 0, lift], rtol=1e-12, atol=1e-14)
     np.testing.assert_allclose(result.moment, [0, -lift, 0], rtol=1e-12, atol=1e-14)
     assert body.base_area() == 0
@@ -92,7 +123,7 @@ def test_replaced_stations_with_effective_base():
     body = SlenderBody(x=[0, 4], width=[0, 1], height=[0, 1], separation_x=3.0)
     body.x = [0, 6]
     result = _loads(body, alpha=0.04)
-    assert result.CL == pytest.approx(2 * np.pi * 0.25**2 * 0.04 / 13, rel=1e-12)
+    assert result.CL == pytest.approx(2 * np.pi * 0.25**2 * 0.04 * np.cos(0.04) / 13, rel=1e-12)
 
 
 def test_elliptic_added_mass_rates_and_camber():
@@ -101,8 +132,10 @@ def test_elliptic_added_mass_rates_and_camber():
     q, r, speed = 0.12, -0.04, 40
     result = _loads(body, alpha=alpha, beta=beta, q=q, r=r, V_inf=speed)
     vertical, lateral = 2 * np.pi * np.array([0.6**2, 0.3**2]) / 13
-    assert result.CL == pytest.approx(vertical * (alpha - 0.01 + 6 * q / speed), rel=1e-12)
-    assert result.CY == pytest.approx(lateral * (-beta + 6 * r / speed), rel=1e-12)
+    cz = vertical * (alpha - 0.01 + 6 * q / speed)
+    cy = lateral * (-beta + 6 * r / speed)
+    assert result.CL == pytest.approx(cz * np.cos(alpha), rel=1e-12)
+    assert result.CY == pytest.approx(cy * np.cos(beta) + cz * np.sin(alpha) * np.sin(beta), rel=1e-12)
     # For a cone A(x) varies as x^2. The first moment of d(x A) is 3 L^2 A_b / 4.
     assert result.Cm == pytest.approx(-vertical * (4 * (alpha - 0.01) + 27 * q / speed) / 1.5, rel=1e-12)
     assert result.Cn == pytest.approx(-lateral * (-4 * beta + 27 * r / speed) / 9, rel=1e-12)
@@ -125,7 +158,7 @@ def test_body_attitude_and_mirrored_loads():
     np.testing.assert_allclose([a.CL, a.CY, a.Cl, a.Cm, a.Cn], [b.CL, -b.CY, -b.Cl, b.Cm, -b.Cn], rtol=1e-12, atol=1e-14)
     rolled = SlenderBody(x=[0, 4], width=[0, 1], height=[0, 0.5], roll=np.pi / 2)
     c = _loads(rolled, alpha=0.03)
-    assert c.CL == pytest.approx(2 * np.pi * 0.25**2 * 0.03 / 13, rel=1e-12)
+    assert c.CL == pytest.approx(2 * np.pi * 0.25**2 * 0.03 * np.cos(0.03) / 13, rel=1e-12)
     assert abs(c.CY) < 1e-14
 
 

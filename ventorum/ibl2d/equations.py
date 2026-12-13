@@ -302,7 +302,9 @@ def _clip01(w: Dual) -> Dual:
 def transition_fraction(s1, dxi, re: float, ncrit, w_forced) -> Dual:
     """Return the fraction w of an interval at the transition point (not clipped).
 
-    For free transition N grows linearly from N1 by the increase of the
+    In the direct march the laminar prediction gives the fraction before
+    the turbulent solve. It includes any onset inside the interval.
+    In the coupled solve N grows linearly from N1 by the increase of the
     laminar N equation with the rate of station 1 (the whole interval grows
     when Re_theta > Re_theta0 at station 1: the onset of amplification lies
     upstream of the transition interval), so w = (ncrit - N1) / dN; w = 2
@@ -317,10 +319,12 @@ def transition_fraction(s1, dxi, re: float, ncrit, w_forced) -> Dual:
         Interval length [m].
     re : float
         Reynolds number [-].
-    ncrit : array
-        Critical amplification exponent [-].
+    ncrit : array or None
+        Critical amplification exponent [-]. None selects the fraction
+        from the direct march.
     w_forced : array
-        Fraction of the forced transition point, or a value above 1.
+        Forced fraction, or a value above 1. For ncrit=None, the fraction
+        of the earlier of free and forced transition.
 
     Returns
     -------
@@ -328,6 +332,8 @@ def transition_fraction(s1, dxi, re: float, ncrit, w_forced) -> Dual:
         The fraction w [-].
     """
     th1, ds1, n1, u1 = s1
+    if ncrit is None:
+        return constant(w_forced, th1)
     ta = laminar_terms(th1, ds1, n1, u1, re)
     inc = where(ta["exc"].val > 0.0, dxi * ta["rtil"], constant(0.0, th1))
     grows = inc.val > 0.0
@@ -376,7 +382,8 @@ def transition_residuals(s1, s2, dxi, re: float, ncrit, w_forced):
 
     Station 1 is laminar (third variable N), station 2 is turbulent (third
     variable sqrt(Ctau)). The transition point divides the interval at the
-    fraction w. For free transition, N grows linearly over the interval by
+    fraction w. The direct march supplies w from its laminar prediction.
+    For coupled free transition, N grows linearly over the interval by
     the increase of the laminar N equation (:func:`_amplification_increase`,
     which uses the growth rate of station 1; the whole interval grows when
     Re_theta > Re_theta0 at station 1), so w = (ncrit - N1) / dN;
@@ -429,7 +436,8 @@ def transition_residuals(s1, s2, dxi, re: float, ncrit, w_forced):
     dst = ds1 + wc * (ds2 - ds1)
     ut = u1 + wc * (u2 - u1)
     # Laminar part from station 1 to the transition point.
-    nt = constant(0.0, n1) + ncrit
+    # Only the first two residuals enter. Neither depends on N at transition.
+    nt = n1 if ncrit is None else constant(0.0, n1) + ncrit
     sa = (th1, ds1, n1, u1)
     sb = (tht, dst, nt, ut)
     ta = laminar_terms(*sa, re)

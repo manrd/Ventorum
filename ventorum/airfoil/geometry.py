@@ -551,7 +551,7 @@ class AirfoilShape:
         return float(t[k]), float(fraction[k])
 
     def max_camber(self) -> tuple[float, float]:
-        """Return the largest camber and its chord station.
+        """Return the signed camber of largest magnitude and its chord station.
 
         The search runs along x of the stored frame over the chord of the
         section, as in :meth:`max_thickness`. The camber is the mean of the
@@ -563,7 +563,9 @@ class AirfoilShape:
         Returns
         -------
         value : float
-            Largest camber above the chord line [chord units].
+            Camber of largest magnitude [chord units]. The value is
+            negative if the peak lies below the chord line. Earlier
+            versions selected only the largest algebraic value.
         x : float
             Chord station of the largest camber [-]: the x distance from
             the leading edge over the x distance from the leading edge to
@@ -578,7 +580,7 @@ class AirfoilShape:
         fraction, xfine, le, te = self._chord_search_stations()
         chord_line = float(le[1]) + float(te[1] - le[1]) * fraction
         c = np.asarray(self.camber(xfine), dtype=float) - chord_line
-        k = int(np.argmax(c))
+        k = int(np.argmax(np.abs(c)))
         return float(c[k]), float(fraction[k])
 
     def area(self) -> float:

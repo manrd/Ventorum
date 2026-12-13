@@ -1520,8 +1520,7 @@ class _SectionCurve:
 
     A subclass gives :meth:`lift`, :meth:`slope` and :meth:`clearance`.
     :meth:`invert` finds the angle at which the section has a given lift
-    with a bracketed root finder (Brent 1973). The inversion of the
-    section line is the start value.
+    with a bracketed root finder (Brent 1973) on the attached branch.
     """
 
     def clearance(self, angle):
@@ -1538,41 +1537,55 @@ class _SectionCurve:
         start : float
             Start value [rad]: the inversion of the section line.
         slope : float
-            Slope of the section line [1/rad]. Its sign gives the search
-            direction.
+            Slope of the section line [1/rad] for the fallback at ground contact.
 
         Returns
         -------
         tuple
             The angle ``alpha`` [rad] with ``Cl(alpha) = cl``, the local
-            slope ``dCl/dalpha`` [1/rad] there, and a flag. The search
-            stays in the angles between -90 and +90 deg at which the
-            section clears the ground. When *cl* is outside the lift range
-            of these angles, the angle is the tangent continuation from
-            the last angle of the range, and the flag is True.
+            slope ``dCl/dalpha`` [1/rad] there, and a flag. Follow the
+            attached branch from zero incidence to the first extremum.
+            Hold the angle at that extremum if the lift goes beyond it.
+            If ground contact limits the range first, continue the last
+            clear tangent. If the slope vanishes in the last interval
+            before contact, continue from the peak with the slope of
+            the section line. The flag is True outside the branch.
         """
         import scipy.optimize
 
-        lower, upper = -0.5 * np.pi + 1e-6, 0.5 * np.pi - 1e-6
-        a0 = float(np.clip(start, lower, upper))
+        limit = 0.5 * np.pi - 1e-6
+        a0 = 0.0
         if self.clearance(a0) <= 0.0:
+            # There is no clear origin for the attached branch.
             return float(start), float(slope), True
         f0 = self.lift(a0) - cl
         if f0 == 0.0:
             return a0, self.slope(a0), False
-        direction = -np.sign(f0) * (1.0 if slope >= 0.0 else -1.0)
-        step = max(abs(f0 / slope) if slope != 0.0 else 0.0, np.radians(0.01))
+        direction = -np.sign(f0)
+        # An expanding bracket can cross both roots at a peak. Check the
+        # slope in small intervals before testing the lift at the far end.
+        step = np.radians(5.0)
         while True:
-            a1 = a0 + direction * step
-            edge = False
-            if a1 < lower or a1 > upper:
-                a1 = upper if direction > 0 else lower
+            a1 = direction * min(abs(a0) + step, limit)
+            edge = abs(a1) == limit
+            # Leave room for the central difference on the pitch curve.
+            ground_limit = self.clearance(a1 + direction * GROUND_CURVE_STEP) <= 0.0
+            if ground_limit:
+                contact = scipy.optimize.brentq(self.clearance, a0, a1 + direction * GROUND_CURVE_STEP,
+                                                xtol=1e-13)
+                a1 = contact - direction * (GROUND_CURVE_STEP + 1e-9)
                 edge = True
-            if self.clearance(a1) <= 0.0:
-                # Stop a small distance before the attitude of ground contact.
-                a1 = float(scipy.optimize.brentq(self.clearance, a0, a1, xtol=1e-13))
-                a1 -= direction * 1e-9
-                edge = True
+            local = self.slope(a1)
+            if local <= 0.0:
+                a1 = scipy.optimize.brentq(self.slope, a0, a1, xtol=GROUND_CURVE_XTOL)
+                excess = direction * (cl - self.lift(a1))
+                rounding = 16 * np.finfo(float).eps * max(1.0, abs(cl))
+                if excess >= -rounding:
+                    if ground_limit and excess > rounding and slope > 0.0:
+                        # A horizontal tangent has no inverse. Anchor the
+                        # section-line continuation at the last peak.
+                        return float(a1 + direction * excess / slope), float(slope), True
+                    return float(a1), 0.0, bool(excess > rounding)
             f1 = self.lift(a1) - cl
             if np.sign(f1) != np.sign(f0):
                 root = scipy.optimize.brentq(lambda a: self.lift(a) - cl, min(a0, a1), max(a0, a1),
@@ -1580,10 +1593,8 @@ class _SectionCurve:
                                              maxiter=200)
                 return float(root), self.slope(root), False
             if edge:
-                local = self.slope(a1)
                 return float(a1 - f1 / local), float(local), True
             a0, f0 = a1, f1
-            step *= 2.0
 
 
 class _FreeSectionCurve(_SectionCurve):
@@ -1711,7 +1722,7 @@ class _GroundPitchCurve(_SectionCurve):
     the ground. Each attitude needs one 2D Morino solve with images
     (Katz and Plotkin 2001, method of images). :meth:`invert` finds the
     attitude at which the section has a given lift with a bracketed root
-    finder (Brent 1973). The inversion of the tangent is the start value.
+    finder (Brent 1973) on the attached branch.
 
     Parameters
     ----------
@@ -2213,9 +2224,8 @@ class PanelMethodSolver(BaseSolver):
                 "fold_guard": True,
             }
 
-            # Largest strip chord over the reference chord [-] (ground rule of the trust).
-            max_chord = max((float(np.max(m["chord"])) for m in surface_geom_meta if np.size(m["chord"])), default=0.0)
-            max_chord_over_c = max_chord / float(c_ref) if (c_ref and max_chord > 0.0) else 1.0
+            # The ground limit uses the physical chord, including the root and tip.
+            max_chord = max(section.chord for surf in ac.surfaces for section in surf.sections)
 
             # 5. Build SolverResult per condition with strip integration
             dt_per_case = (time.perf_counter() - t0) / max(1, len(cond_list))
@@ -2293,11 +2303,11 @@ class PanelMethodSolver(BaseSolver):
                 if getattr(mesh, "root_scale_warning", False):
                     all_notes.append(PANEL3D_ROOT_SCALE_WARNING)
                 all_notes.extend(m for m in convergence_notes if m not in all_notes)
-                h_over_c = (h_min / c_ref) if (h_min is not None and c_ref) else None
+                h_over_c = None if h_min is None else h_min / max_chord
 
                 # The chordwise count turns on the chordwise rule of the mesh
                 # checks and the ground rule "chordwise panels longer than the
-                # gap"; the largest strip chord scales that ground rule, as for
+                # gap". The largest physical chord scales that ground rule, as for
                 # the vortex lattice.
                 # The configuration of this case: its solve records (also the
                 # float64 residuals of a float32 GPU solve for the trust).
@@ -2322,7 +2332,6 @@ class PanelMethodSolver(BaseSolver):
                     h_over_c=h_over_c,
                     n_chord=int(n_chord),
                     notes=all_notes,
-                    max_chord_over_c=max_chord_over_c,
                     mesh_stats=mesh_stats,
                     CD_nearfield=totals.CDi_nearfield,
                     n_span=min(len(right) for right, _ in geometry.strip_maps),
@@ -2388,7 +2397,7 @@ class PanelMethodSolver(BaseSolver):
                     snapshot = result.condition
                     result.condition = cond
                     try:
-                        coupling.finish_result(result, solver, geometry, ac)
+                        coupling.finish_result(result, solver, geometry, ac, main_surf_n_span, h_over_c)
                     finally:
                         result.condition = snapshot
                 for msg in all_notes:

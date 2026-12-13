@@ -137,10 +137,17 @@ C_{n_\beta}=-\frac{2(k_2-k_1)\mathcal V}{S_{\rm ref}b_{\rm ref}} .
 $$
 
 The factor vanishes for a sphere and tends to unity in the slender limit.
-The code uses it only for the complete spheroid. The other profiles use
-the cross-flow integral. The output force and moment vectors use geometry
-axes. The moment coefficients use $(-M_x,M_y,-M_z)$, with span for roll
-and yaw and chord for pitch.
+Allen and Perkins (1951, equation 2) give the linear potential cross force
+per unit length. Jorgensen (1977, equation 2.1) includes the factor
+$k_2-k_1$ in this local force. For a spheroid, multiply both $\mathbf F$
+and $\mathbf M$ by this factor at every choice of the effective base.
+The complete geometry sets the fineness. The other profiles use the
+slender limit.
+
+The output force and moment vectors use geometry axes. Project the force
+onto the [wind axes](conventions.md) to get lift and side force. Divide
+each by $Q S_{\rm ref}$ to get $C_L$ and $C_Y$. The moment coefficients
+use $(-M_x,M_y,-M_z)$, with span for roll and yaw and chord for pitch.
 
 ## Diagnostic calculations
 
@@ -180,7 +187,8 @@ direction and far-field decay of Newman's suction force.
 Use slender bodies in steady incompressible potential flow with small
 local angles, small slopes and small rate velocities relative to $V$.
 Rates enter as a quasi-steady change of onset. The spheroid factor is
-exact for the uniform-flow couple. Its use with rates is an approximation.
+exact for the complete body in uniform flow. Its use with rates or a
+prescribed separation station ahead of the tail is an approximation.
 The model excludes viscous cross-flow, base drag, wing interference and
 ground loads. The line model is singular on its quadrature points.
 Use it away from the body surface.
@@ -215,6 +223,8 @@ do not establish accuracy against experiments.
 - H. Multhopp (1942). *Aerodynamics of the Fuselage*. NACA TM 1036.
 - R. T. Jones (1946). *Properties of Low-Aspect-Ratio Pointed Wings at Speeds Below and Above the Speed of Sound*. NACA Report 835.
 - J. R. Spreiter (1950). *The Aerodynamic Forces on Slender Plane- and Cruciform-Wing and Body Combinations*. NACA Report 962.
+- H. J. Allen and E. W. Perkins (1951). *A Study of Effects of Viscosity on Flow Over Slender Inclined Bodies of Revolution*. [NACA Report 1048](https://ntrs.nasa.gov/citations/19930090962).
+- L. H. Jorgensen (1977). *Prediction of Static Aerodynamic Characteristics for Slender Bodies Alone and with Lifting Surfaces to Very High Angles of Attack*. [NASA TR R-474](https://ntrs.nasa.gov/api/citations/19770026166/downloads/19770026166.pdf#page=16).
 - W. C. Pitts, J. N. Nielsen and G. E. Kaattari (1957). *Lift and Center of Pressure of Wing-Body-Tail Combinations at Subsonic, Transonic, and Supersonic Speeds*. NACA Report 1307.
 - J. N. Newman (1965). *The Force and Moment on a Slender Body of Revolution Moving Near a Wall*. DTMB Report 2127.
 - J. Katz and A. Plotkin (2001). *Low-Speed Aerodynamics*, second edition. Cambridge University Press.

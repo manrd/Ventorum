@@ -56,7 +56,9 @@ from ventorum.solvers.factory import make_solver, resolve_solver_type
 from ventorum.core.errors import GroundStrikeError, ValidityError
 from ventorum.utils.validation import validate_aircraft
 
-from ventorum.solvers.lattice_base import LLT_GE_MIN_H_OVER_C, ground_probe_count, ground_probe_lattice  # noqa: E402
+from ventorum.solvers.lattice_base import (  # noqa: E402
+    LLT_GE_MIN_H_OVER_C, _ground_chord, ground_probe_count, ground_probe_lattice,
+)
 
 
 def _as_aircraft(geometry: Aircraft | LiftingSurface) -> Aircraft:
@@ -526,7 +528,6 @@ def prepare_ground_case(
     aircraft = _as_aircraft(geometry)
     validate_aircraft(aircraft)
     aircraft.compute_reference_values()
-    c_ref = aircraft.c_ref
 
     if settings is None:
         sett = SolverSettings(solver_type=solver or "auto", n_panels=n_panels, spacing=spacing)
@@ -554,7 +555,7 @@ def prepare_ground_case(
             f"Ground strike: minimum clearance {clear['h_min']:.4g} m at h={h}, alpha={alpha_deg} deg, "
             f"phi={phi_deg} deg. No result is computed for a strike."
         )
-    h_min_over_c = clear["h_min"] / c_ref
+    h_min_over_c = clear["h_min"] / _ground_chord(probe)
     if canonical in ("linear", "nonlinear") and h_min_over_c < LLT_GE_MIN_H_OVER_C:
         raise ValidityError(
             f"Lifting-line solver '{canonical}' is not valid in ground effect below "

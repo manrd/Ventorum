@@ -115,6 +115,11 @@ LLT_GE_WARN_H_OVER_C = 2.0
 LARGE_ROTATION_FRACTION = 0.1
 
 
+def _ground_chord(lattice: VortexLattice) -> float:
+    """Return the largest physical chord [m], including the root and tip."""
+    return max(float(np.max(surface.edge_chord)) for surface in lattice.surfaces)
+
+
 def _has_control(aircraft: Aircraft) -> bool:
     """Return True if a surface of *aircraft* has a control surface (any deflection)."""
     return any(getattr(s, "controls", None) for s in aircraft.surfaces)
@@ -668,8 +673,9 @@ class LatticeSolver(BaseSolver):
                     "Compressibility correction (mach > 0) is not supported in ground effect."
                 )
         h_min = check_ground_clearance(lattice, ground)
-        if self.collocation == "llt" and h_min is not None and c_ref:
-            hc = h_min / c_ref
+        hc = None
+        if self.collocation == "llt" and h_min is not None:
+            hc = h_min / _ground_chord(lattice)
             if hc < LLT_GE_MIN_H_OVER_C:
                 raise ValidityError(
                     f"Lifting-line solver '{self.name}' is not valid in ground effect below "
@@ -690,9 +696,9 @@ class LatticeSolver(BaseSolver):
                 and any(info["mode"] == "chordwise" and info["deflection_rad"] != 0.0
                         for info in lattice.control_info)):
             notes.append(control_chord_note(lattice.n_chord))
-        if self.collocation == "llt" and h_min is not None and c_ref and h_min / c_ref < LLT_GE_WARN_H_OVER_C:
+        if hc is not None and hc < LLT_GE_WARN_H_OVER_C:
             notes.append(
-                f"Lifting line in ground effect at h_min/c = {h_min / c_ref:.2f}: it under-predicts the "
+                f"Lifting line in ground effect at h_min/c = {hc:.2f}: it under-predicts the "
                 "ground-effect lift increment compared with the VLM (about 1 to 5 % of CL at "
                 "h_min/c 1 to 2)."
             )
@@ -755,7 +761,7 @@ class LatticeSolver(BaseSolver):
             "quiet": frozenset([*conv_notes, body_rate_note(), tip_edge_suction_note()]),
             "polar_limits": polar_limits(lattice.airfoils),
             "main_strip_count": main_surface_strip_count(lattice, main_surface),
-            "max_chord": np.max(lattice.chord),
+            "max_chord": _ground_chord(lattice),
             "mean_line": mean_line_lattice(lattice),
             "error_inputs": lattice_error_inputs(lattice, main_surface),
         }
@@ -829,7 +835,7 @@ class LatticeSolver(BaseSolver):
         # notes are trust notes only; the warnings are also run-time warnings.
         quiet = cst["quiet"]
         notes += [m for m in cst["convergence"] if m not in notes]
-        h_over_c = (h_min / c_ref) if (h_min is not None and c_ref) else None
+        h_over_c = None if h_min is None else h_min / cst["max_chord"]
         totals = loads.totals
         # Tabulated section polars: compare the section results with the
         # table range and the stall of each polar (None for linear sections).
@@ -858,7 +864,6 @@ class LatticeSolver(BaseSolver):
             h_over_c=h_over_c,
             n_chord=lattice.n_chord,
             notes=notes,
-            max_chord_over_c=(float(cst["max_chord"]) / c_ref if c_ref else 1.0),
             spanwise_stats=(spanwise_stats if spanwise_stats is not None
                             else lattice_spanwise_stats(lattice, loads.spanwise)),
             polar=polar,

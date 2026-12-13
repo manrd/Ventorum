@@ -9,7 +9,7 @@ import warnings
 import pytest
 
 from ventorum.airfoil import airfoil
-from ventorum.panel2d import vii
+from ventorum.panel2d import coupling, vii
 from ventorum.panel2d.viscous import (_cold_solve, _solve_one, prepare_case, resolve_body, transition_rule_note,
                                       warm_state, zero_lift_angle)
 from ventorum.utils.parallel import blas_single_thread
@@ -53,6 +53,19 @@ def test_transition_rule_note():
     assert note.startswith("transition rule:")
     assert "lower side w = -4.9" in note and "upper" not in note
     assert "upper side" in transition_rule_note((1.0 + 2.0 * e, 0.5))
+
+
+@pytest.mark.xfail(strict=True, reason="Known defect: at low ncrit the coupled transition interval alternates because the coupled equations have no downstream laminar prediction at the transition station. A fix of the coupled equations is open.")
+def test_low_ncrit_transition_interval_is_stable():
+    """The transition interval must not alternate between two stations at low ncrit."""
+    system = coupling.build_coupling_system(airfoil("0012", n_points=161), 4.0)
+    setup = vii.CaseSetup(system, 1e6, 0.5, (1.0, 1.0))
+    state = vii.initial_state(setup, sweeps=6)
+    result = vii.newton_solve([setup], [state], tol=1e-6, max_iter=30, omega0=[1.0])[0]
+    assert result.converged, result.reason
+    assert _rule_intervals(setup, result.state) == tuple(result.state.itr)
+    out = vii.case_outputs(setup, result.state, result.ue)
+    assert all(-vii.EPS_W <= w <= 1.0 + vii.EPS_W for w in out["transition_fraction"])
 
 
 @pytest.mark.slow

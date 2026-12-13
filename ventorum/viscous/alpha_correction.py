@@ -186,6 +186,7 @@ from ventorum.solvers.core import (
 )
 from ventorum.solvers.factory import make_solver
 from ventorum.solvers.lattice_base import (
+    _ground_chord,
     as_aircraft,
     main_surface_strip_count,
     quarter_chord_sweep_deg,
@@ -650,6 +651,7 @@ class _StripPolars:
         ground: GroundPlane | None,
         speed: np.ndarray | None = None,
         require_cm: bool = False,
+        preserve_missing_cm: bool = False,
     ) -> tuple[list[Any], np.ndarray, np.ndarray]:
         """Return the polar of each strip, the flags "polar uses the height" and the strip h/c [-].
 
@@ -658,6 +660,8 @@ class _StripPolars:
         given (the local onset speed with body rates).
         With ``require_cm``, check for base moment data before the flap
         shift can supply a constant flap moment on its own.
+        With ``preserve_missing_cm``, leave the moment data absent after
+        the shift. The 3D panel pressures already include the flap.
 
         A strip whose span axis is steeper than :data:`STEEP_STRIP_LIMIT_DEG`
         to the ground plane does not read a polar in ground effect: a source
@@ -730,12 +734,15 @@ class _StripPolars:
                 if flap_deg == 0.0:
                     out[i] = cand
                 else:
-                    key = (id(cand), flap_deg, hinge)
+                    key = (id(cand), flap_deg, hinge, preserve_missing_cm)
                     if key not in self._deflected_memo:
                         # A blended section can be temporary. Keep it alive
                         # so another section cannot reuse its identity.
                         self._memo_inputs[id(cand)] = cand
-                        self._deflected_memo[key] = deflected_airfoil(cand, np.radians(flap_deg), hinge)
+                        shifted = deflected_airfoil(cand, np.radians(flap_deg), hinge)
+                        if preserve_missing_cm and isinstance(cand, TabulatedAirfoil) and cand.Cm_data is None:
+                            shifted = dataclasses.replace(shifted, Cm_data=None)
+                        self._deflected_memo[key] = shifted
                     out[i] = self._deflected_memo[key]
                     ident = id(out[i])
                     self._polar_counts[ident] = self._polar_counts.get(ident, 0) + 1
@@ -1476,6 +1483,15 @@ def _chord_position(
     return np.sum((points - le[s]) * lattice.chord_dir[s], axis=1) / chord[s]
 
 
+def _decambering_turn(delta: np.ndarray) -> np.ndarray:
+    """Return the largest absolute turn [rad] on each strip.
+
+    A linear change of slope reaches its extremes at the chord ends.
+    """
+    first, second = np.split(delta, 2)
+    return np.abs(first) + 0.5 * np.abs(second)
+
+
 def _two_mode_response(
     lattice: VortexLattice,
     panels: np.ndarray,
@@ -1695,7 +1711,19 @@ def _solve_condition(
         return residual, None, alpha_v, m
 
     def newton(start: np.ndarray):
-        delta = start.copy()
+        # A turn beyond the principal range cannot represent a signed
+        # rotation. In that case keep this solve in the forward half-plane.
+        # Scale the two modes together and test the original residuals.
+        def bounded(proposal, forward_only):
+            if not two_variable:
+                return proposal, False
+            turn = _decambering_turn(proposal)
+            if not forward_only and np.all(turn <= np.pi):
+                return proposal, False
+            scale = np.maximum(1.0, turn / (0.5 * np.pi))
+            return proposal / np.tile(scale, 2), True
+
+        delta, forward_only = bounded(start.copy(), False)
         r, cm_slope, alpha_v, m = evaluate(delta)
         hist = [float(np.max(np.abs(r)))]
         conv = hist[-1] < tol
@@ -1715,9 +1743,10 @@ def _solve_condition(
             if step is not None and np.all(np.isfinite(step)):
                 lam = 1.0
                 while lam >= 1.0 / 1024.0:
-                    trial = evaluate(delta + lam * step)
+                    trial_delta, limited = bounded(delta + lam * step, forward_only)
+                    trial = evaluate(trial_delta)
                     if 0.5 * float(trial[0] @ trial[0]) <= (1.0 - 1e-4 * lam) * f0:
-                        delta = delta + lam * step
+                        delta, forward_only = trial_delta, limited
                         r, cm_slope, alpha_v, m = trial
                         accepted = True
                         break
@@ -1733,10 +1762,10 @@ def _solve_condition(
                     # section slope, and the damping loop below cuts it more.
                     target = delta + 0.1 * r
                 for omega in (0.5, 0.25, 0.1, 0.05, 0.02):
-                    trial_delta = delta + omega * relaxation * (target - delta)
+                    trial_delta, limited = bounded(delta + omega * relaxation * (target - delta), forward_only)
                     trial = evaluate(trial_delta)
                     if 0.5 * float(trial[0] @ trial[0]) < f0:
-                        delta = trial_delta
+                        delta, forward_only = trial_delta, limited
                         r, cm_slope, alpha_v, m = trial
                         accepted = True
                         break
@@ -1749,6 +1778,8 @@ def _solve_condition(
             sol["delta2"] = delta[n_ind:]
             sol["cm"] = base[n_ind:] - D[n_ind:] @ delta
             sol["cm_target"] = sol["cm"] - r[n_ind:]
+            sol["large_turn"] = np.any(_decambering_turn(delta) >= 0.5 * np.pi - 4 * np.finfo(float).eps)
+            sol["forward_only"] = forward_only
         return sol
 
     start = np.zeros(D.shape[1])
@@ -1849,6 +1880,14 @@ def _solve_condition(
         loads, gamma_unk = loads_gamma
         totals = loads.totals
         res_notes = list(notes)
+        if two_variable and (sol["large_turn"] or sol["forward_only"]):
+            reason = ("A trial turn exceeded 180 deg. Further trials use a 90 deg limit. "
+                      if sol["forward_only"] else "The onset turn reached or exceeded 90 deg. ")
+            res_notes.append(
+                "Two-variable decambering is outside the small-angle range. " + reason +
+                "A finite polar moment at a free tip can cause the strip moment residual to grow "
+                "with mesh refinement. Check the tip loads and the Cl and Cm residuals."
+            )
         if not sol["converged"]:
             res_notes.append(_not_converged_note(sol, max_iter, tol))
         if non_unique:
@@ -1876,11 +1915,10 @@ def _solve_condition(
             n_panels=main_strips,
             max_sweep_rad=np.radians(sweep_deg),
             solver_type=solver_name,
-            h_over_c=(h_min / c_ref) if (h_min is not None and c_ref) else None,
+            h_over_c=None if h_min is None else h_min / _ground_chord(lattice),
             te_clearance=trailing_edge_clearance(lattice, ground),
             n_chord=lattice.n_chord,
             notes=res_notes,
-            max_chord_over_c=float(np.max(lattice.chord) / c_ref) if c_ref else 1.0,
             spanwise_stats=lattice_spanwise_stats(lattice, loads.spanwise),
             polar=polar,
             CY=totals.CY,
@@ -2010,6 +2048,9 @@ def solve_viscous(
         By default, match strip lift only. With ``"two_variable"``, also
         match the polar quarter-chord moment. This requires section Cm
         data and ``model="vlm"`` with at least two panels along the chord.
+        A turn outside the principal range triggers a 90 deg limit.
+        If the limit prevents a match, the result reports the residual
+        and does not converge.
     max_iter : int
         Largest number of Newton iterations per condition.
     tol : float
@@ -2063,7 +2104,9 @@ def solve_viscous(
     one body factorization. Strip lift comes from surface pressure. The
     section relation comes from a 2D Morino solve of the mesh section:
     the effective angle inverts its lift curve (the pitch curve in ground
-    effect). The polar is read relative to the converged inviscid 2D
+    effect). It follows the attached branch to its first lift extremum.
+    A polar without moment data leaves the strip pressure moment intact.
+    The polar is read relative to the converged inviscid 2D
     section (Ventorum-2D on the same cut section with 128 chordwise panels
     per side): the target lift is ``cl_visc - cl_conv + cl_mesh`` at the
     viscous angle, so a polar equal to the converged inviscid section gives
@@ -2224,7 +2267,9 @@ def _panel_residual(x, velocity0, dv, speed, incidence, weights, area,
         target = clv - cl_conv + cl_mesh
         target_slope = m - conv[:, 1] + mesh_slope
     residual = cl - target + offset
-    jac = (1 - target_slope / local_slope)[:, None] * dc
+    # At the limit use the derivative on the constant side of the inverse.
+    ratio = np.divide(target_slope, local_slope, out=np.zeros_like(local_slope), where=local_slope != 0)
+    jac = (1 - ratio)[:, None] * dc
     jac[np.arange(ns), np.arange(ns)] -= target_slope
     jump = cp[up] - cp[lo]
     if pressure:
@@ -2237,11 +2282,11 @@ def _panel_residual(x, velocity0, dv, speed, incidence, weights, area,
 
 
 def _ground_curve_note(count: int, total: int) -> str:
-    """Return the trust note of strips whose lift is outside their 2D ground pitch curve."""
+    """Return the trust note for lift outside the attached section branch."""
     return (
-        f"{count} of {total} strips have a lift outside the range of their 2D ground pitch curve "
-        "(attitudes between -90 and +90 deg at which the section clears the ground); their "
-        "effective angle is the tangent continuation from the last attitude of that range."
+        f"{count} of {total} strips have lift outside the attached branch of the 2D section curve. "
+        "The inversion holds the angle at the first lift extremum. At ground contact it uses "
+        "the last clear tangent or the section line if the tangent has no inverse."
     )
 
 
@@ -2533,7 +2578,7 @@ class _PanelCoupling:
         onset_sq = np.sum(onset**2, axis=1) if rated else None
         ground = None if cfg.ground is None else GroundPlane(*cfg.ground)
         polars, uses_height, h_over_c = self.resolver.resolve(
-            self.lattice, self.strips, condition, ground, speed=strip_speed,
+            self.lattice, self.strips, condition, ground, speed=strip_speed, preserve_missing_cm=True,
         )
         fallback = [note for note in (self.resolver.fallback_note(self.lattice, self.strips),
                                       self.resolver.steep_note()) if note is not None]
@@ -2700,15 +2745,13 @@ class _PanelCoupling:
         gap_note = self.resolver.gap_note(primary["alpha_v"])
         if gap_note is not None:
             fallback = [*fallback, gap_note]
-        if np.any(primary["curve_outside"]):
-            fallback = [*fallback, _ground_curve_note(int(np.sum(primary["curve_outside"])), ns)]
         self.states[id(condition)] = (primary, branches, polars, offset, h_over_c, branch_runs, fallback)
         for state in [primary, *branches]:
             state.pop("jac")
             state.pop("dc")
         return primary["panel"]
 
-    def finish_result(self, result, solver, geometry, aircraft):
+    def finish_result(self, result, solver, geometry, aircraft, main_n_span, h_min_over_c):
         """Add polar drag, the lumped moment correction, and branch reports."""
         from ventorum.solvers.panel3d import _max_onset_speed, _spanwise_results_batch
 
@@ -2735,7 +2778,11 @@ class _PanelCoupling:
             alpha_e = state["alpha_e"]
             co, si = np.cos(alpha_e), np.sin(alpha_e)
             cm_inv = np.sum(state["section_moment"] * np.column_stack([np.ones_like(co), co**2, co * si, si**2]), axis=1)
-            cm_visc = np.array([float(section_cm(p, a)) for p, a in zip(polars, state["alpha_v"])])
+            # Without a measured moment, keep the full pressure moment.
+            cm_visc = np.array([
+                inv if isinstance(p, TabulatedAirfoil) and p.Cm_data is None else float(section_cm(p, a))
+                for p, a, inv in zip(polars, state["alpha_v"], cm_inv)
+            ])
             cd = np.array([float(section_cd(p, a)) for p, a in zip(polars, state["alpha_v"])])
             delta_cm = self.full(cm_visc - cm_inv)
             pressure_cm = np.concatenate([sw.Cm_section.copy() for sw in res.spanwise])
@@ -2803,6 +2850,9 @@ class _PanelCoupling:
                 solve_rhs_count=solver._viscous_rhs_count,
                 viscous_iterations=res.iterations, viscous_residual_history=res.residual_history.copy(),
             )
+            outside = np.count_nonzero(state["curve_outside"])
+            if outside:
+                res.details["notes"].append(_ground_curve_note(outside, len(self.maps)))
             if not res.converged:
                 res.details["notes"].append(_not_converged_note(state, self.max_iter, self.tol))
             if branches:
@@ -2811,9 +2861,10 @@ class _PanelCoupling:
             res.totals.trust = evaluate_aerodynamic_trust(
                 AR=self.lattice.geom_cache["main_aspect_ratio"], condition=res.condition, spanwise_list=res.spanwise,
                 CL=res.totals.CL, CDi=res.totals.CDi, CD_total=res.totals.CD_total,
-                converged=res.converged, n_panels=len(self.maps), solver_type=res.solver_type,
+                converged=res.converged, n_panels=main_n_span,
+                solver_type=res.solver_type,
                 n_chord=res.details["panel"]["n_chord"], mesh_stats=geometry.mesh_stats,
-                h_over_c=None if res.details["h_min"] is None else res.details["h_min"] / aircraft.c_ref,
+                h_over_c=h_min_over_c,
                 notes=res.details["notes"], CD_nearfield=res.totals.CDi_nearfield,
                 polar=None if limits is None else polar_stats(limits, self.full(state["cl"]), av),
                 post_stall_branch=bool(branches), n_span=self.n_span,
