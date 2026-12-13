@@ -98,10 +98,15 @@ from ventorum.core.datatypes import (
 from ventorum.core.trust import (
     PANEL3D_FAR_FIELD_FREE_AIR_NOTE,
     PANEL3D_FAR_FIELD_GROUND_NOTE,
+    PANEL3D_MAX_ASPECT_RATIO,
+    PANEL3D_MAX_SKEW,
+    PANEL3D_MAX_WARP,
     PANEL3D_OUTER_STRIP_GROUND_NOTE,
     PANEL3D_ROOT_SCALE_WARNING,
+    _coarse_nose,
+    _has_swept_leading_edge,
+    _panel3d_convergence_notes,
     evaluate_aerodynamic_trust,
-    panel3d_convergence_notes,
 )
 from ventorum.geometry.lattice import (
     _AirfoilBlender,
@@ -122,6 +127,7 @@ from ventorum.panel3d.mesh import (
     _check_mesh,
     _check_no_node_displacements,
     _steep_root,
+    _target_x,
     check_contact,
     combine_wake_cp_frac,
     mesh_lifting_surface,
@@ -372,6 +378,21 @@ def _has_antisymmetric_control(aircraft: Aircraft) -> bool:
         for ctrl in getattr(surf, "controls", None) or ():
             if float(getattr(ctrl, "deflection", 0.0)) != 0.0 and not bool(getattr(ctrl, "symmetric", True)):
                 return True
+    return False
+
+
+def _swept_nose_risk(surfaces, coords, mesh, stats, first_x):
+    """Check the input spacing [chord units] and local nose panels of each swept surface."""
+    for i, surface in enumerate(surfaces):
+        if not _has_swept_leading_edge(surface):
+            continue
+        if any(_coarse_nose(c, first_x) for c in coords[i]):
+            return True
+        nose = (mesh.component == i) & (mesh.kind == "surface") & (mesh.chord_index == 0)
+        if (np.any(stats["aspect_ratio"][nose] > PANEL3D_MAX_ASPECT_RATIO)
+                or np.any(stats["skew"][nose] > PANEL3D_MAX_SKEW)
+                or np.any(stats["warp"][nose] > PANEL3D_MAX_WARP)):
+            return True
     return False
 
 
@@ -2232,7 +2253,10 @@ class PanelMethodSolver(BaseSolver):
             results: list[SolverResult] = []
             # Measured mesh-convergence limits (notes, no penalty): the chordwise
             # bias of the method and a dihedral break inside a surface.
-            convergence_notes = panel3d_convergence_notes(ac.surfaces, int(n_chord))
+            nose_risk = _swept_nose_risk(
+                ac.surfaces, section_coords_by_surface, mesh, mesh_stats, _target_x(n_chord, chord_spacing)[1],
+            )
+            convergence_notes = _panel3d_convergence_notes(ac.surfaces, int(n_chord), nose_risk)
             if solver.wake_length < _WARN_WAKE_SPANS * span:
                 convergence_notes.append(
                     f"The wake length ({solver.wake_length:g} m) is below {_WARN_WAKE_SPANS:g} spans "

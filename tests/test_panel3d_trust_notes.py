@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 import ventorum as vt
+from ventorum.airfoil import airfoil
 from ventorum.core.datatypes import ControlSurface, FlightCondition, LiftingSurface, SolverSettings, WingSection
 from ventorum.core.trust import (
     PANEL3D_ADJACENT_CONTROLS_NOTE,
@@ -411,6 +412,7 @@ def test_swept_nose_pressure_note(kutta):
     """Keep the local Cp warning separate from the score for integrated loads."""
     wing = _straight_wing(semi_span=2.5)
     wing.sweep_le = np.radians(45.0)
+    wing.sections[0].shape = airfoil("0012", n_points=21).coords
     cond = FlightCondition(V_inf=30.0, alpha=np.radians(10.0))
     settings = SolverSettings(n_panels=6, n_chord=12, spacing="uniform", panel_backend="numpy", panel_kutta=kutta)
     with warnings.catch_warnings(record=True) as caught:
@@ -436,6 +438,7 @@ def test_swept_nose_pressure_note(kutta):
 def test_swept_nose_note_uses_section_leading_edges():
     """Use the actual leading edge, including section offsets [m] that override sweep [rad]."""
     wing = _straight_wing(semi_span=2.5)
+    wing.sections[0].shape = airfoil("0012", n_points=25).coords
     straight = panel3d_convergence_notes([wing], 36)
     assert not any("Swept leading edge" in w for w in straight)
     wing.sections[1].x_le = 2.5
@@ -444,6 +447,18 @@ def test_swept_nose_note_uses_section_leading_edges():
     wing.sweep_le = np.radians(45.0)
     wing.sections[1].x_le = 0.0
     assert panel3d_convergence_notes([wing], 36) == straight
+
+
+def test_swept_nose_note_depends_on_local_resolution():
+    """Only a coarse input or a poor nose panel needs the swept-wing note."""
+    wing = _straight_wing(semi_span=2.5)
+    wing.sweep_le = np.radians(45.)
+    assert not any("Swept leading edge" in w for w in panel3d_convergence_notes([wing], 36))
+    for ns, warn in ((6, True), (22, False)):
+        settings = SolverSettings(n_panels=ns, n_chord=36, spacing="uniform", panel_backend="numba")
+        res = make_solver("panel3d").solve(wing, FlightCondition(V_inf=30., alpha=0.), settings)
+        for notes in (res.details["notes"], res.totals.trust.warnings):
+            assert sum("Swept leading edge" in w for w in notes) == int(warn)
 
 
 def _wing_with_controls(*controls: tuple[float, float, float, bool]) -> LiftingSurface:

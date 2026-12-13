@@ -142,6 +142,33 @@ With symmetry folding the residual uses the strips of the full wake:
 
 The Trefftz drag of a pressure Kutta result uses the corrected wake strengths $\mu_w = \mu_{\text{upper}} - \mu_{\text{lower}} + \delta_s$.
 
+### Section resampling
+
+The section coordinates specify a unit chord. The mesh builder splits the outline at its minimum $x$.
+It keeps the given reference frame and the two trailing-edge points. The upper and lower sides have independent fits.
+At a rounded nose, the ordinate varies approximately as the square root of the distance aft of the nose.
+Linear interpolation in $x$ replaces this part of the section by a wedge.
+
+Ventorum uses the magnitude of the square-root coordinate of
+[Heletkanycz, Coder and Thurman (2025), equation 10](https://ntrs.nasa.gov/citations/20250003963)
+on each rounded side, $t=\sqrt{x-x_{\min}}$ in chord units.
+It predicts the first interior ordinate from the nose and the next interior point.
+It uses $t$ only if a line in $t$ predicts that ordinate more closely than a line in $x$.
+Otherwise it uses $x$ to keep a finite nose slope.
+This local test cannot always distinguish an intentional corner from a poorly sampled curve.
+With fewer than four points on a side, it keeps the segments on that side.
+For a vertical edge or a reversal in $x$ it keeps the previous polygon interpolation.
+
+On each smooth run a cubic spline gives the knot derivatives.
+The Hermite fit limits each derivative to the interval between zero and three times each adjacent secant slope.
+This is a sufficient monotonicity condition from
+[Fritsch and Carlson (1980)](https://doi.org/10.1137/0717021).
+Thus the ordinate stays between its two input values.
+The builder splits the fit where an absolute second divided difference exceeds both its neighbours by a factor of four.
+This geometric test for an isolated kink is a Ventorum choice.
+The control builder inserts the hinge before deflection and keeps its corner.
+The trailing-edge closure follows resampling.
+
 ### Finite (blunt) Trailing Edge
 
 The mesh builder closes an open trailing edge by default (`trailing_edge="close"` of `mesh_lifting_surface`). With the trailing-edge gap $g$ (in chord units) of a section, the upper and the lower ordinates move toward the mid point of the gap:
@@ -205,7 +232,7 @@ $$\mathbf{v}_{\text{pert}, t} = -\nabla_s \mu$$
 The surface gradient is a sparse linear operator $\mathbf{G}$ built once per mesh (`build_surface_gradient_operator`), so $\nabla_s \mu = \mathbf{G} \boldsymbol{\mu}$ for any doublet vector.
 
 1. Node groups. At each corner node $v$ of panel $i$, the group is the set of panels around $v$ that panel $i$ reaches through edges at $v$ that are not cut. Wake shedding edges are cut, so the gradient never differentiates across the doublet jump of the wake. Sharp edges are cut too: in a mesh with panel kinds (surface, tip, base, side), an edge between panels of different kinds; in a mesh with one kind, an edge where the panel normals differ by more than 45 deg (a method choice). The flat tip caps, the trailing-edge base panels and the control side closures meet the surface at about 90 deg, and a doublet value across such an edge does not belong to the tangent plane of the panel. The folds between surface panels stay connected, because a coarse leading edge can fold by more than 90 deg on a smooth surface. At a node of a wake edge, the group of a trailing-edge panel also excludes the panels on the other side of the wake.
-2. Interior panels (every corner group closes around its node). The node value is the value at the node of the least-squares linear fit $\mu_j \approx a + \mathbf{b} \cdot \mathbf{d}_{j, t}$ of the group values (least-squares reconstruction, Blazek, 2015, chapter 5), with $\mathbf{d}_{j, t}$ the displacement from the node to the centroid of panel $j$ projected on the node tangent plane (normal: the normalized sum of the group normals). The node weights are the first row of the pseudo-inverse of $[1, \mathbf{d}_{j, t} / L]$, with $L$ the root-mean-square length of the projected displacements and the singular-value threshold $10^{-5}$. They sum to 1, and they give the exact node value of every field that is linear in the node tangent plane, on any mesh: also at nodes with three panels, planform kinks and cosine end strips, where the inverse-distance mean (Shepard, 1968; weight $1/d$) is not exact because the weighted centroids do not average to the node. Only a fit of rank below 3 (too few panels or collinear centroids) needs the inverse-distance mean. A full-rank fit can have large weights at a swept root. Keeping this fit avoids a jump between reconstruction methods at adjacent nodes. The Green-Gauss theorem on the panel polygon (Blazek, 2015, chapter 5) then gives
+2. Interior panels (every corner group closes around its node). The node value is the value at the node of the least-squares linear fit $\mu_j \approx a + \mathbf{b} \cdot \mathbf{d}_{j, t}$ of the group values (least-squares reconstruction, Blazek, 2015, chapter 5), with $\mathbf{d}_{j, t}$ the displacement from the node to the centroid of panel $j$ projected on the node tangent plane (normal: the normalized sum of the group normals). The node weights are the first row of the pseudo-inverse of $[1, \mathbf{d}_{j, t} / L]$, with $L$ the root-mean-square length of the projected displacements and the singular-value threshold $10^{-5}$. They sum to 1, and they give the exact node value of every field that is linear in the node tangent plane, on any mesh: also at nodes with three panels, planform kinks and cosine end strips, where the inverse-distance mean (Shepard, 1968; weight $1/d$) is not exact because the weighted centroids do not average to the node. Only a fit of rank below 3 (too few panels or collinear centroids) needs the inverse-distance mean. The Green-Gauss theorem on the panel polygon (Blazek, 2015, chapter 5) then gives
 
 $$\nabla_s \mu_i = \frac{1}{A_i} \sum_{e = (a, b)} \frac{\mu_a + \mu_b}{2} \, (\mathbf{p}_b - \mathbf{p}_a) \times \hat{\mathbf{n}}_i.$$
 
@@ -224,6 +251,39 @@ chordwise difference in the fit. Other borders keep the unweighted fit.
 The minimum-norm solution keeps the gradient in the panel plane; displacement directions below $10^{-5}$ of the largest are treated as round-off (a row of collinear centroids gives the gradient along the row only). A flat tip cap panel (kind "tip") always keeps only the leading singular direction of its stencil, with no threshold, so its gradient is along its row of neighbours. The cut edges leave a cap panel with its two chordwise cap neighbours only. On a symmetric section their centroids lie on the chord line, and the threshold already gives this result. On a cambered section the centroids follow the camber line, and the second singular value is $10^{-4}$ to $10^{-1}$ of the first. A fit in that weak direction multiplies the round-off of the doublet values, and it gave cap pressures of order $10^3$. A fixed threshold cannot remove it: the stencils of the trailing-edge surface panels have ratios down to about $7 \times 10^{-3}$ on a fine cosine spacing.
 
 A consequence for the body rates: the cap gradient is chordwise only, so the flat tip cap carries no spanwise edge suction. The roll-rate side force $C_{Y_p}$ of a planar wing is therefore 0 by construction of the cap model. In attached potential flow the tip side-edge suction gives a positive $C_{Y_p}$ (the edge-singularity method of J. E. Lamar, NASA TR R-428, 1974), but real square tips usually lose it: measurement on an unswept wing gives $C_{Y_p}$ of about 0 (M. J. Queijo and T. A. Toll, NACA TN 1581, 1948). See [Body rates](rotation_rates.md), section *Envelope*.
+
+### Bounded extrapolation
+
+The full mesh already includes the reflected centres. At a swept root all of them can lie
+aft of a corner in its tangent plane. A fit can then have full rank and large negative weights.
+The short chordwise step at the nose amplifies the resulting gradient error.
+
+For each interior panel let $W=\max_v\sum_j |w_{vj}|$ over its corner fits.
+The weights at each corner sum to one. Thus $W-1$ is twice the largest total magnitude
+of the negative weights at one corner. Ventorum uses the continuous blend
+
+$$f=\frac{1}{1+(W-1)^2}, \qquad
+\mathbf{g}_i=f\mathbf{g}_{\rm GG}+(1-f)\mathbf{g}_{\rm LS}.$$
+
+This leaves an interpolating stencil unchanged. The product $f W$ stays bounded even
+if all the adjacent centres lie on one side. The rule acts on the whole panel.
+It preserves a linear field on a flat mesh with full-rank fits.
+It does not limit the pressure or require symmetric flow.
+
+[Maskew (1987), sections 3.4 and 4.2](https://ntrs.nasa.gov/citations/19900004884)
+uses surface differences at panel centres and excludes neighbours across a wake.
+Ventorum applies this principle with the anchored least-squares fit above (Blazek, 2015).
+In the interior fit the squared residual for each neighbour has weight $1/d$,
+where $d$ is the projected centre distance in m. The two gradient estimates and
+the blend depend only on geometry. The same sparse matrix acts on the unit solutions
+and the pressure Kutta sensitivities. At an open group, including the tip boundary,
+the original border rule still applies.
+
+On a swept surface the solver gives a note if the first input interval extends past
+the first chord station or a first surface panel exceeds the mesh limits for aspect
+ratio, skew or warp. The score estimates errors in integrated loads.
+Compare pressure at fixed local $x/c$ on the same side and at the same span fraction.
+Refine the span and chord independently. Check the input resolution separately.
 
 The total surface velocity on panel $i$ is:
 
@@ -440,7 +500,7 @@ Ventorum-3DP connects to the solver architecture of Ventorum through the class `
 ### Inputs
 
 The solver takes three standard input objects:
-* `Aircraft`: One or more lifting surfaces. Each surface definition contains wing sections. The optional field `WingSection.shape` specifies the airfoil geometry (NACA designation, point array, or `AirfoilShape`). When `shape` is None, the solver defaults to NACA 0012 and reports a warning in the result notes. The functions `aircraft_to_json` and `aircraft_from_json` serialize and restore this field. The mesh interpolates each section linearly at its chordwise stations (`ventorum.panel3d.mesh._resample_section`), so the section shape is never finer than its points. A NACA designation gives 161 points (80 intervals per side, `ventorum.airfoil.naca.naca`). Thus, with a NACA designation, an `n_chord` above about 80 does not refine the section shape: the section area error of NACA 0012 stops at the value of 80 panels (`test_section_shape_does_not_refine_above_source_points` in `tests/test_panel3d_mesh.py`). For a finer shape, give more points, for example `airfoil("0012").repanel(n_panels=...)`.
+* `Aircraft`: One or more lifting surfaces. Each surface definition contains wing sections. The optional field `WingSection.shape` specifies the airfoil geometry (NACA designation, point array, or `AirfoilShape`). When `shape` is None, the solver defaults to NACA 0012 and reports a warning in the result notes. The functions `aircraft_to_json` and `aircraft_from_json` serialize and restore this field. The mesh fits the section in chord units. See [Section resampling](#section-resampling). A finer mesh resolves the fitted curve. A finer input can still change its curvature.
 * Reference values: `ventorum.solvers.panel3d` passes the reference values of the `Aircraft`. A `PanelSolver` made without `S_ref` uses the area of the panels projected on the x-y plane (the panels that face up). If that area is zero (for example a vertical fin alone), it uses pi/4 times the y extent times the x extent of the mesh, the area of an elliptic planform with that span and root chord. This fallback is a code setting, not from a source.
 * `FlightCondition`: Free-stream velocity $V_{\infty}$, angles $\alpha$ and $\beta$, density $\rho$, optional ground height $h$, bank angle $\phi$, and angular rates $p, q, r$. The solver also accepts a sequence of flight conditions to execute batch evaluations and sweeps. The keyword `ground` (a `GroundPlane`) replaces `condition.h` for all conditions.
 * `SolverSettings`: `n_panels` (spanwise panels per semi-span, as the lattice), `n_chord` (chordwise panels per surface, at least 2, 40 when None), and the panel fields `panel_kutta` ("morino" or "pressure"), `panel_backend` ("auto", "numpy", "numba" or "gpu"), `panel_wake_length` (m; None gives 50 largest chords), `panel_chord_spacing` ("cosine", the default, or "uniform"), `panel_estimate_mesh_error` (False by default), `panel_scale_root_thickness` (True by default; see the root section above), `panel_ground_solver` ("auto", the default, "direct" or "krylov"; see the ground effect section above) and `panel_cache` (True by default; keeps the mesh, the solver and its factorized systems of the last solves). The other solvers ignore the panel fields.

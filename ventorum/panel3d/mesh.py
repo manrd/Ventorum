@@ -131,6 +131,12 @@ Published sources
 * Ladson, C. L., Brooks, C. W., Hill, A. S. and Sproles, D. W., 1996,
   Computer Program To Obtain Ordinates for NACA Airfoils, NASA TM-4741
   (closed trailing edge of the NACA 4-digit thickness law).
+* Heletkanycz, A., Coder, J. and Thurman, C., 2025, Airfoil Parameterization
+  using an Improved Class-Shape Transformation and Chebyshev Polynomials,
+  VFS Forum 81, equation 10 (square-root coordinate at a rounded nose).
+* Fritsch, F. N. and Carlson, R. E., 1980, Monotone Piecewise Cubic
+  Interpolation, SIAM Journal on Numerical Analysis 17, pp. 238-246
+  (bounds on the derivatives of a cubic Hermite interpolant).
 * Maskew, B., 1987, Program VSAERO Theory Document, NASA CR-4023,
   sections 2.2 and 3.1.4 (the Kutta condition is implied by the wake
   doublet; any panel edge may shed a wake and the user chooses a
@@ -418,10 +424,68 @@ def _split_selig(coords: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return a[: i_le + 1][::-1], a[i_le:]
 
 
-def _resample_section(coords: np.ndarray, x_target: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Resample one section to the target x stations; interpolate y on x per surface."""
+def _resample_section_linear(coords: np.ndarray, x_target: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Interpolate the polygon in x/c [-] for comparisons and vertical edges."""
     up, lo = _split_selig(coords)
     return np.interp(x_target, up[:, 0], up[:, 1]), np.interp(x_target, lo[:, 0], lo[:, 1])
+
+
+def _section_side(side: np.ndarray, target: np.ndarray) -> np.ndarray:
+    """Interpolate one side from the nose to the trailing edge in chord units.
+
+    Heletkanycz, Coder and Thurman (2025, equation 10) use a square-root
+    coordinate at the nose. Use its magnitude on each side. A wedge has
+    a finite slope in x. Keep x when a line in x predicts the first
+    ordinate more closely than a line in the square-root coordinate.
+    Split at isolated changes of slope. The control builder adds its
+    hinge after this step.
+    """
+    from scipy.interpolate import CubicHermiteSpline, CubicSpline
+
+    x, y = side.T
+    if len(x) < 4:
+        return np.interp(target, x, y)
+    fraction = (x[1] - x[0]) / (x[2] - x[0])
+    dy = y[1] - y[0]
+    span = y[2] - y[0]
+    rounded = abs(dy - np.sqrt(fraction) * span) < abs(dy - fraction * span)
+    t = np.sqrt(x - x[0]) if rounded else x
+    q = np.clip(target, x[0], x[-1])
+    if rounded:
+        q = np.sqrt(q - x[0])
+
+    # An isolated turn between two smooth runs is a corner. Compare
+    # divided differences so that unequal intervals have equal weight.
+    curvature = np.abs(np.diff(np.diff(y) / np.diff(t))) / (t[2:] - t[:-2])
+    nearby = np.maximum(curvature[:-2], curvature[2:])
+    cuts = np.flatnonzero(curvature[1:-1] > 4.0 * np.maximum(nearby, 1e-12)) + 2
+    limits = np.r_[0, cuts, len(t) - 1]
+    out = np.empty_like(q)
+    for start, end in zip(limits[:-1], limits[1:]):
+        u, z = t[start:end + 1], y[start:end + 1]
+        take = (q >= u[0]) & (q <= u[-1])
+        # Fritsch and Carlson (1980). Both end slopes divided by the
+        # interval secant must lie in [0, 3]. Preserve a shared derivative.
+        slope = CubicSpline(u, z)(u, 1)
+        sec = 3.0 * np.diff(z) / np.diff(u)
+        for sl in (slice(None, -1), slice(1, None)):
+            slope[sl] = np.clip(slope[sl], np.minimum(0., sec), np.maximum(0., sec))
+        out[take] = CubicHermiteSpline(u, z, slope)(q[take])
+    out[q == t[-1]] = y[-1]
+    return out
+
+
+def _resample_section(coords: np.ndarray, x_target: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return shape-preserving upper and lower ordinates at x/c [-].
+
+    Split at the minimum x of the Selig coordinates. Keep the input
+    frame, including any overhang ahead of the nominal nose. A vertical
+    edge or a reversal of x on a side has no single-valued spline.
+    """
+    up, lo = _split_selig(coords)
+    if np.any(np.diff(up[:, 0]) <= 0.) or np.any(np.diff(lo[:, 0]) <= 0.):
+        return _resample_section_linear(coords, x_target)
+    return _section_side(up, x_target), _section_side(lo, x_target)
 
 
 def _rotate_vecs(v: np.ndarray, axis: np.ndarray, angle: np.ndarray | float) -> np.ndarray:

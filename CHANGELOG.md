@@ -88,6 +88,8 @@ a minor version can change a public interface.
 
 ### Changed
 
+- The 3D panel mesh fits each section side with a monotone cubic Hermite curve through the input points (square-root coordinate near the nose, split at isolated slope breaks) instead of straight segments, so a sparsely sampled section no longer gives a flat, badly shaped nose. The corner reconstruction of the surface gradient blends Green-Gauss with an anchored least-squares fit when its extrapolation weights are large (root, tip, nose). On a 45 deg swept AR 5 NACA 0012 wing at 10 deg the first lower root Cp with a 25-point section was -11.0 and is now 0.24, equal to the analytic section. CL, Cm, Cp and the pressure drag of panel cases with curved sections change; the changed stored values are listed in the tests.
+- The swept-leading-edge note of the 3D panel method appears only when the section input or the first surface panel is too coarse at the nose.
 - Performance: reuse displaced-tail scalar quadrature across harmonic motions and identical
   filaments. Keep the numpy reference, add a parallel Numba kernel, and reuse the CUDA
   complex128 integrals. On the measured 512-ring wing and tail case with four frequencies,
