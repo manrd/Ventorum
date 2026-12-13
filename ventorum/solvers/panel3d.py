@@ -2341,6 +2341,7 @@ class PanelMethodSolver(BaseSolver):
                     # linear solve; the note gives the trailing-edge pressure jump.
                     kutta=kutta,
                     kutta_residual=float(p_res.kutta_residual),
+                    reverse_flow_strips=p_res.reverse_flow_strips,
                     local_speed_max=_max_onset_speed(cond, solver),
                 )
 
@@ -2392,6 +2393,8 @@ class PanelMethodSolver(BaseSolver):
                         result.condition = snapshot
                 for msg in all_notes:
                     # Trust notes only, no Python warning (as for the far-field notes).
+                    if msg == p_res.trust_note and not (p_res.reverse_flow_strips or p_res.kutta_error):
+                        continue
                     if msg in _TRUST_NOTES_NO_WARN or msg in convergence_notes:
                         continue
                     if msg == PANEL3D_ROOT_SCALE_WARNING:

@@ -257,6 +257,13 @@ def test_viscous_coupling_uses_the_rotating_pressure(kutta, monkeypatch):
     result = solve_viscous(wing, condition, settings, polars, model="panel3d", tol=1e-10)
     inviscid = make_solver("panel3d").solve(wing, condition, settings)
     assert result.converged
+    if kutta == "pressure":
+        panel = result.details["panel_result"]
+        ref = inviscid.details["panel_result"]
+        assert panel.kutta_panel_residual > 1e-6
+        assert panel.kutta_panel_residual == pytest.approx(ref.kutta_panel_residual, abs=1e-8)
+        assert panel.trust_note in result.totals.trust.warnings
+        np.testing.assert_allclose(panel.mu_w, ref.mu_w, rtol=1e-8, atol=1e-9)
     np.testing.assert_allclose(result.details["cp"], inviscid.details["cp"], rtol=1e-8, atol=1e-9)
     for key in ("CL", "CY", "Cl", "Cn"):
         assert getattr(result.totals, key) == pytest.approx(getattr(inviscid.totals, key), abs=1e-8)
@@ -293,6 +300,7 @@ _KEYS = ("CL", "CDi_nearfield", "CY", "Cl", "Cm", "Cn")
 #: 0.2 %; the forces and Cp do not change.
 #: The pressure values now use the inverse-distance trailing-edge fit.
 # Smooth section interpolation changes the mesh between input stations.
+# The pressure case now fits the wake potential jump on every edge.
 _BASELINE = {
     "morino_sym": ("morino", dict(alpha=4.0), (
         0.332749588614051, 0.011961123989225343, -5.0727221826797205e-20,
@@ -303,9 +311,9 @@ _BASELINE = {
         -0.001131977593890376, -0.02495717587953182, 8.430408534607279e-05),
         -20.135074036797818, -0.0754903038845145),
     "pressure_beta": ("pressure", dict(alpha=4.0, beta=3.0), (
-        0.31798765793405703, 0.011376007693286838, 0.0006093908661974404,
-        -0.00047795492928096896, -0.02052975458543325, 9.721546160874152e-05),
-        -19.99395170392654, -0.08284199642753998),
+        0.3352718885500261, 0.012154808532575428, 0.0006586361363556272,
+        -0.000954295553815881, -0.025229891994224284, 0.00010093597725967163),
+        -20.392110009429025, -0.07293641446831445),
     "morino_ground": ("morino", dict(alpha=4.0, h=0.8), (
         0.3721943706050621, 0.011597315338480456, -8.632847116784143e-19,
         -2.995839801366572e-17, -0.029661620519881124, 3.623983834265927e-18),

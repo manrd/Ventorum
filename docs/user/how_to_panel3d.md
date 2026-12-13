@@ -237,7 +237,7 @@ The panel solver accepts the following knobs in `SolverSettings`:
 * `n_chord`: chordwise panel count per surface (default: 40 when None). Use at least 2 panels per side of the section.
 * `n_panels`: spanwise panel count per semi-span (default: 80).
 * `panel_chord_spacing`: `"cosine"` (default, clustered at leading and trailing edges) or `"uniform"`.
-* `panel_kutta`: `"morino"` (default, linear potential jump condition) or `"pressure"` (iterative non-linear zero pressure jump condition). With `"morino"` there is no Kutta iteration: `result.converged` (from `kutta_converged`) is always True and `result.iterations` (`kutta_iters`) is 0, so `converged` refers only to the linear solve. The trailing-edge pressure jump that the Morino condition leaves is `result.details["panel_result"].kutta_residual` (the largest $|\Delta C_p|$ between the upper and the lower trailing-edge panels, also `result.residual_history[0]`). With `"pressure"`, `converged` is True when this jump falls below the tolerance of the iteration.
+* `panel_kutta` selects `"morino"` (default, linear potential jump) or `"pressure"` (equal pressure for the edge-reconstructed trailing-edge velocity). With `"morino"` there is no Kutta iteration. The linear solve sets `result.converged` to True and `result.iterations` to zero. The largest remaining $|\Delta C_p|$ between the upper and lower trailing-edge panels is `result.details["panel_result"].kutta_residual`, also in `result.residual_history[0]`.
 * `panel_backend`: `"auto"` (default), `"numba"`, `"numpy"`, or `"gpu"`.
 * `panel_ground_solver`: `"auto"` (default), `"direct"`, or `"krylov"`. Reuses an anchor LU factorization with GMRES for CPU ground sweeps with Morino Kutta. Free air, GPU backends, and pressure Kutta use direct LU solves.
 * `panel_cache`: `True` (default) or `False`. Caches mesh, mesh check, and factorized solvers in memory. Free the cache with `ventorum.panel3d.clear_cache()`.
@@ -262,6 +262,39 @@ custom_settings = SolverSettings(
 res_custom = vt.analyze(aircraft, condition=cond_free, settings=custom_settings)
 print(f"Kutta condition: {res_custom.details['panel']['kutta']}")
 ```
+
+### Check a pressure Kutta result
+
+Use a closed trailing edge. Read `panel = result.details["panel_result"]`.
+The value `panel.kutta_residual` is the largest absolute pressure coefficient
+jump with the reconstructed velocity. The returned pressures and loads use
+this velocity. The value `panel.kutta_panel_residual` gives the jump from
+the ordinary panel gradients at the same wake strengths. This second jump
+can remain large near a tip. Check both values and the wake strengths on
+a finer mesh.
+
+For comparisons, `mesh_lifting_surface(..., trailing_edge="base")` can
+retain a solid base. If the panels have separate corners, `PanelSolver`
+uses ordinary panel gradients for all strips and all conditions on the
+mesh. The two pressure jumps then agree. A closed pressure jump does
+not remove the singular flow at the base corners.
+
+Read `panel.trust_note` before you use the loads. A nonempty
+`panel.reverse_flow_strips` lists strips with reverse flow or stagnation
+on at least one side. The indices start at zero in the full wake and
+include the mirror strips of a half mesh. The solver keeps the closed
+solution and lowers its trust rating by one level if possible.
+The positive speed root on the reconstructed side does not guarantee
+outflow on the other side. In a viscous sweep the ordinary pressure
+diagnostic stays in the result notes. Reverse flow still gives a warning.
+
+For a single condition, a failure to close the pressure jump raises
+`ValidityError`. For two or more conditions, `PanelSolver.solve_conditions`
+keeps the original order. Check `panel.kutta_error` on each result. If it
+contains a message, the solver refused that condition. Its
+`kutta_converged` is False and its loads and panel distributions are NaN.
+Exclude that entry from plots and averages. Other conditions remain
+available. Input errors and ground strikes still raise exceptions.
 
 ## Memory limits and configuration budget
 
