@@ -276,6 +276,23 @@ def test_backend_selector() -> None:
 
 
 @pytest.mark.gpu
+def test_warp_solid_angle_near_thin_panel():
+    """Check the doublet potential on the axis of a narrow rectangle."""
+    torch, wpk = _need_kernels("warp")
+    a, b = 0.005, 0.3  # Half lengths [m].
+    corners = np.array([[-a, -b, 0.], [a, -b, 0.], [a, b, 0.], [-a, b, 0.]])
+    panels = np.stack([corners, np.roll(corners, 1, axis=0)])
+    z = np.array([-0.001, 0.001])  # Distance from the panel plane [m].
+    points = np.zeros((len(z), 3))
+    points[:, 2] = z
+    # Sum the four right triangles about the projection of the target.
+    expected = -np.arctan(a * b / (z * np.sqrt(a * a + b * b + z * z))) / np.pi
+    _, c = wpk.influence_matrices_warp(points, panels, dtype=torch.float64)
+    np.testing.assert_allclose(c.cpu().numpy()[:, 0], expected, rtol=1e-13, atol=1e-14)
+    np.testing.assert_allclose(c.cpu().numpy()[:, 1], expected, rtol=1e-13, atol=1e-14)
+
+
+@pytest.mark.gpu
 @pytest.mark.parametrize("kb", ["warp", "torch"])
 @pytest.mark.parametrize("far_ratio", [5.0, np.inf])
 def test_warp_matrices_equal_numpy_float64(kb: str, far_ratio: float) -> None:

@@ -197,20 +197,17 @@ def test_public_wing_gpu_reconstruction(precision, tol):
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("h", [None, 1.0], ids=["free", "ground"])
 @pytest.mark.parametrize(
     "ns,nc,precision,tol",
     [
         (6, 16, "float64", 1e-10),
         (12, 8, "float64", 1e-10),
-        pytest.param(6, 16, "float32", 1e-5, marks=pytest.mark.xfail(
-            strict=False, reason="Float32 Cp error was 1.30e-5 against 1e-5. Small changes can give a pass.",
-        )),
-        pytest.param(12, 8, "float32", 1e-5, marks=pytest.mark.xfail(
-            strict=True, reason="The independent float32 solve exceeds the Trefftz CDi tolerance.",
-        )),
+        (6, 16, "float32", 1e-5),
+        (12, 8, "float32", 1e-5),
     ],
 )
-def test_swept_nose_gpu(precision, tol, ns, nc):
+def test_swept_nose_gpu(precision, tol, ns, nc, h):
     """Compare the CPU and CUDA solutions, including the first two root panels."""
     torch = pytest.importorskip("torch")
     from ventorum import gpu
@@ -218,10 +215,10 @@ def test_swept_nose_gpu(precision, tol, ns, nc):
     if not torch.cuda.is_available() or not gpu.has_kernels("panel3d"):
         pytest.skip("The CUDA panel kernels are not available.")
     mesh = _mesh(21, ns=ns, nc=nc)
-    cond = FlightCondition(V_inf=30., alpha=np.radians(10.))
+    cond = FlightCondition(V_inf=30., alpha=np.radians(10.), h=h)
     cpu = PanelSolver(mesh, backend="numpy", far_ratio=np.inf).solve(cond)
     cuda = PanelSolver(mesh, backend="gpu", dtype=getattr(torch, precision), far_ratio=np.inf).solve(cond)
-    for name in ("cp", "mu", "sigma", "CL", "CDi_trefftz", "Cm"):
+    for name in ("cp", "mu", "sigma", "CL", "CDi_trefftz", "Cm", "CD_pressure"):
         ref = np.asarray(getattr(cpu, name))
         assert np.max(np.abs(getattr(cuda, name) - ref)) <= max(1e-14, tol * np.max(np.abs(ref))), name
     np.testing.assert_allclose(cuda.cp[_root(mesh)], cpu.cp[_root(mesh)], rtol=0., atol=tol)

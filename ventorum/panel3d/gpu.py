@@ -8,8 +8,9 @@ the ``"panel3d"`` family: the NVIDIA Warp kernels of
 :mod:`ventorum.panel3d.kernels_warp` (one thread per target-panel pair) or
 the PyTorch kernels of :mod:`ventorum.panel3d.kernels_torch` (blocks of
 target rows).
-The factorization uses ``torch.linalg.lu_factor`` on the device, and all
-unit onset right-hand sides are solved in one ``lu_solve`` call per system.
+The factorization uses ``torch.linalg.lu_factor`` on the device. Each
+``lu_solve`` call solves all unit onset columns together. In float32,
+the solver reuses the factors for one correction with a float64 residual.
 The influence matrices are assembled in float64 (the on-plane self terms
 need float64 coordinates); the factorization, the solve and the array
 post-processing run in the requested dtype. The solver assembles only the

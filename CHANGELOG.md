@@ -158,6 +158,7 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The float32 GPU solve of the 3D panel method adds one mixed-precision refinement step with the same float32 factors (residual in float64), uses the corrected source sum for the surface gradient and regroups the Warp solid-angle terms when they cancel. Against the float64 CPU solve the relative error of Cp falls from up to 3e-4 to below 4e-7 on the default wing and from up to 1e-5 to below 4e-7 on swept test wings; CL, Cm and both induced-drag values follow. Float64 GPU results change by at most 1e-10.
 - The two-variable viscous lattice coupling uses the clean control points for the second mode in both the section and the lattice, after Mukherjee and Gopalarathnam (2006); on flapped strips the lattice used the turned points, which added an onset change with no matching section term. The section chord at the control station is the projection of the clean edge vectors on the strip chord axis, so the linear identity holds to round-off on twisted wings (it held to about 1e-4).
 - Continue installation with Numba and numpy if compiler setup or the Cython kernel build fails.
 - Add the repository root to the pytest search path so tests can import `validation` from another folder.
