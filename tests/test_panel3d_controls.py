@@ -515,16 +515,35 @@ def _flap_and_aileron(gap: float) -> LiftingSurface:
     ])
 
 
-@pytest.mark.parametrize("gap", [1e-9, 1e-6, 1e-4, 0.049])
+def _smallest_strip(mesh, wing) -> float:
+    """Return the smallest distance [-] between two stations of different span parameter."""
+    return float(np.diff(np.unique(np.abs(mesh.nodes[:, 1]) / wing.semi_span)).min())
+
+
+# Each nominal width is 0.05 in eta. The smallest gap is 0.05 for the two
+# half widths plus a strip of a quarter of the smaller width: 0.0625.
+@pytest.mark.parametrize("gap", [1e-9, 1e-6, 1e-4, 0.049, 0.05 * (1.0 + 1e-8), 0.06])
 @pytest.mark.parametrize("options", [{}, {"control_edge": "transition"}])
 def test_overlapping_control_transitions_raise_input_error(gap, options):
-    """Shortening both transitions to the gap produced sliver strips."""
+    """Shortening both transitions to the gap produced sliver strips.
+
+    A gap just above the two half widths left a strip of width gap - 0.05
+    between the transition ends and gave wrong loads.
+    """
     wing = _flap_and_aileron(gap)
-    with pytest.raises(InputError, match=r"flap.*aileron.*eta.*0\.05.*align"):
+    with pytest.raises(InputError, match=r"flap.*aileron.*eta.*0\.0625.*align"):
         mesh_lifting_surface(wing, airfoil("0012").coords, n_chord=8, n_span=6, **options)
 
 
-@pytest.mark.parametrize("gap", [0.0, 0.06])
+def test_smallest_control_gap_keeps_a_quarter_width_strip():
+    """The smallest accepted gap leaves a strip of a quarter of the nominal width."""
+    wing = _flap_and_aileron(0.0625)
+    mesh = mesh_lifting_surface(wing, airfoil("0012").coords, n_chord=8, n_span=6)
+    assert _smallest_strip(mesh, wing) >= 0.0125 * (1.0 - 1e-9)
+    check_mesh(mesh)
+
+
+@pytest.mark.parametrize("gap", [0.0, 0.07])
 def test_control_transition_stations_and_closure(gap):
     """Keep the original stations and close only an exactly shared edge."""
     from ventorum.geometry.lattice import _surface_eta, resolve_spacing
@@ -552,11 +571,12 @@ def test_control_transition_gap_uses_requested_width_and_control_span():
     wing.controls.reverse()
     aircraft = Aircraft(surfaces=[wing])
     coords = [airfoil("0012").coords]
-    # The flap span limits its width to 0.02. The aileron width is 0.06
-    # at the first setting and 0.08 at the second, all in eta.
-    mesh_aircraft(aircraft, coords, n_chord=8, n_span=6, control_transition=0.24)
-    with pytest.raises(InputError, match=r"flap.*aileron.*eta.*0\.05"):
-        mesh_aircraft(aircraft, coords, n_chord=8, n_span=6, control_transition=0.32)
+    # The flap span limits its width to 0.02. The aileron width is 0.04
+    # at the first setting and 0.06 at the second, all in eta. The smallest
+    # gaps are 0.035 and 0.045. Without the span limit they are 0.05 and 0.075.
+    mesh_aircraft(aircraft, coords, n_chord=8, n_span=6, control_transition=0.16)
+    with pytest.raises(InputError, match=r"flap.*aileron.*eta.*0\.045"):
+        mesh_aircraft(aircraft, coords, n_chord=8, n_span=6, control_transition=0.24)
 
 
 def test_control_gap_without_two_transitions():
@@ -565,9 +585,12 @@ def test_control_gap_without_two_transitions():
     coords = airfoil("0012").coords
     mesh = mesh_lifting_surface(wing, coords, n_chord=8, n_span=6, control_edge="gap")
     assert np.any(mesh.kind == "side")
+    assert _smallest_strip(mesh, wing) >= 0.01 * (1.0 - 1e-9)
     wing.controls[1].deflection = 0.0
     mesh = mesh_lifting_surface(wing, coords, n_chord=8, n_span=6)
     assert not np.any(mesh.kind == "side")
+    # The flap transition ends 0.025 from its edge; the neutral edge adds no station.
+    assert _smallest_strip(mesh, wing) >= 0.025 * (1.0 - 1e-9)
 
 
 def test_transition_side_edges_ramp_the_deflection() -> None:

@@ -56,11 +56,15 @@ For two deflected controls on one surface, the gap in span parameter
 `eta_end`. At each facing edge, divide the transition length [m] by the
 local length of the reference line per unit `eta` [m]. Limit this width
 to the span of that control in `eta`. A positive gap must be at least
-half the sum of these two nominal widths. The builder checks this limit
-before it shortens a transition at the root, the tip or the next edge.
+half the sum of these two nominal widths plus a strip of a quarter of the
+smaller width (`_MIN_GAP_STRIP`, 0.25, a method choice; the same
+quarter-width rule sets the smallest lattice row next to a hinge). The
+builder checks this limit before it shortens a transition at the root, the
+tip or the next edge. The moving-control rig uses the same limit.
 
 If the transitions overlap, shortening both to fit can produce very narrow
-strips and incorrect loads. The builder raises `InputError` and gives the
+strips and incorrect loads. A gap just above the two half widths leaves a
+narrow strip between the two transition ends, with the same result. The builder raises `InputError` and gives the
 control names and the minimum gap. Increase the gap or align the edges
 exactly. A shared edge keeps the gap closure of the next section.
 

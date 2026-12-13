@@ -165,7 +165,8 @@ chord. The builder adds a station at each end of the transition, and the
 stations inside it carry the deflection times the ramp factor. The
 surface stays continuous (a sealed edge, as the camber step of a vortex
 lattice), so there is no side face and no gap. The builder refuses a
-positive gap too small for both nominal half widths. With "gap" (and always at
+positive gap too small for both nominal half widths and a strip of a
+quarter of the smaller width. With "gap" (and always at
 an edge between two deflected controls) the mesh carries two spanwise
 stations at the same y (one deflected, one undeflected). The nodes that
 the two sections share (forward of the hinge) are common. The gap between
@@ -328,6 +329,10 @@ FOLD_MARGIN = 0.05
 #: wider transition is resolved by fewer strips, so the spanwise sequence
 #: becomes monotonic at a coarser mesh. This is a method choice.
 CONTROL_TRANSITION = 0.2
+#: Smallest strip [-] between two separate transitions, as a fraction of the
+#: smaller nominal transition width in span parameter. The same quarter-width
+#: rule sets the smallest lattice row next to a hinge. This is a method choice.
+_MIN_GAP_STRIP = 0.25
 #: Accepted values of the trailing-edge and control-edge options.
 _TRAILING_EDGE_OPTIONS = ("close", "base")
 _CONTROL_EDGE_OPTIONS = ("transition", "gap")
@@ -739,6 +744,16 @@ def _ramp_width(surf, control, eta, chord_of=None, width=CONTROL_TRANSITION):
     return min(nominal, float(control.eta_end) - float(control.eta_start))
 
 
+def _min_control_gap(inner_width: float, outer_width: float) -> float:
+    """Return the smallest positive gap [-] between two separate transitions.
+
+    The gap holds half of each nominal transition width [-] and a strip of
+    ``_MIN_GAP_STRIP`` times the smaller width. A smaller positive gap gives
+    a narrow strip between the two transition ends.
+    """
+    return 0.5 * (inner_width + outer_width) + _MIN_GAP_STRIP * min(inner_width, outer_width)
+
+
 def _transition_edge_lists(
     surf,
     eta_base: np.ndarray,
@@ -753,7 +768,8 @@ def _transition_edge_lists(
     of spanwise length *width* times the local chord. Each end of a
     transition becomes a station. The transition is not longer than the
     control and does not reach past the root or the tip. Refuse a positive
-    gap if the nominal transitions overlap. At an edge between two deflected
+    gap if the nominal transitions overlap or leave a strip narrower than
+    :func:`_min_control_gap` allows. At an edge between two deflected
     controls the two stations at the same span parameter of
     :func:`_edge_lists` stay (gap with side panels).
 
@@ -788,13 +804,14 @@ def _transition_edge_lists(
 
     # Check the nominal widths before the neighbour probe or any shortening.
     # A shared edge has a side closure and needs no room for transitions.
+    # A positive gap needs both half widths and a smallest strip between them.
     bounds = []
     for c in sorted(controls, key=lambda ctrl: ctrl.eta_start):
         for b, sd in ((float(c.eta_start), -1.0), (float(c.eta_end), 1.0)):
             if _ETA_MERGE_TOL < b < 1.0 - _ETA_MERGE_TOL:
                 bounds.append((b, c, sd, _ramp_width(surf, c, b, chord_of, width)))
     for (a, inner, _, w1), (b, outer, _, w2) in pairwise(bounds):
-        minimum = 0.5 * (w1 + w2)
+        minimum = _min_control_gap(w1, w2)
         if inner is not outer and 0.0 < b - a < minimum:
             from ventorum.core.errors import InputError
 
@@ -2421,7 +2438,8 @@ def mesh_lifting_surface(
         Length of the transition over the local chord [-] (default
         ``CONTROL_TRANSITION``). It is shortened where the control, the
         root, the tip or the next edge leave less room. A positive gap
-        between deflected controls must fit both nominal half widths.
+        between deflected controls must fit both nominal half widths and a
+        strip of a quarter of the smaller width.
     fold_guard : bool
         True (default) turns a station plane toward the plane of its inboard
         neighbour when the two sections would cross (see the module notes);
@@ -2440,7 +2458,8 @@ def mesh_lifting_surface(
     Raises
     ------
     InputError
-        If the nominal transitions of two separate controls overlap.
+        If the nominal transitions of two separate controls overlap or
+        leave too narrow a strip between them.
     ValueError
         For bad inputs, and for ``half=True`` with an antisymmetric control
         deflection on a symmetric surface.
