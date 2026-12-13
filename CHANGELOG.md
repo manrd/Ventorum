@@ -184,6 +184,7 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Ventorum-2D checks its boundary-layer station set against the stagnation rule at full coupling and restores a dropped node when the converged state requires it, so the converged result no longer depends on the start path or the precision (station disagreements between converged paths: 46 of 255 to 0 of 245 on a survey grid; float32 and float64 Cd on NACA 0012 at Re 1e6 and 2 deg: 0.2 % apart before, equal now). Some converged values change; a few direct Newton paths that converged on an inconsistent station set now fail and fall back.
 - The GPU nonlinear lifting line uses the circulation lift and slope of a polar that has both lift definitions, as the CPU does; it used the pressure lift (1.6 % lower CL on the test wing).
 - The free-flight trim moment is transferred to the centre of gravity with the near-field drag in all cases, so it no longer depends on the aircraft reference point when profile drag is off.
 - A linear section next to a tabulated section gives its analytic lift to both the pressure and the circulation channel, so the blend keeps the circulation curve.

@@ -322,7 +322,7 @@ class _AngleWork:
             stage.iterations += int(res.iterations)
             self.path_iterations += int(res.iterations)
         self.linear_solves += int(res.linear_solves)
-        self.solves += 1 + bool(res._first_stop)
+        self.solves += 1 + bool(res._first_stop) + getattr(res, "_station_solves", 0)
         if res._first_stop:
             self.retry_notes.append(f"stage at alpha = {setup.sys.alpha:g} deg: {res.reason}")
         # Only a solve of the discretisation of the solver can be the result of the angle: a solve of the
@@ -398,7 +398,8 @@ class ViscousResult:
     coordinates : np.ndarray or list of np.ndarray
         Node coordinates as solved [m].
     reason : str or list of str
-        Convergence status or failure reason.
+        Convergence status or failure reason. A station comparison gives
+        the absolute gaps in Cl, Cd and Cm [-] or states why they are unavailable.
     Cl_pressure : float or np.ndarray
         Lift coefficient from the surface pressure integration [-].
     delta_star : np.ndarray or list of np.ndarray

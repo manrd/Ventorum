@@ -26,9 +26,10 @@ Structure updates between Newton iterations (documented in
   sign, by linear interpolation; it follows alpha and the viscous solution.
   The first station of each side holds the stagnation-point similarity
   equations with the velocity gradient a = (ue_upper + ue_lower) / ds of the
-  stagnation panel. A node closer to the stagnation point than
-  STAGNATION_DROP times its next interval is not a station (its mass defect
-  is zero); the side then starts at the next node.
+  stagnation panel (Drela 1989, Fidkowski 2022, sec. IV.C). A node too
+  close to the stagnation point has zero mass defect. The side then starts
+  at the next node. Check the distance again even on the same panel.
+  Near the cutoff, compare both station sets at full coupling.
 * Transition: the transition interval of each side is the first interval
   where N reaches ncrit (or the forced position); when it moves, the third
   variable of the stations that change regime is set from the state
@@ -85,6 +86,7 @@ from __future__ import annotations
 import threading
 import warnings
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import NamedTuple
 
 import numpy as np
@@ -108,6 +110,10 @@ __all__ = ["CaseSetup", "CaseState", "NewtonResult", "newton_solve", "initial_st
 _FULL_LU_RE = 1e5
 #: A node closer to the stagnation point than this fraction of its next interval is not a station [-].
 STAGNATION_DROP = 0.1
+#: Resolve a tie in the distance fraction by omitting the node on either side [-].
+STAGNATION_TIE = 1e-4
+#: Check for a second solution within this fraction of the next interval on either side of the cutoff [-].
+STAGNATION_CHECK = 0.02
 #: Largest residual at which the coupling factor omega of a cold start is doubled (path only) [-].
 OMEGA_STEP_RESIDUAL = 0.1
 #: Iterations without halving the residual after which omega is doubled anyway (path only).
@@ -303,6 +309,7 @@ class NewtonResult:
     status: str = ""
     _first_stop: str = field(default="", init=False, repr=False, compare=False)
     _window_stop: bool = field(default=False, init=False, repr=False, compare=False)
+    _station_solves: int = field(default=0, init=False, repr=False, compare=False)
 
 
 # ---------------------------------------------------------------------------
@@ -1505,6 +1512,19 @@ def _canonical(i_s, drop):
     return (drop - 1, drop) if drop >= 0 else (i_s, drop)
 
 
+def _stagnation_distance(gamma, i_s, s):
+    """Return the nearer interior node and its distance in units of the next interval [-].
+
+    Interpolate the zero of the signed edge speed ratio on the panel
+    (Fidkowski 2022, sec. IV.C). Use arc lengths s [m] on each side.
+    """
+    w = gamma[i_s] / (gamma[i_s] - gamma[i_s + 1])
+    ds = s[i_s + 1] - s[i_s]
+    upper = w * ds / (s[i_s] - s[i_s - 1]) if i_s >= 1 else np.inf
+    lower = (1.0 - w) * ds / (s[i_s + 2] - s[i_s + 1]) if i_s + 2 < len(s) else np.inf
+    return (int(i_s), upper) if upper <= lower else (int(i_s + 1), lower)
+
+
 def _drop_node(gamma, i_s, s):
     """Return the node that is too close to the stagnation point to be a station, or -1.
 
@@ -1515,13 +1535,8 @@ def _drop_node(gamma, i_s, s):
     ill-conditioned (ue nearly zero); that node is then not a station (its
     mass defect is zero) and the side starts at the next node.
     """
-    w = gamma[i_s] / (gamma[i_s] - gamma[i_s + 1])
-    ds = s[i_s + 1] - s[i_s]
-    if i_s >= 1 and w * ds < STAGNATION_DROP * (s[i_s] - s[i_s - 1]):
-        return int(i_s)
-    if i_s + 2 < len(s) and (1.0 - w) * ds < STAGNATION_DROP * (s[i_s + 2] - s[i_s + 1]):
-        return int(i_s + 1)
-    return -1
+    node, distance = _stagnation_distance(gamma, i_s, s)
+    return node if distance <= STAGNATION_DROP + STAGNATION_TIE else -1
 
 
 def _gamma_total(setup: CaseSetup, st: CaseState, omega: float = 1.0):
@@ -1553,11 +1568,13 @@ def to_mixed(setup: CaseSetup, st: CaseState, xd, ue_est):
 
 
 def _update_structure(setup: CaseSetup, st: CaseState, omega: float = 1.0, transition: bool = True,
-                      pre=None) -> bool:
+                      pre=None, *, fixed_drop=None, provisional=False) -> bool:
     """Update the stagnation point and (when asked) the transition intervals; return True on a change.
 
     ``pre`` holds (ue, delta_star, gamma) of the state when the caller has
-    them (the batched solver computes them on its device).
+    them (the batched solver computes them on its device). Only the
+    comparison of two station sets specifies a fixed node choice. A
+    provisional update can keep an omission until the convergence test.
     """
     changed = False
     if pre is None:
@@ -1566,17 +1583,17 @@ def _update_structure(setup: CaseSetup, st: CaseState, omega: float = 1.0, trans
     else:
         ue, ds, gam = pre
     panel = _find_stagnation(gam, st.panel)
-    # The node-drop decision is made again when the stagnation point moves
-    # to another panel. On the same panel a node can be dropped (the
-    # stagnation point came too close to it) but not restored, so that the
-    # decision cannot oscillate within a solve.
-    if panel != st.panel:
-        i_new, d_new = _canonical(panel, _drop_node(gam, panel, setup.sys.s))
-        st.panel = panel
-    elif st.drop < 0:
-        i_new, d_new = _canonical(panel, _drop_node(gam, panel, setup.sys.s))
-    else:
-        i_new, d_new = st.i_s, st.drop
+    # A change on the same panel also invalidates the Newton equations.
+    # Use the same transfer of the boundary layer for a drop and a restoration.
+    drop = _drop_node(gam, panel, setup.sys.s)
+    if fixed_drop in (-1, panel, panel + 1):
+        drop = fixed_drop
+    elif provisional and st.drop >= 0 and panel == st.panel:
+        # Avoid repeated switches during the iteration. The final check
+        # uses the converged zero and can restore this node.
+        drop = st.drop
+    st.panel = panel
+    i_new, d_new = _canonical(panel, drop)
     if i_new != st.i_s or d_new != st.drop:
         xd = st.x.copy()
         xd[:, 1] = ds
@@ -1913,9 +1930,95 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
     failed step. A singular linear system at another place of the solve
     stops the cases that are not finished with status "singular". A
     singular matrix never raises an exception.
+
+    Near the stagnation cutoff the solver checks the other station set
+    with the remaining iterations. The counts include this work.
     """
     if int(lm_trials) != lm_trials or lm_trials < 1:
         raise ValueError(f"lm_trials must be an integer >= 1, got {lm_trials}.")
+    controls = dict(tol=tol, xp=xp, device=device, dtype=dtype, verbose=verbose, stall_window=stall_window,
+                    stall_factor=stall_factor, divergence_factor=divergence_factor, lm_trials=lm_trials)
+    results = _newton_iterations(setups, states, max_iter=max_iter, omega0=omega0, retry_window=retry_window, **controls)
+    for setup, res in zip(setups, results):
+        if res.converged:
+            _check_stations(setup, res, max_iter - res.iterations, controls)
+    return results
+
+
+def _check_stations(setup, res, remaining, controls):
+    """Check the returned state with the same total gamma as the loads.
+
+    A change in the station set changes the sources and thus the zero
+    of gamma. Near the cutoff both discrete solutions can pass their own
+    distance test. Prefer omission in that case. Compare only solutions
+    that pass the residual, output and transition tests. The same-mesh
+    gap measures sensitivity to the station choice. A grid convergence
+    index would require mesh refinement (Roache 1998).
+    """
+    st = res.state
+    gamma = _gamma_total(setup, st)
+    panel = _find_stagnation(gamma, st.panel)
+    node, distance = _stagnation_distance(gamma, panel, setup.sys.s)
+    expected = _drop_node(gamma, panel, setup.sys.s)
+    valid = (st.i_s, st.drop) == _canonical(panel, expected)
+    if valid and abs(distance - STAGNATION_DROP) > STAGNATION_CHECK:
+        return
+
+    other = expected
+    if valid:
+        other = -1 if st.drop >= 0 else node
+    trial = None
+    status, detail = "max_iter", "iteration limit"
+    if remaining > 0:
+        start = st.copy()
+        try:
+            _update_structure(setup, start, fixed_drop=other)
+        except np.linalg.LinAlgError:
+            status, detail = "singular", "singular edge system for the other station set"
+        else:
+            trial = _newton_iterations([setup], [start], max_iter=remaining, omega0=[1.0], retry_window=False,
+                                       fixed_drop=other, **controls)[0]
+            res.iterations += trial.iterations
+            res.linear_solves += trial.linear_solves
+            res._station_solves = 1
+            status, detail = trial.status, trial.reason
+            if trial.converged and trial.state.drop != other:
+                status, detail = "stagnation", "the stagnation point left the comparison panel"
+
+    if status != "converged":
+        # Do not confirm a retained node if the preferred set is still undecided.
+        if not valid or st.drop < 0:
+            res.converged = False
+            res.status = status
+            res.reason = "no convergence of the stagnation station check"
+        res.reason += f". Station gap unavailable ({detail})"
+        return
+
+    compared = sorted((st.drop, other))
+    a = case_outputs(setup, st, res.ue)
+    b = case_outputs(setup, trial.state, trial.ue)
+    panel = _find_stagnation(b["gamma"], trial.state.panel)
+    drop = _drop_node(b["gamma"], panel, setup.sys.s)
+    other_valid = _canonical(panel, drop) == (trial.state.i_s, other)
+    if other_valid and (not valid or other >= 0):
+        # Preserve the identity of the input state. The Newton solver updates it in place.
+        st.x, st.i_s, st.drop = trial.state.x, trial.state.i_s, other
+        st.panel, st.itr = trial.state.panel, trial.state.itr
+        res.ue, res.residual = trial.ue, trial.residual
+    elif not valid:
+        res.converged = False
+        res.status = "stagnation"
+        res.reason = "no fixed point of the stagnation station rule"
+    gaps = ", ".join(f"|d{k}| = {abs(a[k] - b[k]):.6g}" for k in ("Cl", "Cd", "Cm"))
+    choice = "both sets pass the distance test" if valid and other_valid else "constrained comparison"
+    sets = " and ".join("all nodes" if d < 0 else f"node {d} omitted" for d in compared)
+    res.reason += f". Local station discretization uncertainty for {sets} ({choice}, {gaps}). Refine the mesh."
+
+
+def _newton_iterations(setups, states, *, tol, max_iter, xp, device, dtype, verbose, omega0, stall_window,
+                       stall_factor, divergence_factor, lm_trials, retry_window, fixed_drop=None):
+    """Run the Newton iteration. Only the companion solve specifies a node choice."""
+    update = partial(_update_structure, fixed_drop=fixed_drop, provisional=True)
     be = _Backend(xp, device, dtype)
     nb = len(setups)
     results = [None] * nb
@@ -1997,6 +2100,12 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
 
     it = 0
     try:
+        # A restart can already solve the equations with an obsolete
+        # omission. Restore the station before recording the initial
+        # residual for the divergence test on the new equations.
+        for i in active:
+            if omega[i] == 1.0 and states[i].drop >= 0:
+                _update_structure(setups[i], states[i], transition=False, fixed_drop=fixed_drop)
         # Start: every edge velocity must be positive. A negative edge velocity
         # next to the stagnation point means that the coupling moves the
         # stagnation point: the structure is updated first; omega is halved only
@@ -2007,7 +2116,7 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
             if np.all(ok):
                 break
             for k, i in enumerate(active):
-                if not ok[k] and not _update_structure(setups[i], states[i], omega[i], transition=False):
+                if not ok[k] and not update(setups[i], states[i], omega[i], transition=False):
                     omega[i] *= 0.5
         for it in range(max_iter + 1):
             if not active:
@@ -2028,7 +2137,7 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
                     moved = False
                     for k, i in enumerate(active):
                         if not ok[k] and omega[i] != keep[i]:
-                            moved = _update_structure(setups[i], states[i], omega[i], transition=False) or moved
+                            moved = update(setups[i], states[i], omega[i], transition=False) or moved
                     if not moved:
                         break
                 for k, i in enumerate(active):
@@ -2059,8 +2168,8 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
                     # test below), so the converged state satisfies the rule.
                     stalled = it - best_it[i] > STALL_ITERATIONS
                     allow = TRANSITION_EVERY_ITERATION or last_res[i] < STRUCTURE_RESIDUAL or stalled
-                    changed[k] = _update_structure(setups[i], states[i], omega[i], transition=allow,
-                                                   pre=(pre_ue[k], pre_ds[k], pre_gam[k]))
+                    changed[k] = update(setups[i], states[i], omega[i], transition=allow,
+                                        pre=(pre_ue[k], pre_ds[k], pre_gam[k]))
                     if changed[k]:
                         best_it[i] = it
                         best_res[i] = np.inf

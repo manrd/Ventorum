@@ -14,7 +14,12 @@ For each angle (and height) the inviscid matrix is factorized once. The solver f
 
 ## Stations and edge velocity
 
-The stagnation point lies on the panel where the total $\gamma$ changes sign, by linear interpolation. The upper stations run from it over the upper nodes to the trailing edge, the lower stations likewise, and the wake stations from the trailing edge downstream. A node closer to the stagnation point than 0.1 of its next interval is not a station (its mass defect is zero; constant `STAGNATION_DROP`): next to the stagnation point $u_e$ is nearly zero and the logarithmic differences of the next interval would be ill-conditioned.
+The stagnation point lies on the panel where the total $\gamma$ changes sign.
+The stations on each side run from this point to the trailing edge. The wake
+stations continue downstream. Near stagnation the edge speed approaches
+zero. The logarithmic differences in the next interval can then become
+ill-conditioned. The station rule below omits a node too close to stagnation
+and sets its mass defect to zero.
 
 Station edge velocities: $u_e = \pm\gamma$ at the airfoil nodes (sign of the side), $\gamma$ of the trailing-edge node at the first wake station (both trailing-edge speeds are equal by the Kutta condition), the linear interpolation of the two adjacent wake-panel midpoint velocities $q_{j-1}$ and $q_j$ at the interior wake stations and a linear extrapolation from the last two midpoints at the last one. The wake panel lengths grow geometrically, so the weights come from the lengths: wake node $j$ lies $L_{j-1}/2$ behind the midpoint of panel $j-1$ and $L_j/2$ ahead of the midpoint of panel $j$, which gives
 
@@ -97,7 +102,55 @@ They refuse non-finite angles and heights before assembly. At a dropped
 stagnation node, `theta`, `delta_star`, `H` and `Cf` are NaN: that node has no
 solved boundary-layer station.
 
-Between Newton iterations: the stagnation point is found again from the total $\gamma$ (it follows $\alpha$ and the viscous solution); when it moves to another panel the stations are reassigned ($\theta$, $\delta^*$ and $c$ carried over node by node) and the node-drop decision is made again. On the same panel a node can be dropped (the stagnation point came too close to it) but not restored, so that the decision cannot oscillate. The transition interval of each side is the first interval where $N$ reaches $n_{crit}$ (or the forced position); when the point leaves its interval downstream the new interval is estimated with the growth rate of the last laminar station. With the continuous transition equations of [](ibl2d_march.md) the solution changes continuously when the transition point passes a station: the equations of interval $j$ with the transition fraction $w = 1$ and of interval $j + 1$ with $w = 0$ are the same. The interval is therefore the only discrete choice, and the rule is the condition $0 \le w \le 1$ on the unclipped fraction of the transition interval. The intervals follow the iterate at every Newton iteration; an interval that alternates during the iteration is a transient of the iterate and is not held. A small band decides a point that lies on a station to within the solve tolerance: the current interval is kept while $w \le 1 + \epsilon_w$, and an upstream interval is taken only when its $w \le 1 - \epsilon_w$, with $\epsilon_w = 10^{-4}$ (`EPS_W`). There the two intervals give the same loads; one interval of shift changes $C_l$ by about $10^{-3}$ and $C_d$ by about $10^{-2}$ (relative), so the band changes the loads by less than $10^{-7}$ and $10^{-6}$. Because the convergence test (below) requires that the rule moves no interval, a converged state satisfies the rule. A converged row whose unclipped fraction is still outside $[-\epsilon_w, 1 + \epsilon_w]$ gets a "transition rule" note in its reason and a warning.
+The stagnation point follows the zero of the total $\gamma$. The solver
+interpolates this zero on the panel at each structure update. For a
+fraction $w = \gamma_i/(\gamma_i-\gamma_{i+1})$ and a panel length $L$
+[m], the distances to the two ends are $wL$ and $(1-w)L$ [m]. Divide
+each distance by the length of the next interval on that side. Call the
+smaller ratio $r$ and exclude the trailing-edge endpoints from this test.
+The interpolation and the similarity limit $u_e \sim a \xi$ follow
+Fidkowski (2022, section IV.C). Ventorum uses its own station rule.
+
+Omit the node if $r$ is below `STAGNATION_DROP`. In a tie within
+`STAGNATION_TIE` of the cutoff, omit it on either side. This small allowance
+in the dimensionless distance keeps rounding at the nominal cutoff from
+deciding the station set. During a Newton pass an omission on the same
+panel is provisional. This prevents repeated changes while the zero
+moves. Check the omission again at the start of a full-coupling restart
+and before accepting a solution. A node can return on the same panel. The
+solver transfers $\theta$, $\delta^*$ and $c$ at the common nodes.
+A restored node starts with the thicknesses at the next station and
+zero amplification. The solver updates the transition indices and the
+mass defects. It builds the equations for the new station set before
+the next Newton step. Convergence requires two unchanged structures.
+
+The sources change when a node returns. Thus two solutions can each
+pass the distance test at their own stagnation point. The solver
+checks the final set with the total $\gamma$ used for the loads. If the
+set fails the rule, the solver changes the set and continues at full
+coupling. It checks the distance again on the resulting solution.
+Within `STAGNATION_CHECK` of the cutoff it also solves the other set
+with the remaining Newton iterations. The comparison fixes only the
+node choice. It keeps the transition updates, precision, residual and
+output tests. Both solves count against the same work budget.
+If both sets pass the distance test, the solver omits the node to
+avoid the smaller edge speed in the logarithmic differences. If the
+comparison fails, only a valid solution with the node omitted can
+stand. An unresolved choice gives a failed result.
+
+The `reason` of a comparison identifies two admissible sets or a
+constrained comparison. In the latter case only one set passes the
+distance test for an accepted solution. The note gives the absolute differences in
+$C_l$, $C_d$ and $C_m$ or states that the gap is unavailable.
+Use the gap as an indicator of local discretization uncertainty.
+Both solutions use the same mesh. A grid convergence index requires
+a separate refinement study (Roache 1998). The comparison band limits
+the search for a second station set. It cannot exclude other roots
+of the nonlinear system.
+
+### Transition intervals
+
+The transition interval of each side is the first interval where $N$ reaches $n_{crit}$ (or the forced position); when the point leaves its interval downstream the new interval is estimated with the growth rate of the last laminar station. With the continuous transition equations of [](ibl2d_march.md) the solution changes continuously when the transition point passes a station: the equations of interval $j$ with the transition fraction $w = 1$ and of interval $j + 1$ with $w = 0$ are the same. The interval is therefore the only discrete choice, and the rule is the condition $0 \le w \le 1$ on the unclipped fraction of the transition interval. The intervals follow the iterate at every Newton iteration; an interval that alternates during the iteration is a transient of the iterate and is not held. A small band decides a point that lies on a station to within the solve tolerance: the current interval is kept while $w \le 1 + \epsilon_w$, and an upstream interval is taken only when its $w \le 1 - \epsilon_w$, with $\epsilon_w = 10^{-4}$ (`EPS_W`). There the two intervals give the same loads; one interval of shift changes $C_l$ by about $10^{-3}$ and $C_d$ by about $10^{-2}$ (relative), so the band changes the loads by less than $10^{-7}$ and $10^{-6}$. Because the convergence test (below) requires that the rule moves no interval, a converged state satisfies the rule. A converged row whose unclipped fraction is still outside $[-\epsilon_w, 1 + \epsilon_w]$ gets a "transition rule" note in its reason and a warning.
 
 ## Newton step control
 
@@ -205,7 +258,8 @@ still gives a failure reason.
 The result gives three work counters per angle. The `newton_iterations`
 counter includes the Newton iterations of failed attempts. The
 `linear_solves` counter includes each Newton direction and each damping
-trial. The `newton_solves` counter gives the number of attempts.
+trial. The `newton_solves` counter gives the number of attempts, including
+each solve with the other station set.
 These counts are independent of the machine load.
 
 How the defaults were chosen: a sample of NACA 0012, 2412 and 4415 sections, 120 and 160 panels, plain flaps of 0 to 20 deg at x/c 0.75, Reynolds numbers 1e6 and 3e6 and sweeps of alpha from -2 to 8 deg was solved with and without the rules. The window is the smallest one, plus a margin of two iterations, with which every converged Newton solve of the sample still converges; shorter windows stopped slow but sure solves (long plateaus of the residual during the coupling continuation, or a slow decrease at $\omega = 1$). The budget of the angle is above the work of the costliest converged angle of the sample, with a margin. The budgets of the continuation path come from a second sample (NACA 4412 at Re 1e6 and 4 deg, 161 to 401 generated points, free air and h/c 2). There the cold start at the zero-lift angle and the continuation steps did most of the work of an angle, and whole angles needed more than 250 Newton iterations; with one budget of 250 for the whole angle, they stopped before they converged. The cold-start budget is above the largest work of a cold start at the default stage limit (three first estimates of at most 50 iterations); the step budget is the costliest step of the sample with a margin, and above the former budget of the whole angle, so the new budgets do not cut an angle that converged before. The quasi-simultaneous first estimate rescued many failed direct first estimates; the third first estimate rescued none. The halving after a failed second half-step rescued angles down to the last halving; the halving after a stagnation at an intermediate angle rescued none. The cap of the Levenberg-Marquardt trials was chosen on the same sample, from the deterministic work counters (not the run time): with the cap, every angle that converged with the former 12 trials still converges with the same $C_l$, $C_d$ and $C_m$ (to 1e-10), and the failed angles need fewer linear solves. A cap on every fallback step did not meet this rule: a fallback step of a converging solve can need many damping values before the residual falls.
@@ -312,6 +366,8 @@ Known limit (NACA 0012, Re 1e6). `tests/test_panel2d_viscous.py::test_against_xf
 - M. J. Lighthill, "On displacement thickness", Journal of Fluid Mechanics 4, 1958, pp. 383-392.
 - M. Drela and M. B. Giles, "Viscous-inviscid analysis of transonic and low Reynolds number airfoils", AIAA Journal 25(10), 1987, pp. 1347-1355.
 - M. Drela, "XFOIL: An analysis and design system for low Reynolds number airfoils", Lecture Notes in Engineering 54, Springer, 1989, pp. 1-12.
+- K. J. Fidkowski, [A Coupled Inviscid-Viscous Airfoil Analysis Solver, Revisited](https://websites.umich.edu/kfid/MYPUBS/Fidkowski_2021_AIAAJ.pdf#page=6), AIAA Journal 60(5), 2022, pp. 2961-2971, section IV.C.
+- P. J. Roache, "Verification and Validation in Computational Science and Engineering", Hermosa Publishers, 1998, chapter 5.
 - H. B. Squire and A. D. Young, "The calculation of the profile drag of aerofoils", ARC R and M 1838, 1938.
 - K. Levenberg, "A method for the solution of certain non-linear problems in least squares", Quarterly of Applied Mathematics 2, 1944, pp. 164-168.
 - D. W. Marquardt, "An algorithm for least-squares estimation of nonlinear parameters", SIAM Journal on Applied Mathematics 11, 1963, pp. 431-441.
