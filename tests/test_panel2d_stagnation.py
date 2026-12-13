@@ -112,11 +112,14 @@ def test_two_admissible_sets_have_one_choice_and_a_measured_gap():
                 measured = float(result.reason.split(f"|d{name}| = ")[1].split(",")[0].split(")")[0])
                 assert measured == pytest.approx(gap, rel=1e-5, abs=1e-14)
             np.testing.assert_allclose(result.ue, roots[1].ue, rtol=0.0, atol=1e-10)
-        # The retained set cannot win a tie by exhausting the comparison budget.
+        # A retained set that passes its own distance test stays valid when the
+        # comparison has too few iterations. The reason states the missing gap.
         unresolved = vs._solve_one(setup, roots[0].state.copy(), 1e-10, 2, 1.0)
-        assert not unresolved.converged and unresolved.iterations <= 2
+        assert unresolved.converged and unresolved.iterations <= 2
+        assert unresolved.state.drop == -1
         assert "gap unavailable" in unresolved.reason
-        assert np.isnan(vs.row_from_result(setup, unresolved, 2.004)["Cd"])
+        np.testing.assert_allclose(unresolved.ue, roots[0].ue, rtol=0.0, atol=1e-10)
+        assert vs.row_from_result(setup, unresolved, 2.004)["Cd"] == pytest.approx(outputs[0]["Cd"], abs=1e-12)
 
 
 @pytest.mark.slow
@@ -165,6 +168,32 @@ def test_station_uncertainty_and_budget():
         assert tight.iterations <= 1
         assert "gap unavailable" in tight.reason
         assert "|dCd|" not in tight.reason
+
+
+@pytest.mark.slow
+def test_start_keeps_its_station_set_and_the_next_angle_starts_from_the_first_pass():
+    """Only the final check changes the set. The next angle starts from the first-pass state."""
+    kw = dict(ncrit=9.0, xtr=(1.0, 1.0), height=None, height_reference="pivot", wake_length=1.0, n_wake=30)
+    with blas_single_thread():
+        setup = _setup(2.0)
+        ref = vs._cold_solve(setup, 1e-10, 50)
+        assert ref.converged and ref.state.drop == -1
+        old = _solve_fixed(setup, ref.state.copy(), 40)
+        assert old.converged and old.state.drop == 40
+        # No station change before the first iteration of an ordinary solve.
+        start = old.state.copy()
+        vii.newton_solve([setup], [start], tol=1e-10, max_iter=0, omega0=[1.0])
+        assert start.drop == 40
+        # The final check restores the node and keeps the first pass as a start value.
+        result = vs._solve_one(setup, old.state.copy(), 1e-10, 50, 1.0)
+        assert result.converged and result.state.drop == -1
+        assert result._seed is not None and result._seed.drop == 40
+        np.testing.assert_allclose(result.ue, ref.ue, rtol=0.0, atol=1e-10)
+        row, (_, state) = vs.finish_angle(airfoil("0012", n_points=81).coords, 2.0, 1e6, (setup, ref.state), 1e-10,
+                                          50, kw, first=(setup, result))
+    assert row["converged"]
+    assert state is result._seed
+    assert row["Cd"] == pytest.approx(vii.case_outputs(setup, result.state, result.ue)["Cd"], abs=1e-15)
 
 
 @pytest.mark.slow

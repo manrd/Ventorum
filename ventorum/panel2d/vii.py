@@ -310,6 +310,8 @@ class NewtonResult:
     _first_stop: str = field(default="", init=False, repr=False, compare=False)
     _window_stop: bool = field(default=False, init=False, repr=False, compare=False)
     _station_solves: int = field(default=0, init=False, repr=False, compare=False)
+    #: First-pass state before a station correction (a start value only), or None.
+    _seed: CaseState | None = field(default=None, init=False, repr=False, compare=False)
 
 
 # ---------------------------------------------------------------------------
@@ -1986,8 +1988,10 @@ def _check_stations(setup, res, remaining, controls):
                 status, detail = "stagnation", "the stagnation point left the comparison panel"
 
     if status != "converged":
-        # Do not confirm a retained node if the preferred set is still undecided.
-        if not valid or st.drop < 0:
+        # A set that passes its own distance test stays a valid result. The
+        # other set can fail only because too few iterations remain. Refuse
+        # the result only when its own set breaks the rule.
+        if not valid:
             res.converged = False
             res.status = status
             res.reason = "no convergence of the stagnation station check"
@@ -2001,6 +2005,9 @@ def _check_stations(setup, res, remaining, controls):
     drop = _drop_node(b["gamma"], panel, setup.sys.s)
     other_valid = _canonical(panel, drop) == (trial.state.i_s, other)
     if other_valid and (not valid or other >= 0):
+        # Keep the first-pass state as a start value for the next angle. A
+        # start value need not pass the station rule: every result is checked.
+        res._seed = st.copy()
         # Preserve the identity of the input state. The Newton solver updates it in place.
         st.x, st.i_s, st.drop = trial.state.x, trial.state.i_s, other
         st.panel, st.itr = trial.state.panel, trial.state.itr
@@ -2100,11 +2107,13 @@ def _newton_iterations(setups, states, *, tol, max_iter, xp, device, dtype, verb
 
     it = 0
     try:
-        # A restart can already solve the equations with an obsolete
-        # omission. Restore the station before recording the initial
-        # residual for the divergence test on the new equations.
+        # The companion solve of the station check starts from a converged
+        # state that can hold an obsolete omission. Set its station before
+        # recording the initial residual for the divergence test. Other
+        # starts keep their station set: a cold or warm start that changed
+        # it here lost converged angles (the final check corrects the set).
         for i in active:
-            if omega[i] == 1.0 and states[i].drop >= 0:
+            if fixed_drop is not None and omega[i] == 1.0 and states[i].drop >= 0:
                 _update_structure(setups[i], states[i], transition=False, fixed_drop=fixed_drop)
         # Start: every edge velocity must be positive. A negative edge velocity
         # next to the stagnation point means that the coupling moves the

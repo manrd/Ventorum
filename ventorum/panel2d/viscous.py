@@ -1365,7 +1365,12 @@ def finish_angle(body, alpha, re, prev, tol, max_iter, kw, bk=None, first=None, 
             row["reason"] += "; " + "; ".join(stops)
     for note in notes:
         row["reason"] = f"{row['reason']}; {note}" if row["reason"] else note
-    return row, (setup, res.state)
+    # The next angle starts from the first-pass state when the station check
+    # changed the set. A corrected state was a worse start in the review grid
+    # (warm starts failed where the first-pass state converged). The result
+    # of the next angle is checked again.
+    seed = getattr(res, "_seed", None)
+    return row, (setup, res.state if seed is None else seed)
 
 
 #: Reason note of an angle solved by the wake-weight continuation (see :func:`finish_angle`).

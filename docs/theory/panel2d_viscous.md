@@ -116,8 +116,9 @@ Omit the node if $r$ is below `STAGNATION_DROP`. In a tie within
 in the dimensionless distance keeps rounding at the nominal cutoff from
 deciding the station set. During a Newton pass an omission on the same
 panel is provisional. This prevents repeated changes while the zero
-moves. Check the omission again at the start of a full-coupling restart
-and before accepting a solution. A node can return on the same panel. The
+moves. Check the omission again before accepting a solution. A cold or
+warm start keeps its station set. Only the comparison solve below sets
+its station before its first iteration. A node can return on the same panel. The
 solver transfers $\theta$, $\delta^*$ and $c$ at the common nodes.
 A restored node starts with the thicknesses at the next station and
 zero amplification. The solver updates the transition indices and the
@@ -135,8 +136,16 @@ node choice. It keeps the transition updates, precision, residual and
 output tests. Both solves count against the same work budget.
 If both sets pass the distance test, the solver omits the node to
 avoid the smaller edge speed in the logarithmic differences. If the
-comparison fails, only a valid solution with the node omitted can
-stand. An unresolved choice gives a failed result.
+comparison solve does not converge in the remaining iterations, a
+solution whose own set passes the distance test stands, and the reason
+states that the gap is unavailable. A solution whose set fails the
+rule and has no valid replacement gives a failed result.
+
+When the check changes the set, the next angle of a sweep starts from
+the first-pass state. A start value need not pass the station rule,
+because the solver checks every result. In the review grid a start from
+the corrected state failed at four angles where the first-pass state
+converged with a valid set.
 
 The `reason` of a comparison identifies two admissible sets or a
 constrained comparison. In the latter case only one set passes the
