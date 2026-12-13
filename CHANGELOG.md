@@ -243,6 +243,14 @@ a minor version can change a public interface.
   panel strip metadata), so a pure section moment adds no spurious roll or
   yaw. A joined root with an acute opening (for example 80 deg dihedral with
   incidence) is refused.
+- The GPU post-processing test of wide swept root strips no longer rebuilds
+  the pressure Kutta result on the trailing-edge panels from the body gradient
+  only. The edge potential corrects these panels, and this correction is host
+  code that both backends share. The test rebuilds all other panels from the
+  returned doublets and checks the pressure jump on the trailing-edge pairs. A
+  separate test compares the independent CPU and GPU solves with a bound from
+  the condition of the unit system. The strict round-off bound is a strict
+  expected failure.
 - The vortex lattice puts a chordwise panel edge exactly at every control hinge
   and at the stored hinge station of a flapped section, for uniform and cosine
   spacing, with the requested chord count. A hinge no longer snaps to the
