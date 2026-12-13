@@ -60,6 +60,9 @@ a minor version can change a public interface.
   "+0.000 %" on every platform.
 
 ### Added
+- Estimate the work of dynamic derivatives, time histories and indicial responses before a solve (`estimate_only=True`).
+- Report completed frequencies and time steps of long unsteady solves through a callback or a flushed line on stderr (`progress=`).
+- Show a trailing-edge panel to wake row length ratio outside [0.8, 1.25] in the trust warnings of unsteady results.
 
 - Add optional elliptic bodies to aircraft geometry, copies and JSON.
   The new `ventorum.bodies` package computes isolated loads, ground clearance

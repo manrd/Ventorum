@@ -5254,6 +5254,7 @@ def _solve_time_rings(
     initial_wake: str = "impulsive",
     initial_wake_length: float | None = None,
     profile_drag: bool = False,
+    progress: Callable[[int], None] | None = None,
 ) -> _TimeDomainResponse:
     """March the prescribed-wake time-domain vortex-ring solver for *n_steps* steps.
 
@@ -5355,6 +5356,8 @@ def _solve_time_rings(
         ``max(20 * c_ref, 5 * b_ref)`` [m].
     profile_drag : bool, optional
         Include quasi-steady strip drag and its moment. Default False.
+    progress : callable or None, optional
+        Report the completed step index. Exclude the initial sample at 0 s.
 
     Returns
     -------
@@ -5422,6 +5425,8 @@ def _solve_time_rings(
             Cn[step] = loads.Cn
             strip_cl[step] = loads.strip_cl
             gust_ref[step] = loads.gust_ref
+            if progress is not None and step > 0:
+                progress(step)
 
         return stepper.gamma_bound(), stepper.gamma_wake(), stepper.wake_corners()
 

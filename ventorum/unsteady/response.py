@@ -77,6 +77,8 @@ from ventorum.unsteady.derivatives import (
     _incompressible_condition,
     _json_float,
     _keep_stated_mach_trust,
+    _progress_callback,
+    _validate_run_options,
 )
 from ventorum.unsteady.gusts import sharp_edged
 from ventorum.unsteady.timedomain import (
@@ -250,7 +252,7 @@ def _prepare_setup(
     *,
     caller: str,
 ) -> tuple[Aircraft, SolverSettings, Any, dict[str, Any], np.ndarray, Any, Any]:
-    """Validate inputs, build the VLM lattice and ground plane, and solve the steady mean state."""
+    """Validate inputs and build the VLM lattice and ground plane without a solve."""
     from ventorum.geometry import lattice_cache
     from ventorum.solvers.factory import make_solver, resolve_solver_type
     from ventorum.utils.deprecation import canonical_settings
@@ -906,7 +908,9 @@ def time_response(
     initial_wake: str = "impulsive",
     initial_wake_length: float | None = None,
     profile_drag: bool = False,
-) -> TimeResponseResult:
+    estimate_only: bool = False,
+    progress: bool | Callable[[int, int], None] = False,
+) -> TimeResponseResult | int:
     """Compute the time-domain aerodynamic response using prescribed-wake vortex rings.
 
     Marches a lifting surface or aircraft in incompressible flow (Mach <= 0.3)
@@ -969,12 +973,21 @@ def time_response(
     profile_drag : bool, optional
         Include quasi-steady strip drag from the section polars and its
         moment about the moving reference point. Default False.
+    estimate_only : bool, optional
+        Return the agent work estimate in equivalent kernel pair evaluations
+        [-]. Skip the solves and the evaluation of motion, controls and gust.
+    progress : bool or callable, optional
+        Call ``progress(completed, total)`` after each step. Exclude the
+        initial sample at 0 s. True prints and flushes one line on stderr
+        per step. The default is False.
 
     Returns
     -------
     TimeResponseResult
         Time histories of motion, controls, gust velocity at ``ref_point``,
         aerodynamic coefficients, trust metadata and diagnostic notes.
+    int
+        Estimated work [-] if ``estimate_only=True``.
 
     Raises
     ------
@@ -988,6 +1001,7 @@ def time_response(
         If the mean geometry touches or crosses the ground plane when
         ``condition.h`` is set.
     """
+    _validate_run_options(estimate_only, progress)
     if (t_end is None) == (n_steps is None):
         raise InputError("Give exactly one of t_end [s] or n_steps (not both and not neither).")
     if store not in _STORE_OPTIONS:
@@ -1008,6 +1022,15 @@ def time_response(
         assert t_end_val is not None
         n_steps_val = max(1, int(math.ceil(t_end_val / dt_eff - 1.0e-12)))
 
+    if estimate_only:
+        from ventorum.agent.tools import _time_march_work
+
+        sett.n_chord = int(lattice.n_chord)
+        return _time_march_work(
+            ac, sett, condition, n_steps=n_steps_val, t_end_s=None, dt_s=dt_eff,
+            initial_wake=initial_wake, initial_wake_length_m=initial_wake_length,
+        )
+
     base, _ = _solve_steady_base(solver, lattice, condition, sett, ac, rp, geo["main"])
     resp = _solve_time_rings(
         lattice,
@@ -1026,6 +1049,7 @@ def time_response(
         initial_wake=initial_wake,
         initial_wake_length=initial_wake_length,
         profile_drag=profile_drag,
+        progress=_progress_callback(progress, "step", n_steps_val),
     )
 
     return _build_time_response_result(
@@ -1274,7 +1298,9 @@ def indicial_response(
     amplitude: float = 1.0e-4,
     control: str | None = None,
     profile_drag: bool = False,
-) -> IndicialResult:
+    estimate_only: bool = False,
+    progress: bool | Callable[[int, int], None] = False,
+) -> IndicialResult | int:
     """Compute unit-step indicial aerodynamic responses as functions of semichords ``s``.
 
     Marches a small step perturbation from ``t = 0`` to
@@ -1317,6 +1343,14 @@ def indicial_response(
     profile_drag : bool, optional
         Include quasi-steady strip drag and its moment in the perturbed
         and mean marches. Default False.
+    estimate_only : bool, optional
+        Return the agent work estimate in equivalent kernel pair evaluations
+        [-] for two marches without a solve. An unloaded case needs only one.
+    progress : bool or callable, optional
+        Call ``progress(completed, total)`` after each step. Count the
+        perturbed march and any mean march together. Exclude the initial
+        samples at 0 s. True prints and flushes one line on stderr per step.
+        The default is False.
 
     Returns
     -------
@@ -1324,6 +1358,8 @@ def indicial_response(
         Semichord grid ``s`` [-], six unit-step coefficient histories [1/rad],
         ``strip_cl`` [1/rad], steady final derivatives [1/rad] (for
         ``"alpha"`` and ``"control"``), trust metadata and notes.
+    int
+        Estimated work [-] if ``estimate_only=True``.
 
     Raises
     ------
@@ -1331,6 +1367,7 @@ def indicial_response(
         If *kind*, *s_end*, *amplitude* or *control* are invalid; if
         ``settings.solver_type`` is not VLM; or if Mach > 0.3.
     """
+    _validate_run_options(estimate_only, progress)
     _validate_profile_drag(profile_drag)
     if not isinstance(kind, str) or kind not in _INDICIAL_KINDS:
         raise InputError(f"kind must be one of {_INDICIAL_KINDS}, got {kind!r}.")
@@ -1345,12 +1382,22 @@ def indicial_response(
     ac, sett, solver, geo, rp, lattice, ground = _prepare_setup(
         geometry, condition, settings, caller="indicial_response",
     )
+    if control is not None:
+        known = list(ac.control_names())
+        if control not in known:
+            raise InputError(f"Unknown control surface {control!r}; available controls: {known}.")
 
     V_inf = float(condition.V_inf)
     c_ref = float(ac.c_ref)
     t_end = s_end_val * c_ref / (2.0 * V_inf)
     dt_default = _default_dt_for_lattice(lattice, V_inf)
     n_steps = max(1, int(math.ceil(t_end / dt_default - 1.0e-12)))
+
+    if estimate_only:
+        from ventorum.agent.tools import _time_march_work
+
+        sett.n_chord = int(lattice.n_chord)
+        return _time_march_work(ac, sett, condition, n_steps=n_steps, t_end_s=None, dt_s=dt_default, n_marches=2)
 
     base, fixed_sett = _solve_steady_base(solver, lattice, condition, sett, ac, rp, geo["main"])
 
@@ -1405,9 +1452,6 @@ def indicial_response(
         steady_map = None
     else:
         assert control is not None
-        known = list(ac.control_names())
-        if control not in known:
-            raise InputError(f"Unknown control surface {control!r}; available controls: {known}.")
         # The step is an increment over the built deflection of each surface
         # with this control name (the surfaces may have different deflections).
         ctrl_arg = {control: np.full(n_steps + 1, amp_val, dtype=np.float64)}
@@ -1426,6 +1470,7 @@ def indicial_response(
             "Cn": float(cd_ctrl.Cn),
         }
 
+    total_steps = 2 * n_steps if has_mean_load else n_steps
     resp_pert = _solve_time_rings(
         lattice,
         condition,
@@ -1440,6 +1485,7 @@ def indicial_response(
         wake_alignment=sett.wake_alignment,
         control_increments=True,
         profile_drag=profile_drag,
+        progress=_progress_callback(progress, "step", total_steps),
     )
 
     solver_notes = list(resp_pert.notes)
@@ -1455,6 +1501,7 @@ def indicial_response(
             ground=ground,
             wake_alignment=sett.wake_alignment,
             profile_drag=profile_drag,
+            progress=_progress_callback(progress, "step", total_steps, offset=n_steps),
         )
         for note in resp_base.notes:
             if note not in solver_notes:
