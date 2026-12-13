@@ -138,6 +138,22 @@ def _rect_material(solver, rate, *, part):
     return material
 
 
+def _grid_rate(ac, nc, delta, rate):
+    """Collocation point velocity [m/s] with the angular step of the rig."""
+    h = np.cbrt(np.finfo(float).eps)
+    plus, minus = [_steady(ac, nc, delta + sign * h) for sign in (1, -1)]
+    v = rate * (plus.body_verts - minus.body_verts) / (2 * h)
+    triangle = plus.standardized_panels[:, 2] == plus.standardized_panels[:, 3]
+    grid = v.mean(axis=1)
+    grid[triangle] = v[triangle, :3].mean(axis=1)
+    return grid
+
+
+def _surface_velocity(material, grid, normals):
+    """Replace the normal part of the hinge velocity [m/s] with that of the grid."""
+    return material + normals * np.sum((grid - material) * normals, axis=1)[:, None]
+
+
 @pytest.mark.parametrize("part", [True, False])
 def test_hinge_velocity_and_moving_grid_pressure(part):
     ac = _flapped(ar=8, section="0012", n_span=4, part=part)
@@ -146,11 +162,14 @@ def test_hinge_velocity_and_moving_grid_pressure(part):
     for delta, rate in [(0.1, 2.1), (0.13, 1.8), (0.15, -1.2)]:
         result = _move(march, delta, rate)
         ref = _steady(ac, 8, delta)
-        material = _rect_material(ref, rate, part=part)
         # Differentiate the resampled section, including the closing panels.
-        h = 1e-5
-        plus, minus = [_steady(ac, 8, delta + sign * h).centroids for sign in (1, -1)]
-        grid = rate * (plus - minus) / (2 * h)
+        grid = _grid_rate(ac, 8, delta, rate)
+        hinge = _rect_material(ref, rate, part=part)
+        material = _surface_velocity(hinge, grid, ref.normals)
+        # The grid changes the normal velocity only where the steady
+        # construction deforms the panels, mainly at the hinge notch.
+        moved = np.sum((material - hinge) ** 2, axis=1) > 0
+        assert 0 < moved.sum() < len(moved)
         onset = [cond.V_inf, 0., 0.] - material
         sigma = -np.sum(onset * ref.normals, axis=1)
         _roundoff(result.sigma, sigma)
@@ -162,8 +181,7 @@ def test_hinge_velocity_and_moving_grid_pressure(part):
         region = (np.minimum(abs(y - 1), abs(y - 3)) < 0.1) if part else ref.mesh.kind == "tip"
         assert np.max(abs(slip[region])) > 1e-6
         cp = (np.sum(onset**2 - velocity**2, axis=1) + 2 * (result.mu_dot - slip)) / cond.V_inf**2
-        # The independent centroid derivative uses a different angular step.
-        np.testing.assert_allclose(result.cp, cp, atol=2e-10, rtol=0)
+        _roundoff(result.cp, cp)
 
 
 def test_step_at_zero_and_symmetry_with_gust_and_ground():
@@ -208,6 +226,23 @@ def test_invalid_commands_and_ground_strike_leave_history_intact():
     ac.surfaces[0].controls.append(vt.ControlSurface(name="other", eta_start=0.5, deflection=0.1))
     with pytest.raises(InputError, match="transition"):
         _march(ac, cond, 8, **kw)
+
+
+@pytest.mark.parametrize("gap", [1e-6, 0.04])
+def test_overlapping_transitions_are_refused(gap):
+    """A small gap gave sliver panels and lift coefficients near -2e4."""
+    ac = _wing(ar=8, section="0012", n_span=6)
+    ac.surfaces[0].controls = [
+        vt.ControlSurface(eta_start=0.2, eta_end=0.5),
+        vt.ControlSurface(name="aileron", eta_start=0.5 + gap, eta_end=0.9, symmetric=False),
+    ]
+    cond = vt.FlightCondition(V_inf=10, alpha=0)
+    # Each transition is 0.2 chords long, that is 0.05 in span parameter.
+    with pytest.raises(InputError, match="transitions do not overlap"):
+        _march(ac, cond, 8, backend="numpy", moving_controls=["flap", "aileron"])
+    ac.surfaces[0].controls[1].eta_start = 0.56
+    march = _march(ac, cond, 8, backend="numpy", moving_controls=["flap", "aileron"])
+    assert march.solver.mesh.chord_index.max() == 8
 
 
 def test_retry_after_rejected_field_uses_the_correct_factors():
@@ -264,7 +299,15 @@ def test_linked_flaps_with_different_hinges_and_an_aileron():
         assert np.any(ids)
         sign = np.sign(p[ids, 1])[:, None] if name == "aileron" else 1
         vel = rates[name] * sign * np.cross([0, 1, 0], p[ids] - [hinge, 0, 0])
-        _roundoff(r.sigma[ids], np.sum((vel - [cond.V_inf, 0, 0]) * solver.normals[ids], axis=1))
+        stream = np.sum([cond.V_inf, 0, 0] * solver.normals[ids], axis=1)
+        # The sources use the normal velocity of the resampled grid. Aft
+        # of the panels at the hinge notch it is near the rigid rotation.
+        grid = np.sum(march._grid_velocity[ids] * solver.normals[ids], axis=1)
+        _roundoff(r.sigma[ids], grid - stream)
+        rigid = np.sum(vel * solver.normals[ids], axis=1)
+        aft = solver.body_verts[ids, :, 0].min(axis=1) > hinge + 1e-3
+        assert np.any(aft) and not np.all(aft)
+        assert np.max(abs(grid - rigid)[aft]) < 2e-3 * np.max(abs(rigid))
     # A one-sided derivative at the travel limits must follow both signs.
     h = 1e-5
     centres = [p]
@@ -301,7 +344,11 @@ def test_moving_ground_flap_against_explicit_pair():
         lo = np.r_[wake.wake_lo, wake.wake_lo + n]
         points = np.vstack((x, plane.reflect_points(x)))
         normals = np.vstack((solver.normals, plane.reflect_directions(solver.normals)))
-        material = _rect_material(solver, rate, part=True)
+        # Use the same angular increment on the independent steady meshes.
+        grid = _grid_rate(ac, 6, delta, rate)
+        # Both tips are outside the flap and stationary in this case.
+        assert np.all(grid[solver.mesh.kind == "tip"] == 0)
+        material = _surface_velocity(_rect_material(solver, rate, part=True), grid, solver.normals)
         onset = [cond.V_inf, 0, 0] - material
         sigma = -np.sum(normals * np.vstack((onset, plane.reflect_directions(onset))), axis=1)
         b, mat = influence_matrices(points, pair(solver.body_verts), far_ratio=solver.far_ratio)
@@ -332,12 +379,6 @@ def test_moving_ground_flap_against_explicit_pair():
         _roundoff(result.sigma, sigma[:n])
         _roundoff(result.mu, mu[n:])
         _roundoff(np.tile(result.mu_w, 2), mu[up] - mu[lo])
-        # Use the same angular increment on the independent steady meshes.
-        h = np.cbrt(np.finfo(float).eps)
-        plus, minus = [_steady(ac, 6, delta + sign * h).body_verts for sign in (1, -1)]
-        grid = rate * (plus - minus).mean(axis=1) / (2 * h)
-        # Both tips are outside the flap and stationary in this case.
-        assert np.all(grid[solver.mesh.kind == "tip"] == 0)
         grad = surface_gradient(solver._grad_op, mu[:n])
         velocity = onset + sigma[:n, None] * solver.normals - grad
         slip = np.sum((grid - material) * grad, axis=1)

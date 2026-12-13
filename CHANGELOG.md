@@ -84,8 +84,10 @@ a minor version can change a public interface.
 ### Added
 
 - The private unsteady 3D panel stepper moves sealed control surfaces on a fixed
-  panel mesh: hinge velocity in the onset, grid slip in the pressure, updates of
-  the moved influence blocks and gradient stencils, and the ground images. A
+  panel mesh: hinge velocity in the onset with the normal velocity of the moving
+  grid, grid slip in the pressure, updates of the moved influence blocks and
+  gradient stencils, and the ground images. Controls with overlapping side
+  transitions are refused. A
   static deflection equals the steady panel solver to round-off, and a moving
   flap in ground effect equals an explicit mirror pair. There is no public API
   yet.

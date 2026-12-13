@@ -15,15 +15,28 @@ from scipy.sparse import csr_matrix
 
 from ventorum.core.errors import InputError
 from ventorum.geometry.controls import MAX_CONTROL_DEFLECTION_DEG, validate_controls
+from ventorum.geometry.lattice import _sorted_sections
 from ventorum.panel3d.images import mirror_panels_y, reconstruct_full_mesh
 from ventorum.panel3d.kernels import _precompute_geometry
-from ventorum.panel3d.mesh import mesh_aircraft
+from ventorum.panel3d.mesh import CONTROL_TRANSITION, _span_length_rate, mesh_aircraft
 from ventorum.panel3d.post import build_surface_gradient_operator
 
 _LIMIT = np.radians(MAX_CONTROL_DEFLECTION_DEG)
 # The steady builder omits a control at exactly zero. Keep its stations
 # with a normal float whose rotation is below the resolution of the mesh.
 _NEUTRAL = np.finfo(float).tiny
+
+
+def _ramp_width(surf, control, eta):
+    """Return the nominal sealed transition width at a side edge [-].
+
+    The steady builder uses this span parameter width unless another
+    edge, the root or the tip limits it.
+    """
+    sections = _sorted_sections(surf)
+    chord = np.interp(eta, [s.y_frac for s in sections], [s.chord for s in sections])
+    width = CONTROL_TRANSITION * chord / max(_span_length_rate(surf, eta), 1e-300)
+    return min(width, control.eta_end - control.eta_start)
 
 
 def _rig_aircraft(aircraft, names):
@@ -42,11 +55,17 @@ def _rig_aircraft(aircraft, names):
         if not any(c.name in names for c in active):
             continue
         # At a shared edge the steady mesh makes a gap closure. Its
-        # triangle count depends on crossings of the two outlines.
+        # triangle count depends on crossings of the two outlines. If two
+        # transitions overlap, the steady builder shortens them to the gap.
+        # A small gap then gives sliver panels and incorrect loads.
         active.sort(key=lambda c: c.eta_start)
-        if (any(b.eta_start - a.eta_end <= 1e-9 for a, b in zip(active, active[1:]))
+        if (any(b.eta_start - a.eta_end
+                < 0.5 * (_ramp_width(surf, a, a.eta_end) + _ramp_width(surf, b, b.eta_start))
+                for a, b in zip(active, active[1:]))
                 or any(surf.is_symmetric and not c.symmetric and c.eta_start == 0 for c in active)):
-            raise InputError("Moving controls need separate edges with a sealed transition.")
+            raise InputError(
+                "Moving controls need separate edges whose sealed transitions do not overlap."
+            )
     if set(names) - set(ac.control_names()):
         raise InputError("Unknown moving control name.")
     return ac, trim

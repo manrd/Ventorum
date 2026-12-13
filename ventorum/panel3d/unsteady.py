@@ -573,7 +573,10 @@ class _PanelStepper:
             Euler angle rates [rad/s].
         controls, controls_dot : mapping of str to float, optional
             Absolute control angles [rad] and rates [rad/s]. Omitted
-            values use the aircraft trim angles and zero rates.
+            values use the aircraft trim angles and zero rates. The
+            stepper does not calculate the rates from the angles. Supply
+            rates that agree with the angle history. If an angle changes
+            with a zero rate, the surface moves without hinge velocity.
 
         Returns
         -------
@@ -641,6 +644,12 @@ class _PanelStepper:
         self._set_ground(plane, moved)
         onset = np.einsum("i,ijk->jk", weights, solver._v_unit)
         if rig is not None:
+            # The steady construction deforms the panels at the hinge
+            # notch and on the ramps. Take the normal velocity from the
+            # moving grid, so the sources match the discrete surface.
+            # Keep the tangential hinge velocity for the pressure.
+            normals = solver.normals
+            material = material + normals * np.sum((grid - material) * normals, axis=1)[:, None]
             onset -= material
         if self._field is not None:
             onset += field[:-1] @ rot

@@ -965,9 +965,7 @@ $$
 Use zero on the fixed side. Average the velocities at the distinct
 corners of a panel to obtain $\mathbf u$ [m/s]. This gives the hinge
 velocity at the collocation point for a rigid turn. It also interpolates
-the two station velocities across a transition. Subtract $\mathbf u$
-from the rigid onset to get $\mathbf V_k$ for the source strength and
-the two speeds in the pressure equation.
+the two station velocities across a transition.
 
 The steady section construction resamples the rotated outline. Thus the
 grid can slide over the material, especially at the hinge, the ramps
@@ -981,6 +979,25 @@ error and the round-off error of the subtraction. At a travel limit
 use the second-order inward difference. This calculation needs no
 future sample and no additional flow solve.
 
+The resampled panels do not turn exactly as a rigid flap, mainly at
+the hinge notch. There the normal parts of $\mathbf w$ and the rigid
+hinge velocity differ by a few percent of the trailing-edge speed.
+Thus replace the normal part of the hinge velocity with that of the
+grid,
+
+$$
+\mathbf u\leftarrow\mathbf u+\mathbf n\,[(\mathbf w-\mathbf u)\cdot\mathbf n].
+$$
+
+The sources then match the normal velocity of the discrete moving
+surface. The tangential part of $\mathbf u$ stays the hinge velocity.
+Subtract $\mathbf u$ from the rigid onset to get $\mathbf V_k$ for the
+source strength and the two speeds in the pressure equation.
+
+The stepper does not calculate the rates from the commanded angles.
+The caller supplies rates that agree with the angle history. An angle
+change with a zero rate moves the surface without hinge velocity.
+
 The derivative along the grid is $\dot\mu_g$ [m$^2$/s$^2$]. Apply the
 chain rule to the external potential $-\mu$ (Morino and Gennaretti,
 1992, Katz and Plotkin, 2001). The pressure becomes
@@ -991,7 +1008,7 @@ C_p=\frac{\|\mathbf V_k\|^2-\|\mathbf V_{\rm surf}\|^2+
   {V_\infty^2}.
 $$
 
-Only tangential slip contributes to the scalar product. The correction
+After the replacement $\mathbf w-\mathbf u$ is tangential. The correction
 vanishes where the grid follows the material. Use the collocation point
 for this derivative and the area centroid for the moment arm.
 
@@ -1013,8 +1030,12 @@ geometry and strength as they convect.
 Use separate control edges and $|\delta|\leq 30$ deg. Adjacent active
 controls and opposite deflections at a common root would need a gap
 closure whose triangle count can change. The moving rig refuses these
-cases. A declared antisymmetric control needs a full mesh even at
-neutral. The local rotation assumes a fixed section plane. The checks
+cases. It also refuses two active controls on a surface if their
+facing transitions overlap, that is if the gap in span parameter is
+less than the sum of the two half transition widths. The steady builder
+shortens overlapping transitions to the gap, and a small gap gives
+sliver panels and incorrect loads. A declared antisymmetric control
+needs a full mesh even at neutral. The local rotation assumes a fixed section plane. The checks
 do not cover a fold guard that changes this plane during motion.
 The method assumes attached inviscid flow, Morino Kutta and a prescribed
 wake. The geometry range does not establish accuracy at large angles.
@@ -1121,11 +1142,8 @@ chord. Exclude the initial half chord after a step, as for the incidence
 step. For a sinusoid use the second cycle. Divide the maximum absolute
 difference in each history by the peak absolute lattice lift coefficient
 in that interval. The bounds are 12% for lift and 4% for moment.
-
-| Motion | Total lift | Quarter-chord moment | Midspan lift |
-| --- | ---: | ---: | ---: |
-| Step | 1.81% | 1.29% | 1.99% |
-| Harmonic | 3.05% | 1.64% | 3.70% |
+`test_thin_flap_against_time_rings` applies them and prints the
+measured errors.
 
 For aspect ratio 40, compare the midspan lift per radian with
 [T. Theodorsen (1935), NACA Report 496, equation X](https://ntrs.nasa.gov/api/citations/19930090935/downloads/19930090935.pdf).
@@ -1157,18 +1175,23 @@ Differentiate the integral for $\Phi'$. The sampled jump lies halfway
 between the last zero and the first deflected sample. Interpolate the
 lift at $s=1,2,5,10$. Take the largest absolute relative error over
 these four points. For each motion this error must fall as the chord
-count and steps per chord double together. The last column rounds
-the measured fine-grid error up to the next half percentage point.
+count and steps per chord double together, with 8, 16 and 32 panels
+per chord. `test_flap_limit_with_joint_refinement` applies this rule
+and prints the errors. Its fine-grid limits are 1.5% for the step and
+2% for the sinusoid. They are measured envelopes, rounded up to the
+next half percentage point. They are bounds on the agreement, not a
+proof of convergence to the theory.
 
-| Motion | 8 | 16 | 32 | Fine-grid limit |
-| --- | ---: | ---: | ---: | ---: |
-| Step | 4.69% | 2.25% | 1.12% | 1.5% |
-| Harmonic | 4.09% | 1.79% | 1.59% | 2.0% |
-
-These envelopes apply only to these grids, the 0.005 rad command and
-the specified sampling intervals. Individual step samples can cross
-the theoretical curve during refinement. Finite thickness, tip relief
-and the discrete wake still affect the fine-grid result.
+The envelopes apply only to these grids, the 0.005 rad command and the
+specified sampling intervals. Individual step samples can cross the
+theoretical curve during refinement. The fine-grid sinusoid gives the
+same result at aspect ratio 80, so the span is not the main cause of
+the remaining difference. This difference is mainly in magnitude, and
+it increases with the thickness ratio of the section. Theodorsen's
+theory applies to a flat plate. For the step, the finite span reduces
+the late samples. On the aspect-ratio 40 wing the steady midspan lift
+of the flap is below $2T_{10}$. Thus at $s=5$ and 10 the agreement
+includes a span effect opposite in sign to the thickness effect.
 
 ### Additional sources for the time march
 
