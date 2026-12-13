@@ -8,7 +8,7 @@ from scipy.special import hankel2
 
 import ventorum as vt
 from ventorum.aero.system import freestream_direction, lift_direction, side_direction
-from ventorum.core.errors import InputError
+from ventorum.core.errors import InputError, ValidityError
 from ventorum.geometry.lattice import build_lattice
 from ventorum.panel3d.convergence import order_and_extrapolation
 from ventorum.panel3d.kernels import doublet_potential, influence_matrices
@@ -265,6 +265,22 @@ def test_zero_gust_keeps_steady_state():
     gust = _march(ac, cond, 8, initial_wake="steady", uniform_gust=lambda t: np.zeros(3))
     for _ in range(5):
         _roundoff(gust.advance().cp, steady.advance().cp)
+
+
+def test_positive_mach_is_refused_before_factorization(monkeypatch):
+    """The steady solver and the free-air march have the same Mach limit."""
+    ac = _wing(n_span=4)
+    cond = vt.FlightCondition(V_inf=68.0, mach=0.2)
+    with pytest.raises(ValidityError, match="does not support compressibility") as steady:
+        vt.analyze(ac, cond, vt.SolverSettings(solver_type="panel3d", n_chord=6))
+
+    def unexpected_factorization(self, mat_a):
+        pytest.fail("The panel march factorized the body matrix for positive Mach.")
+
+    monkeypatch.setattr(PanelSolver, "_factorize", unexpected_factorization)
+    with pytest.raises(ValidityError) as march:
+        _march(ac, cond, 6)
+    assert str(march.value) == str(steady.value)
 
 
 def test_unsupported_inputs_and_bad_gust():

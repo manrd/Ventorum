@@ -75,6 +75,54 @@ def test_moving_strip_drag_uses_local_onset_and_circulation(height):
                                rtol=1e-10, atol=1e-13)
 
 
+@pytest.mark.parametrize("height", [None, 0.8])
+def test_profile_drag_in_sideslip_with_roll_yaw_and_translation(height):
+    """Check wind-axis forces [N] and body moments [N m] in a gust."""
+    ac = _wing(table=True)
+    cond = vt.FlightCondition(V_inf=20.0, alpha=0.08, beta=-0.06, h=height)
+    dt = 0.0125
+    time = dt * np.arange(4)
+    roll_rate, yaw_rate = 0.35, -0.25  # rad/s
+    motion = dict(roll=0.05 + roll_rate * time, yaw=-0.09 + yaw_rate * time,
+                  x=-2.0 * time, y=0.8 * time, z=0.5 * time)
+    kw = dict(motion=motion, gust=_gust, n_steps=3, dt=dt, store="strengths")
+    off = vt.time_response(ac, cond, _SETTINGS, **kw)
+    on = vt.time_response(ac, cond, _SETTINGS, profile_drag=True, **kw)
+    for key in ("gamma_bound", "gamma_wake", "wake_corners"):
+        np.testing.assert_array_equal(getattr(on, key), getattr(off, key))
+
+    # Translation follows the mean wind. Roll acts about the yawed forward axis.
+    aft = freestream_direction(cond.alpha, cond.beta)
+    lift = lift_direction(cond.alpha)
+    right = side_direction(cond.alpha, cond.beta)
+    velocity = -2.0 * aft + 0.8 * right + 0.5 * lift
+    roll, yaw = motion["roll"][-1], motion["yaw"][-1]
+    cr, sr = np.cos(roll), np.sin(roll)
+    cy, sy = np.cos(yaw), np.sin(yaw)
+    rx = np.array([[1, 0, 0], [0, cr, sr], [0, -sr, cr]])
+    rz = np.array([[cy, sy, 0], [-sy, cy, 0], [0, 0, 1]])
+    omega = -roll_rate * rz[:, 0] - np.array([0, 0, yaw_rate])
+    lattice = off.base.details["lattice"]
+    arm = (lattice.qc_mid - ac.ref_point) @ (rz @ rx).T
+    points = ac.ref_point + velocity * time[-1] + arm
+    onset = cond.V_inf * aft + _gust(points, time[-1]) - velocity - np.cross(omega, arm)
+
+    speed = np.linalg.norm(onset, axis=1)
+    gamma = off.gamma_bound.reshape(-1, lattice.n_chord)[:, -1]
+    alpha = lattice.alpha_L0 + 2 * gamma / (lattice.a0 * speed * lattice.chord)
+    cd = ac.surfaces[0].sections[0].airfoil.Cd(alpha)
+    area = lattice.width * lattice.chord
+    forces = (0.5 * cond.rho * speed * area * cd)[:, None] * onset
+    q = 0.5 * cond.rho * cond.V_inf**2
+    force = forces.sum(axis=0) / (q * on.S_ref)
+    mx, my, mz = np.cross(arm, forces).sum(axis=0) / (q * on.S_ref)
+    expected = [force @ lift, force @ aft, force @ right, -mx / on.b_ref, my / on.c_ref, -mz / on.b_ref]
+    actual = [getattr(on, key)[-1] - getattr(off, key)[-1] for key in _COEFFS]
+    np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-14)
+    np.testing.assert_allclose(on.strip_cl[-1] - off.strip_cl[-1], forces @ lift / (q * area),
+                               rtol=1e-12, atol=1e-14)
+
+
 @pytest.mark.parametrize("wake", ["impulsive", "steady"])
 @pytest.mark.parametrize("height", [None, 0.8])
 def test_profile_trim_is_independent_of_reference(wake, height):

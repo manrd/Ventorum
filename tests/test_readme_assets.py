@@ -1,6 +1,7 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
 """Check the front-page assets without tools, a GPU, or network access."""
 
+import inspect
 import json
 import re
 import runpy
@@ -141,6 +142,25 @@ def test_failed_timing_does_not_publish_a_sample(fail_warmup):
 
     with pytest.raises(RuntimeError, match="failed"):
         checked_samples(failed_run, (), repeats=1)
+
+
+def test_readme_distinguishes_stored_and_current_glauert_references():
+    """Check the V2 reference in the figure separately from the current default."""
+    from ventorum.reference import glauert_monoplane
+
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    caption = text.split("](docs/_static/readme/verification.png)", 1)[1].split("## ", 1)[0]
+    terms = re.search(r"stored V2 reference uses (\d+) odd terms", caption)
+    assert terms
+    current = inspect.signature(glauert_monoplane).parameters["n_terms"].default
+    assert f"current default of {current} odd terms" in caption
+    data = json.loads((ASSETS / "data/verification.json").read_text(encoding="utf-8"))
+    rows = [row for row in data["rows"] if row["reference"] == "glauert"]
+    assert rows
+    for row in rows:
+        reference = glauert_monoplane(row["AR"], row["taper"], n_terms=int(terms[1]))
+        np.testing.assert_allclose(reference, [row["slope_reference_per_rad"], row["e_reference"]],
+                                   rtol=1e-12, atol=1e-14)
 
 
 def test_public_measurements_are_complete_and_consistent():

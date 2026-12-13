@@ -102,6 +102,7 @@ from ventorum.core.trust import (
     PANEL3D_ROOT_SCALE_WARNING,
     evaluate_aerodynamic_trust,
     panel3d_convergence_notes,
+    panel3d_swept_nose_notes,
 )
 from ventorum.geometry.lattice import (
     _AirfoilBlender,
@@ -2230,9 +2231,9 @@ class PanelMethodSolver(BaseSolver):
                             solver._full_mesh.nodes, gnd.normal, gnd.offset,
                         )
             results: list[SolverResult] = []
-            # Measured mesh-convergence limits (notes, no penalty): the chordwise
-            # bias of the method and a dihedral break inside a surface.
+            # Mesh convergence and local pressure limits give notes without a penalty.
             convergence_notes = panel3d_convergence_notes(ac.surfaces, int(n_chord))
+            convergence_notes.extend(panel3d_swept_nose_notes(ac.surfaces, mesh, section_coords_by_surface))
             if solver.wake_length < _WARN_WAKE_SPANS * span:
                 convergence_notes.append(
                     f"The wake length ({solver.wake_length:g} m) is below {_WARN_WAKE_SPANS:g} spans "

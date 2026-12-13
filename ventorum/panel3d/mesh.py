@@ -131,6 +131,12 @@ Published sources
 * Ladson, C. L., Brooks, C. W., Hill, A. S. and Sproles, D. W., 1996,
   Computer Program To Obtain Ordinates for NACA Airfoils, NASA TM-4741
   (closed trailing edge of the NACA 4-digit thickness law).
+* Heletkanycz, A., Coder, J. and Thurman, C., 2025, Airfoil Parameterization
+  using an Improved Class-Shape Transformation and Chebyshev Polynomials,
+  VFS Forum 81, equation 10 (square-root coordinate at a rounded nose).
+* Fritsch, F. N. and Carlson, R. E., 1980, Monotone Piecewise Cubic
+  Interpolation, SIAM Journal on Numerical Analysis 17, pp. 238-246
+  (bounds on the derivatives of a cubic Hermite interpolant).
 * Maskew, B., 1987, Program VSAERO Theory Document, NASA CR-4023,
   sections 2.2 and 3.1.4 (the Kutta condition is implied by the wake
   doublet; any panel edge may shed a wake and the user chooses a
@@ -229,6 +235,7 @@ __all__ = [
     "combine_wake_cp_frac",
     "mesh_aircraft",
     "mesh_lifting_surface",
+    "section_nose_radius",
 ]
 
 #: Trailing-edge gap over local chord below which the edge counts as sharp.
@@ -242,6 +249,12 @@ _CTRL_TOL = 1e-9
 _NODE_MERGE_REL = 1e-9
 #: Parameter tolerance [-] of segment crossings in the side closure.
 _PARAM_TOL = 1e-9
+#: Smallest change of the secant slope dy/dx [-] at a section corner. A
+#: Ventorum choice: about 0.6 deg. On NACA 4412 with 41 uniform points the
+#: smooth inflection of the lower side gives a change below 0.006.
+_MIN_CORNER_TURN = 1e-2
+#: Distance aft of the nose [chord units] for the nose radius estimate.
+_NOSE_RADIUS_STEP = 1e-3
 #: Half-mesh root edges: |y| below this fraction of the mesh size [-].
 _Y_ROOT_REL = 1e-9
 #: Outward: component volume above this fraction of its size cubed [-].
@@ -418,10 +431,121 @@ def _split_selig(coords: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return a[: i_le + 1][::-1], a[i_le:]
 
 
-def _resample_section(coords: np.ndarray, x_target: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Resample one section to the target x stations; interpolate y on x per surface."""
+def _resample_section_linear(coords: np.ndarray, x_target: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Interpolate the polygon in x/c [-] for comparisons and vertical edges."""
     up, lo = _split_selig(coords)
     return np.interp(x_target, up[:, 0], up[:, 1]), np.interp(x_target, lo[:, 0], lo[:, 1])
+
+
+def _section_side(side: np.ndarray, target: np.ndarray) -> np.ndarray:
+    """Interpolate one side from the nose to the trailing edge in chord units.
+
+    Heletkanycz, Coder and Thurman (2025, equation 10) use a square-root
+    coordinate at the nose. Use its magnitude on each side. A wedge has
+    a finite slope in x. Keep x when a line in x predicts the first
+    ordinate more closely than a line in the square-root coordinate.
+    Split at sharp turns, including two successive corners. The control
+    builder adds its hinge after this step.
+    """
+    from scipy.interpolate import CubicHermiteSpline, CubicSpline
+
+    x, y = side.T
+    if len(x) < 4:
+        return np.interp(target, x, y)
+    fraction = (x[1] - x[0]) / (x[2] - x[0])
+    dy = y[1] - y[0]
+    span = y[2] - y[0]
+    rounded = abs(dy - np.sqrt(fraction) * span) < abs(dy - fraction * span)
+    if rounded:
+        # A wedge with a turn at the first knot can pass the radius test.
+        # Check for a straight face in x after one or two turns.
+        slopes = np.diff(y[1:5]) / np.diff(x[1:5])
+        rounded = not np.any(np.abs(np.diff(slopes)) <= 1e-12)
+    t = np.sqrt(x - x[0]) if rounded else x
+    q = np.clip(target, x[0], x[-1])
+    if rounded:
+        q = np.sqrt(q - x[0])
+
+    # Compare a turn with its neighbours, or a pair with the two
+    # outside neighbours. At an end only one neighbour is available.
+    # A cut also needs a change of the secant slope dy/dx above
+    # _MIN_CORNER_TURN. Near an inflection the neighbours are almost
+    # straight, and a small smooth turn can pass the ratio test.
+    turn = np.abs(np.diff(np.diff(y) / np.diff(x))) > _MIN_CORNER_TURN
+    curvature = np.abs(np.diff(np.diff(y) / np.diff(t))) / (t[2:] - t[:-2])
+    nearby = np.r_[0., curvature, 0.]
+    corners = curvature > 4.0 * np.maximum(np.maximum(nearby[:-2], nearby[2:]), 1e-12)
+    # A sampled minimum x can give a large first difference on a
+    # rounded, cambered side. Keep the smooth nose in that case.
+    if rounded:
+        corners[0] = False
+    if len(curvature) > 2:
+        outside = np.maximum(nearby[:-3], nearby[3:])
+        pairs = np.minimum(curvature[:-1], curvature[1:]) > 4.0 * np.maximum(outside, 1e-12)
+        if rounded:
+            pairs[0] = False
+        corners[:-1] |= pairs
+        corners[1:] |= pairs
+    cuts = np.flatnonzero(corners & turn) + 1
+    limits = np.r_[0, cuts, len(t) - 1]
+    out = np.empty_like(q)
+    for start, end in zip(limits[:-1], limits[1:]):
+        u, z = t[start:end + 1], y[start:end + 1]
+        take = (q >= u[0]) & (q <= u[-1])
+        # Fritsch and Carlson (1980). Both end slopes divided by the
+        # interval secant must lie in [0, 3]. Preserve a shared derivative.
+        slope = CubicSpline(u, z)(u, 1)
+        sec = 3.0 * np.diff(z) / np.diff(u)
+        for sl in (slice(None, -1), slice(1, None)):
+            slope[sl] = np.clip(slope[sl], np.minimum(0., sec), np.maximum(0., sec))
+        out[take] = CubicHermiteSpline(u, z, slope)(q[take])
+    out[q == t[-1]] = y[-1]
+    return out
+
+
+def _resample_section(coords: np.ndarray, x_target: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return shape-preserving upper and lower ordinates at x/c [-].
+
+    Split at the minimum x of the Selig coordinates. Keep the input
+    frame, including any overhang ahead of the nominal nose. A vertical
+    edge or a reversal of x on a side has no single-valued spline. That
+    side keeps the polygon. The other side keeps its fit.
+    """
+    up, lo = _split_selig(coords)
+    return tuple(
+        np.interp(x_target, side[:, 0], side[:, 1]) if np.any(np.diff(side[:, 0]) <= 0.)
+        else _section_side(side, x_target)
+        for side in (up, lo)
+    )
+
+
+def section_nose_radius(coords: np.ndarray) -> float:
+    """Estimate the leading-edge radius of a section from its fitted sides.
+
+    The half thickness of a rounded nose is approximately
+    ``sqrt(2 r dx)`` at a distance ``dx`` aft of the nose. Evaluate the
+    fitted sides (see :func:`_resample_section`) at ``dx`` equal to
+    ``_NOSE_RADIUS_STEP`` aft of the minimum x and solve for ``r``. For
+    NACA 4-digit sections the result is close to ``1.1019 t**2`` (Abbott
+    and von Doenhoff, 1959, Theory of Wing Sections, section 6.4). A
+    sharp nose gives a small radius.
+
+    Parameters
+    ----------
+    coords : numpy.ndarray
+        Section coordinates in Selig order with shape (N, 2), in chord
+        units [-].
+
+    Returns
+    -------
+    float
+        Leading-edge radius in chord units [-].
+    """
+    up, _ = _split_selig(coords)
+    dx = _NOSE_RADIUS_STEP
+    yu, yl = _resample_section(coords, np.array([up[0, 0] + dx]))
+    half = 0.5 * float(yu[0] - yl[0])
+    return half * half / (2.0 * dx)
 
 
 def _rotate_vecs(v: np.ndarray, axis: np.ndarray, angle: np.ndarray | float) -> np.ndarray:

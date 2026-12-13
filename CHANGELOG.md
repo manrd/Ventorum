@@ -10,6 +10,7 @@ a minor version can change a public interface.
 
 ### Performance
 
+- The yaw-damping numbers of the documentation solve both lattice parities in one batch and the panel cases in one batch per mesh (fewer factorizations; same numbers to round-off).
 - Vectorize 3D panel mesh bookkeeping and strip maps. At 1584 full-wing panels,
   mesh construction falls from 11.124 ms to 4.467 ms (2.49x);
   strip mapping falls from 6.561 ms to 1.835 ms (3.58x).
@@ -76,6 +77,7 @@ a minor version can change a public interface.
 - Report completed frequencies and time steps of long unsteady solves through a callback or a flushed line on stderr (`progress=`).
 - Show a trailing-edge panel to wake row length ratio outside [0.8, 1.25] in the trust warnings of unsteady results.
 
+- `AirfoilShape.problems()` gives advisory notes for irregular leading-edge spacing, curvature sign changes and slope jumps, a reversal of x near the nose (in the surface-order note), and local oscillation of the mean line (with its ratio to the limit), so a bad coordinate file is seen before a polar sweep.
 - Add optional elliptic bodies to aircraft geometry, copies and JSON.
   The new `ventorum.bodies` package computes isolated loads, ground clearance
   and geometry inputs for parasite drag. Solver totals still cover the lifting
@@ -103,6 +105,8 @@ a minor version can change a public interface.
 
 ### Changed
 
+- The 3D panel mesh fits each section side with a monotone cubic Hermite curve through the input points (square-root coordinate near the nose, split at corners and slope breaks) instead of straight segments, so a sparsely sampled section no longer gives a flat, badly shaped nose. On a 45 deg swept AR 5 NACA 0012 wing at 10 deg the first lower root Cp with a 25-point section was -11.0 and is now 0.54, the value of the analytic section; 21, 25 and 161 input points give the same loads to about 1e-5. Panel results of curved sections change between input knots; the changed stored values are listed in the tests.
+- The swept-leading-edge note of the 3D panel method appears only when, on a symmetric surface, the leading edge moves aft by more than 5 root nose radii across half of the root strip (for example wide uniform root strips). Wide root strips can give a false suction peak on the first root nose panels. A side of a section with a reversal of x keeps the polygon, and the other side keeps its fit. A small smooth turn near an inflection is no longer a corner.
 - Smooth the spanwise station shifts at chordwise vortex-lattice controls.
   Use the area mean of the sealed join for the control point and its normal.
   This reduces changes in lift and hinge moment between nearby strip counts.
@@ -161,12 +165,19 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The GPU nonlinear lifting line uses the circulation lift and slope of a polar that has both lift definitions, as the CPU does; it used the pressure lift (1.6 % lower CL on the test wing).
+- The free-flight trim moment is transferred to the centre of gravity with the near-field drag in all cases, so it no longer depends on the aircraft reference point when profile drag is off.
+- A linear section next to a tabulated section gives its analytic lift to both the pressure and the circulation channel, so the blend keeps the circulation curve.
+- The private unsteady 3D panel stepper refuses a positive Mach number before the factorization, as the steady panel solver does.
+- The two-variable viscous lattice coupling uses the clean control points for the second mode in both the section and the lattice, after Mukherjee and Gopalarathnam (2006); on flapped strips the lattice used the turned points, which added an onset change with no matching section term. The section chord at the control station is the projection of the clean edge vectors on the strip chord axis, so the linear identity holds to round-off on twisted wings (it held to about 1e-4).
 - Continue installation with Numba and numpy if compiler setup or the Cython kernel build fails.
 - Add the repository root to the pytest search path so tests can import `validation` from another folder.
 - Probe XFOIL before the runner and agent integration tests. Report missing or unusable polars with the XFOIL output.
 - A ground-effect sweep refuses the 3D panel and Fourier solvers before it starts, with the same message as a single case (it returned NaN with the message in its errors).
 - The viscous lattice coupling projects each strip section at its control station with one chord scale. On swept wings with non-uniform spanwise spacing the vortex and the control point were projected at different span fractions, which added a false chordwise offset and changed the section slope (up to 0.64 per rad on a 45 deg swept cosine mesh). Unswept and uniform meshes do not change.
 - The control schema gives `hinge_x_c` an exclusive maximum of 1, as the parser requires.
+- Each trim record in `surface_deflections` gives the zero-based `control_index` of the control in its surface. Two controls with the same name on one surface of the Python interface then give records that can be told apart.
+- The 3D panel theory manual and the compressibility page state the current GCI range and Mach limits.
 - Use both mesh changes for numerical error bars above the formal order of
   two. Give no interval when the three mesh values oscillate.
 - Use 400 odd terms in Glauert's monoplane reference to resolve the printed
