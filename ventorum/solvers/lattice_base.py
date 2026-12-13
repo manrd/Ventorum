@@ -55,7 +55,13 @@ from ventorum.core.trust import (
     trailing_edge_clearance,
 )
 from ventorum.geometry import lattice_cache
-from ventorum.geometry.lattice import VortexLattice, _check_lattice_size, build_lattice
+from ventorum.geometry.lattice import (
+    FITTED_GROUND_PANEL_MAX,
+    VortexLattice,
+    _check_lattice_size,
+    build_lattice,
+    fitted_panel_growth,
+)
 from ventorum.solvers.base import BaseSolver
 from ventorum.utils.parallel import solve_threads
 from ventorum.utils.validation import (
@@ -545,6 +551,15 @@ class LatticeSolver(BaseSolver):
         ))
         # The memory limit can be lower now than when the lattice was cached.
         _check_dense_matrix_size(lattice.n_panels)
+        if ground is not None or condition.h is not None:
+            # The ground clearance rule uses the base grid. A fitted hinge
+            # row can make a chord panel longer than the gap allows.
+            growth = fitted_panel_growth(lattice, chord_spacing)
+            if growth > FITTED_GROUND_PANEL_MAX:
+                warnings.warn(
+                    f"In ground effect, a fitted chord panel is {growth:.3g} times the longest base panel "
+                    f"(n_chord = {lattice.n_chord}). The chordwise count of the ground clearance rule does "
+                    "not include this. Use a larger n_chord.", RuntimeWarning, stacklevel=3)
         return lattice
 
     # ------------------------------------------------------------------ solve

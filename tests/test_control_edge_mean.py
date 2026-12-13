@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 import ventorum as vt
+from ventorum.core.errors import InputError
 from ventorum import gpu
 from ventorum.aero.hinge import _bound_forces, _hinge_line
 from ventorum.geometry import lattice, undeformed_nodes
@@ -136,12 +137,16 @@ def test_blocked_snap_with_another_hinge():
     section = wing.sections[0]
     wing.sections.insert(1, replace(section, y_frac=0.399, airfoil=replace(section.airfoil, name="break")))
     wing.controls.append(vt.ControlSurface("outer", 0.4, 1.0, 0.75, 0.0))
+    # Rows 0.05 chord apart are too close on four panels of 0.25 chord.
+    with pytest.raises(InputError, match="'flap'.*'outer'.*Use n_chord = 5 or more"):
+        vt.VortexLatticeSolver().solve(ac, vt.FlightCondition(V_inf=30.0, alpha=0.04), st)
+    st.n_chord = 5
     res = vt.VortexLatticeSolver().solve(ac, vt.FlightCondition(V_inf=30.0, alpha=0.04), st)
     notes = res.details["lattice"].mesh_warnings
     assert not any("no node at its hinge" in note for note in notes)
     assert vt.hinge_moments(res)[0].S_f == pytest.approx((0.4 - 0.1) * 4 * 0.3, abs=1e-14)
     lat = res.details["lattice"]
-    nodes = np.cumsum(lat.panel_length.reshape(-1, 4), axis=1) / lat.chord[:, None]
+    nodes = np.cumsum(lat.panel_length.reshape(-1, 5), axis=1) / lat.chord[:, None]
     cut = nodes[np.isclose(lat.le_left[:, 1], 0.399 * 4)]
     assert len(cut) == 1
     for h in (0.7, 0.75):

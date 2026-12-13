@@ -87,7 +87,7 @@ def test_unmodified_grid_bits(monkeypatch, spacing, control):
     assert "strip_xi" not in actual.geom_cache.get("flap_field", {})
     np.testing.assert_array_equal(_recover_xi(actual, ac), np.tile(lattice._chordwise_fractions(8, spacing), (16, 1)))
 
-    def original_grid(xi, surf, lines, node_eta, *args):
+    def original_grid(xi, surf, controls, lines, node_eta, *args, **kwargs):
         return [xi] * (len(node_eta) - 1)
 
     monkeypatch.setattr(lattice, "_hinge_grids", original_grid)
@@ -206,17 +206,105 @@ def test_one_strip_join_keeps_the_common_last_panel():
     np.testing.assert_allclose(edges[:, -1], 0.875, rtol=0, atol=1e-14)
 
 
-def test_close_hinges_report_an_incompatible_common_leg():
-    """One node cannot connect the two chains at the clean edge."""
-    controls = [vt.ControlSurface("inner", 0, 0.25, 0.70), vt.ControlSurface("outer", 0.25, 0.5, 0.71)]
-    with pytest.warns(RuntimeWarning, match="more than one intermediate node"):
-        mesh = _mesh(_wing("2412", controls), 8, "uniform")
-    assert any("legs do not coincide" in note for note in mesh.mesh_warnings)
-    edges = _edges(mesh)
-    for c in controls:
-        selected = (abs(mesh.eta) >= c.eta_start) & (abs(mesh.eta) <= c.eta_end)
-        assert selected.any()
-        assert np.all(np.min(abs(edges[selected] - c.hinge_x_c), axis=1) < 1e-14)
+def _roll_case(n_span):
+    """Return dCl/d(aileron) [1/rad] and the lattice of a flap and an aileron with close hinges."""
+    wing = vt.LiftingSurface(
+        name="wing", semi_span=9.9, dihedral=np.radians(3), incidence=np.radians(2.5),
+        sections=[vt.WingSection(e, 1.98, shape="4415") for e in (0, 1)],
+        controls=[vt.ControlSurface("flap", 0.12, 0.65, 0.70, np.radians(5)),
+                  vt.ControlSurface("aileron", 0.70, 0.95, 0.72, np.radians(2), symmetric=False)],
+    )
+    ac = vt.Aircraft(surfaces=[wing])
+    settings = vt.SolverSettings(n_panels=n_span, n_chord=8, spacing="uniform", use_symmetry=False)
+    condition = vt.FlightCondition(V_inf=75.0, alpha=np.radians(2))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        base = vt.analyze(ac, condition, settings)
+        ac.set_deflection("aileron", np.radians(2.5))
+        moved = vt.analyze(ac, condition, settings)
+    return (moved.totals.Cl - base.totals.Cl) / np.radians(0.5), base.details["lattice"]
+
+
+@pytest.mark.slow
+def test_close_hinges_keep_coincident_legs():
+    """Each flap strip moves one node, so its legs share nodes with the clean strips."""
+    slopes = []
+    for n_span in (20, 40, 80):
+        slope, lat = _roll_case(n_span)
+        assert not any("do not coincide" in note for note in lat.mesh_warnings)
+        assert "leg_mid_frac" in lat.geom_cache
+        edges = _edges(lat)
+        # Each strip has at most one row off the base grid.
+        off = np.min(abs(edges[:, :, None] - np.linspace(0, 1, 9)[None, None, 1:-1]), axis=2) > 1e-14
+        assert np.all(off.sum(axis=1) <= 1)
+        slopes.append(slope)
+    steps = abs(np.diff(slopes))
+    # The roll derivative converges with the span count (it grew without limit
+    # when the flap strips used one common grid of the stations 0.70, 0.71, 0.72).
+    assert steps[1] < steps[0], slopes
+    assert np.ptp(slopes) <= 0.03 * abs(slopes[-1]), slopes
+
+
+def _winglet_case(h, shape):
+    wing = vt.LiftingSurface(name="wing", semi_span=4.0, controls=[vt.ControlSurface("flap", 0, 1, h, 0.0)],
+                             sections=[vt.WingSection(e, 1.0, shape=shape) for e in (0, 1)])
+    winglet = vt.LiftingSurface(name="winglet", semi_span=0.8, position=np.array([0.0, 4.0, 0.0]),
+                                dihedral=np.radians(80), is_symmetric=False,
+                                sections=[vt.WingSection(e, 1.0, shape=shape) for e in (0, 1)])
+    return vt.Aircraft(surfaces=[wing, winglet, winglet.mirrored()])
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("shape,limit", [(None, 0.001), ("2412", 0.006)])
+def test_flap_at_a_surface_joint_moves_one_node(shape, limit):
+    """The undeflected CL [-] at a winglet joint converges like the aligned grid."""
+    assert lattice._joined_surface_ends(_winglet_case(0.7, shape).surfaces) == [True, True, True]
+    cl = {}
+    for h in (0.70, 0.75):
+        cl[h] = []
+        for n_span in (16, 32, 64):
+            lattice_cache.clear()
+            settings = vt.SolverSettings(n_panels=n_span, n_chord=8, chord_spacing="uniform", spacing="uniform")
+            result = vt.VortexLatticeSolver().solve(_winglet_case(h, shape), vt.FlightCondition(V_inf=30.0, alpha=0.05),
+                                                    settings)
+            cl[h].append(result.totals.CL)
+            if h == 0.70:
+                edges = _edges(result.details["lattice"])
+                wing = result.details["lattice"].strip_surface == 0
+                np.testing.assert_allclose(edges[wing][:, 5], 0.70, rtol=0, atol=1e-14)
+                np.testing.assert_array_equal(np.delete(edges[wing], 5, axis=1),
+                                              np.tile(np.delete(np.linspace(0, 1, 9)[1:-1], 5), (wing.sum(), 1)))
+    for values in cl.values():
+        steps = abs(np.diff(values))
+        assert steps[1] < steps[0], values
+    # A common remapped grid moved CL by 0.4 % (flat) and 1 % (camber) at 64 strips.
+    difference = abs(np.array(cl[0.70]) - np.array(cl[0.75])) / abs(np.array(cl[0.75]))
+    assert np.all(difference < limit), difference
+
+
+def test_short_and_spanwise_panel_warnings():
+    """A hinge in the last base panel gives a short panel and a spanwise length jump."""
+    ac = _wing(None, [vt.ControlSurface("flap", 0.5, 1, 0.99)])
+    lattice_cache.clear()
+    with pytest.warns(RuntimeWarning) as caught:
+        lat = lattice.build_lattice(ac, vt.SolverSettings(n_panels=8), n_chord=4, chord_spacing="uniform")
+    texts = [str(w.message) for w in caught]
+    assert any("fitted chord panel has 0.04 times its base length" in m for m in texts), texts
+    assert any("changes its length by a factor of 25" in m for m in texts), texts
+    assert sum("fitted chord panel" in m or "factor of" in m for m in lat.mesh_warnings) == 2
+
+
+def test_long_fitted_panel_in_ground_effect_warns():
+    """The ground clearance count does not see a fitted panel of 1.92 base lengths."""
+    ac = _wing(None, [vt.ControlSurface("flap", 0.5, 1, 0.99, 0.05)])
+    settings = vt.SolverSettings(n_panels=8, n_chord=8, chord_spacing="uniform")
+    solver = vt.VortexLatticeSolver()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        solver.solve(ac, vt.FlightCondition(V_inf=30.0, alpha=0.05), settings)
+    assert not any("In ground effect" in str(w.message) for w in caught)
+    with pytest.warns(RuntimeWarning, match="In ground effect, a fitted chord panel is 1.92 times"):
+        solver.solve(ac, vt.FlightCondition(V_inf=30.0, alpha=0.05, h=0.5), settings)
 
 
 def test_coarse_seal_keeps_the_physical_hinges():

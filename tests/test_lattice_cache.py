@@ -273,7 +273,7 @@ def test_mesh_warnings_on_every_solve(shape, hinge, n_chord, text):
         name="w", semi_span=4.0,
         sections=[vt.WingSection(y_frac=e, chord=1.0, shape=shape) for e in (0.0, 1.0)],
         controls=[vt.ControlSurface("flap", 0.0, 0.5, hinge, np.radians(10.0)),
-                  vt.ControlSurface("outer", 0.5, 1.0, 0.75)],
+                  vt.ControlSurface("outer", 0.5, 1.0, 0.95)],
     )
     settings = vt.SolverSettings(n_panels=32, n_chord=n_chord, spacing="uniform")
     for alpha in (2.0, 3.0, 2.0):

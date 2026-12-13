@@ -167,7 +167,18 @@ change length. This keeps the other bound points coincident at the
 clean edge and limits the changes to the common leg chain. The nearest
 interior node always has the hinge between its neighbours.
 
-Use one set of fixed stations for contiguous flap strips when possible.
+A set of contiguous flap strips meets another grid when it ends at a
+clean strip, when its controls do not cover the full span, or when its
+surface has a joint with another surface (an end section of one surface
+on a section of the other, within 1 % of the end chord). If such a set
+has more than one hinge station, fit each strip on its own. A strip
+with one hinge moves one node, as above. The legs at each strip edge
+then share their nodes with the legs of the neighbour strip. A common
+grid through such a set moves all rows. On a cambered section the legs
+at its edge then do not coincide, and the leg forces do not converge
+with the spanwise mesh.
+
+Otherwise use one set of fixed stations for contiguous flap strips when possible.
 Include the hinges of the controls, their side joins and the stored
 stations of the section shapes. When the grid needs a change, also
 include the fixed edge hinges of the transition seal if they fit.
@@ -181,11 +192,26 @@ in span fraction from the nearest fixed join strip centre divided by
 the greatest such distance in this group of free strips. This gives
 zero slope at both ends. Keep all required physical hinges fixed.
 
-If the common grid cannot hold the physical hinges, use the stations
-of each strip separately. A strip needs one interior edge per distinct
-physical hinge. A smaller count gives `InputError`. If the extra seal
-station does not fit, the lattice gives a warning and retains the
-local hinge for rotation. The [control model](control_surfaces.md)
+If the common grid cannot hold the physical hinges, or two of its
+stations are too close (see below), use the stations of each strip
+separately. A strip needs one interior edge per distinct physical
+hinge. A smaller count gives `InputError`. If the extra seal station
+does not fit, the lattice gives a warning and retains the local hinge
+for rotation. A seal station closer than `HINGE_MIN_SPACING_FRACTION`
+(0.25) times the base panel length to a hinge is not fitted.
+
+Two hinge rows on one strip must be at least `HINGE_MIN_SPACING_FRACTION`
+(0.25) times the local base panel length apart. A closer pair gives
+`InputError`. The message names both controls (or the control and the
+section hinge) and gives the smallest `n_chord` that resolves them. The
+lattice does not change the requested mesh. The lattice warns when a
+fitted panel is shorter than `FITTED_PANEL_MIN_FRACTION` (0.25) times
+its base length, or when one panel row changes its length by more than
+`FITTED_SPAN_RATIO_MAX` (4) between adjacent strips. In ground effect
+the solver warns when the longest fitted panel exceeds
+`FITTED_GROUND_PANEL_MAX` (1.25) times the longest base panel, because
+the ground clearance count uses the base grid. These four limits are
+Ventorum mesh settings with no published source. The [control model](control_surfaces.md)
 defines the seal. The unsteady control rig and the adjoint use the
 exact fractions of the steady lattice.
 

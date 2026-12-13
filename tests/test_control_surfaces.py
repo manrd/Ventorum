@@ -568,14 +568,18 @@ def test_hinge_grid_on_control_strips_only():
             p_len = lat.panel_length[s * 4 + k]
             assert abs(p_len - 0.25) <= 1e-12, f"Non-control strip {s} k={k} panel length {p_len} != 0.25"
 
-    # A short flap still gets one panel.
+    # A short flap still gets one panel. Its length is 0.06 of the base
+    # panel, so the lattice warns about the short fitted panel.
     wing2 = vt.LiftingSurface(
         semi_span=5.0,
         sections=[vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)],
         controls=[vt.ControlSurface(name="flap", eta_start=0.0, eta_end=1.0, hinge_x_c=0.97)],
         n_panels=8,
     )
-    lat2 = vt.build_lattice(vt.Aircraft(surfaces=[wing2]), n_chord=2)
+    lattice_cache.clear()
+    with pytest.warns(RuntimeWarning, match="fitted chord panel has 0.06 times its base length"):
+        lat2 = vt.build_lattice(vt.Aircraft(surfaces=[wing2]), n_chord=2)
+    assert any("fitted chord panel" in note for note in lat2.mesh_warnings)
     assert lat2.control_info[0]["hinge_x_c_eff"] == 0.97
     np.testing.assert_allclose(lat2.panel_length[1::2], 0.03, rtol=0, atol=1e-15)
 
