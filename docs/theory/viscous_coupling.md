@@ -14,7 +14,9 @@ Both methods operate without altering the underlying linear matrix factorization
 
 Linear potential-flow methods predict linear lift curves and neglect boundary-layer thickening, separation and stall. The viscous alpha-correction method (V1) couples the vortex-lattice method, the linear lifting line or the 3D panel method (`model="panel3d"`, which matches the pressure-integrated lift of each strip; see the detailed page, section *Thick-surface panel coupling*) with tabulated or analytical 2D section polars (Tseng and Lan, 1988; van Dam, Vander Kam and Paris, 2001; Gallay and Laurendeau, 2015; Mukherjee and Gopalarathnam, 2006). The detailed page is [Viscous alpha-correction coupling](viscous_alpha_correction.md); this section gives the model.
 
-Each spanwise strip $j$ gets one correction angle $\delta_j$ [rad]. The correction changes only the right-hand side of the strip (a uniform change of its angle of attack); the influence matrix does not change.
+By default, each spanwise strip $j$ gets one correction angle $\delta_j$ [rad].
+The correction changes only the right-hand side of the strip through a
+uniform change of its angle of attack. The influence matrix stays fixed.
 
 ### Inviscid strip response
 
@@ -64,6 +66,31 @@ With $\partial \alpha_{v,j}/\partial \delta_k = -D_{jk}/a_j + \delta_{jk}$, the 
 ```{math}
 J = \frac{\partial \mathbf{r}}{\partial \boldsymbol{\delta}} = -\left(I - M \operatorname{diag}(a)^{-1}\right) D - M.
 ```
+
+### Two-variable vortex-lattice coupling
+
+With at least two panels along the chord and moment data on every
+strip, `decambering="two_variable"` adds a linear change of camber
+slope to the uniform turn. Both changes enter the section angle.
+Mukherjee and Gopalarathnam (2006) match a lift and a moment for
+each strip. A free tip must unload. A constant 2D moment imposed
+directly on the 3D tip strip can require a turn that grows with
+mesh refinement.
+
+Ventorum uses the moment correction of Stadlberger (2016) with its
+own lift-equivalent section angle. It adds the wing moment minus the
+expected 2D moment to the polar target. This gives the simultaneous
+residuals
+
+$$r_l=C_{l,\mathrm{wing}}-C_{l,\mathrm{target}},\qquad
+r_m=C_{m,\mathrm{expected}}-C_{m,\mathrm{target}}.$$
+
+The expected moment comes from the same 2D discrete section at the
+wing strip lift and the current camber. The targets include the mesh
+flap offsets. Both equations apply through the last strip. The wing
+moment comes from the vortex forces alone. See
+[Finite-wing moment and free tips](viscous_alpha_correction.md#finite-wing-moment-and-free-tips)
+for the Jacobian, result fields and limits.
 
 ### Numerical safeguards and continuation
 
@@ -218,6 +245,7 @@ This estimate provides conceptual design drag levels and cross-checks profile-dr
 
 The methods in this chapter are verified by tests in the test suite:
 - Alpha-correction coupling (inviscid limit, lifting-line slope, flaps, branches, factorization count, profile drag): `tests/test_alpha_correction.py`.
+- `tests/test_viscous_decambering.py` checks the two moment definitions, free-tip unloading and spanwise mesh convergence.
 - Parasite drag relations and form factors: `tests/test_parasite_drag.py`.
 
 ## References
@@ -230,6 +258,8 @@ The methods in this chapter are verified by tests in the test suite:
 - S. F. Hoerner, *Fluid-Dynamic Drag: Practical Information on Aerodynamic Drag and Hydrodynamic Resistance*, Published by the Author, Midland Park, NJ, 1965.
 - R. Mukherjee and A. Gopalarathnam, "Poststall Prediction of Multiple-Lifting-Surface Configurations Using a Decambering Approach", *Journal of Aircraft*, Vol. 43, No. 3, 2006, pp. 660-668.
 - D. P. Raymer, *Aircraft Design: A Conceptual Approach*, 6th ed., AIAA Education Series, Reston, VA, 2018.
+- K. Stadlberger, [Modelling and Performance Aspects of Coandă Flap Systems](https://mediatum.ub.tum.de/doc/1307255/1307255.pdf#page=81), Technical University of Munich, 2016, Sec. 3.5.2.
+- E. O. Tuck, [Some accurate solutions of the lifting surface integral equation](https://doi.org/10.1017/S0334270000009097), *J. Austral. Math. Soc. Ser. B* 35, 1993, pp. 127-144.
 - H. Schlichting and K. Gersten, *Boundary-Layer Theory*, 9th ed., Springer-Verlag, Berlin, 2017.
 - E. Torenbeek, *Synthesis of Subsonic Airplane Design*, Delft University Press, Kluwer Academic Publishers, Dordrecht, 1982.
 - J. B. Tseng and C. E. Lan, NASA TP-2828, 1988 (alpha-reduction coupling of a vortex lattice with section data).

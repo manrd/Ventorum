@@ -13,8 +13,10 @@ attack: the onset turns about the span axis ``n x c`` of the strip, in
 the plane of its 2D section).
 For a vortex lattice with at least two panels along the chord,
 two-variable decambering also matches the quarter-chord moment
-(Mukherjee and Gopalarathnam 2006). It uses a linear camber slope
-(Glauert 1926) as the second mode.
+of the equivalent section (Mukherjee and Gopalarathnam 2006, with
+the moment correction of Stadlberger 2016). It uses a linear camber
+slope (Glauert 1926) as the second mode. The finite wing keeps its
+own chordwise loading and can unload at a free tip (Tuck 1993).
 The lattice and the zero-lift shift use the same slope at the clean
 control point of each panel (Mukherjee and Gopalarathnam 2006, Eq. 12).
 The system matrix does not change, so its LU factorization is reused in
@@ -115,6 +117,11 @@ References
   Journal of Aircraft 43(3), 2006, pp. 660-668.
 * R. Mukherjee, A. Gopalarathnam and S. Kim, AIAA Paper 2003-1097,
   Eq. 10 and the single-variable rule for methods without section moments.
+* K. Stadlberger, "Modelling and Performance Aspects of Coandă Flap
+  Systems", doctoral thesis, Technical University of Munich, 2016,
+  Sec. 3.5.2, Eqs. 3.55 to 3.58 (finite-wing correction).
+* E. O. Tuck, "Some accurate solutions of the lifting surface integral
+  equation", J. Austral. Math. Soc. Ser. B 35, 1993, pp. 127-144.
 * H. Glauert, "Theoretical Relationships for an Aerofoil with Hinged
   Flap", ARC R&M 1095, 1927 (thin-airfoil flap shift).
 * H. Glauert, "The Elements of Aerofoil and Airscrew Theory", Cambridge
@@ -972,6 +979,7 @@ def _vlm_section_lines(
     with_images: np.ndarray,
     flap_cm: np.ndarray | None = None,
     mode2_shift: np.ndarray | None = None,
+    section_moment: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return the lift slope [1/rad] and zero-lift angle [rad] of each VLM strip section.
 
@@ -990,6 +998,9 @@ def _vlm_section_lines(
     If supplied, fill ``mode2_shift`` with the ratio of the lift responses
     to a linear slope and a uniform turn [-]. Use the same section points
     and images for both modes.
+    If supplied, fill the three columns of ``section_moment`` with the
+    quarter-chord moment at zero lift [-], its slope with lift [-] and
+    its slope with the second mode at fixed lift [1/rad].
 
     Returns
     -------
@@ -1008,6 +1019,7 @@ def _vlm_section_lines(
     a_out = np.empty(len(strips))
     a0_out = np.empty(len(strips))
     clean_out = np.empty(len(strips))
+    second_mode = mode2_shift is not None or section_moment is not None
     # Use the points before the flap turn. The boundary normals supply the turn.
     pa, pb, pc = _clean_section_points(lattice)
     le, chord_at_cp, slope = _control_chords(lattice)
@@ -1050,16 +1062,28 @@ def _vlm_section_lines(
         if on_mean_line:
             nb_c = lattice.normal_bc_clean[pidx]
             rhs.append(np.arctan2(-(nb_c @ cdir), nb_c @ nrm))
-        if mode2_shift is not None:
+        if second_mode:
             # Apply x/c - 1/2 to the unit incidence column.
             rhs.append(0.5 - xp / chord)
         # One factorization for all right-hand sides.
         g = np.linalg.solve(M, np.column_stack(rhs))
         g_alpha, g_theta = g[:, 0].sum(), g[:, 1].sum()
-        if mode2_shift is not None:
-            mode2_shift[i] = g[:, -1].sum() / g_alpha
+        if second_mode:
+            shift = g[:, -1].sum() / g_alpha
+            if mode2_shift is not None:
+                mode2_shift[i] = shift
         a_out[i] = 2.0 * g_alpha / chord
         a0_out[i] = -g_theta / g_alpha
+        if section_moment is not None:
+            # At fixed lift a uniform turn cancels. The second mode
+            # includes the incidence that restores the same lift.
+            arm = -2.0 / chord * (xq / chord - 0.25)
+            moments = arm @ g
+            section_moment[i] = (
+                moments[1] + a0_out[i] * moments[0],
+                moments[0] / a_out[i],
+                shift * moments[0] - moments[-1],
+            )
         if on_mean_line:
             clean_out[i] = -g[:, 2].sum() / g_alpha
         else:
@@ -1522,6 +1546,26 @@ def _two_mode_response(
     return np.r_[cl0, cm0], np.vstack((D, dm))
 
 
+def _section_moment_response(
+    base: np.ndarray, D: np.ndarray, section: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the intercepts [-] and negative derivatives [1/rad] for section matching.
+
+    Adapt the moment correction of Stadlberger (2016, Eqs. 3.55 to
+    3.58) to the lift-equivalent incidence. The finite-wing moment
+    minus the expected 2D moment adds to the polar target. Cancel the
+    wing moment on both sides before the Newton solve. The expected
+    moment is affine in strip lift and the second angle [rad].
+    """
+    zero, slope, turn = section.T
+    n = len(section)
+    cm = zero + slope * base[:n]
+    dm = slope[:, None] * D[:n]
+    i = np.arange(n)
+    dm[i, n + i] -= turn
+    return np.r_[base[:n], cm], np.vstack((D[:n], dm))
+
+
 class _MomentLookup:
     """Read each distinct moment polar once per iteration."""
 
@@ -1655,9 +1699,14 @@ def _solve_condition(
     if model == "vlm":
         flap_cm = np.empty(n_ind) if two_variable else None
         mode2_shift = np.empty(n_ind) if two_variable else None
+        section_moment = np.empty((n_ind, 3)) if two_variable else None
         a_sec, alpha0, alpha0_clean = _vlm_section_lines(
-            lattice, strips, ground, uses_height, flap_cm, mode2_shift,
+            lattice, strips, ground, uses_height, flap_cm, mode2_shift, section_moment,
         )
+        if two_variable:
+            # Keep the actual 3D response for reporting on every branch.
+            wing_cm, wing_dm = base[n_ind:], D[n_ind:]
+            base, D = _section_moment_response(base, D, section_moment)
         if lattice.n_chord == 1:
             # Section mode already includes the Glauert shift in its normal.
             alpha0_ta = alpha0.copy()
@@ -1776,8 +1825,9 @@ def _solve_condition(
         sol = {"delta": delta, "alpha_v": alpha_v, "m": m, "hist": hist, "converged": bool(conv)}
         if two_variable:
             sol["delta2"] = delta[n_ind:]
-            sol["cm"] = base[n_ind:] - D[n_ind:] @ delta
-            sol["cm_target"] = sol["cm"] - r[n_ind:]
+            sol["cm"] = wing_cm - wing_dm @ delta
+            sol["cm_expected"] = base[n_ind:] - D[n_ind:] @ delta
+            sol["cm_target"] = sol["cm_expected"] - r[n_ind:]
             sol["large_turn"] = np.any(_decambering_turn(delta) >= 0.5 * np.pi - 4 * np.finfo(float).eps)
             sol["forward_only"] = forward_only
         return sol
@@ -1885,8 +1935,7 @@ def _solve_condition(
                       if sol["forward_only"] else "The onset turn reached or exceeded 90 deg. ")
             res_notes.append(
                 "Two-variable decambering is outside the small-angle range. " + reason +
-                "A finite polar moment at a free tip can cause the strip moment residual to grow "
-                "with mesh refinement. Check the tip loads and the Cl and Cm residuals."
+                "Check the tip loads under mesh refinement and the section Cl and Cm residuals."
             )
         if not sol["converged"]:
             res_notes.append(_not_converged_note(sol, max_iter, tol))
@@ -1977,6 +2026,7 @@ def _solve_condition(
         if two_variable:
             res.details.update(
                 delta2=full(sol["delta2"]), cm_inviscid=full(sol["cm"]),
+                cm_expected=full(sol["cm_expected"]),
                 cm_flap_offset=full(cm_offset), cm_viscous=full(sol["cm_target"]),
             )
         return res
@@ -2046,8 +2096,10 @@ def solve_viscous(
         strip lift and also closes the pressure Kutta residual when selected.
     decambering : {"one_variable", "two_variable"}
         By default, match strip lift only. With ``"two_variable"``, also
-        match the polar quarter-chord moment. This requires section Cm
-        data and ``model="vlm"`` with at least two panels along the chord.
+        match the polar quarter-chord moment on the equivalent 2D
+        section at the strip lift. The wing keeps its 3D moment.
+        Supply section Cm data and use ``model="vlm"`` with at least
+        two panels along the chord.
         A turn outside the principal range triggers a 90 deg limit.
         If the limit prevents a match, the result reports the residual
         and does not converge.
@@ -2082,8 +2134,9 @@ def solve_viscous(
         factorization) and ``factorization_count`` (the number of LU
         factorizations of the system matrix in the whole call).
         Two-variable results also give ``delta2`` [rad] (the linear
-        camber-slope coefficient), ``cm_inviscid`` and ``cm_viscous`` [-]
-        (the solved and target section moments), and ``cm_flap_offset``
+        camber-slope coefficient), ``cm_inviscid`` [-] (the finite-wing
+        circulation moment), ``cm_expected`` and ``cm_viscous`` [-]
+        (the equivalent section moment and its target), and ``cm_flap_offset``
         [-] (the mesh flap increment minus the thin-airfoil increment).
 
     Notes
