@@ -134,20 +134,6 @@ For each angle (and height) the inviscid matrix is factorized once. The solver f
 - the wake line: it starts at the trailing edge (the midpoint of a blunt edge) along the bisector of the two trailing-edge panels, then follows the inviscid streamline by Heun predictor-corrector steps along the unit velocity, with panel lengths that grow geometrically from the mean length of the two trailing-edge panels to the wake length (default one chord, 30 panels); in ground effect the velocity includes the mirror images, and a wake line that reaches the ground stops the case with a reason;
 - the source sensitivities: $\partial\gamma/\partial\sigma$ at the nodes for every airfoil and wake source panel (one solve with many right-hand sides, the factorization reused), and the tangential velocity at the wake panel midpoints per unit source strength (vortex and source velocity influences, with images in ground effect).
 
-In the coupled matrix, the two end rows of a sharp trailing edge
-extrapolate $\gamma$ in arc length. Let $a$ be the end node and $b,c$
-the next nodes on that surface, in order. Let $L_{ab}$ and $L_{bc}$ be
-the two panel lengths [m]. Use the same equation on each side for the
-free stream and for every source column.
-
-```{math}
-\gamma_a-\gamma_b=\frac{L_{ab}}{L_{bc}}(\gamma_b-\gamma_c).
-```
-
-This is the Ventorum end extrapolation on a nonuniform mesh.
-The Kutta condition $\gamma_{upper}+\gamma_{lower}=0$ stays in force.
-The standalone inviscid solver uses node indices for this extrapolation.
-
 ## Stations and edge velocity
 
 The stagnation point lies on the panel where the total $\gamma$ changes sign.
@@ -463,24 +449,9 @@ Wake length: the Squire-Young drag changes very little with the wake length. For
 
 ## Near-wake sawtooth check
 
-A converged solution can be a false branch. Its near wake holds an
-odd-even pattern of $\theta$, $u_e$ and the wake sources. A strong sink
-on the first wake panel affects the edge velocity and the circulation
-through the coupled system. Each wake interval can balance with this
-pattern. A small Newton residual alone cannot exclude it.
+A converged solution can be a false branch. Its near wake holds an odd-even (sawtooth) pattern of $\theta$, $u_e$ and the wake sources behind the trailing edge, with a strong sink on the first wake panel. The sink lowers $u_e$ at the trailing edge and, through the Kutta condition, the circulation: $C_l$ is about half of the correct value, $C_m$ is too large and $C_{d,pressure}$ can be negative. The discrete equations accept the pattern, because $u_e$ alternates in phase with $H$ and each wake interval balances by itself. It is not a physical state: a near wake cannot change its momentum thickness by 30 % over a fraction of a percent of the chord and come back, and XFOIL 6.99 on the same nodes (black box) gives one smooth solution. Measured with a sharp NACA 0012 at Re 10^6 from 0 to 4 deg: the false branch appears at 240 panels at every angle from both start paths, and at 160 and 320 panels from a cold start at single angles. The source of the pattern in the discretisation is not known yet. These false-branch results were measured on 2026-11-04.
 
-On a cosine mesh the end panel is shorter than the next panel. Equal
-increments of $\gamma$ on these panels impose a larger slope at the edge.
-This error also affects the response to the wall and wake sources.
-On the closed NACA 4412 it gives large, opposite mass-defect gradients
-on the last panel of each surface. The wake starts with the correct
-sum of the two momentum thicknesses, but the
-source on its first panel is a strong sink. Extrapolation in arc length
-removes the slope error and gives a smooth wake in this case.
-Other meshes can still admit a false solution. Keep the checks and
-restarts below.
-
-The solver detects the gross cases. The sawtooth index is the largest $|\theta_{i+1} - 2\theta_i + \theta_{i-1}|/\theta_i$ over the first `WAKE_SAWTOOTH_STATIONS` (10) wake stations (`wake_sawtooth_index`). Above `WAKE_SAWTOOTH_LIMIT` (0.3) a converged angle keeps its loads and its convergence flag, but its reason gets a note and the solver gives a `UserWarning`. With the previous extrapolation, the sharp NACA 0012 at Re $10^6$ from 0 to 4 deg gave indices of 0.004 to 0.009 on the correct solutions and 0.42 to 0.94 on the false solutions. The index was at most 0.08 with a blunt trailing edge. With a sharp trailing edge, values from 0.05 to 0.23 occur in free air and 0.39 in ground effect. Some of these solutions also have a lower $C_l$ (NACA 4412, 160 panels, 8 deg: index 0.11, $C_l$ about 5 % below the 240-panel value). The limit does not flag them. A blunt trailing edge or another panel count can avoid the false branch. The indices were measured on 2026-11-04.
+The solver detects the gross cases. The sawtooth index is the largest $|\theta_{i+1} - 2\theta_i + \theta_{i-1}|/\theta_i$ over the first `WAKE_SAWTOOTH_STATIONS` (10) wake stations (`wake_sawtooth_index`). Above `WAKE_SAWTOOTH_LIMIT` (0.3) a converged angle keeps its loads and its convergence flag, but its reason gets a note and the solver gives a `UserWarning`. Measured values: 0.004 to 0.009 on the correct solutions of the case above, 0.42 to 0.94 on the false ones, at most 0.08 with a blunt trailing edge. With a sharp trailing edge, values from 0.05 to 0.23 occur in free air and 0.39 in ground effect. Some of these solutions also have a lower $C_l$ (NACA 4412, 160 panels, 8 deg: index 0.11, $C_l$ about 5 % below the 240-panel value). The limit does not flag them. A blunt trailing edge or another panel count can avoid the false branch. The indices were measured on 2026-11-04.
 
 Restart of a flagged angle: the false branch is a true discrete solution (a smoothing of the wake variables followed by Newton iterations returns to it), and it comes from the start path: the direct cold start, or a warm start from a false solution. So the solver solves a flagged angle again: (1) from the quasi-simultaneous first estimate with $\omega = 1$, at once (`finish_angle`); (2) if the angle is still flagged after the whole sweep, by a warm start (with the halved steps) from the converged, unflagged solution at the next angle of the same sweep in the direction of 0 deg: the nearest lower angle for an angle of 0 deg or more, the nearest higher angle for a negative angle, as in the warm starts of the sweep (`restart_false_branches`; angles in the order of the sweep, upwards from the first angle of 0 deg or more, then downwards from the first negative angle, so a replaced angle can start the next one; no restart when the flagged solution came from a warm start from that same angle). A restart replaces the flagged solution only when it converges without the sawtooth; the reason names the restart ("false-branch restart: ..."). When no restart removes the sawtooth, the flagged solution, its note and the warning stay, and the reason names the outcome of the restarts. Measured on single-angle solves of the sharp NACA 0012 (160 to 320 panels, 0.5 to 4 deg, Re 5e5 to 3e6), with the three plain quasi-simultaneous sweeps of the first estimate: the restart (1) removed 5 to 6 of about 20 false cases, the warm start from an unflagged angle 1 or 2 deg lower 13, both together about 2/3. A restart costs one to three solves, only for flagged angles; its work counts in the work counters of the angle, and the restart (2) has the work budget of one angle. The restart counts were measured on 2026-11-10.
 

@@ -58,24 +58,6 @@ _free_air: OrderedDict = OrderedDict()
 _free_air_lock = threading.Lock()
 
 
-def _coupled_matrix(nodes, layout, ground):
-    """Extrapolate gamma [-] in arc length [m] on both sides of a sharp edge.
-
-    Keep the Kutta row of the linear vortex method (M. Drela, 1989).
-    The two end rows are Ventorum extrapolations. Set equal slopes
-    on the first two panels even when their lengths differ.
-    Apply the same rows to the free stream and every source column.
-    """
-    matrix = sv.system_matrix(nodes, layout, ground=ground)
-    if layout.sharp[0]:
-        for end, step in ((0, 1), (len(nodes) - 1, -1)):
-            near, far = end + step, end + 2 * step
-            ratio = np.linalg.norm(nodes[end] - nodes[near]) / np.linalg.norm(nodes[near] - nodes[far])
-            matrix[end, near] = -1.0 - ratio
-            matrix[end, far] = ratio
-    return matrix
-
-
 def _free_air_matrices(b, layout):
     """Return the inviscid matrix LU factorization and the airfoil source stream functions of a section in free air.
 
@@ -89,7 +71,7 @@ def _free_air_matrices(b, layout):
             if hit is not None:
                 _free_air.move_to_end(key)
                 return hit
-    A = _coupled_matrix(b, layout, ground=False)
+    A = sv.system_matrix(b, layout, ground=False)
     out = (scipy.linalg.lu_factor(A), sv.body_source_stream_matrix(b, layout, ground=False))
     for a in (out[0][0], out[0][1], out[1]):
         a.setflags(write=False)
@@ -423,7 +405,7 @@ def build_coupling_system(body, alpha_deg: float, *, height=None, height_referen
         e_drag = v_inf.copy()
     e_lift = np.array([-e_drag[1], e_drag[0]])
     if ground:
-        A = _coupled_matrix(nodes, layout, ground=ground)
+        A = sv.system_matrix(nodes, layout, ground=ground)
         lu = scipy.linalg.lu_factor(A)
         psi_body = None
     else:

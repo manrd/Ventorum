@@ -206,10 +206,6 @@ a minor version can change a public interface.
 - Ventorum-2D predicts laminar onset inside the coupled transition interval
   (Drela and Giles 1987; Drela 1989; Fidkowski 2022), so the interval no longer
   alternates between two stations at a low critical amplification factor.
-- Ventorum-2D extrapolates the vortex strength to a sharp trailing edge with
-  equal slopes in arc length. A closed trailing-edge NACA 4412 now converges on
-  the smooth branch (Cl 0.462) instead of a false saw-tooth branch (Cl 0.341).
-  All converged results of the 284-point review grid are unchanged.
 - Two-variable decambering of the VLM viscous coupling matches the equivalent
   airfoil moment (Stadlberger 2016) instead of the polar moment, so the free
   wing tips can unload. It now converges with mesh refinement on rectangular,
