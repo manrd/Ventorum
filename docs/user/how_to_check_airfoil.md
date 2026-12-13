@@ -74,6 +74,46 @@ It can retain a kink or change the peak. Check the new points and the
 convergence of each angle before you use the polar. An empty list of
 warnings does not guarantee convergence.
 
+## Check the section used for a viscous solve
+
+`solve_viscous` and `solve_viscous_batch` can smooth a local curvature
+error before the first boundary-layer march. They leave the input
+array intact. A warning gives the point indices and the largest shift
+in chord units. Each affected result also gives the warning in
+`reason`. The correction applies to the entire solution, including the
+loads. The original section still sets the reference chord and the
+moment and transition references.
+
+Use the section from the example above. In free air, compare the
+returned coordinates directly with the input.
+
+```python
+import numpy as np
+from ventorum.panel2d.viscous import solve_viscous
+
+result = solve_viscous(section, 0.0, 7.6e6)
+print(result.converged, result.reason)
+shift = np.linalg.norm(result.coordinates - section.coords, axis=1)
+print(np.flatnonzero(shift), shift.max() / section.chord)
+```
+
+In ground effect, the returned coordinates also include rotation and
+translation. Use the warning to check the change in shape. Check the
+original file if a moved point defines a real corner or local camber.
+A converged result describes the smoothed section. It cannot establish
+whether the original point was an error.
+
+The solver skips sections with a stored reference, including deflected
+flaps. It also skips a contour with more than two candidate peaks on
+one surface, because the error is then not isolated. A coarse mesh can
+also escape the check. The check corrects only a narrow class of
+errors near the nose; a clean result of the check does not prove that
+the file is correct. To solve the section exactly as given, use
+`solve_viscous(section, alpha, Re, check_input=False)` or
+`ViscousCase(..., check_input=False)`. The separate inviscid solver
+and `repanel()` keep their original input rules. See
+{doc}`/theory/panel2d_viscous` for the fit and its limits.
+
 ## Sources
 
 - R. L. Campbell, [An Approach to Constrained Aerodynamic Design with

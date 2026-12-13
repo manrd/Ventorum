@@ -4,6 +4,128 @@
 
 `solve_viscous` (`ventorum/panel2d/viscous.py`) couples the panel method of [](panel2d.md) with the integral boundary layer of [](ibl2d_march.md) on the upper surface, the lower surface and the wake. The boundary layer acts on the outer flow by wall and wake transpiration (Lighthill 1958): a source sheet of strength $\sigma = dm/d\xi$, $m = u_e\delta^*$ the mass defect. The whole system is solved by one global Newton iteration with the edge velocity eliminated (fully simultaneous coupling; Drela and Giles 1987; Drela 1989, the papers only). The engine is `ventorum/panel2d/vii.py`; the inviscid data are built in `ventorum/panel2d/coupling.py`.
 
+## Local curvature errors in the input
+
+A single displaced ordinate can give a large acceleration followed by
+a large deceleration in the inviscid edge speed. The direct boundary-layer
+march can then fail near the nose. The march holds the shape factor
+constant after a failed station. This can put the first estimate of
+transition far from its final position. A unique zero of the signed
+speed does not exclude this failure.
+
+Before the first march, the sequential and batch viscous solvers check
+the coordinates once per sweep. They use a local least-squares polynomial
+fit for surface smoothing (R. L. Campbell, [NASA TP-3260](https://ntrs.nasa.gov/citations/19930003133),
+1992). They use $t=\sqrt{x/c}$ on each surface to remove the infinite
+slope of a round nose (A. Heletkanycz, J. Coder and C. Thurman,
+[Airfoil Parameterization using an Improved Class-Shape Transformation
+and Chebyshev Polynomials](https://ntrs.nasa.gov/citations/20250003963),
+2025, eq. 10). The two surfaces have separate fits. The test for an
+outlier is the studentized deleted residual of the local least-squares
+fit (D. A. Belsley, E. Kuh and R. E. Welsch, *Regression Diagnostics:
+Identifying Influential Data and Sources of Collinearity*, Wiley, 1980,
+chapter 2; R. D. Cook and S. Weisberg, *Residuals and Influence in
+Regression*, Chapman and Hall, 1982). For a fit without the suspect
+point, the test statistic is
+
+$$
+t_i = \frac{y_i - \hat y_{(i)}}{s_{(i)}\sqrt{1 + h_i}},
+$$
+
+where $\hat y_{(i)}$ is the prediction of the fit without point $i$,
+$s_{(i)}$ is the residual standard deviation of that fit and $h_i$ is
+the leverage of the point,
+$h_i = x_i^T (X_{(i)}^T X_{(i)})^{-1} x_i$. With normal errors,
+$t_i$ follows the Student t distribution with $n - p - 1$ degrees of
+freedom. Here $n - 1 = 8$ points fit $p = 5$ coefficients, so the
+statistic has three degrees of freedom. All other selection rules,
+the significance level and the limits below are Ventorum screening
+settings. They are not taken from a published method.
+
+1. Use the chord from the leading edge to the trailing-edge midpoint.
+   Require at least eight panels on each side. Skip a section with a
+   stored reference to protect flap corners.
+2. On a surface with strictly increasing $x/c$, compare each ordinate
+   with linear interpolation in $t$ between its neighbours. In the front
+   half of the section, look for an error above $10^{-4}$ chord in
+   magnitude that changes sign at an adjacent station. A candidate peak
+   is such a point where the error magnitude is a local maximum. One
+   displaced point gives one peak. If a surface has more than two
+   candidate peaks, the contour is broadly irregular, and the solver
+   does not change the section.
+3. Fit a polynomial of degree four to the other eight points of a
+   nine-point window. Centre the window on the suspect node where
+   possible. Predict its ordinate without that node.
+   Also check for a point inserted on a straight panel in the first
+   five percent of the chord. The shorter interval must occupy at most
+   a quarter of the pair. Put the point midway in $t$ and use the fit
+   for its ordinate. Require a fit residual below $10^{-4}$ chord and
+   an abscissa change above $10^{-4}$ chord.
+4. A spline through a kink can spread the error over several panels.
+   For a sharp turn above 25 deg with a turn below -2 deg, fit $x/c$
+   as a function of $y/c$ across the nose. Require eight stations on
+   each side within the first five percent of the chord and a strictly
+   decreasing ordinate through this region. Use stations five to eight
+   on both sides to predict the central nine abscissas. Redistribute
+   these points at equal arc lengths along the fit. Approximate the
+   arc length with 100 segments at equal increments in $y/c$.
+   For a sharp turn with an isolated reversal at station two, first
+   fit $t$ as a function of $y/c$ without this station. Retain its
+   ordinate if the new abscissa lies between the adjacent stations.
+   For other reversals at station two or a first abscissa below five
+   percent of the third, use stations three to six to predict the
+   central five abscissas. Keep the original ordinates in this case.
+5. Except for a split panel, require the predicted shift of the
+   suspect coordinate to exceed $10^{-4}$ chord, and require
+   $|t_i|$ to exceed the two-sided critical value of the Student t
+   distribution at the significance level 0.01 (5.84 for three degrees
+   of freedom). For the reversed station, compute $t_i$ in the
+   coordinate $t$. For the fit across the nose, compute $t_i$ for each
+   predicted abscissa and require that at least one exceeds the
+   critical value, and use the largest abscissa shift before
+   redistribution for the $10^{-4}$ limit. Limit the total
+   displacement of each point to 0.0025 chord. Reject a correction if
+   either polygon intersects itself.
+6. Use the signed curvature of the circle through three points
+   (see {doc}`airfoil_geometry`). Form second differences of this
+   curvature at consecutive nodes. Compare the Euclidean norms of the
+   differences that use a moved point. Require a reduction by more
+   than half. This check protects smooth cambered sections where the
+   stored nose point is offset from the vertical tangent.
+
+The solver uses the same corrected section for the inviscid solution,
+both boundary-layer starts, every Newton step and the reported loads.
+It keeps the original chord, pivot, moment reference and transition
+reference. The correction changes the modelled geometry. It can remove
+an intentional local feature. Inspect the warning and the returned
+coordinates before using the result. See
+{doc}`/user/how_to_check_airfoil`. The separate inviscid solver and
+the panel redistribution do not apply this correction. Set
+`check_input=False` in `solve_viscous` or in a `ViscousCase` to solve
+the section as given.
+
+The check covers a narrow class of errors: one displaced point near
+the nose, a local defect of the nose abscissas, or a point inserted on
+a straight panel near the nose. Many other errors are not corrected,
+for example an error larger than 0.0025 chord, an error at the third
+station of some sections, or a displaced point on one side away from
+the nose.
+
+On a cambered section, the fit across the nose can also move correct
+nose points. For NACA 2412 with 161 points and one nose ordinate
+displaced by up to 0.002 chord, a test requires that the corrected nose
+points stay within $1.5 \times 10^{-4}$ chord of the exact surface,
+and that each correction at least halves the largest distance from the
+exact surface.
+
+If a warm start on a corrected section fails across more than 2 deg,
+try equal angle steps in order before the usual step halving. Use the
+number of steps needed to keep each step at or below 1 deg, up to the
+eight subdivisions of the halving rule. Each step can use the remaining
+levels of step halving. These solutions give intermediate estimates of
+transition. The same angle budget includes these solves.
+The tolerance and the convergence tests do not change.
+
 ## Inviscid data of a case
 
 For each angle (and height) the inviscid matrix is factorized once. The solver forms:

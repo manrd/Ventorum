@@ -260,6 +260,15 @@ a minor version can change a public interface.
   a transpiration value at each station and uses the onset of amplification
   for free transition in the direct march.
 
+- Ventorum-2D detects an isolated coordinate error near the leading edge (a
+  displaced station) and corrects it locally before the solve, with an input
+  note. The outlier test is the studentized deleted residual of a local
+  least-squares fit. The check covers only one displaced point or a local
+  abscissa defect near the nose, and it skips a broadly irregular contour.
+  `check_input=False` on `solve_viscous` and `ViscousCase` turns it off. A
+  NACA 0009 with one nose station displaced by 0.13 % of the chord now
+  converges at every angle, in free air and in ground effect, with loads within
+  2e-6 of the clean section. Clean sections give the same results as before.
 - The tuner checks the free memory (and the free commit on Windows) before each batch trial and reduces or skips the trial instead of failing with a MemoryError; a MemoryError ends the larger trials and keeps the completed ones. Without a memory reading (macOS) it tries all worker counts.
 - The tuner self-check compares thread counts in interleaved pairs with a minimum sample time and a noise allowance (two noise standard deviations from the median absolute deviation, divided by the square root of the pair count), so timing noise at millisecond case times no longer drops good entries; the profile records the proposed, confirmed and kept counts.
 - A serial `run_cases` keeps the forced or tuned single-case thread count instead of the plan count.

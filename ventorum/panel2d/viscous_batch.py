@@ -125,6 +125,10 @@ class ViscousCase:
     height_reference : {"pivot", "trailing_edge"}
         Reference point of ``height`` (default "pivot"); see
         :func:`ventorum.panel2d.viscous.solve_viscous`.
+    check_input : bool
+        True (default) corrects an isolated coordinate error near the
+        leading edge before the solve; False solves the section as
+        given. See :func:`ventorum.panel2d.viscous.solve_viscous`.
     """
 
     coordinates: np.ndarray
@@ -146,6 +150,7 @@ class ViscousCase:
     chord_ref: float | None = None
     moment_ref: tuple | None = None
     height_reference: str = "pivot"
+    check_input: bool = True
 
 
 class ViscousBatchResult(list):
@@ -249,6 +254,8 @@ def _case(c) -> ViscousCase:
         raise ValueError(f"Reynolds number must be positive, got {out.Re}.")
     if out.height_reference not in ("pivot", "trailing_edge"):
         raise ValueError(f"height_reference must be 'pivot' or 'trailing_edge', got {out.height_reference!r}.")
+    if not isinstance(out.check_input, (bool, np.bool_)):
+        raise TypeError(f"check_input must be True or False, got {out.check_input!r}.")
     _reference(out)
     _rules(out)
     return out
@@ -302,7 +309,7 @@ def _seq_key(c: ViscousCase):
     return (coords.tobytes(), coords.shape, float(c.Re), c.height, float(c.ncrit), xtr, float(c.wake_length),
             int(c.n_wake), int(c.max_iter), float(c.tol), int(c.stall_window), float(c.stall_factor),
             float(c.divergence_factor), int(c.work_budget), int(c.lm_trials), chord, moment, pivot,
-            c.height_reference, _reference_key(c))
+            c.height_reference, _reference_key(c), bool(c.check_input))
 
 
 def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=None) -> ViscousBatchResult:
@@ -328,7 +335,8 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
         input order. Each result holds its own arrays, also when two cases
         are the same. As in :func:`ventorum.panel2d.viscous.solve_viscous`,
         an angle that did not converge gives a UserWarning with its reason
-        (one per angle of a sequence).
+        (one per angle of a sequence). The same input check applies once
+        per sequence. A warning and each result reason report any smoothing.
     """
     if backend != "torch":
         raise ValueError(f"backend '{backend}' is not supported; solve_viscous_batch runs on 'torch'.")
@@ -348,12 +356,18 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
     for idx in seqs.values():
         c0 = parsed[idx[0]]
         up, dn = vs.sweep_order([parsed[i].alpha for i in idx])
-        body, chord, moment, pivot = _reference(c0)
+        original, chord, moment, pivot = _reference(c0)
+        reference = _stored_reference(c0)
+        body, input_note = vs._viscous_input(original, reference, check=c0.check_input)
+        if input_note is not None:
+            reference = vs.section_reference(original)
         kw = dict(ncrit=c0.ncrit, xtr=tuple(c0.xtr), height=c0.height, height_reference=c0.height_reference,
                   wake_length=c0.wake_length, n_wake=c0.n_wake, chord_ref=chord, moment_ref=moment, pivot=pivot,
-                  reference=_stored_reference(c0))
+                  reference=reference)
         plans.append({"idx": idx, "up": up, "dn": dn, "kw": kw, "body": body, "case": c0, "prev": None,
-                      "first": None, "rows": {}, "states": {}, "rules": _rules(c0), "cache": {}})
+                      "first": None, "rows": {}, "states": {}, "rules": _rules(c0),
+                      "cache": {"smoothed": input_note is not None},
+                      "input_note": input_note})
     ordered = plans
     if bk["xp"] is np:
         # A sensitive sequence needs the original LU thread count. Run
@@ -391,6 +405,7 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
         c = p["case"]
         length = vs._wake_in_chords(c.coordinates, p["kw"]["chord_ref"], c.wake_length)
         note = vs.warn_long_wake(length, "solve_viscous_batch")
+        vs.add_note(p["rows"].values(), p["input_note"])
         vs.add_note(p["rows"].values(), note)
         vs._warn_low_re(p["rows"].values(), c.Re, "solve_viscous_batch")
         vs.warn_wake_sawtooth(p["rows"].values(), "solve_viscous_batch")
@@ -411,7 +426,7 @@ def _cpu_sequence(plan):
     """Solve one sequence on the CPU. Release its states before the next sequence."""
     c = plan["case"]
     body, kw, rules = plan["body"], plan["kw"], plan["rules"]
-    rows, states, cache = {}, {}, {}
+    rows, states, cache = {}, {}, plan["cache"].copy()
     first = None
     for leg in (plan["up"], plan["dn"]):
         prev = first
