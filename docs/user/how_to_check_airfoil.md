@@ -104,9 +104,15 @@ A converged result describes the smoothed section. It cannot establish
 whether the original point was an error.
 
 The solver skips sections with a stored reference, including deflected
-flaps. A coarse mesh or a broad irregularity can also escape the check.
-The separate inviscid solver and `repanel()` keep their original input
-rules. See {doc}`/theory/panel2d_viscous` for the fit and its limits.
+flaps. It also skips a contour with more than two candidate peaks on
+one surface, because the error is then not isolated. A coarse mesh can
+also escape the check. The check corrects only a narrow class of
+errors near the nose; a clean result of the check does not prove that
+the file is correct. To solve the section exactly as given, use
+`solve_viscous(section, alpha, Re, check_input=False)` or
+`ViscousCase(..., check_input=False)`. The separate inviscid solver
+and `repanel()` keep their original input rules. See
+{doc}`/theory/panel2d_viscous` for the fit and its limits.
 
 ## Sources
 

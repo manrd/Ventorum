@@ -125,6 +125,10 @@ class ViscousCase:
     height_reference : {"pivot", "trailing_edge"}
         Reference point of ``height`` (default "pivot"); see
         :func:`ventorum.panel2d.viscous.solve_viscous`.
+    check_input : bool
+        True (default) corrects an isolated coordinate error near the
+        leading edge before the solve; False solves the section as
+        given. See :func:`ventorum.panel2d.viscous.solve_viscous`.
     """
 
     coordinates: np.ndarray
@@ -146,6 +150,7 @@ class ViscousCase:
     chord_ref: float | None = None
     moment_ref: tuple | None = None
     height_reference: str = "pivot"
+    check_input: bool = True
 
 
 class ViscousBatchResult(list):
@@ -249,6 +254,8 @@ def _case(c) -> ViscousCase:
         raise ValueError(f"Reynolds number must be positive, got {out.Re}.")
     if out.height_reference not in ("pivot", "trailing_edge"):
         raise ValueError(f"height_reference must be 'pivot' or 'trailing_edge', got {out.height_reference!r}.")
+    if not isinstance(out.check_input, (bool, np.bool_)):
+        raise TypeError(f"check_input must be True or False, got {out.check_input!r}.")
     _reference(out)
     _rules(out)
     return out
@@ -302,7 +309,7 @@ def _seq_key(c: ViscousCase):
     return (coords.tobytes(), coords.shape, float(c.Re), c.height, float(c.ncrit), xtr, float(c.wake_length),
             int(c.n_wake), int(c.max_iter), float(c.tol), int(c.stall_window), float(c.stall_factor),
             float(c.divergence_factor), int(c.work_budget), int(c.lm_trials), chord, moment, pivot,
-            c.height_reference, _reference_key(c))
+            c.height_reference, _reference_key(c), bool(c.check_input))
 
 
 def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=None) -> ViscousBatchResult:
@@ -351,7 +358,7 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
         up, dn = vs.sweep_order([parsed[i].alpha for i in idx])
         original, chord, moment, pivot = _reference(c0)
         reference = _stored_reference(c0)
-        body, input_note = vs._viscous_input(original, reference)
+        body, input_note = vs._viscous_input(original, reference, check=c0.check_input)
         if input_note is not None:
             reference = vs.section_reference(original)
         kw = dict(ncrit=c0.ncrit, xtr=tuple(c0.xtr), height=c0.height, height_reference=c0.height_reference,

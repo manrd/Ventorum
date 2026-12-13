@@ -787,13 +787,15 @@ def solve_viscous(
     lm_trials: int = vii.LM_RETRY_TRIALS,
     chord_ref: float | None = None,
     moment_ref: tuple[float, float] | None = None,
+    check_input: bool = True,
 ) -> ViscousResult:
     """Solve 2D viscous flow with fully simultaneous boundary-layer coupling.
 
-    The solver checks for local curvature errors before the first march.
-    A warning and the result reason identify each correction. The result
-    coordinates show the section used for the solve. The original section
-    sets the reference values and does not change.
+    The solver checks for local curvature errors before the first march
+    (see ``check_input``). A warning and the result reason identify each
+    correction. The result coordinates show the section used for the
+    solve. The original section sets the reference values and does not
+    change.
 
     Parameters
     ----------
@@ -913,6 +915,11 @@ def solve_viscous(
         its leading edge to its trailing-edge midpoint (see
         :func:`ventorum.panel2d.solver.reference_point`). It does not move
         the pivot.
+    check_input : bool
+        True (default) checks the section for an isolated coordinate
+        error near the leading edge and corrects it locally before the
+        solve (see the theory manual, "Local curvature errors in the
+        input"). False solves the section as given.
 
     Returns
     -------
@@ -935,7 +942,7 @@ def solve_viscous(
                       work_budget=work_budget, lm_trials=lm_trials)
     original, chord_ref, moment_ref, pivot = resolve_body(bodies, chord_ref, moment_ref)
     reference = getattr(_single_body(bodies), "reference", None)
-    body, input_note = _viscous_input(original, reference)
+    body, input_note = _viscous_input(original, reference, check=check_input)
     if input_note is not None:
         reference = section_reference(original)
     wake_note = warn_long_wake(_wake_in_chords(_single_body(bodies), chord_ref, wake_length), "solve_viscous")

@@ -20,8 +20,27 @@ fit for surface smoothing (R. L. Campbell, [NASA TP-3260](https://ntrs.nasa.gov/
 slope of a round nose (A. Heletkanycz, J. Coder and C. Thurman,
 [Airfoil Parameterization using an Improved Class-Shape Transformation
 and Chebyshev Polynomials](https://ntrs.nasa.gov/citations/20250003963),
-2025, eq. 10). The two surfaces have separate fits. The following
-selection rules and limits are Ventorum settings.
+2025, eq. 10). The two surfaces have separate fits. The test for an
+outlier is the studentized deleted residual of the local least-squares
+fit (D. A. Belsley, E. Kuh and R. E. Welsch, *Regression Diagnostics:
+Identifying Influential Data and Sources of Collinearity*, Wiley, 1980,
+chapter 2; R. D. Cook and S. Weisberg, *Residuals and Influence in
+Regression*, Chapman and Hall, 1982). For a fit without the suspect
+point, the test statistic is
+
+$$
+t_i = \frac{y_i - \hat y_{(i)}}{s_{(i)}\sqrt{1 + h_i}},
+$$
+
+where $\hat y_{(i)}$ is the prediction of the fit without point $i$,
+$s_{(i)}$ is the residual standard deviation of that fit and $h_i$ is
+the leverage of the point,
+$h_i = x_i^T (X_{(i)}^T X_{(i)})^{-1} x_i$. With normal errors,
+$t_i$ follows the Student t distribution with $n - p - 1$ degrees of
+freedom. Here $n - 1 = 8$ points fit $p = 5$ coefficients, so the
+statistic has three degrees of freedom. All other selection rules,
+the significance level and the limits below are Ventorum screening
+settings. They are not taken from a published method.
 
 1. Use the chord from the leading edge to the trailing-edge midpoint.
    Require at least eight panels on each side. Skip a section with a
@@ -29,7 +48,11 @@ selection rules and limits are Ventorum settings.
 2. On a surface with strictly increasing $x/c$, compare each ordinate
    with linear interpolation in $t$ between its neighbours. In the front
    half of the section, look for an error above $10^{-4}$ chord in
-   magnitude that changes sign at an adjacent station.
+   magnitude that changes sign at an adjacent station. A candidate peak
+   is such a point where the error magnitude is a local maximum. One
+   displaced point gives one peak. If a surface has more than two
+   candidate peaks, the contour is broadly irregular, and the solver
+   does not change the section.
 3. Fit a polynomial of degree four to the other eight points of a
    nine-point window. Centre the window on the suspect node where
    possible. Predict its ordinate without that node.
@@ -53,11 +76,16 @@ selection rules and limits are Ventorum settings.
    percent of the third, use stations three to six to predict the
    central five abscissas. Keep the original ordinates in this case.
 5. Except for a split panel, require the predicted shift of the
-   suspect coordinate to exceed both $10^{-4}$ and ten times the
-   largest fit residual in normalized coordinates. For a fit across
-   the nose use the largest abscissa shift before redistribution.
-   Limit the total displacement of each point to 0.0025 chord. Reject
-   a correction if either polygon intersects itself.
+   suspect coordinate to exceed $10^{-4}$ chord, and require
+   $|t_i|$ to exceed the two-sided critical value of the Student t
+   distribution at the significance level 0.01 (5.84 for three degrees
+   of freedom). For the reversed station, compute $t_i$ in the
+   coordinate $t$. For the fit across the nose, compute $t_i$ for each
+   predicted abscissa and require that at least one exceeds the
+   critical value, and use the largest abscissa shift before
+   redistribution for the $10^{-4}$ limit. Limit the total
+   displacement of each point to 0.0025 chord. Reject a correction if
+   either polygon intersects itself.
 6. Use the signed curvature of the circle through three points
    (see {doc}`airfoil_geometry`). Form second differences of this
    curvature at consecutive nodes. Compare the Euclidean norms of the
@@ -72,7 +100,23 @@ reference. The correction changes the modelled geometry. It can remove
 an intentional local feature. Inspect the warning and the returned
 coordinates before using the result. See
 {doc}`/user/how_to_check_airfoil`. The separate inviscid solver and
-the panel redistribution do not apply this correction.
+the panel redistribution do not apply this correction. Set
+`check_input=False` in `solve_viscous` or in a `ViscousCase` to solve
+the section as given.
+
+The check covers a narrow class of errors: one displaced point near
+the nose, a local defect of the nose abscissas, or a point inserted on
+a straight panel near the nose. Many other errors are not corrected,
+for example an error larger than 0.0025 chord, an error at the third
+station of some sections, or a displaced point on one side away from
+the nose.
+
+On a cambered section, the fit across the nose can also move correct
+nose points. For NACA 2412 with 161 points and one nose ordinate
+displaced by up to 0.002 chord, a test requires that the corrected nose
+points stay within $1.5 \times 10^{-4}$ chord of the exact surface,
+and that each correction at least halves the largest distance from the
+exact surface.
 
 If a warm start on a corrected section fails across more than 2 deg,
 try equal angle steps in order before the usual step halving. Use the

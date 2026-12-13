@@ -1,5 +1,6 @@
 """Check the viscous input path on smooth sections and isolated coordinate errors."""
 
+import warnings
 from types import SimpleNamespace
 
 import numpy as np
@@ -7,10 +8,13 @@ import pytest
 import torch
 
 from ventorum.airfoil import AirfoilShape
+from ventorum.airfoil.flap import deflect_plain_flap
 from ventorum.airfoil.paneling import repanel
 from ventorum.panel2d import viscous as vs
+from ventorum.panel2d._conditioning import _fit, _surface_shifts
 from ventorum.panel2d import viscous_batch as vb
 from ventorum.panel2d.viscous_batch import ViscousCase, solve_viscous_batch
+from ventorum.reference.karman_trefftz import karman_trefftz_airfoil
 
 
 def _noisy():
@@ -294,3 +298,153 @@ def test_batch_reports_the_same_corrected_input(device):
     assert np.array_equal(row.coordinates, ref.coordinates)
     assert np.array_equal(clean.coordinates, cases[1].coordinates.coords)
     np.testing.assert_allclose([row.Cl, row.Cd, row.Cm], [ref.Cl, ref.Cd, ref.Cm], rtol=1e-12, atol=1e-14)
+
+
+def _surface_distance(points, surface):
+    """Return the distance of each point to a polyline [chord units]."""
+    start, end = surface[:-1], surface[1:]
+    edge = end - start
+    out = []
+    for p in points:
+        t = np.clip(np.sum((p - start) * edge, axis=1) / np.sum(edge * edge, axis=1), 0., 1.)
+        out.append(np.min(np.linalg.norm(p - (start + t[:, None] * edge), axis=1)))
+    return np.array(out)
+
+
+def test_studentized_deleted_residual_matches_the_full_fit():
+    # Belsley, Kuh and Welsch (1980): t_i = e_i / (s_(i) sqrt(1 - h_ii)),
+    # with the residual e_i and the leverage h_ii of the fit with point i.
+    rng = np.random.default_rng(3)
+    t = np.sort(rng.uniform(0., 1., 9))
+    y = np.sin(3. * t) + rng.normal(0., 1e-3, 9)
+    i = 4
+    others = np.delete(np.arange(9), i)
+    value, scale, _ = _fit(t[others], y[others], t[i])
+    u = (t - t[others].mean()) / np.ptp(t[others])
+    matrix = np.vander(u, 5)
+    hat = matrix @ np.linalg.pinv(matrix)
+    residual = y - hat @ y
+    reduced = np.vander(u[others], 5)
+    rest = y[others] - reduced @ np.linalg.lstsq(reduced, y[others], rcond=None)[0]
+    sigma = np.sqrt(rest @ rest / 3.)
+    expected = residual[i] / (sigma * np.sqrt(1. - hat[i, i]))
+    assert np.isclose((y[i] - value) / scale, expected, rtol=1e-9)
+
+
+def test_check_input_false_keeps_the_section():
+    points = _noisy().coords
+    original = points.copy()
+    body, note = vs._viscous_input(points, None, check=False)
+    assert note is None
+    assert body is points
+    assert np.array_equal(points, original)
+    with pytest.raises(TypeError, match="check_input"):
+        vs._viscous_input(points, None, check="no")
+    with pytest.raises(TypeError, match="check_input"):
+        solve_viscous_batch([ViscousCase(points, 0., 1e6, check_input=1)])
+    keys = {vb._seq_key(ViscousCase(points, 0., 1e6, check_input=flag)) for flag in (True, False)}
+    assert len(keys) == 2
+
+
+@pytest.mark.slow
+def test_check_input_false_solves_the_section_as_given():
+    shape = _noisy()
+    with pytest.warns(UserWarning) as caught:
+        row = vs.solve_viscous(shape, 0., 7.6e6, check_input=False)
+    assert not any("curvature" in str(w.message) for w in caught)
+    assert "curvature" not in row.reason
+    assert np.array_equal(row.coordinates, shape.coords)
+    with pytest.warns(UserWarning) as caught:
+        rows = solve_viscous_batch([ViscousCase(shape, 0., 7.6e6, check_input=False),
+                                    ViscousCase(shape, 0., 7.6e6)], device="cpu")
+    assert sum("curvature" in str(w.message) for w in caught) == 1
+    assert "curvature" not in rows[0].reason and "curvature" in rows[1].reason
+    assert np.array_equal(rows[0].coordinates, shape.coords)
+    assert rows[1].converged
+
+
+@pytest.mark.parametrize("station", [-3, -2, -1, 1, 2, 3])
+@pytest.mark.parametrize("dy", [0.001, 0.002, -0.001, -0.002])
+def test_cambered_nose_stays_near_the_exact_surface(station, dy):
+    # The fit across a cambered nose can also move correct nose points.
+    exact = AirfoilShape.naca("2412", n_points=20001).coords
+    points = AirfoilShape.naca("2412", n_points=161).coords
+    k = len(points) // 2
+    points[k - station, 1] += dy
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        body, note = vs._viscous_input(points, None)
+    if note is None:
+        assert np.array_equal(body, points)
+        return
+    nose = slice(k - 10, k + 11)
+    before = _surface_distance(points[nose], exact).max()
+    after = _surface_distance(body[nose], exact).max()
+    assert after < 1.5e-4
+    assert after <= 0.5 * before
+
+
+@pytest.mark.parametrize("amplitude", [1e-4, 2e-4, 5e-4, 1e-3])
+def test_broadly_irregular_contour_is_not_changed(amplitude):
+    clean = AirfoilShape.naca("2412", n_points=161).coords
+    rng = np.random.default_rng(7)
+    for _ in range(20):
+        points = clean.copy()
+        points[1:-1, 1] += rng.normal(0., amplitude, len(points) - 2)
+        body, note = vs._viscous_input(points, None)
+        assert note is None
+        assert np.array_equal(body, points)
+
+
+def test_isolated_error_gives_one_candidate_peak():
+    points = AirfoilShape.naca("0009").coords
+    k = len(points) // 2
+    upper = points[k::-1].copy()
+    upper[2, 1] += 0.001
+    shift, peaks = _surface_shifts(upper[:, 0] / upper[-1, 0], upper[:, 1] / upper[-1, 0])
+    assert peaks == 1
+    assert np.flatnonzero(shift.any(axis=1)).tolist() == [2]
+
+
+def _droop():
+    points = AirfoilShape.naca("2412", n_points=161).coords
+    points[:, 1] -= np.where(points[:, 0] < 0.15, 0.02 * (1. - points[:, 0] / 0.15) ** 2, 0.)
+    return points
+
+
+def _biconvex():
+    x = 0.5 * (1. - np.cos(np.linspace(0., np.pi, 81)))
+    y = 0.12 * x * (1. - x)
+    return np.vstack([np.column_stack([x[::-1], y[::-1]]), np.column_stack([x[1:], -y[1:]])])
+
+
+def _modified_four_digit():
+    # Thickness 0.06 chord with a quarter of the NACA 4-digit nose radius.
+    x = 0.5 * (1. - np.cos(np.linspace(0., np.pi, 121)))
+    y = 0.48 * (0.14845 * np.sqrt(x) + 0.0204 * x - 0.3516 * x**2 + 0.2843 * x**3 - 0.1015 * x**4)
+    return np.vstack([np.column_stack([x[::-1], y[::-1]]), np.column_stack([x[1:], -y[1:]])])
+
+
+SECTIONS = {
+    "cusped Karman-Trefftz": lambda: karman_trefftz_airfoil((-0.1, 0.05), 0., 161),
+    "cambered Karman-Trefftz": lambda: karman_trefftz_airfoil((-0.12, 0.15), 0., 241),
+    "finite trailing-edge angle": lambda: karman_trefftz_airfoil((-0.05, 0.08), 5., 161),
+    "sharp biconvex": _biconvex,
+    "drooped nose": _droop,
+    "thin round nose": _modified_four_digit,
+    "flap 0.3 up": lambda: deflect_plain_flap(AirfoilShape.naca("2412", n_points=161).coords, 0.3, -10.),
+    "flap 0.4 down": lambda: deflect_plain_flap(AirfoilShape.naca("2412", n_points=161).coords, 0.4, 25.),
+    "flap 0.5 corner": lambda: deflect_plain_flap(AirfoilShape.naca("2412", n_points=161).coords, 0.5, 10.,
+                                                  hinge_treatment="none"),
+    "scaled by 0.01": lambda: 0.01 * AirfoilShape.naca("23012", n_points=81).coords,
+    "scaled by 100": lambda: 100. * AirfoilShape.naca("0006", n_points=241).coords,
+}
+
+
+@pytest.mark.parametrize("name", list(SECTIONS))
+def test_legitimate_sections_are_not_changed(name):
+    points = np.asarray(SECTIONS[name](), dtype=float)
+    original = points.copy()
+    body, note = vs._viscous_input(points, None)
+    assert note is None
+    assert np.array_equal(body, original)

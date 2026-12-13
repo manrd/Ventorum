@@ -3,7 +3,12 @@
 R. L. Campbell (NASA TP-3260, 1992) uses local polynomial fits to smooth
 airfoil surfaces and the nose mean line. A. Heletkanycz, J. Coder and
 C. Thurman (2025, eq. 10) use a square root coordinate near the nose.
-The point selection and limits below are Ventorum screening criteria.
+A point is an outlier of a local least-squares fit when its studentized
+deleted residual (D. A. Belsley, E. Kuh and R. E. Welsch, Regression
+Diagnostics, 1980, chapter 2; R. D. Cook and S. Weisberg, Residuals and
+Influence in Regression, 1982) exceeds a critical value of the Student
+t distribution. The candidate selection, the significance level and the
+limits below are Ventorum screening settings.
 """
 
 from __future__ import annotations
@@ -11,28 +16,89 @@ from __future__ import annotations
 import warnings
 
 import numpy as np
+from scipy import stats
 
 from ventorum.airfoil.geometry import leading_edge_index, polygon_self_intersection
 
 # Limits of a local coordinate correction [chord units].
 _MIN_SHIFT = 1.e-4
 _MAX_SHIFT = 0.0025
+# Polynomial degree and number of fitted neighbours of the local fit [-].
+_DEGREE = 4
+_NEIGHBOURS = 8
+# Two-sided critical value of the studentized deleted residual at the
+# significance level 0.01 [-]. The fit has 8 - 5 = 3 degrees of freedom.
+_T_CRIT = float(stats.t.ppf(0.995, _NEIGHBOURS - _DEGREE - 1))
+# Largest number of candidate peaks on one surface for an isolated error [-].
+_MAX_PEAKS = 2
 
 
 def _fit(t, values, query):
-    """Fit a quartic to eight neighbours and return the prediction and largest error [chord units]."""
-    scale = np.ptp(t)
-    u = (t - t.mean()) / scale
-    coeff, _, rank, _ = np.linalg.lstsq(np.vander(u, 5), values, rcond=None)
-    error = np.max(np.abs(np.polyval(coeff, u) - values)) if rank == 5 else np.inf
-    return np.polyval(coeff, (query - t.mean()) / scale), error
+    """Fit a quartic to eight neighbours by least squares.
+
+    Parameters
+    ----------
+    t : ndarray
+        Abscissas of the neighbours [chord units or sqrt of chord units].
+    values : ndarray
+        Ordinates of the neighbours [chord units or sqrt of chord units].
+    query : float or ndarray
+        Abscissas of the predictions, in the units of ``t``.
+
+    Returns
+    -------
+    prediction : float or ndarray
+        Fitted values at ``query``, in the units of ``values``.
+    scale : float or ndarray
+        Standard error of a new observation at ``query``,
+        s * sqrt(1 + h), with s the residual standard deviation of the
+        fit and h the leverage of ``query``. The studentized deleted
+        residual of an observation is its deviation from ``prediction``
+        divided by ``scale`` (Belsley, Kuh and Welsch 1980).
+    largest : float
+        Largest absolute residual of the fit, in the units of ``values``.
+    """
+    centre, width = t.mean(), np.ptp(t)
+    matrix = np.vander((t - centre) / width, _DEGREE + 1)
+    coeff, _, rank, _ = np.linalg.lstsq(matrix, values, rcond=None)
+    local = np.atleast_1d((np.asarray(query) - centre) / width)
+    rows = np.vander(local, _DEGREE + 1)
+    prediction = np.polyval(coeff, local)
+    if rank < _DEGREE + 1:
+        scale, largest = np.full(len(rows), np.inf), np.inf
+    else:
+        residual = np.polyval(coeff, (t - centre) / width) - values
+        sigma = np.sqrt(residual @ residual / (len(t) - _DEGREE - 1))
+        leverage = np.sum((rows @ np.linalg.pinv(matrix)) ** 2, axis=1)
+        scale, largest = sigma * np.sqrt(1. + leverage), np.max(np.abs(residual))
+    if np.ndim(query) == 0:
+        return prediction[0], scale[0], largest
+    return prediction, scale, largest
+
+
+def _outlier(deviation, scale):
+    """Return True if a deviation is significant at the screening level."""
+    return np.abs(deviation) > _T_CRIT * scale
 
 
 def _surface_shifts(x, y):
-    """Estimate local coordinate corrections [chord units] on one surface from nose to tail."""
+    """Estimate local coordinate corrections on one surface from nose to tail.
+
+    Parameters
+    ----------
+    x, y : ndarray
+        Surface coordinates in the chord frame from the nose [chord units].
+
+    Returns
+    -------
+    shift : ndarray
+        Corrections of the points, shape (N, 2) [chord units].
+    peaks : int
+        Number of candidate peaks in the front half [-].
+    """
     shift = np.zeros((len(y), 2))
     if np.any(np.diff(x) <= 0.):
-        return shift
+        return shift, 0
     t = np.sqrt(x)
     # A displaced point gives opposite interpolation errors at adjacent
     # stations. A smooth turn alone does not identify an outlier.
@@ -40,6 +106,13 @@ def _surface_shifts(x, y):
     error = y[1:-1] - (y[:-2] + w * (y[2:] - y[:-2]))
     change = error[1:] * error[:-1] < 0.
     peak = (np.abs(error) > _MIN_SHIFT) & (np.r_[change, False] | np.r_[False, change])
+    # One displaced point gives one local maximum of the error magnitude.
+    # Several maxima indicate a broadly irregular contour.
+    size = np.abs(error)
+    largest = (size >= np.r_[0., size[:-1]]) & (size >= np.r_[size[1:], 0.])
+    peaks = int(np.count_nonzero(peak & largest & (x[1:-1] <= 0.5)))
+    if peaks > _MAX_PEAKS:
+        return shift, peaks
     # A point inserted on a straight panel can make a very short
     # interval on a curved nose. Retain the point and centre it on
     # the fitted surface. Leave straight runs alone.
@@ -57,15 +130,15 @@ def _surface_shifts(x, y):
         others = window[window != i]
         if split[i - 1]:
             mid = 0.5 * (t[i - 1] + t[i + 1])
-            value, scatter = _fit(t[others], y[others], mid)
-            if scatter < _MIN_SHIFT and abs(mid**2 - x[i]) > _MIN_SHIFT:
+            value, _, largest = _fit(t[others], y[others], mid)
+            if largest < _MIN_SHIFT and abs(mid**2 - x[i]) > _MIN_SHIFT:
                 shift[i] = mid**2 - x[i], value - y[i]
         else:
-            value, scatter = _fit(t[others], y[others], t[i])
+            value, scale, _ = _fit(t[others], y[others], t[i])
             delta = value - y[i]
-            if max(_MIN_SHIFT, 10. * scatter) < abs(delta) <= _MAX_SHIFT:
+            if _MIN_SHIFT < abs(delta) <= _MAX_SHIFT and _outlier(delta, scale):
                 shift[i, 1] = delta
-    return shift
+    return shift, peaks
 
 
 def _nose_shifts(x, y, *, isolated):
@@ -89,28 +162,29 @@ def _nose_shifts(x, y, *, isolated):
         i = centre + 2 * step
         support = centre + step * np.array([0, 1, 3, 4, 5, 6, 7, 8])
         if np.all(np.diff(x[support]) > 0.):
-            t, scatter = _fit(y[support], np.sqrt(x[support]), y[i])
-            if x[i - step] < t * t < x[i + step] and abs(t * t - x[i]) > max(_MIN_SHIFT, 10. * scatter):
+            t, scale, _ = _fit(y[support], np.sqrt(x[support]), y[i])
+            if (x[i - step] < t * t < x[i + step] and abs(t * t - x[i]) > _MIN_SHIFT
+                    and _outlier(t - np.sqrt(max(x[i], 0.)), scale)):
                 shift = np.zeros((len(x), 2))
                 shift[i, 0] = t * t - x[i]
                 return shift
     width = 2 if folded else 4
     distance = np.abs(np.arange(len(x)) - centre)
     anchor = (distance > width) & (distance <= width + 4)
-    value, scatter = _fit(y[anchor], x[anchor], y)
+    value, scale, _ = _fit(y[anchor], x[anchor], y)
     delta = np.where(distance <= width, value - x, 0.)
-    if max(_MIN_SHIFT, 10. * scatter) < np.max(np.abs(delta)) <= _MAX_SHIFT:
+    if _MIN_SHIFT < np.max(np.abs(delta)) <= _MAX_SHIFT and np.any(_outlier(delta, scale)):
         shift = np.column_stack((delta, np.zeros_like(y)))
         if not folded:
             # Restore the panel spacing as well as the curvature. Use
             # equal intervals of arc length between the fixed endpoints.
             left, right = centre - width - 1, centre + width + 1
             grid = np.linspace(y[left], y[right], 101)
-            curve, _ = _fit(y[anchor], x[anchor], grid)
+            curve, _, _ = _fit(y[anchor], x[anchor], grid)
             arc = np.r_[0., np.cumsum(np.hypot(np.diff(curve), np.diff(grid)))]
             positions = np.linspace(0., arc[-1], right - left + 1)[1:-1]
             new_y = np.interp(positions, arc, grid)
-            new_x, _ = _fit(y[anchor], x[anchor], new_y)
+            new_x, _, _ = _fit(y[anchor], x[anchor], new_y)
             inside = slice(left + 1, right)
             shift[inside, 0] = new_x - x[inside]
             shift[inside, 1] = new_y - y[inside]
@@ -128,7 +202,7 @@ def _curvature_variation(points):
     return np.diff(2. * sine / span, n=2)
 
 
-def _viscous_input(body, reference):
+def _viscous_input(body, reference, *, check=True):
     """Return the section for a viscous sweep and a note about any change.
 
     Parameters
@@ -137,6 +211,8 @@ def _viscous_input(body, reference):
         Validated section points in Selig order [m].
     reference : SectionReference or None
         Stored reference geometry [m]. Keep a flap and its corners intact.
+    check : bool
+        False returns the section as given [-].
 
     Returns
     -------
@@ -145,6 +221,10 @@ def _viscous_input(body, reference):
     str or None
         Description of the correction, or None for the original section.
     """
+    if not isinstance(check, (bool, np.bool_)):
+        raise TypeError(f"check_input must be True or False, got {check!r}.")
+    if not check:
+        return body, None
     k = leading_edge_index(body)
     if reference is not None or min(k, len(body) - 1 - k) < 8:
         return body, None
@@ -155,7 +235,10 @@ def _viscous_input(body, reference):
     x, y = xy.T
     shift = np.zeros_like(xy)
     for side in (slice(k, None, -1), slice(k, None)):
-        shift[side] = _surface_shifts(x[side], y[side])
+        shift[side], peaks = _surface_shifts(x[side], y[side])
+        if peaks > _MAX_PEAKS:
+            # The contour is broadly irregular, not one isolated error.
+            return body, None
     nose = slice(k - 8, k + 9)
     adjustment = _nose_shifts(*(xy[nose] + shift[nose]).T, isolated=not shift[nose].any())
     if adjustment is not None:
