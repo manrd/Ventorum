@@ -40,8 +40,8 @@ Newton iteration (see :mod:`ventorum.panel2d.vii`).
   quasi-simultaneous cold-start attempt far from convergence ends the cold
   start; a stagnation stop at an intermediate angle ends the halving of
   the angle step; the cold start at the zero-lift angle is solved once per
-  sweep. Long continuation paths share the budget of the angle. The
-  solver reuses a failed angle probe when a retry cannot change its
+  sweep. Each intermediate stage has its own budget. The solver
+  reuses a failed angle probe when a retry cannot change its
   result. Each early stop is named in the reason. The result counts the
   work of each angle (Newton iterations, linear solves and Newton solves).
 
@@ -95,7 +95,7 @@ SUBSTEP_DEPTH = 3
 CONTINUATION_STEP = 2.0
 #: Work budget of one angle: largest sum of Newton iterations of the attempts at the angle itself (warm
 #: start, halved angle steps from a converged neighbour, the solve at the angle in the last continuation
-#: step and the cold start at the angle) [-]. A long path also uses this budget (see _cold_path).
+#: step and the cold start at the angle) [-]. Intermediate stages have separate budgets.
 #: Set 0 to remove all budgets.
 WORK_BUDGET = 250
 #: Work budget of the cold start at the zero-lift angle of the continuation path [-]. Measured: at most
@@ -110,6 +110,9 @@ COLD_START_BUDGET = 200
 #: that value with a margin of about 1.3. It is also above the former budget of the whole angle (250),
 #: so a step that the former budget allowed is not cut.
 STEP_BUDGET = 300
+# Keep the former shared limit as a private control for the failure-cost tests.
+# It can stop a converging path. No solver setting selects it.
+_SHARE_PATH_BUDGET = False
 #: Chord Reynolds number [-] below which convergence is uncertain in the section sweeps.
 _LOW_RE_WARNING = vii._FULL_LU_RE
 #: Largest wake length over the chord [-] without a warning. The far-wake model drives the wake shape
@@ -167,9 +170,8 @@ class StopRules:
         Largest sum of Newton iterations of the attempts at one angle
         (warm start, halved angle steps from a converged neighbour, the
         solve at the angle in the last step of the continuation path and
-        the cold start at the angle) [-]. Long paths also charge their
-        intermediate solves to this budget (see :func:`_cold_path`).
-        0 removes all budgets.
+        the cold start at the angle) [-]. The length of the continuation
+        path does not change this limit. 0 removes all budgets.
     cold_start_budget : int
         Largest sum of Newton iterations of the cold start at the
         zero-lift angle of the continuation path [-] (see
@@ -242,8 +244,7 @@ class _AngleWork:
     outside the continuation path). ``path_iterations`` counts the Newton
     iterations of the continuation path at other angles (the cold start at
     the zero-lift angle and the solves of its steps), which are charged to
-    the budget of their stage. On long paths they also count against the
-    budget of the angle. The result gives the sum of the two actual
+    the budget of their stage. The result gives the sum of the two actual
     counts. A reused solve reserves the same allowance as before, so it
     cannot give a later attempt more iterations.
     """
@@ -877,9 +878,7 @@ def solve_viscous(
         [-]. The continuation path from the zero-lift angle has its own
         budgets (:data:`COLD_START_BUDGET` for its cold start and
         :data:`STEP_BUDGET` for each step, see :class:`StopRules`).
-        A path too long for one default stagnation window per step in
-        :data:`WORK_BUDGET` also uses the angle budget. 0 removes all
-        budgets.
+        0 removes all budgets.
     lm_trials : int
         Largest number of damping values (one linear solve each) of a
         Levenberg-Marquardt fallback step of a Newton iteration after a
@@ -1356,6 +1355,7 @@ def finish_angle(body, alpha, re, prev, tol, max_iter, kw, bk=None, first=None, 
         warm_from = None if note.startswith(RESTART_NOTE + ": the first") else warm_from
     row.update(ctl.counters())
     row["_warm_from"] = warm_from
+    row["_reused_iterations"] = ctl.reused_iterations
     retry_notes = [n for n in ctl.retry_notes if res.reason not in n or not res._first_stop]
     if retry_notes:
         row["reason"] += "; " + "; ".join(retry_notes)
@@ -1643,13 +1643,9 @@ def _cold_path(body, alpha, re, tol, max_iter, kw, bk=None, ctl=None, cache=None
     up, or no convergence) is named in a note of the angle, and the cold
     start at the angle follows.
 
-    On a long path, each step could otherwise spend a full stage budget.
-    Use the angle budget as an additional limit if one default stagnation
-    window per step would exceed the default angle budget. This test uses
-    fixed defaults so that a smaller user budget does not change the path
-    of an ordinary angle. Every converged Newton solve needs at least one
-    iteration to confirm the structure. Skip the rest of a long path if
-    even one iteration per remaining step cannot fit.
+    Even a long path needs only its final solve to fit the remaining
+    angle budget. The number of intermediate steps gives no lower bound
+    on the work at the target. Skip the path when no target solve is left.
 
     Ground contact: when the section touches the ground at a probe angle
     of :func:`zero_lift_angle`, at the zero-lift angle or at a step of the
@@ -1667,7 +1663,7 @@ def _cold_path(body, alpha, re, tol, max_iter, kw, bk=None, ctl=None, cache=None
             if cache is not None:
                 cache["zero_lift"] = a0
         n = _continuation_steps(alpha, a0)
-        if ctl is not None and ctl.rules.work_budget > 0:
+        if _SHARE_PATH_BUDGET and ctl is not None and ctl.rules.work_budget > 0:
             ctl.long_path = n * vii.STALL_WINDOW > WORK_BUDGET
         if n > 0 and kw.get("height") is not None:
             path = (a0 if k == 0 else a0 + (alpha - a0) * k / n for k in range(n + 1))
@@ -1704,7 +1700,7 @@ def _cold_path(body, alpha, re, tol, max_iter, kw, bk=None, ctl=None, cache=None
                 _path_note(ctl, f"{cold_name} stopped: {stage.label()} used up")
             finally:
                 _leave_stage(ctl)
-            # A long path can cut the cold start at a different limit for each target.
+            # The independent cold-start limit is the same for every target.
             if cache is not None and not (ctl is not None and ctl.long_path):
                 cache[key] = (s0, r0)
         if r0 is not None and not r0.converged:
@@ -2068,7 +2064,8 @@ def solve_viscous_flapped(
 
         iters0 = int(row0["newton_iterations"])
         total_iterations += iters0
-        budget_iterations += iters0
+        # Reuse saves work but must not extend the total deflection budget.
+        budget_iterations += iters0 + row0.get("_reused_iterations", 0)
         total_linear_solves += int(row0["linear_solves"])
         total_solves += int(row0["newton_solves"])
         step_history.append((0.0, bool(row0["converged"]), iters0))

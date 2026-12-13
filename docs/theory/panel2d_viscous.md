@@ -126,26 +126,23 @@ Rules of the chain of attempts of one angle (`viscous.py`):
 - work budgets: the attempts at the angle itself (the warm start, the halved angle steps from a converged neighbour, the solve at the angle in the last continuation step and the cold start at the angle) use at most `work_budget` Newton iterations (default 250, `WORK_BUDGET`). The continuation path from the zero-lift angle has its own budgets: the cold start at the zero-lift angle at most `COLD_START_BUDGET` (200) and each continuation step, with its halved steps, at most `STEP_BUDGET` (300); `StopRules` holds them as `cold_start_budget` and `step_budget`. Each Newton solve gets the iterations that are left in its budget as its limit. When the budget of the angle is used up, the chain ends. When the budget of a stage of the path is used up, the path ends, the reason of a failed angle names the stage (for example "continuation path: continuation step 3 of 5, from -0.99 deg to 0.67 deg stopped: continuation-step budget of 300 Newton iterations used up"), and the cold start at the angle follows. A stage of the path that does not converge is named in the same way. The work counters of the result include the work of the path;
 - cold start: when the attempt from the quasi-simultaneous marches stops by stagnation, divergence or a non-finite residual with a residual above `COLD_SKIP_RESIDUAL` (1e-2), the third first estimate (direct marches with $\omega = 1$) is not tried. A failure of the first estimate does not end the cold start, because the quasi-simultaneous marches often rescue it;
 - halved angle steps: when the solve at an intermediate angle stops by stagnation, that step is not halved again and the halving at that level ends. The second half-step (from the intermediate angle to the angle) is always halved again;
-- The sweep keeps the inviscid zero-lift angle and the cold start there
-  for each wake map. A cold start on a long path can depend on the
-  target budget. The solver does not save that start for other angles.
-- A path is long when one default stagnation window per step would
-  exceed the default angle budget (`n * STALL_WINDOW > WORK_BUDGET` for
-  `n` steps). This criterion uses the default work estimates even if the
-  caller changes a limit. A long path shares the angle budget across
-  its cold start, all steps, both wake maps and target attempts. Each
-  stage also keeps its own limit. Each successful solve needs at least
-  one iteration to confirm the structure. If the remaining steps cannot
-  fit even at that cost, the solver tries the target directly with the
-  remaining budget. A high angle can still converge. A path that needs
-  more work can stop at this limit. Set `work_budget=0` to remove the budgets.
+- The sweep keeps the inviscid zero-lift angle and one cold start there
+  for each wake map. The cold-start limit is the same for every target.
+- These limits apply at all distances from the zero-lift angle. The probe
+  and the attempts at the target share the angle budget across both wake
+  maps. The intermediate steps use their own budgets. The total work can
+  therefore exceed `work_budget`. Even when the number of steps exceeds
+  the remaining angle budget, the last solve can still converge within
+  that budget. If the probe uses the full angle budget, the solver skips
+  the path because it cannot run the last solve.
 - At the same target angle the attempts share one coupling system.
   Each wake map has its own interpolation matrix. Direct starts use copies
   of the same march. The cold attempt reuses a failed probe only if
   it has enough iterations to reach the same stop and the residual
   window did not cause the stop. Otherwise it starts again from the
   saved estimate to keep the retry history. A reused solve reserves
-  its former budget. The counters include only the work performed.
+  its former allowance, also in the total budget for flap deflection.
+  The counters include only the work performed.
 
 Each early stop is named in the reason of a failed angle ("stagnation", "divergence", "singular", "work budget", "cold start ended", "halving of the angle step ended"). `stall_window=0` switches the stagnation stops and the end of the cold start off, `divergence_factor=0` the divergence stop and `work_budget=0` the budget. With all three off and `lm_trials=12` (the former fixed number of trials), the Newton iterations are those of the solver before the early stops (the reuse of the zero-lift cold start changes only the work); there, a case that met a singular matrix raised an exception.
 
