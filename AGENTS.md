@@ -67,6 +67,7 @@ Also run `python validation/gpu_gate.py <log.md>` on a machine with an NVIDIA GP
 - **Never** read the source code of another tool to find out how it does something. Work from the published method (papers, books, reports), and cite that source in the docstring and the theory manual.
 - Some code is the same in every correct implementation (a textbook formula, a standard algorithm). That is acceptable when you wrote it from the published method yourself.
 - You may run another tool as a black box (inputs and outputs only) when the task asks for a comparison.
+- When you describe Ventorum, describe it correctly: it implements published methods, and some of them are also used by other programs (for example the panel method of the VSAERO theory report, NASA CR-4023). Say that Ventorum shares these underlying models from the literature. Never describe Ventorum as a copy, a port, a clone or an open-source version of another program. See "Sources and relation to other tools" in `docs/theory/index.md`.
 - **Never** add a dependency without the owner's approval. Approved dependencies must be free to use; keep their versions bounded in `pyproject.toml`.
 
 ## Data and security (never)
