@@ -765,7 +765,7 @@ def _station(Xd, UE, b, g, k0):
             _seed(UE[b, g], k0 + 3))
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def evaluate(interval, sim, te, Xd, UE, re_b, R, J, Ju, need_jac):
     """Fill the residuals and (when asked) the Jacobians of all equations of a batch.
 
@@ -875,7 +875,7 @@ def evaluate_tail(sim, te, Xd, UE, re_b, R, J, Ju, need_jac):
                 Ju[b, row, gl] += d[7]
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def evaluate_residuals(interval, sim, te, Xd, UE, re_b, R):
     """Fill the residuals of all equations of a batch (no Jacobian).
 
@@ -905,7 +905,7 @@ def evaluate_residuals(interval, sim, te, Xd, UE, re_b, R):
     evaluate_tail(sim, te, Xd, UE, re_b, R, dummy, dummy, False)
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def evaluate_coo(interval, sim, te, Xd, UE, re_b, R, Jv, Juv):
     """Fill the residuals and the Jacobian entries of all equations of a batch in coordinate form.
 
@@ -1039,7 +1039,7 @@ def coo_indices(flat):
     return b9, r9, jc, b9[:, :3], r9[:, :3], ju
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def newton_matrix(J, Ju, dd_dx, dd_du, M):
     """Replace the delta_star columns of J by the columns of the station variables (in place).
 
@@ -1247,7 +1247,7 @@ def _march_edge(coupled, law_a, law_d, ue, k, mm, g, ds):
     mm[g] = ue[k] * ds
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def march_side(nodes, ue, a, re, hs, f0, dxi, ncrit, jf, wfv, coupled, ui, D, mm):
     """March one side for the first estimate (copy of :func:`ventorum.panel2d.vii._march_side_reference`).
 
@@ -1353,7 +1353,7 @@ def march_side(nodes, ue, a, re, hs, f0, dxi, ncrit, jf, wfv, coupled, ui, D, mm
     return out, itr
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def march_wake(xd, ue_all, n, wake_len, re, coupled, ui, D, mm):
     """March the wake stations n + 1 to n + nw - 1 (copy of the wake loop of :func:`ventorum.panel2d.vii.initial_state`).
 
@@ -1433,7 +1433,7 @@ def _source_global(px, py, sx, sy, ex, ey):
     return u * tx - v * ty, u * ty + v * tx
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def sheet_velocity(px, py, nodes, gamma, te_kv, te_ks, blunt, ground, vx, vy):
     """Return the velocity at one point: the free stream plus the vortex sheet of one airfoil.
 

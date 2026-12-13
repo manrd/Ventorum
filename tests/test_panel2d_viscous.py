@@ -529,14 +529,14 @@ def test_newton_steps_split_a_singular_batch():
 
 
 def _singular_newton_matrix(monkeypatch, n_nodes, lm_fails=True):
-    """Make the Newton matrix (size 3 n_st) singular; optionally make the Levenberg-Marquardt fallback fail."""
+    """Make both the reduced and the full Newton matrix singular. Optionally fail the damping step."""
     from ventorum.panel2d import vii
 
     n3 = 3 * (n_nodes + 31)  # stations: nodes and 31 wake nodes (30 wake panels)
     solve = vii._Backend.solve
 
     def singular(self, A, b):
-        if A.shape[-1] == n3:
+        if A.shape[-1] in (n3, n3 // 3):
             raise np.linalg.LinAlgError("Singular matrix")
         return solve(self, A, b)
 

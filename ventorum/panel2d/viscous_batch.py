@@ -10,7 +10,11 @@ Jacobian code (:mod:`ventorum.panel2d.vii` and
   settings form a sequence; its angles are solved in the order of the
   sequential solver (the angles >= 0 upwards, then the angles < 0 downwards,
   each from the converged state of the previous angle).
-* Pass p takes the p-th angle of every sequence. Within a pass, the cases
+* On the compiled CPU float64 path, a machine profile can instead run
+  independent sequences in parallel. A worker follows the sequential
+  solver through both legs and all restart attempts. The full tuner
+  measures workers and threads per worker together.
+* On the other paths, pass p takes the p-th angle of every sequence. Within a pass, the cases
   with the same node and wake counts are solved together: one batched
   Newton iteration whose edge velocities, mass-defect influence matrices
   and linear solves (``torch.linalg.solve`` on the batch) run on the chosen
@@ -42,6 +46,7 @@ switch to float64).
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import warnings
 from dataclasses import dataclass
@@ -54,6 +59,7 @@ from ventorum.core.errors import InputError
 from ventorum.panel2d import coupling as cp
 from ventorum.panel2d import vii
 from ventorum.panel2d import viscous as vs
+from ventorum.utils import parallel as par
 from ventorum.utils.parallel import blas_single_thread
 
 __all__ = ["ViscousCase", "ViscousBatchResult", "solve_viscous_batch"]
@@ -347,22 +353,40 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
                   reference=_stored_reference(c0))
         plans.append({"idx": idx, "up": up, "dn": dn, "kw": kw, "body": body, "case": c0, "prev": None,
                       "first": None, "rows": {}, "states": {}, "rules": _rules(c0), "cache": {}})
-    with blas_single_thread():
-        n_up = max(len(p["up"]) for p in plans)
-        for k in range(n_up):
-            _pass([(p, p["up"][k]) for p in plans if k < len(p["up"])], bk, upward=True)
-        for p in plans:
-            p["prev"] = p["first"]
-        n_dn = max(len(p["dn"]) for p in plans)
-        for k in range(n_dn):
-            _pass([(p, p["dn"][k]) for p in plans if k < len(p["dn"])], bk, upward=False)
-        for p in plans:
-            # Flagged angles: a warm start from the next angle closer to 0 deg without a sawtooth (sequential rule).
-            c = p["case"]
-            vs.restart_false_branches(p["rows"], p["states"], p["body"], c.Re, c.tol, c.max_iter, p["kw"], bk,
-                                      rules=p["rules"])
+    ordered = plans
+    if bk["xp"] is np:
+        # A sensitive sequence needs the original LU thread count. Run
+        # it outside the pool limit, even when it shares a grid with
+        # ordinary sequences. Keep the original order for the reports.
+        plans = []
+        with blas_single_thread():
+            for p in ordered:
+                if p["case"].Re <= vii._FULL_LU_RE:
+                    p["rows"] = _cpu_sequence(p)
+                else:
+                    plans.append(p)
+    split = par._panel2d_plan(len(plans)) if bk["xp"] is np and len(plans) > 1 else None
+    if split is not None and split.source == "profile":
+        for p, rows in zip(plans, par._run_panel2d_cases(_cpu_sequence, plans, split)):
+            p["rows"] = rows
+    elif plans:
+        lu = par._panel2d_lu() if bk["xp"] is np else contextlib.nullcontext()
+        with lu, blas_single_thread():
+            n_up = max(len(p["up"]) for p in plans)
+            for k in range(n_up):
+                _pass([(p, p["up"][k]) for p in plans if k < len(p["up"])], bk, upward=True)
+            for p in plans:
+                p["prev"] = p["first"]
+            n_dn = max(len(p["dn"]) for p in plans)
+            for k in range(n_dn):
+                _pass([(p, p["dn"][k]) for p in plans if k < len(p["dn"])], bk, upward=False)
+            for p in plans:
+                # Flagged angles: a warm start from the next angle closer to 0 deg without a sawtooth (sequential rule).
+                c = p["case"]
+                vs.restart_false_branches(p["rows"], p["states"], p["body"], c.Re, c.tol, c.max_iter, p["kw"], bk,
+                                          rules=p["rules"])
     out = [None] * len(parsed)
-    for p in plans:
+    for p in ordered:
         c = p["case"]
         length = vs._wake_in_chords(c.coordinates, p["kw"]["chord_ref"], c.wake_length)
         note = vs.warn_long_wake(length, "solve_viscous_batch")
@@ -380,6 +404,24 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
             # A copy per case: two cases with the same sequence and angle must not share arrays.
             out[i] = vs.ViscousResult(**{f: copy.deepcopy(r[f]) for f in vs._FIELDS})
     return ViscousBatchResult(out)
+
+
+def _cpu_sequence(plan):
+    """Solve one sequence on the CPU. Release its states before the next sequence."""
+    c = plan["case"]
+    body, kw, rules = plan["body"], plan["kw"], plan["rules"]
+    rows, states, cache = {}, {}, {}
+    first = None
+    for leg in (plan["up"], plan["dn"]):
+        prev = first
+        for a in leg:
+            rows[a], state = vs._solve_angle(body, a, c.Re, prev, c.tol, c.max_iter, kw, rules, cache)
+            if rows[a]["converged"]:
+                prev = states[a] = state
+                if first is None:
+                    first = state
+    vs.restart_false_branches(rows, states, body, c.Re, c.tol, c.max_iter, kw, rules=rules)
+    return rows
 
 
 def _pass(items, bk, upward):

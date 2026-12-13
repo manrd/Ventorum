@@ -92,10 +92,16 @@ from ventorum.ibl2d import transition as tr
 from ventorum.ibl2d.dual import variables
 from ventorum.ibl2d.dual import variables as _SEED_VARIABLES
 from ventorum.panel2d import viscous_numba as _vnb
+from ventorum.panel2d import _elimination
 from ventorum.panel2d.coupling import CouplingSystem
+from ventorum.utils.parallel import _panel2d_parallel_rows, blas_single_thread
 
 __all__ = ["CaseSetup", "CaseState", "NewtonResult", "newton_solve", "initial_state", "start_residual", "case_outputs"]
 
+#: At and below the low-Re warning boundary the full pivot sequence is
+#: necessary. A change of LU order alone can move a stalled retry by
+#: more than round-off (symmetric airfoil, zero incidence).
+_FULL_LU_RE = 1e5
 #: A node closer to the stagnation point than this fraction of its next interval is not a station [-].
 STAGNATION_DROP = 0.1
 #: Largest residual at which the coupling factor omega of a cold start is doubled (path only) [-].
@@ -276,8 +282,8 @@ class NewtonResult:
     reason : str
         Convergence status or failure reason.
     linear_solves : int
-        Solves of the Newton or Levenberg-Marquardt linear system (size
-        three times the station count).
+        Newton steps and Levenberg-Marquardt trials. Count a Newton
+        step once, also when it needs a full factorization.
     status : str
         "converged", "stagnation", "divergence", "not_finite", "singular"
         or "max_iter".
@@ -292,6 +298,7 @@ class NewtonResult:
     linear_solves: int = 0
     status: str = ""
     _first_stop: str = field(default="", init=False, repr=False, compare=False)
+    _window_stop: bool = field(default=False, init=False, repr=False, compare=False)
 
 
 # ---------------------------------------------------------------------------
@@ -644,7 +651,15 @@ def linalg_errors(xp=np) -> tuple:
     return (np.linalg.LinAlgError, xp.linalg.LinAlgError)
 
 
-def _newton_steps(be, J, R):
+def _station_steps(be, jac, rhs, split, wall):
+    """Solve for the mixed second variables. Recover the other two variables."""
+    a, b, bad = _elimination.reduce_stations(jac, rhs, split, wall)
+    mass, singular = _newton_steps(be, be.arr(a[2]), be.arr(-b[2]))
+    bad |= singular
+    return _elimination.recover(rhs, a, b, mass, bad), bad
+
+
+def _newton_steps(be, J, R, split=None, wall=None):
     """Return the Newton steps of a batch and the mask of the cases with a singular matrix.
 
     The batch is solved at once. When that solve fails with a singular
@@ -659,12 +674,38 @@ def _newton_steps(be, J, R):
         Jacobians, shape (B, 3 n_st, 3 n_st).
     R : array
         Residuals, shape (B, 3 n_st).
+    split : np.ndarray, optional
+        Indices of the upper nodes of the stagnation panels. Without the
+        structure, use the full solve.
+    wall : int, optional
+        Number of surface nodes per case.
 
     Returns
     -------
     tuple
         Host steps, shape (B, 3 n_st), and a boolean mask of shape (B,).
     """
+    if split is not None and _FAST and _vnb.HAVE_NUMBA and _host_float64(be):
+        # M. Drela (1989), section 3.3. Only the second station variable
+        # has dense columns. Keep the original system for the damping step.
+        jac, rhs = be.host(J), -be.host(R)
+        out, bad = _station_steps(be, jac, rhs, split, wall)
+        check = _elimination.check_parallel if _panel2d_parallel_rows() else _elimination.check_serial
+        ok = check(jac, rhs, out)
+        # Local pivots do not bound growth along a side. Try one step of
+        # iterative refinement before full LU (Golub and Van Loan, 2013).
+        for k in np.flatnonzero(~ok & ~bad):
+            row = slice(k, k + 1)
+            defect = rhs[row] - (jac[row] @ out[row, :, None])[..., 0]
+            delta, failed = _station_steps(be, jac[row], defect, split[row], wall)
+            out[row] += delta
+            bad[row] = failed | ~check(jac[row], rhs[row], out[row])
+        if bad.any():
+            # A failed local elimination need not mean a singular Newton
+            # matrix. Retry just these cases with the full pivot search.
+            idx = np.flatnonzero(bad)
+            out[idx], bad[idx] = _newton_steps(be, J[idx], R[idx])
+        return out, bad
     nb = int(R.shape[0])
     try:
         return be.host(be.solve(J, -R)), np.zeros(nb, dtype=bool)
@@ -786,7 +827,20 @@ class _Backend:
         """Return a host numpy array (float64)."""
         if not self.torch:
             return a
-        return a.detach().double().cpu().numpy()
+        return a.detach().cpu().numpy().astype(np.float64, copy=False)
+
+    def host_fields(self, *fields):
+        """Copy fields of one device evaluation to the host in one transfer."""
+        if _host_float64(self):
+            return tuple(self.host(a) for a in fields)
+        flat = self.host(self.xp.cat([a.reshape(-1) for a in fields]))
+        result = []
+        offset = 0
+        for a in fields:
+            end = offset + a.numel()
+            result.append(flat[offset:end].reshape(a.shape))
+            offset = end
+        return tuple(result)
 
 
 class _HostBackend(_Backend):
@@ -896,35 +950,36 @@ def _evaluate_device(be: _Backend, lists: _Lists, Xd, UE, re_b, need_jac: bool):
     to the device; the Jacobians are copied as their nonzero entries (12 per
     equation row, :func:`ventorum.panel2d.viscous_numba.evaluate_coo`) and
     scattered into the dense device arrays. In float32 the values are
-    rounded to float32 on the device. This replaces some thousand small
-    device operations of the reference code (about 180 ms per evaluation on
-    a GTX 1660 SUPER, measured) by two copies of the size of the equations.
+    rounded to float32. Pack each direction into one transfer. Only
+    changes of the equation lists require a new scatter index array.
     """
-    torch = be.xp
-    Xn = np.ascontiguousarray(Xd.detach().to("cpu", torch.float64).numpy())
-    Un = np.ascontiguousarray(UE.detach().to("cpu", torch.float64).numpy())
-    rn = np.ascontiguousarray(re_b.detach().to("cpu", torch.float64).numpy())
+    Xn, Un, rn = be.host_fields(Xd, UE, re_b)
     nbat, nst, _ = Xn.shape
-    R = np.zeros((nbat, 3 * nst))
-
-    def dev(a):
-        return torch.from_numpy(a).to(device=be.device, dtype=be.dtype)
-
+    n3 = 3 * nst
     if not need_jac:
+        R = np.zeros((nbat, n3))
         _trial_residuals(lists.flat, Xn, Un, rn, R)
-        return dev(R), None, None
+        return be.arr(R), None, None
     key = str(be.device)
     if lists.coo is None or lists.coo[0] != key:
-        lists.coo = (key, tuple(torch.from_numpy(a).to(be.device) for a in _vnb.coo_indices(lists.flat)))
-    jb, jr, jc, ub, ur, uc = lists.coo[1]
-    Jv = np.empty((jb.shape[0], 9))
-    Juv = np.empty((jb.shape[0], 3))
-    _vnb.evaluate_coo(*lists.flat, Xn, Un, rn, R, Jv, Juv)
-    J = be.zeros((nbat, 3 * nst, 3 * nst))
-    Ju = be.zeros((nbat, 3 * nst, nst))
-    J.index_put_((jb, jr, jc), dev(Jv), accumulate=True)
-    Ju.index_put_((ub, ur, uc), dev(Juv), accumulate=True)
-    return dev(R), J, Ju
+        jb, jr, jc, ub, ur, uc = _vnb.coo_indices(lists.flat)
+        j = ((jb * n3 + jr) * n3 + jc).ravel()
+        u = ((ub * n3 + ur) * nst + uc).ravel()
+        index = be.arr(np.concatenate((j, u)), integer=True)
+        lists.coo = (key, index[:j.size], index[j.size:])
+    _, j, u = lists.coo
+    nr = nbat * n3
+    cut = nr + j.numel()
+    values = np.empty(cut + u.numel())
+    R = values[:nr].reshape(nbat, n3)
+    R.fill(0.0)
+    _vnb.evaluate_coo(*lists.flat, Xn, Un, rn, R, values[nr:cut].reshape(-1, 9), values[cut:].reshape(-1, 3))
+    data = be.arr(values)
+    J = be.zeros((nbat, n3, n3))
+    Ju = be.zeros((nbat, n3, nst))
+    J.view(-1).index_add_(0, j, data[nr:cut])
+    Ju.view(-1).index_add_(0, u, data[cut:])
+    return data[:nr].view(nbat, n3), J, Ju
 
 
 def _evaluate_reference(be: _Backend, lists: _Lists, Xd, UE, re_b, need_jac: bool):
@@ -1617,35 +1672,37 @@ def _lm_step(be, setup, st, x0, J, R, r0, ui, D, S, mask, mu, trials=LM_TRIALS):
     (None, mu) when no step decreases it. The third value is the number of
     linear solves.
     """
-    G = J.T @ J
-    g = J.T @ R
-    dg = np.diag(G).copy()
-    dg = np.where(dg > 0.0, dg, 1.0)
-    lists = _build_lists([setup], [st])
-    drop_b = np.array([0] if st.drop >= 0 else [], dtype=int)
-    drop_g = np.array([st.drop] if st.drop >= 0 else [], dtype=int)
-    one = be.arr(np.array([setup.re_l]))
-    n_solves = 0
-    for _ in range(int(trials)):
-        n_solves += 1
-        try:
-            d = np.linalg.solve(G + mu * np.diag(dg), -g).reshape(-1, 3)
-        except np.linalg.LinAlgError:
+    with blas_single_thread():
+        G = J.T @ J
+        g = J.T @ R
+        dg = np.diag(G).copy()
+        dg = np.where(dg > 0.0, dg, 1.0)
+        lists = _build_lists([setup], [st])
+        drop_b = np.array([0] if st.drop >= 0 else [], dtype=int)
+        drop_g = np.array([st.drop] if st.drop >= 0 else [], dtype=int)
+        one = be.arr(np.array([setup.re_l]))
+        n_solves = 0
+        for _ in range(int(trials)):
+            n_solves += 1
+            try:
+                d = np.linalg.solve(G + mu * np.diag(dg), -g).reshape(-1, 3)
+            except np.linalg.LinAlgError:
+                mu *= 10.0
+                continue
+            lam = _limit_step(setup, st, x0, d, ui, D, S, mask)
+            if lam > 0.0:
+                xt = x0 + lam * d
+                # A rejected trial can give non-finite values; the test below refuses them.
+                with np.errstate(all="ignore"):
+                    Rt, _, UEt = _residual_m(be, lists, be.arr(xt[None]), be.arr(ui[None]), be.arr(D[None]), one,
+                                             be.arr(S[None]), drop_b, drop_g, False)
+                rt_h, uet_h = be.host_fields(Rt, UEt)
+                rn = float(np.sqrt(np.sum(rt_h ** 2)))
+                ue_t = uet_h[0]
+                if np.isfinite(rn) and rn < r0 and np.all(ue_t[mask] > 0.0):
+                    return xt, max(mu * 0.1, 1e-12), n_solves
             mu *= 10.0
-            continue
-        lam = _limit_step(setup, st, x0, d, ui, D, S, mask)
-        if lam > 0.0:
-            xt = x0 + lam * d
-            # A rejected trial can give non-finite values; the test below refuses them.
-            with np.errstate(all="ignore"):
-                Rt, _, UEt = _residual_m(be, lists, be.arr(xt[None]), be.arr(ui[None]), be.arr(D[None]), one,
-                                         be.arr(S[None]), drop_b, drop_g, False)
-            rn = float(np.sqrt(np.sum(be.host(Rt) ** 2)))
-            ue_t = be.host(UEt)[0]
-            if np.isfinite(rn) and rn < r0 and np.all(ue_t[mask] > 0.0):
-                return xt, max(mu * 0.1, 1e-12), n_solves
-        mu *= 10.0
-    return None, 1e-3, n_solves
+        return None, 1e-3, n_solves
 
 
 class _EarlyStop(NamedTuple):
@@ -1824,39 +1881,43 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
             lists_cache["lists"] = _build_lists([setups[i] for i in idx], [states[i] for i in idx])
         return lists_cache["lists"]
 
-    def assemble(idx, refresh=True):
+    def assemble(idx):
         for i in idx:
             if i not in sens:
                 sens[i] = (be.arr(setups[i].sens), be.arr(setups[i].base))
-            # P and B depend on the stagnation structure only. Rebuild them when
-            # that structure differs from the one they were built for, also
-            # when the caller does not ask for a refresh: a structure update
-            # (for example the last pass of the omega loop) can move it after
-            # the last refresh.
+            # A structure update can move stagnation even on the last
+            # pass of the omega loop. Check the actual indices each time.
             key = (states[i].i_s, states[i].drop)
-            if refresh or i not in mats or mats[i][2] != key:
+            if not _FAST or i not in mats or mats[i][2] != key:
                 mats[i] = (*_p_and_b(setups[i], states[i]), key)
         X = be.arr(np.stack([states[i].x for i in idx]))
-        # The matrices depend on the cases, their structure (stagnation node and dropped node) and omega only.
-        # The same inputs give the same products, so the last products are reused when these are unchanged
-        # (the result does not change).
-        akey = tuple((i, mats[i][2], float(omega[i])) for i in idx)
-        if _FAST and assembled.get("key") == akey:
-            return (*assembled["mats"][:2], X, *assembled["mats"][2:])
+        geometry = tuple((i, mats[i][2]) for i in idx)
+        factors = tuple(float(omega[i]) for i in idx)
+        if _FAST and assembled.get("geometry") == geometry:
+            if assembled["factors"] != factors:
+                # Always scale the original product, even after a rejected
+                # change of omega. Do not accumulate rounding errors.
+                assembled["om"] = be.arr(factors)
+                assembled["D"] = assembled["product"] * assembled["om"][:, None, None]
+                assembled["factors"] = factors
+                assembled.pop("host", None)
+            return assembled["ui"], assembled["D"], X, *assembled["other"]
         P = be.arr(np.stack([mats[i][0] for i in idx]))
         B = be.arr(np.stack([mats[i][1] for i in idx]))
         sens_b = be.stack([sens[i][0] for i in idx])
         base_b = be.stack([sens[i][1] for i in idx])
-        om = be.arr(omega[list(idx)])
+        om = be.arr(factors)
         ue_inv = (P @ base_b[:, :, None])[:, :, 0]
-        D = (P @ (sens_b @ B)) * om[:, None, None]
+        product = P @ (sens_b @ B)
+        D = product * om[:, None, None]
         re_b = be.arr(np.array([setups[i].re_l for i in idx]))
         masks = np.stack([_station_mask(setups[i], states[i]) for i in idx])
         drop_b = np.array([k for k, i in enumerate(idx) if states[i].drop >= 0], dtype=int)
         drop_g = np.array([states[i].drop for i in idx if states[i].drop >= 0], dtype=int)
         S = be.arr(np.stack([_dstar_mask(setups[i], states[i]) for i in idx]).astype(float))
-        assembled["key"] = akey
-        assembled["mats"] = (ue_inv, D, re_b, masks, drop_b, drop_g, S)
+        assembled.clear()
+        assembled.update(geometry=geometry, factors=factors, structure=(B, sens_b, base_b),
+                         om=om, ui=ue_inv, product=product, D=D, other=(re_b, masks, drop_b, drop_g, S))
         return ue_inv, D, X, re_b, masks, drop_b, drop_g, S
 
     def edge(ue_inv, D, X, S):
@@ -1872,7 +1933,7 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
         # stagnation point: the structure is updated first; omega is halved only
         # when that does not help.
         for _ in range(20):
-            ue_inv, D, X, re_b, masks, _, _, S = assemble(active, refresh=True)
+            ue_inv, D, X, re_b, masks, _, _, S = assemble(active)
             ok = edge_ok(be.host(edge(ue_inv, D, X, S)), masks)
             if np.all(ok):
                 break
@@ -1893,7 +1954,7 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
                         best_it[i] = it
                         best_res[i] = np.inf
                 for _ in range(3):
-                    ue_inv, D, X, re_b, masks, _, _, S = assemble(active, refresh=True)
+                    ue_inv, D, X, re_b, masks, _, _, S = assemble(active)
                     ok = edge_ok(be.host(edge(ue_inv, D, X, S)), masks)
                     moved = False
                     for k, i in enumerate(active):
@@ -1909,7 +1970,7 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
                         no_step[i] = 0
             changed = np.zeros(len(active), dtype=bool)
             if it > 0:
-                ue_inv, D, X, re_b, masks, _, _, S = assemble(active, refresh=False)
+                ue_inv, D, X, re_b, masks, _, _, S = assemble(active)
                 UE0, _ = _edge(be, ue_inv, D, X, S)
                 x2 = X[:, :, 1]
                 # A dropped stagnation node has no edge velocity (zero) and no
@@ -1917,13 +1978,11 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
                 mk = be.arr(masks.astype(float))
                 ds0 = S * x2 + (1.0 - S) * x2 / (UE0 * mk + (1.0 - mk))
                 mfull = S * UE0 * x2 + (1.0 - S) * x2
-                Bm = be.arr(np.stack([mats[i][1] for i in active]))
-                sens_b = be.stack([sens[i][0] for i in active])
-                base_b = be.stack([sens[i][1] for i in active])
-                om = be.arr(omega[active])
+                Bm, sens_b, base_b = assembled["structure"]
+                om = assembled["om"]
                 nn = setups[active[0]].n
                 gam0 = base_b[:, :nn] + om[:, None] * (sens_b[:, :nn] @ (Bm @ mfull[:, :, None]))[:, :, 0]
-                pre_ue, pre_ds, pre_gam = be.host(UE0), be.host(ds0), be.host(gam0)
+                pre_ue, pre_ds, pre_gam = be.host_fields(UE0, ds0, gam0)
                 for k, i in enumerate(active):
                     # The transition intervals follow the iterate. A cycle of an interval
                     # far from convergence is a transient of the iteration; the solve
@@ -1936,15 +1995,14 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
                     if changed[k]:
                         best_it[i] = it
                         best_res[i] = np.inf
-            ue_inv, D, X, re_b, masks, drop_b, drop_g, S = assemble(active, refresh=bool(np.any(changed)) or it == 0)
+            ue_inv, D, X, re_b, masks, drop_b, drop_g, S = assemble(active)
             lists = lists_for(active)
             # After a structure change the iterate can leave the range of a
             # closure (non-finite values). The test below handles a non-finite
             # residual, so numpy must not warn about it.
             with np.errstate(all="ignore"):
                 R, J, UE = _residual_m(be, lists, X, ue_inv, D, re_b, S, drop_b, drop_g, True)
-            R_h = be.host(R)
-            ue_h = be.host(UE)
+            R_h, ue_h = be.host_fields(R, UE)
             res = np.max(np.abs(R_h), axis=1)
             res = np.where(np.isfinite(res), res, np.inf)
             if verbose:
@@ -1993,6 +2051,7 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
                 elif stop is not None and it < max_iter:
                     results[i] = NewtonResult(states[i], ue_h[k], False, it, float(res[k]), stop[1], int(n_lin[i]),
                                               stop[0])
+                    results[i]._window_stop = getattr(stop, "window", False)
                     done.append(k)
                 elif it == max_iter:
                     results[i] = NewtonResult(states[i], ue_h[k], False, it, float(res[k]),
@@ -2006,23 +2065,29 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
             if len(keep) < len(active):
                 kk = be.arr(np.array(keep), True)
                 R, J = R[kk], J[kk]
+                R_h = R_h[keep]
                 active = [active[k] for k in keep]
-                ue_inv, D, X, re_b, masks, drop_b, drop_g, S = assemble(active, refresh=False)
+                ue_inv, D, X, re_b, masks, drop_b, drop_g, S = assemble(active)
                 lists = lists_for(active)
-            dx_h, singular = _newton_steps(be, J, R)
+            split = None
+            if all(setups[i].re > _FULL_LU_RE for i in active):
+                split = np.array([states[i].i_s for i in active])
+            dx_h, singular = _newton_steps(be, J, R, split, setups[active[0]].n)
             dx_h = dx_h.reshape(len(active), -1, 3)
             res_k = res[keep]
             ue_k = ue_h[keep]
             X_h = be.host(X)
-            ui_h = be.host(ue_inv)
-            D_h = be.host(D)
-            S_h = be.host(S)
+            # The dense influence matrix need only cross the device boundary
+            # when the structure, active set or coupling strength changes.
+            if "host" not in assembled:
+                assembled["host"] = be.host_fields(ue_inv, D, S)
+            ui_h, D_h, S_h = assembled["host"]
             lam = np.ones(len(active))
             for k, i in enumerate(active):
                 # A singular Newton matrix gives no direction (zero step, no line search).
                 lam[k] = 0.0 if singular[k] else _limit_step(setups[i], states[i], X_h[k], dx_h[k], ui_h[k], D_h[k],
                                                              S_h[k], masks[k])
-            r0 = np.sqrt(np.sum(be.host(R) ** 2, axis=1))
+            r0 = np.sqrt(np.sum(R_h ** 2, axis=1))
             accept = np.zeros(len(active), dtype=bool)
             for _ in range(20):
                 if np.all(accept):
@@ -2032,15 +2097,15 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
                 # negative value, overflow); the test below refuses them.
                 with np.errstate(all="ignore"):
                     Rt, _, UEt = _residual_m(be, lists, Xt, ue_inv, D, re_b, S, drop_b, drop_g, False)
-                    rn = np.sqrt(np.sum(be.host(Rt) ** 2, axis=1))
-                ok = np.isfinite(rn) & (rn <= (1.0 - 1e-4 * lam) * r0) & edge_ok(be.host(UEt), masks)
+                    rt_h, uet_h = be.host_fields(Rt, UEt)
+                    rn = np.sqrt(np.sum(rt_h ** 2, axis=1))
+                ok = np.isfinite(rn) & (rn <= (1.0 - 1e-4 * lam) * r0) & edge_ok(uet_h, masks)
                 for k in range(len(active)):
                     if not accept[k]:
                         if ok[k]:
                             accept[k] = True
                         else:
                             lam[k] *= 0.5
-            J_h = None
             for k, i in enumerate(active):
                 n_lin[i] += 1
                 if accept[k] and lam[k] >= LM_SWITCH and not singular[k]:
@@ -2050,10 +2115,7 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
                 else:
                     # The Newton direction makes little progress (a near-singular
                     # Jacobian): Levenberg-Marquardt steps instead.
-                    if J_h is None:
-                        J_h = be.host(J)
-                        R_hk = be.host(R)
-                    xn, lm_mu[i], n_lm = _lm_step(be, setups[i], states[i], X_h[k], J_h[k], R_hk[k], r0[k], ui_h[k],
+                    xn, lm_mu[i], n_lm = _lm_step(be, setups[i], states[i], X_h[k], be.host(J[k]), R_h[k], r0[k], ui_h[k],
                                                   D_h[k], S_h[k], masks[k], lm_mu[i],
                                                   lm_trials if lm_failed[i] else LM_TRIALS)
                     n_lin[i] += n_lm

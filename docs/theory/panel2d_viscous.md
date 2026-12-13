@@ -39,7 +39,50 @@ Per station: $\theta$, the mass defect $m$ and $c$ ($N$ laminar, $\sqrt{C_\tau}$
 - first wake station: $\theta_w = \theta_u + \theta_l$, $\delta^*_w = \delta^*_u + \delta^*_l + h_{TE}$ ($h_{TE}$ the trailing-edge gap normal to the bisector; Drela 1989), and $C_{\tau,w}$ the $\theta$-weighted mean of the two sides (a side that is still laminar at the trailing edge enters with $0.7\,C_{\tau,EQ}$); the weighted mean is eq. (29) of Drela (1989);
 - other wake stations: the wake interval equations (no skin friction, doubled dissipation).
 
-The Jacobian is exact: forward-mode derivatives of the station equations with respect to $(\theta, \delta^*, c, u_e)$, then the chain rule through $\delta^* = m/u_e$ and $u_e(m)$. The linear system is dense ($3 \times$ the number of stations) and is solved directly.
+The Jacobian is exact: forward-mode derivatives of the station equations with respect to $(\theta, \delta^*, c, u_e)$, then the chain rule through $\delta^* = m/u_e$ and $u_e(m)$. Only the second variable has dense columns.
+
+## Station elimination
+
+Above the low-Reynolds-number warning boundary, the compiled float64
+CPU solver eliminates two increments per station
+before the global solve (M. Drela 1989, section 3.3). Let $z$ contain
+the increments of the second variable, including $\delta^*$ at the two
+first stations. Let $y_g=(\Delta\theta_g,\Delta c_g)^T$. The three
+linearized equations at station $g$ have the form
+
+```{math}
+A_g y_g + B_g z + \sum_{u \in U_g} C_{gu} y_u = -R_g .
+```
+
+Process each surface from stagnation to the trailing edge, then the wake.
+The set $U_g$ includes the extra upstream station after transition and
+both trailing edges at the wake start. Substitute the known relations
+$y_u=b_u-F_u z$. Pivot on the two columns of $A_g$ in the three local
+rows. The first two rows give $y_g=b_g-F_g z$. The third gives one row
+of the dense system for $z$. A dropped node keeps its identity rows.
+This procedure takes quadratic work before the dense factorization.
+For $n$ stations the leading LU term falls from $2(3n)^3/3$ to $2n^3/3$.
+
+Local pivoting cannot bound error growth along a side. Check the step
+against every original equation. With $d=3n$, accept the linear solve
+only when each absolute residual is at most
+$8(d+1)\epsilon (|J|\,|\Delta x|+|R|)$ in that row. The scale includes
+the terms of the dot product and the right side. The factor allows for
+round-off in elimination and substitution. If the check fails, solve
+once for the defect and check the corrected step (iterative refinement,
+Golub and Van Loan 2013). A failed check or singular elimination sends
+only that case to the original full LU. The damping step always uses the
+original Jacobian on one BLAS thread. The work counter counts a Newton
+direction once, including any refinement. The nonlinear tolerance and
+convergence tests stay the same.
+
+At and below the low-Reynolds-number warning boundary, the CPU solver
+keeps the original full LU and the caller's torch thread count. A stalled
+retry on a symmetric section at zero incidence can amplify a change of
+pivot or summation order. Even a change of the LU thread count can move
+the final lift by more than round-off. These sequences run outside the
+tuned worker pool. The warning itself still applies strictly below the
+boundary.
 
 ## Structure updates
 
@@ -83,7 +126,26 @@ Rules of the chain of attempts of one angle (`viscous.py`):
 - work budgets: the attempts at the angle itself (the warm start, the halved angle steps from a converged neighbour, the solve at the angle in the last continuation step and the cold start at the angle) use at most `work_budget` Newton iterations (default 250, `WORK_BUDGET`). The continuation path from the zero-lift angle has its own budgets: the cold start at the zero-lift angle at most `COLD_START_BUDGET` (200) and each continuation step, with its halved steps, at most `STEP_BUDGET` (300); `StopRules` holds them as `cold_start_budget` and `step_budget`. Each Newton solve gets the iterations that are left in its budget as its limit. When the budget of the angle is used up, the chain ends. When the budget of a stage of the path is used up, the path ends, the reason of a failed angle names the stage (for example "continuation path: continuation step 3 of 5, from -0.99 deg to 0.67 deg stopped: continuation-step budget of 300 Newton iterations used up"), and the cold start at the angle follows. A stage of the path that does not converge is named in the same way. The work counters of the result include the work of the path;
 - cold start: when the attempt from the quasi-simultaneous marches stops by stagnation, divergence or a non-finite residual with a residual above `COLD_SKIP_RESIDUAL` (1e-2), the third first estimate (direct marches with $\omega = 1$) is not tried. A failure of the first estimate does not end the cold start, because the quasi-simultaneous marches often rescue it;
 - halved angle steps: when the solve at an intermediate angle stops by stagnation, that step is not halved again and the halving at that level ends. The second half-step (from the intermediate angle to the angle) is always halved again;
-- zero-lift cold start: the cold start at the zero-lift angle is the same for every angle of a sweep; it is solved once per sweep and reused (also when it fails or its own budget cut it).
+- The sweep keeps the inviscid zero-lift angle and the cold start there
+  for each wake map. A cold start on a long path can depend on the
+  target budget. The solver does not save that start for other angles.
+- A path is long when one default stagnation window per step would
+  exceed the default angle budget (`n * STALL_WINDOW > WORK_BUDGET` for
+  `n` steps). This criterion uses the default work estimates even if the
+  caller changes a limit. A long path shares the angle budget across
+  its cold start, all steps, both wake maps and target attempts. Each
+  stage also keeps its own limit. Each successful solve needs at least
+  one iteration to confirm the structure. If the remaining steps cannot
+  fit even at that cost, the solver tries the target directly with the
+  remaining budget. A high angle can still converge. A path that needs
+  more work can stop at this limit. Set `work_budget=0` to remove the budgets.
+- At the same target angle the attempts share one coupling system.
+  Each wake map has its own interpolation matrix. Direct starts use copies
+  of the same march. The cold attempt reuses a failed probe only if
+  it has enough iterations to reach the same stop and the residual
+  window did not cause the stop. Otherwise it starts again from the
+  saved estimate to keep the retry history. A reused solve reserves
+  its former budget. The counters include only the work performed.
 
 Each early stop is named in the reason of a failed angle ("stagnation", "divergence", "singular", "work budget", "cold start ended", "halving of the angle step ended"). `stall_window=0` switches the stagnation stops and the end of the cold start off, `divergence_factor=0` the divergence stop and `work_budget=0` the budget. With all three off and `lm_trials=12` (the former fixed number of trials), the Newton iterations are those of the solver before the early stops (the reuse of the zero-lift cold start changes only the work); there, a case that met a singular matrix raised an exception.
 
@@ -157,6 +219,22 @@ Limits: continuation converges for plain flaps across moderate and high deflecti
 
 ## Batched solver
 
+The full tuner measures worker counts and kernel threads per worker
+for independent float64 CPU sequences. It checks all result fields
+against serial runs before it accepts a split. The machine profile
+stores the choice in `settings.panel2d_batch`. Each worker solves both
+legs of a sequence in order. It keeps the warm starts and restart data
+of that sequence. In this pool and in the corresponding serial solves,
+CPU LU uses one thread so that the order of its sums
+is independent of the split. The workers can check independent rows of
+the full linear system in parallel. A Ventorum-2D table uses the same
+plan across Reynolds numbers, flap settings and ground heights. An
+explicit table worker count takes precedence.
+
+Without this entry the CPU batch keeps the pass order below. The table
+default also respects the CPU budget. CUDA and float32 keep the pass
+order with or without a profile.
+
 `solve_viscous_batch` (`ventorum/panel2d/viscous_batch.py`) runs the same algorithm with torch on the CPU or on CUDA. Cases with the same geometry, Reynolds number, height and transition settings form sequences; pass $p$ solves the $p$-th angle of every sequence; the cases of a pass with the same node and wake counts form one batched Newton iteration (the compiled kernels evaluate the residuals and Jacobians on the host in float64; the device assembles the dense matrices and computes $D$, the edge velocities and the Newton steps with `torch.linalg.solve`; converged cases leave the active set). Failed first attempts and the first angle of each sequence follow the sequential fallback path, one case at a time. In float64 the batch equals the sequential solver; in float32 the residual stops near the float32 round-off level, and a case that does not reach the tolerance is reported with its residual.
 
 ## Comparison with XFOIL 6.99 (black box)
@@ -171,6 +249,7 @@ Known limit (NACA 0012, Re 1e6). `tests/test_panel2d_viscous.py::test_against_xf
 
 ## References
 
+- G. H. Golub and C. F. Van Loan, "Matrix Computations", 4th ed., Johns Hopkins University Press, 2013.
 - M. J. Lighthill, "On displacement thickness", Journal of Fluid Mechanics 4, 1958, pp. 383-392.
 - M. Drela and M. B. Giles, "Viscous-inviscid analysis of transonic and low Reynolds number airfoils", AIAA Journal 25(10), 1987, pp. 1347-1355.
 - M. Drela, "XFOIL: An analysis and design system for low Reynolds number airfoils", Lecture Notes in Engineering 54, Springer, 1989, pp. 1-12.

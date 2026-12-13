@@ -369,6 +369,30 @@ class Ventorum2DPolarSource:
         )
         return {"source": type(self).__name__, "options": opts, "version": version}
 
+    def _run_panel2d_table(self, run_one, jobs, workers, n_requested):
+        """Run complete polars in grid order with the viscous batch plan."""
+        from ventorum.panel2d import vii
+        from ventorum.utils import parallel
+
+        # Keep the original LU order for sensitive low-Re polars.
+        indices = [i for i, (re, _, _) in enumerate(jobs) if re > vii._FULL_LU_RE]
+        polars = [run_one(job) if job[0] <= vii._FULL_LU_RE else None for job in jobs]
+        plan = parallel._panel2d_plan(len(indices), workers)
+        if plan.source == "default" and workers is None and len(indices) > 1:
+            # Keep the table builder's default within the process budget.
+            import os
+
+            workers = min(parallel.cpu_cores(), max(1, (os.cpu_count() or 2) - 1))
+            plan = parallel._panel2d_plan(len(indices), workers)
+        results = parallel._run_panel2d_cases(run_one, [jobs[i] for i in indices], plan)
+        for i, polar in zip(indices, results):
+            polars[i] = polar
+        # A worker can finish out of order. Report the count of the last
+        # grid point, as in a serial build.
+        if polars[-1] is not None:
+            self.last_dropped = int(n_requested - np.size(polars[-1].alpha))
+        return polars
+
     def polar(
         self,
         section: Any,
@@ -494,21 +518,8 @@ class Ventorum2DPolarSource:
                 [round(float(v), 9) for v in row] for row in shape.coords
             ]
 
-        reference_key = _reference_key(shape)
-        # A section with n_panels + 1 points keeps its own nodes (see the
-        # n_panels parameter of the class); other counts are repaneled.
-        if len(shape.coords) != self._n_panels + 1:
-            shape = shape.repanel(n_panels=self._n_panels)
-
-        # The flapped shape holds the reference geometry of the section
-        # before the deflection (reference chord and moment point).
-        if flap_tup is not None:
-            shape = shape.with_flap(
-                x_hinge=flap_tup[0],
-                deflection=flap_tup[2],
-                y_hinge=flap_tup[1],
-            )
-
+        # The key uses the original unit-chord points and the requested
+        # panel count and flap. Only a cache miss needs the solved shape.
         unique_req = np.sort(np.unique(alphas))
         payload: dict[str, Any] | None = None
         if self._cache is not None:
@@ -520,7 +531,7 @@ class Ventorum2DPolarSource:
                 "section": key_section,
                 # The polars of the section as given (before the unit-chord map) are not read back.
                 "section_frame": "unit chord, leading edge at the origin, not rotated",
-                "reference": reference_key,
+                "reference": _reference_key(shape),
                 "Re": float(re_val),
                 "mach": float(mach_val),
                 "flap": None if flap_tup is None else list(flap_tup),
@@ -534,11 +545,25 @@ class Ventorum2DPolarSource:
             if hit is not None and hit.Cl_circulation_data is not None:
                 # The cached polar holds the converged angles only: the requested
                 # angles give the dropped angles and the gap mask again.
-                self.last_dropped = int(unique_req.size - np.atleast_1d(hit.alpha).size)
-                if self.last_dropped:
+                dropped = int(unique_req.size - np.atleast_1d(hit.alpha).size)
+                self.last_dropped = dropped
+                if dropped:
                     hit.gap_mask = gap_mask(unique_req, np.degrees(np.atleast_1d(hit.alpha)))
                 _warn_low_re((), re_val, "Ventorum2DPolarSource.polar")
                 return hit
+
+        # A section with n_panels + 1 points keeps its own nodes.
+        if len(shape.coords) != self._n_panels + 1:
+            shape = shape.repanel(n_panels=self._n_panels)
+
+        # The flapped shape holds the reference geometry of the section
+        # before the deflection (reference chord and moment point).
+        if flap_tup is not None:
+            shape = shape.with_flap(
+                x_hinge=flap_tup[0],
+                deflection=flap_tup[2],
+                y_hinge=flap_tup[1],
+            )
 
         res = solve_viscous(
             shape,

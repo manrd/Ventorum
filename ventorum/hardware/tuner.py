@@ -36,7 +36,9 @@ It measures once per machine, from the rows of the GPU step (no extra
 timing), the smallest work where the GPU median beats the CPU median per
 solver family (``min_work`` at 1 case, ``min_cases`` at 33 cases). The full
 mode also times the chunk caps of the CPU ground-effect batch and of the
-adjoint gradients per path (a quick run keeps the defaults).
+adjoint gradients per path. It measures the CPU worker and thread counts
+for independent Ventorum-2D viscous sequences (``panel2d_batch``). A quick
+run keeps the defaults for these steps.
 
 It also records the GPUs that it finds. Tuning changes the speed. With
 float32, relative differences can reach 1e-7 to 1e-6 for small lattices,
@@ -814,6 +816,63 @@ def _measure_plans(cls, ac, st, n_panels, cores, settings, meas, say):
         say(f"{cls:6s} {key}: {best} cases in parallel x {cores // best} threads, {rates[best]:.0f} cases/s")
 
 
+def _same_panel2d_values(a, b) -> bool:
+    """Check each result field, including the bits of the wake distributions."""
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_same_panel2d_values(a[key], b[key]) for key in a)
+    x, y = np.asarray(a), np.asarray(b)
+    return x.shape == y.shape and x.dtype == y.dtype and x.tobytes() == y.tobytes()
+
+
+def _measure_panel2d(quick: bool, cores: int, say) -> tuple[dict[str, int], dict[str, Any]]:
+    """Measure independent viscous sequences at two angles of attack [deg].
+
+    Run the same cases with each split. Compare all fields with one
+    sequence at a time before timing a split. A change in any bit,
+    including the work counters, excludes that split.
+    """
+    if quick or cores < 2:
+        return {}, {"skipped": "quick mode" if quick else "one CPU core"}
+
+    from ventorum.airfoil import airfoil
+    from ventorum.panel2d.viscous_batch import ViscousCase, solve_viscous_batch
+
+    panels = 120
+    angles = (0.0, 2.0)
+    shapes = [airfoil(name).repanel(n_panels=panels).coords for name in ("0012", "2412")]
+    sequences = [[ViscousCase(shapes[i % 2], a, re) for a in angles]
+                 for i, re in enumerate(np.linspace(1e6, 2e6, cores))]
+    cases = [case for seq in sequences for case in seq]
+    reference = [row for seq in sequences for row in solve_viscous_batch(seq, device="cpu")]
+    if not all(r.converged for r in reference):
+        return {}, {"skipped": "a serial angle did not converge"}
+
+    def run():
+        return solve_viscous_batch(cases, device="cpu")
+
+    seconds, rejected = {}, []
+    data = {"panels": panels, "sequences": len(sequences), "angles_deg": list(angles),
+            "seconds": seconds, "rejected": rejected}
+    timings = {}
+    for workers in _thread_candidates(cores):
+        for threads in _thread_candidates(cores // workers):
+            key = f"{workers}x{threads}"
+            split = {"workers": workers, "threads": threads}
+            with _profile_in_process({"settings": {"panel2d_batch": split}}):
+                trial = run()
+                if len(trial) != len(reference) or any(
+                        not _same_panel2d_values(vars(a), vars(b)) for a, b in zip(reference, trial)):
+                    rejected.append(key)
+                    continue
+                seconds[key] = timings[workers, threads] = _time(run, _BATCH_THREADS_REPEATS)
+    if not timings:
+        return {}, {**data, "skipped": "no split matched the serial results"}
+    limit = min(timings.values()) * (1.0 + _TIE)
+    w, t = min(pair for pair, elapsed in timings.items() if elapsed <= limit)
+    say(f"panel2d {w} sequences in parallel x {t} threads, {timings[w, t]:.3f} s for {len(cases)} angles")
+    return {"workers": w, "threads": t}, data
+
+
 def _batch_threads_keep(timings: dict[int, float], cores: int) -> int | None:
     """Return the thread count to write, or None for all cores (no entry).
 
@@ -1270,6 +1329,11 @@ def _tune_steps(quick, say, hw, cores, classes, meas, settings, t_start, prof, p
                     }
                     if best_bt is not None:
                         settings["batch_threads"].setdefault(family, {})[cls] = best_bt
+
+            # 3c. The CPU viscous airfoil solver has its own worker split.
+            panel2d, meas["panel2d_batch"] = _measure_panel2d(quick, cores, say)
+            if panel2d:
+                settings["panel2d_batch"] = panel2d
 
             # 4. GPU pipelines: the cost model of the CPU and GPU paths. The
             # CPU times use the settings of steps 1 to 3.

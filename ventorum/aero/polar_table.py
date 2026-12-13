@@ -15,9 +15,9 @@ and Von Doenhoff (1959, Theory of Wing Sections, Dover) show this
 behaviour. Points that the source did not converge stay NaN, and
 queries outside the table range raise an error instead of extrapolating.
 
-The builder calls ``source.polar`` once per grid point, in a pool of
-threads (``workers`` threads, by default the CPU count minus one;
-``workers=1`` runs the calls one after the other). The XFOIL source
+The builder calls ``source.polar`` once per grid point. Ventorum-2D uses
+its tuned batch plan when available. The default for other sources is
+the CPU count minus one. With ``workers=1`` the calls run in series. The XFOIL source
 starts one XFOIL process per call, so its calls run in parallel
 processes. The provenance in ``source_info`` comes from the public
 method ``describe()`` of the source when it has one (feature check,
@@ -957,8 +957,10 @@ def build_polar_table(
         Heights above ground in chords [-], strictly positive. None
         builds a free-air table.
     workers : int or None
-        Number of threads that call the source. None uses the CPU count
-        minus one (at least 1). 1 runs the calls one after the other.
+        Number of threads that call the source. With None, Ventorum-2D
+        uses its tuned batch plan. Other sources and untuned tables use
+        the CPU count minus one (at least 1). The automatic Ventorum-2D
+        plan also respects the process CPU budget. Set 1 for serial calls.
 
     Returns
     -------
@@ -991,11 +993,10 @@ def build_polar_table(
     requested_alpha = _axis(alpha_deg, "alpha_deg")
     if np.unique(requested_alpha).size != requested_alpha.size:
         raise ValueError("alpha_deg must hold unique values.")
-    if workers is None:
-        workers = max(1, (os.cpu_count() or 2) - 1)
-    workers = operator.index(workers)
-    if workers < 1:
-        raise ValueError(f"workers must be at least 1, got {workers}.")
+    if workers is not None:
+        workers = operator.index(workers)
+        if workers < 1:
+            raise ValueError(f"workers must be at least 1, got {workers}.")
 
     if h_over_c is not None:
         if not source_supports_ground(source):
@@ -1169,7 +1170,7 @@ def _run_cases(
     requested_alpha: np.ndarray,
     grid_items: list[tuple[int, int, int | None, float, float, float | None]],
     flaps: list[tuple[float, float, float] | None],
-    workers: int,
+    workers: int | None,
 ) -> list[TabulatedAirfoil | None]:
     """Run one source polar per grid point, in input order.
 
@@ -1185,9 +1186,9 @@ def _run_cases(
         Tuples of (i_re, j_flap, k_h, re, flap, height).
     flaps : list
         One source flap tuple (or None) per case.
-    workers : int
-        Number of threads that call ``source.polar``. 1 runs the calls
-        one after the other.
+    workers : int or None
+        Number of threads that call ``source.polar``. None selects the
+        automatic plan. 1 runs the calls one after the other.
 
     Returns
     -------
@@ -1211,6 +1212,11 @@ def _run_cases(
         return polar
 
     jobs = [(re, flap, h) for (_, _, _, re, _, h), flap in zip(grid_items, flaps)]
+    run_panel2d = getattr(source, "_run_panel2d_table", None)
+    if callable(run_panel2d):
+        return run_panel2d(run_one, jobs, workers, requested_alpha.size)
+    if workers is None:
+        workers = max(1, (os.cpu_count() or 2) - 1)
     if workers == 1:
         return [run_one(job) for job in jobs]
     with concurrent.futures.ThreadPoolExecutor(

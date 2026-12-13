@@ -310,6 +310,109 @@ class ParallelPlan:
     source: str               # "user", "profile" or "default"
 
 
+def _panel2d_plan(n_tasks: int, workers: int | None = None) -> ParallelPlan:
+    """Select the measured split for independent viscous airfoil sequences.
+
+    The 2D solver uses dense CPU solves. A lattice plan does not predict
+    their cost. Keep the serial batch path until the full tuner measures
+    this workload. When fewer cases run, keep the measured thread count.
+    """
+    from ventorum.hardware.profile import tuned_setting
+
+    if workers is not None:
+        plan = _plan_parallel(n_tasks, None, workers, "panel2d_batch")
+        # A table worker count alone has no measured row split.
+        return ParallelPlan(plan.workers, 1, "user") if plan.source == "user" else plan
+    inner = getattr(_local, "worker_threads", None)
+    if inner is not None:
+        return ParallelPlan(1, inner, "nested")
+    cores = cpu_cores()
+    default = ParallelPlan(1, cores, "default")
+    if n_tasks <= 1:
+        return default
+    entry = tuned_setting("panel2d_batch")
+    if not isinstance(entry, dict):
+        return default
+    w = _profile_count(entry.get("workers"), "panel2d_batch.workers")
+    t = _profile_count(entry.get("threads"), "panel2d_batch.threads")
+    if w is None or t is None:
+        return default
+    if w < 1 or t < 1:
+        _warn_once("panel2d_batch.counts", "The machine profile panel2d_batch counts must be positive. "
+                   "Ventorum uses the default.")
+        return default
+    w = min(w, cores, n_tasks)
+    return ParallelPlan(w, min(t, cores // w), "profile")
+
+
+_panel2d_lock = threading.Lock()
+
+
+@contextlib.contextmanager
+def _panel2d_lu():
+    """Keep torch CPU LU on one thread for bitwise agreement across case splits.
+
+    A multi-threaded LU can sum in a different order. An existing caller
+    can have its own OpenMP limit. Save and restore it on that same
+    thread, also when two callers finish in a different order.
+    """
+    try:
+        import torch
+    except ImportError:  # pragma: no cover - torch is a dependency
+        yield
+        return
+    with _panel2d_lock:
+        previous = torch.get_num_threads()
+        if previous != 1:
+            torch.set_num_threads(1)
+    try:
+        yield
+    finally:
+        if previous != 1:
+            with _panel2d_lock:
+                torch.set_num_threads(previous)
+
+
+def _panel2d_parallel_rows() -> bool:
+    """Return whether a viscous batch worker has several threads for independent rows."""
+    return getattr(_local, "panel2d_rows", False)
+
+
+def _run_panel2d_cases(func, items, plan: ParallelPlan) -> list:
+    """Run complete airfoil sequences in input order with one CPU thread policy.
+
+    Keep the LU thread limit for the life of the pool. Each worker
+    applies it to its local runtime. The measured thread count controls
+    independent rows of the Newton step.
+    """
+    if plan.source in ("nested", "default") or (plan.workers == 1 and plan.source == "user"):
+        return [func(item) for item in items]
+
+    import torch
+
+    def run(item):
+        with _panel2d_lock:
+            torch.init_num_threads()
+        _local.panel2d_rows = plan.threads_per_worker > 1
+        with _panel2d_lu():
+            return func(item)
+
+    with _panel2d_lu(), blas_single_thread():
+        if plan.workers > 1:
+            with case_executor(plan) as pool:
+                return list(pool.map(run, items))
+        old = _set_kernel_threads(plan.threads_per_worker)
+        _local.worker_threads = plan.threads_per_worker
+        _local.panel2d_rows = plan.threads_per_worker > 1
+        try:
+            return [func(item) for item in items]
+        finally:
+            _local.worker_threads = None
+            _local.panel2d_rows = False
+            if old is not None:
+                _set_kernel_threads(old)
+
+
 def _default_plan(n_tasks: int, n_panels: int | None, cores: int) -> tuple[int, int]:
     """Return the built-in plan (workers, threads per worker) for a machine with no profile.
 
