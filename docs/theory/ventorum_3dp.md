@@ -859,6 +859,11 @@ edge. In ground effect only the component of the gust parallel to the
 ground moves those points. The body receives the complete prescribed
 gust. The solver images the perturbation flow. A prescribed gust with
 a normal velocity at the plane can violate the ground boundary condition.
+Because the normal gust component does not move the wake over ground,
+a ground run does not approach the free-air run with the same gust
+as the height increases: the two wakes differ by the time integral of
+the normal gust velocity. This difference is second order in the
+ratio of gust speed to flight speed.
 
 ### Moving ground images and symmetry
 
@@ -965,29 +970,44 @@ They apply to the specified grids and motions.
   the same limit.
 - For the sharp edge on the aspect-ratio 40 wing, divide the midspan
   lift increment by $2\pi w_g/V_\infty$. Compare at $s=2V_\infty t/c$
-  of 1, 2, 5 and 10. Four uniform chordwise panels enter the gust per
-  step. This resolves the last part of the chord before the pressure
-  derivative samples the trailing edge. Against the Fourier integral
-  of the Sears function, allow one step in $s$ ($2/32$) during passage
-  and the thickness ratio ($0.04$) afterwards. For the two-exponential
-  fit of Sears and Sparks (1941), add its approximation error allowance
-  of $0.041$ at the first station and $0.008$ at the others.
+  of 1, 2, 2.25, 5 and 10 with 16 and 32 steps per chord. Four uniform
+  chordwise panels enter the gust per step. This resolves the last part
+  of the chord before the pressure derivative samples the trailing edge.
+  At $s=2$ the front is at the trailing edge. There the panel lift has
+  a trailing-edge crossing transient: it is above the value at
+  $s=2.25$, so the curve is not monotonic at the crossing, and its
+  error converges more slowly than first order. During passage the
+  error against the Fourier integral of the Sears function must
+  decrease from 16 to 32 steps. The limits at 32 steps are measured
+  envelopes, not derived bounds: $0.06$ for the crossing transient at
+  $s=2$ and $0.02$ at $s=1$ and $2.25$. After passage the limit is the
+  thickness ratio ($0.04$) for the thin-wing limit. For the
+  two-exponential fit of Sears and Sparks (1941), add its approximation
+  error allowance of $0.041$ at the first station and $0.008$ at $s=2$,
+  5 and 10.
 - On the aspect-ratio 6 wing, compare the 1-cosine gust, linear shear
   and plunge with the time-domain lattice at the same sample times.
   Use the thin-wing motion limits of $0.12$ for total and midspan lift
   and $0.04$ for quarter-chord moment, all relative to peak lattice
   lift. The finite thickness, different chord spacing and different
   trailing-edge closures affect the loads. The moment limit uses the
-  shorter quarter-chord lever arm. The shear test also applies the lift
-  bound to the change from the initial lift, relative to its own peak.
-  It clusters spanwise strips at the dihedral joint.
+  shorter quarter-chord lever arm. In the shear test the mean lift
+  dominates the peak. That test thus also applies the same limits to
+  the change from the initial value of each load, relative to the peak
+  change in lattice lift. It clusters spanwise strips at the dihedral
+  joint.
 - The plunge starts at $h/c=0.5$. After one chord of acceleration the
-  downward speed is $0.04 V_\infty$. At two through five chords of
-  travel, lift must rise and stay below the steady lift at the same
-  height and relative velocity. Each solver supplies its own steady
-  reference, projected on the mean vertical and scaled with the mean
-  dynamic pressure. This checks the trend of Nuhait and Mook (1989).
-  It does not fit a published load curve.
+  downward speed is $0.04 V_\infty$. Each solver repeats the same sink
+  history in free air. The ground increment of lift is the difference
+  between the two histories. Each solver also supplies its own steady
+  increment at the same gap and relative velocity, projected on the
+  mean vertical and scaled with the mean dynamic pressure. At two
+  through five chords of travel, both increments must rise. At two
+  chords the transient increment must be below the steady increment.
+  Its ratio to the steady increment must then rise, as the lag decays.
+  This is consistent with the trend of Nuhait and Mook (1989). It does
+  not fit a published load curve. The test does not require the
+  transient increment to stay below the steady one at later samples.
 
 ### Additional sources for the time march
 

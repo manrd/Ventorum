@@ -285,12 +285,11 @@ def test_invalid_field_and_zero_gust():
         _roundoff(a.advance().cp, b.advance().cp)
 
 
-@pytest.mark.slow
-def test_sharp_edge_kussner_midspan():
-    """H. G. Kussner (1936) and W. R. Sears and B. O. Sparks (1941)."""
+def _kussner_ratio(steps, s):
+    """Return the midspan lift ratio at s semichords on a 4 % thick AR 40 wing."""
     ac = _wing(ar=40, section="0004")
     cond = vt.FlightCondition(V_inf=20, alpha=0)
-    steps, amplitude = 32, 0.02
+    amplitude = 0.02
     # Resolve the last step at the trailing edge with four columns.
     # A uniform mesh samples the same number of columns in each step.
     kw = dict(longitudinal=True, dt=1 / (steps * cond.V_inf))
@@ -298,21 +297,35 @@ def test_sharp_edge_kussner_midspan():
     # Subtract the unforced pressure sum on the same thick wing.
     still = _march(ac, cond, 4 * steps, "uniform", gust=vt.sharp_edged(0), **kw)
     baseline = still.advance().strip_cl[3]
-    s = np.array([1, 2, 5, 10])
-    index = s * steps // 2
+    index = np.round(s * steps / 2).astype(int)
     lift = np.array([march.advance().strip_cl[3] for _ in range(index[-1] + 1)]) - baseline
-    ratio = lift[index] / (2 * np.pi * amplitude / cond.V_inf)
+    assert abs(lift[0]) < 1e-14
+    return lift[index] / (2 * np.pi * amplitude / cond.V_inf)
+
+
+@pytest.mark.slow
+def test_sharp_edge_kussner_midspan():
+    """H. G. Kussner (1936) and W. R. Sears and B. O. Sparks (1941)."""
+    s = np.array([1, 2, 2.25, 5, 10])
+    coarse, ratio = _kussner_ratio(16, s), _kussner_ratio(32, s)
     exact = np.array([_kussner_exact_2d(t) for t in s])
     fit = np.array([_kussner_sears_sparks(t) for t in s])
-    print("Kussner, panel, Fourier, Sears-Sparks", ratio, exact, fit)
-    # Allow one semichord step while the front crosses the chord.
+    error, coarse_error = abs(ratio - exact), abs(coarse - exact)
+    print("Kussner, panel 16 and 32 steps, Fourier, Sears-Sparks", coarse, ratio, exact, fit)
+    # During passage the error must decrease when the step is halved.
+    # At s = 2 the front is at the trailing edge. The panel lift has a
+    # trailing-edge crossing transient there: it is above the value at
+    # s = 2.25, so the curve is not monotonic at the crossing. Its error
+    # converges more slowly than first order. The limits during passage
+    # are measured envelopes at 32 steps, not derived bounds.
+    assert np.all(error[:3] < coarse_error[:3])
     # After passage allow the thickness ratio for the thin-wing limit.
+    bound = np.array([0.02, 0.06, 0.02, 0.04, 0.04])
+    assert np.all(error < bound)
+    assert np.all(np.diff(ratio[[0, 1]]) > 0) and np.all(np.diff(ratio[2:]) > 0)
     # Add the approximation error of the fit separately.
-    bound = np.array([2 / steps, 2 / steps, 0.04, 0.04])
-    assert abs(lift[0]) < 1e-14
-    assert np.all(np.diff(ratio) > 0)
-    assert np.all(abs(ratio - exact) < bound)
-    assert np.all(abs(ratio - fit) < bound + [0.041, 0.008, 0.008, 0.008])
+    keep = [0, 1, 3, 4]
+    assert np.all(abs(ratio - fit)[keep] < bound[keep] + [0.041, 0.008, 0.008, 0.008])
 
 
 @pytest.mark.slow
@@ -354,43 +367,67 @@ def test_thin_wing_gust_and_sink_against_time_rings(case):
     )
     peak = np.max(abs(rings.CL))
     assert peak > 0
-    for name in ("CL", "Cm", "strip_cl"):
-        panel = np.array([getattr(r, name) for r in loads])
-        ring = getattr(rings, name)
-        if name == "strip_cl":
-            panel = panel[:, ns]
-            ring = ring[:, np.argmin(abs(lattice.qc_mid[:, 1]))]
+    middle = np.argmin(abs(lattice.qc_mid[:, 1]))
+    series = {
+        "CL": (np.array([r.CL for r in loads]), rings.CL),
+        "Cm": (np.array([r.Cm for r in loads]), rings.Cm),
+        "strip_cl": (np.array([r.strip_cl[ns] for r in loads]), rings.strip_cl[:, middle]),
+    }
+    # Same thin-wing limits as harmonic motion. The two wakes have
+    # different trailing-edge closures. The panel wing has finite
+    # thickness. Both marches use a second-order backward difference.
+    limit = {"CL": 0.12, "Cm": 0.04, "strip_cl": 0.12}
+    for name, (panel, ring) in series.items():
         error = np.max(abs(panel - ring)) / peak
         print(case, name, "max difference / peak CL", error)
-        # Same thin-wing limits as harmonic motion. The two wakes have
-        # different trailing-edge closures. The panel wing has finite
-        # thickness. Both marches use a second-order backward difference.
-        assert error < (0.04 if name == "Cm" else 0.12)
-    lift = np.array([r.CL for r in loads])
+        assert error < limit[name]
     if case == "shear":
-        # Remove the mean lift to check the smaller shear response too.
-        delta = rings.CL - rings.CL[0]
-        print("Shear, change in CL, relative error", np.max(abs(lift - lift[0] - delta)) / np.max(abs(delta)))
-        assert np.max(abs(lift - lift[0] - delta)) < 0.12 * np.max(abs(delta))
+        # The mean lift dominates the peak. Remove the initial values to
+        # check the smaller shear response too, relative to the peak change
+        # in lattice lift.
+        change = np.max(abs(rings.CL - rings.CL[0]))
+        for name, (panel, ring) in series.items():
+            error = np.max(abs(panel - panel[0] - ring + ring[0])) / change
+            print("Shear, change in", name, "/ peak change in CL", error)
+            assert error < limit[name]
     if case == "plunge":
-        # A. O. Nuhait and D. T. Mook (1989). After the acceleration,
-        # lift rises but lags the steady load at the same gap and onset.
+        # A. O. Nuhait and D. T. Mook (1989). Repeat the sink history in
+        # free air. The ground increment of lift lags the steady increment
+        # at the same gap and onset, then rises toward it.
+        free_cond = vt.FlightCondition(V_inf=cond.V_inf, alpha=0)
+        free = _march(ac, free_cond, nc, longitudinal=True, initial_wake="steady", dt=dt)
+        free_lift = np.array([free.advance(z=h, z_dot=v).CL for h, v in zip(z, zd)])
+        free_rings = _solve_time_rings(
+            lattice, free_cond, S_ref=ac.S_ref, b_ref=ac.b_ref, c_ref=ac.c_ref, ref_point=ac.ref_point,
+            n_steps=n_steps, dt=dt, z=z, initial_wake="steady", initial_wake_length=50, backend="numba",
+        )
         angle = np.arctan(0.04)
         effective = vt.FlightCondition(V_inf=cond.V_inf / np.cos(angle), alpha=angle)
         samples = [2 * nc, 3 * nc, 4 * nc, 5 * nc]
-        panel_steady, ring_steady = [], []
-        for i in samples:
-            gap = GroundPlane(plane.normal, plane.offset - z[i])
+
+        def steady(gap):
+            # Project on the mean vertical and scale with the mean dynamic pressure.
             fixed = march.solver.solve(effective, ground=gap)
-            panel_steady.append((fixed.CL * np.cos(angle) + fixed.CD_pressure * np.sin(angle)) / np.cos(angle)**2)
             static = _solve_time_rings(
                 lattice, effective, S_ref=ac.S_ref, b_ref=ac.b_ref, c_ref=ac.c_ref, ref_point=ac.ref_point,
                 n_steps=1, ground=gap, wake_dir=np.array([1., 0., 0.]), initial_wake="steady",
                 initial_wake_length=50, backend="numba",
             )
-            ring_steady.append((static.CL[0] * np.cos(angle) + static.CD[0] * np.sin(angle)) / np.cos(angle)**2)
-        for history, frozen in ((lift, panel_steady), (rings.CL, ring_steady)):
-            print("Plunge, transient and frozen", history[samples], np.array(frozen))
-            assert np.all(np.diff(frozen) > 0)
-            assert np.all(np.diff(history[samples]) > 0)
-            assert np.all(history[samples] < frozen)
+            return np.array([
+                fixed.CL * np.cos(angle) + fixed.CD_pressure * np.sin(angle),
+                static.CL[0] * np.cos(angle) + static.CD[0] * np.sin(angle),
+            ]) / np.cos(angle)**2
+
+        free_steady = steady(None)
+        ground_steady = np.array([steady(GroundPlane(plane.normal, plane.offset - z[i])) for i in samples])
+        transient = np.column_stack((series["CL"][0] - free_lift, rings.CL - free_rings.CL))[samples]
+        increment = ground_steady - free_steady
+        for j, solver_name in enumerate(("panel", "rings")):
+            ratio = transient[:, j] / increment[:, j]
+            print("Plunge,", solver_name, "ground increment, transient and steady", transient[:, j], increment[:, j])
+            assert np.all(np.diff(increment[:, j]) > 0)
+            assert np.all(np.diff(transient[:, j]) > 0)
+            # The lag is clear one chord after the acceleration. It then
+            # decays, so the ratio rises.
+            assert ratio[0] < 1
+            assert np.all(np.diff(ratio) > 0)
