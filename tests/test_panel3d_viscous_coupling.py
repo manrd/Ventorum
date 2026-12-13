@@ -1,5 +1,6 @@
 """Acceptance checks for pressure-based viscous panel coupling."""
 
+import warnings
 from dataclasses import replace
 
 import numpy as np
@@ -310,6 +311,55 @@ def test_viscous_pressure_requires_a_common_edge(monkeypatch):
     monkeypatch.setattr(kutta, "_edge_gradient", lambda *args: None)
     with pytest.warns(RuntimeWarning, match="Pressure Kutta"), pytest.raises(ValidityError, match="common edge"):
         _solve(settings=_settings(panel_kutta="pressure"))
+
+
+def test_viscous_pressure_on_a_solid_base(monkeypatch):
+    """Keep the wake corrections when the mesh has two distinct corners."""
+    from ventorum.solvers import panel3d
+
+    def blunt(surf, coords, **kwargs):
+        section = airfoil("0012").coords.copy()
+        section[0, 1], section[-1, 1] = 0.002, -0.002
+        return mesh_lifting_surface(surf, section, trailing_edge="base", **kwargs)
+
+    monkeypatch.setattr(panel3d, "mesh_lifting_surface", blunt)
+    result = _solve(settings=_settings(panel_kutta="pressure"))
+    panel = result.details["panel_result"]
+    mesh = result.details["mesh"]
+    up, lo = mesh.wake_edges[:, :2].T
+    assert np.any(mesh.kind == "base")
+    assert result.converged and panel.kutta_residual < 1e-8
+    assert panel.kutta_panel_residual == pytest.approx(panel.kutta_residual, abs=1e-12)
+    assert np.max(abs(panel.mu_w - (panel.mu[up] - panel.mu[lo]))) > 1e-6
+    assert "edge potential" not in panel.trust_note
+
+
+def test_viscous_pressure_trust_uses_strip_indices(monkeypatch):
+    """Keep ordinary diagnostics as notes and warn for reverse flow."""
+    from ventorum.panel3d.kutta import _EdgeGradient
+    from ventorum.viscous import alpha_correction
+
+    settings = _settings(panel_kutta="pressure", n_panels=10, n_chord=16)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        clear = _solve(settings=settings, conditions=[_condition(3), _condition(4)])
+    assert not any("edge potential" in str(w.message) for w in caught)
+    for result in clear:
+        assert result.details["panel_result"].trust_note in result.totals.trust.warnings
+
+    evaluate = alpha_correction.evaluate_aerodynamic_trust
+
+    def check(**kwargs):
+        assert kwargs["reverse_flow_strips"] == (19,)
+        kwargs["notes"] = list(map(str, kwargs["notes"]))
+        return evaluate(**kwargs)
+
+    monkeypatch.setattr(alpha_correction, "evaluate_aerodynamic_trust", check)
+    monkeypatch.setattr(_EdgeGradient, "reverse_strips", lambda self, velocity: (19,))
+    with pytest.warns(RuntimeWarning, match="reverse flow"):
+        warned = _solve(settings=settings)
+    assert warned.totals.trust.score < clear[-1].totals.trust.score
+    assert warned.totals.trust.rating != clear[-1].totals.trust.rating
 
 
 def test_sweep_reuses_one_factorization(monkeypatch):

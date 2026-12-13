@@ -2430,7 +2430,7 @@ class _PanelCoupling:
 
     def evaluate(self, solver, cfg, condition):
         """Solve one condition with analytic Cp and strip-lift Jacobians."""
-        from ventorum.panel3d.kutta import _edge_gradient
+        from ventorum.panel3d.kutta import _EdgeGradient, _edge_gradient
         from ventorum.panel3d.post import (
             compute_surface_velocity_and_cp, integrate_forces_and_moments, surface_gradient,
         )
@@ -2480,15 +2480,17 @@ class _PanelCoupling:
         onset = solver._condition_velocity(condition, solver._full_geom.centroid)
         grad0 = surface_gradient(solver._grad_op, mu_full0)
         grad_response = surface_gradient(solver._grad_op, response_full)
-        edge = None
+        pairs = None
         if solver.kutta == "pressure":
             morino, _ = compute_surface_velocity_and_cp(onset, normal, grad0, speed, rated)
-            edge = _edge_gradient(
+            pairs = _edge_gradient(
                 solver._full_mesh, solver._full_geom, cfg.full_wake, expand(np.arange(len(up))),
                 morino, onset, rated,
             )
-            if edge is None:
+            if pairs is None:
                 return solver._pressure_refusal(condition)
+        edge = pairs if isinstance(pairs, _EdgeGradient) else None
+        if edge is not None:
             # The angle columns change the doublets but have no direct
             # wake jump. Only the last columns carry a unit wake shift.
             edge.apply(grad0, np.zeros(len(up)))
@@ -2518,6 +2520,8 @@ class _PanelCoupling:
             weights = -solver.areas * (solver.normals @ lift_axis)
             source_rate = speed * (solver.normals @ ua)
         dv[np.arange(len(owners)), :, owners] += tangential
+        if edge is not None:
+            dv_target = dv[edge.target[:len(up)]]
         onset_sq = np.sum(onset**2, axis=1) if rated else None
         ground = None if cfg.ground is None else GroundPlane(*cfg.ground)
         polars, uses_height, h_over_c = self.resolver.resolve(
@@ -2553,9 +2557,18 @@ class _PanelCoupling:
                 if hist[-1] < target_tol:
                     break
                 accepted = False
+                rhs = state["r"]
+                if edge is not None:
+                    # Both Newton matrices have the same pressure rows.
+                    # Keep the actual Cp jump for the search and stopping test.
+                    jump, rows = edge.outflow_step(
+                        state["velocity"], dv_target, speed, state["jump"], state["jac"][ns:],
+                    )
+                    rhs = np.concatenate([rhs[:ns], jump])
+                    state["jac"][ns:] = state["dc"][ns:] = rows
                 for matrix in (state["jac"], state["dc"]):
                     try:
-                        step = self.relaxation * np.linalg.solve(matrix, -state["r"])
+                        step = self.relaxation * np.linalg.solve(matrix, -rhs)
                     except np.linalg.LinAlgError:
                         continue
                     if not np.all(np.isfinite(step)):
@@ -2589,14 +2602,16 @@ class _PanelCoupling:
             )
             wake = muf[cfg.full_wake.wake_up] - muf[cfg.full_wake.wake_lo]
             diagnostics = {}
-            if edge is not None:
+            if pairs is not None:
                 wake += expand(state["x"][ns:])
-                # Keep the incidence change and the original kinematic
-                # term when measuring the ordinary panel-gradient jump.
-                plain = surface_gradient(solver._grad_op, muf)
-                plain -= tangential * state["x"][owners, None]
-                _, panel_cp = compute_surface_velocity_and_cp(onset, normal, plain, speed, rated)
-                diagnostics = _pressure_diagnostics(edge, panel_cp, state["velocity"])
+                panel_cp = state["cp"]
+                if edge is not None:
+                    # Keep the incidence change and the original kinematic
+                    # term when measuring the ordinary panel-gradient jump.
+                    plain = surface_gradient(solver._grad_op, muf)
+                    plain -= tangential * state["x"][owners, None]
+                    _, panel_cp = compute_surface_velocity_and_cp(onset, normal, plain, speed, rated)
+                diagnostics = _pressure_diagnostics(pairs, panel_cp, state["velocity"])
             sigma = solver._unit_sigma @ coeffs + source_rate * state["x"][:ns][self.owner]
             # Trefftz drag, yawing moment (stability axes) and side force (wind
             # axes) of the coupled wake, with the rules of the inviscid solve.
@@ -2653,7 +2668,7 @@ class _PanelCoupling:
         primary["recovery_residual_histories"] = recovery_histories
         primary["primary_iterations"] = used
         primary["factorized"] = factorized
-        if edge is not None:
+        if pairs is not None:
             residual = float(np.max(np.abs(primary["jump"])))
             if not residual < 1e-8:
                 return solver._pressure_refusal(condition, used, residual)
@@ -2794,6 +2809,7 @@ class _PanelCoupling:
                 notes=res.details["notes"], CD_nearfield=res.totals.CDi_nearfield,
                 polar=None if limits is None else polar_stats(limits, self.full(state["cl"]), av),
                 post_stall_branch=bool(branches), n_span=self.n_span,
+                reverse_flow_strips=res.details["panel_result"].reverse_flow_strips,
                 # Near-field and far-field side force, as in the lattice coupling
                 # (no near-field Cn in stability axes there either).
                 CY=res.totals.CY, CY_farfield=res.totals.CY_farfield, Cn_trefftz=res.totals.Cn_trefftz,

@@ -116,7 +116,9 @@ $$\mathbf{A} \boldsymbol{\mu} = -\mathbf{B} \boldsymbol{\sigma}$$
 
 ### Pressure Kutta Condition
 
-The Morino condition can leave a pressure jump at a thick trailing edge. The option `kutta="pressure"` in `PanelSolver` adjusts the wake strip strengths to give equal pressure for the edge-reconstructed trailing-edge velocity. The default `kutta="morino"` keeps the linear result.
+The Morino condition can leave a pressure jump at a thick trailing edge. The option `kutta="pressure"` in `PanelSolver` adjusts the wake strip strengths to give equal pressure for the edge-reconstructed trailing-edge velocity at a common edge. The default `kutta="morino"` keeps the linear result.
+
+The mesh sets the formulation for all flight conditions. If any shedding pair has separate corners, as on a solid base (`trailing_edge="base"`), the solver uses independent panel gradients on the entire mesh. The wake correction and the pressure test still apply. The two reported jumps then measure the same quantity. Use a solid base only for comparisons. The two corner flows are singular under refinement. See [Section resampling](#section-resampling).
 
 The unknowns are the wake strip strength corrections $\delta_s$. The residual at each trailing-edge panel pair is the pressure jump:
 
@@ -134,13 +136,13 @@ where $\mathbf{D}_{:, t}$ sums the wake doublet influences of strip $t$ (and of 
 
 $$J_{s, t} = \frac{2 \left( \mathbf{V}_{\text{upper}(s)} \cdot \mathbf{g}_{t, \text{upper}(s)} - \mathbf{V}_{\text{lower}(s)} \cdot \mathbf{g}_{t, \text{lower}(s)} \right)}{V_{\infty}^2}$$
 
-One sparse product gives the ordinary gradient of all sensitivity columns. The edge fit below gives the $\mathbf{g}_t$ used in the Jacobian. The solver uses the iterative pressure condition of Kinnas and Hsin (1992). It computes the exact Jacobian at each step. Each solve has a limit of 20 Newton steps with up to ten halvings per step. Each accepted step must reduce $\max |R_s|$. The convergence test is $\max |R_s| < 10^{-6}$. Within the same budget the solver can reduce the residual further to below $10^{-10}$ to resolve small differences in the wake response. It keeps a closed root if no further step improves it.
+One sparse product gives the ordinary gradient of all sensitivity columns. At a common edge the fit below gives the $\mathbf{g}_t$ used in the Jacobian. The solver uses the iterative pressure condition of Kinnas and Hsin (1992). It computes the exact Jacobian at each step. The inviscid solver allows 20 Newton steps. The ordinary panel iteration tries up to five halvings before it takes the full step. The common-edge iteration allows ten halvings and accepts only a decrease in $\max |R_s|$. The convergence test is $\max |R_s| < 10^{-6}$. Within the same budget the common-edge iteration can reduce the residual further to below $10^{-10}$ to resolve small differences in the wake response. It keeps a closed root if no further step improves it.
 
 #### Pressure closure at a wing tip
 
 The crossflow can be large near the end of the trailing edge. Chouliaras, Kaklis, Kostas, Ginnis and Politis (2021) discuss the tip singularity. The reference to section 4.2 has not been verified. The pressure jump contains the difference of two squared crossflow speeds. The two independent panel gradients can give a stationary pressure residual away from zero. A smaller Newton step alone cannot remove this error. Ground images and the change in wake direction can move a strip into this regime.
 
-Every pressure solve starts at Morino and uses an auxiliary edge potential following Neil Bose (1994). This avoids a switch between two discretizations when the flight condition changes. The three-dimensional extension and the choice of side below are Ventorum's own. The construction retains the velocity along the edge on each side and solves the full nonlinear pressure condition.
+At a common edge the solver starts at Morino and uses an auxiliary edge potential following Neil Bose (1994). The three-dimensional extension and the choice of side below are Ventorum's own. The construction retains the velocity along the edge on each side and solves the full nonlinear pressure condition.
 
 Let $\mathbf r_i$ point from panel centroid $i$ to the common edge midpoint [m]. The linear estimate of the doublet there is $\mu_i+\mathbf r_i\cdot\mathbf g_i$, where $\mathbf g_i=\nabla_s\mu_i$ [m/s]. The wake strength is $\mu_u-\mu_l+\delta_s$ [m$^2$/s]. Thus the missing jump in the edge estimates is
 
@@ -153,9 +155,27 @@ $$\mathbf g_i^*=\mathbf g_i+\epsilon_i\,\mathbf t_i\,\frac{e_s}{\mathbf t_i\cdot
 
 The edge estimates now differ by exactly the wake strength. To select the panel, set the transverse speed to zero in Bernoulli's equation on each side at Morino. This gives the largest attainable $C_p$ for each fixed along-edge speed. Adjust the side with the larger maximum. It can match the other pressure with a real transverse speed at the initial state. Keep this choice fixed during Newton iteration. For Jacobian column $t$, apply the same formula to the gradients of $\mathbf z_t$ with $\partial\delta_s/\partial\delta_t$ equal to the identity matrix entry. The viscous strip coupling applies the same fit to the gradients of its incidence columns, with zero direct wake correction. It then adds the tangential onset change. The returned velocities, pressures and integrated loads use the fit.
 
+#### Choice of the outflow root
+
+Let $u=\mathbf V_i\cdot\mathbf t_i$ [m/s] on the selected side and let $a$ [m$^2$/s$^2$] be the squared transverse speed required for equal pressure. Bernoulli's equation gives
+
+$$R_s=\epsilon_i(a-u^2)/V_\infty^2,\qquad
+a=u^2+\epsilon_i V_\infty^2 R_s.$$
+
+The second expression includes the other velocity components and the body-rate term through $R_s$. For $a>0$ the pressure equation admits both signs of $u$. With $a$ fixed the Newton correction $(a-u^2)/(2u)$ exceeds the current positive speed when $a>3u^2$. Near zero the pressure derivative can vanish or change sign as the opposite velocity changes.
+
+Ventorum uses the outgoing root for the Newton row when $a>0$ and either $u\leq 0$ or $a>3u^2$. For any wake or incidence unknown $x$ the dimensionless row and its derivative are
+
+$$F_s=\frac{\sqrt a-u}{V_\infty},\qquad
+\partial_x F_s=\frac{1}{V_\infty}\left(
+\frac{2u\,\partial_x u + \epsilon_i V_\infty^2\,\partial_x R_s}{2\sqrt a}
+-\partial_x u\right).$$
+
+The other rows keep the pressure equation. This includes $a\leq 0$, where the positive root has no finite real derivative. The fit and its selected side stay fixed. Both the inviscid and viscous line searches and convergence tests use the actual pressure jump.
+
 The result gives the maximum absolute jump with this fit in `kutta_residual`. The solver also evaluates the ordinary panel gradients at the corrected doublets. Their maximum absolute pressure jump is `kutta_panel_residual`. It can remain large. The trust note gives this value and recommends a mesh check.
 
-The outflow test checks $\mathbf V_i\cdot\mathbf t_i>0$ on both sides of each full-wake strip. A closed root with reverse flow or stagnation keeps its loads. The trust warning lists the affected zero-based strip indices in `reverse_flow_strips`. The rating falls one level unless it is already UNRELIABLE. If the two panels have no common edge or the pressure equation does not close, the solver refuses the condition. Failure on a mesh does not prove that the continuous problem has no solution.
+The outflow test checks $\mathbf V_i\cdot\mathbf t_i>0$ on both sides of each full-wake strip. The opposite side can still have reverse flow. A closed root with reverse flow or stagnation keeps its loads. The trust warning lists the affected zero-based strip indices in `reverse_flow_strips`. The rating falls one level unless it is already UNRELIABLE. If the pressure equation does not close, the solver refuses the condition. Failure on a mesh does not prove that the continuous problem has no solution.
 
 With symmetry folding the residual uses the strips of the full wake:
 * Symmetric condition on a half mesh: one correction per right strip, which also applies to its mirror strip; the sensitivities come from the symmetric system.

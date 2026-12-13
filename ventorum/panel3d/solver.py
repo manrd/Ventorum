@@ -35,7 +35,8 @@ Conventions
   (internal Dirichlet boundary condition).
 * Kutta condition: Constant doublet wake strips. Option "morino" sets
   mu_w = mu_upper - mu_lower. Option "pressure" adjusts the wake strengths
-  to give equal pressure for the edge-reconstructed trailing-edge velocity.
+  to give equal pressure for the edge-reconstructed trailing-edge velocity
+  at a common edge. Separate corners use the ordinary panel gradients.
 
 Configurations and factorizations
 ---------------------------------
@@ -73,7 +74,8 @@ Kutta options
 * "pressure": Newton iteration on the wake strip strengths with residual
   Cp_upper - Cp_lower at each trailing-edge pair, starting from Morino.
   Use Ventorum's 3D extension and side selection for the auxiliary edge
-  potential of Bose (1994). Report a refusal if pressure cannot close.
+  potential of Bose (1994) on a common edge. Use ordinary panel gradients
+  for separate corners. Report a refusal if pressure cannot close.
 
 Backends
 --------
@@ -124,6 +126,7 @@ from ventorum.panel3d.kernels import (
     pair_system,
 )
 from ventorum.panel3d.kutta import (
+    _EdgeGradient,
     _edge_gradient,
     _surface_cp,
     solve_pressure_kutta,
@@ -226,7 +229,8 @@ class PanelResult:
         Number of pressure Kutta Newton steps.
     kutta_residual : float
         Final ``max abs(delta Cp)`` at the trailing-edge pairs [-]: the pressure
-        jump with the reconstructed edge velocity for "pressure". For the
+        jump with the reconstructed edge velocity for "pressure" on a
+        common edge. Separate corners use the panel gradients. For the
         "morino" option it is a diagnostic only: the Morino condition sets
         the doublet jump, not the pressure jump, so this value does not go
         to zero.
@@ -243,7 +247,8 @@ class PanelResult:
         Pressure closure diagnostics or the reason for a refusal.
     kutta_panel_residual : float or None
         Largest absolute pressure jump [-] from the ordinary panel
-        gradients of the corrected doublets. None without an edge fit.
+        gradients of the corrected doublets. None without a pressure solve
+        on a lifting mesh.
     reverse_flow_strips : tuple of int
         Zero-based full-wake strips without outflow on both sides.
     kutta_error : str or None
@@ -289,22 +294,22 @@ class PanelResult:
     kutta_error: str | None = None
 
 
-class _ReverseFlowNote(str):
-    """Tag a pressure warning for the trust rating without parsing its text."""
-
-
 def _pressure_diagnostics(edge, panel_cp, velocity):
     """Return the ordinary pressure jump [-] and check edge outflow [m/s]."""
     residual = edge.panel_residual(panel_cp)
     reverse = edge.reverse_strips(velocity)
+    method = (
+        "an auxiliary edge potential" if isinstance(edge, _EdgeGradient)
+        else "ordinary panel gradients because the mesh has separate trailing-edge corners"
+    )
     note = (
-        "Pressure Kutta uses an auxiliary edge potential. "
+        f"Pressure Kutta uses {method}. "
         f"The ordinary panel gradient gives max|delta Cp|={residual:.6g}. "
         "Check the trailing-edge pressures and wake strengths with mesh refinement."
     )
     if reverse:
         indices = ", ".join(map(str, reverse))
-        note = _ReverseFlowNote(
+        note = (
             f"Pressure Kutta found reverse flow or stagnation on full-wake strips {indices} "
             f"(zero-based). Attached flow is uncertain there. {note}"
         )
@@ -514,7 +519,7 @@ class PanelSolver:
         Moment reference center with shape (3,) in m. Default is the origin.
     kutta : str, default="morino"
         Kutta condition option: "morino" (linear, default) or "pressure"
-        (iterative, closes the pressure jump with the reconstructed edge velocity).
+        (iterative, reconstructs the velocity if the edge is common).
     backend : str, default="numpy"
         Kernel backend: "numpy" (reference), "numba" (compiled CPU) or
         "gpu" (Warp assembly and torch solve on the CUDA device).
@@ -2388,17 +2393,18 @@ class PanelSolver:
             z_solve, z_full, up, lo, expand = cached
 
         rates = has_rates(condition)
-        edge = None
+        pairs = None
         if len(up):
             velocity, _ = _surface_cp(
                 self._grad_op, mu_full0, v_onset_full, self._full_geom.normal, v_inf, rates,
             )
-            edge = _edge_gradient(
+            pairs = _edge_gradient(
                 self._full_mesh, self._full_geom, cfg.full_wake, expand(np.arange(len(up))),
                 velocity, v_onset_full, rates,
             )
-            if edge is None:
+            if pairs is None:
                 return self._pressure_refusal(condition)
+        edge = pairs if isinstance(pairs, _EdgeGradient) else None
         kres = solve_pressure_kutta(
             mu_full0,
             z_full,
@@ -2424,7 +2430,9 @@ class PanelSolver:
         v_surf_full, cp_full = compute_surface_velocity_and_cp(
             v_onset_full, self._full_geom.normal, grad_full, v_inf, rates,
         )
-        diagnostics = {} if edge is None else _pressure_diagnostics(edge, panel_cp, v_surf_full)
+        diagnostics = {}
+        if pairs is not None:
+            diagnostics = _pressure_diagnostics(pairs, cp_full if edge is None else panel_cp, v_surf_full)
         forces = integrate_forces_and_moments(
             cp=cp_full,
             areas=self._full_geom.area,

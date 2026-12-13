@@ -20,9 +20,10 @@ step, which is the stronger option. The surface gradient is a linear
 operator (see :func:`ventorum.panel3d.post.build_surface_gradient_operator`),
 so the gradients of all sensitivity columns come from one sparse product.
 
-PanelSolver uses an auxiliary potential at the shedding edge (Bose, 1994).
+PanelSolver uses an auxiliary potential at a shared shedding edge (Bose, 1994).
 Ventorum extends the construction to three dimensions and selects the
 side to adjust. The fit keeps the velocity along the edge on both sides.
+With separate corners it retains the two ordinary panel gradients.
 
 On a half mesh the solver gives the sensitivity of the full-mesh doublets
 to each unknown: for a symmetric flow one correction per right strip that
@@ -176,19 +177,37 @@ def _surface_cp(grad_op, mu_full, v_onset, normals, v_inf, rates=False):
 
 
 @dataclass(slots=True)
-class _EdgeGradient:
-    """Linear reconstruction of the wake jump at a closed trailing edge.
+class _PanelEdges:
+    """Geometry for the pressure and outflow checks on the full wake.
 
     Each row represents one full-wake strip. The pair holds its upper
     and lower panel indices. Offsets run from the centroids to the edge
     midpoint [m]. The transverse directions [1/m] point towards the edge.
-    The weight [1/m] has the sign of the target side in the jump. Strip
-    maps each row to the corresponding independent wake correction.
     """
 
     pair: np.ndarray
     offsets: np.ndarray
     transverse: np.ndarray
+
+    def reverse_strips(self, velocity):
+        """Return full-wake indices without outflow on both sides (velocity in m/s)."""
+        towards = np.sum(velocity[self.pair] * self.transverse, axis=2)
+        return tuple(np.flatnonzero(np.any(towards <= 0.0, axis=1)).tolist())
+
+    def panel_residual(self, cp):
+        """Return the largest ordinary panel pressure jump [-] on the full wake."""
+        up, lo = self.pair.T
+        return float(np.max(np.abs(cp[up] - cp[lo])))
+
+
+@dataclass(slots=True)
+class _EdgeGradient(_PanelEdges):
+    """Linear reconstruction of the wake jump at a common edge.
+
+    The weight [1/m] has the sign of the target side in the jump. Strip
+    maps each row to the corresponding independent wake correction.
+    """
+
     target: np.ndarray
     weight: np.ndarray
     strip: np.ndarray
@@ -204,15 +223,34 @@ class _EdgeGradient:
         defect = delta[self.strip] - (along[:, 0] - along[:, 1])
         grad[self.target] += np.einsum("sj,s...->sj...", self.weight, defect)
 
-    def reverse_strips(self, velocity):
-        """Return full-wake indices without outflow on both sides (velocity in m/s)."""
-        towards = np.sum(velocity[self.pair] * self.transverse, axis=2)
-        return tuple(np.flatnonzero(np.any(towards <= 0.0, axis=1)).tolist())
+    def outflow_step(self, velocity, dv_target, speed, jump, jac):
+        """Linearize the positive speed root on rows near a branch change.
 
-    def panel_residual(self, cp):
-        """Return the largest ordinary panel pressure jump [-] on the full wake."""
-        up, lo = self.pair.T
-        return float(np.max(np.abs(cp[up] - cp[lo])))
+        Let u [m/s] be the signed target speed towards the edge. The
+        pressure jump R gives the required squared speed a [m^2/s^2]
+        as u^2 + sign R V_inf^2. At fixed a the pressure Newton change
+        (a - u^2)/(2 u) exceeds u when a > 3 u^2 and u > 0. There or
+        with nonpositive u, use (sqrt(a) - u)/V_inf. Differentiate a
+        too. Keep the pressure row if no positive square root exists.
+        Only independent rows enter the solve. The mirror rows follow.
+        """
+        n = len(jump)
+        target = self.target[:n]
+        sign = np.where(target == self.pair[:n, 0], 1.0, -1.0)
+        unit = self.weight[:n] * sign[:, None]
+        unit /= np.linalg.norm(unit, axis=1)[:, None]
+        u = np.sum(unit * velocity[target], axis=1)
+        a = u**2 + sign * jump * speed**2
+        use = (a > 0.0) & ((u <= 0.0) | (a > 3.0 * u**2))
+        if not np.any(use):
+            return jump, jac
+        root = np.sqrt(a[use])
+        du = np.einsum("ij,ijk->ik", unit[use], dv_target[use])
+        da = 2 * u[use, None] * du + (sign[use, None] * speed**2) * jac[use]
+        residual, matrix = jump.copy(), jac.copy()
+        residual[use] = (root - u[use]) / speed
+        matrix[use] = (da / (2 * root[:, None]) - du) / speed
+        return residual, matrix
 
 
 def _edge_gradient(mesh, geom, wake, strip, velocity, onset, rates):
@@ -222,13 +260,13 @@ def _edge_gradient(mesh, geom, wake, strip, velocity, onset, rates):
     derivative along the edge on each side. Fit the transverse derivative
     on the side with the larger attainable Cp. Ventorum selects this side
     to permit a real outgoing speed even with large crossflow. Hold the choice
-    fixed for the Newton solve. A base or a repeated panel does not give
-    two independent traces at a common edge.
+    fixed for the Newton solve. If a pair has separate corners, use the
+    ordinary gradients on the entire mesh for every condition.
     """
     pair = wake.wake_edges[:, :2]
     nodes = wake.wake_edges[:, 2:]
     shared = np.any(mesh.panels[pair, :, None] == nodes[:, None, None, :], axis=2)
-    if np.unique(pair).size != pair.size or not np.all(shared):
+    if np.unique(pair).size != pair.size:
         return None
     ends = mesh.nodes[nodes]
     offsets = ends.mean(axis=1)[:, None] - geom.centroid[pair]
@@ -239,6 +277,8 @@ def _edge_gradient(mesh, geom, wake, strip, velocity, onset, rates):
         return None
     # The dot product with the centroid-to-edge offset is now one.
     transverse /= scale[:, :, None]
+    if not np.all(shared):
+        return _PanelEdges(pair, offsets, transverse)
     unit = transverse / np.linalg.norm(transverse, axis=2, keepdims=True)
     v = velocity[pair]
     parallel = v - np.sum(v * unit, axis=2, keepdims=True) * unit
@@ -289,9 +329,11 @@ def solve_pressure_kutta(
     start at zero (the Morino solution). Each Newton step solves
     ``J d = -R`` with the exact Jacobian
     ``J[s, t] = 2 (V_up(s) . g_t,up(s) - V_lo(s) . g_t,lo(s)) / V_inf^2``,
-    where ``g_t`` is the surface gradient of column t of *z_full*, then
-    halves the step until the largest residual falls. The edge fit allows
-    ten halvings, as in the viscous coupling. The reference allows five.
+    where ``g_t`` is the surface gradient of column t of *z_full*. Near
+    a reversal the edge fit uses the positive speed root and its exact
+    derivative for that row. The line search tests the pressure jump.
+    The edge fit allows ten halvings, as in the viscous coupling.
+    The independent panel gradients allow five.
 
     Parameters
     ----------
@@ -325,8 +367,7 @@ def solve_pressure_kutta(
         change.
     edge : _EdgeGradient or None, optional
         Common edge fit for the field and all sensitivity columns.
-        PanelSolver supplies this fit for each lifting mesh. Without
-        geometry this routine tests the independent panel gradients.
+        Without a common edge, use the independent panel gradients.
 
     Returns
     -------
@@ -376,6 +417,7 @@ def _iterate_pressure(
     g_z = surface_gradient(grad_op, z_f)
     if edge is not None:
         edge.apply(g_z, np.eye(len(delta)))
+        dv_target = -g_z[edge.target[:len(delta)]]
     g_up = g_z[up_idx]
     g_lo = g_z[lo_idx]
 
@@ -394,6 +436,8 @@ def _iterate_pressure(
             np.einsum("sd,sdt->st", v_surf[up_idx], g_up)
             - np.einsum("sd,sdt->st", v_surf[lo_idx], g_lo)
         ) / v_inf_f**2
+        if edge is not None:
+            resid, jac = edge.outflow_step(v_surf, dv_target, v_inf_f, resid, jac)
         if not (np.all(np.isfinite(jac)) and np.all(np.isfinite(resid))):
             # A speed that is not finite at a trailing-edge panel: no Newton
             # step is possible. Stop with the current state, not converged.
@@ -414,8 +458,7 @@ def _iterate_pressure(
         # A full step can cross a stationary point. Require a decrease
         # with the edge fit. Retain the original panel reference search.
         frac_used = 1.0
-        # A small transverse speed can require more than five halvings
-        # before the quadratic pressure error decreases.
+        # Test the physical pressure jump even for a speed row.
         for halve in range(11 if edge is not None else 6):
             frac = 0.5**halve
             trial = mu_f + z_f @ (frac * step)

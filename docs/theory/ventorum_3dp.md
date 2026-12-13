@@ -260,7 +260,7 @@ This yields the linear system:
 The Morino condition is linear, so the solve has no Kutta iteration. The result fields of the Morino condition are therefore fixed: `kutta_converged` is always True and `kutta_iters` is 0. The panel solver takes `SolverResult.converged` from `kutta_converged`, so with the Morino condition `converged` True means only that the linear solve finished. The condition sets the doublet jump at the trailing edge, not the pressure jump. The pressure jump that remains is in `kutta_residual`: the largest $|\Delta C_p|$ between the upper and the lower trailing-edge panels (`result.details["panel_result"].kutta_residual`, also `result.residual_history[0]`). At a thick trailing edge it does not go to zero. The trust function gives a note with this information and no penalty (`ventorum.core.trust.morino_kutta_note`, inputs `kutta` and `kutta_residual` of `evaluate_aerodynamic_trust`).
 
 2. Iterative pressure Kutta condition (`kutta="pressure"`):
-The pressure Kutta option computes wake strip corrections $\delta_s$ [m$^2$/s] to give equal pressure for the edge-reconstructed trailing-edge velocity.
+The pressure Kutta option computes wake strip corrections $\delta_s$ [m$^2$/s] to give equal pressure for the edge-reconstructed trailing-edge velocity at a common edge.
 
 ```{math}
 R_s = C_{p, \text{upper}(s)} - C_{p, \text{lower}(s)} = 0.
@@ -286,13 +286,20 @@ J_{s, t} = \frac{2 \left(\mathbf{V}_{\text{upper}(s)} \cdot \mathbf{g}_{t, \text
 
 where $\mathbf{g}_{t}$ is the surface gradient of sensitivity $\mathbf{z}_t$ (one sparse product for all columns). The iteration uses line-search backtracking and converges when $\max |R_s| < 10^{-6}$ (at most 20 steps). When the Jacobian is singular to round-off (its smallest singular value is at most $n\,\epsilon$ times its largest, with $n$ corrections and $\epsilon$ the float64 machine epsilon; Golub and Van Loan 2013, section 5.4.1), the step is the least-squares solution, and the result counts these steps (`PressureKuttaResult.lstsq_steps`). A degenerate trailing-edge pair gives such a Jacobian. The solver does not use an exact zero pivot of the LU factorization as the test, because that depends on the rounding of the BLAS kernel. On a half mesh, a symmetric condition has one correction per right strip (it also applies to the mirror strip); an asymmetric condition (sideslip, roll or yaw rate) has one correction per strip of the full wake, with the sensitivities $\frac{1}{2}(\mathbf{z}^{\text{sym}}_t \pm \mathbf{z}^{\text{asym}}_t)$ from the symmetric and the antisymmetric factorizations. No new factorization is needed.
 
-The velocities and sensitivity gradients in this equation include the
+At a common edge the velocities and sensitivity gradients include the
 [edge potential fit](panel3d.md#pressure-closure-at-a-wing-tip). Ventorum
 extends the auxiliary potential of Bose (1994) to three dimensions. Its
-side selection uses the larger attainable pressure at Morino. Every
-inviscid and viscous pressure solve uses this construction. The viscous
-Newton system also differentiates the fit for the incidence corrections.
-Only the wake corrections have a direct jump term.
+side selection uses the larger attainable pressure at Morino. Near a
+change of sign of the transverse speed, the Newton row uses the
+[positive speed root](panel3d.md#choice-of-the-outflow-root) and its
+derivative. The convergence test still uses the pressure jump. The
+viscous Newton system also differentiates the fit for the incidence
+corrections. Only the wake corrections have a direct jump term.
+
+If a pair has separate trailing-edge corners, both solvers use the
+ordinary panel gradients for all strips and all conditions on that mesh.
+This retains the solid-base option for comparisons. The pressure jump
+and its ordinary panel diagnostic then agree.
 
 Read `result.details["panel_result"].kutta_residual` for the maximum
 absolute edge pressure jump. The same object gives
@@ -302,7 +309,7 @@ reverse flow or stagnation retains its loads. Its `reverse_flow_strips`
 give the zero-based indices in the full wake. The trust rating drops one
 level, with UNRELIABLE as the lower limit.
 
-Without a common edge or pressure closure, a single condition raises
+If pressure closure fails, a single condition raises
 `ValidityError`. In a batch of two or more conditions,
 `PanelSolver.solve_conditions` records the refusal in `kutta_error` at
 the original index. That entry has `kutta_converged=False` and NaN loads

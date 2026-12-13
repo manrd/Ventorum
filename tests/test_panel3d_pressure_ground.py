@@ -213,8 +213,9 @@ def test_edge_iteration_stops_when_no_step_can_reduce_the_jump():
     np.testing.assert_array_equal(state.delta, [0.0])
 
 
-def test_edge_iteration_resolves_a_small_initial_outflow():
-    """A transverse speed of 0.005 m/s needs more than five halvings."""
+@pytest.mark.parametrize("initial", [0.005, 0.0, -0.005])
+def test_edge_iteration_resolves_a_small_initial_outflow(initial):
+    """Select positive outflow even at a stationary point of the pressure."""
     from scipy.sparse import csr_matrix
 
     from ventorum.panel3d.kutta import _EdgeGradient
@@ -223,13 +224,79 @@ def test_edge_iteration_resolves_a_small_initial_outflow():
     offsets = np.array([[[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])
     edge = _EdgeGradient(pair, offsets, offsets, pair[:, 0], offsets[:, 0], np.array([0]))
     normals = np.array([[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]])
-    onset = np.array([[0.005, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    onset = np.array([[initial, 0.0, 0.0], [1.0, 0.0, 0.0]])
     state = _iterate_pressure(
         np.zeros(2), np.zeros((2, 1)), csr_matrix((6, 2)), pair[:, 0], pair[:, 1],
         normals, onset, 1.0, False, edge=edge,
     )
     assert state.converged and state.residual < 1e-6
-    assert state.delta[0] == pytest.approx(-0.995, abs=1e-6)
+    if initial == 0.005:
+        assert state.delta[0] == pytest.approx(-0.995, abs=1e-6)
+    assert initial - state.delta[0] == pytest.approx(1.0, abs=1e-6)
+
+
+def test_tip_outflow_through_ground_height_change():
+    """Check wake continuity on a small half mesh at 10 deg incidence."""
+    wing = LiftingSurface(
+        semi_span=4.0, sections=[WingSection(y, 1.0, shape="2412") for y in (0.0, 1.0)],
+    )
+    mesh = mesh_lifting_surface(wing, airfoil("2412").coords, n_chord=12, n_span=80, half=True)
+    solver = PanelSolver(mesh, kutta="pressure", backend="numba")
+    conditions = [FlightCondition(V_inf=30.0, alpha=np.radians(10.0), h=h) for h in (0.49, 0.48, 0.47)]
+    results = solver.solve_conditions(conditions)
+    for result in results:
+        assert result.kutta_converged and result.kutta_error is None
+        assert result.kutta_residual < 1e-6
+        assert result.velocity[mesh.wake_edges[-1, 1], 0] > 0
+    assert np.max(np.abs(np.diff([r.mu_w[-1] for r in results]))) < 0.01
+
+
+def test_coupled_speeds_keep_outflow_across_a_singular_pressure_step():
+    """Vary the target speed through a zero derivative of the pressure jump."""
+    from scipy.sparse import csr_matrix
+
+    from ventorum.panel3d.kutta import _EdgeGradient
+
+    pair = np.array([[0, 1]])
+    offsets = np.array([[[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])
+    edge = _EdgeGradient(pair, offsets, offsets, pair[:, 0], offsets[:, 0], np.array([0]))
+    normals = np.array([[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]])
+    # After the fit the speeds are u - 100 delta / 99 and 100 - delta / 99
+    # in m/s. Their squared difference has zero derivative at u = 1 m/s.
+    op = csr_matrix(([1.0 / 99], ([3], [1])), shape=(6, 2))
+    for u in (1.01, 1.0, 0.99):
+        onset = np.array([[u, 0.0, 0.0], [100.0, 0.0, 0.0]])
+        state = _iterate_pressure(
+            np.zeros(2), np.ones((2, 1)), op, pair[:, 0], pair[:, 1],
+            normals, onset, 30.0, False, edge=edge,
+        )
+        assert state.converged and state.residual < 1e-6
+        np.testing.assert_allclose(state.delta, [u - 100.0], atol=1e-12, rtol=1e-12)
+
+
+@pytest.mark.parametrize("side", [0, 1])
+def test_outflow_jacobian_includes_the_opposite_side_and_crossflow(side):
+    """Check both speed derivatives with a distinct onset on each side."""
+    from ventorum.panel3d.kutta import _EdgeGradient
+
+    pair = np.array([[0, 1]])
+    offsets = np.array([[[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])
+    edge = _EdgeGradient(pair, offsets, offsets, pair[:, side], (1 - 2 * side) * offsets[:, side], np.array([0]))
+    v0 = np.array([[0.5, 1.0, 0.0], [4.0, 3.0, 0.0]])
+    dv = np.array([[[1., 2.], [3., 4.], [0., 0.]], [[0., 1.], [2., 3.], [0., 0.]]])
+
+    def evaluate(x):
+        v = v0 + dv @ x
+        cp = (np.array([100.0, 104.0]) - np.sum(v**2, axis=1)) / 100.0
+        dcp = -2 * np.einsum("ij,ijk->ik", v, dv) / 100.0
+        order = [side, 1 - side]
+        up, lo = order
+        return edge.outflow_step(v[order], dv[:1], 10.0, cp[[up]] - cp[[lo]], dcp[[up]] - dcp[[lo]])
+
+    residual, jac = evaluate(np.zeros(2))
+    assert residual[0] == pytest.approx((np.sqrt(20.0) - 0.5) / 10.0)
+    fd = [(evaluate(d)[0] - evaluate(-d)[0]) / 2e-6 for d in 1e-6 * np.eye(2)]
+    np.testing.assert_allclose(jac, np.column_stack(fd), rtol=1e-8, atol=1e-10)
 
 
 def test_pressure_without_a_wake():
@@ -297,6 +364,16 @@ def test_reverse_flow_lowers_only_the_affected_rating(wing, monkeypatch):
                               panel_cache=False, panel_kutta="pressure")
     solver = make_solver("panel3d")
     clear = solver.solve(wing, cond, settings)
+    from ventorum.solvers import panel3d
+
+    evaluate = panel3d.evaluate_aerodynamic_trust
+
+    def check(**kwargs):
+        assert kwargs["reverse_flow_strips"] == (19,)
+        kwargs["notes"] = list(map(str, kwargs["notes"]))
+        return evaluate(**kwargs)
+
+    monkeypatch.setattr(panel3d, "evaluate_aerodynamic_trust", check)
     monkeypatch.setattr(_EdgeGradient, "reverse_strips", lambda self, velocity: (19,))
     warned = solver.solve(wing, cond, settings)
     panel = warned.details["panel_result"]
@@ -312,6 +389,17 @@ def test_reverse_flow_lowers_only_the_affected_rating(wing, monkeypatch):
 
     before = TRUST_RATING_ORDER.index(clear.totals.trust.rating)
     assert warned.totals.trust.rating == TRUST_RATING_ORDER[before - 1]
+
+
+def test_explicit_reverse_strips_need_no_warning_text():
+    """Apply the rating rule with only the full-wake strip indices."""
+    from ventorum.core.trust import TRUST_RATING_ORDER, evaluate_aerodynamic_trust
+
+    case = dict(AR=8.0, CL=0.4, CDi=0.01, n_panels=80, n_chord=40, solver_type="panel3d")
+    clear = evaluate_aerodynamic_trust(**case)
+    warned = evaluate_aerodynamic_trust(**case, reverse_flow_strips=(79, 159))
+    assert warned.rating == TRUST_RATING_ORDER[TRUST_RATING_ORDER.index(clear.rating) - 1]
+    assert warned.factors["pressure_kutta_reverse_flow"] == clear.score - warned.score
 
 
 @pytest.mark.parametrize("bank", [False, True])
@@ -365,13 +453,30 @@ def test_no_attached_pressure_solution(wing, monkeypatch):
         solver.solve(FlightCondition(V_inf=30.0, alpha=np.pi))
 
 
-def test_no_common_edge(wing):
-    """Do not fit a single edge potential across a solid base."""
+def test_no_common_edge(wing, monkeypatch):
+    """Use ordinary panel gradients across a solid base for all conditions."""
+    from ventorum.panel3d import solver as module
+
     coords = airfoil("2412").coords.copy()
     coords[0, 1], coords[-1, 1] = 0.002, -0.002
     mesh = mesh_lifting_surface(wing, coords, n_chord=8, n_span=4, half=True, trailing_edge="base")
     assert np.any(mesh.kind == "base")
     solver = PanelSolver(mesh, kutta="pressure")
+    up, lo = mesh.wake_edges[:, :2].T
+    for h in (None, 0.6):
+        cond = FlightCondition(V_inf=30.0, alpha=np.radians(4.0), h=h)
+        result = solver.solve(cond)
+        assert result.kutta_converged and result.kutta_residual < 1e-6
+        onset = solver._condition_velocity(cond, solver._full_geom.centroid)
+        v, cp = _surface_cp(solver._grad_op, np.tile(result.mu, 2), onset, solver._full_geom.normal, cond.V_inf)
+        np.testing.assert_allclose(result.velocity, v[:len(result.mu)], rtol=1e-12, atol=1e-12)
+        assert result.kutta_panel_residual == pytest.approx(np.max(abs(cp[up] - cp[lo])), abs=1e-12)
+        assert "panel gradient" in result.trust_note and "edge potential" not in result.trust_note
+        assert not result.reverse_flow_strips
+
+    # A base still has to close the pressure jump.
+    solve = module.solve_pressure_kutta
+    monkeypatch.setattr(module, "solve_pressure_kutta", lambda *a, **kw: solve(*a, **kw, max_iter=0))
     with pytest.warns(RuntimeWarning, match="Pressure Kutta"), pytest.raises(ValidityError, match="No closed pressure"):
         solver.solve(FlightCondition(V_inf=30.0, alpha=np.radians(4.0)))
 

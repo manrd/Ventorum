@@ -252,11 +252,20 @@ the ordinary panel gradients at the same wake strengths. This second jump
 can remain large near a tip. Check both values and the wake strengths on
 a finer mesh.
 
+For comparisons, `mesh_lifting_surface(..., trailing_edge="base")` can
+retain a solid base. If the panels have separate corners, `PanelSolver`
+uses ordinary panel gradients for all strips and all conditions on the
+mesh. The two pressure jumps then agree. A closed pressure jump does
+not remove the singular flow at the base corners.
+
 Read `panel.trust_note` before you use the loads. A nonempty
 `panel.reverse_flow_strips` lists strips with reverse flow or stagnation
 on at least one side. The indices start at zero in the full wake and
 include the mirror strips of a half mesh. The solver keeps the closed
 solution and lowers its trust rating by one level if possible.
+The positive speed root on the reconstructed side does not guarantee
+outflow on the other side. In a viscous sweep the ordinary pressure
+diagnostic stays in the result notes. Reverse flow still gives a warning.
 
 For a single condition, a failure to close the pressure jump raises
 `ValidityError`. For two or more conditions, `PanelSolver.solve_conditions`
