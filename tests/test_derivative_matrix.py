@@ -66,6 +66,19 @@ def _aircraft_two_controls(semi_span: float = 4.0) -> vt.Aircraft:
     )
 
 
+def test_static_margin_note_gives_the_moment_reference():
+    """The static margin refers to the specified point [m] in geometry axes."""
+    aircraft = _aircraft_two_controls()
+    aircraft.ref_point = np.array([0.35, -0.02, 0.15])
+    result = static_derivatives(aircraft, vt.FlightCondition(), vt.SolverSettings(n_panels=8, n_chord=16))
+    assert result.static_margin is not None
+    note = next(n for n in result.notes if "ref_point" in n)
+    assert "static margin" in note.lower()
+    assert "[0.35, -0.02, 0.15] m" in note
+    assert "only when" in note and "centre of gravity" in note and "CG" in note
+    assert note in result.to_dict()["notes"]
+
+
 _AXES = ("body", "stability", "wind")
 
 

@@ -39,9 +39,37 @@ aircraft = Aircraft(name="Monoplane", surfaces=[wing])
 
 By default, `panel_scale_root_thickness=True`. On a symmetric wing with dihedral, the root section thickness is multiplied by $1 / \cos(\Gamma)$, where $\Gamma$ is the root dihedral angle [rad]. This scaling keeps the thickness normal to the wing surface equal to the section thickness.
 
+## Geometries the 3D panel method refuses
+
+Ventorum treats each lifting surface as a separate closed body. Check
+both the gap between bodies and the path of each wake.
+
+* **Joined surfaces.** A winglet or endplate joined to a wing tip and a
+  fin that touches the wing are examples of unsupported joints. Contact
+  can make the influence matrix nearly singular. The solver raises
+  `ValueError` if a panel centroid or corner lies inside another body, or
+  if the gap from a centroid to the other surface is less than
+  0.1 times the local panel size (`CONTACT_GAP_FRACTION`). To get the local
+  size [m], take the square root of the larger area of the two panels.
+  The second panel is the one on the other body with the nearest centroid.
+  Leave a gap or define one continuous surface where the geometry permits.
+* **A surface in another surface's wake.** A rear wing in the wake plane
+  of a front wing can intersect its wake sheet. The solver raises
+  `ValidityError` if the sheet touches or crosses the other body, including
+  overlap in the same plane. A close pass with a clear gap is allowed.
+  Check the tail position at each attitude in ground effect, where the
+  wake turns with the free stream.
+
 ## Run in free air and in ground effect
 
 Run the analysis with `solver="panel3d"`. In free air, the solver factorizes the system matrix once for the geometry. It solves unit onset flow states and superposes them for arbitrary flight conditions.
+
+The free-air wake is body-fixed. It leaves each trailing-edge point along
+the body +x axis (aft). Its direction stays fixed as the angle of attack
+changes and does not follow local section twist. At high incidence or
+with large twist, the wake can differ appreciably from the local flow.
+Allow for this when you interpret induced drag and loads on a downstream
+surface.
 
 In ground effect, set `h` on the flight condition. The method of images enforces zero normal velocity on the ground plane (Wieselsberger, 1921). The wake leaves the trailing edge parallel to the ground plane. Contact with the ground raises `GroundStrikeError`.
 

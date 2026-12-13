@@ -77,6 +77,7 @@ from ventorum.ground_effect.solver import (
     MAX_BANK_DEG,
     _as_aircraft,
     _probe_reference,
+    _refuse_panel3d,
     analyze_ground_effect,
     check_height,
     find_bank_strike_limit,
@@ -538,6 +539,13 @@ class GroundEffectSweep:
         The angles of attack ``alphas_deg`` are in deg (default 5.0); the bank
         angles ``phis_deg`` are in deg (default 0.0). Raises ValueError if a height is not a finite number larger than 0,
         or if an angle is not finite.
+
+        With ``height_ref='te'``, heights [m] refer to the root trailing edge
+        of the surface with the largest projected planform area.
+        ``compute_strike_limit=False`` skips only the bank strike-limit search.
+        The sweep still refuses each case that strikes the ground and sets
+        ``is_strike``. With ``solver="panel3d"``, the sweep raises ``ValidityError``
+        before it runs any case. Use :func:`ventorum.analyze` with ``FlightCondition(h=...)``.
         """
         t0 = time.perf_counter()
         h_arr = np.atleast_1d(np.asarray(heights, dtype=float))
@@ -557,6 +565,7 @@ class GroundEffectSweep:
         )
         if self.solver is not None:
             sett.solver_type = self.solver
+        _refuse_panel3d(resolve_solver_type(sett.solver_type))
         rp = ac.moment_reference() if ref_point is None else np.asarray(ref_point, dtype=float)
         if sett.n_chord is None:
             sett.n_chord = _fixed_n_chord(ac, sett, h_arr, a_arr, p_arr, rp, height_ref)
