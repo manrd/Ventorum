@@ -181,9 +181,10 @@ def test_gpu_path_gives_no_estimate_and_a_note():
     (1.1e10, True),
     (1.0e13, True),
     (float("inf"), True),
+    (float("nan"), True),
 ])
 def test_trust_warning_above_the_condition_limit(kappa, warned):
-    """Verify the trust warning of a large condition estimate: above 1e10 or not finite, no penalty."""
+    """Check the VLM rating override and the unchanged calibrated score."""
     from ventorum.core.trust import CONDITION_NUMBER_WARNING, evaluate_aerodynamic_trust
 
     assert CONDITION_NUMBER_WARNING == 1.0e10
@@ -192,12 +193,36 @@ def test_trust_warning_above_the_condition_limit(kappa, warned):
                                    condition_number=kappa)
     found = [w for w in t.warnings if "condition number" in w]
     assert bool(found) == warned
-    # A warning only: the score and the penalties do not change.
+    assert t.rating == ("UNRELIABLE" if warned else base.rating)
+    # The rating override preserves the score and the penalties.
     assert t.score == base.score and t.factors == base.factors
     if warned and np.isfinite(kappa):
         assert f"{kappa:.2e}" in found[0]
         assert f"about {np.log10(kappa):.0f} of the 16 significant float64 digits" in found[0]
         assert f"about {16 - np.log10(kappa):.0f} remain" in found[0]
+
+
+@pytest.mark.parametrize("solver, jump, kappa, strips, unreliable", [
+    ("vlm", 0.5, 641., 32, True),
+    ("vlm", 0.5, 640., 32, False),
+    ("vlm", 0.5, 641., 64, False),
+    ("vlm", 0.3, 1.e6, 32, False),
+    ("vlm", None, 1.e6, 32, False),
+    ("vlm", 0.5, None, 32, False),
+    ("linear", 0.5, 1.e6, 32, False),
+])
+def test_condition_with_strip_lift_jump(solver, jump, kappa, strips, unreliable):
+    """Require a lift jump and a condition estimate over ten times the mesh scale."""
+    from ventorum.core.trust import evaluate_aerodynamic_trust
+
+    case = dict(AR=8. if solver == "linear" else 4., solver_type=solver, n_panels=strips,
+                n_chord=4, CL=0.4, CDi=0.015)
+    base = evaluate_aerodynamic_trust(**case)
+    result = evaluate_aerodynamic_trust(**case, mean_line_jump=jump, condition_number=kappa)
+    assert base.rating != "UNRELIABLE"
+    assert result.rating == ("UNRELIABLE" if unreliable else base.rating)
+    assert result.score == base.score and result.factors == base.factors
+    assert any("strip lift" in w and "condition number" in w for w in result.warnings) == unreliable
 
 
 @pytest.mark.parametrize("solver", ["vlm", "linear"])
@@ -226,6 +251,7 @@ def test_large_condition_estimate_reaches_the_trust_of_the_result(solver, monkey
     bad = vt.analyze(ac, cond, st)
     assert bad.details["condition_number"] > 1.0e10
     assert any("Ill-conditioned system matrix" in w for w in bad.totals.trust.warnings)
+    assert bad.totals.trust.rating == ("UNRELIABLE" if solver == "vlm" else normal.totals.trust.rating)
     # The default (no estimate) gives no check.
     plain = vt.analyze(ac, cond, vt.SolverSettings(solver_type=solver, n_panels=6))
     assert not any("condition number" in w for w in plain.totals.trust.warnings)

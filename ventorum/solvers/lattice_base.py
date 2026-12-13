@@ -39,7 +39,9 @@ from ventorum.core.datatypes import (
 )
 from ventorum.core.errors import ValidityError
 from ventorum.core.trust import (
+    _WAKE_CORE_PREFIX,
     _evaluate_aerodynamic_trust_batch,
+    _wake_core_warning,
     body_rate_note,
     control_chord_note,
     evaluate_aerodynamic_trust,
@@ -710,6 +712,12 @@ class LatticeSolver(BaseSolver):
             if self.collocation == "vlm" and (float(condition.p) != 0.0 or float(condition.r) != 0.0):
                 notes.append(tip_edge_suction_note())
         wd = wake_direction(condition, ground, getattr(settings, "wake_alignment", "freestream"))
+        if self.collocation == "vlm":
+            # Keep the note with this case and its actual wake direction.
+            # The CPU and GPU share this setup. Other cases share only the lattice.
+            note = _wake_core_warning(lattice, wd)
+            if note is not None:
+                notes.append(note)
         return ground, h_min, notes, wd
 
     @staticmethod
@@ -915,7 +923,7 @@ class LatticeSolver(BaseSolver):
             res.details["section_feedback_margin"] = margin
         mesh = getattr(lattice, "mesh_warnings", ())
         for msg in notes:
-            if msg == _CAMBER_GROUND_NOTE or msg in quiet:
+            if msg == _CAMBER_GROUND_NOTE or msg in quiet or msg.startswith(_WAKE_CORE_PREFIX):
                 continue  # This is a result trust note, not a run-time warning.
             if msg in mesh:
                 continue  # Issued by build_lattice or by the lattice cache.
