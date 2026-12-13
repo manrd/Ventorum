@@ -1,5 +1,6 @@
 """Regressions for section geometry and polar inputs."""
 
+import dataclasses
 from types import SimpleNamespace
 
 import numpy as np
@@ -152,4 +153,5 @@ def test_flap_hinge_is_a_fraction_of_the_section_chord(treatment):
     expected = unit.with_flap(0.75, 10, hinge_treatment=treatment)
     actual = scaled.with_flap(0.75, 10, hinge_treatment=treatment)
     np.testing.assert_allclose(actual.coords, 2 * expected.coords + offset, atol=1e-11)
-    assert actual.reference == scaled.reference_geometry()
+    assert actual.reference.hinge_x_c == pytest.approx(expected.reference.hinge_x_c, abs=1e-12)
+    assert dataclasses.replace(actual.reference, hinge_x_c=None) == scaled.reference_geometry()

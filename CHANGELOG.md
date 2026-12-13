@@ -195,7 +195,15 @@ a minor version can change a public interface.
   of the hinge, the nose node included, in the default repaneling, and splits
   its surfaces at the stored nose. The spurious camber and the divergent
   first-panel tilt at the nose are gone. Flap loads and derivatives can change
-  slightly (dCL/ddelta 0.4 % on a NACA 0012 wing with a 25 % flap).
+  slightly (dCL/ddelta 0.3 % on a NACA 0012 wing with a 25 % flap).
+- `with_flap` stores the hinge station in the reference geometry
+  (`SectionReference.hinge_x_c`, optional; JSON files and pickles without it
+  still load), and the vortex lattice uses it to map the flap chord. For
+  section points without a stored hinge, the corner search of the lattice also
+  finds a corner that a fine grid spreads over two nodes, and a deflected
+  section without a hinge gives a mesh warning in the trust notes. Before, a
+  large flap deflection on a fine grid could lose the hinge, and the lattice
+  then mapped only the last chord interval and gave much less flap lift.
 - A table blend keeps the circulation lift when only one table has it.
 - The mesh study with a supplied reference result solves the reference sweep,
   builds counts below the reference, and states when the chosen mesh failed a

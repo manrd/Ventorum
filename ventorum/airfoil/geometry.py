@@ -50,7 +50,7 @@ References
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -91,18 +91,26 @@ class SectionReference:
     chord_ref : float or None
         Reference chord [chord units], positive. None (default) sets the
         distance from the leading edge to the trailing-edge midpoint.
+    hinge_x_c : float or None
+        Hinge station of a deflected plain flap [-]: the projection of the
+        hinge point on the chord line, measured from the leading edge, as
+        a fraction of the reference chord. :meth:`AirfoilShape.with_flap`
+        sets it. The vortex lattice uses it to map the flap chord. None
+        (default): no stored hinge, and the lattice finds the hinge from
+        the corner of the outline.
 
     Raises
     ------
     AirfoilGeometryError
         If a point is not two finite numbers, the reference chord is not
-        positive and finite, or the two points coincide and no reference
-        chord is given.
+        positive and finite, the two points coincide and no reference
+        chord is given, or the hinge station is not in (0, 1).
     """
 
     leading_edge: tuple[float, float]
     trailing_edge: tuple[float, float]
     chord_ref: float | None = None
+    hinge_x_c: float | None = None
 
     def __post_init__(self) -> None:
         """Convert the points and the chord to floats and check them."""
@@ -122,6 +130,11 @@ class SectionReference:
         object.__setattr__(self, "leading_edge", le)
         object.__setattr__(self, "trailing_edge", te)
         object.__setattr__(self, "chord_ref", chord)
+        if self.hinge_x_c is not None:
+            hinge = float(self.hinge_x_c)
+            if not 0.0 < hinge < 1.0:
+                raise AirfoilGeometryError(f"hinge_x_c must be in (0, 1); got {self.hinge_x_c!r}.")
+            object.__setattr__(self, "hinge_x_c", hinge)
 
     @classmethod
     def from_coords(cls, coords: np.ndarray) -> SectionReference:
@@ -187,9 +200,23 @@ class SectionReference:
         -------
         SectionReference
             The mapped points and the reference chord divided by ``scale``.
+            The hinge station is a chord fraction, so it does not change.
         """
         pts = (np.array([self.leading_edge, self.trailing_edge]) - origin) @ np.asarray(rotation).T / scale
-        return SectionReference(leading_edge=pts[0], trailing_edge=pts[1], chord_ref=self.chord_ref / scale)
+        return SectionReference(leading_edge=pts[0], trailing_edge=pts[1], chord_ref=self.chord_ref / scale,
+                                hinge_x_c=self.hinge_x_c)
+
+    def hinge_station(self) -> float | None:
+        """Return the x coordinate of the stored hinge station [chord units], or None.
+
+        The point on the chord line at ``hinge_x_c`` of the reference
+        chord from the leading edge gives the station.
+        """
+        if self.hinge_x_c is None:
+            return None
+        le = np.asarray(self.leading_edge)
+        chord = np.asarray(self.trailing_edge) - le
+        return float(le[0] + self.hinge_x_c * self.chord_ref * chord[0] / np.hypot(*chord))
 
 
 @dataclass
@@ -772,7 +799,9 @@ class AirfoilShape:
             2D solvers then use the chord of the undeflected section as
             the reference chord and its quarter-chord point as the moment
             reference point, as thin-airfoil theory does (Glauert, R&M
-            1095, 1927).
+            1095, 1927). The reference geometry also stores the hinge
+            station (:attr:`SectionReference.hinge_x_c`), which the vortex
+            lattice uses to map the flap.
 
         Raises
         ------
@@ -782,9 +811,17 @@ class AirfoilShape:
         """
         from ventorum.airfoil.flap import deflect_plain_flap as _deflect_array
 
+        from ventorum.airfoil.flap import flap_hinge_point
+
         coords = _deflect_array(self.coords, x_hinge, deflection, y_hinge=y_hinge, n_arc=n_arc,
                                 hinge_treatment=hinge_treatment, n_panels=n_panels)
-        return AirfoilShape(name=self.name, coords=coords, reference=self.reference_geometry())
+        ref = self.reference_geometry()
+        # Store the hinge as a chord fraction of the reference chord line.
+        le = np.asarray(ref.leading_edge)
+        chord = np.asarray(ref.trailing_edge) - le
+        hinge = flap_hinge_point(self.coords, x_hinge, y_hinge) - le
+        station = float(hinge @ chord) / (float(np.hypot(*chord)) * ref.chord_ref)
+        return AirfoilShape(name=self.name, coords=coords, reference=replace(ref, hinge_x_c=station))
 
     def to_file(self, path: str | Path, fmt: str = "selig", precision: int = 6) -> None:
         """Write this shape in Selig or Lednicer format.
