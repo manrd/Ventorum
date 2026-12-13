@@ -54,6 +54,9 @@ a minor version can change a public interface.
 
 ### Documentation
 
+- Explain how to set up the Windows compiler, including Visual Studio 2026 Build Tools.
+- Show how to check both compiled kernel modules in `ventorum.aero` after installation.
+- Document the main-wing root height, the ground-strike check without a bank search, the geometries that the 3D panel method refuses, its body-fixed free-air wake, the first-call compile time and the restart after a re-tune.
 - Update the front page with current solver and analysis guides, a runnable
   trust example, reproducible comparison figures, and benchmark data from a
   quiet-machine run, with explicit accuracy and timing limits.
@@ -61,6 +64,18 @@ a minor version can change a public interface.
   "+0.000 %" on every platform.
 
 ### Added
+- The spanwise mesh-convergence study checks its reference level against the trend of the finest levels and says when the reference is a possible outlier, instead of advising more refinement.
+- The mesh-convergence study reports the chordwise counts it holds fixed and warns when they are below the solver guidance; it is a spanwise study only.
+- The mesh-convergence study accepts lateral coefficients and their sideslip derivatives as targets (Python API).
+- `GroundEffectResult.totals` returns the solver totals, so ground-effect and solver results share one interface.
+- Static derivative results name the moment reference point and say that the static margin is a CG margin only when that point is the CG.
+- Error bars flag an observed order clamped at its lower limit (`order_clamped_low`) and report the raw spread of the mesh values; the bar is unchanged.
+- Agent tools: a wing or section `shape` accepts airfoil coordinate text (Selig or Lednicer) as the 2D airfoil tools do; file paths are documented. The parser checks the outline of the text, so each solver refuses a bad outline with the same message.
+- Agent tools: the 3D panel analysis accepts the pressure Kutta condition, settings accept the spanwise spacing schemes of the Python API, and the panel analysis can return the node coordinates (rounded to 6 decimal places) and panel indices (`return_mesh`). `settings_used` repeats the spacing, with a note when the Fourier solver ignores it.
+- Agent tools: a null condition estimate comes with `condition_number_reason`; `get_tool_schemas` has a compact export for clients with a small context.
+- Estimate the work of dynamic derivatives, time histories and indicial responses before a solve (`estimate_only=True`).
+- Report completed frequencies and time steps of long unsteady solves through a callback or a flushed line on stderr (`progress=`).
+- Show a trailing-edge panel to wake row length ratio outside [0.8, 1.25] in the trust warnings of unsteady results.
 
 - Add optional elliptic bodies to aircraft geometry, copies and JSON.
   The new `ventorum.bodies` package computes isolated loads, ground clearance
@@ -140,6 +155,12 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Continue installation with Numba and numpy if compiler setup or the Cython kernel build fails.
+- Add the repository root to the pytest search path so tests can import `validation` from another folder.
+- Probe XFOIL before the runner and agent integration tests. Report missing or unusable polars with the XFOIL output.
+- A ground-effect sweep refuses the 3D panel and Fourier solvers before it starts, with the same message as a single case (it returned NaN with the message in its errors).
+- The viscous lattice coupling projects each strip section at its control station with one chord scale. On swept wings with non-uniform spanwise spacing the vortex and the control point were projected at different span fractions, which added a false chordwise offset and changed the section slope (up to 0.64 per rad on a 45 deg swept cosine mesh). Unswept and uniform meshes do not change.
+- The control schema gives `hinge_x_c` an exclusive maximum of 1, as the parser requires.
 - Two controls with the same name on one surface are refused (their trim records could not be told apart); the same name on different surfaces still works.
 - The 3D panel theory manual and the compressibility page state the current GCI range and Mach limits.
 - Use both mesh changes for numerical error bars above the formal order of

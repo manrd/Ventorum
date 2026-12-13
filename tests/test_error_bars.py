@@ -225,6 +225,33 @@ def test_roundoff_state():
     assert layer.half_width == pytest.approx(3.0 * 2e-17)
 
 
+def test_low_order_flag_and_raw_spread_keep_the_interval():
+    """An order below 0.5 uses the same half-width and reports the full range."""
+    values = [0.5, 0.375, 0.234375]
+    bar = coefficient_error_bar("CL", values, [48, 24, 12])
+    layer = bar.layers["numerical"]
+    assert layer.state == "monotonic"
+    assert layer.observed_order == pytest.approx(math.log2(1.125), abs=1e-12)
+    assert layer.safety_factor == 3.0
+    half = 3.0 * abs(values[1] - values[0]) / (2.0**0.5 - 1.0)
+    assert bar.half_width == half
+    assert (bar.interval_low, bar.interval_high) == (values[0] - half, values[0] + half)
+    assert layer.order_clamped_low is True
+    assert any("spread" in note and "0.265625" in note and "0.5" in note and "factor 3" in note
+               for note in bar.notes)
+    data = ErrorBarResult(bars={"CL": bar}).to_dict()["bars"]["CL"]
+    assert data["layers"]["numerical"]["order_clamped_low"] is True
+    assert data["notes"] == bar.notes
+
+
+@pytest.mark.parametrize("values", [[0.0, 1.0, 3.0], [0.0, 1.0, 65.0], [0.0, 0.0, 0.0]])
+def test_no_low_order_flag_at_limit_above_limit_or_without_order(values):
+    """With ratios of four, the first sequence has order 0.5 exactly."""
+    bar = coefficient_error_bar("CL", values, [64, 16, 4])
+    assert bar.layers["numerical"].order_clamped_low is False
+    assert not any("spread" in note for note in bar.notes)
+
+
 def test_order_outside_limits_uses_safety_factor_3():
     # f(h) = 1.7 + 0.3 * h**6 gives an observed order near 6.
     levels = [40, 28, 20]

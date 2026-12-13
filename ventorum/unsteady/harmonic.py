@@ -84,7 +84,7 @@ from __future__ import annotations
 
 import math
 import warnings
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -3419,6 +3419,7 @@ class _HarmonicRingSystem:
         use_tail: bool | None = None,
         te_correction: bool | None = None,
         _pure_pitch_rate: bool = False,
+        progress: Callable[[int], None] | None = None,
     ) -> _HarmonicResponse:
         """Solve heave, pitch and requested control-surface harmonic responses for *k_values*."""
         k_arr = np.atleast_1d(np.asarray(k_values, dtype=np.float64))
@@ -3572,6 +3573,8 @@ class _HarmonicRingSystem:
                     include_apparent_mass=True, include_te_correction=te_on,
                     FM_extra=FM_extra_c, SL_extra=SL_extra_c,
                 )
+            if progress is not None:
+                progress(ik + 1)
 
         ctrl_responses = {
             cname: _HarmonicMotionResponse(
