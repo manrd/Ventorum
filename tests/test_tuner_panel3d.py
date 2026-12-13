@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import copy
+from itertools import count
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -153,6 +155,7 @@ def test_panel_default_without_explicit_count(config_dir, monkeypatch):
 
 @pytest.mark.parametrize("check_gpu, expected", [(0.5, "gpu"), (1.03, "cpu"), (0.96, "cpu")])
 def test_panel_tuner_self_check(monkeypatch, check_gpu, expected):
+    monkeypatch.setattr(tuner, "time", SimpleNamespace(perf_counter=count().__next__))
     monkeypatch.setattr(gpu, "available", lambda: True)
     monkeypatch.setattr(tuner, "_PANEL3D_CASES", [(2, 2)])
     cpu_times = iter([1.0, 1.0])
@@ -168,6 +171,7 @@ def test_panel_tuner_self_check(monkeypatch, check_gpu, expected):
 
 
 def test_panel_tuner_cpu_winner_needs_no_self_check(monkeypatch):
+    monkeypatch.setattr(tuner, "time", SimpleNamespace(perf_counter=count().__next__))
     monkeypatch.setattr(gpu, "available", lambda: True)
     monkeypatch.setattr(tuner, "_PANEL3D_CASES", [(2, 2)])
     monkeypatch.setattr(tuner, "_time", lambda fn, repeats: 1.0)

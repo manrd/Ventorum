@@ -142,30 +142,60 @@ def _get_system_machine_id() -> str:
     return f"fallback:{platform.node()}:{node_mac}"
 
 
+class _MemoryStatus(ctypes.Structure):
+    """Windows MEMORYSTATUSEX. All memory sizes are in bytes."""
+
+    _fields_ = [
+        ("dwLength", ctypes.c_ulong),
+        ("dwMemoryLoad", ctypes.c_ulong),
+        ("ullTotalPhys", ctypes.c_ulonglong),
+        ("ullAvailPhys", ctypes.c_ulonglong),
+        ("ullTotalPageFile", ctypes.c_ulonglong),
+        ("ullAvailPageFile", ctypes.c_ulonglong),
+        ("ullTotalVirtual", ctypes.c_ulonglong),
+        ("ullAvailVirtual", ctypes.c_ulonglong),
+        ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+    ]
+
+
+def _windows_memory_status() -> _MemoryStatus | None:
+    """Read the current Windows memory limits."""
+    stat = _MemoryStatus()
+    stat.dwLength = ctypes.sizeof(stat)
+    try:
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+            return stat
+    except (AttributeError, OSError):
+        pass
+    return None
+
+
+def _available_memory_bytes() -> int | None:
+    """Return the available host memory [bytes], or None if unknown."""
+    system = platform.system()
+    if system == "Windows":
+        stat = _windows_memory_status()
+        if stat is not None:
+            # Windows limits new allocations by the remaining commit charge.
+            return min(stat.ullAvailPhys, stat.ullAvailPageFile)
+    elif system == "Linux":
+        try:
+            with open("/proc/meminfo", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("MemAvailable:"):
+                        return int(line.split()[1]) * 1024
+        except (OSError, ValueError, IndexError):
+            pass
+    return None
+
+
 def _get_total_ram_gb() -> float:
     """Cross-platform physical RAM detection in gigabytes without external dependencies."""
     sys_name = platform.system().lower()
     if sys_name == "windows":
-        try:
-            class MEMORYSTATUSEX(ctypes.Structure):
-                _fields_ = [
-                    ("dwLength", ctypes.c_ulong),
-                    ("dwMemoryLoad", ctypes.c_ulong),
-                    ("ullTotalPhys", ctypes.c_ulonglong),
-                    ("ullAvailPhys", ctypes.c_ulonglong),
-                    ("ullTotalPageFile", ctypes.c_ulonglong),
-                    ("ullAvailPageFile", ctypes.c_ulonglong),
-                    ("ullTotalVirtual", ctypes.c_ulonglong),
-                    ("ullAvailVirtual", ctypes.c_ulonglong),
-                    ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
-                ]
-
-            stat = MEMORYSTATUSEX()
-            stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
-                return round(stat.ullTotalPhys / (1024**3), 2)
-        except Exception:
-            pass
+        stat = _windows_memory_status()
+        if stat is not None:
+            return round(stat.ullTotalPhys / (1024**3), 2)
 
     elif sys_name == "linux":
         try:

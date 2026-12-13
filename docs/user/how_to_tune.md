@@ -11,23 +11,52 @@ ventorum-tune path       # prints the profile file path
 
 A full run takes many minutes (more than ten on the reference machine). Use `ventorum-tune --quick` for a shorter run. Tuning through `ventorum_tune_machine` blocks the agent server until the run ends. Unset `VENTORUM_DISABLE_AUTOTUNE` before you start. When this flag is active, the tuner refuses to run because it cannot apply candidate profiles.
 
+## Limit the load
+
+On a laptop with limited cooling, start with a small CPU budget. To keep a progress log, redirect the output. The tuner flushes each line.
+
+```bash
+ventorum-tune --quick --max-threads 2 --no-gpu > tune.log
+```
+
+Use either option alone or use both together.
+
+- `--max-threads N` sets a positive upper limit on the CPU threads for tuning. The tuner also respects process affinity and the Numba limit. The worker count times the kernel threads per worker stays within this budget. The limit also applies to CPU work in BLAS and PyTorch.
+- `--no-gpu` keeps the PyTorch vortex kernels on the CPU. It skips GPU kernel trials, device cost models and GPU gradient trials. The hardware scan still reads the GPU name so the saved fingerprint matches this machine.
+
+In Python, use `tune_machine(quick=True, max_threads=2, no_gpu=True)`. The limits apply during tuning. The profile records the budget in `measurements.limits`. Later solves use the measured settings and the usual defaults for missing entries. These options do not cap later solves or disable their GPU.
+
+Before each worker search the tuner checks available memory. On Windows it uses the smaller of available RAM and remaining commit. On Linux it reads `MemAvailable`. It estimates dense storage from the square of the system size and reserves a quarter of the free memory. When the estimate limits the workers, the log and the measurements give the reason. If one worker does not fit, the tuner skips the entry. If the memory reading is unavailable, it tries one worker. Other programs can still change the free memory during a trial.
+
 ## What the tuner measures
 
 The tuner (`ventorum.hardware.tuner`) measures in this order:
 
 1. For each size class (small, medium, large unless `--quick`), the fastest kernel backend for each kernel function (`tensor`, `influence`, `induced`, `trefftz`). Within 3 % of the fastest, Numba wins, then Cython, then PyTorch, then numpy.
-2. With those backends active, the best thread count for one case that runs alone. An entry is written only when its median time beats all cores by more than 5 % (median of at least 5 repeats); else single solves use all cores.
+2. With those backends active, the best thread count for one case that runs alone. In a full run the initial median uses at least five repeats. The tuner checks each proposed count again in pairs.
 3. With those backends active, the best split of the cores for batches of independent cases (cases in parallel against threads per case), measured through the case runner, and, as a separate entry, the best choice for sweeps on one lattice (one batched sweep or a worker pool).
-3b. With those backends active, for each solver family (`vlm`, `linear`, `nonlinear`) and size class, the kernel threads of one case inside a 33-case batch on the sweep path (`solve_batch` with the CPU path). A cell is written (`batch_threads[family][size_class]`) only when its median time beats all cores by more than 5 % (median of 3 repeats); else the sweeps use all cores. A profile with the old flat form (per size class, without the family) still loads; the reader ignores that form and uses all cores.
+3b. For each solver family (`vlm`, `linear`, `nonlinear`) and size class, the kernel threads of a 33-case batch on the sweep path (`solve_batch` on the CPU). The initial median uses three repeats. The same paired check applies to each proposed count.
 4. With a CUDA GPU and the GPU pipelines (see [Run solves on the GPU](how_to_gpu)), the cost model of the `"auto"` device: for the vortex lattice and the linear and nonlinear lifting lines, at a few panel counts, the times of sweeps of a few batch sizes on the CPU (with the settings of steps 1 to 3) and on the GPU.
 4b. In a full run, the separate `panel3d` cost model. It measures one free-air condition on three half meshes, from small to the factory default mesh. Each call builds a new `PanelSolver` directly, so assembly, factorization and evaluation run on every repeat. The CPU uses Numba. The GPU assembles in float64 and solves in the selected precision. Both paths get a warm-up; GPU timings follow the active-clock warm-up. Each timing is the median of three repeats. A GPU winner must beat the CPU by more than 5 % and pass a separate measurement with the device order reversed. The model keeps the smaller CPU median and the larger GPU median. A quick run skips this step.
-5. A full run ends with a self-check. It times the fixed single solves `single_vlm_n20_c4` and `single_vlm_n80_c4` with and without the single entries, and the fixed sweeps `sweep_vlm_n40_c4_33` and `sweep_linear_n80_33` with and without the batch entries. If either single workload is slower with the entries by more than 2 %, it drops all single entries and prints why; if either sweep workload is slower by more than 2 %, it drops all batch entries.
+5. A full run also checks the entries used by the fixed single solves `single_vlm_n20_c4` and `single_vlm_n80_c4` and the fixed sweeps `sweep_vlm_n40_c4_33` and `sweep_linear_n80_33`. It compares each workload with and without its entry. A slowdown must exceed 2 % in the medians and in the paired differences after the noise allowance. The tuner then drops only the entry used by that workload and prints the reason.
 
 It also records the GPUs that it finds and the torch device of the run.
 
+## How the tuner checks thread counts
+
+The baseline uses the full CPU budget of the run. A candidate must beat the baseline by more than 5 % in the initial medians. Both quick and full runs then check the candidate on the same workload. After one warm-up on each side, the tuner runs a pair in each order. It repeats these two pairs until it has at least the initial repeat count and at least 0.2 s of samples on each side. The full run uses the same procedure for the fixed workloads.
+
+For each pair, the tuner subtracts the candidate time from the baseline time. The median of these differences estimates the gain. Their median absolute deviation estimates the noise. To keep the candidate, the baseline median must exceed 1.05 times the candidate median. The paired gain must also exceed 5 % of the candidate median plus the noise estimate.
+
+The procedure uses the [interleaved trials of Ali Abedi and Tim Brecht](https://doi.org/10.1145/3030207.3030229), the minimum sample duration of [Python timeit.autorange](https://docs.python.org/3/library/timeit.html#timeit.Timer.autorange) and the [NIST/SEMATECH measure of spread](https://www.itl.nist.gov/div898/handbook/eda/section3/eda356.htm).
+
+Use `measurements.thread_entries` to see how many counts the tuner proposed, confirmed in pairs and kept. Each candidate's `check` record gives the number of pairs, the medians, the gain and the noise estimate in seconds.
+
 ## The profile
 
-The tuner writes a JSON profile (schema 4; schema-2 and schema-3 profiles still load) to the user configuration folder. The folder is `VENTORUM_CONFIG_DIR` when set, else the platform folder (see [Environment variables](environment)). The profile stores the kernel choice per size class and kernel, the raw times, the thread plan, the single-case threads (only entries that beat all cores by more than 5 %), the threads of one case inside a batch per solver family and size class (`batch_threads[family][size_class]`, only cells that beat all cores by more than 5 %), the GPU limits, the chunk sizes, the Cython thread mode (`openmp`, `python` or none) and the torch device. A profile with the old flat `batch_threads` form (per size class, without the family) still loads; the reader ignores that form and uses all cores.
+The tuner writes a JSON profile (schema 4) to the user configuration folder. The folder is `VENTORUM_CONFIG_DIR` when set, else the platform folder (see [Environment variables](environment)). Schema 2 and 3 profiles still load.
+
+The profile stores the kernel choice per size class and kernel, the raw times, the worker plans and the thread counts that passed the checks. It also stores GPU limits, chunk sizes, the Cython thread mode (`openmp`, `python` or none) and the torch device. Batch thread counts use `batch_threads[family][size_class]`. The reader ignores the old flat form without a family and uses all available cores.
 
 The panel entry is `settings.gpu.panel3d.<precision>`. It stores panel counts (`n`), cold solve times in seconds (`cpu`, `gpu`), the `winner` at each size and `crossover_panels`. The crossover interpolates the time ratio on logarithmic axes with the 5 % gain gate; it is null when no measured size passes the gate. Dispatch interpolates each device time as a power law in panel count, as for the lattice cost models. Each ground configuration counts one assembly and factorization. The dispatch reason names this profile entry. Older profiles, a quick run, or a missing entry for the selected precision use the fixed panel crossover in `ventorum.gpu.DEFAULT_PANEL3D_CROSSOVER`, and the reason names the default. The panel method never uses the VLM model.
 

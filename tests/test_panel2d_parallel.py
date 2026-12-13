@@ -173,6 +173,7 @@ def test_panel2d_tuner_skips_quick_and_single_core():
 
 @pytest.mark.parametrize("failed", [True, False])
 def test_panel2d_tuner_keeps_no_entry_without_serial_parity(monkeypatch, failed):
+    monkeypatch.setattr("ventorum.hardware.detector._available_memory_bytes", lambda: 2**32)
     monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
     monkeypatch.setattr(tuner, "_time", lambda *args: pytest.fail("A rejected plan must not run."))
 
@@ -191,6 +192,7 @@ def test_panel2d_tuner_keeps_no_entry_without_serial_parity(monkeypatch, failed)
 @pytest.mark.parametrize("different", [False, True])
 def test_panel2d_tuner_checks_results_before_choosing_workers(monkeypatch, different):
     """Mock the clock. Reject the fastest plan if it changes even one wake value."""
+    monkeypatch.setattr("ventorum.hardware.detector._available_memory_bytes", lambda: 2**32)
     monkeypatch.delenv("VENTORUM_DISABLE_AUTOTUNE", raising=False)
     monkeypatch.setattr(torch, "get_num_threads", lambda: 2)
     measured = []

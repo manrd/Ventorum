@@ -17,6 +17,7 @@ def test_independent_cases_and_sweeps_have_separate_winners(monkeypatch):
     monkeypatch.setattr(par, "estimate_panels", lambda *args: 160)
     monkeypatch.setattr(detector, "scan_hardware", lambda **kw: SimpleNamespace(
         fingerprint="test", public_dict=lambda: {}))
+    monkeypatch.setattr(detector, "_available_memory_bytes", lambda: 2**32)
     monkeypatch.setattr(tuner, "time", SimpleNamespace(perf_counter=iter(range(100)).__next__))
     monkeypatch.setattr(tuner, "_measure_kernels", lambda *a, **kw: ({"tensor": "numpy"}, {}))
     monkeypatch.setattr(tuner, "_measure_batch_threads", lambda *a: (None, {}))
@@ -82,6 +83,40 @@ def test_dispatch_uses_the_plan_for_the_workload(monkeypatch, batch_workers, swe
     results = vt.analyze_sweep(ac, [1.0, 2.0], settings=st)
     assert [r.details["dispatch"]["workers"] for r in results] == [sweep_workers] * 2
     assert par.run_cases(dispatch, range(2), 480, 1) == [(1, 2, "user")] * 2
+
+
+@pytest.mark.parametrize("jobs,source", [(1, "user"), ("auto", "profile")])
+def test_serial_cases_apply_the_thread_count_of_each_solve(monkeypatch, jobs, source):
+    """A serial plan sets the dispatch source. The solve selects its thread count."""
+    monkeypatch.setattr(par, "cpu_cores", lambda: 2)
+    monkeypatch.setattr("ventorum.aero.vortex.get_kernel_backend", lambda: "numba")
+    settings = {
+        "batch": {"small": {"workers": 1, "threads": 2}},
+        "single": {"small": {"threads": 1}, "medium": {"threads": 2}},
+        "batch_threads": {"vlm": {"small": 2}},
+    }
+    monkeypatch.setattr(profile, "active_profile", lambda: {"settings": settings})
+    # Use a local counter even on a machine with one available Numba thread.
+    count = [2]
+
+    def set_threads(n):
+        previous, count[0] = count[0], n
+        return previous
+
+    monkeypatch.setattr(par, "_set_kernel_threads", set_threads)
+    monkeypatch.setattr(par, "kernel_threads", lambda: count[0])
+
+    def dispatch(item):
+        panels, batch = item
+        with par.solve_threads(panels, batch, "vlm"):
+            return par._dispatch_plan(panels, batch, "vlm")
+
+    items = [(160, 1), (960, 1), (160, 3)]
+    assert par.run_cases(dispatch, items, 160, jobs) == [(1, n, source) for n in (1, 2, 2)]
+    with par.forced_single_threads(1):
+        assert par.run_cases(dispatch, items, 160, jobs) == [(1, 1, source)] * 3
+    assert count == [2]
+    assert getattr(par._local, "plan", None) is None
 
 
 @pytest.mark.parametrize("mask,limit,expected", [

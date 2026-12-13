@@ -18,6 +18,7 @@ A full run takes many minutes (more than ten on the reference machine). Use `ven
 ```bash
 ventorum-tune            # full run, also available as python -m ventorum.hardware tune
 ventorum-tune --quick    # skips the large cases
+ventorum-tune --max-threads 2 --no-gpu  # limits CPU load and skips GPU workloads
 ventorum-tune show       # prints the stored profile and says if it matches this machine
 ```
 
@@ -60,7 +61,9 @@ The full table of all environment variables is in [Environment variables](enviro
 | `GroundEffectSweep` | `n_jobs` | The same, for the cases of the grid (an argument of the constructor, not of `run_sweep`) |
 | `run_parallel_instances` | `max_concurrent_instances` | Instances in parallel; each runs its own cases inside its worker |
 
-When you give the number of cases in parallel, the kernel threads of each case are the cores divided by that number.
+With several workers, divide the available cores by the worker count to get the kernel threads per case. With one worker, `run_cases` keeps the plan source for the dispatch record. A forced thread count takes precedence. Otherwise each single solve uses its tuned count for the actual lattice size, then the serial plan count if there is no tuned count. A solve that processes several cases together uses the batch count for its solver family and size.
+
+The [tuner](how_to_tune) checks free memory before it compares worker counts. Its load limits apply only to the tuning run.
 
 The same division applies when a tuned worker count is reduced to the number
 of available cases. `plan_parallel` refuses invalid job counts even for one case. A
