@@ -197,6 +197,13 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Two-variable decambering of the VLM viscous coupling matches the equivalent
+  airfoil moment (Stadlberger 2016) instead of the polar moment, so the free
+  wing tips can unload. It now converges with mesh refinement on rectangular,
+  tapered and swept wings with a polar Cm0, where it stopped at the tip guard
+  before. Interior strips of cases that converged before change by up to 0.008
+  in Cl and 0.015 in Cm. One-variable coupling does not change.
+
 - The planform adjoint differentiates the moving camber points through the strip
   lift slope (it was 5 % to 18 % wrong on cambered wings whose section slope
   varies along the span), and the nonlinear lifting-line adjoint uses the

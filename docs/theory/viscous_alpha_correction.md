@@ -9,8 +9,9 @@ coupling gives each spanwise strip $j$ one correction angle $\delta_j$ [rad].
 It changes the right-hand side of the strip by a uniform change in its
 section angle of attack. The coupling matches the lift of each strip to
 the target from its section polar. With at least two panels along the
-chord, the vortex lattice can also match the pitching moment about the
-quarter chord. Both models keep the same system matrix.
+chord, the vortex lattice can also match the quarter-chord moment of
+the equivalent 2D section. The finite wing keeps the moment of its
+vortex forces. Both models keep the same system matrix.
 
 ## Published sources
 
@@ -24,6 +25,8 @@ quarter chord. Both models keep the same system matrix.
 8. C. Coulliette and A. Plotkin, ["Aerofoil ground effect revisited"](https://www.cambridge.org/core/journals/aeronautical-journal/article/abs/aerofoil-ground-effectrevisited/561E5C4DD13ED87435EF7B438859EE20), *The Aeronautical Journal* 100, 1996 (the surface pressure lift of a section in ground effect, eq. 30, and its difference from the circulation lift).
 9. R. P. Brent, *Algorithms for Minimization without Derivatives*, Prentice-Hall, 1973, chapter 4 (bracketed root finder; the inversion of the 2D ground pitch curve of the thick-surface coupling).
 10. R. Mukherjee, A. Gopalarathnam and S. Kim, [AIAA Paper 2003-1097](https://ntrs.nasa.gov/citations/20040085758), 2003, Eq. 10 and the paragraph that follows it (the section angle and the single-variable rule).
+11. K. F. Stadlberger, [Modelling and Performance Aspects of Coanda Flap Systems](https://mediatum.ub.tum.de/?id=1307255), doctoral dissertation, Technical University of Munich, 2016, mediaTUM 1307255, Sec. 3.5.2 (finite-wing correction).
+12. E. O. Tuck, [Some accurate solutions of the lifting surface integral equation](https://doi.org/10.1017/S0334270000009097), *J. Austral. Math. Soc. Ser. B* 35, 1993, pp. 127-144, Secs. 1 and 5 (free-tip loading).
 
 ## Section plane of a strip
 
@@ -227,8 +230,8 @@ is the onset speed at the strip quarter chord. A force aft of the quarter
 chord gives a negative moment for positive lift. The final loads use the
 vortex forces with the local velocity. They include no additional polar
 couple. Thus `Cm_section`, which reports only the added couple on a
-lattice, is zero here. The circulation moment used in the residual can
-differ from the moment of the three-dimensional forces.
+lattice, is zero here. The circulation moment can differ from the
+moment of the three-dimensional forces.
 
 **Lifting line and one chordwise panel.** A single bound vortex at the
 quarter chord has no moment arm about that point. Its circulation cannot
@@ -279,8 +282,63 @@ derivative times $\phi\kappa$. This keeps the mesh error in the flap
 moment out of the camber correction. Both increments are zero without a
 chordwise flap.
 
-Write $x=(\delta_1,\delta_2)$ and stack the lift and moment coefficients
-as $f=f_0-Dx$. Write $D_l$ for the lift rows of $D$. The derivative of
+### Finite-wing moment and free tips
+
+Mukherjee and Gopalarathnam (2006, steps 4 and 7) compare the wing
+strip moment directly with a polar moment. At a free tip of a
+rectangular wing, the pressure jump tends to zero. Tuck (1993, Sec. 5)
+finds a square-root dependence of circulation on distance to the tip
+in the large aspect ratio limit. The chordwise shape of the loading
+also changes. Its first moment must unload. Imposing a finite airfoil
+moment on the last strip can then require an unbounded turn as the
+strip narrows. The rectangular-wing result supplies no universal
+spanwise factor for a swept or tapered wing.
+
+Stadlberger (2016, Sec. 3.5.2) corrects the polar coefficients
+by the difference between the 3D potential result and the expected
+2D result for the current camber. Ventorum adapts the moment part of
+this correction. Stadlberger inverts a 2D map of both coefficients.
+Here the angle comes from the lift law above. Thus the expected 2D
+lift already equals the strip lift. Keep the lift equation unchanged.
+On **every** strip, the moment residual is
+
+$$r_m=C_{m,\mathrm{wing}}-
+\left[C_{m,\mathrm{target}}+
+      (C_{m,\mathrm{wing}}-C_{m,\mathrm{expected}})\right]
+=C_{m,\mathrm{expected}}-C_{m,\mathrm{target}}.$$
+
+This cancellation removes the weak 3D moment response from the
+inverse problem. The polar still sets the camber on the last strip.
+The same camber acts on the full lattice, which sets the wing loads.
+There is no span cutoff, fitted tip factor or extra moment couple.
+
+Use the same discrete section, including images, as for the zero-lift
+shift. Let $M(g)=-2\sum_i(\xi_{q,i}-1/4)g_i/c$ be the section moment
+functional for circulation per unit speed $g$ [m] at clean bound
+locations $\xi_{q,i}$. Write $M_\theta$, $M_\alpha$ and $M_2$ for its
+values on the panel-angle solution and the two incidence responses.
+The latter two values are per radian. At the polar angle $\alpha_v$
+the equivalent section has moment
+
+$$\begin{aligned}
+C_{m,\mathrm{expected}}
+ &= M_\theta+M_\alpha(\alpha_v-\delta_1)-M_2\delta_2 \\
+ &= \underbrace{M_\theta+\alpha_0 M_\alpha}_{b}
+    +\underbrace{(M_\alpha/a)}_{s} C_{l,\mathrm{inv}}
+    +\underbrace{(k M_\alpha-M_2)}_{t}\delta_2 .
+\end{aligned}$$
+
+The uniform turn cancels at fixed lift. Keep the lift term because
+ground images and camber can give a nonzero $M_\alpha$. This equation
+also retains the flap increment exactly once. The 2D section gives
+all three coefficients from its existing right-hand sides.
+
+Write $x=(\delta_1,\delta_2)$ and stack the wing lift and expected
+section moment as $f=f_0-Dx$. Write $D_l$ for the lift rows of $D$.
+The moment intercept is $b+s C_{l,\mathrm{inv}}(0)$ on each strip.
+The moment rows are
+$D_m=\operatorname{diag}(s)D_l-[0\;\operatorname{diag}(t)]$.
+The derivative of
 the polar angles is
 $H=[I\;\operatorname{diag}(k)]-\operatorname{diag}(1/a)D_l$.
 For either coefficient $q$ with polar slope $m_q$ [1/rad], the residual is the
@@ -290,12 +348,11 @@ the table. The largest absolute residual of either coefficient must
 fall below `tol`. A sweep carries both angles forward. The branch search
 changes the starting value of $\delta_1$ and keeps the current $\delta_2$.
 
-**Limit near a free tip.** A finite polar moment can require a large
-change of camber as the tip strip narrows. Mukherjee, Gopalarathnam and
-Kim (2003, Eqs. 1 and 2) use the viscous minus potential difference for
-an isolated airfoil. For a finite wing, Mukherjee and Gopalarathnam
-(2006, steps 4 and 7) compare the moment of each strip with the polar
-moment. Both schemes keep a constant polar moment as the target.
+**Limits.** Convergence tests the two section equations. It does not
+verify the sectional data or the local 3D pressure distribution.
+The linear section assumes small changes of angle. Neither the section
+model nor the correction describes separation of a tip vortex or
+nonlinear vortex lift on a swept wing.
 
 Ventorum checks the maximum absolute change of angle on the chord,
 $|\delta_1|+|\delta_2|/2$ [rad]. A turn of at least 90 deg gives a
@@ -303,17 +360,30 @@ trust warning. If a trial leaves the principal range of signed angles
 ($-\pi$ to $\pi$), the solver limits this trial and all later trials of
 this solve to the forward half-plane. On each strip that exceeds 90 deg,
 it scales both modes by the same factor to reach 90 deg. This numerical
-guard leaves the polar targets unchanged. The solver evaluates the
-original lift and moment residuals after the limit. A residual above
+guard leaves the polar targets unchanged. The solver evaluates both
+section residuals after the limit. A residual above
 the tolerance means the solution did not converge. Check the strip
 loads and residuals when you refine the mesh.
 
 The result stores both angles in `details["delta"]` and `details["delta2"]`
-[rad]. The arrays `cm_inviscid`, `cm_viscous` and `cm_flap_offset` in
-`details` give the computed moment, the target and the offset added to the
-polar moment. All three are dimensionless. The tests in
-`tests/test_viscous_decambering.py` check the circulation moments on a
-swept wing with a flap and the change in pitching moment through stall.
+[rad]. The dimensionless moments in `details` have these meanings.
+
+- `cm_inviscid` is the actual 3D circulation moment of the strip.
+- `cm_expected` is the moment of the equivalent 2D section.
+- `cm_viscous` is the polar moment plus `cm_flap_offset`.
+
+Use `cm_expected - cm_viscous` to check the moment residual.
+The difference `cm_inviscid - cm_expected` measures the finite-wing
+correction. It can be large at the tip even when the residual is zero.
+
+The refinement tests in `tests/test_viscous_decambering.py` check
+integrated forces and moments, fixed span stations and tip unloading.
+For the attached cases where direct matching converged, they also
+compare strips at $|\eta|\leq 0.8$. The lift bound is the change for
+0.1 deg at $2\pi$ per radian. The absolute moment bound is 0.02,
+the change for a unit lift moved by two percent of the chord.
+These are regression limits for the test wings. They are not accuracy
+estimates for other configurations.
 
 ## Factorizations and sweeps
 
