@@ -53,6 +53,7 @@ a minor version can change a public interface.
 
 ### Documentation
 
+- Document the main-wing root height, the ground-strike check without a bank search, the geometries that the 3D panel method refuses, its body-fixed free-air wake, the first-call compile time and the restart after a re-tune.
 - Update the front page with current solver and analysis guides, a runnable
   trust example, reproducible comparison figures, and benchmark data from a
   quiet-machine run, with explicit accuracy and timing limits.
@@ -61,6 +62,9 @@ a minor version can change a public interface.
 
 ### Added
 
+- `GroundEffectResult.totals` returns the solver totals, so ground-effect and solver results share one interface.
+- Static derivative results name the moment reference point and say that the static margin is a CG margin only when that point is the CG.
+- Error bars flag an observed order clamped at its lower limit (`order_clamped_low`) and report the raw spread of the mesh values; the bar is unchanged.
 - Add optional elliptic bodies to aircraft geometry, copies and JSON.
   The new `ventorum.bodies` package computes isolated loads, ground clearance
   and geometry inputs for parasite drag. Solver totals still cover the lifting
@@ -139,6 +143,7 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- A ground-effect sweep refuses the 3D panel solver before it starts, with the same message as a single case (it returned NaN with the message in its errors).
 - Use both mesh changes for numerical error bars above the formal order of
   two. Give no interval when the three mesh values oscillate.
 - Use 400 odd terms in Glauert's monoplane reference to resolve the printed

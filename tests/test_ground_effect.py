@@ -348,6 +348,53 @@ def test_fourier_in_ground_effect_raises_validity_error(small_wing):
         analyze_ground_effect(small_wing, h=1.0, settings=_mesh(12, 2), solver="fourier")
 
 
+@pytest.mark.parametrize("solver, solver_type", [("panel3d", "vlm"), (None, "3dp")])
+def test_sweep_refuses_panel3d_like_single_case(small_wing, solver, solver_type):
+    """Refuse the solver before the sweep can record a failed grid point."""
+    settings = vt.SolverSettings(solver_type=solver_type, n_panels=8, n_chord=2)
+    with pytest.raises(ValidityError, match="FlightCondition") as single:
+        analyze_ground_effect(small_wing, h=1.0, solver=solver, settings=settings)
+    with pytest.raises(ValidityError) as sweep:
+        GroundEffectSweep(small_wing, solver=solver, settings=settings).run_sweep([1.0])
+    assert str(sweep.value) == str(single.value)
+
+
+def test_sweep_explicit_lattice_solver_overrides_panel_settings(small_wing):
+    settings = vt.SolverSettings(solver_type="panel3d", n_panels=8, n_chord=2)
+    sweep = GroundEffectSweep(small_wing, solver="vlm", settings=settings)
+    result = sweep.run_sweep([1.0], compute_strike_limit=False).result_at(0, 0, 0)
+    assert result.solver_type == "vlm"
+    assert result.totals is result.solver_result.totals
+
+
+def test_ground_effect_totals_are_read_only(small_wing):
+    """The property gives the original solver totals, with body-axis moments."""
+    result = analyze_ground_effect(small_wing, h=1.0, phi_deg=2.0, settings=_mesh(8, 2),
+                                   compute_strike_limit=False)
+    assert result.totals is result.solver_result.totals
+    assert result.totals.Cl == result.Cl_body
+    with pytest.raises(AttributeError):
+        result.totals = result.solver_result.totals
+
+
+def test_te_height_and_ground_strike_without_bank_search(wig_aircraft):
+    """The main wing sets the height [m]. A lower tail can still touch the ground."""
+    wing, tail = wig_aircraft.surfaces
+    tail.position[2] = -0.25
+    aircraft = vt.Aircraft(surfaces=[tail, wing])
+    settings = _mesh(8, 2)
+    options = {"height_ref": "te", "compute_strike_limit": False}
+    with pytest.raises(GroundStrikeError):
+        analyze_ground_effect(aircraft, h=0.2, alpha_deg=0.0, settings=settings, **options)
+    sweep = GroundEffectSweep(aircraft, settings=settings).run_sweep([0.2, 0.6], [0.0, 2.0], **options)
+    assert sweep.is_strike[:, 0, 0].tolist() == [True, False]
+    assert sweep.result_at(0, 0, 0) is None
+    assert sweep.result_at(1, 0, 0).h_min == pytest.approx(0.6 - 0.25, abs=1e-12)
+    # The wing root chord is 1 m. At positive pitch its leading edge is higher.
+    assert sweep.result_at(1, 1, 0).h_ref == pytest.approx(0.6 + np.sin(np.radians(2.0)), abs=1e-12)
+    assert np.isnan(sweep.phi_strike_limit).all()
+
+
 def test_sweep_fixes_n_chord_from_lowest_height(small_wing):
     """Without n_chord in the settings, all heights use the count of the lowest height."""
     sw = GroundEffectSweep(small_wing, settings=vt.SolverSettings(n_panels=12)).run_sweep(

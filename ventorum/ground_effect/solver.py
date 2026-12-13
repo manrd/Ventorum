@@ -72,6 +72,15 @@ def _as_aircraft(geometry: Aircraft | LiftingSurface) -> Aircraft:
     raise TypeError(f"Unsupported geometry type {type(geometry).__name__}.")
 
 
+def _refuse_panel3d(canonical: str) -> None:
+    """Direct 3D panel cases to the solver that accepts a ground height [m]."""
+    if canonical == "panel3d":
+        raise ValidityError(
+            "The ground-effect helpers support the lattice solvers ('vlm', 'linear', 'nonlinear'). For the "
+            "3D panel method in ground effect, use ventorum.analyze with FlightCondition(h=...)."
+        )
+
+
 def plane_reference(aircraft: Aircraft, ref_point: np.ndarray, height_ref: str) -> tuple[np.ndarray, str]:
     """Return the reference point [m] and the height mode for :func:`make_ground_plane`.
 
@@ -433,13 +442,18 @@ def analyze_ground_effect(
     height_ref : {'ref', 'min', 'qc', 'te'}
         * ``'ref'``: height of *ref_point*.
         * ``'min'``: smallest clearance of any leading- or trailing-edge node.
-        * ``'qc'`` / ``'te'``: root quarter-chord / trailing-edge point of the main surface,
-          rotated with the root flap when it lies aft of the effective hinge.
+        * ``'qc'`` and ``'te'`` use the root quarter chord and the root trailing
+          edge of the main surface, respectively. The main surface has the
+          largest projected planform area. The point turns with the root
+          flap when it lies aft of the effective hinge.
     solver : str or None
         ``None``/``"auto"``: VLM. The lifting-line solvers are refused below
         h_min/c = 1.
     settings : SolverSettings or None
         Discretisation; ``n_chord=None`` resolves the chordwise panels from the gap.
+    compute_strike_limit : bool
+        Search for the bank angle [deg] at first ground contact. False skips
+        only this search. A ground strike still raises ``GroundStrikeError``.
 
     Returns
     -------
@@ -452,8 +466,8 @@ def analyze_ground_effect(
     GroundStrikeError
         If the aircraft touches the ground (no result is computed).
     ValidityError
-        If a lifting-line solver is used below its validity limit, or the
-        Fourier solver is used (it has no ground effect).
+        If a lifting-line solver is below its validity limit, or if the
+        solver is Fourier or panel3d.
     """
     t0 = time.perf_counter()
     case = prepare_ground_case(geometry, h, alpha_deg, phi_deg, beta_deg, V_inf=V_inf, rho=rho,
@@ -509,11 +523,7 @@ def prepare_ground_case(
     canonical = resolve_solver_type(sett.solver_type)
     if canonical == "fourier":
         raise ValidityError("The Fourier solver has no ground effect. Use solver='vlm'.")
-    if canonical == "panel3d":
-        raise ValidityError(
-            "The ground-effect helpers support the lattice solvers ('vlm', 'linear', 'nonlinear'). For the "
-            "3D panel method in ground effect, use ventorum.analyze with FlightCondition(h=...)."
-        )
+    _refuse_panel3d(canonical)
 
     alpha, beta, phi = np.radians(alpha_deg), np.radians(beta_deg), np.radians(phi_deg)
     rp = aircraft.moment_reference() if ref_point is None else np.asarray(ref_point, dtype=float)

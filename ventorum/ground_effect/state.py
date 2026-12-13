@@ -8,6 +8,7 @@ from typing import Literal, Any
 import numpy as np
 
 from ventorum.core.datatypes import (
+    IntegratedResult,
     SpanwiseResult,
     SolverResult,
     DiscretizedSurface,
@@ -52,8 +53,10 @@ class GroundEffectCondition:
         Convention determining how height *h* is defined:
         - ``'ref'``: Height of *ref_point* above the ground plane.
         - ``'min'``: Minimum clearance of any point on the aircraft to the ground.
-        - ``'qc'``: Height of the root quarter-chord point above the ground.
-        - ``'te'``: Height of the root trailing-edge point above the ground.
+        - ``'qc'`` uses the root quarter chord of the main surface.
+        - ``'te'`` uses the root trailing edge of the main surface.
+
+        The main surface has the largest projected planform area.
     """
 
     h: float = 1.0
@@ -165,6 +168,11 @@ class GroundEffectResult:
     n_chord: int = 1           # Chordwise panels used by the lattice
     solver_type: str = ""
     vertical_force_coefficient: float = 0.0  # Force normal to the ground / (q S)
+
+    @property
+    def totals(self) -> IntegratedResult:
+        """Return the solver totals with moments in body axes (read-only property)."""
+        return self.solver_result.totals
 
     def summary(self) -> str:
         """Return formatted multi-line summary of ground-effect analysis."""

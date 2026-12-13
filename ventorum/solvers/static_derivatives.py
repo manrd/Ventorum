@@ -79,7 +79,8 @@ class StaticDerivativesResult:
         Notes on the method and its limits.
     static_margin : float or None
         Static margin fraction ``-Cm_alpha / CL_alpha`` [-], using the
-        body-axis pitching moment derivative.
+        body-axis pitching moment derivative about ``ref_point``. This is
+        the CG margin only when that point is the centre of gravity.
     neutral_point_x : float or None
         Neutral point x position [m], geometry axes (x aft).
     case_converged : list[bool]
@@ -283,6 +284,8 @@ def static_derivatives(
         f"Moment derivatives in the '{axes}' axes of the base condition, held fixed. CL, CD and CY are "
         "relative to the free stream.",
         "Static margin and neutral point use the body-axis Cm_alpha.",
+        f"The static margin is about ref_point = {rp.tolist()} m in geometry axes. "
+        "It is the CG margin only when ref_point is the centre of gravity (CG).",
     ]
     case_converged = [bool(r.converged) for r in results]
     labels = ("base", "alpha +", "alpha -", "beta +", "beta -")

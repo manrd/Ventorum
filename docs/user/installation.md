@@ -36,6 +36,9 @@ Ventorum runs XFOIL headless on every platform, also on a server without a displ
 
 ## After installation
 
+The first call that uses the Numba kernels after installation compiles
+them. This can take tens of seconds. Later calls reuse the compiled kernels.
+
 Run the tuner once to measure the machine and store the best thread settings. A full run takes many minutes (more than ten on the reference machine). Use `ventorum-tune --quick` for a shorter run. Tuning through `ventorum_tune_machine` blocks the agent server until the run ends.
 
 ```bash
@@ -43,3 +46,7 @@ ventorum-tune
 ```
 
 Ventorum also works without this step, with defaults that suit any machine. Run it again after a hardware change. See [Parallel execution and tuning](parallel.md).
+
+After you re-tune with `ventorum-tune`, restart each Python process that
+already uses Ventorum, including any notebook kernel or agent server.
+Each process keeps its machine profile in memory until it restarts.
