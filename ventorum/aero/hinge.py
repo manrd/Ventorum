@@ -9,9 +9,10 @@ Two models, the same as the two control modes of the lattice
   vortices of the flap panels, ``F = rho * Gamma * (V_inf + v) x l``.
 * Section mode (lifting lines, vortex lattice with ``n_chord = 1``): each
   strip gets the thin-airfoil section hinge moment
-  ``Ch = Ch_alpha * alpha_fp + Ch_delta * delta``
+  ``Ch = (Ch_alpha * alpha_fp + Ch_delta * delta) / beta``
   (:func:`ventorum.geometry.controls.hinge_moment_derivatives`), with
-  ``alpha_fp`` the flat-plate angle of attack ahead of the hinge.
+  ``alpha_fp`` the flat-plate angle of attack [rad] ahead of the hinge
+  and ``beta = sqrt(1 - M^2)`` the Prandtl-Glauert factor.
 
 The hinge moment of a copy of a control is positive when it tends to
 increase the local deflection of that copy: a right-hand moment about the
@@ -44,7 +45,7 @@ from typing import Any
 
 import numpy as np
 
-from ventorum.aero.loads import _near_field_velocity, strip_onset_speed
+from ventorum.aero.loads import _near_field_velocity, prandtl_glauert_beta, strip_onset_speed
 from ventorum.aero.system import (
     UnknownMap,
     build_sources,
@@ -267,9 +268,12 @@ def hinge_moments(result: SolverResult) -> list[HingeMoment]:
     ``tau`` the flap effectiveness. With body rates, each strip uses its
     local onset dynamic pressure ``0.5 rho |U_qc|^2`` at the quarter chord,
     matching the section loads. In the linear range ``alpha_fp`` is
-    ``Cl / a0 - tau delta``. The camber of the base section enters only
-    through the strip lift, as the flat-plate angle ``-alpha_L0`` of the base
-    section; the hinge-moment term of the camber line itself is not modelled, and thin-airfoil theory does not hold past stall.
+    ``Cl beta / a0 - tau delta``. The Prandtl-Glauert pressure rule
+    (H. Glauert, Proc. R. Soc. Lond. A 118, 1928) scales the section
+    hinge moment by ``1 / beta`` at that angle. The camber of the base
+    section enters only through the strip lift, as the flat-plate angle
+    ``-alpha_L0`` of the base section. The model omits the hinge moment of
+    the camber line itself. Thin-airfoil theory does not hold past stall.
     """
     d = getattr(result, "details", None) or {}
     lattice = d.get("lattice")
@@ -319,6 +323,7 @@ def hinge_moments(result: SolverResult) -> list[HingeMoment]:
     q_strip = None
     if any(info["mode"] == "section" for info in infos):
         alpha_eff = np.asarray(d["loads"].alpha_eff, dtype=float)
+        pg_beta = float(prandtl_glauert_beta([cond])[0])
         if has_rates(cond):
             speed = strip_onset_speed(lattice, cond, d.get("ref_point"))
             q_strip = 0.5 * float(cond.rho) * speed * speed
@@ -346,6 +351,7 @@ def hinge_moments(result: SolverResult) -> list[HingeMoment]:
                 a_fp = alpha_eff[s] - lattice.alpha_L0[s] - tau * dl
                 q_s = q if q_strip is None else float(q_strip[s])
                 H += q_s * cf[i] ** 2 * w[i] * (ch_a * a_fp + ch_d * dl)
+            H /= pg_beta
         denom = q * float(np.sum(cf ** 2 * w))
         S_f = float(np.sum(cf * w))
         out.append(HingeMoment(

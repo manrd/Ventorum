@@ -1118,8 +1118,10 @@ class Aircraft:
 
         if which not in ("qc", "te"):
             raise ValueError(f"Unknown root point {which!r}; use 'qc' or 'te'.")
-        surf = self.surfaces[self.main_surface_index()]
-        geo = surface_edge_geometry(surf, np.array([0.0]))
+        k = self.main_surface_index()
+        surf = self.surfaces[k]
+        paired = any(i != k and _is_mirror_pair(surf, s) for i, s in enumerate(self.surfaces))
+        geo = surface_edge_geometry(surf, np.array([0.0]), paired)
         le, te = geo["le"][0], geo["te"][0]
         p = le + 0.25 * (te - le) if which == "qc" else te
         if surf.mirror_y:

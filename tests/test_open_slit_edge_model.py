@@ -378,13 +378,13 @@ def test_two_gap_strips_share_the_hinge_of_the_join():
         np.testing.assert_allclose(lat.te_right[j - 1], lat.te_left[j], rtol=0, atol=1e-14)
 
 
-# Use the smooth mean line and the strip mean of each control join.
+# Use the local hinge of each edge and turn the normal at the control point.
 _PRESERVED = {
-    "resolved": [0.7390537401233148, 0.02459687506964232, -0.009732824355146899,
-                 -0.2826199743886792, -2.4612851536870914e-05],
+    "resolved": [0.7391977561444562, 0.024605210778583866, -0.009732793631275948,
+                 -0.28265544248807495, -2.453922253331014e-05],
     # The neutral edge between different hinges uses the fixed mean hinge.
-    "neutral": [0.7330538189292393, 0.024441831931825343, -1.600161982164166e-17,
-                -0.2807680793052087, 1.3106057135469775e-19],
+    "neutral": [0.7345661095396809, 0.0245498802534603, 2.188331416384971e-17,
+                -0.28113146696502317, 6.5687293928026e-19],
     "single": [0.7347041722167201, 0.024548567682127063, -1.1980886429564627e-17,
                -0.28115707599495565, 1.153019011419986e-18],
 }

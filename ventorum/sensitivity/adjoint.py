@@ -368,6 +368,15 @@ def _strip_controls(aircraft: Any, lattice: Any) -> list[tuple[Any, float | None
     return out
 
 
+def _lattice_claf(lattice: Any) -> np.ndarray:
+    """Return the control point factors [-] of the production lattice."""
+    from ventorum.geometry.lattice import CLAF_MAX, CLAF_MIN
+
+    if lattice.fixed_control_points:
+        return np.ones(lattice.n_strips)
+    return np.clip(np.asarray(lattice.a0, dtype=float) / (2.0 * np.pi), CLAF_MIN, CLAF_MAX)
+
+
 def _control_maps(aircraft: Any, lattice: Any, xi: np.ndarray, names: list[str], device: str,
                   dtype: Any, strip_edges: np.ndarray | None = None) -> tuple[dict | None, dict | None]:
     """Return the section-mode and the chordwise-mode control maps of the reference model.
@@ -380,7 +389,7 @@ def _control_maps(aircraft: Any, lattice: Any, xi: np.ndarray, names: list[str],
     and their joins), their effective hinge fractions, the base angle of
     their edge nodes [rad] and its coefficient per control name, the
     neighbour nodes of the hinge axes, and the flap panels (the panels
-    whose leading fraction is aft of the effective hinge) with their strips.
+    whose control point is aft of the local hinge) with their strips.
     ``aft_edge`` gives per flap strip edge the line id of its aft legs
     (``strip_edges`` gives the node ids, see :func:`_aft_line_ids`).
     """
@@ -435,12 +444,10 @@ def _control_maps(aircraft: Any, lattice: Any, xi: np.ndarray, names: list[str],
     strip_coef = np.zeros((strips.size, len(names)))
     for name, arr in field["strip_coef"].items():
         strip_coef[:, index[name]] = arr[strips]
+    claf = _lattice_claf(lattice)
     panels, pstrip = [], []
     for row, k in enumerate(strips):
-        # The mesh builder turns the panels whose leading node is the hinge
-        # node or aft of it. The hinge node is the node at the effective
-        # hinge fraction; the recovered fraction of that node agrees with
-        # it within the round-off, far below the panel size.
+        # Check the recovered node at the strip hinge before the edge blend.
         kh = 1 + int(np.argmin(np.abs(xi[k, 1:n_chord] - float(hinge[row]))))
         tol = _XI_NODE_RTOL * float(np.min(np.diff(xi[k])))
         own = per_strip[k]
@@ -449,11 +456,13 @@ def _control_maps(aircraft: Any, lattice: Any, xi: np.ndarray, names: list[str],
             raise RuntimeError(
                 f"Strip {k}: no chordwise node of the lattice is at the effective hinge fraction "
                 f"{float(hinge[row]):.15g} (nearest {float(xi[k, kh]):.15g}).")
-        # A sealed neutral strip keeps its own hinge node. Its turn can
-        # use its neighbour's hinge, between two of those chordwise nodes.
+        # The seal can put the local hinge inside a panel. Use the same
+        # control point fraction for the point and its normal as the mesh.
         h_l, h_r = edge_hinge[row]
         h_f = h_l + float(lattice.cp_frac[k]) * (h_r - h_l)
-        for j in np.flatnonzero(xi[k, :-1] >= h_f - 1e-12):
+        dx = np.diff(xi[k])
+        xc = xi[k, :-1] + 0.25 * dx + 0.5 * dx * claf[k]
+        for j in np.flatnonzero(xc > h_f):
             panels.append(k * n_chord + j)
             pstrip.append(k)
     aft_edge = _aft_line_ids(field, strips, strip_edges)
@@ -522,8 +531,10 @@ def _airfoil_tables(lattice: Any, unknown_panels: np.ndarray, device: str,
 
     Each table entry holds the strips of one airfoil object (the strips
     that the production loads group together), the positions of their
-    unknowns, and the cubic pieces of the production interpolation of Cl,
-    Cd and Cm (Cm None without moment data).
+    unknowns, and the cubic pieces for Cl, Cd and Cm (Cm None without
+    moment data). Only the nonlinear lifting line reads Cl here. Its
+    residual uses circulation lift when available. The reference takes
+    the slope of this same cubic for the Newton Jacobian.
     """
     import torch
 
@@ -545,7 +556,7 @@ def _airfoil_tables(lattice: Any, unknown_panels: np.ndarray, device: str,
             "name": af.name,
             "strips": torch.as_tensor(np.asarray(idx, dtype=np.int64), device=device),
             "unknowns": torch.as_tensor(pos.astype(np.int64), device=device),
-            "Cl": pp_from_scipy(f["Cl"], device, dtype),
+            "Cl": pp_from_scipy(f["Clc"] if af.has_circulation_lift else f["Cl"], device, dtype),
             "Cd": pp_from_scipy(f["Cd"], device, dtype),
             "Cm": pp_from_scipy(f["Cm"], device, dtype) if "Cm" in f else None,
             "table_alpha": np.asarray(af.tables()[0], dtype=float),
@@ -565,9 +576,10 @@ def _camber_matrices(
 ) -> dict | None:
     """Build mean-line offsets [chord units] and slopes [-] for the reference.
 
-    Section mean-line values at each chord fraction are constants. With
-    *planform*, the spanwise weights follow the section and mesh stations
-    of ``(PlanformGeometry, PlanformTensors)`` through the torch chain.
+    With *planform*, the spanwise weights follow the section and mesh
+    stations. The control points can also move along the mean line.
+    Pass ``(PlanformGeometry, PlanformTensors, a0)`` with the section
+    lift slopes [1/rad] in full strip order.
     """
     camber_frames = getattr(lattice, "camber_frames", None)
     if camber_frames is None:
@@ -581,6 +593,9 @@ def _camber_matrices(
         return None
 
     import torch
+
+    from ventorum.geometry.lattice import CLAF_MAX, CLAF_MIN
+    from ventorum.sensitivity.reference import _clamp_closed
 
     n_s = int(lattice.n_strips)
     n_p = int(lattice.n_panels)
@@ -600,13 +615,14 @@ def _camber_matrices(
 
     section_fr, edge_eta = [], []
     strip_eta = _tensor(np.abs(np.asarray(lattice.eta, dtype=float)))
+    if planform is not None:
+        geom, pt, a0 = planform
     for si, sf in enumerate(lattice.surfaces):
         if planform is None:
             frame = camber_frames[si]
             section_fr.append(_tensor([sec.y_frac for sec in frame["sections"]]))
             edge_eta.append(_tensor(np.abs(frame["eta"])))
         else:
-            geom, pt = planform
             name = sf.name
             tr = geom.surfaces[name]
             section_fr.append(torch.stack([sec["y_frac"] for sec in pt.params[name]["sec"]]))
@@ -618,13 +634,23 @@ def _camber_matrices(
             edge_eta.append(eta)
             strip_eta[sf.strips] = pt.strips[name]["eta"][tr.full_perm]
 
-    def _mean_at(si: int, eta: Any, xi_val: Any, *, derivative: bool = False) -> Any:
+    def _mean_at(si: int, eta: Any, xi_val: Any, *, derivative: bool = False, dxi: Any = None) -> Any:
         xi_arr = np.asarray(xi_val, dtype=float)
         lines = camber_frames[si]["lines"]
         values = _tensor(np.array([
             np.zeros_like(xi_arr) if line is None else line.at(xi_arr, derivative=derivative)
             for line in lines
         ]))
+        if dxi is not None:
+            # The section spline is fixed. Its first and second derivatives
+            # give the changes in height and slope at a moving point.
+            order = 2 if derivative else 1
+            inside = (xi_arr >= 0.0) & (xi_arr <= 1.0)
+            tangent = _tensor(np.array([
+                np.zeros_like(xi_arr) if line is None else np.where(inside, line._spline(xi_arr, order), 0.0)
+                for line in lines
+            ]))
+            values = values + tangent * dxi
         fr = section_fr[si]
         eta = torch.broadcast_to(eta, values.shape[1:]).contiguous()
         j = torch.clamp(torch.searchsorted(fr.detach(), eta.detach(), right=True) - 1,
@@ -663,10 +689,15 @@ def _camber_matrices(
     slope = _zeros((n_s, n_chord))
     strip_camber = np.zeros(n_s, dtype=bool)
 
-    if lattice.fixed_control_points:
-        claf = np.ones(n_s)
+    if planform is not None and not lattice.fixed_control_points:
+        # Use the current planform also on the edge-mean branch of a snap.
+        # The increment is zero in value and carries the exact derivative.
+        factor = _clamp_closed(a0 / (2.0 * math.pi), CLAF_MIN, CLAF_MAX)
+        claf = factor.detach().cpu().numpy()
+        dclaf = factor - factor.detach()
     else:
-        claf = np.clip(np.asarray(lattice.a0, dtype=float) / (2.0 * np.pi), 0.2, 2.0)
+        claf = _lattice_claf(lattice)
+        dclaf = None
     for si, (sf, (_secs, lines, _eta_e)) in enumerate(zip(lattice.surfaces, mean_surfaces)):
         active = all(line is not None for line in lines)
         frame = camber_frames[si]
@@ -680,9 +711,10 @@ def _camber_matrices(
         dx = np.diff(xi[idx], axis=1)
         xb = x0 + 0.25 * dx
         xc = xb + 0.5 * dx * claf[idx, None]
+        dxc = None if dclaf is None else 0.5 * _tensor(dx) * dclaf[idx, None]
 
-        z_c[idx] = _mean_at(si, strip_eta[idx, None], xc)
-        slope[idx] = _mean_at(si, strip_eta[idx, None], xc, derivative=True)
+        z_c[idx] = _mean_at(si, strip_eta[idx, None], xc, dxi=dxc)
+        slope[idx] = _mean_at(si, strip_eta[idx, None], xc, derivative=True, dxi=dxc)
 
         for k_idx, s in enumerate(idx):
             e = k_idx
@@ -1147,7 +1179,7 @@ def _attach_planform(model: TorchReference, t: dict, prep: dict, wrt: tuple[str,
     if model.b.get("camber_data") is not None:
         t["camber_data"] = _camber_matrices(
             prep["lattice"], model.b["xi"].detach().cpu().numpy(), model.b.get("ctrl_chord"),
-            device, dtype, planform=(geom, pt),
+            device, dtype, planform=(geom, pt, t["a0"]),
         )
     extra = []
     if "sections" in wrt:

@@ -21,6 +21,9 @@ and Plotkin, A., "Low-Speed Aerodynamics", 2nd ed., Cambridge University
 Press, 2001, section 2.11; Anderson, J. D., "Fundamentals of Aerodynamics",
 5th ed., McGraw-Hill, 2011.
 
+The one-row pitch damping uses the Prandtl-Glauert pressure factor
+(H. Glauert, 1928), as in :func:`ventorum.aero.loads.compute_loads_batch`.
+
 Precision
 ---------
 * float64: all arithmetic in float64.
@@ -810,7 +813,7 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
             else:
                 if n_c == 1:
                     slope = -_dot(nrm[None], _cross(omega[:, None, :], cdir[None]))
-                    cm_sec = cm_sec - 0.39269908169872414 * slope * c / torch.linalg.vector_norm(u34, dim=-1)
+                    cm_sec = cm_sec - 0.39269908169872414 * slope * c / (pgb * torch.linalg.vector_norm(u34, dim=-1))
                 d_loc = u_qc / torch.clamp(speed, min=1e-300)[..., None]
                 q = 0.5 * rk[:, None] * speed * speed
             Dp = q * c * w * cd

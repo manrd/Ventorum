@@ -197,6 +197,33 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The planform adjoint differentiates the moving camber points through the strip
+  lift slope (it was 5 % to 18 % wrong on cambered wings whose section slope
+  varies along the span), and the nonlinear lifting-line adjoint uses the
+  circulation lift of polars that have it (gradients and input error bars
+  raised an error before).
+- The section twist axis of a symmetric wing or a mirrored pair blends from the
+  y axis at the root to the dihedral-tilted axis over a span distance derived in
+  the theory manual. A symmetric wing and the same wing built as a mirrored pair
+  now give the same loads to round-off, and the root strip no longer folds on
+  wings with dihedral and incidence or twist. A strip whose edges point in
+  opposite span directions is refused. Wings without dihedral or without twist
+  and incidence give bit-identical CPU results.
+- Steady control seals between touching controls use the hinge of each edge for
+  the control point, the normal, the leg bends and the leg forces, and the
+  normal of a panel turns with its control point when that point lies on the
+  flap. Results change where a flap side edge meets a seal (up to 7 % in CL on a
+  coarse test wing) and for plain flaps with a section slope above 3 pi per
+  radian. The unsteady control rig uses the same rule; its sealed flap slopes
+  agree with the steady difference to about 1e-3 (time march) and 4e-4
+  (harmonic limit).
+- One-row VLM pitch damping and section hinge moments scale with the
+  Prandtl-Glauert factor on all backends. The Warp float32 leg moment uses a
+  compensated cross product; GPU float32 results move toward the CPU float64
+  result by 6e-8 to 1e-5.
+- The lift-slope clamp warning is kept on cached lattices and reaches the trust
+  warnings.
+
 - The tuner checks the free memory (and the free commit on Windows) before each batch trial and reduces or skips the trial instead of failing with a MemoryError; a MemoryError ends the larger trials and keeps the completed ones. Without a memory reading (macOS) it tries all worker counts.
 - The tuner self-check compares thread counts in interleaved pairs with a minimum sample time and a noise allowance (two noise standard deviations from the median absolute deviation, divided by the square root of the pair count), so timing noise at millisecond case times no longer drops good entries; the profile records the proposed, confirmed and kept counts.
 - A serial `run_cases` keeps the forced or tuned single-case thread count instead of the plan count.

@@ -110,6 +110,7 @@ from ventorum.geometry.lattice import (
     _surface_eta,
     airfoil_linear_properties,
     resolve_spacing,
+    root_axis_pairs,
     surface_edge_geometry,
     surface_reference_line,
 )
@@ -1157,6 +1158,7 @@ def _build_geometry(
     sub_meshes: list[PanelMesh] = []
 
     ref_semi = max((s.semi_span for s in ac.surfaces), default=1.0)
+    root_pairs = root_axis_pairs(ac)
     steep_root = False
     for s_idx, (surf, coords) in enumerate(zip(ac.surfaces, section_coords_by_surface)):
         if getattr(settings, "proportional_panels", False) and surf.n_panels is None:
@@ -1225,7 +1227,7 @@ def _build_geometry(
         a0 = np.array([p[0] for p in props], dtype=float)
         alpha_L0 = np.array([p[1] for p in props], dtype=float)
 
-        edges = surface_edge_geometry(surf, eta_e)
+        edges = surface_edge_geometry(surf, eta_e, root_pairs[s_idx])
         cdir = edges["chord_dir"][:-1] + edges["chord_dir"][1:]
         cdir /= np.linalg.norm(cdir, axis=1)[:, None]
         normal = np.cross(cdir, np.diff(edges["qc"], axis=0))

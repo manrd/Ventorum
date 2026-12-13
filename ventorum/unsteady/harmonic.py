@@ -893,17 +893,26 @@ class _HarmonicRingSystem:
                 c_r = float(unit_edges[s, 1])
                 c_f = float(unit_edges[s, 2])
                 if c_f != 0.0:
-                    # The blended hinge at the control point can cross
-                    # a panel boundary. Use the steady normal mask.
-                    p_aft = st_map.normal_rot_panels
+                    # The control point and its normal turn together.
+                    p_aft = st_map.cp_rot_panels
                     dn_bc[p_aft] = cross3(
                         np.broadcast_to((c_f * st_map.ax_f)[None, :], (p_aft.size, 3)),
                         rings.normal_bc[p_aft],
                     )
+                # The ring closure turns with the flap unless the last
+                # bound point stays fixed. Then only the physical trailing
+                # edge contributes to the derivative of the extension.
+                factor = 1.0 + rings.te_extension_fraction / 0.75
                 if c_l != 0.0:
-                    u_L[s] = np.cross(c_l * st_map.ax_l, rings.te_left[s] - st_map.H_l)
+                    arm = rings.te_left[s] - st_map.H_l
+                    if not st_map.a_rot_panels.size:
+                        arm = factor * (self.lattice.te_left[s] - st_map.H_l)
+                    u_L[s] = np.cross(c_l * st_map.ax_l, arm)
                 if c_r != 0.0:
-                    u_R[s] = np.cross(c_r * st_map.ax_r, rings.te_right[s] - st_map.H_r)
+                    arm = rings.te_right[s] - st_map.H_r
+                    if not st_map.b_rot_panels.size:
+                        arm = factor * (self.lattice.te_right[s] - st_map.H_r)
+                    u_R[s] = np.cross(c_r * st_map.ax_r, arm)
 
             rhs_onset = -(dn_bc @ self.V_0)
             v_cp_unit, v_load_unit, _ = _compute_flap_velocities(
@@ -1633,7 +1642,7 @@ class _HarmonicRingSystem:
             cp_g, nbc_g, te_l_g, te_r_g, wd_g, self.rc_wake,
             ground=self.ground, precision="float64", out_tensor=True,
         )
-        seal = _seal_core_paths(self.lattice, rings, corners_d, ak_d, bk_d)
+        seal = _seal_core_paths(self.lattice, rings, corners_d, ak_d, bk_d, te_lp_d, te_rp_d)
         if seal is not None:
             seal.add(a_r, cp_g, self.rc_ring, normals=nbc_g, ground=self.ground)
         v_sys = (a_r @ Gamma_0_g + a_w @ g_te_g).cpu().numpy()
@@ -2476,7 +2485,7 @@ class _HarmonicRingSystem:
             @ self.Gamma_0
             + steady_wake_normal_influence(cp_d, nbc_d, te_l_d, te_r_d, wd, self.rc_wake) @ g_te
         )
-        seal = _seal_core_paths(self.lattice, rings, corners_d, ak_d, bk_d)
+        seal = _seal_core_paths(self.lattice, rings, corners_d, ak_d, bk_d, te_lp_d, te_rp_d)
         if seal is not None:
             seal.add(v_sys, cp_d, self.rc_ring, normals=nbc_d, gamma=self.Gamma_0, ground=self.ground)
         img_corners = None

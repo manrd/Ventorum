@@ -22,8 +22,8 @@ Forces and moments from a solved vortex lattice.
   chapter on subsonic compressible flow over airfoils) scales every
   section pressure coefficient by ``1 / beta``, ``beta = sqrt(1 - M^2)``.
   The solve on the stretched lattice gives this scaling to the lift and
-  to the camber lift. The constant section moment ``Cm0`` of a linear
-  airfoil is added here, so it gets the factor ``1 / beta`` here. The
+  to the camber lift. Apply the same factor to the constant section
+  moment ``Cm0`` of a linear airfoil and the one-row pitch damping. The
   effective section angle uses the compressible section slope:
   ``alpha_eff = alpha_L0 + Cl / (a0 / beta)``.
 * Body rates (``FlightCondition.p, q, r``): the onset velocity at each
@@ -33,7 +33,7 @@ Forces and moments from a solved vortex lattice.
   and the section moment of each strip (at the quarter chord). The
   geometric angle of a strip uses the onset at its three-quarter chord.
   The section lift coefficient ``Cl`` of a strip and its effective angle
-  ``alpha_L0 + Cl / a0`` use the dynamic pressure of the onset at the
+  ``alpha_L0 + Cl beta / a0`` use the dynamic pressure of the onset at the
   quarter chord, ``Cl = 2 Gamma / (|U_qc| c)``; the free-stream value
   ``2 Gamma / (V_inf c)`` is kept as ``Cl_freestream``.
   The wake and the Trefftz plane stay along the free stream. Thus the strip
@@ -44,7 +44,8 @@ Forces and moments from a solved vortex lattice.
   ``local_lift = Cl (rho |U_qc|^2 / 2) c``; without rates it is
   ``rho V_inf Gamma``. With one
   chordwise panel, the section moment gets the thin-airfoil term of the
-  chordwise change of the rotation velocity (-pi/4 per unit q c / (2 V)).
+  chordwise change of the rotation velocity (-pi/(4 beta) per unit
+  q c / (2 V) at zero rate on a straight wing).
 
 Reported moments use the standard aircraft convention (body axes x forward,
 y right, z down): ``Cl > 0`` right wing down, ``Cm > 0`` nose up,
@@ -1098,6 +1099,10 @@ def compute_loads_batch(
     result, to the last bit, as :func:`compute_loads` with its own inputs
     (the operations on one case are the same, in the same order).
 
+    With one chordwise panel, apply the pressure factor of H. Glauert
+    (1928) to the thin-airfoil pitch damping. With more rows, the
+    stretched lattice of B. H. Goethert (1946) gives this load directly.
+
     Parameters
     ----------
     lattice : VortexLattice
@@ -1244,7 +1249,7 @@ def compute_loads_batch(
         # (|U_qc| c), with U_qc the onset (free stream and body rates, no
         # induced velocity) at the quarter-chord mid-point of the strip, the
         # point of the profile drag and the section moment. The effective
-        # angle alpha_L0 + Cl / a0 then uses one normalisation, as the
+        # angle alpha_L0 + Cl beta / a0 then uses one normalisation, as the
         # lifting-line solve does with its local onset.
         Cl = Cl_ff.copy()
         speed_qc = np.linalg.norm(U_qc, axis=-1)
@@ -1286,12 +1291,12 @@ def compute_loads_batch(
     if rated and lattice.n_chord == 1:
         # One chordwise panel has no chordwise load. Thin-airfoil theory: a
         # normal velocity that grows along the chord at the rate k [1/s]
-        # gives Cm_c/4 = -(pi / 8) k c / U (-pi/4 per unit q c / (2 V) for a
-        # pitch rate). The lift part is in the three-quarter-chord onset.
+        # gives Cm_c/4 = -(pi / 8) k c / (beta |U34|). The onset at the
+        # three-quarter chord already accounts for the lift.
         for k in rated:
             omega = rotation_vector(conditions[k])
             slope = -np.sum(lattice.normal * _cross(omega[None, :], lattice.chord_dir), axis=1)
-            Cm_s[k] = Cm_s[k] - (np.pi / 8.0) * slope * chord / np.linalg.norm(U34[k], axis=1)
+            Cm_s[k] = Cm_s[k] - (np.pi / 8.0) * slope * chord / (pg_beta[k] * np.linalg.norm(U34[k], axis=1))
     has_profile = np.any(Cd_p != 0.0, axis=1)
 
     # Profile drag along the free stream (the local onset with body
