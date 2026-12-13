@@ -15,7 +15,12 @@ a minor version can change a public interface.
   above Re 1e5 in compiled float64 solves. Check the full equations and
   use full LU if necessary. `NewtonResult.linear_solves` counts each
   Newton direction once, including refinement and any full LU retry.
-  Each Levenberg-Marquardt trial adds one.
+  Each Levenberg-Marquardt trial adds one. The results agree with the
+  full LU within the Newton tolerance, not bit for bit. With the output
+  test below on both paths, a 284-point review grid (NACA 0012, 2412,
+  4412 and 0021; Re 1e5 to 6e6; free and forced transition, ground
+  effect and flaps) gives the same convergence flags and differences of
+  at most 1.5e-14 in Cl, Cd, Cm and transition x/c.
 - Reuse a failed angle probe when the cold attempt would reach the same
   stop. This lowers the work counters on some failed angles. The solver
   reserves the original allowance for that probe.
@@ -188,6 +193,14 @@ a minor version can change a public interface.
   positions before Ventorum-2D accepts a Newton solution. A small
   residual alone could give inconsistent lift near stall. An angle
   that exhausts its attempts returns a failure reason and NaN loads.
+  Only a full Newton step can confirm this test. Converged loads change
+  within the tolerance. On the 284-point review grid the flags do not
+  change, and the largest changes are 7.5e-7 in Cl, 1.2e-7 in Cd,
+  7.7e-8 in Cm and 1.9e-7 in transition x/c. The final Newton solve
+  takes one more iteration at 141 of 250 converged angles. NACA 2412
+  at Re 6e6 and 18 deg (120 panels) changes from Cl 1.73268302 to
+  1.73268271. The former solve stopped with a lift change of 4.6e-6
+  in its last step.
 - Use both mesh changes for numerical error bars above the formal order of
   two. Give no interval when the three mesh values oscillate.
 - Use 400 odd terms in Glauert's monoplane reference to resolve the printed
