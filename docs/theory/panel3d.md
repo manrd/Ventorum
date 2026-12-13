@@ -439,21 +439,25 @@ The four-fold images need a configuration that is symmetric about $y = 0$: the g
 
 The solver does not keep the separate matrices of the equations above. A pair kernel evaluates each panel and its mirror (or its image) for the same collocation point and writes only the sum $\mathbf{C}_a \pm \mathbf{C}_b$ of the system that is factorized. The source matrices are not kept either: they enter the solution only through the products $-(\mathbf{B}_a \pm \mathbf{B}_b)\,\boldsymbol{\sigma}_{\text{unit}}$ with the source strengths of the unit onsets, so the kernel adds each source influence, times the unit source strengths, directly to the right-hand sides of its collocation point. The solver keeps the free-air parity matrix of the body without the wake ($\mathbf{C}_{\text{self}} \pm \mathbf{C}_m$, or $\mathbf{C}_{\text{self}}$ on a full mesh) for the later configurations. For each system of a configuration it copies this matrix, adds the image parity matrix $\mathbf{C}_g \pm \mathbf{C}_{yg}$ in ground effect, adds the summed wake strip influences of the same parity to the trailing-edge columns, and factorizes the result (on the CPU in place, without a second copy). The mathematical system is the same as with separate matrices; only the order of the floating-point additions changes (for example, the wake strips are added after the parity sum), so the results agree to round-off. The GPU kernels compute in float64 and round the parity matrix to the solve precision in blocks of rows.
 
-### GPU accuracy at the trailing edge
+### Accuracy at the trailing edge and on the GPU
 
 The last upper and lower panels can be close together. Their doublet
-influences nearly cancel. The Warp kernel checks for cancellation in the
-solid angle of van Oosterom and Strackee (1983).
+influences nearly cancel. All panel kernels (the numpy reference, Numba,
+Warp and PyTorch) check for cancellation in the solid angle of van
+Oosterom and Strackee (1983).
 Let $\mathbf v_i$ point from the target to corner $i$ of a triangle,
 with $r_i=\|\mathbf v_i\|$. Each of the four terms of the denominator
 has magnitude at most $r_0 r_1 r_2$. The kernel compares their rounding
-scale $4\epsilon_{64} r_0 r_1 r_2$ with $10^{-12}$ times the larger
-absolute argument of the two-argument arctangent.
+scale $4\epsilon r_0 r_1 r_2$ with $10^{-12}$ times the larger
+absolute argument of the two-argument arctangent. Here $\epsilon$ is
+the machine epsilon of the kernel arithmetic. In float32 the rounding
+scale is always the larger, so a float32 kernel uses the regrouped form
+for each triangle with the sign pattern below.
 
 If the rounding scale is larger and two dot products are negative,
 label their common corner 0 by cyclic permutation. The third dot
 product must be nonnegative. Set $\mathbf u=\mathbf v_0/r_0$. Off
-the panel plane, $r_0>0$. Divide both arguments by $r_0$ to get the
+the panel corners, $r_0>0$. Divide both arguments by $r_0$ to get the
 equivalent denominator
 
 $$
@@ -463,7 +467,9 @@ r_1 r_2 + r_2 \mathbf u\cdot\mathbf v_1
 $$
 
 The right side adds nearly opposite vectors first. It avoids subtraction
-of large products for a target near the centre of a thin panel.
+of large products for a target near the centre of a thin panel. The two
+forms are equal in exact arithmetic. This regrouping is our own
+derivation; it is not taken from a published source.
 The on-plane limit is unchanged.
 
 The float32 GPU solve uses one step of mixed-precision iterative refinement
@@ -477,14 +483,18 @@ with the same float32 factors and all columns of $R$ together.
 The solver adds the correction to $X_0$ in float64. It uses this sum
 for the surface gradient because division by a short panel length
 amplifies the rounding error in a doublet difference.
+The pressure Kutta condition solves the same systems for the
+sensitivities to the wake strip strengths. These solves get the same
+refinement step, with the strip influences as right-hand sides.
 
 The device stores the corrected unit doublets in float32. The dispatch
 record gives the relative residual of each of these rounded columns
 against the original float64 system. The correction and the check each
 evaluate the doublet influence in blocks of rows. Neither needs a second
 dense factorization or a stored float64 matrix. For $N$ panels and $K$
-unit columns, each pass costs $O(N^2)$ influence evaluations and
-$O(N^2 K)$ arithmetic operations. The $O(N^3)$ work stays in float32.
+right-hand sides (unit onsets or wake strips), each pass costs $O(N^2)$
+influence evaluations and $O(N^2 K)$ arithmetic operations. The
+$O(N^3)$ work stays in float32.
 One correction does not guarantee convergence for an ill-conditioned
 system. A small residual alone does not bound the pressure error.
 
