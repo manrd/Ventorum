@@ -1664,6 +1664,17 @@ def surface_has_adjacent_deflected_controls(surface: LiftingSurface) -> bool:
     return False
 
 
+def _has_swept_leading_edge(surface: LiftingSurface) -> bool:
+    """Check the leading-edge positions [m], including sections that override sweep [rad]."""
+    if all(s.x_le is None for s in surface.sections):
+        return surface.sweep_le != 0.0
+
+    from ventorum.geometry.lattice import surface_reference_line
+
+    x, _, _ = surface_reference_line(surface, np.array([s.y_frac for s in surface.sections]))
+    return bool(np.any(np.diff(x)))
+
+
 def panel3d_convergence_notes(surfaces: Sequence[LiftingSurface] | None, n_chord: int | None) -> list[str]:
     """Return the mesh-convergence notes of the 3D panel method.
 
@@ -1671,6 +1682,13 @@ def panel3d_convergence_notes(surfaces: Sequence[LiftingSurface] | None, n_chord
       about ``-(55 to 85) / n_chord`` percent of CL (constant-strength
       source and doublet panels at a trailing edge with a finite angle; the
       2D scheme has the same error, so it is a property of the method).
+    * Swept leading edge: the error model covers integrated loads only.
+      At the root the panel centres on both sides of the symmetry plane
+      can lie aft of a nose node. The linear fit then extrapolates the
+      doublet value. A short panel can amplify the error in its surface
+      gradient (see :func:`ventorum.panel3d.post.build_surface_gradient_operator`).
+      More chordwise panels on a straight segment between two section
+      points cannot recover the curvature of a rounded nose.
     * A dihedral break above ``DIHEDRAL_BREAK_NOTE_DEG`` inside a surface
       (a gull wing): the strip lift peak at the break grows with mesh
       refinement.
@@ -1701,6 +1719,14 @@ def panel3d_convergence_notes(surfaces: Sequence[LiftingSurface] | None, n_chord
             f"{PANEL3D_CHORD_BIAS_COEFFICIENTS[1]:g})/n_chord % for t/c 6 to 24 %), a property of the "
             "constant-strength source and doublet panels at a trailing edge with a finite angle. Set "
             "panel_estimate_mesh_error=True for a Richardson estimate in n_chord."
+        )
+    if any(_has_swept_leading_edge(s) for s in surfaces or ()):
+        notes.append(
+            "Swept leading edge. The predicted error covers integrated loads only. "
+            "Cp near the nose can show false suction peaks, especially at the root. "
+            "Check that the section coordinates resolve the nose curvature. "
+            "Refine the spanwise and chordwise meshes separately. Compare Cp at the same "
+            "position on the same side of the wing."
         )
     breaks = [surface_dihedral_break_deg(s) for s in surfaces or ()]
     brk = max(breaks, default=0.0)

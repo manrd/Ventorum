@@ -1,8 +1,7 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
 """
-Tests for 3DP trust notes: far-field kernel bias, outer-strip Cl,
-root thickness scaling above 75 deg dihedral, and a steep root dihedral
-with and without the root thickness scaling.
+Tests for 3DP trust notes on the far field, outer-strip Cl, root
+thickness, steep dihedral, swept leading edges and adjacent controls.
 """
 
 from __future__ import annotations
@@ -24,6 +23,7 @@ from ventorum.core.trust import (
     PANEL3D_ROOT_SCALE_WARNING,
     PANEL3D_STEEP_ROOT_CONVERGENCE_NOTE,
     PANEL3D_STEEP_ROOT_UNSCALED_WARNING,
+    panel3d_convergence_notes,
     panel3d_mesh_checks,
     surface_has_adjacent_deflected_controls,
 )
@@ -404,6 +404,46 @@ def test_steep_root_mesh_checks_direct():
     assert pen["mesh_adequacy"] == 0.0
     assert PANEL3D_STEEP_ROOT_UNSCALED_WARNING not in warns
     assert PANEL3D_STEEP_ROOT_CONVERGENCE_NOTE not in warns
+
+
+@pytest.mark.parametrize("kutta", ["morino", "pressure"])
+def test_swept_nose_pressure_note(kutta):
+    """Keep the local Cp warning separate from the score for integrated loads."""
+    wing = _straight_wing(semi_span=2.5)
+    wing.sweep_le = np.radians(45.0)
+    cond = FlightCondition(V_inf=30.0, alpha=np.radians(10.0))
+    settings = SolverSettings(n_panels=6, n_chord=12, spacing="uniform", panel_backend="numpy", panel_kutta=kutta)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = make_solver("panel3d").solve(vt.Aircraft(surfaces=[wing]), [cond], settings)[0]
+    trust = result.totals.trust
+    notes = [w for w in trust.warnings if "Swept leading edge" in w]
+    assert len(notes) == 1
+    note = notes[0]
+    assert "Cp" in note and "root" in note and "spanwise" in note and "chordwise" in note
+    assert "section coordinates" in note
+    assert note in result.details["notes"]
+    assert not any(note in str(w.message) for w in caught)
+
+    assert note in panel3d_convergence_notes([wing], 36)
+    inputs = dict(AR=5.0, CL=0.6, CDi=0.02, solver_type="panel3d", n_chord=36, n_span=22)
+    ref = vt.evaluate_aerodynamic_trust(**inputs)
+    new = vt.evaluate_aerodynamic_trust(**inputs, notes=[note])
+    assert ref.rating == "MODERATE"
+    assert (new.score, new.rating, new.factors) == (ref.score, ref.rating, ref.factors)
+
+
+def test_swept_nose_note_uses_section_leading_edges():
+    """Use the actual leading edge, including section offsets [m] that override sweep [rad]."""
+    wing = _straight_wing(semi_span=2.5)
+    straight = panel3d_convergence_notes([wing], 36)
+    assert not any("Swept leading edge" in w for w in straight)
+    wing.sections[1].x_le = 2.5
+    notes = panel3d_convergence_notes([_straight_wing(), wing, wing], 36)
+    assert sum("Swept leading edge" in w for w in notes) == 1
+    wing.sweep_le = np.radians(45.0)
+    wing.sections[1].x_le = 0.0
+    assert panel3d_convergence_notes([wing], 36) == straight
 
 
 def _wing_with_controls(*controls: tuple[float, float, float, bool]) -> LiftingSurface:
