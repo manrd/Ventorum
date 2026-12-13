@@ -58,11 +58,13 @@ def test_mixed_cf_between_laminar_and_turbulent_and_monotone() -> None:
     assert values[-1] == pytest.approx(cf_lam, rel=1e-12)
 
 
-def test_lifting_form_factor_raymer_against_closed_form() -> None:
+@pytest.mark.parametrize("sweep_deg", [0.0, 30.0, 60.0])
+def test_lifting_form_factor_raymer_against_closed_form(sweep_deg) -> None:
     t_c = 0.12
     x_t = 0.3
-    expected = (1.0 + 0.6 / x_t * t_c + 100.0 * t_c**4) * (math.cos(0.0)) ** 0.28
-    assert form_factor_lifting(t_c, x_t, 0.0, method="raymer") == pytest.approx(expected, rel=1e-12)
+    sweep = math.radians(sweep_deg)
+    expected = (1.0 + 0.6 / x_t * t_c + 100.0 * t_c**4) * math.cos(sweep) ** 0.28
+    assert form_factor_lifting(t_c, x_t, sweep, method="raymer") == pytest.approx(expected, rel=1e-12)
 
 
 def test_lifting_form_factor_torenbeek_against_closed_form() -> None:
@@ -83,6 +85,29 @@ def test_lifting_form_factor_sweep_trend() -> None:
     base_t = form_factor_lifting(0.12, 0.3, 0.0, method="torenbeek")
     swept_t = form_factor_lifting(0.12, 0.3, math.radians(30.0), method="torenbeek")
     assert swept_t == base_t
+
+
+@pytest.mark.parametrize("t_c", [0.0, 0.05])
+def test_raymer_swept_plate_and_thin_section(t_c) -> None:
+    """The sweep factor applies to the whole Raymer factor, even at zero thickness."""
+    ff = form_factor_lifting(t_c, x_t=0.3, sweep_max_t=math.radians(60.0))
+    expected = (1.0 + 2.0 * t_c + 100.0 * t_c**4) * 0.5**0.28
+    assert ff == pytest.approx(expected, rel=1e-12)
+    assert 0.0 < ff < 1.0
+    component = DragComponent(name="wing", wetted_area=2.0, reference_length=1.0, form_factor=ff)
+    assert component.form_factor == ff
+
+
+@pytest.mark.parametrize("ff", [0.9, math.nextafter(0.0, 1.0)])
+def test_drag_component_accepts_positive_form_factor(ff) -> None:
+    component = DragComponent(name="a", wetted_area=1.0, reference_length=1.0, form_factor=ff)
+    assert component.form_factor == ff
+
+
+@pytest.mark.parametrize("ff", [-1.0, math.nan, math.inf, -math.inf])
+def test_drag_component_refuses_invalid_form_factor(ff) -> None:
+    with pytest.raises(ValueError, match="form_factor"):
+        DragComponent(name="a", wetted_area=1.0, reference_length=1.0, form_factor=ff)
 
 
 def test_body_form_factor_decreases_with_fineness() -> None:
@@ -193,7 +218,9 @@ def test_invalid_inputs_raise() -> None:
     with pytest.raises(ValueError):
         flat_plate_cf(1.0e6, roughness=50.0e-6, length=None)
     with pytest.raises(ValueError):
-        form_factor_lifting(0.0, 0.3, 0.0)
+        form_factor_lifting(-1e-15, 0.3, 0.0)
+    with pytest.raises(ValueError):
+        form_factor_lifting(0.0, 0.3, 0.0, method="torenbeek")
     with pytest.raises(ValueError):
         form_factor_lifting(0.12, 0.3, 0.0, method="unknown")
     with pytest.raises(ValueError):
@@ -202,8 +229,8 @@ def test_invalid_inputs_raise() -> None:
         form_factor_body(5.0, method="unknown")
     with pytest.raises(ValueError):
         DragComponent(name="a", wetted_area=1.0, reference_length=0.0, form_factor=1.2)
-    with pytest.raises(ValueError):
-        DragComponent(name="a", wetted_area=1.0, reference_length=1.0, form_factor=0.9)
+    with pytest.raises(ValueError, match="form_factor"):
+        DragComponent(name="a", wetted_area=1.0, reference_length=1.0, form_factor=0.0)
     with pytest.raises(ValueError):
         DragComponent(name="a", wetted_area=1.0, reference_length=1.0, form_factor=1.2,
                       laminar_fraction=2.0)

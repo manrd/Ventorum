@@ -17,8 +17,8 @@ calibrated):
 * With tabulated section polars, the stall limits come from each polar
   (its maximum Cl and the angle of that maximum), and a section angle
   outside the table (where the end values are used) lowers the score.
-* A wing of low aspect ratio at a high angle of attack gets vortex lift
-  from its side edges, which the potential-flow methods do not model:
+* A wing of low aspect ratio at a high angle of attack can get vortex lift
+  from its side edges or leading edges. Potential flow omits this lift.
   E. C. Polhamus, "A concept of the vortex lift of sharp-edge delta wings
   based on a leading-edge-suction analogy", NASA TN D-3767, 1966;
   J. E. Lamar, "Extension of leading-edge-suction analogy to wings with
@@ -108,7 +108,7 @@ FLOAT32_RESIDUAL_WARNING = 1.0e-4
 #: :func:`ventorum.geometry.lattice.control_edge_steps`).
 _SAW_TOOTH_RUN = 3
 
-#: Thresholds of the low-aspect-ratio side-edge vortex rule (vortex lattice).
+#: Thresholds of the low-aspect-ratio vortex-lift rule (vortex lattice).
 LOW_AR_SIDE_EDGE_AR = 2.0
 LOW_AR_SIDE_EDGE_ALPHA_DEG = 10.0
 
@@ -2129,13 +2129,15 @@ def _section_stall_outcome(
         warnings.append(
             f"Approaching section stall: peak section Cl={max_local_cl:.2f} (alpha_eff={max_alpha_eff_deg:.1f} deg)."
         )
-    if polar is not None:
-        # Stall of the tabulated polars: their own maximum Cl and stall angle.
+    if polar is not None and (polar["n_past_stall"] > 0 or polar["stall_ratio"] > 0.9):
+        # Use the polar limit for the lift sign at the peak ratio.
         ratio = polar["stall_ratio"]
+        limit = polar["cl_max_at_peak"]
+        label = "Cl_min" if limit < 0.0 else "Cl_max"
         if polar["n_past_stall"] > 0:
             stall_pen = max(stall_pen, 0.50 + 0.35 * min(1.0, max(0.0, (ratio - 1.0) / 0.3)))
             where = (f"{polar['n_past_stall']} of {polar['n_strips']} strips are past the stall of their "
-                     f"polar (peak section Cl={polar['peak_cl']:.2f}, polar Cl_max={polar['cl_max_at_peak']:.2f})")
+                     f"polar (peak section Cl={polar['peak_cl']:.2f}, polar {label}={limit:.2f})")
             if viscous:
                 warnings.append(
                     f"Post-stall sections: {where}. The viscous coupling uses the section polars. "
@@ -2151,11 +2153,11 @@ def _section_stall_outcome(
                     f"Post-stall sections: {where}. The lifting-line solution past maximum lift is not "
                     "unique and not validated."
                 )
-        elif ratio > 0.9:
+        else:
             stall_pen = max(stall_pen, 0.25 * (ratio - 0.9) / 0.1)
             warnings.append(
                 f"Approaching section stall: peak section Cl={polar['peak_cl']:.2f} is "
-                f"{100.0 * ratio:.0f} % of the polar Cl_max ({polar['cl_max_at_peak']:.2f})."
+                f"{100.0 * ratio:.0f} % of the polar {label} ({limit:.2f})."
             )
     return stall_pen, warnings, recommendations
 
@@ -3092,14 +3094,16 @@ def _evaluate_aerodynamic_trust_case(
         recommendations.append("Extend the section polars over the range of alpha_eff.")
     penalties["polar_range"] = range_pen
 
-    # 3c. Side-edge vortex lift of low-aspect-ratio wings (vortex lattice) ------------
+    # 3c. Vortex lift of low-aspect-ratio wings (vortex lattice) ---------------------
     side_pen = 0.0
     if (not is_llt and condition is not None and 0.0 < AR < LOW_AR_SIDE_EDGE_AR
-            and sweep_deg <= 55.0 and abs(np.degrees(condition.alpha)) > LOW_AR_SIDE_EDGE_ALPHA_DEG):
+            and abs(np.degrees(condition.alpha)) > LOW_AR_SIDE_EDGE_ALPHA_DEG):
         side_pen = 0.25
+        # Sweep changes the message only.
+        source = "leading-edge vortex lift" if sweep_deg > 55.0 else "the vortex lift of the side edges"
         warnings.append(
             f"Low aspect ratio (AR={AR:.2f} < {LOW_AR_SIDE_EDGE_AR:g}) at alpha="
-            f"{np.degrees(condition.alpha):.1f} deg: the vortex lift of the side edges is not modelled, "
+            f"{np.degrees(condition.alpha):.1f} deg: {source} is not modelled, "
             "so CL is under-predicted (Polhamus 1966; Lamar 1974)."
         )
     penalties["side_edge_vortex"] = side_pen

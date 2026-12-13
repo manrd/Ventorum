@@ -287,14 +287,36 @@ def test_tabulated_airfoil_interpolates_the_circulation_lift():
         plain.Cl_circulation(q)
 
 
-def test_blend_keeps_the_circulation_lift_only_when_both_polars_have_it():
+def test_blend_keeps_the_circulation_lift_when_either_polar_has_it():
     a = np.radians(np.linspace(-4.0, 8.0, 13))
     af1 = TabulatedAirfoil(name="1", alpha=a, Cl_data=6 * a, Cd_data=0.01 + 0 * a, Cl_circulation_data=7 * a)
     af2 = TabulatedAirfoil(name="2", alpha=a, Cl_data=5 * a, Cd_data=0.01 + 0 * a, Cl_circulation_data=5 * a)
     mix = blend_tabulated(af1, af2, 0.25)
     np.testing.assert_allclose(mix.Cl_circulation_data, 0.75 * 7 * a + 0.25 * 5 * a, rtol=1e-12, atol=1e-15)
     af2.Cl_circulation_data = None
+    mixed = blend_tabulated(af1, af2, 0.25)
+    np.testing.assert_allclose(mixed.Cl_circulation_data, mix.Cl_circulation_data, rtol=1e-12, atol=1e-15)
+    reverse = blend_tabulated(af2, af1, 0.75)
+    np.testing.assert_allclose(reverse.Cl_circulation_data, mix.Cl_circulation_data, rtol=1e-12, atol=1e-15)
+    af1.Cl_circulation_data = None
     assert blend_tabulated(af1, af2, 0.25).Cl_circulation_data is None
+
+
+def test_strip_circulation_lift_is_continuous_at_blend_start():
+    """The strip uses the same lift law on both sides of the first blend station."""
+    from ventorum.geometry.lattice import _AirfoilBlender
+
+    a = np.radians(np.arange(-4.0, 9.0))
+    inner = TabulatedAirfoil(alpha=a, Cl_data=6 * a, Cd_data=0 * a, Cl_circulation_data=7 * a)
+    outer = TabulatedAirfoil(alpha=a, Cl_data=5 * a, Cd_data=0 * a)
+    strips = _AirfoilBlender([WingSection(y, 1.0, airfoil=af)
+                              for y, af in ((0.0, inner), (0.5, inner), (1.0, outer))])
+    alpha = np.radians(3.5)
+    for eta in (0.5 - 1e-8, 0.5, 0.5 + 1e-8, 0.75):
+        strip = strips.at(eta)
+        cl = strip.Cl_circulation(alpha) if strip.has_circulation_lift else strip.Cl(alpha)
+        weight = max(0.0, (eta - 0.5) / 0.5)
+        assert cl == pytest.approx(((1 - weight) * 7 + weight * 5) * alpha, rel=1e-12)
 
 
 def test_table_interpolates_cl_circulation_like_cl(tmp_path):

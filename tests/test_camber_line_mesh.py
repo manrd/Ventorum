@@ -86,6 +86,29 @@ def test_invalid_shape_on_a_partly_shaped_surface_is_refused():
         build_lattice(ac, SolverSettings(n_panels=4), n_chord=1)
 
 
+@pytest.mark.parametrize("angle_deg", [-25.0, 25.0])
+@pytest.mark.parametrize("treatment, points", [("repanel", 161), ("none", 321), ("merge", 321)])
+def test_flap_shape_keeps_the_reference_nose(angle_deg, treatment, points):
+    """A flap leaves the symmetric nose and its mean-line slope unchanged."""
+    shape = airfoil("0012", n_points=points).with_flap(0.75, angle_deg, hinge_treatment=treatment)
+    assert shape.camber(0.0) == 0.0
+    for side in (shape.upper(), shape.lower()):
+        np.testing.assert_array_equal(side[0], shape.reference.leading_edge)
+    assert _MeanLine(shape).at(0.0, derivative=True) == pytest.approx(0.0, abs=1e-14)
+
+
+@pytest.mark.parametrize("treatment, points", [("repanel", 161), ("none", 321), ("merge", 321)])
+def test_flap_shape_first_panel_tilt_under_refinement(treatment, points):
+    """The first cosine panel stays horizontal as its length tends to zero."""
+    shape = airfoil("0012", n_points=points).with_flap(0.75, 25.0, hinge_treatment=treatment)
+    ac = _aircraft(shape)
+    for n_chord in (16, 32, 64, 128):
+        lat = build_lattice(ac, SolverSettings(n_panels=2), n_chord=n_chord, chord_spacing="cosine")
+        normal = lat.normal_bc[0]
+        tilt = np.arctan2(-normal[0], normal[2])
+        assert abs(tilt) < 1e-14
+
+
 def test_flap_shape_keeps_the_clean_chord():
     """A flap given in the points keeps its drop [m] and its lift."""
     shape = airfoil("0012").with_flap(0.75, 5.0)
@@ -96,6 +119,15 @@ def test_flap_shape_keeps_the_clean_chord():
     drop = -0.25 * np.sin(np.radians(5.0))
     np.testing.assert_allclose(shaped.details["lattice"].a_te[:, 2], drop, atol=1e-12)
     assert shaped.totals.CL == pytest.approx(separate.totals.CL, rel=0.05)
+
+
+@pytest.mark.parametrize("angle_deg", [-8.0, 8.0])
+def test_repanel_keeps_the_hinge_in_the_mean_line(angle_deg):
+    """The short surface uses the fixed hinge as the start of the chord map."""
+    from ventorum.geometry.lattice import _flap_station
+
+    shape = airfoil("0012", n_points=161).with_flap(0.75, angle_deg)
+    assert _flap_station(shape.upper(), shape.lower(), 0.0) == 0.75
 
 
 @pytest.mark.parametrize("angle_deg", [20.0, -20.0, 0.5, -0.5])

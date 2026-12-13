@@ -184,6 +184,26 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The vortex-lift trust penalty of low-aspect-ratio wings also applies above
+  55 deg of sweep and names leading-edge vortex lift. A negative stall warning
+  names Cl_min.
+- The Raymer wing form factor follows the published equation (section 12.5):
+  the sweep factor multiplies the whole factor, so a thin swept surface can have
+  a form factor below 1. `DragComponent` accepts any finite positive form
+  factor, and the Raymer method accepts zero thickness.
+- A flapped airfoil made with `with_flap` keeps the original section nodes ahead
+  of the hinge, the nose node included, in the default repaneling, and splits
+  its surfaces at the stored nose. The spurious camber and the divergent
+  first-panel tilt at the nose are gone. Flap loads and derivatives can change
+  slightly (dCL/ddelta 0.4 % on a NACA 0012 wing with a 25 % flap).
+- A table blend keeps the circulation lift when only one table has it.
+- The mesh study with a supplied reference result solves the reference sweep,
+  builds counts below the reference, and states when the chosen mesh failed a
+  safety check.
+- Trim refuses non-finite alpha bounds. Control-derivative results record the
+  convergence of each case, and the derivative matrix reports CD_total when a
+  group uses it. A nonlinear restart replaces a non-finite first residual.
+
 - The GPU nonlinear lifting line uses the circulation lift and slope of a polar that has both lift definitions, as the CPU does; it used the pressure lift (1.6 % lower CL on the test wing).
 - The free-flight trim moment is transferred to the centre of gravity with the near-field drag in all cases, so it no longer depends on the aircraft reference point when profile drag is off.
 - A linear section next to a tabulated section gives its analytic lift to both the pressure and the circulation channel, so the blend keeps the circulation curve.

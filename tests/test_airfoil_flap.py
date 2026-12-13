@@ -353,11 +353,11 @@ def test_compressed_side_follows_the_deflection_sign():
 
 
 def test_flapped_shape_leading_edge_is_the_package_definition():
-    """On a deflected section the flap split uses the shared leading edge.
+    """The coordinate split uses the geometric nose. A stored reference fixes the surface split.
 
     A deflected section moves the trailing-edge midpoint, so the point
     farthest from it (the package leading edge) is no longer the point of
-    minimum x. The flap functions split the surfaces at the farthest
+    minimum x. The array functions split the surfaces at the farthest
     point, the same point as AirfoilShape.leading_edge_index and the
     node nearest to the spline leading edge.
     """
@@ -376,8 +376,13 @@ def test_flapped_shape_leading_edge_is_the_package_definition():
     upper, lower = _surfaces(coords)
     np.testing.assert_array_equal(upper[0], coords[far])
     np.testing.assert_array_equal(lower[0], coords[far])
-    np.testing.assert_array_equal(upper, flapped.upper())
-    np.testing.assert_array_equal(lower, flapped.lower())
+    bare = AirfoilShape(coords=coords)
+    np.testing.assert_array_equal(upper, bare.upper())
+    np.testing.assert_array_equal(lower, bare.lower())
+    split = int(np.argmin(np.linalg.norm(coords - flapped.reference.leading_edge, axis=1)))
+    assert split != far
+    np.testing.assert_array_equal(flapped.upper(), coords[split::-1])
+    np.testing.assert_array_equal(flapped.lower(), coords[split:])
     # A second flap on the deflected section works on the same split.
     twice = deflect_plain_flap(coords, 0.3, 10.0)
     _check_valid_polygon(twice, coords, 0.3, 10.0)
@@ -500,6 +505,52 @@ def test_default_treatment_is_repanel():
         )
 
 
+@pytest.mark.parametrize("name", ["0012", "2412"])
+@pytest.mark.parametrize("delta", [-25.0, 0.0, 25.0])
+@pytest.mark.parametrize("n_panels", [None, 200])
+def test_repanel_keeps_clean_forward_nodes(name, delta, n_panels):
+    """The original nodes ahead of the hinge zone stay in Selig order."""
+    base = _package_section(name, None)
+    fixed = base[base[:, 0] < 0.75 - 0.05]
+    out = deflect_plain_flap(base, 0.75, delta, n_panels=n_panels)
+    assert len(out) == (len(base) if n_panels is None else n_panels + 1)
+    np.testing.assert_array_equal(out[out[:, 0] < 0.75 - 0.05], fixed)
+
+
+def test_repanel_keeps_all_forward_nodes_when_they_just_fit():
+    """Reserve four panels for the two hinge nodes and the two trailing edges."""
+    base = _package_section("0012", None)
+    forward = base[base[:, 0] < 0.75 - 0.05]
+    out = deflect_plain_flap(base, 0.75, 25.0, n_panels=len(forward) - 1 + 4)
+    np.testing.assert_array_equal(out[2:-2], forward)
+
+
+@pytest.mark.parametrize("name, hinge, delta", [
+    ("0012", 0.75, -9.0), ("0012", 0.75, 9.0),
+    ("0012", 0.60, 20.0), ("0012", 0.80, 15.0), ("2412", 0.85, 20.0),
+])
+def test_repanel_smooths_the_join_with_the_fixed_section(name, hinge, delta):
+    """Include the last clean panel on each side in the length ratio check."""
+    base = _package_section(name, None)
+    out = deflect_plain_flap(base, hinge, delta)
+    _check_fixed_part(out, base, hinge)
+    lengths = np.linalg.norm(np.diff(out, axis=0), axis=1)
+    ratio = lengths[1:] / lengths[:-1]
+    assert np.max(np.maximum(ratio, 1.0 / ratio)) <= 1.5
+
+
+@pytest.mark.parametrize("n_panels", [4, 40])
+def test_repanel_keeps_nose_on_a_coarse_grid(n_panels):
+    """Keep the input nose even when the new grid cannot hold all fixed nodes."""
+    base = _package_section("0012", None)
+    out = deflect_plain_flap(base, 0.75, 25.0, n_panels=n_panels)
+    assert len(out) == n_panels + 1
+    assert np.any(np.all(out == base[len(base) // 2], axis=1))
+    original = {tuple(p) for p in base}
+    assert all(tuple(p) in original for p in out if p[0] < 0.75 - 0.05)
+    _check_valid_polygon(out, base, 0.75, 25.0)
+
+
 @pytest.mark.parametrize("treatment", ["repanel", "merge"])
 @pytest.mark.parametrize("name", TREATMENT_NAMES)
 @pytest.mark.parametrize("hinge_x", TREATMENT_HINGES)
@@ -511,9 +562,8 @@ def test_treated_sections_stay_valid(treatment, name, hinge_x):
         out = deflect_plain_flap(base, hinge_x, delta, hinge_treatment=treatment)
         _check_valid_polygon(out, base, hinge_x, delta)
         _check_hinge_angle(out, base, hinge_x, delta)
-        if treatment == "merge":
-            _check_fixed_part(out, base, hinge_x)
-        else:
+        _check_fixed_part(out, base, hinge_x)
+        if treatment == "repanel":
             assert out.shape == base.shape
 
 
@@ -541,10 +591,11 @@ def test_repanel_stays_near_the_deflected_outline(name, n_panels):
     base = _package_section(name, n_panels)
     for hinge_x in TREATMENT_HINGES:
         for delta in TREATMENT_DELTAS:
-            none = deflect_plain_flap(base, hinge_x, delta)
+            none = deflect_plain_flap(base, hinge_x, delta, hinge_treatment="none")
             out = deflect_plain_flap(base, hinge_x, delta, hinge_treatment="repanel")
             _check_valid_polygon(out, base, hinge_x, delta)
             _check_hinge_angle(out, base, hinge_x, delta)
+            _check_fixed_part(out, base, hinge_x)
             assert out.shape == base.shape
             assert np.max(_distance_to_outline(out, none)) < REPANEL_DEVIATION_BOUND
             le = int(np.argmax(np.linalg.norm(out - 0.5 * (out[0] + out[-1]), axis=1)))

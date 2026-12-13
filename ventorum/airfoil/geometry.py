@@ -349,6 +349,12 @@ class AirfoilShape:
         ref = None if self.reference is None else self.reference.mapped(origin, np.eye(2), scale)
         return AirfoilShape(name=self.name, coords=out, reference=ref)
 
+    def _surface_split_index(self) -> int:
+        """Use the node nearest the reference nose when a flap moves the trailing edge."""
+        if self.reference is None:
+            return self.leading_edge_index
+        return int(np.argmin(np.linalg.norm(self.coords - self.reference.leading_edge, axis=1)))
+
     def _split_surfaces(self) -> tuple[np.ndarray, np.ndarray]:
         """Split the polygon into upper and lower surfaces from the leading edge.
 
@@ -356,7 +362,7 @@ class AirfoilShape:
         Selig order puts the upper surface before the leading edge and
         the lower surface after it. Keep this identity at any node density.
         """
-        k = self.leading_edge_index
+        k = self._surface_split_index()
         branch_a = self.coords[: k + 1][::-1].copy()
         branch_b = self.coords[k:].copy()
         return branch_a, branch_b
@@ -588,7 +594,8 @@ class AirfoilShape:
         k = self.leading_edge_index
         screen = n >= 10 and 0 < k < n - 1 and np.all(diffs > 1e-12)
         coords = self.normalized().coords if screen else None
-        out.extend(_leading_edge_notes(self.coords[:, 0], k, coords))
+        split = self._surface_split_index() if self.reference is not None else k
+        out.extend(_leading_edge_notes(self.coords[:, 0], split, k, coords))
         # A deflected flap keeps the original trailing edge in the reference.
         if coords is not None and (
             self.reference is None
@@ -814,13 +821,15 @@ class AirfoilShape:
         return polygon_self_intersection(self.coords)
 
 
-def _leading_edge_notes(stored_x: np.ndarray, k: int, coords: np.ndarray | None) -> list[str]:
+def _leading_edge_notes(stored_x: np.ndarray, split: int, k: int, coords: np.ndarray | None) -> list[str]:
     """Check surface order and the spacing and turns near the leading edge.
 
     Parameters
     ----------
     stored_x : numpy.ndarray
         Input abscissas [chord units], shape (N,).
+    split : int
+        Index that separates the two surfaces in the input axes [-].
     k : int
         Index of the point farthest from the trailing-edge midpoint [-].
     coords : numpy.ndarray or None
@@ -833,7 +842,7 @@ def _leading_edge_notes(stored_x: np.ndarray, k: int, coords: np.ndarray | None)
         Advisory notes with zero-based point or panel indices [-].
     """
     order = {}
-    for side, xs in (("upper", stored_x[k::-1]), ("lower", stored_x[k:])):
+    for side, xs in (("upper", stored_x[split::-1]), ("lower", stored_x[split:])):
         if np.any(np.diff(xs) < -1e-12):
             order[side] = f"note: non-monotonic x on the {side} surface"
     if coords is None:
@@ -889,8 +898,8 @@ def _leading_edge_notes(stored_x: np.ndarray, k: int, coords: np.ndarray | None)
         # Rotation alone can move the minimum of the stored x. Give both
         # locations only when a kink affects the split between surfaces.
         raw_min = stored_x.argmin()
-        side = "upper" if raw_min < k else "lower"
-        if i == k and raw_min != k and side in order:
+        side = "upper" if raw_min < split else "lower"
+        if i == split and raw_min != split and side in order:
             order[side] += f" (minimum x at point {raw_min} in input axes, {x.argmin()} in chord axes)"
     return [*order.values(), *notes]
 

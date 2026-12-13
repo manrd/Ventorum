@@ -360,7 +360,10 @@ class MeshConvergenceResult:
                     f"$C_{{Di}}$ err: `{self.recommended_mesh.error_cdi_pct:.3f}%`, Solve time: `{self.recommended_mesh.solve_time_ms:.2f} ms`"
                 )
                 lines.append("")
-                lines.append(self.generalization.to_markdown())
+                if self.recommended_mesh.is_safe:
+                    lines.append(self.generalization.to_markdown())
+                else:
+                    lines.append(self.generalization.explanation)
         else:
             w = 115
             ref_tot_drag = f"{self.reference_point.CD_total:.6f}" if self.reference_point.CD_total is not None else f"{ref_cdi:.6f}"
@@ -424,10 +427,13 @@ class MeshConvergenceResult:
                     f"({self.recommended_mesh.total_panels} panels, {self.recommended_mesh.panels_solved} solved) | CL err: {self.recommended_mesh.error_cl_pct:.3f}% | "
                     f"CDi err: {self.recommended_mesh.error_cdi_pct:.3f}% | Time: {self.recommended_mesh.solve_time_ms:.2f}ms ({spd_rec:.1f}x speedup)"
                 )
-                lines.append(
-                    f"    -> Scaling Guideline: k_AR = {self.generalization.panels_per_ar:.2f} panels/AR. "
-                    f"For similar geometries: N ~= max({self.generalization.min_panels}, round({self.generalization.panels_per_ar:.2f} * AR))."
-                )
+                if self.recommended_mesh.is_safe:
+                    lines.append(
+                        f"    -> Scaling Guideline: k_AR = {self.generalization.panels_per_ar:.2f} panels/AR. "
+                        f"For similar geometries: N ~= max({self.generalization.min_panels}, round({self.generalization.panels_per_ar:.2f} * AR))."
+                    )
+                else:
+                    lines.append(self.generalization.explanation)
             if self.profiling:
                 t_tot = self.profiling.get("t_total_ms", 0.0)
                 t_ref = self.profiling.get("t_ref_ms", 0.0)
@@ -1053,7 +1059,9 @@ def run_mesh_convergence_study(
     level evaluated first is kept (order of ``spacing_schemes``, then of
     ``panel_counts``). The measured solve times are not used, so the same
     case gives the same recommendation on every run and on every machine.
-    The solve times stay in the result as information.
+    The solve times stay in the result as information. If a level meets
+    the tolerance but no such level is safe, the fallback minimizes the
+    largest checked error for the target and the requested sweep.
 
     Parameters
     ----------
@@ -1081,6 +1089,7 @@ def run_mesh_convergence_study(
         Spanwise node spacing schemes to test (e.g. 'auto', 'half-cosine', 'cosine', 'uniform').
     panel_counts : Sequence[int] or None
         Panel counts per semi-span to evaluate. Default: (10, 15, 20, 30, 40, 60, 80).
+        At least one count must be below ``ref_n_panels``.
     ref_n_panels : int
         Panels per semi-span for the high-fidelity reference solution (default 160).
     ref_spacing : str
@@ -1181,7 +1190,10 @@ def run_mesh_convergence_study(
         # Keep only counts strictly below ref_n_panels
         p_counts = [n for n in default_counts if n < ref_n_panels]
         if not p_counts:
-            p_counts = [10, 20, 40]
+            raise ValueError(
+                f"No default panel count is below ref_n_panels={ref_n_panels}. "
+                "Supply smaller panel_counts or increase ref_n_panels."
+            )
     else:
         given_counts = [int(n) for n in panel_counts]
         dropped_counts = [n for n in given_counts if n >= ref_n_panels]
@@ -1248,7 +1260,7 @@ def run_mesh_convergence_study(
         ref_tot_panels, ref_min_ar, ref_panels_solved = _mesh_stats(ref_res, ref_aircraft, ref_settings, use_symmetry)
         ref_cond = _condition_number(ref_aircraft, base_cond, ref_settings, "reference")
 
-    angles = sweep_angles if do_sweep and len(sweep_angles) > 1 and (reference_result is None or lateral) else []
+    angles = sweep_angles if do_sweep and len(sweep_angles) > 1 else []
     ref_samples = _level_samples(ref_aircraft, base_cond, ref_settings, ref_res, angles, target_metric)
     ref_lateral = ref_samples[0].values[target_metric] if lateral else None
     if lateral and not target_metric.endswith("_beta") and abs(ref_lateral) < _LATERAL_FLOOR:
@@ -1421,11 +1433,8 @@ def run_mesh_convergence_study(
     accurate_safe = [p for p in points if p.is_accurate and p.is_safe]
     if accurate_safe:
         minimal_mesh = min(accurate_safe, key=_cost_key)
-    elif lateral:
-        minimal_mesh = min(points, key=lambda p: _checked_error_pct(p, target_metric, do_sweep))
     else:
-        # Fallback to candidate with minimum combined error
-        minimal_mesh = min(points, key=lambda p: p.error_cl_pct + p.error_cdi_pct)
+        minimal_mesh = min(points, key=lambda p: _checked_error_pct(p, target_metric, do_sweep))
 
     # 6. Identify Recommended Production Mesh
     # The recommended mesh must provide a robustness margin (error <= robustness_margin * tolerance)
@@ -1540,7 +1549,14 @@ def run_mesh_convergence_study(
     scaling_formula = f"N = max(12, int(round({k_ar:.2f} * AR)))"
 
     smallest_err = smallest_reached_error_pct(points, target_metric, do_sweep)
-    if converged and lateral:
+    if converged and not recommended_mesh.is_safe:
+        explanation = (
+            f"No mesh that meets the tolerance on '{target_metric}' passed the numerical safety checks. "
+            f"The fallback mesh (N = {n_rec}, '{recommended_mesh.spacing}' spacing) has the smallest "
+            f"checked error ({smallest_err:.3f}%). Check the condition number and panel aspect ratios "
+            "before you use this mesh."
+        )
+    elif converged and lateral:
         explanation = (
             f"The {target_metric} error at the primary condition is {recommended_mesh.error_lateral_pct:.3f}% "
             f"with N = {n_rec} panels per semi-span and '{recommended_mesh.spacing}' spacing. "
@@ -1618,14 +1634,13 @@ def run_mesh_convergence_study(
     t_cands_ms = (t_cands_done - t_ref_done) * 1000.0
     t_analysis_ms = (t_study_end - t_cands_done) * 1000.0
 
-    n_sweep_pts = len(sweep_angles) if do_sweep else 1
-    if lateral:
-        n_sweep_pts = 1 + sum(s is not ref_samples[0] for s in ref_samples[1:])
-        if target_metric.endswith("_beta"):
-            n_sweep_pts *= 3
+    # A sweep can include the primary angle or add only other angles.
+    n_sweep_pts = 1 + sum(s is not ref_samples[0] for s in ref_samples[1:])
+    if target_metric.endswith("_beta"):
+        n_sweep_pts *= 3
     total_solves = (len(solved_levels) + 1) * n_sweep_pts
     total_panels_evaluated = (sum(v[7] for v in solved_levels.values()) + ref_point.total_panels) * n_sweep_pts
-    if lateral and reference_result is not None:
+    if reference_result is not None:
         total_solves -= 1
         total_panels_evaluated -= ref_point.total_panels
 
