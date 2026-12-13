@@ -59,6 +59,21 @@ Each strip of the lattice behaves like a 2D section of the lattice model in its 
 - **Vortex-lattice method.** The chordwise bound vortices, the control points and the boundary normals of the strip form a 2D discrete-vortex section (thin-airfoil theory with small angles; Katz and Plotkin 2001). The normals give the panel angles $\theta_k$, which hold the camber (the zero-lift turn of the normals) and the flap (the turn of the panels behind the hinge). Two right-hand sides with one factorization, a unit angle and the panel angles, give the circulations $\Gamma_\alpha$ and $\Gamma_\theta$. Then $a_j = 2 \sum \Gamma_\alpha / c_j$ and $\alpha_{0,j} = -\sum \Gamma_\theta / \sum \Gamma_\alpha$. For a clean thin strip this gives $a_j = 2\pi$ and $\alpha_{0,j} = 0$ to round-off.
 - **Linear lifting line.** The section relation is the strip airfoil of the lattice: its $a_0$ and $\alpha_{L0}$. On a strip with a deflected control, $\alpha_{L0}$ already has the Glauert flap shift.
 
+For the discrete-vortex section, take the leading edge $L_f$ and each
+bound point $Q_f$ at the span fraction $f$ of the control points $P_f$.
+Interpolate between the left and right edges of the strip. The clean
+chord there is $c_f=(1-f)c_L+f c_R$ [m]. On a non-uniform span mesh,
+$f$ can differ from $1/2$. On a swept wing, the distance from a vortex
+midpoint to $P_f$ would then include part of the leading-edge sweep.
+
+Use the points before the flap turn. For either point $X_f$ ($Q_f$ or
+$P_f$), project the offset $(X_f-L_f)c_j/c_f$ into the section plane.
+This puts both points on the same scale as the strip chord $c_j$ [m]
+in the lift formula. For the images, place these offsets at the strip
+leading-edge midpoint. The section then uses the same quarter-chord
+height and chord as the ground polar. The 3D lattice keeps its original
+control points.
+
 The effective angle of strip $j$, measured from the chord of the clean section, is
 
 $$\alpha_{e,j} = \alpha_{0,j} + \frac{C_{l,\text{inv},j}}{a_j},$$
@@ -167,9 +182,10 @@ mode on any lattice with at least two panels along the chord.
 
 On each strip the first angle $\delta_1$ [rad] is the uniform correction.
 The second angle $\delta_2$ [rad] sets the change in slope along the
-chord. At control point $i$, let $\xi_i$ be the distance from the
-leading edge along the strip chord, divided by the chord. The change
-in the onset angle [rad] is
+chord. At control point $i$, measure the distance along the chord from
+$L_f$ and divide it by $c_f$ to get $\xi_i$. The 3D boundary condition
+uses the actual control point after any flap turn. The change in the
+onset angle [rad] is
 
 $$-\left[\delta_1+(\xi_i-1/2)\delta_2\right].$$
 
