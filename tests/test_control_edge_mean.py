@@ -159,3 +159,71 @@ def test_area_mean_control_gradient(angle):
     finally:
         gpu.set_device(old)
         gpu.set_precision(precision)
+
+
+def _cranked(controls):
+    """Return a wing [m] with a chord break at eta 0.37, off the strip edges."""
+    sections = [vt.WingSection(y_frac=0.0, chord=1.2, shape="2412"),
+                vt.WingSection(y_frac=0.37, chord=1.0, shape="2412"),
+                vt.WingSection(y_frac=1.0, chord=0.5, shape="2412")]
+    return vt.Aircraft(surfaces=[vt.LiftingSurface(name="w", semi_span=4.0, sections=sections,
+                                                   controls=controls)])
+
+
+def test_full_span_neutral_control_keeps_the_clean_stations():
+    """A control from root to tip has no side join, so the break snap stays a plain shift."""
+    old, precision = gpu.get_device(), gpu._precision
+    st = vt.SolverSettings(n_panels=12, n_chord=4)
+    try:
+        gpu.set_device("cpu")
+        gpu.set_precision("float64")
+        cond = vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
+        clean = vt.VortexLatticeSolver().solve(_cranked([]), cond, st)
+        flap = vt.VortexLatticeSolver().solve(
+            _cranked([vt.ControlSurface("flap", 0.0, 1.0, 0.5, 0.0)]), cond, st)
+    finally:
+        gpu.set_device(old)
+        gpu.set_precision(precision)
+    initial, _ = lattice._surface_eta(_cranked([]).surfaces[0], 12, "half-cosine")
+    nodes = undeformed_nodes(_cranked([vt.ControlSurface("flap", 0.0, 1.0, 0.5, 0.0)]), st)["w"]["eta"]
+    np.testing.assert_array_equal(nodes, initial)
+    a, b = clean.details["lattice"], flap.details["lattice"]
+    # The neutral control keeps its legs kinked at the hinge node (a_kink,
+    # b_kink). All other geometry is the geometry of the clean wing.
+    for key in ("eta", "a", "b", "cp", "normal_bc", "le_left", "te_right", "area"):
+        np.testing.assert_array_equal(getattr(b, key), getattr(a, key), err_msg=key)
+    # The leg kinks change CL by about 2e-6. The cubic stations changed
+    # it by about 5e-4.
+    for name in ("CL", "CDi", "Cm"):
+        x, y = getattr(clean.totals, name), getattr(flap.totals, name)
+        assert abs(x - y) <= 1e-5 * abs(x), name
+
+
+def test_join_mean_uses_the_physical_length_across_a_dihedral_break():
+    """Weight each part of a strip by its reference-line length [m] per unit span parameter."""
+    from ventorum.geometry.controls import ControlJoinField
+
+    wing = vt.LiftingSurface(
+        name="w", semi_span=4.0,
+        sections=[vt.WingSection(y_frac=0.0, chord=1.0), vt.WingSection(y_frac=0.3, chord=1.0),
+                  vt.WingSection(y_frac=1.0, chord=1.0, z_le=2.0)],
+        controls=[vt.ControlSurface("flap", 0.31, 0.7, 0.7, 0.1)],
+    )
+    _, y, z = lattice.surface_reference_line(wing, np.array([0.0, 0.3, 1.0]))
+    r_in = np.hypot(y[1] - y[0], z[1] - z[0]) / 0.3
+    r_out = np.hypot(y[2] - y[1], z[2] - z[1]) / 0.7
+    field = ControlJoinField(wing.controls, "plain", lambda e: 1.0,
+                             lambda e: r_in if e < 0.3 else r_out)
+    terms = lattice._strip_join_terms(field, np.array([0.0, 0.25, 0.36, 1.0]), wing.sections)
+    b, half, _, _ = field.joins[0]
+    # The join rises from 0 at b - half to 1 at b + half. The strip from
+    # 0.25 to 0.36 has one part on each side of the dihedral break at 0.3.
+    def integral(lo, hi):
+        x = np.linspace(lo, hi, 200001)
+        return np.trapezoid(np.clip((x - (b - half)) / (2 * half), 0.0, 1.0), x)
+
+    inner, outer = integral(0.25, 0.3), integral(0.3, 0.36)
+    expected = (r_in * inner + r_out * outer) / (r_in * 0.05 + r_out * 0.06)
+    assert r_out > 1.05 * r_in
+    assert sum(f for _, f in terms[1]) == pytest.approx(expected, rel=1e-9)
+    assert abs(expected - (inner + outer) / 0.11) > 1e-4

@@ -987,7 +987,8 @@ def _surface_eta(surf: LiftingSurface, n_panels: int, spacing: str, *,
     Control surface span limits (not 0 and not 1) are snapped after the
     section breaks, with the same nearest-edge and quarter-width rules,
     independently of the section-count rule.
-    Only chordwise lattice controls use the smooth station shift.
+    Only chordwise lattice controls use the smooth station shift, and only
+    on a surface with a control limit that is not at the root or the tip.
     """
     edges, mids, _, _ = _station_trace(surf, n_panels, spacing, smooth)
     return edges, mids
@@ -1025,8 +1026,10 @@ def _station_trace(surf: LiftingSurface, n_panels: int, spacing: str, smooth: bo
             moved.add(i)
 
     controls = getattr(surf, "controls", [])
+    # Interior control limits [-]: a limit at the root or the tip has no
+    # side join, so it needs no smooth station shift.
+    ctrl_limits: list[float] = []
     if controls:
-        ctrl_limits = []
         for c in controls:
             for lim in (c.eta_start, c.eta_end):
                 if 1e-12 < lim < 1.0 - 1e-12:
@@ -1052,7 +1055,7 @@ def _station_trace(surf: LiftingSurface, n_panels: int, spacing: str, smooth: bo
             moved.add(i)
 
     fixed = None
-    if smooth and controls and moved:
+    if smooth and ctrl_limits and moved:
         fixed = np.array([0, *sorted(moved), n_panels])
         if shifted:
             edges, mids = _smooth_stations(edges, fixed, spacing)
@@ -1998,7 +2001,10 @@ def _strip_join_terms(field: ControlJoinField, eta: np.ndarray, sections: list[W
     at a control edge. Ventorum uses the area mean of its linear join.
     Split the integral at each change of slope of the chord [m] or angle
     [rad]. A linear angle has its exact area mean at the area centroid.
-    The constant span scale cancels from the quotient.
+    Each part also has a constant length of the reference line per unit
+    span parameter [m]. Multiply the area of each part by this length, so
+    a strip across a section with a dihedral or span change uses the
+    physical area. The length cancels on a strip with one part.
     """
     fr = np.array([sec.y_frac for sec in sections])
     cuts = [x for b, half, _, _ in field.joins for x in (b - half, b, b + half)]
@@ -2014,8 +2020,11 @@ def _strip_join_terms(field: ControlJoinField, eta: np.ndarray, sections: list[W
         if hi == lo + 1:
             terms.append(field.at(centre[lo])[0])
             continue
-        strip_area = float(np.sum(area[lo:hi]))
-        terms.append([(c, f * area[i] / strip_area) for i in range(lo, hi)
+        # Length of the reference line per unit span parameter [m] of each part.
+        rate = np.array([field._rate_of(abs(0.5 * (nodes[i] + nodes[i + 1]))) for i in range(lo, hi)])
+        part = area[lo:hi] * rate
+        strip_area = float(np.sum(part))
+        terms.append([(c, f * part[i - lo] / strip_area) for i in range(lo, hi)
                       for c, f in field.at(centre[i])[0]])
     return terms
 

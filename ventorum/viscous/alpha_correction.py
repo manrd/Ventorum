@@ -297,10 +297,11 @@ def strip_reynolds_number(
 def _strip_control(lattice: VortexLattice, aircraft: Aircraft, s: int) -> tuple[float, float | None]:
     """Return the flap deflection [deg] and the hinge [-] of strip *s* (0 and None without a control).
 
-    On a vortex lattice with chordwise controls the deflection is the one of
-    the lattice strip at the span fraction of its control point, so a strip
-    in the join at a control side edge has the partial deflection of the
-    join (see :class:`ventorum.geometry.controls.ControlJoinField`).
+    On a vortex lattice with chordwise controls the deflection is the
+    chord-weighted mean of the join over the strip, the angle that turns
+    the control point and its normal. A strip in the join at a control side
+    edge thus has a partial deflection (see
+    :class:`ventorum.geometry.controls.ControlJoinField`).
     """
     field = lattice.geom_cache.get("flap_field")
     if field is not None:
