@@ -841,3 +841,50 @@ def test_gpu_lattice_with_leg_nodes_gets_the_full_kernel_set(gpu_device):
     prec = gpu.get_precision() if gpu.get_precision() in ("float32", "float64") else "float32"
     assert engine.device_lattice(lat_flap, prec).k is kernels(prec, True)
     assert engine.device_lattice(lat_clean, prec).k is kernels(prec, False)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("aileron_deg, beta_deg, dihedral_deg", [(2.0, 0.0, 0.0), (-2.0, 3.0, 0.0),
+                                                                 (2.0, 3.0, 5.0), (None, 3.0, 5.0)])
+def test_gpu_leg_forces_equal_cpu(gpu_device, aileron_deg, beta_deg, dihedral_deg):
+    """The GPU loads of the legs equal the CPU loads in float64: lateral totals and strip forces.
+
+    The GPU pipeline computes the leg forces in its own kernel, not with
+    :func:`ventorum.aero.loads.compute_loads_batch`. The cases have an
+    aileron (leg nodes and the edge rules of the legs), sideslip and
+    dihedral. The test compares ``CY``, ``Cl``, ``Cn`` and the drag of
+    each strip, the part of the strip force [N] along the free stream.
+    """
+    from ventorum.aero.system import freestream_direction
+
+    controls = []
+    if aileron_deg is not None:
+        controls.append(vt.ControlSurface(name="aileron", eta_start=0.6, eta_end=1.0, hinge_x_c=0.75,
+                                          deflection=np.radians(aileron_deg), symmetric=False))
+    wing = vt.LiftingSurface(name="wing", semi_span=4.0, dihedral=np.radians(dihedral_deg), controls=controls,
+                             sections=[vt.WingSection(y_frac=0.0, chord=1.0), vt.WingSection(y_frac=1.0, chord=1.0)])
+    ac = vt.Aircraft(name="leg_force_probe", surfaces=[wing], ref_point=np.array([0.25, 0.0, 0.0]))
+    ac.compute_reference_values()
+    st = vt.SolverSettings(solver_type="vlm", n_panels=24, n_chord=8, spacing="cosine")
+    gpu.set_precision("float64")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        gpu.set_device("cpu")
+        ref = vt.VortexLatticeSolver().solve_sweep(
+            ac, vt.FlightCondition(V_inf=30.0, beta=np.radians(beta_deg)), st, np.radians([0.0, 3.0, 6.0]))
+        gpu.set_device("gpu")
+        new = vt.VortexLatticeSolver().solve_sweep(
+            ac, vt.FlightCondition(V_inf=30.0, beta=np.radians(beta_deg)), st, np.radians([0.0, 3.0, 6.0]))
+    tol = TOL["float64"]
+    for r, s in zip(ref, new):
+        assert s.details["device"] == "gpu"
+        assert (r.details["lattice"].a_kink is not None) == (aileron_deg is not None)
+        cl_scale = max(abs(r.totals.CL), 1e-3)
+        for name in ("CL", "CY", "Cl", "Cn", "CDi_nearfield", "CDi"):
+            a, b = getattr(r.totals, name), getattr(s.totals, name)
+            assert abs(a - b) <= tol * max(abs(a), cl_scale), (name, a, b)
+        d = freestream_direction(r.condition.alpha, r.condition.beta)
+        f_ref, f_new = r.details["loads"].strip_force, s.details["loads"].strip_force
+        assert np.max(np.abs(f_ref - f_new)) <= tol * np.max(np.abs(f_ref))
+        drag_ref, drag_new = f_ref @ d, f_new @ d
+        assert np.max(np.abs(drag_ref - drag_new)) <= tol * np.max(np.abs(drag_ref))

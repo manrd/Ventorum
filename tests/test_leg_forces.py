@@ -155,9 +155,21 @@ def test_aileron_trefftz_yaw_uses_the_wake_evaluation_point():
 def test_aileron_yaw_agrees_with_the_trefftz_plane():
     """Compare the two drag moments and predict their difference from the chordwise loading.
 
-    The 5 % bound applies to the drag moments on this wing. The Trefftz
-    plane has no chordwise arm for the side forces on the free legs or
-    the tilted bound vortices at the join. Keep the drag on all legs.
+    The Trefftz plane has no chordwise arm for the side forces on the free
+    legs or the tilted bound vortices at the join. Keep the drag on all
+    legs. On this wing the two drag moments differ by about 5 %. The
+    planar estimate of the row term gives almost all of this difference.
+    After the subtraction of the estimate, the near-field moment must
+    agree with the Trefftz-plane moment within 0.1 % (the measured
+    difference is about 0.015 % on 24 to 96 strips and 4 to 32 rows).
+
+    This test removes the side-force moment, so it cannot find an error
+    of the side forces alone. Such an error was the earlier defect with
+    the full velocity on all legs: the in-plane leak force of the shared
+    edges made the near-field yaw about 13 % low. The test
+    ``test_aileron_side_force_on_a_flat_wing_comes_from_the_free_edges``
+    now guards that defect: it requires zero side force on the shared
+    legs.
     """
     alpha = 3.0
     near, far, stagger = [], [], []
@@ -185,11 +197,11 @@ def test_aileron_yaw_agrees_with_the_trefftz_plane():
     cn_near = (near[0] - near[1]) / np.radians(4.0)
     cn_far = (far[0] - far[1]) / np.radians(4.0)
     assert cn_far > 0.0  # adverse yaw: the wing with the trailing edge down has more induced drag
-    assert cn_near == pytest.approx(cn_far, rel=0.05)
-    # The planar estimate omits core and finite-angle effects. Check the
-    # error relative to the difference itself, not to the full moment.
     cn_stagger = (stagger[0] - stagger[1]) / np.radians(4.0)
     assert cn_stagger < 0.0
+    assert cn_near - cn_stagger == pytest.approx(cn_far, rel=1e-3)
+    # The planar estimate omits core and finite-angle effects. Check the
+    # error relative to the difference itself, not to the full moment.
     assert cn_near - cn_far == pytest.approx(cn_stagger, rel=0.01)
 
 
