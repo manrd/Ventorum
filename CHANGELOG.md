@@ -151,6 +151,7 @@ a minor version can change a public interface.
 - Add the repository root to the pytest search path so tests can import `validation` from another folder.
 - Probe XFOIL before the runner and agent integration tests. Report missing or unusable polars with the XFOIL output.
 - A ground-effect sweep refuses the 3D panel and Fourier solvers before it starts, with the same message as a single case (it returned NaN with the message in its errors).
+- The viscous lattice coupling projects each strip section at its control station with one chord scale. On swept wings with non-uniform spanwise spacing the vortex and the control point were projected at different span fractions, which added a false chordwise offset and changed the section slope (up to 0.64 per rad on a 45 deg swept cosine mesh). Unswept and uniform meshes do not change.
 - Use both mesh changes for numerical error bars above the formal order of
   two. Give no interval when the three mesh values oscillate.
 - Use 400 odd terms in Glauert's monoplane reference to resolve the printed
