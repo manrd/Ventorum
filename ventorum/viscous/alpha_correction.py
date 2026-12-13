@@ -2193,6 +2193,11 @@ def solve_viscous(
         pressure solution. Apply only the quarter-chord moment increment
         at the inviscid effective angle [rad]. Skip the lift iteration
         and the profile drag force. The Newton settings do not apply.
+        This is a published post-process that keeps the lift, not a
+        better pitch prediction: no improvement against reference data
+        is shown yet. A polar moment of zero counts as measured data, so
+        ``Cm0 = 0`` (the ``LinearAirfoil`` default) removes the inviscid
+        2D moment of a cambered section.
     max_iter : int
         Largest number of Newton iterations per condition.
     tol : float
@@ -2927,8 +2932,11 @@ class _PanelCoupling:
 
         Adapt Düssler and Palacios (2024, Eqs. 11, 12 and 15) to a
         thick wing. Invert the same-mesh lift curve in place of the
-        thin-airfoil line. Subtract the 2D inviscid moment already in
-        the pressure loads, as in the one-variable panel correction.
+        thin-airfoil line. Their Eq. 15 adds the full polar moment.
+        Here, subtract the 2D inviscid moment already in the pressure
+        loads, as in the one-variable panel correction. This
+        subtraction is a Ventorum step. No improvement against
+        reference data is shown yet.
         """
         from ventorum.solvers.panel3d import _ground_of, _section_moment
 
