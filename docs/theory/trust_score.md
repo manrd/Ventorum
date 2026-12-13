@@ -122,6 +122,34 @@ Limits. The indicators give a probable error, not a bound. The thresholds hold f
 | Maximum reduced frequency `k > 1.0` (`MAX_VERIFIED_K`) | note (in `trust_notes`) | Reduced frequencies above 1.0 lie outside the verified range of the test suite. |
 | Discrete wake length `wake_chords < 5.0` (`MIN_TRUST_WAKE_CHORDS`) | note (in `trust_notes`) | Although the closed-form 3D far-wake tail closes the wake beyond the discrete rows, a discrete wake shorter than 5 chords increases near-wake discretisation error. |
 
+## Stall in unsteady load histories
+
+The time, indicial and free-flight solvers apply the leading-edge pressure
+lag of [J. G. Leishman and T. S. Beddoes (1989)](https://doi.org/10.4050/JAHS.34.3.3).
+For each strip, the input is the potential normal force. It includes
+the circulatory and apparent-mass loads. The solver divides this force by
+the local dynamic pressure and strip area. It then applies a first-order
+lag with the NACA 0012 time constant $T_p=1.7$ in semichord times.
+See the [time-domain equations](unsteady_time_domain.md#pressure-lag-for-the-stall-check).
+
+The steady section rules use the lagged coefficient in place of section
+lift. They reconstruct the equivalent angle with the same local slope
+as the steady check. They use the static polar limits for each sign.
+Where a limit is absent, the fixed limits apply. These are lift limits.
+Leishman and Beddoes compare the lagged normal force with the critical
+normal force of the section. At positive incidence the normal force is
+not less than the lift, so this check is slightly conservative. The check
+omits strips at unresolved open slits and reports the omission. The worst accepted
+sample can lower the mean-state rating. The check uses the perturbed
+indicial history before baseline subtraction and step normalisation.
+
+The reported `strip_cl` projects the force on the mean lift axis and uses
+the nominal dynamic pressure. A steady headwind at fixed incidence raises
+both the force and the local dynamic pressure. The local coefficient can
+therefore stay below stall while `strip_cl` exceeds a limit. A short pulse
+can also end before the pressure reaches the limit. In these cases a
+trust note explains the difference. The check does not change any load.
+
 ## Planned error-bar layers
 
 A calibrated error bar is planned for the force and moment coefficients. It is built in layers, so that each result gets the layers that the available data support, and each layer states its status:

@@ -602,6 +602,50 @@ def test_steady_check_exact_equivalence_deflected_flap(monkeypatch, h_over_c):
     assert rel <= 1e-10
 
 
+def test_steady_equivalence_at_a_sealed_join(monkeypatch):
+    """Compare circulation [m^2/s] when the strip and edge hinges differ."""
+    ac = _planar_rect_wing(n_panels=5)
+    ac.surfaces[0].controls = [
+        vt.ControlSurface("flap", 0.0, 0.5, 0.5, np.radians(5.0)),
+        vt.ControlSurface("aileron", 0.5, 1.0, 0.875, symmetric=False),
+    ]
+    st = vt.SolverSettings(n_panels=5, n_chord=8, spacing="uniform", chord_spacing="uniform")
+    monkeypatch.setattr(lattice_mod, "CORE_RADIUS_FRACTION", 0.0)
+    lat = build_lattice(ac, st, n_chord=8, chord_spacing="uniform")
+    cond = vt.FlightCondition(V_inf=20.0, alpha=np.radians(3.0))
+    wd = freestream_direction(cond.alpha, cond.beta)
+    steady, _ = solve_vlm(lat, cond, use_symmetry=False, wake_dir=wd, ref_point=ac.ref_point)
+    _, rings = _solve_steady_rings(lat, cond, wake_dir=wd, ref_point=ac.ref_point,
+                                   te_extension_fraction=0.0, rc=0.0)
+    np.testing.assert_allclose(rings, steady, rtol=1e-12, atol=1e-12)
+
+
+def test_sealed_return_leg_uses_the_next_panel_core():
+    """The aft copy of a horseshoe must use its own core radius [m]."""
+    ac = _planar_rect_wing(n_panels=6)
+    ac.surfaces[0].controls = [
+        vt.ControlSurface("flap", 0.0, 0.5, 0.5, np.radians(0.5)),
+        vt.ControlSurface("aileron", 0.5, 1.0, 0.875, symmetric=False),
+    ]
+    settings = vt.SolverSettings(n_panels=6, n_chord=6, spacing="uniform", chord_spacing="uniform")
+    lat = build_lattice(ac, settings, n_chord=6, chord_spacing="uniform")
+    rings = build_ring_lattice(lat, te_extension_fraction=0.0)
+    # On the strip beside the join, the penultimate ring returns along
+    # the last horseshoe. Both copies of that path must cancel.
+    last = rings.te_indices[9]
+    p = last - 1
+    assert lat.rc[p] != lat.rc[last]
+    single = _steady_ring_influence(rings, rc=lat.rc[p])
+    actual = _steady_ring_influence(rings)
+    paired = _steady_ring_influence(rings, rc=np.broadcast_to(lat.rc, actual.shape))
+    np.testing.assert_allclose(paired, actual, rtol=1e-12, atol=1e-14)
+    # Column p contains no wake. Split off its closed return ring.
+    paths = rings.corners[last:last + 1]
+    correction = (VR.ring_normal_influence(rings.cp, rings.normal_bc, paths, lat.rc[p])
+                  - VR.ring_normal_influence(rings.cp, rings.normal_bc, paths, lat.rc[last]))
+    np.testing.assert_allclose(actual[:, p], single[:, p] + correction[:, 0], rtol=1e-12, atol=1e-14)
+
+
 def test_steady_check_exact_equivalence_cambered_with_flap(monkeypatch):
     """Cambered NACA 4412 wing with 20 deg deflected flap (n_chord = 8): rings equal VLM to <= 1e-10."""
     with warnings.catch_warnings():
