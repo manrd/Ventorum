@@ -54,6 +54,7 @@ from ventorum.solvers import (  # noqa: F401
     LinearLLTSolver,
     NonlinearLLTSolver,
 )
+from ventorum.solvers.vlm_settings import VLMSettings  # noqa: F401
 from ventorum.solvers.trimming import (  # noqa: F401
     TrimResult,
     trim,

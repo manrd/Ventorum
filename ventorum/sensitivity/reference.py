@@ -1083,7 +1083,15 @@ class TorchReference:
                 # Differentiate the section solve even at zero feedback.
                 # Each independent row acts on its own strip only. The
                 # mirror and ground images already contribute to A.
-                rows = correction_rows(a, bv, cp, n_bc, frac, chord, cdir, normal, a0, torch)
+                if mach_active:
+                    # Stretched section with the incompressible target, as in
+                    # ventorum.solvers.core.assemble_vlm.
+                    from ventorum.aero.section_slope import stretched_rows
+
+                    rows = stretched_rows(a, bv, cp, n_bc, frac, chord, cdir, normal, a0, torch, _to_s, _n_eff,
+                                          torch.stack((beta_pg * beta_pg, one_pg, one_pg)))
+                else:
+                    rows = correction_rows(a, bv, cp, n_bc, frac, chord, cdir, normal, a0, torch)
                 delta = rows.reshape(-1)[b["unknown_panels"]]
                 columns = col.reshape(n_s, n_chord)[b["strip_of_unknown"]]
                 A = A.scatter_add(1, columns, delta[:, None].expand_as(columns))

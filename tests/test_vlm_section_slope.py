@@ -292,3 +292,173 @@ def test_gpu_fixed_solve(backend, precision):
         gpu.set_device(old[0])
         gpu.set_precision(old[1])
         gpu.set_kernel_backend(old[2])
+
+
+def _plain(ratio, semi=4.0):
+    """Use a flat rectangular wing of chord 1 m and semi-span *semi* [m]."""
+    af = vt.LinearAirfoil(a0=TAU * ratio)
+    wing = vt.LiftingSurface(name="wing", semi_span=semi,
+                             sections=[vt.WingSection(y_frac=i, chord=1.0, airfoil=af) for i in (0, 1)])
+    return vt.Aircraft(surfaces=[wing], ref_point=np.array([0.25, 0.0, 0.0]))
+
+
+def test_feedback_margin_values():
+    """The margin is the smallest |1 + mu|. Refuse below 0.1, also without a crossing."""
+    assert check_ground(-np.eye(4), np.full((2, 2), 0.3)) == pytest.approx(0.4, rel=1e-12)
+    with pytest.raises(ValidityError, match="nearly singular"):
+        check_ground(-np.eye(4), np.full((2, 2), 0.46))
+
+
+@pytest.mark.parametrize("symmetric", [True, False])
+def test_ground_margin_rule(symmetric):
+    """Refuse an amplification above 10, warn from 2 to 10, and keep the lower slopes quiet."""
+    from ventorum.aero.section_slope import WARN_MARGIN, margin_key
+    from ventorum.core.trust import SECTION_FEEDBACK_PENALTY
+
+    flow = replace(FLOW, alpha=0.02, h=0.05)
+    st = _settings(n=16, span=16, use_symmetry=symmetric)
+    with pytest.raises(ValidityError, match="nearly singular"):
+        SOLVER.solve(_plain(1.3), flow, st)
+    warned = SOLVER.solve(_plain(1.2), flow, st)
+    margin = warned.details["section_feedback_margin"]
+    assert 0.1 <= margin < WARN_MARGIN
+    trust = warned.totals.trust
+    assert trust.factors["section_slope_feedback"] == SECTION_FEEDBACK_PENALTY
+    assert trust.rating in ("MODERATE", "LOW", "UNRELIABLE")
+    assert any(f"{1 / margin:.3g}" in w for w in trust.warnings)
+    # The assembly keeps the margin. The result does not assemble again.
+    lat = warned.details["lattice"]
+    ground = warned.details["ground"]
+    assert lat.geom_cache["section_feedback_margin"][margin_key(ground.normal, ground.offset)] == margin
+    for ratio in (0.8, 1.0):
+        quiet = SOLVER.solve(_plain(ratio), flow, st)
+        assert quiet.details["section_feedback_margin"] >= WARN_MARGIN
+        assert "section_slope_feedback" not in quiet.totals.trust.factors
+        assert not any("feedback" in w for w in quiet.totals.trust.warnings)
+    free = SOLVER.solve(_plain(1.2), replace(flow, h=None), st)
+    assert "section_feedback_margin" not in free.details
+
+
+@pytest.mark.gpu
+def test_gpu_ground_margin_rule():
+    if not gpu.available():
+        pytest.skip("GPU unavailable")
+    old = gpu.get_device(), gpu._precision
+    flow = replace(FLOW, alpha=0.02, h=0.05)
+    st = _settings(n=16, span=16)
+    try:
+        gpu.set_precision("float64")
+        gpu.set_device("cpu")
+        ref = SOLVER.solve(_plain(1.2), flow, st).details["section_feedback_margin"]
+        gpu.set_device("gpu")
+        got = SOLVER.solve(_plain(1.2), flow, st)
+        assert got.details["device"] == "gpu"
+        assert got.details["section_feedback_margin"] == pytest.approx(ref, rel=1e-9)
+        assert "section_slope_feedback" in got.totals.trust.factors
+        with pytest.raises(ValidityError, match="nearly singular"):
+            SOLVER.solve(_plain(1.3), flow, st)
+    finally:
+        gpu.set_device(old[0])
+        gpu.set_precision(old[1])
+
+
+def _slope_ratio(ratio, mach):
+    """Extrapolate the slope in 1/AR and divide it by r 2 pi / beta [-]."""
+    st = _settings(n=8, span=30)
+    slopes = []
+    for semi in (100.0, 200.0):
+        flow = vt.FlightCondition(V_inf=max(30.0, 340.29 * mach), alpha=0.02, mach=mach)
+        slopes.append(SOLVER.solve(_plain(ratio, semi), flow, st).totals.CL / 0.02)
+    return (2 * slopes[1] - slopes[0]) / (TAU * ratio / np.sqrt(1 - mach * mach))
+
+
+@pytest.mark.parametrize("ratio", [0.8, 1.0, 1.2])
+def test_stretched_section_slope(ratio):
+    """The stretched section gives a0 / beta with the same error as in incompressible flow."""
+    old = gpu.get_device()
+    try:
+        gpu.set_device("cpu")
+        low, high = _slope_ratio(ratio, 0.0), _slope_ratio(ratio, 0.6)
+    finally:
+        gpu.set_device(old)
+    assert abs(low - 1) < 3e-3
+    assert abs(high - 1) < 3e-3
+    assert abs(high - low) < 1e-3
+
+
+@pytest.mark.gpu
+def test_gpu_stretched_section():
+    if not gpu.available():
+        pytest.skip("GPU unavailable")
+    old = gpu.get_device(), gpu._precision
+    ac = _wing(1.2, arc=True, sweep=0.3, taper=0.5)
+    flow = replace(FLOW, V_inf=204.0, mach=0.6)
+    st = _settings(n=4)
+    try:
+        gpu.set_precision("float64")
+        gpu.set_device("cpu")
+        ref = SOLVER.solve(ac, flow, st)
+        gpu.set_device("gpu")
+        got = SOLVER.solve(ac, flow, st)
+        assert got.details["device"] == "gpu"
+        _compare(got, ref, 1e-12)
+    finally:
+        gpu.set_device(old[0])
+        gpu.set_precision(old[1])
+
+
+def test_stretched_gradients():
+    """The adjoint differentiates the stretched section, also with respect to the Mach number."""
+    old = gpu.get_device(), gpu._precision
+    try:
+        gpu.set_device("cpu")
+        gpu.set_precision("float64")
+        ac = _wing(1.2, sweep=0.3, taper=0.6)
+        flow = replace(FLOW, V_inf=170.0, alpha=0.05, mach=0.5)
+        report = vt.check_gradients(ac, flow, _settings(n=4, span=4), outputs=("CL", "Cm", "CDi"),
+                                    wrt=("alpha", "mach", "sections", "nodes"))
+    finally:
+        gpu.set_device(old[0])
+        gpu.set_precision(old[1])
+    assert report["pass"], report["reasons"]
+    assert report["details"]["CL:sections.wing[0].a0"]["compared"]
+
+
+def test_transform_keeps_fixed_points():
+    """A rigid pitch of the fixed lattice equals the original lattice at a higher angle."""
+    from ventorum.geometry import transform_lattice
+    from ventorum.geometry.transform import rotation_matrix
+
+    ac = _wing(1.3, arc=True, sweep=0.3, taper=0.5)
+    ac.compute_reference_values()
+    st = _settings(n=4)
+    lat = SOLVER.build(ac, st, FLOW)
+    turn = 0.04
+    moved = transform_lattice(lat, rotation=rotation_matrix(pitch=turn), about=ac.ref_point)
+    assert moved.fixed_control_points
+    refs = (ac.S_ref, ac.b_ref, ac.c_ref)
+    got = SOLVER.solve_lattice(moved, FLOW, st, *refs, ref_point=ac.ref_point)
+    ref = SOLVER.solve_lattice(lat, replace(FLOW, alpha=FLOW.alpha + turn), st, *refs, ref_point=ac.ref_point)
+    # The rotation of the points adds round-off only.
+    _compare(got, ref, 1e-9)
+    dropped = replace(moved, fixed_control_points=False)
+    assert not np.isclose(SOLVER.solve_lattice(dropped, FLOW, st, *refs, ref_point=ac.ref_point).totals.CL,
+                          ref.totals.CL, rtol=1e-3)
+
+
+def test_one_row_note_and_echo():
+    """A one-row lattice keeps the shift. The note and the echo say so."""
+    from ventorum.solvers.lattice_base import FIXED_POINTS_ONE_ROW_NOTE
+
+    st = parse_settings({"fixed_control_points": True, "n_panels": 6, "n_chord": 1})
+    with pytest.warns(RuntimeWarning, match="n_chord > 1"):
+        result = SOLVER.solve(_wing(1.2), FLOW, st)
+    assert FIXED_POINTS_ONE_ROW_NOTE in result.details["notes"]
+    assert settings_payload(st, result)["fixed_control_points"] is False
+    multi = SOLVER.solve(_wing(1.2), FLOW, replace(st, n_chord=4))
+    assert FIXED_POINTS_ONE_ROW_NOTE not in multi.details["notes"]
+    assert settings_payload(st, multi)["fixed_control_points"] is True
+
+
+def test_top_level_export():
+    assert vt.VLMSettings is VLMSettings

@@ -267,6 +267,11 @@ PANEL3D_STEEP_ROOT_CONVERGENCE_NOTE = (
 
 #: Penalty for non-unique post-stall solution branches in viscous coupling.
 POST_STALL_BRANCH_PENALTY = 0.35
+#: Cap penalty of a vortex lattice with fixed control points whose strip
+#: incidence feedback amplifies a mode by 2 to 10 in ground effect (see
+#: :mod:`ventorum.aero.section_slope`). The same size as the post-stall
+#: branch penalty: the result is at most MODERATE. It is not calibrated.
+SECTION_FEEDBACK_PENALTY = 0.35
 
 #: Round-off allowance of a total drag coefficient [-]: a total drag (``CD_total``, or ``CDi``
 #: when there is no profile drag) or a total profile drag ``CDp`` below ``-NEGATIVE_DRAG_TOLERANCE``
@@ -2730,6 +2735,7 @@ def evaluate_aerodynamic_trust(
     kutta: str | None = None,
     kutta_residual: float | None = None,
     local_speed_max: float | None = None,
+    section_feedback_margin: float | None = None,
 ) -> TrustScore:
     """Evaluate the validity of a solution.
 
@@ -2870,6 +2876,14 @@ def evaluate_aerodynamic_trust(
         3D panel method only: the largest jump of Cp between the upper and
         the lower trailing-edge panels [-] (``PanelResult.kutta_residual``),
         given in the Morino note.
+    section_feedback_margin : float or None, optional
+        Vortex lattice with fixed control points in ground effect only: the
+        smallest ``|1 + mu|`` of the strip incidence feedback [-] (see
+        :func:`ventorum.aero.section_slope.check_feedback`). Below
+        ``WARN_MARGIN`` (0.5) of that module, the result gets the penalty
+        ``section_slope_feedback`` (:data:`SECTION_FEEDBACK_PENALTY`, a
+        cap rule that is not calibrated) and a warning that gives the
+        amplification ``1 / margin``. None gives no check.
 
     Notes
     -----
@@ -2925,6 +2939,7 @@ def evaluate_aerodynamic_trust(
         kutta=kutta,
         kutta_residual=kutta_residual,
         local_speed_max=local_speed_max,
+        section_feedback_margin=section_feedback_margin,
     )
 
 
@@ -2968,6 +2983,7 @@ def _evaluate_aerodynamic_trust_case(
     kutta: str | None = None,
     kutta_residual: float | None = None,
     local_speed_max: float | None = None,
+    section_feedback_margin: float | None = None,
     _batch_context: dict | None = None,
 ) -> TrustScore:
     """Evaluate one case with optional values from the batch preparation."""
@@ -3234,6 +3250,14 @@ def _evaluate_aerodynamic_trust_case(
         )
         recommendations.append("Treat post-stall aerodynamic forces with caution; compare both solution branches.")
     penalties["post_stall_branch"] = branch_pen
+
+    # 8c. Fixed control points near the ground pole of the section feedback -------------------
+    if section_feedback_margin is not None:
+        from ventorum.aero.section_slope import WARN_MARGIN, feedback_warning
+
+        if float(section_feedback_margin) < WARN_MARGIN:
+            penalties["section_slope_feedback"] = SECTION_FEEDBACK_PENALTY
+            warnings.append(feedback_warning(float(section_feedback_margin)))
 
     # 9. Calibrated error model -------------------------------------------------------------
     cap_penalty = min(1.0, sum(penalties.values()))

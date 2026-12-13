@@ -1269,11 +1269,17 @@ def influence_matrix(
     targets: Targets | None = None,
     cache: dict | None = None,
     cache_key: object = None,
+    *,
+    ground: bool = False,
+    margin: dict | None = None,
 ) -> np.ndarray:
     """Assemble the normal-velocity matrix and any local VLM boundary terms.
 
     Add the section correction once after the backend folds its sources.
-    The fixed kernel cache contains only physical influences.
+    The fixed kernel cache contains only physical influences. Set *ground*
+    when the second half of *hs* holds the ground images of the first half.
+    Then the section correction is checked, and *margin*, if given, gets
+    the smallest feedback margin [-] under the key ``"margin"``.
     """
     matrix = _normal_matrix(P, normals, hs, n_unknowns, targets, cache, cache_key)
     if targets is None or targets.section is None or P.shape[0] != n_unknowns:
@@ -1283,8 +1289,8 @@ def influence_matrix(
     all_rows, panels = targets.section
     nc = all_rows.shape[1]
     rows = all_rows.reshape(-1)[panels].reshape(-1, nc)
-    if hs.n == 2 * all_rows.size:
-        check_ground(matrix, rows)
+    if ground:
+        value = check_ground(matrix, rows)
         if n_unknowns < all_rows.size:
             # With symmetry the first solve sees only the even modes.
             # Reverse the other half and its images to test the odd modes.
@@ -1292,7 +1298,9 @@ def influence_matrix(
             signs[panels] *= -1
             signs[panels + all_rows.size] *= -1
             odd = _normal_matrix(P, normals, replace(hs, sign=signs), n_unknowns, targets)
-            check_ground(odd, rows)
+            value = min(value, check_ground(odd, rows))
+        if margin is not None:
+            margin["margin"] = value
     ids = np.arange(n_unknowns).reshape(-1, nc)
     matrix[ids[:, :, None], ids[:, None, :]] += rows[:, :, None]
     return matrix
