@@ -95,15 +95,6 @@ from ventorum.utils.vec import cross3
 CLAF_MIN = 0.2
 CLAF_MAX = 2.0
 
-#: Window of a moved hinge node [-]. In chordwise control mode, the lattice
-#: node nearest to the hinge moves onto the hinge only when the two panels
-#: next to it then have between HINGE_PANEL_MIN_FACTOR and
-#: HINGE_PANEL_MAX_FACTOR times their initial lengths. Otherwise the hinge
-#: snaps to the nearest node and a warning gives the effective hinge. These
-#: factors are a code setting with no published source or study.
-HINGE_PANEL_MIN_FACTOR = 0.5
-HINGE_PANEL_MAX_FACTOR = 1.25
-
 # Core radius of a horseshoe as a fraction of the smaller panel dimension
 # (strip width or chordwise panel length). The nearest control point is half
 # a panel dimension away, so the velocity there changes by about 4e-4 of its
@@ -617,11 +608,8 @@ class VortexLattice:
     # lattice cache hands out, so they are computed once per geometry.
     geom_cache: dict = field(default_factory=dict, repr=False, compare=False)
     control_info: list[dict] = field(default_factory=list)
-    # Warnings that build_lattice issues about the mesh (a hinge that snaps
-    # to a node, a hinge that moves a node of a cambered strip, a mean line
-    # that does not match the polar alpha_L0, a section shape that the
-    # lifting line does not use). The lattice
-    # cache issues them again when it returns a cached lattice, and the
+    # Warnings about the mesh, the mean line and the section polar.
+    # The cache issues them again when it returns a cached lattice. The
     # solvers give them to the trust score as notes.
     mesh_warnings: list[str] = field(default_factory=list)
     geometric_camber: np.ndarray | None = None
@@ -1275,9 +1263,25 @@ def _surface_mesh_eta(
 #: Hinge fractions [-] closer than this are one hinge on a shared strip.
 _SAME_HINGE_TOL = 1e-9
 
-#: Largest chordwise panel count [-] that the shared-hinge advice searches.
-_SHARED_HINGE_MAX_CHORD = 200
+#: Smallest distance between two hinge stations on one chord grid, as a
+#: fraction of the base panel length at the stations [-]. A strip that
+#: needs closer rows is refused. This is a code setting with no published
+#: source.
+HINGE_MIN_SPACING_FRACTION = 0.25
 
+#: Smallest fitted panel length, as a fraction of its base length [-],
+#: without a mesh warning. This is a code setting with no published source.
+FITTED_PANEL_MIN_FRACTION = 0.25
+
+#: Largest length ratio of one panel row on two adjacent strips [-] without
+#: a mesh warning. This is a code setting with no published source.
+FITTED_SPAN_RATIO_MAX = 4.0
+
+#: Largest fitted panel length, as a fraction of the longest base panel
+#: [-], without a warning in ground effect. The ground clearance rule sets
+#: the chordwise count from the base grid. This is a code setting with no
+#: published source.
+FITTED_GROUND_PANEL_MAX = 1.25
 
 #: Tolerance [-] in span fraction of the control strip selection of
 #: :func:`_collapsed_control_gap_notes`.
@@ -1431,98 +1435,358 @@ def _chordwise_fractions(n_chord: int, chord_spacing: str) -> np.ndarray:
     return np.linspace(0.0, 1.0, n_chord + 1)
 
 
-#: Chordwise stations [-] that test whether a mean line has camber.
-_CAMBER_PROBE = np.linspace(0.0, 1.0, 21)
+def _distinct_hinges(hinges: Sequence[float]) -> list[float]:
+    """Return sorted hinge fractions [-]. Treat round-off as one station."""
+    stations = []
+    for h in sorted(hinges):
+        if not stations or h - stations[-1] > _SAME_HINGE_TOL:
+            stations.append(h)
+    return stations
 
 
-def _hinge_node(xi: np.ndarray, hinge_x_c: float) -> tuple[int, bool]:
-    """Return the chordwise node nearest to a hinge and if it can move there.
+def _fit_hinges(
+    xi: np.ndarray, hinges: Sequence[float], chord_spacing: str, *, clean_edge: bool = False,
+) -> np.ndarray:
+    """Map the base grid [-] between successive fixed chord fractions [-].
 
-    Parameters
-    ----------
-    xi : np.ndarray
-        Chordwise node fractions from 0 to 1 [-].
-    hinge_x_c : float
-        Hinge position as a fraction of the chord [-].
-
-    Returns
-    -------
-    tuple of (int, bool)
-        Index of the interior node nearest to the hinge, and True when the
-        node can move onto the hinge inside the window of
-        ``HINGE_PANEL_MIN_FACTOR`` and ``HINGE_PANEL_MAX_FACTOR``.
+    Assign the closest matches first. Reserve one panel for each
+    interval still to fit. Linear scaling keeps all panel length ratios
+    within an interval, including the cosine end clustering.
     """
-    n_chord = len(xi) - 1
-    k_hinge = 1 + int(np.argmin(np.abs(xi[1:n_chord] - hinge_x_c)))
-    len_before_old = xi[k_hinge] - xi[k_hinge - 1]
-    len_after_old = xi[k_hinge + 1] - xi[k_hinge]
-    len_before_new = hinge_x_c - xi[k_hinge - 1]
-    len_after_new = xi[k_hinge + 1] - hinge_x_c
-    tol = 1e-12
-    lo, hi = HINGE_PANEL_MIN_FACTOR, HINGE_PANEL_MAX_FACTOR
-    fits = (lo * len_before_old - tol <= len_before_new <= hi * len_before_old + tol and
-            lo * len_after_old - tol <= len_after_new <= hi * len_after_old + tol)
-    return k_hinge, bool(fits)
+    n = len(xi) - 1
+    if clean_edge and len(hinges) == 1:
+        # Retain the other rows where the flap meets an unfitted strip.
+        # This changes only two bound points on their common leg chain.
+        grid = xi.copy()
+        grid[1 + np.argmin(abs(xi[1:-1] - hinges[0]))] = hinges[0]
+        return grid
+    target = np.array([0.0, *hinges, 1.0])
+    indices = [0] * len(target)
+    indices[-1] = n
+    fixed = [0, len(target) - 1]
+    for j in sorted(range(1, len(target) - 1), key=lambda k: np.min(abs(xi[1:-1] - target[k]))):
+        slot = bisect.bisect_left(fixed, j)
+        left, right = fixed[slot - 1], fixed[slot]
+        first = indices[left] + (j - left)
+        stop = indices[right] - (right - j) + 1
+        indices[j] = first + int(np.argmin(abs(xi[first:stop] - target[j])))
+        if (len(hinges) == 1 and chord_spacing in ("cosine", "full-cosine")
+                and xi[indices[j]] - target[j] > _SAME_HINGE_TOL and indices[j] > first):
+            # Keep the panel that straddles the hinge on the flap.
+            # The cosine grid has its widest panels near mid-chord.
+            indices[j] -= 1
+        fixed.insert(slot, j)
+    anchors = xi[indices]
+    if np.array_equal(anchors, target):
+        return xi
+    # If only the last bits differ, keep the other nodes bit for bit.
+    grid = xi.copy() if np.max(abs(anchors - target)) <= _SAME_HINGE_TOL else np.interp(xi, anchors, target)
+    grid[indices] = target
+    return grid
 
 
-def _hinge_chord_counts(hinge_x_c: float, n_chord: int, chord_spacing: str, n_max: int = 3) -> list[int]:
-    """Return chordwise panel counts near *n_chord* that can hold a hinge node.
+def _blend_last_row(
+    grids: list[np.ndarray], start: int, required: list[list[float]], eta: np.ndarray, xi: np.ndarray,
+) -> None:
+    """Restore the trailing panel length away from a one-panel flap.
 
-    Parameters
-    ----------
-    hinge_x_c : float
-        Hinge position as a fraction of the chord [-].
-    n_chord : int
-        Present chordwise panel count.
-    chord_spacing : str
-        Chordwise panel distribution.
-    n_max : int, optional
-        Largest number of counts to return.
-
-    Returns
-    -------
-    list of int
-        Counts between 2 and ``max(4 * n_chord, 100)`` for which a lattice node can
-        move onto the hinge. They are the counts nearest to *n_chord*, in
-        increasing order.
+    Its length sets the ring closure offset. Keep the common grid on
+    both sides of the seal. On the other strips, return the last free
+    row to the base grid with zero end slopes in the span direction.
     """
+    grid = grids[start]
+    if xi[-2] - grid[-3] <= _SAME_HINGE_TOL or grid[-2] == xi[-2]:
+        return
+    free = [max(row) < grid[-2] - _SAME_HINGE_TOL for row in required]
+    bounds = np.flatnonzero(np.diff(np.r_[False, free, False]))
+    for i, j in bounds.reshape(-1, 2):
+        centres = 0.5 * (eta[i:j] + eta[i + 1:j + 1])
+        distance = centres - centres[0] if i > 0 else centres[-1] - centres
+        if i > 0 and j < len(free):
+            distance = np.minimum(distance, centres[-1] - centres)
+        span = np.max(distance)
+        if span <= 0.0:
+            continue
+        t = distance / span
+        for k, weight in enumerate(t**2 * (3.0 - 2.0 * t), start + i):
+            row = grid.copy()
+            row[-2] = grid[-2] + weight * (xi[-2] - grid[-2])
+            grids[k] = row
+
+
+def _base_panel(xi: np.ndarray, x: float) -> float:
+    """Return the length [-] of the base panel that contains the chord fraction *x* [-]."""
+    k = int(np.clip(np.searchsorted(xi, x, side="right") - 1, 0, len(xi) - 2))
+    return float(xi[k + 1] - xi[k])
+
+
+def _close_stations(xi: np.ndarray, a: float, b: float) -> bool:
+    """Return True when two chord fractions [-] are too close for two rows."""
+    return abs(b - a) < HINGE_MIN_SPACING_FRACTION * _base_panel(xi, min(a, b))
+
+
+def _hinge_requirements(
+    controls: Sequence[ControlSurface],
+    lines: list[_MeanLine | None],
+    sections: list[WingSection],
+    node_eta: np.ndarray,
+    flap_hinges: list[float | None],
+) -> list[list[float]]:
+    """Return the hinge fractions [-] that each strip must have as a row."""
+    lo = np.minimum(abs(node_eta[:-1]), abs(node_eta[1:]))
+    hi = np.maximum(abs(node_eta[:-1]), abs(node_eta[1:]))
+    required = [[] if h is None else [h] for h in flap_hinges]
+    for c in controls:
+        # A control can cover only part of a strip at a section break.
+        overlap = np.minimum(hi, c.eta_end) - np.maximum(lo, c.eta_start)
+        for k in np.flatnonzero(overlap > 1e-12):
+            required[k].append(float(c.hinge_x_c))
+    for j, line in enumerate(lines):
+        if line is None or line.hinge_x_c is None:
+            continue
+        a = sections[max(j - 1, 0)].y_frac
+        b = sections[min(j + 1, len(lines) - 1)].y_frac
+        for k in np.flatnonzero((hi > a) & (lo < b)):
+            required[k].append(line.hinge_x_c)
+    return required
+
+
+def _hinge_groups(xi: np.ndarray, required: list[list[float]], clean: bool) -> list[tuple[int, int, bool, bool]]:
+    """Return the connected sets of strips with hinges.
+
+    Each item is ``(start, end, common, clean_edge)``. A set uses one
+    common grid only when it does not meet a strip with another grid, or
+    when it has one hinge. Otherwise each strip fits its own hinges, so
+    that its legs can share nodes with the legs of its neighbours.
+    """
+    n = len(xi) - 1
+    count = len(required)
+    active = np.array([bool(row) for row in required])
     out = []
-    for n in sorted(range(2, max(4 * n_chord, 100) + 1), key=lambda m: (abs(m - n_chord), m)):
-        if _hinge_node(_chordwise_fractions(n, chord_spacing), hinge_x_c)[1]:
-            out.append(n)
-            if len(out) >= n_max:
-                break
-    return sorted(out)
+    for start, end in np.flatnonzero(np.diff(np.r_[False, active, False])).reshape(-1, 2):
+        hinges = _distinct_hinges([h for row in required[start:end] for h in row])
+        clean_edge = clean or start > 0 or end < count
+        common = len(hinges) < n and not (clean_edge and len(hinges) > 1)
+        if common and _close_pair(xi, hinges) is not None:
+            # Two strips of the set need rows that are too close. Fit each
+            # strip on its own. A strip that needs both rows is refused.
+            common = False
+        out.append((int(start), int(end), common, clean_edge))
+    return out
 
 
-def _exact_hinge_counts(hinge_x_c: float, n_chord: int, chord_spacing: str, n_max: int = 3) -> list[int]:
-    """Return chordwise panel counts near *n_chord* that have a node at the hinge without a move.
+#: Largest chordwise count [-] that the advice for two close hinges searches.
+_CLOSE_HINGE_MAX_CHORD = 10000
+
+
+def _close_pair(xi: np.ndarray, stations: Sequence[float]) -> tuple[float, float] | None:
+    """Return the first two hinge stations [-] that are too close for two rows, or None."""
+    s = _distinct_hinges(stations)
+    for a, b in zip(s[:-1], s[1:]):
+        if _close_stations(xi, a, b):
+            return a, b
+    return None
+
+
+def _resolving_count(stations: Sequence[float], n_chord: int, chord_spacing: str) -> int | None:
+    """Return the smallest chordwise count above *n_chord* that gives each station its own row."""
+    s = _distinct_hinges(stations)
+    for m in range(n_chord + 1, _CLOSE_HINGE_MAX_CHORD + 1):
+        if len(s) < m and _close_pair(_chordwise_fractions(m, chord_spacing), s) is None:
+            return m
+    return None
+
+
+def _far_seals(xi: np.ndarray, seals: Sequence[float], hinges: Sequence[float]) -> list[float]:
+    """Return the seal hinge fractions [-] that are not too close to a hinge row."""
+    return [e for e in seals if not any(_close_stations(xi, e, h) for h in hinges)]
+
+
+def _grid_notes(name: str, xi: np.ndarray, grids: list[np.ndarray]) -> list[str]:
+    """Return mesh warnings for short fitted panels and spanwise length jumps."""
+    if len(xi) < 3 or not grids:
+        return []
+    d = np.diff(np.asarray(grids), axis=1)
+    notes = []
+    shortest = float(np.min(d / np.diff(xi)))
+    if shortest < FITTED_PANEL_MIN_FRACTION:
+        notes.append(f"[{name}] A fitted chord panel has {shortest:.3g} times its base length "
+                     f"(n_chord = {len(xi) - 1}). A hinge is near a base panel edge, the leading edge "
+                     "or the trailing edge. Check the result with another n_chord.")
+    if len(d) > 1:
+        ratio = float(np.max(np.maximum(d[1:] / d[:-1], d[:-1] / d[1:])))
+        if ratio > FITTED_SPAN_RATIO_MAX:
+            notes.append(f"[{name}] One chord panel row changes its length by a factor of {ratio:.3g} "
+                         f"between adjacent strips (n_chord = {len(xi) - 1}). Check the result with "
+                         "another n_chord.")
+    return notes
+
+
+def _hinge_grids(
+    xi: np.ndarray,
+    surf: LiftingSurface,
+    controls: Sequence[ControlSurface],
+    lines: list[_MeanLine | None],
+    node_eta: np.ndarray,
+    flap_hinges: list[float | None],
+    edge_hinge: np.ndarray,
+    mesh_warnings: list[str],
+    chord_spacing: str,
+    joined_end: bool = False,
+) -> list[np.ndarray]:
+    """Fit the chord grids of the strips of one surface.
+
+    Keep a common grid through each connected set of flap strips that
+    does not meet a strip with another grid. The section interpolation
+    at fixed x/c blends two mean lines. Keep the stored hinge of each
+    contributing line, also at zero deflection. Where a set meets a clean
+    strip or the end of a joined surface, move one node per hinge, so that
+    the legs of both strips can share nodes.
+    """
+    n = len(xi) - 1
+    count = len(flap_hinges)
+    grids = [xi] * count
+    shaped = any(line is not None and line.hinge_x_c is not None for line in lines)
+    if n < 2 or (not controls and not shaped):
+        return grids
+
+    # The joins can cover all the clean strips on a coarse span mesh.
+    # Use the same local fit when span refinement exposes those strips.
+    part_span = not shaped and sum(c.eta_end - c.eta_start for c in controls) < 1.0 - 1e-12
+    lo = np.minimum(abs(node_eta[:-1]), abs(node_eta[1:]))
+    hi = np.maximum(abs(node_eta[:-1]), abs(node_eta[1:]))
+    required = _hinge_requirements(controls, lines, _sorted_sections(surf), node_eta, flap_hinges)
+    for start, end, common, clean_edge in _hinge_groups(xi, required, part_span or joined_end):
+        hinges = _distinct_hinges([h for row in required[start:end] for h in row])
+        edges = edge_hinge[start:end]
+        if common:
+            # Preserve an aligned grid. The seal still turns each edge about
+            # its own fixed hinge. On a new grid include the seal stations.
+            aligned = all(np.min(abs(xi - h)) <= _SAME_HINGE_TOL for h in hinges)
+            with_seal = _distinct_hinges([*hinges, *_far_seals(xi, edges[np.isfinite(edges)], hinges)])
+            fit_seal = not aligned and len(hinges) < len(with_seal) < n
+            if fit_seal:
+                hinges = with_seal
+            elif not aligned and len(with_seal) >= n:
+                msg = (f"[{surf.name}] The common chord grid cannot fit the transition hinge. "
+                       f"The seal keeps its edge rotation. Use n_chord = {len(with_seal) + 1} or more.")
+                mesh_warnings.append(msg)
+                warnings.warn(msg, RuntimeWarning, stacklevel=3)
+            grid = _fit_hinges(xi, hinges, chord_spacing, clean_edge=clean_edge)
+            grids[start:end] = [grid] * (end - start)
+            if fit_seal and grid[-2] == hinges[-1]:
+                _blend_last_row(grids, start, required[start:end], node_eta[start:end + 1], xi)
+            continue
+
+        # A coarse grid can fit the local hinges even when it cannot
+        # carry all the stations of the connected set through every strip.
+        for k in range(start, end):
+            local = _distinct_hinges(required[k])
+            if len(local) >= n:
+                names = ", ".join(repr(c.name) for c in controls
+                                  if c.eta_end > lo[k] and c.eta_start < hi[k])
+                count_ = _resolving_count(local, n, chord_spacing)
+                raise InputError(
+                    f"[{surf.name}] Strip {k} with n_chord = {n} needs {len(local)} interior "
+                    f"hinge nodes for {names or 'the section shapes'}. Use n_chord = {count_ or len(local) + 1} "
+                    "or more to give each hinge its own node.")
+            pair = _close_pair(xi, local)
+            if pair is not None:
+                labels = []
+                for h in pair:
+                    names = [repr(c.name) for c in controls
+                             if float(c.hinge_x_c) == h and c.eta_end > lo[k] and c.eta_start < hi[k]]
+                    labels.append(f"x/c = {h:.6g} ({', '.join(names) or 'the section hinge'})")
+                count_ = _resolving_count(local, n, chord_spacing)
+                advice = (f"Use n_chord = {count_} or more ({chord_spacing} spacing) to give each hinge its own row, "
+                          "or move the hinges apart." if count_ is not None else
+                          f"No n_chord up to {_CLOSE_HINGE_MAX_CHORD} ({chord_spacing} spacing) gives each hinge "
+                          "its own row: give both the same hinge, or move the hinges apart.")
+                raise InputError(
+                    f"[{surf.name}] Strip {k} needs hinge rows at {labels[0]} and {labels[1]}. They are "
+                    f"closer than {HINGE_MIN_SPACING_FRACTION:g} times the local chord panel with n_chord = {n}. "
+                    + advice)
+            if clean_edge and len(local) == 1:
+                # Move one node, so that the legs of the neighbours share nodes.
+                grids[k] = _fit_hinges(xi, local, chord_spacing, clean_edge=True)
+                continue
+            seals = _far_seals(xi, edge_hinge[k, np.isfinite(edge_hinge[k])], local)
+            both = _distinct_hinges([*local, *seals])
+            if len(both) < n:
+                local = both
+            elif len(both) > len(local):
+                msg = (f"[{surf.name}] Strip {k} cannot fit the transition hinge on the chord grid. "
+                       f"The seal keeps its edge rotation. Use n_chord = {len(both) + 1} or more.")
+                mesh_warnings.append(msg)
+                warnings.warn(msg, RuntimeWarning, stacklevel=3)
+            grids[k] = _fit_hinges(xi, local, chord_spacing)
+    for msg in _grid_notes(surf.name, xi, grids):
+        mesh_warnings.append(msg)
+        warnings.warn(msg, RuntimeWarning, stacklevel=3)
+    return grids
+
+
+def fitted_panel_growth(lattice: VortexLattice, chord_spacing: str) -> float:
+    """Return the longest fitted chord panel over the longest base panel [-].
 
     Parameters
     ----------
-    hinge_x_c : float
-        Hinge position as a fraction of the chord [-].
-    n_chord : int
-        Present chordwise panel count.
+    lattice : VortexLattice
+        A lattice from :func:`build_lattice`.
     chord_spacing : str
-        Chordwise panel distribution.
-    n_max : int, optional
-        Largest number of counts to return.
+        Chordwise spacing of the base grid.
 
     Returns
     -------
-    list of int
-        Counts between 2 and ``max(4 * n_chord, 100)`` with a node within
-        1e-9 chord of the hinge, the counts nearest to *n_chord*, in
-        increasing order.
+    float
+        1 for a lattice without fitted rows.
     """
-    out = []
-    for n in sorted(range(2, max(4 * n_chord, 100) + 1), key=lambda m: (abs(m - n_chord), m)):
-        if float(np.min(np.abs(_chordwise_fractions(n, chord_spacing) - hinge_x_c))) <= 1e-9:
-            out.append(n)
-            if len(out) >= n_max:
-                break
-    return sorted(out)
+    cache = lattice.geom_cache
+    xi = (cache.get("flap_field") or {}).get("strip_xi", cache.get("strip_xi"))
+    if xi is None or lattice.n_chord < 2:
+        return 1.0
+    base = _chordwise_fractions(int(lattice.n_chord), chord_spacing)
+    return float(np.max(np.diff(xi, axis=1)) / np.max(np.diff(base)))
+
+
+def _joined_surface_ends(surfaces: Sequence[LiftingSurface]) -> list[bool]:
+    """Return True for each surface that has a joint with another surface.
+
+    A joint is an end section of one surface on a section of the other.
+    Compare the leading-edge and trailing-edge points [m] within 1 % of
+    the end chord. Both surfaces get True. The hinge fit treats their
+    flap sets as sets that meet a strip with another grid.
+    """
+    stations = []
+    for surf in surfaces:
+        fr = np.array([sec.y_frac for sec in _sorted_sections(surf)])
+        geo = surface_edge_geometry(surf, fr)
+        le, te = np.asarray(geo["le"], dtype=float), np.asarray(geo["te"], dtype=float)
+        mirror = np.array([1.0, -1.0, 1.0])
+        if surf.is_symmetric:
+            pts = [(le, te), (le * mirror, te * mirror)]
+            ends = [(le[-1], te[-1]), (le[-1] * mirror, te[-1] * mirror)]
+        elif getattr(surf, "mirror_y", False):
+            pts = [(le * mirror, te * mirror)]
+            ends = [(le[0] * mirror, te[0] * mirror), (le[-1] * mirror, te[-1] * mirror)]
+        else:
+            pts = [(le, te)]
+            ends = [(le[0], te[0]), (le[-1], te[-1])]
+        stations.append((pts, ends))
+    out = [False] * len(surfaces)
+    for i, (_, ends) in enumerate(stations):
+        for a, b in ends:
+            tol = 0.01 * float(np.linalg.norm(b - a))
+            for j, (pts, _) in enumerate(stations):
+                if j == i:
+                    continue
+                for le, te in pts:
+                    same = (np.linalg.norm(le - a, axis=1) <= tol) & (np.linalg.norm(te - b, axis=1) <= tol)
+                    swap = (np.linalg.norm(le - b, axis=1) <= tol) & (np.linalg.norm(te - a, axis=1) <= tol)
+                    if np.any(same | swap):
+                        # The other surface can meet this end at an inner section.
+                        out[i] = out[j] = True
+    return out
 
 
 #: Tolerance [-] of two chord fractions of leg nodes at one strip edge that
@@ -1738,6 +2002,7 @@ class _MeanLine:
         from scipy.interpolate import CubicSpline, make_interp_spline
 
         shape = _validated_shape(spec).to_unit_chord()
+        self.hinge_x_c = shape.reference.hinge_x_c if shape.reference is not None else None
         upper, lower = shape._split_surfaces()
         xu, xl = upper[:, 0], lower[:, 0]
 
@@ -2343,7 +2608,6 @@ def _build_lattice(
     # Name, hinge fraction [-] and deflection [rad] of the control of each
     # strip, with the sign of its side (None: no control).
     strip_ctrl_sig_all: list[tuple[str, float, float] | None] = []
-    strip_hinge_eff_all: list[float | None] = []
     # Chordwise mode: the effective hinge fraction of every strip with a
     # deflected geometry (control strips and join strips), and the
     # deflection terms of its two edge nodes (see ControlJoinField).
@@ -2357,11 +2621,6 @@ def _build_lattice(
     control_info: list[dict[str, Any]] = []
     # Warnings of the mesh construction (VortexLattice.mesh_warnings).
     mesh_warnings: list[str] = []
-    # Controls whose hinge moves a chordwise node of a cambered strip:
-    # (surface index, surface name, control name, hinge [-], chordwise
-    # nodes [-], chordwise counts that can move a node onto the hinge,
-    # chordwise counts with a node at the hinge).
-    moved_hinge_notes: list[tuple[int, str, str, float, np.ndarray, list[int], list[int]]] = []
     # Chordwise mode: the name of the control whose hinge each strip with a
     # deflected geometry takes (see strip_flap_hinge_all).
     strip_flap_name_all: list[str | None] = []
@@ -2388,6 +2647,8 @@ def _build_lattice(
             deflected_memo[key] = hit
         return hit[1]
 
+    # Flap sets at a surface joint keep the grid of the joined surface.
+    joined_ends = _joined_surface_ends(aircraft.surfaces) if is_chordwise else [False] * len(aircraft.surfaces)
     for s_idx, surf in enumerate(aircraft.surfaces):
         eta_e, eta_mid = _surface_mesh_eta(surf, settings, collocation, ref_semi, n_chord=n_chord)
         if len(surf.controls) > 1:
@@ -2525,14 +2786,63 @@ def _build_lattice(
         blender = _AirfoilBlender(_sorted_sections(surf))
         base_right_af = [blender.at(float(e)) for e in eta_mid]
 
-        controls = getattr(surf, "controls", [])
+        controls = list(getattr(surf, "controls", []))
         ctrl_for_k: list[ControlSurface | None] = [None] * n_r
-        hinge_eff_for_k: list[float | None] = [None] * n_r
-        xi_for_k: list[np.ndarray] = [xi] * n_r
-        hinge_controls_for_k: list[dict[int, ControlSurface]] = [{} for _ in range(n_r)]
-        snap_of: dict[int, tuple[float | None, np.ndarray]] = {}
         spans_of: dict[int, tuple[float, float]] = {}
 
+        # Chordwise mode: the deflected geometry of the controls and of
+        # their joins (sealed side edges, see ControlJoinField). A strip in
+        # a join outside its control takes the hinge and the chordwise nodes
+        # of that control.
+        if surf.is_symmetric:
+            kind = "symmetric"
+        elif getattr(surf, "mirror_y", False):
+            kind = "mirror"
+        else:
+            kind = "plain"
+        side_sign = -1.0 if kind == "mirror" else 1.0
+
+        def surface_order(values: list, _kind=kind) -> list:
+            # Strip order of the surface: left strips run from tip to root.
+            if _kind == "symmetric":
+                return values[::-1] + values
+            return values[::-1] if _kind == "mirror" else list(values)
+
+        def join_hinges(ctrls: list[ControlSurface], _surf=surf, _sign=side_sign, _kind=kind,
+                        _mid=eta_mid, _edges=eta_e):
+            def chord_of(e: float) -> float:
+                return float(surface_edge_geometry(_surf, np.array([e]))["chord"][0])
+
+            def rate_of(e: float) -> float:
+                # Length of the reference line per unit span parameter [m].
+                h_ = 1e-6
+                lo_, hi_ = max(0.0, e - h_), min(1.0, e + h_)
+                _, y_r, z_r = surface_reference_line(_surf, np.array([lo_, hi_]))
+                return float(np.hypot(y_r[1] - y_r[0], z_r[1] - z_r[0])) / max(hi_ - lo_, 1e-300)
+
+            field_ = ControlJoinField(ctrls, _kind, chord_of, rate_of)
+            count_ = len(_mid)
+            hinge_, nominal_, name_ = [None] * count_, [np.nan] * count_, [None] * count_
+            for k in range(count_):
+                hc = None
+                for e in (_mid[k], _edges[k], _edges[k + 1]):
+                    candidate = field_.at(_sign * float(e))[1]
+                    if candidate is not None:
+                        hc = candidate
+                        break
+                if hc is None:
+                    continue
+                hinge_[k] = float(hc.hinge_x_c)
+                nominal_[k] = float(hc.hinge_x_c)
+                name_[k] = str(hc.name)
+            return field_, hinge_, nominal_, name_
+
+        join_field = None
+        flap_hinge_for_k: list[float | None] = [None] * n_r
+        flap_nominal_for_k: list[float] = [np.nan] * n_r
+        flap_name_for_k: list[str | None] = [None] * n_r
+        if is_chordwise and controls:
+            join_field, flap_hinge_for_k, flap_nominal_for_k, flap_name_for_k = join_hinges(controls)
         for c in controls:
             k_ctrl = np.flatnonzero((eta_mid >= c.eta_start - 1e-9) & (eta_mid <= c.eta_end + 1e-9))
             if len(k_ctrl) == 0:
@@ -2543,43 +2853,7 @@ def _build_lattice(
             eta_start_eff = float(eta_e[k_ctrl[0]])
             eta_end_eff = float(eta_e[k_ctrl[-1] + 1])
             spans_of[id(c)] = (eta_start_eff, eta_end_eff)
-            if is_chordwise:
-                k_hinge, fits = _hinge_node(xi, c.hinge_x_c)
-                if fits:
-                    hinge_x_c_eff = float(c.hinge_x_c)
-                    ctrl_xi = xi.copy()
-                    ctrl_xi[k_hinge] = c.hinge_x_c
-                    cambered = any(
-                        line is not None and float(np.max(np.abs(line.at(_CAMBER_PROBE)))) > 0.0
-                        for line in lines
-                    )
-                    if cambered and abs(float(c.hinge_x_c) - float(xi[k_hinge])) > 1e-12:
-                        # The text depends on the common node set at the
-                        # side edges; it is issued after the leg nodes.
-                        counts = _hinge_chord_counts(float(c.hinge_x_c), n_chord, chord_spacing)
-                        exact = _exact_hinge_counts(float(c.hinge_x_c), n_chord, chord_spacing)
-                        moved_hinge_notes.append(
-                            (s_idx, surf.name, c.name, float(c.hinge_x_c), ctrl_xi, counts, exact))
-                else:
-                    hinge_x_c_eff = float(xi[k_hinge])
-                    ctrl_xi = xi.copy()
-                    counts = _hinge_chord_counts(float(c.hinge_x_c), n_chord, chord_spacing)
-                    advice = (
-                        f"Use a chordwise count that puts a node near the hinge, for example "
-                        f"n_chord = {', '.join(str(n) for n in counts)} ({chord_spacing} spacing)."
-                        if counts else "Use a chordwise count that puts a node near the hinge."
-                    )
-                    mesh_warnings.append(
-                        f"[{surf.name}] control {c.name!r}: no lattice node can move onto the hinge at "
-                        f"x/c = {float(c.hinge_x_c):.4g} with n_chord = {n_chord}. The hinge snaps to the "
-                        f"nearest node at x/c = {hinge_x_c_eff:.4g} (lattice control_info 'hinge_x_c_eff'). "
-                        + advice
-                    )
-                    warnings.warn(mesh_warnings[-1], RuntimeWarning, stacklevel=2)
-            else:
-                hinge_x_c_eff = None
-                ctrl_xi = xi.copy()
-
+            hinge_x_c_eff = float(c.hinge_x_c) if is_chordwise else None
             control_info.append({
                 "surface": surf.name,
                 "surface_index": s_idx,
@@ -2594,88 +2868,8 @@ def _build_lattice(
                 "symmetric": bool(c.symmetric),
             })
 
-            snap_of[id(c)] = (hinge_x_c_eff, ctrl_xi)
             for k in k_ctrl:
-                if is_chordwise:
-                    other = hinge_controls_for_k[k].get(k_hinge)
-                    if other is not None and abs(other.hinge_x_c - c.hinge_x_c) > _SAME_HINGE_TOL:
-                        # A shared strip must keep a separate node for each
-                        # distinct hinge. Do not change the requested mesh.
-                        found = None
-                        for count in range(n_chord + 1, _SHARED_HINGE_MAX_CHORD + 1):
-                            candidate = _chordwise_fractions(count, chord_spacing)
-                            k1, fits1 = _hinge_node(candidate, other.hinge_x_c)
-                            k2, fits2 = _hinge_node(candidate, c.hinge_x_c)
-                            if k1 != k2 and fits1 and fits2:
-                                found = count
-                                break
-                        advice = (
-                            f"Use n_chord = {found} ({chord_spacing} spacing) to give each hinge its own node."
-                            if found is not None else
-                            f"No n_chord up to {_SHARED_HINGE_MAX_CHORD} ({chord_spacing} spacing) gives each "
-                            "hinge its own node: give the two controls the same hinge, or move the hinges apart."
-                        )
-                        raise InputError(
-                            f"Controls {other.name!r} and {c.name!r} on surface {surf.name!r} "
-                            f"need the same chordwise node on a shared strip with n_chord = {n_chord} "
-                            f"(hinges at x/c = {other.hinge_x_c:.6g} and {c.hinge_x_c:.6g}). " + advice
-                        )
-                    hinge_controls_for_k[k][k_hinge] = c
-                    if ctrl_for_k[k] is None:
-                        xi_for_k[k] = ctrl_xi
-                    else:
-                        # Keep all hinge boundaries, including a node that
-                        # already equals a hinge on the original grid.
-                        combined = xi_for_k[k].copy()
-                        combined[k_hinge] = hinge_x_c_eff
-                        xi_for_k[k] = combined
-                else:
-                    xi_for_k[k] = ctrl_xi
                 ctrl_for_k[k] = c
-                hinge_eff_for_k[k] = hinge_x_c_eff
-
-        # Chordwise mode: the deflected geometry of the controls and of
-        # their joins (sealed side edges, see ControlJoinField). A strip in
-        # a join outside its control takes the hinge and the chordwise nodes
-        # of that control.
-        if surf.is_symmetric:
-            kind = "symmetric"
-        elif getattr(surf, "mirror_y", False):
-            kind = "mirror"
-        else:
-            kind = "plain"
-        side_sign = -1.0 if kind == "mirror" else 1.0
-        join_field = None
-        flap_hinge_for_k: list[float | None] = [None] * n_r
-        flap_nominal_for_k: list[float] = [np.nan] * n_r
-        flap_name_for_k: list[str | None] = [None] * n_r
-        if is_chordwise and controls:
-            def chord_of(e: float, _surf=surf) -> float:
-                return float(surface_edge_geometry(_surf, np.array([e]))["chord"][0])
-
-            def rate_of(e: float, _surf=surf) -> float:
-                # Length of the reference line per unit span parameter [m].
-                h_ = 1e-6
-                lo_, hi_ = max(0.0, e - h_), min(1.0, e + h_)
-                _, y_r, z_r = surface_reference_line(_surf, np.array([lo_, hi_]))
-                return float(np.hypot(y_r[1] - y_r[0], z_r[1] - z_r[0])) / max(hi_ - lo_, 1e-300)
-
-            join_field = ControlJoinField(controls, kind, chord_of, rate_of)
-            for k in range(n_r):
-                hc = None
-                for e in (eta_mid[k], eta_e[k], eta_e[k + 1]):
-                    candidate = join_field.at(side_sign * float(e))[1]
-                    if candidate is not None:
-                        hc = candidate
-                        break
-                if hc is None:
-                    continue
-                h_eff, c_xi = snap_of[id(hc)]
-                flap_hinge_for_k[k] = h_eff
-                flap_nominal_for_k[k] = float(hc.hinge_x_c)
-                flap_name_for_k[k] = str(hc.name)
-                if ctrl_for_k[k] is None:
-                    xi_for_k[k] = c_xi
 
         props_of: dict[int, tuple[float, float, float, float]] = {}
         if not is_chordwise and controls:
@@ -2749,8 +2943,6 @@ def _build_lattice(
             # Left strips run from the tip edge to the root edge.
             frac = np.concatenate([(1.0 - frac_r)[::-1], frac_r])
 
-            xi_surf = [xi_for_k[n_r - 1 - j] for j in range(n_r)] + xi_for_k
-            hinge_eff_surf = [hinge_eff_for_k[n_r - 1 - j] for j in range(n_r)] + hinge_eff_for_k
             ctrl_surf = [ctrl_for_k[n_r - 1 - j] for j in range(n_r)] + ctrl_for_k
             flap_hinge_surf = flap_hinge_for_k[::-1] + flap_hinge_for_k
             flap_nominal_surf = flap_nominal_for_k[::-1] + flap_nominal_for_k
@@ -2785,8 +2977,6 @@ def _build_lattice(
             is_right = np.zeros(n_r, bool)
             frac = (1.0 - frac_r)[::-1]
 
-            xi_surf = [xi_for_k[n_r - 1 - j] for j in range(n_r)]
-            hinge_eff_surf = [hinge_eff_for_k[n_r - 1 - j] for j in range(n_r)]
             ctrl_surf = [ctrl_for_k[n_r - 1 - j] for j in range(n_r)]
             flap_hinge_surf = flap_hinge_for_k[::-1]
             flap_nominal_surf = flap_nominal_for_k[::-1]
@@ -2803,8 +2993,6 @@ def _build_lattice(
             is_right = np.ones(n_r, bool)
             frac = frac_r
 
-            xi_surf = list(xi_for_k)
-            hinge_eff_surf = list(hinge_eff_for_k)
             ctrl_surf = list(ctrl_for_k)
             flap_hinge_surf = list(flap_hinge_for_k)
             flap_nominal_surf = list(flap_nominal_for_k)
@@ -2827,8 +3015,6 @@ def _build_lattice(
         strip_parts["is_right"].append(is_right)
         strip_parts["eta"].append(eta_s)
         strip_parts["frac"].append(frac)
-        strip_xi_all.extend(xi_surf)
-        strip_hinge_eff_all.extend(hinge_eff_surf)
         strip_ctrl_all.extend(ctrl_surf)
         side_of_strip = [1.0 if r else -1.0 for r in is_right]
         strip_ctrl_sig_all.extend(_control_signature(c, side) for c, side in zip(ctrl_surf, side_of_strip))
@@ -2839,27 +3025,6 @@ def _build_lattice(
             node_field = [join_field.at(float(e)) for e in node_eta]
             node_terms = [terms for terms, _ in node_field]
             strip_mean_terms_all.extend(_strip_join_terms(join_field, node_eta, secs))
-            # A rejected snap can leave a physical control limit inside a
-            # strip. Use its covered fraction only if the panel grid has
-            # the correct hinge on every strip of the physical control.
-            for index, c in enumerate(controls, start=len(control_info) - len(controls)):
-                start, end = spans_of[id(c)]
-                if abs(c.eta_start - start) < 1e-12 and abs(c.eta_end - end) < 1e-12:
-                    continue
-                h_eff = snap_of[id(c)][0]
-                lo = np.minimum(abs(node_eta[:-1]), abs(node_eta[1:]))
-                hi = np.maximum(abs(node_eta[:-1]), abs(node_eta[1:]))
-                overlap = np.minimum(hi, c.eta_end) - np.maximum(lo, c.eta_start)
-                covered = np.flatnonzero(overlap > 1e-12)
-                if all(np.any(abs(xi_surf[k] - h_eff) < 1e-12) for k in covered):
-                    hinge_coverage[index] = {
-                        strip_offset + int(k): float(overlap[k] / (hi[k] - lo[k])) for k in covered
-                    }
-                else:
-                    mesh_warnings.append(
-                        f"[{surf.name}] Control {c.name!r} spans eta {c.eta_start:g} to {c.eta_end:g}. "
-                        f"A cut strip has no node at its hinge. H and Ch use the effective span "
-                        f"{start:g} to {end:g}. Increase n_panels to resolve the control.")
             edge_hinge, sealed = join_field._seal_deflected_edges(
                 np.asarray(node_eta), ctrl_surf, flap_hinge_surf, node_terms, spans_of)
             has_transition_seal |= bool(sealed)
@@ -2870,18 +3035,43 @@ def _build_lattice(
                 owner = node_field[j][1]
                 if (owner is not None and ctrl_surf[j - 1] is None and ctrl_surf[j] is None
                         and edge_hinge[j - 1, 1] != edge_hinge[j, 0]):
-                    edge_hinge[j - 1, 1] = edge_hinge[j, 0] = snap_of[id(owner)][0]
+                    edge_hinge[j - 1, 1] = edge_hinge[j, 0] = float(owner.hinge_x_c)
                     has_transition_seal = True
             for first, second in sorted({tuple(sorted(pair)) for pair in sealed}):
                 mesh_warnings.append(
                     f"[{surf.name}] the edge between controls {first!r} and {second!r} "
                     "is sealed by a transition strip. This approximation does not model slot flow.")
-            strip_edge_hinge_all.extend(edge_hinge)
             strip_side_terms_all.extend((node_terms[j], node_terms[j + 1]) for j in range(len(node_eta) - 1))
         else:
             strip_mean_terms_all.extend([] for _ in range(n_s))
-            strip_edge_hinge_all.extend((np.nan, np.nan) for _ in range(len(node_eta) - 1))
+            edge_hinge = np.full((n_s, 2), np.nan)
             strip_side_terms_all.extend(([], []) for _ in range(len(node_eta) - 1))
+        strip_edge_hinge_all.extend(edge_hinge)
+        xi_surf = _hinge_grids(xi, surf, controls, lines, node_eta, flap_hinge_surf, edge_hinge, mesh_warnings,
+                               chord_spacing, joined_end=joined_ends[s_idx])
+        strip_xi_all.extend(xi_surf)
+        if join_field is not None:
+            # A rejected snap can leave a physical control limit inside a
+            # strip. Use its covered fraction only if the panel grid has
+            # the correct hinge on every strip of the physical control.
+            for index, c in enumerate(controls, start=len(control_info) - len(controls)):
+                start, end = spans_of[id(c)]
+                if abs(c.eta_start - start) < 1e-12 and abs(c.eta_end - end) < 1e-12:
+                    continue
+                h_eff = float(c.hinge_x_c)
+                lo = np.minimum(abs(node_eta[:-1]), abs(node_eta[1:]))
+                hi = np.maximum(abs(node_eta[:-1]), abs(node_eta[1:]))
+                overlap = np.minimum(hi, c.eta_end) - np.maximum(lo, c.eta_start)
+                covered = np.flatnonzero(overlap > 1e-12)
+                if all(np.any(abs(xi_surf[k] - h_eff) <= _SAME_HINGE_TOL) for k in covered):
+                    hinge_coverage[index] = {
+                        strip_offset + int(k): float(overlap[k] / (hi[k] - lo[k])) for k in covered
+                    }
+                else:
+                    mesh_warnings.append(
+                        f"[{surf.name}] Control {c.name!r} spans eta {c.eta_start:g} to {c.eta_end:g}. "
+                        f"A cut strip has no node at its hinge. H and Ch use the effective span "
+                        f"{start:g} to {end:g}. Increase n_panels to resolve the control.")
         airfoils.extend(afs)
         # The untwisted reference line has the chord along x: its spanwise
         # direction in the y-z plane is the dihedral direction of the strip.
@@ -3079,26 +3269,10 @@ def _build_lattice(
         mid_frac, common_off, mid_end = _common_leg_node_set(
             a, b, mid_a, mid_b, te_l, te_r, le_l, le_r, strip_xi_arr, curved,
             cat["surface"].astype(int), surfaces, chord, common_failed)
-    for s_idx_n, surf_name, c_name, h_c, c_xi, counts, exact in moved_hinge_notes:
-        failed = not common_built or any(
-            int(cat["surface"][s]) == s_idx_n and np.array_equal(strip_xi_arr[s], c_xi) for s in common_failed)
-        example = f", for example n_chord = {', '.join(str(n) for n in counts)}." if counts else "."
-        if failed:
-            msg = (f"[{surf_name}] control {c_name!r}: the hinge at x/c = {h_c:.4g} "
-                   f"moves a chordwise node of the control strips (n_chord = {n_chord}). On a "
-                   "cambered mean line the legs of the control strips and of their clean "
-                   "neighbours then do not coincide at the control side edges, and the leg "
-                   "forces there do not converge with the spanwise mesh. Use a chordwise count "
-                   "with a node at the hinge" + example)
-        else:
-            msg = (f"[{surf_name}] control {c_name!r}: the hinge at x/c = {h_c:.4g} "
-                   f"moves a chordwise node of the control strips (n_chord = {n_chord}). At the "
-                   "control side edges the legs of the control strips and of their neighbours "
-                   "use one common node set (the bound points of both strips on the mean "
-                   "surface), so the leg forces converge with the spanwise mesh. The panels "
-                   "next to the hinge do not have the chordwise spacing of the other panels. "
-                   "For that spacing everywhere, use a chordwise count with a node at the hinge"
-                   + (f", for example n_chord = {', '.join(str(n) for n in exact)}." if exact else "."))
+    for si in sorted({int(cat["surface"][s]) for s in common_failed}):
+        msg = (f"[{surfaces[si].name}] The chord grids need more than one intermediate node "
+               "on a common leg segment. The legs do not coincide. Check the leg forces "
+               "with a finer chord grid.")
         mesh_warnings.append(msg)
         warnings.warn(msg, RuntimeWarning, stacklevel=2)
     normal_bc_clean = None
@@ -3403,6 +3577,14 @@ def _build_lattice(
         lattice.geom_cache["camber_frames"] = camber_frames
         lattice.geom_cache["mean_surfaces"] = mean_surfaces
     lattice.geom_cache["flap_hinges"] = flap_hinges
+    # Keep the exact fractions for the adjoint and the ring control rig.
+    # A sum of panel lengths can move a point across a hinge by round-off.
+    if np.any(strip_xi_arr != xi):
+        cache = flap_field if flap_field is not None else lattice.geom_cache
+        cache["strip_xi"] = strip_xi_arr
+    elif flap_field is not None:
+        # An aligned grid needs only its spacing in a stored history.
+        flap_field["chord_spacing"] = chord_spacing
     if mid_frac is not None:
         # Chord fractions [-] of the leg nodes of the common node sets
         # (_common_leg_node_set); the gradients rebuild the nodes from them.
@@ -3597,7 +3779,7 @@ def _common_leg_node_set(
 ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
     """Put a common node set on the legs at the strip edges where the chordwise nodes of the two strips differ.
 
-    A hinge that moves a chordwise node (see :func:`_hinge_node`) gives the
+    A fitted hinge grid (see :func:`_fit_hinges`) can give the
     control strips (and the strips of the joins at their side edges) other
     chordwise nodes than their neighbours. On a cambered strip the legs
     follow the mean surface through the bound points of the strip (see

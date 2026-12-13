@@ -267,24 +267,16 @@ def _uses_mean_line(surf) -> bool:
 # Relative tolerance (to the smallest chordwise panel fraction of the strip)
 # within which a recovered chordwise fraction is the same node as a
 # production fraction. The recovery from the panel lengths has an error of
-# a few units of round-off (about 1e-15); two different nodes are at least
-# half a panel apart (the hinge rule of the mesh builder).
+# a few units of round-off (about 1e-15).
 _XI_NODE_RTOL = 1e-6
 
 
 def _recover_xi(lattice: Any, aircraft: Any = None) -> np.ndarray:
     """Return the chordwise fractions (n_strips, n_chord + 1) of the lattice.
 
-    The fractions come from the panel lengths of the lattice
-    (``panel_length / chord``, summed from the leading edge). This sum adds
-    the round-off of each panel; it does not amplify it. Each strip is then
-    compared with the fractions of the mesh builder (uniform and cosine
-    spacing, with the hinge node of a chordwise control moved to its
-    effective hinge fraction, also on the strips of a control join): when
-    one of them agrees within
-    ``_XI_NODE_RTOL`` of the smallest panel fraction, the exact production
-    fractions are used. Without *aircraft* the hinge nodes are not known,
-    and a strip with a moved hinge node keeps the summed fractions.
+    Use the fitted grid of the builder when available. For a lattice
+    without stored fractions, sum the panel lengths divided by the chord
+    and recover the original spacing where it agrees to round-off.
 
     Parameters
     ----------
@@ -300,6 +292,11 @@ def _recover_xi(lattice: Any, aircraft: Any = None) -> np.ndarray:
         and 1 at the trailing edge.
     """
     from ventorum.geometry.lattice import _chordwise_fractions
+
+    cache = lattice.geom_cache
+    fitted = cache.get("flap_field", {}).get("strip_xi", cache.get("strip_xi"))
+    if fitted is not None:
+        return fitted.copy()
 
     n_s = int(lattice.n_strips)
     n_c = int(lattice.n_chord)

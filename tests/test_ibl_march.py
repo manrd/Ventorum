@@ -15,6 +15,7 @@ import torch
 
 from ventorum.core.errors import InputError
 from ventorum.ibl2d import march as mr
+from ventorum.ibl2d import transition as tr
 
 
 @pytest.mark.parametrize("backend", ["single", "numpy", "torch", pytest.param("cuda", marks=pytest.mark.gpu)])
@@ -65,6 +66,54 @@ def test_two_stations_with_given_thickness():
     batch = mr.march_direct_batch(s, [ue, ue], 1e6, theta0=1e-4)
     assert single.theta[0] == 1e-4 and single.theta[1] > single.theta[0]
     np.testing.assert_array_equal(batch.theta, [single.theta, single.theta])
+
+
+@pytest.mark.parametrize("backend", ["numpy", "torch", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_two_station_transpiration(backend):
+    """The mass defect has one slope and two station values on a two-point grid."""
+    if backend == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    s = np.array([0.1, 0.2])
+    ue = np.ones((2, 2))
+    kwargs = {} if backend == "numpy" else {"xp": torch, "device": "cuda" if backend == "cuda" else "cpu"}
+    result = mr.march_direct_batch(s, ue, [1e6, 2e6], **kwargs)
+    assert result.transpiration.shape == ue.shape
+    for k, re in enumerate((1e6, 2e6)):
+        row = mr.march_direct(s, ue[k], re)
+        slope = np.diff(row.ue * row.delta_star)[0] / (s[1] - s[0])
+        assert row.transpiration.shape == s.shape
+        np.testing.assert_allclose(row.transpiration, [slope, slope], rtol=1e-12)
+        values = result.transpiration[k]
+        if backend != "numpy":
+            values = values.cpu().numpy()
+        np.testing.assert_allclose(values, row.transpiration, rtol=1e-12)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "torch", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_transition_inside_first_growth_interval(backend):
+    """Count only the distance after the onset of amplification when N first reaches ncrit."""
+    if backend == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    re = 2e6
+    s = np.linspace(0.0, 1.0, 21)
+    lam = mr.march_direct(s, np.ones_like(s), re, ncrit=1e9)
+    i = int(np.flatnonzero(lam.N > 0.0)[0])
+    excess = lam.theta * re - tr.critical_re_theta(lam.H)[0]
+    assert excess[i - 1] < 0.0 < excess[i]
+    onset = np.interp(0.0, excess[i - 1:i + 1], s[i - 1:i + 1])
+    nc = 0.5 * lam.N[i]
+    expected = 0.5 * (onset + s[i])
+    trip = 0.5 * (onset + expected)
+    kwargs = {} if backend == "numpy" else {"xp": torch, "device": "cuda" if backend == "cuda" else "cpu"}
+    result = mr.march_direct_batch(s[:i + 2], np.ones((3, i + 2)), [re, re, re], ncrit=[nc, nc, 1e9],
+                                   forced_transition_s=[1.0, trip, expected], **kwargs)
+    positions = result.transition_s if backend == "numpy" else result.transition_s.cpu().numpy()
+    np.testing.assert_allclose(positions, [expected, trip, expected], rtol=0.0, atol=1e-12)
+    assert not bool(result.separated.any())
+    # The transition and the next interval must use the reported fraction.
+    for field in (result.theta, result.delta_star):
+        values = field if backend == "numpy" else field.cpu().numpy()
+        np.testing.assert_allclose(values[0, i:], values[2, i:], rtol=1e-12)
 
 
 @pytest.mark.parametrize("re", [1e5, 1e6])

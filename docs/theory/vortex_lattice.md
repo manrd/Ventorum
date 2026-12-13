@@ -134,7 +134,12 @@ Interpolate the hinge point $H_f$ [m] and the unit axis $\hat a_f$ at the geomet
 
 For a small control derivative, subtraction in the production solve can hide the slope. If the first central differences do not resolve a nonzero slope in float64, the checker can use another level of [Richardson and Gaunt's extrapolation](https://doi.org/10.1098/rsta.1927.0008). Let $R(h)$ be the fourth-order estimate at angular step $h$ [rad]. The combination $(16R(h/2)-R(h))/15$ cancels its fourth-order term. The checker includes the correction magnitude, round-off and agreement with a neighbouring step in the error bound. The comparison limits stay the same.
 
-If the width guard prevents a snap, a control can cover part of a strip. For the hinge moment $H$ [N m], assume a constant bound moment per unit span on that strip. Multiply the moment, flap area and area-weighted flap chord sums by the same covered fraction. Use the physical limits for this calculation only when all covered strips have a node at the effective hinge. Otherwise the mesh warning gives the requested and effective limits. The calculation then uses the effective limits for both $H$ and $C_h$. Strip ownership for the geometry still uses the control station.
+If the spanwise width guard prevents an edge move, a control can cover
+part of a strip. The chord grid includes each control hinge on that
+strip. For the hinge moment $H$ [N m], assume a constant bound moment
+per unit span. Multiply the moment, flap area and area-weighted flap
+chord sums by the same covered fraction. The control station still
+determines strip ownership for the geometry.
 
 M. R. Mendenhall and S. B. Spangler [align wing and flap columns](https://ntrs.nasa.gov/citations/19780022107) (NASA CR-3004). M. Drela and H. Youngren describe smooth spacing and control gains in the [AVL User Primer](https://web.mit.edu/drela/Public/web/avl/avl_doc.txt). A. V. Gomez discusses smoothing a control junction in [NASA CR-128588, section 2.7](https://ntrs.nasa.gov/citations/19750011106). D. E. Lehrian compares integrated loads on partial-span controls in [ARC R&M 3182, section 5](https://reports.aerade.cranfield.ac.uk/handle/1826.2/3750). The cubic and strip mean are Ventorum choices. The sealed sheet cannot represent the separate vortices at an exposed flap end measured by F. V. Hutcheson, D. J. Stead and D. M. Bremner in [NASA TM-2004-213240](https://ntrs.nasa.gov/citations/20040152074).
 
@@ -149,6 +154,97 @@ n_\text{chord} = \left\lceil \frac{c_\text{max}}{h_\text{min}} \right\rceil,
 ```
 
 kept between the applicable free-air minimum and `MAX_AUTO_N_CHORD` ($c_\text{max}$ [m] is the largest strip chord).
+
+A flap needs a fixed chord station. H. Glauert (1927) places the
+change of slope at the hinge. J. Katz and A. Plotkin (2001) impose
+the boundary condition at a point on each panel. A panel that spans
+the hinge can sample the slope on the wrong side for the flap load.
+Ventorum uses the following mesh rule for two or more chordwise panels.
+
+Start with the requested uniform or cosine fractions $x_i$. Keep the
+leading and trailing edges fixed. Assign each hinge an interior index,
+starting with the hinge closest to an original interior edge. Use the
+nearest free index that leaves at least one panel between each pair of
+successive fixed stations. For uniform spacing and a single hinge $h$,
+this gives the nearest integer to $n_\text{chord} h$ panels in front,
+with at least one panel on each side.
+
+On a cosine grid with a single hinge, give the panel that spans the
+hinge to the flap when there is room. Use its forward edge as the
+index. The cosine grid can have wide panels near the hinge and very
+short panels near the trailing edge. This choice retains all the
+panels that sample any part of the flap. The scaling below keeps the
+clustering at the leading and trailing edges.
+
+For consecutive assigned indices $a,b$ with target fractions $u,v$,
+use
+
+$$
+\xi_i = u + (v-u)\frac{x_i-x_a}{x_b-x_a},\qquad a\le i\le b.
+$$
+
+Set the endpoints to the specified fractions exactly. This scaling
+preserves the panel length ratios inside each interval. It distributes
+the displacement over the interval and keeps the panel count. The rule
+is a Ventorum mesh choice. An aligned hinge keeps the original grid
+to round-off. A strip with no flap or join keeps the original grid.
+
+For a single hinge next to a clean strip, use the nearest interior
+node for either spacing. Fix its two neighbours. Apply this local fit to
+the entire flap and its joins. Keep this rule for a part-span control
+even when its joins cover all clean strips of a coarse span mesh.
+Only the two panels next to the hinge
+change length. This keeps the other bound points coincident at the
+clean edge and limits the changes to the common leg chain. The nearest
+interior node always has the hinge between its neighbours.
+
+A set of contiguous flap strips meets another grid when it ends at a
+clean strip, when its controls do not cover the full span, or when its
+surface has a joint with another surface (an end section of one surface
+on a section of the other, within 1 % of the end chord). If such a set
+has more than one hinge station, fit each strip on its own. A strip
+with one hinge moves one node, as above. The legs at each strip edge
+then share their nodes with the legs of the neighbour strip. A common
+grid through such a set moves all rows. On a cambered section the legs
+at its edge then do not coincide, and the leg forces do not converge
+with the spanwise mesh.
+
+Otherwise use one set of fixed stations for contiguous flap strips when possible.
+Include the hinges of the controls, their side joins and the stored
+stations of the section shapes. When the grid needs a change, also
+include the fixed edge hinges of the transition seal if they fit.
+If the aft hinge then leaves only one panel on its flap, keep this
+panel length on the flap and on the neighbouring strip of the seal.
+The last panel length sets the wake closure offset of a vortex ring.
+To limit the effect on the other control, return the last interior
+row to its original station where that station lies aft of the
+previous row. Use the weight $t^2(3-2t)$, where $t$ is the distance
+in span fraction from the nearest fixed join strip centre divided by
+the greatest such distance in this group of free strips. This gives
+zero slope at both ends. Keep all required physical hinges fixed.
+
+If the common grid cannot hold the physical hinges, or two of its
+stations are too close (see below), use the stations of each strip
+separately. A strip needs one interior edge per distinct physical
+hinge. A smaller count gives `InputError`. If the extra seal station
+does not fit, the lattice gives a warning and retains the local hinge
+for rotation. A seal station closer than `HINGE_MIN_SPACING_FRACTION`
+(0.25) times the base panel length to a hinge is not fitted.
+
+Two hinge rows on one strip must be at least `HINGE_MIN_SPACING_FRACTION`
+(0.25) times the local base panel length apart. A closer pair gives
+`InputError`. The message names both controls (or the control and the
+section hinge) and gives the smallest `n_chord` that resolves them. The
+lattice does not change the requested mesh. The lattice warns when a
+fitted panel is shorter than `FITTED_PANEL_MIN_FRACTION` (0.25) times
+its base length, or when one panel row changes its length by more than
+`FITTED_SPAN_RATIO_MAX` (4) between adjacent strips. In ground effect
+the solver warns when the longest fitted panel exceeds
+`FITTED_GROUND_PANEL_MAX` (1.25) times the longest base panel, because
+the ground clearance count uses the base grid. These four limits are
+Ventorum mesh settings with no published source. The [control model](control_surfaces.md)
+defines the seal. The unsteady control rig and the adjoint use the
+exact fractions of the steady lattice.
 
 ### Control point and section lift slope
 
@@ -251,7 +347,14 @@ When all defining sections give `WingSection.shape` and the vortex lattice has m
 
 The lattice maps each side that ends short of the last panel edge separately. For a plain flap it keeps the forward part and the hinge station fixed. If the hinge is at $h$ and the side ends at $e < 1$ in reference chord units, the panel station $\xi > h$ samples the outline at $h + (\xi - h)(e - h)/(1 - h)$. This preserves the flap drop without a flat extension. A side that reaches the panel edge keeps its original coordinates.
 
-The section stores no hinge index. The lattice uses the trailing-edge drop from the clean reference to identify the compressed side. It looks for the largest inward turn on that side. The turn must decrease when the corner is omitted from the angle calculation. For a point file the lattice measures the drop from the chord axis. It accepts only a turn larger than the inclination of the whole chord. These checks help distinguish the hinge from smooth camber. The cut can put the corner just ahead of the hinge. The first station at or after the corner on the stretched side gives the start of the flap arc.
+A shape made with `with_flap` stores `SectionReference.hinge_x_c` as a
+fraction of the clean chord. The lattice fits that station even when
+neither side needs a chord map. The interpolation of two section
+splines at fixed chord fraction can contain the slope changes of both
+sections. The grid therefore includes both stored stations if they
+differ. The short-side map can still use the nearby outline corner.
+
+Without a stored hinge, the lattice uses the trailing-edge drop from the clean reference to identify the compressed side. It looks for the largest inward turn on that side. The turn must decrease when the corner is omitted from the angle calculation. For a point file the lattice measures the drop from the chord axis. It accepts only a turn larger than the inclination of the whole chord. These checks help distinguish the hinge from smooth camber. The cut can put the corner just ahead of the hinge. The first station at or after the corner on the stretched side gives the start of the flap arc.
 
 This estimate assumes a single plain flap with the corner retained, as in the default `with_flap` construction. Without an identifiable corner the lattice keeps the samples before a short end and maps the remaining interval. A tilted outline with no stored reference, no corner and both ends short keeps its projected chord map from the leading edge. Check the mean line if the outline has other corners or if smoothing removed the hinge.
 

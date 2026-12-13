@@ -118,7 +118,7 @@ def _transition(n_chord, angle, shape=None):
         # The strip next to the join has a control point on the blended hinge.
         chord, start, inner, outer = 1.2, 0.5, 9 / 19, 16 / 19
     else:
-        # On one side of the gap the last bound point is ahead of the hinge.
+        # With two rows, one last bound point is ahead of its edge hinge.
         chord, start, inner, outer = 1.0, 2 / 3, 0.6875, 0.8125
     wing = vt.LiftingSurface(
         semi_span=3.0,
@@ -132,7 +132,7 @@ def _transition(n_chord, angle, shape=None):
     return ac, build_lattice(ac, settings, n_chord=n_chord, chord_spacing="uniform")
 
 
-@pytest.mark.parametrize("n_chord,shape", [(19, "2412"), (4, None), (4, "2412")])
+@pytest.mark.parametrize("n_chord,shape", [(19, "2412"), (4, None), (4, "2412"), (2, None), (2, "2412")])
 def test_transition_at_control_point_or_last_bound(n_chord, shape):
     """Check the points [m] and normals [-] on both sides of the join."""
     angle = 0.15  # rad
@@ -165,7 +165,9 @@ def test_gap_closure_velocity(cpu):
 @pytest.mark.parametrize("extension", [0.0, 0.25])
 def test_gap_return_core_includes_physical_trailing_edge(extension):
     """Check the return influence [1/m] when the last leg bends at the hinge."""
-    _, lat = _transition(4, 0.15)
+    # Four rows now fit both gap hinges. Two rows still need a bend
+    # on the last leg and exercise the return path through that bend.
+    _, lat = _transition(2, 0.15)
     rings = build_ring_lattice(lat, te_extension_fraction=extension)
     last = rings.te_indices[[2, 9]]  # The gap on each half of the wing.
     assert np.all(rings.side_counts[last].max(axis=1) == (2 if extension else 1))

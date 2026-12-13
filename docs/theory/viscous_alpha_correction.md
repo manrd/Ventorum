@@ -9,8 +9,9 @@ coupling gives each spanwise strip $j$ one correction angle $\delta_j$ [rad].
 It changes the right-hand side of the strip by a uniform change in its
 section angle of attack. The coupling matches the lift of each strip to
 the target from its section polar. With at least two panels along the
-chord, the vortex lattice can also match the pitching moment about the
-quarter chord. Both models keep the same system matrix.
+chord, the vortex lattice can also match the quarter-chord moment of
+the equivalent 2D section. The finite wing keeps the moment of its
+vortex forces. Both models keep the same system matrix.
 
 ## Published sources
 
@@ -24,6 +25,8 @@ quarter chord. Both models keep the same system matrix.
 8. C. Coulliette and A. Plotkin, ["Aerofoil ground effect revisited"](https://www.cambridge.org/core/journals/aeronautical-journal/article/abs/aerofoil-ground-effectrevisited/561E5C4DD13ED87435EF7B438859EE20), *The Aeronautical Journal* 100, 1996 (the surface pressure lift of a section in ground effect, eq. 30, and its difference from the circulation lift).
 9. R. P. Brent, *Algorithms for Minimization without Derivatives*, Prentice-Hall, 1973, chapter 4 (bracketed root finder; the inversion of the 2D ground pitch curve of the thick-surface coupling).
 10. R. Mukherjee, A. Gopalarathnam and S. Kim, [AIAA Paper 2003-1097](https://ntrs.nasa.gov/citations/20040085758), 2003, Eq. 10 and the paragraph that follows it (the section angle and the single-variable rule).
+11. K. F. Stadlberger, [Modelling and Performance Aspects of Coanda Flap Systems](https://mediatum.ub.tum.de/?id=1307255), doctoral dissertation, Technical University of Munich, 2016, mediaTUM 1307255, Sec. 3.5.2 (finite-wing correction).
+12. E. O. Tuck, [Some accurate solutions of the lifting surface integral equation](https://doi.org/10.1017/S0334270000009097), *J. Austral. Math. Soc. Ser. B* 35, 1993, pp. 127-144, Secs. 1 and 5 (free-tip loading).
 
 ## Section plane of a strip
 
@@ -227,8 +230,8 @@ is the onset speed at the strip quarter chord. A force aft of the quarter
 chord gives a negative moment for positive lift. The final loads use the
 vortex forces with the local velocity. They include no additional polar
 couple. Thus `Cm_section`, which reports only the added couple on a
-lattice, is zero here. The circulation moment used in the residual can
-differ from the moment of the three-dimensional forces.
+lattice, is zero here. The circulation moment can differ from the
+moment of the three-dimensional forces.
 
 **Lifting line and one chordwise panel.** A single bound vortex at the
 quarter chord has no moment arm about that point. Its circulation cannot
@@ -279,8 +282,63 @@ derivative times $\phi\kappa$. This keeps the mesh error in the flap
 moment out of the camber correction. Both increments are zero without a
 chordwise flap.
 
-Write $x=(\delta_1,\delta_2)$ and stack the lift and moment coefficients
-as $f=f_0-Dx$. Write $D_l$ for the lift rows of $D$. The derivative of
+### Finite-wing moment and free tips
+
+Mukherjee and Gopalarathnam (2006, steps 4 and 7) compare the wing
+strip moment directly with a polar moment. At a free tip of a
+rectangular wing, the pressure jump tends to zero. Tuck (1993, Sec. 5)
+finds a square-root dependence of circulation on distance to the tip
+in the large aspect ratio limit. The chordwise shape of the loading
+also changes. Its first moment must unload. Imposing a finite airfoil
+moment on the last strip can then require an unbounded turn as the
+strip narrows. The rectangular-wing result supplies no universal
+spanwise factor for a swept or tapered wing.
+
+Stadlberger (2016, Sec. 3.5.2) corrects the polar coefficients
+by the difference between the 3D potential result and the expected
+2D result for the current camber. Ventorum adapts the moment part of
+this correction. Stadlberger inverts a 2D map of both coefficients.
+Here the angle comes from the lift law above. Thus the expected 2D
+lift already equals the strip lift. Keep the lift equation unchanged.
+On **every** strip, the moment residual is
+
+$$r_m=C_{m,\mathrm{wing}}-
+\left[C_{m,\mathrm{target}}+
+      (C_{m,\mathrm{wing}}-C_{m,\mathrm{expected}})\right]
+=C_{m,\mathrm{expected}}-C_{m,\mathrm{target}}.$$
+
+This cancellation removes the weak 3D moment response from the
+inverse problem. The polar still sets the camber on the last strip.
+The same camber acts on the full lattice, which sets the wing loads.
+There is no span cutoff, fitted tip factor or extra moment couple.
+
+Use the same discrete section, including images, as for the zero-lift
+shift. Let $M(g)=-2\sum_i(\xi_{q,i}-1/4)g_i/c$ be the section moment
+functional for circulation per unit speed $g$ [m] at clean bound
+locations $\xi_{q,i}$. Write $M_\theta$, $M_\alpha$ and $M_2$ for its
+values on the panel-angle solution and the two incidence responses.
+The latter two values are per radian. At the polar angle $\alpha_v$
+the equivalent section has moment
+
+$$\begin{aligned}
+C_{m,\mathrm{expected}}
+ &= M_\theta+M_\alpha(\alpha_v-\delta_1)-M_2\delta_2 \\
+ &= \underbrace{M_\theta+\alpha_0 M_\alpha}_{b}
+    +\underbrace{(M_\alpha/a)}_{s} C_{l,\mathrm{inv}}
+    +\underbrace{(k M_\alpha-M_2)}_{t}\delta_2 .
+\end{aligned}$$
+
+The uniform turn cancels at fixed lift. Keep the lift term because
+ground images and camber can give a nonzero $M_\alpha$. This equation
+also retains the flap increment exactly once. The 2D section gives
+all three coefficients from its existing right-hand sides.
+
+Write $x=(\delta_1,\delta_2)$ and stack the wing lift and expected
+section moment as $f=f_0-Dx$. Write $D_l$ for the lift rows of $D$.
+The moment intercept is $b+s C_{l,\mathrm{inv}}(0)$ on each strip.
+The moment rows are
+$D_m=\operatorname{diag}(s)D_l-[0\;\operatorname{diag}(t)]$.
+The derivative of
 the polar angles is
 $H=[I\;\operatorname{diag}(k)]-\operatorname{diag}(1/a)D_l$.
 For either coefficient $q$ with polar slope $m_q$ [1/rad], the residual is the
@@ -290,12 +348,42 @@ the table. The largest absolute residual of either coefficient must
 fall below `tol`. A sweep carries both angles forward. The branch search
 changes the starting value of $\delta_1$ and keeps the current $\delta_2$.
 
+**Limits.** Convergence tests the two section equations. It does not
+verify the sectional data or the local 3D pressure distribution.
+The linear section assumes small changes of angle. Neither the section
+model nor the correction describes separation of a tip vortex or
+nonlinear vortex lift on a swept wing.
+
+Ventorum checks the maximum absolute change of angle on the chord,
+$|\delta_1|+|\delta_2|/2$ [rad]. A turn of at least 90 deg gives a
+trust warning. If a trial leaves the principal range of signed angles
+($-\pi$ to $\pi$), the solver limits this trial and all later trials of
+this solve to the forward half-plane. On each strip that exceeds 90 deg,
+it scales both modes by the same factor to reach 90 deg. This numerical
+guard leaves the polar targets unchanged. The solver evaluates both
+section residuals after the limit. A residual above
+the tolerance means the solution did not converge. Check the strip
+loads and residuals when you refine the mesh.
+
 The result stores both angles in `details["delta"]` and `details["delta2"]`
-[rad]. The arrays `cm_inviscid`, `cm_viscous` and `cm_flap_offset` in
-`details` give the computed moment, the target and the offset added to the
-polar moment. All three are dimensionless. The tests in
-`tests/test_viscous_decambering.py` check the circulation moments on a
-swept wing with a flap and the change in pitching moment through stall.
+[rad]. The dimensionless moments in `details` have these meanings.
+
+- `cm_inviscid` is the actual 3D circulation moment of the strip.
+- `cm_expected` is the moment of the equivalent 2D section.
+- `cm_viscous` is the polar moment plus `cm_flap_offset`.
+
+Use `cm_expected - cm_viscous` to check the moment residual.
+The difference `cm_inviscid - cm_expected` measures the finite-wing
+correction. It can be large at the tip even when the residual is zero.
+
+The refinement tests in `tests/test_viscous_decambering.py` check
+integrated forces and moments, fixed span stations and tip unloading.
+For the attached cases where direct matching converged, they also
+compare strips at $|\eta|\leq 0.8$. The lift bound is the change for
+0.1 deg at $2\pi$ per radian. The absolute moment bound is 0.02,
+the change for a unit lift moved by two percent of the chord.
+These are regression limits for the test wings. They are not accuracy
+estimates for other configurations.
 
 ## Factorizations and sweeps
 
@@ -350,7 +438,90 @@ It is reported as `totals.CDp`, apart from the induced drag `totals.CDi` (Trefft
 - A single `TabulatedAirfoil` or `LinearAirfoil`: used on every strip, with the Glauert flap shift on a deflected strip.
 - A dict: maps a strip index, a surface name, a section airfoil name or `"default"` to one of the polars above. A key that matches none of them (for example a misspelt surface name) raises a `ValueError` that lists the valid keys. A strip without an entry uses the airfoil of its wing section; the result then has a trust note (and the lattice paths a `RuntimeWarning`).
 
-**Gaps of a section polar.** A section polar source drops the angles that do not converge, and the polar interpolates across them (the gap mask of the polar, see [](ventorum_2d.md)). When a polar of the condition has a bridged interval, the result gets a trust note with the number of strips that read their polar inside a bridged interval at the solution, the number of polars with gaps and the number of dropped angles (`last_dropped` of the sources and tables). The polar also gives one `RuntimeWarning` when the coupling reads it inside a gap. A strip with two bracketing sections counts when one of its two polars has a gap at its angle. The note has no penalty in the trust score. The polars that the coupling makes from other polars keep the gaps: the interpolation of a `PolarTable` at one operating point (`PolarTable.at`) marks each interval that bridges a dropped (NaN) point, a flap deflection (`deflected_airfoil`) keeps the mask of its base polar, and a blend of two polars (`blend_tabulated`) marks an interval when a polar with a weight above 0 bridges it.
+### Coverage of the section angles
+
+The load falls towards zero at a free tip. A section table can stop at
+positive lift even when it includes negative angles. In this case a
+constant end value can prevent the strip from unloading. The error can
+change circulation and induced drag across the wing.
+
+The coupling first solves with the supplied data. It checks the final
+strip reads, including those of a stopped iteration. A trial step alone
+does not change a polar. If a read lies outside a table or in a failed
+interval, the coupling can request more points from a live source.
+This includes a polar from the section source and an in-memory table
+from `build_polar_table`. A file without the provider remains a fixed
+table. The coupling does not infer settings from an airfoil name.
+
+A live polar or table keeps its source link in memory. `copy.copy`,
+`copy.deepcopy` and `clone()` keep the link, for a source polar and for
+a table. A pickled, saved or loaded table, a polar made from new data
+(for example with `dataclasses.replace`) and a table made with the
+constructor hold data only. These are fixed. `PolarTable.at` of a live
+table and the `polar` method of the Ventorum-2D and XFOIL sources return
+a private subclass of `TabulatedAirfoil` that keeps the link. It has the
+same data, the same interpolation and the same vectorised lookup as a
+`TabulatedAirfoil`.
+
+The source repeats the section calculation at the same Reynolds number,
+flap, height and transition settings. The request uses the source angle
+grid on the missing side. It includes the branch through zero lift and
+angles for continuation from zero incidence. When a read lies past the
+end of the source grid, the request continues at the grid step up to
+that read. Thus no long interval without a solution enters the table.
+A table repeats the solves at its grid nodes before interpolation in
+Reynolds number, flap and height. The solver keeps the original valid knots. Ventorum-2D drops
+failed points and rejects results with a near-wake sawtooth or a
+transition rule violation. See [](ventorum_2d.md).
+
+The extra section solves run in a thread pool with one worker less
+than the CPU count. With Ventorum-2D sources and a measured
+`panel2d_batch` plan in the machine profile, they use that plan. The
+split does not change a result. A source failure that is a convergence
+failure keeps the hold or the gap. Any other error of the source (for
+example a missing executable) stops the solve and goes to the caller.
+
+With new data the coupling repeats the iteration from the original
+start. It reuses the wing response. A solve with all reads inside valid
+intervals keeps its original interpolants. This matters because a new
+knot can change the cubic slope in an adjacent interval.
+
+An angle outside the available range uses the end values. An interval
+across a failed request uses interpolation. `PolarTable.at` marks each
+interval that bridges a missing grid point. A flap shift keeps the mask.
+A blend counts a gap in either component with positive weight. The polar
+warns once on a read in a gap. The existing diagnostic gives the strip,
+polar and dropped angle counts, even if no final read lies in the gap.
+
+Each branch reports `outside_table_strips` and `polar_gap_strips` in
+full strip order. A read at an exact knot counts as neither. A hold
+counts even when the stall flag takes precedence. The four fractions
+in `details["polar_coverage"]` are dimensionless.
+
+| Read | Fraction of span | Fraction of absolute lift |
+| --- | --- | --- |
+| Held at an end | `held_span` | `held_lift` |
+| Inside a failed interval | `gap_span` | `gap_lift` |
+
+Span uses the sum of strip widths [m]. Lift uses the sum of the
+absolute local lift [N/m] times strip width [m]. This keeps opposite
+loads from cancelling. With zero absolute lift the lift fractions are
+zero. A refused pressure solve has no strip solution and reports
+`None` for coverage.
+
+When the coupling extends a polar, the result has a note and
+`details["polar_extended"]`: one entry for each extended polar with its
+name, its Reynolds number and the new knots `new_alpha_deg` [deg]. The
+list is empty when no extension occurred. The data of the user's polar
+or table object do not change.
+
+The [trust score](trust_score.md) gives the full range penalty of 0.30
+when any strip holds an end value. A held tip can change the
+circulation and the induced drag of the whole wing, so a small held
+span fraction does not give a small error. Reads inside failed intervals
+alone give 0.30 times the larger of `gap_span` and `gap_lift`. There the
+value comes from an interpolation between two solved neighbours. A
+converged iteration can still have a coverage penalty.
 
 ## Hardware
 
@@ -537,15 +708,24 @@ In ground effect this is the pitch curve $C_l(\alpha; h_j)$, with one
 three points of the tangent). In free air one Morino factorization gives
 the lift at any onset angle and its exact derivative. A bracketed root
 finder (Brent 1973) solves this equation to the round-off of the curve
-(absolute tolerance $10^{-15}$ rad). The inversion of the
-tangent, $\alpha_{0,j,2D}+c_{l,j}/a_{j,2D}$, is the start value; the
-bracket grows from it in steps that double. The Newton Jacobian uses
+(absolute tolerance $10^{-15}$ rad). The search follows the attached
+branch from zero incidence. It brackets the first zero of the lift
+slope before it searches for a lift root in an interval that contains
+an extremum. This selects the attached root when two angles give the
+same lift. The Newton Jacobian uses
 $\partial\alpha_{e,j}/\partial c_{l,j}=1/C_l'(\alpha_{e,j})$, with a
 central difference of $10^{-5}$ rad on the pitch curve
 (`GROUND_CURVE_STEP`) and the exact derivative in free air. The search stays at the attitudes between $-90$
-and $+90$ deg at which the cut section clears the ground. A lift outside
-the range of these attitudes gets the tangent continuation from the
-last attitude of the range and a trust note. The reported section line
+and $+90$ deg at which the cut section clears the ground. At a lift
+extremum the angle stays at the extremum for any further increase in
+the requested lift magnitude. The Jacobian uses the zero derivative
+of this constant continuation. When ground contact comes first, the
+solver continues the last clear tangent. If the slope vanishes in the
+last search interval before contact, the solver uses the section-line
+slope for the continuation from that extremum. If the section touches
+the ground at zero incidence, or if its lift slope there is not
+positive, the solver uses the section line alone.
+A request outside the branch gives a trust note. The reported section line
 (`lift_slope_section`, `alpha0_section`) and the moment quadratic stay
 those of the tangent; the inviscid section moment is read at the
 inverted angle.
@@ -656,9 +836,12 @@ the conventions. `SpanwiseResult.Cd_profile` holds $C_{d,j}$ of each strip
 The lumped section moment correction is
 
 $$\Delta C_{m,j}=C_{m,\mathrm{visc},j}(\alpha_{v,j})
--C_{m,2D,\mathrm{inv},j}(\alpha_{e,j}),\qquad
-\alpha_{e,j}=\alpha_{0,j,2D}+C_{l,p,j}/a_{j,2D}.$$
+-C_{m,2D,\mathrm{inv},j}(\alpha_{e,j}).$$
 
+Here $\alpha_{e,j}$ is the angle from the attached branch above. If
+the polar has no moment data, $\Delta C_{m,j}=0$. The strip keeps its
+pressure moment, including the effect of a deflected flap. A supplied
+zero moment is a valid target and differs from missing data.
 The strip moment receives this correction about its local span axis.
 The area-and-chord integral corrects the total body moments. The pressure
 distribution itself keeps its one-variable correction. A polar with the

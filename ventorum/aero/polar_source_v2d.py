@@ -55,6 +55,7 @@ definitions in ground effect).
 
 from __future__ import annotations
 
+import copy
 import functools
 import hashlib
 import inspect
@@ -65,6 +66,7 @@ from typing import Any
 import numpy as np
 
 from ventorum.aero.polar_cache import PolarCache
+from ventorum.aero.polar_table import _SourcePolar
 from ventorum.aero.xfoil_runner import check_flap
 from ventorum.airfoil import airfoil
 from ventorum.airfoil.naca import is_naca_designation
@@ -510,6 +512,10 @@ class Ventorum2DPolarSource:
         # The section goes to unit chord with its leading edge at the origin
         # (no rotation), so that the height is in chords and the hinge is a
         # fraction of the chord. The reference options get the same map.
+        # Repeat the original map exactly once on each extension. The
+        # reference values here are still in the input section frame.
+        inputs = dict(section=copy.deepcopy(shape), Re=re_val, mach=mach_val,
+                      flap=flap_tup, height=h_val, **settings)
         origin, scale = shape.unit_chord_map()
         shape = shape.to_unit_chord()
         settings = _unit_chord_settings(settings, origin, scale)
@@ -550,7 +556,7 @@ class Ventorum2DPolarSource:
                 if dropped:
                     hit.gap_mask = gap_mask(unique_req, np.degrees(np.atleast_1d(hit.alpha)))
                 _warn_low_re((), re_val, "Ventorum2DPolarSource.polar")
-                return hit
+                return _SourcePolar.wrap(hit, self, unique_req, **inputs)
 
         # A section with n_panels + 1 points keeps its own nodes.
         if len(shape.coords) != self._n_panels + 1:
@@ -636,4 +642,4 @@ class Ventorum2DPolarSource:
         if payload is not None and self._cache is not None:
             self._cache.put(payload, polar)
 
-        return polar
+        return _SourcePolar.wrap(polar, self, unique_req, **inputs)

@@ -81,6 +81,52 @@ def test_mean_chord_step_uses_strip_widths_and_chord_count():
         assert _march(ac, cond, 16, spacing).dt == pytest.approx(0.7 / (16 * cond.V_inf))
 
 
+def test_part_span_flap_uses_the_mesh_strip_areas():
+    """Each extra strip at a flap end has its own planform area [m^2]."""
+    ac = _wing(ar=8, section="0012", n_span=6, tip=0.6)
+    ac.surfaces[0].controls = [vt.ControlSurface(eta_start=0.2, eta_end=0.7, deflection=np.radians(10))]
+    cond = vt.FlightCondition(V_inf=30, alpha=np.radians(4))
+    march = _march(ac, cond, 8, backend="numpy", initial_wake="steady", wake_alignment="body")
+    mesh = march.solver.mesh
+    y = mesh.nodes[mesh.wake_edges[:, 2:], 1]
+    width = abs(y[:, 1] - y[:, 0])
+    chord = 1 - 0.4 * abs(y.mean(axis=1)) / 4
+    assert len(width) > 12
+    _roundoff(march.strip_area[mesh.strip[mesh.wake_edges[:, 0]]], width * chord)
+    assert march.dt == pytest.approx(0.8 / (8 * cond.V_inf))
+    first = march.advance()
+    assert first.strip_cl.shape == width.shape
+    _roundoff(first.mu, march.solver.solve(cond).mu)
+    _roundoff(march.advance().strip_cl, first.strip_cl)
+
+
+@pytest.mark.parametrize("disturbance", ["gust", "pitch"])
+def test_steady_start_preserves_a_step_at_time_zero(disturbance):
+    """A disturbance at time zero has the same response after one steady sample."""
+    ac = _wing(section="2412")
+    cond = vt.FlightCondition(V_inf=10, alpha=0.0)
+    dt = 1 / (8 * cond.V_inf)
+    kw = dict(dt=dt, initial_wake="steady", wake_alignment="body")
+    motion = {}
+    if disturbance == "gust":
+        gust = np.array([0.0, 0.0, 0.5])
+        early = _march(ac, cond, 8, uniform_gust=lambda t: gust, **kw)
+        late = _march(ac, cond, 8, uniform_gust=lambda t: gust if t >= dt else np.zeros(3), **kw)
+    else:
+        early, late = [_march(ac, cond, 8, **kw) for _ in range(2)]
+        motion["pitch"] = 0.05
+    steady = late.advance()
+    for i in range(4):
+        a, b = early.advance(**motion), late.advance(**motion)
+        if i == 0:
+            _roundoff(early._strengths[0], steady.mu_w)
+            _roundoff(a.mu_dot, (a.mu - steady.mu) / dt)
+        _roundoff(a.cp, b.cp)
+        _roundoff(_coeffs(a), _coeffs(b))
+    assert early.step == 4
+    assert early.solver.factorization_count == 1
+
+
 @pytest.mark.parametrize("n_span", [2, 4])
 @pytest.mark.parametrize("initial", ["impulsive", "steady"])
 def test_six_axis_direct_solve_and_backend_parity(initial, n_span):
@@ -101,6 +147,21 @@ def test_six_axis_direct_solve_and_backend_parity(initial, n_span):
     old_rows, old_strength, history = [], [], []
     prev_te = prev_shed = None
     drift = dt * speed * wind[0]
+    edge = np.stack([wake.p_left, wake.p_right], axis=1)
+    if initial == "steady":
+        # The rates start at time zero. Solve the undisturbed mean state
+        # first. Only the sheet aft of its shed line is a material row.
+        mat = c.copy()
+        block = doublet_potential(x, wake.panels)
+        mat[:, up] += block
+        mat[:, lo] -= block
+        mean = np.linalg.solve(mat, b @ (normals @ (speed * wind[0])))
+        history.append(mean)
+        prev_te = edge - ac.ref_point
+        prev_shed = prev_te + [0.25 * dt * speed, 0, 0]
+        back = prev_te + [solver.wake_length, 0, 0]
+        old_rows.append(np.stack([prev_shed[:, 0], back[:, 0], back[:, 1], prev_shed[:, 1]], axis=1))
+        old_strength.append(mean[up] - mean[lo])
     for i in range(5):
         time = i * dt
         angles = time * rates
@@ -120,29 +181,19 @@ def test_six_axis_direct_solve_and_backend_parity(initial, n_span):
         _roundoff(a.sigma, sigma)
         rhs = -b @ sigma
         mat = c.copy()
-        edge = np.stack([wake.p_left, wake.p_right], axis=1)
         te = (edge - ac.ref_point) @ rot.T + offset
         for row in old_rows:
             row += drift
-        if i or initial == "steady":
-            if i == 0:
-                # The steady solve includes the whole sheet. Only the part
-                # downstream of the initial shed line moves with the air.
-                shed = te + [0.25 * dt * speed, 0, 0]
-                back = te + [solver.wake_length, 0, 0]
-                old_rows.append(np.stack([shed[:, 0], back[:, 0], back[:, 1], shed[:, 1]], axis=1))
-                old_strength.append(a.mu_w)
-            else:
-                shed = 0.75 * te + 0.25 * (prev_te + drift)
-                if prev_shed is not None:
-                    far = prev_shed + drift
-                    old_rows.append(np.stack([shed[:, 0], far[:, 0], far[:, 1], shed[:, 1]], axis=1))
-                    old_strength.append(history[-1][up] - history[-1][lo])
-                for row, strength in zip(old_rows, old_strength):
-                    rhs -= doublet_potential(x, (row - offset) @ rot + ac.ref_point) @ strength
-                back = shed
+        if prev_te is not None:
+            shed = 0.75 * te + 0.25 * (prev_te + drift)
+            if prev_shed is not None:
+                far = prev_shed + drift
+                old_rows.append(np.stack([shed[:, 0], far[:, 0], far[:, 1], shed[:, 1]], axis=1))
+                old_strength.append(history[-1][up] - history[-1][lo])
+            for row, strength in zip(old_rows, old_strength):
+                rhs -= doublet_potential(x, (row - offset) @ rot + ac.ref_point) @ strength
             prev_shed = shed
-            row = np.stack([te[:, 0], back[:, 0], back[:, 1], te[:, 1]], axis=1)
+            row = np.stack([te[:, 0], shed[:, 0], shed[:, 1], te[:, 1]], axis=1)
             block = doublet_potential(x, (row - offset) @ rot + ac.ref_point)
             mat[:, up] += block
             mat[:, lo] -= block
@@ -151,9 +202,9 @@ def test_six_axis_direct_solve_and_backend_parity(initial, n_span):
         _roundoff(a.mu, np.linalg.solve(mat, rhs))
         history.append(a.mu)
         derivative = np.zeros_like(a.mu)
-        if i == 1:
+        if len(history) == 2:
             derivative = (a.mu - history[0]) / dt
-        if i >= 2:
+        if len(history) >= 3:
             derivative = (3 * a.mu - 4 * history[-2] + history[-3]) / (2 * dt)
         _roundoff(a.mu_dot, derivative)
         cp = (np.sum(onset**2 - a.velocity**2, axis=1) + 2 * derivative) / speed**2

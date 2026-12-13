@@ -8,6 +8,7 @@ import warnings
 import numpy as np
 import pytest
 
+from ventorum.airfoil.naca import naca4
 from ventorum.airfoil.paneling import AirfoilSpline, repanel, repanel_cosine
 
 CHORD = 1.0
@@ -94,6 +95,16 @@ def test_repanel_node_count() -> None:
     for coords in (ellipse_coords(), naca_symmetric_coords()):
         assert repanel(coords, n_panels=N_PANELS).shape == (N_PANELS + 1, 2)
         assert repanel(coords, n_panels=40).shape == (41, 2)
+
+
+@pytest.mark.parametrize("scale", [0.01, 100.0])
+def test_repanel_tolerance_scales_with_the_chord(scale: float) -> None:
+    coords = naca4("2412", 161)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        reference = repanel(coords, n_panels=60)
+        scaled = repanel(coords * scale, n_panels=60)
+    np.testing.assert_allclose(scaled / scale, reference, atol=1e-12, rtol=0.0)
 
 
 def test_repanel_keeps_trailing_edge_points() -> None:

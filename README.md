@@ -169,6 +169,7 @@ Keys carry units. Invalid inputs are refused, calls have a work budget, and outp
 - **Unsteady scope:** vortex-ring histories use a prescribed wake. They do not model wake roll-up or a resolved 3D viscous wake.
 - **Ground effect:** flat, rigid ground with explicit strike checks. Small clearances need mesh and validity checks. The lifting-line methods refuse clearances below their stated limit.
 - **Verification is not validation:** agreement with analytical solutions or another tool does not establish accuracy against experiments. A HIGH trust rating is not a certification.
+- **Published methods, independent code:** every model comes from the open literature and is cited in the [theory manual](docs/theory/index.md#sources-and-relation-to-other-tools). Some of these methods are also used by other programs (for example the source and doublet panel method described in the VSAERO theory report, NASA CR-4023). Ventorum shares these underlying models, but it is not a copy or an open-source version of any other program: its code is written independently from the published equations, and it has no affiliation with the owners of other programs.
 
 [Detailed solver limits](docs/user/solvers.md) · [3D-panel limits](docs/user/how_to_panel3d.md) · [Trust model](docs/theory/trust_score.md)
 

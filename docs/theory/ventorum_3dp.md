@@ -741,10 +741,11 @@ The 3D panel method implementation is also verified by tests in the test suite:
 - E. Trefftz, "Prandtlsche Tragflaechen- und Propeller-Theorie", *Zeitschrift fuer angewandte Mathematik und Mechanik*, Vol. 1, 1921.
 - C. Wieselsberger, "Wing Resistance Near the Ground", NACA TM-77, 1922; translated from *Zeitschrift fuer Flugtechnik und Motorluftschiffahrt*, Vol. 12, No. 10, 1921.
 
-## Time march for a rigid body in free air
+## Time march in free air or over flat ground
 
-The private CPU stepper in `ventorum.panel3d.unsteady` uses a full, fixed
-surface mesh. It follows L. Morino and C. C. Kuo (1974), L. Morino,
+The private CPU stepper in `ventorum.panel3d.unsteady` uses fixed panel
+indices. The body can carry moving plain controls. The method follows
+L. Morino and C. C. Kuo (1974), L. Morino,
 L. T. Chen and E. O. Suciu (1975), and L. Morino and M. Gennaretti (1992).
 For time stepping and unsteady pressure, see J. Katz and B. Maskew (1988)
 and J. Katz and A. Plotkin (2001, chapter 13).
@@ -752,7 +753,9 @@ and J. Katz and A. Plotkin (2001, chapter 13).
 ### Body system and wake
 
 Let $R$ rotate body geometry axes into the mean flight frame. Translation
-inputs use the mean wind axes. The 3-2-1 angles and angle rates use the
+inputs use the mean wind axes in free air. Over ground, the vertical
+axis follows the ground normal. The lateral axis follows its cross
+product with the mean stream. The 3-2-1 angles and angle rates use the
 convention of the [lattice time march](unsteady_time_domain.md).
 In body axes the onset velocity at displacement $\mathbf r$ [m] from the
 moving reference point is
@@ -764,13 +767,17 @@ $$
 $$
 
 The velocities and source strength $\sigma$ are in m/s. The angular
-velocity $\boldsymbol\omega$ is in rad/s. A uniform gust acts like the
-opposite rigid translation. It also convects the wake. There is no
-background pressure gradient or Froude-Krylov force.
+velocity $\boldsymbol\omega$ is in rad/s. The stepper treats a uniform
+gust as the opposite rigid translation in the onset. It omits the
+background pressure gradient and thus the Froude-Krylov force, also
+on a thick body. In free air the gust convects the wake with the same
+relative displacement as that translation. Over ground a vertical
+gust does not change the height of the body or the wake.
 
-The body doublet matrix $C$, source operator $B$ and surface gradient
-are fixed. The solver assembles the six columns of $-B\sigma$ for unit
-translations and rates once. It factors $C$ once. Let $E$ take the upper
+With fixed controls, the real body doublet matrix $C$, source operator
+$B$ and surface gradient are fixed. For rigid motion and uniform gusts the solver
+assembles the six columns of $-B\sigma$ for unit translations and
+rates once. In free air it factors $C$ once. Let $E$ take the upper
 minus lower doublet jump at each trailing edge. Let $D$ contain the
 influences of the attached wake row. With $b$ equal to the source
 right-hand side minus the potential of the older rows, the Morino
@@ -801,8 +808,9 @@ This places the shed vorticity in the range given by Katz and Plotkin
 the last panel length equals the wake step. The row between
 $\mathbf s_n$ and $\mathbf s_{n-1}+\mathbf a_n$ carries $g_{n-1}$.
 Thus the change in circulation lies on the current shed line. Each
-older row moves with the free stream. Body alignment uses the same
-speed along the mean body $x$ axis. For a uniform gust, the stepper
+older row moves with the free stream and the local gust. In free air,
+body alignment uses the same mean speed along the mean body $x$ axis.
+For a uniform gust, the stepper
 integrates the added displacement with Simpson's rule.
 There is no wake roll-up. The solver uses the steady flat-panel projection
 for each wake quadrilateral. Use motions for which the wake stays clear
@@ -810,13 +818,90 @@ of the body. The steady starting sheet has a crossing check. The moving
 sheet has no general crossing check.
 
 An impulsive start has no wake at the first sample. The next sample
-has only the attached row. A steady start uses one body-axis panel
-per strip with the steady solver's wake length [m].
+has only the attached row. A steady start uses one panel per strip
+with the steady solver's wake length [m]. It follows the body axis
+in free air and the stream parallel to the ground over a plane. The stepper solves
+the mean condition without motion or gust. If a disturbance starts
+at time zero, this steady solution supplies the previous sample. The
+gust is zero before time zero, including at the preceding half step.
 While the wing stays at rest and convection is along that sheet, the
 stepper keeps the finite sheet compressed. This keeps its downstream
 end at the steady cut. At release the part aft of the initial shed line
 moves as one row. The initial shed line lies at most as far aft as the
-steady cut. For steady comparisons at nonzero incidence, use body alignment.
+steady cut. In free air at nonzero incidence or sideslip, free-stream convection
+moves the initial sheet away from the body axis. The loads can then
+change even on a fixed wing. Use body alignment for a steady comparison.
+
+### Spatial gusts and wind shear
+
+The field uses the [lattice gust convention](unsteady_time_domain.md).
+It receives points in mean geometry axes [m] and time [s]. It returns
+one velocity vector [m/s] per point. The stepper binds the mean flow
+and plane to a gust object without changing the original object.
+It samples the gust at the moving pivot for the load report. At each
+body collocation point $\mathbf x_i$ the field gives a separate onset
+and source increment
+
+$$
+\sigma_{g,i}=-\hat{\mathbf n}_i\cdot R^T\mathbf v_g(\mathbf x_i,t).
+$$
+
+These increments need not lie in the span of the six unit sources.
+For a field the stepper retains $B$ and applies it to the total source
+vector. The local onset also enters both speeds in the pressure equation.
+A rotational shear is a prescribed velocity field. The method does
+not solve for the evolution of the vorticity in that shear.
+
+The stepper advances the previous trailing edge, the previous shed
+line and all older wake corners with the lattice march's fourth-order
+Runge-Kutta rule. Each stage samples the field at its own positions
+and time. The quarter-step construction above then uses the advected
+edge. In ground effect only the component of the gust parallel to the
+ground moves those points. The body receives the complete prescribed
+gust. The solver images the perturbation flow. A prescribed gust with
+a normal velocity at the plane can violate the ground boundary condition.
+Because the normal gust component does not move the wake over ground,
+a ground run does not approach the free-air run with the same gust
+as the height increases: the two wakes differ by the time integral of
+the normal gust velocity. This difference is second order in the
+ratio of gust speed to flight speed.
+
+### Moving ground images and symmetry
+
+Supply the fixed ground plane in mean geometry axes, as in the lattice
+stepper. Let the plane satisfy $\mathbf k\cdot\mathbf x=o$ with unit
+normal $\mathbf k$. Let $\mathbf p$ be the mean pivot and $\mathbf a$
+its displacement [m]. The plane in body axes has
+
+$$
+\mathbf k_b=R^T\mathbf k,\qquad
+o_b=o-\mathbf k\cdot(\mathbf p+\mathbf a)+\mathbf k_b\cdot\mathbf p .
+$$
+
+The stepper checks all body nodes before it samples a gust or changes
+the wake. Contact or penetration raises `GroundStrikeError`. Convection
+is parallel to the ground. The new shed line lies between the current
+edge and the advected old edge, so it also stays above the plane.
+
+Reflect each body panel and each wake panel in this plane. Reverse
+the corner order to keep the outward normal. The image has the same
+strength as the real panel (Katz and Plotkin, 2001, chapter 13).
+For each new relative pose the stepper assembles the image operators
+and factors $C+C_{\rm img}$ by direct LU. It uses the source term
+$-(B+B_{\rm img})\sigma$ and subtracts both the real and image
+potentials of every shed row. The Woodbury solve uses $D+D_{\rm img}$
+for the attached row. Motion parallel to the plane leaves the body
+factors valid. The wake can still change.
+
+The private builder accepts a declaration of longitudinal motion
+because it receives future poses one at a time. For a symmetric
+aircraft, centred pivot, symmetric flow and symmetric controls, it
+can then fold the left body and wake onto the right half. The fold
+includes their ground images. The stepper checks gust symmetry on
+both sides at each sample. Lateral motion, roll, yaw and asymmetric
+gusts require a full mesh. The surface gradient uses the reconstructed
+doublets across the root. Pressure integration and strip lift cover
+both halves.
 
 ### Pressure and loads
 
@@ -830,8 +915,9 @@ $$
 
 Here $\mathbf V_{\rm surf}$ [m/s] is the tangential onset minus the
 surface gradient of $\mu$. The derivative follows the same panel.
-The first sample omits the impulse at the start and uses zero.
-The next sample uses a backward difference. Later samples use
+With no previous sample the derivative is zero. With one previous
+sample the stepper uses a backward difference. This includes a
+disturbance at time zero after a steady start. Later samples use
 $(3\mu_n-4\mu_{n-1}+\mu_{n-2})/(2\Delta t)$ [m$^2$/s$^2$].
 
 The pressure force acts at each panel's area centroid. The stepper
@@ -841,15 +927,130 @@ axes and moments on the mean body axes. Drag comes from pressure
 integration. The steady Trefftz construction does not include the
 energy of the shed spanwise vorticity.
 
+### Sealed moving controls
+
+The private aircraft builder takes the names of the controls that can
+move. The aircraft deflections give the trim angles [rad]. Each sample
+can supply an absolute angle [rad] and an angular rate [rad/s] for
+each name. The defaults are the trim angle and zero rate. Controls
+with the same name keep their own hinge lines. A command at time zero
+after a steady start releases the wake from the trim trailing edge.
+
+The rig uses the [steady plain flap](panel3d_controls.md) with the hinge
+at mid thickness (H. Glauert, 1927). Positive deflection lowers the
+trailing edge on a horizontal wing. A linear spanwise ramp seals each
+side edge over 0.2 local chords, subject to the steady limits on the
+available span. The ramp is a Ventorum approximation. It has no slot
+or separate side face. The flat caps close the tips.
+
+The steady builder normally omits neutral controls. On a private copy,
+the rig uses the smallest positive normal float64 angle at zero to
+retain the hinge station and both ends of every ramp. The resulting
+rotation is below mesh precision. The rig takes only the new node
+coordinates from subsequent steady meshes. It checks the panel and
+wake connectivity before it accepts a pose. The same panel index then
+identifies all samples for the backward difference, even across zero.
+
+At station $j$, let $\mathbf H_j$ [m] be the midpoint of the two neutral
+hinge nodes. The steady mesh rotates the trailing edge exactly. Its turn
+from neutral to a known positive angle gives a signed unit axis
+$\mathbf a_j$ and the local fraction $f_j$ of the command. This includes
+the ramp and the sign on the left wing. On the aft side of the hinge,
+the material velocity relative to the rigid body is
+
+$$
+\mathbf u_j=f_j\dot\delta\,\mathbf a_j\times(\mathbf x_j-\mathbf H_j).
+$$
+
+Use zero on the fixed side. Average the velocities at the distinct
+corners of a panel to obtain $\mathbf u$ [m/s]. This gives the hinge
+velocity at the collocation point for a rigid turn. It also interpolates
+the two station velocities across a transition.
+
+The steady section construction resamples the rotated outline. Thus the
+grid can slide over the material, especially at the hinge, the ramps
+and the closing panels. Let $\mathbf w$ [m/s] be the derivative of the
+collocation point in body axes. For each moving hinge, differentiate
+the corner positions with respect to its angle. Multiply by the rate,
+sum over hinges and average over the distinct corners. The centred
+difference uses an angular step of $\epsilon^{1/3}$ rad for float64
+machine precision $\epsilon$. This balances the second-order truncation
+error and the round-off error of the subtraction. At a travel limit
+use the second-order inward difference. This calculation needs no
+future sample and no additional flow solve.
+
+The resampled panels do not turn exactly as a rigid flap, mainly at
+the hinge notch. There the normal parts of $\mathbf w$ and the rigid
+hinge velocity differ by a few percent of the trailing-edge speed.
+Thus replace the normal part of the hinge velocity with that of the
+grid,
+
+$$
+\mathbf u\leftarrow\mathbf u+\mathbf n\,[(\mathbf w-\mathbf u)\cdot\mathbf n].
+$$
+
+The sources then match the normal velocity of the discrete moving
+surface. The tangential part of $\mathbf u$ stays the hinge velocity.
+Subtract $\mathbf u$ from the rigid onset to get $\mathbf V_k$ for the
+source strength and the two speeds in the pressure equation.
+
+The stepper does not calculate the rates from the commanded angles.
+The caller supplies rates that agree with the angle history. An angle
+change with a zero rate moves the surface without hinge velocity.
+
+The derivative along the grid is $\dot\mu_g$ [m$^2$/s$^2$]. Apply the
+chain rule to the external potential $-\mu$ (Morino and Gennaretti,
+1992, Katz and Plotkin, 2001). The pressure becomes
+
+$$
+C_p=\frac{\|\mathbf V_k\|^2-\|\mathbf V_{\rm surf}\|^2+
+  2\left[\dot\mu_g-(\mathbf w-\mathbf u)\cdot\nabla_s\mu\right]}
+  {V_\infty^2}.
+$$
+
+After the replacement $\mathbf w-\mathbf u$ is tangential. The correction
+vanishes where the grid follows the material. Use the collocation point
+for this derivative and the area centroid for the moment arm.
+
+The hinge rates require the full source operator $B$. For a change in
+angle, recompute the rows of $B$ and $C$ for panels with moved corners.
+Recompute their columns in the remaining rows. A symmetric full mesh
+can reuse real body entries under simultaneous reflection of target
+and source. The two sides still have independent unknowns. At a fixed
+ground plane in body axes, update the same blocks of the image matrices.
+If the plane also changes, rebuild the image matrices. Factor the new
+system by direct LU. A change of rate alone leaves the factors valid.
+
+Update the sparse gradient rows of moved panels and their corner
+neighbours. Include the surrounding panels in each fit. Retain the
+complete root section for a swept nose stencil. The attached wake row
+follows the moved trailing edge. Rows already shed retain their own
+geometry and strength as they convect.
+
+Use separate control edges and $|\delta|\leq 30$ deg. Adjacent active
+controls and opposite deflections at a common root would need a gap
+closure whose triangle count can change. The moving rig refuses these
+cases. It also refuses two active controls on a surface if their
+facing transitions overlap, that is if the gap in span parameter is
+less than the sum of the two half transition widths. The steady builder
+shortens overlapping transitions to the gap, and a small gap gives
+sliver panels and incorrect loads. A declared antisymmetric control
+needs a full mesh even at neutral. The local rotation assumes a fixed section plane. The checks
+do not cover a fold guard that changes this plane during motion.
+The method assumes attached inviscid flow, Morino Kutta and a prescribed
+wake. The geometry range does not establish accuracy at large angles.
+
 ### Resolution and checks
 
 The step [s] is uniform. Its default is
 $\Delta t=\sum_s A_s/(V_\infty n_c\sum_s w_s)$, with strip areas
 $A_s$ [m$^2$], widths $w_s$ [m] and chordwise count $n_c$. Thus a cosine
-mesh uses the mean chordwise panel length. Its last panel can be much
-shorter. Refine the time step and chord count independently. The
-second-order derivative on a smooth closed body does not imply
-second-order convergence of a shed wake.
+mesh uses the mean chordwise panel length. The step and strip lift use
+the actual mesh strips, including the strips at the ends of a deflected
+control. The last chordwise panel can be much shorter than the mean.
+Refine the time step and chord count independently. The second-order
+derivative on a smooth closed body does not imply second-order
+convergence of a shed wake.
 
 `tests/test_panel3d_unsteady.py` compares the body solution with a
 direct solve and the added mass and pressure with H. Lamb (1932,
@@ -869,6 +1070,129 @@ a change in incidence. The default cosine mesh meets the harmonic
 test bounds at its mean-length step. The same chord count with uniform
 spacing can miss them. Check convergence for the motion of interest.
 
+### Gust and ground checks
+
+`tests/test_panel3d_unsteady_ground.py` uses the following bounds.
+They apply to the specified grids and motions.
+
+- At $h/c=0.5$ the six-axis test solves a second free-air aircraft
+  with its own unknowns and wake history. It compares sources, doublets,
+  trailing-edge jumps, pressure and loads at every step. The limit is
+  $10^{-12}$ of the largest absolute reference value in each array,
+  with an absolute floor of $10^{-14}$. Only floating-point round-off
+  separates the two formulations. The folded and full solutions use
+  the same limit.
+- For the sharp edge on the aspect-ratio 40 wing, divide the midspan
+  lift increment by $2\pi w_g/V_\infty$. Compare at $s=2V_\infty t/c$
+  of 1, 2, 2.25, 5 and 10 with 16 and 32 steps per chord. Four uniform
+  chordwise panels enter the gust per step. This resolves the last part
+  of the chord before the pressure derivative samples the trailing edge.
+  At $s=2$ the front is at the trailing edge. There the panel lift has
+  a trailing-edge crossing transient: it is above the value at
+  $s=2.25$, so the curve is not monotonic at the crossing, and its
+  error converges more slowly than first order. During passage the
+  error against the Fourier integral of the Sears function must
+  decrease from 16 to 32 steps. The limits at 32 steps are measured
+  envelopes, not derived bounds: $0.06$ for the crossing transient at
+  $s=2$ and $0.02$ at $s=1$ and $2.25$. After passage the limit is the
+  thickness ratio ($0.04$) for the thin-wing limit. For the
+  two-exponential fit of Sears and Sparks (1941), add its approximation
+  error allowance of $0.041$ at the first station and $0.008$ at $s=2$,
+  5 and 10.
+- On the aspect-ratio 6 wing, compare the 1-cosine gust, linear shear
+  and plunge with the time-domain lattice at the same sample times.
+  Use the thin-wing motion limits of $0.12$ for total and midspan lift
+  and $0.04$ for quarter-chord moment, all relative to peak lattice
+  lift. The finite thickness, different chord spacing and different
+  trailing-edge closures affect the loads. The moment limit uses the
+  shorter quarter-chord lever arm. In the shear test the mean lift
+  dominates the peak. That test thus also applies the same limits to
+  the change from the initial value of each load, relative to the peak
+  change in lattice lift. It clusters spanwise strips at the dihedral
+  joint.
+- The plunge starts at $h/c=0.5$. After one chord of acceleration the
+  downward speed is $0.04 V_\infty$. Each solver repeats the same sink
+  history in free air. The ground increment of lift is the difference
+  between the two histories. Each solver also supplies its own steady
+  increment at the same gap and relative velocity, projected on the
+  mean vertical and scaled with the mean dynamic pressure. At two
+  through five chords of travel, both increments must rise. At two
+  chords the transient increment must be below the steady increment.
+  Its ratio to the steady increment must then rise, as the lag decays.
+  This is consistent with the trend of Nuhait and Mook (1989). It does
+  not fit a published load curve. The test does not require the
+  transient increment to stay below the steady one at later samples.
+
+### Moving control checks
+
+`tests/test_panel3d_unsteady_controls.py` checks closure, positive
+volume, fixed connectivity and self-influence $+1/2$ from $-30$ to
+$+30$ deg. A steady start at fixed deflection must reproduce the
+steady panel solution with the same backend and wake alignment. The
+test checks sources, doublets, wake jumps, surface velocity, pressure
+and coefficients. The bound on each array is the larger of $10^{-14}$
+and $10^{-12}$ times its largest absolute reference value. The same
+bound applies to the moving flap over ground at $h/c=0.5$. The reference
+solves for both aircraft and their wakes in free air at each step.
+
+For a full-span flap on a rectangular NACA 0004 wing of aspect ratio 6,
+compare the histories with the lattice time march. Both use the same
+sampled angles and rates. The hinge is at $x/c=0.75$. Use 16 steps per
+chord. Exclude the initial half chord after a step, as for the incidence
+step. For a sinusoid use the second cycle. Divide the maximum absolute
+difference in each history by the peak absolute lattice lift coefficient
+in that interval. The bounds are 12% for lift and 4% for moment.
+`test_thin_flap_against_time_rings` applies them and prints the
+measured errors.
+
+For aspect ratio 40, compare the midspan lift per radian with
+[T. Theodorsen (1935), NACA Report 496, equation X](https://ntrs.nasa.gov/api/citations/19930090935/downloads/19930090935.pdf).
+Let $d=2x_h/c-1$, $\theta=\arccos d$ and $b=\sqrt{1-d^2}$. For
+$\exp(i\omega t)$ and $k=\omega c/(2V_\infty)$, the flap terms give
+
+$$
+\begin{aligned}
+T_1&=d\theta-(2+d^2)b/3, & T_4&=db-\theta,\\
+T_{10}&=\theta+b, & T_{11}&=(1-2d)\theta+(2-d)b,\\
+\frac{\hat C_l}{\hat\delta}
+  &=k^2T_1-ikT_4+C(k)(2T_{10}+ikT_{11}).
+\end{aligned}
+$$
+
+Here $C(k)=H_1^{(2)}(k)/(H_1^{(2)}(k)+iH_0^{(2)}(k))$. The sinusoid
+has $k=4\pi/25$. The complex first harmonic includes the phase error.
+For a unit step the first two terms give impulses only at the jump.
+At positive time $s$ in semichords from the jump the regular response
+is $2T_{10}\Phi(s)+T_{11}\Phi'(s)$. Obtain the Wagner function by
+inversion,
+
+$$
+\Phi(s)=1+\frac{2}{\pi}\int_0^\infty
+   \frac{\operatorname{Im} C(k)}{k}\cos(ks)\,{\rm d}k .
+$$
+
+Differentiate the integral for $\Phi'$. The sampled jump lies halfway
+between the last zero and the first deflected sample. Interpolate the
+lift at $s=1,2,5,10$. Take the largest absolute relative error over
+these four points. For each motion this error must fall as the chord
+count and steps per chord double together, with 8, 16 and 32 panels
+per chord. `test_flap_limit_with_joint_refinement` applies this rule
+and prints the errors. Its fine-grid limits are 1.5% for the step and
+2% for the sinusoid. They are measured envelopes, rounded up to the
+next half percentage point. They are bounds on the agreement, not a
+proof of convergence to the theory.
+
+The envelopes apply only to these grids, the 0.005 rad command and the
+specified sampling intervals. Individual step samples can cross the
+theoretical curve during refinement. The fine-grid sinusoid gives the
+same result at aspect ratio 80, so the span is not the main cause of
+the remaining difference. This difference is mainly in magnitude, and
+it increases with the thickness ratio of the section. Theodorsen's
+theory applies to a flat plate. For the step, the finite span reduces
+the late samples. On the aspect-ratio 40 wing the steady midspan lift
+of the flap is below $2T_{10}$. Thus at $s=5$ and 10 the agreement
+includes a span effect opposite in sign to the thickness effect.
+
 ### Additional sources for the time march
 
 - L. Morino, L. T. Chen and E. O. Suciu, "Steady and Oscillatory Subsonic and Supersonic Aerodynamics around Complex Configurations", *AIAA Journal*, 1975.
@@ -877,3 +1201,8 @@ spacing can miss them. Check convergence for the motion of interest.
 - H. Wagner, "Uber die Entstehung des dynamischen Auftriebes von Tragflugeln", *ZAMM*, 1925.
 - R. T. Jones, "The Unsteady Lift of a Wing of Finite Aspect Ratio", NACA Report 681, 1940.
 - T. Theodorsen, "General Theory of Aerodynamic Instability and the Mechanism of Flutter", NACA Report 496, 1935.
+- H. G. Kussner, "Zusammenfassender Bericht uber den instationaren Auftrieb von Flugeln", *Luftfahrtforschung*, 1936.
+- W. R. Sears and B. O. Sparks, "On the Reaction of an Elastic Wing to Vertical Gusts", *Journal of the Aeronautical Sciences*, 1941.
+- R. L. Bisplinghoff, H. Ashley and R. L. Halfman, *Aeroelasticity*, 1955, chapter 5.
+- F. M. Hoblit, *Gust Loads on Aircraft: Concepts and Applications*, AIAA, 1988, chapter 2.
+- A. O. Nuhait and D. T. Mook, "[Numerical Simulation of Wings in Steady and Unsteady Ground Effects](https://doi.org/10.2514/3.45884)", *Journal of Aircraft*, 1989.

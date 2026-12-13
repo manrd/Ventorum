@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ventorum.aero.system import freestream_direction, rotation_velocity
+from ventorum.aero.system import freestream_direction, lift_direction, rotation_velocity, side_direction
 from ventorum.bodies.geometry import SlenderBody, validate_body
 from ventorum.core.datatypes import FlightCondition
 from ventorum.core.errors import InputError
@@ -36,7 +36,7 @@ class BodyLoads:
     moment : numpy.ndarray
         Moment [N m] in geometry axes.
     CL, CY : float
-        Lift and side force coefficients [-] to first order in flow angle.
+        Lift and side force coefficients [-] in wind axes.
     Cl, Cm, Cn : float
         Roll, pitch and yaw moment coefficients [-] in flight-dynamics axes.
     """
@@ -76,6 +76,10 @@ def isolated_loads(
     Use Munk's moment and the added mass of an elliptic section. The
     vertical added mass gives Multhopp's width-squared integral. Integrate
     by parts to retain the exact endpoint terms at a blunt base.
+    For a spheroid, apply the finite-body factor to the potential
+    cross force at every station. See H. J. Allen and E. W. Perkins
+    (NACA Report 1048, equation 2) for the linear term and L. H. Jorgensen
+    (NASA TR R-474, equation 2.1) for the factor.
 
     Parameters
     ----------
@@ -137,13 +141,18 @@ def isolated_loads(
     mean = (momentum[:, 0] + 4 * momentum[:, 1] + momentum[:, 2]) / 6
     dr = np.outer(dx, axes[:, 0]) + np.outer(dz, axes[:, 2])
     moment = np.cross(arms[-1], base) - np.cross(arms[0], nose) - np.cross(dr, mean).sum(axis=0)
-    if body.profile == "spheroid" and x[-1] == body.x[-1]:
-        moment *= lamb_factor(body.fineness())
+    if body.profile == "spheroid":
+        # The separation station limits the integral. The complete body
+        # sets the constant factor for both the force and its moment.
+        factor = lamb_factor(body.fineness())
+        force *= factor
+        moment *= factor
 
     scale = 0.5 * condition.rho * condition.V_inf**2 * S_ref
     return BodyLoads(
         force=force, moment=moment,
-        CL=float(force[2] / scale), CY=float(force[1] / scale),
+        CL=float(force @ lift_direction(condition.alpha) / scale),
+        CY=float(force @ side_direction(condition.alpha, condition.beta) / scale),
         Cl=float(-moment[0] / (scale * b_ref)), Cm=float(moment[1] / (scale * c_ref)),
         Cn=float(-moment[2] / (scale * b_ref)),
     )

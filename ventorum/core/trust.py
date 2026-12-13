@@ -412,7 +412,7 @@ def vlm_error_terms(
     sweep_qc_rad : float
         Quarter-chord sweep [rad].
     h_over_c : float or None
-        Smallest ground clearance divided by the reference chord [-]; None
+        Smallest ground clearance divided by the largest physical chord [-]. None
         in free air.
     controls : sequence of (float, float)
         For each deflected chordwise control: the absolute deflection
@@ -601,7 +601,7 @@ def predicted_error(
         Spanwise strip count per semi-span [-] (vortex lattice and 3D panel
         method). None leaves out the spanwise term of the 3D panel method.
     h_over_c : float or None
-        Smallest ground clearance over the reference chord [-] (vortex
+        Smallest ground clearance over the largest physical chord [-] (vortex
         lattice).
     controls : sequence of (float, float)
         Absolute deflection [rad] and hinge ``x/c`` [-] of each deflected
@@ -722,6 +722,15 @@ def control_chord_note(n_chord: int) -> str:
         "when a surface has a control."
     )
 
+
+
+def polar_coverage_note(coverage: dict[str, float]) -> str:
+    """Report the span and absolute lift fractions [-] of both types of missing data."""
+    return (
+        f"Section polar coverage. End values held on {coverage['held_span']:.3%} of span "
+        f"and {coverage['held_lift']:.3%} of absolute lift. Reads in a gap cover "
+        f"{coverage['gap_span']:.3%} of span and {coverage['gap_lift']:.3%} of absolute lift."
+    )
 
 
 def polar_gap_note(n_reads: int, n_strips: int, n_dropped: int, n_polars: int) -> str:
@@ -2850,15 +2859,15 @@ def evaluate_aerodynamic_trust(
         Each uses the error model of its base solver. If not given, the
         lifting-line rules are used.
     h_over_c : float, optional
-        Smallest ground clearance divided by the reference chord.
+        Smallest ground clearance divided by the largest physical chord [-].
     n_chord : int, optional
         Chordwise panels of the vortex lattice (None is 1 in the error
         model), or chordwise panels per surface of the 3D panel method.
     notes : list of str, optional
         Extra warnings from the solver.
     max_chord_over_c : float
-        Largest strip chord divided by the reference chord (for the
-        chordwise panel check in ground effect).
+        Largest chord divided by the chord used for h_over_c [-]. The
+        solvers use the largest physical chord for both lengths.
     spanwise_stats : dict or None
         The statistics of the spanwise results from
         :func:`spanwise_stats_batch` (all arrays finite). A batch computes
@@ -3179,17 +3188,32 @@ def _evaluate_aerodynamic_trust_case(
     penalties["stall_proximity"] = stall_pen
 
     # 3b. Section angles outside the polar tables --------------------------------------
+    # Any held end value gives the full penalty: a small held fraction at a
+    # free tip can change the circulation and the induced drag of the whole
+    # wing. Only reads inside failed intervals (interpolated across a
+    # dropped angle) scale with the larger fraction of span or absolute lift.
     range_pen = 0.0
+    coverage = None if polar is None else polar.get("coverage")
+    held = coverage is not None and (coverage["held_span"] > 0.0 or coverage["held_lift"] > 0.0)
+    use = ("The Fourier solver extrapolates the fitted linear lift law. "
+           "It uses drag and moment at the fitted zero-lift angle."
+           if solver == "fourier" else "The end values of the table (Cl, Cd, Cm) are used there.")
     if polar is not None and polar["n_out_of_table"] > 0:
         range_pen = 0.30
-        use = ("The Fourier solver extrapolates the fitted linear lift law. "
-               "It uses drag and moment at the fitted zero-lift angle."
-               if solver == "fourier" else "The end values of the table (Cl, Cd, Cm) are used there.")
         warnings.append(
             f"Outside the polar data: {polar['n_out_of_table']} of {polar['n_strips']} strips have an "
             f"effective angle up to {polar['max_excess_deg']:.1f} deg outside their polar table. {use}"
         )
         recommendations.append("Extend the section polars over the range of alpha_eff.")
+    elif held:
+        range_pen = 0.30
+        warnings.append(
+            f"Outside the polar data: strips on {coverage['held_span']:.3%} of span read a held end "
+            f"value of their polar table. {use}"
+        )
+        recommendations.append("Extend the section polars over the range of alpha_eff.")
+    elif coverage is not None:
+        range_pen = 0.30 * min(1.0, max(coverage["gap_span"], coverage["gap_lift"]))
     penalties["polar_range"] = range_pen
 
     # 3c. Vortex lift of low-aspect-ratio wings (vortex lattice) ---------------------
@@ -3236,7 +3260,7 @@ def _evaluate_aerodynamic_trust_case(
             )
         if not is_llt and n_chord is not None and n_chord > 0 and (max_chord_over_c / n_chord) > hc:
             warnings.append(
-                f"Chordwise panels ({n_chord} on the largest chord, {max_chord_over_c:.2f} c_ref) are longer "
+                f"Chordwise panels ({n_chord} on the largest chord) are longer "
                 f"than the ground gap (h_min/c={hc:.3f})."
             )
             recommendations.append("Increase n_chord so that c/n_chord < h_min.")

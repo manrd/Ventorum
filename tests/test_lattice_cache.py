@@ -257,8 +257,8 @@ def test_cached_none_value_is_computed_once():
 
 
 @pytest.mark.parametrize("shape,hinge,n_chord,text", [
-    ("0012", 0.70, 8, "snaps to the nearest node"),
-    ("6409", 0.70, 4, "moves a chordwise node"),
+    ("0012", 0.70, 2, "Strip 15 cannot fit the transition hinge"),
+    ("6409", 0.70, 2, "Strip 15 cannot fit the transition hinge"),
 ])
 def test_mesh_warnings_on_every_solve(shape, hinge, n_chord, text):
     """The hinge warnings of the mesh come on every solve, also from a cached lattice, and go to the trust score.
@@ -272,9 +272,10 @@ def test_mesh_warnings_on_every_solve(shape, hinge, n_chord, text):
     wing = vt.LiftingSurface(
         name="w", semi_span=4.0,
         sections=[vt.WingSection(y_frac=e, chord=1.0, shape=shape) for e in (0.0, 1.0)],
-        controls=[vt.ControlSurface("flap", 0.1, 0.4, hinge, np.radians(10.0))],
+        controls=[vt.ControlSurface("flap", 0.0, 0.5, hinge, np.radians(10.0)),
+                  vt.ControlSurface("outer", 0.5, 1.0, 0.95)],
     )
-    settings = vt.SolverSettings(n_panels=32, n_chord=n_chord)
+    settings = vt.SolverSettings(n_panels=32, n_chord=n_chord, spacing="uniform")
     for alpha in (2.0, 3.0, 2.0):
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")

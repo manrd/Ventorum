@@ -12,6 +12,14 @@ The theory manual gives, for each model in the code, the equations, the assumpti
 6. The verification cases that check it, in the [verification report](../verification_report.md).
 7. The references.
 
+## Sources and relation to other tools
+
+Ventorum implements published methods. Each model comes from the open literature: journal papers, books, conference papers and openly available technical reports (for example NASA reports on the NASA Technical Reports Server). The chapters cite the source of each equation. Ventorum uses a method because it is the state of the art for its purpose, or because it is a physically correct and well-established model, and the verification and validation reports check it.
+
+Some of these sources describe methods that other programs also use. An example is the theory report of the panel program VSAERO (B. Maskew, NASA CR-4023, 1987), which is a public description of low-order source and doublet panel methods, together with Morino and Kuo (1974) and Katz and Plotkin (2001). Ventorum shares such underlying models with other codes because they come from the same literature. Ventorum is not a copy, a port or an open-source version of any other program. Its code is written independently from the published equations. No source code of another program was read, copied or translated (see the contributor rules in `AGENTS.md`). Other programs appear in this documentation only as named references or as black-box tools in comparisons.
+
+Names of other programs are used only to identify them. Ventorum has no affiliation with their owners.
+
 The values of the model parameters come from the code (the API reference shows them). The verification results come from `validation/run_verification.py` and are in the verification report, not in the chapters. Where a chapter gives a result value to explain a method or a limit, the value comes from a test that the chapter names or from a study of the method; such a value is rounded and is not a verification result.
 
 | Chapter | Model | Main references |

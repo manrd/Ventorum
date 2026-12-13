@@ -82,6 +82,20 @@ a minor version can change a public interface.
   "+0.000 %" on every platform.
 
 ### Added
+
+- The private unsteady 3D panel stepper moves sealed control surfaces on a fixed
+  panel mesh: hinge velocity in the onset with the normal velocity of the moving
+  grid, grid slip in the pressure, updates of the moved influence blocks and
+  gradient stencils, and the ground images. Controls with overlapping side
+  transitions are refused. A
+  static deflection equals the steady panel solver to round-off, and a moving
+  flap in ground effect equals an explicit mirror pair. There is no public API
+  yet.
+- The private unsteady 3D panel stepper supports spatially varying gusts (the
+  gust objects of the lattice march; a uniform gust has no Froude-Krylov term,
+  so it equals rigid motion) and flat-ground effect with images of the body and
+  the wake, a direct refactorization at each new relative pose, a ground-strike
+  check and symmetry folding for longitudinal runs. There is no public API yet.
 - `ventorum-tune --max-threads N` and `--no-gpu` cap the tuning load (for thin laptops); every progress line is flushed. The agent tool `ventorum_tune_machine` takes the same limits (`max_threads`, `no_gpu`).
 - The AVL comparison harness compares the rate derivatives in stability axes.
 - Multi-row VLM can hold the control points fixed and match the section lift
@@ -137,6 +151,17 @@ a minor version can change a public interface.
 
 ### Changed
 
+- The viscous coupling (VLM, lifting line and 3D panel) extends a section polar
+  that Ventorum built (Ventorum-2D polar sources and live polar tables) to the
+  angles each strip needs, with the same section settings, and keeps only
+  validated points. Tips that unload below the original table no longer read
+  held end values. The result lists the new knots in
+  `details["polar_extended"]` and has a note. For a fixed user table the
+  result reports the span and lift fractions held at table limits or inside
+  failed intervals. A held end value keeps the full trust range penalty; reads
+  inside failed intervals alone get a penalty that scales with their fraction.
+  A copy of a live table keeps its source link; a pickled or saved table is
+  fixed. Interior-only solutions are unchanged.
 - The 3D panel mesh fits each section side with a monotone cubic Hermite curve through the input points (square-root coordinate near the nose, split at corners and slope breaks) instead of straight segments, so a sparsely sampled section no longer gives a flat, badly shaped nose. On a 45 deg swept AR 5 NACA 0012 wing at 10 deg the first lower root Cp with a 25-point section was -11.0 and is now 0.54, the value of the analytic section; 21, 25 and 161 input points give the same loads to about 1e-5. Panel results of curved sections change between input knots; the changed stored values are listed in the tests.
 - The swept-leading-edge note of the 3D panel method appears only when, on a symmetric surface, the leading edge moves aft by more than 5 root nose radii across half of the root strip (for example wide uniform root strips). Wide root strips can give a false suction peak on the first root nose panels. A side of a section with a reversal of x keeps the polygon, and the other side keeps its fit. A small smooth turn near an inflection is no longer a corner.
 - Smooth the spanwise station shifts at chordwise vortex-lattice controls.
@@ -215,6 +240,27 @@ a minor version can change a public interface.
   panel strip metadata), so a pure section moment adds no spurious roll or
   yaw. A joined root with an acute opening (for example 80 deg dihedral with
   incidence) is refused.
+- The vortex lattice puts a chordwise panel edge exactly at every control hinge
+  and at the stored hinge station of a flapped section, for uniform and cosine
+  spacing, with the requested chord count. A hinge no longer snaps to the
+  nearest edge: on a NACA 0012 wing with a hinge at 0.85 chord and 16 uniform
+  panels the control flap derivative was 13 % low before. Control and shape
+  flaps now agree within about 3 % and converge with refinement. Results of
+  controls whose hinge was not on an edge change; clean wings and one-row
+  lattices do not. Where a set of flap strips with more than one hinge
+  meets a clean strip or a joined surface, each strip moves one node, so
+  that the legs at the strip edges coincide on cambered sections. Two hinge
+  rows on one strip closer than 0.25 times the local panel give an input
+  error with a chord count that resolves them. Short fitted panels, large
+  spanwise length jumps and long fitted panels in ground effect give
+  warnings.
+- Two-variable decambering of the VLM viscous coupling matches the equivalent
+  airfoil moment (Stadlberger 2016) instead of the polar moment, so the free
+  wing tips can unload. It now converges with mesh refinement on rectangular,
+  tapered and swept wings with a polar Cm0, where it stopped at the tip guard
+  before. Interior strips of cases that converged before change by up to 0.008
+  in Cl and 0.015 in Cm. One-variable coupling does not change.
+
 - The planform adjoint differentiates the moving camber points through the strip
   lift slope (it was 5 % to 18 % wrong on cambered wings whose section slope
   varies along the span), and the nonlinear lifting-line adjoint uses the
@@ -241,7 +287,39 @@ a minor version can change a public interface.
   result by 6e-8 to 1e-5.
 - The lift-slope clamp warning is kept on cached lattices and reaches the trust
   warnings.
+- Ground validity, the lifting-line ground refusal and the ground trust rules use
+  the largest physical chord, so a small reference chord no longer hides ground
+  proximity. The ground results keep h_over_c on the reference chord and report
+  the physical ratio in h_min_over_c.
+  For a tapered wing with the default reference chord (the mean aerodynamic
+  chord), the lifting-line refusal now uses the root chord and starts at a
+  larger height.
+- Two-variable decambering of the viscous coupling is bounded at the tip, and a
+  trust warning reports the remaining tip moment error when it grows with
+  refinement.
+- The viscous 3D panel coupling keeps the pressure moments when a polar has no
+  Cm data, follows the attached branch of the section curve near its peak, and
+  uses the actual main strip count for its trust checks.
+- The 3D panel time stepper includes the transition strips of part-span flaps
+  and starts a steady case from the converged solution.
+- The slender-body crossflow factor applies at every separation station, and
+  slender-body forces are reported in wind axes.
+- `AirfoilShape.max_camber()` returns the camber of largest magnitude with its
+  sign and position: an inverted section can give a negative value, and a
+  deflected flap can move the maximum aft.
+- The repanel tolerance scales with the chord. The 2D boundary-layer march gives
+  a transpiration value at each station and uses the onset of amplification
+  for free transition in the direct march.
 
+- Ventorum-2D detects an isolated coordinate error near the leading edge (a
+  displaced station) and corrects it locally before the solve, with an input
+  note. The outlier test is the studentized deleted residual of a local
+  least-squares fit. The check covers only one displaced point or a local
+  abscissa defect near the nose, and it skips a broadly irregular contour.
+  `check_input=False` on `solve_viscous` and `ViscousCase` turns it off. A
+  NACA 0009 with one nose station displaced by 0.13 % of the chord now
+  converges at every angle, in free air and in ground effect, with loads within
+  2e-6 of the clean section. Clean sections give the same results as before.
 - The tuner checks the free memory (and the free commit on Windows) before each batch trial and reduces or skips the trial instead of failing with a MemoryError; a MemoryError ends the larger trials and keeps the completed ones. Without a memory reading (macOS) it tries all worker counts.
 - The tuner self-check compares thread counts in interleaved pairs with a minimum sample time and a noise allowance (two noise standard deviations from the median absolute deviation, divided by the square root of the pair count), so timing noise at millisecond case times no longer drops good entries; the profile records the proposed, confirmed and kept counts.
 - A serial `run_cases` keeps the forced or tuned single-case thread count instead of the plan count.
