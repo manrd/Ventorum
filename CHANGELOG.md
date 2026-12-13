@@ -60,6 +60,9 @@ a minor version can change a public interface.
   "+0.000 %" on every platform.
 
 ### Added
+- The spanwise mesh-convergence study checks its reference level against the trend of the finest levels and says when the reference is the likely outlier, instead of advising more refinement.
+- The mesh-convergence study reports the chordwise counts it holds fixed and warns when they are below the solver guidance; it is a spanwise study only.
+- The mesh-convergence study accepts lateral coefficients and their sideslip derivatives as targets (Python API).
 
 - Add optional elliptic bodies to aircraft geometry, copies and JSON.
   The new `ventorum.bodies` package computes isolated loads, ground clearance
