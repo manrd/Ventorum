@@ -83,6 +83,12 @@ a minor version can change a public interface.
 
 ### Added
 
+- The private unsteady 3D panel stepper moves sealed control surfaces on a fixed
+  panel mesh: hinge velocity in the onset, grid slip in the pressure, updates of
+  the moved influence blocks and gradient stencils, and the ground images. A
+  static deflection equals the steady panel solver to round-off, and a moving
+  flap in ground effect equals an explicit mirror pair. There is no public API
+  yet.
 - The private unsteady 3D panel stepper supports spatially varying gusts (the
   gust objects of the lattice march; a uniform gust has no Froude-Krylov term,
   so it equals rigid motion) and flat-ground effect with images of the body and
