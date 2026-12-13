@@ -201,6 +201,9 @@ a minor version can change a public interface.
   the largest physical chord, so a small reference chord no longer hides ground
   proximity. The ground results keep h_over_c on the reference chord and report
   the physical ratio in h_min_over_c.
+  For a tapered wing with the default reference chord (the mean aerodynamic
+  chord), the lifting-line refusal now uses the root chord and starts at a
+  larger height.
 - Two-variable decambering of the viscous coupling is bounded at the tip, and a
   trust warning reports the remaining tip moment error when it grows with
   refinement.

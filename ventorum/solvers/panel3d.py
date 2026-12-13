@@ -1549,7 +1549,9 @@ class _SectionCurve:
             If ground contact limits the range first, continue the last
             clear tangent. If the slope vanishes in the last interval
             before contact, continue from the peak with the slope of
-            the section line. The flag is True outside the branch.
+            the section line. If the section touches the ground or the
+            lift slope is not positive at zero incidence, return *start*,
+            *slope* and the flag. The flag is True outside the branch.
         """
         import scipy.optimize
 
@@ -1561,6 +1563,10 @@ class _SectionCurve:
         f0 = self.lift(a0) - cl
         if f0 == 0.0:
             return a0, self.slope(a0), False
+        if self.slope(a0) <= 0.0:
+            # A lift slope at or below zero at zero incidence gives no
+            # attached branch. Use the section line and set the flag.
+            return float(start), float(slope), True
         direction = -np.sign(f0)
         # An expanding bracket can cross both roots at a peak. Check the
         # slope in small intervals before testing the lift at the far end.

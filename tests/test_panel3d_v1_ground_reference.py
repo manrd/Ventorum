@@ -162,6 +162,23 @@ def test_pitch_curve_stays_continuous_at_the_last_peak_before_contact():
     assert blocked.invert(cl, 0.2, slope) == (0.2, slope, True)
 
 
+def test_inversion_without_attached_branch_is_flagged():
+    """A lift slope that is not positive at zero incidence gives the section line and the flag."""
+    curve = panel3d._FreeSectionCurve(airfoil("0012", n_points=81).coords)
+
+    class Falling(type(curve)):
+        def lift(self, angle):
+            return -super().lift(angle)
+
+        def slope(self, angle):
+            return -super().slope(angle)
+
+    falling = Falling(curve.polygon)
+    assert falling.slope(0.0) < 0.0
+    for cl in (-0.3, 0.3):
+        assert falling.invert(cl, 0.1, 6.0) == (0.1, 6.0, True)
+
+
 def test_inversion_outside_the_clear_attitudes_is_flagged():
     """A lift beyond the attitude of ground contact gives the tangent continuation and the flag."""
     polygon = _closed_section(17)

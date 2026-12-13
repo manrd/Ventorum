@@ -570,7 +570,8 @@ of this constant continuation. When ground contact comes first, the
 solver continues the last clear tangent. If the slope vanishes in the
 last search interval before contact, the solver uses the section-line
 slope for the continuation from that extremum. If the section touches
-the ground at zero incidence, the solver uses the section line alone.
+the ground at zero incidence, or if its lift slope there is not
+positive, the solver uses the section line alone.
 A request outside the branch gives a trust note. The reported section line
 (`lift_slope_section`, `alpha0_section`) and the moment quadratic stay
 those of the tangent; the inviscid section moment is read at the
