@@ -25,7 +25,7 @@ vortex forces. Both models keep the same system matrix.
 8. C. Coulliette and A. Plotkin, ["Aerofoil ground effect revisited"](https://www.cambridge.org/core/journals/aeronautical-journal/article/abs/aerofoil-ground-effectrevisited/561E5C4DD13ED87435EF7B438859EE20), *The Aeronautical Journal* 100, 1996 (the surface pressure lift of a section in ground effect, eq. 30, and its difference from the circulation lift).
 9. R. P. Brent, *Algorithms for Minimization without Derivatives*, Prentice-Hall, 1973, chapter 4 (bracketed root finder; the inversion of the 2D ground pitch curve of the thick-surface coupling).
 10. R. Mukherjee, A. Gopalarathnam and S. Kim, [AIAA Paper 2003-1097](https://ntrs.nasa.gov/citations/20040085758), 2003, Eq. 10 and the paragraph that follows it (the section angle and the single-variable rule).
-11. K. Stadlberger, [Modelling and Performance Aspects of Coandă Flap Systems](https://mediatum.ub.tum.de/doc/1307255/1307255.pdf#page=81), doctoral thesis, Technical University of Munich, 2016, Sec. 3.5.2, Eqs. 3.46 and 3.55 to 3.58 (finite-wing correction).
+11. K. F. Stadlberger, [Modelling and Performance Aspects of Coanda Flap Systems](https://mediatum.ub.tum.de/?id=1307255), doctoral dissertation, Technical University of Munich, 2016, mediaTUM 1307255, Sec. 3.5.2 (finite-wing correction).
 12. E. O. Tuck, [Some accurate solutions of the lifting surface integral equation](https://doi.org/10.1017/S0334270000009097), *J. Austral. Math. Soc. Ser. B* 35, 1993, pp. 127-144, Secs. 1 and 5 (free-tip loading).
 
 ## Section plane of a strip
@@ -294,7 +294,7 @@ moment on the last strip can then require an unbounded turn as the
 strip narrows. The rectangular-wing result supplies no universal
 spanwise factor for a swept or tapered wing.
 
-Stadlberger (2016, Eqs. 3.55 to 3.58) corrects the polar coefficients
+Stadlberger (2016, Sec. 3.5.2) corrects the polar coefficients
 by the difference between the 3D potential result and the expected
 2D result for the current camber. Ventorum adapts the moment part of
 this correction. Stadlberger inverts a 2D map of both coefficients.

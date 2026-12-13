@@ -185,6 +185,28 @@ def test_interior_change_from_direct_match(monkeypatch, taper, sweep_deg, cm0, n
     np.testing.assert_allclose(cm[inside], old_cm[inside], rtol=0, atol=0.02)
 
 
+def test_inviscid_section_polar_needs_no_correction():
+    """A polar equal to the inviscid response of the mesh section must give zero angles.
+
+    The flat discrete section has the thin-airfoil lift slope and no
+    quarter-chord moment. The swept tapered wing has 3D strip moments
+    that differ from the 2D value, but the equivalent section moment
+    already matches the polar. The loads must stay those of the lattice.
+    """
+    polar = LinearAirfoil()
+    args = _planform(0.6, 25, polar), _case(4), SolverSettings(n_panels=16, n_chord=8), polar
+    one = solve_viscous(*args, tol=1e-11)
+    two = solve_viscous(*args, decambering="two_variable", tol=1e-11)
+    assert one.converged and two.converged
+    np.testing.assert_allclose(two.details["delta"], 0.0, rtol=0, atol=1e-14)
+    np.testing.assert_allclose(two.details["delta2"], 0.0, rtol=0, atol=1e-14)
+    np.testing.assert_allclose(one.details["delta"], 0.0, rtol=0, atol=1e-14)
+    # The 3D strip moments are not the 2D value, so the old direct match would decamber.
+    assert np.max(np.abs(two.details["cm_inviscid"])) > 1e-3
+    for key in ("CL", "Cm", "CDi"):
+        assert getattr(two.totals, key) == pytest.approx(getattr(one.totals, key), rel=1e-12, abs=1e-15)
+
+
 def test_section_guard_reports_unsatisfied_moment():
     """An excessive section moment must still fail with the bounded angles."""
     polar = LinearAirfoil(Cm0=-2.0)

@@ -117,9 +117,9 @@ References
   Journal of Aircraft 43(3), 2006, pp. 660-668.
 * R. Mukherjee, A. Gopalarathnam and S. Kim, AIAA Paper 2003-1097,
   Eq. 10 and the single-variable rule for methods without section moments.
-* K. Stadlberger, "Modelling and Performance Aspects of Coandă Flap
-  Systems", doctoral thesis, Technical University of Munich, 2016,
-  Sec. 3.5.2, Eqs. 3.55 to 3.58 (finite-wing correction).
+* K. F. Stadlberger, "Modelling and Performance Aspects of Coanda Flap
+  Systems", doctoral dissertation, Technical University of Munich,
+  2016, mediaTUM 1307255, Sec. 3.5.2 (finite-wing correction).
 * E. O. Tuck, "Some accurate solutions of the lifting surface integral
   equation", J. Austral. Math. Soc. Ser. B 35, 1993, pp. 127-144.
 * H. Glauert, "Theoretical Relationships for an Aerofoil with Hinged
@@ -1551,8 +1551,8 @@ def _section_moment_response(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return the intercepts [-] and negative derivatives [1/rad] for section matching.
 
-    Adapt the moment correction of Stadlberger (2016, Eqs. 3.55 to
-    3.58) to the lift-equivalent incidence. The finite-wing moment
+    Adapt the moment correction of Stadlberger (2016, Sec. 3.5.2)
+    to the lift-equivalent incidence. The finite-wing moment
     minus the expected 2D moment adds to the polar target. Cancel the
     wing moment on both sides before the Newton solve. The expected
     moment is affine in strip lift and the second angle [rad].
