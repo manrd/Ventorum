@@ -139,7 +139,7 @@ from ventorum.core.datatypes import FlightCondition, LinearAirfoil
 from ventorum.core.errors import InputError
 from ventorum.core.trust import isa_speed_of_sound
 from ventorum.geometry.controls import MAX_CONTROL_DEFLECTION_DEG
-from ventorum.geometry.lattice import CLAF_MAX, CLAF_MIN, VortexLattice, section_cd, section_cm
+from ventorum.geometry.lattice import CLAF_MAX, CLAF_MIN, VortexLattice, _chordwise_fractions, section_cd, section_cm
 from ventorum.unsteady.harmonic import (
     NOTE_BODY_WAKE_LIMIT,
     NOTE_GPU_OUT_OF_MEMORY,
@@ -1621,7 +1621,6 @@ class _ControlStripMap:
     """Hinge geometry and moving-node indices for one active flap strip."""
 
     strip: int
-    k_hinge: int
     f_cp: float
     is_chain: bool
     H_l: np.ndarray
@@ -1632,14 +1631,13 @@ class _ControlStripMap:
     ax_f: np.ndarray
     a_rot_panels: np.ndarray
     b_rot_panels: np.ndarray
-    normal_rot_panels: np.ndarray
-    cp_rot_panels: tuple[int, ...]
-    akink_rot_panels: tuple[int, ...]
-    bkink_rot_panels: tuple[int, ...]
+    cp_rot_panels: np.ndarray
+    akink_rot_panels: np.ndarray
+    bkink_rot_panels: np.ndarray
     sn_right_rot: tuple[tuple[int, int], ...]
     sn_left_rot: tuple[tuple[int, int], ...]
-    leg_norm_left_rot: tuple[int, ...]
-    leg_norm_right_rot: tuple[int, ...]
+    leg_norm_left_rot: np.ndarray
+    leg_norm_right_rot: np.ndarray
 
 
 @dataclass(slots=True)
@@ -1731,6 +1729,7 @@ def _assemble_control_rig(
     cp_frac = np.asarray(lattice.cp_frac, dtype=np.float64)
     leg_next = None if lattice.leg_next is None else np.asarray(lattice.leg_next, dtype=bool)
     sc = rings.side_counts
+    grids = [_chordwise_fractions(n_c, spacing) for spacing in ("uniform", "cosine")]
 
     strip_maps: list[_ControlStripMap] = []
     row_set: set[int] = set()
@@ -1739,13 +1738,19 @@ def _assemble_control_rig(
 
     for s in active_strip_ids:
         h = float(hinge_of[s])
-        d_xi = panel_len[s] / max(float(chords[s]), 1e-300)
-        xi_s = np.empty(n_c + 1, dtype=np.float64)
-        xi_s[0] = 0.0
-        xi_s[1:] = np.cumsum(d_xi)
-        xi_s[-1] = 1.0
-        xb_s = xi_s[:-1] + 0.25 * np.diff(xi_s)
-        kh = int(np.searchsorted(xb_s, h, side="right"))
+        # Summing panel lengths can move a point across the hinge by one
+        # rounding step. Use the builder's grid when its lengths match.
+        for grid in grids:
+            xi_s = grid.copy()
+            xi_s[1 + np.argmin(np.abs(grid[1:-1] - h))] = h
+            if np.array_equal(np.diff(xi_s) * chords[s], panel_len[s]):
+                break
+        else:
+            # A strip can contain more than one moved hinge node.
+            xi_s = np.r_[0.0, np.cumsum(panel_len[s] / max(float(chords[s]), 1e-300))]
+            xi_s[-1] = 1.0
+        dx_s = np.diff(xi_s)
+        xb_s = xi_s[:-1] + 0.25 * dx_s
         h_l, h_r = edge_hinge[s]
 
         H_l = np.asarray(flap_hinges[s][0], dtype=np.float64)
@@ -1766,98 +1771,70 @@ def _assemble_control_rig(
 
         p0 = s * n_c
         is_chain = (leg_next is not None) and bool(np.any(leg_next[p0 : p0 + n_c]))
-        cp_rot: list[int] = []
-        a_rot: list[int] = []
-        b_rot: list[int] = []
-        normal_rot: list[int] = []
-        akink_rot: list[int] = []
-        bkink_rot: list[int] = []
+        panels = p0 + np.arange(n_c)
+        xc_s = xb_s + 0.5 * dx_s * claf_s
+        cp_rot = panels[xc_s > h_f]
+        row_set.update(cp_rot)
+
+        # A side starts at this bound point and ends at the next one
+        # or at the trailing edge. The two sides can cross different hinges.
+        start_aft = xb_s[:, None] > edge_hinge[s]
+        end_aft = np.vstack((start_aft[1:], [True, True]))
+        col_set.update(panels[np.any(end_aft, axis=1)])
+        # Match the two segment rows per side in the steady leg-force rules.
+        # A straight leg starts aft or bends at the hinge. A chain can
+        # have both segments aft of the hinge.
+        aft_segment = end_aft if is_chain else ~start_aft
+        leg_rows = [
+            np.concatenate((side * n_p + panels[start_aft[:, side]],
+                            (side + 2) * n_p + panels[aft_segment[:, side]]))
+            for side in (0, 1)
+        ]
+        if is_chain:
+            xm = np.empty(n_c)
+            xm[:-1] = 0.5 * (xb_s[:-1] + xi_s[1:-1] + 0.25 * dx_s[1:])
+            xm[-1] = xb_s[-1] + 0.5 * dx_s[-1]
+            mid = xm[:, None]
+            if leg_mid_frac is not None:
+                common = leg_mid_frac[panels]
+                mid = np.where(np.isfinite(common), common, mid)
+            # The hinge replaces a mean-line node only on the crossing
+            # segment. A shared chain can keep its common node instead.
+            hinge_node = ~start_aft & end_aft
+            if hinge_off is not None:
+                hinge_node &= ~hinge_off[s]
+            kink_rot = (mid > edge_hinge[s]) & ~hinge_node
+            col_set.update(panels[np.any(kink_rot, axis=1)])
+        else:
+            # A straight leg uses the physical trailing edge as its bend
+            # only when the bound point is aft of the local hinge.
+            kink_rot = start_aft
+
         sn_r_rot: list[tuple[int, int]] = []
         sn_l_rot: list[tuple[int, int]] = []
-        ln_l_rot: list[int] = []
-        ln_r_rot: list[int] = []
-
-        for k in range(n_c):
-            p = p0 + k
-            x0_k = float(xi_s[k])
-            dx_k = float(xi_s[k + 1] - x0_k)
-            xb_k = x0_k + 0.25 * dx_k
-            xc_k = xb_k + 0.5 * dx_k * claf_s
-            is_aft = k >= kh
-
-            if xb_k > h_l:
-                a_rot.append(p)
-            if xb_k > h_r:
-                b_rot.append(p)
-            if xc_k > h_f:
-                cp_rot.append(p)
-                row_set.add(p)
-            if x0_k >= h_f - 1e-12:
-                normal_rot.append(p)
-                row_set.add(p)
-            if k >= kh - 1 or xb_k > min(h_l, h_r):
-                col_set.add(p)
-                if k > 0:
-                    col_set.add(p - 1)
-
-            # Leg-force normal rotation matches ventorum.geometry.lattice.build_lattice.
-            if is_aft:
-                ln_l_rot.append(p)
-                ln_r_rot.append(n_p + p)
-                if is_chain:
-                    ln_l_rot.append(2 * n_p + p)
-                    ln_r_rot.append(3 * n_p + p)
-            elif not (is_chain and k < n_c - 1 and (k + 1) < kh):
-                ln_l_rot.append(2 * n_p + p)
-                ln_r_rot.append(3 * n_p + p)
-
-            if is_chain:
-                if k < n_c - 1:
-                    x1_k = float(xi_s[k + 1])
-                    xm_k = 0.5 * (xb_k + x1_k + 0.25 * float(xi_s[k + 2] - x1_k))
-                else:
-                    xm_k = xb_k + 0.5 * dx_k
-                xm_l = float(leg_mid_frac[p, 0]) if (leg_mid_frac is not None and np.isfinite(leg_mid_frac[p, 0])) else xm_k
-                xm_r = float(leg_mid_frac[p, 1]) if (leg_mid_frac is not None and np.isfinite(leg_mid_frac[p, 1])) else xm_k
-                is_hinge_l = (k == kh - 1) and (hinge_off is None or not bool(hinge_off[s, 0]))
-                is_hinge_r = (k == kh - 1) and (hinge_off is None or not bool(hinge_off[s, 1]))
-                rot_al = (not is_hinge_l) and (xm_l > h_l)
-                rot_br = (not is_hinge_r) and (xm_r > h_r)
-                if rot_al:
-                    akink_rot.append(p)
-                    col_set.add(p)
-                if rot_br:
-                    bkink_rot.append(p)
-                    col_set.add(p)
-                if sc is not None:
-                    cr_p = int(sc[p, 0])
-                    cl_p = int(sc[p, 1])
-                    if cr_p >= 1 and rot_br:
-                        sn_r_rot.append((p, 0))
-                    if cr_p >= 2 and k == n_c - 1:
-                        sn_r_rot.append((p, 1))
-                    if cl_p == 1 and rot_al:
-                        sn_l_rot.append((p, 0))
-                    elif cl_p >= 2 and k == n_c - 1:
-                        sn_l_rot.append((p, 0))
-                        if rot_al:
-                            sn_l_rot.append((p, 1))
-            else:
-                if is_aft:
-                    akink_rot.append(p)
-                    bkink_rot.append(p)
-                # A sealed side can return through the physical trailing
-                # edge. Only that node moves. The hinge stays fixed.
-                if sc is not None and kh - 1 <= k < n_c - 1:
-                    if h_l != h and sc[p, 1]:
-                        sn_l_rot.append((p, 0))
-                    if h_r != h and sc[p, 0]:
-                        sn_r_rot.append((p, int(sc[p, 0]) - 1))
+        if sc is not None:
+            for k, p in enumerate(panels):
+                # The left side runs from aft to forward. The right side
+                # runs from forward to aft. See _build_side_polylines.
+                for side, slots in ((0, sn_l_rot), (1, sn_r_rot)):
+                    count = int(sc[p, 1 - side])
+                    if not count:
+                        continue
+                    if is_chain and kink_rot[k, side]:
+                        slots.append((p, 0 if side else count - 1))
+                    # At the closure a second node is the physical trailing
+                    # edge. On a sealed straight side the return path uses
+                    # that edge when the next bound point is aft.
+                    if k == n_c - 1:
+                        has_te = count == 2
+                    else:
+                        has_te = not is_chain and edge_hinge[s, side] != h and end_aft[k, side]
+                    if has_te:
+                        slots.append((p, count - 1 if side else 0))
 
         strip_maps.append(
             _ControlStripMap(
                 strip=s,
-                k_hinge=kh,
                 f_cp=f_cp,
                 is_chain=is_chain,
                 H_l=H_l,
@@ -1866,16 +1843,15 @@ def _assemble_control_rig(
                 ax_l=ax_l,
                 ax_r=ax_r,
                 ax_f=ax_f,
-                a_rot_panels=np.asarray(a_rot, dtype=np.int64),
-                b_rot_panels=np.asarray(b_rot, dtype=np.int64),
-                normal_rot_panels=np.asarray(normal_rot, dtype=np.int64),
-                cp_rot_panels=tuple(cp_rot),
-                akink_rot_panels=tuple(akink_rot),
-                bkink_rot_panels=tuple(bkink_rot),
+                a_rot_panels=panels[start_aft[:, 0]],
+                b_rot_panels=panels[start_aft[:, 1]],
+                cp_rot_panels=cp_rot,
+                akink_rot_panels=panels[kink_rot[:, 0]],
+                bkink_rot_panels=panels[kink_rot[:, 1]],
                 sn_right_rot=tuple(sn_r_rot),
                 sn_left_rot=tuple(sn_l_rot),
-                leg_norm_left_rot=tuple(ln_l_rot),
-                leg_norm_right_rot=tuple(ln_r_rot),
+                leg_norm_left_rot=leg_rows[0],
+                leg_norm_right_rot=leg_rows[1],
             )
         )
 
@@ -2198,17 +2174,19 @@ def _deform_body_geometry(
             continue
 
         p0 = s * n_c
-        kh = st.k_hinge
-        p_aft = slice(p0 + kh, p0 + n_c)
+        p_te = p0 + n_c - 1
+        # The last bound point can stay ahead of one edge hinge. Extend
+        # the line from that point to the moved trailing edge as in rings.
+        scale = rings.te_extension_fraction / 0.75
 
         if dd_l != 0.0:
             a_b[st.a_rot_panels] = _rodrigues_pts(a_b[st.a_rot_panels], st.H_l, st.ax_l, dd_l)
             te_l_phys_b[s] = _rodrigues_pts(te_l_phys_b[s], st.H_l, st.ax_l, dd_l)
-            te_left_b[s] = _rodrigues_pts(te_left_b[s], st.H_l, st.ax_l, dd_l)
+            te_left_b[s] = te_l_phys_b[s] + scale * (te_l_phys_b[s] - a_b[p_te])
         if dd_r != 0.0:
             b_b[st.b_rot_panels] = _rodrigues_pts(b_b[st.b_rot_panels], st.H_r, st.ax_r, dd_r)
             te_r_phys_b[s] = _rodrigues_pts(te_r_phys_b[s], st.H_r, st.ax_r, dd_r)
-            te_right_b[s] = _rodrigues_pts(te_right_b[s], st.H_r, st.ax_r, dd_r)
+            te_right_b[s] = te_r_phys_b[s] + scale * (te_r_phys_b[s] - b_b[p_te])
 
         corners_b[p0:p0 + n_c, 0] = a_b[p0:p0 + n_c]
         corners_b[p0:p0 + n_c, 1] = b_b[p0:p0 + n_c]
@@ -2216,18 +2194,17 @@ def _deform_body_geometry(
             p = p0 + k
             corners_b[p, 2] = b_b[p + 1]
             corners_b[p, 3] = a_b[p + 1]
-        p_te = p0 + n_c - 1
         corners_b[p_te, 2] = te_right_b[s]
         corners_b[p_te, 3] = te_left_b[s]
 
         if dd_f != 0.0:
-            for p in st.cp_rot_panels:
-                cp_b[p] = _rodrigues_pts(cp_b[p], st.H_f, st.ax_f, dd_f)
-            normal_bc_b[st.normal_rot_panels] = _rodrigues_dirs(normal_bc_b[st.normal_rot_panels], st.ax_f, dd_f)
+            rows = st.cp_rot_panels
+            cp_b[rows] = _rodrigues_pts(cp_b[rows], st.H_f, st.ax_f, dd_f)
+            normal_bc_b[rows] = _rodrigues_dirs(normal_bc_b[rows], st.ax_f, dd_f)
 
         if not st.is_chain:
-            a_kink_b[p_aft] = te_l_phys_b[s]
-            b_kink_b[p_aft] = te_r_phys_b[s]
+            a_kink_b[st.akink_rot_panels] = te_l_phys_b[s]
+            b_kink_b[st.bkink_rot_panels] = te_r_phys_b[s]
         else:
             if dd_l != 0.0:
                 for p in st.akink_rot_panels:
@@ -2244,11 +2221,11 @@ def _deform_body_geometry(
                     side_nodes_b[p, 1, slot] = _rodrigues_pts(side_nodes_b[p, 1, slot], st.H_l, st.ax_l, dd_l)
 
         if dd_l != 0.0:
-            for idx_row in st.leg_norm_left_rot:
-                leg_normal_b[idx_row] = _rodrigues_dirs(leg_normal_b[idx_row], st.ax_l, dd_l)
+            rows = st.leg_norm_left_rot
+            leg_normal_b[rows] = _rodrigues_dirs(leg_normal_b[rows], st.ax_l, dd_l)
         if dd_r != 0.0:
-            for idx_row in st.leg_norm_right_rot:
-                leg_normal_b[idx_row] = _rodrigues_dirs(leg_normal_b[idx_row], st.ax_r, dd_r)
+            rows = st.leg_norm_right_rot
+            leg_normal_b[rows] = _rodrigues_dirs(leg_normal_b[rows], st.ax_r, dd_r)
 
     if side_nodes_b is not None:
         # Unused slots follow their padding corner, as in build_ring_lattice.
@@ -2302,7 +2279,6 @@ def _compute_flap_velocities(
     """Return body-frame flap velocities ``(v_cp_b, v_load_b, v_te_b)`` [m/s] from hinge rates."""
     n_p = rings.n_panels
     n_s = rings.n_strips
-    n_c = rings.n_chord
     v_cp_b = np.zeros((n_p, 3), dtype=np.float64)
     v_a_b = np.zeros((n_p, 3), dtype=np.float64)
     v_b_b = np.zeros((n_p, 3), dtype=np.float64)
@@ -2319,8 +2295,6 @@ def _compute_flap_velocities(
         if r_l == 0.0 and r_r == 0.0 and r_f == 0.0:
             continue
 
-        p0 = s * n_c
-        p_aft = slice(p0 + st.k_hinge, p0 + n_c)
         if r_f != 0.0:
             w_f = r_f * st.ax_f
             for p in st.cp_rot_panels:
@@ -2330,7 +2304,7 @@ def _compute_flap_velocities(
             v_a_b[st.a_rot_panels] = cross3(w_l[None, :], a_b[st.a_rot_panels] - st.H_l[None, :])
             v_te_l_b[s] = np.cross(w_l, te_l_phys_b[s] - st.H_l)
             if not st.is_chain:
-                v_a_kink_b[p_aft] = v_te_l_b[s]
+                v_a_kink_b[st.akink_rot_panels] = v_te_l_b[s]
             else:
                 for p in st.akink_rot_panels:
                     v_a_kink_b[p] = np.cross(w_l, a_kink_b[p] - st.H_l)
@@ -2339,7 +2313,7 @@ def _compute_flap_velocities(
             v_b_b[st.b_rot_panels] = cross3(w_r[None, :], b_b[st.b_rot_panels] - st.H_r[None, :])
             v_te_r_b[s] = np.cross(w_r, te_r_phys_b[s] - st.H_r)
             if not st.is_chain:
-                v_b_kink_b[p_aft] = v_te_r_b[s]
+                v_b_kink_b[st.bkink_rot_panels] = v_te_r_b[s]
             else:
                 for p in st.bkink_rot_panels:
                     v_b_kink_b[p] = np.cross(w_r, b_kink_b[p] - st.H_r)
@@ -3097,7 +3071,7 @@ class _TimeDomainStepper:
         self.a_kink_b = a_kink_b
         self.b_kink_b = b_kink_b
         self.leg_normal_b = leg_normal_b
-        self._seal_b = _seal_core_paths(lattice, rings, corners_b, a_kink_b, b_kink_b)
+        self._seal_b = _seal_core_paths(lattice, rings, corners_b, a_kink_b, b_kink_b, te_l_phys_b, te_r_phys_b)
 
         self.P_load_u_b = P_load_u_b
         self.arm_b = arm_b
@@ -4389,7 +4363,9 @@ class _TimeDomainStepper:
                 )
                 self._slope_rows = _ring_slope_rows(lattice, (self.a_b, self.b_b, self.cp_b, self.normal_bc_b))
                 if self._seal_b is not None:
-                    self._seal_b = _seal_core_paths(lattice, rings, self.corners_b, self.a_kink_b, self.b_kink_b)
+                    self._seal_b = _seal_core_paths(
+                        lattice, rings, self.corners_b, self.a_kink_b, self.b_kink_b, self.te_l_phys_b, self.te_r_phys_b,
+                    )
                     self._seal_b.add(self.A_bb_real, self.cp_b, self.rc_ring, normals=self.normal_bc_b,
                                      backend=backend)
                 if ground is None:
@@ -4935,7 +4911,9 @@ class _TimeDomainStepper:
                 )
                 self._slope_rows = _ring_slope_rows(lattice, (self.a_b, self.b_b, self.cp_b, self.normal_bc_b))
                 if self._seal_b is not None:
-                    self._seal_b = _seal_core_paths(lattice, rings, self.corners_b, self.a_kink_b, self.b_kink_b)
+                    self._seal_b = _seal_core_paths(
+                        lattice, rings, self.corners_b, self.a_kink_b, self.b_kink_b, self.te_l_phys_b, self.te_r_phys_b,
+                    )
                     self._seal_b.add(st["A_bb_real"], st["cp_b"], self.rc_ring, normals=st["normal_bc_b"],
                                      precision=prec)
                 if ground is None:

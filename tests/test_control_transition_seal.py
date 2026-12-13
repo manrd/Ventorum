@@ -1,4 +1,4 @@
-"""Check the steady lattice where two controls meet at different hinges."""
+"""Check the lattice where two controls meet at different hinges."""
 
 import numpy as np
 import pytest
@@ -6,7 +6,11 @@ import pytest
 import ventorum as vt
 from ventorum import gpu
 from ventorum.aero.loads import leg_force_rules
+from ventorum.aero.vortex_ring import ring_normal_influence
 from ventorum.geometry.lattice import build_lattice
+from ventorum.unsteady.harmonic import _HarmonicRingSystem
+from ventorum.unsteady.rings import _steady_ring_influence, build_ring_lattice
+from ventorum.unsteady.timedomain import _build_control_rig, _deform_body_geometry
 
 
 def _aircraft(shape=None):
@@ -106,3 +110,75 @@ def test_seal_control_gradients(cpu, shape):
     )
     assert check["groups"]["controls"]["compared"] == 4
     assert check["pass"], check["details"]
+
+
+def _transition(n_chord, angle, shape=None):
+    """Build a seal with a control point on the hinge or with a one-strip gap."""
+    if n_chord == 19:
+        # The strip next to the join has a control point on the blended hinge.
+        chord, start, inner, outer = 1.2, 0.5, 9 / 19, 16 / 19
+    else:
+        # On one side of the gap the last bound point is ahead of the hinge.
+        chord, start, inner, outer = 1.0, 2 / 3, 0.6875, 0.8125
+    wing = vt.LiftingSurface(
+        semi_span=3.0,
+        sections=[vt.WingSection(eta, chord, shape=shape) for eta in (0.0, 1.0)],
+        controls=[vt.ControlSurface("inner", 0.0, 0.5, inner),
+                  vt.ControlSurface("outer", start, 1.0, outer, angle)],
+    )
+    ac = vt.Aircraft(surfaces=[wing])
+    ac.compute_reference_values()
+    settings = vt.SolverSettings(n_panels=6, n_chord=n_chord, spacing="uniform", chord_spacing="uniform")
+    return ac, build_lattice(ac, settings, n_chord=n_chord, chord_spacing="uniform")
+
+
+@pytest.mark.parametrize("n_chord,shape", [(19, "2412"), (4, None), (4, "2412")])
+def test_transition_at_control_point_or_last_bound(n_chord, shape):
+    """Check the points [m] and normals [-] on both sides of the join."""
+    angle = 0.15  # rad
+    _, lat = _transition(n_chord, 0.0, shape)
+    _, target = _transition(n_chord, angle, shape)
+    rings, expected = build_ring_lattice(lat), build_ring_lattice(target)
+    rig, _, _ = _build_control_rig(lat, rings, leg_force_rules(lat)[0], {"outer": np.full(3, angle)},
+                                   np.arange(3, dtype=float), 1.0)
+    moved = _deform_body_geometry(rig, lat, rings, rig.dd_edges[0])
+    for i, reference in ((2, target.cp), (3, target.normal_bc), (4, expected.corners),
+                         (9, expected.side_nodes), (10, target.a_kink), (11, target.b_kink),
+                         (12, leg_force_rules(target)[0])):
+        np.testing.assert_allclose(moved[i], reference, rtol=1e-12, atol=1e-13)
+
+
+def test_gap_closure_velocity(cpu):
+    """Differentiate the extended ring corners [m/rad] across a one-strip gap."""
+    ac, lat = _transition(4, 0.0)
+    condition = vt.FlightCondition(V_inf=20.0, alpha=np.radians(3.0))
+    system = _HarmonicRingSystem(lat, condition, S_ref=ac.S_ref, b_ref=ac.b_ref, c_ref=ac.c_ref,
+                                 ref_point=ac.ref_point, controls=("outer",))
+    mode = system._flap_modes["outer"]
+    step = 1e-5  # rad
+    minus, plus = [build_ring_lattice(_transition(4, d)[1]) for d in (-step, step)]
+    for velocity, name in ((mode.u_L, "te_left"), (mode.u_R, "te_right")):
+        expected = (getattr(plus, name) - getattr(minus, name)) / (2 * step)
+        np.testing.assert_allclose(velocity, expected, rtol=1e-8, atol=1e-10)
+
+
+@pytest.mark.parametrize("extension", [0.0, 0.25])
+def test_gap_return_core_includes_physical_trailing_edge(extension):
+    """Check the return influence [1/m] when the last leg bends at the hinge."""
+    _, lat = _transition(4, 0.15)
+    rings = build_ring_lattice(lat, te_extension_fraction=extension)
+    last = rings.te_indices[[2, 9]]  # The gap on each half of the wing.
+    assert np.all(rings.side_counts[last].max(axis=1) == (2 if extension else 1))
+    assert np.all(lat.rc[last - 1] != lat.rc[last])
+
+    def return_columns(radius):
+        return ring_normal_influence(rings.cp, rings.normal_bc, rings.corners[last], radius,
+                                     side_nodes=rings.side_nodes[last], side_counts=rings.side_counts[last])
+
+    # Each penultimate ring subtracts the last closed ring. Both copies
+    # of that path must use the core of the last panel.
+    radius = lat.rc[last[0] - 1]
+    single = _steady_ring_influence(rings, rc=radius)[:, last - 1]
+    expected = single + return_columns(radius) - return_columns(lat.rc[last])
+    actual = _steady_ring_influence(rings)[:, last - 1]
+    np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-14)

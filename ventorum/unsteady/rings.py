@@ -326,6 +326,8 @@ def _seal_core_paths(
     corners: np.ndarray,
     a_kink: np.ndarray | None,
     b_kink: np.ndarray | None,
+    te_left: np.ndarray,
+    te_right: np.ndarray,
 ) -> _SealCorePaths | None:
     """Build the return paths [m] where a sealed control changes the core radius."""
     flap = lattice.geom_cache.get("flap_field")
@@ -348,13 +350,24 @@ def _seal_core_paths(
     if not p.size:
         return None
     j = p + 1
-    te = rings.te_indices[rings.panel_strip[j]]
+    strips = rings.panel_strip[j]
+    te = rings.te_indices[strips]
     paths = corners[j].copy()
     paths[:, 2:] = corners[te, 2:]
-    # The return path crosses the physical trailing edge before the
-    # quarter-panel extension. The left leg runs from aft to forward.
-    nodes = np.stack((b_kink[j], b_kink[te], a_kink[te], a_kink[j]), axis=1).reshape(-1, 2, 2, 3)
+    # The last bend can still be the hinge. Use the physical trailing
+    # edge before the extension. The left leg runs from aft to forward.
+    nodes = np.stack((b_kink[j], te_right[strips], te_left[strips], a_kink[j]), axis=1).reshape(-1, 2, 2, 3)
     counts = np.full((p.size, 2), 2, dtype=np.int64)
+    # A return along the last ring must also keep its straight sides
+    # unsplit. Splitting a segment changes the finite-core influence.
+    last = j == te
+    if rings.side_counts is None:
+        counts[last] = 0
+    else:
+        counts[last] = rings.side_counts[j[last]]
+        # Without an extension the left side starts at the physical edge.
+        if rings.te_extension_fraction == 0.0:
+            nodes[last, 1, 0] = a_kink[j[last]]
     return _SealCorePaths(p, paths, nodes, counts)
 
 
@@ -449,9 +462,8 @@ def _build_side_polylines(
 
             if not is_chain and not is_te and edge_hinge is not None:
                 # Ring p is the difference of horseshoes p and p + 1.
-                # The strip hinge selects the leg nodes. The edge hinge
-                # turns the bound points. When they differ, a straight
-                # side can omit a turn through the hinge or trailing edge.
+                # Keep the return path through the local hinge or the
+                # physical trailing edge on each side of the seal.
                 # Keep the nodes also at zero command for moving controls.
                 h = flap["hinge"][s]
                 for side, kinks, nodes in ((0, a_kink, left_lists), (1, b_kink, right_lists)):
@@ -604,7 +616,7 @@ def build_ring_lattice(
         side_nodes=side_nodes,
         side_counts=side_counts,
     )
-    rings._seal = _seal_core_paths(lattice, rings, corners, lattice.a_kink, lattice.b_kink)
+    rings._seal = _seal_core_paths(lattice, rings, corners, lattice.a_kink, lattice.b_kink, te_l_geom, te_r_geom)
     return rings
 
 
