@@ -2057,7 +2057,11 @@ def polar_limits(airfoils: Sequence) -> dict[str, np.ndarray] | None:
         ``alpha_cl_max`` [rad] (the largest Cl of the table and its angle),
         ``cl_min`` and ``alpha_cl_min`` [rad]. A maximum (or minimum) at an
         end of the table is not a stall: its values are NaN. A strip with a
-        linear airfoil has NaN everywhere. None if no strip is tabulated.
+        linear airfoil has NaN everywhere. With post-stall completion,
+        ``input_lo`` and ``input_hi`` [rad] bound the original data, and
+        the limits of Cl come from the input points only. A maximum (or
+        minimum) at an input end then counts as the stall limit.
+        None if no strip is tabulated.
     """
     n = len(airfoils)
     keys = ("alpha_lo", "alpha_hi", "cl_max", "alpha_cl_max", "cl_min", "alpha_cl_min")
@@ -2071,15 +2075,34 @@ def polar_limits(airfoils: Sequence) -> dict[str, np.ndarray] | None:
         row = seen.get(id(af))
         if row is None:
             a, cl = af._prepare_arrays()[:2]
-            k_max, k_min = int(np.argmax(cl)), int(np.argmin(cl))
+            completed = getattr(af, "completed", None)
+            if completed is None:
+                k_max, k_min = int(np.argmax(cl)), int(np.argmin(cl))
+            else:
+                # Find the stall limits on the input points only. A model
+                # hump past the input data is never a stall limit. A
+                # maximum at an input end inside the completed table
+                # counts: the input must end near stall.
+                use = np.flatnonzero(~completed)
+                k_max, k_min = ((int(use[np.argmax(cl[use])]), int(use[np.argmin(cl[use])])) if use.size
+                                else (0, 0))
             in_max = 0 < k_max < a.size - 1
             in_min = 0 < k_min < a.size - 1
             row = (float(a[0]), float(a[-1]),
                    float(cl[k_max]) if in_max else np.nan, float(a[k_max]) if in_max else np.nan,
                    float(cl[k_min]) if in_min else np.nan, float(a[k_min]) if in_min else np.nan)
+            if completed is not None:
+                if "input_lo" not in out:
+                    out["input_lo"] = np.full(n, -np.inf)
+                    out["input_hi"] = np.full(n, np.inf)
+                original = a[~completed]
+                # A blend can use model values over the full common range.
+                row += ((original[0], original[-1]) if original.size else (np.inf, -np.inf))
             seen[id(af)] = row
         for key, v in zip(keys, row):
             out[key][i] = v
+        if len(row) > len(keys):
+            out["input_lo"][i], out["input_hi"][i] = row[-2:]
     return out if any_tab else None
 
 
@@ -2107,7 +2130,9 @@ def polar_stats(limits: dict[str, np.ndarray] | None, cl: np.ndarray, alpha_eff:
         lift sign). ``fallback_max_local_cl`` [-] and
         ``fallback_max_alpha_eff_deg`` [deg] are the largest absolute
         values on strips without that limit (zero if there are none).
-        None if *limits* is None or the arrays are not finite.
+        ``completion_mask`` marks the final reads of model values when
+        at least one strip uses post-stall completion. None if *limits*
+        is None or the arrays are not finite.
     """
     if limits is None:
         return None
@@ -2133,7 +2158,7 @@ def polar_stats(limits: dict[str, np.ndarray] | None, cl: np.ndarray, alpha_eff:
     k = int(np.argmax(ratio))
     limit_at_k = limits["cl_max"][k] if r_pos[k] >= r_neg[k] else limits["cl_min"][k]
     fallback = ~(tab & np.where(cl < 0.0, has_min, has_max))
-    return {
+    stats = {
         "n_strips": int(cl.size),
         "n_tabulated": int(tab.sum()),
         "n_out_of_table": int(out_mask.sum()),
@@ -2146,6 +2171,34 @@ def polar_stats(limits: dict[str, np.ndarray] | None, cl: np.ndarray, alpha_eff:
         "fallback_max_local_cl": float(np.abs(cl[fallback]).max(initial=0.0)),
         "fallback_max_alpha_eff_deg": float(np.degrees(np.abs(ae[fallback]).max(initial=0.0))),
     }
+    if "input_lo" in limits:
+        used = (ae < limits["input_lo"]) | (ae > limits["input_hi"])
+        if used.any():
+            stats["completion_mask"] = used
+    return stats
+
+
+def _completion_shares(mask, spanwise_list, spanwise_stats):
+    """Return the shares of span and absolute lift on completed points [-]."""
+    width = None if spanwise_stats is None else spanwise_stats.get("strip_width")
+    estimated = width is None
+    if width is None:
+        # Some result paths supply strip centres [m] only. Integrate on
+        # each surface separately. A vertical surface has no y extent.
+        parts = []
+        for sw in spanwise_list or ():
+            y = np.asarray(sw.y, dtype=float)
+            if y.size > 1 and np.ptp(y) > 0:
+                parts.append(np.abs(np.gradient(y)))
+            else:
+                parts.append(np.ones(len(sw.Cl)))
+        width = np.concatenate(parts) if parts else np.ones(mask.size)
+    span = float(width[mask].sum() / width.sum())
+    if not spanwise_list:
+        return span, 0., estimated
+    lift = width * np.abs(np.concatenate([sw.local_lift for sw in spanwise_list]))
+    total = lift.sum()
+    return span, float(lift[mask].sum() / total) if total > 0 else 0., estimated
 
 
 def _section_stall_outcome(
@@ -2381,7 +2434,7 @@ def spanwise_stats_batch(surface_strips: Sequence, arrays: dict[str, np.ndarray]
 
 
 def lattice_spanwise_stats(lattice: VortexLattice | None, spanwise_list: Sequence | None) -> dict | None:
-    """Return the spanwise statistics of one case on a lattice with control edges.
+    """Return the spanwise statistics for control edges and section polar reads.
 
     The saw-tooth measure needs the steps near the side edges of the
     controls (``VortexLattice.control_edge_step``), which the spanwise
@@ -2398,16 +2451,19 @@ def lattice_spanwise_stats(lattice: VortexLattice | None, spanwise_list: Sequenc
     Returns
     -------
     dict or None
-        The statistics of :func:`spanwise_stats_batch` for the case, or None
-        when the lattice has no control edge, the results do not match the
-        surfaces of the lattice, or a value is not finite (the trust score
-        then uses *spanwise_list* alone).
+        The statistics of :func:`spanwise_stats_batch` for the case, with
+        ``strip_width`` [m] for the section profile loads. None if neither
+        control edges nor profile loads need the lattice, if the results
+        do not match its surfaces or if a value is not finite.
     """
     edge = None if lattice is None else getattr(lattice, "control_edge_step", None)
-    if edge is None or not spanwise_list or len(spanwise_list) != len(lattice.surfaces):
+    if lattice is None or not spanwise_list or len(spanwise_list) != len(lattice.surfaces):
+        return None
+    width = getattr(lattice, "width", None) if spanwise_list[0].Cd_profile is not None else None
+    if edge is None and width is None:
         return None
     strips = [sf.strips for sf in lattice.surfaces]
-    n_s = len(edge)
+    n_s = len(edge) if edge is not None else len(width)
     if any(np.size(sw.gamma) != len(range(*sl.indices(n_s))) for sw, sl in zip(spanwise_list, strips)):
         return None
     arrays: dict[str, np.ndarray | None] = {"control_edge_step": edge}
@@ -2420,7 +2476,10 @@ def lattice_spanwise_stats(lattice: VortexLattice | None, spanwise_list: Sequenc
             arrays[name] = None
         else:
             arrays[name] = np.concatenate(parts)[None, :]
-    return spanwise_stats_batch(strips, arrays)[0]
+    stats = spanwise_stats_batch(strips, arrays)[0]
+    if stats is not None and width is not None:
+        stats["strip_width"] = width
+    return stats
 
 
 _ONSET_NAMES = ("u", "v", "w", "p", "q", "r")
@@ -3211,6 +3270,18 @@ def _evaluate_aerodynamic_trust_case(
     elif coverage is not None:
         range_pen = 0.30 * min(1.0, max(coverage["gap_span"], coverage["gap_lift"]))
     penalties["polar_range"] = range_pen
+
+    # A model point can be inside the table and outside the source data.
+    # Fourier reads drag and moment at zero lift, not at the strip angle.
+    if polar is not None and "completion_mask" in polar and solver != "fourier":
+        span, lift, estimated = _completion_shares(polar["completion_mask"], spanwise_list, spanwise_stats)
+        penalties["polar_completion"] = 0.30 * min(1.0, max(span, lift))
+        warnings.append(
+            f"Post-stall polar completion (a blend shaped by the Kirchhoff relation into the "
+            f"Viterna-Corrigan branch) on {span:.3%} of span "
+            f"and {lift:.3%} of absolute lift. These section values are model estimates."
+            + (" The shares use estimated strip widths." if estimated else "")
+        )
 
     # 3c. Vortex lift of low-aspect-ratio wings (vortex lattice) ---------------------
     side_pen = 0.0

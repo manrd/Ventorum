@@ -90,6 +90,14 @@ a minor version can change a public interface.
   and the wake stay inviscid. It is a published post-process, not a better
   pitch prediction: no improvement against reference data is shown yet.
   The default does not change.
+- `complete_post_stall` extends a section polar past its last point on both
+  sides with a Kirchhoff separation blend and the Viterna and Corrigan
+  post-stall branch (to 90 deg), with Cm from the Rayleigh pressure centre
+  where the input gives Cm. It is off by default. Completed points carry a
+  flag, and a wing result that reads them gets a trust note and a penalty
+  that grows with the share of span or lift on completed points.
+  The automatic flap shift keeps the flags. The stall limits of the
+  trust score use the input points only.
 - The private unsteady 3D panel stepper moves sealed control surfaces on a fixed
   panel mesh: hinge velocity in the onset with the normal velocity of the moving
   grid, grid slip in the pressure, updates of the moved influence blocks and

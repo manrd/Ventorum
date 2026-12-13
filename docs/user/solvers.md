@@ -34,6 +34,63 @@ linear to tabulated.
 | `LinearSolver` | `LinearLLTSolver` | Still works with a `FutureWarning` that names the new name. Removed in 1.0. |
 | `NonlinearSolver` | `NonlinearLLTSolver` | Still works with a `FutureWarning` that names the new name. Removed in 1.0. |
 
+## Estimate section loads past stall
+
+Polar completion is off by default. It adds model points past each
+end of a section table: a blend shaped by the Kirchhoff relation into
+the Viterna and Corrigan post-stall branch, to 90 deg. Use it for a
+sensitivity check
+when the section table ends near stall and some strips need larger
+angles. Prefer measured data. The model cannot predict the stall angle
+of a short linear polar. It cannot validate a wing past stall.
+
+Start with a `TabulatedAirfoil`, for example the result of
+`table.at(Re, flap_deg)`. Supply data on both sides of zero lift and
+zero incidence. Check the last usable point on **each** side. Choose a
+transition width in degrees. Both transitions must end before 90 deg.
+For an unflapped wing, the same fixed section table can drive both
+V1 solvers.
+
+```python
+from ventorum.aero.polars import complete_post_stall
+from ventorum.viscous.alpha_correction import solve_viscous
+
+extended = complete_post_stall(section, aspect_ratio=8.0, blend_deg=6.0)
+for model in ("vlm", "llt"):
+    result = solve_viscous(wing, condition, settings, extended, model=model)
+    print(model, result.converged, result.totals.trust.warnings)
+```
+
+The example uses a wing of aspect ratio 8 and a 6 deg transition.
+Check the effect of the chosen width. Supply `cd_max` to set the
+drag coefficient at 90 deg if you have a better estimate. The
+[model equations](../theory/viscous_alpha_correction.md#optional-post-stall-completion)
+give the default drag rule and the quarter-chord moment estimate.
+Without input moment data, the moment stays absent.
+
+The new polar is a fixed copy. It keeps the input points and gaps.
+It no longer requests extra angles from a live source. Read
+`extended.completed` and `extended.completion_model` in the order of
+`extended.alpha` [rad]. The input points have an empty model label.
+`extended.completion_source` identifies the source and model settings.
+Past either 90 deg limit the lookup holds the last values.
+
+Read the trust warnings for the share of span and absolute lift on
+model values. The factor `polar_completion` is 0.30 times the larger
+share. A read between an input end and the first added point counts.
+The factor is absent when no strip uses the completion. It can reduce
+trust even when Newton converges and all reads are inside the table.
+Check each solution branch separately.
+
+V1 solves past stall often do not converge, because the section lift
+falls with the angle. Such a result gets the non-convergence penalty
+in addition to the completion penalty. The stall rule uses the largest
+and smallest input Cl only, so a maximum at an input end counts as
+stall.
+
+The automatic flap shift keeps the completion labels at the shifted
+angles, so the penalty also applies on flapped strips.
+
 ## Scope
 
 Input validation refuses leading-edge sweep with magnitude at or above
