@@ -21,7 +21,7 @@ from ventorum.panel3d.post import (
     compute_surface_velocity_and_cp,
     surface_gradient,
 )
-from ventorum.panel3d.solver import PanelSolver
+from ventorum.panel3d.solver import PanelSolver, _fold_wake
 
 
 def _mesh(n, ns=22, nc=36, *, sweep=45., spacing="uniform", half=True, incidence=0.):
@@ -367,12 +367,8 @@ def test_swept_nose_manufactured_fields(sweep, half, nc):
             np.testing.assert_allclose(new[gate], exact[gate], rtol=0., atol=1e-12)
 
 
-@pytest.mark.gpu
-@pytest.mark.parametrize("ns,sweep", [(6, 45.), (11, 33.)])
-@pytest.mark.parametrize("kutta", ["morino", "pressure"])
-@pytest.mark.parametrize("precision,tol", [("float64", 1e-12), ("float32", 1e-5)])
-def test_wide_root_gpu_post(kutta, precision, tol, ns, sweep):
-    """Use the same doublets to isolate the CPU and GPU pressure calculations."""
+def _wide_root_solvers(kutta, precision, ns, sweep):
+    """Use the same swept mesh and flight condition for both solvers."""
     torch = pytest.importorskip("torch")
     from ventorum import gpu
 
@@ -381,27 +377,79 @@ def test_wide_root_gpu_post(kutta, precision, tol, ns, sweep):
     mesh = _mesh(73, ns, 36, sweep=sweep)
     cpu = PanelSolver(mesh, backend="numba", kutta=kutta)
     cuda = PanelSolver(mesh, backend="gpu", dtype=getattr(torch, precision), kutta=kutta)
+    return cpu, cuda, FlightCondition(V_inf=30., alpha=np.radians(10.))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("ns,sweep", [(6, 45.), (11, 33.)])
+@pytest.mark.parametrize("kutta", ["morino", "pressure"])
+@pytest.mark.parametrize("precision,tol", [("float64", 1e-12), ("float32", 1e-5)])
+def test_wide_root_gpu_post(kutta, precision, tol, ns, sweep):
+    """Use common unit solutions to isolate the surface pressure and velocity calculations."""
+    cpu, cuda, cond = _wide_root_solvers(kutta, precision, ns, sweep)
+    mesh = cpu.mesh
     for key in ("indptr", "indices", "data"):
         np.testing.assert_array_equal(getattr(cpu._grad_op, key), getattr(cuda._grad_op, key))
-    cond = FlightCondition(V_inf=30., alpha=np.radians(10.))
     result = cuda.solve(cond)
     assert result.kutta_converged
     assert np.all(result.cp[_root(mesh)] > -1.)
-    geom = cpu._full_geom
+    cfg, = cuda._configs.values()
     if kutta == "morino":
         # Morino differentiates the unit solutions before it combines them.
         # The returned float32 doublets already include the final rounding.
-        cfg, = cuda._configs.values()
         mu = cpu._full_unit_mu(cfg.unit_mu) @ cpu._condition_coeffs(cond)
         np.testing.assert_allclose(result.mu, mu[:len(mesh.panels)], rtol=tol, atol=tol)
+        geom = cpu._full_geom
+        grad = surface_gradient(cpu._grad_op, mu)
+        onset = cpu._condition_velocity(cond, geom.centroid)
+        velocity, cp = compute_surface_velocity_and_cp(onset, geom.normal, grad, cond.V_inf)
     else:
-        mu = np.tile(result.mu, 2)
-    grad = surface_gradient(cpu._grad_op, mu)
-    onset = cpu._condition_velocity(cond, geom.centroid)
-    velocity, cp = compute_surface_velocity_and_cp(onset, geom.normal, grad, cond.V_inf)
+        # Give the CPU only the two linear solve outputs. Repeat the pressure
+        # iteration because the body gradient alone omits the edge potential
+        # from the wake correction.
+        common = cpu._new_config(*cpu._config_key(cond, None))
+        common.unit_mu = cfg.unit_mu
+        common.pressure_wake["sym"] = cfg.pressure_wake["sym"]
+        reference = cpu._evaluate_pressure_result(common, cond)
+        assert reference.kutta_converged
+        # Both backends use the same edge fit. Check its pressure jump too.
+        up, lo = mesh.wake_edges[:, :2].T
+        assert np.max(np.abs(result.cp[up] - result.cp[lo])) < 1e-6
+        velocity, cp = reference.velocity, reference.cp
     for ref, actual in ((cp, result.cp), (velocity, result.velocity)):
         ref = ref[:len(actual)]
         assert np.max(np.abs(actual - ref)) <= tol * np.max(np.abs(ref))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("ns,sweep", [(6, 45.), (11, 33.)])
+@pytest.mark.parametrize("precision,tol", [
+    ("float32", 1e-5),
+    pytest.param("float64", None, id="float64-conditioned"),
+    pytest.param("float64", 1e-12, marks=pytest.mark.xfail(
+        strict=True, raises=AssertionError,
+        reason="Surface gradients amplify differences in the independent CPU and GPU unit doublets.",
+    )),
+])
+def test_wide_root_pressure_solve(precision, tol, ns, sweep):
+    """Compare the public pressure Kutta results from independent solves."""
+    cpu, cuda, cond = _wide_root_solvers("pressure", precision, ns, sweep)
+    reference = cpu.solve(cond)
+    result = cuda.solve(cond)
+    assert reference.kutta_converged
+    assert result.kutta_converged
+    if tol is None:
+        # Measure the symmetric unit system with the wake in its edge columns.
+        # Each dense solve has a round-off scale of n * eps / 2. Use twice
+        # this scale times cond_2(A) as a regression bound for the two solves.
+        cfg, = cpu._configs.values()
+        cpu._config_strips(cfg)
+        body, _ = cpu._body_system("sym")
+        matrix = _fold_wake(body.copy(), cpu._strip_system(cfg, "sym"), cfg.wake)
+        tol = len(matrix) * np.finfo(float).eps * np.linalg.cond(matrix)
+        assert np.isfinite(tol)
+    for ref, actual in ((reference.cp, result.cp), (reference.velocity, result.velocity)):
+        assert np.max(np.abs(actual - ref)) <= tol * max(1., np.max(np.abs(ref)))
 
 
 @pytest.mark.parametrize("n,ns,nc", [(25, 22, 36), (21, 12, 72), (73, 6, 36)])

@@ -222,6 +222,11 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The GPU post-processing test of wide swept root strips gives the CPU
+  reference the same unit doublets and wake response as the GPU solve, so it
+  tests only the pressure and velocity calculation, including the edge
+  potential of the pressure Kutta condition. A separate test compares the two
+  independent solves with a bound from the condition of the unit system.
 - The vortex lattice puts a chordwise panel edge exactly at every control hinge
   and at the stored hinge station of a flapped section, for uniform and cosine
   spacing, with the requested chord count. A hinge no longer snaps to the
