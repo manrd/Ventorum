@@ -1024,6 +1024,8 @@ def sweep_height(
         The geometry.
     heights : sequence of float
         Heights above the ground [m] (each > 0), in the convention of ``height_ref``.
+        Strictly increasing or strictly decreasing; a repeat or a change of
+        direction raises InputError.
     alpha_deg : float
         Angle of attack [deg] (default 5.0).
     phi_deg : float
@@ -1067,6 +1069,8 @@ def sweep_roll(
         Bank angles [deg].
     heights : sequence of float
         Heights above the ground [m] (each > 0), in the convention of ``height_ref``.
+        Strictly increasing or strictly decreasing; a repeat or a change of
+        direction raises InputError.
     alpha_deg : float
         Angle of attack [deg] (default 5.0).
     n_jobs : int or str
@@ -1106,8 +1110,12 @@ def sweep_alpha(
         The geometry.
     alphas_deg : sequence of float
         Angles of attack [deg].
+        Strictly increasing or strictly decreasing; a repeat or a change of
+        direction raises InputError.
     heights : sequence of float
         Heights above the ground [m] (each > 0), in the convention of ``height_ref``.
+        Strictly increasing or strictly decreasing; a repeat or a change of
+        direction raises InputError.
     phi_deg : float
         Bank angle [deg].
     n_jobs : int or str

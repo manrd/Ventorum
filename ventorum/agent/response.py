@@ -330,7 +330,11 @@ def geometry_payload(ac: Aircraft) -> dict[str, Any]:
 
 
 def sectional_payload(res: SolverResult) -> dict[str, Any]:
-    """Return the signed peaks of sectional Cl and effective angle [deg] by magnitude."""
+    """Return the signed peaks of sectional Cl and effective angle [deg] by magnitude.
+
+    ``surface`` and ``y_m`` [m] locate the strip of the peak sectional Cl; the
+    peak effective angle can belong to another strip.
+    """
     best: dict[str, Any] = {"peak_sectional_Cl": None, "surface": None, "y_m": None,
                             "max_alpha_eff_deg": None}
     peak = -1.0
