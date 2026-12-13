@@ -1,5 +1,7 @@
 """Section data coverage at the solved strip angles of the viscous coupling."""
 
+import copy
+import math
 import pickle
 from dataclasses import replace
 from types import SimpleNamespace
@@ -11,7 +13,11 @@ from test_alpha_correction import make_flapped_wing, make_rectangular_wing, plat
 from ventorum.aero import polar_source_v2d as v2d
 from ventorum.aero.polar_cache import PolarCache
 from ventorum.aero.polar_table import build_polar_table
-from ventorum.core.datatypes import FlightCondition, LinearAirfoil, SolverSettings, TabulatedAirfoil
+from ventorum.aero.polar_table import _SourcePolar
+from ventorum.core.datatypes import FlightCondition, LinearAirfoil, SolverSettings, TabulatedAirfoil, _LiftLookup
+from ventorum.core.trust import evaluate_aerodynamic_trust
+from ventorum.utils import parallel
+from ventorum.viscous import coverage as cov
 from ventorum.viscous.alpha_correction import solve_viscous
 
 
@@ -73,9 +79,8 @@ def test_tip_hold_and_gap_shares_use_width_and_lift(model):
     for label, mask in (("held", held), ("gap", gap)):
         assert coverage[label + "_span"] == pytest.approx(width[mask].sum() / width.sum())
         assert coverage[label + "_lift"] == pytest.approx(lift[mask].sum() / lift.sum())
-    affected = held | gap
-    share = max(width[affected].sum() / width.sum(), lift[affected].sum() / lift.sum())
-    assert result.totals.trust.factors["polar_range"] == pytest.approx(0.30 * share)
+    # A held end value keeps the full penalty, whatever its share.
+    assert result.totals.trust.factors["polar_range"] == 0.30
     assert any("span" in n and "lift" in n and "held" in n and "gap" in n
                for n in result.totals.trust.warnings)
     assert any("held" in n and "gap" in n for n in d["notes"])
@@ -102,6 +107,11 @@ def test_live_section_extends_past_zero_lift(requests, tmp_path, model, mode):
     assert not result.details["polar_gap_strips"].any()
     assert not any(result.details["polar_coverage"].values())
     assert result.totals.trust.factors["polar_range"] == 0
+    extended = result.details["polar_extended"]
+    assert len(extended) >= 1 and all(e["Re"] == pytest.approx(4e5) for e in extended)
+    assert all(min(e["new_alpha_deg"]) < 0 and not set(e["new_alpha_deg"]) & set(np.arange(0., 11.))
+               for e in extended)
+    assert any("extended from their live source" in n for n in result.details["notes"])
 
 
 def test_built_table_preserves_grid_and_loads_converge(requests):
@@ -129,6 +139,8 @@ def test_interior_is_bit_identical(requests, model):
     original, live = (_solve(polar, model) for polar in (_fixed(deg), p))
     assert original.converged and live.converged and len(requests) == 1
     assert not any(live.details["polar_coverage"].values())
+    assert live.details["polar_extended"] == []
+    assert not any("extended" in n for n in live.details["notes"])
     for k in ("CL", "CDi", "CDp", "Cm"):
         assert getattr(original.totals, k) == getattr(live.totals, k)
     for key in ("delta", "alpha_eff", "cp" if model == "panel3d" else "gamma"):
@@ -193,8 +205,9 @@ def test_gap_alone_reduces_trust_and_keeps_endpoints():
     with pytest.warns(RuntimeWarning, match="bridges"):
         result = _solve(polar)
     assert result.converged and not result.details["outside_table_strips"].any()
-    assert 0 < result.totals.trust.factors["polar_range"] < 0.30
-    assert 0 < result.details["polar_coverage"]["gap_lift"] < 1
+    c = result.details["polar_coverage"]
+    assert 0 < c["gap_lift"] < 1 and c["held_span"] == c["held_lift"] == 0
+    assert result.totals.trust.factors["polar_range"] == pytest.approx(0.30 * max(c["gap_span"], c["gap_lift"]))
 
 
 def test_branch_notes_and_masks_are_independent():
@@ -334,6 +347,8 @@ def test_ground_table_reuses_extension_for_a_sweep(requests):
 @pytest.mark.gpu
 @pytest.mark.parametrize("model", ["vlm", "llt"])
 def test_cuda_polar_coverage(monkeypatch, requests, model):
+    # The viscous 3D panel coupling has a CPU backend only. It refuses
+    # panel_backend="gpu", so it has no CUDA case here.
     from ventorum.aero import vortex
 
     torch = pytest.importorskip("torch")
@@ -357,3 +372,101 @@ def test_cuda_polar_coverage(monkeypatch, requests, model):
                 assert getattr(cpu.totals, k) == pytest.approx(getattr(gpu.totals, k), rel=1e-12, abs=1e-14)
     finally:
         vortex.set_kernel_backend(saved)
+
+
+def _trust(polar):
+    case = FlightCondition(V_inf=30.0, alpha=math.radians(4.0))
+    return evaluate_aerodynamic_trust(AR=8.0, CL=0.4, CDi=0.0065, solver_type="vlm", n_panels=24, n_chord=8,
+                                      condition=case, polar=polar,
+                                      spanwise_stats={"max_local_cl": 0.5, "max_alpha_eff_deg": 4.0,
+                                                      "sign_change_run": 0})
+
+
+def test_held_coverage_gives_full_penalty_and_a_warning():
+    """A hold in the coverage alone gives the full penalty and its warning."""
+    stats = {"n_strips": 24, "n_tabulated": 24, "n_out_of_table": 0, "max_excess_deg": 0.0, "n_past_stall": 0,
+             "stall_ratio": 0.5, "peak_cl": 0.5, "cl_max_at_peak": 1.0, "all_with_stall": True}
+    zero = dict(held_span=0., held_lift=0., gap_span=0., gap_lift=0.)
+    assert _trust({**stats, "coverage": zero}).factors["polar_range"] == 0
+    held = _trust({**stats, "coverage": {**zero, "held_span": 0.01}})
+    assert held.factors["polar_range"] == 0.30
+    assert any("held end value" in w for w in held.warnings)
+    gap = _trust({**stats, "coverage": {**zero, "gap_span": 0.1, "gap_lift": 0.2}})
+    assert gap.factors["polar_range"] == pytest.approx(0.06)
+    # Outside strips keep the full penalty, also with a zero coverage.
+    out = _trust({**stats, "n_out_of_table": 2, "max_excess_deg": 3.0, "coverage": zero})
+    assert out.factors["polar_range"] == 0.30
+
+
+def test_copies_keep_the_builder_and_pickle_is_fixed(requests):
+    source = v2d.Ventorum2DPolarSource(cache=False)
+    table = build_polar_table(source, "0012", [1e6, 3e6], np.arange(0., 11.), workers=1)
+    live = _solve(table)
+    assert not live.details["outside_table_strips"].any() and live.details["polar_extended"]
+    for other in (copy.copy(table), copy.deepcopy(table)):
+        result = _solve(other)
+        assert result.totals.CDi == live.totals.CDi
+        assert not result.details["outside_table_strips"].any()
+    fixed = _solve(pickle.loads(pickle.dumps(table)))
+    assert fixed.details["outside_table_strips"].any() and fixed.details["polar_extended"] == []
+    np.testing.assert_array_equal(copy.deepcopy(table).Cl, table.Cl)
+
+
+def test_far_read_fills_the_source_grid():
+    deg = np.arange(-15., 21.)
+    polar = _SourcePolar.wrap(TabulatedAirfoil(alpha=np.radians(deg), Cl_data=0.1 * deg,
+                                               Cd_data=np.full(deg.size, 0.01)), object(), deg)
+    grid = np.arange(-15.0, 25.0 + 1e-9, 0.5)
+    below = cov._request_angles(polar, np.radians([-40., 5.]), grid, False)
+    far = below[below < -15]
+    assert far[0] == pytest.approx(-40.) and np.allclose(np.diff(far), 0.5) and far[-1] == pytest.approx(-15.5)
+    above = cov._request_angles(polar, np.radians([5., 31.2]), grid, False)
+    far = above[above > 25]
+    assert far[-1] == pytest.approx(31.5) and np.allclose(np.diff(above[above >= 25]), 0.5)
+
+
+def test_live_polar_uses_the_vector_lookup(requests):
+    p = v2d.Ventorum2DPolarSource(cache=False).polar("0012", 1e6, np.arange(0., 11.))
+    assert type(p) is _SourcePolar
+    lookup = _LiftLookup([p, p.clone()], [False, True])
+    assert lookup.handled.all()
+    cl, slope = lookup(np.radians([3.3, 4.4]))
+    assert cl[0] == p.Cl(np.radians(3.3)) and cl[1] == p.Cl_circulation(np.radians(4.4))
+
+
+def test_source_jobs_use_a_thread_pool_without_a_profile(monkeypatch):
+    calls = []
+    monkeypatch.setattr(parallel, "_run_panel2d_cases", lambda f, items, plan: calls.append(plan) or
+                        [f(i) for i in items])
+    monkeypatch.setattr(parallel, "_panel2d_plan", lambda n: parallel.ParallelPlan(1, 4, "default"))
+    assert cov.run_source_jobs(lambda x: 2 * x, [1, 2, 3], True) == [2, 4, 6] and not calls
+    monkeypatch.setattr(parallel, "_panel2d_plan", lambda n: parallel.ParallelPlan(2, 2, "profile"))
+    assert cov.run_source_jobs(lambda x: 2 * x, [1, 2, 3], False) == [2, 4, 6] and not calls
+    assert cov.run_source_jobs(lambda x: 2 * x, [1, 2, 3], True) == [2, 4, 6] and len(calls) == 1
+
+
+@pytest.mark.parametrize("model", ["vlm", "llt", "panel3d"])
+def test_retry_equals_a_solve_with_the_extended_polar(requests, monkeypatch, model):
+    from ventorum.viscous import alpha_correction
+
+    made = []
+
+    def record(*args, **kwargs):
+        out = cov.extend_sources(*args, **kwargs)
+        made.extend(polar for polar, _ in out.values())
+        return out
+
+    monkeypatch.setattr(alpha_correction, "extend_sources", record)
+    p = v2d.Ventorum2DPolarSource(cache=False).polar("0012", 1e6, np.arange(0., 11.))
+    live = _solve(p, model)
+    extended = live.details["polar_extended"]
+    assert live.converged and len(extended) == 1 and len({id(m) for m in made}) == 1
+    added = np.degrees(made[0].tables()[0])
+    np.testing.assert_allclose(np.setdiff1d(np.round(added, 9), np.arange(0., 11.)), extended[0]["new_alpha_deg"])
+    fresh = _solve(made[0].clone(), model)
+    assert fresh.details["polar_extended"] == []
+    for k in ("CL", "CDi", "CDp", "Cm"):
+        assert getattr(live.totals, k) == getattr(fresh.totals, k)
+    for key in ("delta", "alpha_eff", "cp" if model == "panel3d" else "gamma"):
+        np.testing.assert_array_equal(live.details[key], fresh.details[key])
+    np.testing.assert_array_equal(live.residual_history, fresh.residual_history)

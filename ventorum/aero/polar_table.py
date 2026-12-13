@@ -104,6 +104,9 @@ class _SourcePolar(TabulatedAirfoil):
     """
 
     __slots__ = ("provider", "requested_deg", "inputs", "_file_digest")
+    # The subclass adds the source link only. The tables, the lookup and
+    # the vectorised interpolation are those of TabulatedAirfoil.
+    _same_interpolation = True
 
     def __post_init__(self):
         # A dataclass replacement can change any coefficient or angle.
@@ -193,6 +196,16 @@ class PolarTable:
 
     Notes
     -----
+    A table from :func:`build_polar_table` keeps its source and section
+    in memory (a live table). The viscous coupling can then request more
+    angles from the source (see the viscous coupling chapter of the
+    theory manual). ``copy.copy`` and ``copy.deepcopy`` keep this link, as
+    a copy of a source polar keeps its provider. A pickled, saved or
+    loaded table, and a table made with the constructor, holds data only
+    (a fixed table). For a live table, :meth:`at` returns a private
+    subclass of :class:`~ventorum.core.datatypes.TabulatedAirfoil` that
+    keeps the link. It has the same data and the same interpolation.
+
     The height axis uses linear interpolation in 1/h because the
     aerodynamic ground effect from image singularities scales roughly
     inversely with the ground height (Drela, 1989; Wieselsberger, 1921).
@@ -236,6 +249,23 @@ class PolarTable:
             object.__setattr__(self, name, value)
         object.__setattr__(self, "_dropped_local", threading.local())
         object.__setattr__(self, "_builder", None)
+
+    def __copy__(self) -> PolarTable:
+        # A copy in the same process keeps the live builder, as a copy of
+        # a source polar keeps its provider. Only pickle gives a fixed table.
+        new = object.__new__(type(self))
+        new.__setstate__(self.__getstate__())
+        object.__setattr__(new, "_builder", self._builder)
+        return new
+
+    def __deepcopy__(self, memo: dict) -> PolarTable:
+        new = object.__new__(type(self))
+        memo[id(self)] = new
+        new.__setstate__(copy.deepcopy(self.__getstate__(), memo))
+        # The builder holds the provider and a private copy of the section.
+        # Share it: the provider repeats the same solve for both tables.
+        object.__setattr__(new, "_builder", self._builder)
+        return new
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "Re", _as_sorted_axis(self.Re, "Re"))

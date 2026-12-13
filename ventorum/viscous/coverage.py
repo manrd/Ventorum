@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import os
+
 import numpy as np
 
 from ventorum.aero.polar_source_v2d import gap_mask
@@ -22,12 +25,17 @@ def _request_angles(polar, angles, grid, circulation):
     # A hold can give a very large correction at a free tip. First
     # recover the low-lift branch on the normal source grid. Keep a
     # finer input mesh next to each end when the caller supplied one.
+    # Past the end of the source grid, continue at the grid step up to
+    # the read. A single far knot would leave a long interval without a
+    # solution that the gap mask does not mark.
     requested = polar.requested_deg
     step = grid[1] - grid[0]
     if below and min(cl) < 0 and np.degrees(min(angles)) < grid[0]:
-        grid = np.r_[step * np.floor(np.degrees(min(angles)) / step), grid]
+        n = int(np.ceil((grid[0] - np.degrees(min(angles))) / step - 1e-9))
+        grid = np.r_[grid[0] - step * np.arange(n, 0, -1), grid]
     if above and max(cl) > 0 and np.degrees(max(angles)) > grid[-1]:
-        grid = np.r_[grid, step * np.ceil(np.degrees(max(angles)) / step)]
+        n = int(np.ceil((np.degrees(max(angles)) - grid[-1]) / step - 1e-9))
+        grid = np.r_[grid, grid[-1] + step * np.arange(1, n + 1)]
     if np.median(np.diff(requested)) < step:
         grid = np.union1d(grid, np.r_[low - (requested - requested[0]),
                                     high + (requested[-1] - requested)])
@@ -121,8 +129,10 @@ def extend_sources(reads, grid, cache, circulation):
         if token not in cache:
             pending[token] = job
     if pending:
-        plan = parallel._panel2d_plan(len(pending))
-        cache.update(zip(pending, parallel._run_panel2d_cases(_extend_one, list(pending.values()), plan)))
+        from ventorum.aero.polar_source_v2d import Ventorum2DPolarSource
+
+        shapes = all(isinstance(job[0].provider, Ventorum2DPolarSource) for job in pending.values())
+        cache.update(zip(pending, run_source_jobs(_extend_one, list(pending.values()), shapes)))
     for key, (_, extra) in jobs.items():
         results[key] = cache[key, extra.tobytes()]
     for key, (table, extra) in tables.items():
@@ -133,6 +143,39 @@ def extend_sources(reads, grid, cache, circulation):
             if polar.provider is table:
                 results[ident] = cache[token]._at_with_dropped(**polar.inputs)
     return results
+
+
+def run_source_jobs(func, items, shapes):
+    """Run independent section polar jobs. Keep the input order.
+
+    With Ventorum-2D sources only (*shapes* True) and a measured
+    ``panel2d_batch`` plan in the machine profile, use that plan.
+    Otherwise use a thread pool with one worker less than the CPU count.
+    The worker split does not change a result.
+    """
+    if shapes:
+        plan = parallel._panel2d_plan(len(items))
+        if plan.source == "profile":
+            return parallel._run_panel2d_cases(func, items, plan)
+    workers = max(1, min(len(items), (os.cpu_count() or 2) - 1))
+    if workers == 1:
+        return [func(item) for item in items]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(func, items))
+
+
+def new_knots(before, after):
+    """Return the angles [deg] of *after* that *before* does not have."""
+    old = np.degrees(before.tables()[0])
+    new = np.degrees(after.tables()[0])
+    return [round(float(a), 9) for a in new if not np.any(np.abs(old - a) <= 1e-6)]
+
+
+def extension_note(extended):
+    """Return the result note of the extended live section polars."""
+    knots = sum(len(e["new_alpha_deg"]) for e in extended)
+    return (f"Section polars extended from their live source: {knots} new angles on {len(extended)} "
+            "polars. See details['polar_extended'].")
 
 
 def strip_coverage(width, spanwise, held, gap):

@@ -3127,24 +3127,32 @@ def _evaluate_aerodynamic_trust_case(
     penalties["stall_proximity"] = stall_pen
 
     # 3b. Section angles outside the polar tables --------------------------------------
+    # Any held end value gives the full penalty: a small held fraction at a
+    # free tip can change the circulation and the induced drag of the whole
+    # wing. Only reads inside failed intervals (interpolated across a
+    # dropped angle) scale with the larger fraction of span or absolute lift.
     range_pen = 0.0
+    coverage = None if polar is None else polar.get("coverage")
+    held = coverage is not None and (coverage["held_span"] > 0.0 or coverage["held_lift"] > 0.0)
+    use = ("The Fourier solver extrapolates the fitted linear lift law. "
+           "It uses drag and moment at the fitted zero-lift angle."
+           if solver == "fourier" else "The end values of the table (Cl, Cd, Cm) are used there.")
     if polar is not None and polar["n_out_of_table"] > 0:
         range_pen = 0.30
-        use = ("The Fourier solver extrapolates the fitted linear lift law. "
-               "It uses drag and moment at the fitted zero-lift angle."
-               if solver == "fourier" else "The end values of the table (Cl, Cd, Cm) are used there.")
         warnings.append(
             f"Outside the polar data: {polar['n_out_of_table']} of {polar['n_strips']} strips have an "
             f"effective angle up to {polar['max_excess_deg']:.1f} deg outside their polar table. {use}"
         )
         recommendations.append("Extend the section polars over the range of alpha_eff.")
-    coverage = None if polar is None else polar.get("coverage")
-    if coverage is not None:
-        # V1 reports disjoint masks. Count each strip once. Use the
-        # larger penalty from span and lift, as for the two stall limits.
-        span = coverage["held_span"] + coverage["gap_span"]
-        lift = coverage["held_lift"] + coverage["gap_lift"]
-        range_pen = 0.30 * min(1.0, max(span, lift))
+    elif held:
+        range_pen = 0.30
+        warnings.append(
+            f"Outside the polar data: strips on {coverage['held_span']:.3%} of span read a held end "
+            f"value of their polar table. {use}"
+        )
+        recommendations.append("Extend the section polars over the range of alpha_eff.")
+    elif coverage is not None:
+        range_pen = 0.30 * min(1.0, max(coverage["gap_span"], coverage["gap_lift"]))
     penalties["polar_range"] = range_pen
 
     # 3c. Vortex lift of low-aspect-ratio wings (vortex lattice) ---------------------

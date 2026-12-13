@@ -136,10 +136,8 @@ References
 
 from __future__ import annotations
 
-import concurrent.futures
 import dataclasses
 import hashlib
-import os
 import re
 import time
 import warnings
@@ -199,10 +197,9 @@ from ventorum.solvers.lattice_base import (
     main_surface_strip_count,
     quarter_chord_sweep_deg,
 )
-from ventorum.utils import parallel
 from ventorum.utils.parallel import blas_single_thread, solve_threads
 from ventorum.utils.validation import validate_aircraft
-from ventorum.viscous.coverage import extend_sources, strip_coverage
+from ventorum.viscous.coverage import extend_sources, extension_note, new_knots, run_source_jobs, strip_coverage
 
 __all__ = [
     "BRANCH_CL_DIFFERENCE",
@@ -531,6 +528,7 @@ class _StripPolars:
         self._extensions = {}
         self._shifted = {}
         self._blend_weights = {}
+        self.last_extended: list[dict[str, Any]] = []
         self._keys_checked = False
         self.last_fallback = np.zeros(0, dtype=bool)
         self.last_steep = np.zeros(0, dtype=bool)
@@ -675,6 +673,12 @@ class _StripPolars:
         replacements = extend_sources(reads, SOURCE_ALPHAS_DEG, self._extensions, circulation)
         if not replacements:
             return False
+        # Record the new knots of each extended polar for the result.
+        for ident, (enlarged, _) in replacements.items():
+            base = reads[ident][0]
+            knots = [] if enlarged is base else new_knots(base, enlarged)
+            if knots:
+                self.last_extended.append({"polar": base.name, "Re": base.Re, "new_alpha_deg": knots})
         for ident, (base, delta, hinge) in self._shifted.items():
             if id(base) in replacements:
                 enlarged, dropped = replacements[id(base)]
@@ -738,6 +742,7 @@ class _StripPolars:
         self._shifted = {}
         self._blend_weights = {}
         self._preserve_missing_cm = preserve_missing_cm
+        self.last_extended = []
         steep = np.zeros(n, dtype=bool)
         tilt_deg = np.zeros(n)
         if ground is not None and n > 0:
@@ -887,14 +892,7 @@ class _StripPolars:
             return key, polar
 
         items = list(jobs.items())
-        workers = max(1, min(len(items), parallel.cpu_cores(), (os.cpu_count() or 2) - 1))
-        if all(_takes_shape(job[0]) for _, job in items):
-            results = parallel._run_panel2d_cases(run, items, parallel._panel2d_plan(len(items)))
-        elif workers == 1:
-            results = [run(item) for item in items]
-        else:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-                results = list(pool.map(run, items))
+        results = run_source_jobs(run, items, all(_takes_shape(job[0]) for _, job in items))
         for key, polar in results:
             if len(np.asarray(polar.alpha)) < 2:
                 raise ValueError(
@@ -1786,18 +1784,7 @@ def _solve_condition(
     # The tabulated strip polars are read together (one vectorised PCHIP
     # evaluation for each group of polars with the same angles); the values
     # are those of the per-strip reads. The other strips read their polar.
-    def lift_lookup():
-        # The vector lookup only accepts the exact TabulatedAirfoil type.
-        # Keep one plain copy per live polar and its source in the resolver.
-        plain = {}
-        for i, polar in enumerate(polars):
-            if isinstance(polar, _SourcePolar):
-                if id(polar) not in plain:
-                    plain[id(polar)] = TabulatedAirfoil.clone(polar)
-                polars[i] = plain[id(polar)]
-        return _LiftLookup(polars, use_circ)
-
-    lookup = lift_lookup()
+    lookup = _LiftLookup(polars, use_circ)
     unhandled = np.flatnonzero(~lookup.handled)
     if two_variable:
         moment = _MomentLookup(polars, strips)
@@ -1908,11 +1895,12 @@ def _solve_condition(
         start = np.asarray(delta0, dtype=float).copy()
     primary = newton(start)
     if resolver.extend(polars, primary["alpha_v"], circulation=True):
-        lookup = lift_lookup()
+        lookup = _LiftLookup(polars, use_circ)
         unhandled = np.flatnonzero(~lookup.handled)
         if two_variable:
             moment = _MomentLookup(polars, strips)
         primary = newton(start)
+    extended = list(resolver.last_extended)
     gap_note = resolver.gap_note(primary["alpha_v"])
 
     # The airfoils change, so the cache starts empty, except the entries of
@@ -2008,6 +1996,8 @@ def _solve_condition(
         branch_note = gap_note if is_primary else resolver.gap_note(sol["alpha_v"])
         if branch_note is not None:
             res_notes.append(branch_note)
+        if extended:
+            res_notes.append(extension_note(extended))
         if two_variable and (sol["large_turn"] or sol["forward_only"]):
             reason = ("A trial turn exceeded 180 deg. Further trials use a 90 deg limit. "
                       if sol["forward_only"] else "The onset turn reached or exceeded 90 deg. ")
@@ -2104,6 +2094,7 @@ def _solve_condition(
             "outside_table_strips": held,
             "polar_gap_strips": gap,
             "polar_coverage": coverage,
+            "polar_extended": extended,
             "strip_flags": list(full(flags, dtype=object)),
             "non_unique": non_unique,
             "factorized": bool(factorized) if is_primary else False,
@@ -2218,6 +2209,9 @@ def solve_viscous(
         end value), ``polar_gap_strips`` (the read bridges a failed angle),
         ``polar_coverage`` (fractions of span and absolute lift [-] in
         ``held_span``, ``held_lift``, ``gap_span`` and ``gap_lift``),
+        ``polar_extended`` (one dict for each live section polar that the
+        coupling extended: ``polar`` name, ``Re`` [-] and the new knots
+        ``new_alpha_deg`` [deg]; empty when no extension occurred),
         ``strip_flags`` (``"post-stall, non-unique"``,
         ``"outside polar table"`` or ``"attached"``), ``non_unique``,
         ``branches`` (when a post-stall case has more than one converged
@@ -2849,6 +2843,7 @@ class _PanelCoupling:
         primary = newton(start)
         if self.resolver.extend(polars, primary["alpha_v"]):
             primary = newton(start)
+        extended = list(self.resolver.last_extended)
         # A sharp polar turnover can stop a mixed attached/stalled start
         # at a local residual minimum. Reuse the V1 branch seeds within
         # the remaining primary iteration budget. Failed attempts are
@@ -2896,6 +2891,7 @@ class _PanelCoupling:
         for state in [primary, *branches]:
             state["gap_note"] = self.resolver.gap_note(state["alpha_v"])
             state["gap"] = self.resolver.gap_flags(state["alpha_v"])
+            state["extended"] = extended
             state.pop("jac")
             state.pop("dc")
         return primary["panel"]
@@ -2907,7 +2903,8 @@ class _PanelCoupling:
         if result.details["panel_result"].kutta_error:
             result.solver_type = "viscous_panel3d"
             # A refused pressure solve has no strip solution.
-            result.details.update(polar_coverage=None, outside_table_strips=None, polar_gap_strips=None)
+            result.details.update(polar_coverage=None, outside_table_strips=None, polar_gap_strips=None,
+                                  polar_extended=None)
             return
         primary, branches, polars, offset, heights, branch_runs, fallback = self.states[id(result.condition)]
         for note in fallback:
@@ -2986,6 +2983,8 @@ class _PanelCoupling:
                 res.details["notes"].append(polar_coverage_note(coverage))
             if state["gap_note"] is not None:
                 res.details["notes"].append(state["gap_note"])
+            if state["extended"]:
+                res.details["notes"].append(extension_note(state["extended"]))
             res.details.update(
                 delta=self.full(state["x"][:len(self.maps)]), alpha_eff=av,
                 alpha0_section=self.full(zero), lift_slope_section=self.full(slope),
@@ -2999,6 +2998,7 @@ class _PanelCoupling:
                 trailing_edge_pressure_jump=state["jump"].copy(),
                 post_stall=bool(np.any(stall_post)), post_stall_strips=self.full(stall_post),
                 outside_table_strips=held, polar_gap_strips=gap, polar_coverage=coverage,
+                polar_extended=state["extended"],
                 strip_flags=list(self.full(_strip_flag_names(stall_post, stall_outside))),
                 non_unique=bool(branches), branch_search_runs=branch_runs,
                 recovery_runs=state.get("recovery_runs", 0),

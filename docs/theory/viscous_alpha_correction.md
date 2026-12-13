@@ -453,14 +453,33 @@ This includes a polar from the section source and an in-memory table
 from `build_polar_table`. A file without the provider remains a fixed
 table. The coupling does not infer settings from an airfoil name.
 
+A live polar or table keeps its source link in memory. `copy.copy`,
+`copy.deepcopy` and `clone()` keep the link, for a source polar and for
+a table. A pickled, saved or loaded table, a polar made from new data
+(for example with `dataclasses.replace`) and a table made with the
+constructor hold data only. These are fixed. `PolarTable.at` of a live
+table and the `polar` method of the Ventorum-2D and XFOIL sources return
+a private subclass of `TabulatedAirfoil` that keeps the link. It has the
+same data, the same interpolation and the same vectorised lookup as a
+`TabulatedAirfoil`.
+
 The source repeats the section calculation at the same Reynolds number,
 flap, height and transition settings. The request uses the source angle
 grid on the missing side. It includes the branch through zero lift and
-angles for continuation from zero incidence. A table repeats the solves
-at its grid nodes before interpolation in Reynolds number, flap and
-height. The solver keeps the original valid knots. Ventorum-2D drops
+angles for continuation from zero incidence. When a read lies past the
+end of the source grid, the request continues at the grid step up to
+that read. Thus no long interval without a solution enters the table.
+A table repeats the solves at its grid nodes before interpolation in
+Reynolds number, flap and height. The solver keeps the original valid knots. Ventorum-2D drops
 failed points and rejects results with a near-wake sawtooth or a
 transition rule violation. See [](ventorum_2d.md).
+
+The extra section solves run in a thread pool with one worker less
+than the CPU count. With Ventorum-2D sources and a measured
+`panel2d_batch` plan in the machine profile, they use that plan. The
+split does not change a result. A source failure that is a convergence
+failure keeps the hold or the gap. Any other error of the source (for
+example a missing executable) stops the solve and goes to the caller.
 
 With new data the coupling repeats the iteration from the original
 start. It reuses the wing response. A solve with all reads inside valid
@@ -488,9 +507,21 @@ Span uses the sum of strip widths [m]. Lift uses the sum of the
 absolute local lift [N/m] times strip width [m]. This keeps opposite
 loads from cancelling. With zero absolute lift the lift fractions are
 zero. A refused pressure solve has no strip solution and reports
-`None` for coverage. The [trust score](trust_score.md) uses the
-larger affected fraction. A converged iteration can still have a
-coverage penalty.
+`None` for coverage.
+
+When the coupling extends a polar, the result has a note and
+`details["polar_extended"]`: one entry for each extended polar with its
+name, its Reynolds number and the new knots `new_alpha_deg` [deg]. The
+list is empty when no extension occurred. The data of the user's polar
+or table object do not change.
+
+The [trust score](trust_score.md) gives the full range penalty of 0.30
+when any strip holds an end value. A held tip can change the
+circulation and the induced drag of the whole wing, so a small held
+span fraction does not give a small error. Reads inside failed intervals
+alone give 0.30 times the larger of `gap_span` and `gap_lift`. There the
+value comes from an interpolation between two solved neighbours. A
+converged iteration can still have a coverage penalty.
 
 ## Hardware
 
