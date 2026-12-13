@@ -448,9 +448,7 @@ separated boundary layer.
 
 **Deep stall.** L. A. Viterna and R. D. Corrigan give the
 [post-stall force model](https://ntrs.nasa.gov/citations/19830010962)
-in NASA CP-2230 (1982). See also
-[O. Yilmaz (2022), Eqs. 14 to 18](https://doi.org/10.1177/09544062221110396)
-for the aspect-ratio rule. The drag coefficient at normal incidence is
+in NASA CP-2230 (1982). The drag coefficient at normal incidence is
 
 $$D=1.11+0.018\min(AR,50).$$
 
@@ -535,7 +533,9 @@ from stall, gaps and a hold beyond 90 deg. The V1 lattice uses the
 strip widths. If a result supplies only strip centres, the note marks
 the shares as estimates. The estimate uses the spacing of the centres
 on each surface, with equal weights for coincident centres. The
-Fourier solver reads drag and moment at zero lift.
+Fourier solver reads drag and moment at zero lift. The stall limits
+of Cl for the stall rule come from the input points only. A maximum
+at an input end counts as the stall limit. A model value never sets it.
 
 ### Coverage of the section angles
 

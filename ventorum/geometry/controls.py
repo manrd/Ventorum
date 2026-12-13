@@ -17,6 +17,8 @@ University Press, 2001.
 
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
 
 from ventorum.core.datatypes import (
@@ -214,7 +216,9 @@ def deflected_airfoil(airfoil: AirfoilType, delta: float, hinge_x_c: float) -> A
     A tabulated polar keeps its fitted ``a0`` [1/rad], even when its
     angle range has no zero-lift crossing. Its fitted ``alpha_L0`` [rad]
     shifts by the same angle as the curve. Circulation lift, when present,
-    shifts with pressure lift and is copied into the new polar.
+    shifts with pressure lift and is copied into the new polar. A
+    ``CompletedPolar`` (post-stall completion) stays a ``CompletedPolar``
+    with the same point labels and source text at the shifted angles.
 
     Parameters
     ----------
@@ -261,7 +265,7 @@ def deflected_airfoil(airfoil: AirfoilType, delta: float, hinge_x_c: float) -> A
             cm_new = np.asarray(airfoil.Cm_data, dtype=float) + dCm_ddelta * delta
         else:
             cm_new = np.full_like(alpha, dCm_ddelta * delta)
-        shifted = TabulatedAirfoil(
+        fields = dict(
             name=f"{airfoil.name} (deflected)",
             alpha=alpha_new,
             Cl_data=cl,
@@ -272,6 +276,16 @@ def deflected_airfoil(airfoil: AirfoilType, delta: float, hinge_x_c: float) -> A
                                  np.array(airfoil.Cl_circulation_data, dtype=float)),
             gap_mask=None if airfoil.gap_mask is None else np.array(airfoil.gap_mask, dtype=bool),
         )
+        # A local import: the polar module is not needed for other tables.
+        from ventorum.aero.polars import CompletedPolar
+
+        if isinstance(airfoil, CompletedPolar):
+            # Keep the point labels and the source of a post-stall
+            # completion. The shift keeps the order of the angles, so the
+            # labels stay on the same points and the trust score finds them.
+            shifted = dataclasses.replace(airfoil, completion_model=np.copy(airfoil.completion_model), **fields)
+        else:
+            shifted = TabulatedAirfoil(**fields)
         # The same curve uses the same fitted points, also without a zero crossing.
         shifted._cached_a0 = airfoil.a0
         shifted._cached_alpha_L0 = airfoil.alpha_L0 - tau * delta

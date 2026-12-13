@@ -36,7 +36,10 @@ linear to tabulated.
 
 ## Estimate section loads past stall
 
-Polar completion is off by default. Use it for a sensitivity check
+Polar completion is off by default. It adds model points past each
+end of a section table: a blend shaped by the Kirchhoff relation into
+the Viterna and Corrigan post-stall branch, to 90 deg. Use it for a
+sensitivity check
 when the section table ends near stall and some strips need larger
 angles. Prefer measured data. The model cannot predict the stall angle
 of a short linear polar. It cannot validate a wing past stall.
@@ -79,9 +82,14 @@ The factor is absent when no strip uses the completion. It can reduce
 trust even when Newton converges and all reads are inside the table.
 Check each solution branch separately.
 
-Do not use the automatic flap shift with a completed table. The shift
-copies the coefficients into a new table and loses the completion
-flags. The trust score can then miss the penalty on those strips.
+V1 solves past stall often do not converge, because the section lift
+falls with the angle. Such a result gets the non-convergence penalty
+in addition to the completion penalty. The stall rule uses the largest
+and smallest input Cl only, so a maximum at an input end counts as
+stall.
+
+The automatic flap shift keeps the completion labels at the shifted
+angles, so the penalty also applies on flapped strips.
 
 ## Scope
 

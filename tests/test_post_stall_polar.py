@@ -10,8 +10,11 @@ import pytest
 from test_alpha_correction import make_rectangular_wing
 from ventorum.aero.polar_table import PolarTable
 from ventorum.aero.polars import blend_tabulated, complete_post_stall
-from ventorum.core.datatypes import FlightCondition, LinearAirfoil, SolverSettings, SpanwiseResult, TabulatedAirfoil, _LiftLookup
+from ventorum.aero.polars import CompletedPolar
+from ventorum.core.datatypes import (ControlSurface, FlightCondition, LiftingSurface, LinearAirfoil, SolverSettings,
+                                     SpanwiseResult, TabulatedAirfoil, WingSection, _LiftLookup)
 from ventorum.core.trust import evaluate_aerodynamic_trust, polar_limits, polar_stats
+from ventorum.geometry.controls import deflected_airfoil
 from ventorum.viscous.alpha_correction import solve_viscous
 
 
@@ -76,6 +79,118 @@ def test_kirchhoff_weight_and_c1_at_each_join():
                 assert slope(fun, a, 0.001) == pytest.approx(slope(fun, a, -0.001), abs=1e-10)
                 if field == "Cl":
                     assert p.Cl_slope(a) == pytest.approx(slope(fun, a, 0.001), abs=1e-10)
+
+
+def _published(base, k, angle, drag, width, circulation=None):
+    """Evaluate the blend and the published deep-stall equations at signed angles [rad]."""
+    alpha, cl, cd, cm = base.tables()
+    lift_s = cl[k] if circulation is None else circulation[k]
+    start = alpha[k]
+    a2 = (lift_s - drag / 2 * np.sin(2 * start)) * np.sin(start) / np.cos(start)**2
+    b2 = (cd[k] - drag * np.sin(start)**2) / np.cos(start)
+    lift = drag / 2 * np.sin(2 * angle) + a2 * np.cos(angle)**2 / np.sin(angle)
+    drag_v = drag * np.sin(angle)**2 + b2 * np.cos(angle)
+    cp = 0.5 - 0.75 * np.cos(angle) / (4 + np.pi * np.abs(np.sin(angle)))
+    moment = (0.25 - cp) * (lift * np.cos(angle) + drag_v * np.sin(angle))
+    # Static Kirchhoff inversion at the matching point with the clip to [1/4, 1].
+    normal = cl[k] * np.cos(start) + cd[k] * np.sin(start)
+    root = 2 * np.sqrt(np.clip(normal / (base.a0 * (start - base.alpha_L0)), 0.25, 1.)) - 1
+    t = np.clip((np.abs(angle) - abs(start)) / width, 0., 1.)
+    h = (1 - t)**2 * (1 + 2 * t)
+    weight = h * (2 + root * h) / (2 + root)
+    if circulation is not None:
+        return weight * lift_s + (1 - weight) * lift
+    return [weight * v + (1 - weight) * deep for v, deep in ((cl[k], lift), (cd[k], drag_v), (cm[k], moment))]
+
+
+def _ends(deg, cl):
+    a = np.radians(deg)
+    return TabulatedAirfoil(name="ends", alpha=a, Cl_data=cl, Cd_data=0.01 + 0.02 * cl**2, Cm_data=-0.03 - 0.01 * cl)
+
+
+@pytest.mark.parametrize("base,clip", [
+    (_section(), None),
+    # The end lift is far below the attached law: the ratio is below 1/4.
+    (_ends([-12., -8., -4., 0., 4., 8., 12., 20.], np.array([-1.1, -0.72, -0.32, 0.08, 0.48, 0.88, 1.21, 0.3])), "low"),
+    # The end lift is above the attached law: the ratio is above 1.
+    (_ends([-12., -8., -4., 0., 4., 8., 12., 14.], np.array([-1.3, -0.72, -0.32, 0.08, 0.48, 0.88, 1.21, 1.8])), "high"),
+])
+def test_every_added_knot_follows_the_blend_and_the_published_branch(base, clip):
+    width = np.radians(6.)
+    p = _complete(base)
+    alpha, cl, cd, cm = base.tables()
+    for s, k in [(-1, 0), (1, -1)]:
+        normal = cl[k] * np.cos(alpha[k]) + cd[k] * np.sin(alpha[k])
+        ratio = normal / (base.a0 * (alpha[k] - base.alpha_L0))
+        if clip == "low" and s > 0:
+            assert ratio < 0.25
+        if clip == "high" and s > 0:
+            assert ratio > 1.
+        side = p.completed & (np.sign(p.alpha) == s)
+        # Knots at all transition fractions, also t = 1/4 and 3/4, and in deep stall.
+        assert np.isclose(np.abs(p.alpha[side]) - abs(alpha[k]), width / 4).any()
+        expected = _published(base, k, p.alpha[side], 1.254, width)
+        for data, ref in zip((p.Cl_data, p.Cd_data, p.Cm_data), expected):
+            np.testing.assert_allclose(data[side], ref, rtol=1e-12, atol=1e-13)
+
+
+def test_circulation_lift_uses_its_own_end_value():
+    base = _section()
+    circulation = 1.05 * base.Cl_data + 0.02
+    p = _complete(replace(base, Cl_circulation_data=circulation))
+    for s, k in [(-1, 0), (1, -1)]:
+        side = p.completed & (np.sign(p.alpha) == s)
+        expected = _published(base, k, p.alpha[side], 1.254, np.radians(6.), circulation=circulation)
+        np.testing.assert_allclose(p.Cl_circulation_data[side], expected, rtol=1e-12, atol=1e-13)
+
+
+def test_stall_limits_come_from_input_points_only():
+    a = np.radians([-8., -4., 0., 4., 8.])
+    cl = 0.1 + 5.7 * a
+    base = TabulatedAirfoil(alpha=a, Cl_data=cl, Cd_data=0.01 + 0.01 * cl**2)
+    p = complete_post_stall(base, aspect_ratio=50., blend_deg=6.)
+    # The deep-stall branch has a lift hump near 42 deg above the input end.
+    assert p.Cl(np.radians(42.)) > cl[-1] + 0.15 and p.Cl(np.radians(-43.)) < cl[0] - 0.15
+    limits = polar_limits([p])
+    assert limits["cl_max"][0] == cl[-1] and limits["alpha_cl_max"][0] == a[-1]
+    assert limits["cl_min"][0] == cl[0] and limits["alpha_cl_min"][0] == a[0]
+    # Without completion an end maximum is not a stall, and an inner maximum is.
+    plain = polar_limits([base, _section(), replace(_section(), Cl_data=_section().Cl_data[[0, 1, 2, 3, 4, 5, 7, 6]])])
+    assert np.isnan(plain["cl_max"][0]) and np.isnan(plain["cl_min"][0]) and np.isnan(plain["cl_max"][1])
+    assert plain["cl_max"][2] == 1.26 and plain["alpha_cl_max"][2] == np.radians(12.)
+    assert "input_lo" not in plain
+
+
+def test_flap_shift_keeps_the_completion_labels():
+    p = _complete(_section())
+    shifted = deflected_airfoil(p, np.radians(10.), 0.75)
+    assert isinstance(shifted, CompletedPolar)
+    np.testing.assert_array_equal(shifted.completion_model, p.completion_model)
+    assert not np.shares_memory(shifted.completion_model, p.completion_model)
+    assert shifted.completion_source == p.completion_source
+    assert np.all(shifted.alpha < p.alpha)
+    plain = TabulatedAirfoil(alpha=p.alpha, Cl_data=p.Cl_data, Cd_data=p.Cd_data, Cm_data=p.Cm_data, Re=p.Re)
+    reference = deflected_airfoil(plain, np.radians(10.), 0.75)
+    assert type(reference) is TabulatedAirfoil
+    for x, y in zip(shifted.tables(), reference.tables()):
+        np.testing.assert_array_equal(x, y)
+    assert (shifted.a0, shifted.alpha_L0) == (reference.a0, reference.alpha_L0) == (p.a0, reference.alpha_L0)
+
+
+@pytest.mark.filterwarnings("ignore::RuntimeWarning")
+@pytest.mark.parametrize("model", ["vlm", "llt"])
+def test_flapped_wing_keeps_the_completion_penalty(model):
+    flap = ControlSurface(name="flap", eta_start=0.2, eta_end=0.6, hinge_x_c=0.75, deflection=np.radians(10.))
+    wing = LiftingSurface(name="W", semi_span=4., sections=[WingSection(y_frac=0., chord=1.2),
+                          WingSection(y_frac=1., chord=1.2)], sweep_le=0., dihedral=0., controls=[flap])
+    p = _complete(_section())
+    plain = TabulatedAirfoil(name=p.name, alpha=p.alpha, Cl_data=p.Cl_data, Cd_data=p.Cd_data, Cm_data=p.Cm_data, Re=p.Re)
+    results = [solve_viscous(wing, FlightCondition(V_inf=30., alpha=np.radians(16.)),
+                             SolverSettings(n_panels=12, n_chord=4, spacing="cosine"), polar, model=model, tol=1e-10)
+               for polar in (p, plain)]
+    assert results[0].totals.CL == results[1].totals.CL
+    assert results[0].totals.trust.factors["polar_completion"] > 0.
+    assert "polar_completion" not in results[1].totals.trust.factors
 
 
 def test_source_knots_gaps_and_provenance_survive_copies():

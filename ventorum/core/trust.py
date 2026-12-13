@@ -2004,7 +2004,9 @@ def polar_limits(airfoils: Sequence) -> dict[str, np.ndarray] | None:
         ``cl_min`` and ``alpha_cl_min`` [rad]. A maximum (or minimum) at an
         end of the table is not a stall: its values are NaN. A strip with a
         linear airfoil has NaN everywhere. With post-stall completion,
-        ``input_lo`` and ``input_hi`` [rad] bound the original data.
+        ``input_lo`` and ``input_hi`` [rad] bound the original data, and
+        the limits of Cl come from the input points only. A maximum (or
+        minimum) at an input end then counts as the stall limit.
         None if no strip is tabulated.
     """
     n = len(airfoils)
@@ -2019,13 +2021,22 @@ def polar_limits(airfoils: Sequence) -> dict[str, np.ndarray] | None:
         row = seen.get(id(af))
         if row is None:
             a, cl = af._prepare_arrays()[:2]
-            k_max, k_min = int(np.argmax(cl)), int(np.argmin(cl))
+            completed = getattr(af, "completed", None)
+            if completed is None:
+                k_max, k_min = int(np.argmax(cl)), int(np.argmin(cl))
+            else:
+                # Find the stall limits on the input points only. A model
+                # hump past the input data is never a stall limit. A
+                # maximum at an input end inside the completed table
+                # counts: the input must end near stall.
+                use = np.flatnonzero(~completed)
+                k_max, k_min = ((int(use[np.argmax(cl[use])]), int(use[np.argmin(cl[use])])) if use.size
+                                else (0, 0))
             in_max = 0 < k_max < a.size - 1
             in_min = 0 < k_min < a.size - 1
             row = (float(a[0]), float(a[-1]),
                    float(cl[k_max]) if in_max else np.nan, float(a[k_max]) if in_max else np.nan,
                    float(cl[k_min]) if in_min else np.nan, float(a[k_min]) if in_min else np.nan)
-            completed = getattr(af, "completed", None)
             if completed is not None:
                 if "input_lo" not in out:
                     out["input_lo"] = np.full(n, -np.inf)
@@ -3209,7 +3220,8 @@ def _evaluate_aerodynamic_trust_case(
         span, lift, estimated = _completion_shares(polar["completion_mask"], spanwise_list, spanwise_stats)
         penalties["polar_completion"] = 0.30 * min(1.0, max(span, lift))
         warnings.append(
-            f"Post-stall polar completion (Kirchhoff and Viterna-Corrigan) on {span:.3%} of span "
+            f"Post-stall polar completion (a blend shaped by the Kirchhoff relation into the "
+            f"Viterna-Corrigan branch) on {span:.3%} of span "
             f"and {lift:.3%} of absolute lift. These section values are model estimates."
             + (" The shares use estimated strip widths." if estimated else "")
         )
