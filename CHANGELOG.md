@@ -83,6 +83,12 @@ a minor version can change a public interface.
 
 ### Added
 
+- The viscous coupling (V1) runs its influence solves on the GPU for the
+  vortex lattice, the linear lifting line and the 3D panel coupling, with the
+  automatic device choice. The strip iteration and the polar reads stay on the
+  CPU. Float32 solves use float64 residual refinement and a trust note when
+  the refinement does not reach its floor; memory limits give a refusal.
+  Before, the panel coupling refused GPU requests.
 - The viscous coupling of the 3D panel solver has the option
   `decambering="moment_only"`: it reads the section polar at the inviscid
   section angle and adds only the change of the quarter-chord section couple

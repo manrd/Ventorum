@@ -239,7 +239,7 @@ This estimate provides conceptual design drag levels and cross-checks profile-dr
 
 - Alpha-correction coupling: `ventorum.viscous.alpha_correction.solve_viscous`, `strip_reynolds_number`.
 - Parasite-drag build-up: `ventorum.aero.parasite.parasite_drag`, `DragComponent`, `flat_plate_cf`, `form_factor_lifting`, `form_factor_body`, `wetted_area_lifting_surface`.
-- The coupling runs on the CPU; a GPU path is planned for a later version.
+- The coupling can solve the influence systems on the CPU or GPU. The CPU reads the section polars and solves the strip equations. See [V1 precision and refinement](viscous_alpha_correction.md#hardware).
 
 ## Verification
 

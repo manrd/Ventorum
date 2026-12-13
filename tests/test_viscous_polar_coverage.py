@@ -347,8 +347,8 @@ def test_ground_table_reuses_extension_for_a_sweep(requests):
 @pytest.mark.gpu
 @pytest.mark.parametrize("model", ["vlm", "llt"])
 def test_cuda_polar_coverage(monkeypatch, requests, model):
-    # The viscous 3D panel coupling has a CPU backend only. It refuses
-    # panel_backend="gpu", so it has no CUDA case here.
+    # This test selects the vortex kernels. The V1 device tests also
+    # exercise live polar extension on the panel mesh.
     from ventorum.aero import vortex
 
     torch = pytest.importorskip("torch")

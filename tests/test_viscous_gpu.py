@@ -1,0 +1,323 @@
+"""Device selection, response solves and parity of the viscous coupling."""
+
+import weakref
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+from test_alpha_correction import make_rectangular_wing, plateau_polar
+from test_viscous_polar_coverage import requests as polar_source  # noqa: F401
+from ventorum import gpu
+from ventorum.aero.polar_source_v2d import Ventorum2DPolarSource
+from ventorum.core.datatypes import (
+    ControlSurface, FlightCondition, LiftingSurface, LinearAirfoil, SolverSettings, TabulatedAirfoil, WingSection,
+)
+from ventorum.panel3d import gpu as panel_gpu
+from ventorum.viscous.alpha_correction import solve_viscous
+
+
+def _case(model, flap=False):
+    wing = LiftingSurface(
+        name="Wing", semi_span=4.0, spacing="uniform",
+        sections=[WingSection(y, 1.0, shape="0012" if model == "panel3d" else None) for y in (0, 1)],
+    )
+    if flap:
+        wing.controls = [ControlSurface("flap", 0., 1., 0.75, np.radians(3.))]
+    settings = SolverSettings(n_panels=4, n_chord=10 if model == "panel3d" else 3,
+                              spacing="uniform", wake_alignment="body")
+    return wing, FlightCondition(V_inf=30., alpha=np.radians(4.)), settings, LinearAirfoil(a0=5., Cm0=-0.02, Cd0=0.01)
+
+
+@pytest.fixture
+def cuda():
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    device, precision = gpu.get_device(), gpu._precision
+    try:
+        gpu.set_device("gpu")
+        yield
+    finally:
+        gpu.set_device(device)
+        gpu.set_precision(precision)
+        gpu.release()
+
+
+@pytest.mark.parametrize("model", ["vlm", "llt", "panel3d"])
+def test_auto_cpu_reason(monkeypatch, model):
+    monkeypatch.setattr(gpu, "_device", "auto")
+    monkeypatch.setattr(gpu, "available", lambda: False)
+    monkeypatch.setattr(gpu, "unavailable_reason", lambda: "CUDA unavailable")
+    result = solve_viscous(*_case(model), model=model)
+    dispatch = result.details["dispatch"]
+    assert dispatch["device"] == "cpu" and dispatch["precision"] == "float64"
+    assert "CUDA unavailable" in dispatch["reason"]
+
+
+def test_auto_inside_cpu_worker(monkeypatch):
+    from ventorum.utils.parallel import _local
+
+    monkeypatch.setattr(gpu, "_device", "auto")
+    monkeypatch.setattr(_local, "worker_threads", 1, raising=False)
+    result = solve_viscous(*_case("vlm"))
+    assert result.details["dispatch"]["device"] == "cpu"
+    assert "worker" in result.details["dispatch"]["reason"]
+
+
+def _compare(cpu, device, precision):
+    assert cpu.converged and device.converged
+    assert cpu.condition.alpha == device.condition.alpha
+    assert cpu.symmetry_used == device.symmetry_used
+    a, b = cpu.details, device.details
+    assert a["dispatch"]["device"] == "cpu"
+    assert b["dispatch"]["device"] == b["device"] == "gpu"
+    assert b["dispatch"]["precision"] == b["precision"] == precision
+    assert b["dispatch"]["reason"]
+    assert a["factorization_count"] == b["factorization_count"]
+    assert a["strip_flags"] == b["strip_flags"]
+    if precision == "float32":
+        assert b["dispatch"]["refinement_residual"] <= 1e-5
+
+    def check(actual, reference):
+        scale = np.max(np.abs(reference))
+        limit = max(1e-14, 1e-10 * scale) if precision == "float64" else 1e-5 * max(1., scale)
+        np.testing.assert_allclose(actual, reference, rtol=0, atol=limit)
+
+    for key in ("CL", "CDi", "CDp", "Cm", "CY", "Cl", "Cn", "CDi_nearfield", "Cn_trefftz", "CY_farfield"):
+        ref = getattr(cpu.totals, key)
+        if ref is not None:
+            check(getattr(device.totals, key), ref)
+    for key in ("alpha_eff", "delta", "delta2", "cm_expected", "cm_inviscid", "gamma", "cp",
+                "delta_cm", "cl_polar", "cm_section_pressure"):
+        if key in a:
+            check(b[key], a[key])
+    for key in ("Cl", "Cm_section", "local_lift"):
+        check(getattr(device.spanwise[0], key), getattr(cpu.spanwise[0], key))
+    if "panel_result" in a:
+        for key in ("mu", "sigma", "mu_w", "velocity"):
+            check(getattr(b["panel_result"], key), getattr(a["panel_result"], key))
+        if a["panel"]["kutta"] == "pressure":
+            assert b["panel_result"].kutta_residual < 1e-8
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.parametrize("model,mode,pressure", [
+    ("vlm", "one_variable", False), ("vlm", "two_variable", False), ("llt", "one_variable", False),
+    ("panel3d", "one_variable", False), ("panel3d", "one_variable", True),
+    ("panel3d", "moment_only", False), ("panel3d", "moment_only", True),
+])
+def test_batch_lu_and_responses(cuda, monkeypatch, model, mode, pressure, precision):
+    import torch
+
+    wing, cond, st, polar = _case(model)
+    if pressure:
+        st.panel_kutta = "pressure"
+    cases = [cond, replace(cond, alpha=np.radians(2.))]
+    args = dict(model=model, decambering=mode, tol=1e-10)
+    gpu.set_device("cpu")
+    cpu = solve_viscous(wing, cases, st, polar, **args)
+    factors = []
+    factor = torch.linalg.lu_factor
+
+    def record(matrix, *args, **kwargs):
+        if matrix.is_cuda:
+            factors.append(matrix.dtype)
+        return factor(matrix, *args, **kwargs)
+
+    monkeypatch.setattr(torch.linalg, "lu_factor", record)
+    gpu.set_device("gpu")
+    gpu.set_precision(precision)
+    device = solve_viscous(wing, cases, st, polar, **args)
+    assert len(device) == len(cases)
+    assert factors == [getattr(torch, precision)] * cpu[0].details["factorization_count"]
+    for a, b in zip(cpu, device):
+        _compare(a, b, precision)
+        if model == "panel3d" and mode == "one_variable":
+            assert a.details["solve_rhs_count"] == b.details["solve_rhs_count"]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.parametrize("model,mode", [
+    ("llt", "one_variable"), ("vlm", "two_variable"), ("panel3d", "one_variable"),
+    ("panel3d", "moment_only"),
+])
+def test_ground_flap_rates(cuda, model, mode, precision):
+    wing, cond, st, polar = _case(model, flap=True)
+    cond = replace(cond, h=2., p=0.03, q=0.02, r=-0.01)
+    args = dict(model=model, decambering=mode)
+    gpu.set_device("cpu")
+    cpu = solve_viscous(wing, cond, st, polar, **args)
+    gpu.set_device("gpu")
+    gpu.set_precision(precision)
+    if model == "panel3d":
+        st.panel_backend = "gpu"
+    _compare(cpu, solve_viscous(wing, cond, st, polar, **args), precision)
+
+
+@pytest.mark.gpu
+@pytest.mark.usefixtures("polar_source")
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+@pytest.mark.parametrize("model", ["vlm", "llt", "panel3d"])
+def test_auto_gpu_and_live_extension(cuda, monkeypatch, model, precision):
+    wing, cond, st, _ = _case(model)
+    polar = Ventorum2DPolarSource(cache=False).polar("0012", 1e6, np.arange(0., 11.))
+    cond = replace(cond, alpha=np.radians(-2.))
+    gpu.set_device("cpu")
+    cpu = solve_viscous(wing, cond, st, polar, model=model)
+    monkeypatch.setattr(gpu, "min_cases", lambda family: 1)
+    monkeypatch.setattr(gpu, "DEFAULT_PANEL3D_CROSSOVER", 1)
+    gpu.set_device("auto")
+    gpu.set_precision(precision)
+    result = solve_viscous(wing, cond, st, polar, model=model)
+    _compare(cpu, result, precision)
+    assert "auto" in result.details["dispatch"]["reason"]
+    assert result.details["polar_extended"]
+    assert result.details["polar_extended"] == cpu.details["polar_extended"]
+    assert not result.details["outside_table_strips"].any()
+
+
+@pytest.mark.gpu
+def test_unsupported_map_uses_cpu(cuda, monkeypatch):
+    from ventorum.gpu.engine import DeviceLattice
+
+    monkeypatch.setattr(DeviceLattice, "unknown_map", lambda *args: None)
+    result = solve_viscous(*_case("vlm"))
+    assert result.details["dispatch"]["device"] == "cpu"
+    assert "unknown" in result.details["dispatch"]["reason"]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("custom", [False, True])
+def test_stretched_vlm_and_custom_section_loads(cuda, custom):
+    from ventorum.aero.vortex import _kernel_backends_for
+
+    class CustomMoment(TabulatedAirfoil):
+        def Cm(self, angle):
+            return -0.01 + 0.1 * np.asarray(angle)
+
+    wing, cond, st, polar = _case("vlm")
+    if custom:
+        angles = np.radians(np.arange(-10., 16.))
+        polar = CustomMoment(alpha=angles, Cl_data=5. * angles, Cd_data=np.full_like(angles, 0.01),
+                             Cm_data=np.zeros_like(angles))
+    args = wing, replace(cond, mach=0.15), st, polar
+    gpu.set_device("cpu")
+    cpu = solve_viscous(*args)
+    gpu.set_device("gpu")
+    gpu.set_precision("float64")
+    result = solve_viscous(*args)
+    _compare(cpu, result, "float64")
+    if custom:
+        assert result.details["dispatch"]["loads_reason"]
+        assert result.details["dispatch"]["backends"]["loads"] == "cpu"
+        host = _kernel_backends_for(result.details["lattice"].n_panels)
+        for name in ("induced", "trefftz"):
+            assert result.details["dispatch"]["backends"][name] == host[name]
+        np.testing.assert_allclose(result.spanwise[0].Cm_section, polar.Cm(result.details["alpha_eff"]), atol=1e-14)
+
+
+@pytest.mark.gpu
+def test_stalled_branches_reuse_one_gpu_solution(cuda):
+    args = (make_rectangular_wing(aspect_ratio=8.0), FlightCondition(V_inf=40., alpha=np.radians(16.75)),
+            SolverSettings(n_panels=4, min_panels=1, spacing="uniform"), plateau_polar())
+    gpu.set_device("cpu")
+    cpu = solve_viscous(*args)
+    gpu.set_device("gpu")
+    gpu.set_precision("float64")
+    device = solve_viscous(*args)
+    assert len(device.details["branches"]) == len(cpu.details["branches"]) >= 2
+    for a, b in zip(cpu.details["branches"], device.details["branches"]):
+        _compare(a, b, "float64")
+        assert b.details["factorization_count"] == 1
+
+
+@pytest.mark.gpu
+def test_ground_pressure_lateral_strips_and_factor_budget(cuda, monkeypatch):
+    from ventorum.panel3d import solver
+
+    wing, cond, st, polar = _case("panel3d")
+    wing.dihedral = np.radians(4.0)
+    st.panel_kutta = "pressure"
+    cases = [replace(cond, h=2.), replace(cond, h=3.)]
+    gpu.set_device("cpu")
+    cpu = solve_viscous(wing, cases, st, polar, model="panel3d")
+    monkeypatch.setattr(solver, "_FACTOR_BUDGET_DEVICE_FRACTION", 0.)
+    monkeypatch.setattr(gpu, "_kernels", "torch")
+    gpu.set_device("gpu")
+    gpu.set_precision("float32")
+    results = solve_viscous(wing, cases, st, polar, model="panel3d")
+    assert len(results) == 2
+    for a, b in zip(cpu, results):
+        _compare(a, b, "float32")
+        assert b.details["dispatch"]["factors_dropped"] == 2
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_nonlinear_lifting_line_reads_its_own_polars(cuda, precision):
+    from ventorum.solvers.factory import make_solver
+
+    wing, cond, st, polar = _case("llt")
+    for section in wing.sections:
+        section.airfoil = polar
+    solver = make_solver("nonlinear")
+    gpu.set_device("cpu")
+    cpu = solver.solve(wing, cond, st)
+    gpu.set_device("gpu")
+    gpu.set_precision(precision)
+    result = solver.solve(wing, cond, st)
+    assert result.details["dispatch"]["device"] == "gpu"
+    assert result.converged and cpu.converged
+    tol = 1e-5 if precision == "float32" else 1e-10
+    np.testing.assert_allclose(result.details["gamma"], cpu.details["gamma"], rtol=tol, atol=1e-14)
+    assert result.totals.CL == pytest.approx(cpu.totals.CL, rel=tol, abs=1e-14)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("model", ["vlm", "panel3d"])
+def test_memory_refusal_and_release(cuda, monkeypatch, model):
+    import torch
+
+    args = _case(model)
+    with monkeypatch.context() as patch:
+        patch.setattr(panel_gpu, "free_device_bytes", lambda device: 1)
+        with pytest.raises(MemoryError, match="MiB"):
+            solve_viscous(*args, model=model)
+    factors = []
+    factor = torch.linalg.lu_factor
+
+    def record(matrix, *args, **kwargs):
+        lu, piv = factor(matrix, *args, **kwargs)
+        if matrix.is_cuda:
+            factors.append(weakref.ref(lu))
+        return lu, piv
+
+    monkeypatch.setattr(torch.linalg, "lu_factor", record)
+    result = solve_viscous(*args, model=model)
+    assert result.details["device"] == "gpu"
+    gpu.release()
+    assert gpu.memory.cache_bytes() == 0
+    assert factors and all(ref() is None for ref in factors)
+    repeated = solve_viscous(*args, model=model)
+    field = "cp" if model == "panel3d" else "gamma"
+    np.testing.assert_array_equal(result.details[field], repeated.details[field])
+
+
+@pytest.mark.gpu
+def test_refinement_note_on_strip_response(cuda, monkeypatch):
+    from ventorum.panel3d.solver import PanelSolver
+
+    gpu.set_precision("float32")
+    original = PanelSolver._float64_unit_residuals
+
+    def missed(self, *args):
+        residuals = original(self, *args)
+        residuals[-1] = 2e-5
+        return residuals
+
+    monkeypatch.setattr(PanelSolver, "_float64_unit_residuals", missed)
+    result = solve_viscous(*_case("panel3d"), model="panel3d")
+    assert result.details["dispatch"]["refinement_residual"] == 2e-5
+    assert any("refinement" in note and "float32" in note for note in result.totals.trust.warnings)

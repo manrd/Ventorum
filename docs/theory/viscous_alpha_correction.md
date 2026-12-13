@@ -525,7 +525,26 @@ converged iteration can still have a coverage penalty.
 
 ## Hardware
 
-The coupling runs on the CPU. A GPU path is planned for a later version.
+With [GPU execution](../user/how_to_gpu.md#viscous-coupling-v1), the
+device assembles the influence matrix and solves the onset and strip
+right-hand sides. The strip Newton iteration, section polar reads and
+polar extension stay on the CPU. A new polar read uses the same wing
+response. The moment-only option uses the inviscid panel solve and
+applies the section couple on the CPU.
+
+The GPU uses the selected precision for LU factorization. In float32,
+the solver forms the residual $r=b-Ax$ in float64, solves for a correction
+with the same float32 factors and updates $x$ in float64
+([E. Carson and N. J. Higham, 2018, Algorithm 1.1](https://doi.org/10.1137/17M1140819)).
+The lattice uses the matrix from its vortex kernels. The panel method
+evaluates the original float64 influences in blocks of rows.
+
+For float32, `details["dispatch"]["refinement_residual"]` gives the
+largest relative residual of the checked columns. The moment-only option
+checks the rounded unit solutions of the inviscid panel solver. A value
+above $10^{-5}$ or a nonfinite value adds a trust warning without a score
+penalty. This check concerns the linear solve. It cannot bound the error
+in the loads or establish convergence of the strip iteration.
 
 ## Thick-surface panel coupling
 
@@ -932,7 +951,7 @@ can change lift, as in [M. Drela and M. B. Giles (1987)](https://doi.org/10.2514
 
 ### Supported execution
 
-NumPy and Numba CPU backends are supported. A GPU request raises an error.
+Both Kutta conditions support the NumPy and Numba CPU backends and the GPU.
 In ground effect with one-variable decambering, `auto` selects one direct LU per configuration and
 records this choice in the dispatch report. An explicit `krylov` request
 raises an error because that mode does not supply the required direct

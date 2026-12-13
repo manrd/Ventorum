@@ -18,7 +18,7 @@ print(gpu.available(), gpu.unavailable_reason())
 print(gpu.info())
 ```
 
-Without a GPU, or without these packages, every solve runs on the CPU and nothing changes.
+Without a GPU that PyTorch can use, automatic device selection uses the CPU.
 
 ### AMD GPUs: use a ROCm build that contains your GPU
 
@@ -60,6 +60,33 @@ With `"auto"`, the choice depends on the solver family (`"vlm"`, `"linear"` or `
 * Without a cost model, a solve runs on the GPU when its work is at least `gpu.min_work(family)` horseshoe evaluations (the number of control points times the number of panels times the number of cases; twice that in ground effect), or when the batch has at least `gpu.min_cases(family)` cases.
 
 Small solves stay on the CPU: the time to start the GPU work is larger than the gain. A large batch of small cases goes to the GPU: each case has a fixed cost on the CPU. `gpu.info()` shows the active values and if a cost model is present.
+
+### Viscous coupling (V1)
+
+Use `gpu.set_device("gpu")` before you call
+`ventorum.viscous.alpha_correction.solve_viscous` to request GPU execution.
+Use `gpu.set_device("auto")` to let Ventorum choose. Both settings apply
+to single conditions and sweeps, in free air and in ground effect.
+
+| Model | GPU options | Automatic selection |
+| --- | --- | --- |
+| `"vlm"` | One-variable and two-variable decambering | Vortex lattice rules |
+| `"llt"` | One-variable decambering | Linear lifting line rules |
+| `"panel3d"` | Lift matching or `"moment_only"`, with Morino or pressure Kutta | 3D panel count and number of configurations |
+
+For `"panel3d"`, leave `panel_backend="auto"` to use the global device
+setting. An explicit `"numpy"` or `"numba"` backend selects the CPU.
+`panel_backend="gpu"` selects the GPU and raises `ValueError` if it is
+unavailable. The nonlinear lifting line reads its own section polars.
+Use `analyze(..., solver="nonlinear")` for that separate solver.
+
+Read `result.details["dispatch"]` for the device, precision and reason
+for the choice. For a float32 GPU solve, check `refinement_residual` in
+that record and the warnings in `result.totals.trust`. See
+[V1 precision and refinement](../theory/viscous_alpha_correction.md#hardware).
+If the dense system needs more GPU memory than is available, the coupling
+raises `MemoryError`. Use a coarser mesh or call `gpu.set_device("cpu")`
+with the default panel backend.
 
 ## Select the kernel backend
 
