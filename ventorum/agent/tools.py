@@ -1076,7 +1076,8 @@ def panel_analysis(
     }
     if include_mesh:
         mesh = res.details["mesh"]
-        out["mesh"] = {"nodes_m": mesh.nodes.tolist(), "panels": mesh.panels.tolist()}
+        nodes = [[rnd(coord, 6) for coord in point] for point in np.asarray(mesh.nodes)]
+        out["mesh"] = {"nodes_m": nodes, "panels": np.asarray(mesh.panels).tolist()}
     if include_cp:
         raw_cp = res.details.get("cp")
         out["cp"] = raw_cp.tolist() if hasattr(raw_cp, "tolist") else raw_cp
@@ -5568,7 +5569,7 @@ def _parse_section(section: Any) -> Any:
                 shape = parse_airfoil(text)
             except Exception as exc:  # noqa: BLE001 - reported as invalid input
                 raise InputError(
-                    f"Could not parse airfoil section: {exc}. Give a NACA designation or "
+                    f"Could not parse airfoil section: {str(exc).rstrip('.')}. Give a NACA designation or "
                     "coordinate text in Selig or Lednicer format."
                 ) from exc
     elif isinstance(section, (list, tuple, np.ndarray)):

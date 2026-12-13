@@ -153,10 +153,17 @@ def test_panel_analysis_pressure_kutta_and_spacing_match_direct_solve():
         SolverSettings(solver_type="panel3d", n_chord=6, n_panels=8, **settings),
     )
     mesh = direct.details["mesh"]
-    assert np.array_equal(p["mesh"]["nodes_m"], mesh.nodes)
+    # The nodes are rounded to 6 decimal places [m], as the centroids are.
+    assert np.array_equal(p["mesh"]["nodes_m"], np.round(mesh.nodes, 6))
     assert np.array_equal(p["mesh"]["panels"], mesh.panels)
     assert np.array_equal(p["cp"], direct.details["cp"])
     assert len(p["mesh"]["panels"]) == len(p["cp"]) == len(p["panel_centroids_m"])
+    # The centroids of the returned panels are the returned centroids.
+    from ventorum.panel3d.kernels import _precompute_geometry
+
+    corners = np.asarray(p["mesh"]["nodes_m"])[np.asarray(p["mesh"]["panels"])]
+    centroids = _precompute_geometry(corners).centroid
+    np.testing.assert_allclose(centroids, p["panel_centroids_m"], rtol=0, atol=2e-6)
 
 
 def test_panel_error_bars_still_refuse_pressure_kutta():

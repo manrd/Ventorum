@@ -65,8 +65,8 @@ a minor version can change a public interface.
 - The spanwise mesh-convergence study checks its reference level against the trend of the finest levels and says when the reference is a possible outlier, instead of advising more refinement.
 - The mesh-convergence study reports the chordwise counts it holds fixed and warns when they are below the solver guidance; it is a spanwise study only.
 - The mesh-convergence study accepts lateral coefficients and their sideslip derivatives as targets (Python API).
-- Agent tools: a wing or section `shape` accepts airfoil coordinate text (Selig or Lednicer) as the 2D airfoil tools do; file paths are documented.
-- Agent tools: the 3D panel analysis accepts the pressure Kutta condition, settings accept the spanwise spacing schemes of the Python API, and the panel analysis can return the node coordinates and panel indices (`return_mesh`).
+- Agent tools: a wing or section `shape` accepts airfoil coordinate text (Selig or Lednicer) as the 2D airfoil tools do; file paths are documented. The parser checks the outline of the text, so each solver refuses a bad outline with the same message.
+- Agent tools: the 3D panel analysis accepts the pressure Kutta condition, settings accept the spanwise spacing schemes of the Python API, and the panel analysis can return the node coordinates (rounded to 6 decimal places) and panel indices (`return_mesh`). `settings_used` repeats the spacing, with a note when the Fourier solver ignores it.
 - Agent tools: a null condition estimate comes with `condition_number_reason`; `get_tool_schemas` has a compact export for clients with a small context.
 - Add optional elliptic bodies to aircraft geometry, copies and JSON.
   The new `ventorum.bodies` package computes isolated loads, ground clearance

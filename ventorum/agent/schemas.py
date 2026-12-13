@@ -385,7 +385,8 @@ SETTINGS_PROPS: dict[str, dict[str, Any]] = {
                  "half-cosine", "half_cosine", "tip", "tip-clustered",
                  "root", "root-cosine", "root_cosine", "root-clustered",
                  "uniform", "power", "stretched"],
-        "description": "Spanwise panel spacing. 'auto' selects the spacing for the method and surface.",
+        "description": "Spanwise panel spacing. 'auto' selects the spacing for the method and surface. "
+                       "The 'fourier' solver has no spanwise panels and ignores this value.",
     },
     "n_panels": _int("Spanwise panels per semi-span. Default 80. " + _MESH_LIMIT_TXT, minimum=4, maximum=400),
     "n_chord": _int("Chordwise panels of the vortex-lattice method. Default: automatic (4 in free air, "
@@ -823,7 +824,12 @@ def _parse_node_displacements(val: Any, where: str) -> NodeDisplacements:
 
 
 def _parse_shape(value: Any, where: str) -> Any:
-    """Parse coordinate text [chord units]. Keep designations and file paths for the solver."""
+    """Parse and check coordinate text [chord units].
+
+    Keep designations and file paths for the solver. Check the outline of
+    coordinate text here, so that each solver refuses a bad outline with
+    the same message, which names the field.
+    """
     text = string(value, where)
     if len(text) > MAX_AIRFOIL_TEXT_CHARS:
         raise InputError(f"'{where}' exceeds the limit of {MAX_AIRFOIL_TEXT_CHARS} characters.")
@@ -832,9 +838,11 @@ def _parse_shape(value: Any, where: str) -> Any:
     from ventorum.agent.tools import _parse_section
 
     try:
-        return _parse_section(text)
-    except InputError as exc:
+        shape = _parse_section(text)
+        shape.validate()
+    except ValueError as exc:
         raise InputError(f"'{where}': {exc}") from exc
+    return shape
 
 
 def parse_surface(spec: Any, where: str = "wing", index: int = 0) -> list[LiftingSurface]:

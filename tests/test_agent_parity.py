@@ -100,6 +100,39 @@ def test_spanwise_spacing_reaches_the_lattice():
             parse_settings({"spacing": invalid})
 
 
+@pytest.mark.parametrize("tool", ["wing_analysis", "panel_analysis"])
+def test_outline_defects_are_refused_at_parse_time_with_the_field(tool):
+    """Both solvers refuse a parsed outline with a defect with the same message."""
+    text = "Three points\n1.0 0.0\n0.0 0.0\n1.0 -0.01"
+    with pytest.raises(InputError, match=r"'wing\.shape': Bad airfoil shape: only 3 points"):
+        build_aircraft_from_spec(wing={**WING, "shape": text})
+    result = getattr(tools, tool)(wing={**WING, "shape": text}, settings=SMALL)
+    assert result["error"]["type"] == "invalid_input", result
+    assert result["error"]["message"].startswith("'wing.shape': Bad airfoil shape")
+
+
+def test_shape_parse_message_has_one_period():
+    with pytest.raises(InputError) as info:
+        build_aircraft_from_spec(wing={**WING, "shape": "Section\n1.0 0\nbroken"})
+    assert ".." not in str(info.value)
+
+
+def test_settings_used_repeat_the_spacing_and_note_fourier():
+    lattice = tools.wing_analysis(wing=WING, settings={**SMALL, "spacing": "uniform"})
+    assert lattice["settings_used"]["spacing"] == "uniform"
+    assert "spacing_note" not in lattice["settings_used"]
+    assert tools.wing_analysis(wing=WING, settings=SMALL)["settings_used"]["spacing"] == "auto"
+    for spacing, noted in (("auto", False), ("uniform", True)):
+        used = tools.wing_analysis(wing=WING, settings={"n_panels": 8, "solver": "fourier",
+                                                         "spacing": spacing})["settings_used"]
+        assert used["spacing"] == spacing
+        assert ("spacing_note" in used) == noted
+        if noted:
+            assert "Fourier" in used["spacing_note"] and "'uniform'" in used["spacing_note"]
+    spacing = _properties()["ventorum_wing_analysis"]["settings"]["properties"]["spacing"]
+    assert "fourier" in spacing["description"] and "ignores" in spacing["description"]
+
+
 def test_waveform_description_includes_bare_samples():
     props = _properties()
     for name in ("ventorum_time_response", "ventorum_free_flight"):

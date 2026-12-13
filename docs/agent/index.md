@@ -52,6 +52,9 @@ The default `"auto"` selects the spacing for the method and the surface.
 Use `"cosine"` to cluster panels at the root and tip, `"half-cosine"` at the tip,
 or `"root"` at the root. The other schemes are `"uniform"` and `"power"`.
 The schema lists the aliases that the Python solver accepts.
+`settings_used.spacing` repeats the setting.
+The Fourier solver has no spanwise panels and ignores the spacing.
+If you give a spacing other than `"auto"` with it, `settings_used.spacing_note` says so.
 
 - **Surface names are unique.** Two surfaces with the same `name` are refused with `invalid_input`: the inputs and outputs that name a surface would be ambiguous. Surfaces without `name` get the names `Wing`, `Surface_2`, `Surface_3`, ...; a mirror copy gets the name of its surface with ` (mirror)`.
 - **Dihedral of a symmetric surface.** A symmetric surface needs `|dihedral_deg|` at most 89. Nearer to 90 its two halves lie on the plane y = 0, and the call is refused with `invalid_input`. For a fin, set `symmetric: false`.
@@ -341,7 +344,7 @@ print(res["alpha_deg"], res["Cl"], res["converged"])
   - `dispatch`: execution record (`backend`, `device`, `ground_solver`).
   - `cp`: surface pressure coefficient array [-] per panel when `cp` is true. With a symmetric solve (no sideslip and every surface symmetric) it covers the solved right half (y >= 0) only.
   - `panel_centroids_m`: panel centroid coordinates [x, y, z] in metres [m], geometry axes (x aft, y right, z up), when `cp` is true.
-  - When `return_mesh` is true, `mesh.nodes_m` gives the node coordinates [x, y, z] in metres in geometry axes. Each row of `mesh.panels` gives four zero-based indices into `mesh.nodes_m`. Draw the corners in that order. The rows follow the order of `cp`. A symmetric solve returns the right half only.
+  - When `return_mesh` is true, `mesh.nodes_m` gives the node coordinates [x, y, z] in metres in geometry axes, rounded to 6 decimal places. Each row of `mesh.panels` gives four zero-based indices into `mesh.nodes_m`. Draw the corners in that order. A triangle (for example at a tip) repeats its third index in the fourth position. The rows follow the order of `cp`. A symmetric solve returns the right half only.
 - **Work budget and limits:**
   - Factorization work is N^3 / 3 operations for N solved panels. When sideslip `beta != 0` or any surface has `symmetric: false`, the full mesh is solved instead of the half mesh.
   - The tool refuses a mesh larger than `MAX_PANEL_PANELS = 15000` half-mesh panels.
