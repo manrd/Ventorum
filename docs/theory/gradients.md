@@ -104,9 +104,10 @@ of a control follow the rule of the mesh builder.
   the fit moves with the table, so `alpha_L0` changes by `-tau delta`.
 * Chordwise mode (vortex lattice with two or more chordwise panels): the normals of the
   panels aft of the effective hinge turn by the local deflection about the hinge line
-  (Rodrigues rotation), with the hinge line from the strip nodes. The flap panels are
-  the panels that the mesh builder turns: the panels whose leading node is the hinge node
-  or aft of it. The reference copy takes the chordwise fractions from the panel lengths
+  (Rodrigues rotation), with the hinge line from the strip nodes. The control point
+  and normal turn together if the point is aft of the interpolated hinge. On
+  a transition strip the two legs follow their own edge hinges, also for the
+  derivatives of the leg forces. The reference copy takes the chordwise fractions from the panel lengths
   of the lattice (`panel_length / chord`, summed from the leading edge) and then uses the
   exact fractions of the mesh builder (uniform or cosine, with the moved hinge node) when
   they agree within 1e-6 of the smallest panel fraction. The hinge node is the node
@@ -128,7 +129,9 @@ chord of each strip (span fraction of the control point) in the diagonal, the ri
 side and the residual; the loads use `U` at the force points, at the leg mid-points, and
 at the quarter chord for the profile drag and the section moment; with one chordwise
 panel the section moment has the thin-airfoil term `-(pi/8) k c / |U|` of the chordwise
-change `k` of the rotation velocity. The wake stays along the free stream. The reference
+change `k` of the rotation velocity. For a one-row vortex lattice the adjoint also
+differentiates the pressure factor `1/sqrt(1 - M^2)` that multiplies this term
+(Glauert 1928). The wake stays along the free stream. The reference
 point is an input (`"reference"`), so its gradient includes the move of the centre of
 rotation. The rates p and r are antisymmetric and use the full system; q keeps the fold.
 The notes give the nondimensional derivatives per unit `p b/(2V)`, `q c/(2V)`,
@@ -160,8 +163,10 @@ the production interpolant. A point on a table point takes the interval to its r
 one-sided derivative; both sides agree to round-off); a note names the strips there.
 Outside the table the derivative is zero; a note names those strips. The linear solvers
 take the profile drag and the section moment of a tabulated strip from the table at the
-effective angle `alpha_L0 + Cl / a0`; the nonlinear lifting line also takes the section
-lift from the table at the section angle of the solve.
+effective angle `alpha_L0 + Cl / a0`. The nonlinear lifting line takes the section
+lift from the table at the section angle of the solve. When the polar gives
+`Cl_circulation_data`, the residual uses the cubic for circulation lift and the
+Newton Jacobian uses its derivative. Otherwise both use the cubic for `Cl_data`.
 
 ### Lifting-line node gradients
 
@@ -348,10 +353,22 @@ results are equal to round-off.
   builder: edge geometry, station rule, strip interpolation of the section
   properties, control-point fractions and automatic reference values. The port
   reproduces the numpy builder to 1e-14.
-  Mean-line heights and slopes at each section are shape constants. Their
-  spanwise interpolation weights depend on the section span fractions and
-  the edge or control stations. The planform chain carries both dependencies,
-  including the averaged offsets at shared edges and the mean-line hinges.
+  For a non-vertical surface with its root on the symmetry plane,
+  the port differentiates the [twist axis](vortex_lattice.md#twist-axis-at-the-symmetry-plane)
+  through the projected distance, root chord, twist, incidence and
+  dihedral. The choice of a root on the plane stays fixed. A change
+  that separates a joined pair changes the geometry rule.
+  Each section has a fixed mean-line spline. Its spanwise interpolation weights
+  depend on the section span fractions and the edge or control stations. The
+  planform chain includes the averaged offsets at shared edges and the
+  mean-line hinges. A change in the strip lift slope `a0` [1/rad] can also
+  move the control point along the chord. For a panel of chord fraction
+  `dx`, the change in control point fraction is `dxc = 0.5 dx dCLAF`.
+  The derivative of `CLAF = a0 / (2 pi)` is zero outside the clamp limits.
+  The mean-line height and slope thus change by `z'(xc) dxc` and
+  `z''(xc) dxc` at each section before spanwise interpolation. With fixed
+  control points, `dxc = 0`. The derivative of `a0` then enters the strip
+  correction rows of the [vortex lattice](vortex_lattice.md).
 * The station rule of the port is the rule of the mesh builder, also the limits:
   section breaks snap only when there are at most four interior sections and at
   most a third as many breaks as panels, and the automatic spacing follows the
@@ -668,6 +685,8 @@ smaller finite-difference step.
   lifting-line theory", Journal of Aircraft 37(4), 2000, pp. 662-670.
 * H. Glauert, "The Elements of Aerofoil and Airscrew Theory", Cambridge University
   Press, 1926.
+* H. Glauert, "The Effect of Compressibility on the Lift of an Aerofoil",
+  Proceedings of the Royal Society of London, Series A, 118, 1928, pp. 113-119.
 * F. N. Fritsch and R. E. Carlson, "Monotone piecewise cubic interpolation", SIAM
   Journal on Numerical Analysis 17(2), 1980, pp. 238-246.
 * M. Drela, "Flight Vehicle Aerodynamics", MIT Press, 2014.

@@ -14,6 +14,13 @@ A geometry has three levels.
 - For a surface off that plane, for example twin fins, set `is_symmetric=False` and add `surf.mirrored()` as the left copy. Camber and twist are mirrored too.
 - Surfaces that share an edge (two halves of a V-tail, a wing in two parts, a wing and its winglet) act as one vortex sheet.
 
+For a wing or V-tail that starts at y = 0, the lattice applies twist and
+incidence about the y axis at the root. The [twist axis](../theory/vortex_lattice.md#twist-axis-at-the-symmetry-plane)
+turns smoothly to the local span direction. This keeps mirrored root
+chords together. A vertical fin keeps its own span axis. If the lattice
+reports an inverted strip, check the local twist, dihedral and any node
+displacements at the two edges of that strip.
+
 ## Airfoil data
 
 - `LinearAirfoil`: lift slope `a0`, zero-lift angle `alpha_L0`, profile drag `Cd0` and pitching moment `Cm0`.

@@ -22,6 +22,48 @@ Over the whole span of a symmetric wing, `half-cosine` is the cosine distributio
 
 A section where the planform has a kink or the airfoil changes gets priority for a strip edge. This applies to surfaces with 3 to 6 sections and at most a third as many breaks as panels (at least one break is always allowed). Move the nearest free edge only if both adjacent strips retain at least a quarter of their widths. Then apply the same rule to each control limit, also on surfaces with more sections. These limits are Ventorum settings. Without a chordwise control, the two strips next to a moved edge use the mean of their edges for the control station.
 
+### Twist axis at the symmetry plane
+
+Each section turns about its quarter chord. Let $\tau$ [rad] be the
+sum of twist and incidence and $\Gamma$ [rad] the local dihedral. For
+a non-vertical surface that starts on $y=0$, use the axis $(0,1,0)$
+at the root. This keeps both ends of the root chord on the symmetry
+plane, also for a half-wing and its mirror copy. An offset surface
+or a vertical fin keeps its local span axis.
+
+The axis turns smoothly towards $(0,\cos\Gamma,\sin\Gamma)$ over
+a projected span $L$ [m]. Let $d$ [m] be the absolute change in
+the reference y coordinate from the root. Use the following angle
+in place of $\Gamma$ in the rotation axis.
+
+$$
+t=\min(d/L,1),\qquad \gamma=\Gamma\,t^2(3-2t).
+$$
+
+The cubic has zero slope at both ends. A point at chord fraction
+$\xi$ moves laterally by $(\xi-1/4)c\sin\tau\sin\gamma$ [m].
+The longest arm is $3c/4$ at the trailing edge. The maximum slope
+of the cubic is $3/2$. Thus, for constant root chord $c_0$ [m],
+twist plus incidence $\tau_0$ and dihedral $\Gamma_0$, the change
+in lateral displacement per metre due to this turn is at most
+$9 c_0 |\sin(\tau_0)\,\Gamma_0|/(8 L)$. A sufficient lower bound
+for positive projected span on both edges is therefore
+
+$$
+L > L_{\min}=\tfrac98 c_0 |\sin(\tau_0)\,\Gamma_0|.
+$$
+
+Ventorum uses $L=2L_{\min}$ to keep at least half the width under
+this turn, as for the camber offset. This geometric rule is independent
+of the mesh. If $L=0$, only the root uses the root axis. With explicit
+section heights the first segment sets $\Gamma_0$. Taper, changes in
+twist or dihedral, and node displacements can also change the span.
+The lattice rejects a strip if either edge has nonpositive projected
+span towards the tip, or if the two span vectors in the y-z plane
+have a nonpositive dot product. Exclude the chordwise increments
+because they can be large and opposite near an elliptic tip. For a
+vertical fin the projection uses z.
+
 ### Stations and angles at a sealed control edge
 
 For a chordwise control, keep the strip count and the indices of the root, tip and accepted edges. Let $t_i$ be the inverse spacing function at fixed index $i$. Between fixed indices $i$ and $j$, interpolate $t$ with a cubic Hermite polynomial in the index. The secant is $(t_j-t_i)/(j-i)$. At an interior knot with adjacent secants $a$ and $b$, use the slope $2ab/(a+b)$. At each end use the adjacent secant. Apply the spacing function to this polynomial at integer indices for the edges and at half indices for the control points. This spreads the shift over the nearby strips. If no edge moves, keep the original stations. Apply the cubic only on a surface with a control limit that is not at the root or the tip. A control from the root to the tip has no side join, so its surface keeps the stations of a surface without controls. A neutral control uses the same mesh as a deflected control.
@@ -33,7 +75,16 @@ w_{sj} = \frac{\int_s c(\eta)\,r(\eta)\,g_j(\eta)\,d\eta}{\int_s c(\eta)\,r(\eta
 \qquad \bar{\delta}_s = \sum_j w_{sj}\delta_j .
 $$
 
-Use the reference chord $c$ [m] before node displacements. The length of the reference line per unit span parameter is $r$ [m]. Split the integral at section stations and join limits. On each part the chord and gain are linear and $r$ is constant. Evaluate the gain at the area centroid and weight it by the area times $r$. On a strip with one part, $r$ cancels. This integrates their product exactly. Turn a point if it lies aft of the hinge. Turn its normal if the panel starts at or aft of the hinge. The control point can depart from the surface interpolated between the edge nodes. The adjoint uses $w_{sj}$ for both turns and the local gains for edge motion. It adds the gains for controls with the same name. The planform derivative follows the cubic at fixed index assignments. The existing restriction on planform derivatives with deflected controls still applies.
+Use the reference chord $c$ [m] before node displacements. The length of the reference line per unit span parameter is $r$ [m]. Split the integral at section stations and join limits. On each part the chord and gain are linear and $r$ is constant. Evaluate the gain at the area centroid and weight it by the area times $r$. On a strip with one part, $r$ cancels. This integrates their product exactly.
+
+In the steady lattice, interpolate the two edge hinge fractions at the
+control station. Turn the control point and its normal together if the
+point lies aft of that hinge. This applies also when the hinge crosses
+the panel. Each bound endpoint, leg bend and leg force normal uses the
+hinge of its own edge. Both strips at a common edge thus use the same
+hinge even when their control hinges differ.
+
+The control point can depart from the surface interpolated between the edge nodes. The adjoint uses $w_{sj}$ for both turns and the local gains for edge motion. It adds the gains for controls with the same name. The planform derivative follows the cubic at fixed index assignments. The existing restriction on planform derivatives with deflected controls still applies.
 
 The time march and the harmonic solver use the same weights. The reference planform and join limits stay fixed during a command. Thus the mean rate is $\dot{\bar{\delta}}_s = \sum_j w_{sj}\dot{\delta}_j$ [rad/s]. For an absolute command, subtract the weighted built angle of each commanded control. For an increment, apply the weighted increment directly. Controls with one name can have different built angles. Add their signed contributions before the subtraction.
 
@@ -241,6 +292,33 @@ The flow-tangency condition at the control point $\mathbf P_i$ of panel $i$ is
 where $\mathbf v_{ij}$ [1/m] is the velocity at $\mathbf P_i$ from the horseshoe $j$ with unit circulation, including its mirror and ground images when they apply (see [Symmetry](symmetry.md) and [Ground effect](ground_effect.md)). The system is solved with one dense LU factorisation (LAPACK through `numpy.linalg.solve`).
 
 With `SolverSettings.report_condition = True` (default False), the CPU solve uses the LU factorisation of `scipy.linalg.lu_factor` and estimates the 1-norm condition number $\kappa_1(A) = \|A\|_1 \|A^{-1}\|_1$ with the LAPACK routine `xGECON` (`ventorum.solvers.core.lu_solve_with_condition`). The routine uses the estimate of W. W. Hager (1984) as refined by N. J. Higham (1988): a lower bound of $\kappa_1$, normally within a factor of 3 of it. It costs a few solves with the LU factors, $O(n^2)$ against $O(n^3)$ for the factorisation. The estimate is in `SolveInfo.condition_number` and `result.details["condition_number"]`. The GPU pipelines do not give it. Thus the automatic device keeps a solve that asks for the estimate on the CPU; with the device "gpu" the value is None and a note says so. With the default the solve is `numpy.linalg.solve` and the results do not change. With the estimate, a value above $10^{10}$ (`ventorum.core.trust.CONDITION_NUMBER_WARNING`), or a value that is not finite, gives a trust warning (no penalty). The reason: the relative error of the solution of a backward-stable solve is bounded by about $\kappa u$, with $u = 1.1 \times 10^{-16}$ the unit round-off of float64 (N. J. Higham, *Accuracy and Stability of Numerical Algorithms*, 2nd ed., SIAM, 2002, chapter 7). At $\kappa = 10^{10}$ the bound is $10^{-6}$: about 10 of the 16 significant float64 digits of the circulation can be lost, and about 6 remain.
+
+## Section moments with one chordwise panel
+
+With one row the lattice cannot resolve the chordwise load distribution.
+Use thin-airfoil theory for the pitch damping and the flap hinge moment.
+The [Prandtl-Glauert rule](compressibility.md) of H. Glauert (1928)
+multiplies each section pressure coefficient by $1/\beta$, where
+$\beta=\sqrt{1-M^2}$. The same factor applies to its moment integral.
+
+Let $k$ [1/s] be the chordwise gradient of the normal onset velocity
+from the body rates. Let $U_{3/4}$ [m/s] be the onset speed at the
+three-quarter chord and $c$ [m] the strip chord. The added quarter-chord
+moment coefficient and the section hinge-moment coefficient are
+
+```{math}
+\Delta c_{m,c/4}=-\frac{\pi k c}{8\beta U_{3/4}},
+\qquad
+c_h=\frac{c_{h\alpha}\alpha_{\mathrm{fp}}+c_{h\delta}\delta}{\beta}.
+```
+
+Use the incompressible [hinge derivatives](control_surfaces.md#thin-airfoil-section-hinge-moment) of
+H. Glauert (1927) and the flap deflection $\delta$ [rad]. The flat-plate
+angle ahead of the hinge is $\alpha_{\mathrm{fp}}=\beta c_l/a_0-\tau\delta$
+[rad] for the linear section law with lift slope $a_0$ [1/rad] and flap
+effectiveness $\tau$. This angle changes with the induced velocity.
+For two or more rows, the forces from the stretched lattice of
+B. H. Goethert (1946) already include the pressure correction.
 
 ## Yaw due to aileron
 

@@ -199,7 +199,7 @@ def build_planform(aircraft: Any, settings: Any, collocation: str) -> PlanformGe
     """
     from ventorum.geometry.deformation import undeformed_nodes
     from ventorum.geometry.discretization import compute_surface_n_panels
-    from ventorum.geometry.lattice import _surface_mesh_eta, resolve_spacing
+    from ventorum.geometry.lattice import _root_on_plane, _surface_mesh_eta, resolve_spacing
 
     if collocation not in ("vlm", "llt"):
         raise ValueError(f"Unknown collocation {collocation!r}; use 'vlm' or 'llt'.")
@@ -296,7 +296,7 @@ def build_planform(aircraft: Any, settings: Any, collocation: str) -> PlanformGe
         tr.undef = {"eta": np.asarray(undef[surf.name]["eta"], dtype=float).copy(),
                     "le": np.asarray(undef[surf.name]["le"], dtype=float).copy(),
                     "te": np.asarray(undef[surf.name]["te"], dtype=float).copy()}
-        tr.root_mask = tr.eta_base <= 1e-12
+        tr.root_mask = (tr.eta_base == 0.0) & _root_on_plane(surf)
         n_r = tr.n_sp
         if tr.is_symmetric:
             tr.n_full = 2 * n_r
@@ -478,10 +478,12 @@ def edge_nodes_torch(tr: SurfaceTrace, p: dict, device: Any, dtype: Any) -> tupl
     dz = _gradient_torch(z, eta)
     axis = torch.stack([torch.zeros_like(eta), dy, dz], dim=1)
     axis = axis / torch.clamp_min(torch.linalg.norm(axis, dim=1, keepdim=True), 1e-300)
-    if tr.is_symmetric:
-        mask = torch.as_tensor(np.ascontiguousarray(tr.root_mask), dtype=torch.bool, device=dev)
-        yaxis = torch.tensor([0.0, 1.0, 0.0], dtype=dtype, device=dev).expand_as(axis)
-        axis = torch.where(mask[:, None], yaxis, axis)
+    if tr.root_mask.any():
+        from ventorum.geometry.lattice import _root_twist_axis
+
+        root_dihedral = torch.atan2(zv[1] - zv[0], b * (fr[1] - fr[0])) if tr.has_z else dih
+        axis = _root_twist_axis(axis, y, p["sec"][0]["chord"], p["sec"][0]["twist"] + inc,
+                                root_dihedral, torch)
     n = int(eta.shape[0])
     x_hat = torch.tensor([1.0, 0.0, 0.0], dtype=dtype, device=dev).expand(n, 3)
     chord_dir = rod_rot(x_hat, axis, twist)

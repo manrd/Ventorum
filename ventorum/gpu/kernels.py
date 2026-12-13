@@ -32,6 +32,9 @@ section 2.11; Anderson, J. D., "Fundamentals of Aerodynamics", 5th ed.,
 McGraw-Hill, 2011). One GPU thread computes one matrix entry (or one point)
 with all its sources, so no tensor of point-source pairs is stored.
 
+The one-row pitch damping uses the Prandtl-Glauert pressure factor
+(H. Glauert, 1928), as in :func:`ventorum.aero.loads.compute_loads_batch`.
+
 Precision
 ---------
 Each kernel is made for float32 or float64 (the type ``T``).
@@ -63,7 +66,9 @@ Each kernel is made for float32 or float64 (the type ``T``).
      vortex (the lifting-line control points, the force points of the
      loads) so gives zero to the accuracy of the pairs and not float32
      rounding noise. The legs with a node (a deflected flap) use the same
-     product. The kernel cache computes this part once per lattice.
+     product. So do oblique straight legs inside the core, for example
+     after the Goethert stretch. The kernel cache computes this part
+     once per lattice.
 
   Sums over many sources use float64 accumulators.
 
@@ -588,9 +593,9 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
                     v = seg(r1, r2, vb, i1, i2, rc2)
                 else:
                     v = seg_c(cbound, r1, r2, vb, i1, i2, rc2)
+                has_kink = 0
                 if wp.static(kinks):
                     # The full set: a source with a node takes the node path.
-                    has_kink = 0
                     if src.n_kink != 0:
                         has_kink = src.kink[s]
                     if has_kink != 0:
@@ -673,11 +678,25 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
                             v = v + seg_c(pair_cross3(rkbh, rkbl, rtbh, rtbl), wk, we, vtb, iwk, iwe, rc2)
                         if chained != 0:
                             v = v + chain_tail(src, pts, cs, k, i, s)
-                    else:
-                        v = v + seg(q1, r1, va, iq, i1, rc2) + seg(r2, w2, vt, i2, iw, rc2)
-                else:
-                    # The set without leg nodes: the straight legs only.
-                    v = v + seg(q1, r1, va, iq, i1, rc2) + seg(r2, w2, vt, i2, iw, rc2)
+                if has_kink == 0:
+                    ca_leg = wp.cross(q1, r1)
+                    cb_leg = wp.cross(r2, w2)
+                    if wp.static(not is64 and IMG == 0):
+                        # The Mach stretch can tilt a straight leg. At its
+                        # mid-point, the small core amplifies cancellation
+                        # in the cross product into a false pitch moment.
+                        # Inside the core use the same pairs as for a flap.
+                        if va[1] != T(0.0) or va[2] != T(0.0):
+                            if wp.dot(ca_leg, ca_leg) <= rc2 * wp.dot(va, va):
+                                rah, ral = pair_sub3(pts.Ph[i], pts.Pl[i], src.Ah[s], src.Al[s])
+                                rtah, rtal = rel_pair(pts.Ph[i], pts.Pl[i], src.AEh, src.AEl, src.ATE, s)
+                                ca_leg = pair_cross3(rtah, rtal, rah, ral)
+                        if vt[1] != T(0.0) or vt[2] != T(0.0):
+                            if wp.dot(cb_leg, cb_leg) <= rc2 * wp.dot(vt, vt):
+                                rbh, rbl = rel_pair(pts.Ph[i], pts.Pl[i], src.Bh, src.Bl, src.B, s)
+                                rtbh, rtbl = rel_pair(pts.Ph[i], pts.Pl[i], src.BEh, src.BEl, src.BTE, s)
+                                cb_leg = pair_cross3(rbh, rbl, rtbh, rtbl)
+                    v = v + seg_c(ca_leg, q1, r1, va, iq, i1, rc2) + seg_c(cb_leg, r2, w2, vt, i2, iw, rc2)
             if wp.static(PARTS != 1):
                 if wp.static(is64):
                     v = v + ray(w2, iw, d, rc2) - ray(q1, iq, d, rc2)
@@ -1329,7 +1348,7 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
             cm_strip = cm_strip / pgb
         if n_c == 1:
             slope = -wp.dot(nrm[s], wp.cross(om, cdir[s]))
-            cm_strip = cm_strip - wp.float64(0.39269908169872414) * slope * c / wp.length(u34)
+            cm_strip = cm_strip - wp.float64(0.39269908169872414) * slope * c / (pgb * wp.length(u34))
         d_loc = u_qc / wp.max(speed, wp.float64(1e-300))
         q_loc = wp.float64(0.5) * rk * speed * speed
         Dp = q_loc * c * w * cdm[0]
