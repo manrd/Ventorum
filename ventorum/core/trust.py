@@ -83,9 +83,9 @@ _CDI_TE_CLEARANCE = 0.15
 #: conditioning warning [-]. Converged cambered wings stay below about 0.25 (NACA 2412 to 6409).
 _MEAN_LINE_STRIP_JUMP = 0.3
 
-#: Allow one more decimal digit of amplification than the strip model
-#: in _strip_condition_scale before a lift jump overrides the VLM rating.
-_STRIP_CONDITION_FACTOR = 10.0
+#: If two neighbours differ by more than twice the warning scale,
+#: at least one differs from their mean by more than that scale [-].
+_UNRELIABLE_STRIP_JUMP = 2.0 * _MEAN_LINE_STRIP_JUMP
 
 #: Estimate of the 1-norm condition number of the system matrix [-] above which the result
 #: gets a trust warning (``SolverSettings.report_condition``) and the VLM rating
@@ -948,19 +948,6 @@ def mean_line_lattice(lattice: VortexLattice | None) -> bool:
     if lattice is None or camber is None or not np.any(camber):
         return False
     return bool(getattr(lattice, "has_camber_offset", True))
-
-
-def _strip_condition_scale(aspect_ratio: float, n_panels: int) -> float:
-    """Estimate the condition scale [-] of uniform strips on the same wing.
-
-    The two long legs of a horseshoe of width w [m] give a self
-    influence of 2/(pi w) [1/m] by the Biot-Savart law. The other
-    strips of an infinite row give the same absolute sum. Thin-airfoil
-    theory gives circulation per unit normal velocity pi c [m] for
-    chord c [m] (Katz and Plotkin, 2001). Their product is 4 c/w.
-    Use mean chord S/b and width b/(2 n). This is a scale, not a bound.
-    """
-    return max(1.0, 8.0 * n_panels / aspect_ratio)
 
 
 def mean_line_strip_jump(lattice: VortexLattice | None, spanwise_list: Sequence | None) -> float | None:
@@ -2908,6 +2895,8 @@ def evaluate_aerodynamic_trust(
     mean_line_jump : float or None, optional
         Largest change of the strip lift coefficient between neighbouring
         strips of a mean-line lattice [-] (see :func:`mean_line_strip_jump`).
+        A jump above twice the warning limit gives an UNRELIABLE VLM
+        rating even without a condition estimate.
         None when no surface lies on a cambered mean line.
     taper : float or None, optional
         Tip chord divided by the root chord of the main surface [-], for
@@ -2932,8 +2921,6 @@ def evaluate_aerodynamic_trust(
         ``SolverSettings.report_condition``). Above
         :data:`CONDITION_NUMBER_WARNING` (1e10), or when it is not finite,
         the result gets a warning. The VLM rating becomes UNRELIABLE.
-        A strip lift jump with an estimate above ten times the uniform
-        strip scale also gives this rating for the VLM.
         The numeric score and factors do not change. The relative error of the
         circulation can be up to about ``kappa * 1.1e-16``, so about
         ``log10(kappa)`` of the 16 significant float64 digits can be lost
@@ -3333,17 +3320,14 @@ def _evaluate_aerodynamic_trust_case(
                 f"float64 digits can be lost (about {max(0.0, 16.0 - lost):.0f} remain). Check the geometry "
                 "for coincident or nearly coincident panels and control points."
             )
-        elif solver == "vlm" and strip_jump and AR > 0.0:
-            scale = _strip_condition_scale(AR, n_panels)
-            if kappa > _STRIP_CONDITION_FACTOR * scale:
-                unreliable_vlm = True
-                warnings.append(
-                    f"The strip lift jump occurs with a condition number estimate of {kappa:.2e}, "
-                    f"more than {_STRIP_CONDITION_FACTOR:g} times the uniform strip estimate "
-                    f"({scale:.2e}) for this wing. Check the loads on a second mesh."
-                )
         if unreliable_vlm:
             warnings[-1] += " The VLM rating is UNRELIABLE even if the solve residual is small."
+    if solver == "vlm" and strip_jump and float(mean_line_jump) > _UNRELIABLE_STRIP_JUMP:
+        unreliable_vlm = True
+        warnings.append(
+            f"The strip lift jump exceeds {_UNRELIABLE_STRIP_JUMP:g}. The VLM rating is "
+            "UNRELIABLE regardless of the condition number. Check the loads on a second mesh."
+        )
 
     # 6c. Float64 residual of the float32 GPU solve (a warning only, no penalty) ----------------
     warnings.extend(float32_residual_warnings(float32_residuals))
@@ -3404,6 +3388,8 @@ def _evaluate_aerodynamic_trust_case(
 
     if notes:
         for msg in notes:
+            if msg.startswith(_WAKE_CORE_PREFIX) and not unreliable_vlm:
+                continue
             if msg not in warnings:
                 warnings.append(msg)
 

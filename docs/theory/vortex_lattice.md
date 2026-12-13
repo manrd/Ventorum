@@ -447,15 +447,17 @@ The circulation can be very sensitive to the mesh even with a small
 linear solve residual. The ray can pass above the surface in three
 dimensions. A test of core clearance alone cannot detect this fold.
 
-Ventorum checks for a change from positive to nonpositive width, or
-the reverse, between connected segments of a curved edge. In the
-stretched free-stream frame, the free wake points along x and the
-width is the change of y. The check is a limit of this rigid wake
-model. The solver refuses a fold before it solves for the circulation.
-Reduce the sideslip or, in free air, select `wake_alignment="body"`
-and check the loads on successive meshes. The body wake cannot
-represent the lateral motion of the wake. A highly tapered cambered
-tip can give unstable loads even with a body wake or zero sideslip.
+The CPU and GPU check the physical trailing edge once in each case
+setup. A resolved change from positive to nonpositive width, or the
+reverse, on connected segments of a curved edge gives a trust note.
+The case keeps the note in `details["notes"]`. The solve proceeds with
+the selected wake. The [condition and strip checks](trust_score.md)
+can set the rating to UNRELIABLE independently of the fold.
+
+Check the tip load and the totals on successive meshes. In free air,
+compare with `wake_alignment="body"`. The body wake omits the lateral
+motion of the wake. A highly tapered cambered tip can give unstable
+loads even with a body wake or zero sideslip.
 
 ### Camber at a strongly tapered tip
 
@@ -470,38 +472,67 @@ is $d^2/(d^2+h^2)$. A height difference equal to the transverse
 distance halves that contribution. Weak normal influence on the tip
 can make a combination of chord rows nearly singular.
 
-Ventorum uses a geometric check based on this scale. It applies when
-the chord decreases at the tip and the last trailing-edge segment
-goes forward more steeply than the average over the semi-span.
-This comparison also works when an extra station divides the last
-straight segment. Use the
-untwisted planform and the last two **input sections**. Let $w$ [m]
-be their separation in the y-z plane. Let $z_i(\xi)$ be the mean-line
-height as a fraction of the local chord $c_i$ [m]. At the union of
-the spline stations, check whether
+[W. H. Mason, *Applied Computational Aerodynamics*, equations 6-91
+to 6-97 and section 6.8](https://archive.aoe.vt.edu/mason/Mason_f/CAtxtChap6.pdf#page=27)
+gives the reference-plane approximation with camber slope in the
+boundary condition. He also cautions against short span intervals
+at highly swept edges. The following continuous blend between the
+mean surface and the chord plane is a Ventorum approximation.
+It has no calibrated error bound.
+
+Use the input sections of the untwisted half wing. Write $w_i$ [m]
+for each interval length in the y-z plane and $s_i$ [m] for the
+distance from station $i$ to the tip along that line. Let $m_i$ be
+the largest absolute mean-line ordinate in chord units at the spline
+knots. Set $H=\max_i c_i m_i$ [m]. A flat profile needs no correction.
+
+Let $a$ be the positive part of the mean leading-edge slope
+$\Delta x_{LE}/\sum w_i$ from root to tip. Let $b$ be the positive
+part of $-\Delta x_{TE}/\sum w_i$. Estimate the part of the camber
+change due to both edges turning inwards, relative to the width, by
 
 $$
-\max_\xi |c_1 z_1(\xi)-c_2 z_2(\xi)| > w .
+q_i = 2\max(m_i,m_{i+1})\min\left(
+  \frac{\Delta x_{LE,i}}{w_i}-a,\,
+  -\frac{\Delta x_{TE,i}}{w_i}-b\right).
 $$
 
-The section difference is a proxy for the filament offset. This is
-a Ventorum criterion, with no calibrated error bound. The choice
-does not change as the mesh resolves more of the same tip.
+The smaller of the two turns gives the common inward displacement.
+The factor two counts both edges. A straight leading or trailing edge
+needs no blend. Define $B(t)=u^2(3-2u)$ with $u$ clipped to $[0,1]$
+from $t$, and $P(d)=B((d-H)/(3H))$. This uses the same length factor
+as the camber blend at a fold. Use $q=\max_i q_i[1-P(s_{i+1})]$
+to exclude turns far from the tip.
 
-When the check fires, place the vortices, legs and control points on
-the local chord planes of the surface. Use the same representation
-on all its strips so that adjacent legs meet. Keep the intermediate
-leg nodes on the plane. Short segments reduce cancellation in
-single precision after the compressibility transform. Keep the spline slope
-at each control point in the tangency equation. Keep twist, incidence,
-the panel moment and the selected wake. This follows the chord-plane
-approximation in [W. H. Mason, *Applied Computational Aerodynamics*,
-sections 6.6 to 6.8](https://archive.aoe.vt.edu/mason/Mason_f/CAtxtChap6.pdf#page=24).
-Ventorum retains its vector boundary condition in sideslip.
-The result includes a note. The clearance check keeps samples of the
-physical mean line at the strip edges. Induction on the chord plane
-omits that displacement. Check its effect near the ground or another
-surface. A folded wake still fails the outflow check.
+The long filament loses the fraction $L(q)=q^2/(1+q^2)$ of its
+coplanar normal influence. Start to reduce the height at a quarter
+width and reach the chord plane at one width. These limits correspond
+to losses of $1/17$ and $1/2$. For $q>1/4$, set
+
+$$
+A=B\left(\frac{L(q)-1/17}{1/2-1/17}\right),\qquad
+f_i=1-A\left[1-\max(P(s_i),P(w_{i-1}))\right].
+$$
+
+Keep $f=1$ at the root and use $f=1-A$ at the tip. Otherwise use
+$f=1$ everywhere when $q\leq1/4$. The width term keeps the physical
+height at a station that ends a wide inboard interval. The geometry
+of the input sections sets the blend independently of the mesh.
+
+Interpolate $f_i z_i(\xi)$ for the height at each edge, leg node and
+control point. Two legs at a shared edge use the same ordinate.
+Interpolate the original section slopes for the tangency equation.
+The ring lattice uses these same points and normals. Ground clearance
+uses samples of the physical profile as well. Compare results on
+different meshes in ground effect. Reduced height changes induction
+near the ground. It cannot prevent instability of a free wake that
+turns back over a strongly swept tip.
+
+The adjoint uses the reduced chordwise derivative of height and the
+original derivative of the boundary slope. It holds the section factors
+fixed. A planform derivative that changes a factor inside the blend
+therefore lacks that contribution. Check such derivatives by finite
+differences.
 
 ## Equations
 

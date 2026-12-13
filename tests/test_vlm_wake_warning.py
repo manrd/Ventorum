@@ -22,7 +22,8 @@ def _wing_and_tail():
 
 @pytest.mark.filterwarnings("error:VLM wake ray:RuntimeWarning")
 @pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)])
-def test_wake_note_follows_each_case_and_direction(device, monkeypatch):
+@pytest.mark.parametrize("jump", [None, 1.15])
+def test_wake_note_follows_each_case_and_direction(device, jump, monkeypatch):
     """Check each case once, even when two cases have the same wake direction."""
     if device == "gpu" and not gpu.available():
         pytest.skip("No CUDA GPU.")
@@ -34,6 +35,10 @@ def test_wake_note_follows_each_case_and_direction(device, monkeypatch):
 
     monkeypatch.setattr(lattice_base, "_wake_core_warning", record)
     aircraft = _wing_and_tail()
+    if jump is not None:
+        for section in aircraft.surfaces[0].sections:
+            section.shape = "2412"
+        monkeypatch.setattr(lattice_base, "mean_line_strip_jump", lambda lattice, strips: jump)
     settings = VLMSettings(n_panels=8, n_chord=4, spacing="uniform")
     condition = vt.FlightCondition(V_inf=30.0, alpha=np.radians(10.0))
     old, precision = gpu.get_device(), gpu._precision
@@ -55,4 +60,8 @@ def test_wake_note_follows_each_case_and_direction(device, monkeypatch):
         assert result.details.get("device", "cpu") == device
         notes = [m for m in result.details["notes"] if "VLM wake ray" in m]
         assert len(notes) == hits
-        assert notes == [m for m in result.totals.trust.warnings if "VLM wake ray" in m]
+        if jump is None:
+            assert not any("VLM wake ray" in m for m in result.totals.trust.warnings)
+        else:
+            assert result.totals.trust.rating == "UNRELIABLE"
+            assert notes == [m for m in result.totals.trust.warnings if "VLM wake ray" in m]

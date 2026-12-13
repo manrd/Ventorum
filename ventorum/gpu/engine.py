@@ -1354,16 +1354,6 @@ def check_section_ground(matrix: torch.Tensor, rows: torch.Tensor, *, rings: boo
 
 def vlm_system(dl: DeviceLattice, md: dict, cs: CaseData, k0: int, k1: int, lattice=None) -> torch.Tensor:
     """Return the transposed VLM systems [1/m] including the strip correction."""
-    if lattice is not None and not md["symmetric"]:
-        from ventorum.aero.vortex import _check_wake_outflow
-
-        # Test the same float64 geometry before either wake kernel runs.
-        mt = dl.mach_transform
-        for direction in cs.D[k0:k1].cpu().numpy():
-            if mt is None and direction[1] != 0.0:
-                _check_wake_outflow(lattice.te_left, lattice.te_right, direction)
-            elif mt is not None and mt.beta_flow != 0.0 and np.array_equal(direction, [1., 0., 0.]):
-                _check_wake_outflow(mt.to_s(lattice.te_left), mt.to_s(lattice.te_right), direction)
     matrix = _vlm_influence(dl, md, cs, k0, k1, lattice)
     if lattice is None or not lattice.fixed_control_points:
         return matrix

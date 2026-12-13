@@ -20,6 +20,7 @@ from typing import Literal
 
 import numpy as np
 
+from ventorum.aero import vortex
 from ventorum.aero.loads import compute_loads, compute_loads_batch, max_onset_speed
 from ventorum.aero.vortex import kernel_cache_scope
 from ventorum.aero.system import (
@@ -736,6 +737,11 @@ class LatticeSolver(BaseSolver):
         if self.collocation == "vlm":
             # Keep the note with this case and its actual wake direction.
             # The CPU and GPU share this setup. Other cases share only the lattice.
+            if wd[1] != 0.0:
+                try:
+                    vortex._check_wake_outflow(lattice.te_left, lattice.te_right, wd)
+                except ValidityError as fold:
+                    notes.append(str(fold))
             note = _wake_core_warning(lattice, wd)
             if note is not None:
                 notes.append(note)
@@ -943,7 +949,7 @@ class LatticeSolver(BaseSolver):
             res.details["section_feedback_margin"] = margin
         mesh = getattr(lattice, "mesh_warnings", ())
         for msg in notes:
-            if msg == _CAMBER_GROUND_NOTE or msg in quiet or msg.startswith(_WAKE_CORE_PREFIX):
+            if msg in (_CAMBER_GROUND_NOTE, vortex._WAKE_FOLD_NOTE) or msg in quiet or msg.startswith(_WAKE_CORE_PREFIX):
                 continue  # This is a result trust note, not a run-time warning.
             if msg in mesh:
                 continue  # Issued by build_lattice or by the lattice cache.

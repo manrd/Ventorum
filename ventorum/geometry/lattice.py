@@ -2081,50 +2081,74 @@ _MEAN_LINE_QUADRATURE = np.polynomial.legendre.leggauss(16)
 
 
 class _ChordPlaneLine:
-    """Use zero lattice height and retain the physical slope (Mason, 1998)."""
+    """Blend towards the chord plane and keep the physical slope (W. H. Mason, 1998)."""
 
-    def __init__(self, profile: _MeanLine):
+    def __init__(self, profile: _MeanLine, factor: float):
         self.profile = profile
+        self.factor = factor
         self.x, self.z = profile.x, profile.z
 
     def at(self, xi: np.ndarray, *, derivative: bool = False) -> np.ndarray:
         """Return height [chord units] or boundary slope [-]."""
         if derivative:
             return self.profile.at(xi, derivative=True)
-        return np.zeros_like(xi, dtype=float)
+        return self.factor * self.profile.at(xi)
 
     def _spline(self, xi: np.ndarray, order: int) -> np.ndarray:
         """Give the adjoint the change of height or slope per chord fraction [-]."""
-        # A moving control point stays at zero height (order 1).
-        # Its boundary slope changes with the profile curvature (order 2).
+        # A moving point follows the reduced height. Its boundary slope
+        # still changes with the physical profile curvature (order 2).
         if order == 1:
-            return np.zeros_like(xi, dtype=float)
+            return self.factor * self.profile._spline(xi, 1)
         return self.profile._spline(xi, order)
 
 
-def _project_tip_camber(surf: LiftingSurface, secs: list[WingSection], lines: list[_MeanLine]) -> bool:
-    """Check the terminal taper before the mesh samples the tip.
+def _tip_camber_factors(
+    surf: LiftingSurface, secs: list[WingSection], lines: list[_MeanLine],
+) -> np.ndarray | None:
+    """Return the fraction of camber height to keep at each input section.
 
     W. H. Mason (Applied Computational Aerodynamics, 1998, sections
     6.7 and 6.8) gives chord-plane tangency and cautions against narrow
-    intervals on swept edges. The height test is a Ventorum rule.
-    Use the input sections so that refinement cannot switch models.
+    intervals on swept edges. The blend is a Ventorum approximation.
+    Use the input sections so that refinement cannot change the blend.
     """
-    if len(secs) < 3 or secs[-1].chord >= secs[-2].chord:
-        return False
+    if len(secs) < 3:
+        return None
     x, y, z = surface_reference_line(surf, np.array([s.y_frac for s in secs]))
     width = np.hypot(np.diff(y), np.diff(z))
-    te = x + np.array([s.chord for s in secs])
-    # Compare the last segment with the whole edge. A redundant
-    # station on the last segment must not hide the turn at its root.
-    span = width.sum()
-    turn = (te[-1] - te[0]) * width[-1] - (te[-1] - te[-2]) * span
-    tol = 16.0 * np.finfo(float).eps * max(abs(te).max(), secs[-2].chord)
-    if te[-1] >= te[-2] or turn <= tol * span:
-        return False
-    xi = np.union1d(lines[-2].x, lines[-1].x)
-    drop = secs[-2].chord * lines[-2].at(xi) - secs[-1].chord * lines[-1].at(xi)
-    return bool(np.max(np.abs(drop)) > width[-1])
+    chord = np.array([s.chord for s in secs])
+    te = x + chord
+    # Use the part of the taper where both edges turn inwards. Subtract
+    # the mean inward sweep so a straight edge contributes nothing.
+    rearward = np.diff(x) - max(0., (x[-1] - x[0]) / width.sum()) * width
+    forward = -np.diff(te) + min(0., (te[-1] - te[0]) / width.sum()) * width
+    taper = 2.0 * np.minimum(rearward, forward)
+    height = np.array([np.max(np.abs(line.z)) for line in lines])
+    ratio = taper * np.maximum(height[:-1], height[1:]) / width
+    if np.max(ratio) <= 0.25:
+        return None
+
+    def blend(t):
+        u = np.clip(t, 0.0, 1.0)
+        return u * u * (3.0 - 2.0 * u)
+
+    # A long leg retains 16/17 of its normal influence at a quarter
+    # width and half at one width. Blend between those limits.
+    distance = np.r_[np.cumsum(width[::-1])[::-1], 0.0]
+    h = np.max(chord * height)
+    length = CAMBER_FOLD_BLEND_FACTOR * h
+    local = blend((distance - h) / length)
+    severity = np.max(ratio * (1.0 - local[1:]))
+    if severity <= 0.25:
+        return None
+    loss = 1.0 - 1.0 / (1.0 + severity**2)
+    strength = blend((loss - 1.0 / 17.0) / (0.5 - 1.0 / 17.0))
+    # A section basis extends to the previous station. Keep the physical
+    # profile there if a wide inboard interval ends at the tip cap.
+    local[0] = 1.0
+    local[1:-1] = np.maximum(local[1:-1], blend((width[:-1] - h) / length))
+    return 1.0 - strength * (1.0 - local)
 
 
 def _mean_line_at(
@@ -2400,7 +2424,10 @@ def _camber_edge_frames(
             eta = eta_e
         frames.append({"sections": secs, "lines": lines, "eta": eta, "chord": edge_c,
                        "le": sf.edge_le.copy(), "te": sf.edge_te.copy(), "joined": {}})
-        if all(line is not None for line in lines) and _project_tip_camber(aircraft.surfaces[sf.index], secs, lines):
+        factors = None
+        if all(line is not None for line in lines):
+            factors = _tip_camber_factors(aircraft.surfaces[sf.index], secs, lines)
+        if factors is not None:
             # Keep the section profiles for clearance checks. Store the
             # offsets [m] in the local frame so they follow rigid motion.
             xi = np.unique(np.concatenate([line.x for line in lines]))
@@ -2408,13 +2435,12 @@ def _camber_edge_frames(
             heights = np.array([line.at(xi) for line in lines])
             z = np.column_stack([np.interp(abs(eta), fr, v) for v in heights.T])
             frames[-1]["profile_points"] = (xi, edge_c[:, None] * z)
-            # Project the whole surface. A local change would separate
-            # the two legs at a shared edge. Keep the slope at each row.
-            lines[:] = [_ChordPlaneLine(line) for line in lines]
+            # Interpolate one height field at the edges and control points.
+            # Both legs at a shared edge then use exactly the same profile.
+            lines[:] = [_ChordPlaneLine(line, f) if f < 1. else line for line, f in zip(lines, factors)]
             warnings_out.append(
-                f"[{sf.name}] The tip camber height changes by more than the spanwise distance "
-                "between the last two sections. The VLM uses the chord plane with the mean-line "
-                "slopes on this surface. Camber height is approximate, especially near the ground."
+                f"[{sf.name}] The VLM reduces camber height towards the chord plane near the "
+                "tapered tip. It keeps the section slopes. Check mesh convergence near the ground."
             )
         for e in range(len(eta)):
             parent[si, e] = (si, e)

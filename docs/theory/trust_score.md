@@ -23,44 +23,36 @@ solution. This override leaves the calibrated score, penalty factors
 and bands unchanged. The linear lifting line keeps its warning only.
 If the estimate is absent, this check cannot apply.
 
-There is a second check below the absolute limit. A jump in strip
-lift on a cambered lattice can indicate a discretization error long
-before round-off dominates the solve. Compare the condition estimate
-with the scale of uniform strips on the same planform. Let $n$ be the
-strip count per semi-span, $b$ the span [m], $S$ the area [m$^2$],
-$w=b/(2n)$ the strip width [m] and $c=S/b$ the mean chord [m].
+A separate check uses the largest absolute jump $J$ in section lift
+coefficient between neighbouring strips on a cambered lattice.
+The check excludes strips at deflected controls and their neighbours.
+The warning limit is $J_w=0.3$. Consider a common local lift estimate
+$m$ for two neighbours with coefficients $a$ and $b$. Then
 
-At the centre of a strip, two long streamwise legs give a normal
-velocity per unit circulation of magnitude $2/(\pi w)$ [1/m].
-In an infinite row the common legs cancel for equal circulation.
-The off-diagonal terms have the opposite sign and the same total
-magnitude. This gives an absolute column sum of $4/(\pi w)$ [1/m].
-For a smooth load, thin-airfoil theory gives circulation per unit
-normal speed of $\pi c$ [m] from the lift slope $2\pi$ per rad
-(J. Katz and A. Plotkin, *Low-Speed Aerodynamics*, 2001).
-The product gives a reference scale
-$K=\max(1,4c/w)=\max(1,8n/AR)$.
+$$
+\max(|a-m|, |b-m|) \geq |a-b|/2 .
+$$
 
-This simple model estimates a scale for comparison. Chord rows, sweep,
-spacing and interference can all change the actual condition number.
-Ventorum allows one further decimal digit of amplification. If the
-mean-line strip lift warning fires and the condition estimate exceeds
-$10K$, the VLM rating becomes UNRELIABLE. This heuristic leaves the
-score and the penalty factors unchanged. A lift jump alone still
-gives the warning. A missing estimate cannot trigger the override.
+Even the midpoint estimate has an error of $J/2$ on this pair.
+If $J>2J_w$, the VLM sets the rating to UNRELIABLE. The rule uses
+the computed loads on both devices. It needs no condition estimate
+or assumption about strip spacing. The limit is a heuristic. A large
+physical change near the tip can also trigger it. Check a second
+mesh even if the integrated lift changes little.
 
-The [wake outflow check](vortex_lattice.md) applies before the solve.
-A folded wake can invalidate a result well below the condition limit.
-For a separate core check, let $\mathbf r$ [m] go from the ray origin
-to a control point. For a unit wake direction $\mathbf d$ the gap is
-$\|\mathbf r-\max(0,\mathbf r\cdot\mathbf d)\mathbf d\|$ [m].
+The [wake outflow check](vortex_lattice.md) records a projected fold
+in the case notes and the trust warnings. The fold alone has no
+penalty. For the separate core check, let $\mathbf r$ [m] go from the
+ray origin to a control point. For a unit wake direction $\mathbf d$
+the gap is $\|\mathbf r-\max(0,\mathbf r\cdot\mathbf d)\mathbf d\|$ [m].
 The maximum excludes the upstream extension of the ray. Compare the
 gap with the source core radius. For a different core group add the
 target radius in quadrature, as in [Vortex filaments](vortex_kernels.md).
-The CPU and GPU use the same case setup. A hit adds a warning to the
-case notes and trust result. The note stays with that case and its
-actual wake direction. A later case on the same lattice checks its
-own rays.
+
+The shared CPU and GPU setup keeps each hit in `details["notes"]`
+with the wake direction for that case. A hit also gives a trust
+warning if the absolute condition check or the strip jump overrides
+the rating. A later case on the same lattice checks its own rays.
 
 ## Calibrated error model
 

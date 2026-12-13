@@ -6,6 +6,7 @@ import pytest
 import ventorum as vt
 from ventorum import gpu
 from ventorum.aero.system import wake_direction
+from ventorum.aero.vortex import _check_wake_outflow
 from ventorum.core.errors import ValidityError
 from ventorum.geometry.lattice import build_lattice
 from ventorum.solvers.vlm_settings import VLMSettings
@@ -35,6 +36,117 @@ def _settings(n, fixed=False, wake="freestream"):
                        fixed_control_points=fixed, wake_alignment=wake)
 
 
+def _rounded_wing(kind):
+    """Make a quarter-chord ellipse or a circular tip on a rectangular wing [m]."""
+    if kind.startswith("ellipse"):
+        span, count = (2.5, 41) if kind == "ellipse5" else (3.5, 81)
+        theta = np.linspace(0., np.pi / 2, count)
+        eta = np.sin(theta)
+        chord = np.maximum(0.01, 0.636 * np.cos(theta))
+        le = 0.25 * (0.636 - chord)
+    else:
+        span = 3.
+        theta = np.linspace(0., np.pi / 2, 20 if kind == "round20" else 10)
+        eta = np.r_[0., 0.9 + 0.1 * np.sin(theta)]
+        chord = np.r_[1., 0.4 + 0.6 * np.cos(theta)]
+        le = (1. - chord) * (0. if kind == "trailing" else 0.5)
+    polar = vt.LinearAirfoil(a0=6.5, alpha_L0=-0.07)
+    sections = [vt.WingSection(y, c, x_le=x, shape="4412", airfoil=polar)
+                for y, c, x in zip(eta, chord, le, strict=True)]
+    return vt.Aircraft(surfaces=[vt.LiftingSurface("Wing", semi_span=span, sections=sections)])
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("kind", ["ellipse5", "ellipse7", "round20", "trailing"])
+@pytest.mark.parametrize("beta", [5., 10., 20.])
+def test_projected_wake_allows_smooth_tips(kind, beta):
+    """A change of projected order alone cannot invalidate a mesh."""
+    from ventorum.core.trust import mean_line_strip_jump
+
+    ac = _rounded_wing(kind)
+    flow = vt.FlightCondition(V_inf=30., alpha=np.radians(4.), beta=np.radians(beta))
+    loads = []
+    for n in (20, 30, 40, 50, 60, 80):
+        settings = VLMSettings(n_panels=n, n_chord=4, spacing="cosine", report_condition=True)
+        result = vt.analyze(ac, flow, settings)
+        assert result.converged
+        assert result.details["condition_number"] < 1.e10
+        t = result.totals
+        # Smooth totals can conceal a large local jump on the short tip chord.
+        jump = mean_line_strip_jump(result.details["lattice"], result.spanwise)
+        if jump > 0.6:
+            assert t.trust.rating == "UNRELIABLE"
+            assert any("strip lift jump" in note for note in t.trust.warnings)
+        else:
+            assert t.trust.rating != "UNRELIABLE"
+        loads.append([t.CL, t.Cm, t.Cl, t.Cn])
+    assert np.all(np.ptp(loads, axis=0) < 0.02)
+
+
+def _tip_cap(chord=0.5, shape="9412", start=0.98):
+    """Make a tapered cap on a wing of semi-span 2 m."""
+    stations = [(0., 1., 0.), (0.6, 0.6, 0.2), (start, chord, 0.4), (1., 0.05, 0.45)]
+    if shape == "9412":
+        stations = [(0., 1., 0.), (start, chord, 0.25), (1., 0.05, 0.45)]
+    polar = vt.LinearAirfoil(a0=6.5, alpha_L0=-0.07)
+    sections = [vt.WingSection(y, c, x_le=x, shape=shape, airfoil=polar) for y, c, x in stations]
+    return vt.Aircraft(surfaces=[vt.LiftingSurface("Wing", semi_span=2., sections=sections)])
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("kind", ["round10", "cap"])
+@pytest.mark.parametrize("height", [None, 0.1])
+def test_cambered_tip_refinement(kind, height):
+    """A narrow cambered tip must not lose lift on fine cosine meshes."""
+    ac = _tip_cap() if kind == "cap" else _rounded_wing(kind)
+    flow = vt.FlightCondition(V_inf=30., alpha=np.radians(4.), h=height)
+    loads = []
+    for n in (20, 30, 40, 50, 60, 80):
+        settings = VLMSettings(n_panels=n, n_chord=6, spacing="cosine")
+        t = vt.analyze(ac, flow, settings).totals
+        loads.append([t.CL, t.Cm, t.CDi])
+    assert np.all(np.ptp(loads, axis=0) < 0.02)
+
+
+@pytest.mark.parametrize("height", [None, 0.1])
+def test_cambered_tip_chord_continuity(height):
+    """Vary the cap chord [m] across the former terminal height threshold."""
+    flow = vt.FlightCondition(V_inf=30., alpha=np.radians(2.), h=height)
+    settings = VLMSettings(n_panels=20, n_chord=6, spacing="uniform")
+    loads = []
+    for chord in np.linspace(0.32, 0.33, 11):
+        t = vt.analyze(_tip_cap(chord, "4412", 0.995), flow, settings).totals
+        loads.append([t.CL, t.Cm, t.CDi])
+    assert np.max(np.abs(np.diff(loads, axis=0) / loads[:-1])) < 0.01
+
+
+def test_tip_legs_and_rings_share_the_local_mean_line():
+    """Keep the original heights inboard and share the same offset at each edge."""
+    from ventorum.unsteady.rings import build_ring_lattice
+
+    lat = build_lattice(_rounded_wing("round20"), _settings(40), n_chord=4)
+    assert lat.cp[160:164, 2].max() > 0.03
+    for left, right in ((lat.a, lat.b), (lat.a_kink, lat.b_kink)):
+        np.testing.assert_array_equal(left[4:], right[:-4])
+    rings = build_ring_lattice(lat, te_extension_fraction=0.)
+    np.testing.assert_array_equal(rings.cp, lat.cp)
+    np.testing.assert_array_equal(rings.normal_bc, lat.normal_bc)
+    np.testing.assert_array_equal(rings.corners[:, 0], lat.a)
+    np.testing.assert_array_equal(rings.corners[:, 1], lat.b)
+    np.testing.assert_array_equal(rings.side_nodes[:, 0, 0], lat.b_kink)
+    np.testing.assert_array_equal(rings.side_nodes[:, 1, 0], lat.a_kink)
+
+
+def test_short_cap_does_not_change_the_wide_inboard_interval():
+    """Keep the physical camber even when the cap has only two stations."""
+    ac = _tip_cap()
+    lat = build_lattice(ac, _settings(40), n_chord=4)
+    ac.surfaces[0].sections[-1].x_le = 0.7
+    original = build_lattice(ac, _settings(40), n_chord=4)
+    np.testing.assert_array_equal(lat.cp[4:-4, 2], original.cp[4:-4, 2])
+    assert np.any(lat.cp[:4, 2] != original.cp[:4, 2])
+
+
 @pytest.mark.parametrize("span", [0.6, 1.7])
 @pytest.mark.parametrize("fixed", [False, True])
 @pytest.mark.parametrize("beta, mach", [(18., None), (-18., 0.1)])
@@ -48,13 +160,15 @@ def test_inward_wake_at_a_rounded_tip(span, fixed, beta, mach):
     assert outflow[len(outflow) // 2] > 0
     assert outflow[-1 if beta > 0. else 0] < 0
     with pytest.raises(ValidityError, match="wake.*trailing edge.*body"):
-        vt.analyze(ac, flow, settings)
+        _check_wake_outflow(lat.te_left, lat.te_right, d)
+    result = vt.analyze(ac, flow, settings)
+    assert result.converged
+    fold, = [m for m in result.details["notes"] if "projected VLM wake" in m]
+    assert fold in result.totals.trust.warnings
 
 
 def test_straight_tangent_edge_has_no_bend():
     """Round-off can give opposite signs to the widths of two tangent strips."""
-    from ventorum.aero.vortex import _check_wake_outflow
-
     points = np.array([[0., 0., 0.], [1., 1., 0.], [2., np.nextafter(2., 3.), 0.]])
     _check_wake_outflow(points[:-1], points[1:], np.array([1., 1., 0.]) / np.sqrt(2.))
 
@@ -63,8 +177,11 @@ def test_ground_image_is_not_a_second_trailing_edge():
     """Check the physical trailing edge when the second half contains images."""
     flow = _flow()
     flow.h = 2.0
+    result = vt.analyze(_wing(), flow, _settings(24))
+    lat = result.details["lattice"]
     with pytest.raises(ValidityError, match="wake.*trailing edge"):
-        vt.analyze(_wing(), flow, _settings(24))
+        _check_wake_outflow(lat.te_left, lat.te_right, result.details["wake_dir"])
+    assert sum("projected VLM wake" in m for m in result.details["notes"]) == 1
 
 
 @pytest.mark.parametrize("fixed", [False, True])
@@ -110,19 +227,20 @@ def test_tapered_mean_line_tip_converges(fixed):
 def test_tip_projection_keeps_camber_slope_and_section_moment_rule():
     """Check the reference plane, the spline slope and the moving-point derivatives."""
     ac = _tapered_tip()
-    lat = build_lattice(ac, _settings(10), n_chord=4)
+    lat = build_lattice(ac, _settings(80), n_chord=4)
     assert lat.geometric_camber.all()
-    for points in (lat.a, lat.b, lat.cp):
+    for points in (lat.a[:4], lat.b[:4], lat.cp[:4]):
         np.testing.assert_array_equal(points[:, 2], 0.)
+    assert lat.cp[320:324, 2].max() > 0.03
     xi = np.array([0.25, 0.75])
-    line = lat.camber_frames[0]["lines"][0]
+    line = lat.camber_frames[0]["lines"][-1]
     np.testing.assert_array_equal(line._spline(xi, 1), 0.)
     step = 1.e-6
     slope_change = (line.at(xi + step, derivative=True) - line.at(xi - step, derivative=True)) / (2 * step)
     np.testing.assert_allclose(line._spline(xi, 2), slope_change, rtol=1e-8, atol=1e-10)
     assert lat.normal_bc[0, 0] < 0. < lat.normal_bc[3, 0]
     assert lat.leg_next is not None
-    for points in (lat.a_kink, lat.b_kink):
+    for points in (lat.a_kink[:4], lat.b_kink[:4]):
         np.testing.assert_array_equal(points[:, 2], 0.)
     for section in ac.surfaces[0].sections:
         section.shape = "0012"
@@ -144,12 +262,14 @@ def test_straight_trailing_edge_keeps_mean_surface():
 def test_tip_model_ignores_a_redundant_station():
     """A point on the last straight segment cannot turn off tip protection."""
     ac = _tapered_tip()
+    original = build_lattice(ac, _settings(80), n_chord=4)
     sections = ac.surfaces[0].sections
     a, b = sections[-2:]
     sections.insert(-1, vt.WingSection(0.5 * (a.y_frac + b.y_frac), 0.5 * (a.chord + b.chord),
                                        x_le=0.5 * (a.x_le + b.x_le), shape=a.shape, airfoil=a.airfoil))
-    lat = build_lattice(ac, _settings(10), n_chord=4)
-    np.testing.assert_array_equal(lat.cp[:, 2], 0.)
+    lat = build_lattice(ac, _settings(80), n_chord=4)
+    np.testing.assert_array_equal(lat.cp[:4, 2], 0.)
+    np.testing.assert_array_equal(lat.cp, original.cp)
     assert any("chord plane" in note for note in lat.join_warnings)
 
 
@@ -166,8 +286,8 @@ def test_tip_projection_keeps_physical_camber_clearance():
     for section in ac.surfaces[0].sections:
         section.shape = shape
         section.airfoil = vt.LinearAirfoil(a0=6.7, alpha_L0=0.07)
-    lat = build_lattice(ac, _settings(10), n_chord=4)
-    np.testing.assert_array_equal(lat.cp[:, 2], 0.)
+    lat = build_lattice(ac, _settings(80), n_chord=4)
+    np.testing.assert_array_equal(lat.cp[:4, 2], 0.)
     assert lat.all_points()[:, 2].min() < -0.03
     with pytest.raises(GroundStrikeError):
         vt.analyze(ac, vt.FlightCondition(V_inf=30., h=0.02), _settings(10))
@@ -219,7 +339,8 @@ def test_other_surface_uses_the_combined_core():
     assert lat.rc.max() < 0.02
     note = _wake_core_warning(lat, np.array([1., 0., 0.]))
     assert "core radius" in note
-    trust = evaluate_aerodynamic_trust(AR=2., solver_type="vlm", n_chord=4, notes=[note])
+    trust = evaluate_aerodynamic_trust(AR=2., solver_type="vlm", n_chord=4, notes=[note],
+                                       condition_number=1.e11)
     assert note in trust.warnings
 
 
@@ -247,7 +368,7 @@ def test_gpu_projected_chain_float32(fixed):
 @pytest.mark.gpu
 @pytest.mark.parametrize("mach", [None, 0.1])
 def test_gpu_tip_wake(mach):
-    """Check the same rejection and the accepted body wake on both devices."""
+    """Check the same fold diagnostic and the body wake on both devices."""
     if not gpu.available():
         pytest.skip("No CUDA GPU.")
     old, precision = gpu.get_device(), gpu._precision
@@ -258,9 +379,14 @@ def test_gpu_tip_wake(mach):
             values = []
             for device in ("cpu", "gpu"):
                 gpu.set_device(device)
+                result = vt.analyze(ac, flow, _settings(40, fixed))
+                lat = result.details["lattice"]
                 with pytest.raises(ValidityError, match="wake.*trailing edge.*body"):
-                    vt.analyze(ac, flow, _settings(40, fixed))
+                    _check_wake_outflow(lat.te_left, lat.te_right, result.details["wake_dir"])
+                assert any("projected VLM wake" in m for m in result.totals.trust.warnings)
+                assert result.details.get("device", "cpu") == device
                 r = vt.analyze(ac, flow, _settings(40, fixed, "body"))
+                assert not any("projected VLM wake" in m for m in r.details["notes"])
                 if device == "gpu":
                     assert r.details["device"] == "gpu"
                 values.append([r.totals.CL, r.totals.Cm])

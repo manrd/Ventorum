@@ -203,16 +203,21 @@ def test_trust_warning_above_the_condition_limit(kappa, warned):
 
 
 @pytest.mark.parametrize("solver, jump, kappa, strips, unreliable", [
-    ("vlm", 0.5, 641., 32, True),
+    ("vlm", 0.5, 641., 32, False),
     ("vlm", 0.5, 640., 32, False),
     ("vlm", 0.5, 641., 64, False),
     ("vlm", 0.3, 1.e6, 32, False),
     ("vlm", None, 1.e6, 32, False),
     ("vlm", 0.5, None, 32, False),
+    ("vlm", 0.6, 1.e6, 32, False),
+    ("vlm", np.nextafter(0.6, 1.), 641., 32, True),
+    ("vlm", 1.15, None, 64, True),
+    ("vlm", 21.9, 640., 32, True),
     ("linear", 0.5, 1.e6, 32, False),
+    ("linear", 1.15, 1.e6, 32, False),
 ])
 def test_condition_with_strip_lift_jump(solver, jump, kappa, strips, unreliable):
-    """Require a lift jump and a condition estimate over ten times the mesh scale."""
+    """The jump limit is independent of the mesh count and condition estimate."""
     from ventorum.core.trust import evaluate_aerodynamic_trust
 
     case = dict(AR=8. if solver == "linear" else 4., solver_type=solver, n_panels=strips,
@@ -223,6 +228,22 @@ def test_condition_with_strip_lift_jump(solver, jump, kappa, strips, unreliable)
     assert result.rating == ("UNRELIABLE" if unreliable else base.rating)
     assert result.score == base.score and result.factors == base.factors
     assert any("strip lift" in w and "condition number" in w for w in result.warnings) == unreliable
+
+
+@pytest.mark.parametrize("span, taper, x_tip, shape", [(9.75, 0.3, 0.2, "4412"), (2.75, 0.1, 0.3, "6409")])
+@pytest.mark.parametrize("nc", [4, 10])
+def test_ordinary_cosine_tip_keeps_high_rating(span, taper, x_tip, shape, nc):
+    """A small cosine strip can raise the condition estimate on a smooth wing."""
+    polar = vt.LinearAirfoil(a0=6.5, alpha_L0=-0.07)
+    wing = vt.LiftingSurface("Wing", semi_span=span, sections=[
+        vt.WingSection(0., 1., shape=shape, airfoil=polar),
+        vt.WingSection(1., taper, x_le=x_tip, shape=shape, airfoil=polar),
+    ])
+    settings = vt.SolverSettings(solver_type="vlm", n_panels=20, spacing="cosine", n_chord=nc,
+                                 report_condition=True)
+    result = vt.analyze(wing, vt.FlightCondition(V_inf=30., alpha=np.radians(4.)), settings)
+    assert result.totals.trust.rating == "HIGH"
+    assert result.details["condition_number"] < 1.e10
 
 
 @pytest.mark.parametrize("solver", ["vlm", "linear"])

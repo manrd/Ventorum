@@ -1262,14 +1262,20 @@ def kernel_cache_scope(lattice):
         lattice.kernel_cache = previous
 
 
+_WAKE_FOLD_NOTE = (
+    "The projected VLM wake turns back over the wing at a curved trailing edge. "
+    "Check the tip load on a second mesh. In free air, compare with wake_alignment='body'."
+)
+
+
 def _check_wake_outflow(left: np.ndarray, right: np.ndarray, direction: np.ndarray) -> None:
-    """Reject a fold in the projected wake of a curved trailing edge.
+    """Report a projected fold to the case setup for its trust notes.
 
     Use the bound and free legs of L. R. Miranda, R. D. Elliot and
     W. M. Baker (NASA CR-2865, 1977, Fig. 7). The outflow check is
     specific to Ventorum. Project the left and right ends [m] onto
     the transverse axis of the wake direction [-] in the x-y plane.
-    In stretched free-stream axes the transverse coordinate is y.
+    A change of order in this projection need not be a crossing in 3D.
     """
     edge = right[:, :2] - left[:, :2]
     width = direction[0] * edge[:, 1] - direction[1] * edge[:, 0]
@@ -1288,11 +1294,7 @@ def _check_wake_outflow(left: np.ndarray, right: np.ndarray, direction: np.ndarr
     tol = 8 * np.finfo(float).eps * size
     resolved = (abs(width[turn]) > tol[turn]) | (abs(width[turn + 1]) > tol[turn + 1])
     if np.any(joined & forward & resolved):
-        raise ValidityError(
-            "The projected VLM wake turns back over the wing at a curved trailing edge. "
-            "The tip load can be singular. Reduce sideslip or test wake_alignment='body' in free air. "
-            "Check mesh convergence separately."
-        )
+        raise ValidityError(_WAKE_FOLD_NOTE)
 
 
 def influence_matrix(
@@ -1315,14 +1317,6 @@ def influence_matrix(
     Then the section correction is checked, and *margin*, if given, gets
     the smallest feedback margin [-] under the key ``"margin"``.
     """
-    # The physical VLM passes its cache key even without a sweep cache.
-    # The stretched VLM has no key. Its free-stream ray is exactly +x.
-    real = hs.n // 2 if ground else hs.n
-    if real == n_unknowns and real:
-        direction = hs.wake_dir[0]
-        if ((cache_key == ("vlm", False) and direction[1] != 0.0)
-                or (cache_key is None and np.array_equal(direction, [1., 0., 0.]))):
-            _check_wake_outflow(hs.a_te[:real], hs.b_te[:real], direction)
     matrix = _normal_matrix(P, normals, hs, n_unknowns, targets, cache, cache_key)
     if targets is None or targets.section is None or P.shape[0] != n_unknowns:
         return matrix

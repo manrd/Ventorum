@@ -425,3 +425,14 @@ check or change the solver cache limits.
 ## Panel mesh node displacements
 
 The 3D panel mesh builders and factory refuse non-zero node displacements with `ValueError`; the vortex lattice supports them.
+
+## Acute VLM roots with incidence
+
+The two halves of a nearly vertical symmetric wing can interact
+strongly near their shared root. With nonzero root twist plus incidence,
+the root load can grow as the mesh gets finer. The VLM raises
+`ValidityError` if the opening is acute and the opposite half lies
+within the [root separation limit](../theory/vortex_lattice.md).
+The same check applies to a joined mirror pair. Check the root
+dihedral and the sum of twist and incidence against the intended
+geometry. Refinement alone cannot correct this problem.
