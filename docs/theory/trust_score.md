@@ -135,8 +135,11 @@ See the [time-domain equations](unsteady_time_domain.md#pressure-lag-for-the-sta
 The steady section rules use the lagged coefficient in place of section
 lift. They reconstruct the equivalent angle with the same local slope
 as the steady check. They use the static polar limits for each sign.
-Where a limit is absent, the fixed limits apply. The check omits strips
-at unresolved open slits and reports the omission. The worst accepted
+Where a limit is absent, the fixed limits apply. These are lift limits.
+Leishman and Beddoes compare the lagged normal force with the critical
+normal force of the section. At positive incidence the normal force is
+not less than the lift, so this check is slightly conservative. The check
+omits strips at unresolved open slits and reports the omission. The worst accepted
 sample can lower the mean-state rating. The check uses the perturbed
 indicial history before baseline subtraction and step normalisation.
 

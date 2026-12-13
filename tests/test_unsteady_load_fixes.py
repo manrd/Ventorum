@@ -307,8 +307,15 @@ def test_sealed_flap_derivatives_at_incidence(device, alpha_deg, n_chord, swept)
         assert minus.device == plus.device == device
         slopes = [(getattr(plus, c)[0] - getattr(minus, c)[0]) / (2 * step) for c in ("Cl", "Cn")]
         limits = [harmonic.k0[f"{c}_delta_aileron"] for c in ("Cl", "Cn")]
-        np.testing.assert_allclose(slopes, limits, rtol=1e-3, atol=1e-4)
-        np.testing.assert_allclose([slopes[1], limits[1]], [steady.Cn, linear.Cn], rtol=1e-3, atol=1e-4)
+        # Measured relative residuals with the default wake offset: march
+        # against harmonic 7e-5 (Cl) and 3.5e-3 (Cn); march against the
+        # steady difference 2.3e-3 (Cl) and 2.4e-3 (Cn); harmonic against
+        # the steady slope 2.3e-3 (Cl) and 5.5e-3 (Cn). Cn is small here.
+        np.testing.assert_allclose(slopes[0], limits[0], rtol=2e-4, atol=1e-6)
+        np.testing.assert_allclose(slopes[1], limits[1], rtol=5e-3, atol=1e-6)
+        np.testing.assert_allclose(slopes, [steady.Cl, steady.Cn], rtol=3.5e-3, atol=1e-6)
+        np.testing.assert_allclose(limits[0], linear.Cl, rtol=3.5e-3, atol=1e-6)
+        np.testing.assert_allclose(limits[1], linear.Cn, rtol=7e-3, atol=1e-6)
 
         # The offset alone changes the outboard roll slope by 0.2 % even
         # without a flap. Compare both moments at the horseshoe wake origin
@@ -324,8 +331,14 @@ def test_sealed_flap_derivatives_at_incidence(device, alpha_deg, n_chord, swept)
         assert minus.device == plus.device == system.device == device
         slopes = [(getattr(plus, c)[0] - getattr(minus, c)[0]) / (2 * step) for c in ("Cl", "Cn")]
         limits = [getattr(system.k0_controls["aileron"], c) for c in ("Cl", "Cn")]
-        np.testing.assert_allclose(slopes, [steady.Cl, steady.Cn], rtol=1e-3, atol=1e-4)
-        np.testing.assert_allclose(limits, [linear.Cl, linear.Cn], rtol=1e-3, atol=1e-4)
+        # Without the offset, the sealed case keeps a residual of 1.0e-3
+        # (Cl) and 9.3e-3 (Cn) for the march and 9.7e-4 and 1.25e-2 for the
+        # harmonic limit. Without the seal the Cl residual is below 1e-4.
+        # The residual grows with the vortex core radius at the seal.
+        np.testing.assert_allclose(slopes[0], steady.Cl, rtol=1.5e-3, atol=1e-6)
+        np.testing.assert_allclose(slopes[1], steady.Cn, rtol=1.2e-2, atol=1e-6)
+        np.testing.assert_allclose(limits[0], linear.Cl, rtol=1.5e-3, atol=1e-6)
+        np.testing.assert_allclose(limits[1], linear.Cn, rtol=1.6e-2, atol=1e-6)
 
 
 @pytest.mark.parametrize("height", [None, 0.7])
@@ -431,13 +444,19 @@ def test_harmonic_nonlinear_couple_on_swept_wing(device):
         harmonic = vt.dynamic_derivatives(ac, condition, settings)
         assert harmonic.device == device
         results.append([(harmonic.Cm0, harmonic.base.totals.Cm),
-                        (harmonic.k0["Cm_alpha"], vt.static_derivatives(ac, condition, settings).derivatives["Cm_alpha"]),
-                        (harmonic.k0["Cm_q"], vt.rate_derivatives(ac, condition, settings).derivatives["Cm_q"])])
+                        (harmonic.k0["Cm_alpha"], vt.static_derivatives(
+                            ac, condition, settings, alpha_step_deg=0.02).derivatives["Cm_alpha"]),
+                        (harmonic.k0["Cm_q"], vt.rate_derivatives(
+                            ac, condition, settings, step=1e-4).derivatives["Cm_q"])])
     delta = np.subtract(results[1], results[0])
-    # The wake offset and the steady finite step on the curved polar give
-    # differences of 1.23 % in the incidence slope and 0.77 % in the rate slope.
+    # Small steady steps remove the error of the curved polar. The
+    # incidence slopes then agree to 1e-4.
     np.testing.assert_allclose(delta[0, 0], delta[0, 1], rtol=2e-5, atol=1e-14)
-    np.testing.assert_allclose(delta[1:, 0], delta[1:, 1], rtol=0.013, atol=1e-14)
+    np.testing.assert_allclose(delta[1, 0], delta[1, 1], rtol=1e-3, atol=1e-14)
+    # The rate slope keeps 0.56 %. The polar slope multiplies the strip
+    # circulation, and the clean CL_q of the ring and the horseshoe
+    # solutions differs by 1.2 % on this wing. The Cm0 part agrees.
+    np.testing.assert_allclose(delta[2, 0], delta[2, 1], rtol=8e-3, atol=1e-14)
 
 
 @pytest.mark.parametrize("free", [False, True])
