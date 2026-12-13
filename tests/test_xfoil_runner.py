@@ -510,11 +510,26 @@ def test_filtered_empty_merge_raises(monkeypatch):
 def test_probe_skips_an_unsupported_xfoil_build(monkeypatch, xfoil_probe, rows):
     record = []
     monkeypatch.setattr(xfoil_runner.subprocess, "run", _make_fake_run(rows, record))
+    monkeypatch.setattr(xfoil_runner, "xfoil_version", lambda *a, **k: "XFOIL Version 6.97 (custom build)")
+    monkeypatch.delenv("VENTORUM_REQUIRE_XFOIL", raising=False)
     with pytest.raises(pytest.skip.Exception, match="unsupported XFOIL build"):
         xfoil_probe()
     assert len(record) == 1
     assert len(_aseq_rows(record[0]["input"])) == 1
     assert record[0]["timeout"] is not None
+
+
+@pytest.mark.parametrize("version,require", [("XFOIL Version 6.99", None), ("XFOIL Version 6.97", "1")])
+def test_probe_fails_on_a_supported_or_required_xfoil(monkeypatch, xfoil_probe, version, require):
+    """A missing polar from a supported build is a runner regression: the probe must not skip."""
+    monkeypatch.setattr(xfoil_runner.subprocess, "run", _make_fake_run(None, []))
+    monkeypatch.setattr(xfoil_runner, "xfoil_version", lambda *a, **k: version)
+    if require is None:
+        monkeypatch.delenv("VENTORUM_REQUIRE_XFOIL", raising=False)
+    else:
+        monkeypatch.setenv("VENTORUM_REQUIRE_XFOIL", require)
+    with pytest.raises(xfoil_runner._XfoilPolarError):
+        xfoil_probe()
 
 
 def test_probe_accepts_a_polar_and_skips_a_missing_executable(monkeypatch, xfoil_probe):

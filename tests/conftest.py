@@ -73,7 +73,12 @@ def xfoil_probe():
         except FileNotFoundError:
             pytest.skip("XFOIL executable not found")
         except xfoil_runner._XfoilPolarError:
-            pytest.skip("unsupported XFOIL build")
+            # A build the runner supports (6.99) or a machine that requires XFOIL must not skip:
+            # a missing polar there is a runner regression, not an unsupported build.
+            version = xfoil_runner.xfoil_version() or ""
+            if os.environ.get("VENTORUM_REQUIRE_XFOIL") == "1" or "6.99" in version:
+                raise
+            pytest.skip(f"unsupported XFOIL build ({version or 'unknown version'})")
 
     return probe
 
