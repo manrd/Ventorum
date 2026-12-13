@@ -164,6 +164,48 @@ where $\mathbf v_{ij}$ [1/m] is the velocity at $\mathbf P_i$ from the horseshoe
 
 With `SolverSettings.report_condition = True` (default False), the CPU solve uses the LU factorisation of `scipy.linalg.lu_factor` and estimates the 1-norm condition number $\kappa_1(A) = \|A\|_1 \|A^{-1}\|_1$ with the LAPACK routine `xGECON` (`ventorum.solvers.core.lu_solve_with_condition`). The routine uses the estimate of W. W. Hager (1984) as refined by N. J. Higham (1988): a lower bound of $\kappa_1$, normally within a factor of 3 of it. It costs a few solves with the LU factors, $O(n^2)$ against $O(n^3)$ for the factorisation. The estimate is in `SolveInfo.condition_number` and `result.details["condition_number"]`. The GPU pipelines do not give it. Thus the automatic device keeps a solve that asks for the estimate on the CPU; with the device "gpu" the value is None and a note says so. With the default the solve is `numpy.linalg.solve` and the results do not change. With the estimate, a value above $10^{10}$ (`ventorum.core.trust.CONDITION_NUMBER_WARNING`), or a value that is not finite, gives a trust warning (no penalty). The reason: the relative error of the solution of a backward-stable solve is bounded by about $\kappa u$, with $u = 1.1 \times 10^{-16}$ the unit round-off of float64 (N. J. Higham, *Accuracy and Stability of Numerical Algorithms*, 2nd ed., SIAM, 2002, chapter 7). At $\kappa = 10^{10}$ the bound is $10^{-6}$: about 10 of the 16 significant float64 digits of the circulation can be lost, and about 6 remain.
 
+## Yaw due to aileron
+
+Use the near-field moment for yaw. The [Trefftz-plane diagnostic](forces_and_moments.md#far-field-lateral-diagnostics) `Cn_trefftz` gives the first moment of the wake drag distribution. Drela (2014, sections 6.4.4 and 6.5.5 to 6.5.6) uses the surface forces for moments and the wake for total forces. Katz and Plotkin (2001, section 12.1) give the two drag sums for a single lifting line. Two effects matter when the lattice has several chordwise rows.
+
+### Side forces
+
+At zero sideslip, take $x_s$ [m] downstream along the free stream and $y$ [m] to the right. Measure both from the moment reference point. Let $D$ and $Y$ [N] be the force components along these axes. Use the dynamic pressure $q_\infty$ [Pa], reference area $S$ [m$^2$] and reference span $b$ [m]. For the vortex forces alone, the stability-axis coefficient with positive yaw to the right is
+
+```{math}
+q_\infty S b\, C_{n,s} = \sum_i y_i D_i - \sum_i x_{s,i} Y_i .
+```
+
+The wake has no chordwise arm for the second sum. The side force includes the free tip loads and the loads on the tilted bound vortices at a sealed aileron join. The chordwise control moves the trailing edge, so the wake trace also turns at the join. For a comparison of drag moments, remove the side-force moment of every segment. Keep the drag of the free legs. See Lan (1981, sections 3.2 and 3.3) for the separate contributions of streamwise vorticity and edge suction to lateral loads.
+
+### Chordwise positions of the vortices
+
+Even the first sum can differ from the moment of the wake drag. Consider a flat rectangular lattice in free air. Keep the solved panel circulations $\Gamma_j$ [m$^2$/s]. Put the vortices in the plane of the undeformed wing and align the wake with its chord. Omit the core. This gives a small-angle estimate of the drag moment.
+
+Let the bound segment of source $j$ run from $a_j$ to $b_j$ in span at $x_j$. At the bound force point $(x_i,y_i)$ put $X=x_i-x_j$, $A=y_i-a_j$, $B=y_i-b_j$ and $R(t)=\sqrt{X^2+t^2}$, all in m. The [Biot-Savart law](vortex_kernels.md#biot-savart-law) gives the vertical velocity [m/s] from the bound segment and its two semi-infinite legs. In units of $\Gamma_j/(4\pi)$ the bound term is $(B/R(B)-A/R(A))/X$. The right leg gives $(1+X/R(B))/B$. Subtract the same expression with $A$ for the left leg. Thus
+
+```{math}
+w_{ij} = \frac{\Gamma_j}{4\pi}
+\left[\frac{1}{B}-\frac{1}{A}+K_{ij}\right],
+\qquad K_{ij} = \frac{R(B)/B-R(A)/A}{X}.
+```
+
+For $X=0$ set $K_{ij}=0$. The bound segment induces no velocity on its own line. The first two terms give half the Trefftz wash. They depend only on the strip circulation after summation over the source rows. The last term changes sign when the row order reverses. The wake trace loses this information.
+
+Munk's stagger theorem concerns total induced drag. To see why the moment differs, consider two elements separated in span. For a source of width $\mathrm{d}y'$ at $y'$, the last term is $X\,\mathrm{d}y'/[(y_i-y')^2 R(y_i-y')]$ to first order in the width. Exchanging source and target reverses the corresponding drag contribution. The pair cancels in total drag. In the moment it leaves the drag contribution times $y_i-y'$. Refining the mesh retains these interactions when the chordwise loading varies along the span.
+
+The chordwise legs in this planar model are parallel to the stream. Only the bound segments give drag. For air density $\rho$ [kg/m$^3$] and strip width $\Delta y_i$ [m], segment $i$ gives $D_i=-\rho\Gamma_i\Delta y_i\sum_j w_{ij}$ [N]. Subtracting the moment of the wake drag gives the estimate for the deflected wing
+
+```{math}
+C_{n,\mathrm{drag}}-C_{n,T}
+\simeq -\frac{\rho}{4\pi q_\infty S b}
+\sum_i y_i\,\Delta y_i\,\Gamma_i\sum_j K_{ij}\Gamma_j .
+```
+
+`tests/test_leg_forces.py` checks this estimate against the difference on the deflected wing. It uses the same span station as the wash for the drag arm. On a cosine mesh this station can differ from the strip midpoint.
+
+**Trust note.** A difference between the two yaw values can persist after mesh refinement. Check the near-field yaw derivative with finer spanwise and chordwise meshes. Check the side forces separately. Agreement of total drag alone cannot establish the accuracy of the yaw derivative or the tip suction.
+
 ## Assumptions
 
 - Thin surfaces: thickness enters only through the section data. Inviscid, attached flow. The flow is incompressible unless `mach` is set (see the envelope below).
@@ -200,8 +242,10 @@ With `SolverSettings.report_condition = True` (default False), the CPU solve use
 
 - V. M. Falkner, "The calculation of aerodynamic loading on surfaces of any shape", Aeronautical Research Council, R&M 1910, 1943.
 - E. Pistolesi, "Betrachtungen über die gegenseitige Beeinflussung von Tragflügelsystemen", *Gesammelte Vorträge der Hauptversammlung 1937 der Lilienthal-Gesellschaft für Luftfahrtforschung*, 1937.
-- J. Katz and A. Plotkin, *Low-Speed Aerodynamics*, 2nd ed., Cambridge University Press, 2001, sections 5.5 and 12.1.
-- M. Drela, *Flight Vehicle Aerodynamics*, MIT Press, 2014.
+- J. Katz and A. Plotkin, [*Low-Speed Aerodynamics*](https://www.cambridge.org/core/books/lowspeed-aerodynamics/077FAF851C4582F1B7593809752C44AE), 2nd ed., Cambridge University Press, 2001, sections 5.5 and 12.1.
+- M. Drela, [*Flight Vehicle Aerodynamics*](https://mitpress.mit.edu/9780262526449/flight-vehicle-aerodynamics/), MIT Press, 2014.
+- M. M. Munk, [*The Minimum Induced Drag of Aerofoils*](https://ntrs.nasa.gov/citations/19930091456), NACA Report 121, 1923.
+- C. E. Lan, [*Calculation of Lateral-Directional Stability Derivatives of Wings by a Nonplanar Quasi-Vortex-Lattice Method*](https://ntrs.nasa.gov/citations/19830022116), NASA CR-165659, 1981, sections 3.2 and 3.3.
 - R. M. James, "On the remarkable accuracy of the vortex lattice method", *Computer Methods in Applied Mechanics and Engineering* 1, 1972, pp. 59-79.
 - C. E. Lan, "A quasi-vortex-lattice method in thin wing theory", *Journal of Aircraft* 11(9), 1974, pp. 518-527.
 - E. C. Polhamus, "A concept of the vortex lift of sharp-edge delta wings based on a leading-edge-suction analogy", NASA TN D-3767, 1966.

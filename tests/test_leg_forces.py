@@ -12,9 +12,8 @@ the near field with far-field (Trefftz-plane) values and with measured data:
 * the side force of an aileron on a flat wing: only the free tip edges give
   an in-plane force (the in-plane leak force of the shared edges gave
   CY_delta about +0.025/rad at alpha 3 deg),
-* the yawing moment of an aileron against the moment of the Trefftz-plane
-  induced drag, without the yawing moment of the side-edge force (the
-  Trefftz plane has no chordwise position),
+* the drag moment due to aileron against the Trefftz-plane drag moment
+  and the difference due to the chordwise positions of the bound vortices,
 * the side force of a dihedral wing in sideslip against the far-field force,
 * the rolling moment due to sideslip of flat unswept wings against NACA
   TN 1669 (A. Goodman and J. D. Brewer, 1948, figure 9).
@@ -57,23 +56,47 @@ def _stability_cn(res, alpha_deg, beta_deg=0.0):
 
 
 def _trefftz_yaw(res, ac, fc):
-    """Yawing moment of the Trefftz-plane induced-drag distribution (drag on the right wing: nose right)."""
+    """Return the yaw coefficient of the wake drag at zero sideslip [-]."""
     lat = res.details["lattice"]
     g = res.details["gamma"]
     strip_gamma = g.reshape(lat.n_strips, lat.n_chord).sum(axis=1)
     wd = np.asarray(res.details["wake_dir"], dtype=float)[None, :]
     _, w_n, seg_len = L.trefftz_induced_drag_batch(lat, strip_gamma[None, :], wd, np.array([fc.rho]), [None])
-    drag = -0.5 * fc.rho * strip_gamma * w_n[0] * seg_len
+    drag = -0.5 * fc.rho * strip_gamma * w_n[0] * seg_len[0]
+    y = lat.te_left[:, 1] + lat.cp_frac * (lat.te_right[:, 1] - lat.te_left[:, 1])
     q = 0.5 * fc.rho * fc.V_inf ** 2
-    return float(np.sum(lat.qc_mid[:, 1] * drag)) / (q * ac.S_ref * ac.b_ref)
+    return float((y - ac.ref_point[1]) @ drag) / (q * ac.S_ref * ac.b_ref)
 
 
-def _free_edge_loads(res, fc):
-    """Force [N] and moment [N m] (geometry axes, about the reference point) of the legs on free edges."""
+def _planar_stagger_yaw(res, fc, q_sb):
+    """Estimate the yaw coefficient from row stagger [-] with moment scale q S b [N m].
+
+    Keep the solved circulation [m^2/s]. Use the planar horseshoe of
+    J. Katz and A. Plotkin (2001), without a core. Only the part of its
+    wash [m/s] odd in the row separation [m] is absent from half the
+    Trefftz wash. See the derivation in docs/theory/vortex_lattice.md.
+    """
+    lat = res.details["lattice"]
+    g = res.details["gamma"]
+    a, b, _ = lat.geom_cache["flap_points_clean"]
+    y = lat.force_points[:, 1]
+    dx = a[:, None, 0] - a[:, 0]
+    left = y[:, None] - a[:, 1]
+    right = y[:, None] - b[:, 1]
+    numerator = np.hypot(dx, right) / right - np.hypot(dx, left) / left
+    # A bound segment induces no velocity on its own line.
+    odd = np.divide(numerator, dx, out=np.zeros_like(dx), where=dx != 0.0)
+    wash = (odd @ g) / (4.0 * np.pi)
+    drag = -fc.rho * g * (b[:, 1] - a[:, 1]) * wash
+    return float(y @ drag) / q_sb
+
+
+def _segment_forces(res, fc):
+    """Return bound and leg forces [N], leg midpoints [m] and edge kinds for the flat wing."""
     lat = res.details["lattice"]
     g = np.asarray(res.details["gamma"], dtype=float)
     n_p = lat.n_panels
-    _, _, kind = L.leg_force_rules(lat)
+    normal, scale, kind = L.leg_force_rules(lat)
     # The leg segments of the loads: two sets, or four with the hinge nodes
     # of a chordwise control (see L.leg_segments).
     start, end = L.leg_segments(lat)
@@ -84,36 +107,14 @@ def _free_edge_loads(res, fc):
     wd = np.asarray(res.details["wake_dir"], dtype=float)
     swap = [0, 2, 1] if n_sets == 2 else [0, 2, 1, 4, 3]
     L._near_field_velocity(lat, g, fc, res.details["ground"], wd, pts, swap, True, vel)
-    v_leg = fc.V_inf * freestream_direction(fc.alpha, fc.beta) + np.vstack(vel[1:])
-    seg = end - start
-    free = kind == L.LEG_FREE
-    f = fc.rho * np.concatenate([g] * n_sets)[free, None] * np.cross(v_leg[free], seg[free])
-    rp = res.details["ref_point"]
-    rp = np.zeros(3) if rp is None else rp
-    return f.sum(axis=0), np.cross(mid[free] - rp, f).sum(axis=0)
-
-
-def _shared_leg_and_bound_forces(res, fc):
-    """Force [N] of the shared-edge legs (tangential rule) and of the bound vortices."""
-    lat = res.details["lattice"]
-    g = np.asarray(res.details["gamma"], dtype=float)
-    n_p = lat.n_panels
-    normal, scale, kind = L.leg_force_rules(lat)
-    start, end = L.leg_segments(lat)
-    n_sets = start.shape[0] // n_p
-    pts = [lat.force_points] + list((0.5 * (start + end)).reshape(n_sets, n_p, 3))
-    vel = [np.empty((n_p, 3)) for _ in pts]
-    swap = [0, 2, 1] if n_sets == 2 else [0, 2, 1, 4, 3]
-    L._near_field_velocity(lat, g, fc, res.details["ground"], np.asarray(res.details["wake_dir"], dtype=float),
-                           pts, swap, True, vel)
     onset = fc.V_inf * freestream_direction(fc.alpha, fc.beta)
     v_leg = onset + np.vstack(vel[1:])
-    v_leg = v_leg - np.sum(v_leg * normal, axis=1)[:, None] * normal
+    assert np.all(scale[kind == L.LEG_FREE] == 1.0)
     shared = kind == L.LEG_SHARED
-    f_leg = fc.rho * (np.concatenate([g] * n_sets) * scale)[shared, None] * np.cross(v_leg[shared],
-                                                                                     (end - start)[shared])
+    v_leg[shared] -= np.sum(v_leg[shared] * normal[shared], axis=1)[:, None] * normal[shared]
+    f_leg = fc.rho * (np.tile(g, n_sets) * scale)[:, None] * np.cross(v_leg, end - start)
     f_bound = fc.rho * g[:, None] * np.cross(onset + vel[0], lat.b - lat.a)
-    return f_leg.sum(axis=0), f_bound.sum(axis=0)
+    return f_bound, f_leg, mid, kind
 
 
 def test_aileron_side_force_on_a_flat_wing_comes_from_the_free_edges():
@@ -129,11 +130,13 @@ def test_aileron_side_force_on_a_flat_wing_comes_from_the_free_edges():
     for delta in (2.0, -2.0):
         ac = _wing(aileron_deg=delta)
         res, fc = _solve(ac, alpha_deg=3.0)
-        f_free, _ = _free_edge_loads(res, fc)
+        bound, legs, _, kind = _segment_forces(res, fc)
+        f_free = legs[kind == L.LEG_FREE].sum(axis=0)
         side = np.cross(lift_direction(fc.alpha), freestream_direction(fc.alpha, fc.beta))
         cy_free = float(f_free @ side) / (0.5 * fc.rho * fc.V_inf ** 2 * ac.S_ref)
         assert abs(cy_free) > 1e-6
-        f_shared, f_bound = _shared_leg_and_bound_forces(res, fc)
+        f_shared = legs[kind == L.LEG_SHARED].sum(axis=0)
+        f_bound = bound.sum(axis=0)
         q = 0.5 * fc.rho * fc.V_inf ** 2 * ac.S_ref
         assert abs(float(f_shared @ side) / q) <= 1e-12 * abs(cy_free)
         assert res.totals.CY == pytest.approx(cy_free + float(f_bound @ side) / q, rel=1e-9, abs=1e-14)
@@ -141,36 +144,53 @@ def test_aileron_side_force_on_a_flat_wing_comes_from_the_free_edges():
     assert cy[2.0] == pytest.approx(-cy[-2.0], rel=1e-9)
 
 
-def test_aileron_yaw_agrees_with_the_trefftz_plane():
-    """Regression: the yawing moment due to aileron (stability axes) is within 5 % of the Trefftz value
-    (it was 13 % low with the full velocity on all legs).
+def test_aileron_trefftz_yaw_uses_the_wake_evaluation_point():
+    """Check the test reference against the reported moment on nonuniform strips."""
+    ac = _wing(aileron_deg=2.0)
+    res, fc = _solve(ac, alpha_deg=3.0, n_panels=24, n_chord=8)
+    assert res.totals.CY_farfield > 0.0  # The deflected trailing edge has a side join.
+    assert _trefftz_yaw(res, ac, fc) == pytest.approx(res.totals.Cn_trefftz, rel=1e-12, abs=1e-14)
 
-    The yawing moment of the side-edge force of the free tip edges is taken
-    out of the near field: the Trefftz plane has no chordwise position, so
-    it cannot contain the yaw of a side force ahead of or behind the
-    reference point.
+
+def test_aileron_yaw_agrees_with_the_trefftz_plane():
+    """Compare the two drag moments and predict their difference from the chordwise loading.
+
+    The 5 % bound applies to the drag moments on this wing. The Trefftz
+    plane has no chordwise arm for the side forces on the free legs or
+    the tilted bound vortices at the join. Keep the drag on all legs.
     """
     alpha = 3.0
-    near, far = [], []
+    near, far, stagger = [], [], []
     for delta in (2.0, -2.0):
         ac = _wing(aileron_deg=delta)
         res, fc = _solve(ac, alpha, n_panels=24, n_chord=8)
-        _, m_free = _free_edge_loads(res, fc)
+        lat = res.details["lattice"]
+        bound, legs, mid, kind = _segment_forces(res, fc)
+        free = kind == L.LEG_FREE
+        m_free = np.cross(mid[free] - ac.ref_point, legs[free]).sum(axis=0)
         q_sb = 0.5 * fc.rho * fc.V_inf ** 2 * ac.S_ref * ac.b_ref
         cn_free = float(transform_moments(-m_free[0] / q_sb, 0.0, -m_free[2] / q_sb, np.radians(alpha), 0.0,
                                           "stability", b_ref=float(res.b_ref), c_ref=float(res.c_ref))["Cn"])
-        # No independent reference of the yaw of the side-edge force exists
-        # here: the Trefftz-plane trace of a flat wing with a deflected
-        # aileron is flat (CY_farfield = 0), and no measured value of this
-        # case is available. The check is only that this part is small
-        # against the near-field yaw (below 10 %).
+        # Bound the full tip moment separately. There is no measured tip load here.
         assert abs(cn_free) < 0.1 * abs(_stability_cn(res, alpha))
-        near.append(_stability_cn(res, alpha) - cn_free)
+        arm = np.vstack([lat.force_points, mid]) - ac.ref_point
+        force = np.vstack([bound, legs])
+        d = freestream_direction(fc.alpha, fc.beta)
+        cn_side = -(arm @ d) @ force[:, 1] / q_sb
+        cn_drag = arm[:, 1] @ (force @ d) / q_sb
+        assert _stability_cn(res, alpha) == pytest.approx(cn_drag + cn_side, rel=1e-12, abs=1e-14)
+        near.append(_stability_cn(res, alpha) - cn_side)
         far.append(_trefftz_yaw(res, ac, fc))
+        stagger.append(_planar_stagger_yaw(res, fc, q_sb))
     cn_near = (near[0] - near[1]) / np.radians(4.0)
     cn_far = (far[0] - far[1]) / np.radians(4.0)
     assert cn_far > 0.0  # adverse yaw: the wing with the trailing edge down has more induced drag
     assert cn_near == pytest.approx(cn_far, rel=0.05)
+    # The planar estimate omits core and finite-angle effects. Check the
+    # error relative to the difference itself, not to the full moment.
+    cn_stagger = (stagger[0] - stagger[1]) / np.radians(4.0)
+    assert cn_stagger < 0.0
+    assert cn_near - cn_far == pytest.approx(cn_stagger, rel=0.01)
 
 
 def test_dihedral_wing_side_force_agrees_with_the_far_field():
