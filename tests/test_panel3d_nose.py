@@ -222,3 +222,22 @@ def test_swept_nose_gpu(precision, tol, ns, nc, h):
         ref = np.asarray(getattr(cpu, name))
         assert np.max(np.abs(getattr(cuda, name) - ref)) <= max(1e-14, tol * np.max(np.abs(ref))), name
     np.testing.assert_allclose(cuda.cp[_root(mesh)], cpu.cp[_root(mesh)], rtol=0., atol=tol)
+
+
+@pytest.mark.gpu
+def test_swept_nose_float32_gradient_uses_refined_doublets():
+    """Differentiate the refined float64 doublets, not their float32 rounding.
+
+    On this mesh the Cp error is about 2e-7 with the float64 sum and about
+    1.1e-6 with the rounded doublets (GTX 1660 SUPER).
+    """
+    torch = pytest.importorskip("torch")
+    from ventorum import gpu
+
+    if not torch.cuda.is_available() or not gpu.has_kernels("panel3d"):
+        pytest.skip("The CUDA panel kernels are not available.")
+    mesh = _mesh(21, ns=6, nc=16)
+    cond = FlightCondition(V_inf=30., alpha=np.radians(10.), h=1.0)
+    cpu = PanelSolver(mesh, backend="numpy", far_ratio=np.inf).solve(cond)
+    cuda = PanelSolver(mesh, backend="gpu", dtype=torch.float32, far_ratio=np.inf).solve(cond)
+    assert np.max(np.abs(cuda.cp - cpu.cp)) <= 5e-7 * np.max(np.abs(cpu.cp))

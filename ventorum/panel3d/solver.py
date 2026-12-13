@@ -922,7 +922,14 @@ class PanelSolver:
         return scipy.linalg.lu_solve(lu_info, rhs)
 
     def _solve_host(self, cfg: _Configuration, parity: str, rhs: np.ndarray) -> np.ndarray:
-        """Solve one stored system for host right-hand sides; return float64 numpy."""
+        """Solve one stored system for host right-hand sides; return float64 numpy.
+
+        The pressure Kutta uses this solve for the strip sensitivities.
+        On the float32 GPU path, apply one step of Carson and Higham
+        (2018), Algorithm 1.1, as for the unit solutions (see
+        :meth:`_unit_solutions`). The residual uses the original float64
+        system and the update stays in float64.
+        """
         lu_info = cfg.systems[parity]
         if self.backend != "gpu":
             if isinstance(lu_info[0], np.ndarray):
@@ -930,16 +937,42 @@ class PanelSolver:
             return self._lu_solve(lu_info, rhs)
         import torch
 
-        rhs_t = torch.as_tensor(
+        b64 = torch.as_tensor(
             np.ascontiguousarray(rhs, dtype=np.float64),
-            dtype=self._gpu_dtype,
+            dtype=torch.float64,
             device=self._gpu_device,
         )
-        squeeze = rhs_t.ndim == 1
+        squeeze = b64.ndim == 1
         if squeeze:
-            rhs_t = rhs_t.reshape(-1, 1)
-        sol = self._lu_solve(lu_info, rhs_t).to(torch.float64).cpu().numpy()
+            b64 = b64.reshape(-1, 1)
+        sol = self._lu_solve(lu_info, b64.to(self._gpu_dtype))
+        if self._float32_gpu:
+            image, image_m = self._ground_images(cfg)
+            # The defect takes the source sums R of b = -R.
+            residual = self._unit_defect(cfg, parity, -b64, sol, image, image_m)
+            correction = self._lu_solve(lu_info, residual.to(self._gpu_dtype))
+            sol = sol.to(torch.float64) + correction.to(torch.float64)
+        sol = sol.to(torch.float64).cpu().numpy()
         return sol.reshape(-1) if squeeze else sol
+
+    def _ground_images(self, cfg: _Configuration) -> tuple:
+        """Return the ground image panels of the body and of its mirror.
+
+        Returns
+        -------
+        tuple
+            ``(image, image_m)``: panel corners with shape (N, 4, 3) in m,
+            or None. Free air gives ``(None, None)``. A full mesh gives
+            ``image_m = None``.
+        """
+        if cfg.ground is None:
+            return None, None
+        normal, offset = cfg.ground
+        image = reflect_panels_plane(self.body_verts, normal, offset)
+        image_m = (
+            reflect_panels_plane(self._body_verts_m, normal, offset) if self.mesh.half else None
+        )
+        return image, image_m
 
     def _matrices(
         self, collocation: np.ndarray, panels: np.ndarray
@@ -1755,13 +1788,7 @@ class PanelSolver:
         self._check_gpu_memory(half, in_ground, len(missing), body_cached)
         has_wake = len(cfg.wake.panels) > 0
         self._config_strips(cfg)
-        image = image_m = None
-        if in_ground:
-            normal, offset = cfg.ground
-            image = reflect_panels_plane(self.body_verts, normal, offset)
-            image_m = (
-                reflect_panels_plane(self._body_verts_m, normal, offset) if half else None
-            )
+        image, image_m = self._ground_images(cfg)
 
         if cfg.unit_mu is None:
             cfg.unit_mu = np.zeros((n_panels, 6), dtype=np.float64)
@@ -1852,7 +1879,7 @@ class PanelSolver:
         return self._gpu_dtype == torch.float32
 
     def _unit_defect(self, cfg, parity, rhs, x, image=None, image_m=None):
-        """Return the float64 residual vectors of the unit solutions on the device.
+        """Return the float64 residual vectors of solutions of one system on the device.
 
         The float32 GPU path rounds the system matrix to float32 before
         the LU factorization. Each call evaluates the original float64
@@ -1861,8 +1888,9 @@ class PanelSolver:
         accumulates ``A64 x`` in float64 without storing ``A64``. The
         system is ``A64 = C_body + sign * C_mirror`` (+ the ground image
         pair) + the fold of the float64 wake strips on the trailing-edge
-        columns. The correction and the final check each need one pass
-        per panel set. Both reuse the source sums and the factorization.
+        columns. Each call needs one pass per panel set. It reuses the
+        right-hand sides and does no factorization. The unit solutions
+        and the strip sensitivities of the pressure Kutta use it.
 
         Parameters
         ----------
@@ -1871,10 +1899,11 @@ class PanelSolver:
         parity : str
             ``"full"``, ``"sym"`` or ``"asym"``.
         rhs : torch.Tensor
-            Float64 source sums ``R`` with shape (N, K) in m^2/s per unit
-            onset; the right-hand sides are ``b = -R``.
+            Float64 sums ``R`` with shape (N, K); the right-hand sides are
+            ``b = -R``. Unit onsets give source sums in m^2/s per unit
+            onset. Strip sensitivities give strip influences [-].
         x : torch.Tensor
-            Unit solutions with shape (N, K) in m^2/s per unit onset.
+            Solutions with shape (N, K) in the units of ``R``.
         image, image_m : numpy.ndarray or None
             Ground image panels of the body and of its mirror with shape
             (N, 4, 3) in m, or None in free air.
@@ -1882,7 +1911,7 @@ class PanelSolver:
         Returns
         -------
         torch.Tensor
-            ``b - A64 x`` with shape (N, K) in m^2/s per unit onset.
+            ``b - A64 x`` with shape (N, K) in the units of ``R``.
         """
         import torch
 

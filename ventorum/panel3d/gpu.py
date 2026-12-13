@@ -669,7 +669,8 @@ def doublet_pair_matvec_device(
     sign : float
         Factor of the second panel set [-] (+1 or -1).
     x : torch.Tensor
-        Doublet strengths with shape (M, K) in m^2/s on the device.
+        Doublet strengths with shape (M, K) or (M,) in m^2/s on the
+        device. K can be any column count.
     device : optional
         CUDA device. None selects the current CUDA device.
     far_ratio : float, default=5.0
@@ -686,7 +687,9 @@ def doublet_pair_matvec_device(
     dev = resolve_device(device)
     n_targets = int(np.asarray(points).shape[0])
     n_sources = int(np.asarray(panels_a).shape[0])
-    need = min(kmod.BLOCK_BYTES, 8 * n_targets * n_sources) + 8 * n_targets * N_ONSETS
+    # The product and the float64 copy of x have K columns each (any K).
+    n_cols = 1 if x.ndim == 1 else int(x.shape[1])
+    need = min(kmod.BLOCK_BYTES, 8 * n_targets * n_sources) + 8 * (n_targets + n_sources) * n_cols
     free = free_device_bytes(dev)
     if need > free:
         raise MemoryError(
