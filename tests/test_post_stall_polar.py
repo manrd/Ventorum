@@ -1,0 +1,255 @@
+"""Check section polar completion and its use at the solved strip angles."""
+
+import copy
+import pickle
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+from test_alpha_correction import make_rectangular_wing
+from ventorum.aero.polar_table import PolarTable
+from ventorum.aero.polars import blend_tabulated, complete_post_stall
+from ventorum.core.datatypes import FlightCondition, LinearAirfoil, SolverSettings, SpanwiseResult, TabulatedAirfoil, _LiftLookup
+from ventorum.core.trust import evaluate_aerodynamic_trust, polar_limits, polar_stats
+from ventorum.viscous.alpha_correction import solve_viscous
+
+
+def _section():
+    deg = np.array([-12., -8., -4., 0., 4., 8., 12., 14.])
+    cl = np.array([-0.91, -0.72, -0.32, 0.08, 0.48, 0.88, 1.21, 1.26])
+    return TabulatedAirfoil(name="section", alpha=np.radians(deg), Cl_data=cl,
+                            Cd_data=0.01 + 0.02 * cl**2, Cm_data=-0.04 + 0.005 * cl, Re=7e5)
+
+
+def _complete(polar, **options):
+    return complete_post_stall(polar, aspect_ratio=8., blend_deg=6., **options)
+
+
+@pytest.mark.parametrize("ar,override,drag", [(8., None, 1.254), (70., None, 2.01), (8., 1.85, 1.85)])
+def test_viterna_and_rayleigh_on_both_sides(ar, override, drag):
+    base = _section()
+    p = complete_post_stall(base, aspect_ratio=ar, blend_deg=6., cd_max=override)
+    assert p.Re == base.Re
+    assert p.alpha[0] == -np.pi / 2 and p.alpha[-1] == np.pi / 2
+    assert np.all(np.diff(p.alpha) > 0)
+    assert np.all(p.Cd_data >= 0)
+    for s, k in [(-1, 0), (1, -1)]:
+        a = s * np.pi / 2
+        assert p.Cl(a) == pytest.approx(0., abs=1e-14)
+        assert p.Cd(a) == pytest.approx(drag, abs=1e-14)
+        assert p.Cm(a) == pytest.approx(-s * drag / 4, abs=1e-14)
+        # Evaluate the published equations with signed angles.
+        start = base.alpha[k]
+        b = (base.Cd_data[k] - drag * np.sin(start)**2) / np.cos(start)
+        c = (base.Cl_data[k] - drag / 2 * np.sin(2 * start)) * np.sin(start) / np.cos(start)**2
+        a = s * np.radians([30., 45., 75.])
+        cl = drag / 2 * np.sin(2 * a) + c * np.cos(a)**2 / np.sin(a)
+        cd = drag * np.sin(a)**2 + b * np.cos(a)
+        cp = 0.5 - 0.75 * np.cos(a) / (4 + np.pi * np.abs(np.sin(a)))
+        cm = (0.25 - cp) * (cl * np.cos(a) + cd * np.sin(a))
+        for f, expected in [(p.Cl, cl), (p.Cd, cd), (p.Cm, cm)]:
+            np.testing.assert_allclose(f(a), expected, rtol=1e-12, atol=1e-14)
+
+
+def test_kirchhoff_weight_and_c1_at_each_join():
+    def slope(fun, a, h):
+        # One-sided differences, exact to round-off on each cubic.
+        return (-11 * fun(a) + 18 * fun(a + h) - 9 * fun(a + 2*h) + 2 * fun(a + 3*h)) / (6*h)
+
+    base = _section()
+    p = _complete(base)
+    deep = complete_post_stall(base, aspect_ratio=8., blend_deg=2.)
+    for s, k in [(-1, 0), (1, -1)]:
+        start = base.alpha[k]
+        middle = start + s * np.radians(3.)
+        normal = base.Cl_data[k] * np.cos(start) + base.Cd_data[k] * np.sin(start)
+        ratio = normal / (base.a0 * (start - base.alpha_L0))
+        root = 2 * np.sqrt(ratio) - 1
+        assert 0 < root < 1
+        weight = ((1 + root / 2)**2 - 1) / ((1 + root)**2 - 1)
+        for field in ("Cl", "Cd", "Cm"):
+            fun = getattr(p, field)
+            ref = getattr(deep, field)(middle)
+            assert fun(middle) == pytest.approx(weight * fun(start) + (1 - weight) * ref, abs=1e-13)
+            for a in (start, start + s * np.radians(6.)):
+                assert slope(fun, a, 0.001) == pytest.approx(slope(fun, a, -0.001), abs=1e-10)
+                if field == "Cl":
+                    assert p.Cl_slope(a) == pytest.approx(slope(fun, a, 0.001), abs=1e-10)
+
+
+def test_source_knots_gaps_and_provenance_survive_copies():
+    base = _section()
+    cl, cd, cm = (v.copy() for v in base.tables()[1:])
+    cl[2] = np.nan
+    table = PolarTable([base.Re], [0.], np.degrees(base.alpha[::-1]),
+                       *[v[None, None, ::-1] for v in (cl, cd, cm)], source_info={"source": "test"},
+                       Cl_circulation=(1.02 * cl)[None, None, ::-1])
+    row = table.at(base.Re, 0.)
+    p = _complete(row)
+    assert table.last_dropped == 1 and row.has_gaps and np.isnan(table.Cl).sum() == 1
+    for q in (p, copy.deepcopy(p), pickle.loads(pickle.dumps(p)), replace(p, name="copy")):
+        assert q.completed.dtype == bool
+        np.testing.assert_array_equal(q.completed, (q.alpha < row.alpha.min()) | (q.alpha > row.alpha.max()))
+        assert "Viterna" in q.completion_source and row.name in q.completion_source
+        assert "Kirchhoff" in q.completion_model[np.searchsorted(q.alpha, np.radians(16.))]
+        assert "Viterna" in q.completion_model[0] and "Kirchhoff" not in q.completion_model[0]
+        for before, after in zip(row.tables(), q.tables()):
+            np.testing.assert_array_equal(before, after[~q.completed])
+        np.testing.assert_array_equal(q.Cl_circulation_data[~q.completed], row._prepared_circulation)
+        assert q.in_gap(np.radians(-4.)) and q.gap_mask.sum() == 1
+        lookup = _LiftLookup([q, q], [True, False])
+        assert lookup.handled.all()
+        a = np.radians([16.2, -25.3])
+        lift, slope = lookup(a)
+        np.testing.assert_array_equal(lift, [q.Cl_circulation(a[0]), q.Cl(a[1])])
+        np.testing.assert_array_equal(slope, [q.Cl_circulation_slope(a[0]), q.Cl_slope(a[1])])
+        assert q.Cl_circulation(a[0]) != q.Cl(a[0])
+        assert abs(q.Cl_circulation(np.pi / 2)) < 1e-14
+
+
+def test_blend_marks_only_the_contributing_completion():
+    p = _complete(_section())
+    other = _section()
+    other.alpha = other.alpha * 1.5
+    q = _complete(other)
+    mixed = blend_tabulated(p, q, 0.5)
+    np.testing.assert_array_equal(mixed.completed, (mixed.alpha < np.radians(-12.)) | (mixed.alpha > np.radians(14.)))
+    right = blend_tabulated(p, q, 1.)
+    np.testing.assert_array_equal(right.completed, (right.alpha < other.alpha[0]) | (right.alpha > other.alpha[-1]))
+    assert not np.shares_memory(p.clone().completion_model, p.completion_model)
+    with pytest.warns(RuntimeWarning, match="different alpha ranges"):
+        tail = blend_tabulated(p, replace(other, alpha=other.alpha + 0.8), 0.25)
+    assert tail.completed.all()
+    assert np.isfinite(tail.a0)
+    assert polar_stats(polar_limits([tail]), np.array([0.]), np.array([0.8]))["completion_mask"].all()
+
+
+def test_missing_and_constant_moment():
+    base = _section()
+    p = _complete(replace(base, Cm_data=None))
+    assert p.Cm_data is None and p.Cm(0.7) == 0.
+    q = _complete(replace(base, Cm_data=-0.02))
+    np.testing.assert_array_equal(q.Cm_data[~q.completed], -0.02)
+    assert q.Cm(0.7) < -0.02
+
+
+def test_sparse_input_fit_excludes_completed_angles():
+    a = np.radians([-10., 0., 11.])
+    base = TabulatedAirfoil(alpha=a, Cl_data=0.08 + 5.1 * a, Cd_data=[0.02, 0.01, 0.03])
+    for p in (_complete(base), _complete(base).clone()):
+        assert p.a0 == base.a0
+        assert p.alpha_L0 == base.alpha_L0
+
+
+@pytest.mark.parametrize("overrides", [{"aspect_ratio": 0.}, {"aspect_ratio": np.inf}, {"blend_deg": -1.},
+                                        {"blend_deg": 90.}, {"blend_deg": 1e-20}, {"cd_max": np.nan}, {"cd_max": 0.}])
+def test_invalid_completion_inputs(overrides):
+    with pytest.raises(ValueError):
+        complete_post_stall(_section(), **{"aspect_ratio": 8., "blend_deg": 6., **overrides})
+
+
+def test_reject_invalid_tables():
+    base = _section()
+    for bad in (replace(base, alpha=base.alpha + 0.4), replace(base, Cl_data=-base.Cl_data),
+                replace(base, Cd_data=-base.Cd_data),
+                replace(base, gap_mask=[True]), _complete(base)):
+        with pytest.raises(ValueError):
+            _complete(bad)
+
+
+def _solve(polar, model, angle):
+    return solve_viscous(make_rectangular_wing(), FlightCondition(V_inf=30., alpha=np.radians(angle)),
+                         SolverSettings(n_panels=10, n_chord=4, spacing="cosine"), polar,
+                         model=model, tol=1e-10)
+
+
+@pytest.mark.parametrize("model", ["vlm", "llt"])
+def test_off_keeps_the_fixed_table_and_the_wing_bits(model):
+    raw = _section()
+    before = _solve(raw, model, 23.)
+    completed = _complete(raw)
+    after = _solve(raw, model, 23.)
+    assert before.converged and after.converged and before.details["outside_table_strips"].any()
+    assert "polar_completion" not in after.totals.trust.factors
+    assert before.totals.to_dict() == after.totals.to_dict()
+    np.testing.assert_array_equal(before.residual_history, after.residual_history)
+    for name in ("alpha_eff", "gamma", "delta", "outside_table_strips"):
+        np.testing.assert_array_equal(before.details[name], after.details[name])
+    for x, y in zip(raw.tables(), _section().tables()):
+        np.testing.assert_array_equal(x, y)
+    inside = _solve(completed, model, 4.)
+    assert inside.converged and "polar_completion" not in inside.totals.trust.factors
+
+
+@pytest.mark.parametrize("model", ["vlm", "llt"])
+def test_v1_past_stall_uses_final_span_and_absolute_lift(model):
+    raw = _section()
+    p = _complete(raw)
+    result = _solve(p, model, 26.)
+    assert result.converged and not result.details["outside_table_strips"].any()
+    angles = result.details["alpha_eff"]
+    flags = (angles > raw.alpha[-1]) | (angles < raw.alpha[0])
+    assert flags.any() and not flags.all()
+    width = result.details["lattice"].width
+    lift = width * np.abs(result.spanwise[0].local_lift)
+    span_part = width[flags].sum() / width.sum()
+    lift_part = lift[flags].sum() / lift.sum()
+    trust = result.totals.trust
+    assert trust.factors["polar_completion"] == pytest.approx(0.30 * max(span_part, lift_part))
+    assert trust.factors["polar_range"] == 0.
+    assert any("Viterna" in w and f"{span_part:.3%}" in w and f"{lift_part:.3%}" in w for w in trust.warnings)
+    np.testing.assert_allclose(result.spanwise[0].Cd_profile, p.Cd(angles), atol=1e-13, rtol=1e-12)
+
+
+def test_first_interval_endpoints_mixed_strips_and_hold():
+    p = _complete(_section())
+    limits = polar_limits([p, LinearAirfoil(), p, p])
+
+    def trust(angles):
+        stats = polar_stats(limits, np.zeros(4), np.radians(angles))
+        return evaluate_aerodynamic_trust(8., polar=stats, solver_type="viscous_vlm")
+
+    assert "polar_completion" not in trust([-12, 20, 14, 0]).factors
+    assert trust([-12.01, 20, 14, 0]).factors["polar_completion"] == pytest.approx(0.075)
+    both = trust([-12.01, 20, 14.01, 91])
+    assert both.factors["polar_completion"] == pytest.approx(0.225)
+    assert both.factors["polar_range"] == 0.30
+
+
+def test_trust_with_centres_only_and_zero_load():
+    p = _complete(_section())
+    stats = polar_stats(polar_limits([p] * 4), np.zeros(4), np.radians([15., 0., 0., 0.]))
+    sections = [SpanwiseResult(y=np.array(y), Cl=np.zeros(2), local_lift=np.zeros(2))
+                for y in ([0., 2.], [1., 1.])]
+    result = evaluate_aerodynamic_trust(8., polar=stats, spanwise_list=sections, solver_type="viscous_panel3d")
+    assert result.factors["polar_completion"] == pytest.approx(0.30 * 2 / 6)
+    assert any("0.000% of absolute lift" in msg for msg in result.warnings)
+    assert any("estimated" in msg for msg in result.warnings)
+    # Fourier uses its linear fit. The drag and moment reads stay at zero lift.
+    assert "polar_completion" not in evaluate_aerodynamic_trust(8., polar=stats, solver_type="fourier").factors
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("model", ["vlm", "llt"])
+def test_gpu_completed_polar(monkeypatch, model):
+    from ventorum.aero import vortex
+
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available.")
+    monkeypatch.setenv("VENTORUM_TORCH_DEVICE", "cuda")
+    saved = vortex._kernel_backend
+    p = _complete(_section())
+    try:
+        vortex.set_kernel_backend("numpy")
+        cpu = _solve(p, model, 26.)
+        vortex.set_kernel_backend("torch")
+        gpu = _solve(p, model, 26.)
+        assert cpu.converged and gpu.converged
+        assert gpu.totals.trust.factors["polar_completion"] == pytest.approx(
+            cpu.totals.trust.factors["polar_completion"], rel=1e-12, abs=1e-14)
+        for name in ("CL", "CDi", "CDp", "Cm"):
+            assert getattr(gpu.totals, name) == pytest.approx(getattr(cpu.totals, name), rel=1e-12, abs=1e-14)
+    finally:
+        vortex.set_kernel_backend(saved)

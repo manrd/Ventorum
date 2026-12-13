@@ -438,6 +438,105 @@ It is reported as `totals.CDp`, apart from the induced drag `totals.CDi` (Trefft
 - A single `TabulatedAirfoil` or `LinearAirfoil`: used on every strip, with the Glauert flap shift on a deflected strip.
 - A dict: maps a strip index, a surface name, a section airfoil name or `"default"` to one of the polars above. A key that matches none of them (for example a misspelt surface name) raises a `ValueError` that lists the valid keys. A strip without an entry uses the airfoil of its wing section; the result then has a trust note (and the lattice paths a `RuntimeWarning`).
 
+### Optional post-stall completion
+
+Use `ventorum.aero.polars.complete_post_stall` on a single section
+table. This operation is off by default. It builds a fixed table and
+keeps the sorted input knots and the original gap mask. The two end
+points must be near stall. The method does not find stall or solve a
+separated boundary layer.
+
+**Deep stall.** L. A. Viterna and R. D. Corrigan give the
+[post-stall force model](https://ntrs.nasa.gov/citations/19830010962)
+in NASA CP-2230 (1982). See also
+[O. Yilmaz (2022), Eqs. 14 to 18](https://doi.org/10.1177/09544062221110396)
+for the aspect-ratio rule. The drag coefficient at normal incidence is
+
+$$D=1.11+0.018\min(AR,50).$$
+
+Here $AR$ is the supplied aspect ratio [-]. The finite blade correlation
+is an estimate for a wing. A measured `cd_max` [-] replaces $D$.
+The original model ends at 90 deg. It gives no reverse-flow branch.
+
+Apply the equations separately at the negative and positive ends.
+Let $\sigma$ be the sign of the angle, $a=|\alpha|$ [rad] and
+$a_s=|\alpha_s|$ [rad] at the last input point on this side. Use the
+signed input lift $C_{l,s}$ and the input drag $C_{d,s}$. Then
+
+$$
+\begin{aligned}
+A &= (C_{l,s}-\sigma D\sin a_s\cos a_s)\sin a_s/\cos^2 a_s,\\
+B &= (C_{d,s}-D\sin^2 a_s)/\cos a_s,\\
+C_{l,V} &= \sigma D\sin a\cos a + A\cos^2 a/\sin a,\\
+C_{d,V} &= D\sin^2 a+B\cos a .
+\end{aligned}
+$$
+
+For a separate circulation lift, repeat the lift equation with the
+circulation lift at the same end. This use of the equation is an
+estimate. It does not model the influence of a wall on separated flow.
+
+**Moment.** Use the centre of pressure of an inclined plate with free
+streamlines from [Lord Rayleigh (1876)](https://doi.org/10.1080/14786447608639132).
+Apply the normal force of the Viterna and Corrigan model at this point.
+The moment about the quarter chord is positive nose up.
+
+$$
+\begin{aligned}
+x_p/c &= \frac12-\frac{3\cos a}{4(4+\pi\sin a)},\\
+C_{m,V} &= (1/4-x_p/c)(C_{l,V}\cos a+\sigma C_{d,V}\sin a).
+\end{aligned}
+$$
+
+At 90 deg the resultant acts at mid-chord. Without input moment data,
+the table keeps `Cm_data=None`. The ordinary section lookup then gives
+zero. Do not infer a torsion load from that value.
+
+**Transition.** B. Thwaites, *Incompressible Aerodynamics* (1960), and
+[J. G. Leishman and T. S. Beddoes (1989)](https://doi.org/10.4050/JAHS.34.3.3)
+relate the static normal force to a separation location $f$ in chord
+fractions. Here $f=1$ means attached flow and $f=0$ means full
+separation. The Kirchhoff multiplier is $K(f)=(1+\sqrt f)^2/4$.
+Approximate the attached normal-force slope by the linear lift slope
+$a_0$ [1/rad] of the input. Invert the relation at the matching point.
+
+$$
+C_{n,s}=C_{l,s}\cos a_s+\sigma C_{d,s}\sin a_s,\qquad
+r=\sqrt{f_s}=2\sqrt{\operatorname{clip}\left(
+\frac{C_{n,s}}{a_0(\alpha_s-\alpha_{L0})},1/4,1\right)}-1 .
+$$
+
+Ventorum uses this static relation as a blend. The transition width
+$\Delta$ [rad] is `blend_deg` converted to radians. Set
+$t=\operatorname{clip}((a-a_s)/\Delta,0,1)$, $h=(1-t)^2(1+2t)$ and
+$\sqrt f=rh$. Normalise the part of $K$ above full separation.
+For each coefficient $C$ use
+
+$$
+w=\frac{K(f)-K(0)}{K(f_s)-K(0)}=\frac{h(2+rh)}{2+r},\qquad
+C=wC_s+(1-w)C_V .
+$$
+
+The last form also gives the limit $w=h$ at $r=0$. This interpolation
+is a Ventorum choice. It uses no dynamic stall terms. The added points
+include the end of each transition and both normal incidences. Their
+spacing is at most 0.5 deg. A single shape-preserving cubic interpolant
+(PCHIP) per coefficient makes the lookup $C^1$ at both joins and at
+every interior knot. The slope can change in the last original interval.
+The held value beyond each outer limit is only $C^0$ at the limit.
+
+**Trust.** An exact end point of the input counts as input. The first
+interval past it already uses the model. A blend counts each component
+with positive weight. For each solution branch use the final angles,
+including the final iterate of a failed solve. The `polar_completion`
+penalty is $0.30\max(F_b,F_L)$ with the fractions of span and absolute
+lift defined below. This is an uncalibrated cap rule. It is separate
+from stall, gaps and a hold beyond 90 deg. The V1 lattice uses the
+strip widths. If a result supplies only strip centres, the note marks
+the shares as estimates. The estimate uses the spacing of the centres
+on each surface, with equal weights for coincident centres. The
+Fourier solver reads drag and moment at zero lift.
+
 ### Coverage of the section angles
 
 The load falls towards zero at a free tip. A section table can stop at
