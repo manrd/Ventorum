@@ -49,7 +49,8 @@ ALPHA = np.radians(3.0)
 # CL, CD_pressure and Cm include the inverse-distance fit at the trailing
 # edge. The tip cap still uses its original row fit. Its Cp changes
 # because the mesh follows the smooth section between input stations.
-# The surface gradient now limits the effect of corner extrapolation.
+# At 10 deg dihedral the interior Green-Gauss gradient changes CL,
+# pressure drag and Cm. The row fit on the cap stays the same.
 _BASE_0012 = {
     0.0: (
         (0.2511583274234266, 0.00443521712324013, 0.0028201047641297676, -0.06093365221646695,
@@ -61,7 +62,7 @@ _BASE_0012 = {
     10.0: (
         # Cm moved by 1.8e-6 relative when the moment arm became the panel
         # area centroid (the dihedral panels are not parallelograms).
-        (0.24996152958823256, 0.004043972529875907, 0.002900424670031931, -0.06371252636984223,
+        (0.24995542717849445, 0.004042568271159492, 0.002900424670031931, -0.06371239977874209,
          -1.7289876153349012e-17),
         [-0.041229393690777716, -0.0682240701284691, -0.08203529256058562, -0.08543222690348884,
          -0.08117761410412028, -0.07218514651956331, -0.05958486541455987, -0.04369476763310409,

@@ -56,6 +56,7 @@ import numpy as np
 if TYPE_CHECKING:
     from ventorum.aero.system import GroundPlane
     from ventorum.geometry.lattice import VortexLattice
+    from ventorum.panel3d.mesh import PanelMesh
 
 from ventorum.core.datatypes import (
     DiscretizedSurface,
@@ -1675,6 +1676,40 @@ def _has_swept_leading_edge(surface: LiftingSurface) -> bool:
     return bool(np.any(np.diff(x)))
 
 
+def panel3d_swept_nose_notes(surfaces: Sequence[LiftingSurface], mesh: PanelMesh, stats: dict) -> list[str]:
+    """Return one note if a swept surface has a poor first chordwise panel.
+
+    Parameters
+    ----------
+    surfaces : sequence of LiftingSurface
+        Surfaces in mesh component order.
+    mesh : PanelMesh
+        Solver mesh with chordwise indices.
+    stats : dict
+        Panel aspect ratio, skew and warp [-] from the mesh check.
+
+    Returns
+    -------
+    list of str
+        The local pressure note, or an empty list if no panel exceeds a limit.
+    """
+    for i, surface in enumerate(surfaces):
+        if not _has_swept_leading_edge(surface):
+            continue
+        nose = (mesh.component == i) & (mesh.kind == "surface") & (mesh.chord_index == 0)
+        if (np.any(stats["aspect_ratio"][nose] > PANEL3D_MAX_ASPECT_RATIO)
+                or np.any(stats["skew"][nose] > PANEL3D_MAX_SKEW)
+                or np.any(stats["warp"][nose] > PANEL3D_MAX_WARP)):
+            return [
+                "Swept leading edge. A nose panel exceeds the limit for aspect ratio, skew or warp. "
+                "The predicted error covers integrated loads only. Check Cp near the nose, especially at the root. "
+                "Check that the section coordinates resolve the nose curvature. "
+                "Refine the spanwise and chordwise meshes separately. Compare Cp at the same "
+                "position on the same side of the wing."
+            ]
+    return []
+
+
 def panel3d_convergence_notes(surfaces: Sequence[LiftingSurface] | None, n_chord: int | None) -> list[str]:
     """Return the mesh-convergence notes of the 3D panel method.
 
@@ -1682,9 +1717,6 @@ def panel3d_convergence_notes(surfaces: Sequence[LiftingSurface] | None, n_chord
       about ``-(55 to 85) / n_chord`` percent of CL (constant-strength
       source and doublet panels at a trailing edge with a finite angle; the
       2D scheme has the same error, so it is a property of the method).
-    * Swept leading edge with coarse nose data. Without a mesh, compare
-      the first input interval on each side with the first cosine panel.
-      The solver uses its actual chord spacing and local panel quality.
     * A dihedral break above ``DIHEDRAL_BREAK_NOTE_DEG`` inside a surface
       (a gull wing): the strip lift peak at the break grows with mesh
       refinement.
@@ -1706,27 +1738,6 @@ def panel3d_convergence_notes(surfaces: Sequence[LiftingSurface] | None, n_chord
     list of str
         The notes.
     """
-    from ventorum.airfoil import airfoil
-
-    coarse = False
-    if n_chord is not None and int(n_chord) > 0:
-        first = 0.5 * (1.0 - math.cos(math.pi / int(n_chord)))
-        coarse = any(
-            _coarse_nose(airfoil(sec.shape if sec.shape is not None else "0012").coords, first)
-            for surf in surfaces or () if _has_swept_leading_edge(surf) for sec in surf.sections
-        )
-    return _panel3d_convergence_notes(surfaces, n_chord, coarse)
-
-
-def _coarse_nose(coords: np.ndarray, first: float) -> bool:
-    """Check if the first mesh station lies inside a nose interval [chord units]."""
-    x = coords[:, 0]
-    i = int(np.argmin(x))
-    return max(x[i - 1], x[i + 1]) > first + 1e-12
-
-
-def _panel3d_convergence_notes(surfaces, n_chord, swept_nose: bool) -> list[str]:
-    """Build the notes with the nose check for the available geometry."""
     notes: list[str] = []
     if n_chord is not None and int(n_chord) > 0:
         lo, hi = (c / int(n_chord) for c in PANEL3D_CHORD_BIAS_COEFFICIENTS)
@@ -1736,14 +1747,6 @@ def _panel3d_convergence_notes(surfaces, n_chord, swept_nose: bool) -> list[str]
             f"{PANEL3D_CHORD_BIAS_COEFFICIENTS[1]:g})/n_chord % for t/c 6 to 24 %), a property of the "
             "constant-strength source and doublet panels at a trailing edge with a finite angle. Set "
             "panel_estimate_mesh_error=True for a Richardson estimate in n_chord."
-        )
-    if swept_nose:
-        notes.append(
-            "Swept leading edge. The first section interval is coarse or a nose panel has poor shape. "
-            "The predicted error covers integrated loads only. Check Cp near the nose, especially at the root. "
-            "Check that the section coordinates resolve the nose curvature. "
-            "Refine the spanwise and chordwise meshes separately. Compare Cp at the same "
-            "position on the same side of the wing."
         )
     breaks = [surface_dihedral_break_deg(s) for s in surfaces or ()]
     brk = max(breaks, default=0.0)

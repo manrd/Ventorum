@@ -154,7 +154,9 @@ Ventorum uses the magnitude of the square-root coordinate of
 on each rounded side, $t=\sqrt{x-x_{\min}}$ in chord units.
 It predicts the first interior ordinate from the nose and the next interior point.
 It uses $t$ only if a line in $t$ predicts that ordinate more closely than a line in $x$.
-Otherwise it uses $x$ to keep a finite nose slope.
+The first one or two turns of a wedge can also satisfy this test.
+If two successive segments just after either turn have the same slope in $x$ to within $10^{-12}$,
+the builder uses $x$ to keep the straight face and the finite nose slope.
 This local test cannot always distinguish an intentional corner from a poorly sampled curve.
 With fewer than four points on a side, it keeps the segments on that side.
 For a vertical edge or a reversal in $x$ it keeps the previous polygon interpolation.
@@ -164,8 +166,12 @@ The Hermite fit limits each derivative to the interval between zero and three ti
 This is a sufficient monotonicity condition from
 [Fritsch and Carlson (1980)](https://doi.org/10.1137/0717021).
 Thus the ordinate stays between its two input values.
-The builder splits the fit where an absolute second divided difference exceeds both its neighbours by a factor of four.
-This geometric test for an isolated kink is a Ventorum choice.
+The builder splits the fit where an absolute second divided difference exceeds each neighbour by a factor of four.
+It also splits at two adjacent knots if both differences exceed the two outside neighbours by this factor.
+At either end it compares with the one available neighbour.
+At a rounded nose it keeps the first interior knot smooth.
+On a cambered section the sampled minimum can shift the origin of $t$ and give a large first difference.
+These geometric tests are Ventorum choices.
 The control builder inserts the hinge before deflection and keeps its corner.
 The trailing-edge closure follows resampling.
 
@@ -232,7 +238,7 @@ $$\mathbf{v}_{\text{pert}, t} = -\nabla_s \mu$$
 The surface gradient is a sparse linear operator $\mathbf{G}$ built once per mesh (`build_surface_gradient_operator`), so $\nabla_s \mu = \mathbf{G} \boldsymbol{\mu}$ for any doublet vector.
 
 1. Node groups. At each corner node $v$ of panel $i$, the group is the set of panels around $v$ that panel $i$ reaches through edges at $v$ that are not cut. Wake shedding edges are cut, so the gradient never differentiates across the doublet jump of the wake. Sharp edges are cut too: in a mesh with panel kinds (surface, tip, base, side), an edge between panels of different kinds; in a mesh with one kind, an edge where the panel normals differ by more than 45 deg (a method choice). The flat tip caps, the trailing-edge base panels and the control side closures meet the surface at about 90 deg, and a doublet value across such an edge does not belong to the tangent plane of the panel. The folds between surface panels stay connected, because a coarse leading edge can fold by more than 90 deg on a smooth surface. At a node of a wake edge, the group of a trailing-edge panel also excludes the panels on the other side of the wake.
-2. Interior panels (every corner group closes around its node). The node value is the value at the node of the least-squares linear fit $\mu_j \approx a + \mathbf{b} \cdot \mathbf{d}_{j, t}$ of the group values (least-squares reconstruction, Blazek, 2015, chapter 5), with $\mathbf{d}_{j, t}$ the displacement from the node to the centroid of panel $j$ projected on the node tangent plane (normal: the normalized sum of the group normals). The node weights are the first row of the pseudo-inverse of $[1, \mathbf{d}_{j, t} / L]$, with $L$ the root-mean-square length of the projected displacements and the singular-value threshold $10^{-5}$. They sum to 1, and they give the exact node value of every field that is linear in the node tangent plane, on any mesh: also at nodes with three panels, planform kinks and cosine end strips, where the inverse-distance mean (Shepard, 1968; weight $1/d$) is not exact because the weighted centroids do not average to the node. Only a fit of rank below 3 (too few panels or collinear centroids) needs the inverse-distance mean. The Green-Gauss theorem on the panel polygon (Blazek, 2015, chapter 5) then gives
+2. Interior panels (every corner group closes around its node). The node value is the value at the node of the least-squares linear fit $\mu_j \approx a + \mathbf{b} \cdot \mathbf{d}_{j, t}$ of the group values (least-squares reconstruction, Blazek, 2015, chapter 5), with $\mathbf{d}_{j, t}$ the displacement from the node to the centroid of panel $j$ projected on the node tangent plane (normal: the normalized sum of the group normals). The node weights are the first row of the pseudo-inverse of $[1, \mathbf{d}_{j, t} / L]$, with $L$ the root-mean-square length of the projected displacements and the singular-value threshold $10^{-5}$. They sum to 1, and they give the exact node value of every field that is linear in the node tangent plane, on any mesh: also at nodes with three panels, planform kinks and cosine end strips, where the inverse-distance mean (Shepard, 1968; weight $1/d$) is not exact because the weighted centroids do not average to the node. Only a fit of rank below 3 (too few panels or collinear centroids) needs the inverse-distance mean. A full-rank fit can have large weights at a swept root. Keeping this fit avoids a jump between reconstruction methods at adjacent nodes. The Green-Gauss theorem on the panel polygon (Blazek, 2015, chapter 5) then gives
 
 $$\nabla_s \mu_i = \frac{1}{A_i} \sum_{e = (a, b)} \frac{\mu_a + \mu_b}{2} \, (\mathbf{p}_b - \mathbf{p}_a) \times \hat{\mathbf{n}}_i.$$
 
@@ -252,39 +258,6 @@ The minimum-norm solution keeps the gradient in the panel plane; displacement di
 
 A consequence for the body rates: the cap gradient is chordwise only, so the flat tip cap carries no spanwise edge suction. The roll-rate side force $C_{Y_p}$ of a planar wing is therefore 0 by construction of the cap model. In attached potential flow the tip side-edge suction gives a positive $C_{Y_p}$ (the edge-singularity method of J. E. Lamar, NASA TR R-428, 1974), but real square tips usually lose it: measurement on an unswept wing gives $C_{Y_p}$ of about 0 (M. J. Queijo and T. A. Toll, NACA TN 1581, 1948). See [Body rates](rotation_rates.md), section *Envelope*.
 
-### Bounded extrapolation
-
-The full mesh already includes the reflected centres. At a swept root all of them can lie
-aft of a corner in its tangent plane. A fit can then have full rank and large negative weights.
-The short chordwise step at the nose amplifies the resulting gradient error.
-
-For each interior panel let $W=\max_v\sum_j |w_{vj}|$ over its corner fits.
-The weights at each corner sum to one. Thus $W-1$ is twice the largest total magnitude
-of the negative weights at one corner. Ventorum uses the continuous blend
-
-$$f=\frac{1}{1+(W-1)^2}, \qquad
-\mathbf{g}_i=f\mathbf{g}_{\rm GG}+(1-f)\mathbf{g}_{\rm LS}.$$
-
-This leaves an interpolating stencil unchanged. The product $f W$ stays bounded even
-if all the adjacent centres lie on one side. The rule acts on the whole panel.
-It preserves a linear field on a flat mesh with full-rank fits.
-It does not limit the pressure or require symmetric flow.
-
-[Maskew (1987), sections 3.4 and 4.2](https://ntrs.nasa.gov/citations/19900004884)
-uses surface differences at panel centres and excludes neighbours across a wake.
-Ventorum applies this principle with the anchored least-squares fit above (Blazek, 2015).
-In the interior fit the squared residual for each neighbour has weight $1/d$,
-where $d$ is the projected centre distance in m. The two gradient estimates and
-the blend depend only on geometry. The same sparse matrix acts on the unit solutions
-and the pressure Kutta sensitivities. At an open group, including the tip boundary,
-the original border rule still applies.
-
-On a swept surface the solver gives a note if the first input interval extends past
-the first chord station or a first surface panel exceeds the mesh limits for aspect
-ratio, skew or warp. The score estimates errors in integrated loads.
-Compare pressure at fixed local $x/c$ on the same side and at the same span fraction.
-Refine the span and chord independently. Check the input resolution separately.
-
 The total surface velocity on panel $i$ is:
 
 $$\mathbf{V}_{\text{surf}, i} = \mathbf{V}_{\text{onset}, t}(\mathbf{c}_i) - \nabla_s \mu_i$$
@@ -292,6 +265,13 @@ $$\mathbf{V}_{\text{surf}, i} = \mathbf{V}_{\text{onset}, t}(\mathbf{c}_i) - \na
 where $\mathbf{V}_{\text{onset}, t} = \mathbf{V}_{\text{onset}} - (\mathbf{V}_{\text{onset}} \cdot \hat{\mathbf{n}}_i) \hat{\mathbf{n}}_i$.
 
 ### Pressure Coefficient
+
+At a swept root the panel centres on both sides of the symmetry plane can lie aft of a corner.
+Extrapolation to that corner can give a false suction peak on a short nose panel.
+The solver adds a note if a first surface panel on a swept component exceeds the limit
+for aspect ratio, skew or warp. The trust score covers integrated loads.
+Compare pressure at fixed local $x/c$ and span fraction on the same side of the wing.
+Refine the span and chord separately. Check the width of the first strip at the root.
 
 Without body rates, the local pressure coefficient $C_p$ is determined from Bernoulli's equation:
 

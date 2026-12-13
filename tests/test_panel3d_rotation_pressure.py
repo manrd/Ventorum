@@ -293,7 +293,6 @@ _KEYS = ("CL", "CDi_nearfield", "CY", "Cl", "Cm", "Cn")
 #: 0.2 %; the forces and Cp do not change.
 #: The pressure values now use the inverse-distance trailing-edge fit.
 # Smooth section interpolation changes the mesh between input stations.
-# The surface gradient now limits the effect of corner extrapolation.
 _BASELINE = {
     "morino_sym": ("morino", dict(alpha=4.0), (
         0.332749588614051, 0.011961123989225343, -5.0727221826797205e-20,

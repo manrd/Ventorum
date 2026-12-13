@@ -16,8 +16,6 @@ follows from the node values with the Green-Gauss theorem on the panel
 polygon (Blazek 2015, chapter 5). The node values are exact for a field
 that is linear in the tangent plane, also at irregular nodes (three
 panels at a node, planform kinks, cosine end strips). On a panel with a
-corner fit that extrapolates, the gradient tends continuously to a
-panel-centred fit as the extrapolation grows. On a panel with a
 corner on a wake shedding edge or on a mesh border, a node value would
 sit about half a panel away from the node, and a node value is blind to
 a spanwise saw-tooth of the trailing-edge doublets; these panels use the
@@ -41,8 +39,6 @@ Published sources
 * Blazek, J., 2015, Computational Fluid Dynamics: Principles and
   Applications, 3rd ed., Butterworth-Heinemann, chapter 5 (least-squares
   and Green-Gauss gradients).
-* Maskew, B., 1987, Program VSAERO Theory Document, NASA CR-4023,
-  sections 3.4 and 4.2 (surface differences at panel centres).
 
 Conventions
 -----------
@@ -527,22 +523,19 @@ def _stencil_pinv(
     return pinv
 
 
-def _border_pinv(dr_t, row_only, trailing_edge, interior=False):
+def _border_pinv(dr_t, row_only, trailing_edge):
     """Return border gradient weights [1/m] and ranks for in-plane offsets [m].
 
     At the trailing edge divide both sides of each equation by the
     centroid distance in the panel plane (Blazek 2015, chapter 5).
     Otherwise the long spanwise offsets can suppress the short chordwise
-    difference at a kink. A zero offset gives no direction. For an
-    interior panel weight the squared residual by inverse distance.
-    The longer spanwise offsets still constrain the fit at a swept root.
+    difference at a kink. A zero offset gives no direction.
     """
-    if not np.any(trailing_edge) and not np.any(interior):
+    if not np.any(trailing_edge):
         return _stencil_pinv(dr_t, row_only, return_rank=True)
     length = np.linalg.norm(dr_t, axis=-1)
     weight = np.divide(1.0, length, out=np.ones_like(length),
-                       where=np.asarray(trailing_edge | interior)[..., None] & (length > 0.0))
-    np.sqrt(weight, out=weight, where=np.asarray(interior)[..., None])
+                       where=np.asarray(trailing_edge)[..., None] & (length > 0.0))
     pinv, rank = _stencil_pinv(dr_t * weight[..., None], row_only, return_rank=True)
     return pinv * weight[..., None, :], rank
 
@@ -654,20 +647,6 @@ def _list_node_weights(
     return out
 
 
-def _corner_fraction(gain: np.ndarray | float) -> np.ndarray | float:
-    """Return the Green-Gauss fraction for the largest corner weight norm [-].
-
-    For weights that sum to one, the excess of their 1-norm over one
-    is twice the sum of the magnitudes of the negative weights. The
-    Ventorum blend bounds the contribution of any extrapolated corner
-    and has zero slope at the onset of extrapolation. Ignore round-off
-    in the sum. The other fraction uses differences at panel centres
-    (Maskew 1987) with the distance weights of Blazek (2015).
-    """
-    excess = np.maximum(gain - 1.0, 0.0)
-    return 1.0 / (1.0 + excess**2)
-
-
 def _least_squares_entries(
     ls: np.ndarray,
     nb_p: np.ndarray,
@@ -676,7 +655,6 @@ def _least_squares_entries(
     nrm: np.ndarray,
     n_p: int,
     trailing_edge: np.ndarray,
-    interior: np.ndarray,
     row_only: np.ndarray | None = None,
     counts: dict | None = None,
 ) -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray]]:
@@ -701,8 +679,6 @@ def _least_squares_entries(
     trailing_edge : numpy.ndarray
         Flag of each panel with shape (Np,). A wake pair uses the
         inverse-distance fit on each side of the trailing edge.
-    interior : numpy.ndarray
-        Flag of each panel with closed groups, shape (Np,).
     row_only : numpy.ndarray or None, optional
         Flag of each panel with shape (Np,): True keeps only the gradient
         along the row of neighbours (see :func:`_stencil_pinv`). None
@@ -743,7 +719,7 @@ def _least_squares_entries(
         # Displacement directions below LS_RCOND of the largest are round-off
         # (a row of collinear centroids gives the gradient along the row).
         # A tip cap keeps only the direction along its row.
-        pinv, rank = _border_pinv(dr_t, row_only[ps], trailing_edge[ps], interior[ps])
+        pinv, rank = _border_pinv(dr_t, row_only[ps], trailing_edge[ps])
         n_reduced += int(np.count_nonzero((rank < 2) & ~row_only[ps]))
         mat = np.concatenate([pinv, -np.sum(pinv, axis=2, keepdims=True)], axis=2)
         idx = np.concatenate([nb, ps[:, None]], axis=1)
@@ -817,11 +793,6 @@ def build_surface_gradient_operator(
        product with the unit normal keeps the gradient in the panel plane.
        With exact node values the theorem is exact for a linear field on
        a planar polygon.
-       If a corner fit extrapolates, multiply this gradient by the
-       fraction in :func:`_corner_fraction`. Use the largest sum of
-       absolute weights of any corner of the panel. The rest comes
-       from the distance-weighted panel fit below. This rule depends
-       only on geometry. It keeps the operator linear in the doublets.
     3. Border panels (a corner group is open). The gradient is the
        edge-neighbour least-squares fit
        in the panel plane, anchored at the panel value, over the panels
@@ -1133,19 +1104,11 @@ def _gradient_operator_arrays(
     # Interior panels: node values and Green-Gauss (Blazek 2015). A corner
     # weight component that is exactly zero gives no entry.
     gg = np.nonzero(has_row & (open_corners == 0))[0].astype(np.int64, copy=False)
-    fraction = np.zeros(n_p)
-    fraction[gg] = 1.0
     if gg.size > 0:
         c_gg = corner[gg]
         corner_w = _green_gauss_corner_weights(pts, c_gg, n_corner[gg], nrm[gg], area[gg])
         g_slot, g_pos = np.nonzero(has_corner[gg])
         g_inc = np.searchsorted(inc_codes, c_gg[g_slot, g_pos] * n_p64 + gg[g_slot])
-        if not shepard:
-            gain = np.add.reduceat(np.abs(all_w), all_ptr[:-1])
-            largest = np.zeros(gg.size)
-            np.maximum.at(largest, g_slot, gain[list_of_inc[g_inc]])
-            fraction[gg] = _corner_fraction(largest)
-            corner_w *= fraction[gg, None, None]
         owner, entry = _csr_expand(all_ptr, list_of_inc[g_inc])
         o_slot = g_slot[owner]
         o_pos = g_pos[owner]
@@ -1156,16 +1119,16 @@ def _gradient_operator_arrays(
             cols.append(all_col[entry[use]])
             vals.append(cw[use] * all_w[entry[use]])
 
-    # Border panels and the complement of the interior corner fraction.
-    ls = np.nonzero(has_row & (fraction < 1.0))[0]
+    # Border panels: edge-neighbour least squares, anchored at the panel value.
+    ls = np.nonzero(has_row & (open_corners > 0))[0]
     if ls.size > 0:
         trailing_edge = np.isin(np.arange(n_p), w_rows[:, :2])
         ls_rows, ls_cols, ls_vals = _least_squares_entries(
-            ls, nb_codes // n_p64, nb_codes % n_p64, cen, nrm, n_p, trailing_edge, fraction > 0.0, row_only, counts
+            ls, nb_codes // n_p64, nb_codes % n_p64, cen, nrm, n_p, trailing_edge, row_only, counts
         )
         rows.extend(ls_rows)
         cols.extend(ls_cols)
-        vals.extend(v * (1.0 - fraction[r // 3]) for r, v in zip(ls_rows, ls_vals))
+        vals.extend(ls_vals)
     if stats is not None:
         stats.update(counts)
     return _gradient_matrix(rows, cols, vals, n_p)
@@ -1322,7 +1285,7 @@ def _build_surface_gradient_operator_reference(
                     edge_nbrs[a].add(b)
     ls_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
 
-    def ls_weights(p: int, interior: bool) -> tuple[np.ndarray, np.ndarray]:
+    def ls_weights(p: int) -> tuple[np.ndarray, np.ndarray]:
         """Return the panel indices and the (3, k) weights of the gradient of p."""
         if p not in ls_cache:
             nb = np.asarray(sorted(edge_nbrs[p]), dtype=int)
@@ -1335,7 +1298,7 @@ def _build_surface_gradient_operator_reference(
                 # round-off (a row of collinear centroids gives the gradient
                 # along the row). A tip cap keeps only the direction along its row.
                 row = kind_arr is not None and kind_arr.shape[0] == n_p and kind_arr[p] == ROW_GRADIENT_KIND
-                pinv, _ = _border_pinv(dr_t, bool(row), p in partner, interior)
+                pinv, _ = _border_pinv(dr_t, bool(row), p in partner)
                 idx = np.concatenate([nb, [p]])
                 mat = np.hstack([pinv, -np.sum(pinv, axis=1, keepdims=True)])
                 ls_cache[p] = (idx, mat)
@@ -1403,16 +1366,14 @@ def _build_surface_gradient_operator_reference(
             g_idx, w, closed = node_weights(v, grp)
             corner_nodes.append((g_idx, w))
             all_closed = all_closed and closed
-        fraction = 1.0 if all_closed else 0.0
-        if all_closed and not shepard:
-            fraction = _corner_fraction(max(np.sum(np.abs(w)) for _, w in corner_nodes))
-        if fraction < 1.0:
-            idx, mat = ls_weights(i, all_closed)
+        if not all_closed:
+            # Panel at a wake shedding edge or at a mesh border: edge-neighbour
+            # least squares, anchored at the panel value.
+            idx, mat = ls_weights(i)
             for comp in range(3):
                 rows.extend([3 * i + comp] * idx.size)
                 cols.extend(idx.tolist())
-                vals.extend(((1.0 - fraction) * mat[comp]).tolist())
-        if not all_closed:
+                vals.extend(mat[comp].tolist())
             continue
         n_i = nrm[i]
         corner_w = np.zeros((k, 3))
@@ -1424,7 +1385,7 @@ def _build_surface_gradient_operator_reference(
         for kk in range(k):
             g_idx, w = corner_nodes[kk]
             for comp in range(3):
-                cw = fraction * corner_w[kk, comp]
+                cw = corner_w[kk, comp]
                 if cw == 0.0:
                     continue
                 rows.extend([3 * i + comp] * g_idx.size)

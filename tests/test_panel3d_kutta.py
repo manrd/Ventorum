@@ -124,7 +124,6 @@ def test_pressure_kutta_at_a_tapered_wing_root():
 # The pressure and velocity values use the inverse-distance fit at
 # the trailing edge. Smooth section interpolation changes the mesh
 # between input stations, so the doublets and Trefftz drag also change.
-# The surface gradient now limits the effect of corner extrapolation.
 _STORED_MORINO = {
     "CL": 0.33177065331434835,
     "CD_pressure": 0.008032930866348507,

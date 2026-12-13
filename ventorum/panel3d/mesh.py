@@ -437,8 +437,8 @@ def _section_side(side: np.ndarray, target: np.ndarray) -> np.ndarray:
     coordinate at the nose. Use its magnitude on each side. A wedge has
     a finite slope in x. Keep x when a line in x predicts the first
     ordinate more closely than a line in the square-root coordinate.
-    Split at isolated changes of slope. The control builder adds its
-    hinge after this step.
+    Split at sharp turns, including two successive corners. The control
+    builder adds its hinge after this step.
     """
     from scipy.interpolate import CubicHermiteSpline, CubicSpline
 
@@ -449,16 +449,33 @@ def _section_side(side: np.ndarray, target: np.ndarray) -> np.ndarray:
     dy = y[1] - y[0]
     span = y[2] - y[0]
     rounded = abs(dy - np.sqrt(fraction) * span) < abs(dy - fraction * span)
+    if rounded:
+        # A wedge with a turn at the first knot can pass the radius test.
+        # Check for a straight face in x after one or two turns.
+        slopes = np.diff(y[1:5]) / np.diff(x[1:5])
+        rounded = not np.any(np.abs(np.diff(slopes)) <= 1e-12)
     t = np.sqrt(x - x[0]) if rounded else x
     q = np.clip(target, x[0], x[-1])
     if rounded:
         q = np.sqrt(q - x[0])
 
-    # An isolated turn between two smooth runs is a corner. Compare
-    # divided differences so that unequal intervals have equal weight.
+    # Compare a turn with its neighbours, or a pair with the two
+    # outside neighbours. At an end only one neighbour is available.
     curvature = np.abs(np.diff(np.diff(y) / np.diff(t))) / (t[2:] - t[:-2])
-    nearby = np.maximum(curvature[:-2], curvature[2:])
-    cuts = np.flatnonzero(curvature[1:-1] > 4.0 * np.maximum(nearby, 1e-12)) + 2
+    nearby = np.r_[0., curvature, 0.]
+    corners = curvature > 4.0 * np.maximum(np.maximum(nearby[:-2], nearby[2:]), 1e-12)
+    # A sampled minimum x can give a large first difference on a
+    # rounded, cambered side. Keep the smooth nose in that case.
+    if rounded:
+        corners[0] = False
+    if len(curvature) > 2:
+        outside = np.maximum(nearby[:-3], nearby[3:])
+        pairs = np.minimum(curvature[:-1], curvature[1:]) > 4.0 * np.maximum(outside, 1e-12)
+        if rounded:
+            pairs[0] = False
+        corners[:-1] |= pairs
+        corners[1:] |= pairs
+    cuts = np.flatnonzero(corners) + 1
     limits = np.r_[0, cuts, len(t) - 1]
     out = np.empty_like(q)
     for start, end in zip(limits[:-1], limits[1:]):
