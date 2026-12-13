@@ -82,6 +82,12 @@ a minor version can change a public interface.
   "+0.000 %" on every platform.
 
 ### Added
+
+- The private unsteady 3D panel stepper supports spatially varying gusts (the
+  gust objects of the lattice march; a uniform gust has no Froude-Krylov term,
+  so it equals rigid motion) and flat-ground effect with images of the body and
+  the wake, a direct refactorization at each new relative pose, a ground-strike
+  check and symmetry folding for longitudinal runs. There is no public API yet.
 - `ventorum-tune --max-threads N` and `--no-gpu` cap the tuning load (for thin laptops); every progress line is flushed. The agent tool `ventorum_tune_machine` takes the same limits (`max_threads`, `no_gpu`).
 - The AVL comparison harness compares the rate derivatives in stability axes.
 - Multi-row VLM can hold the control points fixed and match the section lift
