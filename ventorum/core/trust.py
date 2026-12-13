@@ -1707,7 +1707,9 @@ def panel3d_root_nose_offset(surface: LiftingSurface, mesh: PanelMesh, component
     if not np.any(surf):
         return 0.0
     panels = np.asarray(mesh.panels)
-    ids = np.flatnonzero(surf)
+    ids = np.flatnonzero(surf if mesh.chord_index is None else surf & (mesh.chord_index == 0))
+    if not len(ids):
+        return 0.0
     mid_y = np.array([np.mean(np.abs(mesh.nodes[c[c >= 0], 1])) for c in panels[ids]])
     root = surf & (np.asarray(mesh.strip) == mesh.strip[ids[np.argmin(mid_y)]])
     used = np.unique(panels[root].ravel())
@@ -1717,8 +1719,15 @@ def panel3d_root_nose_offset(surface: LiftingSurface, mesh: PanelMesh, component
     if ay.min() > tol:
         return 0.0
     inner = ay <= ay.min() + tol
-    outer = ay >= ay.max() - tol
-    offset = 0.5 * abs(float(pts[outer, 0].min() - pts[inner, 0].min()))
+    # The upper and lower nose panels share the leading edge. On a
+    # tilted station the largest |y| can occur well aft of that edge.
+    first = panels[root & (mesh.chord_index == 0)] if mesh.chord_index is not None else []
+    nose = np.intersect1d(*first) if len(first) == 2 else []
+    if len(nose) == 2:
+        offset = 0.5 * abs(float(mesh.nodes[nose[1], 0] - mesh.nodes[nose[0], 0]))
+    else:
+        outer = ay >= ay.max() - tol
+        offset = 0.5 * abs(float(pts[outer, 0].min() - pts[inner, 0].min()))
     if offset == 0.0:
         return 0.0
     radius = section_nose_radius(coords) * float(np.ptp(pts[inner, 0]))
@@ -1733,7 +1742,8 @@ def panel3d_swept_nose_notes(surfaces: Sequence[LiftingSurface], mesh: PanelMesh
     lie aft of the nose nodes of the root strip. Extrapolation to these
     nodes can give a false suction peak on the first nose panels. The
     note appears if :func:`panel3d_root_nose_offset` exceeds
-    ``PANEL3D_ROOT_NOSE_OFFSET_RATIO``.
+    ``PANEL3D_ROOT_NOSE_OFFSET_RATIO`` and the first nose panels do not
+    have the directional stencil of Maskew (1987, NASA CR-4023).
 
     Parameters
     ----------
@@ -1750,14 +1760,30 @@ def panel3d_swept_nose_notes(surfaces: Sequence[LiftingSurface], mesh: PanelMesh
     list of str
         The local pressure note, or an empty list.
     """
+    from ventorum.panel3d.images import reconstruct_full_mesh
+    from ventorum.panel3d.post import _swept_nose_stencils
+
+    corrected = None
     worst = 0.0
     for i, surface in enumerate(surfaces):
         root = int(np.argmin([s.y_frac for s in surface.sections]))
-        worst = max(worst, panel3d_root_nose_offset(surface, mesh, i, section_coords[i][root]))
+        ratio = panel3d_root_nose_offset(surface, mesh, i, section_coords[i][root])
+        if ratio <= PANEL3D_ROOT_NOSE_OFFSET_RATIO:
+            continue
+        if corrected is None:
+            full = reconstruct_full_mesh(mesh)
+            stencils = _swept_nose_stencils(full.nodes, full.panels, full.kind, full.wake_edges)
+            corrected = set()
+            if full.chord_index is not None:
+                first = [j for j, _, _ in stencils if full.chord_index[j] == 0]
+                components, counts = np.unique(full.component[first], return_counts=True)
+                corrected.update(components[counts == 4])
+        if i not in corrected:
+            worst = max(worst, ratio)
     if worst <= PANEL3D_ROOT_NOSE_OFFSET_RATIO:
         return []
     return [
-        f"Swept leading edge at the root. Across half of the first strip the leading edge moves aft by "
+        f"Swept leading edge at the root. Across half of the first strip the leading edge moves by "
         f"{worst:.3g} nose radii (limit {PANEL3D_ROOT_NOSE_OFFSET_RATIO:g}). The first nose panels at the "
         "root can show a false suction peak. The predicted error covers integrated loads only. "
         "Check Cp near the nose at the root. Use a narrower root strip, for example cosine spacing. "

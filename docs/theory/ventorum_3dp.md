@@ -381,7 +381,7 @@ On the outer surface of a closed body with zero internal perturbation potential,
 \mathbf{v}_{\text{pert}, t} = -\nabla_s \mu.
 ```
 
-The surface gradient is a sparse linear operator built once per mesh. Around each corner node, the group of a panel is the set of panels that it reaches through edges that are not cut; wake shedding edges are cut, and so are sharp edges (in a mesh with panel kinds, the edges between the surface, tip, base and side panels, which meet at about 90 deg; in a mesh with one kind, folds above 45 deg, a method choice). The folds between surface panels stay connected, because a coarse leading edge can fold by more than 90 deg on a smooth surface. On an interior panel (all corner groups closed), the doublet values are reconstructed at the corner nodes with a least-squares linear fit in the node tangent plane (Blazek, 2015), which is exact for a field that is linear in that plane on any mesh (also at nodes with three panels, planform kinks and cosine end strips). Only a group with a fit of rank below 3 keeps inverse-distance weights (Shepard, 1968). A large weight in a full-rank fit can occur at a swept root. Switching to a different reconstruction there can cause a pressure spike. The Green-Gauss theorem on the panel polygon (Blazek, 2015) then gives
+The surface gradient is a sparse linear operator built once per mesh. Around each corner node, the group of a panel is the set of panels that it reaches through edges that are not cut; wake shedding edges are cut, and so are sharp edges (in a mesh with panel kinds, the edges between the surface, tip, base and side panels, which meet at about 90 deg; in a mesh with one kind, folds above 45 deg, a method choice). The folds between surface panels stay connected, because a coarse leading edge can fold by more than 90 deg on a smooth surface. On an interior panel (all corner groups closed), the doublet values are reconstructed at the corner nodes with a least-squares linear fit in the node tangent plane (Blazek, 2015), which is exact for a field that is linear in that plane on any mesh (also at nodes with three panels, planform kinks and cosine end strips). Only a group with a fit of rank below 3 keeps inverse-distance weights (Shepard, 1968). The Green-Gauss theorem on the panel polygon (Blazek, 2015) then gives
 
 ```{math}
 \nabla_s \mu_i = \frac{1}{A_i} \sum_{e = (a, b)} \frac{\mu_a + \mu_b}{2} \, (\mathbf{p}_b - \mathbf{p}_a) \times \hat{\mathbf{n}}_i.
@@ -392,6 +392,20 @@ The node values smooth the doublet error of the thin triangle fans at the poles 
 ```{math}
 \Delta \mathbf{r}_{ij, t} = \Delta \mathbf{r}_{ij} - (\Delta \mathbf{r}_{ij} \cdot \hat{\mathbf{n}}_i) \hat{\mathbf{n}}_i, \qquad \Delta \mathbf{r}_{ij, t} \cdot \nabla_s \mu_i \approx \mu_j - \mu_i.
 ```
+
+At a wide swept root the corner fit can extrapolate across the nose.
+The [directional gradient](panel3d.md#directional-gradient-at-a-swept-root)
+applies when half the leading-edge offset exceeds five root nose radii.
+It covers only the first three rows with root edge midpoints within one radius of the nose.
+These limits are Ventorum choices.
+The span derivative uses the opposite half and the next strip at the same chord index
+(B. Maskew, NASA CR-4023, 1987, section 3.4).
+The chord derivative uses a quadratic fit to five panel values along the same strip
+([P. A. Gorry, 1991](https://doi.org/10.1021/ac00005a031)).
+The two unit medians give the basis for the tangent-plane gradient.
+The rule changes only complete interior stencils in the common sparse operator.
+If the nose is unresolved, the local pressure note remains.
+Refine in span to check pressure aft of these rows.
 
 At each panel of a wake pair the solver divides both sides by the
 in-plane centroid distance $\lVert\Delta\mathbf{r}_{ij,t}\rVert$

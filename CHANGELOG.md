@@ -158,6 +158,7 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The 3D panel surface gradient on the first three nose rows of a wide swept root strip uses panel-centred directional differences along the grid (Maskew, NASA CR-4023, 1987; five-point quadratic fit along the chord arc), instead of a node fit that extrapolated the doublet strength across the nose. On a 45 deg swept AR 5 wing at 6 x 36 uniform panels the first root nose Cp was -19.0 / -13.9 and is now -0.86 / -0.26. Only those panels change; meshes with narrow root strips (the default cosine span, 22 or more uniform strips) keep their results bit for bit.
 - The two-variable viscous lattice coupling uses the clean control points for the second mode in both the section and the lattice, after Mukherjee and Gopalarathnam (2006); on flapped strips the lattice used the turned points, which added an onset change with no matching section term. The section chord at the control station is the projection of the clean edge vectors on the strip chord axis, so the linear identity holds to round-off on twisted wings (it held to about 1e-4).
 - Continue installation with Numba and numpy if compiler setup or the Cython kernel build fails.
 - Add the repository root to the pytest search path so tests can import `validation` from another folder.
