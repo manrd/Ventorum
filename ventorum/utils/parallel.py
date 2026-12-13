@@ -316,6 +316,18 @@ def _panel2d_plan(n_tasks: int, workers: int | None = None) -> ParallelPlan:
     The 2D solver uses dense CPU solves. A lattice plan does not predict
     their cost. Keep the serial batch path until the full tuner measures
     this workload. When fewer cases run, keep the measured thread count.
+
+    Parameters
+    ----------
+    n_tasks : int
+        Number of independent airfoil sequences.
+    workers : int or None
+        Requested worker count. With None, use the measured split if available.
+
+    Returns
+    -------
+    ParallelPlan
+        Worker count, kernel threads per worker and source of the plan.
     """
     from ventorum.hardware.profile import tuned_setting
 
@@ -384,6 +396,20 @@ def _run_panel2d_cases(func, items, plan: ParallelPlan) -> list:
     Keep the LU thread limit for the life of the pool. Each worker
     applies it to its local runtime. The measured thread count controls
     independent rows of the Newton step.
+
+    Parameters
+    ----------
+    func : callable
+        Function that solves one sequence.
+    items : iterable
+        Independent sequence inputs.
+    plan : ParallelPlan
+        Worker and kernel thread counts for these sequences.
+
+    Returns
+    -------
+    list
+        One result from ``func`` per input, in input order.
     """
     if plan.source in ("nested", "default") or (plan.workers == 1 and plan.source == "user"):
         return [func(item) for item in items]

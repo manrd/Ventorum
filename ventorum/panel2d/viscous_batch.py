@@ -93,7 +93,8 @@ class ViscousCase:
     max_iter : int
         Largest number of iterations per Newton solve [-].
     tol : float
-        Positive convergence limit of the largest absolute residual [-].
+        Positive limit on the largest absolute residual and the absolute
+        changes in Cl, Cd, Cm and both transition positions x/c [-].
         The upper limit is :data:`ventorum.panel2d.viscous.MAX_TOL` (1e-3).
     wake_length : float
         Wake length over the reference chord [-]. The warning limit

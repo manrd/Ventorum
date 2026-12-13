@@ -87,7 +87,7 @@ __all__ = ["ViscousResult", "StopRules", "solve_viscous", "solve_viscous_flapped
            "transition_rule_note", "warn_transition_rule",
            "WAKE_LENGTH_LIMIT", "WAKE_SAWTOOTH_LIMIT", "WAKE_SAWTOOTH_STATIONS", "WORK_BUDGET", "COLD_START_BUDGET", "STEP_BUDGET"]
 
-#: Largest accepted tolerance of the Newton residual [-].
+#: Largest accepted tolerance for the Newton residual and output changes [-].
 MAX_TOL = 1e-3
 #: Number of times the angle step of a warm start may be halved.
 SUBSTEP_DEPTH = 3
@@ -306,16 +306,14 @@ class _AngleWork:
         """Count a Newton solve; mark a stop at a limit below max_iter as a budget stop."""
         stage = self._stage_of(setup.sys.alpha)
         if res.status == "max_iter" and cap < max_iter:
-            retry_reason = res.reason if res._first_stop else ""
             res.status = "budget"
             angle_limit = stage is None or (self.long_path and cap == self.remaining())
             if angle_limit:
                 label = f"work budget of {self.rules.work_budget} Newton iterations per angle"
             else:
                 label = f"{stage.label()} ({stage.name})"
-            res.reason = f"{label} used up (largest residual {res.residual:.3e})"
-            if retry_reason:
-                res.reason += "; " + retry_reason
+            # Keep the Newton diagnosis, also when only the outputs failed the test.
+            res.reason = f"{label} used up. {res.reason}"
             if angle_limit:
                 self.note(f"{label} used up")
         if stage is None:
@@ -396,7 +394,7 @@ class ViscousResult:
     residual : float or np.ndarray
         Largest absolute residual of the final iterate [-].
     converged : bool or np.ndarray
-        True when the residual is below the tolerance.
+        True when the residual, structure and output tests pass at full coupling.
     coordinates : np.ndarray or list of np.ndarray
         Node coordinates as solved [m].
     reason : str or list of str
@@ -414,8 +412,8 @@ class ViscousResult:
         solves (warm start, halved angle steps, cold start and continuation,
         failed attempts included) [-].
     linear_solves : int or np.ndarray
-        Work of the angle: solves of the Newton or Levenberg-Marquardt
-        linear system over all its Newton solves [-].
+        Newton directions and damping trials over all attempts [-].
+        Refinement and a full LU retry count as part of the same direction.
     newton_solves : int or np.ndarray
         Number of Newton solves (attempts) of the angle [-].
     details : dict or list of dict
@@ -839,7 +837,8 @@ def solve_viscous(
         Largest number of iterations per Newton solve [-], at least 1.
         One angle can require several solves.
     tol : float
-        Positive convergence limit of the largest absolute residual [-].
+        Positive limit on the largest absolute residual and the absolute
+        changes in Cl, Cd, Cm and both transition positions x/c [-].
         The default is 1e-6. The upper limit is :data:`MAX_TOL` (1e-3).
     wake_length : float
         Wake length over the reference chord [-]. The default 1 is a code setting,
@@ -1646,6 +1645,11 @@ def _cold_path(body, alpha, re, tol, max_iter, kw, bk=None, ctl=None, cache=None
     Even a long path needs only its final solve to fit the remaining
     angle budget. The number of intermediate steps gives no lower bound
     on the work at the target. Skip the path when no target solve is left.
+
+    Only the failure-cost tests set ``_SHARE_PATH_BUDGET``. This private
+    control repeats the former shared limit on long paths. It charges
+    intermediate solves to the target and can lose a convergent angle.
+    The solver has no option to enable it.
 
     Ground contact: when the section touches the ground at a probe angle
     of :func:`zero_lift_angle`, at the zero-lift angle or at a step of the

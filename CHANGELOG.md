@@ -10,6 +10,19 @@ a minor version can change a public interface.
 
 ### Performance
 
+- Reduce the Ventorum-2D CPU Newton system to one unknown per station
+  above Re 1e5 in compiled float64 solves. Check the full equations and
+  use full LU if necessary. `NewtonResult.linear_solves` counts each
+  Newton direction once, including refinement and any full LU retry.
+  Each Levenberg-Marquardt trial adds one.
+- Reuse a failed angle probe when the cold attempt would reach the same
+  stop. This lowers the work counters on some failed angles. The solver
+  reserves the original allowance for that probe.
+- Run independent Ventorum-2D sequences in parallel with the
+  `panel2d_batch` setting from the full tuner. The default
+  `build_polar_table(workers=None)` uses this plan when available.
+  Set `workers=1` for serial calls.
+
 - Vectorize 3D panel mesh bookkeeping and strip maps. At 1584 full-wing panels,
   mesh construction falls from 11.124 ms to 4.467 ms (2.49x);
   strip mapping falls from 6.561 ms to 1.835 ms (3.58x).
@@ -139,6 +152,10 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Check the change in lift, drag, pitching moment and both transition
+  positions before Ventorum-2D accepts a Newton solution. A small
+  residual alone could give inconsistent lift near stall. An angle
+  that exhausts its attempts returns a failure reason and NaN loads.
 - Use both mesh changes for numerical error bars above the formal order of
   two. Give no interval when the three mesh values oscillate.
 - Use 400 odd terms in Glauert's monoplane reference to resolve the printed

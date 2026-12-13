@@ -45,9 +45,11 @@ Levenberg-Marquardt step with adaptive damping is taken instead (Levenberg
 negative edge velocity; a cold start therefore begins with the coupling
 term D m scaled by omega = 1/64 and doubles omega whenever the largest
 residual is below OMEGA_STEP_RESIDUAL, until omega is 1 (continuation in
-the coupling strength). Converged means omega = 1, the
-largest absolute residual of all equations below ``tol`` and no structure
-change in the last two evaluations. The residuals are relative (logarithmic
+the coupling strength). Convergence requires two evaluations at omega = 1
+without a structure change. The largest absolute residual and each change
+in Cl, Cd, Cm and transition x/c across the accepted step must be below
+``tol`` (output monitoring after P. C. Bavitz 1975 and the NPARC Alliance).
+The residuals are relative (logarithmic
 differences and ratios), except the amplification equation, which is
 absolute in N.
 
@@ -80,7 +82,7 @@ from __future__ import annotations
 
 import threading
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import NamedTuple
 
 import numpy as np
@@ -652,7 +654,26 @@ def linalg_errors(xp=np) -> tuple:
 
 
 def _station_steps(be, jac, rhs, split, wall):
-    """Solve for the mixed second variables. Recover the other two variables."""
+    """Solve for the mixed second variables and recover the other two.
+
+    Parameters
+    ----------
+    be : _Backend
+        Host backend for the reduced solve.
+    jac, rhs : np.ndarray
+        Full Newton matrices and negative residuals or defects [-],
+        shapes (B, 3 n, 3 n) and (B, 3 n).
+    split : np.ndarray
+        Upper node index of each stagnation panel, shape (B,).
+    wall : int
+        Number of surface nodes per case.
+
+    Returns
+    -------
+    tuple of np.ndarray
+        Station increments ([m], [m], [-]), shape (B, 3 n), and a mask
+        of failed cases, shape (B,). A failed case needs the full solve.
+    """
     a, b, bad = _elimination.reduce_stations(jac, rhs, split, wall)
     mass, singular = _newton_steps(be, be.arr(a[2]), be.arr(-b[2]))
     bad |= singular
@@ -1770,6 +1791,43 @@ def _early_stop(res, level_min, smallest, no_step, at_one, stall_window, stall_f
     return None
 
 
+def _output_change(setup, state, ue, previous):
+    """Measure output changes across one accepted step on a fixed structure.
+
+    P. C. Bavitz (1975, NASA TN D-7718, pp. 10-11) checks lift between
+    viscous-inviscid iterations. Apply the NPARC Alliance guidance on
+    iterative convergence to all five outputs of interest here.
+
+    Parameters
+    ----------
+    setup : CaseSetup
+        Case data.
+    state : CaseState
+        State after the step.
+    ue : np.ndarray
+        Current edge speeds divided by the free-stream speed [-].
+    previous : tuple or None
+        Previous station variables ([m], [m], [-]) and edge speed ratios
+        [-]. None means that no accepted step at full coupling is available.
+
+    Returns
+    -------
+    float
+        Largest absolute change in Cl, Cd, Cm and both transition positions
+        x/c [-]. Return infinity if the comparison is unavailable.
+    """
+    if previous is None:
+        return np.inf
+    x0, ue0 = previous
+    with np.errstate(all="ignore"):
+        before = case_outputs(setup, replace(state, x=x0), ue0)
+        after = case_outputs(setup, state, ue)
+        changes = [after[key] - before[key] for key in ("Cl", "Cd", "Cm")]
+        changes.extend(np.subtract(after["xtr"], before["xtr"]))
+        largest = np.max(np.abs(changes))
+    return float(largest) if np.isfinite(largest) else np.inf
+
+
 def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, dtype=None, verbose=False,
                  omega0=None, stall_window=STALL_WINDOW, stall_factor=STALL_FACTOR,
                  divergence_factor=DIVERGENCE_FACTOR, lm_trials=LM_RETRY_TRIALS, retry_window=False):
@@ -1782,7 +1840,8 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
     states : list of CaseState
         First estimates (changed in place).
     tol : float
-        Convergence limit of the largest absolute residual [-].
+        Limit on the largest absolute residual and the absolute changes in
+        Cl, Cd, Cm and both transition positions x/c [-].
     max_iter : int
         Largest number of Newton iterations.
     xp : module
@@ -1854,6 +1913,7 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
     omega = np.full(nb, 1.0 / 64.0) if omega0 is None else np.asarray(omega0, dtype=float).copy()
     last_res = np.full(nb, np.inf)
     changed_prev = np.ones(nb, dtype=bool)
+    previous = [None] * nb
     active = list(range(nb))
     mats = {}
     best_res = np.full(nb, np.inf)
@@ -2039,7 +2099,9 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
                     stop = None
                 if at_one:
                     smallest[i] = min(smallest[i], float(res[k]))
-                if omega[i] == 1.0 and res[k] < tol and not changed[k] and not changed_prev[i]:
+                candidate = at_one and res[k] < tol and not changed[k] and not changed_prev[i]
+                change = _output_change(setups[i], states[i], ue_h[k], previous[i]) if candidate else np.inf
+                if change < tol:
                     results[i] = NewtonResult(states[i], ue_h[k], True, it, float(res[k]), "converged",
                                               int(n_lin[i]), "converged")
                     done.append(k)
@@ -2054,9 +2116,13 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
                     results[i]._window_stop = getattr(stop, "window", False)
                     done.append(k)
                 elif it == max_iter:
-                    results[i] = NewtonResult(states[i], ue_h[k], False, it, float(res[k]),
-                                              f"no convergence to tol={tol:g} in {max_iter} Newton iterations "
-                                              f"(largest residual {res[k]:.3e})", int(n_lin[i]), "max_iter")
+                    reason = (f"no convergence to tol={tol:g} in {max_iter} Newton iterations "
+                              f"(largest residual {res[k]:.3e})")
+                    if candidate:
+                        reason += (f". Largest output change {change:.3e}" if np.isfinite(change)
+                                   else ". No valid output comparison across an accepted step")
+                    results[i] = NewtonResult(states[i], ue_h[k], False, it, float(res[k]), reason,
+                                              int(n_lin[i]), "max_iter")
                     done.append(k)
                 changed_prev[i] = changed[k]
             keep = [k for k in range(len(active)) if k not in done]
@@ -2108,6 +2174,10 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
                             lam[k] *= 0.5
             for k, i in enumerate(active):
                 n_lin[i] += 1
+                # The update replaces x. Keep its old array and edge speeds
+                # by case index when the active batch shrinks. Only evaluate
+                # the outputs once the residual and structure tests pass.
+                previous[i] = (states[i].x, ue_k[k]) if omega[i] == 1.0 else None
                 if accept[k] and lam[k] >= LM_SWITCH and not singular[k]:
                     states[i].x = X_h[k] + lam[k] * dx_h[k]
                     lm_mu[i] = max(lm_mu[i] * 0.1, 1e-12)
@@ -2124,10 +2194,11 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
                     if xn is not None:
                         states[i].x = xn
                         no_step[i] = 0
-                    elif accept[k] and not singular[k]:
+                    elif accept[k] and lam[k] > 0.0 and not singular[k]:
                         states[i].x = X_h[k] + lam[k] * dx_h[k]
                         no_step[i] = 0
                     else:
+                        previous[i] = None
                         no_step[i] += 1
                         if singular[k] and omega[i] == 1.0:
                             # No Newton step exists and the fallback fails: the

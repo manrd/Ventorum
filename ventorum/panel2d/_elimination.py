@@ -112,7 +112,27 @@ def reduce_stations(jac, rhs, split, wall):
 
 @njit(cache=True, nogil=True)
 def recover(rhs, a, b, mass, bad):
-    """Recover theta and the third variable from the mixed mass step."""
+    """Recover the other two increments from the mixed mass step.
+
+    Parameters
+    ----------
+    rhs : np.ndarray
+        Negative residuals [-], shape (B, 3 n).
+    a, b : np.ndarray
+        Coefficients and right sides from ``reduce_stations``, shapes
+        (3, B, n, n) and (3, B, n).
+    mass : np.ndarray
+        Mass defect or displacement thickness increments [m], shape (B, n).
+    bad : np.ndarray
+        Mask of cases with a failed elimination or solve, shape (B,).
+
+    Returns
+    -------
+    np.ndarray
+        Steps in station order (theta [m], mixed variable [m], N or
+        square root of the shear coefficient [-]), shape (B, 3 n).
+        Failed cases have zero steps.
+    """
     nb, n = mass.shape
     out = np.zeros_like(rhs)
     for k in range(nb):
@@ -130,7 +150,23 @@ def recover(rhs, a, b, mass, bad):
 
 @njit(cache=True, inline="always")
 def _row_ok(jac, rhs, step, k, r):
-    """Check the backward error against the absolute terms in this equation."""
+    """Check the backward error against the absolute terms in this equation.
+
+    Parameters
+    ----------
+    jac, rhs : np.ndarray
+        Full Newton matrices and negative residuals [-], shapes
+        (B, 3 n, 3 n) and (B, 3 n).
+    step : np.ndarray
+        Station increments ([m], [m], [-]), shape (B, 3 n).
+    k, r : int
+        Case index and row index.
+
+    Returns
+    -------
+    bool
+        True if the error and scale are finite and the row meets the bound.
+    """
     error = -rhs[k, r]
     scale = abs(error)
     for j in range(rhs.shape[1]):
@@ -143,7 +179,21 @@ def _row_ok(jac, rhs, step, k, r):
 
 @njit(cache=True, nogil=True)
 def check_serial(jac, rhs, step):
-    """Return the cases that meet the error bound in every row."""
+    """Check each case in order until a row fails or all rows pass.
+
+    Parameters
+    ----------
+    jac, rhs : np.ndarray
+        Full Newton matrices and negative residuals [-], shapes
+        (B, 3 n, 3 n) and (B, 3 n).
+    step : np.ndarray
+        Station increments ([m], [m], [-]), shape (B, 3 n).
+
+    Returns
+    -------
+    np.ndarray
+        Boolean mask of cases that meet the bound in every row, shape (B,).
+    """
     nb, n3 = rhs.shape
     ok = np.ones(nb, dtype=np.bool_)
     for k in range(nb):
@@ -156,7 +206,21 @@ def check_serial(jac, rhs, step):
 
 @njit(cache=True, nogil=True, parallel=True)
 def check_parallel(jac, rhs, step):
-    """Run independent row checks in parallel with the same summation order."""
+    """Run independent row checks in parallel with the same summation order.
+
+    Parameters
+    ----------
+    jac, rhs : np.ndarray
+        Full Newton matrices and negative residuals [-], shapes
+        (B, 3 n, 3 n) and (B, 3 n).
+    step : np.ndarray
+        Station increments ([m], [m], [-]), shape (B, 3 n).
+
+    Returns
+    -------
+    np.ndarray
+        Boolean mask of cases that meet the bound in every row, shape (B,).
+    """
     nb, n3 = rhs.shape
     rows = np.empty((nb, n3), dtype=np.bool_)
     for i in prange(nb * n3):
