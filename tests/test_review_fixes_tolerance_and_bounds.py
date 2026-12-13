@@ -42,15 +42,21 @@ def test_round_off_hinges_are_one_hinge_on_a_shared_strip():
     assert lattice.n_chord == 10
 
 
-def test_unresolvable_shared_hinges_are_refused_quickly():
-    """Very close distinct hinges are refused with advice and no unbounded search."""
+def test_close_shared_hinges_use_distinct_nodes():
+    """Close hinges fit unless the strip has only one interior node."""
     sections = [vt.WingSection(0.0, 1.0), vt.WingSection(3.0 / 7.0, 1.0), vt.WingSection(4.0 / 7.0, 0.9),
                 vt.WingSection(1.0, 0.7)]
     ac = _wing([vt.ControlSurface("a", 0.0, 0.5, hinge_x_c=0.7),
                 vt.ControlSurface("b", 0.5, 1.0, hinge_x_c=0.70001)], sections)
     settings = vt.SolverSettings(solver_type="vlm", n_panels=7, spacing="uniform")
-    with pytest.raises(InputError, match="give the two controls the same hinge"):
-        build_lattice(ac, settings, n_chord=10, chord_spacing="uniform")
+    with pytest.raises(InputError, match="Use n_chord = 3"):
+        build_lattice(ac, settings, n_chord=2, chord_spacing="uniform")
+    lat = build_lattice(ac, settings, n_chord=10, chord_spacing="uniform")
+    nodes = np.cumsum(lat.panel_length.reshape(-1, 10), axis=1) / lat.chord[:, None]
+    shared = nodes[np.isclose(abs(lat.eta), 0.5)]
+    assert len(shared) == 2
+    for h in (0.7, 0.70001):
+        assert np.all(np.min(abs(shared - h), axis=1) < 1e-14)
 
 
 def test_history_trust_bands_follow_the_lowered_score():

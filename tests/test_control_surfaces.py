@@ -11,7 +11,7 @@ Tests verify:
 7. Rudder signs (side force CY < 0 and yawing moment Cn > 0).
 8. Twin rudders on mirrored vertical fins double the side force.
 9. Span limits snap to strip edges without altering section breaks.
-10. Chordwise hinge edge snapping on control strips only.
+10. Exact chordwise hinge placement on control strips and their joins.
 11. Cache key sensitivity to all control surface fields.
 12. Aircraft.set_deflection linking controls across surfaces by name.
 13. Input validation refusing invalid control definitions.
@@ -524,11 +524,11 @@ def test_span_limits_snap_to_strip_edges():
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# 10. Hinge snaps on control strips only
+# 10. Fit the hinge on control strips and their joins
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def test_hinge_snaps_on_control_strips_only():
-    """Prove that interior chordwise hinge snapping applies exclusively to the strips of the control and its joins.
+def test_hinge_grid_on_control_strips_only():
+    """Fit the hinge on the strips of the control and its joins.
 
     The joins that seal the side edges of a chordwise control (0.2 local
     chords, centred on each edge) reach a strip outside the control; that
@@ -556,7 +556,7 @@ def test_hinge_snaps_on_control_strips_only():
     other_strips = [s for s in range(lat.n_strips) if s not in ctrl_strips]
     assert other_strips
 
-    # For control strips, panel lengths of chord=1.0 at k=2 and k=3 are 0.2 and 0.3
+    # Only the two panels next to the hinge change at a clean strip boundary.
     for s in ctrl_strips:
         p_len_k2 = lat.panel_length[s * 4 + 2]
         p_len_k3 = lat.panel_length[s * 4 + 3]
@@ -568,7 +568,7 @@ def test_hinge_snaps_on_control_strips_only():
             p_len = lat.panel_length[s * 4 + k]
             assert abs(p_len - 0.25) <= 1e-12, f"Non-control strip {s} k={k} panel length {p_len} != 0.25"
 
-    # Edge length rule rejection: n_chord=2, hinge_x_c=0.97
+    # A short flap still gets one panel.
     wing2 = vt.LiftingSurface(
         semi_span=5.0,
         sections=[vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)],
@@ -576,18 +576,12 @@ def test_hinge_snaps_on_control_strips_only():
         n_panels=8,
     )
     lat2 = vt.build_lattice(vt.Aircraft(surfaces=[wing2]), n_chord=2)
-    assert lat2.control_info[0]["hinge_x_c_eff"] == 0.5
+    assert lat2.control_info[0]["hinge_x_c_eff"] == 0.97
+    np.testing.assert_allclose(lat2.panel_length[1::2], 0.03, rtol=0, atol=1e-15)
 
 
-def test_hinge_snap_warns():
-    """A hinge that no lattice node can reach gives a RuntimeWarning.
-
-    With 8 uniform chordwise panels, a hinge at x/c = 0.70 snaps to the node
-    at 0.75 (the panel after the hinge would grow to 1.4 times its length).
-    The warning names the control, the requested and the effective hinge, and
-    a chordwise count that puts a node near the hinge. A hinge at 0.75 lies on
-    a node and gives no warning. The lattice geometry does not change.
-    """
+def test_hinge_fit_without_snap_warning():
+    """Check both a fitted hinge and a hinge already on an edge."""
     def wing(h):
         return vt.LiftingSurface(
             semi_span=5.0,
@@ -598,11 +592,13 @@ def test_hinge_snap_warns():
         )
 
     lattice_cache.clear()
-    with pytest.warns(RuntimeWarning, match="hinge") as rec:
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
         lat = vt.build_lattice(vt.Aircraft(surfaces=[wing(0.70)]), n_chord=8, chord_spacing="uniform")
     msg = " ".join(str(w.message) for w in rec if "hinge" in str(w.message))
-    assert "'flap'" in msg and "0.7" in msg and "0.75" in msg and "n_chord =" in msg
-    assert lat.control_info[0]["hinge_x_c_eff"] == 0.75
+    assert msg == "" and not lat.mesh_warnings
+    assert lat.control_info[0]["hinge_x_c_eff"] == 0.70
+    np.testing.assert_allclose(lat.panel_length.reshape(-1, 8)[:, :6].sum(axis=1), 0.7, rtol=0, atol=1e-15)
 
     lattice_cache.clear()
     with warnings.catch_warnings():

@@ -197,6 +197,14 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The vortex lattice puts a chordwise panel edge exactly at every control hinge
+  and at the stored hinge station of a flapped section, for uniform and cosine
+  spacing, with the requested chord count. A hinge no longer snaps to the
+  nearest edge: on a NACA 0012 wing with a hinge at 0.85 chord and 16 uniform
+  panels the control flap derivative was 13 % low before. Control and shape
+  flaps now agree within about 3 % and converge with refinement. Results of
+  controls whose hinge was not on an edge change; clean wings and one-row
+  lattices do not.
 - The planform adjoint differentiates the moving camber points through the strip
   lift slope (it was 5 % to 18 % wrong on cambered wings whose section slope
   varies along the span), and the nonlinear lifting-line adjoint uses the

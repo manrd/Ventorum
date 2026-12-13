@@ -1704,7 +1704,6 @@ def _assemble_control_rig(
     """Assemble a :class:`_ControlRig` for *active_strip_ids*."""
     flap_field = lattice.geom_cache["flap_field"]
     flap_hinges = lattice.geom_cache["flap_hinges"]
-    n_s = rings.n_strips
     n_c = rings.n_chord
     n_p = rings.n_panels
     hinge_of = np.asarray(flap_field["hinge"], dtype=np.float64)
@@ -1723,13 +1722,14 @@ def _assemble_control_rig(
         edge_idx = q - sf.strips.start + side_q
         return np.asarray(sf.edge_le[edge_idx] + h_val * (sf.edge_te[edge_idx] - sf.edge_le[edge_idx]), dtype=np.float64)
 
-    panel_len = np.asarray(lattice.panel_length, dtype=np.float64).reshape(n_s, n_c)
-    chords = np.asarray(lattice.chord, dtype=np.float64)
+    strip_xi = flap_field.get("strip_xi")
+    if strip_xi is None:
+        base_xi = _chordwise_fractions(n_c, flap_field["chord_spacing"])
+        strip_xi = np.broadcast_to(base_xi, (rings.n_strips, n_c + 1))
     a0_arr = np.asarray(lattice.a0, dtype=np.float64)
     cp_frac = np.asarray(lattice.cp_frac, dtype=np.float64)
     leg_next = None if lattice.leg_next is None else np.asarray(lattice.leg_next, dtype=bool)
     sc = rings.side_counts
-    grids = [_chordwise_fractions(n_c, spacing) for spacing in ("uniform", "cosine")]
 
     strip_maps: list[_ControlStripMap] = []
     row_set: set[int] = set()
@@ -1738,17 +1738,8 @@ def _assemble_control_rig(
 
     for s in active_strip_ids:
         h = float(hinge_of[s])
-        # Summing panel lengths can move a point across the hinge by one
-        # rounding step. Use the builder's grid when its lengths match.
-        for grid in grids:
-            xi_s = grid.copy()
-            xi_s[1 + np.argmin(np.abs(grid[1:-1] - h))] = h
-            if np.array_equal(np.diff(xi_s) * chords[s], panel_len[s]):
-                break
-        else:
-            # A strip can contain more than one moved hinge node.
-            xi_s = np.r_[0.0, np.cumsum(panel_len[s] / max(float(chords[s]), 1e-300))]
-            xi_s[-1] = 1.0
+        # Use the exact grid that determined the steady panel turns.
+        xi_s = strip_xi[s]
         dx_s = np.diff(xi_s)
         xb_s = xi_s[:-1] + 0.25 * dx_s
         h_l, h_r = edge_hinge[s]
