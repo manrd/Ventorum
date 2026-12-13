@@ -40,9 +40,18 @@ The schema has no `anyOf` for `wing` and `aircraft`, because some clients drop i
 
 - `wing`: one lifting surface (for example a main wing).
 - `aircraft`: several surfaces, with reference values and a moment reference point (`surfaces` is required).
-- `shape`: optional airfoil section shape string on surfaces and sections (for example `"NACA 0012"` or `"NACA 2412"`). For vortex-lattice tools, cambered shapes place the lattice on the mean camber line; symmetric shapes give the flat mean line. For the 3D panel solver, section shapes define the thick closed surface mesh.
+- Give `shape` on a surface to set the airfoil shape for all its sections. A section can override this value. Give a NACA designation such as `"2412"`, multiline coordinate text in Selig or Lednicer format, or a file path with an extension such as `"wing.dat"`. The file must exist on the machine that runs the tool. For a remote server, send the text. It has the same point and text limits as the 2D airfoil tools.
+- The vortex lattice follows the mean camber line. A symmetric section has a flat mean line. A specified mean line raises the automatic chordwise panel count even for a symmetric section. Set the same `n_chord` when you compare shapes. The 3D panel solver uses the section shapes for the closed surface mesh.
 
-A call must give exactly one of the two. A call with both or neither is refused with `invalid_input`.
+If you give both `wing` and `aircraft` or omit both, the tool returns `invalid_input`.
+
+Use `ventorum_wing_analysis` for the vortex-lattice and lifting-line solvers.
+Use `ventorum_panel_analysis` for the 3D panel method.
+Both tools accept `settings.spacing` for the spanwise panel distribution.
+The default `"auto"` selects the spacing for the method and the surface.
+Use `"cosine"` to cluster panels at the root and tip, `"half-cosine"` at the tip,
+or `"root"` at the root. The other schemes are `"uniform"` and `"power"`.
+The schema lists the aliases that the Python solver accepts.
 
 - **Surface names are unique.** Two surfaces with the same `name` are refused with `invalid_input`: the inputs and outputs that name a surface would be ambiguous. Surfaces without `name` get the names `Wing`, `Surface_2`, `Surface_3`, ...; a mirror copy gets the name of its surface with ` (mirror)`.
 - **Dihedral of a symmetric surface.** A symmetric surface needs `|dihedral_deg|` at most 89. Nearer to 90 its two halves lie on the plane y = 0, and the call is refused with `invalid_input`. For a fin, set `symmetric: false`.
@@ -92,7 +101,11 @@ Example with `aircraft`:
 Every tool that solves gives the trust rating and the warnings of the solver result. The ratings are `HIGH`, `MODERATE`, `LOW` and `UNRELIABLE`. They come from an error model calibrated against known-answer cases, with uncalibrated envelope rules as caps (see the trust score chapter of the theory manual): read the warnings.
 
 - `ventorum_wing_analysis`, `ventorum_panel_analysis`, `ventorum_trim`, `ventorum_derivative_matrix`, `ventorum_dynamic_derivatives`, `ventorum_error_bars` (the fine level, the user mesh) and `ventorum_mesh_convergence` (the recommended mesh, else the reference mesh: see `trust_of`) give `trust` with `score`, `rating`, `warnings`, `recommendations`, `factors` and the heuristic bands.
-- The `settings` object of the lattice tools accepts `report_condition` (boolean, default false). When it is true, the vortex-lattice and linear lifting-line solves on the CPU estimate the 1-norm condition number of the system matrix; `ventorum_wing_analysis` gives it in `metrics.condition_number`, `ventorum_polar_sweep` in `condition_number` of each valid row of `polar_table` and in `polar_summary.condition_number_max` (with `condition_number_alpha_deg_at_max`, at every detail level), `ventorum_trim` in `condition_number` (the solve of the reported trim point), and `ventorum_ground_effect` in `condition_number` of each valid row (each height), in `free_air.condition_number` and in `summary.condition_number_max` (with `condition_number_h_m_at_max`, at every detail level); the value is null on the GPU and for the other solvers, and `settings_used.report_condition` echoes the setting. An estimate above 1e10 gives a trust warning: about 10 of the 16 float64 digits of the circulation can be lost.
+- Set `settings.report_condition` to true to request the 1-norm condition estimate of the system matrix [-]. The default is false. The vortex-lattice and linear lifting-line solvers compute the estimate on the CPU. The output repeats the setting in `settings_used.report_condition`. An estimate above 1e10 gives a trust warning because the circulation can lose about 10 of the 16 float64 digits.
+  - `ventorum_wing_analysis` gives `metrics.condition_number`. The trim tool gives `condition_number` at the reported trim point.
+  - `ventorum_polar_sweep` gives `condition_number` in each valid row of `polar_table`. At every detail level, `polar_summary` gives `condition_number_max` and `condition_number_alpha_deg_at_max` [deg].
+  - `ventorum_ground_effect` gives `condition_number` at each valid height and in `free_air`. At every detail level, `summary` gives `condition_number_max` and `condition_number_h_m_at_max` [m].
+  - If the estimate or the maximum is null, the same object gives `condition_number_reason`. It identifies the solver or GPU precision, a nonfinite estimate or a missing solve result.
 - `ventorum_polar_sweep`: each row of `polar_table` gives `trust_score`, `trust_rating` and `warnings`, the short labels of its warnings (for example `"Severe stall risk"`; at most 3, the count of the others in `warnings_not_shown`). `polar_summary` gives `trust_rating_lowest`, `trust_score_min`, `trust_alpha_deg_at_lowest` and `warnings`: each kind of warning once, as `{"warning": full text at the angle with the lowest score, "alpha_deg": [angles that have it]}` (at most 6, the count of the others in `warnings_not_shown`). These summary keys are also at `detail_level="summary"`, which has no `polar_table`. The executive summary names the lowest rating, its angle and its first warnings.
 - `ventorum_ground_effect` and `ventorum_batch_evaluate`: each row gives `trust_score`, `trust_rating`, `warnings` and `converged`; the ground-effect summary gives the lowest rating.
 - `ventorum_stability_derivatives`: `trust` covers the five cases. At `detail_level="summary"` it is compact: `score`, `rating`, `warnings` (at most 6) and `warnings_not_shown`. `stepped_trust_min` gives the stepped case with the lowest trust (`case`, `rating`, `score`, `base_rating`, `base_score`) when a stepped case has a lower trust than the base case, else `null`; `notes` then includes a note naming that case.
@@ -143,7 +156,7 @@ Tuning blocks the agent server and is outside the work budget. The tool returns 
 - `ventorum_error_bars` (`wing` or `aircraft`, `flight_condition`, `settings` (`n_panels` is the fine level N1, at least 16), `axes` (`body`, `stability` or `wind`; `all` is refused), `detail_level`, `input_uncertainties`): layer-1 numerical error bars of the six force and moment coefficients from three spanwise mesh levels. When `input_uncertainties` is omitted, only the numerical layer is included and `status_of_bars` is `numerical_only`.
 - `input_uncertainties` gives the layer-2 standard uncertainties (one standard deviation, never negative), with the unit in each key name: `alpha_deg`, `beta_deg`, `phi_deg` [deg], `V_inf_m_s` [m/s], `rho_kg_m3` [kg/m^3], `h_m` [m] (ground effect only), and `sections`, a JSON object of surface name to `a0_per_rad` [1/rad], `alpha_L0_deg` [deg], `Cd0` [-], `Cm0` [-]. The tool converts the angles to rad. The input layer is combined with the numerical layer by root sum of squares and `status_of_bars` is `numerical_and_input`. An error message gives the value in the unit of the input.
 - The work estimate is `N1^2 + N2^2 + N3^2`, plus `(1 + 2 max(1, k)) N1^2` for the input layer (one solve, then the adjoint or two solves per flow input; k = number of flow inputs). Reduce the work with fewer panels (smaller `n_panels`).
-- `method` selects the solver family: `lattice` (the default, with `settings`) or `panel3d` (the 3D panel method, with `panel_settings`). `panel_settings` has the keys of the `settings` of `ventorum_panel_analysis` (`n_chord`, default 40; `n_panels`, default 80; `panel_kutta`, `panel_backend`, `panel_ground_solver`, `panel_cache`). With `panel3d`, `settings` and `input_uncertainties` are refused, and `panel_settings` is refused with `lattice`.
+- `method` selects the solver family. Use `lattice` (the default) with `settings`, or `panel3d` with `panel_settings`. The panel study accepts `n_chord` (default 40), `n_panels` (default 80), `panel_kutta` (`"morino"` only), `panel_backend`, `panel_ground_solver` and `panel_cache`. The study uses automatic spacing. With `panel3d`, the tool refuses `settings` and `input_uncertainties`. With `lattice`, it refuses `panel_settings`.
 - **3D panel bars.** The user mesh is the coarsest level, not the fine level. The tool refines the chordwise and the spanwise panel count separately (3 levels each at ratio 1.5, so 5 solved meshes) and gives, per coefficient, the error estimate of the user mesh: the sum of the chordwise and the spanwise estimates (separable error model, see the theory manual of Ventorum-3DP). The output has the same fields as for the lattice: `error_bars` (`bars` with `value`, `interval_low`, `interval_high`, `status` `numerical_only`, `layers.numerical` with `half_width`, `state` and `f_extrapolated`, and `notes`), `levels` (the spanwise levels, user mesh first), `notes`, `status_of_bars`, `trust`, `device`, `precision`, `condition_used`, `settings_used` and `axes`. It adds `chord_levels`, `meshes` (`[n_span, n_chord]` of each solved mesh) and `mesh_convergence` (the chordwise and the spanwise convergence of each coefficient). The `state` of a bar is `monotonic` (both directions monotonic), `estimate` (both directions give an estimate) or `no_estimate` (a direction gives none: the bar has no interval). `CD` is the induced drag of the Trefftz plane, as in `ventorum_panel_analysis`.
 - **Mesh part only.** The panel bars give the mesh (discretisation) part only. The model-form error is not implemented, for the panel method and for the lattice solvers; the bars are not an error against experiment. The notes and the summary say this.
 - **Panel budget.** The panel study counts `N^3 / 3` operations for each of the 5 meshes (N solved panels of that mesh) against `MAX_PANEL_CALL_WORK`, and each mesh against `MAX_PANEL_PANELS` half-mesh panels. The finest meshes have about 2.25 times the panels of the user mesh, so the study costs about 30 solves of the user mesh, and the default panel mesh is above the budget. Give a smaller `n_panels` or `n_chord`.
@@ -257,8 +270,9 @@ keep their existing `controls` and `controls_dot` keys.
 
 - `ventorum_time_response` (`wing` or `aircraft`, `flight_condition`, `x_cg_m`, `t_end_s` or `n_steps`, optional `dt_s`, `motion`, `controls`, `gust`, `store`, `initial_wake`, `initial_wake_length_m`, `settings`, `detail_level`): time-domain prescribed-wake vortex-ring response in free air or flat-ground effect (`flight_condition.h_m`).
   - Give exactly one of `t_end_s` [s] or `n_steps` [-].
-  - `motion` takes any subset of `x_m`, `y_m`, `z_m` [m] and `roll_deg`, `pitch_deg`, `yaw_deg` [deg]. Each axis accepts one waveform object: `{"kind": "samples", "values": [...]}` (explicit samples of length `n_steps + 1`), `{"kind": "harmonic", "amplitude": ..., "frequency_hz": ..., "phase_deg": 0.0}`, `{"kind": "step", "amplitude": ..., "t_start_s": 0.0}`, or `{"kind": "ramp", "amplitude": ..., "duration_s": ..., "t_start_s": 0.0}` (all with optional `"offset"`).
-  - `controls` maps control-surface names to waveform objects [deg] of the same forms.
+  - `motion` takes any subset of `x_m`, `y_m`, `z_m` [m] and `roll_deg`, `pitch_deg`, `yaw_deg` [deg]. Each axis accepts a waveform object. Use `{"kind": "samples", "values": [...]}` for explicit samples. The other forms are `{"kind": "harmonic", "amplitude": ..., "frequency_hz": ..., "phase_deg": 0.0}`, `{"kind": "step", "amplitude": ..., "t_start_s": 0.0}`, or `{"kind": "ramp", "amplitude": ..., "duration_s": ..., "t_start_s": 0.0}`. These three forms also accept `"offset"`.
+  - `controls` maps control-surface names to the same waveforms [deg].
+  - The parser also accepts a bare array of `n_steps + 1` numbers for each motion axis or control. Give the initial value first. Use the same units as for the waveform object. If a client checks the object schema, wrap the array in `{"kind": "samples", "values": [...]}`.
   - `gust` accepts `{"kind": "sharp_edged", "amplitude_m_s": ..., "direction": "vertical", "x_front_m": 0.0}`, `{"kind": "one_minus_cosine", "amplitude_m_s": ..., "length_m": ..., "direction": "vertical", "x_front_m": 0.0}`, or `{"kind": "wind_shear", "profile": "linear" | "logarithmic", ...}` (`du_dz_per_s` with optional `u0_m_s`, `z_ref_m` for `"linear"`; `u_ref_m_s`, `z_ref_m`, `z0_m` for `"logarithmic"`).
   - `initial_wake` is `"impulsive"` (default, zero wake rows at `t = 0`) or `"steady"` (`N0 = ceil(L0 / dx_w)` steady initial wake rows at the mean pose before step 1, default `L0 = max(20 c_ref, 5 b_ref)` [m]). `initial_wake_length_m` [m] overrides `L0` and is allowed only with `initial_wake="steady"`.
   - `store` is `"loads"` (default) or `"strengths"` (adds `gamma_bound`, `gamma_wake` and `wake_corners`). Runs on the CPU in float64 or on the GPU (device and precision as set by `ventorum.gpu`); vortex-lattice solver only; optional `flight_condition.mach` follows the Python unsteady incompressible limit, with no unsteady compressibility correction.
@@ -315,7 +329,9 @@ print(res["alpha_deg"], res["Cl"], res["converged"])
   - `flight_condition`: one flight condition object (`V_inf_m_s`, `alpha_deg`, optional `beta_deg`, `rho_kg_m3` or `altitude_m`). Optional `h_m` (ground clearance height in metres) activates ground effect. A list of conditions is refused.
   - Optional top-level `n_chord` (chordwise panel count per surface [-], default 40, minimum 4) and `n_span` (spanwise panels per semi-span [-], default 80, minimum 4).
   - Optional reference values in `aircraft`: `S_ref_m2` [m^2], `c_ref_m` [m], `b_ref_m` [m], `ref_point_m` [m].
-  - `settings`: optional panel settings object with `n_chord` (chordwise panels per surface [-], default 40, minimum 4), `n_panels` (spanwise panels per semi-span [-], default 80, minimum 4), `panel_kutta`, `panel_backend`, `panel_ground_solver`, `panel_cache`.
+  - The optional `settings` object accepts `n_chord` (chordwise panels per surface [-], default 40, minimum 4), `n_panels` (spanwise panels per semi-span [-], default 80, minimum 4), `spacing`, `panel_kutta`, `panel_backend`, `panel_ground_solver` and `panel_cache`.
+  - Set `settings.panel_kutta` to `"morino"` for the default linear condition or `"pressure"` for the iterative condition that matches the pressure across the trailing edge.
+  - Set `return_mesh` to true to get the solved surface for a plot. The default is false. You can request the mesh with or without `cp` at any detail level.
   - `cp`: optional boolean (default false). When true, the output contains the surface pressure coefficients (`cp`) [-] per panel and the panel centroids `panel_centroids_m` [m].
   - `axes`: optional moment axes (`"body"`, `"stability"`, `"wind"`, or `"all"`, default `"body"`).
   - `detail_level`: optional detail level (`"summary"`, `"standard"` (the default), or `"full"`).
@@ -325,13 +341,13 @@ print(res["alpha_deg"], res["Cl"], res["converged"])
   - `dispatch`: execution record (`backend`, `device`, `ground_solver`).
   - `cp`: surface pressure coefficient array [-] per panel when `cp` is true. With a symmetric solve (no sideslip and every surface symmetric) it covers the solved right half (y >= 0) only.
   - `panel_centroids_m`: panel centroid coordinates [x, y, z] in metres [m], geometry axes (x aft, y right, z up), when `cp` is true.
+  - When `return_mesh` is true, `mesh.nodes_m` gives the node coordinates [x, y, z] in metres in geometry axes. Each row of `mesh.panels` gives four zero-based indices into `mesh.nodes_m`. Draw the corners in that order. The rows follow the order of `cp`. A symmetric solve returns the right half only.
 - **Work budget and limits:**
   - Factorization work is N^3 / 3 operations for N solved panels. When sideslip `beta != 0` or any surface has `symmetric: false`, the full mesh is solved instead of the half mesh.
   - The tool refuses a mesh larger than `MAX_PANEL_PANELS = 15000` half-mesh panels.
   - The tool refuses total call work above `MAX_PANEL_CALL_WORK = 2.0e12` operations before any solve. The refusal message gives the estimate and how to reduce it.
 - **Defaults and unexposed features:**
   - Defaults use backend `"auto"`, ground solver `"auto"`, and the solver cache enabled.
-  - The pressure Kutta condition is not exposed yet. The tool uses the Morino Kutta condition and refuses pressure Kutta requests.
   - Control surfaces are not exposed for the panel solver yet. Calls with control surfaces defined on any surface are refused when present at all with `invalid_input`.
 
 Example call:
@@ -377,6 +393,13 @@ print(bad["error"]["message"])
 ```
 
 `get_tool_schemas(format=...)` exports the same schemas for OpenAI, Anthropic, Gemini and MCP.
+
+For a client with a small context, call `get_tool_schemas("openai", compact=True)`
+or set `compact=True` with another format. This keeps the first sentence of
+each tool description and omits parameter descriptions. Each JSON Schema
+uses local `$defs` and `$ref` for repeated objects. Resolve each reference
+from the input schema of its tool. Gemini keeps these objects inline and
+retains its compatibility hints. The input checks stay the same.
 
 The Gemini form uses the OpenAPI 3.0 subset that Gemini accepts. Gemini refuses an object without properties, so a tool without arguments has no `parameters`, and a map of names (`input_uncertainties.sections` of `ventorum_error_bars`) is a string of JSON text. The dispatcher decodes this text back into the object.
 

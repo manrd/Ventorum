@@ -60,6 +60,9 @@ a minor version can change a public interface.
   "+0.000 %" on every platform.
 
 ### Added
+- Agent tools: a wing or section `shape` accepts airfoil coordinate text (Selig or Lednicer) as the 2D airfoil tools do; file paths are documented.
+- Agent tools: the 3D panel analysis accepts the pressure Kutta condition, settings accept the spanwise spacing schemes of the Python API, and the panel analysis can return the node coordinates and panel indices (`return_mesh`).
+- Agent tools: a null condition estimate comes with `condition_number_reason`; `get_tool_schemas` has a compact export for clients with a small context.
 
 - Add optional elliptic bodies to aircraft geometry, copies and JSON.
   The new `ventorum.bodies` package computes isolated loads, ground clearance
@@ -139,6 +142,7 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The control schema gives `hinge_x_c` an exclusive maximum of 1, as the parser requires.
 - Use both mesh changes for numerical error bars above the formal order of
   two. Give no interval when the three mesh values oscillate.
 - Use 400 odd terms in Glauert's monoplane reference to resolve the printed

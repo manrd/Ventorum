@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 
 from ventorum.agent import call_tool, get_tool_schemas, handle_message
@@ -134,13 +135,63 @@ def test_panel_analysis_refuses_controls():
     assert "not exposed yet" in p["error"]["message"].lower()
 
 
-def test_panel_analysis_refuses_pressure_kutta():
-    """The pressure Kutta condition is not exposed yet and is refused."""
-    p = panel_analysis(wing=RECT, settings={"panel_kutta": "pressure"}, **SMALL_MESH)
+def test_panel_analysis_pressure_kutta_and_spacing_match_direct_solve():
+    """Pass the two settings to the solve and keep the panel order of Cp."""
+    from ventorum.agent.schemas import build_aircraft_from_spec, build_flight_condition_from_spec
+    from ventorum.core.datatypes import SolverSettings
+
+    settings = {"panel_kutta": "pressure", "spacing": "uniform", "panel_backend": "numpy"}
+    cond = {"alpha_deg": 4.0}
+    p = call_tool("panel_analysis", {"wing": RECT, "settings": settings, "flight_condition": cond,
+                                     "return_mesh": True, "cp": True, **SMALL_MESH})
+    assert p["status"] == "success", p
+    strict_json(p)
+    assert p["settings_used"]["panel_kutta"] == "pressure"
+    assert p["settings_used"]["spacing"] == "uniform"
+    direct = make_solver("panel3d").solve(
+        build_aircraft_from_spec(wing=RECT), build_flight_condition_from_spec(cond),
+        SolverSettings(solver_type="panel3d", n_chord=6, n_panels=8, **settings),
+    )
+    mesh = direct.details["mesh"]
+    assert np.array_equal(p["mesh"]["nodes_m"], mesh.nodes)
+    assert np.array_equal(p["mesh"]["panels"], mesh.panels)
+    assert np.array_equal(p["cp"], direct.details["cp"])
+    assert len(p["mesh"]["panels"]) == len(p["cp"]) == len(p["panel_centroids_m"])
+
+
+def test_panel_error_bars_still_refuse_pressure_kutta():
+    """The separate panel_settings of the error bars still require Morino."""
+    p = call_tool("error_bars", {"wing": RECT, "method": "panel3d",
+                                 "panel_settings": {"panel_kutta": "pressure", "n_chord": 6, "n_panels": 8}})
     assert p["status"] == "error", p
     assert p["error"]["type"] == "invalid_input"
     assert "pressure kutta" in p["error"]["message"].lower()
     assert "not exposed yet" in p["error"]["message"].lower()
+
+
+def test_panel_mesh_is_optional_and_independent_of_cp():
+    plain = panel_analysis(wing=RECT, cp=True, **SMALL_MESH)
+    assert plain["status"] == "success", plain
+    assert "mesh" not in plain
+    assert plain["settings_used"]["panel_kutta"] == "morino"
+    p = panel_analysis(wing=RECT, flight_condition={"beta_deg": 3.0}, return_mesh=True,
+                       detail_level="summary", **SMALL_MESH)
+    assert p["status"] == "success", p
+    assert "cp" not in p and "panel_centroids_m" not in p
+    nodes = np.asarray(p["mesh"]["nodes_m"])
+    panels = np.asarray(p["mesh"]["panels"])
+    assert nodes.shape[1] == 3 and nodes[:, 1].min() < 0 < nodes[:, 1].max()
+    assert panels.shape == (p["settings_used"]["solved_panels"], 4)
+    assert panels.dtype.kind in "iu" and panels.min() == 0 and panels.max() < len(nodes)
+
+
+@pytest.mark.parametrize("args", [{"return_mesh": "true"}, {"return_mesh": None},
+                                  {"settings": {"panel_kutta": "unknown"}}, {"settings": {"spacing": "unknown"}}])
+def test_panel_analysis_checks_new_inputs(args):
+    with patch("ventorum.solvers.factory.make_solver") as factory:
+        p = panel_analysis(wing=RECT, **SMALL_MESH, **args)
+        assert p["error"]["type"] == "invalid_input", p
+        factory.assert_not_called()
 
 
 def test_panel_analysis_ground_strike_returns_error():
@@ -298,7 +349,9 @@ def test_panel_analysis_strict_validation():
 
 
 def test_wing_analysis_with_and_without_shape():
-    """wing_analysis accepts shape; cambered shape differs from default, symmetric shape matches."""
+    """Check the automatic meshes and compare the mean lines on each common mesh."""
+    import ventorum as vt
+    from ventorum.agent.schemas import build_aircraft_from_spec, build_flight_condition_from_spec
     from ventorum.agent.tools import wing_analysis
 
     res_none = wing_analysis(wing=RECT, flight_condition={"alpha_deg": 4.0}, detail_level="summary")
@@ -310,6 +363,19 @@ def test_wing_analysis_with_and_without_shape():
     res_cam = wing_analysis(wing={**RECT, "shape": "2412"}, flight_condition={"alpha_deg": 4.0}, detail_level="summary")
     assert res_cam["status"] == "success", res_cam
 
+    # A mean line raises the automatic chordwise count, even for a symmetric section.
+    fc = build_flight_condition_from_spec({"alpha_deg": 4.0})
+    for spec, result in ((RECT, res_none), ({**RECT, "shape": "0012"}, res_sym), ({**RECT, "shape": "2412"}, res_cam)):
+        direct = vt.analyze(build_aircraft_from_spec(wing=spec), fc, vt.SolverSettings())
+        assert result["settings_used"]["n_chord_used"] == direct.details["lattice"].n_chord
+        assert result["metrics"]["CL"] == round(float(direct.totals.CL), 6)
+    sym_coarse = wing_analysis(wing={**RECT, "shape": "0012"}, flight_condition={"alpha_deg": 4.0},
+                               settings={"n_chord": res_none["settings_used"]["n_chord_used"]})
+    assert sym_coarse["metrics"]["CL"] == pytest.approx(res_none["metrics"]["CL"], abs=1e-5)
+    assert abs(res_cam["metrics"]["CL"] - res_none["metrics"]["CL"]) > 0.05
+
+    res_none = wing_analysis(wing=RECT, flight_condition={"alpha_deg": 4.0},
+                             settings={"n_chord": res_sym["settings_used"]["n_chord_used"]})
     assert res_sym["metrics"]["CL"] == pytest.approx(res_none["metrics"]["CL"], abs=1e-5)
     assert abs(res_cam["metrics"]["CL"] - res_none["metrics"]["CL"]) > 0.05
 
