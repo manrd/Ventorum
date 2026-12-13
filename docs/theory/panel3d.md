@@ -287,7 +287,7 @@ An open corner, a cut edge or an incomplete set of surface quadrilaterals keeps 
 For a resolved row let $R=|\Delta x_{\mathrm{LE}}|/(2 r_{\mathrm{LE}})$.
 Blend the Green-Gauss row $G_i$ and the directional row $H_i$ before the velocity calculation.
 
-$$w=\operatorname{clip}\left(\frac{R-4.3}{1.1},0,1\right),\qquad
+$$w=\operatorname{clip}\left(\frac{R-0.7}{0.2},0,1\right),\qquad
 \nabla_s\mu_i=[(1-w)G_i+wH_i]\boldsymbol{\mu}.$$
 
 The weight depends only on geometry. The gradient stays linear in the doublets.
@@ -315,25 +315,54 @@ gives the tangent-plane gradient even when the medians are oblique.
 The CPU and GPU use the same sparse operator for both Kutta conditions.
 The wake strengths and the Trefftz drag do not change.
 
-The calibration used a rectangular AR 5 NACA 0012 wing at 10 deg angle of attack.
-It covered 30 and 45 deg sweep, 6, 11, 16, 17, 22 and 44 uniform strips per half-span,
-and 36 and 72 panels per side of the section.
-The reference used cubic splines of the doublets on a 60 by 112 cosine mesh at span fraction 0.005.
-The comparison used the local $x/c$ of each of the first three panel centres on both sides.
-The search used steps of 0.1 radius. It kept the node gradient on the narrow-strip check
-and the full directional derivative on the wide cosine-strip check.
-The lowest root-mean-square error in $C_p$ was 0.595 for the ramp from 4.3 to 5.4 radii.
-The five-radius switch gave 0.609. Green-Gauss alone gave 3.928 and the directional fit alone gave 0.612.
-The optimum depends on the sample positions.
+The ramp limits come from a comparison with a fine-mesh reference.
+The wings are rectangular, AR 5, with NACA 0006, 0012 and 2412 sections, 30 and 45 deg sweep,
+and 4 and 10 deg angle of attack. The coarse meshes have 6 to 66 uniform strips
+or 8 to 22 cosine strips per half-span, and 36, 40 or 72 panels per side of the section (93 meshes).
+For each case the reference uses only the solved doublets of a cosine mesh with 60 strips
+and 112 panels per side. Cubic splines in span (on the positive half only) and in the signed cosine
+angle around the section give the two surface derivatives. Bernoulli's equation then gives $C_p$.
+Each coarse panel of rows 0, 1 and 2 is compared with the reference at its own centre:
+the same span fraction, the same local $x/c$ and the same side.
+A read point at one fixed span fraction for all meshes is not correct, because the root pressure
+changes strongly with the span fraction near the apex.
+From the 48 by 80 to the 60 by 112 mesh the reference changes by at most 0.04 (NACA 0012),
+0.05 (NACA 2412) and 0.20 (NACA 0006) at the sample points.
+
+The table gives the mean of the root-mean-square $C_p$ error of the six panels of each case
+(the six panels of one mesh at one incidence have equal weight), for bands of $R$.
+The last column gives the number of cases where Green-Gauss alone is more accurate.
+
+| $R$ | Cases | Green-Gauss | Directional | Ramp 0.7 to 0.9 | Green-Gauss better |
+| --- | --- | --- | --- | --- | --- |
+| below 0.7 | 12 | 0.085 | 0.114 | 0.085 | 12 |
+| 0.7 to 0.9 | 12 | 0.130 | 0.106 | 0.104 | 4 |
+| 0.9 to 2 | 42 | 0.218 | 0.106 | 0.106 | 11 |
+| 2 to 5 | 48 | 0.543 | 0.137 | 0.137 | 0 |
+| above 5 | 72 | 35.716 | 0.765 | 0.765 | 0 |
+
+Over all 186 cases the mean error is 14.029 with Green-Gauss alone, 0.369 with the directional
+fit alone, 0.501 with the earlier ramp from 4.3 to 5.4 radii and 0.367 with the ramp from 0.7 to 0.9.
+A search on a grid of 0.05 radius gives the lowest mean, 0.367, for limits near 0.75 and 0.8.
+For NACA 0012 and 2412 alone the best start is 0.7 and the best end is 0.75 to 0.85.
+Ventorum uses 0.7 and 0.9: a finite width keeps the operator continuous in the sweep offset.
+Where Green-Gauss is better above $R = 0.9$, it is better by at most 0.03, all at 45 deg sweep and mostly at 4 deg.
+With cosine span spacing and 16 or more strips, NACA 0012 and 2412 at 30 deg sweep give $R$ below 0.5,
+so these results do not change. At 45 deg the 16-strip cosine mesh gives $R$ from 0.70 to 0.78 for these two sections.
+The thin NACA 0006 nose gives $R$ from 0.95 to 3.1 on the same cosine meshes.
+The large errors above $R = 5$ come from NACA 0006: 36 chord panels do not resolve its nose
+radius of 0.004 chord, and both methods have errors of order 1 there.
+These limits are tested only for these three sections, the two incidences and rows 0 to 2.
+The script that produces the numbers is kept with the evidence of this change.
 
 For the odd field $\mu=y$ with unit slope, the exact gradient is
-$\mathbf{e}_y-n_y\mathbf{n}$. At 45 deg sweep with 16 uniform strips and 36 chord panels,
-the blend raises the root-mean-square vector error on these rows from round-off
-with the full directional fit to 0.00185. Green-Gauss alone gives 0.00597.
+$\mathbf{e}_y-n_y\mathbf{n}$. The full directional rows give it to round-off.
+Inside the ramp the blend gives an error between that of Green-Gauss and zero.
 
 The trust check estimates the radius from the input section, which can differ slightly from the mesh fit.
-It warns whenever the half-strip offset exceeds five input nose radii, even with the directional fit.
-The trust score covers integrated loads. Large local pressure errors can remain aft of the first rows.
+It warns whenever the half-strip offset exceeds five input nose radii, also with the directional fit.
+This warning is about the rows aft of rows 0 to 2. There the gradient stays Green-Gauss,
+and a wide root strip can still give large local pressure errors. The trust score covers integrated loads.
 Compare pressure at fixed local $x/c$ and span fraction on the same side of the wing.
 Use a narrower root strip, for example the default cosine span spacing.
 

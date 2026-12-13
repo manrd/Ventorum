@@ -749,15 +749,27 @@ def _gradient_matrix(rows: list, cols: list, vals: list, n_p: int) -> scipy.spar
     return op
 
 
-def _swept_nose_weight(offset: float, radius: float) -> float:
-    """Return the directional weight for a half-strip offset and nose radius [m].
+#: Ratio R [-] of the half-strip leading-edge offset to the mesh nose
+#: radius where the directional weight starts to increase from zero, and
+#: where it reaches one. A Ventorum choice from a comparison of the first
+#: three root rows with a fine-mesh reference read at each panel centre
+#: (NACA 0006, 0012 and 2412, 30 and 45 deg sweep, 4 and 10 deg incidence;
+#: see the theory manual).
+SWEPT_NOSE_RAMP_START = 0.7
+SWEPT_NOSE_RAMP_END = 0.9
 
-    The ramp minimises the root pressure error on the swept NACA 0012
-    meshes in the theory manual. A zero radius leaves no resolved row.
+
+def _swept_nose_weight(offset: float, radius: float) -> float:
+    """Return the directional weight [-] for a half-strip offset and nose radius [m].
+
+    The weight is 0 for R at or below ``SWEPT_NOSE_RAMP_START`` and 1 for
+    R at or above ``SWEPT_NOSE_RAMP_END``, linear in between. A zero
+    radius leaves no resolved row.
     """
     if radius <= 0.:
         return 0.
-    return float(np.clip((offset / radius - 4.3) / 1.1, 0., 1.))
+    ratio = offset / radius
+    return float(np.clip((ratio - SWEPT_NOSE_RAMP_START) / (SWEPT_NOSE_RAMP_END - SWEPT_NOSE_RAMP_START), 0., 1.))
 
 
 def _swept_nose_rows(pts, ids, quad, wake):
@@ -979,7 +991,7 @@ def build_surface_gradient_operator(
        the pressure Kutta iteration needs.
     4. Wide swept roots. Blend the Green-Gauss rows with the directional
        rows of :func:`_nose_gradient_entries`. The weight increases from
-       zero to one as the half-strip offset increases from 4.3 to 5.4
+       zero to one as the half-strip offset increases from 0.7 to 0.9
        mesh nose radii. See :func:`_swept_nose_stencils` for the gate.
 
     The previous operator (inverse-distance node values for all groups) is

@@ -14,6 +14,8 @@ from ventorum.panel3d.mesh import _resample_section, _split_selig, mesh_lifting_
 from ventorum.panel3d.post import (
     FOLD_ANGLE_DEG,
     _gradient_operator_arrays,
+    SWEPT_NOSE_RAMP_END,
+    SWEPT_NOSE_RAMP_START,
     _swept_nose_weight,
     build_surface_gradient_operator,
     compute_surface_velocity_and_cp,
@@ -173,10 +175,10 @@ def test_wide_swept_root_pressure(ns, nc, kutta):
 
 
 @pytest.mark.parametrize("sweep,spacing,ns,nc", [
-    (0., "uniform", 6, 36), (45., "cosine", 12, 36), (45., "uniform", 22, 20), (45., "uniform", 6, 8),
+    (0., "uniform", 6, 36), (45., "cosine", 22, 36), (30., "cosine", 16, 40), (45., "uniform", 6, 8),
 ])
 def test_ungated_operator_bits(sweep, spacing, ns, nc):
-    """Keep every entry for zero sweep, narrow strips and unresolved noses."""
+    """Keep every entry for zero sweep, narrow cosine root strips (R below the ramp) and unresolved noses."""
     solver = PanelSolver(_mesh(73, ns, nc, sweep=sweep, spacing=spacing), backend="numba")
     old = _node_operator(solver)
     for key in ("indptr", "indices", "data"):
@@ -251,7 +253,26 @@ def test_swept_nose_continuity_at_warning_limit():
     assert np.max(np.abs(gradients[0] - gradients[1])) < 1e-6 * scale
 
 
-@pytest.mark.parametrize("ratio", [4.2, 4.3, 4.575, 4.85, 5., 5.125, 5.4, 5.5])
+def test_swept_nose_weight_limits():
+    """The weight is 0 at and below the ramp start and 1 at and above the ramp end."""
+    radius = 0.015
+    start, end = SWEPT_NOSE_RAMP_START, SWEPT_NOSE_RAMP_END
+    # The theory manual gives the calibration of these limits. Change both together.
+    assert (start, end) == (0.7, 0.9)
+    for ratio in (0., 0.5 * start, start):
+        assert _swept_nose_weight(ratio * radius, radius) == 0.
+    for ratio in (end, 2. * end, 50.):
+        assert _swept_nose_weight(ratio * radius, radius) == 1.
+    ratios = np.linspace(start, end, 21)
+    weights = [_swept_nose_weight(r * radius, radius) for r in ratios]
+    np.testing.assert_allclose(weights, np.linspace(0., 1., 21), rtol=0., atol=1e-12)
+    assert _swept_nose_weight(0.2, 0.) == 0.
+
+
+_RAMP = (SWEPT_NOSE_RAMP_START, SWEPT_NOSE_RAMP_END)
+
+
+@pytest.mark.parametrize("ratio", [_RAMP[0] - 0.1, _RAMP[0], 0.5 * sum(_RAMP), _RAMP[1], _RAMP[1] + 0.1])
 def test_swept_nose_ramp(ratio):
     """Recover the blend from a field that the directional fit differentiates exactly."""
     ns, nc = 11, 36
@@ -265,15 +286,38 @@ def test_swept_nose_ramp(ratio):
     offset = 0.5 * abs(strip[0, 3, 0] - strip[0, 0, 0])
     actual = offset / section_nose_radius(contour[:, ::2])
     assert actual == pytest.approx(ratio, rel=1e-9)
-    weight = np.clip((actual - 4.3) / 1.1, 0., 1.)
+    weight = np.clip((actual - _RAMP[0]) / (_RAMP[1] - _RAMP[0]), 0., 1.)
     gate = np.isin(mesh.strip, [ns - 1, ns]) & (mesh.chord_index < 3)
     y = geom.centroid[:, 1]
     exact = np.array([0., 1., 0.]) - geom.normal[:, 1, None] * geom.normal
     old = surface_gradient(_node_operator(solver), y)
     new = surface_gradient(solver._grad_op, y)
-    assert np.max(np.abs(old[gate] - exact[gate])) > 1e-3
+    assert np.max(np.abs(old[gate] - exact[gate])) > 1e-6
     np.testing.assert_allclose(new[gate], (1. - weight) * old[gate] + weight * exact[gate], rtol=0., atol=1e-12)
     np.testing.assert_array_equal(new[~gate], old[~gate])
+
+
+#: Reference Cp of the first three root rows (upper, lower for rows 0, 1, 2)
+#: of the 45 deg uniform 22 x 36 wing at 10 deg incidence, read at each
+#: panel centre from cubic splines of the doublets of a 60 x 112 cosine
+#: mesh. The 56 x 96 mesh changes these values by at most 0.004. The
+#: calibration script of the root ramp produces them.
+_ROOT_REFERENCE_22_36 = (-0.4118292330333284, 0.26970106320480147, -0.7613311974420311,
+                         0.5284588259195634, -0.9207025751922986, 0.6089168236014461)
+
+
+def test_root_nose_against_centroid_reference():
+    """At R = 3.7 the directional rows meet the fine-mesh reference. The node rows do not."""
+    mesh = _mesh(73, 22, 36)
+    cond = FlightCondition(V_inf=30., alpha=np.radians(10.))
+    solver = PanelSolver(mesh, backend="numba")
+    ref = PanelSolver(mesh, backend="numba")
+    ref._grad_op = _node_operator(ref)
+    rows = np.flatnonzero((mesh.kind == "surface") & (mesh.strip == 0) & (mesh.chord_index < 3))
+    np.testing.assert_array_equal(mesh.side[rows], [1, -1, 1, -1, 1, -1])
+    error = np.abs(solver.solve(cond).cp[rows] - _ROOT_REFERENCE_22_36)
+    assert np.max(error) < 0.2
+    assert np.max(np.abs(ref.solve(cond).cp[rows] - _ROOT_REFERENCE_22_36)) > 0.5
 
 
 @pytest.mark.parametrize("sweep,half,nc", [(45., True, 36), (-45., False, 36), (45., True, 72)])
