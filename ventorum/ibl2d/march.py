@@ -250,6 +250,13 @@ def station_newton(kind, st1, ue2, dxi, re, guess, *, ncrit=None, w_forced=None,
     if law is not None:
         ue2 = law[0]
     xp = _xp_of(ue2)
+    if kind == eq.TRANSITION and ncrit is not None:
+        # The initial march supplies only the upstream state and a trip.
+        # Keep its estimate fixed during this local solve. The global
+        # Newton system supplies the downstream speed for onset.
+        upstream = tuple(variables(st1, xp=xp, derivatives=False))
+        w_forced = eq.transition_fraction(upstream, dxi, re, ncrit, w_forced).val
+        ncrit = None
     if tol is None:
         tol = 1e-10 if (xp is np or ue2.dtype == xp.float64) else 1e-5
     th, ds, c = (g * 1.0 for g in guess)

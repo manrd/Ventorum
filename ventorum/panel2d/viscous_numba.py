@@ -95,11 +95,11 @@ def flat_lists(lists):
     Returns
     -------
     tuple
-        Interval arrays (kind, b, g0, g1, g2, dxi, dxi0, wf, nc), similarity
+        Interval arrays (kind, b, g0, g1, g2, dxi, dxi0, wf, nc, onset), similarity
         arrays (b, g, gu, gl, cu, cl, ds) and trailing-edge arrays (b, gu,
         gl, gw, gap, tu, tl).
     """
-    kinds, cols = [], {k: [] for k in ("b", "g0", "g1", "g2", "dxi", "dxi0", "wf", "nc")}
+    kinds, cols = [], {k: [] for k in ("b", "g0", "g1", "g2", "dxi", "dxi0", "wf", "nc", "onset")}
     for kind, lst in lists.kinds.items():
         if lst["b"].size == 0:
             continue
@@ -111,7 +111,8 @@ def flat_lists(lists):
         return np.ascontiguousarray(np.concatenate(parts) if parts else np.zeros(0), dtype=dtype)
 
     ints = ("b", "g0", "g1", "g2")
-    interval = (cat(kinds, np.int64),) + tuple(cat(cols[k], np.int64 if k in ints else np.float64) for k in cols)
+    interval = (cat(kinds, np.int64),) + tuple(
+        cat(cols[k], np.int64 if k in ints else np.bool_ if k == "onset" else np.float64) for k in cols)
     sm = lists.sim
     sim = tuple(np.ascontiguousarray(sm[k], dtype=np.int64 if k in ("b", "g", "gu", "gl") else np.float64)
                 for k in ("b", "g", "gu", "gl", "cu", "cl", "ds"))
@@ -645,10 +646,16 @@ def _clip01(w):
 
 @njit(cache=True)
 def transition_fraction(s1, dxi, re, ncrit, w_forced):
-    """Return the fraction w of the transition interval (not clipped); see the reference equations."""
+    """Return the upstream estimate for the initial march."""
+    ta = laminar_terms(s1[0], s1[1], s1[2], s1[3], re)
+    return _upstream_fraction(s1, ta, dxi, ncrit, w_forced)
+
+
+@njit(cache=True)
+def _upstream_fraction(s1, ta, dxi, ncrit, w_forced):
+    """Return the fraction w [-] when onset is upstream or growth cannot reach ncrit."""
     th1 = s1[0]
     n1 = s1[2]
-    ta = laminar_terms(s1[0], s1[1], s1[2], s1[3], re)
     if ta[6][0] > 0.0:
         inc = _muls(ta[5], dxi)
     else:
@@ -661,6 +668,31 @@ def transition_fraction(s1, dxi, re, ncrit, w_forced):
     if wf[0] < w_free[0]:
         return wf
     return w_free
+
+
+@njit(cache=True)
+def _coupled_fraction(s1, u2, dxi, re, ncrit, w_forced, predict=True):
+    """Include onset and its derivatives as in ibl2d.equations._coupled_fraction."""
+    ta = laminar_terms(s1[0], s1[1], s1[2], s1[3], re)
+    full = _muls(ta[5], dxi)
+    if predict and ta[6][0] <= 0.0 and full[0] > 0.0 and s1[2][0] + full[0] >= ncrit:
+        start = (s1[0][0], s1[1][0], s1[2][0], s1[3][0])
+        th, ds, nn, ok, _ = station_newton(LAMINAR, start, u2[0], dxi, re, start[:3], ncrit, 2.0,
+                                            False, 0.0, 0.0, np.nan)
+        if ok and nn > start[2]:
+            # Solve F_y.T p = -e3 for the three local variables y [m, m, -].
+            a = (_seed(start[0], 0), _seed(start[1], 1), _seed(start[2], 2), _seed(start[3], 3))
+            b = (_seed(th, 4), _seed(ds, 5), _seed(nn, 6), _seed(u2[0], 7))
+            f, g, h = interval_residuals(LAMINAR, a, b, dxi, re)
+            jt = ((f[1][4], g[1][4], h[1][4]), (f[1][5], g[1][5], h[1][5]), (f[1][6], g[1][6], h[1][6]))
+            p, regular = _solve3(jt, (0.0, 0.0, 1.0))
+            if regular:
+                d = _lift3(nn, p[0], f, p[1], g, p[2], h)[1]
+                pred = _add(_lift3(nn, d[0], s1[0], d[1], s1[1], d[2], s1[2]), _lift2(0.0, d[3], s1[3], d[7], u2))
+                w = _rsubs(1.0, _div(_subs(pred, ncrit), full))
+                if w[0] <= w_forced:
+                    return w
+    return _upstream_fraction(s1, ta, dxi, ncrit, w_forced)
 
 
 @njit(cache=True)
@@ -677,11 +709,17 @@ def _ceq_state(th, ds, ue, re):
 
 
 @njit(cache=True)
-def transition_residuals(s1, s2, dxi, re, ncrit, w_forced):
+def transition_residuals(s1, s2, dxi, re, ncrit, w_forced, predict=True):
     """Return the residuals of the transition interval and the fraction w; see the reference equations."""
+    w = _coupled_fraction(s1, s2[3], dxi, re, ncrit, w_forced, predict)
+    return _transition_parts(s1, s2, dxi, re, ncrit, w)
+
+
+@njit(cache=True)
+def _transition_parts(s1, s2, dxi, re, ncrit, w):
+    """Add the laminar and turbulent residuals at fraction w [-]."""
     th1, ds1, n1, u1 = s1
     th2, ds2, c2, u2 = s2
-    w = transition_fraction(s1, dxi, re, ncrit, w_forced)
     wc = _clip01(w)
     tht = _add(th1, _mul(wc, _sub(th2, th1)))
     dst = _add(ds1, _mul(wc, _sub(ds2, ds1)))
@@ -702,9 +740,9 @@ def transition_residuals(s1, s2, dxi, re, ncrit, w_forced):
 
 
 @njit(cache=True)
-def post_transition_residuals(s0, s1, s2, dxi0, dxi, re, ncrit, w_forced0):
+def post_transition_residuals(s0, s1, s2, dxi0, dxi, re, ncrit, w_forced0, predict=True):
     """Return the residuals of the interval after the transition interval; see the reference equations."""
-    wc = _clip01(transition_fraction(s0, dxi0, re, ncrit, w_forced0))
+    wc = _clip01(_coupled_fraction(s0, s1[3], dxi0, re, ncrit, w_forced0, predict))
     t1 = turbulent_terms(s1[0], s1[1], s1[2], s1[3], re, False)
     t2 = turbulent_terms(s2[0], s2[1], s2[2], s2[3], re, False)
     wb = _adds(_muls(wc, 0.5), 0.5)
@@ -789,7 +827,7 @@ def evaluate(interval, sim, te, Xd, UE, re_b, R, J, Ju, need_jac):
     need_jac : bool
         Fill J and Ju.
     """
-    kind, ib, ig0, ig1, ig2, idxi, idxi0, iwf, inc = interval
+    kind, ib, ig0, ig1, ig2, idxi, idxi0, iwf, inc, onset = interval
     # Each interval writes its own rows (those of its downstream station).
     for e in range(kind.shape[0]):
         b = ib[e]
@@ -802,9 +840,9 @@ def evaluate(interval, sim, te, Xd, UE, re_b, R, J, Ju, need_jac):
         s2 = _station(Xd, UE, b, g2, 4)
         if k == POST:
             s0 = _station(Xd, UE, b, g0, 8)
-            r1, r2, r3 = post_transition_residuals(s0, s1, s2, idxi0[e], idxi[e], re, inc[e], iwf[e])
+            r1, r2, r3 = post_transition_residuals(s0, s1, s2, idxi0[e], idxi[e], re, inc[e], iwf[e], onset[e])
         elif k == TRANSITION:
-            r1, r2, r3, _w = transition_residuals(s1, s2, idxi[e], re, inc[e], iwf[e])
+            r1, r2, r3, _w = transition_residuals(s1, s2, idxi[e], re, inc[e], iwf[e], onset[e])
         else:
             r1, r2, r3 = interval_residuals(k, s1, s2, idxi[e], re)
         for q in range(3):
@@ -883,7 +921,7 @@ def evaluate_residuals(interval, sim, te, Xd, UE, re_b, R):
     the Jacobian (the line search and the Levenberg-Marquardt trials need
     the residuals only).
     """
-    kind, ib, ig0, ig1, ig2, idxi, idxi0, iwf, inc = interval
+    kind, ib, ig0, ig1, ig2, idxi, idxi0, iwf, inc, onset = interval
     for e in range(kind.shape[0]):
         b = ib[e]
         g2 = ig2[e]
@@ -893,9 +931,9 @@ def evaluate_residuals(interval, sim, te, Xd, UE, re_b, R):
         s2 = _station(Xd, UE, b, g2, 4)
         if k == POST:
             s0 = _station(Xd, UE, b, ig0[e], 8)
-            r1, r2, r3 = post_transition_residuals(s0, s1, s2, idxi0[e], idxi[e], re, inc[e], iwf[e])
+            r1, r2, r3 = post_transition_residuals(s0, s1, s2, idxi0[e], idxi[e], re, inc[e], iwf[e], onset[e])
         elif k == TRANSITION:
-            r1, r2, r3, _w = transition_residuals(s1, s2, idxi[e], re, inc[e], iwf[e])
+            r1, r2, r3, _w = transition_residuals(s1, s2, idxi[e], re, inc[e], iwf[e], onset[e])
         else:
             r1, r2, r3 = interval_residuals(k, s1, s2, idxi[e], re)
         R[b, 3 * g2] = r1[0]
@@ -927,7 +965,7 @@ def evaluate_coo(interval, sim, te, Xd, UE, re_b, R, Jv, Juv):
     Jv, Juv : np.ndarray
         Jacobian entries, shape (K, 9) and (K, 3), K = 3 (number of equations).
     """
-    kind, ib, ig0, ig1, ig2, idxi, idxi0, iwf, inc = interval
+    kind, ib, ig0, ig1, ig2, idxi, idxi0, iwf, inc, onset = interval
     n_int = kind.shape[0]
     for e in range(n_int):
         b = ib[e]
@@ -939,9 +977,9 @@ def evaluate_coo(interval, sim, te, Xd, UE, re_b, R, Jv, Juv):
         s2 = _station(Xd, UE, b, g2, 4)
         if k == POST:
             s0 = _station(Xd, UE, b, ig0[e], 8)
-            r1, r2, r3 = post_transition_residuals(s0, s1, s2, idxi0[e], idxi[e], re, inc[e], iwf[e])
+            r1, r2, r3 = post_transition_residuals(s0, s1, s2, idxi0[e], idxi[e], re, inc[e], iwf[e], onset[e])
         elif k == TRANSITION:
-            r1, r2, r3, _ = transition_residuals(s1, s2, idxi[e], re, inc[e], iwf[e])
+            r1, r2, r3, _ = transition_residuals(s1, s2, idxi[e], re, inc[e], iwf[e], onset[e])
         else:
             r1, r2, r3 = interval_residuals(k, s1, s2, idxi[e], re)
         for q in range(3):
@@ -1164,7 +1202,10 @@ def _station_residuals(kind, st1, th, ds, c, ue2, dxi, re, ncrit, w_forced, has_
     s2 = (v_th, v_ds, v_c, u2)
     w = 0.0
     if kind == TRANSITION:
-        r1, r2, r3, wd = transition_residuals(s1, s2, dxi, re, ncrit, w_forced)
+        # This march only supplies a first estimate. It has no coupled
+        # endpoint yet. Keep it independent of the local laminar solve.
+        wd = transition_fraction(s1, dxi, re, ncrit, w_forced)
+        r1, r2, r3, wd = _transition_parts(s1, s2, dxi, re, ncrit, wd)
         w = wd[0]
     else:
         r1, r2, r3 = interval_residuals(kind, s1, s2, dxi, re)

@@ -266,10 +266,14 @@ class CaseState:
     drop: int = -1
     itr: list = field(default_factory=lambda: [0, 0])
     panel: int = -1
+    #: Each side can have onset inside its transition interval.
+    _onset: tuple = field(default=(False, False), init=False, repr=False)
 
     def copy(self):
         """Return a deep copy."""
-        return CaseState(self.x.copy(), self.i_s, self.drop, list(self.itr), self.panel)
+        result = CaseState(self.x.copy(), self.i_s, self.drop, list(self.itr), self.panel)
+        result._onset = self._onset
+        return result
 
 
 @dataclass
@@ -450,6 +454,13 @@ def _laminar_rate(setup, th, ds, ue):
     return tr.transition_growth_rate(ds / th, th, ue * th * setup.re_l)[0]
 
 
+def _onset_fraction(setup, x, ds, u1, u2, dx):
+    """Locate free transition after onset inside an interval of length dx [m]."""
+    v = variables([np.array([a]) for a in (x[0], ds, x[2], u1, u2)], derivatives=False)
+    w = eq._coupled_fraction(tuple(v[:4]), v[4], np.array([dx]), setup.re_l, setup.ncrit, 2.0)
+    return float(w.val[0])
+
+
 def _ctau_start(setup, th, ds, ue):
     """Return sqrt(TRANSITION_CTAU_FACTOR Ctau_eq) of states (values)."""
     th = np.atleast_1d(np.asarray(th, dtype=float))
@@ -559,7 +570,7 @@ def _build_lists(setups, states):
     parts = []
     for su, st in zip(setups, states):
         cache = su.__dict__.setdefault("_lists_cache", {})
-        key = (st.i_s, st.drop, tuple(int(v) for v in st.itr))
+        key = (st.i_s, st.drop, tuple(int(v) for v in st.itr), st._onset)
         if key not in cache:
             cache[key] = _build_lists_reference([su], [st])
         parts.append(cache[key])
@@ -581,7 +592,7 @@ def _build_lists(setups, states):
 
 def _build_lists_reference(setups, states):
     """Return the equation index lists of a batch (numpy reference code)."""
-    kinds = {k: {"b": [], "g0": [], "g1": [], "g2": [], "dxi": [], "dxi0": [], "wf": [], "nc": []}
+    kinds = {k: {"b": [], "g0": [], "g1": [], "g2": [], "dxi": [], "dxi0": [], "wf": [], "nc": [], "onset": []}
              for k in (eq.LAMINAR, eq.TURBULENT, eq.WAKE, eq.TRANSITION, eq.POST)}
     sim = {"b": [], "g": [], "gu": [], "gl": [], "cu": [], "cl": [], "ds": []}
     te = {"b": [], "gu": [], "gl": [], "gw": [], "gap": [], "tu": [], "tl": []}
@@ -626,6 +637,7 @@ def _build_lists_reference(setups, states):
                 lst["dxi0"].append(dxi[max(j - 1, 0)])
                 lst["wf"].append(wfv if (jf is not None and jf == jw) else 2.0)
                 lst["nc"].append(su.ncrit)
+                lst["onset"].append(st._onset[side])
             turb_te.append(itr < len(nodes_idx) - 1)
         for key, val in zip(("b", "gu", "gl", "gw", "gap", "tu", "tl"),
                             (b, up[-1], lo[-1], n, su.sys.te_gap, turb_te[0], turb_te[1])):
@@ -640,6 +652,7 @@ def _build_lists_reference(setups, states):
             lst["dxi0"].append(su.sys.wake_len[j])
             lst["wf"].append(2.0)
             lst["nc"].append(su.ncrit)
+            lst["onset"].append(False)
     conv = {k: {key: np.asarray(v) for key, v in lst.items()} for k, lst in kinds.items()}
     return _Lists(conv, {k: np.asarray(v) for k, v in sim.items()},
                   {k: np.asarray(v) for k, v in te.items()}, {k: np.asarray(v, dtype=int) for k, v in drop.items()})
@@ -1036,17 +1049,18 @@ def _evaluate_reference(be: _Backend, lists: _Lists, Xd, UE, re_b, need_jac: boo
         v = variables([Xd[bi, g1, 0], Xd[bi, g1, 1], Xd[bi, g1, 2], UE[bi, g1],
                        Xd[bi, g2, 0], Xd[bi, g2, 1], Xd[bi, g2, 2], UE[bi, g2]], xp=xp, derivatives=need_jac)
         re = re_b[bi]
+        if kind in (eq.POST, eq.TRANSITION):
+            nc, wf, onset = be.arr(lst["nc"]), be.arr(lst["wf"]), be.bool(lst["onset"])
         if kind == eq.POST:
             g0 = be.arr(lst["g0"], True)
             v = variables([Xd[bi, g1, 0], Xd[bi, g1, 1], Xd[bi, g1, 2], UE[bi, g1],
                            Xd[bi, g2, 0], Xd[bi, g2, 1], Xd[bi, g2, 2], UE[bi, g2],
                            Xd[bi, g0, 0], Xd[bi, g0, 1], Xd[bi, g0, 2], UE[bi, g0]], xp=xp, derivatives=need_jac)
-            r1, r2, r3 = eq.post_transition_residuals(tuple(v[8:]), tuple(v[:4]), tuple(v[4:8]),
-                                                      be.arr(lst["dxi0"]), dxi, re, be.arr(lst["nc"]),
-                                                      be.arr(lst["wf"]))
+            w = eq._coupled_fraction(tuple(v[8:]), v[3], be.arr(lst["dxi0"]), re, nc, wf, onset)
+            r1, r2, r3 = eq._post_residuals(tuple(v[:4]), tuple(v[4:8]), dxi, re, w)
         elif kind == eq.TRANSITION:
-            r1, r2, r3, _ = eq.transition_residuals(tuple(v[:4]), tuple(v[4:]), dxi, re,
-                                                     be.arr(lst["nc"]), be.arr(lst["wf"]))
+            w = eq._coupled_fraction(tuple(v[:4]), v[7], dxi, re, nc, wf, onset)
+            r1, r2, r3, _ = eq._transition_parts(tuple(v[:4]), tuple(v[4:]), dxi, re, nc, w)
         else:
             r1, r2, r3 = eq.interval_residuals(kind, tuple(v[:4]), tuple(v[4:]), dxi, re)
         cols = ((0, g1, 0), (1, g1, 1), (2, g1, 2), (4, g2, 0), (5, g2, 1), (6, g2, 2))
@@ -1570,13 +1584,15 @@ def to_mixed(setup: CaseSetup, st: CaseState, xd, ue_est):
 
 
 def _update_structure(setup: CaseSetup, st: CaseState, omega: float = 1.0, transition: bool = True,
-                      pre=None, *, fixed_drop=None, provisional=False) -> bool:
+                      pre=None, *, fixed_drop=None, provisional=False, predict=True) -> bool:
     """Update the stagnation point and (when asked) the transition intervals; return True on a change.
 
     ``pre`` holds (ue, delta_star, gamma) of the state when the caller has
     them (the batched solver computes them on its device). Only the
     comparison of two station sets specifies a fixed node choice. A
     provisional update can keep an omission until the convergence test.
+    With predict=False keep the upstream estimate until a side needs
+    the local laminar prediction. Always recheck an active prediction.
     """
     changed = False
     if pre is None:
@@ -1619,6 +1635,7 @@ def _update_structure(setup: CaseSetup, st: CaseState, omega: float = 1.0, trans
         ue, ds, _ = host_edge(setup, st, omega)
         changed = True
     up, lo = _sides(setup, st)
+    onset = list(st._onset)
     for side, nodes_idx in enumerate((up, lo)):
         if not transition:
             continue
@@ -1627,13 +1644,28 @@ def _update_structure(setup: CaseSetup, st: CaseState, omega: float = 1.0, trans
         dxi, _ = _side_geometry(setup, nodes_idx)
         xs = st.x[nodes_idx]
         us = ue[nodes_idx]
+        stop = min(itr + 1, m - 1)
+        check = predict or onset[side]
+        onset[side] = False
         with np.errstate(all="ignore"):  # A station out of the closure range gives NaN: no transition there.
-            rate = _laminar_rate(setup, xs[:, 0], ds[nodes_idx], us)
+            th = xs[:stop, 0]
+            h = ds[nodes_idx[:stop]] / th
+            growth = tr.amplification_rate(h)[0] * tr.growth_factor(h)[0] / th
+            active = us[:stop] * th * setup.re_l > tr.critical_re_theta(h)[0]
+            rate = np.where(active, growth, 0.0)
+            possible = ~active & (growth > 0.0) & (xs[:stop, 2] + dxi[:stop] * growth >= setup.ncrit)
         jf, _ = _forced_interval(setup, side, nodes_idx)
         new = m - 1
-        for j in range(min(itr + 1, m - 1)):
+        for j in range(stop):
             # The band EPS_W keeps the current interval at a tie (see EPS_W).
             band = (-EPS_W if j == itr else EPS_W) * dxi[j] * rate[j]
+            if check and possible[j] and xs[j, 2] < setup.ncrit:
+                with np.errstate(all="ignore"):
+                    w = _onset_fraction(setup, xs[j], ds[nodes_idx[j]], us[j], us[j + 1], dxi[j])
+                if w <= (1.0 + EPS_W if j == itr else 1.0 - EPS_W):
+                    onset[side] = True
+                    new = j
+                    break
             if xs[j, 2] + dxi[j] * rate[j] >= setup.ncrit + band or (jf is not None and j == jf):
                 new = j
                 break
@@ -1661,6 +1693,9 @@ def _update_structure(setup: CaseSetup, st: CaseState, omega: float = 1.0, trans
                     st.x[g, 2] = _ctau_start(setup, st.x[g, 0], ds[g], ue[g])
             st.itr[side] = new
             changed = True
+    if tuple(onset) != st._onset:
+        st._onset = tuple(onset)
+        changed = True
     return changed
 
 
@@ -1848,7 +1883,9 @@ def _output_change(setup, state, ue, previous):
         return np.inf
     x0, ue0, scale = previous
     with np.errstate(all="ignore"):
-        before = case_outputs(setup, replace(state, x=x0), ue0)
+        prior = replace(state, x=x0)
+        prior._onset = state._onset
+        before = case_outputs(setup, prior, ue0)
         after = case_outputs(setup, state, ue)
         changes = [after[key] - before[key] for key in ("Cl", "Cd", "Cm")]
         changes.extend(np.subtract(after["xtr"], before["xtr"]))
@@ -2011,6 +2048,7 @@ def _check_stations(setup, res, remaining, controls):
         # Preserve the identity of the input state. The Newton solver updates it in place.
         st.x, st.i_s, st.drop = trial.state.x, trial.state.i_s, other
         st.panel, st.itr = trial.state.panel, trial.state.itr
+        st._onset = trial.state._onset
         res.ue, res.residual = trial.ue, trial.residual
     elif not valid:
         res.converged = False
@@ -2045,6 +2083,8 @@ def _newton_iterations(setups, states, *, tol, max_iter, xp, device, dtype, verb
     no_step = np.zeros(nb, dtype=int)
     n_lin = np.zeros(nb, dtype=int)
     first_stop = [""] * nb
+    intervals = [[] for _ in states]
+    predict = np.zeros(nb, dtype=bool)
 
     sens = {}
     lists_cache = {}
@@ -2054,7 +2094,7 @@ def _newton_iterations(setups, states, *, tol, max_iter, xp, device, dtype, verb
         # The equation lists depend on the structure only (stagnation node,
         # dropped node and transition intervals): build them again only when
         # it changes.
-        key = tuple((i, states[i].i_s, states[i].drop, tuple(int(v) for v in states[i].itr)) for i in idx)
+        key = tuple((i, states[i].i_s, states[i].drop, tuple(int(v) for v in states[i].itr), states[i]._onset) for i in idx)
         if lists_cache.get("key") != key:
             lists_cache["key"] = key
             lists_cache["lists"] = _build_lists([setups[i] for i in idx], [states[i] for i in idx])
@@ -2171,14 +2211,21 @@ def _newton_iterations(setups, states, *, tol, max_iter, xp, device, dtype, verb
                 gam0 = base_b[:, :nn] + om[:, None] * (sens_b[:, :nn] @ (Bm @ mfull[:, :, None]))[:, :, 0]
                 pre_ue, pre_ds, pre_gam = be.host_fields(UE0, ds0, gam0)
                 for k, i in enumerate(active):
-                    # The transition intervals follow the iterate. A cycle of an interval
-                    # far from convergence is a transient of the iteration; the solve
-                    # converges only when the rule moves nothing (see the convergence
-                    # test below), so the converged state satisfies the rule.
+                    # The transition intervals follow the iterate. Do not
+                    # freeze either interval when it alternates.
                     stalled = it - best_it[i] > STALL_ITERATIONS
                     allow = TRANSITION_EVERY_ITERATION or last_res[i] < STRUCTURE_RESIDUAL or stalled
+                    # A trial far from the solution can put N above the
+                    # threshold at many stations. Resolve onset when the
+                    # structure is nearly settled or an interval repeats
+                    # a two-cycle. Keep the choice fixed in the line search.
+                    history = intervals[i]
+                    history.append(tuple(states[i].itr))
+                    cycle = len(history) >= 4 and history[-4:-2] == history[-2:] and history[-1] != history[-2]
+                    if omega[i] == 1.0 and (last_res[i] < max(STRUCTURE_RESIDUAL, tol) or cycle):
+                        predict[i] = True
                     changed[k] = update(setups[i], states[i], omega[i], transition=allow,
-                                        pre=(pre_ue[k], pre_ds[k], pre_gam[k]))
+                                        pre=(pre_ue[k], pre_ds[k], pre_gam[k]), predict=predict[i])
                     if changed[k]:
                         best_it[i] = it
                         best_res[i] = np.inf
@@ -2227,6 +2274,12 @@ def _newton_iterations(setups, states, *, tol, max_iter, xp, device, dtype, verb
                 if at_one:
                     smallest[i] = min(smallest[i], float(res[k]))
                 candidate = at_one and res[k] < tol and not changed[k] and not changed_prev[i]
+                if candidate and not predict[i]:
+                    # One step can cross both residual thresholds. Check
+                    # onset before accepting it. Keep the current Jacobian
+                    # and state consistent if another step is necessary.
+                    predict[i] = True
+                    candidate = not update(setups[i], states[i].copy(), pre=(pre_ue[k], pre_ds[k], pre_gam[k]))
                 change = _output_change(setups[i], states[i], ue_h[k], previous[i]) if candidate else np.inf
                 if change < tol:
                     results[i] = NewtonResult(states[i], ue_h[k], True, it, float(res[k]), "converged",
@@ -2446,7 +2499,13 @@ def case_outputs(setup: CaseSetup, st: CaseState, ue: np.ndarray, x_ref=None) ->
         if itr < m - 1:
             dxi, xoc = _side_geometry(setup, g)
             r1 = float(_laminar_rate(setup, th[g[itr]], ds[g[itr]], ue[g[itr]]))
-            w = (setup.ncrit - st.x[g[itr], 2]) / (dxi[itr] * r1) if r1 > 0.0 else 2.0
+            if r1 > 0.0:
+                w = (setup.ncrit - st.x[g[itr], 2]) / (dxi[itr] * r1)
+            elif st._onset[side]:
+                i = g[itr]
+                w = _onset_fraction(setup, st.x[i], ds[i], ue[i], ue[g[itr + 1]], dxi[itr])
+            else:
+                w = 2.0
             jf, wfv = _forced_interval(setup, side, g)
             if jf is not None and jf == itr:
                 w = min(w, wfv)

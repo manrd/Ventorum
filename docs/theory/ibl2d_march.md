@@ -48,6 +48,27 @@ Amplification: $N_2 = N_1 + \Delta\xi\,\phi\,r_1$, with $r_1$ the growth rate (w
 
 The direct march first solves the laminar interval. If $N_2$ reaches $n_{crit}$, the march locates free transition within the part of the interval where amplification occurs. If growth is active at station 1, the fraction is $w = (n_{crit} - N_1)/(\Delta\xi\,r_1)$. If growth starts inside the interval, the march measures the distance back from station 2, so $w = 1 - (N_2 - n_{crit})/(\Delta\xi\,r_1)$. The earlier of free and forced transition sets the fraction for the transition interval, the next interval and the reported position.
 
+The coupled solver uses the same inversion. It follows the simultaneous
+transition formulation of M. Drela and M. B. Giles (1987, section IV)
+and M. Drela (1989). M. Drela (1998, equations 7 to 11) gives the
+coupled envelope equation. The local prediction below adapts that
+formulation to the upstream rate and the linear excess of this discretization.
+When station 1 is subcritical, the growth rate there is zero. Growth can
+still start inside the interval. If even a full interval at the rate
+$r_1$ cannot reach $n_{crit}$, only a trip can cause transition there.
+Otherwise solve the laminar station equations at the current $u_{e2}$.
+Use the predicted $N_2$ to count back from station 2. Do not use the
+turbulent shape factor to predict laminar onset. A failed local solve
+gives no free crossing. The structure update can then move downstream.
+
+The predicted station is local to the residual. Write its equations as
+$F(y,x)=0$, where $y=(\theta_2^L,\delta_2^{*L},N_2^L)$ and $x$ contains
+the upstream state and $u_{e2}$. Differentiate implicitly as in
+K. J. Fidkowski (2022, section IV.E, equations 18 and 19). Solve
+$F_y^T p = -(0,0,1)^T$. Then $dN_2^L/dx=p^T F_x$. The derivatives of
+$w$ enter both the transition interval and the next interval.
+The global system retains its three unknowns at each station.
+
 The state at the transition point is the linear interpolation of $\theta$, $\delta^*$ and $u_e$ ($H$ is continuous at transition). The laminar equations hold on the part before the point and the turbulent equations on the part after it. The solver adds the momentum and kinetic-energy residuals of the two parts. The shear stress starts at $C_\tau = 0.7\,C_{\tau,EQ}$ ([](ibl2d_closure.md), to be checked against the paper).
 
 The closures jump at the transition point and the turbulent layer then relaxes over a few thicknesses; a central average over this jump makes the stiff relaxation overshoot (in a test with steps of 100 momentum thicknesses the trapezoidal rule gave $H < 1$). The turbulent part of the transition interval therefore uses the implicit (backward Euler) rule. The turbulent interval that follows the transition interval uses the downstream weight $(1 + w)/2$: implicit when the transition point is at its upstream end ($w = 1$ in the transition interval), trapezoidal when it is at the upstream end of the transition interval ($w = 0$). The equations then change continuously when the transition point moves from one interval to the next. All other intervals use the trapezoidal rule.
@@ -91,5 +112,7 @@ Direct mode only (no separated flow). The surface coordinate must increase; the 
 - M. Drela and M. B. Giles, "Viscous-inviscid analysis of transonic and low Reynolds number airfoils", AIAA Journal 25(10), 1987, pp. 1347-1355.
 - M. Drela, "XFOIL: An analysis and design system for low Reynolds number airfoils", Lecture Notes in Engineering 54, Springer, 1989, pp. 1-12.
 - M. Drela, doctoral thesis, MIT Gas Turbine Laboratory Report 187, 1986.
+- M. Drela, [MISES Implementation of Modified Abu-Ghannam/Shaw Transition Criterion](https://web.mit.edu/drela/Public/web/mises/ags2.pdf#page=3), second revision, MIT, 1998, section 3.
+- K. J. Fidkowski, [A Coupled Inviscid-Viscous Airfoil Analysis Solver, Revisited](https://websites.umich.edu/kfid/MYPUBS/Fidkowski_2021_AIAAJ.pdf#page=8), AIAA Journal 60(5), 2022, pp. 2961-2971, section IV.E.
 - K. Hiemenz, "Die Grenzschicht an einem in den gleichformigen Flussigkeitsstrom eingetauchten geraden Kreiszylinder", Dinglers Polytechnisches Journal 326, 1911.
 - H. Schlichting and K. Gersten, Boundary-Layer Theory, 9th ed., Springer, 2017 (Blasius and Hiemenz solutions, turbulent flat-plate friction).

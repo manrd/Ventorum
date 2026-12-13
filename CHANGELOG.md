@@ -243,6 +243,9 @@ a minor version can change a public interface.
   builder made a narrow sliver strip and could return loads wrong by orders
   of magnitude. The moving-control rig applies the same minimum gap. Exactly
   shared edges and explicit gap closures are unchanged.
+- Ventorum-2D predicts laminar onset inside the coupled transition interval
+  (Drela and Giles 1987; Drela 1989; Fidkowski 2022), so the interval no longer
+  alternates between two stations at a low critical amplification factor.
 - Two-variable decambering of the VLM viscous coupling matches the equivalent
   airfoil moment (Stadlberger 2016) instead of the polar moment, so the free
   wing tips can unload. It now converges with mesh refinement on rectangular,
