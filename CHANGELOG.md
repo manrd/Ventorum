@@ -10,6 +10,7 @@ a minor version can change a public interface.
 
 ### Performance
 
+- The yaw-damping numbers of the documentation solve both lattice parities in one batch and the panel cases in one batch per mesh (fewer factorizations; same numbers to round-off).
 - Vectorize 3D panel mesh bookkeeping and strip maps. At 1584 full-wing panels,
   mesh construction falls from 11.124 ms to 4.467 ms (2.49x);
   strip mapping falls from 6.561 ms to 1.835 ms (3.58x).
@@ -161,6 +162,8 @@ a minor version can change a public interface.
 - A ground-effect sweep refuses the 3D panel and Fourier solvers before it starts, with the same message as a single case (it returned NaN with the message in its errors).
 - The viscous lattice coupling projects each strip section at its control station with one chord scale. On swept wings with non-uniform spanwise spacing the vortex and the control point were projected at different span fractions, which added a false chordwise offset and changed the section slope (up to 0.64 per rad on a 45 deg swept cosine mesh). Unswept and uniform meshes do not change.
 - The control schema gives `hinge_x_c` an exclusive maximum of 1, as the parser requires.
+- Each trim record in `surface_deflections` gives the zero-based `control_index` of the control in its surface. Two controls with the same name on one surface of the Python interface then give records that can be told apart.
+- The 3D panel theory manual and the compressibility page state the current GCI range and Mach limits.
 - Use both mesh changes for numerical error bars above the formal order of
   two. Give no interval when the three mesh values oscillate.
 - Use 400 odd terms in Glauert's monoplane reference to resolve the printed
