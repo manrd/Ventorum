@@ -784,25 +784,63 @@ _MIN_CHECK_SECONDS = 0.2
 # Repeats of one timing of the thread steps and of the self-check.
 _BATCH_THREADS_REPEATS = 3
 _SINGLE_THREADS_REPEATS = 5
+# Minimum interleaved pairs of the paired checks of batch thread counts.
+_MIN_BATCH_PAIRS = 6
+# Scale factor from the median absolute deviation to the standard deviation
+# for normal noise (Rousseeuw and Croux, J. Am. Stat. Assoc. 88(424), 1993).
+_MAD_TO_SIGMA = 1.4826
+# Multiple of sigma / sqrt(pairs) that a paired gain or loss must exceed.
+# For normal noise this is about 1.6 standard errors of the median.
+_NOISE_K = 2.0
+# Dense float64 arrays of order n per worker of a memory-checked trial.
+_DENSE_ARRAYS_PER_WORKER = 12
 # Candidate chunk caps [MiB] of the ground-effect step.
 _CHUNK_CANDIDATES_MIB = (64.0, 256.0, 1024.0)
 _DEFAULT_CHUNK_MIB = 256.0
 
 
 def _memory_limit(n: int, workers: int, label: str, data: dict, say) -> int:
-    """Limit active systems of order n to the free host memory [bytes]."""
+    """Return the number of workers that fit in the free host memory.
+
+    Parameters
+    ----------
+    n : int
+        Order of the dense system of one worker [-].
+    workers : int
+        Requested number of workers [-].
+    label : str
+        Name of the step in the progress lines.
+    data : dict
+        Measurement record. The function adds the memory estimate [bytes].
+    say : callable
+        Progress printer.
+
+    Returns
+    -------
+    int
+        Number of workers [-]. Zero skips the step. When the free memory is
+        unknown, all requested workers are tried; a MemoryError then stops
+        the larger trials.
+    """
+    from ventorum.aero.vortex import _CHUNK_BUDGET
     from ventorum.hardware.detector import _available_memory_bytes
 
-    # Allow two three-component velocity tensors, the influence matrix,
-    # its factorization and two work arrays. Reserve a quarter of the free
-    # memory for other allocations and changes in load during the step.
-    per_worker = 10 * 8 * n * n
+    # The measured peak of a vortex-lattice sweep with the Numba kernels
+    # was 9.2 to 9.6 dense float64 arrays of order n per worker (n = 960,
+    # 6 to 24 angles, 1 and 3 workers). Allow 12 arrays. Add the float64
+    # temporaries of one kernel chunk (_CHUNK_BUDGET elements), which set
+    # the peak of small systems. Reserve a quarter of the free memory for
+    # other allocations and changes in load.
+    per_worker = _DENSE_ARRAYS_PER_WORKER * 8 * n * n + 8 * _CHUNK_BUDGET
     free = _available_memory_bytes()
-    limit = 1 if free is None else min(workers, (free * 3 // 4) // per_worker)
+    limit = workers if free is None else min(workers, (free * 3 // 4) // per_worker)
     data.update(bytes_per_worker=per_worker, available_bytes=free, worker_limit=limit)
-    if limit < workers:
-        reason = ("free memory unknown" if free is None else
-                  f"{free} bytes of available memory, estimate {per_worker} bytes per worker")
+    if free is None:
+        data["memory_reason"] = "free memory unknown: try all worker counts"
+        if workers > 1:
+            say(f"{label}: {data['memory_reason']}")
+    elif limit < workers:
+        reason = f"{free} bytes of available memory, estimate {per_worker} bytes per worker"
         data["memory_reason"] = reason
         if not limit:
             data["skipped"] = reason
@@ -956,7 +994,11 @@ def _paired_times(run, candidate, baseline, repeats: int) -> dict[str, Any]:
     Use multiple interleaved trials (Ali Abedi and Tim Brecht, ICPE 2017,
     doi:10.1145/3030207.3030229). Reverse the order on alternate pairs.
     Estimate the spread with the median absolute deviation (NIST/SEMATECH
-    e-Handbook of Statistical Methods, section 1.3.5.6).
+    e-Handbook of Statistical Methods, section 1.3.5.6). The noise
+    allowance is ``_NOISE_K * 1.4826 * MAD / sqrt(pairs)``: 1.4826 scales
+    the MAD to the standard deviation of normal noise (Rousseeuw and Croux,
+    1993), and the square root gives the uncertainty of the median gain.
+    All times are in seconds.
     """
     contexts = (candidate, baseline)
     for context in contexts:
@@ -977,8 +1019,9 @@ def _paired_times(run, candidate, baseline, repeats: int) -> dict[str, Any]:
         pairs += 2
     gains = np.subtract(samples[1], samples[0])
     gain = float(np.median(gains))
+    noise = float(np.median(np.abs(gains - gain)))
     return {"pairs": pairs, "with_s": float(np.median(samples[0])), "without_s": float(np.median(samples[1])),
-            "gain_s": gain, "noise_s": float(np.median(np.abs(gains - gain)))}
+            "gain_s": gain, "noise_s": noise, "allowance_s": _NOISE_K * _MAD_TO_SIGMA * noise / math.sqrt(pairs)}
 
 
 def _check_threads(run, threads: int, cores: int, repeats: int, min_gain: float) -> dict[str, Any]:
@@ -987,7 +1030,7 @@ def _check_threads(run, threads: int, cores: int, repeats: int, min_gain: float)
 
     check = _paired_times(run, lambda: forced_single_threads(threads), lambda: forced_single_threads(cores), repeats)
     check["kept"] = (check["with_s"] * (1.0 + min_gain) < check["without_s"]
-                     and check["gain_s"] > min_gain * check["with_s"] + check["noise_s"])
+                     and check["gain_s"] > min_gain * check["with_s"] + check["allowance_s"])
     return check
 
 
@@ -998,7 +1041,8 @@ def _thread_choice(run, timings, candidate, cores, repeats, min_gain, label, say
         reason = f"no setting beats the CPU budget by more than {100 * min_gain:g} %"
     else:
         check = data["check"] = _check_threads(run, candidate, cores, repeats, min_gain)
-        reason = f"{check['pairs']} pairs, gain {check['gain_s']:.6g} s, noise {check['noise_s']:.6g} s"
+        reason = (f"{check['pairs']} pairs, gain {check['gain_s']:.6g} s, "
+                  f"noise allowance {check['allowance_s']:.6g} s")
         if not check["kept"]:
             reason += ", gain too small after the noise allowance"
             candidate = None
@@ -1042,8 +1086,9 @@ def _measure_batch_threads(family: str, cls: str, ac, st, cores: int, say) -> tu
     the same path that the sweeps use (:meth:`solve_batch` with the CPU
     path). Return the thread count to write and the measurements. The count is
     None when no setting beats all cores by more than 5 % (see
-    :func:`_batch_threads_keep`); the caller then writes no entry and the
-    sweeps use all cores.
+    :func:`_batch_threads_keep`), when the paired check rejects the count,
+    or when the free memory or a MemoryError skips the batch. The caller
+    then writes no entry and the sweeps use all cores.
     """
     import ventorum as vt
     from ventorum.utils import parallel as par
@@ -1058,22 +1103,23 @@ def _measure_batch_threads(family: str, cls: str, ac, st, cores: int, say) -> tu
         fam_st = vt.SolverSettings(solver_type="vlm", n_panels=st.n_panels, n_chord=st.n_chord)
     else:
         fam_st = vt.SolverSettings(solver_type=family, n_panels=st.n_panels)
-    cond = vt.FlightCondition(V_inf=30.0)
-    lat = solver.build(ac, fam_st, cond)
     conds = [vt.FlightCondition(V_inf=30.0, alpha=float(a))
              for a in np.radians(np.linspace(-4.0, 10.0, _BATCH_THREADS_CASES))]
+    lat = None
 
     def run():
         return solver.solve_batch(lat, conds, fam_st, ac.S_ref, ac.b_ref, ac.c_ref, _cpu_only=True)
 
     try:
+        lat = solver.build(ac, fam_st, vt.FlightCondition(V_inf=30.0))
         run()  # warm-up (the first batch call builds the batch path)
         timings = {}
         for t in _thread_candidates(cores):
             with par.forced_single_threads(t):
                 timings[t] = _time(run, _BATCH_THREADS_REPEATS)
         best, trial = _thread_choice(run, timings, _batch_threads_keep(timings, cores), cores,
-                                     _BATCH_THREADS_REPEATS, _BATCH_THREADS_MIN_GAIN, label, say)
+                                     max(_BATCH_THREADS_REPEATS, _MIN_BATCH_PAIRS), _BATCH_THREADS_MIN_GAIN,
+                                     label, say)
     except MemoryError:
         data["skipped"] = "MemoryError during the batch"
         say(f"{label}: skip ({data['skipped']})")
@@ -1233,7 +1279,7 @@ def _self_check_threads(settings, hw, quick, say, prof, vt, kind) -> dict[str, A
     if quick or not entries:
         return {"skipped": "quick mode" if quick else f"no {kind} entries measured"}
     workloads = _self_check_single_workloads() if single else _self_check_workloads()
-    repeats = _SINGLE_THREADS_REPEATS if single else _BATCH_THREADS_REPEATS
+    repeats = _SINGLE_THREADS_REPEATS if single else max(_BATCH_THREADS_REPEATS, _MIN_BATCH_PAIRS)
     before = len(entries) if single else sum(map(len, entries.values()))
     full = _make_profile(prof, settings, {}, hw, quick, 0.0, vt)
     baseline = {**full, "settings": {k: v for k, v in settings.items() if k != key}}
@@ -1247,7 +1293,7 @@ def _self_check_threads(settings, hw, quick, say, prof, vt, kind) -> dict[str, A
                                          lambda: _profile_in_process(baseline), repeats)
         reason = _self_check_drop({name: (row["with_s"], row["without_s"])}, kind)
         # Require a loss in both the two medians and the paired differences.
-        loss = -row["gain_s"] - row["noise_s"]
+        loss = -row["gain_s"] - row["allowance_s"]
         row["kept"] = reason is None or loss <= _SELF_CHECK_MAX_SLOWDOWN * row["without_s"]
         if not row["kept"]:
             del group[cls]

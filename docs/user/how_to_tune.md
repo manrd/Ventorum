@@ -26,7 +26,7 @@ Use either option alone or use both together.
 
 In Python, use `tune_machine(quick=True, max_threads=2, no_gpu=True)`. The limits apply during tuning. The profile records the budget in `measurements.limits`. Later solves use the measured settings and the usual defaults for missing entries. These options do not cap later solves or disable their GPU.
 
-Before each worker search the tuner checks available memory. On Windows it uses the smaller of available RAM and remaining commit. On Linux it reads `MemAvailable`. It estimates dense storage from the square of the system size and reserves a quarter of the free memory. When the estimate limits the workers, the log and the measurements give the reason. If one worker does not fit, the tuner skips the entry. If the memory reading is unavailable, it tries one worker. Other programs can still change the free memory during a trial.
+Before each worker search the tuner checks available memory. On Windows it uses the smaller of available RAM and remaining commit. On Linux it reads `MemAvailable`. Other systems use the free pages of `os.sysconf` when they have them. The estimate is 12 dense float64 arrays of the system order per worker, plus the temporaries of one kernel chunk (16 MB). The measured peak of a vortex-lattice sweep was 9.2 to 9.6 such arrays per worker. The tuner also reserves a quarter of the free memory. When the estimate limits the workers, the log and the measurements give the reason. If one worker does not fit, the tuner skips the entry. If no memory reading is available (for example on macOS, see [Known performance limits](performance_limits)), the tuner tries all worker counts. A MemoryError then stops the larger trials and keeps the completed ones. Other programs can still change the free memory during a trial.
 
 ## What the tuner measures
 
@@ -46,11 +46,11 @@ It also records the GPUs that it finds and the torch device of the run.
 
 The baseline uses the full CPU budget of the run. A candidate must beat the baseline by more than 5 % in the initial medians. Both quick and full runs then check the candidate on the same workload. After one warm-up on each side, the tuner runs a pair in each order. It repeats these two pairs until it has at least the initial repeat count and at least 0.2 s of samples on each side. The full run uses the same procedure for the fixed workloads.
 
-For each pair, the tuner subtracts the candidate time from the baseline time. The median of these differences estimates the gain. Their median absolute deviation estimates the noise. To keep the candidate, the baseline median must exceed 1.05 times the candidate median. The paired gain must also exceed 5 % of the candidate median plus the noise estimate.
+For each pair, the tuner subtracts the candidate time from the baseline time. The median of these differences estimates the gain. Their median absolute deviation (MAD) estimates the noise. The noise allowance is 2 x 1.4826 x MAD / sqrt(pairs). The factor 1.4826 converts the MAD to a standard deviation for normal noise, and the square root gives the uncertainty of the median gain. To keep the candidate, the baseline median must exceed 1.05 times the candidate median. The paired gain must also exceed 5 % of the candidate median plus the noise allowance. A batch check uses at least six pairs.
 
-The procedure uses the [interleaved trials of Ali Abedi and Tim Brecht](https://doi.org/10.1145/3030207.3030229), the minimum sample duration of [Python timeit.autorange](https://docs.python.org/3/library/timeit.html#timeit.Timer.autorange) and the [NIST/SEMATECH measure of spread](https://www.itl.nist.gov/div898/handbook/eda/section3/eda356.htm).
+The procedure uses the [interleaved trials of Ali Abedi and Tim Brecht](https://doi.org/10.1145/3030207.3030229), the minimum sample duration of [Python timeit.autorange](https://docs.python.org/3/library/timeit.html#timeit.Timer.autorange), the [NIST/SEMATECH measure of spread](https://www.itl.nist.gov/div898/handbook/eda/section3/eda356.htm) and the normal-consistency factor of the MAD of [Peter J. Rousseeuw and Christophe Croux (1993)](https://doi.org/10.1080/01621459.1993.10476408).
 
-Use `measurements.thread_entries` to see how many counts the tuner proposed, confirmed in pairs and kept. Each candidate's `check` record gives the number of pairs, the medians, the gain and the noise estimate in seconds.
+Use `measurements.thread_entries` to see how many counts the tuner proposed, confirmed in pairs and kept. Each candidate's `check` record gives the number of pairs, the medians, the gain, the MAD (`noise_s`) and the noise allowance (`allowance_s`) in seconds.
 
 ## The profile
 

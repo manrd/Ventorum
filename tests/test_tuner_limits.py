@@ -45,8 +45,61 @@ def test_windows_free_memory_uses_commit_and_ram(monkeypatch):
 ])
 def test_linux_available_memory(monkeypatch, info, expected):
     monkeypatch.setattr(detector.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(detector, "_sysconf_free_bytes", lambda: None)
     monkeypatch.setattr(detector, "open", lambda *a, **kw: io.StringIO(info), raising=False)
     assert detector._available_memory_bytes() == expected
+
+
+@pytest.mark.parametrize("names,expected", [
+    ({"SC_AVPHYS_PAGES": 1, "SC_PAGE_SIZE": 2}, 3 * 4096), ({"SC_PAGE_SIZE": 2}, None), ({}, None),
+])
+def test_other_systems_use_free_pages_when_they_exist(monkeypatch, names, expected):
+    """macOS has no free page count: the reading is unknown there."""
+    monkeypatch.setattr(detector.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(os, "sysconf_names", names, raising=False)
+    monkeypatch.setattr(os, "sysconf", lambda name: {"SC_AVPHYS_PAGES": 3, "SC_PAGE_SIZE": 4096}[name],
+                        raising=False)
+    assert detector._available_memory_bytes() == expected
+    monkeypatch.setattr(detector.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(detector, "open", lambda *a, **kw: io.StringIO("MemTotal: 9 kB\n"), raising=False)
+    assert detector._available_memory_bytes() == expected
+
+
+def test_memory_estimate_covers_the_peak_of_a_sweep():
+    """Trace the numpy arrays of a CPU sweep with the numpy reference kernels."""
+    import tracemalloc
+
+    import numpy as np
+
+    ac, st = tuner._wing(30, 6)
+    n = par.estimate_panels(ac, st)
+    data = {}
+    with tuner._kernel_backend("numpy"), _cpu_device():
+        vt.analyze_sweep(tuner._wing(30, 6)[0], np.linspace(-2.0, 6.0, 4), settings=st, n_jobs=1)
+        tracemalloc.start()
+        try:
+            vt.analyze_sweep(ac, np.linspace(-4.0, 10.0, 12), settings=st, n_jobs=1)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+    tuner._memory_limit(n, 1, "test", data, print)
+    assert 8 * n * n < peak < data["bytes_per_worker"]
+    print("sweep peak", peak, "bytes, estimate", data["bytes_per_worker"], "bytes per worker")
+
+
+def _cpu_device():
+    import contextlib
+
+    @contextlib.contextmanager
+    def device():
+        old = gpu.get_device()
+        gpu.set_device("cpu")
+        try:
+            yield
+        finally:
+            gpu.set_device(old)
+
+    return device()
 
 
 def _plans(monkeypatch, panels, memory, *, fail_at=None):
@@ -81,12 +134,17 @@ def test_plans_fit_free_memory_and_check_again_for_sweep(monkeypatch):
     assert any("sweep" in s and "skip" in s for s in messages)
     calls, _, _, smaller = _plans(monkeypatch, 1600, lambda: 8_700_000_000)
     assert max(calls) == 12
-    assert smaller["batch"]["large"]["bytes_per_worker"] * 4 == batch["bytes_per_worker"]
+    from ventorum.aero.vortex import _CHUNK_BUDGET
+
+    chunk = 8 * _CHUNK_BUDGET
+    assert (smaller["batch"]["large"]["bytes_per_worker"] - chunk) * 4 == batch["bytes_per_worker"] - chunk
 
 
 def test_unknown_memory_and_allocation_failure(monkeypatch):
-    calls, messages, _, _ = _plans(monkeypatch, 3200, lambda: None)
-    assert calls == [1, 1]
+    calls, messages, settings, records = _plans(monkeypatch, 3200, lambda: None)
+    assert calls == [1, 2, 4, 8, 12] * 2
+    assert all(settings[key]["large"]["workers"] == 12 for key in settings)
+    assert all("unknown" in records[key]["large"]["memory_reason"] for key in settings)
     assert any("memory" in s for s in messages)
     calls, messages, settings, records = _plans(monkeypatch, 160, lambda: 2**32, fail_at=2)
     assert calls == [1, 2, 1, 2]
@@ -286,7 +344,8 @@ def test_fixed_checks_drop_only_the_losing_entry(monkeypatch):
         assert (record["before"], record["after"]) == (3, 2)
         assert sorted(row["kept"] for row in record["workloads"].values()) == [False, True]
         pairs = [row["pairs"] for row in record["workloads"].values()]
-        assert pairs == ([6, 6] if check is tuner._self_check_single_threads else [4, 4])
+        # Both checks use at least six pairs.
+        assert pairs == [6, 6]
         print(check.__name__, "before", record["before"], "after", record["after"], "pairs", pairs)
         assert profile._cached is old
     assert set(settings["single"]) == {"small", "large"}

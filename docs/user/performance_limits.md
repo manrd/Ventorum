@@ -374,6 +374,17 @@ The default polar cache is `~/.cache/ventorum/polars` on macOS too.
 This folder works but is outside the usual macOS cache folder.
 Set `VENTORUM_CACHE` to select a different parent folder.
 
+### PL-19: Free memory of the tuner
+
+The tuner (`ventorum-tune`) reads the free memory before it compares worker
+counts. macOS has no reading that Ventorum uses: `os.sysconf` has no free
+page count there, and Ventorum does not read `vm_stat`. The tuner then tries
+all worker counts. A MemoryError stops the larger trials and keeps the
+completed ones. The operating system can also compress or swap memory
+before Python gets a MemoryError, so a large trial can run slowly instead
+of failing. To remove the limit, read the free and compressible pages of
+`vm_stat` (or `host_statistics64`) and test the reading on a Mac.
+
 ## Ground-sweep solve
 
 The 3D panel ground solve defaults to

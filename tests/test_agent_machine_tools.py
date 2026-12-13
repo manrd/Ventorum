@@ -130,6 +130,27 @@ def test_second_tuning_call_is_refused(config_dir):
     assert_error(p, "invalid_input", "a tuning run is in progress")
 
 
+def test_tune_tool_passes_the_load_limits(config_dir, monkeypatch):
+    seen = []
+
+    def fake(**kwargs):
+        seen.append(kwargs)
+        limits = {"threads": kwargs["max_threads"] or 4, "no_gpu": kwargs["no_gpu"]}
+        return {"settings": {}, "tuning_seconds": 0.0, "measurements": {"limits": limits}}
+
+    monkeypatch.setattr(tuner, "tune_machine", fake)
+    p = call_tool("ventorum_tune_machine", {"save": False, "max_threads": 2, "no_gpu": True})
+    assert p["status"] == "success", p
+    assert p["limits"] == {"threads": 2, "no_gpu": True}
+    p = call_tool("ventorum_tune_machine", {"save": False})
+    assert p["limits"] == {"threads": 4, "no_gpu": False}
+    assert [(k["max_threads"], k["no_gpu"]) for k in seen] == [(2, True), (None, False)]
+    for bad in (0, -1, 1.5, "2", True):
+        assert_error(call_tool("ventorum_tune_machine", {"max_threads": bad}), "invalid_input", "max_threads")
+    assert_error(call_tool("ventorum_tune_machine", {"no_gpu": "yes"}), "invalid_input", "no_gpu")
+    assert len(seen) == 2
+
+
 def test_tune_tool_refuses_non_boolean_inputs(config_dir):
     assert_error(call_tool("ventorum_tune_machine", {"quick": "yes"}), "invalid_input", "quick")
     assert_error(call_tool("ventorum_tune_machine", {"save": 1}), "invalid_input", "save")
@@ -146,7 +167,9 @@ def test_both_tools_are_listed_by_the_mcp_server():
     assert by_name["ventorum_machine_capabilities"]["inputSchema"]["additionalProperties"] is False
     tune = by_name["ventorum_tune_machine"]
     assert tune["inputSchema"]["additionalProperties"] is False
-    assert set(tune["inputSchema"]["properties"]) == {"quick", "save"}
+    assert set(tune["inputSchema"]["properties"]) == {"quick", "save", "max_threads", "no_gpu"}
+    assert tune["inputSchema"]["properties"]["max_threads"] == {
+        "type": "integer", "minimum": 1, "description": tune["inputSchema"]["properties"]["max_threads"]["description"]}
     strict_json(reply)
 
 

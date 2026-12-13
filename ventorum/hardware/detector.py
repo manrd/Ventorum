@@ -171,14 +171,21 @@ def _windows_memory_status() -> _MemoryStatus | None:
 
 
 def _available_memory_bytes() -> int | None:
-    """Return the available host memory [bytes], or None if unknown."""
+    """Return the available host memory [bytes], or None if unknown.
+
+    Windows gives the smaller of the available RAM and the remaining commit.
+    Linux gives ``MemAvailable`` of ``/proc/meminfo``. Other systems, and
+    Linux without that line, use the free pages of ``os.sysconf`` when the
+    system has them. macOS has no such reading, so it gives None.
+    """
     system = platform.system()
     if system == "Windows":
         stat = _windows_memory_status()
         if stat is not None:
             # Windows limits new allocations by the remaining commit charge.
             return min(stat.ullAvailPhys, stat.ullAvailPageFile)
-    elif system == "Linux":
+        return None
+    if system == "Linux":
         try:
             with open("/proc/meminfo", encoding="utf-8") as f:
                 for line in f:
@@ -186,7 +193,20 @@ def _available_memory_bytes() -> int | None:
                         return int(line.split()[1]) * 1024
         except (OSError, ValueError, IndexError):
             pass
-    return None
+    return _sysconf_free_bytes()
+
+
+def _sysconf_free_bytes() -> int | None:
+    """Return the free physical memory of ``os.sysconf`` [bytes], or None."""
+    names = getattr(os, "sysconf_names", {})
+    if "SC_AVPHYS_PAGES" not in names or "SC_PAGE_SIZE" not in names:
+        return None
+    try:
+        pages = os.sysconf("SC_AVPHYS_PAGES")
+        size = os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError):
+        return None
+    return pages * size if pages >= 0 and size > 0 else None
 
 
 def _get_total_ram_gb() -> float:
