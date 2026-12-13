@@ -553,6 +553,14 @@ def test_station_check_refuses_the_mesh_of_another_solver():
     assert res_none.totals.Cm == res.totals.Cm
 
 
+@pytest.mark.parametrize("solver", ["panel3d", "3dp"])
+def test_undeformed_nodes_names_the_panel_solver(solver):
+    ac = vt.Aircraft(surfaces=[_sample_wing()])
+    with pytest.raises(ValueError, match="panel3d") as error:
+        undeformed_nodes(ac, solver=solver)
+    assert "Fourier" not in str(error.value)
+
+
 def test_undeformed_nodes_refuses_fourier():
     ac = vt.Aircraft(surfaces=[_sample_wing()])
     with pytest.raises(ValueError, match="Fourier"):

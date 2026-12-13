@@ -2197,6 +2197,9 @@ def _shape_to_json(shape: Any) -> Any:
                 "trailing_edge": list(reference.trailing_edge),
                 "chord_ref": reference.chord_ref,
             }
+            hinge = getattr(reference, "hinge_x_c", None)
+            if hinge is not None:
+                data["reference"]["hinge_x_c"] = hinge
         return data
     if isinstance(shape, np.ndarray):
         return shape.tolist()

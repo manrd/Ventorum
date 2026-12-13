@@ -411,6 +411,19 @@ def test_input_aircraft_is_not_changed():
     assert res.aircraft is not ac
 
 
+@pytest.mark.parametrize("bounds", [(np.nan, 10.0), (-5.0, np.nan), (-np.inf, 10.0), (-5.0, np.inf)])
+def test_trim_refuses_nonfinite_alpha_bounds_before_solving(bounds, monkeypatch):
+    from ventorum.core.errors import InputError
+
+    def unexpected_solve(*args, **kwargs):
+        pytest.fail("Trim called analyze with non-finite angle bounds.")
+
+    monkeypatch.setattr(vt, "analyze", unexpected_solve)
+    with pytest.raises(InputError, match="alpha_bounds_deg.*finite"):
+        vt.trim(_build_wing_tail_aircraft(), vt.FlightCondition(), CL_target=0.5,
+                pitch_control="elevator", alpha_bounds_deg=bounds)
+
+
 def test_invalid_input():
     """Verify input validation raises ValueError on illegal inputs."""
     ac = _build_wing_tail_aircraft()

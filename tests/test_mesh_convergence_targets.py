@@ -162,6 +162,48 @@ def test_roll_drift_changes_only_the_requested_study(wing, levels, monkeypatch):
         assert mc.smallest_reached_error_pct(study.points, "Cl", False) == pytest.approx(0.1)
 
 
+def test_supplied_reference_keeps_sweep_errors(wing, levels):
+    """A supplied primary result saves one solve and keeps both sweep errors."""
+    values, calls = levels
+    values[8, 8.0] = {"CL": 0.51}
+    values[12, 8.0] = {"CDi": 0.0101}
+    options = dict(alpha_sweep_deg=(2.0, 8.0), spacing_schemes="auto", panel_counts=(8, 12), ref_n_panels=24)
+    direct = vt.run_mesh_convergence_study(wing, **options)
+    calls.clear()
+    supplied = vt.run_mesh_convergence_study(wing, reference_result=direct.reference_result, **options)
+    for actual, expected in zip(supplied.points, direct.points):
+        assert actual.max_sweep_error_pct == expected.max_sweep_error_pct > 0
+        assert actual.mean_sweep_error_pct == expected.mean_sweep_error_pct > 0
+        assert not actual.is_accurate
+    assert [angle for n, angle, _ in calls if n == 24] == [2.0, 8.0]
+    assert supplied.profiling["total_solves"] == len(calls) == 8
+    assert direct.profiling["total_solves"] == len(calls) + 1
+
+
+def test_default_counts_must_be_below_reference(wing, levels):
+    with pytest.raises(ValueError, match="ref_n_panels=10"):
+        vt.run_mesh_convergence_study(wing, ref_n_panels=10)
+    assert not levels[1]
+
+
+@pytest.mark.parametrize("target, count", [("CL", 8), ("CDi", 12)])
+def test_unsafe_fallback_uses_target_and_warns(wing, levels, monkeypatch, target, count):
+    """A level can meet the requested tolerance and fail the safety checks."""
+    values, _ = levels
+    values[8, 5.0] = {"CL": 0.5001, "CDi": 0.012}
+    values[12, 5.0] = {"CL": 0.51, "CDi": 0.01001}
+    monkeypatch.setattr(mc, "_condition_number", lambda *args: np.nan)
+    study = vt.run_mesh_convergence_study(
+        wing, target_metric=target, spacing_schemes="auto", panel_counts=(8, 12), ref_n_panels=24,
+    )
+    assert study.converged
+    assert study.minimal_mesh.n_panels == study.recommended_mesh.n_panels == count
+    assert study.recommended_mesh.is_accurate and not study.recommended_mesh.is_safe
+    for text in (study.summary(), study.summary(True), study.generalization.explanation):
+        assert "without numerical ill-conditioning" not in text
+        assert "safety checks" in text
+
+
 def test_lateral_sweep_uses_only_the_selected_coefficient(wing, levels):
     values, _ = levels
     values[8, 8.0] = {"Cn": 0.02}

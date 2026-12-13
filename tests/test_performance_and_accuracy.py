@@ -146,6 +146,37 @@ def test_fourier_solve_sweep_machine_precision():
         np.testing.assert_allclose(r_sw.spanwise[0].alpha_i, r_ser.spanwise[0].alpha_i, atol=1e-14, rtol=1e-14)
 
 
+def test_nonlinear_restart_after_nan_residual(monkeypatch):
+    """A finite Newton solution replaces a failed start with a NaN residual."""
+    from ventorum.solvers import nonlinear
+    from ventorum.solvers.core import SolveInfo
+
+    solver = NonlinearLLTSolver()
+    wing = vt.LiftingSurface(semi_span=3.0, sections=[vt.WingSection(y, 1.0) for y in (0.0, 1.0)])
+    ac = vt.Aircraft(surfaces=[wing])
+    ac.compute_reference_values()
+    cond = vt.FlightCondition(alpha=np.radians(3.0))
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=6)
+    lattice = solver.build(ac, settings, cond)
+    expected = solver.solve_circulation(lattice, cond, settings, None)
+    assert expected[2].converged
+    original = nonlinear.solve_llt_nonlinear
+    starts = []
+
+    def fail_first(*args, **kwargs):
+        starts.append(kwargs["gamma0"])
+        if len(starts) == 1:
+            return expected[0] * np.nan, expected[1] * np.nan, SolveInfo(False, 1, [np.nan])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(nonlinear, "solve_llt_nonlinear", fail_first)
+    gamma, alpha, info = solver.solve_circulation(lattice, cond, settings, None, gamma0=expected[0])
+    assert info.converged and np.isfinite(info.residual_history[-1])
+    assert len(starts) == 2 and starts[1] is None
+    np.testing.assert_array_equal(gamma, expected[0])
+    np.testing.assert_array_equal(alpha, expected[1])
+
+
 def test_nonlinear_prebuilt_lattice_equivalence():
     """NonlinearLLTSolver.solve_lattice matches solve down to machine precision."""
     alpha_data = np.linspace(np.radians(-10), np.radians(20), 30)

@@ -37,10 +37,8 @@ surface (see ``docs/theory/control_surfaces.md``).
 The construction is pure geometry. It models no aerodynamics.
 
 Hinge treatments: the option ``hinge_treatment`` selects what happens to
-the nodes near the hinge after the construction above. The default is
-"repanel": a study of the method found that it makes the viscous
-solution converge where "none" fails (small deflections) and that its
-mesh does not depend on the input points.
+the nodes near the hinge after the construction above. The default
+"repanel" removes short panels near the hinge and keeps the clean nose.
 
 * "none": the outline stays as constructed. At small
   deflections the hinge-line joint on the compressed side can be a very
@@ -64,20 +62,17 @@ mesh does not depend on the input points.
 * "repanel": rule 1 of "merge" removes the short panels (the two hinge
   nodes are kept), then a parametric not-a-knot cubic spline
   (:class:`ventorum.airfoil.paneling.AirfoilSpline`) goes through the
-  remaining points, and the nodes are distributed again along it with
-  the weight function of :func:`ventorum.airfoil.paneling.repanel` in one
-  pass. The trailing-edge points, the leading edge of the spline and the
-  hinge node of each surface (the crossing point on a cut side, else the
-  point of the surface at the hinge station) stay nodes. The panel count
-  is the input count, or ``n_panels``. The spline rounds the corners at
-  the hinge, so the surface near the hinge moves; the theory page
-  ``docs/theory/airfoil_flaps.md`` gives the tested bound of the
-  deviation from the deflected outline.
+  remaining points. Only the hinge zone and flap get new points on the
+  spline. They use the weight function of
+  :func:`ventorum.airfoil.paneling.repanel` in one pass. The nose of the
+  input section, the trailing-edge points and the hinge node of each
+  surface stay nodes. The panel count is the input count or ``n_panels``.
+  If a coarse grid cannot hold all the fixed points, it keeps a subset
+  of them on each side of the nose.
 
 All treatments keep the trailing-edge points as the exact rotated input
 points and check that the result is a simple polygon with a positive
-area. "none" and "merge" keep the fixed part (x < x_hinge - 0.05)
-unchanged.
+area. The fixed part lies at x < x_hinge - 0.05 in chord units.
 
 References
 ----------
@@ -502,10 +497,10 @@ def deflect_plain_flap(coords: np.ndarray, x_hinge: float, deflection: float,
         lengths near the local panel length. Minimum 2.
     hinge_treatment : {"none", "repanel", "merge"}
         Treatment of the nodes near the hinge after the deflection [-].
-        "repanel" (default) fits a spline through the deflected outline and
-        redistributes all nodes on it, with a node kept at the hinge
-        node of each surface, at the leading edge and at the trailing
-        edge. "none" keeps the deflected outline as constructed. "merge"
+        "repanel" (default) fits a spline through the deflected outline.
+        It redistributes nodes near the hinge and on the flap. It keeps
+        the input nose, both hinge nodes and both trailing-edge nodes.
+        "none" keeps the deflected outline as constructed. "merge"
         removes nodes near the hinge until no panel there
         is short and no isolated sharp corner remains; the kept nodes
         do not move. The module docstring gives the rules and limits.
@@ -567,8 +562,9 @@ def deflect_plain_flap(coords: np.ndarray, x_hinge: float, deflection: float,
     k_lo = i_le + int(np.argmin(np.linalg.norm(out[i_le:] - hinge_lo, axis=1)))
     if treatment == "repanel":
         count = arr.shape[0] - 1 if n_rep is None else n_rep
-        kept = _merge_hinge_nodes(out, xh, protect=(k_up, k_lo), corners=False)
-        result = _repanel_deflected(out[kept], (kept.index(k_up), kept.index(k_lo)), xh, count)
+        kept = _merge_hinge_nodes(out, xh, protect=(k_up, i_le, k_lo), corners=False)
+        anchors = (kept.index(k_up), kept.index(i_le), kept.index(k_lo))
+        result = _repanel_deflected(out[kept], anchors, xh, count)
     else:
         result = out[_merge_hinge_nodes(out, xh)]
     _check_output(result, xh, delta, yh)
@@ -576,20 +572,20 @@ def deflect_plain_flap(coords: np.ndarray, x_hinge: float, deflection: float,
 
 
 def _split_at_breaks(grid: np.ndarray, weight: np.ndarray, breaks: np.ndarray,
-                     n_panels: int) -> tuple[np.ndarray, np.ndarray]:
-    """Equidistribute the weight between fixed arc-length breakpoints.
+                     n_panels: int, blend_limits: tuple[int, int]) -> tuple[np.ndarray, np.ndarray, int, int]:
+    """Distribute the panels on the two sides of the fixed section.
 
-    Each part between two breakpoints gets a panel count proportional to
-    its weight integral (largest remainder rounding, at least one panel
-    per part). Each part splits its integral into equal pieces. Returns
-    the node positions [chord units] and the node index of each
-    breakpoint [-].
+    Each row of breaks gives three arc lengths [chord units] in Selig
+    order. Split the panel count in proportion to the four weight
+    integrals (largest remainder rounding, at least one panel per part).
+    Move any panels above the blend limits onto the flap on the same
+    side. Return the two sets of arc lengths [chord units] and hinge indices.
     """
     step = np.diff(grid)
     cum = np.concatenate([[0.0], np.cumsum(0.5 * (weight[1:] + weight[:-1]) * step)])
     inverse = PchipInterpolator(cum, grid)
     w_b = np.interp(breaks, grid, cum)
-    parts = np.diff(w_b)
+    parts = np.diff(w_b, axis=1).ravel()
     raw = n_panels * parts / float(np.sum(parts))
     counts = np.maximum(1, np.round(raw)).astype(int)
     while int(np.sum(counts)) < n_panels:
@@ -597,16 +593,53 @@ def _split_at_breaks(grid: np.ndarray, weight: np.ndarray, breaks: np.ndarray,
     while int(np.sum(counts)) > n_panels:
         spare = np.where(counts > 1, raw - counts, np.inf)
         counts[int(np.argmin(spare))] -= 1
-    pieces = []
-    for p in range(parts.size):
-        s = np.asarray(inverse(np.linspace(w_b[p], w_b[p + 1], counts[p] + 1)), dtype=float)
-        s[0] = breaks[p]
-        s[-1] = breaks[p + 1]
-        pieces.append(s if p == 0 else s[1:])
-    return np.concatenate(pieces), np.concatenate([[0], np.cumsum(counts)])
+    for blend, flap, limit in ((1, 0, blend_limits[0]), (2, 3, blend_limits[1])):
+        excess = max(0, counts[blend] - limit)
+        counts[blend] -= excess
+        counts[flap] += excess
+
+    def side(i: int) -> np.ndarray:
+        first, last = counts[2 * i:2 * i + 2]
+        start, hinge, end = w_b[i]
+        targets = np.r_[np.linspace(start, hinge, first + 1)[:-1], np.linspace(hinge, end, last + 1)]
+        s = inverse(targets)
+        s[[0, first, -1]] = breaks[i]
+        return s
+
+    return side(0), side(1), counts[0], counts[2]
 
 
-def _repanel_deflected(out: np.ndarray, keep: tuple[int, int], xh: float,
+def _fixed_indices(out: np.ndarray, keep: tuple[int, int, int], xh: float,
+                   n_panels: int) -> list[np.ndarray]:
+    """Return the possible fixed runs of input indices around the clean nose.
+
+    The hinge station and coordinates are in chord units. Reserve one
+    panel on each side of each hinge node. The last clean node and the
+    first node in the hinge zone bracket the end of the fixed part.
+    A coarser grid that cannot hold the clean section uses a
+    subset of its nodes in proportion to the available panel count.
+    """
+    k_up, nose, k_lo = keep
+    ahead = np.flatnonzero(out[k_up + 1:k_lo, 0] < xh - _FIXED_MARGIN) + k_up + 1
+    first = int(ahead.min(initial=nose))
+    last = int(ahead.max(initial=nose))
+    available = n_panels - _MIN_PANELS
+    if last - first <= available:
+        runs = [np.arange(first, last + 1)]
+        start = max(k_up + 1, first - 1)
+        end = min(k_lo - 1, last + 1)
+        if last - first < end - start <= available:
+            runs.append(np.arange(start, end + 1))
+        return runs
+
+    fraction = available / (len(out) - 1 - _MIN_PANELS)
+    up = round((nose - first) * fraction)
+    lo = round((last - first) * fraction) - up
+    indices = np.r_[np.linspace(nose, first, up + 1)[:0:-1], np.linspace(nose, last, lo + 1)]
+    return [np.rint(indices).astype(int)]
+
+
+def _repanel_deflected(out: np.ndarray, keep: tuple[int, int, int], xh: float,
                        n_panels: int) -> np.ndarray:
     """Repanel a deflected section on the spline through its points.
 
@@ -617,16 +650,16 @@ def _repanel_deflected(out: np.ndarray, keep: tuple[int, int], xh: float,
     new nodes equidistribute the weight
     function of :func:`ventorum.airfoil.paneling.repanel` (default
     refinement values) along the arc length of this spline, in one pass.
-    The breakpoints of the equidistribution are the trailing-edge ends,
-    the two hinge nodes ``keep`` (indices into ``out``) and the spline
-    leading edge, so these points stay nodes. The hinge and the
-    trailing-edge nodes are the exact input points.
+    The indices in ``keep`` give the two hinge nodes and the input nose
+    between them. Copy the fixed section between the two hinge zones.
+    Each side has two free intervals, one on each side of its hinge.
 
     The curvature term of the weight uses the peak curvature of the
     fixed part (x < xh - 0.05) as reference and is clipped at 1, so the
     corners at the hinge get the node density of the leading edge and do
-    not change the density elsewhere. The weight is smoothed until the
-    adjacent panel length ratio is at most 1.5, as in ``repanel``.
+    not change the density elsewhere. The smoothing of ``repanel`` targets
+    an adjacent panel length ratio of at most 1.5 on the flap and at
+    the joins. It cannot change ratios inside the fixed section.
     The repeated passes of ``repanel`` are not used: each pass fits a new
     spline through the last nodes, and at the hinge corners this moves
     the surface away from the deflected outline.
@@ -644,41 +677,58 @@ def _repanel_deflected(out: np.ndarray, keep: tuple[int, int], xh: float,
     spline = AirfoilSpline(out)
     s_pts = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(out, axis=0), axis=1))])
     length = spline.length
-    s_le = spline.s_leading_edge
-    k_up, k_lo = keep
-    breaks = np.array([0.0, s_pts[k_up], s_le, s_pts[k_lo], length])
-    if not np.all(np.diff(breaks) > 0.0):
+    k_up, nose, k_lo = keep
+    if not 0 < k_up < nose < k_lo < len(out) - 1:
         raise AirfoilGeometryError(
             "The hinge nodes and the leading edge are not in Selig order on the deflected section."
         )
     grid = np.linspace(0.0, length, _FINE_GRID)
     kappa = np.asarray(spline.curvature(grid), dtype=float)
-    fixed = spline(grid)[:, 0] < xh - _FIXED_MARGIN
-    ref = float(np.max(kappa[fixed])) if np.any(fixed) else float(np.max(kappa))
+    forward = spline(grid)[:, 0] < xh - _FIXED_MARGIN
+    ref = float(np.max(kappa[forward])) if np.any(forward) else float(np.max(kappa))
     curvature_norm = np.minimum(kappa / ref, 1.0) if ref > 0.0 else np.zeros_like(kappa)
-    weight = _weight(grid, curvature_norm, s_le, length, _LE_REFINEMENT, _TE_REFINEMENT,
-                     _CURVATURE_WEIGHT)
-    node_s, at = _split_at_breaks(grid, weight, breaks, n_panels)
-    sigma = 2.0
-    for _ in range(_MAX_SMOOTHING):
-        if _adjacent_ratio(spline(node_s)) <= _MAX_RATIO:
-            break
-        mean = float(np.mean(weight))
-        if float(np.ptp(weight)) <= 1e-12 * mean:
-            break
-        if sigma > _MAX_SIGMA:
-            weight = np.full_like(weight, mean)
-        else:
-            smooth = gaussian_filter1d(weight, sigma)
-            weight = 0.5 * (smooth + float(np.mean(smooth)))
-            sigma *= 1.5
-        node_s, at = _split_at_breaks(grid, weight, breaks, n_panels)
-    nodes = spline(node_s)
-    nodes[at[0]] = out[0]
-    nodes[at[1]] = out[k_up]
-    nodes[at[3]] = out[k_lo]
-    nodes[at[4]] = out[-1]
-    return nodes
+    initial = _weight(grid, curvature_norm, s_pts[nose], length, _LE_REFINEMENT, _TE_REFINEMENT,
+                      _CURVATURE_WEIGHT)
+    runs = _fixed_indices(out, keep, xh, n_panels)
+    best, best_ratio = None, np.inf
+    for fixed in runs:
+        breaks = s_pts[[[0, k_up, fixed[0]], [fixed[-1], k_lo, -1]]]
+        free = n_panels - (len(fixed) - 1)
+        # Smoothing tends to uniform spacing. Limit the mean blend
+        # density relative to the fixed panel at each join.
+        limits = (free, free)
+        if len(fixed) > 1:
+            clean = np.linalg.norm(np.diff(out[fixed], axis=0), axis=1)
+            limits = (max(1, int(_MAX_RATIO * (breaks[0, 2] - breaks[0, 1]) / clean[0])),
+                      max(1, int(_MAX_RATIO * (breaks[1, 1] - breaks[1, 0]) / clean[-1])))
+        weight = initial
+        sigma = 2.0
+        for step in range(_MAX_SMOOTHING + 1):
+            su, sl, hu, hl = _split_at_breaks(grid, weight, breaks, free, limits)
+            upper, lower = spline(su), spline(sl)
+            upper[[0, hu]] = out[[0, k_up]]
+            lower[[hl, -1]] = out[[k_lo, -1]]
+            # If a new point enters the clean section, keep the first
+            # input node inside the hinge zone and start there instead.
+            if fixed is not runs[-1] and min(upper[-2, 0], lower[1, 0]) < xh - _FIXED_MARGIN:
+                break
+            nodes = np.vstack((upper[:-1], out[fixed], lower[1:]))
+            # Check one panel past each join. Interior fixed panels cannot move.
+            ratio = max(_adjacent_ratio(nodes[:len(su) + 1]), _adjacent_ratio(nodes[-len(sl) - 1:]))
+            if ratio <= _MAX_RATIO:
+                return nodes
+            if best is None or ratio < best_ratio:
+                best, best_ratio = nodes, ratio
+            mean = float(np.mean(weight))
+            if step == _MAX_SMOOTHING or float(np.ptp(weight)) <= 1e-12 * mean:
+                break
+            if sigma > _MAX_SIGMA:
+                weight = np.full_like(weight, mean)
+            else:
+                smooth = gaussian_filter1d(weight, sigma)
+                weight = 0.5 * (smooth + float(np.mean(smooth)))
+                sigma *= 1.5
+    return best
 
 
 def _turn(p0: np.ndarray, p1: np.ndarray, p2: np.ndarray) -> float:

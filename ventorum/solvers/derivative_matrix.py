@@ -249,7 +249,7 @@ class DerivativeMatrixResult:
     axes : str
         Moment axis system: ``"body"``, ``"stability"`` or ``"wind"``.
     drag_basis : str
-        ``"CD_total"`` if sections have profile drag, else ``"CDi"``.
+        ``"CD_total"`` if any group uses total drag, else ``"CDi"``.
     b_ref : float
         Reference span [m].
     c_ref : float
@@ -357,7 +357,7 @@ class DerivativeMatrixAllDict(dict):
     methods : tuple of str
         Finite-difference scheme and step per column.
     drag_basis : str
-        ``"CD_total"`` if sections have profile drag, else ``"CDi"``.
+        ``"CD_total"`` if any group uses total drag, else ``"CDi"``.
     b_ref : float
         Reference span [m].
     c_ref : float
@@ -566,7 +566,7 @@ def derivative_matrix(
     devices: set[str] = set()
     precisions: set[str] = set()
     base_result: SolverResult | None = None
-    drag_basis = "CDi"
+    drag_bases: set[str] = set()
     stepped: list[tuple[str, dict[str, Any] | None]] = []
 
     # 1. Static and height groups. Without the height group, the static
@@ -586,7 +586,7 @@ def derivative_matrix(
         precisions.add(h_res.precision)
         stepped.append(("height", h_res.stepped_trust_min))
         base_result = h_res.base
-        drag_basis = h_res.drag_basis
+        drag_bases.add(h_res.drag_basis)
         notes.extend(h_res.notes)
         diagnostics["irodov_margin"] = h_res.irodov.get("margin")
         diagnostics["irodov"] = dict(h_res.irodov)
@@ -629,7 +629,7 @@ def derivative_matrix(
             precisions.add(s_res.precision)
             stepped.append(("static", s_res.stepped_trust_min))
             base_result = s_res.base
-            drag_basis = s_res.drag_basis
+            drag_bases.add(s_res.drag_basis)
             notes.extend(s_res.notes)
             diagnostics["static_margin"] = s_res.static_margin
             diagnostics["neutral_point_x"] = s_res.neutral_point_x
@@ -655,7 +655,7 @@ def derivative_matrix(
         stepped.append(("control", c_res.stepped_trust_min))
         if base_result is None:
             base_result = c_res.base
-        drag_basis = c_res.drag_basis
+        drag_bases.add(c_res.drag_basis)
         notes.extend(c_res.notes)
 
         ctrl_diags: dict[str, Any] = {}
@@ -696,7 +696,7 @@ def derivative_matrix(
         stepped.append(("rate", r_res.stepped_trust_min))
         if base_result is None:
             base_result = r_res.base
-        drag_basis = r_res.drag_basis
+        drag_bases.add(r_res.drag_basis)
         notes.extend(r_res.notes)
 
         for j, rate_name in enumerate(("p_hat", "q_hat", "r_hat")):
@@ -711,6 +711,7 @@ def derivative_matrix(
     else:
         matrix_body = np.empty((6, 0), dtype=float)
 
+    drag_basis = "CD_total" if "CD_total" in drag_bases else "CDi"
     stepped_min = _lowest_stepped_trust(stepped)
     dev_str = devices.pop() if len(devices) == 1 else "mixed"
     prec_str = precisions.pop() if len(precisions) == 1 else "mixed"

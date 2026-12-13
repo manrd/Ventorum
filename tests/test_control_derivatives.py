@@ -186,6 +186,31 @@ def test_hinge_moments_refuse_fourier_and_no_controls():
 # 3. Control derivatives
 # ═══════════════════════════════════════════════════════════════════════════════
 
+@pytest.mark.parametrize("failed, label", [(0, "base"), (2, "flap -"), (3, "alpha +"), (None, None)])
+def test_control_case_convergence(failed, label, monkeypatch):
+    """Record the base, both flap steps and both hinge angle steps in solve order."""
+    analyze = vt.analyze
+    calls = []
+
+    def solve(*args, **kwargs):
+        result = analyze(*args, **kwargs)
+        result.converged = len(calls) != failed
+        calls.append(result.converged)
+        return result
+
+    monkeypatch.setattr(vt, "analyze", solve)
+    wing = _wing([vt.ControlSurface("flap", 0.0, 1.0, 0.75, 0.0)])
+    result = control_derivatives(wing, COND, vt.SolverSettings(n_panels=6, n_chord=4))
+    assert result.n_solves == len(calls) == 5
+    assert result.case_converged == calls
+    assert result.to_dict()["case_converged"] == calls
+    notes = [note for note in result.notes if "Not all cases" in note]
+    if failed is None:
+        assert not notes
+    else:
+        assert len(notes) == 1 and f"({label})" in notes[0]
+
+
 def test_control_drag_includes_profile_drag_only_present_on_a_step():
     alpha = np.radians([-5.0, -1.0, 0.0, 0.1, 1.0, 5.0])
     foil = vt.TabulatedAirfoil(alpha=alpha, Cl_data=2 * np.pi * alpha,

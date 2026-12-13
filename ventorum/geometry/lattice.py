@@ -1509,14 +1509,69 @@ def _flap_station(upper: np.ndarray, lower: np.ndarray, z_ref: float | None) -> 
     if z_ref is None and turn[i - 1] <= np.arctan2(abs(drop), x_te):
         return None
     # At an isolated corner, omitting the point reduces the local turn.
-    # On a smooth arc the longer segment increases it.
-    if _turn_after_removal(cut, i) >= turn[i - 1]:
+    # On a smooth arc the longer segment increases it. A fine grid can
+    # spread the corner over two nodes.
+    if _turn_after_removal(cut, i) >= turn[i - 1] and not _two_node_corner(cut, turn, i):
         return None
     corner = cut[i, 0]
     x = fixed[1:-1, 0]
     inside = (x > 0.0) & (x < min(upper[-1, 0], lower[-1, 0]))
     candidates = x[inside & (x >= corner - _MEAN_LINE_TOL)]
     return float(candidates[0]) if candidates.size else None
+
+
+#: Chord-line inclination [rad] above which a section without a reference
+#: geometry counts as deflected for the missing-hinge warning. Clean NACA
+#: sections reach about 0.5 deg.
+_UNREFERENCED_DROP_RAD = np.radians(1.0)
+
+#: Largest distance [chord units] from a stored hinge station to the hinge
+#: node of the stretched side. The node is the exact hinge point; the
+#: stored station is its projection on the chord line.
+_STORED_HINGE_SNAP = 5e-4
+
+
+def _stored_flap_station(upper: np.ndarray, lower: np.ndarray, z_ref: float | None, station: float) -> float:
+    """Return the hinge node station [chord units] next to a stored hinge station.
+
+    The stretched side (the side of the filler arc) keeps a node at the
+    hinge point (see `ventorum.airfoil.flap`). Use the station of that
+    node when it is near the stored station. Else use the stored station.
+    """
+    z_te = 0.5 * (upper[-1, 1] + lower[-1, 1])
+    fixed = upper if (0.0 if z_ref is None else z_ref) - z_te > 0.0 else lower
+    x = fixed[1:-1, 0]
+    if x.size:
+        k = int(np.argmin(np.abs(x - station)))
+        if abs(x[k] - station) <= _STORED_HINGE_SNAP:
+            return float(x[k])
+    return float(station)
+
+
+#: Largest ratio [-] of the turn after the removal of two nodes to the sum
+#: of their turns at a corner spread over these nodes. A smooth arc of
+#: constant curvature and equal panels gives 1.
+_TWO_NODE_CORNER_RATIO = 0.95
+
+
+def _two_node_corner(cut: np.ndarray, turn: np.ndarray, i: int) -> bool:
+    """Return True if node i and one neighbour form one corner of the outline.
+
+    The turns [rad] of both nodes must be positive. Omit both nodes. At a
+    corner the turn at the remaining neighbours is clearly less than the
+    sum of the two turns. On a smooth arc it is about equal to the sum.
+    """
+    from ventorum.airfoil.flap import _turn
+
+    last = cut.shape[0] - 1
+    for a in (i - 1, i):
+        if a < 2 or a + 3 > last or min(turn[a - 1], turn[a]) <= 0.0:
+            continue
+        after = max(abs(_turn(cut[a - 2], cut[a - 1], cut[a + 2])),
+                    abs(_turn(cut[a - 1], cut[a + 2], cut[a + 3])))
+        if after < _TWO_NODE_CORNER_RATIO * (turn[a - 1] + turn[a]):
+            return True
+    return False
 
 
 def _surface_stations(x: np.ndarray, end: float, hinge: float | None) -> np.ndarray:
@@ -1553,14 +1608,29 @@ class _MeanLine:
         common = xu.shape == xl.shape and np.all(np.abs(xu - xl) <= tol)
         x = np.sort(0.5 * (xu + xl)) if common else _chordwise_fractions(shape.n_points // 2, "cosine")
         hinge = None
+        #: True if the trailing edge drops but no flap hinge is known.
+        self.hinge_missing = False
         end = min(xu[-1], xl[-1])
         if 0.0 < end < 1.0:
-            z_ref = shape.reference.trailing_edge[1] if shape.reference is not None else None
-            hinge = _flap_station(upper, lower, z_ref)
-            if hinge is None and shape.reference is None and max(xu[-1], xl[-1]) < 1.0:
+            ref = shape.reference
+            z_ref = ref.trailing_edge[1] if ref is not None else None
+            # A stored hinge (AirfoilShape.with_flap) comes before the corner search.
+            stored = ref.hinge_station() if ref is not None else None
+            if stored is not None:
+                hinge = _stored_flap_station(upper, lower, z_ref, stored)
+            else:
+                hinge = _flap_station(upper, lower, z_ref)
+            if hinge is None and ref is None and max(xu[-1], xl[-1]) < 1.0:
                 # A tilted section without a flap keeps its projected
                 # chord map from the leading edge.
                 hinge = 0.0
+            x_te, z_te = 0.5 * (upper[-1] + lower[-1])
+            # With a reference the drop is a flap deflection. Without one a
+            # clean cambered section can have a trailing-edge height of
+            # about 0.5 deg from its farthest-point leading edge.
+            drop = abs((0.0 if z_ref is None else z_ref) - z_te)
+            limit = tol if ref is not None else x_te * np.tan(_UNREFERENCED_DROP_RAD)
+            self.hinge_missing = hinge is None and drop > limit
             if common and x[-1] < 1.0:
                 # The last input station becomes the last panel edge.
                 if hinge is not None:
@@ -2162,6 +2232,15 @@ def _build_lattice(
         use_mean_line = collocation == "vlm" and n_chord > 1 and all(supplied)
         lines = [_MeanLine(sec.shape) if use_mean_line else None for sec in secs]
         for sec, line in zip(secs, lines):
+            if line is not None and line.hinge_missing:
+                # The warning is also a note of the trust score (no penalty).
+                mesh_warnings.append(
+                    f"[{surf.name}] section at eta={sec.y_frac:g}: the trailing edge is deflected, but the "
+                    "flap hinge was not found. The mean line maps only the last chord interval to the "
+                    "shorter chord, so the flap camber can be wrong. Make the flap with "
+                    "AirfoilShape.with_flap, which stores the hinge, or use a ControlSurface."
+                )
+                warnings.warn(mesh_warnings[-1], RuntimeWarning, stacklevel=2)
             if line is not None and abs(line.alpha_l0() - sec.airfoil.alpha_L0) > np.radians(0.5):
                 # The warning is also a note of the trust score (no penalty).
                 mesh_warnings.append(

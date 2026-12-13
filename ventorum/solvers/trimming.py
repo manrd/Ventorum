@@ -54,7 +54,7 @@ from typing import Any
 import numpy as np
 
 from ventorum.core.datatypes import Aircraft, FlightCondition, SolverResult, SolverSettings
-from ventorum.core.errors import GroundStrikeError, ValidityError
+from ventorum.core.errors import GroundStrikeError, InputError, ValidityError
 from ventorum.geometry.controls import MAX_CONTROL_DEFLECTION_DEG
 
 # The documented failures of a solve during the iteration. Each one gives the
@@ -318,7 +318,7 @@ def trim(
         Name of the control surface used for yawing moment trim. Must be provided
         together with roll_control for lateral trim.
     alpha_bounds_deg : tuple[float, float]
-        Lower and upper bounds for angle of attack [deg]. Default is (-10.0, 20.0).
+        Finite lower and upper bounds for angle of attack [deg]. Default is (-10.0, 20.0).
         A start point outside the bounds (alpha, or a deflection outside
         [-30, 30] deg) moves to the nearest point in the bounds, and a note
         of the result says so.
@@ -413,9 +413,10 @@ def trim(
         raise ValueError(f"CL_target must be a finite number; got {CL_target}.")
     if max_iterations < 1:
         raise ValueError(f"max_iterations must be at least 1; got {max_iterations}.")
-    if len(alpha_bounds_deg) != 2 or alpha_bounds_deg[0] >= alpha_bounds_deg[1]:
-        raise ValueError(
-            f"alpha_bounds_deg must be a tuple (min, max) with min < max; got {alpha_bounds_deg}."
+    if (len(alpha_bounds_deg) != 2 or not all(math.isfinite(a) for a in alpha_bounds_deg)
+            or alpha_bounds_deg[0] >= alpha_bounds_deg[1]):
+        raise InputError(
+            f"alpha_bounds_deg must be a tuple of finite angles (min, max) [deg] with min < max. Got {alpha_bounds_deg}."
         )
     if (roll_control is None) != (yaw_control is None):
         raise ValueError("Both roll_control and yaw_control must be provided together for lateral trim, or neither.")
