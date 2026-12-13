@@ -278,7 +278,17 @@ def test_sphere_directional_estimate_against_the_exact_solution():
             [r[name] for r in lat_seq], lats, [r[name] for r in lon_seq], lons, quantity=name,
         )
         assert est.state == "monotonic", name
-        assert est.in_asymptotic_range, name
+        assert est.chordwise.in_asymptotic_range, name
+        if name == "C_front":
+            # The longitude order exceeds the formal order of two.
+            assert est.spanwise.observed_order > 2.0
+            assert not est.spanwise.in_asymptotic_range
+            assert not est.in_asymptotic_range, name
+            differences = np.diff([r[name] for r in lon_seq])
+            assert est.spanwise.abs_error == 3.0 * max(abs(differences))
+        else:
+            assert est.spanwise.in_asymptotic_range, name
+            assert est.in_asymptotic_range, name
         for conv in (est.chordwise, est.spanwise):
             assert 1.5 <= conv.observed_order <= 2.5, name
         base_error = abs(est.base_value - value)

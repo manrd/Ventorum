@@ -250,7 +250,9 @@ def surface_edge_geometry(surf: LiftingSurface, eta: np.ndarray) -> dict[str, np
 def _linear_table(linear: LinearAirfoil, table: TabulatedAirfoil) -> TabulatedAirfoil:
     """Sample the linear section on the angles [rad] of the adjacent polar."""
     alpha = table.tables()[0]
-    return TabulatedAirfoil(name=linear.name, alpha=alpha, Cl_data=linear.Cl(alpha),
+    # The linear law gives both lifts so the blend can keep the circulation curve.
+    cl = linear.Cl(alpha)
+    return TabulatedAirfoil(name=linear.name, alpha=alpha, Cl_data=cl, Cl_circulation_data=cl,
                             Cd_data=linear.Cd(alpha), Cm_data=linear.Cm(alpha))
 
 

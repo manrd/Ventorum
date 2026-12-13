@@ -1080,20 +1080,23 @@ def _airfoil_token(airfoils: list) -> tuple:
     return (tuple(map(id, airfoils)), tuple(state)), refs
 
 
-def polar_struct(dl: DeviceLattice, airfoils: list, role=None):
+def polar_struct(dl: DeviceLattice, airfoils: list, role=None, *, circulation: bool = False):
     """Return the Warp struct of the section polars of *airfoils* (one per strip) and its tensors.
 
     With a *role* (a key of the list, for example ``"all"`` for
     ``lattice.airfoils``) the struct is kept on *dl* and made again only
     when the airfoils or their values change (:func:`_airfoil_token`).
+    With *circulation*, use the circulation lift and slope for the
+    nonlinear lifting line when the polar supplies them.
     """
     if role is not None:
         token, refs = _airfoil_token(airfoils)
-        hit = dl._cache.get(("polars", role))
+        key = ("polars", role, circulation)
+        hit = dl._cache.get(key)
         if hit is not None and hit[0] == token:
             return hit[2], hit[3]
-        st, t = polar_struct(dl, airfoils)
-        dl._cache[("polars", role)] = (token, refs, st, t)
+        st, t = polar_struct(dl, airfoils, circulation=circulation)
+        dl._cache[key] = (token, refs, st, t)
         return st, t
     k = dl.k
     n = len(airfoils)
@@ -1125,6 +1128,9 @@ def polar_struct(dl: DeviceLattice, airfoils: list, role=None):
     tables = {key: np.zeros((n_tab, n_max - 1, 4)) for key in ("Cl", "dCl", "Cd", "Cm")}
     for t, af in enumerate(tab_objs):
         f = af._pchip()
+        if circulation and af.has_circulation_lift:
+            # Keep the pressure curve in the shared airfoil interpolator.
+            f = {**f, "Cl": f["Clc"], "dCl": f["dClc"]}
         xa = af.tables()[0]
         x[t, :xa.size] = xa
         npts[t] = xa.size
@@ -1154,7 +1160,8 @@ def llt_nonlinear_prepare(dl: DeviceLattice, md: dict, cs: CaseData, lattice, Df
     adir = md["chord_dir"]
     Va = torch.einsum("kjic,ic->kji", Vt, adir.to(T)).contiguous()
     strips = md["strip_np"]
-    pol, pol_t = polar_struct(dl, [lattice.airfoils[s] for s in strips], role=("unknowns", md["symmetric"]))
+    pol, pol_t = polar_struct(dl, [lattice.airfoils[s] for s in strips],
+                              role=("unknowns", md["symmetric"]), circulation=True)
     diag, rhs, scale, vinf = llt_terms(dl, md, Dfs, V, omega=omega, ref_point=ref_point)
     g_lin = batched_solve(An, rhs, diag64=diag, kern=k)
     return {"dl": dl, "md": md, "K": K, "n": n, "Vt": Vt, "An": An, "Va": Va, "pol": pol, "pol_t": pol_t,
