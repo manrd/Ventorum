@@ -359,6 +359,22 @@ def test_sweep_refuses_panel3d_like_single_case(small_wing, solver, solver_type)
     assert str(sweep.value) == str(single.value)
 
 
+def test_sweep_refuses_fourier_like_single_case(small_wing):
+    """The Fourier solver has no ground effect: the sweep refuses it before it starts, as a single case."""
+    settings = vt.SolverSettings(solver_type="fourier", n_panels=8)
+    with pytest.raises(ValidityError, match="Fourier") as single:
+        analyze_ground_effect(small_wing, h=1.0, settings=settings)
+    with pytest.raises(ValidityError) as sweep:
+        GroundEffectSweep(small_wing, settings=settings).run_sweep([1.0])
+    assert str(sweep.value) == str(single.value)
+
+
+def test_totals_of_an_empty_result_is_none():
+    from ventorum.ground_effect.state import GroundEffectCondition, GroundEffectResult
+
+    assert GroundEffectResult(condition=GroundEffectCondition(h=1.0)).totals is None
+
+
 def test_sweep_explicit_lattice_solver_overrides_panel_settings(small_wing):
     settings = vt.SolverSettings(solver_type="panel3d", n_panels=8, n_chord=2)
     sweep = GroundEffectSweep(small_wing, solver="vlm", settings=settings)

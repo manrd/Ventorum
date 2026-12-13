@@ -73,7 +73,21 @@ def _as_aircraft(geometry: Aircraft | LiftingSurface) -> Aircraft:
 
 
 def _refuse_panel3d(canonical: str) -> None:
-    """Direct 3D panel cases to the solver that accepts a ground height [m]."""
+    """Refuse the solvers that the ground-effect helpers do not support.
+
+    Parameters
+    ----------
+    canonical : str
+        Canonical solver name from :func:`resolve_solver_type`.
+
+    Raises
+    ------
+    ValidityError
+        For the Fourier solver (no ground effect) and for the 3D panel method
+        (use ``ventorum.analyze`` with ``FlightCondition(h=...)``).
+    """
+    if canonical == "fourier":
+        raise ValidityError("The Fourier solver has no ground effect. Use solver='vlm'.")
     if canonical == "panel3d":
         raise ValidityError(
             "The ground-effect helpers support the lattice solvers ('vlm', 'linear', 'nonlinear'). For the "
@@ -521,8 +535,6 @@ def prepare_ground_case(
         if solver is not None:
             sett.solver_type = solver
     canonical = resolve_solver_type(sett.solver_type)
-    if canonical == "fourier":
-        raise ValidityError("The Fourier solver has no ground effect. Use solver='vlm'.")
     _refuse_panel3d(canonical)
 
     alpha, beta, phi = np.radians(alpha_deg), np.radians(beta_deg), np.radians(phi_deg)

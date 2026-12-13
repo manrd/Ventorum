@@ -839,7 +839,7 @@ def _coefficient_error_bar(
         if order_clamped_low:
             raw_spread = max(f1, f2, f3) - min(f1, f2, f3)
             notes.append(
-                f"The observed order {order:.6g} is far below the formal order of {ORDER_UPPER:g}. "
+                f"the observed order {order:.6g} is below the lower limit {p_used:g} (formal order {ORDER_UPPER:g}). "
                 f"The bar uses order {p_used:g} and safety factor {safety:g}. "
                 f"The raw spread of the three levels (maximum minus minimum) is {raw_spread:.6g}"
             )

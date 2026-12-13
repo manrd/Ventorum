@@ -170,9 +170,12 @@ class GroundEffectResult:
     vertical_force_coefficient: float = 0.0  # Force normal to the ground / (q S)
 
     @property
-    def totals(self) -> IntegratedResult:
-        """Return the solver totals with moments in body axes (read-only property)."""
-        return self.solver_result.totals
+    def totals(self) -> IntegratedResult | None:
+        """Return the solver totals with moments in body axes (read-only property).
+
+        None when the result holds no solver result.
+        """
+        return None if self.solver_result is None else self.solver_result.totals
 
     def summary(self) -> str:
         """Return formatted multi-line summary of ground-effect analysis."""

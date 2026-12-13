@@ -284,9 +284,12 @@ def static_derivatives(
         f"Moment derivatives in the '{axes}' axes of the base condition, held fixed. CL, CD and CY are "
         "relative to the free stream.",
         "Static margin and neutral point use the body-axis Cm_alpha.",
-        f"The static margin is about ref_point = {rp.tolist()} m in geometry axes. "
-        "It is the CG margin only when ref_point is the centre of gravity (CG).",
     ]
+    if sm is not None:
+        notes.append(
+            f"The static margin is about ref_point = {rp.tolist()} m in geometry axes. "
+            "It is the CG margin only when ref_point is the centre of gravity (CG)."
+        )
     case_converged = [bool(r.converged) for r in results]
     labels = ("base", "alpha +", "alpha -", "beta +", "beta -")
     failed = [lab for lab, ok in zip(labels, case_converged) if not ok]
