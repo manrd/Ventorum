@@ -244,9 +244,9 @@ With `initial_wake="impulsive"` the initial load differs from the steady
 load. The steady VLM supplies the trim load at the initial control settings.
 By default the force uses induced drag and the moment excludes profile
 drag at every reference. With `profile_drag=True` the force uses
-$C_{D_i}+C_{D_p}$. The solver transfers the full steady moment to the
-centre of gravity with the near-field force that produced it, including
-profile drag. Thus the difference between Trefftz and near-field induced
+$C_{D_i}+C_{D_p}$. In both modes the solver transfers the full steady
+moment to the centre of gravity with the near-field force that produced it
+(with profile drag only when `profile_drag=True`). Thus the difference between Trefftz and near-field induced
 drag has no moment arm about the centre of gravity. Moving the reference
 does not change the trim at a fixed centre of gravity and ground plane.
 
