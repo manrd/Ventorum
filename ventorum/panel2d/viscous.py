@@ -78,6 +78,7 @@ from ventorum.airfoil.geometry import AirfoilShape
 from ventorum.core.errors import InputError
 from ventorum.panel2d import coupling as cp
 from ventorum.panel2d import vii
+from ventorum.panel2d._conditioning import _viscous_input
 from ventorum.panel2d.solver import resolve_reference, section_reference
 from ventorum.utils.parallel import _panel2d_lu, blas_single_thread
 
@@ -789,6 +790,11 @@ def solve_viscous(
 ) -> ViscousResult:
     """Solve 2D viscous flow with fully simultaneous boundary-layer coupling.
 
+    The solver checks for local curvature errors before the first march.
+    A warning and the result reason identify each correction. The result
+    coordinates show the section used for the solve. The original section
+    sets the reference values and does not change.
+
     Parameters
     ----------
     bodies : np.ndarray, AirfoilShape, or list of one of them
@@ -927,8 +933,11 @@ def solve_viscous(
         raise ValueError(f"Reynolds number must be positive, got {Re}.")
     rules = StopRules(stall_window=stall_window, stall_factor=stall_factor, divergence_factor=divergence_factor,
                       work_budget=work_budget, lm_trials=lm_trials)
-    body, chord_ref, moment_ref, pivot = resolve_body(bodies, chord_ref, moment_ref)
+    original, chord_ref, moment_ref, pivot = resolve_body(bodies, chord_ref, moment_ref)
     reference = getattr(_single_body(bodies), "reference", None)
+    body, input_note = _viscous_input(original, reference)
+    if input_note is not None:
+        reference = section_reference(original)
     wake_note = warn_long_wake(_wake_in_chords(_single_body(bodies), chord_ref, wake_length), "solve_viscous")
     is_scalar = np.ndim(alpha_deg) == 0
     alphas = np.atleast_1d(np.asarray(alpha_deg, dtype=np.float64))
@@ -937,7 +946,7 @@ def solve_viscous(
     kw = dict(ncrit=ncrit, xtr=xtr, height=height, height_reference=height_reference,
               wake_length=wake_length, n_wake=n_wake, chord_ref=chord_ref, moment_ref=moment_ref, pivot=pivot,
               reference=reference)
-    cache: dict = {}
+    cache: dict = {"smoothed": input_note is not None}
     states: dict = {}
     lu = _panel2d_lu() if Re > vii._FULL_LU_RE else contextlib.nullcontext()
     with lu, blas_single_thread():
@@ -956,6 +965,7 @@ def solve_viscous(
                 prev = states[a] = state
         restart_false_branches(out, states, body, Re, tol, max_iter, kw, rules=rules)
     rows = [out[float(a)] for a in alphas]
+    add_note(rows, input_note)
     add_note(rows, wake_note)
     _warn_low_re(rows, Re, "solve_viscous")
     bad = [r for r in rows if not r["converged"]]
@@ -1227,7 +1237,8 @@ _FIELDS = ("alpha", "Cl", "Cd", "Cd_friction", "Cd_pressure", "Cm", "transition_
            "Cl_circulation")
 
 
-def _warm_path(body, alpha, re, prev, tol, max_iter, kw, depth, bk=None, first=None, ctl=None, mid_step=False):
+def _warm_path(body, alpha, re, prev, tol, max_iter, kw, depth, bk=None, first=None, ctl=None, mid_step=False,
+               smoothed=False):
     """Solve one angle from the converged state of another angle.
 
     When the solve from ``prev`` does not converge, the angle step is halved
@@ -1239,6 +1250,11 @@ def _warm_path(body, alpha, re, prev, tol, max_iter, kw, depth, bk=None, first=N
     halving at that level then ends. The second half-step (from the
     intermediate angle to the angle) is always halved again: in the test
     sample such halvings rescued angles down to the last depth.
+
+    After a failed large step on a smoothed section, try the intermediate
+    angles in order first. This avoids a second jump over the same change
+    of transition. Use at most the subdivisions of the halving rule.
+    All attempts use the same angle budget.
     """
     if first is None:
         if ctl is not None:
@@ -1252,6 +1268,21 @@ def _warm_path(body, alpha, re, prev, tol, max_iter, kw, depth, bk=None, first=N
     if ctl is not None and mid_step and res.status == "stagnation":
         ctl.note("halving of the angle step ended after a stagnation stop at an intermediate angle")
         return setup, res
+    if smoothed and abs(alpha - prev[0].sys.alpha) > CONTINUATION_STEP:
+        start = prev[0].sys.alpha
+        steps = min(2 ** SUBSTEP_DEPTH, math.ceil(abs(alpha - start) / (0.5 * CONTINUATION_STEP)))
+        used_depth = math.ceil(math.log2(steps))
+        seed = prev
+        for j in range(1, steps):
+            angle = start + (alpha - start) * j / steps
+            s, r = _warm_path(body, angle, re, seed, tol, max_iter, kw, used_depth, bk, ctl=ctl)
+            if not r.converged:
+                break
+            seed = s, r.state
+        else:
+            s, r = _warm_path(body, alpha, re, seed, tol, max_iter, kw, used_depth, bk, ctl=ctl)
+            if r.converged:
+                return s, r
     mid = 0.5 * (prev[0].sys.alpha + alpha)
     s_mid, r_mid = _warm_path(body, mid, re, prev, tol, max_iter, kw, depth + 1, bk, ctl=ctl, mid_step=True)
     if not r_mid.converged:
@@ -1319,7 +1350,8 @@ def finish_angle(body, alpha, re, prev, tol, max_iter, kw, bk=None, first=None, 
     warm_from = None
     try:
         if prev is not None:
-            setup, res = _warm_path(body, alpha, re, prev, tol, max_iter, kw, 0, bk, first, ctl=ctl)
+            setup, res = _warm_path(body, alpha, re, prev, tol, max_iter, kw, 0, bk, first, ctl=ctl,
+                                    smoothed=cache.get("smoothed", False))
             warm_from = float(prev[0].sys.alpha)
             if not res.converged:
                 cold_setup, cold = _cold_path(body, alpha, re, tol, max_iter, kw, bk, ctl=ctl, cache=cache)

@@ -328,7 +328,8 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
         input order. Each result holds its own arrays, also when two cases
         are the same. As in :func:`ventorum.panel2d.viscous.solve_viscous`,
         an angle that did not converge gives a UserWarning with its reason
-        (one per angle of a sequence).
+        (one per angle of a sequence). The same input check applies once
+        per sequence. A warning and each result reason report any smoothing.
     """
     if backend != "torch":
         raise ValueError(f"backend '{backend}' is not supported; solve_viscous_batch runs on 'torch'.")
@@ -348,12 +349,18 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
     for idx in seqs.values():
         c0 = parsed[idx[0]]
         up, dn = vs.sweep_order([parsed[i].alpha for i in idx])
-        body, chord, moment, pivot = _reference(c0)
+        original, chord, moment, pivot = _reference(c0)
+        reference = _stored_reference(c0)
+        body, input_note = vs._viscous_input(original, reference)
+        if input_note is not None:
+            reference = vs.section_reference(original)
         kw = dict(ncrit=c0.ncrit, xtr=tuple(c0.xtr), height=c0.height, height_reference=c0.height_reference,
                   wake_length=c0.wake_length, n_wake=c0.n_wake, chord_ref=chord, moment_ref=moment, pivot=pivot,
-                  reference=_stored_reference(c0))
+                  reference=reference)
         plans.append({"idx": idx, "up": up, "dn": dn, "kw": kw, "body": body, "case": c0, "prev": None,
-                      "first": None, "rows": {}, "states": {}, "rules": _rules(c0), "cache": {}})
+                      "first": None, "rows": {}, "states": {}, "rules": _rules(c0),
+                      "cache": {"smoothed": input_note is not None},
+                      "input_note": input_note})
     ordered = plans
     if bk["xp"] is np:
         # A sensitive sequence needs the original LU thread count. Run
@@ -391,6 +398,7 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
         c = p["case"]
         length = vs._wake_in_chords(c.coordinates, p["kw"]["chord_ref"], c.wake_length)
         note = vs.warn_long_wake(length, "solve_viscous_batch")
+        vs.add_note(p["rows"].values(), p["input_note"])
         vs.add_note(p["rows"].values(), note)
         vs._warn_low_re(p["rows"].values(), c.Re, "solve_viscous_batch")
         vs.warn_wake_sawtooth(p["rows"].values(), "solve_viscous_batch")
@@ -411,7 +419,7 @@ def _cpu_sequence(plan):
     """Solve one sequence on the CPU. Release its states before the next sequence."""
     c = plan["case"]
     body, kw, rules = plan["body"], plan["kw"], plan["rules"]
-    rows, states, cache = {}, {}, {}
+    rows, states, cache = {}, {}, plan["cache"].copy()
     first = None
     for leg in (plan["up"], plan["dn"]):
         prev = first
