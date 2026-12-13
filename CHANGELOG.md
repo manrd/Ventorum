@@ -222,6 +222,11 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The steady 3D panel mesh refuses two deflected controls on one surface whose
+  nominal transitions would overlap across a small positive gap; the error
+  names both controls and gives the minimum gap. Before, the builder made a
+  narrow sliver strip and could return wrong loads (CL -21576 at a gap of
+  1e-6). Exactly shared edges and explicit gap closures are unchanged.
 - Two-variable decambering of the VLM viscous coupling matches the equivalent
   airfoil moment (Stadlberger 2016) instead of the polar moment, so the free
   wing tips can unload. It now converges with mesh refinement on rectangular,

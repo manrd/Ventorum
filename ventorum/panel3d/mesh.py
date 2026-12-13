@@ -164,7 +164,8 @@ side edge of the control, of width ``control_transition`` times the local
 chord. The builder adds a station at each end of the transition, and the
 stations inside it carry the deflection times the ramp factor. The
 surface stays continuous (a sealed edge, as the camber step of a vortex
-lattice), so there is no side face and no gap. With "gap" (and always at
+lattice), so there is no side face and no gap. The builder refuses a
+positive gap too small for both nominal half widths. With "gap" (and always at
 an edge between two deflected controls) the mesh carries two spanwise
 stations at the same y (one deflected, one undeflected). The nodes that
 the two sections share (forward of the hinge) are common. The gap between
@@ -217,10 +218,11 @@ import math
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 
 import numpy as np
 
-from ventorum.geometry.lattice import _surface_eta, resolve_spacing, surface_reference_line
+from ventorum.geometry.lattice import _sorted_sections, _surface_eta, resolve_spacing, surface_reference_line
 
 __all__ = [
     "CONTROL_TRANSITION",
@@ -721,6 +723,22 @@ def _span_length_rate(surf, eta: float) -> float:
     return float(np.hypot(y_ref[1] - y_ref[0], z_ref[1] - z_ref[0])) / max(b - a, 1e-300)
 
 
+def _ramp_width(surf, control, eta, chord_of=None, width=CONTROL_TRANSITION):
+    """Return the nominal transition width in span parameter [-] at a control edge.
+
+    Limit the requested length in local chords to the span of the control.
+    The steady builder supplies its chord function [m]. Moving controls
+    use the same linear interpolation before the builder runs.
+    """
+    if chord_of is None:
+        sections = _sorted_sections(surf)
+        chord = np.interp(eta, [s.y_frac for s in sections], [s.chord for s in sections])
+    else:
+        chord = chord_of(eta)
+    nominal = float(width) * float(chord) / max(_span_length_rate(surf, eta), 1e-300)
+    return min(nominal, float(control.eta_end) - float(control.eta_start))
+
+
 def _transition_edge_lists(
     surf,
     eta_base: np.ndarray,
@@ -734,8 +752,8 @@ def _transition_edge_lists(
     the deflection changes linearly over a transition centred on the edge,
     of spanwise length *width* times the local chord. Each end of a
     transition becomes a station. The transition is not longer than the
-    control, does not reach past the root or the tip, and does not reach
-    into the transition of the next edge. At an edge between two deflected
+    control and does not reach past the root or the tip. Refuse a positive
+    gap if the nominal transitions overlap. At an edge between two deflected
     controls the two stations at the same span parameter of
     :func:`_edge_lists` stay (gap with side panels).
 
@@ -768,27 +786,34 @@ def _transition_edge_lists(
             return None
         return _control_at_eta(e, controls)
 
-    # Boundaries: (eta, control, side) with side -1 at the start, +1 at the end.
+    # Check the nominal widths before the neighbour probe or any shortening.
+    # A shared edge has a side closure and needs no room for transitions.
     bounds = []
-    for c in controls:
+    for c in sorted(controls, key=lambda ctrl: ctrl.eta_start):
         for b, sd in ((float(c.eta_start), -1.0), (float(c.eta_end), 1.0)):
             if _ETA_MERGE_TOL < b < 1.0 - _ETA_MERGE_TOL:
-                bounds.append((b, c, sd))
+                bounds.append((b, c, sd, _ramp_width(surf, c, b, chord_of, width)))
+    for (a, inner, _, w1), (b, outer, _, w2) in pairwise(bounds):
+        minimum = 0.5 * (w1 + w2)
+        if inner is not outer and 0.0 < b - a < minimum:
+            from ventorum.core.errors import InputError
+
+            raise InputError(
+                f"Surface {surf.name!r}: the transitions of controls {inner.name!r} and {outer.name!r} overlap. "
+                f"Use an eta gap of at least {minimum:.12g} or align the two edges exactly."
+            )
     gap_bounds = []
     ramps = []
-    for b, c, sd in bounds:
+    for b, c, sd, w in bounds:
         other = neighbour(b, sd)
         if other is not None and other is not c:
             gap_bounds.append(b)
         else:
-            ramps.append([b, c, sd, float(width) * float(chord_of(b)) / max(_span_length_rate(surf, b), 1e-300)])
-    # Limits of each ramp: inside the control, before the root or the tip,
-    # and before the transition or the gap of the next edge outside.
-    edges = sorted({b for b, _, _ in bounds} | {0.0, 1.0})
+            ramps.append([b, c, sd, w])
+    # Keep the original limits at the root, the tip and the next edge.
+    edges = sorted({b for b, _, _, _ in bounds} | {0.0, 1.0})
     for r in ramps:
         b, c, sd, w = r
-        span_c = float(c.eta_end) - float(c.eta_start)
-        w = min(w, span_c)
         nxt = [e for e in edges if (e - b) * sd > _ETA_MERGE_TOL]
         room = abs((min(nxt) if sd > 0 else max(nxt)) - b) if nxt else 0.0
         end_room = (1.0 - b) if sd > 0 else b
@@ -2395,7 +2420,8 @@ def mesh_lifting_surface(
     control_transition : float
         Length of the transition over the local chord [-] (default
         ``CONTROL_TRANSITION``). It is shortened where the control, the
-        root, the tip or the next edge leave less room.
+        root, the tip or the next edge leave less room. A positive gap
+        between deflected controls must fit both nominal half widths.
     fold_guard : bool
         True (default) turns a station plane toward the plane of its inboard
         neighbour when the two sections would cross (see the module notes);
@@ -2413,6 +2439,8 @@ def mesh_lifting_surface(
 
     Raises
     ------
+    InputError
+        If the nominal transitions of two separate controls overlap.
     ValueError
         For bad inputs, and for ``half=True`` with an antisymmetric control
         deflection on a symmetric surface.
