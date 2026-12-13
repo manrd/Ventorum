@@ -35,7 +35,7 @@ _T_CRIT = float(stats.t.ppf(0.995, _NEIGHBOURS - _DEGREE - 1))
 _MAX_PEAKS = 2
 
 
-def _sparse_mesh(points):
+def _sparse_mesh(points, refine=1.):
     """Return solve nodes and both sets of spline parameters [m], or None.
 
     Use the cubic spline of C. de Boor (1978, chapter IV). Equidistribute
@@ -47,6 +47,10 @@ def _sparse_mesh(points):
     ----------
     points : ndarray
         Checked points in Selig order [m].
+    refine : float
+        Ratio of the panel count to the count that the turn check
+        selects [-]. A ratio above one gives a finer mesh on the same
+        spline and weight for a discretization check.
 
     Returns
     -------
@@ -86,6 +90,11 @@ def _sparse_mesh(points):
         turns = np.diff(np.unwrap(np.arctan2(dy, dx)))
         if np.max(np.abs(turns)) <= np.pi / 8.:
             break
+    if refine != 1.:
+        stations = _split_equidistribute(grid, weight, curve.s_leading_edge, curve.length,
+                                         int(round(refine * count)))
+        nodes = curve(stations)
+        nodes[[0, -1]] = points[[0, -1]]
     if polygon_self_intersection((nodes - points[nose]) / chord) is not None:
         return None
     return nodes, stations, np.r_[0., lengths.cumsum()]

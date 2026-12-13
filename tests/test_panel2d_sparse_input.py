@@ -65,6 +65,82 @@ def test_large_turn_refines_the_same_spline():
     assert np.max(np.abs(np.diff(np.unwrap(np.arctan2(dy, dx))))) < np.pi / 8.
 
 
+@pytest.mark.parametrize("closed_te", [False, True])
+def test_strongly_cambered_cosine_section_keeps_its_mesh(closed_te):
+    # Nine percent camber at 61 cosine points gives unequal nose panels
+    # below the 1.5 length ratio of the screen.
+    points = AirfoilShape.naca("9412", n_points=61, closed_te=closed_te).coords
+    surface, note = _conditioning._viscous_input(points, None)
+    assert note is None
+    assert _conditioning._sparse_mesh(surface) is None
+
+
+def test_check_mesh_refines_the_selected_mesh():
+    points = _sparse()
+    nodes, stations, samples = _conditioning._sparse_mesh(points)
+    fine, fine_stations, fine_samples = _conditioning._sparse_mesh(points, refine=vs._MESH_CHECK_RATIO)
+    assert len(fine) - 1 == round(vs._MESH_CHECK_RATIO * (len(nodes) - 1))
+    assert np.array_equal(fine_samples, samples)
+    assert fine_stations[0] == stations[0] and fine_stations[-1] == stations[-1]
+    np.testing.assert_allclose(fine, AirfoilSpline(points)(fine_stations), rtol=1e-12, atol=1e-14)
+    assert np.array_equal(fine[[0, -1]], points[[0, -1]])
+
+
+def test_sparse_result_reports_the_internal_mesh_uncertainty():
+    points = _sparse()
+    with pytest.warns(UserWarning, match="sparse"):
+        row = vs.solve_viscous(points, 2., 1e6)
+    assert row.converged, row.reason
+    info = row.details["internal_mesh"]
+    n_check = len(_conditioning._sparse_mesh(points, refine=vs._MESH_CHECK_RATIO)[0])
+    assert info["solve_nodes"] == len(_conditioning._sparse_mesh(points)[0])
+    assert info["check_nodes"] == n_check
+    assert info["check_converged"]
+    assert all(np.isfinite(info[k]) for k in ("dCl", "dCd", "dCm"))
+    # The difference is small on this mild case but not zero.
+    assert 0. < abs(info["dCl"]) < 0.05
+    assert f"second internal mesh with {n_check} nodes" in row.reason
+    assert "repanel()" in row.reason and "return_solve_mesh=True" in row.reason
+    with pytest.warns(UserWarning, match="sparse"):
+        sweep = vs.solve_viscous(points, [0., 2.], 1e6)
+    assert isinstance(sweep.details, list) and len(sweep.details) == 2
+    assert sweep.details[1]["internal_mesh"]["check_nodes"] == n_check
+    assert sweep.details[1]["internal_mesh"]["check_converged"]
+
+
+def test_failed_check_mesh_is_reported(monkeypatch):
+    points = _sparse()
+    n_check = len(_conditioning._sparse_mesh(points, refine=vs._MESH_CHECK_RATIO)[0])
+    solve = vs._solve_angle
+
+    def fail_on_check_mesh(body, alpha, *args, **kwargs):
+        if len(body) == n_check:
+            return vs._failed_row(alpha, body, "forced failure"), None
+        return solve(body, alpha, *args, **kwargs)
+
+    monkeypatch.setattr(vs, "_solve_angle", fail_on_check_mesh)
+    with pytest.warns(UserWarning, match="sparse"):
+        row = vs.solve_viscous(points, 2., 1e6)
+    assert row.converged
+    assert not row.details["internal_mesh"]["check_converged"]
+    assert np.isnan(row.details["internal_mesh"]["dCl"])
+    assert f"second internal mesh with {n_check} nodes did not converge" in row.reason
+    assert "forced failure" not in row.reason
+
+    sparse_mesh = vs._sparse_mesh
+    monkeypatch.setattr(vs, "_solve_angle", solve)
+    monkeypatch.setattr(vs, "_sparse_mesh", lambda p, refine=1.: None if refine != 1. else sparse_mesh(p))
+    with pytest.warns(UserWarning, match="sparse"):
+        row = vs.solve_viscous(points, 2., 1e6)
+    assert row.details["internal_mesh"]["check_nodes"] is None
+    assert "No second internal mesh is available" in row.reason
+
+
+def test_clean_result_has_no_internal_mesh_details():
+    row = vs.solve_viscous(AirfoilShape.naca("2412"), [0., 2.], 1e6)
+    assert row.details == {}
+
+
 def test_unusable_spline_keeps_the_input(monkeypatch):
     def no_nose(points):
         raise ValueError("Cannot locate the leading edge")

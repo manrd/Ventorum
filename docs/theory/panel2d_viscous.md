@@ -193,6 +193,35 @@ separation flags, wake and work counts are those of the solve.
 `return_solve_mesh=True` omits the interpolation.
 `check_input=False` bypasses both input checks.
 
+### Uncertainty of the fixed internal mesh
+
+The internal mesh has a fixed resolution. A review study refined this
+mesh on the same spline on two public sparse sections, from fewer
+panels than the default to several times the default count. On the
+thinner section, the loads changed little with refinement. On the
+section with a cusped trailing edge and high aft camber, lift and
+pitching moment changed in one direction as the mesh became finer.
+At the default resolution, the lift difference was larger than most
+differences to an independent panel code. Convergence of a given angle
+also changed with the panel count, on finer and on coarser meshes. The
+default resolution is thus not mesh-converged, and the convergence of
+an angle on it does not show that the angle converges on all meshes.
+
+To show this uncertainty for each result, the solver solves the sweep
+again on a second internal mesh. This mesh uses the same spline, the
+same weight $w(s)$ and 1.6 times the selected panel count. It does not
+change the reported loads or distributions. `details["internal_mesh"]`
+gives both node counts and the differences of Cl, Cd and Cm (second
+mesh minus solve mesh). The reason of each converged angle gives the
+absolute differences. If the second mesh does not converge at an
+angle, the reason says that the uncertainty is unknown. The second
+sweep approximately doubles the cost of a sparse section. The
+difference of two meshes is an estimate, not a bound: the study above
+shows changes beyond the second mesh. Check important results with an
+explicit `repanel()` at several panel counts and with
+`return_solve_mesh=True`. `tests/test_panel2d_sparse_input.py` checks
+the second mesh and the reported differences.
+
 ## Inviscid data of a case
 
 For each angle (and height) the inviscid matrix is factorized once. The solver forms:
