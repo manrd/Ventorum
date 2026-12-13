@@ -154,6 +154,7 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The two-variable viscous lattice coupling uses the clean control points for the second mode in both the section and the lattice, after Mukherjee and Gopalarathnam (2006); on flapped strips the lattice used the turned points, which added an onset change with no matching section term. The section chord at the control station is the projection of the clean edge vectors on the strip chord axis, so the linear identity holds to round-off on twisted wings (it held to about 1e-4).
 - Continue installation with Numba and numpy if compiler setup or the Cython kernel build fails.
 - Add the repository root to the pytest search path so tests can import `validation` from another folder.
 - Probe XFOIL before the runner and agent integration tests. Report missing or unusable polars with the XFOIL output.
