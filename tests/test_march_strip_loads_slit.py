@@ -40,7 +40,7 @@ def _surface_joint_aircraft():
     return vt.Aircraft(surfaces=[surface(0.0, [flap]), surface(2.0, [])])
 
 
-def _run(*, n_chord=3, kind="time_response", slit=True, gust=None, surface_joint=False):
+def _run(*, n_chord=3, kind="time_response", slit=True, gust=None, surface_joint=False, n_steps=4):
     settings = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=n_chord,
                                  chord_spacing="uniform")
     aircraft = _aircraft(slit=slit)
@@ -49,7 +49,7 @@ def _run(*, n_chord=3, kind="time_response", slit=True, gust=None, surface_joint
         settings = vt.SolverSettings(solver_type="vlm", n_panels=4, n_chord=n_chord,
                                      spacing="uniform", chord_spacing="uniform")
     condition = vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
-    kwargs = dict(n_steps=4, dt=0.01, initial_wake="steady", store="loads", gust=gust)
+    kwargs = dict(n_steps=n_steps, dt=0.01, initial_wake="steady", store="loads", gust=gust)
     if kind == "free_flight":
         kwargs.update(mass=1000.0, inertia=np.eye(3) * 1000.0, gravity=0.0, dofs=())
     return getattr(vt, kind)(aircraft, condition, settings, **kwargs)
@@ -83,7 +83,21 @@ def test_held_slit_state_keeps_steady_trust(n_chord, kind):
 
 def test_strong_gust_on_slit_wing_still_lowers_trust():
     held = _run(surface_joint=True)
-    gust = _run(surface_joint=True, gust=vt.one_minus_cosine(18.0, length=2.0))
+    # The short gust approaches stall. The existing mesh penalty already
+    # limits the score more than this pressure peak does.
+    field = vt.one_minus_cosine(18.0, length=2.0)
+    short = _run(surface_joint=True, gust=field, n_steps=12)
+    assert 0.0 < short.trust.factors["stall_proximity"] < 0.5
+    assert short.trust.score == held.trust.score
+    _slit_note(short)
+    # A longer gust gives the pressure time to reach the stall limit.
+    field = vt.one_minus_cosine(18.0, length=4.0)
+    early = _run(surface_joint=True, gust=field)
+    assert np.max(np.abs(early.strip_cl)) > 1.55
+    assert early.trust.factors["stall_proximity"] == held.trust.factors["stall_proximity"]
+    _slit_note(early)
+    gust = _run(surface_joint=True, gust=field, n_steps=12)
+    np.testing.assert_array_equal(gust.strip_cl[:early.time.size], early.strip_cl)
     assert gust.trust.score < held.trust.score
     assert gust.trust.factors["stall_proximity"] > held.trust.factors["stall_proximity"]
     assert any("stall" in note and "History peak at t =" in note for note in gust.trust_notes)

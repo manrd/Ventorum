@@ -1,5 +1,6 @@
 """Acceptance checks for pressure-based viscous panel coupling."""
 
+import warnings
 from dataclasses import replace
 
 import numpy as np
@@ -261,9 +262,131 @@ def test_pressure_kutta_closure():
     result = _solve(settings=_settings(panel_kutta="pressure"))
     assert result.converged
     assert np.max(np.abs(result.details["trailing_edge_pressure_jump"])) < 1e-8
+    panel = result.details["panel_result"]
+    mesh = result.details["mesh"]
+    solver = PanelSolver(mesh)
+    cond = result.condition
+    # Rebuild the ordinary velocity with the local incidence correction.
+    from ventorum.panel3d.post import compute_surface_velocity_and_cp, surface_gradient
+
+    up, lo = mesh.wake_edges[:, :2].T
+    onset = solver._condition_velocity(cond, solver._full_geom.centroid)
+    grad = surface_gradient(solver._grad_op, np.tile(panel.mu, 2))
+    d = result.details["delta"][-len(up):]
+    ua = np.array([-np.sin(cond.alpha), 0.0, np.cos(cond.alpha)])
+    pair = np.column_stack([up, lo])
+    velocity, cp = compute_surface_velocity_and_cp(
+        onset[pair] - cond.V_inf * d[:, None, None] * ua, solver._full_geom.normal[pair], grad[pair], cond.V_inf,
+    )
+    jump = np.max(np.abs(cp[:, 0] - cp[:, 1]))
+    assert jump > 1e-6
+    assert panel.kutta_panel_residual == pytest.approx(jump, rel=1e-12, abs=1e-12)
+    assert np.max(np.abs(velocity - panel.velocity[pair])) > 1e-6
+    assert panel.trust_note in result.details["notes"]
+    assert panel.trust_note in result.totals.trust.warnings
     # Defect-corrected polar (see test_cl_matches_polar).
     np.testing.assert_allclose(result.spanwise[0].Cl,
                                _defect_corrected(result, LinearAirfoil(a0=5.0)), atol=1e-10, rtol=0)
+
+
+def test_viscous_pressure_refusal():
+    """A zero iteration budget cannot close the pressure at incidence."""
+    from ventorum.core.errors import ValidityError
+
+    settings = _settings(panel_kutta="pressure")
+    with pytest.warns(RuntimeWarning, match="Pressure Kutta"), pytest.raises(ValidityError, match="No closed pressure"):
+        _solve(settings=settings, max_iter=0)
+    with pytest.warns(RuntimeWarning, match="Pressure Kutta"):
+        first, second = _solve(settings=settings, max_iter=0, conditions=[_condition(4), _condition(0)])
+    assert not first.converged and first.details["panel_result"].kutta_error
+    assert np.isnan(first.totals.CL) and first.totals.trust.rating == "UNRELIABLE"
+    assert second.details["panel_result"].kutta_error is None
+    assert np.isfinite(second.totals.CL)
+
+
+def test_viscous_pressure_requires_a_common_edge(monkeypatch):
+    from ventorum.core.errors import ValidityError
+    from ventorum.panel3d import kutta
+
+    monkeypatch.setattr(kutta, "_edge_gradient", lambda *args: None)
+    with pytest.warns(RuntimeWarning, match="Pressure Kutta"), pytest.raises(ValidityError, match="common edge"):
+        _solve(settings=_settings(panel_kutta="pressure"))
+
+
+def test_viscous_pressure_on_a_solid_base(monkeypatch):
+    """Keep the wake corrections when the mesh has two distinct corners."""
+    from ventorum.solvers import panel3d
+
+    def blunt(surf, coords, **kwargs):
+        section = airfoil("0012").coords.copy()
+        section[0, 1], section[-1, 1] = 0.002, -0.002
+        return mesh_lifting_surface(surf, section, trailing_edge="base", **kwargs)
+
+    monkeypatch.setattr(panel3d, "mesh_lifting_surface", blunt)
+    result = _solve(settings=_settings(panel_kutta="pressure"))
+    panel = result.details["panel_result"]
+    mesh = result.details["mesh"]
+    up, lo = mesh.wake_edges[:, :2].T
+    assert np.any(mesh.kind == "base")
+    assert result.converged and panel.kutta_residual < 1e-8
+    assert panel.kutta_panel_residual == pytest.approx(panel.kutta_residual, abs=1e-12)
+    assert np.max(abs(panel.mu_w - (panel.mu[up] - panel.mu[lo]))) > 1e-6
+    assert "edge potential" not in panel.trust_note
+
+
+def test_viscous_pressure_trust_uses_strip_indices(monkeypatch):
+    """Keep ordinary diagnostics as notes and warn for reverse flow."""
+    from ventorum.panel3d.kutta import _EdgeGradient
+    from ventorum.viscous import alpha_correction
+
+    settings = _settings(panel_kutta="pressure", n_panels=10, n_chord=16)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        clear = _solve(settings=settings, conditions=[_condition(3), _condition(4)])
+    assert not any("edge potential" in str(w.message) for w in caught)
+    for result in clear:
+        assert result.details["panel_result"].trust_note in result.totals.trust.warnings
+
+    evaluate = alpha_correction.evaluate_aerodynamic_trust
+
+    def check(**kwargs):
+        assert kwargs["reverse_flow_strips"] == (19,)
+        kwargs["notes"] = list(map(str, kwargs["notes"]))
+        return evaluate(**kwargs)
+
+    monkeypatch.setattr(alpha_correction, "evaluate_aerodynamic_trust", check)
+    monkeypatch.setattr(_EdgeGradient, "reverse_strips", lambda self, velocity: (19,))
+    with pytest.warns(RuntimeWarning, match="reverse flow"):
+        warned = _solve(settings=settings)
+    assert warned.totals.trust.score < clear[-1].totals.trust.score
+    assert warned.totals.trust.rating != clear[-1].totals.trust.rating
+
+
+def test_viscous_newton_uses_the_outflow_root_at_the_tip(monkeypatch):
+    """Use the positive speed root in the coupled Newton step near the ground."""
+    from ventorum.panel3d.kutta import _EdgeGradient
+
+    original = _EdgeGradient.outflow_step
+    root_rows = []
+
+    def record(self, velocity, dv_target, speed, jump, jac):
+        residual, matrix = original(self, velocity, dv_target, speed, jump, jac)
+        root_rows.append(int(np.sum(residual != jump)))
+        return residual, matrix
+
+    monkeypatch.setattr(_EdgeGradient, "outflow_step", record)
+    # At the tip strip the Morino transverse speed is about 19 m/s and the
+    # pressure needs about 40 m/s, so the first step uses the root row.
+    wing = replace(_wing(shape="4412"), spacing="cosine")
+    settings = _settings(panel_kutta="pressure", n_panels=40, n_chord=12,
+                         panel_backend="numba", spacing="cosine")
+    result = _solve(wing=wing, settings=settings, conditions=_condition(10, h=0.48))
+    panel = result.details["panel_result"]
+    assert root_rows and root_rows[0] >= 1
+    assert result.converged and panel.kutta_converged
+    assert panel.kutta_residual < 1e-8
+    assert np.max(np.abs(result.details["trailing_edge_pressure_jump"])) < 1e-8
+    assert not panel.reverse_flow_strips
 
 
 def test_sweep_reuses_one_factorization(monkeypatch):
@@ -310,19 +433,25 @@ def test_negative_sweep_starts_from_nearest_positive(monkeypatch):
     np.testing.assert_array_equal(initial[conds[-1].alpha], results[0].details["delta"][3:])
 
 
-def test_stall_branch():
+@pytest.mark.parametrize("kutta", ["morino", "pressure"])
+def test_stall_branch(kutta):
     angles = np.radians(np.arange(-20.0, 41.0))
     cl = np.where(angles <= np.radians(12), 6.3 * angles,
                   np.where(angles >= np.radians(13), 0.5,
                            6.3 * np.radians(12) + (0.5 - 6.3 * np.radians(12))
                            * (np.degrees(angles) - 12)))
     polar = TabulatedAirfoil(alpha=angles, Cl_data=cl, Cd_data=np.full_like(cl, 0.01))
-    result = _solve(polar, conditions=_condition(16), settings=_settings(n_panels=2))
+    result = _solve(polar, conditions=_condition(16), settings=_settings(n_panels=2, panel_kutta=kutta))
     assert result.converged
     assert result.details["post_stall"]
     assert result.details["branch_search_runs"] == 2
     for branch in result.details.get("branches", [result]):
         assert branch.converged
+        if kutta == "pressure":
+            panel = branch.details["panel_result"]
+            assert panel.kutta_residual < 1e-8
+            assert panel.trust_note in branch.details["notes"]
+            assert panel.trust_note in branch.totals.trust.warnings
         assert branch.totals.e == pytest.approx(
             branch.totals.CL**2 / (np.pi * branch.totals.AR * branch.totals.CDi))
         # Defect-corrected polar (see test_cl_matches_polar).

@@ -1045,9 +1045,9 @@ def test_coupling_matrices_follow_a_structure_moved_by_the_last_omega_pass(monke
             return -ue, A
         return ue, A
 
-    def fake_update(su, s, omega=1.0, transition=True, pre=None):
+    def fake_update(su, s, omega=1.0, transition=True, pre=None, **kwargs):
         if not armed["on"]:
-            return update(su, s, omega, transition=transition, pre=pre)
+            return update(su, s, omega, transition=transition, pre=pre, **kwargs)
         if pre is None and not transition:
             s.i_s += 1 if armed["moves"] % 2 == 0 else -1
             armed["moves"] += 1
@@ -1247,11 +1247,39 @@ def test_forced_transition_ahead_of_stagnation_point_is_on_the_upper_surface():
     assert out["xtr"][0] == pytest.approx(0.01, abs=1e-12)
     assert x_up[st.itr[0]] < 0.01 <= x_up[st.itr[0] + 1]
 
-    # Check the final loads against the full LU solve with tol=1e-9.
+    # Full LU at tol=1e-10 gives the loads with node 61 restored.
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         ref = solve_viscous(airfoil("2412", n_points=121).coords, 2.0, 1e6, xtr=(0.3, 0.3))
     assert ref.converged
+    assert np.isfinite(ref.theta[61])
+    assert float(ref.Cl_circulation) == pytest.approx(0.4516077636045591, rel=1e-12, abs=1e-15)
+    assert float(ref.Cl) == pytest.approx(0.4503107060521665, rel=1e-12, abs=1e-15)
+    assert float(ref.Cd) == pytest.approx(0.009341618676811672, rel=1e-12, abs=1e-12)
+    assert float(ref.Cm) == pytest.approx(-0.04809212609152122, rel=1e-12, abs=1e-12)
+    assert ref.transition_positions == (0.3, 0.3)
+
+
+def test_downstream_trip_former_loads_require_an_obsolete_omission():
+    """Keep the original load checks on their station set. Show why that set fails."""
+    from types import SimpleNamespace
+
+    from ventorum.panel2d import vii
+    from ventorum.panel2d import viscous as vs
+
+    setup = vs.prepare_case(airfoil("2412", n_points=121).coords, 2.0, 1e6, ncrit=9., xtr=(0.3, 0.3),
+                            height=None, height_reference="pivot", wake_length=1., n_wake=30)
+    start = vii.initial_state(setup, sweeps=vii.QS_SWEEPS, relax=vii.QS_RELAX)
+    assert start.drop == 61
+    result = vii._newton_iterations([setup], [start], tol=1e-10, max_iter=50, omega0=[1.0], fixed_drop=61,
+                                    xp=np, device=None, dtype=None, verbose=False, retry_window=False,
+                                    stall_window=vii.STALL_WINDOW, stall_factor=vii.STALL_FACTOR,
+                                    divergence_factor=vii.DIVERGENCE_FACTOR, lm_trials=vii.LM_RETRY_TRIALS)[0]
+    assert result.converged
+    ref = SimpleNamespace(**vs.row_from_result(setup, result, 2.0))
+    assert np.isnan(ref.theta[61])
+    assert vii._update_structure(setup, result.state)
+    assert result.state.drop == -1
     assert float(ref.Cl_circulation) == pytest.approx(0.4516078736212588, rel=1e-12, abs=1e-15)
     assert float(ref.Cl) == pytest.approx(0.4503046660230851, rel=1e-12, abs=1e-15)
     assert float(ref.Cd) == pytest.approx(0.009341715677604117, rel=1e-12, abs=1e-12)

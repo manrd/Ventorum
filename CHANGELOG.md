@@ -203,6 +203,29 @@ a minor version can change a public interface.
 - A ground-effect sweep refuses heights or angles that are not in increasing or decreasing order, or that repeat, before solving: `np.gradient` over an unordered grid gave wrong height and angle derivatives without a warning.
 - The agent payload `max_alpha_eff_deg` gives the signed effective angle of largest magnitude (it took the signed maximum, wrong at negative incidence).
 - The mesh-convergence plot no longer draws the recommended panel count on the error axis; the sweep summary plot reads its angles from the results; the distribution plot title names the solver of the result.
+- The inviscid and viscous 3D panel solvers impose equal pressure for the edge-reconstructed trailing-edge velocity at a common edge. Ventorum extends the auxiliary potential of Bose (1994) to three dimensions. The Newton step uses the positive speed root near a reversal on the selected side. Near the ground, a tip strip can now converge on the outflow root instead of the reverse root: its wake strength changes, but CL and CDi change only slightly. Meshes with separate corners retain the ordinary panel gradients. The default Morino solution does not change.
+- The common-edge fit can change pressure Kutta lift by several percent on coarse meshes. Relative to the ordinary panel gradients, CL rose by 5.4 % in the 6 x 6 sideslip test. On the rectangular NACA 2412 wing in free air at 4 deg, the increase fell from 1.2 % on a 20 x 40 mesh to 0.33 % on a 40 x 80 mesh.
+- The result gives the ordinary panel-gradient jump separately. The viscous solver keeps this diagnostic in the trust notes. Reverse flow lowers the trust rating and gives a warning with the strip indices. A pressure refusal in a batch leaves the other conditions available.
+- Unsteady ring lattices keep both steady vortex legs at a sealed control join
+  where the edge hinge and the strip hinge differ, and use the same vortex core
+  on both copies of each sealed return leg, also when a hinge lies between
+  chordwise grid lines. Time-domain and harmonic control derivatives at
+  incidence now follow the steady VLM difference (before: CL_delta 0.74 instead
+  of 1.78, and Cm_delta with the wrong sign, for a flap at 6 deg on 6 chordwise
+  panels).
+- The harmonic solver adds the section quarter-chord couple (polar Cm0 and
+  dCm/dalpha) to the mean and perturbation moments. Rate, control and
+  finite-frequency moments change; forces and ring strengths do not.
+- The section stall checks of time, indicial and free-flight histories use the
+  criterion of Leishman and Beddoes (1989): the potential normal-force
+  coefficient (circulatory and apparent mass, at the local dynamic pressure)
+  passes through a first-order lag with the NACA 0012 time constant and is
+  compared with the static stall limits. A short gust can now pass without a
+  stall penalty; a note says when the nominal strip_cl alone crosses a limit.
+  Stall penalties, warnings and ratings can change. The forces and strip_cl do
+  not change.
+
+- Ventorum-2D checks its boundary-layer station set against the stagnation rule at full coupling and restores a dropped node when the converged state requires it, so the converged result no longer depends on the start path or the precision (station disagreements between converged paths: 46 of 255 to 0 of 245 on a survey grid; float32 and float64 Cd on NACA 0012 at Re 1e6 and 2 deg: 0.2 % apart before, equal now). Some converged values change; a few direct Newton paths that converged on an inconsistent station set now fail and fall back. Cold and warm starts keep their station set, and the next angle of a sweep starts from the state before a correction. A result whose own set passes the rule stays valid when the other set does not converge; the reason then states that the gap is unavailable. On a 284-point review grid (NACA 0012, 2412, 4412 and 0021; Re 1e5 to 6e6; free and forced transition, ground effect and flaps) no convergence flag changes. The largest changes on converged points are 3.9e-5 in Cl, 2.2e-6 in Cd, 2.3e-5 in Cm and 3.8e-4 in transition x/c; 38 of 250 change by more than 1e-6.
 - The GPU nonlinear lifting line uses the circulation lift and slope of a polar that has both lift definitions, as the CPU does; it used the pressure lift (1.6 % lower CL on the test wing).
 - The free-flight trim moment is transferred to the centre of gravity with the near-field drag in all cases, so it no longer depends on the aircraft reference point when profile drag is off.
 - A linear section next to a tabulated section gives its analytic lift to both the pressure and the circulation channel, so the blend keeps the circulation curve.

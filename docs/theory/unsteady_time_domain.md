@@ -77,6 +77,16 @@ Time-varying control deflections $\delta(t)$ [rad] rotate the vortex-ring corner
 
 At a transition between controls with different hinges, each edge uses its own hinge fraction and the far neighbour hinge of the lattice builder. Bound points, collocation points and normals use the same selection rules as a built deflection. A constant command therefore reproduces the built geometry to round-off.
 
+When a hinge moves a chordwise node, adjacent panels can have different
+vortex core radii. On strips without a leg chain, write the bound ring as
+the difference of two closed paths to the wake origin (Katz and Plotkin
+2001, chapters 12 and 13). Let $H_j(r)$ denote the path from bound
+segment $j$ through its hinge and trailing-edge nodes with core radius
+$r$ [m]. At a sealed control transition, the time and harmonic solvers
+add $H_{j+1}(r_j)-H_{j+1}(r_{j+1})$ to the influence of ring $j$.
+Both copies of the return leg then have the same core at the control
+points and the load points. This leaves the wake location unchanged.
+
 In free air with rigid-body motion only, the real bound influence matrix $\mathbf A_{bb}$ is invariant and LU-factorised once. When a control surface deflects, only the columns of rings whose corners move and the rows of moved flap collocation points are recomputed in $\mathbf A_{bb}$ before refactorisation. In ground effect, the mirror image of the moved wing, flaps and wake updates at every step where the pose or flap deflections change.
 
 ### Gust onset and prescribed wake convection
@@ -169,6 +179,42 @@ The built-in gust fields (`ventorum.unsteady.gusts`) use streamwise distance beh
 U(h) = U_\text{ref}\,\frac{\ln(h / z_0)}{\ln(z_\text{ref} / z_0)} \quad (h > z_0), \qquad
 U(h) = 0 \quad (h \le z_0).
 ```
+
+### Pressure lag for the stall check
+
+The CPU and GPU use the leading-edge pressure criterion of J. G. Leishman
+and T. S. Beddoes (1989). For one strip, let $U_n$ [m/s] be the magnitude of
+the relative onset velocity at the moved quarter chord. Let $c$ and $w$
+be the strip chord and width [m]. Project the Kutta-Joukowski force,
+the trailing-edge correction and the apparent-mass force [N] on the
+strip normal in the current pose. Exclude profile drag. The potential
+normal-force coefficient and the distance in semichords are
+
+```{math}
+C^P_{N,n} = \frac{\mathbf n_n\cdot(\mathbf F_{KJ,n}+\mathbf F_{TE,n}
++\mathbf F_{AM,n})}{\tfrac12\rho U_n^2 c w},
+\qquad \Delta s_n = \frac{(U_{n-1}+U_n)\Delta t}{c}.
+```
+
+The first sample has zero pressure deficiency. At each subsequent step,
+apply the change in potential load at the midpoint of the interval.
+
+```{math}
+D_0=0,\qquad
+D_n=e^{-\Delta s_n/T_p}D_{n-1}
++e^{-\Delta s_n/(2T_p)}(C^P_{N,n}-C^P_{N,n-1}),
+\qquad C'_{N,n}=C^P_{N,n}-D_n.
+```
+
+The module constant `_PRESSURE_LAG_TP` gives $T_p=1.7$ semichord times,
+the NACA 0012 value. Other sections can have different time constants.
+At zero local speed the input coefficient is set to zero. Each free-flight
+iteration starts from the last accepted sample. Only the accepted load
+enters the next step. The [trust score](trust_score.md#stall-in-unsteady-load-histories)
+compares $C'_{N,n}$ with the static section limits. The lag can reduce
+the effect of a brief impulse. Local pressure accounts for a steady
+headwind. This diagnostic does not model separated flow or change the
+forces, moments or reported `strip_cl`.
 
 ### Indicial response definitions
 
@@ -307,6 +353,8 @@ for the wake row count, step count and work of one or two marches.
 - `tests/test_time_domain_batch.py`: bit-for-bit parity of 3-case `time_response_batch` (with `n_jobs=1` and `n_jobs=2`) and `free_flight_batch` against single calls; input validation (empty list, unknown key, shared key in a case, failed case index); `ventorum_time_response_batch` and `ventorum_free_flight_batch` parity, MCP, Gemini JSON-text controls and summed work-budget refusal; sequential GPU dispatch and GPU batch parity.
 
 ## References
+
+- J. G. Leishman and T. S. Beddoes, [A Semi-Empirical Model for Dynamic Stall](https://doi.org/10.4050/JAHS.34.3.3), *Journal of the American Helicopter Society* 34(3), 1989, pp. 3-17.
 
 - J. Katz and A. Plotkin, *Low-Speed Aerodynamics*, 2nd ed., Cambridge University Press, 2001, chapter 13 (time-domain vortex-ring lattice, impulsive start, unsteady Kutta condition, unsteady Bernoulli loads and method of images).
 - B. Etkin and L. D. Reid, *Dynamics of Flight: Stability and Control*, 3rd ed., Wiley, 1996, chapter 4 (3-2-1 Euler rotation sequence and angular-velocity kinematics, rigid-body equations of motion).

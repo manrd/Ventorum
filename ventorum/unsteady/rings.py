@@ -43,7 +43,7 @@ References
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
@@ -55,7 +55,9 @@ from ventorum.aero.system import (
     make_unknown_map,
 )
 from ventorum.aero.vortex_ring import (
+    _ring_velocity_sum,
     ring_normal_influence,
+    ring_velocity,
     steady_wake_normal_influence,
 )
 from ventorum.core.datatypes import FlightCondition
@@ -142,6 +144,7 @@ class RingLattice:
     te_extension_fraction: float = 0.25
     side_nodes: np.ndarray | None = None
     side_counts: np.ndarray | None = None
+    _seal: _SealCorePaths | None = field(init=False, default=None, repr=False)
 
     @property
     def n_panels(self) -> int:
@@ -238,6 +241,123 @@ def _point_distinct(p: np.ndarray, q: np.ndarray, tol: float) -> bool:
     return (dx * dx + dy * dy + dz * dz) > (tol * tol)
 
 
+@dataclass(slots=True)
+class _SealCorePaths:
+    """Closed paths from the next bound segment to the ring closure [m].
+
+    In the ring to horseshoe identity of Katz and Plotkin (2001, chapters
+    12 and 13), ring p is H_p - H_(p+1). A ring kernel evaluates both
+    paths with core r_p. A moved hinge can change the next panel length
+    and its core. Add H_(p+1)(r_p) - H_(p+1)(r_(p+1)) to column p. This
+    cancels the two copies of each return leg even at a load point close
+    to the seal. The shed wake and the ring closure stay in place.
+    """
+
+    columns: np.ndarray
+    corners: np.ndarray
+    nodes: np.ndarray
+    counts: np.ndarray
+
+    def moved(self, rp: np.ndarray, x_ref: np.ndarray, rotation: np.ndarray | None) -> _SealCorePaths:
+        """Transform the paths [m] to the current rigid pose."""
+        def move(points):
+            arms = points - rp
+            return x_ref + (arms if rotation is None else arms @ rotation.T)
+
+        return _SealCorePaths(self.columns, move(self.corners), move(self.nodes), self.counts)
+
+    def add(self, out, points, rc, *, normals=None, gamma=None, ground=None, image_only=False,
+            precision="float64", backend=None):
+        """Correct an influence matrix [1/m] or induced velocity [m/s] in place.
+
+        Use the same core radii [m], target points [m] and images as the
+        ring kernel. With strengths gamma [m^2/s], contract the columns
+        before adding them. With normals [-], use the normal influence.
+        """
+        if np.ndim(rc) == 0:
+            return
+        cols = self.columns
+        args = (points,) if normals is None else (points, normals)
+        if isinstance(out, np.ndarray):
+            kernel = ring_velocity if normals is None else ring_normal_influence
+            if normals is None and gamma is not None:
+                kernel = _ring_velocity_sum
+
+            def influence(corners, nodes):
+                kw = dict(side_nodes=nodes, side_counts=self.counts, backend=backend)
+                if normals is None and gamma is not None:
+                    kw["gamma"] = gamma[cols]
+                return (kernel(*args, corners, rc[..., cols], **kw)
+                        - kernel(*args, corners, rc[..., cols + 1], **kw))
+
+            if ground is None:
+                delta = influence(self.corners, self.nodes)
+            else:
+                delta = -influence(ground.reflect_points(self.corners), ground.reflect_points(self.nodes))
+                if not image_only:
+                    delta += influence(self.corners, self.nodes)
+        else:
+            import torch
+
+            from ventorum.gpu import ring_kernels as rk
+
+            kernel = rk.ring_velocity_gpu if normals is None else rk.ring_normal_influence_gpu
+            kw = dict(side_nodes=self.nodes, side_counts=self.counts, ground=ground,
+                      img_mode=2 if image_only else None, precision=precision)
+            if normals is None and gamma is not None:
+                kernel = rk.ring_velocity_sum_gpu
+                kw["gamma"] = gamma[torch.as_tensor(cols, device=out.device)]
+            else:
+                kw["out_tensor"] = True
+            delta = (kernel(*args, self.corners, rc[..., cols], **kw)
+                     - kernel(*args, self.corners, rc[..., cols + 1], **kw)).to(out.dtype)
+            cols = torch.as_tensor(cols, device=out.device)
+        if gamma is None:
+            out[:, cols] += delta
+        elif normals is None:
+            out += delta
+        else:
+            out += delta @ gamma[cols]
+
+
+def _seal_core_paths(
+    lattice: VortexLattice,
+    rings: RingLattice,
+    corners: np.ndarray,
+    a_kink: np.ndarray | None,
+    b_kink: np.ndarray | None,
+) -> _SealCorePaths | None:
+    """Build the return paths [m] where a sealed control changes the core radius."""
+    flap = lattice.geom_cache.get("flap_field")
+    if flap is None or "edge_hinge" not in flap:
+        return None
+    hinge = flap["hinge"]
+    seal = np.isfinite(hinge) & np.any(flap["edge_hinge"] != hinge[:, None], axis=1)
+    # The moved chordwise node extends across its control. Leg chains
+    # already use the circulation prefix on each short segment.
+    active = seal.copy()
+    for weights in flap["coef"].values():
+        if np.any(weights[seal]):
+            active |= np.any(weights != 0.0, axis=1)
+    active &= np.isin(rings.strip_surface, rings.strip_surface[seal])
+    if lattice.leg_next is not None:
+        active &= ~lattice.leg_next.reshape(-1, rings.n_chord).any(axis=1)
+    radius = rings.rc
+    changed = ~np.isclose(radius[:-1], radius[1:], rtol=1e-13, atol=0.0)
+    p = np.flatnonzero(changed & ~rings.te_mask[:-1] & active[rings.panel_strip[:-1]])
+    if not p.size:
+        return None
+    j = p + 1
+    te = rings.te_indices[rings.panel_strip[j]]
+    paths = corners[j].copy()
+    paths[:, 2:] = corners[te, 2:]
+    # The return path crosses the physical trailing edge before the
+    # quarter-panel extension. The left leg runs from aft to forward.
+    nodes = np.stack((b_kink[j], b_kink[te], a_kink[te], a_kink[j]), axis=1).reshape(-1, 2, 2, 3)
+    counts = np.full((p.size, 2), 2, dtype=np.int64)
+    return _SealCorePaths(p, paths, nodes, counts)
+
+
 def _build_side_polylines(
     lattice: VortexLattice,
     corners: np.ndarray,
@@ -252,7 +372,8 @@ def _build_side_polylines(
       ``a_kink[p]`` on its left edge ``3 -> 0``.
     * On a non-chain strip with chordwise flap hinge nodes (``a_kink``,
       ``b_kink``), only the ring whose side edge crosses the hinge carries the
-      hinge node.
+      hinge node. At a sealed join the edge hinge can differ from the
+      strip hinge. Keep both steady leg paths on that edge.
     * On a trailing-edge ring with ``te_extension_fraction > 0`` that also has
       an intermediate leg node ahead of the trailing edge, the physical
       trailing-edge node (``b_te[p]`` / ``a_te[p]``) is included so the side
@@ -276,6 +397,8 @@ def _build_side_polylines(
         else np.asarray(lattice.leg_next, dtype=bool)
     )
     panel_len = np.asarray(lattice.panel_length, dtype=np.float64)
+    flap = lattice.geom_cache.get("flap_field")
+    edge_hinge = None if flap is None else flap.get("edge_hinge")
 
     right_lists: list[list[np.ndarray]] = [[] for _ in range(n_panels)]
     left_lists: list[list[np.ndarray]] = [[] for _ in range(n_panels)]
@@ -323,6 +446,22 @@ def _build_side_polylines(
                 left_lists[p] = l_nodes
                 if len(l_nodes) > max_nodes:
                     max_nodes = len(l_nodes)
+
+            if not is_chain and not is_te and edge_hinge is not None:
+                # Ring p is the difference of horseshoes p and p + 1.
+                # The strip hinge selects the leg nodes. The edge hinge
+                # turns the bound points. When they differ, a straight
+                # side can omit a turn through the hinge or trailing edge.
+                # Keep the nodes also at zero command for moving controls.
+                h = flap["hinge"][s]
+                for side, kinks, nodes in ((0, a_kink, left_lists), (1, b_kink, right_lists)):
+                    if not np.isfinite(h) or edge_hinge[s, side] == h:
+                        continue
+                    path = [kinks[p]]
+                    if _point_distinct(kinks[p], kinks[p + 1], tol):
+                        path.append(kinks[p + 1])
+                    nodes[p] = path if side == 1 else path[::-1]
+                    max_nodes = max(max_nodes, len(path))
 
     if max_nodes == 0:
         return None, None
@@ -446,7 +585,7 @@ def build_ring_lattice(
         strip_surface.copy() if raw_group is None else np.asarray(raw_group, dtype=np.int64).copy()
     )
 
-    return RingLattice(
+    rings = RingLattice(
         corners=corners,
         cp=np.asarray(lattice.cp, dtype=np.float64).copy(),
         normal_bc=np.asarray(lattice.normal_bc, dtype=np.float64).copy(),
@@ -465,6 +604,8 @@ def build_ring_lattice(
         side_nodes=side_nodes,
         side_counts=side_counts,
     )
+    rings._seal = _seal_core_paths(lattice, rings, corners, lattice.a_kink, lattice.b_kink)
+    return rings
 
 
 def ground_image_rings(
@@ -638,6 +779,8 @@ def _steady_ring_influence(
         A[:, te_idx] += img.sign * steady_wake_normal_influence(
             rings.cp, rings.normal_bc, img.te_left, img.te_right, img.wake_dir, rc_wake,
         )
+    if rings._seal is not None:
+        rings._seal.add(A, rings.cp, rc_ring, normals=rings.normal_bc, ground=ground)
     return A
 
 

@@ -2361,6 +2361,20 @@ def lattice_spanwise_stats(lattice: VortexLattice | None, spanwise_list: Sequenc
 _ONSET_NAMES = ("u", "v", "w", "p", "q", "r")
 
 
+def _pressure_kutta_note_score(score, penalties):
+    """Lower the rating one band for reverse flow from a panel solve.
+
+    Use the lower limit of the next band on the existing score scale [-].
+    Keep an UNRELIABLE rating. Count the warning once per condition.
+    """
+    for limit, lower in ((RATING_SCORE_HIGH, RATING_SCORE_MODERATE),
+                         (RATING_SCORE_MODERATE, RATING_SCORE_LOW), (RATING_SCORE_LOW, 0.0)):
+        if score >= limit:
+            penalties["pressure_kutta_reverse_flow"] = score - lower
+            return lower
+    return score
+
+
 def morino_kutta_note(kutta_residual: float | None = None) -> str:
     """Return the trust note of a 3D panel result with the Morino Kutta condition.
 
@@ -2734,6 +2748,7 @@ def evaluate_aerodynamic_trust(
     Cn: float | None = None,
     kutta: str | None = None,
     kutta_residual: float | None = None,
+    reverse_flow_strips: Sequence[int] | None = None,
     local_speed_max: float | None = None,
     section_feedback_margin: float | None = None,
 ) -> TrustScore:
@@ -2876,6 +2891,10 @@ def evaluate_aerodynamic_trust(
         3D panel method only: the largest jump of Cp between the upper and
         the lower trailing-edge panels [-] (``PanelResult.kutta_residual``),
         given in the Morino note.
+    reverse_flow_strips : sequence of int or None, optional
+        Full-wake strip indices with reverse flow or stagnation in a
+        pressure Kutta result. An empty sequence means outflow on both
+        sides. None gives no pressure penalty.
     section_feedback_margin : float or None, optional
         Vortex lattice with fixed control points in ground effect only: the
         smallest ``|1 + mu|`` of the strip incidence feedback [-] (see
@@ -2938,6 +2957,7 @@ def evaluate_aerodynamic_trust(
         Cn=Cn,
         kutta=kutta,
         kutta_residual=kutta_residual,
+        reverse_flow_strips=reverse_flow_strips,
         local_speed_max=local_speed_max,
         section_feedback_margin=section_feedback_margin,
     )
@@ -2982,6 +3002,7 @@ def _evaluate_aerodynamic_trust_case(
     Cn: float | None = None,
     kutta: str | None = None,
     kutta_residual: float | None = None,
+    reverse_flow_strips: Sequence[int] | None = None,
     local_speed_max: float | None = None,
     section_feedback_margin: float | None = None,
     _batch_context: dict | None = None,
@@ -3284,6 +3305,8 @@ def _evaluate_aerodynamic_trust_case(
 
     # Composite score: the error-model score with the envelope rules as caps ------------------
     score = min(model_score, cap_score)
+    if solver in ("panel3d", "3dp") and reverse_flow_strips is not None and len(reverse_flow_strips):
+        score = _pressure_kutta_note_score(score, penalties)
     if score >= RATING_SCORE_HIGH:
         rating = "HIGH"
     elif score >= RATING_SCORE_MODERATE:

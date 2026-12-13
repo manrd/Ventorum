@@ -57,6 +57,9 @@ Formulation
      induced velocity);
    * the moved geometry of the mean load in pitch (rotation of the mean force
      and moment arm about ``ref_point``);
+   * the section pitch couple and its variation with circulation and local
+     onset at the quarter chord, except where geometric camber supplies it
+     (Katz and Plotkin 2001).
    * the apparent-mass load ``rho (i omega Gamma) A_p n_p`` integrated over the
      physical surface quadrilateral covered by each bound ring;
    * the trailing-edge boundary correction ``Delta gamma_TE,s = f_TE,s
@@ -91,7 +94,7 @@ from typing import Any
 import numpy as np
 from scipy import linalg as sl
 
-from ventorum.aero.loads import leg_force_rules, leg_segments, leg_strength
+from ventorum.aero.loads import group_strips_by_airfoil, leg_force_rules, leg_segments, leg_strength
 from ventorum.aero.system import (
     GroundPlane,
     check_ground_clearance,
@@ -107,9 +110,9 @@ from ventorum.aero.vortex_ring import (
     steady_wake_normal_influence,
     steady_wake_velocity,
 )
-from ventorum.core.datatypes import FlightCondition
+from ventorum.core.datatypes import FlightCondition, TabulatedAirfoil
 from ventorum.core.errors import GroundStrikeError, InputError
-from ventorum.geometry.lattice import CROSS_SURFACE_CORE_FRACTION, VortexLattice
+from ventorum.geometry.lattice import CROSS_SURFACE_CORE_FRACTION, VortexLattice, section_cm
 from ventorum.solvers.core import _vlm_rhs
 from ventorum.unsteady.rings import (
     RingGroundImage,
@@ -117,6 +120,7 @@ from ventorum.unsteady.rings import (
     _ring_pair_cores,
     _ring_slope_rows,
     _ring_system,
+    _seal_core_paths,
     build_ring_lattice,
     ground_image_rings,
 )
@@ -632,6 +636,8 @@ def _steady_velocity_at(
             vw_i = steady_wake_velocity(Pc, img.te_left, img.te_right, img.wake_dir, rc_w)
             v_out[i0:i1] += img.sign * np.einsum("mni,n->mi", vr_i, gamma_rings)
             v_out[i0:i1] += img.sign * np.einsum("msi,s->mi", vw_i, g_te)
+        if rings._seal is not None:
+            rings._seal.add(v_out[i0:i1], Pc, rc_r, gamma=gamma_rings, ground=ground, image_only=image_only)
     return v_out
 
 
@@ -1056,6 +1062,8 @@ class _HarmonicRingSystem:
             cp_g, nbc_g, corners_g, self.rc_ring,
             side_nodes=sn_g, side_counts=sc_g, ground=self.ground, precision=prec, out_tensor=True,
         ).to(torch.float64)
+        if rings._seal is not None:
+            rings._seal.add(A_bb_g, cp_g, self.rc_ring, normals=nbc_g, ground=self.ground, precision=prec)
         A_bw_steady_g = RK.steady_wake_normal_influence_gpu(
             cp_g, nbc_g, te_l_g, te_r_g, wd_g, self.rc_wake,
             ground=self.ground, precision=prec, out_tensor=True,
@@ -1158,6 +1166,9 @@ class _HarmonicRingSystem:
                 ground=ground, img_mode=img_mode, precision=prec, out_tensor=True,
             ).to(torch.float64)
             v_out_g[i0:i1] = torch.einsum("mni,n->mi", vr, gamma_rings_g) + torch.einsum("msi,s->mi", vw, g_te_g)
+            if self.rings._seal is not None:
+                self.rings._seal.add(v_out_g[i0:i1], Pc_g, rc_r, gamma=gamma_rings_g, ground=ground,
+                                     image_only=img_mode == 2, precision=prec)
         return v_out_g.cpu().numpy()
 
     def _solve_mean_state_gpu(self) -> None:
@@ -1200,9 +1211,7 @@ class _HarmonicRingSystem:
         self.F_seg_0 = (self.rho * self.gamma_0_all * self.seg_scale_all)[:, None] * cross3(
             self.V_eff_0_all, self.seg_vec_all,
         )
-        self.F_total_0 = np.sum(self.F_seg_0, axis=0)
-        self.M_total_0 = np.sum(cross3(self.arm_all, self.F_seg_0), axis=0)
-        self.mean_state = self._to_steady_loads(self.F_total_0, self.M_total_0)
+        self._finish_mean_loads()
 
     def _contract_load_vel_gpu(self, v_chunk_g, i0: int, i1: int, fm_out_g, sl_out_g) -> None:
         """Accumulate CUDA velocity chunk ``(chunk_m, n_src, 3)`` into ``fm_out_g`` and ``sl_out_g``."""
@@ -1273,6 +1282,8 @@ class _HarmonicRingSystem:
                 Pc_g, te_l_g, te_r_g, wd_g, rc_w,
                 ground=self.ground, precision=prec, out_tensor=True,
             )
+            if rings._seal is not None:
+                rings._seal.add(vr, Pc_g, rc_r, ground=self.ground, precision=prec)
             self._contract_load_vel_gpu(vr, i0, i1, FM_bound_g, SL_bound_g)
             self._contract_load_vel_gpu(vw, i0, i1, FM_sw_g, SL_sw_g)
 
@@ -1323,6 +1334,8 @@ class _HarmonicRingSystem:
             st["cp"], st["normal_bc"], st["te_left"], st["te_right"], st["wake_dir"], self.rc_wake,
             ground=ground, img_mode=2, precision="float64", out_tensor=True,
         )
+        if self.rings._seal is not None:
+            self.rings._seal.add(a_r, st["cp"], self.rc_ring, normals=st["normal_bc"], ground=ground, image_only=True)
         return (a_r @ Gamma_0_g + a_w @ g_te_g).cpu().numpy()
 
     def _varying_steady_matvec_gpu(self, ground: GroundPlane | None, wd: np.ndarray) -> np.ndarray:
@@ -1353,6 +1366,9 @@ class _HarmonicRingSystem:
                 st["cp"], st["normal_bc"], st["te_left"], st["te_right"], wd_g, self.rc_wake,
                 ground=ground, img_mode=2, precision="float64", out_tensor=True,
             )
+            if self.rings._seal is not None:
+                self.rings._seal.add(a_ri, st["cp"], self.rc_ring, normals=st["normal_bc"],
+                                     ground=ground, image_only=True)
             v_g = v_g + a_ri @ Gamma_0_g + a_wi @ g_te_g
         return v_g.cpu().numpy()
 
@@ -1391,6 +1407,8 @@ class _HarmonicRingSystem:
                     Pc_g, st["te_left"], st["te_right"], wd_g, rc_w,
                     ground=ground, img_mode=2, precision="float64", out_tensor=True,
                 )
+                if self.rings._seal is not None:
+                    self.rings._seal.add(vr_i, Pc_g, rc_r, ground=ground, image_only=True)
                 v_out_g[i0:i1] += torch.einsum("mni,n->mi", vr_i, Gamma_0_g)
                 v_out_g[i0:i1] += torch.einsum("msi,s->mi", vw_i, g_te_g)
         return v_out_g.cpu().numpy()
@@ -1615,6 +1633,9 @@ class _HarmonicRingSystem:
             cp_g, nbc_g, te_l_g, te_r_g, wd_g, self.rc_wake,
             ground=self.ground, precision="float64", out_tensor=True,
         )
+        seal = _seal_core_paths(self.lattice, rings, corners_d, ak_d, bk_d)
+        if seal is not None:
+            seal.add(a_r, cp_g, self.rc_ring, normals=nbc_g, ground=self.ground)
         v_sys = (a_r @ Gamma_0_g + a_w @ g_te_g).cpu().numpy()
         self._add_flap_slope(v_sys, (a_d, b_d, cp_d, nbc_d))
 
@@ -1665,6 +1686,8 @@ class _HarmonicRingSystem:
                 Pc_g, te_l_g, te_r_g, wd_g, rc_w,
                 ground=self.ground, precision="float64", out_tensor=True,
             )
+            if seal is not None:
+                seal.add(vr, Pc_g, rc_r, ground=self.ground)
             v_ind_u_g[i0:i1] = torch.einsum("mni,n->mi", vr, Gamma_0_g) + torch.einsum("msi,s->mi", vw, g_te_g)
 
         v_ind_d = v_ind_u_g.cpu().numpy()[load_inv_idx]
@@ -1854,6 +1877,7 @@ class _HarmonicRingSystem:
         )
         c_q0, _ = self._evaluate_linearised_loads(
             G_q0, k=0.0, dU_load=dU_q_load, dv_geo_load=zero_v,
+            pitch_rate=q_dim,
             rotate_mean_geometry=False, FM_wake_k=self.FM_steady_wake_mat,
             SL_wake_k=self.SL_steady_wake_mat, include_apparent_mass=False, include_te_correction=False,
         )
@@ -2077,6 +2101,8 @@ class _HarmonicRingSystem:
                 rings.cp, rings.normal_bc, self.img.te_left, self.img.te_right, self.img.wake_dir, self.rc_wake,
             )
 
+        if rings._seal is not None:
+            rings._seal.add(A_bb, rings.cp, self.rc_ring, normals=rings.normal_bc, ground=self.ground)
         rows = _ring_slope_rows(self.lattice)
         self.A_bw_steady = A_bw_steady
         self.A_steady = A_bb.copy()
@@ -2201,9 +2227,69 @@ class _HarmonicRingSystem:
         self.F_seg_0 = (self.rho * self.gamma_0_all * self.seg_scale_all)[:, None] * cross3(
             self.V_eff_0_all, self.seg_vec_all,
         )
+        self._finish_mean_loads()
+
+    def _finish_mean_loads(self) -> None:
+        """Sum the mean loads [N, N m] and prepare section moment derivatives."""
         self.F_total_0 = np.sum(self.F_seg_0, axis=0)
         self.M_total_0 = np.sum(cross3(self.arm_all, self.F_seg_0), axis=0)
+        self._prepare_section_moments()
         self.mean_state = self._to_steady_loads(self.F_total_0, self.M_total_0)
+
+    def _prepare_section_moments(self) -> None:
+        """Add the mean section couples [N m] and linearise the time-march rule.
+
+        Each strip gives q c^2 w Cm about the projection of its span onto
+        the plane normal to the onset (Katz and Plotkin, 2001). Here q is
+        the local dynamic pressure [Pa], c and w are lengths [m] and Cm
+        is dimensionless. The effective angle [rad] uses the circulation
+        [m^2/s] of the last ring and the quarter-chord onset [m/s].
+        """
+        lat = self.lattice
+        angle_gain = 2.0 / (self.V_inf * lat.chord * np.maximum(lat.a0, 1e-9))
+        incidence = angle_gain * self.Gamma_0[self.rings.te_indices]
+        alpha_eff = lat.alpha_L0 + incidence
+        cm = np.zeros(lat.n_strips)
+        slope = np.zeros_like(cm)
+        for airfoil, idx in group_strips_by_airfoil(lat.airfoils):
+            if lat.geometric_camber is not None:
+                idx = idx[~lat.geometric_camber[idx]]
+            if not idx.size:
+                continue
+            angles = alpha_eff[idx]
+            cm[idx] = section_cm(airfoil, angles)
+            if isinstance(airfoil, TabulatedAirfoil) and airfoil.Cm_data is not None:
+                # The polar holds the end values outside the table.
+                knots = airfoil.tables()[0]
+                inside = (angles >= knots[0]) & (angles <= knots[-1])
+                slope[idx[inside]] = airfoil._pchip()["Cm"](angles[inside], nu=1)
+
+        self._moment_gamma = None
+        if not (np.any(cm) or np.any(slope)):
+            return
+        direction = self.d_0
+        normal = cross3(direction, lat.dl)
+        span = np.maximum(np.linalg.norm(normal, axis=1), 1e-300)
+        normal /= span[:, None]
+        axis = cross3(normal, direction)
+        scale = self.q_inf * lat.chord ** 2 * lat.width
+        self.M_total_0 += (scale * cm) @ axis
+        self._moment_gamma = (scale * slope * angle_gain)[:, None] * axis
+
+        def onset_moment(du: np.ndarray) -> np.ndarray:
+            """Return the couple change [N m] for an onset increment [m/s]."""
+            v = du / self.V_inf
+            # Differentiate the unit projection of dl. Only the components
+            # along the onset and the lift normal can change its direction.
+            turn = (lat.dl @ direction) / span * np.sum(normal * v, axis=1)
+            d_axis = -np.sum(axis * v, axis=1)[:, None] * direction - turn[:, None] * normal
+            # Pressure varies as speed squared. Incidence varies as 1/speed.
+            d_cm = (2.0 * cm - slope * incidence) * (v @ direction)
+            return (scale * d_cm) @ axis + (scale * cm) @ d_axis
+
+        self._moment_alpha = onset_moment(-_ey_cross(self.V_0))
+        self._moment_pitch_rate = onset_moment(-_ey_cross(lat.qc_mid - self.ref_point))
+        self._moment_heave_rate = onset_moment(-self.e_h)
 
     def _assemble_travelling_wake_one_motion(
         self,
@@ -2390,6 +2476,9 @@ class _HarmonicRingSystem:
             @ self.Gamma_0
             + steady_wake_normal_influence(cp_d, nbc_d, te_l_d, te_r_d, wd, self.rc_wake) @ g_te
         )
+        seal = _seal_core_paths(self.lattice, rings, corners_d, ak_d, bk_d)
+        if seal is not None:
+            seal.add(v_sys, cp_d, self.rc_ring, normals=nbc_d, gamma=self.Gamma_0, ground=self.ground)
         img_corners = None
         img_sn = None
         img_tl = None
@@ -2448,6 +2537,8 @@ class _HarmonicRingSystem:
             rc_r = _slice_rc_rows(rc_load_u_ring, i0, i1)
             rc_w = _slice_rc_rows(rc_load_u_wake, i0, i1)
             vr = ring_velocity(Pc, corners_d, rc_r, side_nodes=sn_d, side_counts=sc)
+            if seal is not None:
+                seal.add(vr, Pc, rc_r, ground=self.ground)
             vw = steady_wake_velocity(Pc, te_l_d, te_r_d, wd, rc_w)
             v_ind_u[i0:i1] += np.einsum("mni,n->mi", vr, self.Gamma_0)
             v_ind_u[i0:i1] += np.einsum("msi,s->mi", vw, g_te)
@@ -2652,6 +2743,9 @@ class _HarmonicRingSystem:
                 rings.cp, rings.normal_bc, img.te_left, img.te_right, img.wake_dir, self.rc_wake,
             ) @ self.Gamma_0[rings.te_indices]
         )
+        if rings._seal is not None:
+            rings._seal.add(v, rings.cp, self.rc_ring, normals=rings.normal_bc,
+                            gamma=self.Gamma_0, ground=ground, image_only=True)
         return v
 
     def _varying_steady_matvec(self, ground: GroundPlane | None, wd: np.ndarray) -> np.ndarray:
@@ -2676,6 +2770,9 @@ class _HarmonicRingSystem:
                     rings.cp, rings.normal_bc, img.te_left, img.te_right, img.wake_dir, self.rc_wake,
                 ) @ g_te
             )
+            if rings._seal is not None:
+                rings._seal.add(v, rings.cp, self.rc_ring, normals=rings.normal_bc,
+                                gamma=self.Gamma_0, ground=ground, image_only=True)
         return v
 
     def _varying_steady_load_vel(self, ground: GroundPlane | None, wd: np.ndarray) -> np.ndarray:
@@ -2700,6 +2797,8 @@ class _HarmonicRingSystem:
                 vw_i = steady_wake_velocity(Pc, img.te_left, img.te_right, img.wake_dir, rc_w)
                 v_out[i0:i1] += img.sign * np.einsum("mni,n->mi", vr_i, self.Gamma_0)
                 v_out[i0:i1] += img.sign * np.einsum("msi,s->mi", vw_i, g_te)
+                if rings._seal is not None:
+                    rings._seal.add(v_out[i0:i1], Pc, rc_r, gamma=self.Gamma_0, ground=ground, image_only=True)
         return v_out
 
     def _contract_load_vel(
@@ -2748,6 +2847,8 @@ class _HarmonicRingSystem:
                 vw += self.img.sign * steady_wake_velocity(
                     Pc, self.img.te_left, self.img.te_right, self.img.wake_dir, rc_w,
                 )
+            if rings._seal is not None:
+                rings._seal.add(vr, Pc, rc_r, ground=self.ground)
             self._contract_load_vel(vr, i0, i1, FM_bound, SL_bound)
             self._contract_load_vel(vw, i0, i1, FM_sw, SL_sw)
 
@@ -3279,10 +3380,16 @@ class _HarmonicRingSystem:
         SL_wake_k: np.ndarray | None,
         include_apparent_mass: bool,
         include_te_correction: bool,
+        pitch_rate: complex = 0.0,
+        heave_rate: complex = 0.0,
         FM_extra: np.ndarray | None = None,
         SL_extra: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Compute complex ``([CL, CD, CY, Cl, Cm, Cn], strip_cl)`` for one motion."""
+        """Compute complex ``([CL, CD, CY, Cl, Cm, Cn], strip_cl)`` for one motion.
+
+        The pitch rate [rad/s] and heave rate [m/s] give the onset at
+        the strip quarter chords for the polar couples.
+        """
         rings = self.rings
         omega = 2.0 * k * self.V_inf / self.c_ref
         n_s = self._n_strips
@@ -3317,8 +3424,16 @@ class _HarmonicRingSystem:
             if SL_extra is not None:
                 strip_lift += SL_extra
 
+        # A polar can give a couple even at zero mean circulation. Control
+        # motion changes the strip circulation but not the rigid onset.
+        if self._moment_gamma is not None:
+            M_tot += Gamma_hat[rings.te_indices] @ self._moment_gamma
+            M_tot += pitch_rate * self._moment_pitch_rate + heave_rate * self._moment_heave_rate
+            if rotate_mean_geometry:
+                M_tot += self._moment_alpha
+
         # 3. Moved geometry of the mean load in pitch (rotation of mean force and moment arm about ref_point).
-        if rotate_mean_geometry and self.has_mean_load:
+        if rotate_mean_geometry and (self.has_mean_load or self._moment_gamma is not None):
             F_rot = _ey_cross(self.F_total_0)
             M_rot = _ey_cross(self.M_total_0)
             F_tot += F_rot
@@ -3410,6 +3525,7 @@ class _HarmonicRingSystem:
         )
         c_q0, _ = self._evaluate_linearised_loads(
             G_q0, k=0.0, dU_load=dU_q_load, dv_geo_load=zero_v,
+            pitch_rate=q_dim,
             rotate_mean_geometry=False, FM_wake_k=self.FM_steady_wake_mat,
             SL_wake_k=self.SL_steady_wake_mat, include_apparent_mass=False, include_te_correction=False,
         )
@@ -3553,12 +3669,14 @@ class _HarmonicRingSystem:
 
             heave_c[ik], heave_scl[ik] = self._evaluate_linearised_loads(
                 G_heave, k=kf, dU_load=dU_heave_load, dv_geo_load=self.dv_load_heave_geo,
+                heave_rate=1j * omega * self.c_ref,
                 rotate_mean_geometry=False, FM_wake_k=FM_wake_k, SL_wake_k=SL_wake_k,
                 include_apparent_mass=True, include_te_correction=te_on,
                 FM_extra=dFM_h, SL_extra=dSL_h,
             )
             pitch_c[ik], pitch_scl[ik] = self._evaluate_linearised_loads(
                 G_pitch, k=kf, dU_load=dU_pitch_load, dv_geo_load=self.dv_load_pitch_geo,
+                pitch_rate=1j * omega,
                 rotate_mean_geometry=True, FM_wake_k=FM_wake_k, SL_wake_k=SL_wake_k,
                 include_apparent_mass=True, include_te_correction=te_on,
                 FM_extra=dFM_p, SL_extra=dSL_p,
@@ -3567,6 +3685,7 @@ class _HarmonicRingSystem:
             if pureq_c is not None and kf != 0.0:
                 pureq_c[ik], _ = self._evaluate_linearised_loads(
                     G_mat[:, -1], k=kf, dU_load=-(1j * omega) * ey_arm_load,
+                    pitch_rate=1j * omega,
                     dv_geo_load=zero_v, rotate_mean_geometry=False,
                     FM_wake_k=FM_wake_k, SL_wake_k=SL_wake_k,
                     include_apparent_mass=True, include_te_correction=te_on,
