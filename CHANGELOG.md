@@ -61,6 +61,7 @@ a minor version can change a public interface.
 
 ### Added
 
+- `AirfoilShape.problems()` gives advisory notes for an irregular leading edge (minimum-x point, local x reversal, panel-length jumps, curvature sign changes, slope jumps) and for noise in the mean line, so a bad coordinate file is seen before a polar sweep.
 - Add optional elliptic bodies to aircraft geometry, copies and JSON.
   The new `ventorum.bodies` package computes isolated loads, ground clearance
   and geometry inputs for parasite drag. Solver totals still cover the lifting

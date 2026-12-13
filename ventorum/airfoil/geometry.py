@@ -41,6 +41,14 @@ References
 - H. Glauert, "Theoretical relationships for an aerofoil with hinged
   flap", ARC R&M 1095, 1927 (the chord of the undeflected section is the
   reference chord of a flapped section).
+- M. S. Selig, A. Gopalarathnam, P. Giguere and C. A. Lyon, "Systematic
+  Airfoil Design Studies at Low Reynolds Numbers", AIAA, 2001, chapter 8
+  (point spacing near the leading edge).
+- R. L. Campbell, "An Approach to Constrained Aerodynamic Design with
+  Application to Airfoils", NASA TP-3260, 1992, pp. 3-4 (surface
+  curvature and smoothness of the nose camber line).
+- W. Li and S. Krist, "Spline-Based Smoothing of Airfoil Curvatures",
+  NASA Tech Briefs, September 2008 (curvature oscillations).
 """
 
 from __future__ import annotations
@@ -550,11 +558,19 @@ class AirfoilShape:
         return float(0.5 * np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
 
     def problems(self) -> list[str]:
-        """List the geometry defects of this shape (empty when the shape is good).
+        """List geometry defects and advisory notes without changing the points.
 
-        Checks: fewer than 10 points; repeated consecutive points; clockwise
-        order (negative area); self-intersection of the polygon; a surface
-        whose x is not monotonic (a note with the word monotonic, not an error).
+        Hard defects are fewer than 10 points, repeated consecutive points,
+        clockwise order and self-intersection. Notes cover non-monotonic x,
+        irregular spacing, order, curvature or slope at the leading edge
+        and local oscillations of the mean line. The limits are Ventorum
+        screening criteria. See :doc:`/user/how_to_check_airfoil`.
+
+        Returns
+        -------
+        list of str
+            One message per finding. Only messages that start with
+            ``note:`` are advisory. An empty list means no check found a defect.
         """
         out: list[str] = []
         n = self.n_points
@@ -575,14 +591,18 @@ class AirfoilShape:
             out.append("note: non-monotonic x on the upper surface")
         if lower.shape[0] >= 2 and np.any(np.diff(lower[:, 0]) < -1e-12):
             out.append("note: non-monotonic x on the lower surface")
+        if n >= 10 and min(len(upper), len(lower)) >= 2 and np.all(diffs > 1e-12):
+            k = len(upper) - 1
+            out.extend(_leading_edge_notes(self.coords, k, self.chord, diffs))
+            out.extend(_mean_line_notes(self.normalized().coords, k))
         return out
 
     def validate(self) -> None:
         """Raise AirfoilGeometryError when this shape has a hard defect.
 
-        The non-monotonic x notes of :meth:`problems` are not errors.
+        All notes from :meth:`problems` are advisory.
         """
-        hard = [m for m in self.problems() if "monotonic" not in m.lower()]
+        hard = [m for m in self.problems() if not m.startswith("note: ")]
         if hard:
             raise AirfoilGeometryError("Bad airfoil shape: " + "; ".join(hard))
 
@@ -792,6 +812,87 @@ class AirfoilShape:
     def _self_intersection(self) -> tuple[int, int] | None:
         """Return the first pair of crossing segments, or None."""
         return polygon_self_intersection(self.coords)
+
+
+def _leading_edge_notes(coords: np.ndarray, k: int, chord: float, lengths: np.ndarray) -> list[str]:
+    """Check point order and panel turns in the first 5 percent of the chord.
+
+    Coordinates, chord and panel lengths use the same length unit. Index
+    k identifies the point farthest from the trailing-edge midpoint.
+    Use the stored x axis for the order checks, as in the surface split.
+    """
+    notes = []
+    x = coords[:, 0]
+    if x[k] - x.min() > 1e-6 * chord:
+        notes.append(f"note: leading-edge point {k} differs from the point of minimum x ({x.argmin()})")
+
+    nose = x <= x[k] + 0.05 * chord
+    dx = np.diff(x)
+    dx[:k] *= -1
+    reverse = nose[:-1] & nose[1:] & (dx < -1e-6 * chord)
+    if reverse.any():
+        notes.append(f"note: leading-edge x reversal on panel {reverse.argmax()}")
+
+    short = np.minimum(lengths[:-1], lengths[1:])
+    long = np.maximum(lengths[:-1], lengths[1:])
+    uneven = nose[1:-1] & (long > 4.0 * short)
+    if uneven.any():
+        notes.append(f"note: irregular leading-edge spacing at point {uneven.argmax() + 1}")
+
+    # Signed turns give the curvature sign even at a vertical tangent.
+    vx, vy = np.diff(coords, axis=0).T
+    cross = vx[:-1] * vy[1:] - vy[:-1] * vx[1:]
+    dot = vx[:-1] * vx[1:] + vy[:-1] * vy[1:]
+    turn = np.degrees(np.arctan2(cross, dot))
+    at_nose = nose[1:-1]
+    concave = at_nose & (turn < -2.0)
+    if concave.any() and np.any(at_nose & (turn > 2.0)):
+        notes.append(f"note: leading-edge curvature changes sign near point {concave.argmax() + 1}")
+
+    # A smooth, coarsely sampled nose can have a large turn. Check for
+    # an isolated turn between short panels, relative to its neighbours.
+    angle = np.abs(turn)
+    jump = (
+        at_nose[1:-1]
+        & (long[1:-1] <= 0.01 * chord)
+        & (angle[1:-1] > 25.0)
+        & (angle[1:-1] > angle[:-2] + angle[2:])
+    )
+    if jump.any():
+        notes.append(f"note: leading-edge slope jump at point {jump.argmax() + 2}")
+    return notes
+
+
+def _mean_line_notes(coords: np.ndarray, k: int) -> list[str]:
+    """Check for a narrow camber peak or trough on a unit chord [-].
+
+    Use the knots of both piecewise linear surfaces. A surface that
+    doubles back has no unique ordinate at each station.
+    """
+    upper, lower = coords[k::-1], coords[k:]
+    if np.any(np.diff(upper[:, 0]) <= 0) or np.any(np.diff(lower[:, 0]) <= 0):
+        return []
+    x = np.unique(coords[:, 0])
+    x = x[x <= min(upper[-1, 0], lower[-1, 0])]
+    yu = np.interp(x, upper[:, 0], upper[:, 1])
+    yl = np.interp(x, lower[:, 0], lower[:, 1])
+    thickness = np.max(yu - yl)
+    camber = 0.5 * (yu + yl)
+
+    # Unequal first stations can produce a false peak when one straight
+    # panel spans the other surface's first station at a round nose.
+    if abs(upper[1, 0] - lower[1, 0]) > 1e-12:
+        start = np.searchsorted(x, max(upper[1, 0], lower[1, 0]))
+        x, camber = x[start:], camber[start:]
+    if len(x) < 3 or thickness <= 0.0:
+        return []
+    left = camber - np.interp(x - 0.01, x, camber)
+    right = camber - np.interp(x + 0.01, x, camber)
+    excursion = np.where(left * right > 0, np.minimum(abs(left), abs(right)), 0.0)
+    i = excursion.argmax()
+    if excursion[i] > 0.005 * thickness:
+        return [f"note: mean-line oscillation near x/c = {x[i]:.5g} exceeds 0.5% of the maximum thickness"]
+    return []
 
 
 def leading_edge_index(coords: np.ndarray) -> int:
