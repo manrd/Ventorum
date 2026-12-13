@@ -614,11 +614,15 @@ def test_cuda_analysis_equals_cpu_analysis(monkeypatch):
 @pytest.mark.gpu
 def test_cuda_tuner_measures_torch(monkeypatch):
     _need_cuda()
+    from itertools import count
+    from types import SimpleNamespace
+
     monkeypatch.setenv("VENTORUM_TORCH_DEVICE", "cuda")
     from ventorum.hardware import tuner
     from ventorum.utils import parallel as par
 
     assert "torch" in tuner._available_backends()
+    monkeypatch.setattr(tuner, "time", SimpleNamespace(perf_counter=count().__next__))
     monkeypatch.setattr(tuner, "_CASES", {"small": (6, 2)})
     monkeypatch.setattr(tuner, "_REPEATS", {"small": 1})
     ac, st = tuner._wing(*tuner._CASES["small"])

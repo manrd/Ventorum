@@ -24,7 +24,7 @@ def test_tool_calls_are_refused_while_a_tuning_run_is_in_progress(monkeypatch):
     started = threading.Event()
     release = threading.Event()
 
-    def fake_tuner(quick, save, verbose):
+    def fake_tuner(quick, save, verbose, **limits):
         started.set()
         assert release.wait(30.0)
         return {"settings": {"kernels": {}}, "tuning_seconds": 0.0, "quick": quick}

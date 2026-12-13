@@ -5416,7 +5416,8 @@ def machine_capabilities() -> dict[str, Any]:
 
 
 @_tool
-def tune_machine(quick: bool = True, save: bool = True) -> dict[str, Any]:
+def tune_machine(quick: bool = True, save: bool = True, max_threads: int | None = None,
+                 no_gpu: bool = False) -> dict[str, Any]:
     """Measure this machine and return (and by default save) its tuning profile.
 
     A second call while one runs is refused with ``"invalid_input"``. The
@@ -5437,6 +5438,12 @@ def tune_machine(quick: bool = True, save: bool = True) -> dict[str, Any]:
         Skip the large cases. Default True.
     save : bool
         Write the profile to the user configuration folder. Default True.
+    max_threads : int or None
+        Limit tuning to this many CPU threads [-]. None (default) uses the
+        CPU budget of the process. The limit applies only to the tuning run.
+    no_gpu : bool
+        Run only CPU workloads. The GPU name stays in the machine
+        fingerprint. Default False.
 
     Returns
     -------
@@ -5449,6 +5456,8 @@ def tune_machine(quick: bool = True, save: bool = True) -> dict[str, Any]:
     """
     q = boolean(quick, "quick")
     s = boolean(save, "save")
+    cap = None if max_threads is None else integer(max_threads, "max_threads", minimum=1)
+    cpu_only = boolean(no_gpu, "no_gpu")
     if not _TUNE_LOCK.acquire(blocking=False):
         raise InputError("a tuning run is in progress")
     try:
@@ -5464,7 +5473,7 @@ def tune_machine(quick: bool = True, save: bool = True) -> dict[str, Any]:
         try:
             from ventorum.hardware.tuner import tune_machine as run_tuner
 
-            profile = run_tuner(quick=q, save=s, verbose=False)
+            profile = run_tuner(quick=q, save=s, verbose=False, max_threads=cap, no_gpu=cpu_only)
         finally:
             with _GATE_LOCK:
                 _GATE_STATE["tuning"] = False
@@ -5487,6 +5496,7 @@ def tune_machine(quick: bool = True, save: bool = True) -> dict[str, Any]:
         "batch": settings.get("batch", {}),
         "tuning_seconds": seconds,
         "quick": bool(profile.get("quick", q)),
+        "limits": profile.get("measurements", {}).get("limits", {"threads": cap, "no_gpu": cpu_only}),
     }
     if s:
         from ventorum.hardware.profile import profile_path

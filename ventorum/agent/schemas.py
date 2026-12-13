@@ -1879,6 +1879,13 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "save": {"type": "boolean", "default": True,
                          "description": "Write the profile to the user configuration folder. "
                                         "Return only the file name in profile_path. Default true."},
+                "max_threads": {"type": "integer", "minimum": 1,
+                                "description": "Limit tuning to this many CPU threads. Omit it to use the "
+                                               "CPU budget of the process. The limit applies only to the "
+                                               "tuning run."},
+                "no_gpu": {"type": "boolean", "default": False,
+                           "description": "Run only CPU workloads. The GPU name stays in the machine "
+                                          "fingerprint. Default false."},
             },
             "additionalProperties": False,
         },

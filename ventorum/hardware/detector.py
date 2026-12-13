@@ -142,30 +142,80 @@ def _get_system_machine_id() -> str:
     return f"fallback:{platform.node()}:{node_mac}"
 
 
+class _MemoryStatus(ctypes.Structure):
+    """Windows MEMORYSTATUSEX. All memory sizes are in bytes."""
+
+    _fields_ = [
+        ("dwLength", ctypes.c_ulong),
+        ("dwMemoryLoad", ctypes.c_ulong),
+        ("ullTotalPhys", ctypes.c_ulonglong),
+        ("ullAvailPhys", ctypes.c_ulonglong),
+        ("ullTotalPageFile", ctypes.c_ulonglong),
+        ("ullAvailPageFile", ctypes.c_ulonglong),
+        ("ullTotalVirtual", ctypes.c_ulonglong),
+        ("ullAvailVirtual", ctypes.c_ulonglong),
+        ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+    ]
+
+
+def _windows_memory_status() -> _MemoryStatus | None:
+    """Read the current Windows memory limits."""
+    stat = _MemoryStatus()
+    stat.dwLength = ctypes.sizeof(stat)
+    try:
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+            return stat
+    except (AttributeError, OSError):
+        pass
+    return None
+
+
+def _available_memory_bytes() -> int | None:
+    """Return the available host memory [bytes], or None if unknown.
+
+    Windows gives the smaller of the available RAM and the remaining commit.
+    Linux gives ``MemAvailable`` of ``/proc/meminfo``. Other systems, and
+    Linux without that line, use the free pages of ``os.sysconf`` when the
+    system has them. macOS has no such reading, so it gives None.
+    """
+    system = platform.system()
+    if system == "Windows":
+        stat = _windows_memory_status()
+        if stat is not None:
+            # Windows limits new allocations by the remaining commit charge.
+            return min(stat.ullAvailPhys, stat.ullAvailPageFile)
+        return None
+    if system == "Linux":
+        try:
+            with open("/proc/meminfo", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("MemAvailable:"):
+                        return int(line.split()[1]) * 1024
+        except (OSError, ValueError, IndexError):
+            pass
+    return _sysconf_free_bytes()
+
+
+def _sysconf_free_bytes() -> int | None:
+    """Return the free physical memory of ``os.sysconf`` [bytes], or None."""
+    names = getattr(os, "sysconf_names", {})
+    if "SC_AVPHYS_PAGES" not in names or "SC_PAGE_SIZE" not in names:
+        return None
+    try:
+        pages = os.sysconf("SC_AVPHYS_PAGES")
+        size = os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError):
+        return None
+    return pages * size if pages >= 0 and size > 0 else None
+
+
 def _get_total_ram_gb() -> float:
     """Cross-platform physical RAM detection in gigabytes without external dependencies."""
     sys_name = platform.system().lower()
     if sys_name == "windows":
-        try:
-            class MEMORYSTATUSEX(ctypes.Structure):
-                _fields_ = [
-                    ("dwLength", ctypes.c_ulong),
-                    ("dwMemoryLoad", ctypes.c_ulong),
-                    ("ullTotalPhys", ctypes.c_ulonglong),
-                    ("ullAvailPhys", ctypes.c_ulonglong),
-                    ("ullTotalPageFile", ctypes.c_ulonglong),
-                    ("ullAvailPageFile", ctypes.c_ulonglong),
-                    ("ullTotalVirtual", ctypes.c_ulonglong),
-                    ("ullAvailVirtual", ctypes.c_ulonglong),
-                    ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
-                ]
-
-            stat = MEMORYSTATUSEX()
-            stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
-                return round(stat.ullTotalPhys / (1024**3), 2)
-        except Exception:
-            pass
+        stat = _windows_memory_status()
+        if stat is not None:
+            return round(stat.ullTotalPhys / (1024**3), 2)
 
     elif sys_name == "linux":
         try:

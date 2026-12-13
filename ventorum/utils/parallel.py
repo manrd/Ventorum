@@ -33,6 +33,7 @@ from dataclasses import dataclass
 _controller = None
 _controller_lock = threading.Lock()
 _local = threading.local()
+_tuner_thread_limit: int | None = None
 # Keys of the profile warnings already given (one warning per key and process).
 _warned: set[str] = set()
 _warned_lock = threading.Lock()
@@ -95,13 +96,30 @@ def _affinity_count() -> int:
 
 
 def cpu_cores() -> int:
-    """Return the CPU budget after process affinity and the Numba thread limit."""
+    """Return the CPU budget after affinity, the tuner cap and the Numba limit."""
     cores = max(1, _affinity_count())
+    if _tuner_thread_limit is not None:
+        cores = min(cores, _tuner_thread_limit)
     try:
         limit = int(os.environ.get("NUMBA_NUM_THREADS", "0"))
     except ValueError:
         return cores
     return min(cores, limit) if limit > 0 else cores
+
+
+@contextlib.contextmanager
+def _tuner_threads(limit: int):
+    """Limit the tuner and its workers without changing the Numba pool size."""
+    global _tuner_thread_limit
+    previous = _tuner_thread_limit
+    old = _set_kernel_threads(limit)
+    _tuner_thread_limit = limit
+    try:
+        yield
+    finally:
+        _tuner_thread_limit = previous
+        if old is not None:
+            _set_kernel_threads(old)
 
 
 def _blas_controller():
@@ -286,7 +304,12 @@ def solve_threads(n_panels: int | None = None, batch: int = 1, family: str | Non
         old_threads = None
         if get_kernel_backend() in ("numba", "cython") and getattr(_local, "worker_threads", None) is None:
             plan = getattr(_local, "plan", None)
-            threads = plan.threads_per_worker if plan else single_case_threads(n_panels, batch, family)
+            if plan is not None and _forced_single[0] is None and batch == 1:
+                # A serial run_cases plan supplies a fallback for this solve.
+                tuned = _tuned_single_threads(n_panels)
+                threads = min(tuned, cpu_cores()) if tuned is not None else plan.threads_per_worker
+            else:
+                threads = single_case_threads(n_panels, batch, family)
             old_threads = _set_kernel_threads(threads)
         try:
             # BLAS on one thread for every kernel backend: the dense solves of
@@ -583,7 +606,8 @@ def run_cases(func, items, n_panels: int | None = None, n_jobs: int | str | None
     When the plan runs the cases one at a time and comes from the user or
     the machine profile, the plan is kept in a thread-local variable while
     the cases run, so that the dispatch record of each result names it
-    (see :func:`_dispatch_plan`).
+    (see :func:`_dispatch_plan`). A forced or tuned single-case count
+    takes precedence over the thread count of this serial plan.
     """
     items = list(items)
     plan = _plan_parallel(len(items), n_panels, n_jobs, "batch")
@@ -645,8 +669,9 @@ def _dispatch_plan(n_panels: int | None, batch: int = 1, family: str | None = No
         that run at the same time, *threads* the kernel threads of the
         calling thread and *source* the source of the plan: ``"user"``,
         ``"profile"``, ``"default"`` or ``"nested"``. In a worker of
-        :func:`case_executor` (or a serial :func:`run_cases` with a plan of
-        the user or the profile), the plan of the pool applies. In a worker
+        :func:`case_executor` the plan of the pool applies. A serial
+        :func:`run_cases` keeps the plan source and reports the actual
+        thread count of the solve. In a worker
         thread without a known plan, the source is ``"nested"``. A solve
         that runs alone has one worker; its thread count comes from the
         user (:func:`forced_single_threads`), from the tuned single-case

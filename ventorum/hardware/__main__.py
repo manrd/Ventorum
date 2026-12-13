@@ -14,6 +14,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("command", nargs="?", default="tune", choices=("tune", "show", "path"),
                         help="tune (default): measure and save the profile; show: print the profile; path: print its file")
     parser.add_argument("--quick", action="store_true", help="skip the large cases")
+    parser.add_argument("--max-threads", type=int, metavar="N", help="limit tuning to N CPU threads")
+    parser.add_argument("--no-gpu", action="store_true", help="run all tuning workloads on the CPU")
     args = parser.parse_args(argv)
 
     from ventorum.core.errors import InputError
@@ -31,7 +33,7 @@ def main(argv: list[str] | None = None) -> int:
         print("Matches this machine:", active_profile() is not None)
         return 0
     try:
-        tune_machine(quick=args.quick)
+        tune_machine(quick=args.quick, max_threads=args.max_threads, no_gpu=args.no_gpu)
     except InputError as exc:
         print(f"ventorum-tune: {exc}", file=sys.stderr)
         return 1

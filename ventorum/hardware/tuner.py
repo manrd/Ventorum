@@ -11,13 +11,14 @@ It measures, for each case size (see :data:`ventorum.hardware.profile.SIZE_CLASS
 
 * the kernel backend for each kernel function (tensor, influence, induced,
   trefftz), among the available compiled backends and numpy;
-* the best number of kernel threads for one case that runs alone;
+* the best number of kernel threads for one case that runs alone, with a
+  paired check of the gain against the CPU budget;
 * the split of workers and threads per worker for independent cases
   (``batch``), and separately for angles on one lattice (``sweep``);
 * the kernel threads of one case inside a multi-case batch that runs alone
   (a 33-case batch of each solver family on one lattice, on the sweep
-  path); a cell is written only when it beats all cores by more than 5 %,
-  else the sweeps use all cores;
+  path). A single or batch count must beat the CPU budget by more than
+  5 % plus the noise of the paired trials;
 * with a GPU and the GPU pipelines (:mod:`ventorum.gpu`, CUDA or ROCm),
   the kernel backend of the GPU (entry ``gpu.kernels``: ``"warp"`` or
   ``"torch"``; both are timed only where NVIDIA Warp can run) and a cost
@@ -54,6 +55,7 @@ from __future__ import annotations
 import contextlib
 import datetime as _dt
 import math
+import os
 import time
 from typing import Any
 
@@ -727,7 +729,8 @@ def _grad_fn(ac, st, device: str):
     return fn
 
 
-def _measure_grad_vjp(cls: str, ac, st, cores: int, say, quick: bool = False) -> tuple[dict[str, str], dict[str, dict[str, float]]]:
+def _measure_grad_vjp(cls: str, ac, st, cores: int, say, quick: bool = False,
+                      no_gpu: bool = False) -> tuple[dict[str, str], dict[str, dict[str, float]]]:
     """Time the VJP backends of the gradient partials for one case size; return the choices and the times.
 
     The choice per device (``"cpu"``, ``"gpu"``) is the fastest backend
@@ -740,8 +743,9 @@ def _measure_grad_vjp(cls: str, ac, st, cores: int, say, quick: bool = False) ->
 
     choices: dict[str, str] = {}
     times: dict[str, dict[str, float]] = {}
-    gpu_vjp = any(K.available(b, "cuda") for b in K.GPU_BACKENDS)
-    devices = ["cpu"] if quick else ["cpu"] + (["gpu"] if gpu_vjp and gpu.available() else [])
+    devices = ["cpu"]
+    if not quick and not no_gpu and gpu.available() and any(K.available(b, "cuda") for b in K.GPU_BACKENDS):
+        devices.append("gpu")
     reps = _repeats(cls, quick)
     for dev in devices:
         torch_dev = "cuda" if dev == "gpu" else "cpu"
@@ -773,15 +777,76 @@ _BATCH_THREADS_FAMILIES = ("vlm", "linear", "nonlinear")
 # this fraction (median times).
 _BATCH_THREADS_MIN_GAIN = 0.05
 _SINGLE_THREADS_MIN_GAIN = 0.05
-# The tuner self-check drops the entries when a fixed workload with them is
-# slower than without them by more than this fraction.
+# Allow this slowdown on the separate fixed workloads.
 _SELF_CHECK_MAX_SLOWDOWN = 0.02
+# Minimum accumulated time [s] per side, as in Python timeit.autorange.
+_MIN_CHECK_SECONDS = 0.2
 # Repeats of one timing of the thread steps and of the self-check.
 _BATCH_THREADS_REPEATS = 3
 _SINGLE_THREADS_REPEATS = 5
+# Minimum interleaved pairs of the paired checks of batch thread counts.
+_MIN_BATCH_PAIRS = 6
+# Scale factor from the median absolute deviation to the standard deviation
+# for normal noise (Rousseeuw and Croux, J. Am. Stat. Assoc. 88(424), 1993).
+_MAD_TO_SIGMA = 1.4826
+# Multiple of sigma / sqrt(pairs) that a paired gain or loss must exceed.
+# For normal noise this is about 1.6 standard errors of the median.
+_NOISE_K = 2.0
+# Dense float64 arrays of order n per worker of a memory-checked trial.
+_DENSE_ARRAYS_PER_WORKER = 12
 # Candidate chunk caps [MiB] of the ground-effect step.
 _CHUNK_CANDIDATES_MIB = (64.0, 256.0, 1024.0)
 _DEFAULT_CHUNK_MIB = 256.0
+
+
+def _memory_limit(n: int, workers: int, label: str, data: dict, say) -> int:
+    """Return the number of workers that fit in the free host memory.
+
+    Parameters
+    ----------
+    n : int
+        Order of the dense system of one worker [-].
+    workers : int
+        Requested number of workers [-].
+    label : str
+        Name of the step in the progress lines.
+    data : dict
+        Measurement record. The function adds the memory estimate [bytes].
+    say : callable
+        Progress printer.
+
+    Returns
+    -------
+    int
+        Number of workers [-]. Zero skips the step. When the free memory is
+        unknown, all requested workers are tried; a MemoryError then stops
+        the larger trials.
+    """
+    from ventorum.aero.vortex import _CHUNK_BUDGET
+    from ventorum.hardware.detector import _available_memory_bytes
+
+    # The measured peak of a vortex-lattice sweep with the Numba kernels
+    # was 9.2 to 9.6 dense float64 arrays of order n per worker (n = 960,
+    # 6 to 24 angles, 1 and 3 workers). Allow 12 arrays. Add the float64
+    # temporaries of one kernel chunk (_CHUNK_BUDGET elements), which set
+    # the peak of small systems. Reserve a quarter of the free memory for
+    # other allocations and changes in load.
+    per_worker = _DENSE_ARRAYS_PER_WORKER * 8 * n * n + 8 * _CHUNK_BUDGET
+    free = _available_memory_bytes()
+    limit = workers if free is None else min(workers, (free * 3 // 4) // per_worker)
+    data.update(bytes_per_worker=per_worker, available_bytes=free, worker_limit=limit)
+    if free is None:
+        data["memory_reason"] = "free memory unknown: try all worker counts"
+        if workers > 1:
+            say(f"{label}: {data['memory_reason']}")
+    elif limit < workers:
+        reason = f"{free} bytes of available memory, estimate {per_worker} bytes per worker"
+        data["memory_reason"] = reason
+        if not limit:
+            data["skipped"] = reason
+        action = f"limit to {limit} workers" if limit else "skip"
+        say(f"{label}: {reason}, {action}")
+    return limit
 
 
 def _measure_plans(cls, ac, st, n_panels, cores, settings, meas, say):
@@ -791,8 +856,7 @@ def _measure_plans(cls, ac, st, n_panels, cores, settings, meas, say):
 
     count = {"small": 4 * cores, "medium": 2 * cores, "large": max(2, cores)}[cls]
     alphas = np.linspace(-4.0, 10.0, count)
-    # Give each worker its own aircraft. A solve can fill its reference values.
-    cases = [(*_wing(*_CASES[cls]), angle) for angle in alphas]
+    n = n_panels or 2 * st.n_panels * st.n_chord
 
     def solve(case):
         aircraft, options, alpha = case
@@ -807,12 +871,27 @@ def _measure_plans(cls, ac, st, n_panels, cores, settings, meas, say):
     # With one worker only the sweep can use solve_sweep. Warm each path
     # before its measurement so compilation does not decide the winner.
     for key, run in (("batch", batch), ("sweep", sweep)):
+        data = meas[key][cls] = {"panels": n}
+        limit = _memory_limit(n, cores, f"{cls} {key}", data, say)
+        if not limit:
+            continue
         rates = {}
-        for workers in _thread_candidates(cores):
-            rates[workers] = count / _time(lambda run=run, workers=workers: run(workers), 1)
+        try:
+            if key == "batch":
+                # Each solve can fill the reference values of its aircraft.
+                cases = [(*_wing(*_CASES[cls]), angle) for angle in alphas]
+            for workers in _thread_candidates(limit):
+                rates[workers] = count / _time(lambda run=run, workers=workers: run(workers), 1)
+        except MemoryError:
+            # Free memory can decrease after the check. Keep completed trials.
+            data["memory_reason"] = "MemoryError: skip the remaining worker counts"
+            say(f"{cls} {key}: {data['memory_reason']}")
+            if not rates:
+                data["skipped"] = data["memory_reason"]
+                continue
         best = max(rates, key=rates.get)
         settings[key][cls] = {"workers": best, "threads": cores // best}
-        meas[key][cls] = {"panels": n_panels, "cases_per_second": {str(k): v for k, v in rates.items()}}
+        data["cases_per_second"] = {str(k): v for k, v in rates.items()}
         say(f"{cls:6s} {key}: {best} cases in parallel x {cores // best} threads, {rates[best]:.0f} cases/s")
 
 
@@ -838,6 +917,10 @@ def _measure_panel2d(quick: bool, cores: int, say) -> tuple[dict[str, int], dict
     from ventorum.panel2d.viscous_batch import ViscousCase, solve_viscous_batch
 
     panels = 120
+    data = {}
+    limit = _memory_limit(3 * panels, cores, "panel2d", data, say)
+    if not limit:
+        return {}, data
     angles = (0.0, 2.0)
     shapes = [airfoil(name).repanel(n_panels=panels).coords for name in ("0012", "2412")]
     sequences = [[ViscousCase(shapes[i % 2], a, re) for a in angles]
@@ -851,10 +934,10 @@ def _measure_panel2d(quick: bool, cores: int, say) -> tuple[dict[str, int], dict
         return solve_viscous_batch(cases, device="cpu")
 
     seconds, rejected = {}, []
-    data = {"panels": panels, "sequences": len(sequences), "angles_deg": list(angles),
-            "seconds": seconds, "rejected": rejected}
+    data.update(panels=panels, sequences=len(sequences), angles_deg=list(angles),
+                seconds=seconds, rejected=rejected)
     timings = {}
-    for workers in _thread_candidates(cores):
+    for workers in _thread_candidates(limit):
         for threads in _thread_candidates(cores // workers):
             key = f"{workers}x{threads}"
             split = {"workers": workers, "threads": threads}
@@ -905,20 +988,84 @@ def _single_threads_keep(timings: dict[int, float], cores: int) -> int | None:
     return None
 
 
+def _paired_times(run, candidate, baseline, repeats: int) -> dict[str, Any]:
+    """Interleave trials and return medians and paired differences [s].
+
+    Use multiple interleaved trials (Ali Abedi and Tim Brecht, ICPE 2017,
+    doi:10.1145/3030207.3030229). Reverse the order on alternate pairs.
+    Estimate the spread with the median absolute deviation (NIST/SEMATECH
+    e-Handbook of Statistical Methods, section 1.3.5.6). The noise
+    allowance is ``_NOISE_K * 1.4826 * MAD / sqrt(pairs)``: 1.4826 scales
+    the MAD to the standard deviation of normal noise (Rousseeuw and Croux,
+    1993), and the square root gives the uncertainty of the median gain.
+    All times are in seconds.
+    """
+    contexts = (candidate, baseline)
+    for context in contexts:
+        with context():
+            run()
+    samples = ([], [])
+    totals = [0.0, 0.0]
+    pairs = 0
+    while pairs < repeats or min(totals) < _MIN_CHECK_SECONDS:
+        for order in ((0, 1), (1, 0)):
+            for i in order:
+                with contexts[i]():
+                    start = time.perf_counter()
+                    run()
+                    elapsed = time.perf_counter() - start
+                samples[i].append(elapsed)
+                totals[i] += elapsed
+        pairs += 2
+    gains = np.subtract(samples[1], samples[0])
+    gain = float(np.median(gains))
+    noise = float(np.median(np.abs(gains - gain)))
+    return {"pairs": pairs, "with_s": float(np.median(samples[0])), "without_s": float(np.median(samples[1])),
+            "gain_s": gain, "noise_s": noise, "allowance_s": _NOISE_K * _MAD_TO_SIGMA * noise / math.sqrt(pairs)}
+
+
+def _check_threads(run, threads: int, cores: int, repeats: int, min_gain: float) -> dict[str, Any]:
+    """Confirm the proposed count against the CPU budget on the same workload."""
+    from ventorum.utils.parallel import forced_single_threads
+
+    check = _paired_times(run, lambda: forced_single_threads(threads), lambda: forced_single_threads(cores), repeats)
+    check["kept"] = (check["with_s"] * (1.0 + min_gain) < check["without_s"]
+                     and check["gain_s"] > min_gain * check["with_s"] + check["allowance_s"])
+    return check
+
+
+def _thread_choice(run, timings, candidate, cores, repeats, min_gain, label, say):
+    """Record the initial winner and the paired check before saving a count."""
+    data = {"seconds": {str(k): v for k, v in timings.items()}, "candidate": candidate}
+    if candidate is None:
+        reason = f"no setting beats the CPU budget by more than {100 * min_gain:g} %"
+    else:
+        check = data["check"] = _check_threads(run, candidate, cores, repeats, min_gain)
+        reason = (f"{check['pairs']} pairs, gain {check['gain_s']:.6g} s, "
+                  f"noise allowance {check['allowance_s']:.6g} s")
+        if not check["kept"]:
+            reason += ", gain too small after the noise allowance"
+            candidate = None
+    data.update(choice=candidate, reason=reason)
+    choice = f"{candidate} threads" if candidate is not None else "no entry"
+    say(f"{label}: {choice} ({reason})")
+    return candidate, data
+
+
 def _self_check_drop(times: dict[str, tuple[float, float]], kind: str = "batch") -> str | None:
     """Return why the entries must be dropped, or None to keep them.
 
     *times* maps each workload name to ``(with_s, without_s)``: the median
     time [s] of the workload with the new entries and without them. A
-    workload that is slower with the entries by more than
-    ``_SELF_CHECK_MAX_SLOWDOWN`` drops all entries of that kind.
+    workload that is slower by more than ``_SELF_CHECK_MAX_SLOWDOWN``
+    can reject the entry that it used.
     """
     noun = "batch entries" if kind == "batch" else "single entries"
     for name, (with_s, without_s) in times.items():
         if with_s > without_s * (1.0 + _SELF_CHECK_MAX_SLOWDOWN):
             slower = 100.0 * (with_s - without_s) / without_s
             return (f"{name} is {slower:.1f} % slower with the tuned {kind} threads "
-                    f"({with_s:.3f} s against {without_s:.3f} s): drop the {noun}")
+                    f"({with_s:.3f} s against {without_s:.3f} s): drop the {noun} for this workload")
     return None
 
 
@@ -932,46 +1079,52 @@ def _batch_threads_solver(family: str):
             "nonlinear": NonlinearLLTSolver}[family]()
 
 
-def _measure_batch_threads(family: str, cls: str, ac, st, cores: int, say) -> tuple[int | None, dict[str, float]]:
+def _measure_batch_threads(family: str, cls: str, ac, st, cores: int, say) -> tuple[int | None, dict[str, Any]]:
     """Time a 33-case batch of solver family *family* at each thread count.
 
     The batch runs alone on the CPU with the kernel choices of step 1, on
     the same path that the sweeps use (:meth:`solve_batch` with the CPU
-    path). Return the thread count to write and the times [s]. The count is
+    path). Return the thread count to write and the measurements. The count is
     None when no setting beats all cores by more than 5 % (see
-    :func:`_batch_threads_keep`); the caller then writes no entry and the
-    sweeps use all cores.
+    :func:`_batch_threads_keep`), when the paired check rejects the count,
+    or when the free memory or a MemoryError skips the batch. The caller
+    then writes no entry and the sweeps use all cores.
     """
     import ventorum as vt
     from ventorum.utils import parallel as par
 
+    data = {"cases": _BATCH_THREADS_CASES}
+    label = f"{cls:6s} batch threads {family:9s}"
+    n = 2 * st.n_panels * (st.n_chord if family == "vlm" else 1)
+    if not _memory_limit(n, 1, label, data, say):
+        return None, data
     solver = _batch_threads_solver(family)
     if family == "vlm":
         fam_st = vt.SolverSettings(solver_type="vlm", n_panels=st.n_panels, n_chord=st.n_chord)
     else:
         fam_st = vt.SolverSettings(solver_type=family, n_panels=st.n_panels)
-    cond = vt.FlightCondition(V_inf=30.0)
-    lat = solver.build(ac, fam_st, cond)
     conds = [vt.FlightCondition(V_inf=30.0, alpha=float(a))
              for a in np.radians(np.linspace(-4.0, 10.0, _BATCH_THREADS_CASES))]
+    lat = None
 
     def run():
         return solver.solve_batch(lat, conds, fam_st, ac.S_ref, ac.b_ref, ac.c_ref, _cpu_only=True)
 
-    run()  # warm-up (the first batch call builds the batch path)
-    timings = {}
-    for t in _thread_candidates(cores):
-        with par.forced_single_threads(t):
-            timings[t] = _time(run, _BATCH_THREADS_REPEATS)
-    best = _batch_threads_keep(timings, cores)
-    if best is None:
-        say(f"{cls:6s} batch threads {family:9s}: no setting beats all cores by more than "
-            f"{100.0 * _BATCH_THREADS_MIN_GAIN:.0f} % ({1e3 * timings[cores]:.1f} ms for "
-            f"{_BATCH_THREADS_CASES} cases on all cores): no entry")
-    else:
-        say(f"{cls:6s} batch threads {family:9s}: {best} threads, {1e3 * timings[best]:.1f} ms for "
-            f"{_BATCH_THREADS_CASES} cases (all cores {1e3 * timings[cores]:.1f} ms)")
-    return best, {str(k): v for k, v in timings.items()}
+    try:
+        lat = solver.build(ac, fam_st, vt.FlightCondition(V_inf=30.0))
+        run()  # warm-up (the first batch call builds the batch path)
+        timings = {}
+        for t in _thread_candidates(cores):
+            with par.forced_single_threads(t):
+                timings[t] = _time(run, _BATCH_THREADS_REPEATS)
+        best, trial = _thread_choice(run, timings, _batch_threads_keep(timings, cores), cores,
+                                     max(_BATCH_THREADS_REPEATS, _MIN_BATCH_PAIRS), _BATCH_THREADS_MIN_GAIN,
+                                     label, say)
+    except MemoryError:
+        data["skipped"] = "MemoryError during the batch"
+        say(f"{label}: skip ({data['skipped']})")
+        return None, data
+    return best, {**data, **trial}
 
 
 def _ground_chunk_workload():
@@ -1038,8 +1191,6 @@ def _measure_chunks(quick: bool, say, grad_choice: dict[str, Any]) -> tuple[dict
     backend = (grad_choice.get("small", {}).get("cpu") if isinstance(grad_choice, dict) else None)
     if backend not in ("numba", "cython", "warp", "numpy", "torch"):
         backend = "numba"
-    import os
-
     old_env = os.environ.get("VENTORUM_GRAD_CHUNK")
     try:
         for factor in (0.25, 1.0, 4.0):
@@ -1067,6 +1218,7 @@ def _self_check_workloads():
     wing (semi-span 5 m, chord 1.25 m), 33 angles from -4 to 12 deg.
     """
     import ventorum as vt
+    from ventorum.hardware.profile import size_class
 
     wing = vt.LiftingSurface(
         name="SelfCheckWing",
@@ -1085,7 +1237,7 @@ def _self_check_workloads():
         def run(wing=wing, alphas=alphas, st=st):
             return vt.analyze_sweep(wing, alphas, settings=st)
 
-        out[name] = run
+        out[name] = solver, size_class(2 * panels * (n_chord or 1)), run
     return out
 
 
@@ -1097,6 +1249,7 @@ def _self_check_single_workloads():
     1.25 m) at 4 deg angle of attack.
     """
     import ventorum as vt
+    from ventorum.hardware.profile import size_class
 
     wing = vt.LiftingSurface(
         name="SelfCheckWing",
@@ -1114,80 +1267,91 @@ def _self_check_single_workloads():
         def run(wing=wing, st=st):
             return vt.analyze(wing, alpha_deg=4.0, settings=st)
 
-        out[name] = run
+        out[name] = None, size_class(2 * panels * n_chord), run
     return out
 
 
-def _self_check_single_threads(settings, hw, quick, say, prof, vt) -> dict[str, Any]:
-    """Time two fixed single solves with and without the single entries; drop them if slower.
+def _self_check_threads(settings, hw, quick, say, prof, vt, kind) -> dict[str, Any]:
+    """Check the entries used by the fixed workloads. Keep unrelated entries."""
+    single = kind == "single"
+    key = "single" if single else "batch_threads"
+    entries = settings.get(key)
+    if quick or not entries:
+        return {"skipped": "quick mode" if quick else f"no {kind} entries measured"}
+    workloads = _self_check_single_workloads() if single else _self_check_workloads()
+    repeats = _SINGLE_THREADS_REPEATS if single else max(_BATCH_THREADS_REPEATS, _MIN_BATCH_PAIRS)
+    before = len(entries) if single else sum(map(len, entries.values()))
+    full = _make_profile(prof, settings, {}, hw, quick, 0.0, vt)
+    baseline = {**full, "settings": {k: v for k, v in settings.items() if k != key}}
+    rows = {}
+    after = before
+    for name, (family, cls, run) in workloads.items():
+        group = entries if single else entries.get(family, {})
+        if cls not in group:
+            continue
+        row = rows[name] = _paired_times(run, lambda: _profile_in_process(full),
+                                         lambda: _profile_in_process(baseline), repeats)
+        reason = _self_check_drop({name: (row["with_s"], row["without_s"])}, kind)
+        # Require a loss in both the two medians and the paired differences.
+        loss = -row["gain_s"] - row["allowance_s"]
+        row["kept"] = reason is None or loss <= _SELF_CHECK_MAX_SLOWDOWN * row["without_s"]
+        if not row["kept"]:
+            del group[cls]
+            if not single and not group:
+                del entries[family]
+            after -= 1
+            row["reason"] = reason
+            say(f"self-check {kind} threads: {reason}")
+    say(f"self-check {kind} threads: kept {after} of {before} entries")
+    return {"workloads": rows, "before": before, "after": after, "kept": before == after}
 
-    A full tuner run ends with this check: each workload runs with the new
-    ``single`` entries and without them (all cores). If either workload is
-    slower with the entries by more than ``_SELF_CHECK_MAX_SLOWDOWN``, all
-    single entries are dropped from *settings* and the reason is printed.
-    Returns the measurements record. A quick run skips the check. It never
-    changes the results, only the thread counts.
-    """
-    if quick or not settings.get("single"):
-        return {"skipped": "quick mode" if quick else "no single entries measured"}
-    workloads = _self_check_single_workloads()
-    full = {k: dict(v) for k, v in settings.items() if k in ("kernels", "single", "batch", "sweep", "batch_threads")}
-    times: dict[str, tuple[float, float]] = {}
-    with _profile_in_process(_make_profile(prof, full, {}, hw, quick, 0.0, vt)):
-        with_times = {name: _time(fn, _SINGLE_THREADS_REPEATS) for name, fn in workloads.items()}
-    stripped = {k: v for k, v in full.items() if k != "single"}
-    with _profile_in_process(_make_profile(prof, stripped, {}, hw, quick, 0.0, vt)):
-        without_times = {name: _time(fn, _SINGLE_THREADS_REPEATS) for name, fn in workloads.items()}
-    for name in workloads:
-        times[name] = (with_times[name], without_times[name])
-    reason = _self_check_drop(times, kind="single")
-    if reason is None:
-        say("self-check single threads: the fixed single solves keep their speed "
-            + ", ".join(f"{n} {w:.3f} s with, {wo:.3f} s without" for n, (w, wo) in times.items()))
-        return {"workloads": {n: {"with_s": w, "without_s": wo} for n, (w, wo) in times.items()},
-                "kept": True}
-    settings["single"] = {}
-    say(f"self-check single threads: {reason}")
-    return {"workloads": {n: {"with_s": w, "without_s": wo} for n, (w, wo) in times.items()},
-            "kept": False, "reason": reason}
+
+def _self_check_single_threads(settings, hw, quick, say, prof, vt) -> dict[str, Any]:
+    """Check the tuned single solves against the CPU budget."""
+    return _self_check_threads(settings, hw, quick, say, prof, vt, "single")
 
 
 def _self_check_batch_threads(settings, hw, quick, say, prof, vt) -> dict[str, Any]:
-    """Time two fixed sweeps with and without the batch entries; drop them if slower.
-
-    A full tuner run ends with this check: each workload runs with the new
-    ``batch_threads`` entries and without them (all cores). If either
-    workload is slower with the entries by more than
-    ``_SELF_CHECK_MAX_SLOWDOWN``, all batch entries are dropped from
-    *settings* and the reason is printed. Returns the measurements record.
-    A quick run skips the check. It never changes the results, only the
-    thread counts.
-    """
-    if quick or not settings.get("batch_threads"):
-        return {"skipped": "quick mode" if quick else "no batch entries measured"}
-    workloads = _self_check_workloads()
-    full = {k: dict(v) for k, v in settings.items() if k in ("kernels", "single", "batch", "sweep", "batch_threads")}
-    times: dict[str, tuple[float, float]] = {}
-    with _profile_in_process(_make_profile(prof, full, {}, hw, quick, 0.0, vt)):
-        with_times = {name: _time(fn, _BATCH_THREADS_REPEATS) for name, fn in workloads.items()}
-    stripped = {k: v for k, v in full.items() if k != "batch_threads"}
-    with _profile_in_process(_make_profile(prof, stripped, {}, hw, quick, 0.0, vt)):
-        without_times = {name: _time(fn, _BATCH_THREADS_REPEATS) for name, fn in workloads.items()}
-    for name in workloads:
-        times[name] = (with_times[name], without_times[name])
-    reason = _self_check_drop(times)
-    if reason is None:
-        say("self-check batch threads: the fixed sweeps keep their speed "
-            + ", ".join(f"{n} {w:.3f} s with, {wo:.3f} s without" for n, (w, wo) in times.items()))
-        return {"workloads": {n: {"with_s": w, "without_s": wo} for n, (w, wo) in times.items()},
-                "kept": True}
-    settings["batch_threads"] = {}
-    say(f"self-check batch threads: {reason}")
-    return {"workloads": {n: {"with_s": w, "without_s": wo} for n, (w, wo) in times.items()},
-            "kept": False, "reason": reason}
+    """Check the tuned batch sweeps against the CPU budget."""
+    return _self_check_threads(settings, hw, quick, say, prof, vt, "batch")
 
 
-def tune_machine(quick: bool = False, save: bool = True, verbose: bool = True) -> dict[str, Any]:
+@contextlib.contextmanager
+def _load_limits(max_threads: int | None, no_gpu: bool):
+    """Apply the tuning limits to the process and restore them even on failure."""
+    from ventorum import gpu
+    from ventorum.utils import parallel as par
+
+    with contextlib.ExitStack() as stack:
+        stack.callback(gpu.set_device, gpu.get_device())
+        gpu.set_device("cpu")
+        if no_gpu:
+            # The PyTorch vortex backend has its own device selector.
+            key = "VENTORUM_TORCH_DEVICE"
+            if key in os.environ:
+                stack.callback(os.environ.__setitem__, key, os.environ[key])
+            else:
+                stack.callback(os.environ.pop, key, None)
+            os.environ[key] = "cpu"
+        if max_threads is not None:
+            import scipy.linalg  # noqa: F401 - load its BLAS before setting the limit
+            from threadpoolctl import threadpool_limits
+
+            cores = min(par.cpu_cores(), max_threads)
+            stack.enter_context(par._tuner_threads(cores))
+            if _grad_available():
+                import torch
+
+                previous = torch.get_num_threads()
+                if previous > cores:
+                    stack.callback(torch.set_num_threads, previous)
+                    torch.set_num_threads(cores)
+            stack.enter_context(threadpool_limits(limits=cores, user_api="blas"))
+        yield
+
+
+def tune_machine(quick: bool = False, save: bool = True, verbose: bool = True, *,
+                 max_threads: int | None = None, no_gpu: bool = False) -> dict[str, Any]:
     """Measure this machine and return (and by default save) its profile.
 
     Parameters
@@ -1199,7 +1363,11 @@ def tune_machine(quick: bool = False, save: bool = True, verbose: bool = True) -
         Write the profile to the user configuration folder (see
         :func:`ventorum.hardware.profile.profile_path`).
     verbose : bool
-        Print the progress.
+        Print and flush each progress line.
+    max_threads : int or None
+        Limit tuning to this many CPU threads. None uses the process budget.
+    no_gpu : bool
+        Run only CPU workloads. Keep GPU detection for the fingerprint.
 
     Returns
     -------
@@ -1210,7 +1378,8 @@ def tune_machine(quick: bool = False, save: bool = True, verbose: bool = True) -
     Raises
     ------
     InputError
-        If VENTORUM_DISABLE_AUTOTUNE prevents the use of candidate settings.
+        If VENTORUM_DISABLE_AUTOTUNE prevents the use of candidate settings
+        or the thread limit is not a positive integer.
 
     Notes
     -----
@@ -1236,33 +1405,35 @@ def tune_machine(quick: bool = False, save: bool = True, verbose: bool = True) -
     if prof.autotune_disabled():
         raise InputError("Unset VENTORUM_DISABLE_AUTOTUNE before tuning. "
                          "The tuner must apply each candidate profile to measure it.")
+    if max_threads is not None and (isinstance(max_threads, bool) or not isinstance(max_threads, int) or max_threads < 1):
+        raise InputError("--max-threads must be a positive integer.")
+
+    def say(message):
+        if verbose:
+            print(message, flush=True)
+
     t_start = time.perf_counter()
-    say = print if verbose else (lambda *a, **k: None)
     hw = scan_hardware(detect_gpu=True)
-    cores = par.cpu_cores()
     classes = ["small", "medium"] if quick else ["small", "medium", "large"]
     meas: dict[str, Any] = {"single": {}, "batch": {}, "sweep": {}, "kernels": {}, "grad_vjp": {},
                              "batch_threads": {}, "crossover": {}, "chunks": {}}
     settings: dict[str, Any] = {"single": {}, "batch": {}, "sweep": {}, "kernels": {}, "grad_vjp": {},
                                 "batch_threads": {}}
 
-    from ventorum import gpu
-
-    old_device = gpu.get_device()
-    gpu.set_device("cpu")   # steps 1 to 3 measure the CPU paths
-    try:
-        profile = _tune_steps(quick, say, hw, cores, classes, meas, settings, t_start, prof, par, vt, warnings)
-    finally:
-        gpu.set_device(old_device)
+    with _load_limits(max_threads, no_gpu), par.forced_single_threads(None):
+        cores = par.cpu_cores()
+        meas["limits"] = {"threads": cores, "no_gpu": no_gpu}
+        say(f"Tuning with up to {cores} CPU threads" + (" (CPU only)" if no_gpu else ""))
+        profile = _tune_steps(quick, say, hw, cores, classes, meas, settings, t_start, prof, par, vt, warnings, no_gpu)
     if save:
         path = prof.save_profile(profile)
         say(f"Profile saved: {path} ({profile['tuning_seconds']} s)")
     return profile
 
 
-def _tune_steps(quick, say, hw, cores, classes, meas, settings, t_start, prof, par, vt, warnings) -> dict[str, Any]:
+def _tune_steps(quick, say, hw, cores, classes, meas, settings, t_start, prof, par, vt, warnings, no_gpu) -> dict[str, Any]:
     """Run the steps of :func:`tune_machine` and return the profile."""
-    with warnings.catch_warnings(), par.forced_single_threads(None):
+    with warnings.catch_warnings():
         warnings.simplefilter("ignore")
 
         # 1. Kernel backend per class and kernel.
@@ -1284,6 +1455,9 @@ def _tune_steps(quick, say, hw, cores, classes, meas, settings, t_start, prof, p
                 n_pan = par.estimate_panels(ac, st)
 
                 # 2. One case alone: kernel threads.
+                def run_single(ac=ac, st=st):
+                    return vt.analyze(ac, alpha_deg=4.0, settings=st)
+
                 single = {}
                 reps = _repeats(cls, quick) if quick else max(_SINGLE_THREADS_REPEATS, _repeats(cls, False))
                 for t in _thread_candidates(cores):
@@ -1292,41 +1466,20 @@ def _tune_steps(quick, say, hw, cores, classes, meas, settings, t_start, prof, p
                         "single": {cls: {"threads": t}},
                     }, {}, hw, quick, 0.0, vt)
                     with _profile_in_process(cand_prof):
-                        single[t] = _time(lambda ac=ac, st=st: vt.analyze(ac, alpha_deg=4.0, settings=st), reps)
-                best_t = _single_threads_keep(single, cores)
+                        single[t] = _time(run_single, reps)
+                best_t, trial = _thread_choice(run_single, single, _single_threads_keep(single, cores), cores,
+                                               reps, _SINGLE_THREADS_MIN_GAIN, f"{cls} ({n_pan} panels) one case", say)
                 if best_t is not None:
                     settings["single"][cls] = {"threads": best_t}
-                meas["single"][cls] = {
-                    "panels": n_pan,
-                    "seconds": {str(k): v for k, v in single.items()},
-                    "choice": best_t,
-                    "reason": ("beats all cores by more than 5 %" if best_t is not None
-                               else "no setting beats all cores by more than 5 %: no entry"),
-                }
-                if best_t is None:
-                    say(f"{cls:6s} ({n_pan} panels) one case: no setting beats all cores by more than "
-                        f"{100.0 * _SINGLE_THREADS_MIN_GAIN:.0f} % ({1e3 * single[cores]:.1f} ms on all cores): no entry")
-                else:
-                    say(f"{cls:6s} ({n_pan} panels) one case: {best_t} threads, {1e3 * single[best_t]:.1f} ms "
-                        f"(all cores {1e3 * single[cores]:.1f} ms)")
+                meas["single"][cls] = {"panels": n_pan, **trial}
 
                 # 3. Independent cases and sweeps have different worker costs.
                 _measure_plans(cls, ac, st, n_pan, cores, settings, meas, say)
 
-                # 3b. Threads of one case inside a multi-case batch that runs
-                # alone (a 33-case batch of each solver family on one
-                # lattice, on the sweep path). A cell is written only when
-                # it beats all cores by more than 5 %; else the sweeps use
-                # all cores.
+                # 3b. Kernel threads of a batch that runs alone on one lattice.
                 for family in _BATCH_THREADS_FAMILIES:
-                    best_bt, bt_times = _measure_batch_threads(family, cls, ac, st, cores, say)
-                    meas["batch_threads"].setdefault(family, {})[cls] = {
-                        "panels": n_pan, "cases": _BATCH_THREADS_CASES,
-                        "seconds": bt_times,
-                        "choice": best_bt,
-                        "reason": ("beats all cores by more than 5 %" if best_bt is not None
-                                   else "no setting beats all cores by more than 5 %: no entry"),
-                    }
+                    best_bt, trial = _measure_batch_threads(family, cls, ac, st, cores, say)
+                    meas["batch_threads"].setdefault(family, {})[cls] = {"panels": n_pan, **trial}
                     if best_bt is not None:
                         settings["batch_threads"].setdefault(family, {})[cls] = best_bt
 
@@ -1339,16 +1492,17 @@ def _tune_steps(quick, say, hw, cores, classes, meas, settings, t_start, prof, p
             # CPU times use the settings of steps 1 to 3.
             # 4a. Kernel backend of the GPU. The later GPU steps run with it
             # (the gpu.kernels entry of the in-process profile).
-            kernels_choice, meas["gpu_kernels"] = _measure_kernel_backend(quick, say)
+            skipped = {"skipped": "--no-gpu"}
+            kernels_choice, meas["gpu_kernels"] = (None, skipped) if no_gpu else _measure_kernel_backend(quick, say)
             step3_settings = {k: dict(settings[k]) for k in ("kernels", "single", "batch", "sweep")}
             if kernels_choice is not None:
                 step3_settings["gpu"] = {"kernels": kernels_choice}
             step3 = _make_profile(prof, step3_settings, {}, hw, quick, 0.0, vt)
             with _profile_in_process(step3):
-                gpu_settings, gpu_meas = _measure_gpu(quick, say)
+                gpu_settings, gpu_meas = ({}, skipped) if no_gpu else _measure_gpu(quick, say)
                 if kernels_choice is not None and gpu_settings.get("available"):
                     gpu_settings["kernels"] = kernels_choice
-                panel_settings, panel_meas = _measure_panel3d(quick, say)
+                panel_settings, panel_meas = ({}, skipped) if no_gpu else _measure_panel3d(quick, say)
                 if panel_settings:
                     gpu_settings["panel3d"] = panel_settings
                 meas["panel3d"] = panel_meas
@@ -1370,7 +1524,7 @@ def _tune_steps(quick, say, hw, cores, classes, meas, settings, t_start, prof, p
                 if _grad_available():
                     for cls in classes:
                         ac, st = _wing(*_CASES[cls])
-                        choice, times = _measure_grad_vjp(cls, ac, st, cores, say, quick)
+                        choice, times = _measure_grad_vjp(cls, ac, st, cores, say, quick, no_gpu)
                         settings["grad_vjp"][cls] = choice
                         meas["grad_vjp"][cls] = times
 
@@ -1382,6 +1536,18 @@ def _tune_steps(quick, say, hw, cores, classes, meas, settings, t_start, prof, p
     # entries must keep their speed against all cores.
     meas["single_threads_self_check"] = _self_check_single_threads(settings, hw, quick, say, prof, vt)
     meas["batch_threads_self_check"] = _self_check_batch_threads(settings, hw, quick, say, prof, vt)
+    meas["thread_entries"] = {}
+    for key in ("single", "batch_threads"):
+        if key == "single":
+            rows = list(meas[key].values())
+            kept = len(settings[key])
+        else:
+            rows = [row for family in meas[key].values() for row in family.values()]
+            kept = sum(map(len, settings[key].values()))
+        proposed = sum(row.get("candidate") is not None for row in rows)
+        confirmed = sum(row.get("choice") is not None for row in rows)
+        meas["thread_entries"][key] = {"proposed": proposed, "confirmed": confirmed, "kept": kept}
+        say(f"{key}: {proposed} proposed, {confirmed} confirmed by pairs, {kept} kept")
     settings["gpu"] = {**_gpu_info(), **gpu_settings}
     meas["gpu"] = gpu_meas
     settings["chunk_mib"] = chunk_mib

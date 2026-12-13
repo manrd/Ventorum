@@ -82,6 +82,7 @@ a minor version can change a public interface.
   "+0.000 %" on every platform.
 
 ### Added
+- `ventorum-tune --max-threads N` and `--no-gpu` cap the tuning load (for thin laptops); every progress line is flushed. The agent tool `ventorum_tune_machine` takes the same limits (`max_threads`, `no_gpu`).
 - The 3D panel trust notes give the chordwise count per side that puts three cosine panels within the fitted nose radius (76 for NACA 0006, 51 for 0009, 38 for 0012) when the mesh has fewer, so that thin sections get a resolved nose pressure; the default spacing and all results do not change.
 - The spanwise mesh-convergence study checks its reference level against the trend of the finest levels and says when the reference is a possible outlier, instead of advising more refinement.
 - The mesh-convergence study reports the chordwise counts it holds fixed and warns when they are below the solver guidance; it is a spanwise study only.
@@ -184,6 +185,9 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The tuner checks the free memory (and the free commit on Windows) before each batch trial and reduces or skips the trial instead of failing with a MemoryError; a MemoryError ends the larger trials and keeps the completed ones. Without a memory reading (macOS) it tries all worker counts.
+- The tuner self-check compares thread counts in interleaved pairs with a minimum sample time and a noise allowance (two noise standard deviations from the median absolute deviation, divided by the square root of the pair count), so timing noise at millisecond case times no longer drops good entries; the profile records the proposed, confirmed and kept counts.
+- A serial `run_cases` keeps the forced or tuned single-case thread count instead of the plan count.
 - The GPU nonlinear lifting line uses the circulation lift and slope of a polar that has both lift definitions, as the CPU does; it used the pressure lift (1.6 % lower CL on the test wing).
 - The free-flight trim moment is transferred to the centre of gravity with the near-field drag in all cases, so it no longer depends on the aircraft reference point when profile drag is off.
 - A linear section next to a tabulated section gives its analytic lift to both the pressure and the circulation channel, so the blend keeps the circulation curve.
