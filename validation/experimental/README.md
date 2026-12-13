@@ -69,8 +69,8 @@ values were transcribed. Values typed from memory are not accepted.
   low-aspect-ratio wings in close proximity to the ground", NASA TN D-926, 1961
   (thick, cambered rectangular wings, AR 1 to 4, ground effect).
 * Low-speed tests of 45 deg swept wings, for example ARC R&M 2882
-  (Weber and Brebner), and NACA RM A50K28 (Kolbe and Boltz) for a swept,
-  tapered wing of aspect ratio 3.
+  (Weber and Brebner), and NACA RM A51G31 (C. D. Kolbe and F. W. Boltz, 1951)
+  for a plane swept wing of aspect ratio 3 and taper ratio 0.5.
 * Rectangular-wing tests in NACA reports with tabulated force data.
 
 Note: the thin-wing, inviscid models of this package do not represent
