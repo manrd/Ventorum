@@ -41,6 +41,7 @@ from ventorum.core.datatypes import (
 from ventorum.core.errors import ValidityError
 from ventorum.core.trust import (
     _WAKE_CORE_PREFIX,
+    _WAKE_FOLD_NOTE,
     _evaluate_aerodynamic_trust_batch,
     _wake_core_warning,
     body_rate_note,
@@ -740,8 +741,8 @@ class LatticeSolver(BaseSolver):
             if wd[1] != 0.0:
                 try:
                     vortex._check_wake_outflow(lattice.te_left, lattice.te_right, wd)
-                except ValidityError as fold:
-                    notes.append(str(fold))
+                except ValidityError:
+                    notes.append(_WAKE_FOLD_NOTE)
             note = _wake_core_warning(lattice, wd)
             if note is not None:
                 notes.append(note)
@@ -949,7 +950,7 @@ class LatticeSolver(BaseSolver):
             res.details["section_feedback_margin"] = margin
         mesh = getattr(lattice, "mesh_warnings", ())
         for msg in notes:
-            if msg in (_CAMBER_GROUND_NOTE, vortex._WAKE_FOLD_NOTE) or msg in quiet or msg.startswith(_WAKE_CORE_PREFIX):
+            if msg in (_CAMBER_GROUND_NOTE, _WAKE_FOLD_NOTE) or msg in quiet or msg.startswith(_WAKE_CORE_PREFIX):
                 continue  # This is a result trust note, not a run-time warning.
             if msg in mesh:
                 continue  # Issued by build_lattice or by the lattice cache.

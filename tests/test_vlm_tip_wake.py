@@ -165,6 +165,37 @@ def test_inward_wake_at_a_rounded_tip(span, fixed, beta, mach):
     assert result.converged
     fold, = [m for m in result.details["notes"] if "projected VLM wake" in m]
     assert fold in result.totals.trust.warnings
+    assert "wake_alignment='body' or a relaxed wake" in fold
+    assert result.totals.trust.rating != "HIGH"
+
+
+def test_wake_fold_caps_the_rating_at_moderate():
+    """A rigid wake that crosses the planform cannot give a HIGH rating."""
+    from ventorum.core.trust import _WAKE_FOLD_NOTE, evaluate_aerodynamic_trust
+
+    case = dict(AR=8., solver_type="vlm", n_panels=32, n_chord=4, CL=0.4, CDi=0.015)
+    base = evaluate_aerodynamic_trust(**case)
+    folded = evaluate_aerodynamic_trust(**case, notes=[_WAKE_FOLD_NOTE])
+    assert base.rating == "HIGH"
+    assert folded.rating == "MODERATE"
+    assert folded.score == base.score and folded.factors == base.factors
+    assert _WAKE_FOLD_NOTE in folded.warnings
+    # A lower rating stays, and the lifting line does not use the VLM wake rule.
+    low = evaluate_aerodynamic_trust(**case, notes=[_WAKE_FOLD_NOTE], converged=False)
+    assert low.rating == evaluate_aerodynamic_trust(**case, converged=False).rating
+    linear = dict(case, solver_type="linear")
+    assert (evaluate_aerodynamic_trust(**linear, notes=[_WAKE_FOLD_NOTE]).rating
+            == evaluate_aerodynamic_trust(**linear).rating)
+
+
+def test_wake_fold_rating_in_a_solve():
+    """The fold note sets MODERATE where the same mesh is HIGH with the body wake."""
+    ac, flow = _wing(1.7), _flow()
+    folded = vt.analyze(ac, flow, _settings(40)).totals.trust
+    body = vt.analyze(ac, flow, _settings(40, wake="body")).totals.trust
+    assert body.rating == "HIGH"
+    assert folded.rating == "MODERATE"
+    assert any("crosses the planform" in w for w in folded.warnings)
 
 
 def test_straight_tangent_edge_has_no_bend():
@@ -394,3 +425,31 @@ def test_gpu_tip_wake(mach):
     finally:
         gpu.set_device(old)
         gpu.set_precision(precision)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("make", [lambda: _tip_cap(0.325, "4412", 0.995), _tapered_tip],
+                         ids=["partial", "elliptic"])
+def test_tip_factors_follow_the_planform_in_the_adjoint(make):
+    """Differentiate the camber height factors with the planform inputs."""
+    pytest.importorskip("torch")
+    from ventorum.sensitivity import check_gradients
+    from ventorum.sensitivity.adjoint import _tip_camber_factors_torch
+    from ventorum.sensitivity.planform import _surface_params_torch, build_planform
+
+    ac = make()
+    settings = VLMSettings(solver_type="vlm", n_panels=8, n_chord=4, spacing="uniform", wake_alignment="body")
+    lat = build_lattice(ac, settings, n_chord=4)
+    lines = lat.camber_frames[0]["lines"]
+    factors = np.array([getattr(line, "factor", 1.0) for line in lines])
+    assert factors.min() < 1.0
+    # The torch factors agree with the factors of the lattice.
+    import torch
+
+    trace = build_planform(ac, settings, "vlm").surfaces["Wing"]
+    params = _surface_params_torch(trace, "cpu", torch.float64, False)
+    np.testing.assert_allclose(_tip_camber_factors_torch(trace, params, lines).numpy(), factors,
+                               rtol=1e-12, atol=1e-14)
+    report = check_gradients(ac, vt.FlightCondition(V_inf=30., alpha=0.04), settings,
+                             wrt=("planform",), outputs=("CL", "Cm"))
+    assert report["pass"], [k for k, v in report["details"].items() if v["compared"] and not v["passed"]]

@@ -1262,7 +1262,7 @@ def kernel_cache_scope(lattice):
         lattice.kernel_cache = previous
 
 
-_WAKE_FOLD_NOTE = (
+_WAKE_FOLD_MESSAGE = (
     "The projected VLM wake turns back over the wing at a curved trailing edge. "
     "Check the tip load on a second mesh. In free air, compare with wake_alignment='body'."
 )
@@ -1294,7 +1294,7 @@ def _check_wake_outflow(left: np.ndarray, right: np.ndarray, direction: np.ndarr
     tol = 8 * np.finfo(float).eps * size
     resolved = (abs(width[turn]) > tol[turn]) | (abs(width[turn + 1]) > tol[turn + 1])
     if np.any(joined & forward & resolved):
-        raise ValidityError(_WAKE_FOLD_NOTE)
+        raise ValidityError(_WAKE_FOLD_MESSAGE)
 
 
 def influence_matrix(

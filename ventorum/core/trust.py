@@ -862,6 +862,15 @@ def near_far_lateral_warnings(
 
 _WAKE_CORE_PREFIX = "VLM wake ray from strip "
 
+#: Trust note of a projected fold of the rigid VLM wake at a curved
+#: trailing edge (``ventorum.aero.vortex._check_wake_outflow``). With
+#: this note a HIGH VLM rating becomes MODERATE.
+_WAKE_FOLD_NOTE = (
+    "The projected VLM wake turns back over the wing at a curved trailing edge. "
+    "The rigid free-stream wake crosses the planform, so the tip loads can change with the mesh. "
+    "Use wake_alignment='body' or a relaxed wake. The VLM rating is at most MODERATE."
+)
+
 
 def _wake_core_warning(lattice: VortexLattice, direction: np.ndarray) -> str | None:
     """Return the VLM trust note for a control point inside a wake core.
@@ -3409,6 +3418,10 @@ def _evaluate_aerodynamic_trust_case(
         rating = "UNRELIABLE"  # the penalty 1.0 gives score 0; kept explicit
     if unreliable_vlm:
         rating = "UNRELIABLE"
+    if solver == "vlm" and rating == "HIGH" and notes and _WAKE_FOLD_NOTE in notes:
+        # A rigid wake that crosses the planform is a model limit. The
+        # score and factors do not change.
+        rating = "MODERATE"
 
     # Heuristic bands (not calibrated against data).
     unc_cl = unc_cdi = unc_ld = 0.0

@@ -451,8 +451,11 @@ The CPU and GPU check the physical trailing edge once in each case
 setup. A resolved change from positive to nonpositive width, or the
 reverse, on connected segments of a curved edge gives a trust note.
 The case keeps the note in `details["notes"]`. The solve proceeds with
-the selected wake. The [condition and strip checks](trust_score.md)
-can set the rating to UNRELIABLE independently of the fold.
+the selected wake. The rigid free-stream wake then crosses the planform.
+This is a limit of the model, so the VLM rating is at most MODERATE.
+Use the body-axis wake or a relaxed wake for such a case. The
+[condition and strip checks](trust_score.md) can set the rating to
+UNRELIABLE independently of the fold.
 
 Check the tip load and the totals on successive meshes. In free air,
 compare with `wake_alignment="body"`. The body wake omits the lateral
@@ -529,10 +532,10 @@ near the ground. It cannot prevent instability of a free wake that
 turns back over a strongly swept tip.
 
 The adjoint uses the reduced chordwise derivative of height and the
-original derivative of the boundary slope. It holds the section factors
-fixed. A planform derivative that changes a factor inside the blend
-therefore lacks that contribution. Check such derivatives by finite
-differences.
+original derivative of the boundary slope. For planform derivatives it
+also differentiates the section factors. It evaluates the same formula
+in PyTorch from the section stations, chords, leading-edge positions,
+span, sweep and dihedral. The section mean lines stay fixed data.
 
 ## Equations
 

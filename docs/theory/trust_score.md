@@ -41,8 +41,11 @@ physical change near the tip can also trigger it. Check a second
 mesh even if the integrated lift changes little.
 
 The [wake outflow check](vortex_lattice.md) records a projected fold
-in the case notes and the trust warnings. The fold alone has no
-penalty. For the separate core check, let $\mathbf r$ [m] go from the
+in the case notes and the trust warnings. The rigid free-stream wake
+then crosses the planform, and the tip loads can change with the mesh.
+The fold has no penalty, but a HIGH VLM rating becomes MODERATE. The
+score and the factors do not change. The note recommends the body-axis
+wake or a relaxed wake. For the separate core check, let $\mathbf r$ [m] go from the
 ray origin to a control point. For a unit wake direction $\mathbf d$
 the gap is $\|\mathbf r-\max(0,\mathbf r\cdot\mathbf d)\mathbf d\|$ [m].
 The maximum excludes the upstream extension of the ray. Compare the
