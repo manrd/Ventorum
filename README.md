@@ -85,7 +85,7 @@ The lower panels show differences from AVL as a percentage of its peak coefficie
 ![Errors against elliptic-wing theory and the independent Glauert solution](docs/_static/readme/verification.png)
 
 *Elliptic, rectangular and tapered wings from verification cases V1 and V2, recomputed on the CPU identified in the figure footer. The [data](docs/_static/readme/data/verification.json) contain every case.*<br>
-*The reference methods are credited to Lanchester and Prandtl, and to Glauert. These checks verify the equations; they do not validate the models against experiments.*
+*The stored V2 reference uses 60 odd terms in Glauert's monoplane equation. The [benchmark script](validation/readme/run_readme_benchmarks.py) now uses the current default of 400 odd terms. The reference methods are due to Lanchester, Prandtl and Glauert. These checks verify the equations. They do not validate the models against experiments.*
 
 The [verification report](docs/verification_report.md) also covers lifting surfaces, ground images, moments, closed-body panel flow and unsteady rings. The [theory manual](docs/theory/index.md) gives the methods and their authors. Experimental datasets need full provenance; see the [validation rules](validation/experimental/README.md).
 

@@ -30,6 +30,7 @@ import pytest
 
 import ventorum as vt
 from ventorum import gpu
+from ventorum.core.errors import InputError
 from ventorum.solvers import trimming
 
 
@@ -86,6 +87,23 @@ def test_longitudinal_trim_wing_tail():
     check_sol = vt.analyze(res.aircraft, cond_check, st)
     assert abs(check_sol.totals.CL - target_cl) <= 1.0e-6
     assert abs(check_sol.totals.Cm) <= 1.0e-7
+
+
+@pytest.mark.parametrize("other_deg", [2.0, -2.0])
+def test_trim_refuses_duplicate_control_names_on_one_surface(other_deg):
+    """Check the names again after an edit to the control list."""
+    ac = _build_wing_tail_aircraft()
+    wing = ac.surfaces[0]
+    wing.controls.append(vt.ControlSurface("flap", eta_end=0.5, deflection=np.radians(2.0)))
+    assert ac.control_names() == ["elevator", "flap"]
+    wing.controls.append(vt.ControlSurface("flap", eta_start=0.5, deflection=np.radians(other_deg)))
+    message = r"wing.*[Dd]uplicate control name.*flap"
+    with pytest.raises(InputError, match=message):
+        ac.control_names()
+    with pytest.raises(InputError, match=message):
+        ac.set_deflection("flap", 0.0)
+    with pytest.raises(InputError, match=message):
+        vt.trim(ac, vt.FlightCondition(), vt.SolverSettings(n_chord=4), CL_target=0.35, pitch_control="elevator")
 
 
 @pytest.mark.parametrize("other_deg", [2.0, -2.0])

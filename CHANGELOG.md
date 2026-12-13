@@ -10,6 +10,7 @@ a minor version can change a public interface.
 
 ### Performance
 
+- The yaw-damping numbers of the documentation solve both lattice parities in one batch and the panel cases in one batch per mesh (fewer factorizations; same numbers to round-off).
 - Vectorize 3D panel mesh bookkeeping and strip maps. At 1584 full-wing panels,
   mesh construction falls from 11.124 ms to 4.467 ms (2.49x);
   strip mapping falls from 6.561 ms to 1.835 ms (3.58x).
@@ -139,6 +140,8 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Two controls with the same name on one surface are refused (their trim records could not be told apart); the same name on different surfaces still works.
+- The 3D panel theory manual and the compressibility page state the current GCI range and Mach limits.
 - Use both mesh changes for numerical error bars above the formal order of
   two. Give no interval when the three mesh values oscillate.
 - Use 400 odd terms in Glauert's monoplane reference to resolve the printed

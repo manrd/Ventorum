@@ -547,14 +547,15 @@ The solver family layer selects the backend with `panel_backend="auto"` as the l
 The module `ventorum.panel3d.convergence` estimates the mesh error of the base mesh (the mesh of the user, $n_s$ spanwise and $n_c$ chordwise panels) with a refinement in each direction separately:
 - Chordwise refinement: the chordwise count is multiplied by a constant ratio $r$ (default 1.5) over three or four levels at the base spanwise count. Spanwise refinement: the spanwise count is multiplied by $r$ at the base chordwise count. The base mesh is the first level of both sequences.
 - Reason. On a thick wing the chordwise error and the spanwise error of the lift have opposite signs (too little lift from the chordwise discretization, too much from the spanwise one). When both counts grow together, the two errors partly cancel, and the sequence is often not monotonic: a refinement in both directions at once gives no reliable order or Richardson value. Each direction alone has one sign of error, so its sequence is monotonic once that direction is in its asymptotic range.
-- For each direction, the three finest levels go to the layer-1 numerical error bar of Ventorum (`ventorum.core.error_bars.coefficient_error_bar`, Roache 1998; Celik et al. 2008). It classifies the convergence (monotonic, oscillatory, divergent, round-off, order not found), computes the observed order $p$ by the fixed-point iteration of Celik et al. for non-constant ratios, the Richardson value (Richardson and Gaunt 1927)
+- For each direction, Ventorum classifies the three finest levels with `ventorum.core.error_bars.coefficient_error_bar` (Roache 1998, Celik et al. 2008). For monotonic convergence, it estimates the observed order $p$. For unequal refinement ratios it uses the fixed-point iteration of Celik et al.
+- The Richardson value (Richardson and Gaunt 1927) uses the fine value $f_1$, the medium value $f_2$ and their refinement ratio $r_{21}$. The solver limits the order $p_{\text{used}}$ in this formula to $[0.5, 4.0]$.
 
 ```{math}
-f_{\text{extrap}} = \frac{r_{21}^{p} f_1 - f_2}{r_{21}^{p} - 1},
+f_{\text{extrap}} = \frac{r_{21}^{p_{\text{used}}} f_1 - f_2}{r_{21}^{p_{\text{used}}} - 1}.
 ```
 
-and the bar of the finest level with the safety factor $F_s$ (1.25 inside the asymptotic range $p \in [0.5, 4.0]$; 3.0 outside it).
-- The error estimate of the base mesh in one direction is $e = F_s \, |f_{\text{extrap}} - f_0|$ for a monotonic convergence, and $|f_1 - f_0|$ plus the bar of the finest level in the other states with a bar. A divergent direction gives no estimate.
+- The grid convergence index (GCI) uses the safety factor $F_s = 1.25$ in the asymptotic range $p \in [0.5, 2.0]$. Below this range, it uses $p_{\text{used}} = 0.5$ and $F_s = 3.0$. In both cases the base mesh error estimate in that direction is $e = F_s \, |f_{\text{extrap}} - f_0|$.
+- Above the formal order of 2, the Richardson value is diagnostic only. The fine mesh error bar has a half-width of 3 times the largest adjacent difference among the three levels. Add this half-width to $|f_1 - f_0|$ to estimate the base mesh error. The same addition applies at round-off or when the order cannot be found. Oscillatory and divergent sequences give no estimate.
 - Separable error model. The error is modelled as the sum of a spanwise and a chordwise term,
 
 ```{math}
@@ -612,7 +613,7 @@ page and equation numbers for right preconditioning: to be checked.
 
 ## Envelope
 
-- Pre-stall flight conditions at Mach below 0.3.
+- Use pre-stall conditions at a speed of Mach 0.3 or less. The panel method refuses a positive `FlightCondition.mach`. See the [compressibility envelope](compressibility.md#envelope).
 - Closed, watertight surface meshes without self-intersections.
 - In ground effect, ground clearance of the body and the wake above zero (ground strikes raise `GroundStrikeError`, a `ValueError`).
 - No wake sheet touches or crosses another closed surface: the wake is rigid and flat, so a surface directly behind another surface at the same height is refused with `ValidityError` (see the panel solver chapter, section *Wake Through Another Surface*). The solver keeps this refusal. A wake that ends at a body and continues from it (the wake model of B. Maskew, "Program VSAERO theory document", NASA CR-4023, 1987) is not modelled.
