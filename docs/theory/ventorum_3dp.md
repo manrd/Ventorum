@@ -257,10 +257,10 @@ This yields the linear system:
 \mathbf{A} \boldsymbol{\mu} = -\mathbf{B} \boldsymbol{\sigma}.
 ```
 
-The Morino condition is linear, so the solve has no Kutta iteration. The result fields of the Morino condition are therefore fixed: `kutta_converged` is always True and `kutta_iters` is 0. The panel solver takes `SolverResult.converged` from `kutta_converged`, so with the Morino condition `converged` True means only that the linear solve finished. The condition sets the doublet jump at the trailing edge, not the pressure jump. The pressure jump that remains is in `kutta_residual`: the largest $|\Delta C_p|$ between the upper and the lower trailing-edge panels (`result.details["panel_result"].kutta_residual`, also `result.residual_history[0]`). At a thick trailing edge it does not go to zero. Read it to judge the Kutta condition, and use the pressure Kutta condition below to remove it. The trust function gives a note with this information and no penalty (`ventorum.core.trust.morino_kutta_note`, inputs `kutta` and `kutta_residual` of `evaluate_aerodynamic_trust`).
+The Morino condition is linear, so the solve has no Kutta iteration. The result fields of the Morino condition are therefore fixed: `kutta_converged` is always True and `kutta_iters` is 0. The panel solver takes `SolverResult.converged` from `kutta_converged`, so with the Morino condition `converged` True means only that the linear solve finished. The condition sets the doublet jump at the trailing edge, not the pressure jump. The pressure jump that remains is in `kutta_residual`: the largest $|\Delta C_p|$ between the upper and the lower trailing-edge panels (`result.details["panel_result"].kutta_residual`, also `result.residual_history[0]`). At a thick trailing edge it does not go to zero. The trust function gives a note with this information and no penalty (`ventorum.core.trust.morino_kutta_note`, inputs `kutta` and `kutta_residual` of `evaluate_aerodynamic_trust`).
 
 2. Iterative pressure Kutta condition (`kutta="pressure"`):
-At thick trailing edges, the Morino condition can leave a residual pressure jump. The pressure Kutta option computes wake strip correction doublets $\delta_s$ to eliminate the trailing-edge pressure jump:
+The pressure Kutta option computes wake strip corrections $\delta_s$ [m$^2$/s] to give equal pressure for the edge-reconstructed trailing-edge velocity.
 
 ```{math}
 R_s = C_{p, \text{upper}(s)} - C_{p, \text{lower}(s)} = 0.
@@ -285,6 +285,29 @@ J_{s, t} = \frac{2 \left(\mathbf{V}_{\text{upper}(s)} \cdot \mathbf{g}_{t, \text
 ```
 
 where $\mathbf{g}_{t}$ is the surface gradient of sensitivity $\mathbf{z}_t$ (one sparse product for all columns). The iteration uses line-search backtracking and converges when $\max |R_s| < 10^{-6}$ (at most 20 steps). When the Jacobian is singular to round-off (its smallest singular value is at most $n\,\epsilon$ times its largest, with $n$ corrections and $\epsilon$ the float64 machine epsilon; Golub and Van Loan 2013, section 5.4.1), the step is the least-squares solution, and the result counts these steps (`PressureKuttaResult.lstsq_steps`). A degenerate trailing-edge pair gives such a Jacobian. The solver does not use an exact zero pivot of the LU factorization as the test, because that depends on the rounding of the BLAS kernel. On a half mesh, a symmetric condition has one correction per right strip (it also applies to the mirror strip); an asymmetric condition (sideslip, roll or yaw rate) has one correction per strip of the full wake, with the sensitivities $\frac{1}{2}(\mathbf{z}^{\text{sym}}_t \pm \mathbf{z}^{\text{asym}}_t)$ from the symmetric and the antisymmetric factorizations. No new factorization is needed.
+
+The velocities and sensitivity gradients in this equation include the
+[edge potential fit](panel3d.md#pressure-closure-at-a-wing-tip). Ventorum
+extends the auxiliary potential of Bose (1994) to three dimensions. Its
+side selection uses the larger attainable pressure at Morino. Every
+inviscid and viscous pressure solve uses this construction. The viscous
+Newton system also differentiates the fit for the incidence corrections.
+Only the wake corrections have a direct jump term.
+
+Read `result.details["panel_result"].kutta_residual` for the maximum
+absolute edge pressure jump. The same object gives
+`kutta_panel_residual` from the ordinary panel gradients at the corrected
+doublets. The trust note reports this second jump. A closed root with
+reverse flow or stagnation retains its loads. Its `reverse_flow_strips`
+give the zero-based indices in the full wake. The trust rating drops one
+level, with UNRELIABLE as the lower limit.
+
+Without a common edge or pressure closure, a single condition raises
+`ValidityError`. In a batch of two or more conditions,
+`PanelSolver.solve_conditions` records the refusal in `kutta_error` at
+the original index. That entry has `kutta_converged=False` and NaN loads
+and distributions. The other conditions keep their own results. This
+rule applies only to pressure closure. Ground strikes still raise.
 
 ## Six unit-onset superposition
 
@@ -427,7 +450,7 @@ The potential is steady in the body frame. Thus at a point fixed in the earth fr
 C_p = \frac{p - p_\infty}{\frac{1}{2} \rho V_\infty^2} = \frac{\|\mathbf{V}_k(\mathbf{x})\|^2 - \|\mathbf{V}_{\text{surf}}\|^2}{V_\infty^2}.
 ```
 
-Without rates $\|\mathbf{V}_k\| = V_\infty$ and the two forms are the same. The solver keeps the first form in that case, so results without rates do not change. The kinematic term $\|\mathbf{V}_k\|^2 / V_\infty^2 - 1$ does not depend on the doublets, so the pressure Kutta Jacobian does not change; the pressure Kutta sets the jump of the full $C_p$ above to zero. The Morino batch path, the single-condition path, the pressure Kutta and the viscous strip coupling use this $C_p$, on the CPU and on the GPU. In ground effect the same quasi-steady formula applies; the model does not include the change of height and attitude in time.
+Without rates $\|\mathbf{V}_k\| = V_\infty$ and the two forms are the same. The solver keeps the first form in that case, so results without rates do not change. The kinematic term $\|\mathbf{V}_k\|^2 / V_\infty^2 - 1$ does not depend on the doublets. The pressure Kutta Jacobian keeps its form. The pressure equation uses this full $C_p$ with the reconstructed edge velocity. The Morino batch path, the single-condition path, the pressure Kutta and the viscous strip coupling use this $C_p$, on the CPU and on the GPU. In ground effect the same quasi-steady formula applies; the model does not include the change of height and attitude in time.
 
 Check (`tests/test_panel3d_rotation_pressure.py`): a sphere of radius $a$ flies a circle with the pitch rate $q$ (or the yaw rate $r$) about its centre. In the earth frame the flow is the flow of a translating sphere whose velocity turns, so the only force is the added-mass force $-m_a\, d\mathbf{U}/dt$. Here $m_a = \frac{2}{3} \pi \rho a^3$ (half the displaced mass) and the centripetal acceleration is $\|d\mathbf{U}/dt\| = \Omega V_\infty$. With $S_{\text{ref}} = \pi a^2$ the coefficient of the force towards the centre of the turn is $-\frac{4}{3} a \Omega / V_\infty$. A 16 x 32 mesh gives this value to 2.1 %. The former formula $1 - \|\mathbf{V}_{\text{surf}}\|^2 / V_\infty^2$ gave about three times this value ($-4 a \Omega / V_\infty$).
 

@@ -261,9 +261,55 @@ def test_pressure_kutta_closure():
     result = _solve(settings=_settings(panel_kutta="pressure"))
     assert result.converged
     assert np.max(np.abs(result.details["trailing_edge_pressure_jump"])) < 1e-8
+    panel = result.details["panel_result"]
+    mesh = result.details["mesh"]
+    solver = PanelSolver(mesh)
+    cond = result.condition
+    # Rebuild the ordinary velocity with the local incidence correction.
+    from ventorum.panel3d.post import compute_surface_velocity_and_cp, surface_gradient
+
+    up, lo = mesh.wake_edges[:, :2].T
+    onset = solver._condition_velocity(cond, solver._full_geom.centroid)
+    grad = surface_gradient(solver._grad_op, np.tile(panel.mu, 2))
+    d = result.details["delta"][-len(up):]
+    ua = np.array([-np.sin(cond.alpha), 0.0, np.cos(cond.alpha)])
+    pair = np.column_stack([up, lo])
+    velocity, cp = compute_surface_velocity_and_cp(
+        onset[pair] - cond.V_inf * d[:, None, None] * ua, solver._full_geom.normal[pair], grad[pair], cond.V_inf,
+    )
+    jump = np.max(np.abs(cp[:, 0] - cp[:, 1]))
+    assert jump > 1e-6
+    assert panel.kutta_panel_residual == pytest.approx(jump, rel=1e-12, abs=1e-12)
+    assert np.max(np.abs(velocity - panel.velocity[pair])) > 1e-6
+    assert panel.trust_note in result.details["notes"]
+    assert panel.trust_note in result.totals.trust.warnings
     # Defect-corrected polar (see test_cl_matches_polar).
     np.testing.assert_allclose(result.spanwise[0].Cl,
                                _defect_corrected(result, LinearAirfoil(a0=5.0)), atol=1e-10, rtol=0)
+
+
+def test_viscous_pressure_refusal():
+    """A zero iteration budget cannot close the pressure at incidence."""
+    from ventorum.core.errors import ValidityError
+
+    settings = _settings(panel_kutta="pressure")
+    with pytest.warns(RuntimeWarning, match="Pressure Kutta"), pytest.raises(ValidityError, match="No closed pressure"):
+        _solve(settings=settings, max_iter=0)
+    with pytest.warns(RuntimeWarning, match="Pressure Kutta"):
+        first, second = _solve(settings=settings, max_iter=0, conditions=[_condition(4), _condition(0)])
+    assert not first.converged and first.details["panel_result"].kutta_error
+    assert np.isnan(first.totals.CL) and first.totals.trust.rating == "UNRELIABLE"
+    assert second.details["panel_result"].kutta_error is None
+    assert np.isfinite(second.totals.CL)
+
+
+def test_viscous_pressure_requires_a_common_edge(monkeypatch):
+    from ventorum.core.errors import ValidityError
+    from ventorum.panel3d import kutta
+
+    monkeypatch.setattr(kutta, "_edge_gradient", lambda *args: None)
+    with pytest.warns(RuntimeWarning, match="Pressure Kutta"), pytest.raises(ValidityError, match="common edge"):
+        _solve(settings=_settings(panel_kutta="pressure"))
 
 
 def test_sweep_reuses_one_factorization(monkeypatch):
@@ -310,19 +356,25 @@ def test_negative_sweep_starts_from_nearest_positive(monkeypatch):
     np.testing.assert_array_equal(initial[conds[-1].alpha], results[0].details["delta"][3:])
 
 
-def test_stall_branch():
+@pytest.mark.parametrize("kutta", ["morino", "pressure"])
+def test_stall_branch(kutta):
     angles = np.radians(np.arange(-20.0, 41.0))
     cl = np.where(angles <= np.radians(12), 6.3 * angles,
                   np.where(angles >= np.radians(13), 0.5,
                            6.3 * np.radians(12) + (0.5 - 6.3 * np.radians(12))
                            * (np.degrees(angles) - 12)))
     polar = TabulatedAirfoil(alpha=angles, Cl_data=cl, Cd_data=np.full_like(cl, 0.01))
-    result = _solve(polar, conditions=_condition(16), settings=_settings(n_panels=2))
+    result = _solve(polar, conditions=_condition(16), settings=_settings(n_panels=2, panel_kutta=kutta))
     assert result.converged
     assert result.details["post_stall"]
     assert result.details["branch_search_runs"] == 2
     for branch in result.details.get("branches", [result]):
         assert branch.converged
+        if kutta == "pressure":
+            panel = branch.details["panel_result"]
+            assert panel.kutta_residual < 1e-8
+            assert panel.trust_note in branch.details["notes"]
+            assert panel.trust_note in branch.totals.trust.warnings
         assert branch.totals.e == pytest.approx(
             branch.totals.CL**2 / (np.pi * branch.totals.AR * branch.totals.CDi))
         # Defect-corrected polar (see test_cl_matches_polar).

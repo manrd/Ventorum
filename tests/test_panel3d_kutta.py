@@ -232,6 +232,10 @@ def test_symmetric_alpha_zero_matches_morino():
     """Verify pressure equals Morino to 1e-10 on a symmetric wing at alpha 0."""
     surf = _rectangular_wing_surface()
     coords = _naca0012_coordinates(61)
+    # The square-root floor lifts the single shared nose point [m].
+    # Put it on the symmetry plane for this identity only.
+    coords[len(coords) // 2, 1] = 0.0
+    np.testing.assert_array_equal(coords[:, 1], -coords[::-1, 1])
     mesh = mesh_lifting_surface(surf, coords, n_chord=8, n_span=8)
     cond = FlightCondition(V_inf=50.0, alpha=0.0)
 
@@ -244,6 +248,40 @@ def test_symmetric_alpha_zero_matches_morino():
     assert abs(res.CL - res_morino.CL) < 1e-10
     assert np.max(np.abs(res.cp - res_morino.cp)) < 1e-10
     assert np.max(np.abs(res.mu - res_morino.mu)) < 1e-10
+
+
+def test_alpha_zero_with_the_original_leading_edge_offset():
+    """Check the zero-step fit on the original, slightly asymmetric mesh."""
+    surf = _rectangular_wing_surface()
+    coords = _naca0012_coordinates(61)
+    assert coords[len(coords) // 2, 1] > 0.0
+    mesh = mesh_lifting_surface(surf, coords, n_chord=8, n_span=8)
+    cond = FlightCondition(V_inf=50.0, alpha=0.0)
+    solver = PanelSolver(mesh, far_ratio=np.inf, kutta="morino")
+    morino = solver.solve(cond)
+    result = PanelSolver(mesh, far_ratio=np.inf, kutta="pressure").solve(cond)
+    assert result.kutta_converged and result.kutta_iters == 0
+    np.testing.assert_allclose(result.mu, morino.mu, atol=1e-10, rtol=0)
+    assert result.kutta_panel_residual == pytest.approx(morino.kutta_residual, abs=1e-12)
+
+    # At zero correction the two extrapolated potential increments
+    # must agree. The edge runs along y. The centroid-to-edge vectors
+    # are transverse, so the other side fixes the transverse speed.
+    up, lo, a, b = mesh.wake_edges.T
+    vel = morino.velocity.copy()
+    for u, l, i, j in zip(up, lo, a, b):
+        target, other = (u, l) if abs(vel[u, 1]) <= abs(vel[l, 1]) else (l, u)
+        mid = (mesh.nodes[i] + mesh.nodes[j]) / 2
+        r = mid - solver.centroids[target]
+        s = mid - solver.centroids[other]
+        increment = cond.V_inf * s[0] - vel[other] @ s
+        transverse = cond.V_inf * r[0] - increment
+        vel[target] += (transverse - vel[target] @ r) * r / (r @ r)
+    cp = 1.0 - np.sum(vel**2, axis=1) / cond.V_inf**2
+    cl = -np.sum(cp * solver.areas * solver.normals[:, 2]) / solver.S_ref
+    assert abs(result.CL - cl) < 1e-10
+    assert np.max(np.abs(result.cp - cp)) < 1e-10
+    assert np.max(np.abs(result.cp - morino.cp)) > 1e-10
 
 
 def test_pressure_kutta_half_mesh():

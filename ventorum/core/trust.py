@@ -2298,6 +2298,23 @@ def lattice_spanwise_stats(lattice: VortexLattice | None, spanwise_list: Sequenc
 _ONSET_NAMES = ("u", "v", "w", "p", "q", "r")
 
 
+def _pressure_kutta_note_score(notes, score, penalties):
+    """Lower the rating one band for a reverse-flow note from a panel solve.
+
+    Use the lower limit of the next band on the existing score scale [-].
+    Keep an UNRELIABLE rating. Count the warning once per condition.
+    """
+    from ventorum.panel3d.solver import _ReverseFlowNote
+
+    if any(isinstance(note, _ReverseFlowNote) for note in notes):
+        for limit, lower in ((RATING_SCORE_HIGH, RATING_SCORE_MODERATE),
+                             (RATING_SCORE_MODERATE, RATING_SCORE_LOW), (RATING_SCORE_LOW, 0.0)):
+            if score >= limit:
+                penalties["pressure_kutta_reverse_flow"] = score - lower
+                return lower
+    return score
+
+
 def morino_kutta_note(kutta_residual: float | None = None) -> str:
     """Return the trust note of a 3D panel result with the Morino Kutta condition.
 
@@ -3202,6 +3219,8 @@ def _evaluate_aerodynamic_trust_case(
 
     # Composite score: the error-model score with the envelope rules as caps ------------------
     score = min(model_score, cap_score)
+    if notes and solver in ("panel3d", "3dp"):
+        score = _pressure_kutta_note_score(notes, score, penalties)
     if score >= RATING_SCORE_HIGH:
         rating = "HIGH"
     elif score >= RATING_SCORE_MODERATE:

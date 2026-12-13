@@ -2243,7 +2243,9 @@ class _PanelCoupling:
     The onset change is the linear transpiration equivalent of an angle
     reduction (Lighthill 1958). Source and doublet responses use the Morino
     system (Katz and Plotkin 2001). Wake shifts enforce the pressure Kutta
-    condition of Kinnas and Hsin (1992). All angles are in rad.
+    condition of Kinnas and Hsin (1992). Use Ventorum's 3D extension of
+    the edge potential of Bose (1994) and its side selection. All angles
+    are in rad.
     """
 
     def __init__(self, polars, max_iter, tol, relaxation):
@@ -2428,10 +2430,11 @@ class _PanelCoupling:
 
     def evaluate(self, solver, cfg, condition):
         """Solve one condition with analytic Cp and strip-lift Jacobians."""
+        from ventorum.panel3d.kutta import _edge_gradient
         from ventorum.panel3d.post import (
             compute_surface_velocity_and_cp, integrate_forces_and_moments, surface_gradient,
         )
-        from ventorum.panel3d.solver import PanelResult
+        from ventorum.panel3d.solver import PanelResult, _pressure_diagnostics
         from ventorum.solvers.panel3d import _panel_section_lines
 
         ns = len(self.maps)
@@ -2473,8 +2476,25 @@ class _PanelCoupling:
                 return values
         response = np.column_stack([g, z])
         response_full = np.column_stack([gf, zf])
-        dv = -surface_gradient(solver._grad_op, response_full)
         normal = solver._full_geom.normal
+        onset = solver._condition_velocity(condition, solver._full_geom.centroid)
+        grad0 = surface_gradient(solver._grad_op, mu_full0)
+        grad_response = surface_gradient(solver._grad_op, response_full)
+        edge = None
+        if solver.kutta == "pressure":
+            morino, _ = compute_surface_velocity_and_cp(onset, normal, grad0, speed, rated)
+            edge = _edge_gradient(
+                solver._full_mesh, solver._full_geom, cfg.full_wake, expand(np.arange(len(up))),
+                morino, onset, rated,
+            )
+            if edge is None:
+                return solver._pressure_refusal(condition)
+            # The angle columns change the doublets but have no direct
+            # wake jump. Only the last columns carry a unit wake shift.
+            edge.apply(grad0, np.zeros(len(up)))
+            edge.apply(grad_response, np.eye(len(up), response.shape[1], k=ns))
+        velocity0, _ = compute_surface_velocity_and_cp(onset, normal, grad0, speed, rated)
+        dv = np.negative(grad_response, out=grad_response)
         owners = np.tile(self.owner, 2) if solver.mesh.half else self.owner
         if self.lateral or rated:
             onset_delta = -speed * response_direction[owners]
@@ -2498,11 +2518,7 @@ class _PanelCoupling:
             weights = -solver.areas * (solver.normals @ lift_axis)
             source_rate = speed * (solver.normals @ ua)
         dv[np.arange(len(owners)), :, owners] += tangential
-        onset = solver._condition_velocity(condition, solver._full_geom.centroid)
-        velocity0, _ = compute_surface_velocity_and_cp(
-            onset, normal, surface_gradient(solver._grad_op, mu_full0), speed,
-        )
-        onset_sq = np.sum(onset**2, axis=1) if has_rates(condition) else None
+        onset_sq = np.sum(onset**2, axis=1) if rated else None
         ground = None if cfg.ground is None else GroundPlane(*cfg.ground)
         polars, uses_height, h_over_c = self.resolver.resolve(
             self.lattice, self.strips, condition, ground, speed=strip_speed,
@@ -2572,8 +2588,15 @@ class _PanelCoupling:
                 condition, solver.S_ref, solver.b_ref, solver.c_ref, solver.ref_point,
             )
             wake = muf[cfg.full_wake.wake_up] - muf[cfg.full_wake.wake_lo]
-            if solver.kutta == "pressure":
+            diagnostics = {}
+            if edge is not None:
                 wake += expand(state["x"][ns:])
+                # Keep the incidence change and the original kinematic
+                # term when measuring the ordinary panel-gradient jump.
+                plain = surface_gradient(solver._grad_op, muf)
+                plain -= tangential * state["x"][owners, None]
+                _, panel_cp = compute_surface_velocity_and_cp(onset, normal, plain, speed, rated)
+                diagnostics = _pressure_diagnostics(edge, panel_cp, state["velocity"])
             sigma = solver._unit_sigma @ coeffs + source_rate * state["x"][:ns][self.owner]
             # Trefftz drag, yawing moment (stability axes) and side force (wind
             # axes) of the coupled wake, with the rules of the inviscid solve.
@@ -2587,6 +2610,7 @@ class _PanelCoupling:
                 kutta_iters=state.get("primary_iterations", len(state["hist"]) - 1),
                 kutta_residual=float(np.max(np.abs(state["jump"]))), kutta_converged=state["converged"],
                 mu_w=wake[:len(cfg.wake.wake_up)],
+                **diagnostics,
             )
 
         def branch_seed(state, sign):
@@ -2629,6 +2653,10 @@ class _PanelCoupling:
         primary["recovery_residual_histories"] = recovery_histories
         primary["primary_iterations"] = used
         primary["factorized"] = factorized
+        if edge is not None:
+            residual = float(np.max(np.abs(primary["jump"])))
+            if not residual < 1e-8:
+                return solver._pressure_refusal(condition, used, residual)
         primary["panel"] = panel_result(primary)
         branches = []
         branch_runs = 0
@@ -2661,6 +2689,9 @@ class _PanelCoupling:
         """Add polar drag, the lumped moment correction, and branch reports."""
         from ventorum.solvers.panel3d import _max_onset_speed, _spanwise_results_batch
 
+        if result.details["panel_result"].kutta_error:
+            result.solver_type = "viscous_panel3d"
+            return
         primary, branches, polars, offset, heights, branch_runs, fallback = self.states[id(result.condition)]
         for note in fallback:
             if note not in result.details["notes"]:
@@ -2781,6 +2812,9 @@ class _PanelCoupling:
             sw = _spanwise_results_batch(solver, [panel], [result.condition], geometry.strip_maps, geometry.geom_meta)[0]
             details = {**result.details, "panel_result": panel, "cp": panel.cp, "panel_cp": panel.cp,
                        "notes": list(result.details["notes"])}
+            if panel.trust_note:
+                notes = details["notes"]
+                notes[notes.index(primary["panel"].trust_note)] = panel.trust_note
             branch_results.append(finish(dataclasses.replace(result, totals=totals, spanwise=sw, details=details), branch))
         finish(result, primary)
         if branch_results:

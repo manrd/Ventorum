@@ -8,12 +8,13 @@ import numpy as np
 import pytest
 
 from ventorum.airfoil import airfoil
-from ventorum.core.datatypes import FlightCondition, LiftingSurface, WingSection
+from ventorum.core.datatypes import FlightCondition, LiftingSurface, SolverSettings, WingSection
 from ventorum.core.errors import ValidityError
 from ventorum.panel3d.kutta import _edge_gradient, _iterate_pressure, _surface_cp
 from ventorum.panel3d.mesh import mesh_lifting_surface
 from ventorum.panel3d.post import compute_surface_velocity_and_cp, surface_gradient
 from ventorum.panel3d.solver import PanelSolver
+from ventorum.solvers.factory import make_solver
 
 
 @pytest.fixture(scope="module", params=[0.6, None], ids=["ground", "free"])
@@ -33,10 +34,11 @@ def wing_case(request):
     result = solver.solve(cond)
     assert solver.factorization_count == 1
     assert solver._pressure_solve_count == 1
-    return mesh, cond, kwargs, result
+    return solver, cond, kwargs, result
 
 
-def _check_closure(mesh, cond, result):
+def _check_closure(solver, cond, result):
+    mesh = solver.mesh
     up, lo = mesh.wake_edges[:, :2].T
     assert result.kutta_converged
     jump = np.max(np.abs(result.cp[up] - result.cp[lo]))
@@ -44,12 +46,24 @@ def _check_closure(mesh, cond, result):
     assert result.kutta_residual == pytest.approx(jump, abs=1e-13)
     cp = 1.0 - np.sum(result.velocity**2, axis=1) / cond.V_inf**2
     np.testing.assert_allclose(result.cp, cp, atol=1e-13, rtol=1e-13)
+    # Recompute the ordinary gradient from the corrected doublets. Both
+    # fixtures have symmetric flow. The returned Cp uses the edge fit.
+    onset = solver._condition_velocity(cond, solver._full_geom.centroid)
+    _, plain = _surface_cp(
+        solver._grad_op, np.tile(result.mu, 2), onset, solver._full_geom.normal, cond.V_inf,
+    )
+    panel_jump = np.max(np.abs(plain[up] - plain[lo]))
+    assert panel_jump > 1e-2
+    assert result.kutta_panel_residual == pytest.approx(panel_jump, rel=1e-12, abs=1e-12)
+    assert f"{panel_jump:.6g}" in result.trust_note
+    assert "panel gradient" in result.trust_note
+    assert "edge potential" in result.trust_note
+    assert not result.reverse_flow_strips
     if cond.h is None:
-        # The original pressure solve on this mesh takes three steps.
-        assert result.kutta_iters == 3
-        assert result.CL == pytest.approx(0.5129460240907852, abs=1e-6)
-        assert result.cp.min() == pytest.approx(-1.3294415488314457, abs=1e-6)
-        assert not result.trust_note
+        # The common edge replaces the independent gradients in free air too.
+        assert result.kutta_iters == 4
+        assert result.CL == pytest.approx(0.5191648890701123, abs=1e-6)
+        assert result.cp.min() == pytest.approx(-1.7833941487193954, abs=1e-6)
     else:
         # The failed iteration gave a large circulation spike on the last strip.
         assert abs(result.mu_w[-1]) < abs(result.mu_w[-2])
@@ -58,18 +72,43 @@ def _check_closure(mesh, cond, result):
 
 
 def test_cpu_pressure_closure(wing_case):
-    mesh, cond, _, ref = wing_case
-    _check_closure(mesh, cond, ref)
+    solver, cond, _, ref = wing_case
+    mesh = solver.mesh
+    _check_closure(solver, cond, ref)
+    # Extrapolate the returned gradients to the actual shedding edge [m].
+    up, lo, a, b = mesh.wake_edges.T
+    mid = (mesh.nodes[a] + mesh.nodes[b]) / 2.0
+    centers = mesh.nodes[mesh.panels].mean(axis=1)
+    onset = cond.V_inf * np.array([np.cos(cond.alpha), 0.0, np.sin(cond.alpha)])
+    grad = onset - ref.velocity
+    at_edge = ref.mu[up] + np.sum(grad[up] * (mid - centers[up]), axis=1)
+    at_edge -= ref.mu[lo] + np.sum(grad[lo] * (mid - centers[lo]), axis=1)
+    np.testing.assert_allclose(at_edge, ref.mu_w, atol=1e-12, rtol=1e-12)
+
+
+def test_panel_gradient_reference(wing_case):
+    """Keep the former controls for the independent-gradient equations."""
+    from ventorum.panel3d.kutta import solve_pressure_kutta
+    from ventorum.panel3d.post import integrate_forces_and_moments
+
+    solver, cond, _, result = wing_case
+    cfg = next(iter(solver._configs.values()))
+    _, z, up, lo, _ = cfg.pressure_wake["sym"]
+    mu = solver._reconstruct_full_mu(cfg.unit_mu, solver._condition_coeffs(cond))
+    geom = solver._full_geom
+    onset = solver._condition_velocity(cond, geom.centroid)
+    raw = solve_pressure_kutta(mu, z, solver._grad_op, up, lo, geom.normal, onset, cond.V_inf)
     if cond.h is not None:
-        # Extrapolate the returned gradients to the actual shedding edge [m].
-        up, lo, a, b = mesh.wake_edges.T
-        mid = (mesh.nodes[a] + mesh.nodes[b]) / 2.0
-        centers = mesh.nodes[mesh.panels].mean(axis=1)
-        onset = cond.V_inf * np.array([np.cos(cond.alpha), 0.0, np.sin(cond.alpha)])
-        grad = onset - ref.velocity
-        at_edge = ref.mu[up] + np.sum(grad[up] * (mid - centers[up]), axis=1)
-        at_edge -= ref.mu[lo] + np.sum(grad[lo] * (mid - centers[lo]), axis=1)
-        np.testing.assert_allclose(at_edge, ref.mu_w, atol=1e-12, rtol=1e-12)
+        assert not raw.converged and raw.residual > 1e-6
+        return
+    _, cp = _surface_cp(solver._grad_op, raw.mu_full, onset, geom.normal, cond.V_inf)
+    loads = integrate_forces_and_moments(
+        cp, geom.area, geom.normal, solver._moment_points, cond, solver.S_ref, solver.b_ref, solver.c_ref,
+    )
+    assert raw.converged and raw.n_iters == 3
+    assert loads["CL"] == pytest.approx(0.5129460240907852, abs=1e-6)
+    assert cp.min() == pytest.approx(-1.3294415488314457, abs=1e-6)
+    assert abs(result.CL - loads["CL"]) > 1e-6
 
 
 def _need_cuda():
@@ -84,24 +123,26 @@ def _need_cuda():
 @pytest.mark.gpu
 def test_selected_gpu_float64_pressure_closure(wing_case):
     _need_cuda()
-    mesh, cond, kwargs, _ = wing_case
-    default = PanelSolver(mesh, backend="gpu", dtype="float64", **kwargs).solve(cond)
-    _check_closure(mesh, cond, default)
+    cpu, cond, kwargs, _ = wing_case
+    solver = PanelSolver(cpu.mesh, backend="gpu", dtype="float64", **kwargs)
+    _check_closure(solver, cond, solver.solve(cond))
 
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("dtype,tol", [pytest.param("float64", 1e-12, marks=pytest.mark.slow), ("float32", 1e-5)])
 def test_gpu_pressure_closure(wing_case, dtype, tol, monkeypatch):
     gpu = _need_cuda()
-    mesh, cond, kwargs, ref = wing_case
+    cpu, cond, kwargs, ref = wing_case
+    mesh = cpu.mesh
     if dtype == "float64":
         # Compare like assembly formulas at the round-off bound.
         monkeypatch.setattr(gpu, "kernel_backend", lambda family: "torch")
-        ref = PanelSolver(mesh, backend="numpy", **kwargs).solve(cond)
-        _check_closure(mesh, cond, ref)
+        reference = PanelSolver(mesh, backend="numpy", **kwargs)
+        ref = reference.solve(cond)
+        _check_closure(reference, cond, ref)
     solver = PanelSolver(mesh, backend="gpu", dtype=dtype, **kwargs)
     result = solver.solve(cond)
-    _check_closure(mesh, cond, result)
+    _check_closure(solver, cond, result)
     for name in ("CL", "Cm", "CD_pressure", "CDi_trefftz", "cp", "velocity", "mu", "mu_w"):
         expected = getattr(ref, name)
         error = np.max(np.abs(getattr(result, name) - expected))
@@ -150,7 +191,7 @@ def test_pressure_sensitivity_with_ground_images(auxiliary):
     np.testing.assert_allclose(jac, fd, atol=1e-12, rtol=1e-12)
 
 
-def test_edge_retry_stops_when_no_step_can_reduce_the_jump():
+def test_edge_iteration_stops_when_no_step_can_reduce_the_jump():
     """A stalled auxiliary solve must not take a rejected step."""
     from scipy.sparse import csr_matrix
 
@@ -172,33 +213,163 @@ def test_edge_retry_stops_when_no_step_can_reduce_the_jump():
     np.testing.assert_array_equal(state.delta, [0.0])
 
 
+def test_edge_iteration_resolves_a_small_initial_outflow():
+    """A transverse speed of 0.005 m/s needs more than five halvings."""
+    from scipy.sparse import csr_matrix
+
+    from ventorum.panel3d.kutta import _EdgeGradient
+
+    pair = np.array([[0, 1]])
+    offsets = np.array([[[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])
+    edge = _EdgeGradient(pair, offsets, offsets, pair[:, 0], offsets[:, 0], np.array([0]))
+    normals = np.array([[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]])
+    onset = np.array([[0.005, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    state = _iterate_pressure(
+        np.zeros(2), np.zeros((2, 1)), csr_matrix((6, 2)), pair[:, 0], pair[:, 1],
+        normals, onset, 1.0, False, edge=edge,
+    )
+    assert state.converged and state.residual < 1e-6
+    assert state.delta[0] == pytest.approx(-0.995, abs=1e-6)
+
+
+def test_pressure_without_a_wake():
+    """A closed body has no pressure equation or outflow test."""
+    from ventorum.panel3d.mesh import PanelMesh
+    from ventorum.reference.analytic3d import sphere_quad_mesh
+
+    nodes, panels = sphere_quad_mesh(1.0, 6, 8)
+    mesh = PanelMesh(nodes=nodes, panels=panels, component=np.zeros(len(panels), dtype=int),
+                     kind=np.full(len(panels), "surface"), wake_edges=np.empty((0, 4), dtype=int))
+    result = PanelSolver(mesh, kutta="pressure").solve(FlightCondition(V_inf=30.0, alpha=0.05))
+    assert result.kutta_converged and result.kutta_iters == 0
+    assert not result.reverse_flow_strips and result.kutta_panel_residual is None
+    assert not result.trust_note
+
+
 @pytest.fixture
-def retry(monkeypatch):
-    """Exercise the retry on small meshes that normally converge on the first pass."""
+def wing():
+    """Return a rectangular wing of semi-span 4 m and chord 1 m."""
+    return LiftingSurface(
+        semi_span=4.0, sections=[WingSection(y, 1.0, shape="0012") for y in (0.0, 1.0)],
+    )
+
+
+def test_morino_has_no_pressure_note(wing):
+    mesh = mesh_lifting_surface(wing, airfoil("0012").coords, n_chord=6, n_span=4, half=True)
+    result = PanelSolver(mesh).solve(FlightCondition(V_inf=30.0, alpha=0.05))
+    assert not result.trust_note
+    assert result.kutta_panel_residual is None
+
+
+def test_reverse_flow_keeps_the_closed_root(wing):
+    """A reversed onset gives a root and a warning for both halves."""
+    mesh = mesh_lifting_surface(wing, airfoil("0012").coords, n_chord=6, n_span=4, half=True)
+    solver = PanelSolver(mesh, kutta="pressure")
+    result = solver.solve(FlightCondition(V_inf=30.0, alpha=np.pi))
+    assert result.kutta_converged and result.kutta_residual < 1e-6
+    assert result.reverse_flow_strips == tuple(range(8))
+    assert "reverse flow" in result.trust_note
+    assert "0, 1, 2, 3, 4, 5, 6, 7" in result.trust_note
+
+
+def test_swept_wing_reports_the_reverse_tip_strips():
+    """Check transverse outflow on a swept wing at 0.6 m above the ground."""
+    wing = LiftingSurface(
+        semi_span=4.0, sweep_le=np.radians(30.0),
+        sections=[WingSection(y, 1.0, shape="2412") for y in (0.0, 1.0)],
+    )
+    coords = airfoil("2412").coords
+    mesh = mesh_lifting_surface(wing, [coords, coords], n_chord=20, n_span=40, half=True)
+    cond = FlightCondition(V_inf=30.0, alpha=np.radians(8.0), h=0.6)
+    result = PanelSolver(mesh, kutta="pressure", backend="numba").solve(cond)
+    assert result.kutta_converged and result.kutta_residual < 1e-6
+    assert result.reverse_flow_strips == (38, 39, 78, 79)
+    assert "38, 39, 78, 79" in result.trust_note
+    assert np.isfinite(result.CL)
+
+
+def test_reverse_flow_lowers_only_the_affected_rating(wing, monkeypatch):
+    """Compare the same loads with and without a reverse strip on the left."""
+    from ventorum.panel3d.kutta import _EdgeGradient
+
+    cond = FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
+    settings = SolverSettings(n_panels=10, n_chord=16, panel_backend="numba",
+                              panel_cache=False, panel_kutta="pressure")
+    solver = make_solver("panel3d")
+    clear = solver.solve(wing, cond, settings)
+    monkeypatch.setattr(_EdgeGradient, "reverse_strips", lambda self, velocity: (19,))
+    warned = solver.solve(wing, cond, settings)
+    panel = warned.details["panel_result"]
+    assert warned.converged and panel.kutta_converged
+    assert panel.reverse_flow_strips == (19,)
+    assert panel.kutta_panel_residual > panel.kutta_residual
+    assert panel.trust_note in warned.totals.trust.warnings
+    assert "19" in panel.trust_note
+    assert warned.totals.trust.score < clear.totals.trust.score
+    assert warned.totals.trust.rating != clear.totals.trust.rating
+    assert warned.totals.CL == clear.totals.CL
+    from ventorum.core.trust import TRUST_RATING_ORDER
+
+    before = TRUST_RATING_ORDER.index(clear.totals.trust.rating)
+    assert warned.totals.trust.rating == TRUST_RATING_ORDER[before - 1]
+
+
+@pytest.mark.parametrize("bank", [False, True])
+def test_pressure_batch_records_only_the_failed_condition(wing, monkeypatch, bank):
+    """Preserve order and the other roots, also on a full-mesh fallback."""
     from ventorum.panel3d import solver as module
 
     primary = module.solve_pressure_kutta
 
     def failed(*args, **kwargs):
-        return replace(primary(*args, **kwargs), converged=False)
+        state = primary(*args, **kwargs)
+        if args[7] == 31.0:
+            return replace(state, converged=False, residual=0.125, n_iters=2)
+        return state
 
     monkeypatch.setattr(module, "solve_pressure_kutta", failed)
-    return LiftingSurface(semi_span=4.0, sections=[WingSection(y, 1.0) for y in (0.0, 1.0)])
+    mesh = mesh_lifting_surface(wing, airfoil("0012").coords, n_chord=6, n_span=4, half=True)
+    solver = PanelSolver(mesh, kutta="pressure")
+    conds = [FlightCondition(V_inf=v, alpha=0.04) for v in (30.0, 31.0, 32.0)]
+    ground = (np.array([0.0, 0.1, np.sqrt(0.99)]), -2.0) if bank else None
+    with pytest.warns(RuntimeWarning, match="Pressure Kutta did not converge"):
+        good, bad, last = solver.solve_conditions(conds, grounds=[None, ground, None])
+    assert good.kutta_converged and last.kutta_converged
+    assert good.kutta_error is None and last.kutta_error is None
+    assert not bad.kutta_converged and bad.condition is conds[1]
+    assert "2 iterations" in bad.kutta_error and "No closed pressure" in bad.trust_note
+    assert bad.kutta_iters == 2 and bad.kutta_residual == 0.125
+    assert np.isnan(bad.CL) and np.isnan(bad.cp).all() and np.isnan(bad.mu_w).all()
+    assert bad.cp.shape == good.cp.shape and bad.mu_w.shape == good.mu_w.shape
+    np.testing.assert_array_equal(last.cp, solver.solve(conds[2]).cp)
+    if not bank:
+        settings = SolverSettings(n_panels=4, n_chord=6, panel_backend="numpy",
+                                  panel_cache=False, panel_kutta="pressure")
+        with pytest.warns(RuntimeWarning, match="Pressure Kutta"):
+            batch = make_solver("panel3d").solve(wing, conds, settings)
+        assert [r.converged for r in batch] == [True, False, True]
+        assert batch[1].details["panel_result"].kutta_error == bad.kutta_error
+        assert batch[1].totals.trust.rating == "UNRELIABLE"
+        assert np.isfinite(batch[2].totals.CL)
 
 
-def test_no_attached_pressure_solution(retry):
-    """A reversed flow at a failed pressure closure cannot give a usable result."""
-    mesh = mesh_lifting_surface(retry, airfoil("0012").coords, n_chord=6, n_span=4, half=True)
+def test_no_attached_pressure_solution(wing, monkeypatch):
+    """A failed pressure closure cannot give a usable result, even with reverse flow."""
+    from ventorum.panel3d import solver as module
+
+    primary = module.solve_pressure_kutta
+    monkeypatch.setattr(module, "solve_pressure_kutta", lambda *a, **kw: replace(primary(*a, **kw), converged=False))
+    mesh = mesh_lifting_surface(wing, airfoil("0012").coords, n_chord=6, n_span=4, half=True)
     solver = PanelSolver(mesh, kutta="pressure")
     with pytest.warns(RuntimeWarning, match="Pressure Kutta"), pytest.raises(ValidityError, match="outflow"):
         solver.solve(FlightCondition(V_inf=30.0, alpha=np.pi))
 
 
-def test_no_common_edge(retry):
+def test_no_common_edge(wing):
     """Do not fit a single edge potential across a solid base."""
     coords = airfoil("2412").coords.copy()
     coords[0, 1], coords[-1, 1] = 0.002, -0.002
-    mesh = mesh_lifting_surface(retry, coords, n_chord=8, n_span=4, half=True, trailing_edge="base")
+    mesh = mesh_lifting_surface(wing, coords, n_chord=8, n_span=4, half=True, trailing_edge="base")
     assert np.any(mesh.kind == "base")
     solver = PanelSolver(mesh, kutta="pressure")
     with pytest.warns(RuntimeWarning, match="Pressure Kutta"), pytest.raises(ValidityError, match="No closed pressure"):
@@ -221,13 +392,13 @@ def test_edge_fit_needs_a_transverse_distance():
 
 @pytest.mark.parametrize("roll", [0.0, 0.2])
 @pytest.mark.parametrize("spacing", [None, "uniform"])
-def test_edge_potential_on_full_and_half_meshes(retry, roll, spacing):
+def test_edge_potential_on_full_and_half_meshes(wing, roll, spacing):
     """Check both parity systems and the pressure of a rotating wing."""
     cond = FlightCondition(V_inf=30.0, alpha=np.radians(-3.0), h=0.6, p=roll, q=0.1)
 
     def solve(half):
         mesh = mesh_lifting_surface(
-            retry, airfoil("0012").coords, n_chord=8, n_span=6, half=half, spacing=spacing,
+            wing, airfoil("0012").coords, n_chord=8, n_span=6, half=half, spacing=spacing,
         )
         solver = PanelSolver(mesh, kutta="pressure", n_wake=2)
         result = solver.solve(cond)

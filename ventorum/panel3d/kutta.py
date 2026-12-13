@@ -4,9 +4,9 @@
 The linear Morino Kutta condition sets each wake strip strength from the
 trailing-edge doublet jump. A thick trailing edge then keeps a pressure jump
 between the upper and lower trailing-edge panels. The pressure Kutta
-condition removes that jump by adjusting the wake strip strengths. The
-adjustment is nonlinear because the surface pressure depends on the square
-of the surface speed.
+condition gives equal pressure for the edge-reconstructed trailing-edge
+velocity by adjusting the wake strip strengths. The adjustment is
+nonlinear because the pressure depends on the square of the surface speed.
 
 The unknowns are the wake strip strength corrections. The residual at each
 trailing-edge panel pair is the pressure jump. The iteration starts from
@@ -20,9 +20,9 @@ step, which is the stronger option. The surface gradient is a linear
 operator (see :func:`ventorum.panel3d.post.build_surface_gradient_operator`),
 so the gradients of all sensitivity columns come from one sparse product.
 
-If the panel gradients do not give a pressure root, PanelSolver retries
-with an auxiliary potential at the shedding edge (Rose, 1994). The retry
-keeps the three-dimensional crossflow and the nonlinear pressure equation.
+PanelSolver uses an auxiliary potential at the shedding edge (Bose, 1994).
+Ventorum extends the construction to three dimensions and selects the
+side to adjust. The fit keeps the velocity along the edge on both sides.
 
 On a half mesh the solver gives the sensitivity of the full-mesh doublets
 to each unknown: for a symmetric flow one correction per right strip that
@@ -39,11 +39,13 @@ Published sources
 * Katz, J. and Plotkin, A., 2001, Low-Speed Aerodynamics, 2nd ed.,
   Cambridge University Press, section 12.4 (the Kutta condition).
 * Maskew, B., 1987, Program VSAERO Theory Document, NASA CR-4023.
-* Rose, N., 1994, Explicit Kutta condition for an unsteady two-dimensional
+* Bose, N., 1994, Explicit Kutta condition for an unsteady two-dimensional
   constant potential panel method, AIAA Journal, 32(5), pp. 1078-1080.
+  DOI 10.2514/3.12097.
 * Chouliaras, S. P., Kaklis, P. D., Kostas, K. V., Ginnis, A. I. and
   Politis, C. G., 2021, An isogeometric boundary element method for 3D
-  lifting flows using T-splines, section 4.2 (tip singularity).
+  lifting flows using T-splines, DOI 10.1016/j.cma.2020.113556
+  (tip singularity, section 4.2 not verified).
 * Golub, G. H. and Van Loan, C. F., 2013, Matrix Computations, 4th ed.,
   Johns Hopkins University Press, section 5.4.1 (numerical rank from the
   singular values; the test of a singular Newton Jacobian).
@@ -202,18 +204,24 @@ class _EdgeGradient:
         defect = delta[self.strip] - (along[:, 0] - along[:, 1])
         grad[self.target] += np.einsum("sj,s...->sj...", self.weight, defect)
 
-    def outflow(self, velocity):
-        """Check flow towards the edge on both sides from the velocity in m/s."""
-        return np.all(np.sum(velocity[self.pair] * self.transverse, axis=2) > 0.0)
+    def reverse_strips(self, velocity):
+        """Return full-wake indices without outflow on both sides (velocity in m/s)."""
+        towards = np.sum(velocity[self.pair] * self.transverse, axis=2)
+        return tuple(np.flatnonzero(np.any(towards <= 0.0, axis=1)).tolist())
+
+    def panel_residual(self, cp):
+        """Return the largest ordinary panel pressure jump [-] on the full wake."""
+        up, lo = self.pair.T
+        return float(np.max(np.abs(cp[up] - cp[lo])))
 
 
 def _edge_gradient(mesh, geom, wake, strip, velocity, onset, rates):
-    """Construct the auxiliary edge potential of Rose (1994) for a 3D wake.
+    """Apply Ventorum's 3D extension of the edge potential of Bose (1994).
 
     Use the full mesh and the Morino velocity and onset in m/s. Keep the
     derivative along the edge on each side. Fit the transverse derivative
-    on the side with the larger attainable Cp. This choice permits a real
-    outgoing speed there even when the crossflow is large. Hold the choice
+    on the side with the larger attainable Cp. Ventorum selects this side
+    to permit a real outgoing speed even with large crossflow. Hold the choice
     fixed for the Newton solve. A base or a repeated panel does not give
     two independent traces at a common edge.
     """
@@ -271,6 +279,8 @@ def solve_pressure_kutta(
     max_iter: int = MAX_ITERATIONS,
     tol: float = TOLERANCE,
     rates: bool = False,
+    *,
+    edge: _EdgeGradient | None = None,
 ) -> PressureKuttaResult:
     """Iterate the wake strengths to zero trailing-edge pressure jump.
 
@@ -280,7 +290,8 @@ def solve_pressure_kutta(
     ``J d = -R`` with the exact Jacobian
     ``J[s, t] = 2 (V_up(s) . g_t,up(s) - V_lo(s) . g_t,lo(s)) / V_inf^2``,
     where ``g_t`` is the surface gradient of column t of *z_full*, then
-    halves the step (at most 5 times) until the largest residual falls.
+    halves the step until the largest residual falls. The edge fit allows
+    ten halvings, as in the viscous coupling. The reference allows five.
 
     Parameters
     ----------
@@ -312,6 +323,10 @@ def solve_pressure_kutta(
         :func:`ventorum.panel3d.post.compute_surface_velocity_and_cp`).
         The term does not depend on the doublets, so the Jacobian does not
         change.
+    edge : _EdgeGradient or None, optional
+        Common edge fit for the field and all sensitivity columns.
+        PanelSolver supplies this fit for each lifting mesh. Without
+        geometry this routine tests the independent panel gradients.
 
     Returns
     -------
@@ -336,7 +351,7 @@ def solve_pressure_kutta(
         )
 
     return _iterate_pressure(
-        mu_f, z_f, grad_op, up_idx, lo_idx, normals_full, v_on, v_inf_f, rates, max_iter, tol,
+        mu_f, z_f, grad_op, up_idx, lo_idx, normals_full, v_on, v_inf_f, rates, max_iter, tol, edge,
     )
 
 
@@ -396,10 +411,12 @@ def _iterate_pressure(
                 lstsq_steps += 1
         n_iters += 1
 
-        # Keep the original search on the first pass. A full step can
-        # cross a stationary point. On the retry require a decrease.
+        # A full step can cross a stationary point. Require a decrease
+        # with the edge fit. Retain the original panel reference search.
         frac_used = 1.0
-        for halve in range(6):
+        # A small transverse speed can require more than five halvings
+        # before the quadratic pressure error decreases.
+        for halve in range(11 if edge is not None else 6):
             frac = 0.5**halve
             trial = mu_f + z_f @ (frac * step)
             _, cp_try = evaluate(trial, delta + frac * step)
@@ -417,7 +434,10 @@ def _iterate_pressure(
         max_res = float(np.max(np.abs(resid)))
         if max_res < tol:
             converged = True
-            break
+            # Resolve small differences in the refined GPU wake response.
+            # Keep a closed root if the next step cannot improve the fit.
+            if edge is None or max_res < 1.0e-10:
+                break
 
     return PressureKuttaResult(
         delta, mu_f, int(n_iters), float(max_res), bool(converged), int(lstsq_steps),

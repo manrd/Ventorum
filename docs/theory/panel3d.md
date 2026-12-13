@@ -116,7 +116,7 @@ $$\mathbf{A} \boldsymbol{\mu} = -\mathbf{B} \boldsymbol{\sigma}$$
 
 ### Pressure Kutta Condition
 
-The Morino condition leaves a pressure jump at a thick trailing edge. The pressure Kutta condition removes it by adjusting the wake strip strengths. The option `kutta="pressure"` in `PanelSolver` selects it. The default `kutta="morino"` keeps the linear result.
+The Morino condition can leave a pressure jump at a thick trailing edge. The option `kutta="pressure"` in `PanelSolver` adjusts the wake strip strengths to give equal pressure for the edge-reconstructed trailing-edge velocity. The default `kutta="morino"` keeps the linear result.
 
 The unknowns are the wake strip strength corrections $\delta_s$. The residual at each trailing-edge panel pair is the pressure jump:
 
@@ -134,13 +134,13 @@ where $\mathbf{D}_{:, t}$ sums the wake doublet influences of strip $t$ (and of 
 
 $$J_{s, t} = \frac{2 \left( \mathbf{V}_{\text{upper}(s)} \cdot \mathbf{g}_{t, \text{upper}(s)} - \mathbf{V}_{\text{lower}(s)} \cdot \mathbf{g}_{t, \text{lower}(s)} \right)}{V_{\infty}^2}$$
 
-The surface gradient is a sparse linear operator (see below), so all columns $\mathbf{g}_t$ come from one sparse product. The solver uses the iterative pressure condition of Kinnas and Hsin (1992). It computes the exact Jacobian at each step. Each solve has a limit of 20 Newton steps with up to five halvings per step. The stopping test is $\max |R_s| < 10^{-6}$.
+One sparse product gives the ordinary gradient of all sensitivity columns. The edge fit below gives the $\mathbf{g}_t$ used in the Jacobian. The solver uses the iterative pressure condition of Kinnas and Hsin (1992). It computes the exact Jacobian at each step. Each solve has a limit of 20 Newton steps with up to ten halvings per step. Each accepted step must reduce $\max |R_s|$. The convergence test is $\max |R_s| < 10^{-6}$. Within the same budget the solver can reduce the residual further to below $10^{-10}$ to resolve small differences in the wake response. It keeps a closed root if no further step improves it.
 
 #### Pressure closure at a wing tip
 
-The crossflow can be large near the end of the trailing edge. Chouliaras, Kaklis, Kostas, Ginnis and Politis (2021, [section 4.2](https://doi.org/10.1016/j.cma.2020.113556)) discuss the tip singularity. The pressure jump contains the difference of two squared crossflow speeds. The two independent panel gradients can give a stationary pressure residual away from zero. A smaller Newton step alone cannot remove this error. Ground images and the change in wake direction can move a strip into this regime.
+The crossflow can be large near the end of the trailing edge. Chouliaras, Kaklis, Kostas, Ginnis and Politis (2021) discuss the tip singularity. The reference to section 4.2 has not been verified. The pressure jump contains the difference of two squared crossflow speeds. The two independent panel gradients can give a stationary pressure residual away from zero. A smaller Newton step alone cannot remove this error. Ground images and the change in wake direction can move a strip into this regime.
 
-The first solve keeps the original panel gradients. If it fails, the solver starts again at the Morino solution and reuses the same factors and sensitivities. The retry uses the auxiliary edge potential of Neil Rose (1994, *Explicit Kutta Condition for an Unsteady Two-Dimensional Constant Potential Panel Method*, AIAA Journal 32, pp. 1078-1080). The following construction extends that idea to three dimensions. It retains the velocity along the edge on each side and solves the full nonlinear pressure condition.
+Every pressure solve starts at Morino and uses an auxiliary edge potential following Neil Bose (1994). This avoids a switch between two discretizations when the flight condition changes. The three-dimensional extension and the choice of side below are Ventorum's own. The construction retains the velocity along the edge on each side and solves the full nonlinear pressure condition.
 
 Let $\mathbf r_i$ point from panel centroid $i$ to the common edge midpoint [m]. The linear estimate of the doublet there is $\mu_i+\mathbf r_i\cdot\mathbf g_i$, where $\mathbf g_i=\nabla_s\mu_i$ [m/s]. The wake strength is $\mu_u-\mu_l+\delta_s$ [m$^2$/s]. Thus the missing jump in the edge estimates is
 
@@ -151,9 +151,11 @@ Let $\mathbf t_i$ be the unit vector in the panel plane, perpendicular to the ed
 $$\mathbf g_i^*=\mathbf g_i+\epsilon_i\,\mathbf t_i\,\frac{e_s}{\mathbf t_i\cdot\mathbf r_i},
 \qquad \epsilon_u=+1,\quad \epsilon_l=-1.$$
 
-The edge estimates now differ by exactly the wake strength. To select the panel, set the transverse speed to zero in Bernoulli's equation on each side. This gives the largest attainable $C_p$ for each fixed along-edge speed. Adjust the side with the larger maximum. It can match the other pressure with a real transverse speed at the initial state. Keep this choice fixed during the retry. For Jacobian column $t$, apply the same formula to the gradients of $\mathbf z_t$ with $\partial\delta_s/\partial\delta_t$ equal to the identity matrix entry. Apply the correction also to the velocities used for the reported pressures and loads.
+The edge estimates now differ by exactly the wake strength. To select the panel, set the transverse speed to zero in Bernoulli's equation on each side at Morino. This gives the largest attainable $C_p$ for each fixed along-edge speed. Adjust the side with the larger maximum. It can match the other pressure with a real transverse speed at the initial state. Keep this choice fixed during Newton iteration. For Jacobian column $t$, apply the same formula to the gradients of $\mathbf z_t$ with $\partial\delta_s/\partial\delta_t$ equal to the identity matrix entry. The viscous strip coupling applies the same fit to the gradients of its incidence columns, with zero direct wake correction. It then adds the tangential onset change. The returned velocities, pressures and integrated loads use the fit.
 
-The retry accepts only a decrease of the maximum pressure jump. Both transverse velocities must point out of the body surface towards the edge. The result gives the total step count, the final pressure residual and a trust note that recommends a mesh check. If the panels have no common edge, the retry is unavailable. If closure fails or the retry gives reverse flow, the solver issues a `RuntimeWarning` and raises `ValidityError`. Failure on a mesh does not prove that the continuous problem has no solution.
+The result gives the maximum absolute jump with this fit in `kutta_residual`. The solver also evaluates the ordinary panel gradients at the corrected doublets. Their maximum absolute pressure jump is `kutta_panel_residual`. It can remain large. The trust note gives this value and recommends a mesh check.
+
+The outflow test checks $\mathbf V_i\cdot\mathbf t_i>0$ on both sides of each full-wake strip. A closed root with reverse flow or stagnation keeps its loads. The trust warning lists the affected zero-based strip indices in `reverse_flow_strips`. The rating falls one level unless it is already UNRELIABLE. If the two panels have no common edge or the pressure equation does not close, the solver refuses the condition. Failure on a mesh does not prove that the continuous problem has no solution.
 
 With symmetry folding the residual uses the strips of the full wake:
 * Symmetric condition on a half mesh: one correction per right strip, which also applies to its mirror strip; the sensitivities come from the symmetric system.
@@ -604,3 +606,5 @@ The solve returns a standard `SolverResult`:
 11. Drela, M., 1989, "XFOIL: An analysis and design system for low Reynolds number airfoils", Lecture Notes in Engineering 54, Springer, pp. 1-12 (trailing-edge gap panel of the two-dimensional method).
 12. Jackson, J. D., 1999, "Classical Electrodynamics", 3rd ed., John Wiley & Sons, Section 4.1 (Cartesian multipole expansion of the far-field influence).
 13. Moller, T. and Trumbore, B., 1997, "Fast, minimum storage ray-triangle intersection", Journal of Graphics Tools, Vol. 2, No. 1, pp. 21-28 (segment-triangle test of the self-intersection check).
+14. Bose, N., 1994, [Explicit Kutta condition for an unsteady two-dimensional constant potential panel method](https://doi.org/10.2514/3.12097), AIAA Journal, Vol. 32, No. 5, pp. 1078-1080.
+15. Chouliaras, S. P., Kaklis, P. D., Kostas, K. V., Ginnis, A. I. and Politis, C. G., 2021, [An Isogeometric Boundary Element Method for 3D lifting flows using T-splines](https://doi.org/10.1016/j.cma.2020.113556), Computer Methods in Applied Mechanics and Engineering, Vol. 373, article 113556 (tip singularity, section 4.2 not verified).
