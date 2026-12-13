@@ -8,8 +8,9 @@ the ``"panel3d"`` family: the NVIDIA Warp kernels of
 :mod:`ventorum.panel3d.kernels_warp` (one thread per target-panel pair) or
 the PyTorch kernels of :mod:`ventorum.panel3d.kernels_torch` (blocks of
 target rows).
-The factorization uses ``torch.linalg.lu_factor`` on the device, and all
-unit onset right-hand sides are solved in one ``lu_solve`` call per system.
+The factorization uses ``torch.linalg.lu_factor`` on the device. Each
+``lu_solve`` call solves all unit onset columns together. In float32,
+the solver reuses the factors for one correction with a float64 residual.
 The influence matrices are assembled in float64 (the on-plane self terms
 need float64 coordinates); the factorization, the solve and the array
 post-processing run in the requested dtype. The solver assembles only the
@@ -668,7 +669,8 @@ def doublet_pair_matvec_device(
     sign : float
         Factor of the second panel set [-] (+1 or -1).
     x : torch.Tensor
-        Doublet strengths with shape (M, K) in m^2/s on the device.
+        Doublet strengths with shape (M, K) or (M,) in m^2/s on the
+        device. K can be any column count.
     device : optional
         CUDA device. None selects the current CUDA device.
     far_ratio : float, default=5.0
@@ -685,7 +687,9 @@ def doublet_pair_matvec_device(
     dev = resolve_device(device)
     n_targets = int(np.asarray(points).shape[0])
     n_sources = int(np.asarray(panels_a).shape[0])
-    need = min(kmod.BLOCK_BYTES, 8 * n_targets * n_sources) + 8 * n_targets * N_ONSETS
+    # The product and the float64 copy of x have K columns each (any K).
+    n_cols = 1 if x.ndim == 1 else int(x.shape[1])
+    need = min(kmod.BLOCK_BYTES, 8 * n_targets * n_sources) + 8 * (n_targets + n_sources) * n_cols
     free = free_device_bytes(dev)
     if need > free:
         raise MemoryError(

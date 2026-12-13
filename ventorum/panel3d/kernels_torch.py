@@ -42,6 +42,8 @@ import math
 
 import numpy as np
 
+from ventorum.panel3d.kernels import _angle_cancellation_ratio
+
 __all__ = [
     "influence_matrices_torch",
     "doublet_pair_matrix_torch",
@@ -189,7 +191,32 @@ def _tri_omega(x, y, z, x0, y0, x1, y1, x2, y2, r0, r1, r2):
     d02 = (x0 - x) * (x2 - x) + (y0 - y) * (y2 - y) + z * z
     d12 = (x1 - x) * (x2 - x) + (y1 - y) * (y2 - y) + z * z
     den = r0 * r1 * r2 + d01 * r2 + d02 * r1 + d12 * r0
-    return 2.0 * torch.atan2(num, den)
+    omega = 2.0 * torch.atan2(num, den)
+    # Regroup at the common corner of the two obtuse angles when the four
+    # terms of den cancel (see ventorum.panel3d.kernels._opposed_angle).
+    ratio = _angle_cancellation_ratio(torch.finfo(den.dtype).eps)
+    cancel = torch.maximum(torch.abs(num), torch.abs(den)) < ratio * (r0 * r1 * r2)
+    p0 = (d01 < 0.0) & (d02 < 0.0) & (d12 >= 0.0)
+    p1 = (d01 < 0.0) & (d12 < 0.0) & (d02 >= 0.0)
+    p2 = (d02 < 0.0) & (d12 < 0.0) & (d01 >= 0.0)
+    use = cancel & (p0 | p1 | p2)
+
+    def pick(v0, v1, v2):
+        return torch.where(p0, v0, torch.where(p1, v1, v2))
+
+    dx = (x0 - x, x1 - x, x2 - x)
+    dy = (y0 - y, y1 - y, y2 - y)
+    ax, bx, cx = pick(*dx), pick(dx[1], dx[2], dx[0]), pick(dx[2], dx[0], dx[1])
+    ay, by, cy = pick(*dy), pick(dy[1], dy[2], dy[0]), pick(dy[2], dy[0], dy[1])
+    ra, rb, rc = pick(r0, r1, r2), pick(r1, r2, r0), pick(r2, r0, r1)
+    inv = 1.0 / torch.where(use, ra, torch.ones_like(ra))
+    ux = ax * inv
+    uy = ay * inv
+    uz = z * inv
+    den_u = ((bx + rb * ux) * (cx + rc * ux)
+             + (by + rb * uy) * (cy + rc * uy)
+             + (z + rb * uz) * (z + rc * uz))
+    return torch.where(use, 2.0 * torch.atan2(num * inv, den_u), omega)
 
 
 def _local(px, py, pz, g: _Geometry):

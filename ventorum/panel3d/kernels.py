@@ -31,6 +31,10 @@ Conventions
   theta / (4 pi) at a corner with the interior angle theta [rad]. The
   self-influence at the own centroid is therefore +1/2, consistent with the
   internal Dirichlet boundary condition.
+* Solid angle: when the four terms of the denominator of van Oosterom and
+  Strackee (1983) cancel (a target near a thin panel), the kernels use an
+  equal regrouped form (see :func:`_opposed_angle`). The Numba, Warp and
+  PyTorch kernels use the same test and the same form.
 * Velocity: the kernels return the gradient of the potential, V = +grad(Phi),
   in m/s per unit singularity strength. This is the convention of the solver
   and its post-processing (the perturbation velocity is +grad of the
@@ -117,6 +121,74 @@ _DEGENERATE_EDGE = 1e-12
 #: coordinate of the panel (a few ulp of the coordinates). Far from the
 #: origin, 1e-12 of a small panel diameter is below the coordinate round-off.
 _CORNER_ULP_FACTOR = 8.0
+#: Relative accuracy target [-] of the solid-angle arguments of van
+#: Oosterom and Strackee (see :func:`_angle_cancellation_ratio`).
+_ANGLE_TOLERANCE = 1.0e-12
+
+
+def _angle_cancellation_ratio(eps: float) -> float:
+    """Return the cancellation threshold of the triangle solid angle [-].
+
+    Each of the four terms of the denominator of van Oosterom and Strackee
+    (1983) has magnitude at most ``r0 r1 r2``. Their rounding scale is
+    about ``4 eps r0 r1 r2``. The kernels regroup the terms when this scale
+    is more than ``1e-12`` of the larger absolute argument of the
+    two-argument arctangent, that is when
+    ``max(|num|, |den|) < ratio * r0 r1 r2``.
+
+    Parameters
+    ----------
+    eps : float
+        Machine epsilon of the kernel arithmetic [-].
+
+    Returns
+    -------
+    float
+        The threshold ratio [-]. It is above 4 for float32, so a float32
+        kernel regroups each triangle with the sign pattern of the
+        regrouped form.
+    """
+    return 4.0 * float(eps) / _ANGLE_TOLERANCE
+
+
+def _opposed_angle(num, z, ax, ay, bx, by, cx, cy, ra, rb, rc):
+    """Return the triangle solid angle with the regrouped denominator [sr].
+
+    The vectors from the target to the corners a, b and c are
+    ``(ax, ay, z)``, ``(bx, by, z)`` and ``(cx, cy, z)`` in m (the common
+    sign of the z component does not change the dot products). Their
+    lengths are ``ra``, ``rb`` and ``rc`` in m, with ``ra > 0``. Divide
+    both arguments of van Oosterom and Strackee (1983) by ``ra``. With
+    ``u = a / ra`` the denominator is ``(b + rb u) . (c + rc u)``. When
+    the angles at the target between a and b and between a and c are
+    obtuse, the sums add nearly opposite vectors before the products, so
+    the large products do not cancel. This form is equal to the original
+    one in exact arithmetic.
+
+    Parameters
+    ----------
+    num : numpy.ndarray
+        Numerator ``a . (b x c)`` in m^3.
+    z : numpy.ndarray
+        Local z coordinate of the target in m.
+    ax, ay, bx, by, cx, cy : numpy.ndarray
+        In-plane components of the corner vectors in m.
+    ra, rb, rc : numpy.ndarray
+        Lengths of the corner vectors in m.
+
+    Returns
+    -------
+    numpy.ndarray
+        Solid angle in steradians.
+    """
+    inv = 1.0 / ra
+    ux = ax * inv
+    uy = ay * inv
+    uz = z * inv
+    den = ((bx + rb * ux) * (cx + rc * ux)
+           + (by + rb * uy) * (cy + rc * uy)
+           + (z + rb * uz) * (z + rc * uz))
+    return 2.0 * np.arctan2(num * inv, den)
 
 
 #: Environment variable of the developer path for float32 kernels. The path
@@ -537,7 +609,26 @@ def _solid_angle_triangles(
         dot12 = dx1 * dx2 + dy1 * dy2 + z_rel**2
 
         den = r0 * r1 * r2 + dot01 * r2 + dot02 * r1 + dot12 * r0
-        return 2.0 * np.arctan2(num, den)
+        omega = 2.0 * np.arctan2(num, den)
+        ratio = _angle_cancellation_ratio(np.finfo(den.dtype).eps)
+        cancel = np.maximum(np.abs(num), np.abs(den)) < ratio * (r0 * r1 * r2)
+        if np.any(cancel):
+            dx = (dx0, dx1, dx2)
+            dy = (dy0, dy1, dy2)
+            rr = (r0, r1, r2)
+            dots = {(0, 1): dot01, (0, 2): dot02, (1, 2): dot12}
+            for a, b, c in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
+                # Corner a is the common corner of the two obtuse angles.
+                use = (cancel & (dots[tuple(sorted((a, b)))] < 0.0)
+                       & (dots[tuple(sorted((a, c)))] < 0.0) & (dots[tuple(sorted((b, c)))] >= 0.0))
+                if np.any(use):
+                    i, j = np.nonzero(use)
+                    omega[i, j] = _opposed_angle(
+                        num[i, j], z_rel[i, j],
+                        dx[a][i, j], dy[a][i, j], dx[b][i, j], dy[b][i, j], dx[c][i, j], dy[c][i, j],
+                        rr[a][i, j], rr[b][i, j], rr[c][i, j],
+                    )
+        return omega
 
     om1 = tri_angle(0, 1, 2)
     # Triangle 2: corners 0, 2, 3 (no contribution if p4 == p3)

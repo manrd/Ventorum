@@ -275,6 +275,80 @@ def test_backend_selector() -> None:
         ref.influence_matrices_backend(points, panels, backend="cuda-please")
 
 
+def _rectangle_potential(x1, x2, y1, y2, z):
+    """Return the doublet potential of the rectangle [x1, x2] x [y1, y2] in the plane z = 0 [-].
+
+    The rectangle is given relative to the projection of the target, in m.
+    The target is at the signed height ``z`` in m above the plane. Each
+    corner term is the solid angle of a right triangle. For a target over
+    the rectangle the four terms have the same sign, so the sum does not
+    cancel. The potential is ``-Omega / (4 pi)``.
+    """
+    def corner(x, y):
+        return np.arctan(x * y / (z * np.sqrt(x * x + y * y + z * z)))
+
+    omega = corner(x2, y2) - corner(x1, y2) - corner(x2, y1) + corner(x1, y1)
+    return -omega / (4.0 * np.pi)
+
+
+def _thin_rectangles(n: int = 200, seed: int = 12345):
+    """Return targets, thin rectangles and their exact doublet potentials.
+
+    The rectangles lie in the plane z = 0 with aspect ratios from 1e1 to
+    1e5. Each target is over its own rectangle at a height of 1e-3 to 10
+    times the half width (both sides). The first four rows are the targets
+    on the axis of one rectangle, with two corner orders.
+
+    Returns
+    -------
+    points : numpy.ndarray
+        Targets with shape (K, 3) in m.
+    panels : numpy.ndarray
+        Panel corners with shape (K, 4, 3) in m.
+    expected : numpy.ndarray
+        Doublet potential of panel k at target k [-].
+    """
+    rng = np.random.default_rng(seed)
+    points, panels, expected = [], [], []
+    a, b = 0.005, 0.3  # Half lengths [m].
+    corners = np.array([[-a, -b, 0.], [a, -b, 0.], [a, b, 0.], [-a, b, 0.]])
+    for quad in (corners, np.roll(corners, 1, axis=0)):
+        for z in (-0.001, 0.001):
+            points.append([0.0, 0.0, z])
+            panels.append(quad)
+            expected.append(_rectangle_potential(-a, a, -b, b, z))
+    for _ in range(n):
+        b = 10.0 ** rng.uniform(-2.0, 0.0)
+        a = b * 10.0 ** rng.uniform(-5.0, -1.0)
+        z = a * 10.0 ** rng.uniform(-3.0, 1.0) * rng.choice([-1.0, 1.0])
+        px, py = a * rng.uniform(-0.9, 0.9), b * rng.uniform(-0.9, 0.9)
+        points.append([px, py, z])
+        panels.append([[-a, -b, 0.], [a, -b, 0.], [a, b, 0.], [-a, b, 0.]])
+        expected.append(_rectangle_potential(-a - px, a - px, -b - py, b - py, z))
+    return np.array(points), np.array(panels), np.array(expected)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "numba"])
+def test_cpu_solid_angle_near_thin_panels(backend: str) -> None:
+    """Keep the doublet potential accurate where the van Oosterom and Strackee terms cancel."""
+    points, panels, expected = _thin_rectangles()
+    kernel = ref.influence_matrices if backend == "numpy" else nb.influence_matrices_numba
+    _, c = kernel(points, panels, far_ratio=np.inf)
+    np.testing.assert_allclose(np.diag(c), expected, rtol=1e-12, atol=0.0)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("kb", ["warp", "torch"])
+def test_gpu_solid_angle_near_thin_panels(kb: str) -> None:
+    """Keep the GPU doublet potential accurate where the solid-angle terms cancel."""
+    torch, kernels = _need_kernels(kb)
+    points, panels, expected = _thin_rectangles()
+    _, c = kernels.influence_matrices_warp(points, panels, far_ratio=np.inf, dtype=torch.float64)
+    np.testing.assert_allclose(np.diag(c.cpu().numpy()), expected, rtol=1e-12, atol=0.0)
+    _, c_ref = ref.influence_matrices(points, panels, far_ratio=np.inf)
+    np.testing.assert_allclose(np.diag(c.cpu().numpy()), np.diag(c_ref), rtol=1e-12, atol=0.0)
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("kb", ["warp", "torch"])
 @pytest.mark.parametrize("far_ratio", [5.0, np.inf])

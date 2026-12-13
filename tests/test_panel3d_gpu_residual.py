@@ -116,6 +116,70 @@ def _only_config(solver: PanelSolver):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("kb", ["warp", "torch"])
+def test_refine_float32_unit_solutions(monkeypatch, kb):
+    """Reuse one float32 LU per parity and resolve the short trailing-edge panels."""
+    torch, _ = _need_kernels(kb)
+    from ventorum import gpu
+
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family: kb)
+    mesh = _wing_mesh(half=True, n_chord=40, n_span=10)
+    cond = FlightCondition(V_inf=30.0, alpha=np.radians(4.0), p=0.2, h=0.6)
+    ref = PanelSolver(mesh, backend="numba").solve(cond)
+    solver = PanelSolver(mesh, backend="gpu", dtype=torch.float32)
+    solves = []
+    solve = torch.linalg.lu_solve
+
+    def record(lu, pivots, rhs):
+        assert lu.is_cuda and rhs.is_cuda
+        assert lu.dtype == rhs.dtype == torch.float32
+        assert rhs.shape == (len(mesh.panels), 3)
+        solves.append(lu)
+        return solve(lu, pivots, rhs)
+
+    monkeypatch.setattr(torch.linalg, "lu_solve", record)
+    result = solver.solve(cond)
+    for name in ("cp", "mu", "CL", "Cm", "CDi_trefftz", "CD_pressure"):
+        expected = np.asarray(getattr(ref, name))
+        error = np.max(np.abs(getattr(result, name) - expected))
+        assert error <= max(1e-14, 1e-5 * np.max(np.abs(expected))), name
+    assert solver.factorization_count == 2
+    assert len(solves) == 4
+    assert solves[0] is solves[1] and solves[2] is solves[3]
+    cfg = _only_config(solver)
+    assert cfg.unit_mu_t.dtype == torch.float32
+    np.testing.assert_array_equal(cfg.unit_mu_t.cpu().numpy(), cfg.unit_mu.astype(np.float32))
+    # The surface gradient uses the float64 sum, not the rounded device field.
+    used = cfg.unit_mu[:, [0, 2, 4]]
+    rounded = used.astype(np.float32).astype(np.float64)
+    assert np.mean(used != rounded) > 0.9
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("h", [None, 0.6], ids=["free", "ground"])
+@pytest.mark.parametrize("kb", ["warp", "torch"])
+def test_refine_float32_pressure_kutta(monkeypatch, kb, h):
+    """Refine the float32 strip sensitivities of the pressure Kutta once in float64.
+
+    Without the refinement of the sensitivities the error of this case
+    is 1e-7 to 3e-7 (GTX 1660 SUPER). With it the error is below 7e-9.
+    """
+    torch, _ = _need_kernels(kb)
+    from ventorum import gpu
+
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family: kb)
+    mesh = _wing_mesh(half=True, n_chord=40, n_span=10)
+    cond = FlightCondition(V_inf=30.0, alpha=np.radians(4.0), h=h)
+    ref = PanelSolver(mesh, backend="numba", kutta="pressure").solve(cond)
+    result = PanelSolver(mesh, backend="gpu", dtype=torch.float32, kutta="pressure").solve(cond)
+    assert ref.kutta_residual < 1e-10
+    for name in ("cp", "mu", "CL", "Cm", "CDi_trefftz", "CD_pressure"):
+        expected = np.asarray(getattr(ref, name))
+        error = np.max(np.abs(getattr(result, name) - expected))
+        assert error <= 3e-8 * np.max(np.abs(expected)), name
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("kb", ["warp", "torch"])
 def test_blocked_float64_product_matches_the_full_matrix(kb: str) -> None:
     """The blocked float64 product equals the full float64 pair matrix times x to round-off."""
     torch, wpk = _need_kernels(kb)

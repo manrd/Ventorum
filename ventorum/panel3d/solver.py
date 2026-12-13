@@ -20,6 +20,11 @@ Published sources
 * Kinnas, S. A. and Hsin, C. Y., 1992, Boundary element method for the
   analysis of the unsteady flow around extreme propeller geometries,
   AIAA Journal, Vol. 30, No. 3 (iterative pressure Kutta).
+* Carson, E. and Higham, N. J., 2018, Accelerating the solution of linear
+  systems by iterative refinement in three precisions, SIAM Journal on
+  Scientific Computing, 40(2), A817-A847, Algorithm 1.1.
+* Higham, N. J., 2002, Accuracy and Stability of Numerical Algorithms,
+  2nd ed., SIAM, chapter 12.
 
 Conventions
 -----------
@@ -73,14 +78,15 @@ Backends
 * "numpy" (default): reference kernels and SciPy dense solves on the CPU.
 * "numba": compiled CPU kernels with the same formulas; SciPy solves.
 * "gpu": Warp kernel assembly on the CUDA device, ``torch.linalg``
-  factorization on the device, all unit onset right-hand sides in one
-  ``lu_solve`` call, array post-processing on the device, results
+  factorization on the device, all unit onset right-hand sides together
+  in each ``lu_solve`` call, array post-processing on the device, results
   returned as numpy. ``dtype=None`` follows the Ventorum precision
   selection (float32 on consumer GPUs is accepted). Assembly runs in
   float64; the matrices are kept, factorized and solved in the requested
-  dtype. The dense matrices must fit in the free device memory;
-  otherwise the solve is refused with a clear error that reports the
-  size. The gpu backend does no factorization on the CPU and keeps no
+  dtype. A float32 solve uses the same factors for one correction.
+  The residual and the update use float64. If the dense matrices do
+  not fit in free device memory, the solver reports the size and stops.
+  The gpu backend does no factorization on the CPU and keeps no
   copy of the matrices on the host.
 """
 
@@ -916,7 +922,14 @@ class PanelSolver:
         return scipy.linalg.lu_solve(lu_info, rhs)
 
     def _solve_host(self, cfg: _Configuration, parity: str, rhs: np.ndarray) -> np.ndarray:
-        """Solve one stored system for host right-hand sides; return float64 numpy."""
+        """Solve one stored system for host right-hand sides; return float64 numpy.
+
+        The pressure Kutta uses this solve for the strip sensitivities.
+        On the float32 GPU path, apply one step of Carson and Higham
+        (2018), Algorithm 1.1, as for the unit solutions (see
+        :meth:`_unit_solutions`). The residual uses the original float64
+        system and the update stays in float64.
+        """
         lu_info = cfg.systems[parity]
         if self.backend != "gpu":
             if isinstance(lu_info[0], np.ndarray):
@@ -924,16 +937,42 @@ class PanelSolver:
             return self._lu_solve(lu_info, rhs)
         import torch
 
-        rhs_t = torch.as_tensor(
+        b64 = torch.as_tensor(
             np.ascontiguousarray(rhs, dtype=np.float64),
-            dtype=self._gpu_dtype,
+            dtype=torch.float64,
             device=self._gpu_device,
         )
-        squeeze = rhs_t.ndim == 1
+        squeeze = b64.ndim == 1
         if squeeze:
-            rhs_t = rhs_t.reshape(-1, 1)
-        sol = self._lu_solve(lu_info, rhs_t).to(torch.float64).cpu().numpy()
+            b64 = b64.reshape(-1, 1)
+        sol = self._lu_solve(lu_info, b64.to(self._gpu_dtype))
+        if self._float32_gpu:
+            image, image_m = self._ground_images(cfg)
+            # The defect takes the source sums R of b = -R.
+            residual = self._unit_defect(cfg, parity, -b64, sol, image, image_m)
+            correction = self._lu_solve(lu_info, residual.to(self._gpu_dtype))
+            sol = sol.to(torch.float64) + correction.to(torch.float64)
+        sol = sol.to(torch.float64).cpu().numpy()
         return sol.reshape(-1) if squeeze else sol
+
+    def _ground_images(self, cfg: _Configuration) -> tuple:
+        """Return the ground image panels of the body and of its mirror.
+
+        Returns
+        -------
+        tuple
+            ``(image, image_m)``: panel corners with shape (N, 4, 3) in m,
+            or None. Free air gives ``(None, None)``. A full mesh gives
+            ``image_m = None``.
+        """
+        if cfg.ground is None:
+            return None, None
+        normal, offset = cfg.ground
+        image = reflect_panels_plane(self.body_verts, normal, offset)
+        image_m = (
+            reflect_panels_plane(self._body_verts_m, normal, offset) if self.mesh.half else None
+        )
+        return image, image_m
 
     def _matrices(
         self, collocation: np.ndarray, panels: np.ndarray
@@ -1749,12 +1788,7 @@ class PanelSolver:
         self._check_gpu_memory(half, in_ground, len(missing), body_cached)
         has_wake = len(cfg.wake.panels) > 0
         self._config_strips(cfg)
-        if in_ground:
-            normal, offset = cfg.ground
-            image = reflect_panels_plane(self.body_verts, normal, offset)
-            image_m = (
-                reflect_panels_plane(self._body_verts_m, normal, offset) if half else None
-            )
+        image, image_m = self._ground_images(cfg)
 
         if cfg.unit_mu is None:
             cfg.unit_mu = np.zeros((n_panels, 6), dtype=np.float64)
@@ -1780,13 +1814,7 @@ class PanelSolver:
             del mat_a
             cfg.systems[parity] = lu_info
             if self._viscous_strips is None:
-                self._unit_solutions(cfg, lu_info, rhs, cols, parity)
-                if self._float32_gpu:
-                    res =self._float64_unit_residuals(
-                        cfg, parity, rhs, cfg.unit_mu_t[:, list(cols)],
-                        image if in_ground else None, image_m if in_ground else None,
-                    )
-                    cfg.float64_residuals.update(zip(cols, res.tolist()))
+                self._unit_solutions(cfg, lu_info, rhs, cols, parity, image, image_m)
             elif parity in ("sym", "full"):
                 self._unit_solutions(cfg, lu_info, rhs[:, :len(cols)], cols, parity)
                 cfg.viscous_units = self._lu_solve(lu_info, -rhs[:, len(cols):])
@@ -1802,22 +1830,36 @@ class PanelSolver:
         if self.kutta == "morino":
             cfg.strips.clear()
 
-    def _unit_solutions(self, cfg, lu_info, rhs, cols, parity) -> None:
+    def _unit_solutions(self, cfg, lu_info, rhs, cols, parity, image=None, image_m=None) -> None:
         """Solve the unit onset right-hand sides of one system.
 
         *rhs* holds the source sums ``B @ sigma_unit[:, cols]`` with shape
-        (N, K) in m^2/s per unit onset; the right-hand sides are ``-rhs``.
+        (N, K) in m^2/s per unit onset. The right-hand sides are ``-rhs``.
+        For float32 LU, apply one step of Carson and Higham (2018),
+        Algorithm 1.1. Use the original float64 system for the residual.
+        Keep the update in float64 for the surface gradient. A difference
+        of rounded doublets loses accuracy on short trailing-edge panels.
         """
         if self.backend == "gpu":
             import torch
 
             sol = self._lu_solve(lu_info, (-rhs).to(self._gpu_dtype))
+            if self._float32_gpu:
+                residual = self._unit_defect(cfg, parity, rhs, sol, image, image_m)
+                correction = self._lu_solve(lu_info, residual.to(self._gpu_dtype))
+                updated = sol.to(torch.float64) + correction.to(torch.float64)
+                sol = updated.to(self._gpu_dtype)
+                # Report the residual of the final device field, after rounding.
+                res = self._float64_unit_residuals(cfg, parity, rhs, sol, image, image_m)
+                cfg.float64_residuals.update(zip(cols, res.tolist()))
+            else:
+                updated = sol
             if cfg.unit_mu_t is None:
                 cfg.unit_mu_t = torch.zeros(
                     (len(self.centroids), 6), dtype=self._gpu_dtype, device=self._gpu_device
                 )
             cfg.unit_mu_t[:, list(cols)] = sol
-            cfg.unit_mu[:, list(cols)] = sol.to(torch.float64).cpu().numpy()
+            cfg.unit_mu[:, list(cols)] = updated.cpu().numpy()
             return
         if parity == "full":
             # Keep the memory layout of the solve output: the superposition
@@ -1836,19 +1878,19 @@ class PanelSolver:
 
         return self._gpu_dtype == torch.float32
 
-    def _float64_unit_residuals(self, cfg, parity, rhs, x, image=None, image_m=None) -> np.ndarray:
-        """Return the float64 relative residuals of unit solutions of one system [-].
+    def _unit_defect(self, cfg, parity, rhs, x, image=None, image_m=None):
+        """Return the float64 residual vectors of solutions of one system on the device.
 
         The float32 GPU path rounds the system matrix to float32 before
-        the LU factorization. This check measures the error of the float32
-        solution against the float64 system: it runs the float64 doublet
-        pair kernels of the assembly again, one block of rows at a time
+        the LU factorization. Each call evaluates the original float64
+        doublet pair kernels again, one block of rows at a time
         (see :func:`ventorum.panel3d.gpu.doublet_pair_matvec_device`), and
         accumulates ``A64 x`` in float64 without storing ``A64``. The
         system is ``A64 = C_body + sign * C_mirror`` (+ the ground image
         pair) + the fold of the float64 wake strips on the trailing-edge
-        columns. The cost is about one more pass of the doublet kernel per
-        system (no source kernel, no factorization).
+        columns. Each call needs one pass per panel set. It reuses the
+        right-hand sides and does no factorization. The unit solutions
+        and the strip sensitivities of the pressure Kutta use it.
 
         Parameters
         ----------
@@ -1857,19 +1899,19 @@ class PanelSolver:
         parity : str
             ``"full"``, ``"sym"`` or ``"asym"``.
         rhs : torch.Tensor
-            Float64 source sums ``R`` with shape (N, K) in m^2/s per unit
-            onset; the right-hand sides are ``b = -R``.
+            Float64 sums ``R`` with shape (N, K); the right-hand sides are
+            ``b = -R``. Unit onsets give source sums in m^2/s per unit
+            onset. Strip sensitivities give strip influences [-].
         x : torch.Tensor
-            Unit solutions with shape (N, K) in m^2/s per unit onset.
+            Solutions with shape (N, K) in the units of ``R``.
         image, image_m : numpy.ndarray or None
             Ground image panels of the body and of its mirror with shape
             (N, 4, 3) in m, or None in free air.
 
         Returns
         -------
-        numpy.ndarray
-            ``||b_k - A64 x_k|| / ||b_k||`` per column k [-]. A column
-            with ``||b_k|| = 0`` gives ``||A64 x_k||``.
+        torch.Tensor
+            ``b - A64 x`` with shape (N, K) in the units of ``R``.
         """
         import torch
 
@@ -1893,9 +1935,19 @@ class PanelSolver:
             lo = torch.as_tensor(np.asarray(cfg.wake.wake_lo, dtype=np.int64), device=self._gpu_device)
             # The fold adds strip s to column up_s and subtracts it from column lo_s.
             ax += d64 @ (x64.index_select(0, up) - x64.index_select(0, lo))
-        b = -rhs.to(torch.float64)
-        norm_r = torch.linalg.vector_norm(b - ax, dim=0)
-        norm_b = torch.linalg.vector_norm(b, dim=0)
+        return -rhs.to(torch.float64) - ax
+
+    def _float64_unit_residuals(self, cfg, parity, rhs, x, image=None, image_m=None) -> np.ndarray:
+        """Return the float64 relative residuals of the unit solutions [-].
+
+        Use the inputs of :meth:`_unit_defect`. Divide each residual norm
+        by the norm of its right-hand side unless that norm is zero.
+        """
+        import torch
+
+        residual = self._unit_defect(cfg, parity, rhs, x, image, image_m)
+        norm_r = torch.linalg.vector_norm(residual, dim=0)
+        norm_b = torch.linalg.vector_norm(rhs.to(torch.float64), dim=0)
         rel = torch.where(norm_b > 0.0, norm_r / torch.where(norm_b > 0.0, norm_b, 1.0), norm_r)
         return rel.cpu().numpy()
 

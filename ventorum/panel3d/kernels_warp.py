@@ -49,7 +49,7 @@ import threading
 
 import numpy as np
 
-from ventorum.panel3d.kernels import MAX_RHS_COLUMNS
+from ventorum.panel3d.kernels import MAX_RHS_COLUMNS, _angle_cancellation_ratio
 
 __all__ = [
     "influence_matrices_warp",
@@ -60,6 +60,7 @@ __all__ = [
 ]
 
 _INV_4PI = 1.0 / (4.0 * math.pi)
+
 
 #: Device bytes of one block of rows of the doublet pair kernel when the
 #: output dtype differs from the kernel precision.
@@ -99,8 +100,26 @@ def _kernels(precision: str):
             _initialised = True
         T = wp.float64 if precision == "float64" else wp.float32
         floor = 1e-300 if precision == "float64" else 1e-30
+        # Cancellation threshold of the triangle solid angle in this precision.
+        cancellation = _angle_cancellation_ratio(np.finfo(precision).eps)
         module = f"ventorum_panel3d_{precision}"
         wp.set_module_options({"enable_backward": False}, wp.get_module(module))
+
+        @wp.func(module=module)
+        def opposed_angle(
+            num: T, z: T, ax: T, ay: T, bx: T, by: T, cx: T, cy: T, ra: T, rb: T, rc: T,
+        ):
+            # Divide both arguments of van Oosterom and Strackee by ra.
+            # For u = a / ra the denominator is (b + rb u) dot (c + rc u).
+            # Add opposite vectors before the dot product. Off the corners ra > 0.
+            inv = T(1.0) / ra
+            ux = ax * inv
+            uy = ay * inv
+            uz = z * inv
+            den = ((bx + rb * ux) * (cx + rc * ux)
+                   + (by + rb * uy) * (cy + rc * uy)
+                   + (z + rb * uz) * (z + rc * uz))
+            return T(2.0) * wp.atan2(num * inv, den)
 
         @wp.func(module=module)
         def tri_omega(
@@ -123,6 +142,16 @@ def _kernels(precision: str):
             d02 = (x0 - x) * (x2 - x) + (y0 - y) * (y2 - y) + z * z
             d12 = (x1 - x) * (x2 - x) + (y1 - y) * (y2 - y) + z * z
             den = r0 * r1 * r2 + d01 * r2 + d02 * r1 + d12 * r0
+            # Keep the product in den available for fused multiply-add.
+            if wp.max(wp.abs(num), wp.abs(den)) < T(cancellation) * r0 * r1 * r2:
+                # Use the common corner of the two obtuse angles. On a
+                # thin panel both vector sums are then small.
+                if d01 < T(0.0) and d02 < T(0.0) and d12 >= T(0.0):
+                    return opposed_angle(num, z, x0 - x, y0 - y, x1 - x, y1 - y, x2 - x, y2 - y, r0, r1, r2)
+                if d01 < T(0.0) and d12 < T(0.0) and d02 >= T(0.0):
+                    return opposed_angle(num, z, x1 - x, y1 - y, x2 - x, y2 - y, x0 - x, y0 - y, r1, r2, r0)
+                if d02 < T(0.0) and d12 < T(0.0) and d01 >= T(0.0):
+                    return opposed_angle(num, z, x2 - x, y2 - y, x0 - x, y0 - y, x1 - x, y1 - y, r2, r0, r1)
             return T(2.0) * wp.atan2(num, den)
 
         @wp.func(module=module)
