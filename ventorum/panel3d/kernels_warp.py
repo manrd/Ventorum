@@ -49,7 +49,7 @@ import threading
 
 import numpy as np
 
-from ventorum.panel3d.kernels import MAX_RHS_COLUMNS
+from ventorum.panel3d.kernels import MAX_RHS_COLUMNS, _angle_cancellation_ratio
 
 __all__ = [
     "influence_matrices_warp",
@@ -61,9 +61,6 @@ __all__ = [
 
 _INV_4PI = 1.0 / (4.0 * math.pi)
 
-#: Each of the four denominator terms is at most r0 r1 r2 in magnitude.
-#: Compare their rounding scale with 1e-12 of the larger atan2 argument.
-_ANGLE_CANCELLATION = 4.0 * float(np.finfo(np.float64).eps) / 1.0e-12
 
 #: Device bytes of one block of rows of the doublet pair kernel when the
 #: output dtype differs from the kernel precision.
@@ -103,6 +100,8 @@ def _kernels(precision: str):
             _initialised = True
         T = wp.float64 if precision == "float64" else wp.float32
         floor = 1e-300 if precision == "float64" else 1e-30
+        # Cancellation threshold of the triangle solid angle in this precision.
+        cancellation = _angle_cancellation_ratio(np.finfo(precision).eps)
         module = f"ventorum_panel3d_{precision}"
         wp.set_module_options({"enable_backward": False}, wp.get_module(module))
 
@@ -112,7 +111,7 @@ def _kernels(precision: str):
         ):
             # Divide both arguments of van Oosterom and Strackee by ra.
             # For u = a / ra the denominator is (b + rb u) dot (c + rc u).
-            # Add opposite vectors before the dot product. Off the plane ra > 0.
+            # Add opposite vectors before the dot product. Off the corners ra > 0.
             inv = T(1.0) / ra
             ux = ax * inv
             uy = ay * inv
@@ -144,7 +143,7 @@ def _kernels(precision: str):
             d12 = (x1 - x) * (x2 - x) + (y1 - y) * (y2 - y) + z * z
             den = r0 * r1 * r2 + d01 * r2 + d02 * r1 + d12 * r0
             # Keep the product in den available for fused multiply-add.
-            if wp.max(wp.abs(num), wp.abs(den)) < T(_ANGLE_CANCELLATION) * r0 * r1 * r2:
+            if wp.max(wp.abs(num), wp.abs(den)) < T(cancellation) * r0 * r1 * r2:
                 # Use the common corner of the two obtuse angles. On a
                 # thin panel both vector sums are then small.
                 if d01 < T(0.0) and d02 < T(0.0) and d12 >= T(0.0):
