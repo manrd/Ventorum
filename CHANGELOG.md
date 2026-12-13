@@ -83,6 +83,11 @@ a minor version can change a public interface.
 
 ### Added
 
+- The viscous coupling of the 3D panel solver has the option
+  `decambering="moment_only"`: it reads the section polar at the inviscid
+  section angle and adds only the change of the quarter-chord section couple
+  (Düssler and Palacios, AIAA Journal 2024), so the lift, the pressure load
+  and the wake stay inviscid. The default does not change.
 - The private unsteady 3D panel stepper moves sealed control surfaces on a fixed
   panel mesh: hinge velocity in the onset with the normal velocity of the moving
   grid, grid slip in the pressure, updates of the moved influence blocks and

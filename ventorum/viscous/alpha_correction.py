@@ -11,6 +11,9 @@ correction angle ``delta_j`` [rad] per spanwise strip changes the
 right-hand side of that strip (a uniform change of its section angle of
 attack: the onset turns about the span axis ``n x c`` of the strip, in
 the plane of its 2D section).
+The panel method also supports a moment-only correction at the
+inviscid effective angle (Düssler and Palacios 2024). It keeps the
+pressure forces and adds only the change in the section couple.
 For a vortex lattice with at least two panels along the chord,
 two-variable decambering also matches the quarter-chord moment
 of the equivalent section (Mukherjee and Gopalarathnam 2006, with
@@ -120,6 +123,9 @@ References
 * K. F. Stadlberger, "Modelling and Performance Aspects of Coanda Flap
   Systems", doctoral dissertation, Technical University of Munich,
   2016, mediaTUM 1307255, Sec. 3.5.2 (finite-wing correction).
+* S. Düssler and R. Palacios, "Enhanced Unsteady Vortex Lattice
+  Aerodynamics for Nonlinear Flexible Aircraft Dynamic Simulation",
+  AIAA Journal, 2024, Eqs. 11, 12 and 15, doi:10.2514/1.J063174.
 * E. O. Tuck, "Some accurate solutions of the lifting surface integral
   equation", J. Austral. Math. Soc. Ser. B 35, 1993, pp. 127-144.
 * H. Glauert, "Theoretical Relationships for an Aerofoil with Hinged
@@ -2139,7 +2145,7 @@ def solve_viscous(
     polars: Any,
     *,
     model: Literal["vlm", "llt", "panel3d"] = "vlm",
-    decambering: Literal["one_variable", "two_variable"] = "one_variable",
+    decambering: Literal["one_variable", "two_variable", "moment_only"] = "one_variable",
     max_iter: int = 50,
     tol: float = 1e-6,
     relaxation: float = 1.0,
@@ -2174,7 +2180,7 @@ def solve_viscous(
     model : {"vlm", "llt", "panel3d"}
         Potential-flow solver. The panel method matches surface-pressure
         strip lift and also closes the pressure Kutta residual when selected.
-    decambering : {"one_variable", "two_variable"}
+    decambering : {"one_variable", "two_variable", "moment_only"}
         By default, match strip lift only. With ``"two_variable"``, also
         match the polar quarter-chord moment on the equivalent 2D
         section at the strip lift. The wing keeps its 3D moment.
@@ -2183,6 +2189,10 @@ def solve_viscous(
         A turn outside the principal range triggers a 90 deg limit.
         If the limit prevents a match, the result reports the residual
         and does not converge.
+        With ``"moment_only"`` and ``model="panel3d"``, keep the inviscid
+        pressure solution. Apply only the quarter-chord moment increment
+        at the inviscid effective angle [rad]. Skip the lift iteration
+        and the profile drag force. The Newton settings do not apply.
     max_iter : int
         Largest number of Newton iterations per condition.
     tol : float
@@ -2223,6 +2233,11 @@ def solve_viscous(
         circulation moment), ``cm_expected`` and ``cm_viscous`` [-]
         (the equivalent section moment and its target), and ``cm_flap_offset``
         [-] (the mesh flap increment minus the thin-airfoil increment).
+        For ``"moment_only"``, ``CDp`` and ``Cd_profile`` stay None. The
+        convergence data refer to the panel solve. Instead of lift
+        matching data, ``details`` gives the strip mask ``moment_applied``
+        and the applied section increments ``delta_cm`` [-]. A skipped
+        strip keeps its pressure moment. See ``strip_flags`` for the reason.
 
     Notes
     -----
@@ -2273,8 +2288,10 @@ def solve_viscous(
     model_str = str(model).lower()
     if model_str not in ("vlm", "llt", "panel3d"):
         raise ValueError(f"model must be 'vlm', 'llt' or 'panel3d', got {model!r}.")
-    if decambering not in ("one_variable", "two_variable"):
-        raise ValueError(f"decambering must be 'one_variable' or 'two_variable', got {decambering!r}.")
+    if decambering not in ("one_variable", "two_variable", "moment_only"):
+        raise ValueError(f"decambering must be 'one_variable', 'two_variable' or 'moment_only', got {decambering!r}.")
+    if decambering == "moment_only" and model_str != "panel3d":
+        raise ValueError("The moment-only correction requires model='panel3d'.")
     if model_str == "panel3d" and decambering == "two_variable":
         raise ValueError("Two-variable decambering is not available for model='panel3d'.")
     if decambering == "two_variable" and (model_str == "llt" or settings.n_chord == 1):
@@ -2292,7 +2309,8 @@ def solve_viscous(
         raise ValueError(f"tol must be positive, got {tol}.")
     if model_str == "panel3d":
         return _solve_panel_viscous(aircraft, conditions, settings, polars,
-                                    int(max_iter), float(tol), float(relaxation))
+                                    int(max_iter), float(tol), float(relaxation),
+                                    moment_only=decambering == "moment_only")
 
     from ventorum.utils.validation import validate_solver_settings
 
@@ -2439,8 +2457,9 @@ class _PanelCoupling:
     are in rad.
     """
 
-    def __init__(self, polars, max_iter, tol, relaxation):
+    def __init__(self, polars, max_iter, tol, relaxation, *, moment_only=False):
         self.polars = polars
+        self.moment_only = moment_only
         self.max_iter = max_iter
         self.tol = tol
         self.relaxation = relaxation
@@ -2560,6 +2579,10 @@ class _PanelCoupling:
             geometry.mesh, self.maps, self.lattice, self.strips, curves=True,
         )
         self.geometry = geometry
+        self.resolver = _StripPolars(self.polars, aircraft)
+        if self.moment_only:
+            # Keep the native panel solve. No strip response or lift target is needed.
+            return
         # The converged inviscid 2D reference: the same cut sections of a
         # mesh with SECTION_REFERENCE_PANELS cosine-spaced chordwise panels
         # (same spanwise mesh, controls and root treatment).
@@ -2577,7 +2600,6 @@ class _PanelCoupling:
         # references are both the flapped cut section, so a polar equal to
         # the converged flapped section is the identity. The vortex-lattice
         # coupling keeps its offset (its reference is the thin lattice).
-        self.resolver = _StripPolars(self.polars, aircraft)
         self.aircraft = aircraft
         row = np.repeat(np.arange(len(self.maps)), [len(ids) for ids in self.maps])
         col = np.concatenate(self.maps)
@@ -2623,6 +2645,16 @@ class _PanelCoupling:
             result[left] = result[self.lattice.strip_mirror[left]]
         return result
 
+    def _section_curves(self, ground, uses_height):
+        """Return the strip lift curves and moment quadratics with the polar ground model."""
+        from ventorum.solvers.panel3d import _panel_section_lines
+
+        if np.any(uses_height):
+            return _panel_section_lines(
+                self.geometry.mesh, self.maps, self.lattice, self.strips, ground, uses_height, curves=True,
+            )
+        return self.slope, self.zero, self.moment, self.curves
+
     def evaluate(self, solver, cfg, condition):
         """Solve one condition with analytic Cp and strip-lift Jacobians."""
         from ventorum.panel3d.kutta import _EdgeGradient, _edge_gradient
@@ -2630,7 +2662,6 @@ class _PanelCoupling:
             compute_surface_velocity_and_cp, integrate_forces_and_moments, surface_gradient,
         )
         from ventorum.panel3d.solver import PanelResult, _pressure_diagnostics
-        from ventorum.solvers.panel3d import _panel_section_lines
 
         ns = len(self.maps)
         n = len(solver.centroids)
@@ -2724,12 +2755,7 @@ class _PanelCoupling:
         )
         fallback = [note for note in (self.resolver.fallback_note(self.lattice, self.strips),
                                       self.resolver.steep_note()) if note is not None]
-        slope, zero, moment = self.slope, self.zero, self.moment
-        curves = self.curves
-        if np.any(uses_height):
-            slope, zero, moment, curves = _panel_section_lines(
-                self.geometry.mesh, self.maps, self.lattice, self.strips, ground, uses_height, curves=True,
-            )
+        slope, zero, moment, curves = self._section_curves(ground, uses_height)
         # Every strip has the flapped cut section as its converged and
         # same-mesh reference: the flap offset is zero (see prepare).
         offset = np.zeros_like(slope)
@@ -2896,6 +2922,100 @@ class _PanelCoupling:
             state.pop("dc")
         return primary["panel"]
 
+    def _finish_moment_only(self, result, solver, aircraft):
+        """Add the section couple at the inviscid effective angle [rad].
+
+        Adapt Düssler and Palacios (2024, Eqs. 11, 12 and 15) to a
+        thick wing. Invert the same-mesh lift curve in place of the
+        thin-airfoil line. Subtract the 2D inviscid moment already in
+        the pressure loads, as in the one-variable panel correction.
+        """
+        from ventorum.solvers.panel3d import _ground_of, _section_moment
+
+        condition = result.condition
+        ground = _ground_of(condition, None, solver.ref_point)
+        speed = None
+        q_ratio = 1.0
+        if has_rates(condition):
+            onset = solver._condition_velocity(condition, self.lattice.qc_mid)
+            speeds = np.linalg.norm(onset, axis=1)
+            speed = speeds[self.strips]
+            q_ratio = (speeds / condition.V_inf)**2
+        polars, uses_height, heights = self.resolver.resolve(
+            self.lattice, self.strips, condition, ground, speed=speed, preserve_missing_cm=True,
+        )
+        slope, zero, moment, curves = self._section_curves(ground, uses_height)
+        cl = np.concatenate([sw.Cl for sw in result.spanwise])
+        alpha = zero + cl[self.strips] / slope
+        outside_curve = np.zeros(len(alpha), dtype=bool)
+        for i, curve in enumerate(curves):
+            alpha[i], _, outside_curve[i] = curve.invert(cl[self.strips[i]], alpha[i], slope[i])
+
+        self.resolver.extend(polars, alpha)
+        gap = self.resolver.gap_flags(alpha)
+        m = np.array([float(section_cl_slope(p, a)) if not g else np.nan
+                      for p, a, g in zip(polars, alpha, gap)])
+        stalled, outside = _strip_stall_state(polars, alpha, m)
+        missing = np.array([isinstance(p, TabulatedAirfoil) and p.Cm_data is None for p in polars])
+        flags = _strip_flag_names(stalled, outside)
+        flags = np.where(gap, "polar gap", flags)
+        flags = np.where(missing, "missing Cm", flags)
+        flags = np.where(outside_curve, "outside attached section curve", flags)
+        if result.details["panel_result"].reverse_flow_strips:
+            flags[:] = "reverse flow at trailing edge"
+        applied = flags == FLAG_ATTACHED
+        inv = np.array([_section_moment(coeff, a) for coeff, a in zip(moment, alpha)])
+        increment = np.zeros_like(inv)
+        for i in np.flatnonzero(applied):
+            increment[i] = float(section_cm(polars[i], alpha[i])) - inv[i]
+
+        area = self.full(self.area)
+        delta_cm = self.full(increment)
+        pressure_cm = np.concatenate([sw.Cm_section for sw in result.spanwise])
+        effective = self.full(alpha)
+        for surf, sw in zip(self.lattice.surfaces, result.spanwise):
+            sw.Cm_section = sw.Cm_section + delta_cm[surf.strips]
+            geometric = sw.alpha_i + sw.alpha_eff
+            sw.alpha_eff = effective[surf.strips]
+            sw.alpha_i = geometric - sw.alpha_eff
+        axes = _strip_span_axes(self.lattice, np.arange(len(cl)))
+        # Cm_section uses the chord at the reporting station. On a curved
+        # planform this can differ from the mean of the edge chords.
+        chord = np.concatenate([sw.chord for sw in result.spanwise])
+        couple = np.sum((area * chord * delta_cm * q_ratio)[:, None] * axes, axis=0)
+        result.totals.Cl -= couple[0] / (aircraft.S_ref * aircraft.b_ref)
+        result.totals.Cm += couple[1] / (aircraft.S_ref * aircraft.c_ref)
+        result.totals.Cn -= couple[2] / (aircraft.S_ref * aircraft.b_ref)
+
+        held = self.full(outside)
+        gaps = self.full(gap) & ~held
+        result.solver_type = "viscous_panel3d"
+        result.details.update(
+            decambering="moment_only", delta=np.zeros_like(cl), alpha_eff=effective,
+            lift_slope_section=self.full(slope), alpha0_section=self.full(zero),
+            cl_inviscid=cl, strip_area=area, strip_h_over_c=self.full(heights),
+            cm_section_inviscid=self.full(inv), cm_section_pressure=pressure_cm,
+            delta_cm=delta_cm, moment_applied=self.full(applied), strip_flags=list(self.full(flags)),
+            outside_table_strips=held, polar_gap_strips=gaps, post_stall_strips=self.full(stalled),
+            post_stall=bool(np.any(stalled)), polar_extended=self.resolver.last_extended,
+            polar_coverage=strip_coverage(self.width, result.spanwise, held, gaps),
+            factorization_count=solver.factorization_count,
+        )
+        # Retain the inviscid trust assessment for the unchanged forces.
+        result.totals.trust.warnings.append(
+            "Moment-only correction. The pressure loads are inviscid. "
+            "The trust score does not assess the polar moment. Profile drag is absent."
+        )
+        notes = [self.resolver.fallback_note(self.lattice, self.strips), self.resolver.steep_note()]
+        if not np.all(applied):
+            reasons = ", ".join(np.unique(flags[~applied]))
+            notes.append(f"Kept the pressure moment on {np.count_nonzero(~self.full(applied))} "
+                         f"of {len(cl)} strips ({reasons}).")
+        for note in notes:
+            if note:
+                result.details["notes"].append(note)
+                result.totals.trust.warnings.append(note)
+
     def finish_result(self, result, solver, geometry, aircraft, main_n_span, h_min_over_c):
         """Add polar drag, the lumped moment correction, and branch reports."""
         from ventorum.solvers.panel3d import _max_onset_speed, _spanwise_results_batch
@@ -2905,6 +3025,9 @@ class _PanelCoupling:
             # A refused pressure solve has no strip solution.
             result.details.update(polar_coverage=None, outside_table_strips=None, polar_gap_strips=None,
                                   polar_extended=None)
+            return
+        if self.moment_only:
+            self._finish_moment_only(result, solver, aircraft)
             return
         primary, branches, polars, offset, heights, branch_runs, fallback = self.states[id(result.condition)]
         for note in fallback:
@@ -3057,7 +3180,7 @@ class _PanelCoupling:
             result.details["branches"] = [result, *branch_results]
 
 
-def _solve_panel_viscous(aircraft, conditions, settings, polars, max_iter, tol, relaxation):
+def _solve_panel_viscous(aircraft, conditions, settings, polars, max_iter, tol, relaxation, *, moment_only=False):
     """Dispatch the CPU panel coupling with one LU per configuration."""
     from ventorum import gpu
     from ventorum.solvers.panel3d import _auto_cpu_backend
@@ -3079,7 +3202,7 @@ def _solve_panel_viscous(aircraft, conditions, settings, polars, max_iter, tol, 
     conds = [conditions] if single else list(conditions)
     if not conds:
         return []
-    coupling = _PanelCoupling(polars, max_iter, tol, relaxation)
+    coupling = _PanelCoupling(polars, max_iter, tol, relaxation, moment_only=moment_only)
     solver = make_solver("panel3d")
     solver._viscous_coupling = coupling
     up = sorted((i for i, c in enumerate(conds) if c.alpha >= 0), key=lambda i: conds[i].alpha)
