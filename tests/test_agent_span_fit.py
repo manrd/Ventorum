@@ -163,6 +163,28 @@ def test_work_budget_reduces_strips_with_one_mesh(monkeypatch):
     assert len(seen) == 5 and len(set(seen)) == 1, seen
 
 
+@pytest.mark.parametrize(("tool", "extra", "solves"), [
+    (stability_derivatives, {}, 5),
+    (trim, {"CL_target": 0.4, "pitch_control": "flap", "max_iterations": 1}, 10),
+])
+def test_automatic_and_explicit_mesh_have_the_same_work_limit(monkeypatch, tool, extra, solves):
+    """At the spanwise floor, both forms must pass or fail at the same budget."""
+    span = tools.MIN_AUTO_SPAN_PANELS
+    chord = CONTROL_MIN_AUTO_N_CHORD
+    work = solves * (2 * span * chord) ** 2
+    for settings in (None, {"n_panels": span, "n_chord": chord}):
+        args = dict(wing=FLAP_WING, flight_condition=FC, settings=settings, **extra)
+        monkeypatch.setattr(tools, "MAX_CALL_WORK", work)
+        result = tool(**args)
+        assert result["status"] == "success", result
+        assert result["settings_used"]["n_panels"] == span
+        assert result["settings_used"]["n_chord_used"] == chord
+        monkeypatch.setattr(tools, "MAX_CALL_WORK", work - 1)
+        refused = tool(**args)
+        assert refused["error"]["type"] == "invalid_input", refused
+        assert f"estimated work is {work} units" in refused["error"]["message"]
+
+
 def test_floor_then_chord_is_reduced(monkeypatch):
     """At the spanwise floor of 4 strips per semi-span, the automatic n_chord is reduced."""
     monkeypatch.setattr(tools, "MAX_TOTAL_PANELS", 100)

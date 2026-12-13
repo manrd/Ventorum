@@ -69,6 +69,9 @@ a minor version can change a public interface.
 - `GroundEffectResult.totals` returns the solver totals, so ground-effect and solver results share one interface.
 - Static derivative results name the moment reference point and say that the static margin is a CG margin only when that point is the CG.
 - Error bars flag an observed order clamped at its lower limit (`order_clamped_low`) and report the raw spread of the mesh values; the bar is unchanged.
+- Agent tools: a wing or section `shape` accepts airfoil coordinate text (Selig or Lednicer) as the 2D airfoil tools do; file paths are documented. The parser checks the outline of the text, so each solver refuses a bad outline with the same message.
+- Agent tools: the 3D panel analysis accepts the pressure Kutta condition, settings accept the spanwise spacing schemes of the Python API, and the panel analysis can return the node coordinates (rounded to 6 decimal places) and panel indices (`return_mesh`). `settings_used` repeats the spacing, with a note when the Fourier solver ignores it.
+- Agent tools: a null condition estimate comes with `condition_number_reason`; `get_tool_schemas` has a compact export for clients with a small context.
 - Add optional elliptic bodies to aircraft geometry, copies and JSON.
   The new `ventorum.bodies` package computes isolated loads, ground clearance
   and geometry inputs for parasite drag. Solver totals still cover the lifting
@@ -152,6 +155,7 @@ a minor version can change a public interface.
 - Probe XFOIL before the runner and agent integration tests. Report missing or unusable polars with the XFOIL output.
 - A ground-effect sweep refuses the 3D panel and Fourier solvers before it starts, with the same message as a single case (it returned NaN with the message in its errors).
 - The viscous lattice coupling projects each strip section at its control station with one chord scale. On swept wings with non-uniform spanwise spacing the vortex and the control point were projected at different span fractions, which added a false chordwise offset and changed the section slope (up to 0.64 per rad on a 45 deg swept cosine mesh). Unswept and uniform meshes do not change.
+- The control schema gives `hinge_x_c` an exclusive maximum of 1, as the parser requires.
 - Use both mesh changes for numerical error bars above the formal order of
   two. Give no interval when the three mesh values oscillate.
 - Use 400 odd terms in Glauert's monoplane reference to resolve the printed
