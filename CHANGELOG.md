@@ -203,6 +203,12 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Ventorum-2D solves sparse or unevenly spaced coordinate files on an internal
+  spline mesh with curvature-based spacing when the input panels are too
+  uneven near the nose or the trailing edge, and maps the results back to the
+  input nodes. The returned coordinates keep the input node count. Public
+  sections with 61 and 97 points that failed at every angle now converge;
+  dense clean sections are unchanged.
 - Two-variable decambering of the VLM viscous coupling matches the equivalent
   airfoil moment (Stadlberger 2016) instead of the polar moment, so the free
   wing tips can unload. It now converges with mesh refinement on rectangular,
