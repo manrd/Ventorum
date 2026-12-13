@@ -241,7 +241,7 @@ $$\mathbf{v}_{\text{pert}, t} = -\nabla_s \mu$$
 The surface gradient is a sparse linear operator $\mathbf{G}$ built once per mesh (`build_surface_gradient_operator`), so $\nabla_s \mu = \mathbf{G} \boldsymbol{\mu}$ for any doublet vector.
 
 1. Node groups. At each corner node $v$ of panel $i$, the group is the set of panels around $v$ that panel $i$ reaches through edges at $v$ that are not cut. Wake shedding edges are cut, so the gradient never differentiates across the doublet jump of the wake. Sharp edges are cut too: in a mesh with panel kinds (surface, tip, base, side), an edge between panels of different kinds; in a mesh with one kind, an edge where the panel normals differ by more than 45 deg (a method choice). The flat tip caps, the trailing-edge base panels and the control side closures meet the surface at about 90 deg, and a doublet value across such an edge does not belong to the tangent plane of the panel. The folds between surface panels stay connected, because a coarse leading edge can fold by more than 90 deg on a smooth surface. At a node of a wake edge, the group of a trailing-edge panel also excludes the panels on the other side of the wake.
-2. Interior panels (every corner group closes around its node). The node value is the value at the node of the least-squares linear fit $\mu_j \approx a + \mathbf{b} \cdot \mathbf{d}_{j, t}$ of the group values (least-squares reconstruction, Blazek, 2015, chapter 5), with $\mathbf{d}_{j, t}$ the displacement from the node to the centroid of panel $j$ projected on the node tangent plane (normal: the normalized sum of the group normals). The node weights are the first row of the pseudo-inverse of $[1, \mathbf{d}_{j, t} / L]$, with $L$ the root-mean-square length of the projected displacements and the singular-value threshold $10^{-5}$. They sum to 1, and they give the exact node value of every field that is linear in the node tangent plane, on any mesh: also at nodes with three panels, planform kinks and cosine end strips, where the inverse-distance mean (Shepard, 1968; weight $1/d$) is not exact because the weighted centroids do not average to the node. Only a fit of rank below 3 (too few panels or collinear centroids) needs the inverse-distance mean. A full-rank fit can have large weights at a swept root. Keeping this fit avoids a jump between reconstruction methods at adjacent nodes. The Green-Gauss theorem on the panel polygon (Blazek, 2015, chapter 5) then gives
+2. Interior panels (every corner group closes around its node). The node value is the value at the node of the least-squares linear fit $\mu_j \approx a + \mathbf{b} \cdot \mathbf{d}_{j, t}$ of the group values (least-squares reconstruction, Blazek, 2015, chapter 5), with $\mathbf{d}_{j, t}$ the displacement from the node to the centroid of panel $j$ projected on the node tangent plane (normal: the normalized sum of the group normals). The node weights are the first row of the pseudo-inverse of $[1, \mathbf{d}_{j, t} / L]$, with $L$ the root-mean-square length of the projected displacements and the singular-value threshold $10^{-5}$. They sum to 1, and they give the exact node value of every field that is linear in the node tangent plane, on any mesh: also at nodes with three panels, planform kinks and cosine end strips, where the inverse-distance mean (Shepard, 1968; weight $1/d$) is not exact because the weighted centroids do not average to the node. Only a fit of rank below 3 (too few panels or collinear centroids) needs the inverse-distance mean. A full-rank fit can have large weights at a swept root. The nose rule below changes complete panel gradients and leaves these shared node values intact. The Green-Gauss theorem on the panel polygon (Blazek, 2015, chapter 5) then gives
 
 $$\nabla_s \mu_i = \frac{1}{A_i} \sum_{e = (a, b)} \frac{\mu_a + \mu_b}{2} \, (\mathbf{p}_b - \mathbf{p}_a) \times \hat{\mathbf{n}}_i.$$
 
@@ -267,23 +267,106 @@ $$\mathbf{V}_{\text{surf}, i} = \mathbf{V}_{\text{onset}, t}(\mathbf{c}_i) - \na
 
 where $\mathbf{V}_{\text{onset}, t} = \mathbf{V}_{\text{onset}} - (\mathbf{V}_{\text{onset}} \cdot \hat{\mathbf{n}}_i) \hat{\mathbf{n}}_i$.
 
-### Pressure Coefficient
+### Directional gradient at a swept root
 
 At a swept root the panel centres on both sides of the symmetry plane can lie aft of a corner.
 Extrapolation to that corner can give a false suction peak on a short nose panel.
 Let $\Delta x_{\mathrm{LE}}$ be the change of the leading-edge $x$ across the root strip,
-and $r_{\mathrm{LE}}$ the nose radius of the root section times the root chord.
-The mesh builder estimates the radius from the fitted section: the half thickness at $\delta x = 10^{-3}$ chord
+and $r_{\mathrm{LE}}$ the dimensional nose radius of the root section.
+The half thickness of the fitted section at $\delta x = 10^{-3}$ chord
 aft of the nose is approximately $\sqrt{2 r_{\mathrm{LE}} \delta x}$ (`section_nose_radius`).
 For NACA 4-digit sections the estimate is within 4 % of $1.1019\,t^2$ (Abbott and von Doenhoff, 1959, section 6.4).
 A sharp nose gives a small radius.
-The solver adds a note if $|\Delta x_{\mathrm{LE}}|/2 > 5\, r_{\mathrm{LE}}$ on a symmetric surface.
-The limit 5 is a Ventorum choice. On uniform-span NACA 0012 and 0006 wings at 30 and 45 deg sweep,
-the first root nose panels had no false suction peak up to a ratio of 4.9 and had one from 7.2.
-The ratio does not change with the chordwise panel count, and the peak can grow when the chord mesh is refined.
-The trust score covers integrated loads.
+
+The gradient operator follows the root contour from one trailing-edge panel to the other.
+The two sides have equal panel counts, so the middle node is the nose even on a rotated section.
+The operator estimates $r_{\mathrm{LE}}$ from this mesh contour in the local chord frame.
+The rule applies to rows 0, 1 and 2 of the two strips next to the symmetry plane.
+The midpoint of the root edge must lie within one radius aft of the nose.
+An open corner, a cut edge or an incomplete set of surface quadrilaterals keeps the original gradient.
+For a resolved row let $R=|\Delta x_{\mathrm{LE}}|/(2 r_{\mathrm{LE}})$.
+Blend the Green-Gauss row $G_i$ and the directional row $H_i$ before the velocity calculation.
+
+$$w=\operatorname{clip}\left(\frac{R-0.7}{0.2},0,1\right),\qquad
+\nabla_s\mu_i=[(1-w)G_i+wH_i]\boldsymbol{\mu}.$$
+
+The weight depends only on geometry. The gradient stays linear in the doublets.
+At fixed row eligibility the operator varies continuously with the sweep offset.
+The row limits and the ramp are Ventorum choices.
+
+To form $H_i$, follow the two panel medians
+([B. Maskew, 1987, NASA CR-4023](https://ntrs.nasa.gov/api/citations/19900004884/downloads/19900004884.pdf#page=62),
+sections 3.1.2 and 3.4). Measure the distance between centres through the shared edge midpoint.
+This follows the surface around the nose and across the sweep kink.
+For inboard and outboard distances $a,b$ and doublets $\mu_-,\mu_+$, equation (48) gives the span derivative
+
+$$D_v = \frac{b(\mu_i-\mu_-)/a + a(\mu_+-\mu_i)/b}{a+b}.$$
+
+Use the actual doublet of the opposite half for $\mu_-$. This retains the odd part in sideslip and roll.
+In the chord direction use the two neighbours on each side of the panel, all in the same strip.
+Fit a least-squares quadratic, as in [P. A. Gorry (1991)](https://doi.org/10.1021/ac00005a031).
+Ventorum uses five signed arc positions $s$ from the panel centre to reduce sensitivity to individual doublet errors.
+For $A+B s+C s^2$ the chord derivative is $D_u=B$.
+
+Maskew resolves the derivatives into tangential components in equation (49).
+In Ventorum's normalisation, let $U$ have the two unit median vectors as rows.
+The minimum-norm solution $H_i\boldsymbol{\mu}=U^+ (D_u,D_v)^\mathsf{T}$
+gives the tangent-plane gradient even when the medians are oblique.
+The CPU and GPU use the same sparse operator for both Kutta conditions.
+The wake strengths and the Trefftz drag do not change.
+
+The ramp limits come from a comparison with a fine-mesh reference.
+The wings are rectangular, AR 5, with NACA 0006, 0012 and 2412 sections, 30 and 45 deg sweep,
+and 4 and 10 deg angle of attack. The coarse meshes have 6 to 66 uniform strips
+or 8 to 22 cosine strips per half-span, and 36, 40 or 72 panels per side of the section (93 meshes).
+For each case the reference uses only the solved doublets of a cosine mesh with 60 strips
+and 112 panels per side. Cubic splines in span (on the positive half only) and in the signed cosine
+angle around the section give the two surface derivatives. Bernoulli's equation then gives $C_p$.
+Each coarse panel of rows 0, 1 and 2 is compared with the reference at its own centre:
+the same span fraction, the same local $x/c$ and the same side.
+A read point at one fixed span fraction for all meshes is not correct, because the root pressure
+changes strongly with the span fraction near the apex.
+From the 48 by 80 to the 60 by 112 mesh the reference changes by at most 0.04 (NACA 0012),
+0.05 (NACA 2412) and 0.20 (NACA 0006) at the sample points.
+
+The table gives the mean of the root-mean-square $C_p$ error of the six panels of each case
+(the six panels of one mesh at one incidence have equal weight), for bands of $R$.
+The last column gives the number of cases where Green-Gauss alone is more accurate.
+
+| $R$ | Cases | Green-Gauss | Directional | Ramp 0.7 to 0.9 | Green-Gauss better |
+| --- | --- | --- | --- | --- | --- |
+| below 0.7 | 12 | 0.085 | 0.114 | 0.085 | 12 |
+| 0.7 to 0.9 | 12 | 0.130 | 0.106 | 0.104 | 4 |
+| 0.9 to 2 | 42 | 0.218 | 0.106 | 0.106 | 11 |
+| 2 to 5 | 48 | 0.543 | 0.137 | 0.137 | 0 |
+| above 5 | 72 | 35.716 | 0.765 | 0.765 | 0 |
+
+Over all 186 cases the mean error is 14.029 with Green-Gauss alone, 0.369 with the directional
+fit alone, 0.501 with the earlier ramp from 4.3 to 5.4 radii and 0.367 with the ramp from 0.7 to 0.9.
+A search on a grid of 0.05 radius gives the lowest mean, 0.367, for limits near 0.75 and 0.8.
+For NACA 0012 and 2412 alone the best start is 0.7 and the best end is 0.75 to 0.85.
+Ventorum uses 0.7 and 0.9: a finite width keeps the operator continuous in the sweep offset.
+Where Green-Gauss is better above $R = 0.9$, it is better by at most 0.03, all at 45 deg sweep and mostly at 4 deg.
+With cosine span spacing and 16 or more strips, NACA 0012 and 2412 at 30 deg sweep give $R$ below 0.5,
+so these results do not change. At 45 deg the 16-strip cosine mesh gives $R$ from 0.70 to 0.78 for these two sections.
+The thin NACA 0006 nose gives $R$ from 0.95 to 3.1 on the same cosine meshes.
+The large errors above $R = 5$ come from NACA 0006: 36 chord panels do not resolve its nose
+radius of 0.004 chord, and both methods have errors of order 1 there.
+These limits are tested only for these three sections, the two incidences and rows 0 to 2.
+The script that produces the numbers is kept with the evidence of this change.
+
+For the odd field $\mu=y$ with unit slope, the exact gradient is
+$\mathbf{e}_y-n_y\mathbf{n}$. The full directional rows give it to round-off.
+Inside the ramp the blend gives an error between that of Green-Gauss and zero.
+
+The trust check estimates the radius from the input section, which can differ slightly from the mesh fit.
+It warns whenever the half-strip offset exceeds five input nose radii, also with the directional fit.
+This warning is about the rows aft of rows 0 to 2. There the gradient stays Green-Gauss,
+and a wide root strip can still give large local pressure errors. The trust score covers integrated loads.
 Compare pressure at fixed local $x/c$ and span fraction on the same side of the wing.
-Use a narrower root strip, for example cosine spacing.
+Use a narrower root strip, for example the default cosine span spacing.
+
+### Pressure Coefficient
 
 Without body rates, the local pressure coefficient $C_p$ is determined from Bernoulli's equation:
 

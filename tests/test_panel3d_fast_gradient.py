@@ -147,6 +147,22 @@ def test_operator_matches_reference_on_wing_meshes(wing_meshes):
         _check(nodes, std, cen, nrm, area, mesh.wake_edges, kinds=mesh.kind)
 
 
+@pytest.mark.parametrize("sweep", [45., 33.])
+def test_operator_matches_reference_at_swept_root(sweep):
+    """Compare the sparse rows, including explicit zeros, at a swept nose."""
+    wing = _rect_wing(semi_span=2.5)
+    wing.sweep_le = np.radians(sweep)
+    wing.spacing = "uniform"
+    mesh = mesh_lifting_surface(wing, _naca4(0., 0., 0.12), n_chord=36, n_span=11, half=True)
+    full = reconstruct_full_mesh(mesh)
+    args = _inputs(full.nodes, full.panels)
+    op = build_surface_gradient_operator(*args, full.wake_edges, full.kind)
+    ref = _build_surface_gradient_operator_reference(*args, full.wake_edges, full.kind)
+    # The second chord neighbour enters only through the directional fit.
+    assert op[:3, 4].nnz > 0
+    _assert_same_operator(op, ref)
+
+
 def test_operator_matches_reference_without_kinds(wing_meshes):
     for mesh in wing_meshes.values():
         nodes, std, cen, nrm, area = _inputs(mesh.nodes, mesh.panels)

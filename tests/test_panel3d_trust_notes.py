@@ -410,28 +410,35 @@ def test_steep_root_mesh_checks_direct():
 
 
 @pytest.mark.parametrize("kutta", ["morino", "pressure"])
-def test_swept_nose_pressure_note(kutta):
+@pytest.mark.parametrize("sweep,nc", [(45., 8), (45., 36), (10., 36)])
+def test_swept_nose_pressure_note(kutta, sweep, nc):
     """Keep the local Cp warning separate from the score for integrated loads."""
     wing = _straight_wing(semi_span=2.5)
-    wing.sweep_le = np.radians(45.0)
+    wing.sweep_le = np.radians(sweep)
     wing.sections[0].shape = airfoil("0012", n_points=21).coords
     cond = FlightCondition(V_inf=30.0, alpha=np.radians(10.0))
-    settings = SolverSettings(n_panels=6, n_chord=36, spacing="uniform", panel_backend="numpy", panel_kutta=kutta)
+    settings = SolverSettings(n_panels=6, n_chord=nc, spacing="uniform", panel_backend="numpy", panel_kutta=kutta)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         result = make_solver("panel3d").solve(vt.Aircraft(surfaces=[wing]), [cond], settings)[0]
     trust = result.totals.trust
     notes = [w for w in trust.warnings if "Swept leading edge" in w]
+    if sweep == 10.:
+        assert notes == []
+        assert not any("Swept leading edge" in w for w in result.details["notes"])
+        return
+    # A resolved nose still has pressure errors aft of the first rows.
     assert len(notes) == 1
     note = notes[0]
     assert "Cp" in note and "root" in note and "nose radii" in note and "cosine" in note
+    assert "directional differences" in note and "aft" in note and "narrower root strip" in note
     assert "section coordinates" not in note
     assert note in result.details["notes"]
     assert not any(note in str(w.message) for w in caught)
 
     wing.spacing = "uniform"
     coords = [airfoil(s.shape).coords for s in wing.sections]
-    mesh = mesh_lifting_surface(wing, coords, n_chord=36, n_span=6, half=True)
+    mesh = mesh_lifting_surface(wing, coords, n_chord=nc, n_span=6, half=True)
     assert note in panel3d_swept_nose_notes([wing], mesh, [coords])
     assert note not in panel3d_convergence_notes([wing], 36)
     inputs = dict(AR=5.0, CL=0.6, CDi=0.02, solver_type="panel3d", n_chord=36, n_span=22)
@@ -448,16 +455,30 @@ def _root_note(wing: LiftingSurface, ns: int, nc: int = 36) -> list[str]:
     return panel3d_swept_nose_notes([wing], mesh, [coords])
 
 
+def test_swept_root_note_uses_the_nose_on_a_tilted_station():
+    """The point farthest from the root can be at maximum thickness."""
+    wing = _straight_wing(dihedral_deg=8., semi_span=2.5)
+    wing.spacing = "uniform"
+    assert _root_note(wing, 6) == []
+    wing.sweep_le = np.radians(45.)
+    assert _root_note(wing, 22) == []
+    assert len(_root_note(wing, 6)) == 1
+    assert len(_root_note(wing, 6, nc=8)) == 1
+
+
 def test_swept_root_offset_uses_section_leading_edges():
     """Use the mesh leading edge [m], also with section offsets that override the sweep [rad]."""
     wing = _straight_wing(semi_span=2.5)
     wing.spacing = "uniform"
     assert _root_note(wing, 6) == []
     wing.sections[1].x_le = 2.5
-    notes = _root_note(wing, 6)
+    assert _root_note(wing, 22) == []
+    assert len(_root_note(wing, 6)) == 1
+    notes = _root_note(wing, 6, nc=8)
     assert len(notes) == 1 and "Swept leading edge at the root" in notes[0]
     wing.is_symmetric = False
     assert _root_note(wing, 6) == []
+    assert _root_note(wing, 6, nc=8) == []
     wing.is_symmetric = True
     coords = [airfoil(s.shape).coords for s in wing.sections]
     mesh = mesh_lifting_surface(wing, coords, n_chord=36, n_span=6, half=True)
@@ -469,8 +490,12 @@ def test_swept_root_offset_uses_section_leading_edges():
 
 
 @pytest.mark.parametrize("sweep,spacing,ns,nc,warn", [
+    (45.0, "uniform", 6, 8, True),
+    (45.0, "uniform", 11, 8, True),
     (45.0, "uniform", 6, 36, True),
     (45.0, "uniform", 11, 36, True),
+    (45.0, "uniform", 16, 36, True),
+    (45.0, "uniform", 17, 36, False),
     (45.0, "uniform", 22, 72, False),
     (45.0, None, 16, 36, False),
     (45.0, None, 22, 36, False),
