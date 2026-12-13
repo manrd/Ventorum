@@ -110,6 +110,20 @@ def test_station_newton_agrees_with_the_march_reference(kind, law, h_fix):
     np.testing.assert_allclose([ref[0][0], ref[1][0], ref[2][0]], new[:3], rtol=1e-11, atol=0.0)
 
 
+def test_initial_trip_with_subcritical_upstream_station():
+    """Both initial marches use the trip until the coupled solve predicts the downstream state."""
+    start = (4e-4, 2.54 * 4e-4, 0.43, 1.0)
+    guess = (4.5e-4, 9e-4, 0.06)
+    trip = 0.95
+    ref = mr.station_newton(eq.TRANSITION, tuple(np.array([v]) for v in start), np.array([0.992]),
+                            np.array([0.02]), 1e6, tuple(np.array([v]) for v in guess),
+                            ncrit=np.array([0.5]), w_forced=np.array([trip]))
+    fast = vnb.station_newton(eq.TRANSITION, start, 0.992, 0.02, 1e6, guess, 0.5, trip, False, 0.0, 0.0, np.nan)
+    assert ref[3][0] and fast[3]
+    assert ref[4][0] == fast[4] == trip
+    np.testing.assert_allclose([a[0] for a in ref[:3]], fast[:3], rtol=1e-12)
+
+
 def _evaluate_both(setup, st):
     """Return (R, J) of the reference and of the compiled equations at one state."""
     P, B = vii._p_and_b(setup, st)

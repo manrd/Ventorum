@@ -6,7 +6,9 @@ from __future__ import annotations
 import math
 import warnings
 
+import numpy as np
 import pytest
+import torch
 
 from ventorum.airfoil import airfoil
 from ventorum.panel2d import coupling, vii
@@ -55,7 +57,6 @@ def test_transition_rule_note():
     assert "upper side" in transition_rule_note((1.0 + 2.0 * e, 0.5))
 
 
-@pytest.mark.xfail(strict=True, reason="Known defect: at low ncrit the coupled transition interval alternates because the coupled equations have no downstream laminar prediction at the transition station. A fix of the coupled equations is open.")
 def test_low_ncrit_transition_interval_is_stable():
     """The transition interval must not alternate between two stations at low ncrit."""
     system = coupling.build_coupling_system(airfoil("0012", n_points=161), 4.0)
@@ -66,6 +67,53 @@ def test_low_ncrit_transition_interval_is_stable():
     assert _rule_intervals(setup, result.state) == tuple(result.state.itr)
     out = vii.case_outputs(setup, result.state, result.ue)
     assert all(-vii.EPS_W <= w <= 1.0 + vii.EPS_W for w in out["transition_fraction"])
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_coupled_onset_matches_the_laminar_prediction(device):
+    """Check the crossing and both interval Jacobians on the converged lower surface."""
+    from ventorum.ibl2d import equations as eq
+    from ventorum.ibl2d import march as mr
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    system = coupling.build_coupling_system(airfoil("0012", n_points=161), 4.0)
+    setup = vii.CaseSetup(system, 1e6, 0.5, (1.0, 1.0))
+    state = vii.initial_state(setup, sweeps=6)
+    result = vii.newton_solve([setup], [state], tol=1e-6, max_iter=30, omega0=[1.0],
+                              xp=torch, device=device, dtype=torch.float64)[0]
+    assert result.converged, result.reason
+    assert _rule_intervals(setup, state) == tuple(state.itr)
+    assert state._onset[1] and state.copy()._onset == state._onset
+    ue, ds, _ = vii.host_edge(setup, state)
+    a, b = vii._sides(setup, state)[1][state.itr[1]:state.itr[1] + 2]
+    dx = np.array([system.s[b] - system.s[a]])
+    start = tuple(np.array([x]) for x in (state.x[a, 0], ds[a], state.x[a, 2], ue[a]))
+    assert vii._laminar_rate(setup, start[0], start[1], start[3])[0] == 0.0
+    _, _, n2, ok, _ = mr.station_newton(eq.LAMINAR, start, ue[[b]], dx, setup.re_l, start[:3])
+    assert ok[0] and n2[0] >= setup.ncrit
+    w = mr._march_fraction(np, start, n2, dx, setup.re_l, setup.ncrit, 2.0)
+    out = vii.case_outputs(setup, state, ue)
+    assert abs(out["transition_fraction"][1] - w[0]) < 1e-12
+    assert abs(out["xtr"][1] - ((1 - w[0]) * system.x_over_c[a] + w[0] * system.x_over_c[b])) < 1e-12
+
+    lists = vii._build_lists([setup], [state])
+    preliminary = state.copy()
+    preliminary._onset = (False, False)
+    initial_lists = vii._build_lists([setup], [preliminary])
+    assert initial_lists is not lists
+    assert not initial_lists.kinds[eq.TRANSITION]["onset"].any()
+    assert lists.kinds[eq.TRANSITION]["onset"][-1] and lists.kinds[eq.POST]["onset"][-1]
+    xd = state.x.copy()
+    xd[:, 1] = ds
+    args = (xd[None], ue[None], np.array([setup.re_l]))
+    ref = vii._evaluate_reference(vii._Backend(np), lists, *args, True)
+    be = vii._Backend(torch, device=device, dtype=torch.float64)
+    actual = vii._evaluate(be, lists, *(be.arr(x) for x in args), True)
+    rows = slice(3 * b, 3 * (b + 2))
+    for value, expected in zip(actual, ref):
+        block = expected[0, rows]
+        np.testing.assert_allclose(be.host(value)[0, rows], block, rtol=0.0, atol=1e-12 * max(1.0, np.max(abs(block))))
 
 
 @pytest.mark.slow

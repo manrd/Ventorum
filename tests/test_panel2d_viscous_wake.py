@@ -224,6 +224,37 @@ def test_wake_sawtooth_index():
     assert np.isnan(wake_sawtooth_index(np.full(30, np.nan)))
 
 
+@pytest.mark.parametrize("height", [None, 0.5])
+def test_sharp_edge_extrapolates_in_arc_length(height):
+    """Both the free stream and each source column obey the end slopes and the Kutta condition."""
+    from ventorum.panel2d.coupling import build_coupling_system
+
+    shape = airfoil("4412", closed_te=True)
+    system = build_coupling_system(shape, 0.0, height=height)
+    gamma = np.column_stack((system.gamma_inv, system.gamma_src))
+    assert system.te_gap == 0.0
+    np.testing.assert_allclose(gamma[0], -gamma[-1], atol=1e-12, rtol=1e-12)
+    for ends in (slice(0, 3), slice(-1, -4, -1)):
+        lengths = np.linalg.norm(np.diff(system.nodes[ends], axis=0), axis=1)
+        assert lengths[1] > 2.0 * lengths[0]
+        a, b, c = gamma[ends]
+        np.testing.assert_allclose(a - b, (b - c) * lengths[0] / lengths[1], atol=1e-12, rtol=1e-12)
+
+
+def test_closed_cambered_section_has_smooth_wake():
+    """A sharp edge on the cosine mesh retains the lift of the cambered section."""
+    sharp = solve_viscous(airfoil("4412", closed_te=True), 0.0, 1e6)
+    blunt = solve_viscous(airfoil("4412"), 0.0, 1e6)
+    assert sharp.converged and blunt.converged, (sharp.reason, blunt.reason)
+    assert wake_sawtooth_index(sharp.wake["theta"]) < 0.05
+    assert "near-wake sawtooth" not in sharp.reason
+    assert abs(sharp.Cl / blunt.Cl - 1.0) < 0.05
+    assert abs(sharp.Cl_circulation / blunt.Cl_circulation - 1.0) < 0.05
+    assert abs(sharp.wake["theta"][0] - sharp.theta[[0, -1]].sum()) < 1e-6 * sharp.wake["theta"][0]
+    displacement = sharp.delta_star[[0, -1]].sum()
+    assert abs(sharp.wake["H"][0] * sharp.wake["theta"][0] - displacement) < 1e-6 * displacement
+
+
 def test_wake_sawtooth_note_only_on_converged_rows():
     """The note fires on a converged row above the limit, not on a smooth or a failed row."""
     saw = 5e-3 * (1.0 + 0.25 * (-1.0) ** np.arange(30))
