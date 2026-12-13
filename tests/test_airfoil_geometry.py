@@ -272,3 +272,84 @@ def test_notes_do_not_hide_hard_defects():
     collapsed = AirfoilShape(coords=np.zeros((10, 2)))
     with pytest.raises(AirfoilGeometryError, match="repeated consecutive points"):
         collapsed.validate()
+
+
+_KNOWN_LIMIT = "smooth section, coarse grid, known limit of the screen"
+_FOUR_DIGIT = [
+    "0006", "0009", "0012", "0015", "0018", "0021", "0024", "1408", "2408", "2412", "2415",
+    "2418", "2424", "4412", "4415", "4421", "6409", "6412", "6418", "8412", "9512", "2206",
+    "2812", "6306", "9906", "1301",
+]
+_FIVE_DIGIT = [
+    "21012", "22012", "23012", "23015", "23018", "23021", "24012", "25012", "25018", "23006",
+    "25006",
+]
+# Generator grids that still give a note. A strict xfail test below covers each one.
+_GENERATOR_LIMITS = {("21012", 81, "uniform"), ("22012", 41, "uniform")}
+
+
+def _extra_notes(shape):
+    """Return the messages other than a plain surface-order note."""
+    plain = ("note: non-monotonic x on the upper surface", "note: non-monotonic x on the lower surface")
+    return [note for note in shape.problems() if note not in plain]
+
+
+def test_generator_sections_have_no_extra_notes():
+    """Smooth NACA sections from the generator give no new note on most grids."""
+    found = []
+    for code in _FOUR_DIGIT + _FIVE_DIGIT:
+        for n_points in (41, 61, 81, 161, 321):
+            for spacing in ("cosine", "uniform"):
+                if (code, n_points, spacing) in _GENERATOR_LIMITS:
+                    continue
+                for closed_te in (False, True):
+                    shape = AirfoilShape.naca(code, n_points=n_points, spacing=spacing, closed_te=closed_te)
+                    notes = _extra_notes(shape)
+                    if notes:
+                        found.append((code, n_points, spacing, closed_te, notes))
+    assert found == []
+
+
+@pytest.mark.parametrize("code", ["0006", "2412", "4421", "9512", "23012"])
+@pytest.mark.parametrize("n_points", [81, 161, 321])
+def test_repanel_and_cosine_of_smooth_sections(code, n_points):
+    """The package repaneling of a smooth section gives no new note at these counts."""
+    shape = AirfoilShape.naca(code, n_points=n_points)
+    for panels in (60, 80, 100, 160, 240, 400):
+        assert _extra_notes(shape.repanel(panels)) == []
+    for per_side in (40, 80):
+        assert _extra_notes(shape.repanel_cosine(per_side)) == []
+
+
+@pytest.mark.xfail(strict=True, reason=_KNOWN_LIMIT)
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(lambda: AirfoilShape.naca("22012", n_points=41, spacing="uniform"), id="22012-41-uniform"),
+        pytest.param(lambda: AirfoilShape.naca("21012", n_points=81, spacing="uniform"), id="21012-81-uniform"),
+        pytest.param(lambda: AirfoilShape.naca("6306", n_points=161).repanel(40), id="6306-repanel-40"),
+        pytest.param(lambda: AirfoilShape.naca("21012", n_points=81).repanel(40), id="21012-repanel-40"),
+        pytest.param(lambda: AirfoilShape.naca("6306", n_points=41).repanel_cosine(40), id="6306-cosine-40"),
+        pytest.param(lambda: AirfoilShape.naca("9906", n_points=41).repanel(100), id="9906-repanel-100"),
+        pytest.param(lambda: AirfoilShape.naca("9906", n_points=41).repanel_cosine(40), id="9906-cosine-40"),
+    ],
+)
+def test_smooth_coarse_sections_without_notes(build):
+    """These smooth sections still give a note: about 20 panels per surface or uniform spacing."""
+    assert _extra_notes(build()) == []
+
+
+@pytest.mark.parametrize(("n_points", "per_side"), [(41, 40), (41, 80), (81, 80)])
+def test_cosine_repanel_of_a_one_percent_section_has_uneven_nose_panels(n_points, per_side):
+    """The nose panels of this output are uneven, so the spacing note is correct."""
+    shape = AirfoilShape.naca("1301", n_points=n_points).repanel_cosine(per_side)
+    assert any("irregular leading-edge spacing" in note for note in shape.problems())
+
+
+def test_mean_line_note_gives_the_ratio_to_the_limit():
+    """The note gives the ratio [-] of the departure to the larger limit."""
+    notes = [note for note in _noisy_section().problems() if "mean-line" in note]
+    assert len(notes) == 1
+    ratio = float(notes[0].split(" is ")[1].split(" times")[0])
+    assert ratio > 1.0
+    assert "(0.5% of the maximum or 0.75% of the local thickness)" in notes[0]

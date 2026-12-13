@@ -908,8 +908,8 @@ def _mean_line_notes(coords: np.ndarray, k: int) -> list[str]:
     Returns
     -------
     list of str
-        One note at the largest relative departure, with x/c [-],
-        or an empty list.
+        One note at the largest relative departure, with x/c [-] and
+        the ratio of the departure to the limit [-], or an empty list.
     """
     upper, lower = coords[k::-1], coords[k:]
     if np.any(np.diff(upper[:, 0]) <= 0) or np.any(np.diff(lower[:, 0]) <= 0):
@@ -947,7 +947,10 @@ def _mean_line_notes(coords: np.ndarray, k: int) -> list[str]:
         if score[i] > peak:
             peak, station = score[i], x[i + 1]
     if peak > 1.0:
-        return [f"note: mean-line oscillation near x/c = {station:.5g} exceeds the thickness limit"]
+        return [
+            f"note: mean-line oscillation near x/c = {station:.5g} is {peak:.2f} times the limit "
+            "(0.5% of the maximum or 0.75% of the local thickness)"
+        ]
     return []
 
 

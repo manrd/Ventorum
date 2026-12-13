@@ -115,13 +115,18 @@ indicators to locate points for inspection. The numerical limits are
 Ventorum screening criteria. Neither source specifies these cutoffs.
 See {doc}`/user/how_to_check_airfoil` for a reproducible example.
 
-The limits separate the following cases in the geometry tests and
-free-air Ventorum-2D sweeps. The sweeps used free transition at Reynolds
-numbers of 0.5, 2 and 7.6 million and angles of -2, 0 and 4 deg.
+The limits were chosen to clear the smooth controls and to flag the
+listed defects. In the Ventorum-2D sweeps (3 angles × 3 Reynolds numbers
+per case), some defects below the limits and some smooth coarse sections
+also lost convergence. A note marks a point to inspect, not a predicted
+failure. The sweeps used free transition at Reynolds numbers of 0.5, 2
+and 7.6 million and angles of -2, 0 and 4 deg.
 
 - **Spacing and order.** The four-to-one limit leaves the cosine meshes
-  clear and catches a split at 5 percent of a nose panel. The split
-  reduced convergence. Swapping points can also make the polygon cross
+  clear and catches a split at 5 percent of a nose panel. A split at
+  25 percent of the panel gives no note. Both splits reduced convergence
+  by the same amount, so this limit does not predict convergence.
+  Swapping points can also make the polygon cross
   itself. A reversal in chord axes identifies the panel even when a
   rotation hides it in the input axes.
 - **Turns.** On a NACA 0009 with 161 points, moving the first upper
@@ -141,6 +146,16 @@ numbers of 0.5, 2 and 7.6 million and angles of -2, 0 and 4 deg.
 Smaller changes can also affect a solution. Some smooth thin sections
 on coarse grids failed to converge without a local shape defect.
 Check mesh resolution and convergence separately.
+
+A smooth section can also get a note. Uniform spacing or about 20
+panels per surface can give a slope-jump or mean-line note, for example
+at a change of curvature in a five-digit mean line or near the camber
+peak of a NACA 9906. The tests list these cases as known limits.
+Tabulated historical coordinates with few digits often give the
+mean-line note near the nose or the trailing edge. There, rounding
+and coarse stations can change the sign of the second difference.
+Compare such a note with the source of the coordinates before you
+change the points.
 
 ## Implementation
 
