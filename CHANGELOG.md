@@ -72,6 +72,10 @@ a minor version can change a public interface.
 - Agent tools: a wing or section `shape` accepts airfoil coordinate text (Selig or Lednicer) as the 2D airfoil tools do; file paths are documented. The parser checks the outline of the text, so each solver refuses a bad outline with the same message.
 - Agent tools: the 3D panel analysis accepts the pressure Kutta condition, settings accept the spanwise spacing schemes of the Python API, and the panel analysis can return the node coordinates (rounded to 6 decimal places) and panel indices (`return_mesh`). `settings_used` repeats the spacing, with a note when the Fourier solver ignores it.
 - Agent tools: a null condition estimate comes with `condition_number_reason`; `get_tool_schemas` has a compact export for clients with a small context.
+- Estimate the work of dynamic derivatives, time histories and indicial responses before a solve (`estimate_only=True`).
+- Report completed frequencies and time steps of long unsteady solves through a callback or a flushed line on stderr (`progress=`).
+- Show a trailing-edge panel to wake row length ratio outside [0.8, 1.25] in the trust warnings of unsteady results.
+
 - Add optional elliptic bodies to aircraft geometry, copies and JSON.
   The new `ventorum.bodies` package computes isolated loads, ground clearance
   and geometry inputs for parasite drag. Solver totals still cover the lifting

@@ -81,8 +81,9 @@ from __future__ import annotations
 import copy
 import dataclasses
 import math
+import sys
 import warnings
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -126,6 +127,36 @@ MAX_VERIFIED_K = 1.0
 
 #: Minimum discrete wake length in reference chords [-] without a short-wake note.
 MIN_TRUST_WAKE_CHORDS = 5.0
+
+
+def _validate_run_options(estimate_only: bool, progress: bool | Callable[[int, int], None]) -> None:
+    """Check the work and progress options before the solver builds the lattice."""
+    if not isinstance(estimate_only, (bool, np.bool_)):
+        raise InputError("estimate_only must be a boolean.")
+    if not isinstance(progress, (bool, np.bool_)) and not callable(progress):
+        raise InputError("progress must be a boolean or a callable that takes (completed, total).")
+
+
+def _progress_callback(
+    progress: bool | Callable[[int, int], None], unit: str, total: int, *, offset: int = 0,
+) -> Callable[[int], None] | None:
+    """Count completed frequencies or steps across one or two marches."""
+    if not callable(progress) and not progress:
+        return None
+    last = 0
+
+    def report(index: int) -> None:
+        """Omit repeated steps after a GPU restart and the extra frequency probe."""
+        nonlocal last
+        completed = offset + index
+        if last < completed <= total:
+            if callable(progress):
+                progress(completed, total)
+            else:
+                print(f"{unit} {completed}/{total}", file=sys.stderr, flush=True)
+            last = completed
+
+    return report
 
 
 def _json_float(value: float | None) -> float | None:
@@ -720,11 +751,14 @@ def _build_unsteady_trust(
     r_min = float(np.min(dx_te_ratio))
     r_max = float(np.max(dx_te_ratio))
     if r_min < DX_TE_RATIO_MIN or r_max > DX_TE_RATIO_MAX:
-        trust_notes.append(
-            f"Note: trailing-edge panel length ratio dx_TE/dx_w spans [{r_min:.3f}, {r_max:.3f}], "
+        ratio_note = (
+            f"Warning: trailing-edge panel length ratio dx_TE/dx_w spans [{r_min:.3f}, {r_max:.3f}], "
             f"outside [{DX_TE_RATIO_MIN:g}, {DX_TE_RATIO_MAX:g}]. All strips share one wake time step "
             "dt = dx_w / V_inf; strong taper causes local phase-step mismatch at the trailing edge."
         )
+        trust_notes.append(ratio_note)
+        if trust_copy is not None:
+            trust_copy.warnings.append(ratio_note)
 
     k_max = float(np.max(k_values))
     if k_max > MAX_VERIFIED_K:
@@ -889,7 +923,9 @@ def dynamic_derivatives(
     wake_chords: float = 5.0,
     axes: str = "body",
     controls: Sequence[str] = (),
-) -> DynamicDerivativesResult:
+    estimate_only: bool = False,
+    progress: bool | Callable[[int, int], None] = False,
+) -> DynamicDerivativesResult | int:
     """Compute frequency-dependent longitudinal and control dynamic derivatives via harmonic vortex rings.
 
     Solves small-amplitude harmonic pitch, heave and optional named
@@ -942,6 +978,13 @@ def dynamic_derivatives(
         ``"<C>_delta_<name>"`` and ``"<C>_delta_dot_<name>"`` [1/rad]
         (nondimensional rate ``delta_dot c_ref / (2 V_inf)``). Requires a
         chordwise lattice (``n_chord >= 2``). Default ``()``.
+    estimate_only : bool, optional
+        Return the agent work estimate in equivalent kernel pair evaluations
+        [-] without a solve. The estimate assumes a loaded mean state.
+    progress : bool or callable, optional
+        Call ``progress(completed, total)`` after each requested frequency.
+        Exclude the extra internal probe. True prints and flushes one line
+        on stderr per frequency. The default is False.
 
     Returns
     -------
@@ -950,6 +993,8 @@ def dynamic_derivatives(
         derivatives, complex responses ``H_theta``, ``H_z``, ``H_pureq`` and
         ``H_delta``, steady mean state, trust assessment, trust notes and mesh
         metadata.
+    int
+        Estimated work [-] if ``estimate_only=True``.
 
     Raises
     ------
@@ -973,6 +1018,7 @@ def dynamic_derivatives(
         validate_solver_settings,
     )
 
+    _validate_run_options(estimate_only, progress)
     k_req = _validate_k(k)
     wc = _validate_wake_chords(wake_chords)
     ax = _validate_axes(axes)
@@ -1012,6 +1058,13 @@ def dynamic_derivatives(
     lattice = solver.build(ac, sett, condition, None, rp, fingerprint=fp)
     ground = ground_plane_from_condition(lattice, condition, rp)
 
+    if estimate_only:
+        from ventorum.agent.tools import _harmonic_work
+
+        # Use the resolved Python mesh without the agent's automatic panel cap.
+        sett.n_chord = int(lattice.n_chord)
+        return _harmonic_work(ac, sett, condition, n_k=len(k_req), wake_chords=wc, n_controls=len(ctrl_names))
+
     # Assemble harmonic ring system once and solve all requested k plus the k -> 0 probe.
     k_probe = float(K_ZERO_PROBE)
     probe_hits = np.flatnonzero(np.isclose(k_req, k_probe, rtol=0.0, atol=1.0e-15))
@@ -1034,7 +1087,10 @@ def dynamic_derivatives(
         controls=ctrl_names,
         wake_alignment=sett.wake_alignment,
     )
-    resp = system.solve(k_solve, _pure_pitch_rate=_pure_pitch_heave_scale(system) is None)
+    resp = system.solve(
+        k_solve, _pure_pitch_rate=_pure_pitch_heave_scale(system) is None,
+        progress=_progress_callback(progress, "frequency", len(k_req)),
+    )
     pureq_solve, pureq_combined = _solve_pure_pitch_rate_responses(system, resp, k_solve)
 
     # Steady base solve on the identical lattice for the preserved steady trust

@@ -34,6 +34,7 @@ how_to_rate_derivatives
 how_to_height_derivatives
 how_to_dynamic_derivatives
 how_to_time_response
+unsteady_work
 how_to_free_flight
 derivative_matrix
 how_to_gradients
