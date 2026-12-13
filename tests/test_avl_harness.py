@@ -451,6 +451,7 @@ def _fake_solve_avl(fail_at=None):
             CLtot=0.1 * alpha_deg, Cmtot=-0.02 * alpha_deg, CYtot=-0.01 * beta_deg,
             Cl_prim=-0.003 * beta_deg, Cn_prim=0.002 * beta_deg,
             CLa=999.0, Cma=-999.0, CYb=999.0, Clb=999.0, Cnb=999.0, Xnp=99.0,
+            CLq=2.0, Clp=-0.4,
         )
         return case, AvlRunResult(ok=True, banner="Athena Vortex Lattice Program Version 3.52",
                                   forces=parsed, stabderivs=parsed)
@@ -528,6 +529,78 @@ def _fake_timing() -> dict:
         "avl_failed_runs": {"avl_native": 0, "avl_enhanced": 0, "avl_session": 0},
         "workers": 2, "repeats": 1,
     }
+
+
+def _comparison_text(record):
+    """Render one record with fixed metadata and no timing run."""
+    meta = {"date": "d", "ventorum_version": "v", "git_commit": "c", "avl_banner": "b",
+            "cpu_cores": 2, "workers": 2}
+    return compare.write_markdown(meta, [dict(record, timing=_fake_timing())])
+
+
+@pytest.mark.parametrize("h", [None, 0.5])
+def test_rate_comparison_uses_stability_axes_and_the_base_condition(tmp_path, monkeypatch, h):
+    """Check both wake columns against the rate solver and the AVL ST table."""
+    monkeypatch.setattr(compare, "solve_avl", _fake_solve_avl())
+    spec = _small_spec(h)
+    record = compare.run_set(None, spec, 6, [-4.0, 4.0], tmp_path, 10.0)
+    derivs = record["derivatives"]
+    text = _comparison_text(record)
+    assert "not available yet" not in text
+    assert "stability axes" in text and "p b/(2V)" in text
+    assert derivs["avl_rates"]["CLq"] == 2.0
+    for wake in ("body", "freestream"):
+        rates = derivs[f"ventorum_{wake}_rates"]
+        if h is not None and wake == "body":
+            assert rates is None
+            continue
+        cond = vt.FlightCondition(V_inf=compare.V_INF, alpha=np.radians(4.0), h=h)
+        settings = compare.ventorum_settings(6, wake)
+        expected = vt.rate_derivatives(spec["build"](), cond, settings, axes="stability")
+        assert set(rates) == set(compare.RATE_VARS)
+        for key, value in expected.derivatives.items():
+            assert rates[key.replace("_", "")] == pytest.approx(value, rel=1e-12, abs=1e-14)
+    for name in compare.RATE_VARS:
+        row = next(line for line in text.splitlines() if line.startswith(f"| {name} |"))
+        cells = [c.strip() for c in row.strip("|").split("|")]
+        avl = derivs["avl_rates"][name]
+        assert float(cells[3]) == avl
+        for i, wake in enumerate(("body", "freestream"), start=1):
+            rates = derivs[f"ventorum_{wake}_rates"]
+            if rates is None:
+                assert cells[i] == cells[i + 3] == "n/a"
+            else:
+                assert float(cells[i]) == pytest.approx(rates[name], rel=0, abs=5e-7)
+                assert float(cells[i + 3]) == pytest.approx(rates[name] - avl, rel=0, abs=5e-7)
+
+
+def test_rate_comparison_reports_failures_separately(tmp_path, monkeypatch):
+    """Failed rate solves leave the other wake and the static results intact."""
+    real = vt.rate_derivatives
+
+    def broken(ac, condition, settings, **kwargs):
+        if settings.wake_alignment == "body":
+            raise RuntimeError("rate solver failure")
+        return real(ac, condition, settings, **kwargs)
+
+    monkeypatch.setattr(compare, "solve_avl", _fake_solve_avl(fail_at=(4.0, 0.0)))
+    monkeypatch.setattr(vt, "rate_derivatives", broken)
+    record = compare.run_set(None, _small_spec(), 6, [4.0], tmp_path, 10.0)
+    derivs = record["derivatives"]
+    assert derivs["ventorum_body"] is not None and derivs["ventorum_body_rates"] is None
+    assert derivs["avl_rates"] is None
+    text = _comparison_text(record)
+    assert "rate solver failure" in text
+    rate = derivs["ventorum_freestream_rates"]["Clp"]
+    assert f"| Clp | failed | {rate:.6f} | failed | n/a | n/a |" in text
+
+
+def test_rate_comparison_without_a_base_row(tmp_path, monkeypatch):
+    """An omitted AVL base angle gives no comparison for that angle."""
+    monkeypatch.setattr(compare, "solve_avl", _fake_solve_avl())
+    record = compare.run_set(None, _small_spec(), 6, [2.0], tmp_path, 10.0)
+    assert record["derivatives"]["avl_rates"] is None
+    assert "the sweep has no alpha = 4 deg row" in _comparison_text(record)
 
 
 def test_failed_ventorum_solve_reads_failed(tmp_path, monkeypatch):

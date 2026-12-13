@@ -290,9 +290,23 @@ def plot_cl_vs_alpha(
 
 def plot_sweep_summary(
     results: list[SolverResult],
-    alpha_range: np.ndarray,
+    alpha_range: np.ndarray | None = None,
 ) -> Figure:
-    """Create a 1×2 summary: CL-α and drag polar side by side."""
+    """Plot the lift curve and the drag polar side by side.
+
+    Parameters
+    ----------
+    results : list[SolverResult]
+        Results of an angle-of-attack sweep.
+    alpha_range : np.ndarray or None, optional
+        Angles of attack [rad]. By default, use the flight condition of
+        each result.
+
+    Returns
+    -------
+    Figure
+        The sweep summary.
+    """
     from ventorum.utils.validation import _check_type
 
     try:

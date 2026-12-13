@@ -156,7 +156,7 @@ def plot_all_distributions(result: SolverResult) -> Figure:
     plot_induced_drag_distribution(result, ax=axes[1, 1])
 
     fig.suptitle(
-        f"LLT Results - CL={result.totals.CL:.4f}  CDi={result.totals.CDi:.6f}  "
+        f"{result.solver_type.upper()} Results - CL={result.totals.CL:.4f}  CDi={result.totals.CDi:.6f}  "
         f"e={result.totals.e:.4f}",
         fontsize=13, fontweight="bold",
     )

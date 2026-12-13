@@ -20,7 +20,7 @@ import pytest
 
 import ventorum as vt
 from ventorum.aero.system import freestream_direction, ground_normal
-from ventorum.core.errors import GroundStrikeError, ValidityError
+from ventorum.core.errors import GroundStrikeError, InputError, ValidityError
 from ventorum.ground_effect.solver import find_bank_strike_limit
 from ventorum.ground_effect import sweep as sweep_mod
 from ventorum.ground_effect import (
@@ -308,6 +308,35 @@ def test_height_must_be_finite_and_positive(small_wing, bad_h):
 def test_sweep_refuses_non_finite_angles(small_wing):
     with pytest.raises(ValueError, match="alphas_deg"):
         GroundEffectSweep(small_wing, settings=_mesh(12, 2)).run_sweep([0.5], [float("nan")])
+
+
+@pytest.mark.parametrize("heights, alphas, name", [
+    ([1.0, 0.5, 1.5], [4.0], "heights"),
+    ([1.0, 1.0], [4.0], "heights"),
+    ([1.0], [2.0, 6.0, 4.0], "alphas_deg"),
+    ([1.0], [6.0, 4.0, 4.0], "alphas_deg"),
+])
+def test_sweep_refuses_unordered_or_repeated_coordinates(small_wing, heights, alphas, name):
+    """A grid difference needs distinct neighbours in order on each axis."""
+    sweep = GroundEffectSweep(small_wing, settings=_mesh(8, 2))
+    with pytest.raises(InputError, match=name):
+        sweep.run_sweep(heights, alphas, compute_strike_limit=False)
+
+
+def test_sweep_keeps_descending_coordinates_and_derivatives(small_wing):
+    """Reversing both grids preserves the derivatives at each flight state."""
+    sweep = GroundEffectSweep(small_wing, settings=_mesh(8, 2))
+    heights, alphas = [0.5, 1.0, 1.5], [2.0, 4.0, 6.0]
+    up = sweep.run_sweep(heights, alphas, compute_strike_limit=False)
+    down = sweep.run_sweep(heights[::-1], alphas[::-1], compute_strike_limit=False)
+    np.testing.assert_array_equal(down.heights, heights[::-1])
+    np.testing.assert_array_equal(down.alphas_deg, alphas[::-1])
+    assert down.result_at(0, 0, 0).CL == pytest.approx(up.CL[-1, -1, 0], rel=1e-12)
+    first = up.compute_stability_derivatives()
+    second = down.compute_stability_derivatives()
+    for key in ("CL_h", "Cm_h", "x_h", "x_alpha", "irodov_margin"):
+        assert np.all(np.isfinite(first[key]))
+        np.testing.assert_allclose(second[key], first[key][::-1, ::-1], rtol=1e-12, atol=1e-14)
 
 
 @pytest.mark.parametrize("bank", [-2.0, 0.0, 2.0])

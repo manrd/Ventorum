@@ -12,6 +12,16 @@ print(res.CL, res.CDi, res.Cl, res.h_min_over_c)
 - Contact with the ground raises `GroundStrikeError`. The lifting-line solvers raise `ValidityError` below h_min/c = 1. Both are subclasses of `ValueError`.
 - `GroundEffectSweep` runs grids of heights, angles of attack and bank angles. It uses one chordwise mesh for all cases. `compute_stability_derivatives()` gives the pitch and height aerodynamic centres and the Irodov margin `(x_alpha - x_h)/c` (stable if larger than 0; R. D. Irodov 1970). The criterion applies when the moment reference point is the centre of gravity: give it as `ref_point`. The height derivatives are differences on the height grid: when the height step is more than 0.1 of the smallest clearance, the result has a warning in `warnings` (see `h_step_over_clearance`). For the margin of one flight state with a small step, use `height_derivatives`.
 
+## Sweep order
+
+Give `heights` [m] and `alphas_deg` [deg] in strictly increasing or strictly
+decreasing order. You can choose the direction of each axis independently.
+The sweep keeps the input order in the result grids and in `result_at`.
+The stability derivatives use differences between adjacent grid points.
+If either axis changes direction or repeats a value, the sweep raises
+`InputError` before it solves any case. A single value on either axis is
+valid. The order of the bank angles `phis_deg` [deg] is unrestricted.
+
 ## Height and ground contact
 
 By default, `height_ref="ref"` sets the height `h` [m] of the moment

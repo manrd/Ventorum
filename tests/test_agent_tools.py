@@ -260,6 +260,33 @@ def test_wing_analysis_detail_levels():
     assert_error(wing_analysis(RECT, None, FAST, "verbose"), "invalid_input", "detail_level")
 
 
+@pytest.mark.parametrize("alpha_deg", [-8.0, 8.0])
+def test_sectional_diagnostics_keep_the_sign_of_the_peak_angle(alpha_deg):
+    """The largest absolute strip angle sets the signed peak [deg]."""
+    payload = wing_analysis(RECT, {"alpha_deg": alpha_deg}, FAST, "full")
+    angles = payload["spanwise_distributions"][0]["alpha_eff_deg"]
+    peak = max(angles, key=abs)
+    assert peak * alpha_deg > 0
+    # The strips have four decimal places and the peak has three.
+    assert payload["sectional_diagnostics"]["max_alpha_eff_deg"] == pytest.approx(peak, abs=0.00055)
+
+
+def test_sectional_angle_and_lift_can_peak_on_different_surfaces():
+    """The angle search includes each surface and is independent of Cl."""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from ventorum.agent.response import sectional_payload
+
+    wing = SimpleNamespace(surface_name="wing", y=[0.1], Cl=[0.8], alpha_eff=np.radians([5.0]))
+    tail = SimpleNamespace(surface_name="tail", y=[0.2, 0.5], Cl=[-0.6, -0.3], alpha_eff=np.radians([-7.0, -2.0]))
+    for surfaces in ([wing, tail], [tail, wing]):
+        diag = sectional_payload(SimpleNamespace(spanwise=surfaces))
+        assert diag["max_alpha_eff_deg"] == -7.0
+        assert diag["surface"] == "wing" and diag["peak_sectional_Cl"] == 0.8
+
+
 def test_constant_chord_area():
     p = wing_analysis({"span_m": 10.0, "chord_m": 1.0}, None, FAST, "standard")
     g = p["geometry"]

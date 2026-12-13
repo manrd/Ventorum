@@ -330,7 +330,7 @@ def geometry_payload(ac: Aircraft) -> dict[str, Any]:
 
 
 def sectional_payload(res: SolverResult) -> dict[str, Any]:
-    """Peak sectional values over all surfaces."""
+    """Return the signed peaks of sectional Cl and effective angle [deg] by magnitude."""
     best: dict[str, Any] = {"peak_sectional_Cl": None, "surface": None, "y_m": None,
                             "max_alpha_eff_deg": None}
     peak = -1.0
@@ -342,8 +342,10 @@ def sectional_payload(res: SolverResult) -> dict[str, Any]:
                 peak = abs(float(sw.Cl[i]))
                 best.update(peak_sectional_Cl=rnd(sw.Cl[i], 4), surface=sw.surface_name, y_m=rnd(sw.y[i], 4))
         if len(sw.alpha_eff):
-            v = float(np.degrees(np.max(sw.alpha_eff)))
-            max_ae = v if max_ae is None else max(max_ae, v)
+            i = int(np.argmax(np.abs(sw.alpha_eff)))
+            v = float(np.degrees(sw.alpha_eff[i]))
+            if max_ae is None or abs(v) > abs(max_ae):
+                max_ae = v
     best["max_alpha_eff_deg"] = rnd(max_ae, 3)
     best["note"] = ("Sectional values from the solver strips. The linear airfoil model has no stall; "
                     "compare peak_sectional_Cl with the real airfoil Cl_max.")

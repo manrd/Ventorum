@@ -68,7 +68,7 @@ from collections.abc import Sequence
 import numpy as np
 
 from ventorum.core.datatypes import Aircraft, FlightCondition, LiftingSurface, SolverSettings
-from ventorum.core.errors import GroundStrikeError, ValidityError
+from ventorum.core.errors import GroundStrikeError, InputError, ValidityError
 from ventorum.utils.jsonsafe import json_safe
 from ventorum.utils.parallel import estimate_panels, run_cases
 from ventorum.aero.system import make_ground_plane
@@ -540,6 +540,11 @@ class GroundEffectSweep:
         angles ``phis_deg`` are in deg (default 0.0). Raises ValueError if a height is not a finite number larger than 0,
         or if an angle is not finite.
 
+        Give heights [m] and angles of attack [deg] in strictly increasing
+        or strictly decreasing order on each axis. The sweep keeps this
+        order. A repeated value or a change of direction raises
+        ``InputError`` before the sweep starts.
+
         With ``height_ref='te'``, heights [m] refer to the root trailing edge
         of the surface with the largest projected planform area.
         ``compute_strike_limit=False`` skips only the bank strike-limit search.
@@ -556,6 +561,10 @@ class GroundEffectSweep:
         for name, arr in (("alphas_deg", a_arr), ("phis_deg", p_arr)):
             if not np.all(np.isfinite(arr)):
                 raise ValueError(f"{name} must contain only finite numbers (got {arr.tolist()}).")
+        # The grid differences need adjacent coordinates in physical order.
+        for name, arr in (("heights", h_arr), ("alphas_deg", a_arr)):
+            if not (np.all(arr[1:] > arr[:-1]) or np.all(arr[1:] < arr[:-1])):
+                raise InputError(f"{name} must be strictly increasing or strictly decreasing with no duplicates.")
         shape = (len(h_arr), len(a_arr), len(p_arr))
 
         ac = self.aircraft

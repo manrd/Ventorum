@@ -82,6 +82,7 @@ a minor version can change a public interface.
   "+0.000 %" on every platform.
 
 ### Added
+- The AVL comparison harness compares the rate derivatives in stability axes.
 - The 3D panel trust notes give the chordwise count per side that puts three cosine panels within the fitted nose radius (76 for NACA 0006, 51 for 0009, 38 for 0012) when the mesh has fewer, so that thin sections get a resolved nose pressure; the default spacing and all results do not change.
 - The spanwise mesh-convergence study checks its reference level against the trend of the finest levels and says when the reference is a possible outlier, instead of advising more refinement.
 - The mesh-convergence study reports the chordwise counts it holds fixed and warns when they are below the solver guidance; it is a spanwise study only.
@@ -184,6 +185,9 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- A ground-effect sweep refuses heights or angles that are not in increasing or decreasing order, or that repeat, before solving: `np.gradient` over an unordered grid gave wrong height and angle derivatives without a warning.
+- The agent payload `max_alpha_eff_deg` gives the signed effective angle of largest magnitude (it took the signed maximum, wrong at negative incidence).
+- The mesh-convergence plot no longer draws the recommended panel count on the error axis; the sweep summary plot reads its angles from the results; the distribution plot title names the solver of the result.
 - The GPU nonlinear lifting line uses the circulation lift and slope of a polar that has both lift definitions, as the CPU does; it used the pressure lift (1.6 % lower CL on the test wing).
 - The free-flight trim moment is transferred to the centre of gravity with the near-field drag in all cases, so it no longer depends on the aircraft reference point when profile drag is off.
 - A linear section next to a tabulated section gives its analytic lift to both the pressure and the circulation channel, so the blend keeps the circulation curve.

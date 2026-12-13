@@ -3,7 +3,7 @@
 
 The program runs the same cases in Ventorum and in AVL (the
 vortex-lattice program of M. Drela and H. Youngren), and writes tables
-of the differences (forces, moments, static stability derivatives)
+of the differences (forces, moments, static and rate derivatives)
 and of the run times. AVL is used as a black box only: the harness
 writes AVL input files, runs ``avl.exe``, and reads its output files.
 No AVL source code is read or copied; the harness is written from the
@@ -62,7 +62,7 @@ V_INF = 50.0
 FORCE_VARS = ("CL", "CDi", "CY", "Cl", "Cm", "Cn")
 #: Static derivatives compared (stability axes, per rad).
 DERIV_VARS = ("CL_alpha", "Cm_alpha", "CY_beta", "Cl_beta", "Cn_beta")
-#: Rate derivatives parsed from AVL (Ventorum has none yet).
+#: Stability-axis derivatives per unit nondimensional rate, in AVL ST order.
 RATE_VARS = (
     "CLp", "CLq", "CLr", "CYp", "CYq", "CYr", "CDp", "CDq", "CDr",
     "Clp", "Clq", "Clr", "Cmp", "Cmq", "Cmr", "Cnp", "Cnq", "Cnr",
@@ -283,6 +283,13 @@ def ventorum_derivatives(ac: Aircraft, mesh: int, wake: str, h: float | None) ->
         "Cl_beta": (mb_hi["Cl"] - mb_lo["Cl"]) / (2.0 * db),
         "Cn_beta": (mb_hi["Cn"] - mb_lo["Cn"]) / (2.0 * db),
     }
+
+
+def ventorum_rates(ac: Aircraft, mesh: int, wake: str, h: float | None) -> dict[str, float]:
+    """Return rate derivatives [-] at the base angle and height h [m] with AVL ST keys."""
+    condition = FlightCondition(V_inf=V_INF, alpha=float(np.radians(ALPHA0_DEG)), h=h)
+    result = vt.rate_derivatives(ac, condition, ventorum_settings(mesh, wake), axes="stability")
+    return {name: result.derivatives[f"{name[:-1]}_{name[-1]}"] for name in RATE_VARS}
 
 
 def ventorum_xnp(ac: Aircraft, derivs: dict[str, float | None]) -> float | None:
@@ -575,6 +582,15 @@ def run_set(avl_exe: Path, spec: dict, mesh: int, angles: list[float],
         st_xnp = None
         if ALPHA0_DEG in angles:
             derivs["avl_st_error"] = f"No good AVL run at alpha = {ALPHA0_DEG:g} deg."
+    for wake in ("body", "freestream"):
+        key = f"ventorum_{wake}_rates"
+        derivs[key] = None
+        if ALPHA0_DEG not in angles or (stability and wake == "body"):
+            continue
+        try:
+            derivs[key] = ventorum_rates(ac, mesh, wake, h)
+        except Exception as exc:  # noqa: BLE001 - keep the other wake and the static results
+            derivs[f"{key}_error"] = _scrub(exc)
     xnp: dict = {
         "ventorum_body": ventorum_xnp(ac, v_deriv_body) if v_deriv_body else None,
         "ventorum_freestream": ventorum_xnp(ac, v_deriv_free) if v_deriv_free else None,
@@ -631,6 +647,40 @@ def time_set(avl_exe: Path, spec: dict, mesh: int, angles: list[float],
     }
 
 
+def _rate_table(derivs: dict) -> list[str]:
+    """Compare stability-axis derivatives per unit nondimensional rate [-]."""
+    lines = [f"### Rate derivatives at alpha = {ALPHA0_DEG:g} deg (stability axes)", ""]
+    avl = derivs["avl_rates"]
+    st_failed = "avl_st_error" in derivs
+    if avl is None and not st_failed:
+        return lines + [f"n/a (the sweep has no alpha = {ALPHA0_DEG:g} deg row)."]
+
+    lines += [
+        "The rates are p b/(2V), q c/(2V) and r b/(2V). The wake labels apply to Ventorum. "
+        "Each difference is Ventorum minus AVL ST. The CD rows compare Ventorum drag "
+        "from the Trefftz plane with the AVL ST drag derivatives, which can differ.",
+        "",
+        "| derivative | Ventorum_body | Ventorum_free | AVL_ST | diff_body | diff_free |",
+        "|---|---|---|---|---|---|",
+    ]
+    for name in RATE_VARS:
+        reference = avl[name] if avl is not None else None
+        values, differences = [], []
+        for wake in ("body", "freestream"):
+            key = f"ventorum_{wake}_rates"
+            value = derivs[key][name] if derivs[key] is not None else None
+            values.append(_cell(value, f"{key}_error" in derivs))
+            diff = value - reference if value is not None and reference is not None else None
+            differences.append(_fmt(diff))
+        cells = [name, *values, _cell(reference, st_failed), *differences]
+        lines.append("| " + " | ".join(cells) + " |")
+    for key, label in (("ventorum_body_rates_error", "body"),
+                       ("ventorum_freestream_rates_error", "free-stream")):
+        if key in derivs:
+            lines += ["", f"Ventorum rate derivatives with the {label} wake failed. {derivs[key]}"]
+    return lines
+
+
 def write_markdown(meta: dict, sets: list[dict]) -> str:
     """Render the markdown report."""
     parts = [
@@ -664,7 +714,7 @@ def write_markdown(meta: dict, sets: list[dict]) -> str:
         "programs (AVL CLtot and CYtot); CDi is the Trefftz-plane value "
         "(AVL CDff). Resolution: AVL prints most FT values with 5 "
         "decimals (CDind and CDff with 7), so differences below about "
-        "1e-5 are not resolved. The AVL derivatives come from central "
+        "1e-5 are not resolved. The AVL_cd static derivatives come from central "
         "differences of these printed values, so their resolution is "
         "about 1e-5 divided by the angle step (2 x 0.5 deg for alpha, "
         "2 x 1 deg for beta). 'n/a' marks a cell that is empty by plan; "
@@ -788,16 +838,7 @@ def write_markdown(meta: dict, sets: list[dict]) -> str:
                 extra_lines.append(f"{label} failed: {derivs[key]}")
         if extra_lines:
             parts += [""] + [f"* {line}" for line in extra_lines]
-        parts += ["", f"AVL rate derivatives (ST table at alpha = {ALPHA0_DEG:g} deg; "
-                  "Ventorum: not available yet):", ""]
-        if derivs["avl_rates"] is not None:
-            parts += ["| derivative | AVL |", "|---|---|"]
-            for name in RATE_VARS:
-                parts.append(f"| {name} | {_fmt(derivs['avl_rates'][name], 4)} |")
-        elif st_failed:
-            parts.append(f"failed: {derivs['avl_st_error']}")
-        else:
-            parts.append(f"n/a (the sweep has no alpha = {ALPHA0_DEG:g} deg row).")
+        parts += ["", *_rate_table(derivs)]
         parts += ["", "### Timing (median of repeats, wall seconds)", "",
                   "| method | median_s | samples_s |",
                   "|---|---|---|"]
