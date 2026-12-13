@@ -156,7 +156,7 @@ def test_flapped_counters_equal_executed_newton_work(monkeypatch, deflection):
     def record(*args, **kwargs):
         results = original(*args, **kwargs)
         for result in results:
-            executed["newton_solves"] += 1 + bool(result._first_stop)
+            executed["newton_solves"] += 1 + bool(result._first_stop) + result._station_solves
             executed["newton_iterations"] += result.iterations
             executed["linear_solves"] += result.linear_solves
         return results
