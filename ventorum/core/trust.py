@@ -719,6 +719,15 @@ def control_chord_note(n_chord: int) -> str:
 
 
 
+def polar_coverage_note(coverage: dict[str, float]) -> str:
+    """Report the span and absolute lift fractions [-] of both types of missing data."""
+    return (
+        f"Section polar coverage. End values held on {coverage['held_span']:.3%} of span "
+        f"and {coverage['held_lift']:.3%} of absolute lift. Reads in a gap cover "
+        f"{coverage['gap_span']:.3%} of span and {coverage['gap_lift']:.3%} of absolute lift."
+    )
+
+
 def polar_gap_note(n_reads: int, n_strips: int, n_dropped: int, n_polars: int) -> str:
     """Return the trust note of a viscous coupling whose section polars have gaps.
 
@@ -3129,6 +3138,13 @@ def _evaluate_aerodynamic_trust_case(
             f"effective angle up to {polar['max_excess_deg']:.1f} deg outside their polar table. {use}"
         )
         recommendations.append("Extend the section polars over the range of alpha_eff.")
+    coverage = None if polar is None else polar.get("coverage")
+    if coverage is not None:
+        # V1 reports disjoint masks. Count each strip once. Use the
+        # larger penalty from span and lift, as for the two stall limits.
+        span = coverage["held_span"] + coverage["gap_span"]
+        lift = coverage["held_lift"] + coverage["gap_lift"]
+        range_pen = 0.30 * min(1.0, max(span, lift))
     penalties["polar_range"] = range_pen
 
     # 3c. Vortex lift of low-aspect-ratio wings (vortex lattice) ---------------------

@@ -151,7 +151,7 @@ import scipy.linalg
 
 from ventorum.aero.loads import compute_loads, max_onset_speed
 from ventorum.core.constants import MU_SL
-from ventorum.aero.polar_table import PolarTable, source_supports_ground
+from ventorum.aero.polar_table import PolarTable, _SourcePolar, source_supports_ground
 from ventorum.aero.polars import blend_tabulated
 from ventorum.aero.system import GroundPlane, UnknownMap, freestream_direction, has_rates, rotation_velocity
 from ventorum.core.datatypes import (
@@ -169,6 +169,7 @@ from ventorum.core.trust import (
     evaluate_aerodynamic_trust,
     lattice_error_inputs,
     lattice_spanwise_stats,
+    polar_coverage_note,
     polar_gap_note,
     polar_limits,
     polar_stats,
@@ -198,8 +199,10 @@ from ventorum.solvers.lattice_base import (
     main_surface_strip_count,
     quarter_chord_sweep_deg,
 )
+from ventorum.utils import parallel
 from ventorum.utils.parallel import blas_single_thread, solve_threads
 from ventorum.utils.validation import validate_aircraft
+from ventorum.viscous.coverage import extend_sources, strip_coverage
 
 __all__ = [
     "BRANCH_CL_DIFFERENCE",
@@ -525,6 +528,9 @@ class _StripPolars:
         self._deflected_memo: dict[Any, Any] = {}
         self._memo_inputs: dict[int, Any] = {}
         self._polar_counts: dict[int, int] = {}
+        self._extensions = {}
+        self._shifted = {}
+        self._blend_weights = {}
         self._keys_checked = False
         self.last_fallback = np.zeros(0, dtype=bool)
         self.last_steep = np.zeros(0, dtype=bool)
@@ -619,6 +625,13 @@ class _StripPolars:
             "or in their section relation)."
         )
 
+    def gap_flags(self, alpha_v: np.ndarray) -> np.ndarray:
+        """Flag reads [rad] inside a gap of either component of a strip."""
+        return np.array([
+            any(getattr(p, "has_gaps", False) and p.in_gap(float(a)) for p in parts)
+            for parts, a in zip(self.last_components, alpha_v)
+        ], dtype=bool)
+
     def gap_note(self, alpha_v: np.ndarray) -> str | None:
         """Return the trust note of the strips that read a polar inside a bridged interval, or None.
 
@@ -639,16 +652,49 @@ class _StripPolars:
         polars = {id(p): p for parts in comps for p in parts}
         if not any(getattr(p, "has_gaps", False) for p in polars.values()):
             return None
-        reads = 0
-        for parts, a in zip(comps, np.atleast_1d(np.asarray(alpha_v, dtype=float))):
-            if any(getattr(p, "has_gaps", False) and bool(p.in_gap(float(a))) for p in parts):
-                reads += 1
+        reads = int(self.gap_flags(alpha_v).sum())
         # Equal memo inputs share an object. Keep the diagnostic count of
         # the separate strip polars that these objects replace.
         dropped = sum(self._last_dropped.get(k, 0) * self._polar_counts.get(k, 1) for k in polars)
         return polar_gap_note(reads, len(comps), dropped,
                               sum(self._polar_counts.get(k, 1) for k, p in polars.items()
                                   if getattr(p, "has_gaps", False)))
+
+    def extend(self, polars, alpha_v, *, circulation=False):
+        """Extend live inputs at uncovered strip angles [rad]. Rebuild affected blends."""
+        reads = {}
+        for parts, angle in zip(self.last_components, alpha_v):
+            for p in parts:
+                base = p
+                shift = 0.0
+                if id(p) in self._shifted:
+                    base, delta, hinge = self._shifted[id(p)]
+                    shift = flap_effectiveness(hinge) * delta
+                if isinstance(base, _SourcePolar) and base.provider is not None:
+                    reads.setdefault(id(base), (base, []))[1].append(angle + shift)
+        replacements = extend_sources(reads, SOURCE_ALPHAS_DEG, self._extensions, circulation)
+        if not replacements:
+            return False
+        for ident, (base, delta, hinge) in self._shifted.items():
+            if id(base) in replacements:
+                enlarged, dropped = replacements[id(base)]
+                if enlarged is not base:
+                    shifted = deflected_airfoil(enlarged, delta, hinge)
+                    if self._preserve_missing_cm and base.Cm_data is None:
+                        shifted = dataclasses.replace(shifted, Cm_data=None)
+                    replacements[ident] = shifted, dropped
+        changed = False
+        for i, parts in enumerate(self.last_components):
+            if not any(id(p) in replacements and replacements[id(p)][0] is not p for p in parts):
+                continue
+            for j, p in enumerate(parts):
+                if id(p) in replacements:
+                    parts[j], dropped = replacements[id(p)]
+                    self._last_dropped[id(parts[j])] = dropped
+                    self._polar_counts[id(parts[j])] = self._polar_counts.get(id(p), 1)
+                    changed |= parts[j] is not p
+            polars[i] = parts[0] if len(parts) == 1 else blend_tabulated(*parts, self._blend_weights[i])
+        return changed
 
     def resolve(
         self,
@@ -689,6 +735,9 @@ class _StripPolars:
         self.last_components = [[] for _ in range(n)]
         self._last_dropped = {}
         self._polar_counts = {}
+        self._shifted = {}
+        self._blend_weights = {}
+        self._preserve_missing_cm = preserve_missing_cm
         steep = np.zeros(n, dtype=bool)
         tilt_deg = np.zeros(n)
         if ground is not None and n > 0:
@@ -752,6 +801,8 @@ class _StripPolars:
                         self._deflected_memo[key] = shifted
                     out[i] = self._deflected_memo[key]
                     ident = id(out[i])
+                    if isinstance(cand, _SourcePolar):
+                        self._shifted[ident] = cand, np.radians(flap_deg), hinge
                     self._polar_counts[ident] = self._polar_counts.get(ident, 0) + 1
             elif callable(getattr(cand, "polar", None)):
                 with_height = ground is not None and source_supports_ground(cand)
@@ -780,6 +831,7 @@ class _StripPolars:
                 out[i] = self._memo[keys[0][0]]
             else:
                 (k1, _), (k2, w2) = keys
+                self._blend_weights[i] = w2
                 out[i] = blend_tabulated(self._memo[k1], self._memo[k2], w2)
             # The polars that the strip reads (before a blend): their gap masks give the trust note.
             self.last_components[i] = [self._memo[k] for k, _ in keys]
@@ -788,6 +840,8 @@ class _StripPolars:
         for i in range(n):
             if not self.last_components[i]:
                 self.last_components[i] = [out[i]]
+                if isinstance(out[i], _SourcePolar) and out[i].provider is not None:
+                    self._last_dropped[id(out[i])] = len(out[i].requested_deg) - len(out[i].alpha)
         return out, uses_height, h_over_c
 
     @staticmethod
@@ -826,11 +880,17 @@ class _StripPolars:
             kwargs: dict[str, Any] = {"flap": flap}
             if h_arg is not None:
                 kwargs["height"] = h_arg
-            return key, src.polar(section=section, Re=re_s, alphas_deg=SOURCE_ALPHAS_DEG, **kwargs)
+            inputs = dict(section=section, Re=re_s, **kwargs)
+            polar = src.polar(alphas_deg=SOURCE_ALPHAS_DEG, **inputs)
+            if type(polar) is TabulatedAirfoil:
+                polar = _SourcePolar.wrap(polar, src, SOURCE_ALPHAS_DEG, **inputs)
+            return key, polar
 
         items = list(jobs.items())
-        workers = max(1, min(len(items), (os.cpu_count() or 2) - 1))
-        if workers == 1:
+        workers = max(1, min(len(items), parallel.cpu_cores(), (os.cpu_count() or 2) - 1))
+        if all(_takes_shape(job[0]) for _, job in items):
+            results = parallel._run_panel2d_cases(run, items, parallel._panel2d_plan(len(items)))
+        elif workers == 1:
             results = [run(item) for item in items]
         else:
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
@@ -1726,7 +1786,18 @@ def _solve_condition(
     # The tabulated strip polars are read together (one vectorised PCHIP
     # evaluation for each group of polars with the same angles); the values
     # are those of the per-strip reads. The other strips read their polar.
-    lookup = _LiftLookup(polars, use_circ)
+    def lift_lookup():
+        # The vector lookup only accepts the exact TabulatedAirfoil type.
+        # Keep one plain copy per live polar and its source in the resolver.
+        plain = {}
+        for i, polar in enumerate(polars):
+            if isinstance(polar, _SourcePolar):
+                if id(polar) not in plain:
+                    plain[id(polar)] = TabulatedAirfoil.clone(polar)
+                polars[i] = plain[id(polar)]
+        return _LiftLookup(polars, use_circ)
+
+    lookup = lift_lookup()
     unhandled = np.flatnonzero(~lookup.handled)
     if two_variable:
         moment = _MomentLookup(polars, strips)
@@ -1836,9 +1907,13 @@ def _solve_condition(
     if delta0 is not None and np.asarray(delta0).shape == start.shape:
         start = np.asarray(delta0, dtype=float).copy()
     primary = newton(start)
+    if resolver.extend(polars, primary["alpha_v"], circulation=True):
+        lookup = lift_lookup()
+        unhandled = np.flatnonzero(~lookup.handled)
+        if two_variable:
+            moment = _MomentLookup(polars, strips)
+        primary = newton(start)
     gap_note = resolver.gap_note(primary["alpha_v"])
-    if gap_note is not None:
-        notes = [*notes, gap_note]
 
     # The airfoils change, so the cache starts empty, except the entries of
     # the flap geometry: the leg-force rules of a lattice with chordwise
@@ -1930,6 +2005,9 @@ def _solve_condition(
         loads, gamma_unk = loads_gamma
         totals = loads.totals
         res_notes = list(notes)
+        branch_note = gap_note if is_primary else resolver.gap_note(sol["alpha_v"])
+        if branch_note is not None:
+            res_notes.append(branch_note)
         if two_variable and (sol["large_turn"] or sol["forward_only"]):
             reason = ("A trial turn exceeded 180 deg. Further trials use a 90 deg limit. "
                       if sol["forward_only"] else "The onset turn reached or exceeded 90 deg. ")
@@ -1944,6 +2022,12 @@ def _solve_condition(
                 f"Non-unique post-stall solution: {len(branches) + 1} converged branches differ in CL by "
                 f"more than {BRANCH_CL_DIFFERENCE:g}; see details['branches']."
             )
+        sol_post, sol_outside = _strip_stall_state(polars, sol["alpha_v"], sol["m"], use_circ)
+        held = full(sol_outside, dtype=bool)
+        gap = full(resolver.gap_flags(sol["alpha_v"]), dtype=bool) & ~held
+        coverage = strip_coverage(lattice.width, loads.spanwise, held, gap)
+        if np.any(held | gap):
+            res_notes.append(polar_coverage_note(coverage))
         polar = None
         if limits is not None:
             cl_strip = np.empty(lattice.n_strips)
@@ -1952,6 +2036,8 @@ def _solve_condition(
                 cl_strip[surf.strips] = sw.Cl
                 ae_strip[surf.strips] = sw.alpha_eff
             polar = polar_stats(limits, cl_strip, ae_strip)
+            if polar is not None:
+                polar["coverage"] = coverage
         totals.trust = evaluate_aerodynamic_trust(
             AR=lattice.geom_cache["main_aspect_ratio"],
             surfaces=None,
@@ -1983,7 +2069,6 @@ def _solve_condition(
                              if has_rates(condition) else None),
             **lattice_error_inputs(lattice, main_surface),
         )
-        sol_post, sol_outside = _strip_stall_state(polars, sol["alpha_v"], sol["m"], use_circ)
         flags = _strip_flag_names(sol_post, sol_outside)
         res = SolverResult(
             spanwise=loads.spanwise,
@@ -2016,7 +2101,9 @@ def _solve_condition(
             "strip_circulation_lift": full(use_circ, dtype=bool),
             "post_stall": bool(np.any(sol_post)),
             "post_stall_strips": full(sol_post, dtype=bool),
-            "outside_table_strips": full(sol_outside, dtype=bool),
+            "outside_table_strips": held,
+            "polar_gap_strips": gap,
+            "polar_coverage": coverage,
             "strip_flags": list(full(flags, dtype=object)),
             "non_unique": non_unique,
             "factorized": bool(factorized) if is_primary else False,
@@ -2036,6 +2123,8 @@ def _solve_condition(
         warnings.warn(_not_converged_note(primary, max_iter, tol), RuntimeWarning, stacklevel=3)
     if non_unique:
         result.details["branches"] = [result] + [make_result(sol, bl, False) for sol, bl in branches]
+    if gap_note is not None:
+        notes = [*notes, gap_note]
     mesh = getattr(lattice, "mesh_warnings", ())
     for msg in notes:
         if msg in mesh:
@@ -2125,9 +2214,11 @@ def solve_viscous(
         a deflected control), ``strip_h_over_c`` [-],
         ``strip_circulation_lift`` (lattice models only: True on a strip
         whose residual reads the circulation lift of its polar),
-        ``post_stall_strips``, ``outside_table_strips`` (True on a strip
-        whose angle is outside its polar table and not past a stall of the
-        table), ``strip_flags`` (``"post-stall, non-unique"``,
+        ``post_stall_strips``, ``outside_table_strips`` (the table holds an
+        end value), ``polar_gap_strips`` (the read bridges a failed angle),
+        ``polar_coverage`` (fractions of span and absolute lift [-] in
+        ``held_span``, ``held_lift``, ``gap_span`` and ``gap_lift``),
+        ``strip_flags`` (``"post-stall, non-unique"``,
         ``"outside polar table"`` or ``"attached"``), ``non_unique``,
         ``branches`` (when a post-stall case has more than one converged
         solution), ``factorized`` (True when this condition needed a new
@@ -2461,12 +2552,16 @@ class _PanelCoupling:
                        else np.arange(self.lattice.n_strips))
         self.maps = []
         areas = []
+        widths = []
         for (right, left), meta in zip(geometry.strip_maps, geometry.geom_meta):
             order = self._strip_order(meta, len(right))
             self.maps.extend((left or []) + [right[k] for k in order])
             areas.extend(np.concatenate([meta["area"][::-1], meta["area"]])
                          if left is not None else np.asarray(meta["area"])[order])
+            widths.extend(np.concatenate([meta["width"][::-1], meta["width"]])
+                          if left is not None else np.asarray(meta["width"])[order])
         self.area = np.asarray(areas)
+        self.width = self.full(np.asarray(widths))
         self.slope, self.zero, self.moment, self.curves = _panel_section_lines(
             geometry.mesh, self.maps, self.lattice, self.strips, curves=True,
         )
@@ -2752,6 +2847,8 @@ class _PanelCoupling:
         if self.previous is not None:
             start[:ns] = self.previous
         primary = newton(start)
+        if self.resolver.extend(polars, primary["alpha_v"]):
+            primary = newton(start)
         # A sharp polar turnover can stop a mixed attached/stalled start
         # at a local residual minimum. Reuse the V1 branch seeds within
         # the remaining primary iteration budget. Failed attempts are
@@ -2795,11 +2892,10 @@ class _PanelCoupling:
                         if all(abs(other["panel"].CL - s["panel"].CL) > BRANCH_CL_DIFFERENCE
                                for s in [primary, *branches]):
                             branches.append(other)
-        gap_note = self.resolver.gap_note(primary["alpha_v"])
-        if gap_note is not None:
-            fallback = [*fallback, gap_note]
         self.states[id(condition)] = (primary, branches, polars, offset, h_over_c, branch_runs, fallback)
         for state in [primary, *branches]:
+            state["gap_note"] = self.resolver.gap_note(state["alpha_v"])
+            state["gap"] = self.resolver.gap_flags(state["alpha_v"])
             state.pop("jac")
             state.pop("dc")
         return primary["panel"]
@@ -2810,6 +2906,8 @@ class _PanelCoupling:
 
         if result.details["panel_result"].kutta_error:
             result.solver_type = "viscous_panel3d"
+            # A refused pressure solve has no strip solution.
+            result.details.update(polar_coverage=None, outside_table_strips=None, polar_gap_strips=None)
             return
         primary, branches, polars, offset, heights, branch_runs, fallback = self.states[id(result.condition)]
         for note in fallback:
@@ -2881,6 +2979,13 @@ class _PanelCoupling:
             res.iterations = state.get("primary_iterations", len(state["hist"]) - 1)
             res.residual_history = state["hist"].copy()
             stall_post, stall_outside = _strip_stall_state(polars, state["alpha_v"], state["m"])
+            held = self.full(stall_outside)
+            gap = self.full(state["gap"]) & ~held
+            coverage = strip_coverage(self.width, res.spanwise, held, gap)
+            if np.any(held | gap):
+                res.details["notes"].append(polar_coverage_note(coverage))
+            if state["gap_note"] is not None:
+                res.details["notes"].append(state["gap_note"])
             res.details.update(
                 delta=self.full(state["x"][:len(self.maps)]), alpha_eff=av,
                 alpha0_section=self.full(zero), lift_slope_section=self.full(slope),
@@ -2893,7 +2998,7 @@ class _PanelCoupling:
                 cm_section_inviscid=self.full(cm_inv), cm_section_pressure=pressure_cm,
                 trailing_edge_pressure_jump=state["jump"].copy(),
                 post_stall=bool(np.any(stall_post)), post_stall_strips=self.full(stall_post),
-                outside_table_strips=self.full(stall_outside),
+                outside_table_strips=held, polar_gap_strips=gap, polar_coverage=coverage,
                 strip_flags=list(self.full(_strip_flag_names(stall_post, stall_outside))),
                 non_unique=bool(branches), branch_search_runs=branch_runs,
                 recovery_runs=state.get("recovery_runs", 0),
@@ -2911,6 +3016,9 @@ class _PanelCoupling:
             if branches:
                 res.details["notes"].append("Non-unique post-stall solution; see details['branches'].")
             limits = polar_limits(list(self.full(np.asarray(polars, dtype=object))))
+            stats = polar_stats(limits, self.full(state["cl"]), av)
+            if stats is not None:
+                stats["coverage"] = coverage
             res.totals.trust = evaluate_aerodynamic_trust(
                 AR=self.lattice.geom_cache["main_aspect_ratio"], condition=res.condition, spanwise_list=res.spanwise,
                 CL=res.totals.CL, CDi=res.totals.CDi, CD_total=res.totals.CD_total,
@@ -2919,7 +3027,7 @@ class _PanelCoupling:
                 n_chord=res.details["panel"]["n_chord"], mesh_stats=geometry.mesh_stats,
                 h_over_c=h_min_over_c,
                 notes=res.details["notes"], CD_nearfield=res.totals.CDi_nearfield,
-                polar=None if limits is None else polar_stats(limits, self.full(state["cl"]), av),
+                polar=stats,
                 post_stall_branch=bool(branches), n_span=self.n_span,
                 reverse_flow_strips=res.details["panel_result"].reverse_flow_strips,
                 # Near-field and far-field side force, as in the lattice coupling
