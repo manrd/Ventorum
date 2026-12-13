@@ -125,7 +125,7 @@ viscous-inviscid iterations. The NPARC Alliance recommends monitoring
 the quantities of interest because they can converge at different rates.
 For the simultaneous Newton method of Drela and Giles (1987), Ventorum
 uses the following additional test. Let
-$q=(C_l,C_d,C_m,(x/c)_{tr,u},(x/c)_{tr,l})$. For the accepted step from
+$q=(C_l,C_d,C_m,(x/c)_{tr,u},(x/c)_{tr,l})$. For a full Newton step from
 iterate $k-1$ to $k$, require finite outputs and
 
 ```{math}
@@ -136,8 +136,11 @@ All five quantities are dimensionless. The absolute limit also applies
 at zero lift and zero moment. Ventorum uses the requested tolerance
 for both tests. The output test uses the same pressure integration,
 wake drag and transition interpolation as the result. The solver checks
-these values only after the residual and structure tests pass. A failed
-step cannot confirm convergence. A small change measures the stability
+these values only after the residual and structure tests pass. Only a full
+Newton step can confirm convergence. A failed, damped or
+Levenberg-Marquardt step moves the outputs by only a part of the
+correction, so a small change after it is no evidence. A small change
+after a full step measures the stability
 of the last step. It does not prove uniqueness or bound the error in
 the physical model.
 

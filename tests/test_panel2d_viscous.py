@@ -131,6 +131,31 @@ def test_rejected_step_cannot_confirm_output_convergence(monkeypatch):
     assert not result.converged and "output" in result.reason
 
 
+def test_damped_step_cannot_confirm_output_convergence(monkeypatch):
+    """A short step moves the outputs by a part of the correction only."""
+    from ventorum.panel2d import vii
+
+    setup = _output_case()
+    start = vii.initial_state(setup, sweeps=vii.QS_SWEEPS)
+    solved = vii.newton_solve([setup], [start], omega0=[1.])[0]
+    assert solved.converged
+    state = solved.state.copy()
+    # A small error keeps the residual below the tolerance but far above round-off.
+    state.x = state.x * (1. + 1e-8)
+    steps = []
+
+    def short(*args):
+        steps.append(True)
+        return 0.05
+
+    # Each step is accepted, but only at 5 % of the Newton correction.
+    monkeypatch.setattr(vii, "_limit_step", short)
+    result = vii.newton_solve([setup], [state], omega0=[1.], max_iter=4)[0]
+    assert not result.converged and "output" in result.reason
+    assert result.residual < 1e-6
+    assert len(steps) >= 3
+
+
 @pytest.mark.slow
 def test_symmetry_and_trends(sweep_1e6, sweep_3e6):
     """Cl(0) vanishes by symmetry; Cl is odd in alpha; transition moves forward on the upper side with alpha."""
