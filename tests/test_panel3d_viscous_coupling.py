@@ -362,6 +362,33 @@ def test_viscous_pressure_trust_uses_strip_indices(monkeypatch):
     assert warned.totals.trust.rating != clear[-1].totals.trust.rating
 
 
+def test_viscous_newton_uses_the_outflow_root_at_the_tip(monkeypatch):
+    """Use the positive speed root in the coupled Newton step near the ground."""
+    from ventorum.panel3d.kutta import _EdgeGradient
+
+    original = _EdgeGradient.outflow_step
+    root_rows = []
+
+    def record(self, velocity, dv_target, speed, jump, jac):
+        residual, matrix = original(self, velocity, dv_target, speed, jump, jac)
+        root_rows.append(int(np.sum(residual != jump)))
+        return residual, matrix
+
+    monkeypatch.setattr(_EdgeGradient, "outflow_step", record)
+    # At the tip strip the Morino transverse speed is about 19 m/s and the
+    # pressure needs about 40 m/s, so the first step uses the root row.
+    wing = replace(_wing(shape="4412"), spacing="cosine")
+    settings = _settings(panel_kutta="pressure", n_panels=40, n_chord=12,
+                         panel_backend="numba", spacing="cosine")
+    result = _solve(wing=wing, settings=settings, conditions=_condition(10, h=0.48))
+    panel = result.details["panel_result"]
+    assert root_rows and root_rows[0] >= 1
+    assert result.converged and panel.kutta_converged
+    assert panel.kutta_residual < 1e-8
+    assert np.max(np.abs(result.details["trailing_edge_pressure_jump"])) < 1e-8
+    assert not panel.reverse_flow_strips
+
+
 def test_sweep_reuses_one_factorization(monkeypatch):
     count = 0
     original = PanelSolver._factorize
