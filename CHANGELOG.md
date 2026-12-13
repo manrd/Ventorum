@@ -222,20 +222,23 @@ a minor version can change a public interface.
 
 ### Fixed
 
-- VLM in sideslip: a free-stream wake whose tip rays fold back over the planform
-  (faired, strongly tapered tips) is refused (geometry of Miranda, Elliot and
-  Baker, NASA CR-2865); use the body-axis wake. Before, such cases gave
-  arbitrary loads (CL -1289 on a faired tip of aspect ratio 0.9).
-- A cambered mean line on a narrow, strongly tapered tip strip is projected to
-  the chord plane (the classical chord-plane approximation, Mason) when the
-  height change across the strip exceeds its width. Faired tips now give
-  mesh-converged loads with the body wake (before: CL -108 at 80 strips).
-  Results of such faired tips change, also at zero sideslip; straight
-  trailing edges are unchanged.
-- An ill-conditioned VLM solve is rated UNRELIABLE, both above the absolute
-  condition limit and when the strip-lift jump warning fires with a condition
-  estimate far above the scale of the same planform. A wake ray that passes
-  within one core radius of a control point gives a trust warning.
+- VLM in sideslip: when the tip rays of a free-stream wake fold back over the
+  planform (faired, strongly tapered tips; geometry of Miranda, Elliot and
+  Baker, NASA CR-2865), the result has a trust note and its rating is at most
+  MODERATE, because the tip loads then depend on the mesh. Use the body-axis
+  wake or a relaxed wake. Before, such cases gave arbitrary loads rated HIGH
+  (CL -1289 on a faired tip of aspect ratio 0.9).
+- On narrow cambered tip strips, the camber height is reduced continuously
+  toward the chord plane over a spanwise window, with a factor from the loss
+  of normal influence (chord-plane approximation, Mason); section slopes and
+  inboard heights do not change. Faired tips now give mesh-converged loads
+  with the body wake (before: CL -108 at 80 strips). Results of such tips
+  change slightly (CL by 0.2 % or less in free air); ordinary wings are
+  unchanged. Planform gradients include the reduction factors.
+- The VLM strip-lift jump trust rule uses a limit that does not depend on the
+  mesh, so ordinary cosine meshes are no longer rated UNRELIABLE; a large jump
+  or an ill-conditioned solve still gives UNRELIABLE. A wake ray that passes
+  within one core radius of a control point gives a trust note.
 - The span axis of planar swept twisted sections no longer tilts (VLM and 3D
   panel strip metadata), so a pure section moment adds no spurious roll or
   yaw. A joined root with an acute opening (for example 80 deg dihedral with
