@@ -122,6 +122,9 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- A clean section whose side ends just short of the chord (the lower side of a
+  cambered NACA section in the unturned frame) gets the same end mapping of the
+  mean line as a deflected flap; default 161-point designations do not change.
 - Keep the section angle and reference chord in the VLM mean line.
   The zero-lift angle depends much less on the section point count.
   Include the stored reference geometry in the lattice cache key.

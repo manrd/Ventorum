@@ -266,8 +266,9 @@ def test_merge_close_mean_line_stations():
     np.testing.assert_allclose(line.at(x, derivative=True), 0.16 * (1.0 - 2.0 * x), rtol=0, atol=1e-13)
 
 
+@pytest.mark.parametrize("n_points", [81, 161, 321])
 @pytest.mark.parametrize("name", ["2412", "4412", "6409", "23012"])
-def test_naca_thin_airfoil_integrals(name):
+def test_naca_thin_airfoil_integrals(name, n_points):
     """Compare zero-lift angle [rad] and quarter-chord moment coefficient [-].
 
     Integrate the NACA slopes with the thin-airfoil weights of Katz and
@@ -287,12 +288,14 @@ def test_naca_thin_airfoil_integrals(name):
     alpha = simpson(slope * (1.0 - np.cos(theta)), x=theta) / np.pi
     moment_weight = 0.5 * (np.cos(2.0 * theta) - np.cos(theta))
     moment = simpson(slope * moment_weight, x=theta)
-    line = _MeanLine(name)
+    line = _MeanLine(airfoil(name, n_points=n_points))
     assert abs(line.alpha_l0() - alpha) < np.radians(0.1)
     actual = simpson(line.at(x, derivative=True) * moment_weight, x=theta)
-    # Limits include about 5 % above the measured absolute differences.
-    cm_limit = {"2412": 2.3e-6, "4412": 7.4e-4, "6409": 1.76e-3, "23012": 1.87e-3}
-    assert abs(actual - moment) < cm_limit[name]
+    # One limit for all sections and point counts: the sampled mean line is
+    # the vertical mean of the two surfaces, while NACA applies thickness
+    # normal to the mean line, which moves Cm by up to 1.96e-3 here (23012 at
+    # 81 points); 2.5e-3 keeps a margin without fitting one sampling.
+    assert abs(actual - moment) < 2.5e-3
 
 
 def test_section_point_count_does_not_turn_the_wing():
