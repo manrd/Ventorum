@@ -187,6 +187,28 @@ def test_same_call_uses_the_cache(tmp_path, fake_solver):
     assert len(list(tmp_path.glob("*.json"))) == 4
 
 
+def test_cached_flap_skips_repanel_and_deflection(tmp_path, fake_solver, monkeypatch):
+    """A hit on the original points needs no work on the mesh or flap."""
+    from ventorum.airfoil import AirfoilShape
+
+    section = airfoil("2412", n_points=121)
+    source = Ventorum2DPolarSource(cache=PolarCache(tmp_path), n_panels=80)
+    options = dict(flap=(0.75, 0.5, 5.0), height=0.7)
+    fresh = source.polar(section, 1e6, [0.0, 2.0], **options)
+    assert fake_solver[-1]["shape"].reference is not None
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("The cached polar already includes the mesh and flap settings.")
+
+    monkeypatch.setattr(AirfoilShape, "repanel", unexpected)
+    monkeypatch.setattr(AirfoilShape, "with_flap", unexpected)
+    hit = source.polar(section, 1e6, [2.0, 0.0], **options)
+    assert len(fake_solver) == 1
+    assert hit.name == fresh.name
+    for field in ("alpha", "Cl_data", "Cd_data", "Cm_data", "Cl_circulation_data"):
+        np.testing.assert_array_equal(getattr(hit, field), getattr(fresh, field))
+
+
 def test_cache_key_holds_package_version_and_solver_revision(tmp_path, fake_solver, monkeypatch):
     """Regression: the key had no solver version, so a new solver read old polars."""
     import ventorum

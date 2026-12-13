@@ -418,3 +418,77 @@ def test_gpu_float32_batch_stays_within_the_float32_rule():
         np.testing.assert_array_less(np.abs(np.asarray(rows["Cd"])[ok] / ref["Cd"][ok] - 1.0), 1e-3)
         np.testing.assert_array_less(np.abs(np.asarray(rows["Cm"])[ok] - ref["Cm"][ok]), 1e-4)
     assert n_ok >= 1
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_device_station_transfers_are_packed(monkeypatch, device):
+    """One station download and one value upload per evaluation. Reuse the scatter map."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    setups = [_setup(code="0012", alpha=a, n_points=81) for a in (0., 2.)]
+    states = [vii.initial_state(s) for s in setups]
+    be = vii._Backend(torch, torch.device(device), torch.float32)
+    lists = vii._build_lists(setups, states)
+    x = be.arr(np.stack([st.x for st in states]))
+    ue = be.arr(np.stack([np.abs(vii._coupling_matrices(s, st)[0]) for s, st in zip(setups, states)]))
+    re = be.arr(np.array([s.re_l for s in setups]))
+    copies = []
+    host, arr = be.host, be.arr
+
+    def download(a):
+        copies.append(("host", a.numel()))
+        return host(a)
+
+    def upload(a, integer=False):
+        copies.append(("indices" if integer else "values", a.size))
+        return arr(a, integer)
+
+    monkeypatch.setattr(be, "host", download)
+    monkeypatch.setattr(be, "arr", upload)
+    rows = 3 * (ue.numel() - lists.drop["b"].size)
+    incoming = ("host", x.numel() + ue.numel() + re.numel())
+    values = ("values", x.numel() + 12 * rows)
+    first = vii._evaluate(be, lists, x, ue, re, True)
+    assert copies == [incoming, ("indices", 12 * rows), values]
+    copies.clear()
+    second = vii._evaluate(be, lists, x, ue, re, True)
+    assert copies == [incoming, values]
+    for a, b in zip(first, second):
+        torch.testing.assert_close(a, b, rtol=0., atol=0., equal_nan=True)
+    copies.clear()
+    trial = vii._evaluate(be, lists, x, ue, re, False)[0]
+    assert copies == [incoming, ("values", x.numel())]
+    torch.testing.assert_close(first[0], trial, rtol=0., atol=0., equal_nan=True)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_cold_batch_scales_one_influence_product(monkeypatch, device):
+    """A change of omega alone must not rebuild the geometric product."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    su = _setup(code="0012", alpha=0., n_points=81)
+    st = vii.initial_state(su)
+    p, b = vii._p_and_b(su, st)
+    influence = p @ (su.sens @ b)
+    stacks, factors = [], []
+    original = vii._Backend.stack
+    evaluate = vii._residual_m
+
+    def stack(self, arrays):
+        stacks.append(len(arrays))
+        return original(self, arrays)
+
+    def check(be, lists, x, ui, d, *args):
+        if args[-1]:
+            omega = 2. ** len(factors) / 64.
+            factors.append(omega)
+            np.testing.assert_allclose(be.host(d)[0], omega * influence, rtol=0., atol=1e-12 * np.max(abs(influence)))
+        return evaluate(be, lists, x, ui, d, *args)
+
+    monkeypatch.setattr(vii._Backend, "stack", stack)
+    monkeypatch.setattr(vii, "_residual_m", check)
+    monkeypatch.setattr(vii, "OMEGA_STEP_RESIDUAL", np.inf)
+    monkeypatch.setattr(vii, "_update_structure", lambda *args, **kw: False)
+    vii.newton_solve([su, su], [st.copy(), st.copy()], max_iter=3, xp=torch, device=device, dtype=torch.float64)
+    assert len(factors) == 4
+    assert stacks == [2, 2]

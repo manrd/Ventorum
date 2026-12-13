@@ -1,8 +1,8 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
 """Acceptance tests of the coupled viscous-inviscid solver of Ventorum-2D.
 
-All solves use the default tolerance (largest absolute residual of all
-equations below 1e-6). The sweeps take more than 5 s and are marked slow.
+The default tolerance on the residual and output changes is 1e-6.
+The sweeps take more than 5 s and are marked slow.
 """
 
 from __future__ import annotations
@@ -52,6 +52,125 @@ def test_naca0012_sweeps_converge(name, request):
     r = request.getfixturevalue(name)
     assert np.all(r.converged), [x for x in r.reason if x != "converged"]
     assert np.all(r.residual < 1e-6)
+
+
+@pytest.mark.slow
+def test_near_stall_sweep_agrees_with_tight_newton_solve():
+    """Check the last point after a failed neighbour on the 120-panel section."""
+    body = airfoil("2412").repanel(n_panels=120)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        sweep = solve_viscous(body, np.arange(-6., 19., 2.), 6e6)
+        direct = solve_viscous(body, [14., 18.], 6e6, tol=1e-9)
+    assert sweep.converged[-1], sweep.reason[-1]
+    assert np.all(direct.converged), direct.reason
+    for name in ("Cl", "Cd", "Cm", "transition_positions"):
+        np.testing.assert_allclose(getattr(sweep, name)[-1], getattr(direct, name)[-1], rtol=0., atol=1e-6)
+
+
+def _output_case():
+    """Return a symmetric section with a convergent quasi-simultaneous start."""
+    from ventorum.panel2d import viscous as vs
+
+    return vs.prepare_case(airfoil("0012", n_points=81), 0., 1e6, ncrit=9., xtr=(1., 1.), height=None,
+                           height_reference="pivot", wake_length=1., n_wake=12)
+
+
+@pytest.mark.parametrize("field", ["Cl", "Cd", "Cm", "upper", "lower", "nonfinite"])
+def test_small_residual_requires_stable_outputs_in_each_case(monkeypatch, field):
+    """Only one case has a moving output. Its neighbour must finish normally."""
+    from ventorum.panel2d import vii
+    from ventorum.panel2d import viscous as vs
+
+    setups = [_output_case(), _output_case()]
+    start = vii.initial_state(setups[0], sweeps=vii.QS_SWEEPS)
+    outputs = vii.case_outputs
+    count = 0
+
+    def alternating(setup, *args, **kwargs):
+        nonlocal count
+        row = outputs(setup, *args, **kwargs)
+        if setup is setups[0]:
+            count += 1
+            value = 2e-6 * (count % 2)
+            if field in ("upper", "lower"):
+                trips = list(row["xtr"])
+                trips[int(field == "lower")] = value
+                row["xtr"] = tuple(trips)
+            elif field == "nonfinite":
+                row["Cm"] = np.nan
+            else:
+                row[field] = value
+        return row
+
+    monkeypatch.setattr(vii, "case_outputs", alternating)
+    bad, good = vii.newton_solve(setups, [start.copy(), start.copy()], omega0=[1., 1.], max_iter=20)
+    assert good.converged
+    assert not bad.converged and bad.residual < 1e-6
+    assert "output" in bad.reason
+    assert bad.iterations > good.iterations
+    row = vs.row_from_result(setups[0], bad, 0.)
+    assert np.all(np.isnan([row["Cl"], row["Cd"], row["Cm"], *row["transition_positions"]]))
+    work = vs._AngleWork(0., vs.StopRules(work_budget=bad.iterations))
+    work.add(setups[0], bad, bad.iterations, bad.iterations + 1)
+    assert "work budget" in bad.reason and "output" in bad.reason
+
+
+def test_rejected_step_cannot_confirm_output_convergence(monkeypatch):
+    """A failed line search can repeat the same values at a small residual."""
+    from ventorum.panel2d import vii
+
+    setup = _output_case()
+    start = vii.initial_state(setup, sweeps=vii.QS_SWEEPS)
+    solved = vii.newton_solve([setup], [start], omega0=[1.])[0]
+    assert solved.converged
+    monkeypatch.setattr(vii, "_limit_step", lambda *args: 0.)
+    monkeypatch.setattr(vii, "_lm_step", lambda *args: (None, 1e-3, 1))
+    result = vii.newton_solve([setup], [solved.state.copy()], omega0=[1.], max_iter=2)[0]
+    assert result.residual < 1e-6
+    assert not result.converged and "output" in result.reason
+
+
+def test_damped_step_cannot_confirm_output_convergence(monkeypatch):
+    """A short step moves the outputs by a part of the correction only."""
+    from ventorum.panel2d import vii
+
+    setup = _output_case()
+    start = vii.initial_state(setup, sweeps=vii.QS_SWEEPS)
+    solved = vii.newton_solve([setup], [start], omega0=[1.])[0]
+    assert solved.converged
+    state = solved.state.copy()
+    # An error of 1e-9 m in one momentum thickness keeps the residual
+    # below the tolerance. A test output moves by 1e-5 per full correction.
+    state.x[0, 0] += 1e-9
+    outputs = vii.case_outputs
+
+    def sensitive(setup, st, ue):
+        row = dict(outputs(setup, st, ue))
+        row["Cl"] = row["Cl"] + 1e4 * st.x[0, 0]
+        return row
+
+    steps = []
+
+    def short(*args):
+        steps.append(True)
+        return 0.05
+
+    # Each step is accepted, but only at 5 % of the Newton correction. Its
+    # output change (5e-7) is below the tolerance, the full change is not.
+    monkeypatch.setattr(vii, "case_outputs", sensitive)
+    monkeypatch.setattr(vii, "_limit_step", short)
+    result = vii.newton_solve([setup], [state], omega0=[1.], max_iter=4)[0]
+    assert not result.converged and "output" in result.reason
+    assert result.residual < 1e-6
+    assert len(steps) >= 3
+    shifted = solved.state.copy()
+    shifted.x = shifted.x.copy()
+    shifted.x[0, 0] += 1e-11
+    change = vii._output_change(setup, shifted, solved.ue, (solved.state.x, solved.ue, 1.))
+    scaled = vii._output_change(setup, shifted, solved.ue, (solved.state.x, solved.ue, 20.))
+    assert 0. < change < 1e-6
+    assert scaled == pytest.approx(20. * change, rel=1e-12)
 
 
 @pytest.mark.slow
@@ -529,14 +648,14 @@ def test_newton_steps_split_a_singular_batch():
 
 
 def _singular_newton_matrix(monkeypatch, n_nodes, lm_fails=True):
-    """Make the Newton matrix (size 3 n_st) singular; optionally make the Levenberg-Marquardt fallback fail."""
+    """Make both the reduced and the full Newton matrix singular. Optionally fail the damping step."""
     from ventorum.panel2d import vii
 
     n3 = 3 * (n_nodes + 31)  # stations: nodes and 31 wake nodes (30 wake panels)
     solve = vii._Backend.solve
 
     def singular(self, A, b):
-        if A.shape[-1] == n3:
+        if A.shape[-1] in (n3, n3 // 3):
             raise np.linalg.LinAlgError("Singular matrix")
         return solve(self, A, b)
 
@@ -1101,7 +1220,7 @@ def test_forced_transition_ahead_of_stagnation_point_is_on_the_upper_surface():
     interval (0, 0.0) on the lower surface at the stagnation point (about 0.064 chord of arc early) and
     reported transition at x/c = 0.0309. Searching from the leading-edge x/c minimum places the trip on
     the upper surface in the station interval bracketing x/c = 0.01, while trips downstream of the
-    leading edge stay bit-identical.
+    leading edge retain the same interval.
     """
     from ventorum.airfoil.naca import naca4
     from ventorum.panel2d import vii
@@ -1128,16 +1247,34 @@ def test_forced_transition_ahead_of_stagnation_point_is_on_the_upper_surface():
     assert out["xtr"][0] == pytest.approx(0.01, abs=1e-12)
     assert x_up[st.itr[0]] < 0.01 <= x_up[st.itr[0] + 1]
 
+    # Check the final loads against the full LU solve with tol=1e-9.
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         ref = solve_viscous(airfoil("2412", n_points=121).coords, 2.0, 1e6, xtr=(0.3, 0.3))
     assert ref.converged
-    assert float(ref.Cl_circulation) == pytest.approx(0.4516078794667566, rel=1e-12, abs=1e-15)
-    assert float(ref.Cl) == pytest.approx(0.4503046720109166, rel=1e-12, abs=1e-15)
-    assert float(ref.Cd) == pytest.approx(0.009341715472419515, rel=1e-12, abs=1e-12)
-    assert float(ref.Cm) == pytest.approx(-0.04809352125389983, rel=1e-12, abs=1e-12)
+    assert float(ref.Cl_circulation) == pytest.approx(0.4516078736212588, rel=1e-12, abs=1e-15)
+    assert float(ref.Cl) == pytest.approx(0.4503046660230851, rel=1e-12, abs=1e-15)
+    assert float(ref.Cd) == pytest.approx(0.009341715677604117, rel=1e-12, abs=1e-12)
+    assert float(ref.Cm) == pytest.approx(-0.04809351991892201, rel=1e-12, abs=1e-12)
     assert ref.transition_positions == (0.3, 0.3)
 
+
+def test_downstream_trip_keeps_the_former_residual_checkpoint():
+    """Check the original loads at step five and reject its large lift change."""
+    from ventorum.panel2d import vii
+    from ventorum.panel2d import viscous as vs
+
+    body = airfoil("2412", n_points=121).coords
+    kw = dict(ncrit=9., xtr=(0.3, 0.3), height=None, height_reference="pivot", wake_length=1., n_wake=30)
+    setup, step = vs._angle_probe(body, 2., 1e6, 1e-6, 5, kw)
+    assert step.iterations == 5 and step.residual < 1e-6
+    assert not step.converged and "output change" in step.reason
+    ref = vii.case_outputs(setup, step.state, step.ue)
+    assert float(ref["Cl_circulation"]) == pytest.approx(0.4516078794667566, rel=1e-12, abs=1e-15)
+    assert float(ref["Cl"]) == pytest.approx(0.4503046720109166, rel=1e-12, abs=1e-15)
+    assert float(ref["Cd"]) == pytest.approx(0.009341715472419515, rel=1e-12, abs=1e-12)
+    assert float(ref["Cm"]) == pytest.approx(-0.04809352125389983, rel=1e-12, abs=1e-12)
+    assert ref["xtr"] == (0.3, 0.3)
 
 
 @pytest.mark.slow

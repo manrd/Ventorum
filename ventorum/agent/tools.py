@@ -5941,6 +5941,7 @@ def airfoil_polar(
     from ventorum.aero.polar_cache import PolarCache
     from ventorum.aero.polar_source import XfoilPolarSource
     from ventorum.panel2d.viscous import _UnitChordTransition, solve_viscous
+    from ventorum.utils.parallel import blas_single_thread
 
     props = AIRFOIL_POLAR_PROPS
     if section is None:
@@ -6007,25 +6008,27 @@ def airfoil_polar(
         # The flapped shape holds the reference geometry of the section before the deflection.
         if flap_tup is not None:
             solved = solved.with_flap(x_hinge=flap_tup[0], deflection=flap_tup[2], y_hinge=flap_tup[1])
-        steps = _airfoil_path_steps(solved, alphas, chord_used, moment_used, h_val)
-        if steps:
-            _check_airfoil_work(n_solves, iters, n_pan, steps=steps)
-        res = solve_viscous(
-            solved,
-            np.asarray(alphas, dtype=float),
-            re_val,
-            mach=0.0,
-            chord_ref=chord_used,
-            moment_ref=moment_used,
-            wake_length=1.0 / chord_used,
-            n_wake=_AIRFOIL_WAKE_PANELS,
-            ncrit=ncrit_val,
-            xtr=_UnitChordTransition(xtr_top_val, xtr_bottom_val),
-            height=h_val,
-            max_iter=iters,
-            tol=AIRFOIL_V2D_TOL,
-            backend="numpy",
-        )
+        # The work estimate also solves a dense system for the zero-lift angle.
+        with blas_single_thread():
+            steps = _airfoil_path_steps(solved, alphas, chord_used, moment_used, h_val)
+            if steps:
+                _check_airfoil_work(n_solves, iters, n_pan, steps=steps)
+            res = solve_viscous(
+                solved,
+                np.asarray(alphas, dtype=float),
+                re_val,
+                mach=0.0,
+                chord_ref=chord_used,
+                moment_ref=moment_used,
+                wake_length=1.0 / chord_used,
+                n_wake=_AIRFOIL_WAKE_PANELS,
+                ncrit=ncrit_val,
+                xtr=_UnitChordTransition(xtr_top_val, xtr_bottom_val),
+                height=h_val,
+                max_iter=iters,
+                tol=AIRFOIL_V2D_TOL,
+                backend="numpy",
+            )
         res_alpha = np.atleast_1d(np.asarray(res.alpha, dtype=float))
         res_cl = np.atleast_1d(np.asarray(res.Cl, dtype=float))
         res_cd = np.atleast_1d(np.asarray(res.Cd, dtype=float))

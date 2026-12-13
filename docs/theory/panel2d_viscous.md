@@ -39,7 +39,55 @@ Per station: $\theta$, the mass defect $m$ and $c$ ($N$ laminar, $\sqrt{C_\tau}$
 - first wake station: $\theta_w = \theta_u + \theta_l$, $\delta^*_w = \delta^*_u + \delta^*_l + h_{TE}$ ($h_{TE}$ the trailing-edge gap normal to the bisector; Drela 1989), and $C_{\tau,w}$ the $\theta$-weighted mean of the two sides (a side that is still laminar at the trailing edge enters with $0.7\,C_{\tau,EQ}$); the weighted mean is eq. (29) of Drela (1989);
 - other wake stations: the wake interval equations (no skin friction, doubled dissipation).
 
-The Jacobian is exact: forward-mode derivatives of the station equations with respect to $(\theta, \delta^*, c, u_e)$, then the chain rule through $\delta^* = m/u_e$ and $u_e(m)$. The linear system is dense ($3 \times$ the number of stations) and is solved directly.
+The Jacobian is exact: forward-mode derivatives of the station equations with respect to $(\theta, \delta^*, c, u_e)$, then the chain rule through $\delta^* = m/u_e$ and $u_e(m)$. Only the second variable has dense columns.
+
+## Station elimination
+
+Above the low-Reynolds-number warning boundary, the compiled float64
+CPU solver eliminates two increments per station
+before the global solve (M. Drela 1989, section 3.3). Let $z$ contain
+the increments of the second variable, including $\delta^*$ at the two
+first stations. Let $y_g=(\Delta\theta_g,\Delta c_g)^T$. The three
+linearized equations at station $g$ have the form
+
+```{math}
+A_g y_g + B_g z + \sum_{u \in U_g} C_{gu} y_u = -R_g .
+```
+
+Process each surface from stagnation to the trailing edge, then the wake.
+The set $U_g$ includes the extra upstream station after transition and
+both trailing edges at the wake start. Substitute the known relations
+$y_u=b_u-F_u z$. Pivot on the two columns of $A_g$ in the three local
+rows. The first two rows give $y_g=b_g-F_g z$. The third gives one row
+of the dense system for $z$. A dropped node keeps its identity rows.
+This procedure takes quadratic work before the dense factorization.
+For $n$ stations the leading LU term falls from $2(3n)^3/3$ to $2n^3/3$.
+
+Local pivoting cannot bound error growth along a side. Check the step
+against every original equation. With $d=3n$, accept the linear solve
+only when each absolute residual is at most
+$8(d+1)\epsilon (|J|\,|\Delta x|+|R|)$ in that row. The scale includes
+the terms of the dot product and the right side. The factor allows for
+round-off in elimination and substitution. If the check fails, solve
+once for the defect and check the corrected step (iterative refinement,
+Golub and Van Loan 2013). A failed check or singular elimination sends
+only that case to the original full LU. The damping step always uses the
+original Jacobian on one BLAS thread. The work counter counts a Newton
+direction once, including refinement and a possible full LU retry.
+Each Levenberg-Marquardt trial adds one. To compare full and reduced
+solves at the default tolerance, check the convergence flags first.
+For joint successes, require absolute differences of at most $10^{-6}$
+in each of $C_l$, $C_d$, $C_m$ and the two transition positions $x/c$.
+This comparison tests agreement on the same sweep. Different start
+paths can lead to different discrete solutions.
+
+At and below the low-Reynolds-number warning boundary, the CPU solver
+keeps the original full LU and the caller's torch thread count. A stalled
+retry on a symmetric section at zero incidence can amplify a change of
+pivot or summation order. Even a change of the LU thread count can move
+the final lift by more than round-off. These sequences run outside the
+tuned worker pool. The warning itself still applies strictly below the
+boundary.
 
 ## Structure updates
 
@@ -63,7 +111,51 @@ These rules change the path, not the converged solution:
 - wake-weight continuation: when the attempts at an angle do not converge, the angle is solved again (the same attempts) with the plain mean of the two midpoint velocities at the first interior wake station, and that solution starts one more Newton solve with the length weights at $\omega = 1$. The result is always a solution with the length weights, and the reason of the angle names the continuation. The interior wake stations of the solver use the length weights; with them some flapped sections no longer converged from the start strategies, while the mean weight at the first interior station (only there) gave the convergence of the former plain mean. The continuation is a path step only: the final solve has the equations of the length weights. The quasi-simultaneous first estimate of the solves with the mean weight has the three plain sweeps of the former first estimate (`QS_PLAIN_SWEEPS`, no relaxation, the best of the three sweeps), not the relaxed sweeps. Reason (robustness set: NACA 2412 with 5, 10 and 15 deg flaps, NACA 4415 and the default 5 deg flap, each with the wake length 0.98, 1 and 1.02 and with 28, 30 and 32 wake panels, 25 runs): with the relaxed sweeps also in the mean-weight solves, 20 of 25 runs converged, and the 15 deg flap failed in all 5 variants, because the relaxed sweeps gave no usable start at its zero-lift angle (largest residuals of the sweeps inf, 27.4, 204 against inf, 27.4, 5.93 for the plain sweeps); with the plain sweeps in the mean-weight solves, all 25 runs converged (the 15 deg flap through the continuation, with 205 to 240 Newton iterations: near the work budget of 250 of one angle). The relaxed sweeps stay in the solves with the length weights: without them (the best of three plain sweeps everywhere, with the continuation) 23 of 25 runs converged, and in a sample of 360 angles the relaxed sweeps alone gave 131 converged angles against 96. Its solves count in the work and the budgets of the angle;
 - alpha sweeps start each angle from the converged state of the previous angle; when that fails the angle step is halved up to three times; a cold start is made at the inviscid zero-lift angle and continued to the angle in steps of at most 2 deg. Before that continuation path, one Newton solve at the angle itself starts from the quasi-simultaneous first estimate (relaxed sweeps) at $\omega = 1$, without the retry after a residual-window stop (the angle probe); when it converges, the path is not used. Reason: with the relaxed sweeps the cold start at the zero-lift angle converges more often, a late continuation step can then stop, and the cold start at the angle converges after the failed path. On the ground grid of NACA 4412 (161 nodes, 4 deg, Re 1e6, h/c 0.3 to 3.0) this cost 115 to 360 Newton iterations per height (six heights above the work budget of 250); with the probe it costs 10 to 15. The probe gives another converged solution of the same equations where the path converged before ($|\Delta C_l|$ up to 7e-6 on that grid, and up to 1.4e-5 at 2 deg in a ground sample). The difference stays when both are solved to the tolerance 1e-10, so the two are neighbouring discrete solutions, not a tolerance effect; the upper transition point of the two differs by about 5e-6 chords. Measured on the robustness set (25 of 25 runs converge, 46 % of the Newton iterations) and on the stop-rule sample (the same 141 of 360 angles converge, $|\Delta C_l|$ at most 1.6e-7; 17 % fewer Newton iterations on the converged angles, 7 % more in total because a failed probe adds to a failed angle). In a ground sample of 152 angles (NACA 0012, 2412, 4412, 4415; h/c 0.3 to 3.0; single angles and sweeps; a 10 deg flap) 143 angles converge with and without the probe, with 52 % of the Newton iterations; one angle changes in each direction (NACA 4412, h/c 0.3, sweep, 2 deg: lost, because the warm start from the probe solution at 0 deg fails; NACA 2412 with the 10 deg flap, h/c 0.5, -2 deg: gained). The solves with the mean wake weights of the wake-weight continuation have no probe.
 
-Converged means: $\omega = 1$, the largest absolute residual of all equations below `tol` (default 1e-6) and no structure change in the last two evaluations. The residuals are relative (logarithmic differences and ratios), except the amplification equation (absolute in $N$). A case that does not converge returns `converged=False`, the reached residual, the work counters and a reason, with a warning. Its loads ($C_l$, $C_{l,circulation}$, $C_{l,pressure}$, $C_d$, $C_{d,friction}$, $C_{d,pressure}$, $C_m$), transition positions and node and wake distributions are NaN: the last iterate is not a solution (the batched solver does the same). A singular linear system never raises an exception: the angle fails with a reason that names it. There are no result overrides.
+## Newton convergence
+
+At full coupling ($\omega=1$), require two consecutive evaluations with
+no change of structure. At the second evaluation, the largest absolute
+residual must be below `tol` (default $10^{-6}$). The residuals use
+logarithmic differences and ratios, except for the absolute residual
+of the amplification equation in $N$.
+
+A small residual can occur while the loads still change near stall.
+Bavitz (1975, pp. 10-11) checked the change in lift between successive
+viscous-inviscid iterations. The NPARC Alliance recommends monitoring
+the quantities of interest because they can converge at different rates.
+For the simultaneous Newton method of Drela and Giles (1987), Ventorum
+uses the following additional test. Let
+$q=(C_l,C_d,C_m,(x/c)_{tr,u},(x/c)_{tr,l})$. For the accepted step from
+iterate $k-1$ to $k$, require finite outputs and
+
+```{math}
+s_k \max_j |q_{j,k} - q_{j,k-1}| < \mathtt{tol}.
+```
+
+The step scale $s_k$ is 1 for a full Newton step and $1/\lambda$ for a
+Newton step damped by the factor $\lambda$. For a Levenberg-Marquardt
+step, $s_k = \max(1, \|\Delta x_N\| / \|\Delta x\|)$, with the Newton
+correction $\Delta x_N$ and the applied step $\Delta x$. The scale
+extrapolates the change of a short step linearly to the full Newton
+correction.
+
+All five quantities are dimensionless. The absolute limit also applies
+at zero lift and zero moment. Ventorum uses the requested tolerance
+for both tests. The output test uses the same pressure integration,
+wake drag and transition interpolation as the result. The solver checks
+these values only after the residual and structure tests pass. A failed
+step cannot confirm convergence. A damped or Levenberg-Marquardt step
+moves the outputs by only a part of the correction, so its change is
+scaled as above. A full Newton step alone would not do: in float32 on
+a GPU, steps near the round-off level are often damped, and five of 18
+cases of `test_batch_cuda` then did not converge. A small scaled change
+measures the stability of the last step. It does not prove uniqueness or bound the error in
+the physical model.
+
+If no attempt meets the tests, the solver returns `converged=False`,
+the reached residual, the work counters and a reason. It issues a warning.
+The loads, transition positions and node and wake distributions are NaN.
+The same rules apply to batches. A singular system gives a failure reason.
 
 ## Early stops (fail fast)
 
@@ -83,11 +175,38 @@ Rules of the chain of attempts of one angle (`viscous.py`):
 - work budgets: the attempts at the angle itself (the warm start, the halved angle steps from a converged neighbour, the solve at the angle in the last continuation step and the cold start at the angle) use at most `work_budget` Newton iterations (default 250, `WORK_BUDGET`). The continuation path from the zero-lift angle has its own budgets: the cold start at the zero-lift angle at most `COLD_START_BUDGET` (200) and each continuation step, with its halved steps, at most `STEP_BUDGET` (300); `StopRules` holds them as `cold_start_budget` and `step_budget`. Each Newton solve gets the iterations that are left in its budget as its limit. When the budget of the angle is used up, the chain ends. When the budget of a stage of the path is used up, the path ends, the reason of a failed angle names the stage (for example "continuation path: continuation step 3 of 5, from -0.99 deg to 0.67 deg stopped: continuation-step budget of 300 Newton iterations used up"), and the cold start at the angle follows. A stage of the path that does not converge is named in the same way. The work counters of the result include the work of the path;
 - cold start: when the attempt from the quasi-simultaneous marches stops by stagnation, divergence or a non-finite residual with a residual above `COLD_SKIP_RESIDUAL` (1e-2), the third first estimate (direct marches with $\omega = 1$) is not tried. A failure of the first estimate does not end the cold start, because the quasi-simultaneous marches often rescue it;
 - halved angle steps: when the solve at an intermediate angle stops by stagnation, that step is not halved again and the halving at that level ends. The second half-step (from the intermediate angle to the angle) is always halved again;
-- zero-lift cold start: the cold start at the zero-lift angle is the same for every angle of a sweep; it is solved once per sweep and reused (also when it fails or its own budget cut it).
+- The sweep keeps the inviscid zero-lift angle and one cold start there
+  for each wake map. The cold-start limit is the same for every target.
+- These limits apply at all distances from the zero-lift angle. The probe
+  and the attempts at the target share the angle budget across both wake
+  maps. The intermediate steps use their own budgets. The total work can
+  therefore exceed `work_budget`. Even when the number of steps exceeds
+  the remaining angle budget, the last solve can still converge within
+  that budget. If the probe uses the full angle budget, the solver skips
+  the path because it cannot run the last solve.
+- At the same target angle the attempts share one coupling system.
+  Each wake map has its own interpolation matrix. Direct starts use copies
+  of the same march. The cold attempt reuses a failed probe only if
+  it has enough iterations to reach the same stop and the residual
+  window did not cause the stop. Otherwise it starts again from the
+  saved estimate to keep the retry history. A reused solve reserves
+  its former allowance, also in the total budget for flap deflection.
+  The counters include only the work performed.
 
-Each early stop is named in the reason of a failed angle ("stagnation", "divergence", "singular", "work budget", "cold start ended", "halving of the angle step ended"). `stall_window=0` switches the stagnation stops and the end of the cold start off, `divergence_factor=0` the divergence stop and `work_budget=0` the budget. With all three off and `lm_trials=12` (the former fixed number of trials), the Newton iterations are those of the solver before the early stops (the reuse of the zero-lift cold start changes only the work); there, a case that met a singular matrix raised an exception.
+The reason for a failed angle names each early stop. Set `stall_window=0`
+to disable the stagnation stops and the early end of the cold start.
+Set `divergence_factor=0` to disable the divergence stop. Set `work_budget=0`
+to disable the budgets. With these settings and `lm_trials=12`, all
+fallback steps can try the full set of damping values. The reuse of
+the zero-lift cold start and of a failed probe changes only the work
+counters. The output convergence test still applies. A singular system
+still gives a failure reason.
 
-Work counters: the result gives per angle `newton_iterations` (sum of the Newton iterations of all its Newton solves, failed attempts included), `linear_solves` (solves of the Newton or Levenberg-Marquardt linear system) and `newton_solves` (number of attempts). They measure the cost independently of the machine load.
+The result gives three work counters per angle. The `newton_iterations`
+counter includes the Newton iterations of failed attempts. The
+`linear_solves` counter includes each Newton direction and each damping
+trial. The `newton_solves` counter gives the number of attempts.
+These counts are independent of the machine load.
 
 How the defaults were chosen: a sample of NACA 0012, 2412 and 4415 sections, 120 and 160 panels, plain flaps of 0 to 20 deg at x/c 0.75, Reynolds numbers 1e6 and 3e6 and sweeps of alpha from -2 to 8 deg was solved with and without the rules. The window is the smallest one, plus a margin of two iterations, with which every converged Newton solve of the sample still converges; shorter windows stopped slow but sure solves (long plateaus of the residual during the coupling continuation, or a slow decrease at $\omega = 1$). The budget of the angle is above the work of the costliest converged angle of the sample, with a margin. The budgets of the continuation path come from a second sample (NACA 4412 at Re 1e6 and 4 deg, 161 to 401 generated points, free air and h/c 2). There the cold start at the zero-lift angle and the continuation steps did most of the work of an angle, and whole angles needed more than 250 Newton iterations; with one budget of 250 for the whole angle, they stopped before they converged. The cold-start budget is above the largest work of a cold start at the default stage limit (three first estimates of at most 50 iterations); the step budget is the costliest step of the sample with a margin, and above the former budget of the whole angle, so the new budgets do not cut an angle that converged before. The quasi-simultaneous first estimate rescued many failed direct first estimates; the third first estimate rescued none. The halving after a failed second half-step rescued angles down to the last halving; the halving after a stagnation at an intermediate angle rescued none. The cap of the Levenberg-Marquardt trials was chosen on the same sample, from the deterministic work counters (not the run time): with the cap, every angle that converged with the former 12 trials still converges with the same $C_l$, $C_d$ and $C_m$ (to 1e-10), and the failed angles need fewer linear solves. A cap on every fallback step did not meet this rule: a fallback step of a converging solve can need many damping values before the residual falls.
 
@@ -157,6 +276,22 @@ Limits: continuation converges for plain flaps across moderate and high deflecti
 
 ## Batched solver
 
+The full tuner measures worker counts and kernel threads per worker
+for independent float64 CPU sequences. It checks all result fields
+against serial runs before it accepts a split. The machine profile
+stores the choice in `settings.panel2d_batch`. Each worker solves both
+legs of a sequence in order. It keeps the warm starts and restart data
+of that sequence. In this pool and in the corresponding serial solves,
+CPU LU uses one thread so that the order of its sums
+is independent of the split. The workers can check independent rows of
+the full linear system in parallel. A Ventorum-2D table uses the same
+plan across Reynolds numbers, flap settings and ground heights. An
+explicit table worker count takes precedence.
+
+Without this entry the CPU batch keeps the pass order below. The table
+default also respects the CPU budget. CUDA and float32 keep the pass
+order with or without a profile.
+
 `solve_viscous_batch` (`ventorum/panel2d/viscous_batch.py`) runs the same algorithm with torch on the CPU or on CUDA. Cases with the same geometry, Reynolds number, height and transition settings form sequences; pass $p$ solves the $p$-th angle of every sequence; the cases of a pass with the same node and wake counts form one batched Newton iteration (the compiled kernels evaluate the residuals and Jacobians on the host in float64; the device assembles the dense matrices and computes $D$, the edge velocities and the Newton steps with `torch.linalg.solve`; converged cases leave the active set). Failed first attempts and the first angle of each sequence follow the sequential fallback path, one case at a time. In float64 the batch equals the sequential solver; in float32 the residual stops near the float32 round-off level, and a case that does not reach the tolerance is reported with its residual.
 
 ## Comparison with XFOIL 6.99 (black box)
@@ -171,6 +306,9 @@ Known limit (NACA 0012, Re 1e6). `tests/test_panel2d_viscous.py::test_against_xf
 
 ## References
 
+- P. C. Bavitz, [An Analysis Method for Two-Dimensional Transonic Viscous Flow](https://ntrs.nasa.gov/api/citations/19750010107/downloads/19750010107.pdf#page=13), NASA TN D-7718, 1975, pp. 10-11.
+- NPARC Alliance, [Examining Iterative Convergence](https://www.grc.nasa.gov/www/wind/valid/tutorial/iterconv.html), NASA Glenn Research Center, 2021.
+- G. H. Golub and C. F. Van Loan, "Matrix Computations", 4th ed., Johns Hopkins University Press, 2013.
 - M. J. Lighthill, "On displacement thickness", Journal of Fluid Mechanics 4, 1958, pp. 383-392.
 - M. Drela and M. B. Giles, "Viscous-inviscid analysis of transonic and low Reynolds number airfoils", AIAA Journal 25(10), 1987, pp. 1347-1355.
 - M. Drela, "XFOIL: An analysis and design system for low Reynolds number airfoils", Lecture Notes in Engineering 54, Springer, 1989, pp. 1-12.

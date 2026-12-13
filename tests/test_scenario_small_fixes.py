@@ -203,7 +203,7 @@ def test_flapped_cold_step_counts_all_newton_attempts(monkeypatch):
     monkeypatch.setattr(viscous, "finish_angle", finish)
     monkeypatch.setattr(viscous, "prepare_case", lambda *args, **kwargs: setup)
     monkeypatch.setattr(viscous, "row_from_result", row_from_result)
-    monkeypatch.setattr(viscous.vii, "initial_state", lambda *args, **kwargs: object())
+    monkeypatch.setattr(viscous.vii, "initial_state", lambda *args, **kwargs: SimpleNamespace(copy=lambda: object()))
     monkeypatch.setattr(viscous.vii, "newton_solve", newton)
     monkeypatch.setattr(viscous, "restart_false_branches", lambda *args, **kwargs: None)
     result = viscous.solve_viscous_flapped(shape, 0.0, 1e6, x_hinge=0.7, deflection_deg=2.5)

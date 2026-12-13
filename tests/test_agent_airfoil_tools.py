@@ -140,6 +140,40 @@ def test_airfoil_polar_ventorum2d_naca0012():
     assert len(res["transition_positions"]) == 5
 
 
+def test_airfoil_polar_limits_blas_for_probe_and_sweep(monkeypatch):
+    """The inviscid budget probe and the viscous sweep share one BLAS limit."""
+    from functools import wraps
+
+    from ventorum.panel2d import viscous
+    from ventorum.utils import parallel
+
+    controller = parallel._blas_controller()
+    if controller is None:
+        pytest.skip("No BLAS controller")
+    blas = controller.select(user_api="blas")
+    before = [lib["num_threads"] for lib in blas.info()]
+    calls = []
+
+    def checked(func):
+        @wraps(func)
+        def run(*args, **kwargs):
+            calls.append(func.__name__)
+            assert parallel._blas_depth > 0
+            assert all(lib["num_threads"] == 1 for lib in blas.info())
+            return func(*args, **kwargs)
+
+        return run
+
+    monkeypatch.setattr(viscous, "zero_lift_angle", checked(viscous.zero_lift_angle))
+    monkeypatch.setattr(viscous, "solve_viscous", checked(viscous.solve_viscous))
+    result = call_tool("ventorum_airfoil_polar", {
+        "section": "0012", "Re": 1e6, "alphas_deg": [0.0], "n_panels": 80,
+    })
+    assert result["status"] == "success", result
+    assert calls[:2] == ["zero_lift_angle", "solve_viscous"]
+    assert [lib["num_threads"] for lib in blas.info()] == before
+
+
 def test_airfoil_polar_range_input():
     """Polar tool accepts alpha range parameters."""
     res = call_tool(

@@ -11,6 +11,24 @@ a minor version can change a public interface.
 ### Performance
 
 - The yaw-damping numbers of the documentation solve both lattice parities in one batch and the panel cases in one batch per mesh (fewer factorizations; same numbers to round-off).
+- Reduce the Ventorum-2D CPU Newton system to one unknown per station
+  above Re 1e5 in compiled float64 solves. Check the full equations and
+  use full LU if necessary. `NewtonResult.linear_solves` counts each
+  Newton direction once, including refinement and any full LU retry.
+  Each Levenberg-Marquardt trial adds one. The results agree with the
+  full LU within the Newton tolerance, not bit for bit. With the output
+  test below on both paths, a 284-point review grid (NACA 0012, 2412,
+  4412 and 0021; Re 1e5 to 6e6; free and forced transition, ground
+  effect and flaps) gives the same convergence flags and differences of
+  at most 1.5e-14 in Cl, Cd, Cm and transition x/c.
+- Reuse a failed angle probe when the cold attempt would reach the same
+  stop. This lowers the work counters on some failed angles. The solver
+  reserves the original allowance for that probe.
+- Run independent Ventorum-2D sequences in parallel with the
+  `panel2d_batch` setting from the full tuner. The default
+  `build_polar_table(workers=None)` uses this plan when available.
+  Set `workers=1` for serial calls.
+
 - Vectorize 3D panel mesh bookkeeping and strip maps. At 1584 full-wing panels,
   mesh construction falls from 11.124 ms to 4.467 ms (2.49x);
   strip mapping falls from 6.561 ms to 1.835 ms (3.58x).
@@ -182,6 +200,19 @@ a minor version can change a public interface.
 - The control schema gives `hinge_x_c` an exclusive maximum of 1, as the parser requires.
 - Each trim record in `surface_deflections` gives the zero-based `control_index` of the control in its surface. Two controls with the same name on one surface of the Python interface then give records that can be told apart.
 - The 3D panel theory manual and the compressibility page state the current GCI range and Mach limits.
+- Check the change in lift, drag, pitching moment and both transition
+  positions before Ventorum-2D accepts a Newton solution. A small
+  residual alone could give inconsistent lift near stall. An angle
+  that exhausts its attempts returns a failure reason and NaN loads.
+  The change of a damped or Levenberg-Marquardt step is scaled to the
+  full Newton correction, so a short step cannot confirm the test.
+  Converged loads change within the tolerance. On the 284-point review grid the flags do not
+  change, and the largest changes are 7.5e-7 in Cl, 1.2e-7 in Cd,
+  7.7e-8 in Cm and 1.9e-7 in transition x/c. The final Newton solve
+  takes one more iteration at 141 of 250 converged angles. NACA 2412
+  at Re 6e6 and 18 deg (120 panels) changes from Cl 1.73268302 to
+  1.73268271. The former solve stopped with a lift change of 4.6e-6
+  in its last step.
 - Use both mesh changes for numerical error bars above the formal order of
   two. Give no interval when the three mesh values oscillate.
 - Use 400 odd terms in Glauert's monoplane reference to resolve the printed

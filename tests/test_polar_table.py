@@ -315,6 +315,57 @@ def test_workers_thread_path_matches_sequential():
         _std_table(source=_AnalyticSource(), workers=0)
 
 
+@pytest.mark.parametrize("tuned", [True, False])
+def test_ventorum2d_table_preserves_grid_order_and_drops(monkeypatch, tuned):
+    """Complete the first Reynolds number last. Keep the serial data and count."""
+    import threading
+    from types import SimpleNamespace
+
+    from ventorum.aero import polar_source_v2d
+    from ventorum.hardware import profile
+    from ventorum.utils import parallel
+
+    # With a profile, the tuned pair of workers overrides a default of one.
+    settings = {"panel2d_batch": {"workers": 2, "threads": 1}} if tuned else {}
+    monkeypatch.setattr(profile, "active_profile", lambda: {"settings": settings})
+    monkeypatch.setattr(parallel, "cpu_cores", lambda: 2)
+    monkeypatch.setattr(os, "cpu_count", lambda: 2 if tuned else 3)
+    source = polar_source_v2d.Ventorum2DPolarSource(cache=False, n_panels=80)
+    threads = set()
+    done = threading.Event()
+
+    def solve(shape, angles, re, *, height, **kwargs):
+        threads.add(threading.get_ident())
+        flapped = shape.reference is not None
+        lift = angles + re / 1e6 + height + float(flapped)
+        return SimpleNamespace(alpha=angles, Cl=lift, Cd=lift / 10, Cm=-lift, Cl_circulation=2 * lift,
+                               converged=[True, re < 1e6 or not flapped or height < 0.8])
+
+    monkeypatch.setattr(polar_source_v2d, "solve_viscous", solve)
+    grid = dict(source=source, alpha_deg=[0.0, 1.0], h_over_c=[0.5, 0.8])
+    expected = _std_table(**grid, workers=1)
+    assert threads == {threading.get_ident()}
+    assert source.last_dropped == 1
+    threads.clear()
+    polar = source.polar
+
+    def out_of_order(section, re, angles, *, flap, height):
+        if re == 5e5 and flap is None and height == 0.5:
+            assert done.wait(timeout=10)
+        result = polar(section, re, angles, flap=flap, height=height)
+        if re == 1e6 and flap is not None and height == 0.8:
+            done.set()
+        return result
+
+    monkeypatch.setattr(source, "polar", out_of_order)
+    actual = _std_table(**grid)
+    assert len(threads) == 2
+    assert source.last_dropped == 1
+    for field in ("Cl", "Cd", "Cm", "Cl_circulation"):
+        np.testing.assert_array_equal(getattr(actual, field), getattr(expected, field))
+    assert actual.source_info == expected.source_info
+
+
 def test_failed_pair_becomes_nan_slice():
     err = RuntimeError("XFOIL failed to converge for any point")
     source = _AnalyticSource(raise_for={(5e5, 10.0): err})
@@ -935,3 +986,25 @@ def test_gap_mask_on_a_descending_alpha_axis():
     for order in ("descending", "sweep from zero"):
         for got, ref in zip(results[order], results["ascending"]):
             np.testing.assert_array_equal(got, ref)
+
+
+def test_viscous_table_keeps_the_original_lu_for_low_reynolds_jobs(monkeypatch):
+    """A mixed grid must not change the LU thread count for a sensitive polar."""
+    import torch
+
+    from ventorum.aero.polar_source_v2d import Ventorum2DPolarSource
+    from ventorum.hardware import profile
+
+    source = Ventorum2DPolarSource(cache=False)
+    jobs = [(re, None, None) for re in (1e6, 1e5, 2e6, 5e4)]
+    old = torch.get_num_threads()
+    monkeypatch.setattr(profile, "active_profile", lambda: {"settings": {"panel2d_batch": {"workers": 2, "threads": 1}}})
+    calls = {}
+
+    def run(job):
+        calls[job[0]] = torch.get_num_threads()
+        return None
+
+    assert source._run_panel2d_table(run, jobs, None, 1) == [None] * 4
+    assert calls == {1e6: 1, 1e5: old, 2e6: 1, 5e4: old}
+    assert torch.get_num_threads() == old

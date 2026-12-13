@@ -40,7 +40,9 @@ Newton iteration (see :mod:`ventorum.panel2d.vii`).
   quasi-simultaneous cold-start attempt far from convergence ends the cold
   start; a stagnation stop at an intermediate angle ends the halving of
   the angle step; the cold start at the zero-lift angle is solved once per
-  sweep. Each early stop is named in the reason. The result counts the
+  sweep. Each intermediate stage has its own budget. The solver
+  reuses a failed angle probe when a retry cannot change its
+  result. Each early stop is named in the reason. The result counts the
   work of each angle (Newton iterations, linear solves and Newton solves).
 
 Only one body is supported (a plain flap is part of the single-element
@@ -62,10 +64,11 @@ The Aeronautical Journal 100, 1996.
 
 from __future__ import annotations
 
+import contextlib
 import math
 import warnings
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from numbers import Integral, Real
 from typing import NamedTuple
 
@@ -76,7 +79,7 @@ from ventorum.core.errors import InputError
 from ventorum.panel2d import coupling as cp
 from ventorum.panel2d import vii
 from ventorum.panel2d.solver import resolve_reference, section_reference
-from ventorum.utils.parallel import blas_single_thread
+from ventorum.utils.parallel import _panel2d_lu, blas_single_thread
 
 __all__ = ["ViscousResult", "StopRules", "solve_viscous", "solve_viscous_flapped", "trace_wake_streamline", "prepare_case", "warm_state",
            "finish_angle", "restart_false_branches", "row_from_result", "sweep_order", "check_chord_ref", "resolve_body", "wake_length_note",
@@ -84,7 +87,7 @@ __all__ = ["ViscousResult", "StopRules", "solve_viscous", "solve_viscous_flapped
            "transition_rule_note", "warn_transition_rule",
            "WAKE_LENGTH_LIMIT", "WAKE_SAWTOOTH_LIMIT", "WAKE_SAWTOOTH_STATIONS", "WORK_BUDGET", "COLD_START_BUDGET", "STEP_BUDGET"]
 
-#: Largest accepted tolerance of the Newton residual [-].
+#: Largest accepted tolerance for the Newton residual and output changes [-].
 MAX_TOL = 1e-3
 #: Number of times the angle step of a warm start may be halved.
 SUBSTEP_DEPTH = 3
@@ -92,7 +95,8 @@ SUBSTEP_DEPTH = 3
 CONTINUATION_STEP = 2.0
 #: Work budget of one angle: largest sum of Newton iterations of the attempts at the angle itself (warm
 #: start, halved angle steps from a converged neighbour, the solve at the angle in the last continuation
-#: step and the cold start at the angle) [-] (0: no budget, also no budget of the continuation path).
+#: step and the cold start at the angle) [-]. Intermediate stages have separate budgets.
+#: Set 0 to remove all budgets.
 WORK_BUDGET = 250
 #: Work budget of the cold start at the zero-lift angle of the continuation path [-]. Measured: at most
 #: 65 Newton iterations (NACA 4412, Re 1e6, 4 deg, 161 to 401 points, free air and h/c 2). The cold start
@@ -106,8 +110,11 @@ COLD_START_BUDGET = 200
 #: that value with a margin of about 1.3. It is also above the former budget of the whole angle (250),
 #: so a step that the former budget allowed is not cut.
 STEP_BUDGET = 300
+# Keep the former shared limit as a private control for the failure-cost tests.
+# It can stop a converging path. No solver setting selects it.
+_SHARE_PATH_BUDGET = False
 #: Chord Reynolds number [-] below which convergence is uncertain in the section sweeps.
-_LOW_RE_WARNING = 1e5
+_LOW_RE_WARNING = vii._FULL_LU_RE
 #: Largest wake length over the chord [-] without a warning. The far-wake model drives the wake shape
 #: factor H to 1 at a finite distance behind the trailing edge, so no state exists beyond, and a longer
 #: wake does not converge. Measured at Re 1e6 with the default settings (NACA 0012 and 4412, 0, 4 and
@@ -163,8 +170,8 @@ class StopRules:
         Largest sum of Newton iterations of the attempts at one angle
         (warm start, halved angle steps from a converged neighbour, the
         solve at the angle in the last step of the continuation path and
-        the cold start at the angle) [-]. 0 means no budget: then the
-        continuation path has no budget either.
+        the cold start at the angle) [-]. The length of the continuation
+        path does not change this limit. 0 removes all budgets.
     cold_start_budget : int
         Largest sum of Newton iterations of the cold start at the
         zero-lift angle of the continuation path [-] (see
@@ -237,8 +244,9 @@ class _AngleWork:
     outside the continuation path). ``path_iterations`` counts the Newton
     iterations of the continuation path at other angles (the cold start at
     the zero-lift angle and the solves of its steps), which are charged to
-    the budget of their stage. The work counters of the result give the
-    sum of the two.
+    the budget of their stage. The result gives the sum of the two actual
+    counts. A reused solve reserves the same allowance as before, so it
+    cannot give a later attempt more iterations.
     """
 
     def __init__(self, alpha, rules: StopRules):
@@ -246,6 +254,10 @@ class _AngleWork:
         self.rules = rules
         self.iterations = 0
         self.path_iterations = 0
+        self.long_path = False
+        self.reused_iterations = 0
+        self.targets = {}
+        self.probe = None
         self.linear_solves = 0
         self.solves = 0
         self.notes = []
@@ -268,16 +280,25 @@ class _AngleWork:
         if self.rules.work_budget <= 0:
             return int(max_iter)
         stage = self._stage_of(alpha)
-        if stage is not None:
-            if stage.budget <= 0:
-                return int(max_iter)
-            return int(min(max_iter, stage.budget - stage.iterations))
-        return int(min(max_iter, self.rules.work_budget - self.iterations))
+        if stage is not None and stage.budget > 0:
+            max_iter = min(max_iter, stage.budget - stage.iterations)
+        if stage is None or self.long_path:
+            max_iter = min(max_iter, self.remaining())
+        return int(max_iter)
+
+    def remaining(self) -> int:
+        """Return the iterations left in the angle budget when it is on."""
+        used = self.iterations + self.reused_iterations
+        if self.long_path:
+            used += self.path_iterations
+        return int(self.rules.work_budget - used)
 
     def check(self, max_iter: int, alpha=None) -> int:
         """Return the iteration limit of the next Newton solve; raise when its budget is used up."""
         cap = self.cap(max_iter, alpha)
         if cap <= 0:
+            if self.long_path and self.remaining() <= 0:
+                raise _BudgetUsedUp()
             raise _StageBudgetUsedUp() if self._stage_of(alpha) is not None else _BudgetUsedUp()
         return cap
 
@@ -285,16 +306,15 @@ class _AngleWork:
         """Count a Newton solve; mark a stop at a limit below max_iter as a budget stop."""
         stage = self._stage_of(setup.sys.alpha)
         if res.status == "max_iter" and cap < max_iter:
-            retry_reason = res.reason if res._first_stop else ""
             res.status = "budget"
-            if stage is None:
+            angle_limit = stage is None or (self.long_path and cap == self.remaining())
+            if angle_limit:
                 label = f"work budget of {self.rules.work_budget} Newton iterations per angle"
             else:
                 label = f"{stage.label()} ({stage.name})"
-            res.reason = f"{label} used up (largest residual {res.residual:.3e})"
-            if retry_reason:
-                res.reason += "; " + retry_reason
-            if stage is None:
+            # Keep the Newton diagnosis, also when only the outputs failed the test.
+            res.reason = f"{label} used up. {res.reason}"
+            if angle_limit:
                 self.note(f"{label} used up")
         if stage is None:
             self.iterations += int(res.iterations)
@@ -374,7 +394,7 @@ class ViscousResult:
     residual : float or np.ndarray
         Largest absolute residual of the final iterate [-].
     converged : bool or np.ndarray
-        True when the residual is below the tolerance.
+        True when the residual, structure and output tests pass at full coupling.
     coordinates : np.ndarray or list of np.ndarray
         Node coordinates as solved [m].
     reason : str or list of str
@@ -392,8 +412,8 @@ class ViscousResult:
         solves (warm start, halved angle steps, cold start and continuation,
         failed attempts included) [-].
     linear_solves : int or np.ndarray
-        Work of the angle: solves of the Newton or Levenberg-Marquardt
-        linear system over all its Newton solves [-].
+        Newton directions and damping trials over all attempts [-].
+        Refinement and a full LU retry count as part of the same direction.
     newton_solves : int or np.ndarray
         Number of Newton solves (attempts) of the angle [-].
     details : dict or list of dict
@@ -596,6 +616,20 @@ def prepare_case(body, alpha, re, *, ncrit, xtr, height, height_reference, wake_
     return vii.CaseSetup(sys_, float(re), float(ncrit), xtr, wake_weights=wake_weights)
 
 
+def _attempt_setup(body, alpha, re, kw, ctl):
+    """Reuse the coupling system at exactly the requested angle [deg] within one case."""
+    if ctl is None or alpha != ctl.alpha:
+        return prepare_case(body, alpha, re, **kw)
+    weights = kw.get("wake_weights", "length")
+    if weights not in ctl.targets:
+        if ctl.targets:
+            # Only the wake map changes. Build its own structure cache and trip diagnostics.
+            ctl.targets[weights] = replace(next(iter(ctl.targets.values())), wake_weights=weights)
+        else:
+            ctl.targets[weights] = prepare_case(body, alpha, re, **kw)
+    return ctl.targets[weights]
+
+
 def warm_state(setup: vii.CaseSetup, prev_setup: vii.CaseSetup, prev: vii.CaseState) -> vii.CaseState:
     """Return a first estimate for a case from the converged state of a neighbouring angle.
 
@@ -670,19 +704,44 @@ def _cold_solve(setup, tol, max_iter, bk=None, ctl=None, *, retry=True):
     ``retry=False`` removes this retry. The cold start at the zero-lift
     angle of a continuation uses it: in the test sample no retry there
     converged, and each one used its full stage limit.
+
+    The angle probe has the same first estimate and the same Newton
+    steps as the second attempt until a residual-window stop. Reuse its
+    result only if that stop did not occur and the remaining allowance
+    reaches the same stopping test. Otherwise repeat the solve from a
+    copy of the initial state to keep the full retry history.
     """
     best = None
+    direct = None
     if getattr(setup, "wake_weights", "length") == "first_mean":
         qs_sweeps, relax = vii.QS_PLAIN_SWEEPS, 1.0
     else:
         qs_sweeps, relax = vii.QS_SWEEPS, vii.QS_RELAX
     for sweeps, omega0 in ((0, 1.0 / 64.0), (qs_sweeps, 1.0), (0, 1.0)):
+        res = None
         try:
-            init = vii.initial_state(setup, sweeps=sweeps, relax=relax)
-        except np.linalg.LinAlgError:
-            continue
-        try:
-            res = _solve_one(setup, init, tol, max_iter, omega0, bk, ctl, retry_window=retry and sweeps > 0)
+            if ctl is not None:
+                cap = ctl.check(max_iter, setup.sys.alpha)
+            if sweeps and ctl is not None and ctl.probe is not None and ctl.probe[0] is setup:
+                _, init, probe = ctl.probe
+                # At the iteration limit Newton reports max_iter before it reports stagnation or divergence.
+                same_stop = cap > probe.iterations or (cap == probe.iterations and probe.status in
+                                                       ("max_iter", "not_finite"))
+                if same_stop and not probe._window_stop:
+                    res = probe
+                    ctl.reused_iterations += int(res.iterations)
+            elif not sweeps and direct is not None:
+                init = direct
+            else:
+                try:
+                    init = vii.initial_state(setup, sweeps=sweeps, relax=relax)
+                except np.linalg.LinAlgError:
+                    continue
+                if not sweeps and ctl is not None:
+                    # Newton changes its input in place. Both direct attempts start from the same march.
+                    direct = init.copy()
+            if res is None:
+                res = _solve_one(setup, init, tol, max_iter, omega0, bk, ctl, retry_window=retry and sweeps > 0)
         except _StageBudgetUsedUp:
             # The budget of the stage of the continuation path is used up: keep the best attempt.
             if best is None:
@@ -778,7 +837,8 @@ def solve_viscous(
         Largest number of iterations per Newton solve [-], at least 1.
         One angle can require several solves.
     tol : float
-        Positive convergence limit of the largest absolute residual [-].
+        Positive limit on the largest absolute residual and the absolute
+        changes in Cl, Cd, Cm and both transition positions x/c [-].
         The default is 1e-6. The upper limit is :data:`MAX_TOL` (1e-3).
     wake_length : float
         Wake length over the reference chord [-]. The default 1 is a code setting,
@@ -816,8 +876,8 @@ def solve_viscous(
         Largest sum of Newton iterations of the attempts at one angle
         [-]. The continuation path from the zero-lift angle has its own
         budgets (:data:`COLD_START_BUDGET` for its cold start and
-        :data:`STEP_BUDGET` for each step, see :class:`StopRules`). 0
-        means no budget, also on the continuation path.
+        :data:`STEP_BUDGET` for each step, see :class:`StopRules`).
+        0 removes all budgets.
     lm_trials : int
         Largest number of damping values (one linear solve each) of a
         Levenberg-Marquardt fallback step of a Newton iteration after a
@@ -878,7 +938,8 @@ def solve_viscous(
               reference=reference)
     cache: dict = {}
     states: dict = {}
-    with blas_single_thread():
+    lu = _panel2d_lu() if Re > vii._FULL_LU_RE else contextlib.nullcontext()
+    with lu, blas_single_thread():
         first_state = None
         prev = None
         for a in order_up:
@@ -1179,7 +1240,9 @@ def _warm_path(body, alpha, re, prev, tol, max_iter, kw, depth, bk=None, first=N
     sample such halvings rescued angles down to the last depth.
     """
     if first is None:
-        setup = prepare_case(body, alpha, re, **kw)
+        if ctl is not None:
+            ctl.check(max_iter, alpha)
+        setup = _attempt_setup(body, alpha, re, kw, ctl)
         res = _solve_one(setup, warm_state(setup, prev[0], prev[1]), tol, max_iter, 1.0, bk, ctl)
     else:
         setup, res = first
@@ -1240,8 +1303,12 @@ def finish_angle(body, alpha, re, prev, tol, max_iter, kw, bk=None, first=None, 
     """
     _check_viscous_inputs(tol=tol, max_iter=max_iter)
     ctl = _AngleWork(alpha, StopRules() if rules is None else rules)
+    if cache is None:
+        cache = {}
     if first is not None:
         ctl.add(first[0], first[1], ctl.cap(max_iter), max_iter)
+        if first[0].sys.alpha == ctl.alpha:
+            ctl.targets[first[0].wake_weights] = first[0]
     contact = ground_contact(body, alpha, kw)
     if contact is not None:
         row = _failed_row(alpha, body, contact)
@@ -1287,6 +1354,7 @@ def finish_angle(body, alpha, re, prev, tol, max_iter, kw, bk=None, first=None, 
         warm_from = None if note.startswith(RESTART_NOTE + ": the first") else warm_from
     row.update(ctl.counters())
     row["_warm_from"] = warm_from
+    row["_reused_iterations"] = ctl.reused_iterations
     retry_notes = [n for n in ctl.retry_notes if res.reason not in n or not res._first_stop]
     if retry_notes:
         row["reason"] += "; " + "; ".join(retry_notes)
@@ -1331,7 +1399,7 @@ def _weight_continuation(body, alpha, re, prev, tol, max_iter, kw, bk, ctl, cach
         ctl.note("wake-weight continuation: the solve with the mean weights at the first interior wake station "
                  "did not converge")
         return (*failed, False)
-    setup = prepare_case(body, alpha, re, **kw)
+    setup = _attempt_setup(body, alpha, re, kw, ctl)
     res = _solve_one(setup, warm_state(setup, s_mean, r_mean.state), tol, max_iter, 1.0, bk, ctl)
     if res.converged:
         return setup, res, True
@@ -1574,6 +1642,15 @@ def _cold_path(body, alpha, re, tol, max_iter, kw, bk=None, ctl=None, cache=None
     up, or no convergence) is named in a note of the angle, and the cold
     start at the angle follows.
 
+    Even a long path needs only its final solve to fit the remaining
+    angle budget. The number of intermediate steps gives no lower bound
+    on the work at the target. Skip the path when no target solve is left.
+
+    Only the failure-cost tests set ``_SHARE_PATH_BUDGET``. This private
+    control repeats the former shared limit on long paths. It charges
+    intermediate solves to the target and can lose a convergent angle.
+    The solver has no option to enable it.
+
     Ground contact: when the section touches the ground at a probe angle
     of :func:`zero_lift_angle`, at the zero-lift angle or at a step of the
     path (see :func:`ground_contact`), the path and the angle probe are not
@@ -1583,10 +1660,17 @@ def _cold_path(body, alpha, re, tol, max_iter, kw, bk=None, ctl=None, cache=None
     contact = next(filter(None, (ground_contact(body, a, kw) for a in ZERO_LIFT_PROBE_ANGLES)), None)
     n = 0
     if contact is None:
-        a0 = zero_lift_angle(body, kw)
+        if cache is not None and "zero_lift" in cache:
+            a0 = cache["zero_lift"]
+        else:
+            a0 = zero_lift_angle(body, kw)
+            if cache is not None:
+                cache["zero_lift"] = a0
         n = _continuation_steps(alpha, a0)
-        if n > 0:
-            path = [a0] + [a0 + (alpha - a0) * k / n for k in range(1, n + 1)]
+        if _SHARE_PATH_BUDGET and ctl is not None and ctl.rules.work_budget > 0:
+            ctl.long_path = n * vii.STALL_WINDOW > WORK_BUDGET
+        if n > 0 and kw.get("height") is not None:
+            path = (a0 if k == 0 else a0 + (alpha - a0) * k / n for k in range(n + 1))
             contact = next(filter(None, (ground_contact(body, a, kw) for a in path)), None)
     if contact is not None:
         n = 0
@@ -1595,6 +1679,9 @@ def _cold_path(body, alpha, re, tol, max_iter, kw, bk=None, ctl=None, cache=None
         probe = _angle_probe(body, alpha, re, tol, max_iter, kw, bk, ctl)
         if probe is not None and probe[1].converged:
             return probe
+    if n > 0 and ctl is not None and ctl.long_path and ctl.remaining() < n:
+        _path_note(ctl, f"the work budget cannot cover {n} steps even at one Newton iteration per step")
+        n = 0
     if n > 0:
         if ctl is not None:
             # No budget left at the angle: the continuation path cannot end in a solve at the angle.
@@ -1617,8 +1704,8 @@ def _cold_path(body, alpha, re, tol, max_iter, kw, bk=None, ctl=None, cache=None
                 _path_note(ctl, f"{cold_name} stopped: {stage.label()} used up")
             finally:
                 _leave_stage(ctl)
-            # The cold start at the zero-lift angle has its own budget: it is the same for every angle.
-            if cache is not None:
+            # The independent cold-start limit is the same for every target.
+            if cache is not None and not (ctl is not None and ctl.long_path):
                 cache[key] = (s0, r0)
         if r0 is not None and not r0.converged:
             _path_note(ctl, f"{cold_name} did not converge: {r0.reason}")
@@ -1626,6 +1713,11 @@ def _cold_path(body, alpha, re, tol, max_iter, kw, bk=None, ctl=None, cache=None
             prev = (s0, r0.state)
             setup, res = s0, r0
             for k in range(1, n + 1):
+                if ctl is not None and ctl.long_path and ctl.remaining() < n - k + 1:
+                    _path_note(ctl, f"the work budget cannot cover the remaining {n - k + 1} steps "
+                               "even at one Newton iteration per step")
+                    res = None
+                    break
                 a = a0 + (alpha - a0) * k / n
                 step_name = f"continuation step {k} of {n}, from {prev[0].sys.alpha:.4g} deg to {a:.4g} deg"
                 stage = _enter_stage(ctl, step_name, "continuation-step", rules.step_budget)
@@ -1644,7 +1736,9 @@ def _cold_path(body, alpha, re, tol, max_iter, kw, bk=None, ctl=None, cache=None
                 prev = (setup, res.state)
             if res is not None and res.converged:
                 return setup, res
-    setup = prepare_case(body, alpha, re, **kw)
+    if ctl is not None:
+        ctl.check(max_iter, alpha)
+    setup = _attempt_setup(body, alpha, re, kw, ctl)
     return setup, _cold_solve(setup, tol, max_iter, bk, ctl)
 
 
@@ -1658,12 +1752,18 @@ def _angle_probe(body, alpha, re, tol, max_iter, kw, bk=None, ctl=None):
     None is returned when the marches of the first estimate meet a singular
     linear system.
     """
-    setup = prepare_case(body, alpha, re, **kw)
+    if ctl is not None:
+        ctl.check(max_iter, alpha)
+    setup = _attempt_setup(body, alpha, re, kw, ctl)
     try:
         init = vii.initial_state(setup, sweeps=vii.QS_SWEEPS, relax=vii.QS_RELAX)
     except np.linalg.LinAlgError:
         return None
-    return setup, _solve_one(setup, init, tol, max_iter, 1.0, bk, ctl, retry_window=False)
+    start = init.copy() if ctl is not None else init
+    result = _solve_one(setup, init, tol, max_iter, 1.0, bk, ctl, retry_window=False)
+    if ctl is not None and not result.converged:
+        ctl.probe = (setup, start, result)
+    return setup, result
 
 
 def _continuation_steps(alpha, a0) -> int:
@@ -1968,7 +2068,8 @@ def solve_viscous_flapped(
 
         iters0 = int(row0["newton_iterations"])
         total_iterations += iters0
-        budget_iterations += iters0
+        # Reuse saves work but must not extend the total deflection budget.
+        budget_iterations += iters0 + row0.get("_reused_iterations", 0)
         total_linear_solves += int(row0["linear_solves"])
         total_solves += int(row0["newton_solves"])
         step_history.append((0.0, bool(row0["converged"]), iters0))
@@ -2122,7 +2223,8 @@ def solve_viscous_flapped(
     out: dict[float, dict] = {}
     states: dict = {}
 
-    with blas_single_thread():
+    lu = _panel2d_lu() if Re > vii._FULL_LU_RE else contextlib.nullcontext()
+    with lu, blas_single_thread():
         first_state = None
         prev = None
         target_shape = _deflect(float(deflection_deg))

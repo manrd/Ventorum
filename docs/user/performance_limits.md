@@ -245,7 +245,14 @@ GPU would be faster. To see the crossovers on a machine, run
 
 **Cost.** A failed probe adds about one stagnation window (12 to 50 Newton iterations) to an angle that then takes the continuation path, for example at 10 deg in ground effect. In the stop-rule sample of the theory manual the total work rises by 7 % (failed angles); the work of the converged angles falls by 17 %.
 
-**How to remove the limit.** The work regression is removed. The remaining extra work of a failed probe is a known cost. The iteration counts were measured on 2026-11-11.
+**How to remove the limit.** The work regression is removed. The remaining extra work of a failed probe is a known cost. The iteration counts were measured on 2026-11-11. The solver now reuses the failed probe when the cold attempt has the same stopping test and enough iterations to reach it. A residual-window retry can still require a new solve.
+
+**Limits of the CPU speed-up.** At and below the low-Reynolds-number
+warning boundary, the solver retains the original full Newton LU and
+thread count. A stalled retry on a symmetric section can amplify changes
+in the order of floating-point sums. The batch runs these sequences
+outside the tuned pool. CUDA still evaluates the local station equations
+on the host. See [the viscous solver](../theory/panel2d_viscous.md).
 
 ## PL-9: A detected GPU can be unavailable to the pipelines
 
