@@ -353,9 +353,9 @@ results are equal to round-off.
   builder: edge geometry, station rule, strip interpolation of the section
   properties, control-point fractions and automatic reference values. The port
   reproduces the numpy builder to 1e-14.
-  For a non-vertical surface with its root on the symmetry plane,
-  the port differentiates the [twist axis](vortex_lattice.md#twist-axis-at-the-symmetry-plane)
-  through the projected distance, root chord, twist, incidence and
+  For a symmetric surface or a mirror pair with its root on the symmetry
+  plane, the port differentiates the [twist axis](vortex_lattice.md#twist-axis-at-the-symmetry-plane)
+  through the distance along the span, root chord, twist, incidence and
   dihedral. The choice of a root on the plane stays fixed. A change
   that separates a joined pair changes the geometry rule.
   Each section has a fixed mean-line spline. Its spanwise interpolation weights

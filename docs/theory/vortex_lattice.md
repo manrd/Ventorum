@@ -25,29 +25,37 @@ A section where the planform has a kink or the airfoil changes gets priority for
 ### Twist axis at the symmetry plane
 
 Each section turns about its quarter chord. Let $\tau$ [rad] be the
-sum of twist and incidence and $\Gamma$ [rad] the local dihedral. For
-a non-vertical surface that starts on $y=0$, use the axis $(0,1,0)$
-at the root. This keeps both ends of the root chord on the symmetry
-plane, also for a half-wing and its mirror copy. An offset surface
-or a vertical fin keeps its local span axis.
+sum of twist and incidence and $\Gamma$ [rad] the local dihedral. The
+root chord of a joined pair must stay on the plane $y=0$. Thus a
+symmetric surface, and each copy of a mirror pair (see
+`LiftingSurface.mirrored`) with its root on $y=0$, use the axis
+$(0,1,0)$ at the root. The root is on the plane if
+$|y_0| \le 10^{-9} b$, with $y_0$ [m] the root position and $b$ [m]
+the semi-span. A single surface, an offset surface and a vertical fin
+keep their local span axis. A surface with $\cos\Gamma \le 0$ does
+not use the blend below. If it is symmetric, only its root section
+turns about the y axis.
 
 The axis turns smoothly towards $(0,\cos\Gamma,\sin\Gamma)$ over
-a projected span $L$ [m]. Let $d$ [m] be the absolute change in
-the reference y coordinate from the root. Use the following angle
-in place of $\Gamma$ in the rotation axis.
+a length $L$ [m] along the span. Let $s$ [m] be the length of the
+reference line in the y-z plane from the root. Use the following
+angle in place of $\Gamma$ in the rotation axis.
 
 $$
-t=\min(d/L,1),\qquad \gamma=\Gamma\,t^2(3-2t).
+t=\min(s/L,1),\qquad \gamma=\Gamma\,t^2(3-2t).
 $$
 
-The cubic has zero slope at both ends. A point at chord fraction
-$\xi$ moves laterally by $(\xi-1/4)c\sin\tau\sin\gamma$ [m].
-The longest arm is $3c/4$ at the trailing edge. The maximum slope
+The cubic has zero slope at both ends. Let
+$\mathbf e=(0,\cos\Gamma,\sin\Gamma)$ be the in-plane span direction.
+A point at chord fraction $\xi$ moves along $\mathbf e$ by
+$(\xi-1/4)c\sin\tau\sin(\gamma-\Gamma)$ [m]. This is zero outside the
+blend. The longest arm is $3c/4$ at the trailing edge. The maximum slope
 of the cubic is $3/2$. Thus, for constant root chord $c_0$ [m],
 twist plus incidence $\tau_0$ and dihedral $\Gamma_0$, the change
-in lateral displacement per metre due to this turn is at most
-$9 c_0 |\sin(\tau_0)\,\Gamma_0|/(8 L)$. A sufficient lower bound
-for positive projected span on both edges is therefore
+of this displacement per metre of $s$ is at most
+$9 c_0 |\sin(\tau_0)\,\Gamma_0|/(8 L)$. The reference line advances
+one metre along $\mathbf e$ per metre of $s$. A sufficient lower bound
+for positive span along $\mathbf e$ on both edges is therefore
 
 $$
 L > L_{\min}=\tfrac98 c_0 |\sin(\tau_0)\,\Gamma_0|.
@@ -55,14 +63,15 @@ $$
 
 Ventorum uses $L=2L_{\min}$ to keep at least half the width under
 this turn, as for the camber offset. This geometric rule is independent
-of the mesh. If $L=0$, only the root uses the root axis. With explicit
-section heights the first segment sets $\Gamma_0$. Taper, changes in
-twist or dihedral, and node displacements can also change the span.
-The lattice rejects a strip if either edge has nonpositive projected
-span towards the tip, or if the two span vectors in the y-z plane
-have a nonpositive dot product. Exclude the chordwise increments
-because they can be large and opposite near an elliptic tip. For a
-vertical fin the projection uses z.
+of the mesh. The length along the span, not its y projection, keeps
+the blend short on a steep surface. If $L=0$, only the root uses the
+root axis. With explicit section heights the first segment sets
+$\Gamma_0$. Taper, changes in twist or dihedral, and node
+displacements can also change the span. The lattice rejects a strip
+if either edge has nonpositive span along the in-plane direction of
+its reference line, or if the two span vectors in the y-z plane have
+a nonpositive dot product. Exclude the chordwise increments because
+they can be large and opposite near an elliptic tip.
 
 ### Stations and angles at a sealed control edge
 
@@ -82,7 +91,9 @@ control station. Turn the control point and its normal together if the
 point lies aft of that hinge. This applies also when the hinge crosses
 the panel. Each bound endpoint, leg bend and leg force normal uses the
 hinge of its own edge. Both strips at a common edge thus use the same
-hinge even when their control hinges differ.
+hinge even when their control hinges differ. A control point aft of the
+hinge is on the flap, so it uses the flap normal also when its panel
+starts ahead of the hinge (for example with a large CLAF).
 
 The control point can depart from the surface interpolated between the edge nodes. The adjoint uses $w_{sj}$ for both turns and the local gains for edge motion. It adds the gains for controls with the same name. The planform derivative follows the cubic at fixed index assignments. The existing restriction on planform derivatives with deflected controls still applies.
 

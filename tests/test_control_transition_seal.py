@@ -182,3 +182,68 @@ def test_gap_return_core_includes_physical_trailing_edge(extension):
     expected = single + return_columns(radius) - return_columns(lat.rc[last])
     actual = _steady_ring_influence(rings)[:, last - 1]
     np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-14)
+
+
+def _turned_panels(aircraft, settings, n_chord):
+    """Return the panels whose control point moves and whose normal turns."""
+    lattice = build_lattice(aircraft, settings, n_chord=n_chord)
+    neutral = aircraft.clone()
+    for surf in neutral.surfaces:
+        for control in surf.controls:
+            control.deflection = 0.0
+    base = build_lattice(neutral, settings, n_chord=n_chord)
+    moved = np.linalg.norm(lattice.cp - base.cp, axis=1) > 1e-12
+    turned = np.linalg.norm(lattice.normal_bc - base.normal_bc, axis=1) > 1e-12
+    return lattice, moved, turned
+
+
+def test_high_slope_control_point_on_the_flap():
+    """A control point aft of the hinge uses the flap normal, also ahead of the hinge panel."""
+    airfoil = vt.LinearAirfoil(a0=10.5)
+    wing = vt.LiftingSurface(
+        name="Wing", semi_span=5.0,
+        sections=[vt.WingSection(eta, 1.0, airfoil=airfoil) for eta in (0.0, 1.0)],
+        controls=[vt.ControlSurface("flap", 0.0, 1.0, 0.75, np.radians(10.0))],
+    )
+    settings = vt.SolverSettings(solver_type="vlm", n_panels=10, n_chord=4, spacing="uniform")
+    lattice, moved, turned = _turned_panels(vt.Aircraft(surfaces=[wing]), settings, 4)
+    np.testing.assert_array_equal(turned, moved)
+    # The third panel starts ahead of the hinge, but its control point is aft of it.
+    rows = moved.reshape(-1, lattice.n_chord)
+    assert np.all(rows == [False, False, True, True])
+
+
+def _side_edge_aircraft():
+    wing = vt.LiftingSurface(
+        name="Wing", semi_span=5.0, sweep_le=np.radians(20.0), incidence=np.radians(2.0),
+        sections=[vt.WingSection(0.0, 2.0, twist=np.radians(1.0)),
+                  vt.WingSection(0.6, 1.4, twist=np.radians(-1.0)),
+                  vt.WingSection(1.0, 0.7, twist=np.radians(-3.0))],
+        controls=[vt.ControlSurface("flap", 0.1, 0.5, 0.7, np.radians(10.0)),
+                  vt.ControlSurface("aileron", 0.55, 0.95, 0.75, np.radians(8.0), symmetric=False)],
+    )
+    return vt.Aircraft(surfaces=[wing])
+
+
+def test_side_edge_point_and_normal_turn_together():
+    """At the side edges of a flap and an aileron the point and normal turn together."""
+    settings = vt.SolverSettings(solver_type="vlm", n_panels=16, n_chord=4, spacing="cosine")
+    lattice, moved, turned = _turned_panels(_side_edge_aircraft(), settings, 4)
+    np.testing.assert_array_equal(turned, moved)
+    # The side-edge strips have a moved last panel.
+    assert moved.reshape(-1, lattice.n_chord)[:, -1].sum() > 0
+
+
+@pytest.mark.slow
+def test_side_edge_flap_derivative_converges(cpu):
+    """The steady flap derivative converges monotonically with the chordwise rows."""
+    cond = vt.FlightCondition(V_inf=50.0, alpha=np.radians(4.0))
+    values = []
+    for n in (10, 20, 40, 80):
+        settings = vt.SolverSettings(solver_type="vlm", n_panels=16, n_chord=n, spacing="cosine",
+                                     chord_spacing="uniform")
+        values.append(vt.control_derivatives(_side_edge_aircraft(), cond, settings, controls=["flap"],
+                                             step_deg=0.5, hinge_alpha=False).derivatives["flap"].CL)
+    steps = np.diff(values)
+    assert np.all(steps > 0.0), values
+    assert np.all(np.diff(steps) < 0.0), values

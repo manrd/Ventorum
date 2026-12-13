@@ -9,6 +9,7 @@ from ventorum.core.datatypes import Aircraft, NodeDisplacements, SolverSettings
 from ventorum.geometry.lattice import (
     _rotate,
     _surface_mesh_eta,
+    root_axis_pairs,
     surface_edge_geometry,
 )
 
@@ -71,9 +72,9 @@ def undeformed_nodes(
     ref_semi = max((s.semi_span for s in aircraft.surfaces), default=1.0)
     out: dict[str, dict[str, np.ndarray]] = {}
 
-    for surf in aircraft.surfaces:
+    for surf, paired in zip(aircraft.surfaces, root_axis_pairs(aircraft)):
         eta_e, _ = _surface_mesh_eta(surf, st, collocation, ref_semi)
-        geo = surface_edge_geometry(surf, eta_e)
+        geo = surface_edge_geometry(surf, eta_e, paired)
         out[surf.name] = {
             "eta": np.asarray(eta_e, dtype=float).copy(),
             "le": np.asarray(geo["le"], dtype=float).copy(),

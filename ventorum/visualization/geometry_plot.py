@@ -158,7 +158,7 @@ def result_strip_polygons(
         in the result, or if a solved strip position ``y`` [m] is not in
         its outline (the layout is not the layout of the solve).
     """
-    from ventorum.geometry.lattice import build_lattice, surface_edge_geometry, surface_reference_line
+    from ventorum.geometry.lattice import build_lattice, root_axis_pairs, surface_edge_geometry, surface_reference_line
 
     lattice = (result.details or {}).get("lattice")
     if lattice is None and (
@@ -171,7 +171,7 @@ def result_strip_polygons(
                 f"{len(aircraft.surfaces)}."
             )
         out = []
-        for surf, sw in zip(aircraft.surfaces, result.spanwise):
+        for surf, sw, paired in zip(aircraft.surfaces, result.spanwise, root_axis_pairs(aircraft)):
             n_vals = len(sw.Cl)
             if sw.y is None or len(sw.y) != n_vals:
                 raise ValueError(
@@ -201,7 +201,7 @@ def result_strip_polygons(
                 eta_edges = np.concatenate(
                     [[eta_lo], 0.5 * (eta_stations[:-1] + eta_stations[1:]), [eta_hi]]
                 )
-            geo = surface_edge_geometry(surf, np.clip(np.abs(eta_edges), 0.0, 1.0))
+            geo = surface_edge_geometry(surf, np.clip(np.abs(eta_edges), 0.0, 1.0), paired)
             le = geo["le"].copy()
             te = geo["te"].copy()
             neg = eta_edges < 0.0

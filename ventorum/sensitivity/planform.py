@@ -63,7 +63,11 @@ class SurfaceTrace:
         change of the span fraction of its section moves the edge, and the
         neighbour control stations become the edge means.
     root_mask : np.ndarray
-        Per edge True where the twist axis is the y axis (frozen).
+        Per edge True at the root of a surface whose root section turns
+        about the y axis (frozen).
+    root_blend : bool
+        True when the twist axis blends from the y axis at the root (see
+        :func:`ventorum.geometry.lattice.surface_edge_geometry`).
     sec_has_x : list of bool
         Per section True when x_le is set explicitly.
     has_z : bool
@@ -97,6 +101,7 @@ class SurfaceTrace:
     snap_moved: list = field(default_factory=list)
     fixed: np.ndarray | None = None
     root_mask: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=bool))
+    root_blend: bool = False
     sec_has_x: list = field(default_factory=list)
     has_z: bool = False
     sec_base: list = field(default_factory=list)
@@ -199,7 +204,7 @@ def build_planform(aircraft: Any, settings: Any, collocation: str) -> PlanformGe
     """
     from ventorum.geometry.deformation import undeformed_nodes
     from ventorum.geometry.discretization import compute_surface_n_panels
-    from ventorum.geometry.lattice import _root_on_plane, _surface_mesh_eta, resolve_spacing
+    from ventorum.geometry.lattice import _root_on_plane, _surface_mesh_eta, resolve_spacing, root_axis_pairs
 
     if collocation not in ("vlm", "llt"):
         raise ValueError(f"Unknown collocation {collocation!r}; use 'vlm' or 'llt'.")
@@ -228,7 +233,7 @@ def build_planform(aircraft: Any, settings: Any, collocation: str) -> PlanformGe
             "A change of one copy alone breaks the mirror pair, so the production reference "
             "values change and the production output jumps: finite differences of one copy "
             "do not converge to this gradient. Set explicit reference values to remove the jump.")
-    for surf in aircraft.surfaces:
+    for surf, paired in zip(aircraft.surfaces, root_axis_pairs(aircraft)):
         tr = SurfaceTrace()
         tr.name = surf.name
         tr.is_symmetric = bool(surf.is_symmetric)
@@ -296,7 +301,8 @@ def build_planform(aircraft: Any, settings: Any, collocation: str) -> PlanformGe
         tr.undef = {"eta": np.asarray(undef[surf.name]["eta"], dtype=float).copy(),
                     "le": np.asarray(undef[surf.name]["le"], dtype=float).copy(),
                     "te": np.asarray(undef[surf.name]["te"], dtype=float).copy()}
-        tr.root_mask = (tr.eta_base == 0.0) & _root_on_plane(surf)
+        tr.root_blend = _root_on_plane(surf, paired)
+        tr.root_mask = (tr.eta_base == 0.0) & (tr.root_blend or tr.is_symmetric)
         n_r = tr.n_sp
         if tr.is_symmetric:
             tr.n_full = 2 * n_r
@@ -478,12 +484,18 @@ def edge_nodes_torch(tr: SurfaceTrace, p: dict, device: Any, dtype: Any) -> tupl
     dz = _gradient_torch(z, eta)
     axis = torch.stack([torch.zeros_like(eta), dy, dz], dim=1)
     axis = axis / torch.clamp_min(torch.linalg.norm(axis, dim=1, keepdim=True), 1e-300)
-    if tr.root_mask.any():
-        from ventorum.geometry.lattice import _root_twist_axis
+    if tr.root_blend:
+        from ventorum.geometry.lattice import _root_twist_axis, _span_distance
 
         root_dihedral = torch.atan2(zv[1] - zv[0], b * (fr[1] - fr[0])) if tr.has_z else dih
-        axis = _root_twist_axis(axis, y, p["sec"][0]["chord"], p["sec"][0]["twist"] + inc,
+        distance = _span_distance(eta, fr, b, zv if tr.has_z else None, torch)
+        axis = _root_twist_axis(axis, distance, p["sec"][0]["chord"], p["sec"][0]["twist"] + inc,
                                 root_dihedral, torch)
+    elif tr.root_mask.any():
+        # A symmetric surface with cos(dihedral) <= 0 turns only its root section.
+        mask = torch.as_tensor(np.ascontiguousarray(tr.root_mask), dtype=torch.bool, device=dev)
+        yaxis = torch.tensor([0.0, 1.0, 0.0], dtype=dtype, device=dev).expand_as(axis)
+        axis = torch.where(mask[:, None], yaxis, axis)
     n = int(eta.shape[0])
     x_hat = torch.tensor([1.0, 0.0, 0.0], dtype=dtype, device=dev).expand(n, 3)
     chord_dir = rod_rot(x_hat, axis, twist)

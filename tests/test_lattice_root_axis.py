@@ -53,13 +53,14 @@ def test_positive_span_on_both_edges(symmetric, twist):
     wing = _wing(incidence=0.0, symmetric=symmetric)
     wing.sections[0].twist = np.radians(twist)
     eta = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, 161)))
-    nodes = surface_edge_geometry(wing, eta)
+    # A surface that is not symmetric uses the rule as a copy of a pair.
+    nodes = surface_edge_geometry(wing, eta, paired=True)
     for edge in ("le", "te"):
         y = nodes[edge][:, 1]
         assert y[0] == 0.0
         assert np.all(np.diff(y) > 0.0)
         # The same stations have the same geometry on a coarser mesh.
-        coarse = surface_edge_geometry(wing, eta[::2])
+        coarse = surface_edge_geometry(wing, eta[::2], paired=True)
         np.testing.assert_allclose(nodes[edge][::2], coarse[edge], rtol=1e-12, atol=1e-14)
 
 
@@ -123,3 +124,94 @@ def test_root_axis_planform_gradient(explicit_z):
             assert check["details"][f"CL:planform.Wing.{key}"]["compared"]
     finally:
         gpu.set_precision(old)
+
+
+def _fin_aircraft(dihedral, offset=0.0):
+    wing = vt.LiftingSurface(name="Wing", semi_span=5.0, position=np.array([-3.0, 0.0, 0.0]),
+                             sections=[vt.WingSection(0.0, 1.5), vt.WingSection(1.0, 1.0)])
+    fin = vt.LiftingSurface(
+        name="Fin", semi_span=2.0, dihedral=np.radians(dihedral), incidence=np.radians(5.0),
+        is_symmetric=False, position=np.array([0.0, offset, 0.0]),
+        sections=[vt.WingSection(0.0, 1.5), vt.WingSection(1.0, 0.8, twist=np.radians(-2.0))],
+    )
+    return vt.Aircraft(surfaces=[wing, fin], S_ref=7.5, b_ref=10.0, c_ref=1.25)
+
+
+# Side force of the fin cases before the root blend (produced with the
+# same cases on the CPU in float64).
+_FIN_CY = {
+    (85.0, 0.0): -0.04988388687453966,
+    (89.0, 0.0): -0.048761834677021026,
+    (89.9, 0.0): -0.04847478094593017,
+    (90.0, 0.0): -0.04844213569071626,
+    (89.0, 0.5): -0.04960849739923831,
+}
+
+
+@pytest.fixture
+def cpu64():
+    device, precision = gpu.get_device(), gpu._precision
+    gpu.set_device("cpu")
+    gpu.set_precision("float64")
+    yield
+    gpu.set_device(device)
+    gpu.set_precision(precision)
+
+
+@pytest.mark.parametrize("dihedral, offset", list(_FIN_CY))
+def test_single_canted_fin(cpu64, dihedral, offset):
+    """A single fin keeps its local axis. A steep tapered fin is not refused."""
+    flow = vt.FlightCondition(V_inf=50.0, alpha=np.radians(2.0))
+    settings = vt.SolverSettings(solver_type="vlm", n_panels=16, n_chord=4, spacing="cosine")
+    result = vt.analyze(_fin_aircraft(dihedral, offset), flow, settings)
+    assert result.totals.CY == pytest.approx(_FIN_CY[dihedral, offset], rel=1e-12, abs=1e-15)
+
+
+def test_canted_fin_side_force_is_continuous(cpu64):
+    """The side force changes smoothly up to the vertical fin."""
+    values = [_FIN_CY[d, 0.0] for d in (85.0, 89.0, 89.9, 90.0)]
+    flow = vt.FlightCondition(V_inf=50.0, alpha=np.radians(2.0))
+    settings = vt.SolverSettings(solver_type="vlm", n_panels=16, n_chord=4, spacing="cosine")
+    near = vt.analyze(_fin_aircraft(89.999), flow, settings).totals.CY
+    assert abs(near - values[-1]) < 1e-5
+    assert np.all(np.diff(values) > 0.0), values
+
+
+def test_steep_pair_blends_along_the_span():
+    """The blend length is along the span, so a steep pair reaches its local axis."""
+    wing = _wing(80.0, 5.0, symmetric=False)
+    eta = np.linspace(0.0, 1.0, 101)
+    nodes = surface_edge_geometry(wing, eta, paired=True)
+    local = surface_edge_geometry(wing, eta)
+    # The blend length [m] along the span (twice the limit of the theory manual).
+    length = 2.25 * 2.0 * abs(np.sin(wing.incidence) * wing.dihedral)
+    outside = eta * wing.semi_span > length
+    assert outside.any() and not outside.all()
+    np.testing.assert_array_equal(nodes["te"][outside], local["te"][outside])
+    assert nodes["te"][0, 1] == 0.0
+
+
+def test_mirror_rule_needs_a_pair():
+    """Only a mirror pair or a symmetric surface uses the root rule."""
+    from ventorum.geometry.lattice import ROOT_PLANE_RTOL, root_axis_pairs
+
+    right = _wing(15.0, symmetric=False)
+    assert root_axis_pairs(vt.Aircraft(surfaces=[right])) == [False]
+    assert root_axis_pairs(vt.Aircraft(surfaces=[right, right.mirrored(name="Wing_L")])) == [True, True]
+    # A root within the tolerance of the plane still joins the two halves.
+    offset = 0.1 * ROOT_PLANE_RTOL * right.semi_span
+    right.position = np.array([0.0, offset, 0.0])
+    lat = build_lattice(vt.Aircraft(surfaces=[right, right.mirrored(name="Wing_L")]), _settings(12))
+    # The gap [m] is only the offset of the two copies, without a twist shift.
+    assert lat.te_left[0, 1] - lat.te_right[-1, 1] == pytest.approx(2.0 * offset, abs=1e-14)
+
+
+def test_no_blend_for_negative_cosine():
+    """A surface with cos(dihedral) < 0 keeps its local axis and is not refused."""
+    right = _wing(15.0, symmetric=False)
+    left = _wing(165.0, symmetric=False)
+    eta = np.linspace(0.0, 1.0, 11)
+    np.testing.assert_array_equal(surface_edge_geometry(left, eta, paired=True)["te"],
+                                  surface_edge_geometry(left, eta)["te"])
+    flow = vt.FlightCondition(V_inf=50.0, alpha=np.radians(5.0))
+    assert np.isfinite(vt.analyze(vt.Aircraft(surfaces=[right, left]), flow, _settings(12)).totals.CL)
