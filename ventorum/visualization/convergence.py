@@ -196,7 +196,6 @@ def plot_mesh_convergence(
         ax2.semilogy(n_sp, max_err_sp, "o-", color=col, linewidth=1.8, markersize=5, label=f"{sp}")
 
     ax2.axhline(tol, color=c_red, linestyle="--", linewidth=1.5, label=f"Target Tolerance ({tol:.2f}%)")
-    ax2.axhline(study.generalization.recommended_n_panels, color=c_emerald, linestyle=":", alpha=0.0)
     ax2.axvline(rec.n_panels, color=c_emerald, linestyle="-.", alpha=0.7, label=f"Recommended N={rec.n_panels}")
 
     ax2.set_xlabel("Panels per Semi-Span N", fontweight="bold")
