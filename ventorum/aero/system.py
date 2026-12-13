@@ -393,10 +393,15 @@ def _core_group(lattice: VortexLattice) -> np.ndarray:
 
 
 def panel_targets(lattice: VortexLattice, panels: np.ndarray) -> Targets:
-    """Cross-surface core data for evaluation points on the given panels."""
+    """Return the target cores and optional VLM boundary terms for these panels."""
     strip = lattice.panel_strip[np.asarray(panels)]
+    section = None
+    if lattice.fixed_control_points:
+        from ventorum.aero.section_slope import steady_rows
+
+        section = (steady_rows(lattice), panels)
     return Targets(group=_core_group(lattice)[strip],
-                   rc=CROSS_SURFACE_CORE_FRACTION * lattice.width[strip])
+                   rc=CROSS_SURFACE_CORE_FRACTION * lattice.width[strip], section=section)
 
 
 def check_ground_clearance(lattice: VortexLattice, ground: GroundPlane | None) -> float | None:

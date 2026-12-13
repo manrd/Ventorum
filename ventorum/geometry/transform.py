@@ -360,4 +360,5 @@ def transform_lattice(
             getattr(lattice, "camber_frames", None), _transform_points, _transform_directions),
         control_edge_step=(None if getattr(lattice, "control_edge_step", None) is None
                            else lattice.control_edge_step.copy()),
+        fixed_control_points=lattice.fixed_control_points,
     )

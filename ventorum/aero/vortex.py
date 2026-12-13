@@ -78,7 +78,7 @@ import os
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -628,6 +628,9 @@ class Targets:
 
     group: np.ndarray   # (m,) group index of each point (surface index)
     rc: np.ndarray      # (m,) core radius added for sources of other surfaces [m]
+    # Signed strip rows [1/m] and target panel indices. Only the square
+    # boundary system uses them. Physical induced velocities stay unchanged.
+    section: tuple[np.ndarray, np.ndarray] | None = None
 
     def rows(self, i0: int, i1: int) -> Targets:
         """Return the targets from index *i0* up to (not including) *i1*."""
@@ -1259,6 +1262,51 @@ def kernel_cache_scope(lattice):
 
 
 def influence_matrix(
+    P: np.ndarray,
+    normals: np.ndarray,
+    hs: HorseshoeSet,
+    n_unknowns: int,
+    targets: Targets | None = None,
+    cache: dict | None = None,
+    cache_key: object = None,
+    *,
+    ground: bool = False,
+    margin: dict | None = None,
+) -> np.ndarray:
+    """Assemble the normal-velocity matrix and any local VLM boundary terms.
+
+    Add the section correction once after the backend folds its sources.
+    The fixed kernel cache contains only physical influences. Set *ground*
+    when the second half of *hs* holds the ground images of the first half.
+    Then the section correction is checked, and *margin*, if given, gets
+    the smallest feedback margin [-] under the key ``"margin"``.
+    """
+    matrix = _normal_matrix(P, normals, hs, n_unknowns, targets, cache, cache_key)
+    if targets is None or targets.section is None or P.shape[0] != n_unknowns:
+        return matrix
+    from ventorum.aero.section_slope import check_ground
+
+    all_rows, panels = targets.section
+    nc = all_rows.shape[1]
+    rows = all_rows.reshape(-1)[panels].reshape(-1, nc)
+    if ground:
+        value = check_ground(matrix, rows)
+        if n_unknowns < all_rows.size:
+            # With symmetry the first solve sees only the even modes.
+            # Reverse the other half and its images to test the odd modes.
+            signs = -hs.sign.copy()
+            signs[panels] *= -1
+            signs[panels + all_rows.size] *= -1
+            odd = _normal_matrix(P, normals, replace(hs, sign=signs), n_unknowns, targets)
+            value = min(value, check_ground(odd, rows))
+        if margin is not None:
+            margin["margin"] = value
+    ids = np.arange(n_unknowns).reshape(-1, nc)
+    matrix[ids[:, :, None], ids[:, None, :]] += rows[:, :, None]
+    return matrix
+
+
+def _normal_matrix(
     P: np.ndarray,
     normals: np.ndarray,
     hs: HorseshoeSet,

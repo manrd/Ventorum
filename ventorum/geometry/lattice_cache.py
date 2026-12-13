@@ -171,6 +171,7 @@ def lattice_key(aircraft: Any, settings: Any, collocation: str, n_chord: int, ch
         _helpers(),
         surfaces_fingerprint(aircraft) if fingerprint is None else fingerprint,
         collocation, int(n_chord), str(chord_spacing),
+        bool(getattr(settings, "fixed_control_points", False)),
         getattr(settings, "n_panels", None), getattr(settings, "spacing", None),
         bool(getattr(settings, "proportional_panels", False)), getattr(settings, "min_panels", None),
     )

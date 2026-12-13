@@ -72,6 +72,84 @@ Derivation of the shift: consider one panel of chord $c$ in two-dimensional flow
 
 The shift also changes where each panel samples the mean-line slope and how it loads a flap. With several chordwise panels it can change the zero-lift angle, the flap effectiveness and the aerodynamic centre. On a parabolic mean line the lift due to camber can vary approximately with the square of CLAF. A large shift can put the last control point aft of the trailing edge. The VLM adds a trust note if a strip has $|\text{CLAF} - 1| > 0.05$ on a surface with a mean line or a chordwise control. This is an advisory threshold. It does not change the control point or the score.
 
+### Fixed control points and a specified section slope
+
+Use this option for attached flow on a multi-row lattice. For example, pass these settings to `analyze`, `analyze_sweep` or `check_gradients`.
+
+```python
+from ventorum.solvers.vlm_settings import VLMSettings
+
+settings = VLMSettings(solver_type="vlm", n_chord=8, fixed_control_points=True)
+```
+
+The default is the shift described above. A one-row lattice and the lifting lines retain their original collocation rules. The agent settings object accepts the same boolean key. Build a new lattice when you change the option.
+
+With fixed points, the vortex stays at one quarter and the control point stays at three quarters of each panel. The mean-line tangent and the flap turn use those points. Retain the actual section data, including the lift slope $a_0$ [1/rad]. Do not apply the position limits on CLAF to the slope.
+
+#### Calibrate a strip
+
+Use the change in incidence of [Gallay and Laurendeau (2015), equations 22 and 23](https://doi.org/10.2514/1.J053530). [Proulx-Cabana, Nguyen, Prothin, Michon and Laurendeau (2022), section 2.7](https://www.mdpi.com/2311-5521/7/2/81) apply the angle method on a multi-row lattice. The section tangent and linear elimination below are specific to Ventorum.
+
+Take the isolated free-air section at zero chord incidence. Use the **current** camber and flap shape. For each bound segment interpolate its endpoints at the span fraction of the control point. Project the result, the control point and the actual boundary normal into the clean strip chord and normal directions. Let $(d_x,d_z)$ [m] be the control point minus the vortex point, and $(n_x,n_z)$ the projected boundary normal. For unit onset speed the discrete vortex of Coulliette and Plotkin (1996, section 3.2) gives
+
+```{math}
+(A_2)_{ij}=\frac{n_{x,i}d_{z,ij}-n_{z,i}d_{x,ij}}
+                     {2\pi(d_{x,ij}^2+d_{z,ij}^2)},\qquad
+A_2 u=-n_z,\qquad a_*=\frac{2}{c}\sum_j u_j .
+```
+
+Here $u$ [m/rad] is the change of circulation per unit speed and angle. Use the clean strip chord $c$ [m] of the loads for both lift coefficients. The section has no core, legs or images. The slope $a_*$ [1/rad] is $2\pi$ for a planar plate of constant chord. It can change with camber, a flap turn or the projection of a tapered strip. The section solve must be nonsingular. Both slopes must be finite and positive.
+
+#### Eliminate the incidence change
+
+Let $\ell$ be the strip circulation lift coefficient. Use the same zero-lift angle $\alpha_z$ [rad] on both sides of the linear section law. The extra incidence $\delta$ [rad] to carry that load satisfies
+
+```{math}
+\alpha_z+\ell/a_*+\delta=\alpha_z+\ell/a_0,\qquad
+\delta=k\ell,\qquad k=1/a_0-1/a_* .
+```
+
+A positive $\delta$ reduces incidence. Freeze its direction at zero chord incidence. Let $V$ [m/s] be the reference speed. In strip $s$, let $L$ sum the panel circulations with weight $2/(V c_s)$. Let $B_{is}=V n_{z,i}$ on that strip and zero elsewhere. Write $K=\operatorname{diag}(k_s)$. With the physical boundary equation $A\Gamma=b$ below, the new equation is
+
+```{math}
+A\Gamma=b+B\delta,\qquad \delta=KL\Gamma,\qquad
+H\Gamma=b,\qquad H=A-BKL .
+```
+
+Thus each entry of row $i$ in its own strip block gets the same addition $-2n_{z,i}k_s/c_s$ [1/m]. The speed cancels. One linear wing solve includes all interactions. Folding a mirror changes the physical influence. Apply the strip block only once. The cache holds the geometry and the section terms separately from wake influences. The condition estimate, when requested, is for $H$.
+
+For the isolated section let $g_0=u\alpha+v$ be the uncorrected circulation divided by speed. Let $l(g)=2\sum g_j/c$. Substitution gives
+
+```{math}
+g=g_0-u k\ell,\qquad
+\ell=\frac{l(g_0)}{1+a_* k}=\frac{a_0}{a_*}l(g_0),\qquad
+g=v-\frac{u}{a_*}l(v)+\frac{u}{a_*}\ell .
+```
+
+The zero and its change with flap deflection are unchanged. So are the linearized moment at zero lift and the centre of incremental lift. The absolute lift increment of a flap can change. For a clean flat section, the thin-airfoil check of [Glauert (1927), equations 5 to 12](https://reports.aerade.cranfield.ac.uk/handle/1826.2/1412) gives $\alpha_z=-2m$ and $c_{m,c/4}=-\pi m$ for the parabolic camber $z/c=4m\xi(1-\xi)$. At a flap hinge $\xi_h=(1-\cos\theta_h)/2$ the angular effectiveness is $1-(\theta_h-\sin\theta_h)/\pi$. A finite mesh retains its discretization error.
+
+These invariants apply to the isolated linear section. With a trigonometric onset, the shape load has a factor $\cos\alpha$. Strips can carry load at zero total wing lift. Compute all forces, moments and Trefftz drag with the solved circulation and the physical flow. The existing profile lookup still uses the polar zero and the strip lift from the loads. A geometric mean line still replaces the added polar moment. The calibration is incompressible. With a Mach number, the solver uses the Prandtl-Glauert stretched lattice, which is an incompressible problem on the stretched geometry. Thus the calibration uses the stretched section: the stretched points and chord, the effective boundary normals and the stretched surface normal $(\beta n_x, n_y, n_z)$ in free-stream axes, normalized. The incidence residual stays physical, $n\cdot n_s$, because the right-hand side is physical. The target is the incompressible $a_0$ and the chord is the stretched chord. The physical section slope is then $a_0/\beta$, as with the shift. The method does not establish the accuracy of predictions with compressibility effects beyond this linear rule, large rates or separated flow.
+
+#### Ground images and singular feedback
+
+Retain the free-air calibration. The opposite images enter $A$ and the loads. In a scalar mode with uncorrected ground slope $a_g$, the corrected slope is $1/(1/a_g+k)$. An increase of $a_0$ can make the denominator vanish and then reverse its sign. A small residual can occur on either side of this pole.
+
+Write the signed update as $US=-BKL$, where $S$ sums the strengths in each strip. The determinant ratio along the path $A+tUS$ is $\det(I+tSA^{-1}U)$. The ground check solves $AX=U$ and tests the eigenvalues of $SX$. A real eigenvalue at or below $-1$ means a singularity for $0<t\leq1$. The test includes numerical uncertainty at the endpoint on the scale of the matrix precision. The CPU checks the even and odd systems for a folded lattice. The GPU checks the full system. A crossing raises `ValidityError`, even at zero load. The test costs extra solves in ground effect.
+
+Before the pole, the feedback amplifies a strip mode by $1/|1+\mu|$. Let the margin $m$ be the smallest $|1+\mu|$ over all eigenvalues $\mu$. The result stores it in `details["section_feedback_margin"]`. The rule is:
+
+- $m<0.1$ (an amplification above 10): the solve raises `ValidityError`, as for a crossing.
+- $0.1\leq m<0.5$ (an amplification from 2 to 10): the solve continues. The trust score gets the warning and the cap penalty `section_slope_feedback` (0.35, the size of the post-stall branch penalty). The result is then at most MODERATE.
+- $m\geq0.5$: no warning.
+
+These limits are not calibrated. They mark where the result changes much with $a_0$ and the clearance. For example, `tests/test_vlm_section_slope.py` checks a rectangular wing of aspect ratio 8 at $h/c=0.05$: it gets the warning for $a_0/(2\pi)=1.2$, the refusal for 1.3, and no warning for a ratio at or below 1. The ring solvers apply the same refusal limit. The margin gives no validated clearance limit and no bound on the gradient near a pole.
+
+#### Derivatives and other solvers
+
+For a result $F$ and parameter $p$, solve $H^T\lambda=F_\Gamma^T$. Then $dF/dp=F_p+\lambda^T(b_p-H_p\Gamma)$, with the sign convention of the [discrete adjoint](https://doi.org/10.2514/1.J052184) of Martins and Hwang (2013). Differentiate the projections, the section solve and the strip block. In particular, $A_2 u_p=-n_{z,p}-A_{2,p}u$ and $k_p=-a_{0,p}/a_0^2+a_{*,p}/a_*^2$. Keep these terms even when $k=0$. A change in ground height alone leaves the calibration fixed.
+
+The viscous coupling uses the raw fixed lattice. Its own angle correction, section reference and polar offsets supply the lift law. A second linear correction would count the slope twice. In the time march and the harmonic solver, ring strengths are cumulative along the chord. The last ring carries the strip sum. Add the strip term to its column. Recompute the section tangent when the flap turns and include its variation in the harmonic forcing. The pole check on the real systems does not test the stability of a time history.
+
 ### Camber
 
 The lattice checks each supplied `WingSection.shape` with `AirfoilShape.validate()`. A point array must give both surfaces in Selig order with an interior leading edge. The lattice cache uses the coordinates and the stored reference geometry.

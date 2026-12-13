@@ -469,6 +469,10 @@ def settings_payload(s: Any, res: SolverResult | None = None) -> dict[str, Any]:
         "wake_alignment": s.wake_alignment,
         "report_condition": bool(getattr(s, "report_condition", False)),
     }
+    if getattr(s, "fixed_control_points", False):
+        # Echo the rule that the lattice used: a one-row lattice keeps the shift.
+        lattice = None if res is None else (getattr(res, "details", None) or {}).get("lattice")
+        out["fixed_control_points"] = bool(getattr(lattice, "fixed_control_points", True))
     device, precision = result_device_precision(res)
     out["device"] = device
     out["precision"] = precision

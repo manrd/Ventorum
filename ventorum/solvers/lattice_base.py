@@ -130,6 +130,34 @@ def _has_mean_line(aircraft: Aircraft) -> bool:
     return any(s.sections and all(sec.shape is not None for sec in s.sections) for s in aircraft.surfaces)
 
 
+#: Note of a vortex-lattice result that asks for fixed control points on a
+#: one-row lattice: that lattice keeps the control-point shift.
+FIXED_POINTS_ONE_ROW_NOTE = (
+    "Fixed control points need n_chord > 1; the control-point shift was used."
+)
+
+
+def _section_margin(lattice: VortexLattice, condition, ground, wd, ref_point) -> float | None:
+    """Return the feedback margin [-] of a fixed-point lattice in ground effect, else None.
+
+    The assembly keeps the margin of each ground plane in the lattice cache.
+    If the case has no stored value, assemble the real full system again.
+    """
+    if not lattice.fixed_control_points or ground is None:
+        return None
+    from ventorum.aero.section_slope import check_ground, margin_key, steady_rows
+    from ventorum.solvers.core import assemble_vlm
+
+    key = margin_key(ground.normal, ground.offset)
+    value = lattice.geom_cache.get("section_feedback_margin", {}).get(key)
+    if value is None:
+        raw = dataclasses.replace(lattice, fixed_control_points=False)
+        matrix = assemble_vlm(raw, condition, ground, False, wd, ref_point)[0]
+        value = check_ground(matrix, steady_rows(lattice))
+        lattice.geom_cache.setdefault("section_feedback_margin", {})[key] = value
+    return float(value)
+
+
 def _chordwise_notes(lattice: VortexLattice) -> list[str]:
     """Return trust notes for the mean-line mesh and the control-point shift."""
     if lattice.collocation != "vlm" or lattice.n_chord < 2:
@@ -145,7 +173,7 @@ def _chordwise_notes(lattice: VortexLattice) -> list[str]:
                 f"Use at least {CONTROL_MIN_AUTO_N_CHORD} to resolve the camber moment. "
                 "The lattice replaces the polar Cm0 with the moment of the panel loads."
             )
-        if shaped or surface.index in controls:
+        if not lattice.fixed_control_points and (shaped or surface.index in controls):
             claf = lattice.a0[strips] / (2.0 * np.pi)
             if np.any((claf < 1.0 - _CLAF_NOTE_DEVIATION) | (claf > 1.0 + _CLAF_NOTE_DEVIATION)):
                 notes.append(
@@ -653,6 +681,9 @@ class LatticeSolver(BaseSolver):
         notes += [m for m in getattr(lattice, "mesh_warnings", ()) if m not in notes]
         if ground is not None and lattice.camber_fallback:
             notes.append(_CAMBER_GROUND_NOTE)
+        if (self.collocation == "vlm" and getattr(settings, "fixed_control_points", False)
+                and not lattice.fixed_control_points):
+            notes.append(FIXED_POINTS_ONE_ROW_NOTE)
         # A deflected control in chordwise mode with fewer panels than the
         # automatic minimum (only a count that the user set can be below it).
         if (self.collocation == "vlm" and 2 <= lattice.n_chord < CONTROL_MIN_AUTO_N_CHORD
@@ -811,6 +842,7 @@ class LatticeSolver(BaseSolver):
                 cl_strip[surf.strips] = sw.Cl
                 ae_strip[surf.strips] = sw.alpha_eff
             polar = polar_stats(limits, cl_strip, ae_strip)
+        margin = _section_margin(lattice, condition, ground, wd, ref_point)
         trust_inputs = dict(
             AR=lattice.geom_cache.get("main_aspect_ratio", totals.AR),
             surfaces=None,
@@ -841,6 +873,7 @@ class LatticeSolver(BaseSolver):
             te_clearance=trailing_edge_clearance(lattice, ground),
             mean_line_jump=mean_line_strip_jump(lattice, loads.spanwise) if cst["mean_line"] else None,
             condition_number=getattr(info, "condition_number", None),
+            section_feedback_margin=margin,
             # Body rates raise the local onset speed; the Mach rule uses the largest one.
             local_speed_max=(max_onset_speed(lattice, condition, ref_point)
                              if has_rates(condition) else None),
@@ -878,6 +911,8 @@ class LatticeSolver(BaseSolver):
             "ref_point": None if ref_point is None else np.asarray(ref_point, dtype=float),
             "dispatch": {**dispatch, "backends": dict(dispatch["backends"])},
         }
+        if margin is not None:
+            res.details["section_feedback_margin"] = margin
         mesh = getattr(lattice, "mesh_warnings", ())
         for msg in notes:
             if msg == _CAMBER_GROUND_NOTE or msg in quiet:

@@ -43,10 +43,12 @@ References
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import Any
 
 import numpy as np
 
+from ventorum.aero.section_slope import check_ground, lattice_rows
 from ventorum.aero.system import (
     GroundPlane,
     freestream_direction,
@@ -554,6 +556,55 @@ def _ring_pair_cores(
     return rc_mat, rc_mat[:, te_idx]
 
 
+def _ring_slope_rows(
+    lattice: VortexLattice,
+    geometry: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
+) -> np.ndarray | None:
+    """Get the fixed-point incidence terms [1/m] on the current body geometry."""
+    if not lattice.fixed_control_points:
+        return None
+    if geometry is not None:
+        a, b, cp, normal_bc = geometry
+        lattice = replace(lattice, a=a, b=b, cp=cp, normal_bc=normal_bc)
+    return lattice_rows(lattice)
+
+
+def _ring_system(
+    matrix: Any,
+    rows: np.ndarray | None,
+    ground: GroundPlane | None,
+    *,
+    copy: bool = False,
+) -> Any:
+    """Apply the section slope to a real ring matrix [1/m] on its device.
+
+    Each horseshoe strength is the change in ring strength from the
+    previous row. Their sum is the last ring strength. Thus only the
+    trailing edge column of a strip receives the correction. Check each
+    real system with images before the update. This test does not give a
+    stability bound for the wake history.
+    """
+    if rows is None:
+        return matrix
+    cpu = isinstance(matrix, np.ndarray)
+    if copy:
+        matrix = matrix.copy() if cpu else matrix.clone()
+    panel = np.arange(rows.size)
+    last = (panel // rows.shape[1] + 1) * rows.shape[1] - 1
+    if cpu:
+        if ground is not None:
+            check_ground(matrix, rows, rings=True)
+        matrix[panel, last] += rows.ravel()
+    else:
+        from ventorum.gpu import engine
+
+        terms = engine._f64(rows)
+        if ground is not None:
+            engine.check_section_ground(matrix, terms, rings=True)
+        matrix[engine._i32(panel), engine._i32(last)] += terms.flatten()
+    return matrix
+
+
 def _steady_ring_influence(
     rings: RingLattice,
     ground: GroundPlane | None = None,
@@ -649,6 +700,7 @@ def _solve_steady_rings(
     A = _steady_ring_influence(
         rings, ground=ground, wake_dir=wd, rc=rc, use_cross_surface_core=use_cross_surface_core,
     )
+    A = _ring_system(A, _ring_slope_rows(lattice), ground)
     umap = make_unknown_map(lattice, False)
     rhs = _vlm_rhs(lattice, umap, condition, ref_point)
     gamma_rings = np.linalg.solve(A, rhs)

@@ -33,6 +33,8 @@ Two collocation rules are available:
   classical 3/4-chord point. The shift gives the section lift slope
   ``a0`` for one flat panel in two-dimensional flow. With more panels
   the shift can change the camber load and the aerodynamic centre.
+  With ``fixed_control_points``, a multi-row lattice uses three quarters
+  on every panel and applies the slope in the boundary equation.
 * ``"llt"``: one panel per strip and the control point on the bound vortex
   (Phillips & Snyder 2000).
 
@@ -510,6 +512,8 @@ class VortexLattice:
     # (see ``control_edge_step`` in the class notes). None when the lattice
     # has no control edge.
     control_edge_step: np.ndarray | None = None
+    # Apply the section lift slope in the system matrix on a fixed mesh.
+    fixed_control_points: bool = False
 
     @property
     def n_panels(self) -> int:
@@ -2641,8 +2645,9 @@ def _build_lattice(
     # --- panels ---------------------------------------------------------------
     n_strips = chord.shape[0]
     claf_raw = cat["a0"] / (2.0 * np.pi)
-    claf = np.clip(claf_raw, CLAF_MIN, CLAF_MAX)
-    if collocation != "llt" and np.any(claf != claf_raw):
+    fixed = collocation == "vlm" and n_chord > 1 and getattr(settings, "fixed_control_points", False)
+    claf = np.ones_like(claf_raw) if fixed else np.clip(claf_raw, CLAF_MIN, CLAF_MAX)
+    if not fixed and collocation != "llt" and np.any(claf != claf_raw):
         warnings.warn(
             f"Section lift slope a0 outside {CLAF_MIN:g} to {CLAF_MAX:g} times 2 pi on some strips "
             f"(a0/(2 pi) from {float(np.min(claf_raw)):.3g} to {float(np.max(claf_raw)):.3g}): the vortex-lattice "
@@ -3086,6 +3091,7 @@ def _build_lattice(
         strip_is_right=cat["is_right"].astype(bool),
         eta=cat["eta"],
         cp_frac=cat["frac"],
+        fixed_control_points=fixed,
         surfaces=surfaces,
         strip_core_group=core_groups(surfaces)[cat["surface"].astype(int)],
         join_warnings=near_miss_warnings(surfaces) + camber_warnings + offset_warnings,

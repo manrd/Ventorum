@@ -255,6 +255,22 @@ def assemble_vlm(
         P = lattice.cp[umap.unknown_panels]
         P_s = to_s(P)
         tg = panel_targets(lattice, umap.unknown_panels)
+        if lattice.fixed_control_points:
+            from dataclasses import replace
+
+            from ventorum.aero.section_slope import stretched_rows
+
+            def eff(v: np.ndarray) -> np.ndarray:
+                v_s = v @ R.T
+                v_s[:, 0] /= beta
+                return v_s
+
+            # Calibrate the stretched section: its incompressible slope
+            # target a0 gives the physical slope a0 / beta.
+            rows = stretched_rows(lattice.a, lattice.b, lattice.cp, lattice.normal_bc, lattice.cp_frac,
+                                  lattice.chord, lattice.chord_dir, lattice.normal, lattice.a0, np,
+                                  to_s, eff, np.array([beta * beta, 1.0, 1.0]))
+            tg = replace(tg, section=(rows, umap.unknown_panels))
         n_bc = lattice.normal_bc[umap.unknown_panels]
         n_fs = n_bc @ R.T
         n_eff = n_fs.copy()
@@ -270,7 +286,13 @@ def assemble_vlm(
     tg = panel_targets(lattice, umap.unknown_panels)
     n_bc = lattice.normal_bc[umap.unknown_panels]
     cache = lattice.kernel_cache if ground is None else None
-    A = influence_matrix(P, n_bc, src, umap.n, tg, cache=cache, cache_key=("vlm", umap.symmetric))
+    margin: dict = {}
+    A = influence_matrix(P, n_bc, src, umap.n, tg, cache=cache, cache_key=("vlm", umap.symmetric),
+                         ground=ground is not None, margin=margin)
+    if "margin" in margin:
+        from ventorum.aero.section_slope import margin_key, record_margin
+
+        record_margin(lattice, margin_key(ground.normal, ground.offset), margin["margin"])
     return A, _vlm_rhs(lattice, umap, condition, ref_point), umap
 
 

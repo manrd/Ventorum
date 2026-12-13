@@ -153,6 +153,8 @@ from ventorum.unsteady.harmonic import (
 from ventorum.unsteady.rings import (
     RingLattice,
     _ring_pair_cores,
+    _ring_slope_rows,
+    _ring_system,
     build_ring_lattice,
 )
 from ventorum.utils.vec import cross3
@@ -1753,7 +1755,7 @@ def _assemble_control_rig(
         h_f = h_l + f_cp * (h_r - h_l)
         H_f = H_l + f_cp * (H_r - H_l)
         ax_f = _unit_vec(ax_l + f_cp * (ax_r - ax_l))
-        claf_s = float(np.clip(a0_arr[s] / (2.0 * np.pi), CLAF_MIN, CLAF_MAX))
+        claf_s = 1.0 if lattice.fixed_control_points else float(np.clip(a0_arr[s] / (2.0 * np.pi), CLAF_MIN, CLAF_MAX))
 
         p0 = s * n_c
         is_chain = (leg_next is not None) and bool(np.any(leg_next[p0 : p0 + n_c]))
@@ -3060,6 +3062,7 @@ class _TimeDomainStepper:
         self.b_b = b_b
         self.cp_b = cp_b
         self.normal_bc_b = normal_bc_b
+        self._slope_rows = _ring_slope_rows(lattice, (a_b, b_b, cp_b, normal_bc_b))
         self.corners_b = corners_b
         self.te_left_b = te_left_b
         self.te_right_b = te_right_b
@@ -3169,8 +3172,13 @@ class _TimeDomainStepper:
                 backend=backend,
             )
 
+        # Keep the real influence matrix raw. A moving flap replaces only
+        # some blocks. Its slope correction can change on every chord row.
         self.A_bb_real = A_bb_real
-        self.lu_Abb = sl.lu_factor(A_bb_real) if (self.ground is None and not self.controls_vary) else None
+        if self.ground is None and not self.controls_vary:
+            self.lu_Abb = sl.lu_factor(_ring_system(A_bb_real, self._slope_rows, None, copy=True))
+        else:
+            self.lu_Abb = None
         self.V_bound_load_b = (
             ring_velocity(
                 self.P_load_u_b,
@@ -3411,7 +3419,9 @@ class _TimeDomainStepper:
         ).to(torch.float64)
         st["A_bb_real"] = A_bb_real_g
         if self.ground is None and not self.controls_vary:
-            st["lu_Abb"], st["piv_Abb"] = torch.linalg.lu_factor(A_bb_real_g)
+            st["lu_Abb"], st["piv_Abb"] = torch.linalg.lu_factor(
+                _ring_system(A_bb_real_g, self._slope_rows, None, copy=True)
+            )
         else:
             st["lu_Abb"] = None
             st["piv_Abb"] = None
@@ -3897,11 +3907,12 @@ class _TimeDomainStepper:
                 backend=backend,
             )
             A_bb_mean = self.A_bb_real - A_img0
-            self.lu_Abb = sl.lu_factor(A_bb_mean)
-            self.prev_pose_ge = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
             A_steady = A_bb_mean.copy()
+            self.lu_Abb = sl.lu_factor(_ring_system(A_bb_mean, self._slope_rows, ground))
+            self.prev_pose_ge = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
         A_steady[:, self.te_idx] += A_w_sum
+        A_steady = _ring_system(A_steady, self._slope_rows, ground)
         rhs_steady = np.sum((-self.V_0[None, :]) * self.normal_bc_b, axis=1)
         gamma_steady = sl.solve(A_steady, rhs_steady)
         self.wake_gamma_buf[:n0] = gamma_steady[self.te_idx][None, :]
@@ -4010,12 +4021,15 @@ class _TimeDomainStepper:
                 out_tensor=True,
             ).to(torch.float64)
             A_bb_mean_g = st["A_bb_real"] + A_img0_signed
-            st["lu_Abb"], st["piv_Abb"] = torch.linalg.lu_factor(A_bb_mean_g)
+            st["lu_Abb"], st["piv_Abb"] = torch.linalg.lu_factor(
+                _ring_system(A_bb_mean_g, self._slope_rows, ground, copy=True)
+            )
             self.prev_pose_ge = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
         A_steady_g = A_bb_mean_g.clone()
         te_idx_g = st["te_idx"]
         A_steady_g[:, te_idx_g] = A_steady_g[:, te_idx_g] + A_w_sum_g
+        A_steady_g = _ring_system(A_steady_g, self._slope_rows, ground)
         rhs_steady_g = torch.sum((-st["V_0"][None, :]) * st["normal_bc_b"], dim=1)
         gamma_steady_g = torch.linalg.solve(A_steady_g, rhs_steady_g)
         st["wake_gamma_buf"][:n0] = gamma_steady_g[te_idx_g].unsqueeze(0).expand(n0, -1)
@@ -4298,8 +4312,9 @@ class _TimeDomainStepper:
                     self.rc_ring,
                     backend=backend,
                 )
+                self._slope_rows = _ring_slope_rows(lattice, (self.a_b, self.b_b, self.cp_b, self.normal_bc_b))
                 if ground is None:
-                    self.lu_Abb = sl.lu_factor(self.A_bb_real)
+                    self.lu_Abb = sl.lu_factor(_ring_system(self.A_bb_real, self._slope_rows, None, copy=True))
                 self.prev_dd = dd_use.copy()
                 self.prev_pose_ge = None
                 ctrl_changed = True
@@ -4410,7 +4425,7 @@ class _TimeDomainStepper:
                     side_counts=rings.side_counts,
                     backend=backend,
                 )
-                self.lu_Abb = sl.lu_factor(self.A_bb_real - A_img)
+                self.lu_Abb = sl.lu_factor(_ring_system(self.A_bb_real - A_img, self._slope_rows, ground))
                 self.prev_pose_ge = pose_key
 
         v_surf_cp = v_trans[None, :] + cross3(omega_g[None, :], cp - x_ref[None, :])
@@ -4825,8 +4840,11 @@ class _TimeDomainStepper:
                     st["rc_ring"],
                     precision=prec,
                 )
+                self._slope_rows = _ring_slope_rows(lattice, (self.a_b, self.b_b, self.cp_b, self.normal_bc_b))
                 if ground is None:
-                    st["lu_Abb"], st["piv_Abb"] = torch.linalg.lu_factor(st["A_bb_real"])
+                    st["lu_Abb"], st["piv_Abb"] = torch.linalg.lu_factor(
+                        _ring_system(st["A_bb_real"], self._slope_rows, None, copy=True)
+                    )
                 self.prev_dd = dd_use.copy()
                 self.prev_pose_ge = None
                 ctrl_changed = True
@@ -4939,7 +4957,9 @@ class _TimeDomainStepper:
                     precision=prec,
                     out_tensor=True,
                 ).to(torch.float64)
-                st["lu_Abb"], st["piv_Abb"] = torch.linalg.lu_factor(st["A_bb_real"] + A_img_signed)
+                st["lu_Abb"], st["piv_Abb"] = torch.linalg.lu_factor(
+                    _ring_system(st["A_bb_real"] + A_img_signed, self._slope_rows, ground)
+                )
                 self.prev_pose_ge = pose_key
 
         v_surf_cp_g = v_trans_g[None, :] + torch.linalg.cross(
