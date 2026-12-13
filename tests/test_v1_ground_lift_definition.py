@@ -181,8 +181,11 @@ _BEFORE = {
                          Cm=-0.19271024015380467, delta_sum=-0.35784389083069434),
     "vlm_free_table": dict(CL=0.47092298023484497, CDi=0.009110489619031542, CD_total=0.019110489619031543,
                            Cm=-0.15425799436047063, delta_sum=-0.3956453482234822),
-    "vlm_free_flap": dict(CL=0.5068129961262599, CDi=0.012096230002177653, CD_total=0.020155506731226944,
-                          Cm=-0.22067439143616738, delta_sum=-0.37021462987759),
+    # Regenerated after the smooth control-edge rule of the lattice: the flap edges (eta 0.3 and 0.7)
+    # lie inside strips of this 12-strip mesh, where the strip-mean edge angle changes the coarse-mesh
+    # load by design. Former values: CL 0.5068129961262599, Cm -0.22067439143616738.
+    "vlm_free_flap": dict(CL=0.49656466302403407, CDi=0.012287635208227317, CD_total=0.020345072371011456,
+                          Cm=-0.21576964896003212, delta_sum=-0.3708771860539521),
     "vlm_ground_freepolar": dict(CL=0.48437998186320635, CDi=0.0040376687036339735,
                                  CD_total=0.012084837411244677, Cm=-0.17726797265903152,
                                  delta_sum=-0.3759016353990824),
