@@ -1,0 +1,246 @@
+"""Add slender-body loads and tail onset to a continuous lifting surface."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+from numpy.polynomial import Polynomial
+from scipy.spatial import cKDTree
+
+from ventorum.aero.system import freestream_direction, rotation_velocity
+from ventorum.bodies.aerodynamics import isolated_loads, line_velocity
+from ventorum.bodies.geometry import SlenderBody, validate_body
+from ventorum.core.datatypes import Aircraft, FlightCondition
+from ventorum.geometry.lattice import VortexLattice
+from ventorum.utils.validation import _check_type
+
+_NODES, _WEIGHTS = np.polynomial.legendre.leggauss(16)
+
+
+def _linear(values):
+    """Interpolate two end values on the unit interval."""
+    return Polynomial([values[0], values[1] - values[0]])
+
+
+def _crosses_sections(body, centres, x, start, end):
+    """Check a family of parallel segments against one body interval [m].
+
+    At each x the triangle cuts the section plane along a segment.
+    Its two ends vary linearly between the limits of the interval.
+    Contact without penetration leaves the surface exposed.
+    """
+    zc = np.interp(x, body.x, centres)
+    if body.profile == "spheroid":
+        station = _linear(x)
+        a2 = b2 = (body.width[1] / body.length)**2 * (station - body.x[0]) * (body.x[-1] - station)
+    else:
+        a2 = _linear(np.interp(x, body.x, body.width) / 2)**2
+        b2 = _linear(np.interp(x, body.x, body.height) / 2)**2
+
+    y, z = _linear(start[:, 0]), _linear(start[:, 1] - zc)
+    v, w = _linear(end[:, 0]), _linear(end[:, 1] - zc)
+    # A first crossing is at a segment end or at a tangent to its line.
+    # Test the extrema of both end residuals and the line residual.
+    # The line direction is constant, even when a segment shrinks to a point.
+    dy, dz = (end - start).sum(axis=0)
+    residuals = (b2*y*y + a2*z*z - a2*b2, b2*v*v + a2*w*w - a2*b2,
+                 (dz*y - dy*z)**2 - (dz*dz*a2 + dy*dy*b2))
+    candidates = [0., 1.]
+    for residual in residuals:
+        candidates.extend(r.real for r in residual.deriv().roots() if np.isreal(r) and 0 < r.real < 1)
+
+    # Clamp the closest point in the ellipse metric to the finite segment.
+    t = np.asarray(candidates)
+    aa, bb = a2(t), b2(t)
+    py, pz = y(t), z(t)
+    sy, sz = v(t) - py, w(t) - pz
+    length2 = bb*sy*sy + aa*sz*sz
+    u = np.clip(-(bb*py*sy + aa*pz*sz) / np.where(length2 > 0, length2, 1.), 0, 1)
+    return np.any((aa > 0) & (bb > 0) & (bb*(py + u*sy)**2 + aa*(pz + u*sz)**2 < aa*bb))
+
+
+def _crosses_body(surface, body):
+    """Check the full strip faces [m] in body axes, including gaps between lattice nodes."""
+    origin, axes = body._frame()
+    le = (surface.edge_le - origin) @ axes
+    te = (surface.edge_te - origin) @ axes
+    centres = np.zeros_like(body.x) if body.centerline_z is None else body.centerline_z
+    a, b = body.width.max() / 2, body.height.max() / 2
+    lower = [body.x[0], -a, centres.min() - b]
+    upper = [body.x[-1], a, centres.max() + b]
+    faces = np.stack((le[:-1], le[1:], te[1:], te[:-1]), axis=1)
+    overlap = np.all((faces.max(axis=1) > lower) & (faces.min(axis=1) < upper), axis=1)
+    for face in faces[overlap]:
+        for tri in (face[[0, 1, 2]], face[[0, 2, 3]]):
+            # Split at the middle vertex. Each half has a base at fixed x.
+            p, q, r = tri[np.argsort(tri[:, 0])]
+            if p[0] == r[0]:
+                halves = [(p, q, r)]
+            else:
+                mid = p + (r - p) * ((q[0] - p[0]) / (r[0] - p[0]))
+                halves = [(tip, q, mid) for tip in (p, r) if tip[0] != q[0]]
+            for tip, left, right in halves:
+                dx = left[0] - tip[0]
+                if dx == 0:
+                    cuts = np.array([0., 1.])
+                else:
+                    cuts = np.unique(np.clip((body.x - tip[0]) / dx, 0, 1))
+                for lo, hi in zip(cuts[:-1], cuts[1:]):
+                    t = np.array([lo, hi])
+                    start = tip[1:] + t[:, None] * (left[1:] - tip[1:])
+                    end = tip[1:] + t[:, None] * (right[1:] - tip[1:])
+                    if _crosses_sections(body, centres, tip[0] + t * dx, start, end):
+                        return True
+    return False
+
+
+def _quadrature(body, targets, z):
+    """Return local stations, weights [m] and centre slopes [-] for exterior targets [m]."""
+    # Resolve the line kernel even on a long interval beside a small tail.
+    # Bisect until the interval is shorter than the nearest target distance.
+    tree = cKDTree(targets)
+    edges = body.x
+    while True:
+        mid = (edges[1:] + edges[:-1]) / 2
+        height = np.interp(mid, body.x, z)
+        distance, _ = tree.query(np.column_stack((mid, np.zeros_like(mid), height)))
+        length = np.hypot(np.diff(edges), np.diff(np.interp(edges, body.x, z)))
+        split = (length > distance) & (mid > edges[:-1]) & (mid < edges[1:])
+        if not np.any(split):
+            break
+        edges = np.sort(np.concatenate((edges, mid[split])))
+    half = np.diff(edges)[:, None] / 2
+    x = (mid[:, None] + half * _NODES).ravel()
+    slope = np.diff(z) / np.diff(body.x)
+    return x, (half * _WEIGHTS).ravel(), slope[np.searchsorted(body.x[1:-1], x)]
+
+
+def _transverse_velocity(
+    body: SlenderBody, targets: np.ndarray, condition: FlightCondition, ref_point: np.ndarray | None,
+) -> np.ndarray:
+    """Return the body sidewash and upwash [m/s] at tail points [m].
+
+    Use the sources and doublets of J. Katz and A. Plotkin (2001).
+    The dipole area of each elliptic section is its displaced area plus
+    its transverse added mass divided by density (J. N. Newman, Marine
+    Hydrodynamics, chapter 4). Use the local incidence [rad] of Munk's
+    cross flow, including rotation about the moment reference point [m].
+    Only tails clear of all body sections receive this external field.
+    """
+    origin, axes = body._frame()
+    local = (targets - origin) @ axes
+    x, y, z = local.T
+    centres = np.zeros_like(body.x) if body.centerline_z is None else body.centerline_z
+    dz = z - np.interp(x, body.x, centres)
+    outside = (x < body.x[0]) | (x > body.x[-1])
+    if body.profile == "spheroid":
+        outside |= np.pi * (y*y + dz*dz) > body.area(np.clip(x, body.x[0], body.x[-1]))
+    else:
+        a = np.interp(x, body.x, body.width) / 2
+        b = np.interp(x, body.x, body.height) / 2
+        outside |= (b*y)**2 + (a*dz)**2 > (a*b)**2
+        outside |= (np.abs(y) > a) | (np.abs(dz) > b)
+    velocity = np.zeros_like(local)
+    if not np.any(outside):
+        return velocity
+
+    x, weight, slope = _quadrature(body, local[outside], centres)
+    points = np.column_stack((x, np.zeros_like(x), np.interp(x, body.x, centres)))
+    area = body.area(x)
+    if body.profile == "spheroid":
+        added = area[:, None]
+    else:
+        a = np.interp(x, body.x, body.width) / 2
+        b = np.interp(x, body.x, body.height) / 2
+        added = np.pi * np.column_stack((b*b, a*a))
+    direction = freestream_direction(condition.alpha, condition.beta) @ axes
+    cross = np.zeros_like(points)
+    cross[:, 1] = condition.V_inf * np.arcsin(np.clip(direction[1], -1, 1))
+    cross[:, 2] = condition.V_inf * (np.arctan2(direction[2], direction[0]) - slope)
+    rotation = rotation_velocity(condition, origin + points @ axes.T, ref_point)
+    if rotation is not None:
+        cross[:, 1:] += rotation @ axes[:, 1:]
+    sources = condition.V_inf * body.area_slope(x) * weight
+    doublets = np.zeros_like(points)
+    doublets[:, 1:] = cross[:, 1:] * (area[:, None] + added) * weight[:, None]
+    induced = line_velocity(local[outside], points, sources, doublets)
+    velocity[outside, 1:] = induced @ axes[1:].T
+    return velocity
+
+
+@dataclass(frozen=True)
+class _BodyModel:
+    """Store the bodies and the exposed-tail calculation for one lattice."""
+
+    bodies: tuple[SlenderBody, ...]
+    tail: np.ndarray
+    symmetric: bool
+    warnings: tuple[str, ...]
+    wash_note: str
+
+    def wash(self, points, strips, condition, ref_point):
+        """Return the wash [m/s] at points [m] with their lattice strip indices."""
+        mask = self.tail[strips]
+        velocity = np.zeros_like(points)
+        targets = points[mask]
+        for body in self.bodies:
+            velocity[mask] += _transverse_velocity(body, targets, condition, ref_point)
+        return velocity
+
+    def add_loads(self, loads, condition, S_ref, b_ref, c_ref, ref_point):
+        """Add the isolated loads about the same reference point [m].
+
+        Use the Munk moment with Multhopp's elliptic-section weighting,
+        without the wing-induced upwash and downwash on the body.
+        Use the aircraft area [m^2], span and chord [m]. Keep the surface
+        span efficiency because the body adds no induced drag.
+        """
+        bodies = [isolated_loads(body, condition, S_ref, b_ref, c_ref, ref_point) for body in self.bodies]
+        loads.extras["body_loads"] = bodies
+        totals = loads.totals
+        for body in bodies:
+            loads.extras["force_total_body"] += body.force
+            loads.extras["moment_total_geometry_axes"] += body.moment
+            totals.CL += body.CL
+            totals.CY += body.CY
+            totals.Cl += body.Cl
+            totals.Cm += body.Cm
+            totals.Cn += body.Cn
+
+
+def bind_bodies(lattice: VortexLattice, aircraft: Aircraft) -> None:
+    """Attach a private snapshot to the solver lattice. Keep the surface cache clean."""
+    _check_type("bodies", aircraft.bodies, list)
+    warnings = []
+    span = aircraft._auto_reference_values()["b_ref"]
+    for body in aircraft.bodies:
+        validate_body(body)
+        f = body.fineness()
+        tau = np.max(body.width) / span
+        if f < 4:
+            warnings.append(f"[{body.name}] Body fineness {f:.3g} is below the checked slender-body range.")
+        if tau > 0.30:
+            warnings.append(f"[{body.name}] Body radius ratio tau = {tau:.3g} exceeds the carry-over check range.")
+
+    # A tail is aft of the main wing. Keep all joined wing panels and
+    # mirror copies in the same group, independent of names and list order.
+    main = aircraft.main_surface_index()
+    groups = lattice.strip_core_group
+    wing = groups == groups[lattice.surfaces[main].strips.start]
+    aft = aircraft.root_point("te")[0]
+    tail = np.zeros(lattice.n_strips, dtype=bool)
+    names = []
+    for surface in lattice.surfaces:
+        if wing[surface.strips.start] or np.min(surface.edge_le[:, 0]) <= aft:
+            continue
+        # A continuous tail already carries the lift across the body.
+        if any(_crosses_body(surface, body) for body in aircraft.bodies):
+            continue
+        tail[surface.strips] = True
+        names.append(surface.name)
+    bodies = tuple(body.clone() for body in aircraft.bodies)
+    symmetric = not tail.any() or all(b.position[1] == b.roll == b.yaw == 0 for b in bodies)
+    note = "Body wash on " + (", ".join(names) or "no surfaces") + "."
+    model = _BodyModel(bodies, tail, symmetric, tuple(warnings), note)
+    lattice.geom_cache = {**lattice.geom_cache, "body_model": model}

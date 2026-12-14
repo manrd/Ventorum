@@ -181,6 +181,9 @@ def _refuse_configuration(ac: Any, condition: Any, settings: Any, canonical: str
     """
     from ventorum.core.datatypes import TabulatedAirfoil
 
+    if ac.bodies:
+        raise GradientScopeError("Adjoint gradients do not support slender bodies.")
+
     names = [surface.name for surface in ac.surfaces]
     if len(set(names)) != len(names):
         raise GradientScopeError(

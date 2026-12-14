@@ -101,7 +101,7 @@ from ventorum.core.datatypes import (
     SolverSettings,
     TrustScore,
 )
-from ventorum.core.errors import InputError
+from ventorum.core.errors import InputError, ValidityError
 from ventorum.core.trust import isa_speed_of_sound
 from ventorum.solvers.rate_derivatives import rate_axes_transform
 from ventorum.unsteady.harmonic import _HarmonicResponse, _HarmonicRingSystem, _ey_cross
@@ -478,6 +478,12 @@ def _check_no_steady_rates(condition: FlightCondition, caller: str) -> None:
             f"{caller} does not use the steady body rates of the flight condition ({given}); "
             f"set p, q and r to 0. {_RATE_HINTS.get(caller, '')}".rstrip()
         )
+
+
+def _check_unsteady_bodies(geometry: Aircraft | LiftingSurface) -> None:
+    """Refuse slender bodies before an unsteady solve or work estimate."""
+    if isinstance(geometry, Aircraft) and geometry.bodies:
+        raise ValidityError("The unsteady solvers do not support slender bodies.")
 
 
 def _check_incompressible_mach(condition: FlightCondition) -> None:
@@ -1054,6 +1060,7 @@ def dynamic_derivatives(
         validate_solver_settings,
     )
 
+    _check_unsteady_bodies(geometry)
     _validate_run_options(estimate_only, progress)
     k_req = _validate_k(k)
     wc = _validate_wake_chords(wake_chords)

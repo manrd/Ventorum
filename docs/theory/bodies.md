@@ -8,9 +8,11 @@ contracting tail. On a closed body the two forces cancel. Their separation
 gives a pitching or yawing moment. This is the Munk moment.
 
 `ventorum.bodies.isolated_loads` gives the contribution of **one body in
-free air**. `Aircraft.bodies` stores the geometry. The aircraft solvers do
-not yet add these loads or apply the body checks. Keep the wing continuous
-to the symmetry plane. An open gap creates free vortex ends at the root.
+free air**. The vortex lattice and both numerical lifting lines add the
+loads of each body in `Aircraft.bodies`. They use the Munk moment with
+Multhopp's elliptic-section weighting, without the wing-induced upwash
+and downwash on the body. They also apply body wash to separate tails
+clear of the body. See [how to add a body](../user/how_to_bodies.md).
 
 ## Geometry
 
@@ -149,7 +151,15 @@ onto the [wind axes](conventions.md) to get lift and side force. Divide
 each by $Q S_{\rm ref}$ to get $C_L$ and $C_Y$. The moment coefficients
 use $(-M_x,M_y,-M_z)$, with span for roll and yaw and chord for pitch.
 
-## Diagnostic calculations
+## Wing and body in free air
+
+### Carry-over lift
+
+The C-light model keeps the wing continuous to $y=0$. An open gap
+creates free vortex ends at the root. The circulation on the centre
+section represents the lift that the body carries across the gap.
+The wing receives no direct body wash. The tail and wing still exchange
+induced velocities through the lattice.
 
 For a circular body at mid-wing, let $t$ be body radius divided by the
 total wing semi-span, $0\le t<1$. Spreiter's cross-flow solution gives
@@ -164,6 +174,34 @@ $$
 `interference_factors` returns the wing factor first. Near $t=1$ it uses
 $\arctan(t)=\pi/4-\arctan((1-t)/(1+t))$ to avoid cancellation.
 Applying these factors to a continuous wing would count the root lift twice.
+The same rule applies to a continuous tail that passes through a body
+section. Adding wash to the outboard strips of that tail would also
+count part of its lift twice.
+
+For the check only, join the two exposed panels to make a wing of
+semi-span $s-R$ in m. Use the original reference area for both solves.
+Spreiter (1950) gives the slender limit. Pitts, Nielsen and Kaattari
+(1957) apply the ratios to the lift of the exposed wing alone. The check
+compares the wing contribution with
+
+$$
+C_{L,\rm check} = [K_{W(B)}+K_{B(W)}] C_{L,\rm joined}.
+$$
+
+The test uses a closed body with a circular middle section, a rectangular
+wing and $0.05\le t=R/s\le0.30$. The direct body lift is zero. For
+aspect ratio four the test uses the 6% upper limit from the continuous
+wing feasibility check. For aspect ratio two it uses the 10% lift band
+reported in the summary of [NACA Report 1307](https://ntrs.nasa.gov/citations/19930091008).
+That report compares its estimates with experiments. Here the bands
+apply to the relative difference from the interference estimate only.
+They give no error guarantee for other planforms or for the complete
+aircraft. The tail check uses the same bands and the same joined-span
+estimate for the tail force. It puts the wing far above the tail to
+isolate the tail from the wing wake. Both checks require the exact
+circulation of the lifting surfaces without the body.
+
+### Body wash on the tail
 
 `line_velocity` evaluates discrete free-space sources and doublets
 (Katz and Plotkin). For a displacement $\mathbf d$ in m from a quadrature
@@ -175,9 +213,70 @@ $$
 3\mathbf d(\mathbf d\cdot\mathbf p)/D^2}{4\pi D^3}.
 $$
 
-Include the axial integration weights in the strengths. For a circle the
-densities are $V S'$ and $2S\mathbf v_\perp$. The long-cylinder limit on
+Use local transverse speeds $v,u_z$ from the momentum model. For an axial
+weight $\Delta x$ in m the strengths are
+
+$$
+s = V S'\Delta x,\qquad
+\mathbf p = [(S+A_y)v\,\mathbf e_y + (S+A_z)u_z\,\mathbf e_z]\Delta x .
+$$
+
+The displaced area plus the added-mass area follows from Newman's
+two-dimensional dipole relation (2018, equation 129). For a circle the
+doublet density is $2S\mathbf v_\perp$. The long-cylinder limit on
 the horizontal diameter outside the cylinder gives upwash $V\alpha R^2/y^2$.
+The vertical diameter gives sidewash $-V\beta R^2/z^2$.
+
+Integrate on the full centre line with Gauss quadrature. Subdivide long
+intervals near the targets. Transform the velocity to geometry axes.
+Only the lateral and vertical components enter the onset. Exclude the
+main wing and its joined surfaces. The entire leading edge of a tail
+must be aft of the main root trailing edge. Check the strip faces in
+each body's local axes. Split each strip between its leading and
+trailing edges into triangles. At each axial station a triangle cuts
+the section plane along a segment. If any point on such a segment
+satisfies $(y/a)^2+[(z-z_c)/b]^2<1$, exclude the whole surface from
+wash. This check includes crossings between lattice nodes. Contact
+at the skin alone permits wash. Evaluate the field at exterior points.
+
+With $\delta\mathbf u_T$ the sum of these two-component perturbations,
+the onset at a tail point is
+
+$$
+\mathbf U = V\mathbf d_\infty - \boldsymbol\Omega\times\mathbf r
+            +\delta\mathbf u_T .
+$$
+
+The vortex lattice uses $-\mathbf U\cdot\mathbf n$ on the right-hand side.
+Both numerical lifting lines use the onset at the three-quarter chord
+in their section equations. The force calculation uses the local onset
+at each bound vortex and surface leg. Add the direct body forces and
+moments about the same reference point to these surface loads. Keep the
+Trefftz plane calculation on the solved circulation. The body adds no
+induced drag term. A change in tail circulation can change the drag.
+Compute span efficiency from the surface lift before adding the direct
+body lift,
+
+$$
+e=\frac{C_{L,\rm surfaces}^2}{\pi\,AR\,C_{D_i}} .
+$$
+
+### Mesh sensitivity near the body
+
+The wash above a circular section changes sign across the span. A
+coarse spanwise mesh can miss the downwash closest to the centre line.
+The T-tail test in `tests/test_body_lattice.py` subtracts the tail lift
+without the body from the tail lift with the body on each mesh. It
+refines the mesh from 10 to 60 panels per semi-span. With a clearance
+of 0.01 m above a cylinder of radius 0.2 m, the coarsest mesh gives
+the opposite sign to the fine meshes. With a clearance of 0.2 m, the
+sign is the same on all meshes. For both clearances the test requires
+the changes from 40 to 60 and from 50 to 60 panels to stay below 0.1%
+of the final increment. All three solvers meet this check without a
+blend at the skin. Check convergence again for a different geometry.
+
+### Isolated image check
+
 For a flat wall, reflect the points and the doublet vectors. Keep the
 source signs. The tests also use the reflected sources to check the
 direction and far-field decay of Newman's suction force.
@@ -189,15 +288,25 @@ local angles, small slopes and small rate velocities relative to $V$.
 Rates enter as a quasi-steady change of onset. The spheroid factor is
 exact for the complete body in uniform flow. Its use with rates or a
 prescribed separation station ahead of the tail is an approximation.
-The model excludes viscous cross-flow, base drag, wing interference and
-ground loads. The line model is singular on its quadrature points.
-Use it away from the body surface.
+The model excludes viscous cross-flow, base drag, a prediction of
+afterbody separation, direct body wash on the wing, wing wash on the
+body and ground loads. Later stages will address Multhopp's wing-induced
+flow factor and the effect of wing downwash at the tail on the body
+cross-flow. The line field is singular on the axis. Treat
+values near the body surface with caution. A warning flags fineness
+below the smallest spheroid in the load checks or a ratio above the
+largest one in the carry-over check. The ratio uses the maximum width
+divided by the full geometric wing span. The checks do not set a new
+trust penalty.
 
 ## Implementation and verification
 
 `ventorum.bodies.geometry` defines `SlenderBody` and checks the inputs.
 `ventorum.bodies.aerodynamics` computes the isolated loads and diagnostic
-velocities. For an aircraft with reference values already set, use
+velocities. `ventorum.bodies.lattice` supplies the tail flow and adds
+each body's loads. `tests/test_body_lattice.py` checks the combined
+solutions, including the two carry-over bands and the finite line field.
+For an independent sum with reference values already set, use
 
 ```python
 from ventorum.bodies import isolated_loads
@@ -218,13 +327,14 @@ do not establish accuracy against experiments.
 
 ## References
 
-- M. M. Munk (1924). *The Aerodynamic Forces on Airship Hulls*. NACA Report 184.
+- M. M. Munk (1924). *The Aerodynamic Forces on Airship Hulls*. [NACA Report 184](https://ntrs.nasa.gov/citations/19930091249).
 - H. Lamb (1932). *Hydrodynamics*, sixth edition, articles 105 and 114. Cambridge University Press.
-- H. Multhopp (1942). *Aerodynamics of the Fuselage*. NACA TM 1036.
+- H. Multhopp (1942). *Aerodynamics of the Fuselage*. [NACA TM 1036](https://ntrs.nasa.gov/citations/20000004246).
 - R. T. Jones (1946). *Properties of Low-Aspect-Ratio Pointed Wings at Speeds Below and Above the Speed of Sound*. NACA Report 835.
-- J. R. Spreiter (1950). *The Aerodynamic Forces on Slender Plane- and Cruciform-Wing and Body Combinations*. NACA Report 962.
+- J. R. Spreiter (1950). *The Aerodynamic Forces on Slender Plane- and Cruciform-Wing and Body Combinations*. [NACA Report 962](https://ntrs.nasa.gov/citations/19930092025).
 - H. J. Allen and E. W. Perkins (1951). *A Study of Effects of Viscosity on Flow Over Slender Inclined Bodies of Revolution*. [NACA Report 1048](https://ntrs.nasa.gov/citations/19930090962).
 - L. H. Jorgensen (1977). *Prediction of Static Aerodynamic Characteristics for Slender Bodies Alone and with Lifting Surfaces to Very High Angles of Attack*. [NASA TR R-474](https://ntrs.nasa.gov/api/citations/19770026166/downloads/19770026166.pdf#page=16).
-- W. C. Pitts, J. N. Nielsen and G. E. Kaattari (1957). *Lift and Center of Pressure of Wing-Body-Tail Combinations at Subsonic, Transonic, and Supersonic Speeds*. NACA Report 1307.
+- W. C. Pitts, J. N. Nielsen and G. E. Kaattari (1957). *Lift and Center of Pressure of Wing-Body-Tail Combinations at Subsonic, Transonic, and Supersonic Speeds*. [NACA Report 1307](https://ntrs.nasa.gov/citations/19930091008).
 - J. N. Newman (1965). *The Force and Moment on a Slender Body of Revolution Moving Near a Wall*. DTMB Report 2127.
-- J. Katz and A. Plotkin (2001). *Low-Speed Aerodynamics*, second edition. Cambridge University Press.
+- J. N. Newman (2018). [*Marine Hydrodynamics*](https://mitpress.mit.edu/9780262534826/marine-hydrodynamics/), 40th anniversary edition, sections 4.14 and 4.15. MIT Press.
+- J. Katz and A. Plotkin (2001). [*Low-Speed Aerodynamics*](https://doi.org/10.1017/CBO9780511810329), second edition. Cambridge University Press.

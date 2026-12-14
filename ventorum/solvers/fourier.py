@@ -373,6 +373,10 @@ class FourierSolver(BaseSolver):
         if isinstance(aircraft, LiftingSurface):
             aircraft = Aircraft(surfaces=[aircraft])
         validate_aircraft(aircraft)
+        if aircraft.bodies:
+            from ventorum.bodies import check_body_support
+
+            check_body_support(aircraft, self.name)
         # The geometry guard runs before the older applicability check: it
         # raises ValidityError and gives a message that names
         # solver_type="vlm" for geometry outside the model.

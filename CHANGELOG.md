@@ -83,6 +83,7 @@ a minor version can change a public interface.
 
 ### Added
 
+- Slender bodies in the free-air vortex lattice and the linear and nonlinear lifting lines: the Munk moment with Multhopp's elliptic-section weighting and the slender-body side force are added to the totals, the loads per body are in `details["body_loads"]`, and surfaces clear of the body (for example a T-tail) get the body upwash and sidewash. Surfaces that cross a body stay continuous like the wing and get no body wash. Fourier, the 3D panel solver, the viscous alpha correction, the unsteady entry points and ground effect refuse bodies for now. Cases without bodies do not change.
 - An optional helper in `ventorum.viscous.polar_refinement` retries an
   incomplete live section polar once on a finer section mesh. It keeps every
   solved angle, accepts only a whole table with better coverage toward zero

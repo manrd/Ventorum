@@ -74,6 +74,7 @@ from ventorum.unsteady.derivatives import (
     _build_unsteady_trust,
     _check_incompressible_mach,
     _check_no_steady_rates,
+    _check_unsteady_bodies,
     _incompressible_condition,
     _json_float,
     _keep_stated_mach_trust,
@@ -1158,6 +1159,7 @@ def time_response(
         If the mean geometry touches or crosses the ground plane when
         ``condition.h`` is set.
     """
+    _check_unsteady_bodies(geometry)
     _validate_run_options(estimate_only, progress)
     if (t_end is None) == (n_steps is None):
         raise InputError("Give exactly one of t_end [s] or n_steps (not both and not neither).")
@@ -1343,6 +1345,7 @@ def time_response_batch(
         If the mean geometry touches or crosses the ground plane when
         ``condition.h`` is set.
     """
+    _check_unsteady_bodies(geometry)
     if (t_end is None) == (n_steps is None):
         raise InputError("Give exactly one of t_end [s] or n_steps (not both and not neither).")
     if store not in _STORE_OPTIONS:
@@ -1602,6 +1605,7 @@ def indicial_response(
         If *kind*, *s_end*, *amplitude* or *control* are invalid; if
         the solver is unsupported; or if Mach > 0.3.
     """
+    _check_unsteady_bodies(geometry)
     _validate_run_options(estimate_only, progress)
     _validate_profile_drag(profile_drag)
     if not isinstance(kind, str) or kind not in _INDICIAL_KINDS:

@@ -185,6 +185,11 @@ def _panel_velocity_batch(lattice: VortexLattice, umap: UnknownMap, v_unknown: n
 def _unknown_map(lattice: VortexLattice, condition: FlightCondition,
                  ground: GroundPlane | None, use_symmetry: bool) -> UnknownMap:
     sym = bool(use_symmetry) and is_symmetric_condition(condition, ground)
+    model = lattice.geom_cache.get("body_model")
+    if model is not None:
+        if ground is not None or condition.h is not None:
+            raise ValidityError("The lattice solvers support slender bodies only in free air.")
+        sym = sym and model.symmetric
     # The map depends only on the lattice and the symmetry flag.
     key = ("unknown_map", sym)
     umap = lattice.geom_cache.get(key)
@@ -307,8 +312,8 @@ def _vlm_rhs(
 ) -> np.ndarray:
     """Return the right-hand side of the vortex-lattice system [m/s], shape (umap.n,).
 
-    The value is ``-(V_inf d - Omega x (x - x_ref)) . n`` at the control
-    points of the unknowns (see :func:`assemble_vlm`).
+    Project the negative onset onto the panel normal. Include the rotation
+    and the body wash at the tail (see :mod:`ventorum.bodies.lattice`).
     """
     d = freestream_direction(condition.alpha, condition.beta)
     P = lattice.cp[umap.unknown_panels]
@@ -317,6 +322,10 @@ def _vlm_rhs(
     w_rot = rotation_velocity(condition, P, ref_point)
     if w_rot is not None:
         rhs = rhs - np.sum(n_bc * w_rot, axis=1)
+    model = lattice.geom_cache.get("body_model")
+    if model is not None and model.tail.any():
+        wash = model.wash(P, lattice.panel_strip[umap.unknown_panels], condition, ref_point)
+        rhs -= np.sum(n_bc * wash, axis=1)
     return rhs
 
 
@@ -515,7 +524,7 @@ def llt_onset(
     condition: FlightCondition,
     ref_point: np.ndarray | None = None,
 ) -> np.ndarray | None:
-    """Local onset velocity of the lifting-line unknowns with body rates [m/s], or None without rates.
+    """Return the local lifting-line onset with body rates and tail wash [m/s].
 
     The onset of strip i is ``V_inf d - Omega x (x_i - x_ref)`` at the
     three-quarter-chord point ``x_i`` of the strip, at the span fraction of
@@ -545,7 +554,7 @@ def llt_onset(
     Returns
     -------
     numpy.ndarray or None
-        Onset velocity [m/s], shape (n_unknowns, 3), or None if all rates are zero.
+        Onset velocity [m/s], shape (n_unknowns, 3), or None for uniform flow.
     """
     key = ("llt_three_quarter_points", umap.symmetric)
     pts = lattice.geom_cache.get(key)
@@ -555,6 +564,10 @@ def llt_onset(
         pts.setflags(write=False)
         lattice.geom_cache[key] = pts
     w_rot = rotation_velocity(condition, pts, ref_point)
+    model = lattice.geom_cache.get("body_model")
+    if model is not None and model.tail.any():
+        wash = model.wash(pts, lattice.panel_strip[umap.unknown_panels], condition, ref_point)
+        w_rot = wash if w_rot is None else w_rot + wash
     if w_rot is None:
         return None
     return condition.V_inf * freestream_direction(condition.alpha, condition.beta)[None, :] + w_rot

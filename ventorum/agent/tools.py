@@ -96,6 +96,7 @@ from ventorum.geometry.lattice import build_lattice
 from ventorum.hardware.profile import size_class
 from ventorum.solvers.factory import resolve_solver_type
 from ventorum.solvers.lattice_base import DEFAULT_N_CHORD, MAX_AUTO_N_CHORD
+from ventorum.unsteady.derivatives import _check_unsteady_bodies
 from ventorum.utils.jsonsafe import json_safe
 from ventorum.utils.parallel import estimate_panels, run_cases
 from ventorum.utils.validation import MIN_SPEED_M_S
@@ -3695,6 +3696,7 @@ def dynamic_derivatives(
         ``"condition_used"``, ``"settings_used"`` and ``"axes"``.
     """
     ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft)
+    _check_unsteady_bodies(ac)
     c = parse_condition(flight_condition)
     sett = parse_settings(settings)
     dl = parse_detail_level(detail_level)
@@ -4295,6 +4297,7 @@ def _march_plan(
     iterations: int = 1,
 ) -> tuple[SolverSettings, SolverSettings, _SpanFit | None]:
     """Fit an automatic span count and check the total work before any solve."""
+    _check_unsteady_bodies(ac)
     _check_method(ac, sett.solver_type, sett.wake_alignment, fc.h is not None)
     factor = number(resolution, "resolution", exclusive_min=0.0)
     grid = dict(n_steps=n_steps, t_end_s=t_end_s, dt_s=dt_s, n_marches=n_marches)
