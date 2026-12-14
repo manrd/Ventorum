@@ -243,6 +243,7 @@ a minor version can change a public interface.
 
 ### Changed
 
+- The viscous alpha correction of the lifting line now restarts a failed post-stall solve. It tries trajectory-line start values first, then the stalled-section tags of Wu, Gopalarathnam and Kim, and accepts only roots without saw-tooth circulation or isolated strip spikes. A short continuation from the neighbouring angle reports branch changes. Roots that converged before do not change.
 - The agent and MCP work estimate of the unsteady panel march counts the
   per-step work of the pressure Kutta condition (Newton iterations, singular
   value check, strip sensitivities, edge updates and a dense bound on the
