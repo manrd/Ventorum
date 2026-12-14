@@ -111,7 +111,9 @@ def test_anchor_and_woodbury(cuda, monkeypatch, precision):
 
 
 @pytest.mark.parametrize("precision", ["float64", "float32"])
-@pytest.mark.parametrize("case", ["free", "ground", "flap", "gust", "flight"])
+@pytest.mark.parametrize("case", [
+    "free", "ground", "flap", "gust", "flight", pytest.param("pressure_flight", marks=pytest.mark.slow),
+])
 def test_march_parity(cuda, precision, case, monkeypatch):
     """Check the histories, final surface and every shed jump and corner."""
     from ventorum.gpu.panel_march import REFINEMENT_FLOOR, GPUPanelStepper
@@ -127,6 +129,10 @@ def test_march_parity(cuda, precision, case, monkeypatch):
 
     monkeypatch.setattr(GPUPanelStepper, "advance", record)
     gpu.set_precision(precision)
+    cpu_settings, device_settings = _settings("numpy"), _settings()
+    if case == "pressure_flight":
+        cpu_settings.panel_kutta = device_settings.panel_kutta = "pressure"
+        case = "flight"
     flight = case == "flight"
     ac = _flapped(n_span=4, part=True, section="0012") if case in ("flap", "flight") else _wing(n_span=4)
     cond = vt.FlightCondition(V_inf=20, alpha=0.03, h=None if case in ("free", "gust") else 0.55)
@@ -138,8 +144,10 @@ def test_march_parity(cuda, precision, case, monkeypatch):
     if flight:
         kw.update(_BODY, dofs=("z",), initial_state={"z_dot": 0.1})
     run = vt.free_flight if flight else vt.time_response
-    cpu = run(ac, cond, _settings("numpy"), **kw)
-    result = run(ac, cond, _settings(), **kw)
+    cpu = run(ac, cond, cpu_settings, **kw)
+    result = run(ac, cond, device_settings, **kw)
+    if device_settings.panel_kutta == "pressure":
+        assert any("Pressure Kutta converged" in note for note in result.trust_notes)
     assert (cpu.device, cpu.precision) == ("cpu", "float64")
     assert (result.device, result.precision) == ("gpu", precision)
     assert len(residuals) >= len(result.time)
@@ -160,14 +168,17 @@ def test_march_parity(cuda, precision, case, monkeypatch):
         assert np.any(result.subiterations > 1)
 
 
-def test_device_trials_and_release(cuda):
+@pytest.mark.parametrize("kutta", ["morino", "pressure"])
+def test_device_trials_and_release(cuda, kutta):
     """A rejected trial and a device release must leave the accepted wake intact."""
     from ventorum.gpu.panel_march import REFINEMENT_FLOOR, GPUPanelStepper
 
     ac = _flapped(n_span=4, part=True)
     cond = vt.FlightCondition(V_inf=20, alpha=0.04)
+    settings = _settings()
+    settings.panel_kutta = kutta
     core = GPUPanelStepper.from_aircraft(
-        ac, cond, _settings(), backend="gpu", precision="float32", n_steps=6,
+        ac, cond, settings, backend="gpu", precision="float32", n_steps=6,
         initial_wake="steady", moving_controls=("flap",), gust=one_minus_cosine(0.5, 2.0),
     )
     before_trim = core.save_state()
@@ -198,6 +209,48 @@ def test_device_trials_and_release(cuda):
     assert REFINEMENT_FLOOR <= 1e-12
     assert core.release_gpu(force=True) > 0
     assert core._state.device_bytes() == 0
+
+
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.parametrize("section, start", [("0012", "impulsive"), ("0018", "steady")])
+def test_pressure_march(cuda, precision, section, start, monkeypatch):
+    """Verify the actual device pressures, sensitivity solve and corrected wake."""
+    from ventorum.gpu.panel_march import GPUPanelStepper
+    from ventorum.gpu.panel_march_solve import PanelMarchSolve
+
+    gpu.set_precision(precision)
+    ac = _wing(section=section, n_span=4)
+    cond = vt.FlightCondition(V_inf=20, alpha=0.04, h=0.6 if start == "steady" else None)
+    kw = dict(n_steps=5, initial_wake=start, store="strengths",
+              motion={"pitch": lambda t: t**2, "z": lambda t: 0.1 * t})
+    cpu, device = _settings("numpy"), _settings("gpu")
+    cpu.panel_kutta = device.panel_kutta = "pressure"
+    changes, samples = [], []
+    solve = PanelMarchSolve.solve
+    advance = GPUPanelStepper.advance
+
+    def record(self, body, rhs, *args, **kwargs):
+        assert rhs.is_cuda
+        changes.append(kwargs["changed"])
+        return solve(self, body, rhs, *args, **kwargs)
+
+    def check(self, **kwargs):
+        sample = advance(self, **kwargs)
+        t = self._state.tensors
+        jump = abs(t["cp"][t["up"]] - t["cp"][t["lo"]]).max().item()
+        assert sample.kutta_converged and jump < 1e-6
+        assert sample.kutta_residual == pytest.approx(jump, abs=1e-12)
+        samples.append(jump)
+        return sample
+
+    monkeypatch.setattr(PanelMarchSolve, "solve", record)
+    monkeypatch.setattr(GPUPanelStepper, "advance", check)
+    result = vt.time_response(ac, cond, device, **kw)
+    expected = vt.time_response(ac, cond, cpu, **kw)
+    assert len(samples) == len(result.time)
+    assert any(changes) == (cond.h is not None)
+    for key in (*_COEFFS, "mu_body", "mu_wake", "cp", "strip_cl"):
+        _roundoff(getattr(result, key), getattr(expected, key), scale_floor=1.0)
 
 
 def test_device_memory_refusal(cuda, monkeypatch):
@@ -345,3 +398,99 @@ def test_auto_agent_dispatch(cuda, monkeypatch, tool):
     assert result["status"] == "success", result
     for data in result.get("results", [result]):
         assert data["device"] == "gpu" and data["precision"] == "float64"
+
+
+@pytest.mark.parametrize("case", ["prescribed", "flight", "indicial"])
+def test_auto_device_memory_fallback(cuda, monkeypatch, case):
+    """An automatic march can use the CPU when the CUDA buffers do not fit."""
+    gpu.set_device("auto")
+    gpu.set_precision("float32")
+    monkeypatch.setattr(gpu, "DEFAULT_PANEL3D_CROSSOVER", 1)
+    monkeypatch.setattr(gpu, "cost_model", lambda *args: None)
+    monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda *args: 1)
+    ac, cond = _wing(n_span=4), vt.FlightCondition(V_inf=20, alpha=0.03)
+    run, kw = vt.time_response, dict(n_steps=3)
+    if case == "flight":
+        run = vt.free_flight
+        kw.update(_BODY, dofs=())
+    elif case == "indicial":
+        run, kw = vt.indicial_response, dict(kind="alpha", s_end=1.0)
+    result = run(ac, cond, _settings(), **kw)
+    assert (result.device, result.precision) == ("cpu", "float64")
+    assert any("CPU" in note and "MiB" in note for note in result.notes)
+    assert not any("ran on the GPU" in note for note in result.notes)
+    reference = run(ac, cond, _settings("numba"), **kw)
+    _roundoff(result.CL, reference.CL)
+    with pytest.raises(MemoryError, match="MiB"):
+        run(ac, cond, _settings("gpu"), **kw)
+
+
+def test_indicial_mean_memory_fallback(cuda, monkeypatch):
+    """If only the second history is too large, keep both histories on the CPU."""
+    from ventorum.gpu import panel_march
+
+    gpu.set_device("auto")
+    monkeypatch.setattr(gpu, "DEFAULT_PANEL3D_CROSSOVER", 1)
+    monkeypatch.setattr(gpu, "cost_model", lambda *args: None)
+    check = panel_march._check_memory
+    checks = []
+
+    def fail_second(*args, **kwargs):
+        checks.append(True)
+        if len(checks) == 2:
+            monkeypatch.setattr(panel_gpu, "free_device_bytes", lambda *args: 1)
+        check(*args, **kwargs)
+
+    monkeypatch.setattr(panel_march, "_check_memory", fail_second)
+    ac, cond = _flapped(n_span=4), vt.FlightCondition(V_inf=20, alpha=0.03)
+    kw = dict(kind="control", control="flap", s_end=1.0)
+    done = []
+    r = vt.indicial_response(ac, cond, _settings(), progress=lambda i, n: done.append(i), **kw)
+    assert len(checks) == 2 and done == list(range(1, 2 * r.n_steps + 1))
+    assert r.device == "cpu" and any("MiB" in s for s in r.notes)
+    ref = vt.indicial_response(ac, cond, _settings("numba"), **kw)
+    np.testing.assert_array_equal(r.CL, ref.CL)
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_wake_sensitivity_columns(cuda, monkeypatch, precision):
+    """Check all wake columns against a direct solve of the folded system."""
+    from ventorum.gpu import panel_march_solve as solve
+    from ventorum.gpu.panel_march import REFINEMENT_FLOOR
+
+    rng = np.random.default_rng(624)
+    body, b, d = [cuda.as_tensor(rng.normal(size=shape), device="cuda") for shape in ((32, 32), (32,), (32, 3))]
+    body.diagonal().add_(32.0)
+    up = cuda.arange(3, device="cuda")
+    lo = up + 3
+    solver = solve.PanelMarchSolve(getattr(cuda, precision), up, lo)
+
+    def check(initial=None):
+        # A large source column must not hide a poor sensitivity solve.
+        rhs = cuda.column_stack((1e4 * b, -d))
+        result, residual = solver.solve(body, rhs, d, initial, changed=True)
+        full = body.clone()
+        full[:, up] += d
+        full[:, lo] -= d
+        reference = np.linalg.solve(full.cpu().numpy(), rhs.cpu().numpy())
+        for actual, expected in zip(result.T, reference.T, strict=True):
+            _roundoff(actual.cpu().numpy(), expected)
+        assert result.is_cuda and result.dtype == cuda.float64
+        assert residual.ndim == 0 and residual.item() < REFINEMENT_FLOOR
+        if solver._current:
+            error = rhs - (body @ result + d @ (result[up] - result[lo]))
+            norms = cuda.linalg.vector_norm(error, dim=0) / cuda.linalg.vector_norm(rhs, dim=0).clamp_min(1e-300)
+            assert residual.item() == norms.max().item()
+        return result[:, 0]
+
+    initial = check()
+    anchor = solver.lu
+    body.diagonal().add_(0.01)
+    check(initial)
+    assert solver.lu is anchor
+    # The first column already solves the system. Force a miss on the next one.
+    monkeypatch.setattr(solve, "_GMRES_MAXITER", 0)
+    b.zero_()
+    body.diagonal().add_(0.01)
+    check()
+    assert solver.lu is not anchor

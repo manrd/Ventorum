@@ -1,9 +1,11 @@
-"""CUDA time march for the Morino source-doublet panel method.
+"""CUDA time march for the source-doublet panel method.
 
 Use the wake jump of L. Morino, L. T. Chen and E. O. Suciu (1975) and
 the unsteady Bernoulli equation of J. Katz and A. Plotkin (2001, chapter
 13). For moving controls see L. Morino and M. Gennaretti (1992). Use
 the images of A. O. Nuhait and D. T. Mook (1989) in ground effect.
+For pressure closure see S. A. Kinnas and C. Y. Hsin (1992) and
+the edge potential of N. Bose (1994).
 """
 
 from __future__ import annotations
@@ -21,9 +23,9 @@ from ventorum.panel3d import gpu as panel_gpu
 from ventorum.panel3d._moving_controls import _move_geometry, _proposed_geometry
 from ventorum.panel3d.images import mirror_points_y, reflect_panels_plane
 from ventorum.panel3d.mesh import PanelMesh
-from ventorum.panel3d.unsteady import _SHED_FRACTION, _PanelStepper
+from ventorum.panel3d.unsteady import _SHED_FRACTION, _MarchLoads, _PanelStepper
 from ventorum.unsteady.gusts import _OneMinusCosineGust, _SharpEdgedGust, _flow_basis, _resolve_direction_vector
-from ventorum.unsteady.timedomain import _StepLoads, _TimeDomainGPUState, _check_wake_memory
+from ventorum.unsteady.timedomain import _TimeDomainGPUState, _check_wake_memory
 
 # Relative two-norm of the complete Morino residual after two corrections.
 # Allow for variation in the LU pivots and reductions across CUDA devices.
@@ -31,7 +33,7 @@ REFINEMENT_FLOOR = 1e-12
 
 
 @dataclass(slots=True)
-class _Loads(_StepLoads):
+class _Loads(_MarchLoads):
     """Integrated loads and diagnostics. The surface fields stay on the device."""
 
     peak_onset_speed: float  # m/s
@@ -54,6 +56,10 @@ class _Trial:
     residual: float
 
 
+class _MarchMemoryError(MemoryError):
+    """The estimated panel system and wake exceed the free CUDA memory."""
+
+
 def _check_memory(solver, rows, dense, ground, gust):
     """Include the wake, Krylov basis, strip solves and sparse gradient [B]."""
     n, ns = len(solver.centroids), len(solver.wake.wake_up)
@@ -66,9 +72,12 @@ def _check_memory(solver, rows, dense, ground, gust):
     size += 8 * count * (4 * 12 + 2 + (8 * 12 if gust else 0))
     size += 288 * min(count, _CHUNKS_PER_BLOCK * RHS_CHUNK) + 8 * n * chunks
     size += 8 * (n * (4 * ns + 128) + 3 * ns * ns) + 16 * solver._grad_op.nnz
+    if solver.kutta == "pressure":
+        # Multiple right-hand sides, solutions and refinement work arrays.
+        size += 8 * (8 * n * ns + 2 * ns * ns)
     free = panel_gpu.free_device_bytes(solver._gpu_device)
     if size > free:
-        raise MemoryError(
+        raise _MarchMemoryError(
             f"The CUDA panel march needs about {size / 2**20:.1f} MiB for the system and wake. "
             f"Only {free / 2**20:.1f} MiB is free. Use a coarser mesh or fewer steps."
         )
@@ -123,7 +132,7 @@ class GPUPanelStepper(_PanelStepper):
         t["reverse"] = self._array(self._reverse, torch.bool)[:, None, None]
         t["rows"] = t["ref"].new_empty((self._capacity, ns, 4, 3))
         t["strengths"] = t["ref"].new_empty((self._capacity, ns))
-        t["mu"] = t["mu2"] = t["edge"] = t["shed"] = None
+        t["mu"] = t["mu2"] = t["jump"] = t["edge"] = t["shed"] = None
         t["strip_area"] = self._array(self.strip_area)
         strips = solver._full_mesh.strip if ns else np.empty(0, dtype=int)
         t["keep"] = self._array(np.flatnonzero(strips >= 0), torch.long)
@@ -167,7 +176,11 @@ class GPUPanelStepper(_PanelStepper):
                 self._plane = plane
                 changed = True
         if changed:
-            t["current"] = False
+            t["changed"] = True
+
+    def _edge_values(self, values, indices):
+        """Download only rows needed for the pressure Kutta fit."""
+        return values[self._array(indices, torch.long)].cpu().numpy()
 
     def _solve_sample(self, rhs, first):
         """Solve for body doublets [m^2/s] and check the complete residual."""
@@ -178,11 +191,16 @@ class GPUPanelStepper(_PanelStepper):
         if initial is not None and t["mu2"] is not None:
             initial = 2 * initial - t["mu2"]
         solver._current = t.get("current", False)
-        mu, residual = solver.solve(t.get("combined", t["body"]), rhs, first, initial)
+        columns = self._pressure_kutta and first is not None
+        if columns:
+            rhs = torch.column_stack((rhs, -first))
+        mu, residual = solver.solve(
+            t.get("combined", t["body"]), rhs, first, initial, changed=t.pop("changed", False),
+        )
         # Keep only tensor storages in the registered holder between steps.
         t["lu"], t["current"] = solver.lu, solver._current
         self.max_residual = float(np.maximum(self.max_residual, residual.item()))
-        return mu
+        return (mu[:, 0], mu[:, 1:]) if columns else (mu, None)
 
     def _rhs(self, vector):
         """Return the potential of the body sources and their images [m^2/s]."""
@@ -219,7 +237,7 @@ class GPUPanelStepper(_PanelStepper):
             shed = edge + _SHED_FRACTION * (previous - edge)
             if t["shed"] is not None:
                 t["rows"][self.n_rows] = self._row(shed, t["shed"])
-                t["strengths"][self.n_rows] = t["mu"][t["up"]] - t["mu"][t["lo"]]
+                t["strengths"][self.n_rows] = t["jump"]
                 self._n_rows += 1
                 panels = t["rows"][:self.n_rows].reshape(-1, 4, 3)
                 body = (panels - origin) @ rot + t["ref"]
@@ -236,9 +254,21 @@ class GPUPanelStepper(_PanelStepper):
         weights = self._array(np.r_[self._stream, np.zeros(3)])
         rhs = self._rhs(t["unit_sigma"] @ weights if self._dense_sources else weights)
         first = self._attached(rhs, self._array(origin), self._array(np.eye(3)), True)
-        mu = t["mu"] = self._solve_sample(rhs, first)
+        mu, sensitivity = self._solve_sample(rhs, first)
+        if self._pressure_kutta:
+            onset = (weights @ t["onset"]).view(-1, 3)
+            result, _ = self._fit_pressure(mu, sensitivity, onset)
+            delta = self._array(result.delta)
+            mu = mu + sensitivity @ delta
+        t["mu"] = mu
+        t["jump"] = mu[t["up"]] - mu[t["lo"]]
+        if self._pressure_kutta:
+            t["jump"] += delta
         if self.n_rows:
-            t["strengths"][0] = mu[t["up"]] - mu[t["lo"]]
+            t["strengths"][0] = t["jump"]
+        if self._pressure_kutta:
+            return result.n_iters, result.residual, result.converged
+        return None
 
     def _wake_gust(self, points, time):
         """Sample a convected gust [m/s] at wake points [m] and time [s]."""
@@ -325,20 +355,34 @@ class GPUPanelStepper(_PanelStepper):
         steady = self._steady and at_rest and (self.ground is not None or not np.any(self._convection[1:]))
         starting = steady or (self._steady and t["mu"] is None)
         first = self._attached(rhs, self._array(offset - shift), rot, starting)
-        mu = self._solve_sample(rhs, first)
+        mu, sensitivity = self._solve_sample(rhs, first)
+        edge_grad = None
+        if self._pressure_kutta:
+            result, edge_grad = self._fit_pressure(
+                mu, sensitivity, onset, None if starting else t["mu"], t["mu2"],
+                None if material is None else grid - material,
+            )
+            delta = self._array(result.delta)
+            if sensitivity is not None:
+                mu = mu + sensitivity @ delta
+        t["jump"] = mu[t["up"]] - mu[t["lo"]]
+        if self._pressure_kutta:
+            t["jump"] += delta
         if starting and self.n_rows:
-            t["strengths"][0] = mu[t["up"]] - mu[t["lo"]]
+            t["strengths"][0] = t["jump"]
         if self.step == 0:
             self.n_initial_wake = self.n_rows + int(t["shed"] is not None)
-        cp = self._pressure(mu, onset, normal, material, grid)
+        cp = self._pressure(mu, onset, normal, material, grid, edge_grad)
         loads = self._loads_on_device(rot, gust, cp, onset, clearance)
+        if self._pressure_kutta:
+            loads.record_kutta(result, cp[t["up"]] - cp[t["lo"]])
         t["mu2"], t["mu"], t["cp"], t["sigma"] = t["mu"], mu, cp, sigma
         self._steady = steady
         self._shift, self._prev_gust = shift, gust.copy()
         self.step += 1
         return loads
 
-    def _pressure(self, mu, onset, normal, material, grid):
+    def _pressure(self, mu, onset, normal, material, grid, edge_grad):
         """Compute BDF1 or BDF2 and the unsteady pressure coefficient [-]."""
         t = self._state.tensors
         prev, prev2 = t["mu"], t["mu2"]
@@ -346,13 +390,15 @@ class GPUPanelStepper(_PanelStepper):
             rate = torch.zeros_like(mu)
         elif prev2 is None:
             rate = (mu - prev) / self.dt
-        elif material is not None:
+        elif material is not None or self._pressure_kutta:
             rate = (3 * (mu - prev) - (prev - prev2)) / (2 * self.dt)
         else:
             rate = (3 * mu - 4 * prev + prev2) / (2 * self.dt)
         full = mu.repeat(2) if self.solver.mesh.half else mu
         op = torch.sparse_csr_tensor(*t["gradient"], size=(3 * len(mu), len(full)), device=mu.device)
         gradient = (op @ full).view(-1, 3)
+        if edge_grad is not None:
+            gradient[self._array(self._edge_ids, torch.long)] = self._array(edge_grad)
         surface = onset - (onset * normal).sum(dim=1, keepdim=True) * normal - gradient
         cp = torch.zeros_like(mu)
         if self.speed > 1e-12:
@@ -390,7 +436,7 @@ class GPUPanelStepper(_PanelStepper):
             t = self._state.tensors
             # Only the wake buffers change in place. New samples replace
             # the two doublets and the surface fields without changing them.
-            saved.tensors.update({key: t.get(key) for key in ("mu", "mu2", "edge", "shed", "cp", "sigma")})
+            saved.tensors.update({key: t.get(key) for key in ("mu", "mu2", "jump", "edge", "shed", "cp", "sigma")})
             for key in ("rows", "strengths"):
                 saved.tensors[key] = t[key][:self.n_rows].clone()
         return _Trial(saved, self.step, self.n_initial_wake, self.n_rows, self._steady, self._shift,
@@ -447,8 +493,7 @@ class GPUPanelStepper(_PanelStepper):
             t = self._state.tensors
             if t["shed"] is None:
                 return np.empty((0, len(self.strip_area)))
-            jump = t["mu"][t["up"]] - t["mu"][t["lo"]]
-            rows = torch.cat((jump[None], t["strengths"][:self.n_rows].flip(0))).cpu().numpy()
+            rows = torch.cat((t["jump"][None], t["strengths"][:self.n_rows].flip(0))).cpu().numpy()
             return (np.tile(rows, 2) if self.solver.mesh.half else rows)[:, self._strip_order()]
 
     def release_gpu(self, *, force=False):

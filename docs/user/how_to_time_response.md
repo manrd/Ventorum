@@ -53,9 +53,22 @@ Choose `solver_type="panel3d"` to include the section thickness. Set the
 `shape` of each wing section, for example `"0012"` (also the default).
 Keep the same motion, control angles [rad] and gust field [m/s].
 Use separate control edges so that the sealed transitions do not overlap.
-Use `mach=None` or zero. The march uses Morino Kutta, an inviscid pressure
-force and a prescribed wake. It refuses `profile_drag=True` and pressure
-Kutta.
+Use `mach=None` or zero. The march uses an inviscid pressure force and a
+prescribed wake. It refuses `profile_drag=True`.
+
+The default `panel_kutta="morino"` sets the new wake strength from the
+upper and lower doublets. For equal pressure at the trailing edge, set
+`panel_kutta="pressure"` in `SolverSettings`. The iteration includes the
+change of the doublets with time. It corrects the wake strength before
+the row leaves the edge. This option applies to `time_response`,
+`indicial_response`, `free_flight` and the two batch functions.
+
+Check `trust_notes` for the maximum number of Newton iterations and the
+largest absolute edge pressure jump. If the iteration fails, the march
+keeps the last iterate and reports the first failed sample, counted
+from zero. Check the mesh and the time step before you use the loads.
+For a steady comparison in free air, use `initial_wake="steady"` and
+`wake_alignment="body"`.
 
 Use `panel_backend="gpu"` to request CUDA for the march. With
 `panel_backend="auto"`, the solver follows `ventorum.gpu.set_device`.
@@ -63,8 +76,9 @@ Automatic selection uses the panel cost model or the panel count
 crossover. Explicit `"numpy"` and `"numba"` select the CPU in float64.
 Check `device`, `precision` and `notes` on the result. If CUDA or Warp
 is unavailable, the solver records the reason for CPU fallback.
-If the system and wake exceed the available memory, use a coarser mesh
-or fewer steps.
+If the system and wake exceed the available device memory, automatic
+selection uses the CPU and records the reason. An explicit GPU request
+raises `MemoryError` in this case. Use a coarser mesh or fewer steps.
 
 Use `ventorum.gpu.set_precision` to select the LU precision. With float32
 factors, the solver corrects the solution with float64 residuals before

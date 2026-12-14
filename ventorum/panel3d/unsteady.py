@@ -24,6 +24,7 @@ from ventorum.core.errors import InputError, ValidityError
 from ventorum.geometry.lattice import _sorted_sections, _surface_eta, resolve_spacing, surface_reference_line
 from ventorum.panel3d._moving_controls import _ControlRig, _move_geometry, _proposed_geometry, _rig_aircraft
 from ventorum.panel3d.images import check_ground_clearance, mirror_panels_y, mirror_points_y, reflect_panels_plane
+from ventorum.panel3d.kutta import TOLERANCE, _unsteady_pressure
 from ventorum.panel3d.mesh import CONTROL_TRANSITION, PanelMesh, _active_controls, _transition_edge_lists
 from ventorum.panel3d.post import compute_surface_velocity_and_cp, surface_gradient
 from ventorum.panel3d.solver import PanelSolver
@@ -124,6 +125,7 @@ class _PanelState:
     prev_gust: np.ndarray
     prev_mu: np.ndarray | None
     prev2_mu: np.ndarray | None
+    prev_jump: np.ndarray | None
     previous_edge: np.ndarray | None
     previous_shed: np.ndarray | None
     rows: list[np.ndarray]
@@ -133,14 +135,30 @@ class _PanelState:
     angles: dict[tuple[int, int], float] | None
 
 
+@dataclass(slots=True, kw_only=True)
+class _MarchLoads(_StepLoads):
+    """Pressure Kutta updates and the largest absolute edge jump [-]."""
+
+    kutta_iters: int = 0
+    kutta_residual: float = 0.0
+    kutta_converged: bool = True
+    initial_kutta: tuple[int, float, bool] | None = None
+
+    def record_kutta(self, result, jump):
+        """Keep the diagnostics of this trial, without its sensitivity columns."""
+        self.kutta_iters = result.n_iters
+        self.kutta_residual = float(abs(jump).max())
+        self.kutta_converged = result.converged and self.kutta_residual < TOLERANCE
+
+
 @dataclass(slots=True)
-class _PanelLoads(_StepLoads):
+class _PanelLoads(_MarchLoads):
     """Mean-frame loads and body-frame surface fields for one step.
 
     Attributes
     ----------
     mu, mu_w : numpy.ndarray
-        Body doublets and current upper minus lower trailing-edge jumps [m^2/s].
+        Body doublets and current wake strengths including any correction [m^2/s].
     sigma : numpy.ndarray
         Body sources [m/s].
     velocity : numpy.ndarray
@@ -171,7 +189,7 @@ class _PanelStepper:
     Parameters
     ----------
     solver : PanelSolver
-        Morino Kutta and CPU kernels. Use a half mesh only for symmetric
+        Morino or pressure Kutta. Use a half mesh only for symmetric
         longitudinal motion. The wake length [m] sets the steady starting row.
     condition : FlightCondition
         Mean speed [m/s], density [kg/m^3], alpha and beta [rad].
@@ -215,8 +233,8 @@ class _PanelStepper:
         ground: GroundPlane | None = None,
         rig: _ControlRig | None = None,
     ) -> None:
-        if solver.backend not in self._backends or solver.kutta != "morino" or solver.n_wake != 1:
-            raise InputError("Use a compatible mesh with Morino Kutta and one starting panel per strip.")
+        if solver.backend not in self._backends or solver.n_wake != 1:
+            raise InputError("Use a compatible mesh with one starting panel per strip.")
         if condition.h is not None and ground is None:
             raise InputError("Supply the ground plane for a height or omit the height for free air.")
         if condition.p or condition.q or condition.r:
@@ -268,9 +286,11 @@ class _PanelStepper:
         self._uniform_gust = uniform_gust
         self._shift = np.zeros(3)
         self._prev_gust = np.zeros(3)
-        self._prev_mu = self._prev2_mu = None
+        self._prev_mu = self._prev2_mu = self._prev_jump = None
 
         wake = solver.wake
+        self._pressure_kutta = solver.kutta == "pressure" and bool(len(wake.wake_up))
+        self._edge_ids = np.r_[wake.wake_up, wake.wake_lo]
         self._te = solver.mesh.nodes[wake.wake_edges[:, 2:]]
         # Keep the orientation of the steady wake, also on mirrored surfaces.
         self._reverse = np.all(self._sheet[:, 1] == self._te[:, 1], axis=1)
@@ -350,8 +370,8 @@ class _PanelStepper:
         _PanelStepper
             Stepper at the start of the march.
         """
-        if backend not in cls._backends or settings.panel_kutta != "morino":
-            raise InputError("The panel march needs compatible kernels and Morino Kutta.")
+        if backend not in cls._backends or settings.panel_kutta not in ("morino", "pressure"):
+            raise InputError("The panel march needs compatible kernels and Morino or pressure Kutta.")
         if prepared is None:
             prepared = _prepare_panel_mesh(
                 aircraft, condition, settings, longitudinal=longitudinal, ground=ground, moving_controls=moving_controls,
@@ -362,7 +382,7 @@ class _PanelStepper:
             prepared.mesh, backend=backend, S_ref=aircraft.S_ref, b_ref=aircraft.b_ref,
             c_ref=aircraft.c_ref, ref_point=aircraft.ref_point, wake_length=settings.panel_wake_length,
             # Keep the original operator for the residual at either LU precision.
-            dtype="float64",
+            dtype="float64", kutta=settings.panel_kutta,
         )
         kwargs.setdefault("wake_alignment", settings.wake_alignment)
         march = cls(solver, condition, dt=dt, strip_area=prepared.strip_area, ground=ground, rig=prepared.rig, **kwargs)
@@ -377,7 +397,7 @@ class _PanelStepper:
         """
         return _PanelState(
             self.step, self.n_initial_wake, self._steady, self._fixed,
-            self._shift, self._prev_gust, self._prev_mu, self._prev2_mu,
+            self._shift, self._prev_gust, self._prev_mu, self._prev2_mu, self._prev_jump,
             self._previous_edge, self._previous_shed, self._rows.copy(),
             self._strengths.copy(), self._age_blocks.copy(), self.solver.mesh,
             None if self._rig is None else self._rig.current,
@@ -389,6 +409,7 @@ class _PanelStepper:
         self._steady, self._fixed = saved.steady, saved.fixed
         self._shift, self._prev_gust = saved.shift, saved.prev_gust
         self._prev_mu, self._prev2_mu = saved.prev_mu, saved.prev2_mu
+        self._prev_jump = saved.prev_jump
         self._previous_edge, self._previous_shed = saved.previous_edge, saved.previous_shed
         self._rows, self._strengths = saved.rows.copy(), saved.strengths.copy()
         self._age_blocks = saved.age_blocks.copy()
@@ -427,9 +448,7 @@ class _PanelStepper:
         """Return wake doublet jumps [m^2/s] in the order of wake_corners()."""
         if self._previous_shed is None:
             return np.empty((0, len(self.strip_area)))
-        wake = self.solver.wake
-        jump = self._prev_mu[wake.wake_up] - self._prev_mu[wake.wake_lo]
-        rows = np.stack([jump, *reversed(self._strengths)])
+        rows = np.stack([self._prev_jump, *reversed(self._strengths)])
         if self.solver.mesh.half:
             rows = np.tile(rows, 2)
         return rows[:, self._strip_order()]
@@ -570,18 +589,64 @@ class _PanelStepper:
         return d
 
     def _solve(self, rhs, first):
-        """Apply the Woodbury identity for the current Morino row [m^2/s]."""
+        """Return Morino doublets [m^2/s] and optional wake sensitivities [-]."""
         solver = self.solver
         if first is None:
-            return solver._lu_solve(self._lu, rhs)
+            return solver._lu_solve(self._lu, rhs), None
         # If E takes the upper minus lower jump, solve (C + D E) mu = rhs.
         # Use the same LU of C for both y = C^-1 rhs and Z = C^-1 D.
         d = self._wake_matrix(first)
         solution = solver._lu_solve(self._lu, np.column_stack((rhs, d)))
         y, z = solution[:, 0], solution[:, 1:]
         up, lo = solver.wake.wake_up, solver.wake.wake_lo
-        jump = np.linalg.solve(np.eye(len(up)) + (z[up] - z[lo]), y[up] - y[lo])
-        return y - z @ jump
+        strips = np.eye(len(up)) + (z[up] - z[lo])
+        if self._pressure_kutta:
+            # -(C + D E)^-1 D = -Z (I + E Z)^-1. Use the same strip solve.
+            cols = np.linalg.solve(strips, np.column_stack((y[up] - y[lo], np.eye(len(up)))))
+            return y - z @ cols[:, 0], -z @ cols[:, 1:]
+        return y - z @ np.linalg.solve(strips, y[up] - y[lo]), None
+
+    def _edge_values(self, values, indices):
+        """Select the rows of the edge stencil for the strip solve."""
+        return values[indices]
+
+    def _fit_pressure(self, mu, sensitivity, onset, prev=None, prev2=None, slide=None):
+        """Fit the new wake and return the pressure solution and edge gradient [m/s].
+
+        Restrict the surface operator to the edge rows. Fold the columns of
+        a mirrored panel onto its independent doublet. Rebuild the stencil
+        from the current geometry after a control moves.
+        """
+        ids = self._edge_ids
+        rows = (3 * ids[:, None] + np.arange(3)).ravel()
+        op = self.solver._grad_op[rows].tocsr()
+        columns = np.unique(op.indices)
+        op = op[:, columns]
+        columns %= len(mu)
+        take = self._edge_values
+        grad = (op @ take(mu, columns)).reshape(-1, 3)
+        n = len(ids) // 2
+        if sensitivity is None:
+            # At an impulsive start the attached row has zero area.
+            # Only the direct term in the common edge fit remains.
+            z = np.zeros((len(ids), n))
+            g_z = np.zeros((len(ids), 3, n))
+        else:
+            z = take(sensitivity, ids)
+            g_z = (op @ take(sensitivity, columns)).reshape(len(ids), 3, n)
+        value = take(mu, ids)
+        if prev is None:
+            rate, alpha = np.zeros_like(value), 0.0
+        else:
+            last = take(prev, ids)
+            rate, alpha = (value - last) / self.dt, 1 / self.dt
+            if prev2 is not None:
+                rate = (3 * (value - last) - (last - take(prev2, ids))) / (2 * self.dt)
+                alpha = 1.5 / self.dt
+        return _unsteady_pressure(
+            self.solver, value, z, grad, g_z, take(onset, ids), self.speed, rate, alpha,
+            None if slide is None else take(slide, ids),
+        )
 
     def _old_wake_rhs(self, rhs, origin, rot):
         """Subtract the potential of the shed rows [m^2/s] in bounded blocks."""
@@ -637,8 +702,7 @@ class _PanelStepper:
         shed = edge + _SHED_FRACTION * (previous - edge)
         if self._previous_shed is not None:
             self._rows.append(self._wake_row(shed, self._previous_shed))
-            wake = solver.wake
-            self._strengths.append(self._prev_mu[wake.wake_up] - self._prev_mu[wake.wake_lo])
+            self._strengths.append(self._prev_jump)
             self._old_wake_rhs(rhs, origin, rot)
         self._previous_shed = shed
         return (self._wake_row(edge, shed) - origin) @ rot + solver.ref_point
@@ -718,10 +782,21 @@ class _PanelStepper:
         weights = np.r_[self._stream, np.zeros(3)]
         rhs = self._source_rhs(weights, self.solver._unit_sigma @ weights)
         sheet = self._attached_row(rhs, origin, np.eye(3), starting_sheet=True)
-        self._prev_mu = self._solve(rhs, sheet)
+        mu, sensitivity = self._solve(rhs, sheet)
+        wake = self.solver.wake
+        if self._pressure_kutta:
+            onset = np.einsum("i,ijk->jk", weights, self.solver._v_unit)
+            result, _ = self._fit_pressure(mu, sensitivity, onset)
+            mu = mu + sensitivity @ result.delta
+        self._prev_mu = mu
+        self._prev_jump = mu[wake.wake_up] - mu[wake.wake_lo]
+        if self._pressure_kutta:
+            self._prev_jump += result.delta
         if self._rows:
-            wake = self.solver.wake
-            self._strengths.append(self._prev_mu[wake.wake_up] - self._prev_mu[wake.wake_lo])
+            self._strengths.append(self._prev_jump)
+        if self._pressure_kutta:
+            return result.n_iters, result.residual, result.converged
+        return None
 
     def advance(
         self, *, x=0.0, y=0.0, z=0.0, roll=0.0, pitch=0.0, yaw=0.0,
@@ -802,16 +877,19 @@ class _PanelStepper:
 
         # Start from trim before a command at time zero moves the edge.
         # A field can reach the old sheet before it reaches the body.
+        initial = None
         if self._steady and self.step == 0 and (not at_rest or self._field is not None):
-            self._start_steady(gust)
+            initial = self._start_steady(gust)
         moved = None
         if rig is not None and mesh is not solver.mesh:
             moved = _move_geometry(solver, mesh, full, geom)
             self._te = mesh.nodes[mesh.wake_edges[:, 2:]]
             rig.current = angles
-        return self._advance_sample(
+        loads = self._advance_sample(
             rot, offset, shift, weights, gust, at_rest, plane, clearance, moved, material, grid, field,
         )
+        loads.initial_kutta = initial
+        return loads
 
     def _advance_sample(self, rot, offset, shift, weights, gust, at_rest, plane, clearance, moved, material, grid, field):
         """Apply the body motion and solve one sample on the CPU."""
@@ -845,19 +923,32 @@ class _PanelStepper:
         steady = self._steady and at_rest and (self.ground is not None or not np.any(self._convection[1:]))
         starting_sheet = steady or (self._steady and self._prev_mu is None)
         first = self._attached_row(rhs, origin, rot, starting_sheet)
-        mu = self._solve(rhs, first)
+        mu, sensitivity = self._solve(rhs, first)
+        if self._pressure_kutta:
+            # A compressed sheet is the same steady boundary condition
+            # at every sample. Its material derivative is exactly zero.
+            result, edge_grad = self._fit_pressure(
+                mu, sensitivity, onset, None if starting_sheet else self._prev_mu, self._prev2_mu,
+                None if rig is None else grid - material,
+            )
+            if sensitivity is not None:
+                mu = mu + sensitivity @ result.delta
         jump = mu[solver.wake.wake_up] - mu[solver.wake.wake_lo]
+        if self._pressure_kutta:
+            jump += result.delta
         if self._prev_mu is None:
             mu_dot = np.zeros_like(mu)
         elif self._prev2_mu is None:
             mu_dot = (mu - self._prev_mu) / self.dt
-        elif rig is not None:
+        elif rig is not None or self._pressure_kutta:
             # Difference first so a held deflection gives exactly zero.
             mu_dot = (3 * (mu - self._prev_mu) - (self._prev_mu - self._prev2_mu)) / (2 * self.dt)
         else:
             mu_dot = (3 * mu - 4 * self._prev_mu + self._prev2_mu) / (2 * self.dt)
         full_mu = np.tile(mu, 2) if solver.mesh.half else mu
         gradient = surface_gradient(solver._grad_op, full_mu)[:len(mu)]
+        if self._pressure_kutta:
+            gradient[self._edge_ids] = edge_grad
         surface, cp = compute_surface_velocity_and_cp(
             onset, solver.normals, gradient, self.speed, rates=True,
         )
@@ -866,8 +957,11 @@ class _PanelStepper:
             # Convert the derivative along the grid to a material derivative.
             cp -= (2 / self.speed**2) * np.sum((self._grid_velocity - material) * gradient, axis=1)
         loads = self._loads(rot, gust, cp, surface, sigma, mu, mu_dot, jump, onset, clearance)
+        if self._pressure_kutta:
+            loads.record_kutta(result, cp[solver.wake.wake_up] - cp[solver.wake.wake_lo])
+        self._prev_jump = jump.copy()
         if starting_sheet and self._rows:
-            self._strengths.append(jump.copy())
+            self._strengths.append(self._prev_jump)
         if self.step == 0:
             self.n_initial_wake = len(self._rows) + int(self._previous_shed is not None)
         self._steady = steady

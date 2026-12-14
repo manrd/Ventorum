@@ -66,6 +66,21 @@ def _gmres(apply, inverse, rhs, initial, scale):
     return None
 
 
+def _gmres_columns(apply, inverse, rhs, initial, scale):
+    """Use one anchor for the doublets [m^2/s] and all wake sensitivities [-]."""
+    if rhs.ndim == 1:
+        return _gmres(apply, inverse, rhs, initial, scale)
+    solution = torch.empty_like(rhs)
+    errors = torch.empty_like(scale)
+    for j, column in enumerate(rhs.T):
+        # Only the source column has a doublet history.
+        result = _gmres(apply, inverse, column, initial if j == 0 else None, scale[j])
+        if result is None:
+            return None
+        solution[:, j], errors[j] = result
+    return solution, errors.max()
+
+
 class PanelMarchSolve:
     """Keep the LU of the body and its ground image across time steps.
 
@@ -90,23 +105,27 @@ class PanelMarchSolve:
 
     def _inverse(self, first):
         """Build the inverse of the anchor C plus the current wake term D E."""
+        def solve_lu(lu, rhs):
+            if rhs.ndim == 1:
+                return panel_gpu.lu_solve_device(lu, rhs[:, None].to(self.dtype))[:, 0].double()
+            return panel_gpu.lu_solve_device(lu, rhs.to(self.dtype)).double()
+
         def solve_body(rhs):
-            return panel_gpu.lu_solve_device(self.lu, rhs[:, None].to(self.dtype))[:, 0].double()
+            return solve_lu(self.lu, rhs)
 
         if first is None:
             return solve_body
 
         # Z = C^-1 D. Factor the small strip system once for all
         # corrections and Krylov vectors of this sample.
-        z = panel_gpu.lu_solve_device(self.lu, first.to(self.dtype)).double()
+        z = solve_body(first)
         strips = self._jump(z)
         strips.diagonal().add_(1)
         lu = panel_gpu.lu_factor_device(strips.to(self.dtype))
 
         def solve_updated(rhs):
             y = solve_body(rhs)
-            jump = panel_gpu.lu_solve_device(lu, self._jump(y)[:, None].to(self.dtype))
-            return y - z @ jump[:, 0].double()
+            return y - z @ solve_lu(lu, self._jump(y))
 
         return solve_updated
 
@@ -119,6 +138,7 @@ class PanelMarchSolve:
             Current float64 body matrix C [-], including any ground image.
         rhs : torch.Tensor
             Source and shed wake right-hand side b [m^2/s] in float64.
+            For pressure Kutta, append the columns of -D [-] to b.
         first : torch.Tensor or None
             Attached wake influence D [-] in float64, or None before shedding.
         initial : torch.Tensor, optional
@@ -129,9 +149,10 @@ class PanelMarchSolve:
         Returns
         -------
         mu : torch.Tensor
-            Body doublets [m^2/s] in float64 on the device.
+            Body doublets [m^2/s] and any wake sensitivity columns [-]
+            in float64 on the device.
         residual : torch.Tensor
-            Relative Euclidean norm of the float64 residual [-] on the device.
+            Largest relative Euclidean residual [-] over all columns.
         """
         def apply(mu):
             value = body @ mu
@@ -139,14 +160,14 @@ class PanelMarchSolve:
                 value += first @ self._jump(mu)
             return value
 
-        scale = torch.linalg.vector_norm(rhs).clamp_min(1e-300)
+        scale = torch.linalg.vector_norm(rhs, dim=0).clamp_min(1e-300)
         # Holding a new pose does not make the old anchor current again.
         if changed:
             self._current = False
         if not self._current:
             if self.lu is not None:
                 try:
-                    result = _gmres(apply, self._inverse(first), rhs, initial, scale)
+                    result = _gmres_columns(apply, self._inverse(first), rhs, initial, scale)
                 except torch.linalg.LinAlgError:
                     # The old anchor with the new strip update or the
                     # projected system can lose rank. Use the current C.
@@ -164,4 +185,5 @@ class PanelMarchSolve:
             for _ in range(2):
                 mu += inverse(residual)
                 residual = rhs - apply(mu)
-        return mu, torch.linalg.vector_norm(residual) / scale
+        error = torch.linalg.vector_norm(residual, dim=0) / scale
+        return mu, error.max() if error.ndim else error

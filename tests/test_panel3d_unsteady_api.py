@@ -183,7 +183,7 @@ def test_panel_work_estimate_and_refusals():
         with pytest.raises(InputError):
             estimate(**kw)
     with pytest.raises(InputError, match="Morino"):
-        vt.time_response(ac, cond, vt.SolverSettings(solver_type="panel3d", panel_kutta="pressure"), n_steps=1)
+        vt.time_response(ac, cond, vt.SolverSettings(solver_type="panel3d", panel_kutta="unknown"), n_steps=1)
     with pytest.raises(InputError, match="resolution"):
         vt.time_response(ac, cond, n_steps=1, resolution=2.0)
 
@@ -246,3 +246,25 @@ def test_panel_indicial_control_at_a_travel_limit():
     for estimate in (False, True):
         with pytest.raises(InputError, match="commanded deflection"):
             vt.indicial_response(high, cond, _SETTINGS, estimate_only=estimate, **kw)
+
+
+@pytest.mark.parametrize("h, moving, configs", [(None, False, 1), (0.5, False, 4), (None, True, 4)])
+def test_panel_march_cost_model(monkeypatch, h, moving, configs):
+    """Count one fixed system or a possible new configuration at each sample."""
+    from ventorum.solvers.panel3d import PanelMethodSolver
+
+    seen = []
+    resolve = PanelMethodSolver._resolve_backend
+
+    def record(self, settings, n_panels=0, n_configs=1, in_ground=False):
+        if settings.panel_backend == "auto":
+            seen.append((n_panels, n_configs, in_ground))
+            return "numpy", "cpu", "float64", "test"
+        return resolve(self, settings, n_panels, n_configs, in_ground)
+
+    monkeypatch.setattr(PanelMethodSolver, "_resolve_backend", record)
+    ac = _flapped(n_span=4)
+    cond = vt.FlightCondition(V_inf=20, alpha=0.02, h=h)
+    controls = {"flap": lambda t: t} if moving else None
+    r = vt.time_response(ac, cond, _SETTINGS, n_steps=3, controls=controls, motion={"z": lambda t: t})
+    assert seen == [(r.n_panels // 2, configs, h is not None)]

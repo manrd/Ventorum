@@ -83,6 +83,14 @@ a minor version can change a public interface.
 
 ### Added
 
+- The unsteady 3D panel march accepts the pressure Kutta condition
+  (`panel_kutta="pressure"`) on the CPU and the GPU: a Newton iteration per
+  step drives the trailing-edge pressure jump of the unsteady Bernoulli
+  equation to zero, with the backward-difference doublet rate and the
+  tangential motion of the control grid in the Jacobian; it reduces to the
+  steady pressure Kutta condition in the steady limit. Morino stays the
+  default. With automatic device choice, a march that does not fit in GPU
+  memory now falls back to the CPU and records the reason.
 - The unsteady 3D panel march runs on the GPU for `time_response`,
   `time_response_batch`, `indicial_response`, `free_flight`,
   `free_flight_batch` and the agent tools, with the automatic device choice:

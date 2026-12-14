@@ -986,6 +986,61 @@ axes and moments on the mean body axes. Drag comes from pressure
 integration. The steady Trefftz construction does not include the
 energy of the shed spanwise vorticity.
 
+### Unsteady pressure Kutta condition
+
+The default `panel_kutta="morino"` gives the linear wake jump above.
+With `panel_kutta="pressure"`, the solver uses the iterative pressure
+condition of S. A. Kinnas and C. Y. Hsin (1992) at every sample. The
+attached row carries $g=E\mu+\delta$ [m$^2$/s]. Each older row keeps
+its corrected strength. With the same body and image factors as in the
+Morino solve, the response to the corrections is
+
+$$
+H=-(C+DE)^{-1}D=-Z(I+EZ)^{-1},\qquad
+\mu=\mu_{\rm Morino}+H\delta .
+$$
+
+Before the first row of an impulsive start, $D=0$. The body doublets
+then have zero sensitivity. The direct correction in the edge fit
+still acts on the velocity. The march stores no wake row at that sample.
+For a compressed steady sheet at rest the time derivative is zero.
+If motion starts at time zero, the corrected steady sheet supplies
+the previous doublets and the strength of the first material row.
+
+At a common edge use the [edge potential of N. Bose (1994)](panel3d.md#pressure-closure-at-a-wing-tip)
+with the same three-dimensional fit as in the steady solver. Choose
+the side with the higher attainable pressure at Morino. Include the
+current backward difference in that pressure. For a grid that slides
+over the material, let $\mathbf d=\mathbf w-\mathbf u$ [m/s] as in
+the control model below. Subtract $\mathbf d$ from both velocities in
+the pressure equation to include the grid correction when selecting
+the side. Keep the side fixed during Newton iteration.
+
+Let $\mathbf g_{it}$ [1/m] be the fitted gradient of column $t$ of
+$H$. The fit includes the direct derivative of the edge correction.
+The rate on a moving panel has derivative
+$aH_{it}-\mathbf d_i\cdot\mathbf g_{it}$ [1/s]. The coefficient $a$
+is zero without history, $1/\Delta t$ with one previous sample and
+$3/(2\Delta t)$ with two. For a rigid panel $\mathbf d=0$. With
+$[f]_s=f_{u(s)}-f_{l(s)}$, the jump and its Jacobian are
+
+$$
+R_s=[C_p]_s,\qquad
+J_{st}=\frac{2}{V_\infty^2}
+\left[(\mathbf V_{\rm surf}-\mathbf d)\cdot\mathbf g_t+aH_t\right]_s .
+$$
+
+Newton starts at zero correction. The [outflow root and line search](panel3d.md#choice-of-the-outflow-root)
+use the full unsteady jump. The test is $\max_s |R_s|<10^{-6}$.
+The final surface pressures and integrated loads use the fitted
+velocity. A failed step keeps the last iterate and adds a trust note.
+Only accepted samples enter the diagnostics. A free-flight retry
+restores the corrected wake strength and both doublet histories.
+
+`tests/test_panel3d_unsteady_kutta.py` checks the Jacobian by central
+differences, compares a held sheet with the steady solver and checks
+the pressure jump on NACA 0012 and 0018 wings in pitch and heave.
+
 ### Sealed moving controls
 
 The private aircraft builder takes the names of the controls that can
@@ -1096,7 +1151,7 @@ shortens overlapping transitions to the gap, and a small gap gives
 sliver panels and incorrect loads. A declared antisymmetric control
 needs a full mesh even at neutral. The local rotation assumes a fixed section plane. The checks
 do not cover a fold guard that changes this plane during motion.
-The method assumes attached inviscid flow, Morino Kutta and a prescribed
+The method assumes attached inviscid flow and a prescribed
 wake. The geometry range does not establish accuracy at large angles.
 
 ### CUDA panel march
@@ -1125,6 +1180,20 @@ uses the previous body LU and the new row as a right preconditioner
 for GMRES (Y. Saad and M. H. Schultz, 1986). It checks the true
 residual. If the iteration fails, it factors the current body system
 and repeats the direct solve.
+
+For pressure Kutta the device solves for the source column and the
+columns of $-D$ with the same factors. The host receives the rows of
+the edge gradient stencil and solves the small Newton system. The
+device applies the corrections to the body doublets, the surface
+gradient and the new wake row. The residual check includes each
+sensitivity column with its own right-hand side norm.
+
+The automatic device estimate counts one body configuration for rigid
+motion in free air. It allows one per sample for a moving control or
+ground images. If the device memory check fails, automatic selection
+uses the CPU in float64 and records the reason. An explicit GPU request
+retains the memory refusal. Both histories of an indicial difference
+use the same device.
 
 For a float32 LU, iterative refinement follows N. J. Higham
 (*Accuracy and Stability of Numerical Algorithms*, second edition,
