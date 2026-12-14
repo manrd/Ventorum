@@ -240,7 +240,7 @@ def test_moment_only_uses_panel_coupling_backends(monkeypatch):
         _correct(ac, cond, replace(settings, panel_backend="gpu"), LinearAirfoil())
 
 
-def test_panel_default_matches_values_before_the_option():
+def test_panel_default_matches_stored_values():
     """Check the original one-variable path with the closed-edge lift reference.
 
     The NumPy and Morino results include the common stream-function
