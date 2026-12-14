@@ -2,6 +2,7 @@
 
 import copy
 import pickle
+import warnings
 from dataclasses import replace
 
 import numpy as np
@@ -275,16 +276,137 @@ def test_reject_invalid_tables():
 
 
 def _solve(polar, model, angle):
-    # These cases check the polar completion, not the post-stall convergence
-    # of the alpha correction. That convergence depends on the angle for both
-    # section points, so the lifting line keeps the quarter-chord points for
-    # which the cases were set up.
-    if model == "llt":
-        settings = LLTSettings(n_panels=10, n_chord=4, spacing="cosine", section_point="quarter_chord")
-    else:
-        settings = SolverSettings(n_panels=10, n_chord=4, spacing="cosine")
+    settings = SolverSettings(n_panels=10, n_chord=4, spacing="cosine")
     return solve_viscous(make_rectangular_wing(), FlightCondition(V_inf=30., alpha=np.radians(angle)),
                          settings, polar, model=model, tol=1e-10)
+
+
+_POINTS = ("weissinger", "quarter_chord")
+_ANGLES = (20, 23, 26, 30)
+
+
+def _lifting_line(point, angles, n=10, max_iter=50):
+    settings = LLTSettings(n_panels=n, n_chord=4, spacing="cosine", section_point=point)
+    conditions = [FlightCondition(V_inf=30., alpha=np.radians(angle)) for angle in angles]
+    return solve_viscous(make_rectangular_wing(), conditions, settings, _complete(_section()),
+                         model="llt", tol=1e-10, max_iter=max_iter)
+
+
+def _check_strip_lift(result, polar):
+    assert result.converged
+    assert result.residual_history[-1] < 1e-10
+    data = result.details
+    assert not data["outside_table_strips"].any()
+    assert len(result.residual_history) == result.iterations + 1
+    assert data["viscous_iterations"] == result.iterations
+    if data.get("recovery_runs"):
+        assert data["recovery_runs"] == len(data["recovery_residual_histories"])
+        assert data["recovery_residual_histories"][-1][-1] == result.residual_history[-1]
+        assert any("post-stall restart" in w for w in result.totals.trust.warnings)
+    cl = 2 * data["gamma"] / (result.condition.V_inf * data["lattice"].chord)
+    np.testing.assert_allclose(cl, polar.Cl(data["alpha_eff"]), rtol=0, atol=1e-10)
+    np.testing.assert_allclose(data["alpha_eff"], data["alpha0_section"] + cl / data["lift_slope_section"]
+                               + data["delta"], rtol=1e-12, atol=1e-14)
+
+
+@pytest.mark.parametrize("point", _POINTS)
+@pytest.mark.parametrize("angle", _ANGLES)
+def test_lifting_line_past_stall_and_mesh_refinement(point, angle):
+    """Close the original strip equations and bound the CL spread on three cosine meshes."""
+    polar = _complete(_section())
+    lift = []
+    for n in (10, 20, 40):
+        # Give the fine meshes room for a restart after a long first iteration.
+        limit = 50 if n == 10 else 150
+        result, = _lifting_line(point, [angle], n, limit)
+        _check_strip_lift(result, polar)
+        assert result.iterations <= limit
+        assert result.details["factorization_count"] == 1
+        lift.append(result.totals.CL)
+        if n == 10 and (point, angle) == ("quarter_chord", 20):
+            assert result.details["non_unique"]
+            assert len(result.details["branches"]) >= 2
+        for branch in result.details.get("branches", []):
+            assert branch.converged
+            assert branch.totals.trust.factors["post_stall_branch"] > 0
+            assert any("Non-unique post-stall solution" in w for w in branch.totals.trust.warnings)
+    assert np.ptp(lift) < 0.08
+
+
+@pytest.mark.parametrize("point", _POINTS)
+def test_lifting_line_post_stall_sweep(point):
+    """Bound the CL change per degree from 15 to 30 deg, including restarts."""
+    polar = _complete(_section())
+    results = _lifting_line(point, range(15, 31), max_iter=150)
+    for result in results:
+        _check_strip_lift(result, polar)
+    assert np.max(np.abs(np.diff([r.totals.CL for r in results]))) < 0.075
+
+
+@pytest.mark.parametrize("point", _POINTS)
+def test_lifting_line_keeps_converged_roots(monkeypatch, point):
+    """A recovery must also keep later successes in the same sweep."""
+    import ventorum.viscous.alpha_correction as coupling
+
+    def cases():
+        return [_lifting_line(point, [angle], max_iter=60)[0] for angle in (4, *_ANGLES)] + _lifting_line(
+            point, range(15, 31), max_iter=150)
+
+    with monkeypatch.context() as patch, warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="The alpha-correction coupling did not converge")
+        patch.setattr(coupling, "_recover_llt", lambda primary, *args: primary)
+        original = cases()
+    assert original[0].converged and any(r.converged and r.details["post_stall"] for r in original)
+    for before, after in zip(original, cases(), strict=True):
+        if before.converged:
+            assert after.converged
+            np.testing.assert_array_equal(after.residual_history, before.residual_history)
+            for key in ("gamma", "alpha_eff", "delta"):
+                np.testing.assert_array_equal(after.details[key], before.details[key])
+            for key in ("CL", "CDi", "CDp", "Cm"):
+                assert getattr(after.totals, key) == getattr(before.totals, key)
+            assert after.details["non_unique"] == before.details["non_unique"]
+            for b, a in zip(before.details.get("branches", []), after.details.get("branches", []), strict=True):
+                np.testing.assert_array_equal(a.details["gamma"], b.details["gamma"])
+
+
+@pytest.mark.parametrize("limit", [1, 12])
+def test_lifting_line_post_stall_iteration_limit(limit):
+    """Do not spend a second iteration budget or report a branch on failure."""
+    with pytest.warns(RuntimeWarning, match="did not converge"):
+        result, = _lifting_line("weissinger", [26], max_iter=limit)
+    assert not result.converged and result.iterations == limit
+    assert not result.details["non_unique"] and "branches" not in result.details
+    if limit == 12:
+        assert result.details["recovery_runs"] == 1
+        assert result.residual_history[-1] > 1e-10
+
+
+def test_trajectory_start_at_a_knot_and_on_a_negative_branch():
+    """A tangent at a knot counts. Prefer the crossing nearest the zero-lift angle."""
+    from ventorum.viscous.alpha_correction import _trajectory_start
+
+    angles = np.array([-0.5, -0.25, 0.])
+    tangent = (angles, np.array([-1., -0.5, -1.]))
+    double = (angles, np.array([0., -1., 0.]))
+    # With no change of lift the line is horizontal at Cl = -0.5.
+    # At the double intersection, choose -0.125 rad over -0.375 rad.
+    tables = [tangent, double, None, double]
+    start = _trajectory_start(tables, np.zeros(4), np.full(4, 4.), np.full(4, 0.1),
+                              np.array([-0.5, -0.5, -0.5, 1.]), np.zeros(4))
+    np.testing.assert_array_equal(start, [-0.125, 0., 0.1, 0.1])
+
+
+def test_negative_stall_restart_uses_the_circulation_curve():
+    """Mirror the positive case at negative incidence and give pressure a different law."""
+    p = _complete(_section())
+    polar = TabulatedAirfoil(alpha=-p.alpha[::-1], Cl_data=-p.alpha[::-1] * 5.,
+                             Cl_circulation_data=-p.Cl_data[::-1], Cd_data=p.Cd_data[::-1])
+    result = _solve(polar, "llt", -26.)
+    assert result.converged and result.details["strip_circulation_lift"].all()
+    assert result.details["recovery_runs"] >= 1
+    cl = 2 * result.details["gamma"] / (result.condition.V_inf * result.details["lattice"].chord)
+    np.testing.assert_allclose(cl, polar.Cl_circulation(result.details["alpha_eff"]), rtol=0, atol=1e-10)
 
 
 @pytest.mark.parametrize("model", ["vlm", "llt"])

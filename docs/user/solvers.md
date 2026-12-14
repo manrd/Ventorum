@@ -142,11 +142,25 @@ The factor is absent when no strip uses the completion. It can reduce
 trust even when Newton converges and all reads are inside the table.
 Check each solution branch separately.
 
-V1 solves past stall often do not converge, because the section lift
-falls with the angle. Such a result gets the non-convergence penalty
-in addition to the completion penalty. The stall rule uses the largest
-and smallest input Cl only, so a maximum at an input end counts as
-stall.
+Past stall the section lift can fall as the angle increases. The
+iteration can stop before the strip lifts match. With `model="llt"`,
+the solver then uses the remaining iterations to try
+[new starting angles](../theory/viscous_alpha_correction.md#lifting-line-restart-past-stall).
+It keeps the first solution that meets `tol`. A restart does not set
+the start of the next condition in a sweep.
+
+Check `result.converged` at each angle. If the first attempt uses all
+of `max_iter`, no iterations remain for a restart. For example, the
+rectangular-wing sweep test allows `max_iter=150`. Check
+`result.details.get("recovery_runs", 0)` for the number of restarts.
+If `result.details["non_unique"]` is true, compare the lift and strip
+angles of each result in `result.details["branches"]`. Finding only
+one solution does not prove uniqueness. Repeat the solve with more
+strips before you use the loads.
+
+A failed solve gets the non-convergence penalty in addition to any
+completion penalty. The stall rule uses the largest and smallest input
+Cl only, so a maximum at an input end counts as stall.
 
 The automatic flap shift keeps the completion labels at the shifted
 angles, so the penalty also applies on flapped strips.

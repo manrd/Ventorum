@@ -103,7 +103,10 @@ Residual and Newton iteration for the one-variable model::
     J = -(I - diag(m / a)) D - diag(m),   m = dcl_visc / dalpha at alpha_v
 
 with a backtracking line search, an optional under-relaxation factor and
-a damped fixed-point step when the Newton step fails.
+a damped fixed-point step when the Newton step fails. If the lifting
+line stalls at a nonzero residual, use the trajectory lines of
+Mukherjee and Gopalarathnam (2006, scheme 2) to restart Newton.
+Test the original strip equations at each restart.
 
 References
 ----------
@@ -147,7 +150,7 @@ import hashlib
 import re
 import time
 import warnings
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, Literal
 
 import numpy as np
@@ -1627,6 +1630,98 @@ def _uses_circulation_lift(polars: Sequence[Any]) -> np.ndarray:
     )
 
 
+def _trajectory_start(
+    tables: Sequence[tuple[np.ndarray, np.ndarray] | None],
+    alpha0: np.ndarray,
+    slope: np.ndarray,
+    delta: np.ndarray,
+    cl: np.ndarray,
+    response: np.ndarray,
+) -> np.ndarray:
+    """Estimate the correction [rad] at the polar crossing nearest zero lift.
+
+    Use the inclined trajectory of Mukherjee and Gopalarathnam (2006,
+    scheme 2). A change h [rad] moves lift by -response * h [-] and
+    angle by (1 - response / slope) * h [rad]. Intersect the line with
+    the segments between polar knots. Only the start uses these segments.
+    The polar angles, zero-lift angles and corrections are in rad.
+    The slope and response are in 1/rad.
+    """
+    seed = delta.copy()
+    for i, table in enumerate(tables):
+        if table is None:
+            continue
+        angles, lift = table
+        # Eliminate h without dividing by the angle or lift response.
+        turn = angles - alpha0[i] - lift / slope[i]
+        gap = cl[i] - lift - response[i] * (turn - delta[i])
+        # Include a crossing at a knot even when the sign does not change.
+        j = np.flatnonzero((gap[:-1] * gap[1:] <= 0) & (gap[:-1] != gap[1:]))
+        if j.size:
+            fraction = gap[j] / (gap[j] - gap[j + 1])
+            crossings = angles[j] + fraction * (angles[j + 1] - angles[j])
+            k = np.argmin(np.abs(crossings - alpha0[i]))
+            left = j[k]
+            seed[i] = turn[left] + fraction[k] * (turn[left + 1] - turn[left])
+    return seed
+
+
+def _recover_llt(
+    primary: dict,
+    newton: Callable[[np.ndarray, int], dict],
+    max_iter: int,
+    polars: Sequence[Any],
+    use_circ: np.ndarray,
+    cl0: np.ndarray,
+    D: np.ndarray,
+    alpha0: np.ndarray,
+    a_sec: np.ndarray,
+) -> dict:
+    """Restart a stalled lifting line within the remaining Newton budget.
+
+    Adapt the branch control of Mukherjee and Gopalarathnam (2006,
+    Fig. 3). First move all corrections together, then perturb each
+    strip alone. If Newton still stalls, apply the collective estimates
+    only past the inviscid stall boundary. Move that boundary towards
+    the strips with the largest excess angle [rad]. The zero-lift
+    angles are in rad. The response D and section slopes are in 1/rad.
+    """
+    remaining = max_iter - (len(primary["hist"]) - 1)
+    if remaining <= 0 or not np.any(_strip_stall_state(polars, primary["alpha_v"], primary["m"], use_circ)[0]):
+        return primary
+
+    tables = [_polar_lift_table(p, circ) for p, circ in zip(polars, use_circ)]
+    zero = np.zeros_like(cl0)
+    collective = _trajectory_start(tables, alpha0, a_sec, zero, cl0, D.sum(axis=1))
+
+    def starts():
+        yield _trajectory_start(tables, alpha0, a_sec, collective, cl0 - D @ collective, D.diagonal())
+        excess = np.zeros_like(cl0)
+        for i, angle in enumerate(alpha0 + cl0 / a_sec):
+            stall = _alpha_cl_extremum(polars[i], use_circ[i], negative=angle < 0)
+            if stall is not None:
+                excess[i] = stall - angle if angle < 0 else angle - stall
+        for threshold in np.unique(excess[excess > 0]):
+            yield np.where(excess >= threshold, collective, 0.0)
+
+    histories = []
+    for seed in starts():
+        # Count the change of start as a step. Keep the initial residual
+        # of each trial, including a trial with no accepted Newton step.
+        trial = newton(seed, remaining - 1)
+        histories.append(trial["hist"])
+        remaining -= len(trial["hist"])
+        if trial["converged"]:
+            trial["hist"] = primary["hist"] + [value for run in histories for value in run]
+            primary = trial
+            break
+        if remaining == 0:
+            break
+    primary["primary_iterations"] = max_iter - remaining
+    primary["recovery_residual_histories"] = histories
+    return primary
+
+
 def _chord_position(
     lattice: VortexLattice, panels: np.ndarray, points: np.ndarray, *, at_control: bool = False
 ) -> np.ndarray:
@@ -1906,7 +2001,7 @@ def _solve_condition(
             return residual, cm_slope, alpha_v, m
         return residual, None, alpha_v, m
 
-    def newton(start: np.ndarray):
+    def newton(start: np.ndarray, restart_budget: int | None = None):
         # A turn beyond the principal range cannot represent a signed
         # rotation. In that case keep this solve in the forward half-plane.
         # Scale the two modes together and test the original residuals.
@@ -1924,7 +2019,8 @@ def _solve_condition(
         hist = [float(np.max(np.abs(r)))]
         conv = hist[-1] < tol
         it = 0
-        while not conv and it < max_iter:
+        limit = max_iter if restart_budget is None else restart_budget
+        while not conv and it < limit:
             it += 1
             if two_variable:
                 J = -D - np.vstack((m[:, None] * d_alpha, cm_slope[:, None] * d_alpha))
@@ -1947,8 +2043,10 @@ def _solve_condition(
                         accepted = True
                         break
                     lam *= 0.5
-            if not accepted:
+            if not accepted and restart_budget is None:
                 # Damped fixed-point step on the inviscid response.
+                # At a restart, a failed line search tries the next
+                # stall boundary instead of repeating the fixed point.
                 try:
                     target = delta + np.linalg.solve(D, r)
                 except np.linalg.LinAlgError:
@@ -1989,6 +2087,8 @@ def _solve_condition(
         if two_variable:
             moment = _MomentLookup(polars, strips)
         primary = newton(start)
+    if model == "llt" and not primary["converged"]:
+        primary = _recover_llt(primary, newton, max_iter, polars, use_circ, cl0, D, alpha0, a_sec)
     extended = list(resolver.last_extended)
     gap_note = resolver.gap_note(primary["alpha_v"])
 
@@ -2100,6 +2200,11 @@ def _solve_condition(
             )
         if not sol["converged"]:
             res_notes.append(_not_converged_note(sol, max_iter, tol))
+        elif "recovery_residual_histories" in sol:
+            res_notes.append(
+                "The lifting line converged after a post-stall restart. "
+                "Other branches can exist. Check the strip angles and repeat with a finer mesh."
+            )
         if non_unique:
             res_notes.append(
                 f"Non-unique post-stall solution: {len(branches) + 1} converged branches differ in CL by "
@@ -2158,7 +2263,7 @@ def _solve_condition(
             totals=totals,
             solver_type=solver_name,
             converged=sol["converged"],
-            iterations=len(sol["hist"]) - 1,
+            iterations=sol.get("primary_iterations", len(sol["hist"]) - 1),
             residual_history=list(sol["hist"]),
             condition=condition,
             execution_time=time.perf_counter() - t0,
@@ -2192,9 +2297,12 @@ def _solve_condition(
             "strip_flags": list(full(flags, dtype=object)),
             "non_unique": non_unique,
             "factorized": bool(factorized) if is_primary else False,
-            "viscous_iterations": len(sol["hist"]) - 1,
+            "viscous_iterations": res.iterations,
             "viscous_residual_history": list(sol["hist"]),
         }
+        if "recovery_residual_histories" in sol:
+            histories = sol["recovery_residual_histories"]
+            res.details.update(recovery_runs=len(histories), recovery_residual_histories=histories)
         if response is not None:
             res.details.update(device="gpu", precision=dispatch["precision"])
             if response.loads_reason:
@@ -2296,7 +2404,8 @@ def solve_viscous(
         ``Cm0 = 0`` (the ``LinearAirfoil`` default) removes the inviscid
         2D moment of a cambered section.
     max_iter : int
-        Largest number of Newton iterations per condition.
+        Largest number of primary iterations per condition. Lifting-line
+        restarts share this limit. Each new start counts as one step.
     tol : float
         Tolerance on the largest strip Cl residual [-] and, for two
         variables, the largest strip Cm residual [-].
@@ -2344,8 +2453,14 @@ def solve_viscous(
     Notes
     -----
     A sweep runs from the angle nearest to zero upward and from there
-    downward; each condition starts from the corrections of its converged
-    neighbour. The factorization is reused when the system matrix does not
+    downward. Each condition starts from the corrections of its converged
+    neighbour. For the lifting line, only a solution without a restart
+    supplies the next start. This keeps the original continuation branch.
+    After a post-stall failure, the lifting line tries trajectory starts
+    (Mukherjee and Gopalarathnam 2006, adapted scheme 2). The first
+    converged solution wins. For these attempts, see ``recovery_runs``
+    and ``recovery_residual_histories`` in ``details``.
+    The factorization is reused when the system matrix does not
     change between conditions (for example ``wake_alignment="body"`` out
     of ground effect). With the default free-stream wake the matrix
     depends on the angle of attack, so a sweep factorizes once per
@@ -2452,7 +2567,9 @@ def solve_viscous(
                 decambering == "two_variable", len(cond_list), in_ground,
             )
             results[i] = res
-            if res.converged:
+            # A restart must not change the root of a later condition
+            # that converged from the last successful primary start.
+            if res.converged and not res.details.get("recovery_runs"):
                 delta = _independent(res)
         return delta
 
