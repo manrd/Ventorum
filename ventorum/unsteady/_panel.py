@@ -17,7 +17,12 @@ import numpy as np
 from ventorum.aero.system import freestream_direction, lift_direction, side_direction
 from ventorum.core.datatypes import Aircraft, FlightCondition, SolverSettings
 from ventorum.core.errors import InputError, ValidityError
-from ventorum.core.trust import REFINEMENT_RESIDUAL_UNRELIABLE, cap_refinement_trust, isa_speed_of_sound
+from ventorum.core.trust import (
+    REFINEMENT_RESIDUAL_UNRELIABLE,
+    cap_nonconvergence_trust,
+    cap_refinement_trust,
+    isa_speed_of_sound,
+)
 from ventorum.panel3d.mesh import _check_no_node_displacements
 from ventorum.panel3d.unsteady import (
     _DEFAULT_N_CHORD,
@@ -94,14 +99,19 @@ class _Plan:
         """Full spanwise strip count [-]."""
         return len(self.prepared.strip_area)
 
-    def grid(self, n_steps, t_end, dt, motion, controls, gust, initial_wake):
-        """Resolve the grid and check arrays without calling any user function."""
+    def time_grid(self, n_steps, t_end, dt):
+        """Return the step count and step size [s] for planning and execution."""
         dt = self.dt_default if dt is None else dt
         if n_steps is None:
             ratio = t_end / dt
             if not math.isfinite(ratio):
                 raise InputError("The ratio t_end / dt is too large.")
             n_steps = max(1, math.ceil(ratio - 1e-12))
+        return n_steps, dt
+
+    def grid(self, n_steps, t_end, dt, motion, controls, gust, initial_wake):
+        """Resolve the grid and check arrays without calling any user function."""
+        n_steps, dt = self.time_grid(n_steps, t_end, dt)
         # A disturbed start can have the attached, shed and far rows at t = 0.
         rows = n_steps + (3 if initial_wake == "steady" else 0)
         _check_wake_memory(rows, self.n_strips, dt, gust is not None)
@@ -123,11 +133,15 @@ class _Plan:
             settings, ground=self.ground,
         )
 
-    def dispatch(self):
-        """Use the panel cost model with the number of solved panels [-]."""
+    def dispatch(self, n_steps):
+        """Estimate one configuration per sample if the body matrix can change."""
         from ventorum import gpu
 
-        choice = PanelMethodSolver()._resolve_backend(self.settings, n_panels=len(self.prepared.mesh.panels))
+        ground = self.ground is not None
+        configs = n_steps + 1 if ground or self.prepared.rig is not None else 1
+        choice = PanelMethodSolver()._resolve_backend(
+            self.settings, n_panels=len(self.prepared.mesh.panels), n_configs=configs, in_ground=ground,
+        )
         # The steady solver also supports PyTorch alone. The unsteady
         # wake needs the matrix-free Warp kernel on a CUDA device.
         if choice[1] == "gpu" and (not gpu.available() or not gpu.warp_available()):
@@ -145,8 +159,8 @@ def prepare_panel(geometry, condition, settings, *, resolution=1.0, controls=(),
     sett.n_chord = panel_n_chord(sett, resolution)
     if profile_drag:
         raise InputError("The inviscid panel march does not support profile_drag=True.")
-    if sett.panel_kutta != "morino":
-        raise InputError("The unsteady panel method needs Morino Kutta.")
+    if sett.panel_kutta not in ("morino", "pressure"):
+        raise InputError("Use Morino or pressure Kutta for the unsteady panel method.")
     if sett.panel_chord_spacing not in ("uniform", "cosine"):
         raise InputError("Use panel_chord_spacing='uniform' or 'cosine'.")
     if sett.panel_backend not in ("auto", "gpu", "numba", "numpy"):
@@ -196,18 +210,18 @@ class _PanelMarch:
         self.initial_wake_length = initial_wake_length
         self.gust_fn = gust
         self.delta0_by_name = {c["name"]: c["deflection_rad"] for c in plan.control_info}
-        self.backend, self.device, self.precision, reason = plan.dispatch() if dispatch is None else dispatch
-        # The dispatch reasons join clauses that can end with a full stop.
-        reason = " ".join(reason.split()).replace(".;", ";").rstrip(".")
-        self.notes = [
-            f"The source-doublet march ran on the {self.device.upper()} in {self.precision} "
-            f"({self.backend}). Device choice: {reason}.",
-            "CD uses the near-field pressure force. The march is inviscid.",
-        ]
+        self.dispatch = plan.dispatch(n_steps) if dispatch is None else dispatch
+        self.backend, self.device, self.precision, _ = self.dispatch
+        self.notes = ["CD uses the near-field pressure force. The march is inviscid."]
         self.core = None
         self.last = None
         self.local_mach = np.zeros(n_steps + 1)
         self.clearance = np.full(n_steps + 1, np.inf)
+        if plan.settings.panel_kutta == "pressure":
+            self.initial_kutta = None
+            self.kutta_iters = np.zeros(n_steps + 1, dtype=int)
+            self.kutta_residual = np.zeros(n_steps + 1)
+            self.kutta_converged = np.ones(n_steps + 1, dtype=bool)
         self.S_ref, self.c_ref, self.b_ref = plan.ac.S_ref, plan.ac.c_ref, plan.ac.b_ref
         cond = plan.condition
         self.qS = 0.5 * cond.rho * cond.V_inf**2 * self.S_ref
@@ -243,17 +257,31 @@ class _PanelMarch:
                     _deflected(plan.ac, controls0), plan.condition, settings, ground=plan.ground,
                     longitudinal=prepared.mesh.half, moving_controls=tuple(controls0),
                 )
-        stepper, options = _PanelStepper, {}
-        if self.device == "gpu":
-            from ventorum.gpu.panel_march import GPUPanelStepper
 
-            stepper = GPUPanelStepper
-            options = dict(precision=self.precision, n_steps=self.n_steps)
-        self.core = stepper.from_aircraft(
-            plan.ac, plan.condition, settings, prepared=prepared, backend=self.backend,
-            dt=self.dt, gust=self.gust_fn, ground=plan.ground, initial_wake=self.initial_wake,
-            **options,
-        )
+        def build(stepper, **options):
+            return stepper.from_aircraft(
+                plan.ac, plan.condition, settings, prepared=prepared, backend=self.backend,
+                dt=self.dt, gust=self.gust_fn, ground=plan.ground, initial_wake=self.initial_wake,
+                **options,
+            )
+
+        if self.device == "gpu":
+            from ventorum import gpu
+            from ventorum.gpu.panel_march import GPUPanelStepper, _MarchMemoryError
+
+            try:
+                self.core = build(GPUPanelStepper, precision=self.precision, n_steps=self.n_steps)
+            except _MarchMemoryError as exc:
+                if settings.panel_backend != "auto" or gpu.get_device() != "auto":
+                    raise
+                self.dispatch = _auto_cpu_backend()[0], "cpu", "float64", f"GPU memory check failed. {exc}"
+                self.backend, self.device, self.precision, _ = self.dispatch
+        if self.device == "cpu":
+            self.core = build(_PanelStepper)
+        # Record the final device after the memory check.
+        reason = " ".join(self.dispatch[3].split()).replace(".;", ";").rstrip(".")
+        self.notes.insert(0, f"The source-doublet march ran on the {self.device.upper()} in {self.precision} "
+                             f"({self.backend}). Device choice: {reason}.")
         self.gust_fn = self.core._field
         if self.initial_wake == "steady":
             self.initial_wake_length = self.core.solver.wake_length
@@ -292,6 +320,13 @@ class _PanelMarch:
         self.core._field = self.gust_fn
         self.last = loads = self.core.advance(controls=dd_step, controls_dot=rate_step, **pose)
         self.local_mach[i] = loads.peak_onset_speed / self._sound
+        if self.plan.settings.panel_kutta == "pressure":
+            # A retry writes the same sample. Contact excludes that sample.
+            if i == 0:
+                self.initial_kutta = loads.initial_kutta
+            self.kutta_iters[i] = loads.kutta_iters
+            self.kutta_residual[i] = loads.kutta_residual
+            self.kutta_converged[i] = loads.kutta_converged
         if loads.clearance is not None:
             self.clearance[i] = loads.clearance
         return loads
@@ -316,6 +351,33 @@ class _PanelMarch:
             "Known limit: in the Theodorsen check, the default chordwise count does not fully resolve "
             "the incidence-rate pitching moment Cm_alpha_dot. Refine the chord mesh and time step together.",
         ]
+        kutta_failed = False
+        if self.plan.settings.panel_kutta == "pressure":
+            accepted = slice(None, n_steps + 1)
+            for march, label in ((self, ""), (mean, " in the mean history")):
+                if march is None:
+                    continue
+                iterations = march.kutta_iters[accepted].max()
+                peak = march.kutta_residual[accepted].max()
+                failed = np.flatnonzero(~march.kutta_converged[accepted])
+                parts = []
+                if len(failed):
+                    parts.append(f"at {len(failed)} of {len(march.kutta_converged[accepted])} samples "
+                                 f"(first sample {failed[0]})")
+                if march.initial_kutta is not None:
+                    count, jump, closed = march.initial_kutta
+                    iterations = max(iterations, count)
+                    peak = np.maximum(peak, jump)
+                    if not closed:
+                        parts.insert(0, "on the initial sheet")
+                status = "did not converge " + " and ".join(parts) if parts else "converged"
+                kutta_failed = kutta_failed or bool(parts)
+                notes.append(f"Pressure Kutta {status}{label}. Maximum Newton iterations {iterations}. "
+                             f"Largest absolute edge pressure jump {peak:.6g}.")
+        if kutta_failed and trust is not None:
+            # Apply the penalty of a steady solve that did not converge.
+            totals = base.totals
+            trust = cap_nonconvergence_trust(trust, totals.CL, totals.CDi, totals.CD_total)
         if not math.isclose(self.dt, self.dt_default, rel_tol=1e-12):
             notes.append(f"Explicit dt = {self.dt:.6g} s breaks the mesh tie "
                          f"(mean panel step {self.dt_default:.6g} s). Check time convergence.")
@@ -478,9 +540,10 @@ def panel_batch(single, geometry, condition, settings, cases, n_jobs, **shared):
 
     # Use the actual surface size to plan the inner kernel thread count.
     plan = prepare_panel(geometry, condition, settings, resolution=shared["resolution"])
+    n_steps, _ = plan.time_grid(shared["n_steps"], shared["t_end"], shared["dt"])
     # A moving control can insert extra panels and cross the GPU threshold.
     # Keep automatic dispatch outside CPU workers in that case.
-    if plan.dispatch()[1] == "gpu" or (
+    if plan.dispatch(n_steps)[1] == "gpu" or (
         settings.panel_backend == "auto" and gpu.get_device() == "auto"
         and any(case.get("controls") is not None for case in cases) and gpu.warp_available()
     ):
@@ -566,14 +629,17 @@ def panel_indicial(geometry, condition, settings, *, resolution, kind, control, 
             ac = _shifted(ac, control, amplitude)
         pert_plan = prepare_panel(ac, condition, plan.settings, controls=names, longitudinal=True)
     # Use the same arithmetic on both sides of the difference.
-    dispatch = plan.dispatch()
-    pert = _PanelMarch(pert_plan, n_steps, dt, gust, "impulsive", None, dispatch=dispatch)
-    mean = _PanelMarch(plan, n_steps, dt, None, "impulsive", None, dispatch=dispatch)
     # Release the perturbed wake and factors before the mean history.
-    with pert:
+    with _PanelMarch(pert_plan, n_steps, dt, gust, "impulsive", None) as pert:
         high = _history(pert, None, controls, _progress_callback(progress, "step", 2 * n_steps))
-    with mean:
+    with _PanelMarch(plan, n_steps, dt, None, "impulsive", None, dispatch=pert.dispatch) as mean:
         low = _history(mean, None, mean_controls, _progress_callback(progress, "step", 2 * n_steps, offset=n_steps))
+    if mean.device != pert.device:
+        # Free memory fell between checks. Repeat the first history on
+        # the CPU with a fresh control rig and no duplicate progress.
+        fresh = prepare_panel(pert_plan.ac, condition, plan.settings, controls=names, longitudinal=True)
+        with _PanelMarch(fresh, n_steps, dt, gust, "impulsive", None, dispatch=mean.dispatch) as pert:
+            high = _history(pert, None, controls, None)
     values = {key: (high[key] - low[key]) / amplitude for key in (*_COEFFS, "strip_cl")}
     meta = _metadata(pert, base, mean)
     steady = None if kind == "gust" else _steady_derivatives(plan, control, base)

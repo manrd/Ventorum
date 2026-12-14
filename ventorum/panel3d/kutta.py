@@ -38,7 +38,8 @@ Published sources
   analysis of the unsteady flow around extreme propeller geometries,
   AIAA Journal, Vol. 30, No. 3 (iterative pressure Kutta).
 * Katz, J. and Plotkin, A., 2001, Low-Speed Aerodynamics, 2nd ed.,
-  Cambridge University Press, section 12.4 (the Kutta condition).
+  Cambridge University Press, section 12.4 (the Kutta condition) and
+  chapter 13 (the unsteady Bernoulli equation).
 * Maskew, B., 1987, Program VSAERO Theory Document, NASA CR-4023.
 * Bose, N., 1994, Explicit Kutta condition for an unsteady two-dimensional
   constant potential panel method, AIAA Journal, 32(5), pp. 1078-1080.
@@ -253,7 +254,7 @@ class _EdgeGradient(_PanelEdges):
         return residual, matrix
 
 
-def _edge_gradient(mesh, geom, wake, strip, velocity, onset, rates):
+def _edge_gradient(mesh, geom, wake, strip, velocity, onset, rates, *, local_pair=None, rate=None):
     """Apply Ventorum's 3D extension of the edge potential of Bose (1994).
 
     Use the full mesh and the Morino velocity and onset in m/s. Keep the
@@ -261,7 +262,8 @@ def _edge_gradient(mesh, geom, wake, strip, velocity, onset, rates):
     on the side with the larger attainable Cp. Ventorum selects this side
     to permit a real outgoing speed even with large crossflow. Hold the choice
     fixed for the Newton solve. If a pair has separate corners, use the
-    ordinary gradients on the entire mesh for every condition.
+    ordinary gradients on the entire mesh for every condition. The march
+    can supply fields in local upper and lower panel order.
     """
     pair = wake.wake_edges[:, :2]
     nodes = wake.wake_edges[:, 2:]
@@ -277,6 +279,8 @@ def _edge_gradient(mesh, geom, wake, strip, velocity, onset, rates):
         return None
     # The dot product with the centroid-to-edge offset is now one.
     transverse /= scale[:, :, None]
+    if local_pair is not None:
+        pair = local_pair
     if not np.all(shared):
         return _PanelEdges(pair, offsets, transverse)
     unit = transverse / np.linalg.norm(transverse, axis=2, keepdims=True)
@@ -285,6 +289,8 @@ def _edge_gradient(mesh, geom, wake, strip, velocity, onset, rates):
     limit = -np.sum(parallel**2, axis=2)
     if rates:
         limit += np.sum(onset[pair]**2, axis=2)
+    if rate is not None:
+        limit += 2 * rate[pair]
     side = np.argmax(limit, axis=1)
     rows = np.arange(len(pair))
     weight = transverse[rows, side] * (1 - 2 * side[:, None])
@@ -404,8 +410,6 @@ def _iterate_pressure(
 
     Body doublets are in m^2/s. Onset and free-stream speeds are in m/s.
     """
-    delta = np.zeros(z_f.shape[1], dtype=float)
-
     def evaluate(mu, correction):
         if edge is None:
             return _surface_cp(grad_op, mu, v_on, normals_full, v_inf_f, rates)
@@ -416,7 +420,60 @@ def _iterate_pressure(
     # Gradients of all sensitivity columns: shape (Nf, 3, Nu).
     g_z = surface_gradient(grad_op, z_f)
     if edge is not None:
-        edge.apply(g_z, np.eye(len(delta)))
+        edge.apply(g_z, np.eye(z_f.shape[1]))
+    return _newton_pressure(mu_f, z_f, evaluate, g_z, up_idx, lo_idx, v_inf_f, max_iter, tol, edge)
+
+
+def _unsteady_pressure(solver, mu, z, grad, g_z, onset, speed, rate, alpha, slide):
+    """Solve the Kinnas and Hsin (1992) condition on the attached row.
+
+    The fields contain upper panels followed by lower panels. At Morino,
+    mu is the doublet [m^2/s], grad its surface gradient [m/s] and rate
+    its backward difference [m^2/s^2]. The current coefficient alpha
+    [1/s] multiplies each sensitivity z [-]. The gradient columns g_z
+    [1/m] include the direct edge correction after the fit. The onset,
+    free stream and grid velocity relative to the material are in m/s.
+    Only this strip system needs to be on the host for a CUDA march.
+    """
+    wake = solver.wake
+    ids = np.r_[wake.wake_up, wake.wake_lo]
+    normals = solver.normals[ids]
+    up, lo = np.split(np.arange(len(ids)), 2)
+    velocity, _ = compute_surface_velocity_and_cp(onset, normals, grad, speed, True)
+    # Subtracting the tangential slip from both speeds completes the
+    # square in Bernoulli. Use these speeds only to select the fit side.
+    local_onset = onset if slide is None else onset - slide
+    pairs = _edge_gradient(
+        solver.mesh, solver._full_geom, wake, up, velocity if slide is None else velocity - slide,
+        local_onset, not np.all(local_onset == local_onset[0]), local_pair=np.column_stack((up, lo)), rate=rate,
+    )
+    edge = pairs if isinstance(pairs, _EdgeGradient) else None
+    if edge is not None:
+        edge.apply(grad, np.zeros(len(up)))
+        edge.apply(g_z, np.eye(len(up)))
+
+    # Both the fitted gradient and the BDF rate are affine in the wake
+    # corrections. The previous accepted doublets stay fixed in Newton.
+    rate_z = alpha * z
+    if slide is not None:
+        rate = rate - np.sum(slide * grad, axis=1)
+        rate_z -= np.einsum("ij,ijk->ik", slide, g_z)
+
+    def evaluate(_value, delta):
+        velocity, cp = compute_surface_velocity_and_cp(onset, normals, grad + g_z @ delta, speed, True)
+        cp += (2 / speed**2) * (rate + rate_z @ delta)
+        return velocity, cp
+
+    result = _newton_pressure(
+        mu, z, evaluate, g_z, up, lo, speed, MAX_ITERATIONS, TOLERANCE, edge, rate_z,
+    )
+    return result, grad + g_z @ result.delta
+
+
+def _newton_pressure(mu_f, z_f, evaluate, g_z, up_idx, lo_idx, v_inf_f, max_iter, tol, edge, rate_z=None):
+    """Solve the pressure rows, including optional material rate derivatives [1/s]."""
+    delta = np.zeros(z_f.shape[1], dtype=float)
+    if edge is not None:
         dv_target = -g_z[edge.target[:len(delta)]]
     g_up = g_z[up_idx]
     g_lo = g_z[lo_idx]
@@ -436,6 +493,8 @@ def _iterate_pressure(
             np.einsum("sd,sdt->st", v_surf[up_idx], g_up)
             - np.einsum("sd,sdt->st", v_surf[lo_idx], g_lo)
         ) / v_inf_f**2
+        if rate_z is not None:
+            jac += (2 / v_inf_f**2) * (rate_z[up_idx] - rate_z[lo_idx])
         if edge is not None:
             resid, jac = edge.outflow_step(v_surf, dv_target, v_inf_f, resid, jac)
         if not (np.all(np.isfinite(jac)) and np.all(np.isfinite(resid))):
