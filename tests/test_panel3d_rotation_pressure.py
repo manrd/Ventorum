@@ -359,46 +359,142 @@ def test_results_without_rates_are_unchanged(case):
 YAW_TOLERANCE = 0.25
 
 
-def _rate_matrix(aircraft, condition, settings, step=0.01):
-    """Body-axis rate derivatives [-] (6 coefficients x p, q, r), central differences."""
-    b_ref, c_ref, speed = 8.0, 1.0, condition.V_inf
+def _rate_matrix(aircraft, condition, settings, step=0.01, *, device="cpu"):
+    """Return stability-axis derivatives [-] from central differences in body roll and yaw rates."""
+    b_ref, c_ref, speed = aircraft.b_ref, aircraft.c_ref, condition.V_inf
     to_rate = {"p": 2 * speed / b_ref, "r": 2 * speed / b_ref}
     matrix = np.zeros((6, 3))
     for j, name in ((0, "p"), (2, "r")):
         values = []
         for sign in (1.0, -1.0):
             cond = dataclasses.replace(condition, **{name: sign * step * to_rate[name]})
-            t = vt.analyze(aircraft, condition=cond, settings=settings).totals
+            result = vt.analyze(aircraft, condition=cond, settings=settings)
+            assert result.details["dispatch"]["device"] == device
+            assert result.details["dispatch"]["precision"] == "float64"
+            t = result.totals
             values.append(np.array([t.CL, t.CDi, t.CY, t.Cl, t.Cm, t.Cn]))
         matrix[:, j] = (values[0] - values[1]) / (2.0 * step)
     return rate_axes_transform(matrix, rotation_body_to_stability(condition.alpha), b_ref, c_ref)
 
 
+def _rate_wing(swept=False):
+    """Return the rectangular wing (span 8 m) or the tapered wing (span 6 m, sweep 30 deg)."""
+    if swept:
+        sections = [WingSection(0.0, 4.0 / 3.0, shape="0012"),
+                    WingSection(1.0, 2.0 / 3.0, shape="0012")]
+        wing = LiftingSurface(semi_span=3.0, sweep_le=np.radians(30.0), sections=sections)
+    else:
+        sections = [WingSection(0.0, 1.0, x_le=-0.25, shape="0012"),
+                    WingSection(1.0, 1.0, x_le=-0.25, shape="0012")]
+        wing = LiftingSurface(semi_span=4.0, sections=sections)
+    aircraft = Aircraft(surfaces=[wing])
+    aircraft.compute_reference_values()
+    return aircraft
+
+
+def test_stability_yaw_rate_matches_pressure_moment():
+    """Check both rotations against the pressure derivative about the quarter chord."""
+    aircraft = _rate_wing()
+    condition = FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
+    settings = SolverSettings(solver_type="panel3d", n_panels=8, n_chord=12)
+    step = 0.01
+    matrix = _rate_matrix(aircraft, condition, settings, step)
+    ca, sa = np.cos(condition.alpha), np.sin(condition.alpha)
+    rate = step * 2.0 * condition.V_inf / aircraft.b_ref
+    results = []
+    for sign in (1.0, -1.0):
+        cond = dataclasses.replace(condition, p=-sign * rate * sa, r=sign * rate * ca)
+        results.append(vt.analyze(aircraft, condition=cond, settings=settings))
+    mesh = results[0].details["mesh"]
+    corners = mesh.nodes[mesh.panels]
+    plus, minus = (r.details["panel_result"] for r in results)
+    # At zero sideslip the derivative of the squared onset speed divided
+    # by V_inf^2 is -4 y/b. Morino velocities are linear in the rate.
+    velocity = 0.5 * (plus.velocity + minus.velocity)
+    derivative = (plus.velocity - minus.velocity) / (2.0 * step)
+    dcp = -4.0 * corners[:, :, 1].mean(axis=1) / aircraft.b_ref
+    dcp -= 2.0 * np.sum(velocity * derivative, axis=1) / condition.V_inf**2
+    np.testing.assert_allclose(dcp, (plus.cp - minus.cp) / (2.0 * step), rtol=0, atol=1e-12)
+
+    # Integrate the two triangles separately so that a tip trapezoid has
+    # the correct arm. The reference point is the origin.
+    moment = 0.0
+    for j in (1, 2):
+        a, b, c = corners[:, 0], corners[:, j], corners[:, j + 1]
+        area = 0.5 * np.cross(b - a, c - a)
+        x, y, z = ((a + b + c) / 3.0).T
+        fx, fy, fz = (-area * dcp[:, None]).T
+        moment += np.sum(y * (ca * fx + sa * fz) - (ca * x + sa * z) * fy)
+    assert matrix[5, 2] == pytest.approx(moment / (aircraft.S_ref * aircraft.b_ref), abs=1e-13)
+
+
 @pytest.mark.slow
-@pytest.mark.xfail(strict=True, reason=(
-    "Known limit: since the least-squares node values of the 3D panel surface "
-    "gradient, the 3D panel Cn_r is -0.002538 against the lattice -0.001702 "
-    "(+49 %, outside the 25 % tolerance). With the previous inverse-distance "
-    "node values it was -0.001557. CY_r still agrees. The cause is under study."))
-def test_yaw_rate_derivatives_agree_with_the_vortex_lattice():
-    """AR 8 NACA 0012 wing, alpha 4 deg, stability axes: CY_r and Cn_r of 3DP and VLM agree.
+@pytest.mark.parametrize("row, name", [
+    (2, "CY_r"),
+    pytest.param(5, "Cn_r", marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+        "The 16-panel cosine chord under-resolves leading-edge suction. "
+        "The near-field yaw damping exceeds the lattice tolerance on this mesh."))),
+])
+def test_yaw_rate_derivatives_agree_with_the_vortex_lattice(row, name):
+    """Compare CY_r and Cn_r in stability axes on the AR 8 NACA 0012 wing at 4 deg.
 
     Both are negative: at positive lift the outer (advancing) wing of the
     turn has more lift and more induced drag, which yaws the nose out of
     the turn (yaw damping, Cn_r < 0).
     """
-    secs = [WingSection(0.0, 1.0, x_le=-0.25, shape="0012"),
-            WingSection(1.0, 1.0, x_le=-0.25, shape="0012")]
-    aircraft = Aircraft(surfaces=[LiftingSurface(semi_span=4.0, sections=secs)])
+    aircraft = _rate_wing()
     condition = FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
     panel = _rate_matrix(aircraft, condition,
                          SolverSettings(solver_type="panel3d", n_panels=16, n_chord=16))
     lattice = _rate_matrix(aircraft, condition,
                            SolverSettings(solver_type="vlm", n_panels=40, n_chord=8))
-    for row, name in ((2, "CY_r"), (5, "Cn_r")):
-        p3, vlm = panel[row, 2], lattice[row, 2]
-        assert vlm < 0.0 and p3 < 0.0, f"{name}: 3DP {p3:.5f}, VLM {vlm:.5f}"
-        assert p3 == pytest.approx(vlm, rel=YAW_TOLERANCE), f"{name}: 3DP {p3:.5f}, VLM {vlm:.5f}"
+    p3, vlm = panel[row, 2], lattice[row, 2]
+    assert vlm < 0.0 and p3 < 0.0, f"{name}: 3DP {p3:.5f}, VLM {vlm:.5f}"
+    assert p3 == pytest.approx(vlm, rel=YAW_TOLERANCE), f"{name}: 3DP {p3:.5f}, VLM {vlm:.5f}"
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("swept", [False, True], ids=["rectangular", "swept"])
+def test_lateral_rate_derivatives_converge_with_the_chord(swept):
+    """Refine the chord at fixed span resolution. Check the rectangular wing against the lattice."""
+    from ventorum.airfoil import airfoil
+    from ventorum.panel3d.convergence import order_and_extrapolation
+
+    aircraft = _rate_wing(swept)
+    condition = FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
+    ca, sa = np.cos(condition.alpha), np.sin(condition.alpha)
+    step = 0.01
+    rate = step * 2.0 * condition.V_inf / aircraft.b_ref
+    # Apply yaw and roll directly in stability axes. Keep the spanwise
+    # mesh of the yaw test and solve both modes on the half mesh.
+    conditions = [dataclasses.replace(condition, p=rate * p, r=rate * r)
+                  for p, r in ((-sa, ca), (sa, -ca), (ca, sa), (-ca, -sa))]
+    levels = (16, 24, 32)
+    values = []
+    for nc in levels:
+        mesh = mesh_lifting_surface(aircraft.surfaces[0], airfoil("0012").coords,
+                                    n_span=16, n_chord=nc, spacing="auto", half=True)
+        solver = PanelSolver(mesh, S_ref=aircraft.S_ref, b_ref=aircraft.b_ref, c_ref=aircraft.c_ref,
+                             ref_point=aircraft.moment_reference(), backend="numba")
+        loads = np.array([[ca * t.Cn - sa * t.Cl, ca * t.Cl + sa * t.Cn, t.CY, t.Cn_trefftz]
+                          for t in solver.solve_conditions(conditions)])
+        yaw, roll = (loads[::2] - loads[1::2]) / (2.0 * step)
+        values.append([*yaw, *roll[:2]])
+
+    # Cn_r, Cl_r, CY_r, Cn_trefftz_r, Cn_p and Cl_p. Each increment
+    # decreases in magnitude. Near and far yaw need not coincide on sweep.
+    rates = np.asarray(values)
+    coarse, fine = np.diff(rates, axis=0)
+    assert np.all(np.abs(fine) < np.abs(coarse))
+    near = rates[:, 0]
+    assert near[0] < near[1] < near[2] < 0.0
+    estimate = order_and_extrapolation(near, levels, "Cn_r")
+    assert estimate.in_asymptotic_range
+    if not swept:
+        gap = np.abs(near - rates[:, 3])
+        assert gap[2] < gap[1] < gap[0]
+        lattice = _rate_matrix(aircraft, condition, SolverSettings(solver_type="vlm", n_panels=40, n_chord=8))
+        assert estimate.f_extrapolated == pytest.approx(lattice[5, 2], rel=YAW_TOLERANCE)
 
 
 def _far_field_yaw_rate(aircraft, condition, settings, step=0.01):
@@ -408,7 +504,7 @@ def _far_field_yaw_rate(aircraft, condition, settings, step=0.01):
     ``r_s`` (nondimensional ``r_s b / (2 V)`` = *step*) is the body rates
     ``p = -r_s sin(alpha)``, ``r = r_s cos(alpha)`` [rad/s].
     """
-    rate = step * 2.0 * condition.V_inf / 8.0
+    rate = step * 2.0 * condition.V_inf / aircraft.b_ref
     values = []
     for sign in (1.0, -1.0):
         cond = dataclasses.replace(condition, p=-sign * rate * np.sin(condition.alpha),
@@ -428,9 +524,7 @@ def test_far_field_yaw_damping_agrees_with_the_vortex_lattice():
     lattice near-field Cn_r of the test above and with the lattice
     far-field Cn_r.
     """
-    secs = [WingSection(0.0, 1.0, x_le=-0.25, shape="0012"),
-            WingSection(1.0, 1.0, x_le=-0.25, shape="0012")]
-    aircraft = Aircraft(surfaces=[LiftingSurface(semi_span=4.0, sections=secs)])
+    aircraft = _rate_wing()
     condition = FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
     panel = _far_field_yaw_rate(aircraft, condition,
                                 SolverSettings(solver_type="panel3d", n_panels=16, n_chord=16))
@@ -450,9 +544,7 @@ def _upper_row_speed_errors(n_chord, reference):
     reference speed is the speed of the *reference* mesh, interpolated
     linearly at the same x on the same station.
     """
-    secs = [WingSection(0.0, 1.0, x_le=-0.25, shape="0012"),
-            WingSection(1.0, 1.0, x_le=-0.25, shape="0012")]
-    aircraft = Aircraft(surfaces=[LiftingSurface(semi_span=4.0, sections=secs)])
+    aircraft = _rate_wing()
     condition = FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
 
     def upper(nc):
@@ -481,8 +573,8 @@ def test_coarse_leading_edge_row_speed_converges_with_the_chord():
     Against a 48-panel chord, the median speed error of the first upper
     panel row is about -9.6 % with 16 chordwise panels and -6.3 % with 24
     (theory manual, Envelope, coarse-mesh leading-edge speed). The error
-    falls with chord refinement. This error is the cause of the near-field
-    Cn_r known limit above.
+    falls with chord refinement. The pressure derivative also depends
+    on the change of the velocity with yaw rate.
     """
     coarse = _upper_row_speed_errors(16, 48)
     medium = _upper_row_speed_errors(24, 48)
@@ -500,9 +592,7 @@ def test_roll_rate_gives_no_side_force_on_a_planar_wing():
     rates, Envelope). The vortex lattice gives a positive CY_p on this
     wing from its free-edge legs.
     """
-    secs = [WingSection(0.0, 1.0, x_le=-0.25, shape="0012"),
-            WingSection(1.0, 1.0, x_le=-0.25, shape="0012")]
-    aircraft = Aircraft(surfaces=[LiftingSurface(semi_span=4.0, sections=secs)])
+    aircraft = _rate_wing()
     res = vt.analyze(aircraft, FlightCondition(V_inf=20.0, alpha=np.radians(4.0), p=0.5),
                      SolverSettings(solver_type="panel3d", n_panels=12, n_chord=12))
     assert abs(res.totals.Cl) > 0.01            # the roll rate acts on the wing
@@ -513,16 +603,37 @@ def test_roll_rate_gives_no_side_force_on_a_planar_wing():
 # 5. GPU paths
 # ---------------------------------------------------------------------------
 
-def _need_cuda():
-    """Skip the test when PyTorch, a GPU or the panel kernels of the GPU are missing."""
+def _need_cuda(family="panel3d"):
+    """Skip the test when PyTorch, a GPU or the requested kernels are missing."""
     torch = pytest.importorskip("torch")
     from ventorum import gpu as _vgpu
 
-    if not _vgpu.has_kernels("panel3d"):
-        pytest.skip(_vgpu.kernels_reason("panel3d"))
+    if not _vgpu.has_kernels(family):
+        pytest.skip(_vgpu.kernels_reason(family))
     if not torch.cuda.is_available():
         pytest.skip("A CUDA GPU is not available.")
     return torch
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+@pytest.mark.parametrize("swept", [False, True], ids=["rectangular", "swept"])
+@pytest.mark.parametrize("model", ["panel3d", "vlm"])
+def test_gpu_lateral_rate_derivatives_match_cpu(swept, model):
+    """Check Cn_r, Cl_r, CY_r, Cn_p and Cl_p [-] in stability axes on both wings."""
+    from ventorum import gpu
+
+    _need_cuda("lattice" if model == "vlm" else "panel3d")
+    aircraft = _rate_wing(swept)
+    condition = FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
+    settings = SolverSettings(solver_type=model, n_panels=10, n_chord=12 if model == "panel3d" else 4)
+    cpu = _rate_matrix(aircraft, condition, settings)
+    gpu.set_device("gpu")
+    gpu.set_precision("float64")
+    device = _rate_matrix(aircraft, condition, settings, device="gpu")
+    indices = ([5, 3, 2, 5, 3], [2, 2, 2, 0, 0])
+    tolerance = max(1e-14, 1e-12 * np.max(np.abs(cpu[indices])))
+    np.testing.assert_allclose(device[indices], cpu[indices], rtol=0, atol=tolerance)
 
 
 @pytest.mark.gpu
