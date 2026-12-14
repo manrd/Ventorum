@@ -8,6 +8,8 @@ import numpy as np
 
 from ventorum.aero.polar_source_v2d import Ventorum2DPolarSource
 from ventorum.aero.polar_table import _SourcePolar
+from ventorum.airfoil import airfoil
+from ventorum.airfoil.naca import is_naca_designation
 from ventorum.core.datatypes import TabulatedAirfoil
 from ventorum.utils.validation import _validate_polar_data
 
@@ -18,6 +20,23 @@ def _shortfall(polar):
     return np.maximum(0., [lift.min(axis=1), -lift.max(axis=1)])
 
 
+def _finer_section(shape, n_panels):
+    """Return the section input for the retry.
+
+    The source stores the generated points of a NACA designation. If the
+    stored points are the generator output for the original panel count,
+    return the designation. The source then generates the analytic shape
+    at the finer count. Otherwise return the stored coordinates. The
+    source then repanels them.
+    """
+    name = shape.name
+    if isinstance(name, str) and is_naca_designation(name):
+        coarse = airfoil(name, n_points=n_panels + 1 + n_panels % 2)
+        if np.array_equal(coarse.coords, shape.coords):
+            return name
+    return shape
+
+
 def refine_polar_coverage(polar: TabulatedAirfoil, *, n_panels: int) -> TabulatedAirfoil:
     """Retry an incomplete Ventorum-2D polar on a finer section mesh.
 
@@ -26,7 +45,9 @@ def refine_polar_coverage(polar: TabulatedAirfoil, *, n_panels: int) -> Tabulate
     polar : TabulatedAirfoil
         Live result of `Ventorum2DPolarSource.polar`. The source supplies
         the original section, angles [deg], Reynolds number [-], height
-        in chords [-], flap and transition settings.
+        in chords [-], flap and transition settings. For a NACA
+        designation, the retry generates the analytic shape at the finer
+        count. For coordinates, the retry repanels the same points.
     n_panels : int
         Panel count for the new section. It must exceed the original count.
 
@@ -61,8 +82,11 @@ def refine_polar_coverage(polar: TabulatedAirfoil, *, n_panels: int) -> Tabulate
     if not before.any() and not polar.has_gaps:
         return polar
 
-    source = Ventorum2DPolarSource(cache=polar.provider._cache, n_panels=count)
-    fine = source.polar(alphas_deg=polar.requested_deg, **polar.inputs)
+    provider = polar.provider
+    source = Ventorum2DPolarSource(cache=provider._cache, n_panels=count, ncrit=provider._ncrit,
+                                   xtr=provider._xtr, backend=provider._backend)
+    inputs = dict(polar.inputs, section=_finer_section(polar.inputs["section"], provider._n_panels))
+    fine = source.polar(alphas_deg=polar.requested_deg, **inputs)
     if len(fine.alpha) <= len(polar.alpha) or not np.isin(polar.alpha, fine.alpha).all():
         return polar
     _validate_polar_data(fine, "Refined section", min_points=2)

@@ -7,6 +7,7 @@ import pytest
 
 from test_alpha_correction import make_rectangular_wing
 from ventorum.aero import polar_source_v2d as v2d
+from ventorum.airfoil import airfoil
 from ventorum.core.datatypes import FlightCondition, SolverSettings, TabulatedAirfoil
 from ventorum.viscous.alpha_correction import solve_viscous
 from ventorum.viscous.polar_refinement import refine_polar_coverage
@@ -16,12 +17,13 @@ from ventorum.viscous.polar_refinement import refine_polar_coverage
 def sweep(monkeypatch):
     """Record the section inputs and control which angles converge."""
     runs = []
-    state = SimpleNamespace(runs=runs, missing=[-4., -2.], rejected=[], sign=1., shift=0., cd0=0.01)
+    state = SimpleNamespace(runs=runs, shapes=[], missing=[-4., -2.], rejected=[], sign=1., shift=0., cd0=0.01)
 
     def solve(shape, alpha_deg, Re, **options):
         a = np.asarray(alpha_deg)
         n = len(shape.coords) - 1
         runs.append((n, a.copy(), Re, options))
+        state.shapes.append(shape.coords.copy())
         cl = 0.1 * (a + state.sign)
         return SimpleNamespace(
             alpha=a, converged=~np.isin(a, state.missing), Cl=cl, Cl_circulation=cl * 1.01 + state.shift,
@@ -33,9 +35,9 @@ def sweep(monkeypatch):
     return state
 
 
-def _polar():
-    source = v2d.Ventorum2DPolarSource(cache=False, n_panels=60, ncrit=7.)
-    return source.polar("0012", 4e5, [-4., -2., 0., 2., 4.], height=1.5, xtr=(0.6, 0.8))
+def _polar(section="0012", n_panels=60):
+    source = v2d.Ventorum2DPolarSource(cache=False, n_panels=n_panels, ncrit=7.)
+    return source.polar(section, 4e5, [-4., -2., 0., 2., 4.], height=1.5, xtr=(0.6, 0.8))
 
 
 @pytest.mark.parametrize("sign", [1., -1.])
@@ -56,6 +58,7 @@ def test_refine_whole_section_on_one_mesh(sweep, sign):
     np.testing.assert_array_equal(original.Cd_data, before)
     assert fine.provider is not original.provider
     assert fine.can_extend() and fine.provider.describe()["options"]["n_panels"] == 100
+    assert fine.provider.describe()["options"]["ncrit"] == 7.
     assert refine_polar_coverage(fine, n_panels=140) is fine
     assert len(sweep.runs) == 2
 
@@ -171,3 +174,23 @@ def test_require_live_source_and_finer_mesh(sweep):
     with pytest.raises(ValueError, match="two"):
         refine_polar_coverage(_polar(), n_panels=100)
     assert len(sweep.runs) == 2
+
+
+def test_designation_retry_uses_the_analytic_shape(sweep):
+    original = _polar()
+    sweep.missing = []
+    refine_polar_coverage(original, n_panels=100)
+    _polar(n_panels=100)
+    np.testing.assert_array_equal(sweep.shapes[1], sweep.shapes[2])
+    coarse = original.inputs["section"].to_unit_chord().repanel(n_panels=100)
+    assert not np.allclose(sweep.shapes[1], coarse.coords, rtol=0., atol=1e-6)
+
+
+def test_coordinate_retry_repanels_the_same_points(sweep):
+    points = airfoil("0012", n_points=61).coords * 2.
+    original = _polar(points)
+    sweep.missing = []
+    refine_polar_coverage(original, n_panels=100)
+    _polar(points, n_panels=100)
+    np.testing.assert_array_equal(sweep.shapes[1], sweep.shapes[2])
+    assert len(sweep.shapes[1]) == 101
