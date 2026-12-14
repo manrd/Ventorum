@@ -12,6 +12,7 @@ from ventorum import gpu
 from ventorum.aero.system import GroundPlane
 from ventorum.agent import call_tool, get_tool_schemas, handle_message
 from ventorum.agent.response import compact_trust, trust_payload
+from ventorum.agent.tools import _stability_trust
 from ventorum.core.errors import ValidityError
 from ventorum.core.trust import (
     _evaluate_aerodynamic_trust_batch,
@@ -21,10 +22,12 @@ from ventorum.core.trust import (
     uncertainty_bands,
 )
 from ventorum.solvers.factory import make_solver
+from ventorum.unsteady.derivatives import _build_unsteady_trust
+from ventorum.unsteady.response import _pack_trust
 from ventorum.viscous.alpha_correction import solve_viscous
 
 
-_GAPS = (0.20, 0.12, 0.08)
+_GAPS = (0.20, 0.12, 0.10, 0.08)
 _PATHS = ("vlm", "morino", "pressure", "viscous_vlm", "viscous_panel3d",
           "viscous_pressure", "moment_only")
 _LOADS = dict(CL=0.5, CDi=0.012, CD_total=0.02)
@@ -252,6 +255,8 @@ def test_agent_json_and_mcp(name, height):
     direct, mcp = _agent_and_mcp(name, args)
     trust = direct["trust"]
     assert trust["drag_rating"] == (trust["rating"] if height is None else "UNRELIABLE")
+    # The summary names the drag rating only when it is lower than the overall rating.
+    assert ("drag UNRELIABLE" in direct["executive_summary"]) == (trust["drag_rating"] != trust["rating"])
     assert mcp["trust"] == trust
 
 
@@ -272,3 +277,31 @@ def test_agent_drag_rows():
     for result in _agent_and_mcp("ventorum_batch_evaluate", dict(
             candidates=[{"wing": wing}], settings=settings, flight_condition=flight, n_jobs=1)):
         assert result["rankings"][0]["drag_rating"] == "UNRELIABLE"
+
+
+def test_unsteady_cap_keeps_drag_bands_and_field():
+    """A Mach cap on the unsteady trust keeps the zero-score drag bands."""
+    base = evaluate_aerodynamic_trust(AR=8.0, te_clearance=0.08, **_LOADS)
+    totals = SimpleNamespace(**_LOADS)
+    trust, _ = _build_unsteady_trust(
+        base, n_chord=16, dx_te_ratio=np.ones(1), k_values=np.zeros(1), wake_chords=50.0,
+        base_totals=totals, peak_local_mach=0.5)
+    assert trust.score < base.score
+    assert trust.drag_rating == "UNRELIABLE"
+    cl, _, _ = uncertainty_bands(**_LOADS, score=trust.score)
+    _, cdi, ld = uncertainty_bands(**_LOADS, score=0.0)
+    assert (trust.uncertainty_CL, trust.uncertainty_CDi, trust.uncertainty_LD) == (cl, cdi, ld)
+    assert _pack_trust(trust)["drag_rating"] == "UNRELIABLE"
+
+
+def test_stability_payload_gives_lowest_drag_rating():
+    """A perturbed case with a drag limit sets the drag rating of the payload."""
+    free = evaluate_aerodynamic_trust(AR=8.0, **_LOADS)
+    near = evaluate_aerodynamic_trust(AR=8.0, te_clearance=0.08, **_LOADS)
+    assert near.score == free.score
+    totals = {k: SimpleNamespace(trust=near if k == "a-" else free, CY_farfield=None)
+              for k in ("base", "a+", "a-", "b+", "b-")}
+    cases = {"a+": (0.5, 0.0), "a-": (-0.5, 0.0), "b+": (0.0, 1.0), "b-": (0.0, -1.0)}
+    payload = _stability_trust(totals, cases, 0.0, np.radians(1.0))
+    assert payload["rating"] == free.rating
+    assert payload["drag_rating"] == "UNRELIABLE"

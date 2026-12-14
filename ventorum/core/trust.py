@@ -935,8 +935,8 @@ def trailing_edge_clearance(lattice: VortexLattice | None, ground: GroundPlane |
         return None
     h_l = ground.height(lattice.te_left)
     h_r = ground.height(lattice.te_right)
-    # A deflected control can give two positions at the same span station.
-    # Keep both shedding points and use the chord at each end of the strip.
+    # Divide the height of each strip end by the chord at that end. A strip
+    # mean chord gives a wrong local ratio at a tapered tip.
     if getattr(lattice, "surfaces", None):
         return min(
             float(np.min(height[s.strips] / np.maximum(chord, 1e-300)))

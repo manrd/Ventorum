@@ -699,7 +699,8 @@ def wing_analysis(
     )
     if res.totals.trust is not None:
         t = res.totals.trust
-        summary += f" Trust {t.score:.2f} ({t.rating}), {len(t.warnings)} warning(s)."
+        drag = f", drag {t.drag_rating}" if t.drag_rating != t.rating else ""
+        summary += f" Trust {t.score:.2f} ({t.rating}{drag}), {len(t.warnings)} warning(s)."
 
     out: dict[str, Any] = {
         "status": "success",
@@ -1050,7 +1051,8 @@ def panel_analysis(
     )
     if res.totals.trust is not None:
         t = res.totals.trust
-        summary += f" Trust {t.score:.2f} ({t.rating}), {len(t.warnings)} warning(s)."
+        drag = f", drag {t.drag_rating}" if t.drag_rating != t.rating else ""
+        summary += f" Trust {t.score:.2f} ({t.rating}{drag}), {len(t.warnings)} warning(s)."
 
     out: dict[str, Any] = {
         "status": "success",
@@ -1905,7 +1907,8 @@ def _stability_trust(t: dict[str, Any], cases: dict[str, tuple[float, float]], C
     """Return the trust payload of a stability calculation from all its cases.
 
     The payload is the one of the case with the lowest score (the base case
-    when the scores are equal). Its warnings are the warnings of every case:
+    when the scores are equal). Its ``drag_rating`` is the lowest drag rating
+    of all the cases. Its warnings are the warnings of every case:
     a warning of a perturbed case that the base case does not have gets the
     name and the angles of the case. A last warning compares CY_beta with the
     CY_beta of the Trefftz plane by the near/far rule of the trust score
@@ -1935,6 +1938,8 @@ def _stability_trust(t: dict[str, Any], cases: dict[str, tuple[float, float]], C
         return trust_payload(None)
     worst = min(trusts, key=lambda k: (trusts[k].score, k != "base"))
     payload = trust_payload(trusts[worst])
+    # A perturbed case can have a lower drag rating than the case with the lowest score.
+    payload["drag_rating"] = min((tr.drag_rating for tr in trusts.values()), key=_RATING_ORDER.get)
     warnings_out = list(trusts["base"].warnings)
     for k, tr in trusts.items():
         if k == "base":

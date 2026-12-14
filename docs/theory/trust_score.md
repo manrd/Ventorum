@@ -152,7 +152,7 @@ use the overall score.
 
 The limit is a conservative use rule. The gap scale follows
 K. V. Rozhdestvensky, *Aerodynamics of a Lifting System in Extreme Ground
-Effect* (2000), chapters 2 to 4. Neither threshold guarantees accuracy
+Effect* (2000), chapters 2 to 4 (chapter range to be checked). Neither threshold guarantees accuracy
 at larger gaps.
 
 ## Saw-tooth rule
