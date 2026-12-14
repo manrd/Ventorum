@@ -91,6 +91,15 @@ a minor version can change a public interface.
   GMRES with the previous factors after a control or ground change. Float32
   solves use float64 residual refinement; a missed refinement floor caps the
   trust rating. A CPU fallback records its reason.
+- The lattice time march accepts section polars and an optional
+  Goman-Khrabrov dynamic stall model (one attachment state per strip,
+  Goman and Khrabrov 1994, with the Leishman and Beddoes static inversion):
+  `time_response`, `time_response_batch`, `indicial_response`,
+  `free_flight`, `free_flight_batch` and the agent tools take `polars` and
+  `dynamic_stall`. The strip correction is solved by Newton at each step on
+  the CPU and the GPU; without these inputs the results do not change.
+  Trust warnings report stalled strips, the peak dynamic lift excess, the
+  uncalibrated constants and the use of free-air constants near the ground.
 - The viscous coupling (V1) runs its influence solves on the GPU for the
   vortex lattice, the linear lifting line and the 3D panel coupling, with the
   automatic device choice. The strip iteration and the polar reads stay on the

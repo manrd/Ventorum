@@ -717,6 +717,7 @@ def _build_unsteady_trust(
     force_cl: np.ndarray | None = None,
     alpha_eff: np.ndarray | None = None,
     airfoils: Sequence | None = None,
+    viscous: bool = False,
     base_totals: Any = None,
     lattice: Any = None,
     peak_local_mach: float = 0.0,
@@ -728,8 +729,9 @@ def _build_unsteady_trust(
     normal coefficient ``strip_cl`` [-] for stall. Use the nominal force coefficient
     ``force_cl`` [-] only for a note. Both and the equivalent angle
     ``alpha_eff`` [rad] have one row per time and one column per
-    strip. ``airfoils`` holds the section polar of each strip. A caller
-    without a time history retains the mean-state trust. With ``lattice``,
+    strip. ``airfoils`` holds the section polar of each strip. With
+    ``viscous=True``, use the corrected angle and the initial polar limits.
+    A caller without a time history retains the mean-state trust. With ``lattice``,
     omit the strips beside its unresolved open slits from the history check.
     Keep the stored loads and all mean-state trust penalties.
     ``peak_local_mach`` [-] and ``peak_local_mach_time`` [s] identify the
@@ -738,6 +740,10 @@ def _build_unsteady_trust(
     """
     trust_notes: list[str] = []
     trust_copy = copy.deepcopy(base_trust) if base_trust is not None else None
+    if viscous and trust_copy is not None:
+        label = "Uncorrected steady reference. "
+        trust_copy.warnings = [label + msg for msg in trust_copy.warnings]
+        trust_copy.recommendations = [label + msg for msg in trust_copy.recommendations]
 
     if int(n_chord) < MIN_UNSTEADY_N_CHORD:
         warn_msg = (
@@ -790,6 +796,8 @@ def _build_unsteady_trust(
         )
 
         history_notes: list[str] = []
+        if viscous:
+            history_notes.append("The history stall penalty uses the initial strip polar limits.")
         if strip_cl is None or np.size(strip_cl) == 0:
             history_notes.append("The history was not checked for section stall: no stored strip loads.")
         else:
@@ -821,15 +829,14 @@ def _build_unsteady_trust(
             for index, cl in enumerate(strip_cl):
                 if not np.any(keep):
                     break
-                # The public builders supply the same linear effective-angle
-                # reconstruction as the steady loads, before normalisation.
+                # Use the strip angle before any indicial normalisation.
                 ae = np.zeros_like(cl) if alpha_eff is None else alpha_eff[index]
                 cl, ae = cl[keep], ae[keep]
                 polar = polar_stats(limits, cl, ae)
                 peak_cl = float(np.max(np.abs(cl)))
                 peak_angle = float(np.degrees(np.max(np.abs(ae))))
                 penalty, messages, advice = _section_stall_outcome(
-                    peak_cl, peak_angle, linear_model=True, polar=polar,
+                    peak_cl, peak_angle, linear_model=not viscous, polar=polar, viscous=viscous,
                 )
                 # Equal penalties can occur above the cap. Name the peak
                 # load in that case, not the first time that reaches the cap.
@@ -854,7 +861,7 @@ def _build_unsteady_trust(
                     peak = extreme(force_cl, axis=0)[keep]
                     stats = polar_stats(limits, peak, np.zeros_like(peak))
                     penalty, _, _ = _section_stall_outcome(
-                        float(np.max(np.abs(peak))), 0.0, linear_model=True, polar=stats,
+                        float(np.max(np.abs(peak))), 0.0, linear_model=not viscous, polar=stats, viscous=viscous,
                     )
                     if penalty >= 0.5:
                         history_notes.append(

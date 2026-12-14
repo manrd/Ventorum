@@ -45,6 +45,17 @@ separate wake and uses the same CPU thread plan as a lattice batch.
 
 The inertial frame is the mean-flight frame. It translates at the constant mean flight velocity of `condition`. Its x axis is aft along the mean flight path, its z axis is up (along the lift direction in free air, along the ground normal in ground effect), and its y axis is to the right. Gravity acts along -z. The pose is the displacement of `ref_point` and the 3-2-1 Euler rotation about it, with AVL signs: roll > 0 right wing down, pitch > 0 nose up, yaw > 0 nose right. A positive control deflection moves the trailing edge down.
 
+### Use section stall data
+
+For the lattice, pass [the same polar and separation inputs](how_to_time_response.md#couple-a-polar-to-the-wake)
+to `free_flight` or `free_flight_batch`. Use `initial_wake="steady"`
+for both the trim probe and the flight. This sets the mean circulation
+and the attachment state from the static polar. Each trial of a flight
+step starts from the same saved wake and strip state. Only the final
+trial advances the history. With an impulsive start the reported steady
+imbalance excludes the strip correction. Check both the strip warnings
+and the flight residuals before you use a result near stall.
+
 ## Trim the mean state
 
 The march starts impulsively: there is no wake at t = 0, and the starting wake forms over the first chord lengths of travel. The load at t = 0 is therefore not the steady load.

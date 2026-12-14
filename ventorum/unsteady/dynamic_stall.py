@@ -1,0 +1,361 @@
+"""Implicit section matching for the prescribed-wake lattice.
+
+Use the single attachment state of M. Goman and A. Khrabrov (1994),
+Journal of Aircraft 31(5), 1109-1115. Use the Kirchhoff relation of
+J. G. Leishman and T. S. Beddoes (1989), Journal of the American
+Helicopter Society 34(3), 3-17. The lattice already supplies the wake
+lag and the apparent mass. Only the change due to separation goes into
+the section law. The two modes follow R. Mukherjee and A. Gopalarathnam
+(2006) and the steady V1 section moment correction of Stadlberger (2016).
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, replace
+from numbers import Real
+
+import numpy as np
+from scipy import linalg as sl
+
+from ventorum.aero.system import GroundPlane
+from ventorum.core.datatypes import LinearAirfoil, TabulatedAirfoil
+from ventorum.core.errors import InputError
+from ventorum.viscous._strip_reads import gap_flags, read_strips, resolve_strips
+from ventorum.viscous.alpha_correction import (
+    _chord_position,
+    _clean_section_points,
+    _GROUND_LIFT_NOTE,
+    _StripPolars,
+)
+
+
+#: Start of the warning for a strip solve that did not converge. The
+#: result builders apply the numerical trust penalty when they find it.
+NOT_CONVERGED_NOTE = "The strip Newton solve did not converge."
+
+
+@dataclass(frozen=True, slots=True)
+class GomanKhrabrov:
+    """Set the Goman and Khrabrov (1994) separation lag.
+
+    Parameters
+    ----------
+    tau1, tau2 : float
+        Relaxation time and stall delay in units of c/(2 V) [-]. Use the
+        local chord c [m] and onset speed V [m/s]. The NACA 0015 ramp
+        values of Goman and Khrabrov (1994, p. 1111) are 0.52 and 4.5
+        in units of c/V. Set both to zero for the static polar.
+    """
+
+    tau1: float = 1.04
+    tau2: float = 9.0
+
+    def __post_init__(self) -> None:
+        for name in ("tau1", "tau2"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value) or value < 0:
+                raise InputError(f"{name} must be a finite nonnegative number in units of c/(2 V).")
+
+
+# Gauss-Legendre nodes and weights on the unit interval.
+_NODES, _WEIGHTS = np.polynomial.legendre.leggauss(4)
+_RULE = tuple(zip(0.5 * (1 + _NODES), 0.5 * _WEIGHTS, strict=True))
+
+
+def _integrate(previous, ratio, forcing, xp):
+    """Advance attachment [-] over dt/tau1 [-] with the exponential kernel.
+
+    Integrate in the cumulative weight of the exponential. This gives
+    the exact step response and keeps positive weights for a stiff lag.
+    The forcing takes a fraction of the time step in [0, 1].
+    """
+    weight = -xp.expm1(-ratio)
+    mean = 0.0
+    for node, w in _RULE:
+        fraction = 1 + xp.log1p(-node * weight) / ratio
+        mean = mean + w * forcing(fraction)
+    return previous + weight * (mean - previous)
+
+
+def _kirchhoff(cl, slope, linear, a0, xp):
+    """Invert the static lift law. Return X [-] and dX/dalpha [1/rad]."""
+    valid = xp.abs(linear) > 1e-12
+    denom = xp.where(valid, linear, xp.ones_like(linear))
+    ratio = xp.where(valid, cl / denom, xp.ones_like(linear))
+    root = xp.sqrt(xp.clip(ratio, 0.25, 1.0))
+    x = (2 * root - 1)**2
+    derivative = 2 * (2 * root - 1) / root * (slope - ratio * a0) / denom
+    return x, xp.where((ratio > 0.25) & (ratio < 1), derivative, xp.zeros_like(x))
+
+
+def _factor(x, derivative, xp):
+    """Return the Kirchhoff lift factor [-] and its slope [1/rad]."""
+    root = xp.sqrt(xp.clip(x, 0.0, 1.0))
+    return 0.25 * (1 + root)**2, 0.25 * (1 + root) * derivative / xp.clip(root, 1e-15, None)
+
+
+def _dynamic_target(data, alpha, cl, slope, previous, model, ds, rate, xp):
+    """Evaluate the trial state from the last accepted step, without changing it."""
+    a0, zero = data["polar_slope"], data["polar_zero"]
+    linear = a0 * (alpha - zero)
+    static, d_static = _kirchhoff(cl, slope, linear, a0, xp)
+    if previous is None or model is None or (model.tau1 == 0 and model.tau2 == 0):
+        return cl, slope, static, alpha
+    delayed = alpha - (model.tau2 / ds) * rate
+
+    def forcing(fraction):
+        angle = previous[2] + fraction * (delayed - previous[2])
+        lift, m = read_strips(data, angle, xp)[:2]
+        state, derivative = _kirchhoff(lift, m, a0 * (angle - zero), a0, xp)
+        return xp.stack((state, fraction * derivative))
+
+    if model.tau1 == 0:
+        x, dx = forcing(1.0)
+    else:
+        old = xp.stack((previous[1], xp.zeros_like(alpha)))
+        x, dx = _integrate(old, ds / model.tau1, forcing, xp)
+    # Keep the tabulated value even if the static ratio needed clipping.
+    f, df = _factor(x, dx, xp)
+    f0, df0 = _factor(static, d_static, xp)
+    return cl + linear * (f - f0), slope + a0 * (f - f0) + linear * (df - df0), x, delayed
+
+
+def _match(data, base, response, previous, model, ds, rate, xp):
+    """Match circulation lift and, with two modes, the 2D pitch couple.
+
+    The affine response maps strip turns [rad] to Cl [-]. Derivatives
+    include the dependence of the new separation state on the trial
+    angle. The accepted state is immutable during the line search.
+    """
+    n = len(base)
+    two = response.shape[1] == 2 * n
+    a = data["a_sec"]
+    zero, cm_cl, turn = data["section_moment"].T
+    identity = xp.diag(xp.ones_like(a))
+    incidence = identity
+    if two:
+        incidence = xp.hstack((identity, xp.diag(data["mode2_shift"])))
+        moment_response = cm_cl[:, None] * response
+        moment_response[:, n:] += xp.diag(turn)
+    d_alpha = response / a[:, None] + incidence
+
+    def evaluate(delta):
+        cl = base + response @ delta
+        alpha = data["alpha0"] + cl / a + incidence @ delta
+        polar, m, cd, cm, dcm, stalled, outside = read_strips(data, alpha, xp)
+        lift, slope, x, delayed = _dynamic_target(data, alpha, polar, m, previous, model, ds, rate, xp)
+        residual = cl - (lift - data["cl_offset"])
+        jac = response - slope[:, None] * d_alpha
+        couple = cm + data["cm_offset"] - (zero + cm_cl * cl)
+        if two:
+            residual = xp.hstack((residual, turn * delta[n:] - couple))
+            jac = xp.vstack((jac, moment_response - dcm[:, None] * d_alpha))
+            couple = xp.zeros_like(cm)
+        else:
+            couple = xp.where(data["has_cm"], couple, xp.zeros_like(cm))
+        return residual, jac, (alpha, x, delayed, cd, couple, stalled, outside, lift - polar)
+
+    def newton(delta):
+        residual, jac, result = evaluate(delta)
+        forward_only = False
+        for _ in range(50):
+            if float(xp.abs(residual).max()) < 1e-12:
+                break
+            try:
+                step = xp.linalg.solve(jac, -residual)
+            except xp.linalg.LinAlgError:
+                break
+            cost = residual @ residual
+            weight = 1.0
+            while weight >= 1 / 1024:
+                trial = delta + weight * step
+                limited = forward_only
+                if two:
+                    turn_size = xp.abs(trial[:n]) + 0.5 * xp.abs(trial[n:])
+                    limited = limited or bool((turn_size > math.pi).any())
+                    if limited:
+                        scale = xp.clip(turn_size / (0.5 * math.pi), 1.0, None)
+                        trial = trial / xp.hstack((scale, scale))
+                r, j, values = evaluate(trial)
+                if bool(r @ r <= (1 - 1e-4 * weight) * cost):
+                    delta, residual, jac, result = trial, r, j, values
+                    forward_only = limited
+                    break
+                weight *= 0.5
+            else:
+                break
+        return delta, result, xp.abs(residual)
+
+    start = xp.zeros_like(incidence[0]) if previous is None else previous[0]
+    if len(start) != response.shape[1]:
+        start = xp.hstack((start[:n], xp.zeros_like(base))) if two else start[:n]
+    delta, result, residual = newton(start)
+    if float(residual.max()) >= 1e-12:
+        # A line search can stop at a nonzero local minimum on one side
+        # of a sharp polar peak. Reflect the affected trial angles across
+        # the nearest knot. Use the local sensitivity for the restart only.
+        alpha = result[0]
+        knots = data["starts"]
+        index = xp.abs(knots - alpha[:, None]).argmin(1)
+        shift = knots[data["rows"], index] - alpha
+        active = (residual[:n] >= 0.5 * residual.max()) & xp.isfinite(data["lo"])
+        sensitivity = xp.diag(d_alpha[:, :n])
+        active = active & (xp.abs(sensitivity) > 1e-12)
+        seed = delta.copy() if xp is np else delta.clone()
+        seed[:n] += 2 * xp.where(active, shift, xp.zeros_like(shift)) / xp.where(active, sensitivity, xp.ones_like(shift))
+        other, values, errors = newton(seed)
+        if float(errors.max()) < float(residual.max()):
+            delta, result, residual = other, values, errors
+    return delta, result, residual.max()
+
+
+class _StripCoupling:
+    """Cache the strip response and the V1 reads for one time march."""
+
+    def __init__(self, march, aircraft, polars, model):
+        self.model = model
+        self.resolver = _StripPolars(polars, aircraft)
+        entries = polars.values() if isinstance(polars, dict) else [polars]
+        self.use_speed = any(not isinstance(p, (LinearAirfoil, TabulatedAirfoil)) for p in entries)
+        self.key = None
+        self.keys = ()
+        self.cpu = {}
+        self.diagnostics = np.zeros((march.n_steps + 1, 5))
+        self.notes = []
+        lattice = march.lattice
+        panels = np.arange(lattice.n_panels)
+        cp = _clean_section_points(lattice)[2]
+        self.shape = _chord_position(lattice, panels, cp, at_control=True) - 0.5
+
+    def _data(self, march, velocity, rotation, reference, store, upload):
+        """Update the section reads only when the polar inputs change."""
+        lattice = march.lattice
+        ground = march.ground
+        if ground is not None:
+            normal = ground.normal if rotation is None else ground.normal @ rotation
+            offset = ground.offset - ground.normal @ reference + normal @ march.rp
+            ground = GroundPlane(normal, offset)
+        dd = march.prev_dd
+        if dd is None and march.ctrl_rig is not None:
+            dd = march.ctrl_rig.dd_edges[0]
+        key = (
+            None if dd is None else dd[:, 2].tobytes(),
+            None if ground is None else (ground.normal.tobytes(), ground.offset),
+            velocity.tobytes() if self.use_speed else None,
+        )
+        if self.key != key or "polar_data" not in store:
+            if dd is not None:
+                field = lattice.geom_cache["flap_field"]
+                moved = dict(field, strip_angle=field["strip_angle"] + dd[:, 2])
+                lattice = replace(lattice, normal_bc=march.normal_bc_b, geom_cache=dict(lattice.geom_cache, flap_field=moved))
+            data = resolve_strips(
+                self.resolver, lattice, march.condition, ground, velocity,
+                references=march.viscous_airfoils if march.step == 0 else None,
+            )
+            self.two = lattice.n_chord > 1 and bool(data["has_cm"].all())
+            notes = [self.resolver.fallback_note(lattice, np.arange(lattice.n_strips)), self.resolver.steep_note()]
+            if np.any(data["uses_height"] & ~data["use_circ"]):
+                notes.append(_GROUND_LIFT_NOTE)
+            for note in notes:
+                if note and note not in self.notes:
+                    self.notes.append(note)
+            self.keys = tuple(data)
+            store["polar_data"] = tuple(upload(array) for array in data.values())
+            self.key = key
+        return dict(zip(self.keys, store["polar_data"], strict=True))
+
+    def _response(self, march, lu, store, upload, xp):
+        """Factor each onset turn into chord and normal components.
+
+        Reuse both basis responses when only the onset velocity changes.
+        The LU object changes with the controls or the ground images.
+        """
+        if store.get("strip_lu") is not lu[0] or store.get("two_modes") != self.two:
+            lattice = march.lattice
+            strips = lattice.panel_strip
+            normal = march.normal_bc_b
+            columns = np.eye(lattice.n_strips)[strips]
+            rhs = []
+            for vec in (lattice.normal, lattice.chord_dir):
+                block = np.sum(normal * vec[strips], axis=1)[:, None] * columns
+                if self.two:
+                    block = np.hstack((block, self.shape[:, None] * block))
+                rhs.append(block)
+            basis = upload(np.hstack(rhs))
+            change = sl.lu_solve(lu, basis) if xp is np else xp.linalg.lu_solve(*lu, basis)
+            store["strip_basis"] = change
+            store["strip_lu"] = lu[0]
+            store["two_modes"] = self.two
+        return store["strip_basis"]
+
+    def correct(self, march, gamma, lu, onset, speed, rotation, reference, kinematic, *, steady=False):
+        """Return corrected bound strengths [m^2/s] before the load and wake updates."""
+        if march._gpu_state is None:
+            xp, store, upload = np, self.cpu, np.asarray
+        else:
+            import torch
+
+            xp, store = torch, march._gpu_state.tensors
+
+            def upload(array):
+                return torch.as_tensor(array, device=gamma.device)
+
+        data = self._data(march, speed, rotation, reference, store, upload)
+        basis = self._response(march, lu, store, upload, xp)
+        n = march.n_strips
+        size = basis.shape[1] // 2
+        body = onset if rotation is None else onset @ rotation
+        chordwise = np.sum(body * march.lattice.chord_dir, axis=1)
+        normal = np.sum(body * march.lattice.normal, axis=1)
+        components = upload(np.tile(np.stack((chordwise, normal)), (1, size // n)))
+        change = basis[:, :size] * components[0] - basis[:, size:] * components[1]
+        length = march.lattice.chord
+        speed = np.maximum(speed, 1e-12)
+        scale = upload(2 / (speed * length))
+        ds = upload(2 * speed * march.dt / length)
+        te = slice(march.n_chord - 1, None, march.n_chord)
+        previous = None if march.step == 0 else store.get("viscous")
+        current = upload(kinematic)
+        rate = xp.zeros_like(current)
+        if previous is not None:
+            rate = current - previous[3]
+            if march.step >= 2:
+                rate = 1.5 * rate - 0.5 * (previous[3] - previous[4])
+        delta, result, error = _match(
+            data, scale * gamma[te], scale[:, None] * change[te], previous, self.model, ds, rate, xp,
+        )
+        alpha, x, delayed, cd, cm, stalled, outside, overshoot = result
+        store["viscous"] = (delta, x, delayed, current, current if previous is None else previous[3])
+        if not steady:
+            outside = outside | (delayed < data["lo"]) | (delayed > data["hi"])
+            gaps = gap_flags(data, alpha, xp) | gap_flags(data, delayed, xp)
+            summary = xp.stack((stalled.sum(), overshoot.max(), outside.sum(), gaps.sum(), error))
+            # The existing section forces and the trust history use host arrays.
+            output = xp.hstack((alpha, cd, cm, summary))
+            if xp is not np:
+                output = output.cpu().numpy()
+            march.viscous_alpha[march.step] = output[:n]
+            self.cd, self.cm = output[n:2*n], output[2*n:3*n]
+            self.diagnostics[march.step] = output[3*n:]
+        return gamma + change @ delta
+
+    def report(self, last, ground, gpu):
+        """Summarise only the accepted history through the last valid step."""
+        stalled, peak, outside, gaps, error = self.diagnostics[:last + 1].max(axis=0)
+        notes = [*self.notes, f"At most {int(stalled)} stalled strips at one step."]
+        if self.model is not None:
+            notes.append(f"Goman-Khrabrov peak dynamic overshoot in section Cl is {peak:.6g}. "
+                         "The time constants are uncalibrated for this case.")
+            if ground:
+                notes.append("Ground effect uses free-air dynamic stall constants. Their ground dependence is unknown.")
+        if outside:
+            notes.append(f"At most {int(outside)} strips read outside the polar table. The lookup clamps to its limits.")
+        if gaps:
+            notes.append(f"At most {int(gaps)} strips read across a gap in the polar.")
+        if error >= 1e-12:
+            notes.append(f"{NOT_CONVERGED_NOTE} Peak residual is {error:.6g}.")
+        if gpu:
+            notes.append("The GPU solves the strip equations. The CPU resolves polar inputs and assembles "
+                         "section loads because the V1 resolver and the quarter-chord loads use host arrays.")
+        return notes
