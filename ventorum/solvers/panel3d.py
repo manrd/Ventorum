@@ -2156,6 +2156,10 @@ class PanelMethodSolver(BaseSolver):
         )
         t0 = time.perf_counter()
         solver_class = PanelSolver
+        if coupling is not None and not coupling.moment_only and backend == "gpu":
+            from ventorum.gpu.viscous_panel import ViscousPanelSolver
+
+            solver_class = ViscousPanelSolver
         # The far-field ratio and the wake panel count are the solver
         # defaults. They are in the cache key, so a cached solver never
         # serves a solve with other values.
@@ -2405,6 +2409,12 @@ class PanelMethodSolver(BaseSolver):
                     "fallbacks": copy.deepcopy(cfg.fallbacks),
                 })
                 if coupling is not None:
+                    if precision == "float32":
+                        if coupling.moment_only:
+                            residual = float(np.max(list(cfg.float64_residuals.values())))
+                        else:
+                            residual = cfg.refinement_residual
+                        result.details["dispatch"]["refinement_residual"] = residual
                     # The coupling indexes its state by the input condition.
                     # Keep the result's own copy after the lookup and load update.
                     snapshot = result.condition

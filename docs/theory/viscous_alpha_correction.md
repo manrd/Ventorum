@@ -624,7 +624,56 @@ converged iteration can still have a coverage penalty.
 
 ## Hardware
 
-The coupling runs on the CPU. A GPU path is planned for a later version.
+With [GPU execution](../user/how_to_gpu.md#viscous-coupling-v1), the
+device assembles the influence matrix and solves the onset and strip
+right-hand sides. The strip Newton iteration, section polar reads and
+polar extension stay on the CPU. A new polar read uses the same wing
+response. The moment-only option uses the inviscid panel solve and
+applies the section couple on the CPU.
+
+The GPU uses the selected precision for LU factorization. In float32,
+the solver forms the residual $r=b-Ax$ in float64, solves for a correction
+with the same float32 factors and updates $x$ in float64
+([E. Carson and N. J. Higham, 2018, Algorithm 1.1](https://doi.org/10.1137/17M1140819)).
+The lattice uses the matrix from its vortex kernels. The panel method
+evaluates the original float64 influences in blocks of rows.
+
+For float32, `details["dispatch"]["refinement_residual"]` gives the
+largest relative residual $\|b-Ax\|/\|b\|$ of the checked columns, and
+`details["dispatch"]["refinement_floor"]` gives the floor of the method.
+Refinement with a float32 LU and float64 residuals converges when
+$\kappa(A)\,u_{32}$ is well below 1, where $\kappa(A)$ is the condition
+number of the system and $u_{32}\approx 6\times10^{-8}$ is the unit
+round-off of float32. Each step then reduces the error by a factor of
+about $\kappa(A)\,u_{32}$, until the residual reaches the float64
+round-off level of the stored solution (Carson and Higham, 2018). The
+floors are design constants and regression bounds:
+
+| Path | Floor of the relative residual |
+| --- | --- |
+| Vortex lattice and linear lifting line | $10^{-12}$ |
+| 3D panel coupling (strip and wake columns) | $10^{-8}$ |
+| 3D panel, `"moment_only"` | $10^{-4}$ |
+
+The floors leave a wide margin over the refined residuals that the GPU
+tests measure. Without refinement, the float32 residual is above the
+floors of the lattice and of the panel coupling. The tests
+`test_batch_lu_and_responses`, `test_ground_flap_rates`,
+`test_auto_gpu_and_live_extension` and
+`test_lattice_refinement_reaches_its_floor` in
+`tests/test_viscous_gpu.py` assert that each float32 solve reaches the
+floor of its method.
+
+The moment-only option checks the unit solutions of the inviscid panel
+solver. That solver rounds the refined solution to float32, so the option
+keeps the float32 residual limit of the inviscid panel solve. A residual
+above the floor shows that refinement did not converge, for example
+because $\kappa(A)\,u_{32}$ is near 1. The result then gets a trust
+warning and the rating is at most MODERATE. A residual above $10^{-3}$, or
+a nonfinite residual, makes the rating UNRELIABLE. The factor
+`float32_refinement` of the trust score records the score change. This
+check concerns the linear solve. It cannot bound the error in the loads or
+establish convergence of the strip iteration.
 
 ## Thick-surface panel coupling
 
@@ -1031,7 +1080,7 @@ can change lift, as in [M. Drela and M. B. Giles (1987)](https://doi.org/10.2514
 
 ### Supported execution
 
-NumPy and Numba CPU backends are supported. A GPU request raises an error.
+Both Kutta conditions support the NumPy and Numba CPU backends and the GPU.
 In ground effect with one-variable decambering, `auto` selects one direct LU per configuration and
 records this choice in the dispatch report. An explicit `krylov` request
 raises an error because that mode does not supply the required direct

@@ -528,7 +528,10 @@ def test_profile_drag_and_moment():
         result.details["panel_result"].Cm + np.dot(area, correction) / 8 + profile_cm)
 
 
-def test_gpu_request_refused():
+def test_gpu_request_refused(monkeypatch):
+    from ventorum import gpu
+
+    monkeypatch.setattr(gpu, "available", lambda: False)
     with pytest.raises(ValueError, match="CPU.*GPU|GPU.*CPU"):
         _solve(settings=_settings(panel_backend="gpu"))
 

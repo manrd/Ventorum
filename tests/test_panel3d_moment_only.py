@@ -228,11 +228,14 @@ def test_panel_default_keeps_one_variable_bits():
     assert np.array_equal(default.spanwise[0].Cm_section, explicit.spanwise[0].Cm_section)
 
 
-def test_moment_only_uses_panel_coupling_backends():
+def test_moment_only_uses_panel_coupling_backends(monkeypatch):
+    from ventorum import gpu
+
     ac, cond, settings = _case()
     for model in ("llt", "vlm"):
         with pytest.raises(ValueError, match="panel3d"):
             solve_viscous(ac, cond, settings, LinearAirfoil(), model=model, decambering="moment_only")
+    monkeypatch.setattr(gpu, "available", lambda: False)
     with pytest.raises(ValueError, match="CPU.*GPU"):
         _correct(ac, cond, replace(settings, panel_backend="gpu"), LinearAirfoil())
 

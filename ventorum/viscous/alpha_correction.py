@@ -170,6 +170,9 @@ from ventorum.core.datatypes import (
 )
 from ventorum.core.errors import InputError
 from ventorum.core.trust import (
+    FLOAT32_RESIDUAL_WARNING,
+    REFINEMENT_RESIDUAL_UNRELIABLE,
+    cap_refinement_trust,
     evaluate_aerodynamic_trust,
     lattice_error_inputs,
     lattice_spanwise_stats,
@@ -194,10 +197,12 @@ from ventorum.geometry.lattice import (
 from ventorum.solvers.core import (
     _assemble_llt_linear,
     _llt_strip_data,
+    _unknown_map,
     assemble_vlm,
 )
 from ventorum.solvers.factory import make_solver
 from ventorum.solvers.lattice_base import (
+    _cpu_dispatch,
     _ground_chord,
     as_aircraft,
     main_surface_strip_count,
@@ -1423,6 +1428,8 @@ class _Factorization:
     matrix: np.ndarray | None = None
     lu: tuple | None = None
     count: int = 0
+    device_matrix: Any = None
+    device_lu: tuple | None = None
 
     def get(self, A: np.ndarray) -> tuple[tuple, bool]:
         """Return the LU factors of *A*; reuse them when *A* did not change."""
@@ -1432,6 +1439,67 @@ class _Factorization:
         self.matrix = A.copy()
         self.count += 1
         return self.lu, True
+
+
+def _device_response(lattice, solver, model, condition, ground, wd, ref_point, use_sym, two_variable,
+                     n_cases, in_ground):
+    """Select the device for this batch and prepare the current lattice system."""
+    from ventorum import gpu
+    from ventorum.gpu import pipeline
+    from ventorum.hardware.profile import active_profile
+    from ventorum.utils.parallel import _local
+
+    n = lattice.n_panels
+    if gpu.get_device() == "auto" and getattr(_local, "worker_threads", None) is not None:
+        use, reason = False, "called inside a CPU worker thread"
+    else:
+        work = pipeline.work_estimate(lattice, n_cases, in_ground)
+        use, reason = gpu.use_gpu(work, solver.name, n_cases, n, return_reason=True)
+    if use:
+        from ventorum.gpu.viscous_lattice import prepare
+
+        precision = gpu.get_precision()
+        umap = _unknown_map(lattice, condition, ground, use_sym)
+        response = prepare(lattice, model, condition, ground, wd, ref_point, umap, precision, two_variable)
+        if response is not None:
+            return response, dict(device="gpu", precision=precision, reason=reason,
+                                  backends=pipeline._backends(solver.name), profile=active_profile() is not None,
+                                  threads=None, workers=None, plan_source=None)
+        reason = "The GPU needs the same number of sources for each unknown."
+        gpu.memory.trim()
+    return None, _cpu_dispatch(n, 1, reason, solver.name)
+
+
+#: Floors of the relative residual [-] after the float32 LU refinement with
+#: float64 residuals. They are design constants and regression bounds with a
+#: wide margin over the refined residuals that the GPU tests measure (see
+#: tests/test_viscous_gpu.py and the theory manual). The moment-only option
+#: uses the unit solutions of the inviscid panel solver. That solver rounds
+#: the refined solution to float32, so the option keeps the float32 limit of
+#: the inviscid panel solve (:data:`ventorum.core.trust.FLOAT32_RESIDUAL_WARNING`).
+REFINEMENT_FLOOR_LATTICE = 1.0e-12
+REFINEMENT_FLOOR_PANEL = 1.0e-8
+
+
+def _record_refinement(result, residual, floor):
+    """Report the largest relative defect [-] of the float32 solves.
+
+    A defect above *floor* [-] gives a trust note and a rating cap (see
+    :func:`ventorum.core.trust.cap_refinement_trust`).
+    """
+    if residual is None:
+        return
+    result.details["dispatch"]["refinement_residual"] = residual
+    result.details["dispatch"]["refinement_floor"] = floor
+    if not np.isfinite(residual) or residual > floor:
+        worst = "MODERATE" if residual <= REFINEMENT_RESIDUAL_UNRELIABLE else "UNRELIABLE"
+        note = (f"The float32 LU refinement missed the relative residual limit of {floor:g} "
+                f"(largest residual {residual:.3g}). The rating is at most {worst}. "
+                "Check the result in float64.")
+        result.details["notes"].append(note)
+        totals = result.totals
+        totals.trust = cap_refinement_trust(totals.trust, residual, floor, totals.CL, totals.CDi, totals.CD_total)
+        totals.trust.warnings.append(note)
 
 
 def _not_converged_note(sol: dict, max_iter: int, tol: float) -> str:
@@ -1674,6 +1742,8 @@ def _solve_condition(
     relaxation: float,
     warned: set[str] | None = None,
     two_variable: bool = False,
+    n_cases: int = 1,
+    in_ground: bool = False,
 ) -> SolverResult:
     """Solve one condition with the alpha-correction coupling."""
     t0 = time.perf_counter()
@@ -1690,14 +1760,20 @@ def _solve_condition(
         use_sym = False
 
     with solve_threads(lattice.n_panels):
-        if model == "vlm":
+        response, dispatch = _device_response(
+            lattice, solver, model, condition, ground, wd, ref_point, use_sym, two_variable, n_cases, in_ground,
+        )
+        if response is not None:
+            umap = response.umap
+        elif model == "vlm":
             # Keep the fixed points. The viscous residual supplies its own
             # incidence correction, so it needs the raw influence matrix.
             raw = dataclasses.replace(lattice, fixed_control_points=False) if lattice.fixed_control_points else lattice
             A, rhs0, umap = assemble_vlm(raw, condition, ground, use_sym, wd, ref_point)
         else:
             A, rhs0, umap, _ = _assemble_llt_linear(lattice, condition, ground, use_sym, wd, ref_point)
-        lu, factorized = fact.get(A)
+        if response is None:
+            lu, factorized = fact.get(A)
         strips = np.flatnonzero(lattice.strip_is_right) if umap.symmetric else np.arange(lattice.n_strips)
         # The correction turns the onset in the section plane of each strip.
         direction = freestream_direction(condition.alpha, condition.beta)
@@ -1722,8 +1798,11 @@ def _solve_condition(
             pc = _clean_section_points(lattice)[2]
             shape = _chord_position(lattice, panels, pc[panels], at_control=True) - 0.5
             B = np.hstack((B, shape[:, None] * B))
-        G = scipy.linalg.lu_solve(lu, B)
-        gamma0 = scipy.linalg.lu_solve(lu, rhs0)
+        if response is None:
+            G = scipy.linalg.lu_solve(lu, B)
+            gamma0 = scipy.linalg.lu_solve(lu, rhs0)
+        else:
+            gamma0, G, factorized = response.solve(B, fact)
 
     n_ind = len(strips)
     unk_strip = lattice.panel_strip[umap.unknown_panels]
@@ -1949,6 +2028,8 @@ def _solve_condition(
         return out
 
     def loads_of(sol: dict):
+        if response is not None:
+            return response.loads(loads_lattice, sol["delta"], full(sol["alpha_v"]), S_ref, b_ref, c_ref)
         gamma_unk = gamma0 + G @ sol["delta"]
         return compute_loads(
             loads_lattice, gamma_unk[umap.panel_column], condition, S_ref, b_ref, c_ref,
@@ -2080,6 +2161,7 @@ def _solve_condition(
             c_ref=float(c_ref),
         )
         res.details = {
+            "dispatch": dict(dispatch),
             "lattice": loads_lattice,
             "loads": loads,
             "ground": ground,
@@ -2107,6 +2189,15 @@ def _solve_condition(
             "viscous_iterations": len(sol["hist"]) - 1,
             "viscous_residual_history": list(sol["hist"]),
         }
+        if response is not None:
+            res.details.update(device="gpu", precision=dispatch["precision"])
+            if response.loads_reason:
+                from ventorum.aero.vortex import _kernel_backends_for
+
+                host = _kernel_backends_for(lattice.n_panels)
+                res.details["dispatch"]["loads_reason"] = response.loads_reason
+                res.details["dispatch"]["backends"].update(loads="cpu", induced=host["induced"], trefftz=host["trefftz"])
+            _record_refinement(res, response.refinement_residual, REFINEMENT_FLOOR_LATTICE)
         if two_variable:
             res.details.update(
                 delta2=full(sol["delta2"]), cm_inviscid=full(sol["cm"]),
@@ -2252,7 +2343,9 @@ def solve_viscous(
     change between conditions (for example ``wake_alignment="body"`` out
     of ground effect). With the default free-stream wake the matrix
     depends on the angle of attack, so a sweep factorizes once per
-    condition. The method runs on the CPU.
+    condition. The device selection of :mod:`ventorum.gpu` applies to
+    the influence solve. The strip iteration and polar reads use the
+    CPU. See ``details["dispatch"]`` for the device and the reason.
 
     On a fixed control point mesh, the viscous coupling uses the same
     points as the steady lattice. The section polar sets the lift law.
@@ -2268,9 +2361,11 @@ def solve_viscous(
     section (Ventorum-2D on the same cut section with 128 chordwise panels
     per side): the target lift is ``cl_visc - cl_conv + cl_mesh`` at the
     viscous angle, so a polar equal to the converged inviscid section gives
-    the inviscid 3D panel result at the same mesh. Ground ``auto`` uses a direct solve per configuration; explicit
-    ``krylov`` and GPU requests are refused. ``solve_count`` counts body
-    triangular-solve calls; ``solve_rhs_count`` counts their columns.
+    the inviscid 3D panel result at the same mesh. Ground ``auto`` uses
+    a direct solve per configuration for lift matching. The coupling
+    refuses explicit ``krylov``. The value of ``solve_count`` counts body
+    solves before refinement. The value of ``solve_rhs_count`` counts
+    their columns. The GPU solves all columns in one block.
 
     On a vortex-lattice strip with a deflected control the polar is read
     relative to its thin-airfoil model: the target lift is the polar lift
@@ -2335,6 +2430,7 @@ def solve_viscous(
     solver = make_solver("vlm" if model_str == "vlm" else "linear")
     resolver = _StripPolars(polars, aircraft_obj)
     fact = _Factorization()
+    in_ground = any(c.h is not None for c in cond_list)
     warned: set[str] = set()
     results: list[SolverResult | None] = [None] * len(cond_list)
     alphas = np.array([float(c.alpha) for c in cond_list])
@@ -2347,18 +2443,26 @@ def solve_viscous(
             res = _solve_condition(
                 solver, model_str, aircraft_obj, cond_list[i], settings, resolver, fact, rp,
                 main_surface, delta, int(max_iter), float(tol), float(relaxation), warned,
-                decambering == "two_variable",
+                decambering == "two_variable", len(cond_list), in_ground,
             )
             results[i] = res
             if res.converged:
                 delta = _independent(res)
         return delta
 
-    first_up = run(up[:1], None) if up else None
-    run(up[1:], first_up)
-    run(down, first_up)
+    try:
+        first_up = run(up[:1], None) if up else None
+        run(up[1:], first_up)
+        run(down, first_up)
+    finally:
+        if fact.device_matrix is not None:
+            from ventorum.gpu import memory
+
+            fact.device_matrix = fact.device_lu = None
+            memory.trim()
     for res in results:
-        res.details["factorization_count"] = fact.count  # type: ignore[union-attr]
+        for branch in res.details.get("branches", [res]):  # type: ignore[union-attr]
+            branch.details["factorization_count"] = fact.count
     return results if is_seq else results[0]  # type: ignore[return-value]
 
 
@@ -2374,7 +2478,7 @@ def _independent(res: SolverResult) -> np.ndarray:
 
 def _panel_residual(x, velocity0, dv, speed, incidence, weights, area,
                     zero, slope, polars, offset, up, lo, pressure, onset_sq=None, curves=None,
-                    references=None):
+                    references=None, *, surface=None):
     """Return the coupled residual and its analytic Jacobian.
 
     Body velocities and their columns are in m/s; speed is in m/s. The
@@ -2400,14 +2504,19 @@ def _panel_residual(x, velocity0, dv, speed, incidence, weights, area,
     """
     ns = len(area)
     n = len(weights)
-    velocity = velocity0 + np.einsum("ijk,k->ij", dv, x)
-    if onset_sq is None:
-        cp = 1 - np.sum(velocity**2, axis=1) / speed**2
+    if surface is not None:
+        velocity, cp, cl, dc, jump_rows = surface.evaluate(x)
     else:
-        cp = (onset_sq - np.sum(velocity**2, axis=1)) / speed**2
-    dcp = -2 * np.einsum("ij,ijk->ik", velocity, dv) / speed**2
-    cl = (incidence @ (weights * cp[:n])) / area
-    dc = (incidence @ (weights[:, None] * dcp[:n])) / area[:, None]
+        velocity = velocity0 + np.einsum("ijk,k->ij", dv, x)
+        if onset_sq is None:
+            cp = 1 - np.sum(velocity**2, axis=1) / speed**2
+        else:
+            cp = (onset_sq - np.sum(velocity**2, axis=1)) / speed**2
+        dcp = -2 * np.einsum("ij,ijk->ik", velocity, dv) / speed**2
+        cl = (incidence @ (weights * cp[:n])) / area
+        dc = (incidence @ (weights[:, None] * dcp[:n])) / area[:, None]
+        if pressure:
+            jump_rows = dcp[up] - dcp[lo]
     alpha_e = zero + cl / slope
     local_slope = np.asarray(slope, dtype=float).copy()
     outside = np.zeros(ns, dtype=bool)
@@ -2435,8 +2544,8 @@ def _panel_residual(x, velocity0, dv, speed, incidence, weights, area,
     jump = cp[up] - cp[lo]
     if pressure:
         residual = np.concatenate([residual, jump])
-        jac = np.vstack([jac, dcp[up] - dcp[lo]])
-        dc = np.vstack([dc, dcp[up] - dcp[lo]])
+        jac = np.vstack([jac, jump_rows])
+        dc = np.vstack([dc, jump_rows])
     return dict(r=residual, jac=jac, dc=dc, cl=cl, alpha_e=alpha_e, alpha_v=alpha_v, m=m,
                 cp=cp, velocity=velocity, jump=jump, curve_outside=outside, cl_polar=clv,
                 cl_mesh=cl_mesh, cl_conv=cl_conv)
@@ -2674,8 +2783,6 @@ class _PanelCoupling:
         self.last_factorization_count = solver.factorization_count
         speed = float(condition.V_inf)
         coeffs = solver._condition_coeffs(condition)
-        mu0 = cfg.unit_mu @ coeffs
-        mu_full0 = solver._reconstruct_full_mu(cfg.unit_mu, coeffs)
         rated = has_rates(condition)
         strip_speed = None
         strip_onset = None
@@ -2696,21 +2803,34 @@ class _PanelCoupling:
         else:
             u_strip = lift_strip = None
             response_direction = None
-        g = solver._viscous_response(cfg, condition, response_direction)
-        gf = np.vstack([g, g]) if solver.mesh.half else g
-        if solver.kutta == "pressure":
-            z, zf, up, lo, expand = solver._viscous_pressure_response(cfg, coeffs)
+        surface = None
+        up, lo = cfg.wake.wake_up, cfg.wake.wake_lo
+
+        def expand(values):
+            return np.tile(values, 2) if solver.mesh.half else values
+
+        if solver.backend == "gpu":
+            from ventorum.gpu.viscous_panel import PanelSurface
+
+            surface = PanelSurface(solver, cfg, condition, coeffs, response_direction)
+            grad0 = surface.grad0
+            response = surface.response
+            dv = None
         else:
-            z, zf = np.zeros((n, 0)), np.zeros((len(mu_full0), 0))
-            up, lo = cfg.wake.wake_up, cfg.wake.wake_lo
-            def expand(values):
-                return values
-        response = np.column_stack([g, z])
-        response_full = np.column_stack([gf, zf])
+            mu0 = cfg.unit_mu @ coeffs
+            mu_full0 = solver._reconstruct_full_mu(cfg.unit_mu, coeffs)
+            g = solver._viscous_response(cfg, condition, response_direction)
+            gf = np.vstack([g, g]) if solver.mesh.half else g
+            if solver.kutta == "pressure":
+                z, zf, up, lo, expand = solver._viscous_pressure_response(cfg, coeffs)
+            else:
+                z, zf = np.zeros((n, 0)), np.zeros((len(mu_full0), 0))
+            response = np.column_stack([g, z])
+            response_full = np.column_stack([gf, zf])
+            grad0 = surface_gradient(solver._grad_op, mu_full0)
+            grad_response = surface_gradient(solver._grad_op, response_full)
         normal = solver._full_geom.normal
         onset = solver._condition_velocity(condition, solver._full_geom.centroid)
-        grad0 = surface_gradient(solver._grad_op, mu_full0)
-        grad_response = surface_gradient(solver._grad_op, response_full)
         pairs = None
         if solver.kutta == "pressure":
             morino, _ = compute_surface_velocity_and_cp(onset, normal, grad0, speed, rated)
@@ -2725,9 +2845,9 @@ class _PanelCoupling:
             # The angle columns change the doublets but have no direct
             # wake jump. Only the last columns carry a unit wake shift.
             edge.apply(grad0, np.zeros(len(up)))
-            edge.apply(grad_response, np.eye(len(up), response.shape[1], k=ns))
+            if surface is None:
+                edge.apply(grad_response, np.eye(len(up), response.shape[1], k=ns))
         velocity0, _ = compute_surface_velocity_and_cp(onset, normal, grad0, speed, rated)
-        dv = np.negative(grad_response, out=grad_response)
         owners = np.tile(self.owner, 2) if solver.mesh.half else self.owner
         if self.lateral or rated:
             onset_delta = -speed * response_direction[owners]
@@ -2750,9 +2870,6 @@ class _PanelCoupling:
             lift_axis = np.array([-np.sin(condition.alpha), 0, np.cos(condition.alpha)])
             weights = -solver.areas * (solver.normals @ lift_axis)
             source_rate = speed * (solver.normals @ ua)
-        dv[np.arange(len(owners)), :, owners] += tangential
-        if edge is not None:
-            dv_target = dv[edge.target[:len(up)]]
         onset_sq = np.sum(onset**2, axis=1) if rated else None
         ground = None if cfg.ground is None else GroundPlane(*cfg.ground)
         polars, uses_height, h_over_c = self.resolver.resolve(
@@ -2768,11 +2885,20 @@ class _PanelCoupling:
         # Cp stays on q_inf. Strip Cl uses the local onset dynamic pressure,
         # as in the public panel strip result and the lattice coupling.
         residual_area = self.area if strip_speed is None else self.area * (strip_speed / speed)**2
+        if surface is not None:
+            dv_target = surface.prepare(velocity0, owners, tangential, edge, weights, residual_area, onset_sq)
+        else:
+            dv = np.negative(grad_response, out=grad_response)
+            dv[np.arange(len(owners)), :, owners] += tangential
+            if edge is not None:
+                dv_target = dv[edge.target[:len(up)]]
+
+        device_options = {} if surface is None else {"surface": surface}
 
         def evaluate(x):
             return _panel_residual(x, velocity0, dv, speed, self.incidence, weights, residual_area,
                                    zero, slope, polars, offset, up, lo, solver.kutta == "pressure",
-                                   onset_sq, curves, references)
+                                   onset_sq, curves, references, **device_options)
 
         def newton(start, budget=None):
             x = start.copy()
@@ -2820,8 +2946,11 @@ class _PanelCoupling:
             return state
 
         def panel_result(state):
-            mu = mu0 + response @ state["x"]
-            muf = mu_full0 + response_full @ state["x"]
+            if surface is None:
+                mu = mu0 + response @ state["x"]
+                muf = mu_full0 + response_full @ state["x"]
+            else:
+                mu, muf = surface.doublets(state["x"])
             force = integrate_forces_and_moments(
                 state["cp"], solver._full_geom.area, normal, solver._moment_points,
                 condition, solver.S_ref, solver.b_ref, solver.c_ref, solver.ref_point,
@@ -3159,6 +3288,7 @@ class _PanelCoupling:
                 h_over_c=h_min_over_c,
                 notes=res.details["notes"], CD_nearfield=res.totals.CDi_nearfield,
                 polar=stats,
+                float32_residuals=res.details["dispatch"]["float64_relative_residuals"],
                 post_stall_branch=bool(branches), n_span=self.n_span,
                 reverse_flow_strips=res.details["panel_result"].reverse_flow_strips,
                 # Near-field and far-field side force, as in the lattice coupling
@@ -3189,9 +3319,8 @@ class _PanelCoupling:
 
 
 def _solve_panel_viscous(aircraft, conditions, settings, polars, max_iter, tol, relaxation, *, moment_only=False):
-    """Dispatch the CPU panel coupling with one LU per configuration."""
+    """Dispatch the panel coupling with one LU per configuration."""
     from ventorum import gpu
-    from ventorum.solvers.panel3d import _auto_cpu_backend
 
     if settings.panel_estimate_mesh_error:
         raise ValueError(
@@ -3199,13 +3328,12 @@ def _solve_panel_viscous(aircraft, conditions, settings, polars, max_iter, tol, 
             "run the mesh study inviscid"
         )
     backend = str(settings.panel_backend).lower()
-    if backend == "gpu" or gpu.get_device() == "gpu":
-        raise ValueError("Viscous panel coupling requires a CPU backend; GPU is not supported.")
+    if backend == "gpu" and not (gpu.available() and gpu.has_kernels("panel3d")):
+        raise ValueError("Select a CPU panel backend. The GPU panel pipeline is unavailable.")
     if settings.panel_ground_solver == "krylov":
         raise ValueError("Viscous panel coupling needs one direct LU per configuration; Krylov is not supported.")
-    if backend == "auto":
-        backend = _auto_cpu_backend()[0]
-    settings = dataclasses.replace(settings, panel_backend=backend)
+    # The moment-only option keeps the float32 limit of the inviscid panel solve.
+    floor = FLOAT32_RESIDUAL_WARNING if moment_only else REFINEMENT_FLOOR_PANEL
     single = isinstance(conditions, FlightCondition)
     conds = [conditions] if single else list(conditions)
     if not conds:
@@ -3219,5 +3347,7 @@ def _solve_panel_viscous(aircraft, conditions, settings, polars, max_iter, tol, 
     solved = solver.solve(aircraft, [conds[i] for i in order], settings)
     results = [None] * len(conds)
     for i, result in zip(order, solved):
+        for branch in result.details.get("branches", [result]):
+            _record_refinement(branch, branch.details["dispatch"].get("refinement_residual"), floor)
         results[i] = result
     return results[0] if single else results
