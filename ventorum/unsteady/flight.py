@@ -91,7 +91,7 @@ from ventorum.unsteady.timedomain import (
 from ventorum.utils.parallel import run_cases
 
 if TYPE_CHECKING:
-    from ventorum.unsteady.dynamic_stall import GomanKhrabrov
+    from ventorum.unsteady.dynamic_stall import GomanKhrabrov, ShengGalbraithCoton
 
 __all__ = [
     "FlightState",
@@ -738,7 +738,7 @@ def free_flight(
     initial_wake_length: float | None = None,
     profile_drag: bool = False,
     polars: Any = None,
-    dynamic_stall: GomanKhrabrov | None = None,
+    dynamic_stall: GomanKhrabrov | ShengGalbraithCoton | None = None,
 ) -> FreeFlightResult:
     """Compute free flight with a lattice or a closed panel mesh.
 
@@ -859,7 +859,7 @@ def free_flight(
         Correct the lattice circulation and include profile drag once as
         in :func:`ventorum.time_response`. Use a steady initial wake for a
         trim imbalance that includes this correction.
-    dynamic_stall : GomanKhrabrov or None, optional
+    dynamic_stall : GomanKhrabrov, ShengGalbraithCoton or None, optional
         Apply the separation lag to the lattice section data. Requires
         *polars*. Each coupling trial starts with the last accepted
         strip state. None uses the static curve. The panel march refuses
@@ -1005,7 +1005,7 @@ def free_flight_batch(
     coupling_tol: float = 1.0e-10,
     max_subiterations: int = 20,
     polars: Any = None,
-    dynamic_stall: GomanKhrabrov | None = None,
+    dynamic_stall: GomanKhrabrov | ShengGalbraithCoton | None = None,
     n_jobs: int | str | None = "auto",
 ) -> list[FreeFlightResult]:
     """Run many free-body flight cases of one aircraft and return results in case order.
@@ -1089,7 +1089,7 @@ def free_flight_batch(
         ``20``.
     polars : airfoil, PolarTable, SectionPolarSource, dict or None, optional
         Shared section polars as in :func:`free_flight`. Lattice only.
-    dynamic_stall : GomanKhrabrov or None, optional
+    dynamic_stall : GomanKhrabrov, ShengGalbraithCoton or None, optional
         Shared lattice separation model. Requires *polars*. Each case
         has its own state. The panel march refuses both inputs.
     n_jobs : int, str or None, optional

@@ -93,7 +93,7 @@ from ventorum.unsteady.timedomain import (
 from ventorum.utils.parallel import run_cases
 
 if TYPE_CHECKING:
-    from ventorum.unsteady.dynamic_stall import GomanKhrabrov
+    from ventorum.unsteady.dynamic_stall import GomanKhrabrov, ShengGalbraithCoton
 
 __all__ = [
     "IndicialResult",
@@ -264,12 +264,9 @@ def _uses_panels(settings, resolution, polars=None, dynamic_stall=None):
     if resolution != 1.0 or isinstance(resolution, (bool, np.bool_)):
         raise InputError("resolution is available only for solver_type='panel3d'.")
     if dynamic_stall is not None:
-        from ventorum.unsteady.dynamic_stall import GomanKhrabrov
+        from ventorum.unsteady.dynamic_stall import _validate_model
 
-        if polars is None:
-            raise InputError("dynamic_stall requires section polars.")
-        if not isinstance(dynamic_stall, GomanKhrabrov):
-            raise InputError("dynamic_stall must be a GomanKhrabrov instance or None.")
+        _validate_model(polars, dynamic_stall)
     return False
 
 
@@ -1024,7 +1021,7 @@ def time_response(
     initial_wake_length: float | None = None,
     profile_drag: bool = False,
     polars: Any = None,
-    dynamic_stall: GomanKhrabrov | None = None,
+    dynamic_stall: GomanKhrabrov | ShengGalbraithCoton | None = None,
     estimate_only: bool = False,
     progress: bool | Callable[[int, int], None] = False,
 ) -> TimeResponseResult | int:
@@ -1113,7 +1110,7 @@ def time_response(
         Use section polars as in :func:`ventorum.viscous.alpha_correction.solve_viscous`
         to correct the lattice circulation. Include profile drag once, regardless
         of *profile_drag*. None keeps the original lattice march.
-    dynamic_stall : GomanKhrabrov or None, optional
+    dynamic_stall : GomanKhrabrov, ShengGalbraithCoton or None, optional
         Apply the separation lag to the lattice section data. Requires
         *polars*. None uses the static curve. The panel march refuses
         both *polars* and *dynamic_stall*.
@@ -1243,7 +1240,7 @@ def time_response_batch(
     resolution: float = 1.0,
     store: str = "loads",
     polars: Any = None,
-    dynamic_stall: GomanKhrabrov | None = None,
+    dynamic_stall: GomanKhrabrov | ShengGalbraithCoton | None = None,
     n_jobs: int | str | None = "auto",
 ) -> list[TimeResponseResult]:
     """Run many time-domain response cases of one aircraft and return results in case order.
@@ -1308,7 +1305,7 @@ def time_response_batch(
         Shared storage mode: ``"loads"`` (default) or ``"strengths"``.
     polars : airfoil, PolarTable, SectionPolarSource, dict or None, optional
         Shared section polars as in :func:`time_response`. Lattice only.
-    dynamic_stall : GomanKhrabrov or None, optional
+    dynamic_stall : GomanKhrabrov, ShengGalbraithCoton or None, optional
         Shared lattice separation model. Requires *polars*. Each case
         has its own state. The panel march refuses both inputs.
     n_jobs : int, str or None, optional
@@ -1499,7 +1496,7 @@ def indicial_response(
     control: str | None = None,
     profile_drag: bool = False,
     polars: Any = None,
-    dynamic_stall: GomanKhrabrov | None = None,
+    dynamic_stall: GomanKhrabrov | ShengGalbraithCoton | None = None,
     estimate_only: bool = False,
     progress: bool | Callable[[int, int], None] = False,
 ) -> IndicialResult | int:
@@ -1563,7 +1560,7 @@ def indicial_response(
     polars : airfoil, PolarTable, SectionPolarSource, dict or None, optional
         Section polars as in :func:`time_response` for both lattice marches.
         The steady reference excludes this correction.
-    dynamic_stall : GomanKhrabrov or None, optional
+    dynamic_stall : GomanKhrabrov, ShengGalbraithCoton or None, optional
         Apply the separation lag to the lattice section data. Requires
         *polars*. None uses the static curve. The panel march refuses
         both *polars* and *dynamic_stall*.
