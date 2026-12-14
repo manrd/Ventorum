@@ -14,8 +14,10 @@ cosine spacing and control points at the mid parameter it gives ``e = 1``
 for the elliptic wing with 10 to 20 panels per semi-span.
 
 Limitation: with sweep the method is not grid convergent (the lift falls as
-panels are added, because of the kink of the lifting line at the root).
-Use the vortex-lattice solver for swept wings.
+strips are added). A small equation residual does not establish mesh
+convergence. If a quarter-chord segment of the main surface has more than
+``ventorum.core.trust.LLT_MESH_SWEEP_DEG`` of sweep, the trust rating is at
+most LOW. Use the vortex-lattice solver for swept wings.
 
 Reference: W. F. Phillips and D. O. Snyder, "Modern adaptation of Prandtl's
 classic lifting-line theory", Journal of Aircraft 37(4), 2000, pp. 662-670.

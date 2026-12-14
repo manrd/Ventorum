@@ -173,7 +173,10 @@ from ventorum.core.trust import (
     FLOAT32_RESIDUAL_WARNING,
     REFINEMENT_RESIDUAL_UNRELIABLE,
     cap_refinement_trust,
+    LLT_MESH_SWEEP_DEG,
+    LLT_MESH_SWEEP_NOTE,
     evaluate_aerodynamic_trust,
+    lattice_max_quarter_chord_sweep_deg,
     lattice_error_inputs,
     lattice_spanwise_stats,
     polar_coverage_note,
@@ -2072,6 +2075,9 @@ def _solve_condition(
 
     # The sweep of the main surface, as in the inviscid lattice result.
     sweep_deg = quarter_chord_sweep_deg(lattice, main_surface)
+    # The mesh limit of the lifting line, as in the inviscid lattice result.
+    mesh_notes = ([LLT_MESH_SWEEP_NOTE] if model == "llt"
+                  and lattice_max_quarter_chord_sweep_deg(lattice, main_surface) > LLT_MESH_SWEEP_DEG else [])
     main_strips = main_surface_strip_count(lattice, main_surface)
     limits = polar_limits(loads_lattice.airfoils)
     solver_name = f"viscous_{model}"
@@ -2079,7 +2085,7 @@ def _solve_condition(
     def make_result(sol: dict, loads_gamma, is_primary: bool) -> SolverResult:
         loads, gamma_unk = loads_gamma
         totals = loads.totals
-        res_notes = list(notes)
+        res_notes = [*notes, *(m for m in mesh_notes if m not in notes)]
         branch_note = gap_note if is_primary else resolver.gap_note(sol["alpha_v"])
         if branch_note is not None:
             res_notes.append(branch_note)

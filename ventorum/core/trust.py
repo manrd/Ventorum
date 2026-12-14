@@ -70,6 +70,15 @@ from ventorum.core.datatypes import (
 
 LIFTING_LINE_SOLVERS = ("linear", "linear_llt", "llt", "nonlinear", "fourier")
 
+#: Quarter-chord sweep [deg] of a main-surface segment above which the
+#: numerical lifting lines get the mesh limit (rating LOW or worse). Reason:
+#: the lifting line is not mesh convergent with sweep, and the drift grows
+#: with the sweep angle. Below this angle the drift of the induced drag
+#: factor over an eightfold strip refinement is small compared with the
+#: difference between the lifting line and the vortex lattice on a
+#: straight wing (``tests/test_swept_llt.py`` checks this).
+LLT_MESH_SWEEP_DEG = 1.0
+
 # ISA constants for the speed of sound from the air density.
 _ISA_T0 = 288.15                 # Sea-level temperature [K]
 _ISA_RHO_TROPOPAUSE = 0.36392    # Density at 11 000 m [kg/m^3]
@@ -1243,7 +1252,8 @@ def panel3d_mesh_checks(
 #: The notes and the warnings below state convergence limits that a mesh
 #: study of the solvers measured. They do not change the score: they go to
 #: the trust warnings with no penalty (see the "Envelope" sections of the
-#: theory manual for the measured values).
+#: theory manual for the measured values). The lifting-line sweep limit
+#: (``LLT_MESH_SWEEP_DEG``) is the exception: it limits the rating.
 #:
 #: Fold angle [deg] at a joined edge between two surfaces (away from the
 #: symmetry plane) or between neighbouring strips of one surface, above
@@ -1446,6 +1456,101 @@ def surface_dihedral_break_deg(surface: LiftingSurface) -> float:
     return float(np.max(np.degrees(np.abs(np.arctan2(cross, dot)))))
 
 
+#: Trust warning of the lifting-line mesh limit (see ``LLT_MESH_SWEEP_DEG``).
+LLT_MESH_SWEEP_NOTE = (
+    "Lifting-line mesh with sweep on the quarter-chord line of the main surface. The numerical "
+    "lifting line is not mesh convergent with sweep: lift and induced drag can drift as you add "
+    "strips, also when the solve converges. The rating is at most LOW. "
+    "Use the vortex-lattice solver (solver='vlm')."
+)
+
+
+def _segment_sweep_deg(dx: np.ndarray, dy: np.ndarray, dz: np.ndarray) -> float:
+    """Return the largest abs(sweep) [deg] of line segments with the components dx, dy, dz [m].
+
+    The sweep of a segment is its angle to the y-z plane. A segment
+    with no length in the y-z plane is ignored.
+    """
+    span = np.hypot(dy, dz)
+    keep = span > 0.0
+    if not np.any(keep):
+        return 0.0
+    return float(np.max(np.degrees(np.arctan2(np.abs(dx[keep]), span[keep]))))
+
+
+def lattice_max_quarter_chord_sweep_deg(lattice: VortexLattice, main_surface: int = 0) -> float:
+    """Return the largest abs(sweep) of a bound-vortex segment of the main surface [deg].
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        Vortex lattice geometry. Lengths in m.
+    main_surface : int, optional
+        Index of the main surface in ``lattice.surfaces``. If this surface
+        has no strips, the strips of all surfaces are used.
+
+    Returns
+    -------
+    float
+        Largest quarter-chord sweep of one strip [deg]. A crank with one
+        swept segment gives the sweep of that segment, also when the
+        area-weighted mean sweep is small.
+    """
+    dl = np.asarray(lattice.dl, dtype=float)
+    on_main = np.asarray(lattice.strip_surface) == int(main_surface)
+    if np.any(on_main):
+        dl = dl[on_main]
+    return _segment_sweep_deg(dl[:, 0], dl[:, 1], dl[:, 2])
+
+
+def surface_max_quarter_chord_sweep_deg(surface: LiftingSurface) -> float:
+    """Return the largest abs(sweep) of a quarter-chord segment between two sections [deg].
+
+    The quarter-chord line is straight between two sections of the flat
+    (untwisted) surface, so the sections give the sweep of each segment.
+
+    Parameters
+    ----------
+    surface : LiftingSurface
+        Lifting surface. Lengths in m.
+
+    Returns
+    -------
+    float
+        Largest quarter-chord sweep of one segment [deg].
+    """
+    from ventorum.geometry.lattice import surface_reference_line
+
+    secs = sorted(surface.sections, key=lambda s: s.y_frac)
+    if len(secs) < 2:
+        return 0.0
+    eta = np.array([s.y_frac for s in secs], dtype=float)
+    chord = np.array([s.chord for s in secs], dtype=float)
+    x_le, y, z = surface_reference_line(surface, eta)
+    x_qc = np.asarray(x_le, dtype=float) + 0.25 * chord
+    return _segment_sweep_deg(np.diff(x_qc), np.diff(y), np.diff(z))
+
+
+def _main_surface_sweep_deg(surfaces) -> float | None:
+    """Return the largest quarter-chord sweep [deg] of the main surface of *surfaces*, or None.
+
+    The main surface is the one of :meth:`Aircraft.main_surface_index`
+    among the lifting surfaces. None when *surfaces* has no lifting surface.
+    """
+    lifting = [s for s in (surfaces or ()) if isinstance(s, LiftingSurface)]
+    if not lifting:
+        return None
+    main = lifting[0]
+    if len(lifting) > 1:
+        from ventorum.core.datatypes import Aircraft
+
+        try:
+            main = lifting[Aircraft(surfaces=lifting).main_surface_index()]
+        except Exception:  # noqa: BLE001 - keep the first surface if the set is not a valid aircraft
+            main = lifting[0]
+    return surface_max_quarter_chord_sweep_deg(main)
+
+
 def lattice_convergence_notes(
     lattice: VortexLattice | None,
     lifting_line: bool,
@@ -1454,7 +1559,8 @@ def lattice_convergence_notes(
     """Return the mesh-convergence notes and warnings of a lattice geometry.
 
     The notes are measured limits of the vortex lattice and of the
-    numerical lifting line. They do not change the score.
+    numerical lifting line. Only the lifting-line sweep note limits the
+    rating.
 
     * Vortex lattice, a joined junction with a fold above
       ``WINGLET_KINK_NOTE_DEG`` (a winglet): the junction legs make the
@@ -1463,6 +1569,9 @@ def lattice_convergence_notes(
     * Both solvers, a root fold above ``DIHEDRAL_BREAK_NOTE_DEG`` (a flat
       wing with root dihedral): the near-field CL drifts by a constant step
       per doubling of the spanwise panels.
+    * Lifting line, a main-surface segment with a quarter-chord sweep
+      above ``LLT_MESH_SWEEP_DEG``: the mesh limit ``LLT_MESH_SWEEP_NOTE``
+      (rating LOW or worse).
     * Lifting line, a junction or an interior fold above
       ``WINGLET_KINK_NOTE_DEG``: a warning that the method is not verified
       at a winglet kink.
@@ -1509,6 +1618,8 @@ def lattice_convergence_notes(
             "converged."
         )
     if lifting_line:
+        if lattice_max_quarter_chord_sweep_deg(lattice, main_surface) > LLT_MESH_SWEEP_DEG:
+            notes.append(LLT_MESH_SWEEP_NOTE)
         kink = max(folds["junction"], folds["interior"])
         if kink > WINGLET_KINK_NOTE_DEG:
             warns.append(
@@ -2675,7 +2786,13 @@ _VISCOUS_BASE = {"viscous_llt": "linear", "viscous_vlm": "vlm", "viscous_panel3d
 
 
 def _trust_geometry(surfaces, max_sweep_rad, solver_type, taper, controls) -> tuple:
-    """Return the solver, sweep [deg], taper [-] and control inputs [rad, -]."""
+    """Return the solver, sweep [deg], taper [-], control inputs [rad, -] and lifting-line sweep [deg].
+
+    The last value is the sweep of the lifting-line mesh limit: the largest
+    quarter-chord segment sweep of the main lifting surface when
+    *surfaces* has one, else the given *max_sweep_rad* [deg]. It is 0.0
+    for the other solvers.
+    """
     solver = (solver_type or "linear").lower()
     solver = _VISCOUS_BASE.get(solver, solver)
     max_sweep = 0.0
@@ -2688,7 +2805,15 @@ def _trust_geometry(surfaces, max_sweep_rad, solver_type, taper, controls) -> tu
     sweep_deg = float(np.degrees(max_sweep))
     if taper is None and surfaces and isinstance(surfaces[0], LiftingSurface):
         taper = surface_tip_chord_ratio(surfaces[0])
-    return solver, solver in LIFTING_LINE_SOLVERS, sweep_deg, taper, tuple(map(tuple, controls)) if controls else ()
+    is_llt = solver in LIFTING_LINE_SOLVERS
+    llt_sweep = 0.0
+    if is_llt and solver != "fourier":
+        main_sweep = _main_surface_sweep_deg(surfaces)
+        if main_sweep is not None:
+            llt_sweep = main_sweep
+        elif max_sweep_rad is not None:
+            llt_sweep = float(np.degrees(abs(float(max_sweep_rad))))
+    return solver, is_llt, sweep_deg, taper, tuple(map(tuple, controls)) if controls else (), llt_sweep
 
 
 def _compressibility_penalty(mach: float) -> float:
@@ -2858,7 +2983,7 @@ def _evaluate_aerodynamic_trust_batch(cases: Sequence[dict]) -> list[TrustScore]
             geometry_cache[geometry_key] = _trust_geometry(
                 surfaces, case.get("max_sweep_rad"), case.get("solver_type"), case.get("taper"), controls)
         geometry = geometry_cache[geometry_key]
-        solver, _, sweep_deg, taper, control_values = geometry
+        solver, _, sweep_deg, taper, control_values, _ = geometry
         condition = case.get("condition")
         local_speed = case.get("local_speed_max")
         mach_values = (() if condition is None else
@@ -3260,7 +3385,7 @@ def _evaluate_aerodynamic_trust_case(
         )
     geometry = (_trust_geometry(surfaces, max_sweep_rad, solver_type, taper, controls)
                 if _batch_context is None else _batch_context["geometry"])
-    solver, is_llt, sweep_deg, taper, control_values = geometry
+    solver, is_llt, sweep_deg, taper, control_values, llt_sweep_deg = geometry
 
     # 1. Aspect ratio (a cap: an undefined geometry).
     ar_pen = 0.0
@@ -3404,8 +3529,17 @@ def _evaluate_aerodynamic_trust_case(
 
     # 6. Numerical health -------------------------------------------------------------------
     num_pen = 0.0
-    if not converged:
+    # Apply the convergence penalty once. A small equation residual
+    # cannot establish convergence with the number of strips. The lattice
+    # solvers give the segment sweep as a note; a direct call gives the
+    # surfaces or the sweep.
+    mesh_limit = is_llt and solver != "fourier" and (
+        bool(notes and LLT_MESH_SWEEP_NOTE in notes) or llt_sweep_deg > LLT_MESH_SWEEP_DEG)
+    if mesh_limit or not converged:
         num_pen += 0.55
+    if mesh_limit and LLT_MESH_SWEEP_NOTE not in warnings:
+        warnings.append(LLT_MESH_SWEEP_NOTE)
+    if not converged:
         warnings.append("Solver did not converge to the specified tolerance.")
         recommendations.append("Increase max_iterations, or check for post-stall conditions.")
     if n_panels < 8:

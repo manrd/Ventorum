@@ -13,6 +13,18 @@ Every result carries a trust score from 0 to 1 and a rating (HIGH, MODERATE, LOW
 
 The score is the smaller of the two, $\min(\text{score}(kE),\ 1 - \min(1, \sum \text{penalties}))$, and the rating follows from fixed bands of the score (HIGH from 0.85, MODERATE from 0.65, LOW from 0.40). A result of another solver has only the envelope rules.
 
+For the [numerical lifting lines](numerical_lifting_line.md) and their
+viscous coupling, the mesh limit applies when one quarter-chord segment
+of the main surface has more sweep than `LLT_MESH_SWEEP_DEG` (1 deg). The
+reason for the threshold is in the Envelope of the numerical lifting line.
+A swept tail, dihedral, a gull break or a V-tail does not start the limit.
+The numerical convergence penalty of 0.55 limits the rating to LOW or
+worse. It applies once even if the equation solve also fails. The warning
+names the vortex lattice. A direct call of `evaluate_aerodynamic_trust`
+with `surfaces` uses the same rule on the main surface (the surface of
+`Aircraft.main_surface_index`). Without surfaces it uses `max_sweep_rad`.
+The calibrated error model and the solver's convergence flag stay separate.
+
 The VLM can override the rating directly. With
 `report_condition=True`, the CPU reports an estimate of the 1-norm
 condition number of the circulation matrix. An estimate above
@@ -99,7 +111,7 @@ still set the reported aspect ratio and the coefficient references.
 | `side_edge_vortex` | vortex lattice | For $0 < AR < 2$ and $\lvert\alpha\rvert > 10$ deg, the penalty is 0.25 at any sweep. Potential flow omits side-edge vortex lift (Lamar 1974) and leading-edge vortex lift on highly swept wings (Polhamus 1966). Above 55 deg of sweep only the warning text changes. | [Vortex-lattice method](vortex_lattice.md) |
 | `compressibility` | all | Cap: the methods are incompressible. The penalty starts above 0.3. The Mach number uses the speed of sound of the ISA atmosphere at the given air density. When a stated Mach number and V_inf/a differ by more than 0.05, the larger of the two is rated | [Conventions](conventions.md) |
 | `ground_proximity` | all in ground effect | Cap: thickness and viscous effects grow at small $h_\text{min}/c$ (penalty 0.20 below 0.3, 0.45 below 0.1). Chordwise panels longer than the gap (vortex lattice, 3D panel method) give a warning without a penalty; the ground term of the error model rates them for the vortex lattice | [Ground effect](ground_effect.md) |
-| `numerical` | all | Cap: no convergence; a saw-tooth in the spanwise circulation (see *Saw-tooth rule* below). A coarse spanwise mesh (fewer than 8 panels) gives a warning without a penalty | all |
+| `numerical` | all | The convergence penalty applies once if the solve fails or the numerical lifting line has a mesh limit (see above). A saw-tooth in the spanwise circulation adds a separate penalty. A coarse spanwise mesh (fewer than 8 panels) gives a warning without a penalty. | all |
 | `mesh_adequacy` | 3D panel method | Cap: panel validity: skewed panels (the median panel), warped panels, a mesh that is not watertight, folded (non-convex) panels, a surface that intersects itself or its mirror image. Elongated panels give a warning without a penalty | [Ventorum-3DP](panel3d.md) |
 | `mesh_resolution` | 3D panel method | Cap: the near-field and far-field drag differ | [Ventorum-3DP](panel3d.md) |
 | `non_finite_result` | all | Cap: a total coefficient (`CL`, `CY`, `Cl`, `Cm`, `Cn`, `CDi`, `CDp`, `CD_total`) or a section value that is not a finite number gives the full penalty and the rating UNRELIABLE. The direct solves then also report `converged` False | |
