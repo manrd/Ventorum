@@ -408,7 +408,44 @@ A difference greater than 0.5 deg gives one warning per defining section. The sh
 
 A surface with a missing section shape retains the zero-lift-line approximation over the whole surface. Its boundary-condition normal is the geometric normal of the strip turned nose up by $-\alpha_{L0}$ about the spanwise axis in the y-z plane. Its section pitching moment is still added. A mix of supplied and missing shapes adds a result note in free air and in ground effect. Lifting-line collocation and a vortex lattice with one chordwise panel retain this model, including their section-mode controls.
 
-At a joined edge, each distinct incident edge contributes its camber offset to one arithmetic mean. Vortex endpoints and the hinge line use that shared offset. A difference above the lower geometric join tolerance adds a warning. The mean changes the offset only; the chord reference points keep the existing join rule. Node displacements change the chord length and the local frame before the offset is applied. The control-point offset uses the chord at its span station.
+At a joined edge, each distinct incident edge contributes its camber offset to one arithmetic mean. Vortex endpoints and the hinge line use that shared offset. A difference above the lower geometric join tolerance adds a warning. The chord reference points keep the existing join rule. Node displacements change the chord length and the local frame before the offset is applied. The control-point offset uses the chord at its span station.
+
+**A fold with camber on one side.** Consider a cambered wing and a flat
+winglet. An average at the joint alone leaves a step from the shared
+vortex to each surface. The strip widths decrease with refinement, but
+the step remains. The chordwise legs can then pass on the same side of
+a control point. A straight leg on the flat side can also depart from
+the curved leg on the wing. This changes the normal influence and can
+give oscillating strip loads even at zero sideslip.
+
+For a fold between two surface ends, check the physical mean lines
+before the tip correction. A missing mean line counts as flat. If
+only one end has camber, put both end rows on the shared chord.
+An interior edge within the join tolerance keeps its own height.
+On the cambered side let $H$ [m] be the largest absolute mean-line
+height at the end section knots. Use the quarter-chord distance $d$
+[m] along the span in the y-z plane. Multiply the lattice height by
+
+$$
+b\left(\min\left(1,\frac{d}{K H}\right)\right).
+$$
+
+Use the same cubic $b$ and factor $K$ as at a fold. For a constant
+section the additional height change per unit distance is at most
+$1.5/K$. The transition length is independent of the strip count.
+Apply this factor to the vortex endpoints, leg nodes, hinge points
+and control points. At zero height the offset needs no turn through
+the fold. Keep the full section slope in the local tangency condition.
+The clearance check retains samples of the physical mean line.
+The adjoint differentiates the span distances and end chord.
+
+[W. H. Mason, *Applied Computational Aerodynamics* (1998), section 6.7,
+equations 6-91 to 6-97](https://archive.aoe.vt.edu/mason/Mason_f/CAtxtChap6.pdf#page=27)
+gives the general normal condition and the chord-plane approximation
+with the camber slope. The choice of joint and the local transition
+are Ventorum approximations. Check the lateral loads on successive
+meshes. Near the ground the height approximation also changes the
+induced velocity from the image.
 
 Mean-line camber offsets carry through the adjoint gradient chains (`nodes`, `planform`, `controls`) just like geometric flaps. A flat mean line also sets the boundary condition and replaces the polar pitching moment. The planform derivatives of lift and moment with respect to the polar zero-lift angle are then zero. Surfaces where all sections have a shape given refuse the `sections` input with `GradientScopeError` until section shapes admit shape derivatives. Node and planform gradients remain available for the turned-normal fallback and for one-panel lattices. Their checks compare with differences of production results.
 
@@ -633,7 +670,7 @@ C_{n,\mathrm{drag}}-C_{n,T}
 - Compressibility: with `FlightCondition.mach` set, the vortex lattice applies the Prandtl-Glauert rule in the form of Goethert in free air, on the CPU and on the GPU (see [Compressibility correction](compressibility.md)). Ground effect refuses `mach > 0`. Above the Mach number `ventorum.core.constants.MACH_LIMIT_INCOMPRESSIBLE` (0.3) the case is outside the envelope and the compressibility penalty applies. The solver refuses a Mach number of 0.7 or more.
 - Two surfaces that overlap are refused (`check_overlaps`): two control points of different surfaces are closer than the smaller of 1e-3 times the smaller local chord and 0.25 times the smaller local strip width of the two strips.
 - In ground effect, panels longer than the gap get a trust penalty.
-- **Winglet junctions.** At a joined edge of two surfaces with a fold above `ventorum.core.trust.WINGLET_KINK_NOTE_DEG` (30 deg), for example a wing with 90 deg winglets, the near-field loads converge slowly with the spanwise panel count. In a mesh study with the automatic spacing, which clusters the strips at the joined tip, CL was not monotone with the panel count and the sideslip rolling moment Cl drifted. Without the force on the chordwise legs at the junction the loads converged, so the cause is the leg force at the fold. The result gets a trust note (no penalty). Compare two spanwise panel counts, or uniform spacing, before you use the lateral values of such a geometry.
+- **Winglet junctions.** At a joined edge of two surfaces with a fold above `ventorum.core.trust.WINGLET_KINK_NOTE_DEG` (30 deg), for example a wing with 90 deg winglets, the near-field loads converge slowly with the spanwise panel count. In a mesh study with the automatic spacing, which clusters the strips at the joined tip, CL was not monotone with the panel count and the sideslip rolling moment Cl drifted. Without the force on the chordwise legs at the junction the loads converged, so the cause is the leg force at the fold. The angle alone gives a trust note with no penalty. A fold with camber on only one side also limits the rating to MODERATE. Compare two spanwise panel counts, or uniform spacing, before you use the lateral values of such a geometry.
 - **Root dihedral.** On a flat wing with root dihedral, the near-field CL increases by about the same step at each doubling of the spanwise panel count: about $10^{-4}$ at 10 deg dihedral. The cause is the force on the bound vortex at the root apex, not the leg forces. The Trefftz-plane induced drag is converged. The numerical lifting line has the same behaviour. A root fold above `ventorum.core.trust.DIHEDRAL_BREAK_NOTE_DEG` (5 deg, that is 2.5 deg of dihedral) gives a trust note (no penalty).
 
 ## Implementation

@@ -862,6 +862,12 @@ def near_far_lateral_warnings(
 
 _WAKE_CORE_PREFIX = "VLM wake ray from strip "
 
+_CAMBER_JOINT_NOTE = (
+    "At a folded joint with one-sided camber, the VLM reduces the mean-line height to zero "
+    "at the shared chord. It keeps the section slopes. Check the loads on a finer spanwise mesh, "
+    "especially near the ground. The VLM rating is at most MODERATE."
+)
+
 #: Trust note of a projected fold of the rigid VLM wake at a curved
 #: trailing edge (``ventorum.aero.vortex._check_wake_outflow``). With
 #: this note a HIGH VLM rating becomes MODERATE.
@@ -3418,9 +3424,8 @@ def _evaluate_aerodynamic_trust_case(
         rating = "UNRELIABLE"  # the penalty 1.0 gives score 0; kept explicit
     if unreliable_vlm:
         rating = "UNRELIABLE"
-    if solver == "vlm" and rating == "HIGH" and notes and _WAKE_FOLD_NOTE in notes:
-        # A rigid wake that crosses the planform is a model limit. The
-        # score and factors do not change.
+    if solver == "vlm" and rating == "HIGH" and notes and (_WAKE_FOLD_NOTE in notes or _CAMBER_JOINT_NOTE in notes):
+        # These model limits leave the score and factors unchanged.
         rating = "MODERATE"
 
     # Heuristic bands (not calibrated against data).

@@ -646,7 +646,7 @@ def _camber_matrices(
 
     import torch
 
-    from ventorum.geometry.lattice import CLAF_MAX, CLAF_MIN
+    from ventorum.geometry.lattice import CLAF_MAX, CLAF_MIN, _ChordPlaneLine
     from ventorum.sensitivity.reference import _clamp_closed
 
     n_s = int(lattice.n_strips)
@@ -686,7 +686,7 @@ def _camber_matrices(
                 eta = eta.flip(0)
             edge_eta.append(eta)
             strip_eta[sf.strips] = pt.strips[name]["eta"][tr.full_perm]
-            if "profile_points" in camber_frames[si]:
+            if any(isinstance(line, _ChordPlaneLine) for line in camber_frames[si]["lines"]):
                 # The forward model reduces the camber height near the tip.
                 # Differentiate those factors with the planform.
                 tip_factor[si] = _tip_camber_factors_torch(tr, pt.params[name],
