@@ -401,15 +401,16 @@ A sweep first runs up from the smallest non-negative angle. It then
 runs down through the negative angles. The first non-negative result,
 if it converged, starts both directions. Each primary iteration uses
 the last converged primary correction in its direction. The lifting
-line also saves the last converged correction from either pass for
-the first restart. Thus a restart cannot change the start of a later
-primary solve.
+line also saves the last converged correction from any pass for
+the restart with stall tags. A restart cannot change the start of
+a later primary solve.
 
 ## Lifting-line restart past stall
 
 The line search can stop at a nonzero residual where the lift curve
-turns over. A failed lifting-line solve with a post-stall strip starts
-a second pass. It uses the single-variable form of scheme 2 in
+turns over. After a failed lifting-line solve with a post-stall strip,
+try two methods in order. Both use the single-variable trajectory of
+scheme 2 in
 [Mukherjee and Gopalarathnam (2006, Fig. 3a,b and steps 5 to 11)](https://doi.org/10.2514/1.15149)
 and [Wu, Gopalarathnam and Kim (2005, pp. 2-3, Fig. 2a,b)](https://ntrs.nasa.gov/citations/20050207439).
 
@@ -417,9 +418,33 @@ Let $c_j$ be the current strip lift coefficient, $a_j$ its inviscid
 slope [1/rad] and $d_j=D_{jj}$ [1/rad]. If only correction $j$ changes
 by $h$ [rad], the lift becomes $c_j-d_j h$ and the lookup angle changes
 by $(1-d_j/a_j)h$ [rad]. This response is linear, so the diagonal of
-$D$ gives the trajectory without a numerical perturbation. At each
-restart step solve for the angle $\alpha_t$ [rad] where this line
-intersects the interpolated polar $P_j$.
+$D$ gives the trajectory without a numerical perturbation. For a common
+change of all corrections, use the row sum $\sum_k D_{jk}$ in place
+of $d_j$.
+
+### First method. Trajectory starts
+
+Use the trajectory only to estimate starting corrections for the
+ordinary Newton equations. Intersect the common trajectory with the
+straight segments between polar knots. Choose the crossing nearest
+the section zero-lift angle. Update the coupled lifts and repeat the
+construction with the individual strip responses $D_{jj}$. Try this
+start first. For the remaining starts, keep the common estimate only
+on strips past their inviscid stall boundary. Set the other corrections
+to zero. Increase the minimum angle past stall at each start.
+
+Newton uses the original polar interpolation and strip residual at
+each step. A usable root ends the search. The result note says
+`trajectory starts`. If no start gives a usable root, try the second
+method with its full budget.
+
+### Second method. Stall tags
+
+Start with the last converged correction in this sweep direction,
+if available. Reuse the stall tags of a tagged solution. For other
+solutions use the tags from their section angles. At each Newton step
+solve for the angle $\alpha_t$ [rad] where the individual strip
+trajectory intersects the interpolated polar $P_j$.
 
 $$
  (1-d_j/a_j)P_j(\alpha_t)+d_j(\alpha_t-\alpha_{0,j})
@@ -451,29 +476,39 @@ scaling by $1-m_t/a_j+m_t/d_j$. The scaled Jacobian is the ordinary
 strip Jacobian with $m_t$ in place of the slope at the current angle.
 Backtracking still tests the original strip residual. Both that
 residual and the unscaled trajectory residual must meet `tol`.
-The restart rejects a root with a held polar end value or a root
-that trips the circulation oscillation rule of the trust score.
-This rule uses the complete span load and excludes the steps at
-control edges. It can reject small ripples in a converged solution.
-It does not detect every irregular load.
 
-The first restart in a sweep uses the saved correction and tags.
-A primary root supplies its tags from its section angles. Further
-starts first estimate the effect of a common change of all corrections
-($d_j=\sum_k D_{jk}$). Update this estimate once with the coupled lifts.
+For further starts, estimate the effect of a common change of all
+corrections. Update this estimate once with the coupled lifts.
 Also try the wing incidence inside the inviscid stall boundary. Order
 the strips by the angle past stall in the inviscid solution. Expand
 the stalled start from the largest excess angle, with the margin of
 the branch search. Alternate these starts with a contraction of the
 common estimate towards zero. The last starts use the full stalled,
 common, zero and individual strip estimates. Straight segments between
-polar knots only supply initial estimates. The first acceptable root
-wins. The usual branch search then runs separately.
+polar knots only supply initial estimates. A successful result note
+says `stall tags`.
 
-All restart attempts share a second `max_iter` budget. A new start
-costs one step. `iterations` and `details["viscous_iterations"]` count
-the primary steps, the starts and the accepted steps of every attempt.
-They exclude the separate branch search. After a restart, see
+### Acceptance and work limit
+
+Both methods reject a root with a held polar end value or a root
+that trips the circulation oscillation rule of the trust score.
+This rule uses the complete span load and excludes the steps at
+control edges. It can reject small ripples in a converged solution.
+It does not detect every irregular load. Continue with the next
+candidate after a rejection. The first acceptable root wins.
+The usual branch search then runs separately.
+
+The primary solve and each restart method have separate limits of
+`max_iter` steps. All starts of one method share its limit. A new
+start costs one step. The result reports at most `3 * max_iter` steps.
+`iterations` and `details["viscous_iterations"]` count the primary
+steps, the starts and the accepted steps of every restart attempt.
+They exclude line search trials and the separate branch search.
+The branch search can run two more solves of up to `max_iter` steps
+each. If a live polar needs an extension, the primary solve runs
+again. Only the run with the extended polar counts in the result.
+
+After a restart, see
 `primary_iterations`, `recovery_runs`, `recovery_residual_histories` and
 `rejected_sawtooth` in `details`. On success the main history includes
 all attempts. On failure the history describes the returned state.
@@ -501,21 +536,23 @@ The list can change with the start and numerical round-off.
 
 | Section point | Panels per semi-span | Individual failures [deg] | Sweep failures [deg] |
 |---|---:|---|---|
-| `weissinger` | 10 | 26, 30 | -18, 23, 25, 30 |
+| `weissinger` | 10 | 26, 30 | -18, 25, 30 |
 | `quarter_chord` | 10 | none | 22 to 25 |
-| `weissinger` | 20 | 20, 30 | -25 to -24, -22, -20 to -18, -16, -14, 18 to 19, 21 to 22, 26 to 30 |
-| `quarter_chord` | 20 | 20, 23, 26, 30 | -19, -17, 21 to 25 |
-| `weissinger` | 40 | 23, 26, 30 | -29, -27 to -25, -23 to -18, -14, 19 to 21, 26 to 27, 29 to 30 |
-| `quarter_chord` | 40 | 20, 23, 26, 30 | -26 to -25, -23 to -17, 18 to 19, 21, 24 to 30 |
-| `weissinger` | 80 | 23, 26, 30 | -30 to -23, -20 to -18, -16, 17, 22 to 30 |
-| `quarter_chord` | 80 | 26, 30 | -30 to -23, -20 to -18, -16 to -14, 16, 19, 21 to 30 |
+| `weissinger` | 20 | 30 | -25 to -24, -22, -20 to -19, -14, 26 to 30 |
+| `quarter_chord` | 20 | 23, 26, 30 | -19 to -18, 22 to 25 |
+| `weissinger` | 40 | none | -27 to -25, -23 to -22, -20, -18, -14 |
+| `quarter_chord` | 40 | 30 | -26, -23 to -19, 27 to 30 |
+| `weissinger` | 80 | none | -28 to -23, -20, -18, -16 |
+| `quarter_chord` | 80 | 30 | -28 to -23, -19, -16, -14, 16, 30 |
 
-For a separate sweep from 15 to 30 deg with 10 panels per semi-span
-and 150 steps per pass, the Weissinger failures were at 23, 25 to 28, 30 deg.
-The quarter-chord sweep converged at every angle. The tests check the
-second difference of lift and the changes in strip angles on the same
-branch. They also check that a restart can follow its own solution at
-close intervals. Compare the lift only on meshes that have a solution.
+The separate positive sweep uses 10 panels per semi-span and 150 steps
+per pass. The Weissinger sweep from 15 to 30 deg failed at 25 to 28 and 30 deg.
+The quarter-chord sweep converged at every angle.
+Between 23 and 24 deg, the largest change in a Weissinger strip angle
+was 3.174 deg. This exceeds the 3 deg continuity check in the test.
+Both roots passed the circulation check. The post-stall strip pattern
+did not change. Inspect the strip angles even when `branch_change`
+is false. Compare lift only on meshes that have a solution.
 A failed search does not prove that a solution is absent. A small
 residual does not establish physical accuracy.
 

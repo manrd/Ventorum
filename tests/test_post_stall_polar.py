@@ -303,6 +303,7 @@ def _check_strip_lift(result, polar):
         assert data["recovery_runs"] == len(data["recovery_residual_histories"])
         assert data["recovery_residual_histories"][-1][-1] == result.residual_history[-1]
         assert any("post-stall restart" in w for w in result.totals.trust.warnings)
+        assert sum("trajectory starts" in w or "stall tags" in w for w in data["notes"]) == 1
         assert not any("Spanwise circulation oscillates" in w for w in result.totals.trust.warnings)
         assert result.iterations == data["primary_iterations"] + sum(map(len, data["recovery_residual_histories"]))
     _check_strip_equations(result, polar)
@@ -340,9 +341,44 @@ def _check_failed_restart(result):
     assert any(f"did not converge in {result.iterations} iterations" in note for note in data["notes"])
 
 
+@pytest.fixture(params=["both", "tagged"])
+def restart_passes(request, monkeypatch):
+    """Check the full search and the tagged pass when the first pass has no starts."""
+    import ventorum.viscous.alpha_correction as coupling
+
+    if request.param == "tagged":
+        monkeypatch.setattr(coupling, "_trajectory_starts", lambda *args: iter(()))
+    return request.param
+
+
+@pytest.mark.parametrize("point,n,angles", [
+    ("weissinger", 20, (20, 23)),
+    ("quarter_chord", 20, (20,)),
+    ("weissinger", 40, (23, 26, 30)),
+    ("quarter_chord", 40, (20, 23, 26)),
+    ("weissinger", 80, _ANGLES),
+    ("quarter_chord", 80, (26,)),
+])
+def test_lifting_line_uses_clean_trajectory_starts_first(point, n, angles):
+    """Keep clean roots of ordinary Newton, even if stall tags give a different root."""
+    polar = _complete(_section())
+    for angle in angles:
+        result, = _lifting_line(point, [angle], n, max_iter=150)
+        _check_strip_lift(result, polar)
+        assert any("trajectory starts" in note for note in result.details["notes"])
+        assert result.iterations - result.details["primary_iterations"] <= 150
+        if (point, n, angle) == ("weissinger", 20, 23):
+            assert result.details["recovery_runs"] == 2
+            assert result.details["rejected_sawtooth"] == 0
+        if (point, n, angle) == ("weissinger", 80, 20):
+            # The first root oscillates. The next start gives a usable root.
+            assert result.details["recovery_runs"] == 2
+            assert result.details["rejected_sawtooth"] == 1
+
+
 @pytest.mark.parametrize("point", _POINTS)
 @pytest.mark.parametrize("angle", (15, *_ANGLES))
-def test_lifting_line_past_stall_and_mesh_refinement(point, angle):
+def test_lifting_line_past_stall_and_mesh_refinement(point, angle, restart_passes):
     """Test closure or rejection on every mesh. Compare CL only for actual roots."""
     polar = _complete(_section())
     lift = []
@@ -357,7 +393,10 @@ def test_lifting_line_past_stall_and_mesh_refinement(point, angle):
         limit = 50 if n == 10 else 150
         result, = _lifting_line(point, [angle], n, limit)
         primary = result.details.get("primary_iterations", result.iterations)
-        assert primary <= limit and result.iterations - primary <= limit
+        if restart_passes == "tagged":
+            assert primary <= limit and result.iterations - primary <= limit
+        else:
+            assert primary <= limit and result.iterations - primary <= 2 * limit
         assert result.details["factorization_count"] == 1
         if angle in unresolved[point][n] and not result.converged:
             _check_failed_restart(result)
@@ -367,7 +406,7 @@ def test_lifting_line_past_stall_and_mesh_refinement(point, angle):
         if n == 10 and (point, angle) == ("quarter_chord", 20):
             assert result.details["non_unique"]
             assert len(result.details["branches"]) >= 2
-        if n == 20 and (point, angle) == ("weissinger", 23):
+        if restart_passes == "tagged" and n == 20 and (point, angle) == ("weissinger", 23):
             # Earlier roots close the equations but fail the circulation check.
             assert result.details["rejected_sawtooth"] > 0
             assert result.details["recovery_runs"] > result.details["rejected_sawtooth"]
@@ -393,6 +432,12 @@ def test_lifting_line_post_stall_sweep(point):
         else:
             _check_strip_lift(result, polar)
     assert any(r.converged and r.details.get("recovery_runs") for r in results)
+    # The two searches used separately missed different sweep points.
+    # Require every incidence where either found a clean restart.
+    for angle in ((17, 23, 24) if point == "weissinger" else (21,)):
+        recovered = results[angle - 15]
+        assert recovered.converged and recovered.details["recovery_runs"] > 0
+        assert not any("Spanwise circulation oscillates" in w for w in recovered.totals.trust.warnings)
     for prev, cur in zip(results, results[1:]):
         if not (prev.converged and cur.converged):
             assert not cur.details["branch_change"]
@@ -414,16 +459,25 @@ def test_lifting_line_post_stall_sweep(point):
             assert abs(left.totals.CL - 2 * mid.totals.CL + right.totals.CL) < 0.04
 
 
-def test_lifting_line_restart_continues_the_last_recovered_branch():
-    """A repeated incidence needs only the new start. Follow each strip on this branch."""
+def test_lifting_line_restart_continues_the_last_recovered_branch(restart_passes):
+    """A repeated incidence needs only one tagged start. Follow each strip on this branch."""
     polar = _complete(_section())
     results = _lifting_line("quarter_chord", [20., 20., 20.01, 20.02])
     for result in results:
         _check_strip_lift(result, polar)
         assert not result.details["branch_change"]
     repeat = results[1]
-    assert repeat.details["recovery_runs"] == 1
-    assert repeat.iterations == repeat.details["primary_iterations"] + 1
+    if restart_passes == "tagged":
+        assert repeat.details["recovery_runs"] == 1
+        assert repeat.iterations == repeat.details["primary_iterations"] + 1
+    else:
+        for result in results[:2]:
+            data = result.details
+            assert any("stall tags" in note for note in data["notes"])
+            assert data["rejected_sawtooth"] > 0
+            assert data["recovery_runs"] > data["rejected_sawtooth"]
+            assert 50 < result.iterations - data["primary_iterations"] <= 100
+        assert len(repeat.details["recovery_residual_histories"][-1]) == 1
     np.testing.assert_array_equal(repeat.details["delta"], results[0].details["delta"])
     angles = np.degrees([r.details["alpha_eff"] for r in results])
     assert np.max(np.abs(np.diff(angles, axis=0))) < 0.1
@@ -499,21 +553,32 @@ def test_lifting_line_keeps_converged_roots(monkeypatch, point):
 
 
 @pytest.mark.parametrize("limit", [1, 12])
-def test_lifting_line_post_stall_iteration_limit(limit):
-    """Count both passes and do not report a branch on failure."""
+def test_lifting_line_post_stall_iteration_limit(limit, restart_passes):
+    """Each restart method has its own budget. Do not report a branch on failure."""
     with pytest.warns(RuntimeWarning, match="did not converge"):
         result, = _lifting_line("weissinger", [26], max_iter=limit, relaxation=0.1)
     assert not result.converged and result.details["primary_iterations"] == limit
-    assert result.iterations == 2 * limit
+    _check_failed_restart(result)
+    if restart_passes == "tagged":
+        assert result.iterations == 2 * limit
+    else:
+        assert list(map(len, result.details["recovery_residual_histories"])) == [limit, limit]
+        assert result.iterations == 3 * limit
     assert result.totals.trust.factors["numerical"] >= NONCONVERGENCE_PENALTY
     assert not result.details["non_unique"] and "branches" not in result.details
     if limit == 12:
-        assert result.details["recovery_runs"] == 1
+        if restart_passes == "tagged":
+            assert result.details["recovery_runs"] == 1
+        else:
+            assert result.details["recovery_runs"] == 2
         assert result.residual_history[-1] > 1e-10
     with pytest.warns(RuntimeWarning, match="did not converge"):
         direct, = _lifting_line("weissinger", [26], max_iter=limit)
     _check_failed_restart(direct)
-    assert direct.iterations - direct.details["primary_iterations"] == limit
+    if restart_passes == "tagged":
+        assert direct.iterations - direct.details["primary_iterations"] == limit
+    else:
+        assert direct.iterations - direct.details["primary_iterations"] == 2 * limit
 
 
 @pytest.mark.parametrize("angle", [26, 30])

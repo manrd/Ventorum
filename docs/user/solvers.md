@@ -143,31 +143,42 @@ trust even when Newton converges and all reads are inside the table.
 Check each solution branch separately.
 
 Past stall the section lift can fall as the angle increases. If the
-lifting line (`model="llt"`) fails with a post-stall strip, it gets
-a second pass of up to `max_iter` steps. At every restart step the
-[strip trajectory and the polar](../theory/viscous_alpha_correction.md#lifting-line-restart-past-stall)
-set the target lift. Stall tags select the crossing. The solver tries
-the last converged sweep solution first, including a restart solution.
-Only primary solutions can start the next primary solve.
+lifting line (`model="llt"`) fails with a post-stall strip, it tries
+[two restart methods](../theory/viscous_alpha_correction.md#lifting-line-restart-past-stall)
+in order. Read `result.details["notes"]` to see which method found a root.
+
+1. With `trajectory starts`, the solver uses polar crossings nearest
+   the zero-lift angle to start Newton. It then solves the original
+   strip equations.
+2. If the first method fails, the solver uses `stall tags` to select
+   a target crossing at each Newton step. It first tries the last
+   converged sweep solution, including a restart solution.
+
+Only primary solutions can start the next primary solve. The first
+usable restart root ends the search.
 
 Check `result.converged` and the trust warnings at each angle. A
-restart must match the strip equations and pass the circulation
-oscillation check. If no restart qualifies, the solver can show an
-oscillating root for diagnosis. Otherwise it returns the failed primary
+restart must match the strip equations, stay in the polar table
+and pass the circulation oscillation check. If no restart qualifies,
+the solver shows the first oscillating root inside the table for
+diagnosis. If it found no such root, it returns the failed primary
 iterate. In both cases `converged` is false. Do not use the loads, even
-if the last residual is small. A converged primary
-solution can still carry an oscillation warning. Inspect its strip
+if the last residual is small. A converged primary solution can still
+carry an oscillation warning. Inspect its strip
 angles before you use it. A change in the post-stall strip pattern
 between adjacent converged results sets `result.details["branch_change"]`.
 
-`result.iterations` counts both passes, including each change of
-start. It excludes the search for other branches. Check
+Each of the three passes can use `max_iter` steps.
+`result.iterations` counts up to `3 * max_iter` steps, including
+each change of start. It excludes the search for other branches. Check
 `result.details.get("recovery_runs", 0)` for the number of restart
 attempts. After a restart, `primary_iterations` gives the first
 pass count and `rejected_sawtooth` counts oscillating roots.
 
 For the rectangular wing with the completed polar, the default
-section point still fails at 26 and 30 deg on the 10-panel mesh.
+section point still fails at 26 and 30 deg with 10 panels per semi-span.
+Even two converged angles with the same stall pattern can show an
+abrupt change in a strip angle.
 See the [mesh and sweep limits](../theory/viscous_alpha_correction.md#known-limits-on-the-rectangular-wing)
 before you use this model past stall.
 

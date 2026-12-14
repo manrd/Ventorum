@@ -104,10 +104,11 @@ Residual and Newton iteration for the one-variable model::
 
 with a backtracking line search, an optional under-relaxation factor and
 a damped fixed-point step when the Newton step fails. If the lifting
-line fails past stall, each restart step targets the intersection of
-the strip trajectory and the lift curve. Use the stall tags of Wu,
-Gopalarathnam and Kim (2005, Fig. 2) and Mukherjee and Gopalarathnam
-(2006, scheme 2, Fig. 3). Test the original strip equations as well.
+line fails past stall, first use the trajectory of Mukherjee and
+Gopalarathnam (2006, scheme 2, Fig. 3) for Newton starts only. If
+these fail, use the stall tags of Wu, Gopalarathnam and Kim (2005,
+Fig. 2) to select the target crossing at each step. Test the original
+strip equations and the span load in both passes.
 
 References
 ----------
@@ -1551,7 +1552,11 @@ def _alpha_cl_extremum(polar: Any, circulation: bool = False, *, negative: bool 
     the ground), so the function returns None for it, as
     :func:`ventorum.core.trust.polar_limits` does.
     """
-    table = _polar_lift_table(polar, circulation)
+    return _table_cl_extremum(_polar_lift_table(polar, circulation), negative)
+
+
+def _table_cl_extremum(table: tuple[np.ndarray, np.ndarray] | None, negative: bool) -> float | None:
+    """Return the angle [rad] of an interior lift extremum, if present."""
     if table is None:
         return None
     alpha, cl = table
@@ -1679,6 +1684,25 @@ def _trajectory_start(
     return seed
 
 
+def _trajectory_starts(tables, alpha0, a_sec, cl0, D):
+    """Yield Newton starts [rad] from the crossings nearest zero lift.
+
+    Adapt the trajectory of Mukherjee and Gopalarathnam (2006, Fig. 3a).
+    First change all strips together, then each strip alone. Next keep
+    the common estimate only on strips past stall. Move the boundary
+    towards the largest excess angle [rad]. These starts have no tags.
+    """
+    collective = _trajectory_start(tables, alpha0, a_sec, np.zeros_like(cl0), cl0, D.sum(axis=1))
+    yield _trajectory_start(tables, alpha0, a_sec, collective, cl0 - D @ collective, D.diagonal()), None
+    excess = np.zeros_like(cl0)
+    for i, angle in enumerate(alpha0 + cl0 / a_sec):
+        stall = _table_cl_extremum(tables[i], angle < 0)
+        if stall is not None:
+            excess[i] = stall - angle if angle < 0 else angle - stall
+    for threshold in np.unique(excess[excess > 0]):
+        yield np.where(excess >= threshold, collective, 0.), None
+
+
 def _stall_tags(previous, multiple, single, surfaces):
     """Fill ambiguous attached runs between stalled strips on the same surface.
 
@@ -1757,11 +1781,12 @@ def _recover_llt(
     full: Callable,
     incidence: float,
 ) -> dict:
-    """Try scheme 2 after a failed post-stall primary solve.
+    """Try trajectory starts, then scheme 2 after a failed post-stall solve.
 
-    Use the crossing on the attached or stalled branch at each step
-    (Mukherjee and Gopalarathnam 2006, Fig. 3b). The response D and
-    section slopes are in 1/rad. Corrections and incidence are in rad.
+    Only the second restart pass selects a crossing at each step
+    (Mukherjee and Gopalarathnam 2006, Fig. 3b). Each pass can use
+    max_iter steps. The response D and section slopes are in 1/rad.
+    Corrections and incidence are in rad.
     """
     if not max_iter or not np.any(_strip_stall_state(polars, primary["alpha_v"], primary["m"], use_circ)[0]):
         return primary
@@ -1816,7 +1841,7 @@ def _recover_llt(
     inviscid = alpha0 + cl0 / a_sec
     stalled = tags_at(inviscid)
 
-    def starts():
+    def tagged_starts():
         if previous is not None and previous.details["delta"].size == lattice.n_strips:
             tags = previous.details.get("recovery_stall_tags")
             prior = tags[strips] if tags is not None else tags_at(previous.details["alpha_eff"][strips])
@@ -1857,43 +1882,60 @@ def _recover_llt(
         yield zero, stalled
         yield _trajectory_start(tables, alpha0, a_sec, collective, cl0 - D @ collective, d, stalled), stalled
 
-    remaining = max_iter
     histories = []
     rejected = 0
     diagnostic = None
     first = len(primary["hist"]) - 1
-    for seed, tags in starts():
-        trial = newton(seed, remaining - 1, target, tags)
-        histories.append(trial["hist"])
-        remaining -= len(trial["hist"])
-        if trial["converged"]:
-            loads = loads_of(trial)
-            spanwise = loads[0].spanwise
-            stats = lattice_spanwise_stats(lattice, spanwise)
-            if stats is None:
-                scale = max(np.max(np.abs(sw.gamma)) for sw in spanwise)
-                run = max(_sign_change_run(sw.gamma, case_scale=scale) for sw in spanwise)
-            else:
-                run = stats["sign_change_run"]
-            held = np.any(_strip_stall_state(polars, trial["alpha_v"], trial["m"], use_circ)[1])
-            if run >= _SAW_TOOTH_RUN:
-                rejected += 1
-                if diagnostic is None and not held:
-                    # Keep the first closed solution for inspection. It
-                    # cannot supply a branch or a continuation state.
-                    diagnostic = dict(trial, converged=False, recovery_loads=loads,
-                                      primary_residual_history=primary["hist"])
-            elif not held:
-                trial["recovery_loads"] = loads
+
+    def acceptable(trial):
+        nonlocal rejected, diagnostic
+        loads = loads_of(trial)
+        spanwise = loads[0].spanwise
+        stats = lattice_spanwise_stats(lattice, spanwise)
+        if stats is None:
+            scale = max(np.max(np.abs(sw.gamma)) for sw in spanwise)
+            run = max(_sign_change_run(sw.gamma, case_scale=scale) for sw in spanwise)
+        else:
+            run = stats["sign_change_run"]
+        held = np.any(_strip_stall_state(polars, trial["alpha_v"], trial["m"], use_circ)[1])
+        if run >= _SAW_TOOTH_RUN:
+            rejected += 1
+            if diagnostic is None and not held:
+                # Keep the first closed solution for inspection. It
+                # cannot supply a branch or a continuation state.
+                diagnostic = dict(trial, converged=False, recovery_loads=loads,
+                                  primary_residual_history=primary["hist"])
+            return False
+        if held:
+            return False
+        trial["recovery_loads"] = loads
+        return True
+
+    starts = _trajectory_starts(tables, alpha0, a_sec, cl0, D)
+    for candidates, trajectory in ((starts, None), (tagged_starts(), target)):
+        remaining = max_iter
+        for seed, tags in candidates:
+            # The first residual counts the new start, even if no step succeeds.
+            trial = newton(seed, remaining - 1, trajectory, tags)
+            histories.append(trial["hist"])
+            remaining -= len(trial["hist"])
+            if trial["converged"] and acceptable(trial):
+                if trajectory is None:
+                    trial["tags"] = tags_at(trial["alpha_v"])
+                    trial["recovery_method"] = "trajectory starts"
+                else:
+                    trial["recovery_method"] = "stall tags"
                 trial["hist"] = primary["hist"] + [value for run in histories for value in run]
                 primary = trial
                 break
-        if remaining == 0:
+            if remaining == 0:
+                break
+        if primary["converged"]:
             break
     if not primary["converged"] and diagnostic is not None:
         primary = diagnostic
     primary["primary_iterations"] = first
-    primary["total_iterations"] = first + max_iter - remaining
+    primary["total_iterations"] = first + sum(map(len, histories))
     primary["recovery_residual_histories"] = histories
     primary["rejected_sawtooth"] = rejected
     return primary
@@ -2389,8 +2431,8 @@ def _solve_condition(
             res_notes.append(_not_converged_note(sol, max_iter, tol))
         elif "recovery_residual_histories" in sol:
             res_notes.append(
-                f"The lifting line converged after a post-stall restart in {sol['total_iterations']} "
-                "iterations across both passes. "
+                f"The lifting line converged after a post-stall restart with {sol['recovery_method']} "
+                f"in {sol['total_iterations']} iterations across all passes. "
                 "Other branches can exist. Check the strip angles and repeat with a finer mesh."
             )
         if sol.get("rejected_sawtooth"):
@@ -2608,9 +2650,10 @@ def solve_viscous(
         ``Cm0 = 0`` (the ``LinearAirfoil`` default) removes the inviscid
         2D moment of a cambered section.
     max_iter : int
-        Largest number of primary iterations per condition. All lifting-line
-        restarts together have a separate limit of the same size. Each new
-        start counts as one step. The result counts steps of both passes.
+        Largest number of primary iterations per condition. Each of the
+        two lifting-line restart methods has the same separate limit.
+        Each new start counts as one step. The result counts at most
+        three times this limit, excluding the search for other branches.
     tol : float
         Tolerance on the largest strip Cl residual [-] and, for two
         variables, the largest strip Cm residual [-].
@@ -2659,10 +2702,13 @@ def solve_viscous(
     -----
     A sweep runs from the angle nearest to zero upward and from there
     downward. A primary solve uses the last converged primary corrections.
-    The first lifting-line restart uses the last converged corrections,
-    including a restart. Each restart step targets the selected polar
-    crossing (Mukherjee and Gopalarathnam 2006, Fig. 3). Reject roots
-    with oscillating circulation or angles outside the polar. See
+    After a post-stall failure the lifting line first tries Newton
+    from the polar crossings nearest zero lift. If necessary, it then
+    uses stall tags to select a target crossing at each step (Mukherjee
+    and Gopalarathnam 2006, Fig. 3). The tagged pass first tries the
+    last converged corrections, including a restart. Both passes reject
+    oscillating circulation and angles outside the polar. The result
+    notes identify the successful method. See
     ``primary_iterations``, ``recovery_runs``, ``recovery_residual_histories``
     and ``rejected_sawtooth`` in ``details`` after a restart. A change of
     the post-stall mask between adjacent converged lifting-line results
