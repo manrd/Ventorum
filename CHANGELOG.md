@@ -230,6 +230,11 @@ a minor version can change a public interface.
 
 ### Changed
 
+- The agent and MCP work estimate of the unsteady panel march counts the
+  per-step work of the pressure Kutta condition (Newton iterations, singular
+  value check, strip sensitivities, edge updates and a dense bound on the
+  surface gradient), so a pressure run is refused before assembly when it
+  exceeds the budget. Morino estimates do not change.
 - The viscous 3D panel coupling inherits the closed-edge closure of the 2D
   solver through its fine section lift reference: with a fixed polar, panel
   V1 results of sharp-edged sections change by up to about 1 %. An AR 40

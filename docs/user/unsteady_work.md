@@ -45,6 +45,25 @@ height or attitude can change the image matrix. The estimate allows
 these changes at every step. Symmetry or a fixed pose can reduce the
 actual work.
 
+Morino sets the wake strength from the doublet jump. With
+`panel_kutta="pressure"`, the estimate also reserves the full Newton
+iteration limit at each sample, including time zero. Each iteration
+allows for the strip sensitivities, the pressure Jacobian solve and
+the trailing-edge updates during the line search. It also allows for
+the singular value check of the Jacobian and a least-squares step.
+The solver can reuse the sensitivities and stop early.
+
+A disturbed steady start can require a separate pressure solve on the
+initial sheet. The estimate includes that solve and the steady reference
+work. The free-flight tools also allow for an initial sheet in the trim
+probe. For an indicial response the estimate counts Newton iterations
+in both histories and allows for the steady perturbations.
+
+A steady pressure solve applies the sparse surface gradient at each
+evaluation. Its stencil is not known before the mesh operator is
+built, so the estimate bounds the operator by a dense matrix. This
+bound can be much larger than the actual work.
+
 At fixed end time, a larger `resolution` increases both the chord
 count and the number of steps. An explicit `dt` [s] sets the step
 independently and can give a trust note. The panel indicial response

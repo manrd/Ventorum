@@ -8,6 +8,7 @@ import pytest
 import ventorum as vt
 from ventorum.agent import call_tool, get_tool_schemas, handle_message, tools
 from ventorum.agent.schemas import build_aircraft_from_spec, build_flight_condition_from_spec
+from ventorum.panel3d import kutta as pressure
 from ventorum.panel3d.solver import PanelSolver
 from ventorum.panel3d.unsteady import _PanelStepper
 
@@ -20,10 +21,14 @@ BODY = {"mass_kg": 250.0, "inertia_kg_m2": {"xx": 50.0, "yy": 75.0, "zz": 100.0}
 TOOLS = ("time_response", "free_flight", "time_response_batch", "free_flight_batch", "indicial_response")
 
 
-def _mcp(tool, args):
+def _mcp_reply(tool, args):
     request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                "params": {"name": "ventorum_" + tool, "arguments": args}}
-    reply = json.loads(handle_message(json.dumps(request, allow_nan=False)))["result"]
+    return json.loads(handle_message(json.dumps(request, allow_nan=False)))["result"]
+
+
+def _mcp(tool, args):
+    reply = _mcp_reply(tool, args)
     assert reply["isError"] is False, reply
     return json.loads(reply["content"][0]["text"])
 
@@ -200,15 +205,19 @@ def test_panel_budget_precedes_the_solve(monkeypatch, tool, kutta):
     if tool == "indicial_response":
         args.update(kind="alpha", s_end=1.0)
         limit = vt.indicial_response(ac, fc, sett, kind="alpha", s_end=1.0, resolution=1.5, estimate_only=True)
+        morino = 244276
     else:
         args.update(t_end_s=0.025)
         limit = vt.time_response(ac, fc, sett, t_end=0.025, resolution=1.5, estimate_only=True)
+        morino = 108210
         if tool.startswith("free_flight"):
             args.update(**BODY, max_subiterations=3)
             limit *= 3
+            morino *= 3
         if tool.endswith("_batch"):
             args.update(cases=[{}, {}])
             limit *= 2
+            morino *= 2
 
     def fail(*args, **kwargs):
         pytest.fail("An over-budget call must stop before assembly.")
@@ -219,12 +228,19 @@ def test_panel_budget_precedes_the_solve(monkeypatch, tool, kutta):
     out = call_tool(tool, args)
     assert out["status"] == "error" and out["error"]["type"] == "invalid_input", out
     assert f"estimated work is {limit} units" in out["error"]["message"]
+    if kutta == "pressure":
+        assert morino <= tools.MAX_CALL_WORK
+        reply = _mcp_reply(tool, args)
+        assert reply["isError"] is True
+        assert json.loads(reply["content"][0]["text"])["error"] == out["error"]
+    else:
+        assert limit == morino
 
 
-@pytest.mark.parametrize("height,flap", [(None, False), (0.6, False), (None, True), (0.6, True)])
-def test_panel_estimate_covers_counted_work(monkeypatch, height, flap):
+@pytest.fixture
+def panel_work(monkeypatch):
     """Count actual body and wake pairs, factorizations and triangular solves."""
-    counts = dict(body=0, wake=0, lu=0.0, triangular=0.0, woodbury=0.0)
+    counts = dict(body=0, wake=0, lu=0.0, triangular=0.0, woodbury=0.0, sensitivity=0.0)
 
     def count(name, key, cost):
         original = getattr(PanelSolver, name)
@@ -240,23 +256,43 @@ def test_panel_estimate_covers_counted_work(monkeypatch, height, flap):
     count("_doublet", "wake", lambda s, points, panels: len(points) * len(panels))
     count("_factorize", "lu", lambda s, a: tools._lu_work(len(a)))
     count("_lu_solve", "triangular", lambda s, lu, rhs: 2 * len(rhs) * rhs.size / tools._RING_PAIR_FLOPS)
+    # The steady solve can use the SciPy factors directly for its strip columns.
+    count("_solve_host", "triangular", lambda s, cfg, parity, rhs: (
+        2 * len(rhs) * rhs.size / tools._RING_PAIR_FLOPS if isinstance(cfg.systems[parity][0], np.ndarray) else 0
+    ))
     solve = _PanelStepper._solve
 
     def counted_solve(stepper, rhs, first):
         if first is not None:
             counts["woodbury"] += tools._lu_work(len(first))
-        return solve(stepper, rhs, first)
+        mu, sensitivity = solve(stepper, rhs, first)
+        if sensitivity is not None:
+            n, s = sensitivity.shape
+            # Solve for the identity columns. Form the body response and apply it.
+            counts["sensitivity"] += 2 * (s**3 + n * s**2 + n * s) / tools._RING_PAIR_FLOPS
+        return mu, sensitivity
 
     monkeypatch.setattr(_PanelStepper, "_solve", counted_solve)
+    return counts
+
+
+@pytest.mark.parametrize("height,flap,baseline", [
+    (None, False, (42050, 73186)), (0.6, False, (129937, 201188)),
+    (None, True, (457502, 584999)), (0.6, True, (728952, 1009319)),
+])
+def test_panel_estimate_covers_counted_work(panel_work, height, flap, baseline):
+    """Keep the exact Morino estimates for impulsive and steady starts."""
+    counts = panel_work
     ac = build_aircraft_from_spec(wing=FLAPPED if flap else WING)
     fc = vt.FlightCondition(V_inf=20.0, alpha=0.02, beta=0.01, h=height)
     sett = vt.SolverSettings(solver_type="panel3d", n_panels=4, n_chord=6, panel_backend="numpy", panel_cache=False)
     options = {"n_steps": 4, "motion": {"pitch": lambda t: 0.1 * t}}
     if flap:
         options["controls"] = {"flap": lambda t: 0.2 * t}
-    for wake in ("impulsive", "steady"):
+    for wake, expected in zip(("impulsive", "steady"), baseline, strict=True):
         counts.update(dict.fromkeys(counts, 0))
         estimate = vt.time_response(ac, fc, sett, initial_wake=wake, estimate_only=True, **options)
+        assert estimate == expected
         assert estimate == tools._time_march_work(
             ac, sett, fc, n_steps=4, dt_s=None, t_end_s=None,
             initial_wake=wake, controls=("flap",) if flap else (),
@@ -267,3 +303,155 @@ def test_panel_estimate_covers_counted_work(monkeypatch, height, flap):
         assert counts["wake"] > 0 and counts["body"] > 0 and counts["lu"] > 0 and counts["triangular"] > 0
         assert counts["woodbury"] > 0
         assert sum(counts.values()) <= estimate <= 3 * sum(counts.values())
+
+
+@pytest.fixture
+def pressure_work(monkeypatch, panel_work):
+    """Count the sensitivity columns, Newton systems, SVDs, gradients and every line-search trial."""
+    counts = panel_work
+    counts.update(newton=0.0, svd=0.0, edge=0.0, gradient=0.0)
+    fits = []
+    newton = pressure._newton_pressure
+    singular = pressure._numerically_singular
+    gradient = pressure.surface_gradient
+
+    def counted_singular(jac):
+        # Golub-Reinsch singular values of a square matrix: 8 n^3 / 3 flops.
+        counts["svd"] += 8 * len(jac) ** 3 / 3 / tools._RING_PAIR_FLOPS
+        return singular(jac)
+
+    def counted_gradient(operator, mu):
+        columns = 1 if np.ndim(mu) == 1 else np.shape(mu)[1]
+        counts["gradient"] += 2 * operator.nnz * columns / tools._RING_PAIR_FLOPS
+        return gradient(operator, mu)
+
+    def counted_newton(mu, z, evaluate, g_z, up, lo, speed, limit, tol, edge, rate_z=None):
+        # A trial updates the doublets. A march also updates the three
+        # gradient components and the material rate on both edge panels.
+        def trial(value, delta):
+            entries = z.size
+            if rate_z is not None:
+                entries += g_z.size + rate_z.size
+            counts["edge"] += 2 * entries / tools._RING_PAIR_FLOPS
+            return evaluate(value, delta)
+
+        result = newton(mu, z, trial, g_z, up, lo, speed, limit, tol, edge, rate_z)
+        s = len(up)
+        # Two velocity dot products per entry, plus the unsteady rate difference.
+        jac = 2 * s * s * g_z.shape[1] * 2 + (2 * s * s if rate_z is not None else 0)
+        counts["newton"] += result.n_iters * (tools._lu_work(s) + (2 * s**2 + jac) / tools._RING_PAIR_FLOPS)
+        # A least-squares step costs at most a full SVD: 21 n^3 flops.
+        counts["svd"] += result.lstsq_steps * 21 * s**3 / tools._RING_PAIR_FLOPS
+        if rate_z is not None:
+            fits.append(result.n_iters)
+        return result
+
+    monkeypatch.setattr(pressure, "_newton_pressure", counted_newton)
+    monkeypatch.setattr(pressure, "_numerically_singular", counted_singular)
+    monkeypatch.setattr(pressure, "surface_gradient", counted_gradient)
+    return counts, fits
+
+
+@pytest.mark.parametrize("case", ["free", "ground", "flap", "flight", "trim", "indicial"])
+def test_pressure_work_covers_newton_and_edge_updates(monkeypatch, pressure_work, case):
+    """Check the budget and each pressure part against real solves on the full mesh."""
+    counts, fits = pressure_work
+    flap = case in ("flap", "flight", "trim")
+    ac = build_aircraft_from_spec(wing=FLAPPED if flap else WING)
+    fc = vt.FlightCondition(V_inf=20.0, alpha=0.02, beta=0.01, h=None if case == "free" else 0.6)
+    sett = vt.SolverSettings(solver_type="panel3d", n_panels=4, n_chord=6, panel_backend="numpy",
+                             panel_cache=False, panel_kutta="pressure")
+    if case == "indicial":
+        options = dict(kind="alpha", s_end=1.0)
+    else:
+        options = dict(n_steps=2, initial_wake="impulsive" if case == "free" else "steady")
+        if flap:
+            options["controls"] = {"flap": lambda t: 0.2 * t}
+        if case in ("flight", "trim"):
+            iterations = 1 if case == "trim" else 3
+            if case == "trim":
+                options["gust"] = vt.one_minus_cosine(0.5, 2.0, "vertical")
+            size = tools._panel_march_size(ac, sett, fc, ("flap",), 1.0)
+        else:
+            options["motion"] = {"pitch": lambda t: 0.1 * t}
+
+    def estimate_of(kutta):
+        s = sett.clone()
+        s.panel_kutta = kutta
+        if case == "indicial":
+            return vt.indicial_response(ac, fc, s, estimate_only=True, **options)
+        if case in ("flight", "trim"):
+            return iterations * tools._panel_march_work(
+                size, ground=True, moving=True, steady=True, n_steps=2, t_end_s=None, dt_s=None,
+                n_marches=1, coupled=True, panel_kutta=kutta,
+            )
+        return vt.time_response(ac, fc, s, estimate_only=True, **options)
+
+    estimate = estimate_of("pressure")
+    if case == "indicial":
+        assert estimate > 244276
+        result = vt.indicial_response(ac, fc, sett, **options)
+        assert len(fits) == 2 * len(result.time)
+    elif case in ("flight", "trim"):
+        result = vt.free_flight(ac, fc, sett, mass=250.0, inertia=np.diag([50.0, 75.0, 100.0]),
+                                dofs=("z",), max_subiterations=iterations, **options)
+        assert len(fits) > len(result.time)
+        if case == "trim":
+            # Both the trim probe and step zero solve an initial sheet.
+            assert len(fits) == len(result.time) + 3
+    else:
+        assert estimate == tools._time_march_work(
+            ac, sett, fc, n_steps=2, dt_s=None, t_end_s=None, initial_wake=options["initial_wake"],
+            controls=("flap",) if flap else (),
+        )
+        assert sum(counts.values()) == 0
+        result = vt.time_response(ac, fc, sett, **options)
+        assert len(fits) == len(result.time) + int(options["initial_wake"] == "steady")
+    counted = dict(counts)
+    print("Pressure work", case, "iterations", fits, counted, "estimate", estimate)
+    assert sum(fits) > 0
+    assert all(value > 0 for value in counted.values())
+    assert sum(counted.values()) <= estimate
+
+    # The Morino slack is much larger than the pressure work of these
+    # cases. Check each pressure part alone against its own count, so
+    # that a missing part fails.
+    morino = estimate_of("morino")
+    parts = tools._panel_pressure_work
+    for name in ("newton", "svd", "sensitivity", "edge", "gradient"):
+        with monkeypatch.context() as patch:
+            patch.setattr(tools, "_panel_pressure_work", lambda n, s, name=name: {name: parts(n, s)[name]})
+            reserved = estimate_of("pressure") - morino
+        # Each rounded estimate can lose one unit.
+        assert counted[name] <= reserved + 1, (name, counted[name], reserved)
+
+
+def test_newton_limit_applies_to_step_zero_sheet_and_both_histories(monkeypatch):
+    """Isolate the work per Newton iteration from the common Morino work."""
+    ac = build_aircraft_from_spec(wing=WING)
+    fc = build_flight_condition_from_spec(FC)
+    sett = vt.SolverSettings(solver_type="panel3d", n_panels=4, n_chord=6, panel_kutta="pressure")
+
+    size = tools._panel_march_size(ac, sett, fc, (), 1.0)
+
+    # A whole multiple of the divisor makes the change exact after rounding.
+    limit = pressure.MAX_ITERATIONS
+
+    def increment(steps, steady=False, histories=1, coupled=False):
+        def estimate(iterations):
+            monkeypatch.setattr(pressure, "MAX_ITERATIONS", iterations)
+            return tools._panel_march_work(
+                size, ground=True, moving=False, steady=steady, n_steps=steps, t_end_s=None, dt_s=None,
+                n_marches=histories, coupled=coupled, panel_kutta=sett.panel_kutta,
+            )
+
+        return estimate(limit + 3 * int(tools._RING_PAIR_FLOPS)) - estimate(limit)
+
+    # Remove the steady base. The two histories also have two steady perturbations.
+    one = increment(1)
+    sample = increment(2) - one
+    base = one - 2 * sample
+    assert sample > 0 and base > 0
+    assert increment(2, steady=True) == 4 * sample + 2 * base
+    assert increment(2, steady=True, coupled=True) == 6 * sample + base
+    assert increment(2, histories=2) == 6 * sample + 3 * base

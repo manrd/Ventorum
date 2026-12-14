@@ -292,8 +292,18 @@ For a panel run, give the airfoil geometry in `shape`. The default is NACA
 0012. The panel method uses a prescribed wake. The default
 `settings.panel_kutta="morino"` sets the wake strength from the doublet
 jump. Use `"pressure"` to match the pressures at the trailing edge.
-Both choices use the same work estimate. Check `settings_used.panel_kutta`
-and `trust_notes` on each result. For pressure Kutta, the notes give
+Pressure Kutta adds work to the [budget](#work-budget). The agent and
+MCP server reserve the full Newton iteration limit for each sample,
+including time zero and any separate initial sheet. They count the
+strip sensitivities, the pressure Jacobian solve, the singular value
+check, a least-squares step and the edge updates in the line search.
+This applies to both indicial histories and each free-flight coupling
+trial. The estimate also covers steady pressure solves, with a dense
+bound on the surface gradient. With a fixed mesh, a pressure run can
+exceed the budget even when Morino fits. The tools refuse that call before matrix assembly.
+
+Check `settings_used.panel_kutta` and `trust_notes` on each result.
+For pressure Kutta, the notes give
 the maximum Newton iteration count and the largest absolute edge
 pressure jump. An indicial response reports both marches. If the iteration
 fails, the solver keeps the last iterate and reduces the trust score.
