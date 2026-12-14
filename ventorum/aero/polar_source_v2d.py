@@ -80,6 +80,9 @@ from ventorum.panel2d.viscous import _check_viscous_inputs, _warn_low_re, check_
 #: its interval. The polar drops such an angle like a non-converged one.
 _UNUSABLE_NOTES = ("near-wake sawtooth", "transition rule:")
 
+#: End of the polar name when the polar comes from deflection continuation.
+_CONTINUATION_MARK = "; deflection continuation"
+
 __all__ = ["Ventorum2DPolarSource", "gap_mask", "solver_fingerprint", "solver_revision"]
 
 #: Packages whose source files form the solver fingerprint.
@@ -88,6 +91,29 @@ _FINGERPRINT_PACKAGES = ("panel2d", "ibl2d", "airfoil")
 #: Inputs of the 2D solver that :meth:`Ventorum2DPolarSource.polar` sets
 #: itself; they are not accepted as options.
 _NAMED_SOLVER_INPUTS = frozenset({"bodies", "alpha_deg", "Re", "mach", "height"})
+
+
+def _first_reason(result: Any) -> str:
+    """Return the first reason of a failed direct flap sweep.
+
+    Parameters
+    ----------
+    result : ViscousResult
+        Result of the direct sweep.
+
+    Returns
+    -------
+    str
+        A note with the angle [deg] and the solver reason of the first row.
+    """
+    alphas = np.atleast_1d(np.asarray(result.alpha, dtype=float))
+    reasons = getattr(result, "reason", None)
+    if reasons is None or isinstance(reasons, str):
+        reasons = [reasons or ""] * alphas.size
+    first = next((i for i, r in enumerate(reasons) if r), 0)
+    text = reasons[first] if alphas.size else ""
+    angle = f" at alpha {alphas[first]:g} deg" if alphas.size else ""
+    return f"direct flap sweep did not converge{angle}: {text or 'no reason given'}"
 
 
 def solver_revision() -> str:
@@ -272,6 +298,14 @@ class Ventorum2DPolarSource:
         :meth:`polar` call (the polar name also states it). The polar
         keeps the intervals that bridge a dropped angle in its gap mask
         (:attr:`ventorum.core.datatypes.TabulatedAirfoil.gap_mask`).
+    last_flap_continuation : bool
+        True when the last :meth:`polar` call used the deflection
+        continuation after a failed flap sweep. The polar name then
+        ends with "; deflection continuation".
+    last_notes : tuple of str
+        Notes of the last :meth:`polar` call. After a deflection
+        continuation, this holds the first reason of the failed direct
+        sweep. A polar from the cache has no notes.
     """
 
     supports_ground: bool = True
@@ -310,6 +344,8 @@ class Ventorum2DPolarSource:
         self._xtr = (float(xtr[0]), float(xtr[1]))
         self._backend = str(backend)
         self.last_dropped: int = 0
+        self.last_flap_continuation: bool = False
+        self.last_notes: tuple[str, ...] = ()
 
     def _settings(self, options: dict[str, object]) -> dict[str, Any]:
         """Return the solver keywords of one call (defaults, then *options*)."""
@@ -420,7 +456,13 @@ class Ventorum2DPolarSource:
             Reynolds number [-].
         alphas_deg : sequence of float
             Angles of attack [deg]. The solver sweeps from 0 in both
-            directions with continuation (its own sweep rule).
+            directions with continuation. If no angle converges with a
+            nonzero flap deflection, the source retries the sweep with
+            :func:`~ventorum.panel2d.viscous.solve_viscous_flapped`.
+            This starts at zero deflection and uses the same target mesh.
+            Each angle can then use up to 20 times the work budget of one
+            angle. An explicit positive ``work_budget`` prevents this
+            extra solve.
         mach : float
             Mach number [-]. Must be 0.0.
         flap : tuple or None
@@ -497,7 +539,11 @@ class Ventorum2DPolarSource:
                 raise ValueError(f"height must be positive, got {height}.")
 
         flap_tup = check_flap(flap)
+        self.last_flap_continuation = False
+        self.last_notes = ()
         settings = self._settings(dict(options))
+        # Deflection continuation has a separate work budget per step.
+        can_continue = flap_tup is not None and flap_tup[2] != 0.0 and not settings.get("work_budget")
 
         if isinstance(section, str) and is_naca_designation(section):
             # The generator needs an odd point count. The common repanel
@@ -546,6 +592,10 @@ class Ventorum2DPolarSource:
                 "n_panels": self._n_panels,
                 "options": {k: _json_value(v) for k, v in sorted(settings.items())},
             }
+            if can_continue:
+                # The solver fingerprint does not cover the polar source.
+                # An old empty polar must not prevent the retry.
+                payload["flap_continuation"] = True
             hit = self._cache.get(payload)
             # An old free-air entry can hold circulation lift in Cl_data.
             if hit is not None and hit.Cl_circulation_data is not None:
@@ -553,6 +603,7 @@ class Ventorum2DPolarSource:
                 # angles give the dropped angles and the gap mask again.
                 dropped = int(unique_req.size - np.atleast_1d(hit.alpha).size)
                 self.last_dropped = dropped
+                self.last_flap_continuation = hit.name.endswith(_CONTINUATION_MARK)
                 if dropped:
                     hit.gap_mask = gap_mask(unique_req, np.degrees(np.atleast_1d(hit.alpha)))
                 _warn_low_re((), re_val, "Ventorum2DPolarSource.polar")
@@ -564,6 +615,7 @@ class Ventorum2DPolarSource:
 
         # The flapped shape holds the reference geometry of the section
         # before the deflection (reference chord and moment point).
+        clean = shape
         if flap_tup is not None:
             shape = shape.with_flap(
                 x_hinge=flap_tup[0],
@@ -579,6 +631,22 @@ class Ventorum2DPolarSource:
             height=h_val,
             **settings,
         )
+        # Without a converged angle the sweep has no warm start. Approach
+        # the same section in deflection, then apply the usual row checks.
+        if can_continue and not np.any(res.converged):
+            from ventorum.panel2d.viscous import solve_viscous_flapped
+
+            # These two options only affect input conditioning and output
+            # on a separate solve mesh. A stored flap reference excludes both.
+            retry = settings.copy()
+            retry.pop("check_input", None)
+            retry.pop("return_solve_mesh", None)
+            self.last_flap_continuation = True
+            self.last_notes = (_first_reason(res),)
+            res = solve_viscous_flapped(
+                clean, unique_req, re_val, x_hinge=flap_tup[0], y_hinge=flap_tup[1],
+                deflection_deg=flap_tup[2], mach=0.0, height=h_val, **retry,
+            )
 
         res_alphas = np.atleast_1d(np.asarray(res.alpha, dtype=float))
         res_cls = np.atleast_1d(np.asarray(res.Cl, dtype=float))
@@ -628,6 +696,8 @@ class Ventorum2DPolarSource:
             f"tol={float(settings['tol']):g} "
             f"({dropped} of {n_requested} alpha dropped)"
         )
+        if self.last_flap_continuation:
+            name += _CONTINUATION_MARK
         polar = TabulatedAirfoil(
             name=name,
             alpha=np.radians(np.asarray(kept_alphas, dtype=float)),
