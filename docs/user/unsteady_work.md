@@ -2,7 +2,7 @@
 
 Set `estimate_only=True` to compare two proposed runs before you start
 either solve. The return value is an integer in equivalent kernel pair
-evaluations. One pair represents the influence of one ring at one point.
+evaluations. One pair gives the influence of one ring or panel at one point.
 The estimate also assigns work to matrix factorisations and solves.
 Use it to compare the work on different meshes or for different histories.
 It gives no duration in seconds.
@@ -26,13 +26,31 @@ print(vt.indicial_response(*case, kind="gust", s_end=4.0, estimate_only=True))
 ```
 
 The functions use the agent tools' work formulas with the mesh selected
-for the Python call. They build the lattice and skip the steady and
+for the Python call. They build the mesh and skip the steady and
 unsteady solves. A time-response estimate checks the motion, control
 and gust inputs and the wake memory limit as a solve does. It does not
-call a motion, control or gust callable. It does not check the control
-deflection limits or the flight path for ground contact.
+call a motion, control or gust callable. A panel estimate checks the
+deflection limits of supplied arrays. Neither method checks the
+flight path for ground contact in an estimate.
 
-## What increases the work
+## Panel time marches
+
+For `solver_type="panel3d"`, `time_response` and `indicial_response` use
+the full surface count with tips and control stations. The estimate
+counts body and wake influences, ground images, dense factorizations
+and triangular solves. It allows one extra right-hand side per strip
+for each attached wake row. A steady start uses a compressed sheet.
+Each control movement can change the body matrix. Each change in
+height or attitude can change the image matrix. The estimate allows
+these changes at every step. Symmetry or a fixed pose can reduce the
+actual work.
+
+At fixed end time, a larger `resolution` increases both the chord
+count and the number of steps. An explicit `dt` [s] sets the step
+independently and can give a trust note. The panel indicial response
+always subtracts a second history, including at zero mean lift.
+
+## What increases the work on the lattice
 
 Let $S$ be the total strip count, $C$ the chordwise count and $N = SC$
 the bound panel count. Include both halves of a symmetric wing in $S$.
@@ -83,7 +101,7 @@ The harmonic count includes repeated requests and excludes an extra
 internal probe. GPU batch assembly and solution can precede the first
 frequency update. The solver can still have work after the last update.
 
-Check `trust.warnings` even for a HIGH rating. If any strip has
+Check `trust.warnings` even for a HIGH rating. If any lattice strip has
 `dx_TE/dx_w` outside `[0.8, 1.25]`, the warning gives the range.
 The warning alone leaves the score and rating unchanged. A sharp gust
 can give alternating lift increments as the front crosses a tapered wing.

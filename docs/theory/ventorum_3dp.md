@@ -798,7 +798,9 @@ The 3D panel method implementation is also verified by tests in the test suite:
 
 ## Time march in free air or over flat ground
 
-The private CPU stepper in `ventorum.panel3d.unsteady` uses fixed panel
+The public time functions select this method with
+`SolverSettings(solver_type="panel3d")`. The CPU stepper in
+`ventorum.panel3d.unsteady` uses fixed panel
 indices. The body can carry moving plain controls. The method follows
 L. Morino and C. C. Kuo (1974), L. Morino,
 L. T. Chen and E. O. Suciu (1975), and L. Morino and M. Gennaretti (1992).
@@ -1103,7 +1105,10 @@ $A_s$ [m$^2$], widths $w_s$ [m] and chordwise count $n_c$. Thus a cosine
 mesh uses the mean chordwise panel length. The step and strip lift use
 the actual mesh strips, including the strips at the ends of a deflected
 control. The last chordwise panel can be much shorter than the mean.
-Refine the time step and chord count independently. The second-order
+The public functions multiply the nominal chord count (default 20)
+by `resolution` and round to the nearest integer. The step follows
+this count. A separate `dt` [s] overrides the step and gives a trust
+note if it changes the ratio. The second-order
 derivative on a smooth closed body does not imply second-order
 convergence of a shed wake.
 
@@ -1124,6 +1129,45 @@ step alone can increase the error in the quarter-chord moment due to
 a change in incidence. The default cosine mesh meets the harmonic
 test bounds at its mean-length step. The same chord count with uniform
 spacing can miss them. Check convergence for the motion of interest.
+
+The incidence-rate moment remains sensitive to this choice. At the
+default chordwise count, the error in $C_{m_{\dot\alpha}}$ against
+$-\pi/4$ is larger than the error in the Theodorsen function $C(k)$.
+With the tied step, both errors decrease monotonically as the chord
+count increases. `test_theodorsen_heave_and_quarter_chord_moment` and
+`test_theodorsen_default_step_convergence` in
+`tests/test_panel3d_unsteady.py` measure these errors and print them.
+
+The public convergence test in `tests/test_panel3d_unsteady_convergence.py`
+also checks the Wagner response on a thin wing. The default is the
+coarser of the two grids that meet the 15 % incidence-rate moment
+bound in the harmonic test. This bound applies to that test case.
+
+### Coupling to free flight
+
+The pressure integral gives a force [N] and a moment [N m] about the
+moving reference point. The [rigid-body integrator](unsteady_time_domain.md#free-body-flight-coupling)
+transfers this moment to the centre of gravity with the same force.
+It uses the equations of Kane and Levinson (1985) and the relaxation
+of Kuttler and Wall (2008). Each trial starts from the last accepted
+surface geometry, two doublet histories and wake. Only the accepted
+trial advances the wake. A steady trim probe suppresses the gust and
+uses the commanded initial angles with zero rates. It then restores
+the start state. The contact test uses the minimum signed height [m]
+of the actual skin, including the proposed control deflections.
+It excludes a rejected trial from the load and Mach histories.
+
+The thin-wing check fits a damped sinusoid to a small pitch disturbance
+after trim. It compares the frequency and damping ratio with a lattice
+march and the linear dynamic-derivative model of Etkin and Reid (1996).
+Both marches use the same mass, inertia and trim. The frequency then
+changes only with the load distribution and the mesh of each method.
+The check allows 2 % between the two marches. The error in the
+incidence-rate moment acts on the damping. The check allows an absolute
+difference of 0.03 in the damping ratio. The linear model uses a
+harmonic wake for a decaying motion. Its limits are 8 % and 0.05
+respectively. These are cross-check tolerances
+for a thin attached-flow case.
 
 ### Gust and ground checks
 

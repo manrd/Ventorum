@@ -1289,6 +1289,50 @@ PANEL_SETTINGS_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+_PANEL_MARCH_PROPS = {
+    "panel_backend": {**PANEL_SETTINGS_PROPS["panel_backend"],
+                      "description": "Panel kernel choice. A GPU request uses the CPU and gives a note."},
+    "panel_kutta": {"type": "string", "enum": ["morino"], "description": "Use the Morino condition."},
+    "panel_chord_spacing": {"type": "string", "enum": ["cosine", "uniform"],
+                            "description": "Chordwise panel spacing. Default 'cosine'."},
+    "panel_wake_length_m": _num("Length of the steady panel wake [m].", exclusiveMinimum=0),
+}
+_MARCH_SETTINGS_SCHEMA = _obj({
+    **SETTINGS_PROPS,
+    **_PANEL_MARCH_PROPS,
+    "solver": {"type": "string", "enum": ["auto", "vlm", "panel3d"],
+               "description": "Use 'vlm' (default with 'auto') or 'panel3d' (CPU, float64)."},
+    "n_chord": _int("Chordwise count before scaling. Use 1 to 64 for VLM or 4 to 200 for panel3d (default 20).",
+                    minimum=1, maximum=200),
+}, "Time march settings. Only panel3d accepts panel_* keys. Only VLM accepts fixed_control_points "
+   "and report_condition. Use shape for the panel airfoil. Panel runs are inviscid. Omit mach and profile_drag.")
+_MARCH_RESOLUTION = _num("Positive factor for the panel chord count [-]. The default step scales inversely.",
+                         exclusiveMinimum=0, default=1.0)
+_MARCH_DT = _num("Time step [s]. Divide the mean trailing-edge panel length (VLM) or mean chordwise "
+                 "panel length (panel3d) [m] by the speed [m/s] for the default.", exclusiveMinimum=0)
+
+
+def parse_march_settings(spec: Any) -> SolverSettings:
+    """Parse the solver settings of the time-domain tools only."""
+    if not isinstance(spec, dict) or spec.get("solver") != "panel3d":
+        s = parse_settings(spec)
+        if s.solver_type not in ("vlm", "auto"):
+            raise InputError("Use solver 'vlm', 'auto' or 'panel3d' for a time march.")
+        return s
+    shared = ("spacing", "n_panels", "wake_alignment")
+    d = check_keys(spec, ["solver", "n_chord", *shared, *_PANEL_MARCH_PROPS], "settings")
+    s = parse_settings({key: d[key] for key in shared if key in d})
+    s.solver_type = "panel3d"
+    if "n_chord" in d:
+        s.n_chord = integer(d["n_chord"], "settings.n_chord", minimum=4, maximum=200)
+    for key in ("panel_backend", "panel_kutta", "panel_chord_spacing"):
+        if key in d:
+            setattr(s, key, string(d[key], f"settings.{key}", _PANEL_MARCH_PROPS[key]["enum"]))
+    if "panel_wake_length_m" in d:
+        s.panel_wake_length = number(d["panel_wake_length_m"], "settings.panel_wake_length_m", exclusive_min=0)
+    return s
+
+
 # The error-bar study has a separate panel_settings argument.
 PANEL_BAR_SETTINGS_PROPS = {
     **{key: prop for key, prop in PANEL_SETTINGS_PROPS.items() if key != "spacing"},
@@ -1402,11 +1446,19 @@ _GUST_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+_MARCH_STORE_SCHEMA = {
+    "type": "string",
+    "enum": ["loads", "strengths"],
+    "default": "loads",
+    "description": "Use 'strengths' to add final wake_corners and gamma_bound and gamma_wake (VLM) "
+                   "or mu_body, sigma_body, cp and mu_wake (panel3d).",
+}
+
 _PROFILE_DRAG_SCHEMA: dict[str, Any] = {
     "type": "boolean",
     "default": False,
     "description": (
-        "Include section profile drag from airfoil.cd0 and its moment in the march. "
+        "VLM only. Include section profile drag from airfoil.cd0 and its moment in the march. "
         "In free flight this also applies to the steady imbalance. Default false."
     ),
 }
@@ -1416,15 +1468,14 @@ _INITIAL_WAKE_SCHEMA: dict[str, Any] = {
     "enum": ["impulsive", "steady"],
     "default": "impulsive",
     "description": (
-        "Start type of the wake: 'impulsive' (default, zero wake rows at t = 0) or "
-        "'steady' (N0 = ceil(L0 / dx_w) steady initial wake rows at the mean pose "
-        "before step 1)."
+        "Use 'impulsive' to start with zero wake rows or 'steady' for the mean flow. "
+        "VLM uses ceil(L0 / dx_w) rows. The panel method uses one long row."
     ),
 }
 
 _INITIAL_WAKE_LENGTH_SCHEMA: dict[str, Any] = _num(
-    "Length L0 [m] of the steady initial wake (N0 = ceil(L0 / dx_w)). Allowed only "
-    "with initial_wake='steady'. Default: max(20 * c_ref, 5 * b_ref).",
+    "Length L0 [m] for initial_wake='steady'. VLM uses max(20 * c_ref, 5 * b_ref) by default. "
+    "The panel method uses panel_wake_length_m or 50 times the largest streamwise chord.",
     exclusiveMinimum=0,
 )
 
@@ -2031,18 +2082,13 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "ventorum_time_response",
         "description": (
-            "Time-domain aerodynamic response from the prescribed-wake vortex-ring lattice solver, "
+            "Time-domain aerodynamic response from the prescribed-wake lattice or panel method, "
             "in free air or flat-ground effect. Returns gust_velocity_m_s [m/s] and peak_local_mach_time_s [s]. "
             "Supports six-axis rigid-body motion, moving control "
             "surfaces and convected gusts or horizontal wind shear. Give exactly one of t_end_s or "
-            "n_steps. Optional initial_wake ('impulsive' default, or 'steady' with N0 = ceil(L0 / dx_w) "
-            "initial rows, default L0 = max(20 c_ref, 5 b_ref)) starts from rest or from steady flow. "
-            "Work estimate: the wake kernel evaluations of all steps (about 3.5 per bound ring per active "
-            "wake ring per step, more with a control surface and about 2.3 times in ground effect) plus the "
-            "bound influences and LU factorisations. "
-            "Vortex-lattice solver only; incompressible by default. Optional mach follows the Python "
-            f"unsteady limit (Mach <= {MACH_LIMIT_INCOMPRESSIBLE}), with no unsteady compressibility correction. "
-            "Runs on the CPU in float64 or on the GPU (device and precision as set by ventorum.gpu)."
+            "n_steps. Use initial_wake='steady' to start from the mean flow. "
+            "The work budget counts wake and body influences and dense solves. "
+            "VLM uses the CPU or GPU. Choose settings.solver='panel3d' for the CPU panel method."
         ),
         "parameters": {
             "type": "object",
@@ -2060,34 +2106,16 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "t_end_s": _num("End time [s]. Give exactly one of t_end_s or n_steps.", exclusiveMinimum=0),
                 "n_steps": _int("Number of time steps to march [-]. Give exactly one of t_end_s or n_steps.", minimum=1),
-                "dt_s": _num("Time step [s]. Default: dx_TE / V_inf.", exclusiveMinimum=0),
+                "dt_s": _MARCH_DT,
                 "motion": _MOTION_SCHEMA,
                 "controls": _TIME_CONTROLS_SCHEMA,
                 "gust": _GUST_SCHEMA,
                 "profile_drag": _PROFILE_DRAG_SCHEMA,
-                "store": {
-                    "type": "string",
-                    "enum": ["loads", "strengths"],
-                    "default": "loads",
-                    "description": "'loads' (default) returns time histories only; 'strengths' adds "
-                                   "final gamma_bound, gamma_wake and wake_corners.",
-                },
-                "initial_wake": {
-                    "type": "string",
-                    "enum": ["impulsive", "steady"],
-                    "default": "impulsive",
-                    "description": (
-                        "Start type of the wake: 'impulsive' (default, zero wake rows at t = 0) or "
-                        "'steady' (N0 = ceil(L0 / dx_w) steady initial wake rows at the mean pose "
-                        "before step 1)."
-                    ),
-                },
-                "initial_wake_length_m": _num(
-                    "Length L0 [m] of the steady initial wake (N0 = ceil(L0 / dx_w)). Allowed only "
-                    "with initial_wake='steady'. Default: max(20 * c_ref, 5 * b_ref).",
-                    exclusiveMinimum=0,
-                ),
-                "settings": SETTINGS_SCHEMA,
+                "store": _MARCH_STORE_SCHEMA,
+                "initial_wake": _INITIAL_WAKE_SCHEMA,
+                "initial_wake_length_m": _INITIAL_WAKE_LENGTH_SCHEMA,
+                "settings": _MARCH_SETTINGS_SCHEMA,
+                "resolution": _MARCH_RESOLUTION,
                 "detail_level": {**DETAIL_LEVEL, "default": "standard"},
             },
             "additionalProperties": False,
@@ -2096,7 +2124,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "ventorum_free_flight",
         "description": (
-            "Free-body flight response: the time-domain prescribed-wake vortex-ring solver coupled "
+            "Free-body flight response with the prescribed-wake lattice or panel method coupled "
             "to the rigid-body equations of motion, in free air or flat-ground effect. The aircraft "
             "moves freely in the selected DOFs under the aerodynamic loads, gravity, a constant "
             "body-axes thrust and the control waveforms; frozen DOFs follow 'motion'. Returns the "
@@ -2109,10 +2137,8 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "of the mean state so a trimmed body stays at rest from t = 0. A run that reaches the "
             "ground stops with a note. Give exactly one of t_end_s or n_steps. Work estimate is "
             "max_subiterations (default 20, the worst-case coupling sub-iterations) times the time-march "
-            "estimate of ventorum_time_response. Vortex-lattice solver only; "
-            "incompressible by default. Optional mach follows the Python "
-            f"unsteady limit (Mach <= {MACH_LIMIT_INCOMPRESSIBLE}), with no unsteady compressibility correction. "
-            "Runs on the CPU in float64 or on the GPU (device and precision as set by ventorum.gpu)."
+            "estimate of ventorum_time_response. VLM uses the CPU or GPU. "
+            "Choose settings.solver='panel3d' for the CPU panel method."
         ),
         "parameters": {
             "type": "object",
@@ -2156,7 +2182,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "t_end_s": _num("End time [s]. Give exactly one of t_end_s or n_steps.", exclusiveMinimum=0),
                 "n_steps": _int("Number of time steps to march [-]. Give exactly one of t_end_s or n_steps.", minimum=1),
-                "dt_s": _num("Time step [s]. Default: dx_TE / V_inf.", exclusiveMinimum=0),
+                "dt_s": _MARCH_DT,
                 "initial_state": {
                     "type": "object",
                     "description": (
@@ -2197,13 +2223,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "gust": _GUST_SCHEMA,
                 "profile_drag": _PROFILE_DRAG_SCHEMA,
                 "gravity_m_s2": _num("Gravitational acceleration [m/s^2]. Default 9.80665.", minimum=0),
-                "store": {
-                    "type": "string",
-                    "enum": ["loads", "strengths"],
-                    "default": "loads",
-                    "description": "'loads' (default) returns time histories only; 'strengths' adds "
-                                   "final gamma_bound, gamma_wake and wake_corners.",
-                },
+                "store": _MARCH_STORE_SCHEMA,
                 "max_subiterations": _int(
                     "Maximum coupling sub-iterations per step. Default 20. Light bodies can need more; "
                     "a step that does not converge gets a note. The work estimate scales with it.",
@@ -2215,22 +2235,10 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     minimum=1e-14,
                     maximum=1e-3,
                 ),
-                "initial_wake": {
-                    "type": "string",
-                    "enum": ["impulsive", "steady"],
-                    "default": "impulsive",
-                    "description": (
-                        "Start type of the wake: 'impulsive' (default, zero wake rows at t = 0) or "
-                        "'steady' (N0 = ceil(L0 / dx_w) steady initial wake rows at the mean pose "
-                        "before step 1, so a trimmed body stays at rest from t = 0)."
-                    ),
-                },
-                "initial_wake_length_m": _num(
-                    "Length L0 [m] of the steady initial wake (N0 = ceil(L0 / dx_w)). Allowed only "
-                    "with initial_wake='steady'. Default: max(20 * c_ref, 5 * b_ref).",
-                    exclusiveMinimum=0,
-                ),
-                "settings": SETTINGS_SCHEMA,
+                "initial_wake": _INITIAL_WAKE_SCHEMA,
+                "initial_wake_length_m": _INITIAL_WAKE_LENGTH_SCHEMA,
+                "settings": _MARCH_SETTINGS_SCHEMA,
+                "resolution": _MARCH_RESOLUTION,
                 "detail_level": {**DETAIL_LEVEL, "default": "standard"},
             },
             "required": ["mass_kg", "inertia_kg_m2"],
@@ -2244,10 +2252,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "'alpha' (Wagner incidence step), 'gust' (Kussner sharp-edged vertical gust at the leading edge), "
             "or 'control' (named control-surface step). Runs in free air or flat-ground effect. "
             "Returns peak_local_mach_time_s [s] for the time of the peak local Mach number. "
-            "Vortex-lattice solver only; incompressible by default. Optional mach follows the Python "
-            f"unsteady limit (Mach <= {MACH_LIMIT_INCOMPRESSIBLE}), with no unsteady compressibility correction. "
-            "Runs on the CPU in float64 "
-            "or on the GPU (device and precision as set by ventorum.gpu)."
+            "VLM uses the CPU or GPU. Choose settings.solver='panel3d' for the CPU panel method."
         ),
         "parameters": {
             "type": "object",
@@ -2277,7 +2282,8 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "description": "Control surface name. Required when kind='control'; refused otherwise.",
                 },
                 "profile_drag": _PROFILE_DRAG_SCHEMA,
-                "settings": SETTINGS_SCHEMA,
+                "settings": _MARCH_SETTINGS_SCHEMA,
+                "resolution": _MARCH_RESOLUTION,
                 "detail_level": {**DETAIL_LEVEL, "default": "standard"},
             },
             "required": ["kind"],
@@ -2288,7 +2294,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "ventorum_time_response_batch",
         "description": (
             "Run many time-domain aerodynamic response cases of one aircraft in one call, "
-            "in parallel on the CPU or sequentially on the GPU, and return the per-case outputs "
+            "in parallel on the CPU (panel3d or VLM) or sequentially on the GPU (VLM). Return the outputs "
             "in case order plus a short executive summary. Each result includes gust_velocity_m_s [m/s] "
             "and peak_local_mach_time_s [s]. Each item in 'cases' holds only "
             "per-case keys (motion, controls, gust, profile_drag, initial_wake, initial_wake_length_m). "
@@ -2311,7 +2317,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "t_end_s": _num("Shared end time [s]. Give exactly one of t_end_s or n_steps.", exclusiveMinimum=0),
                 "n_steps": _int("Shared number of time steps to march [-]. Give exactly one of t_end_s or n_steps.", minimum=1),
-                "dt_s": _num("Shared time step [s]. Default: dx_TE / V_inf.", exclusiveMinimum=0),
+                "dt_s": _MARCH_DT,
                 "cases": {
                     "type": "array",
                     "items": _TIME_RESPONSE_CASE_SCHEMA,
@@ -2321,15 +2327,10 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                         "profile_drag, initial_wake, initial_wake_length_m)."
                     ),
                 },
-                "store": {
-                    "type": "string",
-                    "enum": ["loads", "strengths"],
-                    "default": "loads",
-                    "description": "'loads' (default) returns time histories only; 'strengths' adds "
-                                   "final gamma_bound, gamma_wake and wake_corners.",
-                },
+                "store": _MARCH_STORE_SCHEMA,
                 "n_jobs": _N_JOBS_SCHEMA,
-                "settings": SETTINGS_SCHEMA,
+                "settings": _MARCH_SETTINGS_SCHEMA,
+                "resolution": _MARCH_RESOLUTION,
                 "detail_level": {**DETAIL_LEVEL, "default": "standard"},
             },
             "required": ["cases"],
@@ -2340,7 +2341,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "ventorum_free_flight_batch",
         "description": (
             "Run many free-body flight cases of one aircraft in one call, in parallel on the CPU "
-            "or sequentially on the GPU, and return the per-case outputs in case order plus a "
+            "or sequentially on the GPU (VLM only). Return the per-case outputs in case order plus a "
             "short executive summary. Each result includes gust_velocity_m_s [m/s] and peak_local_mach_time_s [s]. "
             "Each item in 'cases' holds only per-case keys (dofs, "
             "initial_state, motion, controls, thrust, gust, profile_drag, initial_wake, initial_wake_length_m). "
@@ -2366,7 +2367,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "inertia_kg_m2": _FREE_FLIGHT_INERTIA_SCHEMA,
                 "t_end_s": _num("Shared end time [s]. Give exactly one of t_end_s or n_steps.", exclusiveMinimum=0),
                 "n_steps": _int("Shared number of time steps to march [-]. Give exactly one of t_end_s or n_steps.", minimum=1),
-                "dt_s": _num("Shared time step [s]. Default: dx_TE / V_inf.", exclusiveMinimum=0),
+                "dt_s": _MARCH_DT,
                 "cases": {
                     "type": "array",
                     "items": _FREE_FLIGHT_CASE_SCHEMA,
@@ -2377,13 +2378,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     ),
                 },
                 "gravity_m_s2": _num("Shared gravitational acceleration [m/s^2]. Default 9.80665.", minimum=0),
-                "store": {
-                    "type": "string",
-                    "enum": ["loads", "strengths"],
-                    "default": "loads",
-                    "description": "'loads' (default) returns time histories only; 'strengths' adds "
-                                   "final gamma_bound, gamma_wake and wake_corners.",
-                },
+                "store": _MARCH_STORE_SCHEMA,
                 "max_subiterations": _int(
                     "Shared maximum coupling sub-iterations per step. Default 20. The work estimate scales with it.",
                     minimum=1,
@@ -2395,7 +2390,8 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     maximum=1e-3,
                 ),
                 "n_jobs": _N_JOBS_SCHEMA,
-                "settings": SETTINGS_SCHEMA,
+                "settings": _MARCH_SETTINGS_SCHEMA,
+                "resolution": _MARCH_RESOLUTION,
                 "detail_level": {**DETAIL_LEVEL, "default": "standard"},
             },
             "required": ["mass_kg", "inertia_kg_m2", "cases"],

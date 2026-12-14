@@ -1,5 +1,9 @@
 # Time-domain unsteady vortex-ring lattice
 
+For `solver_type="panel3d"`, see the [source-doublet march](ventorum_3dp.md#time-march-in-free-air-or-over-flat-ground).
+Both methods use the rigid-body equations below. The surface loads,
+wake representation, time step and device rules differ.
+
 ## Model
 
 The time-domain vortex-ring lattice solver (`ventorum.unsteady.timedomain._solve_time_rings`, exposed through `ventorum.time_response`, `ventorum.indicial_response` and, coupled to the rigid-body equations of motion, `ventorum.free_flight`) marches a lifting surface or aircraft along a prescribed six-axis rigid-body path with optional moving control surfaces and arbitrary convected gust or wind-shear velocity fields, in free air or over a flat ground plane. At each time step, the solver builds the instantaneous wing and flap geometry, enforces impermeability at every panel collocation point, sheds one row of quadrilateral wake rings behind the trailing edge with the trailing-edge circulation of the previous step, convects existing wake nodes with the local air velocity without induced deformation, and evaluates unsteady Kutta-Joukowski, apparent-mass and trailing-edge boundary loads.
@@ -320,7 +324,7 @@ On the CPU, the cases run across worker threads with the two-level parallel plan
 
 ## Envelope
 
-- **Solver scope.** Only `solver_type="vlm"` or `"auto"` is accepted; lifting-line and Fourier solvers raise `InputError`.
+- **Solver scope.** Select `solver_type="vlm"` or `"auto"` for this lattice model. The time functions refuse lifting-line and Fourier solvers.
 - **Compressibility.** Mach numbers above `MACH_LIMIT_INCOMPRESSIBLE` ($0.3$) raise `InputError`. A stated Mach number up to this limit gives no correction: the march and its steady metadata solves (base state, free-flight steady imbalance, indicial steady limits) use the same incompressible model, also in ground effect. The trust checks use the stated Mach number.
 - **Ground clearance.** A mean geometry at or below the ground raises `GroundStrikeError`. A wing, deflected flap or vortex ring node (ring corners and side nodes; the ring lattice extends aft of the trailing edge) reaching or crossing the plane during prescribed motion raises `InputError`; `free_flight` stops with a note instead.
 - **Device and precision.** Time-domain marching runs on the CPU (float64) or on a CUDA GPU (`float64` or `float32`, via `ventorum.gpu.set_device` and `ventorum.gpu.set_precision`). With `"auto"`, the march runs on the GPU (with the precision of `ventorum.gpu`) when it has at least `GPU_MIN_BOUND_RINGS` = 256 bound rings, and on the CPU in float64 below. A GPU step has a fixed cost (kernel launches and host synchronisations) that a smaller lattice does not recover at any step count, so the step count and the ground do not change the choice. Requesting `"gpu"` without CUDA, or two GPU out-of-memory errors, falls back to the CPU in float64 with a note in `notes` and `trust.warnings`.

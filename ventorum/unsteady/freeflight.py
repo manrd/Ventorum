@@ -362,9 +362,9 @@ class _FreeFlightResponse:
     dofs: tuple[str, ...]
     ground_contact: bool
     ground_contact_step: int | None
-    gamma_bound: np.ndarray
-    gamma_wake: np.ndarray
-    wake_corners: np.ndarray
+    gamma_bound: np.ndarray | None
+    gamma_wake: np.ndarray | None
+    wake_corners: np.ndarray | None
     gust_velocity: np.ndarray
     dt: float
     dt_default: float
@@ -686,7 +686,7 @@ def _steady_imbalance(
 
 
 def _solve_free_flight(
-    lattice: VortexLattice,
+    lattice: VortexLattice | None,
     condition: FlightCondition,
     *,
     S_ref: float,
@@ -721,6 +721,7 @@ def _solve_free_flight(
     initial_wake: str = "impulsive",
     initial_wake_length: float | None = None,
     profile_drag: bool = False,
+    panel: Any = None,
 ) -> _FreeFlightResponse:
     """Couple the time-domain vortex-ring solver to the six-DOF rigid-body equations of motion.
 
@@ -831,6 +832,8 @@ def _solve_free_flight(
         ``max(20 * c_ref, 5 * b_ref)`` [m].
     profile_drag : bool, optional
         Include quasi-steady section drag and its moment. Default False.
+    panel : _PanelMarch, optional
+        Source-doublet march. Supply None for the lattice when this is set.
 
     Returns
     -------
@@ -940,7 +943,9 @@ def _solve_free_flight(
 
     # 2. Construct the aerodynamic stepper.
     all_frozen = len(dofs_tuple) == 0
-    if all_frozen and not has_state_controls:
+    if panel is not None:
+        stepper = panel
+    elif all_frozen and not has_state_controls:
         stepper = _TimeDomainStepper.from_prescribed(
             lattice,
             condition,
@@ -1020,8 +1025,11 @@ def _solve_free_flight(
             max_sub_int=max_sub_int,
             aerodynamics_off=aerodynamics_off,
             steady_loads=steady_loads,
+            is_panel=panel is not None,
         )
 
+    if panel is not None:
+        return march()
     try:
         return stepper._run_with_gpu_fallback(march)
     finally:
@@ -1055,6 +1063,7 @@ def _run_free_flight_march(
     max_sub_int: int,
     aerodynamics_off: bool,
     steady_loads: Mapping[str, float] | Callable[..., Any] | None,
+    is_panel: bool = False,
 ) -> _FreeFlightResponse:
     """Run the coupled free-flight time march on an initialised *stepper*."""
     n_steps_int = stepper.n_steps
@@ -1067,7 +1076,9 @@ def _run_free_flight_march(
     q_presc = np.zeros((n_pts, 6), dtype=np.float64)
     qd_presc = np.zeros((n_pts, 6), dtype=np.float64)
     qdd_presc = np.zeros((n_pts, 6), dtype=np.float64)
-    if all_frozen and stepper.m_axes is not None:
+    prescribed_rings = all_frozen and not has_state_controls and not is_panel
+    control_geometry = stepper.plan if is_panel else stepper.lattice
+    if all_frozen and not is_panel and stepper.m_axes is not None:
         for idx, ax in enumerate(_MOTION_AXES):
             q_presc[:, idx] = stepper.m_axes[ax][0]
             qd_presc[:, idx] = stepper.m_axes[ax][1]
@@ -1082,16 +1093,18 @@ def _run_free_flight_march(
 
     ctrl_hist: dict[str, np.ndarray] = {}
     ctrl_dot_hist: dict[str, np.ndarray] = {}
-    if all_frozen and not has_state_controls:
+    if prescribed_rings:
         for cname, arr in stepper.ctrl_arrs.items():
             ctrl_hist[cname] = arr.copy()
             ctrl_dot_hist[cname] = stepper.ctrl_dots[cname].copy()
     elif controls is not None:
         for cname, spec in controls.items():
             if not ctrl_takes_state[cname]:
-                arr, dot = _sample_motion(spec, time, dt_val, f"controls[{cname!r}]", stepper.notes)
+                arr, dot = _sample_motion(
+                    spec, time, dt_val, f"controls[{cname!r}]", stepper.notes, exact_hold=is_panel,
+                )
                 # A commanded deflection meets the limit of a built deflection.
-                _check_control_command_limit(stepper.lattice, cname, arr, time)
+                _check_control_command_limit(control_geometry, cname, arr, time)
                 ctrl_hist[cname] = arr
                 ctrl_dot_hist[cname] = dot
             else:
@@ -1142,7 +1155,7 @@ def _run_free_flight_march(
         step_idx: int,
         q_vec: np.ndarray,
         qd_vec: np.ndarray,
-    ) -> tuple[dict[str, float], dict[str, float], np.ndarray | None, np.ndarray | None]:
+    ) -> tuple[dict[str, float], dict[str, float], Any, Any]:
         """Evaluate control deflections [rad] and rates [rad/s] at *step_idx* for state *(q_vec, qd_vec)*."""
         if not ctrl_hist:
             return {}, {}, None, None
@@ -1177,7 +1190,7 @@ def _run_free_flight_march(
                     raise InputError(
                         f"controls[{cname!r}] callable returned non-finite value {val!r} at t = {t_now:.6g} s."
                     )
-                _check_control_command_limit(stepper.lattice, cname, val, t_now)
+                _check_control_command_limit(control_geometry, cname, val, t_now)
                 c_vals[cname] = val
                 if step_idx == 0:
                     # Total rate along the initial motion: the state moves with
@@ -1203,9 +1216,12 @@ def _run_free_flight_march(
                                        qd_vec + 2.0 * h_fd * qdd0, snap_2)
                     v1 = float(spec(t_now + h_fd, st_1))  # type: ignore[misc]
                     v2 = float(spec(t_now + 2.0 * h_fd, st_2))  # type: ignore[misc]
-                    rate = (-3.0 * val + 4.0 * v1 - v2) / (2.0 * h_fd)
+                    rate = (0.0 if is_panel and val == v1 == v2
+                            else (-3.0 * val + 4.0 * v1 - v2) / (2.0 * h_fd))
                 elif step_idx == 1:
                     rate = (val - float(ctrl_hist[cname][0])) / dt_val
+                elif is_panel and val == ctrl_hist[cname][step_idx - 1] == ctrl_hist[cname][step_idx - 2]:
+                    rate = 0.0
                 else:
                     rate = (
                         3.0 * val - 4.0 * float(ctrl_hist[cname][step_idx - 1]) + float(ctrl_hist[cname][step_idx - 2])
@@ -1216,6 +1232,9 @@ def _run_free_flight_march(
                     )
                 c_rates[cname] = rate
 
+        if is_panel:
+            # The sealed surface rig uses absolute angles [rad] and rates [rad/s].
+            return c_vals, c_rates, c_vals, c_rates
         if stepper.ctrl_rig is None:
             return c_vals, c_rates, None, None
         if all_frozen and not has_state_controls:
@@ -1375,6 +1394,8 @@ def _run_free_flight_march(
         ctrl_hist[cname][0] = val
         ctrl_dot_hist[cname][0] = c_rates0[cname]
 
+    if is_panel:
+        stepper.initialize(c_vals0)
     if ground is not None and (not all_frozen or has_state_controls):
         gc0 = stepper.min_ground_clearance(
             q0[0], q0[1], q0[2], q0[3], q0[4], q0[5], dd_step=dd_step0,
@@ -1382,7 +1403,9 @@ def _run_free_flight_march(
         assert gc0 is not None
         h_min0, _ = gc0
         if h_min0 <= 0.0:
-            kind_str = "Wing or vortex ring" if stepper.ctrl_rig is None else "Wing, flap or vortex ring"
+            kind_str = "Panel" if is_panel else (
+                "Wing or vortex ring" if stepper.ctrl_rig is None else "Wing, flap or vortex ring"
+            )
             raise InputError(
                 f"{kind_str} node reaches or crosses the ground plane at step 0 "
                 f"(t = 0 s, minimum height {h_min0:.4g} m)."
@@ -1405,7 +1428,9 @@ def _run_free_flight_march(
         else:
             saved0 = stepper.save_state()
             dd_probe = rate_probe = None
-            if stepper.ctrl_rig is not None:
+            if is_panel:
+                dd_probe = c_vals0
+            elif stepper.ctrl_rig is not None:
                 dd_probe, rate_probe = stepper.ctrl_rig.edges_for_values(
                     c_vals0, {cname: 0.0 for cname in c_vals0},
                 )
@@ -1436,7 +1461,7 @@ def _run_free_flight_march(
     if aerodynamics_off:
         loads0 = _zero_loads()
         stepper.step = 1
-    elif all_frozen and not has_state_controls:
+    elif prescribed_rings:
         loads0 = stepper.advance_prescribed(0)
     else:
         loads0 = stepper.advance(
@@ -1549,7 +1574,7 @@ def _run_free_flight_march(
             if aerodynamics_off:
                 loads_s = _zero_loads()
                 stepper.step = step + 1
-            elif not has_state_controls:
+            elif prescribed_rings:
                 loads_s = stepper.advance_prescribed(step)
             else:
                 loads_s = stepper.advance(
@@ -1866,7 +1891,7 @@ def _run_free_flight_march(
         Cm=Cm[:end_idx].copy(),
         Cn=Cn[:end_idx].copy(),
         strip_cl=strip_cl[:end_idx].copy(),
-        local_cl=stepper.local_cl[:end_idx].copy(),
+        local_cl=strip_cl[:end_idx].copy() if is_panel else stepper.local_cl[:end_idx].copy(),
         aero_force_cg=aero_force_cg_hist[:end_idx].copy(),
         aero_moment_cg=aero_moment_cg_hist[:end_idx].copy(),
         kinetic_energy=kin_out,
@@ -1885,9 +1910,9 @@ def _run_free_flight_march(
         dofs=dofs_tuple,
         ground_contact=ground_contact,
         ground_contact_step=ground_contact_step,
-        gamma_bound=stepper.gamma_bound(),
-        gamma_wake=stepper.gamma_wake(last_valid_step),
-        wake_corners=stepper.wake_corners(last_valid_step),
+        gamma_bound=None if is_panel else stepper.gamma_bound(),
+        gamma_wake=None if is_panel else stepper.gamma_wake(last_valid_step),
+        wake_corners=None if is_panel else stepper.wake_corners(last_valid_step),
         gust_velocity=gust_ref[:end_idx].copy(),
         dt=dt_val,
         dt_default=stepper.dt_default,

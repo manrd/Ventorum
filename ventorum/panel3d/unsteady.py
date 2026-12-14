@@ -24,7 +24,7 @@ from ventorum.core.errors import InputError, ValidityError
 from ventorum.geometry.lattice import _sorted_sections, _surface_eta, resolve_spacing, surface_reference_line
 from ventorum.panel3d._moving_controls import _ControlRig, _move_geometry, _proposed_geometry, _rig_aircraft
 from ventorum.panel3d.images import check_ground_clearance, mirror_panels_y, mirror_points_y, reflect_panels_plane
-from ventorum.panel3d.mesh import CONTROL_TRANSITION, _active_controls, _transition_edge_lists
+from ventorum.panel3d.mesh import CONTROL_TRANSITION, PanelMesh, _active_controls, _transition_edge_lists
 from ventorum.panel3d.post import compute_surface_velocity_and_cp, surface_gradient
 from ventorum.panel3d.solver import PanelSolver
 from ventorum.solvers.panel3d import _build_geometry, _has_antisymmetric_control
@@ -67,6 +67,73 @@ def _strip_dimensions(surf, meta, spacing):
 
 
 @dataclass(slots=True)
+class _PanelMesh:
+    """Mesh, full strip areas [m^2] and mean convective time step [s]."""
+
+    mesh: PanelMesh
+    strip_area: np.ndarray
+    n_chord: int
+    dt_default: float
+    rig: _ControlRig | None
+
+
+def _prepare_panel_mesh(
+    aircraft: Aircraft, condition: FlightCondition, settings: SolverSettings,
+    *, longitudinal: bool = False, ground: GroundPlane | None = None, moving_controls: Sequence[str] = (),
+) -> _PanelMesh:
+    """Get the actual mesh size and time step [s] before dense assembly."""
+    if not np.isfinite(condition.V_inf) or condition.V_inf <= 0:
+        raise InputError("V_inf must be positive and finite [m/s].")
+    if moving_controls:
+        aircraft, trim = _rig_aircraft(aircraft, moving_controls)
+    nc = _DEFAULT_N_CHORD if settings.n_chord is None else settings.n_chord
+    coords = [[airfoil(sec.shape if sec.shape is not None else "0012").coords
+               for sec in surf.sections] for surf in aircraft.surfaces]
+    # The stepper does not know the future motion when it builds the mesh.
+    half = (longitudinal and settings.use_symmetry and is_symmetric_condition(condition, ground)
+            and aircraft.moment_reference()[1] == 0 and all(s.is_symmetric for s in aircraft.surfaces)
+            and not _has_antisymmetric_control(aircraft))
+    geometry = _build_geometry(
+        aircraft, settings, coords, nc, settings.panel_chord_spacing,
+        use_half=half, scale_root_thickness=settings.panel_scale_root_thickness,
+    )
+    # Mesh strips run left tip to right tip for a symmetric surface.
+    areas = []
+    total_width = 0.0
+    for surf, meta in zip(aircraft.surfaces, geometry.geom_meta):
+        area, width = _strip_dimensions(surf, meta, settings.spacing)
+        if meta["is_symmetric"]:
+            areas.append(area[::-1])
+        areas.append(area)
+        total_width += (2 if meta["is_symmetric"] else 1) * np.sum(width)
+    strip_area = np.concatenate(areas)
+    dt_default = float(np.sum(strip_area) / (total_width * nc * condition.V_inf))
+    rig = _ControlRig(aircraft, trim, coords, geometry, settings, nc) if moving_controls else None
+    return _PanelMesh(geometry.mesh, strip_area, nc, dt_default, rig)
+
+
+@dataclass(slots=True)
+class _PanelState:
+    """Accepted sample, doublet history [m^2/s] and wake in convected coordinates [m]."""
+
+    step: int
+    n_initial_wake: int
+    steady: bool
+    fixed: bool
+    shift: np.ndarray
+    prev_gust: np.ndarray
+    prev_mu: np.ndarray | None
+    prev2_mu: np.ndarray | None
+    previous_edge: np.ndarray | None
+    previous_shed: np.ndarray | None
+    rows: list[np.ndarray]
+    strengths: list[np.ndarray]
+    age_blocks: list[np.ndarray]
+    mesh: PanelMesh
+    angles: dict[tuple[int, int], float] | None
+
+
+@dataclass(slots=True)
 class _PanelLoads(_StepLoads):
     """Mean-frame loads and body-frame surface fields for one step.
 
@@ -82,6 +149,10 @@ class _PanelLoads(_StepLoads):
         Time derivative of the doublets along the mesh [m^2/s^2].
     cp : numpy.ndarray
         Unsteady pressure coefficient [-].
+    peak_onset_speed : float
+        Maximum local onset speed [m/s].
+    clearance : float or None
+        Minimum height of a body node above the plane [m], or None in free air.
     """
 
     mu: np.ndarray
@@ -90,6 +161,8 @@ class _PanelLoads(_StepLoads):
     velocity: np.ndarray
     mu_dot: np.ndarray
     cp: np.ndarray
+    peak_onset_speed: float
+    clearance: float | None
 
 
 class _PanelStepper:
@@ -166,8 +239,10 @@ class _PanelStepper:
         self.solver = solver
         self._rig = rig
         self.dt = float(dt)
+        self.dt_default = self.dt
         self.step = 0
         self.initial_wake = initial_wake
+        self.n_initial_wake = 0
         self.speed = float(condition.V_inf)
         self.q_inf = 0.5 * condition.rho * self.speed**2
         self.wind = np.array([
@@ -226,7 +301,8 @@ class _PanelStepper:
     def from_aircraft(
         cls, aircraft: Aircraft, condition: FlightCondition, settings: SolverSettings,
         *, backend: str, dt: float | None = None, longitudinal: bool = False,
-        ground: GroundPlane | None = None, moving_controls: Sequence[str] = (), **kwargs,
+        ground: GroundPlane | None = None, moving_controls: Sequence[str] = (),
+        prepared: _PanelMesh | None = None, **kwargs,
     ) -> _PanelStepper:
         """Build the steady geometry and use the mean panel length for dt.
 
@@ -251,6 +327,8 @@ class _PanelStepper:
         moving_controls : sequence of str, optional
             Names of controls that can move. Their initial deflections
             [rad] define the trim mesh, including the neutral stations.
+        prepared : _PanelMesh, optional
+            Mesh prepared for this march, including its own control rig.
         **kwargs
             Other arguments of the stepper.
 
@@ -261,40 +339,85 @@ class _PanelStepper:
         """
         if backend not in ("numpy", "numba") or settings.panel_kutta != "morino":
             raise InputError("The panel march needs CPU kernels and Morino Kutta.")
-        if moving_controls:
-            aircraft, trim = _rig_aircraft(aircraft, moving_controls)
-        nc = _DEFAULT_N_CHORD if settings.n_chord is None else settings.n_chord
-        coords = [[airfoil(sec.shape if sec.shape is not None else "0012").coords
-                   for sec in surf.sections] for surf in aircraft.surfaces]
-        # The stepper does not know the future motion when it builds the mesh.
-        half = (longitudinal and settings.use_symmetry and is_symmetric_condition(condition, ground)
-                and aircraft.moment_reference()[1] == 0 and all(s.is_symmetric for s in aircraft.surfaces)
-                and not _has_antisymmetric_control(aircraft))
-        geometry = _build_geometry(
-            aircraft, settings, coords, nc, settings.panel_chord_spacing,
-            use_half=half, scale_root_thickness=settings.panel_scale_root_thickness,
-        )
-        # Mesh strips run left tip to right tip for a symmetric surface.
-        areas = []
-        total_width = 0.0
-        for surf, meta in zip(aircraft.surfaces, geometry.geom_meta):
-            area, width = _strip_dimensions(surf, meta, settings.spacing)
-            if meta["is_symmetric"]:
-                areas.append(area[::-1])
-            areas.append(area)
-            total_width += (2 if meta["is_symmetric"] else 1) * np.sum(width)
-        strip_area = np.concatenate(areas)
+        if prepared is None:
+            prepared = _prepare_panel_mesh(
+                aircraft, condition, settings, longitudinal=longitudinal, ground=ground, moving_controls=moving_controls,
+            )
         if dt is None:
-            if not condition.V_inf > 0:
-                raise InputError("V_inf must be positive [m/s].")
-            dt = np.sum(strip_area) / (total_width * nc * condition.V_inf)
+            dt = prepared.dt_default
         solver = PanelSolver(
-            geometry.mesh, backend=backend, S_ref=aircraft.S_ref, b_ref=aircraft.b_ref,
+            prepared.mesh, backend=backend, S_ref=aircraft.S_ref, b_ref=aircraft.b_ref,
             c_ref=aircraft.c_ref, ref_point=aircraft.ref_point, wake_length=settings.panel_wake_length,
         )
         kwargs.setdefault("wake_alignment", settings.wake_alignment)
-        rig = _ControlRig(aircraft, trim, coords, geometry, settings, nc) if moving_controls else None
-        return cls(solver, condition, dt=dt, strip_area=strip_area, ground=ground, rig=rig, **kwargs)
+        march = cls(solver, condition, dt=dt, strip_area=prepared.strip_area, ground=ground, rig=prepared.rig, **kwargs)
+        march.dt_default = prepared.dt_default
+        return march
+
+    def save_state(self) -> _PanelState:
+        """Save the accepted sample for repeated free-flight trials.
+
+        Wake advection replaces the rows. No trial changes a saved array.
+        Copy only the lists, including the stationary influence cache.
+        """
+        return _PanelState(
+            self.step, self.n_initial_wake, self._steady, self._fixed,
+            self._shift, self._prev_gust, self._prev_mu, self._prev2_mu,
+            self._previous_edge, self._previous_shed, self._rows.copy(),
+            self._strengths.copy(), self._age_blocks.copy(), self.solver.mesh,
+            None if self._rig is None else self._rig.current,
+        )
+
+    def restore_state(self, saved: _PanelState) -> None:
+        """Discard a trial without a copy of the dense body or image matrices."""
+        self.step, self.n_initial_wake = saved.step, saved.n_initial_wake
+        self._steady, self._fixed = saved.steady, saved.fixed
+        self._shift, self._prev_gust = saved.shift, saved.prev_gust
+        self._prev_mu, self._prev2_mu = saved.prev_mu, saved.prev2_mu
+        self._previous_edge, self._previous_shed = saved.previous_edge, saved.previous_shed
+        self._rows, self._strengths = saved.rows.copy(), saved.strengths.copy()
+        self._age_blocks = saved.age_blocks.copy()
+        if self._rig is not None and self._rig.current != saved.angles:
+            # A trim probe can change the mesh before the initial wake solve.
+            # Restore the accepted control geometry. The next trial supplies
+            # the ground plane for its own pose.
+            mesh = saved.mesh
+            moved = _move_geometry(self.solver, mesh, *_proposed_geometry(self.solver, mesh))
+            self._te = mesh.nodes[mesh.wake_edges[:, 2:]]
+            self._rig.current = saved.angles
+            if saved.step == 0:
+                self._body, self._sources = self._system(self.solver.body_verts)
+            else:
+                self._update_blocks(moved, self.solver.body_verts, self._body, self._sources)
+            self._plane = self._lu = None
+
+    def _strip_order(self):
+        """Map full wake arrays to the order of the strip loads."""
+        solver = self.solver
+        return np.argsort(solver._full_mesh.strip[solver._full_wake.wake_up])
+
+    def wake_corners(self) -> np.ndarray:
+        """Return mean-frame wake corners [m] with the attached row first."""
+        if self._previous_shed is None:
+            return np.empty((0, len(self.strip_area), 4, 3))
+        first = self._wake_row(self._previous_edge, self._previous_shed)
+        rows = np.stack([first, *reversed(self._rows)])
+        rows += self._shift + self.solver.ref_point
+        if self.solver.mesh.half:
+            image = mirror_points_y(rows[:, :, [0, 3, 2, 1]])
+            rows = np.concatenate((rows, image), axis=1)
+        return rows[:, self._strip_order()]
+
+    def wake_strengths(self) -> np.ndarray:
+        """Return wake doublet jumps [m^2/s] in the order of wake_corners()."""
+        if self._previous_shed is None:
+            return np.empty((0, len(self.strip_area)))
+        wake = self.solver.wake
+        jump = self._prev_mu[wake.wake_up] - self._prev_mu[wake.wake_lo]
+        rows = np.stack([jump, *reversed(self._strengths)])
+        if self.solver.mesh.half:
+            rows = np.tile(rows, 2)
+        return rows[:, self._strip_order()]
 
     def _system(self, panels):
         """Return C and either B [m] or its products with six unit sources."""
@@ -338,10 +461,8 @@ class _PanelStepper:
                 image = np.ix_(partner[rows], partner[cols])
                 c[image], b[image] = cc, bb
 
-    def _body_plane(self, rot, x, z, mesh=None):
-        """Check the proposed pose and return the plane in body axes [m]."""
-        if self.ground is None:
-            return None
+    def _plane_in_body(self, rot, x, z):
+        """Return the plane normal and offset [m] in the proposed body axes."""
         normal = self.ground.normal
         local = normal @ rot
         level = self.ground.offset + (local - normal) @ self.solver.ref_point - z
@@ -350,17 +471,49 @@ class _PanelStepper:
         slope = normal @ self._axes[0]
         if abs(slope) > 1e-12:
             level -= x * slope
-        nodes = self.solver._full_mesh.nodes if mesh is None else mesh.nodes
-        check_ground_clearance(nodes, local, level)
-        if mesh is not None and mesh.half:
-            check_ground_clearance(mirror_points_y(nodes), local, level)
         return local, level
+
+    def min_ground_clearance(
+        self, *, x=0.0, y=0.0, z=0.0, roll=0.0, pitch=0.0, yaw=0.0, controls=None,
+    ) -> tuple[float, np.ndarray] | None:
+        """Get the least height [m] and its mean-frame point [m] without a solve.
+
+        Use the translations [m], angles [rad] and control commands [rad]
+        of advance(). Return None in free air. A nonpositive height means
+        that the flight must stop before this sample.
+        """
+        if self.ground is None:
+            return None
+        mesh = self.solver._full_mesh
+        if self._rig is not None:
+            mesh, _ = self._rig.pose(self.solver.mesh, controls or {}, {})
+        rot = _rotation_matrix_321(roll, pitch, yaw)
+        normal, level = self._plane_in_body(rot, x, z)
+        nodes = mesh.nodes
+        if mesh.half:
+            nodes = np.vstack((nodes, mirror_points_y(nodes)))
+        heights = nodes @ normal - level
+        index = int(np.argmin(heights))
+        ref = self.solver.ref_point
+        point = ref + np.array([x, y, z]) @ self._axes + rot @ (nodes[index] - ref)
+        return float(heights[index]), point
+
+    def _body_plane(self, rot, x, z, mesh=None):
+        """Check the pose and return the body plane and clearance [m]."""
+        if self.ground is None:
+            return None, None
+        local, level = self._plane_in_body(rot, x, z)
+        nodes = self.solver._full_mesh.nodes if mesh is None else mesh.nodes
+        clearance = check_ground_clearance(nodes, local, level)
+        if mesh is not None and mesh.half:
+            clearance = min(clearance, check_ground_clearance(mirror_points_y(nodes), local, level))
+        return (local, level), clearance
 
     def _set_ground(self, plane, moved=None):
         """Factor the sum of real and image C once per relative pose."""
         solver = self.solver
         if plane is None:
-            if moved is not None:
+            if moved is not None or self._lu is None:
                 self._lu = solver._factorize(self._body.copy(order="F"))
             return
         same = self._plane is not None and plane[1] == self._plane[1] and np.array_equal(plane[0], self._plane[0])
@@ -531,12 +684,13 @@ class _PanelStepper:
         )
         if self.ground is not None:
             check_ground_clearance(points, self.ground.normal, self.ground.offset)
-        moved = (points - ref).reshape(-1, 3)
-        start = 0
-        for part in parts:
-            stop = start + part.size // 3
-            part[:] = moved[start:stop].reshape(part.shape)
-            start = stop
+        # Keep the old arrays intact for a free-flight retry. Unpack
+        # views of the new buffer in the same order as the input.
+        moved = points - ref
+        self._previous_edge = moved[0]
+        if self._previous_shed is not None:
+            self._previous_shed = moved[1]
+            self._rows = list(moved[2:].reshape(len(self._rows), ns, 4, 3))
         return disturbed
 
     def _start_steady(self, gust):
@@ -544,7 +698,8 @@ class _PanelStepper:
         # The gust is zero before time zero. A uniform gust uses Simpson's
         # rule. A field moves the initial sheet in the first RK4 step.
         origin = np.zeros(3) if self._field is not None else self.dt * (self._convection + self._parallel(gust) / 6)
-        self._set_ground(self._body_plane(np.eye(3), 0, 0))
+        plane, _ = self._body_plane(np.eye(3), 0, 0)
+        self._set_ground(plane)
         weights = np.r_[self._stream, np.zeros(3)]
         rhs = self._source_rhs(weights, self.solver._unit_sigma @ weights)
         sheet = self._attached_row(rhs, origin, np.eye(3), starting_sheet=True)
@@ -593,7 +748,7 @@ class _PanelStepper:
             mesh, angles = rig.pose(solver.mesh, controls or {}, controls_dot or {})
         elif controls or controls_dot:
             raise InputError("Declare moving controls when building the panel stepper.")
-        plane = self._body_plane(rot, x, z, mesh)
+        plane, clearance = self._body_plane(rot, x, z, mesh)
         omega = _angular_velocity_321(pitch, yaw, roll_dot, pitch_dot, yaw_dot)
         offset = np.array([x, y, z]) @ self._axes
         velocity = np.array([x_dot, y_dot, z_dot]) @ self._axes
@@ -686,16 +841,18 @@ class _PanelStepper:
         if rig is not None:
             # Convert the derivative along the grid to a material derivative.
             cp -= (2 / self.speed**2) * np.sum((self._grid_velocity - material) * gradient, axis=1)
-        loads = self._loads(rot, gust, cp, surface, sigma, mu, mu_dot, jump)
+        loads = self._loads(rot, gust, cp, surface, sigma, mu, mu_dot, jump, onset, clearance)
         if starting_sheet and self._rows:
             self._strengths.append(jump.copy())
+        if self.step == 0:
+            self.n_initial_wake = len(self._rows) + int(self._previous_shed is not None)
         self._steady = steady
         self._prev2_mu, self._prev_mu = self._prev_mu, mu.copy()
         self._shift, self._prev_gust = shift, gust.copy()
         self.step += 1
         return loads
 
-    def _loads(self, rot, gust, cp, surface, sigma, mu, mu_dot, jump):
+    def _loads(self, rot, gust, cp, surface, sigma, mu, mu_dot, jump, onset, clearance):
         """Rotate the net force [N] and moment [N m] to mean geometry axes."""
         solver = self.solver
         full_cp = np.tile(cp, 2) if solver.mesh.half else cp
@@ -718,4 +875,5 @@ class _PanelStepper:
             Cn=float(-moment[2] / (scale * solver.b_ref)),
             F_tot=force, M_tot=moment, strip_cl=strip_cl, gust_ref=gust,
             mu=mu, mu_w=jump, mu_dot=mu_dot, sigma=sigma, velocity=surface, cp=cp,
+            peak_onset_speed=float(np.sqrt(np.max(np.sum(onset**2, axis=1)))), clearance=clearance,
         )

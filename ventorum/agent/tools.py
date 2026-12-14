@@ -80,6 +80,7 @@ from ventorum.agent.schemas import (
     parse_axes,
     parse_condition,
     parse_detail_level,
+    parse_march_settings,
     parse_settings,
     parse_spacing,
     string,
@@ -349,6 +350,7 @@ def _fit_span(
     panels: Callable[[SolverSettings], int],
     work: Callable[[SolverSettings], int],
     floor: int = MIN_AUTO_SPAN_PANELS,
+    strips: Callable[[SolverSettings], int] | None = None,
 ) -> tuple[SolverSettings, _SpanFit | None]:
     """Reduce an automatic spanwise count until the call fits the limits.
 
@@ -382,6 +384,8 @@ def _fit_span(
     floor : int, optional
         Smallest spanwise count per semi-span [-]. Default
         :data:`MIN_AUTO_SPAN_PANELS`.
+    strips : callable, optional
+        Number of strips on the planned mesh. The default uses the lattice.
 
     Returns
     -------
@@ -417,11 +421,12 @@ def _fit_span(
             else:
                 hi = mid - 1
         best = with_n(lo)
-    strips_to = _strip_count(ac, best)
+    count_strips = functools.partial(_strip_count, ac) if strips is None else strips
+    strips_to = count_strips(best)
     n_chord = int(panels(best)) // max(strips_to, 1) if _uses_lattice_chord(ac, best) else None
     kept = tuple(str(getattr(s, "name", "")) for s in ac.surfaces if getattr(s, "n_panels", None) is not None)
     return best, _SpanFit(
-        n_panels_from=n0, n_panels_to=int(best.n_panels), strips_from=_strip_count(ac, sett),
+        n_panels_from=n0, n_panels_to=int(best.n_panels), strips_from=count_strips(sett),
         strips_to=strips_to, n_chord=n_chord, panels_from=p0, work_from=w0, floor_reached=floor_reached,
         kept_surfaces=kept)
 
@@ -438,11 +443,13 @@ def _mesh_note(capped: bool, sett: SolverSettings | None = None,
     parts: list[str] = []
     if fit is not None:
         why = []
+        panel = sett is not None and sett.solver_type == "panel3d"
+        lower = "at least " if panel and fit.panels_from > MAX_TOTAL_PANELS else ""
         if fit.panels_from > MAX_TOTAL_PANELS:
-            why.append(f"the automatic mesh had {fit.panels_from} panels, above the limit of "
+            why.append(f"the automatic mesh had {lower}{fit.panels_from} panels, above the limit of "
                        f"{MAX_TOTAL_PANELS} panels")
         if fit.work_from > MAX_CALL_WORK:
-            why.append(f"the estimated work was {fit.work_from} units, above the budget of "
+            why.append(f"the estimated work was {lower}{fit.work_from} units, above the budget of "
                        f"{int(MAX_CALL_WORK)} units")
         reason = (f"because {' and '.join(why)}" if why
                   else "because all the candidates of the call use one spanwise count")
@@ -456,7 +463,9 @@ def _mesh_note(capped: bool, sett: SolverSettings | None = None,
         if fit.floor_reached:
             parts.append(f"This is the spanwise floor of {fit.n_panels_to} strips per semi-span.")
         if not capped:
-            if sett is not None and sett.n_chord is not None:
+            if panel:
+                parts.append("The fit kept the scaled chord count.")
+            elif sett is not None and sett.n_chord is not None:
                 parts.append(f"The chordwise count was kept (n_chord={sett.n_chord}).")
             elif fit.n_chord is not None:
                 parts.append(f"The automatic chordwise count was kept (n_chord={fit.n_chord}).")
@@ -4069,6 +4078,67 @@ def _harmonic_work(
     return int(math.ceil(pairs + solves))
 
 
+def _panel_march_size(ac, sett, fc, controls, resolution):
+    """Return the full panel count, strip count and tied step [s] before dense assembly."""
+    from ventorum.unsteady._panel import prepare_panel
+
+    setup = prepare_panel(ac, fc, sett, controls=controls, resolution=resolution)
+    return setup.n_panels, setup.n_strips, setup.dt_default
+
+
+def _panel_march_work(
+    size: tuple[int, int, float],
+    *,
+    ground: bool,
+    moving: bool,
+    steady: bool,
+    n_steps: int | None,
+    t_end_s: float | None,
+    dt_s: float | None,
+    n_marches: int,
+    coupled: bool = False,
+) -> int:
+    """Count panel kernel pairs, factorizations and triangular solves in work units.
+
+    Use the full geometry, including hinge and transition stations. A folded
+    solve needs fewer target rows. Bound a partial update by all panel pairs.
+    The steady starting sheet has one long row, independent of its length.
+    """
+    n, strips, dt_default = size
+    if n_steps is None:
+        dt = dt_default if dt_s is None else dt_s
+        steps = float(t_end_s) / float(dt)
+        if not math.isfinite(steps):
+            raise InputError("The requested time step gives too many steps for the work budget.")
+        n_steps = max(1, math.ceil(steps - 1.0e-12))
+    # Step zero has no attached row for an impulsive start. A steady
+    # start can also solve the mean pose before motion at step zero.
+    calls = n_steps + 1 + int(steady)
+    attached = n_steps + 2 * int(steady)
+    rows = n_steps * (n_steps + 1) // 2
+    if steady:
+        # Starting sheet, then long row, released row and attached row.
+        rows += 1 + 3 * (n_steps + 1)
+    body = 1 + (n_steps + 1 if moving else 0)
+    images = calls if ground else 0
+    factors = calls if ground else body
+    pairs = (body + images) * n**2 + (1 + ground) * rows * n * strips
+    if coupled and moving:
+        # Each trial can restore the accepted control mesh before it moves.
+        pairs += (n_steps + 1) * n**2
+    # Each attached row adds one RHS per strip and one small dense solve.
+    rhs = calls + attached * strips
+    # Keep integer counts until the final division. A very small dt can
+    # give a pair count larger than the largest finite float.
+    unit = 3 * int(_RING_PAIR_FLOPS)
+    march = pairs * unit + factors * n**3 + attached * strips**3 + 6 * n**2 * rhs
+    # The steady base uses up to six unit onsets. Include the steady trim
+    # probe or the two steady perturbations of an indicial response.
+    base = (1 + ground) * n * (n + strips) * unit + n**3 + 36 * n**2
+    probes = 3 if n_marches == 2 else 1 + int(steady or (coupled and moving))
+    return (n_marches * march + probes * base + unit - 1) // unit
+
+
 def _time_march_work(
     ac: Aircraft,
     sett: SolverSettings,
@@ -4080,10 +4150,13 @@ def _time_march_work(
     initial_wake: str = "impulsive",
     initial_wake_length_m: float | None = None,
     n_marches: int = 1,
+    controls: tuple[str, ...] = (),
+    resolution: float = 1.0,
 ) -> int:
     """Estimate the work of a time march in budget units (kernel pair evaluations).
 
-    Each step evaluates the active wake (``n0 + step`` rows of ``n_strips``
+    The panel method uses :func:`_panel_march_work`. For the lattice,
+    each step evaluates the active wake (``n0 + step`` rows of ``n_strips``
     rings) on the bound rings, the load points and the trailing edge:
     ``_TIME_MARCH_PAIRS_PER_RING`` pairs per bound ring per wake ring, plus
     ``_TIME_MARCH_CONTROL_PAIRS`` when the aircraft has a control surface.
@@ -4103,6 +4176,12 @@ def _time_march_work(
     steady starting-wake rows agree with the march, also for a chordwise
     spacing that is not uniform.
     """
+    if sett.solver_type == "panel3d":
+        return _panel_march_work(
+            _panel_march_size(ac, sett, fc, controls, resolution),
+            ground=fc.h is not None, moving=bool(controls), steady=initial_wake == "steady",
+            n_steps=n_steps, t_end_s=t_end_s, dt_s=dt_s, n_marches=n_marches,
+        )
     n_strips = _strip_count(ac, sett)
     n_bound = _planned_panels(ac, sett, fc)
     n_chord = max(1, n_bound // max(n_strips, 1))
@@ -4123,19 +4202,101 @@ def _time_march_work(
         )
         dx_w_est = float(fc.V_inf) * dt_est
         n0 = max(1, int(math.ceil(L0 / dx_w_est)))
-    controls = _has_controls(ac)
+    has_controls = _has_controls(ac)
     ground = fc.h is not None
-    per_ring = _TIME_MARCH_PAIRS_PER_RING + (_TIME_MARCH_CONTROL_PAIRS if controls else 0.0)
+    per_ring = _TIME_MARCH_PAIRS_PER_RING + (_TIME_MARCH_CONTROL_PAIRS if has_controls else 0.0)
     g = _TIME_MARCH_GROUND_FACTOR if ground else 1.0
     wake_ring_steps = float(n_strips) * (float(ns) * n0 + 0.5 * float(ns) * (ns + 1))
-    n_lu = ns + 1 if (ground or controls) else 1
+    n_lu = ns + 1 if (ground or has_controls) else 1
     pairs = g * float(n_bound) * (
         per_ring * (wake_ring_steps + float(n0) * n_strips) + _TIME_MARCH_BOUND_PAIRS * n_lu * float(n_bound)
     )
     if initial_wake == "steady":
-        steady_pairs = _TIME_MARCH_STEADY_START_PAIRS + (_TIME_MARCH_STEADY_START_CONTROL_PAIRS if controls else 0.0)
+        steady_pairs = _TIME_MARCH_STEADY_START_PAIRS + (_TIME_MARCH_STEADY_START_CONTROL_PAIRS if has_controls else 0.0)
         pairs += g * steady_pairs * float(n_bound) ** 2
     return int(math.ceil(int(n_marches) * (pairs + n_lu * _lu_work(n_bound))))
+
+
+def _march_plan(
+    ac: Aircraft,
+    fc: FlightCondition,
+    sett: SolverSettings,
+    settings: Any,
+    cases: list[dict[str, Any]],
+    *,
+    n_steps: int | None,
+    t_end_s: float | None,
+    dt_s: float | None,
+    resolution: float,
+    n_marches: int = 1,
+    iterations: int = 1,
+) -> tuple[SolverSettings, SolverSettings, _SpanFit | None]:
+    """Fit an automatic span count and check the total work before any solve."""
+    _check_method(ac, sett.solver_type, sett.wake_alignment, fc.h is not None)
+    factor = number(resolution, "resolution", exclusive_min=0.0)
+    grid = dict(n_steps=n_steps, t_end_s=t_end_s, dt_s=dt_s, n_marches=n_marches)
+    panel = sett.solver_type == "panel3d"
+    if panel:
+        from ventorum.unsteady._panel import panel_n_chord
+
+        nc = panel_n_chord(sett, factor)
+        controls = [tuple(sorted(case.get("controls") or ())) for case in cases]
+
+        @functools.cache
+        def size(span, names):
+            # Reject excessive resolution before even allocating the mesh.
+            strips = sum((surf.n_panels or span) * (2 if surf.is_symmetric else 1) for surf in ac.surfaces)
+            lower = 2 * nc * strips
+            if lower > MAX_TOTAL_PANELS:
+                return lower, strips, None
+            s = sett.clone()
+            s.n_panels = span
+            return _panel_march_size(ac, s, fc, names, factor)
+
+        def panels(s):
+            return max(size(s.n_panels, names)[0] for names in controls)
+
+        def strips(s):
+            return max(size(s.n_panels, names)[1] for names in controls)
+
+        def work(s):
+            count = panels(s)
+            if count > MAX_TOTAL_PANELS:
+                # The fit already excludes this count. Report a lower bound
+                # from one assembly and one factorization without a mesh.
+                return count**2 + count**3 // (3 * int(_RING_PAIR_FLOPS))
+            return iterations * sum(
+                _panel_march_work(size(s.n_panels, names), ground=fc.h is not None, coupled="dofs" in case,
+                                  moving=bool(names), steady=case.get("initial_wake") == "steady", **grid)
+                for case, names in zip(cases, controls)
+            )
+
+        sett, fit = _fit_span(ac, sett, settings, panels, work, strips=strips)
+        count = panels(sett)
+        if count > MAX_TOTAL_PANELS:
+            raise InputError(f"The mesh is too large. It needs at least {count} panels. "
+                             f"The limit is {MAX_TOTAL_PANELS}. Reduce n_panels, n_chord or resolution.")
+        case_sett = sett
+    else:
+        if factor != 1.0:
+            raise InputError("Use resolution with settings.solver='panel3d'.")
+
+        def work(s):
+            return iterations * sum(
+                _time_march_work(ac, s, fc, initial_wake=case.get("initial_wake", "impulsive"),
+                                 initial_wake_length_m=case.get("initial_wake_length"), **grid)
+                for case in cases
+            )
+
+        sett, fit = _fit_span(ac, sett, settings, lambda s: _planned_panels(ac, s, fc, cap=False), work)
+        case_sett = _case_settings(ac, sett, _check_mesh(ac, sett), fc)
+    hint = "smaller s_end" if n_marches == 2 else "fewer time steps (smaller n_steps or t_end_s)"
+    if len(cases) > 1:
+        hint = "fewer cases, " + hint
+    if not panel and any(case.get("initial_wake") == "steady" for case in cases):
+        hint += ", a shorter initial_wake_length_m,"
+    _check_call_work(work(case_sett), hint + " or fewer panels (smaller n_panels or n_chord)")
+    return sett, case_sett, fit
 
 
 _TIME_RESPONSE_AGENT_CASE_KEYS = (
@@ -4157,7 +4318,7 @@ def _parse_time_response_case(
     profile_drag: Any = False,
     initial_wake: Any = "impulsive",
     initial_wake_length_m: Any = None,
-) -> tuple[dict[str, Any], str, float | None]:
+) -> dict[str, Any]:
     """Parse per-case inputs of :func:`time_response` into Python solver keywords."""
     init_wake_val, init_wake_len_val = _parse_initial_wake(initial_wake, initial_wake_length_m)
 
@@ -4192,7 +4353,7 @@ def _parse_time_response_case(
         "initial_wake": init_wake_val,
         "initial_wake_length": init_wake_len_val,
     }
-    return case_kwargs, init_wake_val, init_wake_len_val
+    return case_kwargs
 
 
 def _history_payload(res: vt.TimeResponseResult | vt.FreeFlightResult) -> dict[str, Any]:
@@ -4203,6 +4364,21 @@ def _history_payload(res: vt.TimeResponseResult | vt.FreeFlightResult) -> dict[s
     data["gust_velocity_m_s"] = data.pop("gust_velocity")
     data["peak_local_mach_time_s"] = data.pop("peak_local_mach_time")
     return data
+
+
+def _march_settings_payload(res, sett, case_sett, fit):
+    """Report the resolved chord count and the device that ran the march."""
+    used = settings_payload(sett, res.base)
+    if sett.solver_type == "panel3d":
+        used.update(
+            solver_used="panel3d", n_chord_used=int(res.n_chord),
+            panel_kutta=sett.panel_kutta, panel_chord_spacing=sett.panel_chord_spacing,
+            panel_backend_requested=sett.panel_backend, device=res.device, precision=res.precision,
+        )
+        if sett.panel_wake_length is not None:
+            used["panel_wake_length_m"] = sett.panel_wake_length
+    used.update(_mesh_note(case_sett is not sett, case_sett, fit))
+    return used
 
 
 def _format_time_response_payload(
@@ -4234,10 +4410,7 @@ def _format_time_response_payload(
     if dl == "summary":
         trust_out = compact_trust(trust_out)
 
-    settings_used = {
-        **settings_payload(sett, res.base),
-        **_mesh_note(case_sett is not sett, case_sett, fit),
-    }
+    settings_used = _march_settings_payload(res, sett, case_sett, fit)
     out: dict[str, Any] = {
         "status": "success",
         "executive_summary": summary,
@@ -4271,8 +4444,9 @@ def time_response(
     settings: dict[str, Any] | None = None,
     detail_level: str = "standard",
     profile_drag: bool = False,
+    resolution: float = 1.0,
 ) -> dict[str, Any]:
-    """Compute the time-domain aerodynamic response via prescribed-wake vortex rings.
+    """Compute the time-domain aerodynamic response with vortex rings or source-doublet panels.
 
     Parameters
     ----------
@@ -4291,7 +4465,8 @@ def time_response(
         Number of time steps to march [-]. Give exactly one of *t_end_s* or
         *n_steps*.
     dt_s : float or None
-        Time step [s]. Default ``dx_TE / V_inf``.
+        Time step [s]. Use the mean panel length for panel3d or the mean
+        trailing-edge panel length for VLM. Divide by the speed [m/s].
     motion : dict or None
         Prescribed six-axis rigid-body motion (``x_m``, ``y_m``, ``z_m`` [m];
         ``roll_deg``, ``pitch_deg``, ``yaw_deg`` [deg]), each a waveform object
@@ -4309,11 +4484,14 @@ def time_response(
         Start type of the wake: ``"impulsive"`` (default) or ``"steady"``.
     initial_wake_length_m : float or None
         Length ``L0`` [m] of the steady initial wake (allowed only with
-        ``initial_wake="steady"``). Default ``max(20 * c_ref, 5 * b_ref)``.
+        ``initial_wake="steady"``). VLM uses ``max(20 * c_ref, 5 * b_ref)``.
+        The panel method uses the length of the steady sheet.
     settings : dict or None
-        Solver settings. Only VLM (``"vlm"`` or ``"auto"``) is supported.
+        Solver settings. Use ``"vlm"``, ``"auto"`` or ``"panel3d"``.
     detail_level : {'summary', 'standard', 'full'}
         Verbosity of the payload.
+    resolution : float, optional
+        Scale the panel chord count and its inverse time step. Default 1.
     profile_drag : bool, optional
         Include section profile drag and its moment in the march. Default False.
 
@@ -4324,7 +4502,7 @@ def time_response(
     """
     ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft)
     c = parse_condition(flight_condition)
-    sett = parse_settings(settings)
+    sett = parse_march_settings(settings)
     dl = parse_detail_level(detail_level)
     store_val = string(store, "store", ("loads", "strengths"))
     base_rp = ac.moment_reference()
@@ -4338,7 +4516,7 @@ def time_response(
     n_steps_val = None if n_steps is None else integer(n_steps, "n_steps", minimum=1)
     dt_val = None if dt_s is None else number(dt_s, "dt_s", exclusive_min=0.0)
 
-    case_kwargs, init_wake_val, init_wake_len_val = _parse_time_response_case(
+    case_kwargs = _parse_time_response_case(
         ac,
         motion=motion,
         controls=controls,
@@ -4348,53 +4526,18 @@ def time_response(
         initial_wake_length_m=initial_wake_length_m,
     )
 
-    if resolve_solver_type(sett.solver_type) != "vlm":
-        raise InputError(
-            f"time_response supports only solver 'vlm' (or 'auto'), got {sett.solver_type!r}."
-        )
-    _check_method(ac, sett.solver_type, sett.wake_alignment, c["h_m"] is not None)
     fc = make_flight_condition(c)
-
-    sett, fit = _fit_span(
-        ac,
-        sett,
-        settings,
-        lambda s: _planned_panels(ac, s, fc, cap=False),
-        lambda s: _time_march_work(
-            ac,
-            s,
-            fc,
-            n_steps=n_steps_val,
-            t_end_s=t_end_val,
-            dt_s=dt_val,
-            initial_wake=init_wake_val,
-            initial_wake_length_m=init_wake_len_val,
-        ),
+    sett, case_sett, fit = _march_plan(
+        ac, fc, sett, settings, [case_kwargs],
+        n_steps=n_steps_val, t_end_s=t_end_val, dt_s=dt_val,
+        resolution=resolution,
     )
-    strips = _check_mesh(ac, sett)
-    case_sett = _case_settings(ac, sett, strips, fc)
-    work_est = _time_march_work(
-        ac,
-        case_sett,
-        fc,
-        n_steps=n_steps_val,
-        t_end_s=t_end_val,
-        dt_s=dt_val,
-        initial_wake=init_wake_val,
-        initial_wake_length_m=init_wake_len_val,
-    )
-    work_hint = (
-        "fewer time steps (smaller n_steps or t_end_s), a shorter initial_wake_length_m, "
-        "or fewer panels (smaller n_panels or n_chord)"
-        if init_wake_val == "steady"
-        else "fewer time steps (smaller n_steps or t_end_s) or fewer panels (smaller n_panels or n_chord)"
-    )
-    _check_call_work(work_est, work_hint)
 
     res = vt.time_response(
         ac,
         fc,
         case_sett,
+        resolution=resolution,
         t_end=t_end_val,
         n_steps=n_steps_val,
         dt=dt_val,
@@ -4418,6 +4561,7 @@ def time_response_batch(
     n_jobs: int | str = "auto",
     settings: dict[str, Any] | None = None,
     detail_level: str = "standard",
+    resolution: float = 1.0,
 ) -> dict[str, Any]:
     """Run many time-domain response cases of one aircraft and return per-case outputs in case order.
 
@@ -4438,7 +4582,8 @@ def time_response_batch(
         Shared number of time steps to march [-]. Give exactly one of
         *t_end_s* or *n_steps*.
     dt_s : float or None
-        Shared time step [s]. Default ``dx_TE / V_inf``.
+        Shared time step [s]. Use the mean panel length for panel3d or the mean
+        trailing-edge panel length for VLM. Divide by the speed [m/s].
     cases : list of dict
         Non-empty list of per-case objects (``motion``, ``controls``, ``gust``,
         ``profile_drag``, ``initial_wake``, ``initial_wake_length_m``).
@@ -4448,9 +4593,11 @@ def time_response_batch(
         Parallel worker threads on the CPU (``"auto"`` or 1 to 64). Ignored on
         the GPU, where cases run one after another.
     settings : dict or None
-        Shared solver settings. Only VLM (``"vlm"`` or ``"auto"``) is supported.
+        Shared solver settings. Use ``"vlm"``, ``"auto"`` or ``"panel3d"``.
     detail_level : {'summary', 'standard', 'full'}
         Verbosity of each per-case payload.
+    resolution : float, optional
+        Scale the panel chord count and its inverse time step. Default 1.
 
     Returns
     -------
@@ -4460,7 +4607,7 @@ def time_response_batch(
     """
     ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft)
     c = parse_condition(flight_condition)
-    sett = parse_settings(settings)
+    sett = parse_march_settings(settings)
     dl = parse_detail_level(detail_level)
     store_val = string(store, "store", ("loads", "strengths"))
     workers = "auto" if n_jobs is None else _jobs(n_jobs)
@@ -4479,12 +4626,11 @@ def time_response_batch(
         raise InputError("'cases' must be a non-empty array of case objects.")
 
     parsed_cases: list[dict[str, Any]] = []
-    wake_specs: list[tuple[str, float | None]] = []
     for idx, raw_case in enumerate(cases):
         where = f"cases[{idx}]"
         d = check_keys(raw_case, _TIME_RESPONSE_AGENT_CASE_KEYS, where)
         try:
-            case_kwargs, iw_val, iwl_val = _parse_time_response_case(
+            case_kwargs = _parse_time_response_case(
                 ac,
                 motion=d.get("motion"),
                 controls=d.get("controls"),
@@ -4499,52 +4645,19 @@ def time_response_batch(
                 raise type(exc)(f"{where}: {msg}") from exc
             raise
         parsed_cases.append(case_kwargs)
-        wake_specs.append((iw_val, iwl_val))
 
-    if resolve_solver_type(sett.solver_type) != "vlm":
-        raise InputError(
-            f"time_response_batch supports only solver 'vlm' (or 'auto'), got {sett.solver_type!r}."
-        )
-    _check_method(ac, sett.solver_type, sett.wake_alignment, c["h_m"] is not None)
     fc = make_flight_condition(c)
-
-    def _work(s: SolverSettings) -> int:
-        return sum(
-            _time_march_work(
-                ac,
-                s,
-                fc,
-                n_steps=n_steps_val,
-                t_end_s=t_end_val,
-                dt_s=dt_val,
-                initial_wake=iw_v,
-                initial_wake_length_m=iwl_v,
-            )
-            for iw_v, iwl_v in wake_specs
-        )
-
-    sett, fit = _fit_span(
-        ac,
-        sett,
-        settings,
-        lambda s: _planned_panels(ac, s, fc, cap=False),
-        _work,
+    sett, case_sett, fit = _march_plan(
+        ac, fc, sett, settings, parsed_cases,
+        n_steps=n_steps_val, t_end_s=t_end_val, dt_s=dt_val,
+        resolution=resolution,
     )
-    strips = _check_mesh(ac, sett)
-    case_sett = _case_settings(ac, sett, strips, fc)
-    has_steady = any(iw_v == "steady" for iw_v, _ in wake_specs)
-    work_hint = (
-        "fewer cases, fewer time steps (smaller n_steps or t_end_s), a shorter initial_wake_length_m, "
-        "or fewer panels (smaller n_panels or n_chord)"
-        if has_steady
-        else "fewer cases, fewer time steps (smaller n_steps or t_end_s) or fewer panels (smaller n_panels or n_chord)"
-    )
-    _check_call_work(_work(case_sett), work_hint)
 
     results = vt.time_response_batch(
         ac,
         fc,
         case_sett,
+        resolution=resolution,
         cases=parsed_cases,
         t_end=t_end_val,
         n_steps=n_steps_val,
@@ -4590,6 +4703,7 @@ def indicial_response(
     settings: dict[str, Any] | None = None,
     detail_level: str = "standard",
     profile_drag: bool = False,
+    resolution: float = 1.0,
 ) -> dict[str, Any]:
     """Compute unit-step indicial aerodynamic responses (Wagner, Kussner, control step).
 
@@ -4613,9 +4727,11 @@ def indicial_response(
     control : str or None
         Control surface name (required when ``kind='control'``).
     settings : dict or None
-        Solver settings. Only VLM (``"vlm"`` or ``"auto"``) is supported.
+        Solver settings. Use ``"vlm"``, ``"auto"`` or ``"panel3d"``.
     detail_level : {'summary', 'standard', 'full'}
         Verbosity of the payload.
+    resolution : float, optional
+        Scale the panel chord count and its inverse time step. Default 1.
     profile_drag : bool, optional
         Include section profile drag and its moment in the step response. Default False.
 
@@ -4639,41 +4755,25 @@ def indicial_response(
 
     ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft)
     c = parse_condition(flight_condition)
-    sett = parse_settings(settings)
+    sett = parse_march_settings(settings)
     dl = parse_detail_level(detail_level)
     base_rp = ac.moment_reference()
     x_cg = number(x_cg_m, "x_cg_m") if x_cg_m is not None else float(base_rp[0])
     ac.ref_point = np.array([x_cg, float(base_rp[1]), float(base_rp[2])])
     ac.compute_reference_values()
 
-    if resolve_solver_type(sett.solver_type) != "vlm":
-        raise InputError(
-            f"indicial_response supports only solver 'vlm' (or 'auto'), got {sett.solver_type!r}."
-        )
-    _check_method(ac, sett.solver_type, sett.wake_alignment, c["h_m"] is not None)
     fc = make_flight_condition(c)
-    t_end_est = s_end_val * float(ac.c_ref) / (2.0 * float(fc.V_inf))
-
-    sett, fit = _fit_span(
-        ac,
-        sett,
-        settings,
-        lambda s: _planned_panels(ac, s, fc, cap=False),
-        lambda s: _time_march_work(ac, s, fc, n_steps=None, t_end_s=t_end_est, dt_s=None, n_marches=2),
-    )
-    strips = _check_mesh(ac, sett)
-    case_sett = _case_settings(ac, sett, strips, fc)
-    # A loaded mean state runs a second march without the step (an upper bound).
-    work_est = _time_march_work(ac, case_sett, fc, n_steps=None, t_end_s=t_end_est, dt_s=None, n_marches=2)
-    _check_call_work(
-        work_est,
-        "smaller s_end or fewer panels (smaller n_panels or n_chord)",
+    sett, case_sett, fit = _march_plan(
+        ac, fc, sett, settings, [{"controls": (ctrl_val,) if ctrl_val is not None else ()}],
+        n_steps=None, t_end_s=s_end_val * float(ac.c_ref) / (2.0 * float(fc.V_inf)), dt_s=None,
+        resolution=resolution, n_marches=2,
     )
 
     res = vt.indicial_response(
         ac,
         fc,
         case_sett,
+        resolution=resolution,
         kind=kind_val,
         s_end=s_end_val,
         amplitude=amp_val,
@@ -4698,10 +4798,7 @@ def indicial_response(
     if dl == "summary":
         trust_out = compact_trust(trust_out)
 
-    settings_used = {
-        **settings_payload(sett, res.base),
-        **_mesh_note(case_sett is not sett, case_sett, fit),
-    }
+    settings_used = _march_settings_payload(res, sett, case_sett, fit)
     out: dict[str, Any] = {
         "status": "success",
         "executive_summary": summary,
@@ -4777,7 +4874,7 @@ def _parse_free_flight_case(
     profile_drag: Any = False,
     initial_wake: Any = "impulsive",
     initial_wake_length_m: Any = None,
-) -> tuple[dict[str, Any], str, float | None]:
+) -> dict[str, Any]:
     """Parse per-case inputs of :func:`free_flight` into Python solver keywords."""
     init_wake_val, init_wake_len_val = _parse_initial_wake(initial_wake, initial_wake_length_m)
 
@@ -4851,7 +4948,7 @@ def _parse_free_flight_case(
         "initial_wake": init_wake_val,
         "initial_wake_length": init_wake_len_val,
     }
-    return case_kwargs, init_wake_val, init_wake_len_val
+    return case_kwargs
 
 
 def _format_free_flight_payload(
@@ -4887,10 +4984,7 @@ def _format_free_flight_payload(
     if dl == "summary":
         trust_out = compact_trust(trust_out)
 
-    settings_used = {
-        **settings_payload(sett, res.base),
-        **_mesh_note(case_sett is not sett, case_sett, fit),
-    }
+    settings_used = _march_settings_payload(res, sett, case_sett, fit)
     out: dict[str, Any] = {
         "status": "success",
         "executive_summary": summary,
@@ -4932,8 +5026,9 @@ def free_flight(
     settings: dict[str, Any] | None = None,
     detail_level: str = "standard",
     profile_drag: bool = False,
+    resolution: float = 1.0,
 ) -> dict[str, Any]:
-    """Compute the free-body flight response via the time-domain vortex-ring solver.
+    """Compute the free-body flight response with vortex rings or source-doublet panels.
 
     Parameters
     ----------
@@ -4963,7 +5058,8 @@ def free_flight(
     n_steps : int or None
         Number of time steps [-]. Give exactly one of *t_end_s* or *n_steps*.
     dt_s : float or None
-        Time step [s]. Default ``dx_TE / V_inf``.
+        Time step [s]. Use the mean panel length for panel3d or the mean
+        trailing-edge panel length for VLM. Divide by the speed [m/s].
     initial_state : dict or None
         Initial displacements (``x_m``, ``z_m``, ``pitch_deg``, ...) and rates
         (``x_dot_m_s``, ``pitch_dot_deg_s``, ...) of the free DOFs.
@@ -4991,11 +5087,14 @@ def free_flight(
         Start type of the wake: ``"impulsive"`` (default) or ``"steady"``.
     initial_wake_length_m : float or None
         Length ``L0`` [m] of the steady initial wake (allowed only with
-        ``initial_wake="steady"``). Default ``max(20 * c_ref, 5 * b_ref)``.
+        ``initial_wake="steady"``). VLM uses ``max(20 * c_ref, 5 * b_ref)``.
+        The panel method uses the length of the steady sheet.
     settings : dict or None
-        Solver settings. Only VLM (``"vlm"`` or ``"auto"``) is supported.
+        Solver settings. Use ``"vlm"``, ``"auto"`` or ``"panel3d"``.
     detail_level : {'summary', 'standard', 'full'}
         Verbosity of the payload.
+    resolution : float, optional
+        Scale the panel chord count and its inverse time step. Default 1.
     profile_drag : bool, optional
         Include section profile drag and its moment in the march and the
         steady imbalance. Default False.
@@ -5007,7 +5106,7 @@ def free_flight(
     """
     ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft)
     c = parse_condition(flight_condition)
-    sett = parse_settings(settings)
+    sett = parse_march_settings(settings)
     dl = parse_detail_level(detail_level)
     store_val = string(store, "store", ("loads", "strengths"))
     base_rp = ac.moment_reference()
@@ -5035,7 +5134,7 @@ def free_flight(
     n_steps_val = None if n_steps is None else integer(n_steps, "n_steps", minimum=1)
     dt_val = None if dt_s is None else number(dt_s, "dt_s", exclusive_min=0.0)
 
-    case_kwargs, init_wake_val, init_wake_len_val = _parse_free_flight_case(
+    case_kwargs = _parse_free_flight_case(
         ac,
         dofs=dofs,
         initial_state=initial_state,
@@ -5048,46 +5147,18 @@ def free_flight(
         initial_wake_length_m=initial_wake_length_m,
     )
 
-    if resolve_solver_type(sett.solver_type) != "vlm":
-        raise InputError(
-            f"free_flight supports only solver 'vlm' (or 'auto'), got {sett.solver_type!r}."
-        )
-    _check_method(ac, sett.solver_type, sett.wake_alignment, c["h_m"] is not None)
     fc = make_flight_condition(c)
-
-    def _work(s: SolverSettings) -> int:
-        return max_sub_val * _time_march_work(
-            ac,
-            s,
-            fc,
-            n_steps=n_steps_val,
-            t_end_s=t_end_val,
-            dt_s=dt_val,
-            initial_wake=init_wake_val,
-            initial_wake_length_m=init_wake_len_val,
-        )
-
-    sett, fit = _fit_span(
-        ac,
-        sett,
-        settings,
-        lambda s: _planned_panels(ac, s, fc, cap=False),
-        _work,
+    sett, case_sett, fit = _march_plan(
+        ac, fc, sett, settings, [case_kwargs],
+        n_steps=n_steps_val, t_end_s=t_end_val, dt_s=dt_val,
+        resolution=resolution, iterations=max_sub_val,
     )
-    strips = _check_mesh(ac, sett)
-    case_sett = _case_settings(ac, sett, strips, fc)
-    work_hint = (
-        "fewer time steps (smaller n_steps or t_end_s), a shorter initial_wake_length_m, "
-        "or fewer panels (smaller n_panels or n_chord)"
-        if init_wake_val == "steady"
-        else "fewer time steps (smaller n_steps or t_end_s) or fewer panels (smaller n_panels or n_chord)"
-    )
-    _check_call_work(_work(case_sett), work_hint)
 
     res = vt.free_flight(
         ac,
         fc,
         case_sett,
+        resolution=resolution,
         mass=mass_val,
         inertia=inertia_val,
         t_end=t_end_val,
@@ -5121,6 +5192,7 @@ def free_flight_batch(
     n_jobs: int | str = "auto",
     settings: dict[str, Any] | None = None,
     detail_level: str = "standard",
+    resolution: float = 1.0,
 ) -> dict[str, Any]:
     """Run many free-body flight cases of one aircraft and return per-case outputs in case order.
 
@@ -5146,7 +5218,8 @@ def free_flight_batch(
         Shared number of time steps [-]. Give exactly one of *t_end_s* or
         *n_steps*.
     dt_s : float or None
-        Shared time step [s]. Default ``dx_TE / V_inf``.
+        Shared time step [s]. Use the mean panel length for panel3d or the mean
+        trailing-edge panel length for VLM. Divide by the speed [m/s].
     cases : list of dict
         Non-empty list of per-case objects (``dofs``, ``initial_state``,
         ``motion``, ``controls``, ``thrust``, ``gust``, ``profile_drag``,
@@ -5163,9 +5236,11 @@ def free_flight_batch(
         Parallel worker threads on the CPU (``"auto"`` or 1 to 64). Ignored on
         the GPU, where cases run one after another.
     settings : dict or None
-        Shared solver settings. Only VLM (``"vlm"`` or ``"auto"``) is supported.
+        Shared solver settings. Use ``"vlm"``, ``"auto"`` or ``"panel3d"``.
     detail_level : {'summary', 'standard', 'full'}
         Verbosity of each per-case payload.
+    resolution : float, optional
+        Scale the panel chord count and its inverse time step. Default 1.
 
     Returns
     -------
@@ -5175,7 +5250,7 @@ def free_flight_batch(
     """
     ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft)
     c = parse_condition(flight_condition)
-    sett = parse_settings(settings)
+    sett = parse_march_settings(settings)
     dl = parse_detail_level(detail_level)
     store_val = string(store, "store", ("loads", "strengths"))
     workers = "auto" if n_jobs is None else _jobs(n_jobs)
@@ -5208,12 +5283,11 @@ def free_flight_batch(
         raise InputError("'cases' must be a non-empty array of case objects.")
 
     parsed_cases: list[dict[str, Any]] = []
-    wake_specs: list[tuple[str, float | None]] = []
     for idx, raw_case in enumerate(cases):
         where = f"cases[{idx}]"
         d = check_keys(raw_case, _FREE_FLIGHT_AGENT_CASE_KEYS, where)
         try:
-            case_kwargs, iw_val, iwl_val = _parse_free_flight_case(
+            case_kwargs = _parse_free_flight_case(
                 ac,
                 dofs=d.get("dofs"),
                 initial_state=d.get("initial_state"),
@@ -5231,53 +5305,19 @@ def free_flight_batch(
                 raise type(exc)(f"{where}: {msg}") from exc
             raise
         parsed_cases.append(case_kwargs)
-        wake_specs.append((iw_val, iwl_val))
 
-    if resolve_solver_type(sett.solver_type) != "vlm":
-        raise InputError(
-            f"free_flight_batch supports only solver 'vlm' (or 'auto'), got {sett.solver_type!r}."
-        )
-    _check_method(ac, sett.solver_type, sett.wake_alignment, c["h_m"] is not None)
     fc = make_flight_condition(c)
-
-    def _work(s: SolverSettings) -> int:
-        return sum(
-            max_sub_val
-            * _time_march_work(
-                ac,
-                s,
-                fc,
-                n_steps=n_steps_val,
-                t_end_s=t_end_val,
-                dt_s=dt_val,
-                initial_wake=iw_v,
-                initial_wake_length_m=iwl_v,
-            )
-            for iw_v, iwl_v in wake_specs
-        )
-
-    sett, fit = _fit_span(
-        ac,
-        sett,
-        settings,
-        lambda s: _planned_panels(ac, s, fc, cap=False),
-        _work,
+    sett, case_sett, fit = _march_plan(
+        ac, fc, sett, settings, parsed_cases,
+        n_steps=n_steps_val, t_end_s=t_end_val, dt_s=dt_val,
+        resolution=resolution, iterations=max_sub_val,
     )
-    strips = _check_mesh(ac, sett)
-    case_sett = _case_settings(ac, sett, strips, fc)
-    has_steady = any(iw_v == "steady" for iw_v, _ in wake_specs)
-    work_hint = (
-        "fewer cases, fewer time steps (smaller n_steps or t_end_s), a shorter initial_wake_length_m, "
-        "or fewer panels (smaller n_panels or n_chord)"
-        if has_steady
-        else "fewer cases, fewer time steps (smaller n_steps or t_end_s) or fewer panels (smaller n_panels or n_chord)"
-    )
-    _check_call_work(_work(case_sett), work_hint)
 
     results = vt.free_flight_batch(
         ac,
         fc,
         case_sett,
+        resolution=resolution,
         cases=parsed_cases,
         mass=mass_val,
         inertia=inertia_val,

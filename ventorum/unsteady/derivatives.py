@@ -892,6 +892,12 @@ def _build_unsteady_trust(
         if trust_copy is not None:
             trust_copy.warnings.extend(history_notes)
 
+    _apply_local_mach_trust(trust_copy, trust_notes, base_totals, peak_local_mach, peak_local_mach_time)
+    return trust_copy, trust_notes
+
+
+def _apply_local_mach_trust(trust_copy, trust_notes, base_totals, peak_local_mach, peak_local_mach_time):
+    """Apply the peak local Mach number [-] and its time [s] to a history."""
     if peak_local_mach >= MACH_LIMIT_INCOMPRESSIBLE:
         from ventorum.core.trust import (
             RATING_SCORE_HIGH,
@@ -933,8 +939,6 @@ def _build_unsteady_trust(
                      trust_copy.uncertainty_LD) = uncertainty_bands(
                         float(base_totals.CL), float(base_totals.CDi),
                         getattr(base_totals, "CD_total", None), float(trust_copy.score))
-
-    return trust_copy, trust_notes
 
 
 def dynamic_derivatives(
