@@ -10,6 +10,7 @@ import warnings
 import numpy as np
 import pytest
 
+from ventorum import LLTSettings
 from ventorum.core.constants import MU_SL
 from ventorum.aero.polar_cache import PolarCache
 from ventorum.aero.polar_source import XfoilPolarSource
@@ -118,7 +119,8 @@ def test_reduced_slope_follows_lifting_line():
     alpha_deg = 5.0
     alpha_rad = np.radians(alpha_deg)
     cond = FlightCondition(V_inf=40.0, alpha=alpha_rad)
-    settings = SolverSettings()
+    # The Glauert reference is the classical theory with quarter-chord points.
+    settings = LLTSettings(section_point="quarter_chord")
 
     # Section slope reduced by 15 %
     a = 0.85 * (2.0 * np.pi)

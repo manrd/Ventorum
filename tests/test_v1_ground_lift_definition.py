@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from ventorum import LLTSettings
 from ventorum.aero.polar_cache import PolarCache
 from ventorum.aero.polar_source_v2d import Ventorum2DPolarSource
 from ventorum.aero.polar_table import PolarTable, build_polar_table
@@ -221,7 +222,10 @@ def test_results_without_circulation_data_do_not_change(name):
     wing, cond, polars, model = _case(name)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
-        res = solve_viscous(wing, cond, SolverSettings(n_panels=12, n_chord=4), polars, model=model)
+        # The lifting-line reference values were set with quarter-chord points.
+        settings = (LLTSettings(n_panels=12, n_chord=4, section_point="quarter_chord") if model == "llt"
+                    else SolverSettings(n_panels=12, n_chord=4))
+        res = solve_viscous(wing, cond, settings, polars, model=model)
     assert res.converged
     got = _summary(res)
     for key, value in _BEFORE[name].items():
