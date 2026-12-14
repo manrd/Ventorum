@@ -90,7 +90,14 @@ a minor version can change a public interface.
   tangential motion of the control grid in the Jacobian; it reduces to the
   steady pressure Kutta condition in the steady limit. Morino stays the
   default. With automatic device choice, a march that does not fit in GPU
-  memory now falls back to the CPU and records the reason.
+  memory now falls back to the CPU and records the reason. A failed
+  pressure Kutta step gets the same trust penalty as a steady solve that
+  does not converge.
+- The automatic device choice of the unsteady 3D panel march counts one
+  body configuration per sample in ground effect or with moving controls,
+  and one configuration for rigid motion in free air. Such marches, also
+  with Morino Kutta, can now run on a different device than before. The
+  results on a given device do not change.
 - The unsteady 3D panel march runs on the GPU for `time_response`,
   `time_response_batch`, `indicial_response`, `free_flight`,
   `free_flight_batch` and the agent tools, with the automatic device choice:

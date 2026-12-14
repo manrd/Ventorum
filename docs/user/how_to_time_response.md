@@ -65,8 +65,10 @@ the row leaves the edge. This option applies to `time_response`,
 
 Check `trust_notes` for the maximum number of Newton iterations and the
 largest absolute edge pressure jump. If the iteration fails, the march
-keeps the last iterate and reports the first failed sample, counted
-from zero. Check the mesh and the time step before you use the loads.
+keeps the last iterate. The note gives the number of failed samples and
+the first failed sample, counted from zero. The trust score then gets
+the same penalty as a steady solve that does not converge. Check the
+mesh and the time step before you use the loads.
 For a steady comparison in free air, use `initial_wake="steady"` and
 `wake_alignment="body"`.
 

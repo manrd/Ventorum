@@ -1034,6 +1034,8 @@ Newton starts at zero correction. The [outflow root and line search](panel3d.md#
 use the full unsteady jump. The test is $\max_s |R_s|<10^{-6}$.
 The final surface pressures and integrated loads use the fitted
 velocity. A failed step keeps the last iterate and adds a trust note.
+The trust score then gets the non-convergence penalty of the steady
+solver.
 Only accepted samples enter the diagnostics. A free-flight retry
 restores the corrected wake strength and both doublet histories.
 

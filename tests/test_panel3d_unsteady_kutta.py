@@ -190,7 +190,23 @@ def test_public_pressure_and_nonconvergence(monkeypatch):
     failed = vt.time_response(*args, **kwargs)
     for notes in (failed.trust_notes, failed.trust.warnings):
         assert any("Pressure Kutta" in note and "did not converge" in note for note in notes)
+    assert any(f"of {len(failed.time)} samples (first sample 0)" in note for note in failed.trust_notes)
     assert not any("did not converge" in note for note in failed.base.totals.trust.warnings)
+    # A failed step gets the same penalty as a steady solve that did not converge.
+    _assert_nonconvergence_penalty(failed.trust, prescribed.trust)
+    failed_indicial = vt.indicial_response(*args, kind="alpha", s_end=0.5)
+    assert any("did not converge" in note and "mean history" in note for note in failed_indicial.trust_notes)
+    _assert_nonconvergence_penalty(failed_indicial.trust, indicial.trust)
+
+
+def _assert_nonconvergence_penalty(failed, converged):
+    from ventorum.core.trust import NONCONVERGENCE_PENALTY, NONCONVERGENCE_WARNING
+
+    assert failed.score < converged.score
+    assert NONCONVERGENCE_WARNING in failed.warnings and NONCONVERGENCE_WARNING not in converged.warnings
+    assert failed.warnings.count(NONCONVERGENCE_WARNING) == 1
+    expected = converged.factors.get("numerical", 0.0) + NONCONVERGENCE_PENALTY
+    assert failed.factors["numerical"] == pytest.approx(expected)
 
 
 def test_disturbed_start_reports_failed_initial_sheet(monkeypatch):

@@ -17,7 +17,12 @@ import numpy as np
 from ventorum.aero.system import freestream_direction, lift_direction, side_direction
 from ventorum.core.datatypes import Aircraft, FlightCondition, SolverSettings
 from ventorum.core.errors import InputError, ValidityError
-from ventorum.core.trust import REFINEMENT_RESIDUAL_UNRELIABLE, cap_refinement_trust, isa_speed_of_sound
+from ventorum.core.trust import (
+    REFINEMENT_RESIDUAL_UNRELIABLE,
+    cap_nonconvergence_trust,
+    cap_refinement_trust,
+    isa_speed_of_sound,
+)
 from ventorum.panel3d.mesh import _check_no_node_displacements
 from ventorum.panel3d.unsteady import (
     _DEFAULT_N_CHORD,
@@ -346,6 +351,7 @@ class _PanelMarch:
             "Known limit: in the Theodorsen check, the default chordwise count does not fully resolve "
             "the incidence-rate pitching moment Cm_alpha_dot. Refine the chord mesh and time step together.",
         ]
+        kutta_failed = False
         if self.plan.settings.panel_kutta == "pressure":
             accepted = slice(None, n_steps + 1)
             for march, label in ((self, ""), (mean, " in the mean history")):
@@ -354,15 +360,24 @@ class _PanelMarch:
                 iterations = march.kutta_iters[accepted].max()
                 peak = march.kutta_residual[accepted].max()
                 failed = np.flatnonzero(~march.kutta_converged[accepted])
-                status = f"did not converge at sample {failed[0]}" if len(failed) else "converged"
+                parts = []
+                if len(failed):
+                    parts.append(f"at {len(failed)} of {len(march.kutta_converged[accepted])} samples "
+                                 f"(first sample {failed[0]})")
                 if march.initial_kutta is not None:
                     count, jump, closed = march.initial_kutta
                     iterations = max(iterations, count)
                     peak = np.maximum(peak, jump)
                     if not closed:
-                        status = "did not converge on the initial sheet"
+                        parts.insert(0, "on the initial sheet")
+                status = "did not converge " + " and ".join(parts) if parts else "converged"
+                kutta_failed = kutta_failed or bool(parts)
                 notes.append(f"Pressure Kutta {status}{label}. Maximum Newton iterations {iterations}. "
                              f"Largest absolute edge pressure jump {peak:.6g}.")
+        if kutta_failed and trust is not None:
+            # Apply the penalty of a steady solve that did not converge.
+            totals = base.totals
+            trust = cap_nonconvergence_trust(trust, totals.CL, totals.CDi, totals.CD_total)
         if not math.isclose(self.dt, self.dt_default, rel_tol=1e-12):
             notes.append(f"Explicit dt = {self.dt:.6g} s breaks the mesh tie "
                          f"(mean panel step {self.dt_default:.6g} s). Check time convergence.")

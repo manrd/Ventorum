@@ -2692,6 +2692,13 @@ def float32_residual_warnings(residuals: dict | None) -> list[str]:
     ]
 
 
+#: Numerical-health penalty [-] of a solve that did not converge, and its
+#: warning and recommendation. The time histories apply the same values.
+NONCONVERGENCE_PENALTY = 0.55
+NONCONVERGENCE_WARNING = "Solver did not converge to the specified tolerance."
+NONCONVERGENCE_RECOMMENDATION = "Increase max_iterations, or check for post-stall conditions."
+
+
 #: Relative residual [-] of a refined float32 GPU solve of the viscous
 #: coupling above which the result is UNRELIABLE. Between the floor of the
 #: method and this value, the rating is at most MODERATE. The value is a
@@ -2741,6 +2748,59 @@ def cap_refinement_trust(trust: TrustScore, residual: float, floor: float, CL: f
     return dataclasses.replace(trust, score=score, rating=cap, factors=factors, uncertainty_CL=unc_cl,
                                uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld,
                                warnings=list(trust.warnings), recommendations=list(trust.recommendations))
+
+
+def cap_nonconvergence_trust(trust: TrustScore, CL: float, CDi: float, CD_total: float | None) -> TrustScore:
+    """Apply the non-convergence penalty of a steady solve to a derived result.
+
+    Use this function when a later iteration, for example a step of a time
+    history, does not converge. The function adds
+    :data:`NONCONVERGENCE_PENALTY` to the ``numerical`` factor, as
+    :func:`evaluate_aerodynamic_trust` does for ``converged=False``. The cap
+    is one minus the sum of the envelope factors; the error-model factor is
+    not in the sum. The score is the lower of the old score and this cap.
+    A trust that already has the non-convergence warning does not change,
+    so the penalty applies once.
+
+    Parameters
+    ----------
+    trust : TrustScore
+        Trust of the result.
+    CL, CDi : float
+        Lift and induced-drag coefficients [-] of the uncertainty bands.
+    CD_total : float or None
+        Total drag coefficient [-], or None.
+
+    Returns
+    -------
+    TrustScore
+        The penalized trust, or *trust* when it already has the penalty.
+    """
+    if NONCONVERGENCE_WARNING in trust.warnings:
+        return trust
+    factors = dict(trust.factors)
+    factors["numerical"] = factors.get("numerical", 0.0) + NONCONVERGENCE_PENALTY
+    cap = max(0.0, 1.0 - min(1.0, sum(value for name, value in factors.items() if name != "error_model")))
+    score = min(trust.score, cap)
+    if score >= RATING_SCORE_HIGH:
+        rating = "HIGH"
+    elif score >= RATING_SCORE_MODERATE:
+        rating = "MODERATE"
+    elif score >= RATING_SCORE_LOW:
+        rating = "LOW"
+    else:
+        rating = "UNRELIABLE"
+    # Keep a lower rating that a rule set without a change of score.
+    if TRUST_RATING_ORDER.index(trust.rating) < TRUST_RATING_ORDER.index(rating):
+        rating = trust.rating
+    recommendations = list(trust.recommendations)
+    if NONCONVERGENCE_RECOMMENDATION not in recommendations:
+        recommendations.append(NONCONVERGENCE_RECOMMENDATION)
+    unc_cl, unc_cdi, unc_ld = uncertainty_bands(CL, CDi, CD_total, score)
+    return dataclasses.replace(trust, score=score, rating=rating, factors=factors, uncertainty_CL=unc_cl,
+                               uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld,
+                               warnings=[*trust.warnings, NONCONVERGENCE_WARNING],
+                               recommendations=recommendations)
 
 
 @functools.lru_cache(maxsize=512, typed=True)
@@ -3536,12 +3596,12 @@ def _evaluate_aerodynamic_trust_case(
     mesh_limit = is_llt and solver != "fourier" and (
         bool(notes and LLT_MESH_SWEEP_NOTE in notes) or llt_sweep_deg > LLT_MESH_SWEEP_DEG)
     if mesh_limit or not converged:
-        num_pen += 0.55
+        num_pen += NONCONVERGENCE_PENALTY
     if mesh_limit and LLT_MESH_SWEEP_NOTE not in warnings:
         warnings.append(LLT_MESH_SWEEP_NOTE)
     if not converged:
-        warnings.append("Solver did not converge to the specified tolerance.")
-        recommendations.append("Increase max_iterations, or check for post-stall conditions.")
+        warnings.append(NONCONVERGENCE_WARNING)
+        recommendations.append(NONCONVERGENCE_RECOMMENDATION)
     if n_panels < 8:
         # A warning only: the error model has the spanwise count.
         warnings.append(f"Coarse spanwise mesh (n_panels={n_panels} < 8).")
