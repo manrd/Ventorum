@@ -936,7 +936,9 @@ def test_joined_edges_use_mean_camber_offset():
     oa = np.arange(outer.strips.start * 5, (outer.strips.start + 1) * 5)
     np.testing.assert_array_equal(lat.b[ib], lat.a[oa])
     x = lat.b[ib, 0]
-    z = 0.5 * (_reference_mean_line("2412")(x) + _reference_mean_line("4412")(x))
+    # The two end offsets now agree before the shared-edge average,
+    # also when the dihedral is zero.
+    z = _reference_mean_line("2412")(x)
     np.testing.assert_allclose(lat.b[ib, 2], z, rtol=0, atol=2e-15)
     assert any("camber offsets" in text and "inner" in text and "outer" in text for text in lat.join_warnings)
     transformed = transform_lattice(lat, rotation=rotation_matrix(roll=0.1, pitch=0.2))
@@ -1113,7 +1115,10 @@ def test_joined_fallback_edge_contributes_zero_offset():
     ib = np.arange((inner.strips.stop - 1) * 5, inner.strips.stop * 5)
     oa = np.arange(outer.strips.start * 5, (outer.strips.start + 1) * 5)
     np.testing.assert_array_equal(lat.b[ib], lat.a[oa])
-    np.testing.assert_allclose(lat.b[ib, 2], 0.5 * _reference_mean_line("4412")(lat.b[ib, 0]),
+    # Both end rows now meet on the chord. The next edge lies beyond
+    # the transition and keeps the full height of the cambered profile.
+    np.testing.assert_array_equal(lat.b[ib, 2], 0.)
+    np.testing.assert_allclose(lat.b[oa, 2], _reference_mean_line("4412")(lat.b[oa, 0]),
                                rtol=0, atol=2e-15)
     assert not np.any(lat.geometric_camber[inner.strips])
 

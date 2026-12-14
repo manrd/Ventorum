@@ -658,6 +658,14 @@ def _camber_matrices(
     for sf in lattice.surfaces:
         edge_start.append(edge_start[-1] + int(sf.edge_le.shape[0]))
     E_total = edge_start[-1]
+    # Each nonzero target has its own edge columns. The reference
+    # multiplies them by the moving complementary weights at the joint.
+    targets = {}
+    for si, frame in enumerate(camber_frames):
+        for fold in frame["folds"]:
+            if "target" in fold:
+                targets.setdefault(si, []).append((fold["target"], E_total))
+                E_total += len(frame["eta"])
 
     def _tensor(value: Any) -> Any:
         return torch.as_tensor(value, dtype=dtype, device=device)
@@ -735,7 +743,17 @@ def _camber_matrices(
         scale = 1.0 / len(members)
         for s_m, e_m in members:
             z_m = _mean_at(s_m, edge_eta[s_m][e_m], xi_arr)
+            target = camber_frames[s_m].get("interior_target", {}).get(e_m)
+            if target is not None:
+                # Keep the excess height on this interior edge only.
+                joint, s, end = target
+                excess = _mean_at(s_m, edge_eta[s_m][joint], xi_arr) - _mean_at(s, edge_eta[s][end], xi_arr)
+                if (s_m, e_m) == (si, e):
+                    w[:, edge_start[s_m] + e_m] += excess
+                z_m = z_m - excess
             w[:, edge_start[s_m] + e_m] += scale * z_m
+            for (s, end), start in targets.get(s_m, ()):
+                w[:, start + e_m] += scale * _mean_at(s, edge_eta[s][end], xi_arr)
         return w[0] if single else w
 
     W_a = _zeros((n_p, E_total))
@@ -750,6 +768,7 @@ def _camber_matrices(
     W_te_l = _zeros((n_s, E_total))
     W_te_r = _zeros((n_s, E_total))
     z_c = _zeros((n_s, n_chord))
+    z_target = {}
     slope = _zeros((n_s, n_chord))
     strip_camber = np.zeros(n_s, dtype=bool)
 
@@ -778,6 +797,8 @@ def _camber_matrices(
         dxc = None if dclaf is None else 0.5 * _tensor(dx) * dclaf[idx, None]
 
         z_c[idx] = _mean_at(si, strip_eta[idx, None], xc, dxi=dxc)
+        for (s, end), _ in targets.get(si, ()):
+            z_target.setdefault(si, []).append(_mean_at(s, edge_eta[s][end], xc, dxi=dxc))
         slope[idx] = _mean_at(si, strip_eta[idx, None], xc, derivative=True, dxi=dxc)
 
         for k_idx, s in enumerate(idx):
@@ -857,6 +878,7 @@ def _camber_matrices(
         "W_hfar0": W_hfar0,
         "W_hfar1": W_hfar1,
         "z_c": torch.as_tensor(z_c, dtype=dtype, device=device),
+        "z_target": z_target,
         "slope": torch.as_tensor(slope, dtype=dtype, device=device),
         "strip_camber": torch.as_tensor(strip_camber, dtype=torch.bool, device=device),
         "camber_panel_mask": torch.as_tensor(camber_panel_mask, dtype=torch.bool, device=device),

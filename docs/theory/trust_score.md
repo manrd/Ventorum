@@ -40,11 +40,13 @@ or assumption about strip spacing. The limit is a heuristic. A large
 physical change near the tip can also trigger it. Check a second
 mesh even if the integrated lift changes little.
 
-At a [fold with camber on one side](vortex_lattice.md), the VLM
-reduces the lattice height to zero at the shared chord. Lateral
-loads can still change with the spanwise mesh. The CPU and GPU add
-a case note and a trust warning. A HIGH rating becomes MODERATE.
-Lower ratings, the score and the factors stay the same.
+At a [joint with different mean lines](vortex_lattice.md), the VLM
+blends the larger camber profile into the smaller profile. This also
+applies to coplanar surfaces. Only a fold above `WINGLET_KINK_NOTE_DEG`
+(30 deg) limits the rating for this approximation. The approximation
+is unverified at these folds. The CPU and GPU add a case note and a
+trust warning. A HIGH rating becomes MODERATE. Lower ratings, the
+score and the factors stay the same.
 
 The [wake outflow check](vortex_lattice.md) records a projected fold
 in the case notes and the trust warnings. The rigid free-stream wake

@@ -222,14 +222,15 @@ a minor version can change a public interface.
 
 ### Fixed
 
-- VLM: at a joint between a cambered and a flat surface (for example a
-  cambered wing and a flat winglet), the camber height is reduced locally on
-  the cambered side (chord-plane approximation, Mason), so the vortex legs
-  share a chord and the control points stay between them; section slopes and
-  ground clearance are kept and the planform gradients include the factors.
-  Before, such joints diverged with the strip count (CL 629 at 80 strips on
-  an 80 deg winglet in sideslip). Their lateral loads still change slightly
-  with refinement, so the rating is at most MODERATE.
+- VLM: at a joint between two surfaces with different mean lines (for
+  example a cambered wing and a flat or less cambered winglet), the larger
+  camber profile blends to the smaller one at the shared chord over a length
+  that scales with the height mismatch, so the vortex legs share the chord;
+  section slopes and ground clearance are kept and the planform gradients
+  include the blend. Before, such joints diverged with the strip count.
+  Matched profiles do not change. Above the winglet fold note angle the VLM
+  rating is at most MODERATE, because the joint approximation is not
+  verified.
 - VLM in sideslip: when the tip rays of a free-stream wake fold back over the
   planform (faired, strongly tapered tips; geometry of Miranda, Elliot and
   Baker, NASA CR-2865), the result has a trust note and its rating is at most
