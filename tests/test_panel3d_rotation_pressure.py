@@ -432,8 +432,10 @@ def test_stability_yaw_rate_matches_pressure_moment():
 @pytest.mark.parametrize("row, name", [
     (2, "CY_r"),
     pytest.param(5, "Cn_r", marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        "The 16-panel cosine chord under-resolves leading-edge suction. "
-        "The near-field yaw damping exceeds the lattice tolerance on this mesh."))),
+        "On the 16 x 16 mesh the near-field yaw damping exceeds the lattice tolerance. "
+        "The coarse cosine chord under-resolves the leading-edge suction, and the "
+        "spanwise resolution also contributes. Chord refinement alone levels off "
+        "near the tolerance at 16 spanwise panels."))),
 ])
 def test_yaw_rate_derivatives_agree_with_the_vortex_lattice(row, name):
     """Compare CY_r and Cn_r in stability axes on the AR 8 NACA 0012 wing at 4 deg.
@@ -456,7 +458,12 @@ def test_yaw_rate_derivatives_agree_with_the_vortex_lattice(row, name):
 @pytest.mark.slow
 @pytest.mark.parametrize("swept", [False, True], ids=["rectangular", "swept"])
 def test_lateral_rate_derivatives_converge_with_the_chord(swept):
-    """Refine the chord at fixed span resolution. Check the rectangular wing against the lattice."""
+    """Refine the chord at fixed span resolution, then check the rectangular wing against the lattice.
+
+    The chord levels use 16 spanwise panels per semi-span. On the
+    rectangular wing a 32 x 48 mesh (span x chord) also refines the span,
+    because chord refinement alone levels off near the lattice tolerance.
+    """
     from ventorum.airfoil import airfoil
     from ventorum.panel3d.convergence import order_and_extrapolation
 
@@ -469,17 +476,18 @@ def test_lateral_rate_derivatives_converge_with_the_chord(swept):
     # mesh of the yaw test and solve both modes on the half mesh.
     conditions = [dataclasses.replace(condition, p=rate * p, r=rate * r)
                   for p, r in ((-sa, ca), (sa, -ca), (ca, sa), (-ca, -sa))]
-    levels = (16, 24, 32)
-    values = []
-    for nc in levels:
+    def derivatives(n_span, n_chord):
         mesh = mesh_lifting_surface(aircraft.surfaces[0], airfoil("0012").coords,
-                                    n_span=16, n_chord=nc, spacing="auto", half=True)
+                                    n_span=n_span, n_chord=n_chord, spacing="auto", half=True)
         solver = PanelSolver(mesh, S_ref=aircraft.S_ref, b_ref=aircraft.b_ref, c_ref=aircraft.c_ref,
                              ref_point=aircraft.moment_reference(), backend="numba")
         loads = np.array([[ca * t.Cn - sa * t.Cl, ca * t.Cl + sa * t.Cn, t.CY, t.Cn_trefftz]
                           for t in solver.solve_conditions(conditions)])
         yaw, roll = (loads[::2] - loads[1::2]) / (2.0 * step)
-        values.append([*yaw, *roll[:2]])
+        return [*yaw, *roll[:2]]
+
+    levels = (16, 24, 32)
+    values = [derivatives(16, nc) for nc in levels]
 
     # Cn_r, Cl_r, CY_r, Cn_trefftz_r, Cn_p and Cl_p. Each increment
     # decreases in magnitude. Near and far yaw need not coincide on sweep.
@@ -493,8 +501,14 @@ def test_lateral_rate_derivatives_converge_with_the_chord(swept):
     if not swept:
         gap = np.abs(near - rates[:, 3])
         assert gap[2] < gap[1] < gap[0]
-        lattice = _rate_matrix(aircraft, condition, SolverSettings(solver_type="vlm", n_panels=40, n_chord=8))
-        assert estimate.f_extrapolated == pytest.approx(lattice[5, 2], rel=YAW_TOLERANCE)
+        # Refine chord and span. Do not compare the chord-only fit with the
+        # lattice: its estimate keeps the spanwise error of 16 panels.
+        lattice = _rate_matrix(aircraft, condition,
+                               SolverSettings(solver_type="vlm", n_panels=40, n_chord=8))[5, 2]
+        refined = [near[0], near[2], derivatives(32, 48)[0]]
+        error = np.abs(np.asarray(refined) - lattice)
+        assert error[2] < error[1] < error[0]
+        assert refined[2] == pytest.approx(lattice, rel=YAW_TOLERANCE)
 
 
 def _far_field_yaw_rate(aircraft, condition, settings, step=0.01):

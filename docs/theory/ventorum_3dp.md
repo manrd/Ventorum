@@ -544,8 +544,12 @@ $\mathbf{U}_{qc, j}$ is the onset velocity (the free stream and the velocity of 
 At zero sideslip, let $\hat r = r_s b_{\rm ref}/(2 V_\infty)$ be the
 stability yaw rate. A prime denotes a derivative with respect to $\hat r$
 at zero rates. Apply $p=-r_s\sin\alpha$ and $r=r_s\cos\alpha$ in body
-axes. The component of the local onset along the free stream changes by
-$-r_s y$, where $y$ is the lateral arm of the collocation point [m].
+axes. This is the rotation from stability axes to body axes about the
+lateral axis through $\alpha$ (B. Etkin and L. D. Reid, *Dynamics of
+Flight: Stability and Control*, 1996, chapter 4, stability axes; section
+number: to be checked). The component of the local onset along the free
+stream changes by $-r_s y$, where $y$ is the lateral arm of the panel
+centroid [m].
 The pressure equation then gives
 
 $$
@@ -707,20 +711,26 @@ page and equation numbers for right preconditioning: to be checked.
   :::
 
   To isolate the effect of the node values, keep the solved doublets
-  fixed and change only the gradient operator. On this wing the first
-  upper row accounts for most of the change in $C_{n_r}$ between the
-  inverse-distance and least-squares fits. Both the base velocity and
-  its rate derivative change. The kinematic term, the tip cap gradients
-  and the wake strengths stay the same. To compare two cosine meshes,
+  fixed and change only the gradient operator. The pressure moment of
+  each panel row then shows which rows give the change in $C_{n_r}$
+  between the inverse-distance and least-squares fits. The node values
+  can change the base velocity and its rate derivative. With fixed
+  doublets, the kinematic term and the wake strengths do not change.
+  To compare two cosine meshes,
   sum the pressure moments over the same chord interval on both sides
   of the nose. The first row covers a smaller interval on the finer mesh.
 
   Use the far-field derivative for the wake drag on coarse meshes.
-  For the pressure derivative, refine the chord and span separately.
+  For the pressure derivative, refine the chord and the span. Both the
+  coarse chord and the spanwise resolution contribute to the difference
+  from the lattice. With 16 spanwise panels per semi-span, chord
+  refinement alone levels off near the lattice tolerance.
   The test `test_lateral_rate_derivatives_converge_with_the_chord` checks
-  the chordwise trend on rectangular and swept tapered wings. It compares
-  the Richardson estimate on the rectangular wing with the lattice at
-  the original tolerance. This estimate still has a spanwise error.
+  the chordwise trend on rectangular and swept tapered wings. On the
+  rectangular wing it also refines the span and the chord together. It
+  checks that the difference from the lattice decreases on each step,
+  and that the finest of these meshes agrees with the lattice at the
+  original tolerance.
   The row speeds come from `test_coarse_leading_edge_row_speed_converges_with_the_chord` in `tests/test_panel3d_rotation_pressure.py`. The script `validation/document_numbers.py` computes the derivatives with the central differences of the yaw-rate tests.
 
 - **Dihedral breaks.** At a dihedral break inside a surface (a gull wing), the peak of the strip lift at the break grows as the mesh is refined, so the strip loads next to the break are not converged. A break above `ventorum.core.trust.DIHEDRAL_BREAK_NOTE_DEG` (5 deg) gives a trust note (no penalty). Use the integrated loads.
@@ -765,6 +775,7 @@ The 3D panel method implementation is also verified by tests in the test suite:
 ## References
 
 - J. D. Anderson, *Fundamentals of Aerodynamics*, 5th ed., McGraw-Hill, New York, 2011.
+- B. Etkin and L. D. Reid, *Dynamics of Flight: Stability and Control*, 3rd ed., Wiley, New York, 1996, chapter 4.
 - I. B. Celik, U. Ghia, P. J. Roache, C. J. Freitas, H. Coleman and P. E. Raad, "Procedure for Estimation and Reporting of Uncertainty Due to Discretization in CFD Applications", *Journal of Fluids Engineering*, Vol. 130, No. 7, 078001, 2008.
 - M. Drela, *Flight Vehicle Aerodynamics*, MIT Press, Cambridge, MA, 2014.
 - J. Blazek, *Computational Fluid Dynamics: Principles and Applications*, 3rd ed., Butterworth-Heinemann, Oxford, 2015, chapter 5.
