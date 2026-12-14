@@ -13,6 +13,80 @@ Every result carries a trust score from 0 to 1 and a rating (HIGH, MODERATE, LOW
 
 The score is the smaller of the two, $\min(\text{score}(kE),\ 1 - \min(1, \sum \text{penalties}))$, and the rating follows from fixed bands of the score (HIGH from 0.85, MODERATE from 0.65, LOW from 0.40). A result of another solver has only the envelope rules.
 
+For the [numerical lifting lines](numerical_lifting_line.md) and their
+viscous coupling, the solver records the section rule of the main wing.
+For quarter-chord points the mesh limit applies above `LLT_MESH_SWEEP_DEG`
+(1 deg). For Weissinger points the mesh limit applies
+only above the checked range of 45 deg of absolute quarter-chord sweep
+on any main-surface segment. A crank counts even at small mean sweep.
+A swept tail, dihedral, a gull break or a V-tail does not start the limit.
+The numerical convergence penalty of 0.55 limits the rating to LOW or
+worse. It applies once even if the equation solve also fails. The warning
+names the vortex lattice. A direct call of `evaluate_aerodynamic_trust`
+without a correction record keeps the limit above 1 deg. It uses the
+main surface of `Aircraft.main_surface_index` or, without surfaces,
+`max_sweep_rad`.
+
+The sweep factor in the lifting-line error model comes from a fit to
+the quarter-chord method. When the main wing uses Weissinger points,
+the solver sets this factor to one. It keeps the aspect ratio and taper
+terms and the mesh refinement note. This also applies above the checked
+sweep range, where the LOW limit still applies. The reported sweep keeps
+its geometric value. The estimate uses the straight-wing part of the fit
+until the Weissinger method has its own calibration.
+
+The VLM can override the rating directly. With
+`report_condition=True`, the CPU reports an estimate of the 1-norm
+condition number of the circulation matrix. An estimate above
+`CONDITION_NUMBER_WARNING` ($10^{10}$), or a non-finite estimate,
+sets the rating to UNRELIABLE. The warning explains the loss of
+accuracy. A small residual alone does not establish an accurate
+solution. This override leaves the calibrated score, penalty factors
+and bands unchanged. The linear lifting line keeps its warning only.
+If the estimate is absent, this check cannot apply.
+
+A separate check uses the largest absolute jump $J$ in section lift
+coefficient between neighbouring strips on a cambered lattice.
+The check excludes strips at deflected controls and their neighbours.
+The warning limit is $J_w=0.3$. Consider a common local lift estimate
+$m$ for two neighbours with coefficients $a$ and $b$. Then
+
+$$
+\max(|a-m|, |b-m|) \geq |a-b|/2 .
+$$
+
+Even the midpoint estimate has an error of $J/2$ on this pair.
+If $J>2J_w$, the VLM sets the rating to UNRELIABLE. The rule uses
+the computed loads on both devices. It needs no condition estimate
+or assumption about strip spacing. The limit is a heuristic. A large
+physical change near the tip can also trigger it. Check a second
+mesh even if the integrated lift changes little.
+
+At a [joint with different mean lines](vortex_lattice.md), the VLM
+blends the larger camber profile into the smaller profile. This also
+applies to coplanar surfaces. Only a fold above `WINGLET_KINK_NOTE_DEG`
+(30 deg) limits the rating for this approximation. The approximation
+is unverified at these folds. The CPU and GPU add a case note and a
+trust warning. A HIGH rating becomes MODERATE. Lower ratings, the
+score and the factors stay the same.
+
+The [wake outflow check](vortex_lattice.md) records a projected fold
+in the case notes and the trust warnings. The rigid free-stream wake
+then crosses the planform, and the tip loads can change with the mesh.
+The fold has no penalty, but a HIGH VLM rating becomes MODERATE. The
+score and the factors do not change. The note recommends the body-axis
+wake or a relaxed wake. For the separate core check, let $\mathbf r$ [m] go from the
+ray origin to a control point. For a unit wake direction $\mathbf d$
+the gap is $\|\mathbf r-\max(0,\mathbf r\cdot\mathbf d)\mathbf d\|$ [m].
+The maximum excludes the upstream extension of the ray. Compare the
+gap with the source core radius. For a different core group add the
+target radius in quadrature, as in [Vortex filaments](vortex_kernels.md).
+
+The shared CPU and GPU setup keeps each hit in `details["notes"]`
+with the wake direction for that case. A hit also gives a trust
+warning if the absolute condition check or the strip jump overrides
+the rating. A later case on the same lattice checks its own rays.
+
 ## Calibrated error model
 
 `ventorum.core.trust.predicted_error` gives the predicted error $E$ (a fraction) and the factor $k$ of each method family. The coefficients are the module constants `ERROR_*` of `ventorum.core.trust`.
@@ -23,17 +97,23 @@ The score is the smaller of the two, $\min(\text{score}(kE),\ 1 - \min(1, \sum \
 | Vortex lattice | $e^{-2.7}\,AR^{-1}\,n_c^{-2.4} + e^{-5.5}\,e^{3.4\,\Lambda_{qc}[\text{rad}]}\,n_s^{-0.68}$, plus in ground effect $e^{-6.9}\,(h/c)^{-2.4}\,n_c^{-2.2}$, plus for each deflected chordwise control $e^{-1.7}\,\delta\,n_f^{-1.3} + e^{0.042}\,\delta\,n_s^{-0.94}$ | 1.8 |
 | 3D panel method | $e^{-0.46}\,n_\text{chord}^{-1} + e^{-2.7}\,n_\text{span}^{-0.66}$ | 1.5 |
 
-Symbols: $AR$ is the aspect ratio of the main wing, $\Lambda_{qc}$ the quarter-chord sweep (for the lattice solvers the area-weighted mean of the bound-vortex segments of the main surface, `ventorum.solvers.lattice_base.quarter_chord_sweep_deg`; a swept tail or fin does not change it), $\lambda$ the tip chord over the root chord of the main surface (`lattice_tip_chord_ratio` or `surface_tip_chord_ratio`). For the vortex lattice, $n_c$ is the effective chordwise panel count (1 in the section mode), $n_s$ the smallest spanwise strip count per semi-span of the surfaces, $h/c$ the smallest ground clearance over the reference chord, $\delta$ the absolute deflection of a control [rad] and $n_f = n_c (1 - x_h/c)$ the chordwise panels aft of the hinge $x_h$. For the 3D panel method, $n_\text{chord}$ is the chordwise panel count per surface and $n_\text{span}$ the smallest spanwise panel count per semi-span of the surfaces. `ventorum.core.trust.lattice_error_inputs` reads these inputs from a lattice; the CPU and the GPU paths use the same function, so they give the same rating.
+Symbols: $AR$ is the aspect ratio of the main wing, $\Lambda_{qc}$ the quarter-chord sweep (for the lattice solvers the area-weighted mean of the bound-vortex segments of the main surface, `ventorum.solvers.lattice_base.quarter_chord_sweep_deg`; a swept tail or fin does not change it), $\lambda$ the tip chord over the root chord of the main surface (`lattice_tip_chord_ratio` or `surface_tip_chord_ratio`). For the vortex lattice, $n_c$ is the effective chordwise panel count (1 in the section mode), $n_s$ the smallest spanwise strip count per semi-span of the surfaces, $h/c$ the smallest ground clearance over the largest physical chord, $\delta$ the absolute deflection of a control [rad] and $n_f = n_c (1 - x_h/c)$ the chordwise panels aft of the hinge $x_h$. For the 3D panel method, $n_\text{chord}$ is the chordwise panel count per surface and $n_\text{span}$ the smallest spanwise panel count per semi-span of the surfaces. `ventorum.core.trust.lattice_error_inputs` reads these inputs from a lattice; the CPU and the GPU paths use the same function, so they give the same rating.
 
 For the lifting line, a spanwise-count term and a ground term were fitted and came out as zero, so the model has no such terms. The control term of the vortex lattice is calibrated on 4 geometries only (rank correlation 0.03 on held-out controls); it stays in $E$. Two or more deflected controls add their terms.
 
-Calibration. A study of 1157 known-answer cases fitted the model. The error measure is $E_3 = \max(e_{CL}, e_{CDi}/2, e_{Cm})$: the relative errors of CL and of the Trefftz-plane CDi, and $e_{Cm} = |\Delta C_m| / |C_L|$, the shift of the centre of pressure as a fraction of the reference chord. The truth was a three-level Richardson extrapolation of the vortex lattice (a lifting surface) and a separable Richardson extrapolation of the 3D panel method with the exact kernel. The factor $k$ is the 90th percentile of the ratio of the true error to $E$ on the training cases. On 336 cases of geometries not used in the fit, the band of $k E$ gave the right rating in 76.5 % of the cases and an optimistic rating in 1.5 % (HIGH: 133 cases below 2 %, 2 at 2 to 5 %, none above 5 %). The rank correlation of $E$ with the true error was 0.96 (lifting line 0.97, vortex lattice 0.92, vortex lattice in ground effect 0.87, 3D panel method 0.99). The former penalty rules rated 62 % of the same cases in the right band and were optimistic in 31 %.
+Calibration. A study of 1157 known-answer cases fitted the model. The error measure is $E_3 = \max(e_{CL}, e_{CDi}/2, e_{Cm})$: the relative errors of CL and of the Trefftz-plane CDi, and $e_{Cm} = |\Delta C_m| / |C_L|$, the shift of the centre of pressure as a fraction of the reference chord. The truth was a three-level Richardson extrapolation of the vortex lattice (a lifting surface) and a separable Richardson extrapolation of the 3D panel method with the exact kernel. The factor $k$ is the 90th percentile of the ratio of the true error to $E$ on the training cases. On 336 cases of geometries not used in the fit, the band of $k E$ gave the right rating in 76.5 % of the cases and an optimistic rating in 1.5 % (HIGH: 133 cases below 2 %, 2 at 2 to 5 %, none above 5 %). The rank correlation of $E$ with the true error was 0.96 (lifting line 0.97, vortex lattice 0.92, vortex lattice in ground effect 0.87, 3D panel method 0.99). The former penalty rules rated 62 % of the same cases in the right band and were optimistic in 31 %. The calibration results were measured on 2026-10-29.
 
 Score. `ventorum.core.trust.error_score` is a continuous, decreasing, piecewise-linear function of $\ln(kE)$: 1.0 at and below $kE = 0.2\,\%$, 0.85 at 2 %, 0.65 at 5 % and 0.40 at 15 %. Above 15 % the slope of the last segment continues down to 0. The rating from the score and the rating from the band of $kE$ therefore agree, and the score is continuous in every input of the model (no threshold jumps). The factor `error_model` is $1 - \text{score}(kE)$.
 
 Messages. When $kE$ is 2 % or more, the result gets a warning with the predicted error and its band, and a recommendation from the term that dominates $E$: for the lifting line the vortex lattice (for swept wings, or for a low aspect ratio); for the vortex lattice more chordwise panels, more spanwise panels, chordwise panels shorter than the ground gap, or more panels at the control; for the 3D panel method more chordwise or spanwise panels.
 
 Limits. $kE$ is a probable bound of the error against a converged inviscid solution of the same method family, in attached flow. It does not include the model error of potential flow (viscous effects, separation, compressibility); the caps handle the limits of the envelope. The model holds for the kind of cases of the study.
+
+For the lattice, Fourier and 3D panel solvers, including viscous coupling
+on the lattice and 3D panels, the aspect ratio for trust uses
+the projected span squared divided by the projected area of the main
+wing, including its mirror copies. User values of `b_ref` and `S_ref`
+still set the reported aspect ratio and the coefficient references.
 
 ## Rules
 
@@ -43,12 +123,13 @@ Limits. $kE$ is a probable bound of the error against a converged inviscid solut
 | --- | --- | --- | --- |
 | `error_model` | lifting line, vortex lattice, 3D panel method | The calibrated error model (see above): $1 - \text{score}(kE)$. It replaced the former rules of the aspect ratio and of the sweep of the lifting line, the slender-wing rule of the vortex lattice, the penalty of the coarse spanwise mesh, the penalty of "chordwise panels longer than the ground gap", the chordwise-count rule of the 3D panel method and the penalty of its elongated-panel rule | this chapter |
 | `aspect_ratio` | all | Cap: a non-positive or undefined aspect ratio gives the full penalty | |
-| `stall_proximity` | all | Cap: linear sections have no stall. With tabulated polars, each polar gives its own maximum lift and stall angle | [Numerical lifting line](numerical_lifting_line.md) |
-| `polar_range` | tabulated polars | Cap: a section angle outside the table uses the end values of the table | [Numerical lifting line](numerical_lifting_line.md) |
-| `side_edge_vortex` | vortex lattice | Cap: a wing of low aspect ratio at high angle of attack gets side-edge vortex lift, which potential flow does not model (Lamar 1974) | [Vortex-lattice method](vortex_lattice.md) |
-| `compressibility` | all | Cap: the methods are incompressible. The Mach number uses the speed of sound of the ISA atmosphere at the given air density. When a stated Mach number and V_inf/a differ by more than 0.05, the larger of the two is rated | [Conventions](conventions.md) |
+| `stall_proximity` | all | Cap: linear sections have no stall. With tabulated polars, each polar gives its own lift limit and stall angle. The fixed limits apply only to strips without a polar stall limit for their lift sign | [Numerical lifting line](numerical_lifting_line.md) |
+| `polar_range` | tabulated polars | An effective angle lies outside the table. Table lookups use the end values. The Fourier solver extrapolates its fitted lift law. Any held end value gives the full penalty 0.30. In the viscous coupling, reads inside failed intervals alone give 0.30 times the larger of their fractions of span and absolute lift. | [Numerical lifting line](numerical_lifting_line.md), [Viscous coupling](viscous_alpha_correction.md#coverage-of-the-section-angles) |
+| `polar_completion` | tabulated polars with post-stall completion | A strip reads a model value of `complete_post_stall`: a blend shaped by the Kirchhoff relation into the Viterna and Corrigan branch, past the input data. The penalty is 0.30 times the larger of the fractions of span and absolute lift on such reads. It replaces `polar_range` inside the completed table (to 90 deg); a hold beyond 90 deg also gives `polar_range`. The Fourier solver is exempt: it reads drag and moment at zero lift. | [Viscous coupling](viscous_alpha_correction.md#optional-post-stall-completion) |
+| `side_edge_vortex` | vortex lattice | For $0 < AR < 2$ and $\lvert\alpha\rvert > 10$ deg, the penalty is 0.25 at any sweep. Potential flow omits side-edge vortex lift (Lamar 1974) and leading-edge vortex lift on highly swept wings (Polhamus 1966). Above 55 deg of sweep only the warning text changes. | [Vortex-lattice method](vortex_lattice.md) |
+| `compressibility` | all | Cap: the methods are incompressible. The penalty starts above 0.3. The Mach number uses the speed of sound of the ISA atmosphere at the given air density. When a stated Mach number and V_inf/a differ by more than 0.05, the larger of the two is rated | [Conventions](conventions.md) |
 | `ground_proximity` | all in ground effect | Cap: thickness and viscous effects grow at small $h_\text{min}/c$ (penalty 0.20 below 0.3, 0.45 below 0.1). Chordwise panels longer than the gap (vortex lattice, 3D panel method) give a warning without a penalty; the ground term of the error model rates them for the vortex lattice | [Ground effect](ground_effect.md) |
-| `numerical` | all | Cap: no convergence; a saw-tooth in the spanwise circulation (see *Saw-tooth rule* below). A coarse spanwise mesh (fewer than 8 panels) gives a warning without a penalty | all |
+| `numerical` | all | The convergence penalty applies once if the solve fails or the numerical lifting line has a mesh limit (see above). A saw-tooth in the spanwise circulation adds a separate penalty. A coarse spanwise mesh (fewer than 8 panels) gives a warning without a penalty. | all |
 | `mesh_adequacy` | 3D panel method | Cap: panel validity: skewed panels (the median panel), warped panels, a mesh that is not watertight, folded (non-convex) panels, a surface that intersects itself or its mirror image. Elongated panels give a warning without a penalty | [Ventorum-3DP](panel3d.md) |
 | `mesh_resolution` | 3D panel method | Cap: the near-field and far-field drag differ | [Ventorum-3DP](panel3d.md) |
 | `non_finite_result` | all | Cap: a total coefficient (`CL`, `CY`, `Cl`, `Cm`, `Cn`, `CDi`, `CDp`, `CD_total`) or a section value that is not a finite number gives the full penalty and the rating UNRELIABLE. The direct solves then also report `converged` False | |
@@ -57,12 +138,52 @@ Limits. $kE$ is a probable bound of the error against a converged inviscid solut
 
 The penalty values and the thresholds of the caps are in the code; they are design settings, not calibrated values (the drag rule and the panel shape rules of the 3D panel method come from the mesh-error study below). The cap score is $1 - \min(1, \sum \text{penalties})$ over the caps; the score is the smaller of the cap score and the error-model score. The uncertainty bands grow with $1 - \text{score}$, with fixed coefficients; this is why they are not error bars. The notes of the solver (for example a lifting line near the ground) are added to the warnings.
 
-Four checks add a warning and no penalty:
+The following checks add a warning without a penalty.
+
+- On a [vortex lattice](vortex_lattice.md) with a mean line, an explicit count of 2 to 15 chordwise panels gives a note about the camber moment. The panel loads supply the moment in place of the polar `Cm0`. The automatic count is at least 16.
+- On a surface with a mean line or a chordwise control, a strip with $|a_0/(2\pi)-1| > 0.05$ gives a note about the control point shift. This shift can change camber lift, flap effectiveness and the aerodynamic centre.
 
 - The near-field side force and yawing moment are compared with the far-field values of the Trefftz plane (`CY_farfield`, `Cn_trefftz`). The rule and its reason are in [Forces and moments](forces_and_moments.md) (section *Far-field lateral diagnostics*).
-- Small trailing-edge clearance: the lattice solvers warn when the smallest trailing-edge height above the ground is below 0.15 of the local chord. At small trailing-edge clearance the Trefftz induced drag CDi depends on the height of the far wake.
 - Morino Kutta condition of the 3D panel method: the condition is linear, so the panel solve has no Kutta iteration (`kutta_converged` is always True and `kutta_iters` is 0) and the convergence flag refers only to the linear solve. The note gives the trailing-edge pressure jump (`kutta_residual`) when the result has it (`ventorum.core.trust.morino_kutta_note`, inputs `kutta` and `kutta_residual` of `evaluate_aerodynamic_trust`).
 - Mean-line lattice conditioning: on a vortex lattice on a cambered section mean line, straight horseshoe legs would leave the curved mean surface; with narrow strips they passed close to control points of other strips, and the solve was near-singular. The legs now follow the mean surface (see [Vortex kernels](vortex_kernels.md)). The rule stays as a diagnostic: the vortex lattice warns when the strip lift changes by more than 0.3 between neighbouring strips of such a surface (strips at a deflected control are left out).
+
+## Drag rating near the ground
+
+The rigid wake starts at the actual shedding edge. Its distance from the
+opposite image affects the Trefftz induced drag. A real wake can descend
+and roll up. The clearance check leaves the wake, the image, the half
+factor in the drag integral and all coefficients unchanged. See
+[Forces and moments](forces_and_moments.md).
+
+Let $H$ be the normal distance to the ground plane in m. For each shedding
+endpoint $i$, use its height $H_i$ and section chord $c_i$ in m. Use the
+strip chord if the endpoint chord is unavailable. Let $H_{\min}$ be the
+smallest clearance of the lattice or the complete panel skin in m, and
+let $c_{\max}$ be the largest physical chord in m. The two ratios are
+
+$$
+g_{\mathrm{TE}} = \min_i (H_i/c_i), \qquad
+g_{\mathrm{min}} = H_{\min}/c_{\max}.
+$$
+
+The VLM, the linear and nonlinear lifting lines, the 3D panel method
+(Morino and pressure Kutta) and their viscous couplings use the same
+rule for each case on the CPU and GPU. The lifting lines still refuse
+cases below their ground limit. Fourier has no ground model.
+
+At $g_{\mathrm{TE}} \le 0.15$ the solver warns about wake height.
+At $\min(g_{\mathrm{TE}},g_{\mathrm{min}}) \le 0.10$ it sets
+`drag_rating` to `UNRELIABLE` for CDi, total drag, L/D and quantities
+derived from drag. Only the heuristic bands of CDi and L/D use a score
+of zero in this case. The overall score, rating, penalties and CL band
+keep their usual rules, including the ground proximity penalty.
+Otherwise `drag_rating` follows the overall rating and all three bands
+use the overall score.
+
+The limit is a conservative use rule. The gap scale follows
+K. V. Rozhdestvensky, *Aerodynamics of a Lifting System in Extreme Ground
+Effect* (2000), chapters 2 to 4 (chapter range to be checked). Neither threshold guarantees accuracy
+at larger gaps.
 
 ## Saw-tooth rule
 
@@ -78,7 +199,7 @@ The single path (`ventorum.core.trust.lattice_spanwise_stats`, used by the latti
 
 ## 3D panel method
 
-`ventorum.core.trust.panel3d_mesh_checks` gives the mesh rules of Ventorum-3DP. The thresholds are the `PANEL3D_*` constants of `ventorum.core.trust`. A mesh-error study of the method calibrated them.
+`ventorum.core.trust.panel3d_mesh_checks` gives the mesh rules of Ventorum-3DP. The thresholds are the `PANEL3D_*` constants of `ventorum.core.trust`. A mesh-error study of the method calibrated them. The mesh errors were measured on 2026-10-16.
 
 The calibrated error model (see above) rates the chordwise and the spanwise panel counts of the 3D panel method. `evaluate_aerodynamic_trust` calls `panel3d_mesh_checks` with `error_model=True`: the chordwise-count rule is then not applied, and the elongated-panel rule gives its warning without a penalty. Without `error_model` the function applies all the rules below, as calibrated by the earlier study.
 
@@ -104,14 +225,42 @@ Limits. The indicators give a probable error, not a bound. The thresholds hold f
 
 ## Unsteady vortex-ring dynamic derivatives
 
-`ventorum.dynamic_derivatives` keeps the steady trust score and rating of the mean state (`base.totals.trust`), and applies four unsteady diagnostic rules (`ventorum.unsteady.derivatives`). None of these rules changes the steady score: the chordwise-count rule adds a warning to `trust.warnings` and `trust_notes`, and the other three add notes to `trust_notes`.
+`ventorum.dynamic_derivatives` keeps the steady trust score and rating of the mean state (`base.totals.trust`), and applies four unsteady diagnostic rules (`ventorum.unsteady.derivatives`). None of these rules changes the steady score or rating: the chordwise-count rule and the wake-step rule add a warning to `trust.warnings` and `trust_notes`, and the other two add notes to `trust_notes`.
 
 | Condition | Level | Reason |
 | --- | --- | --- |
 | `n_chord < 8` (`MIN_UNSTEADY_N_CHORD`) | warning (in `trust.warnings` and `trust_notes`) | Unsteady pitching-moment derivatives (`Cm_q`, `Cm_alpha_dot`) converge at second order with the trailing-edge load correction, and need at least 8 chordwise panels for chordwise convergence. |
-| Strip ratio `dx_TE,s / dx_w` outside `[0.8, 1.25]` (`DX_TE_RATIO_MIN`, `DX_TE_RATIO_MAX`) | note (in `trust_notes`) | All strips share one wake time step `dt = dx_w / V_inf`, where `dx_w` is the strip-width-weighted mean trailing-edge panel length. Strong taper causes a local phase-step mismatch between the bound trailing-edge panel and the first wake row. |
+| Strip ratio `dx_TE,s / dx_w` outside `[0.8, 1.25]` (`DX_TE_RATIO_MIN`, `DX_TE_RATIO_MAX`) | warning (in `trust.warnings` and `trust_notes`) | All strips share one wake time step `dt = dx_w / V_inf`, where `dx_w` is the strip-width-weighted mean trailing-edge panel length. Strong taper causes a local phase-step mismatch between the bound trailing-edge panel and the first wake row. |
 | Maximum reduced frequency `k > 1.0` (`MAX_VERIFIED_K`) | note (in `trust_notes`) | Reduced frequencies above 1.0 lie outside the verified range of the test suite. |
 | Discrete wake length `wake_chords < 5.0` (`MIN_TRUST_WAKE_CHORDS`) | note (in `trust_notes`) | Although the closed-form 3D far-wake tail closes the wake beyond the discrete rows, a discrete wake shorter than 5 chords increases near-wake discretisation error. |
+
+## Stall in unsteady load histories
+
+The time, indicial and free-flight solvers apply the leading-edge pressure
+lag of [J. G. Leishman and T. S. Beddoes (1989)](https://doi.org/10.4050/JAHS.34.3.3).
+For each strip, the input is the potential normal force. It includes
+the circulatory and apparent-mass loads. The solver divides this force by
+the local dynamic pressure and strip area. It then applies a first-order
+lag with the NACA 0012 time constant $T_p=1.7$ in semichord times.
+See the [time-domain equations](unsteady_time_domain.md#pressure-lag-for-the-stall-check).
+
+The steady section rules use the lagged coefficient in place of section
+lift. They reconstruct the equivalent angle with the same local slope
+as the steady check. They use the static polar limits for each sign.
+Where a limit is absent, the fixed limits apply. These are lift limits.
+Leishman and Beddoes compare the lagged normal force with the critical
+normal force of the section. At positive incidence the normal force is
+not less than the lift, so this check is slightly conservative. The check
+omits strips at unresolved open slits and reports the omission. The worst accepted
+sample can lower the mean-state rating. The check uses the perturbed
+indicial history before baseline subtraction and step normalisation.
+
+The reported `strip_cl` projects the force on the mean lift axis and uses
+the nominal dynamic pressure. A steady headwind at fixed incidence raises
+both the force and the local dynamic pressure. The local coefficient can
+therefore stay below stall while `strip_cl` exceeds a limit. A short pulse
+can also end before the pressure reaches the limit. In these cases a
+trust note explains the difference. The check does not change any load.
 
 ## Planned error-bar layers
 
@@ -121,17 +270,34 @@ A calibrated error bar is planned for the force and moment coefficients. It is b
 
 Each of the six force and moment coefficients (CL, CD, CY, Cl, Cm, Cn) of a case gets a numerical error bar: the spanwise discretisation error from three mesh levels, with the Grid Convergence Index (GCI) of P. J. Roache (1998). `ventorum.core.error_bars.numerical_error_bars` solves the case on the three levels and builds one bar per coefficient.
 
-Mesh levels. The user mesh is the fine level: `N1 = settings.n_panels`. The coarser levels are `N2 = round(N1 / sqrt(2))` and `N3 = round(N2 / sqrt(2))`. Only the spanwise panel count changes; the chordwise count, the spacing rule and every other setting stay as the user gave them. An automatic chordwise count is resolved one time on the fine level and then used for all three levels, because in ground effect it can depend on the mesh. A surface with its own `n_panels` is scaled by `N_i / N1` (rounded, at least 4); the GCI uses the global ratios `r21` and `r32` also for it. The representative cell size is `h_i = 1 / N_i` (spanwise only). The refinement ratios are `r21 = N1 / N2` and `r32 = N2 / N3` from the real integers, not the nominal sqrt(2).
+The user mesh is the fine level. The nominal counts are `N1 = settings.n_panels`, `N2 = round(N1 / sqrt(2))` and `N3 = round(N2 / sqrt(2))`. The spacing and chordwise count stay fixed. The solver resolves an automatic chordwise count once on the fine mesh because it can depend on the mesh in ground effect.
+
+The fine count and each explicit surface count must be at least 16 per semi-span. A surface override scales by `N_i / N1`, rounded to the nearest integer. A repeated override count cannot give a refinement ratio. When all surfaces override the count, the GCI uses the actual counts of the main surface. In this case, if the unused nominal count is below 16, the main surface count also sets the scale for the three meshes. With the selected counts the representative cell size is `h_i = 1 / N_i`, and the ratios are `r21 = N1 / N2` and `r32 = N2 / N3`.
 
 Observed order. For non-constant ratios the observed order comes from the fixed-point iteration of Celik et al. (2008), with index 1 = fine: `eps21 = f2 - f1`, `eps32 = f3 - f2`, `s = sign(eps32 / eps21)`, `p = | ln|eps32 / eps21| + q(p) | / ln(r21)`, `q(p) = ln((r21^p - s) / (r32^p - s))`. The iteration starts from `p` without `q` (`p = |ln|eps32 / eps21|| / ln(r21)`), runs at most 100 times and stops when the change of `p` is below 1e-10. For monotonic values (`s = +1`) the order is the positive root of the equation without the absolute value, `eps32 / eps21 = g(p) = r21^p (r32^p - 1) / (r21^p - 1)`. The function `g` increases strictly with `p`, from `ln(r32) / ln(r21)` at `p -> 0` to infinity, so a positive order exists only when `R = eps21 / eps32` is below the limit `R_lim = ln(r21) / ln(r32)` (1 for a constant ratio). A fixed point of the iteration where the absolute value changed its sign is not accepted. When the fixed-point map is not a contraction (for example with `r32` much larger than `r21`), the same equation is solved by bisection on `0 < p <= 100`, which has one root.
 
-Convergence states. With `R = eps21 / eps32` and `R_lim = ln(r21) / ln(r32)`: `"roundoff"` (the changes are at round-off level; half-width `3 * max(|eps21|, |eps32|)`), `"monotonic"` (`0 < R < R_lim` and the order is found; GCI with safety factor 1.25 for an observed order in [0.5, 4.0], else 3.0 with the order clipped to that range), `"oscillatory"` (`R < 0`; half-width `3.0 * 0.5 * (max - min)` of the three values), `"divergent"` (`R >= R_lim`, or `eps32 = 0` with `eps21 != 0` whatever the sign; there is no positive order, the change does not fall with refinement, so there is no interval and a note says so), and `"not_converged_order"` (monotonic values, `0 <= R < R_lim`, whose order is not found; half-width `3.0 * |eps21|`). The classification uses the actual ratios: with the levels 48, 32, 24 (`r21 = 3/2`, `r32 = 4/3`) a first-order sequence has `R = 1` exactly, and a sequence with an order between 0 and 1 has `1 < R < R_lim`; both are monotonic. The exact limit `R = 0` (fine equals medium, coarse different) takes the monotonic path; the order iteration then finds no order. There, `3.0 * |eps21|` would give a zero half-width, so the half-width is `3.0 * max(|eps21|, |eps32|)`. A value that is not finite gives the state `"divergent"`, no interval and a note that says so. A bar with an interval is centred on the fine-level value `f1` (`[f1 - U, f1 + U]`); the Richardson-extrapolated value is stored as information only.
+The convergence state determines the half-width `U`. Use `R = eps21 / eps32` and the limit `R_lim` above.
 
-The oscillatory rule, the order limits 0.5 and 4.0, and the `"roundoff"` and `"not_converged_order"` rules are project decisions (conservative choices), not results of these sources.
+- `roundoff` applies when both changes are at round-off level. Use `U = 3 * max(|eps21|, |eps32|)`.
+- `monotonic` applies when `0 < R < R_lim` and the iteration finds the order. For `0.5 <= p <= 2`, the GCI gives `U = 1.25 * |eps21| / (r21^p - 1)`. Below 0.5, use order 0.5 and a safety factor of 3. Above the formal order of 2, a small fine-level change can give a misleading GCI. Use `U = 3 * max(|eps21|, |eps32|)` and give a note. The comparison at order 2 allows for the iteration tolerance.
+- `oscillatory` applies when `R < 0`. Three levels give no interval.
+- `divergent` applies when `R >= R_lim` or when `eps32 = 0` and `eps21 != 0`. These levels give no positive order and no interval. Finer levels can still converge. A non-finite value also gives this state, no interval and a note.
+- `not_converged_order` applies when `0 <= R < R_lim` and the iteration finds no order. Use `U = 3 * |eps21|`. If the fine and medium values agree exactly but the coarse value differs, use `U = 3 * |eps32|` to avoid a zero interval.
+
+The classification uses the actual ratios. With the levels 48, 32 and 24, the ratios are 3/2 and 4/3. A first-order sequence has `R = 1`. A sequence with order between 0 and 1 has `1 < R < R_lim`. Both are monotonic.
+
+The interval is `[f1 - U, f1 + U]`. The separate Richardson value retains its order limits of 0.5 and 4 for information. For a directional panel estimate above the formal order, add the absolute difference between the base and fine values to `U` to cover the base mesh. If either direction gives no interval, there is no combined estimate.
+
+The dispatch record gives the precision at each level. The scale is `max(1, |f1|, |f2|, |f3|)`. The float64 round-off limit is `1e-12` times this scale. If any level uses float32, the limit and minimum half-width are `1e-6` times the scale, as for the float32 coefficient tolerance in trim. The notes list the precisions in level order. The directional panel estimate applies this check separately to each direction.
+
+Ventorum sets the order limits for the GCI and the rules for oscillation, round-off and an unknown order. These limits are project choices.
 
 Output structure. An `ErrorBar` holds the coefficient name, the fine-level value, the interval bounds (`None` without an interval), a status, a coverage (always `None` here) and one `LayerContribution` per layer (here only `"numerical"`, with the half-width, method, state, observed order, safety factor, extrapolated value, levels and values). The status is one of `"statistically_calibrated"`, `"model_form_estimated"`, `"numerical_only"`, `"input_only"`, `"numerical_and_input"` or `"outside_envelope"`; layer 1 sets only `"numerical_only"` (also for a divergent coefficient, whose interval is `None`). A coverage exists only on a calibrated bar.
 
 Limits. The bar covers the spanwise discretisation error only; the chordwise error is not in the bar. The bar is about the mesh, not about the model: it is not an error against experiment.
+
+Every mesh-level production solve must converge. If one does not converge, the numerical layer raises
+`ValueError` and names the level. An iterative residual is not spanwise discretisation error.
 
 ### Layer 2: input uncertainty (implemented)
 
@@ -144,6 +310,18 @@ Gradients. The gradients come from `ventorum.gradients` (discrete adjoint) when 
 Output structure. The layer-2 `LayerContribution` has `layer="input"`, `half_width = k u_c`, a method that names the GUM law and the gradient method, and an empty `values` field. `ErrorBar.coverage` stays None (the bar is not calibrated); a note states that `k = 2` assumes a normal distribution of the output. Each bar also gives the share of each input in `u_c^2` (they sum to 1 when `u_c > 0`; with correlations a share can be negative), so the user sees which input dominates. The layer-2 result has status `"input_only"`. `ventorum.core.error_bars.combine_error_bars` combines a layer-1 result and a layer-2 result of the same case into one `ErrorBarResult` with status `"numerical_and_input"`: the half-width is `sqrt(h_num^2 + h_input^2)` and the interval is centred on the fine-level value of layer 1. A bar whose layer 1 has no interval keeps no interval, and a note says why.
 
 Limits. The bar is first order: it is exact only for small uncertainties of a near-linear response. The coverage factor is not calibrated. Geometry (node) uncertainty is not covered.
+
+Refusals. The positive-semidefinite check uses the dimensionless correlation matrix of inputs with
+positive standard uncertainty. Thus an unrelated uncertainty with different units cannot hide an
+invalid correlation block. A propagated variance that is negative beyond round-off raises `ValueError`.
+The base production solve and every central-difference perturbation must converge. A failed solve
+raises `ValueError`; it cannot authorize the finite-difference fallback.
+
+Combination checks the flight condition and the geometry, as well as the axes and solver. The two layers may use different meshes.
+Each layer keeps an internal snapshot made with the existing exact surface and mesh cache fingerprints.
+The geometry snapshot includes the resolved reference values and moment reference point. It excludes the surface panel counts and spacing overrides. The mesh
+snapshot keeps the complete surface fingerprint and the resolved chordwise count. A case mismatch raises `ValueError` and names the differing
+part. Missing case metadata is also refused. These internal snapshots do not change the JSON payload.
 
 The later layers are planned:
 

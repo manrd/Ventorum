@@ -55,6 +55,7 @@ from ventorum.agent.schemas import (
     AIRFOIL_GEOMETRY_PROPS,
     AIRFOIL_POLAR_PROPS,
     AIRFOIL_XFOIL_TIMEOUT_S,
+    MAX_AIRFOIL_CALL_WORK,
     MAX_AIRFOIL_INPUT_POINTS,
     MAX_AIRFOIL_SOLVES,
     MAX_AIRFOIL_TEXT_CHARS,
@@ -63,6 +64,7 @@ from ventorum.agent.schemas import (
     MAX_CALL_WORK,
     MAX_PANEL_CALL_WORK,
     MAX_PANEL_PANELS,
+    PANEL_BAR_SETTINGS_PROPS,
     PANEL_SETTINGS_PROPS,
     MAX_TOTAL_PANELS,
     MIN_ALPHA_STEP_DEG,
@@ -78,7 +80,10 @@ from ventorum.agent.schemas import (
     parse_axes,
     parse_condition,
     parse_detail_level,
+    parse_march_polars,
+    parse_march_settings,
     parse_settings,
+    parse_spacing,
     string,
     vector3,
 )
@@ -91,6 +96,7 @@ from ventorum.geometry.lattice import build_lattice
 from ventorum.hardware.profile import size_class
 from ventorum.solvers.factory import resolve_solver_type
 from ventorum.solvers.lattice_base import DEFAULT_N_CHORD, MAX_AUTO_N_CHORD
+from ventorum.unsteady.derivatives import _check_unsteady_bodies
 from ventorum.utils.jsonsafe import json_safe
 from ventorum.utils.parallel import estimate_panels, run_cases
 from ventorum.utils.validation import MIN_SPEED_M_S
@@ -346,6 +352,7 @@ def _fit_span(
     panels: Callable[[SolverSettings], int],
     work: Callable[[SolverSettings], int],
     floor: int = MIN_AUTO_SPAN_PANELS,
+    strips: Callable[[SolverSettings], int] | None = None,
 ) -> tuple[SolverSettings, _SpanFit | None]:
     """Reduce an automatic spanwise count until the call fits the limits.
 
@@ -379,6 +386,8 @@ def _fit_span(
     floor : int, optional
         Smallest spanwise count per semi-span [-]. Default
         :data:`MIN_AUTO_SPAN_PANELS`.
+    strips : callable, optional
+        Number of strips on the planned mesh. The default uses the lattice.
 
     Returns
     -------
@@ -414,11 +423,12 @@ def _fit_span(
             else:
                 hi = mid - 1
         best = with_n(lo)
-    strips_to = _strip_count(ac, best)
+    count_strips = functools.partial(_strip_count, ac) if strips is None else strips
+    strips_to = count_strips(best)
     n_chord = int(panels(best)) // max(strips_to, 1) if _uses_lattice_chord(ac, best) else None
     kept = tuple(str(getattr(s, "name", "")) for s in ac.surfaces if getattr(s, "n_panels", None) is not None)
     return best, _SpanFit(
-        n_panels_from=n0, n_panels_to=int(best.n_panels), strips_from=_strip_count(ac, sett),
+        n_panels_from=n0, n_panels_to=int(best.n_panels), strips_from=count_strips(sett),
         strips_to=strips_to, n_chord=n_chord, panels_from=p0, work_from=w0, floor_reached=floor_reached,
         kept_surfaces=kept)
 
@@ -435,11 +445,13 @@ def _mesh_note(capped: bool, sett: SolverSettings | None = None,
     parts: list[str] = []
     if fit is not None:
         why = []
+        panel = sett is not None and sett.solver_type == "panel3d"
+        lower = "at least " if panel and fit.panels_from > MAX_TOTAL_PANELS else ""
         if fit.panels_from > MAX_TOTAL_PANELS:
-            why.append(f"the automatic mesh had {fit.panels_from} panels, above the limit of "
+            why.append(f"the automatic mesh had {lower}{fit.panels_from} panels, above the limit of "
                        f"{MAX_TOTAL_PANELS} panels")
         if fit.work_from > MAX_CALL_WORK:
-            why.append(f"the estimated work was {fit.work_from} units, above the budget of "
+            why.append(f"the estimated work was {lower}{fit.work_from} units, above the budget of "
                        f"{int(MAX_CALL_WORK)} units")
         reason = (f"because {' and '.join(why)}" if why
                   else "because all the candidates of the call use one spanwise count")
@@ -453,7 +465,9 @@ def _mesh_note(capped: bool, sett: SolverSettings | None = None,
         if fit.floor_reached:
             parts.append(f"This is the spanwise floor of {fit.n_panels_to} strips per semi-span.")
         if not capped:
-            if sett is not None and sett.n_chord is not None:
+            if panel:
+                parts.append("The fit kept the scaled chord count.")
+            elif sett is not None and sett.n_chord is not None:
                 parts.append(f"The chordwise count was kept (n_chord={sett.n_chord}).")
             elif fit.n_chord is not None:
                 parts.append(f"The automatic chordwise count was kept (n_chord={fit.n_chord}).")
@@ -556,6 +570,35 @@ def _condition_value(res: Any) -> float | None:
     return float(kappa) if kappa is not None and np.isfinite(kappa) else None
 
 
+def _condition_fields(res: Any) -> dict[str, Any]:
+    """Give the condition estimate [-] and explain a missing value."""
+    value = _condition_value(res)
+    if value is not None:
+        return {"condition_number": value}
+    device, precision = result_device_precision(res)
+    if res is None:
+        reason = "No solve gave a result."
+    elif isinstance(res.details, dict) and res.details.get("condition_number") is not None:
+        reason = "The condition estimate is not finite."
+    elif device == "gpu":
+        reason = f"The GPU solve ({precision}) does not compute the CPU condition estimate."
+    else:
+        reason = f"The {res.solver_type} solver did not give a condition estimate."
+    return {"condition_number": None, "condition_number_reason": reason}
+
+
+def _condition_max(rows: list[dict[str, Any]], axis: str) -> dict[str, Any]:
+    """Give the largest estimate [-] and its angle [deg] or height [m] over the valid rows."""
+    valid = [row for row in rows if row["status"] == "ok"]
+    available = [row for row in valid if row["condition_number"] is not None]
+    key = f"condition_number_{axis}_at_max"
+    if available:
+        top = max(available, key=lambda row: row["condition_number"])
+        return {"condition_number_max": top["condition_number"], key: top[axis]}
+    reasons = dict.fromkeys(row["condition_number_reason"] for row in valid)
+    return {"condition_number_max": None, key: None, "condition_number_reason": " ".join(reasons)}
+
+
 def _check_call_work(estimate: int, hint: str) -> None:
     """Refuse a call whose estimated work is above MAX_CALL_WORK.
 
@@ -606,10 +649,11 @@ def wing_analysis(
         ``V_inf_m_s``, ``alpha_deg``, ``beta_deg``, ``rho_kg_m3`` or
         ``altitude_m``, ``h_m`` (ground effect).
     settings : dict or None
-        ``solver``, ``n_panels``, ``n_chord``, ``wake_alignment``,
+        ``solver``, ``n_panels``, ``n_chord``, ``spacing``, ``wake_alignment``,
         ``report_condition``. With ``report_condition`` true,
         ``metrics["condition_number"]`` is the 1-norm condition estimate
-        of the system matrix [-] (None when the solve does not give it).
+        of the system matrix [-]. If it is None, ``condition_number_reason``
+        gives the reason.
     detail_level : 'summary', 'standard' or 'full'
         ``full`` adds the spanwise arrays and ``dispatch``: the dispatch
         record of the solve (device, backends, threads, plan and reason),
@@ -651,7 +695,7 @@ def wing_analysis(
             res.totals.Cl, res.totals.Cm, res.totals.Cn, c["alpha_deg"], c["beta_deg"],
             b_ref=b_ref, c_ref=c_ref)
     if sett.report_condition:
-        m["condition_number"] = _condition_value(res)
+        m.update(_condition_fields(res))
     trust = trust_payload(res.totals.trust)
     rp = ac.moment_reference()
     where = "free air" if c["h_m"] is None else f"h={c['h_m']:g} m above the ground"
@@ -666,7 +710,8 @@ def wing_analysis(
     )
     if res.totals.trust is not None:
         t = res.totals.trust
-        summary += f" Trust {t.score:.2f} ({t.rating}), {len(t.warnings)} warning(s)."
+        drag = f", drag {t.drag_rating}" if t.drag_rating != t.rating else ""
+        summary += f" Trust {t.score:.2f} ({t.rating}{drag}), {len(t.warnings)} warning(s)."
 
     out: dict[str, Any] = {
         "status": "success",
@@ -850,6 +895,7 @@ def panel_analysis(
     settings: dict[str, Any] | None = None,
     detail_level: str = "standard",
     axes: str = "body",
+    return_mesh: bool = False,
 ) -> dict[str, Any]:
     """Aerodynamic analysis with the 3D potential-flow panel method (Ventorum-3DP).
 
@@ -868,11 +914,14 @@ def panel_analysis(
     cp : bool, default=False
         True to return panel pressure coefficients Cp [-] and panel centroids [m] in the result.
     settings : dict or None
-        Panel solver settings (n_chord, n_panels, panel_kutta, panel_backend, panel_ground_solver, panel_cache).
+        Panel solver settings (n_chord, n_panels, spacing, panel_kutta, panel_backend, panel_ground_solver, panel_cache).
     detail_level : 'summary', 'standard' or 'full'
         Detail level of the output.
     axes : 'body', 'stability', 'wind' or 'all'
         Axis system of the moment coefficients.
+    return_mesh : bool, default=False
+        Include the solved mesh. Its ``nodes_m`` are coordinates [m] in
+        geometry axes. Its ``panels`` are zero-based node indices in Cp order.
     """
     ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft)
     for surf in ac.surfaces:
@@ -883,16 +932,13 @@ def panel_analysis(
             )
 
     include_cp = boolean(cp, "cp") if cp is not None else False
+    include_mesh = boolean(return_mesh, "return_mesh")
     sett_dict = check_keys({} if settings is None else settings, PANEL_SETTINGS_PROPS, "settings")
 
-    kutta = string(sett_dict.get("panel_kutta", "morino"), "settings.panel_kutta", ["morino", "pressure"]).lower()
-    if kutta == "pressure":
-        raise InputError(
-            "The pressure Kutta condition is not exposed yet in the agent tools. "
-            "Use the default Morino Kutta condition."
-        )
+    kutta = string(sett_dict.get("panel_kutta", "morino"), "settings.panel_kutta", PANEL_SETTINGS_PROPS["panel_kutta"]["enum"])
+    spacing = parse_spacing(sett_dict.get("spacing", "auto"))
 
-    c = parse_condition(flight_condition)
+    c = parse_condition(flight_condition, allow_mach=False)
     dl = parse_detail_level(detail_level)
     ax = parse_axes(axes)
 
@@ -949,7 +995,8 @@ def panel_analysis(
         solver_type="panel3d",
         n_panels=ns,
         n_chord=nc,
-        panel_kutta="morino",
+        panel_kutta=kutta,
+        spacing=spacing,
         panel_backend=backend,
         panel_ground_solver=ground_solver,
         panel_cache=cache,
@@ -1015,7 +1062,8 @@ def panel_analysis(
     )
     if res.totals.trust is not None:
         t = res.totals.trust
-        summary += f" Trust {t.score:.2f} ({t.rating}), {len(t.warnings)} warning(s)."
+        drag = f", drag {t.drag_rating}" if t.drag_rating != t.rating else ""
+        summary += f" Trust {t.score:.2f} ({t.rating}{drag}), {len(t.warnings)} warning(s)."
 
     out: dict[str, Any] = {
         "status": "success",
@@ -1029,6 +1077,8 @@ def panel_analysis(
             "solver": "panel3d",
             "n_chord": nc,
             "n_span": ns,
+            "spacing": solver_sett.spacing,
+            "panel_kutta": solver_sett.panel_kutta,
             "solved_panels": solved_panels,
             "half_mesh_panels": total_half_panels,
             "panel_backend": solver_sett.panel_backend,
@@ -1037,6 +1087,10 @@ def panel_analysis(
         },
         "axes": ax,
     }
+    if include_mesh:
+        mesh = res.details["mesh"]
+        nodes = [[rnd(coord, 6) for coord in point] for point in np.asarray(mesh.nodes)]
+        out["mesh"] = {"nodes_m": nodes, "panels": np.asarray(mesh.panels).tolist()}
     if include_cp:
         raw_cp = res.details.get("cp")
         out["cp"] = raw_cp.tolist() if hasattr(raw_cp, "tolist") else raw_cp
@@ -1124,7 +1178,7 @@ def polar_sweep(
     with one entry per row of ``polar_table``: the dispatch record of that
     angle, or None for a failed angle or a solver without a record.
 
-    Each row of ``polar_table`` gives ``trust_score``, ``trust_rating`` and
+    Each row of ``polar_table`` gives ``trust_score``, ``trust_rating``, ``drag_rating`` and
     ``warnings``, the short labels of its trust warnings (at most 3, the
     count of the others in ``warnings_not_shown``). ``polar_summary`` gives
     ``trust_rating_lowest``, ``trust_score_min``,
@@ -1147,7 +1201,7 @@ def polar_sweep(
     if missing:
         raise InputError(f"missing required argument(s): {', '.join(missing)}.")
     c = parse_condition(flight_condition,
-                        allow=("V_inf_m_s", "beta_deg", "rho_kg_m3", "altitude_m", "h_m"))
+                        allow=("V_inf_m_s", "beta_deg", "rho_kg_m3", "altitude_m", "h_m", "mach"))
     sett = parse_settings(settings)
     dl = parse_detail_level(detail_level)
     ax = parse_axes(axes)
@@ -1245,6 +1299,7 @@ def polar_sweep(
             "L_over_D": m["L_over_D"], "Cm": cm_ax, "e": m["e"], "converged": m["converged"],
             "trust_score": rnd(tr.score, 3) if tr else None,
             "trust_rating": tr.rating if tr else None,
+            "drag_rating": tr.drag_rating if tr else None,
             "warnings": labels,
             "status": "ok", "device": device, "precision": precision}
         if n_more:
@@ -1252,7 +1307,7 @@ def polar_sweep(
         if in_ground:
             row["n_chord"] = _used_n_chord(res)
         if sett.report_condition:
-            row["condition_number"] = _condition_value(res)
+            row.update(_condition_fields(res))
         if ax == "all":
             row["moments"] = moments_all_sets(
                 res.totals.Cl, res.totals.Cm, res.totals.Cn, a, c["beta_deg"],
@@ -1313,16 +1368,13 @@ def polar_sweep(
         [(a, r.totals.trust.score, list(r.totals.trust.warnings)) for a, r in ok if r.totals.trust is not None],
         "alpha_deg")
     summary["trust_rating_lowest"] = low[1].rating if low else None
+    summary["drag_rating_lowest"] = min((t.drag_rating for _, t in rated), key=_RATING_ORDER.get, default=None)
     summary["trust_score_min"] = rnd(low[1].score, 3) if low else None
     summary["trust_alpha_deg_at_lowest"] = low[0] if low else None
     summary["warnings"] = union
     summary["warnings_not_shown"] = n_more
     if sett.report_condition:
-        kappas = [(a, _condition_value(r)) for a, r in ok]
-        kappas = [(a, k) for a, k in kappas if k is not None]
-        top = max(kappas, key=lambda it: it[1]) if kappas else None
-        summary["condition_number_max"] = top[1] if top else None
-        summary["condition_number_alpha_deg_at_max"] = top[0] if top else None
+        summary.update(_condition_max(table, "alpha_deg"))
     summary["trust_note"] = ("warnings lists each kind of warning once: the text at the angle with the "
                              "lowest trust score, and every angle that has it. The rows give the short "
                              "labels of their warnings.")
@@ -1378,8 +1430,8 @@ def _k_factor(cl: float, cdi: float) -> float | None:
 _RATING_ORDER = {"UNRELIABLE": 0, "LOW": 1, "MODERATE": 2, "HIGH": 3}
 
 
-def _row_trust(res: Any) -> tuple[float | None, str | None, list[str], bool | None]:
-    """Return (trust_score, trust_rating, warnings, converged) of a ground-effect result.
+def _row_trust(res: Any) -> tuple[float | None, str | None, str | None, list[str], bool | None]:
+    """Return the score, overall and drag ratings, warnings and convergence of a ground-effect result.
 
     The trust comes from the solver result of *res*; the library computes it
     with the ground gap (h_min/c), so extreme proximity lowers the rating.
@@ -1387,8 +1439,8 @@ def _row_trust(res: Any) -> tuple[float | None, str | None, list[str], bool | No
     sol = getattr(res, "solver_result", None)
     trust = getattr(getattr(sol, "totals", None), "trust", None)
     if trust is None:
-        return None, None, [], bool(getattr(sol, "converged", False)) if sol is not None else None
-    return rnd(trust.score, 3), trust.rating, list(trust.warnings), bool(sol.converged)
+        return None, None, None, [], bool(getattr(sol, "converged", False)) if sol is not None else None
+    return rnd(trust.score, 3), trust.rating, trust.drag_rating, list(trust.warnings), bool(sol.converged)
 
 
 _IRODOV_DEFINITION = (
@@ -1454,13 +1506,20 @@ def _irodov(ac, ok, alpha, phi, beta, V, rho, rp, fixed, c_ref, dl, only_lowest)
     done = {h: (hd, err) for h, hd, err in run_cases(one, targets, estimate_panels(ac, fixed), "auto")}
     irows = []
     for h, res in ok:
-        row: dict[str, Any] = {"h_m": h, "h_over_c": rnd(h / c_ref, 5), "pivot_h_m": rnd(res.h_ref, 5)}
+        row: dict[str, Any] = {"h_m": h, "h_over_c": rnd(h / c_ref, 5), "pivot_h_m": rnd(res.h_ref, 5),
+                               "trust_score": None, "trust_rating": None, "stepped_trust_min": None}
         if h not in done:
             row.update(x_alpha_m=None, x_h_m=None, x_alpha_over_c=None, x_h_over_c=None, irodov_margin=None,
                        verdict="not computed (work budget: only the lowest valid height)", h_step_m=None)
             irows.append(row)
             continue
         hd, err = done[h]
+        if hd is not None:
+            info = stepped_trust_payload(hd.stepped_trust_min)
+            trust = hd.base.totals.trust
+            row.update(trust_score=rnd(info["score"] if info is not None else trust.score, 3),
+                       trust_rating=info["rating"] if info is not None else trust.rating,
+                       stepped_trust_min=info)
         iro = hd.irodov if hd is not None else {}
         xa, xh, mg = iro.get("x_alpha_m"), iro.get("x_h_m"), iro.get("margin")
         row.update(x_alpha_m=rnd(xa, 5), x_h_m=rnd(xh, 5),
@@ -1487,6 +1546,14 @@ def _irodov(ac, ok, alpha, phi, beta, V, rho, rp, fixed, c_ref, dl, only_lowest)
     if only_lowest:
         notes.append("The work budget does not allow the Irodov cases at every height: the margin is computed "
                      "only at the lowest valid height. Give fewer heights or fewer panels for all heights.")
+    for row in irows:
+        info = row["stepped_trust_min"]
+        if info is not None:
+            notes.append(f"Irodov at h={row['h_m']:g} m: the stepped case '{info['case']}' has a lower trust "
+                         f"({info['rating']}, score {info['score']:.3f}) than the base case "
+                         f"({info['base_rating']}, score {info['base_score']:.3f}); see stepped_trust_min. "
+                         "The Irodov row trust and the summary include this lower trust; "
+                         "the aerodynamic row keeps the base-case trust.")
     failed = [r for r in irows if r["verdict"].startswith("not available")]
     if failed:
         notes.append(f"{len(failed)} height(s) have no margin; the verdict of each row gives the reason.")
@@ -1579,6 +1646,9 @@ def ground_effect(
     not change it. When the work budget does not allow these 9 solves at
     every height, only the lowest valid height gets a margin, and
     ``irodov.computed_at`` says so.
+    Each Irodov row gives ``trust_score`` and ``trust_rating`` of its
+    lowest-trust case, and ``stepped_trust_min`` when a stepped case has
+    lower trust than its base case. The summary includes this lower trust.
     """
     from ventorum.ground_effect import analyze_ground_effect
     from ventorum.ground_effect.solver import place_ground
@@ -1691,7 +1761,7 @@ def ground_effect(
             info = error_info(err)
             row.update(status="ground_strike" if info["type"] == "ground_strike" else "refused",
                        message=info["message"],
-                       trust_score=None, trust_rating=None, warnings=[], converged=None)
+                       trust_score=None, trust_rating=None, drag_rating=None, warnings=[], converged=None)
             rows.append(row)
             continue
         k = _k_factor(res.CL, res.CDi)
@@ -1702,7 +1772,7 @@ def ground_effect(
             res.Cl_body, res.Cm_body, res.Cn_body, alpha, beta, ax,
             b_ref=b_ref, c_ref=c_ref)
         device, precision = result_device_precision(res)
-        t_score, t_rating, t_warn, t_conv = _row_trust(res)
+        t_score, t_rating, drag_rating, t_warn, t_conv = _row_trust(res)
         row.update(
             status="ok",
             h_min_m=rnd(res.h_min, 5),
@@ -1720,6 +1790,7 @@ def ground_effect(
             precision=precision,
             trust_score=t_score,
             trust_rating=t_rating,
+            drag_rating=drag_rating,
             warnings=t_warn,
             converged=t_conv,
         )
@@ -1728,7 +1799,7 @@ def ground_effect(
                 res.Cl_body, res.Cm_body, res.Cn_body, alpha, beta,
                 b_ref=b_ref, c_ref=c_ref)
         if sett.report_condition:
-            row["condition_number"] = _condition_value(res.solver_result)
+            row.update(_condition_fields(res.solver_result))
         rows.append(row)
         ok.append((h, res))
 
@@ -1740,10 +1811,12 @@ def ground_effect(
                "See 'rows' for each height.")
         return error_payload(etype, msg, rows=rows)
 
+    irodov, irodov_txt = _irodov(ac, ok, alpha, phi, beta, V, rho, rp, fixed, c_ref, dl,
+                                 irodov_lowest_only)
     h_low, r_low = ok[0]
     low_row = next(r for r in rows if r["h_m"] == h_low)
     ok_rows = [r for r in rows if r["status"] == "ok"]
-    rated = [r for r in ok_rows if r.get("trust_rating") in _RATING_ORDER]
+    rated = [r for r in ok_rows + irodov["rows"] if r.get("trust_rating") in _RATING_ORDER]
     lowest = min(rated, key=lambda r: (_RATING_ORDER[r["trust_rating"]], r["trust_score"])) if rated else None
     summary = {
         "n_heights": len(heights), "n_ok": len(ok), "n_ground_strike": n_strike, "n_refused": n_refused,
@@ -1753,6 +1826,8 @@ def ground_effect(
         "phi_strike_limit_deg_at_lowest": low_row["phi_strike_limit_deg"],
         "bank_strike_limit_found_at_lowest": low_row["bank_strike_limit_found"],
         "trust_rating_lowest": lowest["trust_rating"] if lowest else None,
+        "drag_rating_lowest": min((r["drag_rating"] for r in ok_rows if r["drag_rating"] is not None),
+                                  key=_RATING_ORDER.get, default=None),
         "trust_score_min": lowest["trust_score"] if lowest else None,
         "trust_h_m_at_lowest": lowest["h_m"] if lowest else None,
         "converged_all": bool(all(r.get("converged") for r in ok_rows)) if ok_rows else None,
@@ -1765,10 +1840,7 @@ def ground_effect(
                              "(CDi/CL^2)_free_air; below 1 means less induced drag for the same lift.",
     }
     if sett.report_condition:
-        kappas = [(r["h_m"], r["condition_number"]) for r in ok_rows if r["condition_number"] is not None]
-        top = max(kappas, key=lambda t: t[1]) if kappas else None
-        summary["condition_number_max"] = top[1] if top else None
-        summary["condition_number_h_m_at_max"] = top[0] if top else None
+        summary.update(_condition_max(rows, "h_m"))
     b_ref, c_ref = float(ac.b_ref), float(ac.c_ref)
     _, free_cm, _ = _apply_axes(
         free.totals.Cl, free.totals.Cm, free.totals.Cn, alpha, beta, ax,
@@ -1777,7 +1849,7 @@ def ground_effect(
                 "L_over_D": rnd(drag_and_ld(free.totals)[2], 3), "e": rnd(free.totals.e, 4),
                 "note": "Free air at the same alpha and beta, bank angle 0, same mesh."}
     if sett.report_condition:
-        free_air["condition_number"] = _condition_value(free)
+        free_air.update(_condition_fields(free))
     if ax == "all":
         free_air["moments"] = moments_all_sets(
             free.totals.Cl, free.totals.Cm, free.totals.Cn, alpha, beta,
@@ -1803,8 +1875,7 @@ def ground_effect(
     out["free_air"]["precision"] = free_precision
 
     # Irodov height-pitch criterion.
-    out["irodov"], irodov_txt = _irodov(ac, ok, alpha, phi, beta, V, rho, rp, fixed, c_ref, dl,
-                                        irodov_lowest_only)
+    out["irodov"] = irodov
 
     fail_txt = ""
     if n_strike or n_refused:
@@ -1829,7 +1900,7 @@ def ground_effect(
         out["rows"] = [{k: r.get(k) for k in ("h_m", "status", "CL_ratio", "induced_drag_factor_ratio",
                                               "phi_strike_limit_deg", "bank_strike_limit_found", "message",
                                               "device", "precision",
-                                              "trust_score", "trust_rating", "warnings", "converged")
+                                              "trust_score", "trust_rating", "drag_rating", "warnings", "converged")
                         if k in r} for r in rows]
     else:
         out["geometry"] = geometry_payload(ac)
@@ -1847,7 +1918,8 @@ def _stability_trust(t: dict[str, Any], cases: dict[str, tuple[float, float]], C
     """Return the trust payload of a stability calculation from all its cases.
 
     The payload is the one of the case with the lowest score (the base case
-    when the scores are equal). Its warnings are the warnings of every case:
+    when the scores are equal). Its ``drag_rating`` is the lowest drag rating
+    of all the cases. Its warnings are the warnings of every case:
     a warning of a perturbed case that the base case does not have gets the
     name and the angles of the case. A last warning compares CY_beta with the
     CY_beta of the Trefftz plane by the near/far rule of the trust score
@@ -1877,6 +1949,8 @@ def _stability_trust(t: dict[str, Any], cases: dict[str, tuple[float, float]], C
         return trust_payload(None)
     worst = min(trusts, key=lambda k: (trusts[k].score, k != "base"))
     payload = trust_payload(trusts[worst])
+    # A perturbed case can have a lower drag rating than the case with the lowest score.
+    payload["drag_rating"] = min((tr.drag_rating for tr in trusts.values()), key=_RATING_ORDER.get)
     warnings_out = list(trusts["base"].warnings)
     for k, tr in trusts.items():
         if k == "base":
@@ -1925,7 +1999,9 @@ def stability_derivatives(
     body-axis Cm_alpha and keep their values in every set. With
     ``detail_level="full"``, ``dispatch`` maps each case of
     ``perturbed_cases`` (``"base"``, ``"a+"``, ``"a-"``, ``"b+"``,
-    ``"b-"``) to its dispatch record. The ``trust`` output covers all five
+    ``"b-"``) to its dispatch record; the moments of each entry of
+    ``perturbed_cases`` are in the axes of that case, turned by its own
+    alpha and beta. The ``trust`` output covers all five
     cases: the score of the weakest case, the warnings of every case, and a
     warning when CY_beta and the CY_beta of the Trefftz plane do not agree
     (see :func:`_stability_trust`). At ``detail_level="summary"`` the
@@ -1961,9 +2037,13 @@ def stability_derivatives(
     cases = {"base": (a, b), "a+": (a + d_a, b), "a-": (a - d_a, b), "b+": (a, b + d_b), "b-": (a, b - d_b)}
 
     def _stab_work(s: SolverSettings) -> int:
-        # 5 cases, plus the Irodov cases (height_derivatives) in ground effect.
+        # 5 cases, plus the Irodov cases (height_derivatives) in ground effect,
+        # all on the shared mesh of the cases (see _common_settings below).
+        s_case, _ = _common_settings(
+            ac, s, _strip_count(ac, s),
+            [make_flight_condition(c, alpha_deg=aa, beta_deg=bb) for aa, bb in cases.values()])
         return ((5 + (HEIGHT_DERIVATIVE_SOLVES if in_ground else 0))
-                * (_planned_panels(ac, s, make_flight_condition(c)) ** 2))
+                * (_planned_panels(ac, s_case, make_flight_condition(c)) ** 2))
 
     sett, fit = _fit_span(
         ac, sett, settings,
@@ -1975,6 +2055,9 @@ def stability_derivatives(
     # All cases use one mesh, so that the differences contain no mesh change.
     case_sett, capped = _common_settings(
         ac, sett, strips, [make_flight_condition(c, alpha_deg=aa, beta_deg=bb) for aa, bb in cases.values()])
+    # The shared chordwise count can be larger than the count of the base
+    # case: check the work again with the mesh that the cases use.
+    _check_call_work(_stab_work(case_sett), "fewer panels (smaller n_panels or n_chord)")
 
     def run(item):
         key, (aa, bb) = item
@@ -2100,7 +2183,8 @@ def stability_derivatives(
         f"(alpha_0={a:g} deg, beta_0={b:g} deg), held fixed while alpha and beta change, so each moment "
         "derivative vector is R(alpha_0, beta_0) times the body-axis vector. CL_alpha and CY_beta are "
         "relative to the free stream in every set. The static margin and the neutral point use the "
-        "body-axis Cm_alpha and keep their values in every set.",
+        "body-axis Cm_alpha and keep their values in every set. The moments of each entry of perturbed_cases "
+        "(detail_level 'full') are in the axes of that case, turned by its own alpha and beta.",
     ]
     if c["h_m"] is not None:
         notes.append(f"In ground effect: the CG stays {c['h_m']:g} m above the ground in every case (alpha "
@@ -2330,8 +2414,12 @@ def batch_evaluate(
             "converged": bool(res.converged),
             "trust_score": rnd(tot.trust.score, 3) if tot.trust else None,
             "trust_rating": tot.trust.rating if tot.trust else None,
+            "drag_rating": tot.trust.drag_rating if tot.trust else None,
             "warnings": list(tot.trust.warnings) if tot.trust else [],
             "device": device, "precision": precision,
+            # Unrounded objective values for the ranking (removed before the payload is returned).
+            "_objective": {"CL": float(tot.CL), "CDi": float(tot.CDi),
+                           "L_over_D": None if ld is None else float(ld)},
         }
         ok_results.append(res)
         used_chord = _used_n_chord(res)
@@ -2360,12 +2448,17 @@ def batch_evaluate(
                              failed=failed)
 
     def key(row):
-        v = row["L_over_D"] if obj == "max_L_over_D" else row["CDi"] if obj == "min_CDi" else row["CL"]
-        if v is None:
+        # Sort with the unrounded values: rounded display values can tie and leave the
+        # winner to the input order.
+        o = row["_objective"]
+        v = o["L_over_D"] if obj == "max_L_over_D" else o["CDi"] if obj == "min_CDi" else o["CL"]
+        if v is None or not math.isfinite(v):
             return float("inf")
         return v if obj == "min_CDi" else -v
 
     ranked.sort(key=key)
+    for row in ranked:
+        del row["_objective"]
     for r, row in enumerate(ranked, 1):
         row["rank"] = r
 
@@ -2628,7 +2721,7 @@ def undeformed_nodes(
     aircraft : dict or None
         Several surfaces with reference values (see the tool schema).
     settings : dict or None
-        ``solver``, ``n_panels``, ``n_chord``, ``wake_alignment``. The solver
+        ``solver``, ``n_panels``, ``n_chord``, ``spacing``, ``wake_alignment``. The solver
         selects the station rule (``"fourier"`` is refused).
     """
     from ventorum.geometry.deformation import undeformed_nodes as _geom_undeformed_nodes
@@ -2692,6 +2785,13 @@ def _trim_solve_count(max_iterations: int, n_unknowns: int, passes: int) -> int:
     return int((int(max_iterations) + int(passes)) * (1 + 2 * int(n_unknowns)))
 
 
+def _trim_planned_panels(ac: Aircraft, sett: SolverSettings, condition: FlightCondition) -> int:
+    """Return the largest panel count [-] that any trim pass can use."""
+    if _trim_passes(ac, sett, condition) > 1:
+        return int(_strip_count(ac, sett) * MAX_AUTO_N_CHORD)
+    return _planned_panels(ac, sett, condition, cap=False)
+
+
 @_tool
 def trim(
     wing: Any = None,
@@ -2738,7 +2838,7 @@ def trim(
         Maximum Newton iterations, the total over all passes of a trim in
         ground effect with the automatic chordwise count. Default 20.
     settings : dict or None
-        ``solver``, ``n_panels``, ``n_chord``, ``wake_alignment``,
+        ``solver``, ``n_panels``, ``n_chord``, ``spacing``, ``wake_alignment``,
         ``report_condition``. With ``report_condition`` true, the payload
         gives ``condition_number``, the 1-norm condition estimate [-] of
         the system matrix of the solve of the reported trim point (None
@@ -2780,13 +2880,16 @@ def trim(
 
     def _trim_work(s: SolverSettings) -> int:
         # The passes depend only on an automatic n_chord, not on the spanwise count.
-        n_here = _planned_panels(ac, s, fc)
+        n_here = _trim_planned_panels(ac, s, fc)
         return _trim_solve_count(max_iter, n_unknowns, _trim_passes(ac, s, fc)) * n_here * n_here
 
-    sett, fit = _fit_span(ac, sett, settings, lambda s: _planned_panels(ac, s, fc, cap=False), _trim_work)
+    sett, fit = _fit_span(ac, sett, settings, lambda s: _trim_planned_panels(ac, s, fc), _trim_work)
     strips = _check_mesh(ac, sett)
-    case_sett = _case_settings(ac, sett, strips, fc)
-    n_panels = _planned_panels(ac, sett, fc)
+    case_sett = sett if _trim_passes(ac, sett, fc) > 1 else _case_settings(ac, sett, strips, fc)
+    n_panels = _trim_planned_panels(ac, case_sett, fc)
+    if n_panels > MAX_TOTAL_PANELS:
+        raise InputError(f"A trim pass can use {n_panels} panels; the limit is {MAX_TOTAL_PANELS}. "
+                         "Use fewer spanwise panels or an explicit n_chord.")
     _check_call_work(
         _trim_solve_count(max_iter, n_unknowns, _trim_passes(ac, case_sett, fc)) * n_panels * n_panels,
         "fewer panels (smaller n_panels or n_chord) or a smaller max_iterations")
@@ -2809,7 +2912,11 @@ def trim(
     else:
         device, precision = str(tr.device), str(tr.precision)
     dev_txt = device_summary_text(device, precision)
-    defl_txt = ", ".join(f"{k}={v:+.3f} deg" for k, v in sorted(tr.deflections_deg.items()))
+    settings_text = [f"{k}={v:+.3f} deg" for k, v in sorted(tr.deflections_deg.items())]
+    settings_text.extend(
+        f"{row['surface']}.{row['control']}={row['deflection_deg']:+.3f} deg" for row in tr.surface_deflections
+    )
+    defl_txt = ", ".join(settings_text)
     if trimmed:
         summary = (
             f"[Ventorum RESULT] Trimmed {ac.name}: alpha={tr.alpha_deg:.4f} deg, {defl_txt}, "
@@ -2830,6 +2937,7 @@ def trim(
         "trimmed": bool(trimmed),
         "alpha_deg": float(tr.alpha_deg),
         "deflections_deg": {k: float(v) for k, v in tr.deflections_deg.items()},
+        "surface_deflections": tr.surface_deflections,
         "CL": float(tr.CL),
         "CD": float(tr.CD),
         "drag_basis": tr.drag_basis,
@@ -2848,7 +2956,7 @@ def trim(
         "axes": ax,
     }
     if sett.report_condition:
-        out["condition_number"] = _condition_value(tr.result)
+        out.update(_condition_fields(tr.result))
     if ax == "all" and all(np.isfinite(v) for v in vals):
         out["moments"] = moments_all_sets(tr.Cl, tr.Cm, tr.Cn, tr.alpha_deg, c["beta_deg"],
                                           b_ref=b_ref, c_ref=c_ref)
@@ -2999,7 +3107,7 @@ def error_bars(
     if panel_settings is not None:
         raise InputError("'panel_settings' is only for method 'panel3d'. Use 'settings' for the lattice solvers.")
 
-    from ventorum.core.error_bars import MIN_FINE_PANELS
+    from ventorum.core.error_bars import MIN_FINE_PANELS, _interval_format
     from ventorum.core.error_bars import mesh_levels as _mesh_levels
 
     ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft)
@@ -3033,10 +3141,10 @@ def error_bars(
     sett, fit = _fit_span(ac, sett, settings, lambda s: _planned_panels(ac, s, fc, cap=False), _bars_work,
                           floor=MIN_FINE_PANELS)
     strips = _check_mesh(ac, sett)
-    levels = _mesh_levels(int(sett.n_panels))
     case_sett = _case_settings(ac, sett, strips, fc)
     _check_call_work(_bars_work(sett, case_sett), "fewer panels (smaller n_panels)")
     res = vt.numerical_error_bars(ac, condition=fc, settings=case_sett, axes=ax)
+    levels = res.levels
 
     status_of_bars = "numerical_only"
     if parsed_unc is not None:
@@ -3052,8 +3160,9 @@ def error_bars(
             lines.append(f"{name}: no bar (the drag basis is not the same at the three levels)")
             continue
         state = bar.layers["numerical"].state if "numerical" in bar.layers else None
-        lines.append(f"{name}={fmt(bar.value, '.6f')} [{fmt(bar.interval_low, '.6f')}, "
-                     f"{fmt(bar.interval_high, '.6f')}] ({state})")
+        spec = _interval_format(bar.interval_low, bar.interval_high)
+        lines.append(f"{name}={fmt(bar.value, spec)} [{fmt(bar.interval_low, spec)}, "
+                     f"{fmt(bar.interval_high, spec)}] ({state})")
 
     layer_note = (
         "Numerical and input layers included (combined by root sum of squares)."
@@ -3136,7 +3245,7 @@ def _panel_error_bars(
         Flight condition (speed [m/s], angles [deg], density [kg/m^3] or
         altitude [m], optional height [m]).
     panel_settings : dict or None
-        Panel settings (see ``PANEL_SETTINGS_PROPS``).
+        Panel settings (see ``PANEL_BAR_SETTINGS_PROPS``).
     axes : 'body', 'stability' or 'wind'
         Moment axis system of the Cl, Cm and Cn bars.
     detail_level : 'summary', 'standard' or 'full'
@@ -3148,9 +3257,9 @@ def _panel_error_bars(
         Tool payload with the same fields as the lattice error bars, plus
         ``chord_levels``, ``meshes`` and ``mesh_convergence``.
     """
-    from ventorum.core.error_bars import ErrorBar, ErrorBarResult, LayerContribution
+    from ventorum.core.error_bars import ErrorBar, ErrorBarResult, LayerContribution, _interval_format, _level_precision
     from ventorum.geometry.mesh_convergence import _level_aircraft
-    from ventorum.panel3d.convergence import directional_estimate, level_counts, panel_mesh_convergence
+    from ventorum.panel3d.convergence import _directional_estimate, level_counts, panel_mesh_convergence
 
     ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft)
     for surf in ac.surfaces:
@@ -3159,16 +3268,16 @@ def _panel_error_bars(
                 "The controls of the panel method are not exposed yet in the agent tools. "
                 "Remove 'controls' from the surface definition."
             )
-    sett_dict = check_keys({} if panel_settings is None else panel_settings, PANEL_SETTINGS_PROPS,
+    sett_dict = check_keys({} if panel_settings is None else panel_settings, PANEL_BAR_SETTINGS_PROPS,
                            "panel_settings")
     kutta = string(sett_dict.get("panel_kutta", "morino"), "panel_settings.panel_kutta",
                    ["morino", "pressure"]).lower()
     if kutta == "pressure":
         raise InputError(
-            "The pressure Kutta condition is not exposed yet in the agent tools. "
+            "The pressure Kutta condition is not exposed yet for panel error bars. "
             "Use the default Morino Kutta condition."
         )
-    c = parse_condition(flight_condition)
+    c = parse_condition(flight_condition, allow_mach=False)
     dl = parse_detail_level(detail_level)
     ax = string(axes, "axes", ("body", "stability", "wind")) if axes is not None else "body"
 
@@ -3223,6 +3332,9 @@ def _panel_error_bars(
     report = panel_mesh_convergence(ac, fc, solver_sett, levels=PANEL_BAR_LEVELS, ratio=PANEL_BAR_RATIO,
                                     quantities=("CL", "CDi"))
     results = list(report.results)
+    spans = report.n_span_levels
+    meshes = report.meshes
+    precisions = [_level_precision(res) for res in results]
 
     # Per mesh the six coefficients, the moments in the requested axes.
     series: list[dict[str, float]] = []
@@ -3244,9 +3356,10 @@ def _panel_error_bars(
     estimates: dict[str, Any] = {}
     lines = []
     for name in ("CL", "CD", "CY", "Cl", "Cm", "Cn"):
-        est = directional_estimate(
+        est = _directional_estimate(
             [series[i][name] for i in chord_idx], chords,
-            [series[i][name] for i in span_idx], spans, quantity=name,
+            [series[i][name] for i in span_idx], spans, name,
+            [precisions[i] for i in chord_idx], [precisions[i] for i in span_idx],
         )
         estimates[name] = est
         err = est.base_abs_error
@@ -3262,13 +3375,18 @@ def _panel_error_bars(
             layers={"numerical": LayerContribution(
                 layer="numerical",
                 half_width=None if err is None else float(err),
-                method=PANEL_BAR_METHOD,
+                method={
+                    "monotonic": PANEL_BAR_METHOD,
+                    "estimate": "Sum of the chordwise and spanwise error estimates",
+                    "no_estimate": "Incomplete directional estimates, no interval",
+                }[est.state],
                 state=str(est.state),
                 f_extrapolated=est.f_extrapolated,
             )},
             notes=[str(est.note)],
         )
-        lines.append(f"{name}={fmt(value, '.6f')} [{fmt(low, '.6f')}, {fmt(high, '.6f')}] ({est.state})")
+        spec = _interval_format(low, high)
+        lines.append(f"{name}={fmt(value, spec)} [{fmt(low, spec)}, {fmt(high, spec)}] ({est.state})")
 
     notes = [PANEL_BAR_NOTE] + list(report.notes[:1])
     airfoil_note = _panel_ignored_airfoil_note(wing, aircraft, ac)
@@ -3363,7 +3481,7 @@ def derivative_matrix(
     all groups when it is lower than the base case (else None), and a note
     in ``notes`` names that case.
     """
-    from ventorum.solvers.derivative_matrix import effective_groups_of, mesh_probe_conditions
+    from ventorum.solvers.derivative_matrix import _mesh_probe_cases, effective_groups_of
 
     ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft)
     c = parse_condition(flight_condition)
@@ -3406,20 +3524,25 @@ def derivative_matrix(
         n_solves += 7                       # rate_derivatives: base and 6 steps
     rp_dm = np.asarray(ac.moment_reference(), dtype=float)
 
+    def _dm_settings(s: SolverSettings) -> tuple[SolverSettings, bool]:
+        cases = _mesh_probe_cases(ac, fc, s, eff_groups, rp_dm, ctrl_list)
+        strips = _strip_count(ac, s)
+        planned = [_common_settings(a, s, strips, [cond]) for a, cond in cases]
+        common = max((s_case for s_case, _ in planned), key=lambda s_case: s_case.n_chord or 0)
+        return common, any(capped for _, capped in planned)
+
+    def _dm_panels(s: SolverSettings) -> int:
+        return max(_planned_panels(a, s, cond, cap=False)
+                   for a, cond in _mesh_probe_cases(ac, fc, s, eff_groups, rp_dm, ctrl_list))
+
     def _dm_work(s: SolverSettings) -> int:
         # One mesh for all the cases of the call (static, height, control and rate).
-        conds = mesh_probe_conditions(ac, fc, s, eff_groups, rp_dm)
-        s_case, _ = _common_settings(ac, s, _strip_count(ac, s), conds)
+        s_case, _ = _dm_settings(s)
         return n_solves * (_planned_panels(ac, s_case, fc) ** 2)
 
-    sett, fit = _fit_span(
-        ac, sett, settings,
-        lambda s: _largest_panels(ac, s, [(cond, None, None) for cond in mesh_probe_conditions(
-            ac, fc, s, eff_groups, rp_dm)]),
-        _dm_work)
-    strips = _check_mesh(ac, sett)
-    probe_conds = mesh_probe_conditions(ac, fc, sett, eff_groups, rp_dm)
-    case_sett, capped = _common_settings(ac, sett, strips, probe_conds)
+    sett, fit = _fit_span(ac, sett, settings, _dm_panels, _dm_work)
+    _check_mesh(ac, sett)
+    case_sett, capped = _dm_settings(sett)
     _check_call_work(
         n_solves * (_planned_panels(ac, case_sett, fc) ** 2),
         "fewer panels (smaller n_panels or n_chord), fewer groups or fewer controls",
@@ -3573,6 +3696,7 @@ def dynamic_derivatives(
         ``"condition_used"``, ``"settings_used"`` and ``"axes"``.
     """
     ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft)
+    _check_unsteady_bodies(ac)
     c = parse_condition(flight_condition)
     sett = parse_settings(settings)
     dl = parse_detail_level(detail_level)
@@ -3877,6 +4001,24 @@ _HARMONIC_LOADED_PAIRS = 40.0
 _HARMONIC_CONTROL_PAIRS = 45.0
 #: Factor of the ground images on the harmonic pair evaluations.
 _HARMONIC_GROUND_FACTOR = 2.1
+#: Harmonic pair evaluations per bound ring pair that do not depend on the
+#: wake length (bound matrices, load and geometry derivatives of the mean
+#: state), plus the same per control mode. Counted from short-wake calls
+#: (one wake row), where they dominate; times the ground factor.
+_HARMONIC_BOUND_PAIRS = 10.0
+_HARMONIC_BOUND_CONTROL_PAIRS = 12.0
+#: Harmonic pair evaluations in ground effect that grow with the bound ring
+#: pairs times the chordwise count, per mode (the motion plus each control
+#: mode). Counted from short-wake ground calls with the numpy and the
+#: compiled kernels: the work above the other terms was 0.48 to 0.61 times
+#: n_bound^2 n_chord (n_chord 4 and 8, 4 to 12 strips per half), so 0.75
+#: covers it with a margin.
+_HARMONIC_GROUND_CHORD_PAIRS = 0.75
+#: Pair evaluations per bound ring pair of the steady start of a time march
+#: (the steady imbalance and the steady wake set-up), plus the same per
+#: control surface rig; times the ground factor. Counted from one-step runs.
+_TIME_MARCH_STEADY_START_PAIRS = 4.0
+_TIME_MARCH_STEADY_START_CONTROL_PAIRS = 18.0
 
 
 def _lu_work(n: int) -> float:
@@ -3926,7 +4068,10 @@ def _harmonic_work(
     ``_HARMONIC_LOADED_PAIRS`` pairs per bound ring per wake ring, plus
     ``_HARMONIC_CONTROL_PAIRS`` per control mode; ground effect multiplies
     them by ``_HARMONIC_GROUND_FACTOR``. The estimate assumes a loaded mean
-    state (an upper bound). Each reduced frequency, the ``k = 0`` limit and
+    state (an upper bound). In ground effect a further term,
+    ``_HARMONIC_GROUND_CHORD_PAIRS`` per mode times ``n_bound^2 n_chord``,
+    covers the image work that grows with the chordwise count. Each reduced
+    frequency, the ``k = 0`` limit and
     the small-frequency probe add a solve (``N^2``), and two LU
     factorisations of the bound matrix are made once.
     """
@@ -3939,8 +4084,124 @@ def _harmonic_work(
     g = _HARMONIC_GROUND_FACTOR if fc.h is not None else 1.0
     per_ring = _HARMONIC_LOADED_PAIRS + _HARMONIC_CONTROL_PAIRS * int(n_controls)
     pairs = g * per_ring * float(n_bound) * n_wake
+    # Work that does not shrink with the wake length (it dominates short wakes).
+    pairs += g * (_HARMONIC_BOUND_PAIRS + _HARMONIC_BOUND_CONTROL_PAIRS * int(n_controls)) * float(n_bound) ** 2
+    if fc.h is not None:
+        pairs += _HARMONIC_GROUND_CHORD_PAIRS * (1 + int(n_controls)) * float(n_bound) ** 2 * n_chord
     solves = (int(n_k) + 2) * float(n_bound) ** 2 + 2.0 * _lu_work(n_bound)
     return int(math.ceil(pairs + solves))
+
+
+def _panel_march_size(ac, sett, fc, controls, resolution):
+    """Return the full panel count, strip count and tied step [s] before dense assembly."""
+    from ventorum.unsteady._panel import prepare_panel
+
+    setup = prepare_panel(ac, fc, sett, controls=controls, resolution=resolution)
+    return setup.n_panels, setup.n_strips, setup.dt_default
+
+
+def _panel_pressure_work(n: int, strips: int) -> dict[str, tuple[int, int]]:
+    """Return three times the extra operation counts for one sample and one steady solve.
+
+    Each item is one part of the pressure Kutta work. Its first value is
+    for one march sample and its second value is for one steady solve.
+    """
+    from ventorum.panel3d.kutta import MAX_ITERATIONS
+
+    # _newton_pressure forms two velocity dot products per Jacobian entry.
+    # Allow the rate difference too. Factor the strip matrix and solve one RHS.
+    jacobian = 2 * (2 * 3 + 1) * strips**2
+    newton = strips**3 + 3 * (2 * strips**2 + jacobian)
+    # The singularity check computes the singular values of the square
+    # strip Jacobian, 8 n^3 / 3 flops. A least-squares step is at most the
+    # full SVD with both vector sets, 21 n^3 flops. These are the
+    # Golub-Reinsch counts in Golub and Van Loan, Matrix Computations,
+    # 4th ed., section 8.6.3. Reserve both at each iteration.
+    svd = 3 * (3 + 21) * strips**3
+    # Allow the full step, ten halvings and the accepted update. Each trial
+    # updates doublets, three gradient components and rates on both sides.
+    updates = 1 + 10 + 1
+    edge = 2 * (2 * strips) * strips * (1 + 3 + 1)
+    body = 2 * n * strips
+    # _PanelStepper._solve already has the Morino body columns. Solve the
+    # strip system for the identity and multiply the body columns by it.
+    # Reserve this work at each iteration even when the columns are reused.
+    sensitivity = 2 * (strips + n) * strips**2
+    # A steady solve applies the sparse surface gradient once to the strip
+    # columns and then at each evaluation. The stencil is not known before
+    # the operator is built, so bound the (3 n, n) operator by a dense one.
+    gradient = 2 * 3 * n * n * (strips + 1 + MAX_ITERATIONS * updates)
+    return {
+        "newton": (MAX_ITERATIONS * newton, MAX_ITERATIONS * newton),
+        "svd": (MAX_ITERATIONS * svd, MAX_ITERATIONS * svd),
+        # A steady solve finds one body RHS per strip once.
+        "sensitivity": (MAX_ITERATIONS * 3 * sensitivity, 3 * n * body),
+        # The steady trial doublets cover the full body, not the edge rows.
+        "edge": (MAX_ITERATIONS * 3 * (body + updates * edge), MAX_ITERATIONS * 3 * updates * body),
+        "gradient": (0, 3 * gradient),
+    }
+
+
+def _panel_march_work(
+    size: tuple[int, int, float],
+    *,
+    ground: bool,
+    moving: bool,
+    steady: bool,
+    n_steps: int | None,
+    t_end_s: float | None,
+    dt_s: float | None,
+    n_marches: int,
+    panel_kutta: str = "morino",
+    coupled: bool = False,
+) -> int:
+    """Count panel kernel pairs, factorizations and triangular solves in work units.
+
+    Use the full geometry, including hinge and transition stations. A folded
+    solve needs fewer target rows. Bound a partial update by all panel pairs.
+    The steady starting sheet has one long row, independent of its length.
+    """
+    n, strips, dt_default = size
+    if n_steps is None:
+        dt = dt_default if dt_s is None else dt_s
+        steps = float(t_end_s) / float(dt)
+        if not math.isfinite(steps):
+            raise InputError("The requested time step gives too many steps for the work budget.")
+        n_steps = max(1, math.ceil(steps - 1.0e-12))
+    # Step zero has no attached row for an impulsive start. A steady
+    # start can also solve the mean pose before motion at step zero.
+    calls = n_steps + 1 + int(steady)
+    attached = n_steps + 2 * int(steady)
+    rows = n_steps * (n_steps + 1) // 2
+    if steady:
+        # Starting sheet, then long row, released row and attached row.
+        rows += 1 + 3 * (n_steps + 1)
+    body = 1 + (n_steps + 1 if moving else 0)
+    images = calls if ground else 0
+    factors = calls if ground else body
+    pairs = (body + images) * n**2 + (1 + ground) * rows * n * strips
+    if coupled and moving:
+        # Each trial can restore the accepted control mesh before it moves.
+        pairs += (n_steps + 1) * n**2
+    # Each attached row adds one RHS per strip and one small dense solve.
+    rhs = calls + attached * strips
+    # Keep integer counts until the final division. A very small dt can
+    # give a pair count larger than the largest finite float.
+    unit = 3 * int(_RING_PAIR_FLOPS)
+    march = pairs * unit + factors * n**3 + attached * strips**3 + 6 * n**2 * rhs
+    # The steady base uses up to six unit onsets. Include the steady trim
+    # probe or the two steady perturbations of an indicial response.
+    base = (1 + ground) * n * (n + strips) * unit + n**3 + 36 * n**2
+    probes = 3 if n_marches == 2 else 1 + int(steady or (coupled and moving))
+    total = n_marches * march + probes * base
+    if panel_kutta == "pressure":
+        # The edge fit runs even at an impulsive step zero with no attached row.
+        # In free flight the steady trim probe uses the stepper. A gust
+        # field can require a separate initial sheet for that probe too.
+        trim = int(coupled and steady)
+        for sample, probe in _panel_pressure_work(n, strips).values():
+            total += (n_marches * calls + 2 * trim) * sample + (probes - trim) * probe
+    return (total + unit - 1) // unit
 
 
 def _time_march_work(
@@ -3954,10 +4215,13 @@ def _time_march_work(
     initial_wake: str = "impulsive",
     initial_wake_length_m: float | None = None,
     n_marches: int = 1,
+    controls: tuple[str, ...] = (),
+    resolution: float = 1.0,
 ) -> int:
     """Estimate the work of a time march in budget units (kernel pair evaluations).
 
-    Each step evaluates the active wake (``n0 + step`` rows of ``n_strips``
+    The panel method uses :func:`_panel_march_work`. For the lattice,
+    each step evaluates the active wake (``n0 + step`` rows of ``n_strips``
     rings) on the bound rings, the load points and the trailing edge:
     ``_TIME_MARCH_PAIRS_PER_RING`` pairs per bound ring per wake ring, plus
     ``_TIME_MARCH_CONTROL_PAIRS`` when the aircraft has a control surface.
@@ -3977,6 +4241,12 @@ def _time_march_work(
     steady starting-wake rows agree with the march, also for a chordwise
     spacing that is not uniform.
     """
+    if sett.solver_type == "panel3d":
+        return _panel_march_work(
+            _panel_march_size(ac, sett, fc, controls, resolution),
+            ground=fc.h is not None, moving=bool(controls), steady=initial_wake == "steady",
+            n_steps=n_steps, t_end_s=t_end_s, dt_s=dt_s, n_marches=n_marches, panel_kutta=sett.panel_kutta,
+        )
     n_strips = _strip_count(ac, sett)
     n_bound = _planned_panels(ac, sett, fc)
     n_chord = max(1, n_bound // max(n_strips, 1))
@@ -3997,22 +4267,110 @@ def _time_march_work(
         )
         dx_w_est = float(fc.V_inf) * dt_est
         n0 = max(1, int(math.ceil(L0 / dx_w_est)))
-    controls = _has_controls(ac)
+    has_controls = _has_controls(ac)
     ground = fc.h is not None
-    per_ring = _TIME_MARCH_PAIRS_PER_RING + (_TIME_MARCH_CONTROL_PAIRS if controls else 0.0)
+    per_ring = _TIME_MARCH_PAIRS_PER_RING + (_TIME_MARCH_CONTROL_PAIRS if has_controls else 0.0)
     g = _TIME_MARCH_GROUND_FACTOR if ground else 1.0
     wake_ring_steps = float(n_strips) * (float(ns) * n0 + 0.5 * float(ns) * (ns + 1))
-    n_lu = ns + 1 if (ground or controls) else 1
+    n_lu = ns + 1 if (ground or has_controls) else 1
     pairs = g * float(n_bound) * (
         per_ring * (wake_ring_steps + float(n0) * n_strips) + _TIME_MARCH_BOUND_PAIRS * n_lu * float(n_bound)
     )
+    if initial_wake == "steady":
+        steady_pairs = _TIME_MARCH_STEADY_START_PAIRS + (_TIME_MARCH_STEADY_START_CONTROL_PAIRS if has_controls else 0.0)
+        pairs += g * steady_pairs * float(n_bound) ** 2
     return int(math.ceil(int(n_marches) * (pairs + n_lu * _lu_work(n_bound))))
+
+
+def _march_plan(
+    ac: Aircraft,
+    fc: FlightCondition,
+    sett: SolverSettings,
+    settings: Any,
+    cases: list[dict[str, Any]],
+    *,
+    n_steps: int | None,
+    t_end_s: float | None,
+    dt_s: float | None,
+    resolution: float,
+    n_marches: int = 1,
+    iterations: int = 1,
+) -> tuple[SolverSettings, SolverSettings, _SpanFit | None]:
+    """Fit an automatic span count and check the total work before any solve."""
+    _check_unsteady_bodies(ac)
+    _check_method(ac, sett.solver_type, sett.wake_alignment, fc.h is not None)
+    factor = number(resolution, "resolution", exclusive_min=0.0)
+    grid = dict(n_steps=n_steps, t_end_s=t_end_s, dt_s=dt_s, n_marches=n_marches)
+    panel = sett.solver_type == "panel3d"
+    if panel:
+        from ventorum.unsteady._panel import panel_n_chord
+
+        nc = panel_n_chord(sett, factor)
+        controls = [tuple(sorted(case.get("controls") or ())) for case in cases]
+
+        @functools.cache
+        def size(span, names):
+            # Reject excessive resolution before even allocating the mesh.
+            strips = sum((surf.n_panels or span) * (2 if surf.is_symmetric else 1) for surf in ac.surfaces)
+            lower = 2 * nc * strips
+            if lower > MAX_TOTAL_PANELS:
+                return lower, strips, None
+            s = sett.clone()
+            s.n_panels = span
+            return _panel_march_size(ac, s, fc, names, factor)
+
+        def panels(s):
+            return max(size(s.n_panels, names)[0] for names in controls)
+
+        def strips(s):
+            return max(size(s.n_panels, names)[1] for names in controls)
+
+        def work(s):
+            count = panels(s)
+            if count > MAX_TOTAL_PANELS:
+                # The fit already excludes this count. Report a lower bound
+                # from one assembly and one factorization without a mesh.
+                return count**2 + count**3 // (3 * int(_RING_PAIR_FLOPS))
+            return iterations * sum(
+                _panel_march_work(size(s.n_panels, names), ground=fc.h is not None, coupled="dofs" in case,
+                                  moving=bool(names), steady=case.get("initial_wake") == "steady",
+                                  panel_kutta=s.panel_kutta, **grid)
+                for case, names in zip(cases, controls)
+            )
+
+        sett, fit = _fit_span(ac, sett, settings, panels, work, strips=strips)
+        count = panels(sett)
+        if count > MAX_TOTAL_PANELS:
+            raise InputError(f"The mesh is too large. It needs at least {count} panels. "
+                             f"The limit is {MAX_TOTAL_PANELS}. Reduce n_panels, n_chord or resolution.")
+        case_sett = sett
+    else:
+        if factor != 1.0:
+            raise InputError("Use resolution with settings.solver='panel3d'.")
+
+        def work(s):
+            return iterations * sum(
+                _time_march_work(ac, s, fc, initial_wake=case.get("initial_wake", "impulsive"),
+                                 initial_wake_length_m=case.get("initial_wake_length"), **grid)
+                for case in cases
+            )
+
+        sett, fit = _fit_span(ac, sett, settings, lambda s: _planned_panels(ac, s, fc, cap=False), work)
+        case_sett = _case_settings(ac, sett, _check_mesh(ac, sett), fc)
+    hint = "smaller s_end" if n_marches == 2 else "fewer time steps (smaller n_steps or t_end_s)"
+    if len(cases) > 1:
+        hint = "fewer cases, " + hint
+    if not panel and any(case.get("initial_wake") == "steady" for case in cases):
+        hint += ", a shorter initial_wake_length_m,"
+    _check_call_work(work(case_sett), hint + " or fewer panels (smaller n_panels or n_chord)")
+    return sett, case_sett, fit
 
 
 _TIME_RESPONSE_AGENT_CASE_KEYS = (
     "motion",
     "controls",
     "gust",
+    "profile_drag",
     "initial_wake",
     "initial_wake_length_m",
 )
@@ -4024,9 +4382,10 @@ def _parse_time_response_case(
     motion: Any = None,
     controls: Any = None,
     gust: Any = None,
+    profile_drag: Any = False,
     initial_wake: Any = "impulsive",
     initial_wake_length_m: Any = None,
-) -> tuple[dict[str, Any], str, float | None]:
+) -> dict[str, Any]:
     """Parse per-case inputs of :func:`time_response` into Python solver keywords."""
     init_wake_val, init_wake_len_val = _parse_initial_wake(initial_wake, initial_wake_length_m)
 
@@ -4057,10 +4416,36 @@ def _parse_time_response_case(
         "motion": motion_arg,
         "controls": controls_arg,
         "gust": gust_fn,
+        "profile_drag": boolean(profile_drag, "profile_drag"),
         "initial_wake": init_wake_val,
         "initial_wake_length": init_wake_len_val,
     }
-    return case_kwargs, init_wake_val, init_wake_len_val
+    return case_kwargs
+
+
+def _history_payload(res: vt.TimeResponseResult | vt.FreeFlightResult) -> dict[str, Any]:
+    """Add units to the history keys of the single and batch tools."""
+    data = res.to_dict()
+    data["controls_rad"] = data.pop("controls", {})
+    data["controls_dot_rad_s"] = data.pop("controls_dot", {})
+    data["gust_velocity_m_s"] = data.pop("gust_velocity")
+    data["peak_local_mach_time_s"] = data.pop("peak_local_mach_time")
+    return data
+
+
+def _march_settings_payload(res, sett, case_sett, fit):
+    """Report the resolved chord count and the device that ran the march."""
+    used = settings_payload(sett, res.base)
+    if sett.solver_type == "panel3d":
+        used.update(
+            solver_used="panel3d", n_chord_used=int(res.n_chord),
+            panel_kutta=sett.panel_kutta, panel_chord_spacing=sett.panel_chord_spacing,
+            panel_backend_requested=sett.panel_backend, device=res.device, precision=res.precision,
+        )
+        if sett.panel_wake_length is not None:
+            used["panel_wake_length_m"] = sett.panel_wake_length
+    used.update(_mesh_note(case_sett is not sett, case_sett, fit))
+    return used
 
 
 def _format_time_response_payload(
@@ -4074,7 +4459,7 @@ def _format_time_response_payload(
     dl: str,
 ) -> dict[str, Any]:
     """Build the JSON-safe payload for one :class:`ventorum.TimeResponseResult`."""
-    data = res.to_dict()
+    data = _history_payload(res)
 
     where = "free air" if c["h_m"] is None else f"h={c['h_m']:g} m (h/c={c['h_m'] / res.c_ref:.3f})"
     summary = (
@@ -4092,10 +4477,7 @@ def _format_time_response_payload(
     if dl == "summary":
         trust_out = compact_trust(trust_out)
 
-    settings_used = {
-        **settings_payload(sett, res.base),
-        **_mesh_note(case_sett is not sett, case_sett, fit),
-    }
+    settings_used = _march_settings_payload(res, sett, case_sett, fit)
     out: dict[str, Any] = {
         "status": "success",
         "executive_summary": summary,
@@ -4128,8 +4510,12 @@ def time_response(
     initial_wake_length_m: float | None = None,
     settings: dict[str, Any] | None = None,
     detail_level: str = "standard",
+    profile_drag: bool = False,
+    resolution: float = 1.0,
+    polars: dict[str, Any] | None = None,
+    dynamic_stall: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Compute the time-domain aerodynamic response via prescribed-wake vortex rings.
+    """Compute the time-domain aerodynamic response with vortex rings or source-doublet panels.
 
     Parameters
     ----------
@@ -4148,15 +4534,16 @@ def time_response(
         Number of time steps to march [-]. Give exactly one of *t_end_s* or
         *n_steps*.
     dt_s : float or None
-        Time step [s]. Default ``dx_TE / V_inf``.
+        Time step [s]. Use the mean panel length for panel3d or the mean
+        trailing-edge panel length for VLM. Divide by the speed [m/s].
     motion : dict or None
         Prescribed six-axis rigid-body motion (``x_m``, ``y_m``, ``z_m`` [m];
         ``roll_deg``, ``pitch_deg``, ``yaw_deg`` [deg]), each a waveform object
         (``harmonic``, ``step``, ``ramp``, or ``samples`` with explicit
-        ``values`` of length ``n_steps + 1``).
+        ``values`` of length ``n_steps + 1``) or a bare array of that length.
     controls : dict or None
         Prescribed control deflections [deg] keyed by control name, each a
-        waveform object as for *motion*.
+        waveform object or sample array as for *motion*.
     gust : dict or None
         Named gust specification (``sharp_edged``, ``one_minus_cosine``, or
         ``wind_shear``).
@@ -4166,11 +4553,22 @@ def time_response(
         Start type of the wake: ``"impulsive"`` (default) or ``"steady"``.
     initial_wake_length_m : float or None
         Length ``L0`` [m] of the steady initial wake (allowed only with
-        ``initial_wake="steady"``). Default ``max(20 * c_ref, 5 * b_ref)``.
+        ``initial_wake="steady"``). VLM uses ``max(20 * c_ref, 5 * b_ref)``.
+        The panel method uses the length of the steady sheet.
     settings : dict or None
-        Solver settings. Only VLM (``"vlm"`` or ``"auto"``) is supported.
+        Solver settings. Use ``"vlm"``, ``"auto"`` or ``"panel3d"``.
+        For panels, set ``panel_kutta`` to ``"morino"`` (default) or
+        ``"pressure"``. Check ``trust_notes`` for pressure Kutta convergence.
     detail_level : {'summary', 'standard', 'full'}
         Verbosity of the payload.
+    resolution : float, optional
+        Scale the panel chord count and its inverse time step. Default 1.
+    polars : dict, optional
+        VLM section polar with alpha_deg [deg], Cl, Cd and optional Cm and Cl_circulation [-].
+    dynamic_stall : dict, optional
+        Goman-Khrabrov constants tau1 and tau2 in units of c/(2 V) [-]. Requires polars.
+    profile_drag : bool, optional
+        Include section profile drag and its moment in the march. Default False.
 
     Returns
     -------
@@ -4179,7 +4577,7 @@ def time_response(
     """
     ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft)
     c = parse_condition(flight_condition)
-    sett = parse_settings(settings)
+    sett = parse_march_settings(settings)
     dl = parse_detail_level(detail_level)
     store_val = string(store, "store", ("loads", "strengths"))
     base_rp = ac.moment_reference()
@@ -4193,62 +4591,29 @@ def time_response(
     n_steps_val = None if n_steps is None else integer(n_steps, "n_steps", minimum=1)
     dt_val = None if dt_s is None else number(dt_s, "dt_s", exclusive_min=0.0)
 
-    case_kwargs, init_wake_val, init_wake_len_val = _parse_time_response_case(
+    case_kwargs = _parse_time_response_case(
         ac,
         motion=motion,
         controls=controls,
         gust=gust,
+        profile_drag=profile_drag,
         initial_wake=initial_wake,
         initial_wake_length_m=initial_wake_length_m,
     )
 
-    if resolve_solver_type(sett.solver_type) != "vlm":
-        raise InputError(
-            f"time_response supports only solver 'vlm' (or 'auto'), got {sett.solver_type!r}."
-        )
-    _check_method(ac, sett.solver_type, sett.wake_alignment, c["h_m"] is not None)
     fc = make_flight_condition(c)
-
-    sett, fit = _fit_span(
-        ac,
-        sett,
-        settings,
-        lambda s: _planned_panels(ac, s, fc, cap=False),
-        lambda s: _time_march_work(
-            ac,
-            s,
-            fc,
-            n_steps=n_steps_val,
-            t_end_s=t_end_val,
-            dt_s=dt_val,
-            initial_wake=init_wake_val,
-            initial_wake_length_m=init_wake_len_val,
-        ),
+    sett, case_sett, fit = _march_plan(
+        ac, fc, sett, settings, [case_kwargs],
+        n_steps=n_steps_val, t_end_s=t_end_val, dt_s=dt_val,
+        resolution=resolution,
     )
-    strips = _check_mesh(ac, sett)
-    case_sett = _case_settings(ac, sett, strips, fc)
-    work_est = _time_march_work(
-        ac,
-        case_sett,
-        fc,
-        n_steps=n_steps_val,
-        t_end_s=t_end_val,
-        dt_s=dt_val,
-        initial_wake=init_wake_val,
-        initial_wake_length_m=init_wake_len_val,
-    )
-    work_hint = (
-        "fewer time steps (smaller n_steps or t_end_s), a shorter initial_wake_length_m, "
-        "or fewer panels (smaller n_panels or n_chord)"
-        if init_wake_val == "steady"
-        else "fewer time steps (smaller n_steps or t_end_s) or fewer panels (smaller n_panels or n_chord)"
-    )
-    _check_call_work(work_est, work_hint)
 
     res = vt.time_response(
         ac,
         fc,
         case_sett,
+        resolution=resolution,
+        **parse_march_polars(polars, dynamic_stall),
         t_end=t_end_val,
         n_steps=n_steps_val,
         dt=dt_val,
@@ -4272,6 +4637,9 @@ def time_response_batch(
     n_jobs: int | str = "auto",
     settings: dict[str, Any] | None = None,
     detail_level: str = "standard",
+    resolution: float = 1.0,
+    polars: dict[str, Any] | None = None,
+    dynamic_stall: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run many time-domain response cases of one aircraft and return per-case outputs in case order.
 
@@ -4292,19 +4660,28 @@ def time_response_batch(
         Shared number of time steps to march [-]. Give exactly one of
         *t_end_s* or *n_steps*.
     dt_s : float or None
-        Shared time step [s]. Default ``dx_TE / V_inf``.
+        Shared time step [s]. Use the mean panel length for panel3d or the mean
+        trailing-edge panel length for VLM. Divide by the speed [m/s].
     cases : list of dict
         Non-empty list of per-case objects (``motion``, ``controls``, ``gust``,
-        ``initial_wake``, ``initial_wake_length_m``).
+        ``profile_drag``, ``initial_wake``, ``initial_wake_length_m``).
     store : {'loads', 'strengths'}
         Shared storage mode: ``"loads"`` (default) or ``"strengths"``.
     n_jobs : int or str
         Parallel worker threads on the CPU (``"auto"`` or 1 to 64). Ignored on
         the GPU, where cases run one after another.
     settings : dict or None
-        Shared solver settings. Only VLM (``"vlm"`` or ``"auto"``) is supported.
+        Shared solver settings. Use ``"vlm"``, ``"auto"`` or ``"panel3d"``.
+        For panels, set ``panel_kutta`` to ``"morino"`` (default) or
+        ``"pressure"``. Check ``trust_notes`` for pressure Kutta convergence.
     detail_level : {'summary', 'standard', 'full'}
         Verbosity of each per-case payload.
+    resolution : float, optional
+        Scale the panel chord count and its inverse time step. Default 1.
+    polars : dict, optional
+        Shared VLM section polar with alpha_deg [deg], Cl, Cd and optional Cm and Cl_circulation [-].
+    dynamic_stall : dict, optional
+        Shared Goman-Khrabrov constants tau1 and tau2 in units of c/(2 V) [-]. Requires polars.
 
     Returns
     -------
@@ -4314,7 +4691,7 @@ def time_response_batch(
     """
     ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft)
     c = parse_condition(flight_condition)
-    sett = parse_settings(settings)
+    sett = parse_march_settings(settings)
     dl = parse_detail_level(detail_level)
     store_val = string(store, "store", ("loads", "strengths"))
     workers = "auto" if n_jobs is None else _jobs(n_jobs)
@@ -4333,16 +4710,16 @@ def time_response_batch(
         raise InputError("'cases' must be a non-empty array of case objects.")
 
     parsed_cases: list[dict[str, Any]] = []
-    wake_specs: list[tuple[str, float | None]] = []
     for idx, raw_case in enumerate(cases):
         where = f"cases[{idx}]"
         d = check_keys(raw_case, _TIME_RESPONSE_AGENT_CASE_KEYS, where)
         try:
-            case_kwargs, iw_val, iwl_val = _parse_time_response_case(
+            case_kwargs = _parse_time_response_case(
                 ac,
                 motion=d.get("motion"),
                 controls=d.get("controls"),
                 gust=d.get("gust"),
+                profile_drag=d.get("profile_drag", False),
                 initial_wake=d.get("initial_wake", "impulsive"),
                 initial_wake_length_m=d.get("initial_wake_length_m"),
             )
@@ -4352,52 +4729,20 @@ def time_response_batch(
                 raise type(exc)(f"{where}: {msg}") from exc
             raise
         parsed_cases.append(case_kwargs)
-        wake_specs.append((iw_val, iwl_val))
 
-    if resolve_solver_type(sett.solver_type) != "vlm":
-        raise InputError(
-            f"time_response_batch supports only solver 'vlm' (or 'auto'), got {sett.solver_type!r}."
-        )
-    _check_method(ac, sett.solver_type, sett.wake_alignment, c["h_m"] is not None)
     fc = make_flight_condition(c)
-
-    def _work(s: SolverSettings) -> int:
-        return sum(
-            _time_march_work(
-                ac,
-                s,
-                fc,
-                n_steps=n_steps_val,
-                t_end_s=t_end_val,
-                dt_s=dt_val,
-                initial_wake=iw_v,
-                initial_wake_length_m=iwl_v,
-            )
-            for iw_v, iwl_v in wake_specs
-        )
-
-    sett, fit = _fit_span(
-        ac,
-        sett,
-        settings,
-        lambda s: _planned_panels(ac, s, fc, cap=False),
-        _work,
+    sett, case_sett, fit = _march_plan(
+        ac, fc, sett, settings, parsed_cases,
+        n_steps=n_steps_val, t_end_s=t_end_val, dt_s=dt_val,
+        resolution=resolution,
     )
-    strips = _check_mesh(ac, sett)
-    case_sett = _case_settings(ac, sett, strips, fc)
-    has_steady = any(iw_v == "steady" for iw_v, _ in wake_specs)
-    work_hint = (
-        "fewer cases, fewer time steps (smaller n_steps or t_end_s), a shorter initial_wake_length_m, "
-        "or fewer panels (smaller n_panels or n_chord)"
-        if has_steady
-        else "fewer cases, fewer time steps (smaller n_steps or t_end_s) or fewer panels (smaller n_panels or n_chord)"
-    )
-    _check_call_work(_work(case_sett), work_hint)
 
     results = vt.time_response_batch(
         ac,
         fc,
         case_sett,
+        resolution=resolution,
+        **parse_march_polars(polars, dynamic_stall),
         cases=parsed_cases,
         t_end=t_end_val,
         n_steps=n_steps_val,
@@ -4442,6 +4787,10 @@ def indicial_response(
     control: str | None = None,
     settings: dict[str, Any] | None = None,
     detail_level: str = "standard",
+    profile_drag: bool = False,
+    resolution: float = 1.0,
+    polars: dict[str, Any] | None = None,
+    dynamic_stall: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute unit-step indicial aerodynamic responses (Wagner, Kussner, control step).
 
@@ -4465,20 +4814,32 @@ def indicial_response(
     control : str or None
         Control surface name (required when ``kind='control'``).
     settings : dict or None
-        Solver settings. Only VLM (``"vlm"`` or ``"auto"``) is supported.
+        Solver settings. Use ``"vlm"``, ``"auto"`` or ``"panel3d"``.
+        For panels, set ``panel_kutta`` to ``"morino"`` (default) or
+        ``"pressure"``. Check ``trust_notes`` for pressure Kutta convergence.
     detail_level : {'summary', 'standard', 'full'}
         Verbosity of the payload.
+    resolution : float, optional
+        Scale the panel chord count and its inverse time step. Default 1.
+    polars : dict, optional
+        VLM section polar with alpha_deg [deg], Cl, Cd and optional Cm and Cl_circulation [-].
+    dynamic_stall : dict, optional
+        Goman-Khrabrov constants tau1 and tau2 in units of c/(2 V) [-]. Requires polars.
+    profile_drag : bool, optional
+        Include section profile drag and its moment in the step response. Default False.
 
     Returns
     -------
     dict
         JSON-safe payload built from :meth:`ventorum.IndicialResult.to_dict`.
+        The time of the peak local Mach number is ``peak_local_mach_time_s`` [s].
     """
     if kind is None:
         raise InputError("missing required argument 'kind' ('alpha', 'gust' or 'control').")
     kind_val = string(kind, "kind", ("alpha", "gust", "control"))
     s_end_val = number(s_end, "s_end", exclusive_min=0.0, maximum=200.0)
     amp_val = number(amplitude, "amplitude", exclusive_min=0.0, maximum=1.0)
+    drag_val = boolean(profile_drag, "profile_drag")
     ctrl_val = None if control is None else string(control, "control")
     if kind_val == "control" and (ctrl_val is None or not ctrl_val.strip()):
         raise InputError("kind='control' requires a non-empty 'control' name.")
@@ -4487,47 +4848,34 @@ def indicial_response(
 
     ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft)
     c = parse_condition(flight_condition)
-    sett = parse_settings(settings)
+    sett = parse_march_settings(settings)
     dl = parse_detail_level(detail_level)
     base_rp = ac.moment_reference()
     x_cg = number(x_cg_m, "x_cg_m") if x_cg_m is not None else float(base_rp[0])
     ac.ref_point = np.array([x_cg, float(base_rp[1]), float(base_rp[2])])
     ac.compute_reference_values()
 
-    if resolve_solver_type(sett.solver_type) != "vlm":
-        raise InputError(
-            f"indicial_response supports only solver 'vlm' (or 'auto'), got {sett.solver_type!r}."
-        )
-    _check_method(ac, sett.solver_type, sett.wake_alignment, c["h_m"] is not None)
     fc = make_flight_condition(c)
-    t_end_est = s_end_val * float(ac.c_ref) / (2.0 * float(fc.V_inf))
-
-    sett, fit = _fit_span(
-        ac,
-        sett,
-        settings,
-        lambda s: _planned_panels(ac, s, fc, cap=False),
-        lambda s: _time_march_work(ac, s, fc, n_steps=None, t_end_s=t_end_est, dt_s=None, n_marches=2),
-    )
-    strips = _check_mesh(ac, sett)
-    case_sett = _case_settings(ac, sett, strips, fc)
-    # A loaded mean state runs a second march without the step (an upper bound).
-    work_est = _time_march_work(ac, case_sett, fc, n_steps=None, t_end_s=t_end_est, dt_s=None, n_marches=2)
-    _check_call_work(
-        work_est,
-        "smaller s_end or fewer panels (smaller n_panels or n_chord)",
+    sett, case_sett, fit = _march_plan(
+        ac, fc, sett, settings, [{"controls": (ctrl_val,) if ctrl_val is not None else ()}],
+        n_steps=None, t_end_s=s_end_val * float(ac.c_ref) / (2.0 * float(fc.V_inf)), dt_s=None,
+        resolution=resolution, n_marches=2,
     )
 
     res = vt.indicial_response(
         ac,
         fc,
         case_sett,
+        resolution=resolution,
+        **parse_march_polars(polars, dynamic_stall),
         kind=kind_val,
         s_end=s_end_val,
         amplitude=amp_val,
         control=ctrl_val,
+        profile_drag=drag_val,
     )
     data = res.to_dict()
+    data["peak_local_mach_time_s"] = data.pop("peak_local_mach_time")
 
     where = "free air" if c["h_m"] is None else f"h={c['h_m']:g} m (h/c={c['h_m'] / res.c_ref:.3f})"
     steady_txt = "" if res.steady is None else f" (steady CL={res.steady['CL']:.4f}/rad)"
@@ -4544,10 +4892,7 @@ def indicial_response(
     if dl == "summary":
         trust_out = compact_trust(trust_out)
 
-    settings_used = {
-        **settings_payload(sett, res.base),
-        **_mesh_note(case_sett is not sett, case_sett, fit),
-    }
+    settings_used = _march_settings_payload(res, sett, case_sett, fit)
     out: dict[str, Any] = {
         "status": "success",
         "executive_summary": summary,
@@ -4605,6 +4950,7 @@ _FREE_FLIGHT_AGENT_CASE_KEYS = (
     "controls",
     "thrust",
     "gust",
+    "profile_drag",
     "initial_wake",
     "initial_wake_length_m",
 )
@@ -4619,9 +4965,10 @@ def _parse_free_flight_case(
     controls: Any = None,
     thrust: Any = None,
     gust: Any = None,
+    profile_drag: Any = False,
     initial_wake: Any = "impulsive",
     initial_wake_length_m: Any = None,
-) -> tuple[dict[str, Any], str, float | None]:
+) -> dict[str, Any]:
     """Parse per-case inputs of :func:`free_flight` into Python solver keywords."""
     init_wake_val, init_wake_len_val = _parse_initial_wake(initial_wake, initial_wake_length_m)
 
@@ -4691,10 +5038,11 @@ def _parse_free_flight_case(
         "thrust": thrust_fn,
         "thrust_point": thrust_point,
         "gust": gust_fn,
+        "profile_drag": boolean(profile_drag, "profile_drag"),
         "initial_wake": init_wake_val,
         "initial_wake_length": init_wake_len_val,
     }
-    return case_kwargs, init_wake_val, init_wake_len_val
+    return case_kwargs
 
 
 def _format_free_flight_payload(
@@ -4708,7 +5056,7 @@ def _format_free_flight_payload(
     dl: str,
 ) -> dict[str, Any]:
     """Build the JSON-safe payload for one :class:`ventorum.FreeFlightResult`."""
-    data = res.to_dict()
+    data = _history_payload(res)
 
     where = "free air" if c["h_m"] is None else f"h={c['h_m']:g} m (h/c={c['h_m'] / res.c_ref:.3f})"
     stop_txt = f" Stopped at step {res.ground_contact_step} by ground contact." if res.ground_contact else ""
@@ -4730,10 +5078,7 @@ def _format_free_flight_payload(
     if dl == "summary":
         trust_out = compact_trust(trust_out)
 
-    settings_used = {
-        **settings_payload(sett, res.base),
-        **_mesh_note(case_sett is not sett, case_sett, fit),
-    }
+    settings_used = _march_settings_payload(res, sett, case_sett, fit)
     out: dict[str, Any] = {
         "status": "success",
         "executive_summary": summary,
@@ -4774,8 +5119,12 @@ def free_flight(
     initial_wake_length_m: float | None = None,
     settings: dict[str, Any] | None = None,
     detail_level: str = "standard",
+    profile_drag: bool = False,
+    resolution: float = 1.0,
+    polars: dict[str, Any] | None = None,
+    dynamic_stall: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Compute the free-body flight response via the time-domain vortex-ring solver.
+    """Compute the free-body flight response with vortex rings or source-doublet panels.
 
     Parameters
     ----------
@@ -4805,7 +5154,8 @@ def free_flight(
     n_steps : int or None
         Number of time steps [-]. Give exactly one of *t_end_s* or *n_steps*.
     dt_s : float or None
-        Time step [s]. Default ``dx_TE / V_inf``.
+        Time step [s]. Use the mean panel length for panel3d or the mean
+        trailing-edge panel length for VLM. Divide by the speed [m/s].
     initial_state : dict or None
         Initial displacements (``x_m``, ``z_m``, ``pitch_deg``, ...) and rates
         (``x_dot_m_s``, ``pitch_dot_deg_s``, ...) of the free DOFs.
@@ -4833,11 +5183,23 @@ def free_flight(
         Start type of the wake: ``"impulsive"`` (default) or ``"steady"``.
     initial_wake_length_m : float or None
         Length ``L0`` [m] of the steady initial wake (allowed only with
-        ``initial_wake="steady"``). Default ``max(20 * c_ref, 5 * b_ref)``.
+        ``initial_wake="steady"``). VLM uses ``max(20 * c_ref, 5 * b_ref)``.
+        The panel method uses the length of the steady sheet.
     settings : dict or None
-        Solver settings. Only VLM (``"vlm"`` or ``"auto"``) is supported.
+        Solver settings. Use ``"vlm"``, ``"auto"`` or ``"panel3d"``.
+        For panels, set ``panel_kutta`` to ``"morino"`` (default) or
+        ``"pressure"``. Check ``trust_notes`` for pressure Kutta convergence.
     detail_level : {'summary', 'standard', 'full'}
         Verbosity of the payload.
+    resolution : float, optional
+        Scale the panel chord count and its inverse time step. Default 1.
+    polars : dict, optional
+        VLM section polar with alpha_deg [deg], Cl, Cd and optional Cm and Cl_circulation [-].
+    dynamic_stall : dict, optional
+        Goman-Khrabrov constants tau1 and tau2 in units of c/(2 V) [-]. Requires polars.
+    profile_drag : bool, optional
+        Include section profile drag and its moment in the march and the
+        steady imbalance. Default False.
 
     Returns
     -------
@@ -4846,7 +5208,7 @@ def free_flight(
     """
     ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft)
     c = parse_condition(flight_condition)
-    sett = parse_settings(settings)
+    sett = parse_march_settings(settings)
     dl = parse_detail_level(detail_level)
     store_val = string(store, "store", ("loads", "strengths"))
     base_rp = ac.moment_reference()
@@ -4874,7 +5236,7 @@ def free_flight(
     n_steps_val = None if n_steps is None else integer(n_steps, "n_steps", minimum=1)
     dt_val = None if dt_s is None else number(dt_s, "dt_s", exclusive_min=0.0)
 
-    case_kwargs, init_wake_val, init_wake_len_val = _parse_free_flight_case(
+    case_kwargs = _parse_free_flight_case(
         ac,
         dofs=dofs,
         initial_state=initial_state,
@@ -4882,50 +5244,24 @@ def free_flight(
         controls=controls,
         thrust=thrust,
         gust=gust,
+        profile_drag=profile_drag,
         initial_wake=initial_wake,
         initial_wake_length_m=initial_wake_length_m,
     )
 
-    if resolve_solver_type(sett.solver_type) != "vlm":
-        raise InputError(
-            f"free_flight supports only solver 'vlm' (or 'auto'), got {sett.solver_type!r}."
-        )
-    _check_method(ac, sett.solver_type, sett.wake_alignment, c["h_m"] is not None)
     fc = make_flight_condition(c)
-
-    def _work(s: SolverSettings) -> int:
-        return max_sub_val * _time_march_work(
-            ac,
-            s,
-            fc,
-            n_steps=n_steps_val,
-            t_end_s=t_end_val,
-            dt_s=dt_val,
-            initial_wake=init_wake_val,
-            initial_wake_length_m=init_wake_len_val,
-        )
-
-    sett, fit = _fit_span(
-        ac,
-        sett,
-        settings,
-        lambda s: _planned_panels(ac, s, fc, cap=False),
-        _work,
+    sett, case_sett, fit = _march_plan(
+        ac, fc, sett, settings, [case_kwargs],
+        n_steps=n_steps_val, t_end_s=t_end_val, dt_s=dt_val,
+        resolution=resolution, iterations=max_sub_val,
     )
-    strips = _check_mesh(ac, sett)
-    case_sett = _case_settings(ac, sett, strips, fc)
-    work_hint = (
-        "fewer time steps (smaller n_steps or t_end_s), a shorter initial_wake_length_m, "
-        "or fewer panels (smaller n_panels or n_chord)"
-        if init_wake_val == "steady"
-        else "fewer time steps (smaller n_steps or t_end_s) or fewer panels (smaller n_panels or n_chord)"
-    )
-    _check_call_work(_work(case_sett), work_hint)
 
     res = vt.free_flight(
         ac,
         fc,
         case_sett,
+        resolution=resolution,
+        **parse_march_polars(polars, dynamic_stall),
         mass=mass_val,
         inertia=inertia_val,
         t_end=t_end_val,
@@ -4959,6 +5295,9 @@ def free_flight_batch(
     n_jobs: int | str = "auto",
     settings: dict[str, Any] | None = None,
     detail_level: str = "standard",
+    resolution: float = 1.0,
+    polars: dict[str, Any] | None = None,
+    dynamic_stall: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run many free-body flight cases of one aircraft and return per-case outputs in case order.
 
@@ -4984,11 +5323,12 @@ def free_flight_batch(
         Shared number of time steps [-]. Give exactly one of *t_end_s* or
         *n_steps*.
     dt_s : float or None
-        Shared time step [s]. Default ``dx_TE / V_inf``.
+        Shared time step [s]. Use the mean panel length for panel3d or the mean
+        trailing-edge panel length for VLM. Divide by the speed [m/s].
     cases : list of dict
         Non-empty list of per-case objects (``dofs``, ``initial_state``,
-        ``motion``, ``controls``, ``thrust``, ``gust``, ``initial_wake``,
-        ``initial_wake_length_m``).
+        ``motion``, ``controls``, ``thrust``, ``gust``, ``profile_drag``,
+        ``initial_wake``, ``initial_wake_length_m``).
     gravity_m_s2 : float or None
         Shared gravitational acceleration [m/s^2]. Default 9.80665.
     store : {'loads', 'strengths'}
@@ -5001,9 +5341,17 @@ def free_flight_batch(
         Parallel worker threads on the CPU (``"auto"`` or 1 to 64). Ignored on
         the GPU, where cases run one after another.
     settings : dict or None
-        Shared solver settings. Only VLM (``"vlm"`` or ``"auto"``) is supported.
+        Shared solver settings. Use ``"vlm"``, ``"auto"`` or ``"panel3d"``.
+        For panels, set ``panel_kutta`` to ``"morino"`` (default) or
+        ``"pressure"``. Check ``trust_notes`` for pressure Kutta convergence.
     detail_level : {'summary', 'standard', 'full'}
         Verbosity of each per-case payload.
+    resolution : float, optional
+        Scale the panel chord count and its inverse time step. Default 1.
+    polars : dict, optional
+        Shared VLM section polar with alpha_deg [deg], Cl, Cd and optional Cm and Cl_circulation [-].
+    dynamic_stall : dict, optional
+        Shared Goman-Khrabrov constants tau1 and tau2 in units of c/(2 V) [-]. Requires polars.
 
     Returns
     -------
@@ -5013,7 +5361,7 @@ def free_flight_batch(
     """
     ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft)
     c = parse_condition(flight_condition)
-    sett = parse_settings(settings)
+    sett = parse_march_settings(settings)
     dl = parse_detail_level(detail_level)
     store_val = string(store, "store", ("loads", "strengths"))
     workers = "auto" if n_jobs is None else _jobs(n_jobs)
@@ -5046,12 +5394,11 @@ def free_flight_batch(
         raise InputError("'cases' must be a non-empty array of case objects.")
 
     parsed_cases: list[dict[str, Any]] = []
-    wake_specs: list[tuple[str, float | None]] = []
     for idx, raw_case in enumerate(cases):
         where = f"cases[{idx}]"
         d = check_keys(raw_case, _FREE_FLIGHT_AGENT_CASE_KEYS, where)
         try:
-            case_kwargs, iw_val, iwl_val = _parse_free_flight_case(
+            case_kwargs = _parse_free_flight_case(
                 ac,
                 dofs=d.get("dofs"),
                 initial_state=d.get("initial_state"),
@@ -5059,6 +5406,7 @@ def free_flight_batch(
                 controls=d.get("controls"),
                 thrust=d.get("thrust"),
                 gust=d.get("gust"),
+                profile_drag=d.get("profile_drag", False),
                 initial_wake=d.get("initial_wake", "impulsive"),
                 initial_wake_length_m=d.get("initial_wake_length_m"),
             )
@@ -5068,53 +5416,20 @@ def free_flight_batch(
                 raise type(exc)(f"{where}: {msg}") from exc
             raise
         parsed_cases.append(case_kwargs)
-        wake_specs.append((iw_val, iwl_val))
 
-    if resolve_solver_type(sett.solver_type) != "vlm":
-        raise InputError(
-            f"free_flight_batch supports only solver 'vlm' (or 'auto'), got {sett.solver_type!r}."
-        )
-    _check_method(ac, sett.solver_type, sett.wake_alignment, c["h_m"] is not None)
     fc = make_flight_condition(c)
-
-    def _work(s: SolverSettings) -> int:
-        return sum(
-            max_sub_val
-            * _time_march_work(
-                ac,
-                s,
-                fc,
-                n_steps=n_steps_val,
-                t_end_s=t_end_val,
-                dt_s=dt_val,
-                initial_wake=iw_v,
-                initial_wake_length_m=iwl_v,
-            )
-            for iw_v, iwl_v in wake_specs
-        )
-
-    sett, fit = _fit_span(
-        ac,
-        sett,
-        settings,
-        lambda s: _planned_panels(ac, s, fc, cap=False),
-        _work,
+    sett, case_sett, fit = _march_plan(
+        ac, fc, sett, settings, parsed_cases,
+        n_steps=n_steps_val, t_end_s=t_end_val, dt_s=dt_val,
+        resolution=resolution, iterations=max_sub_val,
     )
-    strips = _check_mesh(ac, sett)
-    case_sett = _case_settings(ac, sett, strips, fc)
-    has_steady = any(iw_v == "steady" for iw_v, _ in wake_specs)
-    work_hint = (
-        "fewer cases, fewer time steps (smaller n_steps or t_end_s), a shorter initial_wake_length_m, "
-        "or fewer panels (smaller n_panels or n_chord)"
-        if has_steady
-        else "fewer cases, fewer time steps (smaller n_steps or t_end_s) or fewer panels (smaller n_panels or n_chord)"
-    )
-    _check_call_work(_work(case_sett), work_hint)
 
     results = vt.free_flight_batch(
         ac,
         fc,
         case_sett,
+        resolution=resolution,
+        **parse_march_polars(polars, dynamic_stall),
         cases=parsed_cases,
         mass=mass_val,
         inertia=inertia_val,
@@ -5156,29 +5471,35 @@ def free_flight_batch(
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def _profile_status(hw_fingerprint: str) -> tuple[dict[str, Any], str]:
-    """Return the tuning profile status and one sentence of advice.
+    """Return the profile status of this process and advice on the profile file.
 
     The status is ``"disabled"`` (autotuning switched off), ``"none"`` (no
-    profile file), ``"old schema"``, ``"other machine"`` or ``"valid"`` (with
-    the creation date and whether the run was quick). *hw_fingerprint* is the
-    fingerprint of this machine.
+    active profile), ``"old schema"``, ``"other machine"`` or ``"valid"`` (with
+    the Ventorum version, creation date and quick flag). Use *hw_fingerprint*
+    only to explain why the process rejected a file.
     """
     from ventorum.hardware import profile as _prof
 
     if _prof.autotune_disabled():
         return ({"status": "disabled"},
                 "Autotuning is disabled by VENTORUM_DISABLE_AUTOTUNE, so no tuning profile is used.")
-    data = _prof.read_profile()
-    if data is None:
-        return ({"status": "none"}, "Run ventorum_tune_machine to measure this machine.")
-    if data.get("schema") not in _prof.ACCEPTED_SCHEMAS:
-        return ({"status": "old schema"}, "Run ventorum_tune_machine to measure this machine.")
-    if data.get("fingerprint") != hw_fingerprint:
-        return ({"status": "other machine"}, "Run ventorum_tune_machine to measure this machine.")
-    return ({"status": "valid", "created_utc": data.get("created_utc"),
-             "quick": bool(data.get("quick", False))},
-            "This machine has a valid tuning profile. Run ventorum_tune_machine again after a "
-            "hardware change.")
+    data = _prof.active_profile()
+    newer = _prof._profile_file_newer()
+    if data is not None:
+        status = {"status": "valid", "created_utc": data.get("created_utc"),
+                  "ventorum_version": data.get("ventorum_version"), "quick": bool(data.get("quick", False))}
+        advice = "Run ventorum_tune_machine again after a hardware change."
+    else:
+        status = {"status": "none"}
+        advice = "Run ventorum_tune_machine to measure this machine."
+        if not newer and (stored := _prof.read_profile()) is not None:
+            if stored.get("schema") not in _prof.ACCEPTED_SCHEMAS:
+                status["status"] = "old schema"
+            elif stored.get("fingerprint") != hw_fingerprint:
+                status["status"] = "other machine"
+    if newer:
+        advice = "The profile file is newer than the state in this process. Restart the server to read it."
+    return status, advice
 
 
 @_tool
@@ -5188,7 +5509,9 @@ def machine_capabilities() -> dict[str, Any]:
     Takes no input. The hardware data never contains a machine identifier
     or a fingerprint hash. The profile status is ``"none"``,
     ``"valid"``, ``"other machine"``, ``"old schema"`` or ``"disabled"``.
-    The GPU pipeline device and precision come from ``ventorum.gpu.info()``.
+    The profile status describes the loaded state. The advice identifies a
+    newer file. The hardware scan can find a GPU that the pipelines cannot
+    use. See ``gpu_pipeline.available`` and ``gpu_pipeline.reason``.
 
     Returns
     -------
@@ -5218,11 +5541,16 @@ def machine_capabilities() -> dict[str, Any]:
     gpu_pipeline = _gpu.info()
     profile, advice = _profile_status(hw.fingerprint)
     gpu_txt = hw.gpu_name if hw.gpu_available else "no GPU"
+    pipeline_txt = "available"
+    if not gpu_pipeline["available"]:
+        pipeline_txt = f"unavailable. {gpu_pipeline['reason']}"
+        if hw.gpu_available:
+            gpu_txt = f"{gpu_txt} (not usable by PyTorch for these pipelines)"
     summary = (
         f"[Ventorum RESULT] Machine: {hw.system} {hw.machine}, {hw.logical_cores} threads "
         f"({hw.physical_cores} cores), {hw.total_ram_gb:g} GB RAM, GPU: {gpu_txt}. "
         f"Kernel backends: {', '.join(backends)}. Cython threads: {cython_threads}. "
-        f"Torch device: {torch_device}. GPU pipeline: device {gpu_pipeline['device']}, "
+        f"Torch device: {torch_device}. GPU pipeline: {pipeline_txt.rstrip('.')}. Device {gpu_pipeline['device']}, "
         f"precision {gpu_pipeline['precision']}. Profile: {profile['status']}. {advice}"
     )
     return {
@@ -5240,25 +5568,34 @@ def machine_capabilities() -> dict[str, Any]:
 
 
 @_tool
-def tune_machine(quick: bool = True, save: bool = True) -> dict[str, Any]:
+def tune_machine(quick: bool = True, save: bool = True, max_threads: int | None = None,
+                 no_gpu: bool = False) -> dict[str, Any]:
     """Measure this machine and return (and by default save) its tuning profile.
 
     A second call while one runs is refused with ``"invalid_input"``. The
     tuner sets the device, the precision and the machine profile for the
     whole process while it measures. So a call while other tool calls run
     in this process is refused with ``"invalid_input"``, and other tool
-    calls are refused while the tuning run is in progress. This
-    tool is outside the work budget: it takes about half a minute with
-    *quick* true and up to two minutes with *quick* false. Tuning changes
-    the speed; the device choice can change results at the float32
-    round-off level (about 1e-7 to 1e-6 relative).
+    calls are refused while the tuning run is in progress. The tool is
+    outside the work budget. Tuning blocks the agent server. A full run
+    takes many minutes (more than ten on the reference machine). A quick
+    run is shorter. Unset ``VENTORUM_DISABLE_AUTOTUNE`` before tuning.
+    Tuning changes the speed. With float32, relative differences are about
+    1e-7 to 1e-6 for small lattices, up to about 2e-5 on larger lattices
+    and sweeps (the parity tolerance of the GPU tests).
 
     Parameters
     ----------
     quick : bool
-        Skip the large cases (about 3 times faster). Default True.
+        Skip the large cases. Default True.
     save : bool
         Write the profile to the user configuration folder. Default True.
+    max_threads : int or None
+        Limit tuning to this many CPU threads [-]. None (default) uses the
+        CPU budget of the process. The limit applies only to the tuning run.
+    no_gpu : bool
+        Run only CPU workloads. The GPU name stays in the machine
+        fingerprint. Default False.
 
     Returns
     -------
@@ -5266,10 +5603,13 @@ def tune_machine(quick: bool = True, save: bool = True) -> dict[str, Any]:
         Payload with ``"status"``, ``"executive_summary"``, the kernel
         choices per size class (``"kernels"``), the thread and batch settings
         (``"single"``, ``"batch"``) and the tuning time
-        (``"tuning_seconds"``).
+        (``"tuning_seconds"``). When saved, ``"profile_path"`` gives only
+        the file name.
     """
     q = boolean(quick, "quick")
     s = boolean(save, "save")
+    cap = None if max_threads is None else integer(max_threads, "max_threads", minimum=1)
+    cpu_only = boolean(no_gpu, "no_gpu")
     if not _TUNE_LOCK.acquire(blocking=False):
         raise InputError("a tuning run is in progress")
     try:
@@ -5285,7 +5625,7 @@ def tune_machine(quick: bool = True, save: bool = True) -> dict[str, Any]:
         try:
             from ventorum.hardware.tuner import tune_machine as run_tuner
 
-            profile = run_tuner(quick=q, save=s, verbose=False)
+            profile = run_tuner(quick=q, save=s, verbose=False, max_threads=cap, no_gpu=cpu_only)
         finally:
             with _GATE_LOCK:
                 _GATE_STATE["tuning"] = False
@@ -5299,19 +5639,21 @@ def tune_machine(quick: bool = True, save: bool = True) -> dict[str, Any]:
         "executive_summary": (
             f"[Ventorum RESULT] Tuned this machine in {fmt(seconds, '.1f')} s "
             f"(quick={q}, saved={s}): kernel backends per size class for "
-            f"{', '.join(sorted(kernels))}. Tuning changes the speed; the device choice can "
-            "change results at the float32 round-off level (about 1e-7 to 1e-6 relative)."
+            f"{', '.join(sorted(kernels))}. Tuning changes the speed. With float32, relative differences "
+            "are about 1e-7 to 1e-6 for small lattices, up to about 2e-5 on larger lattices and sweeps "
+            "(the parity tolerance of the GPU tests)."
         ),
         "kernels": kernels,
         "single": settings.get("single", {}),
         "batch": settings.get("batch", {}),
         "tuning_seconds": seconds,
         "quick": bool(profile.get("quick", q)),
+        "limits": profile.get("measurements", {}).get("limits", {"threads": cap, "no_gpu": cpu_only}),
     }
     if s:
         from ventorum.hardware.profile import profile_path
 
-        out["profile_path"] = str(profile_path())
+        out["profile_path"] = profile_path().name
     return out
 
 
@@ -5319,8 +5661,9 @@ def tune_machine(quick: bool = True, save: bool = True) -> dict[str, Any]:
 # Airfoil geometry and polar tools
 # ═══════════════════════════════════════════════════════════════════════════════
 
-#: Default viscous iterations per angle of each polar source [-].
+#: Default iterations per Newton solve for Ventorum-2D and per angle for XFOIL [-].
 AIRFOIL_DEFAULT_MAX_ITER = {"ventorum2d": 50, "xfoil": 100}
+_AIRFOIL_WAKE_PANELS = 30
 
 #: Convergence tolerance of the Ventorum-2D solves of the polar tool [-]
 #: (fixed: not a tool input).
@@ -5388,7 +5731,7 @@ def _parse_section(section: Any) -> Any:
                 shape = parse_airfoil(text)
             except Exception as exc:  # noqa: BLE001 - reported as invalid input
                 raise InputError(
-                    f"Could not parse airfoil section: {exc}. Give a NACA designation or "
+                    f"Could not parse airfoil section: {str(exc).rstrip('.')}. Give a NACA designation or "
                     "coordinate text in Selig or Lednicer format."
                 ) from exc
     elif isinstance(section, (list, tuple, np.ndarray)):
@@ -5455,7 +5798,7 @@ def _reference_payload(shape: Any, chord_ref: float | None = None,
     from ventorum.panel2d.solver import resolve_reference
 
     chord, point, _ = resolve_reference(shape, chord_ref, moment_ref)
-    return chord, point, {"chord_ref": rnd(chord, 7), "moment_ref": [rnd(point[0], 7), rnd(point[1], 7)]}
+    return chord, point, {"chord_ref": rnd(chord, 7), "moment_ref": [rnd(v, 7) + 0.0 for v in point]}
 
 
 @_tool
@@ -5562,31 +5905,126 @@ def _polar_angles(
     return [round(a0 + k * da, 10) for k in range(n_a)]
 
 
-def _check_airfoil_work(n_solves: int, max_iter: int, n_panels: int) -> None:
-    """Refuse a polar call above the work budget.
+def _check_airfoil_work(
+    n_solves: int, max_iter: int, n_panels: int, *, source: str = "ventorum2d", steps: int = 0,
+) -> None:
+    """Check the work at the requested angles, then include the longest continuation path."""
+    if source == "xfoil":
+        per_angle = max_iter * n_panels**2
+        limit = MAX_CALL_WORK
+        method = "angles x max_iter x n_panels^2"
+    else:
+        from ventorum.panel2d import vii, viscous
 
-    The work of one viscous iteration on N panels is N^2 units, so a call
-    costs ``n_solves * max_iter * N^2`` units; the budget is
-    :data:`MAX_CALL_WORK`, the same as for the lattice tools.
-    """
-    estimate = int(n_solves) * int(max_iter) * int(n_panels) ** 2
-    if estimate > int(MAX_CALL_WORK):
-        per_call = max(1, int(MAX_CALL_WORK // (int(max_iter) * int(n_panels) ** 2)))
+        # Each warm path can visit both halves at every subdivision.
+        warm = ((1 << (viscous.SUBSTEP_DEPTH + 1)) - 1) * max_iter
+        # The false-branch restart has its own angle budget.
+        iterations = viscous.WORK_BUDGET + min(warm, viscous.WORK_BUDGET)
+        if steps:
+            # Each of the two wake weights can require a cold start (three
+            # initial states) and a separate budget for each path step.
+            cold = min(3 * max_iter, viscous.COLD_START_BUDGET)
+            iterations += 2 * (cold + steps * min(warm, viscous.STEP_BUDGET))
+        # Three unknowns at every section node and every wake node.
+        size = 3 * (n_panels + 1 + _AIRFOIL_WAKE_PANELS + 1)
+        per_angle = iterations * (1 + vii.LM_TRIALS) * _lu_work(size)
+        limit = MAX_AIRFOIL_CALL_WORK
+        stage = "including continuation" if steps else "before continuation"
+        method = f"{n_solves} angles, {iterations} Newton iterations each {stage}, dense LU of size {size}"
+    estimate = math.ceil(n_solves * per_angle)
+    if estimate > limit:
+        per_call = int(limit // per_angle)
+        split = f"Split the request into calls of at most {per_call} angles. " if per_call else ""
+        if per_call and source == "ventorum2d" and not steps:
+            split += "Continuation can lower this limit. "
         raise InputError(
-            f"The estimated work is {estimate} units (solves x max_iter x n_panels^2 = "
-            f"{n_solves} x {max_iter} x {n_panels}^2), above the budget {int(MAX_CALL_WORK)} units. "
-            f"Split the request into calls of at most {per_call} angles, or use fewer panels "
-            "(n_panels) or a smaller max_iter."
+            f"The estimated work is {estimate} units ({method}), above the budget {int(limit)} units. "
+            f"{split}Use fewer panels (n_panels) or a smaller max_iter."
         )
 
 
+def _airfoil_path_steps(shape, alphas, chord_ref, moment_ref, height) -> int:
+    """Return the largest step count from the inviscid zero-lift angle.
+
+    Parameters
+    ----------
+    shape : AirfoilShape
+        Section after repaneling and flap deflection.
+    alphas : list of float
+        Requested angles [deg].
+    chord_ref : float
+        Reference chord in section chords [-].
+    moment_ref : tuple of float
+        Moment reference point in section chords [-].
+    height : float or None
+        Ground height in section chords [-]. None gives free air.
+
+    Returns
+    -------
+    int
+        Steps in the longest continuation path [-].
+    """
+    from ventorum.panel2d import viscous
+
+    body, chord, moment, pivot = viscous.resolve_body(shape, chord_ref, moment_ref)
+    options = dict(chord_ref=chord, moment_ref=moment, pivot=pivot, height=height)
+    # The solver skips the path if a probe angle puts the body in the ground.
+    if any(viscous.ground_contact(body, a, options) for a in viscous.ZERO_LIFT_PROBE_ANGLES):
+        return 0
+    a0 = viscous.zero_lift_angle(body, options)
+    return max(viscous._continuation_steps(a, a0) for a in alphas)
+
+
 def _match_angles(requested: list[float], solved_deg: np.ndarray) -> list[int | None]:
-    """Return the index of each requested angle [deg] in *solved_deg*, or None."""
-    out: list[int | None] = []
+    """Return the index of each requested angle [deg] in *solved_deg*, or None.
+
+    Each requested angle takes the closest solved angle within 1e-4 deg. A
+    solved row serves one distinct requested angle only: when two requested angles
+    match the same row, the angle that is not the closest gets None (no
+    result), so it never shows the result of another angle. Repeated requests
+    of the same angle share its row.
+    """
+    solved = np.asarray(solved_deg, dtype=float)
+    best: list[int | None] = []
+    dist: list[float] = []
     for a in requested:
-        hits = np.flatnonzero(np.isclose(solved_deg, a, atol=1e-4))
-        out.append(int(hits[0]) if hits.size else None)
+        d = np.abs(solved - float(a))
+        hits = np.flatnonzero(np.isclose(solved, a, atol=1e-4, rtol=0.0))
+        if hits.size == 0:
+            best.append(None)
+            dist.append(math.inf)
+            continue
+        k = int(hits[np.argmin(d[hits])])
+        best.append(k)
+        dist.append(float(d[k]))
+    out: list[int | None] = list(best)
+    for k in {b for b in best if b is not None}:
+        users = [j for j, b in enumerate(best) if b == k]
+        if len(users) > 1:
+            keep = min(users, key=lambda j: dist[j])
+            for j in users:
+                if requested[j] != requested[keep]:
+                    out[j] = None
     return out
+
+
+def _polar_solver_notes(result, angles, converged) -> list[str]:
+    """Read the notes of this call from its result rows. Angles are in deg."""
+    reasons = getattr(result, "reason", [])
+    notes = []
+    for angle, ok, reason in zip(angles, converged, np.atleast_1d(reasons)):
+        label = f"solve_viscous: alpha = {angle:g} deg"
+        if not ok:
+            notes.append(f"{label} did not converge: {reason}")
+        else:
+            # A validity note can contain several clauses. Keep the full
+            # note, including the instruction about use of the loads.
+            for part in reason.split("; "):
+                if part.startswith(("near-wake sawtooth:", "transition rule:", "Forced transition at ", "chord Re = ")):
+                    text = reason[reason.index(part):].rstrip(".")
+                    notes.append(f"{label}: {text}.")
+                    break
+    return list(dict.fromkeys(notes))
 
 
 @_tool
@@ -5607,6 +6045,7 @@ def airfoil_polar(
     max_iter: int | None = None,
     chord_ref: float | None = None,
     moment_ref: list[float] | None = None,
+    base_drag: bool = False,
 ) -> dict[str, Any]:
     """Lift, drag and pitching moment polar of an airfoil section.
 
@@ -5635,10 +6074,12 @@ def airfoil_polar(
     ncrit : float
         Critical amplification exponent [-]. Default 9.
     xtr_top, xtr_bottom : float
-        Forced transition positions, fraction of the chord [-]. Default 1.
+        Forced transition positions as fractions of the section chord [-],
+        independent of ``chord_ref``. Default 1 gives free transition.
     max_iter : int, optional
-        Viscous iterations per angle [-]. Default 50 (ventorum2d) or 100
-        (xfoil).
+        Iterations per Newton solve [-] for Ventorum-2D (default 50).
+        One angle can require several solves. For XFOIL this limits
+        viscous iterations per angle (default 100).
     chord_ref : float, optional
         Reference chord of the coefficients and of the Reynolds number,
         in chords of the section [-]. Default: the chord of the section;
@@ -5649,6 +6090,10 @@ def airfoil_polar(
         normalized section. Default: the quarter-chord point on the chord
         line (with a flap, of the section before the deflection). Only
         with ``source="ventorum2d"``.
+    base_drag : bool, optional
+        Add the base pressure loss of a blunt trailing edge to ``Cd`` [-].
+        Transfer this force to ``moment_ref`` for ``Cm`` [-]. Default False.
+        Only with ``source="ventorum2d"``.
 
     Returns
     -------
@@ -5657,10 +6102,14 @@ def airfoil_polar(
         ``transition_positions``, ``converged``, ``source``, ``chord_ref``
         and ``moment_ref`` (the values used; null for XFOIL),
         ``options`` and ``warnings``.
+        Ventorum-2D reports ``options.base_drag`` and uses one section
+        chord for the wake. The transition positions are fractions of
+        the section chord before flap deflection.
     """
     from ventorum.aero.polar_cache import PolarCache
     from ventorum.aero.polar_source import XfoilPolarSource
-    from ventorum.panel2d.viscous import solve_viscous
+    from ventorum.panel2d.viscous import _UnitChordTransition, solve_viscous
+    from ventorum.utils.parallel import blas_single_thread
 
     props = AIRFOIL_POLAR_PROPS
     if section is None:
@@ -5680,12 +6129,15 @@ def airfoil_polar(
         max_iter, "max_iter", props)
     chord_in = None if chord_ref is None else _prop_number(chord_ref, "chord_ref", props)
     moment_in = _parse_moment_ref(moment_ref, props)
+    base_drag = boolean(base_drag, "base_drag")
 
     n_solves = len(alphas)  # one flap and one height per call
-    _check_airfoil_work(n_solves, iters, n_pan)
+    _check_airfoil_work(n_solves, iters, n_pan, source=src_name)
     shape = _parse_section(section).normalized()
 
     if src_name == "xfoil":
+        if base_drag:
+            raise ValidityError("base_drag applies to source='ventorum2d' only.")
         if h_val is not None:
             raise ValidityError("XFOIL has no ground effect (h_c). Use source='ventorum2d'.")
         if chord_in is not None or moment_in is not None:
@@ -5722,25 +6174,33 @@ def airfoil_polar(
         warns: list[str] = []
         ref_out: dict[str, Any] = {"chord_ref": None, "moment_ref": None}
     else:
+        chord_used, moment_used, ref_out = _reference_payload(shape, chord_in, moment_in)
         solved = shape.repanel(n_panels=n_pan)
         # The flapped shape holds the reference geometry of the section before the deflection.
         if flap_tup is not None:
             solved = solved.with_flap(x_hinge=flap_tup[0], deflection=flap_tup[2], y_hinge=flap_tup[1])
-        chord_used, moment_used, ref_out = _reference_payload(solved, chord_in, moment_in)
-        res = solve_viscous(
-            solved,
-            np.asarray(alphas, dtype=float),
-            re_val,
-            mach=0.0,
-            chord_ref=chord_used,
-            moment_ref=moment_used,
-            ncrit=ncrit_val,
-            xtr=(xtr_top_val, xtr_bottom_val),
-            height=h_val,
-            max_iter=iters,
-            tol=AIRFOIL_V2D_TOL,
-            backend="numpy",
-        )
+        # The work estimate also solves a dense system for the zero-lift angle.
+        with blas_single_thread():
+            steps = _airfoil_path_steps(solved, alphas, chord_used, moment_used, h_val)
+            if steps:
+                _check_airfoil_work(n_solves, iters, n_pan, steps=steps)
+            res = solve_viscous(
+                solved,
+                np.asarray(alphas, dtype=float),
+                re_val,
+                mach=0.0,
+                chord_ref=chord_used,
+                moment_ref=moment_used,
+                wake_length=1.0 / chord_used,
+                n_wake=_AIRFOIL_WAKE_PANELS,
+                ncrit=ncrit_val,
+                xtr=_UnitChordTransition(xtr_top_val, xtr_bottom_val),
+                height=h_val,
+                max_iter=iters,
+                tol=AIRFOIL_V2D_TOL,
+                base_drag=base_drag,
+                backend="numpy",
+            )
         res_alpha = np.atleast_1d(np.asarray(res.alpha, dtype=float))
         res_cl = np.atleast_1d(np.asarray(res.Cl, dtype=float))
         res_cd = np.atleast_1d(np.asarray(res.Cd, dtype=float))
@@ -5765,8 +6225,9 @@ def airfoil_polar(
             "xtr_bottom": xtr_bottom_val,
             "max_iter": iters,
             "tol": AIRFOIL_V2D_TOL,
+            "base_drag": base_drag,
         }
-        warns = []
+        warns = _polar_solver_notes(res, res_alpha, res_conv)
 
     n_unconv = sum(1 for c in conv if not c)
     if n_unconv:

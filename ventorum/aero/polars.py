@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import re
 import warnings
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
 
 from ventorum.core.datatypes import TabulatedAirfoil
+from ventorum.utils.validation import _finite_value, _validate_polar_data
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -68,16 +70,19 @@ def load_xfoil_polar(filepath: str | Path) -> TabulatedAirfoil:
                 cols = stripped.split()
                 if len(cols) >= 5:
                     try:
-                        alphas.append(float(cols[0]))
-                        cls.append(float(cols[1]))
-                        cds.append(float(cols[2]))
-                        cms.append(float(cols[4]))
-                    except ValueError:
-                        continue
+                        row = [float(cols[i]) for i in (0, 1, 2, 4)]
+                    except ValueError as exc:
+                        raise ValueError(f"{filepath.name}: polar data row has invalid alpha [deg], Cl [-], Cd [-] or Cm [-].") from exc
+                    alphas.append(row[0])
+                    cls.append(row[1])
+                    cds.append(row[2])
+                    cms.append(row[3])
 
     # XFOIL writes the points in the order it ran them (for example two
     # sweeps from alpha = 0), so sort them. TabulatedAirfoil merges repeated alphas.
     order = np.argsort(np.array(alphas, dtype=float), kind="stable")
+    _validate_polar_data(TabulatedAirfoil(alpha=np.radians(alphas), Cl_data=cls, Cd_data=cds, Cm_data=cms),
+                         f"{filepath.name}: polar data")
     return TabulatedAirfoil(
         name=name,
         alpha=np.radians(np.array(alphas, dtype=float)[order]),
@@ -148,6 +153,8 @@ def load_csv_polar(
             warnings.warn(f"{filepath}: no {cm_col!r} column; the section pitching moment is taken as zero.",
                           RuntimeWarning, stacklevel=2)
 
+    _validate_polar_data(TabulatedAirfoil(alpha=alphas, Cl_data=data[cl_col], Cd_data=data[cd_col], Cm_data=cm_arr),
+                         f"{filepath.name}: polar data")
     order = np.argsort(alphas)
     return TabulatedAirfoil(
         name=filepath.stem,
@@ -155,6 +162,168 @@ def load_csv_polar(
         Cl_data=np.array(data[cl_col])[order],
         Cd_data=np.array(data[cd_col])[order],
         Cm_data=None if cm_arr is None else cm_arr[order],
+    )
+
+
+@dataclass(slots=True, kw_only=True)
+class CompletedPolar(TabulatedAirfoil):
+    """Fixed section table with the origin of each point.
+
+    Attributes
+    ----------
+    completion_model : numpy.ndarray
+        One label per angle. An empty label identifies an input point.
+    completion_source : str
+        Input polar, model references and settings for the added points.
+    """
+
+    completion_model: np.ndarray
+    completion_source: str
+    _same_interpolation = True
+
+    @property
+    def completed(self) -> np.ndarray:
+        """Return one flag per angle in table order; True for a model value outside the input data."""
+        return self.completion_model != ""
+
+    def clone(self) -> CompletedPolar:
+        """Copy both the coefficients and the point labels."""
+        fields = ("alpha", "Cl_data", "Cd_data", "Cm_data", "Cl_circulation_data", "gap_mask", "completion_model")
+        return replace(self, **{key: np.copy(getattr(self, key)) for key in fields if getattr(self, key) is not None})
+
+    def _compute_linear_fit(self) -> None:
+        """Keep model points out of the linear fit of a sparse polar."""
+        use = ~self.completed
+        if use.sum() < 2:
+            # A blend can have fewer than two common input points.
+            super(CompletedPolar, self)._compute_linear_fit()
+            return
+        original = TabulatedAirfoil(alpha=self.alpha[use], Cl_data=self.Cl_data[use], Cd_data=self.Cd_data[use])
+        self._cached_a0 = original.a0
+        self._cached_alpha_L0 = original.alpha_L0
+
+
+def _post_stall_side(polar, index, width, cd_max):
+    """Sample one side from the end angle out to normal incidence [rad]."""
+    alpha, cl, cd, cm = polar.tables()
+    start = abs(alpha[index])
+    sign = np.sign(alpha[index])
+    join = start + width
+    if join >= np.pi / 2:
+        raise ValueError("The blend must end before 90 deg on each side.")
+    if start + width / 2 <= start or start + width / 2 >= join:
+        raise ValueError("blend_deg [deg] is too small to resolve the transition.")
+    # Include the join and normal incidence. Keep at least one point in
+    # the blend. Use the half-degree spacing of the V1 source grid.
+    n = max(2, int(np.ceil(np.degrees(width) * 2 - 1e-12)))
+    m = max(1, int(np.ceil(np.degrees(np.pi / 2 - join) * 2 - 1e-12)))
+    angle = np.r_[np.linspace(start, join, n + 1)[1:], np.linspace(join, np.pi / 2, m + 1)[1:]]
+    s, c = np.sin(angle), np.cos(angle)
+    c[-1] = 0.0
+    s0, c0 = np.sin(start), np.cos(start)
+
+    # Invert the static Kirchhoff normal-force law at the last point.
+    # Use the section lift fit for the small-angle normal-force slope.
+    normal = cl[index] * c0 + sign * cd[index] * s0
+    attached = polar.a0 * (alpha[index] - polar.alpha_L0)
+    if attached * sign <= 0.0:
+        raise ValueError("The input must bracket the fitted zero-lift angle and have a positive lift slope.")
+    root = 2 * np.sqrt(np.clip(normal / attached, 0.25, 1.0)) - 1
+    t = np.clip((angle - start) / width, 0., 1.)
+    h = (1 - t)**2 * (1 + 2*t)
+    # Normalise the excess over K(0). Cancel the common factor sqrt(f0)
+    # to keep the limit when the input end is already fully separated.
+    weight = h * (2 + root * h) / (2 + root)
+
+    def blend(value, deep):
+        return weight * value + (1 - weight) * deep
+
+    def deep_lift(value):
+        a = (value - sign * cd_max * s0 * c0) * s0 / c0**2
+        return sign * cd_max * s * c + a * c**2 / s
+
+    b = (cd[index] - cd_max * s0**2) / c0
+    drag = cd_max * s**2 + b * c
+    force = deep_lift(cl[index])
+    moment = circulation = None
+    if cm is not None:
+        # Rayleigh's centre of pressure as a fraction of the chord.
+        cp = 0.5 - 0.75 * c / (4 + np.pi * s)
+        moment = blend(cm[index], (0.25 - cp) * (force * c + sign * drag * s))
+    if polar.has_circulation_lift:
+        value = polar._prepared_circulation[index]
+        circulation = blend(value, deep_lift(value))
+    model = np.where(angle < join, "Kirchhoff + Viterna-Corrigan", "Viterna-Corrigan")
+    return sign * angle, blend(cl[index], force), blend(cd[index], drag), moment, circulation, model
+
+
+def complete_post_stall(
+    polar: TabulatedAirfoil, *, aspect_ratio: float, blend_deg: float, cd_max: float | None = None,
+) -> CompletedPolar:
+    """Complete a section polar on both sides to 90 deg from the chord.
+
+    This is an explicit opt-in. Use a fixed polar or a converged slice
+    from a source or PolarTable. Each end supplies its own matching point.
+    The existing PCHIP lookup is C1 inside the enlarged table. It can
+    change the interpolant in the last input interval on each side.
+
+    Parameters
+    ----------
+    polar : TabulatedAirfoil
+        Section data with angles [rad] on both sides of zero. End the
+        table near stall. The fitted lift law must cross zero inside it.
+    aspect_ratio : float
+        Positive aspect ratio [-]. The drag at 90 deg is
+        ``1.11 + 0.018 * min(aspect_ratio, 50)``.
+    blend_deg : float
+        Width [deg] of each transition. Both must end before 90 deg.
+    cd_max : float or None
+        Optional positive drag coefficient [-] at 90 deg in place of
+        the aspect-ratio rule.
+
+    Returns
+    -------
+    CompletedPolar
+        A new fixed table. It retains the input knots and gaps. Without
+        input moments, the moment data stay absent. The optional
+        circulation lift uses its own matching lift at each end.
+
+    References
+    ----------
+    L. A. Viterna and R. D. Corrigan, NASA CP-2230, 1982 (lift and drag).
+    B. Thwaites, Incompressible Aerodynamics, 1960, and J. G. Leishman
+    and T. S. Beddoes, 1989 (static Kirchhoff separation relation).
+    Lord Rayleigh, On the resistance of fluids, 1876 (pressure centre).
+    The normalised blend is a Ventorum interpolation.
+    """
+    ar = _finite_value("aspect_ratio [-]", aspect_ratio)
+    blend_deg = _finite_value("blend_deg [deg]", blend_deg)
+    width = np.radians(blend_deg)
+    maximum = 1.11 + 0.018 * min(ar, 50.) if cd_max is None else _finite_value("cd_max [-]", cd_max)
+    if ar <= 0 or width <= 0 or maximum <= 0:
+        raise ValueError("aspect_ratio [-], blend_deg [deg] and cd_max [-] must be positive.")
+    if isinstance(polar, CompletedPolar):
+        raise ValueError("This polar already has a post-stall completion.")
+    _validate_polar_data(polar, "Post-stall completion", min_points=2)
+    alpha, cl, cd, cm = polar.tables()
+    if not alpha[0] < 0 < alpha[-1]:
+        raise ValueError("The polar needs a negative and a positive end angle [rad].")
+    if polar.gap_mask is not None and np.shape(polar.gap_mask) != (len(alpha) - 1,):
+        raise ValueError("The gap mask must have one entry per sorted interval.")
+    left = _post_stall_side(polar, 0, width, maximum)
+    right = _post_stall_side(polar, -1, width, maximum)
+
+    def extend(i, values):
+        return None if values is None else np.concatenate((left[i][::-1], values, right[i]))
+
+    gaps = None if polar.gap_mask is None else np.pad(polar.gap_mask, (len(left[0]), len(right[0])))
+    return CompletedPolar(
+        name=polar.name, Re=polar.Re, alpha=extend(0, alpha), Cl_data=extend(1, cl),
+        Cd_data=extend(2, cd), Cm_data=extend(3, cm), Cl_circulation_data=extend(4, polar._prepared_circulation),
+        gap_mask=gaps, completion_model=extend(5, np.full(len(alpha), "")),
+        completion_source=(f"{polar.name}, Kirchhoff (Thwaites 1960, Leishman and Beddoes 1989), "
+                           f"Viterna and Corrigan 1982, Rayleigh 1876, AR={ar:g}, "
+                           f"Cd_max={maximum:g}, blend={blend_deg:g} deg"),
     )
 
 
@@ -182,15 +351,22 @@ def blend_tabulated(
         Blended polar evaluated on the common alpha range. If the input polars
         have different alpha ranges, a RuntimeWarning is issued giving both
         ranges and the kept range in degrees. The blend has circulation lift
-        data only when both polars have it. Each interval of the blend lies
-        inside one interval of each input polar; its gap mask
+        data when either polar has it. A polar without these data supplies
+        its section lift instead. Each interval of the blend lies
+        inside one interval of each input polar. Its gap mask
         (:attr:`ventorum.core.datatypes.TabulatedAirfoil.gap_mask`) marks it
         when an input polar with a weight above 0 bridges a gap there. The
         mask is None when no interval is marked.
     """
+    _finite_value("weight [-]", weight)
+    if not 0.0 <= weight <= 1.0:
+        raise ValueError(f"weight={weight!r} [-] must be in [0, 1].")
     w = float(np.clip(weight, 0.0, 1.0))
-    a1_min, a1_max = float(af1.alpha.min()), float(af1.alpha.max())
-    a2_min, a2_max = float(af2.alpha.min()), float(af2.alpha.max())
+    # A table may hold its angles as a list or an array [rad]; the bounds use an array.
+    alpha1 = np.asarray(af1.alpha, dtype=float)
+    alpha2 = np.asarray(af2.alpha, dtype=float)
+    a1_min, a1_max = float(alpha1.min()), float(alpha1.max())
+    a2_min, a2_max = float(alpha2.min()), float(alpha2.max())
     a_min = max(a1_min, a2_min)
     a_max = min(a1_max, a2_max)
     if a_max <= a_min:
@@ -205,7 +381,7 @@ def blend_tabulated(
         )
     # Common grid: every tabulated point of both polars inside the range they
     # share (no resampling, so a peak at a tabulated point is kept).
-    alpha_common = np.unique(np.concatenate([af1.alpha, af2.alpha]))
+    alpha_common = np.unique(np.concatenate([alpha1, alpha2]))
     alpha_common = alpha_common[(alpha_common >= a_min) & (alpha_common <= a_max)]
 
     def mix(f1, f2):
@@ -218,8 +394,9 @@ def blend_tabulated(
         warnings.warn("Only one of the blended polars has Cm data; the blend has no Cm.", RuntimeWarning, stacklevel=2)
     re_val = af1.Re if af1.Re == af2.Re else None
     cl_circ = None
-    if af1.Cl_circulation_data is not None and af2.Cl_circulation_data is not None:
-        cl_circ = np.asarray(mix(af1.Cl_circulation, af2.Cl_circulation), dtype=float)
+    if af1.has_circulation_lift or af2.has_circulation_lift:
+        cl_circ = mix(af1.Cl_circulation if af1.has_circulation_lift else af1.Cl,
+                      af2.Cl_circulation if af2.has_circulation_lift else af2.Cl)
 
     # The grid holds every point of both polars, so the midpoint of a blend
     # interval is strictly inside the one interval of each polar that the
@@ -231,7 +408,7 @@ def blend_tabulated(
             if wk > 0.0 and getattr(af, "has_gaps", False):
                 bridged |= np.atleast_1d(af.in_gap(mid))
 
-    return TabulatedAirfoil(
+    result = TabulatedAirfoil(
         name=f"blend({af1.name},{af2.name},w={w:.2f})",
         alpha=alpha_common,
         Cl_data=np.asarray(Cl, dtype=float),
@@ -240,5 +417,21 @@ def blend_tabulated(
         Re=re_val,
         Cl_circulation_data=cl_circ,
         gap_mask=bridged if bool(np.any(bridged)) else None,
+    )
+    inputs = [af for af, wk in ((af1, 1 - w), (af2, w)) if wk > 0 and isinstance(af, CompletedPolar)]
+    if not inputs:
+        return result
+    # Every input knot in the common range is on the output grid. At
+    # an intermediate angle both adjacent source points contribute.
+    marked = np.zeros_like(alpha_common, dtype=bool)
+    for af in inputs:
+        lo = np.searchsorted(af.alpha, alpha_common, side="right") - 1
+        hi = np.searchsorted(af.alpha, alpha_common)
+        marked |= af.completed[lo] | af.completed[hi]
+    return CompletedPolar(
+        name=result.name, alpha=result.alpha, Cl_data=result.Cl_data, Cd_data=result.Cd_data,
+        Cm_data=result.Cm_data, Re=result.Re, Cl_circulation_data=result.Cl_circulation_data,
+        gap_mask=result.gap_mask, completion_model=np.where(marked, "post-stall blend", ""),
+        completion_source=" + ".join(af.completion_source for af in inputs),
     )
 

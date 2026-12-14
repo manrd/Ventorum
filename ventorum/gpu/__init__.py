@@ -2,12 +2,14 @@
 """GPU pipelines of the lattice solvers (optional).
 
 The GPU pipelines solve one flight condition, or a batch of flight
-conditions on the same lattice (the angles of a sweep), on an NVIDIA CUDA
-GPU. All cases of a batch go through each step together:
+conditions on the same lattice (the angles of a sweep), on a GPU that
+PyTorch can use: an NVIDIA GPU (CUDA) or an AMD GPU (ROCm). All cases of a
+batch go through each step together:
 
-1. fused vortex kernels (NVIDIA Warp) give the system matrices or the
-   velocity tensors of all cases in one launch (:mod:`ventorum.gpu.kernels`);
-2. batched dense solves (PyTorch, cuSOLVER) give the circulation;
+1. fused vortex kernels give the system matrices or the velocity tensors
+   of all cases (NVIDIA Warp, :mod:`ventorum.gpu.kernels`, or PyTorch,
+   :mod:`ventorum.gpu.kernels_torch`; see *Kernel backends*);
+2. batched dense solves (PyTorch) give the circulation;
 3. the induced velocities for the loads and the Trefftz-plane normal wash
    come from the same kernels;
 4. the post-processing of the loads and the result objects are the same
@@ -20,19 +22,37 @@ Selection
 ---------
 * :func:`set_device` (or the environment variable ``VENTORUM_DEVICE``):
   ``"auto"`` (default) runs a solve on the GPU when the GPU is available and
-  the work of the solve is large enough to gain from it; ``"cpu"`` never uses
-  the GPU; ``"gpu"`` uses the GPU for every solve that the GPU pipelines
-  support.
+  the work of the solve is large enough to gain from it. ``"gpu"`` requests
+  the GPU for every supported solve. If the GPU is unavailable,
+  ``VENTORUM_DEVICE=gpu`` gives one warning at the first fallback to the CPU.
+  ``"cpu"`` selects the CPU for these pipelines. Three choices are independent
+  of it. An explicit ``panel_backend="gpu"`` selects the panel GPU backend.
+  ``solve_viscous_batch`` defaults to CUDA when available. The ``torch``
+  vortex kernel backend follows ``VENTORUM_TORCH_DEVICE``.
 * :func:`set_precision` (or ``VENTORUM_GPU_PRECISION``): ``"float64"`` gives
   the results of the CPU solvers to round-off; ``"float32"`` is faster on
-  most GPUs, and its error is about 1e-7 to 1e-6 relative (the owner
-  accepts float32 for the GPU paths). ``"auto"`` is the precision that the
+  most GPUs. Relative differences are about 1e-7 to 1e-6 for small lattices,
+  up to about 2e-5 on larger lattices and sweeps (the parity tolerance of
+  the GPU tests). ``"auto"`` is the precision that the
   tuner stored in the machine profile (key ``"gpu"``, ``"precision"``: the
   precision of the tuning run), or ``"float32"`` when the profile has no
   valid value (see :func:`get_precision`).
 
 An unknown value of ``VENTORUM_DEVICE`` or ``VENTORUM_GPU_PRECISION`` gives
 one warning with the accepted values, and ``"auto"`` is used.
+
+Kernel backends
+---------------
+:func:`kernel_backend` gives the kernels of a family: ``"warp"`` (NVIDIA
+Warp, CUDA only) or ``"torch"`` (PyTorch tensor code, any PyTorch GPU).
+:func:`set_kernel_backend` (or the environment variable
+``VENTORUM_GPU_KERNELS``) selects ``"auto"`` (default), ``"warp"`` or
+``"torch"``. With ``"auto"``, the backend is the one that the tuner stored
+in the machine profile (key ``"gpu"``, ``"kernels"``) when it can run, else
+Warp when Warp has a CUDA device, else PyTorch. A family that has no
+kernels in the selected backend uses the other backend, and a family that
+has no kernels in a backend that can run stays on the CPU (see
+:data:`TORCH_FAMILIES` and :func:`has_kernels`).
 
 Memory
 ------
@@ -47,8 +67,9 @@ memory releases the GPU data and runs once more; a second out-of-memory
 error gives one warning, and the cases are solved on the CPU (the reason
 is in ``details["dispatch"]["reason"]``). See :mod:`ventorum.gpu.memory`.
 
-The GPU pipelines need the packages ``torch`` (with CUDA) and ``warp-lang``.
-Without them, or without a CUDA GPU, all solves run on the CPU.
+The GPU pipelines need the package ``torch`` with a GPU (CUDA or ROCm).
+The package ``warp-lang`` is optional: it adds the Warp kernels on NVIDIA
+GPUs. Without a PyTorch GPU, all solves run on the CPU.
 """
 
 from __future__ import annotations
@@ -58,11 +79,24 @@ import math
 import os
 import threading
 import warnings
+from functools import lru_cache
 
 from ventorum.gpu.memory import cache_bytes, get_cache_limit, release, set_cache_limit  # noqa: F401 - public API
 
 DEVICES = ("auto", "cpu", "gpu")
 PRECISIONS = ("auto", "float32", "float64")
+KERNEL_BACKENDS = ("auto", "warp", "torch")
+
+# Kernel families (see kernel_backend): the lattice pipelines
+# (ventorum.gpu.kernels), the vortex-ring solvers of ventorum.unsteady
+# (ventorum.gpu.ring_kernels), the vector-Jacobian products of the
+# sensitivities (ventorum.gpu.vjp_kernels) and the 3D panel method
+# (ventorum.panel3d.kernels_warp).
+KERNEL_FAMILIES = ("lattice", "ring", "vjp", "panel3d")
+# The kernel families that have PyTorch kernels.
+TORCH_FAMILIES = frozenset({"lattice", "ring", "vjp", "panel3d"})
+# Kernel family of each solver family of use_gpu.
+_KERNEL_FAMILY = {"vlm": "lattice", "linear": "lattice", "nonlinear": "lattice", "panel3d": "panel3d"}
 
 # Precision of "auto" on the GPU when the machine profile has no valid
 # "gpu" "precision" value: float32, which the owner accepts for the GPU
@@ -111,9 +145,12 @@ def _env(name: str, allowed: tuple[str, ...], default: str) -> str:
 
 _device = _env("VENTORUM_DEVICE", DEVICES, "auto")
 _precision = _env("VENTORUM_GPU_PRECISION", PRECISIONS, "auto")
+_kernels = _env("VENTORUM_GPU_KERNELS", KERNEL_BACKENDS, "auto")
 _lock = threading.Lock()
 _status: tuple[bool, str | None] | None = None
-# Keys of the profile warnings already given (one warning per key and process).
+# (Warp can run, reason) of this process; None before the test.
+_warp_status: tuple[bool, str | None] | None = None
+# Keys of the warnings already given (one warning per key and process).
 _warned: set[str] = set()
 
 
@@ -127,7 +164,11 @@ def _warn_once(key: str, message: str) -> None:
 
 
 def _check() -> tuple[bool, str | None]:
-    """Return (available, reason) for the GPU pipelines; the test runs once per process."""
+    """Return (available, reason) for the GPU pipelines; the test runs once per process.
+
+    The pipelines can run when PyTorch has a GPU (CUDA or ROCm). Warp is
+    not necessary (see :func:`warp_available`).
+    """
     global _status
     with _lock:
         if _status is not None:
@@ -135,17 +176,34 @@ def _check() -> tuple[bool, str | None]:
         reason = None
         if importlib.util.find_spec("torch") is None:
             reason = "PyTorch is not installed."
-        elif importlib.util.find_spec("warp") is None:
-            reason = "NVIDIA Warp is not installed (pip install warp-lang)."
         else:
             try:
                 import torch
 
                 if not torch.cuda.is_available():
-                    reason = "PyTorch finds no CUDA GPU."
+                    reason = "PyTorch finds no GPU (CUDA or ROCm)."
             except Exception as exc:  # noqa: BLE001 - a broken installation
-                reason = f"PyTorch cannot be imported: {exc}"
-        if reason is None:
+                reason = f"PyTorch cannot be imported ({type(exc).__name__})."
+        _status = (reason is None, reason)
+        return _status
+
+
+def _check_warp() -> tuple[bool, str | None]:
+    """Return (available, reason) for the Warp kernels; the test runs once per process."""
+    global _warp_status
+    ok, reason = _check()
+    if not ok:
+        return False, reason
+    with _lock:
+        if _warp_status is not None:
+            return _warp_status
+        import torch
+
+        if torch.version.hip is not None:
+            reason = "NVIDIA Warp needs CUDA, and PyTorch uses ROCm."
+        elif importlib.util.find_spec("warp") is None:
+            reason = "NVIDIA Warp is not installed (pip install warp-lang)."
+        else:
             try:
                 import warp as wp
 
@@ -154,19 +212,104 @@ def _check() -> tuple[bool, str | None]:
                 if not wp.is_cuda_available():
                     reason = "NVIDIA Warp finds no CUDA device."
             except Exception as exc:  # noqa: BLE001 - a broken installation
-                reason = f"NVIDIA Warp cannot be initialised: {exc}"
-        _status = (reason is None, reason)
-        return _status
+                reason = f"NVIDIA Warp cannot be initialised ({type(exc).__name__})."
+        _warp_status = (reason is None, reason)
+        return _warp_status
+
+
+def warp_available() -> bool:
+    """Return True if the Warp kernels can run on this machine (NVIDIA Warp with a CUDA device)."""
+    return _check_warp()[0]
+
+
+def set_kernel_backend(name: str) -> None:
+    """Select the kernel backend of the GPU pipelines: ``"auto"``, ``"warp"`` or ``"torch"``.
+
+    Raises
+    ------
+    ValueError
+        If *name* is not known, or if it is ``"warp"`` and Warp cannot run.
+    """
+    global _kernels
+    key = str(name).strip().lower()
+    if key not in KERNEL_BACKENDS:
+        raise ValueError(f"Unknown kernel backend {name!r}; use one of {KERNEL_BACKENDS}.")
+    if key == "warp" and not warp_available():
+        raise ValueError(f"The Warp kernels cannot run: {_check_warp()[1]}")
+    _kernels = key
+
+
+def get_kernel_backend() -> str:
+    """Return the kernel backend setting: ``"auto"``, ``"warp"`` or ``"torch"``."""
+    return _kernels
+
+
+def _preferred_backend() -> str | None:
+    """Return the selected backend (``"auto"`` resolved), or None without a GPU."""
+    if not _check()[0]:
+        return None
+    if _kernels != "auto":
+        if _kernels == "warp" and not warp_available():
+            return "torch"
+        return _kernels
+    from ventorum.hardware.profile import tuned_setting
+
+    tuned = tuned_setting("gpu", "kernels", default=None)
+    if tuned == "torch" or (tuned == "warp" and warp_available()):
+        return tuned
+    return "warp" if warp_available() else "torch"
+
+
+def kernel_backend(family: str = "lattice") -> str | None:
+    """Return the backend of the kernels of *family*: ``"warp"``, ``"torch"`` or None.
+
+    *family* is one of :data:`KERNEL_FAMILIES`. The result is the selected
+    backend (see :func:`set_kernel_backend`) when *family* has kernels in
+    it; else the other backend when it can run and *family* has kernels in
+    it; else None (the family runs on the CPU).
+    """
+    if family not in KERNEL_FAMILIES:
+        raise ValueError(f"Unknown kernel family {family!r}; use one of {KERNEL_FAMILIES}.")
+    first = _preferred_backend()
+    if first is None:
+        return None
+    for name in (first, "warp" if first == "torch" else "torch"):
+        if name == "torch" and family in TORCH_FAMILIES:
+            return name
+        if name == "warp" and warp_available():
+            return name
+    return None
 
 
 def available() -> bool:
-    """Return True if the GPU pipelines can run on this machine."""
+    """Return True if the GPU pipelines can run on this machine (PyTorch has a GPU)."""
     return _check()[0]
 
 
 def unavailable_reason() -> str | None:
     """Return why the GPU pipelines cannot run, or None if they can."""
     return _check()[1]
+
+
+def has_kernels(family: str) -> bool:
+    """Return False if a GPU can run and no backend that can run has the kernels of *family*.
+
+    *family* is one of :data:`KERNEL_FAMILIES`. Without a GPU the result is
+    True: :func:`available` gives the answer then. A family runs on the GPU
+    when ``available() and has_kernels(family)``.
+    """
+    if family not in KERNEL_FAMILIES:
+        raise ValueError(f"Unknown kernel family {family!r}; use one of {KERNEL_FAMILIES}.")
+    if family in TORCH_FAMILIES or not _check()[0]:
+        return True
+    return warp_available()
+
+
+def kernels_reason(family: str) -> str | None:
+    """Return why the kernels of *family* cannot run (see :func:`has_kernels`), or None if they can."""
+    if has_kernels(family):
+        return None
+    return f"The {family} kernels need NVIDIA Warp ({_check_warp()[1]}); this family has no PyTorch kernels."
 
 
 def set_device(name: str) -> None:
@@ -299,6 +442,18 @@ def _valid_times(table, n_rows: int) -> bool:
         return False
 
 
+@lru_cache(maxsize=1)
+def _check_model_gpu(name: str) -> None:
+    """Check the GPU name at first use of a cost model for this device."""
+    import torch
+
+    current = torch.cuda.get_device_name(0)
+    if name != current:
+        _warn_once("model.gpu_name",
+                   f"The profile cost model is for {name}, but the current GPU is {current}. "
+                   "Ventorum still uses the model. Run ventorum-tune again.")
+
+
 def cost_model(family: str):
     """Return the tuned cost model of *family* for the GPU precision, or None.
 
@@ -314,14 +469,16 @@ def cost_model(family: str):
     """
     from ventorum.hardware.profile import tuned_setting
 
-    if family == "panel3d":
-        model = tuned_setting("gpu", "panel3d", get_precision(), default=None)
-        return model if _valid_panel3d_model(model) else None
     precision = get_precision()
-    model = tuned_setting("gpu", "model", family, precision, default=None)
+    if family == "panel3d":
+        model = tuned_setting("gpu", "panel3d", precision, default=None)
+        if not _valid_panel3d_model(model):
+            return None
+    else:
+        model = tuned_setting("gpu", "model", family, precision, default=None)
     if model is None:
         return None
-    if not _valid_lattice_model(model):
+    if family != "panel3d" and not _valid_lattice_model(model):
         # A model that the dispatch cannot use (for example a repeated panel
         # count, which divides by zero in the interpolation) is ignored: the
         # dispatch uses the built-in rule.
@@ -330,6 +487,9 @@ def cost_model(family: str):
                    "(it needs finite, strictly increasing panel counts n >= 1 and finite, positive times); "
                    "Ventorum ignores it and uses the built-in dispatch rule. Run ventorum-tune again.")
         return None
+    name = tuned_setting("gpu", "name", default=None)
+    if isinstance(name, str) and name and available():
+        _check_model_gpu(name)
     return model
 
 
@@ -492,12 +652,16 @@ def use_gpu(
     # The reason strings are formatted only when the caller asks for them.
     if _device == "cpu":
         return (False, _REASON_DEVICE_CPU) if return_reason else False
+    kfam = _KERNEL_FAMILY.get(family, "lattice")
     if _device == "gpu":
-        if available():
+        if available() and has_kernels(kfam):
             return (True, "device setting is gpu") if return_reason else True
-        return (False, f"GPU requested but unavailable: {unavailable_reason()}") if return_reason else False
-    if not available():
-        return (False, f"GPU is not available: {unavailable_reason()}") if return_reason else False
+        why = unavailable_reason() or kernels_reason(kfam)
+        _warn_once("device.gpu", f"VENTORUM_DEVICE=gpu requested a GPU, but Ventorum uses the CPU. {why}")
+        return (False, f"GPU requested but unavailable: {why}") if return_reason else False
+    if not available() or not has_kernels(kfam):
+        why = unavailable_reason() or kernels_reason(kfam)
+        return (False, f"GPU is not available: {why}") if return_reason else False
     if family == "panel3d":
         return _use_gpu_panel3d(work, n_cases, n_panels, return_reason)
     model = cost_model(family) if n_panels is not None else None
@@ -532,5 +696,8 @@ def info() -> dict:
 
         props = torch.cuda.get_device_properties(0)
         out.update(name=props.name, memory_gb=round(props.total_memory / 1024 ** 3, 2),
-                   compute_capability=f"{props.major}.{props.minor}")
+                   compute_capability=f"{props.major}.{props.minor}",
+                   kernels={f: kernel_backend(f) for f in KERNEL_FAMILIES})
+        if torch.version.hip is not None:
+            out.update(hip=torch.version.hip, gfx_arch=getattr(props, "gcnArchName", None))
     return out

@@ -17,6 +17,9 @@ References
   and of a semi-infinite vortex, and the horseshoe vortex.
 * W. F. Phillips and D. O. Snyder, "Modern adaptation of Prandtl's classic
   lifting-line theory", Journal of Aircraft 37(4), 2000, pp. 662-670.
+* J. Weissinger, "The Lift Distribution of Swept-Back Wings", NACA TM 1120,
+  1947, and O. Cayon, M. Gaunaa and R. Schmehl, Energies 16, 3061, 2023,
+  eq. 3: the three-quarter-chord point and the section velocity correction.
 * M. Drela, "Flight Vehicle Aerodynamics", MIT Press, 2014: the
   Trefftz-plane induced drag and the near-field forces.
 * J. R. R. A. Martins and A. Ning, "Engineering Design Optimization",
@@ -547,8 +550,13 @@ class TorchReference:
         self,
         t: dict,
         g_unknown: torch.Tensor,
+        *,
+        system_only: bool = False,
     ) -> tuple[dict, torch.Tensor, torch.Tensor]:
         """Return (outputs, A, rhs) for the inputs *t* and circulation *g_unknown*.
+
+        For a one-row vortex lattice, differentiate the Prandtl-Glauert
+        pressure factor (H. Glauert, 1928) in the pitch damping term.
 
         Parameters
         ----------
@@ -556,12 +564,16 @@ class TorchReference:
             Torch input tensors (nodes per surface, scalars, sections, reference).
         g_unknown : torch.Tensor
             Circulation of each unknown [m^2/s], shape (n,).
+        system_only : bool, optional
+            Return an empty output dict after the system assembly. Skip
+            the near-field and far-field loads. Default False.
 
         Returns
         -------
         outputs : dict
             Torch scalars for each scalar output, plus ``strip_force``
-            (n_strips, 3) and ``section_cl`` (n_strips,).
+            (n_strips, 3) and ``section_cl`` (n_strips,). Empty when
+            *system_only* is True.
         A : torch.Tensor
             System matrix, shape (n, n). For the nonlinear lifting line it
             is the Newton Jacobian dR/dG at *g_unknown* (no graph).
@@ -607,7 +619,7 @@ class TorchReference:
                 return V * d + _w_rot(pts)
 
         # --- lattice from the edge nodes ------------------------------------
-        le_l, le_r, te_l, te_r, V_all, N_cp = self._strips(t)
+        le_l, le_r, te_l, te_r, V_all, N_cp, z_cp = self._strips(t)
         cd = t.get("camber_data", b.get("camber_data"))
         chord_le_l, chord_le_r = le_l, le_r
         chord_te_l, chord_te_r = te_l, te_r
@@ -657,7 +669,10 @@ class TorchReference:
             normal_bc_strip = torch.where(cd["strip_camber"][:, None], normal, normal_bc_strip)
 
         a0 = t["a0"]
-        claf = _clamp_closed(a0 / (2.0 * math.pi), 0.2, 2.0)
+        if b["fixed_control_points"]:
+            claf = torch.ones_like(a0)
+        else:
+            claf = _clamp_closed(a0 / (2.0 * math.pi), 0.2, 2.0)
         xi = b["xi"]
         frac = b["frac"]
         n_chord = b["n_chord"]
@@ -714,7 +729,7 @@ class TorchReference:
             cp_chord = torch.linalg.norm(
                 (1.0 - frac[:, None]) * edge_vec_l + frac[:, None] * edge_vec_r, dim=1
             )
-            off_cp = (cp_chord[:, None] * cd["z_c"]).reshape(-1, 1) * N_cp[panel_strip]
+            off_cp = (cp_chord[:, None] * z_cp).reshape(-1, 1) * N_cp[panel_strip]
             cp = cp + off_cp
             te_l = te_l + cd["W_te_l"] @ V_all
             te_r = te_r + cd["W_te_r"] @ V_all
@@ -745,20 +760,20 @@ class TorchReference:
             # the side edges of the controls). The node chain carries the
             # motion of the hinge points and of the axes.
             s_c = cc["strip"]
-            hf = cc["hinge"][:, None]
+            hl, hr = cc["edge_hinge"][:, 0:1], cc["edge_hinge"][:, 1:2]
 
-            def _hp(le, te, idx):
+            def _hp(le, te, idx, hf):
                 return le[idx] + hf * (te[idx] - le[idx])
 
-            def _hp_node(node):
+            def _hp_node(node, hf):
                 # Hinge point at the node (strip, side) with the hinge of each flap strip.
                 idx, side = node[:, 0], (node[:, 1] == 1)[:, None]
-                return torch.where(side, _hp(chord_le_r, chord_te_r, idx), _hp(chord_le_l, chord_te_l, idx))
+                return torch.where(side, _hp(chord_le_r, chord_te_r, idx, hf), _hp(chord_le_l, chord_te_l, idx, hf))
 
-            h_l = _hp(chord_le_l, chord_te_l, s_c)
-            h_r = _hp(chord_le_r, chord_te_r, s_c)
-            hp_far0 = _hp_node(cc["far"][:, 0])
-            hp_far1 = _hp_node(cc["far"][:, 1])
+            h_l = _hp(chord_le_l, chord_te_l, s_c, hl)
+            h_r = _hp(chord_le_r, chord_te_r, s_c, hr)
+            hp_far0 = _hp_node(cc["far"][:, 0], cc["far_hinge"][:, 0:1])
+            hp_far1 = _hp_node(cc["far"][:, 1], cc["far_hinge"][:, 1:2])
             if cd is not None and cd["W_hl"] is not None:
                 h_l = h_l + cd["W_hl"] @ V_all
                 h_r = h_r + cd["W_hr"] @ V_all
@@ -767,55 +782,55 @@ class TorchReference:
             ax_l = _norm_rows(h_r - hp_far0)
             ax_r = _norm_rows(hp_far1 - h_l)
             ang = cc["angle0"]
+            d_f = cc["strip_angle0"]
             if inc is not None:
                 ang = ang + torch.einsum("fsc,c->fs", cc["coef"], inc)
+                d_f = d_f + cc["strip_coef"] @ inc
             d_l, d_r = ang[:, 0], ang[:, 1]
             f_cp = frac[s_c][:, None]
             h_f = h_l + f_cp * (h_r - h_l)
             ax_f = _norm_rows(ax_l + f_cp * (ax_r - ax_l))
-            d_f = d_l + f_cp[:, 0] * (d_r - d_l)
             x0_s = xi[s_c, :-1]
             dx_s = xi[s_c, 1:] - x0_s
             xb_s = x0_s + 0.25 * dx_s
-            xc_s = xb_s + 0.5 * dx_s * claf[s_c, None]
-            hcol = cc["hinge"][:, None]
+            aft_l, aft_r = xb_s > hl, xb_s > hr
 
             def _turn(points, mask, H, ax, da):
                 row, col = torch.where(mask)
                 idx = s_c[row] * n_chord + col
                 return points.index_copy(0, idx, H[row] + rod_rot(points[idx] - H[row], ax[row], da[row]))
 
-            a = _turn(a, xb_s > hcol, h_l, ax_l, d_l)
-            bv = _turn(bv, xb_s > hcol, h_r, ax_r, d_r)
+            a = _turn(a, aft_l, h_l, ax_l, d_l)
+            bv = _turn(bv, aft_r, h_r, ax_r, d_r)
             if nb_mid is not None:
                 # The mean-surface leg nodes aft of the hinge turn with the flap.
                 xm_sa, xm_sb = nb_mid[2][0][s_c], nb_mid[2][1][s_c]
-                nb_mid = (_turn(nb_mid[0], xm_sa > hcol, h_l, ax_l, d_l),
-                          _turn(nb_mid[1], xm_sb > hcol, h_r, ax_r, d_r), nb_mid[2])
-            # A high CLAF can put the control point of a panel ahead of the
-            # hinge aft of it: the point moves, its normal does not turn.
-            cp = _turn(cp, xc_s > hcol, h_f, ax_f, d_f)
+                nb_mid = (_turn(nb_mid[0], xm_sa > hl, h_l, ax_l, d_l),
+                          _turn(nb_mid[1], xm_sb > hr, h_r, ax_r, d_r), nb_mid[2])
+            # A seal can put the hinge inside a panel. The point and its
+            # normal use the same mask from the production chord fractions.
             panels = cc["panels"]
             row_n = torch.searchsorted(s_c, cc["panel_strip"])
+            cp_rot = h_f[row_n] + rod_rot(cp[panels] - h_f[row_n], ax_f[row_n], d_f[row_n])
+            cp = cp.index_copy(0, panels, cp_rot)
             n_bc = n_bc.index_copy(0, panels, rod_rot(n_bc[panels], ax_f[row_n], d_f[row_n]))
             # The wake starts at the deflected trailing edge.
             te_l = te_l.index_copy(0, s_c, h_l + rod_rot(te_l[s_c] - h_l, ax_l, d_l))
             te_r = te_r.index_copy(0, s_c, h_r + rod_rot(te_r[s_c] - h_r, ax_r, d_r))
             a_te, b_te = te_l[panel_strip], te_r[panel_strip]
-            # The legs of the panels ahead of the hinge run bound point ->
-            # hinge point of the strip edge -> deflected trailing edge, as
-            # in the production lattice (also at zero deflection).
-            row_f, col_f = torch.where(xb_s <= hcol)
-            p_f = s_c[row_f] * n_chord + col_f
-            a_k = a_te.index_copy(0, p_f, h_l[row_f])
-            b_k = b_te.index_copy(0, p_f, h_r[row_f])
-            kink_panel = torch.zeros(n_p, dtype=torch.bool, device=self.device)
-            kink_panel[p_f] = True
-            kink_geom = (a_k, b_k, kink_panel)
-            # The rule normal of a leg on the flap turns with its edge node
-            # (production: build_lattice). Aft panel: the whole legs (sets 0,
-            # 1); panel ahead of the hinge: the aft segments (sets 2, 3).
-            leg_turn = (xb_s > hcol, s_c, ax_l, d_l, ax_r, d_r)
+            # Each leg ahead of its own hinge has a bend on that edge.
+            hinge = torch.zeros((n_p, 2), dtype=torch.bool, device=self.device)
+
+            def _kinks(side, ends, aft, points):
+                row, col = torch.where(~aft)
+                idx = s_c[row] * n_chord + col
+                hinge[idx, side] = True
+                return ends.index_copy(0, idx, points[row])
+
+            a_k = _kinks(0, a_te, aft_l, h_l)
+            b_k = _kinks(1, b_te, aft_r, h_r)
+            kink_geom = (a_k, b_k, hinge.any(dim=1))
+            leg_turn = ((aft_l, ax_l, d_l), (aft_r, ax_r, d_r))
         chain_geom = None
         nxt_p = b.get("leg_next")
         if nxt_p is not None:
@@ -829,26 +844,25 @@ class TorchReference:
             a_md, b_md = nb_mid[0], nb_mid[1]
             if kink_geom is None:
                 a_k0, b_k0 = a_te, b_te
-                hinge = torch.zeros(n_p, dtype=torch.bool, device=self.device)
+                hinge = torch.zeros((n_p, 2), dtype=torch.bool, device=self.device)
             else:
-                a_k0, b_k0, hinge = kink_geom
+                a_k0, b_k0, _ = kink_geom
             no = torch.zeros(1, dtype=torch.bool, device=self.device)
-            hinge_next = torch.cat((hinge[1:], no))
+            hinge_next = torch.cat((hinge[1:], torch.zeros_like(hinge[:1])))
             on_chain = nxt_p | torch.cat((no, nxt_p[:-1]))
             # The last panel of a chain strip has a mean-surface node between
             # its bound point and the trailing edge (or the hinge point there).
             last_p = on_chain & ~nxt_p
-            at_hinge = hinge & (~hinge_next | last_p)
+            at_hinge = hinge & (~hinge_next | last_p[:, None])
             # At an edge shared with a strip of a different hinge (no hinge,
             # another hinge fraction, or a joined surface end) the hinge point
             # is not a node: the mean-surface node is (production: the
             # hinge_off edges of _leg_nodes).
             off = b.get("hinge_off_panel")
-            if off is None:
-                take_a = take_b = (on_chain & ~at_hinge)[:, None]
-            else:
-                take_a = (on_chain & ~(at_hinge & ~off[:, 0]))[:, None]
-                take_b = (on_chain & ~(at_hinge & ~off[:, 1]))[:, None]
+            if off is not None:
+                at_hinge = at_hinge & ~off
+            take_mid = on_chain[:, None] & ~at_hinge
+            take_a, take_b = take_mid[:, :1], take_mid[:, 1:]
             a_end = torch.where(nxt_p[:, None], a_nx, a_te)
             b_end = torch.where(nxt_p[:, None], b_nx, b_te)
             # A straight leg of a common node set has its node at the end of
@@ -858,7 +872,7 @@ class TorchReference:
             if straight is not None:
                 a_md = torch.where(straight[:, 0:1], a_end, a_md)
                 b_md = torch.where(straight[:, 1:2], b_end, b_md)
-            kink_geom = (torch.where(take_a, a_md, a_k0), torch.where(take_b, b_md, b_k0), hinge | on_chain)
+            kink_geom = (torch.where(take_a, a_md, a_k0), torch.where(take_b, b_md, b_k0), hinge.any(dim=1) | on_chain)
             chain_geom = (a_end, b_end, on_chain)
         cp_u = cp[b["unknown_panels"]]
         n_bc_u = n_bc[b["unknown_panels"]]
@@ -980,34 +994,44 @@ class TorchReference:
             # node, so the aft legs and the aft segments of the edge keep a
             # common line; two flap strips with the same hinge share it
             # (see adjoint._aft_line_ids).
-            row_a = torch.searchsorted(s_c, cc["panel_strip"])
-            ea = ea.index_copy(0, cc["panels"], cc["aft_edge"][row_a, 0])
-            eb = eb.index_copy(0, cc["panels"], cc["aft_edge"][row_a, 1])
+            edge_ids = []
+            for side, ids, aft in ((0, ea, aft_l), (1, eb, aft_r)):
+                aft_row, aft_col = torch.where(aft)
+                aft_panels = s_c[aft_row] * n_chord + aft_col
+                ids = ids.index_copy(0, aft_panels, cc["aft_edge"][aft_row, side])
+                edge_ids.append(ids)
+            ea, eb = edge_ids
             kink_panel = kink_geom[2]
             none = torch.full((n_p,), -1, dtype=torch.int64, device=self.device)
             row_k = torch.searchsorted(s_c, panel_strip.clamp_max(int(s_c.max())))
             row_k = torch.where(kink_panel, row_k, torch.zeros_like(row_k))
             eka = torch.where(kink_panel, cc["aft_edge"][row_k, 0], none)
             ekb = torch.where(kink_panel, cc["aft_edge"][row_k, 1], none)
-        if cd is not None:
-            # On a strip with mean-line camber offsets, the chordwise horseshoe
-            # legs curve along chord with the non-linear mean line. The legs of
-            # different panels on that edge do not share a common line, and only
-            # each panel's own leg contains its leg mid-point. Assign unique
-            # negative line ids to cambered panels so only each panel's own leg
-            # is masked on itself, matching the production near-field velocity.
-            c_mask = cd["camber_panel_mask"]
-            ea = torch.where(c_mask, -10 - 2 * pid, ea)
-            eb = torch.where(c_mask, -11 - 2 * pid, eb)
+        # A symmetric section has a mean line but no leg chain. Keep
+        # the common line of its straight legs, as in the production mesh.
         if chain_geom is not None:
-            # The aft segments of the chain legs (node to the next bound
-            # point) are curved like the forward ones: unique ids too.
-            if cc is None:
-                eka = torch.full((n_p,), -1, dtype=torch.int64, device=self.device)
-                ekb = eka.clone()
             on_chain = chain_geom[2]
-            eka = torch.where(on_chain, -(10 + 2 * n_p) - 2 * pid, eka)
-            ekb = torch.where(on_chain, -(11 + 2 * n_p) - 2 * pid, ekb)
+            if cc is not None:
+                # A hinge can split the two sides of an edge. Keep a
+                # separate id for each forward and aft chain segment.
+                ea = torch.where(on_chain, -10 - 2 * pid, ea)
+                eb = torch.where(on_chain, -11 - 2 * pid, eb)
+                eka = torch.where(on_chain, -(10 + 2 * n_p) - 2 * pid, eka)
+                ekb = torch.where(on_chain, -(11 + 2 * n_p) - 2 * pid, ekb)
+            else:
+                # Without hinges, adjacent strips share both segments at
+                # each chord station of their common edge. A segment induces
+                # zero velocity at its own midpoint for every node motion.
+                # Mask both copies there to avoid cancellation of large
+                # partials in float32 (see _horseshoe). Keep the forward
+                # and aft segments distinct, also at the last panel.
+                station = pid % n_chord
+                left = -10 - 2 * (ea * n_chord + station)
+                right = -10 - 2 * (eb * n_chord + station)
+                ea = torch.where(on_chain, left, ea)
+                eb = torch.where(on_chain, right, eb)
+                eka = torch.where(on_chain, left - 1, -1)
+                ekb = torch.where(on_chain, right - 1, -1)
         edge_l_panel, edge_r_panel = ea, eb
         src_kink = None
         if kink_geom is not None:
@@ -1040,6 +1064,14 @@ class TorchReference:
 
         # --- system matrix and right-hand side -------------------------------
         alpha_u_nl = None
+        if b["collocation"] == "llt":
+            # The receiver moves with the strip. Remove the two-dimensional
+            # downwash once per unknown, also with a mirror or a ground image.
+            sou = b["strip_of_unknown"]
+            aft = b["llt_own"][:, None] < 0
+            p34 = cp_u + 0.5 * chord[sou, None] * cdir[sou]
+            cp_u = torch.where(aft, p34, cp_u)
+            correction = aft * normal[sou] / (math.pi * chord[sou, None])
         if b["collocation"] == "vlm":
             if mach_active:
                 P_s = _to_s(cp_u)
@@ -1051,6 +1083,24 @@ class TorchReference:
                 A = self._normal_matrix(cp_u, n_bc_u, s_a, s_b, s_ate, s_bte, s_wd,
                                         rc2_src, s_group, s_sign, s_col, n_u,
                                         tg_group, tg_rc)
+            if b["fixed_control_points"]:
+                from ventorum.aero.section_slope import correction_rows
+
+                # Differentiate the section solve even at zero feedback.
+                # Each independent row acts on its own strip only. The
+                # mirror and ground images already contribute to A.
+                if mach_active:
+                    # Stretched section with the incompressible target, as in
+                    # ventorum.solvers.core.assemble_vlm.
+                    from ventorum.aero.section_slope import stretched_rows
+
+                    rows = stretched_rows(a, bv, cp, n_bc, frac, chord, cdir, normal, a0, torch, _to_s, _n_eff,
+                                          torch.stack((beta_pg * beta_pg, one_pg, one_pg)))
+                else:
+                    rows = correction_rows(a, bv, cp, n_bc, frac, chord, cdir, normal, a0, torch)
+                delta = rows.reshape(-1)[b["unknown_panels"]]
+                columns = col.reshape(n_s, n_chord)[b["strip_of_unknown"]]
+                A = A.scatter_add(1, columns, delta[:, None].expand_as(columns))
             rhs = -V * (n_bc_u * d).sum(-1)
             with torch.no_grad():
                 rhs_terms = torch.abs(V) * (torch.abs(n_bc_u) * torch.abs(d)).sum(-1)
@@ -1062,7 +1112,7 @@ class TorchReference:
         elif b.get("solver") == "nonlinear":
             rhs_terms = None
             A, rhs, alpha_u_nl = self._nonlinear_system(
-                t, g_unknown, d, V, cp_u, dl, area, normal, cdir, chord, a0, aL0, shift_strip,
+                t, g_unknown, d, V, cp_u, p34, correction, dl, area, normal, cdir, a0, aL0, shift_strip,
                 s_a, s_b, s_ate, s_bte, s_wd, rc2_src, s_group, s_sign, s_col, n_u,
                 tg_group, tg_rc, h, _onset if rated else None)
         else:
@@ -1071,24 +1121,21 @@ class TorchReference:
             a0_u = a0[b["strip_of_unknown"]]
             aL0_u = aL0[b["strip_of_unknown"]]
             normal_u = normal[b["strip_of_unknown"]]
-            # The collocation point of a lifting-line strip lies on its own
-            # bound segment.
             if self._vjp_backend() is not None:
                 # Compiled kernels: the normal component per source, added
                 # per unknown (equal to the tensor path to round-off).
                 a_ind = self._normal_matrix(cp_u, normal_u, s_a, s_b, s_ate, s_bte, s_wd,
                                             rc2_src, s_group, s_sign, s_col, n_u,
-                                            tg_group, tg_rc, own=b["unknown_panels"])
+                                            tg_group, tg_rc, own=b["llt_own"])
             else:
                 Vt = self._tensor_unknowns(cp_u, s_a, s_b, s_ate, s_bte, s_wd,
                                            rc2_src, s_group, s_sign, s_col, n_u,
-                                           tg_group, tg_rc, own=b["unknown_panels"])
+                                           tg_group, tg_rc, own=b["llt_own"])
                 a_ind = torch.einsum("ijk,ik->ij", Vt, normal_u)
+            a_ind = a_ind + torch.diag((correction * normal_u).sum(-1))
             if rated:
                 # Local onset at the three-quarter chord of each strip, at
                 # the span fraction of the control point (as llt_onset).
-                sou = b["strip_of_unknown"]
-                p34 = cp_u + 0.5 * chord[sou][:, None] * cdir[sou]
                 onset_u = _onset(p34)
                 speed = torch.linalg.norm(onset_u, dim=1)
                 unit = onset_u / speed[:, None]
@@ -1106,6 +1153,13 @@ class TorchReference:
                 with torch.no_grad():
                     rhs_terms = torch.abs(V) * ((torch.abs(normal_u) * torch.abs(d)).sum(-1)
                                                 + torch.abs(aL0_u))
+
+        # Store the uncancelled terms also when the check skips the loads.
+        # The nonlinear system stores its terms in _nonlinear_system.
+        if rhs_terms is not None:
+            b["_rhs_terms"] = rhs_terms.detach()
+        if system_only:
+            return {}, A, rhs
 
         # --- near-field loads ------------------------------------------------
         f_frac = b["cp_frac_panel"]
@@ -1182,23 +1236,17 @@ class TorchReference:
             strip_normal = normal[panel_strip]
             leg_normal = torch.cat([strip_normal] * n_sets, dim=0) * b["leg_keep_normal"][:, None]
             if leg_turn is not None and n_sets == 4:
-                aft_m, s_t, axl, dl_, axr, dr_ = leg_turn
-                # Production (build_lattice): the forward segments of the
-                # aft panels turn; the aft segments turn where the first
-                # node is the hinge point or aft of it (aft panels on a
-                # chain, and panels ahead of the hinge except those on a
-                # chain whose next panel is ahead of the hinge too).
-                fwd_m, aft_s = aft_m, ~aft_m
-                if nxt_p is not None:
-                    # Every panel of a chain strip has a mean-surface node.
-                    chain_m = chain_geom[2].reshape(-1, n_chord)[s_t]
-                    ahead_next = torch.cat((~aft_m[:, 1:], torch.zeros_like(aft_m[:, :1])), dim=1)
-                    aft_s = (aft_m & chain_m) | (~aft_m & ~(chain_m & ahead_next))
-                for mask, sets in ((fwd_m, (0, 1)), (aft_s, (2, 3))):
-                    row, col = torch.where(mask)
-                    idx = s_t[row] * n_chord + col
-                    for k, ax, da in ((sets[0], axl, dl_), (sets[1], axr, dr_)):
-                        rows = k * n_p + idx
+                # On a chain the aft segment ends at the next bound
+                # point or the trailing edge. Match build_lattice on each side.
+                chain_m = None if chain_geom is None else chain_geom[2].reshape(-1, n_chord)[s_c]
+                for side, (forward, ax, da) in enumerate(leg_turn):
+                    aft = ~forward
+                    if chain_m is not None:
+                        next_aft = torch.cat((forward[:, 1:], torch.ones_like(forward[:, :1])), dim=1)
+                        aft = torch.where(chain_m, next_aft, aft)
+                    for k, mask in ((side, forward), (side + 2, aft)):
+                        row, col = torch.where(mask)
+                        rows = k * n_p + s_c[row] * n_chord + col
                         leg_normal = leg_normal.index_copy(0, rows, rod_rot(leg_normal[rows], ax[row], da[row]))
             leg_tgt_group = torch.cat([tgt_group_panel] * n_sets, dim=0)
             leg_tgt_rc = torch.cat([tgt_rc_panel] * n_sets, dim=0)
@@ -1296,7 +1344,8 @@ class TorchReference:
                 # three-quarter chord of the strip mid-point.
                 p34s = qc_mid + 0.5 * chord[:, None] * cdir
                 slope = -(normal * torch.linalg.cross(omega.expand_as(cdir), cdir)).sum(-1)
-                cm_s = cm_s - (math.pi / 8.0) * slope * chord / torch.linalg.norm(_onset(p34s), dim=1)
+                speed34 = torch.linalg.norm(_onset(p34s), dim=1)
+                cm_s = cm_s - (math.pi / 8.0) * slope * chord / (beta_pg * speed34 if mach_active else speed34)
             d_loc = u_qc / speed_qc[:, None]
             q_loc = 0.5 * rho * speed_qc * speed_qc
         else:
@@ -1333,22 +1382,18 @@ class TorchReference:
                    "Cl": coef[0], "Cm": coef[1], "Cn": coef[2],
                    "strip_force": f_strip, "section_cl": cl_strip}
         _ = alpha_geom, alpha_eff, w_n
-        # Magnitude of the terms of each right-hand-side row before they
-        # cancel (no graph), for the backward error of the residual check
-        # (ventorum.sensitivity.adjoint._backward_error). The nonlinear
-        # lifting line sets it in _nonlinear_system.
-        if rhs_terms is not None:
-            b["_rhs_terms"] = rhs_terms.detach()
         return outputs, A, rhs
 
     def _strips(self, t: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
-                                        torch.Tensor | None, torch.Tensor | None]:
-        """Return (le_l, le_r, te_l, te_r, V_all, N_cp) of all strips from the node inputs.
+                                        torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        """Return the strip edges and camber data from the node inputs.
 
         With mean lines, ``V_all`` holds the chord times the unit offset
         normal of each edge node [m], shape (n_edges, 3), and ``N_cp`` the
         unit offset normal at the control point of each strip, shape
-        (n_strips, 3); both are None without mean lines.
+        (n_strips, 3). At a joint, weight the edge vectors for each
+        profile. Return the blended control-point heights [chord units]
+        separately. The boundary slope still uses the unit normal.
         """
         b = self.b
         le_parts, te_parts = [], []
@@ -1380,33 +1425,51 @@ class TorchReference:
         idx = b["strip_edges"]
         V_all = None
         N_cp = None
-        if b.get("camber_data") is not None:
+        cd = t.get("camber_data", b.get("camber_data"))
+        z_cp = None
+        if cd is not None:
             # Mean-line offset directions of the edge nodes and of the
             # control points from one span field with a blend at the folds
             # (production: geometry.lattice.camber_span_field).
-            from ventorum.geometry.lattice import camber_span_field
+            from ventorum.geometry.lattice import _joint_camber_factors, camber_span_field
 
             frac_parts, start = [], 0
             for fle in le_parts:
                 frac_parts.append(b["frac"][start:start + fle.shape[0] - 1])
                 start += fle.shape[0] - 1
-            s_node, s_cp, _ = camber_span_field(_TorchOps, le_parts, te_parts, frac_parts,
-                                                b.get("camber_folds") or [])
-            V_parts, N_parts = [], []
-            for fle, fte, sn, sc, fr in zip(le_parts, te_parts, s_node, s_cp, frac_parts):
+            folds = b.get("camber_folds") or []
+            s_node, s_cp, _ = camber_span_field(_TorchOps, le_parts, te_parts, frac_parts, folds)
+            V_parts, N_parts, V_targets = [], [], []
+            z_cp = cd["z_c"]
+            if any("joint_height" in f for f in folds):
+                z_cp = z_cp.clone()
+            start = 0
+            for si, (fle, fte, sn, sc, fr) in enumerate(zip(le_parts, te_parts, s_node, s_cp, frac_parts)):
                 edge_vec = fte - fle
                 edge_c = torch.linalg.norm(edge_vec, dim=1)
                 edge_dir = edge_vec / torch.clamp_min(edge_c[:, None], 1e-300)
                 normal = torch.linalg.cross(edge_dir, sn)
                 normal = normal / torch.clamp_min(torch.linalg.norm(normal, dim=1, keepdim=True), 1e-300)
+                targets = []
+                factors = _joint_camber_factors(_TorchOps, fle, fte, fr,
+                                                [f for f in folds if f["surface"] == si], targets)
+                if factors is not None:
+                    strips = slice(start, start + len(fr))
+                    height = cd["z_c"][strips] * factors[1][:, None]
+                    for k, (_, be, bc) in enumerate(targets):
+                        V_targets.append((edge_c * be)[:, None] * normal)
+                        height = height + bc[:, None] * cd["z_target"][si][k]
+                    z_cp[strips] = height
+                    edge_c = edge_c * factors[0]
+                start += len(fr)
                 V_parts.append(edge_c[:, None] * normal)
                 cp_vec = (1.0 - fr[:, None]) * edge_vec[:-1] + fr[:, None] * edge_vec[1:]
                 cp_dir = cp_vec / torch.clamp_min(torch.linalg.norm(cp_vec, dim=1, keepdim=True), 1e-300)
                 n_cp = torch.linalg.cross(cp_dir, sc)
                 N_parts.append(n_cp / torch.clamp_min(torch.linalg.norm(n_cp, dim=1, keepdim=True), 1e-300))
-            V_all = torch.cat(V_parts, dim=0)
+            V_all = torch.cat(V_parts + V_targets, dim=0)
             N_cp = torch.cat(N_parts, dim=0)
-        return edge_le[idx[:, 0]], edge_le[idx[:, 1]], edge_te[idx[:, 0]], edge_te[idx[:, 1]], V_all, N_cp
+        return edge_le[idx[:, 0]], edge_le[idx[:, 1]], edge_te[idx[:, 0]], edge_te[idx[:, 1]], V_all, N_cp, z_cp
 
     def _control_increments(self, t: dict) -> torch.Tensor | None:
         """Return the deflection changes [rad] per control name, or None without controls."""
@@ -1480,8 +1543,8 @@ class TorchReference:
         return cl, slope
 
     def _nonlinear_system(self, t: dict, g_unknown: torch.Tensor, d: torch.Tensor, V: torch.Tensor,
-                          cp_u: torch.Tensor, dl: torch.Tensor, area: torch.Tensor,
-                          normal: torch.Tensor, cdir: torch.Tensor, chord: torch.Tensor,
+                          cp_u: torch.Tensor, p34: torch.Tensor, correction: torch.Tensor,
+                          dl: torch.Tensor, area: torch.Tensor, normal: torch.Tensor, cdir: torch.Tensor,
                           a0: torch.Tensor, aL0: torch.Tensor, shift: torch.Tensor | None,
                           s_a: torch.Tensor, s_b: torch.Tensor, s_ate: torch.Tensor,
                           s_bte: torch.Tensor, s_wd: torch.Tensor, rc2_src: torch.Tensor,
@@ -1495,7 +1558,9 @@ class TorchReference:
         with ``W_i = U_i + sum_j v_ij G_j`` at the control point,
         ``alpha_i = atan2(W_i . n_i, W_i . a_i)`` and ``s_i = |U_i|^2 dA_i``
         (``U_i`` the free stream, or the local onset at the three-quarter
-        chord with body rates). ``J = dR/dG`` is the Newton Jacobian of the
+        chord with body rates). At the three-quarter-chord receiver [m],
+        ``v_ii`` includes the section velocity correction [1/m].
+        ``J = dR/dG`` is the Newton Jacobian of the
         production solve, without a graph. The second value is
         ``J G - R``, so that ``J G - (J G - R) = R`` carries the graph of the
         residual in the inputs, and ``solve(J, J G - R)`` is the Newton step.
@@ -1508,7 +1573,6 @@ class TorchReference:
         normal_u = normal[sou]
         cdir_u = cdir[sou]
         if onset is not None:
-            p34 = cp_u + 0.5 * chord[sou][:, None] * cdir_u
             u_on = onset(p34)  # type: ignore[operator]
             scale = (u_on * u_on).sum(-1) * area_u
         else:
@@ -1517,8 +1581,8 @@ class TorchReference:
         g_panel = g_unknown[b["panel_column_full"]]
         g_src = g_panel * s_sign if h is None else torch.cat((g_panel, g_panel), dim=0) * s_sign
         v_u = self._induced(cp_u, s_a, s_b, s_ate, s_bte, s_wd, rc2_src, s_group, g_src,
-                            tg_group, tg_rc, own=b["unknown_panels"])
-        W = u_on + v_u
+                            tg_group, tg_rc, own=b["llt_own"])
+        W = u_on + v_u + correction * g_unknown[:, None]
         wx = torch.linalg.cross(W, dl_u)
         wxn = torch.linalg.norm(wx, dim=1)
         wn = (W * normal_u).sum(-1)
@@ -1531,7 +1595,8 @@ class TorchReference:
                                        s_bte.detach(), s_wd.detach(), rc2_src.detach(), s_group,
                                        s_sign, s_col, n_u, tg_group,
                                        None if tg_rc is None else tg_rc.detach(),
-                                       own=b["unknown_panels"])
+                                       own=b["llt_own"])
+            Vt.diagonal(dim1=0, dim2=1).add_(correction.T)
             g_d = g_unknown.detach()
             wxd, wxnd, wnd, wad = wx.detach(), wxn.detach(), wn.detach(), wa.detach()
             u = wxd / torch.clamp_min(wxnd, 1e-300)[:, None]
@@ -1834,8 +1899,21 @@ class TorchReference:
         g_vort = torch.cat((sg, -sg), dim=0)
         groups = self.b["strip_groups"]
         src_group = torch.cat((groups, groups), dim=0)
-        rc = 0.01 * width
-        rc_vort = torch.cat((rc, rc), dim=0)
+        from ventorum.geometry.lattice import CORE_RADIUS_FRACTION
+
+        end_width = torch.cat((width, width))
+        node = self.b["wake_nodes"]
+        if node is not None:
+            # A symmetric pair of widths [m] can differ by round-off.
+            # Split the derivative at such a tie as in a central difference.
+            initial = torch.full_like(end_width, torch.inf)
+            minimum = initial.scatter_reduce(0, node, end_width.detach(), reduce="amin")[node]
+            tied = end_width <= minimum + 16 * torch.finfo(width.dtype).eps * width.max()
+            # Remove only the rounding offset. The derivative of each
+            # input stays one before the minimum distributes the weights.
+            roundoff = torch.where(tied, end_width.detach() - minimum, 0.0)
+            end_width = initial.scatter_reduce(0, node, end_width - roundoff, reduce="amin")[node]
+        rc_vort = CORE_RADIUS_FRACTION * end_width
         if normal_g is not None:
             def _refl(p: torch.Tensor) -> torch.Tensor:
                 hh = p @ normal_g - offset

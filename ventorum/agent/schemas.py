@@ -42,13 +42,14 @@ from ventorum.core.datatypes import (
     LiftingSurface,
     NodeDisplacements,
     SolverSettings,
+    TabulatedAirfoil,
     WingSection,
 )
-from ventorum.core.constants import RHO_SL
+from ventorum.core.constants import MACH_LIMIT_INCOMPRESSIBLE, MACH_LIMIT_REFUSED, RHO_SL
 # The tool input does not agree with the schema: the package input error,
 # re-exported here so that the agent name stays valid.
 from ventorum.core.errors import InputError  # noqa: F401
-from ventorum.utils.validation import MIN_AREA_M2, MIN_CHORD_M, MIN_SPAN_M, MIN_SPEED_M_S
+from ventorum.utils.validation import MIN_AREA_M2, MIN_CHORD_M, MIN_SPAN_M, MIN_SPEED_M_S, validate_airfoil
 
 
 # Largest mesh that a tool solves: spanwise strips of all surfaces (both halves) x chordwise panels.
@@ -119,7 +120,10 @@ AIRFOIL_PROPS: dict[str, dict[str, Any]] = {
 MAX_AIRFOIL_PANELS = 1000
 #: Largest number of 2D solves (angles x flaps x heights) of one polar call.
 MAX_AIRFOIL_SOLVES = 61
-#: Largest number of viscous iterations per angle [-].
+#: Dense LU work units for 61 angles at 160 panels with the default
+#: iteration limits and continuation across the full angle range.
+MAX_AIRFOIL_CALL_WORK = 5.0e12
+#: Iterations per Newton solve for Ventorum-2D or per angle for XFOIL [-].
 MAX_AIRFOIL_ITER = 200
 #: Smallest and largest height above the ground in chords [-].
 MIN_AIRFOIL_H_C = 0.05
@@ -183,6 +187,12 @@ AIRFOIL_POLAR_PROPS: dict[str, dict[str, Any]] = {
     "flap": _FLAP_PROP,
     "h_c": _num("Height of the quarter chord above the ground, in chords [-]. Omit for free air. "
                 "Only source 'ventorum2d'.", minimum=MIN_AIRFOIL_H_C, maximum=MAX_AIRFOIL_H_C),
+    "base_drag": {
+        "type": "boolean",
+        "default": False,
+        "description": "Add the base pressure loss of a blunt trailing edge to Cd and transfer the "
+                       "force to the moment reference point. Only source 'ventorum2d'.",
+    },
     "source": {
         "type": "string",
         "enum": ["ventorum2d", "xfoil"],
@@ -191,15 +201,17 @@ AIRFOIL_POLAR_PROPS: dict[str, dict[str, Any]] = {
     },
     "n_panels": _int("Panel count [-]. Default 160.", minimum=10, maximum=MAX_AIRFOIL_PANELS),
     "ncrit": _num("Critical amplification exponent of free transition [-]. Default 9.", minimum=1.0, maximum=20.0),
-    "xtr_top": _num("Forced transition on the upper surface, fraction of the chord [-]. Default 1 (free).",
+    "xtr_top": _num("Upper trip x/c [-] as a fraction of the section chord, independent of chord_ref. Default 1 (free).",
                     minimum=0.0, maximum=1.0),
-    "xtr_bottom": _num("Forced transition on the lower surface, fraction of the chord [-]. Default 1 (free).",
+    "xtr_bottom": _num("Lower trip x/c [-] as a fraction of the section chord, independent of chord_ref. Default 1 (free).",
                        minimum=0.0, maximum=1.0),
-    "max_iter": _int("Viscous iterations per angle [-]. Default 50 (ventorum2d) or 100 (xfoil).",
+    "max_iter": _int("Iterations per Newton solve [-] for ventorum2d (default 50). One angle can require several "
+                     "solves. For xfoil, viscous iterations per angle (default 100).",
                      minimum=1, maximum=MAX_AIRFOIL_ITER),
     "chord_ref": _num("Reference chord of the coefficients and of the Reynolds number, in chords of the "
                       "section [-]. Default: the chord of the section (with a flap, the chord before the "
-                      "deflection). Only source 'ventorum2d'.",
+                      "deflection). The wake stays one section chord long. Input and output transition positions "
+                      "use the section chord. Only source 'ventorum2d'.",
                       minimum=MIN_AIRFOIL_CHORD_REF, maximum=MAX_AIRFOIL_CHORD_REF),
     "moment_ref": {
         "type": "array",
@@ -214,6 +226,11 @@ AIRFOIL_POLAR_PROPS: dict[str, dict[str, Any]] = {
 }
 
 
+_SHAPE_DESCRIPTION = (
+    "Give a NACA designation (for example '2412'), coordinate text in Selig or Lednicer format "
+    f"(up to {MAX_AIRFOIL_INPUT_POINTS} points), or a file path with an extension (for example 'wing.dat'). "
+)
+
 SECTION_PROPS: dict[str, dict[str, Any]] = {
     "y_frac": _num("Span station as a fraction of the semi-span: 0 = root, 1 = tip.", minimum=0, maximum=1),
     "chord_m": _num("Local chord [m].", exclusiveMinimum=0),
@@ -225,8 +242,7 @@ SECTION_PROPS: dict[str, dict[str, Any]] = {
                    "Default: from dihedral_deg. If set, the semi-span is the projected (y) span."),
     "airfoil": {"type": "object", "properties": AIRFOIL_PROPS, "additionalProperties": False,
                 "description": "Linear airfoil model of this section. Default: the surface airfoil."},
-    "shape": {"type": "string",
-              "description": "Airfoil section shape (e.g. NACA designation '0012' or '2412'). Default: NACA 0012."},
+    "shape": {**_SECTION_PROP, "description": _SHAPE_DESCRIPTION + "Default is the surface shape."},
 }
 
 CONTROL_PROPS: dict[str, dict[str, Any]] = {
@@ -237,7 +253,7 @@ CONTROL_PROPS: dict[str, dict[str, Any]] = {
                       "Default 0.", minimum=0, maximum=1),
     "eta_end": _num("End of the control as a fraction of the semi-span [-]: 0 = root, 1 = tip. "
                     "Default 1.", minimum=0, maximum=1),
-    "hinge_x_c": {"type": "number", "exclusiveMinimum": 0, "maximum": 1,
+    "hinge_x_c": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1,
                   "description": "Hinge position as a fraction of the local chord from the leading edge [-]. "
                                  "Default 0.75. Must be larger than 0 and smaller than 1."},
     "deflection_deg": _num("Deflection [deg]. Positive = right-hand rotation about the hinge axis "
@@ -330,9 +346,9 @@ SURFACE_PROPS: dict[str, dict[str, Any]] = {
                        "equal the number of strip edges of the defining half for the solver and settings "
                        "of the call; use ventorum_undeformed_nodes to get them.",
     },
-    "shape": {"type": "string",
-              "description": "Airfoil section shape for all sections of this surface (e.g. '0012' or '2412'). "
-                             "Default: NACA 0012."},
+    "shape": {**_SECTION_PROP,
+              "description": _SHAPE_DESCRIPTION + "Applies to all sections unless overridden. "
+                             "The panel solver defaults to NACA 0012."},
 }
 
 AIRCRAFT_PROPS: dict[str, dict[str, Any]] = {
@@ -350,6 +366,10 @@ AIRCRAFT_PROPS: dict[str, dict[str, Any]] = {
 
 CONDITION_PROPS: dict[str, dict[str, Any]] = {
     "V_inf_m_s": _num("Free-stream speed [m/s]. Default 50.", minimum=MIN_SPEED_M_S, maximum=340),
+    "mach": _num("Optional Mach number [-]. Omit for incompressible flow. Free-air VLM applies the "
+                 "Prandtl-Glauert compressibility correction. Trust is UNRELIABLE above Mach "
+                 f"{MACH_LIMIT_INCOMPRESSIBLE}; refused from {MACH_LIMIT_REFUSED}. "
+                 "Other methods keep their Python limits.", minimum=0, exclusiveMaximum=1),
     "alpha_deg": _num("Angle of attack [deg]. Default 5.", minimum=-30, maximum=30),
     "beta_deg": _num("Sideslip [deg], positive = wind from the right. Default 0.", minimum=-30, maximum=30),
     "rho_kg_m3": _num("Air density [kg/m^3]. Default 1.225 (RHO_SL). Do not combine with altitude_m.",
@@ -364,7 +384,17 @@ SETTINGS_PROPS: dict[str, dict[str, Any]] = {
     "solver": {"type": "string", "enum": ["auto", "vlm", "linear", "nonlinear", "fourier"],
                "description": "Solver. 'auto' (default) = vortex-lattice method (vlm). 'linear' and "
                               "'nonlinear' are lifting-line methods; 'fourier' is the classical series "
-                              "(unswept planar wing, no ground effect)."},
+                              "(unswept planar wing, no ground effect). Use ventorum_panel_analysis "
+                              "for the 3D panel method."},
+    "spacing": {
+        "type": "string", "default": "auto",
+        "enum": ["auto", "cosine", "full-cosine", "full_cosine", "both",
+                 "half-cosine", "half_cosine", "tip", "tip-clustered",
+                 "root", "root-cosine", "root_cosine", "root-clustered",
+                 "uniform", "power", "stretched"],
+        "description": "Spanwise panel spacing. 'auto' selects the spacing for the method and surface. "
+                       "The 'fourier' solver has no spanwise panels and ignores this value.",
+    },
     "n_panels": _int("Spanwise panels per semi-span. Default 80. " + _MESH_LIMIT_TXT, minimum=4, maximum=400),
     "n_chord": _int("Chordwise panels of the vortex-lattice method. Default: automatic (4 in free air, "
                     "more near the ground; the tool reduces the automatic value if the mesh is larger "
@@ -372,11 +402,25 @@ SETTINGS_PROPS: dict[str, dict[str, Any]] = {
     "wake_alignment": {"type": "string", "enum": ["freestream", "body"],
                        "description": "Wake direction. 'freestream' (default) or 'body' (as in AVL; not "
                                       "allowed in ground effect)."},
+    "fixed_control_points": {"type": "boolean", "default": False,
+                             "description": "Use a strip incidence correction for the section lift slope "
+                                            "in multi-row VLM. Keep the control points at three quarters "
+                                            "of each panel. Ground images can make this model singular."},
+    "section_point": {"type": "string", "enum": ["weissinger", "quarter_chord", "auto"],
+                      "default": "weissinger",
+                      "description": "Section point of the numerical lifting lines. Give it only with "
+                                     "solver 'linear' or 'nonlinear'. 'weissinger' (default) uses the "
+                                     "three-quarter chord on every surface. 'quarter_chord' uses the "
+                                     "classical Phillips and Snyder line, which drifts with the strip "
+                                     "count on a swept wing. 'auto' uses Weissinger points only on a "
+                                     "surface with more than 1 deg of quarter-chord sweep; the result can "
+                                     "step at 1 deg."},
     "report_condition": {"type": "boolean", "default": False,
                          "description": "Estimate the 1-norm condition number of the system matrix (LAPACK "
                                         "estimate, a lower bound within about 3x). Default false. Only the "
                                         "vortex-lattice and linear lifting-line solves on the CPU give it; "
-                                        "other solvers and the GPU give null. Above 1e10 the trust gets a "
+                                        "other solvers and the GPU give null with condition_number_reason. "
+                                        "Above 1e10 the trust gets a "
                                         "warning (about 10 of the 16 float64 digits can be lost). "
                                         "ventorum_wing_analysis gives it in metrics.condition_number, "
                                         "ventorum_polar_sweep in each row of polar_table and as "
@@ -456,7 +500,6 @@ _HINTS = {
     "method": "use solver in settings",
     "cg": "use x_cg_m (stability tool) or aircraft.ref_point_m",
     "cg_m": "use x_cg_m (stability tool) or aircraft.ref_point_m",
-    "mach": "Mach number is not an input (incompressible flow); give V_inf_m_s",
     "wings": "use the 'aircraft' argument with 'surfaces'",
     "components": "use the 'aircraft' argument with 'surfaces'",
     "parts": "use the 'aircraft' argument with 'surfaces'",
@@ -537,6 +580,8 @@ def _container_from_where(where: str) -> str:
 
 def _get_placement_hint(key: str, where: str, tool: str | None = None) -> str | None:
     tool_name = tool or _ACTIVE_TOOL.get()
+    if key == "mach" and tool_name == "ventorum_ground_effect":
+        return "analyze_ground_effect has no Mach input; this tool models incompressible ground effect"
     key_map = _get_tool_key_map(tool_name)
     if not key_map or key not in key_map:
         return None
@@ -798,6 +843,28 @@ def _parse_node_displacements(val: Any, where: str) -> NodeDisplacements:
     return NodeDisplacements(le=np.array(le, dtype=float), te=np.array(te, dtype=float), eta=eta)
 
 
+def _parse_shape(value: Any, where: str) -> Any:
+    """Parse and check coordinate text [chord units].
+
+    Keep designations and file paths for the solver. Check the outline of
+    coordinate text here, so that each solver refuses a bad outline with
+    the same message, which names the field.
+    """
+    text = string(value, where)
+    if len(text) > MAX_AIRFOIL_TEXT_CHARS:
+        raise InputError(f"'{where}' exceeds the limit of {MAX_AIRFOIL_TEXT_CHARS} characters.")
+    if "\n" not in text and "\r" not in text:
+        return text
+    from ventorum.agent.tools import _parse_section
+
+    try:
+        shape = _parse_section(text)
+        shape.validate()
+    except ValueError as exc:
+        raise InputError(f"'{where}': {exc}") from exc
+    return shape
+
+
 def parse_surface(spec: Any, where: str = "wing", index: int = 0) -> list[LiftingSurface]:
     """Build one surface (two if ``mirror`` is true) from a strict surface object.
 
@@ -826,7 +893,7 @@ def parse_surface(spec: Any, where: str = "wing", index: int = 0) -> list[Liftin
         semi_span = _num_key(d, "semi_span_m", SURFACE_PROPS, where)
 
     default_af = parse_airfoil(d["airfoil"], f"{where}.airfoil") if "airfoil" in d else LinearAirfoil()
-    default_shape = string(d["shape"], f"{where}.shape") if "shape" in d else None
+    default_shape = _parse_shape(d["shape"], f"{where}.shape") if "shape" in d else None
 
     # Chords and twist
     has_const = "chord_m" in d
@@ -912,7 +979,7 @@ def _parse_sections(val: Any, where: str, default_af: LinearAirfoil, default_sha
                 raise InputError(f"{w}: '{req}' is required.")
         x_le = _num_key(d, "x_le_m", SECTION_PROPS, w)
         z_le = _num_key(d, "z_le_m", SECTION_PROPS, w)
-        shape = string(d["shape"], f"{w}.shape") if "shape" in d else default_shape
+        shape = _parse_shape(d["shape"], f"{w}.shape") if "shape" in d else default_shape
         out.append(WingSection(
             y_frac=_num_key(d, "y_frac", SECTION_PROPS, w),
             chord=_num_key(d, "chord_m", SECTION_PROPS, w),
@@ -1012,16 +1079,23 @@ def isa_density(altitude_m: float) -> float:
     return RHO_SL * (1.0 - 2.25577e-5 * altitude_m) ** 4.25588
 
 
-def parse_condition(spec: Any, *, allow: tuple[str, ...] | None = None,
+def parse_condition(spec: Any, *, allow: tuple[str, ...] | None = None, allow_mach: bool = True,
                     where: str = "flight_condition") -> dict[str, Any]:
     """Parse a strict flight-condition object.
 
     Returns a dict with ``V_inf_m_s``, ``alpha_deg``, ``beta_deg``,
-    ``rho_kg_m3``, ``density_source`` and ``h_m`` (None in free air).
+    ``rho_kg_m3``, ``density_source``, ``mach`` and ``h_m`` (None in free air).
     *allow* limits the keys (for example a polar sweep does not take
     ``alpha_deg``).
+    Set *allow_mach* to False for the 3D panel tools, which have no
+    compressibility correction.
     """
     props = CONDITION_PROPS if allow is None else {k: v for k, v in CONDITION_PROPS.items() if k in allow}
+    if not allow_mach:
+        props = {k: v for k, v in props.items() if k != "mach"}
+        if isinstance(spec, dict) and "mach" in spec:
+            raise InputError(f"{where}.mach is not an input for the 3D panel tools: "
+                             "the Python 3D panel method has no Prandtl-Glauert correction.")
     d = check_keys({} if spec is None else spec, props, where)
     if "rho_kg_m3" in d and "altitude_m" in d:
         raise InputError(f"{where}: give 'rho_kg_m3' or 'altitude_m', not both.")
@@ -1030,6 +1104,7 @@ def parse_condition(spec: Any, *, allow: tuple[str, ...] | None = None,
         "alpha_deg": _num_key(d, "alpha_deg", CONDITION_PROPS, where, 5.0),
         "beta_deg": _num_key(d, "beta_deg", CONDITION_PROPS, where, 0.0),
         "h_m": _num_key(d, "h_m", CONDITION_PROPS, where, None),
+        "mach": number(d["mach"], f"{where}.mach") if "mach" in d else None,
     }
     if "altitude_m" in d:
         alt = _num_key(d, "altitude_m", CONDITION_PROPS, where)
@@ -1047,7 +1122,7 @@ def make_flight_condition(c: dict[str, Any], alpha_deg: float | None = None,
     a = c["alpha_deg"] if alpha_deg is None else alpha_deg
     b = c["beta_deg"] if beta_deg is None else beta_deg
     return FlightCondition(V_inf=c["V_inf_m_s"], alpha=float(np.radians(a)), beta=float(np.radians(b)),
-                           rho=c["rho_kg_m3"], h=c["h_m"])
+                           rho=c["rho_kg_m3"], h=c["h_m"], mach=c.get("mach"))
 
 
 def build_flight_condition_from_spec(spec: Any) -> FlightCondition:
@@ -1055,14 +1130,41 @@ def build_flight_condition_from_spec(spec: Any) -> FlightCondition:
     return make_flight_condition(parse_condition(spec))
 
 
+def parse_spacing(value: Any, where: str = "settings") -> str:
+    """Check the spanwise spacing name and its aliases as in the Python solver."""
+    key = f"{where}.spacing"
+    return string(value.lower() if isinstance(value, str) else value, key, SETTINGS_PROPS["spacing"]["enum"])
+
+
 def parse_settings(spec: Any, where: str = "settings") -> SolverSettings:
     """Parse a strict settings object into :class:`SolverSettings`."""
     d = check_keys({} if spec is None else spec, SETTINGS_PROPS, where)
-    s = SolverSettings()
+    if "section_point" in d:
+        from ventorum.solvers.linear import LLTSettings
+
+        # The rule applies only to the numerical lifting lines. Refuse it
+        # for other solvers instead of ignoring it.
+        solver = d.get("solver")
+        if solver not in ("linear", "nonlinear"):
+            raise InputError(f"'{where}.section_point' applies only to solver 'linear' or 'nonlinear'. "
+                             f"Set '{where}.solver' to one of them, or omit section_point.")
+        if "fixed_control_points" in d:
+            raise InputError(f"'{where}.fixed_control_points' applies only to the vortex lattice. "
+                             f"Do not give it with '{where}.section_point'.")
+        s = LLTSettings(section_point=string(d["section_point"], f"{where}.section_point",
+                                             SETTINGS_PROPS["section_point"]["enum"]))
+    elif "fixed_control_points" in d:
+        from ventorum.solvers.vlm_settings import VLMSettings
+
+        s = VLMSettings(fixed_control_points=boolean(d["fixed_control_points"], f"{where}.fixed_control_points"))
+    else:
+        s = SolverSettings()
     if "solver" in d:
         s.solver_type = string(d["solver"], f"{where}.solver", SETTINGS_PROPS["solver"]["enum"])
     if "n_panels" in d:
         s.n_panels = integer(d["n_panels"], f"{where}.n_panels", minimum=4, maximum=400)
+    if "spacing" in d:
+        s.spacing = parse_spacing(d["spacing"], where)
     if "n_chord" in d:
         if d["n_chord"] is None:
             raise InputError(f"'{where}.n_chord' is null. Omit the key for the automatic value; "
@@ -1115,6 +1217,16 @@ def _obj(props: dict[str, Any], desc: str) -> dict[str, Any]:
 
 
 CONDITION_SCHEMA = _obj(CONDITION_PROPS, "Flight condition. All keys are optional.")
+_PANEL_CONDITION_SCHEMA = _obj({k: v for k, v in CONDITION_PROPS.items() if k != "mach"},
+                             "Flight condition. No Mach input: the Python 3D panel method has no "
+                             "Prandtl-Glauert correction.")
+_UNSTEADY_CONDITION_SCHEMA = _obj({
+    **CONDITION_PROPS,
+    "mach": _num("Optional Mach number [-]. Incompressible by default. The Python unsteady solver "
+                 f"accepts Mach through {MACH_LIMIT_INCOMPRESSIBLE} and refuses larger values. "
+                 "The unsteady model has no compressibility correction.",
+                 minimum=0, maximum=MACH_LIMIT_INCOMPRESSIBLE),
+}, "Mean flight condition. All keys are optional. The Python unsteady limits apply.")
 SETTINGS_SCHEMA = _obj(SETTINGS_PROPS, "Solver settings. All keys are optional.")
 _POLAR_CONDITION_SCHEMA = _obj({k: v for k, v in CONDITION_PROPS.items() if k != "alpha_deg"},
                                "Flight condition without alpha_deg (the sweep sets alpha).")
@@ -1178,10 +1290,11 @@ INPUT_UNCERTAINTIES_SCHEMA: dict[str, Any] = {
 PANEL_SETTINGS_PROPS: dict[str, dict[str, Any]] = {
     "n_chord": _int("Chordwise panels per surface [-]. Default 40.", minimum=4, maximum=200),
     "n_panels": _int("Spanwise panels per semi-span [-]. Default 80.", minimum=4, maximum=400),
+    "spacing": SETTINGS_PROPS["spacing"],
     "panel_kutta": {
         "type": "string",
         "enum": ["morino", "pressure"],
-        "description": "Kutta condition: 'morino' (default) or 'pressure' (not exposed yet).",
+        "description": "Kutta condition. Use 'morino' (default) or 'pressure' for the iterative pressure condition.",
     },
     "panel_backend": {
         "type": "string",
@@ -1206,13 +1319,65 @@ PANEL_SETTINGS_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+_PANEL_MARCH_PROPS = {
+    "panel_backend": {**PANEL_SETTINGS_PROPS["panel_backend"],
+                      "description": "Use 'auto' (default) to select the CPU or GPU. Choose 'numpy' or 'numba' "
+                                     "for the CPU or 'gpu' for CUDA. The notes explain any CPU fallback."},
+    "panel_kutta": PANEL_SETTINGS_PROPS["panel_kutta"],
+    "panel_chord_spacing": {"type": "string", "enum": ["cosine", "uniform"],
+                            "description": "Chordwise panel spacing. Default 'cosine'."},
+    "panel_wake_length_m": _num("Length of the steady panel wake [m].", exclusiveMinimum=0),
+}
+_MARCH_SETTINGS_SCHEMA = _obj({
+    **{key: prop for key, prop in SETTINGS_PROPS.items() if key != "section_point"},
+    **_PANEL_MARCH_PROPS,
+    "solver": {"type": "string", "enum": ["auto", "vlm", "panel3d"],
+               "description": "Use 'vlm' (default with 'auto') or 'panel3d'. Both support the CPU and GPU."},
+    "n_chord": _int("Chordwise count before scaling. Use 1 to 64 for VLM or 4 to 200 for panel3d (default 20).",
+                    minimum=1, maximum=200),
+}, "Time march settings. Only panel3d accepts panel_* keys. Only VLM accepts fixed_control_points "
+   "and report_condition. Use shape for the panel airfoil. Panel runs are inviscid. Omit mach, profile_drag, "
+   "polars and dynamic_stall. For pressure Kutta, check trust_notes for convergence and the edge pressure jump.")
+_MARCH_RESOLUTION = _num("Positive factor for the panel chord count [-]. The default step scales inversely.",
+                         exclusiveMinimum=0, default=1.0)
+_MARCH_DT = _num("Time step [s]. Divide the mean trailing-edge panel length (VLM) or mean chordwise "
+                 "panel length (panel3d) [m] by the speed [m/s] for the default.", exclusiveMinimum=0)
+
+
+def parse_march_settings(spec: Any) -> SolverSettings:
+    """Parse the solver settings of the time-domain tools only."""
+    if not isinstance(spec, dict) or spec.get("solver") != "panel3d":
+        s = parse_settings(spec)
+        if s.solver_type not in ("vlm", "auto"):
+            raise InputError("Use solver 'vlm', 'auto' or 'panel3d' for a time march.")
+        return s
+    shared = ("spacing", "n_panels", "wake_alignment")
+    d = check_keys(spec, ["solver", "n_chord", *shared, *_PANEL_MARCH_PROPS], "settings")
+    s = parse_settings({key: d[key] for key in shared if key in d})
+    s.solver_type = "panel3d"
+    if "n_chord" in d:
+        s.n_chord = integer(d["n_chord"], "settings.n_chord", minimum=4, maximum=200)
+    for key in ("panel_backend", "panel_kutta", "panel_chord_spacing"):
+        if key in d:
+            setattr(s, key, string(d[key], f"settings.{key}", _PANEL_MARCH_PROPS[key]["enum"]))
+    if "panel_wake_length_m" in d:
+        s.panel_wake_length = number(d["panel_wake_length_m"], "settings.panel_wake_length_m", exclusive_min=0)
+    return s
+
+
+# The error-bar study has a separate panel_settings argument.
+PANEL_BAR_SETTINGS_PROPS = {
+    **{key: prop for key, prop in PANEL_SETTINGS_PROPS.items() if key != "spacing"},
+    "panel_kutta": {"type": "string", "enum": ["morino"], "description": "The study uses the Morino Kutta condition."},
+}
+
 _WAVEFORM_OBJECT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "description": (
         "Time waveform in the unit of the axis: 'harmonic' (amplitude, frequency_hz, optional "
         "phase_deg, offset), 'step' (amplitude, optional t_start_s, offset), 'ramp' (amplitude, "
         "duration_s, optional t_start_s, offset), or 'samples' (values: explicit array of length "
-        "n_steps + 1)."
+        "n_steps + 1). The parser also accepts a bare array of n_steps + 1 numbers in the same unit."
     ),
     "properties": {
         "kind": {
@@ -1246,7 +1411,7 @@ _MOTION_SCHEMA: dict[str, Any] = {
     "description": (
         "Prescribed six-axis rigid-body motion of ref_point: translations x_m, y_m, z_m [m] "
         "along mean-flight axes and rotations roll_deg, pitch_deg, yaw_deg [deg] (3-2-1 sequence, "
-        "AVL signs). Each axis takes a waveform object (harmonic, step, ramp, or samples)."
+        "AVL signs). Each axis takes a waveform object or a bare array of n_steps + 1 samples."
     ),
     "properties": {
         "x_m": _WAVEFORM_SCHEMA,
@@ -1263,7 +1428,8 @@ _TIME_CONTROLS_SCHEMA: dict[str, Any] = {
     "type": "object",
     "description": (
         "Prescribed control-surface deflections [deg], mapping ControlSurface name to a "
-        "waveform object [deg] (harmonic, step, ramp, or samples of length n_steps + 1)."
+        "waveform object or a bare array of n_steps + 1 samples [deg]. "
+        "Output histories use controls_rad [rad] and controls_dot_rad_s [rad/s]."
     ),
     "additionalProperties": _WAVEFORM_SCHEMA,
 }
@@ -1312,20 +1478,104 @@ _GUST_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+_MARCH_STORE_SCHEMA = {
+    "type": "string",
+    "enum": ["loads", "strengths"],
+    "default": "loads",
+    "description": "Use 'strengths' to add final wake_corners and gamma_bound and gamma_wake (VLM) "
+                   "or mu_body, sigma_body, cp and mu_wake (panel3d).",
+}
+
+_PROFILE_DRAG_SCHEMA: dict[str, Any] = {
+    "type": "boolean",
+    "default": False,
+    "description": (
+        "VLM only. Include section profile drag from airfoil.cd0 and its moment in the march. "
+        "In free flight this also applies to the steady imbalance. Default false. "
+        "With polars the march always includes their profile drag."
+    ),
+}
+
+_MARCH_VISCOUS = {
+    "polars": {
+        "type": "object",
+        "description": (
+            "VLM only. One section polar for all strips and cases. Give arrays of equal length "
+            "with at least two distinct angles. The march uses the static polar unless you add dynamic_stall."
+        ),
+        "properties": {
+            name: {"type": "array", "items": item, "minItems": 2, "maxItems": MAX_AIRFOIL_INPUT_POINTS}
+            for name, item in {
+                "alpha_deg": _num("Angle of attack [deg]."),
+                "Cl": _num("Lift coefficient [-]."),
+                "Cd": _num("Profile drag coefficient [-].", minimum=0),
+                "Cm": _num("Pitching moment coefficient about the quarter chord [-]."),
+                "Cl_circulation": _num("Circulation lift coefficient [-]. VLM uses it when available."),
+            }.items()
+        },
+        "required": ["alpha_deg", "Cl", "Cd"],
+        "additionalProperties": False,
+    },
+    "dynamic_stall": {
+        "type": "object",
+        "description": (
+            "VLM only. Use the Goman-Khrabrov model with polars. Give {} for the published defaults. "
+            "The time constants apply to every case."
+        ),
+        "properties": {
+            "tau1": _num("Relaxation time in units of c/(2 V) [-].", minimum=0),
+            "tau2": _num("Delay time in units of c/(2 V) [-].", minimum=0),
+        },
+        "additionalProperties": False,
+    },
+}
+
+
+def parse_march_polars(polars: Any, dynamic_stall: Any) -> dict[str, Any]:
+    """Convert the shared section data from deg to rad and parse the optional time constants [-]."""
+    if polars is None:
+        if dynamic_stall is not None:
+            raise InputError("'dynamic_stall' requires 'polars'.")
+        return {}
+    schema = _MARCH_VISCOUS["polars"]
+    data = check_keys(polars, schema["properties"], "polars")
+    for key in schema["required"]:
+        if key not in data:
+            raise InputError(f"'polars.{key}' is required.")
+    for key, values in data.items():
+        prop = schema["properties"][key]
+        data[key] = np.asarray(number_list(values, f"polars.{key}", min_len=prop["minItems"],
+                                           max_len=prop["maxItems"], **_limits(prop["items"])))
+    polar = TabulatedAirfoil(
+        alpha=np.radians(data["alpha_deg"]), Cl_data=data["Cl"], Cd_data=data["Cd"],
+        Cm_data=data.get("Cm"), Cl_circulation_data=data.get("Cl_circulation"),
+    )
+    validate_airfoil(polar, "polars")
+    options: dict[str, Any] = {"polars": polar}
+    if dynamic_stall is not None:
+        from ventorum.unsteady.dynamic_stall import GomanKhrabrov
+
+        props = _MARCH_VISCOUS["dynamic_stall"]["properties"]
+        params = check_keys(dynamic_stall, props, "dynamic_stall")
+        options["dynamic_stall"] = GomanKhrabrov(**{
+            key: _num_key(params, key, props, "dynamic_stall") for key in params
+        })
+    return options
+
+
 _INITIAL_WAKE_SCHEMA: dict[str, Any] = {
     "type": "string",
     "enum": ["impulsive", "steady"],
     "default": "impulsive",
     "description": (
-        "Start type of the wake: 'impulsive' (default, zero wake rows at t = 0) or "
-        "'steady' (N0 = ceil(L0 / dx_w) steady initial wake rows at the mean pose "
-        "before step 1)."
+        "Use 'impulsive' to start with zero wake rows or 'steady' for the mean flow. "
+        "VLM uses ceil(L0 / dx_w) rows. The panel method uses one long row."
     ),
 }
 
 _INITIAL_WAKE_LENGTH_SCHEMA: dict[str, Any] = _num(
-    "Length L0 [m] of the steady initial wake (N0 = ceil(L0 / dx_w)). Allowed only "
-    "with initial_wake='steady'. Default: max(20 * c_ref, 5 * b_ref).",
+    "Length L0 [m] for initial_wake='steady'. VLM uses max(20 * c_ref, 5 * b_ref) by default. "
+    "The panel method uses panel_wake_length_m or 50 times the largest streamwise chord.",
     exclusiveMinimum=0,
 )
 
@@ -1392,13 +1642,14 @@ _FREE_FLIGHT_THRUST_SCHEMA: dict[str, Any] = {
 _TIME_RESPONSE_CASE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "description": (
-        "Per-case inputs for one time-domain response run: optional motion, controls, gust, "
+        "Each time response case can specify motion, controls, gust, profile_drag, "
         "initial_wake and initial_wake_length_m. Shared inputs belong at the top level."
     ),
     "properties": {
         "motion": _MOTION_SCHEMA,
         "controls": _TIME_CONTROLS_SCHEMA,
         "gust": _GUST_SCHEMA,
+        "profile_drag": _PROFILE_DRAG_SCHEMA,
         "initial_wake": _INITIAL_WAKE_SCHEMA,
         "initial_wake_length_m": _INITIAL_WAKE_LENGTH_SCHEMA,
     },
@@ -1408,8 +1659,8 @@ _TIME_RESPONSE_CASE_SCHEMA: dict[str, Any] = {
 _FREE_FLIGHT_CASE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "description": (
-        "Per-case inputs for one free-flight run: optional dofs, initial_state, motion, "
-        "controls, thrust, gust, initial_wake and initial_wake_length_m. Shared inputs "
+        "Each free-flight case can specify dofs, initial_state, motion, controls, "
+        "thrust, gust, profile_drag, initial_wake and initial_wake_length_m. Shared inputs "
         "belong at the top level."
     ),
     "properties": {
@@ -1422,6 +1673,7 @@ _FREE_FLIGHT_CASE_SCHEMA: dict[str, Any] = {
         "controls": _TIME_CONTROLS_SCHEMA,
         "thrust": _FREE_FLIGHT_THRUST_SCHEMA,
         "gust": _GUST_SCHEMA,
+        "profile_drag": _PROFILE_DRAG_SCHEMA,
         "initial_wake": _INITIAL_WAKE_SCHEMA,
         "initial_wake_length_m": _INITIAL_WAKE_LENGTH_SCHEMA,
     },
@@ -1440,7 +1692,8 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "ventorum_wing_analysis",
         "description": "Aerodynamic coefficients of a wing or a set of surfaces at one flight condition "
-                       "(vortex-lattice method by default). Moments are about the moment reference point: "
+                       "(vortex-lattice method by default). Check trust.drag_rating for CDi, CD and L/D. "
+                       "Moments are about the moment reference point: "
                        "Cl > 0 right wing down, Cm > 0 nose up, Cn > 0 nose right.",
         "parameters": {
             "type": "object",
@@ -1458,9 +1711,9 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "ventorum_polar_sweep",
         "description": "Sweep of the angle of attack: CL, CDi, CD, Cm and L/D per angle, the lift slope "
-                       "from a linear fit and the maximum L/D. Each row gives trust_score, trust_rating and "
+                       "from a linear fit and the maximum L/D. Each row gives trust_score, trust_rating, drag_rating and "
                        "the short labels of its warnings; polar_summary gives the lowest rating "
-                       "(trust_rating_lowest) and the warnings of the sweep, each once with the angles "
+                       "(trust_rating_lowest), drag_rating_lowest and the warnings of the sweep, each once with the angles "
                        "that have it (at most 6, the rest counted in warnings_not_shown). When every "
                        "angle fails, the top-level error copies the first row's error.",
         "parameters": {
@@ -1490,8 +1743,11 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                        "derivatives with a small step (height_derivatives, 9 solves per height), so the "
                        "spacing of heights_m does not change it; when the work budget is short, only the "
                        "lowest valid height gets a margin (irodov.computed_at). Each row carries "
-                       "trust_score, trust_rating, warnings and converged; the summary gives the lowest "
-                       "rating. Two heights closer than "
+                       "trust_score, trust_rating, drag_rating, warnings and converged. The summary gives "
+                       "drag_rating_lowest for the aerodynamic rows and the lowest overall rating "
+                       "including the Irodov cases. Each Irodov row gives trust_score, trust_rating "
+                       "and stepped_trust_min (null when no stepped case has lower trust than its base); "
+                       "irodov.notes names each lower-trust step. Two heights closer than "
                        "1e-6 * c_ref are refused. Fourier solver and wake_alignment 'body' are not allowed.",
         "parameters": {
             "type": "object",
@@ -1560,6 +1816,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "ventorum_batch_evaluate",
         "description": "Analyse several candidate geometries at one flight condition and rank them. "
+                       "Each ranking gives drag_rating for CDi, CD and L/D. "
                        "Candidates with invalid input are listed with their error.",
         "parameters": {
             "type": "object",
@@ -1644,7 +1901,10 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                        "angle of attack [deg] and the control deflections [deg] for a target lift "
                        "coefficient [-] with zero aerodynamic moments. A target that is not reached is "
                        "not an error: the payload gives trim_status and trimmed false. The solves run on "
-                       "the selected device; the payload states the device and the precision.",
+                       "the selected device; the payload states the device and the precision. "
+                       "deflections_deg gives shared settings by name. For different settings of one "
+                       "name, surface_deflections gives the surface, control_index (zero-based index "
+                       "in the controls of that surface), control and deflection_deg.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -1712,6 +1972,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "panel_settings": {
                     **PANEL_SETTINGS_SCHEMA,
+                    "properties": PANEL_BAR_SETTINGS_PROPS,
                     "description": "Solver settings for the 3D panel method (only with method 'panel3d'). "
                                    "n_chord and n_panels give the user mesh, the coarsest level of the study.",
                 },
@@ -1756,8 +2017,9 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "ventorum_machine_capabilities",
         "description": "Hardware capabilities of this machine: public hardware data (never a machine "
                        "identifier or a fingerprint), available kernel backends, Cython thread mode, "
-                       "torch device, GPU data, GPU pipeline device and precision, and tuning profile "
-                       "status, with one sentence of advice. Takes no input.",
+                       "torch device, detected GPUs, GPU pipeline availability, reason, device and precision. "
+                       "Reports the active profile status and Ventorum version and warns of a newer file. "
+                       "Takes no input.",
         "parameters": {
             "type": "object",
             "properties": {},
@@ -1767,18 +2029,26 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "ventorum_tune_machine",
         "description": "Measure this machine and write its tuning profile (same result as ventorum-tune). "
-                       "Takes about half a minute with quick true and up to two minutes with quick false. "
-                       "Tuning changes the speed; the device choice can change results at the float32 "
-                       "round-off level (about 1e-7 to 1e-6 relative). This tool is outside the work "
-                       "budget: its duration is stated here instead.",
+                       "The tool is outside the work budget. Tuning blocks the agent server. A full run "
+                       "takes many minutes (more than ten on the reference machine). A quick run is shorter. "
+                       "Unset VENTORUM_DISABLE_AUTOTUNE before tuning. Tuning changes the speed. With float32, "
+                       "relative differences are about 1e-7 to 1e-6 for small lattices, up to about 2e-5 on "
+                       "larger lattices and sweeps (the parity tolerance of the GPU tests).",
         "parameters": {
             "type": "object",
             "properties": {
                 "quick": {"type": "boolean", "default": True,
-                          "description": "Skip the large cases (about 3 times faster). Default true."},
+                          "description": "Skip the large cases. Default true."},
                 "save": {"type": "boolean", "default": True,
                          "description": "Write the profile to the user configuration folder. "
-                                        "Default true."},
+                                        "Return only the file name in profile_path. Default true."},
+                "max_threads": {"type": "integer", "minimum": 1,
+                                "description": "Limit tuning to this many CPU threads. Omit it to use the "
+                                               "CPU budget of the process. The limit applies only to the "
+                                               "tuning run."},
+                "no_gpu": {"type": "boolean", "default": False,
+                           "description": "Run only CPU workloads. The GPU name stays in the machine "
+                                          "fingerprint. Default false."},
             },
             "additionalProperties": False,
         },
@@ -1786,7 +2056,8 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "ventorum_airfoil_geometry",
         "description": "Normalized geometry, thickness, camber, trailing-edge gap and defects of an "
-                       "airfoil section (NACA designation or coordinate text in Selig or Lednicer format).",
+                       "airfoil section (NACA designation or coordinate text in Selig or Lednicer format). "
+                       "max_camber is signed: a peak below the chord line gives a negative value.",
         "parameters": {
             "type": "object",
             "properties": AIRFOIL_GEOMETRY_PROPS,
@@ -1798,9 +2069,10 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "ventorum_airfoil_polar",
         "description": "Lift, drag and pitching moment polar of an airfoil section (ventorum2d viscous "
                        "panel solver, also in ground effect, or the XFOIL of the server), with transition "
-                       f"positions and convergence status. Budget: at most {MAX_AIRFOIL_SOLVES} angles, and "
-                       "angles x max_iter x n_panels^2 at most "
-                       f"{int(MAX_CALL_WORK)} work units per call.",
+                       f"positions and convergence status. At most {MAX_AIRFOIL_SOLVES} angles. "
+                       f"Ventorum-2D allows {int(MAX_AIRFOIL_CALL_WORK)} dense LU work units per call "
+                       "including retries and continuation. XFOIL allows angles x max_iter x n_panels^2 "
+                       f"up to {int(MAX_CALL_WORK)} work units per call.",
         "parameters": {
             "type": "object",
             "properties": AIRFOIL_POLAR_PROPS,
@@ -1811,25 +2083,30 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "ventorum_panel_analysis",
         "description": "Aerodynamic analysis with the 3D source-doublet potential-flow panel method "
-                       "(Ventorum-3DP, Morino Kutta condition). Computes CL, CD (the Trefftz-plane CDi, "
+                       "(Ventorum-3DP, Morino or pressure Kutta condition). Computes CL, CD (the Trefftz-plane CDi, "
                        "no profile drag), CD_pressure (the surface pressure integral), L_over_D = CL/CD, "
-                       "CY, Cl, Cm and Cn, the trust score, and the execution dispatch record. Ground effect "
+                       "CY, Cl, Cm and Cn, the trust score, and the execution dispatch record. "
+                       "Check trust.drag_rating for CDi, CD and L/D. Ground effect "
                        "is supported through flight_condition.h_m. Factorization work is N^3 / 3 operations "
                        f"for N solved panels (the full mesh with sideslip or an asymmetric surface). Refuses "
                        f"meshes above {MAX_PANEL_PANELS} half-mesh panels "
-                       f"and calls above {int(MAX_PANEL_CALL_WORK):.0e} operations. Not exposed yet: "
-                       "the pressure Kutta condition and control surfaces are not supported and are refused.",
+                       f"and calls above {int(MAX_PANEL_CALL_WORK):.0e} operations. Control surfaces are refused.",
         "parameters": {
             "type": "object",
             "properties": {
                 "wing": _SURFACE_SCHEMA,
                 "aircraft": _AIRCRAFT_SCHEMA,
-                "flight_condition": CONDITION_SCHEMA,
+                "flight_condition": _PANEL_CONDITION_SCHEMA,
                 "n_chord": _int("Chordwise panel count per surface [-]. Default 40.", minimum=4, maximum=200),
                 "n_span": _int("Spanwise panels per semi-span [-]. Default 80.", minimum=4, maximum=400),
                 "cp": {
                     "type": "boolean",
                     "description": "True to include the panel pressure coefficients Cp and centroids in the result. Default false.",
+                },
+                "return_mesh": {
+                    "type": "boolean", "default": False,
+                    "description": "Return mesh.nodes_m [x, y, z] in metres and mesh.panels with four "
+                                   "zero-based node indices per solved panel, in Cp order.",
                 },
                 "settings": PANEL_SETTINGS_SCHEMA,
                 "detail_level": {**DETAIL_LEVEL, "default": "standard"},
@@ -1848,14 +2125,15 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "complex responses H_theta, H_z and H_pureq, mean state (CL0, Cm0), mesh sizes and "
             "trust notes. With 'controls', also the harmonic control-surface mode: C_delta_<name> "
             "and C_delta_dot_<name> per control and the complex responses H_delta. "
-            "Vortex-lattice solver only; incompressible flow (Mach <= 0.3)."
+            "Vortex-lattice solver only; incompressible by default. Optional mach follows the Python "
+            f"unsteady limit (Mach <= {MACH_LIMIT_INCOMPRESSIBLE}), with no unsteady compressibility correction."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "wing": _SURFACE_SCHEMA,
                 "aircraft": _AIRCRAFT_SCHEMA,
-                "flight_condition": CONDITION_SCHEMA,
+                "flight_condition": _UNSTEADY_CONDITION_SCHEMA,
                 "x_cg_m": {
                     "type": "number",
                     "description": (
@@ -1908,22 +2186,20 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "ventorum_time_response",
         "description": (
-            "Time-domain aerodynamic response from the prescribed-wake vortex-ring lattice solver, "
-            "in free air or flat-ground effect. Supports six-axis rigid-body motion, moving control "
+            "Time-domain aerodynamic response from the prescribed-wake lattice or panel method, "
+            "in free air or flat-ground effect. Returns gust_velocity_m_s [m/s] and peak_local_mach_time_s [s]. "
+            "Supports six-axis rigid-body motion, moving control "
             "surfaces and convected gusts or horizontal wind shear. Give exactly one of t_end_s or "
-            "n_steps. Optional initial_wake ('impulsive' default, or 'steady' with N0 = ceil(L0 / dx_w) "
-            "initial rows, default L0 = max(20 c_ref, 5 b_ref)) starts from rest or from steady flow. "
-            "Work estimate: the wake kernel evaluations of all steps (about 3.5 per bound ring per active "
-            "wake ring per step, more with a control surface and about 2.3 times in ground effect) plus the "
-            "bound influences and LU factorisations. "
-            "Vortex-lattice solver only; incompressible flow (Mach <= 0.3); runs on the CPU in float64 or on the GPU (device and precision as set by ventorum.gpu)."
+            "n_steps. Use initial_wake='steady' to start from the mean flow. "
+            "The work budget counts wake and body influences and dense solves. "
+            "Choose settings.solver='panel3d' for the panel method. Both methods run on the CPU or GPU."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "wing": _SURFACE_SCHEMA,
                 "aircraft": _AIRCRAFT_SCHEMA,
-                "flight_condition": CONDITION_SCHEMA,
+                "flight_condition": _UNSTEADY_CONDITION_SCHEMA,
                 "x_cg_m": {
                     "type": "number",
                     "description": (
@@ -1934,33 +2210,17 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "t_end_s": _num("End time [s]. Give exactly one of t_end_s or n_steps.", exclusiveMinimum=0),
                 "n_steps": _int("Number of time steps to march [-]. Give exactly one of t_end_s or n_steps.", minimum=1),
-                "dt_s": _num("Time step [s]. Default: dx_TE / V_inf.", exclusiveMinimum=0),
+                "dt_s": _MARCH_DT,
                 "motion": _MOTION_SCHEMA,
                 "controls": _TIME_CONTROLS_SCHEMA,
                 "gust": _GUST_SCHEMA,
-                "store": {
-                    "type": "string",
-                    "enum": ["loads", "strengths"],
-                    "default": "loads",
-                    "description": "'loads' (default) returns time histories only; 'strengths' adds "
-                                   "final gamma_bound, gamma_wake and wake_corners.",
-                },
-                "initial_wake": {
-                    "type": "string",
-                    "enum": ["impulsive", "steady"],
-                    "default": "impulsive",
-                    "description": (
-                        "Start type of the wake: 'impulsive' (default, zero wake rows at t = 0) or "
-                        "'steady' (N0 = ceil(L0 / dx_w) steady initial wake rows at the mean pose "
-                        "before step 1)."
-                    ),
-                },
-                "initial_wake_length_m": _num(
-                    "Length L0 [m] of the steady initial wake (N0 = ceil(L0 / dx_w)). Allowed only "
-                    "with initial_wake='steady'. Default: max(20 * c_ref, 5 * b_ref).",
-                    exclusiveMinimum=0,
-                ),
-                "settings": SETTINGS_SCHEMA,
+                "profile_drag": _PROFILE_DRAG_SCHEMA,
+                "store": _MARCH_STORE_SCHEMA,
+                "initial_wake": _INITIAL_WAKE_SCHEMA,
+                "initial_wake_length_m": _INITIAL_WAKE_LENGTH_SCHEMA,
+                "settings": _MARCH_SETTINGS_SCHEMA,
+                "resolution": _MARCH_RESOLUTION,
+                **_MARCH_VISCOUS,
                 "detail_level": {**DETAIL_LEVEL, "default": "standard"},
             },
             "additionalProperties": False,
@@ -1969,27 +2229,28 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "ventorum_free_flight",
         "description": (
-            "Free-body flight response: the time-domain prescribed-wake vortex-ring solver coupled "
+            "Free-body flight response with the prescribed-wake lattice or panel method coupled "
             "to the rigid-body equations of motion, in free air or flat-ground effect. The aircraft "
             "moves freely in the selected DOFs under the aerodynamic loads, gravity, a constant "
             "body-axes thrust and the control waveforms; frozen DOFs follow 'motion'. Returns the "
             "pose and rate histories, coefficients, loads at the CG, energy and work, the initial "
             "force and moment imbalance at t = 0 (initial_imbalance), the steady imbalance of the "
             "mean state (steady_imbalance; minus it as thrust trims the mean state) and the coupling "
-            "statistics. By default initial_wake is 'impulsive' (no wake at t = 0, so loads change "
+            "statistics. Histories include gust_velocity_m_s [m/s] and peak_local_mach_time_s [s]. "
+            "By default initial_wake is 'impulsive' (no wake at t = 0, so loads change "
             "while the starting wake forms); set initial_wake='steady' to start from the steady flow "
             "of the mean state so a trimmed body stays at rest from t = 0. A run that reaches the "
             "ground stops with a note. Give exactly one of t_end_s or n_steps. Work estimate is "
             "max_subiterations (default 20, the worst-case coupling sub-iterations) times the time-march "
-            "estimate of ventorum_time_response. Vortex-lattice solver only; "
-            "incompressible flow (Mach <= 0.3); runs on the CPU in float64 or on the GPU (device and precision as set by ventorum.gpu)."
+            "estimate of ventorum_time_response. Choose settings.solver='panel3d' for the panel method. "
+            "Both methods run on the CPU or GPU."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "wing": _SURFACE_SCHEMA,
                 "aircraft": _AIRCRAFT_SCHEMA,
-                "flight_condition": CONDITION_SCHEMA,
+                "flight_condition": _UNSTEADY_CONDITION_SCHEMA,
                 "x_cg_m": {
                     "type": "number",
                     "description": (
@@ -2026,7 +2287,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "t_end_s": _num("End time [s]. Give exactly one of t_end_s or n_steps.", exclusiveMinimum=0),
                 "n_steps": _int("Number of time steps to march [-]. Give exactly one of t_end_s or n_steps.", minimum=1),
-                "dt_s": _num("Time step [s]. Default: dx_TE / V_inf.", exclusiveMinimum=0),
+                "dt_s": _MARCH_DT,
                 "initial_state": {
                     "type": "object",
                     "description": (
@@ -2065,14 +2326,9 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "additionalProperties": False,
                 },
                 "gust": _GUST_SCHEMA,
+                "profile_drag": _PROFILE_DRAG_SCHEMA,
                 "gravity_m_s2": _num("Gravitational acceleration [m/s^2]. Default 9.80665.", minimum=0),
-                "store": {
-                    "type": "string",
-                    "enum": ["loads", "strengths"],
-                    "default": "loads",
-                    "description": "'loads' (default) returns time histories only; 'strengths' adds "
-                                   "final gamma_bound, gamma_wake and wake_corners.",
-                },
+                "store": _MARCH_STORE_SCHEMA,
                 "max_subiterations": _int(
                     "Maximum coupling sub-iterations per step. Default 20. Light bodies can need more; "
                     "a step that does not converge gets a note. The work estimate scales with it.",
@@ -2084,22 +2340,11 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     minimum=1e-14,
                     maximum=1e-3,
                 ),
-                "initial_wake": {
-                    "type": "string",
-                    "enum": ["impulsive", "steady"],
-                    "default": "impulsive",
-                    "description": (
-                        "Start type of the wake: 'impulsive' (default, zero wake rows at t = 0) or "
-                        "'steady' (N0 = ceil(L0 / dx_w) steady initial wake rows at the mean pose "
-                        "before step 1, so a trimmed body stays at rest from t = 0)."
-                    ),
-                },
-                "initial_wake_length_m": _num(
-                    "Length L0 [m] of the steady initial wake (N0 = ceil(L0 / dx_w)). Allowed only "
-                    "with initial_wake='steady'. Default: max(20 * c_ref, 5 * b_ref).",
-                    exclusiveMinimum=0,
-                ),
-                "settings": SETTINGS_SCHEMA,
+                "initial_wake": _INITIAL_WAKE_SCHEMA,
+                "initial_wake_length_m": _INITIAL_WAKE_LENGTH_SCHEMA,
+                "settings": _MARCH_SETTINGS_SCHEMA,
+                "resolution": _MARCH_RESOLUTION,
+                **_MARCH_VISCOUS,
                 "detail_level": {**DETAIL_LEVEL, "default": "standard"},
             },
             "required": ["mass_kg", "inertia_kg_m2"],
@@ -2112,15 +2357,15 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "Unit-step indicial aerodynamic response as a function of semichords s = 2 V_inf t / c_ref: "
             "'alpha' (Wagner incidence step), 'gust' (Kussner sharp-edged vertical gust at the leading edge), "
             "or 'control' (named control-surface step). Runs in free air or flat-ground effect. "
-            "Vortex-lattice solver only; incompressible flow (Mach <= 0.3); runs on the CPU in float64 "
-            "or on the GPU (device and precision as set by ventorum.gpu)."
+            "Returns peak_local_mach_time_s [s] for the time of the peak local Mach number. "
+            "Choose settings.solver='panel3d' for the panel method. Both methods run on the CPU or GPU."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "wing": _SURFACE_SCHEMA,
                 "aircraft": _AIRCRAFT_SCHEMA,
-                "flight_condition": CONDITION_SCHEMA,
+                "flight_condition": _UNSTEADY_CONDITION_SCHEMA,
                 "x_cg_m": {
                     "type": "number",
                     "description": (
@@ -2142,7 +2387,10 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Control surface name. Required when kind='control'; refused otherwise.",
                 },
-                "settings": SETTINGS_SCHEMA,
+                "profile_drag": _PROFILE_DRAG_SCHEMA,
+                "settings": _MARCH_SETTINGS_SCHEMA,
+                "resolution": _MARCH_RESOLUTION,
+                **_MARCH_VISCOUS,
                 "detail_level": {**DETAIL_LEVEL, "default": "standard"},
             },
             "required": ["kind"],
@@ -2153,10 +2401,11 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "ventorum_time_response_batch",
         "description": (
             "Run many time-domain aerodynamic response cases of one aircraft in one call, "
-            "in parallel on the CPU or sequentially on the GPU, and return the per-case outputs "
-            "in case order plus a short executive summary. Each item in 'cases' holds only "
-            "per-case keys (motion, controls, gust, initial_wake, initial_wake_length_m); "
-            "geometry, condition, settings, t_end_s/n_steps, dt_s and store are shared. "
+            "in parallel on the CPU or sequentially on the GPU with panel3d or VLM. Return the outputs "
+            "in case order plus a short executive summary. Each result includes gust_velocity_m_s [m/s] "
+            "and peak_local_mach_time_s [s]. Each item in 'cases' holds only "
+            "per-case keys (motion, controls, gust, profile_drag, initial_wake, initial_wake_length_m). "
+            "Geometry, condition, settings, t_end_s/n_steps, dt_s and store are shared. "
             "Work estimate is the sum of the single-case estimates; the work budget applies to the sum."
         ),
         "parameters": {
@@ -2164,7 +2413,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {
                 "wing": _SURFACE_SCHEMA,
                 "aircraft": _AIRCRAFT_SCHEMA,
-                "flight_condition": CONDITION_SCHEMA,
+                "flight_condition": _UNSTEADY_CONDITION_SCHEMA,
                 "x_cg_m": {
                     "type": "number",
                     "description": (
@@ -2175,25 +2424,21 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "t_end_s": _num("Shared end time [s]. Give exactly one of t_end_s or n_steps.", exclusiveMinimum=0),
                 "n_steps": _int("Shared number of time steps to march [-]. Give exactly one of t_end_s or n_steps.", minimum=1),
-                "dt_s": _num("Shared time step [s]. Default: dx_TE / V_inf.", exclusiveMinimum=0),
+                "dt_s": _MARCH_DT,
                 "cases": {
                     "type": "array",
                     "items": _TIME_RESPONSE_CASE_SCHEMA,
                     "minItems": 1,
                     "description": (
                         "Non-empty array of per-case input objects (motion, controls, gust, "
-                        "initial_wake, initial_wake_length_m)."
+                        "profile_drag, initial_wake, initial_wake_length_m)."
                     ),
                 },
-                "store": {
-                    "type": "string",
-                    "enum": ["loads", "strengths"],
-                    "default": "loads",
-                    "description": "'loads' (default) returns time histories only; 'strengths' adds "
-                                   "final gamma_bound, gamma_wake and wake_corners.",
-                },
+                "store": _MARCH_STORE_SCHEMA,
                 "n_jobs": _N_JOBS_SCHEMA,
-                "settings": SETTINGS_SCHEMA,
+                "settings": _MARCH_SETTINGS_SCHEMA,
+                "resolution": _MARCH_RESOLUTION,
+                **_MARCH_VISCOUS,
                 "detail_level": {**DETAIL_LEVEL, "default": "standard"},
             },
             "required": ["cases"],
@@ -2204,10 +2449,11 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "ventorum_free_flight_batch",
         "description": (
             "Run many free-body flight cases of one aircraft in one call, in parallel on the CPU "
-            "or sequentially on the GPU, and return the per-case outputs in case order plus a "
-            "short executive summary. Each item in 'cases' holds only per-case keys (dofs, "
-            "initial_state, motion, controls, thrust, gust, initial_wake, initial_wake_length_m); "
-            "geometry, condition, mass_kg, inertia_kg_m2, settings, t_end_s/n_steps, dt_s, "
+            "or sequentially on the GPU with panel3d or VLM. Return the per-case outputs in case order plus a "
+            "short executive summary. Each result includes gust_velocity_m_s [m/s] and peak_local_mach_time_s [s]. "
+            "Each item in 'cases' holds only per-case keys (dofs, "
+            "initial_state, motion, controls, thrust, gust, profile_drag, initial_wake, initial_wake_length_m). "
+            "Geometry, condition, mass_kg, inertia_kg_m2, settings, t_end_s/n_steps, dt_s, "
             "gravity_m_s2, store and coupling options are shared. Work estimate is the sum of "
             "the single-case estimates; the work budget applies to the sum."
         ),
@@ -2216,7 +2462,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {
                 "wing": _SURFACE_SCHEMA,
                 "aircraft": _AIRCRAFT_SCHEMA,
-                "flight_condition": CONDITION_SCHEMA,
+                "flight_condition": _UNSTEADY_CONDITION_SCHEMA,
                 "x_cg_m": {
                     "type": "number",
                     "description": (
@@ -2229,24 +2475,18 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "inertia_kg_m2": _FREE_FLIGHT_INERTIA_SCHEMA,
                 "t_end_s": _num("Shared end time [s]. Give exactly one of t_end_s or n_steps.", exclusiveMinimum=0),
                 "n_steps": _int("Shared number of time steps to march [-]. Give exactly one of t_end_s or n_steps.", minimum=1),
-                "dt_s": _num("Shared time step [s]. Default: dx_TE / V_inf.", exclusiveMinimum=0),
+                "dt_s": _MARCH_DT,
                 "cases": {
                     "type": "array",
                     "items": _FREE_FLIGHT_CASE_SCHEMA,
                     "minItems": 1,
                     "description": (
                         "Non-empty array of per-case input objects (dofs, initial_state, motion, "
-                        "controls, thrust, gust, initial_wake, initial_wake_length_m)."
+                        "controls, thrust, gust, profile_drag, initial_wake, initial_wake_length_m)."
                     ),
                 },
                 "gravity_m_s2": _num("Shared gravitational acceleration [m/s^2]. Default 9.80665.", minimum=0),
-                "store": {
-                    "type": "string",
-                    "enum": ["loads", "strengths"],
-                    "default": "loads",
-                    "description": "'loads' (default) returns time histories only; 'strengths' adds "
-                                   "final gamma_bound, gamma_wake and wake_corners.",
-                },
+                "store": _MARCH_STORE_SCHEMA,
                 "max_subiterations": _int(
                     "Shared maximum coupling sub-iterations per step. Default 20. The work estimate scales with it.",
                     minimum=1,
@@ -2258,7 +2498,9 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     maximum=1e-3,
                 ),
                 "n_jobs": _N_JOBS_SCHEMA,
-                "settings": SETTINGS_SCHEMA,
+                "settings": _MARCH_SETTINGS_SCHEMA,
+                "resolution": _MARCH_RESOLUTION,
+                **_MARCH_VISCOUS,
                 "detail_level": {**DETAIL_LEVEL, "default": "standard"},
             },
             "required": ["mass_kg", "inertia_kg_m2", "cases"],
@@ -2306,18 +2548,24 @@ def _json_text_schema(schema: dict[str, Any]) -> dict[str, Any]:
     text += " Give this object as JSON text (a string), for example '{\"name\": {...}}'."
     values = schema.get("additionalProperties")
     if isinstance(values, dict) and values.get("properties"):
+        required = [key for key in values.get("required", []) if key in values["properties"]]
         keys = "; ".join(
-            f"{key}: {sub.get('description', '')}".strip() for key, sub in values["properties"].items()
+            f"{key}{' (required)' if key in required else ''}: {sub.get('description', '')}".strip()
+            for key, sub in values["properties"].items()
         )
-        text += f" Each value is an object with these keys (all optional): {keys}"
+        if required:
+            text += (f" Each value is an object with these keys ({', '.join(required)} required, "
+                     f"the others optional): {keys}")
+        else:
+            text += f" Each value is an object with these keys (all optional): {keys}"
     return {"type": "string", "description": text.strip()}
 
 
 def _to_gemini(schema: Any) -> Any:
     """Translate a JSON schema to the OpenAPI 3.0 subset of Gemini (:data:`GEMINI_SCHEMA_KEYS`).
 
-    ``anyOf`` is merged into one schema, ``exclusiveMinimum`` becomes
-    ``minimum`` plus a sentence in the description, and other keywords
+    ``anyOf`` is merged into one schema. An exclusive bound becomes
+    an inclusive bound plus a sentence in the description. Other keywords
     (``additionalProperties``, ``default``) are removed. An object without
     named properties (a map such as ``input_uncertainties.sections``)
     becomes a string of JSON text, because Gemini refuses an object with
@@ -2340,39 +2588,84 @@ def _to_gemini(schema: Any) -> Any:
             out[key] = _to_gemini(val)
         elif key in GEMINI_SCHEMA_KEYS:
             out[key] = copy.deepcopy(val)
-    if "exclusiveMinimum" in schema:
-        lim = schema["exclusiveMinimum"]
-        out.setdefault("minimum", lim)
-        out["description"] = f"{out.get('description', '')} Must be larger than {lim}.".strip()
+    for exclusive, bound, comparison in (("exclusiveMinimum", "minimum", "larger"),
+                                         ("exclusiveMaximum", "maximum", "smaller")):
+        if exclusive in schema:
+            lim = schema[exclusive]
+            out.setdefault(bound, lim)
+            out["description"] = f"{out.get('description', '')} Must be {comparison} than {lim}.".strip()
     return out
 
 
-def get_tool_schemas(format: Literal["openai", "anthropic", "gemini", "mcp"] = "openai") -> list[dict[str, Any]]:
+def _compact_parameters(parameters: dict[str, Any], *, references: bool) -> dict[str, Any]:
+    """Copy the input rules and share repeated objects within one tool schema."""
+    definitions: dict[str, Any] = {}
+    shared = {
+        id(SURFACE_PROPS): "surface",
+        id(AIRFOIL_PROPS): "airfoil",
+        id(_WAVEFORM_SCHEMA["properties"]): "waveform",
+    }
+
+    def visit(node: Any) -> Any:
+        if isinstance(node, list):
+            return [visit(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        name = shared.get(id(node.get("properties"))) if references else None
+        if name is not None:
+            if name not in definitions:
+                definitions[name] = {k: visit(v) for k, v in node.items() if k != "description"}
+            return {"$ref": f"#/$defs/{name}"}
+        return {k: visit(v) for k, v in node.items() if k != "description"}
+
+    result = visit(parameters)
+    if definitions:
+        result["$defs"] = definitions
+    return result
+
+
+def get_tool_schemas(format: Literal["openai", "anthropic", "gemini", "mcp"] = "openai",
+                     *, compact: bool = False) -> list[dict[str, Any]]:
     """Tool schemas for an LLM framework.
 
-    ``openai``: function-calling tools. ``anthropic``: tools with
-    ``input_schema``. ``mcp``: tools with ``inputSchema``. ``gemini``:
-    function declarations in the OpenAPI 3.0 subset of Gemini
-    (:data:`GEMINI_SCHEMA_KEYS`); see :func:`_to_gemini`. A Gemini
-    declaration of a tool without arguments has no ``parameters``. The
-    tools still refuse unknown keys and values out of range.
+    Parameters
+    ----------
+    format : {'openai', 'anthropic', 'gemini', 'mcp'}
+        OpenAI functions, Anthropic tools with ``input_schema``, Gemini
+        declarations or MCP tools with ``inputSchema``. A Gemini declaration
+        without arguments has no ``parameters``.
+    compact : bool, default=False
+        Keep the first sentence of each tool description. Omit parameter
+        descriptions and share common definitions through local references.
+        Gemini keeps objects inline and adds its compatibility hints.
+
+    Returns
+    -------
+    list of dict
+        Independent declarations. Both forms use the same input checks.
     """
+    compact = boolean(compact, "compact")
     out: list[dict[str, Any]] = []
     for tool in AGENT_TOOL_DEFINITIONS:
-        params = copy.deepcopy(tool["parameters"])
+        description = tool["description"]
+        if compact:
+            description = description.split(". ", 1)[0].rstrip(".") + "."
+            params = _compact_parameters(tool["parameters"], references=format != "gemini")
+        else:
+            params = copy.deepcopy(tool["parameters"])
         if format == "openai":
             out.append({"type": "function", "function": {
-                "name": tool["name"], "description": tool["description"], "parameters": params}})
+                "name": tool["name"], "description": description, "parameters": params}})
         elif format == "anthropic":
-            out.append({"name": tool["name"], "description": tool["description"], "input_schema": params})
+            out.append({"name": tool["name"], "description": description, "input_schema": params})
         elif format == "gemini":
-            decl = {"name": tool["name"], "description": tool["description"]}
+            decl = {"name": tool["name"], "description": description}
             if params.get("properties"):
                 # Gemini refuses an OBJECT parameter schema with no properties.
                 decl["parameters"] = _to_gemini(params)
             out.append(decl)
         elif format == "mcp":
-            out.append({"name": tool["name"], "description": tool["description"], "inputSchema": params})
+            out.append({"name": tool["name"], "description": description, "inputSchema": params})
         else:
             raise InputError(f"format must be 'openai', 'anthropic', 'gemini' or 'mcp', got {format!r}.")
     return out

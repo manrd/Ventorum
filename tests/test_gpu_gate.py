@@ -107,6 +107,9 @@ def test_log_has_no_machine_identifiers(tmp_path, fake_gpu):
     assert mod.main([str(log)], runner=_passing) == 0
     text = log.read_text(encoding="utf-8")
     assert "- GPU: Test GPU" in text
+    for key in ("- GPU vendor:", "- GPU driver:", "- GPU kernels:"):
+        assert key in text, key
+    assert ("- CUDA (PyTorch build):" in text) != ("- ROCm:" in text)
     assert socket.gethostname() not in text
     user = getpass.getuser()
     # A very short user name occurs in normal words, so only a longer

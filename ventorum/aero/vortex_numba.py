@@ -535,6 +535,34 @@ if HAVE_NUMBA:
         return out
 
     @njit(cache=True, parallel=True)
+    def fold_wake_kernel(table, inverse, sign, column, n_unknowns):
+        """Fold a shared wake table [1/m] into unknown columns in source order.
+
+        Parameters
+        ----------
+        table : (m, n_pairs) array
+            Normal velocity per unit circulation [1/m].
+        inverse : (n_sources,) array
+            Pair index of each source.
+        sign : (n_sources,) array
+            Source circulation multiplier.
+        column : (n_sources,) array
+            Unknown index of each source.
+        n_unknowns : int
+            Number of unknown columns.
+
+        Returns
+        -------
+        (m, n_unknowns) array
+            Normal velocity per unit circulation [1/m].
+        """
+        out = np.zeros((table.shape[0], n_unknowns))
+        for i in prange(table.shape[0]):
+            for j in range(inverse.size):
+                out[i, column[j]] += table[i, inverse[j]] * sign[j]
+        return out
+
+    @njit(cache=True, parallel=True)
     def trefftz_normalwash_kernel(q, q_normal, p, gamma, d, rc2, src_group, tg_group, tg_rc2, use_tg):
         """Return the normal wash (m,) of 2-D point vortices in the Trefftz plane.
 

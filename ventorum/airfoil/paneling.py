@@ -61,7 +61,7 @@ _MAX_SMOOTHING = 31
 _MAX_SIGMA = _FINE_GRID / 8.0
 #: Maximum fixed-point passes in `repanel`.
 _MAX_PASSES = 12
-#: Pass-to-pass stop tolerance: maximum node shift [chord units].
+#: Pass-to-pass stop tolerance as a fraction of the input chord.
 _FIXED_TOL = 1e-9
 
 
@@ -114,12 +114,10 @@ class AirfoilSpline:
     coords : array_like, shape (N, 2)
         Airfoil coordinates [chord units] in Selig order (counterclockwise).
 
-    Attributes
-    ----------
-    length : float
-        Total arc length [chord units].
-    s_leading_edge : float
-        Arc length position [chord units] of the leading edge.
+    Notes
+    -----
+    The properties :attr:`length` and :attr:`s_leading_edge` give the total
+    arc length and the leading-edge arc length position [chord units].
     """
 
     def __init__(self, coords: np.ndarray) -> None:
@@ -269,7 +267,7 @@ class AirfoilSpline:
     def curvature(self, s: np.ndarray | float) -> np.ndarray:
         """Evaluate the curvature magnitude at arc length positions.
 
-        The curvature uses kappa = |x' y'' - y' x''| / (x'^2 + y'^2)^1.5.
+        The curvature uses ``kappa = abs(x' y'' - y' x'') / (x'^2 + y'^2)^1.5``.
 
         Parameters
         ----------
@@ -419,7 +417,7 @@ def repanel(
     (see Warns) and returns the nodes of the last pass.
 
     The fit-and-equidistribute pass repeats through the new nodes for at most
-    12 passes or until the largest node shift is at most 1e-9 chord units.
+    12 passes or until the largest node shift is at most 1e-9 of the input chord.
     When the shift stays above 1e-9 after 12 passes, the function emits a
     RuntimeWarning with the last shift and returns the nodes of the last pass.
 
@@ -457,7 +455,7 @@ def repanel(
     -----
     RuntimeWarning
         When the fixed-point iteration stops after 12 passes with the
-        largest node shift still above 1e-9 chord units. The warning gives
+        largest node shift still above 1e-9 of the input chord. The warning gives
         the last shift, and the nodes of the last pass are returned.
     UserWarning
         When the weight smoothing cannot bring the adjacent panel length
@@ -471,9 +469,9 @@ def repanel(
         )
     if le_refinement < 0.0 or te_refinement < 0.0 or curvature_weight < 0.0:
         raise ValueError("refinement weights must be nonnegative")
-    nodes = _equidistribute_pass(
-        AirfoilSpline(coords), n_panels, le_refinement, te_refinement, curvature_weight
-    )
+    spline = AirfoilSpline(coords)
+    chord = float(np.linalg.norm(spline(spline.s_leading_edge) - spline._te_mid))
+    nodes = _equidistribute_pass(spline, n_panels, le_refinement, te_refinement, curvature_weight)
     shift = 0.0
     for _ in range(_MAX_PASSES):
         update = _equidistribute_pass(
@@ -483,14 +481,14 @@ def repanel(
             te_refinement,
             curvature_weight,
         )
-        shift = float(np.max(np.linalg.norm(update - nodes, axis=1)))
+        shift = float(np.max(np.linalg.norm(update - nodes, axis=1))) / chord
         nodes = update
         if shift <= _FIXED_TOL:
             break
     else:
         warnings.warn(
             f"repanel: fixed-point iteration did not reach the tolerance {_FIXED_TOL} "
-            f"in {_MAX_PASSES} passes; last node shift was {shift:.3e} chord units.",
+            f"in {_MAX_PASSES} passes. The last node shift was {shift:.3e} of the input chord.",
             RuntimeWarning,
             stacklevel=2,
         )

@@ -10,7 +10,7 @@ Mathematical derivation
 -----------------------
 Consider one wake strip starting at corners ``(p_L, p_R)`` [m] and extending
 along the unit wake direction ``d`` [-] for ``xi in [0, inf)`` with harmonic
-ring (doublet) circulation
+ring (doublet) circulation::
 
     Gamma_tail(xi) = Gamma_0 exp(-i kappa xi),    kappa = omega / V_inf = 2 k / c_ref [1/m].
 
@@ -29,7 +29,7 @@ three parts (per unit ``Gamma_0``):
    and this segment cancels the trailing segment of the last discrete wake ring.
 2. **Two semi-infinite oscillatory trailing filaments** along ``+d`` from ``p_R``
    (strength ``+exp(-i kappa xi)``) and ``p_L`` (strength ``-exp(-i kappa xi)``).
-   With ``r_e = P - p_e``, ``a_e = -(r_e . d)`` and ``rho_e^2 = |d x r_e|^2``:
+   With ``r_e = P - p_e``, ``a_e = -(r_e . d)`` and ``rho_e^2 = |d x r_e|^2``::
 
        v_trail,e(P) = +/- (1 / 4 pi) (d x r_e) int_0^inf exp(-i kappa xi) / ((xi + a_e)^2 + rho_e^2)^(3/2) dxi.
 
@@ -37,7 +37,7 @@ three parts (per unit ``Gamma_0``):
 3. **Continuous oscillatory shed vorticity sheet** of density
    ``gamma_shed(xi) = dGamma_tail/dxi = -i kappa exp(-i kappa xi)`` along the
    unit span vector ``u_s = (p_R - p_L) / |p_R - p_L|``. Integrating along the
-   span segment analytically at fixed ``xi`` yields
+   span segment analytically at fixed ``xi`` yields::
 
        v_span(P) = (-i kappa / 4 pi) int_0^inf exp(-i kappa xi) (v_0 - xi v_1)
                    * [ (-t_R + xi (d . u_s)) / rad_R(xi) - (-t_L + xi (d . u_s)) / rad_L(xi) ]
@@ -59,6 +59,14 @@ into the real decaying exponential ``exp(-kappa u) in (0, 1]``, eliminating
 oscillation and overflow at all reduced frequencies and ground heights. The
 substitution ``u = L tan(theta)`` with ``L = min(a_min, 2 / kappa)`` maps
 ``[0, inf)`` to ``[0, pi/2)`` for 32-point Gauss-Legendre quadrature.
+
+Analyticity alone does not ensure that this fixed rule resolves branch
+points near the contour. For ``0 < a_min < max(rho_L, rho_R)``, first
+integrate a graded real segment ``[0, pad]`` with zero added core. Use the
+same geometric pad and grading as below, then start the contour at ``pad``
+with scale ``min(pad, 2 / kappa)``. This selective rule is a numerical
+construction from the Biot-Savart decomposition above, not a new wake model.
+All other upstream pairs retain the original contour.
 
 When an evaluation point lies aft of the tail start (``a_min <= 0``, for
 example a tailplane more than the discrete wake length behind a wing), the
@@ -349,6 +357,59 @@ def _real_segment_integrals(
     return I_tr_R, I_tr_L, I_sp0, I_sp1
 
 
+def _upstream_integrals(
+    a_L: np.ndarray,
+    a_R: np.ndarray,
+    rho2_L: np.ndarray,
+    rho2_R: np.ndarray,
+    v0_sq: np.ndarray,
+    v0_dot_v1: np.ndarray,
+    v1_sq: np.ndarray,
+    tL_0: np.ndarray,
+    tR_0: np.ndarray,
+    d_dot_us: np.ndarray,
+    L_scale: np.ndarray,
+    kappa: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Resolve near-start upstream pairs with a graded real segment [m].
+
+    Only ``0 < a_min < max(rho_L, rho_R)`` uses the added segment. Its
+    endpoint is the existing geometric pad. The added segment has zero
+    core, consistent with the upstream contour. Other pairs use the
+    original contour with the original scale and arithmetic.
+    """
+    fields = (a_L, a_R, rho2_L, rho2_R, v0_sq, v0_dot_v1, v1_sq, tL_0, tR_0, d_dot_us)
+    a_min = np.minimum(np.minimum(a_L, a_R), -v0_dot_v1 / np.maximum(v1_sq, 1e-300))
+    selected = (a_min > 0.0) & (a_min < np.sqrt(np.maximum(rho2_L, rho2_R)))
+    if not np.any(selected):
+        return _contour_integrals(*fields, L_scale, kappa)
+
+    result = [np.empty(a_L.shape, dtype=np.complex128) for _ in range(4)]
+    safe = ~selected
+    if np.any(safe):
+        values = _contour_integrals(*(f[safe] for f in fields), L_scale[safe], kappa)
+        for dest, value in zip(result, values, strict=True):
+            dest[safe] = value
+
+    chosen = [f[selected] for f in fields]
+    rc2 = np.zeros(chosen[0].size)
+    width = np.abs(chosen[7] - chosen[8])
+    _, pad, centers, scales = _segment_layout(*chosen[:7], rc2, width)
+    n_wave = _n_wave_panels(kappa, pad)
+    batch = max(1, _TAIL_CHUNK_BYTES // (4 * 64 * (3 + n_wave) * 16))
+    indices = np.flatnonzero(selected)
+    for start in range(0, indices.size, batch):
+        end = min(start + batch, indices.size)
+        f = [x[start:end] for x in chosen]
+        xi_0 = pad[start:end]
+        xi, weights = _graded_segment_nodes(xi_0, centers[start:end], scales[start:end], kappa, n_wave)
+        first = _real_segment_integrals(*f, xi, weights, kappa, rc2[start:end])
+        last = _contour_integrals(*f, np.minimum(xi_0, 2.0 / kappa), kappa, xi_shift=xi_0)
+        for dest, real, contour in zip(result, first, last, strict=True):
+            dest.flat[indices[start:end]] = real + contour
+    return tuple(result)
+
+
 def harmonic_tail_velocity(
     P: np.ndarray,
     p_left: np.ndarray,
@@ -446,7 +507,7 @@ def harmonic_tail_velocity(
 
         if bool(np.all(a_min > 0.0)):
             L_scale = np.minimum(a_min, 2.0 / kap)
-            I_tr_R, I_tr_L, I_sp0, I_sp1 = _contour_integrals(
+            I_tr_R, I_tr_L, I_sp0, I_sp1 = _upstream_integrals(
                 a_L, a_R, rho2_L, rho2_R, v0_sq, v0_dot_v1, v1_sq_2d,
                 tL_0, tR_0, dus_2d, L_scale, kap,
             )
@@ -458,7 +519,7 @@ def harmonic_tail_velocity(
             pos = a_min > 0.0
             if np.any(pos):
                 L_p = np.minimum(a_min[pos], 2.0 / kap)
-                rR, rL, s0, s1 = _contour_integrals(
+                rR, rL, s0, s1 = _upstream_integrals(
                     a_L[pos], a_R[pos], rho2_L[pos], rho2_R[pos],
                     v0_sq[pos], v0_dot_v1[pos], v1_sq_2d[pos],
                     tL_0[pos], tR_0[pos], dus_2d[pos], L_p, kap,
@@ -548,6 +609,102 @@ def harmonic_tail_normal_influence(
         raise ValueError(f"Expected normals of shape {P_arr.shape}, got {n_arr.shape}.")
     v = harmonic_tail_velocity(P_arr, p_left, p_right, wake_dir, kappa, rc)
     return np.einsum("msi,mi->ms", v, n_arr)
+
+
+def _displaced_contour_integrals(a: np.ndarray, rho2: np.ndarray, kappa: float) -> np.ndarray:
+    """Return J30, J31, J50 and J51 [1/m^2, 1/m, 1/m^4, 1/m^3].
+
+    Use the same 64-node rule as :func:`_displaced_ray_contour`. Select the
+    compiled backend with the existing ring-kernel backend policy.
+    """
+    from ventorum.aero.vortex_ring import _ring_backend
+
+    if _ring_backend() == "numba":
+        from ventorum.unsteady.tail_numba import displaced_contour_integrals
+
+        return displaced_contour_integrals(
+            np.ascontiguousarray(a).ravel(), np.ascontiguousarray(rho2).ravel(),
+            kappa, _TAN2_64, _DTAN2_W_64,
+        ).reshape((*a.shape, 4))
+
+    L_scale = np.minimum(np.sqrt(a * a + rho2), 2.0 / kappa)
+    uv = L_scale[..., None] * _TAN2_64
+    du_w = L_scale[..., None] * _DTAN2_W_64
+    xi = (1.0 - 1.0j) * uv
+    decay = np.exp(-np.minimum(kappa * uv, 700.0))
+    osc = np.exp(-1j * kappa * uv)
+    wt = (1.0 - 1.0j) * du_w * decay * osc
+    s = xi + a[..., None]
+    r2 = s * s + rho2[..., None]
+    inv_r3 = 1.0 / (np.sqrt(r2) * r2)
+    inv_r5 = inv_r3 / r2
+    return np.stack([
+        np.sum(wt * inv_r3, axis=-1), np.sum((wt * xi) * inv_r3, axis=-1),
+        np.sum(wt * inv_r5, axis=-1), np.sum((wt * xi) * inv_r5, axis=-1),
+    ], axis=-1)
+
+
+class _DisplacedTailPlan:
+    """Reuse upstream filament integrals across motions at one frequency.
+
+    Inputs have the units of :func:`displaced_steady_tail_velocity`. Equal
+    start points and directions share the scalar quadrature. Displacements
+    stay separate, including at a control hinge. Aft points retain the
+    original graded real-segment path and its strip-dependent core radii.
+    """
+
+    def __init__(self, P, p_left, p_right, wake_dir, kappa, wake_length, rc):
+        self.args = (P, p_left, p_right, wake_dir)
+        self.kappa, self.wake_length, self.rc = kappa, wake_length, rc
+        self.n_strips = len(p_left)
+        wd = _broadcast_wake_dir(wake_dir, self.n_strips)
+        keys = np.column_stack([np.vstack([p_right, p_left]), np.tile(wd, (2, 1))])
+        unique, self.inverse = np.unique(keys, axis=0, return_inverse=True)
+        self.n_filaments = len(unique)
+        self.d = unique[:, 3:]
+        self.r = np.asarray(P)[:, None, :] - unique[None, :, :3]
+        self.a = -np.einsum("msi,si->ms", self.r, self.d)
+        self.dx = cross3(self.d[None], self.r)
+        rho2 = np.einsum("msi,msi->ms", self.dx, self.dx)
+        self.fallback = kappa == 0.0 or not np.all(self.a > 0.0)
+        self.integrals = None
+        if not self.fallback:
+            self.norm = np.sqrt(self.a * self.a + rho2)
+            self.integrals = np.empty((*self.a.shape, 4), dtype=np.complex128)
+            step = max(1, _TAIL_CHUNK_BYTES // max(1, self.n_filaments * 64 * 16))
+            for i0 in range(0, len(P), step):
+                slc = slice(i0, i0 + step)
+                self.integrals[slc] = _displaced_contour_integrals(self.a[slc], rho2[slc], kappa)
+        self.nbytes = sum(value.nbytes for value in vars(self).values() if isinstance(value, np.ndarray))
+
+    def velocity(self, u_left, u_right):
+        """Combine cached integrals with corner displacements [m or m/rad]."""
+        if self.fallback:
+            return displaced_steady_tail_velocity(
+                *self.args, u_left, u_right, self.kappa, self.wake_length, self.rc,
+            )
+        n = self.n_strips
+        out = np.zeros((self.r.shape[0], n, 3), dtype=np.complex128)
+        for sign, ids, u in ((1.0, self.inverse[:n], u_right), (-1.0, self.inverse[n:], u_left)):
+            u = _broadcast_disp(u, n, "displacement")[None]
+            r, d, a, norm = self.r[:, ids], self.d[None, ids], self.a[:, ids], self.norm[:, ids]
+            dxr = self.dx[:, ids]
+            dxu = cross3(d, u)
+            uxr = cross3(u, r)
+            rdu = np.einsum("...i,...i->...", r, u)
+            ddu = np.einsum("...i,...i->...", d, u)
+            D = norm * (norm + a)
+            dD = -(2.0 + a / norm) * rdu + norm * ddu
+            static = _INV_4PI * (-dxu / D[..., None] - dxr * (dD / (D * D))[..., None])
+            j30, j31, j50, j51 = np.moveaxis(self.integrals[:, ids], -1, 0)
+            kap = self.kappa
+            osc = _INV_4PI * (
+                ((-1j * kap) * uxr - dxu) * j30[..., None]
+                + (1j * kap) * (-dxu) * j31[..., None]
+                + 3.0 * dxr * (rdu * j50 - ddu * j51)[..., None]
+            )
+            out += sign * (np.exp(-1j * kap * self.wake_length) * osc - static)
+        return out
 
 
 def _displaced_ray_contour(

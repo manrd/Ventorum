@@ -44,7 +44,8 @@ def test_wake_line_turns_to_free_stream():
            "drag at the wake end falls: the momentum thickness at the trailing edge is smaller "
            "than on the closed section, and the model has no base-drag term beyond the gap thickness in the "
            "displacement thickness of the wake start (Drela 1989). The difference is of the same size as the "
-           "difference between the Squire-Young drag and the surface drag. No correction is applied.",
+           "difference between the Squire-Young drag and the surface drag. The default path applies no "
+           "correction; see the test with base_drag=True.",
     strict=True)
 def test_blunt_trailing_edge_drag():
     """A section with a 0.5 % chord trailing-edge gap converges and has more drag than the closed one."""
@@ -59,6 +60,41 @@ def test_blunt_trailing_edge_drag():
     assert rc.converged and rb.converged, (rc.reason, rb.reason)
     assert rb.Cd > rc.Cd
     print(f"\n[wake] Cd closed {rc.Cd:.5f}, 0.5 % gap {rb.Cd:.5f}")
+
+
+@pytest.mark.slow
+def test_blunt_trailing_edge_drag_with_base_drag_option():
+    """With ``base_drag=True`` the section with a 0.5 % chord gap has more drag than the closed one.
+
+    The trend then comes from the added base term (Hoerner 1965, as
+    applied by Grasso 2014), not from the coupled solution: the wake
+    drag of the open section stays below that of the closed one (see
+    the expected failure above). The test also checks the term itself.
+    """
+    from ventorum.panel2d.coupling import build_coupling_system
+
+    closed = airfoil("0012", closed_te=True).repanel(n_panels=160).coords
+    blunt = closed.copy()
+    n = len(blunt)
+    upper = np.arange(n) < n // 2
+    ramp = 0.0025 * blunt[:, 0] ** 2
+    blunt[:, 1] += np.where(upper, ramp, -ramp)
+    rc = _solve(closed, 2.0, 1e6, base_drag=True)
+    rb = _solve(blunt, 2.0, 1e6, base_drag=True)
+    plain = _solve(blunt, 2.0, 1e6)
+    assert rc.converged and rb.converged and plain.converged, (rc.reason, rb.reason, plain.reason)
+    # A sharp edge has no base term.
+    assert rc.Cd == _solve(closed, 2.0, 1e6).Cd
+    # The option changes only the outputs: the same solution, plus the term.
+    assert np.array_equal(rb.wake["theta"], plain.wake["theta"])
+    system = build_coupling_system(blunt, 2.0)
+    h = system.te_gap / system.chord_ref
+    assert h == pytest.approx(0.005, rel=1e-3)
+    base = 0.135 * h ** (4 / 3) / plain.Cd ** (1 / 3)
+    assert rb.Cd == pytest.approx(plain.Cd + base, rel=1e-12)
+    assert rb.Cd_pressure == pytest.approx(plain.Cd_pressure + base, rel=1e-12)
+    assert rb.Cd > rc.Cd
+    print(f"\n[wake] base_drag=True: Cd closed {rc.Cd:.5f}, 0.5 % gap {rb.Cd:.5f}")
 
 
 _FLAP10_XFAIL = pytest.mark.xfail(
@@ -235,7 +271,7 @@ def test_wake_sawtooth_note_only_on_converged_rows():
 
 
 @pytest.mark.slow
-def test_false_low_lift_branch_is_flagged():
+def test_false_low_lift_branch_is_flagged(former_sharp_edge):
     """Regression: the false low-lift branch of a sharp NACA 0012 (200 panels, Re 1e6, 2 deg) gives a warning.
 
     The solve converges on a false branch with an odd-even near wake (Cl about 0.13 instead of about
@@ -257,7 +293,7 @@ def test_false_low_lift_branch_is_flagged():
 
 
 @pytest.mark.slow
-def test_false_branch_restart_from_the_quasi_simultaneous_estimate():
+def test_false_branch_restart_from_the_quasi_simultaneous_estimate(former_sharp_edge):
     """A flagged angle is solved again from the quasi-simultaneous first estimate (sharp NACA 0012, 160 panels).
 
     At 0.5 deg and Re 1e6 the direct cold start converges on the false branch (Cl 0.028, sawtooth index
@@ -275,7 +311,7 @@ def test_false_branch_restart_from_the_quasi_simultaneous_estimate():
 
 
 @pytest.mark.slow
-def test_false_branch_restart_from_a_lower_angle():
+def test_false_branch_restart_from_a_lower_angle(former_sharp_edge):
     """A flagged angle of a sweep is solved again by a warm start from the nearest lower unflagged angle.
 
     Sharp NACA 0012, 200 panels, Re 1e6: the single-angle solve at 2 deg stays on the false branch (see
@@ -310,7 +346,7 @@ def test_false_branch_restart_from_a_lower_angle():
 
 
 @pytest.mark.slow
-def test_false_branch_restart_of_a_negative_angle_from_a_higher_angle():
+def test_false_branch_restart_of_a_negative_angle_from_a_higher_angle(former_sharp_edge):
     """A flagged negative angle is solved again by a warm start from the next angle closer to 0 deg.
 
     Mirror of test_false_branch_restart_from_a_lower_angle: the sharp NACA 0012 (200 panels, Re 1e6) is

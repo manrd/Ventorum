@@ -4,11 +4,11 @@
 The module supports:
 
 1. Independent Ventorum instances. Each instance has its own geometry,
-   flight condition, solver settings, case specification and worker pool.
+   flight condition, solver settings and case specification.
 2. Concurrent runs of many instances in threads. The instances do not
    share state.
-3. Nested concurrency. Each instance can use many workers for its own
-   computations (for example angle-of-attack sweeps).
+3. An instance that runs alone can use many workers for its sweep.
+   An instance inside a worker runs its cases without a second pool.
 """
 
 from __future__ import annotations
@@ -29,7 +29,17 @@ from ventorum.core.datatypes import (
     SolverResult,
     SolverSettings,
 )
+from ventorum.core.errors import InputError
 from ventorum.utils.progress import MultiInstanceProgressTracker
+from ventorum.utils.validation import _check_boolean, _check_int, _check_type, _finite_table, _finite_value
+
+
+def _sweep_angles(values) -> np.ndarray:
+    """Check the sweep angles [deg] before conversion to radians."""
+    angles = _finite_table("alpha_sweep_deg", values)
+    if angles.ndim != 1 or angles.size == 0:
+        raise InputError("alpha_sweep_deg must be a nonempty one-dimensional sequence of angles [deg].")
+    return angles
 
 
 def _lift_to_drag(res: SolverResult) -> float:
@@ -43,8 +53,8 @@ class Ventorum:
     """An independent instance of the Ventorum solver.
 
     Each instance is a self-contained execution context that encapsulates its own
-    aerodynamic geometry, flight conditions, solver settings, and dedicated internal
-    worker pool. Multiple instances can execute concurrently in threads with
+    aerodynamic geometry, flight conditions and solver settings.
+    Multiple instances can execute concurrently in threads with
     guaranteed thread safety and complete absence of inter-instance interference.
 
     The instance keeps the results of its last run. ``last_run_mode`` is ``"single"``
@@ -83,8 +93,9 @@ class Ventorum:
     n_panels : int or None
         Panels per semi-span. None: 80 if *settings* is None, otherwise the
         value of *settings*.
-    V_inf : float
-        Free-stream velocity [m/s] (default 50.0).
+    V_inf : float or None
+        Free-stream velocity [m/s] (default 50.0 without a condition).
+        A shorthand that conflicts with *condition* is refused.
     alpha_deg : float or None
         Baseline angle of attack in degrees (default 5.0).
     use_symmetry : bool or None
@@ -108,13 +119,22 @@ class Ventorum:
         backend: str = "auto",
         solver: str | None = None,
         n_panels: int | None = None,
-        V_inf: float = 50.0,
+        V_inf: float | None = None,
         alpha_deg: float | None = None,
         use_symmetry: bool | None = None,
         case_id: str | None = None,
         metadata: dict[str, Any] | None = None,
     ):
         from ventorum.utils.deprecation import canonical_settings, canonical_solver
+        from ventorum import _check_shorthand
+
+        if alpha_deg is not None:
+            _finite_value("alpha_deg [deg]", alpha_deg)
+        if V_inf is not None:
+            _finite_value("V_inf [m/s]", V_inf)
+        if backend is not None:
+            _check_type("backend", backend, str)
+        _check_shorthand(condition, None, alpha_deg, V_inf, None)
 
         if solver is not None:
             solver = canonical_solver(solver)
@@ -144,7 +164,7 @@ class Ventorum:
             self.condition = condition.clone()
         else:
             alpha_rad = np.radians(alpha_deg) if alpha_deg is not None else np.radians(5.0)
-            self.condition = FlightCondition(V_inf=V_inf, alpha=alpha_rad)
+            self.condition = FlightCondition(V_inf=50.0 if V_inf is None else V_inf, alpha=alpha_rad)
 
         # Build solver settings. The defaults apply only when no settings are given.
         if settings is not None:
@@ -154,13 +174,16 @@ class Ventorum:
         if solver is not None:
             self.settings.solver_type = solver
         if n_panels is not None:
-            self.settings.n_panels = int(n_panels)
+            self.settings.n_panels = _check_int("n_panels", n_panels)
         if use_symmetry is not None:
+            _check_boolean("use_symmetry", use_symmetry)
             self.settings.use_symmetry = bool(use_symmetry)
 
         # Sweep configuration
         if alpha_sweep_deg is not None:
-            self.alpha_sweep_deg = np.asarray(alpha_sweep_deg, dtype=float)
+            # A copy: the instance keeps its own angles [deg], independent of the
+            # array of the caller and of other instances made from it.
+            self.alpha_sweep_deg = _sweep_angles(alpha_sweep_deg).copy()
         else:
             self.alpha_sweep_deg = None
 
@@ -195,12 +218,13 @@ class Ventorum:
 
         cond = condition.clone() if condition is not None else self.condition.clone()
         if alpha_deg is not None:
-            cond.alpha = float(np.radians(alpha_deg))
+            cond.alpha = float(np.radians(_finite_value("alpha_deg [deg]", alpha_deg)))
         if V_inf is not None:
-            cond.V_inf = float(V_inf)
+            cond.V_inf = _finite_value("V_inf [m/s]", V_inf)
 
         sett = settings.clone() if settings is not None else self.settings.clone()
         if use_symmetry is not None:
+            _check_boolean("use_symmetry", use_symmetry)
             sett.use_symmetry = bool(use_symmetry)
         res = package_analyze(self.aircraft, condition=cond, settings=sett)
         with self._lock:
@@ -208,7 +232,10 @@ class Ventorum:
             self.sweep_results = None
             self.sweep_alphas_deg = None
             self.last_run_mode = "single"
+            self.last_settings = sett
             self.last_alpha_deg = float(np.degrees(cond.alpha))
+            self.status = "completed"
+            self.error = None
         return res
 
     def analyze_sweep(
@@ -221,7 +248,7 @@ class Ventorum:
         progress: bool = False,
         use_symmetry: bool | None = None,
     ) -> list[SolverResult]:
-        """Execute an angle-of-attack sweep using this instance's worker pool.
+        """Execute an angle-of-attack sweep with the shared parallel planner.
 
         Parameters
         ----------
@@ -255,7 +282,7 @@ class Ventorum:
             raise ValueError(f"Instance '{self.name}' has no geometry assigned.")
 
         alphas = (
-            np.asarray(alpha_deg_range, dtype=float)
+            _sweep_angles(alpha_deg_range)
             if alpha_deg_range is not None
             else self.alpha_sweep_deg
         )
@@ -263,14 +290,17 @@ class Ventorum:
             raise ValueError("No alpha range provided for sweep.")
 
         workers = n_jobs if n_jobs is not None else self.n_jobs
+        if backend is not None:
+            _check_type("backend", backend, str)
         b_end = backend.lower() if backend is not None else self.backend
 
         cond = self.condition.clone()
         if V_inf is not None:
-            cond.V_inf = float(V_inf)
+            cond.V_inf = _finite_value("V_inf [m/s]", V_inf)
 
         sett = self.settings.clone()
         if use_symmetry is not None:
+            _check_boolean("use_symmetry", use_symmetry)
             sett.use_symmetry = bool(use_symmetry)
 
         alpha_rad = np.radians(alphas)
@@ -294,6 +324,8 @@ class Ventorum:
             self.result = None
             self.last_run_mode = "sweep"
             self.last_alpha_deg = None
+            self.status = "completed"
+            self.error = None
         return results
 
     def run(self, progress: bool = False) -> SolverResult | list[SolverResult]:
@@ -333,6 +365,13 @@ class Ventorum:
                 self.error = str(exc)
             raise
 
+    def _summary_settings(self) -> SolverSettings:
+        """Return the settings of the last single run, else the configured settings."""
+        last = getattr(self, "last_settings", None)
+        if self.last_run_mode == "single" and self.result is not None and last is not None:
+            return last
+        return self.settings
+
     def get_summary(self) -> dict[str, Any]:
         """Return a structured summary of this instance's case and results.
 
@@ -348,8 +387,10 @@ class Ventorum:
                 "execution_time_s": self.execution_time,
                 "n_jobs": self.n_jobs,
                 "backend": self.backend,
-                "solver_type": self.settings.solver_type,
-                "n_panels": self.settings.n_panels,
+                # The settings of the last single run (they can differ from the
+                # configured settings when analyze got its own settings).
+                "solver_type": self._summary_settings().solver_type,
+                "n_panels": self._summary_settings().n_panels,
                 "error": self.error,
             }
 
@@ -436,7 +477,8 @@ class Ventorum:
         *,
         cl_tolerance_pct: float | None = None,
         cdi_tolerance_pct: float | None = None,
-        target_metric: Literal["both", "CL", "CDi", "circulation"] = "both",
+        target_metric: Literal["both", "CL", "CDi", "circulation", "CY", "Cl", "Cn", "CY_beta", "Cl_beta",
+                               "Cn_beta"] = "both",
         spacing_schemes: Sequence[str] | str = ("auto", "half-cosine", "cosine", "uniform"),
         panel_counts: Sequence[int] | None = None,
         ref_n_panels: int = 160,
@@ -539,9 +581,9 @@ def run_parallel_instances(
 ) -> list[Ventorum]:
     """Execute multiple independent Ventorum instances concurrently in parallel.
 
-    Each instance executes its designated aerodynamic case, using its own dedicated
-    worker pool (`instance.n_jobs`), providing full hierarchical / nested
-    parallelism with verified zero-crosstalk.
+    Each instance executes its case inside one worker. Its sweep does not
+    start another pool. ``instance.n_jobs`` applies when the instance runs
+    alone, including a serial instance backend.
 
     Parameters
     ----------
@@ -566,15 +608,19 @@ def run_parallel_instances(
     list[Ventorum]
         The completed instances in original input order with results populated.
     """
+    for index, instance in enumerate(instances):
+        _check_type(f"instances[{index}]", instance, Ventorum)
+    _check_type("instance_backend", instance_backend, str)
     if not instances:
         return []
 
     total_instances = len(instances)
     if max_concurrent_instances is not None and max_concurrent_instances != "auto":
-        max_workers = int(max_concurrent_instances)
+        max_workers = _check_int("max_concurrent_instances", max_concurrent_instances)
+        if max_workers < 1:
+            raise InputError("max_concurrent_instances must be a positive integer.")
     else:
         max_workers = min(total_instances, os.cpu_count() or 1)
-    max_workers = max(1, max_workers)
 
     effective_backend = "thread" if instance_backend.lower() == "auto" else instance_backend.lower()
     if effective_backend not in ("thread", "serial"):

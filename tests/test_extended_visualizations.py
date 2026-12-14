@@ -54,9 +54,18 @@ def aircraft_and_results():
 
 
 def _span_loading_value(result) -> float:
-    """L'(y) = rho * V_inf * gamma at the first station of the first surface."""
-    sw0 = result.spanwise[0]
-    return result.condition.rho * result.condition.V_inf * sw0.gamma[0]
+    """Stability-axis lift per strip width [N/m] at the first station of the first surface.
+
+    The plots show the lift of the solved strip forces (owner decision 2026-12-08), so that the
+    plotted loading integrates to CL q S_ref. The lift direction normal to the free stream in the
+    body x-z plane is (-sin(alpha), 0, cos(alpha)); this case has no sideslip.
+    """
+    lat = result.details["lattice"]
+    force = result.details["loads"].strip_force
+    strip = lat.surfaces[0].strips.start
+    alpha = result.condition.alpha
+    lift = -force[strip, 0] * np.sin(alpha) + force[strip, 2] * np.cos(alpha)
+    return float(lift / lat.width[strip])
 
 
 def _dashboard_table(fig, result) -> None:
@@ -71,7 +80,7 @@ def _dashboard_table(fig, result) -> None:
 
 
 def _dashboard_span_panel(fig, result) -> None:
-    """The span loading panel of the dashboard plots rho * V_inf * gamma."""
+    """The span loading panel of the dashboard plots the stability-axis lift per strip width."""
     panels = [ax for ax in fig.axes if ax.get_ylabel() == r"$L'(y)$ [N/m]"]
     assert len(panels) == 1
     assert panels[0].get_xlabel() == "Spanwise Y [m]"

@@ -1,0 +1,1296 @@
+{
+  "False": {
+    "arrays": [
+      {
+        "path": "lattice.a",
+        "shape": [
+          384,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 237.23104255632313,
+        "sum_abs": 1334.124445138374,
+        "weighted_sum": 710.7714247044605
+      },
+      {
+        "path": "lattice.b",
+        "shape": [
+          384,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 413.20997581830215,
+        "sum_abs": 1334.124445138374,
+        "weighted_sum": 974.9176563897295
+      },
+      {
+        "path": "lattice.a_te",
+        "shape": [
+          384,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 510.5727785101632,
+        "sum_abs": 1623.659569319391,
+        "weighted_sum": 1119.7238516787172
+      },
+      {
+        "path": "lattice.b_te",
+        "shape": [
+          384,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 686.5517085131062,
+        "sum_abs": 1623.6595693193908,
+        "weighted_sum": 1381.7925934842235
+      },
+      {
+        "path": "lattice.cp",
+        "shape": [
+          384,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 342.3897962600682,
+        "sum_abs": 1351.8325581403478,
+        "weighted_sum": 869.5020277713747
+      },
+      {
+        "path": "lattice.normal_bc",
+        "shape": [
+          384,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 394.5329467788037,
+        "sum_abs": 416.5767295584886,
+        "weighted_sum": 589.5693652907438
+      },
+      {
+        "path": "lattice.panel_strip",
+        "shape": [
+          384
+        ],
+        "dtype": "<i8",
+        "nonfinite": 0,
+        "sha256": "24e4701fa89d113162a504e7371696311f6e7cb3dab75de02eb73343ece44599"
+      },
+      {
+        "path": "lattice.panel_mirror",
+        "shape": [
+          384
+        ],
+        "dtype": "<i8",
+        "nonfinite": 0,
+        "sha256": "3cf3c9388d14654a34450a182edb1a37be0344e322add3baa48c422650224c26"
+      },
+      {
+        "path": "lattice.panel_length",
+        "shape": [
+          384
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 35.73250401089211,
+        "sum_abs": 35.73250401089211,
+        "weighted_sum": 53.59791556827655
+      },
+      {
+        "path": "lattice.strip_surface",
+        "shape": [
+          24
+        ],
+        "dtype": "<i8",
+        "nonfinite": 0,
+        "sha256": "5d89f056865052bcb89c910d2d62872e029fb273c3db03f8968a52a41593c1b5"
+      },
+      {
+        "path": "lattice.le_left",
+        "shape": [
+          24,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": -2.658803618865291,
+        "sum_abs": 65.8094080506821,
+        "weighted_sum": 18.32147192998323
+      },
+      {
+        "path": "lattice.le_right",
+        "shape": [
+          24,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 8.341635144166624,
+        "sum_abs": 65.8094080506821,
+        "weighted_sum": 34.98696843460651
+      },
+      {
+        "path": "lattice.te_left",
+        "shape": [
+          24,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 31.910798656885195,
+        "sum_abs": 101.47872308246194,
+        "weighted_sum": 69.80477793374824
+      },
+      {
+        "path": "lattice.te_right",
+        "shape": [
+          24,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 42.90948178206914,
+        "sum_abs": 101.47872308246193,
+        "weighted_sum": 86.1825065810343
+      },
+      {
+        "path": "lattice.qc_mid",
+        "shape": [
+          24,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 11.64894557439064,
+        "sum_abs": 74.62027998224869,
+        "weighted_sum": 39.73826823910337
+      },
+      {
+        "path": "lattice.dl",
+        "shape": [
+          24,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 11.0,
+        "sum_abs": 11.326472378449893,
+        "weighted_sum": 16.586565759169353
+      },
+      {
+        "path": "lattice.chord",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 35.732504010892114,
+        "sum_abs": 35.732504010892114,
+        "weighted_sum": 53.598756016338164
+      },
+      {
+        "path": "lattice.twist",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 0.27358078026975113,
+        "sum_abs": 0.49858736276295923,
+        "weighted_sum": 0.4103711704046267
+      },
+      {
+        "path": "lattice.width",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 11.004843670579366,
+        "sum_abs": 11.004843670579366,
+        "weighted_sum": 16.50726550586905
+      },
+      {
+        "path": "lattice.area",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 16.487256699195267,
+        "sum_abs": 16.487256699195267,
+        "weighted_sum": 24.7308850487929
+      },
+      {
+        "path": "lattice.chord_dir",
+        "shape": [
+          24,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 23.72062867313568,
+        "sum_abs": 24.506412629949292,
+        "weighted_sum": 35.23941848779809
+      },
+      {
+        "path": "lattice.normal",
+        "shape": [
+          24,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 24.257045464401536,
+        "sum_abs": 25.19384912691612,
+        "weighted_sum": 36.53904389420398
+      },
+      {
+        "path": "lattice.normal_bc_strip",
+        "shape": [
+          24,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 24.257045464401536,
+        "sum_abs": 25.19384912691612,
+        "weighted_sum": 36.53904389420398
+      },
+      {
+        "path": "lattice.a0",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 150.79644737231007,
+        "sum_abs": 150.79644737231007,
+        "weighted_sum": 226.1946710584651
+      },
+      {
+        "path": "lattice.alpha_L0",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 0.0,
+        "sum_abs": 0.0,
+        "weighted_sum": 0.0
+      },
+      {
+        "path": "lattice.Cd0",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 0.0,
+        "sum_abs": 0.0,
+        "weighted_sum": 0.0
+      },
+      {
+        "path": "lattice.Cm0",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 0.0,
+        "sum_abs": 0.0,
+        "weighted_sum": 0.0
+      },
+      {
+        "path": "lattice.strip_mirror",
+        "shape": [
+          24
+        ],
+        "dtype": "<i8",
+        "nonfinite": 0,
+        "sha256": "f88c136ae4d26b649907f9fe3e934eb931a9f007ab22eafead26681cf5058fb3"
+      },
+      {
+        "path": "lattice.strip_is_right",
+        "shape": [
+          24
+        ],
+        "dtype": "|b1",
+        "nonfinite": 0,
+        "sha256": "092e745ec7b393aa548c4ae8e2ac1a19daa6afaf4870b3535531db90286ce882"
+      },
+      {
+        "path": "lattice.eta",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 0.0,
+        "sum_abs": 11.449397134035928,
+        "weighted_sum": 4.197401385013226
+      },
+      {
+        "path": "lattice.cp_frac",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 12.0,
+        "sum_abs": 12.0,
+        "weighted_sum": 18.310438087361657
+      },
+      {
+        "path": "lattice.strip_core_group",
+        "shape": [
+          24
+        ],
+        "dtype": "<i8",
+        "nonfinite": 0,
+        "sha256": "5d89f056865052bcb89c910d2d62872e029fb273c3db03f8968a52a41593c1b5"
+      },
+      {
+        "path": "lattice.geometric_camber",
+        "shape": [
+          24
+        ],
+        "dtype": "|b1",
+        "nonfinite": 0,
+        "sha256": "5b8b4d29020ea5b1bc427c40a0cab2bf944be057ec482110f1d12b68008cd286"
+      },
+      {
+        "path": "lattice.a_kink",
+        "shape": [
+          384,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 255.07359672698686,
+        "sum_abs": 1352.5422464610415,
+        "weighted_sum": 737.5457497316866
+      },
+      {
+        "path": "lattice.b_kink",
+        "shape": [
+          384,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 431.05205285602676,
+        "sum_abs": 1352.5422464610413,
+        "weighted_sum": 1001.6191321790905
+      },
+      {
+        "path": "lattice.leg_next",
+        "shape": [
+          384
+        ],
+        "dtype": "|b1",
+        "nonfinite": 0,
+        "sha256": "8a4182b4e5b528ef25f394fc833e361b9e05f47f3703640b2899b0e044165ceb"
+      },
+      {
+        "path": "lattice.normal_bc_clean",
+        "shape": [
+          384,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 389.21957861576817,
+        "sum_abs": 411.34610129693607,
+        "weighted_sum": 581.5094393661208
+      },
+      {
+        "path": "lattice.control_edge_step",
+        "shape": [
+          24
+        ],
+        "dtype": "|b1",
+        "nonfinite": 0,
+        "sha256": "5d2a5a527560198c6cd7365ce83498e38899fa06def8b45d4d12077d22b2ced4"
+      },
+      {
+        "path": "gamma",
+        "shape": [
+          384
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 714.6319168470937,
+        "sum_abs": 714.6319168470937,
+        "weighted_sum": 1068.2015553423098
+      },
+      {
+        "path": "totals.CL",
+        "shape": [],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 0.7347041722167201,
+        "sum_abs": 0.7347041722167201,
+        "weighted_sum": 0.7347041722167201
+      },
+      {
+        "path": "totals.CDi",
+        "shape": [],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 0.024528772538872014,
+        "sum_abs": 0.024528772538872014,
+        "weighted_sum": 0.024528772538872014
+      },
+      {
+        "path": "totals.e",
+        "shape": [],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 0.9540500544274673,
+        "sum_abs": 0.9540500544274673,
+        "weighted_sum": 0.9540500544274673
+      },
+      {
+        "path": "totals.AR",
+        "shape": [],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 7.342233009708739,
+        "sum_abs": 7.342233009708739,
+        "weighted_sum": 7.342233009708739
+      },
+      {
+        "path": "totals.Cl",
+        "shape": [],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": -1.1980886429564627e-17,
+        "sum_abs": 1.1980886429564627e-17,
+        "weighted_sum": -1.1980886429564627e-17
+      },
+      {
+        "path": "totals.Cm",
+        "shape": [],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": -0.28115707599495565,
+        "sum_abs": 0.28115707599495565,
+        "weighted_sum": -0.28115707599495565
+      },
+      {
+        "path": "totals.Cn",
+        "shape": [],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 1.153019011419986e-18,
+        "sum_abs": 1.153019011419986e-18,
+        "weighted_sum": 1.153019011419986e-18
+      },
+      {
+        "path": "totals.CY",
+        "shape": [],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": -5.279443746979148e-18,
+        "sum_abs": 5.279443746979148e-18,
+        "weighted_sum": -5.279443746979148e-18
+      },
+      {
+        "path": "totals.CDi_nearfield",
+        "shape": [],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 0.024505424352715643,
+        "sum_abs": 0.024505424352715643,
+        "weighted_sum": 0.024505424352715643
+      },
+      {
+        "path": "totals.CY_farfield",
+        "shape": [],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 0.0,
+        "sum_abs": 0.0,
+        "weighted_sum": 0.0
+      },
+      {
+        "path": "totals.Cn_trefftz",
+        "shape": [],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 0.0,
+        "sum_abs": 0.0,
+        "weighted_sum": 0.0
+      },
+      {
+        "path": "spanwise.0.y",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 0.0,
+        "sum_abs": 62.97133440785804,
+        "weighted_sum": 23.024860807671672
+      },
+      {
+        "path": "spanwise.0.gamma",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 714.6319168470937,
+        "sum_abs": 714.6319168470937,
+        "weighted_sum": 1071.9478752706405
+      },
+      {
+        "path": "spanwise.0.Cl",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 16.693726340734727,
+        "sum_abs": 16.693726340734727,
+        "weighted_sum": 25.040589511102095
+      },
+      {
+        "path": "spanwise.0.Cd_i",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 0.5668049324778828,
+        "sum_abs": 0.5668049324778828,
+        "weighted_sum": 0.8502073987168242
+      },
+      {
+        "path": "spanwise.0.alpha_eff",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 2.65688906575131,
+        "sum_abs": 2.65688906575131,
+        "weighted_sum": 3.9853335986269647
+      },
+      {
+        "path": "spanwise.0.alpha_i",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": -0.708538621948769,
+        "sum_abs": 0.8179198949064848,
+        "weighted_sum": -1.0628079329231535
+      },
+      {
+        "path": "spanwise.0.local_lift",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 48148.325397572946,
+        "sum_abs": 48148.325397572946,
+        "weighted_sum": 72222.48809635942
+      },
+      {
+        "path": "spanwise.0.chord",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 35.732504010892114,
+        "sum_abs": 35.732504010892114,
+        "weighted_sum": 53.598756016338164
+      },
+      {
+        "path": "spanwise.0.Cm_section",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 0.0,
+        "sum_abs": 0.0,
+        "weighted_sum": 0.0
+      },
+      {
+        "path": "spanwise.0.Cl_freestream",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 16.693726340734727,
+        "sum_abs": 16.693726340734727,
+        "weighted_sum": 25.040589511102095
+      }
+    ],
+    "metadata": {
+      "CDp": null,
+      "CD_total": null,
+      "CL_alpha": null
+    }
+  },
+  "True": {
+    "arrays": [
+      {
+        "path": "lattice.a",
+        "shape": [
+          384,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 237.23278264209426,
+        "sum_abs": 1334.1182633570988,
+        "weighted_sum": 710.692670349538
+      },
+      {
+        "path": "lattice.b",
+        "shape": [
+          384,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 413.1765530159321,
+        "sum_abs": 1334.0842941246715,
+        "weighted_sum": 974.7856366532327
+      },
+      {
+        "path": "lattice.a_te",
+        "shape": [
+          384,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 510.8251960526099,
+        "sum_abs": 1623.844347010629,
+        "weighted_sum": 1119.3624116716305
+      },
+      {
+        "path": "lattice.b_te",
+        "shape": [
+          384,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 686.4806750746791,
+        "sum_abs": 1623.5318090143646,
+        "weighted_sum": 1380.9444785502697
+      },
+      {
+        "path": "lattice.cp",
+        "shape": [
+          384,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 342.37648612862483,
+        "sum_abs": 1351.8112150721565,
+        "weighted_sum": 869.3868680221055
+      },
+      {
+        "path": "lattice.normal_bc",
+        "shape": [
+          384,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 394.5995673767073,
+        "sum_abs": 416.68940539505303,
+        "weighted_sum": 590.1454385509306
+      },
+      {
+        "path": "lattice.panel_strip",
+        "shape": [
+          384
+        ],
+        "dtype": "<i8",
+        "nonfinite": 0,
+        "sha256": "24e4701fa89d113162a504e7371696311f6e7cb3dab75de02eb73343ece44599"
+      },
+      {
+        "path": "lattice.panel_mirror",
+        "shape": [
+          384
+        ],
+        "dtype": "<i8",
+        "nonfinite": 0,
+        "sha256": "1a7493ff2f2bde5f78405d46eb01abfeaea9b0a95fa5b6cec211b05faa0cf1d3"
+      },
+      {
+        "path": "lattice.panel_length",
+        "shape": [
+          384
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 35.732504010892114,
+        "sum_abs": 35.732504010892114,
+        "weighted_sum": 53.59801362978014
+      },
+      {
+        "path": "lattice.strip_surface",
+        "shape": [
+          24
+        ],
+        "dtype": "<i8",
+        "nonfinite": 0,
+        "sha256": "5d89f056865052bcb89c910d2d62872e029fb273c3db03f8968a52a41593c1b5"
+      },
+      {
+        "path": "lattice.le_left",
+        "shape": [
+          24,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": -2.658803618865291,
+        "sum_abs": 65.8094080506821,
+        "weighted_sum": 18.32147192998323
+      },
+      {
+        "path": "lattice.le_right",
+        "shape": [
+          24,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 8.341635144166624,
+        "sum_abs": 65.8094080506821,
+        "weighted_sum": 34.98696843460651
+      },
+      {
+        "path": "lattice.te_left",
+        "shape": [
+          24,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 31.926574753288122,
+        "sum_abs": 101.49027168816431,
+        "weighted_sum": 69.78176868042206
+      },
+      {
+        "path": "lattice.te_right",
+        "shape": [
+          24,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 42.90504219216744,
+        "sum_abs": 101.47073806339779,
+        "weighted_sum": 86.12882640617775
+      },
+      {
+        "path": "lattice.qc_mid",
+        "shape": [
+          24,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 11.64894557439064,
+        "sum_abs": 74.62027998224869,
+        "weighted_sum": 39.73826823910337
+      },
+      {
+        "path": "lattice.dl",
+        "shape": [
+          24,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 11.0,
+        "sum_abs": 11.326472378449893,
+        "weighted_sum": 16.586565759169353
+      },
+      {
+        "path": "lattice.chord",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 35.732504010892114,
+        "sum_abs": 35.732504010892114,
+        "weighted_sum": 53.598756016338164
+      },
+      {
+        "path": "lattice.twist",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 0.27358078026975113,
+        "sum_abs": 0.49858736276295923,
+        "weighted_sum": 0.4103711704046267
+      },
+      {
+        "path": "lattice.width",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 11.004843670579366,
+        "sum_abs": 11.004843670579366,
+        "weighted_sum": 16.50726550586905
+      },
+      {
+        "path": "lattice.area",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 16.487256699195267,
+        "sum_abs": 16.487256699195267,
+        "weighted_sum": 24.7308850487929
+      },
+      {
+        "path": "lattice.chord_dir",
+        "shape": [
+          24,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 23.72062867313568,
+        "sum_abs": 24.506412629949292,
+        "weighted_sum": 35.23941848779809
+      },
+      {
+        "path": "lattice.normal",
+        "shape": [
+          24,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 24.257045464401536,
+        "sum_abs": 25.19384912691612,
+        "weighted_sum": 36.53904389420398
+      },
+      {
+        "path": "lattice.normal_bc_strip",
+        "shape": [
+          24,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 24.257045464401536,
+        "sum_abs": 25.19384912691612,
+        "weighted_sum": 36.53904389420398
+      },
+      {
+        "path": "lattice.a0",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 150.79644737231007,
+        "sum_abs": 150.79644737231007,
+        "weighted_sum": 226.1946710584651
+      },
+      {
+        "path": "lattice.alpha_L0",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 0.0,
+        "sum_abs": 0.0,
+        "weighted_sum": 0.0
+      },
+      {
+        "path": "lattice.Cd0",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 0.0,
+        "sum_abs": 0.0,
+        "weighted_sum": 0.0
+      },
+      {
+        "path": "lattice.Cm0",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 0.0,
+        "sum_abs": 0.0,
+        "weighted_sum": 0.0
+      },
+      {
+        "path": "lattice.strip_mirror",
+        "shape": [
+          24
+        ],
+        "dtype": "<i8",
+        "nonfinite": 0,
+        "sha256": "8f62c344eff1568474fb693b8c18526629db443b9653a84264189c97693605de"
+      },
+      {
+        "path": "lattice.strip_is_right",
+        "shape": [
+          24
+        ],
+        "dtype": "|b1",
+        "nonfinite": 0,
+        "sha256": "092e745ec7b393aa548c4ae8e2ac1a19daa6afaf4870b3535531db90286ce882"
+      },
+      {
+        "path": "lattice.eta",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 0.0,
+        "sum_abs": 11.449397134035928,
+        "weighted_sum": 4.197401385013226
+      },
+      {
+        "path": "lattice.cp_frac",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 12.0,
+        "sum_abs": 12.0,
+        "weighted_sum": 18.310438087361657
+      },
+      {
+        "path": "lattice.strip_core_group",
+        "shape": [
+          24
+        ],
+        "dtype": "<i8",
+        "nonfinite": 0,
+        "sha256": "5d89f056865052bcb89c910d2d62872e029fb273c3db03f8968a52a41593c1b5"
+      },
+      {
+        "path": "lattice.geometric_camber",
+        "shape": [
+          24
+        ],
+        "dtype": "|b1",
+        "nonfinite": 0,
+        "sha256": "5b8b4d29020ea5b1bc427c40a0cab2bf944be057ec482110f1d12b68008cd286"
+      },
+      {
+        "path": "lattice.a_kink",
+        "shape": [
+          384,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 255.19785354784966,
+        "sum_abs": 1352.6567023267573,
+        "weighted_sum": 737.6265856337875
+      },
+      {
+        "path": "lattice.b_kink",
+        "shape": [
+          384,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 431.1289696965133,
+        "sum_abs": 1352.6106300318081,
+        "weighted_sum": 1001.6326673492134
+      },
+      {
+        "path": "lattice.leg_next",
+        "shape": [
+          384
+        ],
+        "dtype": "|b1",
+        "nonfinite": 0,
+        "sha256": "8a4182b4e5b528ef25f394fc833e361b9e05f47f3703640b2899b0e044165ceb"
+      },
+      {
+        "path": "lattice.normal_bc_clean",
+        "shape": [
+          384,
+          3
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 389.2168743743015,
+        "sum_abs": 411.343400830816,
+        "weighted_sum": 581.5053650118798
+      },
+      {
+        "path": "lattice.control_edge_step",
+        "shape": [
+          24
+        ],
+        "dtype": "|b1",
+        "nonfinite": 0,
+        "sha256": "5d2a5a527560198c6cd7365ce83498e38899fa06def8b45d4d12077d22b2ced4"
+      },
+      {
+        "path": "gamma",
+        "shape": [
+          384
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 714.5588546012982,
+        "sum_abs": 714.6744213357223,
+        "weighted_sum": 1075.8424252806306
+      },
+      {
+        "path": "totals.CL",
+        "shape": [],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 0.7345877644802541,
+        "sum_abs": 0.7345877644802541,
+        "weighted_sum": 0.7345877644802541
+      },
+      {
+        "path": "totals.CDi",
+        "shape": [],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 0.02470392659877865,
+        "sum_abs": 0.02470392659877865,
+        "weighted_sum": 0.02470392659877865
+      },
+      {
+        "path": "totals.e",
+        "shape": [],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 0.9469855599442011,
+        "sum_abs": 0.9469855599442011,
+        "weighted_sum": 0.9469855599442011
+      },
+      {
+        "path": "totals.AR",
+        "shape": [],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 7.342233009708739,
+        "sum_abs": 7.342233009708739,
+        "weighted_sum": 7.342233009708739
+      },
+      {
+        "path": "totals.Cl",
+        "shape": [],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": -0.009492476854654444,
+        "sum_abs": 0.009492476854654444,
+        "weighted_sum": -0.009492476854654444
+      },
+      {
+        "path": "totals.Cm",
+        "shape": [],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": -0.2811357839401357,
+        "sum_abs": 0.2811357839401357,
+        "weighted_sum": -0.2811357839401357
+      },
+      {
+        "path": "totals.Cn",
+        "shape": [],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": -2.3887882041172794e-05,
+        "sum_abs": 2.3887882041172794e-05,
+        "weighted_sum": -2.3887882041172794e-05
+      },
+      {
+        "path": "totals.CY",
+        "shape": [],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": -0.00034903196997624735,
+        "sum_abs": 0.00034903196997624735,
+        "weighted_sum": -0.00034903196997624735
+      },
+      {
+        "path": "totals.CDi_nearfield",
+        "shape": [],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 0.024681196103441463,
+        "sum_abs": 0.024681196103441463,
+        "weighted_sum": 0.024681196103441463
+      },
+      {
+        "path": "totals.CY_farfield",
+        "shape": [],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": -0.0001276654973391857,
+        "sum_abs": 0.0001276654973391857,
+        "weighted_sum": -0.0001276654973391857
+      },
+      {
+        "path": "totals.Cn_trefftz",
+        "shape": [],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 0.0006384244791665563,
+        "sum_abs": 0.0006384244791665563,
+        "weighted_sum": 0.0006384244791665563
+      },
+      {
+        "path": "spanwise.0.y",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 0.0,
+        "sum_abs": 62.97133440785804,
+        "weighted_sum": 23.024860807671672
+      },
+      {
+        "path": "spanwise.0.gamma",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 714.5588546012983,
+        "sum_abs": 714.5588546012983,
+        "weighted_sum": 1079.901874518832
+      },
+      {
+        "path": "spanwise.0.Cl",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 16.69172527082584,
+        "sum_abs": 16.69172527082584,
+        "weighted_sum": 25.25831816003239
+      },
+      {
+        "path": "spanwise.0.Cd_i",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 0.5711824583895677,
+        "sum_abs": 0.5711824583895677,
+        "weighted_sum": 0.8716446050039138
+      },
+      {
+        "path": "spanwise.0.alpha_eff",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 2.656570585583838,
+        "sum_abs": 2.656570585583838,
+        "weighted_sum": 4.019986189356942
+      },
+      {
+        "path": "spanwise.0.alpha_i",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": -0.7082201417812968,
+        "sum_abs": 0.8339345315080848,
+        "weighted_sum": -1.0974605236531303
+      },
+      {
+        "path": "spanwise.0.local_lift",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 48143.40282876247,
+        "sum_abs": 48143.40282876247,
+        "weighted_sum": 72758.3887957063
+      },
+      {
+        "path": "spanwise.0.chord",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 35.732504010892114,
+        "sum_abs": 35.732504010892114,
+        "weighted_sum": 53.598756016338164
+      },
+      {
+        "path": "spanwise.0.Cm_section",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 0.0,
+        "sum_abs": 0.0,
+        "weighted_sum": 0.0
+      },
+      {
+        "path": "spanwise.0.Cl_freestream",
+        "shape": [
+          24
+        ],
+        "dtype": "<f8",
+        "nonfinite": 0,
+        "sum": 16.69172527082584,
+        "sum_abs": 16.69172527082584,
+        "weighted_sum": 25.25831816003239
+      }
+    ],
+    "metadata": {
+      "CDp": null,
+      "CD_total": null,
+      "CL_alpha": null
+    }
+  }
+}

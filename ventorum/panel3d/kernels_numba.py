@@ -46,7 +46,13 @@ import math
 
 import numpy as np
 
-from ventorum.panel3d.kernels import _CORNER_ULP_FACTOR, _DEGENERATE_EDGE, _PLANE_TOL_FACTOR, _input_eps
+from ventorum.panel3d.kernels import (
+    _CORNER_ULP_FACTOR,
+    _DEGENERATE_EDGE,
+    _PLANE_TOL_FACTOR,
+    _angle_cancellation_ratio,
+    _input_eps,
+)
 
 try:
     from numba import njit, prange
@@ -70,6 +76,8 @@ __all__ = [
 _INV_4PI = 1.0 / (4.0 * math.pi)
 _FLOOR = 1e-300
 _FORTRAN_TILE_SIZE = 64
+#: Cancellation threshold of the float64 triangle solid angle [-].
+_ANGLE_RATIO = _angle_cancellation_ratio(np.finfo(np.float64).eps)
 
 
 if HAVE_NUMBA:
@@ -97,6 +105,18 @@ if HAVE_NUMBA:
                         out[i, j] = a[i, j]
 
     @njit(cache=True, inline="always")
+    def _opposed_angle(num, z, ax, ay, bx, by, cx, cy, ra, rb, rc):
+        # Regrouped solid angle of one triangle; ra > 0 off the corners.
+        inv = 1.0 / ra
+        ux = ax * inv
+        uy = ay * inv
+        uz = z * inv
+        den = ((bx + rb * ux) * (cx + rc * ux)
+               + (by + rb * uy) * (cy + rc * uy)
+               + (z + rb * uz) * (z + rc * uz))
+        return 2.0 * math.atan2(num * inv, den)
+
+    @njit(cache=True, inline="always")
     def _tri_omega(x, y, z, x0, y0, x1, y1, x2, y2, r0, r1, r2):
         # Solid angle of one triangle from the van Oosterom and Strackee formula.
         area2 = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
@@ -105,6 +125,15 @@ if HAVE_NUMBA:
         d02 = (x0 - x) * (x2 - x) + (y0 - y) * (y2 - y) + z * z
         d12 = (x1 - x) * (x2 - x) + (y1 - y) * (y2 - y) + z * z
         den = r0 * r1 * r2 + d01 * r2 + d02 * r1 + d12 * r0
+        if max(abs(num), abs(den)) < _ANGLE_RATIO * r0 * r1 * r2:
+            # Regroup at the common corner of the two obtuse angles
+            # (see ventorum.panel3d.kernels._opposed_angle).
+            if d01 < 0.0 and d02 < 0.0 and d12 >= 0.0:
+                return _opposed_angle(num, z, x0 - x, y0 - y, x1 - x, y1 - y, x2 - x, y2 - y, r0, r1, r2)
+            if d01 < 0.0 and d12 < 0.0 and d02 >= 0.0:
+                return _opposed_angle(num, z, x1 - x, y1 - y, x2 - x, y2 - y, x0 - x, y0 - y, r1, r2, r0)
+            if d02 < 0.0 and d12 < 0.0 and d01 >= 0.0:
+                return _opposed_angle(num, z, x2 - x, y2 - y, x0 - x, y0 - y, x1 - x, y1 - y, r2, r0, r1)
         return 2.0 * math.atan2(num, den)
 
     @njit(cache=True, inline="always")
@@ -138,7 +167,7 @@ if HAVE_NUMBA:
         r2 = math.sqrt((x - xl[2]) ** 2 + (y - yl[2]) ** 2 + z * z)
         r3 = math.sqrt((x - xl[3]) ** 2 + (y - yl[3]) ** 2 + z * z)
         om = _tri_omega(x, y, z, xl[0], yl[0], xl[1], yl[1], xl[2], yl[2], r0, r1, r2)
-        if act[3]:
+        if act[2] and act[3]:
             om += _tri_omega(x, y, z, xl[0], yl[0], xl[2], yl[2], xl[3], yl[3], r0, r2, r3)
         return om
 
@@ -595,8 +624,10 @@ if HAVE_NUMBA:
 
 def _work_arrays(collocation, panels):
     """Return the target dtype, the float64 work arrays and the input epsilon [-]."""
+    from ventorum.panel3d.kernels import _triangle_layout
+
     pts = np.asarray(collocation)
-    pans = np.asarray(panels)
+    pans = _triangle_layout(np.asarray(panels))
     target_dtype = np.result_type(pts.dtype, pans.dtype)
     eps = _input_eps(pts, pans)
     return (target_dtype,
@@ -803,16 +834,16 @@ def influence_matrices_numba(
 
 def _run_pair_numba(points, panels_a, panels_b, sign, sigma, far_ratio, want_c, want_rhs):
     """Run the compiled pair kernel and return (C, R, target dtype, R dtype)."""
-    from ventorum.panel3d.kernels import _pair_inputs
+    from ventorum.panel3d.kernels import _pair_inputs, _triangle_layout
 
     _require_numba()
     target_dtype, pts, pa, pb, sig, flat, rhs_dtype, eps = _pair_inputs(
         points, panels_a, panels_b, sigma if want_rhs else None
     )
     pts = np.ascontiguousarray(pts)
-    pa = np.ascontiguousarray(pa)
+    pa = np.ascontiguousarray(_triangle_layout(pa))
     has_b = pb is not None
-    pb = np.ascontiguousarray(pb) if has_b else np.empty((0, 4, 3), dtype=np.float64)
+    pb = np.ascontiguousarray(_triangle_layout(pb)) if has_b else np.empty((0, 4, 3), dtype=np.float64)
     n_p, n_m = pts.shape[0], pa.shape[0]
     mat = np.empty((n_p, n_m) if want_c else (1, 1), dtype=np.float64)
     if want_rhs:

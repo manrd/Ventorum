@@ -78,11 +78,12 @@ import os
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
 from ventorum.aero import vortex_numba as _nb
+from ventorum.core.errors import ValidityError
 from ventorum.hardware.profile import size_class as _size_class
 from ventorum.hardware.profile import tuned_setting as _tuned_setting
 from ventorum.utils.parallel import _local as _parallel_local
@@ -132,6 +133,7 @@ _CY_OPENMP = bool(_HAVE_CYTHON and _cy.openmp_enabled())
 
 # Arguments of each Cython kernel that have one row per evaluation point.
 _CY_ROW_ARGS = {
+    "fold_wake_kernel": (0,),
     "induced_velocity_kernel": (0, 9, 10),
     "normal_influence_kernel": (0, 1, 12, 13),
     "velocity_tensor_kernel": (0, 9, 10),
@@ -627,6 +629,9 @@ class Targets:
 
     group: np.ndarray   # (m,) group index of each point (surface index)
     rc: np.ndarray      # (m,) core radius added for sources of other surfaces [m]
+    # Signed strip rows [1/m] and target panel indices. Only the square
+    # boundary system uses them. Physical induced velocities stay unchanged.
+    section: tuple[np.ndarray, np.ndarray] | None = None
 
     def rows(self, i0: int, i1: int) -> Targets:
         """Return the targets from index *i0* up to (not including) *i1*."""
@@ -1158,6 +1163,34 @@ def _wake_pair_table(P: np.ndarray, rep: HorseshoeSet, tg: Targets | None = None
     return ray_velocity(P, rep.b_te, rep.wake_dir, rc) - ray_velocity(P, rep.a_te, rep.wake_dir, rc)
 
 
+def _wake_influence(backend: str, args: tuple, kin: tuple, hs: HorseshoeSet) -> np.ndarray:
+    """Return the wake influence [1/m], with each shared pair evaluated once.
+
+    The representative kernel uses the same target cores and normal
+    projection as the full source set. The fold reads each source's pair
+    value, so signs and additions retain their original source order.
+    The unmerged path remains available when no pair can be shared.
+    """
+    if backend == "cython" and not hasattr(_cy, "fold_wake_kernel"):
+        return _normal_influence(backend, args, 2, kin)
+    grouped = _wake_pair_groups(hs)
+    if grouped is None:
+        return _normal_influence(backend, args, 2, kin)
+    rep, inverse = grouped
+    if args[0].shape[0] * rep.n * 8 > _CACHE_LIMIT_BYTES:
+        return _normal_influence(backend, args, 2, kin)
+    a, b, a_te, b_te, d, rc2, grp, sign = _nb.pack_sources(rep)
+    pair_args = (args[0], args[1], a, b, a_te, b_te, d, rc2, grp, sign,
+                 np.ascontiguousarray(rep.column, dtype=np.int64), rep.n, *args[12:])
+    table = _normal_influence(backend, pair_args, 2, _nb.pack_kinks(rep))
+    fold_args = (table, inverse, args[9], args[10], args[11])
+    if backend == "numba":
+        return _nb.fold_wake_kernel(*fold_args)
+    if backend == "cython":
+        return _cy_call("fold_wake_kernel", *fold_args)
+    return _fold_columns(np.take(table, inverse, axis=1) * hs.sign[None, :], hs.column, args[11])
+
+
 def horseshoe_velocity_tensor(P: np.ndarray, hs: HorseshoeSet, targets: Targets | None = None) -> np.ndarray:
     """Velocity at *P* per source horseshoe, with the source sign applied.
 
@@ -1229,7 +1262,87 @@ def kernel_cache_scope(lattice):
         lattice.kernel_cache = previous
 
 
+_WAKE_FOLD_MESSAGE = (
+    "The projected VLM wake turns back over the wing at a curved trailing edge. "
+    "Check the tip load on a second mesh. In free air, compare with wake_alignment='body'."
+)
+
+
+def _check_wake_outflow(left: np.ndarray, right: np.ndarray, direction: np.ndarray) -> None:
+    """Report a projected fold to the case setup for its trust notes.
+
+    Use the bound and free legs of L. R. Miranda, R. D. Elliot and
+    W. M. Baker (NASA CR-2865, 1977, Fig. 7). The outflow check is
+    specific to Ventorum. Project the left and right ends [m] onto
+    the transverse axis of the wake direction [-] in the x-y plane.
+    A change of order in this projection need not be a crossing in 3D.
+    """
+    edge = right[:, :2] - left[:, :2]
+    width = direction[0] * edge[:, 1] - direction[1] * edge[:, 0]
+    if np.all(width > 0.0):
+        return
+    # Only consecutive strips share an end point. Repeated chord
+    # rows and separate surfaces do not form a bend at that point.
+    # A sharp apex between opposite sweeps is not a rounded edge.
+    turn = np.flatnonzero((width[:-1] > 0.0) != (width[1:] > 0.0))
+    joined = np.all(right[turn] == left[turn + 1], axis=1)
+    u, v = edge[turn], edge[turn + 1]
+    forward = np.sum(u * v, axis=1) > 0.0
+    # Two straight tangent strips can have opposite widths at round-off.
+    # Include the scale of the end points in the subtraction error [m].
+    size = np.maximum(np.abs(left[:, :2]), np.abs(right[:, :2])).sum(axis=1)
+    tol = 8 * np.finfo(float).eps * size
+    resolved = (abs(width[turn]) > tol[turn]) | (abs(width[turn + 1]) > tol[turn + 1])
+    if np.any(joined & forward & resolved):
+        raise ValidityError(_WAKE_FOLD_MESSAGE)
+
+
 def influence_matrix(
+    P: np.ndarray,
+    normals: np.ndarray,
+    hs: HorseshoeSet,
+    n_unknowns: int,
+    targets: Targets | None = None,
+    cache: dict | None = None,
+    cache_key: object = None,
+    *,
+    ground: bool = False,
+    margin: dict | None = None,
+) -> np.ndarray:
+    """Assemble the normal-velocity matrix and any local VLM boundary terms.
+
+    Add the section correction once after the backend folds its sources.
+    The fixed kernel cache contains only physical influences. Set *ground*
+    when the second half of *hs* holds the ground images of the first half.
+    Then the section correction is checked, and *margin*, if given, gets
+    the smallest feedback margin [-] under the key ``"margin"``.
+    """
+    matrix = _normal_matrix(P, normals, hs, n_unknowns, targets, cache, cache_key)
+    if targets is None or targets.section is None or P.shape[0] != n_unknowns:
+        return matrix
+    from ventorum.aero.section_slope import check_ground
+
+    all_rows, panels = targets.section
+    nc = all_rows.shape[1]
+    rows = all_rows.reshape(-1)[panels].reshape(-1, nc)
+    if ground:
+        value = check_ground(matrix, rows)
+        if n_unknowns < all_rows.size:
+            # With symmetry the first solve sees only the even modes.
+            # Reverse the other half and its images to test the odd modes.
+            signs = -hs.sign.copy()
+            signs[panels] *= -1
+            signs[panels + all_rows.size] *= -1
+            odd = _normal_matrix(P, normals, replace(hs, sign=signs), n_unknowns, targets)
+            value = min(value, check_ground(odd, rows))
+        if margin is not None:
+            margin["margin"] = value
+    ids = np.arange(n_unknowns).reshape(-1, nc)
+    matrix[ids[:, :, None], ids[:, None, :]] += rows[:, :, None]
+    return matrix
+
+
+def _normal_matrix(
     P: np.ndarray,
     normals: np.ndarray,
     hs: HorseshoeSet,
@@ -1248,7 +1361,9 @@ def influence_matrix(
     the bound vortices and the chordwise legs is computed once and kept;
     only the wake legs are computed again. The caller must use the same key
     only for the same points, normals, sources and targets (the wake
-    direction can change).
+    direction can change). The compiled backends evaluate each shared
+    wake-ray pair once per target, then add its signed contributions in
+    source order. The numpy reference keeps the full horseshoe calculation.
     """
     m, n = P.shape[0], hs.n
     backend = kernel_backend_for("influence", n)
@@ -1264,7 +1379,7 @@ def influence_matrix(
             if fixed is None:
                 fixed = _normal_influence(backend, args, 1, kin)
                 cache[("A", cache_key)] = fixed
-            return fixed + _normal_influence(backend, args, 2, kin)
+            return fixed + _wake_influence(backend, args, kin, hs)
         return _normal_influence(backend, args, 0, kin)
     A_src = np.empty((m, n))
     step = _chunk_rows(m, n)

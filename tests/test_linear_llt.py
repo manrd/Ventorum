@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 import ventorum as vt
-from ventorum.solvers.linear import LinearLLTSolver
+from ventorum.solvers.linear import LinearLLTSolver, LLTSettings
 
 
 def test_linear_llt_elliptic_wing_exact():
@@ -42,7 +42,7 @@ def test_linear_llt_elliptic_wing_exact():
     alpha_deg = 5.0
     alpha_rad = np.radians(alpha_deg)
     cond = vt.FlightCondition(V_inf=45.0, alpha=alpha_rad)
-    sett = vt.SolverSettings(solver_type="linear", n_panels=40)
+    sett = LLTSettings(solver_type="linear", n_panels=40, section_point="quarter_chord")
 
     res = LinearLLTSolver().solve(ac, cond, sett)
 
@@ -82,8 +82,11 @@ def test_linear_llt_airfoil_properties():
     ac = vt.Aircraft(surfaces=[wing])
     cond = vt.FlightCondition(V_inf=50.0, alpha=np.radians(2.0))
     sett = vt.SolverSettings(solver_type="linear", n_panels=40, spacing="cosine")
+    # The Fourier solution is the classical lifting line, so the numerical
+    # line uses the classical quarter-chord section points here.
+    classical = LLTSettings(solver_type="linear", n_panels=40, spacing="cosine", section_point="quarter_chord")
 
-    res_linear = LinearLLTSolver().solve(ac, cond, sett)
+    res_linear = LinearLLTSolver().solve(ac, cond, classical)
     res_fourier = vt.FourierSolver().solve(ac, cond, sett)
 
     # Same wing, same section data: CL and CDi agree with the Fourier
@@ -98,7 +101,7 @@ def test_linear_llt_airfoil_properties():
 
 
 def test_linear_llt_swept_wing():
-    """With sweep the lifting line is not grid convergent: it must say so.
+    """Warn about the uncorrected line and identify the swept method.
 
     The vortex lattice handles sweep; its swept/straight lift-slope ratio is
     compared with the Helmbold-Diederich (DATCOM) estimate.
@@ -124,8 +127,17 @@ def test_linear_llt_swept_wing():
     cond = vt.FlightCondition(V_inf=50.0, alpha=np.radians(4.0))
     sett = vt.SolverSettings(solver_type="linear", n_panels=30)
 
-    with pytest.warns(RuntimeWarning, match="not grid convergent"):
+    with pytest.warns(RuntimeWarning, match="Weissinger") as caught:
         res_swept = LinearLLTSolver().solve(wing_swept, cond, sett)
+    assert len(caught) == 1
+    assert "not grid convergent" not in str(caught[0].message)
+    assert any("Weissinger" in note for note in res_swept.totals.trust.warnings)
+    straight = LinearLLTSolver().solve(wing_straight, cond, sett)
+    assert res_swept.totals.trust.factors["error_model"] == straight.totals.trust.factors["error_model"]
+    # Only the quarter-chord line uses the calibrated sweep factor.
+    classical = LLTSettings(solver_type="linear", n_panels=30, section_point="quarter_chord")
+    with pytest.warns(RuntimeWarning, match="not mesh convergent with sweep"):
+        res_swept = LinearLLTSolver().solve(wing_swept, cond, classical)
     # The calibrated error model replaced the sweep rule (factor "sweep") of the lifting line. This AR 5
     # wing with 45 deg sweep has E = exp(-1.1) 5^-0.67 exp(0.063 * 45) = 192 %, so the score of the error
     # model is 0 (penalty 1.0).

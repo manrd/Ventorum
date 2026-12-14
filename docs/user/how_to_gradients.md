@@ -31,8 +31,11 @@ result = vt.gradients(
 print(f"CL = {result.values['CL']:.4f}, dCL/dalpha = {result.jacobian['CL']['alpha']:.4f} per rad")
 ```
 
-The call solves the case once (`n_solves == 1`) and then one adjoint system per output
-(`n_adjoint`). The mesh topology is fixed: spanwise stations, chordwise count and
+The call runs a base production solve and then one adjoint system per output
+(`n_adjoint`). Neutral-control joins can need more production solves.
+`n_solves` counts these production solves; it does not count reference-system solves.
+Surface names must be unique because the input and result dictionaries use them as keys.
+The mesh topology is fixed: spanwise stations, chordwise count and
 fractions do not change. Angles use rad, lengths use m.
 
 ## Inputs and outputs
@@ -192,8 +195,12 @@ fold when the rest of the case allows it.
 The nonlinear lifting line solves a residual that is nonlinear in the circulation. The
 adjoint uses the Newton Jacobian of the residual at the converged state (Phillips and
 Snyder 2000), so one adjoint solve per output gives the gradients, as for the linear
-solvers. Use a tight `tolerance` (for example 1e-10) when you compare the gradients with
-differences: the converged state has a residual of the order of the tolerance.
+solvers. For a manual comparison with finite differences, use a tight
+Newton `tolerance`. A loose tolerance can let Newton stop at the linear
+start. For the nonlinear lifting line, `check_gradients` limits this
+tolerance to 1e-12 for both the adjoint state and the finite differences.
+It keeps a tighter user value and leaves the caller's settings unchanged.
+The gradient comparison still uses the usual `rtol`.
 
 * A solve that did not converge raises `GradientScopeError`: the gradient of a state
   that does not solve the equations is not defined.
@@ -209,11 +216,19 @@ differences: the converged state has a residual of the order of the tolerance.
   note names those strips too.
 * The planform input needs linear airfoils (`GradientScopeError` otherwise).
 
-Lifting-line node gradients: the vortex core acts on the distance from a point to the
-finite filament (see [Vortex filaments](../theory/vortex_kernels.md)). The force points
-and the collocation points of a lifting line lie on the extended lines of the bound
-segments of the other strips; a core on the distance to the extended line changed their
-velocity there and gave node gradients with errors of order one. With the present core
+For lifting-line node and planform gradients, keep the
+[receiver rule](../theory/numerical_lifting_line.md) fixed on each surface.
+The derivative includes the motion of the receiver and the change of the
+section velocity correction. It does not cover a switch between the
+quarter chord and the three-quarter chord. If a step could cross the
+1 deg limit, set [`LLTSettings.section_point`](solvers.md#choose-the-section-point)
+to `"weissinger"` or `"quarter_chord"` for the whole comparison.
+
+The vortex core acts on the distance from a point to the finite filament
+(see [Vortex filaments](../theory/vortex_kernels.md)). Quarter-chord points
+can lie on the extended lines of other bound segments. A core based on
+the distance to the extended line changed the velocity at these points
+and gave node gradients with errors of order one. With the present core
 the node gradients agree with an exact-law reference within 2 %, and finite differences
 do not depend on the step from 1e-8 m to 1e-3 m (`tests/test_core_node_gradients.py`).
 A result note states the remaining limits of the lifting-line model when the lifting
@@ -265,8 +280,9 @@ rows, load points, Trefftz points) are made:
 
 * `"auto"` (the default): the backend that `set_vjp_backend` forces, else the choice of
   the machine profile (`ventorum-tune` measures it per case size and device), else the
-  default backend: Numba (then Cython, then numpy) on the CPU, NVIDIA Warp on the GPU,
-  and the reference copy on a GPU without Warp.
+  default backend: Numba (then Cython, then numpy) on the CPU; on the GPU the kernels of
+  the selected GPU kernel backend (`"warp"`, NVIDIA Warp, or `"torch_kernels"`, PyTorch,
+  any GPU of PyTorch; see [Run solves on the GPU](how_to_gpu)).
 * `"kernels"`: the compiled vector-Jacobian-product kernels of the device (a
   `ValueError` when the device has none).
 * `"reference"`: the PyTorch reference copy (slower; the correctness reference).

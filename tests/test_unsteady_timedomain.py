@@ -1129,10 +1129,16 @@ def test_constant_rigid_offsets_steady_limit_matches_vlm(monkeypatch, offset_kin
     t_ref = loads_ref.totals
     assert abs(res.CL[-1] - t_ref.CL) <= tol * max(abs(t_ref.CL), 1.0)
     assert abs(res.CD[-1] - t_ref.CDi_nearfield) <= tol * max(abs(t_ref.CDi_nearfield), 1.0)
-    assert abs(res.CY[-1] - t_ref.CY) <= tol * max(abs(t_ref.CY), 1.0)
-    assert abs(res.Cl[-1] - t_ref.Cl) <= tol * max(abs(t_ref.Cl), 1.0)
     assert abs(res.Cm[-1] - t_ref.Cm) <= tol * max(abs(t_ref.Cm), 1.0)
-    assert abs(res.Cn[-1] - t_ref.Cn) <= tol * max(abs(t_ref.Cn), 1.0)
+    # The lateral coefficients are small (Cn about 1e-4 in the roll and yaw offsets), so a
+    # bound relative to 1 would accept a reversed sign: use a relative bound with a small floor
+    # (measured agreement 6.2e-4 relative in Cn of the yaw offset) and check the sign.
+    tol_lat = 2.0e-3
+    for name in ("CY", "Cl", "Cn"):
+        got, ref = float(getattr(res, name)[-1]), float(getattr(t_ref, name))
+        assert abs(got - ref) <= tol_lat * max(abs(ref), 1.0e-6), (name, got, ref)
+        if abs(ref) > 1.0e-6:
+            assert np.sign(got) == np.sign(ref), (name, got, ref)
 
 
 def test_symmetry_pure_roll_and_pure_yaw():
@@ -1380,10 +1386,13 @@ def test_moving_flap_small_amplitude_dt_convergence(k, n_trans):
     Cm 1.193). The observed orders of the first harmonics are CL 0.871 and Cm
     1.144 at k = 0.05, and CL 0.886 and Cm 1.132 at k = 0.2. Thus the test
     requires that the orders of the first harmonics agree with the steady
-    orders to 0.1. A defect of the time march (for example a wrong hinge rate
-    in the surface velocity) adds an error that does not decrease with the
-    spatial order and breaks this agreement. The second-order time-step check
-    with the same mesh needs a harmonic flap mode as the reference.
+    orders to 0.1. This check is weak against a defect that scales with the
+    flap motion: a review doubled the hinge velocities and the orders still
+    agreed (CL 0.872, Cm 1.28 at k = 0.05). The amplitude and phase of the
+    moving-flap response are checked against the harmonic flap mode on one
+    mesh in ``tests/test_unsteady_flap_mode.py``
+    (``test_flap_periodic_limit_matches_timedomain`` and
+    ``test_flap_timestep_convergence_k05_second_order``).
 
     First harmonics per rad of flap deflection on n_chord = 4, 8, 16:
 

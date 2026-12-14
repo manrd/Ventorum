@@ -33,8 +33,21 @@ from ventorum.core.datatypes import (
     SolverResult,
     SolverSettings,
 )
-from ventorum.core.error_bars import ORDER_LOWER, ORDER_UPPER, observed_order
+from ventorum.core.error_bars import (
+    FLOAT32_FLOOR,
+    HIGH_ORDER_NOTE,
+    ORDER_LOWER,
+    _above_formal_order,
+    _coefficient_error_bar,
+    _level_precision,
+    _precision_note,
+    observed_order,
+)
 from ventorum.geometry.processing import discretize_aircraft_surfaces
+
+_LATERAL = ("CY", "Cl", "Cn", "CY_beta", "Cl_beta", "Cn_beta")
+# Use the same reference floor as for lift near zero.
+_LATERAL_FLOOR = 1e-4
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -102,6 +115,10 @@ class MeshConvergencePoint:
         Grid Convergence Index (%) for CDi if part of a monotonic refinement triplet.
     result : SolverResult | None
         Full solver result for this mesh configuration.
+    lateral_value : float or None
+        Selected lateral coefficient [-] or sideslip derivative [1/rad].
+    error_lateral_pct : float or None
+        Error of the selected lateral quantity at the primary condition [%].
     """
 
     n_panels: int
@@ -126,11 +143,13 @@ class MeshConvergencePoint:
     gci_cl: float | None = None
     gci_cdi: float | None = None
     result: SolverResult | None = None
+    lateral_value: float | None = None
+    error_lateral_pct: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert convergence point to serializable dictionary."""
         cd_tot = float(self.CD_total) if self.CD_total is not None else float(self.CDi)
-        return {
+        data = {
             "n_panels": self.n_panels,
             "spacing": self.spacing,
             "total_panels": self.total_panels,
@@ -153,6 +172,10 @@ class MeshConvergencePoint:
             "gci_cl": float(self.gci_cl) if self.gci_cl is not None else None,
             "gci_cdi": float(self.gci_cdi) if self.gci_cdi is not None else None,
         }
+        if self.lateral_value is not None:
+            data["lateral_value"] = self.lateral_value
+            data["error_lateral_pct"] = self.error_lateral_pct
+        return data
 
 
 @dataclass(slots=True)
@@ -236,6 +259,8 @@ class MeshConvergenceResult:
         True only when at least one evaluated level meets the tolerance on
         every checked quantity. When False, the minimal and recommended
         meshes are the finest evaluated level.
+    scope : str
+        Direction of refinement and chordwise count of the solved meshes.
     """
 
     case_name: str
@@ -259,6 +284,7 @@ class MeshConvergenceResult:
     # cause when the solver is a lifting line on a swept wing.
     diagnosis: str | None = None
     notes: list[str] = field(default_factory=list)
+    scope: str = ""
 
     def summary(self, as_markdown: bool = False) -> str:
         """Format a human-readable or Markdown summary table."""
@@ -267,12 +293,23 @@ class MeshConvergenceResult:
         ref_panels = self.reference_point.total_panels
         do_sweep = len(self.alpha_tested_deg) > 1
         smallest_err = smallest_reached_error_pct(self.points, self.target_metric, do_sweep)
+        lateral = self.reference_point.lateral_value
+        extra_header = extra_rule = ""
+        if lateral is not None:
+            extra_header = f" {self.target_metric} | {self.target_metric} Err% |"
+            extra_rule = ":-------:|:-------:|"
+
+        def lateral_columns(pt: MeshConvergencePoint) -> str:
+            if pt.lateral_value is None:
+                return ""
+            return f" {pt.lateral_value:.6g} | {pt.error_lateral_pct:.3f}% |"
 
         lines: list[str] = []
         if as_markdown:
             lines.append(f"## Ventorum Mesh Convergence Study: {self.case_name}")
             lines.append("")
             lines.append(f"- **Target Tolerance**: `{self.tolerance_pct:.2f}%` on `{self.target_metric}`")
+            lines.append(f"- {self.scope}")
             if not self.converged:
                 lines.append(
                     f"- **Convergence**: not converged within tolerance `{self.tolerance_pct:.2f}%`; "
@@ -281,11 +318,13 @@ class MeshConvergenceResult:
             lines.append(f"- **Reference Solution**: `N={self.reference_point.n_panels} {self.reference_point.spacing}` ({ref_panels} total panels)")
             ref_tot_drag = f"{self.reference_point.CD_total:.6f}" if self.reference_point.CD_total is not None else f"{ref_cdi:.6f}"
             lines.append(f"  - $C_L = {ref_cl:.6f}$, $C_{{Di}} = {ref_cdi:.6f}$, $C_{{D,tot}} = {ref_tot_drag}$")
+            if lateral is not None:
+                lines.append(f"  - `{self.target_metric} = {lateral:.6g}`")
             for note in self.notes:
                 lines.append(f"- **Note**: {note}")
             lines.append("")
-            lines.append("| N_ref | Spacing | N_tot | N_sol | CL | CL Err% | CDi Err% | Γ L2 Err% | Max Swp% | Time (ms) | Cond # | Status |")
-            lines.append("|:-----:|:-------:|:-----:|:-----:|:--:|:-------:|:--------:|:---------:|:--------:|:---------:|:------:|:------:|")
+            lines.append(f"| N_ref | Spacing | N_tot | N_sol | CL | CL Err% | CDi Err% | Γ L2 Err% |{extra_header} Max Swp% | Time (ms) | Cond # | Status |")
+            lines.append(f"|:-----:|:-------:|:-----:|:-----:|:--:|:-------:|:--------:|:---------:|{extra_rule}:--------:|:---------:|:------:|:------:|")
             for pt in self.points:
                 status = "Pass" if pt.is_accurate else "Coarse"
                 if self.converged:
@@ -295,7 +334,7 @@ class MeshConvergenceResult:
                         status = "**[RECOMMENDED]**"
                 lines.append(
                     f"| {pt.n_panels} | {pt.spacing} | {pt.total_panels} | {pt.panels_solved} | {pt.CL:.5f} | "
-                    f"{pt.error_cl_pct:.3f}% | {pt.error_cdi_pct:.3f}% | {pt.error_gamma_l2_pct:.3f}% | "
+                    f"{pt.error_cl_pct:.3f}% | {pt.error_cdi_pct:.3f}% | {pt.error_gamma_l2_pct:.3f}% |{lateral_columns(pt)} "
                     f"{pt.max_sweep_error_pct:.3f}% | {pt.solve_time_ms:.2f} | {pt.cond_num:.1e} | {status} |"
                 )
             lines.append("")
@@ -321,7 +360,10 @@ class MeshConvergenceResult:
                     f"$C_{{Di}}$ err: `{self.recommended_mesh.error_cdi_pct:.3f}%`, Solve time: `{self.recommended_mesh.solve_time_ms:.2f} ms`"
                 )
                 lines.append("")
-                lines.append(self.generalization.to_markdown())
+                if self.recommended_mesh.is_safe:
+                    lines.append(self.generalization.to_markdown())
+                else:
+                    lines.append(self.generalization.explanation)
         else:
             w = 115
             ref_tot_drag = f"{self.reference_point.CD_total:.6f}" if self.reference_point.CD_total is not None else f"{ref_cdi:.6f}"
@@ -332,6 +374,9 @@ class MeshConvergenceResult:
                 f"Target Tolerance: {self.tolerance_pct:.2f}% ({self.target_metric}) | "
                 f"Reference Mesh: N={self.reference_point.n_panels} {self.reference_point.spacing} ({ref_panels} panels)"
             )
+            lines.append(self.scope)
+            if lateral is not None:
+                lines.append(f"Reference {self.target_metric} = {lateral:.6g}")
             if not self.converged:
                 lines.append(
                     f"Convergence: not converged within tolerance {self.tolerance_pct:.2f}% "
@@ -344,7 +389,7 @@ class MeshConvergenceResult:
             for note in self.notes:
                 lines.append(f"Note: {note}")
             lines.append("-" * w)
-            header = f"{'N_ref':<6} | {'Spacing':<12} | {'N_tot':<6} | {'N_sol':<6} | {'CL':<9} | {'CL Err%':<8} | {'CDi Err%':<9} | {'Gamma L2%':<9} | {'Max Swp%':<9} | {'Time (ms)':<9} | {'Cond #':<9} | {'Status'}"
+            header = f"{'N_ref':<6} | {'Spacing':<12} | {'N_tot':<6} | {'N_sol':<6} | {'CL':<9} | {'CL Err%':<8} | {'CDi Err%':<9} | {'Gamma L2%':<9} |{extra_header} {'Max Swp%':<9} | {'Time (ms)':<9} | {'Cond #':<9} | {'Status'}"
             lines.append(header)
             lines.append("-" * w)
             for pt in self.points:
@@ -356,7 +401,7 @@ class MeshConvergenceResult:
                         status = "[RECOMMENDED]"
                 row = (
                     f"{pt.n_panels:<6d} | {pt.spacing:<12s} | {pt.total_panels:<6d} | {pt.panels_solved:<6d} | {pt.CL:<9.5f} | "
-                    f"{pt.error_cl_pct:<7.3f}% | {pt.error_cdi_pct:<8.3f}% | {pt.error_gamma_l2_pct:<8.3f}% | "
+                    f"{pt.error_cl_pct:<7.3f}% | {pt.error_cdi_pct:<8.3f}% | {pt.error_gamma_l2_pct:<8.3f}% |{lateral_columns(pt)} "
                     f"{pt.max_sweep_error_pct:<8.3f}% | {pt.solve_time_ms:<9.2f} | {pt.cond_num:<9.1e} | {status}"
                 )
                 lines.append(row)
@@ -382,10 +427,13 @@ class MeshConvergenceResult:
                     f"({self.recommended_mesh.total_panels} panels, {self.recommended_mesh.panels_solved} solved) | CL err: {self.recommended_mesh.error_cl_pct:.3f}% | "
                     f"CDi err: {self.recommended_mesh.error_cdi_pct:.3f}% | Time: {self.recommended_mesh.solve_time_ms:.2f}ms ({spd_rec:.1f}x speedup)"
                 )
-                lines.append(
-                    f"    -> Scaling Guideline: k_AR = {self.generalization.panels_per_ar:.2f} panels/AR. "
-                    f"For similar geometries: N ~= max({self.generalization.min_panels}, round({self.generalization.panels_per_ar:.2f} * AR))."
-                )
+                if self.recommended_mesh.is_safe:
+                    lines.append(
+                        f"    -> Scaling Guideline: k_AR = {self.generalization.panels_per_ar:.2f} panels/AR. "
+                        f"For similar geometries: N ~= max({self.generalization.min_panels}, round({self.generalization.panels_per_ar:.2f} * AR))."
+                    )
+                else:
+                    lines.append(self.generalization.explanation)
             if self.profiling:
                 t_tot = self.profiling.get("t_total_ms", 0.0)
                 t_ref = self.profiling.get("t_ref_ms", 0.0)
@@ -432,6 +480,7 @@ class MeshConvergenceResult:
             generalization = None
         return {
             "case_name": self.case_name,
+            "scope": self.scope,
             "converged": bool(self.converged),
             "tolerance_pct": float(self.tolerance_pct),
             "target_metric": self.target_metric,
@@ -462,6 +511,32 @@ class MeshConvergenceResult:
 # Core Study Engine
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def _scaled_count(count: int, n_level: int, n_base: int) -> int:
+    """Return the spanwise count of one surface at a study level."""
+    return max(4, int(round(count * (n_level / max(int(n_base), 1)))))
+
+
+def _refinement_counts(aircraft: Aircraft, levels: list[int], n_base: int) -> list[int]:
+    """Check each override and return the counts for the refinement ratios.
+
+    The nominal count represents the main surface. When every surface
+    overrides it, use the actual counts of the main surface instead.
+    """
+    for surface in aircraft.surfaces:
+        if surface.n_panels is None:
+            continue
+        counts = [_scaled_count(surface.n_panels, n, n_base) for n in levels]
+        if len(set(counts)) != len(counts):
+            raise ValueError(
+                f"Surface {surface.name!r} has the same panel count at two levels {counts}. "
+                "Use a larger spanwise count or a larger refinement ratio."
+            )
+    if all(s.n_panels is not None for s in aircraft.surfaces):
+        main = aircraft.surfaces[aircraft.main_surface_index()]
+        return [_scaled_count(main.n_panels, n, n_base) for n in levels]
+    return levels
+
+
 def _level_aircraft(aircraft: Aircraft, n_level: int, n_base: int) -> Aircraft:
     """Aircraft for one mesh level.
 
@@ -474,10 +549,9 @@ def _level_aircraft(aircraft: Aircraft, n_level: int, n_base: int) -> Aircraft:
     if all(s.n_panels is None for s in aircraft.surfaces):
         return aircraft
     out = aircraft.clone()
-    scale = n_level / max(int(n_base), 1)
     for surf in out.surfaces:
         if surf.n_panels is not None:
-            surf.n_panels = max(4, int(round(surf.n_panels * scale)))
+            surf.n_panels = _scaled_count(surf.n_panels, n_level, n_base)
     return out
 
 
@@ -512,7 +586,9 @@ def _mesh_stats(
     ds = discretize_aircraft_surfaces(aircraft, settings, half_mesh=use_symmetry)
     min_ar = min(float(np.min(d.dy_panels / np.maximum(d.chords, 1e-12))) for d in ds)
     total = sum(len(d.dy_panels) for d in ds)
-    return total, min_ar, total
+    mesh = res.details.get("mesh") if res.details else None
+    panels_solved = len(mesh.panels) if mesh is not None else total
+    return total, min_ar, panels_solved
 
 
 def _span_coordinate(res: SolverResult, s_idx: int) -> np.ndarray:
@@ -581,6 +657,148 @@ def _solve_sweep(
     return out
 
 
+@dataclass(slots=True)
+class _Sample:
+    """Keep only the scalars needed to check one angle after the sweep."""
+
+    values: dict[str, float]
+    n_chord: int | None
+    precision: str
+
+
+def _level_samples(
+    aircraft: Aircraft, condition: FlightCondition, settings: SolverSettings,
+    primary: SolverResult, angles: Sequence[float], target: str,
+) -> list[_Sample]:
+    """Return the primary sample, then one sample per angle of attack [deg].
+
+    Use the central difference of Ventorum's static derivatives for beta
+    (Etkin and Reid, 1996). Keep the chordwise count of the base solve at
+    each angle. Coefficients are dimensionless and derivatives use 1/rad.
+    """
+    from ventorum import analyze
+
+    def sample(result: SolverResult) -> _Sample:
+        lattice = result.details.get("lattice")
+        nc = lattice.n_chord if lattice is not None else result.details.get("panel", {}).get("n_chord")
+        values = {"CL": result.totals.CL, "CDi": result.totals.CDi}
+        if target in _LATERAL:
+            if target.endswith("_beta"):
+                step = float(np.radians(1.0))
+                fixed = settings.clone()
+                if nc is not None:
+                    fixed.n_chord = int(nc)
+                coeff = target.removesuffix("_beta")
+                pair = []
+                for delta in (step, -step):
+                    stepped = (result.condition or condition).clone()
+                    stepped.beta += delta
+                    side = analyze(aircraft, condition=stepped, settings=fixed)
+                    pair.append(getattr(side.totals, coeff))
+                values[target] = float((pair[0] - pair[1]) / (2.0 * step))
+            else:
+                values[target] = float(getattr(result.totals, target))
+        return _Sample(values, nc, _level_precision(result))
+
+    base = sample(primary)
+    sweep = _solve_sweep(aircraft, condition, settings, angles, primary)
+    return [base, *(base if res is primary else sample(res) for res in sweep)]
+
+
+def _study_scope(
+    aircraft: Aircraft, condition: FlightCondition, settings: SolverSettings,
+    counts: set[int], notes: list[str],
+) -> str:
+    """Report the chordwise counts in use and check the solver guidance."""
+    from ventorum.core.trust import PANEL3D_N_CHORD_WARN
+    from ventorum.solvers.factory import resolve_solver_type
+    from ventorum.solvers.horseshoe import VortexLatticeSolver
+
+    solver = resolve_solver_type(settings.solver_type)
+    scope = "spanwise study only, n_chord = "
+    if solver == "fourier":
+        return scope + "not applicable (Fourier)"
+    if solver == "panel3d":
+        guide = PANEL3D_N_CHORD_WARN
+    elif solver == "vlm":
+        auto = settings.clone()
+        auto.n_chord = None
+        guide = VortexLatticeSolver().resolve_n_chord(aircraft, auto, condition, None)
+    else:
+        return scope + "1 (lifting line)"
+    if not counts:
+        counts.add(settings.n_chord or guide)
+    if min(counts) < guide:
+        notes.append(
+            f"The chordwise count n_chord = {min(counts)} is below the {solver} guidance of {guide}. "
+            "Check chordwise convergence separately."
+        )
+    if len(counts) > 1:
+        notes.append("The chordwise count varies. Set n_chord to one value to isolate spanwise changes.")
+    return scope + ", ".join(str(n) for n in sorted(counts))
+
+
+def _reference_outlier(
+    aircraft: Aircraft, n_base: int, settings: SolverSettings, reference: list[_Sample],
+    levels: dict[int, list[_Sample]], limits: dict[str, float],
+    sweep_limits: dict[str, float], angles: Sequence[float],
+) -> str | None:
+    """Check the reference against the three finest comparable candidates.
+
+    Use the independent numerical interval of Roache (1998) and Celik et
+    al. (2008) with the actual spanwise ratios. Only check quantities that
+    miss their absolute tolerance at the finest level. Angles use deg.
+    """
+    from ventorum.geometry.lattice import _surface_count
+
+    if len(levels) < 3:
+        return None
+    ref_n = settings.n_panels
+    finest = sorted(levels, reverse=True)[:3]
+    # Overrides and the minimum of proportional allocation can repeat a
+    # surface mesh. Use the counts of the main surface for the ratios.
+    ref_semi = max(s.semi_span for s in aircraft.surfaces)
+    level = settings.clone()
+    span_counts = []
+    for n in [ref_n, *finest]:
+        level.n_panels = n
+        span_counts.append([
+            _scaled_count(s.n_panels, n, n_base) if s.n_panels is not None else _surface_count(s, level, ref_semi)
+            for s in aircraft.surfaces
+        ])
+    if any(len(set(row)) != 4 for row in zip(*span_counts)):
+        return None
+    main = aircraft.main_surface_index()
+    counts = [row[main] for row in span_counts[1:]]
+    if ref_n <= finest[0] or any(a / b < 1.15 for a, b in zip(counts, counts[1:])):
+        return None
+    for i, ref in enumerate(reference):
+        samples = [levels[n][i] for n in finest]
+        if any(s.n_chord != ref.n_chord for s in samples):
+            continue
+        for name, limit in (limits if i == 0 else sweep_limits).items():
+            values = [s.values[name] for s in samples]
+            change = ref.values[name] - values[0]
+            if not np.isfinite(change) or abs(change) <= limit:
+                continue
+            precisions = [s.precision for s in samples]
+            bar = _coefficient_error_bar(name, values, counts, precisions)
+            layer = bar.layers["numerical"]
+            if layer.state not in ("monotonic", "roundoff") or layer.half_width is None:
+                continue
+            floor = FLOAT32_FLOOR if "float32" in [*precisions, ref.precision] else 1e-12
+            if abs(change) <= max(layer.half_width, floor * max(1.0, abs(values[0]))):
+                continue
+            angle = f" at alpha {angles[i - 1]:g} deg" if i else ""
+            trend = "a monotonic Richardson trend" if layer.state == "monotonic" else "agreement to round-off"
+            return (
+                f"The reference (N={ref_n}) is a possible outlier for {name}{angle}. "
+                f"Levels {finest[::-1]} show {trend}. The reference value {ref.values[name]:.6g} "
+                f"lies outside their numerical interval. Check the reference with another spanwise count."
+            )
+    return None
+
+
 # Errors of the condition-number check that the study reports as an unknown
 # value: a lattice that cannot be built or assembled (ValueError), an SVD
 # that does not converge (LinAlgError) and a matrix too large for the dense
@@ -613,15 +831,17 @@ def _evaluate_candidate(
     aircraft: Aircraft,
     condition: FlightCondition,
     settings: SolverSettings,
-    alpha_sweep_deg: Sequence[float] | None,
+    alpha_sweep_deg: Sequence[float],
     ref_res: SolverResult,
-    ref_sweep_res: list[SolverResult] | None,
+    ref_samples: list[_Sample],
+    sweep_scales: dict[str, float],
+    target_metric: str,
     n_repeats: int = 1,
-) -> tuple[SolverResult, float, float, float, float, float, float, int, int]:
+) -> tuple[SolverResult, float, float, float, float, float, float, int, int, list[_Sample]]:
     """Execute evaluation of a candidate mesh, computing errors, time, and conditioning.
 
     Returns ``(result, solve_ms, cond_num, min_panel_ar, max_sweep_err, mean_sweep_err,
-    gamma_l2_err, total_panels, panels_solved)``.
+    gamma_l2_err, total_panels, panels_solved, samples)``.
     """
     from ventorum import analyze
 
@@ -639,18 +859,11 @@ def _evaluate_candidate(
 
     tot_panels, min_ar, panels_solved = _mesh_stats(res_primary, aircraft, settings, settings.use_symmetry)
 
-    # If alpha sweep is evaluated, evaluate across all angles
-    sweep_errors: list[float] = []
-    if alpha_sweep_deg is not None and len(alpha_sweep_deg) > 1 and ref_sweep_res is not None:
-        cl_scale = max(float(max(abs(r.totals.CL) for r in ref_sweep_res)), 0.2)
-        cdi_scale = max(float(max(abs(r.totals.CDi) for r in ref_sweep_res)), 0.005)
-        sweep_res = _solve_sweep(aircraft, condition, settings, alpha_sweep_deg, res_primary)
-        for res_a, ref_a in zip(sweep_res, ref_sweep_res):
-            # Standard aerodynamic flight envelope error normalization:
-            # Scaled relative to the envelope maximum to prevent zero-lift singularities
-            err_cl = abs(res_a.totals.CL - ref_a.totals.CL) / cl_scale * 100.0
-            err_cdi = abs(res_a.totals.CDi - ref_a.totals.CDi) / cdi_scale * 100.0
-            sweep_errors.append(max(err_cl, err_cdi))
+    samples = _level_samples(aircraft, condition, settings, res_primary, alpha_sweep_deg, target_metric)
+    sweep_errors = [
+        max(abs(s.values[k] - ref.values[k]) / scale * 100.0 for k, scale in sweep_scales.items())
+        for s, ref in zip(samples[1:], ref_samples[1:])
+    ]
 
     max_swp_err = float(np.max(sweep_errors)) if sweep_errors else 0.0
     mean_swp_err = float(np.mean(sweep_errors)) if sweep_errors else 0.0
@@ -658,7 +871,7 @@ def _evaluate_candidate(
     # L2 circulation error compared to reference, per surface along its span.
     l2_gamma_err = _gamma_l2_error_pct(res_primary, ref_res)
 
-    return res_primary, t_solve_ms, cond_num, min_ar, max_swp_err, mean_swp_err, l2_gamma_err, tot_panels, panels_solved
+    return res_primary, t_solve_ms, cond_num, min_ar, max_swp_err, mean_swp_err, l2_gamma_err, tot_panels, panels_solved, samples
 
 
 def _monotonic_gci_pct(
@@ -667,6 +880,9 @@ def _monotonic_gci_pct(
     f_fine: float,
     r32: float,
     r21: float,
+    float32: bool = False,
+    notes: list[str] | None = None,
+    label: str = "",
 ) -> float | None:
     """Return the relative Grid Convergence Index [%] for a monotonic triplet.
 
@@ -682,6 +898,12 @@ def _monotonic_gci_pct(
         Refinement ratio of medium to coarse (``n_med / n_coarse``) [-].
     r21 : float
         Refinement ratio of fine to medium (``n_fine / n_med``) [-].
+    float32 : bool
+        Whether any level used float32 arithmetic.
+    notes : list of str or None
+        Collect the reason for a conservative interval.
+    label : str
+        Coefficient, spacing and counts for the note.
 
     Returns
     -------
@@ -693,22 +915,33 @@ def _monotonic_gci_pct(
     e12 = f_med - f_coarse
     if (e23 * e12) <= 0.0 or abs(e23) == 0.0:
         return None
+    if float32:
+        floor = FLOAT32_FLOOR * max(1.0, abs(f_coarse), abs(f_med), abs(f_fine))
+        if max(abs(e23), abs(e12)) <= floor:
+            return None
     order = observed_order(f_fine, f_med, f_coarse, r21, r32)
     if order is None:
         return None
-    if ORDER_LOWER <= order <= ORDER_UPPER:
-        safety = 1.25
-        p_used = order
-    else:
-        safety = 3.0
-        p_used = min(max(order, ORDER_LOWER), ORDER_UPPER)
+    scale = max(abs(f_fine), 1e-6)
+    if _above_formal_order(order):
+        if notes is not None:
+            notes.append(f"{label}: {HIGH_ORDER_NOTE}.")
+        return float(3.0 * max(abs(e23), abs(e12)) / scale * 100.0)
+    safety = 1.25 if order >= ORDER_LOWER else 3.0
+    p_used = max(order, ORDER_LOWER)
     denom = (r21 ** p_used) - 1.0
     if denom <= 1e-6:
         return None
-    return float((safety * abs(e23 / max(abs(f_fine), 1e-6)) / denom) * 100.0)
+    gci = safety * abs(e23 / scale) / denom
+    return float((max(gci, floor / scale) if float32 else gci) * 100.0)
 
 
-def _compute_gci_triplets(points_by_spacing: dict[str, list[MeshConvergencePoint]]) -> None:
+def _compute_gci_triplets(
+    points_by_spacing: dict[str, list[MeshConvergencePoint]],
+    aircraft: Aircraft | None = None,
+    n_base: int = 1,
+    notes: list[str] | None = None,
+) -> None:
     """Compute observed order and Grid Convergence Index (GCI) for monotonic triplets."""
     for _sp, pts in points_by_spacing.items():
         if len(pts) < 3:
@@ -717,14 +950,27 @@ def _compute_gci_triplets(points_by_spacing: dict[str, list[MeshConvergencePoint
         sorted_pts = sorted(pts, key=lambda p: p.n_panels)
         for i in range(len(sorted_pts) - 2):
             p1, p2, p3 = sorted_pts[i], sorted_pts[i + 1], sorted_pts[i + 2]
-            n1, n2, n3 = p1.n_panels, p2.n_panels, p3.n_panels
+            counts = [p1.n_panels, p2.n_panels, p3.n_panels]
+            if aircraft is not None:
+                try:
+                    counts = _refinement_counts(aircraft, counts, n_base)
+                except ValueError as exc:
+                    if notes is not None:
+                        notes.append(f"No GCI for {_sp} levels {counts}. {exc}")
+                    continue
+            n1, n2, n3 = counts
             r12 = n2 / max(n1, 1)
             r23 = n3 / max(n2, 1)
             if r12 < 1.15 or r23 < 1.15:
                 continue
 
-            p3.gci_cl = _monotonic_gci_pct(p1.CL, p2.CL, p3.CL, r12, r23)
-            p3.gci_cdi = _monotonic_gci_pct(p1.CDi, p2.CDi, p3.CDi, r12, r23)
+            precisions = [_level_precision(p.result) for p in (p1, p2, p3) if p.result is not None]
+            single = "float32" in precisions
+            if single and notes is not None:
+                notes.append(f"GCI for {_sp} levels {counts}. " + _precision_note(precisions, "coarse to fine"))
+            label = f"for {_sp} levels {counts}"
+            p3.gci_cl = _monotonic_gci_pct(p1.CL, p2.CL, p3.CL, r12, r23, single, notes, f"CL {label}")
+            p3.gci_cdi = _monotonic_gci_pct(p1.CDi, p2.CDi, p3.CDi, r12, r23, single, notes, f"CDi {label}")
 
 
 def _cost_key(p: MeshConvergencePoint) -> tuple[int, int]:
@@ -759,6 +1005,8 @@ def _checked_error_pct(
         err = float(pt.error_cdi_pct)
     elif target_metric == "circulation":
         err = float(pt.error_gamma_l2_pct)
+    elif target_metric in _LATERAL:
+        err = float(pt.error_lateral_pct)
     else:
         err = float(max(pt.error_cl_pct, pt.error_cdi_pct))
     if do_sweep:
@@ -782,7 +1030,7 @@ def run_mesh_convergence_study(
     tolerance_pct: float = 0.5,
     cl_tolerance_pct: float | None = None,
     cdi_tolerance_pct: float | None = None,
-    target_metric: Literal["both", "CL", "CDi", "circulation"] = "both",
+    target_metric: Literal["both", "CL", "CDi", "circulation", "CY", "Cl", "Cn", "CY_beta", "Cl_beta", "Cn_beta"] = "both",
     spacing_schemes: Sequence[str] | str = ("auto", "half-cosine", "cosine", "uniform"),
     panel_counts: Sequence[int] | None = None,
     ref_n_panels: int = 160,
@@ -811,7 +1059,9 @@ def run_mesh_convergence_study(
     level evaluated first is kept (order of ``spacing_schemes``, then of
     ``panel_counts``). The measured solve times are not used, so the same
     case gives the same recommendation on every run and on every machine.
-    The solve times stay in the result as information.
+    The solve times stay in the result as information. If a level meets
+    the tolerance but no such level is safe, the fallback minimizes the
+    largest checked error for the target and the requested sweep.
 
     Parameters
     ----------
@@ -827,18 +1077,27 @@ def run_mesh_convergence_study(
         Explicit tolerance for CL (defaults to `tolerance_pct`).
     cdi_tolerance_pct : float or None
         Explicit tolerance for CDi (defaults to `tolerance_pct`).
-    target_metric : 'both', 'CL', 'CDi', or 'circulation'
-        Quantity of interest used to determine convergence.
+    target_metric : str
+        Use 'both' (CL and CDi), 'CL', 'CDi' or 'circulation'. These
+        targets also check CL and CDi over a requested sweep. To check
+        one lateral coefficient [-] at the specified sideslip [rad], use
+        'CY', 'Cl' (roll) or 'Cn'. For its derivative [1/rad], use
+        'CY_beta', 'Cl_beta' or 'Cn_beta' (central step of 1 deg).
+        A lateral target uses tolerance_pct at the primary condition
+        and across the sweep. Its reference scale has a floor of 1e-4.
     spacing_schemes : Sequence[str] or str
         Spanwise node spacing schemes to test (e.g. 'auto', 'half-cosine', 'cosine', 'uniform').
     panel_counts : Sequence[int] or None
         Panel counts per semi-span to evaluate. Default: (10, 15, 20, 30, 40, 60, 80).
+        At least one count must be below ``ref_n_panels``.
     ref_n_panels : int
         Panels per semi-span for the high-fidelity reference solution (default 160).
     ref_spacing : str
         Spacing scheme for the reference solution (default 'auto').
     reference_result : SolverResult or None
-        Optional user-provided reference solution.
+        Optional user-provided reference solution. With a lateral sideslip-derivative target or an alpha
+        sweep, the study still solves the reference derivative steps and sweep angles at ``ref_n_panels``
+        and ``ref_spacing``, not on the mesh of the given result.
     proportional_panels : bool
         If True, scales panel counts proportionally across surfaces based on relative span.
         A surface with its own ``n_panels`` is refined too: its count is taken as the
@@ -868,6 +1127,8 @@ def run_mesh_convergence_study(
         Comprehensive result container with points, minimal/recommended meshes, and guidelines.
     """
     from ventorum import analyze
+    from ventorum.solvers.factory import resolve_solver_type
+    from ventorum.solvers.linear import _section_point
 
     # 1. Unpack case geometry, flight condition, and settings
     is_instance = hasattr(case, "aircraft") and hasattr(case, "settings")
@@ -900,12 +1161,22 @@ def run_mesh_convergence_study(
     # Override solver settings if requested
     if solver_type is not None:
         base_settings.solver_type = solver_type
+    if target_metric not in ("both", "CL", "CDi", "circulation", *_LATERAL):
+        raise ValueError(
+            f"target_metric {target_metric!r} is not known. Use 'both', 'CL', 'CDi', 'circulation' or one of "
+            f"{', '.join(_LATERAL)} (case sensitive: 'Cl' is the rolling moment, 'CL' the lift)."
+        )
+    lateral = target_metric in _LATERAL
+    canonical = resolve_solver_type(base_settings.solver_type)
+    if lateral and canonical == "fourier":
+        raise ValueError("The Fourier solver has no sideslip model for lateral targets.")
     base_settings.use_symmetry = use_symmetry
     base_settings.proportional_panels = proportional_panels
 
     # Tolerances
     tol_cl = float(cl_tolerance_pct if cl_tolerance_pct is not None else tolerance_pct)
     tol_cdi = float(cdi_tolerance_pct if cdi_tolerance_pct is not None else tolerance_pct)
+    sweep_tol = tolerance_pct if lateral else max(tol_cl, tol_cdi)
 
     # Spacing schemes
     if isinstance(spacing_schemes, str):
@@ -920,7 +1191,10 @@ def run_mesh_convergence_study(
         # Keep only counts strictly below ref_n_panels
         p_counts = [n for n in default_counts if n < ref_n_panels]
         if not p_counts:
-            p_counts = [10, 20, 40]
+            raise ValueError(
+                f"No default panel count is below ref_n_panels={ref_n_panels}. "
+                "Supply smaller panel_counts or increase ref_n_panels."
+            )
     else:
         given_counts = [int(n) for n in panel_counts]
         dropped_counts = [n for n in given_counts if n >= ref_n_panels]
@@ -970,11 +1244,12 @@ def run_mesh_convergence_study(
     ref_settings.proportional_panels = proportional_panels
 
     ref_aircraft = _level_aircraft(aircraft, ref_n_panels, n_base)
-    ref_sweep_res: list[SolverResult] | None = None
     if reference_result is not None:
         ref_res = reference_result
         ref_t_ms = 0.0
         ref_cond = 1.0
+        if canonical == "panel3d":
+            ref_cond = _condition_number(ref_aircraft, base_cond, ref_settings, "reference")
         ref_min_ar = 0.1
         ref_tot_panels, _, ref_panels_solved = _mesh_stats(ref_res, ref_aircraft, ref_settings, use_symmetry)
     else:
@@ -986,8 +1261,24 @@ def run_mesh_convergence_study(
         ref_tot_panels, ref_min_ar, ref_panels_solved = _mesh_stats(ref_res, ref_aircraft, ref_settings, use_symmetry)
         ref_cond = _condition_number(ref_aircraft, base_cond, ref_settings, "reference")
 
-        if do_sweep:
-            ref_sweep_res = _solve_sweep(ref_aircraft, base_cond, ref_settings, sweep_angles, ref_res)
+    angles = sweep_angles if do_sweep and len(sweep_angles) > 1 else []
+    ref_samples = _level_samples(ref_aircraft, base_cond, ref_settings, ref_res, angles, target_metric)
+    ref_lateral = ref_samples[0].values[target_metric] if lateral else None
+    if lateral and not target_metric.endswith("_beta") and abs(ref_lateral) < _LATERAL_FLOOR:
+        msg = (
+            f"The reference {target_metric} = {ref_lateral:.3g} is below {_LATERAL_FLOOR:g}, so the errors use "
+            f"{_LATERAL_FLOOR:g} as divisor and every level can look converged. In symmetric flow (zero "
+            "sideslip) select a sideslip derivative target, for example 'Cl_beta'."
+        )
+        warnings.warn(msg, UserWarning, stacklevel=2)
+        notes.append(msg)
+    # Use the envelope maximum to avoid a singularity at a zero crossing.
+    floors = {target_metric: _LATERAL_FLOOR} if lateral else {"CL": 0.2, "CDi": 0.005}
+    sweep_scales = {
+        k: max(floor, max(abs(s.values[k]) for s in ref_samples[1:]))
+        for k, floor in floors.items() if angles
+    }
+    chord_counts = {s.n_chord for s in ref_samples if s.n_chord is not None}
 
     t_ref_done = time.perf_counter()
 
@@ -1012,6 +1303,8 @@ def run_mesh_convergence_study(
         is_safe=True,
         efficiency_score=1.0,
         result=ref_res,
+        lateral_value=ref_lateral,
+        error_lateral_pct=0.0 if lateral else None,
     )
 
     # 3. Evaluate candidate mesh combinations
@@ -1020,6 +1313,8 @@ def run_mesh_convergence_study(
     # Levels that give the same mesh (for example 'auto' and the spacing it
     # selects) are solved once.
     solved_levels: dict[tuple, tuple] = {}
+    ref_spacings = _level_key(ref_aircraft, ref_settings, ref_n_panels)[1]
+    comparable: dict[int, list[_Sample]] = {}
 
     for sp in schemes:
         for n_p in p_counts:
@@ -1035,9 +1330,11 @@ def run_mesh_convergence_study(
                     aircraft=cand_aircraft,
                     condition=base_cond,
                     settings=cand_settings,
-                    alpha_sweep_deg=sweep_angles if do_sweep else None,
+                    alpha_sweep_deg=angles,
                     ref_res=ref_res,
-                    ref_sweep_res=ref_sweep_res,
+                    ref_samples=ref_samples,
+                    sweep_scales=sweep_scales,
+                    target_metric=target_metric,
                 )
             (
                 res,
@@ -1049,14 +1346,23 @@ def run_mesh_convergence_study(
                 l2_gamma_err,
                 tot_panels,
                 panels_solved,
+                samples,
             ) = solved_levels[key]
+            chord_counts.update(s.n_chord for s in samples if s.n_chord is not None)
+            if key[1] == ref_spacings:
+                comparable[n_p] = samples
 
             # Calculate relative percentage errors on primary condition
             err_cl = abs(res.totals.CL - ref_res.totals.CL) / max(abs(ref_res.totals.CL), 1e-4) * 100.0
             err_cdi = abs(res.totals.CDi - ref_res.totals.CDi) / max(abs(ref_res.totals.CDi), 1e-5) * 100.0
 
             # Determine accuracy pass/fail based on target_metric
-            if target_metric == "CL":
+            lateral_value = err_lateral = None
+            if lateral:
+                lateral_value = samples[0].values[target_metric]
+                err_lateral = abs(lateral_value - ref_lateral) / max(abs(ref_lateral), _LATERAL_FLOOR) * 100.0
+                metric_pass = err_lateral <= tolerance_pct
+            elif target_metric == "CL":
                 metric_pass = (err_cl <= tol_cl)
             elif target_metric == "CDi":
                 metric_pass = (err_cdi <= tol_cdi)
@@ -1066,7 +1372,7 @@ def run_mesh_convergence_study(
                 metric_pass = (err_cl <= tol_cl) and (err_cdi <= tol_cdi)
 
             if do_sweep:
-                metric_pass = metric_pass and (max_swp_err <= max(tol_cl, tol_cdi))
+                metric_pass = metric_pass and (max_swp_err <= sweep_tol)
 
             # Numerical safety checks. An unknown (NaN) condition number is not safe.
             is_safe = bool(np.isfinite(cond_num)) and (cond_num < 1e8) and (min_ar > 0.001)
@@ -1099,18 +1405,22 @@ def run_mesh_convergence_study(
                 is_safe=bool(is_safe),
                 efficiency_score=eff_score,
                 result=res,
+                lateral_value=lateral_value,
+                error_lateral_pct=err_lateral,
             )
             points.append(pt)
             points_by_spacing[sp].append(pt)
 
             if progress:
                 status_str = "PASS" if (metric_pass and is_safe) else "FAIL"
-                print(f"    -> N={n_p:2d} {sp:<11s} | CL err: {err_cl:6.3f}% | CDi err: {err_cdi:6.3f}% | {status_str}")
+                extra = f" {target_metric} err {err_lateral:.3f}% |" if lateral else ""
+                print(f"    -> N={n_p:2d} {sp:<11s} | CL err: {err_cl:6.3f}% | CDi err: {err_cdi:6.3f}% |{extra} {status_str}")
 
     t_cands_done = time.perf_counter()
 
     # 4. Compute GCI for triplets
-    _compute_gci_triplets(points_by_spacing)
+    _compute_gci_triplets(points_by_spacing, aircraft, n_base, notes)
+    scope = _study_scope(ref_aircraft, base_cond, ref_settings, chord_counts, notes)
 
     # 5. Identify Minimal Mesh
     # Must be accurate and safe. Among those, minimum total_panels, then
@@ -1125,8 +1435,7 @@ def run_mesh_convergence_study(
     if accurate_safe:
         minimal_mesh = min(accurate_safe, key=_cost_key)
     else:
-        # Fallback to candidate with minimum combined error
-        minimal_mesh = min(points, key=lambda p: p.error_cl_pct + p.error_cdi_pct)
+        minimal_mesh = min(points, key=lambda p: _checked_error_pct(p, target_metric, do_sweep))
 
     # 6. Identify Recommended Production Mesh
     # The recommended mesh must provide a robustness margin (error <= robustness_margin * tolerance)
@@ -1134,12 +1443,14 @@ def run_mesh_convergence_study(
     # generalizes to similar geometries, sweeps, and conditions.
     robust_tol_cl = robustness_margin * tol_cl
     robust_tol_cdi = robustness_margin * tol_cdi
-    robust_tol_swp = robustness_margin * max(tol_cl, tol_cdi)
+    robust_tol_swp = robustness_margin * sweep_tol
 
     def is_robust(p: MeshConvergencePoint) -> bool:
         if not p.is_safe:
             return False
-        if target_metric == "CL":
+        if lateral:
+            pass_acc = p.error_lateral_pct <= robustness_margin * tolerance_pct
+        elif target_metric == "CL":
             pass_acc = p.error_cl_pct <= robust_tol_cl
         elif target_metric == "CDi":
             pass_acc = p.error_cdi_pct <= robust_tol_cdi
@@ -1162,11 +1473,9 @@ def run_mesh_convergence_study(
             recommended_mesh = min(auto_robust, key=_cost_key)
         else:
             recommended_mesh = min(robust_candidates, key=_cost_key)
-    elif accurate_safe:
-        # If no mesh reached the tighter robustness margin, use the minimal mesh or next highest
-        recommended_mesh = minimal_mesh
     else:
-        recommended_mesh = min(points, key=lambda p: p.error_cl_pct + p.error_cdi_pct)
+        # Use the same fallback as the minimal mesh.
+        recommended_mesh = minimal_mesh
 
     if not converged:
         # No level meets the tolerance. The finest evaluated level is kept
@@ -1193,25 +1502,37 @@ def run_mesh_convergence_study(
         for s in aircraft.surfaces
     )
 
-    # Likely cause of a NOT CONVERGED study. A lifting-line solver on a
-    # swept wing is not grid convergent with sweep: the lift falls as
-    # panels are added, so no level meets the tolerance.
+    # Likely cause of a NOT CONVERGED study. A lifting line with
+    # quarter-chord section points (section_point="quarter_chord") is not
+    # grid convergent with sweep: the lift falls as panels are added, so no
+    # level meets the tolerance. The Weissinger points (the default, and
+    # the swept surfaces of section_point="auto") converge with sweep.
     diagnosis: str | None = None
     if not converged:
-        from ventorum.solvers.factory import resolve_solver_type
-
-        canonical = resolve_solver_type(base_settings.solver_type)
+        limits = {}
+        if target_metric in ("both", "CL"):
+            limits["CL"] = tol_cl * max(abs(ref_point.CL), 1e-4) / 100.0
+        if target_metric in ("both", "CDi"):
+            limits["CDi"] = tol_cdi * max(abs(ref_point.CDi), 1e-5) / 100.0
+        if lateral:
+            limits[target_metric] = tolerance_pct * max(abs(ref_lateral), _LATERAL_FLOOR) / 100.0
+        diagnosis = _reference_outlier(
+            aircraft, n_base, ref_settings, ref_samples, comparable, limits,
+            {k: sweep_tol * scale / 100.0 for k, scale in sweep_scales.items()}, angles,
+        )
         max_sweep_deg = max(
             (abs(float(np.degrees(getattr(s, "sweep_le", 0.0)))) for s in aircraft.surfaces),
             default=0.0,
         )
-        if canonical in ("linear", "nonlinear") and (has_angled_junction or max_sweep_deg > 15.0):
+        quarter_chord = canonical in ("linear", "nonlinear") and _section_point(ref_settings) == "quarter_chord"
+        if diagnosis is None and quarter_chord and (has_angled_junction or max_sweep_deg > 15.0):
             diagnosis = (
-                f"the '{canonical}' lifting-line solver on a swept wing (max leading-edge "
-                f"sweep {max_sweep_deg:.1f} deg): the method is not grid convergent with sweep "
-                f"and the lift falls as panels are added. Repeat the study with solver='vlm'."
+                f"the '{canonical}' lifting-line solver with quarter-chord section points on a swept wing "
+                f"(max leading-edge sweep {max_sweep_deg:.1f} deg): this method is not grid convergent "
+                f"with sweep and the lift falls as panels are added. Repeat the study with "
+                f"section_point='weissinger' (the default) or with solver='vlm'."
             )
-        else:
+        elif diagnosis is None:
             smallest_diag_err = smallest_reached_error_pct(points, target_metric, do_sweep)
             diagnosis = (
                 f"no evaluated level meets tolerance {tolerance_pct:.2f}% on '{target_metric}'; "
@@ -1233,7 +1554,20 @@ def run_mesh_convergence_study(
     scaling_formula = f"N = max(12, int(round({k_ar:.2f} * AR)))"
 
     smallest_err = smallest_reached_error_pct(points, target_metric, do_sweep)
-    if converged:
+    if converged and not recommended_mesh.is_safe:
+        explanation = (
+            f"No mesh that meets the tolerance on '{target_metric}' passed the numerical safety checks. "
+            f"The fallback mesh (N = {n_rec}, '{recommended_mesh.spacing}' spacing) has the smallest "
+            f"checked error ({smallest_err:.3f}%). Check the condition number and panel aspect ratios "
+            "before you use this mesh."
+        )
+    elif converged and lateral:
+        explanation = (
+            f"The {target_metric} error at the primary condition is {recommended_mesh.error_lateral_pct:.3f}% "
+            f"with N = {n_rec} panels per semi-span and '{recommended_mesh.spacing}' spacing. "
+            "Check the lateral loads again if the surface junctions or the flight condition change."
+        )
+    elif converged:
         explanation = (
             f"The studied case '{case_name}' (AR = {ar_ref:.2f}, b = {b_ref:.2f} m) converged with high fidelity "
             f"at N = {n_rec} panels/semi-span using '{recommended_mesh.spacing}' spacing (delivering "
@@ -1305,9 +1639,15 @@ def run_mesh_convergence_study(
     t_cands_ms = (t_cands_done - t_ref_done) * 1000.0
     t_analysis_ms = (t_study_end - t_cands_done) * 1000.0
 
-    n_sweep_pts = len(sweep_angles) if do_sweep else 1
+    # A sweep can include the primary angle or add only other angles.
+    n_sweep_pts = 1 + sum(s is not ref_samples[0] for s in ref_samples[1:])
+    if target_metric.endswith("_beta"):
+        n_sweep_pts *= 3
     total_solves = (len(solved_levels) + 1) * n_sweep_pts
     total_panels_evaluated = (sum(v[7] for v in solved_levels.values()) + ref_point.total_panels) * n_sweep_pts
+    if reference_result is not None:
+        total_solves -= 1
+        total_panels_evaluated -= ref_point.total_panels
 
     throughput_panels_sec = total_panels_evaluated / max(t_total_ms / 1000.0, 1e-6)
     throughput_solves_sec = total_solves / max(t_total_ms / 1000.0, 1e-6)
@@ -1341,6 +1681,7 @@ def run_mesh_convergence_study(
         converged=converged,
         diagnosis=diagnosis,
         notes=notes,
+        scope=scope,
     )
 
     if progress:

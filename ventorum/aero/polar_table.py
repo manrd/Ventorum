@@ -15,9 +15,9 @@ and Von Doenhoff (1959, Theory of Wing Sections, Dover) show this
 behaviour. Points that the source did not converge stay NaN, and
 queries outside the table range raise an error instead of extrapolating.
 
-The builder calls ``source.polar`` once per grid point, in a pool of
-threads (``workers`` threads, by default the CPU count minus one;
-``workers=1`` runs the calls one after the other). The XFOIL source
+The builder calls ``source.polar`` once per grid point. Ventorum-2D uses
+its tuned batch plan when available. The default for other sources is
+the CPU count minus one. With ``workers=1`` the calls run in series. The XFOIL source
 starts one XFOIL process per call, so its calls run in parallel
 processes. The provenance in ``source_info`` comes from the public
 method ``describe()`` of the source when it has one (feature check,
@@ -42,8 +42,9 @@ Lift definitions: in ground effect a section has a pressure (force) lift
 and a circulation lift ``2 Gamma / c``, and they differ near a wall
 (Coulliette and Plotkin 1996). ``Cl`` holds the lift that the source
 reports. The optional array ``Cl_circulation`` holds the circulation lift
-when every source polar of the table gives it (the in-house 2D solver in
-ground effect). It is interpolated like ``Cl``.
+when every converged source polar gives it. It is interpolated like ``Cl``.
+Ventorum-2D supplies both arrays in free air and in ground effect. Its
+``Cl`` is always the pressure lift.
 
 Sources: Drela, M., 1989, XFOIL: An analysis and design system for low
 Reynolds number airfoils; Abbott, I. H. and Von Doenhoff, A. E., 1959,
@@ -58,11 +59,17 @@ University Press.
 from __future__ import annotations
 
 import concurrent.futures
+import copy
+import hashlib
 import inspect
 import json
 import operator
 import os
+import re
 import threading
+import warnings
+import zipfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -78,13 +85,80 @@ if TYPE_CHECKING:
     from ventorum.aero.polar_source import SectionPolarSource
 
 
-def _as_sorted_axis(values: Sequence[float] | np.ndarray, name: str) -> np.ndarray:
-    """Return *values* as a float array, strictly ascending and finite."""
+#: First Ventorum-2D solver revision that reports pressure lift in free air.
+_FREE_AIR_PRESSURE_REVISION = ("2026-12-12", 1)
+
+
+def _section_digest(section):
+    """Identify the contents of a coordinate file used by a live provider."""
+    if isinstance(section, (str, Path)) and Path(section).is_file():
+        return hashlib.sha256(Path(section).read_bytes()).digest()
+    return None
+
+
+class _SourcePolar(TabulatedAirfoil):
+    """Keep the live provider and its inputs with a section polar.
+
+    Only the provider can repeat a solve. A saved table contains data
+    alone. Never infer a provider from the name or the file metadata.
+    """
+
+    __slots__ = ("provider", "requested_deg", "inputs", "_file_digest")
+    # The subclass adds the source link only. The tables, the lookup and
+    # the vectorised interpolation are those of TabulatedAirfoil.
+    _same_interpolation = True
+
+    def __post_init__(self):
+        # A dataclass replacement can change any coefficient or angle.
+        # Only the source can attach the original inputs to the new data.
+        self.provider = None
+
+    @classmethod
+    def wrap(cls, polar, provider, requested_deg, **inputs):
+        """Attach the original request [deg] without changing the source data."""
+        result = cls(name=polar.name, alpha=polar.alpha, Cl_data=polar.Cl_data,
+                     Cd_data=polar.Cd_data, Cm_data=polar.Cm_data, Re=polar.Re,
+                     Cl_circulation_data=polar.Cl_circulation_data, gap_mask=polar.gap_mask)
+        result.provider = provider
+        result.requested_deg = np.unique(requested_deg)
+        result.inputs = inputs
+        result._file_digest = _section_digest(inputs.get("section"))
+        return result
+
+    def can_extend(self):
+        """Return True if the original provider and section are still available."""
+        if self.provider is None:
+            return False
+        if isinstance(self.provider, PolarTable):
+            if self.provider._builder is None:
+                return False
+            inputs, digest = self.provider._builder
+        else:
+            inputs, digest = self.inputs, self._file_digest
+        return digest is None or digest == _section_digest(inputs["section"])
+
+    def clone(self):
+        """Copy the polar and keep its provider."""
+        if not self.can_extend():
+            return super().clone()
+        return self.wrap(super().clone(), self.provider, self.requested_deg, **self.inputs)
+
+
+def _axis(values: Sequence[float] | np.ndarray, name: str) -> np.ndarray:
+    """Return one finite axis. Keep the input order."""
     axis = np.atleast_1d(np.asarray(values, dtype=float))
+    if axis.ndim != 1:
+        raise ValueError(f"{name} must be one-dimensional, got shape {axis.shape}.")
     if axis.size == 0:
         raise ValueError(f"{name} must hold at least one value.")
     if not np.all(np.isfinite(axis)):
         raise ValueError(f"{name} must hold finite values only.")
+    return axis
+
+
+def _as_sorted_axis(values: Sequence[float] | np.ndarray, name: str) -> np.ndarray:
+    """Return *values* as a float array, strictly ascending and finite."""
+    axis = _axis(values, name)
     if np.any(np.diff(axis) <= 0.0):
         raise ValueError(f"{name} must be strictly ascending, got {axis}.")
     return axis
@@ -117,12 +191,21 @@ class PolarTable:
     Cl_circulation : np.ndarray or None
         Circulation lift coefficients ``2 Gamma / (V c)`` [-], the shape
         of ``Cl`` (optional). None means that the table gives no
-        circulation lift. In ground effect ``Cl`` is then the lift that
-        the source reports (for the in-house 2D solver, the pressure
-        lift).
+        circulation lift. ``Cl`` holds the lift that the source reports
+        (for Ventorum-2D, the pressure lift at all heights).
 
     Notes
     -----
+    A table from :func:`build_polar_table` keeps its source and section
+    in memory (a live table). The viscous coupling can then request more
+    angles from the source (see the viscous coupling chapter of the
+    theory manual). ``copy.copy`` and ``copy.deepcopy`` keep this link, as
+    a copy of a source polar keeps its provider. A pickled, saved or
+    loaded table, and a table made with the constructor, holds data only
+    (a fixed table). For a live table, :meth:`at` returns a private
+    subclass of :class:`~ventorum.core.datatypes.TabulatedAirfoil` that
+    keeps the link. It has the same data and the same interpolation.
+
     The height axis uses linear interpolation in 1/h because the
     aerodynamic ground effect from image singularities scales roughly
     inversely with the ground height (Drela, 1989; Wieselsberger, 1921).
@@ -140,6 +223,7 @@ class PolarTable:
     _dropped_local: threading.local = field(
         default_factory=threading.local, init=False, repr=False, compare=False
     )
+    _builder: tuple[dict, bytes | None] | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def last_dropped(self) -> int:
@@ -157,12 +241,31 @@ class PolarTable:
     def __getstate__(self) -> dict[str, Any]:
         # A threading.local cannot be copied or pickled. The state holds the
         # data fields only; __setstate__ makes a new per-thread store.
-        return {name: getattr(self, name) for name in self.__dataclass_fields__ if name != "_dropped_local"}
+        return {name: getattr(self, name) for name in self.__dataclass_fields__
+                if name not in ("_dropped_local", "_builder")}
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         for name, value in state.items():
             object.__setattr__(self, name, value)
         object.__setattr__(self, "_dropped_local", threading.local())
+        object.__setattr__(self, "_builder", None)
+
+    def __copy__(self) -> PolarTable:
+        # A copy in the same process keeps the live builder, as a copy of
+        # a source polar keeps its provider. Only pickle gives a fixed table.
+        new = object.__new__(type(self))
+        new.__setstate__(self.__getstate__())
+        object.__setattr__(new, "_builder", self._builder)
+        return new
+
+    def __deepcopy__(self, memo: dict) -> PolarTable:
+        new = object.__new__(type(self))
+        memo[id(self)] = new
+        new.__setstate__(copy.deepcopy(self.__getstate__(), memo))
+        # The builder holds the provider and a private copy of the section.
+        # Share it: the provider repeats the same solve for both tables.
+        object.__setattr__(new, "_builder", self._builder)
+        return new
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "Re", _as_sorted_axis(self.Re, "Re"))
@@ -171,11 +274,7 @@ class PolarTable:
         object.__setattr__(
             self, "flap_deg", _as_sorted_axis(self.flap_deg, "flap_deg")
         )
-        alpha = np.atleast_1d(np.asarray(self.alpha_deg, dtype=float))
-        if alpha.size == 0:
-            raise ValueError("alpha_deg must hold at least one value.")
-        if not np.all(np.isfinite(alpha)):
-            raise ValueError("alpha_deg must hold finite values only.")
+        alpha = _axis(self.alpha_deg, "alpha_deg")
         if np.unique(alpha).size != alpha.size:
             raise ValueError("alpha_deg must hold unique values.")
         object.__setattr__(self, "alpha_deg", alpha)
@@ -202,7 +301,7 @@ class PolarTable:
                     f"Cl_circulation has shape {arr.shape}, expected {shape}."
                 )
             object.__setattr__(self, "Cl_circulation", arr)
-        object.__setattr__(self, "source_info", dict(self.source_info))
+        object.__setattr__(self, "source_info", _plain_metadata(dict(self.source_info)))
 
     def coverage(self) -> np.ndarray:
         """Return the converged fraction of alpha points.
@@ -261,11 +360,38 @@ class PolarTable:
         ValueError
             If the query lies outside the table range, or if ``h_over_c``
             is missing for a table with a height axis, or given for a
-            free-air table. No extrapolation is done.
+            free-air table, or if only one finite angle remains. An empty
+            slice returns an empty polar. No extrapolation is done.
         """
         polar, dropped = self._at_with_dropped(Re, flap_deg, h_over_c=h_over_c)
         self._dropped_local.value = dropped
+        if self._builder is not None:
+            return _SourcePolar.wrap(polar, self, self.alpha_deg, Re=Re, flap_deg=flap_deg, h_over_c=h_over_c)
         return polar
+
+    def _extend(self, angles_deg: np.ndarray) -> PolarTable:
+        """Compute more angles [deg] on the same grid. Keep the original finite rows."""
+        extra = build_polar_table(**self._builder[0], Re_values=self.Re, flap_deg=self.flap_deg,
+                                  h_over_c=self.h_over_c, alpha_deg=angles_deg)
+        angles = np.union1d(self.alpha_deg, angles_deg)
+        old = np.searchsorted(angles, self.alpha_deg)
+        new = np.searchsorted(angles, angles_deg)
+        valid = np.isfinite(self.Cl) & np.isfinite(self.Cd) & np.isfinite(self.Cm)
+        if self.Cl_circulation is not None:
+            valid &= np.isfinite(self.Cl_circulation)
+
+        def merge(before, after):
+            values = np.full((*before.shape[:-1], len(angles)), np.nan)
+            if after is not None:
+                values[..., new] = after
+            values[..., old] = np.where(valid, before, values[..., old])
+            return values
+
+        return PolarTable(
+            self.Re, self.flap_deg, angles, merge(self.Cl, extra.Cl), merge(self.Cd, extra.Cd),
+            merge(self.Cm, extra.Cm), self.source_info, self.h_over_c,
+            None if self.Cl_circulation is None else merge(self.Cl_circulation, extra.Cl_circulation),
+        )
 
     def _at_with_dropped(
         self, Re: float, flap_deg: float, h_over_c: float | None = None
@@ -379,6 +505,8 @@ class PolarTable:
             f"table(Re={query_re:.6g}, flap={query_flap:.6g} deg{name_suffix}, "
             f"{dropped} of {self.alpha_deg.size} alpha dropped)"
         )
+        if keep.size == 1:
+            raise ValueError(f"{name}: need at least 2 finite angles for interpolation.")
         # An interval between two kept angles that holds a dropped (NaN)
         # angle bridges a gap: its values come from the interpolation of the
         # polar across the gap, not from a solution of the source. The gap
@@ -443,7 +571,7 @@ class PolarTable:
         if self.Cl_circulation is not None:
             save_dict["Cl_circulation"] = np.asarray(self.Cl_circulation, dtype=float)
         np.savez(out, **save_dict)
-        return out
+        return out if str(out).endswith(".npz") else Path(str(out) + ".npz")
 
     @classmethod
     def from_npz(cls, path: str | Path) -> PolarTable:
@@ -462,6 +590,12 @@ class PolarTable:
         PolarTable
             The stored table.
 
+        Warns
+        -----
+        UserWarning
+            If an old Ventorum-2D free-air table stores circulation lift
+            in Cl. The reader keeps the stored coefficients.
+
         Raises
         ------
         ValueError
@@ -469,9 +603,28 @@ class PolarTable:
             a valid table.
         """
         try:
-            stored = np.load(path, allow_pickle=False)
-        except (OSError, ValueError) as exc:
+            table = cls._read_npz(path)
+        except (OSError, EOFError, TypeError, ValueError, zipfile.BadZipFile, zlib.error) as exc:
             raise ValueError(f"Cannot read polar table {path}: {exc}.") from exc
+        info = table.source_info
+        if (table.h_over_c is None and table.Cl_circulation is None
+                and info.get("source") == "Ventorum2DPolarSource"):
+            # The version string also contains the package version and a fingerprint.
+            match = re.search(r"\bsolver revision (\d{4}-\d{2}-\d{2})\.(\d+)(?:,|$)", str(info.get("version")))
+            if match and (match[1], int(match[2])) < _FREE_AIR_PRESSURE_REVISION:
+                warnings.warn(
+                    f"This free-air table from Ventorum-2D solver revision {match[1]}.{match[2]} "
+                    "stores circulation lift in Cl. Rebuild the table to use pressure lift in Cl.",
+                    UserWarning, stacklevel=2,
+                )
+        return table
+
+    @classmethod
+    def _read_npz(cls, path: str | Path) -> PolarTable:
+        """Read the archive and validate its contents before closing it."""
+        stored = np.load(path, allow_pickle=False)
+        if not isinstance(stored, np.lib.npyio.NpzFile):
+            raise ValueError("Expected an npz archive.")
         with stored:
             keys = set(stored.files)
             missing = {
@@ -484,15 +637,13 @@ class PolarTable:
                 "source_info",
             } - keys
             if missing:
-                raise ValueError(
-                    f"Polar table {path} misses {sorted(missing)}."
-                )
+                raise ValueError(f"Missing arrays {sorted(missing)}.")
             try:
                 info = json.loads(str(stored["source_info"]))
             except (ValueError, TypeError) as exc:
-                raise ValueError(
-                    f"Polar table {path} has unreadable source_info."
-                ) from exc
+                raise ValueError("Unreadable source_info.") from exc
+            if not isinstance(info, dict):
+                raise ValueError("source_info must be a JSON object.")
             h_over_c = (
                 np.asarray(stored["h_over_c"], dtype=float)
                 if "h_over_c" in keys
@@ -514,6 +665,19 @@ class PolarTable:
                 h_over_c=h_over_c,
                 Cl_circulation=cl_circ,
             )
+
+
+def _plain_metadata(value: Any) -> Any:
+    """Convert numpy values and tuples to the plain types of JSON."""
+    if isinstance(value, dict):
+        return {key: _plain_metadata(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain_metadata(item) for item in value]
+    if isinstance(value, np.ndarray):
+        return _plain_metadata(value.tolist())
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
 
 
 def _bracket(
@@ -741,7 +905,10 @@ def _source_failed_as_gap(error: BaseException) -> bool:
         True for a convergence RuntimeError, which becomes a NaN gap.
         Any other error propagates to the caller.
     """
-    return isinstance(error, RuntimeError) and "converg" in str(error).lower()
+    # The XFOIL log can mention convergence settings even when the run
+    # failed to open the output file. Check only the runner diagnostic.
+    message = str(error).partition("\nXFOIL Output:")[0]
+    return isinstance(error, RuntimeError) and "converg" in message.lower()
 
 
 def _place_on_grid(
@@ -776,6 +943,8 @@ def _place_on_grid(
     if polar is None:
         return cl, cd, cm
     tab_alpha, tab_cl, tab_cd, tab_cm = polar.tables()
+    if tab_alpha.size == 0:
+        return cl, cd, cm
     if tab_cm is None:
         tab_cm = np.zeros_like(tab_cl)
     gap = np.abs(tab_alpha.reshape(-1, 1) - alpha_rad.reshape(1, -1))
@@ -857,7 +1026,7 @@ def source_supports_ground(source: Any) -> bool:
 
 def build_polar_table(
     source: SectionPolarSource,
-    section: str | np.ndarray,
+    section: str | Path | np.ndarray,
     Re_values: Sequence[float] | np.ndarray,
     alpha_deg: Sequence[float] | np.ndarray,
     flap_deg: Sequence[float] | np.ndarray = (0.0,),
@@ -870,19 +1039,19 @@ def build_polar_table(
 
     One ``source.polar`` call runs per grid point: (Re, flap) for free
     air or (Re, flap, height) when a height axis is requested. The calls
-    run in a pool of threads (see *workers*); the XFOIL source starts
-    one XFOIL process per call, so its calls run in parallel processes.
+    run in a pool of threads (see *workers*). The XFOIL source starts
+    a separate process for each sweep leg on a cache miss.
     A case that fails to converge becomes a NaN slice; any other error
-    stops the build.
+    stops the build. A source angle must match within 1e-6 deg (absolute).
+    An absent angle, including every angle of an empty polar, becomes NaN.
 
     Parameters
     ----------
     source : SectionPolarSource
-        Section polar provider (XFOIL now, the in-house 2D solver
-        later).
-    section : str or np.ndarray
-        A NACA name or points (N, 2) in Selig order (unit chord, the
-        leading edge at (0, 0), the trailing-edge midpoint at (1, 0)).
+        Section polar provider, for example XFOIL or Ventorum-2D.
+    section : str, Path or np.ndarray
+        A NACA name, the path of a coordinate file for a source that
+        supports it, or points (N, 2) in Selig order [any length unit].
     Re_values : sequence of float
         Reynolds numbers [-], at least one positive value. Sorted
         ascending in the table.
@@ -901,16 +1070,18 @@ def build_polar_table(
         Heights above ground in chords [-], strictly positive. None
         builds a free-air table.
     workers : int or None
-        Number of threads that call the source. None uses the CPU count
-        minus one (at least 1). 1 runs the calls one after the other.
+        Number of threads that call the source. With None, Ventorum-2D
+        uses its tuned batch plan. Other sources and untuned tables use
+        the CPU count minus one (at least 1). The automatic Ventorum-2D
+        plan also respects the process CPU budget. Set 1 for serial calls.
 
     Returns
     -------
     PolarTable
         The built table, with NaN where the source did not converge.
         ``Cl_circulation`` is set when every converged source polar
-        gives the circulation lift (the in-house 2D solver in ground
-        effect), else it is None.
+        gives the circulation lift (as Ventorum-2D does in free air
+        and in ground effect), else it is None.
         ``source_info`` holds the source name, the section, the options
         (the options of ``source.describe()`` when the source has that
         method, plus ``x_hinge``, ``y_hinge`` and ``h_over_c``) and the
@@ -919,37 +1090,26 @@ def build_polar_table(
     Raises
     ------
     ValueError
-        If ``h_over_c`` is requested but ``source`` does not support
-        ground effect.
+        If a grid axis is invalid or the source does not support the
+        requested ground effect.
+    TypeError
+        If the source returns a value other than a TabulatedAirfoil.
     """
-    res = np.atleast_1d(np.asarray(Re_values, dtype=float))
-    if res.size == 0:
-        raise ValueError("Re_values must hold at least one value.")
-    if not np.all(np.isfinite(res)):
-        raise ValueError("Re_values must hold finite values only.")
+    res = _axis(Re_values, "Re_values")
     if np.any(res <= 0.0):
         raise ValueError("Re_values must hold positive values only.")
     if np.unique(res).size != res.size:
         raise ValueError("Re_values must hold unique values.")
-    requested_flap = np.atleast_1d(np.asarray(flap_deg, dtype=float))
-    if requested_flap.size == 0:
-        raise ValueError("flap_deg must hold at least one value.")
-    if not np.all(np.isfinite(requested_flap)):
-        raise ValueError("flap_deg must hold finite values only.")
+    requested_flap = _axis(flap_deg, "flap_deg")
     if np.unique(requested_flap).size != requested_flap.size:
         raise ValueError("flap_deg must hold unique values.")
-    requested_alpha = np.atleast_1d(np.asarray(alpha_deg, dtype=float))
-    if requested_alpha.size == 0:
-        raise ValueError("alpha_deg must hold at least one value.")
-    if not np.all(np.isfinite(requested_alpha)):
-        raise ValueError("alpha_deg must hold finite values only.")
+    requested_alpha = _axis(alpha_deg, "alpha_deg")
     if np.unique(requested_alpha).size != requested_alpha.size:
         raise ValueError("alpha_deg must hold unique values.")
-    if workers is None:
-        workers = max(1, (os.cpu_count() or 2) - 1)
-    workers = operator.index(workers)
-    if workers < 1:
-        raise ValueError(f"workers must be at least 1, got {workers}.")
+    if workers is not None:
+        workers = operator.index(workers)
+        if workers < 1:
+            raise ValueError(f"workers must be at least 1, got {workers}.")
 
     if h_over_c is not None:
         if not source_supports_ground(source):
@@ -966,11 +1126,7 @@ def build_polar_table(
     res = res[order_re]
     flap_sorted = np.sort(requested_flap)
     alpha_rad = np.radians(requested_alpha)
-    if requested_alpha.size > 1:
-        step = float(np.diff(np.sort(np.unique(requested_alpha))).min())
-        tolerance_rad = float(np.radians(0.25 * step))
-    else:
-        tolerance_rad = 1e-6
+    tolerance_rad = float(np.radians(1e-6))
 
     if h_sorted is None:
         grid_items = [
@@ -1033,11 +1189,11 @@ def build_polar_table(
         opts["h_over_c"] = [float(v) for v in h_sorted]
     info: dict[str, Any] = {
         "source": str(described.get("source", type(source).__name__)),
-        "section": section if isinstance(section, str) else "coordinates",
+        "section": str(section) if isinstance(section, (str, Path)) else "coordinates",
         "options": opts,
         "version": str(described.get("version", "unknown")),
     }
-    return PolarTable(
+    table = PolarTable(
         Re=res,
         flap_deg=flap_sorted,
         alpha_deg=requested_alpha,
@@ -1048,6 +1204,10 @@ def build_polar_table(
         h_over_c=h_sorted,
         Cl_circulation=cl_circ,
     )
+    inputs = dict(source=source, section=copy.deepcopy(section), x_hinge=x_hinge,
+                  y_hinge=y_hinge, workers=workers)
+    table._builder = inputs, _section_digest(section)
+    return table
 
 
 def _circulation_grid(
@@ -1123,11 +1283,11 @@ def _describe_source(source: Any) -> dict[str, Any]:
 
 def _run_cases(
     source: SectionPolarSource,
-    section: str | np.ndarray,
+    section: str | Path | np.ndarray,
     requested_alpha: np.ndarray,
     grid_items: list[tuple[int, int, int | None, float, float, float | None]],
     flaps: list[tuple[float, float, float] | None],
-    workers: int,
+    workers: int | None,
 ) -> list[TabulatedAirfoil | None]:
     """Run one source polar per grid point, in input order.
 
@@ -1135,17 +1295,17 @@ def _run_cases(
     ----------
     source : SectionPolarSource
         Section polar provider.
-    section : str or np.ndarray
-        A NACA name or points (N, 2) in Selig order.
+    section : str, Path or np.ndarray
+        A NACA name, a file path or points (N, 2) in Selig order.
     requested_alpha : np.ndarray
         Requested angles of attack [deg].
     grid_items : list
         Tuples of (i_re, j_flap, k_h, re, flap, height).
     flaps : list
         One source flap tuple (or None) per case.
-    workers : int
-        Number of threads that call ``source.polar``. 1 runs the calls
-        one after the other.
+    workers : int or None
+        Number of threads that call ``source.polar``. None selects the
+        automatic plan. 1 runs the calls one after the other.
 
     Returns
     -------
@@ -1157,19 +1317,23 @@ def _run_cases(
     def run_one(args: tuple[float, tuple[float, float, float] | None, float | None]):
         re, flap, h = args
         try:
-            if h is None:
-                return source.polar(
-                    section, re, requested_alpha, flap=flap
-                )
-            return source.polar(
-                section, re, requested_alpha, flap=flap, height=h
-            )
+            options = {} if h is None else {"height": h}
+            polar = source.polar(section, re, requested_alpha, flap=flap, **options)
         except RuntimeError as exc:
             if _source_failed_as_gap(exc):
                 return None
             raise
+        if not isinstance(polar, TabulatedAirfoil):
+            raise TypeError(f"{type(source).__name__}.polar() must return a TabulatedAirfoil, "
+                            f"got {type(polar).__name__}.")
+        return polar
 
     jobs = [(re, flap, h) for (_, _, _, re, _, h), flap in zip(grid_items, flaps)]
+    run_panel2d = getattr(source, "_run_panel2d_table", None)
+    if callable(run_panel2d):
+        return run_panel2d(run_one, jobs, workers, requested_alpha.size)
+    if workers is None:
+        workers = max(1, (os.cpu_count() or 2) - 1)
     if workers == 1:
         return [run_one(job) for job in jobs]
     with concurrent.futures.ThreadPoolExecutor(

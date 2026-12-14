@@ -18,7 +18,7 @@ The vortex-lattice method (VLM) models thin lifting surfaces with horseshoe vort
 
 ## Build a wing with section shapes
 
-A panel mesh requires cross-section coordinates. Define section shapes on `WingSection` objects using standard airfoil names (for example `"2412"`, `"0012"`) or coordinate arrays. If `shape` is omitted, the solver uses NACA 0012 and records a note in the trust score.
+A panel mesh requires cross-section coordinates. Define section shapes on `WingSection` objects using standard airfoil names (for example `"2412"`, `"0012"`) or coordinate arrays. If `shape` is omitted, the inviscid solver uses NACA 0012 and records a note in the trust score. The [strip boundary-layer option](#use-strip-boundary-layers) requires explicit shapes with sharp trailing edges.
 
 ```python
 import numpy as np
@@ -39,9 +39,37 @@ aircraft = Aircraft(name="Monoplane", surfaces=[wing])
 
 By default, `panel_scale_root_thickness=True`. On a symmetric wing with dihedral, the root section thickness is multiplied by $1 / \cos(\Gamma)$, where $\Gamma$ is the root dihedral angle [rad]. This scaling keeps the thickness normal to the wing surface equal to the section thickness.
 
+## Geometries the 3D panel method refuses
+
+Ventorum treats each lifting surface as a separate closed body. Check
+both the gap between bodies and the path of each wake.
+
+* **Joined surfaces.** A winglet or endplate joined to a wing tip and a
+  fin that touches the wing are examples of unsupported joints. Contact
+  can make the influence matrix nearly singular. The solver raises
+  `ValueError` if a panel centroid or corner lies inside another body, or
+  if the gap from a centroid to the other surface is less than
+  0.1 times the local panel size (`CONTACT_GAP_FRACTION`). To get the local
+  size [m], take the square root of the larger area of the two panels.
+  The second panel is the one on the other body with the nearest centroid.
+  Leave a gap or define one continuous surface where the geometry permits.
+* **A surface in another surface's wake.** A rear wing in the wake plane
+  of a front wing can intersect its wake sheet. The solver raises
+  `ValidityError` if the sheet touches or crosses the other body, including
+  overlap in the same plane. A close pass with a clear gap is allowed.
+  Check the tail position at each attitude in ground effect, where the
+  wake turns with the free stream.
+
 ## Run in free air and in ground effect
 
 Run the analysis with `solver="panel3d"`. In free air, the solver factorizes the system matrix once for the geometry. It solves unit onset flow states and superposes them for arbitrary flight conditions.
+
+The free-air wake is body-fixed. It leaves each trailing-edge point along
+the body +x axis (aft). Its direction stays fixed as the angle of attack
+changes and does not follow local section twist. At high incidence or
+with large twist, the wake can differ appreciably from the local flow.
+Allow for this when you interpret induced drag and loads on a downstream
+surface.
 
 In ground effect, set `h` on the flight condition. The method of images enforces zero normal velocity on the ground plane (Wieselsberger, 1921). The wake leaves the trailing edge parallel to the ground plane. Contact with the ground raises `GroundStrikeError`.
 
@@ -98,6 +126,13 @@ print(f"Device: {dispatch['device']}")
 print(f"Factorizations in this call: {dispatch['factorization_count']}")
 ```
 
+On a fin or a V tail, `strip.Cl` measures lift in the local section plane.
+The positive lift direction is normal to the flow in that plane and points
+towards the upper side at small angles. The stall check uses this value.
+`strip.Cm_section` gives the pitch moment coefficient about the strip span
+axis at the quarter chord. Use `totals.CL` for aircraft lift. The strip
+lift directions can differ between surfaces.
+
 ### 3DP trust notes and warnings
 
 Ventorum-3DP adds notes or warnings to `totals.trust` for specific aerodynamic and geometric edge cases:
@@ -112,9 +147,30 @@ Ventorum-3DP adds notes or warnings to `totals.trust` for specific aerodynamic a
 * **Dihedral break**: a dihedral break of more than 5 deg inside a surface (a gull wing) gets a note: the strip lift peak at the break grows with refinement, so use the integrated loads.
 * **Self-intersection**: with `panel_scale_root_thickness=False` the solver also counts the self-intersections of the mesh and refuses a surface that passes through itself or its mirror image. With the default scaling the solver skips this count to save time; call `ventorum.panel3d.mesh.check_mesh` on the mesh to run it.
 
+### Resolve the pressure at a rounded nose
+
+For local pressure, use cosine chord spacing. Fit three complete panels on each side
+between the nose and a point one nose radius aft. With the standard section coordinates,
+the starting counts per side are 76 for NACA 0006, 51 for NACA 0009, 38 for NACA 0012 and 37 for NACA 2412.
+Keep a higher count if you already use one. The default stays at 40.
+The [mesh rule and convergence table](../theory/panel3d.md#chordwise-resolution-of-a-rounded-nose)
+give the calculation for other sections.
+
+The trust note gives the largest starting count for the rounded sections when that count
+exceeds the default. The swept-root warning also gives this guidance.
+The count applies to cosine spacing. Uniform spacing can leave the first pressure sample
+well aft of the nose. The rule does not apply to a sharp edge.
+
+1. Increase `n_chord`. Compare $C_p$ at the same span fraction and local $x/c$ on the same side.
+2. On a swept wing, check the span spacing separately. If the leading edge moves more than
+   five nose radii across half the root strip, use cosine span spacing or increase `n_panels`
+   to narrow that strip. Compare the pressure again at the same positions.
+3. Check lift, pitching moment and induced drag separately. Their trust score does not
+   bound the local pressure error.
+
 ### Estimate the chordwise error
 
-The constant-strength panels give a lift that is low by about $(55 \text{ to } 85)/n_\text{chord}$ percent at a trailing edge with a finite angle (-1.5 to -2.1 % at the default `n_chord` of 40, for $t/c$ from 6 to 24 %). The Richardson extrapolation in `n_chord` estimates this error for your wing. Run the mesh convergence study and read its chordwise direction:
+The constant-strength panels give a lift that is low by about $(55 \text{ to } 85)/n_\text{chord}$ percent at a trailing edge with a finite angle for $t/c$ from 6 to 24 %. At the default `n_chord` of 40 the rule gives a lift 1.4 to 2.1 % low. The Richardson extrapolation in `n_chord` estimates this error for your wing. Run the mesh convergence study and read its chordwise direction:
 
 ```python
 from ventorum.panel3d.convergence import panel_mesh_convergence
@@ -130,6 +186,120 @@ print(f"Estimated error of the given mesh: {cl.base_relative_error}")
 
 The study solves five meshes (three levels in each direction), so it costs about 30 base solves. `panel_estimate_mesh_error=True` in `SolverSettings` runs the same study inside `vt.analyze` and adds the estimate to the trust warnings. A Richardson value is given only when the levels converge monotonically; otherwise the value is None and the note of the direction gives the reason.
 
+## Use strip boundary layers
+
+The `coupling="v2_strip_ibl"` option is **experimental**. Each call
+issues a `RuntimeWarning`. Use it to study how boundary-layer displacement
+changes pressure on a thick wing. Start with a straight wing in
+attached flow. The default viscous coupling (`"v1"`) uses section
+polars. V2 solves the boundary layers on the panel sections, so pass
+`None` for the polars. Both options use `solve_viscous`.
+
+Supply a shape at every section. The V1 panel mesh automatically closes
+a trailing-edge gap. V2 checks the input coordinates **before** that
+step. It refuses a gap that Ventorum-2D classifies as blunt, even if a
+separate 2D solve can model the base. Use `closed_te=True` when you
+generate a NACA section. The name alone gives a finite gap.
+
+Use free air (`h=None`), incompressible flow (`mach=None`), zero body
+rates and `panel_kutta="morino"`. Each strip must have one skin row
+and one shedding edge. A control that splits a strip into several
+rows can prevent a solve.
+
+V2 refuses a wing with quarter-chord sweep outside 5 deg forward to
+20 deg aft on **any segment**. This is a refusal threshold, not an
+operating envelope. V2 checks the untwisted geometry, including taper
+and explicit section offsets. A short segment at a rounded tip can
+exceed the threshold even if the main wing is straight. The threshold
+comes from a convergence screen on two meshes at 2 deg incidence only.
+It does not establish accuracy or convergence inside the range. Later
+checks lost convergence inside it: on the straight AR 8 wing at 8 deg
+(6 x 64 mesh), and at 20 deg sweep and 4 deg on the 8 x 64 mesh.
+Expect more failures at higher incidence, higher sweep and finer meshes.
+
+The viscous wake sheet follows body `+x` for one local chord. Its
+direction stays fixed at incidence. The cut ends the calculation of
+wake growth. Large wake deflection or further mixing can make the
+profile drag estimate inaccurate.
+
+This example uses a coarse span mesh. The speed sets the chord Reynolds
+number for a chord of 1 m and a density of 1 kg/m³.
+
+```python
+from ventorum.airfoil import airfoil
+from ventorum.core.constants import MU_SL
+from ventorum.viscous.alpha_correction import solve_viscous
+
+sharp = airfoil("0012", closed_te=True)
+rectangular = LiftingSurface(
+    name="Wing",
+    semi_span=4.0,
+    sections=[WingSection(y_frac=y, chord=1.0, shape=sharp) for y in (0.0, 1.0)],
+)
+flow = FlightCondition(V_inf=1e6 * MU_SL, rho=1.0, alpha=np.radians(2.0))
+grid = SolverSettings(n_panels=3, n_chord=40, spacing="uniform")
+v2 = solve_viscous(
+    rectangular, flow, grid, None, model="panel3d",
+    coupling="v2_strip_ibl", ncrit=8.0, xtr=(1.0, 1.0),
+)
+print(v2.converged, v2.totals.trust.rating, v2.details["notes"])
+if v2.converged:
+    print(v2.details["x_transition"], v2.details["separated"])
+    print(v2.totals.CDi, v2.totals.CDp, v2.totals.CD_total)
+```
+
+`ncrit` sets the amplification threshold for free transition (default 9).
+`xtr` gives the upper and lower trip positions as fractions of chord.
+Use `1.0` on a side for free transition. For example, `xtr=(0.05, 0.10)`
+places the trips at 5 % and 10 % chord. Natural transition can occur
+before a trip. The trip model omits the drag of the roughness itself.
+
+* Check `converged` and `totals.trust` first. A failed wake join on even
+  one strip gives `UNRELIABLE` and a note. If the coupling fails,
+  **all wing loads are invalid**. The solver returns NaN for `totals.CL`,
+  `totals.CDi`, `totals.CY`, `totals.Cl`, `totals.Cm`, `totals.Cn`,
+  span efficiency, profile drag, total drag and the near-field and
+  Trefftz diagnostics. Use the last panel field and strip values only
+  for diagnosis.
+* Read `details["x_transition"]` and `details["separated"]` in strip
+  order, with upper then lower columns. Each entry of `details["strip_ibl"]`
+  gives the local skin friction `Cf`, wake data and solution status.
+  A negative friction coefficient at a station flags local reversal.
+  The `strip_separation` factor caps trust at MODERATE or lower.
+  This flag alone cannot identify wing stall.
+* Check `te_speed_jump` in each strip entry. It gives the upper minus
+  lower downstream speed at the last panel centres divided by `V_inf`.
+  The layer uses a common speed at the edge. Both the centre difference
+  and the Morino pressure jump can remain nonzero. Check how each
+  changes on a finer mesh.
+  The entries `flux_error` and `momentum_error` give the signed
+  balance errors. The first compares the integrated wall and wake
+  sources to the defect at the wake cut, per unit width and divided
+  by $V_\infty c$. The second compares the outgoing and incoming
+  momentum defects at the join, divided by $V_\infty^2 c$ per unit
+  density and width. Both should be close to zero.
+* Use `details["cp"]` for the wing pressure and `spanwise` for its strip
+  loads. In a strip entry, `Cl` and `Cm` are the pressure lift and
+  quarter-chord moment of the strip. `totals.CD_total` adds
+  Trefftz induced drag (`CDi`) and the strip wake estimate (`CDp`).
+  `spanwise[0].Cd_profile` gives the first surface's strip estimates.
+  Do not add `details["CD_friction"]` or the near-field pressure drag
+  to this total.
+* Increase `n_chord` and `n_panels` separately. Coarse panels can contain
+  several layer intervals. Use the strip's `coordinates` to locate
+  its stations. Compare transition,
+  pressure and loads at the same span fractions. The automatic inviscid
+  mesh estimate does not apply. Check tip strips individually. V2 omits
+  spanwise transport and crossflow transition. A converged result on a
+  swept wing can still have large errors. The panel trust score does
+  not bound the error in transition or profile drag. See the
+  [coupling equations and limits](../theory/viscous_coupling.md#strip-displacement-feedback).
+
+V2 runs on the CPU in float64. For a GPU request,
+`details["dispatch"]["reason"]` explains the CPU selection. Allow
+extra memory for a dense response matrix. Its row count and column
+count each equal the sum of the body and viscous wake panel counts.
+
 ## Choose the backend and device
 
 Ventorum-3DP supports multiple execution backends via `panel_backend`:
@@ -137,7 +307,7 @@ Ventorum-3DP supports multiple execution backends via `panel_backend`:
 * `"auto"` (default): uses the GPU when the workload exceeds tuned or default thresholds; otherwise uses the CPU. On the CPU, it chooses compiled Numba kernels if installed, or pure NumPy reference kernels.
 * `"numba"`: compiled CPU kernels with multi-threading.
 * `"numpy"`: pure NumPy reference CPU kernels.
-* `"gpu"`: GPU execution with NVIDIA Warp influence kernels and PyTorch linear algebra.
+* `"gpu"`: GPU execution with the influence kernels of the selected GPU kernel backend (NVIDIA Warp or PyTorch, see [Run solves on the GPU](how_to_gpu)) and PyTorch linear algebra.
 
 ```python
 from ventorum import gpu
@@ -167,7 +337,7 @@ On the GPU, the influence matrices are assembled in `float64`, because the on-pl
 
 In `float32` the solver also checks the unit solutions against the `float64` system. After the solve it runs the `float64` doublet kernels of the assembly again, one block of rows at a time, and computes `||b - A64 x|| / ||b||` for each unit onset. `res_gpu.details["dispatch"]["float64_relative_residuals"]` gives these values, with the onset index as the key (0 to 5 for u, v, w, p, q, r). The check costs about one more pass of the doublet kernel per system and no more matrix memory. The dict is empty for a `float64` or CPU solve. A value above 1e-4 (or a value that is not finite) gives a trust warning (no penalty): the `float32` solution is then less accurate than normal. Normal values are 1e-7 to 2e-5. Check the mesh for thin or nearly coincident panels; a `float64` solve of the same case gives a reference.
 
-The GPU device and the solve precision are global choices of `ventorum.gpu`. Read them with `gpu.get_device()` and `gpu.get_precision()`, and set them with `gpu.set_device(...)` and `gpu.set_precision(...)` (for example `"float64"` when you compare with the CPU to round-off). See [Run solves on the GPU](how_to_gpu) for the device selection rules.
+The GPU device and the solve precision are global choices of `ventorum.gpu`. Read them with `gpu.get_device()` and `gpu.get_precision()` (after `from ventorum import gpu`), and set them with `gpu.set_device(...)` and `gpu.set_precision(...)` (for example `"float64"` when you compare with the CPU to round-off). See [Run solves on the GPU](how_to_gpu) for the device selection rules.
 
 ```python
 print(f"GPU device setting: {gpu.get_device()}")
@@ -178,14 +348,18 @@ print(f"GPU solve precision: {gpu.get_precision()}")
 
 The panel solver accepts the following knobs in `SolverSettings`:
 
-* `n_chord`: chordwise panel count per surface (default: 40 when None).
+* `n_chord`: chordwise panel count per surface (default: 40 when None). Use at least 2 panels per side of the section.
 * `n_panels`: spanwise panel count per semi-span (default: 80).
 * `panel_chord_spacing`: `"cosine"` (default, clustered at leading and trailing edges) or `"uniform"`.
-* `panel_kutta`: `"morino"` (default, linear potential jump condition) or `"pressure"` (iterative non-linear zero pressure jump condition). With `"morino"` there is no Kutta iteration: `result.converged` (from `kutta_converged`) is always True and `result.iterations` (`kutta_iters`) is 0, so `converged` refers only to the linear solve. The trailing-edge pressure jump that the Morino condition leaves is `result.details["panel_result"].kutta_residual` (the largest $|\Delta C_p|$ between the upper and the lower trailing-edge panels, also `result.residual_history[0]`). With `"pressure"`, `converged` is True when this jump falls below the tolerance of the iteration.
+* `panel_kutta` selects `"morino"` (default, linear potential jump) or `"pressure"` (equal pressure for the edge-reconstructed trailing-edge velocity). With `"morino"` there is no Kutta iteration. The linear solve sets `result.converged` to True and `result.iterations` to zero. The largest remaining $|\Delta C_p|$ between the upper and lower trailing-edge panels is `result.details["panel_result"].kutta_residual`, also in `result.residual_history[0]`.
 * `panel_backend`: `"auto"` (default), `"numba"`, `"numpy"`, or `"gpu"`.
 * `panel_ground_solver`: `"auto"` (default), `"direct"`, or `"krylov"`. Reuses an anchor LU factorization with GMRES for CPU ground sweeps with Morino Kutta. Free air, GPU backends, and pressure Kutta use direct LU solves.
 * `panel_cache`: `True` (default) or `False`. Caches mesh, mesh check, and factorized solvers in memory. Free the cache with `ventorum.panel3d.clear_cache()`.
 * `panel_wake_length`: wake length [m] (default: 50 times the largest streamwise chord).
+  Use at least two spans of the main surface.
+  A shorter wake can give too little lift and induced drag. It gives a
+  trust note without a score penalty. The solver refuses a length below
+  half a span. A user value of `b_ref` does not change these limits.
 * `panel_estimate_mesh_error`: `False` (default) or `True`. Runs a directional mesh convergence study (three levels each in chordwise and spanwise directions) and attaches Richardson error estimates to the trust score.
 
 ```python
@@ -202,6 +376,39 @@ custom_settings = SolverSettings(
 res_custom = vt.analyze(aircraft, condition=cond_free, settings=custom_settings)
 print(f"Kutta condition: {res_custom.details['panel']['kutta']}")
 ```
+
+### Check a pressure Kutta result
+
+Use a closed trailing edge. Read `panel = result.details["panel_result"]`.
+The value `panel.kutta_residual` is the largest absolute pressure coefficient
+jump with the reconstructed velocity. The returned pressures and loads use
+this velocity. The value `panel.kutta_panel_residual` gives the jump from
+the ordinary panel gradients at the same wake strengths. This second jump
+can remain large near a tip. Check both values and the wake strengths on
+a finer mesh.
+
+For comparisons, `mesh_lifting_surface(..., trailing_edge="base")` can
+retain a solid base. If the panels have separate corners, `PanelSolver`
+uses ordinary panel gradients for all strips and all conditions on the
+mesh. The two pressure jumps then agree. A closed pressure jump does
+not remove the singular flow at the base corners.
+
+Read `panel.trust_note` before you use the loads. A nonempty
+`panel.reverse_flow_strips` lists strips with reverse flow or stagnation
+on at least one side. The indices start at zero in the full wake and
+include the mirror strips of a half mesh. The solver keeps the closed
+solution and lowers its trust rating by one level if possible.
+The positive speed root on the reconstructed side does not guarantee
+outflow on the other side. In a viscous sweep the ordinary pressure
+diagnostic stays in the result notes. Reverse flow still gives a warning.
+
+For a single condition, a failure to close the pressure jump raises
+`ValidityError`. For two or more conditions, `PanelSolver.solve_conditions`
+keeps the original order. Check `panel.kutta_error` on each result. If it
+contains a message, the solver refused that condition. Its
+`kutta_converged` is False and its loads and panel distributions are NaN.
+Exclude that entry from plots and averages. Other conditions remain
+available. Input errors and ground strikes still raise exceptions.
 
 ## Memory limits and configuration budget
 

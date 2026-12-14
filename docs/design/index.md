@@ -44,7 +44,7 @@ Five backends exist: `"numpy"` (the reference kernels in `aero/vortex.py`), `"nu
 
 The size class comes from `solve_threads(n_panels)` when the call runs inside a solve, else from the source count of the call. One solve can use two backends at once (hybrid mode, for example Cython for the influence matrix and Numba for the tensor). All backends agree with the numpy reference to round-off (see `tests/test_kernels.py`).
 
-## The tuner and the profile schema 3
+## The tuner and the profile schema
 
 Run the tuner once after installation, and again after a hardware change:
 
@@ -57,7 +57,14 @@ ventorum-tune path       # prints the profile file path
 
 The tuner (`hardware/tuner.py`) measures in this order. First, for each size class (small, medium, large unless `quick=True`), it times each available backend for each of the four kernels directly, with all cores. It skips numpy at medium and large when a compiled backend exists. Within 3 % of the fastest, Numba wins, then Cython, then PyTorch, then numpy. Next, with the selected backends active, it measures the best thread count for one case alone, and the best split of the cores for batches. It also records the GPUs that it finds and the torch device of the run.
 
-The profile (schema 3, `SCHEMA_VERSION = 3`) stores the choices in `settings["kernels"][size_class][kernel]`, the raw times in `measurements["kernels"][size_class][kernel][backend]`, plus `settings["cython_threads"]` (`"openmp"`, `"python"` or `None`), `settings["torch_device"]`, `settings["single"]`, `settings["batch"]`, `settings["gpu"]` (with the GPU limits `min_work` and `min_cases` per family), `settings["batch_threads"][family][size_class]` (written only where a thread count beats all cores by more than 5 %; an old flat form per size class is ignored) and `settings["chunk_mib"]` per path. A schema-2 profile still loads: the missing schema-3 entries use the built-in defaults. A profile with an older schema is ignored, so users run `ventorum-tune` again. The tuner never runs before an ordinary analysis. Ventorum does not depend on it: without a profile, or when the profile belongs to another machine (fingerprint check), it uses built-in defaults that work on any machine. Tuning changes the speed; the device choice can change results at the float32 round-off level (about 1e-7 to 1e-6 relative).
+`ventorum.hardware.profile` defines `SCHEMA_VERSION = 4`. Ventorum also reads schemas 2 and 3. It uses built-in defaults for missing entries. It ignores a profile with an unsupported schema or a different machine fingerprint. The fingerprint includes the GPU name, so a GPU change makes the profile not match: Ventorum warns once and uses the defaults until `ventorum-tune` runs again.
+
+- `settings["kernels"][size_class][kernel]` stores the backend. `measurements["kernels"][size_class][kernel][backend]` stores the raw times in seconds.
+- `settings` also stores `cython_threads` (`"openmp"`, `"python"` or `None`), `torch_device`, `single`, `batch`, `grad_vjp`, `chunk_mib` per path and the GPU settings. The latter include `min_work` and `min_cases` per lattice solver family.
+- `settings["batch_threads"][family][size_class]` records a thread count only if it beats all cores by more than 5 %. The reader ignores the old flat form per size class.
+- Schema 4 adds `settings.gpu.panel3d.<precision>` for cold panel solves. It stores panel counts (`n`), CPU and GPU times in seconds (`cpu`, `gpu`), the `winner` at each size and `crossover_panels`. The CPU LU choice (`cpu_lu`) is in the precision entry and in `settings.gpu.panel3d.cpu_lu`. `measurements.panel3d` holds the raw rows, checks and LU measurements, or the reason the tuner skipped the step. Without a model for the selected precision, the panel method uses its fixed crossover.
+
+The tuner never runs before an ordinary analysis. Tuning can change the device and the speed. With float32, relative differences are about 1e-7 to 1e-6 for small lattices, up to about 2e-5 on larger lattices and sweeps (the parity tolerance of the GPU tests).
 
 ## Parallelism
 

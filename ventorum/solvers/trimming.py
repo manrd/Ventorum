@@ -54,7 +54,8 @@ from typing import Any
 import numpy as np
 
 from ventorum.core.datatypes import Aircraft, FlightCondition, SolverResult, SolverSettings
-from ventorum.core.errors import GroundStrikeError, ValidityError
+from ventorum.core.errors import GroundStrikeError, InputError, ValidityError
+from ventorum.geometry.controls import MAX_CONTROL_DEFLECTION_DEG
 
 # The documented failures of a solve during the iteration. Each one gives the
 # status "not_converged". All other exceptions propagate to the caller.
@@ -93,7 +94,13 @@ class TrimResult:
     alpha_deg : float
         Angle of attack at the reported point [deg].
     deflections_deg : dict[str, float]
-        Control surface deflections at the reported point [deg].
+        Deflection [deg] by control name when all settings of that name agree.
+    surface_deflections : list of dict
+        Settings that differ for one control name. Each record gives the
+        zero-based surface index, surface name, zero-based control index in
+        ``surface.controls``, control name and deflection [deg]. The two
+        indices identify the control also when one surface has two controls
+        with the same name.
     CL : float
         Lift coefficient at the reported point [-]. NaN when no solve succeeded.
     CD : float
@@ -164,6 +171,7 @@ class TrimResult:
     device: str = "none"
     precision: str = "none"
     pass_residual_histories: list[list[float]] = field(default_factory=list)
+    surface_deflections: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-compatible dictionary without result and aircraft objects.
@@ -176,6 +184,9 @@ class TrimResult:
             "converged": bool(self.converged),
             "alpha_deg": _json_float(self.alpha_deg),
             "deflections_deg": {k: _json_float(v) for k, v in self.deflections_deg.items()},
+            "surface_deflections": [
+                {**row, "deflection_deg": _json_float(row["deflection_deg"])} for row in self.surface_deflections
+            ],
             "CL": _json_float(self.CL),
             "CD": _json_float(self.CD),
             "drag_basis": str(self.drag_basis),
@@ -307,7 +318,7 @@ def trim(
         Name of the control surface used for yawing moment trim. Must be provided
         together with roll_control for lateral trim.
     alpha_bounds_deg : tuple[float, float]
-        Lower and upper bounds for angle of attack [deg]. Default is (-10.0, 20.0).
+        Finite lower and upper bounds for angle of attack [deg]. Default is (-10.0, 20.0).
         A start point outside the bounds (alpha, or a deflection outside
         [-30, 30] deg) moves to the nearest point in the bounds, and a note
         of the result says so.
@@ -402,9 +413,10 @@ def trim(
         raise ValueError(f"CL_target must be a finite number; got {CL_target}.")
     if max_iterations < 1:
         raise ValueError(f"max_iterations must be at least 1; got {max_iterations}.")
-    if len(alpha_bounds_deg) != 2 or alpha_bounds_deg[0] >= alpha_bounds_deg[1]:
-        raise ValueError(
-            f"alpha_bounds_deg must be a tuple (min, max) with min < max; got {alpha_bounds_deg}."
+    if (len(alpha_bounds_deg) != 2 or not all(math.isfinite(a) for a in alpha_bounds_deg)
+            or alpha_bounds_deg[0] >= alpha_bounds_deg[1]):
+        raise InputError(
+            f"alpha_bounds_deg must be a tuple of finite angles (min, max) [deg] with min < max. Got {alpha_bounds_deg}."
         )
     if (roll_control is None) != (yaw_control is None):
         raise ValueError("Both roll_control and yaw_control must be provided together for lateral trim, or neither.")
@@ -454,8 +466,8 @@ def trim(
     n_vars = len(unknown_names)
 
     # Deflection bounds are [-30, 30] deg per control surface convention
-    ctrl_min_rad = math.radians(-30.0)
-    ctrl_max_rad = math.radians(30.0)
+    ctrl_min_rad = math.radians(-MAX_CONTROL_DEFLECTION_DEG)
+    ctrl_max_rad = math.radians(MAX_CONTROL_DEFLECTION_DEG)
     alpha_min_rad = math.radians(alpha_bounds_deg[0])
     alpha_max_rad = math.radians(alpha_bounds_deg[1])
 
@@ -545,7 +557,14 @@ def trim(
         for col in range(n_vars):
             x_plus = x_vec.copy()
             x_minus = x_vec.copy()
-            if x_vec[col] + h_step > upper_bounds[col]:
+            separation = 2.0 * h_step
+            if upper_bounds[col] - lower_bounds[col] < separation:
+                # The interval cannot hold the full stencil. Use its endpoints
+                # and their actual separation. Keep full-width arithmetic unchanged.
+                x_plus[col] = upper_bounds[col]
+                x_minus[col] = lower_bounds[col]
+                separation = x_plus[col] - x_minus[col]
+            elif x_vec[col] + h_step > upper_bounds[col]:
                 x_plus[col] = upper_bounds[col]
                 x_minus[col] = upper_bounds[col] - 2.0 * h_step
             elif x_vec[col] - h_step < lower_bounds[col]:
@@ -563,7 +582,7 @@ def trim(
             if err_minus is not None or R_minus is None:
                 return None, f"Jacobian calculation failed for -step on {unknown_names[col]}: {err_minus}"
 
-            J_mat[:, col] = (R_plus - R_minus) / (2.0 * h_step)
+            J_mat[:, col] = (R_plus - R_minus) / separation
 
         if not np.all(np.isfinite(J_mat)):
             return None, "Jacobian contains non-finite entries."
@@ -605,11 +624,26 @@ def trim(
         _set_deflections(x_final)
         final_x[:] = [float(v) for v in x_final]
 
-        # Collect deflections from all surfaces
+        # A command by name sets every matching control to the same angle.
+        # One surface can have two controls with one name, so each record
+        # also gives the index of the control in surface.controls.
+        by_name: dict[str, list[tuple[int, int, float]]] = {}
+        for index, surface in enumerate(ac_clone.surfaces):
+            for position, control in enumerate(surface.controls):
+                by_name.setdefault(control.name, []).append((index, position, float(control.deflection)))
         defs_deg: dict[str, float] = {}
-        for s in ac_clone.surfaces:
-            for c in getattr(s, "controls", []):
-                defs_deg[c.name] = float(np.degrees(c.deflection))
+        surface_deflections = []
+        for name, settings in by_name.items():
+            angle = settings[0][2]
+            if all(value == angle for _, _, value in settings):
+                defs_deg[name] = float(np.degrees(angle))
+            else:
+                for index, position, value in settings:
+                    surface_deflections.append({
+                        "surface_index": index, "surface": ac_clone.surfaces[index].name,
+                        "control_index": position, "control": name,
+                        "deflection_deg": float(np.degrees(value)),
+                    })
 
         if last_sol is None:
             # No solve succeeded: report NaN, never false zeros.
@@ -632,6 +666,7 @@ def trim(
             converged=converged_flag,
             alpha_deg=float(np.degrees(x_final[0])),
             deflections_deg=defs_deg,
+            surface_deflections=surface_deflections,
             CL=CL,
             CD=CD,
             drag_basis=basis,
@@ -787,7 +822,8 @@ def trim(
                     else:
                         stop_status = "control_limit"
                         ctrl_name = unknown_names[j]
-                        bnd_deg = -30.0 if points_outward_lower else 30.0
+                        bnd_deg = (-MAX_CONTROL_DEFLECTION_DEG if points_outward_lower
+                                   else MAX_CONTROL_DEFLECTION_DEG)
                         notes.append(
                             f"Control surface {ctrl_name!r} reached deflection bound of {bnd_deg:.1f} deg."
                         )

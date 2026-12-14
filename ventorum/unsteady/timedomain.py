@@ -82,7 +82,13 @@ Formulation
    * the trailing-edge boundary load correction of
      :mod:`ventorum.unsteady.harmonic`, ``Delta gamma_TE,s = f_TE,s *
      (Gamma_w1,s - Gamma_TE,s)`` with ``f_TE,s = dx_TE,s / (2 * (dx_TE,s +
-     dx_w))`` applied at the moved physical trailing edge for ``n >= 1``.
+     dx_w))`` applied at the moved physical trailing edge for ``n >= 1``;
+   * the polar section moment on strips without geometric camber, using
+     ``Cm0`` or ``Cm(alpha_eff)`` and the relative onset dynamic pressure
+     at the quarter chord, as in the steady section loads.
+   * With ``profile_drag=True``, the profile force along the relative
+     onset and its moment about the moving reference point (Düssler
+     and Palacios 2024, Li et al. 2022).
 
    Force coefficients ``(CL, CD, CY)`` are projected onto the mean wind axes
    and moment coefficients ``(Cl, Cm, Cn)`` are reported in the body axes of
@@ -96,6 +102,11 @@ References
 * B. Etkin and L. D. Reid, "Dynamics of Flight: Stability and Control", 3rd
   ed., Wiley, 1996, chapter 4 (3-2-1 Euler rotation sequence and kinematic
   angular-velocity relation).
+* S. Düssler and R. Palacios, AIAA Journal, 2024, doi:10.2514/1.J063174
+  (section forces and moments in the unsteady vortex-lattice method).
+* A. Li, M. Gaunaa, G. R. Pirrung, A. Meyer Forsting and S. González
+  Horcas, Wind Energy Science, 2022, doi:10.5194/wes-7-1341-2022
+  (quarter-chord direction of drag).
 """
 
 from __future__ import annotations
@@ -109,7 +120,7 @@ from typing import Any
 import numpy as np
 from scipy import linalg as sl
 
-from ventorum.aero.loads import leg_force_rules, leg_segments, leg_strength
+from ventorum.aero.loads import group_strips_by_airfoil, leg_force_rules, leg_segments, leg_strength
 from ventorum.aero.system import (
     GroundPlane,
     freestream_direction,
@@ -117,11 +128,20 @@ from ventorum.aero.system import (
     side_direction,
 )
 from ventorum.aero.vortex import chain_ends, chain_position
-from ventorum.aero.vortex_ring import ring_normal_influence, ring_velocity
-from ventorum.core.datatypes import FlightCondition
+from ventorum.aero.vortex_ring import (
+    _PreparedRingCore,
+    _ring_backend,
+    _ring_velocity_sum,
+    ring_normal_influence,
+    ring_velocity,
+)
+from ventorum.core.datatypes import Aircraft, FlightCondition, LinearAirfoil
 from ventorum.core.errors import InputError
-from ventorum.geometry.lattice import CLAF_MAX, CLAF_MIN, VortexLattice
+from ventorum.core.trust import isa_speed_of_sound
+from ventorum.geometry.controls import MAX_CONTROL_DEFLECTION_DEG
+from ventorum.geometry.lattice import CLAF_MAX, CLAF_MIN, VortexLattice, _chordwise_fractions, section_cd, section_cm
 from ventorum.unsteady.harmonic import (
+    NOTE_BODY_WAKE_LIMIT,
     NOTE_GPU_OUT_OF_MEMORY,
     _eval_pair_cores,
     _note_gpu_unavailable,
@@ -133,6 +153,9 @@ from ventorum.unsteady.harmonic import (
 from ventorum.unsteady.rings import (
     RingLattice,
     _ring_pair_cores,
+    _ring_slope_rows,
+    _ring_system,
+    _seal_core_paths,
     build_ring_lattice,
 )
 from ventorum.utils.vec import cross3
@@ -140,12 +163,26 @@ from ventorum.utils.vec import cross3
 # Chunk sizes for bounded temporary memory in wake and load kernel calls.
 _WAKE_ROW_CHUNK = 32
 _LOAD_POINT_CHUNK = 256
+#: Leading-edge pressure lag in semichord times for NACA 0012.
+#: J. G. Leishman and T. S. Beddoes (1989), J. American Helicopter Society 34(3).
+_PRESSURE_LAG_TP = 1.7
+# Logical core-array budget [B] for the wake rows of one fused GPU sum.
+# Keep the launch partitions fixed when the kernels read compact strip cores.
+_FUSED_RC_BYTES = 64 * 1024 * 1024
 # Memory cap [B] for caching reusable velocity influence tensors.
 _MAX_CACHE_BYTES = 64 * 1024 * 1024
+# Memory cap [B] for the persistent wake buffers on one device.
+_MAX_WAKE_BYTES = 1024 * 1024 * 1024
 # Allowed rigid-body motion axes in the ``motion`` mapping.
 _MOTION_AXES = ("x", "y", "z", "roll", "pitch", "yaw")
 # Allowed start modes of the initial wake.
 _INITIAL_WAKE_OPTIONS = ("impulsive", "steady")
+
+
+def _validate_profile_drag(profile_drag: bool) -> None:
+    """Require a boolean before the steady solve or the ring march."""
+    if not isinstance(profile_drag, (bool, np.bool_)):
+        raise InputError(f"profile_drag must be a boolean, got {profile_drag!r}.")
 
 
 def _validate_initial_wake_args(
@@ -192,8 +229,37 @@ def _resolve_initial_wake(
     if mode == "impulsive":
         return "impulsive", 0, None
     L0 = max(20.0 * float(c_ref), 5.0 * float(b_ref)) if length_val is None else length_val
-    n0 = max(1, int(math.ceil(L0 / float(dx_w))))
+    ratio = L0 / float(dx_w)
+    if math.isfinite(ratio):
+        n0 = max(1, int(math.ceil(ratio)))
+    else:
+        # Keep an integer row count for the memory refusal even when the
+        # positive length ratio exceeds the floating-point range.
+        length_num, length_den = float(L0).as_integer_ratio()
+        dx_num, dx_den = float(dx_w).as_integer_ratio()
+        numerator, denominator = length_num * dx_den, length_den * dx_num
+        n0 = (numerator + denominator - 1) // denominator
     return "steady", n0, L0
+
+
+def _check_wake_memory(n_rows: int, n_strips: int, dt: float, has_gust: bool) -> None:
+    """Refuse persistent wake buffers above ``_MAX_WAKE_BYTES`` (1 GiB).
+
+    Count both corner buffers, strengths and, with a gust, both node buffers.
+    Use float64 bytes also for a float32 GPU run so a CPU fallback fits the
+    same limit. *dt* is the time step [s]; row and strip counts are unitless.
+    Influence caches have a separate limit.
+    """
+    count = n_rows * n_strips * (2 * 4 * 3 + 1)
+    if has_gust:
+        count += 2 * (n_rows + 1) * n_strips * 3
+    size = count * 8
+    if size > _MAX_WAKE_BYTES:
+        raise InputError(
+            f"dt = {dt:.6g} s requires {n_rows} wake rows and {size} bytes of wake buffers; "
+            f"the memory limit is {_MAX_WAKE_BYTES} bytes (1 GiB). "
+            "Increase dt or reduce initial_wake_length or the step count."
+        )
 
 
 #: Smallest bound ring count for which the automatic device runs a time march
@@ -226,12 +292,12 @@ def _select_time_device(
     if setting == "auto" and getattr(_par_local, "worker_threads", None) is not None:
         return "cpu", "float64", []
     if setting == "gpu":
-        if gpu.available():
+        if gpu.available() and gpu.has_kernels("ring"):
             return "gpu", gpu.get_precision(), []
-        reason = gpu.unavailable_reason() or "no CUDA GPU is available."
+        reason = gpu.unavailable_reason() or gpu.kernels_reason("ring") or "no CUDA GPU is available."
         return "cpu", "float64", [_note_gpu_unavailable(reason)]
     # setting == "auto"
-    if not gpu.available():
+    if not gpu.available() or not gpu.has_kernels("ring"):
         return "cpu", "float64", []
     if n_bound >= GPU_MIN_BOUND_RINGS:
         return "gpu", gpu.get_precision(), []
@@ -415,12 +481,12 @@ def _slice_rc_rows_gpu(rc_g: Any, i0: int, i1: int) -> Any:
 
 
 def _tile_wake_rc_gpu(rc_g: Any, n_chunk: int) -> Any:
-    """Repeat per-strip CUDA wake core radii *rc_g* [m] across *n_chunk* wake rows."""
+    """Keep CUDA wake radii [m] by strip for repeated complete wake rows."""
     if isinstance(rc_g, float):
         return rc_g
-    if rc_g.ndim == 1:
-        return rc_g.repeat(n_chunk)
-    return rc_g.repeat(1, n_chunk)
+    from ventorum.gpu.ring_kernels import _StripCore
+
+    return _StripCore(rc_g)
 
 
 def _slice_rc_sub_gpu(rc_g: Any, rows_g: Any | None, cols_g: Any | None) -> Any:
@@ -609,31 +675,25 @@ def _bound_velocity_at_gpu(
     precision: str,
     image_only: bool = False,
 ) -> Any:
-    """Return CUDA induced velocity [m/s] at *P_g* from bound rings (and optional ground images)."""
-    import torch
+    """Return CUDA induced velocity [m/s] at *P_g* from bound rings (and optional ground images).
 
+    One fused kernel launch sums the strength-weighted ring velocities at
+    all points; the ``(M, N, 3)`` influence tensor is not made.
+    """
     from ventorum.gpu import ring_kernels as RK
 
-    m = int(P_g.shape[0])
-    v_out_g = torch.zeros((m, 3), dtype=torch.float64, device=P_g.device)
     img_mode = 2 if image_only else (1 if ground is not None else 0)
-    for i0 in range(0, m, _LOAD_POINT_CHUNK):
-        i1 = min(m, i0 + _LOAD_POINT_CHUNK)
-        Pc_g = P_g[i0:i1].contiguous()
-        rc_c = _slice_rc_rows_gpu(rc_ring_g, i0, i1)
-        vr = RK.ring_velocity_gpu(
-            Pc_g,
-            corners_g,
-            rc_c,
-            side_nodes=side_nodes_g,
-            side_counts=side_counts_g,
-            ground=ground,
-            img_mode=img_mode,
-            precision=precision,
-            out_tensor=True,
-        ).to(torch.float64)
-        v_out_g[i0:i1] = torch.einsum("mni,n->mi", vr, gamma_g)
-    return v_out_g
+    return RK.ring_velocity_sum_gpu(
+        P_g,
+        corners_g,
+        rc_ring_g,
+        gamma_g,
+        side_nodes=side_nodes_g,
+        side_counts=side_counts_g,
+        ground=ground,
+        img_mode=img_mode,
+        precision=precision,
+    )
 
 
 def _wake_normal_rhs_gpu(
@@ -647,29 +707,18 @@ def _wake_normal_rhs_gpu(
     ground: GroundPlane | None,
     precision: str,
 ) -> Any:
-    """Return CUDA wake normal velocity [m/s] at *cp_g* from the first *n_active* wake rows."""
+    """Return CUDA wake normal velocity [m/s] at *cp_g* from the first *n_active* wake rows.
+
+    The normal velocity is the dot product of the normals with the fused
+    strength-weighted wake velocity sum (:func:`_wake_velocity_at_gpu`). The
+    ``(M, N)`` normal influence matrix of the wake is not made.
+    """
     import torch
 
-    from ventorum.gpu import ring_kernels as RK
-
-    vn_g = torch.zeros(int(cp_g.shape[0]), dtype=torch.float64, device=cp_g.device)
-    for r0 in range(0, n_active, _WAKE_ROW_CHUNK):
-        r1 = min(n_active, r0 + _WAKE_ROW_CHUNK)
-        n_chunk = r1 - r0
-        wc = wake_corners_g[r0:r1].reshape(-1, 4, 3).contiguous()
-        wg = wake_gamma_g[r0:r1].reshape(-1)
-        rc_c = _tile_wake_rc_gpu(rc_wake_g, n_chunk)
-        A_w = RK.ring_normal_influence_gpu(
-            cp_g,
-            normal_bc_g,
-            wc,
-            rc_c,
-            ground=ground,
-            precision=precision,
-            out_tensor=True,
-        ).to(torch.float64)
-        vn_g = vn_g + A_w @ wg
-    return vn_g
+    v_g = _wake_velocity_at_gpu(
+        cp_g, wake_corners_g, wake_gamma_g, n_active, rc_wake_g, ground=ground, precision=precision,
+    )
+    return torch.einsum("mi,mi->m", v_g, normal_bc_g.to(torch.float64))
 
 
 def _wake_velocity_at_gpu(
@@ -682,31 +731,34 @@ def _wake_velocity_at_gpu(
     ground: GroundPlane | None,
     precision: str,
 ) -> Any:
-    """Return CUDA wake induced velocity [m/s] at *P_g* from the first *n_active* wake rows."""
+    """Return CUDA wake induced velocity [m/s] at *P_g* from the first *n_active* wake rows.
+
+    A fused kernel sums the strength-weighted ring velocities at all points
+    and does not make the ``(M, N, 3)`` influence tensor. One launch covers
+    all active wake rows, except when the logical per-point core array would
+    exceed :data:`_FUSED_RC_BYTES`. Keep these launch partitions with compact
+    cores so that the order of the strength sums does not change.
+    """
     import torch
 
     from ventorum.gpu import ring_kernels as RK
 
     m = int(P_g.shape[0])
-    v_out_g = torch.zeros((m, 3), dtype=torch.float64, device=P_g.device)
-    for r0 in range(0, n_active, _WAKE_ROW_CHUNK):
-        r1 = min(n_active, r0 + _WAKE_ROW_CHUNK)
-        n_chunk = r1 - r0
-        wc = wake_corners_g[r0:r1].reshape(-1, 4, 3).contiguous()
+    if n_active <= 0 or m == 0:
+        return torch.zeros((m, 3), dtype=torch.float64, device=P_g.device)
+    n_s = int(wake_corners_g.shape[1])
+    rows = n_active
+    if not isinstance(rc_wake_g, float) and getattr(rc_wake_g, "ndim", 0) == 2:
+        rows = max(1, min(n_active, _FUSED_RC_BYTES // max(1, 8 * m * n_s)))
+    v_out_g = None
+    for r0 in range(0, n_active, rows):
+        r1 = min(n_active, r0 + rows)
+        # The wake buffers are contiguous: these row slices are views, not copies.
+        wc = wake_corners_g[r0:r1].reshape(-1, 4, 3)
         wg = wake_gamma_g[r0:r1].reshape(-1)
-        for i0 in range(0, m, _LOAD_POINT_CHUNK):
-            i1 = min(m, i0 + _LOAD_POINT_CHUNK)
-            Pc_g = P_g[i0:i1].contiguous()
-            rc_c = _tile_wake_rc_gpu(_slice_rc_rows_gpu(rc_wake_g, i0, i1), n_chunk)
-            vw = RK.ring_velocity_gpu(
-                Pc_g,
-                wc,
-                rc_c,
-                ground=ground,
-                precision=precision,
-                out_tensor=True,
-            ).to(torch.float64)
-            v_out_g[i0:i1] = v_out_g[i0:i1] + torch.einsum("mni,n->mi", vw, wg)
+        rc_c = _tile_wake_rc_gpu(rc_wake_g, r1 - r0)
+        v = RK.ring_velocity_sum_gpu(P_g, wc, rc_c, wg, ground=ground, precision=precision)
+        v_out_g = v if v_out_g is None else v_out_g + v
     return v_out_g
 
 
@@ -793,6 +845,8 @@ class _TimeDomainResponse:
     strip_cl : numpy.ndarray
         Per-strip section lift coefficient per step [-], shape
         ``(n_steps + 1, n_strips)``.
+    local_cl : numpy.ndarray
+        Lagged potential normal-force coefficient [-] per strip and step.
     gamma_bound : numpy.ndarray
         Bound vortex-ring circulations at the last step [m^2/s], shape
         ``(n_panels,)``.
@@ -877,6 +931,17 @@ class _TimeDomainResponse:
     initial_wake_length : float or None
         Length ``L0`` [m] used to size the steady initial wake, or None for
         ``"impulsive"``.
+    peak_local_mach : float
+        Peak onset Mach number [-] at the bound-ring control points. Excludes
+        induced velocity and includes gust and surface motion.
+    peak_local_mach_time : float
+        First time [s] at which the peak onset Mach number occurs.
+    viscous_notes : list of str
+        Warnings from the optional strip solve.
+    viscous_alpha : numpy.ndarray or None
+        Polar angles [rad] of the accepted steps.
+    viscous_airfoils : list or None
+        Resolved strip polars of the first step.
     """
 
     time: np.ndarray
@@ -891,6 +956,7 @@ class _TimeDomainResponse:
     Cm: np.ndarray
     Cn: np.ndarray
     strip_cl: np.ndarray
+    local_cl: np.ndarray
     gamma_bound: np.ndarray
     gamma_wake: np.ndarray
     wake_corners: np.ndarray
@@ -925,6 +991,11 @@ class _TimeDomainResponse:
     initial_wake: str = "impulsive"
     n_initial_wake: int = 0
     initial_wake_length: float | None = None
+    peak_local_mach: float = 0.0
+    peak_local_mach_time: float = 0.0
+    viscous_notes: list[str] = field(default_factory=list)
+    viscous_alpha: np.ndarray | None = None
+    viscous_airfoils: list[Any] | None = None
 
 
 def _eval_gust(
@@ -996,18 +1067,87 @@ def _tile_wake_rc(rc_wake: np.ndarray | float, n_chunk: int) -> np.ndarray | flo
     return np.tile(arr, (1, n_chunk))
 
 
+def _prepared_core_bytes(block: _PreparedRingCore) -> int:
+    """Return the bytes of the arrays of one prepared core block."""
+    packed_bytes = 0 if block.packed is None else int(block.packed[0].nbytes)
+    return int(getattr(block.rc, "nbytes", 0)) + packed_bytes
+
+
+class _WakeCoreCache:
+    """Cache fixed wake radii [m] and packed squares [m^2] for one march.
+
+    Sources belong to the stepper and do not change during the march. Numba
+    reuses one strip block at all wake row counts. NumPy also keys on the
+    wake row count and retains only the current partial width. Both use
+    source identity and target row bounds. Ground images use the same
+    entries. The stepper clears them at march cleanup.
+    """
+
+    def __init__(self, n_strips: int, backend: str | None) -> None:
+        self.n_strips = n_strips
+        self.backend = backend
+        self._blocks: dict[tuple[int, int, int, int], _PreparedRingCore] = {}
+        self._bytes = 0
+        self._partial_width = 0
+
+    def get(self, rc: np.ndarray | float, n_chunk: int, i0: int, i1: int) -> _PreparedRingCore:
+        """Return prepared cores for fixed source *rc* [m] and one block."""
+        compact = _ring_backend(self.backend) == "numba"
+        row0, row1 = (i0, i1) if np.ndim(rc) == 2 else (0, 0)
+        key = (id(rc), 0 if compact else n_chunk, row0, row1)
+        block = self._blocks.get(key)
+        if block is not None:
+            return block
+        radii = _slice_rc_rows(rc, i0, i1)
+        width = self.n_strips
+        if compact:
+            # Own one strip row. Do not retain a target slice of the source.
+            radii = _tile_wake_rc(radii, 1)
+        else:
+            radii = _tile_wake_rc(radii, n_chunk)
+            width *= n_chunk
+        block = _PreparedRingCore(radii, i1 - i0, width, backend=self.backend)
+        # Full wake chunks repeat over all steps. The last partial chunk
+        # repeats over the coupling iterations of one step and changes width
+        # at the next step: keep only the partial width of the current step.
+        # The byte cap bounds the memory of 2-D (per target row) radii.
+        if not compact and n_chunk != _WAKE_ROW_CHUNK and n_chunk != self._partial_width:
+            for old_key in [k for k in self._blocks if k[1] == self._partial_width]:
+                self._bytes -= _prepared_core_bytes(self._blocks.pop(old_key))
+            self._partial_width = n_chunk
+        size = _prepared_core_bytes(block)
+        if self._bytes + size <= _MAX_CACHE_BYTES:
+            self._blocks[key] = block
+            self._bytes += size
+        return block
+
+    def reuse(self, old: np.ndarray | float, new: np.ndarray | float) -> np.ndarray | float:
+        """Reuse equal rebuilt load radii [m]; discard blocks when target rows change."""
+        if np.ndim(old) == 2:
+            if np.array_equal(old, new):
+                return old
+            self._blocks = {key: value for key, value in self._blocks.items() if key[0] != id(old)}
+            self._bytes = sum(_prepared_core_bytes(value) for value in self._blocks.values())
+        return new
+
+
 def _sample_motion(
     motion: Sequence[float] | np.ndarray | Callable[[float], float],
     time: np.ndarray,
     dt: float,
     name: str,
     notes: list[str] | None = None,
+    *,
+    exact_hold: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Sample motion *motion* and its time derivative at *time* [s].
 
+    A panel control uses *exact_hold* to keep zero rates [rad/s] exact.
+    Otherwise round-off at an endpoint can release a steady wake.
+
     Callable motions are differentiated with tiny finite differences on the
-    continuous function (right-sided second-order at ``t = 0``, central for
-    ``t > 0``). Array motions of length ``n_steps + 1`` are differentiated with
+    continuous function (one-sided second-order at both ends, central at
+    interior samples). Array motions of length ``n_steps + 1`` are differentiated with
     second-order finite differences on the time grid (first-order when
     ``n_steps == 1``).
 
@@ -1025,28 +1165,40 @@ def _sample_motion(
     """
     n_pts = int(time.size)
     if callable(motion):
+        def sample(t: float) -> float:
+            try:
+                return float(motion(t))
+            except Exception as exc:
+                raise InputError(f"Motion {name} failed at t = {t:.16g} s: {exc}") from exc
+
         vals = np.empty(n_pts, dtype=np.float64)
         dots = np.empty(n_pts, dtype=np.float64)
         eps_base = 1.0e-7 * dt
         for i, ti in enumerate(time):
             tf = float(ti)
-            v = float(motion(tf))
+            v = sample(tf)
             vals[i] = v
             if i == 0:
                 h = eps_base
-                v1 = float(motion(tf + h))
-                v2 = float(motion(tf + 2.0 * h))
-                dots[i] = (-3.0 * v + 4.0 * v1 - v2) / (2.0 * h)
+                v1 = sample(tf + h)
+                v2 = sample(tf + 2.0 * h)
+                dots[i] = (0.0 if exact_hold and v == v1 == v2
+                           else (-3.0 * v + 4.0 * v1 - v2) / (2.0 * h))
+            elif i == n_pts - 1:
+                h = min(eps_base, 0.25 * (tf - float(time[0])))
+                v1 = sample(tf - h)
+                v2 = sample(tf - 2.0 * h)
+                dots[i] = (3.0 * (v - v1) - (v1 - v2)) / (2.0 * h)
             else:
                 h = min(eps_base, 0.25 * tf)
-                vp = float(motion(tf + h))
-                vm = float(motion(tf - h))
+                vp = sample(tf + h)
+                vm = sample(tf - h)
                 dots[i] = (vp - vm) / (2.0 * h)
         if not np.all(np.isfinite(vals)) or not np.all(np.isfinite(dots)):
             raise InputError(f"Motion {name} returned non-finite values.")
         picked = _jump_points(vals, dots, dt)
         if picked.size:
-            dots[picked] = _grid_rates(vals, dt)[picked]
+            dots[picked] = _grid_rates(vals, dt, exact_hold=exact_hold)[picked]
             if notes is not None:
                 notes.append(
                     f"Motion {name}: the callable has a jump (or a change that the time step does not "
@@ -1056,6 +1208,33 @@ def _sample_motion(
                 )
         return vals, dots
 
+    arr = _check_motion_array(motion, name, n_pts)
+    return arr.copy(), _grid_rates(arr, dt, exact_hold=exact_hold)
+
+
+def _check_motion_array(motion: Any, name: str, n_pts: int) -> np.ndarray:
+    """Return a motion or control history as an array after its checks.
+
+    Parameters
+    ----------
+    motion : array_like
+        History values at the ``n_steps + 1`` sample times [m or rad].
+    name : str
+        Name of the history in the error message.
+    n_pts : int
+        Number of sample times, ``n_steps + 1`` [-].
+
+    Returns
+    -------
+    numpy.ndarray
+        The history as a float64 array. It is not a copy when the input is
+        a float64 array.
+
+    Raises
+    ------
+    InputError
+        If the history is not a finite 1-D array of length *n_pts*.
+    """
     try:
         arr = np.asarray(motion, dtype=np.float64)
     except (TypeError, ValueError) as exc:
@@ -1066,11 +1245,91 @@ def _sample_motion(
         )
     if not np.all(np.isfinite(arr)):
         raise InputError(f"Motion array {name} must contain only finite numbers.")
+    return arr
 
-    return arr.copy(), _grid_rates(arr, dt)
+
+def _check_prescribed_inputs(
+    lattice: VortexLattice,
+    *,
+    motion: Any,
+    controls: Any,
+    gust: Any,
+    n_pts: int,
+    z: Any = None,
+    theta: Any = None,
+) -> None:
+    """Check the prescribed motion, controls and gust without a call to a callable.
+
+    The prescribed march calls this function before it samples the
+    histories. A work estimate calls it in place of the march. Thus both
+    refuse the same inputs.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        Lattice of the march. It gives the known control names.
+    motion : Mapping or None
+        Axis name to history: an array of *n_pts* values [m or rad] or a
+        callable of the time [s].
+    controls : Mapping or None
+        Control name to deflection history: an array of *n_pts* values
+        [rad] or a callable of the time [s].
+    gust : callable or None
+        Gust velocity function ``gust(points, t)`` [m/s].
+    n_pts : int
+        Number of sample times, ``n_steps + 1`` [-].
+    z, theta : array_like, callable or None, optional
+        Heave [m] and pitch [rad] histories given outside *motion*.
+
+    Raises
+    ------
+    InputError
+        If *gust* is not callable, if *motion* or *controls* is not a
+        mapping, if an axis or a control name is unknown, if an axis is set
+        two times, or if an array history has the wrong length or a value
+        that is not finite.
+    """
+    if gust is not None and not callable(gust):
+        raise InputError(
+            f"gust must be a callable gust(points, t) -> velocities or None, got {type(gust).__name__}."
+        )
+    if motion is not None and not isinstance(motion, Mapping):
+        raise InputError(f"motion must be a mapping from axis name to history, got {type(motion).__name__}.")
+    m_map: Mapping[str, Any] = {} if motion is None else motion
+    for key in m_map:
+        if key not in _MOTION_AXES:
+            raise InputError(f"Unknown motion axis {key!r}; allowed axes are {_MOTION_AXES}.")
+    if z is not None and "z" in m_map:
+        raise InputError("Motion axis 'z' cannot be set in both z and motion.")
+    if theta is not None and "pitch" in m_map:
+        raise InputError("Motion axis 'pitch' cannot be set in both theta and motion.")
+    for axis in _MOTION_AXES:
+        if axis == "z" and z is not None:
+            spec, name = z, "z"
+        elif axis == "pitch" and theta is not None:
+            spec, name = theta, "theta"
+        elif axis in m_map:
+            spec, name = m_map[axis], axis
+        else:
+            continue
+        if not callable(spec):
+            _check_motion_array(spec, name, n_pts)
+
+    if controls is None:
+        return
+    if not isinstance(controls, Mapping):
+        raise InputError(
+            f"controls must be a mapping from control name to deflection history, got {type(controls).__name__}."
+        )
+    if len(controls) == 0:
+        return
+    _check_control_names(lattice, list(controls.keys()))
+    for raw_name, spec in controls.items():
+        if not callable(spec):
+            _check_motion_array(spec, f"controls[{raw_name!r}]", n_pts)
 
 
-def _grid_rates(arr: np.ndarray, dt: float) -> np.ndarray:
+def _grid_rates(arr: np.ndarray, dt: float, *, exact_hold: bool = False) -> np.ndarray:
     """Return the time derivative of the samples *arr* on a uniform grid of step *dt* [s].
 
     Second-order finite differences: one-sided at the two ends, central
@@ -1086,6 +1345,10 @@ def _grid_rates(arr: np.ndarray, dt: float) -> np.ndarray:
         dots[0] = (-3.0 * arr[0] + 4.0 * arr[1] - arr[2]) / (2.0 * dt)
         dots[1:-1] = (arr[2:] - arr[:-2]) / (2.0 * dt)
         dots[-1] = (3.0 * arr[-1] - 4.0 * arr[-2] + arr[-3]) / (2.0 * dt)
+        if exact_hold and arr[0] == arr[1] == arr[2]:
+            dots[0] = 0.0
+        if exact_hold and arr[-1] == arr[-2] == arr[-3]:
+            dots[-1] = 0.0
     return dots
 
 
@@ -1377,7 +1640,6 @@ class _ControlStripMap:
     """Hinge geometry and moving-node indices for one active flap strip."""
 
     strip: int
-    k_hinge: int
     f_cp: float
     is_chain: bool
     H_l: np.ndarray
@@ -1386,18 +1648,25 @@ class _ControlStripMap:
     ax_l: np.ndarray
     ax_r: np.ndarray
     ax_f: np.ndarray
-    cp_rot_panels: tuple[int, ...]
-    akink_rot_panels: tuple[int, ...]
-    bkink_rot_panels: tuple[int, ...]
+    a_rot_panels: np.ndarray
+    b_rot_panels: np.ndarray
+    cp_rot_panels: np.ndarray
+    akink_rot_panels: np.ndarray
+    bkink_rot_panels: np.ndarray
     sn_right_rot: tuple[tuple[int, int], ...]
     sn_left_rot: tuple[tuple[int, int], ...]
-    leg_norm_left_rot: tuple[int, ...]
-    leg_norm_right_rot: tuple[int, ...]
+    leg_norm_left_rot: np.ndarray
+    leg_norm_right_rot: np.ndarray
 
 
 @dataclass(slots=True)
 class _ControlRig:
-    """Precomputed hinge map, deflection histories and moving-block indices for controls."""
+    """Hinge map, deflection histories and moving-block indices for controls.
+
+    The last axis of each angle [rad] and rate [rad/s] array gives the
+    left edge, right edge and strip mean. The first two turn the nodes.
+    The mean turns the control point and its boundary normal.
+    """
 
     strips: list[_ControlStripMap]
     dd_edges: np.ndarray
@@ -1427,20 +1696,16 @@ class _ControlRig:
         ctrl_vals: Mapping[str, float],
         ctrl_rates: Mapping[str, float],
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Return ``(dd_step, rate_step)`` of shape ``(n_strips, 2)`` for control values and rates."""
-        n_s = self.dd_edges.shape[1]
-        dd_step = np.zeros((n_s, 2), dtype=np.float64)
-        rate_step = np.zeros((n_s, 2), dtype=np.float64)
-        for cname, (c_arr, d0_arr) in self.ctrl_strip_coefs.items():
+        """Return the three increments [rad] and rates [rad/s] per strip."""
+        dd_step = np.zeros(self.dd_edges.shape[1:], dtype=np.float64)
+        rate_step = np.zeros_like(dd_step)
+        for cname, (gain, built) in self.ctrl_strip_coefs.items():
             if cname not in ctrl_vals:
                 continue
             val = float(ctrl_vals[cname])
             rate = float(ctrl_rates.get(cname, 0.0))
-            dd = val - d0_arr
-            dd_step[:, 0] += c_arr[:, 0] * dd
-            dd_step[:, 1] += c_arr[:, 1] * dd
-            rate_step[:, 0] += c_arr[:, 0] * rate
-            rate_step[:, 1] += c_arr[:, 1] * rate
+            dd_step += gain * val - built
+            rate_step += gain * rate
         return dd_step, rate_step
 
 
@@ -1458,10 +1723,11 @@ def _assemble_control_rig(
     """Assemble a :class:`_ControlRig` for *active_strip_ids*."""
     flap_field = lattice.geom_cache["flap_field"]
     flap_hinges = lattice.geom_cache["flap_hinges"]
-    n_s = rings.n_strips
     n_c = rings.n_chord
     n_p = rings.n_panels
     hinge_of = np.asarray(flap_field["hinge"], dtype=np.float64)
+    edge_hinge = np.asarray(flap_field.get("edge_hinge", np.repeat(hinge_of[:, None], 2, axis=1)))
+    far_hinge = np.asarray(flap_field.get("far_hinge", np.repeat(hinge_of[:, None], 2, axis=1)))
     far = np.asarray(flap_field["far"], dtype=np.int64)
     hinge_off = flap_field.get("hinge_off")
     leg_mid_frac = lattice.geom_cache.get("leg_mid_frac")
@@ -1469,14 +1735,16 @@ def _assemble_control_rig(
     def _far_hinge_pt(q: int, side_q: int, h_val: float) -> np.ndarray | None:
         if q < 0:
             return None
-        if np.isfinite(hinge_of[q]) and hinge_of[q] == h_val and q in flap_hinges:
+        if np.isfinite(edge_hinge[q, side_q]) and edge_hinge[q, side_q] == h_val and q in flap_hinges:
             return np.asarray(flap_hinges[q][side_q], dtype=np.float64)
         sf = lattice.surfaces[int(lattice.strip_surface[q])]
         edge_idx = q - sf.strips.start + side_q
         return np.asarray(sf.edge_le[edge_idx] + h_val * (sf.edge_te[edge_idx] - sf.edge_le[edge_idx]), dtype=np.float64)
 
-    panel_len = np.asarray(lattice.panel_length, dtype=np.float64).reshape(n_s, n_c)
-    chords = np.asarray(lattice.chord, dtype=np.float64)
+    strip_xi = flap_field.get("strip_xi")
+    if strip_xi is None:
+        base_xi = _chordwise_fractions(n_c, flap_field["chord_spacing"])
+        strip_xi = np.broadcast_to(base_xi, (rings.n_strips, n_c + 1))
     a0_arr = np.asarray(lattice.a0, dtype=np.float64)
     cp_frac = np.asarray(lattice.cp_frac, dtype=np.float64)
     leg_next = None if lattice.leg_next is None else np.asarray(lattice.leg_next, dtype=bool)
@@ -1489,12 +1757,11 @@ def _assemble_control_rig(
 
     for s in active_strip_ids:
         h = float(hinge_of[s])
-        d_xi = panel_len[s] / max(float(chords[s]), 1e-300)
-        xi_s = np.empty(n_c + 1, dtype=np.float64)
-        xi_s[0] = 0.0
-        xi_s[1:] = np.cumsum(d_xi)
-        xi_s[-1] = 1.0
-        kh = 1 + int(np.argmin(np.abs(xi_s[1:n_c] - h)))
+        # Use the exact grid that determined the steady panel turns.
+        xi_s = strip_xi[s]
+        dx_s = np.diff(xi_s)
+        xb_s = xi_s[:-1] + 0.25 * dx_s
+        h_l, h_r = edge_hinge[s]
 
         H_l = np.asarray(flap_hinges[s][0], dtype=np.float64)
         H_r = np.asarray(flap_hinges[s][1], dtype=np.float64)
@@ -1502,89 +1769,82 @@ def _assemble_control_rig(
         hinge_pts_list.append(H_r)
 
         fl, fr = far[s, 0], far[s, 1]
-        p_fl = _far_hinge_pt(int(fl[0]), int(fl[1]), h)
-        p_fr = _far_hinge_pt(int(fr[0]), int(fr[1]), h)
+        p_fl = _far_hinge_pt(int(fl[0]), int(fl[1]), float(far_hinge[s, 0]))
+        p_fr = _far_hinge_pt(int(fr[0]), int(fr[1]), float(far_hinge[s, 1]))
         ax_l = _unit_vec(H_r - (p_fl if p_fl is not None else H_l))
         ax_r = _unit_vec((p_fr if p_fr is not None else H_r) - H_l)
         f_cp = float(cp_frac[s])
+        h_f = h_l + f_cp * (h_r - h_l)
         H_f = H_l + f_cp * (H_r - H_l)
         ax_f = _unit_vec(ax_l + f_cp * (ax_r - ax_l))
-        claf_s = float(np.clip(a0_arr[s] / (2.0 * np.pi), CLAF_MIN, CLAF_MAX))
+        claf_s = 1.0 if lattice.fixed_control_points else float(np.clip(a0_arr[s] / (2.0 * np.pi), CLAF_MIN, CLAF_MAX))
 
         p0 = s * n_c
         is_chain = (leg_next is not None) and bool(np.any(leg_next[p0 : p0 + n_c]))
-        cp_rot: list[int] = []
-        akink_rot: list[int] = []
-        bkink_rot: list[int] = []
+        panels = p0 + np.arange(n_c)
+        xc_s = xb_s + 0.5 * dx_s * claf_s
+        cp_rot = panels[xc_s > h_f]
+        row_set.update(cp_rot)
+
+        # A side starts at this bound point and ends at the next one
+        # or at the trailing edge. The two sides can cross different hinges.
+        start_aft = xb_s[:, None] > edge_hinge[s]
+        end_aft = np.vstack((start_aft[1:], [True, True]))
+        col_set.update(panels[np.any(end_aft, axis=1)])
+        # Match the two segment rows per side in the steady leg-force rules.
+        # A straight leg starts aft or bends at the hinge. A chain can
+        # have both segments aft of the hinge.
+        aft_segment = end_aft if is_chain else ~start_aft
+        leg_rows = [
+            np.concatenate((side * n_p + panels[start_aft[:, side]],
+                            (side + 2) * n_p + panels[aft_segment[:, side]]))
+            for side in (0, 1)
+        ]
+        if is_chain:
+            xm = np.empty(n_c)
+            xm[:-1] = 0.5 * (xb_s[:-1] + xi_s[1:-1] + 0.25 * dx_s[1:])
+            xm[-1] = xb_s[-1] + 0.5 * dx_s[-1]
+            mid = xm[:, None]
+            if leg_mid_frac is not None:
+                common = leg_mid_frac[panels]
+                mid = np.where(np.isfinite(common), common, mid)
+            # The hinge replaces a mean-line node only on the crossing
+            # segment. A shared chain can keep its common node instead.
+            hinge_node = ~start_aft & end_aft
+            if hinge_off is not None:
+                hinge_node &= ~hinge_off[s]
+            kink_rot = (mid > edge_hinge[s]) & ~hinge_node
+            col_set.update(panels[np.any(kink_rot, axis=1)])
+        else:
+            # A straight leg uses the physical trailing edge as its bend
+            # only when the bound point is aft of the local hinge.
+            kink_rot = start_aft
+
         sn_r_rot: list[tuple[int, int]] = []
         sn_l_rot: list[tuple[int, int]] = []
-        ln_l_rot: list[int] = []
-        ln_r_rot: list[int] = []
-
-        for k in range(n_c):
-            p = p0 + k
-            x0_k = float(xi_s[k])
-            dx_k = float(xi_s[k + 1] - x0_k)
-            xb_k = x0_k + 0.25 * dx_k
-            xc_k = xb_k + 0.5 * dx_k * claf_s
-            is_aft = k >= kh
-
-            if xc_k > h:
-                cp_rot.append(p)
-                row_set.add(p)
-            if is_aft:
-                row_set.add(p)
-            if k >= kh - 1:
-                col_set.add(p)
-
-            # Leg-force normal rotation matches ventorum.geometry.lattice.build_lattice.
-            if is_aft:
-                ln_l_rot.append(p)
-                ln_r_rot.append(n_p + p)
-                if is_chain:
-                    ln_l_rot.append(2 * n_p + p)
-                    ln_r_rot.append(3 * n_p + p)
-            elif not (is_chain and k < n_c - 1 and (k + 1) < kh):
-                ln_l_rot.append(2 * n_p + p)
-                ln_r_rot.append(3 * n_p + p)
-
-            if is_chain:
-                if k < n_c - 1:
-                    x1_k = float(xi_s[k + 1])
-                    xm_k = 0.5 * (xb_k + x1_k + 0.25 * float(xi_s[k + 2] - x1_k))
-                else:
-                    xm_k = xb_k + 0.5 * dx_k
-                xm_l = float(leg_mid_frac[p, 0]) if (leg_mid_frac is not None and np.isfinite(leg_mid_frac[p, 0])) else xm_k
-                xm_r = float(leg_mid_frac[p, 1]) if (leg_mid_frac is not None and np.isfinite(leg_mid_frac[p, 1])) else xm_k
-                is_hinge_l = (k == kh - 1) and (hinge_off is None or not bool(hinge_off[s, 0]))
-                is_hinge_r = (k == kh - 1) and (hinge_off is None or not bool(hinge_off[s, 1]))
-                rot_al = (not is_hinge_l) and (xm_l > h)
-                rot_br = (not is_hinge_r) and (xm_r > h)
-                if rot_al:
-                    akink_rot.append(p)
-                if rot_br:
-                    bkink_rot.append(p)
-                if sc is not None:
-                    cr_p = int(sc[p, 0])
-                    cl_p = int(sc[p, 1])
-                    if cr_p >= 1 and rot_br:
-                        sn_r_rot.append((p, 0))
-                    if cr_p >= 2 and k == n_c - 1:
-                        sn_r_rot.append((p, 1))
-                    if cl_p == 1 and rot_al:
-                        sn_l_rot.append((p, 0))
-                    elif cl_p >= 2 and k == n_c - 1:
-                        sn_l_rot.append((p, 0))
-                        if rot_al:
-                            sn_l_rot.append((p, 1))
-            elif is_aft:
-                akink_rot.append(p)
-                bkink_rot.append(p)
+        if sc is not None:
+            for k, p in enumerate(panels):
+                # The left side runs from aft to forward. The right side
+                # runs from forward to aft. See _build_side_polylines.
+                for side, slots in ((0, sn_l_rot), (1, sn_r_rot)):
+                    count = int(sc[p, 1 - side])
+                    if not count:
+                        continue
+                    if is_chain and kink_rot[k, side]:
+                        slots.append((p, 0 if side else count - 1))
+                    # At the closure a second node is the physical trailing
+                    # edge. On a sealed straight side the return path uses
+                    # that edge when the next bound point is aft.
+                    if k == n_c - 1:
+                        has_te = count == 2
+                    else:
+                        has_te = not is_chain and edge_hinge[s, side] != h and end_aft[k, side]
+                    if has_te:
+                        slots.append((p, count - 1 if side else 0))
 
         strip_maps.append(
             _ControlStripMap(
                 strip=s,
-                k_hinge=kh,
                 f_cp=f_cp,
                 is_chain=is_chain,
                 H_l=H_l,
@@ -1593,16 +1853,22 @@ def _assemble_control_rig(
                 ax_l=ax_l,
                 ax_r=ax_r,
                 ax_f=ax_f,
-                cp_rot_panels=tuple(cp_rot),
-                akink_rot_panels=tuple(akink_rot),
-                bkink_rot_panels=tuple(bkink_rot),
+                a_rot_panels=panels[start_aft[:, 0]],
+                b_rot_panels=panels[start_aft[:, 1]],
+                cp_rot_panels=cp_rot,
+                akink_rot_panels=panels[kink_rot[:, 0]],
+                bkink_rot_panels=panels[kink_rot[:, 1]],
                 sn_right_rot=tuple(sn_r_rot),
                 sn_left_rot=tuple(sn_l_rot),
-                leg_norm_left_rot=tuple(ln_l_rot),
-                leg_norm_right_rot=tuple(ln_r_rot),
+                leg_norm_left_rot=leg_rows[0],
+                leg_norm_right_rot=leg_rows[1],
             )
         )
 
+    # Each corrected column depends on the return path to the closure.
+    # Refresh the entire column before adding its new core difference.
+    if rings._seal is not None:
+        col_set.update(rings._seal.columns)
     moving_row_panels = np.array(sorted(row_set), dtype=np.int64)
     moving_col_panels = np.array(sorted(col_set), dtype=np.int64)
     col_mask = np.ones(n_p, dtype=bool)
@@ -1635,30 +1901,27 @@ def _assemble_control_rig(
     )
 
 
-def _validate_control_names_and_extract_coefs(
-    lattice: VortexLattice,
-    rings: RingLattice,
-    control_names: Sequence[str],
-    *,
-    increments: bool = False,
-) -> tuple[np.ndarray, dict[str, tuple[np.ndarray, np.ndarray]], dict[str, float]]:
-    """Validate *control_names* against *lattice* and return ``(hinge_of, ctrl_strip_coefs, delta0_by_name)``.
+def _check_control_names(lattice: VortexLattice, control_names: Sequence[str]) -> None:
+    """Refuse control names that the lattice cannot move.
 
-    With *increments* the base deflection of every strip is 0, so a control
-    value is an increment over the built deflection of each surface (not an
-    absolute deflection).
+    Parameters
+    ----------
+    lattice : VortexLattice
+        Lattice of the march.
+    control_names : sequence of str
+        Names of the moving control surfaces.
+
+    Raises
+    ------
+    InputError
+        If a name is unknown, if a control uses section mode, or if the
+        lattice has no chordwise flap hinge geometry.
     """
     info_list = list(getattr(lattice, "control_info", []))
     known_names = {str(entry["name"]) for entry in info_list}
     mode_by_name: dict[str, set[str]] = {}
-    delta0_by_surf_name: dict[tuple[str, str], float] = {}
-    delta0_by_name: dict[str, float] = {}
     for entry in info_list:
-        cname = str(entry["name"])
-        sname = str(entry["surface"])
-        mode_by_name.setdefault(cname, set()).add(str(entry["mode"]))
-        delta0_by_surf_name[(sname, cname)] = float(entry["deflection_rad"])
-        delta0_by_name[cname] = float(entry["deflection_rad"])
+        mode_by_name.setdefault(str(entry["name"]), set()).add(str(entry["mode"]))
 
     for raw_name in control_names:
         if not isinstance(raw_name, str) or raw_name not in known_names:
@@ -1678,25 +1941,43 @@ def _validate_control_names_and_extract_coefs(
             "Lattice does not hold chordwise flap hinge geometry; build with n_chord >= 2."
         )
 
+
+def _validate_control_names_and_extract_coefs(
+    lattice: VortexLattice,
+    rings: RingLattice,
+    control_names: Sequence[str],
+    *,
+    increments: bool = False,
+) -> tuple[np.ndarray, dict[str, tuple[np.ndarray, np.ndarray]], dict[str, float]]:
+    """Validate *control_names* against *lattice* and return ``(hinge_of, ctrl_strip_coefs, delta0_by_name)``.
+
+    With *increments* the base deflection of every strip is 0, so a control
+    value is an increment over the built deflection of each surface (not an
+    absolute deflection).
+    """
+    _check_control_names(lattice, control_names)
+    flap_field = lattice.geom_cache["flap_field"]
+    delta0_by_name = {str(e["name"]): float(e["deflection_rad"]) for e in lattice.control_info}
     n_s = rings.n_strips
     hinge_of = np.asarray(flap_field["hinge"], dtype=np.float64)
-    coef_map = flap_field["coef"]
-
+    # The reference chord and join are fixed. The mean of a sum of
+    # commands is the sum of their means. Its time derivative therefore
+    # uses the same weights as the angle (see lattice._strip_join_terms).
     ctrl_strip_coefs: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     for cname in control_names:
-        c_arr_raw = coef_map.get(cname)
-        c_arr = np.zeros((n_s, 2), dtype=np.float64)
-        d0_arr = np.zeros(n_s, dtype=np.float64)
-        if c_arr_raw is not None:
-            for s in range(n_s):
-                if not np.isfinite(hinge_of[s]):
-                    continue
-                surf_name = lattice.surfaces[int(lattice.strip_surface[s])].name
-                c_arr[s, 0] = float(c_arr_raw[s, 0])
-                c_arr[s, 1] = float(c_arr_raw[s, 1])
-                if not increments:
-                    d0_arr[s] = delta0_by_surf_name.get((surf_name, cname), delta0_by_name[cname])
-        ctrl_strip_coefs[cname] = (c_arr, d0_arr)
+        gain = np.empty((n_s, 3), dtype=np.float64)
+        gain[:, :2] = flap_field["coef"].get(cname, 0.0)
+        gain[:, 2] = flap_field["strip_coef"].get(cname, 0.0)
+        built = np.zeros_like(gain)
+        if not increments:
+            # Subtract the weighted built angle directly. Opposite signs
+            # can give zero gain and a nonzero baseline at the same node.
+            if cname in flap_field.get("strip_built", {}):
+                built[:, :2] = flap_field["built"].get(cname, 0.0)
+                built[:, 2] = flap_field["strip_built"][cname]
+            else:
+                built[:] = gain * delta0_by_name[cname]
+        ctrl_strip_coefs[cname] = (gain, built)
 
     return hinge_of, ctrl_strip_coefs, delta0_by_name
 
@@ -1719,15 +2000,12 @@ def _build_dynamic_control_rig(
         s
         for s in range(n_s)
         if np.isfinite(hinge_of[s])
-        and any(
-            ctrl_strip_coefs[cname][0][s, 0] != 0.0 or ctrl_strip_coefs[cname][0][s, 1] != 0.0
-            for cname in control_names
-        )
+        and any(np.any(gain[s]) or np.any(built[s]) for gain, built in ctrl_strip_coefs.values())
     ]
     if not active_strip_ids:
         return None, delta0_by_name
-    dd_edges = np.zeros((n_pts, n_s, 2), dtype=np.float64)
-    rate_edges = np.zeros((n_pts, n_s, 2), dtype=np.float64)
+    dd_edges = np.zeros((n_pts, n_s, 3), dtype=np.float64)
+    rate_edges = np.zeros_like(dd_edges)
     rig = _assemble_control_rig(
         lattice,
         rings,
@@ -1739,6 +2017,52 @@ def _build_dynamic_control_rig(
         ctrl_strip_coefs=ctrl_strip_coefs,
     )
     return rig, delta0_by_name
+
+
+def _check_control_command_limit(
+    lattice: VortexLattice,
+    name: str,
+    values: Sequence[float] | np.ndarray,
+    time: Sequence[float] | np.ndarray,
+    *,
+    increments: bool = False,
+) -> None:
+    """Refuse a commanded deflection above the control limit with :class:`InputError`.
+
+    The limit is ``MAX_CONTROL_DEFLECTION_DEG`` [deg], the limit of a built
+    deflection (:func:`ventorum.geometry.controls.validate_controls`). Each
+    physical control with the name *name* is checked. With *increments* the
+    checked deflection [rad] is the built deflection of that control plus
+    the value; else it is the value.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        Lattice with the ``control_info`` of the physical controls.
+    name : str
+        Control name.
+    values : array_like
+        Commanded values [rad], one per time.
+    time : array_like
+        Times [s] of *values*.
+    increments : bool, optional
+        True when the values are increments over the built deflections.
+    """
+    limit = math.radians(MAX_CONTROL_DEFLECTION_DEG) + 1.0e-12
+    vals = np.atleast_1d(np.asarray(values, dtype=np.float64))
+    times = np.atleast_1d(np.asarray(time, dtype=np.float64))
+    for entry in getattr(lattice, "control_info", []):
+        if str(entry["name"]) != name:
+            continue
+        total = vals + float(entry["deflection_rad"]) if increments else vals
+        over = np.flatnonzero(np.abs(total) > limit)
+        if over.size:
+            k = int(over[0])
+            raise InputError(
+                f"Surface {entry['surface']!r}, control {name!r}: commanded deflection magnitude must be "
+                f"<= {MAX_CONTROL_DEFLECTION_DEG:g} deg, got {math.degrees(float(total[k])):.2f} deg "
+                f"at t = {float(times[k]):.6g} s."
+            )
 
 
 def _build_control_rig(
@@ -1778,23 +2102,17 @@ def _build_control_rig(
 
     n_pts = int(time.size)
     n_s = rings.n_strips
-    dd_edges = np.zeros((n_pts, n_s, 2), dtype=np.float64)
-    rate_edges = np.zeros((n_pts, n_s, 2), dtype=np.float64)
+    dd_edges = np.zeros((n_pts, n_s, 3), dtype=np.float64)
+    rate_edges = np.zeros_like(dd_edges)
     for s in range(n_s):
         if not np.isfinite(hinge_of[s]):
             continue
         for cname, arr in ctrl_arrs.items():
-            c_arr, d0_arr = ctrl_strip_coefs[cname]
-            cl = float(c_arr[s, 0])
-            cr = float(c_arr[s, 1])
-            if cl == 0.0 and cr == 0.0:
+            gain, built = ctrl_strip_coefs[cname]
+            if not np.any(gain[s]) and not np.any(built[s]):
                 continue
-            dd = arr - float(d0_arr[s])
-            dt_c = ctrl_dots[cname]
-            dd_edges[:, s, 0] += cl * dd
-            dd_edges[:, s, 1] += cr * dd
-            rate_edges[:, s, 0] += cl * dt_c
-            rate_edges[:, s, 1] += cr * dt_c
+            dd_edges[:, s] += arr[:, None] * gain[s] - built[s]
+            rate_edges[:, s] += ctrl_dots[cname][:, None] * gain[s]
 
     active_strip_ids = [
         s
@@ -1861,41 +2179,42 @@ def _deform_body_geometry(
         s = st.strip
         dd_l = float(dd_step[s, 0])
         dd_r = float(dd_step[s, 1])
-        dd_f = dd_l + st.f_cp * (dd_r - dd_l)
+        dd_f = float(dd_step[s, 2])
         if dd_l == 0.0 and dd_r == 0.0 and dd_f == 0.0:
             continue
 
         p0 = s * n_c
-        kh = st.k_hinge
-        p_aft = slice(p0 + kh, p0 + n_c)
+        p_te = p0 + n_c - 1
+        # The last bound point can stay ahead of one edge hinge. Extend
+        # the line from that point to the moved trailing edge as in rings.
+        scale = rings.te_extension_fraction / 0.75
 
         if dd_l != 0.0:
-            a_b[p_aft] = _rodrigues_pts(a_b[p_aft], st.H_l, st.ax_l, dd_l)
+            a_b[st.a_rot_panels] = _rodrigues_pts(a_b[st.a_rot_panels], st.H_l, st.ax_l, dd_l)
             te_l_phys_b[s] = _rodrigues_pts(te_l_phys_b[s], st.H_l, st.ax_l, dd_l)
-            te_left_b[s] = _rodrigues_pts(te_left_b[s], st.H_l, st.ax_l, dd_l)
+            te_left_b[s] = te_l_phys_b[s] + scale * (te_l_phys_b[s] - a_b[p_te])
         if dd_r != 0.0:
-            b_b[p_aft] = _rodrigues_pts(b_b[p_aft], st.H_r, st.ax_r, dd_r)
+            b_b[st.b_rot_panels] = _rodrigues_pts(b_b[st.b_rot_panels], st.H_r, st.ax_r, dd_r)
             te_r_phys_b[s] = _rodrigues_pts(te_r_phys_b[s], st.H_r, st.ax_r, dd_r)
-            te_right_b[s] = _rodrigues_pts(te_right_b[s], st.H_r, st.ax_r, dd_r)
+            te_right_b[s] = te_r_phys_b[s] + scale * (te_r_phys_b[s] - b_b[p_te])
 
-        corners_b[p_aft, 0] = a_b[p_aft]
-        corners_b[p_aft, 1] = b_b[p_aft]
-        for k in range(kh - 1, n_c - 1):
+        corners_b[p0:p0 + n_c, 0] = a_b[p0:p0 + n_c]
+        corners_b[p0:p0 + n_c, 1] = b_b[p0:p0 + n_c]
+        for k in range(n_c - 1):
             p = p0 + k
             corners_b[p, 2] = b_b[p + 1]
             corners_b[p, 3] = a_b[p + 1]
-        p_te = p0 + n_c - 1
         corners_b[p_te, 2] = te_right_b[s]
         corners_b[p_te, 3] = te_left_b[s]
 
         if dd_f != 0.0:
-            for p in st.cp_rot_panels:
-                cp_b[p] = _rodrigues_pts(cp_b[p], st.H_f, st.ax_f, dd_f)
-            normal_bc_b[p_aft] = _rodrigues_dirs(normal_bc_b[p_aft], st.ax_f, dd_f)
+            rows = st.cp_rot_panels
+            cp_b[rows] = _rodrigues_pts(cp_b[rows], st.H_f, st.ax_f, dd_f)
+            normal_bc_b[rows] = _rodrigues_dirs(normal_bc_b[rows], st.ax_f, dd_f)
 
         if not st.is_chain:
-            a_kink_b[p_aft] = te_l_phys_b[s]
-            b_kink_b[p_aft] = te_r_phys_b[s]
+            a_kink_b[st.akink_rot_panels] = te_l_phys_b[s]
+            b_kink_b[st.bkink_rot_panels] = te_r_phys_b[s]
         else:
             if dd_l != 0.0:
                 for p in st.akink_rot_panels:
@@ -1903,20 +2222,27 @@ def _deform_body_geometry(
             if dd_r != 0.0:
                 for p in st.bkink_rot_panels:
                     b_kink_b[p] = _rodrigues_pts(b_kink_b[p], st.H_r, st.ax_r, dd_r)
-            if side_nodes_b is not None:
-                if dd_r != 0.0:
-                    for p, slot in st.sn_right_rot:
-                        side_nodes_b[p, 0, slot] = _rodrigues_pts(side_nodes_b[p, 0, slot], st.H_r, st.ax_r, dd_r)
-                if dd_l != 0.0:
-                    for p, slot in st.sn_left_rot:
-                        side_nodes_b[p, 1, slot] = _rodrigues_pts(side_nodes_b[p, 1, slot], st.H_l, st.ax_l, dd_l)
+        if side_nodes_b is not None:
+            if dd_r != 0.0:
+                for p, slot in st.sn_right_rot:
+                    side_nodes_b[p, 0, slot] = _rodrigues_pts(side_nodes_b[p, 0, slot], st.H_r, st.ax_r, dd_r)
+            if dd_l != 0.0:
+                for p, slot in st.sn_left_rot:
+                    side_nodes_b[p, 1, slot] = _rodrigues_pts(side_nodes_b[p, 1, slot], st.H_l, st.ax_l, dd_l)
 
         if dd_l != 0.0:
-            for idx_row in st.leg_norm_left_rot:
-                leg_normal_b[idx_row] = _rodrigues_dirs(leg_normal_b[idx_row], st.ax_l, dd_l)
+            rows = st.leg_norm_left_rot
+            leg_normal_b[rows] = _rodrigues_dirs(leg_normal_b[rows], st.ax_l, dd_l)
         if dd_r != 0.0:
-            for idx_row in st.leg_norm_right_rot:
-                leg_normal_b[idx_row] = _rodrigues_dirs(leg_normal_b[idx_row], st.ax_r, dd_r)
+            rows = st.leg_norm_right_rot
+            leg_normal_b[rows] = _rodrigues_dirs(leg_normal_b[rows], st.ax_r, dd_r)
+
+    if side_nodes_b is not None:
+        # Unused slots follow their padding corner, as in build_ring_lattice.
+        for slot in range(side_nodes_b.shape[2]):
+            for side, corner in ((0, 2), (1, 0)):
+                unused = rings.side_counts[:, side] <= slot
+                side_nodes_b[unused, side, slot] = corners_b[unused, corner]
 
     return (
         a_b,
@@ -1963,7 +2289,6 @@ def _compute_flap_velocities(
     """Return body-frame flap velocities ``(v_cp_b, v_load_b, v_te_b)`` [m/s] from hinge rates."""
     n_p = rings.n_panels
     n_s = rings.n_strips
-    n_c = rings.n_chord
     v_cp_b = np.zeros((n_p, 3), dtype=np.float64)
     v_a_b = np.zeros((n_p, 3), dtype=np.float64)
     v_b_b = np.zeros((n_p, 3), dtype=np.float64)
@@ -1976,31 +2301,29 @@ def _compute_flap_velocities(
         s = st.strip
         r_l = float(rate_step[s, 0])
         r_r = float(rate_step[s, 1])
-        r_f = r_l + st.f_cp * (r_r - r_l)
+        r_f = float(rate_step[s, 2])
         if r_l == 0.0 and r_r == 0.0 and r_f == 0.0:
             continue
 
-        p0 = s * n_c
-        p_aft = slice(p0 + st.k_hinge, p0 + n_c)
         if r_f != 0.0:
             w_f = r_f * st.ax_f
             for p in st.cp_rot_panels:
                 v_cp_b[p] = np.cross(w_f, cp_b[p] - st.H_f)
         if r_l != 0.0:
             w_l = r_l * st.ax_l
-            v_a_b[p_aft] = cross3(w_l[None, :], a_b[p_aft] - st.H_l[None, :])
+            v_a_b[st.a_rot_panels] = cross3(w_l[None, :], a_b[st.a_rot_panels] - st.H_l[None, :])
             v_te_l_b[s] = np.cross(w_l, te_l_phys_b[s] - st.H_l)
             if not st.is_chain:
-                v_a_kink_b[p_aft] = v_te_l_b[s]
+                v_a_kink_b[st.akink_rot_panels] = v_te_l_b[s]
             else:
                 for p in st.akink_rot_panels:
                     v_a_kink_b[p] = np.cross(w_l, a_kink_b[p] - st.H_l)
         if r_r != 0.0:
             w_r = r_r * st.ax_r
-            v_b_b[p_aft] = cross3(w_r[None, :], b_b[p_aft] - st.H_r[None, :])
+            v_b_b[st.b_rot_panels] = cross3(w_r[None, :], b_b[st.b_rot_panels] - st.H_r[None, :])
             v_te_r_b[s] = np.cross(w_r, te_r_phys_b[s] - st.H_r)
             if not st.is_chain:
-                v_b_kink_b[p_aft] = v_te_r_b[s]
+                v_b_kink_b[st.bkink_rot_panels] = v_te_r_b[s]
             else:
                 for p in st.bkink_rot_panels:
                     v_b_kink_b[p] = np.cross(w_r, b_kink_b[p] - st.H_r)
@@ -2125,15 +2448,13 @@ def _bound_velocity_at(
         Pc = P[i0:i1]
         rc_c = _slice_rc_rows(rc_ring, i0, i1)
         if not image_only:
-            vr = ring_velocity(
-                Pc, corners, rc_c, side_nodes=side_nodes, side_counts=side_counts, backend=backend,
+            v_out[i0:i1] += _ring_velocity_sum(
+                Pc, corners, rc_c, gamma, side_nodes=side_nodes, side_counts=side_counts, backend=backend,
             )
-            v_out[i0:i1] += vr.swapaxes(1, 2) @ gamma
         if img_corners is not None:
-            vr_i = ring_velocity(
-                Pc, img_corners, rc_c, side_nodes=img_sn, side_counts=side_counts, backend=backend,
+            v_out[i0:i1] -= _ring_velocity_sum(
+                Pc, img_corners, rc_c, gamma, side_nodes=img_sn, side_counts=side_counts, backend=backend,
             )
-            v_out[i0:i1] -= vr_i.swapaxes(1, 2) @ gamma
     return v_out
 
 
@@ -2147,15 +2468,18 @@ def _wake_normal_rhs(
     *,
     ground: GroundPlane | None,
     backend: str | None,
+    core_cache: _WakeCoreCache | None = None,
 ) -> np.ndarray:
     """Return wake normal velocity [m/s] at *cp* from the first *n_active* wake rows."""
+    if core_cache is None:
+        core_cache = _WakeCoreCache(wake_corners.shape[1], backend)
     vn = np.zeros(cp.shape[0], dtype=np.float64)
     for r0 in range(0, n_active, _WAKE_ROW_CHUNK):
         r1 = min(n_active, r0 + _WAKE_ROW_CHUNK)
         n_chunk = r1 - r0
         wc = wake_corners[r0:r1].reshape(-1, 4, 3)
         wg = wake_gamma[r0:r1].ravel()
-        rc_c = _tile_wake_rc(rc_wake, n_chunk)
+        rc_c = core_cache.get(rc_wake, n_chunk, 0, cp.shape[0])
         vn += ring_normal_influence(cp, normal_bc, wc, rc_c, backend=backend) @ wg
         if ground is not None:
             wc_img = ground.reflect_points(wc)
@@ -2172,8 +2496,11 @@ def _wake_velocity_at(
     *,
     ground: GroundPlane | None,
     backend: str | None,
+    core_cache: _WakeCoreCache | None = None,
 ) -> np.ndarray:
     """Return wake induced velocity [m/s] at *P* from the first *n_active* wake rows."""
+    if core_cache is None:
+        core_cache = _WakeCoreCache(wake_corners.shape[1], backend)
     m = P.shape[0]
     v_out = np.zeros((m, 3), dtype=np.float64)
     for r0 in range(0, n_active, _WAKE_ROW_CHUNK):
@@ -2185,12 +2512,10 @@ def _wake_velocity_at(
         for i0 in range(0, m, _LOAD_POINT_CHUNK):
             i1 = min(m, i0 + _LOAD_POINT_CHUNK)
             Pc = P[i0:i1]
-            rc_c = _tile_wake_rc(_slice_rc_rows(rc_wake, i0, i1), n_chunk)
-            vw = ring_velocity(Pc, wc, rc_c, backend=backend)
-            v_out[i0:i1] += vw.swapaxes(1, 2) @ wg
+            rc_c = core_cache.get(rc_wake, n_chunk, i0, i1)
+            v_out[i0:i1] += _ring_velocity_sum(Pc, wc, rc_c, wg, backend=backend)
             if wc_img is not None:
-                vw_i = ring_velocity(Pc, wc_img, rc_c, backend=backend)
-                v_out[i0:i1] -= vw_i.swapaxes(1, 2) @ wg
+                v_out[i0:i1] -= _ring_velocity_sum(Pc, wc_img, rc_c, wg, backend=backend)
     return v_out
 
 
@@ -2373,6 +2698,7 @@ class _StepperState:
     prev2_gamma: Any | None
     wake_l_nodes: Any | None
     wake_r_nodes: Any | None
+    viscous: tuple[Any, ...] | None = None
 
 
 class _TimeDomainStepper:
@@ -2419,7 +2745,12 @@ class _TimeDomainStepper:
         build_Dynamic_controls: Sequence[str] | None = None,
         initial_wake: str = "impulsive",
         initial_wake_length: float | None = None,
+        profile_drag: bool = False,
+        aircraft: Aircraft | None = None,
+        polars: Any = None,
+        dynamic_stall: Any = None,
     ) -> None:
+        _validate_profile_drag(profile_drag)
         if isinstance(n_steps, bool) or not isinstance(n_steps, (int, np.integer)):
             raise InputError(f"n_steps must be an integer >= 1, got {n_steps!r}.")
         n_steps_int = int(n_steps)
@@ -2488,6 +2819,12 @@ class _TimeDomainStepper:
         dt_default = dx_te_mean / V_inf
 
         notes: list[str] = []
+        if profile_drag and polars is None:
+            notes.append("Profile drag uses the static section polars at the local effective angle. "
+                         "It does not model dynamic stall.")
+        if wake_alignment == "body" and ground is None:
+            if m_axes is None or any(np.any(m_axes[axis][0]) for axis in ("z", "pitch")):
+                notes.append(NOTE_BODY_WAKE_LIMIT)
         if dt is None:
             dt_val = dt_default
         else:
@@ -2501,6 +2838,8 @@ class _TimeDomainStepper:
                 )
 
         dx_w = V_inf * dt_val
+        if dx_w == 0.0:
+            raise InputError(f"dt = {dt_val:.6g} s gives zero wake-row length and unbounded wake rows.")
         f_te = dx_te / (2.0 * (dx_te + dx_w))
         wake_conv = dx_w * rings.wake_dir
         initial_wake_mode, n_initial_wake, initial_wake_len = _resolve_initial_wake(
@@ -2510,6 +2849,7 @@ class _TimeDomainStepper:
             b_ref=b_ref_f,
             dx_w=dx_w,
         )
+        _check_wake_memory(n_initial_wake + n_steps_int, n_s, dt_val, gust is not None)
 
         if gust is not None and not callable(gust):
             raise InputError(f"gust must be a callable gust(points, t) -> velocities or None, got {type(gust).__name__}.")
@@ -2652,6 +2992,16 @@ class _TimeDomainStepper:
 
         self.lattice = lattice
         self.condition = condition
+        self._speed_of_sound = isa_speed_of_sound(float(condition.rho))
+        # Each repeated step overwrites its diagnostic. Coupling iterates and
+        # GPU fallback must not retain a peak from a discarded evaluation.
+        self.local_mach = np.zeros(n_steps_int + 1, dtype=np.float64)
+        self.local_cl = np.zeros((n_steps_int + 1, n_s), dtype=np.float64)
+        # A coupling retry can overwrite the current slot. It always reads
+        # the previous accepted step from the other slot.
+        self._potential_cn = np.zeros((2, n_s), dtype=np.float64)
+        self._strip_speed = np.zeros((2, n_s), dtype=np.float64)
+        self._qc_arm = np.asarray(lattice.qc_mid) - rp
         self.rings = rings
         self.ground = ground
         self.backend = backend
@@ -2690,6 +3040,7 @@ class _TimeDomainStepper:
         self.notes = notes
         self.device = device
         self.precision = precision
+        self._gpu_oom_count = 0
         self._gpu_state: _TimeDomainGPUState | None = None
         self.gust_fn = gust_fn
         self.leg_normal_0 = leg_normal_0
@@ -2705,12 +3056,37 @@ class _TimeDomainStepper:
         self.rc_load_wake = rc_load_wake
         self.rc_te_ring = rc_te_ring
         self.rc_te_wake = rc_te_wake
+        self._wake_core_cache = _WakeCoreCache(n_s, backend)
         self.strip_area = strip_area
+        self._viscous = None
+        self.viscous_alpha = None
+        self.viscous_airfoils = None
+        if polars is not None or dynamic_stall is not None:
+            from ventorum.unsteady.dynamic_stall import _StripCoupling, _validate_model
+
+            _validate_model(polars, dynamic_stall)
+            self._viscous = _StripCoupling(self, aircraft, polars, dynamic_stall)
+            self.viscous_alpha = np.zeros_like(self.local_cl)
+            self.viscous_airfoils = []
+        self._section_moment_groups = []
+        self._section_drag_groups = []
+        for airfoil, indices in group_strips_by_airfoil(lattice.airfoils):
+            # Geometric camber supplies a pitch couple but no profile drag.
+            if profile_drag and (not isinstance(airfoil, LinearAirfoil) or airfoil.Cd0 != 0.0):
+                self._section_drag_groups.append((airfoil, indices))
+            if isinstance(airfoil, LinearAirfoil) and airfoil.Cm0 == 0.0:
+                continue
+            if lattice.geometric_camber is not None:
+                indices = indices[~lattice.geometric_camber[indices]]
+            if indices.size:
+                self._section_moment_groups.append((airfoil, indices))
 
         self.a_b = a_b
         self.b_b = b_b
         self.cp_b = cp_b
         self.normal_bc_b = normal_bc_b
+        # As in steady V1, the strip residual supplies the incidence correction.
+        self._slope_rows = None if polars is not None else _ring_slope_rows(lattice, (a_b, b_b, cp_b, normal_bc_b))
         self.corners_b = corners_b
         self.te_left_b = te_left_b
         self.te_right_b = te_right_b
@@ -2720,6 +3096,7 @@ class _TimeDomainStepper:
         self.a_kink_b = a_kink_b
         self.b_kink_b = b_kink_b
         self.leg_normal_b = leg_normal_b
+        self._seal_b = _seal_core_paths(lattice, rings, corners_b, a_kink_b, b_kink_b, te_l_phys_b, te_r_phys_b)
 
         self.P_load_u_b = P_load_u_b
         self.arm_b = arm_b
@@ -2820,8 +3197,15 @@ class _TimeDomainStepper:
                 backend=backend,
             )
 
+        # Keep the real influence matrix raw. A moving flap replaces only
+        # some blocks. Its slope correction can change on every chord row.
+        if self._seal_b is not None:
+            self._seal_b.add(A_bb_real, self.cp_b, self.rc_ring, normals=self.normal_bc_b, backend=backend)
         self.A_bb_real = A_bb_real
-        self.lu_Abb = sl.lu_factor(A_bb_real) if (self.ground is None and not self.controls_vary) else None
+        if self.ground is None and not self.controls_vary:
+            self.lu_Abb = sl.lu_factor(_ring_system(A_bb_real, self._slope_rows, None, copy=True))
+        else:
+            self.lu_Abb = None
         self.V_bound_load_b = (
             ring_velocity(
                 self.P_load_u_b,
@@ -2890,9 +3274,14 @@ class _TimeDomainStepper:
                 if not is_out_of_memory(exc):
                     self.release_gpu()
                     raise
+                self._gpu_oom_count += 1
                 message = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
             self.release_gpu()
             gpu_memory.release()
+        self._fallback_to_cpu(message)
+
+    def _fallback_to_cpu(self, message: str) -> None:
+        """Rebuild the CPU float64 matrices after two GPU memory errors."""
         warnings.warn(
             f"The GPU ran out of memory twice ({message}). The time-domain march falls back to the CPU.",
             RuntimeWarning,
@@ -2903,6 +3292,46 @@ class _TimeDomainStepper:
         if NOTE_GPU_OUT_OF_MEMORY not in self.notes:
             self.notes.append(NOTE_GPU_OUT_OF_MEMORY)
         self._init_cpu_matrices()
+
+    def _run_with_gpu_fallback(self, march: Callable[[], Any]) -> Any:
+        """Run a complete march with one GPU retry, then restart on the CPU.
+
+        GPU steps replace host geometry attributes and keep mutable wake,
+        circulation and matrix buffers in ``_gpu_state``. Keep the initial
+        host attributes without that device state. Restore them after an
+        OOM so a retry rebuilds all buffers and starts at t = 0 s. The
+        callback must also restart its output histories and coupling state.
+        """
+        if self.device != "gpu":
+            return march()
+        from ventorum.gpu import memory as gpu_memory
+        from ventorum.gpu.pipeline import is_out_of_memory
+
+        initial = {key: value for key, value in vars(self).items() if key != "_gpu_state"}
+        initial["notes"] = list(self.notes)
+        oom_count = self._gpu_oom_count
+        initialise = False
+        while True:
+            try:
+                if initialise:
+                    self._init_gpu()
+                return march()
+            except Exception as exc:  # noqa: BLE001 - only out-of-memory errors are caught
+                if not is_out_of_memory(exc):
+                    raise
+                oom_count += 1
+                message = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+            # Leave the exception handler before releasing memory. Its
+            # traceback can hold device temporaries from the failed step.
+            self.release_gpu()
+            gpu_memory.release()
+            vars(self).update(initial)
+            self.notes = list(initial["notes"])
+            self._gpu_oom_count = oom_count
+            if oom_count >= 2:
+                self._fallback_to_cpu(message)
+                return march()
+            initialise = True
 
     def _upload_body_geometry_gpu(self) -> None:
         """Upload current body-frame geometry and load arrays to the GPU state."""
@@ -2961,6 +3390,7 @@ class _TimeDomainStepper:
         st["rp"] = engine._f64(self.rp)
         st["V_0"] = engine._f64(self.V_0)
         st["L_0"] = engine._f64(self.L_0)
+        st["strip_normal"] = engine._f64(self.lattice.normal)
         st["f_te"] = engine._f64(self.f_te)
         st["wake_conv"] = engine._f64(self.wake_conv)
         st["v_base_wake"] = engine._f64(self.v_base_wake)
@@ -3015,9 +3445,13 @@ class _TimeDomainStepper:
             precision=prec,
             out_tensor=True,
         ).to(torch.float64)
+        if self._seal_b is not None:
+            self._seal_b.add(A_bb_real_g, st["cp_b"], self.rc_ring, normals=st["normal_bc_b"], precision=prec)
         st["A_bb_real"] = A_bb_real_g
         if self.ground is None and not self.controls_vary:
-            st["lu_Abb"], st["piv_Abb"] = torch.linalg.lu_factor(A_bb_real_g)
+            st["lu_Abb"], st["piv_Abb"] = torch.linalg.lu_factor(
+                _ring_system(A_bb_real_g, self._slope_rows, None, copy=True)
+            )
         else:
             st["lu_Abb"] = None
             st["piv_Abb"] = None
@@ -3093,7 +3527,9 @@ class _TimeDomainStepper:
         st["prev2_gamma"] = None
 
     def release_gpu(self) -> int:
-        """Release all CUDA tensors held by this stepper and return freed bytes [B]."""
+        """Clear CPU core caches, release CUDA tensors and return freed CUDA bytes [B]."""
+        self._wake_core_cache._blocks.clear()
+        self._wake_core_cache._bytes = 0
         if self._gpu_state is None:
             return 0
         from ventorum.gpu import ring_kernels as RK
@@ -3131,6 +3567,10 @@ class _TimeDomainStepper:
         control_increments: bool = False,
         initial_wake: str = "impulsive",
         initial_wake_length: float | None = None,
+        profile_drag: bool = False,
+        aircraft: Aircraft | None = None,
+        polars: Any = None,
+        dynamic_stall: Any = None,
     ) -> _TimeDomainStepper:
         """Build a :class:`_TimeDomainStepper` with pre-sampled prescribed motion and controls.
 
@@ -3180,10 +3620,9 @@ class _TimeDomainStepper:
             if not math.isfinite(dt_val) or dt_val <= 0.0:
                 raise InputError(f"dt must be finite and > 0, got {dt!r}.")
 
-        if gust is not None and not callable(gust):
-            raise InputError(
-                f"gust must be a callable gust(points, t) -> velocities or None, got {type(gust).__name__}."
-            )
+        _check_prescribed_inputs(
+            lattice, motion=motion, controls=controls, gust=gust, n_pts=n_steps_int + 1, z=z, theta=theta,
+        )
 
         time = np.arange(n_steps_int + 1, dtype=np.float64) * dt_val
         input_notes: list[str] = []
@@ -3193,6 +3632,9 @@ class _TimeDomainStepper:
             lattice, rings, leg_normal_0, controls, time, dt_val, input_notes,
             increments=control_increments,
         )
+        # A commanded deflection meets the limit of a built deflection.
+        for cname, arr in ctrl_arrs.items():
+            _check_control_command_limit(lattice, cname, arr, time, increments=control_increments)
 
         # Validate ground clearance at every step before constructing the stepper.
         if ground is not None:
@@ -3293,6 +3735,10 @@ class _TimeDomainStepper:
             ctrl_dots=ctrl_dots,
             initial_wake=initial_wake,
             initial_wake_length=initial_wake_length,
+            profile_drag=profile_drag,
+            aircraft=aircraft,
+            polars=polars,
+            dynamic_stall=dynamic_stall,
         )
         stepper.notes.extend(input_notes)
         return stepper
@@ -3343,6 +3789,13 @@ class _TimeDomainStepper:
         idx_min = int(np.argmin(heights))
         return float(heights[idx_min]), pts_s[idx_min].copy()
 
+    def viscous_notes(self, last: int) -> list[str]:
+        """Return the strip warnings through the last accepted step."""
+        if self._viscous is None:
+            return []
+        self._viscous.mach = float(np.max(self.local_mach[:last + 1]))
+        return self._viscous.report(last, self.ground is not None, self.device == "gpu")
+
     @_gpu_step_scoped
     def save_state(self) -> _StepperState:
         """Return a snapshot of the mutable time-marching state before the current step."""
@@ -3358,6 +3811,7 @@ class _TimeDomainStepper:
             p2g = st.get("prev2_gamma")
             return _StepperState(
                 step=s,
+                viscous=None if st.get("viscous") is None else tuple(v.clone() for v in st["viscous"]),
                 prev_base_l=None if pbl is None else pbl.clone(),
                 prev_base_r=None if pbr is None else pbr.clone(),
                 prev_gamma=None if pg is None else pg.clone(),
@@ -3365,8 +3819,10 @@ class _TimeDomainStepper:
                 wake_l_nodes=None if (wl is None or n_lines == 0) else wl[:n_lines].clone(),
                 wake_r_nodes=None if (wr is None or n_lines == 0) else wr[:n_lines].clone(),
             )
+        state = None if self._viscous is None else self._viscous.cpu.get("viscous")
         return _StepperState(
             step=s,
+            viscous=None if state is None else tuple(v.copy() for v in state),
             prev_base_l=None if self.prev_base_l is None else self.prev_base_l.copy(),
             prev_base_r=None if self.prev_base_r is None else self.prev_base_r.copy(),
             prev_gamma=None if self.prev_gamma is None else self.prev_gamma.copy(),
@@ -3384,11 +3840,19 @@ class _TimeDomainStepper:
         """Restore the time-marching state to *saved* so step ``saved.step`` can be repeated."""
         s = int(saved.step)
         self.step = s
+        # A repeated step can use a different pose, including the mean-pose
+        # trim probe of a frozen free-flight run. Its ground images change.
+        self.V_bound_img_load_stat = None
+        self.V_bound_img_te_stat = None
         n0 = self.n_initial_wake
         n_lines = n0 + s
         n_w = n0 + s - 1
         if self._gpu_state is not None:
             st = self._gpu_state.tensors
+            if self._viscous is not None:
+                st["viscous"] = None if saved.viscous is None else tuple(v.clone() for v in saved.viscous)
+            st["V_bound_img_load_stat"] = None
+            st["V_bound_img_te_stat"] = None
             st["prev_base_l"] = None if saved.prev_base_l is None else saved.prev_base_l.clone()
             st["prev_base_r"] = None if saved.prev_base_r is None else saved.prev_base_r.clone()
             st["prev_gamma"] = None if saved.prev_gamma is None else saved.prev_gamma.clone()
@@ -3409,6 +3873,8 @@ class _TimeDomainStepper:
                 shift_prev_g = float(s - 1) * st["wake_conv"]
                 wcc[:n_w] = st["wake_corners_earth"][:n_w] + shift_prev_g[None, :, None, :]
             return
+        if self._viscous is not None:
+            self._viscous.cpu["viscous"] = None if saved.viscous is None else tuple(v.copy() for v in saved.viscous)
         self.prev_base_l = None if saved.prev_base_l is None else saved.prev_base_l.copy()
         self.prev_base_r = None if saved.prev_base_r is None else saved.prev_base_r.copy()
         self.prev_gamma = None if saved.prev_gamma is None else saved.prev_gamma.copy()
@@ -3464,7 +3930,7 @@ class _TimeDomainStepper:
             r1 = min(n0, r0 + _WAKE_ROW_CHUNK)
             n_chunk = r1 - r0
             wc = self.wake_corners_cur[r0:r1].reshape(-1, 4, 3)
-            rc_c = _tile_wake_rc(self.rc_wake, n_chunk)
+            rc_c = self._wake_core_cache.get(self.rc_wake, n_chunk, 0, n_p)
             blk = ring_normal_influence(self.cp_b, self.normal_bc_b, wc, rc_c, backend=backend)
             if ground is not None:
                 wc_img = ground.reflect_points(wc)
@@ -3491,13 +3957,21 @@ class _TimeDomainStepper:
                 backend=backend,
             )
             A_bb_mean = self.A_bb_real - A_img0
-            self.lu_Abb = sl.lu_factor(A_bb_mean)
-            self.prev_pose_ge = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            if self._seal_b is not None:
+                self._seal_b.add(A_bb_mean, self.cp_b, self.rc_ring, normals=self.normal_bc_b,
+                                 ground=ground, image_only=True, backend=backend)
             A_steady = A_bb_mean.copy()
+            self.lu_Abb = sl.lu_factor(_ring_system(A_bb_mean, self._slope_rows, ground))
+            self.prev_pose_ge = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
         A_steady[:, self.te_idx] += A_w_sum
+        A_steady = _ring_system(A_steady, self._slope_rows, ground)
         rhs_steady = np.sum((-self.V_0[None, :]) * self.normal_bc_b, axis=1)
-        gamma_steady = sl.solve(A_steady, rhs_steady)
+        if self._viscous is None:
+            gamma_steady = sl.solve(A_steady, rhs_steady)
+        else:
+            lu = sl.lu_factor(A_steady)
+            gamma_steady = self._steady_strips(sl.lu_solve(lu, rhs_steady), lu)
         self.wake_gamma_buf[:n0] = gamma_steady[self.te_idx][None, :]
         self._steady_wake_ready = True
 
@@ -3520,7 +3994,7 @@ class _TimeDomainStepper:
             for i0 in range(0, m, _LOAD_POINT_CHUNK):
                 i1 = min(m, i0 + _LOAD_POINT_CHUNK)
                 Pc = P[i0:i1]
-                rc_c = _tile_wake_rc(_slice_rc_rows(rc_wake, i0, i1), n_chunk)
+                rc_c = self._wake_core_cache.get(rc_wake, n_chunk, i0, i1)
                 vw = ring_velocity(Pc, wc, rc_c, backend=self.backend)
                 if wc_img is not None:
                     vw = vw - ring_velocity(Pc, wc_img, rc_c, backend=self.backend)
@@ -3604,14 +4078,24 @@ class _TimeDomainStepper:
                 out_tensor=True,
             ).to(torch.float64)
             A_bb_mean_g = st["A_bb_real"] + A_img0_signed
-            st["lu_Abb"], st["piv_Abb"] = torch.linalg.lu_factor(A_bb_mean_g)
+            if self._seal_b is not None:
+                self._seal_b.add(A_bb_mean_g, st["cp_b"], self.rc_ring, normals=st["normal_bc_b"],
+                                 ground=ground, image_only=True, precision=prec)
+            st["lu_Abb"], st["piv_Abb"] = torch.linalg.lu_factor(
+                _ring_system(A_bb_mean_g, self._slope_rows, ground, copy=True)
+            )
             self.prev_pose_ge = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
         A_steady_g = A_bb_mean_g.clone()
         te_idx_g = st["te_idx"]
         A_steady_g[:, te_idx_g] = A_steady_g[:, te_idx_g] + A_w_sum_g
+        A_steady_g = _ring_system(A_steady_g, self._slope_rows, ground)
         rhs_steady_g = torch.sum((-st["V_0"][None, :]) * st["normal_bc_b"], dim=1)
-        gamma_steady_g = torch.linalg.solve(A_steady_g, rhs_steady_g)
+        if self._viscous is None:
+            gamma_steady_g = torch.linalg.solve(A_steady_g, rhs_steady_g)
+        else:
+            lu = torch.linalg.lu_factor(A_steady_g)
+            gamma_steady_g = self._steady_strips(torch.linalg.lu_solve(*lu, rhs_steady_g[:, None]).squeeze(1), lu)
         st["wake_gamma_buf"][:n0] = gamma_steady_g[te_idx_g].unsqueeze(0).expand(n0, -1)
         self._steady_wake_ready = True
 
@@ -3651,6 +4135,10 @@ class _TimeDomainStepper:
                     age_k = n0 - 1 - (r0 + k_off)
                     cache_g[age_k, i0:i1] = vw_4d[:, k_off, :, :]
 
+    def _record_local_mach(self, step: int, peak_speed: float) -> None:
+        """Store the peak onset speed [m/s] of one step as a Mach number [-]."""
+        self.local_mach[step] = peak_speed / self._speed_of_sound
+
     def advance_prescribed(self, step: int | None = None) -> _StepLoads:
         """Advance one step using the pre-sampled prescribed motion and control histories."""
         assert self.m_axes is not None
@@ -3674,6 +4162,156 @@ class _TimeDomainStepper:
             dd_step=dd_s,
             rate_step=rate_s,
         )
+
+    def _record_stall(self, normal_force: np.ndarray, speed: np.ndarray) -> None:
+        """Lag the potential normal load [N] at the local strip speed [m/s].
+
+        Use the pressure deficiency of J. G. Leishman and T. S. Beddoes
+        (1989). Integrate speed over the step [s] with the trapezoidal
+        rule. Apply the change of normal coefficient [-] at mid-step.
+        The first sample has no pressure deficiency.
+        """
+        i = self.step
+        slot = i % 2
+        self._strip_speed[slot] = speed
+        cn = self._potential_cn[slot]
+        q_area = 0.5 * self.rho * speed**2 * self.strip_area
+        cn.fill(0.0)
+        np.divide(normal_force, q_area, out=cn, where=q_area > 0.0)
+        if i == 0:
+            self.local_cl[i] = cn
+            return
+        previous = self._potential_cn[1 - slot]
+        ds = self.dt * (speed + self._strip_speed[1 - slot]) / self.lattice.chord
+        half = np.exp(-0.5 * ds / _PRESSURE_LAG_TP)
+        deficiency = (previous - self.local_cl[i - 1]) * half**2 + (cn - previous) * half
+        self.local_cl[i] = cn - deficiency
+
+    def _steady_strips(self, gamma, lu):
+        """Match the mean circulation [m^2/s] before filling the steady wake."""
+        onset = np.broadcast_to(self.V_0, (self.n_strips, 3))
+        speed = np.full(self.n_strips, self.V_inf)
+        angle = self._strip_angle(onset, None)
+        return self._viscous.correct(self, gamma, lu, onset, speed, None, self.rp, angle, steady=True)
+
+    def _strip_angle(self, onset, rotation):
+        """Return the kinematic angle [rad] in each moving section plane."""
+        body = onset if rotation is None else onset @ rotation
+        return np.arctan2(np.sum(body * self.lattice.normal, axis=1), np.sum(body * self.lattice.chord_dir, axis=1))
+
+    def _section_flow(
+        self,
+        R: np.ndarray | None,
+        x_ref: np.ndarray,
+        v_trans: np.ndarray,
+        omega: np.ndarray,
+        time: float,
+        load_points: np.ndarray | None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+        """Get quarter-chord arms [m], onset and speed [m/s] and the load gust [m/s].
+
+        Evaluate the gust at the load points and quarter chords in one batch.
+        """
+        arm = self._qc_arm if R is None else self._qc_arm @ R.T
+        onset = self.V_0 - v_trans - cross3(omega[None, :], arm)
+        gust_load = None
+        if self.gust_fn is not None:
+            gust = _eval_gust(self.gust_fn, np.vstack((load_points, x_ref + arm)), time)
+            onset += gust[-self.n_strips:]
+            gust_load = gust[:-self.n_strips]
+        if self._viscous is not None:
+            # The pitch rate uses three-quarter-chord kinematics. Do not
+            # differentiate the circulation response inside strip Newton.
+            offset = 0.5 * self.lattice.chord[:, None] * self.lattice.chord_dir
+            arm_75 = arm + (offset if R is None else offset @ R.T)
+            velocity = self.V_0 - v_trans - cross3(omega[None, :], arm_75)
+            if self.gust_fn is not None:
+                velocity += _eval_gust(self.gust_fn, x_ref + arm_75, time)
+            self._kinematic = self._strip_angle(velocity, R)
+        return arm, onset, np.linalg.norm(onset, axis=1), gust_load
+
+    def _section_loads(
+        self,
+        strip_gamma: np.ndarray,
+        R: np.ndarray | None,
+        arm: np.ndarray,
+        onset: np.ndarray,
+        speed: np.ndarray,
+    ) -> tuple[np.ndarray | None, np.ndarray]:
+        """Return polar loads [N, N m] in mean axes.
+
+        Use the steady section moment rule of Katz and Plotkin (2001):
+        ``q_local c^2 width Cm(alpha_eff)`` about ``n_lift x onset``.
+        Here ``q_local`` is pressure [Pa], ``c`` and ``width`` are lengths
+        [m], ``Cm`` is unitless and ``alpha_eff`` is an angle [rad].
+        The onset [m/s] at the moved quarter chord includes the gust and
+        rigid-body velocity. Geometric camber already supplies its section
+        moment. For profile drag, add the polar force along that onset
+        and its quarter-chord moment (Düssler and Palacios, 2024, equations
+        9 to 15, and Li et al., 2022, section 2.2.4). As in the steady
+        VLM, infer the effective angle from circulation and the section
+        slope. Düssler and Palacios take the incidence from the total
+        section lift with a 2 pi slope and an averaged section velocity;
+        here the circulatory lift (no added-mass part) at the quarter
+        chord is used, so that the steady VLM and the march agree. This
+        correction does not change the ring strengths.
+
+        Parameters
+        ----------
+        strip_gamma : numpy.ndarray
+            Strip circulation [m^2/s], shape (n_strips,).
+        R : numpy.ndarray or None
+            Body-to-mean rotation [-], shape (3, 3), or None for identity.
+        arm : numpy.ndarray
+            Quarter-chord moment arms [m], shape (n_strips, 3).
+        onset : numpy.ndarray
+            Relative onset velocities [m/s], shape (n_strips, 3).
+        speed : numpy.ndarray
+            Relative onset speeds [m/s], shape (n_strips,).
+
+        Returns
+        -------
+        drag : numpy.ndarray or None
+            Profile force [N] per strip, shape (n_strips, 3), or None.
+        moment : numpy.ndarray
+            Sum of pitch couples and drag moments [N m], shape (3,).
+        """
+        lattice = self.lattice
+        cl = 2.0 * strip_gamma / (np.maximum(speed, 1e-300) * lattice.chord)
+
+        direction = onset / np.maximum(speed[:, None], 1e-300)
+        alpha_eff = lattice.alpha_L0 + cl / np.maximum(lattice.a0, 1e-9)
+        drag = None
+        if self._section_drag_groups or self._viscous is not None:
+            if self._viscous is not None:
+                cd = self._viscous.cd
+            else:
+                cd = np.zeros(self.n_strips)
+                for airfoil, indices in self._section_drag_groups:
+                    cd[indices] = section_cd(airfoil, alpha_eff[indices])
+            magnitude = 0.5 * self.rho * speed**2 * lattice.chord * lattice.width * cd
+            drag = magnitude[:, None] * direction
+            drag_moment = np.sum(cross3(arm, drag), axis=0)
+            if not self._section_moment_groups and self._viscous is None:
+                return drag, drag_moment
+        if self._viscous is not None:
+            cm = self._viscous.cm
+        else:
+            cm = np.zeros(self.n_strips, dtype=np.float64)
+            for airfoil, indices in self._section_moment_groups:
+                cm[indices] = section_cm(airfoil, alpha_eff[indices])
+        dl = np.asarray(lattice.dl)
+        if R is not None:
+            dl = dl @ R.T
+        normal = cross3(direction, dl)
+        normal /= np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-300)
+        axis = cross3(normal, direction)
+        axis /= np.maximum(np.linalg.norm(axis, axis=1, keepdims=True), 1e-300)
+        moments = 0.5 * self.rho * speed ** 2 * lattice.chord ** 2 * lattice.width * cm
+        moment = np.sum(moments[:, None] * axis, axis=0)
+        if drag is not None:
+            moment += drag_moment
+        return drag, moment
 
     def advance(
         self,
@@ -3758,6 +4396,7 @@ class _TimeDomainStepper:
                     self.b_kink_b,
                     self.leg_normal_b,
                 ) = _deform_body_geometry(ctrl_rig, lattice, rings, dd_use)
+                old_rc_load_u_wake = self.rc_load_u_wake
                 (
                     self.P_load_u_b,
                     self.arm_b,
@@ -3790,6 +4429,7 @@ class _TimeDomainStepper:
                     self.rc_load_ring,
                     self.rc_load_wake,
                 )
+                self.rc_load_u_wake = self._wake_core_cache.reuse(old_rc_load_u_wake, self.rc_load_u_wake)
                 _update_bound_influence_blocks(
                     self.A_bb_real,
                     ctrl_rig,
@@ -3801,8 +4441,16 @@ class _TimeDomainStepper:
                     self.rc_ring,
                     backend=backend,
                 )
+                if self._viscous is None:
+                    self._slope_rows = _ring_slope_rows(lattice, (self.a_b, self.b_b, self.cp_b, self.normal_bc_b))
+                if self._seal_b is not None:
+                    self._seal_b = _seal_core_paths(
+                        lattice, rings, self.corners_b, self.a_kink_b, self.b_kink_b, self.te_l_phys_b, self.te_r_phys_b,
+                    )
+                    self._seal_b.add(self.A_bb_real, self.cp_b, self.rc_ring, normals=self.normal_bc_b,
+                                     backend=backend)
                 if ground is None:
-                    self.lu_Abb = sl.lu_factor(self.A_bb_real)
+                    self.lu_Abb = sl.lu_factor(_ring_system(self.A_bb_real, self._slope_rows, None, copy=True))
                 self.prev_dd = dd_use.copy()
                 self.prev_pose_ge = None
                 ctrl_changed = True
@@ -3898,6 +4546,7 @@ class _TimeDomainStepper:
             base_l = None
             base_r = None
 
+        seal = None if self._seal_b is None else self._seal_b.moved(rp, x_ref, R)
         if ground is not None:
             pose_key = (xn, yn, zn, roll_n, pitch_n, yaw_n)
             pose_changed = (self.prev_pose_ge is None) or (pose_key != self.prev_pose_ge) or ctrl_changed
@@ -3913,13 +4562,18 @@ class _TimeDomainStepper:
                     side_counts=rings.side_counts,
                     backend=backend,
                 )
-                self.lu_Abb = sl.lu_factor(self.A_bb_real - A_img)
+                bound = self.A_bb_real - A_img
+                if seal is not None:
+                    seal.add(bound, cp, self.rc_ring, normals=normal_bc, ground=ground,
+                             image_only=True, backend=backend)
+                self.lu_Abb = sl.lu_factor(_ring_system(bound, self._slope_rows, ground))
                 self.prev_pose_ge = pose_key
 
         v_surf_cp = v_trans[None, :] + cross3(omega_g[None, :], cp - x_ref[None, :])
         if v_fl_cp is not None:
             v_surf_cp = v_surf_cp + v_fl_cp
         v_onset_cp = self.V_0[None, :] if gust_fn is None else self.V_0[None, :] + _eval_gust(gust_fn, cp, t_now)
+        self._record_local_mach(step, float(np.max(np.linalg.norm(v_onset_cp - v_surf_cp, axis=1))))
         rhs = np.sum((v_surf_cp - v_onset_cp) * normal_bc, axis=1)
 
         if n_active > 0:
@@ -3927,10 +4581,11 @@ class _TimeDomainStepper:
                 if step > 0:
                     age = n_active - 1
                     wc_age = self.wake_corners_cur[0]
-                    blk = ring_normal_influence(cp, normal_bc, wc_age, self.rc_wake, backend=backend)
+                    rc_c = self._wake_core_cache.get(self.rc_wake, 1, 0, cp.shape[0])
+                    blk = ring_normal_influence(cp, normal_bc, wc_age, rc_c, backend=backend)
                     if ground is not None:
                         blk -= ring_normal_influence(
-                            cp, normal_bc, ground.reflect_points(wc_age), self.rc_wake, backend=backend,
+                            cp, normal_bc, ground.reflect_points(wc_age), rc_c, backend=backend,
                         )
                     self.A_wake_stat[age] = blk
                 gamma_by_age = self.wake_gamma_buf[:n_active][::-1]
@@ -3945,6 +4600,7 @@ class _TimeDomainStepper:
                     self.rc_wake,
                     ground=ground,
                     backend=backend,
+                    core_cache=self._wake_core_cache,
                 )
 
         gamma_n = sl.lu_solve(self.lu_Abb, rhs)
@@ -3973,6 +4629,9 @@ class _TimeDomainStepper:
             )
         P_load_u = x_ref[None, :] + arm_u
         p_te = x_ref[None, :] + arm_te
+        arm_qc, onset, speed, gust_load = self._section_flow(R, x_ref, v_trans, omega_g, t_now, P_load_u)
+        if self._viscous is not None:
+            gamma_n = self._viscous.correct(self, gamma_n, self.lu_Abb, onset, speed, R, x_ref, self._kinematic)
 
         if self.V_bound_load_b is not None:
             v_real_b = self.V_bound_load_b.swapaxes(1, 2) @ gamma_n
@@ -4023,10 +4682,11 @@ class _TimeDomainStepper:
                 else:
                     age = n_active - 1
                     wc_age = self.wake_corners_cur[0]
-                    v_row = ring_velocity(P_load_u, wc_age, self.rc_load_u_wake, backend=backend)
+                    rc_c = self._wake_core_cache.get(self.rc_load_u_wake, 1, 0, P_load_u.shape[0])
+                    v_row = ring_velocity(P_load_u, wc_age, rc_c, backend=backend)
                     if ground is not None:
                         v_row -= ring_velocity(
-                            P_load_u, ground.reflect_points(wc_age), self.rc_load_u_wake, backend=backend,
+                            P_load_u, ground.reflect_points(wc_age), rc_c, backend=backend,
                         )
                     self.V_wake_load_stat[age] = v_row
                 gamma_by_age = self.wake_gamma_buf[:n_active][::-1]
@@ -4040,17 +4700,17 @@ class _TimeDomainStepper:
                     self.rc_load_u_wake,
                     ground=ground,
                     backend=backend,
+                    core_cache=self._wake_core_cache,
                 )
 
+        if seal is not None:
+            seal.add(v_ind_u, P_load_u, self.rc_load_u_ring, gamma=gamma_n, ground=ground, backend=backend)
         v_ind_load = v_ind_u[self.load_inv_idx]
 
         v_surf_load = v_trans[None, :] + cross3(omega_g[None, :], arm_all)
         if v_fl_load is not None:
             v_surf_load = v_surf_load + v_fl_load
-        if gust_fn is None:
-            v_onset_load = self.V_0[None, :]
-        else:
-            v_onset_load = self.V_0[None, :] + _eval_gust(gust_fn, P_load_u, t_now)[self.load_inv_idx]
+        v_onset_load = self.V_0[None, :] if gust_load is None else self.V_0[None, :] + gust_load[self.load_inv_idx]
         V_tot = v_onset_load - v_surf_load + v_ind_load
         V_eff = V_tot - np.sum(V_tot * seg_normal, axis=1, keepdims=True) * seg_normal
 
@@ -4063,6 +4723,15 @@ class _TimeDomainStepper:
         M_tot = np.sum(cross3(arm_all, F_seg), axis=0)
         s_lift = np.zeros(self.n_strips, dtype=np.float64)
         np.add.at(s_lift, self.eval_strips, F_seg @ self.L_0)
+        # The potential load excludes the polar drag. Each set of segments
+        # has the same strip and chord order as the bound panels.
+        strip_force = F_seg.reshape(-1, self.n_strips, rings.n_chord, 3).sum(axis=(0, 2))
+        if self._viscous is not None or self._section_moment_groups or self._section_drag_groups:
+            drag, moment = self._section_loads(gamma_n[self.te_idx], R, arm_qc, onset, speed)
+            M_tot += moment
+            if drag is not None:
+                F_tot += drag.sum(axis=0)
+                s_lift += drag @ self.L_0
 
         if step >= 2:
             dG_dt = (3.0 * gamma_n - 4.0 * self.prev_gamma + self.prev2_gamma) / (2.0 * self.dt)
@@ -4080,6 +4749,7 @@ class _TimeDomainStepper:
             else:
                 M_tot = M_tot + np.sum(cross3(arm_ring, F_am), axis=0)
             np.add.at(s_lift, rings.panel_strip, F_am @ self.L_0)
+            strip_force += F_am.reshape(self.n_strips, rings.n_chord, 3).sum(axis=1)
 
         if self.te_correction and n_active >= 1:
             if self.V_bound_te_b is not None:
@@ -4130,10 +4800,11 @@ class _TimeDomainStepper:
                 else:
                     age = n_active - 1
                     wc_age = self.wake_corners_cur[0]
-                    v_row_te = ring_velocity(p_te, wc_age, self.rc_te_wake, backend=backend)
+                    rc_c = self._wake_core_cache.get(self.rc_te_wake, 1, 0, p_te.shape[0])
+                    v_row_te = ring_velocity(p_te, wc_age, rc_c, backend=backend)
                     if ground is not None:
                         v_row_te -= ring_velocity(
-                            p_te, ground.reflect_points(wc_age), self.rc_te_wake, backend=backend,
+                            p_te, ground.reflect_points(wc_age), rc_c, backend=backend,
                         )
                     self.V_wake_te_stat[age] = v_row_te
                 gamma_by_age = self.wake_gamma_buf[:n_active][::-1]
@@ -4147,8 +4818,11 @@ class _TimeDomainStepper:
                     self.rc_te_wake,
                     ground=ground,
                     backend=backend,
+                    core_cache=self._wake_core_cache,
                 )
 
+            if seal is not None:
+                seal.add(v_ind_te, p_te, self.rc_te_ring, gamma=gamma_n, ground=ground, backend=backend)
             v_surf_te = v_trans[None, :] + cross3(omega_g[None, :], arm_te)
             if v_fl_te is not None:
                 v_surf_te = v_surf_te + v_fl_te
@@ -4159,7 +4833,10 @@ class _TimeDomainStepper:
             F_tot = F_tot + np.sum(F_te, axis=0)
             M_tot = M_tot + np.sum(cross3(arm_te, F_te), axis=0)
             s_lift = s_lift + (F_te @ self.L_0)
+            strip_force += F_te
 
+        normal = lattice.normal if R is None else lattice.normal @ R.T
+        self._record_stall(np.sum(strip_force * normal, axis=1), speed)
         CL_step = float((F_tot @ self.L_0) / self.qS)
         CD_step = float((F_tot @ self.d_0) / self.qS)
         CY_step = float((F_tot @ self.S_0) / self.qS)
@@ -4315,8 +4992,18 @@ class _TimeDomainStepper:
                     st["rc_ring"],
                     precision=prec,
                 )
+                if self._viscous is None:
+                    self._slope_rows = _ring_slope_rows(lattice, (self.a_b, self.b_b, self.cp_b, self.normal_bc_b))
+                if self._seal_b is not None:
+                    self._seal_b = _seal_core_paths(
+                        lattice, rings, self.corners_b, self.a_kink_b, self.b_kink_b, self.te_l_phys_b, self.te_r_phys_b,
+                    )
+                    self._seal_b.add(st["A_bb_real"], st["cp_b"], self.rc_ring, normals=st["normal_bc_b"],
+                                     precision=prec)
                 if ground is None:
-                    st["lu_Abb"], st["piv_Abb"] = torch.linalg.lu_factor(st["A_bb_real"])
+                    st["lu_Abb"], st["piv_Abb"] = torch.linalg.lu_factor(
+                        _ring_system(st["A_bb_real"], self._slope_rows, None, copy=True)
+                    )
                 self.prev_dd = dd_use.copy()
                 self.prev_pose_ge = None
                 ctrl_changed = True
@@ -4413,6 +5100,7 @@ class _TimeDomainStepper:
             base_l_g = None
             base_r_g = None
 
+        seal = None if self._seal_b is None else self._seal_b.moved(rp, x_ref, R)
         if ground is not None:
             pose_key = (xn, yn, zn, roll_n, pitch_n, yaw_n)
             pose_changed = (self.prev_pose_ge is None) or (pose_key != self.prev_pose_ge) or ctrl_changed
@@ -4429,7 +5117,12 @@ class _TimeDomainStepper:
                     precision=prec,
                     out_tensor=True,
                 ).to(torch.float64)
-                st["lu_Abb"], st["piv_Abb"] = torch.linalg.lu_factor(st["A_bb_real"] + A_img_signed)
+                if seal is not None:
+                    seal.add(A_img_signed, cp_g, self.rc_ring, normals=normal_bc_g,
+                             ground=ground, image_only=True, precision=prec)
+                st["lu_Abb"], st["piv_Abb"] = torch.linalg.lu_factor(
+                    _ring_system(st["A_bb_real"] + A_img_signed, self._slope_rows, ground)
+                )
                 self.prev_pose_ge = pose_key
 
         v_surf_cp_g = v_trans_g[None, :] + torch.linalg.cross(
@@ -4441,6 +5134,9 @@ class _TimeDomainStepper:
             v_onset_cp_g = st["V_0"][None, :]
         else:
             v_onset_cp_g = st["V_0"][None, :] + engine._f64(_eval_gust(gust_fn, cp_g.cpu().numpy(), t_now))
+        self._record_local_mach(step, float(torch.linalg.vector_norm(
+            v_onset_cp_g - v_surf_cp_g, dim=1,
+        ).max().item()))
         rhs_g = torch.sum((v_surf_cp_g - v_onset_cp_g) * normal_bc_g, dim=1)
 
         if n_active > 0:
@@ -4503,6 +5199,12 @@ class _TimeDomainStepper:
             )
         P_load_u_g = x_ref_g[None, :] + arm_u_g
         p_te_g = x_ref_g[None, :] + arm_te_g
+        arm_qc, onset, speed, gust_load = self._section_flow(
+            R, x_ref, v_trans, omega_g, t_now, None if gust_fn is None else P_load_u_g.cpu().numpy(),
+        )
+        if self._viscous is not None:
+            lu = st["lu_Abb"], st["piv_Abb"]
+            gamma_n_g = self._viscous.correct(self, gamma_n_g, lu, onset, speed, R, x_ref, self._kinematic)
 
         V_bound_load_b_g = st["V_bound_load_b"]
         if V_bound_load_b_g is not None:
@@ -4582,6 +5284,8 @@ class _TimeDomainStepper:
                     precision=prec,
                 )
 
+        if seal is not None:
+            seal.add(v_ind_u_g, P_load_u_g, self.rc_load_u_ring, gamma=gamma_n_g, ground=ground, precision=prec)
         v_ind_load_g = v_ind_u_g[st["load_inv_idx"]]
 
         v_surf_load_g = v_trans_g[None, :] + torch.linalg.cross(
@@ -4589,10 +5293,10 @@ class _TimeDomainStepper:
         )
         if v_fl_load_g is not None:
             v_surf_load_g = v_surf_load_g + v_fl_load_g
-        if gust_fn is None:
+        if gust_load is None:
             v_onset_load_g = st["V_0"][None, :]
         else:
-            vg_load_g = engine._f64(_eval_gust(gust_fn, P_load_u_g.cpu().numpy(), t_now))
+            vg_load_g = engine._f64(gust_load)
             v_onset_load_g = st["V_0"][None, :] + vg_load_g[st["load_inv_idx"]]
         V_tot_g = v_onset_load_g - v_surf_load_g + v_ind_load_g
         V_eff_g = V_tot_g - torch.sum(V_tot_g * seg_normal_g, dim=1, keepdim=True) * seg_normal_g
@@ -4611,6 +5315,17 @@ class _TimeDomainStepper:
         F_tot_g = torch.sum(F_seg_g, dim=0)
         M_tot_g = torch.sum(torch.linalg.cross(arm_all_g, F_seg_g, dim=-1), dim=0)
         s_lift_g = _strip_sum_gpu(F_seg_g @ st["L_0"], st["eval_strip_gather"])
+        strip_force_g = F_seg_g.reshape(-1, self.n_strips, rings.n_chord, 3).sum(dim=(0, 2))
+        polar_loads = bool(self._viscous is not None or self._section_moment_groups or self._section_drag_groups)
+        if polar_loads:
+            drag, moment = self._section_loads(
+                gamma_n_g[st["te_idx"]].cpu().numpy(), R, arm_qc, onset, speed,
+            )
+            M_tot_g = M_tot_g + engine._f64(moment)
+            if drag is not None:
+                drag_g = engine._f64(drag)
+                F_tot_g = F_tot_g + torch.sum(drag_g, dim=0)
+                s_lift_g = s_lift_g + drag_g @ st["L_0"]
 
         if step >= 2:
             dG_dt_g: torch.Tensor | None = (
@@ -4630,6 +5345,7 @@ class _TimeDomainStepper:
             else:
                 M_tot_g = M_tot_g + torch.sum(torch.linalg.cross(arm_ring_g, F_am_g, dim=-1), dim=0)
             s_lift_g = s_lift_g + _strip_sum_gpu(F_am_g @ st["L_0"], st["panel_strip_gather"])
+            strip_force_g += F_am_g.reshape(self.n_strips, rings.n_chord, 3).sum(dim=1)
 
         if self.te_correction and n_active >= 1:
             V_bound_te_b_g = st["V_bound_te_b"]
@@ -4709,6 +5425,8 @@ class _TimeDomainStepper:
                     precision=prec,
                 )
 
+            if seal is not None:
+                seal.add(v_ind_te_g, p_te_g, self.rc_te_ring, gamma=gamma_n_g, ground=ground, precision=prec)
             v_surf_te_g = v_trans_g[None, :] + torch.linalg.cross(
                 omega_g_g[None, :].expand_as(arm_te_g), arm_te_g, dim=-1,
             )
@@ -4724,12 +5442,16 @@ class _TimeDomainStepper:
             F_tot_g = F_tot_g + torch.sum(F_te_g, dim=0)
             M_tot_g = M_tot_g + torch.sum(torch.linalg.cross(arm_te_g, F_te_g, dim=-1), dim=0)
             s_lift_g = s_lift_g + (F_te_g @ st["L_0"])
+            strip_force_g += F_te_g
 
-        # Copy only the step loads back to the host.
-        loads_host = torch.cat([F_tot_g, M_tot_g, s_lift_g], dim=0).cpu().numpy()
+        # Copy the normal force with the reported loads in one transfer.
+        normal_g = _rotate_vecs_gpu(st["strip_normal"], R_g)
+        outputs = [F_tot_g, M_tot_g, s_lift_g, (strip_force_g * normal_g).sum(dim=1)]
+        loads_host = torch.cat(outputs, dim=0).cpu().numpy()
         F_tot = loads_host[:3].copy()
         M_tot = loads_host[3:6].copy()
-        s_lift = loads_host[6:]
+        s_lift = loads_host[6:6 + self.n_strips]
+        self._record_stall(loads_host[6 + self.n_strips:], speed)
 
         CL_step = float((F_tot @ self.L_0) / self.qS)
         CD_step = float((F_tot @ self.d_0) / self.qS)
@@ -4821,6 +5543,11 @@ def _solve_time_rings(
     control_increments: bool = False,
     initial_wake: str = "impulsive",
     initial_wake_length: float | None = None,
+    profile_drag: bool = False,
+    aircraft: Aircraft | None = None,
+    polars: Any = None,
+    dynamic_stall: Any = None,
+    progress: Callable[[int], None] | None = None,
 ) -> _TimeDomainResponse:
     """March the prescribed-wake time-domain vortex-ring solver for *n_steps* steps.
 
@@ -4920,6 +5647,10 @@ def _solve_time_rings(
         Length ``L0`` [m] of the steady initial wake (finite and ``> 0``).
         Allowed only with ``initial_wake="steady"``. None uses
         ``max(20 * c_ref, 5 * b_ref)`` [m].
+    profile_drag : bool, optional
+        Include quasi-steady strip drag and its moment. Default False.
+    progress : callable or None, optional
+        Report the completed step index. Exclude the initial sample at 0 s.
 
     Returns
     -------
@@ -4961,6 +5692,10 @@ def _solve_time_rings(
         control_increments=control_increments,
         initial_wake=initial_wake,
         initial_wake_length=initial_wake_length,
+        profile_drag=profile_drag,
+        aircraft=aircraft,
+        polars=polars,
+        dynamic_stall=dynamic_stall,
     )
 
     n_steps_int = stepper.n_steps
@@ -4974,7 +5709,8 @@ def _solve_time_rings(
     strip_cl = np.empty((n_steps_int + 1, n_s), dtype=np.float64)
     gust_ref = np.zeros((n_steps_int + 1, 3), dtype=np.float64)
 
-    try:
+    def march() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Restart the prescribed history from t = 0 s on the current device."""
         for step in range(n_steps_int + 1):
             loads = stepper.advance_prescribed(step)
             CL[step] = loads.CL
@@ -4985,10 +5721,13 @@ def _solve_time_rings(
             Cn[step] = loads.Cn
             strip_cl[step] = loads.strip_cl
             gust_ref[step] = loads.gust_ref
+            if progress is not None and step > 0:
+                progress(step)
 
-        gamma_bound = stepper.gamma_bound()
-        gamma_wake = stepper.gamma_wake()
-        wake_corners = stepper.wake_corners()
+        return stepper.gamma_bound(), stepper.gamma_wake(), stepper.wake_corners()
+
+    try:
+        gamma_bound, gamma_wake, wake_corners = stepper._run_with_gpu_fallback(march)
     finally:
         stepper.release_gpu()
 
@@ -5013,6 +5752,7 @@ def _solve_time_rings(
         Cm=Cm,
         Cn=Cn,
         strip_cl=strip_cl,
+        local_cl=stepper.local_cl,
         gamma_bound=gamma_bound,
         gamma_wake=gamma_wake,
         wake_corners=wake_corners,
@@ -5047,4 +5787,9 @@ def _solve_time_rings(
         initial_wake=stepper.initial_wake,
         n_initial_wake=stepper.n_initial_wake,
         initial_wake_length=stepper.initial_wake_length,
+        peak_local_mach=float(np.max(stepper.local_mach)),
+        peak_local_mach_time=float(stepper.time[np.argmax(stepper.local_mach)]),
+        viscous_notes=stepper.viscous_notes(n_steps_int),
+        viscous_alpha=stepper.viscous_alpha,
+        viscous_airfoils=stepper.viscous_airfoils,
     )

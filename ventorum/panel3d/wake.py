@@ -168,6 +168,45 @@ def _component_edges(panels: np.ndarray) -> np.ndarray:
     return np.unique(edges, axis=0)
 
 
+def _segment_triangle_hits(a, b, triangles, tol):
+    """Intersect paired segments and triangles, including coplanar overlap.
+
+    Coordinates and the plane tolerance are in m. Clip the segment against
+    the triangle barycentric half planes and the plane tolerance band.
+    The surviving parameter interval includes boundary contact. Degenerate
+    triangles have no area and do not count as a contact.
+    """
+    e1 = triangles[:, 1] - triangles[:, 0]
+    e2 = triangles[:, 2] - triangles[:, 0]
+    normal = np.cross(e1, e2)
+    norm = np.linalg.norm(normal, axis=1)
+    good = norm > tol * tol
+    normal = normal / np.where(good, norm, 1.0)[:, None]
+    # Cross products avoid cancellation in the Gram determinant for thin triangles.
+    denom = np.where(good, norm**2, 1.0)
+
+    def coordinates(points):
+        rel = points - triangles[:, 0]
+        u = np.einsum("ij,ij->i", np.cross(rel, e2), normal) / np.sqrt(denom)
+        v = np.einsum("ij,ij->i", np.cross(e1, rel), normal) / np.sqrt(denom)
+        distance = np.einsum("ij,ij->i", rel, normal)
+        return np.column_stack([u + 1e-9, v + 1e-9, 1.0 + 1e-9 - u - v,
+                                tol - distance, tol + distance])
+
+    ca, cb = coordinates(a), coordinates(b)
+    lower = np.zeros(len(a))
+    upper = np.ones(len(a))
+    for j in range(ca.shape[1]):
+        start, end = ca[:, j], cb[:, j]
+        delta = end - start
+        moving = delta != 0.0
+        good &= moving | (start >= 0.0)
+        bound = -start / np.where(moving, delta, 1.0)
+        lower = np.where(delta > 0.0, np.maximum(lower, bound), lower)
+        upper = np.where(delta < 0.0, np.minimum(upper, bound), upper)
+    return good & (lower <= upper)
+
+
 def check_wake_crossing(
     nodes: np.ndarray,
     panels: np.ndarray,
@@ -184,9 +223,9 @@ def check_wake_crossing(
     that component. The internal Dirichlet condition (zero perturbation
     potential inside each body) then has no solution, and the discrete
     system gives loads that can be wrong by orders of magnitude. The check
-    flags an edge of a panel of one component when the edge touches or
-    crosses a wake panel of another component (segment and triangle
-    intersection, with a tolerance of 1e-9 times the mesh size [m]). A wake
+    tests body edges against wake panels and wake edges against body
+    panels. It includes coplanar overlap (segment and triangle intersection,
+    with a tolerance of 1e-9 times the mesh size [m]). A wake
     sheet that passes near a surface without touching it is not flagged:
     the potential of the sheet is continuous on each side of the sheet.
 
@@ -211,9 +250,9 @@ def check_wake_crossing(
     Returns
     -------
     dict
-        n_crossing_edges : number of flagged panel edges.
+        n_crossing_edges : number of flagged body and wake edges.
         crossing_pairs : list of tuples (wake component, crossed component,
-        number of flagged edges of the crossed component).
+        number of flagged body and wake edges for that pair).
         min_gap : smallest distance [m] from a node of a component to a
         wake panel of another component, over the nodes whose projection on
         the plane of the wake panel falls inside the wake panel (inf when
@@ -288,19 +327,9 @@ def check_wake_crossing(
             ti, ei = np.nonzero(box)
             if ti.size:
                 t_idx = t_set[ti]
-                da = np.einsum("ij,ij->i", a_pts[ei] - tri[t_idx, 0], nrm[t_idx])
-                db = np.einsum("ij,ij->i", b_pts[ei] - tri[t_idx, 0], nrm[t_idx])
-                cand = (np.minimum(da, db) <= tol) & (np.maximum(da, db) >= -tol)
-                if np.any(cand):
-                    ei_c, t_c, da_c, db_c = ei[cand], t_idx[cand], da[cand], db[cand]
-                    den = da_c - db_c
-                    safe = np.abs(den) > tol
-                    frac = np.where(safe, da_c / np.where(safe, den, 1.0), 0.5)
-                    frac = np.clip(frac, 0.0, 1.0)
-                    p = a_pts[ei_c] + frac[:, None] * (b_pts[ei_c] - a_pts[ei_c])
-                    ok = inside(p, t_c)
-                    for src, e in zip(tri_comp[t_c[ok]], ei_c[ok]):
-                        hit_by.setdefault(int(src), set()).add(int(e))
+                ok = _segment_triangle_hits(a_pts[ei], b_pts[ei], tri[t_idx], tol)
+                for src, e in zip(tri_comp[t_idx[ok]], ei[ok]):
+                    hit_by.setdefault(int(src), set()).add(("body", int(e)))
             # Smallest gap of the nodes that project inside a triangle.
             t_grid = np.broadcast_to(t_set[:, None], (t_set.size, n_pts.shape[0]))
             p_grid = np.broadcast_to(n_pts[None, :, :], (t_set.size, n_pts.shape[0], 3))
@@ -308,6 +337,27 @@ def check_wake_crossing(
             ok = inside(p_grid, t_grid)
             if np.any(ok):
                 result["min_gap"] = min(result["min_gap"], float(np.min(gap[ok])))
+        # A narrow wake can enter a body through panel interiors without
+        # touching any body edge. Test the reverse edge direction too.
+        body = pts[pan[comp == c]]
+        body_tri = np.concatenate([body[:, [0, 1, 2]], body[:, [0, 2, 3]]])
+        wake_ids = np.flatnonzero(wake_comp != c)
+        edge_a = wake_pan[wake_ids].reshape(-1, 3)
+        edge_b = np.roll(wake_pan[wake_ids], -1, axis=1).reshape(-1, 3)
+        edge_src = np.repeat(wake_comp[wake_ids], 4)
+        edge_ids = (4 * wake_ids[:, None] + np.arange(4)).reshape(-1)
+        edge_lo, edge_hi = np.minimum(edge_a, edge_b), np.maximum(edge_a, edge_b)
+        for start in range(0, len(body_tri), step):
+            triangles = body_tri[start:start + step]
+            box = np.all(
+                (edge_hi[None, :, :] >= triangles.min(axis=1)[:, None, :] - tol)
+                & (edge_lo[None, :, :] <= triangles.max(axis=1)[:, None, :] + tol), axis=2,
+            )
+            ti, ei = np.nonzero(box)
+            if ti.size:
+                ok = _segment_triangle_hits(edge_a[ei], edge_b[ei], triangles[ti], tol)
+                for src, e in zip(edge_src[ei[ok]], edge_ids[ei[ok]]):
+                    hit_by.setdefault(int(src), set()).add(("wake", int(e)))
         flagged = set()
         for src in sorted(hit_by):
             flagged |= hit_by[src]

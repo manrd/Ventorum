@@ -275,7 +275,10 @@ def test_factory_dispatch_reports_wake_sharing():
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
 def test_gpu_height_sharing_bits(dtype):
     torch = pytest.importorskip("torch")
-    pytest.importorskip("warp")
+    from ventorum import gpu as _vgpu
+
+    if not _vgpu.has_kernels("panel3d"):
+        pytest.skip(_vgpu.kernels_reason("panel3d"))
     if not torch.cuda.is_available():
         pytest.skip("A CUDA GPU is not available.")
     solver = _solver(backend="gpu", dtype=dtype)

@@ -42,6 +42,7 @@ from ventorum.reference import (
     wing_sections_elliptic,
 )
 from ventorum.solvers.lattice_base import assemble_system_matrix
+from ventorum.solvers.linear import LLTSettings
 
 warnings.simplefilter("ignore", RuntimeWarning)
 
@@ -54,7 +55,9 @@ ALPHA = np.radians(0.5)
 # ── helpers ──────────────────────────────────────────────────────────────────
 
 def pct(x: float) -> str:
-    return f"{100.0 * x:+.3f} %"
+    # Round first, then add 0.0: a value that rounds to zero prints as
+    # "+0.000 %" on every platform, not as "-0.000 %".
+    return f"{round(100.0 * x, 3) + 0.0:+.3f} %"
 
 
 def table(header: list[str], rows: list[list[str]]) -> str:
@@ -90,8 +93,11 @@ def ar_of(ac: vt.Aircraft) -> float:
     return ac.b_ref ** 2 / ac.S_ref
 
 
-def run(ac, solver, n=40, **kw):
-    sett = vt.SolverSettings(solver_type=solver, n_panels=n, **kw)
+def run(ac, solver, n=40, section_point=None, **kw):
+    if solver in ("linear", "nonlinear") and section_point is not None:
+        sett = LLTSettings(solver_type=solver, n_panels=n, section_point=section_point, **kw)
+    else:
+        sett = vt.SolverSettings(solver_type=solver, n_panels=n, **kw)
     return vt.analyze(ac, settings=sett, condition=vt.FlightCondition(alpha=ALPHA)).totals
 
 
@@ -110,7 +116,7 @@ def case_elliptic() -> str:
             ac = elliptic(AR, a0=a0f * 2 * np.pi)
             ref = elliptic_wing_cl_alpha(ar_of(ac), a0f * 2 * np.pi)
             for solver in ("fourier", "linear", "nonlinear"):
-                t = run(ac, solver)
+                t = run(ac, solver, section_point="quarter_chord")
                 err = lift_slope(t, solver) / ref - 1.0
                 worst = max(worst, abs(err), abs(t.e - 1.0))
                 rows.append([f"{AR:g}", f"{a0f:g}", solver, f"{ref:.4f}", f"{lift_slope(t, solver):.4f}",
@@ -133,14 +139,14 @@ def case_glauert() -> str:
             cla_ref, e_ref = glauert_monoplane(AR, taper)
             ac = tapered(AR, taper, straight_qc=True)
             for solver, n in (("fourier", 60), ("linear", 40)):
-                t = run(ac, solver, n=n)
+                t = run(ac, solver, n=n, section_point="quarter_chord")
                 ecl = lift_slope(t, solver) / cla_ref - 1.0
                 ee = t.e / e_ref - 1.0
                 worst[solver] = max(worst[solver], abs(ecl), abs(ee))
                 rows.append([f"{AR:g}", f"{taper:g}", solver, f"{cla_ref:.4f}", pct(ecl), f"{e_ref:.4f}", pct(ee)])
     s = ["## V2. Rectangular and tapered wings (Glauert's monoplane equation)", "",
          f"Reference: {REFERENCES['glauert_monoplane']} Solved independently in "
-         "`ventorum.reference.glauert_monoplane` (odd terms, 60 terms, converged to 5 digits).", "",
+         "`ventorum.reference.glauert_monoplane` (400 odd terms).", "",
          "Straight quarter-chord line, alpha = 0.5 deg, a0 = 2 pi.", "",
          table(["AR", "taper", "solver", "CL_alpha ref", "CL_alpha error", "e ref", "e error"], rows), "",
          f"Largest error: Fourier {100 * worst['fourier']:.3f} %, lifting line {100 * worst['linear']:.3f} %.", ""]
@@ -187,6 +193,23 @@ def case_lifting_surface() -> str:
     return "\n".join(s)
 
 
+def section_point_step() -> str:
+    """Give the change across the automatic switch for the user manual."""
+    rows = []
+    for ar in (6, 10, 16):
+        low, high = (run(tapered(ar, 1.0, False, angle), "linear", section_point="auto")
+                     for angle in (0.99, 1.01))
+        lift = high.CL / low.CL
+        drag_factor = (high.CDi / high.CL**2) / (low.CDi / low.CL**2)
+        rows.append([str(ar), pct(lift - 1), pct(drag_factor - 1)])
+    return (
+        "The table shows the relative change from 0.99 to 1.01 deg of sweep with "
+        f'`section_point="auto"`. The linear solver uses rectangular wings at {np.degrees(ALPHA):g} deg '
+        "incidence and 40 strips per semi-span. The change includes the switch to Weissinger points.\n\n"
+        + table(["Aspect ratio", "Change in CL", "Change in CDi/CL²"], rows)
+    )
+
+
 def case_sweep() -> str:
     def hd(A, lam_half):
         return 2 * np.pi * A / (2 + np.sqrt(A * A * (1 + np.tan(lam_half) ** 2) + 4))
@@ -197,7 +220,8 @@ def case_sweep() -> str:
                                sections=[vt.WingSection(0, 1.0), vt.WingSection(1, 1.0)])
         cl = {}
         for solver in ("vlm", "linear"):
-            cl[solver] = [run(w, solver, n=n, n_chord=1 if solver == "vlm" else None).CL / np.sin(ALPHA) for n in (10, 40, 160)]
+            options = {"n_chord": 1} if solver == "vlm" else {"section_point": "auto"}
+            cl[solver] = [run(w, solver, n=n, **options).CL / np.sin(ALPHA) for n in (10, 40, 160)]
         if sweep == 0.0:
             base = {k: v[-1] for k, v in cl.items()}
         ratio = cl["vlm"][-1] / base["vlm"]
@@ -211,8 +235,10 @@ def case_sweep() -> str:
          "Rectangular wing of aspect ratio 5, sweep at the leading edge = sweep of the quarter-chord line. "
          "CL_alpha with 10 / 40 / 160 panels per semi-span (VLM with one chordwise panel).", "",
          table(["sweep [deg]", "VLM CL_alpha", "VLM swept/straight", "lifting line CL_alpha", "lifting line change 10 to 160"], rows), "",
-         "The VLM converges. The lifting line does not converge with sweep (the lift falls as panels are "
-         "added); this is the reason the VLM is the default solver.", ""]
+         'The VLM and the corrected lifting line converge with sweep in these cases. With `section_point="auto"`, '
+         "the straight wing uses the quarter chord. Each swept wing in the table uses the Weissinger "
+         "three-quarter-chord point. The two rules give different limits at zero sweep.", "",
+         "<!-- section-point:start -->", "", section_point_step(), "", "<!-- section-point:end -->", ""]
     return "\n".join(s)
 
 
@@ -223,14 +249,16 @@ def case_tapered_straight_le() -> str:
             cla_ref, e_ref = glauert_monoplane(AR, taper)
             ac = tapered(AR, taper, straight_qc=False)
             dl_sweep = np.degrees(np.arctan(abs(0.25 * (taper - 1.0) * 2.0 / (AR * (1.0 + taper))) / 0.5))
-            t = run(ac, "linear", n=40)
+            t = run(ac, "linear", n=40, section_point="auto")
             v = run(ac, "vlm", n=40)
             rows.append([f"{AR:g}", f"{taper:g}", f"{dl_sweep:.1f}",
                          pct(lift_slope(t, 'linear') / cla_ref - 1.0), pct(t.e / e_ref - 1.0), t.trust.rating,
                          pct(lift_slope(v, 'vlm') / cla_ref - 1.0)])
     s = ["## V5. Tapered wings with a straight leading edge (lifting-line limit)", "",
-         "A straight leading edge with taper gives a forward-swept quarter-chord line. Errors against "
-         "the straight-line Glauert solution (40 panels, default spacing):", "",
+         "A straight leading edge with taper gives a forward-swept quarter chord. Its sweep magnitude "
+         'exceeds 1 deg in every row. The `section_point="auto"` rule selects Weissinger points. '
+         "The table gives errors relative to the straight quarter-chord solution of Glauert "
+         "(40 panels per semi-span, default spacing).", "",
          table(["AR", "taper", "quarter-chord sweep [deg]", "lifting line CL_alpha", "lifting line e",
                 "lifting line trust", "VLM CL_alpha (lifting-surface effect)"], rows), ""]
     return "\n".join(s)
@@ -250,7 +278,7 @@ def case_convergence() -> str:
             rows.append([solver, spacing, " / ".join(f"{c:.4f}" for c, _ in vals),
                          " / ".join(f"{e:.4f}" for _, e in vals), f"{np.linalg.cond(A):.1e}"])
     s = ["## V6. Mesh convergence and conditioning", "",
-         "Rectangular wing, aspect ratio 8, alpha = 2 deg; 10 / 20 / 40 / 80 / 160 panels per semi-span. "
+         f"Rectangular wing, aspect ratio 8, alpha = {np.degrees(ALPHA):g} deg; 10 / 20 / 40 / 80 / 160 panels per semi-span. "
          "The condition number is for 160 panels. (The previous solver had condition numbers up to 1e16 "
          "here, from trailing legs that left the bound vortex along the free stream.)", "",
          table(["solver", "spacing", "CL_alpha", "e", "cond(A)"], rows), "",
@@ -744,10 +772,13 @@ def case_panel2d_karman_trefftz() -> str:
     rows = []
     for i, a in enumerate(alphas):
         _, cl_ex = karman_trefftz_solution(center, tau, n_points=201, alpha_deg=a)
-        e_cl = res.Cl[i] / cl_ex - 1.0
-        e_p = res.Cl_pressure[i] / res.Cl[i] - 1.0
-        rows.append([f"{a:g}", f"{cl_ex:.5f}", f"{res.Cl[i]:.5f}", pct(e_cl), verdict(abs(e_cl) < 1e-3),
-                     pct(e_p), verdict(abs(e_p) < 1e-2)])
+        pressure, circulation = res.Cl_pressure[i], res.Cl_circulation[i]
+        e_p = pressure / cl_ex - 1.0
+        e_c = circulation / cl_ex - 1.0
+        e_ratio = pressure / circulation - 1.0
+        rows.append([f"{a:g}", f"{cl_ex:.5f}", f"{pressure:.5f}", pct(e_p), verdict(abs(e_p) < 1e-3),
+                     f"{circulation:.5f}", pct(e_c), verdict(abs(e_c) < 1e-3),
+                     pct(e_ratio), verdict(abs(e_ratio) < 1e-2)])
     rows_cp = []
     errs = []
     levels = (100, 200, 400)
@@ -768,14 +799,16 @@ def case_panel2d_karman_trefftz() -> str:
          "Aerodynamics, 4th ed., 1958; Katz and Plotkin, Low-Speed Aerodynamics, 2nd ed., 2001, section "
          "6.6). Evaluation in `ventorum.reference.karman_trefftz`.", "",
          "Circle center (-0.07, 0.04), trailing-edge angle tau = 10 deg, inviscid 2D panel solver "
-         "(`ventorum.panel2d.solver.solve_inviscid`) on the exact section nodes. Cl_pressure is the lift "
-         "from the integrated surface pressure. Limits: Cl within 0.1 % of exact, Cl_pressure within 1 % "
-         "of Cl.", "",
-         table(["alpha [deg]", "Cl exact", "Cl (200 panels)", "error", "check", "Cl_pressure vs Cl",
-                "check"], rows), "",
+         "(`ventorum.panel2d.solver.solve_inviscid`) on the exact section nodes with 200 panels. "
+         "Cl_pressure comes from the surface pressure integral. Cl_circulation comes from the total "
+         "circulation. Each lift must be within 0.1 % of the exact lift. The ratio of pressure lift "
+         "to circulation lift must be within 1 % of unity.", "",
+         table(["alpha [deg]", "Cl exact", "Cl_pressure", "pressure error", "check", "Cl_circulation",
+                "circulation error", "check", "Cl_pressure / Cl_circulation - 1", "check"], rows), "",
          "Largest Cp error at the nodes, alpha = 4 deg, all nodes except the trailing-edge node. At a sharp "
          "trailing edge of angle tau the exact speed is zero, but it rises as r^(tau / (2 pi - tau)) with "
-         "the distance r from the edge, so no node value converges to it. The order is the observed order "
+         "the distance r from the edge, so the node values next to the edge converge to it far too slowly for "
+         "these meshes (the exponent is small). The order is the observed order "
          "against the panel count. Limits: error below 0.03 at 200 panels; order at least 1 on each "
          "refinement step.", "",
          table(["panels", "largest Cp error", "check", "order", "order check"], rows_cp), ""]

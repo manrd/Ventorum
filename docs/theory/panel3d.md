@@ -4,6 +4,25 @@ This document describes the theory, boundary conditions, wake model, unit-onset 
 
 ## Overview
 
+Section coordinates must use counterclockwise Selig order and unit chord,
+with the leading-edge reference at (0, 0) and the trailing-edge midpoint
+at (1, 0). Clockwise sections raise
+`InputError` before the panel mesh is built. A half aircraft mesh requires
+every surface to be symmetric; a one-sided surface raises `InputError`.
+
+The reported strip induced angle is the local geometric angle minus the
+effective angle. The geometric angle uses the strip chord direction and
+normal. With body rates it uses the onset at the strip three-quarter chord,
+as the lattice strip output does. Incidence and twist are included.
+
+The strip span axis is the unit vector along the cross product of the
+strip normal and the chord direction. The section lift on a fin or an
+inclined strip is the pressure force in the section plane normal to the
+quarter-chord onset (Katz and Plotkin, 2001). The strip pitch moment is
+the moment about the span axis through the quarter chord. The stall
+check uses this section lift coefficient and its effective angle.
+Strips whose span axis is +y keep the aircraft lift direction. A swept wing with twist or incidence has slightly tilted span axes, so its strips use the strip frame; the effect is small (about 0.5 % at the tip without body rates).
+
 Ventorum-3DP solves the steady, incompressible, inviscid potential flow around arbitrary three-dimensional lifting configurations and non-lifting bodies. The method discretizes the surface into planar quadrilateral and triangular panels. Each body panel carries a constant source distribution of strength $\sigma$ and a constant doublet distribution of strength $\mu$.
 
 The total velocity potential $\Phi$ in the fluid is the sum of the onset potential $\Phi_{\infty}$ and the perturbation potential $\phi$:
@@ -63,6 +82,12 @@ The source strengths are known directly from the onset flow and surface geometry
 
 Each lifting surface sheds a flat vortex sheet from its trailing edge. The wake is discretized into strips of quadrilateral panels, one strip per trailing-edge panel pair. Each strip contains $n_{\text{wake}}$ panels ($n_{\text{wake}} = 1$ by default). The default wake length is 50 times the largest streamwise chord of the mesh: the largest x extent of a section, where a section is the set of nodes of one component in the station plane of a trailing-edge node (`ventorum.panel3d.wake.largest_streamwise_chord`). A node is in the station plane when its distance from the plane is at most a quarter of the width of the wake strip; this band is a code setting, not from a source. Without wake edges, or when no section is found, the chord is the x extent of the mesh. The option `wake_length` sets another length in m.
 
+The aircraft solver checks the resolved length against the automatic
+span of the main surface. A user reference span does not change the
+check. Below two spans the solver adds a trust note without a penalty.
+Below half a span it raises `InputError`. These are method limits for
+the finite wake. A short wake can reduce lift and induced drag.
+
 In free air the wake follows the body $+x$ axis. It does not rotate with angle of attack $\alpha$ or sideslip angle $\beta$, so the aerodynamic influence matrix does not depend on the flight condition and one factorization serves a whole sweep. The free-air wake does not turn with the free stream, so the Trefftz plane is normal to the body $x$ axis. The far-field drag is then the induced force along the body $x$ axis, not along the free stream. Its relative difference to the drag of a wake along the free stream is of order $\sin^2 \alpha$ (an estimate, not a measured value: about 1 % of $C_{D_i}$ at $\alpha = 6$ deg and 7 % at 15 deg). The solver has no option for a free-stream wake in free air.
 
 In ground effect the wake follows the free stream, parallel to the ground (owner decision). The matrix depends on the attitude in ground effect anyway (see below), so this costs no extra factorization, and no wake panel goes below the ground plane: every wake panel keeps the height of its trailing edge. With an explicit ground plane that is not parallel to the free stream, the wake follows the projection of the free stream on the ground plane. The solver checks that the body and the wake stay above the ground. Far from the ground the image solve therefore tends to a free-air solve with a free-stream wake, not to the body-axis free-air solve; the difference is the effect of the wake direction.
@@ -91,7 +116,9 @@ $$\mathbf{A} \boldsymbol{\mu} = -\mathbf{B} \boldsymbol{\sigma}$$
 
 ### Pressure Kutta Condition
 
-The Morino condition leaves a pressure jump at a thick trailing edge. The pressure Kutta condition removes it by adjusting the wake strip strengths. The option `kutta="pressure"` in `PanelSolver` selects it. The default `kutta="morino"` keeps the linear result.
+The Morino condition can leave a pressure jump at a thick trailing edge. The option `kutta="pressure"` in `PanelSolver` adjusts the wake strip strengths to give equal pressure for the edge-reconstructed trailing-edge velocity at a common edge. The default `kutta="morino"` keeps the linear result.
+
+The mesh sets the formulation for all flight conditions. If any shedding pair has separate corners, as on a solid base (`trailing_edge="base"`), the solver uses independent panel gradients on the entire mesh. The wake correction and the pressure test still apply. The two reported jumps then measure the same quantity. Use a solid base only for comparisons. The two corner flows are singular under refinement. See [Section resampling](#section-resampling).
 
 The unknowns are the wake strip strength corrections $\delta_s$. The residual at each trailing-edge panel pair is the pressure jump:
 
@@ -109,13 +136,146 @@ where $\mathbf{D}_{:, t}$ sums the wake doublet influences of strip $t$ (and of 
 
 $$J_{s, t} = \frac{2 \left( \mathbf{V}_{\text{upper}(s)} \cdot \mathbf{g}_{t, \text{upper}(s)} - \mathbf{V}_{\text{lower}(s)} \cdot \mathbf{g}_{t, \text{lower}(s)} \right)}{V_{\infty}^2}$$
 
-The surface gradient is a sparse linear operator (see below), so all columns $\mathbf{g}_t$ come from one sparse product. The solver takes at most 20 Newton steps with backtracking (at most five halvings of the step) and stops when $\max |R_s| < 10^{-6}$. The result reports the step count and the final residual. Non-convergence gives a `RuntimeWarning` and a trust note in the result, not an exception. Broyden rank updates are allowed after the first exact Jacobian; the present code recomputes the exact Jacobian at each step.
+One sparse product gives the ordinary gradient of all sensitivity columns. At a common edge the fit below gives the $\mathbf{g}_t$ used in the Jacobian. The solver uses the iterative pressure condition of Kinnas and Hsin (1992). It computes the exact Jacobian at each step. The inviscid solver allows 20 Newton steps. The ordinary panel iteration tries up to five halvings before it takes the full step. The common-edge iteration allows ten halvings and accepts only a decrease in $\max |R_s|$. The convergence test is $\max |R_s| < 10^{-6}$. Within the same budget the common-edge iteration can reduce the residual further to below $10^{-10}$ to resolve small differences in the wake response. It keeps a closed root if no further step improves it.
+
+(pressure-closure-at-a-wing-tip)=
+
+#### Pressure closure at a wing tip
+
+The crossflow can be large near the end of the trailing edge. Chouliaras, Kaklis, Kostas, Ginnis and Politis (2021) discuss the tip singularity. The reference to section 4.2 has not been verified. The pressure jump contains the difference of two squared crossflow speeds. The two independent panel gradients can give a stationary pressure residual away from zero. A smaller Newton step alone cannot remove this error. Ground images and the change in wake direction can move a strip into this regime.
+
+At a common edge the solver starts at Morino and uses an auxiliary edge potential following Neil Bose (1994). The three-dimensional extension and the choice of side below are Ventorum's own. The construction retains the velocity along the edge on each side and solves the full nonlinear pressure condition.
+
+Let $\mathbf r_i$ point from panel centroid $i$ to the common edge midpoint [m]. The linear estimate of the doublet there is $\mu_i+\mathbf r_i\cdot\mathbf g_i$, where $\mathbf g_i=\nabla_s\mu_i$ [m/s]. The wake strength is $\mu_u-\mu_l+\delta_s$ [m$^2$/s]. Thus the missing jump in the edge estimates is
+
+$$e_s=\delta_s-\mathbf r_u\cdot\mathbf g_u+\mathbf r_l\cdot\mathbf g_l.$$
+
+Let $\mathbf t_i$ be the unit vector in the panel plane, perpendicular to the edge and towards it. Select one panel $i$ of the pair and use
+
+$$\mathbf g_i^*=\mathbf g_i+\epsilon_i\,\mathbf t_i\,\frac{e_s}{\mathbf t_i\cdot\mathbf r_i},
+\qquad \epsilon_u=+1,\quad \epsilon_l=-1.$$
+
+The edge estimates now differ by exactly the wake strength. To select the panel, set the transverse speed to zero in Bernoulli's equation on each side at Morino. This gives the largest attainable $C_p$ for each fixed along-edge speed. Adjust the side with the larger maximum. It can match the other pressure with a real transverse speed at the initial state. Keep this choice fixed during Newton iteration. For Jacobian column $t$, apply the same formula to the gradients of $\mathbf z_t$ with $\partial\delta_s/\partial\delta_t$ equal to the identity matrix entry. The viscous strip coupling applies the same fit to the gradients of its incidence columns, with zero direct wake correction. It then adds the tangential onset change. The returned velocities, pressures and integrated loads use the fit.
+
+(choice-of-the-outflow-root)=
+
+#### Choice of the outflow root
+
+Let $u=\mathbf V_i\cdot\mathbf t_i$ [m/s] on the selected side and let $a$ [m$^2$/s$^2$] be the squared transverse speed required for equal pressure. Bernoulli's equation gives
+
+$$R_s=\epsilon_i(a-u^2)/V_\infty^2,\qquad
+a=u^2+\epsilon_i V_\infty^2 R_s.$$
+
+The second expression includes the other velocity components and the body-rate term through $R_s$. For $a>0$ the pressure equation admits both signs of $u$. With $a$ fixed the Newton correction $(a-u^2)/(2u)$ exceeds the current positive speed when $a>3u^2$. Near zero the pressure derivative can vanish or change sign as the opposite velocity changes.
+
+Ventorum uses the outgoing root for the Newton row when $a>0$ and either $u\leq 0$ or $a>3u^2$. For any wake or incidence unknown $x$ the dimensionless row and its derivative are
+
+$$F_s=\frac{\sqrt a-u}{V_\infty},\qquad
+\partial_x F_s=\frac{1}{V_\infty}\left(
+\frac{2u\,\partial_x u + \epsilon_i V_\infty^2\,\partial_x R_s}{2\sqrt a}
+-\partial_x u\right).$$
+
+The other rows keep the pressure equation. This includes $a\leq 0$, where the positive root has no finite real derivative. The fit and its selected side stay fixed. Both the inviscid and viscous line searches and convergence tests use the actual pressure jump.
+
+The result gives the maximum absolute jump with this fit in `kutta_residual`. The solver also evaluates the ordinary panel gradients at the corrected doublets. Their maximum absolute pressure jump is `kutta_panel_residual`. It can remain large. The trust note gives this value and recommends a mesh check.
+
+The outflow test checks $\mathbf V_i\cdot\mathbf t_i>0$ on both sides of each full-wake strip. The opposite side can still have reverse flow. A closed root with reverse flow or stagnation keeps its loads. The trust warning lists the affected zero-based strip indices in `reverse_flow_strips`. The rating falls one level unless it is already UNRELIABLE. If the pressure equation does not close, the solver refuses the condition. Failure on a mesh does not prove that the continuous problem has no solution.
 
 With symmetry folding the residual uses the strips of the full wake:
 * Symmetric condition on a half mesh: one correction per right strip, which also applies to its mirror strip; the sensitivities come from the symmetric system.
 * Asymmetric condition (sideslip, roll rate, yaw rate) on a half mesh: one correction per strip of the full wake. A correction on one side is half a symmetric and half an antisymmetric correction, so its sensitivity is $\frac{1}{2}(\mathbf{z}^{\text{sym}}_t \pm \mathbf{z}^{\text{asym}}_t)$ on the two halves. The symmetric and the antisymmetric factorizations are reused; no new factorization is needed.
 
 The Trefftz drag of a pressure Kutta result uses the corrected wake strengths $\mu_w = \mu_{\text{upper}} - \mu_{\text{lower}} + \delta_s$.
+
+### Section resampling
+
+The section coordinates specify a unit chord. The mesh builder splits the outline at its minimum $x$.
+It keeps the given reference frame and the two trailing-edge points. The upper and lower sides have independent fits.
+At a rounded nose, the ordinate varies approximately as the square root of the distance aft of the nose.
+Linear interpolation in $x$ replaces this part of the section by a wedge.
+
+Ventorum uses the magnitude of the square-root coordinate of
+[Heletkanycz, Coder and Thurman (2025), equation 10](https://ntrs.nasa.gov/citations/20250003963)
+on each rounded side, $t=\sqrt{x-x_{\min}}$ in chord units.
+It predicts the first interior ordinate from the nose and the next interior point.
+It uses $t$ only if a line in $t$ predicts that ordinate more closely than a line in $x$.
+The first one or two turns of a wedge can also satisfy this test.
+If two successive segments just after either turn have the same slope in $x$ to within $10^{-12}$,
+the builder uses $x$ to keep the straight face and the finite nose slope.
+This local test cannot always distinguish an intentional corner from a poorly sampled curve.
+With fewer than four points on a side, it keeps the segments on that side.
+For a vertical edge or a reversal in $x$ on a side, that side keeps the previous polygon interpolation.
+The other side keeps its fit.
+
+On each smooth run a cubic spline gives the knot derivatives.
+The Hermite fit limits each derivative to the interval between zero and three times each adjacent secant slope.
+This is a sufficient monotonicity condition from
+[Fritsch and Carlson (1980)](https://doi.org/10.1137/0717021).
+Thus the ordinate stays between its two input values.
+The builder splits the fit where an absolute second divided difference exceeds each neighbour by a factor of four.
+It also splits at two adjacent knots if both differences exceed the two outside neighbours by this factor.
+At either end it compares with the one available neighbour.
+At a rounded nose it keeps the first interior knot smooth.
+On a cambered section the sampled minimum can shift the origin of $t$ and give a large first difference.
+A cut also needs a change of the secant slope $dy/dx$ above $10^{-2}$ at the knot.
+Near an inflection of a smooth side the neighbours are almost straight, and a small turn can pass the ratio test.
+These geometric tests are Ventorum choices.
+The control builder inserts the hinge before deflection and keeps its corner.
+The trailing-edge closure follows resampling.
+
+### Chordwise resolution of a rounded nose
+
+Flat panels need closer spacing where the surface turns rapidly.
+See [J. L. Hess (1990)](https://doi.org/10.1146/annurev.fl.22.010190.001351) for a review of panel methods.
+[B. Maskew (1987), NASA CR-4023, figure 22](https://ntrs.nasa.gov/api/citations/19900004884/downloads/19900004884.pdf)
+shows how the local panel density affects pressure near the leading edge of a thin swept wing.
+The full cosine spacing of [J. Katz and A. Plotkin (2001), chapter 11](https://www.cambridge.org/core/books/lowspeed-aerodynamics/077FAF851C4582F1B7593809752C44AE)
+puts node $j$ at $x_j/c=\sin^2(j\pi/(2n))$ for $n$ panels per side.
+
+Let $r=r_{\mathrm{LE}}/c$ be the fitted radius in chord units.
+Ventorum uses the three rows of the swept-root gradient as a guide to the local mesh density.
+For a refinement study, fit **three complete chordwise intervals per side** within one radius.
+This is a Ventorum choice. It puts even the aft end of the third interval inside the radius,
+whereas the gradient uses the midpoint of each root edge and a radius from the mesh.
+The lowest cosine count that gives $x_3/c \le r$ is
+
+$$n_*=\left\lceil\frac{3\pi}{2\arcsin\sqrt{\min(r,1)}}\right\rceil.$$
+
+The trust note uses the largest count from the input sections.
+It omits radii below the fit distance of 0.001 chord because a sharp wedge can give such an estimate.
+It gives the count when it exceeds the default of 40 or when the swept-root offset warning applies.
+The advice depends on the geometry. It stays visible during refinement.
+It changes neither the mesh nor the score for integrated loads.
+
+#### Chordwise refinement at fixed probes
+
+The wing has a chord of 1 m, a semi-span of 2.5 m and 16 cosine strips per semi-span.
+The free stream is 30 m/s at 4 and 10 deg incidence. The sections have 161 input points.
+The calculation uses the Morino condition and the root quarter chord for the moment.
+At the centre of the first strip, interpolate $C_p$ linearly in $\sqrt{x/c}$ between panel centres
+on each side. Use local $x/c$ of 0.001, 0.002, 0.003, 0.005, 0.0075, 0.01, 0.015, 0.02, 0.03, 0.05, 0.075 and 0.1.
+
+All differences use 160 cosine panels per side at the same span resolution as the reference.
+The Cp columns give the RMS difference over both sides, all probes and both incidences.
+The last three columns give the largest absolute changes over the two incidences
+from $n_*$ to 160 panels. Induced drag comes from the Trefftz plane.
+
+| NACA | Sweep (deg) | $r$ | $n_*$ | Cp at 40 | Cp at $n_*$ | Cp at 128 | $\Delta C_L$ | $\Delta C_m$ | $\Delta C_{Di}$ |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 0006 | 0 | 0.00386 | 76 | 0.3266 | 0.0730 | 0.0124 | 0.001937 | 0.000674 | 0.000202 |
+| 0006 | 45 | 0.00386 | 76 | 0.1002 | 0.0808 | 0.0509 | 0.001877 | 0.002670 | 0.000172 |
+| 0009 | 0 | 0.00869 | 51 | 0.1769 | 0.1108 | 0.0040 | 0.004383 | 0.001403 | 0.000462 |
+| 0009 | 45 | 0.00869 | 51 | 0.0675 | 0.0697 | 0.0314 | 0.004365 | 0.006242 | 0.000412 |
+| 0012 | 0 | 0.01544 | 38 | 0.1237 | 0.1352 | 0.0030 | 0.007563 | 0.002263 | 0.000802 |
+| 0012 | 45 | 0.01544 | 38 | 0.0333 | 0.0357 | 0.0066 | 0.007671 | 0.010955 | 0.000742 |
+| 2412 | 0 | 0.01624 | 37 | 0.0943 | 0.1080 | 0.0352 | 0.011509 | 0.003602 | 0.001526 |
+| 2412 | 45 | 0.01624 | 37 | 0.0641 | 0.0660 | 0.0189 | 0.011166 | 0.016193 | 0.001335 |
+
+The reference still has discretization error. The geometric count starts a convergence check.
+For example, the swept NACA 0009 has a slightly larger pressure difference at the recommended
+count than at the default. Further refinement reduces that difference.
+On a swept wing, check the root strip width separately. A change in chordwise count can move
+a fixed probe between rows with different gradient reconstructions.
 
 ### Finite (blunt) Trailing Edge
 
@@ -180,7 +340,7 @@ $$\mathbf{v}_{\text{pert}, t} = -\nabla_s \mu$$
 The surface gradient is a sparse linear operator $\mathbf{G}$ built once per mesh (`build_surface_gradient_operator`), so $\nabla_s \mu = \mathbf{G} \boldsymbol{\mu}$ for any doublet vector.
 
 1. Node groups. At each corner node $v$ of panel $i$, the group is the set of panels around $v$ that panel $i$ reaches through edges at $v$ that are not cut. Wake shedding edges are cut, so the gradient never differentiates across the doublet jump of the wake. Sharp edges are cut too: in a mesh with panel kinds (surface, tip, base, side), an edge between panels of different kinds; in a mesh with one kind, an edge where the panel normals differ by more than 45 deg (a method choice). The flat tip caps, the trailing-edge base panels and the control side closures meet the surface at about 90 deg, and a doublet value across such an edge does not belong to the tangent plane of the panel. The folds between surface panels stay connected, because a coarse leading edge can fold by more than 90 deg on a smooth surface. At a node of a wake edge, the group of a trailing-edge panel also excludes the panels on the other side of the wake.
-2. Interior panels (every corner group closes around its node). The node value is the value at the node of the least-squares linear fit $\mu_j \approx a + \mathbf{b} \cdot \mathbf{d}_{j, t}$ of the group values (least-squares reconstruction, Blazek, 2015, chapter 5), with $\mathbf{d}_{j, t}$ the displacement from the node to the centroid of panel $j$ projected on the node tangent plane (normal: the normalized sum of the group normals). The node weights are the first row of the pseudo-inverse of $[1, \mathbf{d}_{j, t} / L]$, with $L$ the root-mean-square length of the projected displacements and the singular-value threshold $10^{-5}$. They sum to 1, and they give the exact node value of every field that is linear in the node tangent plane, on any mesh: also at nodes with three panels, planform kinks and cosine end strips, where the inverse-distance mean (Shepard, 1968; weight $1/d$) is not exact because the weighted centroids do not average to the node. A group whose fit has rank below 3 (fewer than three panels, or collinear centroids) or a weight larger than 2 in magnitude (a method choice) keeps the inverse-distance weights. The Green-Gauss theorem on the panel polygon (Blazek, 2015, chapter 5) then gives
+2. Interior panels (every corner group closes around its node). The node value is the value at the node of the least-squares linear fit $\mu_j \approx a + \mathbf{b} \cdot \mathbf{d}_{j, t}$ of the group values (least-squares reconstruction, Blazek, 2015, chapter 5), with $\mathbf{d}_{j, t}$ the displacement from the node to the centroid of panel $j$ projected on the node tangent plane (normal: the normalized sum of the group normals). The node weights are the first row of the pseudo-inverse of $[1, \mathbf{d}_{j, t} / L]$, with $L$ the root-mean-square length of the projected displacements and the singular-value threshold $10^{-5}$. They sum to 1, and they give the exact node value of every field that is linear in the node tangent plane, on any mesh: also at nodes with three panels, planform kinks and cosine end strips, where the inverse-distance mean (Shepard, 1968; weight $1/d$) is not exact because the weighted centroids do not average to the node. Only a fit of rank below 3 (too few panels or collinear centroids) needs the inverse-distance mean. A full-rank fit can have large weights at a swept root. The nose rule below changes complete panel gradients and leaves these shared node values intact. The Green-Gauss theorem on the panel polygon (Blazek, 2015, chapter 5) then gives
 
 $$\nabla_s \mu_i = \frac{1}{A_i} \sum_{e = (a, b)} \frac{\mu_a + \mu_b}{2} \, (\mathbf{p}_b - \mathbf{p}_a) \times \hat{\mathbf{n}}_i.$$
 
@@ -188,6 +348,13 @@ With exact node values the theorem is exact for a linear field on a planar panel
 3. Border panels (a corner group is open: a wake edge, a sharp edge or a mesh border). A node mean would sit about half a panel away from the node, and a node mean is blind to a spanwise saw-tooth of the trailing-edge doublets, which the pressure Kutta iteration must see. These panels use the least-squares fit over the panels that share an edge that is not cut, in the tangent plane and anchored at the panel value:
 
 $$\Delta \mathbf{r}_{ij, t} \cdot \nabla_s \mu_i \approx \mu_j - \mu_i, \qquad \Delta \mathbf{r}_{ij, t} = \Delta \mathbf{r}_{ij} - (\Delta \mathbf{r}_{ij} \cdot \hat{\mathbf{n}}_i) \hat{\mathbf{n}}_i.$$
+
+For each panel of a trailing-edge pair, divide both sides of each
+equation by $\lVert\Delta \mathbf{r}_{ij,t}\rVert$ (inverse-distance
+weighting, Blazek, 2015, chapter 5). A zero displacement gives no
+direction. At a root kink the spanwise neighbours can be much farther
+away than the next chordwise panel. This weighting keeps the short
+chordwise difference in the fit. Other borders keep the unweighted fit.
 
 The minimum-norm solution keeps the gradient in the panel plane; displacement directions below $10^{-5}$ of the largest are treated as round-off (a row of collinear centroids gives the gradient along the row only). A flat tip cap panel (kind "tip") always keeps only the leading singular direction of its stencil, with no threshold, so its gradient is along its row of neighbours. The cut edges leave a cap panel with its two chordwise cap neighbours only. On a symmetric section their centroids lie on the chord line, and the threshold already gives this result. On a cambered section the centroids follow the camber line, and the second singular value is $10^{-4}$ to $10^{-1}$ of the first. A fit in that weak direction multiplies the round-off of the doublet values, and it gave cap pressures of order $10^3$. A fixed threshold cannot remove it: the stencils of the trailing-edge surface panels have ratios down to about $7 \times 10^{-3}$ on a fine cosine spacing.
 
@@ -198,6 +365,105 @@ The total surface velocity on panel $i$ is:
 $$\mathbf{V}_{\text{surf}, i} = \mathbf{V}_{\text{onset}, t}(\mathbf{c}_i) - \nabla_s \mu_i$$
 
 where $\mathbf{V}_{\text{onset}, t} = \mathbf{V}_{\text{onset}} - (\mathbf{V}_{\text{onset}} \cdot \hat{\mathbf{n}}_i) \hat{\mathbf{n}}_i$.
+
+### Directional gradient at a swept root
+
+At a swept root the panel centres on both sides of the symmetry plane can lie aft of a corner.
+Extrapolation to that corner can give a false suction peak on a short nose panel.
+Let $\Delta x_{\mathrm{LE}}$ be the change of the leading-edge $x$ across the root strip,
+and $r_{\mathrm{LE}}$ the dimensional nose radius of the root section.
+The half thickness of the fitted section at $\delta x = 10^{-3}$ chord
+aft of the nose is approximately $\sqrt{2 r_{\mathrm{LE}} \delta x}$ (`section_nose_radius`).
+For NACA 4-digit sections the estimate is within 4 % of $1.1019\,t^2$ (Abbott and von Doenhoff, 1959, section 6.4).
+A sharp nose gives a small radius.
+
+The gradient operator follows the root contour from one trailing-edge panel to the other.
+The two sides have equal panel counts, so the middle node is the nose even on a rotated section.
+The operator estimates $r_{\mathrm{LE}}$ from this mesh contour in the local chord frame.
+The rule applies to rows 0, 1 and 2 of the two strips next to the symmetry plane.
+The midpoint of the root edge must lie within one radius aft of the nose.
+An open corner, a cut edge or an incomplete set of surface quadrilaterals keeps the original gradient.
+For a resolved row let $R=|\Delta x_{\mathrm{LE}}|/(2 r_{\mathrm{LE}})$.
+Blend the Green-Gauss row $G_i$ and the directional row $H_i$ before the velocity calculation.
+
+$$w=\operatorname{clip}\left(\frac{R-0.7}{0.2},0,1\right),\qquad
+\nabla_s\mu_i=[(1-w)G_i+wH_i]\boldsymbol{\mu}.$$
+
+The weight depends only on geometry. The gradient stays linear in the doublets.
+At fixed row eligibility the operator varies continuously with the sweep offset.
+The row limits and the ramp are Ventorum choices.
+
+To form $H_i$, follow the two panel medians
+([B. Maskew, 1987, NASA CR-4023](https://ntrs.nasa.gov/api/citations/19900004884/downloads/19900004884.pdf#page=62),
+sections 3.1.2 and 3.4). Measure the distance between centres through the shared edge midpoint.
+This follows the surface around the nose and across the sweep kink.
+For inboard and outboard distances $a,b$ and doublets $\mu_-,\mu_+$, equation (48) gives the span derivative
+
+$$D_v = \frac{b(\mu_i-\mu_-)/a + a(\mu_+-\mu_i)/b}{a+b}.$$
+
+Use the actual doublet of the opposite half for $\mu_-$. This retains the odd part in sideslip and roll.
+In the chord direction use the two neighbours on each side of the panel, all in the same strip.
+Fit a least-squares quadratic, as in [P. A. Gorry (1991)](https://doi.org/10.1021/ac00005a031).
+Ventorum uses five signed arc positions $s$ from the panel centre to reduce sensitivity to individual doublet errors.
+For $A+B s+C s^2$ the chord derivative is $D_u=B$.
+
+Maskew resolves the derivatives into tangential components in equation (49).
+In Ventorum's normalisation, let $U$ have the two unit median vectors as rows.
+The minimum-norm solution $H_i\boldsymbol{\mu}=U^+ (D_u,D_v)^\mathsf{T}$
+gives the tangent-plane gradient even when the medians are oblique.
+The CPU and GPU use the same sparse operator for both Kutta conditions.
+The wake strengths and the Trefftz drag do not change.
+
+The ramp limits come from a comparison with a fine-mesh reference.
+The wings are rectangular, AR 5, with NACA 0006, 0012 and 2412 sections, 30 and 45 deg sweep,
+and 4 and 10 deg angle of attack. The coarse meshes have 6 to 66 uniform strips
+or 8 to 22 cosine strips per half-span, and 36, 40 or 72 panels per side of the section (93 meshes).
+For each case the reference uses only the solved doublets of a cosine mesh with 60 strips
+and 112 panels per side. Cubic splines in span (on the positive half only) and in the signed cosine
+angle around the section give the two surface derivatives. Bernoulli's equation then gives $C_p$.
+Each coarse panel of rows 0, 1 and 2 is compared with the reference at its own centre:
+the same span fraction, the same local $x/c$ and the same side.
+A read point at one fixed span fraction for all meshes is not correct, because the root pressure
+changes strongly with the span fraction near the apex.
+From the 48 by 80 to the 60 by 112 mesh the reference changes by at most 0.04 (NACA 0012),
+0.05 (NACA 2412) and 0.20 (NACA 0006) at the sample points.
+
+The table gives the mean of the root-mean-square $C_p$ error of the six panels of each case
+(the six panels of one mesh at one incidence have equal weight), for bands of $R$.
+The last column gives the number of cases where Green-Gauss alone is more accurate.
+
+| $R$ | Cases | Green-Gauss | Directional | Ramp 0.7 to 0.9 | Green-Gauss better |
+| --- | --- | --- | --- | --- | --- |
+| below 0.7 | 12 | 0.085 | 0.114 | 0.085 | 12 |
+| 0.7 to 0.9 | 12 | 0.130 | 0.106 | 0.104 | 4 |
+| 0.9 to 2 | 42 | 0.218 | 0.106 | 0.106 | 11 |
+| 2 to 5 | 48 | 0.543 | 0.137 | 0.137 | 0 |
+| above 5 | 72 | 35.716 | 0.765 | 0.765 | 0 |
+
+Over all 186 cases the mean error is 14.029 with Green-Gauss alone, 0.369 with the directional
+fit alone, 0.501 with the earlier ramp from 4.3 to 5.4 radii and 0.367 with the ramp from 0.7 to 0.9.
+A search on a grid of 0.05 radius gives the lowest mean, 0.367, for limits near 0.75 and 0.8.
+For NACA 0012 and 2412 alone the best start is 0.7 and the best end is 0.75 to 0.85.
+Ventorum uses 0.7 and 0.9: a finite width keeps the operator continuous in the sweep offset.
+Where Green-Gauss is better above $R = 0.9$, it is better by at most 0.03, all at 45 deg sweep and mostly at 4 deg.
+With cosine span spacing and 16 or more strips, NACA 0012 and 2412 at 30 deg sweep give $R$ below 0.5,
+so these results do not change. At 45 deg the 16-strip cosine mesh gives $R$ from 0.70 to 0.78 for these two sections.
+The thin NACA 0006 nose gives $R$ from 0.95 to 3.1 on the same cosine meshes.
+The large errors above $R = 5$ come from NACA 0006: 36 chord panels do not resolve its nose
+radius of 0.004 chord, and both methods have errors of order 1 there.
+These limits are tested only for these three sections, the two incidences and rows 0 to 2.
+The script that produces the numbers is kept with the evidence of this change.
+
+For the odd field $\mu=y$ with unit slope, the exact gradient is
+$\mathbf{e}_y-n_y\mathbf{n}$. The full directional rows give it to round-off.
+Inside the ramp the blend gives an error between that of Green-Gauss and zero.
+
+The trust check estimates the radius from the input section, which can differ slightly from the mesh fit.
+It warns whenever the half-strip offset exceeds five input nose radii, also with the directional fit.
+This warning is about the rows aft of rows 0 to 2. There the gradient stays Green-Gauss,
+and a wide root strip can still give large local pressure errors. The trust score covers integrated loads.
+Compare pressure at fixed local $x/c$ and span fraction on the same side of the wing.
+Use a narrower root strip, for example the default cosine span spacing.
 
 ### Pressure Coefficient
 
@@ -251,7 +517,7 @@ Near-field pressure drag integration on coarse meshes can suffer from numerical 
 
 Each wake strip $s$ carries circulation $\Gamma_s = \mu_{w, s}$. The trailing edge of each strip is projected on the Trefftz plane; its two ends carry 2D point vortices, $+\Gamma_s$ at the end with the larger projection on $\hat{\mathbf{n}}_w \times \hat{\mathbf{d}}$ ($\hat{\mathbf{n}}_w$ the strip normal on the upper side, $\hat{\mathbf{d}}$ the wake direction) and $-\Gamma_s$ at the other end. For a horizontal surface this is the end with the larger $y$. The normal wash $w_{n, s}$ is evaluated at the control-point span fraction of the strip, $\mathbf{q}_s = \mathbf{p}_{l, s} + f_s (\mathbf{p}_{r, s} - \mathbf{p}_{l, s})$ with $f_s = (\eta_{\text{mid}, s} - \eta_{l, s}) / (\eta_{r, s} - \eta_{l, s})$ from the spacing parameter (defaulting to $0.5$ when a mesh carries no spacing metadata, and flipped to $1 - f_s$ when the strip ends reverse). On cosine-family span spacings, this is the midpoint in the angle parameter, not the geometric midpoint of the strip; the two differ most on the clustered tip strips. In ground effect the image vortices (the ends reflected in the ground, with opposite circulation) add their normal wash (method of images), so the induced drag falls near the ground.
 
-The strip ends are merged per trace node before the Biot-Savart sum. Two strip ends at the same position (strips that share a mesh node, or ends that coincide to $10^{-9}$ of the trace extent, `TREFFTZ_NODE_TOLERANCE`) are one node. The node carries one 2D vortex with the sum of the signed strip circulations that end or start there (the net jump $\Gamma_s - \Gamma_{s+1}$ at an interior node), as the trailing legs of a vortex lattice. Strips of different surfaces that do not share a node stay separate. Each node has one core radius $r_{c, v} = 0.01 \, \min l_s$ over the strips adjacent to the node (one strip at a free end), where $l_s$ is the trailing-edge trace length of strip $s$ (`TREFFTZ_CORE_FRACTION`, equal to `CORE_RADIUS_FRACTION`). The image vortices use the same nodes and take the core radius of their source node. The squared distance in the Biot-Savart kernel is $r^2 + r_{c, v}^2$. A core from the adjacent strips, instead of a global mean, keeps the core small next to the narrow tip strips of a fine mesh. The core changes the wash only near a node, where a vortex lies close to an evaluation point.
+The strip ends are merged per trace node before the Biot-Savart sum. Two strip ends at the same position (strips that share a mesh node, or ends that coincide to $10^{-9}$ of the trace extent, `TREFFTZ_NODE_TOLERANCE`) are one node. The node carries one 2D vortex with the sum of the signed strip circulations that end or start there (the net jump $\Gamma_s - \Gamma_{s+1}$ at an interior node), as the trailing legs of a vortex lattice. Strips of different surfaces that do not share a node stay separate. Each node has one core radius $r_{c, v} = 0.01 \, \min l_s$ over the strips adjacent to the node (one strip at a free end), where $l_s$ is the 3D length of the trailing-edge segment of strip $s$ before projection (`TREFFTZ_CORE_FRACTION`, equal to `CORE_RADIUS_FRACTION`). The image vortices use the same nodes and take the core radius of their source node. The squared distance in the Biot-Savart kernel is $r^2 + r_{c, v}^2$. A core from the adjacent strips, instead of a global mean, keeps the core small next to the narrow tip strips of a fine mesh. The core changes the wash only near a node, where a vortex lies close to an evaluation point.
 
 The merge is necessary because two vortices with different cores at one node do not cancel. With one core per strip end, an interior node next to a narrow strip of width $w$ and a wide strip of width $W$ (with $0.01 \, W > w / 2$) carries $+\Gamma$ with a small core and $-\Gamma$ with a large core. At the evaluation point of the narrow strip the difference gives a false wash proportional to the full strip circulation, not to the jump. The mesh builder makes such narrow strips at control-surface edges, and the false wash made the Trefftz drag of a flapped wing change erratically with the spanwise panel count. With the merge, a strip split into two strips of width ratio 0.01 with equal circulation gives the wash of the unsplit strip (`tests/test_panel3d_trefftz_nodes.py`). On equal neighbour strips the merged core is the old core, so the values change only at round-off level.
 
@@ -259,13 +525,12 @@ Reason for the control-point fraction, and its limits. The vortex lattice evalua
 
 Measured spanwise convergence (NACA 0012 sections, $\alpha = 4$ deg, Morino Kutta condition, 16 chordwise panels, default spanwise spacing, 8, 16, 32 and 64 spanwise panels per semi-span; wings of the verification report: the rectangular wing of V13, the swept wing of V4 at 30 deg and the tapered wing of V2 with taper 0.5). The observed order is $p = \log_2((f_n - f_{2n}) / (f_{2n} - f_{4n}))$ of the Trefftz $C_{Di}$, for the pairs 8-16-32 and 16-32-64:
 
-| wing | $C_{Di}$, 8 / 16 / 32 / 64 panels | observed order |
-| --- | --- | --- |
-| rectangular, AR 8 | 0.0051231 / 0.0048252 / 0.0046962 / 0.0046478 | 1.21, 1.41 |
-| swept 30 deg, AR 5 | 0.0057129 / 0.0053103 / 0.0051355 / 0.0050785 | 1.20, 1.62 |
-| tapered 0.5, AR 8 | 0.0051525 / 0.0049087 / 0.0047972 / 0.0047509 | 1.13, 1.27 |
+:::{include} ../_measured.inc
+:start-after: <!-- span-convergence:start -->
+:end-before: <!-- span-convergence:end -->
+:::
 
-The order is between 1 and 2 and rises with the panel count, so the meshes are not yet in a clear asymptotic range. The values come from a study script (not in the repository) that runs `make_solver("panel3d").solve` on these wings.
+The order is between 1 and 2 and rises with the panel count, so the meshes are not yet in a clear asymptotic range. The script `validation/document_numbers.py` runs `make_solver("panel3d").solve` on these wings.
 
 The far-field induced drag and yawing moment use the same evaluation points $\mathbf{q}_s$:
 
@@ -330,7 +595,7 @@ The wake image follows the wake: each wake panel is reflected across the ground 
 
 In ground effect, the relative orientation and distance between the aircraft and the ground depend on the attitude $(\alpha, \beta, \phi)$ and height $h$, and the wake follows the free stream. Consequently, the influence matrix depends on attitude and height. Linear superposition of the six unit onsets remains valid for a fixed attitude and height.
 
-The method `solve_conditions` groups flight conditions by configuration (ground normal, ground offset and wake direction), factorizes the system once per group, and evaluates all conditions within that group. This is the direct ground solve. The default ground solve (`panel_ground_solver="auto"`) uses a Krylov method for CPU configurations with the Morino Kutta condition: the first configuration at each ground offset is factorized as an anchor, and GMRES, preconditioned by the anchor LU, solves the later configurations at that offset without a new factorization. Free air, the GPU backend and the pressure Kutta condition use the direct solve (see the Ventorum-3DP chapter, section *Krylov solve in ground effect*).
+The method `solve_conditions` groups flight conditions by configuration (ground normal, ground offset and wake direction), factorizes the system once per group, and evaluates all conditions within that group. This is the direct ground solve. The default ground solve (`panel_ground_solver="auto"`) uses a Krylov method for CPU configurations with the Morino Kutta condition: the first configuration at each reference-point ground height is factorized as an anchor, and GMRES, preconditioned by the anchor LU, solves the later configurations at that reference-point height without a new factorization. Free air, the GPU backend and the pressure Kutta condition use the direct solve (see the Ventorum-3DP chapter, section *Krylov solve in ground effect*).
 
 Any geometry or wake touching or crossing below the ground plane raises a `GroundStrikeError` (a `ValueError`).
 
@@ -355,6 +620,125 @@ The four-fold images need a configuration that is symmetric about $y = 0$: the g
 ### Assembly of the parity systems
 
 The solver does not keep the separate matrices of the equations above. A pair kernel evaluates each panel and its mirror (or its image) for the same collocation point and writes only the sum $\mathbf{C}_a \pm \mathbf{C}_b$ of the system that is factorized. The source matrices are not kept either: they enter the solution only through the products $-(\mathbf{B}_a \pm \mathbf{B}_b)\,\boldsymbol{\sigma}_{\text{unit}}$ with the source strengths of the unit onsets, so the kernel adds each source influence, times the unit source strengths, directly to the right-hand sides of its collocation point. The solver keeps the free-air parity matrix of the body without the wake ($\mathbf{C}_{\text{self}} \pm \mathbf{C}_m$, or $\mathbf{C}_{\text{self}}$ on a full mesh) for the later configurations. For each system of a configuration it copies this matrix, adds the image parity matrix $\mathbf{C}_g \pm \mathbf{C}_{yg}$ in ground effect, adds the summed wake strip influences of the same parity to the trailing-edge columns, and factorizes the result (on the CPU in place, without a second copy). The mathematical system is the same as with separate matrices; only the order of the floating-point additions changes (for example, the wake strips are added after the parity sum), so the results agree to round-off. The GPU kernels compute in float64 and round the parity matrix to the solve precision in blocks of rows.
+
+### Accuracy at the trailing edge and on the GPU
+
+The last upper and lower panels can be close together. Their doublet
+influences nearly cancel. All panel kernels (the numpy reference, Numba,
+Warp and PyTorch) check for cancellation in the solid angle of van
+Oosterom and Strackee (1983).
+Let $\mathbf v_i$ point from the target to corner $i$ of a triangle,
+with $r_i=\|\mathbf v_i\|$. Each of the four terms of the denominator
+has magnitude at most $r_0 r_1 r_2$. The kernel compares their rounding
+scale $4\epsilon r_0 r_1 r_2$ with $10^{-12}$ times the larger
+absolute argument of the two-argument arctangent. Here $\epsilon$ is
+the machine epsilon of the kernel arithmetic. In float32 the rounding
+scale is always the larger, so a float32 kernel uses the regrouped form
+for each triangle with the sign pattern below.
+
+If the rounding scale is larger and two dot products are negative,
+label their common corner 0 by cyclic permutation. The third dot
+product must be nonnegative. Set $\mathbf u=\mathbf v_0/r_0$. Off
+the panel corners, $r_0>0$. Divide both arguments by $r_0$ to get the
+equivalent denominator
+
+$$
+r_1 r_2 + r_2 \mathbf u\cdot\mathbf v_1
++ r_1 \mathbf u\cdot\mathbf v_2 + \mathbf v_1\cdot\mathbf v_2
+= (\mathbf v_1 + r_1\mathbf u)\cdot(\mathbf v_2 + r_2\mathbf u).
+$$
+
+The right side adds nearly opposite vectors first. It avoids subtraction
+of large products for a target near the centre of a thin panel. The two
+forms are equal in exact arithmetic. This regrouping is our own
+derivation; it is not taken from a published source.
+The on-plane limit is unchanged.
+
+The float32 GPU solve uses one step of mixed-precision iterative refinement
+(Higham, *Accuracy and Stability of Numerical Algorithms*, 2nd ed., 2002,
+chapter 12, and [Carson and Higham, 2018, Algorithm 1.1](https://doi.org/10.1137/17M1140819)).
+For each parity system the solver computes the initial unit doublets
+$X_0$ with a float32 LU factorization. It forms the residual
+$R=b_{64}-A_{64}X_0$ on the device from the original source sums,
+body panels, ground images and wake strips. It solves for a correction
+with the same float32 factors and all columns of $R$ together.
+The solver adds the correction to $X_0$ in float64. It uses this sum
+for the surface gradient because division by a short panel length
+amplifies the rounding error in a doublet difference.
+The pressure Kutta condition solves the same systems for the
+sensitivities to the wake strip strengths. These solves get the same
+refinement step, with the strip influences as right-hand sides.
+
+The device stores the corrected unit doublets in float32. The dispatch
+record gives the relative residual of each of these rounded columns
+against the original float64 system. The correction and the check each
+evaluate the doublet influence in blocks of rows. Neither needs a second
+dense factorization or a stored float64 matrix. For $N$ panels and $K$
+right-hand sides (unit onsets or wake strips), each pass costs $O(N^2)$
+influence evaluations and $O(N^2 K)$ arithmetic operations. The
+$O(N^3)$ work stays in float32.
+One correction does not guarantee convergence for an ill-conditioned
+system. A small residual alone does not bound the pressure error.
+
+#### Round-off in independent float64 solves
+
+The CPU and GPU can round a doublet influence differently near a thin
+trailing edge. The local coordinates and the terms of the solid angle
+enter sums that nearly cancel. A fused multiply-add can change the last
+digits. The source sums also depend on the order of addition.
+The two factorizations can therefore start with slightly different
+matrices and right-hand sides.
+
+Consider one unit onset or one wake strip. Let $A$ include the wake
+columns and let $b$ include the sign of the right-hand side. For a
+reference solution $x$ and a second solution $\hat x$, define
+$r=b-Ax$, $\hat r=\hat b-\hat A\hat x$, $\Delta b=\hat b-b$ and
+$\Delta A=\hat A-A$. Subtraction gives
+
+$$
+A(\hat x-x)=\Delta b-\Delta A\hat x+r-\hat r.
+$$
+
+For a nonsingular matrix, $\|A^{-1}\|_2=1/\sigma_{\min}(A)$.
+Thus the measured perturbations give the following bound
+(Higham, *Accuracy and Stability of Numerical Algorithms*, 2nd ed.,
+2002, chapters 7 and 9).
+
+$$
+\|\hat x-x\|_2 \le
+\frac{\|\Delta b\|_2+\|\Delta A\hat x\|_2+\|r\|_2+\|\hat r\|_2}
+     {\sigma_{\min}(A)}.
+$$
+
+The bound applies to the doublets. On panels without the pressure
+Kutta edge correction, the change in surface velocity is
+$-\mathbf G\,\Delta\boldsymbol\mu$ for the same onset flow.
+A row of $\mathbf G$ divides differences by a local length.
+Short panels can thus amplify the error again. Without body rates,
+the pressure change is $-(\hat{\mathbf V}+\mathbf V)\cdot\Delta\mathbf V/V_\infty^2$.
+
+On the swept wings of `test_wide_root_pressure_solve` (symmetry, pressure
+Kutta condition), the float64 Numba and Warp pressures differ by much more
+than the doublets. The bound above covers the doublet difference. When only
+the body doublet matrix differs between the backends, the pressure
+difference stays the same size. When only the LU factorization and solve
+differ, it is much smaller. The roll damping derivative $C_{l_p}$ of a
+rectangular NACA 0006 wing shows the same behaviour.
+
+The tests in `tests/test_panel3d_float64_parity.py` check each stage to
+$10^{-12}$ relative to the largest entry: the assembly against NumPy, the
+LU factors with the returned pivots against their input matrix, and the
+residuals of the solves. They also require that the bound above stays at
+the round-off scale $n\epsilon\,\kappa_2(A)\,\|x\|_2$ times a fixed factor.
+They also check roll damping with the same doublets on both backends.
+
+The strict $10^{-12}$ pressure comparison remains an expected failure.
+The regression check for pressure and velocity uses
+$n\epsilon\,\kappa_2(A)$, where $n$ is the system size and $\epsilon$
+is the float64 machine epsilon. This scale allows $n\epsilon/2$ for
+each solve and uses $\kappa_2(A)=\|A\|_2/\sigma_{\min}(A)$ for
+amplification. It gives no guarantee for the surface gradient or the
+nonlinear pressure iteration.
 
 ## Root Section of a Symmetric Surface with Dihedral
 
@@ -409,23 +793,23 @@ Ventorum-3DP connects to the solver architecture of Ventorum through the class `
 ### Inputs
 
 The solver takes three standard input objects:
-* `Aircraft`: One or more lifting surfaces. Each surface definition contains wing sections. The optional field `WingSection.shape` specifies the airfoil geometry (NACA designation, point array, or `AirfoilShape`). When `shape` is None, the solver defaults to NACA 0012 and reports a warning in the result notes. The functions `aircraft_to_json` and `aircraft_from_json` serialize and restore this field. The mesh interpolates each section linearly at its chordwise stations (`ventorum.panel3d.mesh._resample_section`), so the section shape is never finer than its points. A NACA designation gives 161 points (80 intervals per side, `ventorum.airfoil.naca.naca`). Thus, with a NACA designation, an `n_chord` above about 80 does not refine the section shape: the section area error of NACA 0012 stops at the value of 80 panels (`test_section_shape_does_not_refine_above_source_points` in `tests/test_panel3d_mesh.py`). For a finer shape, give more points, for example `airfoil("0012").repanel(n_panels=...)`.
+* `Aircraft`: One or more lifting surfaces. Each surface definition contains wing sections. The optional field `WingSection.shape` specifies the airfoil geometry (NACA designation, point array, or `AirfoilShape`). When `shape` is None, the solver defaults to NACA 0012 and reports a warning in the result notes. The functions `aircraft_to_json` and `aircraft_from_json` serialize and restore this field. The mesh fits the section in chord units. See [Section resampling](#section-resampling). A finer mesh resolves the fitted curve. A finer input can still change its curvature.
 * Reference values: `ventorum.solvers.panel3d` passes the reference values of the `Aircraft`. A `PanelSolver` made without `S_ref` uses the area of the panels projected on the x-y plane (the panels that face up). If that area is zero (for example a vertical fin alone), it uses pi/4 times the y extent times the x extent of the mesh, the area of an elliptic planform with that span and root chord. This fallback is a code setting, not from a source.
 * `FlightCondition`: Free-stream velocity $V_{\infty}$, angles $\alpha$ and $\beta$, density $\rho$, optional ground height $h$, bank angle $\phi$, and angular rates $p, q, r$. The solver also accepts a sequence of flight conditions to execute batch evaluations and sweeps. The keyword `ground` (a `GroundPlane`) replaces `condition.h` for all conditions.
-* `SolverSettings`: `n_panels` (spanwise panels per semi-span, as the lattice), `n_chord` (chordwise panels per surface, 40 when None), and the panel fields `panel_kutta` ("morino" or "pressure"), `panel_backend` ("auto", "numpy", "numba" or "gpu"), `panel_wake_length` (m; None gives 50 largest chords), `panel_chord_spacing` ("cosine", the default, or "uniform"), `panel_estimate_mesh_error` (False by default), `panel_scale_root_thickness` (True by default; see the root section above), `panel_ground_solver` ("auto", the default, "direct" or "krylov"; see the ground effect section above) and `panel_cache` (True by default; keeps the mesh, the solver and its factorized systems of the last solves). The other solvers ignore the panel fields.
+* `SolverSettings`: `n_panels` (spanwise panels per semi-span, as the lattice), `n_chord` (chordwise panels per surface, at least 2, 40 when None), and the panel fields `panel_kutta` ("morino" or "pressure"), `panel_backend` ("auto", "numpy", "numba" or "gpu"), `panel_wake_length` (m; None gives 50 largest chords), `panel_chord_spacing` ("cosine", the default, or "uniform"), `panel_estimate_mesh_error` (False by default), `panel_scale_root_thickness` (True by default; see the root section above), `panel_ground_solver` ("auto", the default, "direct" or "krylov"; see the ground effect section above) and `panel_cache` (True by default; keeps the mesh, the solver and its factorized systems of the last solves). The other solvers ignore the panel fields.
 
 Symmetry plane folding and ground images are used automatically when the geometry and the flight conditions allow them (no sideslip, roll or yaw rate, bank, or deflected antisymmetric control).
 
-Backend "auto" follows the device and precision selection of `ventorum.gpu`, as the lattice solvers do: the device setting "cpu" keeps the solve on the CPU, a CPU worker thread stays on the CPU, and otherwise `ventorum.gpu.use_gpu` decides with the work of the dense systems ($N^2$ influence evaluations per configuration, twice in ground effect). The panel method has no cost model of its own yet, so the decision uses the thresholds of the vortex lattice. On the GPU the precision is `ventorum.gpu.get_precision()`; on the CPU the compiled Numba kernels are used (they agree with the numpy reference kernels to round-off), or the numpy reference kernels when Numba is not installed.
+Backend "auto" follows the device and precision selection of `ventorum.gpu`, as the lattice solvers do: the device setting "cpu" keeps the solve on the CPU, a CPU worker thread stays on the CPU, and otherwise `ventorum.gpu.use_gpu` decides with the work of the dense systems ($N^2$ influence evaluations per configuration, twice in ground effect). The panel method uses its own rule: the panel cost model of the machine profile when it has one (the GPU is chosen only when it passes the gain margin of the profile), else a default crossover in the panel count (see `ventorum.gpu`). On the GPU the precision is `ventorum.gpu.get_precision()`; on the CPU the compiled Numba kernels are used (they agree with the numpy reference kernels to round-off), or the numpy reference kernels when Numba is not installed.
 
 ### Results
 
 The solve returns a standard `SolverResult`:
 * `totals`: Integrated aerodynamic coefficients ($C_L, C_D, C_Y, C_l, C_m, C_n$). The reported induced drag $C_{Di}$ comes from the far-field Trefftz plane. The surface force integration provides near-field pressure drag as $C_{Di,\text{nearfield}}$. The near-field pressure drag converges to $C_{Di}$ slowly with the chordwise panel count, most slowly on symmetric sections and in ground effect. Below `PANEL3D_CD_PRESSURE_MIN_N_CHORD` chordwise panels (in `ventorum.core.trust`, with the measured values in its comment) the two drags can differ by more than 5 %, and the trust score gives a note that names the Trefftz $C_{Di}$ as the value to use.
-* `spanwise`: Spanwise distributions on each lifting surface. Sectional coefficients ($C_l, C_{d,\text{pressure}}, C_m$) are computed by strip integration of panel pressure forces at the lattice strip stations. Each panel belongs to the lattice strip whose station planes (normal to the span in the y-z plane) enclose its centroid; a mesh with controls (extra stations at the ends of the side-edge transitions, or side closures) maps every panel once. When the mesh carries the strip index of the mesh builder and its strips are the lattice strips, the map uses it. Strip lift sums to the total aircraft $C_L$.
+* `spanwise`: Spanwise distributions on each lifting surface. Sectional coefficients ($C_l, C_{d,\text{pressure}}, C_m$) are computed by strip integration of panel pressure forces at the lattice strip stations. Each panel belongs to the lattice strip whose station planes (normal to the span in the y-z plane) enclose its centroid; a mesh with controls (extra stations at the ends of the side-edge transitions, or side closures) maps every panel once. When the mesh carries the strip index of the mesh builder and its strips are the lattice strips, the map uses it. The strip lifts sum to aircraft lift when all strip lift directions coincide with the aircraft lift direction.
 * `details["cp"]`: The surface pressure coefficients of the solved mesh panels.
 * `details["panel"]`: The panel options used (Kutta option, chordwise spacing and count, wake length in m, half mesh, root-thickness scaling, and the mesh choices `trailing_edge`, `control_edge` and `fold_guard`).
-* `totals.trust`: The physical validity trust score. For the 3D panel method, the score evaluates the mesh (`ventorum.core.trust.panel3d_mesh_checks`) and the ground clearance (also the rule for chordwise panels longer than the ground gap). The factor `mesh_resolution` gives the discretization error from the difference of the near-field pressure drag and the far-field Trefftz induced drag and from the chordwise panel count `n_chord`, which the solver gives to the trust score: a warning for a probable error above 2 % in CL or 4 % in CDi, a strong warning above 5 % in CL or 10 % in CDi. The factor `mesh_adequacy` gives the panel shape and validity from `check_mesh`: a percentile of the panel aspect ratio and skew, the warp, the closure, and folded (non-convex) panels. A mesh-error study of the method calibrated the thresholds; the [trust score chapter](trust_score.md) (section *3D panel method*) gives the method and the limits. With `panel_estimate_mesh_error`, the notes add the mesh error estimate of the given mesh (see the mesh convergence section of the Ventorum-3DP chapter).
+* `totals.trust`: The physical validity trust score. For the 3D panel method, the score evaluates the mesh (`ventorum.core.trust.panel3d_mesh_checks`) and the ground clearance (also the rule for chordwise panels longer than the ground gap). The factor `mesh_resolution` gives the discretization error from the difference of the near-field pressure drag and the far-field Trefftz induced drag (the chordwise panel count `n_chord` is rated by the calibrated error model, factor `error_model`, see the trust score chapter): a warning for a probable error above 2 % in CL or 4 % in CDi, a strong warning above 5 % in CL or 10 % in CDi. The factor `mesh_adequacy` gives the panel shape and validity from `check_mesh`: a percentile of the panel aspect ratio and skew, the warp, the closure, and folded (non-convex) panels. A mesh-error study of the method calibrated the thresholds; the [trust score chapter](trust_score.md) (section *3D panel method*) gives the method and the limits. With `panel_estimate_mesh_error`, the notes add the mesh error estimate of the given mesh (see the mesh convergence section of the Ventorum-3DP chapter).
 * `details["dispatch"]`: The execution dispatch record: the selected backend, device, arithmetic precision, the reason of the selection, and the counted number of factorizations.
 
 ## Published Sources
@@ -443,3 +827,5 @@ The solve returns a standard `SolverResult`:
 11. Drela, M., 1989, "XFOIL: An analysis and design system for low Reynolds number airfoils", Lecture Notes in Engineering 54, Springer, pp. 1-12 (trailing-edge gap panel of the two-dimensional method).
 12. Jackson, J. D., 1999, "Classical Electrodynamics", 3rd ed., John Wiley & Sons, Section 4.1 (Cartesian multipole expansion of the far-field influence).
 13. Moller, T. and Trumbore, B., 1997, "Fast, minimum storage ray-triangle intersection", Journal of Graphics Tools, Vol. 2, No. 1, pp. 21-28 (segment-triangle test of the self-intersection check).
+14. Bose, N., 1994, [Explicit Kutta condition for an unsteady two-dimensional constant potential panel method](https://doi.org/10.2514/3.12097), AIAA Journal, Vol. 32, No. 5, pp. 1078-1080.
+15. Chouliaras, S. P., Kaklis, P. D., Kostas, K. V., Ginnis, A. I. and Politis, C. G., 2021, [An Isogeometric Boundary Element Method for 3D lifting flows using T-splines](https://doi.org/10.1016/j.cma.2020.113556), Computer Methods in Applied Mechanics and Engineering, Vol. 373, article 113556 (tip singularity, section 4.2 not verified).

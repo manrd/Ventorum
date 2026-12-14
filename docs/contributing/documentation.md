@@ -16,3 +16,12 @@ sphinx-build -W --keep-going -b html docs docs/_build/html
 ```
 
 The build fails on any warning, so broken references and malformed docstrings are found at once. The agent tool reference is generated from the live MCP schemas at each build.
+
+## Development checks
+
+The front page links here for the development commands. Install the `dev`
+extra with `pip install -e ".[dev]"`. Run `ruff check .` and the tests for the
+modules that you changed. `python -m pytest -q` excludes tests marked `slow`
+or `benchmark` by default. Follow the check levels in `AGENTS.md` for a task
+or a phase gate. The CI workflow in `.github/workflows/tests.yml` also builds
+the documentation, runs verification and checks the examples on a push.

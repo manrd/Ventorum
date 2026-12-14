@@ -45,6 +45,8 @@ In chordwise control mode, the flap points rotate about the hinge on the mean su
 
 For chordwise controls, the automatic panel-count probe starts with the default chordwise count and includes the deflected flap points. The ground-effect entry point then uses the selected count for its clearance, tip heights and bank-limit geometry. It refuses a strike before it calls the aerodynamic solver. The root `qc` and `te` height points rotate about the effective root-strip hinge when they lie aft of it. On a symmetric surface with an antisymmetric control, these height points belong to the original half of the main surface. Single-panel and lifting-line controls retain their section model.
 
+The left and right tip clearances are the minimum heights [m] along the two outer edges of the reference surfaces. Each edge includes the leading and trailing edges, the intermediate chordwise nodes and the flap hinge. On an upturned flap the hinge can be the lowest point.
+
 The vortex lattice selects the chordwise panel count from the gap (see [Vortex-lattice method](vortex_lattice.md)). A sweep in ground effect uses one count for all its cases (the count of the case with the smallest gap), so that differences between the cases contain no mesh change. The automatic count is an integer, so $C_L(h)$ and the other results of separate solves jump at the heights where the count changes. For your own finite differences (for example $\partial C_L/\partial h$ from separate solves), set `SolverSettings.n_chord` so that all cases use one mesh.
 
 ## Height and bank derivatives

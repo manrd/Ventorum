@@ -28,7 +28,7 @@ Every result of a lattice solver records how it was computed and why in `result.
 | `threads` | int or None | Kernel threads of the thread that solved the case; None on the GPU |
 | `workers` | int or None | Cases that ran at the same time: the size of the worker pool that solved the case, or 1 when the case or the batch ran alone; None on the GPU |
 | `plan_source` | str or None | None on the GPU. On the CPU, the source of the plan that ran: `"user"` (the `n_jobs` of the user, or forced threads), `"profile"` (the tuned values of the machine profile), `"default"` (the built-in values) or `"nested"` (a worker thread whose pool plan is not known) |
-| `profile` | str or None | Machine profile fingerprint string, or None when no profile was active |
+| `profile` | bool | `True` if a machine profile was active during the solve, else `False` |
 | `reason` | str | Plain sentence stating the dispatch decision and any fallback reason |
 
 The GPU kernel groups of each solver family: the vortex lattice has `"influence"` (the system matrix), `"induced"` (the velocities at the load points), `"trefftz"` and `"loads"`; the linear lifting line has `"tensor"` (the velocity tensors), `"trefftz"` and `"loads"`; the nonlinear lifting line also has `"newton"` (the Newton iterations). The dense solves use the PyTorch linear algebra on the GPU (`"dense_solve": "torch"`). The CPU thread plan does not apply to a GPU batch, so `threads`, `workers` and `plan_source` are None. A nonlinear case that does not converge on the GPU (or whose continuation does not settle) is solved again on the CPU. Its record is a CPU record (device `"cpu"`, the CPU plan and kernel backends of that solve) with the reason `"gpu: the nonlinear solve did not converge; solved again on the cpu"` (or `"gpu: the nonlinear continuation did not settle; solved again on the cpu"`), and its `details` have no `"device"` and `"precision"` keys, as a CPU result. The loads of such a case are computed on the GPU in float64.
@@ -55,15 +55,38 @@ At `detail_level="full"`, each agent tool that runs a lattice solve gives the ke
 
 Each result has a `TrustScore` with a rating (`HIGH`, `MODERATE`, `LOW`, `UNRELIABLE`), warnings and recommendations.
 
+Check `result.totals.trust.drag_rating` before you use `CDi`, `CD_total`, L/D,
+span efficiency or a performance estimate that depends on drag. This rating
+normally equals `rating`. JSON, agent tools and MCP report `drag_rating` too.
+For a polar or height sweep, `drag_rating_lowest` gives the lowest drag
+rating of the aerodynamic results.
+
+In ground effect, check both gaps. The first is the height of each
+trailing-edge endpoint above the ground divided by its local chord. Use
+the smallest ratio on all surfaces. The second is the smallest clearance
+of the model divided by the largest physical chord. On a 3D panel mesh
+the lower skin can be closer to the ground than the trailing edge.
+
+- At a local trailing-edge ratio of 0.15 or less, a warning explains why
+  the assumed wake height matters for induced drag.
+- If either ratio is 0.10 or less, `drag_rating` is `UNRELIABLE`. The
+  coefficients remain available. Do not use them for quantitative drag
+  estimates. This rule leaves the overall rating for lift and moments
+  unchanged. Other ground limits still apply.
+
+At the drag limit the heuristic CDi and L/D bands use a score of zero.
+The CL band keeps the overall score.
+
+For `time_response`, `free_flight`, their batch variants and `indicial_response`, trust applies the steady section-stall limits to the worst stored load state and names its time (before step normalisation for indicial results).
+
 - Predicted error: for the lifting line, the vortex lattice and the 3D panel method, the rating comes from a calibrated error model. It predicts the error `E` of the result (the largest of the relative CL error, half the relative CDi error and the centre-of-pressure shift in reference chords) from the aspect ratio, the sweep, the taper, the panel counts, the ground clearance and the control deflections. The rating is the band of `k * E` (`k` is a calibrated safety factor): HIGH below 2 %, MODERATE below 5 %, LOW below 15 %, UNRELIABLE from 15 %. The factor `error_model` of the trust score gives its share. When `k * E` is 2 % or more, a warning gives the value and a recommendation names the input that controls it. The lifting line has a model error that falls only slowly with the aspect ratio, so most lifting-line results are rated LOW or below; use the vortex lattice for a smaller error. See [Trust score and error bars](../theory/trust_score).
 - Caps: the checks below (stall, polar range, side edges, Mach number, ground thickness and viscous effects, convergence, saw-tooth, panel validity) can only lower the rating. They are not calibrated.
 
 - Stall: with tabulated section polars, the limits are the maximum Cl and the stall angle of each polar. With linear sections, the limits are a section Cl of 1.55 and an effective angle of 16 deg.
 - Polar range: a section angle outside its polar table lowers the score. The end values of the table are used there.
-- Low aspect ratio: the vortex lattice does not model the vortex lift of the side edges of a wing with aspect ratio below 2 at more than 10 deg, for a sweep of at most 55 deg (Polhamus 1966; Lamar 1974). This check applies to the vortex lattice only.
+- For a wing with aspect ratio below 2, the vortex lattice lowers the rating when the absolute angle of attack exceeds 10 deg at any sweep. Potential flow omits vortex lift at the side edges (Lamar 1974) and leading-edge vortex lift at high sweep (Polhamus 1966).
 - Mach number: the speed of sound is the ISA value at the air density of the flight condition.
 - Near field and far field: a warning when the near-field `CY` (wind axes) or `Cn` (stability axes) differs from `CY_farfield` or `Cn_trefftz` by more than 5 % and more than a floor (0.001 for `CY`, 0.0002 for `Cn`). `Cn` is compared only when each available side force, near and far, is at or below the `CY` floor. The warning does not change the score. A probable cause is a junction of surfaces that the mesh does not resolve, or a deflected control (the Trefftz-plane trace does not include its trailing-edge displacement). See [Forces and moments](../theory/forces_and_moments.md).
-- Small trailing-edge clearance: the lattice solvers warn when the smallest trailing-edge height above the ground is below 0.15 of the local chord. At small trailing-edge clearance the Trefftz induced drag CDi depends on the height of the far wake. The warning does not change the score.
 - Thick flapped sections in ground effect: the viscous alpha-correction coupling (V1) warns when a thick section polar ($t/c > 0.04$) runs with a flap deflection in ground effect below $h/c = 0.30$. The ground factor of the flap increment is a thin-airfoil value; for thick sections below $h/c = 0.30$ it can differ by more than 2 % (about 0.1 to 0.2 deg of flap shift). The warning does not change the score.
 - Cambered mean-line lattice: the vortex lattice warns when the strip lift of a surface on a cambered section mean line changes by more than 0.3 between neighbouring strips. With narrow strips (for example the default 80 spanwise panels) the solve can be ill-conditioned and the loads, also the totals, can be wrong: compare with fewer, wider spanwise panels or a larger n_chord. The warning does not change the score.
 - Far-field kernel (3D panel method): with a finite `far_ratio` in ground effect, the note says that the default far-field kernel (a second-moment expansion about the panel centroid) agreed with exact integration within about 0.01 % in the tested cases; use `far_ratio=inf` for reference values. In free air, the note appears when the spanwise panel count exceeds 80. The note does not change the score.
@@ -85,7 +108,13 @@ bars = vt.numerical_error_bars(wing, settings=vt.SolverSettings(n_panels=40))
 print(bars.summary())
 ```
 
-Each `bars.bars[name]` holds the fine-mesh value, the interval bounds (`None` when the coefficient diverges with mesh refinement), the status (always `"numerical_only"` in layer 1), the coverage (always `None` until a calibrated layer exists) and the numerical layer contribution (state, observed order, safety factor, levels and values). The notes in `bars.notes` state the scope: spanwise discretisation error only, not an error against experiment. The moments use the selected axes (`axes="body"`, `"stability"` or `"wind"`). With proportional panels, a note names a surface that `min_panels` holds at the same panel count on two mesh levels. When the fine level has profile drag but a coarser level has no `CD_total`, the result has no `"CD"` bar and a note says why.
+Each `bars.bars[name]` holds the fine-mesh value, the interval bounds (`None` when the values oscillate, give no positive order or include a non-finite value), the status (always `"numerical_only"` in layer 1), the coverage (always `None` until a calibrated layer exists) and the numerical layer contribution (state, observed order, safety factor, levels and values). The notes in `bars.notes` state the scope: spanwise discretisation error only, not an error against experiment. The moments use the selected axes (`axes="body"`, `"stability"` or `"wind"`). With proportional panels, a note names a surface that `min_panels` holds at the same panel count on two mesh levels. When the fine level has profile drag but a coarser level has no `CD_total`, the result has no `"CD"` bar and a note says why.
+
+Use at least 16 panels per semi-span for the fine count and for each explicit surface count. If every surface sets its own count, the bar uses the main surface's actual counts for the refinement ratios. The notes give the counts of the other surfaces. A float32 solve sets a minimum half-width and a round-off limit. The notes identify the precision of each level, including a mix of float32 and float64.
+
+With `solver="panel3d"` this Python function still varies only the spanwise count. The `ventorum_error_bars` tool with `method="panel3d"` refines both directions from the user mesh. Its levels run from coarse to fine. Its states are `monotonic`, `estimate` and `no_estimate`.
+
+For a monotonic sequence with an observed order above 2, the half-width is three times the larger absolute change between adjacent meshes. The bar has a note. An oscillatory sequence gives no interval from three levels. The mesh convergence study applies the same rule to its relative error estimates. In a directional panel study, either direction can prevent a combined estimate.
 
 ## Input-uncertainty bars
 
@@ -100,7 +129,17 @@ bars = vt.input_error_bars(
 print(bars.summary())
 ```
 
-Each `bars.bars[name]` holds the production value, the interval `[value - k u_c, value + k u_c]`, the status `"input_only"`, the coverage (always `None`, not calibrated) and the input layer contribution. `bars.bars[name].input_shares` gives the share of each input in `u_c^2` (they sum to 1 when `u_c > 0`; with correlations a share can be negative), and `gradient_methods` states the gradient method per input (`"adjoint"` or `"central differences"`). Outside the adjoint scope (nonlinear lifting line, tabulated airfoils, deflected controls, body rates, Fourier solver) the flow inputs use central differences and section inputs are refused. A `V_inf` or `rho` uncertainty is refused when the condition has a Mach number (`condition.mach`): the gradients are taken at the stated Mach number, so the change of the Mach number with the speed and the air temperature would be missing from the bars. Remove the uncertainty, or set `condition.mach=None` for the propagation. `ventorum.combine_error_bars(numerical, inputs)` combines a layer-1 result and a layer-2 result of the same case: the half-width is `sqrt(h_num^2 + h_input^2)`, centred on the fine-level value of layer 1, with status `"numerical_and_input"`.
+Each `bars.bars[name]` holds the production value, the interval `[value - k u_c, value + k u_c]`, the status `"input_only"`, the coverage (always `None`, not calibrated) and the input layer contribution. `bars.bars[name].input_shares` gives the share of each input in `u_c^2` (they sum to 1 when `u_c > 0`; with correlations a share can be negative), and `gradient_methods` states the gradient method per input (`"adjoint"` or `"central differences"`).
+
+`ventorum.gradients` uses the discrete adjoint for the VLM and the linear and nonlinear lifting lines. It supports linear or tabulated airfoils, control deflections and body rates. For the Fourier solver, central differences of the production solve give the flow-input gradients. The Fourier solver does not accept section inputs. Section inputs are also unavailable on tabulated airfoils because the table sets the section properties.
+
+A `V_inf` or `rho` uncertainty is refused when the condition has a Mach number (`condition.mach`): the gradients are taken at the stated Mach number, so the change of the Mach number with the speed and the air temperature would be missing from the bars. Remove the uncertainty, or set `condition.mach=None` for the propagation. `ventorum.combine_error_bars(numerical, inputs)` combines a layer-1 result and a layer-2 result of the same case: the half-width is `sqrt(h_num^2 + h_input^2)`, centred on the fine-level value of layer 1, with status `"numerical_and_input"`.
+
+The two layers can use different panel counts and spacings, including surface overrides. The physical surfaces, references, condition, axes and solver must agree. Non-finite input shares become `null` in JSON.
+
+## Trim settings
+
+Use `TrimResult.deflections_deg` for controls that have one setting per name [deg]. If a name has different settings, use `TrimResult.surface_deflections` for that name. Each record gives the zero-based `surface_index`, the `surface` name, the zero-based `control_index` in `surface.controls`, the `control` name and its `deflection_deg`. Set that control on that surface only. The control index identifies the control when one surface has two controls with the same name. The Python result also gives the aircraft at the reported point in `TrimResult.aircraft`.
 
 ## Mesh convergence study
 
@@ -110,5 +149,9 @@ Each `bars.bars[name]` holds the production value, the interval `[value - k u_c,
 study = vt.run_mesh_convergence_study(wing, tolerance_pct=0.5, panel_counts=(10, 20, 40))
 print(study.summary())
 ```
+
+Each panel count must be below `ref_n_panels`. Give smaller counts if none of the defaults qualify. A supplied `reference_result` provides the primary condition. The study still solves the other sweep angles on the reference mesh.
+
+If the study meets the tolerance but no accurate mesh passes the safety checks, the summary warns about the fallback mesh. The fallback minimizes the largest checked error for the target and any requested sweep. Check `recommended_mesh.is_safe` before you use the mesh.
 
 The selection uses a deterministic cost: the total panel count, then the number of panels solved. When two levels have the same cost, the level that is evaluated first is kept (order of `spacing_schemes`, then of `panel_counts`). The measured solve times are not used, so the same case gives the same recommendation on every run and on every machine. The solve times stay in the result as information. The `efficiency_score` of a level is `(N_ref / N)^2 / (1 + e)`, with `N` the number of panels solved, `N_ref` the number of panels solved on the reference mesh and `e` the mean of the CL and CDi errors in percent.

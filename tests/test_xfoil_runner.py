@@ -3,15 +3,15 @@
 
 Unit tests replace ``subprocess.run`` with a fake that records the command
 stream and writes a canned polar file, so they need no XFOIL binary.
-Integration tests use the real XFOIL and skip when no executable is found.
+Integration tests need an XFOIL executable that can write a polar.
 """
 
 from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -86,7 +86,7 @@ def _make_fake_run(rows=None, record=None):
         data = rows(stream) if callable(rows) else rows
         path = _polar_path_from_stream(stream)
         if path is not None and data is not None:
-            with open(path, "w") as handle:
+            with open(Path(kwargs["cwd"]) / path, "w") as handle:
                 handle.write(_fake_rows_text(data))
         return subprocess.CompletedProcess(
             argv, 0, stdout=_FAKE_PLOP_OUTPUT + "fake xfoil", stderr=""
@@ -464,21 +464,26 @@ def test_from_zero_single_point_runs_alpha_zero(monkeypatch):
 
 def test_failed_runs_raise_with_xfoil_output(monkeypatch):
     def fake_empty(argv, **kwargs):
-        return subprocess.CompletedProcess(argv, 0, stdout="fake fail", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="fake fail", stderr="unknown PACC")
 
     monkeypatch.setattr(xfoil_runner.subprocess, "run", fake_empty)
-    with pytest.raises(RuntimeError, match="did not generate a polar file"):
+    with pytest.raises(RuntimeError, match="did not generate a polar file") as error:
         xfoil_runner.run_xfoil("naca 0012", Re=1e6, sweep="linear")
+    assert "converg" not in str(error.value).lower()
+    assert "unsupported XFOIL build" in str(error.value)
+    assert "fake fail" in str(error.value) and "unknown PACC" in str(error.value)
 
     def fake_header_only(argv, **kwargs):
         path = _polar_path_from_stream(kwargs.get("input", ""))
-        with open(path, "w") as handle:
+        with open(Path(kwargs["cwd"]) / path, "w") as handle:
             handle.write(_FAKE_POLAR_HEAD)
         return subprocess.CompletedProcess(argv, 0, stdout="fake fail", stderr="")
 
     monkeypatch.setattr(xfoil_runner.subprocess, "run", fake_header_only)
-    with pytest.raises(RuntimeError, match="did not generate a polar file"):
+    with pytest.raises(RuntimeError, match="did not generate a polar file") as error:
         xfoil_runner.run_xfoil("naca 0012", Re=1e6, sweep="linear")
+    assert "unsupported XFOIL build or no convergence" in str(error.value)
+    assert "usable points" in str(error.value) and "fake fail" in str(error.value)
 
 
 def test_filtered_empty_merge_raises(monkeypatch):
@@ -488,7 +493,7 @@ def test_filtered_empty_merge_raises(monkeypatch):
     monkeypatch.setattr(
         xfoil_runner.subprocess, "run", _make_fake_run(fake_zero_only)
     )
-    with pytest.raises(RuntimeError, match="empty polar file"):
+    with pytest.raises(RuntimeError, match="empty polar file") as error:
         xfoil_runner.run_xfoil(
             "naca 0012",
             Re=1e6,
@@ -497,6 +502,55 @@ def test_filtered_empty_merge_raises(monkeypatch):
             alpha_step=1.0,
             sweep="linear",
         )
+    assert "unsupported XFOIL build or no convergence" in str(error.value)
+    assert "requested" in str(error.value) and "fake xfoil" in str(error.value)
+
+
+@pytest.mark.parametrize("rows", [None, []])
+def test_probe_skips_an_unsupported_xfoil_build(monkeypatch, xfoil_probe, rows):
+    record = []
+    monkeypatch.setattr(xfoil_runner.subprocess, "run", _make_fake_run(rows, record))
+    monkeypatch.setattr(xfoil_runner, "xfoil_version", lambda *a, **k: "XFOIL Version 6.97 (custom build)")
+    monkeypatch.delenv("VENTORUM_REQUIRE_XFOIL", raising=False)
+    with pytest.raises(pytest.skip.Exception, match="unsupported XFOIL build"):
+        xfoil_probe()
+    assert len(record) == 1
+    assert len(_aseq_rows(record[0]["input"])) == 1
+    assert record[0]["timeout"] is not None
+
+
+@pytest.mark.parametrize("version,require", [("XFOIL Version 6.99", None), ("XFOIL Version 6.97", "1")])
+def test_probe_fails_on_a_supported_or_required_xfoil(monkeypatch, xfoil_probe, version, require):
+    """A missing polar from a supported build is a runner regression: the probe must not skip."""
+    monkeypatch.setattr(xfoil_runner.subprocess, "run", _make_fake_run(None, []))
+    monkeypatch.setattr(xfoil_runner, "xfoil_version", lambda *a, **k: version)
+    if require is None:
+        monkeypatch.delenv("VENTORUM_REQUIRE_XFOIL", raising=False)
+    else:
+        monkeypatch.setenv("VENTORUM_REQUIRE_XFOIL", require)
+    with pytest.raises(xfoil_runner._XfoilPolarError):
+        xfoil_probe()
+
+
+def test_probe_accepts_a_polar_and_skips_a_missing_executable(monkeypatch, xfoil_probe):
+    monkeypatch.setattr(xfoil_runner.subprocess, "run", _make_fake_run(_aseq_rows))
+    xfoil_probe()
+
+    def missing(*args, **kwargs):
+        raise FileNotFoundError("no such file")
+
+    monkeypatch.setattr(xfoil_runner.subprocess, "run", missing)
+    with pytest.raises(pytest.skip.Exception, match="XFOIL executable not found"):
+        xfoil_probe()
+
+
+def test_probe_keeps_other_errors_visible(monkeypatch, xfoil_probe):
+    def fail(*args, **kwargs):
+        raise RuntimeError("XFOIL graphics could not be disabled")
+
+    monkeypatch.setattr(xfoil_runner, "_start_xfoil", fail)
+    with pytest.raises(RuntimeError, match="graphics could not be disabled"):
+        xfoil_probe()
 
 
 def test_subprocess_errors_are_reported(monkeypatch):
@@ -721,7 +775,7 @@ def test_polar_cache_put_uses_atomic_replace(monkeypatch, tmp_path):
 
     monkeypatch.setattr(polar_cache.os, "replace", fail_replace)
     bad_payload = {"airfoil": "naca 2412", "Re": 2e6}
-    with pytest.raises(OSError, match="simulated crash"):
+    with pytest.warns(UserWarning, match="simulated crash"):
         cache.put(bad_payload, _flat_polar())
     assert not cache.path_for(bad_payload).exists()
     assert list(cache.directory.iterdir()) == [out]
@@ -805,7 +859,10 @@ def test_polar_source_keys_a_file_path_by_its_content(monkeypatch, tmp_path):
     lower.write_text(foil.read_text())
     src.polar(str(lower), 1e6, alphas)
     assert len(seen) == 3
-    src.polar(str(foil).upper(), 1e6, alphas)
+    upper = tmp_path / foil.name.upper()
+    if not upper.exists():
+        upper.write_bytes(foil.read_bytes())
+    src.polar(str(upper), 1e6, alphas)
     assert len(seen) == 4
 
 
@@ -943,9 +1000,7 @@ def test_polar_source_passes_coordinates_and_rejects_conflicts(
     seen: list[dict] = []
     polar_source = _source_with_fake_run(monkeypatch, tmp_path, seen)
     src = polar_source.XfoilPolarSource(cache=False)
-    coords = np.column_stack(
-        [np.linspace(1.0, 0.0, 8), np.zeros(8)]
-    )
+    coords = _naca0012_coordinates()[:-1]
     src.polar(coords, 1e6, [3.0])
     assert seen[0]["kwargs"]["coordinates"] is not None
     np.testing.assert_allclose(
@@ -997,14 +1052,142 @@ def test_polar_source_rejects_bad_inputs(monkeypatch, tmp_path):
     assert seen == []
 
 
+@pytest.mark.parametrize("option,value", [
+    ("ncrit", np.nan), ("ncrit", 0.0), ("xtr_top", 1.1), ("xtr_bottom", -0.1),
+    ("xtr_top", np.inf), ("n_panels", 1), ("n_panels", 4.5), ("max_iter", 0),
+    ("max_iter", True), ("max_iter", 3.5),
+])
+def test_source_checks_defaults_and_overrides(monkeypatch, tmp_path, option, value):
+    seen = []
+    module = _source_with_fake_run(monkeypatch, tmp_path, seen)
+    with pytest.raises(ValueError, match="xtr" if option.startswith("xtr") else option):
+        module.XfoilPolarSource(cache=False, **{option: value})
+    src = module.XfoilPolarSource(cache=False)
+    with pytest.raises(ValueError):
+        src.polar("naca 0012", 1e6, [0], **{option: value})
+    assert not seen
+
+
+@pytest.mark.parametrize("change", [
+    {"Re": np.nan}, {"Re": -1}, {"Re": 0}, {"Re": np.inf}, {"mach": np.nan},
+    {"mach": -0.1}, {"mach": 1.0}, {"alphas_deg": [[0, 1]]},
+])
+def test_source_checks_flow_before_a_run(monkeypatch, tmp_path, change):
+    seen = []
+    module = _source_with_fake_run(monkeypatch, tmp_path, seen)
+    with pytest.raises(ValueError, match=next(iter(change))):
+        module.XfoilPolarSource(cache=False).polar(**{"section": "naca 0012", "Re": 1e6,
+                                                      "alphas_deg": [0], **change})
+    assert not seen
+
+
+def test_source_maps_points_without_rotation(monkeypatch, tmp_path):
+    seen = []
+    module = _source_with_fake_run(monkeypatch, tmp_path, seen)
+    coords = _naca0012_coordinates()[:-1] @ np.array([[0.8, 0.6], [-0.6, 0.8]])
+    module.XfoilPolarSource(cache=False).polar(3 * coords + [5, -2], 1e6, [0])
+    np.testing.assert_allclose(seen[0]["kwargs"]["coordinates"], coords, atol=1e-14, rtol=1e-12)
+
+
+def test_source_uses_requested_angles_in_continuation_order(monkeypatch):
+    from ventorum.aero.polar_source import XfoilPolarSource
+
+    record = []
+
+    def rows(stream):
+        return [(a, a / 10, 0.01, 0.0) for a in
+                (float(line.split()[1]) for line in stream.splitlines() if line.startswith("alfa "))]
+
+    monkeypatch.setattr(xfoil_runner.subprocess, "run", _make_fake_run(rows, record))
+    source = XfoilPolarSource(cache=False)
+    angles = [-2.5, 1 / 3, 3.0005, -0.5, -0.5]
+    polar = source.polar("naca 0012", 1e6, angles)
+    np.testing.assert_array_equal(polar.alpha, np.radians(np.unique(angles)))
+    assert len(record) == 2
+    for entry, expected in zip(record, [[1 / 3, 3.0005], [-0.5, -2.5]]):
+        assert "aseq" not in entry["input"]
+        assert [float(c.split()[1]) for c in entry["input"].splitlines() if c.startswith("alfa ")] == expected
+    record.clear()
+    source.polar("naca 0012", 1e6, [4.5, 0.5, 2.5])
+    assert len(record) == 1
+    assert [float(c.split()[1]) for c in _stream_lines(record) if c.startswith("alfa ")] == [0.5, 2.5, 4.5]
+
+
+def test_source_marks_gaps_on_disk_hits_and_keys_the_runner(monkeypatch, tmp_path):
+    from ventorum.aero import polar_source
+    from ventorum.aero.polar_cache import PolarCache
+
+    record = []
+    rows = [(a, a / 10, 0.01, 0.0) for a in [0, 1, 3]]
+    monkeypatch.setattr(xfoil_runner.subprocess, "run", _make_fake_run(rows, record))
+    monkeypatch.setattr(polar_source, "xfoil_version", lambda exe: "XFOIL 6.99")
+    source = polar_source.XfoilPolarSource(cache=PolarCache(tmp_path), n_panels=np.int64(120))
+    for _ in range(2):
+        polar = source.polar("naca 0012", 1e6, [0, 1, 2, 3])
+        np.testing.assert_array_equal(polar.gap_mask, [False, True])
+        with pytest.warns(RuntimeWarning, match="bridges across a failed angle of its source"):
+            polar.Cl(np.radians(2.0))
+    assert len(record) == 1
+    json.dumps(source.describe(), allow_nan=False)
+    monkeypatch.setattr(polar_source, "XFOIL_RUNNER_REVISION", "changed")
+    source.polar("naca 0012", 1e6, [0, 1, 2, 3])
+    assert len(record) == 2
+
+
+def test_missing_file_refused_before_version_probe(tmp_path, monkeypatch):
+    from ventorum.aero.polar_cache import PolarCache
+    from ventorum.aero.polar_source import XfoilPolarSource
+    from ventorum.aero.polar_table import build_polar_table
+
+    def unexpected_start(*args, **kwargs):
+        pytest.fail("XFOIL started for a missing file")
+
+    monkeypatch.setattr(xfoil_runner, "_start_xfoil", unexpected_start)
+    src = XfoilPolarSource(cache=PolarCache(tmp_path), executable="unused")
+    with pytest.raises(FileNotFoundError, match="absent.dat"):
+        build_polar_table(src, str(tmp_path / "absent.dat"), [1e6], [0, 2], workers=1)
+
+
+def test_missing_polar_file_is_not_a_table_gap(monkeypatch):
+    from ventorum.aero.polar_source import XfoilPolarSource
+    from ventorum.aero.polar_table import build_polar_table
+
+    def no_file(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 0, stdout=_FAKE_PLOP_OUTPUT + "Convergence settings", stderr="")
+
+    monkeypatch.setattr(xfoil_runner.subprocess, "run", no_file)
+    with pytest.raises(RuntimeError, match="did not generate a polar file"):
+        build_polar_table(XfoilPolarSource(cache=False), "naca 0012", [1e6], [0, 2], workers=1)
+
+
+def test_xfoil_uses_local_names_and_accepts_paths(monkeypatch, tmp_path):
+    from ventorum.aero.polar_source import XfoilPolarSource
+
+    path = tmp_path / ("section" * 10 + ".dat")
+    path.write_text("section\n1 0\n0 0\n1 0\n")
+    fake = _make_fake_run(_aseq_rows)
+
+    def check_paths(argv, **kwargs):
+        stream = kwargs["input"]
+        out = _polar_path_from_stream(stream)
+        assert out == Path(out).name and len(out) < 64
+        if "load " in stream:
+            name = next(line[5:] for line in stream.splitlines() if line.startswith("load "))
+            assert name == Path(name).name and len(name) < 64
+            assert (Path(kwargs["cwd"]) / name).read_bytes() == path.read_bytes()
+        else:
+            assert "naca 0012" in stream.splitlines()
+        return fake(argv, **kwargs)
+
+    monkeypatch.setattr(xfoil_runner.subprocess, "run", check_paths)
+    src = XfoilPolarSource(cache=False)
+    for section in (str(path), path, "  naca 0012  "):
+        assert len(src.polar(section, 1e6, [0, 2]).alpha) == 2
+
+
 # ── Integration with the real XFOIL ──────────────────────────────────────────
 
-_XFOIL_EXE = shutil.which(
-    os.environ.get("VENTORUM_XFOIL", "xfoil")
-)
-needs_xfoil = pytest.mark.skipif(
-    _XFOIL_EXE is None, reason="XFOIL executable not found"
-)
+needs_xfoil = pytest.mark.usefixtures("supported_xfoil")
 
 
 def _naca0012_coordinates(n: int = 120) -> np.ndarray:

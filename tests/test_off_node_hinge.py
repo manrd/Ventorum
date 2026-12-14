@@ -38,17 +38,17 @@ _N_CHORD = 4
 #: Spanwise panel counts of the convergence checks [-].
 _SPANS = (16, 24, 48, 80)
 #: Largest CL spread over the spanwise panel counts, as a fraction of CL at
-#: the finest mesh [-]. With the hinge on a node the spread is 0.85 % (flap
-#: from 0 to 0.5 semi-span, 10 deg) and 0.06 % (zero deflection).
+#: the finest mesh [-].
 _SPREAD_TOL = 0.01
 
-# CL of the code before the change at 16, 24, 48 and 80 spanwise panels:
+# CL with the smooth mean line and control join at 16, 24, 48 and 80 spanwise panels.
 # NACA 2412 wing, flap from 0 to 0.5 semi-span with the hinge on a node
 # (0.75 chord), 10 deg, alpha 2 deg, CPU. rtol 1e-10 accepts other BLAS builds.
-_ON_NODE_CL = (0.5812785870574789, 0.5860239408085428, 0.5862462400739522, 0.5860191892387581)
-# CL, CDi, Cm, CY, Cl, Cn of the clean NACA 2412 wing (24 panels) before the change.
-_CLEAN = (0.33640884030827095, 0.004677109685232716, -0.12815500732586582,
-          4.028020043991498e-19, 9.486449403165572e-18, -1.6054059379433887e-20)
+_ON_NODE_CL = (0.584672930294251, 0.5845294913967907, 0.5844100880804771, 0.5843635290566368)
+# CL, CDi, Cm, CY, Cl, Cn of the clean NACA 2412 wing (24 panels) with the smooth mean line.
+# The drag uses one Trefftz core per wake node.
+_CLEAN = (0.3344556066165876, 0.004623618994822185, -0.12837040226555546,
+          -4.028020043991498e-19, 2.2749069257240066e-18, 2.3283303116834397e-19)
 
 
 @pytest.fixture(autouse=True)
@@ -111,16 +111,33 @@ def test_off_node_hinge_follows_on_node_hinge():
     span = (0.1, 0.4)
     off = np.array([float(_totals(_wing([_flap(0.7, 10.0, span)]), ns).CL) for ns in _SPANS])
     on = np.array([float(_totals(_wing([_flap(0.75, 10.0, span)]), ns).CL) for ns in _SPANS])
-    # The spread of CL (2 %) comes from the flap side edges, which do not
-    # fall on strip edges; it is the same for both hinges. Their difference
-    # changes by less than 0.1 % of CL (formerly 0.53 to 1.08 against 0.48
-    # to 0.49).
+    # The smooth station shift and strip mean reduce the spread of the
+    # lift difference below 0.10 % of CL with the smooth mean-line slope.
     diff = off - on
-    assert np.ptp(diff) < 1e-3 * abs(off[-1]), (off, on)
+    assert np.ptp(diff) < 1.0e-3 * abs(off[-1]), (off, on)
+
+
+@pytest.mark.parametrize("hinge", [0.70, 0.75])
+def test_control_edge_refinement(hinge):
+    """Bound the range and adjacent changes of CL, Cm, CDi and H [N m]."""
+    wing = _wing([_flap(hinge, span=(0.1, 0.4))])
+    cond = vt.FlightCondition(V_inf=30.0, alpha=np.radians(2.0))
+    values = []
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        for n in range(16, 41):
+            st = vt.SolverSettings(n_panels=n, n_chord=_N_CHORD)
+            res = vt.VortexLatticeSolver().solve(wing, cond, st)
+            t = res.totals
+            values.append([t.CL, t.Cm, t.CDi, vt.hinge_moments(res)[0].H])
+    spread = np.ptp(values, axis=0)
+    step = np.max(np.abs(np.diff(values, axis=0)), axis=0)
+    assert np.all(spread < [0.0022, 0.001, 0.00015, 0.25]), spread
+    assert np.all(step < [0.0022, 0.001, 0.00015, 0.085]), step
 
 
 def test_on_node_hinge_and_clean_wing_unchanged():
-    """A hinge on a node and a clean wing give the results of the code before the change."""
+    """Check the root flap with the new join and the unchanged clean wing."""
     cl = [float(_totals(_wing([_flap(0.75)]), ns).CL) for ns in _SPANS]
     np.testing.assert_allclose(cl, _ON_NODE_CL, rtol=1e-10, atol=0.0)
     t = _totals(_wing(), 24)
@@ -226,14 +243,16 @@ def test_common_nodes_are_the_bound_points_of_both_strips():
                 assert np.min(np.abs(union - x)) < 1e-12 or x == 1.0, x
 
 
-def test_moved_hinge_warning_text():
-    """The warning about a moved hinge node says that the legs use a common node set."""
+def test_fitted_hinge_needs_no_warning():
+    """A cambered flap uses the common node set without a mesh warning."""
     lat = _lattice(_wing([_flap(0.7)]))
-    msgs = [m for m in lat.mesh_warnings if "moves a chordwise node" in m]
-    assert len(msgs) == 1
-    assert "common node set" in msgs[0] and "converge" in msgs[0]
-    # The example counts have a node at the hinge (0.7 chord) without a move.
-    assert "n_chord = 10, 20, 30." in msgs[0], msgs[0]
+    msgs = [m for m in lat.mesh_warnings if "hinge" in m or "common leg" in m]
+    assert len(msgs) == 0, msgs
+    assert "leg_mid_frac" in lat.geom_cache and np.isfinite(lat.geom_cache["leg_mid_frac"]).any()
+    assert lat.control_info[0]["hinge_x_c_eff"] == 0.7
+    for n in (10, 20, 30):
+        aligned = _lattice(_wing([_flap(0.7)]), n_panels=6, n_chord=n)
+        assert "leg_mid_frac" not in aligned.geom_cache
 
 
 # --- slit note -------------------------------------------------------------------
@@ -247,15 +266,15 @@ def _slit_notes(notes):
     return [n for n in notes if "open slit" in n]
 
 
-def test_slit_note_between_deflected_controls_with_different_hinges():
-    """Two adjacent deflected controls with different hinges give a trust note that names their edge."""
+def test_sealed_note_between_deflected_controls_with_different_hinges():
+    """Two adjacent deflected controls give a note that names their sealed edge."""
     t = _totals(_wing(_two_hinges(10.0, 10.0), "0012"), 24, n_chord=8)
-    notes = _slit_notes(t.trust.warnings)
+    assert not _slit_notes(t.trust.warnings), t.trust.warnings
+    notes = [note for note in t.trust.warnings if "sealed by a transition strip" in note]
     assert len(notes) == 1, t.trust.warnings
     note = notes[0]
-    assert "'f1'" in note and "'f2'" in note and "does not converge" in note
-    # The edge is at 0.4 semi-span on both wing halves.
-    assert "y = -1.6, 1.6 m" in note, note
+    assert "'f1'" in note and "'f2'" in note and "sealed" in note
+    assert "does not model slot flow" in note, note
 
 
 @pytest.mark.parametrize("controls", ["zero", "opposite", "single"])
@@ -343,7 +362,7 @@ def test_kernel_parity(h, backend):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("h", [None, 0.2])
-@pytest.mark.parametrize("precision,tol", [("float64", 1e-11), ("float32", 1e-5)])
+@pytest.mark.parametrize("precision,tol", [("float64", 1e-12), ("float32", 1e-5)])
 def test_gpu_parity(h, precision, tol):
     """The GPU pipeline agrees with the CPU solve on a lattice with a common node set."""
     if not gpu.available():
@@ -358,6 +377,10 @@ def test_gpu_parity(h, precision, tol):
         gpu.set_precision(precision)
         res = vt.VortexLatticeSolver().solve(wing, cond, st)
     assert res.details["device"] == "gpu"
+    for key in ("cp", "normal_bc"):
+        np.testing.assert_array_equal(getattr(res.details["lattice"], key), getattr(ref.details["lattice"], key))
+    g = ref.details["gamma"]
+    np.testing.assert_allclose(res.details["gamma"], g, rtol=0, atol=max(tol * np.max(abs(g)), 1e-14))
     for name in ("CL", "CDi", "Cm", "CY", "Cl", "Cn"):
         a, b = getattr(ref.totals, name), getattr(res.totals, name)
         assert abs(a - b) <= max(tol * abs(a), 1e-13), name

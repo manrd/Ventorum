@@ -15,6 +15,8 @@ import numpy as np
 import pytest
 
 import ventorum as vt
+from ventorum.core.errors import InputError
+from ventorum.solvers.linear import LLTSettings
 
 ALPHA = np.radians(8.0)
 
@@ -27,8 +29,13 @@ def _wing(z: float = 0.0) -> vt.LiftingSurface:
 
 
 def _cm(geometry, solver: str) -> float:
-    r = vt.analyze(geometry, vt.FlightCondition(V_inf=30.0, alpha=ALPHA),
-                   vt.SolverSettings(solver_type=solver, n_panels=40))
+    # The Fourier solution is the classical lifting line, so the numerical
+    # line uses the classical quarter-chord section points for comparison.
+    if solver == "linear":
+        settings = LLTSettings(solver_type=solver, n_panels=40, section_point="quarter_chord")
+    else:
+        settings = vt.SolverSettings(solver_type=solver, n_panels=40)
+    r = vt.analyze(geometry, vt.FlightCondition(V_inf=30.0, alpha=ALPHA), settings)
     return r.totals.Cm
 
 
@@ -88,6 +95,80 @@ def test_sweep_equals_single_solve():
         assert r.totals.Cm == pytest.approx(single.totals.Cm, rel=1e-12, abs=1e-15)
 
 
+def test_sweep_keeps_the_base_condition_except_for_alpha():
+    base = vt.FlightCondition(V_inf=31.0, rho=1.1, phi=0.1, mach=0.0)
+    settings = vt.SolverSettings(solver_type="fourier", n_panels=12)
+    angles = np.array([-0.04, 0.05])
+    results = vt.FourierSolver().solve_sweep(_wing(), base, settings, angles)
+    for result, angle in zip(results, angles, strict=True):
+        expected = base.clone()
+        expected.alpha = angle
+        assert result.condition == expected
+
+
+def test_scalar_sweep_matches_one_angle():
+    st = vt.SolverSettings(solver_type="fourier", n_panels=12)
+    solver = vt.FourierSolver()
+    base = vt.FlightCondition(alpha=0.07)
+    result, = solver.solve_sweep(_wing(), base, st, base.alpha)
+    assert result.totals.CL == pytest.approx(solver.solve(_wing(), base, st).totals.CL, rel=1e-12)
+
+
+def test_duplicate_section_fractions_fail_before_sweep_check():
+    wing = _wing()
+    wing.sections[1:1] = [vt.WingSection(0.4, 1.0), vt.WingSection(0.4, 0.8)]
+    with pytest.raises(InputError, match="section y_frac .* must increase from 0 to 1"):
+        vt.analyze(wing, solver="fourier", n_panels=12)
+
+
+@pytest.mark.parametrize("sign", [-1.0, 1.0])
+def test_fourier_trust_checks_both_stall_limits(sign):
+    wing = _wing()
+    alpha = np.radians(np.arange(-10, 11))
+    cl = 6.0 * np.clip(alpha, -0.06, 0.06)
+    cl[np.abs(alpha) > 0.08] *= 0.95
+    polar = vt.TabulatedAirfoil(alpha=alpha, Cl_data=cl, Cd_data=np.full_like(alpha, 0.01))
+    for sec in wing.sections:
+        sec.airfoil = polar
+    base = vt.FlightCondition(V_inf=30.0)
+    settings = vt.SolverSettings(solver_type="fourier", n_panels=16)
+    safe, stalled = vt.FourierSolver().solve_sweep(wing, base, settings, sign * np.radians([1.0, 8.0]))
+    assert safe.totals.trust.factors["stall_proximity"] == 0.0
+    assert stalled.totals.trust.factors["stall_proximity"] == 0.85
+    assert stalled.totals.trust.rating == "UNRELIABLE"
+    assert any("fitted" in warning for warning in stalled.totals.trust.warnings)
+
+
+def test_fourier_warns_about_extrapolation_outside_the_table():
+    wing = _wing()
+    alpha = np.linspace(-0.03, 0.03, 7)
+    for sec in wing.sections:
+        sec.airfoil = vt.TabulatedAirfoil(alpha=alpha, Cl_data=6 * alpha, Cd_data=alpha ** 2)
+    result = vt.analyze(wing, solver="fourier", n_panels=16, alpha_deg=6.0)
+    trust = result.totals.trust
+    assert trust.factors["polar_range"] == 0.30
+    note = next(w for w in trust.warnings if "Outside the polar" in w)
+    count = np.count_nonzero(np.abs(result.spanwise[0].alpha_eff) > alpha[-1])
+    assert f"{count} of 16" in note and "extrapolat" in note and "fitted" in note
+    assert "end values" not in note
+
+
+@pytest.mark.parametrize("corner", [0.3, 0.5])
+def test_fourier_integrates_drag_and_moment_across_a_table_corner(corner):
+    # The fitted zero-lift angle crosses the corner at the given span fraction.
+    wing = _wing()
+    a = np.linspace(-0.2, 0.2, 17)
+    for sec in wing.sections:
+        zero = 0.1 * (sec.y_frac - corner)
+        sec.airfoil = vt.TabulatedAirfoil(alpha=a, Cl_data=6 * (a - zero),
+                                          Cd_data=0.01 + np.abs(a), Cm_data=-np.abs(a))
+    ac = vt.Aircraft(surfaces=[wing], ref_point=np.array([0.25, 0.0, 0.0]))
+    totals = vt.analyze(ac, solver="fourier", n_panels=16).totals
+    mean = 0.05 * (corner ** 2 + (1.0 - corner) ** 2)
+    assert totals.CDp == pytest.approx(0.01 + mean, rel=1e-12, abs=1e-14)
+    assert totals.Cm == pytest.approx(-mean, rel=1e-12, abs=1e-14)
+
+
 def test_reported_aspect_ratio_and_e_use_b_ref():
     """The reported AR and e use b_ref, as in the lattice solvers; CL and CDi do not change.
 
@@ -110,3 +191,54 @@ def test_reported_aspect_ratio_and_e_use_b_ref():
     lin = vt.analyze(vt.Aircraft(surfaces=[wing], b_ref=8.0), cond,
                      settings=vt.SolverSettings(solver_type="linear")).totals
     assert user.AR == pytest.approx(lin.AR, rel=1e-12)
+
+
+def _profile_aircraft(ref, cd0):
+    """Rectangular wing with a constant section Cd0 [-] and the reference point ref [m]."""
+    af = vt.LinearAirfoil(Cd0=cd0)
+    w = vt.LiftingSurface(semi_span=4.0, sections=[vt.WingSection(y_frac=0.0, chord=1.0, airfoil=af),
+                                                   vt.WingSection(y_frac=1.0, chord=1.0, airfoil=af)])
+    return vt.Aircraft(surfaces=[w], ref_point=np.array(ref, dtype=float))
+
+
+@pytest.mark.parametrize("cd0", [0.0, 0.02])
+def test_moment_transfer_to_a_lateral_reference_point(cd0):
+    """All three moments obey M2 = M1 + (p1 - p2) x F for a reference off the centre line.
+
+    Regression: the solver used only the x and z of the reference point, so
+    Cl and Cn stayed zero when the reference point moved along y.
+    """
+    p1, p2 = np.array([0.25, 0.0, 0.0]), np.array([0.25, 1.0, -0.3])
+    cond = vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
+    st = vt.SolverSettings(solver_type="fourier", n_panels=40)
+    r1 = vt.analyze(_profile_aircraft(p1, cd0), cond, st)
+    r2 = vt.analyze(_profile_aircraft(p2, cd0), cond, st)
+    t = r1.totals
+    ca, sa = np.cos(cond.alpha), np.sin(cond.alpha)
+    cd = t.CDi + (t.CDp or 0.0)
+    f = np.array([t.CL * (-sa) + cd * ca, 0.0, t.CL * ca + cd * sa])  # force coefficient, x aft, z up
+    ref = _profile_aircraft(p1, cd0)
+    ref.compute_reference_values()
+    m = np.cross(p1 - p2, f)  # moment change about the new point [m], per q S
+    # AVL signs: Cl = -M_x / (q S b), Cm = M_y / (q S c), Cn = -M_z / (q S b).
+    assert t.Cl == pytest.approx(0.0, abs=1e-14) and t.Cn == pytest.approx(0.0, abs=1e-14)
+    assert r2.totals.Cl == pytest.approx(-m[0] / ref.b_ref, abs=1e-12)
+    assert r2.totals.Cm == pytest.approx(t.Cm + m[1] / ref.c_ref, abs=1e-12)
+    assert r2.totals.Cn == pytest.approx(-m[2] / ref.b_ref, abs=1e-12)
+    assert abs(r2.totals.Cl) > 0.01
+
+
+def test_profile_drag_moment_matches_the_linear_lifting_line():
+    """The profile drag at the quarter chord gives a pitching moment about a point below the wing.
+
+    Regression: the moment used only the lift and the induced drag. At zero
+    lift, a drag CDp with an arm of 1 m above the reference point and a chord
+    of 1 m gives delta Cm = CDp.
+    """
+    cond = vt.FlightCondition(V_inf=30.0, alpha=0.0)
+    ref = [0.25, 0.0, -1.0]
+    for solver in ("fourier", "linear"):
+        st = vt.SolverSettings(solver_type=solver, n_panels=40)
+        d_cm = (vt.analyze(_profile_aircraft(ref, 0.02), cond, st).totals.Cm
+                - vt.analyze(_profile_aircraft(ref, 0.0), cond, st).totals.Cm)
+        assert d_cm == pytest.approx(0.02, abs=1e-12), solver

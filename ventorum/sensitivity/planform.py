@@ -54,6 +54,8 @@ class SurfaceTrace:
         the snap updates of the numpy builder).
     snap_sec : list
         Per edge the section index whose span fraction it tracks, or None.
+    fixed : np.ndarray or None
+        Edge indices of the cubic knots for chordwise controls.
     snap_moved : list
         Per edge True when the edge moved to its break at the base point.
         An edge that lies exactly on its break keeps the spacing midpoints
@@ -61,7 +63,11 @@ class SurfaceTrace:
         change of the span fraction of its section moves the edge, and the
         neighbour control stations become the edge means.
     root_mask : np.ndarray
-        Per edge True where the twist axis is the y axis (frozen).
+        Per edge True at the root of a surface whose root section turns
+        about the y axis (frozen).
+    root_blend : bool
+        True when the twist axis blends from the y axis at the root (see
+        :func:`ventorum.geometry.lattice.surface_edge_geometry`).
     sec_has_x : list of bool
         Per section True when x_le is set explicitly.
     has_z : bool
@@ -93,7 +99,9 @@ class SurfaceTrace:
     mid_base: np.ndarray = field(default_factory=lambda: np.zeros(0))
     snap_sec: list = field(default_factory=list)
     snap_moved: list = field(default_factory=list)
+    fixed: np.ndarray | None = None
     root_mask: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=bool))
+    root_blend: bool = False
     sec_has_x: list = field(default_factory=list)
     has_z: bool = False
     sec_base: list = field(default_factory=list)
@@ -154,74 +162,18 @@ class PlanformTensors:
     refs: dict = field(default_factory=dict)
 
 
-def _eta_trace(surf: Any, n_sp: int, spacing: str) -> tuple:
-    """Return (edges, mids, snap, moved) of the spanwise stations with provenance.
+def _eta_trace(surf: Any, n_sp: int, spacing: str, smooth: bool) -> tuple:
+    """Trace each accepted section and the fixed indices of the spacing map."""
+    from ventorum.geometry.lattice import _station_trace
 
-    The algorithm is the station rule of the numpy builder
-    (:func:`ventorum.geometry.lattice._surface_eta`): section breaks first
-    (only when the break count is at most a third of the panel count), then
-    control limits, each with the nearest-free-edge and quarter-width rules.
-    *snap[i]* is the section index whose span fraction edge *i* tracks, or
-    None, and *moved[i]* tells whether the edge moved at the base point (False
-    for an edge that lies exactly on its break). Control snaps are constants
-    (control limits are not planform parameters), so they need no provenance.
-    """
-    from ventorum.geometry.discretization import get_spacing
-    from ventorum.geometry.lattice import _section_breaks
-
-    edges, mids = get_spacing(spacing, int(n_sp), surf=surf)
-    edges = np.asarray(edges, dtype=float).copy()
-    mids = np.asarray(mids, dtype=float).copy()
-    edges[0], edges[-1] = 0.0, 1.0
-    snap: list = [None] * len(edges)
-    snap_moved: list = [False] * len(edges)
-    secs = sorted(surf.sections, key=lambda s: s.y_frac)
-    fr = [float(s.y_frac) for s in secs]
-    breaks = [(float(eb), fr.index(float(eb))) for eb in _section_breaks(surf)]
-    moved: set = set()
-    if breaks and len(breaks) <= max(1, (len(edges) - 1) // 3):
-        for eb, sec_idx in breaks:
-            cand = [i for i in range(1, len(edges) - 1) if i not in moved]
-            if not cand:
-                break
-            i = min(cand, key=lambda j: abs(edges[j] - eb))
-            if abs(edges[i] - eb) < 1e-12:
-                moved.add(i)
-                snap[i] = sec_idx
-                continue
-            w_left, w_right = edges[i] - edges[i - 1], edges[i + 1] - edges[i]
-            if eb - edges[i - 1] < 0.25 * w_left or edges[i + 1] - eb < 0.25 * w_right:
-                continue
-            edges[i] = eb
-            mids[i - 1] = 0.5 * (edges[i - 1] + edges[i])
-            mids[i] = 0.5 * (edges[i] + edges[i + 1])
-            moved.add(i)
-            snap[i] = sec_idx
-            snap_moved[i] = True
-    ctrl_limits = []
-    for c in getattr(surf, "controls", []):
-        for lim in (c.eta_start, c.eta_end):
-            if 1e-12 < lim < 1.0 - 1e-12:
-                ctrl_limits.append(float(lim))
-    for clim in ctrl_limits:
-        dist = np.abs(edges - clim)
-        k = int(np.argmin(dist))
-        if dist[k] < 1e-12:
-            if 1 <= k < len(edges) - 1:
-                moved.add(k)
-            continue
-        cand = [i for i in range(1, len(edges) - 1) if i not in moved]
-        if not cand:
-            continue
-        i = min(cand, key=lambda j: abs(edges[j] - clim))
-        w_left, w_right = edges[i] - edges[i - 1], edges[i + 1] - edges[i]
-        if clim - edges[i - 1] < 0.25 * w_left or edges[i + 1] - clim < 0.25 * w_right:
-            continue
-        edges[i] = clim
-        mids[i - 1] = 0.5 * (edges[i - 1] + edges[i])
-        mids[i] = 0.5 * (edges[i] + edges[i + 1])
-        moved.add(i)
-    return edges, mids, snap, snap_moved
+    edges, mids, snaps, fixed = _station_trace(surf, n_sp, spacing, smooth)
+    fr = [float(s.y_frac) for s in surf.sections]
+    snap = [None] * len(edges)
+    snap_moved = [False] * len(edges)
+    for i, (value, moved) in snaps.items():
+        snap[i] = fr.index(value)
+        snap_moved[i] = moved
+    return edges, mids, snap, snap_moved, fixed
 
 
 def build_planform(aircraft: Any, settings: Any, collocation: str) -> PlanformGeometry:
@@ -252,7 +204,7 @@ def build_planform(aircraft: Any, settings: Any, collocation: str) -> PlanformGe
     """
     from ventorum.geometry.deformation import undeformed_nodes
     from ventorum.geometry.discretization import compute_surface_n_panels
-    from ventorum.geometry.lattice import _surface_mesh_eta, resolve_spacing
+    from ventorum.geometry.lattice import _root_on_plane, _surface_mesh_eta, resolve_spacing, root_axis_pairs
 
     if collocation not in ("vlm", "llt"):
         raise ValueError(f"Unknown collocation {collocation!r}; use 'vlm' or 'llt'.")
@@ -281,7 +233,7 @@ def build_planform(aircraft: Any, settings: Any, collocation: str) -> PlanformGe
             "A change of one copy alone breaks the mirror pair, so the production reference "
             "values change and the production output jumps: finite differences of one copy "
             "do not converge to this gradient. Set explicit reference values to remove the jump.")
-    for surf in aircraft.surfaces:
+    for surf, paired in zip(aircraft.surfaces, root_axis_pairs(aircraft)):
         tr = SurfaceTrace()
         tr.name = surf.name
         tr.is_symmetric = bool(surf.is_symmetric)
@@ -297,7 +249,8 @@ def build_planform(aircraft: Any, settings: Any, collocation: str) -> PlanformGe
             surf.spacing if surf.spacing is not None else settings.spacing, surf, collocation)
         tr.spacing = str(spacing)
         eta_e, eta_mid = _surface_mesh_eta(surf, settings, collocation, ref_semi)
-        edges, mids, snap, snap_moved = _eta_trace(surf, tr.n_sp, tr.spacing)
+        smooth = collocation == "vlm" and settings.n_chord != 1
+        edges, mids, snap, snap_moved, tr.fixed = _eta_trace(surf, tr.n_sp, tr.spacing, smooth)
         if edges.shape != eta_e.shape or float(np.max(np.abs(edges - eta_e))) != 0.0:
             raise RuntimeError(
                 f"[{surf.name}] the station trace does not reproduce the mesh stations; "
@@ -311,7 +264,7 @@ def build_planform(aircraft: Any, settings: Any, collocation: str) -> PlanformGe
         tr.snap_sec = list(snap)
         tr.snap_moved = list(snap_moved)
         for i, sec_idx in enumerate(tr.snap_sec):
-            if sec_idx is not None and not bool(tr.snap_moved[i]):
+            if tr.fixed is None and sec_idx is not None and not bool(tr.snap_moved[i]):
                 geom.coincident.append((surf.name, int(sec_idx)))
                 geom.notes.append(
                     f"Surface '{surf.name}', section {int(sec_idx)} (y_frac "
@@ -348,7 +301,8 @@ def build_planform(aircraft: Any, settings: Any, collocation: str) -> PlanformGe
         tr.undef = {"eta": np.asarray(undef[surf.name]["eta"], dtype=float).copy(),
                     "le": np.asarray(undef[surf.name]["le"], dtype=float).copy(),
                     "te": np.asarray(undef[surf.name]["te"], dtype=float).copy()}
-        tr.root_mask = tr.eta_base <= 1e-12
+        tr.root_blend = _root_on_plane(surf, paired)
+        tr.root_mask = (tr.eta_base == 0.0) & (tr.root_blend or tr.is_symmetric)
         n_r = tr.n_sp
         if tr.is_symmetric:
             tr.n_full = 2 * n_r
@@ -474,6 +428,10 @@ def _eta_torch(tr: SurfaceTrace, p: dict, device: Any, dtype: Any) -> Any:
                 step = torch.zeros_like(eta)
                 step[i] = shift[sec_idx]
                 eta = eta + step
+        if tr.fixed is not None:
+            from ventorum.geometry.lattice import _smooth_stations
+
+            eta, _ = _smooth_stations(eta, tr.fixed, tr.spacing, torch)
     return eta
 
 
@@ -526,7 +484,15 @@ def edge_nodes_torch(tr: SurfaceTrace, p: dict, device: Any, dtype: Any) -> tupl
     dz = _gradient_torch(z, eta)
     axis = torch.stack([torch.zeros_like(eta), dy, dz], dim=1)
     axis = axis / torch.clamp_min(torch.linalg.norm(axis, dim=1, keepdim=True), 1e-300)
-    if tr.is_symmetric:
+    if tr.root_blend:
+        from ventorum.geometry.lattice import _root_twist_axis, _span_distance
+
+        root_dihedral = torch.atan2(zv[1] - zv[0], b * (fr[1] - fr[0])) if tr.has_z else dih
+        distance = _span_distance(eta, fr, b, zv if tr.has_z else None, torch)
+        axis = _root_twist_axis(axis, distance, p["sec"][0]["chord"], p["sec"][0]["twist"] + inc,
+                                root_dihedral, torch)
+    elif tr.root_mask.any():
+        # A symmetric surface with cos(dihedral) <= 0 turns only its root section.
         mask = torch.as_tensor(np.ascontiguousarray(tr.root_mask), dtype=torch.bool, device=dev)
         yaxis = torch.tensor([0.0, 1.0, 0.0], dtype=dtype, device=dev).expand_as(axis)
         axis = torch.where(mask[:, None], yaxis, axis)
@@ -614,6 +580,10 @@ def _strip_tensors_with_consts(tr: SurfaceTrace, p: dict, eta: Any,
                     use_means[k] = True
     mask = torch.as_tensor(np.array(use_means, dtype=bool), device=dev)
     mid = torch.where(mask, means, base)
+    if tr.fixed is not None and any(s is not None for s in tr.snap_sec):
+        from ventorum.geometry.lattice import _smooth_stations
+
+        _, mid = _smooth_stations(eta, tr.fixed, tr.spacing, torch)
     span = torch.clamp_min(eta[1:] - eta[:-1], 1e-300)
     frac = (mid - eta[:-1]) / span
     fr = torch.stack([d["y_frac"] for d in p["sec"]])

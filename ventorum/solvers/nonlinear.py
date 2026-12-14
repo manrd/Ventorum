@@ -13,15 +13,21 @@ The system is solved by Newton's method with a backtracking line search,
 starting from the linear solution. Convergence is tested on the error of
 the section lift coefficient (``SolverSettings.tolerance``).
 
-The induced velocity is taken on the lifting line (the quarter chord), not
-at a 3/4-chord control point. A 3/4-chord point already contains the
-two-dimensional effect of the bound vortex, which the section polar also
-contains; using it would count that effect twice and give about half the
-lift slope.
+By default (``section_point="weissinger"``) the section equations use
+the three-quarter-chord point of J. Weissinger (1947) on every surface.
+``LLTSettings.section_point="quarter_chord"`` keeps the classical
+quarter-chord line. ``"auto"`` uses Weissinger points only on surfaces
+with more than 1 deg of quarter-chord sweep. See
+``ventorum.solvers.linear.LLTSettings``.
+
+The polar already includes the two-dimensional bound vortex. Remove
+its velocity before the polar lookup (O. Cayon, M. Gaunaa and R. Schmehl
+2023, eq. 3). The forces still act on the quarter chord.
 
 Limitations
 -----------
-* The same sweep limitation as the linear lifting line.
+* Newton convergence measures the section lift error on one mesh.
+  Check the change in lift and drag with the strip count.
 * Past the maximum lift the solution may not be unique; the solver reports
   ``converged=False`` when Newton's method does not reach the tolerance.
 """
@@ -43,13 +49,12 @@ from ventorum.solvers.core import (
     llt_velocity_tensors,
     solve_llt_nonlinear,
 )
-from ventorum.solvers.lattice_base import LatticeSolver
+from ventorum.solvers.linear import _NumericalLLTSolver, _section_lattice
 
 
-class NonlinearLLTSolver(LatticeSolver):
+class NonlinearLLTSolver(_NumericalLLTSolver):
     """Nonlinear lifting line with tabulated (or linear) section polars."""
 
-    collocation = "llt"
     name = "nonlinear"
 
     def solve_circulation(
@@ -67,7 +72,7 @@ class NonlinearLLTSolver(LatticeSolver):
 
         If the solve does not converge, the method starts again from the
         linear solution and from scaled linear solutions. It keeps the
-        result with the smallest residual. The velocity tensor per unknown
+        result with the smallest finite residual. The velocity tensor per unknown
         (*Vt*, computed here if None) is shared by all starts. *ref_point*
         [m] is the moment reference point, the centre of the body rates of
         *condition* (the origin if None).
@@ -83,6 +88,7 @@ class NonlinearLLTSolver(LatticeSolver):
         """
         if getattr(condition, "mach", None) is not None and condition.mach > 0.0:
             raise ValidityError("Lifting-line solver 'nonlinear' does not support compressibility (mach > 0). Use solver='vlm'.")
+        lattice = _section_lattice(lattice, settings)
         use_sym = getattr(settings, "use_symmetry", True)
         umap = _unknown_map(lattice, condition, ground, use_sym)
         if wake_dir is None:
@@ -107,7 +113,9 @@ class NonlinearLLTSolver(LatticeSolver):
             starts = ([None] if gamma0 is not None else []) + [f * g_lin for f in (0.85, 0.7, 0.55, 1.15)]
             for g_start in starts:
                 g2, a2, i2 = solve_llt_nonlinear(lattice, condition, ground, gamma0=g_start, **kw)
-                if i2.residual_history[-1] < info.residual_history[-1]:
+                candidate = i2.residual_history[-1]
+                best = info.residual_history[-1]
+                if np.isfinite(candidate) and (not np.isfinite(best) or candidate < best):
                     gamma, alpha_eff, info = g2, a2, i2
                 if info.converged:
                     break
@@ -137,6 +145,7 @@ class NonlinearLLTSolver(LatticeSolver):
         Each case gets the same result, to the last bit, as
         :meth:`solve_circulation` with the same start value.
         """
+        lattice = _section_lattice(lattice, settings)
         use_sym = getattr(settings, "use_symmetry", True)
         umaps = [_unknown_map(lattice, c, g, use_sym) for c, g in zip(conditions, grounds)]
         if any(u is not umaps[0] for u in umaps):

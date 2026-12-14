@@ -32,6 +32,9 @@ section 2.11; Anderson, J. D., "Fundamentals of Aerodynamics", 5th ed.,
 McGraw-Hill, 2011). One GPU thread computes one matrix entry (or one point)
 with all its sources, so no tensor of point-source pairs is stored.
 
+The one-row pitch damping uses the Prandtl-Glauert pressure factor
+(H. Glauert, 1928), as in :func:`ventorum.aero.loads.compute_loads_batch`.
+
 Precision
 ---------
 Each kernel is made for float32 or float64 (the type ``T``).
@@ -53,11 +56,19 @@ Each kernel is made for float32 or float64 (the type ``T``).
      and stored as pairs; ``1 + cos(theta)`` uses a form without
      cancellation. A wake leg near an evaluation point (the wing wake near a
      tail) then keeps its distance to the point.
-  3. The cross product ``r1 x r2`` of a bound vortex is ``(b - a) x (P - a)``
-     in float64, so a point on the line of the bound vortex (the
-     lifting-line control points, the force points of the loads) gives zero
-     and not float32 rounding noise. The kernel cache computes this part once
-     per lattice.
+  3. The cross product ``r1 x r2`` of a bound vortex is
+     ``(b - a) x (P - a) = (P - a) x (P - b)``, a compensated float32
+     product of the double-float differences ``P - a`` and ``P - b`` made
+     from the pairs (error-free transformations TwoSum and TwoProduct with
+     FMA; Ogita, T., Rump, S. M. and Oishi, S., "Accurate sum and dot
+     product", SIAM J. Sci. Comput. 26(6), 2005, pp. 1955-1988; see
+     :mod:`ventorum.gpu.compensated`). A point on the line of the bound
+     vortex (the lifting-line control points, the force points of the
+     loads) so gives zero to the accuracy of the pairs and not float32
+     rounding noise. The legs with a node (a deflected flap) use the same
+     product. So do oblique straight legs inside the core, for example
+     after the Goethert stretch. The kernel cache computes this part
+     once per lattice.
 
   Sums over many sources use float64 accumulators.
 
@@ -71,6 +82,8 @@ import threading
 from types import SimpleNamespace
 
 import warp as wp
+
+from ventorum.gpu.compensated import pair_cross3, pair_sub3
 
 _INV_4PI = 1.0 / (4.0 * math.pi)
 _INV_2PI = 1.0 / (2.0 * math.pi)
@@ -129,6 +142,8 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
         BTE: wp.array(dtype=wp.vec3d)    # trailing-edge point of the b leg [m]
         Ah: wp.array(dtype=wp.vec3f)     # a as a float32 pair (high part)
         Al: wp.array(dtype=wp.vec3f)     # a as a float32 pair (low part)
+        Bh: wp.array(dtype=wp.vec3f)     # b as a float32 pair (high part)
+        Bl: wp.array(dtype=wp.vec3f)     # b as a float32 pair (low part)
         r0b: wp.array(dtype=vec)         # b - a
         r0a: wp.array(dtype=vec)         # a - a_te
         r0t: wp.array(dtype=vec)         # b_te - b
@@ -142,6 +157,10 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
         kink: wp.array(dtype=wp.int32)
         AK: wp.array(dtype=wp.vec3d)     # node of the a leg [m]
         BK: wp.array(dtype=wp.vec3d)     # node of the b leg [m]
+        AKh: wp.array(dtype=wp.vec3f)    # AK as a float32 pair (high part)
+        AKl: wp.array(dtype=wp.vec3f)    # AK as a float32 pair (low part)
+        BKh: wp.array(dtype=wp.vec3f)    # BK as a float32 pair (high part)
+        BKl: wp.array(dtype=wp.vec3f)    # BK as a float32 pair (low part)
         r0ka: wp.array(dtype=vec)        # a - AK
         r0kb: wp.array(dtype=vec)        # BK - b
         r0ta: wp.array(dtype=vec)        # AK - AE
@@ -155,6 +174,10 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
         nxt: wp.array(dtype=wp.int32)
         AE: wp.array(dtype=wp.vec3d)     # end of the own a leg [m]
         BE: wp.array(dtype=wp.vec3d)     # end of the own b leg [m]
+        AEh: wp.array(dtype=wp.vec3f)    # AE as a float32 pair (high part)
+        AEl: wp.array(dtype=wp.vec3f)    # AE as a float32 pair (low part)
+        BEh: wp.array(dtype=wp.vec3f)    # BE as a float32 pair (high part)
+        BEl: wp.array(dtype=wp.vec3f)    # BE as a float32 pair (low part)
 
     class Points:
         """Evaluation points (float64 and float32 pair), their normals, and their cross-surface core data."""
@@ -364,6 +387,29 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
         return h, wp.vec3f(x - wp.vec3d(h))
 
     @wp.func(module=module)
+    def rel_pair(
+        Ph: wp.vec3f,
+        Pl: wp.vec3f,
+        xh: wp.array(dtype=wp.vec3f),
+        xl: wp.array(dtype=wp.vec3f),
+        x64: wp.array(dtype=wp.vec3d),
+        s: int,
+    ):
+        # P - x[s] as a double-float pair (see ventorum.gpu.compensated). The
+        # pair of x comes from xh, xl. A Sources struct without these arrays
+        # (empty) gets the pair from the float64 point here.
+        h = wp.vec3f()
+        lo = wp.vec3f()
+        if xh.shape[0] > 0:
+            h = xh[s]
+            lo = xl[s]
+        else:
+            x = x64[s]
+            h = wp.vec3f(x)
+            lo = wp.vec3f(x - wp.vec3d(h))
+        return pair_sub3(Ph, Pl, h, lo)
+
+    @wp.func(module=module)
     def split1(x: wp.float64):
         h = wp.float32(x)
         return h, wp.float32(x - wp.float64(h))
@@ -438,18 +484,19 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
                     v = seg(qk, r1, vka, iqk, i1, rc2) + seg(qe, qk, vta, iqe, iqk, rc2)
                     v = v + seg(r2, wk, vkb, i2, iwk, rc2) + seg(wk, we, vtb, iwk, iwe, rc2)
                 else:
-                    # Cross products in float64, as on the node path.
-                    P64 = pts.P[i]
-                    ra = P64 - src.A[s]
-                    rb = P64 - src.B[s]
-                    rka = P64 - src.AK[s]
-                    rkb = P64 - src.BK[s]
-                    rea = P64 - src.AE[s]
-                    reb = P64 - src.BE[s]
-                    v = seg_c(tvec(wp.cross(rka, ra)), qk, r1, vka, iqk, i1, rc2)
-                    v = v + seg_c(tvec(wp.cross(rea, rka)), qe, qk, vta, iqe, iqk, rc2)
-                    v = v + seg_c(tvec(wp.cross(rb, rkb)), r2, wk, vkb, i2, iwk, rc2)
-                    v = v + seg_c(tvec(wp.cross(rkb, reb)), wk, we, vtb, iwk, iwe, rc2)
+                    # Compensated cross products, as on the node path.
+                    Ph = pts.Ph[i]
+                    Pl = pts.Pl[i]
+                    rah, ral = pair_sub3(Ph, Pl, src.Ah[s], src.Al[s])
+                    rbh, rbl = rel_pair(Ph, Pl, src.Bh, src.Bl, src.B, s)
+                    rkah, rkal = rel_pair(Ph, Pl, src.AKh, src.AKl, src.AK, s)
+                    rkbh, rkbl = rel_pair(Ph, Pl, src.BKh, src.BKl, src.BK, s)
+                    reah, real = rel_pair(Ph, Pl, src.AEh, src.AEl, src.AE, s)
+                    rebh, rebl = rel_pair(Ph, Pl, src.BEh, src.BEl, src.BE, s)
+                    v = seg_c(pair_cross3(rkah, rkal, rah, ral), qk, r1, vka, iqk, i1, rc2)
+                    v = v + seg_c(pair_cross3(reah, real, rkah, rkal), qe, qk, vta, iqe, iqk, rc2)
+                    v = v + seg_c(pair_cross3(rbh, rbl, rkbh, rkbl), r2, wk, vkb, i2, iwk, rc2)
+                    v = v + seg_c(pair_cross3(rkbh, rkbl, rebh, rebl), wk, we, vtb, iwk, iwe, rc2)
             return v
 
         return wp.func(own, name=f"own_legs_{precision}_{IMG}", module=module)
@@ -528,9 +575,11 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
                 else:
                     r1 = diff2(pts.Ph[i], pts.Pl[i], src.Ah[s], src.Al[s])
                     if wp.static(PARTS != 2):
-                        # (b - a) x (P - a) in float64 (see the module notes).
-                        pa = src.A[s]
-                        cbound = tvec(wp.cross(src.B[s] - pa, P - pa))
+                        # (b - a) x (P - a) = (P - a) x (P - b), compensated
+                        # (see the module notes).
+                        rah, ral = pair_sub3(pts.Ph[i], pts.Pl[i], src.Ah[s], src.Al[s])
+                        rbh, rbl = rel_pair(pts.Ph[i], pts.Pl[i], src.Bh, src.Bl, src.B, s)
+                        cbound = pair_cross3(rah, ral, rbh, rbl)
                 r2 = r1 - vb
                 q1 = r1 + va
                 w2 = r2 - vt
@@ -544,9 +593,9 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
                     v = seg(r1, r2, vb, i1, i2, rc2)
                 else:
                     v = seg_c(cbound, r1, r2, vb, i1, i2, rc2)
+                has_kink = 0
                 if wp.static(kinks):
                     # The full set: a source with a node takes the node path.
-                    has_kink = 0
                     if src.n_kink != 0:
                         has_kink = src.kink[s]
                     if has_kink != 0:
@@ -613,26 +662,41 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
                             v = v + seg(r2, wk, vkb, i2, iwk, rc2) + seg(wk, we, vtb, iwk, iwe, rc2)
                         else:
                             # The load points lie on the oblique leg lines of a
-                            # deflected flap: the cross products in float64, as
-                            # for the bound vortex (see the module notes).
-                            P64 = pts.P[i]
-                            ra = P64 - src.A[s]
-                            rb = P64 - src.B[s]
-                            rka = P64 - src.AK[s]
-                            rkb = P64 - src.BK[s]
-                            rta = P64 - src.AE[s]
-                            rtb = P64 - src.BE[s]
-                            v = v + seg_c(tvec(wp.cross(rka, ra)), qk, r1, vka, iqk, i1, rc2)
-                            v = v + seg_c(tvec(wp.cross(rta, rka)), qe, qk, vta, iqe, iqk, rc2)
-                            v = v + seg_c(tvec(wp.cross(rb, rkb)), r2, wk, vkb, i2, iwk, rc2)
-                            v = v + seg_c(tvec(wp.cross(rkb, rtb)), wk, we, vtb, iwk, iwe, rc2)
+                            # deflected flap: compensated cross products, as for
+                            # the bound vortex (see the module notes).
+                            Ph = pts.Ph[i]
+                            Pl = pts.Pl[i]
+                            rah, ral = pair_sub3(Ph, Pl, src.Ah[s], src.Al[s])
+                            rbh, rbl = rel_pair(Ph, Pl, src.Bh, src.Bl, src.B, s)
+                            rkah, rkal = rel_pair(Ph, Pl, src.AKh, src.AKl, src.AK, s)
+                            rkbh, rkbl = rel_pair(Ph, Pl, src.BKh, src.BKl, src.BK, s)
+                            rtah, rtal = rel_pair(Ph, Pl, src.AEh, src.AEl, src.AE, s)
+                            rtbh, rtbl = rel_pair(Ph, Pl, src.BEh, src.BEl, src.BE, s)
+                            v = v + seg_c(pair_cross3(rkah, rkal, rah, ral), qk, r1, vka, iqk, i1, rc2)
+                            v = v + seg_c(pair_cross3(rtah, rtal, rkah, rkal), qe, qk, vta, iqe, iqk, rc2)
+                            v = v + seg_c(pair_cross3(rbh, rbl, rkbh, rkbl), r2, wk, vkb, i2, iwk, rc2)
+                            v = v + seg_c(pair_cross3(rkbh, rkbl, rtbh, rtbl), wk, we, vtb, iwk, iwe, rc2)
                         if chained != 0:
                             v = v + chain_tail(src, pts, cs, k, i, s)
-                    else:
-                        v = v + seg(q1, r1, va, iq, i1, rc2) + seg(r2, w2, vt, i2, iw, rc2)
-                else:
-                    # The set without leg nodes: the straight legs only.
-                    v = v + seg(q1, r1, va, iq, i1, rc2) + seg(r2, w2, vt, i2, iw, rc2)
+                if has_kink == 0:
+                    ca_leg = wp.cross(q1, r1)
+                    cb_leg = wp.cross(r2, w2)
+                    if wp.static(not is64 and IMG == 0):
+                        # The Mach stretch can tilt a straight leg. At its
+                        # mid-point, the small core amplifies cancellation
+                        # in the cross product into a false pitch moment.
+                        # Inside the core use the same pairs as for a flap.
+                        if va[1] != T(0.0) or va[2] != T(0.0):
+                            if wp.dot(ca_leg, ca_leg) <= rc2 * wp.dot(va, va):
+                                rah, ral = pair_sub3(pts.Ph[i], pts.Pl[i], src.Ah[s], src.Al[s])
+                                rtah, rtal = rel_pair(pts.Ph[i], pts.Pl[i], src.AEh, src.AEl, src.ATE, s)
+                                ca_leg = pair_cross3(rtah, rtal, rah, ral)
+                        if vt[1] != T(0.0) or vt[2] != T(0.0):
+                            if wp.dot(cb_leg, cb_leg) <= rc2 * wp.dot(vt, vt):
+                                rbh, rbl = rel_pair(pts.Ph[i], pts.Pl[i], src.Bh, src.Bl, src.B, s)
+                                rtbh, rtbl = rel_pair(pts.Ph[i], pts.Pl[i], src.BEh, src.BEl, src.BTE, s)
+                                cb_leg = pair_cross3(rbh, rbl, rtbh, rtbl)
+                    v = v + seg_c(ca_leg, q1, r1, va, iq, i1, rc2) + seg_c(cb_leg, r2, w2, vt, i2, iw, rc2)
             if wp.static(PARTS != 1):
                 if wp.static(is64):
                     v = v + ray(w2, iw, d, rc2) - ray(q1, iq, d, rc2)
@@ -1284,7 +1348,7 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
             cm_strip = cm_strip / pgb
         if n_c == 1:
             slope = -wp.dot(nrm[s], wp.cross(om, cdir[s]))
-            cm_strip = cm_strip - wp.float64(0.39269908169872414) * slope * c / wp.length(u34)
+            cm_strip = cm_strip - wp.float64(0.39269908169872414) * slope * c / (pgb * wp.length(u34))
         d_loc = u_qc / wp.max(speed, wp.float64(1e-300))
         q_loc = wp.float64(0.5) * rk * speed * speed
         Dp = q_loc * c * w * cdm[0]

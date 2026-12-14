@@ -33,6 +33,7 @@ from ventorum.core.datatypes import FlightCondition
 from ventorum.core.errors import GroundStrikeError
 from ventorum.geometry.lattice import CROSS_SURFACE_CORE_FRACTION, VortexLattice
 from ventorum.utils.vec import cross3
+from ventorum.utils.validation import _check_angle, _check_array, _check_length, _finite_value
 
 
 def freestream_direction(alpha: float, beta: float = 0.0) -> np.ndarray:
@@ -55,6 +56,8 @@ def freestream_direction(alpha: float, beta: float = 0.0) -> np.ndarray:
     Positive sideslip ``beta`` is wind from the right (nose left of the
     velocity vector), the same convention as AVL.
     """
+    _check_angle("alpha", alpha)
+    _check_angle("beta", beta)
     ca, sa = np.cos(alpha), np.sin(alpha)
     cb, sb = np.cos(beta), np.sin(beta)
     return np.array([ca * cb, -sb, sa * cb])
@@ -162,6 +165,7 @@ def lift_direction(alpha: float) -> np.ndarray:
 
     The direction is normal to the free stream and is in the body x-z plane.
     """
+    _check_angle("alpha", alpha)
     return np.array([-np.sin(alpha), 0.0, np.cos(alpha)])
 
 
@@ -194,6 +198,7 @@ def ground_normal(alpha: float, beta: float = 0.0, phi: float = 0.0) -> np.ndarr
     direction (a wind-axis bank angle); positive ``phi`` puts the right wing
     nearer to the ground.
     """
+    _check_angle("phi", phi)
     v = freestream_direction(alpha, beta)
     k0 = lift_direction(alpha)
     k = k0 * np.cos(phi) + cross3(v, k0) * np.sin(phi)
@@ -204,11 +209,27 @@ def ground_normal(alpha: float, beta: float = 0.0, phi: float = 0.0) -> np.ndarr
 class GroundPlane:
     """Flat ground plane in body axes.
 
-    The points x on the plane satisfy ``dot(x, normal) = offset``.
+    The points x on the plane satisfy ``dot(x, normal) = offset``. A
+    normal that is not a unit vector is scaled to unit length, and the
+    offset [m] with it, so that the plane stays the same plane and
+    :meth:`height` is a distance in m.
     """
 
     normal: np.ndarray
     offset: float
+
+    def __post_init__(self) -> None:
+        _check_array("normal [-]", self.normal, (3,))
+        _finite_value("offset [m]", self.offset)
+        n = np.asarray(self.normal, dtype=float).reshape(3)
+        n_len = float(np.linalg.norm(n))
+        if not np.isfinite(n_len) or n_len <= 0.0:
+            raise ValueError(f"The ground normal must be a finite non-zero vector, got {self.normal}.")
+        if abs(n_len - 1.0) > 1e-12:
+            # A unit normal (to round-off) is kept as given, so its results do not change.
+            n = n / n_len
+            self.offset = float(self.offset) / n_len
+        self.normal = n
 
     def height(self, pts: np.ndarray) -> np.ndarray:
         """Distance of points above the ground (negative below)."""
@@ -255,6 +276,9 @@ def make_ground_plane(
         ``ref_point=Aircraft.root_point('qc')`` (or ``'te'``) with
         ``height_ref='ref'``.
     """
+    _check_length("h", h)
+    if ref_point is not None:
+        _check_array("ref_point [m]", ref_point, (3,))
     if h is None or h <= 0.0:
         raise ValueError(f"Ground height h={h} must be strictly positive.")
     k = ground_normal(alpha, beta, phi)
@@ -369,10 +393,15 @@ def _core_group(lattice: VortexLattice) -> np.ndarray:
 
 
 def panel_targets(lattice: VortexLattice, panels: np.ndarray) -> Targets:
-    """Cross-surface core data for evaluation points on the given panels."""
+    """Return the target cores and optional VLM boundary terms for these panels."""
     strip = lattice.panel_strip[np.asarray(panels)]
+    section = None
+    if lattice.fixed_control_points:
+        from ventorum.aero.section_slope import steady_rows
+
+        section = (steady_rows(lattice), panels)
     return Targets(group=_core_group(lattice)[strip],
-                   rc=CROSS_SURFACE_CORE_FRACTION * lattice.width[strip])
+                   rc=CROSS_SURFACE_CORE_FRACTION * lattice.width[strip], section=section)
 
 
 def check_ground_clearance(lattice: VortexLattice, ground: GroundPlane | None) -> float | None:
@@ -380,9 +409,17 @@ def check_ground_clearance(lattice: VortexLattice, ground: GroundPlane | None) -
     if ground is None:
         return None
     h_min = float(np.min(ground.height(lattice.all_points())))
-    if h_min <= 0.0:
+    # The chordwise legs of a cambered or flapped strip run through more
+    # nodes (a_kink, b_kink) than the points of all_points(); a node below
+    # the ground is also a strike. They are checked here only, so the
+    # reported clearance and the ground placement do not change.
+    h_check = h_min
+    for nodes in (getattr(lattice, "a_kink", None), getattr(lattice, "b_kink", None)):
+        if nodes is not None and np.size(nodes):
+            h_check = min(h_check, float(np.min(ground.height(np.asarray(nodes).reshape(-1, 3)))))
+    if h_check <= 0.0:
         raise GroundStrikeError(
-            f"Geometry touches or crosses the ground plane (minimum clearance {h_min:.4g} m). "
-            "No result is computed for a ground strike."
+            f"Geometry touches or crosses the ground plane (minimum clearance {h_check:.4g} m, a node of "
+            "the lattice or of a chordwise vortex leg). No result is computed for a ground strike."
         )
     return h_min

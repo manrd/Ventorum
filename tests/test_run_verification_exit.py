@@ -73,3 +73,23 @@ def test_exit_code_one_when_a_check_fails(script, tmp_path, monkeypatch, capsys)
 def test_committed_report_has_no_failed_check(script):
     text = (SCRIPT.parents[1] / "docs" / "verification_report.md").read_text(encoding="utf-8")
     assert script.failed_rows(text) == []
+
+
+def test_manual_section_point_step(script):
+    """Keep the user manual example in sync with the verification script."""
+    text = (SCRIPT.parents[1] / "docs" / "verification_report.md").read_text(encoding="utf-8")
+    start, end = "<!-- section-point:start -->", "<!-- section-point:end -->"
+    assert text.count(start) == text.count(end) == 1
+    assert text.split(start)[1].split(end)[0].strip() == script.section_point_step()
+
+
+@pytest.mark.parametrize("x", [-0.0, 0.0, -1e-9, 1e-9, -4.9e-6])
+def test_percent_near_zero_has_one_sign(script, x):
+    # A negative value that rounds to zero printed "-0.000 %" on some
+    # platforms and "+0.000 %" on others, so the reports differed.
+    assert script.pct(x) == "+0.000 %"
+
+
+def test_percent_keeps_the_sign_of_nonzero_values(script):
+    assert script.pct(-0.0123) == "-1.230 %"
+    assert script.pct(0.0123) == "+1.230 %"

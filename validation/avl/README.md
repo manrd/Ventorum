@@ -72,8 +72,11 @@ python validation/avl/compare.py --avl PATH --out DIR [--quick] [--workers N] [-
   column (`AVL_ST`). In ground effect its alpha derivatives change
   alpha against a ground that stays fixed in the body axes, which is
   a different quantity. A failed extra run gives `n/a` with a note.
-  AVL rate derivatives (from the `ST` table) are stored with
-  "Ventorum: not available yet".
+  The rate table compares Ventorum (body and free-stream wakes) with the
+  AVL `ST` rate derivatives in stability axes, per unit p b/(2V),
+  q c/(2V) and r b/(2V). The CD rows compare the Trefftz-plane drag of
+  Ventorum with the `ST` drag row of AVL, which is a different quantity,
+  so they can differ.
 * Table cells: `n/a` marks a cell that is empty by plan (for example
   the body-wake column in ground effect); `failed` marks a failed
   Ventorum solve or AVL run. The notes of the AVL writer (for example

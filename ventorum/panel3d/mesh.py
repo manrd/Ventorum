@@ -131,6 +131,12 @@ Published sources
 * Ladson, C. L., Brooks, C. W., Hill, A. S. and Sproles, D. W., 1996,
   Computer Program To Obtain Ordinates for NACA Airfoils, NASA TM-4741
   (closed trailing edge of the NACA 4-digit thickness law).
+* Heletkanycz, A., Coder, J. and Thurman, C., 2025, Airfoil Parameterization
+  using an Improved Class-Shape Transformation and Chebyshev Polynomials,
+  VFS Forum 81, equation 10 (square-root coordinate at a rounded nose).
+* Fritsch, F. N. and Carlson, R. E., 1980, Monotone Piecewise Cubic
+  Interpolation, SIAM Journal on Numerical Analysis 17, pp. 238-246
+  (bounds on the derivatives of a cubic Hermite interpolant).
 * Maskew, B., 1987, Program VSAERO Theory Document, NASA CR-4023,
   sections 2.2 and 3.1.4 (the Kutta condition is implied by the wake
   doublet; any panel edge may shed a wake and the user chooses a
@@ -158,7 +164,9 @@ side edge of the control, of width ``control_transition`` times the local
 chord. The builder adds a station at each end of the transition, and the
 stations inside it carry the deflection times the ramp factor. The
 surface stays continuous (a sealed edge, as the camber step of a vortex
-lattice), so there is no side face and no gap. With "gap" (and always at
+lattice), so there is no side face and no gap. The builder refuses a
+positive gap too small for both nominal half widths and a strip of a
+quarter of the smaller width. With "gap" (and always at
 an edge between two deflected controls) the mesh carries two spanwise
 stations at the same y (one deflected, one undeflected). The nodes that
 the two sections share (forward of the hinge) are common. The gap between
@@ -211,10 +219,11 @@ import math
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 
 import numpy as np
 
-from ventorum.geometry.lattice import _surface_eta, resolve_spacing, surface_reference_line
+from ventorum.geometry.lattice import _sorted_sections, _surface_eta, resolve_spacing, surface_reference_line
 
 __all__ = [
     "CONTROL_TRANSITION",
@@ -229,6 +238,7 @@ __all__ = [
     "combine_wake_cp_frac",
     "mesh_aircraft",
     "mesh_lifting_surface",
+    "section_nose_radius",
 ]
 
 #: Trailing-edge gap over local chord below which the edge counts as sharp.
@@ -242,6 +252,12 @@ _CTRL_TOL = 1e-9
 _NODE_MERGE_REL = 1e-9
 #: Parameter tolerance [-] of segment crossings in the side closure.
 _PARAM_TOL = 1e-9
+#: Smallest change of the secant slope dy/dx [-] at a section corner. A
+#: Ventorum choice: about 0.6 deg. On NACA 4412 with 41 uniform points the
+#: smooth inflection of the lower side gives a change below 0.006.
+_MIN_CORNER_TURN = 1e-2
+#: Distance aft of the nose [chord units] for the nose radius estimate.
+_NOSE_RADIUS_STEP = 1e-3
 #: Half-mesh root edges: |y| below this fraction of the mesh size [-].
 _Y_ROOT_REL = 1e-9
 #: Outward: component volume above this fraction of its size cubed [-].
@@ -313,6 +329,10 @@ FOLD_MARGIN = 0.05
 #: wider transition is resolved by fewer strips, so the spanwise sequence
 #: becomes monotonic at a coarser mesh. This is a method choice.
 CONTROL_TRANSITION = 0.2
+#: Smallest strip [-] between two separate transitions, as a fraction of the
+#: smaller nominal transition width in span parameter. The same quarter-width
+#: rule sets the smallest lattice row next to a hinge. This is a method choice.
+_MIN_GAP_STRIP = 0.25
 #: Accepted values of the trailing-edge and control-edge options.
 _TRAILING_EDGE_OPTIONS = ("close", "base")
 _CONTROL_EDGE_OPTIONS = ("transition", "gap")
@@ -407,16 +427,132 @@ def _split_selig(coords: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         raise ValueError("Each section_coords array needs at least 4 points.")
     if not np.all(np.isfinite(a)):
         raise ValueError("section_coords holds non-finite values.")
+    from ventorum.core.errors import InputError
+
+    area2 = np.sum(a[:, 0] * np.roll(a[:, 1], -1) - a[:, 1] * np.roll(a[:, 0], -1))
+    if area2 < 0.0:
+        raise InputError("section_coords is clockwise; use counterclockwise Selig order.")
     i_le = int(np.argmin(a[:, 0]))
     if i_le == 0 or i_le == a.shape[0] - 1:
         raise ValueError("section_coords has no leading-edge minimum inside the array.")
     return a[: i_le + 1][::-1], a[i_le:]
 
 
-def _resample_section(coords: np.ndarray, x_target: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Resample one section to the target x stations; interpolate y on x per surface."""
+def _resample_section_linear(coords: np.ndarray, x_target: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Interpolate the polygon in x/c [-] for comparisons and vertical edges."""
     up, lo = _split_selig(coords)
     return np.interp(x_target, up[:, 0], up[:, 1]), np.interp(x_target, lo[:, 0], lo[:, 1])
+
+
+def _section_side(side: np.ndarray, target: np.ndarray) -> np.ndarray:
+    """Interpolate one side from the nose to the trailing edge in chord units.
+
+    Heletkanycz, Coder and Thurman (2025, equation 10) use a square-root
+    coordinate at the nose. Use its magnitude on each side. A wedge has
+    a finite slope in x. Keep x when a line in x predicts the first
+    ordinate more closely than a line in the square-root coordinate.
+    Split at sharp turns, including two successive corners. The control
+    builder adds its hinge after this step.
+    """
+    from scipy.interpolate import CubicHermiteSpline, CubicSpline
+
+    x, y = side.T
+    if len(x) < 4:
+        return np.interp(target, x, y)
+    fraction = (x[1] - x[0]) / (x[2] - x[0])
+    dy = y[1] - y[0]
+    span = y[2] - y[0]
+    rounded = abs(dy - np.sqrt(fraction) * span) < abs(dy - fraction * span)
+    if rounded:
+        # A wedge with a turn at the first knot can pass the radius test.
+        # Check for a straight face in x after one or two turns.
+        slopes = np.diff(y[1:5]) / np.diff(x[1:5])
+        rounded = not np.any(np.abs(np.diff(slopes)) <= 1e-12)
+    t = np.sqrt(x - x[0]) if rounded else x
+    q = np.clip(target, x[0], x[-1])
+    if rounded:
+        q = np.sqrt(q - x[0])
+
+    # Compare a turn with its neighbours, or a pair with the two
+    # outside neighbours. At an end only one neighbour is available.
+    # A cut also needs a change of the secant slope dy/dx above
+    # _MIN_CORNER_TURN. Near an inflection the neighbours are almost
+    # straight, and a small smooth turn can pass the ratio test.
+    turn = np.abs(np.diff(np.diff(y) / np.diff(x))) > _MIN_CORNER_TURN
+    curvature = np.abs(np.diff(np.diff(y) / np.diff(t))) / (t[2:] - t[:-2])
+    nearby = np.r_[0., curvature, 0.]
+    corners = curvature > 4.0 * np.maximum(np.maximum(nearby[:-2], nearby[2:]), 1e-12)
+    # A sampled minimum x can give a large first difference on a
+    # rounded, cambered side. Keep the smooth nose in that case.
+    if rounded:
+        corners[0] = False
+    if len(curvature) > 2:
+        outside = np.maximum(nearby[:-3], nearby[3:])
+        pairs = np.minimum(curvature[:-1], curvature[1:]) > 4.0 * np.maximum(outside, 1e-12)
+        if rounded:
+            pairs[0] = False
+        corners[:-1] |= pairs
+        corners[1:] |= pairs
+    cuts = np.flatnonzero(corners & turn) + 1
+    limits = np.r_[0, cuts, len(t) - 1]
+    out = np.empty_like(q)
+    for start, end in zip(limits[:-1], limits[1:]):
+        u, z = t[start:end + 1], y[start:end + 1]
+        take = (q >= u[0]) & (q <= u[-1])
+        # Fritsch and Carlson (1980). Both end slopes divided by the
+        # interval secant must lie in [0, 3]. Preserve a shared derivative.
+        slope = CubicSpline(u, z)(u, 1)
+        sec = 3.0 * np.diff(z) / np.diff(u)
+        for sl in (slice(None, -1), slice(1, None)):
+            slope[sl] = np.clip(slope[sl], np.minimum(0., sec), np.maximum(0., sec))
+        out[take] = CubicHermiteSpline(u, z, slope)(q[take])
+    out[q == t[-1]] = y[-1]
+    return out
+
+
+def _resample_section(coords: np.ndarray, x_target: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return shape-preserving upper and lower ordinates at x/c [-].
+
+    Split at the minimum x of the Selig coordinates. Keep the input
+    frame, including any overhang ahead of the nominal nose. A vertical
+    edge or a reversal of x on a side has no single-valued spline. That
+    side keeps the polygon. The other side keeps its fit.
+    """
+    up, lo = _split_selig(coords)
+    return tuple(
+        np.interp(x_target, side[:, 0], side[:, 1]) if np.any(np.diff(side[:, 0]) <= 0.)
+        else _section_side(side, x_target)
+        for side in (up, lo)
+    )
+
+
+def section_nose_radius(coords: np.ndarray) -> float:
+    """Estimate the leading-edge radius of a section from its fitted sides.
+
+    The half thickness of a rounded nose is approximately
+    ``sqrt(2 r dx)`` at a distance ``dx`` aft of the nose. Evaluate the
+    fitted sides (see :func:`_resample_section`) at ``dx`` equal to
+    ``_NOSE_RADIUS_STEP`` aft of the minimum x and solve for ``r``. For
+    NACA 4-digit sections the result is close to ``1.1019 t**2`` (Abbott
+    and von Doenhoff, 1959, Theory of Wing Sections, section 6.4). A
+    sharp nose gives a small radius.
+
+    Parameters
+    ----------
+    coords : numpy.ndarray
+        Section coordinates in Selig order with shape (N, 2), in chord
+        units [-].
+
+    Returns
+    -------
+    float
+        Leading-edge radius in chord units [-].
+    """
+    up, _ = _split_selig(coords)
+    dx = _NOSE_RADIUS_STEP
+    yu, yl = _resample_section(coords, np.array([up[0, 0] + dx]))
+    half = 0.5 * float(yu[0] - yl[0])
+    return half * half / (2.0 * dx)
 
 
 def _rotate_vecs(v: np.ndarray, axis: np.ndarray, angle: np.ndarray | float) -> np.ndarray:
@@ -473,14 +609,38 @@ def _interp_rows(fr: np.ndarray, mat: np.ndarray, eta: np.ndarray) -> np.ndarray
     return out
 
 
+# Tolerance [chord units] of the unit-chord check of section coordinates.
+_UNIT_CHORD_TOL = 1e-6
+
+
 def _as_coord_list(section_coords: np.ndarray | Sequence[np.ndarray], n_sec: int) -> list[np.ndarray]:
     """Return one coordinate array per section."""
     if isinstance(section_coords, np.ndarray):
-        return [np.asarray(section_coords, dtype=float) for _ in range(n_sec)]
-    items = list(section_coords)
+        items = [section_coords] * n_sec
+    else:
+        items = list(section_coords)
     if len(items) != n_sec:
         raise ValueError(f"section_coords has {len(items)} arrays for {n_sec} sections.")
-    return [np.asarray(c, dtype=float) for c in items]
+    from ventorum.core.errors import InputError
+
+    arrays = [np.asarray(c, dtype=float) for c in items]
+    for a in arrays:
+        _split_selig(a)
+        # Keep a nominal nose point at the origin. A blunt leading edge
+        # can instead have its minimum-x points centred on the origin.
+        # Cambered sections can have an overhang forward of that point.
+        # The check refuses a section in other units or another frame. A
+        # tolerance of 1e-6 chord accepts coordinates whose nose point is
+        # rounded or guarded (for example a square root kept above 1e-12).
+        at_nose = np.any(np.linalg.norm(a, axis=1) <= _UNIT_CHORD_TOL)
+        leading = a[np.abs(a[:, 0] - np.min(a[:, 0])) <= _UNIT_CHORD_TOL]
+        if not at_nose and not np.allclose(np.mean(leading, axis=0), [0.0, 0.0], rtol=0.0, atol=_UNIT_CHORD_TOL):
+            raise InputError("section_coords must have unit chord with the leading-edge reference at (0, 0).")
+        # The target stations run from x/c = 0 to 1. The trailing-edge
+        # midpoint defines that reference, including a blunt edge.
+        if not np.allclose(0.5 * (a[0] + a[-1]), [1.0, 0.0], rtol=0.0, atol=_UNIT_CHORD_TOL):
+            raise InputError("section_coords must have unit chord with the trailing-edge midpoint at (1, 0).")
+    return arrays
 
 
 def _active_controls(surf) -> list:
@@ -568,6 +728,32 @@ def _span_length_rate(surf, eta: float) -> float:
     return float(np.hypot(y_ref[1] - y_ref[0], z_ref[1] - z_ref[0])) / max(b - a, 1e-300)
 
 
+def _ramp_width(surf, control, eta, chord_of=None, width=CONTROL_TRANSITION):
+    """Return the nominal transition width in span parameter [-] at a control edge.
+
+    Limit the requested length in local chords to the span of the control.
+    The steady builder supplies its chord function [m]. Moving controls
+    use the same linear interpolation before the builder runs.
+    """
+    if chord_of is None:
+        sections = _sorted_sections(surf)
+        chord = np.interp(eta, [s.y_frac for s in sections], [s.chord for s in sections])
+    else:
+        chord = chord_of(eta)
+    nominal = float(width) * float(chord) / max(_span_length_rate(surf, eta), 1e-300)
+    return min(nominal, float(control.eta_end) - float(control.eta_start))
+
+
+def _min_control_gap(inner_width: float, outer_width: float) -> float:
+    """Return the smallest positive gap [-] between two separate transitions.
+
+    The gap holds half of each nominal transition width [-] and a strip of
+    ``_MIN_GAP_STRIP`` times the smaller width. A smaller positive gap gives
+    a narrow strip between the two transition ends.
+    """
+    return 0.5 * (inner_width + outer_width) + _MIN_GAP_STRIP * min(inner_width, outer_width)
+
+
 def _transition_edge_lists(
     surf,
     eta_base: np.ndarray,
@@ -581,8 +767,9 @@ def _transition_edge_lists(
     the deflection changes linearly over a transition centred on the edge,
     of spanwise length *width* times the local chord. Each end of a
     transition becomes a station. The transition is not longer than the
-    control, does not reach past the root or the tip, and does not reach
-    into the transition of the next edge. At an edge between two deflected
+    control and does not reach past the root or the tip. Refuse a positive
+    gap if the nominal transitions overlap or leave a strip narrower than
+    :func:`_min_control_gap` allows. At an edge between two deflected
     controls the two stations at the same span parameter of
     :func:`_edge_lists` stay (gap with side panels).
 
@@ -615,27 +802,35 @@ def _transition_edge_lists(
             return None
         return _control_at_eta(e, controls)
 
-    # Boundaries: (eta, control, side) with side -1 at the start, +1 at the end.
+    # Check the nominal widths before the neighbour probe or any shortening.
+    # A shared edge has a side closure and needs no room for transitions.
+    # A positive gap needs both half widths and a smallest strip between them.
     bounds = []
-    for c in controls:
+    for c in sorted(controls, key=lambda ctrl: ctrl.eta_start):
         for b, sd in ((float(c.eta_start), -1.0), (float(c.eta_end), 1.0)):
             if _ETA_MERGE_TOL < b < 1.0 - _ETA_MERGE_TOL:
-                bounds.append((b, c, sd))
+                bounds.append((b, c, sd, _ramp_width(surf, c, b, chord_of, width)))
+    for (a, inner, _, w1), (b, outer, _, w2) in pairwise(bounds):
+        minimum = _min_control_gap(w1, w2)
+        if inner is not outer and 0.0 < b - a < minimum:
+            from ventorum.core.errors import InputError
+
+            raise InputError(
+                f"Surface {surf.name!r}: the transitions of controls {inner.name!r} and {outer.name!r} overlap. "
+                f"Use an eta gap of at least {minimum:.12g} or align the two edges exactly."
+            )
     gap_bounds = []
     ramps = []
-    for b, c, sd in bounds:
+    for b, c, sd, w in bounds:
         other = neighbour(b, sd)
         if other is not None and other is not c:
             gap_bounds.append(b)
         else:
-            ramps.append([b, c, sd, float(width) * float(chord_of(b)) / max(_span_length_rate(surf, b), 1e-300)])
-    # Limits of each ramp: inside the control, before the root or the tip,
-    # and before the transition or the gap of the next edge outside.
-    edges = sorted({b for b, _, _ in bounds} | {0.0, 1.0})
+            ramps.append([b, c, sd, w])
+    # Keep the original limits at the root, the tip and the next edge.
+    edges = sorted({b for b, _, _, _ in bounds} | {0.0, 1.0})
     for r in ramps:
         b, c, sd, w = r
-        span_c = float(c.eta_end) - float(c.eta_start)
-        w = min(w, span_c)
         nxt = [e for e in edges if (e - b) * sd > _ETA_MERGE_TOL]
         room = abs((min(nxt) if sd > 0 else max(nxt)) - b) if nxt else 0.0
         end_room = (1.0 - b) if sd > 0 else b
@@ -1851,7 +2046,7 @@ def _mesh_with_controls(
     )
 
 
-def _finish_mesh(built: dict, ns: int, half: bool, tip: str, mirror_full: bool, mirror_flip: bool, root_scale_warning: bool = False) -> PanelMesh:
+def _finish_mesh_reference(built: dict, ns: int, half: bool, tip: str, mirror_full: bool, mirror_flip: bool, root_scale_warning: bool = False) -> PanelMesh:
     """Mirror a one-sided build when needed and return the PanelMesh.
 
     Parameters
@@ -1936,6 +2131,222 @@ def _finish_mesh(built: dict, ns: int, half: bool, tip: str, mirror_full: bool, 
         root_scale_warning=bool(root_scale_warning),
         wake_cp_frac=None if wake_cp is None else np.array(wake_cp, dtype=float),
     )
+
+
+def _plain_mesh_bookkeeping_reference(upper, lower, sharp, tip, symmetric, wake_cp_frac):
+    """Retain scalar mesh indexing for bit-parity tests; section rows are in m."""
+    ns, nc1 = upper.shape[:2]
+    n_chord = nc1 - 1
+    nodes: list[np.ndarray] = []
+    station_of: list[int] = []
+
+    def add_node(p: np.ndarray, station: int) -> int:
+        nodes.append(np.asarray(p, dtype=float).reshape(3))
+        station_of.append(int(station))
+        return len(nodes) - 1
+
+    uid = np.full((ns, nc1), -1, dtype=np.int64)
+    lid = np.full((ns, nc1), -1, dtype=np.int64)
+    for j in range(ns):
+        uid[j, 0] = lid[j, 0] = add_node(0.5 * (upper[j, 0] + lower[j, 0]), j)
+        for k in range(1, n_chord):
+            uid[j, k] = add_node(upper[j, k], j)
+            lid[j, k] = add_node(lower[j, k], j)
+        if sharp[j]:
+            uid[j, n_chord] = lid[j, n_chord] = add_node(0.5 * (upper[j, n_chord] + lower[j, n_chord]), j)
+        else:
+            uid[j, n_chord] = add_node(upper[j, n_chord], j)
+            lid[j, n_chord] = add_node(lower[j, n_chord], j)
+
+    panels: list[list[int]] = []
+    kinds: list[str] = []
+    strip_of: list[int] = []
+    chord_of: list[int] = []
+    side_of: list[int] = []
+    up_pan = np.full((ns - 1, n_chord), -1, dtype=np.int64)
+    lo_pan = np.full((ns - 1, n_chord), -1, dtype=np.int64)
+
+    def add_panel(row: list[int], kind: str, s: int, k: int, sd: int) -> int:
+        panels.append([int(v) for v in row])
+        kinds.append(kind)
+        strip_of.append(s)
+        chord_of.append(k)
+        side_of.append(sd)
+        return len(panels) - 1
+
+    for j in range(ns - 1):
+        for k in range(n_chord):
+            up_pan[j, k] = add_panel([uid[j, k], uid[j, k + 1], uid[j + 1, k + 1], uid[j + 1, k]], "surface", j, k, 1)
+            lo_pan[j, k] = add_panel([lid[j, k], lid[j + 1, k], lid[j + 1, k + 1], lid[j, k + 1]], "surface", j, k, -1)
+        if sharp[j] and sharp[j + 1]:
+            pass
+        else:
+            add_panel([uid[j, n_chord], lid[j, n_chord], lid[j + 1, n_chord], uid[j + 1, n_chord]], "base", j, n_chord, 0)
+
+    def add_cap(station: int, flip: bool) -> None:
+        """Flat cap of the airfoil loop at one spanwise station."""
+        u = uid[station]
+        v = lid[station]
+        if n_chord == 1:
+            q: list[tuple[int, int, int, int]] = [(u[0], u[1], v[1], v[1])]
+        else:
+            q = [(u[0], u[1], v[1], v[1])]
+            for k in range(1, n_chord - 1):
+                q.append((u[k], u[k + 1], v[k + 1], v[k]))
+            if sharp[station]:
+                q.append((u[n_chord - 1], u[n_chord], v[n_chord - 1], v[n_chord - 1]))
+            else:
+                q.append((u[n_chord - 1], u[n_chord], v[n_chord], v[n_chord - 1]))
+        for row in q:
+            add_panel(_flip_panel(row) if flip else list(row), "tip", -1, -1, 0)
+
+    if tip == "flat":
+        add_cap(ns - 1, flip=False)
+        if not symmetric:
+            add_cap(0, flip=True)
+
+    wake: list[list[int]] = []
+    for j in range(ns - 1):
+        wake.append([int(up_pan[j, n_chord - 1]), int(lo_pan[j, n_chord - 1]), int(uid[j, n_chord]), int(uid[j + 1, n_chord])])
+
+    built = {
+        "nodes": nodes,
+        "station_of": station_of,
+        "panels": panels,
+        "kinds": kinds,
+        "strip": strip_of,
+        "chord_index": chord_of,
+        "side": side_of,
+        "wake": wake,
+        "wake_cp_frac": wake_cp_frac,
+        "n_strips": ns - 1,
+    }
+    return built
+
+
+def _plain_mesh_bookkeeping(upper, lower, sharp, tip, symmetric, wake_cp_frac):
+    """Build ordered node and panel arrays from section rows in m.
+
+    Keep the scalar builder's station, upper/lower and cap order. Merge
+    the leading edge and each sharp trailing edge before panel indexing.
+    """
+    ns, nc1 = upper.shape[:2]
+    nc = nc1 - 1
+    width = 2 * nc + 1
+    keep_nodes = np.ones((ns, width), dtype=bool)
+    keep_nodes[sharp, -1] = False
+    raw_nodes = np.empty((ns, width, 3))
+    raw_nodes[:, 0] = 0.5 * (upper[:, 0] + lower[:, 0])
+    raw_nodes[:, 1::2] = upper[:, 1:]
+    raw_nodes[:, 2::2] = lower[:, 1:]
+    raw_nodes[sharp, -2] = 0.5 * (upper[sharp, -1] + lower[sharp, -1])
+    starts = np.concatenate(([0], np.cumsum(width - sharp)[:-1]))
+    uid = starts[:, None] + np.concatenate(([0], np.arange(1, width, 2)))
+    lid = starts[:, None] + np.arange(0, width, 2)
+    lid[sharp, -1] = uid[sharp, -1]
+
+    base = ~(sharp[:-1] & sharp[1:])
+    keep_panels = np.ones((ns - 1, width), dtype=bool)
+    keep_panels[:, -1] = base
+    raw_panels = np.empty((ns - 1, width, 4), dtype=np.int64)
+    raw_panels[:, :2 * nc:2] = np.stack(
+        (uid[:-1, :-1], uid[:-1, 1:], uid[1:, 1:], uid[1:, :-1]), axis=-1,
+    )
+    raw_panels[:, 1:2 * nc:2] = np.stack(
+        (lid[:-1, :-1], lid[1:, :-1], lid[1:, 1:], lid[:-1, 1:]), axis=-1,
+    )
+    raw_panels[:, -1] = np.column_stack((uid[:-1, -1], lid[:-1, -1], lid[1:, -1], uid[1:, -1]))
+    panels = raw_panels[keep_panels]
+    counts = 2 * nc + base
+    panel_starts = np.concatenate(([0], np.cumsum(counts)[:-1]))
+    up_te = panel_starts + 2 * (nc - 1)
+    kinds = np.full(keep_panels.shape, "surface", dtype="U7")
+    kinds[:, -1] = "base"
+    strips = np.repeat(np.arange(ns - 1), counts)
+    chord_row = np.concatenate((np.repeat(np.arange(nc), 2), [nc]))
+    chord_i = np.broadcast_to(chord_row, keep_panels.shape)[keep_panels]
+    side_row = np.concatenate((np.tile([1, -1], nc), [0]))
+    sides = np.broadcast_to(side_row, keep_panels.shape)[keep_panels]
+    kinds = kinds[keep_panels]
+
+    if tip == "flat":
+        caps = []
+        for station in ([ns - 1] if symmetric else [ns - 1, 0]):
+            u, v = uid[station], lid[station]
+            cap = np.column_stack((u[:-1], u[1:], v[1:], v[:-1]))
+            cap[0] = [u[0], u[1], v[1], v[1]]
+            if nc > 1 and sharp[station]:
+                cap[-1] = [u[-2], u[-1], v[-2], v[-2]]
+            caps.append(_flip_panels(cap) if station == 0 else cap)
+        cap_panels = np.concatenate(caps)
+        panels = np.concatenate((panels, cap_panels))
+        kinds = np.concatenate((kinds, np.full(len(cap_panels), "tip")))
+        strips = np.concatenate((strips, np.full(len(cap_panels), -1)))
+        chord_i = np.concatenate((chord_i, np.full(len(cap_panels), -1)))
+        sides = np.concatenate((sides, np.zeros(len(cap_panels), dtype=np.int64)))
+    return {
+        "nodes": raw_nodes[keep_nodes],
+        "station_of": np.repeat(np.arange(ns), width - sharp),
+        "panels": panels, "kinds": kinds, "strip": strips,
+        "chord_index": chord_i, "side": sides,
+        "wake": np.column_stack((up_te, up_te + 1, uid[:-1, -1], uid[1:, -1])),
+        "wake_cp_frac": wake_cp_frac, "n_strips": ns - 1,
+    }
+
+
+def _flip_panels(panels):
+    """Reverse panel index rows and keep repeated triangle corners last."""
+    flipped = panels[:, [0, 3, 2, 1]].copy()
+    triangles = panels[:, 2] == panels[:, 3]
+    flipped[triangles] = panels[triangles][:, [0, 2, 1, 1]]
+    return flipped
+
+
+def _finish_mesh(built: dict, ns: int, half: bool, tip: str, mirror_full: bool, mirror_flip: bool, root_scale_warning: bool = False) -> PanelMesh:
+    """Mirror ordered mesh arrays with nodes in m and return the panel mesh."""
+    nodes = np.array(built["nodes"], dtype=float, copy=True).reshape(-1, 3)
+    station = np.asarray(built["station_of"], dtype=np.int64)
+    panels = np.array(built["panels"], dtype=np.int64).reshape(-1, 4)
+    kinds = np.asarray(built["kinds"], dtype=str)
+    strip = np.array(built["strip"], dtype=np.int64)
+    chord_i = np.asarray(built["chord_index"], dtype=np.int64)
+    side = np.asarray(built["side"], dtype=np.int64)
+    wake = np.array(built["wake"], dtype=np.int64).reshape(-1, 4)
+    wake_cp = built.get("wake_cp_frac")
+    if wake_cp is not None:
+        wake_cp = np.array(wake_cp, dtype=float)
+    if mirror_full:
+        mirrored = np.flatnonzero(station != 0)
+        index_map = np.arange(len(nodes), dtype=np.int64)
+        index_map[mirrored] = len(nodes) + np.arange(len(mirrored))
+        image = nodes[mirrored].copy()
+        image[:, 1] = -image[:, 1]
+        nodes = np.concatenate((nodes, image))
+        node_station = np.concatenate((ns - 1 + station, ns - 1 - station[mirrored]))
+        n_right = len(panels)
+        panels = np.concatenate((panels, _flip_panels(index_map[panels])))
+        kinds = np.tile(kinds, 2)
+        chord_i = np.tile(chord_i, 2)
+        side = np.tile(side, 2)
+        n_s = int(built["n_strips"])
+        strip = np.concatenate((np.where(strip >= 0, n_s + strip, strip),
+                                np.where(strip >= 0, n_s - 1 - strip, -1)))
+        wake_m = np.column_stack((wake[:, :2] + n_right, index_map[wake[:, 2:]]))
+        wake = np.concatenate((wake, wake_m))
+        if wake_cp is not None:
+            wake_cp = np.tile(wake_cp, 2)
+    else:
+        node_station = station.copy()
+        if mirror_flip:
+            nodes[:, 1] = -nodes[:, 1]
+            panels = _flip_panels(panels)
+    return PanelMesh(
+        nodes=nodes, panels=panels, component=np.zeros(len(panels), dtype=np.int64),
+        kind=kinds, wake_edges=wake, half=bool(half), tip=str(tip),
+        strip=strip, chord_index=chord_i, side=side, node_station=node_station,
+        root_scale_warning=bool(root_scale_warning), wake_cp_frac=wake_cp,
+    )
+
 
 
 def _has_nonzero_node_displacements(surf) -> bool:
@@ -2026,7 +2437,9 @@ def mesh_lifting_surface(
     control_transition : float
         Length of the transition over the local chord [-] (default
         ``CONTROL_TRANSITION``). It is shortened where the control, the
-        root, the tip or the next edge leave less room.
+        root, the tip or the next edge leave less room. A positive gap
+        between deflected controls must fit both nominal half widths and a
+        strip of a quarter of the smaller width.
     fold_guard : bool
         True (default) turns a station plane toward the plane of its inboard
         neighbour when the two sections would cross (see the module notes);
@@ -2044,6 +2457,9 @@ def mesh_lifting_surface(
 
     Raises
     ------
+    InputError
+        If the nominal transitions of two separate controls overlap or
+        leave too narrow a strip between them.
     ValueError
         For bad inputs, and for ``half=True`` with an antisymmetric control
         deflection on a symmetric surface.
@@ -2210,91 +2626,10 @@ def mesh_lifting_surface(
         upper[j] = qc[j] + chord_e[j] * ((xt - 0.25)[:, None] * cdir[j] + yu_e[j][:, None] * ndir[j])
         lower[j] = qc[j] + chord_e[j] * ((xt - 0.25)[:, None] * cdir[j] + yl_e[j][:, None] * ndir[j])
 
-    nodes: list[np.ndarray] = []
-    station_of: list[int] = []
-
-    def add_node(p: np.ndarray, station: int) -> int:
-        nodes.append(np.asarray(p, dtype=float).reshape(3))
-        station_of.append(int(station))
-        return len(nodes) - 1
-
-    uid = np.full((ns, nc1), -1, dtype=np.int64)
-    lid = np.full((ns, nc1), -1, dtype=np.int64)
-    for j in range(ns):
-        uid[j, 0] = lid[j, 0] = add_node(0.5 * (upper[j, 0] + lower[j, 0]), j)
-        for k in range(1, n_chord):
-            uid[j, k] = add_node(upper[j, k], j)
-            lid[j, k] = add_node(lower[j, k], j)
-        if sharp[j]:
-            uid[j, n_chord] = lid[j, n_chord] = add_node(0.5 * (upper[j, n_chord] + lower[j, n_chord]), j)
-        else:
-            uid[j, n_chord] = add_node(upper[j, n_chord], j)
-            lid[j, n_chord] = add_node(lower[j, n_chord], j)
-
-    panels: list[list[int]] = []
-    kinds: list[str] = []
-    strip_of: list[int] = []
-    chord_of: list[int] = []
-    side_of: list[int] = []
-    up_pan = np.full((ns - 1, n_chord), -1, dtype=np.int64)
-    lo_pan = np.full((ns - 1, n_chord), -1, dtype=np.int64)
-
-    def add_panel(row: list[int], kind: str, s: int, k: int, sd: int) -> int:
-        panels.append([int(v) for v in row])
-        kinds.append(kind)
-        strip_of.append(s)
-        chord_of.append(k)
-        side_of.append(sd)
-        return len(panels) - 1
-
-    for j in range(ns - 1):
-        for k in range(n_chord):
-            up_pan[j, k] = add_panel([uid[j, k], uid[j, k + 1], uid[j + 1, k + 1], uid[j + 1, k]], "surface", j, k, 1)
-            lo_pan[j, k] = add_panel([lid[j, k], lid[j + 1, k], lid[j + 1, k + 1], lid[j, k + 1]], "surface", j, k, -1)
-        if sharp[j] and sharp[j + 1]:
-            pass
-        else:
-            add_panel([uid[j, n_chord], lid[j, n_chord], lid[j + 1, n_chord], uid[j + 1, n_chord]], "base", j, n_chord, 0)
-
-    def add_cap(station: int, flip: bool) -> None:
-        """Flat cap of the airfoil loop at one spanwise station."""
-        u = uid[station]
-        v = lid[station]
-        if n_chord == 1:
-            q: list[tuple[int, int, int, int]] = [(u[0], u[1], v[1], v[1])]
-        else:
-            q = [(u[0], u[1], v[1], v[1])]
-            for k in range(1, n_chord - 1):
-                q.append((u[k], u[k + 1], v[k + 1], v[k]))
-            if sharp[station]:
-                q.append((u[n_chord - 1], u[n_chord], v[n_chord - 1], v[n_chord - 1]))
-            else:
-                q.append((u[n_chord - 1], u[n_chord], v[n_chord], v[n_chord - 1]))
-        for row in q:
-            add_panel(_flip_panel(row) if flip else list(row), "tip", -1, -1, 0)
-
     symmetric = bool(surf.is_symmetric)
-    if tip == "flat":
-        add_cap(ns - 1, flip=False)
-        if not symmetric:
-            add_cap(0, flip=True)
-
-    wake: list[list[int]] = []
-    for j in range(ns - 1):
-        wake.append([int(up_pan[j, n_chord - 1]), int(lo_pan[j, n_chord - 1]), int(uid[j, n_chord]), int(uid[j + 1, n_chord])])
-
-    built = {
-        "nodes": nodes,
-        "station_of": station_of,
-        "panels": panels,
-        "kinds": kinds,
-        "strip": strip_of,
-        "chord_index": chord_of,
-        "side": side_of,
-        "wake": wake,
-        "wake_cp_frac": _strip_cp_fractions(eta_e, eta_mids),
-        "n_strips": ns - 1,
-    }
+    built = _plain_mesh_bookkeeping(
+        upper, lower, sharp, tip, symmetric, _strip_cp_fractions(eta_e, eta_mids),
+    )
     mirror = bool(getattr(surf, "mirror_y", False))
     return _finish_mesh(
         built, ns, half=bool(half and symmetric), tip=tip,
@@ -2380,6 +2715,10 @@ def mesh_aircraft(
     surfs = list(aircraft.surfaces)
     for s in surfs:
         _check_no_node_displacements(s)
+    if kw.get("half", False) and any(not s.is_symmetric for s in surfs):
+        from ventorum.core.errors import InputError
+
+        raise InputError("A half aircraft mesh needs every surface to be symmetric.")
     if isinstance(section_coords_by_surface, dict):
         coord_list = []
         for i, s in enumerate(surfs):

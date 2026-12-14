@@ -50,13 +50,17 @@ def test_cpu_kernels_accept_float64_and_integer_inputs(kernel):
 
 
 @pytest.mark.gpu
-def test_warp_kernels_refuse_float32_arithmetic(monkeypatch):
-    """The Warp kernels refuse float32 arithmetic, also with float64 inputs."""
+@pytest.mark.parametrize("kb", ["warp", "torch"])
+def test_warp_kernels_refuse_float32_arithmetic(kb, monkeypatch):
+    """The GPU kernels (Warp and PyTorch) refuse float32 arithmetic, also with float64 inputs."""
     torch = pytest.importorskip("torch")
-    pytest.importorskip("warp")
     if not torch.cuda.is_available():
-        pytest.skip("A CUDA GPU is not available.")
-    from ventorum.panel3d.kernels_warp import influence_matrices_warp
+        pytest.skip("A GPU of PyTorch is not available.")
+    if kb == "warp":
+        pytest.importorskip("warp")
+        from ventorum.panel3d.kernels_warp import influence_matrices_warp
+    else:
+        from ventorum.panel3d.kernels_torch import influence_matrices_torch as influence_matrices_warp
 
     monkeypatch.delenv(UNSAFE_FLOAT32_ENV, raising=False)
     with pytest.raises(ValueError, match="refuse float32 arithmetic"):

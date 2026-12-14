@@ -16,13 +16,30 @@ from ventorum.panel3d import kernels as ref
 from ventorum.panel3d import kernels_numba as nb
 
 
-def _need_cuda():
-    """Skip the test when a CUDA GPU, PyTorch or Warp is missing."""
+class _KernelModule:
+    """The panel kernel module of one backend; a ``*_warp`` name gives the function of that backend."""
+
+    def __init__(self, module, kb: str):
+        self._module = module
+        self._kb = kb
+
+    def __getattr__(self, name: str):
+        if name.endswith("_warp"):
+            name = name[: -len("_warp")] + "_" + self._kb
+        return getattr(self._module, name)
+
+
+def _need_kernels(kb: str):
+    """Return (torch, kernels) of the panel kernel backend *kb* ("warp" or "torch"); skip when it cannot run."""
     torch = pytest.importorskip("torch")
-    pytest.importorskip("warp")
     if not torch.cuda.is_available():
-        pytest.skip("A CUDA GPU is not available.")
-    return torch
+        pytest.skip("A GPU of PyTorch is not available.")
+    if kb == "warp":
+        pytest.importorskip("warp")
+        from ventorum.panel3d import kernels_warp as module
+    else:
+        from ventorum.panel3d import kernels_torch as module
+    return torch, _KernelModule(module, kb)
 
 
 def _random_panels(seed: int = 7) -> np.ndarray:
@@ -258,12 +275,86 @@ def test_backend_selector() -> None:
         ref.influence_matrices_backend(points, panels, backend="cuda-please")
 
 
+def _rectangle_potential(x1, x2, y1, y2, z):
+    """Return the doublet potential of the rectangle [x1, x2] x [y1, y2] in the plane z = 0 [-].
+
+    The rectangle is given relative to the projection of the target, in m.
+    The target is at the signed height ``z`` in m above the plane. Each
+    corner term is the solid angle of a right triangle. For a target over
+    the rectangle the four terms have the same sign, so the sum does not
+    cancel. The potential is ``-Omega / (4 pi)``.
+    """
+    def corner(x, y):
+        return np.arctan(x * y / (z * np.sqrt(x * x + y * y + z * z)))
+
+    omega = corner(x2, y2) - corner(x1, y2) - corner(x2, y1) + corner(x1, y1)
+    return -omega / (4.0 * np.pi)
+
+
+def _thin_rectangles(n: int = 200, seed: int = 12345):
+    """Return targets, thin rectangles and their exact doublet potentials.
+
+    The rectangles lie in the plane z = 0 with aspect ratios from 1e1 to
+    1e5. Each target is over its own rectangle at a height of 1e-3 to 10
+    times the half width (both sides). The first four rows are the targets
+    on the axis of one rectangle, with two corner orders.
+
+    Returns
+    -------
+    points : numpy.ndarray
+        Targets with shape (K, 3) in m.
+    panels : numpy.ndarray
+        Panel corners with shape (K, 4, 3) in m.
+    expected : numpy.ndarray
+        Doublet potential of panel k at target k [-].
+    """
+    rng = np.random.default_rng(seed)
+    points, panels, expected = [], [], []
+    a, b = 0.005, 0.3  # Half lengths [m].
+    corners = np.array([[-a, -b, 0.], [a, -b, 0.], [a, b, 0.], [-a, b, 0.]])
+    for quad in (corners, np.roll(corners, 1, axis=0)):
+        for z in (-0.001, 0.001):
+            points.append([0.0, 0.0, z])
+            panels.append(quad)
+            expected.append(_rectangle_potential(-a, a, -b, b, z))
+    for _ in range(n):
+        b = 10.0 ** rng.uniform(-2.0, 0.0)
+        a = b * 10.0 ** rng.uniform(-5.0, -1.0)
+        z = a * 10.0 ** rng.uniform(-3.0, 1.0) * rng.choice([-1.0, 1.0])
+        px, py = a * rng.uniform(-0.9, 0.9), b * rng.uniform(-0.9, 0.9)
+        points.append([px, py, z])
+        panels.append([[-a, -b, 0.], [a, -b, 0.], [a, b, 0.], [-a, b, 0.]])
+        expected.append(_rectangle_potential(-a - px, a - px, -b - py, b - py, z))
+    return np.array(points), np.array(panels), np.array(expected)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "numba"])
+def test_cpu_solid_angle_near_thin_panels(backend: str) -> None:
+    """Keep the doublet potential accurate where the van Oosterom and Strackee terms cancel."""
+    points, panels, expected = _thin_rectangles()
+    kernel = ref.influence_matrices if backend == "numpy" else nb.influence_matrices_numba
+    _, c = kernel(points, panels, far_ratio=np.inf)
+    np.testing.assert_allclose(np.diag(c), expected, rtol=1e-12, atol=0.0)
+
+
 @pytest.mark.gpu
+@pytest.mark.parametrize("kb", ["warp", "torch"])
+def test_gpu_solid_angle_near_thin_panels(kb: str) -> None:
+    """Keep the GPU doublet potential accurate where the solid-angle terms cancel."""
+    torch, kernels = _need_kernels(kb)
+    points, panels, expected = _thin_rectangles()
+    _, c = kernels.influence_matrices_warp(points, panels, far_ratio=np.inf, dtype=torch.float64)
+    np.testing.assert_allclose(np.diag(c.cpu().numpy()), expected, rtol=1e-12, atol=0.0)
+    _, c_ref = ref.influence_matrices(points, panels, far_ratio=np.inf)
+    np.testing.assert_allclose(np.diag(c.cpu().numpy()), np.diag(c_ref), rtol=1e-12, atol=0.0)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("kb", ["warp", "torch"])
 @pytest.mark.parametrize("far_ratio", [5.0, np.inf])
-def test_warp_matrices_equal_numpy_float64(far_ratio: float) -> None:
+def test_warp_matrices_equal_numpy_float64(kb: str, far_ratio: float) -> None:
     """Warp float64 B and C equal numpy to 1e-12 on CUDA."""
-    torch = _need_cuda()
-    from ventorum.panel3d import kernels_warp as wpk
+    torch, wpk = _need_kernels(kb)
 
     panels = _random_panels()
     points = _targets_for(panels)
@@ -276,15 +367,15 @@ def test_warp_matrices_equal_numpy_float64(far_ratio: float) -> None:
 
 
 @pytest.mark.gpu
-def test_warp_float32_floor(unsafe_float32_kernels) -> None:
+@pytest.mark.parametrize("kb", ["warp", "torch"])
+def test_warp_float32_floor(kb: str, unsafe_float32_kernels) -> None:
     """Warp float32 stays within float32 round-off of the float64 reference.
 
     The test measures the error floor and states it. The gate is 1e-4;
     the expected floor is about 1e-6 relative. Exactly on-plane targets
     are excluded (see test_numba_float32_floor).
     """
-    torch = _need_cuda()
-    from ventorum.panel3d import kernels_warp as wpk
+    torch, wpk = _need_kernels(kb)
 
     panels = _random_panels()
     points = _targets_off_plane(panels)
@@ -394,15 +485,15 @@ def test_numba_float32_full_target_set(unsafe_float32_kernels) -> None:
 
 
 @pytest.mark.gpu
-def test_warp_float32_on_plane_and_self_terms(unsafe_float32_kernels) -> None:
+@pytest.mark.parametrize("kb", ["warp", "torch"])
+def test_warp_float32_on_plane_and_self_terms(kb: str, unsafe_float32_kernels) -> None:
     """Warp float32 keeps the on-plane terms and the self terms +1/2 on CUDA.
 
     Same targets as the numpy and Numba float32 test (rotated closed cube,
     collocation points rounded to float32 on their own). The floor is
     measured and printed, gate 1e-4.
     """
-    torch = _need_cuda()
-    from ventorum.panel3d import kernels_warp as wpk
+    torch, wpk = _need_kernels(kb)
 
     panels, colloc, mids = _rotated_cube()
     targets = np.vstack([colloc, mids])
@@ -425,13 +516,14 @@ def test_warp_float32_on_plane_and_self_terms(unsafe_float32_kernels) -> None:
 
 
 @pytest.mark.gpu
-def test_backend_selector_warp() -> None:
-    """The selector routes to warp on CUDA with results equal to numpy."""
-    torch = _need_cuda()
+@pytest.mark.parametrize("kb", ["warp", "torch"])
+def test_backend_selector_warp(kb: str) -> None:
+    """The selector routes to the GPU backend (warp or torch) with results equal to numpy."""
+    torch, _ = _need_kernels(kb)
     panels = _random_panels()[:3]
     points = _targets_for(panels)[:12]
     direct = ref.influence_matrices(points, panels)
-    got_b, got_c = ref.influence_matrices_backend(points, panels, backend="warp", dtype=torch.float64)
+    got_b, got_c = ref.influence_matrices_backend(points, panels, backend=kb, dtype=torch.float64)
     assert isinstance(got_b, torch.Tensor) and got_b.is_cuda
     _assert_parity(got_b.cpu().numpy(), direct[0], 1e-12, "warp selector B")
     _assert_parity(got_c.cpu().numpy(), direct[1], 1e-12, "warp selector C")

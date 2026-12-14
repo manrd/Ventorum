@@ -12,6 +12,14 @@ The theory manual gives, for each model in the code, the equations, the assumpti
 6. The verification cases that check it, in the [verification report](../verification_report.md).
 7. The references.
 
+## Sources and relation to other tools
+
+Ventorum implements published methods. Each model comes from the open literature: journal papers, books, conference papers and openly available technical reports (for example NASA reports on the NASA Technical Reports Server). The chapters cite the source of each equation. Ventorum uses a method because it is the state of the art for its purpose, or because it is a physically correct and well-established model, and the verification and validation reports check it.
+
+Some of these sources describe methods that other programs also use. An example is the theory report of the panel program VSAERO (B. Maskew, NASA CR-4023, 1987), which is a public description of low-order source and doublet panel methods, together with Morino and Kuo (1974) and Katz and Plotkin (2001). Ventorum shares such underlying models with other codes because they come from the same literature. Ventorum is not a copy, a port or an open-source version of any other program. Its code is written independently from the published equations. No source code of another program was read, copied or translated (see the contributor rules in `AGENTS.md`). Other programs appear in this documentation only as named references or as black-box tools in comparisons.
+
+Names of other programs are used only to identify them. Ventorum has no affiliation with their owners.
+
 The values of the model parameters come from the code (the API reference shows them). The verification results come from `validation/run_verification.py` and are in the verification report, not in the chapters. Where a chapter gives a result value to explain a method or a limit, the value comes from a test that the chapter names or from a study of the method; such a value is rounded and is not a verification result.
 
 | Chapter | Model | Main references |
@@ -23,6 +31,7 @@ The values of the model parameters come from the code (the API reference shows t
 | [Vortex-lattice method](vortex_lattice.md) | Bent horseshoe vortices on chordwise panels and deformed geometry | V. M. Falkner (1943); Katz and Plotkin (2001); M. Drela (2014) |
 | [Compressibility](compressibility.md) | Prandtl-Glauert rule and Goethert transformation for subsonic flow | B. H. Goethert (1946); M. Drela (2014); J. Katz and A. Plotkin (2001) |
 | [Forces and moments](forces_and_moments.md) | Kutta-Joukowski near-field forces, Trefftz-plane induced drag, section data, static derivatives | Katz and Plotkin (2001); Drela (2014); E. Trefftz (1921) |
+| [Slender bodies](bodies.md) | Elliptic sections, added mass, isolated lift and moments | M. M. Munk (1924), H. Lamb (1932), H. Multhopp (1942), J. R. Spreiter (1950) |
 | [Ground effect](ground_effect.md) | Method of images over flat ground, height and bank derivatives (one state or a sweep), Irodov criterion | C. Wieselsberger (1921); K. V. Rozhdestvensky (2000, 2006); R. D. Irodov (1970) |
 | [Adjoint gradients](gradients.md) | Discrete adjoint gradients of the vortex lattice and the linear and nonlinear lifting lines | J. R. R. A. Martins and J. T. Hwang (2013); J. R. R. A. Martins and A. Ning (2021) |
 | [Control surfaces](control_surfaces.md) | Thin-airfoil flap theory, panel deflection and section modification, hinge moments, control derivatives | H. Glauert (1926); Katz and Plotkin (2001); Etkin and Reid (1996) |
@@ -60,6 +69,7 @@ numerical_lifting_line
 vortex_lattice
 compressibility
 forces_and_moments
+bodies
 ground_effect
 gradients
 control_surfaces

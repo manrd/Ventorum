@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import time
 import warnings
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -18,6 +19,24 @@ from ventorum.core.trust import (
     evaluate_aerodynamic_trust,
     spanwise_stats_batch,
 )
+from ventorum.solvers.linear import LLTSettings
+
+
+def test_mach_boundary_and_user_manuals():
+    """The penalty starts strictly above the stated Mach limit [-]."""
+    from ventorum.core.constants import A_SL, MACH_LIMIT_INCOMPRESSIBLE
+
+    limit = MACH_LIMIT_INCOMPRESSIBLE
+    wing = LiftingSurface(semi_span=4.0, sections=[WingSection(0, 1.0), WingSection(1, 1.0)])
+    for m in (np.nextafter(limit, 0.0), limit, np.nextafter(limit, 1.0), 0.31):
+        fc = FlightCondition(mach=m, V_inf=A_SL * m, alpha=np.radians(4.0))
+        trust = vt.analyze(wing, fc, vt.SolverSettings(n_panels=8, n_chord=4)).totals.trust
+        assert (trust.factors["compressibility"] > 0) == (m > limit)
+        assert trust.rating == ("HIGH" if m <= limit else "LOW" if m < 0.31 else "UNRELIABLE")
+    for page in ("user/conventions.md", "user/solvers.md", "theory/compressibility.md"):
+        manual = (Path(__file__).parents[1] / "docs" / page).read_text(encoding="utf-8").lower()
+        assert f"from {limit} to below" not in manual
+        assert f"above {limit}" in manual
 
 
 def test_trust_score_high_aspect_ratio_straight_wing():
@@ -91,8 +110,9 @@ def test_trust_score_sweep_angle_penalty():
         ],
         sweep_le=np.radians(35.0),
     )
+    settings = LLTSettings(solver_type="linear", section_point="quarter_chord")
     with pytest.warns(RuntimeWarning):
-        result = vt.analyze(wing, alpha_deg=4.0, V_inf=40.0, solver="linear")
+        result = vt.analyze(wing, alpha_deg=4.0, V_inf=40.0, settings=settings)
 
     trust = result.totals.trust
     assert trust is not None
@@ -326,6 +346,20 @@ def test_low_ar_high_alpha():
     assert t20.factors["side_edge_vortex"] > 0.0
     assert t20.rating != "HIGH"
     assert any("Polhamus 1966" in m for m in t20.warnings)
+
+
+@pytest.mark.parametrize("sweep_deg", [50.0, 56.0, 60.0])
+@pytest.mark.parametrize("alpha_deg", [12.0, -20.0])
+def test_low_ar_vortex_lift_at_all_sweeps(sweep_deg, alpha_deg):
+    """The sweep changes the warning but keeps the vortex-lift penalty."""
+    trust = evaluate_aerodynamic_trust(
+        AR=1.5, max_sweep_rad=np.radians(sweep_deg), solver_type="vlm", n_chord=16,
+        condition=FlightCondition(alpha=np.radians(alpha_deg)), CL=0.4, CDi=0.04,
+    )
+    assert trust.factors["side_edge_vortex"] == 0.25
+    assert trust.rating != "HIGH"
+    edge = "side edges" if sweep_deg == 50.0 else "leading-edge vortex lift"
+    assert any(edge in warning and "Polhamus" in warning for warning in trust.warnings)
 
 
 def test_mach_uses_altitude():
@@ -818,3 +852,29 @@ def test_panel_solver_result_has_the_morino_note():
     from ventorum.core.trust import morino_kutta_note
 
     assert morino_kutta_note(float(residual)) in res.totals.trust.warnings
+
+
+@pytest.mark.parametrize("residual,rating,score", [
+    (1e-13, "HIGH", 0.9), (1e-12, "HIGH", 0.9), (2e-12, "MODERATE", 0.65), (1e-3, "MODERATE", 0.65),
+    (2e-3, "UNRELIABLE", 0.0), (float("nan"), "UNRELIABLE", 0.0),
+])
+def test_refinement_cap_of_float32_solves(residual, rating, score):
+    from ventorum.core.trust import cap_refinement_trust
+
+    trust = TrustScore(score=0.9, rating="HIGH", warnings=["w"])
+    capped = cap_refinement_trust(trust, residual, 1e-12, 0.5, 0.01, 0.02)
+    assert (capped.rating, capped.score) == (rating, score)
+    assert (capped is trust) == (rating == "HIGH")
+    if rating != "HIGH":
+        assert capped.factors["float32_refinement"] == pytest.approx(0.9 - score)
+        assert capped.uncertainty_CL > trust.uncertainty_CL
+    assert trust.rating == "HIGH" and trust.warnings == ["w"]
+
+
+def test_refinement_cap_never_raises_a_rating():
+    from ventorum.core.trust import cap_refinement_trust
+
+    low = TrustScore(score=0.5, rating="LOW")
+    assert cap_refinement_trust(low, 1e-6, 1e-12, 0.5, 0.01, None) is low
+    capped = cap_refinement_trust(low, 1.0, 1e-12, 0.5, 0.01, None)
+    assert (capped.rating, capped.score) == ("UNRELIABLE", 0.0)

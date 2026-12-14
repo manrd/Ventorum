@@ -97,6 +97,14 @@ The vortex-lattice solver reproduces this scaling.
 
 ### Section quantities
 
+These section formulas describe the inviscid lattice result. The viscous
+alpha-correction coupling still uses an incompressible section relation.
+It has no section compressibility rule for the Prandtl-Glauert factor.
+At nonzero Mach it adds a runtime warning and a result trust note. Its
+effective angle and polar lookup can differ from the inviscid formulas
+below, also when the correction angle is zero. A polar made at the flight
+Mach number does not remove this limit.
+
 The Prandtl-Glauert rule scales every section pressure coefficient by $1/\beta$ (Glauert 1928; Anderson, *Fundamentals of Aerodynamics*, chapter on subsonic compressible flow over airfoils). The solve on the stretched lattice gives this scaling to the lift and to the camber lift. Two section quantities are added after the solve, so they get the scaling there:
 
 - The constant section moment $C_{m0}$ of a linear airfoil:
@@ -126,10 +134,12 @@ The Prandtl-Glauert rule scales every section pressure coefficient by $1/\beta$ 
 
 ## Envelope
 
-- Scope: incompressible flow, Mach number below 0.3. With `FlightCondition.mach` from 0.3 to below 0.7, the vortex lattice applies the Prandtl-Glauert correction in the form of Goethert; the result is an estimate with the trust rating UNRELIABLE. A Mach number of 0.7 or more is refused with `ValidityError` (`ventorum.core.constants.MACH_LIMIT_REFUSED`).
-- Above $M = 0.3$ (`ventorum.core.constants.MACH_LIMIT_INCOMPRESSIBLE`) the trust score gives a warning and a penalty that grows with the Mach number. With $M \ge 0.7$ the local flow can become supersonic near the critical Mach number; shocks and wave drag can appear, and the linear rule has no meaning there.
+- In free air, the vortex lattice applies the Prandtl-Glauert correction in the form of Goethert when `FlightCondition.mach` is positive.
+- The compressibility rule gives no penalty for a rated Mach number of 0.3 or less (`ventorum.core.constants.MACH_LIMIT_INCOMPRESSIBLE`). Above 0.3 and below 0.7 the result is an estimate outside the valid range. The trust score gives a warning and a penalty that increases with Mach number up to its cap. The rating is normally UNRELIABLE. Just above the limit, floating-point rounding can give a score of 0.40 (LOW).
+- The solver refuses a stated Mach number of 0.7 or more with `ValidityError` (`ventorum.core.constants.MACH_LIMIT_REFUSED`). Near the critical Mach number, local flow can become supersonic. The linear correction cannot model shocks or wave drag.
 - A speed above $M = 0.3$ with `mach` None or 0 gets the same warning and penalty, with $M = V_\infty / a$ (ISA speed of sound at the air density); no correction is applied.
 - A stated Mach number that differs from $V_\infty / a$ by more than 0.05 (`ventorum.core.constants.MACH_SPEED_TOLERANCE`) gives a `RuntimeWarning` and a trust note. Here $a$ is the ISA speed of sound at the flight-condition density (340.29 m/s at sea level), the same value as in the envelope check above, so the two checks cannot disagree. The correction uses the stated Mach number. The trust score gives the compressibility penalty of the larger of the two Mach numbers (a cap rule), so a speed above Mach 0.3 with a smaller stated Mach number is rated as the speed.
+- Body rates: the steady solvers give the trust score the largest local onset speed $|V_\infty \mathbf{d} - \boldsymbol{\Omega} \times (\mathbf{r} - \mathbf{r}_\text{ref})|$, with $\mathbf{d}$ the free-stream direction (the vortex lattice and the lifting lines at the leading- and trailing-edge nodes, the mean-surface points and the strip quarter chords; the 3D panel method at the mesh nodes; both halves). The speed is the norm of a linear function of the position, so its largest value is at an extreme point of the surface: a pitch rate about the quarter-chord line gives its largest speed at an edge. The compressibility rule then uses the rated Mach number times that speed divided by $V_\infty$, and a value above 0.3 gives a warning and the penalty of that Mach number.
 - The VLM solver (`solver_type="vlm"`) supports the compressibility correction on the CPU and GPU paths.
 - The lifting-line solvers (linear, nonlinear, and Fourier) refuse `mach > 0` and raise `ValidityError`.
 - Ground effect refuses `mach > 0` and raises `ValidityError`.

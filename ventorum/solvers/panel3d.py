@@ -26,7 +26,8 @@ and its :class:`ventorum.panel3d.solver.PanelSolver` with the factorized
 systems in the cache of :mod:`ventorum.panel3d.cache`. A later solve of the
 same geometry with the same mesh and solver settings uses them again: a
 new angle of attack, sideslip or body rate in free air needs no new
-factorization. The results are the same bits as without the cache.
+factorization. Cached and uncached results agree to round-off. Ground
+GMRES solves can differ in their last digits when they reuse another anchor.
 ``ventorum.panel3d.clear_cache()`` frees the cache.
 
 The mesh uses the defaults of :func:`ventorum.panel3d.mesh.mesh_lifting_surface`:
@@ -41,10 +42,10 @@ Backend selection
 ``"cpu"`` keeps the solve on the CPU; inside a CPU worker thread the
 ``"auto"`` device stays on the CPU; otherwise :func:`ventorum.gpu.use_gpu`
 decides with the work of the dense systems (influence evaluations,
-``N^2`` per system, twice in ground effect). The panel method has no cost
-model of its own yet, so the decision uses the thresholds of the vortex
-lattice. On the GPU the precision is :func:`ventorum.gpu.get_precision`.
-On the CPU the numpy reference kernels are used.
+``N^2`` per system, twice in ground effect) and the panel cost rule.
+On the GPU the precision is :func:`ventorum.gpu.get_precision`.
+On the CPU auto selection uses Numba when installed, and the numpy
+reference kernels otherwise.
 
 Published sources
 -----------------
@@ -84,7 +85,7 @@ from ventorum.aero.system import (
     rotation_velocity,
 )
 from ventorum.airfoil import airfoil
-from ventorum.core.errors import ValidityError
+from ventorum.core.errors import InputError, ValidityError
 from ventorum.core.datatypes import (
     Aircraft,
     FlightCondition,
@@ -101,6 +102,7 @@ from ventorum.core.trust import (
     PANEL3D_ROOT_SCALE_WARNING,
     evaluate_aerodynamic_trust,
     panel3d_convergence_notes,
+    panel3d_swept_nose_notes,
 )
 from ventorum.geometry.lattice import (
     _AirfoilBlender,
@@ -108,6 +110,8 @@ from ventorum.geometry.lattice import (
     _surface_eta,
     airfoil_linear_properties,
     resolve_spacing,
+    root_axis_pairs,
+    surface_edge_geometry,
     surface_reference_line,
 )
 from ventorum.panel3d.images import (
@@ -116,10 +120,13 @@ from ventorum.panel3d.images import (
 )
 from ventorum.panel3d.mesh import (
     CONTACT_GAP_FRACTION,
+    CONTROL_TRANSITION,
     PanelMesh,
+    _active_controls,
     _check_mesh,
     _check_no_node_displacements,
     _steep_root,
+    _transition_edge_lists,
     check_contact,
     combine_wake_cp_frac,
     mesh_lifting_surface,
@@ -131,7 +138,15 @@ from ventorum.panel3d.post import _condition_arrays
 from ventorum.panel3d.solver import PanelResult, PanelSolver
 from ventorum.solvers.base import BaseSolver
 from ventorum.solvers.lattice_base import LatticeSolver, as_aircraft
-from ventorum.utils.validation import validate_aircraft
+from ventorum.utils.validation import (
+    _check_array,
+    _check_dense_matrix_size,
+    _check_length,
+    _validate_solver_settings,
+    check_flight_condition_values,
+    check_symmetric_root_on_plane,
+    validate_aircraft,
+)
 
 __all__ = ["PanelMethodSolver"]
 
@@ -145,6 +160,10 @@ _TRUST_NOTES_NO_WARN = {
 #: method chose the smallest count for which no test wing gets the mesh
 #: warning of the trust score.
 _DEFAULT_N_CHORD = 40
+
+#: Wake length limits in spans of the main surface [-].
+_MIN_WAKE_SPANS = 0.5
+_WARN_WAKE_SPANS = 2.0
 
 #: Accepted values of the panel options of :class:`SolverSettings`.
 _KUTTA_OPTIONS = ("morino", "pressure")
@@ -170,17 +189,21 @@ _GEOMETRY_HELPERS = (
     "_build_geometry", "mesh_lifting_surface", "_check_mesh", "_surface_strip_maps", "_assign_strips",
     "_strip_metadata", "_combined_metadata", "_sorted_sections", "_surface_eta", "resolve_spacing",
     "surface_reference_line", "_AirfoilBlender", "airfoil_linear_properties", "_check_self_intersection",
-    "_steep_root",
+    "_steep_root", "_active_controls", "_transition_edge_lists",
 )
 
 
 def _geometry_helpers() -> tuple:
-    """Return the helper objects of the mesh data (this module and the lattice module)."""
+    """Return the helper objects of the mesh data and its bookkeeping."""
     from ventorum.geometry import lattice as lattice_module
+    from ventorum.panel3d import mesh as mesh_module
 
     module = globals()
     return tuple(module.get(name) for name in _GEOMETRY_HELPERS) + (
         getattr(lattice_module, "compute_surface_n_panels", None),
+        mesh_module._plain_mesh_bookkeeping,
+        mesh_module._finish_mesh,
+        mesh_module._flip_panels,
     )
 
 
@@ -400,6 +423,23 @@ def _ground_of(condition: FlightCondition, ground: GroundPlane | None, ref_point
     return GroundPlane(normal=np.asarray(gp[0], dtype=float), offset=float(gp[1]))
 
 
+def _shedding_chords(mesh: PanelMesh, metadata: list[dict]) -> np.ndarray:
+    """Return the two endpoint chords [m] of each wake edge on the full mesh."""
+    edges = mesh.wake_edges
+    component = mesh.component[edges[:, 0]]
+    station = mesh.node_station[edges[:, 2:]]
+    chords = np.empty(station.shape)
+    for index, meta in enumerate(metadata):
+        local = component == index
+        rows = station[local]
+        chord = meta["edge_chord"]
+        if meta["is_symmetric"]:
+            # The full mesh numbers stations from the left tip to the right tip.
+            rows = np.abs(rows - (len(chord) - 1))
+        chords[local] = chord[rows]
+    return chords
+
+
 def _strip_metadata(mesh: PanelMesh) -> np.ndarray | None:
     """Return a per-panel strip index of a mesh, or None when the mesh has none."""
     for name in _STRIP_METADATA_NAMES:
@@ -501,6 +541,89 @@ def _surface_strip_maps(
     panels = np.asarray(sub.panels, dtype=int)
     centroids = np.mean(nodes[panels], axis=1)
     # Repeated corners of triangles: use the mean of the distinct corners.
+    repeated = ((panels[:, 0] == panels[:, 1]) | (panels[:, 0] == panels[:, 2])
+                | (panels[:, 0] == panels[:, 3]) | (panels[:, 1] == panels[:, 2])
+                | (panels[:, 1] == panels[:, 3]) | (panels[:, 2] == panels[:, 3]))
+    for i in np.flatnonzero(repeated):
+        row = panels[i]
+        uniq = list(dict.fromkeys(int(a) for a in row))
+        if len(uniq) < 4:
+            centroids[i] = np.mean(nodes[uniq], axis=0)
+    offset = np.asarray(surf.position, dtype=float).reshape(3)
+    symmetric = bool(surf.is_symmetric)
+    mirror_side = symmetric and not half
+    left = np.zeros(panels.shape[0], dtype=bool)
+    c_right = centroids.copy()
+    if mirror_side:
+        # The mirror side of a symmetric surface lies at y < 0.
+        left = centroids[:, 1] < 0.0
+        c_right[left, 1] = -c_right[left, 1]
+    elif bool(getattr(surf, "mirror_y", False)) and not symmetric:
+        c_right[:, 1] = -c_right[:, 1]
+
+    strip = _assign_strips(c_right, surf, eta_e, offset)
+    meta = _strip_metadata(sub)
+    if meta is not None:
+        # Strip index of the mesh builder: a full symmetric surface numbers
+        # its strips from the left tip (0) to the right tip (2 n - 1), a half
+        # mesh or a one-sided surface from the root (0) to the tip (n - 1);
+        # tip and side panels have -1. It is used when its strips are the
+        # lattice strips (the stations of a control can add mesh strips).
+        valid = meta >= 0
+        n_meta = int(np.max(meta[valid])) + 1 if np.any(valid) else 0
+        if mirror_side and n_meta == 2 * n_span:
+            left = np.where(valid, meta < n_span, left)
+            strip = np.where(
+                valid, np.where(meta < n_span, n_span - 1 - meta, meta - n_span), strip
+            )
+        elif not mirror_side and n_meta == n_span:
+            strip = np.where(valid, meta, strip)
+
+    indices = np.arange(len(panels)) + first_panel
+    right = [indices[(strip == j) & ~left].tolist() for j in range(n_span)]
+    left_map = ([indices[(strip == n_span - 1 - j) & left].tolist()
+                 for j in range(n_span)] if mirror_side else None)
+    return right, left_map
+
+
+def _surface_strip_maps_reference(
+    sub: PanelMesh,
+    surf: LiftingSurface,
+    n_span: int,
+    eta_e: np.ndarray,
+    first_panel: int,
+    half: bool,
+) -> tuple[list[list[int]], list[list[int]] | None]:
+    """Map the panels of one surface to the lattice strips.
+
+    Parameters
+    ----------
+    sub : PanelMesh
+        Mesh of the surface alone.
+    surf : LiftingSurface
+        Surface definition.
+    n_span : int
+        Spanwise strips on the semi-span [-].
+    eta_e : numpy.ndarray
+        Spanwise stations of the strips with shape (n_span + 1,) [-].
+    first_panel : int
+        Index of the first panel of the surface in the combined mesh.
+    half : bool
+        True if the surface is meshed as the right half only.
+
+    Returns
+    -------
+    right_strip_panels : list of list of int
+        Panel indices (combined mesh) of each strip on the right side, root
+        to tip.
+    left_strip_panels : list of list of int or None
+        Panel indices of each strip on the left side, left tip to root, or
+        None on a half mesh or for a surface without a mirror side.
+    """
+    nodes = np.asarray(sub.nodes, dtype=float)
+    panels = np.asarray(sub.panels, dtype=int)
+    centroids = np.mean(nodes[panels], axis=1)
+    # Repeated corners of triangles: use the mean of the distinct corners.
     for i, row in enumerate(panels):
         uniq = list(dict.fromkeys(int(a) for a in row))
         if len(uniq) < 4:
@@ -546,8 +669,49 @@ def _surface_strip_maps(
     return right, (left_map if mirror_side else None)
 
 
-def _strip_onset_speed(condition: FlightCondition, points: np.ndarray, ref_point: np.ndarray) -> np.ndarray:
-    """Return the onset speed [m/s] at the strip quarter-chord *points* (m, 3) [m].
+def _strip_geometric_angle(condition, meta, ref_point, *, left=False):
+    """Return the strip onset angle [rad] in its chord-normal plane.
+
+    With body rates use the onset at the three-quarter chord [m], as in
+    the lattice strip output (Katz and Plotkin 2001).
+    """
+    chord_dir, normal = meta["chord_dir"], meta["normal"]
+    points = meta["qc_mid"] + 0.5 * meta["chord"][:, None] * chord_dir
+    if left:
+        mirror = np.array([1.0, -1.0, 1.0])
+        chord_dir, normal, points = chord_dir[::-1] * mirror, normal[::-1] * mirror, points[::-1] * mirror
+    onset = float(condition.V_inf) * freestream_direction(condition.alpha, condition.beta)
+    if has_rates(condition):
+        onset = onset + rotation_velocity(condition, points, ref_point)
+    return np.arctan2(np.sum(normal * onset, axis=1), np.sum(chord_dir * onset, axis=1))
+
+
+def _strip_span_axes(meta):
+    """Return unit pitch axes [-] in strip order, normal to the section planes."""
+    span = np.cross(meta["normal"], meta["chord_dir"])
+    span /= np.linalg.norm(span, axis=1)[:, None]
+    # Use the same planar limit as the panel section coupling.
+    planar = (np.abs(span[:, 0]) < 1e-12) & (np.abs(span[:, 2]) < 1e-12) & (span[:, 1] > 0.0)
+    span[planar] = (0.0, 1.0, 0.0)
+    return span
+
+
+def _strip_lift_axes(span, direction, lift_axis):
+    """Return section lift directions [-] normal to the in-plane onset.
+
+    The direction is the unit onset crossed with the section span axis
+    (Katz and Plotkin 2001). A purely spanwise onset gives zero lift.
+    Strips whose span axis is +y keep the aircraft lift axis, also with body rates.
+    """
+    axis = np.cross(direction, span)
+    norm = np.linalg.norm(axis, axis=-1, keepdims=True)
+    axis = np.divide(axis, norm, out=np.zeros_like(axis), where=norm > 1e-12)
+    planar = np.all(span == (0.0, 1.0, 0.0), axis=-1)
+    return np.where(planar[:, None], lift_axis, axis)
+
+
+def _strip_onset(condition: FlightCondition, points: np.ndarray, ref_point: np.ndarray) -> np.ndarray:
+    """Return the onset velocity [m/s] at the strip quarter-chord *points* (m, 3) [m].
 
     The onset is the free stream plus the velocity of the body rates about
     *ref_point* [m] (:func:`ventorum.aero.system.rotation_velocity`), without
@@ -557,7 +721,39 @@ def _strip_onset_speed(condition: FlightCondition, points: np.ndarray, ref_point
     rot = rotation_velocity(condition, points, ref_point)
     if rot is not None:
         u = u + rot
-    return np.linalg.norm(u, axis=1)
+    return u
+
+
+def _max_onset_speed(condition: FlightCondition, solver) -> float | None:
+    """Return the largest onset speed [m/s] at the mesh nodes with body rates, else None.
+
+    The onset is the free stream plus the body-rate velocity about the
+    moment reference point, without the induced velocity. A half mesh also
+    uses its mirror image, because a roll or yaw rate is not symmetric.
+    """
+    if not has_rates(condition):
+        return None
+    nodes = np.asarray(solver.mesh.nodes, dtype=float)
+    if solver.mesh.half:
+        nodes = np.vstack([nodes, nodes * np.array([1.0, -1.0, 1.0])])
+    return float(np.max(np.linalg.norm(_strip_onset(condition, nodes, solver.ref_point), axis=1)))
+
+
+def _strip_moment_points(solver):
+    """Return panel area centroids [m] without round-off changes on parallelograms.
+
+    A triangle or parallelogram has its area centroid at the collocation
+    point. Keep the original bits there. Compare opposite edges within
+    coordinate round-off to include translated and rotated panels.
+    """
+    corners = solver.body_verts
+    scale = np.max(np.abs(corners), axis=(1, 2))
+    tol = 8.0 * np.finfo(float).eps * scale
+    opposite = (corners[:, 1] - corners[:, 0]) - (corners[:, 2] - corners[:, 3])
+    parallelogram = np.max(np.abs(opposite), axis=1) <= tol
+    triangle = np.all(corners[:, 2] == corners[:, 3], axis=1)
+    return np.where((parallelogram | triangle)[:, None], solver.centroids,
+                    solver._moment_points[:len(solver.areas)])
 
 
 def _spanwise_results_batch(solver, panel_results, conditions, strip_maps, metadata):
@@ -567,19 +763,25 @@ def _spanwise_results_batch(solver, panel_results, conditions, strip_maps, metad
     per-condition SpanwiseResult objects with their documented SI units.
     Quarter-chord arms are formed before reduction, as in the scalar path.
     """
-    maps, quarter_chords, surfaces = [], [], []
+    maps, quarter_chords, spans, surfaces = [], [], [], []
     for (right, left), meta in zip(strip_maps, metadata):
         first = len(maps)
         qc = meta["pos_mid"].copy()
         qc[:, 0] += 0.25 * meta["chord"]
         maps.extend(right)
         quarter_chords.extend(qc)
+        span = _strip_span_axes(meta)
+        spans.append(span)
         if left is not None:
             qc_left = qc[::-1].copy()
             qc_left[:, 1] *= -1
             maps.extend(left)
             quarter_chords.extend(qc_left)
+            # The pitch axis is an axial vector. Reflection reverses x and z.
+            spans.append(span[::-1] * [-1.0, 1.0, -1.0])
         surfaces.append((first, len(right), left is not None))
+    spans = np.concatenate(spans)
+    tilted = np.any(spans != (0.0, 1.0, 0.0))
     lengths = np.fromiter(map(len, maps), dtype=int)
     row = np.repeat(np.arange(len(maps)), lengths)
     col = np.concatenate([np.asarray(ids, dtype=int) for ids in maps])
@@ -589,7 +791,7 @@ def _spanwise_results_batch(solver, panel_results, conditions, strip_maps, metad
     owner = np.zeros(len(solver.areas), dtype=int)
     owner[col] = row
     quarter_chords = np.asarray(quarter_chords, dtype=float).reshape(-1, 3)
-    arm = solver.centroids - quarter_chords[owner]
+    arm = _strip_moment_points(solver) - quarter_chords[owner]
     out = [[] for _ in conditions]
     size = max(1, panel_solver_module._CONDITION_BATCH_BYTES // solver._condition_bytes())
     for start in range(0, len(conditions), size):
@@ -602,9 +804,14 @@ def _spanwise_results_batch(solver, panel_results, conditions, strip_maps, metad
         # quarter-chord point, the rule of the lattice strips. Cd_i stays on
         # q_inf (a part of the total induced drag).
         q_strip = np.broadcast_to(q[:, None], (len(chunk), len(maps))).copy()
+        direction = np.broadcast_to(drag_axis[:, None, :], (*q_strip.shape, 3)).copy() if tilted else None
         for i, c in enumerate(chunk):
             if has_rates(c):
-                q_strip[i] = 0.5 * rho[i] * _strip_onset_speed(c, quarter_chords, solver.ref_point) ** 2
+                onset = _strip_onset(c, quarter_chords, solver.ref_point)
+                u = np.linalg.norm(onset, axis=1)
+                q_strip[i] = 0.5 * rho[i] * u**2
+                if tilted:
+                    direction[i] = onset / np.maximum(u[:, None], 1e-300)
         cp = np.array([r.cp for r in panel_results[start:start + size]])
         force = -cp[..., None] * solver.areas[:, None] * solver.normals * q[:, None, None]
         moment = np.cross(arm, force)
@@ -615,15 +822,19 @@ def _spanwise_results_batch(solver, panel_results, conditions, strip_maps, metad
 
         strip_force = reduce_panels(force)
         strip_moment = reduce_panels(moment)
-        lift = np.sum(strip_force * lift_axis[:, None, :], axis=-1)
+        lift_axis = lift_axis[:, None, :]
+        if tilted:
+            lift_axis = _strip_lift_axes(spans, direction, lift_axis)
+        lift = np.sum(strip_force * lift_axis, axis=-1)
+        pitch = np.sum(strip_moment * spans, axis=-1) if tilted else strip_moment[..., 1]
         drag = np.sum(strip_force * drag_axis[:, None, :], axis=-1)
-        alpha = np.array([c.alpha for c in chunk])[:, None]
         for meta, (first, n, has_left) in zip(metadata, surfaces):
             stop = first + n * (2 if has_left else 1)
             ids = np.arange(first, stop)
             area, chord, width = meta["area"], meta["chord"], meta["width"]
             a0, alpha0 = meta["a0"], meta["alpha_L0"]
             y = meta["pos_mid"][:, 1]
+            geometric = np.array([_strip_geometric_angle(c, meta, solver.ref_point) for c in chunk])
             if has_left:
                 # The incidence rows are right then left. Public strips
                 # are left tip to right tip.
@@ -634,15 +845,18 @@ def _spanwise_results_batch(solver, panel_results, conditions, strip_maps, metad
                 a0 = np.concatenate([a0[::-1], a0])
                 alpha0 = np.concatenate([alpha0[::-1], alpha0])
                 y = np.concatenate([-y[::-1], y])
+                geometric_left = np.array([_strip_geometric_angle(c, meta, solver.ref_point, left=True)
+                                           for c in chunk])
+                geometric = np.concatenate([geometric_left, geometric], axis=1)
             cl = lift[:, ids] / np.maximum(q_strip[:, ids] * area, 1e-300)
             cdi = drag[:, ids] / np.maximum(q[:, None] * area, 1e-300)
-            cm = strip_moment[:, ids, 1] / np.maximum(q_strip[:, ids] * area * chord, 1e-300)
+            cm = pitch[:, ids] / np.maximum(q_strip[:, ids] * area * chord, 1e-300)
             local = lift[:, ids] / np.maximum(width, 1e-300)
             gamma = local / np.maximum(rho * speed, 1e-300)[:, None]
             # 2 Gamma / (V_inf c) = local_lift / (q_inf c): the free-stream rule of the lattice.
             cl_ff = 2.0 * gamma / np.maximum(speed[:, None] * chord, 1e-300)
             effective = alpha0 + cl / np.maximum(a0, 1e-9)
-            induced = alpha - effective
+            induced = geometric - effective
             arrays = dict(Cl=cl, Cd_i=cdi, Cm_section=cm, local_lift=local,
                           gamma=gamma, alpha_eff=effective, alpha_i=induced, Cl_freestream=cl_ff)
             if meta["is_symmetric"] and not has_left:
@@ -650,6 +864,12 @@ def _spanwise_results_batch(solver, panel_results, conditions, strip_maps, metad
                           for key, a in arrays.items()}
                 y = np.concatenate([-y[::-1], y])
                 chord = np.concatenate([chord[::-1], chord])
+            elif meta.get("mirror_y", False):
+                # Strips run from the left tip to the root (y increasing), as
+                # in the lattice and on the left half of a symmetric surface.
+                arrays = {key: a[:, ::-1] for key, a in arrays.items()}
+                y = y[::-1]
+                chord = chord[::-1]
             for i in range(len(chunk)):
                 out[start + i].append(SpanwiseResult(
                     y=y, chord=chord, surface_name=meta["name"],
@@ -664,19 +884,24 @@ def _spanwise_reference(solver, p_res, cond, surface_strip_maps, surface_geom_me
     q_inf = 0.5 * float(cond.rho) * v_inf**2
     rated = has_rates(cond)
 
-    def q_cl(points: np.ndarray) -> np.ndarray | float:
-        """Dynamic pressure [Pa] of the strip Cl and Cm_section at the quarter-chord *points* (lattice rule)."""
-        if not rated:
-            return q_inf
-        return 0.5 * float(cond.rho) * _strip_onset_speed(cond, points, solver.ref_point) ** 2
     l_hat, d_hat = lift_direction(alpha), freestream_direction(alpha, beta)
+
+    def section_data(points, span):
+        """Return dynamic pressure [Pa] and lift directions [-] at the quarter chords [m]."""
+        if not rated:
+            return np.full(len(points), q_inf), _strip_lift_axes(span, d_hat, l_hat)
+        onset = _strip_onset(cond, points, solver.ref_point)
+        speed = np.linalg.norm(onset, axis=1)
+        direction = onset / np.maximum(speed[:, None], 1e-300)
+        return 0.5 * float(cond.rho) * speed**2, _strip_lift_axes(span, direction, l_hat)
+
     x_hat = np.array([1.0, 0.0, 0.0])
     # Evaluate forces on mesh panels
     # p_res.cp corresponds to solver.mesh panels (half mesh if use_half)
     cp_arr = p_res.cp
     areas = solver.areas
     normals = solver.normals
-    centroids = solver.centroids
+    centroids = _strip_moment_points(solver)
 
     # Panel pressure forces in geometry axes: dF = -Cp * q_inf * Area * n
     dF_panel = -cp_arr[:, None] * areas[:, None] * normals * q_inf
@@ -697,26 +922,26 @@ def _spanwise_reference(solver, p_res, cond, surface_strip_maps, surface_geom_me
         r_drag = np.empty(n_sp)
         r_cm = np.empty(n_sp)
         r_qc = r_mid + 0.25 * r_chord[:, None] * x_hat[None, :]
-        r_q = np.broadcast_to(q_cl(r_qc), (n_sp,))
+        r_span = _strip_span_axes(meta)
+        r_q, r_axis = section_data(r_qc, r_span)
         for j in range(n_sp):
             p_ids = r_map[j]
             fj = np.sum(dF_panel[p_ids], axis=0) if p_ids else np.zeros(3)
-            r_lift[j] = float(np.dot(fj, l_hat))
+            r_lift[j] = float(np.dot(fj, r_axis[j]))
             r_drag[j] = float(np.dot(fj, d_hat))
 
             # Quarter-chord point
             qc_j = r_mid[j] + 0.25 * r_chord[j] * x_hat
             arm = centroids[p_ids] - qc_j[None, :] if p_ids else np.zeros((0, 3))
             mj = np.sum(np.cross(arm, dF_panel[p_ids]), axis=0) if p_ids else np.zeros(3)
-            # Pitching moment (nose up): My in body axes
-            r_cm[j] = float(mj[1]) / max(float(r_q[j]) * r_area[j] * r_chord[j], 1e-300)
+            r_cm[j] = float(mj @ r_span[j]) / max(float(r_q[j]) * r_area[j] * r_chord[j], 1e-300)
 
-        r_cl = r_lift / np.maximum(q_cl(r_qc) * r_area, 1e-300)
+        r_cl = r_lift / np.maximum(r_q * r_area, 1e-300)
         r_cdi = r_drag / np.maximum(q_inf * r_area, 1e-300)
         r_local_lift = r_lift / np.maximum(r_width, 1e-300)
         r_gamma = r_local_lift / max(float(cond.rho) * v_inf, 1e-300)
         r_alpha_eff = meta["alpha_L0"] + r_cl / np.maximum(meta["a0"], 1e-9)
-        r_alpha_i = alpha - r_alpha_eff
+        r_alpha_i = _strip_geometric_angle(cond, meta, solver.ref_point) - r_alpha_eff
 
         if meta["is_symmetric"]:
             if l_map is not None:
@@ -725,25 +950,26 @@ def _spanwise_reference(solver, p_res, cond, surface_strip_maps, surface_geom_me
                 l_drag = np.empty(n_sp)
                 l_cm = np.empty(n_sp)
                 l_qc = r_qc[::-1] * np.array([1.0, -1.0, 1.0])
-                l_q = np.broadcast_to(q_cl(l_qc), (n_sp,))
+                l_span = r_span[::-1] * [-1.0, 1.0, -1.0]
+                l_q, l_axis = section_data(l_qc, l_span)
                 for k in range(n_sp):
                     p_ids = l_map[k]
                     j = n_sp - 1 - k
                     fk = np.sum(dF_panel[p_ids], axis=0) if p_ids else np.zeros(3)
-                    l_lift[k] = float(np.dot(fk, l_hat))
+                    l_lift[k] = float(np.dot(fk, l_axis[k]))
                     l_drag[k] = float(np.dot(fk, d_hat))
 
                     qc_k = np.array([r_mid[j, 0], -r_mid[j, 1], r_mid[j, 2]]) + 0.25 * r_chord[j] * x_hat
                     arm = centroids[p_ids] - qc_k[None, :] if p_ids else np.zeros((0, 3))
                     mk = np.sum(np.cross(arm, dF_panel[p_ids]), axis=0) if p_ids else np.zeros(3)
-                    l_cm[k] = float(mk[1]) / max(float(l_q[k]) * r_area[j] * r_chord[j], 1e-300)
+                    l_cm[k] = float(mk @ l_span[k]) / max(float(l_q[k]) * r_area[j] * r_chord[j], 1e-300)
 
-                l_cl = l_lift / np.maximum(q_cl(l_qc) * r_area[::-1], 1e-300)
+                l_cl = l_lift / np.maximum(l_q * r_area[::-1], 1e-300)
                 l_cdi = l_drag / np.maximum(q_inf * r_area[::-1], 1e-300)
                 l_local_lift = l_lift / np.maximum(r_width[::-1], 1e-300)
                 l_gamma = l_local_lift / max(float(cond.rho) * v_inf, 1e-300)
                 l_alpha_eff = meta["alpha_L0"][::-1] + l_cl / np.maximum(meta["a0"][::-1], 1e-9)
-                l_alpha_i = alpha - l_alpha_eff
+                l_alpha_i = _strip_geometric_angle(cond, meta, solver.ref_point, left=True) - l_alpha_eff
             else:
                 # Symmetric flow reflection on half mesh
                 l_lift = r_lift[::-1]
@@ -765,15 +991,17 @@ def _spanwise_reference(solver, p_res, cond, surface_strip_maps, surface_geom_me
             alpha_eff_full = np.concatenate([l_alpha_eff, r_alpha_eff])
             alpha_i_full = np.concatenate([l_alpha_i, r_alpha_i])
         else:
-            y_full = r_mid[:, 1]
-            chord_full = r_chord
-            cl_full = r_cl
-            cdi_full = r_cdi
-            cm_full = r_cm
-            local_lift_full = r_local_lift
-            gamma_full = r_gamma
-            alpha_eff_full = r_alpha_eff
-            alpha_i_full = r_alpha_i
+            # A mirror_y surface runs from the left tip to the root (y increasing).
+            order = slice(None, None, -1) if meta.get("mirror_y", False) else slice(None)
+            y_full = r_mid[order, 1]
+            chord_full = r_chord[order]
+            cl_full = r_cl[order]
+            cdi_full = r_cdi[order]
+            cm_full = r_cm[order]
+            local_lift_full = r_local_lift[order]
+            gamma_full = r_gamma[order]
+            alpha_eff_full = r_alpha_eff[order]
+            alpha_i_full = r_alpha_i[order]
 
         spanwise_list.append(
             SpanwiseResult(
@@ -950,6 +1178,7 @@ def _build_geometry(
     sub_meshes: list[PanelMesh] = []
 
     ref_semi = max((s.semi_span for s in ac.surfaces), default=1.0)
+    root_pairs = root_axis_pairs(ac)
     steep_root = False
     for s_idx, (surf, coords) in enumerate(zip(ac.surfaces, section_coords_by_surface)):
         if getattr(settings, "proportional_panels", False) and surf.n_panels is None:
@@ -964,6 +1193,11 @@ def _build_geometry(
         else:
             n_span = surf.n_panels if surf.n_panels is not None else settings.n_panels
 
+        # Check the basic mesh before allocating its nodes. Controls can
+        # add stations and panels, so the solve also checks the final count.
+        halves = 2 if surf.is_symmetric and not use_half else 1
+        caps = halves if surf.is_symmetric else 2
+        _check_dense_matrix_size(n_panels_total + (2 * halves * int(n_span) + caps) * n_chord)
         sub = mesh_lifting_surface(
             surf,
             coords,
@@ -991,6 +1225,11 @@ def _build_geometry(
         x_ref, y_ref, z_ref = surface_reference_line(surf, eta_mid)
         offset = np.asarray(surf.position, dtype=float).reshape(3)
         pos_mid = np.column_stack([x_ref, y_ref, z_ref]) + offset
+        # A mirror_y surface is the mirror image (y -> -y) of its geometry,
+        # position included (as its mesh): its strips lie at y < 0.
+        mirrored = bool(getattr(surf, "mirror_y", False)) and not bool(surf.is_symmetric)
+        if mirrored:
+            pos_mid[:, 1] = -pos_mid[:, 1]
 
         chords_def = np.array([float(s.chord) for s in _sorted_sections(surf)])
         strip_chords = np.interp(eta_mid, fr, chords_def)
@@ -1001,6 +1240,14 @@ def _build_geometry(
         edge_ch = np.interp(eta_e, fr, chords_def)
         strip_area = 0.5 * (edge_ch[:-1] + edge_ch[1:]) * strip_width
 
+        # The skin has extra stations at the sides of a deflected control.
+        active = _active_controls(surf)
+        if active:
+            stations, _, _ = _transition_edge_lists(
+                surf, eta_e, active, lambda e, f=fr, c=chords_def: float(np.interp(e, f, c)), CONTROL_TRANSITION,
+            )
+            edge_ch = np.interp(stations, fr, chords_def)
+
         # Linear airfoil properties for alpha_eff
         blender = _AirfoilBlender(_sorted_sections(surf))
         afs = [blender.at(float(e)) for e in eta_mid]
@@ -1008,15 +1255,35 @@ def _build_geometry(
         a0 = np.array([p[0] for p in props], dtype=float)
         alpha_L0 = np.array([p[1] for p in props], dtype=float)
 
+        edges = surface_edge_geometry(surf, eta_e, root_pairs[s_idx])
+        cdir = edges["chord_dir"][:-1] + edges["chord_dir"][1:]
+        cdir /= np.linalg.norm(cdir, axis=1)[:, None]
+        span = np.diff(edges["qc"], axis=0)
+        if np.all(span[:, 2] == 0.0):
+            # On a planar wing each section lies at constant y. Sweep
+            # moves the quarter chord but does not turn the pitch axis.
+            span[:, 0] = 0.0
+        normal = np.cross(cdir, span)
+        normal /= np.linalg.norm(normal, axis=1)[:, None]
+        qc_mid = 0.5 * (edges["qc"][:-1] + edges["qc"][1:])
+        if mirrored:
+            mirror = np.array([1.0, -1.0, 1.0])
+            cdir, normal, qc_mid = cdir * mirror, normal * mirror, qc_mid * mirror
+
         surface_geom_meta.append({
             "name": surf.name,
             "is_symmetric": bool(surf.is_symmetric),
+            "mirror_y": mirrored,
             "pos_mid": pos_mid,
             "chord": strip_chords,
+            "edge_chord": edge_ch,
             "width": strip_width,
             "area": strip_area,
             "a0": a0,
             "alpha_L0": alpha_L0,
+            "chord_dir": cdir,
+            "normal": normal,
+            "qc_mid": qc_mid,
         })
 
         sub_meshes.append(sub)
@@ -1289,8 +1556,7 @@ class _SectionCurve:
 
     A subclass gives :meth:`lift`, :meth:`slope` and :meth:`clearance`.
     :meth:`invert` finds the angle at which the section has a given lift
-    with a bracketed root finder (Brent 1973). The inversion of the
-    section line is the start value.
+    with a bracketed root finder (Brent 1973) on the attached branch.
     """
 
     def clearance(self, angle):
@@ -1307,41 +1573,61 @@ class _SectionCurve:
         start : float
             Start value [rad]: the inversion of the section line.
         slope : float
-            Slope of the section line [1/rad]. Its sign gives the search
-            direction.
+            Slope of the section line [1/rad] for the fallback at ground contact.
 
         Returns
         -------
         tuple
             The angle ``alpha`` [rad] with ``Cl(alpha) = cl``, the local
-            slope ``dCl/dalpha`` [1/rad] there, and a flag. The search
-            stays in the angles between -90 and +90 deg at which the
-            section clears the ground. When *cl* is outside the lift range
-            of these angles, the angle is the tangent continuation from
-            the last angle of the range, and the flag is True.
+            slope ``dCl/dalpha`` [1/rad] there, and a flag. Follow the
+            attached branch from zero incidence to the first extremum.
+            Hold the angle at that extremum if the lift goes beyond it.
+            If ground contact limits the range first, continue the last
+            clear tangent. If the slope vanishes in the last interval
+            before contact, continue from the peak with the slope of
+            the section line. If the section touches the ground or the
+            lift slope is not positive at zero incidence, return *start*,
+            *slope* and the flag. The flag is True outside the branch.
         """
         import scipy.optimize
 
-        lower, upper = -0.5 * np.pi + 1e-6, 0.5 * np.pi - 1e-6
-        a0 = float(np.clip(start, lower, upper))
+        limit = 0.5 * np.pi - 1e-6
+        a0 = 0.0
         if self.clearance(a0) <= 0.0:
+            # There is no clear origin for the attached branch.
             return float(start), float(slope), True
         f0 = self.lift(a0) - cl
         if f0 == 0.0:
             return a0, self.slope(a0), False
-        direction = -np.sign(f0) * (1.0 if slope >= 0.0 else -1.0)
-        step = max(abs(f0 / slope) if slope != 0.0 else 0.0, np.radians(0.01))
+        if self.slope(a0) <= 0.0:
+            # A lift slope at or below zero at zero incidence gives no
+            # attached branch. Use the section line and set the flag.
+            return float(start), float(slope), True
+        direction = -np.sign(f0)
+        # An expanding bracket can cross both roots at a peak. Check the
+        # slope in small intervals before testing the lift at the far end.
+        step = np.radians(5.0)
         while True:
-            a1 = a0 + direction * step
-            edge = False
-            if a1 < lower or a1 > upper:
-                a1 = upper if direction > 0 else lower
+            a1 = direction * min(abs(a0) + step, limit)
+            edge = abs(a1) == limit
+            # Leave room for the central difference on the pitch curve.
+            ground_limit = self.clearance(a1 + direction * GROUND_CURVE_STEP) <= 0.0
+            if ground_limit:
+                contact = scipy.optimize.brentq(self.clearance, a0, a1 + direction * GROUND_CURVE_STEP,
+                                                xtol=1e-13)
+                a1 = contact - direction * (GROUND_CURVE_STEP + 1e-9)
                 edge = True
-            if self.clearance(a1) <= 0.0:
-                # Stop a small distance before the attitude of ground contact.
-                a1 = float(scipy.optimize.brentq(self.clearance, a0, a1, xtol=1e-13))
-                a1 -= direction * 1e-9
-                edge = True
+            local = self.slope(a1)
+            if local <= 0.0:
+                a1 = scipy.optimize.brentq(self.slope, a0, a1, xtol=GROUND_CURVE_XTOL)
+                excess = direction * (cl - self.lift(a1))
+                rounding = 16 * np.finfo(float).eps * max(1.0, abs(cl))
+                if excess >= -rounding:
+                    if ground_limit and excess > rounding and slope > 0.0:
+                        # A horizontal tangent has no inverse. Anchor the
+                        # section-line continuation at the last peak.
+                        return float(a1 + direction * excess / slope), float(slope), True
+                    return float(a1), 0.0, bool(excess > rounding)
             f1 = self.lift(a1) - cl
             if np.sign(f1) != np.sign(f0):
                 root = scipy.optimize.brentq(lambda a: self.lift(a) - cl, min(a0, a1), max(a0, a1),
@@ -1349,10 +1635,8 @@ class _SectionCurve:
                                              maxiter=200)
                 return float(root), self.slope(root), False
             if edge:
-                local = self.slope(a1)
                 return float(a1 - f1 / local), float(local), True
             a0, f0 = a1, f1
-            step *= 2.0
 
 
 class _FreeSectionCurve(_SectionCurve):
@@ -1480,7 +1764,7 @@ class _GroundPitchCurve(_SectionCurve):
     the ground. Each attitude needs one 2D Morino solve with images
     (Katz and Plotkin 2001, method of images). :meth:`invert` finds the
     attitude at which the section has a given lift with a bracketed root
-    finder (Brent 1973). The inversion of the tangent is the start value.
+    finder (Brent 1973) on the attached branch.
 
     Parameters
     ----------
@@ -1735,11 +2019,14 @@ class PanelMethodSolver(BaseSolver):
         condition : FlightCondition or sequence of FlightCondition
             Operating free-stream condition(s).
         settings : SolverSettings
-            Discretization and solution knobs. The chordwise count
+            Discretization and solution settings. The chordwise count
+            must be at least 2. The count
             ``n_chord`` [-] (40 when None) also goes to the trust score:
             it sets the chordwise rule of
             :func:`ventorum.core.trust.panel3d_mesh_checks` and, in ground
             effect, the rule for chordwise panels longer than the gap.
+            The wake length [m] must be at least half the span of the
+            main surface. A length below two spans gives a trust note.
         ground : GroundPlane or None, optional
             Ground plane of all conditions (normal and offset in m). If
             None, ``condition.h`` sets the ground, as for the vortex
@@ -1751,7 +2038,8 @@ class PanelMethodSolver(BaseSolver):
         -------
         SolverResult or list of SolverResult
             ``details["cp"]`` holds the panel pressure coefficients of the
-            solved mesh, ``details["dispatch"]`` the backend, device,
+            solved mesh. The keys ``device`` and ``precision`` in ``details``
+            give the values from ``details["dispatch"]``. This record gives the backend, device,
             precision, the factorizations of this call
             (``factorization_count``) and whether the call used a cached
             solver (``cached_solver``). On the float32 GPU path,
@@ -1784,24 +2072,39 @@ class PanelMethodSolver(BaseSolver):
         study costs about ``1 + 2 (1.5**3 + 1.5**6)`` (about 30) times one
         base solve. It is off by default.
         """
+        ac = as_aircraft(aircraft)
+        validate_aircraft(ac)
+        if ac.bodies:
+            from ventorum.bodies import check_body_support
+
+            check_body_support(ac, self.name)
+        _validate_solver_settings(settings, panel_surfaces=ac.surfaces)
         is_single = isinstance(condition, FlightCondition)
         cond_list: list[FlightCondition] = [condition] if is_single else list(condition)
+        for cond in cond_list:
+            check_flight_condition_values(cond)
         if any(getattr(c, "mach", None) is not None and float(c.mach) > 0.0 for c in cond_list):
             raise ValidityError(
                 "The 3D panel method does not support compressibility (mach > 0): it has no "
                 "Prandtl-Glauert correction. Use solver='vlm' for a compressible case, or mach=None."
             )
 
-        ac = as_aircraft(aircraft)
-        validate_aircraft(ac)
         for surf in ac.surfaces:
+            check_symmetric_root_on_plane(surf)
             _check_no_node_displacements(surf)
-        ac.compute_reference_values()
+        auto = ac._auto_reference_values()
+        ac.compute_reference_values(auto=auto)
+        main_ar = auto["b_ref"] ** 2 / auto["S_ref"]
 
         s_ref = ac.S_ref
         b_ref = ac.b_ref
         c_ref = ac.c_ref
-        rp = ac.moment_reference() if ref_point is None else np.asarray(ref_point, dtype=float)
+        if ref_point is None:
+            rp = ac.moment_reference()
+        else:
+            rp = _check_array("ref_point [m]", ref_point, (3,))
+            for k, comp in enumerate(rp):
+                _check_length(f"ref_point[{k}]", comp)
 
         kutta = _option(settings, "panel_kutta", "morino", _KUTTA_OPTIONS)
         ground_solver = _option(settings, "panel_ground_solver", "auto", ("auto", "direct", "krylov"))
@@ -1820,6 +2123,11 @@ class PanelMethodSolver(BaseSolver):
         all_surfs_sym = all(s.is_symmetric for s in ac.surfaces) and not _has_antisymmetric_control(ac)
         all_conds_sym = all(is_symmetric_condition(c, g) for c, g in zip(cond_list, grounds))
         use_half = bool(use_sym_setting and all_surfs_sym and all_conds_sym)
+        coupling = getattr(self, "_viscous_coupling", None)
+        if use_half and coupling is not None and coupling.mirror_differs(ac, settings):
+            # Different polars on the two halves: the half mesh would use the
+            # right polars on both halves, so solve the full mesh.
+            use_half = False
 
         # 1. Section shape extraction and coordinate preparation
         notes: list[str] = []
@@ -1841,7 +2149,6 @@ class PanelMethodSolver(BaseSolver):
 
         # 2. Mesh, strip data and mesh check (from the solver cache when it has them)
         use_cache = bool(getattr(settings, "panel_cache", True))
-        coupling = getattr(self, "_viscous_coupling", None)
         if coupling is not None:
             use_cache = False
         geom_key = None
@@ -1860,6 +2167,7 @@ class PanelMethodSolver(BaseSolver):
             )
         mesh = geometry.mesh
         n_panels_total = geometry.n_panels
+        _check_dense_matrix_size(n_panels_total)
         surface_strip_maps = geometry.strip_maps
         # Each call gets its own strip data and mesh statistics: the results
         # hold these arrays, and the cached ones must not change.
@@ -1881,6 +2189,10 @@ class PanelMethodSolver(BaseSolver):
         )
         t0 = time.perf_counter()
         solver_class = PanelSolver
+        if coupling is not None and not coupling.moment_only and backend == "gpu":
+            from ventorum.gpu.viscous_panel import ViscousPanelSolver
+
+            solver_class = ViscousPanelSolver
         # The far-field ratio and the wake panel count are the solver
         # defaults. They are in the cache key, so a cached solver never
         # serves a solve with other values.
@@ -1919,9 +2231,19 @@ class PanelMethodSolver(BaseSolver):
         factorizations_before = int(solver.factorization_count)
         solve_ok = False
         try:
+            # Use the physical span also when the user sets another b_ref.
+            # The solver has resolved the default length from the mesh here.
+            span = auto["b_ref"]
+            if solver.wake_length < _MIN_WAKE_SPANS * span:
+                raise InputError(
+                    f"panel_wake_length={solver.wake_length} m is below {_MIN_WAKE_SPANS:g} "
+                    f"span of the main surface ({span:g} m). Use at least {_MIN_WAKE_SPANS * span:g} m."
+                )
             panel_results: list[PanelResult] = solver.solve_conditions(
                 cond_list, grounds=None if ground is None else [ground] * len(cond_list)
             )
+
+            from ventorum.hardware.profile import active_profile
 
             dispatch = {
                 "backend": backend,
@@ -1936,7 +2258,7 @@ class PanelMethodSolver(BaseSolver):
                 "threads": 1,
                 "workers": 1,
                 "plan_source": "default",
-                "profile": None,
+                "profile": active_profile() is not None,
                 "reason": reason,
             }
 
@@ -1952,9 +2274,8 @@ class PanelMethodSolver(BaseSolver):
                 "fold_guard": True,
             }
 
-            # Largest strip chord over the reference chord [-] (ground rule of the trust).
-            max_chord = max((float(np.max(m["chord"])) for m in surface_geom_meta if np.size(m["chord"])), default=0.0)
-            max_chord_over_c = max_chord / float(c_ref) if (c_ref and max_chord > 0.0) else 1.0
+            # The ground limit uses the physical chord, including the root and tip.
+            max_chord = max(section.chord for surf in ac.surfaces for section in surf.sections)
 
             # 5. Build SolverResult per condition with strip integration
             dt_per_case = (time.perf_counter() - t0) / max(1, len(cond_list))
@@ -1962,24 +2283,34 @@ class PanelMethodSolver(BaseSolver):
                 solver, panel_results, cond_list, surface_strip_maps, surface_geom_meta,
             )
             clearance = {}
+            full_mesh = solver._full_mesh
             for gnd in grounds:
                 if gnd is not None:
                     key = (tuple(gnd.normal), gnd.offset)
                     if key not in clearance:
-                        clearance[key] = check_ground_clearance(
-                            solver._full_mesh.nodes, gnd.normal, gnd.offset,
-                        )
+                        if not clearance:
+                            endpoints = full_mesh.nodes[full_mesh.wake_edges[:, 2:]]
+                            chords = _shedding_chords(full_mesh, surface_geom_meta)
+                        h_min = check_ground_clearance(full_mesh.nodes, gnd.normal, gnd.offset)
+                        clearance[key] = h_min, float(np.min(gnd.height(endpoints) / chords))
             results: list[SolverResult] = []
-            # Measured mesh-convergence limits (notes, no penalty): the chordwise
-            # bias of the method and a dihedral break inside a surface.
+            # Mesh convergence and local pressure limits give notes without a penalty.
             convergence_notes = panel3d_convergence_notes(ac.surfaces, int(n_chord))
+            convergence_notes.extend(panel3d_swept_nose_notes(ac.surfaces, mesh, section_coords_by_surface,
+                                                                    n_chord=int(n_chord)))
+            if solver.wake_length < _WARN_WAKE_SPANS * span:
+                convergence_notes.append(
+                    f"The wake length ({solver.wake_length:g} m) is below {_WARN_WAKE_SPANS:g} spans "
+                    f"of the main surface ({span:g} m). Lift and induced drag can be too low. "
+                    f"Use a wake of at least {_WARN_WAKE_SPANS * span:g} m."
+                )
 
             for case_index, (cond, gnd, p_res) in enumerate(zip(cond_list, grounds, panel_results)):
 
                 # Ground clearance (a ground strike raises in the solve)
-                h_min = None
+                h_min = te_clearance = None
                 if gnd is not None:
-                    h_min = clearance[(tuple(gnd.normal), gnd.offset)]
+                    h_min, te_clearance = clearance[(tuple(gnd.normal), gnd.offset)]
 
                 spanwise_list = spanwise_batches[case_index]
 
@@ -2011,8 +2342,7 @@ class PanelMethodSolver(BaseSolver):
                     all_notes.append(p_res.trust_note)
                 # The spanwise count of the main surface (largest projected
                 # area), not of the first surface in the list.
-                main_surf = ac.surfaces[ac.main_surface_index()]
-                main_surf_n_span = main_surf.n_panels or settings.n_panels
+                main_surf_n_span = len(geometry.strip_maps[ac.main_surface_index()][0])
                 far_ratio_active = solver.far_ratio
                 if math.isfinite(far_ratio_active):
                     if gnd is not None:
@@ -2026,22 +2356,24 @@ class PanelMethodSolver(BaseSolver):
                 if getattr(mesh, "root_scale_warning", False):
                     all_notes.append(PANEL3D_ROOT_SCALE_WARNING)
                 all_notes.extend(m for m in convergence_notes if m not in all_notes)
-                h_over_c = (h_min / c_ref) if (h_min is not None and c_ref) else None
+                h_over_c = None if h_min is None else h_min / max_chord
 
                 # The chordwise count turns on the chordwise rule of the mesh
                 # checks and the ground rule "chordwise panels longer than the
-                # gap"; the largest strip chord scales that ground rule, as for
+                # gap". The largest physical chord scales that ground rule, as for
                 # the vortex lattice.
                 # The configuration of this case: its solve records (also the
                 # float64 residuals of a float32 GPU solve for the trust).
                 config_solver = solver
-                config_key, wake_dir, gp = solver._config_key(cond, gnd)
+                # Use the same input as solve_conditions. Passing the derived
+                # plane here would normalize its normal a second time.
+                config_key, wake_dir, gp = solver._config_key(cond, ground)
                 if solver.mesh.half and not solver._symmetric_config(wake_dir, gp):
                     config_solver = solver._full_solver
                 cfg = config_solver._configs[config_key]
 
                 totals.trust = evaluate_aerodynamic_trust(
-                    AR=ar,
+                    AR=main_ar,
                     condition=cond,
                     spanwise_list=spanwise_list,
                     CL=totals.CL,
@@ -2051,12 +2383,12 @@ class PanelMethodSolver(BaseSolver):
                     n_panels=int(main_surf_n_span),
                     solver_type="panel3d",
                     h_over_c=h_over_c,
+                    te_clearance=te_clearance,
                     n_chord=int(n_chord),
                     notes=all_notes,
-                    max_chord_over_c=max_chord_over_c,
                     mesh_stats=mesh_stats,
                     CD_nearfield=totals.CDi_nearfield,
-                    n_span=min(int(s.n_panels or settings.n_panels) for s in ac.surfaces),
+                    n_span=min(len(right) for right, _ in geometry.strip_maps),
                     float32_residuals=dict(cfg.float64_residuals),
                     # Near-field and far-field lateral rule, as for the lattice
                     # (CY in wind axes, Cn in stability axes).
@@ -2072,6 +2404,8 @@ class PanelMethodSolver(BaseSolver):
                     # linear solve; the note gives the trailing-edge pressure jump.
                     kutta=kutta,
                     kutta_residual=float(p_res.kutta_residual),
+                    reverse_flow_strips=p_res.reverse_flow_strips,
+                    local_speed_max=_max_onset_speed(cond, solver),
                 )
 
                 result = SolverResult(
@@ -2096,6 +2430,8 @@ class PanelMethodSolver(BaseSolver):
                     "mesh_stats": mesh_stats,
                     "h_min": h_min,
                     "notes": all_notes,
+                    "device": dispatch["device"],
+                    "precision": dispatch["precision"],
                     "dispatch": dict(dispatch),
                     "panel": panel_options,
                 }
@@ -2110,9 +2446,24 @@ class PanelMethodSolver(BaseSolver):
                     "fallbacks": copy.deepcopy(cfg.fallbacks),
                 })
                 if coupling is not None:
-                    coupling.finish_result(result, solver, geometry, ac)
+                    if precision == "float32":
+                        if coupling.moment_only:
+                            residual = float(np.max(list(cfg.float64_residuals.values())))
+                        else:
+                            residual = cfg.refinement_residual
+                        result.details["dispatch"]["refinement_residual"] = residual
+                    # The coupling indexes its state by the input condition.
+                    # Keep the result's own copy after the lookup and load update.
+                    snapshot = result.condition
+                    result.condition = cond
+                    try:
+                        coupling.finish_result(result, solver, geometry, ac, main_surf_n_span, h_over_c, te_clearance)
+                    finally:
+                        result.condition = snapshot
                 for msg in all_notes:
                     # Trust notes only, no Python warning (as for the far-field notes).
+                    if msg == p_res.trust_note and not (p_res.reverse_flow_strips or p_res.kutta_error):
+                        continue
                     if msg in _TRUST_NOTES_NO_WARN or msg in convergence_notes:
                         continue
                     if msg == PANEL3D_ROOT_SCALE_WARNING:

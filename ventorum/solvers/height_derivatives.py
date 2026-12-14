@@ -103,7 +103,7 @@ class HeightDerivativesResult:
         Steps of the differences: ``alpha_deg``, ``beta_deg``, ``phi_deg``
         [deg] and ``h_m`` [m].
     drag_basis : str
-        ``"CD_total"`` if the sections have profile drag, else ``"CDi"``.
+        ``"CD_total"`` if the base or any stepped case has profile drag, else ``"CDi"``.
     h_m : float
         Height of the pivot above the ground in the base state [m].
     h_min_m : float
@@ -191,7 +191,7 @@ class HeightDerivativesResult:
 def _coefficients(res: SolverResult, use_cd_total: bool) -> np.ndarray:
     """Return ``[CL, CD, CY, Cl, Cm, Cn]`` (body-axis moments) of a result.
 
-    The base case sets *use_cd_total* once for all the cases. A case has
+    All cases together set *use_cd_total* for the matrix. A case has
     no ``CD_total`` only when its profile drag is exactly zero, so then
     ``CD_total = CDi + 0`` and the value ``CDi`` keeps the same drag basis.
     """
@@ -201,6 +201,9 @@ def _coefficients(res: SolverResult, use_cd_total: bool) -> np.ndarray:
 
 
 def _check_step(name: str, value: float, upper: float) -> float:
+    from ventorum.utils.validation import _finite_value
+
+    _finite_value(name + (" [m]" if name == "h_step" else " [deg]"), value)
     v = float(value)
     if not (math.isfinite(v) and 0.0 < v <= upper):
         raise ValueError(f"{name} must satisfy 0 < {name} <= {upper:g}, got {value}.")
@@ -330,6 +333,11 @@ def height_derivatives(
     if canonical == "fourier":
         raise ValueError("The Fourier solver has no ground effect. Use solver_type 'vlm', 'linear' or "
                          "'nonlinear'.")
+    if canonical not in ("vlm", "linear", "nonlinear"):
+        raise ValueError(
+            f"height_derivatives supports solver_type 'vlm', 'linear' or 'nonlinear', got {settings.solver_type!r}. "
+            "For the 3D panel method, run analyze at the stepped conditions and take the differences."
+        )
     h_frac = _check_step("h_step", h_step, 0.5)
     d_alpha = math.radians(_check_step("alpha_step_deg", alpha_step_deg, 5.0))
     d_beta = math.radians(_check_step("beta_step_deg", beta_step_deg, 5.0))
@@ -399,10 +407,8 @@ def height_derivatives(
         h_solve.append(hm)
     results = solver.solve_batch(lattice, conds, settings, ac.S_ref, b_ref, c_ref, ref_point=rp,
                                  main_surface=geo["main"], continuation=False)
-    for r, c in zip(results, conds):
-        r.condition = c
     base = results[0]
-    use_cd_total = base.totals.CD_total is not None
+    use_cd_total = any(r.totals.CD_total is not None for r in results)
     coeffs = [_coefficients(r, use_cd_total) for r in results]
     denominators = (2.0 * d_alpha, 2.0 * d_beta, 2.0 * d_phi, 2.0 * d_h / c_ref)
     body = np.empty((6, 4))

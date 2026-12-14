@@ -1,12 +1,13 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
 """Regression tests for jumps in callable motion and control inputs.
 
-A callable input gets its rate from a tiny central difference. Before this
-fix, a jump exactly at a sample time gave a rate of about jump / (2e-7 dt),
+A callable input gets its rate from tiny differences, one-sided at both
+ends and central at interior samples. Before the jump detection fix,
+a jump exactly at a sample time gave a rate of about jump / (2e-7 dt),
 and a free-flight run diverged; a jump between two sample times gave no rate
 at all. Now the sampler finds such jumps and uses the grid rate of the
 sampled values there, as for an array input, and it adds a note. Smooth
-callables and continuous callables with a kink keep their rates bit for bit.
+callables and continuous callables with a kink keep these rates bit for bit.
 """
 
 from __future__ import annotations
@@ -25,13 +26,17 @@ TIME = np.arange(21, dtype=np.float64) * DT  # s
 
 
 def _tiny_rates(fn, time: np.ndarray, dt: float) -> np.ndarray:
-    """Return the tiny-difference rates of the previous rule (no jump test)."""
+    """Return the tiny-difference rates with no jump test."""
     eps = 1.0e-7 * dt
     out = np.empty(time.size)
     for i, t in enumerate(time):
         t = float(t)
         if i == 0:
             out[i] = (-3.0 * fn(t) + 4.0 * fn(t + eps) - fn(t + 2.0 * eps)) / (2.0 * eps)
+        elif i == time.size - 1:
+            h = min(eps, 0.25 * (t - float(time[0])))
+            v, v1, v2 = fn(t), fn(t - h), fn(t - 2.0 * h)
+            out[i] = (3.0 * (v - v1) - (v1 - v2)) / (2.0 * h)
         else:
             h = min(eps, 0.25 * t)
             out[i] = (fn(t + h) - fn(t - h)) / (2.0 * h)

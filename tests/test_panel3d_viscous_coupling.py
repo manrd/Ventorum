@@ -1,5 +1,6 @@
 """Acceptance checks for pressure-based viscous panel coupling."""
 
+import warnings
 from dataclasses import replace
 
 import numpy as np
@@ -81,6 +82,18 @@ class _ReferencePolar(LinearAirfoil):
         return self.cm[0] + self.cm[1] * co**2 + self.cm[2] * co * si + self.cm[3] * si**2
 
 
+def _reference_polars(refs, cm=None):
+    """Return a polar dict with one _ReferencePolar per reference curve.
+
+    A strip and its mirror strip share one curve, so they get the same
+    polar object. The coupling then keeps the half mesh, as for the
+    inviscid solve that the tests compare with (different polar objects on
+    the two halves make the coupling solve the full mesh).
+    """
+    shared = {}
+    return {i: shared.setdefault(id(curve), _ReferencePolar(curve, cm)) for i, curve in enumerate(refs)}
+
+
 def _solve(polar=None, *, wing=None, settings=None, conditions=None, **kwargs):
     return solve_viscous(
         _wing() if wing is None else wing,
@@ -89,6 +102,37 @@ def _solve(polar=None, *, wing=None, settings=None, conditions=None, **kwargs):
         LinearAirfoil(a0=5.0) if polar is None else polar,
         model="panel3d", tol=1e-10, **kwargs,
     )
+
+
+@pytest.mark.parametrize("flap", [False, True])
+def test_missing_moment_keeps_pressure_moment(flap):
+    wing = _wing(shape="4412")
+    if flap:
+        wing.controls = [ControlSurface("flap", 0.0, 1.0, 0.75, np.radians(5.0))]
+    alpha = np.radians(np.arange(-15.0, 21.0))
+    polar = TabulatedAirfoil(alpha=alpha, Cl_data=2 * np.pi * (alpha + np.radians(4.0)),
+                             Cd_data=np.zeros_like(alpha), Cm_data=None)
+    result = _solve(polar, wing=wing)
+    assert result.converged
+    pressure = result.details["cm_section_pressure"]
+    assert np.max(abs(pressure)) > 0.05
+    np.testing.assert_array_equal(result.spanwise[0].Cm_section, pressure)
+    assert result.totals.Cm == result.details["panel_result"].Cm
+    if not flap:
+        # A measured zero still requires the full inviscid subtraction.
+        zero = _solve(replace(polar, Cm_data=np.zeros_like(alpha)), wing=wing)
+        assert zero.converged
+        expected = zero.details["cm_section_pressure"] - zero.details["cm_section_inviscid"]
+        np.testing.assert_allclose(zero.spanwise[0].Cm_section, expected, rtol=1e-12, atol=1e-14)
+
+
+@pytest.mark.parametrize("symmetry", [False, True])
+def test_panel_trust_counts_main_semispan(symmetry):
+    wing = _wing()
+    wing.n_panels = 6
+    result = _solve(wing=wing, settings=_settings(n_panels=10, use_symmetry=symmetry))
+    assert result.symmetry_used == symmetry
+    assert any("Coarse spanwise mesh (n_panels=6 < 8)" in msg for msg in result.totals.trust.warnings)
 
 
 @pytest.mark.parametrize("backend", ["numpy", "numba"])
@@ -191,7 +235,7 @@ def test_identity_polar_gives_zero_correction(monkeypatch):
     # (test_same_mesh_polar_gives_the_mesh_error_correction).
     captured = _capture_references(monkeypatch)
     _solve()
-    polars = {i: _ReferencePolar(curve) for i, curve in enumerate(captured["refs"])}
+    polars = _reference_polars(captured["refs"])
     result = _solve(polars)
     inv = make_solver("panel3d").solve(_wing(), _condition(), _settings())
     assert result.converged
@@ -199,6 +243,18 @@ def test_identity_polar_gives_zero_correction(monkeypatch):
     np.testing.assert_allclose(result.details["cp"], inv.details["cp"], rtol=1e-12, atol=1e-14)
     for key in ("CL", "CDi", "CY", "Cl", "Cn"):
         assert getattr(result.totals, key) == pytest.approx(getattr(inv.totals, key), abs=1e-12)
+
+
+def test_coupling_keeps_a_copy_of_each_condition():
+    conditions = [_condition(alpha) for alpha in (2.0, 5.0)]
+    results = _solve(conditions=conditions)
+    assert len(results) == len(conditions)
+    for result, condition in zip(results, conditions, strict=True):
+        assert result.condition == condition
+        assert result.condition is not condition
+        alpha = condition.alpha
+        condition.alpha = 0.0
+        assert result.condition.alpha == alpha
 
 
 def test_cl_matches_polar():
@@ -237,9 +293,131 @@ def test_pressure_kutta_closure():
     result = _solve(settings=_settings(panel_kutta="pressure"))
     assert result.converged
     assert np.max(np.abs(result.details["trailing_edge_pressure_jump"])) < 1e-8
+    panel = result.details["panel_result"]
+    mesh = result.details["mesh"]
+    solver = PanelSolver(mesh)
+    cond = result.condition
+    # Rebuild the ordinary velocity with the local incidence correction.
+    from ventorum.panel3d.post import compute_surface_velocity_and_cp, surface_gradient
+
+    up, lo = mesh.wake_edges[:, :2].T
+    onset = solver._condition_velocity(cond, solver._full_geom.centroid)
+    grad = surface_gradient(solver._grad_op, np.tile(panel.mu, 2))
+    d = result.details["delta"][-len(up):]
+    ua = np.array([-np.sin(cond.alpha), 0.0, np.cos(cond.alpha)])
+    pair = np.column_stack([up, lo])
+    velocity, cp = compute_surface_velocity_and_cp(
+        onset[pair] - cond.V_inf * d[:, None, None] * ua, solver._full_geom.normal[pair], grad[pair], cond.V_inf,
+    )
+    jump = np.max(np.abs(cp[:, 0] - cp[:, 1]))
+    assert jump > 1e-6
+    assert panel.kutta_panel_residual == pytest.approx(jump, rel=1e-12, abs=1e-12)
+    assert np.max(np.abs(velocity - panel.velocity[pair])) > 1e-6
+    assert panel.trust_note in result.details["notes"]
+    assert panel.trust_note in result.totals.trust.warnings
     # Defect-corrected polar (see test_cl_matches_polar).
     np.testing.assert_allclose(result.spanwise[0].Cl,
                                _defect_corrected(result, LinearAirfoil(a0=5.0)), atol=1e-10, rtol=0)
+
+
+def test_viscous_pressure_refusal():
+    """A zero iteration budget cannot close the pressure at incidence."""
+    from ventorum.core.errors import ValidityError
+
+    settings = _settings(panel_kutta="pressure")
+    with pytest.warns(RuntimeWarning, match="Pressure Kutta"), pytest.raises(ValidityError, match="No closed pressure"):
+        _solve(settings=settings, max_iter=0)
+    with pytest.warns(RuntimeWarning, match="Pressure Kutta"):
+        first, second = _solve(settings=settings, max_iter=0, conditions=[_condition(4), _condition(0)])
+    assert not first.converged and first.details["panel_result"].kutta_error
+    assert np.isnan(first.totals.CL) and first.totals.trust.rating == "UNRELIABLE"
+    assert second.details["panel_result"].kutta_error is None
+    assert np.isfinite(second.totals.CL)
+
+
+def test_viscous_pressure_requires_a_common_edge(monkeypatch):
+    from ventorum.core.errors import ValidityError
+    from ventorum.panel3d import kutta
+
+    monkeypatch.setattr(kutta, "_edge_gradient", lambda *args: None)
+    with pytest.warns(RuntimeWarning, match="Pressure Kutta"), pytest.raises(ValidityError, match="common edge"):
+        _solve(settings=_settings(panel_kutta="pressure"))
+
+
+def test_viscous_pressure_on_a_solid_base(monkeypatch):
+    """Keep the wake corrections when the mesh has two distinct corners."""
+    from ventorum.solvers import panel3d
+
+    def blunt(surf, coords, **kwargs):
+        section = airfoil("0012").coords.copy()
+        section[0, 1], section[-1, 1] = 0.002, -0.002
+        return mesh_lifting_surface(surf, section, trailing_edge="base", **kwargs)
+
+    monkeypatch.setattr(panel3d, "mesh_lifting_surface", blunt)
+    result = _solve(settings=_settings(panel_kutta="pressure"))
+    panel = result.details["panel_result"]
+    mesh = result.details["mesh"]
+    up, lo = mesh.wake_edges[:, :2].T
+    assert np.any(mesh.kind == "base")
+    assert result.converged and panel.kutta_residual < 1e-8
+    assert panel.kutta_panel_residual == pytest.approx(panel.kutta_residual, abs=1e-12)
+    assert np.max(abs(panel.mu_w - (panel.mu[up] - panel.mu[lo]))) > 1e-6
+    assert "edge potential" not in panel.trust_note
+
+
+def test_viscous_pressure_trust_uses_strip_indices(monkeypatch):
+    """Keep ordinary diagnostics as notes and warn for reverse flow."""
+    from ventorum.panel3d.kutta import _EdgeGradient
+    from ventorum.viscous import alpha_correction
+
+    settings = _settings(panel_kutta="pressure", n_panels=10, n_chord=16)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        clear = _solve(settings=settings, conditions=[_condition(3), _condition(4)])
+    assert not any("edge potential" in str(w.message) for w in caught)
+    for result in clear:
+        assert result.details["panel_result"].trust_note in result.totals.trust.warnings
+
+    evaluate = alpha_correction.evaluate_aerodynamic_trust
+
+    def check(**kwargs):
+        assert kwargs["reverse_flow_strips"] == (19,)
+        kwargs["notes"] = list(map(str, kwargs["notes"]))
+        return evaluate(**kwargs)
+
+    monkeypatch.setattr(alpha_correction, "evaluate_aerodynamic_trust", check)
+    monkeypatch.setattr(_EdgeGradient, "reverse_strips", lambda self, velocity: (19,))
+    with pytest.warns(RuntimeWarning, match="reverse flow"):
+        warned = _solve(settings=settings)
+    assert warned.totals.trust.score < clear[-1].totals.trust.score
+    assert warned.totals.trust.rating != clear[-1].totals.trust.rating
+
+
+def test_viscous_newton_uses_the_outflow_root_at_the_tip(monkeypatch):
+    """Use the positive speed root in the coupled Newton step near the ground."""
+    from ventorum.panel3d.kutta import _EdgeGradient
+
+    original = _EdgeGradient.outflow_step
+    root_rows = []
+
+    def record(self, velocity, dv_target, speed, jump, jac):
+        residual, matrix = original(self, velocity, dv_target, speed, jump, jac)
+        root_rows.append(int(np.sum(residual != jump)))
+        return residual, matrix
+
+    monkeypatch.setattr(_EdgeGradient, "outflow_step", record)
+    # At the tip strip the Morino transverse speed is about 19 m/s and the
+    # pressure needs about 40 m/s, so the first step uses the root row.
+    wing = replace(_wing(shape="4412"), spacing="cosine")
+    settings = _settings(panel_kutta="pressure", n_panels=40, n_chord=12,
+                         panel_backend="numba", spacing="cosine")
+    result = _solve(wing=wing, settings=settings, conditions=_condition(10, h=0.48))
+    panel = result.details["panel_result"]
+    assert root_rows and root_rows[0] >= 1
+    assert result.converged and panel.kutta_converged
+    assert panel.kutta_residual < 1e-8
+    assert np.max(np.abs(result.details["trailing_edge_pressure_jump"])) < 1e-8
+    assert not panel.reverse_flow_strips
 
 
 def test_sweep_reuses_one_factorization(monkeypatch):
@@ -286,30 +464,51 @@ def test_negative_sweep_starts_from_nearest_positive(monkeypatch):
     np.testing.assert_array_equal(initial[conds[-1].alpha], results[0].details["delta"][3:])
 
 
-def test_stall_branch():
+@pytest.mark.parametrize("kutta", ["morino", "pressure"])
+@pytest.mark.parametrize("mark_branch", [False, True])
+def test_stall_branch(kutta, mark_branch, monkeypatch):
+    from ventorum.viscous import alpha_correction as module
+
+    # Flag only the branch that lies entirely on the flat part of the polar.
+    residual = module._panel_residual
+
+    def mark_stalled_branch(*args):
+        state = residual(*args)
+        state["curve_outside"][:] = np.all(state["alpha_v"] > np.radians(13.0))
+        return state
+
+    if mark_branch:
+        monkeypatch.setattr(module, "_panel_residual", mark_stalled_branch)
     angles = np.radians(np.arange(-20.0, 41.0))
     cl = np.where(angles <= np.radians(12), 6.3 * angles,
                   np.where(angles >= np.radians(13), 0.5,
                            6.3 * np.radians(12) + (0.5 - 6.3 * np.radians(12))
                            * (np.degrees(angles) - 12)))
     polar = TabulatedAirfoil(alpha=angles, Cl_data=cl, Cd_data=np.full_like(cl, 0.01))
-    result = _solve(polar, conditions=_condition(16), settings=_settings(n_panels=2))
+    result = _solve(polar, conditions=_condition(16), settings=_settings(n_panels=2, panel_kutta=kutta))
     assert result.converged
     assert result.details["post_stall"]
     assert result.details["branch_search_runs"] == 2
     for branch in result.details.get("branches", [result]):
         assert branch.converged
+        if mark_branch:
+            flagged = any("attached branch" in msg for msg in branch.totals.trust.warnings)
+            assert flagged == np.all(branch.details["alpha_eff"] > np.radians(13.0))
+        if kutta == "pressure":
+            panel = branch.details["panel_result"]
+            assert panel.kutta_residual < 1e-8
+            assert panel.trust_note in branch.details["notes"]
+            assert panel.trust_note in branch.totals.trust.warnings
         assert branch.totals.e == pytest.approx(
             branch.totals.CL**2 / (np.pi * branch.totals.AR * branch.totals.CDi))
         # Defect-corrected polar (see test_cl_matches_polar).
         np.testing.assert_allclose(branch.spanwise[0].Cl, _defect_corrected(branch, polar), atol=1e-10)
-    # With the converged 2D reference, the target lift differs from the
-    # polar by the mesh error of the section, and the primary Newton
-    # solution is now a mixed branch (tip strips attached). The fully
-    # stalled solution is still one of the branches; before, it was the
-    # primary solution.
+    # The polar has a flat part beyond the drop at stall and a sloped
+    # part during that drop. The solutions use different parts at the tip.
     branches = result.details.get("branches", [result])
     assert len(branches) > 1
+    if mark_branch:
+        assert {bool(np.all(b.details["alpha_eff"] > np.radians(13.0))) for b in branches} == {False, True}
     assert any(all(flag == "post-stall, non-unique" for flag in b.details["strip_flags"]) for b in branches)
 
 
@@ -321,10 +520,18 @@ def test_profile_drag_and_moment():
     np.testing.assert_allclose(result.spanwise[0].Cm_section,
                                result.details["cm_section_pressure"] + correction, atol=1e-12)
     assert result.totals.CDp == pytest.approx(np.dot(area, polar.Cd(result.details["alpha_eff"])) / 8)
-    assert result.totals.Cm == pytest.approx(result.details["panel_result"].Cm + np.dot(area, correction) / 8)
+    # The profile drag acts along the free stream at the quarter chord (x = 0.25 m, z = 0)
+    # with the moment reference point at the origin: My = -0.25 m * D sin(alpha).
+    drag = np.dot(area, polar.Cd(result.details["alpha_eff"]))
+    profile_cm = -0.25 * drag * np.sin(result.condition.alpha) / 8
+    assert result.totals.Cm == pytest.approx(
+        result.details["panel_result"].Cm + np.dot(area, correction) / 8 + profile_cm)
 
 
-def test_gpu_request_refused():
+def test_gpu_request_refused(monkeypatch):
+    from ventorum import gpu
+
+    monkeypatch.setattr(gpu, "available", lambda: False)
     with pytest.raises(ValueError, match="CPU.*GPU|GPU.*CPU"):
         _solve(settings=_settings(panel_backend="gpu"))
 
@@ -521,7 +728,7 @@ def test_identity_moment_preserves_all_loads(monkeypatch):
     wing = _wing(shape="2412")
     captured = _capture_references(monkeypatch)
     _solve(wing=wing)
-    polars = {i: _ReferencePolar(curve, cm) for i, curve in enumerate(captured["refs"])}
+    polars = _reference_polars(captured["refs"], cm)
     result = _solve(polars, wing=wing)
     inv = make_solver("panel3d").solve(wing, _condition(), _settings())
     assert result.converged
@@ -597,7 +804,7 @@ def test_coupled_moment_arm_is_the_panel_area_centroid(monkeypatch):
     settings = _settings()
     captured = _capture_references(monkeypatch)
     _solve(wing=wing, conditions=condition, settings=settings)
-    polars = {i: _ReferencePolar(curve) for i, curve in enumerate(captured["refs"])}
+    polars = _reference_polars(captured["refs"])
 
     forces = []
     original = post.integrate_forces_and_moments
@@ -654,3 +861,79 @@ def test_morino_section_line_exact_slope_and_newton_root(monkeypatch):
     assert abs(alpha0_fb - exact_root) < 1.0e-12
 
 
+
+
+def test_profile_drag_force_adds_its_moment_about_the_reference_point():
+    """The profile drag of each strip acts at its quarter chord along the free stream.
+
+    The lift polar is the same in both solves, so the coupled solution does
+    not change. Only the profile drag changes: Cl, Cm and Cn must change by
+    the moment ``r x F`` of the profile-drag force about the moment
+    reference point (Katz and Plotkin 2001, chapter 12), with the signs
+    Cl = -Mx / (q S b), Cm = My / (q S c), Cn = -Mz / (q S b). Before the
+    fix the moments did not change and ``Cd_profile`` was None.
+    """
+    from ventorum.core.datatypes import Aircraft
+
+    ref_point = np.array([0.1, 0.3, -0.5])
+    condition = _condition(alpha=4.0)
+    results = []
+    for cd0 in (0.0, 0.02):
+        aircraft = Aircraft(surfaces=[_wing()], ref_point=ref_point.copy())
+        results.append(_solve(LinearAirfoil(a0=5.0, Cd0=cd0), wing=aircraft, conditions=condition,
+                              settings=_settings(n_chord=6)))
+    clean, dragged = results
+    assert clean.converged and dragged.converged
+    sw = dragged.spanwise[0]
+    np.testing.assert_allclose(sw.Cd_profile, 0.02, rtol=0, atol=1e-15)
+    area = dragged.details["strip_area"]
+    # Rectangular wing of chord 1 m at the origin: quarter chord at x = 0.25 m, z = 0.
+    quarter_chord = np.column_stack([np.full(len(sw.y), 0.25), sw.y, np.zeros(len(sw.y))])
+    direction = np.array([np.cos(condition.alpha), 0.0, np.sin(condition.alpha)])
+    force = (area * 0.02)[:, None] * direction[None, :]  # per unit q [m^2]
+    moment = np.sum(np.cross(quarter_chord - ref_point, force), axis=0) / 8.0
+    expected = np.array([-moment[0] / 8.0, moment[1] / 1.0, -moment[2] / 8.0])
+    actual = np.array([dragged.totals.Cl - clean.totals.Cl, dragged.totals.Cm - clean.totals.Cm,
+                       dragged.totals.Cn - clean.totals.Cn])
+    assert np.max(np.abs(expected)) > 1e-3
+    np.testing.assert_allclose(actual, expected, rtol=1e-9, atol=1e-13)
+    assert dragged.totals.CDp == pytest.approx(0.02 * np.sum(area) / 8.0, rel=1e-12)
+    assert dragged.totals.CL == pytest.approx(clean.totals.CL, rel=1e-12)
+
+
+def test_mirrored_one_sided_surface_is_the_reflection_of_its_original():
+    """A one-sided surface and its exact y mirror give reflected viscous panel results.
+
+    Each physical strip keeps its polar: the polar dict of the mirror is
+    reversed, because the strips of a mirrored surface run from the tip to
+    the root. Reflection keeps CL, CDi, CDp and Cm and reverses Cl and Cn
+    (r x F with the axes of the theory manual). Before the fix the panel
+    strips of the mirror ran from the root to the tip, so the maps, areas
+    and polars of different physical strips were paired.
+    """
+    from ventorum.core.datatypes import Aircraft
+
+    wing = LiftingSurface(name="Wing", semi_span=4.0, is_symmetric=False, position=[0.0, 0.5, 0.0],
+                          spacing="uniform",
+                          sections=[WingSection(0.0, 1.0, shape="0012"), WingSection(1.0, 0.6, shape="0012")])
+    normal = LinearAirfoil(name="normal", a0=2 * np.pi, Cd0=0.01, Cm0=-0.02)
+    reduced = LinearAirfoil(name="reduced", a0=np.pi, Cd0=0.03, Cm0=-0.02)
+    physical = [normal, normal, reduced, reduced]
+    out = {}
+    for mirror in (False, True):
+        surface = wing.mirrored() if mirror else wing.clone()
+        aircraft = Aircraft(surfaces=[surface], ref_point=[0.25, 0.0, 0.0], S_ref=3.2, b_ref=4.0, c_ref=0.8)
+        polars = dict(enumerate(physical[::-1] if mirror else physical))
+        out[mirror] = _solve(polars, wing=aircraft, conditions=FlightCondition(V_inf=25.0, alpha=0.06),
+                             settings=_settings(n_panels=4, n_chord=6))
+    right, left = out[False], out[True]
+    assert right.converged and left.converged
+    for key, sign in (("CL", 1), ("CDi", 1), ("CDp", 1), ("Cm", 1), ("Cl", -1), ("Cn", -1)):
+        assert getattr(left.totals, key) == pytest.approx(sign * getattr(right.totals, key), rel=0, abs=1e-10)
+    a, b = right.spanwise[0], left.spanwise[0]
+    np.testing.assert_allclose(b.y, -a.y[::-1], rtol=0, atol=1e-12)
+    for key in ("alpha_eff", "Cl", "Cd_profile", "Cm_section"):
+        np.testing.assert_allclose(getattr(b, key), getattr(a, key)[::-1], rtol=0, atol=1e-10, err_msg=key)
+    for key in ("alpha_eff", "cd_profile", "strip_area", "cl_polar", "delta"):
+        np.testing.assert_allclose(left.details[key], right.details[key][::-1], rtol=0, atol=1e-10,
+                                   err_msg=key)

@@ -13,16 +13,17 @@ Newton iteration (see :mod:`ventorum.panel2d.vii`).
   friction, doubled dissipation) and a start from the sum of the two
   trailing-edge layers plus the trailing-edge gap.
 * Drag: ``Cd`` is the Squire-Young drag at the wake end (Squire and Young
-  1938); ``Cd_friction`` (skin friction along the surface) and
-  ``Cd_pressure`` (surface pressure integration) are independent checks; no
-  value is replaced by another.
+  1938). The sum of ``Cd_friction`` and ``Cd_pressure`` gives a separate
+  estimate from the wall loads. The option ``base_drag=True`` adds the
+  base loss of a blunt edge of S. F. Hoerner (1965), as applied by
+  F. Grasso (2014, AIAA 2014-0168, eq. 1), to ``Cd`` and to
+  ``Cd_pressure``. It is off by default.
 * Ground effect: the image method of the inviscid solver; the image body
   carries the mirror image of the real boundary layer and wake (equal
   source strengths), and there is no boundary layer on the ground. There is
   no height limit: a large height gives the free-air result by computation.
-  ``Cl`` is the surface pressure lift in ground effect (Coulliette and
-  Plotkin 1996, eq. 30). ``Cl_circulation`` keeps 2 Gamma / c. In free air
-  ``Cl`` stays equal to ``Cl_circulation``.
+  ``Cl`` is the surface pressure lift in free air and in ground effect
+  (Coulliette and Plotkin 1996, eq. 30). ``Cl_circulation`` keeps 2 Gamma / c.
 * Alpha sweeps: the angles are solved from the angle closest to zero
   upwards and downwards; each solve starts from the converged solution of
   the previous angle (warm start), with the angle step halved (up to
@@ -35,13 +36,18 @@ Newton iteration (see :mod:`ventorum.panel2d.vii`).
   not a solution), its residual and work counters are given. A singular
   linear system never raises an exception: the angle fails with a reason
   that names it.
+* A converged solution can still have large changes between stations at
+  transition. One warning per call gives the affected angles, sides and
+  chord intervals so the user can check the drag on a finer mesh.
 * Fail fast: a Newton solve stops early by stagnation or divergence (see
   :func:`ventorum.panel2d.vii.newton_solve`); an angle has a work budget
   in Newton iterations over all its attempts (WORK_BUDGET); a failed
   quasi-simultaneous cold-start attempt far from convergence ends the cold
   start; a stagnation stop at an intermediate angle ends the halving of
   the angle step; the cold start at the zero-lift angle is solved once per
-  sweep. Each early stop is named in the reason. The result counts the
+  sweep. Each intermediate stage has its own budget. The solver
+  reuses a failed angle probe when a retry cannot change its
+  result. Each early stop is named in the reason. The result counts the
   work of each angle (Newton iterations, linear solves and Newton solves).
 
 Only one body is supported (a plain flap is part of the single-element
@@ -63,30 +69,40 @@ The Aeronautical Journal 100, 1996.
 
 from __future__ import annotations
 
+import contextlib
+import math
 import warnings
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
+from numbers import Integral, Real
+from typing import NamedTuple
 
 import numpy as np
 
 from ventorum.airfoil.geometry import AirfoilShape
+from ventorum.core.errors import InputError
 from ventorum.panel2d import coupling as cp
 from ventorum.panel2d import vii
-from ventorum.panel2d.solver import resolve_reference
-from ventorum.utils.parallel import blas_single_thread
+from ventorum.panel2d._conditioning import _sparse_mesh, _viscous_input
+from ventorum.panel2d.solver import place_in_ground_effect, resolve_reference, section_reference
+from ventorum.utils.parallel import _panel2d_lu, blas_single_thread
 
 __all__ = ["ViscousResult", "StopRules", "solve_viscous", "solve_viscous_flapped", "trace_wake_streamline", "prepare_case", "warm_state",
            "finish_angle", "restart_false_branches", "row_from_result", "sweep_order", "check_chord_ref", "resolve_body", "wake_length_note",
            "warn_long_wake", "wake_sawtooth_index", "wake_sawtooth_note", "warn_wake_sawtooth",
-           "transition_rule_note", "warn_transition_rule",
+           "transition_rule_note", "warn_transition_rule", "TransitionResolutionWarning",
            "WAKE_LENGTH_LIMIT", "WAKE_SAWTOOTH_LIMIT", "WAKE_SAWTOOTH_STATIONS", "WORK_BUDGET", "COLD_START_BUDGET", "STEP_BUDGET"]
 
+#: Largest accepted tolerance for the Newton residual and output changes [-].
+MAX_TOL = 1e-3
 #: Number of times the angle step of a warm start may be halved.
 SUBSTEP_DEPTH = 3
 #: Largest angle step of the continuation from the zero-lift angle [deg].
 CONTINUATION_STEP = 2.0
 #: Work budget of one angle: largest sum of Newton iterations of the attempts at the angle itself (warm
 #: start, halved angle steps from a converged neighbour, the solve at the angle in the last continuation
-#: step and the cold start at the angle) [-] (0: no budget, also no budget of the continuation path).
+#: step and the cold start at the angle) [-]. Intermediate stages have separate budgets.
+#: Set 0 to remove all budgets.
 WORK_BUDGET = 250
 #: Work budget of the cold start at the zero-lift angle of the continuation path [-]. Measured: at most
 #: 65 Newton iterations (NACA 4412, Re 1e6, 4 deg, 161 to 401 points, free air and h/c 2). The cold start
@@ -100,6 +116,11 @@ COLD_START_BUDGET = 200
 #: that value with a margin of about 1.3. It is also above the former budget of the whole angle (250),
 #: so a step that the former budget allowed is not cut.
 STEP_BUDGET = 300
+# Keep the former shared limit as a private control for the failure-cost tests.
+# It can stop a converging path. No solver setting selects it.
+_SHARE_PATH_BUDGET = False
+#: Chord Reynolds number [-] below which convergence is uncertain in the section sweeps.
+_LOW_RE_WARNING = vii._FULL_LU_RE
 #: Largest wake length over the chord [-] without a warning. The far-wake model drives the wake shape
 #: factor H to 1 at a finite distance behind the trailing edge, so no state exists beyond, and a longer
 #: wake does not converge. Measured at Re 1e6 with the default settings (NACA 0012 and 4412, 0, 4 and
@@ -130,6 +151,15 @@ WAKE_SAWTOOTH_LIMIT = 0.3
 ANGLE_MATCH_DEG = 1e-9
 #: A failed quasi-simultaneous cold-start attempt that stops above this residual ends the cold start [-].
 COLD_SKIP_RESIDUAL = 1e-2
+#: Largest number of start angles of the retry after a rejected sharp-edge candidate (see
+#: :func:`_rejection_retry`) [-].
+REJECTION_RETRY_STARTS = 3
+REJECTION_RETRY_NOTE = ("sharp-edge retry: a candidate with an excessive wake source was rejected; the angle "
+                        "was solved by a warm start from a cold start at a smaller angle")
+
+
+class TransitionResolutionWarning(Warning):
+    """A converged solution has a large station change at or after transition."""
 
 
 @dataclass(frozen=True)
@@ -155,8 +185,8 @@ class StopRules:
         Largest sum of Newton iterations of the attempts at one angle
         (warm start, halved angle steps from a converged neighbour, the
         solve at the angle in the last step of the continuation path and
-        the cold start at the angle) [-]. 0 means no budget: then the
-        continuation path has no budget either.
+        the cold start at the angle) [-]. The length of the continuation
+        path does not change this limit. 0 removes all budgets.
     cold_start_budget : int
         Largest sum of Newton iterations of the cold start at the
         zero-lift angle of the continuation path [-] (see
@@ -229,8 +259,15 @@ class _AngleWork:
     outside the continuation path). ``path_iterations`` counts the Newton
     iterations of the continuation path at other angles (the cold start at
     the zero-lift angle and the solves of its steps), which are charged to
-    the budget of their stage. The work counters of the result give the
-    sum of the two.
+    the budget of their stage. The result gives the sum of the two actual
+    counts. A reused solve reserves the same allowance as before, so it
+    cannot give a later attempt more iterations.
+
+    ``edge_iterations`` counts the Newton iterations of the sharp-edge
+    retry (see :func:`_retry_edge`). While ``edge_active`` is True, a
+    solve uses the separate allowance of one angle work budget, and its
+    iterations do not use the budget of the angle. The work counters of
+    the result include them.
     """
 
     def __init__(self, alpha, rules: StopRules):
@@ -238,12 +275,20 @@ class _AngleWork:
         self.rules = rules
         self.iterations = 0
         self.path_iterations = 0
+        self.long_path = False
+        self.reused_iterations = 0
+        self.targets = {}
+        self.probe = None
+        self.edge_split = None
+        self.edge_active = False
+        self.edge_iterations = 0
         self.linear_solves = 0
         self.solves = 0
         self.notes = []
         self.retry_notes = []
         self.best = None
         self.stage = None
+        self.rejected = False
 
     def _stage_of(self, alpha):
         """Return the stage that a solve at ``alpha`` [deg] is charged to, or None (the angle budget).
@@ -259,34 +304,53 @@ class _AngleWork:
         """Return the iteration limit of the next Newton solve (at ``alpha`` [deg], None: the angle)."""
         if self.rules.work_budget <= 0:
             return int(max_iter)
+        if self.edge_active:
+            return int(min(max_iter, self.rules.work_budget - self.edge_iterations))
         stage = self._stage_of(alpha)
-        if stage is not None:
-            if stage.budget <= 0:
-                return int(max_iter)
-            return int(min(max_iter, stage.budget - stage.iterations))
-        return int(min(max_iter, self.rules.work_budget - self.iterations))
+        if stage is not None and stage.budget > 0:
+            max_iter = min(max_iter, stage.budget - stage.iterations)
+        if stage is None or self.long_path:
+            max_iter = min(max_iter, self.remaining())
+        return int(max_iter)
+
+    def remaining(self) -> int:
+        """Return the iterations left in the angle budget when it is on."""
+        used = self.iterations + self.reused_iterations
+        if self.long_path:
+            used += self.path_iterations
+        return int(self.rules.work_budget - used)
 
     def check(self, max_iter: int, alpha=None) -> int:
         """Return the iteration limit of the next Newton solve; raise when its budget is used up."""
         cap = self.cap(max_iter, alpha)
         if cap <= 0:
+            if self.long_path and self.remaining() <= 0:
+                raise _BudgetUsedUp()
             raise _StageBudgetUsedUp() if self._stage_of(alpha) is not None else _BudgetUsedUp()
         return cap
 
     def add(self, setup, res, cap: int, max_iter: int):
         """Count a Newton solve; mark a stop at a limit below max_iter as a budget stop."""
         stage = self._stage_of(setup.sys.alpha)
+        if self.edge_active:
+            if res.status == "max_iter" and cap < max_iter:
+                res.status = "budget"
+                res.reason = (f"edge retry allowance of {self.rules.work_budget} Newton iterations used up. "
+                              f"{res.reason}")
+            self.edge_iterations += int(res.iterations)
+            self.linear_solves += int(res.linear_solves)
+            self.solves += 1 + bool(res._first_stop) + getattr(res, "_station_solves", 0)
+            return
         if res.status == "max_iter" and cap < max_iter:
-            retry_reason = res.reason if res._first_stop else ""
             res.status = "budget"
-            if stage is None:
+            angle_limit = stage is None or (self.long_path and cap == self.remaining())
+            if angle_limit:
                 label = f"work budget of {self.rules.work_budget} Newton iterations per angle"
             else:
                 label = f"{stage.label()} ({stage.name})"
-            res.reason = f"{label} used up (largest residual {res.residual:.3e})"
-            if retry_reason:
-                res.reason += "; " + retry_reason
-            if stage is None:
+            # Keep the Newton diagnosis, also when only the outputs failed the test.
+            res.reason = f"{label} used up. {res.reason}"
+            if angle_limit:
                 self.note(f"{label} used up")
         if stage is None:
             self.iterations += int(res.iterations)
@@ -294,7 +358,8 @@ class _AngleWork:
             stage.iterations += int(res.iterations)
             self.path_iterations += int(res.iterations)
         self.linear_solves += int(res.linear_solves)
-        self.solves += 1 + bool(res._first_stop)
+        self.solves += 1 + bool(res._first_stop) + getattr(res, "_station_solves", 0)
+        self.rejected = self.rejected or getattr(res, "_rejected", False)
         if res._first_stop:
             self.retry_notes.append(f"stage at alpha = {setup.sys.alpha:g} deg: {res.reason}")
         # Only a solve of the discretisation of the solver can be the result of the angle: a solve of the
@@ -311,8 +376,8 @@ class _AngleWork:
 
     def counters(self) -> dict:
         """Return the work counters of the angle (continuation path included)."""
-        return {"newton_iterations": self.iterations + self.path_iterations, "linear_solves": self.linear_solves,
-                "newton_solves": self.solves}
+        return {"newton_iterations": self.iterations + self.path_iterations + self.edge_iterations,
+                "linear_solves": self.linear_solves, "newton_solves": self.solves}
 
 
 @dataclass
@@ -329,28 +394,34 @@ class ViscousResult:
     alpha : float or np.ndarray
         Angle of attack [deg].
     Cl : float or np.ndarray
-        Lift coefficient [-]: circulation lift in free air, surface
-        pressure lift in ground effect.
+        Surface pressure lift coefficient [-] in free air and in ground effect.
     Cl_circulation : float or np.ndarray
         Lift coefficient from the total circulation (2 Gamma / c) [-].
     Cd : float or np.ndarray
-        Profile drag coefficient, Squire-Young at the wake end [-].
+        Profile drag coefficient, Squire-Young at the wake end [-]. With
+        ``base_drag=True`` it includes the base drag of a blunt edge.
     Cd_friction : float or np.ndarray
         Skin-friction drag coefficient from the surface integration [-].
     Cd_pressure : float or np.ndarray
-        Pressure drag coefficient from the surface pressure integration [-].
+        Wall pressure drag coefficient [-]. With ``base_drag=True`` it
+        includes the base drag of a blunt edge.
     Cm : float or np.ndarray
         Pitching moment coefficient about the moment reference point
         (pressure only) [-]: ``moment_ref`` of :func:`solve_viscous`, by
         default the quarter-chord point on the chord line of the
-        reference geometry.
+        reference geometry. With ``base_drag=True`` the base drag changes
+        only the transfer of the moment from the quarter chord of the
+        solved contour.
     transition_positions : tuple of float or list of tuple
         Transition x/c on the upper and lower side [-] (1.0 when the layer
         stays laminar to the trailing edge). x/c is the projection on the
         chord line of the reference geometry, the same measure as the
         forced transition ``xtr`` of :func:`solve_viscous`.
     separation_flags : tuple of bool or list of tuple
-        True when the skin friction is negative at a station of the side.
+        Check ``converged`` for each angle first. For a converged angle,
+        each flag is True if skin friction is negative at a station on
+        that side (upper, lower). For a failed angle, the flags
+        ``(False, False)`` have no meaning. See ``reason`` for the cause.
     Cp : np.ndarray or list of np.ndarray
         Pressure coefficient at the nodes [-].
     H : np.ndarray or list of np.ndarray
@@ -364,11 +435,13 @@ class ViscousResult:
     residual : float or np.ndarray
         Largest absolute residual of the final iterate [-].
     converged : bool or np.ndarray
-        True when the residual is below the tolerance.
+        True when the residual, structure and output tests pass at full coupling.
     coordinates : np.ndarray or list of np.ndarray
-        Node coordinates as solved [m].
+        Node coordinates of the returned distributions [m]. See
+        ``return_solve_mesh`` in :func:`solve_viscous`.
     reason : str or list of str
-        Convergence status or failure reason.
+        Convergence status or failure reason. A station comparison gives
+        the absolute gaps in Cl, Cd and Cm [-] or states why they are unavailable.
     Cl_pressure : float or np.ndarray
         Lift coefficient from the surface pressure integration [-].
     delta_star : np.ndarray or list of np.ndarray
@@ -382,12 +455,31 @@ class ViscousResult:
         solves (warm start, halved angle steps, cold start and continuation,
         failed attempts included) [-].
     linear_solves : int or np.ndarray
-        Work of the angle: solves of the Newton or Levenberg-Marquardt
-        linear system over all its Newton solves [-].
+        Newton directions and damping trials over all attempts [-].
+        Refinement and a full LU retry count as part of the same direction.
     newton_solves : int or np.ndarray
         Number of Newton solves (attempts) of the angle [-].
     details : dict or list of dict
-        Continuation details (reached deflection and step history).
+        Continuation details (reached deflection and step history). After
+        an internal mesh of a sparse section, ``"internal_mesh"`` gives the
+        node counts of the solve mesh and of a finer check mesh, and the
+        differences of Cl, Cd and Cm [-] (finer minus solve, NaN when the
+        check did not converge).
+    transition_H_drop : tuple of float or list of tuple
+        Largest drop of the shape factor H between two successive stations
+        from the last laminar station to the trailing edge, on the upper
+        and lower side [-]. NaN when a side stays laminar or the angle did
+        not converge. The panel density guidance of the XFOIL user primer
+        is a drop of at most 1 per station.
+    transition_ue_change : tuple of float or list of tuple
+        Largest absolute change of ue/Vinf between two successive stations
+        in the same interval, on the upper and lower side [-]. NaN as for
+        ``transition_H_drop``. The guidance is at most 0.05 per station.
+    edge_retry : bool or np.ndarray
+        True when the result of the angle comes from the sharp-edge retry
+        on a mesh with the last panel of one side bisected (see the
+        theory manual). The reason of the angle names the side and the
+        panel count. Check the loads of these angles on a finer mesh.
     """
 
     alpha: float | np.ndarray
@@ -416,6 +508,9 @@ class ViscousResult:
     newton_solves: int | np.ndarray = 0
     Cl_circulation: float | np.ndarray = 0.0
     details: dict | list = field(default_factory=dict)
+    transition_H_drop: tuple | list = (float("nan"), float("nan"))
+    transition_ue_change: tuple | list = (float("nan"), float("nan"))
+    edge_retry: bool | np.ndarray = False
 
     @property
     def reached_deflection(self):
@@ -438,7 +533,7 @@ class ViscousResult:
 
     @property
     def separated(self):
-        """Return the separation flags (alias of separation_flags)."""
+        """Return separation_flags. Use them only where converged is True."""
         return self.separation_flags
 
 
@@ -469,6 +564,8 @@ def trace_wake_streamline(bodies, alpha_deg: float, wake_length: float = 1.0, n_
         Wake node coordinates, shape (n_wake_panels + 1, 2) [m].
     """
     body = _single_body(bodies)
+    cp.check_wake_inputs(n_wake_panels, wake_length)
+    cp.check_flow_inputs(alpha_deg, height)
     return cp.build_coupling_system(body, alpha_deg, height=height, wake_length=wake_length,
                                     n_wake=n_wake_panels).wake_nodes
 
@@ -519,11 +616,51 @@ def resolve_body(bodies, chord_ref=None, moment_ref=None):
     body = _single_body(bodies)
     chord, moment, pivot = resolve_reference(body, check_chord_ref(chord_ref), moment_ref)
     coords = body.coords if isinstance(body, AirfoilShape) else body
+    from ventorum.panel2d.solver import _check_body_geometry
+
+    _check_body_geometry(coords)
     return coords, chord, moment, pivot
 
 
+def _finite_real(value):
+    """Return True for a finite real scalar that is not a boolean."""
+    try:
+        return isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def check_base_drag(base_drag):
+    """Raise a TypeError when *base_drag* is not True or False."""
+    if not isinstance(base_drag, (bool, np.bool_)):
+        raise TypeError(f"base_drag must be True or False, got {base_drag!r}.")
+
+
+def _check_viscous_inputs(*, ncrit=9.0, xtr=(1.0, 1.0), tol=1e-6, max_iter=50, step_deg=2.5):
+    """Check transition, Newton settings and the flap step [deg] before a solve."""
+    if not _finite_real(ncrit) or ncrit <= 0:
+        raise InputError(f"ncrit must be finite and positive, got {ncrit!r}.")
+    if (not isinstance(xtr, (Sequence, np.ndarray)) or isinstance(xtr, (str, bytes))
+            or (isinstance(xtr, np.ndarray) and xtr.ndim != 1) or len(xtr) != 2
+            or not all(_finite_real(x) and 0 <= x <= 1 for x in xtr)):
+        raise InputError(f"Give xtr as a pair (upper, lower) of finite values in [0, 1], got {xtr!r}.")
+    if not _finite_real(tol) or not 0 < tol <= MAX_TOL:
+        raise InputError(f"tol must be finite and in (0, {MAX_TOL:g}], got {tol!r}.")
+    if not isinstance(max_iter, Integral) or isinstance(max_iter, bool) or max_iter < 1:
+        raise InputError(f"max_iter must be an integer of at least 1, got {max_iter!r}.")
+    if not _finite_real(step_deg) or step_deg <= 0:
+        raise InputError(f"step_deg must be finite and positive [deg], got {step_deg!r}.")
+
+
+class _UnitChordTransition(NamedTuple):
+    """Trip positions [-] on the normalized section of the airfoil tool."""
+
+    upper: float
+    lower: float
+
+
 def prepare_case(body, alpha, re, *, ncrit, xtr, height, height_reference, wake_length, n_wake, chord_ref=None,
-                 moment_ref=None, pivot=None, reference=None, wake_weights="length"):
+                 moment_ref=None, pivot=None, reference=None, wake_weights="length", base_drag=False):
     """Return the CaseSetup of one angle, or raise a ValueError with the reason.
 
     *reference* is the stored reference geometry of an AirfoilShape input
@@ -533,13 +670,37 @@ def prepare_case(body, alpha, re, *, ncrit, xtr, height, height_reference, wake_
     shape itself is given. *wake_weights* is the map of the interior wake
     stations (see :class:`ventorum.panel2d.vii.CaseSetup`); only the
     wake-weight continuation of :func:`finish_angle` uses "first_mean".
+    *base_drag* adds the base loss of a blunt edge to the outputs (see
+    :class:`ventorum.panel2d.vii.CaseSetup`).
     """
+    _check_viscous_inputs(ncrit=ncrit, xtr=xtr)
     if reference is not None and not isinstance(body, AirfoilShape):
         body = AirfoilShape(coords=body, reference=reference)
     sys_ = cp.build_coupling_system(body, alpha, height=height, height_reference=height_reference, pivot=pivot,
                                     chord_ref=chord_ref, moment_ref=moment_ref, wake_length=wake_length,
                                     n_wake=n_wake)
-    return vii.CaseSetup(sys_, float(re), float(ncrit), (float(xtr[0]), float(xtr[1])), wake_weights=wake_weights)
+    if isinstance(xtr, _UnitChordTransition):
+        # Convert the station coordinates once for both the input and the
+        # output. This keeps 1 as the free-transition flag even when the
+        # trip is aft of a short coefficient reference chord.
+        sys_.x_over_c *= sys_.chord_ref
+    else:
+        xtr = (float(xtr[0]), float(xtr[1]))
+    return vii.CaseSetup(sys_, float(re), float(ncrit), xtr, wake_weights=wake_weights, base_drag=bool(base_drag))
+
+
+def _attempt_setup(body, alpha, re, kw, ctl):
+    """Reuse the coupling system at exactly the requested angle [deg] within one case."""
+    if ctl is None or alpha != ctl.alpha:
+        return prepare_case(body, alpha, re, **kw)
+    weights = kw.get("wake_weights", "length")
+    if weights not in ctl.targets:
+        if ctl.targets:
+            # Only the wake map changes. Build its own structure cache and trip diagnostics.
+            ctl.targets[weights] = replace(next(iter(ctl.targets.values())), wake_weights=weights)
+        else:
+            ctl.targets[weights] = prepare_case(body, alpha, re, **kw)
+    return ctl.targets[weights]
 
 
 def warm_state(setup: vii.CaseSetup, prev_setup: vii.CaseSetup, prev: vii.CaseState) -> vii.CaseState:
@@ -616,19 +777,44 @@ def _cold_solve(setup, tol, max_iter, bk=None, ctl=None, *, retry=True):
     ``retry=False`` removes this retry. The cold start at the zero-lift
     angle of a continuation uses it: in the test sample no retry there
     converged, and each one used its full stage limit.
+
+    The angle probe has the same first estimate and the same Newton
+    steps as the second attempt until a residual-window stop. Reuse its
+    result only if that stop did not occur and the remaining allowance
+    reaches the same stopping test. Otherwise repeat the solve from a
+    copy of the initial state to keep the full retry history.
     """
     best = None
+    direct = None
     if getattr(setup, "wake_weights", "length") == "first_mean":
         qs_sweeps, relax = vii.QS_PLAIN_SWEEPS, 1.0
     else:
         qs_sweeps, relax = vii.QS_SWEEPS, vii.QS_RELAX
     for sweeps, omega0 in ((0, 1.0 / 64.0), (qs_sweeps, 1.0), (0, 1.0)):
+        res = None
         try:
-            init = vii.initial_state(setup, sweeps=sweeps, relax=relax)
-        except np.linalg.LinAlgError:
-            continue
-        try:
-            res = _solve_one(setup, init, tol, max_iter, omega0, bk, ctl, retry_window=retry and sweeps > 0)
+            if ctl is not None:
+                cap = ctl.check(max_iter, setup.sys.alpha)
+            if sweeps and ctl is not None and ctl.probe is not None and ctl.probe[0] is setup:
+                _, init, probe = ctl.probe
+                # At the iteration limit Newton reports max_iter before it reports stagnation or divergence.
+                same_stop = cap > probe.iterations or (cap == probe.iterations and probe.status in
+                                                       ("max_iter", "not_finite"))
+                if same_stop and not probe._window_stop:
+                    res = probe
+                    ctl.reused_iterations += int(res.iterations)
+            elif not sweeps and direct is not None:
+                init = direct
+            else:
+                try:
+                    init = vii.initial_state(setup, sweeps=sweeps, relax=relax)
+                except np.linalg.LinAlgError:
+                    continue
+                if not sweeps and ctl is not None:
+                    # Newton changes its input in place. Both direct attempts start from the same march.
+                    direct = init.copy()
+            if res is None:
+                res = _solve_one(setup, init, tol, max_iter, omega0, bk, ctl, retry_window=retry and sweeps > 0)
         except _StageBudgetUsedUp:
             # The budget of the stage of the continuation path is used up: keep the best attempt.
             if best is None:
@@ -672,8 +858,16 @@ def solve_viscous(
     lm_trials: int = vii.LM_RETRY_TRIALS,
     chord_ref: float | None = None,
     moment_ref: tuple[float, float] | None = None,
+    check_input: bool = True,
+    return_solve_mesh: bool = False,
+    base_drag: bool = False,
 ) -> ViscousResult:
     """Solve 2D viscous flow with fully simultaneous boundary-layer coupling.
+
+    The solver checks for local curvature errors and sparse nose spacing
+    before the first march (see ``check_input``). A warning and the result
+    reason identify each change. The original section sets the reference
+    values and does not change.
 
     Parameters
     ----------
@@ -687,24 +881,27 @@ def solve_viscous(
     alpha_deg : float or array_like
         Angle of attack [deg].
     Re : float
-        Reynolds number of the reference chord [-].
+        Reynolds number of the reference chord [-]. Values below 1e5 give a warning.
     mach : float
         Free-stream Mach number [-]; only 0 is supported.
     ncrit : float
-        Critical amplification exponent of the e^N method [-]. The default
+        Positive finite critical amplification exponent of the e^N method [-]. The default
         9 is the usual value of the e^N method for a low-disturbance wind
         tunnel. It is a code setting: no source in this repository
         confirms it yet.
     xtr : tuple of float
-        Forced transition x/c on the upper and lower side [-]; 1.0 (or
-        more) means free transition only. x/c is the projection of the
+        Forced transition x/c pair (upper, lower) in [0, 1] [-].
+        A value of 1.0 means free transition only. A value of zero
+        requests a trip at the leading edge. Low Re_theta at the trip
+        can prevent convergence of the turbulent layer.
+        x/c is the projection of the
         point on the chord line of the reference geometry (see
         :func:`ventorum.panel2d.solver.section_reference`), from the
         leading edge le towards the trailing-edge midpoint te, over the
-        reference chord: x/c = (p - le) . (te - le) / (|te - le| c), with
+        reference chord: ``x/c = (p - le) . (te - le) / (|te - le| c)``, with
         c the reference chord (``chord_ref``). The divisor is c, not
-        |te - le|: with an explicit ``chord_ref`` other than |te - le|,
-        the trailing-edge midpoint is at x/c = |te - le| / c. It does not
+        ``|te - le|``: with an explicit ``chord_ref`` other than ``|te - le|``,
+        the trailing-edge midpoint is at ``x/c = |te - le| / c``. It does not
         change when the section is rotated, and the reported
         ``transition_positions`` use the same measure. For a deflected
         plain flap the input type matters: an
@@ -718,15 +915,18 @@ def solve_viscous(
         on the chord line of the reference geometry, by default), or None
         for free air.
     max_iter : int
-        Largest number of Newton iterations per angle.
+        Largest number of iterations per Newton solve [-], at least 1.
+        One angle can require several solves.
     tol : float
-        Convergence limit of the largest absolute residual [-].
+        Positive limit on the largest absolute residual and the absolute
+        changes in Cl, Cd, Cm and both transition positions x/c [-].
+        The default is 1e-6. The upper limit is :data:`MAX_TOL` (1e-3).
     wake_length : float
-        Wake length over the chord [-]. The default 1 is a code setting,
+        Wake length over the reference chord [-]. The default 1 is a code setting,
         not from a source. Measured reason: the Squire-Young drag changes
         by less than 0.1 % from 0.5 to 1.5 chords (NACA 4412, Re 1e6,
         4 deg; tests/test_panel2d_viscous_wake.py). A wake longer than
-        :data:`WAKE_LENGTH_LIMIT` (1.5) gives a UserWarning and a note in
+        :data:`WAKE_LENGTH_LIMIT` (1.5 section chords) gives a UserWarning and a note in
         the reason of each angle: it does not converge, because the wake
         shape factor of the wake model reaches 1 at a finite distance
         behind the trailing edge (see ``docs/theory/panel2d_viscous.md``).
@@ -757,8 +957,8 @@ def solve_viscous(
         Largest sum of Newton iterations of the attempts at one angle
         [-]. The continuation path from the zero-lift angle has its own
         budgets (:data:`COLD_START_BUDGET` for its cold start and
-        :data:`STEP_BUDGET` for each step, see :class:`StopRules`). 0
-        means no budget, also on the continuation path.
+        :data:`STEP_BUDGET` for each step, see :class:`StopRules`).
+        0 removes all budgets.
     lm_trials : int
         Largest number of damping values (one linear solve each) of a
         Levenberg-Marquardt fallback step of a Newton iteration after a
@@ -787,6 +987,33 @@ def solve_viscous(
         its leading edge to its trailing-edge midpoint (see
         :func:`ventorum.panel2d.solver.reference_point`). It does not move
         the pivot.
+    check_input : bool
+        True (default) checks the section for an isolated coordinate
+        error near the leading edge and corrects it locally before the
+        solve. It also checks sparse sections for uneven nose spacing
+        (see the theory manual). In free air it permits one local
+        bisection if the energy equation stalls at a sharp trailing
+        edge. False solves the section as given.
+    return_solve_mesh : bool
+        True returns the coordinates and distributions on the solve
+        mesh. By default the solver returns one value per input node.
+        After a trailing-edge bisection it omits the added midpoint.
+        After redistribution it interpolates each surface field linearly
+        in the spline parameter [m]. The loads, wake, transition and
+        convergence data always come from the solve mesh. After
+        redistribution the solver also solves a finer internal mesh and
+        reports the load differences as an uncertainty of the fixed
+        internal mesh (``details`` and ``reason``).
+    base_drag : bool
+        True adds the base pressure loss of a blunt trailing edge to
+        ``Cd`` and ``Cd_pressure`` (S. F. Hoerner 1965, as applied by
+        F. Grasso 2014, eq. 1) and transfers this force to the moment
+        reference point. False (default) reports the uncorrected values.
+        The option does not change the solution. The correlation is for
+        a fully separated turbulent base. It can give too much drag for a
+        gap smaller than the boundary-layer thickness at the trailing
+        edge, as on the default open NACA sections. See the theory
+        manual.
 
     Returns
     -------
@@ -794,55 +1021,111 @@ def solve_viscous(
         Loads, distributions, convergence data and work counters per angle.
         The loads and distributions of an angle that did not converge are
         NaN.
+
+    Warns
+    -----
+    TransitionResolutionWarning
+        One warning per call lists the converged angles with large changes
+        in H or edge speed at transition on the solve mesh. The fields
+        ``transition_H_drop`` and ``transition_ue_change`` give the values
+        of each angle. Check Cd on a finer mesh.
     """
-    if abs(mach) > 1e-12:
+    _check_viscous_inputs(ncrit=ncrit, xtr=xtr, tol=tol, max_iter=max_iter)
+    cp.check_wake_inputs(n_wake, wake_length)
+    cp.check_flow_inputs(alpha_deg, height)
+    if not np.isfinite(mach) or abs(mach) > 1e-12:
         raise ValueError(f"Only mach=0.0 is supported in solve_viscous, got mach={mach}.")
     if backend != "numpy":
         raise ValueError(f"backend '{backend}' is not supported by solve_viscous; use 'numpy' "
                          "(solve_viscous_batch runs on torch).")
+    if not isinstance(return_solve_mesh, (bool, np.bool_)):
+        raise TypeError(f"return_solve_mesh must be True or False, got {return_solve_mesh!r}.")
+    check_base_drag(base_drag)
     if not np.isfinite(Re) or Re <= 0.0:
         raise ValueError(f"Reynolds number must be positive, got {Re}.")
     rules = StopRules(stall_window=stall_window, stall_factor=stall_factor, divergence_factor=divergence_factor,
                       work_budget=work_budget, lm_trials=lm_trials)
-    body, chord_ref, moment_ref, pivot = resolve_body(bodies, chord_ref, moment_ref)
+    original, chord_ref, moment_ref, pivot = resolve_body(bodies, chord_ref, moment_ref)
     reference = getattr(_single_body(bodies), "reference", None)
-    wake_note = warn_long_wake(wake_length, "solve_viscous")
+    surface, input_note = _viscous_input(original, reference, check=check_input)
+    mesh = _sparse_mesh(surface) if check_input and reference is None else None
+    body = surface
+    mesh_note = None
+    if mesh is not None:
+        body, stations, samples = mesh
+        mesh_note = (f"The viscous solver used {len(body)} spline nodes for a sparse section "
+                     f"with {len(surface)} input points.")
+        warnings.warn(mesh_note, UserWarning, stacklevel=2)
+    if input_note is not None or mesh is not None:
+        reference = section_reference(original)
+    wake_note = warn_long_wake(_wake_in_chords(_single_body(bodies), chord_ref, wake_length), "solve_viscous")
     is_scalar = np.ndim(alpha_deg) == 0
     alphas = np.atleast_1d(np.asarray(alpha_deg, dtype=np.float64))
     order_up, order_dn = sweep_order(alphas)
-    out: dict[float, dict] = {}
     kw = dict(ncrit=ncrit, xtr=xtr, height=height, height_reference=height_reference,
               wake_length=wake_length, n_wake=n_wake, chord_ref=chord_ref, moment_ref=moment_ref, pivot=pivot,
-              reference=reference)
-    cache: dict = {}
-    states: dict = {}
-    with blas_single_thread():
-        first_state = None
-        prev = None
-        for a in order_up:
-            out[a], state = _solve_angle(body, a, Re, prev, tol, max_iter, kw, rules, cache)
-            if out[a]["converged"]:
-                prev = states[a] = state
-                if first_state is None:
-                    first_state = state
-        prev = first_state
-        for a in order_dn:
-            out[a], state = _solve_angle(body, a, Re, prev, tol, max_iter, kw, rules, cache)
-            if out[a]["converged"]:
-                prev = states[a] = state
-        restart_false_branches(out, states, body, Re, tol, max_iter, kw, rules=rules)
+              reference=reference, base_drag=bool(base_drag))
+
+    def sweep(nodes):
+        """Solve all angles on one mesh and return the rows by angle."""
+        rows_by_angle: dict[float, dict] = {}
+        cache: dict = {"smoothed": input_note is not None,
+                       "refine_edge": check_input and mesh is None and height is None,
+                       "return_solve_mesh": return_solve_mesh}
+        if mesh is not None and height is not None:
+            cache["input_surface"] = surface
+        states: dict = {}
+        lu = _panel2d_lu() if Re > vii._FULL_LU_RE else contextlib.nullcontext()
+        with lu, blas_single_thread():
+            first_state = None
+            prev = None
+            for a in order_up:
+                rows_by_angle[a], state = _solve_angle(nodes, a, Re, prev, tol, max_iter, kw, rules, cache)
+                if rows_by_angle[a]["converged"]:
+                    prev = states[a] = state
+                    if first_state is None:
+                        first_state = state
+            prev = first_state
+            for a in order_dn:
+                rows_by_angle[a], state = _solve_angle(nodes, a, Re, prev, tol, max_iter, kw, rules, cache)
+                if rows_by_angle[a]["converged"]:
+                    prev = states[a] = state
+            restart_false_branches(rows_by_angle, states, nodes, Re, tol, max_iter, kw, rules=rules)
+        return rows_by_angle
+
+    out = sweep(body)
+    if mesh is not None:
+        # Give the input notes before the uncertainty note.
+        add_note(list(out.values()), input_note)
+        add_note(list(out.values()), mesh_note)
+        _internal_mesh_check(out, surface, len(body), sweep)
+    if mesh is not None and not return_solve_mesh:
+        for row in out.values():
+            coords = surface
+            if height is not None and row["wake"]:
+                coords = place_in_ground_effect([surface], row["alpha"], height, height_reference, pivot)[0]
+            row["coordinates"] = coords
+            for field_name in ("Cp", "ue", "H", "Cf", "theta", "delta_star"):
+                row[field_name] = np.interp(samples, stations, row[field_name])
     rows = [out[float(a)] for a in alphas]
+    add_note(rows, input_note)
+    add_note(rows, mesh_note)
     add_note(rows, wake_note)
+    _warn_low_re(rows, Re, "solve_viscous")
     bad = [r for r in rows if not r["converged"]]
     for r in bad:
         warnings.warn(f"solve_viscous: alpha = {r['alpha']:g} deg did not converge: {r['reason']}",
                       UserWarning, stacklevel=2)
     warn_wake_sawtooth(rows, "solve_viscous")
     warn_transition_rule(rows, "solve_viscous")
+    _warn_transition_resolution(rows, "solve_viscous")
+    # Only the internal mesh path adds details. Other results keep the default.
+    extra = {} if mesh is None else {"details": rows[0]["details"] if is_scalar else [r["details"] for r in rows]}
     if is_scalar:
         r = rows[0]
-        return ViscousResult(**{k: r[k] for k in _FIELDS})
+        return ViscousResult(**{k: r[k] for k in _FIELDS}, **extra)
     return ViscousResult(
+        **extra,
         alpha=alphas,
         Cl=np.array([r["Cl"] for r in rows]),
         Cl_circulation=np.array([r["Cl_circulation"] for r in rows]),
@@ -868,6 +1151,9 @@ def solve_viscous(
         newton_iterations=np.array([r["newton_iterations"] for r in rows], dtype=int),
         linear_solves=np.array([r["linear_solves"] for r in rows], dtype=int),
         newton_solves=np.array([r["newton_solves"] for r in rows], dtype=int),
+        transition_H_drop=[r["transition_H_drop"] for r in rows],
+        transition_ue_change=[r["transition_ue_change"] for r in rows],
+        edge_retry=np.array([r["edge_retry"] for r in rows], dtype=bool),
     )
 
 
@@ -892,13 +1178,20 @@ def check_chord_ref(chord_ref):
     return c
 
 
+def _wake_in_chords(body, chord_ref, wake_length):
+    """Return the physical wake length over the section chord [-]."""
+    ref = section_reference(body)
+    dx, dy = np.subtract(ref.trailing_edge, ref.leading_edge)
+    return float(wake_length) * (chord_ref / np.hypot(dx, dy))
+
+
 def wake_length_note(wake_length) -> str | None:
     """Return the note of a wake longer than :data:`WAKE_LENGTH_LIMIT`, or None.
 
     Parameters
     ----------
     wake_length : float
-        Wake length over the reference chord [-].
+        Wake length over the section chord [-].
 
     Returns
     -------
@@ -920,7 +1213,7 @@ def warn_long_wake(wake_length, solver: str, stacklevel: int = 3) -> str | None:
     Parameters
     ----------
     wake_length : float
-        Wake length over the reference chord [-].
+        Wake length over the section chord [-].
     solver : str
         Name of the calling solver (for the message).
     stacklevel : int
@@ -1004,6 +1297,88 @@ def warn_wake_sawtooth(rows, solver: str, stacklevel: int = 3):
                           stacklevel=stacklevel)
 
 
+#: Panel density guidance of the XFOIL user primer per station [-]: result field, label and limit.
+_RESOLUTION_CHECKS = (("transition_H_drop", "H drop", 1.0), ("transition_ue_change", "Ue/Vinf change", 0.05))
+
+
+def _transition_resolution(setup, state, h, ue) -> dict:
+    """Return the largest station changes at and after transition on each surface.
+
+    M. Drela and H. Youngren, XFOIL 6.9 User Primer, Numerical accuracy,
+    Panel density requirements. In incompressible flow Hk equals H [-].
+    Include the interval that contains transition. A coarse panel can
+    contain most of the drop. Use the station order of the final state
+    before any interpolation to the input nodes.
+
+    Returns
+    -------
+    dict
+        ``transition_H_drop`` and ``transition_ue_change``: the largest drop
+        of H and the largest absolute change of ue/Vinf between successive
+        stations, on the upper and lower side [-] (NaN for a side that
+        stays laminar). ``_transition_intervals``: the x/c interval of each
+        of these values [-] (None for a side that stays laminar).
+    """
+    values = {key: [np.nan, np.nan] for key, _, _ in _RESOLUTION_CHECKS}
+    intervals = {key: [None, None] for key, _, _ in _RESOLUTION_CHECKS}
+    for s, (nodes, last) in enumerate(zip(vii._sides(setup, state), state.itr)):
+        g = nodes[last:]
+        if len(g) < 2:
+            continue
+        for key, changes in (("transition_H_drop", -np.diff(h[g])), ("transition_ue_change", np.abs(np.diff(ue[g])))):
+            i = int(np.argmax(changes))
+            a, b = setup.sys.x_over_c[g[i:i + 2]]
+            values[key][s] = float(changes[i])
+            intervals[key][s] = (float(a), float(b))
+    out = {key: tuple(v) for key, v in values.items()}
+    out["_transition_intervals"] = intervals
+    return out
+
+
+def _transition_resolution_note(rows) -> str | None:
+    """Return one summary note of the converged rows that exceed the guidance, or None.
+
+    The note lists the affected angles and, for each side and check, the
+    largest value above its limit with its angle and x/c interval.
+    """
+    rows = list({id(r): r for r in rows}.values())
+    hits, worst = [], {}
+    for row in rows:
+        if not row.get("converged"):
+            continue
+        hit = False
+        for s, side in enumerate(("upper", "lower")):
+            for key, _, limit in _RESOLUTION_CHECKS:
+                value = row.get(key, (np.nan, np.nan))[s]
+                if value > limit:
+                    hit = True
+                    if (side, key) not in worst or value > worst[(side, key)][0]:
+                        worst[(side, key)] = (value, row["alpha"], row["_transition_intervals"][key][s])
+        if hit:
+            hits.append(row["alpha"])
+    if not hits:
+        return None
+    largest = []
+    for side in ("upper", "lower"):
+        for key, label, limit in _RESOLUTION_CHECKS:
+            if (side, key) in worst:
+                value, alpha, (a, b) = worst[(side, key)]
+                largest.append(f"{side} side {label} {value:.4g} (limit {limit:g}) at alpha = {alpha:g} deg, "
+                               f"x/c {a:.5g} to {b:.5g}")
+    angles = ", ".join(f"{a:g}" for a in sorted(hits))
+    return (f"transition resolution: {len(hits)} of {len(rows)} angles exceed the panel density guidance "
+            f"at alpha = {angles} deg. Largest values: " + "; ".join(largest)
+            + ". Cd can be sensitive to panel spacing. Refine these intervals and check Cd again. "
+            "The result fields transition_H_drop and transition_ue_change give the values of each angle.")
+
+
+def _warn_transition_resolution(rows, solver, stacklevel=3):
+    """Give one warning per call for the final mesh and solution of each angle after any retries."""
+    note = _transition_resolution_note(rows)
+    if note:
+        warnings.warn(f"{solver}: {note}", TransitionResolutionWarning, stacklevel=stacklevel)
+
+
 def transition_rule_note(fractions) -> str | None:
     """Return the note of a converged state whose transition point lies outside its interval, or None.
 
@@ -1053,6 +1428,16 @@ def warn_transition_rule(rows, solver: str, stacklevel: int = 3):
                                   stacklevel=stacklevel)
 
 
+def _warn_low_re(rows, re: float, solver: str):
+    """Warn once per sweep and keep the chord Reynolds number [-] warning on each row."""
+    if re < _LOW_RE_WARNING:
+        value = np.format_float_positional(float(re), trim="-")
+        note = (f"chord Re = {value} is below {_LOW_RE_WARNING:g}. Convergence is uncertain "
+                "and the boundary layer can separate over much of the chord")
+        add_note(rows, note)
+        warnings.warn(f"{solver}: {note}.", UserWarning, stacklevel=3)
+
+
 def add_note(rows, note: str | None):
     """Append ``note`` to the reason of each result row (no change when ``note`` is None)."""
     if note is None:
@@ -1082,10 +1467,11 @@ def sweep_order(alphas):
 _FIELDS = ("alpha", "Cl", "Cd", "Cd_friction", "Cd_pressure", "Cm", "transition_positions", "separation_flags",
            "Cp", "H", "theta", "Cf", "iterations", "residual", "converged", "coordinates", "reason",
            "Cl_pressure", "delta_star", "ue", "wake", "newton_iterations", "linear_solves", "newton_solves",
-           "Cl_circulation")
+           "Cl_circulation", "transition_H_drop", "transition_ue_change", "edge_retry")
 
 
-def _warm_path(body, alpha, re, prev, tol, max_iter, kw, depth, bk=None, first=None, ctl=None, mid_step=False):
+def _warm_path(body, alpha, re, prev, tol, max_iter, kw, depth, bk=None, first=None, ctl=None, mid_step=False,
+               smoothed=False):
     """Solve one angle from the converged state of another angle.
 
     When the solve from ``prev`` does not converge, the angle step is halved
@@ -1097,9 +1483,16 @@ def _warm_path(body, alpha, re, prev, tol, max_iter, kw, depth, bk=None, first=N
     halving at that level then ends. The second half-step (from the
     intermediate angle to the angle) is always halved again: in the test
     sample such halvings rescued angles down to the last depth.
+
+    After a failed large step on a smoothed section, try the intermediate
+    angles in order first. This avoids a second jump over the same change
+    of transition. Use at most the subdivisions of the halving rule.
+    All attempts use the same angle budget.
     """
     if first is None:
-        setup = prepare_case(body, alpha, re, **kw)
+        if ctl is not None:
+            ctl.check(max_iter, alpha)
+        setup = _attempt_setup(body, alpha, re, kw, ctl)
         res = _solve_one(setup, warm_state(setup, prev[0], prev[1]), tol, max_iter, 1.0, bk, ctl)
     else:
         setup, res = first
@@ -1108,6 +1501,21 @@ def _warm_path(body, alpha, re, prev, tol, max_iter, kw, depth, bk=None, first=N
     if ctl is not None and mid_step and res.status == "stagnation":
         ctl.note("halving of the angle step ended after a stagnation stop at an intermediate angle")
         return setup, res
+    if smoothed and abs(alpha - prev[0].sys.alpha) > CONTINUATION_STEP:
+        start = prev[0].sys.alpha
+        steps = min(2 ** SUBSTEP_DEPTH, math.ceil(abs(alpha - start) / (0.5 * CONTINUATION_STEP)))
+        used_depth = math.ceil(math.log2(steps))
+        seed = prev
+        for j in range(1, steps):
+            angle = start + (alpha - start) * j / steps
+            s, r = _warm_path(body, angle, re, seed, tol, max_iter, kw, used_depth, bk, ctl=ctl)
+            if not r.converged:
+                break
+            seed = s, r.state
+        else:
+            s, r = _warm_path(body, alpha, re, seed, tol, max_iter, kw, used_depth, bk, ctl=ctl)
+            if r.converged:
+                return s, r
     mid = 0.5 * (prev[0].sys.alpha + alpha)
     s_mid, r_mid = _warm_path(body, mid, re, prev, tol, max_iter, kw, depth + 1, bk, ctl=ctl, mid_step=True)
     if not r_mid.converged:
@@ -1158,9 +1566,14 @@ def finish_angle(body, alpha, re, prev, tol, max_iter, kw, bk=None, first=None, 
     The callers then try a warm start from a lower angle (see
     :func:`restart_false_branches`).
     """
+    _check_viscous_inputs(tol=tol, max_iter=max_iter)
     ctl = _AngleWork(alpha, StopRules() if rules is None else rules)
+    if cache is None:
+        cache = {}
     if first is not None:
         ctl.add(first[0], first[1], ctl.cap(max_iter), max_iter)
+        if first[0].sys.alpha == ctl.alpha:
+            ctl.targets[first[0].wake_weights] = first[0]
     contact = ground_contact(body, alpha, kw)
     if contact is not None:
         row = _failed_row(alpha, body, contact)
@@ -1170,7 +1583,8 @@ def finish_angle(body, alpha, re, prev, tol, max_iter, kw, bk=None, first=None, 
     warm_from = None
     try:
         if prev is not None:
-            setup, res = _warm_path(body, alpha, re, prev, tol, max_iter, kw, 0, bk, first, ctl=ctl)
+            setup, res = _warm_path(body, alpha, re, prev, tol, max_iter, kw, 0, bk, first, ctl=ctl,
+                                    smoothed=cache.get("smoothed", False))
             warm_from = float(prev[0].sys.alpha)
             if not res.converged:
                 cold_setup, cold = _cold_path(body, alpha, re, tol, max_iter, kw, bk, ctl=ctl, cache=cache)
@@ -1179,6 +1593,13 @@ def finish_angle(body, alpha, re, prev, tol, max_iter, kw, bk=None, first=None, 
                     warm_from = None
         else:
             setup, res = _cold_path(body, alpha, re, tol, max_iter, kw, bk, ctl=ctl, cache=cache)
+        if not res.converged and ctl.rejected:
+            retry = _rejection_retry(body, alpha, re, tol, max_iter, kw, bk, ctl, cache)
+            if retry is not None and (retry[1].converged or retry[1].residual < res.residual):
+                setup, res = retry
+                warm_from = None
+                if res.converged:
+                    notes.append(REJECTION_RETRY_NOTE)
         if not res.converged:
             setup, res, used = _weight_continuation(body, alpha, re, prev, tol, max_iter, kw, bk, ctl, cache,
                                                     (setup, res))
@@ -1206,6 +1627,7 @@ def finish_angle(body, alpha, re, prev, tol, max_iter, kw, bk=None, first=None, 
         warm_from = None if note.startswith(RESTART_NOTE + ": the first") else warm_from
     row.update(ctl.counters())
     row["_warm_from"] = warm_from
+    row["_reused_iterations"] = ctl.reused_iterations
     retry_notes = [n for n in ctl.retry_notes if res.reason not in n or not res._first_stop]
     if retry_notes:
         row["reason"] += "; " + "; ".join(retry_notes)
@@ -1215,7 +1637,22 @@ def finish_angle(body, alpha, re, prev, tol, max_iter, kw, bk=None, first=None, 
             row["reason"] += "; " + "; ".join(stops)
     for note in notes:
         row["reason"] = f"{row['reason']}; {note}" if row["reason"] else note
-    return row, (setup, res.state)
+    # The next angle starts from the first-pass state when the station check
+    # changed the set. A corrected state was a worse start in the review grid
+    # (warm starts failed where the first-pass state converged). The result
+    # of the next angle is checked again.
+    seed = getattr(res, "_seed", None)
+    if ctl.edge_split is not None:
+        coarse, index = ctl.edge_split
+        row["edge_retry"] = True
+        if not cache.get("return_solve_mesh"):
+            for key in ("coordinates", "Cp", "ue", "H", "Cf", "theta", "delta_star"):
+                row[key] = np.delete(row[key], index, axis=0)
+        # The next angle starts on the input mesh. Only the start values
+        # return to that mesh. All loads and checks use the refined solve.
+        seed = _transfer_edge(setup, coarse, res.state if seed is None else seed, index)
+        return row, (coarse, seed)
+    return row, (setup, res.state if seed is None else seed)
 
 
 #: Reason note of an angle solved by the wake-weight continuation (see :func:`finish_angle`).
@@ -1226,6 +1663,77 @@ WEIGHT_CONTINUATION_NOTE = ("wake-weight continuation: the solves with the lengt
 #: Start of the reason note of a false-branch restart (see :func:`finish_angle` and
 #: :func:`restart_false_branches`).
 RESTART_NOTE = "false-branch restart"
+
+
+def _rejection_retry(body, alpha, re, tol, max_iter, kw, bk, ctl, cache):
+    """Solve an angle once more after a rejected sharp-edge candidate; return (setup, result) or None.
+
+    The sharp-edge wake check (see :func:`ventorum.panel2d.vii.newton_solve`)
+    can reject the only candidate that the usual attempts find. The retry
+    tries a cold start at the angles CONTINUATION_STEP, 2 CONTINUATION_STEP
+    and so on nearer to the zero-lift angle, up to REJECTION_RETRY_STARTS
+    angles. It stops at the last angle more than one step from the
+    zero-lift angle. From the first converged start it continues to the
+    angle in steps of CONTINUATION_STEP (each step with the halving of
+    :func:`_warm_path`). Each cold start and each step
+    has the budget of its stage, as in :func:`_cold_path`. The solve at
+    the angle counts in the work budget of the angle. The retry runs at
+    most once per angle. None is returned when no start converges or the
+    angle is within one step of the zero-lift angle.
+
+    Reason: the first estimate decides which discrete solution Newton finds.
+    Measured with a sharp NACA 4412 (160 panels, Re 1e6, 8 deg): the cold
+    starts at 8 and 6 deg converge on rejected candidates, the cold start
+    at the zero-lift angle fails, and a cold start at 4 deg with a warm
+    path to 8 deg gives the sweep value. A smaller coupling factor at the
+    angle itself, or a restart from the rejected state with a reset wake,
+    did not select the other solution reliably. The selection of the cold
+    start is sensitive: a change of the reference chord in the fifth digit
+    changed it.
+    """
+    ctl.rejected = False
+    if "zero_lift" not in cache:
+        cache["zero_lift"] = zero_lift_angle(body, kw)
+    a0 = cache["zero_lift"]
+    step = math.copysign(CONTINUATION_STEP, alpha - a0)
+    if _continuation_steps(alpha, a0) < 2:
+        return None
+    rules = ctl.rules
+    for k in range(1, REJECTION_RETRY_STARTS + 1):
+        start = alpha - k * step
+        if _continuation_steps(start, a0) == 0:
+            break
+        name = f"sharp-edge retry: cold start at {start:.4g} deg"
+        _enter_stage(ctl, name, "cold-start", rules.cold_start_budget)
+        try:
+            s0 = prepare_case(body, start, re, **kw)
+            r0 = _cold_solve(s0, tol, max_iter, bk, ctl, retry=False)
+        except (_StageBudgetUsedUp, cp.WakeGroundError):
+            r0 = None
+        finally:
+            _leave_stage(ctl)
+        if r0 is None or not r0.converged:
+            continue
+        prev = (s0, r0.state)
+        setup, res = s0, r0
+        for j in range(k - 1, -1, -1):
+            a = alpha - j * step
+            if j > 0:
+                _enter_stage(ctl, f"sharp-edge retry: step to {a:.4g} deg", "continuation-step", rules.step_budget)
+            try:
+                setup, res = _warm_path(body, a, re, prev, tol, max_iter, kw, 0, bk, ctl=ctl)
+            except _StageBudgetUsedUp:
+                res = None
+            finally:
+                _leave_stage(ctl)
+            if res is None or not res.converged:
+                break
+            prev = (setup, res.state)
+        if res is not None and abs(setup.sys.alpha - alpha) <= ANGLE_MATCH_DEG:
+            return setup, res
+        break
+    ctl.note("sharp-edge retry: no warm start from a smaller angle reached the angle")
+    return None
 
 
 def _weight_continuation(body, alpha, re, prev, tol, max_iter, kw, bk, ctl, cache, failed):
@@ -1250,7 +1758,7 @@ def _weight_continuation(body, alpha, re, prev, tol, max_iter, kw, bk, ctl, cach
         ctl.note("wake-weight continuation: the solve with the mean weights at the first interior wake station "
                  "did not converge")
         return (*failed, False)
-    setup = prepare_case(body, alpha, re, **kw)
+    setup = _attempt_setup(body, alpha, re, kw, ctl)
     res = _solve_one(setup, warm_state(setup, s_mean, r_mean.state), tol, max_iter, 1.0, bk, ctl)
     if res.converged:
         return setup, res, True
@@ -1331,6 +1839,7 @@ def restart_false_branches(rows, states, body, re, tol, max_iter, kw, bk=None, r
     rules : StopRules, optional
         Stop rules (default values when None).
     """
+    _check_viscous_inputs(tol=tol, max_iter=max_iter)
     rules = StopRules() if rules is None else rules
     angles = sorted(rows)
     up, down = sweep_order(angles)
@@ -1420,7 +1929,10 @@ def ground_contact(body, alpha, kw) -> str | None:
 
 
 def zero_lift_angle(body, kw) -> float:
-    """Return the inviscid zero-lift angle of a section [deg] (free air or ground effect).
+    """Estimate the inviscid zero-lift angle [deg] for the cold start.
+
+    Keep the original continuation path. Use zero circulation in free
+    air and zero pressure lift in ground effect for this estimate only.
 
     Parameters
     ----------
@@ -1448,9 +1960,89 @@ def zero_lift_angle(body, kw) -> float:
     opts = {} if h is None else {"height": h, "height_reference": kw.get("height_reference", "pivot"),
                                  "pivot": kw.get("pivot")}
     a_hi = ZERO_LIFT_PROBE_ANGLES[1]
-    cl = solve_inviscid(body, list(ZERO_LIFT_PROBE_ANGLES), chord_ref=kw.get("chord_ref"), **opts).Cl
+    probe = solve_inviscid(body, list(ZERO_LIFT_PROBE_ANGLES), chord_ref=kw.get("chord_ref"), **opts)
+    cl = probe.Cl_circulation if h is None else probe.Cl_pressure
     # The first probe angle is 0 deg.
     return float(-a_hi * cl[0] / (cl[1] - cl[0]))
+
+
+def _transfer_edge(source, target, state, index):
+    """Transfer a Newton start across a bisection of the last turbulent panel.
+
+    Insert or remove the midpoint. The stagnation indices move with
+    the old nodes. The first wake length changes, so interpolate the
+    wake variables at the new distances [m] from the edge.
+    """
+    start = state.copy()
+    shift = target.n - source.n
+    if shift > 0:
+        mid = 0.5 * (state.x[index - 1] + state.x[index])
+        start.x = np.insert(state.x, index, mid, axis=0)
+    else:
+        start.x = np.delete(state.x, index, axis=0)
+        # The added midpoint can become laminar during the retry.
+        side = int(index != 1)
+        if state.itr[side] >= len(vii._sides(source, state)[side]) - 2:
+            start.itr[side] -= 1
+    if index == 1:
+        start.i_s += shift
+        start.panel += shift
+        if start.drop >= 0:
+            start.drop += shift
+    old = np.r_[0., np.cumsum(source.sys.wake_len)]
+    new = np.r_[0., np.cumsum(target.sys.wake_len)]
+    for j in range(3):
+        start.x[target.n:, j] = np.interp(new, old, state.x[source.n:, j])
+    return start
+
+
+def _retry_edge(setup, failed, tol, max_iter, kw, bk, ctl):
+    """Resolve the last panel on the side of a stalled sharp-edge energy equation.
+
+    The common edge speed depends on the last two intervals of each
+    side. Bisect the last panel on the affected side without changing
+    the polygon. Retain the sharp-edge equations and all acceptance
+    checks. Only interpolate between two turbulent stations. The solve
+    has its own allowance of one angle work budget (see
+    :class:`_AngleWork`), so a sweep that used the angle budget on its
+    warm path can still use the retry.
+
+    Only the angle probe of :func:`_cold_path` with the length weights
+    calls this function. The wake-weight continuation must not call it:
+    its solution starts a solve on the input mesh (see
+    :func:`warm_state`), which needs a state on the same mesh.
+    """
+    if kw.get("wake_weights", "length") != "length":
+        return None
+    side = failed._edge_stall
+    state = failed.state
+    nodes = vii._sides(setup, state)[side]
+    if state.itr[side] >= len(nodes) - 2:
+        return None
+    index = 1 if side == 0 else setup.n - 1
+    xy = setup.sys.nodes_ref
+    body = np.insert(xy, index, 0.5 * (xy[index - 1] + xy[index]), axis=0)
+    # The retry has its own allowance of one angle work budget. Count
+    # this work. Do not report a failed iterate on another mesh as the
+    # best failed attempt on the input mesh.
+    best = ctl.best
+    ctl.edge_active = True
+    try:
+        ctl.check(max_iter, setup.sys.alpha)
+        fine = prepare_case(body, setup.sys.alpha, setup.re, **kw)
+        start = _transfer_edge(setup, fine, state, index)
+        trial = _solve_one(fine, start, tol, max_iter, 1.0, bk, ctl)
+    finally:
+        ctl.edge_active = False
+        ctl.best = best
+    if not trial.converged or wake_sawtooth_index(trial.state.x[fine.n:, 0]) > WAKE_SAWTOOTH_LIMIT:
+        return None
+    ctl.edge_split = (setup, index)
+    surface = "upper" if side == 0 else "lower"
+    trial.reason = (f"{trial.reason.rstrip('.')}. The sharp-edge energy equation stalled. "
+                    f"The solver bisected the last {surface} panel and used {fine.n - 1} panels. "
+                    "Check the loads on a finer mesh.")
+    return fine, trial
 
 
 def _cold_path(body, alpha, re, tol, max_iter, kw, bk=None, ctl=None, cache=None):
@@ -1488,6 +2080,15 @@ def _cold_path(body, alpha, re, tol, max_iter, kw, bk=None, ctl=None, cache=None
     up, or no convergence) is named in a note of the angle, and the cold
     start at the angle follows.
 
+    Even a long path needs only its final solve to fit the remaining
+    angle budget. The number of intermediate steps gives no lower bound
+    on the work at the target. Skip the path when no target solve is left.
+
+    Only the failure-cost tests set ``_SHARE_PATH_BUDGET``. This private
+    control repeats the former shared limit on long paths. It charges
+    intermediate solves to the target and can lose a convergent angle.
+    The solver has no option to enable it.
+
     Ground contact: when the section touches the ground at a probe angle
     of :func:`zero_lift_angle`, at the zero-lift angle or at a step of the
     path (see :func:`ground_contact`), the path and the angle probe are not
@@ -1497,10 +2098,17 @@ def _cold_path(body, alpha, re, tol, max_iter, kw, bk=None, ctl=None, cache=None
     contact = next(filter(None, (ground_contact(body, a, kw) for a in ZERO_LIFT_PROBE_ANGLES)), None)
     n = 0
     if contact is None:
-        a0 = zero_lift_angle(body, kw)
+        if cache is not None and "zero_lift" in cache:
+            a0 = cache["zero_lift"]
+        else:
+            a0 = zero_lift_angle(body, kw)
+            if cache is not None:
+                cache["zero_lift"] = a0
         n = _continuation_steps(alpha, a0)
-        if n > 0:
-            path = [a0] + [a0 + (alpha - a0) * k / n for k in range(1, n + 1)]
+        if _SHARE_PATH_BUDGET and ctl is not None and ctl.rules.work_budget > 0:
+            ctl.long_path = n * vii.STALL_WINDOW > WORK_BUDGET
+        if n > 0 and kw.get("height") is not None:
+            path = (a0 if k == 0 else a0 + (alpha - a0) * k / n for k in range(n + 1))
             contact = next(filter(None, (ground_contact(body, a, kw) for a in path)), None)
     if contact is not None:
         n = 0
@@ -1509,6 +2117,16 @@ def _cold_path(body, alpha, re, tol, max_iter, kw, bk=None, ctl=None, cache=None
         probe = _angle_probe(body, alpha, re, tol, max_iter, kw, bk, ctl)
         if probe is not None and probe[1].converged:
             return probe
+        # The probe and thus this retry run only with the length weights.
+        # The wake-weight continuation cannot get a solution on another mesh.
+        if (probe is not None and ctl is not None and cache and cache.get("refine_edge")
+                and probe[1]._edge_stall is not None and probe[1].residual <= COLD_SKIP_RESIDUAL):
+            retry = _retry_edge(*probe, tol, max_iter, kw, bk, ctl)
+            if retry is not None:
+                return retry
+    if n > 0 and ctl is not None and ctl.long_path and ctl.remaining() < n:
+        _path_note(ctl, f"the work budget cannot cover {n} steps even at one Newton iteration per step")
+        n = 0
     if n > 0:
         if ctl is not None:
             # No budget left at the angle: the continuation path cannot end in a solve at the angle.
@@ -1531,8 +2149,8 @@ def _cold_path(body, alpha, re, tol, max_iter, kw, bk=None, ctl=None, cache=None
                 _path_note(ctl, f"{cold_name} stopped: {stage.label()} used up")
             finally:
                 _leave_stage(ctl)
-            # The cold start at the zero-lift angle has its own budget: it is the same for every angle.
-            if cache is not None:
+            # The independent cold-start limit is the same for every target.
+            if cache is not None and not (ctl is not None and ctl.long_path):
                 cache[key] = (s0, r0)
         if r0 is not None and not r0.converged:
             _path_note(ctl, f"{cold_name} did not converge: {r0.reason}")
@@ -1540,6 +2158,11 @@ def _cold_path(body, alpha, re, tol, max_iter, kw, bk=None, ctl=None, cache=None
             prev = (s0, r0.state)
             setup, res = s0, r0
             for k in range(1, n + 1):
+                if ctl is not None and ctl.long_path and ctl.remaining() < n - k + 1:
+                    _path_note(ctl, f"the work budget cannot cover the remaining {n - k + 1} steps "
+                               "even at one Newton iteration per step")
+                    res = None
+                    break
                 a = a0 + (alpha - a0) * k / n
                 step_name = f"continuation step {k} of {n}, from {prev[0].sys.alpha:.4g} deg to {a:.4g} deg"
                 stage = _enter_stage(ctl, step_name, "continuation-step", rules.step_budget)
@@ -1558,7 +2181,9 @@ def _cold_path(body, alpha, re, tol, max_iter, kw, bk=None, ctl=None, cache=None
                 prev = (setup, res.state)
             if res is not None and res.converged:
                 return setup, res
-    setup = prepare_case(body, alpha, re, **kw)
+    if ctl is not None:
+        ctl.check(max_iter, alpha)
+    setup = _attempt_setup(body, alpha, re, kw, ctl)
     return setup, _cold_solve(setup, tol, max_iter, bk, ctl)
 
 
@@ -1572,12 +2197,18 @@ def _angle_probe(body, alpha, re, tol, max_iter, kw, bk=None, ctl=None):
     None is returned when the marches of the first estimate meet a singular
     linear system.
     """
-    setup = prepare_case(body, alpha, re, **kw)
+    if ctl is not None:
+        ctl.check(max_iter, alpha)
+    setup = _attempt_setup(body, alpha, re, kw, ctl)
     try:
         init = vii.initial_state(setup, sweeps=vii.QS_SWEEPS, relax=vii.QS_RELAX)
     except np.linalg.LinAlgError:
         return None
-    return setup, _solve_one(setup, init, tol, max_iter, 1.0, bk, ctl, retry_window=False)
+    start = init.copy() if ctl is not None else init
+    result = _solve_one(setup, init, tol, max_iter, 1.0, bk, ctl, retry_window=False)
+    if ctl is not None and not result.converged:
+        ctl.probe = (setup, start, result)
+    return setup, result
 
 
 def _continuation_steps(alpha, a0) -> int:
@@ -1627,9 +2258,74 @@ def _path_note(ctl, text: str):
         ctl.note("continuation path: " + text)
 
 
+#: Panel count ratio of the second internal mesh of a sparse section [-].
+_MESH_CHECK_RATIO = 1.6
+
+
+def _internal_mesh_check(out, surface, n_nodes, sweep):
+    """Compare the loads of a sparse section with a finer internal mesh (in place).
+
+    Solve the sweep again on the same spline with ``_MESH_CHECK_RATIO``
+    times the panel count. Each row gets ``details["internal_mesh"]`` with
+    the node counts and the signed differences (finer minus solve) of Cl,
+    Cd and Cm [-]. A converged row also gets a note with the absolute
+    differences, or a note that the check is not available.
+
+    Parameters
+    ----------
+    out : dict
+        Result rows of the solve mesh by angle [deg]; changed in place.
+    surface : np.ndarray
+        Checked input points [m].
+    n_nodes : int
+        Node count of the solve mesh [-].
+    sweep : callable
+        Solves all angles on given nodes [m] and returns rows by angle.
+    """
+    check = _sparse_mesh(surface, refine=_MESH_CHECK_RATIO)
+    fine = None
+    if check is not None:
+        # The notes below report the outcome of the second sweep.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            fine = sweep(check[0])
+    n_check = None if check is None else len(check[0])
+    advice = "Check the section with repanel() and return_solve_mesh=True."
+    nan = float("nan")
+    for a, row in out.items():
+        info = {"solve_nodes": int(n_nodes), "check_nodes": n_check, "check_converged": False,
+                "dCl": nan, "dCd": nan, "dCm": nan}
+        other = None if fine is None else fine[a]
+        if other is not None and other["converged"]:
+            info.update(check_converged=True, dCl=other["Cl"] - row["Cl"], dCd=other["Cd"] - row["Cd"],
+                        dCm=other["Cm"] - row["Cm"])
+            note = (f"Uncertainty of the fixed internal mesh: a second internal mesh with {n_check} nodes "
+                    f"gives |dCl| = {abs(info['dCl']):.3g}, |dCd| = {abs(info['dCd']):.3g}, "
+                    f"|dCm| = {abs(info['dCm']):.3g}. {advice}")
+        elif check is None:
+            note = f"No second internal mesh is available, so the uncertainty of the internal mesh is unknown. {advice}"
+        else:
+            note = (f"The second internal mesh with {n_check} nodes did not converge, so the uncertainty "
+                    f"of the internal mesh is unknown. {advice}")
+        row["details"] = {"internal_mesh": info}
+        if row["converged"]:
+            add_note([row], note)
+
+
 def _solve_angle(body, alpha, re, prev, tol, max_iter, kw, rules=None, cache=None):
     """Solve one angle with the numpy backend (see :func:`finish_angle`)."""
+    if cache is not None and "input_surface" in cache:
+        # A panel between two new stations can miss a contact at an input node.
+        contact = ground_contact(cache["input_surface"], alpha, kw)
+        if contact is not None:
+            return _failed_row(alpha, body, contact), None
     return finish_angle(body, alpha, re, prev, tol, max_iter, kw, rules=rules, cache=cache)
+
+
+def _trip_failure_reason(setup, res, reason: str) -> str:
+    """Show the trip diagnostic before a possibly long solver message."""
+    trip = vii._failed_trip_note(setup, res)
+    return f'{trip}. The solver reported "{reason}"' if trip else reason
 
 
 def row_from_result(setup, res, alpha) -> dict:
@@ -1642,14 +2338,16 @@ def row_from_result(setup, res, alpha) -> dict:
     stay.
     """
     if not res.converged:
-        row = _failed_row(alpha, setup.sys.nodes, res.reason, wake_x=setup.sys.wake_nodes)
+        reason = _trip_failure_reason(setup, res, res.reason)
+        row = _failed_row(alpha, setup.sys.nodes, reason, wake_x=setup.sys.wake_nodes)
         row.update(iterations=int(res.iterations), residual=float(res.residual))
+        _add_trip_notes(setup, row)
         return row
     o = vii.case_outputs(setup, res.state, res.ue)
     row = {
         "alpha": float(alpha),
-        "Cl": o["Cl_pressure"] if setup.sys.ground else o["Cl"],
-        "Cl_circulation": o["Cl"],
+        "Cl": o["Cl"],
+        "Cl_circulation": o["Cl_circulation"],
         "Cd": o["Cd"],
         "Cd_friction": o["Cd_friction"],
         "Cd_pressure": o["Cd_pressure"],
@@ -1669,11 +2367,22 @@ def row_from_result(setup, res, alpha) -> dict:
         "delta_star": o["delta_star"],
         "ue": o["ue"],
         "wake": {"x": o["wake_x"], "theta": o["wake_theta"], "H": o["wake_H"], "ue": o["wake_ue"]},
+        **_transition_resolution(setup, res.state, o["H"], o["ue"]),
+        "edge_retry": False,
     }
     for note in (wake_sawtooth_note(row), transition_rule_note(o["transition_fraction"])):
         if note is not None:
             row["reason"] = f"{row['reason']}; {note}" if row["reason"] else note
+    _add_trip_notes(setup, row)
     return row
+
+
+def _add_trip_notes(setup, row):
+    """Keep the unused trip warnings in the airfoil tool's result row."""
+    warnings_by_side = getattr(setup, "_xtr_warned", {})
+    if warnings_by_side and isinstance(setup.xtr, _UnitChordTransition):
+        for note in warnings_by_side.values():
+            add_note([row], note)
 
 
 def _failed_row(alpha, body, reason, wake_x=None) -> dict:
@@ -1698,6 +2407,7 @@ def _failed_row(alpha, body, reason, wake_x=None) -> dict:
         "theta": arr(), "Cf": arr(), "iterations": 0, "residual": nan, "converged": False,
         "coordinates": coords, "reason": reason, "Cl_pressure": nan, "delta_star": arr(), "ue": arr(), "wake": wake,
         "newton_iterations": 0, "linear_solves": 0, "newton_solves": 0,
+        "transition_H_drop": (nan, nan), "transition_ue_change": (nan, nan), "edge_retry": False,
     }
 
 
@@ -1735,7 +2445,7 @@ def solve_viscous_flapped(
     alpha_deg : float or array_like
         Angle of attack [deg].
     Re : float
-        Reynolds number of the reference chord [-].
+        Reynolds number of the reference chord [-]. Values below 1e5 give a warning.
     x_hinge : float
         Hinge chord station [chord units], in (0.05, 0.98).
     deflection_deg : float
@@ -1753,7 +2463,7 @@ def solve_viscous_flapped(
     **options
         Options passed to :func:`solve_viscous` (such as ``tol``,
         ``max_iter``, ``ncrit``, ``xtr``, ``height``, ``chord_ref``,
-        ``moment_ref``, etc.).
+        ``moment_ref``, ``base_drag``, etc.).
         ``work_budget`` (int, default :data:`WORK_BUDGET`) sets the
         iteration budget per continuation step [-]. The whole continuation
         has a total cap of 20 times the per-step budget.
@@ -1764,12 +2474,17 @@ def solve_viscous_flapped(
         Loads, distributions, convergence status and work counters at the
         final deflection.
     """
-    if abs(mach) > 1e-12:
+    cp.check_wake_inputs(options.get("n_wake", 30), options.get("wake_length", 1.0))
+    cp.check_flow_inputs(alpha_deg, options.get("height"))
+    if not np.isfinite(mach) or abs(mach) > 1e-12:
         raise ValueError(f"Only mach=0.0 is supported in solve_viscous_flapped, got mach={mach}.")
     if not np.isfinite(Re) or Re <= 0.0:
         raise ValueError(f"Reynolds number must be positive, got {Re}.")
-    if not np.isfinite(step_deg) or step_deg <= 0.0:
-        raise ValueError(f"step_deg must be positive, got {step_deg}.")
+    ncrit = options.pop("ncrit", 9.0)
+    xtr = options.pop("xtr", (1.0, 1.0))
+    max_iter = options.pop("max_iter", 50)
+    tol = options.pop("tol", 1e-6)
+    _check_viscous_inputs(ncrit=ncrit, xtr=xtr, tol=tol, max_iter=max_iter, step_deg=step_deg)
 
     hinge_treatment = options.pop("hinge_treatment", "repanel")
     n_arc = options.pop("n_arc", None)
@@ -1787,12 +2502,7 @@ def solve_viscous_flapped(
     moment_ref_opt = options.pop("moment_ref", None)
     _, chord_ref, moment_ref, pivot = resolve_body(base_shape, chord_ref_opt, moment_ref_opt)
 
-    # Default ncrit 9 and wake length 1 c: the origins are in solve_viscous.
-    ncrit = options.pop("ncrit", 9.0)
-    xtr = options.pop("xtr", (1.0, 1.0))
     height = options.pop("height", None)
-    max_iter = options.pop("max_iter", 50)
-    tol = options.pop("tol", 1e-6)
     wake_length = options.pop("wake_length", 1.0)
     n_wake = options.pop("n_wake", 30)
     height_reference = options.pop("height_reference", "pivot")
@@ -1802,6 +2512,8 @@ def solve_viscous_flapped(
     divergence_factor = options.pop("divergence_factor", vii.DIVERGENCE_FACTOR)
     work_budget = options.pop("work_budget", WORK_BUDGET)
     lm_trials = options.pop("lm_trials", vii.LM_RETRY_TRIALS)
+    base_drag = options.pop("base_drag", False)
+    check_base_drag(base_drag)
 
     if backend != "numpy":
         raise ValueError(f"backend '{backend}' is not supported by solve_viscous_flapped; use 'numpy'.")
@@ -1810,13 +2522,14 @@ def solve_viscous_flapped(
 
     rules = StopRules(stall_window=stall_window, stall_factor=stall_factor, divergence_factor=divergence_factor,
                       work_budget=work_budget, lm_trials=lm_trials)
-    wake_note = warn_long_wake(wake_length, "solve_viscous_flapped")
+    wake_note = warn_long_wake(_wake_in_chords(base_shape, chord_ref, wake_length), "solve_viscous_flapped")
     # Work cap of the whole deflection path: 20 angle budgets. A code
     # setting, not from a source; no measurement in the code or its tests
     # supports the factor 20.
     total_cap = 20 * work_budget if work_budget > 0 else 0
     kw = dict(ncrit=ncrit, xtr=xtr, height=height, height_reference=height_reference,
-              wake_length=wake_length, n_wake=n_wake, chord_ref=chord_ref, moment_ref=moment_ref, pivot=pivot)
+              wake_length=wake_length, n_wake=n_wake, chord_ref=chord_ref, moment_ref=moment_ref, pivot=pivot,
+              base_drag=bool(base_drag))
 
     yh = 0.5 if y_hinge is None else float(y_hinge)
 
@@ -1834,6 +2547,7 @@ def solve_viscous_flapped(
 
     def _continue_deflection(alpha: float) -> tuple[dict, tuple | None]:
         total_iterations = 0
+        budget_iterations = 0
         total_linear_solves = 0
         total_solves = 0
         step_history: list[tuple[float, bool, int]] = []
@@ -1864,6 +2578,8 @@ def solve_viscous_flapped(
 
         iters0 = int(row0["newton_iterations"])
         total_iterations += iters0
+        # Reuse saves work but must not extend the total deflection budget.
+        budget_iterations += iters0 + row0.get("_reused_iterations", 0)
         total_linear_solves += int(row0["linear_solves"])
         total_solves += int(row0["newton_solves"])
         step_history.append((0.0, bool(row0["converged"]), iters0))
@@ -1871,7 +2587,7 @@ def solve_viscous_flapped(
         if not row0["converged"]:
             reason_0 = row0["reason"]
             if "work budget" in reason_0 or row0.get("reason") == "budget":
-                row0["reason"] = "work budget used up at 0 deg (reached 0 deg)"
+                row0["reason"] = f"work budget used up at 0 deg (reached 0 deg): {reason_0}"
             else:
                 row0["reason"] = f"continuation did not converge at deflection 0 deg (reached 0 deg): {reason_0}"
             row0["details"] = {
@@ -1903,7 +2619,7 @@ def solve_viscous_flapped(
             step_to_try = min(current_step, abs(target_d - current_d))
             next_d = current_d + sgn * step_to_try
 
-            if total_cap > 0 and total_iterations >= total_cap:
+            if total_cap > 0 and budget_iterations >= total_cap:
                 reason = f"work budget used up at {current_d:g} deg (reached {current_d:g} deg)"
                 nodes = last_setup.sys.nodes if last_setup is not None and hasattr(last_setup, "sys") else base_shape.coords
                 wake_nodes = last_setup.sys.wake_nodes if last_setup is not None and hasattr(last_setup, "sys") else None
@@ -1919,7 +2635,7 @@ def solve_viscous_flapped(
 
             step_budget = work_budget if work_budget > 0 else 0
             if total_cap > 0 and step_budget > 0:
-                step_budget = min(step_budget, total_cap - total_iterations)
+                step_budget = min(step_budget, total_cap - budget_iterations)
 
             step_rules = StopRules(
                 stall_window=rules.stall_window,
@@ -1950,10 +2666,13 @@ def solve_viscous_flapped(
                     f"exception during solve ({exc})", step_ctl.linear_solves, "error"
                 )
 
-            step_iters = int(res.iterations) if res is not None else step_ctl.iterations
+            # A cold start can make several Newton attempts, including retries.
+            step_iters = step_ctl.iterations + step_ctl.path_iterations
             total_iterations += step_iters
-            total_linear_solves += int(res.linear_solves) if res is not None else step_ctl.linear_solves
-            total_solves += 1
+            # Keep the existing stop decisions. This change only corrects the counters.
+            budget_iterations += int(res.iterations) if res is not None else step_ctl.iterations
+            total_linear_solves += step_ctl.linear_solves
+            total_solves += step_ctl.solves
             step_history.append((float(next_d), bool(res.converged) if res is not None else False, step_iters))
 
             if res is not None and res.converged:
@@ -1981,6 +2700,8 @@ def solve_viscous_flapped(
                             f"(reached {current_d:g} deg): {res_reason}"
                         )
                     wake_nodes = setup.sys.wake_nodes if setup is not None and hasattr(setup, "sys") else None
+                    if setup is not None and res is not None:
+                        reason = _trip_failure_reason(setup, res, reason)
                     nodes = setup.sys.nodes if setup is not None and hasattr(setup, "sys") else base_shape.coords
                     row = _failed_row(alpha, nodes, reason, wake_x=wake_nodes)
                     row["newton_iterations"] = total_iterations
@@ -2012,7 +2733,8 @@ def solve_viscous_flapped(
     out: dict[float, dict] = {}
     states: dict = {}
 
-    with blas_single_thread():
+    lu = _panel2d_lu() if Re > vii._FULL_LU_RE else contextlib.nullcontext()
+    with lu, blas_single_thread():
         first_state = None
         prev = None
         target_shape = _deflect(float(deflection_deg))
@@ -2021,7 +2743,10 @@ def solve_viscous_flapped(
             if prev is not None:
                 row, state = finish_angle(target_shape, a, Re, prev, tol, max_iter, kw, rules=rules)
                 if not row["converged"]:
+                    failed_work = {key: row[key] for key in ("newton_iterations", "linear_solves", "newton_solves")}
                     row, state = _continue_deflection(a)
+                    for key, value in failed_work.items():
+                        row[key] += value
                 else:
                     row["details"] = {
                         "reached_deflection": float(deflection_deg),
@@ -2040,7 +2765,10 @@ def solve_viscous_flapped(
             if prev is not None:
                 row, state = finish_angle(target_shape, a, Re, prev, tol, max_iter, kw, rules=rules)
                 if not row["converged"]:
+                    failed_work = {key: row[key] for key in ("newton_iterations", "linear_solves", "newton_solves")}
                     row, state = _continue_deflection(a)
+                    for key, value in failed_work.items():
+                        row[key] += value
                 else:
                     row["details"] = {
                         "reached_deflection": float(deflection_deg),
@@ -2055,12 +2783,14 @@ def solve_viscous_flapped(
 
     rows = [out[float(a)] for a in alphas]
     add_note(rows, wake_note)
+    _warn_low_re(rows, Re, "solve_viscous_flapped")
     bad = [r for r in rows if not r["converged"]]
     for r in bad:
         warnings.warn(f"solve_viscous_flapped: alpha = {r['alpha']:g} deg did not converge: {r['reason']}",
                       UserWarning, stacklevel=2)
     warn_wake_sawtooth(rows, "solve_viscous_flapped")
     warn_transition_rule(rows, "solve_viscous_flapped")
+    _warn_transition_resolution(rows, "solve_viscous_flapped")
     if is_scalar:
         r = rows[0]
         return ViscousResult(**{k: r[k] for k in _FIELDS}, details=r.get("details", {}))
@@ -2090,5 +2820,8 @@ def solve_viscous_flapped(
         newton_iterations=np.array([r["newton_iterations"] for r in rows], dtype=int),
         linear_solves=np.array([r["linear_solves"] for r in rows], dtype=int),
         newton_solves=np.array([r["newton_solves"] for r in rows], dtype=int),
+        transition_H_drop=[r["transition_H_drop"] for r in rows],
+        transition_ue_change=[r["transition_ue_change"] for r in rows],
+        edge_retry=np.array([r["edge_retry"] for r in rows], dtype=bool),
         details=[r.get("details", {}) for r in rows],
     )

@@ -57,6 +57,9 @@ Formulation
      induced velocity);
    * the moved geometry of the mean load in pitch (rotation of the mean force
      and moment arm about ``ref_point``);
+   * the section pitch couple and its variation with circulation and local
+     onset at the quarter chord, except where geometric camber supplies it
+     (Katz and Plotkin 2001).
    * the apparent-mass load ``rho (i omega Gamma) A_p n_p`` integrated over the
      physical surface quadrilateral covered by each bound ring;
    * the trailing-edge boundary correction ``Delta gamma_TE,s = f_TE,s
@@ -84,14 +87,14 @@ from __future__ import annotations
 
 import math
 import warnings
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 from scipy import linalg as sl
 
-from ventorum.aero.loads import leg_force_rules, leg_segments, leg_strength
+from ventorum.aero.loads import group_strips_by_airfoil, leg_force_rules, leg_segments, leg_strength
 from ventorum.aero.system import (
     GroundPlane,
     check_ground_clearance,
@@ -107,20 +110,22 @@ from ventorum.aero.vortex_ring import (
     steady_wake_normal_influence,
     steady_wake_velocity,
 )
-from ventorum.core.datatypes import FlightCondition
+from ventorum.core.datatypes import FlightCondition, TabulatedAirfoil
 from ventorum.core.errors import GroundStrikeError, InputError
-from ventorum.geometry.lattice import CROSS_SURFACE_CORE_FRACTION, VortexLattice
+from ventorum.geometry.lattice import CROSS_SURFACE_CORE_FRACTION, VortexLattice, section_cm
 from ventorum.solvers.core import _vlm_rhs
 from ventorum.unsteady.rings import (
     RingGroundImage,
     RingLattice,
     _ring_pair_cores,
+    _ring_slope_rows,
+    _ring_system,
+    _seal_core_paths,
     build_ring_lattice,
     ground_image_rings,
 )
 from ventorum.unsteady.tail import (
-    displaced_steady_tail_normal_influence,
-    displaced_steady_tail_velocity,
+    _DisplacedTailPlan,
     harmonic_tail_normal_influence,
     harmonic_tail_velocity,
 )
@@ -142,6 +147,14 @@ _GPU_SOLVE_BATCH_BYTES = 128 * 1024 ** 2
 #: Result note added when the GPU runs out of memory twice and the harmonic solve falls back to the CPU.
 NOTE_GPU_OUT_OF_MEMORY = (
     "GPU out of memory: the GPU ran out of memory twice, so this case was solved on the CPU."
+)
+
+#: The free-air body wake uses different pitch geometry in the two solvers.
+NOTE_BODY_WAKE_LIMIT = (
+    "With wake_alignment='body' in free air, the harmonic pitch response is not "
+    "in general the periodic limit of the time march. The harmonic pitch geometry keeps "
+    "the steady wake aligned with the body; the march convects shed rows in a direction "
+    "fixed in space. Use wake_alignment='freestream' when comparing pitch or plunge motions."
 )
 
 
@@ -169,12 +182,12 @@ def _select_harmonic_device(
     if setting == "auto" and getattr(_par_local, "worker_threads", None) is not None:
         return "cpu", "float64", []
     if setting == "gpu":
-        if gpu.available():
+        if gpu.available() and gpu.has_kernels("ring"):
             return "gpu", gpu.get_precision(), []
-        reason = gpu.unavailable_reason() or "no CUDA GPU is available."
+        reason = gpu.unavailable_reason() or gpu.kernels_reason("ring") or "no CUDA GPU is available."
         return "cpu", "float64", [_note_gpu_unavailable(reason)]
     # setting == "auto"
-    if not gpu.available():
+    if not gpu.available() or not gpu.has_kernels("ring"):
         return "cpu", "float64", []
     work = float(n_p * n_p + n_p * n_rows * n_s) * (2.0 if has_ground else 1.0)
     use, _ = gpu.use_gpu(work, "vlm", n_cases=1, n_panels=None, return_reason=True)
@@ -329,6 +342,9 @@ class _HarmonicResponse:
         Exact ``k -> 0`` limit of each requested control-surface deflection
         [1/rad], keyed by control-surface name. Empty when no controls are
         requested.
+    pure_pitch_rate : numpy.ndarray or None
+        Internal direct pitch-rate responses [1/rad], shape ``(n_k, 6)``.
+        Present only when the caller requests the extra right-hand side.
     """
 
     k: np.ndarray
@@ -357,6 +373,7 @@ class _HarmonicResponse:
     notes: list[str] = field(default_factory=list)
     controls: dict[str, _HarmonicMotionResponse] = field(default_factory=dict)
     k0_controls: dict[str, _SteadyLoads] = field(default_factory=dict)
+    pure_pitch_rate: np.ndarray | None = None
 
     @property
     def CL0(self) -> float:
@@ -450,6 +467,18 @@ def _slice_rc_rows(rc: np.ndarray | float, i0: int, i1: int) -> np.ndarray | flo
     if np.ndim(rc) == 2:
         return np.asarray(rc, dtype=np.float64)[i0:i1]
     return rc
+
+
+def _load_point_indices(points: np.ndarray, single_core: bool) -> tuple[np.ndarray, np.ndarray]:
+    """Return first indices and the inverse map for identical load points [m]."""
+    if not single_core:
+        indices = np.arange(len(points), dtype=np.int64)
+        return indices, indices
+    _, first, inverse = np.unique(points, axis=0, return_index=True, return_inverse=True)
+    order = np.argsort(first)
+    remap = np.empty_like(order)
+    remap[order] = np.arange(len(order))
+    return first[order], remap[inverse]
 
 
 def _physical_ring_areas(
@@ -607,6 +636,8 @@ def _steady_velocity_at(
             vw_i = steady_wake_velocity(Pc, img.te_left, img.te_right, img.wake_dir, rc_w)
             v_out[i0:i1] += img.sign * np.einsum("mni,n->mi", vr_i, gamma_rings)
             v_out[i0:i1] += img.sign * np.einsum("msi,s->mi", vw_i, g_te)
+        if rings._seal is not None:
+            rings._seal.add(v_out[i0:i1], Pc, rc_r, gamma=gamma_rings, ground=ground, image_only=image_only)
     return v_out
 
 
@@ -775,9 +806,12 @@ class _HarmonicRingSystem:
         self.device, self.precision, self.notes = _select_harmonic_device(
             self.rings.n_panels, self.n_wake_rows, self.rings.n_strips, self.ground is not None,
         )
+        if wake_alignment == "body" and ground is None:
+            self.notes.append(NOTE_BODY_WAKE_LIMIT)
         self._gpu_state: _HarmonicGPUState | None = None
         self.lu_Abb = None
         self.lu_Asteady = None
+        self._fd_steps = dict(fd_step_h=fd_step_h, fd_step_theta=fd_step_theta, fd_step_delta=fd_step_delta)
 
         if self.device == "gpu":
             self._init_with_gpu_fallback(
@@ -820,7 +854,6 @@ class _HarmonicRingSystem:
         rings = self.rings
         n_p = rings.n_panels
         n_s = rings.n_strips
-        n_c = rings.n_chord
         time_probe = np.array([0.0, 1.0], dtype=np.float64)
 
         for cname in self.control_names:
@@ -836,7 +869,7 @@ class _HarmonicRingSystem:
                 self._flap_modes[cname] = _FlapModeState(
                     name=cname,
                     rig=None,
-                    unit_edges=np.zeros((n_s, 2), dtype=np.float64),
+                    unit_edges=np.zeros((n_s, 3), dtype=np.float64),
                     rhs_onset=np.zeros(n_p, dtype=np.float64),
                     rhs_rate_coeff=np.zeros(n_p, dtype=np.float64),
                     v_load_unit=np.zeros_like(self.P_load),
@@ -858,18 +891,28 @@ class _HarmonicRingSystem:
                 s = st_map.strip
                 c_l = float(unit_edges[s, 0])
                 c_r = float(unit_edges[s, 1])
-                c_f = c_l + st_map.f_cp * (c_r - c_l)
+                c_f = float(unit_edges[s, 2])
                 if c_f != 0.0:
-                    p0 = s * n_c
-                    p_aft = slice(p0 + st_map.k_hinge, p0 + n_c)
+                    # The control point and its normal turn together.
+                    p_aft = st_map.cp_rot_panels
                     dn_bc[p_aft] = cross3(
-                        np.broadcast_to((c_f * st_map.ax_f)[None, :], (n_c - st_map.k_hinge, 3)),
+                        np.broadcast_to((c_f * st_map.ax_f)[None, :], (p_aft.size, 3)),
                         rings.normal_bc[p_aft],
                     )
+                # The ring closure turns with the flap unless the last
+                # bound point stays fixed. Then only the physical trailing
+                # edge contributes to the derivative of the extension.
+                factor = 1.0 + rings.te_extension_fraction / 0.75
                 if c_l != 0.0:
-                    u_L[s] = np.cross(c_l * st_map.ax_l, rings.te_left[s] - st_map.H_l)
+                    arm = rings.te_left[s] - st_map.H_l
+                    if not st_map.a_rot_panels.size:
+                        arm = factor * (self.lattice.te_left[s] - st_map.H_l)
+                    u_L[s] = np.cross(c_l * st_map.ax_l, arm)
                 if c_r != 0.0:
-                    u_R[s] = np.cross(c_r * st_map.ax_r, rings.te_right[s] - st_map.H_r)
+                    arm = rings.te_right[s] - st_map.H_r
+                    if not st_map.b_rot_panels.size:
+                        arm = factor * (self.lattice.te_right[s] - st_map.H_r)
+                    u_R[s] = np.cross(c_r * st_map.ax_r, arm)
 
             rhs_onset = -(dn_bc @ self.V_0)
             v_cp_unit, v_load_unit, _ = _compute_flap_velocities(
@@ -1028,6 +1071,8 @@ class _HarmonicRingSystem:
             cp_g, nbc_g, corners_g, self.rc_ring,
             side_nodes=sn_g, side_counts=sc_g, ground=self.ground, precision=prec, out_tensor=True,
         ).to(torch.float64)
+        if rings._seal is not None:
+            rings._seal.add(A_bb_g, cp_g, self.rc_ring, normals=nbc_g, ground=self.ground, precision=prec)
         A_bw_steady_g = RK.steady_wake_normal_influence_gpu(
             cp_g, nbc_g, te_l_g, te_r_g, wd_g, self.rc_wake,
             ground=self.ground, precision=prec, out_tensor=True,
@@ -1035,6 +1080,9 @@ class _HarmonicRingSystem:
 
         A_steady_g = A_bb_g.clone()
         A_steady_g[:, te_idx_g] += A_bw_steady_g
+        rows = _ring_slope_rows(self.lattice)
+        A_steady_g = _ring_system(A_steady_g, rows, self.ground)
+        A_bb_g = _ring_system(A_bb_g, rows, self.ground)
         lu_Abb_g, piv_Abb_g = torch.linalg.lu_factor(A_bb_g)
         lu_Asteady_g, piv_Asteady_g = torch.linalg.lu_factor(A_steady_g)
 
@@ -1127,6 +1175,9 @@ class _HarmonicRingSystem:
                 ground=ground, img_mode=img_mode, precision=prec, out_tensor=True,
             ).to(torch.float64)
             v_out_g[i0:i1] = torch.einsum("mni,n->mi", vr, gamma_rings_g) + torch.einsum("msi,s->mi", vw, g_te_g)
+            if self.rings._seal is not None:
+                self.rings._seal.add(v_out_g[i0:i1], Pc_g, rc_r, gamma=gamma_rings_g, ground=ground,
+                                     image_only=img_mode == 2, precision=prec)
         return v_out_g.cpu().numpy()
 
     def _solve_mean_state_gpu(self) -> None:
@@ -1169,17 +1220,21 @@ class _HarmonicRingSystem:
         self.F_seg_0 = (self.rho * self.gamma_0_all * self.seg_scale_all)[:, None] * cross3(
             self.V_eff_0_all, self.seg_vec_all,
         )
-        self.F_total_0 = np.sum(self.F_seg_0, axis=0)
-        self.M_total_0 = np.sum(cross3(self.arm_all, self.F_seg_0), axis=0)
-        self.mean_state = self._to_steady_loads(self.F_total_0, self.M_total_0)
+        self._finish_mean_loads()
 
     def _contract_load_vel_gpu(self, v_chunk_g, i0: int, i1: int, fm_out_g, sl_out_g) -> None:
         """Accumulate CUDA velocity chunk ``(chunk_m, n_src, 3)`` into ``fm_out_g`` and ``sl_out_g``."""
         import torch
 
         st = self._gpu_state.tensors
-        W_fm_c = st["W_fm"][:, i0:i1, :]
-        W_lift_c = st["W_lift"][i0:i1, :]
+        rows = slice(i0, i1)
+        if self._load_inverse is not None:
+            selected = np.flatnonzero((self._load_inverse >= i0) & (self._load_inverse < i1))
+            rows = torch.as_tensor(selected, device=v_chunk_g.device)
+            take = torch.as_tensor(self._load_inverse[selected] - i0, device=v_chunk_g.device)
+            v_chunk_g = v_chunk_g[take]
+        W_fm_c = st["W_fm"][:, rows, :]
+        W_lift_c = st["W_lift"][rows, :]
         if v_chunk_g.is_complex():
             W_fm_c = W_fm_c.to(torch.complex128)
             W_lift_c = W_lift_c.to(torch.complex128)
@@ -1187,7 +1242,7 @@ class _HarmonicRingSystem:
             v_chunk_g = v_chunk_g.to(torch.float64)
         fm_out_g.add_(torch.einsum("cmi,mni->cn", W_fm_c, v_chunk_g))
         seg_lift = torch.einsum("mi,mni->mn", W_lift_c, v_chunk_g)
-        sl_out_g.index_add_(0, st["eval_strips"][i0:i1], seg_lift)
+        sl_out_g.index_add_(0, st["eval_strips"][rows], seg_lift)
 
     def _assemble_velocity_load_matrices_gpu(self) -> None:
         import torch
@@ -1200,12 +1255,13 @@ class _HarmonicRingSystem:
         n_p = rings.n_panels
         n_s = rings.n_strips
         n_rows = self.n_wake_rows
-        m = self.P_load.shape[0]
+        m = self.P_kernel.shape[0]
         prec = self.precision
         dev = engine._dev()
 
-        P_load_g = engine._f64(self.P_load)
-        st["P_load"] = P_load_g
+        P_load_g = engine._f64(self.P_kernel)
+        st["P_kernel"] = P_load_g
+        st["P_load"] = engine._f64(self.P_load)
         st["W_fm"] = engine._f64(self.W_fm)
         st["W_lift"] = engine._f64(self.W_lift)
         st["eval_strips"] = torch.as_tensor(self.eval_strips, dtype=torch.int64, device=dev)
@@ -1225,8 +1281,8 @@ class _HarmonicRingSystem:
         for i0 in range(0, m, _LOAD_POINT_CHUNK):
             i1 = min(m, i0 + _LOAD_POINT_CHUNK)
             Pc_g = P_load_g[i0:i1].contiguous()
-            rc_r = _slice_rc_rows(self.rc_load_ring, i0, i1)
-            rc_w = _slice_rc_rows(self.rc_load_wake, i0, i1)
+            rc_r = _slice_rc_rows(self.rc_kernel_ring, i0, i1)
+            rc_w = _slice_rc_rows(self.rc_kernel_wake, i0, i1)
             vr = RK.ring_velocity_gpu(
                 Pc_g, corners_g, rc_r, side_nodes=sn_g, side_counts=sc_g,
                 ground=self.ground, precision=prec, out_tensor=True,
@@ -1235,6 +1291,8 @@ class _HarmonicRingSystem:
                 Pc_g, te_l_g, te_r_g, wd_g, rc_w,
                 ground=self.ground, precision=prec, out_tensor=True,
             )
+            if rings._seal is not None:
+                rings._seal.add(vr, Pc_g, rc_r, ground=self.ground, precision=prec)
             self._contract_load_vel_gpu(vr, i0, i1, FM_bound_g, SL_bound_g)
             self._contract_load_vel_gpu(vw, i0, i1, FM_sw_g, SL_sw_g)
 
@@ -1260,7 +1318,7 @@ class _HarmonicRingSystem:
             for i0 in range(0, m, _LOAD_POINT_CHUNK):
                 i1 = min(m, i0 + _LOAD_POINT_CHUNK)
                 Pc_g = P_load_g[i0:i1].contiguous()
-                rc_w = self._tile_wake_rc(_slice_rc_rows(self.rc_load_wake, i0, i1), n_chunk)
+                rc_w = self._tile_wake_rc(_slice_rc_rows(self.rc_kernel_wake, i0, i1), n_chunk)
                 vw = RK.ring_velocity_gpu(Pc_g, w_corners_g, rc_w, ground=self.ground, precision=prec, out_tensor=True)
                 self._contract_load_vel_gpu(vw, i0, i1, fm_blk, sl_blk)
             FM_wake_g[:, m0:m1, :] = fm_blk.reshape(6, n_chunk, n_s)
@@ -1285,6 +1343,8 @@ class _HarmonicRingSystem:
             st["cp"], st["normal_bc"], st["te_left"], st["te_right"], st["wake_dir"], self.rc_wake,
             ground=ground, img_mode=2, precision="float64", out_tensor=True,
         )
+        if self.rings._seal is not None:
+            self.rings._seal.add(a_r, st["cp"], self.rc_ring, normals=st["normal_bc"], ground=ground, image_only=True)
         return (a_r @ Gamma_0_g + a_w @ g_te_g).cpu().numpy()
 
     def _varying_steady_matvec_gpu(self, ground: GroundPlane | None, wd: np.ndarray) -> np.ndarray:
@@ -1315,6 +1375,9 @@ class _HarmonicRingSystem:
                 st["cp"], st["normal_bc"], st["te_left"], st["te_right"], wd_g, self.rc_wake,
                 ground=ground, img_mode=2, precision="float64", out_tensor=True,
             )
+            if self.rings._seal is not None:
+                self.rings._seal.add(a_ri, st["cp"], self.rc_ring, normals=st["normal_bc"],
+                                     ground=ground, image_only=True)
             v_g = v_g + a_ri @ Gamma_0_g + a_wi @ g_te_g
         return v_g.cpu().numpy()
 
@@ -1353,6 +1416,8 @@ class _HarmonicRingSystem:
                     Pc_g, st["te_left"], st["te_right"], wd_g, rc_w,
                     ground=ground, img_mode=2, precision="float64", out_tensor=True,
                 )
+                if self.rings._seal is not None:
+                    self.rings._seal.add(vr_i, Pc_g, rc_r, ground=ground, image_only=True)
                 v_out_g[i0:i1] += torch.einsum("mni,n->mi", vr_i, Gamma_0_g)
                 v_out_g[i0:i1] += torch.einsum("msi,s->mi", vw_i, g_te_g)
         return v_out_g.cpu().numpy()
@@ -1395,14 +1460,14 @@ class _HarmonicRingSystem:
         n_p = rings.n_panels
         n_s = rings.n_strips
         n_rows = self.n_wake_rows
-        m = self.P_load.shape[0]
+        m = self.P_kernel.shape[0]
         g_te_g = st["Gamma_0"][st["te_idx"]]
         te_l_g = st["te_left"]
         te_r_g = st["te_right"]
         wd_g = st["wake_dir"]
         cp_g = st["cp"]
         nbc_g = st["normal_bc"]
-        P_load_g = st["P_load"]
+        P_load_g = st["P_kernel"]
         u_L_g = engine._f64(u_L)
         u_R_g = engine._f64(u_R)
 
@@ -1460,7 +1525,7 @@ class _HarmonicRingSystem:
                 for i0 in range(0, m, _LOAD_POINT_CHUNK):
                     i1 = min(m, i0 + _LOAD_POINT_CHUNK)
                     Pc_g = P_load_g[i0:i1].contiguous()
-                    rc_l = self._tile_wake_rc(_slice_rc_rows(self.rc_load_wake, i0, i1), n_sub)
+                    rc_l = self._tile_wake_rc(_slice_rc_rows(self.rc_kernel_wake, i0, i1), n_sub)
                     vp = RK.ring_velocity_gpu(
                         Pc_g, w_plus, rc_l, ground=self.ground, precision="float64", out_tensor=True,
                     )
@@ -1501,7 +1566,7 @@ class _HarmonicRingSystem:
         for i0 in range(0, m, _LOAD_POINT_CHUNK):
             i1 = min(m, i0 + _LOAD_POINT_CHUNK)
             Pc_g = P_load_g[i0:i1].contiguous()
-            rc_l = _slice_rc_rows(self.rc_load_wake, i0, i1)
+            rc_l = _slice_rc_rows(self.rc_kernel_wake, i0, i1)
             vsp_l = RK.segment_velocity_gpu(Pc_g, tl_p, tr_p, rc_l, ground=self.ground, out_tensor=True)
             vsm_l = RK.segment_velocity_gpu(Pc_g, tl_m, tr_m, rc_l, ground=self.ground, out_tensor=True)
             dv_sp = torch.einsum("msi,s->mi", (vsp_l - vsm_l) * inv_2eps, g_te_g).unsqueeze(1)
@@ -1510,6 +1575,17 @@ class _HarmonicRingSystem:
         dSL_g[:, -1].add_(sl_sp[:, 0])
 
         return dA_g.cpu().numpy(), dFM_g.cpu().numpy(), dSL_g.cpu().numpy()
+
+    def _add_flap_slope(
+        self,
+        velocity: np.ndarray,
+        geometry: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    ) -> None:
+        """Include the change in the section tangent in the flap residual [m/s]."""
+        rows = _ring_slope_rows(self.lattice, geometry)
+        if rows is not None:
+            gamma = self.Gamma_0[self.rings.te_indices]
+            velocity += (rows * gamma[:, None]).ravel()
 
     def _flap_steady_state_eval_gpu(
         self,
@@ -1566,7 +1642,11 @@ class _HarmonicRingSystem:
             cp_g, nbc_g, te_l_g, te_r_g, wd_g, self.rc_wake,
             ground=self.ground, precision="float64", out_tensor=True,
         )
+        seal = _seal_core_paths(self.lattice, rings, corners_d, ak_d, bk_d, te_lp_d, te_rp_d)
+        if seal is not None:
+            seal.add(a_r, cp_g, self.rc_ring, normals=nbc_g, ground=self.ground)
         v_sys = (a_r @ Gamma_0_g + a_w @ g_te_g).cpu().numpy()
+        self._add_flap_slope(v_sys, (a_d, b_d, cp_d, nbc_d))
 
         (
             P_load_u,
@@ -1615,6 +1695,8 @@ class _HarmonicRingSystem:
                 Pc_g, te_l_g, te_r_g, wd_g, rc_w,
                 ground=self.ground, precision="float64", out_tensor=True,
             )
+            if seal is not None:
+                seal.add(vr, Pc_g, rc_r, ground=self.ground)
             v_ind_u_g[i0:i1] = torch.einsum("mni,n->mi", vr, Gamma_0_g) + torch.einsum("msi,s->mi", vw, g_te_g)
 
         v_ind_d = v_ind_u_g.cpu().numpy()[load_inv_idx]
@@ -1804,6 +1886,7 @@ class _HarmonicRingSystem:
         )
         c_q0, _ = self._evaluate_linearised_loads(
             G_q0, k=0.0, dU_load=dU_q_load, dv_geo_load=zero_v,
+            pitch_rate=q_dim,
             rotate_mean_geometry=False, FM_wake_k=self.FM_steady_wake_mat,
             SL_wake_k=self.SL_steady_wake_mat, include_apparent_mass=False, include_te_correction=False,
         )
@@ -1858,6 +1941,7 @@ class _HarmonicRingSystem:
             if self.has_mean_load and self.W_fm is not None:
                 st["Gamma_0"] = engine._f64(self.Gamma_0)
                 st["P_load"] = engine._f64(self.P_load)
+                st["P_kernel"] = engine._f64(self.P_kernel)
                 st["W_fm"] = engine._f64(self.W_fm)
                 st["W_lift"] = engine._f64(self.W_lift)
                 st["eval_strips"] = torch.as_tensor(self.eval_strips, dtype=torch.int64, device=dev)
@@ -2026,10 +2110,14 @@ class _HarmonicRingSystem:
                 rings.cp, rings.normal_bc, self.img.te_left, self.img.te_right, self.img.wake_dir, self.rc_wake,
             )
 
-        self.A_bb = A_bb
+        if rings._seal is not None:
+            rings._seal.add(A_bb, rings.cp, self.rc_ring, normals=rings.normal_bc, ground=self.ground)
+        rows = _ring_slope_rows(self.lattice)
         self.A_bw_steady = A_bw_steady
         self.A_steady = A_bb.copy()
         self.A_steady[:, te_idx] += A_bw_steady
+        self.A_steady = _ring_system(self.A_steady, rows, self.ground)
+        self.A_bb = _ring_system(A_bb, rows, self.ground)
         self.lu_Abb = sl.lu_factor(self.A_bb)
         self.lu_Asteady = sl.lu_factor(self.A_steady)
 
@@ -2085,6 +2173,12 @@ class _HarmonicRingSystem:
 
         self.rc_load_ring, self.rc_load_wake = _eval_pair_cores(
             rings, self.eval_panels, self.rc_override, self.use_cross_surface_core,
+        )
+        first, inverse = _load_point_indices(self.P_load, np.unique(rings.strip_core_group).size == 1)
+        self.P_kernel = self.P_load[first]
+        self._load_inverse = inverse if len(first) < len(self.P_load) else None
+        self.rc_kernel_ring, self.rc_kernel_wake = _eval_pair_cores(
+            rings, self.eval_panels[first], self.rc_override, self.use_cross_surface_core,
         )
 
         # Physical trailing-edge segment for the trailing-edge boundary load correction.
@@ -2142,9 +2236,69 @@ class _HarmonicRingSystem:
         self.F_seg_0 = (self.rho * self.gamma_0_all * self.seg_scale_all)[:, None] * cross3(
             self.V_eff_0_all, self.seg_vec_all,
         )
+        self._finish_mean_loads()
+
+    def _finish_mean_loads(self) -> None:
+        """Sum the mean loads [N, N m] and prepare section moment derivatives."""
         self.F_total_0 = np.sum(self.F_seg_0, axis=0)
         self.M_total_0 = np.sum(cross3(self.arm_all, self.F_seg_0), axis=0)
+        self._prepare_section_moments()
         self.mean_state = self._to_steady_loads(self.F_total_0, self.M_total_0)
+
+    def _prepare_section_moments(self) -> None:
+        """Add the mean section couples [N m] and linearise the time-march rule.
+
+        Each strip gives q c^2 w Cm about the projection of its span onto
+        the plane normal to the onset (Katz and Plotkin, 2001). Here q is
+        the local dynamic pressure [Pa], c and w are lengths [m] and Cm
+        is dimensionless. The effective angle [rad] uses the circulation
+        [m^2/s] of the last ring and the quarter-chord onset [m/s].
+        """
+        lat = self.lattice
+        angle_gain = 2.0 / (self.V_inf * lat.chord * np.maximum(lat.a0, 1e-9))
+        incidence = angle_gain * self.Gamma_0[self.rings.te_indices]
+        alpha_eff = lat.alpha_L0 + incidence
+        cm = np.zeros(lat.n_strips)
+        slope = np.zeros_like(cm)
+        for airfoil, idx in group_strips_by_airfoil(lat.airfoils):
+            if lat.geometric_camber is not None:
+                idx = idx[~lat.geometric_camber[idx]]
+            if not idx.size:
+                continue
+            angles = alpha_eff[idx]
+            cm[idx] = section_cm(airfoil, angles)
+            if isinstance(airfoil, TabulatedAirfoil) and airfoil.Cm_data is not None:
+                # The polar holds the end values outside the table.
+                knots = airfoil.tables()[0]
+                inside = (angles >= knots[0]) & (angles <= knots[-1])
+                slope[idx[inside]] = airfoil._pchip()["Cm"](angles[inside], nu=1)
+
+        self._moment_gamma = None
+        if not (np.any(cm) or np.any(slope)):
+            return
+        direction = self.d_0
+        normal = cross3(direction, lat.dl)
+        span = np.maximum(np.linalg.norm(normal, axis=1), 1e-300)
+        normal /= span[:, None]
+        axis = cross3(normal, direction)
+        scale = self.q_inf * lat.chord ** 2 * lat.width
+        self.M_total_0 += (scale * cm) @ axis
+        self._moment_gamma = (scale * slope * angle_gain)[:, None] * axis
+
+        def onset_moment(du: np.ndarray) -> np.ndarray:
+            """Return the couple change [N m] for an onset increment [m/s]."""
+            v = du / self.V_inf
+            # Differentiate the unit projection of dl. Only the components
+            # along the onset and the lift normal can change its direction.
+            turn = (lat.dl @ direction) / span * np.sum(normal * v, axis=1)
+            d_axis = -np.sum(axis * v, axis=1)[:, None] * direction - turn[:, None] * normal
+            # Pressure varies as speed squared. Incidence varies as 1/speed.
+            d_cm = (2.0 * cm - slope * incidence) * (v @ direction)
+            return (scale * d_cm) @ axis + (scale * cm) @ d_axis
+
+        self._moment_alpha = onset_moment(-_ey_cross(self.V_0))
+        self._moment_pitch_rate = onset_moment(-_ey_cross(lat.qc_mid - self.ref_point))
+        self._moment_heave_rate = onset_moment(-self.e_h)
 
     def _assemble_travelling_wake_one_motion(
         self,
@@ -2159,7 +2313,7 @@ class _HarmonicRingSystem:
         n_p = rings.n_panels
         n_s = rings.n_strips
         n_rows = self.n_wake_rows
-        m = self.P_load.shape[0]
+        m = self.P_kernel.shape[0]
         g_te = self.Gamma_0[rings.te_indices]
         inv_2eps = 0.5 / eps
 
@@ -2233,8 +2387,8 @@ class _HarmonicRingSystem:
                 sl_blk = np.zeros((n_s, n_sub), dtype=np.float64)
                 for i0 in range(0, m, _LOAD_POINT_CHUNK):
                     i1 = min(m, i0 + _LOAD_POINT_CHUNK)
-                    Pc = self.P_load[i0:i1]
-                    rc_l = self._tile_wake_rc(_slice_rc_rows(self.rc_load_wake, i0, i1), n_sub)
+                    Pc = self.P_kernel[i0:i1]
+                    rc_l = self._tile_wake_rc(_slice_rc_rows(self.rc_kernel_wake, i0, i1), n_sub)
                     vp = ring_velocity(Pc, w_plus, rc_l)
                     vm = ring_velocity(Pc, w_minus, rc_l)
                     if img_plus is not None:
@@ -2280,8 +2434,8 @@ class _HarmonicRingSystem:
         sl_sp = np.zeros((n_s, 1), dtype=np.float64)
         for i0 in range(0, m, _LOAD_POINT_CHUNK):
             i1 = min(m, i0 + _LOAD_POINT_CHUNK)
-            Pc = self.P_load[i0:i1]
-            rc_l = _slice_rc_rows(self.rc_load_wake, i0, i1)
+            Pc = self.P_kernel[i0:i1]
+            rc_l = _slice_rc_rows(self.rc_kernel_wake, i0, i1)
             vsp_l = segment_velocity(Pc, tl_p, tr_p, rc_l)
             vsm_l = segment_velocity(Pc, tl_m, tr_m, rc_l)
             if self.img is not None:
@@ -2331,6 +2485,9 @@ class _HarmonicRingSystem:
             @ self.Gamma_0
             + steady_wake_normal_influence(cp_d, nbc_d, te_l_d, te_r_d, wd, self.rc_wake) @ g_te
         )
+        seal = _seal_core_paths(self.lattice, rings, corners_d, ak_d, bk_d, te_lp_d, te_rp_d)
+        if seal is not None:
+            seal.add(v_sys, cp_d, self.rc_ring, normals=nbc_d, gamma=self.Gamma_0, ground=self.ground)
         img_corners = None
         img_sn = None
         img_tl = None
@@ -2347,6 +2504,7 @@ class _HarmonicRingSystem:
                 @ self.Gamma_0
                 + steady_wake_normal_influence(cp_d, nbc_d, img_tl, img_tr, img_wd, self.rc_wake) @ g_te
             )
+        self._add_flap_slope(v_sys, (a_d, b_d, cp_d, nbc_d))
 
         (
             P_load_u,
@@ -2388,6 +2546,8 @@ class _HarmonicRingSystem:
             rc_r = _slice_rc_rows(rc_load_u_ring, i0, i1)
             rc_w = _slice_rc_rows(rc_load_u_wake, i0, i1)
             vr = ring_velocity(Pc, corners_d, rc_r, side_nodes=sn_d, side_counts=sc)
+            if seal is not None:
+                seal.add(vr, Pc, rc_r, ground=self.ground)
             vw = steady_wake_velocity(Pc, te_l_d, te_r_d, wd, rc_w)
             v_ind_u[i0:i1] += np.einsum("mni,n->mi", vr, self.Gamma_0)
             v_ind_u[i0:i1] += np.einsum("msi,s->mi", vw, g_te)
@@ -2592,6 +2752,9 @@ class _HarmonicRingSystem:
                 rings.cp, rings.normal_bc, img.te_left, img.te_right, img.wake_dir, self.rc_wake,
             ) @ self.Gamma_0[rings.te_indices]
         )
+        if rings._seal is not None:
+            rings._seal.add(v, rings.cp, self.rc_ring, normals=rings.normal_bc,
+                            gamma=self.Gamma_0, ground=ground, image_only=True)
         return v
 
     def _varying_steady_matvec(self, ground: GroundPlane | None, wd: np.ndarray) -> np.ndarray:
@@ -2616,6 +2779,9 @@ class _HarmonicRingSystem:
                     rings.cp, rings.normal_bc, img.te_left, img.te_right, img.wake_dir, self.rc_wake,
                 ) @ g_te
             )
+            if rings._seal is not None:
+                rings._seal.add(v, rings.cp, self.rc_ring, normals=rings.normal_bc,
+                                gamma=self.Gamma_0, ground=ground, image_only=True)
         return v
 
     def _varying_steady_load_vel(self, ground: GroundPlane | None, wd: np.ndarray) -> np.ndarray:
@@ -2640,6 +2806,8 @@ class _HarmonicRingSystem:
                 vw_i = steady_wake_velocity(Pc, img.te_left, img.te_right, img.wake_dir, rc_w)
                 v_out[i0:i1] += img.sign * np.einsum("mni,n->mi", vr_i, self.Gamma_0)
                 v_out[i0:i1] += img.sign * np.einsum("msi,s->mi", vw_i, g_te)
+                if rings._seal is not None:
+                    rings._seal.add(v_out[i0:i1], Pc, rc_r, gamma=self.Gamma_0, ground=ground, image_only=True)
         return v_out
 
     def _contract_load_vel(
@@ -2651,16 +2819,20 @@ class _HarmonicRingSystem:
         sl_out: np.ndarray,
     ) -> None:
         """Accumulate velocity chunk ``(chunk_m, n_src, 3)`` into ``fm_out (6, n_src)`` and ``sl_out (n_s, n_src)``."""
-        fm_out += np.einsum("cmi,mni->cn", self.W_fm[:, i0:i1, :], v_chunk)
-        seg_lift = np.einsum("mi,mni->mn", self.W_lift[i0:i1, :], v_chunk)
-        np.add.at(sl_out, self.eval_strips[i0:i1], seg_lift)
+        rows = slice(i0, i1)
+        if self._load_inverse is not None:
+            rows = np.flatnonzero((self._load_inverse >= i0) & (self._load_inverse < i1))
+            v_chunk = v_chunk[self._load_inverse[rows] - i0]
+        fm_out += np.einsum("cmi,mni->cn", self.W_fm[:, rows, :], v_chunk)
+        seg_lift = np.einsum("mi,mni->mn", self.W_lift[rows, :], v_chunk)
+        np.add.at(sl_out, self.eval_strips[rows], seg_lift)
 
     def _assemble_velocity_load_matrices(self) -> None:
         rings = self.rings
         n_p = rings.n_panels
         n_s = rings.n_strips
         n_rows = self.n_wake_rows
-        m = self.P_load.shape[0]
+        m = self.P_kernel.shape[0]
 
         FM_bound = np.zeros((6, n_p), dtype=np.float64)
         SL_bound = np.zeros((n_s, n_p), dtype=np.float64)
@@ -2669,9 +2841,9 @@ class _HarmonicRingSystem:
 
         for i0 in range(0, m, _LOAD_POINT_CHUNK):
             i1 = min(m, i0 + _LOAD_POINT_CHUNK)
-            Pc = self.P_load[i0:i1]
-            rc_r = _slice_rc_rows(self.rc_load_ring, i0, i1)
-            rc_w = _slice_rc_rows(self.rc_load_wake, i0, i1)
+            Pc = self.P_kernel[i0:i1]
+            rc_r = _slice_rc_rows(self.rc_kernel_ring, i0, i1)
+            rc_w = _slice_rc_rows(self.rc_kernel_wake, i0, i1)
 
             vr = ring_velocity(
                 Pc, rings.corners, rc_r, side_nodes=rings.side_nodes, side_counts=rings.side_counts,
@@ -2684,6 +2856,8 @@ class _HarmonicRingSystem:
                 vw += self.img.sign * steady_wake_velocity(
                     Pc, self.img.te_left, self.img.te_right, self.img.wake_dir, rc_w,
                 )
+            if rings._seal is not None:
+                rings._seal.add(vr, Pc, rc_r, ground=self.ground)
             self._contract_load_vel(vr, i0, i1, FM_bound, SL_bound)
             self._contract_load_vel(vw, i0, i1, FM_sw, SL_sw)
 
@@ -2710,8 +2884,8 @@ class _HarmonicRingSystem:
             sl_blk = np.zeros((n_s, n_chunk * n_s), dtype=np.float64)
             for i0 in range(0, m, _LOAD_POINT_CHUNK):
                 i1 = min(m, i0 + _LOAD_POINT_CHUNK)
-                Pc = self.P_load[i0:i1]
-                rc_w = self._tile_wake_rc(_slice_rc_rows(self.rc_load_wake, i0, i1), n_chunk)
+                Pc = self.P_kernel[i0:i1]
+                rc_w = self._tile_wake_rc(_slice_rc_rows(self.rc_kernel_wake, i0, i1), n_chunk)
                 vw = ring_velocity(Pc, w_corners, rc_w)
                 if img_w is not None:
                     vw += self.img.sign * ring_velocity(Pc, img_w, rc_w)
@@ -2733,14 +2907,14 @@ class _HarmonicRingSystem:
             st = self._gpu_state.tensors
             dev = engine._dev()
             n_s = self.rings.n_strips
-            m = self.P_load.shape[0]
+            m = self.P_kernel.shape[0]
             FM_tail_g = torch.zeros((6, n_s), dtype=torch.complex128, device=dev)
             SL_tail_g = torch.zeros((n_s, n_s), dtype=torch.complex128, device=dev)
-            P_load_g = st["P_load"]
+            P_load_g = st["P_kernel"]
             for i0 in range(0, m, _LOAD_POINT_CHUNK):
                 i1 = min(m, i0 + _LOAD_POINT_CHUNK)
                 Pc_g = P_load_g[i0:i1].contiguous()
-                rc_w = _slice_rc_rows(self.rc_load_wake, i0, i1)
+                rc_w = _slice_rc_rows(self.rc_kernel_wake, i0, i1)
                 vt_g = RK.harmonic_tail_velocity_gpu(
                     Pc_g, st["tail_left"], st["tail_right"], st["wake_dir"], kappa, rc_w,
                     ground=self.ground, out_tensor=True,
@@ -2751,13 +2925,13 @@ class _HarmonicRingSystem:
             return FM_tail_g.cpu().numpy(), SL_tail_g.cpu().numpy()
 
         n_s = self.rings.n_strips
-        m = self.P_load.shape[0]
+        m = self.P_kernel.shape[0]
         FM_tail = np.zeros((6, n_s), dtype=np.complex128)
         SL_tail = np.zeros((n_s, n_s), dtype=np.complex128)
         for i0 in range(0, m, _LOAD_POINT_CHUNK):
             i1 = min(m, i0 + _LOAD_POINT_CHUNK)
-            Pc = self.P_load[i0:i1]
-            rc_w = _slice_rc_rows(self.rc_load_wake, i0, i1)
+            Pc = self.P_kernel[i0:i1]
+            rc_w = _slice_rc_rows(self.rc_kernel_wake, i0, i1)
             vt = harmonic_tail_velocity(Pc, self.tail_left, self.tail_right, self.rings.wake_dir, kappa, rc_w)
             if self.img is not None:
                 vt += self.img.sign * harmonic_tail_velocity(
@@ -2797,6 +2971,58 @@ class _HarmonicRingSystem:
             W = W + phase0 * W_t
         return W
 
+    def _displaced_tail_plan(self, P, pl, pr, wd, kappa, length, rc, *, cuda=False, ground=None):
+        """Reuse geometry and scalar quadrature within one frequency [1/m]."""
+        if getattr(self, "_tail_plan_kappa", None) != kappa:
+            self._tail_plans = {}
+            self._tail_plan_kappa = kappa
+
+        def key(value):
+            if cuda and hasattr(value, "data_ptr"):
+                return (value.data_ptr(), tuple(value.shape), value.dtype)
+            arr = np.asarray(value)
+            return (arr.shape, arr.tobytes())
+
+        cache_key = (cuda, length, id(ground), *(key(v) for v in (P, pl, pr, wd, rc)))
+        plan = self._tail_plans.get(cache_key)
+        if plan is None or not getattr(plan, "valid", True):
+            if cuda:
+                from ventorum.unsteady.tail_gpu import _DisplacedTailPlanGPU
+
+                plan = _DisplacedTailPlanGPU(P, pl, pr, wd, kappa, length, rc, ground=ground)
+            else:
+                plan = _DisplacedTailPlan(P, pl, pr, wd, kappa, length, rc)
+            if sum(p.nbytes for p in self._tail_plans.values()) + plan.nbytes > _GPU_SOLVE_BATCH_BYTES:
+                self._tail_plans.clear()
+            if plan.nbytes <= _GPU_SOLVE_BATCH_BYTES:
+                self._tail_plans[cache_key] = plan
+        return plan
+
+    def _displaced_tail_velocity(self, P, pl, pr, wd, ul, ur, kappa, length, rc):
+        """Return the reused CPU velocity influence [1/m or 1/(m rad)]."""
+        return self._displaced_tail_plan(P, pl, pr, wd, kappa, length, rc).velocity(ul, ur)
+
+    def _displaced_tail_normal(self, P, normals, pl, pr, wd, ul, ur, kappa, length, rc):
+        """Return the reused CPU normal influence [1/m or 1/(m rad)]."""
+        velocity = self._displaced_tail_velocity(P, pl, pr, wd, ul, ur, kappa, length, rc)
+        return np.einsum("msi,mi->ms", velocity, normals)
+
+    def _displaced_tail_velocity_gpu(self, P, pl, pr, wd, ul, ur, kappa, length, rc, *, ground, out_tensor):
+        """Return the reused CUDA velocity influence [1/m or 1/(m rad)]."""
+        plan = self._displaced_tail_plan(P, pl, pr, wd, kappa, length, rc, cuda=True, ground=ground)
+        value = plan.velocity(ul, ur)
+        return value if out_tensor else value.cpu().numpy()
+
+    def _displaced_tail_normal_gpu(self, P, normals, pl, pr, wd, ul, ur, kappa, length, rc, *, ground, out_tensor):
+        """Return the reused CUDA normal influence [1/m or 1/(m rad)]."""
+        import torch
+
+        velocity = self._displaced_tail_velocity_gpu(
+            P, pl, pr, wd, ul, ur, kappa, length, rc, ground=ground, out_tensor=True,
+        )
+        value = torch.einsum("msi,mi->ms", velocity, normals.to(torch.complex128))
+        return value if out_tensor else value.cpu().numpy()
+
     def _travelling_wake_rhs_delta(self, k: float) -> tuple[np.ndarray, np.ndarray]:
         """Return complex travelling-minus-rigid steady-wake normal-velocity deltas ``(dn_h, dn_p)``."""
         n_p = self.rings.n_panels
@@ -2818,16 +3044,14 @@ class _HarmonicRingSystem:
         ):
             import torch
 
-            from ventorum.gpu import ring_kernels as RK
-
             st = self._gpu_state.tensors
             g_te_c = st["Gamma_0"][st["te_idx"]].to(torch.complex128)
-            a_fh = RK.displaced_steady_tail_normal_influence_gpu(
+            a_fh = self._displaced_tail_normal_gpu(
                 st["cp"], st["normal_bc"], st["tail_left"], st["tail_right"], st["wake_dir"],
                 st["u_heave_L"], st["u_heave_R"], kappa, self.wake_length, self.rc_wake,
                 ground=self.ground, out_tensor=True,
             )
-            a_fp = RK.displaced_steady_tail_normal_influence_gpu(
+            a_fp = self._displaced_tail_normal_gpu(
                 st["cp"], st["normal_bc"], st["tail_left"], st["tail_right"], st["wake_dir"],
                 st["u_pitch_L"], st["u_pitch_R"], kappa, self.wake_length, self.rc_wake,
                 ground=self.ground, out_tensor=True,
@@ -2838,20 +3062,20 @@ class _HarmonicRingSystem:
 
         rings = self.rings
         g_te = self.Gamma_0[rings.te_indices]
-        a_fh = displaced_steady_tail_normal_influence(
+        a_fh = self._displaced_tail_normal(
             rings.cp, rings.normal_bc, self.tail_left, self.tail_right, rings.wake_dir,
             self.u_heave_L, self.u_heave_R, kappa, self.wake_length, self.rc_wake,
         )
-        a_fp = displaced_steady_tail_normal_influence(
+        a_fp = self._displaced_tail_normal(
             rings.cp, rings.normal_bc, self.tail_left, self.tail_right, rings.wake_dir,
             self.u_pitch_L, self.u_pitch_R, kappa, self.wake_length, self.rc_wake,
         )
         if self.img is not None:
-            a_fh += self.img.sign * displaced_steady_tail_normal_influence(
+            a_fh += self.img.sign * self._displaced_tail_normal(
                 rings.cp, rings.normal_bc, self.img_tail_left, self.img_tail_right, self.img.wake_dir,
                 self.u_heave_L_img, self.u_heave_R_img, kappa, self.wake_length, self.rc_wake,
             )
-            a_fp += self.img.sign * displaced_steady_tail_normal_influence(
+            a_fp += self.img.sign * self._displaced_tail_normal(
                 rings.cp, rings.normal_bc, self.img_tail_left, self.img_tail_right, self.img.wake_dir,
                 self.u_pitch_L_img, self.u_pitch_R_img, kappa, self.wake_length, self.rc_wake,
             )
@@ -2878,7 +3102,7 @@ class _HarmonicRingSystem:
         dFM_p = (self.dFM_wake_pitch @ phi).astype(np.complex128)
         dSL_p = (self.dSL_wake_pitch @ phi).astype(np.complex128)
 
-        m = self.P_load.shape[0]
+        m = self.P_kernel.shape[0]
         if (
             self.device == "gpu"
             and self._gpu_state is not None
@@ -2888,12 +3112,11 @@ class _HarmonicRingSystem:
             import torch
 
             from ventorum.gpu import engine
-            from ventorum.gpu import ring_kernels as RK
 
             st = self._gpu_state.tensors
             dev = engine._dev()
             g_te_c = st["Gamma_0"][st["te_idx"]].to(torch.complex128)
-            P_load_g = st["P_load"]
+            P_load_g = st["P_kernel"]
             fm_fh = torch.zeros((6, 1), dtype=torch.complex128, device=dev)
             sl_fh = torch.zeros((n_s, 1), dtype=torch.complex128, device=dev)
             fm_fp = torch.zeros((6, 1), dtype=torch.complex128, device=dev)
@@ -2901,13 +3124,13 @@ class _HarmonicRingSystem:
             for i0 in range(0, m, _LOAD_POINT_CHUNK):
                 i1 = min(m, i0 + _LOAD_POINT_CHUNK)
                 Pc_g = P_load_g[i0:i1].contiguous()
-                rc_w = _slice_rc_rows(self.rc_load_wake, i0, i1)
-                vh_g = RK.displaced_steady_tail_velocity_gpu(
+                rc_w = _slice_rc_rows(self.rc_kernel_wake, i0, i1)
+                vh_g = self._displaced_tail_velocity_gpu(
                     Pc_g, st["tail_left"], st["tail_right"], st["wake_dir"],
                     st["u_heave_L"], st["u_heave_R"], kappa, self.wake_length, rc_w,
                     ground=self.ground, out_tensor=True,
                 )
-                vp_g = RK.displaced_steady_tail_velocity_gpu(
+                vp_g = self._displaced_tail_velocity_gpu(
                     Pc_g, st["tail_left"], st["tail_right"], st["wake_dir"],
                     st["u_pitch_L"], st["u_pitch_R"], kappa, self.wake_length, rc_w,
                     ground=self.ground, out_tensor=True,
@@ -2930,22 +3153,22 @@ class _HarmonicRingSystem:
         sl_fp = np.zeros((n_s, 1), dtype=np.complex128)
         for i0 in range(0, m, _LOAD_POINT_CHUNK):
             i1 = min(m, i0 + _LOAD_POINT_CHUNK)
-            Pc = self.P_load[i0:i1]
-            rc_w = _slice_rc_rows(self.rc_load_wake, i0, i1)
-            vh = displaced_steady_tail_velocity(
+            Pc = self.P_kernel[i0:i1]
+            rc_w = _slice_rc_rows(self.rc_kernel_wake, i0, i1)
+            vh = self._displaced_tail_velocity(
                 Pc, self.tail_left, self.tail_right, rings.wake_dir,
                 self.u_heave_L, self.u_heave_R, kappa, self.wake_length, rc_w,
             )
-            vp = displaced_steady_tail_velocity(
+            vp = self._displaced_tail_velocity(
                 Pc, self.tail_left, self.tail_right, rings.wake_dir,
                 self.u_pitch_L, self.u_pitch_R, kappa, self.wake_length, rc_w,
             )
             if self.img is not None:
-                vh += self.img.sign * displaced_steady_tail_velocity(
+                vh += self.img.sign * self._displaced_tail_velocity(
                     Pc, self.img_tail_left, self.img_tail_right, self.img.wake_dir,
                     self.u_heave_L_img, self.u_heave_R_img, kappa, self.wake_length, rc_w,
                 )
-                vp += self.img.sign * displaced_steady_tail_velocity(
+                vp += self.img.sign * self._displaced_tail_velocity(
                     Pc, self.img_tail_left, self.img_tail_right, self.img.wake_dir,
                     self.u_pitch_L_img, self.u_pitch_R_img, kappa, self.wake_length, rc_w,
                 )
@@ -2981,11 +3204,9 @@ class _HarmonicRingSystem:
         ):
             import torch
 
-            from ventorum.gpu import ring_kernels as RK
-
             st = self._gpu_state.tensors
             g_te_c = st["Gamma_0"][st["te_idx"]].to(torch.complex128)
-            a_fc = RK.displaced_steady_tail_normal_influence_gpu(
+            a_fc = self._displaced_tail_normal_gpu(
                 st["cp"], st["normal_bc"], st["tail_left"], st["tail_right"], st["wake_dir"],
                 st[u_l_key], st[u_r_key], kappa, self.wake_length, self.rc_wake,
                 ground=self.ground, out_tensor=True,
@@ -2994,12 +3215,12 @@ class _HarmonicRingSystem:
 
         rings = self.rings
         g_te = self.Gamma_0[rings.te_indices]
-        a_fc = displaced_steady_tail_normal_influence(
+        a_fc = self._displaced_tail_normal(
             rings.cp, rings.normal_bc, self.tail_left, self.tail_right, rings.wake_dir,
             fm.u_L, fm.u_R, kappa, self.wake_length, self.rc_wake,
         )
         if self.img is not None:
-            a_fc += self.img.sign * displaced_steady_tail_normal_influence(
+            a_fc += self.img.sign * self._displaced_tail_normal(
                 rings.cp, rings.normal_bc, self.img_tail_left, self.img_tail_right, self.img.wake_dir,
                 fm.u_L_img, fm.u_R_img, kappa, self.wake_length, self.rc_wake,
             )
@@ -3017,7 +3238,7 @@ class _HarmonicRingSystem:
         dFM = (fm.dFM_wake @ phi).astype(np.complex128)
         dSL = (fm.dSL_wake @ phi).astype(np.complex128)
 
-        m = self.P_load.shape[0]
+        m = self.P_kernel.shape[0]
         u_l_key = f"u_ctrl_{fm.name}_L"
         u_r_key = f"u_ctrl_{fm.name}_R"
         if (
@@ -3030,19 +3251,18 @@ class _HarmonicRingSystem:
             import torch
 
             from ventorum.gpu import engine
-            from ventorum.gpu import ring_kernels as RK
 
             st = self._gpu_state.tensors
             dev = engine._dev()
             g_te_c = st["Gamma_0"][st["te_idx"]].to(torch.complex128)
-            P_load_g = st["P_load"]
+            P_load_g = st["P_kernel"]
             fm_fc = torch.zeros((6, 1), dtype=torch.complex128, device=dev)
             sl_fc = torch.zeros((n_s, 1), dtype=torch.complex128, device=dev)
             for i0 in range(0, m, _LOAD_POINT_CHUNK):
                 i1 = min(m, i0 + _LOAD_POINT_CHUNK)
                 Pc_g = P_load_g[i0:i1].contiguous()
-                rc_w = _slice_rc_rows(self.rc_load_wake, i0, i1)
-                vc_g = RK.displaced_steady_tail_velocity_gpu(
+                rc_w = _slice_rc_rows(self.rc_kernel_wake, i0, i1)
+                vc_g = self._displaced_tail_velocity_gpu(
                     Pc_g, st["tail_left"], st["tail_right"], st["wake_dir"],
                     st[u_l_key], st[u_r_key], kappa, self.wake_length, rc_w,
                     ground=self.ground, out_tensor=True,
@@ -3057,14 +3277,14 @@ class _HarmonicRingSystem:
         sl_fc = np.zeros((n_s, 1), dtype=np.complex128)
         for i0 in range(0, m, _LOAD_POINT_CHUNK):
             i1 = min(m, i0 + _LOAD_POINT_CHUNK)
-            Pc = self.P_load[i0:i1]
-            rc_w = _slice_rc_rows(self.rc_load_wake, i0, i1)
-            vc = displaced_steady_tail_velocity(
+            Pc = self.P_kernel[i0:i1]
+            rc_w = _slice_rc_rows(self.rc_kernel_wake, i0, i1)
+            vc = self._displaced_tail_velocity(
                 Pc, self.tail_left, self.tail_right, rings.wake_dir,
                 fm.u_L, fm.u_R, kappa, self.wake_length, rc_w,
             )
             if self.img is not None:
-                vc += self.img.sign * displaced_steady_tail_velocity(
+                vc += self.img.sign * self._displaced_tail_velocity(
                     Pc, self.img_tail_left, self.img_tail_right, self.img.wake_dir,
                     fm.u_L_img, fm.u_R_img, kappa, self.wake_length, rc_w,
                 )
@@ -3136,12 +3356,26 @@ class _HarmonicRingSystem:
         *,
         solve_method: str = "woodbury",
         use_tail: bool | None = None,
+        _pure_pitch_rate: bool = False,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Return ``(rhs, Gamma)`` of shape ``(n_panels, 2)`` for heave and pitch at *k*."""
+        """Return RHS [m/s] and circulation [m^2/s] columns for the requested motions.
+
+        Heave and pitch precede the controls. The optional internal pure
+        pitch-rate column is last. Reduced frequency *k* is dimensionless.
+        """
         W = self.wake_matrix(k, use_tail=use_tail)
         rhs = self.build_rhs(k)
+        if _pure_pitch_rate:
+            rhs = np.column_stack([rhs, self._pure_pitch_rate_rhs(k)])
         Gamma = self._solve_linear(W, rhs, solve_method)
         return rhs, Gamma
+
+    def _pure_pitch_rate_rhs(self, k: float) -> np.ndarray:
+        """Return the kinematic pitch-rate column [m/s] at reduced frequency k [-]."""
+        omega = 2.0 * k * self.V_inf / self.c_ref
+        rel_cp = self.rings.cp - self.ref_point[None, :]
+        dU_rot = -(1j * omega) * _ey_cross(rel_cp)
+        return -np.sum(self.rings.normal_bc * dU_rot, axis=1)
 
     def _evaluate_linearised_loads(
         self,
@@ -3155,10 +3389,16 @@ class _HarmonicRingSystem:
         SL_wake_k: np.ndarray | None,
         include_apparent_mass: bool,
         include_te_correction: bool,
+        pitch_rate: complex = 0.0,
+        heave_rate: complex = 0.0,
         FM_extra: np.ndarray | None = None,
         SL_extra: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Compute complex ``([CL, CD, CY, Cl, Cm, Cn], strip_cl)`` for one motion."""
+        """Compute complex ``([CL, CD, CY, Cl, Cm, Cn], strip_cl)`` for one motion.
+
+        The pitch rate [rad/s] and heave rate [m/s] give the onset at
+        the strip quarter chords for the polar couples.
+        """
         rings = self.rings
         omega = 2.0 * k * self.V_inf / self.c_ref
         n_s = self._n_strips
@@ -3193,8 +3433,16 @@ class _HarmonicRingSystem:
             if SL_extra is not None:
                 strip_lift += SL_extra
 
+        # A polar can give a couple even at zero mean circulation. Control
+        # motion changes the strip circulation but not the rigid onset.
+        if self._moment_gamma is not None:
+            M_tot += Gamma_hat[rings.te_indices] @ self._moment_gamma
+            M_tot += pitch_rate * self._moment_pitch_rate + heave_rate * self._moment_heave_rate
+            if rotate_mean_geometry:
+                M_tot += self._moment_alpha
+
         # 3. Moved geometry of the mean load in pitch (rotation of mean force and moment arm about ref_point).
-        if rotate_mean_geometry and self.has_mean_load:
+        if rotate_mean_geometry and (self.has_mean_load or self._moment_gamma is not None):
             F_rot = _ey_cross(self.F_total_0)
             M_rot = _ey_cross(self.M_total_0)
             F_tot += F_rot
@@ -3286,6 +3534,7 @@ class _HarmonicRingSystem:
         )
         c_q0, _ = self._evaluate_linearised_loads(
             G_q0, k=0.0, dU_load=dU_q_load, dv_geo_load=zero_v,
+            pitch_rate=q_dim,
             rotate_mean_geometry=False, FM_wake_k=self.FM_steady_wake_mat,
             SL_wake_k=self.SL_steady_wake_mat, include_apparent_mass=False, include_te_correction=False,
         )
@@ -3314,6 +3563,8 @@ class _HarmonicRingSystem:
         solve_method: str = "woodbury",
         use_tail: bool | None = None,
         te_correction: bool | None = None,
+        _pure_pitch_rate: bool = False,
+        progress: Callable[[int], None] | None = None,
     ) -> _HarmonicResponse:
         """Solve heave, pitch and requested control-surface harmonic responses for *k_values*."""
         k_arr = np.atleast_1d(np.asarray(k_values, dtype=np.float64))
@@ -3331,6 +3582,7 @@ class _HarmonicRingSystem:
 
         heave_c = np.empty((n_k, 6), dtype=np.complex128)
         pitch_c = np.empty((n_k, 6), dtype=np.complex128)
+        pureq_c = np.zeros((n_k, 6), dtype=np.complex128) if _pure_pitch_rate else None
         heave_scl = np.empty((n_k, n_s), dtype=np.complex128)
         pitch_scl = np.empty((n_k, n_s), dtype=np.complex128)
         ctrl_c: dict[str, np.ndarray] = {
@@ -3358,6 +3610,9 @@ class _HarmonicRingSystem:
 
                     W_batch_g = self._wake_matrices_batch_gpu(k_arr, tail_on=tail_on)
                     rhs_np = np.stack([self.build_rhs(float(kv)) for kv in k_arr], axis=0)
+                    if _pure_pitch_rate:
+                        rhs_q = np.stack([self._pure_pitch_rate_rhs(float(kv)) for kv in k_arr])
+                        rhs_np = np.concatenate([rhs_np, rhs_q[:, :, None]], axis=2)
                     rhs_batch_g = torch.as_tensor(
                         np.ascontiguousarray(rhs_np, dtype=np.complex128), device=engine._dev(),
                     )
@@ -3381,6 +3636,7 @@ class _HarmonicRingSystem:
                 self.precision = "float64"
                 if NOTE_GPU_OUT_OF_MEMORY not in self.notes:
                     self.notes.append(NOTE_GPU_OUT_OF_MEMORY)
+                self._init_cpu(**self._fd_steps)
 
         for ik, k_val in enumerate(k_arr):
             kf = float(k_val)
@@ -3389,7 +3645,9 @@ class _HarmonicRingSystem:
             if G_batch_all is not None:
                 G_mat = G_batch_all[ik]
             else:
-                _, G_mat = self.solve_circulations(kf, solve_method=solve_method, use_tail=tail_on)
+                _, G_mat = self.solve_circulations(
+                    kf, solve_method=solve_method, use_tail=tail_on, _pure_pitch_rate=_pure_pitch_rate,
+                )
             G_heave, G_pitch = G_mat[:, 0], G_mat[:, 1]
 
             FM_wake_k = None
@@ -3420,16 +3678,27 @@ class _HarmonicRingSystem:
 
             heave_c[ik], heave_scl[ik] = self._evaluate_linearised_loads(
                 G_heave, k=kf, dU_load=dU_heave_load, dv_geo_load=self.dv_load_heave_geo,
+                heave_rate=1j * omega * self.c_ref,
                 rotate_mean_geometry=False, FM_wake_k=FM_wake_k, SL_wake_k=SL_wake_k,
                 include_apparent_mass=True, include_te_correction=te_on,
                 FM_extra=dFM_h, SL_extra=dSL_h,
             )
             pitch_c[ik], pitch_scl[ik] = self._evaluate_linearised_loads(
                 G_pitch, k=kf, dU_load=dU_pitch_load, dv_geo_load=self.dv_load_pitch_geo,
+                pitch_rate=1j * omega,
                 rotate_mean_geometry=True, FM_wake_k=FM_wake_k, SL_wake_k=SL_wake_k,
                 include_apparent_mass=True, include_te_correction=te_on,
                 FM_extra=dFM_p, SL_extra=dSL_p,
             )
+
+            if pureq_c is not None and kf != 0.0:
+                pureq_c[ik], _ = self._evaluate_linearised_loads(
+                    G_mat[:, -1], k=kf, dU_load=-(1j * omega) * ey_arm_load,
+                    pitch_rate=1j * omega,
+                    dv_geo_load=zero_v, rotate_mean_geometry=False,
+                    FM_wake_k=FM_wake_k, SL_wake_k=SL_wake_k,
+                    include_apparent_mass=True, include_te_correction=te_on,
+                )
 
             for j, cname in enumerate(self.control_names):
                 fm = self._flap_modes[cname]
@@ -3452,6 +3721,8 @@ class _HarmonicRingSystem:
                     include_apparent_mass=True, include_te_correction=te_on,
                     FM_extra=FM_extra_c, SL_extra=SL_extra_c,
                 )
+            if progress is not None:
+                progress(ik + 1)
 
         ctrl_responses = {
             cname: _HarmonicMotionResponse(
@@ -3461,6 +3732,10 @@ class _HarmonicRingSystem:
             )
             for cname in self.control_names
         }
+
+        # Scalar quadrature belongs to this solve, not to the persistent geometry.
+        self._tail_plans = {}
+        self._tail_plan_kappa = None
 
         return _HarmonicResponse(
             k=k_arr,
@@ -3497,6 +3772,7 @@ class _HarmonicRingSystem:
             notes=list(self.notes),
             controls=ctrl_responses,
             k0_controls=dict(self.k0_controls),
+            pure_pitch_rate=pureq_c,
         )
 
 

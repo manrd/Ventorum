@@ -17,6 +17,8 @@ University Press, 2001.
 
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
 
 from ventorum.core.datatypes import (
@@ -33,6 +35,7 @@ __all__ = [
     "deflected_airfoil",
     "validate_controls",
     "CONTROL_JOIN",
+    "MAX_CONTROL_DEFLECTION_DEG",
     "ControlJoinField",
 ]
 
@@ -41,6 +44,11 @@ __all__ = [
 #: the 3D panel method (``ventorum.panel3d.mesh.CONTROL_TRANSITION``), so
 #: both models seal the side edge with the same geometry.
 CONTROL_JOIN = 0.2
+
+#: Largest magnitude of a control deflection [deg]: of a built deflection
+#: (:func:`validate_controls`) and of a commanded deflection of the time
+#: marches.
+MAX_CONTROL_DEFLECTION_DEG = 30.0
 
 
 def flap_effectiveness(hinge_x_c: float) -> float:
@@ -205,6 +213,13 @@ def deflected_airfoil(airfoil: AirfoilType, delta: float, hinge_x_c: float) -> A
     ``Cm0_new = Cm0 + dCm_ddelta * delta``. The lift slope ``a0`` and
     ``Cd0`` do not change.
 
+    A tabulated polar keeps its fitted ``a0`` [1/rad], even when its
+    angle range has no zero-lift crossing. Its fitted ``alpha_L0`` [rad]
+    shifts by the same angle as the curve. Circulation lift, when present,
+    shifts with pressure lift and is copied into the new polar. A
+    ``CompletedPolar`` (post-stall completion) stays a ``CompletedPolar``
+    with the same point labels and source text at the shifted angles.
+
     Parameters
     ----------
     airfoil : AirfoilType
@@ -250,15 +265,31 @@ def deflected_airfoil(airfoil: AirfoilType, delta: float, hinge_x_c: float) -> A
             cm_new = np.asarray(airfoil.Cm_data, dtype=float) + dCm_ddelta * delta
         else:
             cm_new = np.full_like(alpha, dCm_ddelta * delta)
-        return TabulatedAirfoil(
+        fields = dict(
             name=f"{airfoil.name} (deflected)",
             alpha=alpha_new,
             Cl_data=cl,
             Cd_data=cd,
             Cm_data=cm_new,
             Re=airfoil.Re,
+            Cl_circulation_data=(None if airfoil.Cl_circulation_data is None else
+                                 np.array(airfoil.Cl_circulation_data, dtype=float)),
             gap_mask=None if airfoil.gap_mask is None else np.array(airfoil.gap_mask, dtype=bool),
         )
+        # A local import: the polar module is not needed for other tables.
+        from ventorum.aero.polars import CompletedPolar
+
+        if isinstance(airfoil, CompletedPolar):
+            # Keep the point labels and the source of a post-stall
+            # completion. The shift keeps the order of the angles, so the
+            # labels stay on the same points and the trust score finds them.
+            shifted = dataclasses.replace(airfoil, completion_model=np.copy(airfoil.completion_model), **fields)
+        else:
+            shifted = TabulatedAirfoil(**fields)
+        # The same curve uses the same fitted points, also without a zero crossing.
+        shifted._cached_a0 = airfoil.a0
+        shifted._cached_alpha_L0 = airfoil.alpha_L0 - tau * delta
+        return shifted
     raise TypeError(f"Unsupported airfoil type: {type(airfoil)}")
 
 
@@ -311,10 +342,11 @@ def validate_controls(surface: LiftingSurface) -> None:
                 f"Surface {surface.name!r}, control {c.name!r}: field 'hinge_x_c' must satisfy 0 < hinge_x_c < 1, got {c.hinge_x_c}."
             )
 
-        # 5. abs(deflection) <= radians(30)
-        if abs(c.deflection) > np.radians(30.0) + 1e-12:
+        # 5. abs(deflection) <= radians(MAX_CONTROL_DEFLECTION_DEG)
+        if abs(c.deflection) > np.radians(MAX_CONTROL_DEFLECTION_DEG) + 1e-12:
             raise ValueError(
-                f"Surface {surface.name!r}, control {c.name!r}: field 'deflection' magnitude must be <= 30 deg, got {np.degrees(c.deflection):.2f} deg."
+                f"Surface {surface.name!r}, control {c.name!r}: field 'deflection' magnitude must be "
+                f"<= {MAX_CONTROL_DEFLECTION_DEG:g} deg, got {np.degrees(c.deflection):.2f} deg."
             )
 
     # 6. Two controls of one surface must not overlap in span (they may touch)
@@ -352,6 +384,16 @@ class ControlJoinField:
     right). The deflection is linear in the control deflections, so its
     derivative is a fixed coefficient per control.
 
+    At a shared mesh edge between two controls, the lattice uses the
+    mean of their effective hinge fractions. A single gap strip uses
+    the hinge of each neighbour at its corresponding endpoint. These
+    hinges and their rotation axes do not depend on the deflections,
+    also when one or both controls are neutral. The lattice keeps each
+    control's chordwise nodes and blends the angle across the join. This
+    sealed-gap approximation is a Ventorum modelling choice, not a
+    published method. It does not model the flow through a physical slot.
+    The underlying vortex lattice follows Katz and Plotkin (2001).
+
     Parameters
     ----------
     controls : list of ControlSurface
@@ -370,6 +412,9 @@ class ControlJoinField:
     _TOL = 1e-9
 
     def __init__(self, controls: list, kind: str, chord_of, rate_of, width: float = CONTROL_JOIN) -> None:
+        self._chord_of = chord_of
+        self._rate_of = rate_of
+        self._width = width
         self.pieces = []
         for c in controls:
             e0, e1 = float(c.eta_start), float(c.eta_end)
@@ -407,6 +452,70 @@ class ControlJoinField:
             if half > tol:
                 joins.append((b, half, left, right))
         self.joins = joins
+
+    def _seal_deflected_edges(self, eta, controls, hinges, terms, spans):
+        """Blend hinge fractions [-] and angle terms at shared mesh edges.
+
+        ``eta`` contains signed span nodes [-]. ``controls`` and ``hinges``
+        describe the strips. ``spans`` contains their effective control
+        limits [-]. Update the node angle ``terms`` in place.
+        Return the two hinge fractions per strip and the sealed pairs.
+        A shared node uses the mean of the two effective hinges.
+        One gap strip keeps the hinge of its neighbour at each endpoint.
+        Both rules use fixed geometry, including at zero deflection.
+        Two or more gap strips keep their separate side joins.
+        """
+        edge_hinge = np.repeat(np.asarray(hinges, dtype=float)[:, None], 2, axis=1)
+        pairs = []
+
+        for k in range(1, len(controls) - 1):
+            left, right = controls[k - 1], controls[k + 1]
+            if controls[k] is not None or left is None or right is None or left is right:
+                continue
+            end_left = spans[id(left)][1] if eta[k] >= 0.0 else -spans[id(left)][0]
+            start_right = spans[id(right)][0] if eta[k + 1] >= 0.0 else -spans[id(right)][1]
+            if abs(end_left - eta[k]) > self._TOL or abs(start_right - eta[k + 1]) > self._TOL:
+                continue
+            # Keep the side-join angle coefficients at both gap nodes.
+            # A full-angle replacement would jump when a neighbour leaves
+            # zero deflection. Only the common hinge needs adjustment.
+            for j, h in ((k, hinges[k - 1]), (k + 1, hinges[k + 1])):
+                edge_hinge[j - 1, 1] = h
+                edge_hinge[j, 0] = h
+            if hinges[k - 1] != hinges[k + 1] or (left.deflection != 0.0 and right.deflection != 0.0):
+                pairs.append((left.name, right.name))
+        for k in range(1, len(eta) - 1):
+            left, right = controls[k - 1], controls[k]
+            if left is None or right is None or left is right:
+                continue
+            b = float(eta[k])
+            end_left = spans[id(left)][1] if b >= 0.0 else -spans[id(left)][0]
+            start_right = spans[id(right)][0] if b >= 0.0 else -spans[id(right)][1]
+            # Controls that overlap one mesh strip do not share a mesh
+            # edge. Keep that strip's existing multiple-hinge treatment.
+            if abs(end_left - b) > self._TOL or abs(start_right - b) > self._TOL:
+                continue
+            half = 0.5 * self._width * self._chord_of(abs(b)) / max(self._rate_of(abs(b)), 1e-300)
+            for c in (left, right):
+                half = min(half, 0.5 * (c.eta_end - c.eta_start))
+            half = min(half, b - self.lo, self.hi - b)
+            if half <= self._TOL:
+                continue
+            hl, hr = float(hinges[k - 1]), float(hinges[k])
+            for j in np.flatnonzero((eta > b - half) & (eta < b + half)):
+                t = (float(eta[j]) - (b - half)) / (2.0 * half)
+                h = 0.5 * (hl + hr)
+                terms[j] = [
+                    (c, f * (-1.0 if eta[j] < 0.0 and not c.symmetric else 1.0))
+                    for c, f in ((left, 1.0 - t), (right, t))
+                ]
+                if j > 0:
+                    edge_hinge[j - 1, 1] = h
+                if j < len(controls):
+                    edge_hinge[j, 0] = h
+            if hl != hr or (left.deflection != 0.0 and right.deflection != 0.0):
+                pairs.append((left.name, right.name))
+        return edge_hinge, pairs
 
     def piece(self, eta: float):
         """Return ``(start, end, control, side sign)`` of the control at signed span parameter *eta*, or None."""

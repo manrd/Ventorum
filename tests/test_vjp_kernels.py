@@ -272,6 +272,47 @@ def test_vjp_parity_warp(case_id: str, precision: str) -> None:
     _check_parity(case_id, "warp", "cuda", precision)
 
 
+def _need_torch_gpu():
+    torch = pytest.importorskip("torch")
+    if not K.available("torch_kernels", "cuda"):
+        pytest.skip("The PyTorch VJP kernels need a CUDA or ROCm GPU of PyTorch.")
+    return torch
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("small_blocks", [False, True])
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.parametrize("case_id", _CASE_IDS)
+def test_vjp_parity_torch_kernels(case_id: str, precision: str, small_blocks: bool, monkeypatch) -> None:
+    """The PyTorch VJP kernels equal the PyTorch reference VJP on the GPU (float64 and float32).
+
+    With *small_blocks* each launch has blocks of at most 64 target-source
+    pairs, so the sums over the blocks are also checked.
+    """
+    _need_torch_gpu()
+    if case_id in _FLOAT64_ONLY and precision == "float32":
+        pytest.skip("float64 only (see _FLOAT64_ONLY)")
+    if small_blocks:
+        from ventorum.gpu import vjp_kernels_torch as tk
+
+        monkeypatch.setattr(tk, "pair_budget", lambda _dev: 64)
+    _check_parity(case_id, "torch_kernels", "cuda", precision)
+
+
+@pytest.mark.gpu
+def test_float32_gate_chain_ground_torch_kernels() -> None:
+    """Float32 gradients of the cambered chain wing in ground effect meet the float32 floor (PyTorch kernels, GPU)."""
+    _need_torch_gpu()
+    from ventorum import gpu
+    from ventorum.sensitivity.check import RTOL_FLOAT32
+
+    if not gpu.available():
+        pytest.skip(f"The GPU pipelines cannot run: {gpu.unavailable_reason()}")
+    K.set_vjp_backend("torch_kernels")
+    err = _float32_gate_chain_ground("gpu")
+    assert max(err.values()) <= RTOL_FLOAT32, err
+
+
 def _per_output_error(ref, new, outputs: tuple) -> dict[str, float]:  # type: ignore[no-untyped-def]
     """Return per output the largest gradient difference relative to the largest *ref* component of that output."""
     def flat(x):  # type: ignore[no-untyped-def]
@@ -496,6 +537,9 @@ def test_one_floor_per_precision_in_all_backends() -> None:
         from ventorum.gpu import vjp_kernels as wk
 
         assert wk._FLOORS == ref.FLOORS
+    from ventorum.gpu import vjp_kernels_torch as tk
+
+    assert tk.FLOORS is ref.FLOORS
 
 
 def test_row_blocks_depend_only_on_the_row_count() -> None:
@@ -621,9 +665,17 @@ def test_profile_old_schema_loads(monkeypatch, tmp_path, _profile_cache) -> None
 
 
 def test_default_backends() -> None:
-    """Without a profile: Numba on the CPU; Warp on the GPU when it is available."""
+    """Without a profile: Numba on the CPU; on the GPU the kernels of the selected GPU kernel backend."""
+    from ventorum import gpu
+
     assert K.default_backend("cpu") == "numba"
-    expected = "warp" if K.available("warp", "cuda") else "torch"
+    kb = gpu.kernel_backend("vjp")
+    if kb == "warp" and K.available("warp", "cuda"):
+        expected = "warp"
+    elif kb == "torch" and K.available("torch_kernels", "cuda"):
+        expected = "torch_kernels"
+    else:
+        expected = "torch"
     assert K.default_backend("cuda") == expected
 
 

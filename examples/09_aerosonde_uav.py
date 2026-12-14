@@ -24,9 +24,12 @@ Key Platform Specifications:
 This script performs:
 1. Complete geometry and aerodynamic model setup of the Aerosonde UAV.
 2. JSON configuration export for persistence and interoperability.
-3. High-fidelity nonlinear lifting-line solution at cruise conditions.
-4. Angle-of-attack sweep (-4° to +16°) capturing stall and drag rise.
-5. Ground-effect height sweep (h/c from 0.1 to 2.0).
+3. Vortex-lattice (VLM) solution at cruise conditions. The VLM uses the linear
+   part of the section polars: it does not model stall.
+4. Angle-of-attack sweep (-4° to +14°) with the same VLM, so the lift curve stays
+   linear; for the start of stall on an unswept wing use solver_type="nonlinear".
+5. Ground-effect height sweep (h from 0.1 m to 2.0 m, that is h/c_ref from about
+   0.5 to 10).
 6. Execution and export of ALL 11 visualization plots available in Ventorum.
 """
 

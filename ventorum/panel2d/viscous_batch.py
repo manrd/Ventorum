@@ -10,11 +10,19 @@ Jacobian code (:mod:`ventorum.panel2d.vii` and
   settings form a sequence; its angles are solved in the order of the
   sequential solver (the angles >= 0 upwards, then the angles < 0 downwards,
   each from the converged state of the previous angle).
-* Pass p takes the p-th angle of every sequence. Within a pass, the cases
+* On the compiled CPU float64 path, a machine profile can instead run
+  independent sequences in parallel. A worker follows the sequential
+  solver through both legs and all restart attempts. The full tuner
+  measures workers and threads per worker together.
+* On the other paths, pass p takes the p-th angle of every sequence. Within a pass, the cases
   with the same node and wake counts are solved together: one batched
-  Newton iteration whose residuals, Jacobians, edge velocities, mass-defect
-  influence matrices and linear solves (``torch.linalg.solve`` on the batch)
-  run on the chosen device. Converged cases leave the active set.
+  Newton iteration whose edge velocities, mass-defect influence matrices
+  and linear solves (``torch.linalg.solve`` on the batch) run on the chosen
+  device. The residuals and Jacobians of the equations are computed on the
+  host by the compiled kernels of :mod:`ventorum.panel2d.viscous_numba`
+  (float64); on a device only their nonzero entries are copied. On the CPU
+  in float64 the batch runs on numpy arrays (the arithmetic of the
+  sequential solver). Converged cases leave the active set.
 * A case whose first attempt fails continues with the fallback steps of
   the sequential solver (halved angle steps, then a cold start), one case
   at a time on the same device. The early stops and the work budget of
@@ -38,6 +46,7 @@ switch to float64).
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import warnings
 from dataclasses import dataclass
@@ -46,9 +55,11 @@ import numpy as np
 import torch
 
 from ventorum.airfoil.geometry import AirfoilShape
+from ventorum.core.errors import InputError
 from ventorum.panel2d import coupling as cp
 from ventorum.panel2d import vii
 from ventorum.panel2d import viscous as vs
+from ventorum.utils import parallel as par
 from ventorum.utils.parallel import blas_single_thread
 
 __all__ = ["ViscousCase", "ViscousBatchResult", "solve_viscous_batch"]
@@ -68,7 +79,7 @@ class ViscousCase:
     alpha : float
         Angle of attack [deg].
     Re : float
-        Reynolds number of the chord [-].
+        Reynolds number of the chord [-]. Values below 1e5 give a warning.
     mach : float
         Mach number [-]; only 0 is supported.
     ncrit : float
@@ -80,11 +91,14 @@ class ViscousCase:
     height : float or None
         Height above the ground [m], or None for free air.
     max_iter : int
-        Largest number of Newton iterations.
+        Largest number of iterations per Newton solve [-].
     tol : float
-        Convergence limit of the largest absolute residual [-].
+        Positive limit on the largest absolute residual and the absolute
+        changes in Cl, Cd, Cm and both transition positions x/c [-].
+        The upper limit is :data:`ventorum.panel2d.viscous.MAX_TOL` (1e-3).
     wake_length : float
-        Wake length over the chord [-].
+        Wake length over the reference chord [-]. The warning limit
+        uses the section chord.
     n_wake : int
         Number of wake panels.
     stall_window : int
@@ -111,6 +125,15 @@ class ViscousCase:
     height_reference : {"pivot", "trailing_edge"}
         Reference point of ``height`` (default "pivot"); see
         :func:`ventorum.panel2d.viscous.solve_viscous`.
+    check_input : bool
+        True (default) corrects an isolated coordinate error near the
+        leading edge and permits a local sharp-edge bisection in free
+        air after an energy equation stall. False solves the section as
+        given. See :func:`ventorum.panel2d.viscous.solve_viscous`.
+    base_drag : bool
+        True adds the base drag of a blunt trailing edge to ``Cd`` and
+        ``Cd_pressure``; False (default) reports the uncorrected values.
+        See :func:`ventorum.panel2d.viscous.solve_viscous`.
     """
 
     coordinates: np.ndarray
@@ -132,6 +155,8 @@ class ViscousCase:
     chord_ref: float | None = None
     moment_ref: tuple | None = None
     height_reference: str = "pivot"
+    check_input: bool = True
+    base_drag: bool = False
 
 
 class ViscousBatchResult(list):
@@ -150,12 +175,12 @@ class ViscousBatchResult(list):
 
     @property
     def Cl(self) -> np.ndarray:
-        """Return the lift coefficients [-]."""
+        """Return the surface pressure lift coefficients [-]."""
         return self._arr("Cl")
 
     @property
     def Cd(self) -> np.ndarray:
-        """Return the Squire-Young drag coefficients [-]."""
+        """Return the Squire-Young drag coefficients (plus base drag when the case asks for it) [-]."""
         return self._arr("Cd")
 
     @property
@@ -165,7 +190,7 @@ class ViscousBatchResult(list):
 
     @property
     def Cd_pressure(self) -> np.ndarray:
-        """Return the pressure drag coefficients [-]."""
+        """Return the wall pressure drag coefficients (plus base drag when the case asks for it) [-]."""
         return self._arr("Cd_pressure")
 
     @property
@@ -199,13 +224,32 @@ class ViscousBatchResult(list):
         return self._arr("linear_solves", int)
 
     @property
+    def edge_retry(self) -> np.ndarray:
+        """Return True for each case whose result comes from the sharp-edge retry."""
+        return self._arr("edge_retry", bool)
+
+    @property
     def transition_positions(self) -> list:
         """Return the transition x/c pairs [-]."""
         return [r.transition_positions for r in self]
 
     @property
+    def transition_H_drop(self) -> list:
+        """Return the largest H drop per station at and after transition, upper and lower side [-]."""
+        return [r.transition_H_drop for r in self]
+
+    @property
+    def transition_ue_change(self) -> list:
+        """Return the largest ue/Vinf change per station at and after transition, upper and lower side [-]."""
+        return [r.transition_ue_change for r in self]
+
+    @property
     def separation_flags(self) -> list:
-        """Return the separation flag pairs."""
+        """Return the separation flag pairs.
+
+        Check ``converged`` for each case first. The flags of a failed
+        case have no meaning. See ``reason`` for the cause.
+        """
         return [r.separation_flags for r in self]
 
     @property
@@ -222,12 +266,18 @@ def _case(c) -> ViscousCase:
         out = ViscousCase(**c)
     else:
         out = ViscousCase(**{k: getattr(c, k) for k in ViscousCase.__dataclass_fields__ if hasattr(c, k)})
-    if abs(out.mach) > 1e-12:
+    vs._check_viscous_inputs(ncrit=out.ncrit, xtr=out.xtr, tol=out.tol, max_iter=out.max_iter)
+    cp.check_wake_inputs(out.n_wake, out.wake_length)
+    cp.check_flow_inputs(out.alpha, out.height)
+    if not np.isfinite(out.mach) or abs(out.mach) > 1e-12:
         raise ValueError(f"Only mach=0.0 is supported, got mach={out.mach}.")
     if not np.isfinite(out.Re) or out.Re <= 0.0:
         raise ValueError(f"Reynolds number must be positive, got {out.Re}.")
     if out.height_reference not in ("pivot", "trailing_edge"):
         raise ValueError(f"height_reference must be 'pivot' or 'trailing_edge', got {out.height_reference!r}.")
+    if not isinstance(out.check_input, (bool, np.bool_)):
+        raise TypeError(f"check_input must be True or False, got {out.check_input!r}.")
+    vs.check_base_drag(out.base_drag)
     _reference(out)
     _rules(out)
     return out
@@ -264,10 +314,13 @@ def _resolve(device, dtype):
         device = "cuda" if torch.cuda.is_available() else "cpu"
     device = torch.device(device)
     if dtype is None:
-        dtype = torch.float64
-    elif isinstance(dtype, str):
-        dtype = getattr(torch, dtype)
-    return device, dtype
+        return device, torch.float64
+    for names, scalar, precision in ((("float32", "float"), np.float32, torch.float32),
+                                     (("float64", "double"), np.float64, torch.float64)):
+        if (dtype is precision or dtype is scalar or (isinstance(dtype, str) and dtype in names)
+                or (isinstance(dtype, np.dtype) and dtype.type is scalar)):
+            return device, precision
+    raise InputError(f"dtype must be float32 or float64, got {dtype!r}.")
 
 
 def _seq_key(c: ViscousCase):
@@ -278,7 +331,7 @@ def _seq_key(c: ViscousCase):
     return (coords.tobytes(), coords.shape, float(c.Re), c.height, float(c.ncrit), xtr, float(c.wake_length),
             int(c.n_wake), int(c.max_iter), float(c.tol), int(c.stall_window), float(c.stall_factor),
             float(c.divergence_factor), int(c.work_budget), int(c.lm_trials), chord, moment, pivot,
-            c.height_reference, _reference_key(c))
+            c.height_reference, _reference_key(c), bool(c.check_input), bool(c.base_drag))
 
 
 def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=None) -> ViscousBatchResult:
@@ -294,8 +347,8 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
     device : str or torch.device, optional
         "cpu", "cuda" or "cuda:k". Default: CUDA when available, else the
         CPU.
-    dtype : torch.dtype or str, optional
-        torch.float64 (default) or torch.float32.
+    dtype : torch.dtype, numpy dtype or str, optional
+        float64 (default) or float32.
 
     Returns
     -------
@@ -304,15 +357,24 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
         input order. Each result holds its own arrays, also when two cases
         are the same. As in :func:`ventorum.panel2d.viscous.solve_viscous`,
         an angle that did not converge gives a UserWarning with its reason
-        (one per angle of a sequence).
+        (one per angle of a sequence). The same input check applies once
+        per sequence. A warning and each result reason report any smoothing.
+        A sequence with large changes in H or edge speed at transition
+        gives one TransitionResolutionWarning that lists its affected
+        angles. The fields ``transition_H_drop`` and
+        ``transition_ue_change`` of each result give the values.
     """
     if backend != "torch":
         raise ValueError(f"backend '{backend}' is not supported; solve_viscous_batch runs on 'torch'.")
+    dev, dt = _resolve(device, dtype)
     parsed = [_case(c) for c in cases]
     if not parsed:
         return ViscousBatchResult([])
-    dev, dt = _resolve(device, dtype)
     bk = {"xp": torch, "device": dev, "dtype": dt}
+    if dev.type == "cpu" and dt == torch.float64 and vii._FAST:
+        # On the CPU in float64 the batch runs on numpy arrays: the same code and the same arithmetic
+        # (compiled equations, LU solves of torch), without the overhead of small torch operations.
+        bk = {"xp": np, "device": None, "dtype": None}
     seqs: dict = {}
     for i, c in enumerate(parsed):
         seqs.setdefault(_seq_key(c), []).append(i)
@@ -320,32 +382,61 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
     for idx in seqs.values():
         c0 = parsed[idx[0]]
         up, dn = vs.sweep_order([parsed[i].alpha for i in idx])
-        body, chord, moment, pivot = _reference(c0)
+        original, chord, moment, pivot = _reference(c0)
+        reference = _stored_reference(c0)
+        body, input_note = vs._viscous_input(original, reference, check=c0.check_input)
+        if input_note is not None:
+            reference = vs.section_reference(original)
         kw = dict(ncrit=c0.ncrit, xtr=tuple(c0.xtr), height=c0.height, height_reference=c0.height_reference,
                   wake_length=c0.wake_length, n_wake=c0.n_wake, chord_ref=chord, moment_ref=moment, pivot=pivot,
-                  reference=_stored_reference(c0))
+                  reference=reference, base_drag=bool(c0.base_drag))
         plans.append({"idx": idx, "up": up, "dn": dn, "kw": kw, "body": body, "case": c0, "prev": None,
-                      "first": None, "rows": {}, "states": {}, "rules": _rules(c0), "cache": {}})
-    with blas_single_thread():
-        n_up = max(len(p["up"]) for p in plans)
-        for k in range(n_up):
-            _pass([(p, p["up"][k]) for p in plans if k < len(p["up"])], bk, upward=True)
-        for p in plans:
-            p["prev"] = p["first"]
-        n_dn = max(len(p["dn"]) for p in plans)
-        for k in range(n_dn):
-            _pass([(p, p["dn"][k]) for p in plans if k < len(p["dn"])], bk, upward=False)
-        for p in plans:
-            # Flagged angles: a warm start from the next angle closer to 0 deg without a sawtooth (sequential rule).
-            c = p["case"]
-            vs.restart_false_branches(p["rows"], p["states"], p["body"], c.Re, c.tol, c.max_iter, p["kw"], bk,
-                                      rules=p["rules"])
+                      "first": None, "rows": {}, "states": {}, "rules": _rules(c0),
+                      "cache": {"smoothed": input_note is not None, "refine_edge": c0.check_input and c0.height is None},
+                      "input_note": input_note})
+    ordered = plans
+    if bk["xp"] is np:
+        # A sensitive sequence needs the original LU thread count. Run
+        # it outside the pool limit, even when it shares a grid with
+        # ordinary sequences. Keep the original order for the reports.
+        plans = []
+        with blas_single_thread():
+            for p in ordered:
+                if p["case"].Re <= vii._FULL_LU_RE:
+                    p["rows"] = _cpu_sequence(p)
+                else:
+                    plans.append(p)
+    split = par._panel2d_plan(len(plans)) if bk["xp"] is np and len(plans) > 1 else None
+    if split is not None and split.source == "profile":
+        for p, rows in zip(plans, par._run_panel2d_cases(_cpu_sequence, plans, split)):
+            p["rows"] = rows
+    elif plans:
+        lu = par._panel2d_lu() if bk["xp"] is np else contextlib.nullcontext()
+        with lu, blas_single_thread():
+            n_up = max(len(p["up"]) for p in plans)
+            for k in range(n_up):
+                _pass([(p, p["up"][k]) for p in plans if k < len(p["up"])], bk, upward=True)
+            for p in plans:
+                p["prev"] = p["first"]
+            n_dn = max(len(p["dn"]) for p in plans)
+            for k in range(n_dn):
+                _pass([(p, p["dn"][k]) for p in plans if k < len(p["dn"])], bk, upward=False)
+            for p in plans:
+                # Flagged angles: a warm start from the next angle closer to 0 deg without a sawtooth (sequential rule).
+                c = p["case"]
+                vs.restart_false_branches(p["rows"], p["states"], p["body"], c.Re, c.tol, c.max_iter, p["kw"], bk,
+                                          rules=p["rules"])
     out = [None] * len(parsed)
-    for p in plans:
-        note = vs.warn_long_wake(p["case"].wake_length, "solve_viscous_batch")
+    for p in ordered:
+        c = p["case"]
+        length = vs._wake_in_chords(c.coordinates, p["kw"]["chord_ref"], c.wake_length)
+        note = vs.warn_long_wake(length, "solve_viscous_batch")
+        vs.add_note(p["rows"].values(), p["input_note"])
         vs.add_note(p["rows"].values(), note)
+        vs._warn_low_re(p["rows"].values(), c.Re, "solve_viscous_batch")
         vs.warn_wake_sawtooth(p["rows"].values(), "solve_viscous_batch")
         vs.warn_transition_rule(p["rows"].values(), "solve_viscous_batch")
+        vs._warn_transition_resolution(p["rows"].values(), "solve_viscous_batch")
         for a in dict.fromkeys(float(parsed[i].alpha) for i in p["idx"]):
             r = p["rows"][a]
             if not r["converged"]:
@@ -356,6 +447,24 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
             # A copy per case: two cases with the same sequence and angle must not share arrays.
             out[i] = vs.ViscousResult(**{f: copy.deepcopy(r[f]) for f in vs._FIELDS})
     return ViscousBatchResult(out)
+
+
+def _cpu_sequence(plan):
+    """Solve one sequence on the CPU. Release its states before the next sequence."""
+    c = plan["case"]
+    body, kw, rules = plan["body"], plan["kw"], plan["rules"]
+    rows, states, cache = {}, {}, plan["cache"].copy()
+    first = None
+    for leg in (plan["up"], plan["dn"]):
+        prev = first
+        for a in leg:
+            rows[a], state = vs._solve_angle(body, a, c.Re, prev, c.tol, c.max_iter, kw, rules, cache)
+            if rows[a]["converged"]:
+                prev = states[a] = state
+                if first is None:
+                    first = state
+    vs.restart_false_branches(rows, states, body, c.Re, c.tol, c.max_iter, kw, rules=rules)
+    return rows
 
 
 def _pass(items, bk, upward):
@@ -375,10 +484,14 @@ def _pass(items, bk, upward):
             continue
         try:
             setup = vs.prepare_case(plan["body"], alpha, c.Re, **plan["kw"])
+            start = vs.warm_state(setup, plan["prev"][0], plan["prev"][1])
         except cp.WakeGroundError as exc:
             plan["rows"][float(alpha)] = vs._failed_row(alpha, plan["body"], str(exc))
             continue
-        start = vs.warm_state(setup, plan["prev"][0], plan["prev"][1])
+        except vii.linalg_errors(bk["xp"]) as exc:
+            reason = f"singular: a linear system of the angle setup is singular ({exc}) before a solve at this angle"
+            plan["rows"][float(alpha)] = vs._failed_row(alpha, plan["body"], reason)
+            continue
         work.append((plan, alpha, setup, start))
     groups: dict = {}
     for w in work:

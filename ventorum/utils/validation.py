@@ -25,6 +25,7 @@ from ventorum.core.datatypes import (
     SolverSettings,
     TabulatedAirfoil,
     WingSection,
+    _reject_boolean_numbers,
 )
 from ventorum.core.errors import InputError
 
@@ -48,6 +49,12 @@ MIN_AREA_M2 = 1.0e-12
 MAX_S_REF_AREA_RATIO = 100.0
 #: Largest absolute value of an angle [rad].
 ANGLE_LIMIT_RAD = math.pi
+#: Margin from a vertical leading edge [rad]. tan(sweep_le) is singular there.
+SWEEP_MARGIN_RAD = 1.0e-6
+#: Limit [bytes] of one dense float64 influence matrix when the physical
+#: memory of the machine is not known (16 GiB). With a known memory, the
+#: limit is the physical memory: a larger matrix cannot be solved here.
+MAX_DENSE_MATRIX_BYTES = 16 * 1024**3
 #: Largest free-stream speed [m/s].
 SPEED_LIMIT_M_S = 1.0e4
 #: Smallest free-stream speed [m/s] accepted. A smaller speed makes the
@@ -57,6 +64,8 @@ MIN_SPEED_M_S = 0.1
 
 def _is_finite_number(value: object) -> bool:
     """Return True when *value* is a finite number."""
+    if isinstance(value, (bool, np.bool_, str, bytes)):
+        return False
     try:
         return math.isfinite(float(value))
     except (TypeError, ValueError):
@@ -65,6 +74,7 @@ def _is_finite_number(value: object) -> bool:
 
 def _finite_value(label: str, value: float) -> float:
     """Return ``float(value)``; raise ``InputError`` naming *label* when it is not finite."""
+    _reject_boolean_numbers(value, label)
     if not _is_finite_number(value):
         raise InputError(f"{label}: value={value!r} is not a finite number.")
     return float(value)
@@ -72,7 +82,7 @@ def _finite_value(label: str, value: float) -> float:
 
 def _check_length(label: str, value: float) -> float:
     """Return ``float(value)`` [m]; refuse non-finite and absurd lengths, naming *label*."""
-    number = _finite_value(label, value)
+    number = _finite_value(label + " [m]", value)
     if abs(number) > LENGTH_LIMIT_M:
         raise InputError(
             f"{label}: |value|={abs(number)!r} m is above the size limit {LENGTH_LIMIT_M:g} m."
@@ -82,7 +92,7 @@ def _check_length(label: str, value: float) -> float:
 
 def _check_angle(label: str, value: float) -> float:
     """Return ``float(value)`` [rad]; refuse non-finite and absurd angles, naming *label*."""
-    number = _finite_value(label, value)
+    number = _finite_value(label + " [rad]", value)
     if abs(number) > ANGLE_LIMIT_RAD:
         raise InputError(
             f"{label}: |value|={abs(number)!r} rad is above the size limit pi rad."
@@ -92,13 +102,14 @@ def _check_angle(label: str, value: float) -> float:
 
 def _check_int(label: str, value: int) -> int:
     """Return ``int(value)``; refuse ``bool`` and non-integers, naming *label*."""
-    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Integral):
         raise InputError(f"{label}: value={value!r} must be an integer (bool is refused).")
     return int(value)
 
 
 def _finite_table(label: str, value: object) -> np.ndarray:
     """Return *value* as a float array; refuse non-numbers and non-finite values, naming *label*."""
+    _reject_boolean_numbers(value, label)
     try:
         arr = np.asarray(value, dtype=float)
     except (TypeError, ValueError) as exc:
@@ -112,13 +123,74 @@ def _finite_table(label: str, value: object) -> np.ndarray:
     return arr
 
 
+def _check_boolean(label: str, value: object) -> None:
+    """Require a Python or numpy boolean, naming *label*."""
+    if not isinstance(value, (bool, np.bool_)):
+        raise InputError(f"{label}: value={value!r} must be a boolean (True or False).")
+
+
+def _check_mach_value(value: object) -> None:
+    """Check a stated Mach number [-], including one changed after construction."""
+    if value is None:
+        return
+    _finite_value("mach", value)
+    try:
+        valid = 0.0 <= value < 1.0
+    except TypeError:
+        valid = False
+    if not valid:
+        raise InputError(f"mach={value!r} must be a finite number with 0 <= mach < 1 (subsonic).")
+
+
+def _check_type(label: str, value: object, expected: type | tuple[type, ...]) -> None:
+    """Refuse an object of the wrong type, naming the public parameter."""
+    if not isinstance(value, expected):
+        raise InputError(f"{label} must have type {expected!r}; got {type(value).__name__}.")
+
+
+def _check_array(
+    label: str, value: object, shape: tuple[int | None, ...], *, finite: bool = True,
+) -> np.ndarray:
+    """Return numeric data with the required shape and named unit.
+
+    Computed circulation can be non-finite. The trust score must grade it.
+    """
+    if finite:
+        arr = _finite_table(label, value)
+    else:
+        _reject_boolean_numbers(value, label)
+        try:
+            arr = np.asarray(value, dtype=float)
+        except (TypeError, ValueError) as exc:
+            raise InputError(f"{label}: value is not a number array.") from exc
+    if arr.ndim != len(shape) or any(n is not None and n != s for n, s in zip(shape, arr.shape)):
+        raise InputError(f"{label} must have shape {shape}; got {arr.shape}.")
+    return arr
+
+
+def _check_positive_length(label: str, value: float, floor: float) -> None:
+    """Require a finite length [m] within the existing length limits."""
+    _check_length(label, value)
+    if value < floor:
+        raise InputError(f"{label}={value!r} m must be >= {floor:g} m.")
+
+
+def _check_reference_values(S_ref: float, b_ref: float, c_ref: float) -> None:
+    """Check an area [m^2] and the reference lengths [m] before loads."""
+    _finite_value("S_ref [m^2]", S_ref)
+    if S_ref < MIN_AREA_M2:
+        raise InputError(f"S_ref={S_ref!r} m^2 must be >= {MIN_AREA_M2:g} m^2.")
+    _check_positive_length("b_ref", b_ref, MIN_SPAN_M)
+    _check_positive_length("c_ref", c_ref, MIN_CHORD_M)
+
+
 def validate_airfoil(airfoil: object, label: str) -> None:
     """Check the values of a section airfoil model.
 
     Parameters
     ----------
     airfoil : LinearAirfoil or TabulatedAirfoil
-        Airfoil model of a section. Other types are not checked here.
+        Airfoil model of a section.
     label : str
         Text that names the section in the error message.
 
@@ -128,12 +200,14 @@ def validate_airfoil(airfoil: object, label: str) -> None:
         If a value is not finite, if the lift-curve slope ``a0``
         [1/rad] of a linear airfoil is not positive, or if a profile drag
         coefficient (``Cd0`` of a linear airfoil, a value of ``Cd_data``
-        of a tabulated airfoil) is negative. A negative profile drag has
+        of a tabulated airfoil) is negative, or if a tabulated airfoil has
+        fewer than two distinct angles [rad]. A negative profile drag has
         no physical meaning: it gives a negative total drag and a thrust
         from the viscous layer. The finite-difference check of the
         gradients (``check_gradients``) steps ``Cd0`` one-sided (forward)
         near 0, so it never makes a negative value.
     """
+    _check_type(label + ": airfoil", airfoil, (LinearAirfoil, TabulatedAirfoil))
     if isinstance(airfoil, LinearAirfoil):
         tag = f"{label}: linear airfoil {airfoil.name!r}"
         for name in ("a0", "alpha_L0", "Cd0", "Cm0"):
@@ -145,22 +219,39 @@ def validate_airfoil(airfoil: object, label: str) -> None:
                 f"{tag}: Cd0={airfoil.Cd0!r} must be >= 0 (a negative profile drag is not physical)."
             )
     elif isinstance(airfoil, TabulatedAirfoil):
-        tag = f"{label}: tabulated airfoil {airfoil.name!r}"
-        for name in ("alpha", "Cl_data", "Cd_data", "Cm_data", "Cl_circulation_data"):
-            value = getattr(airfoil, name)
-            if value is not None:
-                arr = _finite_table(f"{tag}: {name}", value)
-                if name == "Cd_data" and np.any(arr < 0.0):
-                    neg = np.ravel(arr)[np.ravel(arr) < 0.0]
-                    raise InputError(
-                        f"{tag}: Cd_data: {neg.size} value(s) are negative (first: {float(neg[0])!r}); "
-                        "a negative profile drag is not physical."
-                    )
+        _validate_polar_data(airfoil, label, min_points=2)
+
+
+def _validate_polar_data(airfoil: TabulatedAirfoil, label: str, *, min_points: int = 1) -> None:
+    """Check source polar values; section interpolation needs two angles [rad]."""
+    tag = f"{label}: tabulated airfoil {airfoil.name!r}"
+    _reject_boolean_numbers(airfoil.Re, f"{tag}: Re")
+    alpha = _check_array(f"{tag}: alpha [rad]", airfoil.alpha, (None,))
+    if np.unique(alpha).size < min_points:
+        raise InputError(f"{tag}: alpha [rad] needs at least {min_points} distinct data points.")
+    for name in ("alpha", "Cl_data", "Cd_data", "Cm_data", "Cl_circulation_data"):
+        value = getattr(airfoil, name)
+        if value is None and name in ("Cl_data", "Cd_data"):
+            raise InputError(f"{tag}: {name} [-] is required.")
+        if value is not None:
+            arr = _finite_table(f"{tag}: {name}", value)
+            # A scalar moment is an existing supported input.
+            if not (name == "Cm_data" and arr.ndim == 0):
+                unit = "rad" if name == "alpha" else "-"
+                _check_array(f"{tag}: {name} [{unit}]", value, (alpha.size,))
+            if name == "Cd_data" and np.any(arr < 0.0):
+                neg = np.ravel(arr)[np.ravel(arr) < 0.0]
+                raise InputError(
+                    f"{tag}: Cd_data: {neg.size} value(s) are negative (first: {float(neg[0])!r}); "
+                    "a negative profile drag is not physical."
+                )
 
 
 def validate_section(sec: WingSection, idx: int, surface_name: str) -> None:
     """Check a single :class:`WingSection` for obvious errors."""
     tag = f"[{surface_name}] Section {idx}"
+    _check_type(tag, sec, WingSection)
+    validate_airfoil(sec.airfoil, tag)
     _finite_value(f"{tag}: y_frac", sec.y_frac)
     if not (0.0 <= sec.y_frac <= 1.0):
         raise InputError(
@@ -189,26 +280,77 @@ def validate_section(sec: WingSection, idx: int, surface_name: str) -> None:
                 f"[{surface_name}] Section {idx}: tabulated airfoil "
                 f"'{sec.airfoil.name}' has mismatched array lengths."
             )
-    validate_airfoil(sec.airfoil, tag)
+
+
+def _validate_mesh_surface(surf: LiftingSurface) -> None:
+    """Check geometry needed for a finite, positive mesh.
+
+    Geometry builders also serve small metadata and unsteady meshes.
+    Solver panel minima and section-height conventions do not apply here.
+    """
+    _check_type("surface", surf, LiftingSurface)
+    tag = f"[{surf.name}]"
+    _finite_value(f"{tag} semi_span [m]", surf.semi_span)
+    if surf.semi_span <= 0.0:
+        raise InputError(f"{tag} semi_span [m] must be > 0.")
+    _check_array(f"{tag} position [m]", surf.position, (3,))
+    for name in ("incidence", "sweep_le", "dihedral"):
+        _finite_value(f"{tag} {name} [rad]", getattr(surf, name))
+    _check_sweep(surf)
+    if len(surf.sections) < 2:
+        raise InputError(f"{tag} sections must contain root and tip.")
+    for idx, sec in enumerate(surf.sections):
+        _check_type(f"{tag} section {idx}", sec, WingSection)
+        _finite_value(f"{tag} section {idx} y_frac [-]", sec.y_frac)
+        _finite_value(f"{tag} section {idx} chord [m]", sec.chord)
+        if sec.chord <= 0.0:
+            raise InputError(f"{tag} section {idx} chord [m] must be > 0.")
+        _finite_value(f"{tag} section {idx} twist [rad]", sec.twist)
+        for name in ("x_le", "z_le"):
+            if getattr(sec, name) is not None:
+                _finite_value(f"{tag} section {idx} {name} [m]", getattr(sec, name))
+    fracs = np.array([sec.y_frac for sec in surf.sections])
+    if fracs[0] != 0.0 or fracs[-1] != 1.0 or not np.all(np.diff(fracs) > 0.0):
+        raise InputError(f"{tag} section y_frac [-] must increase from 0 to 1.")
+    if surf.n_panels is not None:
+        _check_int(f"{tag} n_panels", surf.n_panels)
+        if surf.n_panels < 1:
+            raise InputError(f"{tag} n_panels must be > 0.")
 
 
 def validate_surface(surf: LiftingSurface) -> None:
     """Check a :class:`LiftingSurface` for completeness and consistency."""
+    _check_type("surface", surf, LiftingSurface)
+    for name in ("is_symmetric", "mirror_y"):
+        _check_boolean(f"[{surf.name}] {name}", getattr(surf, name))
+    for control in surf.controls:
+        tag = f"[{surf.name}] control {control.name!r}"
+        _check_boolean(f"{tag}: symmetric", control.symmetric)
+        for name in ("eta_start", "eta_end", "hinge_x_c", "deflection"):
+            unit = "rad" if name == "deflection" else "-"
+            _finite_value(f"{tag}: {name} [{unit}]", getattr(control, name))
+    if surf.node_displacements is not None:
+        for name in ("le", "te", "eta"):
+            _reject_boolean_numbers(
+                getattr(surf.node_displacements, name), f"[{surf.name}] node_displacements.{name}"
+            )
     _check_length(f"[{surf.name}] semi_span", surf.semi_span)
     if surf.semi_span < MIN_SPAN_M:
         raise InputError(
             f"[{surf.name}] semi_span={surf.semi_span} m must be >= {MIN_SPAN_M:g} m."
         )
+    _reject_boolean_numbers(surf.position, f"[{surf.name}] position")
     try:
-        position = np.asarray(surf.position, dtype=float)
+        position = np.asarray(surf.position, dtype=float).reshape(3)
     except (TypeError, ValueError) as exc:
         raise InputError(
-            f"[{surf.name}] position={surf.position!r} is not a number array."
+            f"[{surf.name}] position={surf.position!r} must be 3 finite numbers [m]."
         ) from exc
     for k, comp in enumerate(np.ravel(position)):
         _check_length(f"[{surf.name}] position[{k}]", float(comp))
     _check_angle(f"[{surf.name}] incidence", surf.incidence)
     _check_angle(f"[{surf.name}] sweep_le", surf.sweep_le)
+    _check_sweep(surf)
     _check_angle(f"[{surf.name}] dihedral", surf.dihedral)
     if len(surf.sections) < 2:
         raise InputError(
@@ -259,6 +401,7 @@ def validate_surface(surf: LiftingSurface) -> None:
         if surf.n_panels < 4:
             raise InputError(f"[{surf.name}] n_panels={surf.n_panels} must be an integer >= 4.")
     if surf.spacing is not None:
+        _check_type(f"[{surf.name}] spacing", surf.spacing, str)
         valid_spacings = (
             "auto", "cosine", "full-cosine", "full_cosine", "both",
             "half-cosine", "half_cosine", "tip", "tip-clustered",
@@ -297,6 +440,7 @@ def validate_aircraft(ac: Aircraft) -> None:
     factor ``MAX_S_REF_AREA_RATIO`` (100) of the total unprojected planform
     area of the surfaces, in both directions.
     """
+    _check_type("geometry (Aircraft)", ac, Aircraft)
     if not ac.surfaces:
         raise InputError("Aircraft must have at least one LiftingSurface.")
     for surf in ac.surfaces:
@@ -307,7 +451,9 @@ def validate_aircraft(ac: Aircraft) -> None:
                              ("c_ref", MIN_CHORD_M, "m")):
         value = getattr(ac, key)
         if value is not None:
-            _finite_value(f"Aircraft '{ac.name}': {key}", value)
+            _finite_value(f"Aircraft '{ac.name}': {key} [{unit}]", value)
+            if key in ("b_ref", "c_ref"):
+                _check_length(f"Aircraft '{ac.name}': {key}", value)
             if value < floor:
                 raise InputError(
                     f"Aircraft '{ac.name}': {key}={value} {unit} must be >= {floor:g} {unit}."
@@ -322,6 +468,7 @@ def validate_aircraft(ac: Aircraft) -> None:
                 "directions: the coefficients scale with 1/S_ref. Check the unit of S_ref (m^2)."
             )
     if ac.ref_point is not None:
+        _reject_boolean_numbers(ac.ref_point, f"Aircraft '{ac.name}': ref_point")
         try:
             ref = np.asarray(ac.ref_point, dtype=float).reshape(3)
         except (TypeError, ValueError) as exc:
@@ -358,7 +505,8 @@ def check_flight_condition_values(fc: FlightCondition) -> None:
     ventorum.core.errors.ValidityError
         A stated Mach number at or above ``MACH_LIMIT_REFUSED`` (0.7).
     """
-    _finite_value("V_inf", fc.V_inf)
+    _check_type("condition", fc, FlightCondition)
+    _finite_value("V_inf [m/s]", fc.V_inf)
     if fc.V_inf < MIN_SPEED_M_S:
         raise InputError(f"V_inf={fc.V_inf} m/s must be >= {MIN_SPEED_M_S:g} m/s.")
     if fc.V_inf > SPEED_LIMIT_M_S:
@@ -371,11 +519,13 @@ def check_flight_condition_values(fc: FlightCondition) -> None:
     for rate in ("p", "q", "r"):
         value = getattr(fc, rate, None)
         if value is not None:
-            _finite_value(rate, value)
-    _finite_value("rho", fc.rho)
+            _finite_value(rate + " [rad/s]", value)
+    _finite_value("rho [kg/m^3]", fc.rho)
     if fc.rho <= 0:
-        raise InputError(f"rho={fc.rho} must be > 0.")
+        raise InputError(f"rho={fc.rho} kg/m^3 must be > 0.")
     if fc.h is not None:
+        _finite_value("h [m]", fc.h)
+        _reject_boolean_numbers(fc.h, "h")
         if not _is_finite_number(fc.h):
             raise InputError(f"Height h={fc.h} is not a finite number.")
         if fc.h <= 0:
@@ -384,6 +534,7 @@ def check_flight_condition_values(fc: FlightCondition) -> None:
             raise InputError(
                 f"Height h={fc.h} m is above the size limit {LENGTH_LIMIT_M:g} m."
             )
+    _check_mach_value(fc.mach)
     from ventorum.core.trust import check_mach_scope
     check_mach_scope(fc)
 
@@ -484,23 +635,99 @@ def validate_flight_condition(fc: FlightCondition) -> None:
         warnings.warn(mismatch, RuntimeWarning, stacklevel=3)
 
 
+def _check_sweep(surf: LiftingSurface) -> None:
+    """Refuse leading-edge sweep within SWEEP_MARGIN_RAD of pi/2 [rad]."""
+    if abs(surf.sweep_le) >= math.pi / 2 - SWEEP_MARGIN_RAD:
+        raise InputError(f"[{surf.name}] sweep_le must satisfy |sweep_le| < "
+                         f"pi/2 - {SWEEP_MARGIN_RAD:g} rad.")
+
+
+def _dense_matrix_limit() -> int:
+    """Return the limit [bytes] of one dense float64 influence matrix.
+
+    The limit is the physical memory of the machine, or
+    MAX_DENSE_MATRIX_BYTES when the memory is not known.
+    """
+    try:
+        from ventorum.hardware.detector import _get_total_ram_gb
+
+        ram_gb = float(_get_total_ram_gb())
+    except Exception:
+        ram_gb = 0.0
+    return int(ram_gb * 1024**3) if math.isfinite(ram_gb) and ram_gb > 0.0 else MAX_DENSE_MATRIX_BYTES
+
+
+def _check_dense_matrix_size(n_panels: int) -> None:
+    """Refuse a float64 influence matrix larger than the physical memory."""
+    memory = 8 * int(n_panels)**2
+    limit = _dense_matrix_limit()
+    if memory > limit:
+        raise InputError(f"{n_panels} panels need {memory} bytes for one dense float64 matrix; "
+                         f"the limit is {limit} bytes (the physical memory of this machine).")
+
+
+def _check_fourier_size(n_terms: int) -> None:
+    """Check the float64 quadrature work matrices and sine tables before set-up."""
+    n = int(n_terms)
+    q = 8 * n
+    # Gauss-Legendre companion matrix and two eigenvalue work matrices. The
+    # Fourier basis has sine tables at the quadrature and collocation points.
+    memory = 8 * (3 * q**2 + q * n + n**2)
+    limit = _dense_matrix_limit()
+    if memory > limit:
+        raise InputError(f"Fourier set-up with n_panels={n} needs {memory} bytes for quadrature "
+                         f"and sine tables. The limit is {limit} bytes (the physical memory of this machine).")
+
+
 def validate_solver_settings(ss: SolverSettings) -> None:
-    """Check :class:`SolverSettings` values."""
-    from ventorum.solvers.factory import VALID_SOLVER_NAMES as valid_solvers
+    """Check :class:`SolverSettings` values.
+
+    Each solver checks the matrix size after it resolves the surface
+    counts. The settings alone can give an unused default panel count.
+    """
+    _validate_solver_settings(ss)
+
+
+def _validate_solver_settings(ss: SolverSettings, *, panel_surfaces: Sequence[LiftingSurface] | None = None,
+                              direct_fourier: bool = False) -> None:
+    """Apply the shared checks to settings or to a direct panel or Fourier call."""
+    _check_type("settings", ss, SolverSettings)
+    for name in ("use_symmetry", "proportional_panels", "panel_estimate_mesh_error",
+                 "panel_scale_root_thickness", "panel_cache", "report_condition"):
+        _check_boolean(name, getattr(ss, name))
+    from ventorum.solvers.factory import VALID_SOLVER_NAMES as valid_solvers, resolve_solver_type
     if str(ss.solver_type).lower() not in valid_solvers:
         raise InputError(
             f"solver_type='{ss.solver_type}' must be one of {valid_solvers}."
         )
+    # The direct panel solver accepts a single spanwise strip. The lattice
+    # minimum still applies at the common analysis entry point.
+    direct_panel = panel_surfaces is not None
+    solver = resolve_solver_type(ss.solver_type)
+    if direct_panel:
+        solver = "panel3d"
+    elif direct_fourier:
+        solver = "fourier"
+    minimum = 1 if direct_panel else 4
     if ss.n_panels is None:
-        raise InputError("n_panels=None is not valid; give an integer >= 4.")
-    ss.n_panels = _check_int("n_panels", ss.n_panels)
-    if ss.n_panels < 4:
-        raise InputError(f"n_panels={ss.n_panels} must be >= 4.")
+        if panel_surfaces is None or any(s.n_panels is None for s in panel_surfaces):
+            raise InputError(f"n_panels=None is not valid; give an integer >= {minimum}.")
+    else:
+        ss.n_panels = _check_int("n_panels", ss.n_panels)
+        if ss.n_panels < minimum:
+            raise InputError(f"n_panels={ss.n_panels} must be >= {minimum}.")
+    ss.max_iterations = _check_int("max_iterations", ss.max_iterations)
+    if ss.max_iterations < 1:
+        raise InputError(f"max_iterations={ss.max_iterations} must be a positive integer.")
+    _reject_boolean_numbers(ss.panel_wake_length, "panel_wake_length")
     n_chord = getattr(ss, "n_chord", None)
     if n_chord is not None:
         ss.n_chord = _check_int("n_chord", n_chord)
         if ss.n_chord < 1:
             raise InputError(f"n_chord={ss.n_chord} must be a positive integer or None (automatic).")
+    if solver == "panel3d":
+        if ss.n_chord is not None and ss.n_chord < 2:
+            raise InputError(f"n_chord={ss.n_chord} must be >= 2 for the 3D panel method.")
     min_panels = getattr(ss, "min_panels", None)
     if min_panels is not None:
         ss.min_panels = _check_int("min_panels", min_panels)
@@ -516,11 +743,15 @@ def validate_solver_settings(ss: SolverSettings) -> None:
         "root", "root-cosine", "root_cosine", "root-clustered",
         "uniform", "power", "stretched",
     )
-    if not isinstance(ss.spacing, str):
+    spacing = ss.spacing
+    if spacing is None and direct_panel and all(s.spacing is not None for s in panel_surfaces):
+        # A direct call can specify the spacing on each surface.
+        spacing = "auto"
+    if not isinstance(spacing, str):
         raise InputError(
             f"spacing={ss.spacing!r} is invalid; give a string, for example 'auto' or 'cosine'."
         )
-    if ss.spacing.lower() not in valid_spacings:
+    if spacing.lower() not in valid_spacings:
         raise InputError(
             f"spacing='{ss.spacing}' is invalid. Options: 'auto', 'cosine', 'half-cosine', 'root', 'uniform', 'power'."
         )
@@ -558,3 +789,49 @@ def validate_fourier_applicability(ac: Aircraft) -> None:
             f"(dihedral={np.degrees(surf.dihedral):.1f}°). "
             "Use 'vlm' instead."
         )
+
+
+def check_symmetric_root_on_plane(surf) -> None:
+    """Refuse a symmetric surface whose root is not on the plane y = 0.
+
+    A symmetric surface is mirrored about y = 0, so its root must lie on
+    that plane (the rule of the vortex lattice). The root position is
+    ``surf.position[1]`` [m].
+
+    Raises
+    ------
+    ValueError
+        If ``surf.is_symmetric`` is True and the root is off the plane.
+    """
+    if not getattr(surf, "is_symmetric", False):
+        return
+    y_root = float(np.asarray(surf.position, dtype=float).reshape(3)[1])
+    if abs(y_root) > 1e-9 * max(1.0, float(surf.semi_span)):
+        raise ValueError(
+            f"[{surf.name}] is symmetric, but its root is at y = {y_root:.4g} m, not on the plane "
+            "y = 0. A symmetric surface is mirrored about y = 0 and must start there. For a surface "
+            "off the plane (for example twin fins), set is_symmetric=False and add surf.mirrored() "
+            "to the aircraft as the left copy."
+        )
+
+
+def validate_iteration_settings(ss: SolverSettings) -> None:
+    """Check the iteration fields of *ss* that every solver uses.
+
+    ``max_iterations`` must be a positive integer and ``tolerance`` a
+    finite number > 0. The mesh fields are not checked here (the 3D panel
+    method has its own mesh rules).
+
+    Raises
+    ------
+    InputError
+        If a field is not valid; the message names the field.
+    """
+    _check_int("max_iterations", ss.max_iterations)
+    if ss.max_iterations < 1:
+        raise InputError(f"max_iterations={ss.max_iterations} must be a positive integer.")
+    if ss.tolerance is None:
+        raise InputError("tolerance=None is not valid; give a finite number > 0.")
+    _finite_value("tolerance", ss.tolerance)
+    if ss.tolerance <= 0:
+        raise InputError(f"tolerance={ss.tolerance} must be > 0.")

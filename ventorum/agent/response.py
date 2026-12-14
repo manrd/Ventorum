@@ -113,6 +113,7 @@ def trust_payload(trust: TrustScore | None) -> dict[str, Any]:
     return {
         "score": rnd(trust.score, 4),
         "rating": trust.rating,
+        "drag_rating": getattr(trust, "drag_rating", trust.rating),
         "warnings": list(trust.warnings),
         "recommendations": list(trust.recommendations),
         "factors": {k: rnd(v, 4) for k, v in trust.factors.items()},
@@ -254,7 +255,7 @@ def compact_trust(trust: TrustScore | dict[str, Any] | None,
     Returns
     -------
     dict
-        ``score``, ``rating``, ``warnings`` (full texts, deduplicated, at
+        ``score``, ``rating``, ``drag_rating``, ``warnings`` (full texts, deduplicated, at
         most *cap*) and ``warnings_not_shown``; or ``available`` false when
         there is no trust assessment.
     """
@@ -262,12 +263,14 @@ def compact_trust(trust: TrustScore | dict[str, Any] | None,
         if "rating" not in trust:
             return dict(trust)
         score, rating, warns = trust.get("score"), trust["rating"], trust.get("warnings", [])
+        drag_rating = trust.get("drag_rating", rating)
     elif trust is None:
         return {"available": False, "note": "The solver gave no trust assessment."}
     else:
         score, rating, warns = trust.score, trust.rating, trust.warnings
+        drag_rating = getattr(trust, "drag_rating", rating)
     warns = list(dict.fromkeys(warns))
-    return {"score": rnd(score, 4), "rating": rating, "warnings": warns[:cap],
+    return {"score": rnd(score, 4), "rating": rating, "drag_rating": drag_rating, "warnings": warns[:cap],
             "warnings_not_shown": max(0, len(warns) - cap)}
 
 
@@ -330,7 +333,11 @@ def geometry_payload(ac: Aircraft) -> dict[str, Any]:
 
 
 def sectional_payload(res: SolverResult) -> dict[str, Any]:
-    """Peak sectional values over all surfaces."""
+    """Return the signed peaks of sectional Cl and effective angle [deg] by magnitude.
+
+    ``surface`` and ``y_m`` [m] locate the strip of the peak sectional Cl; the
+    peak effective angle can belong to another strip.
+    """
     best: dict[str, Any] = {"peak_sectional_Cl": None, "surface": None, "y_m": None,
                             "max_alpha_eff_deg": None}
     peak = -1.0
@@ -342,8 +349,10 @@ def sectional_payload(res: SolverResult) -> dict[str, Any]:
                 peak = abs(float(sw.Cl[i]))
                 best.update(peak_sectional_Cl=rnd(sw.Cl[i], 4), surface=sw.surface_name, y_m=rnd(sw.y[i], 4))
         if len(sw.alpha_eff):
-            v = float(np.degrees(np.max(sw.alpha_eff)))
-            max_ae = v if max_ae is None else max(max_ae, v)
+            i = int(np.argmax(np.abs(sw.alpha_eff)))
+            v = float(np.degrees(sw.alpha_eff[i]))
+            if max_ae is None or abs(v) > abs(max_ae):
+                max_ae = v
     best["max_alpha_eff_deg"] = rnd(max_ae, 3)
     best["note"] = ("Sectional values from the solver strips. The linear airfoil model has no stall; "
                     "compare peak_sectional_Cl with the real airfoil Cl_max.")
@@ -410,8 +419,21 @@ def spanwise_payload(res: SolverResult) -> list[dict[str, Any]]:
 
 def condition_payload(c: dict[str, Any]) -> dict[str, Any]:
     """Return the flight condition that the tool used."""
+    from ventorum.agent.schemas import _ACTIVE_TOOL, _UNSTEADY_CONDITION_SCHEMA, AGENT_TOOL_DEFINITIONS
+
+    mach = c.get("mach")
+    # The unsteady tools accept a stated Mach number for the validity
+    # check only. The steady solvers refuse unsupported corrections.
+    active = _ACTIVE_TOOL.get()
+    unsteady = any(
+        tool["name"] == active
+        and tool["parameters"]["properties"].get("flight_condition") is _UNSTEADY_CONDITION_SCHEMA
+        for tool in AGENT_TOOL_DEFINITIONS
+    )
     return {
         "V_inf_m_s": rnd(c["V_inf_m_s"], 4),
+        "mach": mach,
+        "compressibility_correction_active": mach is not None and mach > 0.0 and not unsteady,
         "alpha_deg": rnd(c.get("alpha_deg"), 4),
         "beta_deg": rnd(c["beta_deg"], 4),
         "rho_kg_m3": rnd(c["rho_kg_m3"], 5),
@@ -436,17 +458,31 @@ def settings_payload(s: Any, res: SolverResult | None = None) -> dict[str, Any]:
     ``n_panels`` (spanwise strips per semi-span, the meaning of the
     surface key ``n_panels``) and ``n_strips`` (spanwise strips of the
     surface in the lattice, both halves of a symmetric surface).
+
+    ``spacing`` is the spanwise spacing of the settings. The Fourier
+    solver has no spanwise panels. If it gets a spacing other than
+    ``"auto"``, ``spacing_note`` says that the solver ignored it.
+
+    For the linear and nonlinear lifting lines, ``section_point`` gives
+    the section rule that the solver used (``"weissinger"`` by default).
     """
+    spacing = getattr(s, "spacing", None) or "auto"
     out = {
         "solver_requested": s.solver_type,
         "n_panels": int(s.n_panels),
         "n_chord": s.n_chord if s.n_chord is not None else "auto",
+        "spacing": spacing,
         "wake_alignment": s.wake_alignment,
         "report_condition": bool(getattr(s, "report_condition", False)),
     }
+    if getattr(s, "fixed_control_points", False):
+        # Echo the rule that the lattice used: a one-row lattice keeps the shift.
+        lattice = None if res is None else (getattr(res, "details", None) or {}).get("lattice")
+        out["fixed_control_points"] = bool(getattr(lattice, "fixed_control_points", True))
     device, precision = result_device_precision(res)
     out["device"] = device
     out["precision"] = precision
+    lat = None
     if res is not None:
         target = res
         if not hasattr(target, "details") and hasattr(target, "solver_result"):
@@ -460,6 +496,18 @@ def settings_payload(s: Any, res: SolverResult | None = None) -> dict[str, Any]:
         mesh = surface_mesh_payload(lat)
         if mesh:
             out["surface_mesh"] = mesh
+    solver = str(out.get("solver_used", s.solver_type)).lower()
+    if solver in ("linear", "nonlinear"):
+        # Echo the section rule of the numerical lifting line. The solved
+        # lattice records the rule. Without a lattice, use the settings.
+        from ventorum.solvers.linear import _section_point
+
+        cache = getattr(lat, "geom_cache", None)
+        rule = cache.get("llt_section_point") if isinstance(cache, dict) else None
+        out["section_point"] = rule if rule is not None else _section_point(s)
+    if solver == "fourier" and str(spacing).lower() != "auto":
+        out["spacing_note"] = (f"The Fourier solver has no spanwise panels. It ignored the spacing "
+                               f"{spacing!r}.")
     return out
 
 

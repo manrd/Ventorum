@@ -35,29 +35,41 @@ def counter(monkeypatch):
     """Count ring-pair kernel evaluations and LU work of the CPU solvers."""
     old_dev = gpu.get_device()
     gpu.set_device("cpu")
-    box = {"work": 0.0}
+    box = {"work": 0.0, "depth": 0}
+
+    # Count only the outermost kernel call: a ring kernel may call another
+    # counted kernel (for example the fused sum calls ring_velocity, which
+    # calls segment_velocity on the numpy backend).
+    def counted(fn, work):
+        def wrapped(*args, **kwargs):
+            if box["depth"] == 0:
+                box["work"] += work(*args)
+            box["depth"] += 1
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                box["depth"] -= 1
+        return wrapped
 
     def ring_counted(fn, corner_arg):
-        def wrapped(P, *args, **kwargs):
-            corners = args[corner_arg]
-            box["work"] += np.asarray(P).reshape(-1, 3).shape[0] * np.asarray(corners).reshape(-1, 4, 3).shape[0]
-            return fn(P, *args, **kwargs)
-        return wrapped
+        return counted(fn, lambda P, *args: (np.asarray(P).reshape(-1, 3).shape[0]
+                                             * np.asarray(args[corner_arg]).reshape(-1, 4, 3).shape[0]))
 
     def segment_counted(fn):
-        def wrapped(P, A, B, *args, **kwargs):
-            box["work"] += np.asarray(P).reshape(-1, 3).shape[0] * np.asarray(A).reshape(-1, 3).shape[0] / 4.0
-            return fn(P, A, B, *args, **kwargs)
-        return wrapped
+        return counted(fn, lambda P, A, *args: (np.asarray(P).reshape(-1, 3).shape[0]
+                                                * np.asarray(A).reshape(-1, 3).shape[0] / 4.0))
 
     rni = ring_counted(vortex_ring_mod.ring_normal_influence, 1)
     rv = ring_counted(vortex_ring_mod.ring_velocity, 0)
+    rvs = ring_counted(vortex_ring_mod._ring_velocity_sum, 0)
     sv = segment_counted(vortex_mod.segment_velocity)
     for mod in (vortex_ring_mod, harmonic_mod, timedomain_mod, rings_mod, tail_mod):
         if hasattr(mod, "ring_normal_influence"):
             monkeypatch.setattr(mod, "ring_normal_influence", rni)
         if hasattr(mod, "ring_velocity"):
             monkeypatch.setattr(mod, "ring_velocity", rv)
+        if hasattr(mod, "_ring_velocity_sum"):
+            monkeypatch.setattr(mod, "_ring_velocity_sum", rvs)
         if hasattr(mod, "segment_velocity"):
             monkeypatch.setattr(mod, "segment_velocity", sv)
     lu_factor, solve = sl.lu_factor, sl.solve
@@ -138,3 +150,41 @@ def test_indicial_and_free_flight_estimates_cover_the_counted_work(counter, h_gr
     vt.free_flight(ac, cond, _SETT, mass=80.0, inertia=np.diag([16.0, 24.0, 36.0]), dofs=("z", "pitch"), n_steps=15)
     est = 20 * _time_march_work(ac, _SETT, cond, n_steps=15, t_end_s=None, dt_s=None)
     assert counter["work"] <= est
+
+
+@pytest.mark.parametrize("kernel", ["auto", "numpy"])
+@pytest.mark.parametrize("n_chord", [4, 8])
+@pytest.mark.parametrize("h_ground", [None, 0.5])
+@pytest.mark.parametrize("with_flap", [False, True])
+def test_harmonic_estimate_covers_a_short_wake(counter, monkeypatch, h_ground, with_flap, n_chord, kernel):
+    """With one wake row the fixed bound and mean-state work dominates; the estimate still covers it.
+
+    Regression: in ground effect the image work grows with n_bound^2 times
+    the chordwise count. The estimate was up to 10 % low with 8 chordwise
+    panels, and with the numpy kernels (VENTORUM_KERNEL=numpy) also with 4.
+    """
+    monkeypatch.setattr(vortex_mod, "_kernel_backend", vortex_mod._kernel_backend)
+    vortex_mod.set_kernel_backend(kernel)
+    sett = vt.SolverSettings(n_panels=4, n_chord=n_chord, chord_spacing="cosine")
+    ac = _aircraft(with_flap)
+    cond = vt.FlightCondition(V_inf=25.0, alpha=math.radians(4.0), h=h_ground)
+    controls = ("flap",) if with_flap else ()
+    counter["work"] = 0.0
+    vt.dynamic_derivatives(ac, cond, sett, k=[0.1], wake_chords=0.1, controls=controls)
+    est = _harmonic_work(ac, sett, cond, n_k=1, wake_chords=0.1, n_controls=len(controls))
+    assert counter["work"] <= est <= 4.0 * counter["work"], (est, counter["work"])
+
+
+@pytest.mark.parametrize("h_ground", [None, 0.5])
+@pytest.mark.parametrize("with_flap", [False, True])
+def test_free_flight_steady_start_estimate_covers_one_step(counter, h_ground, with_flap):
+    """A steady start with one step and one sub-iteration stays within the free-flight estimate."""
+    ac = _aircraft(with_flap)
+    cond = vt.FlightCondition(V_inf=25.0, alpha=math.radians(4.0), h=h_ground)
+    kw = {"controls": {"flap": lambda t: 0.02 * math.sin(20.0 * t)}} if with_flap else {}
+    counter["work"] = 0.0
+    vt.free_flight(ac, cond, _SETT, mass=250.0, inertia=np.diag([50.0, 75.0, 100.0]), dofs=("z", "pitch"),
+                   n_steps=1, max_subiterations=1, initial_wake="steady", initial_wake_length=2.0, **kw)
+    est = _time_march_work(ac, _SETT, cond, n_steps=1, t_end_s=None, dt_s=None,
+                           initial_wake="steady", initial_wake_length_m=2.0)
+    assert counter["work"] <= est, (est, counter["work"])

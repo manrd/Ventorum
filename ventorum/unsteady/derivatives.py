@@ -39,7 +39,9 @@ are:
   for this model limit).
 * ``C_alpha_dot(k) = Im H_theta(k) / k - C_q(k)`` [-] per unit
   ``(dalpha/dt) c_ref / (2 V_inf)``.
-* ``C_h(k) = Re H_z(k)`` [-] per unit ``h / c_ref`` (zero in free air).
+* ``C_h(k) = Re H_z(k)`` [-] per unit ``h / c_ref``. In free air its static
+  limit (k -> 0) is zero; at k > 0 the real part of the heave response is not
+  zero (apparent mass and wake phase).
 * ``C_h_dot(k) = Im H_z(k) / (2 k)`` [-] per unit ``(dz/dt) / V_inf``. In
   free air at zero mean load, ``C_h_dot = -C_alpha`` as ``k -> 0``.
 * ``C_h_dot_ground(k) = C_h_dot(k) + C_alpha(k)`` [-], the ground-effect part
@@ -77,8 +79,11 @@ References
 from __future__ import annotations
 
 import copy
+import dataclasses
 import math
-from collections.abc import Sequence
+import sys
+import warnings
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -96,7 +101,7 @@ from ventorum.core.datatypes import (
     SolverSettings,
     TrustScore,
 )
-from ventorum.core.errors import InputError
+from ventorum.core.errors import InputError, ValidityError
 from ventorum.core.trust import isa_speed_of_sound
 from ventorum.solvers.rate_derivatives import rate_axes_transform
 from ventorum.unsteady.harmonic import _HarmonicResponse, _HarmonicRingSystem, _ey_cross
@@ -122,6 +127,36 @@ MAX_VERIFIED_K = 1.0
 
 #: Minimum discrete wake length in reference chords [-] without a short-wake note.
 MIN_TRUST_WAKE_CHORDS = 5.0
+
+
+def _validate_run_options(estimate_only: bool, progress: bool | Callable[[int, int], None]) -> None:
+    """Check the work and progress options before the solver builds the lattice."""
+    if not isinstance(estimate_only, (bool, np.bool_)):
+        raise InputError("estimate_only must be a boolean.")
+    if not isinstance(progress, (bool, np.bool_)) and not callable(progress):
+        raise InputError("progress must be a boolean or a callable that takes (completed, total).")
+
+
+def _progress_callback(
+    progress: bool | Callable[[int, int], None], unit: str, total: int, *, offset: int = 0,
+) -> Callable[[int], None] | None:
+    """Count completed frequencies or steps across one or two marches."""
+    if not callable(progress) and not progress:
+        return None
+    last = 0
+
+    def report(index: int) -> None:
+        """Omit repeated steps after a GPU restart and the extra frequency probe."""
+        nonlocal last
+        completed = offset + index
+        if last < completed <= total:
+            if callable(progress):
+                progress(completed, total)
+            else:
+                print(f"{unit} {completed}/{total}", file=sys.stderr, flush=True)
+            last = completed
+
+    return report
 
 
 def _json_float(value: float | None) -> float | None:
@@ -159,7 +194,9 @@ class DynamicDerivativesResult:
     H_pureq : dict[str, numpy.ndarray]
         Complex pure pitch-rate response [1/rad] (zero incidence, so
         ``Im H_pureq / k = C_q``) for each coefficient, shape ``(n_k,)``,
-        dtype ``complex128``.
+        dtype ``complex128``. At zero frequency, the combined motion uses
+        ``C_alpha(0) + s C_h_dot(0)`` with the same heave-rate probe as
+        ``k0``; the direct pitch-rate motion has zero response.
     mean_state : dict[str, float]
         Steady mean-state load coefficients ``CL, CD, CY, Cl, Cm, Cn`` [-] in
         the requested ``axes``.
@@ -380,6 +417,52 @@ _RATE_HINTS = {
 }
 
 
+def _incompressible_condition(condition: FlightCondition) -> FlightCondition:
+    """Return *condition* without its stated Mach number, for the steady metadata solves.
+
+    The unsteady tools accept a stated Mach number [-] up to the
+    incompressible limit, and their vortex-ring loads have no compressibility
+    correction. Their steady metadata solves (base state, free-flight trim,
+    indicial steady limits) use the same incompressible model, so they solve
+    this copy. The trust checks keep the stated condition
+    (:func:`_keep_stated_mach_trust`).
+    """
+    if getattr(condition, "mach", None) is None:
+        return condition
+    return dataclasses.replace(condition, mach=None)
+
+
+def _keep_stated_mach_trust(base: SolverResult, condition: FlightCondition) -> None:
+    """Give the steady result *base* of an incompressible solve the stated condition.
+
+    Store a copy of *condition* in ``base.condition`` and add the compressibility
+    warnings and recommendations of the stated Mach number [-] (for example
+    a stated Mach number that does not agree with ``V_inf / a``) to the
+    steady trust. The unsteady entry points refuse a Mach number above the
+    incompressible limit and nonzero steady body rates, so the stated Mach
+    number gives no compressibility penalty here, only these notes.
+    """
+    base.condition = condition.clone()
+    trust = getattr(base.totals, "trust", None)
+    if trust is None or getattr(condition, "mach", None) is None:
+        return
+    from ventorum.core.trust import _compressibility_outcome
+
+    _, mach_warnings, mach_recommendations = _compressibility_outcome(condition)
+    mach_warnings = [
+        message.replace(
+            "The compressibility correction uses the stated Mach number;",
+            "The unsteady loads and their steady metadata use no compressibility correction;",
+        )
+        for message in mach_warnings
+    ]
+    for index, message in enumerate(m for m in mach_warnings if m not in trust.warnings):
+        trust.warnings.insert(index, message)
+    for message in mach_recommendations:
+        if message not in trust.recommendations:
+            trust.recommendations.append(message)
+
+
 def _check_no_steady_rates(condition: FlightCondition, caller: str) -> None:
     """Refuse nonzero steady body rates ``p``, ``q``, ``r`` [rad/s] with :class:`InputError`.
 
@@ -395,6 +478,12 @@ def _check_no_steady_rates(condition: FlightCondition, caller: str) -> None:
             f"{caller} does not use the steady body rates of the flight condition ({given}); "
             f"set p, q and r to 0. {_RATE_HINTS.get(caller, '')}".rstrip()
         )
+
+
+def _check_unsteady_bodies(geometry: Aircraft | LiftingSurface) -> None:
+    """Refuse slender bodies before an unsteady solve or work estimate."""
+    if isinstance(geometry, Aircraft) and geometry.bodies:
+        raise ValidityError("The unsteady solvers do not support slender bodies.")
 
 
 def _check_incompressible_mach(condition: FlightCondition) -> None:
@@ -424,6 +513,24 @@ def _check_incompressible_mach(condition: FlightCondition) -> None:
                 f"{a_sound:.1f} m/s) is above the incompressible limit {MACH_LIMIT_INCOMPRESSIBLE}: "
                 "the harmonic vortex-ring solver models incompressible flow only."
             )
+
+
+def _pure_pitch_heave_scale(system: _HarmonicRingSystem) -> float | None:
+    """Return the heave scale [-] when it cancels pitch incidence."""
+    cos_beta = math.hypot(float(system.d_0[0]), float(system.d_0[2]))
+    e_h = np.asarray(system.e_h, dtype=np.float64)
+    L_0 = np.asarray(system.L_0, dtype=np.float64)
+    heave_scale: float | None = None
+    if system.ground is None:
+        # Free air: the heave axis is along L_0. A pitch rotation about the
+        # body y axis gives the normal velocity V theta cos(beta) along L_0,
+        # so the cancelling heave is cos(beta) / (e_h . L_0) times the unit
+        # heave of H_z. This holds in sideslip and at a loaded mean state.
+        if float(np.linalg.norm(np.cross(e_h, L_0))) <= 1e-12:
+            heave_scale = cos_beta / float(np.dot(e_h, L_0))
+    elif not system.has_mean_load and bool(np.allclose(e_h, cos_beta * L_0, rtol=0.0, atol=1e-12)):
+        heave_scale = 1.0
+    return heave_scale
 
 
 def _solve_pure_pitch_rate_responses(
@@ -467,19 +574,7 @@ def _solve_pure_pitch_rate_responses(
     n_k = k_solve.size
     out = np.zeros((n_k, 6), dtype=np.complex128)
 
-    cos_beta = math.hypot(float(system.d_0[0]), float(system.d_0[2]))
-    e_h = np.asarray(system.e_h, dtype=np.float64)
-    L_0 = np.asarray(system.L_0, dtype=np.float64)
-    heave_scale: float | None = None
-    if system.ground is None:
-        # Free air: the heave axis is along L_0. A pitch rotation about the
-        # body y axis gives the normal velocity V theta cos(beta) along L_0,
-        # so the cancelling heave is cos(beta) / (e_h . L_0) times the unit
-        # heave of H_z. This holds in sideslip and at a loaded mean state.
-        if float(np.linalg.norm(np.cross(e_h, L_0))) <= 1e-12:
-            heave_scale = cos_beta / float(np.dot(e_h, L_0))
-    elif not system.has_mean_load and bool(np.allclose(e_h, cos_beta * L_0, rtol=0.0, atol=1e-12)):
-        heave_scale = 1.0
+    heave_scale = _pure_pitch_heave_scale(system)
     if heave_scale is not None:
         for ik, kf in enumerate(k_solve):
             if kf == 0.0:
@@ -489,6 +584,9 @@ def _solve_pure_pitch_rate_responses(
                 h_z = getattr(resp.heave, name)[ik]
                 out[ik, ic] = h_th + heave_scale * h_z / (2.0j * kf)
         return out, True
+
+    if resp.pure_pitch_rate is not None:
+        return resp.pure_pitch_rate, False
 
     zero_v = np.zeros_like(system.P_load)
     ey_arm = _ey_cross(system.arm_all)
@@ -524,6 +622,7 @@ def _solve_pure_pitch_rate_responses(
         coeffs_q, _ = system._evaluate_linearised_loads(
             G_q,
             k=k_val,
+            pitch_rate=1j * omega,
             dU_load=dU_q_load,
             dv_geo_load=zero_v,
             rotate_mean_geometry=False,
@@ -569,6 +668,49 @@ def _transform_six_to_stability(
     return out.reshape(arr.shape)
 
 
+def _history_slit_strips(lattice: Any) -> np.ndarray:
+    """Return the strip indices beside the open slits of the base lattice.
+
+    Use the hinge and edge-angle test of ``geometry.lattice._slit_notes``.
+    Use blended edge hinges when the base lattice has a transition seal.
+    Surface edge coordinates [m] are the geometry before the flap turn.
+    Do not infer strip indices from the rounded coordinates in its notes.
+    """
+    from ventorum.geometry.lattice import _SLIT_ROUNDOFF_RAD
+
+    field = lattice.geom_cache.get("flap_field")
+    if field is None:
+        return np.empty(0, dtype=int)
+    hinges, angles = field["hinge"], field["angle"]
+    edge_hinge = field.get("edge_hinge")
+    pairs = []
+    ends = []
+    for surface in lattice.surfaces:
+        start, stop = surface.strips.start, surface.strips.stop
+        pairs.extend((s, 1, s + 1, 0, False) for s in range(start, stop - 1))
+        if stop > start:
+            ends.extend(((start, 0, surface, 0), (stop - 1, 1, surface, -1)))
+    for i, (s, side, surface, edge) in enumerate(ends):
+        for q, other_side, other_surface, other_edge in ends[i + 1:]:
+            if surface.index == other_surface.index:
+                continue
+            tol = 1e-9 * max(1.0, float(lattice.chord[s]))
+            if (np.max(np.abs(surface.edge_le[edge] - other_surface.edge_le[other_edge])) <= tol
+                    and np.max(np.abs(surface.edge_te[edge] - other_surface.edge_te[other_edge])) <= tol):
+                pairs.append((s, side, q, other_side, True))
+    excluded = set()
+    for s, side, q, other_side, joint in pairs:
+        h_s, h_q = ((hinges[s], hinges[q]) if edge_hinge is None
+                    else (edge_hinge[s, side], edge_hinge[q, other_side]))
+        if np.isnan(h_s) and np.isnan(h_q):
+            continue
+        d_s, d_q = float(angles[s, side]), float(angles[q, other_side])
+        if ((h_s != h_q and max(abs(d_s), abs(d_q)) > _SLIT_ROUNDOFF_RAD)
+                or (joint and abs(d_s - d_q) > _SLIT_ROUNDOFF_RAD)):
+            excluded.update((s, q))
+    return np.asarray(sorted(excluded), dtype=int)
+
+
 def _build_unsteady_trust(
     base_trust: TrustScore | None,
     *,
@@ -576,10 +718,38 @@ def _build_unsteady_trust(
     dx_te_ratio: np.ndarray,
     k_values: np.ndarray,
     wake_chords: float,
+    history_time: np.ndarray | None = None,
+    strip_cl: np.ndarray | None = None,
+    force_cl: np.ndarray | None = None,
+    alpha_eff: np.ndarray | None = None,
+    airfoils: Sequence | None = None,
+    viscous: bool = False,
+    base_totals: Any = None,
+    lattice: Any = None,
+    peak_local_mach: float = 0.0,
+    peak_local_mach_time: float = 0.0,
 ) -> tuple[TrustScore | None, list[str]]:
-    """Evaluate unsteady trust rules while preserving the steady trust score and rating."""
+    """Add unsteady notes and apply steady stall rules to stored history loads.
+
+    ``history_time`` [s] selects a time-history check. Use the lagged potential
+    normal coefficient ``strip_cl`` [-] for stall. Use the nominal force coefficient
+    ``force_cl`` [-] only for a note. Both and the equivalent angle
+    ``alpha_eff`` [rad] have one row per time and one column per
+    strip. ``airfoils`` holds the section polar of each strip. With
+    ``viscous=True``, use the corrected angle and the initial polar limits.
+    A caller without a time history retains the mean-state trust. With ``lattice``,
+    omit the strips beside its unresolved open slits from the history check.
+    Keep the stored loads and all mean-state trust penalties.
+    ``peak_local_mach`` [-] and ``peak_local_mach_time`` [s] identify the
+    largest local onset Mach number and its time. Apply the steady
+    compressibility penalty without changing the loads or refusing the run.
+    """
     trust_notes: list[str] = []
     trust_copy = copy.deepcopy(base_trust) if base_trust is not None else None
+    if viscous and trust_copy is not None:
+        label = "Uncorrected steady reference. "
+        trust_copy.warnings = [label + msg for msg in trust_copy.warnings]
+        trust_copy.recommendations = [label + msg for msg in trust_copy.recommendations]
 
     if int(n_chord) < MIN_UNSTEADY_N_CHORD:
         warn_msg = (
@@ -597,11 +767,14 @@ def _build_unsteady_trust(
     r_min = float(np.min(dx_te_ratio))
     r_max = float(np.max(dx_te_ratio))
     if r_min < DX_TE_RATIO_MIN or r_max > DX_TE_RATIO_MAX:
-        trust_notes.append(
-            f"Note: trailing-edge panel length ratio dx_TE/dx_w spans [{r_min:.3f}, {r_max:.3f}], "
+        ratio_note = (
+            f"Warning: trailing-edge panel length ratio dx_TE/dx_w spans [{r_min:.3f}, {r_max:.3f}], "
             f"outside [{DX_TE_RATIO_MIN:g}, {DX_TE_RATIO_MAX:g}]. All strips share one wake time step "
             "dt = dx_w / V_inf; strong taper causes local phase-step mismatch at the trailing edge."
         )
+        trust_notes.append(ratio_note)
+        if trust_copy is not None:
+            trust_copy.warnings.append(ratio_note)
 
     k_max = float(np.max(k_values))
     if k_max > MAX_VERIFIED_K:
@@ -617,7 +790,170 @@ def _build_unsteady_trust(
             "a shorter discrete wake increases near-wake discretisation error."
         )
 
+    if history_time is not None:
+        from ventorum.core.trust import (
+            RATING_SCORE_HIGH,
+            RATING_SCORE_LOW,
+            RATING_SCORE_MODERATE,
+            _rated_bands,
+            _section_stall_outcome,
+            polar_limits,
+            polar_stats,
+        )
+
+        history_notes: list[str] = []
+        if viscous:
+            history_notes.append("The history stall penalty uses the initial strip polar limits.")
+        if strip_cl is None or np.size(strip_cl) == 0:
+            history_notes.append("The history was not checked for section stall: no stored strip loads.")
+        else:
+            limits = polar_limits(airfoils) if airfoils is not None else None
+            keep = np.ones(np.shape(strip_cl)[1], dtype=bool)
+            excluded = np.empty(0, dtype=int) if lattice is None else _history_slit_strips(lattice)
+            if excluded.size:
+                keep[excluded] = False
+                labels = []
+                for surface in lattice.surfaces:
+                    indices = excluded[(excluded >= surface.strips.start) & (excluded < surface.strips.stop)]
+                    if indices.size:
+                        labels.append(f"surface {surface.name!r} (index {surface.index}), strips "
+                                      + ", ".join(str(int(s)) for s in indices))
+                history_notes.append(
+                    "History section-stall check excluded the strips beside an unresolved open slit: "
+                    + "; ".join(labels) + " (zero-based lattice indices). "
+                    "Their strip loads do not resolve section stall. "
+                    + ("The other strips remain checked." if np.any(keep)
+                       else "No strips remain for the history section-stall check.")
+                )
+                if limits is not None:
+                    limits = {name: values[keep] for name, values in limits.items()}
+            worst_key = (-1.0, False, -1.0, -1.0, -1.0)
+            worst_penalty = 0.0
+            worst_warnings: list[str] = []
+            worst_recommendations: list[str] = []
+            worst_time = 0.0
+            for index, cl in enumerate(strip_cl):
+                if not np.any(keep):
+                    break
+                # Use the strip angle before any indicial normalisation.
+                ae = np.zeros_like(cl) if alpha_eff is None else alpha_eff[index]
+                cl, ae = cl[keep], ae[keep]
+                polar = polar_stats(limits, cl, ae)
+                peak_cl = float(np.max(np.abs(cl)))
+                peak_angle = float(np.degrees(np.max(np.abs(ae))))
+                penalty, messages, advice = _section_stall_outcome(
+                    peak_cl, peak_angle, linear_model=not viscous, polar=polar, viscous=viscous,
+                )
+                # Equal penalties can occur above the cap. Name the peak
+                # load in that case, not the first time that reaches the cap.
+                # An angle-only approach to stall can have zero penalty;
+                # retain its warning ahead of a state without a warning.
+                key = (penalty, bool(messages), 0.0 if polar is None else polar["stall_ratio"],
+                       peak_cl, peak_angle)
+                if key > worst_key:
+                    worst_key = key
+                    worst_penalty = penalty
+                    worst_warnings = messages
+                    worst_recommendations = advice
+                    worst_time = float(history_time[index])
+            history_notes.extend(
+                f"{msg} History peak at t = {worst_time:.6g} s. The section check uses the lagged normal force."
+                for msg in worst_warnings
+            )
+            if force_cl is not None and np.any(keep) and worst_penalty < 0.5:
+                # Test both signs against the same static coefficient limits.
+                # A nominal force coefficient cannot give an effective angle.
+                for extreme in (np.max, np.min):
+                    peak = extreme(force_cl, axis=0)[keep]
+                    stats = polar_stats(limits, peak, np.zeros_like(peak))
+                    penalty, _, _ = _section_stall_outcome(
+                        float(np.max(np.abs(peak))), 0.0, linear_model=not viscous, polar=stats, viscous=viscous,
+                    )
+                    if penalty >= 0.5:
+                        history_notes.append(
+                            "The force coefficient strip_cl exceeds a static stall limit at nominal "
+                            "dynamic pressure. The lagged potential normal force at local dynamic "
+                            "pressure stays within the stall limits. Trust uses the lagged value."
+                        )
+                        break
+            if trust_copy is not None:
+                old_penalty = trust_copy.factors.get("stall_proximity", 0.0)
+                if worst_penalty > old_penalty:
+                    trust_copy.factors["stall_proximity"] = worst_penalty
+                    cap = max(0.0, 1.0 - min(1.0, sum(
+                        value for name, value in trust_copy.factors.items() if name != "error_model"
+                    )))
+                    trust_copy.score = min(trust_copy.score, cap)
+                    if trust_copy.score >= RATING_SCORE_HIGH:
+                        trust_copy.rating = "HIGH"
+                    elif trust_copy.score >= RATING_SCORE_MODERATE:
+                        trust_copy.rating = "MODERATE"
+                    elif trust_copy.score >= RATING_SCORE_LOW:
+                        trust_copy.rating = "LOW"
+                    else:
+                        trust_copy.rating = "UNRELIABLE"
+                    if base_totals is not None:
+                        # The bands follow the score (same rule as the steady trust).
+                        (trust_copy.uncertainty_CL, trust_copy.uncertainty_CDi,
+                         trust_copy.uncertainty_LD) = _rated_bands(
+                            float(base_totals.CL), float(base_totals.CDi),
+                            getattr(base_totals, "CD_total", None), float(trust_copy.score),
+                            trust_copy._drag_limited)
+                trust_copy.recommendations.extend(
+                    msg for msg in worst_recommendations if msg not in trust_copy.recommendations
+                )
+        trust_notes.extend(history_notes)
+        if trust_copy is not None:
+            trust_copy.warnings.extend(history_notes)
+
+    _apply_local_mach_trust(trust_copy, trust_notes, base_totals, peak_local_mach, peak_local_mach_time)
     return trust_copy, trust_notes
+
+
+def _apply_local_mach_trust(trust_copy, trust_notes, base_totals, peak_local_mach, peak_local_mach_time):
+    """Apply the peak local Mach number [-] and its time [s] to a history."""
+    if peak_local_mach >= MACH_LIMIT_INCOMPRESSIBLE:
+        from ventorum.core.trust import (
+            RATING_SCORE_HIGH,
+            RATING_SCORE_LOW,
+            RATING_SCORE_MODERATE,
+            _compressibility_penalty,
+            _rated_bands,
+        )
+
+        message = (
+            f"Peak local onset Mach = {peak_local_mach:.6g} at t = {peak_local_mach_time:.6g} s "
+            f"is at or above the incompressible limit {MACH_LIMIT_INCOMPRESSIBLE:g}. "
+            "The history uses incompressible equations without a compressibility correction."
+        )
+        warnings.warn(message, RuntimeWarning, stacklevel=2)
+        trust_notes.append(message)
+        # Reuse the steady penalty without its stated-Mach input refusal or
+        # its notes about a steady Prandtl-Glauert correction.
+        penalty = _compressibility_penalty(peak_local_mach)
+        if trust_copy is not None:
+            trust_copy.warnings.append(message)
+            trust_copy.recommendations.append("Reduce the local onset speed, or use a compressible method.")
+            if penalty > trust_copy.factors.get("compressibility", 0.0):
+                trust_copy.factors["compressibility"] = penalty
+                cap = max(0.0, 1.0 - min(1.0, sum(
+                    value for name, value in trust_copy.factors.items() if name != "error_model"
+                )))
+                trust_copy.score = min(trust_copy.score, cap)
+                if trust_copy.score >= RATING_SCORE_HIGH:
+                    trust_copy.rating = "HIGH"
+                elif trust_copy.score >= RATING_SCORE_MODERATE:
+                    trust_copy.rating = "MODERATE"
+                elif trust_copy.score >= RATING_SCORE_LOW:
+                    trust_copy.rating = "LOW"
+                else:
+                    trust_copy.rating = "UNRELIABLE"
+                if base_totals is not None:
+                    (trust_copy.uncertainty_CL, trust_copy.uncertainty_CDi,
+                     trust_copy.uncertainty_LD) = _rated_bands(
+                        float(base_totals.CL), float(base_totals.CDi),
+                        getattr(base_totals, "CD_total", None), float(trust_copy.score),
+                        trust_copy._drag_limited)
 
 
 def dynamic_derivatives(
@@ -629,7 +965,9 @@ def dynamic_derivatives(
     wake_chords: float = 5.0,
     axes: str = "body",
     controls: Sequence[str] = (),
-) -> DynamicDerivativesResult:
+    estimate_only: bool = False,
+    progress: bool | Callable[[int, int], None] = False,
+) -> DynamicDerivativesResult | int:
     """Compute frequency-dependent longitudinal and control dynamic derivatives via harmonic vortex rings.
 
     Solves small-amplitude harmonic pitch, heave and optional named
@@ -638,6 +976,15 @@ def dynamic_derivatives(
     (``condition.h`` set), and returns the equivalent oscillatory derivatives
     (Rodden and Giesing 1970) at every requested reduced frequency ``k`` and in
     the ``k -> 0`` limit.
+
+    With ``axes="body"``, moment axes stay fixed at the mean attitude.
+    They do not follow the instantaneous body rotation. For the same steady
+    load model in free air at zero sideslip, the incidence limits are
+    ``Cl_alpha = dCl/dalpha + Cn_0`` and ``Cn_alpha = dCn/dalpha - Cl_0``
+    [1/rad], where the derivatives on the right use body axes that follow
+    the aircraft, as in ``analyze``. The added terms are the rotation of the
+    mean moment. Ring closure and core choices can add discretisation
+    differences when comparing with the steady horseshoe lattice.
 
     Parameters
     ----------
@@ -673,6 +1020,13 @@ def dynamic_derivatives(
         ``"<C>_delta_<name>"`` and ``"<C>_delta_dot_<name>"`` [1/rad]
         (nondimensional rate ``delta_dot c_ref / (2 V_inf)``). Requires a
         chordwise lattice (``n_chord >= 2``). Default ``()``.
+    estimate_only : bool, optional
+        Return the agent work estimate in equivalent kernel pair evaluations
+        [-] without a solve. The estimate assumes a loaded mean state.
+    progress : bool or callable, optional
+        Call ``progress(completed, total)`` after each requested frequency.
+        Exclude the extra internal probe. True prints and flushes one line
+        on stderr per frequency. The default is False.
 
     Returns
     -------
@@ -681,6 +1035,8 @@ def dynamic_derivatives(
         derivatives, complex responses ``H_theta``, ``H_z``, ``H_pureq`` and
         ``H_delta``, steady mean state, trust assessment, trust notes and mesh
         metadata.
+    int
+        Estimated work [-] if ``estimate_only=True``.
 
     Raises
     ------
@@ -704,6 +1060,8 @@ def dynamic_derivatives(
         validate_solver_settings,
     )
 
+    _check_unsteady_bodies(geometry)
+    _validate_run_options(estimate_only, progress)
     k_req = _validate_k(k)
     wc = _validate_wake_chords(wake_chords)
     ax = _validate_axes(axes)
@@ -743,6 +1101,13 @@ def dynamic_derivatives(
     lattice = solver.build(ac, sett, condition, None, rp, fingerprint=fp)
     ground = ground_plane_from_condition(lattice, condition, rp)
 
+    if estimate_only:
+        from ventorum.agent.tools import _harmonic_work
+
+        # Use the resolved Python mesh without the agent's automatic panel cap.
+        sett.n_chord = int(lattice.n_chord)
+        return _harmonic_work(ac, sett, condition, n_k=len(k_req), wake_chords=wc, n_controls=len(ctrl_names))
+
     # Assemble harmonic ring system once and solve all requested k plus the k -> 0 probe.
     k_probe = float(K_ZERO_PROBE)
     probe_hits = np.flatnonzero(np.isclose(k_req, k_probe, rtol=0.0, atol=1.0e-15))
@@ -765,16 +1130,21 @@ def dynamic_derivatives(
         controls=ctrl_names,
         wake_alignment=sett.wake_alignment,
     )
-    resp = system.solve(k_solve)
+    resp = system.solve(
+        k_solve, _pure_pitch_rate=_pure_pitch_heave_scale(system) is None,
+        progress=_progress_callback(progress, "frequency", len(k_req)),
+    )
     pureq_solve, pureq_combined = _solve_pure_pitch_rate_responses(system, resp, k_solve)
 
-    # Steady base solve on the identical lattice for the preserved steady trust assessment.
+    # Steady base solve on the identical lattice for the preserved steady trust
+    # assessment. It is incompressible like the harmonic loads; the trust keeps
+    # the stated Mach number.
     fixed_sett = sett.clone()
     fixed_sett.n_chord = int(lattice.n_chord)
     with kernel_cache_scope(lattice):
         base = solver.solve_batch(
             lattice,
-            [condition],
+            [_incompressible_condition(condition)],
             fixed_sett,
             S_ref,
             b_ref,
@@ -783,7 +1153,7 @@ def dynamic_derivatives(
             main_surface=geo["main"],
             continuation=False,
         )[0]
-    base.condition = condition
+    _keep_stated_mach_trust(base, condition)
 
     # Stack body-axis complex responses (n_solve, 6) and exact k0 vectors (6,).
     n_req = int(k_req.size)
@@ -829,6 +1199,13 @@ def dynamic_derivatives(
         k0_q_vec = np.asarray(H_pq_all[probe_idx].imag / k_probe, dtype=np.float64)
     k0_alpha_dot_vec = H_th_all[probe_idx].imag / k_probe - k0_q_vec
     k0_h_dot_vec = H_z_all[probe_idx].imag / (2.0 * k_probe)
+    if pureq_combined:
+        # H_z(0) is zero here. Its first frequency derivative gives the
+        # finite real limit of H_theta + s H_z / (2 i k). Use the same
+        # small-frequency probe as the reported heave-rate limit.
+        scale = (math.hypot(float(system.d_0[0]), float(system.d_0[2])) / float(np.dot(system.e_h, system.L_0))
+                 if ground is None else 1.0)
+        H_pq_all[k_solve == 0.0] = k0_pitch_vec + scale * k0_h_dot_vec
     k0_h_dot_ground_vec = k0_h_dot_vec + k0_pitch_vec
 
     k0_map: dict[str, float] = {}

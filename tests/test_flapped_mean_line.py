@@ -197,29 +197,27 @@ def test_flap_and_aileron_on_6409():
     assert float(both.Cl) < -0.01
 
 
-# Results of the code before the change (CL, CDi, Cm, CY, Cl, Cn) at 24
-# spanwise panels and alpha 2 deg. A clean cambered wing and a symmetric
-# wing with a flap do not have an edge where the fix applies, so the
-# results stay the same. rtol 1e-10 and an absolute floor of 1e-12 accept
-# other BLAS builds (CI).
-# The clean cambered values come from the lattice with the blended camber
-# offset at folds and the mean-surface node on the last panel's legs.
+# CL, CDi, Cm, CY, Cl and Cn at 24 spanwise panels and alpha 2 deg.
+# The flapped wings use the cubic stations and area mean of the join.
+# rtol 1e-10 and an absolute floor of 1e-12 accept other BLAS builds.
+# The clean cambered values use the smooth mean line in the reference frame.
+# The drag uses one Trefftz core per wake node.
 _STORED = {
-    "clean_2412": ("2412", (), (0.33640884030827095, 0.004677109685232716, -0.12815500732586582,
-                                4.028020043991498e-19, 9.486449403165572e-18, -1.6054059379433887e-20)),
-    "clean_6409": ("6409", (), (0.6611982936074127, 0.018187794679258042, -0.3007990358655166,
-                                0.0, 9.94378112227159e-18, -2.881666780983468e-18)),
-    "flap_0012": ("0012", ("flap",), (0.3021835647263291, 0.0047381579972962055, -0.10544650849510419,
-                                      -8.732621579747192e-20, -1.3333474064076837e-18, 2.858246416027368e-20)),
+    "clean_2412": ("2412", (), (0.3344556066165876, 0.004623618994822185, -0.12837040226555546,
+                                -4.028020043991498e-19, 2.2749069257240066e-18, 2.3283303116834397e-19)),
+    "clean_6409": ("6409", (), (0.677072950636956, 0.019066997863510095, -0.30539497779156183,
+                                -1.2084060131974492e-18, 1.7116331657636917e-17, 1.128455322382872e-18)),
+    "flap_0012": ("0012", ("flap",), (0.3119124659270927, 0.00542974342659643, -0.11016350631095473,
+                                      -1.3138268502862894e-19, 2.3340094659202687e-18, -1.4509417491553022e-19)),
     "flap_aileron_0012": ("0012", ("flap", "aileron"),
-                          (0.3026449283185084, 0.008478667932783063, -0.10563274302283415,
-                           0.000800473196709901, -0.04464131186976753, -0.0007321139529711561)),
+                          (0.3119432063974749, 0.009303051481613457, -0.11024763083546066,
+                           0.000779136350598463, -0.04485334718492962, -0.0007420878158456014)),
 }
 
 
 @pytest.mark.parametrize("case", sorted(_STORED))
 def test_unaffected_cases_keep_their_results(case):
-    """Clean cambered wings and flapped symmetric wings give the results of the code before the change."""
+    """Check the stored loads of clean cambered wings and flapped symmetric wings."""
     shape, names, expected = _STORED[case]
     controls = [{"flap": _flap, "aileron": _aileron}[n]() for n in names]
     t = _totals(shape, 24, controls)
@@ -233,13 +231,8 @@ def test_unaffected_cases_keep_their_results(case):
     ("0012", 0.7, 4, False),
     ("2412", 0.7, 10, False),
 ])
-def test_moved_hinge_on_cambered_strip_warns(shape, hinge, n_chord, expect):
-    """A hinge that moves a chordwise node of a cambered strip gives a warning.
-
-    The legs at the control side edges now use a common node set, so the
-    warning says that the leg forces converge (it formerly said that the
-    legs do not coincide).
-    """
+def test_fitted_hinge_on_cambered_strip(shape, hinge, n_chord, expect):
+    """Only an off-grid cambered flap needs a common set of leg nodes."""
     import warnings as _w
 
     import ventorum as vt
@@ -252,13 +245,14 @@ def test_moved_hinge_on_cambered_strip_warns(shape, hinge, n_chord, expect):
     )
     with _w.catch_warnings(record=True) as caught:
         _w.simplefilter("always")
-        vt.VortexLatticeSolver().solve(
+        result = vt.VortexLatticeSolver().solve(
             vt.Aircraft(surfaces=[wing]), vt.FlightCondition(V_inf=30.0, alpha=np.radians(2.0)),
             vt.SolverSettings(n_panels=24, n_chord=n_chord),
         )
-    moved = [str(w.message) for w in caught if "moves a chordwise node" in str(w.message)]
-    assert bool(moved) is expect
-    assert all("common node set" in m and "do not coincide" not in m for m in moved)
+    lat = result.details["lattice"]
+    assert ("leg_mid_frac" in lat.geom_cache) is expect
+    assert all("hinge" not in str(w.message) and "do not coincide" not in str(w.message) for w in caught)
+    assert lat.control_info[0]["hinge_x_c_eff"] == hinge
 
 
 # --- edges between different hinges ---------------------------------------------

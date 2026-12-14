@@ -266,6 +266,15 @@ def build_case(
         le = np.asarray(geo["le"], dtype=float)
         chords = np.asarray(geo["chord"], dtype=float)
 
+        # Rigid pitch theta about y turns a section about its span axis by
+        # theta * cos(local dihedral): all of theta on a horizontal surface,
+        # none on a vertical fin (its normal stays lateral). The rest of the
+        # rotation turns the chord in the plane of the surface, which leaves
+        # the normal and so the AVL section unchanged.
+        dy = np.gradient(le[:, 1]) if len(le) > 1 else np.ones(1)
+        dz = np.gradient(le[:, 2]) if len(le) > 1 else np.zeros(1)
+        span_len = np.hypot(dy, dz)
+        cos_dihedral = np.where(span_len > 0.0, np.abs(dy) / np.where(span_len > 0.0, span_len, 1.0), 1.0)
         if ground:
             le = _rotate_about_y(le, ref, alpha_rad)
 
@@ -340,7 +349,7 @@ def build_case(
             claf = a0 / (2.0 * float(np.pi))
             ainc = float(np.degrees(sec.twist + surf.incidence - alpha_l0))
             if ground:
-                ainc += float(alpha_deg)
+                ainc += float(alpha_deg) * float(cos_dihedral[k])
             x, y, z = (float(v) for v in le[k])
             lines += [
                 "SECTION",

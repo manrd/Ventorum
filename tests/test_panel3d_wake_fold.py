@@ -15,7 +15,10 @@ from ventorum.panel3d.wake import PanelWake
 
 def _need_cuda():
     torch = pytest.importorskip("torch")
-    pytest.importorskip("warp")
+    from ventorum import gpu as _vgpu
+
+    if not _vgpu.has_kernels("panel3d"):
+        pytest.skip(_vgpu.kernels_reason("panel3d"))
     if not torch.cuda.is_available():
         pytest.skip("A CUDA GPU is not available.")
     return torch

@@ -351,6 +351,33 @@ def _wing_and_tail(tail_n_panels: int | None = 10, tail_spacing: str | None = No
     return vt.Aircraft(name="WingTail", surfaces=[wing, tail])
 
 
+def test_gci_recognises_float32_noise():
+    from ventorum.core.datatypes import SolverResult
+    from ventorum.geometry.mesh_convergence import MeshConvergencePoint, _compute_gci_triplets
+
+    points = []
+    for n in (10, 20, 40):
+        result = SolverResult(details={"dispatch": {"precision": "float32"}})
+        points.append(MeshConvergencePoint(
+            n_panels=n, spacing="auto", total_panels=n, panels_solved=n, result=result,
+            CL=0.3 + 1e-6 / n, CDi=0.01 + 0.01 / n,
+        ))
+    _compute_gci_triplets({"auto": points})
+    assert points[-1].gci_cl is None
+    assert points[-1].gci_cdi is not None
+
+
+def test_gci_skips_repeated_surface_counts(planar_rectangular_wing):
+    """A nominal refinement cannot supply an order when the surface mesh repeats."""
+    planar_rectangular_wing.n_panels = 16
+    study = run_mesh_convergence_study(
+        planar_rectangular_wing, panel_counts=(10, 20, 40), ref_n_panels=80,
+        spacing_schemes="uniform", solver_type="linear",
+    )
+    assert any("same panel count" in note for note in study.notes)
+    assert study.points[-1].gci_cl is None and study.points[-1].gci_cdi is None
+
+
 def test_surface_n_panels_override_is_refined_with_level():
     """A surface with its own n_panels is refined at each level (no false convergence)."""
     ac = _wing_and_tail(tail_n_panels=40, tail_spacing="uniform")
@@ -492,7 +519,7 @@ def test_single_angle_matching_condition_needs_no_extra_solve(planar_rectangular
 # ── No recommendation without convergence ────────────────────────────────────
 
 def _swept_wing() -> vt.LiftingSurface:
-    """Return a swept tapered wing on which the lifting-line method is not grid convergent."""
+    """Return a swept tapered wing on which the quarter-chord lifting line is not grid convergent."""
     return vt.LiftingSurface(
         name="SweptBenchWing",
         semi_span=5.0,
@@ -508,9 +535,14 @@ def _swept_wing() -> vt.LiftingSurface:
 
 def test_not_converged_gives_no_recommendation():
     """Without an accurate level there is no recommended level and no scaling guideline."""
+    from ventorum.solvers.linear import LLTSettings
+
     cond = vt.FlightCondition(V_inf=40.0, alpha=np.radians(5.0))
+    # Only the quarter-chord line has the sweep diagnosis.
+    case = vt.Ventorum(name="SweptBench", geometry=_swept_wing(), condition=cond,
+                       settings=LLTSettings(solver_type="linear", section_point="quarter_chord"))
     study = run_mesh_convergence_study(
-        case=_swept_wing(),
+        case=case,
         condition=cond,
         tolerance_pct=0.1,
         panel_counts=(10, 15, 20),
@@ -522,6 +554,7 @@ def test_not_converged_gives_no_recommendation():
     assert study.converged is False
     assert study.diagnosis is not None
     assert "lifting" in study.diagnosis.lower() and "sweep" in study.diagnosis.lower()
+    assert "quarter-chord" in study.diagnosis and "section_point='weissinger'" in study.diagnosis
     text = study.summary(as_markdown=False)
     assert "not converged within tolerance" in text.lower()
     assert "RECOMMENDED" not in text
@@ -555,7 +588,9 @@ def test_not_converged_gives_no_recommendation():
     assert res["converged"] is False
     assert res["minimal_mesh"] is None and res["recommended_mesh"] is None
     assert res["generalization"] is None
-    assert "sweep" in res["diagnosis"].lower()
+    # The tool uses the default Weissinger points: the coarse levels miss
+    # the tolerance, but the method converges with sweep.
+    assert res["diagnosis"] and "not grid convergent" not in res["diagnosis"]
     assert "not converged" in res["executive_summary"].lower()
     assert "RECOMMENDED" not in res["summary_markdown"]
     assert "Scaling Guideline" not in res["summary_markdown"]
@@ -671,7 +706,7 @@ def test_gci_triplets_non_constant_ratios_and_order_limit():
         assert pt.gci_cl is not None and pt.gci_cl >= true_err_pct
         assert pt.gci_cdi is not None and pt.gci_cdi >= true_err_pct
 
-    # High-order triplet (p = 8) must have its order clipped to ORDER_UPPER = 4.0.
+    # A high order (p = 8) must cover both differences.
     pts_high = [
         MeshConvergencePoint(
             n_panels=n,
@@ -683,13 +718,18 @@ def test_gci_triplets_non_constant_ratios_and_order_limit():
         )
         for n in (10, 20, 40)
     ]
-    _compute_gci_triplets({"auto": pts_high})
+    notes = []
+    _compute_gci_triplets({"auto": pts_high}, notes=notes)
     e23_high = abs(pts_high[2].CL - pts_high[1].CL) / abs(pts_high[2].CL)
     gci_unclipped = 125.0 * e23_high / (2.0**8 - 1.0)
     gci_clipped_min = 125.0 * e23_high / (2.0**ORDER_UPPER - 1.0)
     assert pts_high[2].gci_cl is not None
     assert pts_high[2].gci_cl >= gci_clipped_min
     assert pts_high[2].gci_cl > gci_unclipped
+    expected = 300.0 * abs(pts_high[1].CL - pts_high[0].CL) / abs(pts_high[2].CL)
+    assert pts_high[2].gci_cl == pytest.approx(expected, rel=1e-12)
+    assert pts_high[2].gci_cdi == pytest.approx(expected, rel=1e-12)
+    assert any("formal order" in note for note in notes)
     assert "Richardson limit" not in (mc.__doc__ or "")
 
 

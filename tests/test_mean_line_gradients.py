@@ -97,6 +97,19 @@ def test_no_old_refusal_for_cambered_mean_line():
     assert np.isfinite(res.jacobian["CL"]["alpha"])
 
 
+@pytest.mark.parametrize("shape", ["4412", "0012"])
+@pytest.mark.parametrize("n_chord", [4, None])
+def test_mean_line_planform_with_dihedral_in_float32(shape, n_chord):
+    """Compare the planform chain with production differences at a root fold."""
+    gpu.set_precision("float32")
+    ac = _cambered_wing(shape, dihedral_deg=5.0, sweep_deg=0.0, twist_tip_deg=0.0)
+    report = check_gradients(
+        ac, FlightCondition(V_inf=30.0, alpha=np.radians(3.0)), SolverSettings(n_panels=6, n_chord=n_chord),
+        wrt=("alpha", "planform"), outputs=("CL", "Cm"),
+    )
+    assert report["pass"], report["reasons"]
+
+
 @pytest.mark.parametrize("h", [None, 0.3])
 def test_cambered_wing_alpha_and_nodes_check_gradients(h):
     """Check gradients of alpha and nodes in free air and in ground effect."""
@@ -210,17 +223,19 @@ def test_gradient_vjp_matches_gradients_to_roundoff():
 
 
 @pytest.mark.parametrize("backend", ["numpy", "numba", "cython", "torch",
-                                     pytest.param("warp", marks=pytest.mark.gpu)])
+                                     pytest.param("warp", marks=pytest.mark.gpu),
+                                     pytest.param("torch_kernels", marks=pytest.mark.gpu)])
 def test_vjp_backends_agree_with_torch_path(backend):
     """Every VJP backend gives the same gradients as the reference torch path."""
-    from ventorum.sensitivity.kernels import available, set_vjp_backend
+    from ventorum.sensitivity.kernels import GPU_BACKENDS, available, set_vjp_backend
 
-    device = "cuda" if backend == "warp" else "cpu"
-    if backend == "warp" and not gpu.available():
+    on_gpu = backend in GPU_BACKENDS
+    device = "cuda" if on_gpu else "cpu"
+    if on_gpu and not gpu.available():
         pytest.skip(f"The GPU pipelines cannot run: {gpu.unavailable_reason()}")
     if not available(backend, device):
         pytest.skip(f"Backend '{backend}' is not installed or available.")
-    gpu.set_device("gpu" if backend == "warp" else "cpu")
+    gpu.set_device("gpu" if on_gpu else "cpu")
 
     ac = _cambered_wing(controls=[_flap(10.0)])
     cond = FlightCondition(V_inf=30.0, alpha=0.05)
@@ -260,6 +275,19 @@ def test_vjp_backends_agree_with_torch_path(backend):
             jac["controls"]["flap"],
             rtol=1e-12, atol=atol,
         )
+
+
+def test_flat_mean_line_has_zero_planform_zero_lift_derivatives():
+    ac = _cambered_wing("0012", sweep_deg=0.0, twist_tip_deg=0.0)
+    cond = FlightCondition(V_inf=30.0, alpha=0.05)
+    st = SolverSettings(n_panels=6, n_chord=4)
+    outputs = ("CL", "Cm")
+    report = check_gradients(ac, cond, st, wrt=("planform",), outputs=outputs)
+    assert report["pass"], report.get("reasons")
+    jac = gradients(ac, cond, st, wrt=("planform",), outputs=outputs).jacobian
+    for output in outputs:
+        for section in jac[output]["planform"]["wing"]["sections"]:
+            assert section["alpha_L0"] == 0.0
 
 
 def test_refusal_sections_on_shaped_surface():

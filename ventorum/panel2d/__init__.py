@@ -3,18 +3,18 @@
 
 #: Revision of the 2D inviscid and viscous solvers. It changes whenever a
 #: change of the solvers can change results (polar caches use it in their key).
-SOLVER_REVISION = "2026-11-11.3"
+SOLVER_REVISION = "2026-12-14.2"
 
-__all__ = ["SOLVER_REVISION", "solve_viscous_flapped"]
+__all__ = ["SOLVER_REVISION", "TransitionResolutionWarning", "solve_viscous_flapped"]
 
 
 def __getattr__(name: str):
     """Return lazy exports of ventorum.panel2d."""
-    if name == "solve_viscous_flapped":
-        from ventorum.panel2d.viscous import solve_viscous_flapped
+    if name in ("solve_viscous_flapped", "TransitionResolutionWarning"):
+        from ventorum.panel2d import viscous
 
-        globals()["solve_viscous_flapped"] = solve_viscous_flapped
-        return solve_viscous_flapped
+        globals()[name] = getattr(viscous, name)
+        return globals()[name]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

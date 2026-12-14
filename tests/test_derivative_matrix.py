@@ -28,6 +28,45 @@ def _quiet(fn, *args, **kwargs):
         return fn(*args, **kwargs)
 
 
+def test_static_drag_basis_includes_profile_drag_only_present_on_a_step():
+    """The total drag difference includes a nonzero profile term on the positive step."""
+    alpha = np.radians([-5.0, -1.0, 0.0, 0.1, 1.0, 5.0])
+    foil = vt.TabulatedAirfoil(alpha=alpha, Cl_data=2 * np.pi * alpha,
+                               Cd_data=np.array([0.0, 0.0, 0.0, 0.0, 0.009, 0.02]))
+    wing = vt.LiftingSurface(semi_span=3.0, sections=[vt.WingSection(y, 1.0, airfoil=foil) for y in (0.0, 1.0)])
+    settings = vt.SolverSettings(n_panels=8, n_chord=2)
+    base = vt.FlightCondition(alpha=0.0)
+    step = math.radians(0.5)
+    minus, plus = [_quiet(vt.analyze, wing, vt.FlightCondition(alpha=a), settings).totals for a in (-step, step)]
+    result = _quiet(static_derivatives, wing, base, settings)
+    assert result.base.totals.CDp is None and minus.CDp is None and plus.CDp > 0.0
+    assert result.drag_basis == "CD_total"
+    expected = (plus.CD_total - minus.CDi) / (2 * step)
+    assert result.derivatives["CD_alpha"] == pytest.approx(expected, rel=1e-12, abs=1e-14)
+
+
+def test_matrix_drag_basis_keeps_profile_drag_from_static_steps():
+    """The small flap steps stay on the zero-drag plateau. The alpha step leaves it."""
+    alpha = np.radians([-5.0, -1.0, 0.0, 0.25, 1.0, 5.0])
+    foil = vt.TabulatedAirfoil(alpha=alpha, Cl_data=2 * np.pi * alpha,
+                               Cd_data=np.array([0.0, 0.0, 0.0, 0.0, 0.009, 0.02]))
+    wing = vt.LiftingSurface(
+        semi_span=4.0, sections=[vt.WingSection(y, 1.0, airfoil=foil) for y in (0.0, 1.0)],
+        controls=[vt.ControlSurface("flap", 0.0, 1.0, 0.99, 0.0)],
+    )
+    settings = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=1)
+    base = vt.FlightCondition(alpha=0.0)
+    static = _quiet(static_derivatives, wing, base, settings)
+    control = _quiet(control_derivatives, wing, base, settings, hinge_alpha=False)
+    assert static.drag_basis == "CD_total" and control.drag_basis == "CDi"
+    result = _quiet(derivative_matrix, wing, base, settings, groups=("static", "control"), axes="all")
+    assert result.drag_basis == "CD_total"
+    assert result.to_dict()["drag_basis"] == "CD_total"
+    for axes in _AXES:
+        assert result.results[axes].to_dict()["drag_basis"] == "CD_total"
+        assert result[axes][1, 0] == pytest.approx(static.derivatives["CD_alpha"], rel=1e-12, abs=1e-14)
+
+
 def _wing_two_controls(semi_span: float = 4.0) -> vt.LiftingSurface:
     sec = [vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)]
     ctrls = [
@@ -47,6 +86,19 @@ def _aircraft_two_controls(semi_span: float = 4.0) -> vt.Aircraft:
         c_ref=1.0,
         ref_point=np.array([0.25, 0.0, 0.0]),
     )
+
+
+def test_static_margin_note_gives_the_moment_reference():
+    """The static margin refers to the specified point [m] in geometry axes."""
+    aircraft = _aircraft_two_controls()
+    aircraft.ref_point = np.array([0.35, -0.02, 0.15])
+    result = static_derivatives(aircraft, vt.FlightCondition(), vt.SolverSettings(n_panels=8, n_chord=16))
+    assert result.static_margin is not None
+    note = next(n for n in result.notes if "ref_point" in n)
+    assert "static margin" in note.lower()
+    assert "[0.35, -0.02, 0.15] m" in note
+    assert "only when" in note and "centre of gravity" in note and "CG" in note
+    assert note in result.to_dict()["notes"]
 
 
 _AXES = ("body", "stability", "wind")

@@ -247,9 +247,8 @@ def test_edge_on_an_interior_strip_edge_warns():
 
 
 def _trust(score, warns):
-    return SimpleNamespace(score=score, rating="HIGH" if score > 0.8 else "MODERATE", warnings=list(warns),
-                           recommendations=[], factors={}, uncertainty_CL=0.0, uncertainty_CDi=0.0,
-                           uncertainty_LD=0.0)
+    return vt.TrustScore(score=score, rating="HIGH" if score > 0.8 else "MODERATE", warnings=list(warns),
+                         uncertainty_CL=0.0, uncertainty_CDi=0.0, uncertainty_LD=0.0)
 
 
 def test_stability_trust_reports_all_cases():
@@ -266,6 +265,7 @@ def test_stability_trust_reports_all_cases():
     # Near-field CY_beta -2.4/rad against the Trefftz value -0.43/rad: a warning.
     out = T._stability_trust(t, cases, -2.4, db)
     assert out["score"] == 0.7
+    assert out["drag_rating"] == out["rating"] == "MODERATE"
     assert out["warnings"][0] == "common" and out["warnings"].count("common") == 1
     assert any(w.startswith("Case b+ (alpha=3 deg, beta=1 deg): near/far CY") for w in out["warnings"])
     assert any("CY_beta" in w and "Trefftz" in w and "junction" in w for w in out["warnings"])

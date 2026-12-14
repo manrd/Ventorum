@@ -70,6 +70,35 @@ The two forms agree at the end points of the filament, where $D = \rho$. $D^2$ a
 
 The core of a horseshoe is a fixed fraction (`ventorum.geometry.lattice.CORE_RADIUS_FRACTION`) of the smaller panel dimension (strip width or chordwise panel length). The nearest control point of the same surface is half a panel dimension away, so at the control points this core changes the velocity very little; its task is to cap the velocity when a point comes close to a filament.
 
+## VLM wake nodes in the Trefftz plane
+
+J. Katz and A. Plotkin (2001, chapters 8 and 12) give the trailing
+vorticity from the change in circulation across the span. Let $s$ and
+$t$ be successive strips. The right end of $s$ and the left end of $t$
+give opposite contributions at their common node $j$. With one core
+radius $r_j$ [m], their sum at a point $\mathbf q$ [m] is
+
+$$
+\mathbf w_j =
+\frac{\Gamma_s-\Gamma_t}{2\pi}
+\frac{\hat{\mathbf d}\times(\mathbf q-\mathbf p_j)}
+     {|\mathbf q-\mathbf p_j|^2+r_j^2},
+\qquad
+r_j=f_c\min_{s\text{ at }j} w_s .
+$$
+
+Here $\mathbf p_j$ [m] is the projected node, $w_s$ [m] is the physical
+strip width and $f_c$ is `CORE_RADIUS_FRACTION`. Equal circulations
+[m$^2$/s] give zero velocity [m/s]. Different radii would leave two
+different denominators, even for equal circulation.
+
+The minimum is the Ventorum rule used in the
+[3D panel method](ventorum_3dp.md). It keeps the core within the
+resolution of the narrower strip. At a free tip the only adjacent
+strip sets the radius. For a target in another core group the same
+target term enters both denominators. The near-field horseshoes retain
+the panel core given above.
+
 ## Cross-surface core
 
 A trailing vortex of one surface can pass between the control points of another surface (for example a wing wake that meets a tail). Then the velocity at the nearest control point depends on where the filament falls between two control points, and the result is not grid convergent. Ventorum adds a core at the target point when the source and the target are on different surfaces:
@@ -95,7 +124,27 @@ Surfaces that share an edge (two halves of a V-tail, a split wing, a wing and it
 - The core changes the far-field velocity by a relative amount of order $(r_c/D)^2$.
 - Wake-tail interaction depends on the cross-surface core size, which is a model choice. A measured wing-tail case is not yet available to calibrate it.
 
+## GPU precision
+
+The GPU kernels (`ventorum.gpu.kernels` for the horseshoes, `ventorum.gpu.ring_kernels` for the vortex rings and the steady wake) run in float64 or in float32. In float64 they use the formulas above. In float32 the coordinates can be large compared with the distances (a lattice far from the origin, a point near a filament), and plain float32 arithmetic then loses the digits that matter. Two guards keep them:
+
+- Each float64 point $x$ is stored as a pair of float32 values $(x_h, x_l)$ with $x = x_h + x_l$ to about $10^{-15}$ relative (T. J. Dekker 1971). The point-node differences $\mathbf r = \mathbf P - \mathbf a$ are made from the pairs.
+- The cross product of a segment $\mathbf a \to \mathbf b$ at the point $\mathbf P$ is $\mathbf r_1 \times \mathbf r_2 = (\mathbf b - \mathbf a) \times (\mathbf P - \mathbf a)$. It is zero for a point on the line of the segment (a lifting-line control point, a force point of the loads, a point on the extended line), and its plain float32 value there is rounding noise of size $2^{-24} |\mathbf r_1| |\mathbf r_2|$. The float32 kernels compute it as a compensated float32 product (`ventorum.gpu.compensated`): the differences $\mathbf r_1, \mathbf r_2$ are double-float values (a normalised float32 pair, made with the error-free sum TwoSum), the products of their high parts are error-free (TwoProduct with a fused multiply-add), and all error terms and the products with a low part go into one float32 correction term (the compensated dot product Dot2 of T. Ogita, S. M. Rump and S. Oishi 2005). The error is about $2^{-24} |\mathbf r_1 \times \mathbf r_2|$ plus the representation error of the pairs, about $2^{-46}$ of the coordinate magnitude times the lengths. A point on the line so gives zero to that level. The products $\hat{\mathbf d} \times \mathbf r$ and $\hat{\mathbf d} \cdot \mathbf r$ of the steady wake rays of the ring kernels use the same compensated products. The horseshoe wake legs use differences of per-case products $\hat{\mathbf d} \times \mathbf P$ and $\hat{\mathbf d} \times \mathbf{TE}$, made in float64 per case and stored as pairs.
+
+Consumer GPUs run float64 at 1/32 of the float32 rate or less. The compensated products use only float32 operations, so the guard adds no float64 arithmetic to the float32 kernels. The kernels need correctly rounded float32 operations without reassociation (Warp compiles without fast-math) and a product that the compiler does not fuse with a following addition (CUDA `__fmul_rn`). `tests/test_gpu_compensated_cross.py` compares the compensated products with the float64 products on points on, on the extensions of and near segment lines at offsets up to $10^4$ m. The float32 parity tests of the kernels (`tests/test_gpu_pipeline.py`, `tests/test_gpu_ring_kernels.py`) use the float32 floor $2 \times 10^{-5}$.
+
 ## Implementation
+
+Cached influence matrices reuse coincident wake-ray pairs. Adjacent sources
+share a pair only when their trailing-edge points, wake direction, core
+radius and core group match. The compiled kernel evaluates each pair once
+per target. Numba and Cython fold the pair table in compiled loops. The
+fold applies source signs and adds contributions in the original source
+order. The fixed part of the matrix is then added as before. The numpy
+reference and the uncached assembly keep their full horseshoe calculation.
+The GPU lattice pipelines already use wake tables for this operation.
+`tests/test_influence_wake_pairs.py` checks the source counts, the core
+rule, and parity against the numpy reference and the unmerged paths.
 
 - `ventorum.aero.vortex`: `segment_velocity`, `ray_velocity` and `horseshoe_velocity_tensor` (numpy reference); `influence_matrix`, `velocity_tensor_unknowns`, `induced_velocity`.
 - Compiled backends with the same equations: `ventorum.aero.vortex_numba` (Numba), `ventorum.aero.vortex_cython` (Cython), `ventorum.aero.vortex_torch` (PyTorch), and the GPU kernels in `ventorum.gpu.kernels` (NVIDIA Warp). Parity tests compare each backend with the numpy reference (`tests/test_kernels.py`).
@@ -116,3 +165,5 @@ Surfaces that share an edge (two halves of a V-tail, a split wing, a wing and it
 - R. Krasny, "Desingularization of periodic vortex sheet roll-up", *Journal of Computational Physics* 65, 1986, pp. 292-313.
 - M. P. Scully, "Computation of helicopter rotor wake geometry and its influence on rotor harmonic airloads", ASRL TR 178-1, Massachusetts Institute of Technology, 1975 (core velocity profile $r^2/(r^2 + r_c^2)$).
 - G. H. Vatistas, V. Kozel and W. C. Mih, "A simpler model for concentrated vortices", *Experiments in Fluids* 11, 1991, pp. 73-76 (family of core profiles; $n = 1$ is the Scully profile).
+- T. J. Dekker, "A floating-point technique for extending the available precision", *Numerische Mathematik* 18, 1971, pp. 224-242 (float pairs, exact product).
+- T. Ogita, S. M. Rump and S. Oishi, "Accurate sum and dot product", *SIAM Journal on Scientific Computing* 26(6), 2005, pp. 1955-1988 (TwoSum, TwoProduct with FMA, compensated dot product Dot2).

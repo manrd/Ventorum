@@ -110,6 +110,12 @@ def test_lifting_line_finite_tip_note():
     assert not _has(_solve(_wing(), "vlm"), TIP)
 
 
+def test_finite_tip_note_gives_the_measured_range_at_equal_lift():
+    note = next(w for w in _solve(_wing(), "linear").totals.trust.warnings if w.startswith(TIP))
+    assert "equal CL" in note and "1 % at AR 2" in note and "5 % at AR 20 to 30" in note
+    assert "1/ln" not in note
+
+
 def test_body_rate_note():
     res = _solve(_wing(), "vlm", p=0.2)
     assert _has(res, RATES)

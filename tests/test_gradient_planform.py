@@ -547,6 +547,15 @@ def test_planform_break_count_limit(float64_precision, cpu_device) -> None:
     assert res.forward_mismatch <= 1e-12, res.forward_mismatch
 
 
+def test_planform_smooth_control_stations(float64_precision, cpu_device) -> None:
+    """A moving section changes the nearby cubic stations of a neutral control."""
+    wing = _cranked_wing()
+    wing.controls = [vt.ControlSurface("flap", 0.12, 0.78, 0.75, 0.0)]
+    st = vt.SolverSettings(solver_type="vlm", n_panels=12, n_chord=4)
+    cond = vt.FlightCondition(V_inf=30.0, alpha=0.08, beta=0.03)
+    _check_case(vt.Aircraft(surfaces=[wing]), cond, st, float64_precision)
+
+
 def test_planform_control_on_break_edge(float64_precision) -> None:
     """The control-limit snap of the trace equals the numpy rule when a limit is on a moved edge."""
     from ventorum.geometry.lattice import _surface_mesh_eta

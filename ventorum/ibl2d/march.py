@@ -40,8 +40,10 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ventorum.core.errors import InputError
 from ventorum.ibl2d import closure as cl
 from ventorum.ibl2d import equations as eq
+from ventorum.ibl2d import transition as tr
 from ventorum.ibl2d.dual import constant, variables
 
 __all__ = [
@@ -213,7 +215,8 @@ def station_newton(kind, st1, ue2, dxi, re, guess, *, ncrit=None, w_forced=None,
     guess : tuple of array
         First estimate of ``(theta, delta_star, c)`` downstream.
     ncrit, w_forced : array, optional
-        Transition data for the TRANSITION kind.
+        Transition data for the TRANSITION kind. When ncrit is None,
+        w_forced holds the fraction from the laminar prediction.
     h_fix : array, optional
         When given, the kinetic-energy equation is replaced by H = h_fix
         (used only to build a first estimate past a separation point).
@@ -226,7 +229,8 @@ def station_newton(kind, st1, ue2, dxi, re, guess, *, ncrit=None, w_forced=None,
     tol : float or None
         Convergence limit of the largest absolute residual [-]. None selects
         1e-10 in float64 and 1e-5 (about 100 times the unit round-off) in
-        float32.
+        float32. Newton stops at this target. A final finite residual below
+        1e3 times this target is accepted, also at the iteration limit.
     law : tuple of array, optional
         ``(a, d)``: when given, the downstream edge velocity is not fixed but
         follows the local interaction law ue2 = a + d ue2 delta_star2, that
@@ -246,6 +250,13 @@ def station_newton(kind, st1, ue2, dxi, re, guess, *, ncrit=None, w_forced=None,
     if law is not None:
         ue2 = law[0]
     xp = _xp_of(ue2)
+    if kind == eq.TRANSITION and ncrit is not None:
+        # The initial march supplies only the upstream state and a trip.
+        # Keep its estimate fixed during this local solve. The global
+        # Newton system supplies the downstream speed for onset.
+        upstream = tuple(variables(st1, xp=xp, derivatives=False))
+        w_forced = eq.transition_fraction(upstream, dxi, re, ncrit, w_forced).val
+        ncrit = None
     if tol is None:
         tol = 1e-10 if (xp is np or ue2.dtype == xp.float64) else 1e-5
     th, ds, c = (g * 1.0 for g in guess)
@@ -331,6 +342,23 @@ def _turbulent_ceq_sqrt(xp, th, ds, ue, re):
     return xp.sqrt(eq.TRANSITION_CTAU_FACTOR * ceq)
 
 
+def _march_fraction(xp, st1, n2, dx, re, ncrit, forced):
+    """Invert the laminar amplification increase before a turbulent step.
+
+    The rate is constant on the active part of the interval. If growth
+    starts inside it, count back from N2. Otherwise count from N1. When
+    the laminar prediction does not reach ncrit, only the trip applies.
+    """
+    th, ds, n1, ue = st1
+    h = ds / th
+    active = ue * th * re > tr.critical_re_theta(h, xp=xp)[0]
+    rate = tr.amplification_rate(h, xp=xp)[0] * tr.growth_factor(h, xp=xp)[0] / th
+    reaches = (n2 >= ncrit) & (rate > 0.0)
+    inc = xp.where(reaches, dx * rate, 1.0)
+    w = xp.where(active, (ncrit - n1) / inc, 1.0 - (n2 - ncrit) / inc)
+    return xp.where(reaches & (w < forced), w, forced)
+
+
 def march_direct_batch(s, ue_batch, Re_ref_batch, xp=None, *, ncrit=9.0, forced_transition_s=None,
                        theta0=None, device=None, dtype=None):
     """March many independent surfaces at once in direct mode.
@@ -364,6 +392,14 @@ def march_direct_batch(s, ue_batch, Re_ref_batch, xp=None, *, ncrit=9.0, forced_
     -------
     BoundaryLayerResult
         Arrays of shape (B, n).
+
+    Raises
+    ------
+    InputError
+        Each surface needs at least two stations with finite, increasing
+        arc lengths [m] and finite edge velocities [-]. The Reynolds
+        number [-] and any given initial thickness [m] must be finite
+        and positive.
     """
     xp = np if xp is None else xp
     if xp is np:
@@ -379,8 +415,21 @@ def march_direct_batch(s, ue_batch, Re_ref_batch, xp=None, *, ncrit=9.0, forced_
     ue = arr(ue_batch)
     if ue.ndim == 1:
         ue = ue[None, :]
+    if sv.ndim != 1 or sv.shape[0] < 2 or ue.ndim != 2 or ue.shape[1] != sv.shape[0]:
+        raise InputError("Give at least two stations with one edge velocity ue per arc length s.")
+    if not bool(xp.all(xp.isfinite(sv))) or not bool(xp.all(sv[1:] > sv[:-1])):
+        raise InputError("Arc lengths s [m] must be finite and strictly increasing.")
+    if not bool(xp.all(xp.isfinite(ue))):
+        raise InputError("Edge velocities ue must be finite.")
     nb, n = ue.shape
-    re = arr(Re_ref_batch) * (1.0 + 0.0 * ue[:, 0])
+    re = arr(Re_ref_batch)
+    if not bool(xp.all(xp.isfinite(re) & (re > 0))):
+        raise InputError("The Reynolds number Re_ref must be finite and positive.")
+    if theta0 is not None:
+        theta0 = arr(theta0)
+        if not bool(xp.all(xp.isfinite(theta0) & (theta0 > 0))):
+            raise InputError("The initial momentum thickness theta0 [m] must be finite and positive.")
+    re = re * (1.0 + 0.0 * ue[:, 0])
     nc = arr(ncrit) * (1.0 + 0.0 * ue[:, 0])
     big = 1e300
     sf = arr(big if forced_transition_s is None else forced_transition_s) * (1.0 + 0.0 * ue[:, 0])
@@ -397,41 +446,40 @@ def march_direct_batch(s, ue_batch, Re_ref_batch, xp=None, *, ncrit=9.0, forced_
     xsep = 0.0 * re + nan
     stop = (0.0 * re) > 1.0
 
-    # First station.
-    if theta0 is None and bool(xp.all(ue[:, 0] <= 0.0)):
-        hs0 = stagnation_shape_factor()
-        f0 = float(cl.laminar_cf_factor(hs0)[0])
-        a = ue[:, 1] / (sv[1] - sv[0])
-        th1 = xp.sqrt(f0 / ((2.0 + hs0) * re * a))
-        TH[:, 0] = th1
-        TH[:, 1] = th1
-        DS[:, 0] = hs0 * th1
-        DS[:, 1] = hs0 * th1
+    # Each row selects its own first station. The stagnation start fixes
+    # stations 0 and 1; a flat-plate start at positive s fixes only station 0.
+    stag_start = (ue[:, 0] <= 0.0) & (theta0 is None)
+    hb = blasius_shape_factor()
+    fb = float(cl.laminar_cf_factor(hb)[0])
+    if theta0 is not None:
+        TH[:, 0] = theta0 * (1.0 + 0.0 * re)
+        DS[:, 0] = hb * TH[:, 0]
         C[:, 0] = 0.0
+        start = 1
+    elif float(sv[0]) > 0.0:
+        safe_u0 = xp.where(stag_start, 1.0 + 0.0 * re, ue[:, 0])
+        TH[:, 0] = xp.sqrt(2.0 * fb * sv[0] / (re * safe_u0))
+        DS[:, 0] = hb * TH[:, 0]
+        C[:, 0] = 0.0
+        start = 1
+    else:
+        th1 = xp.sqrt(2.0 * fb * (sv[1] - sv[0]) / (re * ue[:, 1]))
+        TH[:, 0] = 0.0
+        DS[:, 0] = 0.0
+        C[:, 0] = 0.0
+        TH[:, 1] = th1
+        DS[:, 1] = hb * th1
         C[:, 1] = 0.0
         start = 2
-    else:
-        hb = blasius_shape_factor()
-        fb = float(cl.laminar_cf_factor(hb)[0])
-        if theta0 is not None:
-            TH[:, 0] = arr(theta0) * (1.0 + 0.0 * re)
-            DS[:, 0] = hb * TH[:, 0]
-            C[:, 0] = 0.0
-            start = 1
-        elif float(sv[0]) > 0.0:
-            TH[:, 0] = xp.sqrt(2.0 * fb * sv[0] / (re * ue[:, 0]))
-            DS[:, 0] = hb * TH[:, 0]
-            C[:, 0] = 0.0
-            start = 1
-        else:
-            th1 = xp.sqrt(2.0 * fb * (sv[1] - sv[0]) / (re * ue[:, 1]))
-            TH[:, 0] = 0.0
-            DS[:, 0] = 0.0
-            C[:, 0] = 0.0
-            TH[:, 1] = th1
-            DS[:, 1] = hb * th1
-            C[:, 1] = 0.0
-            start = 2
+    if bool(xp.any(stag_start)):
+        hs0 = stagnation_shape_factor()
+        f0 = float(cl.laminar_cf_factor(hs0)[0])
+        a = ue[stag_start, 1] / (sv[1] - sv[0])
+        th1 = xp.sqrt(f0 / ((2.0 + hs0) * re[stag_start] * a))
+        for j in (0, 1):
+            TH[stag_start, j] = th1
+            DS[stag_start, j] = hs0 * th1
+            C[stag_start, j] = 0.0
     post = (0.0 * re) > 1.0
     p_th, p_ds, p_n, p_u, p_dx, p_wf = (0.0 * re for _ in range(6))
     for i in range(start, n):
@@ -440,12 +488,12 @@ def march_direct_batch(s, ue_batch, Re_ref_batch, xp=None, *, ncrit=9.0, forced_
         th1, ds1, c1, u1 = TH[:, i - 1], DS[:, i - 1], C[:, i - 1], ue[:, i - 1]
         u2 = ue[:, i]
         dx = (sv[i] - sv[i - 1]) * (1.0 + 0.0 * re)
-        act = ~stop
+        act = ~stop & (~stag_start if i == 1 else True)
         lam = act & ~TURB[:, i - 1]
         trb = act & TURB[:, i - 1]
-        new_th = 0.0 * re + nan
-        new_ds = 0.0 * re + nan
-        new_c = 0.0 * re + nan
+        new_th = TH[:, i] * 1.0
+        new_ds = DS[:, i] * 1.0
+        new_c = C[:, i] * 1.0
         new_turb = TURB[:, i - 1] | False
         failed = (0.0 * re) > 1.0
         sub_s = (th1, ds1, c1, u1)
@@ -467,10 +515,10 @@ def march_direct_batch(s, ue_batch, Re_ref_batch, xp=None, *, ncrit=9.0, forced_
             if bool(xp.any(go)):
                 jdx = idx[go]
                 stj = tuple(a[jdx] for a in sub_s)
+                w = _march_fraction(xp, stj, n2[go], dx[jdx], re[jdx], nc[jdx], wf[go])
                 g_c = _turbulent_ceq_sqrt(xp, t2[go], d2[go], u2[jdx], re[jdx])
                 t3, d3, c3, ok3, w3 = station_newton(eq.TRANSITION, stj, u2[jdx], dx[jdx], re[jdx],
-                                                     (t2[go], d2[go], g_c), ncrit=nc[jdx],
-                                                     w_forced=wf[go])
+                                                     (t2[go], d2[go], g_c), w_forced=w)
                 new_th[jdx] = t3
                 new_ds[jdx] = d3
                 new_c[jdx] = c3
@@ -479,7 +527,7 @@ def march_direct_batch(s, ue_batch, Re_ref_batch, xp=None, *, ncrit=9.0, forced_
                 post[jdx] = True
                 p_th[jdx], p_ds[jdx], p_n[jdx], p_u[jdx] = stj[0], stj[1], stj[2], stj[3]
                 p_dx[jdx] = dx[jdx]
-                p_wf[jdx] = wf[go]
+                p_wf[jdx] = w
                 wcl = xp.where(w3 < 0.0, 0.0 * w3, xp.where(w3 > 1.0, 1.0 + 0.0 * w3, w3))
                 xtr[jdx] = s1v + wcl * (sv[i] - s1v)
         for kind, sel in ((eq.POST, trb & post_prev), (eq.TURBULENT, trb & ~post_prev)):
@@ -489,8 +537,7 @@ def march_direct_batch(s, ue_batch, Re_ref_batch, xp=None, *, ncrit=9.0, forced_
             st = tuple(a[idx] for a in sub_s)
             extra = {}
             if kind == eq.POST:
-                extra = dict(st0=(p_th[idx], p_ds[idx], p_n[idx], p_u[idx]), dxi0=p_dx[idx], ncrit=nc[idx],
-                             w_forced=p_wf[idx])
+                extra = dict(st0=(p_th[idx], p_ds[idx], p_n[idx], p_u[idx]), dxi0=p_dx[idx], w_forced=p_wf[idx])
             t2, d2, c2, ok, _ = station_newton(kind, st, u2[idx], dx[idx], re[idx], (st[0], st[1], st[2]),
                                                **extra)
             new_th[idx] = t2
@@ -516,14 +563,14 @@ def march_direct_batch(s, ue_batch, Re_ref_batch, xp=None, *, ncrit=9.0, forced_
     cf_l = 2.0 * cl.laminar_cf_factor(xp.where(TURB, 2.6 + 0.0 * H, H), xp=xp)[0] / rt
     cf_t = cl.turbulent_cf(xp.where(TURB, H, 1.4 + 0.0 * H), xp.where(TURB, rt, 1e4 + 0.0 * rt), xp=xp)[0]
     Cf = xp.where(TURB, cf_t, cf_l)
-    Cf = xp.where(stag, nan + 0.0 * Cf, Cf)
+    Cf = xp.where(stag | lead, nan + 0.0 * Cf, Cf)
     ctau = xp.where(TURB, C * C, nan + 0.0 * C)
     nn = xp.where(TURB, nan + 0.0 * C, C)
     m = ue * DS
     if xp is np:
-        trans = np.gradient(m, sv, axis=1) if n > 2 else (m[:, 1:] - m[:, :-1]) / (sv[1:] - sv[:-1])
+        trans = np.gradient(m, sv, axis=1)
     else:
-        trans = xp.gradient(m, spacing=(sv,), dim=1)[0] if n > 2 else (m[:, 1:] - m[:, :-1]) / (sv[1:] - sv[:-1])
+        trans = xp.gradient(m, spacing=(sv,), dim=1)[0]
     return BoundaryLayerResult(
         s=sv,
         ue=ue,
@@ -564,6 +611,12 @@ def march_direct(s, ue, Re_ref, *, ncrit=9.0, forced_transition_s=None, theta0=N
     -------
     BoundaryLayerResult
         Arrays of shape (n,).
+
+    Raises
+    ------
+    InputError
+        The stations, edge velocities, Reynolds number or initial
+        thickness fail the checks of :func:`march_direct_batch`.
     """
     r = march_direct_batch(
         s,

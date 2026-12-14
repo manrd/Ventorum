@@ -205,6 +205,24 @@ def test_parser_refuses_truncated_output(tmp_path):
         parse_ft(full[:200])
 
 
+@pytest.mark.parametrize("name, label, bad", [
+    ("rect_ft.txt", "CLtot", "1.234E-"),
+    ("rect_ft.txt", "CLtot", "1.234E"),
+    ("rect_st.txt", "CLa", "2.345E+"),
+    ("rect_st.txt", "CLa", "2.345x"),
+])
+def test_parser_refuses_an_incomplete_number(name, label, bad):
+    """Regression: a truncated exponent was read as its mantissa (1.234E- as 1.234)."""
+    import re
+
+    text = (DATA / name).read_text(encoding="utf-8")
+    corrupt, n = re.subn(label + r"(\s*=\s*)\S+", lambda m: label + m.group(1) + bad, text, count=1)
+    assert n == 1
+    parse = parse_ft if name.endswith("ft.txt") else parse_st
+    with pytest.raises(ValueError, match=label):
+        parse(corrupt)
+
+
 def test_out_dir_inside_repository_is_refused(tmp_path):
     """An output folder inside the repository is refused before writing."""
     with pytest.raises(ValueError, match="inside the repository"):
@@ -433,6 +451,7 @@ def _fake_solve_avl(fail_at=None):
             CLtot=0.1 * alpha_deg, Cmtot=-0.02 * alpha_deg, CYtot=-0.01 * beta_deg,
             Cl_prim=-0.003 * beta_deg, Cn_prim=0.002 * beta_deg,
             CLa=999.0, Cma=-999.0, CYb=999.0, Clb=999.0, Cnb=999.0, Xnp=99.0,
+            CLq=2.0, Clp=-0.4,
         )
         return case, AvlRunResult(ok=True, banner="Athena Vortex Lattice Program Version 3.52",
                                   forces=parsed, stabderivs=parsed)
@@ -510,6 +529,78 @@ def _fake_timing() -> dict:
         "avl_failed_runs": {"avl_native": 0, "avl_enhanced": 0, "avl_session": 0},
         "workers": 2, "repeats": 1,
     }
+
+
+def _comparison_text(record):
+    """Render one record with fixed metadata and no timing run."""
+    meta = {"date": "d", "ventorum_version": "v", "git_commit": "c", "avl_banner": "b",
+            "cpu_cores": 2, "workers": 2}
+    return compare.write_markdown(meta, [dict(record, timing=_fake_timing())])
+
+
+@pytest.mark.parametrize("h", [None, 0.5])
+def test_rate_comparison_uses_stability_axes_and_the_base_condition(tmp_path, monkeypatch, h):
+    """Check both wake columns against the rate solver and the AVL ST table."""
+    monkeypatch.setattr(compare, "solve_avl", _fake_solve_avl())
+    spec = _small_spec(h)
+    record = compare.run_set(None, spec, 6, [-4.0, 4.0], tmp_path, 10.0)
+    derivs = record["derivatives"]
+    text = _comparison_text(record)
+    assert "not available yet" not in text
+    assert "stability axes" in text and "p b/(2V)" in text
+    assert derivs["avl_rates"]["CLq"] == 2.0
+    for wake in ("body", "freestream"):
+        rates = derivs[f"ventorum_{wake}_rates"]
+        if h is not None and wake == "body":
+            assert rates is None
+            continue
+        cond = vt.FlightCondition(V_inf=compare.V_INF, alpha=np.radians(4.0), h=h)
+        settings = compare.ventorum_settings(6, wake)
+        expected = vt.rate_derivatives(spec["build"](), cond, settings, axes="stability")
+        assert set(rates) == set(compare.RATE_VARS)
+        for key, value in expected.derivatives.items():
+            assert rates[key.replace("_", "")] == pytest.approx(value, rel=1e-12, abs=1e-14)
+    for name in compare.RATE_VARS:
+        row = next(line for line in text.splitlines() if line.startswith(f"| {name} |"))
+        cells = [c.strip() for c in row.strip("|").split("|")]
+        avl = derivs["avl_rates"][name]
+        assert float(cells[3]) == avl
+        for i, wake in enumerate(("body", "freestream"), start=1):
+            rates = derivs[f"ventorum_{wake}_rates"]
+            if rates is None:
+                assert cells[i] == cells[i + 3] == "n/a"
+            else:
+                assert float(cells[i]) == pytest.approx(rates[name], rel=0, abs=5e-7)
+                assert float(cells[i + 3]) == pytest.approx(rates[name] - avl, rel=0, abs=5e-7)
+
+
+def test_rate_comparison_reports_failures_separately(tmp_path, monkeypatch):
+    """Failed rate solves leave the other wake and the static results intact."""
+    real = vt.rate_derivatives
+
+    def broken(ac, condition, settings, **kwargs):
+        if settings.wake_alignment == "body":
+            raise RuntimeError("rate solver failure")
+        return real(ac, condition, settings, **kwargs)
+
+    monkeypatch.setattr(compare, "solve_avl", _fake_solve_avl(fail_at=(4.0, 0.0)))
+    monkeypatch.setattr(vt, "rate_derivatives", broken)
+    record = compare.run_set(None, _small_spec(), 6, [4.0], tmp_path, 10.0)
+    derivs = record["derivatives"]
+    assert derivs["ventorum_body"] is not None and derivs["ventorum_body_rates"] is None
+    assert derivs["avl_rates"] is None
+    text = _comparison_text(record)
+    assert "rate solver failure" in text
+    rate = derivs["ventorum_freestream_rates"]["Clp"]
+    assert f"| Clp | failed | {rate:.6f} | failed | n/a | n/a |" in text
+
+
+def test_rate_comparison_without_a_base_row(tmp_path, monkeypatch):
+    """An omitted AVL base angle gives no comparison for that angle."""
+    monkeypatch.setattr(compare, "solve_avl", _fake_solve_avl())
+    record = compare.run_set(None, _small_spec(), 6, [2.0], tmp_path, 10.0)
+    assert record["derivatives"]["avl_rates"] is None
+    assert "the sweep has no alpha = 4 deg row" in _comparison_text(record)
 
 
 def test_failed_ventorum_solve_reads_failed(tmp_path, monkeypatch):
@@ -596,3 +687,24 @@ def test_avl_mirror_copy_equals_yduplicate(tmp_path):
     assert res_m.ok and res_d.ok, (res_m.error, res_d.error)
     for key in ("CLtot", "CDff", "Cmtot", "Cltot", "Cntot", "CYtot"):
         assert res_m.forces[key] == pytest.approx(res_d.forces[key], abs=2e-5), key
+
+
+def test_writer_ground_pitch_incidence_follows_the_local_dihedral():
+    """In ground effect a vertical fin gets no pitch incidence; a dihedral wing gets alpha cos(dihedral)."""
+    from ventorum.core.datatypes import LiftingSurface, WingSection
+
+    dihedral = np.radians(20.0)
+    wing = LiftingSurface(name="wing", semi_span=4.0, dihedral=dihedral,
+                          sections=[WingSection(0.0, 1.0), WingSection(1.0, 1.0)])
+    fin = LiftingSurface(name="fin", semi_span=1.0, is_symmetric=False, dihedral=np.pi / 2,
+                         position=np.array([3.0, 0.0, 0.0]),
+                         sections=[WingSection(0.0, 0.8), WingSection(1.0, 0.6)])
+    alpha_deg = 4.0
+    case = build_case(Aircraft(name="a", surfaces=[wing, fin]), SolverSettings(n_panels=8, n_chord=4),
+                      alpha_deg=alpha_deg, ground_h=2.0)
+    secs = _sections(case.avl_text)
+    assert len(secs) == 4
+    for _x, _y, _z, _chord, ainc in secs[:2]:
+        assert ainc == pytest.approx(alpha_deg * np.cos(dihedral), abs=1e-6)
+    for _x, _y, _z, _chord, ainc in secs[2:]:
+        assert ainc == pytest.approx(0.0, abs=1e-9)

@@ -22,8 +22,8 @@ Forces and moments from a solved vortex lattice.
   chapter on subsonic compressible flow over airfoils) scales every
   section pressure coefficient by ``1 / beta``, ``beta = sqrt(1 - M^2)``.
   The solve on the stretched lattice gives this scaling to the lift and
-  to the camber lift. The constant section moment ``Cm0`` of a linear
-  airfoil is added here, so it gets the factor ``1 / beta`` here. The
+  to the camber lift. Apply the same factor to the constant section
+  moment ``Cm0`` of a linear airfoil and the one-row pitch damping. The
   effective section angle uses the compressible section slope:
   ``alpha_eff = alpha_L0 + Cl / (a0 / beta)``.
 * Body rates (``FlightCondition.p, q, r``): the onset velocity at each
@@ -33,7 +33,7 @@ Forces and moments from a solved vortex lattice.
   and the section moment of each strip (at the quarter chord). The
   geometric angle of a strip uses the onset at its three-quarter chord.
   The section lift coefficient ``Cl`` of a strip and its effective angle
-  ``alpha_L0 + Cl / a0`` use the dynamic pressure of the onset at the
+  ``alpha_L0 + Cl beta / a0`` use the dynamic pressure of the onset at the
   quarter chord, ``Cl = 2 Gamma / (|U_qc| c)``; the free-stream value
   ``2 Gamma / (V_inf c)`` is kept as ``Cl_freestream``.
   The wake and the Trefftz plane stay along the free stream. Thus the strip
@@ -44,7 +44,8 @@ Forces and moments from a solved vortex lattice.
   ``local_lift = Cl (rho |U_qc|^2 / 2) c``; without rates it is
   ``rho V_inf Gamma``. With one
   chordwise panel, the section moment gets the thin-airfoil term of the
-  chordwise change of the rotation velocity (-pi/4 per unit q c / (2 V)).
+  chordwise change of the rotation velocity (-pi/(4 beta) per unit
+  q c / (2 V) at zero rate on a straight wing).
 
 Reported moments use the standard aircraft convention (body axes x forward,
 y right, z down): ``Cl > 0`` right wing down, ``Cm > 0`` nose up,
@@ -154,6 +155,13 @@ def trefftz_induced_drag(
     seg_len : (n_strips,)
         Length of each strip projected on the Trefftz plane [m].
     """
+    from ventorum.utils.validation import _check_array, _finite_value
+
+    _check_array("strip_gamma [m^2/s]", strip_gamma, (lattice.n_strips,), finite=False)
+    _check_array("wake_dir [-]", wake_dir, (3,))
+    _finite_value("rho [kg/m^3]", rho)
+    if rho <= 0.0:
+        raise ValueError(f"rho={rho!r} kg/m^3 must be > 0.")
     D_i, w_n, seg_len = trefftz_induced_drag_batch(
         lattice, np.asarray(strip_gamma, dtype=float)[None, :], np.asarray(wake_dir, dtype=float)[None, :],
         np.array([float(rho)]), [ground])
@@ -197,6 +205,13 @@ def trefftz_induced_drag_batch(
     seg_len : (K, n_strips)
         Length of each strip projected on the Trefftz plane [m].
     """
+    from ventorum.utils.validation import _check_array
+
+    _check_array("strip_gammas [m^2/s]", strip_gammas, (None, lattice.n_strips), finite=False)
+    _check_array("wake_dirs [-]", wake_dirs, (len(strip_gammas), 3))
+    _check_array("rho [kg/m^3]", rho, (len(strip_gammas),))
+    if np.any(np.asarray(rho) <= 0.0):
+        raise ValueError("rho [kg/m^3] must be > 0.")
     K, n_s = strip_gammas.shape
     te_l, te_r = lattice.te_left, lattice.te_right
     d, pl, pr, seg, seg_len, q = _trefftz_trace(lattice, wake_dirs)
@@ -428,7 +443,11 @@ def trefftz_lateral_batch(
             same = np.all(np.abs(G[:, left] - G[:, lattice.strip_mirror[left]]) <= 1e-12 * g_max[:, None], axis=1)
             sym = cand & same
             cy[sym] = 0.0
-            cn[sym] = 0.0
+            # The yaw moment of a symmetric drag distribution is 0 only about a
+            # reference point on the plane y = 0; off that plane the drag has
+            # the arm y_ref, and the computed value above is kept.
+            if float(rp[1]) == 0.0:
+                cn[sym] = 0.0
     return cy, cn
 
 
@@ -826,86 +845,98 @@ def _leg_force_rules_geometric(lattice: VortexLattice) -> tuple[np.ndarray, np.n
                        JOIN_TOL_CHORD_MAX_FRACTION * chord)
     mid = 0.5 * (start + end)
     n_legs = start.shape[0]
-    parent = np.arange(n_legs)
-
-    def find(i: int) -> int:
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-
-    def on_each_other(i: int, j: int, t: float) -> bool:
-        # The join measure: end points near the other line, and along it near the other end points.
-        ui = seg[i] / length[i]
-        uj = seg[j] / length[j]
-
-        def perp(p, o, u):
-            d = p - o
-            return np.linalg.norm(d - (d @ u) * u)
-
-        gap = max(perp(start[j], start[i], ui), perp(end[j], start[i], ui),
-                  perp(start[i], start[j], uj), perp(end[i], start[j], uj))
-        if not gap < t:
-            return False
-        s0 = (start[j] - start[i]) @ ui
-        s1 = (end[j] - start[i]) @ ui
-        li = length[i]
-        return bool((abs(s0) < t and abs(s1 - li) < t) or (abs(s1) < t and abs(s0 - li) < t))
-
     valid = length > 0.0
     idx = np.flatnonzero(valid)
+    roots = np.arange(n_legs, dtype=np.int64)
     if idx.size > 1:
         tree = cKDTree(mid[idx])
-        for p, q in sorted(tree.query_pairs(float(np.max(tol_join[idx])))):
-            i, j = int(idx[p]), int(idx[q])
-            if strip[i] == strip[j] or group[i] != group[j]:
-                continue
-            if surf[i] == surf[j]:
-                t = JOIN_TOL_CHORD_FRACTION * max(chord[i], chord[j])
-            else:
-                t = min(tol_join[i], tol_join[j])
-            if on_each_other(i, j, t):
-                ri, rj = find(i), find(j)
-                if ri != rj:
-                    parent[max(ri, rj)] = min(ri, rj)
-    roots = np.array([find(i) for i in range(n_legs)], dtype=np.int64)
+        pq = tree.query_pairs(float(np.max(tol_join[idx])), output_type="ndarray")
+        if pq.size:
+            i = idx[pq[:, 0]]
+            j = idx[pq[:, 1]]
+            keep = (strip[i] != strip[j]) & (group[i] == group[j])
+            i, j = i[keep], j[keep]
+            # The join measure: end points near the other line, and along it
+            # near the other end points (all candidate pairs at once).
+            t = np.where(surf[i] == surf[j],
+                         JOIN_TOL_CHORD_FRACTION * np.maximum(chord[i], chord[j]),
+                         np.minimum(tol_join[i], tol_join[j]))
+            ui = seg[i] / length[i][:, None]
+            uj = seg[j] / length[j][:, None]
+
+            def perp(p: np.ndarray, o: np.ndarray, u: np.ndarray) -> np.ndarray:
+                d = p - o
+                along = np.einsum("ij,ij->i", d, u)
+                return np.linalg.norm(d - along[:, None] * u, axis=1)
+
+            gap = np.maximum.reduce([perp(start[j], start[i], ui), perp(end[j], start[i], ui),
+                                     perp(start[i], start[j], uj), perp(end[i], start[j], uj)])
+            s0 = np.einsum("ij,ij->i", start[j] - start[i], ui)
+            s1 = np.einsum("ij,ij->i", end[j] - start[i], ui)
+            li = length[i]
+            match = (gap < t) & (((np.abs(s0) < t) & (np.abs(s1 - li) < t))
+                                 | ((np.abs(s1) < t) & (np.abs(s0 - li) < t)))
+            if np.any(match):
+                from scipy.sparse import coo_matrix
+                from scipy.sparse.csgraph import connected_components
+
+                graph = coo_matrix((np.ones(int(np.sum(match))), (i[match], j[match])), shape=(n_legs, n_legs))
+                _, label = connected_components(graph, directed=False)
+                # The root of each group is its smallest leg index.
+                first = np.full(int(label.max()) + 1, n_legs, dtype=np.int64)
+                np.minimum.at(first, label, np.arange(n_legs, dtype=np.int64))
+                roots = first[label]
     kind = np.full(n_legs, LEG_FREE, dtype=np.int64)
     scale = np.ones(n_legs)
     counts = np.bincount(roots, minlength=n_legs)
     shared = valid & (counts[roots] > 1)
     kind[shared] = LEG_SHARED
-    for r in np.unique(roots[shared]):
-        members = np.flatnonzero(roots == r)
-        u = into[members]
-        fold = 0.0
-        for a in range(members.size):
-            for b in range(a + 1, members.size):
-                # The forward panels of a strip share the aft segment of
-                # their legs (hinge node to trailing edge): copies of one
-                # strip are not a fold.
-                if strip[members[a]] == strip[members[b]]:
-                    continue
-                # Angle between u_a and -u_b (no loss of digits near 0).
-                fold = max(fold, float(np.arctan2(np.linalg.norm(np.cross(u[a], u[b])), -(u[a] @ u[b]))))
-        if fold > LEG_KINK_ROUNDOFF_RAD:
-            kind[members] = LEG_KINK
-            scale[members] = max(0.0, 1.0 - fold / LEG_KINK_BLEND_RAD)
+    # Collect pairs from the former per-group fold loop. Copies of one
+    # strip are not a fold, even when they share the same aft segment.
+    pair_left, pair_right = [], []
+    shared_indices = np.flatnonzero(shared)
+    ordered = shared_indices[np.argsort(roots[shared_indices], kind="stable")]
+    group_sizes = counts[np.unique(roots[shared])]
+    group_starts = np.cumsum(group_sizes) - group_sizes
+    for size in np.unique(group_sizes):
+        members = ordered[group_starts[group_sizes == size, None] + np.arange(size)]
+        a, b = np.triu_indices(size, 1)
+        left, right = members[:, a].ravel(), members[:, b].ravel()
+        keep = strip[left] != strip[right]
+        pair_left.append(left[keep])
+        pair_right.append(right[keep])
+    if pair_left:
+        left, right = np.concatenate(pair_left), np.concatenate(pair_right)
+        u, v = into[left], into[right]
+        cross = np.cross(u, v)
+        # Batched vector products retain the scalar dot-product order.
+        sine = np.sqrt((cross[:, None, :] @ cross[:, :, None])[:, 0, 0])
+        cosine = (u[:, None, :] @ v[:, :, None])[:, 0, 0]
+        angle = np.arctan2(sine, -cosine)
+        fold = np.zeros(n_legs)
+        np.maximum.at(fold, roots[left], angle)
+        folded = shared & (fold[roots] > LEG_KINK_ROUNDOFF_RAD)
+        kind[folded] = LEG_KINK
+        scale[folded] = np.maximum(0.0, 1.0 - fold[roots[folded]] / LEG_KINK_BLEND_RAD)
     # A leg that matches no other leg is free only on a boundary edge of its
     # surface that is not joined. On an interior edge (for example at the end
     # of a control, where the chordwise panels of the two strips differ) it
     # keeps the tangential rule. On a joined edge it keeps the tangential rule
     # too, and the lattice gets a warning.
     unmatched = []
-    for i in np.flatnonzero(valid & (kind == LEG_FREE)):
-        sf = lattice.surfaces[int(surf[i])]
-        e = int(edge[i])
-        if 0 < e < np.asarray(sf.edge_le).shape[0] - 1:
-            kind[i] = LEG_SHARED
-            continue
+    # Classify all free legs of each surface together instead of looking
+    # up its edge arrays once for every leg.
+    for si, sf in enumerate(lattice.surfaces):
+        free = np.flatnonzero(valid & (kind == LEG_FREE) & (surf == si))
+        e = edge[free]
+        interior = (e > 0) & (e < np.asarray(sf.edge_le).shape[0] - 1)
+        kind[free[interior]] = LEG_SHARED
         joined = getattr(sf, "edge_joined", None)
-        if joined is not None and bool(joined[e]):
-            kind[i] = LEG_SHARED
-            unmatched.append(sf.name)
+        if joined is not None:
+            on_join = ~interior & joined[e]
+            if np.any(on_join):
+                kind[free[on_join]] = LEG_SHARED
+                unmatched.append(sf.name)
     if unmatched:
         names = ", ".join(f"'{n}'" for n in sorted(set(unmatched)))
         msg = (f"Joined edges of the surfaces {names} have chordwise legs that do not lie on the legs of the "
@@ -1034,6 +1065,9 @@ def compute_loads(
     -----
     This is :func:`compute_loads_batch` with one case.
     """
+    from ventorum.utils.validation import _check_array
+
+    _check_array("gamma_panel [m^2/s]", gamma_panel, (lattice.n_panels,), finite=False)
     return compute_loads_batch(
         lattice, np.asarray(gamma_panel, dtype=float)[None, :], [condition], S_ref, b_ref, c_ref,
         grounds=[ground], ref_point=ref_point,
@@ -1064,6 +1098,10 @@ def compute_loads_batch(
     each array operation acts on all cases at once. Each case gets the same
     result, to the last bit, as :func:`compute_loads` with its own inputs
     (the operations on one case are the same, in the same order).
+
+    With one chordwise panel, apply the pressure factor of H. Glauert
+    (1928) to the thin-airfoil pitch damping. With more rows, the
+    stretched lattice of B. H. Goethert (1946) gives this load directly.
 
     Parameters
     ----------
@@ -1097,6 +1135,17 @@ def compute_loads_batch(
     list of LoadsResult
         One result per case.
     """
+    from ventorum.utils.validation import (
+        _check_array, _check_reference_values, check_flight_condition_values, condition_is_checked,
+    )
+
+    for condition in conditions:
+        if not condition_is_checked(condition):
+            check_flight_condition_values(condition)
+    _check_reference_values(S_ref, b_ref, c_ref)
+    _check_array("gamma_panels [m^2/s]", gamma_panels, (len(conditions), lattice.n_panels), finite=False)
+    if ref_point is not None:
+        _check_array("ref_point [m]", ref_point, (3,))
     K = len(conditions)
     G = np.asarray(gamma_panels, dtype=float).reshape(K, -1)
     grounds = [None] * K if grounds is None else list(grounds)
@@ -1147,7 +1196,10 @@ def compute_loads_batch(
     v_ind = v_all[0]
     Vd = V[:, None, None] * D[:, None, :]
     rated = [k for k in range(K) if has_rates(conditions[k])]
-    U_mid = Vd if not rated else _onset_at(conditions, rated, Vd, mid, rp)
+    model = lattice.geom_cache.get("body_model")
+    wash = model if model is not None and model.tail.any() else None
+    local = range(K) if wash is not None else rated
+    U_mid = Vd if not local else _onset_at(conditions, rated, Vd, mid, rp, wash, lattice.panel_strip)
     F_panel = rho[:, None, None] * G[:, :, None] * _cross(U_mid + v_ind, l_vec)
     M_geo = np.sum(_cross(mid - rp, F_panel), axis=1)
     if use_leg:
@@ -1161,7 +1213,7 @@ def compute_loads_batch(
         # velocity along the edge line, so no force. Free edge: the full
         # velocity (the side-edge force). The onset velocity includes the
         # body rates when a case has them.
-        U_leg = Vd if not rated else _onset_at(conditions, rated, Vd, leg_mid, rp)
+        U_leg = Vd if not local else _onset_at(conditions, rated, Vd, leg_mid, rp, wash, lattice.panel_strip)
         V_leg = U_leg + v_leg
         V_leg = V_leg - np.sum(V_leg * leg_normal, axis=-1)[:, :, None] * leg_normal
         F_leg = (rho[:, None, None] * (g_leg * leg_scale)[:, :, None]) * _cross(V_leg, leg_vec)
@@ -1182,7 +1234,7 @@ def compute_loads_batch(
     alpha_geom = np.empty((K, n_s))
     for k in range(K):
         alpha_geom[k] = np.arctan2(lattice.normal @ D[k], lattice.chord_dir @ D[k])
-    if rated:
+    if local:
         # Local onset of each strip: at the three-quarter chord for the
         # geometric angle, at the quarter chord for the profile drag and the
         # section moment (direction and dynamic pressure). The points are at
@@ -1191,20 +1243,20 @@ def compute_loads_batch(
         # control point instead, where its boundary condition applies. The
         # geometric angle here gives only the output alpha_i.
         p34 = lattice.qc_mid + 0.5 * chord[:, None] * lattice.chord_dir
-        U34 = _onset_at(conditions, rated, Vd, p34, rp)
-        U_qc = _onset_at(conditions, rated, Vd, lattice.qc_mid, rp)
-        for k in rated:
+        U34 = _onset_at(conditions, rated, Vd, p34, rp, wash)
+        U_qc = _onset_at(conditions, rated, Vd, lattice.qc_mid, rp, wash)
+        for k in local:
             alpha_geom[k] = np.arctan2(np.sum(lattice.normal * U34[k], axis=1),
                                        np.sum(lattice.chord_dir * U34[k], axis=1))
         # Section lift coefficient on the local dynamic pressure: 2 Gamma /
         # (|U_qc| c), with U_qc the onset (free stream and body rates, no
         # induced velocity) at the quarter-chord mid-point of the strip, the
         # point of the profile drag and the section moment. The effective
-        # angle alpha_L0 + Cl / a0 then uses one normalisation, as the
+        # angle alpha_L0 + Cl beta / a0 then uses one normalisation, as the
         # lifting-line solve does with its local onset.
         Cl = Cl_ff.copy()
         speed_qc = np.linalg.norm(U_qc, axis=-1)
-        for k in rated:
+        for k in local:
             Cl[k] = 2.0 * strip_gamma[k] / (speed_qc[k] * chord)
     # Prandtl-Glauert factor beta = sqrt(1 - M^2) of each case (1 without a
     # Mach number, so the incompressible results do not change).
@@ -1242,17 +1294,17 @@ def compute_loads_batch(
     if rated and lattice.n_chord == 1:
         # One chordwise panel has no chordwise load. Thin-airfoil theory: a
         # normal velocity that grows along the chord at the rate k [1/s]
-        # gives Cm_c/4 = -(pi / 8) k c / U (-pi/4 per unit q c / (2 V) for a
-        # pitch rate). The lift part is in the three-quarter-chord onset.
+        # gives Cm_c/4 = -(pi / 8) k c / (beta |U34|). The onset at the
+        # three-quarter chord already accounts for the lift.
         for k in rated:
             omega = rotation_vector(conditions[k])
             slope = -np.sum(lattice.normal * _cross(omega[None, :], lattice.chord_dir), axis=1)
-            Cm_s[k] = Cm_s[k] - (np.pi / 8.0) * slope * chord / np.linalg.norm(U34[k], axis=1)
+            Cm_s[k] = Cm_s[k] - (np.pi / 8.0) * slope * chord / (pg_beta[k] * np.linalg.norm(U34[k], axis=1))
     has_profile = np.any(Cd_p != 0.0, axis=1)
 
     # Profile drag along the free stream (the local onset with body
     # rates), applied at the strip quarter chord.
-    if rated:
+    if local:
         speed = speed_qc
         D_loc = U_qc / speed[:, :, None]
         q_loc = 0.5 * rho[:, None] * speed * speed
@@ -1296,7 +1348,7 @@ def compute_loads_batch(
         sg = strip_gamma[k]
         rVk = float(rho[k]) * float(V[k])
         # Local lift rho |U_qc| Gamma [N/m]: the onset of the strip Cl.
-        lift_factor = rVk if k not in rated else float(rho[k]) * speed_qc[k]
+        lift_factor = rVk if k not in local else float(rho[k]) * speed_qc[k]
         out.append(loads_result(
             lattice, CL=CL, CDi=CDi, CDp=CDp, CD_total=CD_total if hp else None, e=e, AR=AR,
             Cl=-float(M[0]) / (qS * b_ref), Cm=float(M[1]) / (qS * c_ref), Cn=-float(M[2]) / (qS * b_ref),
@@ -1306,6 +1358,8 @@ def compute_loads_batch(
             force_total=F_total, moment_total=M,
             CY_farfield=float(CY_ff[k]), Cn_trefftz=float(Cn_tr[k]),
         ))
+        if model is not None:
+            model.add_loads(out[-1], conditions[k], S_ref, b_ref, c_ref, rp)
     return out
 
 
@@ -1315,15 +1369,23 @@ def _onset_at(
     Vd: np.ndarray,
     points: np.ndarray,
     rp: np.ndarray,
+    model=None,
+    strips: np.ndarray | None = None,
 ) -> np.ndarray:
     """Return the onset velocity [m/s] of K cases at *points* (m, 3), shape (K, m, 3).
 
     *Vd* (K, 1, 3) is the free-stream velocity of each case; the cases in
     *rated* (indices of the cases with body rates) add the rotation about *rp*.
+    With a body model, add the tail wash at the strip or panel points.
     """
     U = np.broadcast_to(Vd, (Vd.shape[0], points.shape[0], 3)).copy()
     for k in rated:
         U[k] += rotation_velocity(conditions[k], points, rp)
+    if model is not None:
+        # Each set of leg points has the same panel order as the bound vortices.
+        indices = slice(None) if strips is None else np.tile(strips, len(points) // len(strips))
+        for k, condition in enumerate(conditions):
+            U[k] += model.wash(points, indices, condition, rp)
     return U
 
 
@@ -1355,8 +1417,46 @@ def strip_onset_speed(
     """
     rp = np.zeros(3) if ref_point is None else np.asarray(ref_point, dtype=float)
     Vd = (float(condition.V_inf) * freestream_direction(condition.alpha, condition.beta)).reshape(1, 1, 3)
-    U = _onset_at([condition], [0] if has_rates(condition) else [], Vd, lattice.qc_mid, rp)
+    model = lattice.geom_cache.get("body_model")
+    U = _onset_at([condition], [0] if has_rates(condition) else [], Vd, lattice.qc_mid, rp, model)
     return np.linalg.norm(U[0], axis=-1)
+
+
+def max_onset_speed(
+    lattice: VortexLattice,
+    condition: FlightCondition,
+    ref_point: np.ndarray | None = None,
+) -> float:
+    """Return the largest onset speed [m/s] on the lifting surfaces of *lattice*.
+
+    The onset is the free stream plus the body-rate velocity about
+    *ref_point* [m], without the induced velocity. It is evaluated at the
+    leading- and trailing-edge nodes and the mean-surface points of
+    :meth:`VortexLattice.all_points` and at the strip quarter chords, on
+    both halves. The speed is the norm of a linear function of the
+    position, so its largest value on a surface is at an extreme point:
+    a pitch rate about the quarter-chord line, for example, gives its
+    largest speed at the leading or trailing edge.
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        The lattice of the case.
+    condition : FlightCondition
+        Flight condition with the body rates.
+    ref_point : numpy.ndarray or None
+        Centre of the rotation [m] (the moment reference point); None is the origin.
+
+    Returns
+    -------
+    float
+        The largest onset speed [m/s].
+    """
+    rp = np.zeros(3) if ref_point is None else np.asarray(ref_point, dtype=float)
+    points = np.vstack([lattice.all_points(), lattice.qc_mid])
+    Vd = (float(condition.V_inf) * freestream_direction(condition.alpha, condition.beta)).reshape(1, 1, 3)
+    U = _onset_at([condition], [0] if has_rates(condition) else [], Vd, points, rp)
+    return float(np.max(np.linalg.norm(U[0], axis=-1)))
 
 
 def loads_result(

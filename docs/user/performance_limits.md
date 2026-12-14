@@ -172,7 +172,7 @@ the outside law only where it is needed), measured with the same method
 5 per run, in ms): 12.5 to 10.9 at 20x4, 177.1 to 142.2 at 80x4, 750.2 to
 585.8 at 80x8, 6560 to 4987 at 160x12, so 13 % to 24 % faster. The same
 change made the PyTorch CPU kernel slower at small sizes, so it was not
-applied there. The limit remains.
+applied there. The limit remains. The kernel costs were measured on 2026-10-14.
 
 **How to remove the limit.** Fuse the projection and the core factor into
 one pass of the numpy and PyTorch kernels (fewer temporary arrays), and
@@ -191,7 +191,7 @@ small batches run on the CPU even on GPUs that would win them.
 on the machine from its GPU step, without extra timing: the smallest work
 where the GPU median beats the CPU median at 1 case (`min_work`), and the
 smallest winning case count from the 1 and 33 case timings at the smallest
-measured lattice (`min_cases`), stored in the profile (schema 3). The cost
+measured lattice (`min_cases`), stored since profile schema 3. The cost
 model decides whenever the panel count is known; the thresholds only decide
 when it is not known.
 
@@ -206,8 +206,10 @@ this entry uses the fixed panel crossover in
 The fallback still cannot fit every GPU. The dispatch reason states whether
 the panel profile or the fixed default decided.
 
-A full tuner run also measures the dense LU factorization of the 3D panel
-method on the CPU with SciPy and PyTorch at the panel workload sizes. The
+A full tuner run on a machine with a usable GPU (and Numba) also measures the
+dense LU factorization of the 3D panel method on the CPU with SciPy and
+PyTorch at the panel workload sizes. This CPU step is part of the panel
+step, so a run without a usable GPU skips it and SciPy stays the default. The
 tuner writes the faster backend to `settings.gpu.panel3d.cpu_lu` (or
 `settings.panel3d.cpu_lu`). Without a profile entry, SciPy is the default.
 The PyTorch path uses `torch.linalg.lu_factor` and `torch.linalg.lu_solve`
@@ -227,9 +229,9 @@ GPU would be faster. To see the crossovers on a machine, run
 
 ## PL-7: The 3D panel kernels run in float64 only
 
-**What happens.** The panel kernels decide whether a target point lies on the plane of a panel with a tolerance that follows the precision of the inputs and the size of the panel. In float32 this band is about 1e-5 of the panel scale. A wake panel of the default wake is long (50 times the largest chord), so its float32 band is about 0.3 mm for a 1 m chord. On a fine mesh, the body points near the trailing edge lie closer than that to the wake plane: in float32 their wake influence becomes zero, and the lift of the wing is wrong (by most of its value at the default mesh).
+**What happens.** The panel kernels use a tolerance to decide whether a target point lies on a panel plane. The half-width of the band is 32 times the machine epsilon of the input type times the panel scale. The scale is the distance from the origin to the centroid plus the panel diameter. In float32 the half-width is about 3.8e-6 of that scale. The default wake length is 50 times the largest chord. On a fine mesh, body points near the trailing edge can lie inside the band of a long wake panel. Their wake influence then becomes zero, which can remove most of the computed lift.
 
-**What Ventorum does now.** The numpy, Numba and Warp panel kernels refuse float32 inputs and float32 kernel arithmetic with a `ValueError`. The panel solver builds its geometry and assembles its matrices in float64 on every backend; on the GPU it rounds the assembled matrix to the solve precision (float32 by default) after the float64 assembly. Results of the solver do not change.
+**What Ventorum does now.** The numpy, Numba, Warp and PyTorch panel kernels refuse float32 inputs and float32 kernel arithmetic with a `ValueError`. The panel solver builds its geometry and assembles its matrices in float64 on every backend; on the GPU it rounds the assembled matrix to the solve precision (float32 by default) after the float64 assembly. Results of the solver do not change.
 
 **Cost.** The GPU assembly runs in float64, which consumer GPUs run at a fraction of their float32 rate.
 
@@ -243,32 +245,26 @@ GPU would be faster. To see the crossovers on a machine, run
 
 **Cost.** A failed probe adds about one stagnation window (12 to 50 Newton iterations) to an angle that then takes the continuation path, for example at 10 deg in ground effect. In the stop-rule sample of the theory manual the total work rises by 7 % (failed angles); the work of the converged angles falls by 17 %.
 
-**How to remove the limit.** The work regression is removed. The remaining extra work of a failed probe is a known cost.
+**How to remove the limit.** The work regression is removed. The remaining extra work of a failed probe is a known cost. The iteration counts were measured on 2026-11-11. The solver now reuses the failed probe when the cold attempt has the same stopping test and enough iterations to reach it. A residual-window retry can still require a new solve.
 
-## PL-9: `machine_capabilities` reports Apple MPS as a usable GPU (macOS)
+**Limits of the CPU speed-up.** At and below the low-Reynolds-number
+warning boundary, the solver retains the original full Newton LU and
+thread count. A stalled retry on a symmetric section can amplify changes
+in the order of floating-point sums. The batch runs these sequences
+outside the tuned pool. CUDA still evaluates the local station equations
+on the host. See [the viscous solver](../theory/panel2d_viscous.md).
 
-**Cause.** The hardware scan (`ventorum/hardware/detector.py`,
-`_detect_gpu_capabilities`) sets the GPU as available when PyTorch finds
-the Apple MPS device, and also when `nvidia-smi` lists a GPU but PyTorch
-has no CUDA build. The agent tool `machine_capabilities`
-(`ventorum/agent/tools.py`) copies this value to `gpu.available`, and its
-summary gives, for example, "GPU: Apple MPS". The GPU pipelines of the
-lattice solvers need CUDA and NVIDIA Warp. On these machines
-`gpu_pipeline.available` is false, and every solve runs on the CPU.
+## PL-9: A detected GPU can be unavailable to the pipelines
 
-**What Ventorum does now.** Nothing more. The `gpu_pipeline` part of the
-payload is correct; only `gpu.available` and the summary text can make an
-agent or a user expect GPU solves.
+**Cause.** The hardware scan can find an Apple MPS device or a GPU that
+only `nvidia-smi` sees. The GPU pipelines require a CUDA or ROCm device
+that PyTorch can use. NVIDIA Warp is optional.
 
-**Cost.** No solve becomes slower. An agent can plan for GPU speed that
-the machine does not give (for example large batches that it expects on
-the GPU). It is not tested on macOS.
-
-**How to remove the limit.** Options to study: state in `gpu` that the
-device is not usable by the GPU pipelines (for example a separate key for
-the pipelines, or the reason from `ventorum.gpu.unavailable_reason()` in
-the summary), and say "no CUDA GPU" in the summary when only MPS or
-`nvidia-smi` finds a device.
+**What Ventorum does now.** The agent tool `ventorum_machine_capabilities`
+reports detection in `gpu.available`. Its summary gives the pipeline
+availability and the reason when the pipelines cannot run. Check
+`gpu_pipeline.available` before you plan a GPU batch. With MPS alone,
+the lattice solvers run on the CPU. The macOS case is untested.
 
 ## PL-10: Parallel cases with Numba kernels need a thread-safe threading layer (macOS)
 
@@ -292,6 +288,102 @@ parallel plan) with the Numba kernels can stop the process.
 is `"workqueue"`, run the cases one at a time (one worker, all kernel
 threads in the case), and give the reason in the dispatch record. A test
 on macOS without libomp or TBB must show it.
+
+## PL-11: The float32 PyTorch GPU kernels compute a float64 guard product
+
+**Cause.** The vortex kernels of the lattice, ring and steady-wake
+families compute the cross product `(b - a) x (P - a)` of a segment. Near
+the line of the segment this product is sensitive to rounding. The float32
+Warp kernels compute it with compensated products of float32 pairs (see
+`ventorum.gpu.compensated`). The float32 PyTorch kernels compute it in
+float64: PyTorch gives no control of the fused multiply-add and of the
+rounding of one product, which the compensated products need.
+
+**What Ventorum does now.** The float32 PyTorch kernels accept the float32
+pair arguments of the Warp kernels and do not read them. Their results are
+as accurate as, or more accurate than, those of the compensated products.
+
+**Cost.** Consumer GPUs run float64 at a small fraction of their float32
+rate (1/16 on AMD RDNA2 and RDNA3 consumer cards, 1/32 or less on most
+NVIDIA consumer cards). The guard product is a large part of the float32
+kernel time, so the float32 PyTorch kernels are slower than they can be.
+On a GPU where the tuner selects the PyTorch kernels (all AMD GPUs), the
+float32 pipelines pay this cost.
+
+**How to remove the limit.** Port the compensated products to PyTorch, with
+tests on each vendor that a plain float32 product fails the same bound. The
+error-free products need a fused multiply-add with one rounding; this must
+be shown on ROCm and on CUDA before the port can replace the float64 product.
+
+## PL-12: The tuner chooses the GPU kernel backend from the lattice pipelines
+
+**Cause.** Where NVIDIA Warp and the PyTorch kernels can both run, the
+tuner (`ventorum-tune`) times sweeps of the lattice pipelines with each
+backend and stores one choice, `gpu.kernels`. The choice applies to the
+four families with PyTorch kernels (lattice, ring, vjp and panel3d).
+
+**What Ventorum does now.** The ring, vjp and panel3d families use the
+backend that the lattice sweeps select. `VENTORUM_GPU_KERNELS` sets the
+backend of all families for a process.
+
+**Cost.** On a GPU where the backends rank differently for another family
+(for example the 3D panel assembly), that family can run on the slower
+backend. Without Warp (AMD GPUs) there is no choice and no cost.
+
+**How to remove the limit.** Time each family with a case of its own and
+store one choice per family, with a test that the stored choice of each
+family is used.
+
+## Other macOS limits
+
+The following items have not been tested on macOS.
+
+### PL-13: XFOIL file paths
+
+The 64-character path limit in XFOIL can prevent a run when the macOS
+temporary folder has a long name. The limit applies to the full path,
+including the file name.
+
+### PL-14: Memory checks
+
+Each solver settings check runs `sysctl` to read physical memory.
+Repeated checks start a new process each time. If the query fails,
+Ventorum assumes 8 GB. This fallback can cause a false refusal on a
+machine with more memory.
+
+### PL-15: Accelerate BLAS
+
+`threadpoolctl` cannot limit the threads of Accelerate BLAS.
+Parallel cases can therefore use more threads than the plan assigns.
+
+### PL-16: Core types
+
+The parallel plan counts efficiency cores and performance cores equally.
+Without processor affinity, it cannot assign work to a specific core type.
+Cases with the same work can finish at different times.
+
+### PL-17: PyTorch on Intel Macs
+
+Ventorum requires PyTorch 2.2 or later. PyTorch releases after 2.2.2
+have no macOS x86_64 wheels. This limits the versions that an Intel Mac
+can install from wheels.
+
+### PL-18: Polar cache location
+
+The default polar cache is `~/.cache/ventorum/polars` on macOS too.
+This folder works but is outside the usual macOS cache folder.
+Set `VENTORUM_CACHE` to select a different parent folder.
+
+### PL-19: Free memory of the tuner
+
+The tuner (`ventorum-tune`) reads the free memory before it compares worker
+counts. macOS has no reading that Ventorum uses: `os.sysconf` has no free
+page count there, and Ventorum does not read `vm_stat`. The tuner then tries
+all worker counts. A MemoryError stops the larger trials and keeps the
+completed ones. The operating system can also compress or swap memory
+before Python gets a MemoryError, so a large trial can run slowly instead
+of failing. To remove the limit, read the free and compressible pages of
+`vm_stat` (or `host_statistics64`) and test the reading on a Mac.
 
 ## Ground-sweep solve
 
@@ -333,3 +425,14 @@ check or change the solver cache limits.
 ## Panel mesh node displacements
 
 The 3D panel mesh builders and factory refuse non-zero node displacements with `ValueError`; the vortex lattice supports them.
+
+## Acute VLM roots with incidence
+
+The two halves of a nearly vertical symmetric wing can interact
+strongly near their shared root. With nonzero root twist plus incidence,
+the root load can grow as the mesh gets finer. The VLM raises
+`ValidityError` if the opening is acute and the opposite half lies
+within the [root separation limit](../theory/vortex_lattice.md).
+The same check applies to a joined mirror pair. Check the root
+dihedral and the sum of twist and incidence against the intended
+geometry. Refinement alone cannot correct this problem.

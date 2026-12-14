@@ -20,7 +20,7 @@ import pytest
 
 import ventorum as vt
 from ventorum.aero.system import freestream_direction, ground_normal
-from ventorum.core.errors import GroundStrikeError, ValidityError
+from ventorum.core.errors import GroundStrikeError, InputError, ValidityError
 from ventorum.ground_effect.solver import find_bank_strike_limit
 from ventorum.ground_effect import sweep as sweep_mod
 from ventorum.ground_effect import (
@@ -310,6 +310,50 @@ def test_sweep_refuses_non_finite_angles(small_wing):
         GroundEffectSweep(small_wing, settings=_mesh(12, 2)).run_sweep([0.5], [float("nan")])
 
 
+@pytest.mark.parametrize("heights, alphas, name", [
+    ([1.0, 0.5, 1.5], [4.0], "heights"),
+    ([1.0, 1.0], [4.0], "heights"),
+    ([1.0], [2.0, 6.0, 4.0], "alphas_deg"),
+    ([1.0], [6.0, 4.0, 4.0], "alphas_deg"),
+])
+def test_sweep_refuses_unordered_or_repeated_coordinates(small_wing, heights, alphas, name):
+    """A grid difference needs distinct neighbours in order on each axis."""
+    sweep = GroundEffectSweep(small_wing, settings=_mesh(8, 2))
+    with pytest.raises(InputError, match=name):
+        sweep.run_sweep(heights, alphas, compute_strike_limit=False)
+
+
+def test_sweep_keeps_descending_coordinates_and_derivatives(small_wing):
+    """Reversing both grids preserves the derivatives at each flight state."""
+    sweep = GroundEffectSweep(small_wing, settings=_mesh(8, 2))
+    heights, alphas = [0.5, 1.0, 1.5], [2.0, 4.0, 6.0]
+    up = sweep.run_sweep(heights, alphas, compute_strike_limit=False)
+    down = sweep.run_sweep(heights[::-1], alphas[::-1], compute_strike_limit=False)
+    np.testing.assert_array_equal(down.heights, heights[::-1])
+    np.testing.assert_array_equal(down.alphas_deg, alphas[::-1])
+    assert down.result_at(0, 0, 0).CL == pytest.approx(up.CL[-1, -1, 0], rel=1e-12)
+    first = up.compute_stability_derivatives()
+    second = down.compute_stability_derivatives()
+    for key in ("CL_h", "Cm_h", "x_h", "x_alpha", "irodov_margin"):
+        assert np.all(np.isfinite(first[key]))
+        np.testing.assert_allclose(second[key], first[key][::-1, ::-1], rtol=1e-12, atol=1e-14)
+
+
+@pytest.mark.parametrize("bank", [-2.0, 0.0, 2.0])
+def test_tip_clearance_includes_the_flap_hinge(small_wing, bank):
+    """The hinge of a raised flap is below both ends of each tip [m]."""
+    small_wing.controls = [vt.ControlSurface("flap", hinge_x_c=0.75, deflection=np.radians(-10.0))]
+    result = analyze_ground_effect(
+        small_wing, h=0.6, alpha_deg=5.0, phi_deg=bank, height_ref="ref",
+        settings=_mesh(8, 8), compute_strike_limit=False,
+    )
+    phi = np.radians(bank)
+    centre = 0.6 - 0.75 * np.sin(np.radians(5.0)) * np.cos(phi)
+    dy = small_wing.semi_span * np.sin(phi)
+    assert result.h_tip_left == pytest.approx(centre + dy, abs=1e-12)
+    assert result.h_tip_right == pytest.approx(centre - dy, abs=1e-12)
+
+
 def test_mirrored_half_wings_tip_clearance(small_wing):
     """Two mirrored half wings give the same tip clearances as one symmetric wing."""
     half = vt.LiftingSurface(
@@ -331,6 +375,69 @@ def test_mirrored_half_wings_tip_clearance(small_wing):
 def test_fourier_in_ground_effect_raises_validity_error(small_wing):
     with pytest.raises(ValidityError, match="Fourier"):
         analyze_ground_effect(small_wing, h=1.0, settings=_mesh(12, 2), solver="fourier")
+
+
+@pytest.mark.parametrize("solver, solver_type", [("panel3d", "vlm"), (None, "3dp")])
+def test_sweep_refuses_panel3d_like_single_case(small_wing, solver, solver_type):
+    """Refuse the solver before the sweep can record a failed grid point."""
+    settings = vt.SolverSettings(solver_type=solver_type, n_panels=8, n_chord=2)
+    with pytest.raises(ValidityError, match="FlightCondition") as single:
+        analyze_ground_effect(small_wing, h=1.0, solver=solver, settings=settings)
+    with pytest.raises(ValidityError) as sweep:
+        GroundEffectSweep(small_wing, solver=solver, settings=settings).run_sweep([1.0])
+    assert str(sweep.value) == str(single.value)
+
+
+def test_sweep_refuses_fourier_like_single_case(small_wing):
+    """The Fourier solver has no ground effect: the sweep refuses it before it starts, as a single case."""
+    settings = vt.SolverSettings(solver_type="fourier", n_panels=8)
+    with pytest.raises(ValidityError, match="Fourier") as single:
+        analyze_ground_effect(small_wing, h=1.0, settings=settings)
+    with pytest.raises(ValidityError) as sweep:
+        GroundEffectSweep(small_wing, settings=settings).run_sweep([1.0])
+    assert str(sweep.value) == str(single.value)
+
+
+def test_totals_of_an_empty_result_is_none():
+    from ventorum.ground_effect.state import GroundEffectCondition, GroundEffectResult
+
+    assert GroundEffectResult(condition=GroundEffectCondition(h=1.0)).totals is None
+
+
+def test_sweep_explicit_lattice_solver_overrides_panel_settings(small_wing):
+    settings = vt.SolverSettings(solver_type="panel3d", n_panels=8, n_chord=2)
+    sweep = GroundEffectSweep(small_wing, solver="vlm", settings=settings)
+    result = sweep.run_sweep([1.0], compute_strike_limit=False).result_at(0, 0, 0)
+    assert result.solver_type == "vlm"
+    assert result.totals is result.solver_result.totals
+
+
+def test_ground_effect_totals_are_read_only(small_wing):
+    """The property gives the original solver totals, with body-axis moments."""
+    result = analyze_ground_effect(small_wing, h=1.0, phi_deg=2.0, settings=_mesh(8, 2),
+                                   compute_strike_limit=False)
+    assert result.totals is result.solver_result.totals
+    assert result.totals.Cl == result.Cl_body
+    with pytest.raises(AttributeError):
+        result.totals = result.solver_result.totals
+
+
+def test_te_height_and_ground_strike_without_bank_search(wig_aircraft):
+    """The main wing sets the height [m]. A lower tail can still touch the ground."""
+    wing, tail = wig_aircraft.surfaces
+    tail.position[2] = -0.25
+    aircraft = vt.Aircraft(surfaces=[tail, wing])
+    settings = _mesh(8, 2)
+    options = {"height_ref": "te", "compute_strike_limit": False}
+    with pytest.raises(GroundStrikeError):
+        analyze_ground_effect(aircraft, h=0.2, alpha_deg=0.0, settings=settings, **options)
+    sweep = GroundEffectSweep(aircraft, settings=settings).run_sweep([0.2, 0.6], [0.0, 2.0], **options)
+    assert sweep.is_strike[:, 0, 0].tolist() == [True, False]
+    assert sweep.result_at(0, 0, 0) is None
+    assert sweep.result_at(1, 0, 0).h_min == pytest.approx(0.6 - 0.25, abs=1e-12)
+    # The wing root chord is 1 m. At positive pitch its leading edge is higher.
+    assert sweep.result_at(1, 1, 0).h_ref == pytest.approx(0.6 + np.sin(np.radians(2.0)), abs=1e-12)
+    assert np.isnan(sweep.phi_strike_limit).all()
 
 
 def test_sweep_fixes_n_chord_from_lowest_height(small_wing):

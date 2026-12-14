@@ -13,6 +13,27 @@ import sys
 import numpy as np
 from Cython.Build import cythonize
 from setuptools import Extension, setup
+from setuptools.command.build_ext import build_ext
+from setuptools.errors import CCompilerError, ExecError, PlatformError
+
+
+class _OptionalBuildExt(build_ext):
+    """Treat both kernels as one optional build, including compiler setup."""
+
+    def run(self):
+        """Continue with the Python package if the compiler fails."""
+        # Compiler setup can fail before the first extension. Also, cythonize
+        # can discard the optional flag when it creates new extensions.
+        try:
+            super().run()
+        except (PlatformError, CCompilerError, ExecError, FileNotFoundError) as exc:
+            # Do not ask an editable install to copy missing binaries.
+            self.extensions = []
+            print(
+                f"Could not build the optional Cython kernels ({exc}). "
+                "Ventorum will use the Numba and numpy kernels.",
+                file=sys.stderr,
+            )
 
 
 def _macos_libomp_prefix() -> str | None:
@@ -74,7 +95,6 @@ extensions.append(
         define_macros=[("NPY_NO_DEPRECATED_API", "NPY_1_7_API_VERSION")],
         extra_compile_args=cy_compile,
         extra_link_args=cy_link,
-        optional=True,
     )
 )
 # Vector-Jacobian products of the kernel (adjoint gradients); same threads as above.
@@ -86,7 +106,6 @@ extensions.append(
         define_macros=[("NPY_NO_DEPRECATED_API", "NPY_1_7_API_VERSION")],
         extra_compile_args=cy_compile,
         extra_link_args=cy_link,
-        optional=True,
     )
 )
 
@@ -99,4 +118,7 @@ if not cy_compile:
               "kernels on Python threads. On macOS, VENTORUM_MACOS_OPENMP=1 with libomp ('brew install libomp', "
               "or VENTORUM_LIBOMP_PREFIX) enables OpenMP; it fails in a process that also loads PyTorch.")
 
-setup(ext_modules=cythonize(extensions, compiler_directives={"language_level": "3"}, quiet=True))
+setup(
+    ext_modules=cythonize(extensions, compiler_directives={"language_level": "3"}, quiet=True),
+    cmdclass={"build_ext": _OptionalBuildExt},
+)

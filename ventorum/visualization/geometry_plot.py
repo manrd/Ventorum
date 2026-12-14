@@ -45,6 +45,10 @@ def plot_geometry(
     -------
     Figure
     """
+    from ventorum.utils.validation import _check_type
+
+    _check_type("aircraft", aircraft, Aircraft)
+
     fig = plt.figure(figsize=(12, 8))
     ax = fig.add_subplot(111, projection="3d")
 
@@ -82,18 +86,8 @@ def plot_geometry(
                     color="red", alpha=0.4, arrow_length_ratio=0.3,
                 )
 
-        # Leading and trailing edges (approximate from node data and chords)
-        # LE = node_qc - 0.25*chord_hat, TE = node_qc + 0.75*chord_hat
-        # For simplicity, approximate chord direction as x-axis
-        n_pts = len(ds.y_panels)
-        le_pts = np.zeros((n_pts, 3))
-        te_pts = np.zeros((n_pts, 3))
-        for i in range(n_pts):
-            mid_node = 0.5 * (ds.nodes_qc[i] + ds.nodes_qc[i + 1])
-            le_pts[i] = mid_node.copy()
-            le_pts[i, 0] -= 0.25 * ds.chords[i]
-            te_pts[i] = mid_node.copy()
-            te_pts[i, 0] += 0.75 * ds.chords[i]
+        le_pts = ds.nodes_le
+        te_pts = ds.nodes_te
 
         ax.plot(le_pts[:, 0], le_pts[:, 1], le_pts[:, 2],
                 "--", alpha=0.5, label=f"{surf.name} LE")
@@ -164,7 +158,7 @@ def result_strip_polygons(
         in the result, or if a solved strip position ``y`` [m] is not in
         its outline (the layout is not the layout of the solve).
     """
-    from ventorum.geometry.lattice import build_lattice, surface_edge_geometry, surface_reference_line
+    from ventorum.geometry.lattice import build_lattice, root_axis_pairs, surface_edge_geometry, surface_reference_line
 
     lattice = (result.details or {}).get("lattice")
     if lattice is None and (
@@ -177,7 +171,7 @@ def result_strip_polygons(
                 f"{len(aircraft.surfaces)}."
             )
         out = []
-        for surf, sw in zip(aircraft.surfaces, result.spanwise):
+        for surf, sw, paired in zip(aircraft.surfaces, result.spanwise, root_axis_pairs(aircraft)):
             n_vals = len(sw.Cl)
             if sw.y is None or len(sw.y) != n_vals:
                 raise ValueError(
@@ -207,7 +201,7 @@ def result_strip_polygons(
                 eta_edges = np.concatenate(
                     [[eta_lo], 0.5 * (eta_stations[:-1] + eta_stations[1:]), [eta_hi]]
                 )
-            geo = surface_edge_geometry(surf, np.clip(np.abs(eta_edges), 0.0, 1.0))
+            geo = surface_edge_geometry(surf, np.clip(np.abs(eta_edges), 0.0, 1.0), paired)
             le = geo["le"].copy()
             te = geo["te"].copy()
             neg = eta_edges < 0.0
@@ -317,6 +311,10 @@ def plot_surface_results(
     -------
     Figure
     """
+    from ventorum.utils.validation import _check_type
+
+    _check_type("aircraft", aircraft, Aircraft)
+
     from mpl_toolkits.mplot3d.art3d import Poly3DCollection
     import matplotlib.colors as mcolors
     import matplotlib.cm as cm

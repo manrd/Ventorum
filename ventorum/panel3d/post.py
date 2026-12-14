@@ -19,9 +19,13 @@ panels at a node, planform kinks, cosine end strips). On a panel with a
 corner on a wake shedding edge or on a mesh border, a node value would
 sit about half a panel away from the node, and a node value is blind to
 a spanwise saw-tooth of the trailing-edge doublets; these panels use the
-edge-neighbour least-squares fit of :func:`compute_surface_gradient`,
-anchored at the panel value. No step differentiates across the doublet
-jump of the wake. The previous operator (inverse-distance node values,
+edge-neighbour least-squares fit anchored at the panel value. At the
+trailing edge each equation uses the inverse distance in the panel plane
+(Blazek 2015, chapter 5). No step differentiates across the doublet
+jump of the wake. At a swept root, the first resolved nose rows blend
+Green-Gauss with differences along the two panel medians (Maskew 1987,
+section 3.4). The weight depends only on the mesh.
+The previous operator (inverse-distance node values,
 Shepard 1968) is kept for comparison in
 ``_build_surface_gradient_operator_shepard``.
 
@@ -38,12 +42,17 @@ Published sources
 * Blazek, J., 2015, Computational Fluid Dynamics: Principles and
   Applications, 3rd ed., Butterworth-Heinemann, chapter 5 (least-squares
   and Green-Gauss gradients).
+* Maskew, B., 1987, Program VSAERO Theory Document, NASA CR-4023,
+  sections 3.1.2 and 3.4, equations (48) and (49).
+* Gorry, P. A., 1991, General least-squares smoothing and differentiation
+  of nonuniformly spaced data by the convolution method, Analytical
+  Chemistry, 63, 534-536.
 
 Conventions
 -----------
 * Surface velocity: V = V_onset_tangential - grad(mu).
-* Pressure coefficient: Cp = 1 - |V|^2 / V_inf^2 without body rates. With
-  body rates, Cp = (|V_k|^2 - |V|^2) / V_inf^2, where V_k is the onset
+* Pressure coefficient: ``Cp = 1 - |V|^2 / V_inf^2`` without body rates. With
+  body rates, ``Cp = (|V_k|^2 - |V|^2) / V_inf^2``, where V_k is the onset
   velocity at the panel (free stream minus Omega x (x - x_ref)); see
   :func:`compute_surface_velocity_and_cp`.
 * Pressure force on panel: dF = -Cp * q_inf * Area * n.
@@ -522,9 +531,24 @@ def _stencil_pinv(
     return pinv
 
 
-#: Largest magnitude of a least-squares node weight [-]. A node with a larger
-#: weight keeps the inverse-distance weights (a node far outside its panel
-#: centroids). This is a method choice, not a tuned value.
+def _border_pinv(dr_t, row_only, trailing_edge):
+    """Return border gradient weights [1/m] and ranks for in-plane offsets [m].
+
+    At the trailing edge divide both sides of each equation by the
+    centroid distance in the panel plane (Blazek 2015, chapter 5).
+    Otherwise the long spanwise offsets can suppress the short chordwise
+    difference at a kink. A zero offset gives no direction.
+    """
+    if not np.any(trailing_edge):
+        return _stencil_pinv(dr_t, row_only, return_rank=True)
+    length = np.linalg.norm(dr_t, axis=-1)
+    weight = np.divide(1.0, length, out=np.ones_like(length),
+                       where=np.asarray(trailing_edge)[..., None] & (length > 0.0))
+    pinv, rank = _stencil_pinv(dr_t * weight[..., None], row_only, return_rank=True)
+    return pinv * weight[..., None, :], rank
+
+
+#: Former weight limit [-]. Kept for regression comparisons only.
 NODE_WEIGHT_LIMIT = 2.0
 
 
@@ -541,8 +565,9 @@ def _linear_node_weights(dd: np.ndarray, nrm: np.ndarray) -> tuple[np.ndarray, n
     projected displacements, so that the threshold LS_RCOND does not
     depend on the panel size. They sum to 1, and they give the exact node
     value of every field that is linear in the node tangent plane. A
-    group is valid when the matrix has rank 3 and no weight is larger
-    than NODE_WEIGHT_LIMIT in magnitude.
+    group is valid when the matrix has rank 3. A large weight alone does
+    not invalidate the fit. A switch of method between two adjacent nodes
+    can give a pressure spike at the root of a swept wing.
 
     Parameters
     ----------
@@ -568,7 +593,7 @@ def _linear_node_weights(dd: np.ndarray, nrm: np.ndarray) -> tuple[np.ndarray, n
     large = sv > LS_RCOND * sv[..., :1]
     inv = np.where(large, 1.0 / np.where(large, sv, 1.0), 0.0)
     weights = np.einsum("...j,...j,...kj->...k", vt[..., :, 0], inv, u)
-    valid = (np.sum(large, axis=-1) >= 3) & (np.max(np.abs(weights), axis=-1) <= NODE_WEIGHT_LIMIT)
+    valid = np.sum(large, axis=-1) >= 3
     return weights, valid
 
 
@@ -606,8 +631,7 @@ def _list_node_weights(
         list that is not valid keeps them.
     counts : dict or None, optional
         When given, the key "n_node_fallback" gets the count of the lists
-        that keep the inverse-distance weights (rank below 3, or a weight
-        larger than ``NODE_WEIGHT_LIMIT`` in magnitude).
+        that keep the inverse-distance weights (rank below 3).
 
     Returns
     -------
@@ -638,6 +662,7 @@ def _least_squares_entries(
     cen: np.ndarray,
     nrm: np.ndarray,
     n_p: int,
+    trailing_edge: np.ndarray,
     row_only: np.ndarray | None = None,
     counts: dict | None = None,
 ) -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray]]:
@@ -659,6 +684,9 @@ def _least_squares_entries(
         Panel unit normals with shape (Np, 3) [-].
     n_p : int
         Count of panels.
+    trailing_edge : numpy.ndarray
+        Flag of each panel with shape (Np,). A wake pair uses the
+        inverse-distance fit on each side of the trailing edge.
     row_only : numpy.ndarray or None, optional
         Flag of each panel with shape (Np,): True keeps only the gradient
         along the row of neighbours (see :func:`_stencil_pinv`). None
@@ -699,7 +727,7 @@ def _least_squares_entries(
         # Displacement directions below LS_RCOND of the largest are round-off
         # (a row of collinear centroids gives the gradient along the row).
         # A tip cap keeps only the direction along its row.
-        pinv, rank = _stencil_pinv(dr_t, row_only[ps], return_rank=True)
+        pinv, rank = _border_pinv(dr_t, row_only[ps], trailing_edge[ps])
         n_reduced += int(np.count_nonzero((rank < 2) & ~row_only[ps]))
         mat = np.concatenate([pinv, -np.sum(pinv, axis=2, keepdims=True)], axis=2)
         idx = np.concatenate([nb, ps[:, None]], axis=1)
@@ -719,6 +747,185 @@ def _gradient_matrix(rows: list, cols: list, vals: list, n_p: int) -> scipy.spar
     op = scipy.sparse.csr_matrix((v, (r, c)), shape=(3 * n_p, n_p))
     op.sum_duplicates()
     return op
+
+
+#: Ratio R [-] of the half-strip leading-edge offset to the mesh nose
+#: radius where the directional weight starts to increase from zero, and
+#: where it reaches one. A Ventorum choice from a comparison of the first
+#: three root rows with a fine-mesh reference read at each panel centre
+#: (NACA 0006, 0012 and 2412, 30 and 45 deg sweep, 4 and 10 deg incidence;
+#: see the theory manual).
+SWEPT_NOSE_RAMP_START = 0.7
+SWEPT_NOSE_RAMP_END = 0.9
+
+
+def _swept_nose_weight(offset: float, radius: float) -> float:
+    """Return the directional weight [-] for a half-strip offset and nose radius [m].
+
+    The weight is 0 for R at or below ``SWEPT_NOSE_RAMP_START`` and 1 for
+    R at or above ``SWEPT_NOSE_RAMP_END``, linear in between. A zero
+    radius leaves no resolved row.
+    """
+    if radius <= 0.:
+        return 0.
+    ratio = offset / radius
+    return float(np.clip((ratio - SWEPT_NOSE_RAMP_START) / (SWEPT_NOSE_RAMP_END - SWEPT_NOSE_RAMP_START), 0., 1.))
+
+
+def _swept_nose_rows(pts, ids, quad, wake):
+    """Select at most three rows inside one mesh nose radius [m].
+
+    The two sides have the same chord count. Follow the root edges of
+    the right half from the lower to the upper trailing edge. The middle
+    node is the nose, even when incidence moves the minimum x off it.
+    The left half traverses each shared edge in the opposite direction.
+    """
+    from ventorum.panel3d.mesh import section_nose_radius
+
+    right = pts[quad[:, 3], 1] > 0.
+    starts = dict(zip(quad[right, 0], ids[right]))
+    ends = dict(zip(ids[right], quad[right, 1]))
+    edge = {(q[0], q[1]): (i, q) for i, q in zip(ids, quad)}
+    targets = []
+    for upper, lower in wake[:, :2]:
+        if lower not in ends or upper not in ends:
+            continue
+        path = [quad[ids == lower, 0][0]]
+        i = lower
+        while i in ends and len(path) <= len(ends):
+            path.append(ends[i])
+            if i == upper:
+                break
+            i = starts.get(path[-1])
+        if i != upper or len(path) % 2 == 0 or len(path) < 7:
+            continue
+        mid = len(path) // 2
+        nose = path[mid]
+        _, first = edge[nose, path[mid + 1]]
+        offset = 0.5 * abs(pts[first[3], 0] - pts[nose, 0])
+        if offset == 0.:
+            continue
+        # Recover the section in its own chord frame. The gradient
+        # operator has mesh vertices only, without the input airfoil.
+        section = pts[path, ::2] - pts[nose, ::2]
+        dx, dz = 0.5 * (section[0] + section[-1])
+        chord = np.hypot(dx, dz)
+        if chord == 0.:
+            continue
+        local = section @ np.array([[dx, -dz], [dz, dx]]) / chord**2
+        if np.argmin(local[:, 0]) != mid:
+            continue
+        radius = chord * section_nose_radius(local[::-1])
+        weight = _swept_nose_weight(offset, radius)
+        if weight == 0.:
+            continue
+        for step in (-1, 1):
+            for j in range(3):
+                a = mid + step * j
+                b = a + step
+                if 0.5 * chord * (local[a, 0] + local[b, 0]) > radius:
+                    break
+                front, rear = path[a], path[b]
+                if (front, rear) not in edge or (rear, front) not in edge:
+                    break
+                targets.append((*edge[front, rear], weight))
+                i, q = edge[rear, front]
+                targets.append((i, q[[1, 0, 3, 2]], weight))
+    return targets
+
+
+def _swept_nose_stencils(pts, pan, kinds, wake):
+    """Find the nose panels of wide swept roots on the full mesh [m].
+
+    Return each panel, its corners in chord and span order, its four
+    edge neighbours, two more chord neighbours and the directional weight.
+    A missing, cut or ambiguous edge excludes the row.
+    """
+    if kinds is None or not len(wake) or not np.any(kinds != "surface"):
+        return []
+    root = pts[pan, 1] == 0.
+    ids, start = np.nonzero(root & np.roll(root, -1, axis=1) & (kinds == "surface")[:, None])
+    quad = pan[ids[:, None], (start[:, None] + np.arange(4)) % 4]
+    targets = _swept_nose_rows(pts, ids, quad, wake)
+    if not targets:
+        return []
+
+    # Only edges of the root strips can supply a neighbour.
+    nearby = np.flatnonzero(np.isin(pan, quad).any(axis=1))
+    edges = {}
+    for i, ends in zip(nearby, np.roll(pan[nearby], -1, axis=1)):
+        for a, b in zip(pan[i], ends):
+            edges.setdefault((min(a, b), max(a, b)), []).append(i)
+    for a, b in wake[:, 2:]:
+        edges.pop((min(a, b), max(a, b)), None)
+
+    def across(i, a, b):
+        """Find the other surface quad on edge (a, b) of panel i."""
+        pair = edges.get((min(a, b), max(a, b)), ())
+        if len(pair) != 2:
+            return None
+        j = pair[1] if pair[0] == i else pair[0]
+        if kinds[j] == "surface" and len(set(pan[j])) == 4:
+            return j
+        return None
+
+    stencils = []
+    for i, q, weight in targets:
+        sides = q[[[0, 3], [1, 2], [0, 1], [3, 2]]]
+        neighbours = [across(i, a, b) for a, b in sides]
+        if None in neighbours:
+            continue
+        for j, edge in zip(neighbours[:2], sides[:2]):
+            far = set(pan[j]).difference(edge)
+            neighbours.append(across(j, *far))
+        if None not in neighbours:
+            stencils.append((i, q, neighbours, weight))
+    return stencils
+
+
+def _nose_gradient_entries(stencils, pts, cen):
+    """Return sparse gradient entries [1/m] for the swept nose panels.
+
+    Maskew (1987), NASA CR-4023, section 3.4, equations (48) and (49)
+    give the three-point derivative and the tangential components.
+    Measure distances through the shared edge midpoints [m], also across
+    the symmetry plane. The actual opposite doublet retains the odd part
+    of the solution in sideslip and roll. In the chord direction use a
+    least-squares quadratic, as in Gorry (1991), on five arc positions.
+    """
+    ids, corners, neighbours, weight = (np.asarray(a) for a in zip(*stencils))
+    # The neighbours are fore, aft, inboard, outboard, then the next
+    # fore and aft panels. At the nose the fore panel is on the other side.
+    vertices = pts[corners]
+    mid = 0.5 * (vertices[:, [0, 1, 0, 3]] + vertices[:, [3, 2, 1, 2]])
+    near = cen[neighbours[:, :4]]
+    dist = np.linalg.norm(mid - cen[ids, None], axis=2) + np.linalg.norm(mid - near, axis=2)
+    # The opposite edge midpoint is the reflection in the quad centre.
+    far = 2. * near[:, :2] - mid[:, :2]
+    end = dist[:, :2] + np.linalg.norm(far - near[:, :2], axis=2) + np.linalg.norm(far - cen[neighbours[:, 4:]], axis=2)
+
+    # Differentiate the quadratic at the central panel. Scale each arc
+    # so that the condition of the fit does not depend on the chord unit.
+    arc = np.column_stack([-end[:, 0], -dist[:, 0], np.zeros(len(ids)), dist[:, 1], end[:, 1]])
+    scale = np.max(np.abs(arc), axis=1, keepdims=True)
+    s = arc / scale
+    fit = np.stack([np.ones_like(s), s, s**2], axis=2)
+    chord = np.linalg.pinv(fit)[:, 1] / scale
+    a, b = dist[:, 2], dist[:, 3]
+    span = np.column_stack([-b / a, a / b]) / (a + b)[:, None]
+    # Each median is in the plane of the panel diagonals. The dual
+    # vectors resolve the two derivatives on a nonorthogonal grid.
+    basis = mid[:, 1::2] - mid[:, ::2]
+    basis /= np.linalg.norm(basis, axis=2, keepdims=True)
+    dual = np.linalg.pinv(basis, rcond=LS_RCOND)
+    coeff = np.concatenate([
+        chord[:, [0, 1, 3, 4], None] * dual[:, None, :, 0],
+        span[:, :, None] * dual[:, None, :, 1],
+    ], axis=1)
+    # Use differences from the panel value to keep a constant field exact.
+    coeff = np.concatenate([coeff, -coeff.sum(axis=1, keepdims=True)], axis=1)
+    cols = np.column_stack([neighbours[:, [4, 0, 1, 5, 2, 3]], ids])
+    return ids, cols, coeff, weight
 
 
 def build_surface_gradient_operator(
@@ -764,7 +971,7 @@ def build_surface_gradient_operator(
        nodes with three panels, planform kinks and cosine end strips,
        where the weighted centroids do not average to the node. A group
        whose fit has rank below 3 (fewer than three panels or collinear
-       centroids) or a weight larger than NODE_WEIGHT_LIMIT in magnitude
+       centroids)
        keeps the inverse-distance weights (Shepard 1968, weight 1 / d with
        d the distance from the node to the panel centroid). The
        Green-Gauss theorem on the panel polygon then gives
@@ -774,12 +981,18 @@ def build_surface_gradient_operator(
        With exact node values the theorem is exact for a linear field on
        a planar polygon.
     3. Border panels (a corner group is open). The gradient is the
-       edge-neighbour least-squares fit of :func:`compute_surface_gradient`
+       edge-neighbour least-squares fit
        in the panel plane, anchored at the panel value, over the panels
-       that share an edge that is not cut. It is exact for
+       that share an edge that is not cut. Panels of a wake pair use
+       inverse-distance weights in the panel plane (Blazek 2015,
+       chapter 5). The fit is exact for
        a linear doublet field on a flat stencil, and the trailing-edge
        pressure stays sensitive to the strength of each wake strip, which
        the pressure Kutta iteration needs.
+    4. Wide swept roots. Blend the Green-Gauss rows with the directional
+       rows of :func:`_nose_gradient_entries`. The weight increases from
+       zero to one as the half-strip offset increases from 0.7 to 0.9
+       mesh nose radii. See :func:`_swept_nose_stencils` for the gate.
 
     The previous operator (inverse-distance node values for all groups) is
     kept in :func:`_build_surface_gradient_operator_shepard` for
@@ -819,8 +1032,7 @@ def build_surface_gradient_operator(
           fewer than two in-plane directions (see ``LS_RCOND``); the flat
           tip caps, which keep one direction by design, are not counted.
         * "n_node_fallback": node value lists that keep the inverse-distance
-          weights (rank below 3, or a weight larger than
-          ``NODE_WEIGHT_LIMIT`` in magnitude).
+          weights (rank below 3).
 
     Returns
     -------
@@ -829,7 +1041,7 @@ def build_surface_gradient_operator(
     """
     return _gradient_operator_arrays(
         nodes, panels, centroids, normals, areas, wake_edges, kinds, fold_angle_deg, shepard=False,
-        stats=stats,
+        stats=stats, swept_nose=True,
     )
 
 
@@ -898,6 +1110,7 @@ def _gradient_operator_arrays(
     fold_angle_deg: float,
     shepard: bool,
     stats: dict | None = None,
+    swept_nose: bool = False,
 ) -> scipy.sparse.csr_matrix:
     """Build the surface gradient operator with array operations.
 
@@ -907,7 +1120,8 @@ def _gradient_operator_arrays(
     arguments are those of :func:`build_surface_gradient_operator`.
     *shepard* True gives the previous operator (see
     :func:`_build_surface_gradient_operator_shepard`). *stats* gets the
-    counts of :func:`build_surface_gradient_operator`.
+    counts of :func:`build_surface_gradient_operator`. With *swept_nose*
+    False this gives the original operator for comparison.
 
     Returns
     -------
@@ -920,6 +1134,9 @@ def _gradient_operator_arrays(
     nrm = np.asarray(normals, dtype=float)
     area = np.asarray(areas, dtype=float)
     n_p = pan.shape[0]
+    kind_arr = None if kinds is None else np.asarray(kinds).reshape(-1)
+    if kind_arr is not None and kind_arr.size != n_p:
+        raise ValueError(f"kinds must have one entry per panel. Expected {n_p}, got {kind_arr.size}.")
     n_p64 = np.int64(n_p)
     w_rows = (
         np.empty((0, 4), dtype=np.int64)
@@ -967,8 +1184,7 @@ def _gradient_operator_arrays(
     w_lo = np.minimum(w_rows[:, 2], w_rows[:, 3])
     w_hi = np.maximum(w_rows[:, 2], w_rows[:, 3])
     is_wake_key = np.isin(keys, w_lo * n_code + w_hi)
-    kind_arr = None if kinds is None else np.asarray(kinds).reshape(-1)
-    use_kinds = kind_arr is not None and kind_arr.shape[0] == n_p and np.unique(kind_arr).size > 1
+    use_kinds = kind_arr is not None and np.unique(kind_arr).size > 1
     if use_kinds:
         sharp_pair = np.asarray(kind_arr[pa] != kind_arr[pb], dtype=bool)
     else:
@@ -1078,12 +1294,32 @@ def _gradient_operator_arrays(
     cols: list[np.ndarray] = []
     vals: list[np.ndarray] = []
 
+    # Blend the two gradients before the velocity and pressure calculation.
+    # Only full-weight stencils replace the Green-Gauss rows completely.
+    interior = has_row & (open_corners == 0)
+    mixed = None
+    if swept_nose and use_kinds:
+        stencils = _swept_nose_stencils(pts, pan, kind_arr, w_rows)
+        selected = [s for s in stencils if interior[s[0]]]
+        if selected:
+            ids, col, coeff, weight = _nose_gradient_entries(selected, pts, cen)
+            partial = weight < 1.
+            interior[ids[~partial]] = False
+            if np.any(partial):
+                mixed = ids[partial], 1. - weight[partial]
+            row = 3 * ids[:, None, None] + np.arange(3)
+            rows.append(np.broadcast_to(row, coeff.shape).ravel())
+            cols.append(np.repeat(col, 3))
+            vals.append((weight[:, None, None] * coeff).ravel())
     # Interior panels: node values and Green-Gauss (Blazek 2015). A corner
     # weight component that is exactly zero gives no entry.
-    gg = np.nonzero(has_row & (open_corners == 0))[0].astype(np.int64, copy=False)
+    gg = np.nonzero(interior)[0].astype(np.int64, copy=False)
     if gg.size > 0:
         c_gg = corner[gg]
         corner_w = _green_gauss_corner_weights(pts, c_gg, n_corner[gg], nrm[gg], area[gg])
+        if mixed is not None:
+            ids, fraction = mixed
+            corner_w[np.searchsorted(gg, ids)] *= fraction[:, None, None]
         g_slot, g_pos = np.nonzero(has_corner[gg])
         g_inc = np.searchsorted(inc_codes, c_gg[g_slot, g_pos] * n_p64 + gg[g_slot])
         owner, entry = _csr_expand(all_ptr, list_of_inc[g_inc])
@@ -1099,8 +1335,9 @@ def _gradient_operator_arrays(
     # Border panels: edge-neighbour least squares, anchored at the panel value.
     ls = np.nonzero(has_row & (open_corners > 0))[0]
     if ls.size > 0:
+        trailing_edge = np.isin(np.arange(n_p), w_rows[:, :2])
         ls_rows, ls_cols, ls_vals = _least_squares_entries(
-            ls, nb_codes // n_p64, nb_codes % n_p64, cen, nrm, n_p, row_only, counts
+            ls, nb_codes // n_p64, nb_codes % n_p64, cen, nrm, n_p, trailing_edge, row_only, counts
         )
         rows.extend(ls_rows)
         cols.extend(ls_cols)
@@ -1274,7 +1511,7 @@ def _build_surface_gradient_operator_reference(
                 # round-off (a row of collinear centroids gives the gradient
                 # along the row). A tip cap keeps only the direction along its row.
                 row = kind_arr is not None and kind_arr.shape[0] == n_p and kind_arr[p] == ROW_GRADIENT_KIND
-                pinv = _stencil_pinv(dr_t, bool(row))
+                pinv, _ = _border_pinv(dr_t, bool(row), p in partner)
                 idx = np.concatenate([nb, [p]])
                 mat = np.hstack([pinv, -np.sum(pinv, axis=1, keepdims=True)])
                 ls_cache[p] = (idx, mat)
@@ -1324,6 +1561,9 @@ def _build_surface_gradient_operator_reference(
             node_cache[key] = (g_idx, w, closed)
         return node_cache[key]
 
+    nose = {}
+    if use_kinds and not shepard:
+        nose = {s[0]: s for s in _swept_nose_stencils(pts, pan, kind_arr, w_rows)}
     rows: list[int] = []
     cols: list[int] = []
     vals: list[float] = []
@@ -1351,6 +1591,17 @@ def _build_surface_gradient_operator_reference(
                 cols.extend(idx.tolist())
                 vals.extend(mat[comp].tolist())
             continue
+        # Assemble one closed panel at a time, including the zero entries.
+        weight = 0.
+        if i in nose:
+            _, col, coeff, weights = _nose_gradient_entries([nose[i]], pts, cen)
+            weight = weights[0]
+            for comp in range(3):
+                rows.extend([3 * i + comp] * col.shape[1])
+                cols.extend(col[0].tolist())
+                vals.extend((weight * coeff[0, :, comp]).tolist())
+            if weight == 1.:
+                continue
         n_i = nrm[i]
         corner_w = np.zeros((k, 3))
         for e in range(k):
@@ -1358,6 +1609,8 @@ def _build_surface_gradient_operator_reference(
             ev = np.cross(pts[vs[b]] - pts[vs[e]], n_i) * (0.5 / area[i])
             corner_w[e] += ev
             corner_w[b] += ev
+        if weight:
+            corner_w *= 1. - weight
         for kk in range(k):
             g_idx, w = corner_nodes[kk]
             for comp in range(3):
@@ -1529,7 +1782,7 @@ def integrate_forces_and_moments(
 
     # Aerodynamic force coefficients
     ref_force = q_inf * S_ref
-    if ref_force > 1.0e-14:
+    if ref_force != 0.0:
         cl_val = float(np.dot(total_force, l_hat) / ref_force)
         cy_val = float(np.dot(total_force, y_hat) / ref_force)
         cd_val = float(np.dot(total_force, u_hat) / ref_force)
@@ -1545,7 +1798,7 @@ def integrate_forces_and_moments(
     total_moment = np.sum(panel_moments, axis=0)
 
     # Convert to AVL flight-dynamics body axis moment coefficients
-    if ref_force > 1.0e-14 and b_ref > 1.0e-14 and c_ref > 1.0e-14:
+    if ref_force != 0.0 and b_ref > 1.0e-14 and c_ref > 1.0e-14:
         c_roll = float(-total_moment[0] / (ref_force * b_ref))
         c_pitch = float(+total_moment[1] / (ref_force * c_ref))
         c_yaw = float(-total_moment[2] / (ref_force * b_ref))
@@ -1632,7 +1885,7 @@ def _force_coefficients_batch(force, moment, speed, rho, lift, drag, S_ref, b_re
     conventions of :func:`integrate_forces_and_moments`.
     """
     ref = 0.5 * rho * speed**2 * S_ref
-    valid = ref > 1e-14
+    valid = ref != 0.0
     out = {}
     for name, axis in (("CL", lift), ("CY", np.cross(lift, drag)), ("CD_pressure", drag)):
         out[name] = np.divide(np.sum(force * axis, axis=-1), ref,

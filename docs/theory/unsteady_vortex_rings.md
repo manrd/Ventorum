@@ -46,6 +46,45 @@ Beyond row $N_{wx}$ (distance $L_w = N_{wx}\Delta x_w$), the discarded semi-infi
 
 When the tail start lies downstream of the evaluation point along $\hat{\mathbf d}_s$, all poles and branch points lie strictly in the left half-plane $\mathrm{Re}(\xi) < 0$. Rotating the integration contour to $\xi = -\mathrm i u$ ($u \in [0, \infty)$) converts the oscillatory factor $e^{-\mathrm i \kappa \xi}$ into the real decaying exponential $e^{-\kappa u} \in (0, 1]$, which is integrated by 32-point Gauss-Legendre quadrature under $u = L \tan\theta$. At $k = 0$ ($\kappa = 0$), the tail reduces identically to the semi-infinite steady wake closure.
 
+#### Quadrature near the tail start
+
+Analyticity does not ensure that the fixed contour rule resolves a branch
+point close to its path. Define the upstream distances
+$a_e = -(\mathbf P - \mathbf p_e) \cdot \hat{\mathbf d}$ and transverse
+distances $\rho_e = |\hat{\mathbf d} \times (\mathbf P - \mathbf p_e)|$ [m]
+for each strip edge $e \in \{L, R\}$. With unit span vector $\mathbf u_s$,
+set $\mathbf v_0 = \mathbf u_s \times (\mathbf P - \mathbf p_L)$,
+$\mathbf v_1 = \mathbf u_s \times \hat{\mathbf d}$, and
+$a_{\min} = \min(a_L, a_R, -\mathbf v_0 \cdot \mathbf v_1 / |\mathbf v_1|^2)$.
+The CPU and GPU route a target-strip pair to an added real segment only when
+
+```{math}
+0 < a_{\min} < \max(\rho_L, \rho_R).
+```
+
+For these pairs, integrate $[0, p]$ on the real axis, then integrate the
+contour $\xi = p - \mathrm i u$ with scale $\min(p, 2/\kappa)$.
+The pad $p$ [m] is the largest of the strip width and the three geometric
+scales in `_segment_layout`: the distances to the two filament lines and
+the distance to the span-line singularity in the wake coordinate.
+The real segment uses the existing logarithmic grading at the
+closest-approach positions. Wave cuts resolve the harmonic phase.
+Its added core is zero, as in the original upstream contour. The closing
+segment retains its supplied core radius. Nonselected upstream pairs keep
+the original contour. Pairs with $a_{\min} \le 0$ keep the existing aft-point
+segment and core treatment. The exact steady limit is unchanged.
+
+The selective routing is a numerical construction by Manuel Alejandro
+Rodriguez Diaz from the repository Biot-Savart decomposition, attributed
+above to Katz and Plotkin (2001) and Hall (1994). The graded treatment follows
+the nearly singular quadrature principle discussed by P. R. Johnston and
+D. Elliott (2005), "A sinh transformation for evaluating nearly singular
+boundary element integrals", *International Journal for Numerical Methods
+in Engineering* 62, pp. 564-578. The repository uses a logarithmic map,
+not that paper's sinh map. The routing boundary is an implementation rule,
+not a published physical threshold. This change retains the contour order;
+it does not remove all low-frequency contour discretisation error.
+
 ### Rank-$n_s$ Woodbury frequency solve
 
 Let $\mathbf A_{bb} \in \mathbb R^{N \times N}$ [1/m] be the real bound-ring normal-velocity influence matrix (including ground images), and let $\mathbf A_{bw} \in \mathbb R^{N \times N_{wx} \times n_s}$ [1/m] be the real influence tensor of the discrete wake rows. Both depend only on the geometry and ground height and are assembled once. For each reduced frequency $k$, the complex wake normal-velocity matrix $\mathbf W(k) \in \mathbb C^{N \times n_s}$ is
@@ -79,7 +118,7 @@ In the steady limit ($k = 0$), linearising $\mathbf A_\text{steady}(h, \theta)\,
 \mathbf b_{\theta,\text{geo}}^{(0)} = -\frac{\partial \mathbf A_\text{steady}}{\partial \theta}\,\boldsymbol\Gamma_0,
 ```
 
-together with the matching derivatives of the steady induced velocity at the load evaluation points. In pitch, the mean aerodynamic force $\mathbf F_0$ and moment $\mathbf M_0$ about the reference point also rotate with the body ($\hat{\mathbf e}_y \times \mathbf F_0$ and $\hat{\mathbf e}_y \times \mathbf M_0$). Together, these $k = 0$ terms guarantee that the real parts at $k \to 0$ reproduce the steady height and incidence derivatives of `ventorum.height_derivatives` and `ventorum.analyze`.
+together with the matching derivatives of the steady induced velocity at the load evaluation points. In pitch, the mean aerodynamic force $\mathbf F_0$ and moment $\mathbf M_0$ about the reference point also rotate with the body ($\hat{\mathbf e}_y \times \mathbf F_0$ and $\hat{\mathbf e}_y \times \mathbf M_0$). The reported moment axes stay fixed at the mean attitude. For the same steady load model in free air at zero sideslip, the incidence limits therefore satisfy $C_{l_\alpha}=\mathrm d C_l/\mathrm d\alpha+C_{n,0}$ and $C_{n_\alpha}=\mathrm d C_n/\mathrm d\alpha-C_{l,0}$ [1/rad]. The derivatives on the right use axes that follow the aircraft, as in `ventorum.analyze`. The differences are exactly $+C_{n,0}$ for roll and $-C_{l,0}$ for yaw from the rotation of the mean moment. Comparing a ring lattice with the steady horseshoe lattice can also introduce closure and core discretisation differences. The height and longitudinal incidence limits retain their steady interpretation under these model choices.
 
 At finite reduced frequency ($k > 0$), a prescribed wake does not move rigidly with the wing. Each wake corner remains where the trailing-edge closure was when it was shed and convects downstream with the free stream (Katz and Plotkin 2001, chapter 13). Linearising the prescribed-wake shedding geometry of the time-domain solver (`ventorum.unsteady.timedomain`) about the steady mean wake gives each steady wake station $m$ (at downstream distance $\xi_m = m \Delta x_w$) a travelling-wave displacement with the convective phase lag $e^{-\mathrm i \omega m \Delta t}$:
 
@@ -93,7 +132,9 @@ relative to the rigid $k = 0$ wake displacement $\mathbf u_{e,s}$, where $\mathb
 \Delta\mathbf X_{e,s}^{\text{far}}(\xi; k) = \mathbf u_{e,s}\left(e^{-\mathrm i \kappa (L_w + \xi)} - 1\right).
 ```
 
-The solver precomputes the per-station discrete wake normal-velocity and load-functional derivatives once by central finite differences of the ring kernels, contracts them per $k$ with $\phi_m = e^{-\mathrm i \omega m \Delta t} - 1$, and adds the semi-infinite far-wake contribution by contour-rotated quadrature along $\xi = (1 - \mathrm i) u$ (`ventorum.unsteady.tail`). This correction vanishes identically at $k = 0$ and at $\boldsymbol\Gamma_0 = \mathbf 0$, and makes the harmonic solver the exact small-amplitude periodic limit of the prescribed-wake time-domain solver at lifting mean states.
+The solver precomputes the per-station discrete wake normal-velocity and load-functional derivatives once by central finite differences of the ring kernels, contracts them per $k$ with $\phi_m = e^{-\mathrm i \omega m \Delta t} - 1$, and adds the semi-infinite far-wake contribution by contour-rotated quadrature along $\xi = (1 - \mathrm i) u$ (`ventorum.unsteady.tail`). This correction vanishes identically at $k = 0$ and at $\boldsymbol\Gamma_0 = \mathbf 0$. With a free-stream wake, it supplies the small-amplitude periodic limit of the prescribed-wake time-domain solver at lifting mean states.
+
+With `wake_alignment="body"` in free air, the harmonic pitch response is not in general the periodic limit of the march. The harmonic pitch geometry keeps the steady wake aligned with the body. The march convects shed rows in a direction fixed in space, so the body rotates relative to those rows. This model limit can matter for a tail above a loaded wing wake. Results carry a note; use `wake_alignment="freestream"` when comparing pitch or plunge motions.
 
 ### Linearised loads and trailing-edge load correction
 
@@ -149,6 +190,8 @@ Here $C_h$ is per unit $h / c_\text{ref}$, $C_{\dot h}$ is per unit $(\mathrm dz
 **Limit of the loaded pure pitch-rate response in ground effect.** The direct pure pitch-rate solve at a loaded mean state in ground effect uses the kinematic rotation velocity at the collocation points only. It does not add the loaded-mean-state geometric terms of the pitch and heave responses, so the wake stays straight in this response. This is the model of the steady pitch-rate derivative of `rate_derivatives` (rotation about `ref_point` with a straight wake), so the $k \to 0$ limits agree. In ground effect the omitted terms are not measured, and $C_q(k)$ and $C_{\dot\alpha}(k)$ at a loaded mean state in ground effect carry this model limit. In free air the loaded mean state uses the combination, which keeps these terms. A small-amplitude time march of the pure pitch-rate motion at a loaded free-air state is an independent check: the combination agrees with it, and the straight-wake direct solve does not (`tests/test_pure_pitch_rate_states.py`). Thus at a loaded mean state in free air, $C_q$ of `dynamic_derivatives` differs from the straight-wake $C_q$ of `rate_derivatives` by the loaded-mean-state wake terms, also as $k \to 0$.
 
 **Low-frequency ($k \to 0$) limits.** In three dimensions, all six derivative groups have finite $k \to 0$ limits. `ventorum.dynamic_derivatives` always reports the $k \to 0$ limits in `k0`:
+
+The stored `H_pureq` at zero frequency also holds its finite real limit. For the combined motion this is $C_\alpha(0)+s C_{\dot h}(0)$, with the same heave scale $s$ and small-frequency heave-rate probe used for the derivative output. The direct pitch-rate solve has zero response at zero frequency. Thus a loaded mean state can have a nonzero real `H_pureq` at zero frequency, although the pitch rate itself tends to zero.
 
 - $C_\alpha(0)$, $C_q(0)$ and $C_h(0)$ come from the exact real $k = 0$ solves of the harmonic ring system (`k0_pitch`, `k0_pitch_rate`, `k0_heave`). At a loaded mean state in free air, the straight-wake solve `k0_pitch_rate` does not hold the loaded-mean-state wake terms of the combination, so $C_q(0)$ is the combination at the small-frequency probe $k_\text{probe}$ below. Thus $C_q$ and $C_{\dot\alpha}$ are continuous at $k = 0$.
 - $C_{\dot\alpha}(0)$ and $C_{\dot h}(0)$ are evaluated at the small-frequency probe $k_\text{probe} = 10^{-3}$ (`K_ZERO_PROBE`), where the 32-point far-wake tail quadrature stays well conditioned even at high aspect ratio.
@@ -233,12 +276,32 @@ and the quasi-steady lift-rate limit as $k \to 0$ is $C_{L_q} = C_{L_\alpha} = 2
 
 - **Solver scope.** Only the vortex-lattice solver (`solver_type="vlm"` or `"auto"`) is accepted. Lifting-line and Fourier solvers are refused with `InputError`.
 - **Ground strike.** In ground effect the harmonic solver raises `GroundStrikeError` when a vortex ring corner or side node touches or crosses the ground plane. The ring lattice extends aft of the trailing edge, so with a deflected flap it can reach the ground before the lattice nodes do.
-- **Compressibility.** Mach numbers above `MACH_LIMIT_INCOMPRESSIBLE` ($0.3$), either stated in `condition.mach` or from $V_\infty / a$, are refused with `InputError`.
+- **Compressibility.** Mach numbers above `MACH_LIMIT_INCOMPRESSIBLE` ($0.3$), either stated in `condition.mach` or from $V_\infty / a$, are refused with `InputError`. A stated Mach number up to this limit gives no correction: the harmonic loads and the steady base state use the same incompressible model, also in ground effect. The trust checks use the stated Mach number.
 - **Ring-lattice geometry.** `ventorum.unsteady.rings.build_ring_lattice` accepts planar wings, cambered mean-line leg chains, deflected chordwise flaps (via bent side polylines) and joined surfaces (such as winglets). Lifting-line collocation (`collocation="llt"`) and section-mode (`n_chord = 1`) control modes are refused with `InputError`.
 - **Ground clearance.** A configuration that touches or crosses the ground plane raises `GroundStrikeError`.
-- **Trust notes.** The steady trust score and rating of the mean state (`base.totals.trust`) are preserved. Unsteady diagnostic rules add a warning when $n_c < 8$, and notes when $\Delta x_{\text{TE},s} / \Delta x_w \notin [0.8, 1.25]$, when $k > 1.0$, or when `wake_chords < 5.0` (see [Trust score and error bars](trust_score.md)).
+- **Trust notes.** The solver keeps the steady score and rating of the mean state (`base.totals.trust`). It adds a warning to `trust.warnings` and `trust_notes` when $n_c < 8$ or any strip has $\Delta x_{\text{TE},s} / \Delta x_w \notin [0.8, 1.25]$. The ratio warning gives the range over all strips. The solver adds notes when $k > 1.0$ or `wake_chords < 5.0` (see [Trust score and error bars](trust_score.md)).
 
 ## Implementation
+
+See [Estimate unsteady work and follow progress](../user/unsteady_work.md)
+for the effect of panel count, wake length and frequency count on work.
+
+The harmonic solve reuses motion-independent displaced-tail scalar integrals
+for each frequency. Equal filament starts and directions share the same
+quadrature, but their displacement vectors stay separate. The upstream
+contour uses the existing numpy rule, a parallel Numba implementation, or
+its CUDA complex128 implementation. Points aft of a tail start retain the
+graded real-segment reference path. The cache is bounded and is released
+after the solve.
+
+Direct pure pitch-rate responses use an extra right-hand-side column of the
+frequency solve. They share its wake-load matrices. The free-air heave and
+pitch combination and all zero-frequency rules stay the same.
+
+When all load targets share one core group, coincident kernel evaluation
+points are merged. Force, moment and strip-lift contributions retain their
+original segment weights and strip indices. Multiple core groups retain
+the full target list.
 
 - `ventorum.aero.vortex_ring`: numpy and Numba quadrilateral vortex-ring kernels and steady wake closure.
 - `ventorum.unsteady.rings`: `RingLattice`, `RingGroundImage`, `build_ring_lattice`, `ground_image_rings`.

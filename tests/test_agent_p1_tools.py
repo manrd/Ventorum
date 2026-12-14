@@ -259,6 +259,37 @@ def test_node_displacements_errors():
 
 # 7. Trim equals the Python trim ───────────────────────────────────────────────
 
+def test_trim_tool_replays_different_settings_of_one_control():
+    """Restore the fixed flaps and elevator from the response alone."""
+    wing, tail = WING_TAIL["surfaces"]
+    foreplane = {"name": "foreplane", "span_m": 2.5, "chord_m": 0.5, "position_m": [-2.0, 0.0, 0.4]}
+    surfaces = [
+        dict(wing, controls=[{"name": "flap", "deflection_deg": 3.0}]),
+        dict(tail, controls=[dict(tail["controls"][0])]),
+        dict(foreplane, controls=[{"name": "flap", "deflection_deg": -1.0}]),
+    ]
+    spec = dict(WING_TAIL, surfaces=surfaces)
+    settings = dict(FAST, n_chord=6)
+    result = strict_json(call_tool("ventorum_trim", {
+        "aircraft": spec, "pitch_control": "elevator", "CL_target": 0.35, "settings": settings,
+    }))
+    assert result["trimmed"], result
+    shared = result["deflections_deg"]
+    assert set(shared) == {"elevator"}
+    for surface in surfaces:
+        for control in surface["controls"]:
+            control["deflection_deg"] = shared.get(control["name"], 0.0)
+    for row in result["surface_deflections"]:
+        surface = surfaces[row["surface_index"]]
+        assert surface["name"] == row["surface"] and row["control"] == "flap"
+        surface["controls"][row["control_index"]]["deflection_deg"] = row["deflection_deg"]
+    assert "wing.flap=+3.000 deg" in result["executive_summary"]
+    assert "foreplane.flap=-1.000 deg" in result["executive_summary"]
+    replay = wing_analysis(aircraft=spec, flight_condition={"alpha_deg": result["alpha_deg"]}, settings=settings)
+    assert replay["metrics"]["CL"] == pytest.approx(result["CL"], abs=5e-7)
+    assert replay["metrics"]["Cm"] == pytest.approx(result["Cm"], abs=5e-7)
+
+
 def test_trim_tool_equals_python_trim():
     """ventorum_trim with CL_target 0.5 equals vt.trim."""
     t = trim(aircraft=dict(WING_TAIL), CL_target=0.5, pitch_control="elevator", settings={"n_panels": 8})
@@ -305,6 +336,7 @@ def test_trim_tool_work_estimate_covers_the_passes(monkeypatch):
     """
     import ventorum.agent.tools as tools
     from ventorum.agent.tools import InputError
+    from ventorum.solvers.lattice_base import MAX_AUTO_N_CHORD
     from ventorum.solvers.trimming import GROUND_N_CHORD_MAX_PASSES
 
     seen: list[int] = []
@@ -317,17 +349,18 @@ def test_trim_tool_work_estimate_covers_the_passes(monkeypatch):
     monkeypatch.setattr(tools, "_planned_panels", lambda *args, **kwargs: 100)
     ground = {"alpha_deg": 3.0, "h_m": 2.0}
     cases = [
-        (None, {"n_panels": 8}, 1),
-        (ground, {"n_panels": 8}, GROUND_N_CHORD_MAX_PASSES),
-        (ground, {"n_panels": 8, "n_chord": 4}, 1),
-        (ground, {"n_panels": 8, "solver": "linear"}, 1),
+        (None, {"n_panels": 8}, 1, 100),
+        # Two symmetric surfaces have 4 * 8 strips. Reserve every later pass.
+        (ground, {"n_panels": 8}, GROUND_N_CHORD_MAX_PASSES, 4 * 8 * MAX_AUTO_N_CHORD),
+        (ground, {"n_panels": 8, "n_chord": 4}, 1, 100),
+        (ground, {"n_panels": 8, "solver": "linear"}, 1, 100),
     ]
-    for fc, sett, passes in cases:
+    for fc, sett, passes, panels in cases:
         seen.clear()
         t = trim(aircraft=dict(WING_TAIL), CL_target=0.5, pitch_control="elevator", flight_condition=fc,
                  settings=sett, max_iterations=7)
         assert_error(t, "invalid_input", "stop after the estimate")
-        assert seen == [(7 + passes) * (1 + 2 * 2) * 100 * 100], (fc, sett)
+        assert seen == [(7 + passes) * (1 + 2 * 2) * panels * panels], (fc, sett)
     assert GROUND_N_CHORD_MAX_PASSES == 3
 
 

@@ -457,6 +457,10 @@ def test_sideslip_sign_change():
     res_pos = solver.solve(cond_pos)
     res_neg = solver.solve(cond_neg)
 
+    # The lateral response is not zero (else the odd-symmetry checks below pass trivially):
+    # at beta = 5 deg the measured values are CY 2.2e-4, Cl -9.7e-4 and Cn 1.3e-4.
+    for name in ("CY", "Cl", "Cn"):
+        assert abs(getattr(res_pos, name)) > 2.0e-5, f"{name} at beta = 5 deg is near zero"
     assert abs(res_pos.CY + res_neg.CY) < 1.0e-10, f"CY sign change failed: {res_pos.CY + res_neg.CY}"
     assert abs(res_pos.Cl + res_neg.Cl) < 1.0e-10, f"Cl sign change failed: {res_pos.Cl + res_neg.Cl}"
     assert abs(res_pos.Cn + res_neg.Cn) < 1.0e-10, f"Cn sign change failed: {res_pos.Cn + res_neg.Cn}"
@@ -492,23 +496,24 @@ def test_solve_conditions_batch():
 # It was stored again after the merge of the trailing vortices per trace
 # node with one core per node from the shortest adjacent strip (old:
 # 0.004823228167026525 full, 0.004812686152066885 half).
+# Smooth section interpolation changes the mesh between input stations.
 _STORED_FREE_AIR = {
     False: {
         "n": 272,
-        "mu": {0: 2.450267924624242, 7: 3.315504490990303, 37: 3.7879630323326454, 271: -0.6988622766055512},
-        "mu_sum": -12.476474280438861,
-        "mu_abs_sum": 783.0904197027365,
-        "CDi": 0.004823340431486218,
-        "sigma_abs_sum": 2285.451549319791,
+        "mu": {0: 2.453686253640326, 7: 3.3147032812930206, 37: 3.788397457537718, 271: -0.6990359484217028},
+        "mu_sum": -12.520422754235629,
+        "mu_abs_sum": 783.1417036824207,
+        "CDi": 0.004823618722812586,
+        "sigma_abs_sum": 2285.94339127111,
         "wake_sum": 1664.0,
     },
     True: {
         "n": 136,
-        "mu": {0: 2.43323004857819, 7: 3.3380171846878697, 37: 3.9010646242554325, 135: -0.5872020721156217},
-        "mu_sum": 0.1197936848349741,
-        "mu_abs_sum": 406.78969327039033,
-        "CDi": 0.004812797166992397,
-        "sigma_abs_sum": 1178.531864830276,
+        "mu": {0: 2.436640020665706, 7: 3.3372214038314985, 37: 3.901504033065001, 135: -0.587349254142996},
+        "mu_sum": 0.09972566786024828,
+        "mu_abs_sum": 406.8160076048375,
+        "CDi": 0.0048130742950320245,
+        "sigma_abs_sum": 1178.776170674297,
         "wake_sum": 913.2253631008709,
     },
 }

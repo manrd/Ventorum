@@ -39,6 +39,7 @@ import numpy as np
 from ventorum.aero.system import (
     GroundPlane,
     freestream_direction,
+    ground_normal,
     make_ground_plane,
 )
 from ventorum.core.datatypes import (
@@ -55,7 +56,9 @@ from ventorum.solvers.factory import make_solver, resolve_solver_type
 from ventorum.core.errors import GroundStrikeError, ValidityError
 from ventorum.utils.validation import validate_aircraft
 
-from ventorum.solvers.lattice_base import LLT_GE_MIN_H_OVER_C, ground_probe_count, ground_probe_lattice  # noqa: E402
+from ventorum.solvers.lattice_base import (  # noqa: E402
+    LLT_GE_MIN_H_OVER_C, _ground_chord, ground_probe_count, ground_probe_lattice,
+)
 
 
 def _as_aircraft(geometry: Aircraft | LiftingSurface) -> Aircraft:
@@ -69,6 +72,29 @@ def _as_aircraft(geometry: Aircraft | LiftingSurface) -> Aircraft:
             "chordwise geometry); a list of DiscretizedSurface is no longer accepted."
         )
     raise TypeError(f"Unsupported geometry type {type(geometry).__name__}.")
+
+
+def _refuse_panel3d(canonical: str) -> None:
+    """Refuse the solvers that the ground-effect helpers do not support.
+
+    Parameters
+    ----------
+    canonical : str
+        Canonical solver name from :func:`resolve_solver_type`.
+
+    Raises
+    ------
+    ValidityError
+        For the Fourier solver (no ground effect) and for the 3D panel method
+        (use ``ventorum.analyze`` with ``FlightCondition(h=...)``).
+    """
+    if canonical == "fourier":
+        raise ValidityError("The Fourier solver has no ground effect. Use solver='vlm'.")
+    if canonical == "panel3d":
+        raise ValidityError(
+            "The ground-effect helpers support the lattice solvers ('vlm', 'linear', 'nonlinear'). For the "
+            "3D panel method in ground effect, use ventorum.analyze with FlightCondition(h=...)."
+        )
 
 
 def plane_reference(aircraft: Aircraft, ref_point: np.ndarray, height_ref: str) -> tuple[np.ndarray, str]:
@@ -158,9 +184,11 @@ def _probe_reference(aircraft, ref_point, height_ref, probe):
     candidates = strips[probe.strip_is_right[strips] == right]
     if candidates.size:
         strips = candidates
-    distances = np.minimum(np.linalg.norm(probe.le_left[strips] - root_le, axis=1),
-                           np.linalg.norm(probe.le_right[strips] - root_le, axis=1))
-    strip = int(strips[np.argmin(distances)])
+    d_left = np.linalg.norm(probe.le_left[strips] - root_le, axis=1)
+    d_right = np.linalg.norm(probe.le_right[strips] - root_le, axis=1)
+    idx = int(np.argmin(np.minimum(d_left, d_right)))
+    strip = int(strips[idx])
+    side = 0 if d_left[idx] <= d_right[idx] else 1
     fraction = 0.25 if height_ref == "qc" else 1.0
     for info in probe.control_info:
         eta = abs(probe.eta[strip])
@@ -174,6 +202,19 @@ def _probe_reference(aircraft, ref_point, height_ref, probe):
         delta = info["deflection_rad"]
         if not info["symmetric"] and not probe.strip_is_right[strip]:
             delta = -delta
+        if (height_ref == "qc" and surface.is_symmetric and not info["symmetric"]
+                and info["eta_start_eff"] == 0.0 and delta != 0.0):
+            # The antisymmetric root join cancels the root-node rotation.
+            # The quarter chord keeps its original point at that node.
+            angle = probe.geom_cache["flap_field"]["angle"][strip, side]
+            if angle == 0.0:
+                return point, mode
+        if height_ref == "te":
+            # The lattice applies the join angle and the central node axis.
+            # Keep the original arithmetic when the root flap does not turn.
+            angle = probe.geom_cache["flap_field"]["angle"][strip, side]
+            if delta != 0.0 or angle != 0.0:
+                return (probe.te_left[strip] if side == 0 else probe.te_right[strip]).copy(), mode
         point = _rotate_flap_points(point[None, :], origin, axis, delta)[0]
         break
     return point, mode
@@ -196,7 +237,8 @@ def clearance_info(
     The tip clearances are at the spanwise edges with the smallest and the
     largest y of the reference surfaces (*surface_indices*, the main surface
     and its mirror copies), so that a pair of mirrored half wings gives the
-    two real tips.
+    two real tips. Use all the chordwise nodes on each selected edge,
+    including the hinge of a deflected flap.
     """
     pts = probe.all_points()
     heights = gp.height(pts)
@@ -205,13 +247,24 @@ def clearance_info(
     le = np.vstack([probe.le_left[strips], probe.le_right[strips]])
     te = np.vstack([probe.te_left[strips], probe.te_right[strips]])
     i_l, i_r = int(np.argmin(le[:, 1])), int(np.argmax(le[:, 1]))
-    tip_l = float(min(gp.height(le[[i_l]])[0], gp.height(te[[i_l]])[0]))
-    tip_r = float(min(gp.height(le[[i_r]])[0], gp.height(te[[i_r]])[0]))
+
+    def tip_height(index: int) -> float:
+        """Return the minimum height [m] on one strip edge."""
+        side, offset = divmod(index, len(strips))
+        strip = int(strips[offset])
+        panels = probe.panel_strip == strip
+        bound, trailing = (probe.a, probe.a_te) if side == 0 else (probe.b, probe.b_te)
+        nodes = [le[index], te[index], bound[panels], trailing[panels]]
+        hinge = probe.geom_cache.get("flap_hinges", {}).get(strip)
+        if hinge is not None:
+            nodes.append(hinge[side])
+        return float(np.min(gp.height(np.vstack(nodes))))
+
     return {
         "h_min": float(np.min(heights)),
         "h_ref": float(gp.height(np.asarray(ref_point, dtype=float)[None, :])[0]),
-        "h_tip_left": tip_l,
-        "h_tip_right": tip_r,
+        "h_tip_left": tip_height(i_l),
+        "h_tip_right": tip_height(i_r),
     }
 
 
@@ -253,29 +306,85 @@ def find_bank_strike_limit(
     rp = np.asarray(ref_point, dtype=float)
     # Height of the reference point at zero bank, in this height convention.
     gp0, probe = place_ground(aircraft, settings, h, alpha, beta, 0.0, rp, height_ref)
-    pts = probe.all_points()
+    # The nodes of the chordwise vortex legs (cambered and flapped strips)
+    # count as geometry, as in the strike check of the solve.
+    pts = np.vstack([probe.all_points()] + [np.asarray(n).reshape(-1, 3)
+                                            for n in (getattr(probe, "a_kink", None), getattr(probe, "b_kink", None))
+                                            if n is not None and np.size(n)])
     h_rp = float(gp0.height(rp[None, :])[0])
 
     def margin(phi_deg: float) -> float:
         best = np.inf
         for sgn in (1.0, -1.0):  # either wing down
-            gp = make_ground_plane(probe, h_rp, alpha, beta, sgn * np.radians(phi_deg),
-                                   ref_point=rp, height_ref="ref")
+            gp = _bank_plane(h_rp, alpha, beta, sgn * np.radians(phi_deg), rp)
             best = min(best, float(np.min(gp.height(pts))))
         return best
 
+    def bisect(lo: float, hi: float) -> float:
+        while hi - lo > tol_deg:
+            mid = 0.5 * (lo + hi)
+            if margin(mid) > 0.0:
+                lo = mid
+            else:
+                hi = mid
+        return 0.5 * (lo + hi)
+
     if margin(0.0) <= 0.0:
         return 0.0
-    if margin(max_bank_deg) > 0.0:
-        return float(max_bank_deg)
-    lo, hi = 0.0, float(max_bank_deg)
-    while hi - lo > tol_deg:
-        mid = 0.5 * (lo + hi)
-        if margin(mid) > 0.0:
-            lo = mid
-        else:
-            hi = mid
-    return 0.5 * (lo + hi)
+    found = margin(max_bank_deg) <= 0.0
+    phi = bisect(0.0, float(max_bank_deg)) if found else float(max_bank_deg)
+    # The clearance need not fall monotonically with the bank (a point below
+    # the pivot can touch the ground and rise again), so the search above can
+    # miss an earlier contact. The height of each point is a sinusoid of the
+    # bank angle, h_rp + a cos(phi) + b sin(phi), so its first contact has a
+    # closed form; an earlier contact than the search result is returned.
+    first = _first_sinusoid_contact(probe, pts, h_rp, alpha, beta, rp, float(max_bank_deg))
+    if first is not None and (not found or first < phi - tol_deg):
+        return first
+    return phi
+
+
+def _bank_plane(h_rp: float, alpha: float, beta: float, phi: float, rp: np.ndarray) -> GroundPlane:
+    """Return the ground plane banked by *phi* [rad] with the reference point *rp* at the height *h_rp* [m].
+
+    The same plane as ``make_ground_plane(..., height_ref="ref")``, but
+    *h_rp* may be zero or negative: the reference point (for example the
+    centre of gravity) may lie below the ground while the aircraft clears it.
+    """
+    k = ground_normal(alpha, beta, phi)
+    return GroundPlane(normal=k, offset=float(np.asarray(rp, dtype=float) @ k - h_rp))
+
+
+def _first_sinusoid_contact(probe, pts: np.ndarray, h_rp: float, alpha: float, beta: float,
+                            rp: np.ndarray, max_bank_deg: float) -> float | None:
+    """Return the first bank angle [deg] in (0, max_bank_deg] at which a point of *pts* touches the ground.
+
+    The ground turns about the free stream with the reference point at the
+    height *h_rp* [m], so the height of each point is ``h_rp + a cos(phi) +
+    b sin(phi)`` [m] for each bank direction; *a* and *b* come from the
+    heights at 0 and 90 deg. Returns None when no point touches in the
+    range, or when the heights are not of this form (checked at 37 deg).
+    """
+    best = None
+    for sgn in (1.0, -1.0):
+        h_of = [_bank_plane(h_rp, alpha, beta, sgn * np.radians(d), rp).height(pts) for d in (0.0, 90.0, 37.0)]
+        a = h_of[0] - h_rp
+        b = h_of[1] - h_rp
+        t = np.radians(37.0)
+        if not np.allclose(h_rp + a * np.cos(t) + b * np.sin(t), h_of[2], rtol=1e-9, atol=1e-9):
+            return None
+        r = np.hypot(a, b)
+        ok = r >= h_rp
+        if not np.any(ok):
+            continue
+        delta = np.arctan2(b[ok], a[ok])
+        half = np.arccos(np.clip(-h_rp / r[ok], -1.0, 1.0))
+        roots = np.concatenate([delta - half, delta + half]) % (2.0 * np.pi)
+        roots = np.degrees(roots[(roots > 0.0) & (roots <= np.radians(max_bank_deg))])
+        if roots.size:
+            cand = float(np.min(roots))
+            best = cand if best is None else min(best, cand)
+    return best
 
 
 def ground_frame_maps(gp: GroundPlane, condition: FlightCondition, h: float):
@@ -349,13 +458,18 @@ def analyze_ground_effect(
     height_ref : {'ref', 'min', 'qc', 'te'}
         * ``'ref'``: height of *ref_point*.
         * ``'min'``: smallest clearance of any leading- or trailing-edge node.
-        * ``'qc'`` / ``'te'``: root quarter-chord / trailing-edge point of the main surface,
-          rotated with the root flap when it lies aft of the effective hinge.
+        * ``'qc'`` and ``'te'`` use the root quarter chord and the root trailing
+          edge of the main surface, respectively. The main surface has the
+          largest projected planform area. The point turns with the root
+          flap when it lies aft of the effective hinge.
     solver : str or None
         ``None``/``"auto"``: VLM. The lifting-line solvers are refused below
         h_min/c = 1.
     settings : SolverSettings or None
         Discretisation; ``n_chord=None`` resolves the chordwise panels from the gap.
+    compute_strike_limit : bool
+        Search for the bank angle [deg] at first ground contact. False skips
+        only this search. A ground strike still raises ``GroundStrikeError``.
 
     Returns
     -------
@@ -368,8 +482,8 @@ def analyze_ground_effect(
     GroundStrikeError
         If the aircraft touches the ground (no result is computed).
     ValidityError
-        If a lifting-line solver is used below its validity limit, or the
-        Fourier solver is used (it has no ground effect).
+        If a lifting-line solver is below its validity limit, or if the
+        solver is Fourier or panel3d.
     """
     t0 = time.perf_counter()
     case = prepare_ground_case(geometry, h, alpha_deg, phi_deg, beta_deg, V_inf=V_inf, rho=rho,
@@ -414,7 +528,6 @@ def prepare_ground_case(
     aircraft = _as_aircraft(geometry)
     validate_aircraft(aircraft)
     aircraft.compute_reference_values()
-    c_ref = aircraft.c_ref
 
     if settings is None:
         sett = SolverSettings(solver_type=solver or "auto", n_panels=n_panels, spacing=spacing)
@@ -423,8 +536,7 @@ def prepare_ground_case(
         if solver is not None:
             sett.solver_type = solver
     canonical = resolve_solver_type(sett.solver_type)
-    if canonical == "fourier":
-        raise ValidityError("The Fourier solver has no ground effect. Use solver='vlm'.")
+    _refuse_panel3d(canonical)
 
     alpha, beta, phi = np.radians(alpha_deg), np.radians(beta_deg), np.radians(phi_deg)
     rp = aircraft.moment_reference() if ref_point is None else np.asarray(ref_point, dtype=float)
@@ -443,7 +555,7 @@ def prepare_ground_case(
             f"Ground strike: minimum clearance {clear['h_min']:.4g} m at h={h}, alpha={alpha_deg} deg, "
             f"phi={phi_deg} deg. No result is computed for a strike."
         )
-    h_min_over_c = clear["h_min"] / c_ref
+    h_min_over_c = clear["h_min"] / _ground_chord(probe)
     if canonical in ("linear", "nonlinear") and h_min_over_c < LLT_GE_MIN_H_OVER_C:
         raise ValidityError(
             f"Lifting-line solver '{canonical}' is not valid in ground effect below "

@@ -3,10 +3,15 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
+from pathlib import Path
+
 import numpy as np
 import pytest
 
 import ventorum as vt
+from ventorum.airfoil import airfoil
 from ventorum.geometry import lattice as lattice_module
 from ventorum.geometry import lattice_cache
 
@@ -31,6 +36,145 @@ def test_equal_geometry_reuses_the_lattice():
     assert a is not b
     assert a.cp is b.cp
     assert a.kernel_cache is None
+
+
+def test_section_reference_changes_the_mean_line_cache_key():
+    """The same points can have a different reference origin [chord units]."""
+    from ventorum.airfoil.geometry import SectionReference
+
+    wing = _wing()
+    shape = airfoil("0012")
+    for sec in wing.sections:
+        sec.shape = shape
+    settings = vt.SolverSettings(n_chord=4)
+    first = vt.analyze(wing, settings=settings).details["lattice"]
+    shape.reference = SectionReference((0.0, 0.01), (1.0, 0.01))
+    second = vt.analyze(wing, settings=settings).details["lattice"]
+    assert second.cp is not first.cp
+    assert np.all(second.cp[:, 2] < first.cp[:, 2])
+    assert vt.analyze(wing, settings=settings).details["lattice"].cp is second.cp
+
+
+@pytest.fixture
+def shape_file():
+    with tempfile.NamedTemporaryFile(suffix=".dat", delete=False) as stream:
+        path = Path(stream.name)
+    try:
+        yield path
+    finally:
+        path.unlink()
+
+
+@pytest.mark.parametrize("as_string", [False, True])
+def test_shape_file_changes_invalidate_the_lattice(shape_file, as_string):
+    path = shape_file
+    wing = _wing()
+    for sec in wing.sections:
+        sec.shape = str(path) if as_string else path
+    st = vt.SolverSettings(n_panels=8, n_chord=3)
+    airfoil("0012").to_file(path)
+    before = vt.analyze(wing, settings=st).details["lattice"]
+    airfoil("2412").to_file(path)
+    after = vt.analyze(wing, settings=st).details["lattice"]
+    assert not np.array_equal(before.cp, after.cp)
+    for sec in wing.sections:
+        sec.shape = airfoil(path).coords
+    assert vt.analyze(wing, settings=st).details["lattice"].cp is after.cp
+
+
+def test_designation_cache_hit_skips_generation(monkeypatch):
+    from ventorum.airfoil import AirfoilShape
+
+    lattice_cache.clear()
+    calls = []
+    generate = AirfoilShape.naca
+
+    def record(designation, **kwargs):
+        calls.append(designation)
+        return generate(designation, **kwargs)
+
+    monkeypatch.setattr(AirfoilShape, "naca", staticmethod(record))
+    wing = _wing()
+    for sec in wing.sections:
+        sec.shape = "2412"
+    st = vt.SolverSettings(n_panels=8, n_chord=3)
+    first = vt.analyze(wing, settings=st)
+    generated = len(calls)
+    assert generated > 0
+    second = vt.analyze(wing, settings=st)
+    assert first.details["lattice"].cp is second.details["lattice"].cp
+    assert len(calls) == generated
+
+
+def test_shape_file_read_once_per_version(shape_file, monkeypatch):
+    import importlib
+
+    module = importlib.import_module("ventorum.airfoil")
+    read = module.read_airfoil
+    calls = []
+
+    def record(path):
+        calls.append(path)
+        return read(path)
+
+    monkeypatch.setattr(module, "read_airfoil", record)
+    lattice_cache.clear()
+    wing = _wing()
+    wing.sections[0].shape = shape_file
+    wing.sections[1].shape = str(shape_file)
+    # A file is parsed once per content: a new time stamp alone does not
+    # parse it again, and new content with the same time and size does.
+    stamp = 1_000_000_000
+    for name, expected_reads in (("2412", 1), ("2412", 1), ("4412", 2)):
+        airfoil(name, n_points=41).to_file(shape_file)
+        os.utime(shape_file, (stamp, stamp))
+        for nc in (3, 3, 4):
+            vt.analyze(wing, settings=vt.SolverSettings(n_panels=8, n_chord=nc))
+        assert len(calls) == expected_reads
+
+
+def test_same_time_and_size_rewrite_gives_the_new_shape(shape_file):
+    """Regression: a version key of file time and size gave the old shape after a quick rewrite."""
+    lattice_cache.clear()
+    wing = _wing()
+    for sec in wing.sections:
+        sec.shape = shape_file
+    st = vt.SolverSettings(n_panels=8, n_chord=3)
+    stamp = 1_000_000_000
+    airfoil("0012", n_points=41).to_file(shape_file)
+    os.utime(shape_file, (stamp, stamp))
+    size = shape_file.stat().st_size
+    cl_0012 = vt.analyze(wing, settings=st).totals.CL
+    airfoil("2412", n_points=41).to_file(shape_file)
+    os.utime(shape_file, (stamp, stamp))
+    assert shape_file.stat().st_size == size
+    lattice_cache.clear()
+    fresh_2412 = vt.analyze(wing, settings=st).totals.CL
+    airfoil("0012", n_points=41).to_file(shape_file)
+    os.utime(shape_file, (stamp, stamp))
+    assert vt.analyze(wing, settings=st).totals.CL == cl_0012
+    airfoil("2412", n_points=41).to_file(shape_file)
+    os.utime(shape_file, (stamp, stamp))
+    assert vt.analyze(wing, settings=st).totals.CL == fresh_2412 != cl_0012
+
+
+@pytest.mark.parametrize("linear_at_tip", [False, True])
+def test_mixed_section_types_blend_on_the_table_angles(linear_at_tip):
+    a = np.linspace(-0.2, 0.2, 15)
+    linear = vt.LinearAirfoil(a0=5.0, alpha_L0=0.03, Cd0=0.01, Cm0=-0.03)
+    table = vt.TabulatedAirfoil(alpha=a, Cl_data=6.0 * a, Cd_data=0.02 + a ** 2,
+                                Cm_data=np.zeros_like(a))
+    pair = (table, linear) if linear_at_tip else (linear, table)
+    wing = _wing()
+    for sec, af in zip(wing.sections, pair, strict=True):
+        sec.airfoil = af
+    lat = _lattice(wing)
+    for eta, af in zip(np.abs(lat.eta), lat.airfoils, strict=True):
+        assert isinstance(af, vt.TabulatedAirfoil)
+        np.testing.assert_array_equal(af.alpha, a)
+        for prop in ("Cl", "Cd", "Cm"):
+            expected = (1 - eta) * getattr(pair[0], prop)(a) + eta * getattr(pair[1], prop)(a)
+            np.testing.assert_allclose(getattr(af, prop)(a), expected, rtol=1e-12, atol=1e-14)
 
 
 def test_geometry_change_gives_a_new_lattice():
@@ -113,8 +257,8 @@ def test_cached_none_value_is_computed_once():
 
 
 @pytest.mark.parametrize("shape,hinge,n_chord,text", [
-    ("0012", 0.70, 8, "snaps to the nearest node"),
-    ("6409", 0.70, 4, "moves a chordwise node"),
+    ("0012", 0.70, 2, "Strip 15 cannot fit the transition hinge"),
+    ("6409", 0.70, 2, "Strip 15 cannot fit the transition hinge"),
 ])
 def test_mesh_warnings_on_every_solve(shape, hinge, n_chord, text):
     """The hinge warnings of the mesh come on every solve, also from a cached lattice, and go to the trust score.
@@ -128,9 +272,10 @@ def test_mesh_warnings_on_every_solve(shape, hinge, n_chord, text):
     wing = vt.LiftingSurface(
         name="w", semi_span=4.0,
         sections=[vt.WingSection(y_frac=e, chord=1.0, shape=shape) for e in (0.0, 1.0)],
-        controls=[vt.ControlSurface("flap", 0.1, 0.4, hinge, np.radians(10.0))],
+        controls=[vt.ControlSurface("flap", 0.0, 0.5, hinge, np.radians(10.0)),
+                  vt.ControlSurface("outer", 0.5, 1.0, 0.95)],
     )
-    settings = vt.SolverSettings(n_panels=32, n_chord=n_chord)
+    settings = vt.SolverSettings(n_panels=32, n_chord=n_chord, spacing="uniform")
     for alpha in (2.0, 3.0, 2.0):
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")

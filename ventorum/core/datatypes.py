@@ -18,11 +18,30 @@ import dataclasses
 import json
 import warnings
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import numpy as np
 
 from ventorum.core.constants import RHO_SL
+from ventorum.core.errors import InputError
+
+if TYPE_CHECKING:
+    from ventorum.bodies import SlenderBody
+
+
+def _reject_boolean_numbers(value: Any, label: str) -> None:
+    """Refuse booleans in numeric input before array conversion loses their type."""
+    if isinstance(value, (bool, np.bool_)):
+        raise InputError(f"{label}: expected numbers, not booleans.")
+    if isinstance(value, np.ndarray):
+        if value.dtype.kind == "b":
+            raise InputError(f"{label}: expected numbers, not booleans.")
+        if value.dtype.kind == "O":
+            for item in value.flat:
+                _reject_boolean_numbers(item, label)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _reject_boolean_numbers(item, label)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -140,14 +159,13 @@ class TabulatedAirfoil:
         Reynolds number this polar was generated / measured at.
     Cl_circulation_data : np.ndarray | None
         Circulation lift coefficient ``2 Gamma / (V c)`` [-] at *alpha*
-        (optional, same length as *alpha*). A section in ground effect has
-        two lift definitions: ``Cl_data`` holds the force (pressure) lift,
-        this array the lift of the total circulation. They differ near a
+        (optional, same length as *alpha*). Ventorum-2D gives the surface
+        pressure lift in ``Cl_data`` and the lift of the total circulation
+        in this array. These values can differ in free air. They differ near a
         wall because the Kutta-Joukowski relation on the total circulation
         does not give the force there (C. Coulliette and A. Plotkin,
         "Aerofoil ground effect revisited", The Aeronautical Journal 100,
-        1996). None (default) means that the polar gives no circulation lift. In free
-        air the two definitions are equal for a single section.
+        1996). None (default) means that the polar gives no circulation lift.
     gap_mask : np.ndarray | None
         Gap mask of the table (optional): one bool per interval between
         neighbouring angles of the sorted table (see :meth:`tables`),
@@ -192,6 +210,8 @@ class TabulatedAirfoil:
 
     def clone(self) -> TabulatedAirfoil:
         """Fast explicit clone avoiding reflection."""
+        for name in ("alpha", "Cl_data", "Cd_data", "Cm_data", "Cl_circulation_data"):
+            _reject_boolean_numbers(getattr(self, name), f"airfoil {self.name!r}: {name}")
         inst = TabulatedAirfoil(
             name=self.name,
             alpha=_copy_table(self.alpha),
@@ -475,6 +495,19 @@ _TABLE_FIELDS = frozenset({"alpha", "Cl_data", "Cd_data", "Cm_data", "Cl_circula
 # Interpolation of many tabulated airfoils together (private)
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def _same_interpolation(af: Any) -> bool:
+    """Return True if *af* reads its tables as :class:`TabulatedAirfoil` does.
+
+    A subclass can change the lookup. Only the exact type and a subclass
+    that sets the class attribute ``_same_interpolation = True`` (it
+    adds data only, for example the source link of a live section
+    polar) use the shared vectorised lookup.
+    """
+    return type(af) is TabulatedAirfoil or (
+        isinstance(af, TabulatedAirfoil) and getattr(type(af), "_same_interpolation", False) is True
+    )
+
+
 def _build_pchip_batch(airfoils: Any) -> None:
     """Build the cached interpolation of many tabulated airfoils together.
 
@@ -489,14 +522,16 @@ def _build_pchip_batch(airfoils: Any) -> None:
     ----------
     airfoils : sequence
         Airfoil models. Only the instances of :class:`TabulatedAirfoil`
-        (not of a subclass) without a cached interpolation are used.
+        without a cached interpolation are used: the exact type, or a
+        subclass that keeps its tables and interpolation (see
+        :func:`_same_interpolation`).
     """
     from scipy.interpolate import PchipInterpolator, PPoly
 
     groups: dict[tuple, list[TabulatedAirfoil]] = {}
     seen: set[int] = set()
     for af in airfoils:
-        if type(af) is not TabulatedAirfoil or af._interp is not None or id(af) in seen:
+        if not _same_interpolation(af) or af._interp is not None or id(af) in seen:
             continue
         seen.add(id(af))
         a, _, _, cm = af._prepare_arrays()
@@ -589,12 +624,12 @@ class _LiftLookup:
     def __init__(self, airfoils: Any, circulation: Any) -> None:
         airfoils = list(airfoils)
         circ = np.asarray(circulation, dtype=bool)
-        _build_pchip_batch([af for af, c in zip(airfoils, circ) if type(af) is TabulatedAirfoil])
+        _build_pchip_batch([af for af, c in zip(airfoils, circ) if _same_interpolation(af)])
         self.n = len(airfoils)
         self.handled = np.zeros(self.n, dtype=bool)
         groups: dict[tuple, dict] = {}
         for idx, (af, c) in enumerate(zip(airfoils, circ)):
-            if type(af) is not TabulatedAirfoil:
+            if not _same_interpolation(af):
                 continue
             if c and af.Cl_circulation_data is None:
                 raise ValueError(f"TabulatedAirfoil {af.name!r} has no circulation lift data.")
@@ -727,6 +762,8 @@ class NodeDisplacements:
     eta: np.ndarray | None = None
 
     def __post_init__(self) -> None:
+        for name in ("le", "te", "eta"):
+            _reject_boolean_numbers(getattr(self, name), f"node_displacements.{name}")
         object.__setattr__(self, "le", np.asarray(self.le, dtype=float))
         object.__setattr__(self, "te", np.asarray(self.te, dtype=float))
         if self.eta is not None:
@@ -734,6 +771,8 @@ class NodeDisplacements:
 
     def clone(self) -> NodeDisplacements:
         """Fast explicit clone."""
+        for name in ("le", "te", "eta"):
+            _reject_boolean_numbers(getattr(self, name), f"node_displacements.{name}")
         return NodeDisplacements(
             le=np.asarray(self.le, dtype=float).copy(),
             te=np.asarray(self.te, dtype=float).copy(),
@@ -860,7 +899,8 @@ class LiftingSurface:
         not on the plane y = 0 (for example twin fins); ``is_symmetric`` must
         then be *False*.
     controls : list[ControlSurface]
-        Hinged control surfaces defined on this surface.
+        Hinged control surfaces defined on this surface. Controls with the
+        same name move together, also two controls on one surface.
     node_displacements : NodeDisplacements | None
         Displacements [m] of the leading- and trailing-edge nodes of the defining half.
     """
@@ -884,6 +924,7 @@ class LiftingSurface:
 
     def clone(self) -> LiftingSurface:
         """Fast explicit clone."""
+        _reject_boolean_numbers(self.position, f"[{self.name}] position")
         return LiftingSurface(
             name=self.name,
             semi_span=self.semi_span,
@@ -923,7 +964,7 @@ class LiftingSurface:
 
 @dataclass(slots=True)
 class Aircraft:
-    """Collection of lifting surfaces.
+    """Collection of lifting surfaces and optional slender bodies.
 
     Parameters
     ----------
@@ -943,6 +984,9 @@ class Aircraft:
         Moment reference point [m] in geometry axes (for example the centre
         of gravity). If *None*, the origin. In ground effect, the height
         ``h`` is the height of this point (``height_ref='ref'``).
+    bodies : list[SlenderBody]
+        Body geometry for :mod:`ventorum.bodies`. The lifting surfaces
+        alone set the automatic reference values.
     """
 
     name: str = "Aircraft"
@@ -953,6 +997,7 @@ class Aircraft:
     b_ref: float | None = None
     c_ref: float | None = None
     ref_point: np.ndarray | None = None
+    bodies: list[SlenderBody] = field(default_factory=list)
     # Names of the reference values that were filled automatically. A value
     # that the user assigns is removed from this set (see __setattr__).
     _auto_ref: set = field(default_factory=set, init=False, repr=False, compare=False)
@@ -968,6 +1013,7 @@ class Aircraft:
 
     def clone(self) -> Aircraft:
         """Fast explicit clone."""
+        _reject_boolean_numbers(self.ref_point, "ref_point")
         out = Aircraft(
             name=self.name,
             surfaces=[surf.clone() for surf in self.surfaces],
@@ -975,6 +1021,7 @@ class Aircraft:
             b_ref=self.b_ref,
             c_ref=self.c_ref,
             ref_point=None if self.ref_point is None else np.asarray(self.ref_point, dtype=float).copy(),
+            bodies=[body.clone() for body in self.bodies],
         )
         out._auto_ref = set(self._auto_ref)
         return out
@@ -1086,8 +1133,10 @@ class Aircraft:
 
         if which not in ("qc", "te"):
             raise ValueError(f"Unknown root point {which!r}; use 'qc' or 'te'.")
-        surf = self.surfaces[self.main_surface_index()]
-        geo = surface_edge_geometry(surf, np.array([0.0]))
+        k = self.main_surface_index()
+        surf = self.surfaces[k]
+        paired = any(i != k and _is_mirror_pair(surf, s) for i, s in enumerate(self.surfaces))
+        geo = surface_edge_geometry(surf, np.array([0.0]), paired)
         le, te = geo["le"][0], geo["te"][0]
         p = le + 0.25 * (te - le) if which == "qc" else te
         if surf.mirror_y:
@@ -1252,11 +1301,9 @@ class FlightCondition:
     mach: float | None = None  # Mach number [-] (0 <= mach < 1; solvers refuse mach >= 0.7)
 
     def __post_init__(self) -> None:
-        if self.mach is not None:
-            if not (0.0 <= self.mach < 1.0):
-                raise ValueError(
-                    f"mach must satisfy 0 <= mach < 1 (subsonic), got {self.mach}."
-                )
+        from ventorum.utils.validation import _check_mach_value
+
+        _check_mach_value(self.mach)
 
     @property
     def phi_deg(self) -> float:
@@ -1374,8 +1421,9 @@ class SolverSettings:
         and its factorized systems of the last solves
         (:mod:`ventorum.panel3d.cache`), so that a repeated solve of the same
         geometry with the same mesh settings skips the setup and, for a
-        known configuration, the factorization. The results are the same
-        bits as without the cache. False builds everything again for each
+        known configuration, the factorization. In ground effect, reuse of
+        a factorization can change the solution by round-off when the solver
+        uses GMRES in place of a direct solve. False builds everything again for each
         solve. ``ventorum.panel3d.clear_cache()`` frees the cache. The other
         solvers ignore it.
     panel_ground_solver : str
@@ -1545,6 +1593,10 @@ class SpanwiseResult:
         and the Trefftz plane stay along the free stream).
     alpha_eff, alpha_i : numpy.ndarray
         Effective and induced angle of attack of each strip [rad].
+        On a lattice strip with a mean line, both angles use the polar
+        zero-lift angle ``alpha_L0`` [rad]. The mean line sets the boundary
+        condition. A change of the polar zero-lift angle can thus change
+        these angles with no change of circulation.
     local_lift : numpy.ndarray
         Lift per unit span [N/m]. On a lattice strip it is
         ``rho |U_qc| Gamma``, with the same onset ``U_qc`` as ``Cl``, so
@@ -1555,7 +1607,13 @@ class SpanwiseResult:
         Strip chord [m].
     Cm_section : numpy.ndarray or None
         Section pitching moment about the quarter chord [-]. On a lattice
-        strip it uses the local onset ``U_qc`` of ``Cl`` (direction and
+        strip it is only the moment that the solver adds to the panel
+        loads: the section moment of the polar for a strip without a
+        mean-line mesh, and 0 for a strip with a mean-line (camber) mesh,
+        where the panel forces already give the camber moment. So on a
+        lattice it is not the full physical moment of the strip; for a
+        strip torsion, add the moment of the panel forces of the strip.
+        It uses the local onset ``U_qc`` of ``Cl`` (direction and
         dynamic pressure) with body rates. On a 3D panel strip it is the
         strip pressure moment about the strip quarter-chord point over
         ``q S c``, with ``S`` [m^2] the strip area, ``c`` [m] the strip
@@ -1647,6 +1705,10 @@ class TrustScore:
         Specific physics alerts explaining what aerodynamic limits were approached.
     recommendations : list[str]
         Engineering advice on alternative higher-order methods (e.g. VLM, CFD).
+
+    The property ``drag_rating`` gives the rating of CDi, total drag, L/D
+    and other quantities that depend on drag. It follows the overall rating
+    unless ground clearance limits it.
     """
 
     score: float = 1.0
@@ -1657,6 +1719,12 @@ class TrustScore:
     factors: dict[str, float] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     recommendations: list[str] = field(default_factory=list)
+    _drag_limited: bool = field(default=False, repr=False)
+
+    @property
+    def drag_rating(self) -> Literal["HIGH", "MODERATE", "LOW", "UNRELIABLE"]:
+        """Return the drag rating, also after a change to the overall rating."""
+        return "UNRELIABLE" if self._drag_limited else self.rating
 
     def clone(self) -> TrustScore:
         """Fast explicit clone."""
@@ -1669,6 +1737,7 @@ class TrustScore:
             factors=dict(self.factors),
             warnings=list(self.warnings),
             recommendations=list(self.recommendations),
+            _drag_limited=self._drag_limited,
         )
 
     def __copy__(self) -> TrustScore:
@@ -1682,6 +1751,7 @@ class TrustScore:
         return {
             "score": round(float(self.score), 4),
             "rating": self.rating,
+            "drag_rating": self.drag_rating,
             "uncertainty_CL": round(float(self.uncertainty_CL), 4),
             "uncertainty_CDi": round(float(self.uncertainty_CDi), 6),
             "uncertainty_LD": round(float(self.uncertainty_LD), 2),
@@ -1693,8 +1763,9 @@ class TrustScore:
     def summary_str(self) -> str:
         """Concise one-line summary string for user interfaces and agent reasoning."""
         warn_str = f" | Warnings: {len(self.warnings)}" if self.warnings else " | No warnings"
+        drag = f" | Drag {self.drag_rating}" if self.drag_rating != self.rating else ""
         return (
-            f"Trust: {self.score:.2f} ({self.rating}) | "
+            f"Trust: {self.score:.2f} ({self.rating}){drag} | "
             f"heuristic band (not calibrated) CL +/- {self.uncertainty_CL:.3f}, CDi +/- {self.uncertainty_CDi:.5f}"
             f"{warn_str}"
         )
@@ -1814,6 +1885,8 @@ class SolverResult:
 
     Attributes
     ----------
+    condition : FlightCondition or None
+        A copy of the solved condition for the moment axes and the summary.
     converged : bool
         True when the solver met its convergence rule. For the 3D panel
         solver with the "morino" Kutta option there is no iteration: True
@@ -1855,6 +1928,11 @@ class SolverResult:
     #: (solver objects: the cached lattice, the loads and the ground plane).
     SHARED_DETAILS: ClassVar[tuple[str, ...]] = ("lattice", "loads", "ground")
 
+    def __post_init__(self) -> None:
+        """Keep the solved condition when the caller uses the input again."""
+        if self.condition is not None:
+            self.condition = self.condition.clone()
+
     def clone(self) -> SolverResult:
         """Return a copy that shares no mutable data with this result.
 
@@ -1884,7 +1962,7 @@ class SolverResult:
             iterations=self.iterations,
             residual_history=list(self.residual_history),
             fourier_coefficients=self.fourier_coefficients.copy() if self.fourier_coefficients is not None else None,
-            condition=self.condition.clone() if self.condition is not None else None,
+            condition=self.condition,
             execution_time=self.execution_time,
             symmetry_used=self.symmetry_used,
             details={},
@@ -2118,6 +2196,9 @@ def _airfoil_from_dict(d: dict) -> AirfoilType:
             Cd0=d.get("Cd0", 0.0),
             Cm0=d.get("Cm0", 0.0),
         )
+    for key, name in (("alpha", "alpha"), ("Cl", "Cl_data"), ("Cd", "Cd_data"),
+                      ("Cm", "Cm_data"), ("Cl_circulation", "Cl_circulation_data")):
+        _reject_boolean_numbers(d.get(key), f"airfoil: {name}")
     gap = d.get("gap_mask")
     return TabulatedAirfoil(
         name=d.get("name", ""),
@@ -2138,7 +2219,18 @@ def _shape_to_json(shape: Any) -> Any:
     if isinstance(shape, (str, int, float, bool)):
         return shape
     if hasattr(shape, "coords"):
-        return {"name": getattr(shape, "name", "airfoil"), "coords": np.asarray(shape.coords, dtype=float).tolist()}
+        data = {"name": getattr(shape, "name", "airfoil"), "coords": np.asarray(shape.coords, dtype=float).tolist()}
+        reference = getattr(shape, "reference", None)
+        if reference is not None:
+            data["reference"] = {
+                "leading_edge": list(reference.leading_edge),
+                "trailing_edge": list(reference.trailing_edge),
+                "chord_ref": reference.chord_ref,
+            }
+            hinge = getattr(reference, "hinge_x_c", None)
+            if hinge is not None:
+                data["reference"]["hinge_x_c"] = hinge
+        return data
     if isinstance(shape, np.ndarray):
         return shape.tolist()
     if hasattr(shape, "__fspath__"):
@@ -2151,9 +2243,13 @@ def _shape_from_json(data: Any) -> Any:
     if data is None:
         return None
     if isinstance(data, dict) and "coords" in data:
-        from ventorum.airfoil.geometry import AirfoilShape
+        from ventorum.airfoil.geometry import AirfoilShape, SectionReference
 
-        return AirfoilShape(name=data.get("name", "airfoil"), coords=np.asarray(data["coords"], dtype=float))
+        reference = data.get("reference")
+        return AirfoilShape(
+            name=data.get("name", "airfoil"), coords=np.asarray(data["coords"], dtype=float),
+            reference=None if reference is None else SectionReference(**reference),
+        )
     if isinstance(data, list):
         return np.asarray(data, dtype=float)
     return data
@@ -2165,6 +2261,9 @@ def aircraft_to_json(ac: Aircraft) -> str:
     A non-finite number is written as ``{"__nonfinite__": "nan" | "inf" | "-inf"}``
     because strict JSON has no NaN or infinity.
     """
+    from ventorum.utils.validation import _check_type
+
+    _check_type("aircraft (Aircraft)", ac, Aircraft)
     surfaces = []
     for surf in ac.surfaces:
         sections = []
@@ -2225,6 +2324,13 @@ def aircraft_to_json(ac: Aircraft) -> str:
         "c_ref": None if "c_ref" in ac._auto_ref else ac.c_ref,
         "ref_point": None if ac.ref_point is None else np.asarray(ac.ref_point, dtype=float).tolist(),
     }
+    _check_type("bodies", ac.bodies, list)
+    if ac.bodies:
+        from ventorum.bodies import validate_body
+
+        for body in ac.bodies:
+            validate_body(body)
+        data["bodies"] = [dataclasses.asdict(body) for body in ac.bodies]
     # Strict JSON: a non-finite number is written as an object (see _encode_json).
     return json.dumps(_encode_json(data), indent=2, allow_nan=False)
 
@@ -2237,8 +2343,40 @@ def aircraft_from_json(text: str) -> Aircraft:
     strict encoding) is also read.
     """
     data = json.loads(text, object_hook=_decode_json_object)
+    from ventorum.utils.validation import _check_type
+
+    _check_type("aircraft JSON", data, dict)
+    if "surfaces" not in data:
+        raise ValueError("aircraft JSON requires surfaces.")
+    _check_type("surfaces", data["surfaces"], list)
+    for i, sd in enumerate(data["surfaces"]):
+        _check_type(f"surfaces[{i}]", sd, dict)
+        for key in ("semi_span", "sections"):
+            if key not in sd:
+                raise ValueError(f"surfaces[{i}] requires {key}.")
+        _check_type(f"surfaces[{i}].sections", sd["sections"], list)
+        for j, section in enumerate(sd["sections"]):
+            _check_type(f"surfaces[{i}].sections[{j}]", section, dict)
+            for key in ("y_frac", "chord", "airfoil"):
+                if key not in section:
+                    raise ValueError(f"surfaces[{i}].sections[{j}] requires {key}.")
+            _check_type(f"surfaces[{i}].sections[{j}].airfoil", section["airfoil"], dict)
+    _reject_boolean_numbers(data.get("ref_point"), "ref_point")
+    bodies = []
+    body_data = data.get("bodies", [])
+    _check_type("bodies", body_data, list)
+    if body_data:
+        from ventorum.bodies import SlenderBody
+
+        for i, item in enumerate(body_data):
+            _check_type(f"bodies[{i}]", item, dict)
+            try:
+                bodies.append(SlenderBody(**item))
+            except TypeError as exc:
+                raise InputError(f"Invalid bodies[{i}] in aircraft JSON. {exc}") from exc
     surfaces = []
     for sd in data["surfaces"]:
+        _reject_boolean_numbers(sd.get("position"), "position")
         sections = []
         for sec_d in sd["sections"]:
             sections.append(WingSection(
@@ -2265,9 +2403,9 @@ def aircraft_from_json(text: str) -> Aircraft:
         if nd_data is not None:
             eta_data = nd_data.get("eta")
             node_disp = NodeDisplacements(
-                le=np.asarray(nd_data["le"], dtype=float),
-                te=np.asarray(nd_data["te"], dtype=float),
-                eta=None if eta_data is None else np.asarray(eta_data, dtype=float),
+                le=nd_data["le"],
+                te=nd_data["te"],
+                eta=eta_data,
             )
         else:
             node_disp = None
@@ -2289,6 +2427,7 @@ def aircraft_from_json(text: str) -> Aircraft:
     return Aircraft(
         name=data.get("name", "Aircraft"),
         surfaces=surfaces,
+        bodies=bodies,
         S_ref=data.get("S_ref"),
         b_ref=data.get("b_ref"),
         c_ref=data.get("c_ref"),

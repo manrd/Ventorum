@@ -17,8 +17,8 @@ calibrated):
 * With tabulated section polars, the stall limits come from each polar
   (its maximum Cl and the angle of that maximum), and a section angle
   outside the table (where the end values are used) lowers the score.
-* A wing of low aspect ratio at a high angle of attack gets vortex lift
-  from its side edges, which the potential-flow methods do not model:
+* A wing of low aspect ratio at a high angle of attack can get vortex lift
+  from its side edges or leading edges. Potential flow omits this lift.
   E. C. Polhamus, "A concept of the vortex lift of sharp-edge delta wings
   based on a leading-edge-suction analogy", NASA TN D-3767, 1966;
   J. E. Lamar, "Extension of leading-edge-suction analogy to wings with
@@ -37,6 +37,7 @@ error bars in a report.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import math
 
@@ -56,6 +57,7 @@ import numpy as np
 if TYPE_CHECKING:
     from ventorum.aero.system import GroundPlane
     from ventorum.geometry.lattice import VortexLattice
+    from ventorum.panel3d.mesh import PanelMesh
 
 from ventorum.core.datatypes import (
     DiscretizedSurface,
@@ -68,6 +70,21 @@ from ventorum.core.datatypes import (
 
 LIFTING_LINE_SOLVERS = ("linear", "linear_llt", "llt", "nonlinear", "fourier")
 
+#: Section point for numerical lifting lines when the caller gives no rule.
+DEFAULT_LLT_SECTION_POINT = "weissinger"
+
+#: Quarter-chord sweep [deg] above which a surface needs the Weissinger
+#: correction. The uncorrected line is not mesh convergent with sweep. Drift grows
+#: with the sweep angle. Below this angle the drift of the induced drag
+#: factor over an eightfold strip refinement is small compared with the
+#: difference between the lifting line and the vortex lattice on a
+#: straight wing (``tests/test_swept_llt.py`` checks this).
+LLT_MESH_SWEEP_DEG = 1.0
+
+#: Largest absolute quarter-chord sweep [deg] in the strip refinement checks.
+_LLT_VERIFIED_SWEEP_DEG = 45.0
+_SWEEP_ROUND_OFF_DEG = np.degrees(1e-12)
+
 # ISA constants for the speed of sound from the air density.
 _ISA_T0 = 288.15                 # Sea-level temperature [K]
 _ISA_RHO_TROPOPAUSE = 0.36392    # Density at 11 000 m [kg/m^3]
@@ -78,12 +95,20 @@ _GAMMA_R_AIR = 1.4 * 287.05287   # Ratio of specific heats times the gas constan
 #: Threshold for the trailing-edge clearance trust warning on Trefftz CDi [-].
 _CDI_TE_CLEARANCE = 0.15
 
+#: Limit on either clearance ratio for quantitative use of drag [-].
+_DRAG_CLEARANCE_LIMIT = 0.10
+
 #: Largest change of the strip lift between neighbouring strips of a mean-line lattice before the
 #: conditioning warning [-]. Converged cambered wings stay below about 0.25 (NACA 2412 to 6409).
 _MEAN_LINE_STRIP_JUMP = 0.3
 
+#: If two neighbours differ by more than twice the warning scale,
+#: at least one differs from their mean by more than that scale [-].
+_UNRELIABLE_STRIP_JUMP = 2.0 * _MEAN_LINE_STRIP_JUMP
+
 #: Estimate of the 1-norm condition number of the system matrix [-] above which the result
-#: gets a trust warning (``SolverSettings.report_condition``; no penalty). The relative error
+#: gets a trust warning (``SolverSettings.report_condition``) and the VLM rating
+#: becomes UNRELIABLE. The relative error
 #: of a solution of a linear system is bounded by about ``kappa * u`` (N. J. Higham, Accuracy and
 #: Stability of Numerical Algorithms, 2nd ed., SIAM, 2002, chapter 7: the forward error of a
 #: backward-stable solve), with ``u = 1.1e-16`` the unit round-off of float64. Above 1e10 the bound is 1e-6: about 10
@@ -107,7 +132,7 @@ FLOAT32_RESIDUAL_WARNING = 1.0e-4
 #: :func:`ventorum.geometry.lattice.control_edge_steps`).
 _SAW_TOOTH_RUN = 3
 
-#: Thresholds of the low-aspect-ratio side-edge vortex rule (vortex lattice).
+#: Thresholds of the low-aspect-ratio vortex-lift rule (vortex lattice).
 LOW_AR_SIDE_EDGE_AR = 2.0
 LOW_AR_SIDE_EDGE_ALPHA_DEG = 10.0
 
@@ -165,6 +190,15 @@ PANEL3D_PENALTY_SKEW = 0.20
 PANEL3D_PENALTY_WARP = 0.20
 PANEL3D_PENALTY_WATERTIGHT = 0.35
 PANEL3D_PENALTY_NONCONVEX = 0.60
+
+#: Limit [-] of the leading-edge offset across half of a swept root strip,
+#: in root nose radii (:func:`panel3d_root_nose_offset`). A Ventorum choice
+#: from uniform-span NACA 0012 and 0006 wings at 30 and 45 deg sweep and
+#: 6 deg incidence, with 36 and 72 chord panels. With the original node
+#: reconstruction, at a ratio up to 4.9 the
+#: first root nose panels had Cp of 0.28 or more. At 5.6 the Cp dropped
+#: on some meshes, and at 7.2 and above every mesh had a false suction peak.
+PANEL3D_ROOT_NOSE_OFFSET_RATIO = 5.0
 
 #: Discretization-error indicators of the 3D panel method (calibrated as
 #: above). Near-field pressure drag against far-field Trefftz induced drag:
@@ -257,6 +291,11 @@ PANEL3D_STEEP_ROOT_CONVERGENCE_NOTE = (
 
 #: Penalty for non-unique post-stall solution branches in viscous coupling.
 POST_STALL_BRANCH_PENALTY = 0.35
+#: Cap penalty of a vortex lattice with fixed control points whose strip
+#: incidence feedback amplifies a mode by 2 to 10 in ground effect (see
+#: :mod:`ventorum.aero.section_slope`). The same size as the post-stall
+#: branch penalty: the result is at most MODERATE. It is not calibrated.
+SECTION_FEEDBACK_PENALTY = 0.35
 
 #: Round-off allowance of a total drag coefficient [-]: a total drag (``CD_total``, or ``CDi``
 #: when there is no profile drag) or a total profile drag ``CDp`` below ``-NEGATIVE_DRAG_TOLERANCE``
@@ -270,6 +309,13 @@ NEGATIVE_DRAG_TOLERANCE = 1.0e-8
 RATING_SCORE_HIGH = 0.85
 RATING_SCORE_MODERATE = 0.65
 RATING_SCORE_LOW = 0.40
+
+#: Numerical-health penalty [-] of a solve that did not converge. The steady
+#: solvers, the viscous coupling, the unsteady strip solve and the panel time
+#: march use the same value.
+NONCONVERGENCE_PENALTY = 0.55
+#: Former name of :data:`NONCONVERGENCE_PENALTY`.
+NOT_CONVERGED_PENALTY = NONCONVERGENCE_PENALTY
 
 #: Error bands of the ratings [-, fraction]: HIGH below 2 %, MODERATE below
 #: 5 %, LOW below 15 %, UNRELIABLE at 15 % and above. The error is
@@ -392,7 +438,7 @@ def vlm_error_terms(
     sweep_qc_rad : float
         Quarter-chord sweep [rad].
     h_over_c : float or None
-        Smallest ground clearance divided by the reference chord [-]; None
+        Smallest ground clearance divided by the largest physical chord [-]. None
         in free air.
     controls : sequence of (float, float)
         For each deflected chordwise control: the absolute deflection
@@ -581,7 +627,7 @@ def predicted_error(
         Spanwise strip count per semi-span [-] (vortex lattice and 3D panel
         method). None leaves out the spanwise term of the 3D panel method.
     h_over_c : float or None
-        Smallest ground clearance over the reference chord [-] (vortex
+        Smallest ground clearance over the largest physical chord [-] (vortex
         lattice).
     controls : sequence of (float, float)
         Absolute deflection [rad] and hinge ``x/c`` [-] of each deflected
@@ -642,7 +688,7 @@ def _error_model_messages(
             f"{{method}}: probable upper bound of max(eCL, eCDi/2, eCm), band {band}).")
     if solver in LIFTING_LINE_SOLVERS:
         warnings.append(head.format(method="lifting line") + " The lifting-line model error against a lifting "
-                        "surface falls with the aspect ratio and grows with the sweep.")
+                        "surface falls with the aspect ratio.")
         if sweep_deg > 2.5:
             warnings.append(
                 f"Lifting line with sweep angle {sweep_deg:.1f} deg: the model error grows with the sweep "
@@ -702,6 +748,15 @@ def control_chord_note(n_chord: int) -> str:
         "when a surface has a control."
     )
 
+
+
+def polar_coverage_note(coverage: dict[str, float]) -> str:
+    """Report the span and absolute lift fractions [-] of both types of missing data."""
+    return (
+        f"Section polar coverage. End values held on {coverage['held_span']:.3%} of span "
+        f"and {coverage['held_lift']:.3%} of absolute lift. Reads in a gap cover "
+        f"{coverage['gap_span']:.3%} of span and {coverage['gap_lift']:.3%} of absolute lift."
+    )
 
 
 def polar_gap_note(n_reads: int, n_strips: int, n_dropped: int, n_polars: int) -> str:
@@ -831,6 +886,65 @@ def near_far_lateral_warnings(
     return out
 
 
+_WAKE_CORE_PREFIX = "VLM wake ray from strip "
+
+_CAMBER_JOINT_NOTE = (
+    "At a folded joint with one-sided camber, the VLM reduces the mean-line height to zero "
+    "at the shared chord. This joint approximation is unverified. The VLM rating is at most MODERATE."
+)
+
+_CAMBER_MISMATCH_NOTE = (
+    "At a folded joint with different camber profiles, the VLM blends the larger profile into the "
+    "smaller one. This joint approximation is unverified. The VLM rating is at most MODERATE."
+)
+
+#: Trust note of a projected fold of the rigid VLM wake at a curved
+#: trailing edge (``ventorum.aero.vortex._check_wake_outflow``). With
+#: this note a HIGH VLM rating becomes MODERATE.
+_WAKE_FOLD_NOTE = (
+    "The projected VLM wake turns back over the wing at a curved trailing edge. "
+    "The rigid free-stream wake crosses the planform, so the tip loads can change with the mesh. "
+    "Use wake_alignment='body' or a relaxed wake. The VLM rating is at most MODERATE."
+)
+
+
+def _wake_core_warning(lattice: VortexLattice, direction: np.ndarray) -> str | None:
+    """Return the VLM trust note for a control point inside a wake core.
+
+    Use the unit ray direction [-] of this case in body axes. Distances
+    and core radii are in m. All chord rows of a strip shed the same
+    two rays. Check the largest source core and add the target core in
+    quadrature only between different sheets, as in the velocity kernel.
+    """
+    from ventorum.geometry.lattice import CROSS_SURFACE_CORE_FRACTION
+
+    source = lattice.rc.reshape(-1, lattice.n_chord).max(axis=1)
+    groups = lattice.strip_core_group
+    if groups is None:
+        groups = lattice.strip_surface
+    # Limit the temporary arrays even for a lattice with many strips.
+    block = max(1, 65536 // lattice.n_strips)
+    for start in range(0, lattice.n_panels, block):
+        rows = slice(start, start + block)
+        strips = lattice.panel_strip[rows]
+        other = groups[strips, None] != groups
+        target = CROSS_SURFACE_CORE_FRACTION * lattice.width[strips, None]
+        rc2 = source**2 + other * target**2
+        for origins in (lattice.te_left, lattice.te_right):
+            delta = lattice.cp[rows, None] - origins
+            delta -= np.maximum(delta @ direction, 0.0)[..., None] * direction
+            distance2 = np.einsum("ijk,ijk->ij", delta, delta)
+            hit = distance2 < rc2
+            if hit.any():
+                i, j = np.unravel_index(hit.argmax(), hit.shape)
+                return (
+                    f"{_WAKE_CORE_PREFIX}{j} passes within one core radius of control point "
+                    f"{start + i}. The gap is {math.sqrt(distance2[i, j]):.4g} m and the core "
+                    f"radius is {math.sqrt(rc2[i, j]):.4g} m. Check the loads on a second mesh."
+                )
+    return None
+
+
 def trailing_edge_clearance(lattice: VortexLattice | None, ground: GroundPlane | None) -> float | None:
     """Return the smallest trailing-edge height divided by the local chord.
 
@@ -853,9 +967,16 @@ def trailing_edge_clearance(lattice: VortexLattice | None, ground: GroundPlane |
         return None
     h_l = ground.height(lattice.te_left)
     h_r = ground.height(lattice.te_right)
-    h_min = np.minimum(h_l, h_r)
+    # Divide the height of each strip end by the chord at that end. A strip
+    # mean chord gives a wrong local ratio at a tapered tip.
+    if getattr(lattice, "surfaces", None):
+        return min(
+            float(np.min(height[s.strips] / np.maximum(chord, 1e-300)))
+            for s in lattice.surfaces
+            for height, chord in ((h_l, s.edge_chord[:-1]), (h_r, s.edge_chord[1:]))
+        )
     chord = np.maximum(np.asarray(lattice.chord, dtype=float), 1e-300)
-    return float(np.min(h_min / chord))
+    return float(np.min(np.minimum(h_l, h_r) / chord))
 
 
 def mean_line_lattice(lattice: VortexLattice | None) -> bool:
@@ -913,11 +1034,16 @@ def mean_line_strip_jump(lattice: VortexLattice | None, spanwise_list: Sequence 
     camber = lattice.geometric_camber
     control = np.zeros(lattice.n_strips, dtype=bool)
     eta = np.abs(np.asarray(lattice.eta, dtype=float))
-    names = [s.name for s in lattice.surfaces]
     for info in getattr(lattice, "control_info", []) or []:
-        if float(info.get("deflection_rad", 0.0)) == 0.0 or info.get("surface") not in names:
+        if float(info.get("deflection_rad", 0.0)) == 0.0:
             continue
-        sf = lattice.surfaces[names.index(info["surface"])]
+        s_idx = info.get("surface_index")
+        if s_idx is not None:
+            sf = next((s for s in lattice.surfaces if s.index == s_idx), None)
+        else:
+            sf = next((s for s in lattice.surfaces if s.name == info.get("surface")), None)
+        if sf is None:
+            continue
         idx = np.arange(sf.strips.start, sf.strips.stop)
         lo = float(info.get("eta_start_eff", 0.0)) - 0.05
         hi = float(info.get("eta_end_eff", 1.0)) + 0.05
@@ -1159,7 +1285,8 @@ def panel3d_mesh_checks(
 #: The notes and the warnings below state convergence limits that a mesh
 #: study of the solvers measured. They do not change the score: they go to
 #: the trust warnings with no penalty (see the "Envelope" sections of the
-#: theory manual for the measured values).
+#: theory manual for the measured values). The lifting-line sweep limit
+#: above the verified range is the exception. It limits the rating.
 #:
 #: Fold angle [deg] at a joined edge between two surfaces (away from the
 #: symmetry plane) or between neighbouring strips of one surface, above
@@ -1362,6 +1489,143 @@ def surface_dihedral_break_deg(surface: LiftingSurface) -> float:
     return float(np.max(np.degrees(np.abs(np.arctan2(cross, dot)))))
 
 
+#: Trust warning of the lifting-line mesh limit (see ``LLT_MESH_SWEEP_DEG``).
+LLT_MESH_SWEEP_NOTE = (
+    "Lifting-line mesh with sweep on the quarter-chord line of the main surface. Without the Weissinger "
+    "correction the numerical "
+    "lifting line is not mesh convergent with sweep: lift and induced drag can drift as you add "
+    "strips, also when the solve converges. The rating is at most LOW. "
+    "Use the vortex-lattice solver (solver='vlm')."
+)
+
+_WEISSINGER_NOTE = (
+    "Lifting line with Weissinger section points on the main surface. Check lift and induced drag with more "
+    "strips. Compare with the vortex-lattice solver (solver='vlm'), especially at a crank."
+)
+_WEISSINGER_LIMIT = (
+    "Lifting-line mesh outside the sweep range checked for the Weissinger correction. "
+    "The rating is at most LOW. Compare with the vortex-lattice solver (solver='vlm')."
+)
+
+
+def _llt_weissinger_mask(lattice: VortexLattice) -> np.ndarray:
+    """Select whole surfaces by the section rule and the quarter-chord segment sweep [deg]."""
+    rule = lattice.geom_cache.get("llt_section_point", DEFAULT_LLT_SECTION_POINT)
+    if rule != "auto":
+        return np.full(lattice.n_strips, rule == "weissinger", dtype=bool)
+    # A crank must have one collocation rule on both sides of the break.
+    # Keep an independent straight surface on its original lifting line.
+    dl = lattice.dl
+    span = np.hypot(dl[:, 1], dl[:, 2])
+    swept = (span > 0.0) & (np.abs(dl[:, 0]) > span * np.tan(
+        np.radians(LLT_MESH_SWEEP_DEG + _SWEEP_ROUND_OFF_DEG)))
+    return np.isin(lattice.strip_surface, lattice.strip_surface[swept])
+
+
+def _llt_sweep_notes(lattice: VortexLattice, main_surface: int) -> list[str]:
+    """Report the mesh limit for the method used on the main surface."""
+    sweep = lattice_max_quarter_chord_sweep_deg(lattice, main_surface)
+    if not np.any(_llt_weissinger_mask(lattice)[lattice.strip_surface == main_surface]):
+        return [LLT_MESH_SWEEP_NOTE] if sweep > LLT_MESH_SWEEP_DEG + _SWEEP_ROUND_OFF_DEG else []
+    if sweep > _LLT_VERIFIED_SWEEP_DEG + _SWEEP_ROUND_OFF_DEG:
+        return [_WEISSINGER_LIMIT]
+    return [_WEISSINGER_NOTE]
+
+
+def _model_sweep(solver, sweep_deg, notes):
+    """Use the fitted sweep factor only for the original lifting line."""
+    if solver in ("linear", "nonlinear", "llt", "linear_llt") and notes and (
+            _WEISSINGER_NOTE in notes or _WEISSINGER_LIMIT in notes):
+        return 0.0
+    return sweep_deg
+
+
+def _segment_sweep_deg(dx: np.ndarray, dy: np.ndarray, dz: np.ndarray) -> float:
+    """Return the largest abs(sweep) [deg] of line segments with the components dx, dy, dz [m].
+
+    The sweep of a segment is its angle to the y-z plane. A segment
+    with no length in the y-z plane is ignored.
+    """
+    span = np.hypot(dy, dz)
+    keep = span > 0.0
+    if not np.any(keep):
+        return 0.0
+    return float(np.max(np.degrees(np.arctan2(np.abs(dx[keep]), span[keep]))))
+
+
+def lattice_max_quarter_chord_sweep_deg(lattice: VortexLattice, main_surface: int = 0) -> float:
+    """Return the largest abs(sweep) of a bound-vortex segment of the main surface [deg].
+
+    Parameters
+    ----------
+    lattice : VortexLattice
+        Vortex lattice geometry. Lengths in m.
+    main_surface : int, optional
+        Index of the main surface in ``lattice.surfaces``. If this surface
+        has no strips, the strips of all surfaces are used.
+
+    Returns
+    -------
+    float
+        Largest quarter-chord sweep of one strip [deg]. A crank with one
+        swept segment gives the sweep of that segment, also when the
+        area-weighted mean sweep is small.
+    """
+    dl = np.asarray(lattice.dl, dtype=float)
+    on_main = np.asarray(lattice.strip_surface) == int(main_surface)
+    if np.any(on_main):
+        dl = dl[on_main]
+    return _segment_sweep_deg(dl[:, 0], dl[:, 1], dl[:, 2])
+
+
+def surface_max_quarter_chord_sweep_deg(surface: LiftingSurface) -> float:
+    """Return the largest abs(sweep) of a quarter-chord segment between two sections [deg].
+
+    The quarter-chord line is straight between two sections of the flat
+    (untwisted) surface, so the sections give the sweep of each segment.
+
+    Parameters
+    ----------
+    surface : LiftingSurface
+        Lifting surface. Lengths in m.
+
+    Returns
+    -------
+    float
+        Largest quarter-chord sweep of one segment [deg].
+    """
+    from ventorum.geometry.lattice import surface_reference_line
+
+    secs = sorted(surface.sections, key=lambda s: s.y_frac)
+    if len(secs) < 2:
+        return 0.0
+    eta = np.array([s.y_frac for s in secs], dtype=float)
+    chord = np.array([s.chord for s in secs], dtype=float)
+    x_le, y, z = surface_reference_line(surface, eta)
+    x_qc = np.asarray(x_le, dtype=float) + 0.25 * chord
+    return _segment_sweep_deg(np.diff(x_qc), np.diff(y), np.diff(z))
+
+
+def _main_surface_sweep_deg(surfaces) -> float | None:
+    """Return the largest quarter-chord sweep [deg] of the main surface of *surfaces*, or None.
+
+    The main surface is the one of :meth:`Aircraft.main_surface_index`
+    among the lifting surfaces. None when *surfaces* has no lifting surface.
+    """
+    lifting = [s for s in (surfaces or ()) if isinstance(s, LiftingSurface)]
+    if not lifting:
+        return None
+    main = lifting[0]
+    if len(lifting) > 1:
+        from ventorum.core.datatypes import Aircraft
+
+        try:
+            main = lifting[Aircraft(surfaces=lifting).main_surface_index()]
+        except Exception:  # noqa: BLE001 - keep the first surface if the set is not a valid aircraft
+            main = lifting[0]
+    return surface_max_quarter_chord_sweep_deg(main)
+
+
 def lattice_convergence_notes(
     lattice: VortexLattice | None,
     lifting_line: bool,
@@ -1370,7 +1634,8 @@ def lattice_convergence_notes(
     """Return the mesh-convergence notes and warnings of a lattice geometry.
 
     The notes are measured limits of the vortex lattice and of the
-    numerical lifting line. They do not change the score.
+    numerical lifting line. Only the lifting-line sweep note limits the
+    rating.
 
     * Vortex lattice, a joined junction with a fold above
       ``WINGLET_KINK_NOTE_DEG`` (a winglet): the junction legs make the
@@ -1379,6 +1644,9 @@ def lattice_convergence_notes(
     * Both solvers, a root fold above ``DIHEDRAL_BREAK_NOTE_DEG`` (a flat
       wing with root dihedral): the near-field CL drifts by a constant step
       per doubling of the spanwise panels.
+    * Lifting line, a main-surface segment with a quarter-chord sweep
+      above ``LLT_MESH_SWEEP_DEG``: record the Weissinger treatment.
+      Limit the rating outside its checked range or without the correction.
     * Lifting line, a junction or an interior fold above
       ``WINGLET_KINK_NOTE_DEG``: a warning that the method is not verified
       at a winglet kink.
@@ -1425,6 +1693,7 @@ def lattice_convergence_notes(
             "converged."
         )
     if lifting_line:
+        notes.extend(_llt_sweep_notes(lattice, main_surface))
         kink = max(folds["junction"], folds["interior"])
         if kink > WINGLET_KINK_NOTE_DEG:
             warns.append(
@@ -1453,8 +1722,8 @@ def finite_tip_note(ratio: float) -> str:
     """
     return (
         f"Finite tip chord (tip chord {100.0 * float(ratio):.0f} % of the largest chord): the lifting-line "
-        "induced drag is above the lifting-surface (VLM) value, 4 to 7 % for a rectangular wing. The "
-        "difference in the span efficiency e falls only like 1/ln(A) as the aspect ratio A grows. Elliptic "
+        "induced drag of rectangular wings at equal CL exceeded the vortex-lattice (VLM) value by "
+        "about 1 % at AR 2 and 5 % at AR 20 to 30. Elliptic "
         "wings show no difference. For the induced drag of a wing with blunt tips use the VLM solver."
     )
 
@@ -1659,6 +1928,155 @@ def surface_has_adjacent_deflected_controls(surface: LiftingSurface) -> bool:
     return False
 
 
+@functools.lru_cache(maxsize=64)
+def _fitted_nose_radius(shape: tuple[int, ...], points: bytes) -> float:
+    """Reuse the fitted radius [-] for equal float64 section coordinates [-]."""
+    from ventorum.panel3d.mesh import section_nose_radius
+
+    return section_nose_radius(np.frombuffer(points, dtype=float).reshape(shape))
+
+
+def _panel3d_nose_radius(coords: np.ndarray) -> float:
+    """Key the radius [-] by the input values so that edits invalidate the fit."""
+    points = np.asarray(coords, dtype=float)
+    return _fitted_nose_radius(points.shape, points.tobytes())
+
+
+def panel3d_root_nose_offset(surface: LiftingSurface, mesh: PanelMesh, component: int,
+                             coords: np.ndarray) -> float:
+    """Return the leading-edge offset across half of the root strip in nose radii [-].
+
+    The root strip is the surface strip next to the symmetry plane. The
+    offset is half of the x change [m] of the leading edge across that
+    strip. The radius [m] is :func:`ventorum.panel3d.mesh.section_nose_radius`
+    of the root section times the root chord of the mesh.
+
+    Parameters
+    ----------
+    surface : LiftingSurface
+        The surface of the mesh component.
+    mesh : PanelMesh
+        Solver mesh with strip indices.
+    component : int
+        Mesh component index of the surface [-].
+    coords : numpy.ndarray
+        Root section coordinates in Selig order, chord units [-].
+
+    Returns
+    -------
+    float
+        The ratio [-]. It is 0 if the surface has no root on the symmetry
+        plane, and infinite for a nose radius of zero.
+    """
+    if not getattr(surface, "is_symmetric", False) or mesh.strip is None:
+        return 0.0
+    surf = (np.asarray(mesh.component) == component) & (np.asarray(mesh.kind) == "surface")
+    if not np.any(surf):
+        return 0.0
+    panels = np.asarray(mesh.panels)
+    ids = np.flatnonzero(surf if mesh.chord_index is None else surf & (mesh.chord_index == 0))
+    if not len(ids):
+        return 0.0
+    mid_y = np.array([np.mean(np.abs(mesh.nodes[c[c >= 0], 1])) for c in panels[ids]])
+    root = surf & (np.asarray(mesh.strip) == mesh.strip[ids[np.argmin(mid_y)]])
+    used = np.unique(panels[root].ravel())
+    pts = mesh.nodes[used[used >= 0]]
+    ay = np.abs(pts[:, 1])
+    tol = 1e-9 * max(1.0, float(np.max(np.abs(mesh.nodes[:, :2]))))
+    if ay.min() > tol:
+        return 0.0
+    inner = ay <= ay.min() + tol
+    # The upper and lower nose panels share the leading edge. On a
+    # tilted station the largest |y| can occur well aft of that edge.
+    first = panels[root & (mesh.chord_index == 0)] if mesh.chord_index is not None else []
+    nose = np.intersect1d(*first) if len(first) == 2 else []
+    if len(nose) == 2:
+        offset = 0.5 * abs(float(mesh.nodes[nose[1], 0] - mesh.nodes[nose[0], 0]))
+    else:
+        outer = ay >= ay.max() - tol
+        offset = 0.5 * abs(float(pts[outer, 0].min() - pts[inner, 0].min()))
+    if offset == 0.0:
+        return 0.0
+    radius = _panel3d_nose_radius(coords) * float(np.ptp(pts[inner, 0]))
+    return offset / radius if radius > 0.0 else math.inf
+
+
+def panel3d_swept_nose_notes(surfaces: Sequence[LiftingSurface], mesh: PanelMesh,
+                             section_coords: Sequence[Sequence[np.ndarray]],
+                             n_chord: int | None = None) -> list[str]:
+    """Give local Cp guidance for thin sections and wide swept root strips.
+
+    Katz and Plotkin (2001, chapter 11) use full cosine spacing. Maskew
+    (1987, NASA CR-4023, figure 22) compares panel densities on a thin
+    swept wing. Ventorum fits three complete intervals inside one nose
+    radius. The third node is at x/c = sin(3 pi / (2 n_chord))**2.
+    Give the starting count when it exceeds the chordwise count of the
+    mesh (40 when the count is not given), also on an unswept wing.
+
+    At a swept symmetry root, the panel centres on both sides of the plane
+    lie aft of the nose nodes of the root strip. Extrapolation to these
+    nodes can give a false suction peak. Directional differences on the
+    first rows leave the pressure aft of those rows unchanged. Keep the
+    note whenever :func:`panel3d_root_nose_offset` exceeds
+    ``PANEL3D_ROOT_NOSE_OFFSET_RATIO``. Include the count in this note
+    also for a thick section.
+
+    Parameters
+    ----------
+    surfaces : sequence of LiftingSurface
+        Surfaces in mesh component order.
+    mesh : PanelMesh
+        Solver mesh with strip indices.
+    section_coords : sequence of sequence of numpy.ndarray
+        Section coordinates of each surface in the order of its sections,
+        chord units [-].
+    n_chord : int or None, optional
+        Chordwise panels per side of the mesh [-]. The count advice appears
+        only when the needed count exceeds it. None means the default 40.
+
+    Returns
+    -------
+    list of str
+        The local pressure note, or an empty list.
+    """
+    from ventorum.panel3d.mesh import _NOSE_RADIUS_STEP
+
+    worst = 0.0
+    count = 0
+    for i, surface in enumerate(surfaces):
+        root = int(np.argmin([s.y_frac for s in surface.sections]))
+        ratio = panel3d_root_nose_offset(surface, mesh, i, section_coords[i][root])
+        worst = max(worst, ratio)
+        for coords in section_coords[i]:
+            radius = _panel3d_nose_radius(coords)
+            # A sharp wedge also gives a small positive estimate. Do not
+            # infer a count for a radius shorter than the sampling step.
+            if radius >= _NOSE_RADIUS_STEP:
+                angle = math.asin(math.sqrt(min(radius, 1.0)))
+                count = max(count, math.ceil(1.5 * math.pi / angle))
+    wide = worst > PANEL3D_ROOT_NOSE_OFFSET_RATIO
+    used = 40 if n_chord is None else int(n_chord)
+    if not wide and count <= used:
+        return []
+    note = ""
+    if wide:
+        note = (
+            f"Swept leading edge at the root. Across half of the first strip the leading edge moves by "
+            f"{worst:.3g} nose radii (limit {PANEL3D_ROOT_NOSE_OFFSET_RATIO:g}). The first resolved nose rows "
+            "at the root use directional differences. Rows aft of them can still have large Cp errors. "
+            "Use a narrower root strip, for example the default cosine span spacing. "
+        )
+    if count:
+        note += (
+            f"For nose Cp on rounded sections, start with cosine chord spacing and n_chord >= {count} "
+            "per side to fit three panels within one nose radius. "
+        )
+    return [
+        note + "The predicted error covers integrated loads only. "
+        "Refine the mesh and compare Cp at the same position on the same side of the wing."
+    ]
+
+
 def panel3d_convergence_notes(surfaces: Sequence[LiftingSurface] | None, n_chord: int | None) -> list[str]:
     """Return the mesh-convergence notes of the 3D panel method.
 
@@ -1825,7 +2243,11 @@ def polar_limits(airfoils: Sequence) -> dict[str, np.ndarray] | None:
         ``alpha_cl_max`` [rad] (the largest Cl of the table and its angle),
         ``cl_min`` and ``alpha_cl_min`` [rad]. A maximum (or minimum) at an
         end of the table is not a stall: its values are NaN. A strip with a
-        linear airfoil has NaN everywhere. None if no strip is tabulated.
+        linear airfoil has NaN everywhere. With post-stall completion,
+        ``input_lo`` and ``input_hi`` [rad] bound the original data, and
+        the limits of Cl come from the input points only. A maximum (or
+        minimum) at an input end then counts as the stall limit.
+        None if no strip is tabulated.
     """
     n = len(airfoils)
     keys = ("alpha_lo", "alpha_hi", "cl_max", "alpha_cl_max", "cl_min", "alpha_cl_min")
@@ -1839,15 +2261,34 @@ def polar_limits(airfoils: Sequence) -> dict[str, np.ndarray] | None:
         row = seen.get(id(af))
         if row is None:
             a, cl = af._prepare_arrays()[:2]
-            k_max, k_min = int(np.argmax(cl)), int(np.argmin(cl))
+            completed = getattr(af, "completed", None)
+            if completed is None:
+                k_max, k_min = int(np.argmax(cl)), int(np.argmin(cl))
+            else:
+                # Find the stall limits on the input points only. A model
+                # hump past the input data is never a stall limit. A
+                # maximum at an input end inside the completed table
+                # counts: the input must end near stall.
+                use = np.flatnonzero(~completed)
+                k_max, k_min = ((int(use[np.argmax(cl[use])]), int(use[np.argmin(cl[use])])) if use.size
+                                else (0, 0))
             in_max = 0 < k_max < a.size - 1
             in_min = 0 < k_min < a.size - 1
             row = (float(a[0]), float(a[-1]),
                    float(cl[k_max]) if in_max else np.nan, float(a[k_max]) if in_max else np.nan,
                    float(cl[k_min]) if in_min else np.nan, float(a[k_min]) if in_min else np.nan)
+            if completed is not None:
+                if "input_lo" not in out:
+                    out["input_lo"] = np.full(n, -np.inf)
+                    out["input_hi"] = np.full(n, np.inf)
+                original = a[~completed]
+                # A blend can use model values over the full common range.
+                row += ((original[0], original[-1]) if original.size else (np.inf, -np.inf))
             seen[id(af)] = row
         for key, v in zip(keys, row):
             out[key][i] = v
+        if len(row) > len(keys):
+            out["input_lo"][i], out["input_hi"][i] = row[-2:]
     return out if any_tab else None
 
 
@@ -1871,8 +2312,13 @@ def polar_stats(limits: dict[str, np.ndarray] | None, cl: np.ndarray, alpha_eff:
         ``n_past_stall``, ``stall_ratio`` (the largest Cl/Cl_max of the
         strips whose polar has a stall, positive and negative side),
         ``peak_cl`` and ``cl_max_at_peak`` (the strip of that ratio), and
-        ``all_with_stall`` (every strip has a polar with a stall). None if
-        *limits* is None or the arrays are not finite.
+        ``all_with_stall`` (every strip has a polar stall limit for its
+        lift sign). ``fallback_max_local_cl`` [-] and
+        ``fallback_max_alpha_eff_deg`` [deg] are the largest absolute
+        values on strips without that limit (zero if there are none).
+        ``completion_mask`` marks the final reads of model values when
+        at least one strip uses post-stall completion. None if *limits*
+        is None or the arrays are not finite.
     """
     if limits is None:
         return None
@@ -1897,7 +2343,8 @@ def polar_stats(limits: dict[str, np.ndarray] | None, cl: np.ndarray, alpha_eff:
     ratio = np.maximum(r_pos, r_neg)
     k = int(np.argmax(ratio))
     limit_at_k = limits["cl_max"][k] if r_pos[k] >= r_neg[k] else limits["cl_min"][k]
-    return {
+    fallback = ~(tab & np.where(cl < 0.0, has_min, has_max))
+    stats = {
         "n_strips": int(cl.size),
         "n_tabulated": int(tab.sum()),
         "n_out_of_table": int(out_mask.sum()),
@@ -1906,8 +2353,120 @@ def polar_stats(limits: dict[str, np.ndarray] | None, cl: np.ndarray, alpha_eff:
         "stall_ratio": float(ratio[k]),
         "peak_cl": float(cl[k]),
         "cl_max_at_peak": float(limit_at_k),
-        "all_with_stall": bool(tab.all() and has_max.all()),
+        "all_with_stall": bool(not fallback.any()),
+        "fallback_max_local_cl": float(np.abs(cl[fallback]).max(initial=0.0)),
+        "fallback_max_alpha_eff_deg": float(np.degrees(np.abs(ae[fallback]).max(initial=0.0))),
     }
+    if "input_lo" in limits:
+        used = (ae < limits["input_lo"]) | (ae > limits["input_hi"])
+        if used.any():
+            stats["completion_mask"] = used
+    return stats
+
+
+def _completion_shares(mask, spanwise_list, spanwise_stats):
+    """Return the shares of span and absolute lift on completed points [-]."""
+    width = None if spanwise_stats is None else spanwise_stats.get("strip_width")
+    estimated = width is None
+    if width is None:
+        # Some result paths supply strip centres [m] only. Integrate on
+        # each surface separately. A vertical surface has no y extent.
+        parts = []
+        for sw in spanwise_list or ():
+            y = np.asarray(sw.y, dtype=float)
+            if y.size > 1 and np.ptp(y) > 0:
+                parts.append(np.abs(np.gradient(y)))
+            else:
+                parts.append(np.ones(len(sw.Cl)))
+        width = np.concatenate(parts) if parts else np.ones(mask.size)
+    span = float(width[mask].sum() / width.sum())
+    if not spanwise_list:
+        return span, 0., estimated
+    lift = width * np.abs(np.concatenate([sw.local_lift for sw in spanwise_list]))
+    total = lift.sum()
+    return span, float(lift[mask].sum() / total) if total > 0 else 0., estimated
+
+
+def _section_stall_outcome(
+    max_local_cl: float,
+    max_alpha_eff_deg: float,
+    *,
+    linear_model: bool,
+    polar: dict | None,
+    fourier: bool = False,
+    viscous: bool = False,
+) -> tuple[float, list[str], list[str]]:
+    """Apply the steady section-stall rules to lift [-] and effective angle [deg].
+
+    The optional polar statistics come from :func:`polar_stats`. These are
+    the same empirical trust limits for steady cases and stored histories.
+    """
+    stall_pen = 0.0
+    warnings: list[str] = []
+    recommendations: list[str] = []
+    use_fixed = not (polar is not None and polar["all_with_stall"])
+    if polar is not None and use_fixed:
+        # Apply fixed limits only where the polar has no stall limit for the lift sign.
+        max_local_cl = polar.get("fallback_max_local_cl", max_local_cl)
+        max_alpha_eff_deg = polar.get("fallback_max_alpha_eff_deg", max_alpha_eff_deg)
+    if use_fixed and (max_local_cl > 1.55 or max_alpha_eff_deg > 16.0):
+        stall_pen = 0.50 + 0.35 * min(1.0, max(0.0, (max_local_cl - 1.55) / 0.5))
+        if viscous:
+            # With only linear airfoils, polar_limits returns None.
+            if polar is None:
+                message = "The section polar has no stall. The viscous coupling over-predicts lift here."
+            else:
+                message = "The viscous coupling has no polar stall limit for some strips. Check the section data."
+            warnings.append(
+                f"Severe stall risk: peak section Cl={max_local_cl:.2f} (alpha_eff={max_alpha_eff_deg:.1f} deg). {message}"
+            )
+        elif linear_model:
+            warnings.append(
+                f"Severe stall risk: peak section Cl={max_local_cl:.2f} (alpha_eff={max_alpha_eff_deg:.1f} deg). "
+                "The linear section model has no stall and over-predicts lift here."
+            )
+            recommendations.append("Use solver='nonlinear' with section polars (e.g. from XFOIL).")
+        else:
+            warnings.append(
+                f"Post-stall sections: peak section Cl={max_local_cl:.2f} (alpha_eff={max_alpha_eff_deg:.1f} deg). "
+                "The lifting-line solution past maximum lift is not unique and not validated."
+            )
+    elif use_fixed and (max_local_cl > 1.20 or max_alpha_eff_deg > 12.0):
+        stall_pen = 0.25 * max(0.0, (max_local_cl - 1.20) / 0.35)
+        warnings.append(
+            f"Approaching section stall: peak section Cl={max_local_cl:.2f} (alpha_eff={max_alpha_eff_deg:.1f} deg)."
+        )
+    if polar is not None and (polar["n_past_stall"] > 0 or polar["stall_ratio"] > 0.9):
+        # Use the polar limit for the lift sign at the peak ratio.
+        ratio = polar["stall_ratio"]
+        limit = polar["cl_max_at_peak"]
+        label = "Cl_min" if limit < 0.0 else "Cl_max"
+        if polar["n_past_stall"] > 0:
+            stall_pen = max(stall_pen, 0.50 + 0.35 * min(1.0, max(0.0, (ratio - 1.0) / 0.3)))
+            where = (f"{polar['n_past_stall']} of {polar['n_strips']} strips are past the stall of their "
+                     f"polar (peak section Cl={polar['peak_cl']:.2f}, polar {label}={limit:.2f})")
+            if viscous:
+                warnings.append(
+                    f"Post-stall sections: {where}. The viscous coupling uses the section polars. "
+                    "The solution can depend on the starting angles and is not validated past stall."
+                )
+            elif linear_model:
+                model = ("The Fourier solver extrapolates the fitted linear lift law"
+                         if fourier else "This solver uses the linear part of the polars")
+                warnings.append(f"Severe stall risk: {where}. {model} and over-predicts lift here.")
+                recommendations.append("Use solver='nonlinear' with the same section polars.")
+            else:
+                warnings.append(
+                    f"Post-stall sections: {where}. The lifting-line solution past maximum lift is not "
+                    "unique and not validated."
+                )
+        else:
+            stall_pen = max(stall_pen, 0.25 * (ratio - 0.9) / 0.1)
+            warnings.append(
+                f"Approaching section stall: peak section Cl={polar['peak_cl']:.2f} is "
+                f"{100.0 * ratio:.0f} % of the polar {label} ({limit:.2f})."
+            )
+    return stall_pen, warnings, recommendations
 
 
 def _is_finite(value: object) -> bool:
@@ -2061,7 +2620,7 @@ def spanwise_stats_batch(surface_strips: Sequence, arrays: dict[str, np.ndarray]
 
 
 def lattice_spanwise_stats(lattice: VortexLattice | None, spanwise_list: Sequence | None) -> dict | None:
-    """Return the spanwise statistics of one case on a lattice with control edges.
+    """Return the spanwise statistics for control edges and section polar reads.
 
     The saw-tooth measure needs the steps near the side edges of the
     controls (``VortexLattice.control_edge_step``), which the spanwise
@@ -2078,26 +2637,52 @@ def lattice_spanwise_stats(lattice: VortexLattice | None, spanwise_list: Sequenc
     Returns
     -------
     dict or None
-        The statistics of :func:`spanwise_stats_batch` for the case, or None
-        when the lattice has no control edge, the results do not match the
-        surfaces of the lattice, or a value is not finite (the trust score
-        then uses *spanwise_list* alone).
+        The statistics of :func:`spanwise_stats_batch` for the case, with
+        ``strip_width`` [m] for the section profile loads. None if neither
+        control edges nor profile loads need the lattice, if the results
+        do not match its surfaces or if a value is not finite.
     """
     edge = None if lattice is None else getattr(lattice, "control_edge_step", None)
-    if edge is None or not spanwise_list or len(spanwise_list) != len(lattice.surfaces):
+    if lattice is None or not spanwise_list or len(spanwise_list) != len(lattice.surfaces):
+        return None
+    width = getattr(lattice, "width", None) if spanwise_list[0].Cd_profile is not None else None
+    if edge is None and width is None:
         return None
     strips = [sf.strips for sf in lattice.surfaces]
-    n_s = len(edge)
+    n_s = len(edge) if edge is not None else len(width)
     if any(np.size(sw.gamma) != len(range(*sl.indices(n_s))) for sw, sl in zip(spanwise_list, strips)):
         return None
     arrays: dict[str, np.ndarray | None] = {"control_edge_step": edge}
     for name in ("gamma", "Cl", "Cd_i", "alpha_eff", "alpha_i", "local_lift", "Cd_profile", "Cm_section"):
         parts = [getattr(sw, name) for sw in spanwise_list]
-        arrays[name] = None if any(p is None for p in parts) else np.concatenate(parts)[None, :]
-    return spanwise_stats_batch(strips, arrays)[0]
+        if any(p is None for p in parts):
+            # An absent optional field must not hide a bad value on another surface.
+            if any(not np.isfinite(p).all() for p in parts if p is not None):
+                return None
+            arrays[name] = None
+        else:
+            arrays[name] = np.concatenate(parts)[None, :]
+    stats = spanwise_stats_batch(strips, arrays)[0]
+    if stats is not None and width is not None:
+        stats["strip_width"] = width
+    return stats
 
 
 _ONSET_NAMES = ("u", "v", "w", "p", "q", "r")
+
+
+def _pressure_kutta_note_score(score, penalties):
+    """Lower the rating one band for reverse flow from a panel solve.
+
+    Use the lower limit of the next band on the existing score scale [-].
+    Keep an UNRELIABLE rating. Count the warning once per condition.
+    """
+    for limit, lower in ((RATING_SCORE_HIGH, RATING_SCORE_MODERATE),
+                         (RATING_SCORE_MODERATE, RATING_SCORE_LOW), (RATING_SCORE_LOW, 0.0)):
+        if score >= limit:
+            penalties["pressure_kutta_reverse_flow"] = score - lower
+            return lower
+    return score
 
 
 def morino_kutta_note(kutta_residual: float | None = None) -> str:
@@ -2181,6 +2766,116 @@ def float32_residual_warnings(residuals: dict | None) -> list[str]:
     ]
 
 
+#: Warning and recommendation of a solve that did not converge (penalty:
+#: :data:`NONCONVERGENCE_PENALTY`). The time histories apply the same values.
+NONCONVERGENCE_WARNING = "Solver did not converge to the specified tolerance."
+NONCONVERGENCE_RECOMMENDATION = "Increase max_iterations, or check for post-stall conditions."
+
+
+#: Relative residual [-] of a refined float32 GPU solve of the viscous
+#: coupling above which the result is UNRELIABLE. Between the floor of the
+#: method and this value, the rating is at most MODERATE. The value is a
+#: decision, not a calibration: at 1e-3 the solution can be wrong by about
+#: 0.1 % times the condition number of the system.
+REFINEMENT_RESIDUAL_UNRELIABLE = 1.0e-3
+
+
+def cap_refinement_trust(trust: TrustScore, residual: float, floor: float, CL: float, CDi: float,
+                         CD_total: float | None) -> TrustScore:
+    """Cap the trust of a result whose float32 LU refinement missed its floor.
+
+    A relative residual above *floor* gives at most MODERATE. A residual
+    above :data:`REFINEMENT_RESIDUAL_UNRELIABLE` or a nonfinite residual
+    gives UNRELIABLE. The score drops to the lower limit of the capped
+    band, as for the reverse-flow cap of the pressure Kutta condition.
+    The factor ``float32_refinement`` records the score change.
+
+    Parameters
+    ----------
+    trust : TrustScore
+        Trust of the result.
+    residual : float
+        Largest relative residual ``||b - A x|| / ||b||`` [-] after refinement.
+    floor : float
+        Floor of the relative residual of the method [-].
+    CL, CDi : float
+        Lift and induced-drag coefficients [-] of the uncertainty bands.
+    CD_total : float or None
+        Total drag coefficient [-], or None.
+
+    Returns
+    -------
+    TrustScore
+        The capped trust, or *trust* when the residual is at or below *floor*.
+    """
+    residual = float(residual)
+    if math.isfinite(residual) and residual <= floor:
+        return trust
+    unreliable = not math.isfinite(residual) or residual > REFINEMENT_RESIDUAL_UNRELIABLE
+    cap, limit = ("UNRELIABLE", 0.0) if unreliable else ("MODERATE", RATING_SCORE_MODERATE)
+    if TRUST_RATING_ORDER.index(trust.rating) <= TRUST_RATING_ORDER.index(cap):
+        return trust
+    score = min(trust.score, limit)
+    factors = {**trust.factors, "float32_refinement": trust.score - score}
+    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited)
+    return dataclasses.replace(trust, score=score, rating=cap, factors=factors, uncertainty_CL=unc_cl,
+                               uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld,
+                               warnings=list(trust.warnings), recommendations=list(trust.recommendations))
+
+
+def cap_nonconvergence_trust(trust: TrustScore, CL: float, CDi: float, CD_total: float | None) -> TrustScore:
+    """Apply the non-convergence penalty of a steady solve to a derived result.
+
+    Use this function when a later iteration, for example a step of a time
+    history, does not converge. The function adds
+    :data:`NONCONVERGENCE_PENALTY` to the ``numerical`` factor, as
+    :func:`evaluate_aerodynamic_trust` does for ``converged=False``. The cap
+    is one minus the sum of the envelope factors; the error-model factor is
+    not in the sum. The score is the lower of the old score and this cap.
+    A trust that already has the non-convergence warning does not change,
+    so the penalty applies once.
+
+    Parameters
+    ----------
+    trust : TrustScore
+        Trust of the result.
+    CL, CDi : float
+        Lift and induced-drag coefficients [-] of the uncertainty bands.
+    CD_total : float or None
+        Total drag coefficient [-], or None.
+
+    Returns
+    -------
+    TrustScore
+        The penalized trust, or *trust* when it already has the penalty.
+    """
+    if NONCONVERGENCE_WARNING in trust.warnings:
+        return trust
+    factors = dict(trust.factors)
+    factors["numerical"] = factors.get("numerical", 0.0) + NONCONVERGENCE_PENALTY
+    cap = max(0.0, 1.0 - min(1.0, sum(value for name, value in factors.items() if name != "error_model")))
+    score = min(trust.score, cap)
+    if score >= RATING_SCORE_HIGH:
+        rating = "HIGH"
+    elif score >= RATING_SCORE_MODERATE:
+        rating = "MODERATE"
+    elif score >= RATING_SCORE_LOW:
+        rating = "LOW"
+    else:
+        rating = "UNRELIABLE"
+    # Keep a lower rating that a rule set without a change of score.
+    if TRUST_RATING_ORDER.index(trust.rating) < TRUST_RATING_ORDER.index(rating):
+        rating = trust.rating
+    recommendations = list(trust.recommendations)
+    if NONCONVERGENCE_RECOMMENDATION not in recommendations:
+        recommendations.append(NONCONVERGENCE_RECOMMENDATION)
+    unc_cl, unc_cdi, unc_ld = uncertainty_bands(CL, CDi, CD_total, score)
+    return dataclasses.replace(trust, score=score, rating=rating, factors=factors, uncertainty_CL=unc_cl,
+                               uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld,
+                               warnings=[*trust.warnings, NONCONVERGENCE_WARNING],
+                               recommendations=recommendations)
+
+
 @functools.lru_cache(maxsize=512, typed=True)
 def _error_model_outcome(
     solver: str,
@@ -2218,6 +2913,242 @@ def _error_model_outcome(
     else:
         m_warn, m_rec = [], []
     return error_score(k * error), tuple(m_warn), tuple(m_rec)
+
+
+_VISCOUS_BASE = {"viscous_llt": "linear", "viscous_vlm": "vlm", "viscous_panel3d": "panel3d"}
+
+
+def _trust_geometry(surfaces, max_sweep_rad, solver_type, taper, controls) -> tuple:
+    """Return the solver, sweep [deg], taper [-], control inputs [rad, -] and lifting-line sweep [deg].
+
+    The last value is the sweep of the lifting-line mesh limit: the largest
+    quarter-chord segment sweep of the main lifting surface when
+    *surfaces* has one, else the given *max_sweep_rad* [deg]. It is 0.0
+    for the other solvers.
+    """
+    solver = (solver_type or "linear").lower()
+    solver = _VISCOUS_BASE.get(solver, solver)
+    max_sweep = 0.0
+    if max_sweep_rad is not None:
+        max_sweep = float(abs(max_sweep_rad))
+    elif surfaces:
+        for s in surfaces:
+            if hasattr(s, "sweep_le"):
+                max_sweep = max(max_sweep, abs(float(getattr(s, "sweep_le", 0.0))))
+    sweep_deg = float(np.degrees(max_sweep))
+    if taper is None and surfaces and isinstance(surfaces[0], LiftingSurface):
+        taper = surface_tip_chord_ratio(surfaces[0])
+    is_llt = solver in LIFTING_LINE_SOLVERS
+    llt_sweep = 0.0
+    if is_llt and solver != "fourier":
+        main_sweep = _main_surface_sweep_deg(surfaces)
+        if main_sweep is not None:
+            llt_sweep = main_sweep
+        elif max_sweep_rad is not None:
+            llt_sweep = float(np.degrees(abs(float(max_sweep_rad))))
+    return solver, is_llt, sweep_deg, taper, tuple(map(tuple, controls)) if controls else (), llt_sweep
+
+
+def _compressibility_penalty(mach: float) -> float:
+    """Return the steady compressibility penalty [-] for a Mach number [-]."""
+    if mach <= MACH_LIMIT_INCOMPRESSIBLE:
+        return 0.0
+    return 0.60 + 0.30 * min(1.0, (mach - MACH_LIMIT_INCOMPRESSIBLE) / 0.35)
+
+
+def _compressibility_outcome(condition: FlightCondition | None, local_speed_max: float | None = None) -> tuple:
+    """Return the Mach penalty [-], warnings and recommendations of one condition.
+
+    *local_speed_max* [m/s] is the largest local onset speed with the body
+    rates. When it is above ``V_inf``, the local Mach number (the rated Mach
+    number times ``local_speed_max / V_inf``) also gets the envelope rule.
+    """
+    warnings: list[str] = []
+    recommendations: list[str] = []
+    mach_pen = 0.0
+    if condition is not None:
+        correction_applied = getattr(condition, "mach", None) is not None and condition.mach > 0.0
+        a_sound = isa_speed_of_sound(getattr(condition, "rho", RHO_SL))
+        mach_v = float(condition.V_inf) / a_sound
+        mach = float(condition.mach) if correction_applied else mach_v
+        mismatch = mach_speed_mismatch(condition)
+        mach_rated = max(mach, mach_v) if mismatch is not None else mach
+
+        if mach_rated > MACH_LIMIT_INCOMPRESSIBLE:
+            mach_pen = _compressibility_penalty(mach_rated)
+            if correction_applied and mach_rated > mach:
+                warnings.append(
+                    f"Out of the valid envelope: V_inf/a={mach_v:.2f} > {MACH_LIMIT_INCOMPRESSIBLE} (ISA speed "
+                    f"of sound {a_sound:.1f} m/s at the air density). The stated Mach number {mach:.2f} does not "
+                    "agree with it, so the rating uses the larger of the two. The Prandtl-Glauert correction "
+                    "uses the stated Mach number."
+                )
+            elif correction_applied:
+                warnings.append(
+                    f"Out of the valid envelope: Mach={mach:.2f} > {MACH_LIMIT_INCOMPRESSIBLE}. "
+                    "The Prandtl-Glauert correction is applied and is not validated above Mach 0.3."
+                )
+            else:
+                warnings.append(
+                    f"Out of the valid envelope: Mach={mach:.2f} > {MACH_LIMIT_INCOMPRESSIBLE} (ISA speed of "
+                    f"sound {a_sound:.1f} m/s at the air density). The methods are incompressible and no "
+                    "compressibility correction is applied."
+                )
+                recommendations.append("Reduce the speed, or use a compressible method.")
+        speed = float(condition.V_inf)
+        if (local_speed_max is not None and np.isfinite(local_speed_max) and speed > 0.0
+                and local_speed_max > speed):
+            mach_local = mach_rated * float(local_speed_max) / speed
+            if mach_local > MACH_LIMIT_INCOMPRESSIBLE:
+                mach_pen = max(mach_pen, _compressibility_penalty(mach_local))
+                warnings.append(
+                    f"Out of the valid envelope: the body rates raise the local onset speed to "
+                    f"{float(local_speed_max):.1f} m/s (V_inf {speed:.1f} m/s), local Mach={mach_local:.2f} > "
+                    f"{MACH_LIMIT_INCOMPRESSIBLE}. The methods are incompressible there and no local "
+                    "compressibility correction is applied."
+                )
+                recommendations.append("Reduce the speed or the body rates, or use a compressible method.")
+        if correction_applied and mach > 0.7:
+            warnings.append(
+                f"Mach={mach:.2f} > 0.7: linear theory loses validity near the critical Mach number."
+            )
+        if mismatch is not None:
+            warnings.append(mismatch)
+            recommendations.append("Give a Mach number that agrees with V_inf, or set V_inf from the Mach number.")
+    return mach_pen, tuple(warnings), tuple(recommendations)
+
+
+def uncertainty_bands(CL: float, CDi: float, CD_total: float | None, score: float) -> tuple[float, float, float]:
+    """Return the heuristic uncertainty bands of a trust score (not calibrated).
+
+    Parameters
+    ----------
+    CL, CDi : float
+        Lift and induced-drag coefficients [-].
+    CD_total : float or None
+        Total drag coefficient [-], or None.
+    score : float
+        Trust score [-] from 0 to 1.
+
+    Returns
+    -------
+    tuple of float
+        Bands of CL, CDi and L/D [-].
+    """
+    return _rated_bands(CL, CDi, CD_total, score, False)
+
+
+def _rated_bands(CL, CDi, CD_total, score, drag_limited):
+    """Return the bands [-]. Use zero score for drag alone at the clearance limit."""
+    fidelity_factor = 1.0 - score
+    unc_cl = max(0.015, abs(CL) * (0.03 + 0.20 * fidelity_factor) + 0.01 * fidelity_factor)
+    if drag_limited:
+        fidelity_factor = 1.0
+    unc_cdi = max(0.0004, CDi * (0.05 + 0.35 * fidelity_factor) + 0.0003 * fidelity_factor)
+    cd_tot = CD_total if CD_total is not None and CD_total > 0 else (CDi if CDi > 1e-6 else 0.02)
+    ld_ratio = CL / cd_tot if cd_tot > 0 else 0.0
+    unc_ld = max(0.2, abs(ld_ratio) * (0.05 + 0.30 * fidelity_factor))
+    return unc_cl, unc_cdi, unc_ld
+
+
+def _batch_uncertainties(cases: Sequence[dict], results: Sequence[TrustScore], indices: list[int]) -> None:
+    """Set the heuristic bands [-] of native float inputs with the scalar operation order."""
+    if not indices:
+        return
+    cl = np.array([cases[k].get("CL", 0.0) for k in indices])
+    cdi = np.array([cases[k].get("CDi", 0.0) for k in indices])
+    cd_total = np.array([cases[k].get("CD_total") or 0.0 for k in indices])
+    fidelity = 1.0 - np.array([results[k].score for k in indices])
+    # Separate ufuncs keep the scalar order. np.where keeps the first
+    # argument of max(floor, value) when value is NaN, as Python does.
+    with np.errstate(invalid="ignore", over="ignore", divide="ignore"):
+        unc_cl = np.abs(cl) * (0.03 + 0.20 * fidelity) + 0.01 * fidelity
+        fidelity[[results[k]._drag_limited for k in indices]] = 1.0
+        unc_cdi = cdi * (0.05 + 0.35 * fidelity) + 0.0003 * fidelity
+        cd_tot = np.where(cd_total > 0.0, cd_total, np.where(cdi > 1e-6, cdi, 0.02))
+        ld_ratio = cl / cd_tot
+        unc_ld = np.abs(ld_ratio) * (0.05 + 0.30 * fidelity)
+    bands = np.stack((np.where(unc_cl > 0.015, unc_cl, 0.015),
+                      np.where(unc_cdi > 0.0004, unc_cdi, 0.0004),
+                      np.where(unc_ld > 0.2, unc_ld, 0.2)), axis=1).tolist()
+    for k, (u_cl, u_cdi, u_ld) in zip(indices, bands):
+        results[k].uncertainty_CL = u_cl
+        results[k].uncertainty_CDi = u_cdi
+        results[k].uncertainty_LD = u_ld
+
+
+def _evaluate_aerodynamic_trust_batch(cases: Sequence[dict]) -> list[TrustScore]:
+    """Evaluate several cases with the exact per-case trust rules.
+
+    Parameters
+    ----------
+    cases : sequence of dict
+        One keyword-argument mapping of :func:`evaluate_aerodynamic_trust`
+        per case. Angles are in rad, speeds in m/s and lengths in m.
+        Coefficients and ratios are dimensionless.
+
+    Returns
+    -------
+    list of TrustScore
+        Independent trust objects in input order. Geometry and Mach
+        outcomes are computed once per distinct set of inputs. The finite
+        test and native float uncertainty bands use numpy across cases.
+        Scalar rules keep their penalty, warning and recommendation order.
+        Numpy float32 inputs keep the scalar uncertainty arithmetic.
+    """
+    if not cases:
+        return []
+    total_names = ("CL", "CY", "Cl", "Cm", "Cn", "Cn_stability", "CDi", "CDp", "CD_total")
+    try:
+        values = np.array([[case.get(name, 0.0) for name in total_names] for case in cases], dtype=float)
+        # None has no check in the scalar path. Its conversion is NaN, so
+        # use a separate presence mask instead of dropping all NaNs.
+        present = np.array([[case.get(name) is not None for name in total_names] for case in cases])
+        finite = (np.isfinite(values) | ~present).all(axis=1)
+    except (TypeError, ValueError, OverflowError):
+        finite = np.zeros(len(cases), dtype=bool)
+    geometry_cache: dict = {}
+    mach_cache: dict = {}
+    # Local caches last only for this call. The existing typed error-model
+    # cache still controls scalar arithmetic and remains available to callers.
+    model_for = functools.lru_cache(maxsize=None, typed=True)(_error_model_outcome)
+    results = []
+    vector_indices = []
+    for k, case in enumerate(cases):
+        surfaces = case.get("surfaces")
+        controls = case.get("controls")
+        control_values = tuple(map(tuple, controls)) if controls else ()
+        geometry_key = (id(surfaces), case.get("max_sweep_rad"), case.get("solver_type"),
+                        case.get("taper"), control_values)
+        if geometry_key not in geometry_cache:
+            geometry_cache[geometry_key] = _trust_geometry(
+                surfaces, case.get("max_sweep_rad"), case.get("solver_type"), case.get("taper"), controls)
+        geometry = geometry_cache[geometry_key]
+        solver, _, sweep_deg, taper, control_values, _ = geometry
+        condition = case.get("condition")
+        local_speed = case.get("local_speed_max")
+        mach_values = (() if condition is None else
+                       (condition.V_inf, getattr(condition, "rho", RHO_SL), getattr(condition, "mach", None),
+                        local_speed))
+        mach_key = tuple((type(v), v) for v in mach_values)
+        if mach_key not in mach_cache:
+            mach_cache[mach_key] = _compressibility_outcome(condition, local_speed)
+        hc = case.get("h_over_c")
+        model = model_for(
+            solver, case["AR"], _model_sweep(solver, sweep_deg, case.get("notes")), taper, case.get("n_chord"),
+            case.get("n_panels", 80) if case.get("n_span") is None else case["n_span"],
+            None if hc is None or not _is_finite(hc) else float(hc), control_values,
+        )
+        # Keep numpy scalar promotion rules for non-native inputs.
+        vector_bands = all(type(case.get(name, 0.0)) is float or case.get(name, 0.0) is None
+                           for name in ("CL", "CDi", "CD_total"))
+        context = {"geometry": geometry, "mach": mach_cache[mach_key], "model": model,
+                   "finite_totals": bool(finite[k]), "defer_uncertainty": vector_bands}
+        results.append(_evaluate_aerodynamic_trust_case(**case, _batch_context=context))
+        if vector_bands and type(results[-1].score) is float:
+            vector_indices.append(k)
+    _batch_uncertainties(cases, results, vector_indices)
+    return results
 
 
 def evaluate_aerodynamic_trust(
@@ -2259,6 +3190,9 @@ def evaluate_aerodynamic_trust(
     Cn: float | None = None,
     kutta: str | None = None,
     kutta_residual: float | None = None,
+    reverse_flow_strips: Sequence[int] | None = None,
+    local_speed_max: float | None = None,
+    section_feedback_margin: float | None = None,
 ) -> TrustScore:
     """Evaluate the validity of a solution.
 
@@ -2275,7 +3209,7 @@ def evaluate_aerodynamic_trust(
     Parameters
     ----------
     AR : float
-        Reference aspect ratio ``b^2 / S``.
+        Aspect ratio of the projected main wing, ``b^2 / S`` [-].
     surfaces : optional
         Used only to find the sweep when *max_sweep_rad* is not given.
     condition : FlightCondition, optional
@@ -2293,17 +3227,20 @@ def evaluate_aerodynamic_trust(
         model).
     solver_type : str, optional
         ``"vlm"``, ``"linear"``, ``"nonlinear"``, ``"fourier"`` or
-        ``"panel3d"``. If not given, the lifting-line rules are used.
+        ``"panel3d"``. The viscous coupling passes ``"viscous_vlm"``,
+        ``"viscous_llt"`` or ``"viscous_panel3d"`` for its stall messages.
+        Each uses the error model of its base solver. If not given, the
+        lifting-line rules are used.
     h_over_c : float, optional
-        Smallest ground clearance divided by the reference chord.
+        Smallest ground clearance divided by the largest physical chord [-].
     n_chord : int, optional
         Chordwise panels of the vortex lattice (None is 1 in the error
         model), or chordwise panels per surface of the 3D panel method.
     notes : list of str, optional
         Extra warnings from the solver.
     max_chord_over_c : float
-        Largest strip chord divided by the reference chord (for the
-        chordwise panel check in ground effect).
+        Largest chord divided by the chord used for h_over_c [-]. The
+        solvers use the largest physical chord for both lengths.
     spanwise_stats : dict or None
         The statistics of the spanwise results from
         :func:`spanwise_stats_batch` (all arrays finite). A batch computes
@@ -2340,10 +3277,15 @@ def evaluate_aerodynamic_trust(
         True if multiple post-stall equilibrium solution branches exist.
     te_clearance : float or None, optional
         Smallest trailing-edge height above the ground divided by the local
-        chord [-]. None in free air or when not evaluated.
+        chord [-]. None in free air or when not evaluated. At or below 0.15
+        the solver warns about wake height. If this ratio or *h_over_c* is
+        at most 0.10, the drag rating is UNRELIABLE. The CDi and L/D bands
+        then use a score of zero. The overall score and CL band do not change.
     mean_line_jump : float or None, optional
         Largest change of the strip lift coefficient between neighbouring
         strips of a mean-line lattice [-] (see :func:`mean_line_strip_jump`).
+        A jump above twice the warning limit gives an UNRELIABLE VLM
+        rating even without a condition estimate.
         None when no surface lies on a cambered mean line.
     taper : float or None, optional
         Tip chord divided by the root chord of the main surface [-], for
@@ -2357,12 +3299,18 @@ def evaluate_aerodynamic_trust(
         Absolute deflection [rad] and hinge ``x/c`` [-] of each deflected
         chordwise control, for the error model of the vortex lattice
         (:func:`lattice_error_inputs`).
+    local_speed_max : float or None, optional
+        Largest local onset speed [m/s] on the lifting surfaces: the free
+        stream and the body rates, without the induced velocity. With body
+        rates it is above ``V_inf``, and the Mach number of the
+        compressibility rule then uses it. None uses ``V_inf`` only.
     condition_number : float or None, optional
         Estimate of the 1-norm condition number of the system matrix [-]
         (``SolveInfo.condition_number``, given only with
         ``SolverSettings.report_condition``). Above
         :data:`CONDITION_NUMBER_WARNING` (1e10), or when it is not finite,
-        the result gets a warning (no penalty): the relative error of the
+        the result gets a warning. The VLM rating becomes UNRELIABLE.
+        The numeric score and factors do not change. The relative error of the
         circulation can be up to about ``kappa * 1.1e-16``, so about
         ``log10(kappa)`` of the 16 significant float64 digits can be lost
         (about 6 remain at 1e10). None gives no check.
@@ -2391,6 +3339,18 @@ def evaluate_aerodynamic_trust(
         3D panel method only: the largest jump of Cp between the upper and
         the lower trailing-edge panels [-] (``PanelResult.kutta_residual``),
         given in the Morino note.
+    reverse_flow_strips : sequence of int or None, optional
+        Full-wake strip indices with reverse flow or stagnation in a
+        pressure Kutta result. An empty sequence means outflow on both
+        sides. None gives no pressure penalty.
+    section_feedback_margin : float or None, optional
+        Vortex lattice with fixed control points in ground effect only: the
+        smallest ``|1 + mu|`` of the strip incidence feedback [-] (see
+        :func:`ventorum.aero.section_slope.check_feedback`). Below
+        ``WARN_MARGIN`` (0.5) of that module, the result gets the penalty
+        ``section_slope_feedback`` (:data:`SECTION_FEEDBACK_PENALTY`, a
+        cap rule that is not calibrated) and a warning that gives the
+        amplification ``1 / margin``. None gives no check.
 
     Notes
     -----
@@ -2407,19 +3367,109 @@ def evaluate_aerodynamic_trust(
     lines; the input checks must stop the known cases first (they refuse
     non-finite inputs and a negative section drag).
     """
+    return _evaluate_aerodynamic_trust_case(
+        AR=AR,
+        surfaces=surfaces,
+        condition=condition,
+        spanwise_list=spanwise_list,
+        CL=CL,
+        CDi=CDi,
+        CD_total=CD_total,
+        converged=converged,
+        n_panels=n_panels,
+        max_sweep_rad=max_sweep_rad,
+        solver_type=solver_type,
+        h_over_c=h_over_c,
+        n_chord=n_chord,
+        notes=notes,
+        max_chord_over_c=max_chord_over_c,
+        spanwise_stats=spanwise_stats,
+        polar=polar,
+        CY=CY,
+        CY_farfield=CY_farfield,
+        Cn_stability=Cn_stability,
+        Cn_trefftz=Cn_trefftz,
+        mesh_stats=mesh_stats,
+        CD_nearfield=CD_nearfield,
+        post_stall_branch=post_stall_branch,
+        te_clearance=te_clearance,
+        mean_line_jump=mean_line_jump,
+        taper=taper,
+        n_span=n_span,
+        controls=controls,
+        condition_number=condition_number,
+        float32_residuals=float32_residuals,
+        CDp=CDp,
+        Cl=Cl,
+        Cm=Cm,
+        Cn=Cn,
+        kutta=kutta,
+        kutta_residual=kutta_residual,
+        reverse_flow_strips=reverse_flow_strips,
+        local_speed_max=local_speed_max,
+        section_feedback_margin=section_feedback_margin,
+    )
+
+
+def _evaluate_aerodynamic_trust_case(
+    AR: float,
+    surfaces: Sequence[DiscretizedSurface | LiftingSurface] | None = None,
+    condition: FlightCondition | None = None,
+    spanwise_list: Sequence[SpanwiseResult] | None = None,
+    CL: float = 0.0,
+    CDi: float = 0.0,
+    CD_total: float | None = None,
+    converged: bool = True,
+    n_panels: int = 80,
+    max_sweep_rad: float | None = None,
+    *,
+    solver_type: str | None = None,
+    h_over_c: float | None = None,
+    n_chord: int | None = None,
+    notes: Sequence[str] | None = None,
+    max_chord_over_c: float = 1.0,
+    spanwise_stats: dict | None = None,
+    polar: dict | None = None,
+    CY: float | None = None,
+    CY_farfield: float | None = None,
+    Cn_stability: float | None = None,
+    Cn_trefftz: float | None = None,
+    mesh_stats: dict | None = None,
+    CD_nearfield: float | None = None,
+    post_stall_branch: bool = False,
+    te_clearance: float | None = None,
+    mean_line_jump: float | None = None,
+    taper: float | None = None,
+    n_span: int | None = None,
+    controls: Sequence[tuple[float, float]] | None = None,
+    condition_number: float | None = None,
+    float32_residuals: dict | None = None,
+    CDp: float | None = None,
+    Cl: float | None = None,
+    Cm: float | None = None,
+    Cn: float | None = None,
+    kutta: str | None = None,
+    kutta_residual: float | None = None,
+    reverse_flow_strips: Sequence[int] | None = None,
+    local_speed_max: float | None = None,
+    section_feedback_margin: float | None = None,
+    _batch_context: dict | None = None,
+) -> TrustScore:
+    """Evaluate one case with optional values from the batch preparation."""
     # Non-finite result guard: any total coefficient that is not a finite
     # number makes the result UNRELIABLE.
     bad_totals: list[str] = []
     totals = (CL, CY, Cl, Cm, Cn, Cn_stability, CDi, CDp, CD_total)
-    for value in totals:
-        # The usual case, a finite float, without the call of _is_finite.
-        if value is not None and not (math.isfinite(value) if isinstance(value, float) else _is_finite(value)):
-            # A value that is not finite: name each of them.
-            for label, v in zip(("CL", "CY", "Cl", "Cm", "Cn", "Cn (stability axes)", "CDi", "CDp", "CD_total"),
-                                totals):
-                if v is not None and not _is_finite(v):
-                    bad_totals.append(f"{label}={v}")
-            break
+    if _batch_context is None or not _batch_context["finite_totals"]:
+        for value in totals:
+            # The usual case, a finite float, without the call of _is_finite.
+            if value is not None and not (math.isfinite(value) if isinstance(value, float) else _is_finite(value)):
+                # A value that is not finite: name each of them.
+                for label, v in zip(("CL", "CY", "Cl", "Cm", "Cn", "Cn (stability axes)", "CDi", "CDp", "CD_total"),
+                                    totals):
+                    if v is not None and not _is_finite(v):
+                        bad_totals.append(f"{label}={v}")
+                break
     for sw in (spanwise_list or ()) if spanwise_stats is None else ():
         arrays = [
             ("gamma", sw.gamma), ("Cl", sw.Cl), ("Cd_i", sw.Cd_i),
@@ -2477,26 +3527,16 @@ def evaluate_aerodynamic_trust(
             "Negative drag (" + ", ".join(negative) + "): a negative total or profile drag is not physical. "
             "Check the section drag inputs (Cd0, Cd_data) and the polars."
         )
-    solver = (solver_type or "linear").lower()
-    is_llt = solver in LIFTING_LINE_SOLVERS
+    geometry = (_trust_geometry(surfaces, max_sweep_rad, solver_type, taper, controls)
+                if _batch_context is None else _batch_context["geometry"])
+    solver, is_llt, sweep_deg, taper, control_values, llt_sweep_deg = geometry
 
-    # 1. Aspect ratio (a cap: an undefined geometry) ---------------------------------
-    # The model error of low aspect ratio and sweep is in the calibrated error model (section 9).
+    # 1. Aspect ratio (a cap: an undefined geometry).
     ar_pen = 0.0
-    if AR <= 0:
+    if not (math.isfinite(float(AR)) and AR > 0):
         ar_pen = 1.0
         warnings.append("Aspect ratio is non-positive or undefined.")
     penalties["aspect_ratio"] = ar_pen
-
-    # 2. Sweep (an input of the error model; no penalty) ------------------------------
-    max_sweep = 0.0
-    if max_sweep_rad is not None:
-        max_sweep = float(abs(max_sweep_rad))
-    elif surfaces:
-        for s in surfaces:
-            if hasattr(s, "sweep_le"):
-                max_sweep = max(max_sweep, abs(float(getattr(s, "sweep_le", 0.0))))
-    sweep_deg = float(np.degrees(max_sweep))
 
     # 3. Section lift and stall ---------------------------------------------------
     stall_pen = 0.0
@@ -2515,71 +3555,65 @@ def evaluate_aerodynamic_trust(
     if max_local_cl == 0.0 and abs(CL) > 0:
         max_local_cl = abs(CL) * 1.25
     linear_model = solver != "nonlinear"
-    use_fixed = not (polar is not None and polar["all_with_stall"])
-    if use_fixed and (max_local_cl > 1.55 or max_alpha_eff_deg > 16.0):
-        stall_pen = 0.50 + 0.35 * min(1.0, max(0.0, (max_local_cl - 1.55) / 0.5))
-        if linear_model:
-            warnings.append(
-                f"Severe stall risk: peak section Cl={max_local_cl:.2f} (alpha_eff={max_alpha_eff_deg:.1f} deg). "
-                "The linear section model has no stall and over-predicts lift here."
-            )
-            recommendations.append("Use solver='nonlinear' with section polars (e.g. from XFOIL).")
-        else:
-            warnings.append(
-                f"Post-stall sections: peak section Cl={max_local_cl:.2f} (alpha_eff={max_alpha_eff_deg:.1f} deg). "
-                "The lifting-line solution past maximum lift is not unique and not validated."
-            )
-    elif use_fixed and (max_local_cl > 1.20 or max_alpha_eff_deg > 12.0):
-        stall_pen = 0.25 * max(0.0, (max_local_cl - 1.20) / 0.35)
-        warnings.append(
-            f"Approaching section stall: peak section Cl={max_local_cl:.2f} (alpha_eff={max_alpha_eff_deg:.1f} deg)."
-        )
-    if polar is not None:
-        # Stall of the tabulated polars: their own maximum Cl and stall angle.
-        ratio = polar["stall_ratio"]
-        if polar["n_past_stall"] > 0:
-            stall_pen = max(stall_pen, 0.50 + 0.35 * min(1.0, max(0.0, (ratio - 1.0) / 0.3)))
-            where = (f"{polar['n_past_stall']} of {polar['n_strips']} strips are past the stall of their "
-                     f"polar (peak section Cl={polar['peak_cl']:.2f}, polar Cl_max={polar['cl_max_at_peak']:.2f})")
-            if linear_model:
-                warnings.append(
-                    f"Severe stall risk: {where}. This solver uses the linear part of the polars and "
-                    "over-predicts lift here."
-                )
-                recommendations.append("Use solver='nonlinear' with the same section polars.")
-            else:
-                warnings.append(
-                    f"Post-stall sections: {where}. The lifting-line solution past maximum lift is not "
-                    "unique and not validated."
-                )
-        elif ratio > 0.9:
-            stall_pen = max(stall_pen, 0.25 * (ratio - 0.9) / 0.1)
-            warnings.append(
-                f"Approaching section stall: peak section Cl={polar['peak_cl']:.2f} is "
-                f"{100.0 * ratio:.0f} % of the polar Cl_max ({polar['cl_max_at_peak']:.2f})."
-            )
+    stall_pen, stall_warnings, stall_recommendations = _section_stall_outcome(
+        max_local_cl, max_alpha_eff_deg, linear_model=linear_model, polar=polar,
+        fourier=solver == "fourier", viscous=(solver_type or "").lower() in _VISCOUS_BASE,
+    )
+    warnings.extend(stall_warnings)
+    recommendations.extend(stall_recommendations)
     penalties["stall_proximity"] = stall_pen
 
     # 3b. Section angles outside the polar tables --------------------------------------
+    # Any held end value gives the full penalty: a small held fraction at a
+    # free tip can change the circulation and the induced drag of the whole
+    # wing. Only reads inside failed intervals (interpolated across a
+    # dropped angle) scale with the larger fraction of span or absolute lift.
     range_pen = 0.0
+    coverage = None if polar is None else polar.get("coverage")
+    held = coverage is not None and (coverage["held_span"] > 0.0 or coverage["held_lift"] > 0.0)
+    use = ("The Fourier solver extrapolates the fitted linear lift law. "
+           "It uses drag and moment at the fitted zero-lift angle."
+           if solver == "fourier" else "The end values of the table (Cl, Cd, Cm) are used there.")
     if polar is not None and polar["n_out_of_table"] > 0:
         range_pen = 0.30
         warnings.append(
             f"Outside the polar data: {polar['n_out_of_table']} of {polar['n_strips']} strips have an "
-            f"effective angle up to {polar['max_excess_deg']:.1f} deg outside their polar table; the end "
-            "values of the table (Cl, Cd, Cm) are used there."
+            f"effective angle up to {polar['max_excess_deg']:.1f} deg outside their polar table. {use}"
         )
         recommendations.append("Extend the section polars over the range of alpha_eff.")
+    elif held:
+        range_pen = 0.30
+        warnings.append(
+            f"Outside the polar data: strips on {coverage['held_span']:.3%} of span read a held end "
+            f"value of their polar table. {use}"
+        )
+        recommendations.append("Extend the section polars over the range of alpha_eff.")
+    elif coverage is not None:
+        range_pen = 0.30 * min(1.0, max(coverage["gap_span"], coverage["gap_lift"]))
     penalties["polar_range"] = range_pen
 
-    # 3c. Side-edge vortex lift of low-aspect-ratio wings (vortex lattice) ------------
+    # A model point can be inside the table and outside the source data.
+    # Fourier reads drag and moment at zero lift, not at the strip angle.
+    if polar is not None and "completion_mask" in polar and solver != "fourier":
+        span, lift, estimated = _completion_shares(polar["completion_mask"], spanwise_list, spanwise_stats)
+        penalties["polar_completion"] = 0.30 * min(1.0, max(span, lift))
+        warnings.append(
+            f"Post-stall polar completion (a blend shaped by the Kirchhoff relation into the "
+            f"Viterna-Corrigan branch) on {span:.3%} of span "
+            f"and {lift:.3%} of absolute lift. These section values are model estimates."
+            + (" The shares use estimated strip widths." if estimated else "")
+        )
+
+    # 3c. Vortex lift of low-aspect-ratio wings (vortex lattice) ---------------------
     side_pen = 0.0
     if (not is_llt and condition is not None and 0.0 < AR < LOW_AR_SIDE_EDGE_AR
-            and sweep_deg <= 55.0 and abs(np.degrees(condition.alpha)) > LOW_AR_SIDE_EDGE_ALPHA_DEG):
+            and abs(np.degrees(condition.alpha)) > LOW_AR_SIDE_EDGE_ALPHA_DEG):
         side_pen = 0.25
+        # Sweep changes the message only.
+        source = "leading-edge vortex lift" if sweep_deg > 55.0 else "the vortex lift of the side edges"
         warnings.append(
             f"Low aspect ratio (AR={AR:.2f} < {LOW_AR_SIDE_EDGE_AR:g}) at alpha="
-            f"{np.degrees(condition.alpha):.1f} deg: the vortex lift of the side edges is not modelled, "
+            f"{np.degrees(condition.alpha):.1f} deg: {source} is not modelled, "
             "so CL is under-predicted (Polhamus 1966; Lamar 1974)."
         )
     penalties["side_edge_vortex"] = side_pen
@@ -2588,43 +3622,12 @@ def evaluate_aerodynamic_trust(
     # A stated Mach number that does not agree with V_inf/a gets the penalty of
     # the larger of the two Mach numbers (a cap rule). The correction itself
     # uses the stated Mach number.
-    mach_pen = 0.0
-    if condition is not None:
-        correction_applied = getattr(condition, "mach", None) is not None and condition.mach > 0.0
-        a_sound = isa_speed_of_sound(getattr(condition, "rho", RHO_SL))
-        mach_v = float(condition.V_inf) / a_sound
-        mach = float(condition.mach) if correction_applied else mach_v
-        mismatch = mach_speed_mismatch(condition)
-        mach_rated = max(mach, mach_v) if mismatch is not None else mach
-
-        if mach_rated > MACH_LIMIT_INCOMPRESSIBLE:
-            mach_pen = 0.60 + 0.30 * min(1.0, (mach_rated - MACH_LIMIT_INCOMPRESSIBLE) / 0.35)
-            if correction_applied and mach_rated > mach:
-                warnings.append(
-                    f"Out of the valid envelope: V_inf/a={mach_v:.2f} > {MACH_LIMIT_INCOMPRESSIBLE} (ISA speed "
-                    f"of sound {a_sound:.1f} m/s at the air density). The stated Mach number {mach:.2f} does not "
-                    "agree with it, so the rating uses the larger of the two. The Prandtl-Glauert correction "
-                    "uses the stated Mach number."
-                )
-            elif correction_applied:
-                warnings.append(
-                    f"Out of the valid envelope: Mach={mach:.2f} > {MACH_LIMIT_INCOMPRESSIBLE}. "
-                    "The Prandtl-Glauert correction is applied and is not validated above Mach 0.3."
-                )
-            else:
-                warnings.append(
-                    f"Out of the valid envelope: Mach={mach:.2f} > {MACH_LIMIT_INCOMPRESSIBLE} (ISA speed of "
-                    f"sound {a_sound:.1f} m/s at the air density). The methods are incompressible and no "
-                    "compressibility correction is applied."
-                )
-                recommendations.append("Reduce the speed, or use a compressible method.")
-        if correction_applied and mach > 0.7:
-            warnings.append(
-                f"Mach={mach:.2f} > 0.7: linear theory loses validity near the critical Mach number."
-            )
-        if mismatch is not None:
-            warnings.append(mismatch)
-            recommendations.append("Give a Mach number that agrees with V_inf, or set V_inf from the Mach number.")
+    mach_pen, mach_warnings, mach_recommendations = (
+        _compressibility_outcome(condition, local_speed_max) if _batch_context is None
+        else _batch_context["mach"]
+    )
+    warnings.extend(mach_warnings)
+    recommendations.extend(mach_recommendations)
     penalties["compressibility"] = mach_pen
 
     # 5. Ground proximity (stated in h/c): thickness and viscous effects (a cap) ----------
@@ -2645,21 +3648,34 @@ def evaluate_aerodynamic_trust(
             )
         if not is_llt and n_chord is not None and n_chord > 0 and (max_chord_over_c / n_chord) > hc:
             warnings.append(
-                f"Chordwise panels ({n_chord} on the largest chord, {max_chord_over_c:.2f} c_ref) are longer "
+                f"Chordwise panels ({n_chord} on the largest chord) are longer "
                 f"than the ground gap (h_min/c={hc:.3f})."
             )
             recommendations.append("Increase n_chord so that c/n_chord < h_min.")
     penalties["ground_proximity"] = ground_pen
 
     # 5b. Trailing-edge ground clearance (Trefftz CDi far-wake height dependence)
-    if te_clearance is not None and _is_finite(te_clearance) and float(te_clearance) < _CDI_TE_CLEARANCE:
+    limits = []
+    if te_clearance is not None and _is_finite(te_clearance) and float(te_clearance) <= _CDI_TE_CLEARANCE:
         warnings.append(
-            f"Small trailing-edge clearance (h_te/c={float(te_clearance):.3f} < {_CDI_TE_CLEARANCE:g}): "
+            f"Small trailing-edge clearance (h_te/c={float(te_clearance):.3f} <= {_CDI_TE_CLEARANCE:g}): "
             "Trefftz CDi (and drag-derived outputs) depends on the height of the far wake."
+        )
+        if float(te_clearance) <= _DRAG_CLEARANCE_LIMIT:
+            limits.append(f"local trailing-edge gap h_te/c={float(te_clearance):.3f}")
+    if h_over_c is not None and _is_finite(h_over_c) and hc <= _DRAG_CLEARANCE_LIMIT:
+        limits.append(f"minimum ground clearance h_min/c_max={hc:.3f}")
+    if limits:
+        warnings.append(
+            f"Drag rating UNRELIABLE ({', '.join(limits)}). At or below {_DRAG_CLEARANCE_LIMIT:.2f}, "
+            "the prescribed wake height can make CDi, total drag, L/D and other drag estimates unreliable. "
+            "This rule does not affect the lift or moment ratings."
         )
 
     # 5c. Mean-line lattice conditioning (oscillating strip loads on the mean surface)
-    if mean_line_jump is not None and _is_finite(mean_line_jump) and float(mean_line_jump) > _MEAN_LINE_STRIP_JUMP:
+    strip_jump = (mean_line_jump is not None and _is_finite(mean_line_jump)
+                  and float(mean_line_jump) > _MEAN_LINE_STRIP_JUMP)
+    if strip_jump:
         warnings.append(
             f"Cambered mean-line lattice: the strip lift changes by up to {float(mean_line_jump):.3g} between "
             "neighbouring strips. The solve on the curved mean surface can be ill-conditioned, so the loads "
@@ -2668,10 +3684,24 @@ def evaluate_aerodynamic_trust(
 
     # 6. Numerical health -------------------------------------------------------------------
     num_pen = 0.0
+    # Apply the convergence penalty once. A small equation residual
+    # cannot establish convergence with the number of strips. The lattice
+    # solvers give the segment sweep as a note; a direct call gives the
+    # surfaces or the sweep.
+    # A direct trust call without a method record cannot establish that
+    # the swept surface used the corrected section equations.
+    corrected = bool(notes and _WEISSINGER_NOTE in notes)
+    outside = bool(notes and _WEISSINGER_LIMIT in notes)
+    mesh_limit = is_llt and solver != "fourier" and (
+        outside or bool(notes and LLT_MESH_SWEEP_NOTE in notes)
+        or (not corrected and llt_sweep_deg > LLT_MESH_SWEEP_DEG + _SWEEP_ROUND_OFF_DEG))
+    if mesh_limit or not converged:
+        num_pen += NONCONVERGENCE_PENALTY
+    if mesh_limit and not outside and LLT_MESH_SWEEP_NOTE not in warnings:
+        warnings.append(LLT_MESH_SWEEP_NOTE)
     if not converged:
-        num_pen += 0.55
-        warnings.append("Solver did not converge to the specified tolerance.")
-        recommendations.append("Increase max_iterations, or check for post-stall conditions.")
+        warnings.append(NONCONVERGENCE_WARNING)
+        recommendations.append(NONCONVERGENCE_RECOMMENDATION)
     if n_panels < 8:
         # A warning only: the error model has the spanwise count.
         warnings.append(f"Coarse spanwise mesh (n_panels={n_panels} < 8).")
@@ -2697,9 +3727,11 @@ def evaluate_aerodynamic_trust(
             )
     penalties["numerical"] = num_pen
 
-    # 6b. Condition number of the system matrix (a warning only, no penalty) ---------------------
+    # 6b. Condition number of the system matrix ----------------------------------------------
+    unreliable_vlm = False
     if condition_number is not None:
         kappa = float(condition_number)
+        unreliable_vlm = solver == "vlm" and (not math.isfinite(kappa) or kappa > CONDITION_NUMBER_WARNING)
         if not math.isfinite(kappa):
             warnings.append(
                 "Singular system matrix: the condition number estimate of the circulation solve is not "
@@ -2714,6 +3746,14 @@ def evaluate_aerodynamic_trust(
                 f"float64 digits can be lost (about {max(0.0, 16.0 - lost):.0f} remain). Check the geometry "
                 "for coincident or nearly coincident panels and control points."
             )
+        if unreliable_vlm:
+            warnings[-1] += " The VLM rating is UNRELIABLE even if the solve residual is small."
+    if solver == "vlm" and strip_jump and float(mean_line_jump) > _UNRELIABLE_STRIP_JUMP:
+        unreliable_vlm = True
+        warnings.append(
+            f"The strip lift jump exceeds {_UNRELIABLE_STRIP_JUMP:g}. The VLM rating is "
+            "UNRELIABLE regardless of the condition number. Check the loads on a second mesh."
+        )
 
     # 6c. Float64 residual of the float32 GPU solve (a warning only, no penalty) ----------------
     warnings.extend(float32_residual_warnings(float32_residuals))
@@ -2746,17 +3786,23 @@ def evaluate_aerodynamic_trust(
         recommendations.append("Treat post-stall aerodynamic forces with caution; compare both solution branches.")
     penalties["post_stall_branch"] = branch_pen
 
+    # 8c. Fixed control points near the ground pole of the section feedback -------------------
+    if section_feedback_margin is not None:
+        from ventorum.aero.section_slope import WARN_MARGIN, feedback_warning
+
+        if float(section_feedback_margin) < WARN_MARGIN:
+            penalties["section_slope_feedback"] = SECTION_FEEDBACK_PENALTY
+            warnings.append(feedback_warning(float(section_feedback_margin)))
+
     # 9. Calibrated error model -------------------------------------------------------------
     cap_penalty = min(1.0, sum(penalties.values()))
     cap_score = max(0.0, 1.0 - cap_penalty)
-    if taper is None and surfaces and isinstance(surfaces[0], LiftingSurface):
-        taper = surface_tip_chord_ratio(surfaces[0])
-    model = _error_model_outcome(
-        solver, AR, sweep_deg, taper, n_chord,
+    model = (_error_model_outcome(
+        solver, AR, _model_sweep(solver, sweep_deg, notes), taper, n_chord,
         n_panels if n_span is None else n_span,
         None if h_over_c is None or not _is_finite(h_over_c) else float(h_over_c),
-        tuple(map(tuple, controls)) if controls else (),
-    )
+        control_values,
+    ) if _batch_context is None else _batch_context["model"])
     model_score = 1.0
     if model is not None:
         model_score, m_warn, m_rec = model
@@ -2768,11 +3814,15 @@ def evaluate_aerodynamic_trust(
 
     if notes:
         for msg in notes:
+            if msg.startswith(_WAKE_CORE_PREFIX) and not unreliable_vlm:
+                continue
             if msg not in warnings:
                 warnings.append(msg)
 
     # Composite score: the error-model score with the envelope rules as caps ------------------
     score = min(model_score, cap_score)
+    if solver in ("panel3d", "3dp") and reverse_flow_strips is not None and len(reverse_flow_strips):
+        score = _pressure_kutta_note_score(score, penalties)
     if score >= RATING_SCORE_HIGH:
         rating = "HIGH"
     elif score >= RATING_SCORE_MODERATE:
@@ -2783,18 +3833,23 @@ def evaluate_aerodynamic_trust(
         rating = "UNRELIABLE"
     if non_finite_result or negative_drag:
         rating = "UNRELIABLE"  # the penalty 1.0 gives score 0; kept explicit
+    if unreliable_vlm:
+        rating = "UNRELIABLE"
+    if solver == "vlm" and rating == "HIGH" and notes and any(
+        note in notes for note in (_WAKE_FOLD_NOTE, _CAMBER_JOINT_NOTE, _CAMBER_MISMATCH_NOTE)
+    ):
+        # These model limits leave the score and factors unchanged.
+        rating = "MODERATE"
 
     # Heuristic bands (not calibrated against data).
-    fidelity_factor = 1.0 - score
-    unc_cl = max(0.015, abs(CL) * (0.03 + 0.20 * fidelity_factor) + 0.01 * fidelity_factor)
-    unc_cdi = max(0.0004, CDi * (0.05 + 0.35 * fidelity_factor) + 0.0003 * fidelity_factor)
-    cd_tot = CD_total if CD_total is not None and CD_total > 0 else (CDi if CDi > 1e-6 else 0.02)
-    ld_ratio = CL / cd_tot if cd_tot > 0 else 0.0
-    unc_ld = max(0.2, abs(ld_ratio) * (0.05 + 0.30 * fidelity_factor))
+    unc_cl = unc_cdi = unc_ld = 0.0
+    if _batch_context is None or not _batch_context["defer_uncertainty"] or type(score) is not float:
+        unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, bool(limits))
 
     return TrustScore(
         score=score,
         rating=rating,
+        _drag_limited=bool(limits),
         uncertainty_CL=unc_cl,
         uncertainty_CDi=unc_cdi,
         uncertainty_LD=unc_ld,

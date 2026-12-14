@@ -316,9 +316,10 @@ def test_no_angle_probe_without_a_path_or_with_the_mean_weights(monkeypatch, alp
         "newton_iterations": 19, "linear_solves": 19, "newton_solves": 1,
     }),
     (None, [0.0, 2.0, 4.0], {
-        "Cl": [-6.375108774214766e-16, 0.20651733529175564, 0.41447571631957375],
-        "Cd": [0.005991106907818574, 0.0064649960462908425, 0.007888126934412442],
-        "Cm": [1.3720578492804059e-16, 0.004291754868394739, 0.008347585741137413],
+        "Cl_circulation": [-6.375108774214766e-16, 0.20694662719762183, 0.41447571631957375],
+        "Cl": [-4.694595406862234e-16, 0.20640715667785844, 0.4134976202727278],
+        "Cd": [0.005991106907818574, 0.0064138785381475565, 0.007888126934412442],
+        "Cm": [1.3720578492804059e-16, 0.004123512590044463, 0.008347585741137413],
         "iterations": [16, 17, 18], "newton_iterations": [16, 17, 18],
         "linear_solves": [16, 17, 18], "newton_solves": [1, 1, 1],
     }),
@@ -333,11 +334,16 @@ def test_unstopped_cold_and_warm_results_keep_their_values(height, alphas, expec
     """
     # Generated with the length weights of the interior wake stations (solver revision 2026-11-11.1).
     # NACA 0012: 61 nodes, Re 1e6, default solver settings, one-thread environment.
+    # Regenerate the free-air loads at 2 deg with both threads and the station check.
+    # The old solution omitted node 30 after the stagnation point had moved away.
     result = vs.solve_viscous(airfoil("0012", n_points=61), alphas, 1e6, height=height)
     assert np.all(result.converged), result.reason
+    if height is None:
+        assert np.isfinite(result.theta[1][30])
+    assert np.array_equal(result.Cl, result.Cl_pressure)
     for name, values in expected.items():
         got = np.asarray(getattr(result, name), dtype=float)
-        if name in ("Cl", "Cd", "Cm"):
+        if name in ("Cl", "Cl_circulation", "Cd", "Cm"):
             assert np.allclose(got, values, rtol=1e-5, atol=1e-9), name
         elif name == "newton_solves":
             assert np.array_equal(got, values), name
@@ -369,15 +375,17 @@ def test_ground_repro_converges_with_monotonic_lift():
 # solver revision 2026-11-11.3 (angle probe before the continuation path; one-thread environment).
 # NACA 4412, 161 nodes, 4 deg, Re 1e6. Each tuple holds h/c [-], Cl [-], Cd [-] and all Newton
 # iterations [-].
+# The station check restores node 83 at h/c = 0.4, 0.5, 0.6, 0.8, 0.9 and 1.0.
+# Regenerate those rows with the same inputs and two threads. Count both solves.
 _BASELINE_GROUND = [
     (0.3, 0.9531249635683076, 0.006623102391113474, 12),
-    (0.4, 0.9240978837383023, 0.006739222655572624, 15),
-    (0.5, 0.9076812429241111, 0.006829822636608692, 15),
-    (0.6, 0.8978250388711114, 0.006903295187759113, 14),
+    (0.4, 0.924101808726533, 0.006739203326964607, 16),
+    (0.5, 0.9076862422286938, 0.006829789972889845, 20),
+    (0.6, 0.8978307457826863, 0.0069032517777840845, 20),
     (0.7, None, None, 13),
-    (0.8, None, None, 12),
-    (0.9, 0.885760591500639, 0.007056882327130597, 11),
-    (1.0, None, None, 12),
+    (0.8, 0.8880557513114055, 0.007013525477286229, 17),
+    (0.9, 0.8857673995282721, 0.007056818052899824, 16),
+    (1.0, 0.8844119029438048, 0.007094530849002168, 17),
     (1.1, None, None, 12),
     (1.2, 0.883340905189164, 0.007156948100037195, 11),
     (1.3, None, None, 10),
@@ -425,6 +433,8 @@ def test_ground_height_grid_converges(height, cl, cd, iterations):
     # differ there.
     assert abs(int(result.newton_iterations) - iterations) <= max(5, 0.25 * iterations)
     assert result.newton_iterations <= vs.WORK_BUDGET
+    if height in (0.4, 0.5, 0.6, 0.8, 0.9, 1.0):
+        assert np.isfinite(result.theta[83])
     if cl is None:
         # These heights failed before the retry of the quasi-simultaneous
         # first estimate. Now they converge without it on this machine;
@@ -437,6 +447,27 @@ def test_ground_height_grid_converges(height, cl, cd, iterations):
         # level of the convergence tolerance and the work differs by a few
         # iterations (up to 10 of about 120 seen on CI).
         assert np.allclose([result.Cl, result.Cd], [cl, cd], rtol=1e-5, atol=1e-9)
+
+
+@pytest.mark.slow
+def test_ground_station_correction_counts_both_solves(monkeypatch):
+    """Keep the original work check on the first pass. Count the correction separately."""
+    passes = []
+    solve = vii._newton_iterations
+
+    def record(*args, **kwargs):
+        results = solve(*args, **kwargs)
+        r = results[0]
+        passes.append((r.iterations, r.linear_solves, r.state.drop))
+        return results
+
+    monkeypatch.setattr(vii, "_newton_iterations", record)
+    result = vs.solve_viscous(airfoil("4412", n_points=161), 4.0, 1e6, height=0.6)
+    assert result.converged and result.newton_solves == len(passes) == 2
+    assert abs(passes[0][0] - 14) <= 5
+    assert passes[0][2] == 83 and passes[1][2] == -1
+    assert result.newton_iterations == sum(row[0] for row in passes)
+    assert result.linear_solves == sum(row[1] for row in passes)
 
 
 @pytest.mark.slow

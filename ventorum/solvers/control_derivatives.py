@@ -144,7 +144,7 @@ class ControlDerivativesResult:
         Axes of the moment derivatives: ``"body"``, ``"stability"`` or
         ``"wind"`` of the base condition, held fixed.
     drag_basis : str
-        ``"CD_total"`` if the sections have profile drag, else ``"CDi"``.
+        ``"CD_total"`` if the base or a control step has profile drag, else ``"CDi"``.
     base : SolverResult
         Result of the base case.
     device : str
@@ -155,6 +155,10 @@ class ControlDerivativesResult:
         Number of solves done.
     notes : list[str]
         Notes on the method and its limits.
+    case_converged : list[bool]
+        Convergence flags in solve order. The base comes first, then
+        two steps per control in derivative order, then the positive
+        and negative angle steps if requested. A note names failed cases.
     stepped_trust_min : dict or None
         The stepped case with the lowest trust, when its trust rating or
         score is lower than that of the base case: ``case`` (its name),
@@ -175,6 +179,7 @@ class ControlDerivativesResult:
     n_solves: int
     notes: list[str] = field(default_factory=list)
     stepped_trust_min: dict[str, Any] | None = None
+    case_converged: list[bool] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-compatible dictionary without the result object."""
@@ -187,6 +192,7 @@ class ControlDerivativesResult:
             "precision": self.precision,
             "n_solves": int(self.n_solves),
             "notes": list(self.notes),
+            "case_converged": [bool(v) for v in self.case_converged],
             "stepped_trust_min": None if self.stepped_trust_min is None else dict(self.stepped_trust_min),
         }
 
@@ -291,14 +297,14 @@ def _common_n_chord(
     return out
 
 
-def _coefficients(res: SolverResult, use_cd_total: bool) -> np.ndarray:
+def _coefficients(res: SolverResult) -> np.ndarray:
     """Return ``[CL, CD, CY, Cl, Cm, Cn, CY_farfield, Cn_trefftz]`` of a result.
 
     The moments ``Cl, Cm, Cn`` are in body axes; ``Cn_trefftz`` is in
     stability axes. A far-field value that the result does not give is NaN.
     """
     t = res.totals
-    cd = t.CD_total if (use_cd_total and t.CD_total is not None) else t.CDi
+    cd = t.CD_total if t.CD_total is not None else t.CDi
     cy_ff = math.nan if t.CY_farfield is None else t.CY_farfield
     cn_tr = math.nan if t.Cn_trefftz is None else t.Cn_trefftz
     return np.array([t.CL, cd, t.CY, t.Cl, t.Cm, t.Cn, cy_ff, cn_tr], dtype=float)
@@ -318,6 +324,7 @@ def control_derivatives(
     step_deg: float = 1.0,
     axes: str = "body",
     hinge_alpha: bool = True,
+    _base: SolverResult | None = None,
 ) -> ControlDerivativesResult:
     """Compute control derivatives per unit deflection and hinge-moment derivatives.
 
@@ -387,9 +394,15 @@ def control_derivatives(
     settings = SolverSettings() if settings is None else settings
     validate_flight_condition(condition)
     validate_solver_settings(settings)
-    if resolve_solver_type(settings.solver_type) == "fourier":
+    canonical = resolve_solver_type(settings.solver_type)
+    if canonical == "fourier":
         raise ValueError("The Fourier solver does not accept a deflected control. "
                          "Use solver_type 'vlm', 'linear' or 'nonlinear'.")
+    if canonical not in ("vlm", "linear", "nonlinear"):
+        raise ValueError(
+            f"control_derivatives supports solver_type 'vlm', 'linear' or 'nonlinear', got {settings.solver_type!r}. "
+            "For the 3D panel method, run analyze at the stepped conditions and take the differences."
+        )
     known = ac.control_names()
     if not known:
         raise ValueError("The aircraft has no control surface.")
@@ -399,6 +412,9 @@ def control_derivatives(
             raise ValueError(f"Unknown control surface {n!r}; known control names: {known}.")
     if len(set(names)) != len(names):
         raise ValueError(f"Control names must be unique, got {names}.")
+    from ventorum.utils.validation import _finite_value
+
+    _finite_value("step_deg [deg]", step_deg)
     step_deg = float(step_deg)
     if not (math.isfinite(step_deg) and 0.0 < step_deg <= 10.0):
         raise ValueError(f"step_deg must satisfy 0 < step_deg <= 10, got {step_deg}.")
@@ -424,14 +440,17 @@ def control_derivatives(
         labels.append(label)
         return r
 
-    base = solve(ac, condition, "base")
-    use_cd_total = base.totals.CD_total is not None
+    # The derivative matrix supplies the base on its shared mesh.
+    base = solve(ac, condition, "base") if _base is None else _base
+    if _base is not None:
+        results.append(base)
+        labels.append("base")
     rot = moment_axes_matrix(float(condition.alpha), float(condition.beta),
                              to=axes, from_axes="body",
                              b_ref=float(base.b_ref), c_ref=float(base.c_ref))
 
     def coeffs(r: SolverResult) -> np.ndarray:
-        c = _coefficients(r, use_cd_total)
+        c = _coefficients(r)
         c[3:6] = rot @ c[3:6]
         return c
 
@@ -474,6 +493,8 @@ def control_derivatives(
         for k in keys:
             ch_delta[k][name] = float(dch[k])
 
+    # The alpha steps below affect only the hinge moments.
+    use_cd_total = any(r.totals.CD_total is not None for r in results)
     ch_alpha = {k: float("nan") for k in keys}
     if hinge_alpha:
         r_ap = solve(ac, _with_alpha(condition, float(condition.alpha) + da), "alpha +")
@@ -505,6 +526,11 @@ def control_derivatives(
     if "section" in modes:
         notes.append("Section hinge moments use thin-airfoil theory of a plain flap on a flat plate: no camber "
                      "term, no gap, attached flow only.")
+    case_converged = [bool(r.converged) for r in results]
+    failed = [label for label, ok in zip(labels, case_converged) if not ok]
+    if failed:
+        notes.append(f"Not all cases of the differences converged ({', '.join(failed)}). "
+                     "The derivatives that use these cases are not reliable.")
     stepped = stepped_trust_minimum(results, labels)
     if stepped is not None:
         notes.append(stepped_trust_note(stepped))
@@ -513,7 +539,7 @@ def control_derivatives(
         base=base,
         device=devices.pop() if len(devices) == 1 else "mixed",
         precision=precisions.pop() if len(precisions) == 1 else "mixed",
-        n_solves=len(results), notes=notes, stepped_trust_min=stepped,
+        n_solves=len(results), notes=notes, stepped_trust_min=stepped, case_converged=case_converged,
     )
 
 

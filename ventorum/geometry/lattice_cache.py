@@ -8,8 +8,9 @@ lattice instead of building it again.
 
 * The key is a fingerprint of every public field of the surfaces, sections
   and airfoils (walked generically, so a new field is covered), plus the mesh
-  settings, the collocation rule and the chordwise panel count. Any change of
-  the geometry or the settings gives a new key.
+  settings, the collocation rule and the chordwise panel count. A shape
+  contributes its coordinates and stored reference geometry. The cache
+  checks the contents of a section file on each read.
 * The cache keeps the last :data:`MAX_ENTRIES` lattices (least recently used
   out). The arrays of a cached lattice are read-only, so that a write into a
   shared lattice raises an error instead of changing later solves.
@@ -35,20 +36,57 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import hashlib
 import sys
 import threading
 import warnings
 from collections import OrderedDict
-from typing import Any
 from collections.abc import Callable
+from pathlib import Path
+from typing import Any
 
 import numpy as np
+
+from ventorum.core.datatypes import WingSection
 
 #: Number of lattices kept.
 MAX_ENTRIES = 8
 
 _cache: OrderedDict[tuple, Any] = OrderedDict()
 _lock = threading.Lock()
+
+
+#: Parsed section files, keyed by resolved path and a hash of the bytes.
+_file_shapes: OrderedDict[tuple, Any] = OrderedDict()
+
+
+def _file_shape(path: Path):
+    """Return the shape of a section file, parsed once per file content.
+
+    The key is the resolved path and the SHA-256 hash of the file bytes.
+    A file time or size can stay the same when a file is written again
+    (quick writes, copies that keep the time stamp, coarse file systems),
+    so the content decides. Reading the bytes costs much less than
+    parsing them.
+    """
+    from ventorum.airfoil import airfoil
+
+    data = path.read_bytes()
+    key = (path, hashlib.sha256(data).hexdigest())
+    with _lock:
+        shape = _file_shapes.get(key)
+        if shape is not None:
+            _file_shapes.move_to_end(key)
+            return shape
+    shape = airfoil(path)
+    shape.coords.flags.writeable = False
+    # Store the shape only if the file did not change while it was parsed.
+    if path.read_bytes() == data:
+        with _lock:
+            _file_shapes[key] = shape
+            while len(_file_shapes) > 4 * MAX_ENTRIES:
+                _file_shapes.popitem(last=False)
+    return shape
 
 
 def _fingerprint(obj: Any) -> Any:
@@ -61,6 +99,16 @@ def _fingerprint(obj: Any) -> Any:
         return obj.item()
     if isinstance(obj, (list, tuple)):
         return tuple(_fingerprint(x) for x in obj)
+    if isinstance(obj, WingSection) and obj.shape is not None:
+        from ventorum.airfoil.naca import is_naca_designation
+        from ventorum.geometry.lattice import _section_shape
+
+        # WingSection uses the default generator keywords for a designation.
+        # A stored reference sets the origin and scale of the mean line.
+        # Without it, a file, an array and a shape can still share a lattice.
+        if not is_naca_designation(obj.shape):
+            shape = _section_shape(obj.shape)
+            obj = dataclasses.replace(obj, shape=(shape.coords, shape.reference))
     if dataclasses.is_dataclass(obj):
         return (type(obj).__qualname__,) + tuple(
             _fingerprint(getattr(obj, f.name)) for f in dataclasses.fields(obj) if not f.name.startswith("_")
@@ -74,7 +122,8 @@ def _fingerprint(obj: Any) -> Any:
 #: forced core groups) never gets a lattice built with the original.
 _BUILD_HELPERS = ("core_groups", "near_miss_warnings", "surface_edge_geometry", "surface_reference_line",
                   "resolve_spacing", "_surface_eta", "_surface_mesh_eta", "airfoil_linear_properties", "check_overlaps",
-                  "_chordwise_fractions", "compute_surface_n_panels", "build_lattice",
+                  "_chordwise_fractions", "_smooth_stations", "_strip_join_terms", "_station_trace",
+                  "compute_surface_n_panels", "build_lattice",
                   "validate_controls", "deflected_airfoil", "flap_effectiveness", "flap_moment_derivative")
 
 
@@ -122,6 +171,7 @@ def lattice_key(aircraft: Any, settings: Any, collocation: str, n_chord: int, ch
         _helpers(),
         surfaces_fingerprint(aircraft) if fingerprint is None else fingerprint,
         collocation, int(n_chord), str(chord_spacing),
+        bool(getattr(settings, "fixed_control_points", False)),
         getattr(settings, "n_panels", None), getattr(settings, "spacing", None),
         bool(getattr(settings, "proportional_panels", False)), getattr(settings, "min_panels", None),
     )
@@ -234,4 +284,5 @@ def clear() -> None:
         evicted = list(_cache.values())
         _cache.clear()
         _info.clear()
+        _file_shapes.clear()
     _drop_device_data(evicted)

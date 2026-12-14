@@ -28,12 +28,16 @@ J. Katz and A. Plotkin, Low-Speed Aerodynamics, 2nd ed., 2001.
 
 from __future__ import annotations
 
+import threading
+import operator
+from collections import OrderedDict
 from dataclasses import dataclass
 
 import numpy as np
 import scipy.linalg
 
 from ventorum.panel2d import solver as sv
+from ventorum.panel2d import viscous_numba as _vnb
 from ventorum.panel2d.influence import (
     compute_panel_local_coordinates_numpy,
     linear_vortex_velocity_influence,
@@ -41,6 +45,42 @@ from ventorum.panel2d.influence import (
 )
 
 __all__ = ["CouplingSystem", "build_coupling_system", "wake_spacing", "WakeGroundError"]
+
+
+#: Use the fast paths (True), or the numpy reference code (False, for the parity tests). The fast paths
+#: reuse the inviscid matrix of a section in free air for all angles (the nodes do not move with the
+#: angle, so the matrix, its LU factorization and the stream function of the airfoil sources are the
+#: same) and trace the wake with the compiled velocity of :func:`ventorum.panel2d.viscous_numba.sheet_velocity`.
+_FAST = True
+#: Largest number of sections kept in the free-air cache.
+_CACHE_SIZE = 16
+_free_air: OrderedDict = OrderedDict()
+_free_air_lock = threading.Lock()
+
+
+def _free_air_matrices(b, layout):
+    """Return the inviscid matrix LU factorization and the airfoil source stream functions of a section in free air.
+
+    The values are computed once per section (node coordinates) and kept
+    in a small cache; they are the same as a new computation.
+    """
+    key = (b.shape, b.tobytes())
+    if _FAST:
+        with _free_air_lock:
+            hit = _free_air.get(key)
+            if hit is not None:
+                _free_air.move_to_end(key)
+                return hit
+    A = sv.system_matrix(b, layout, ground=False)
+    out = (scipy.linalg.lu_factor(A), sv.body_source_stream_matrix(b, layout, ground=False))
+    for a in (out[0][0], out[0][1], out[1]):
+        a.setflags(write=False)
+    if _FAST:
+        with _free_air_lock:
+            _free_air[key] = out
+            while len(_free_air) > _CACHE_SIZE:
+                _free_air.popitem(last=False)
+    return out
 
 
 class WakeGroundError(ValueError):
@@ -71,9 +111,9 @@ class CouplingSystem:
         x/c = (p - le) . e / chord_ref with e the unit vector from the
         leading edge le to the trailing-edge midpoint te. It is 0 at the
         leading edge and 1 at the trailing-edge midpoint for the default
-        reference chord |te - le|. The divisor is chord_ref, not
-        |te - le|: with an explicit chord_ref the trailing-edge midpoint
-        is at x/c = |te - le| / chord_ref. It does not change when the
+        reference chord ``|te - le|``. The divisor is chord_ref, not
+        ``|te - le|``: with an explicit chord_ref the trailing-edge midpoint
+        is at ``x/c = |te - le| / chord_ref``. It does not change when the
         section is rotated. The forced transition point (xtr) and the
         reported transition positions use this measure. The reference
         geometry depends on the input: a flapped
@@ -146,6 +186,29 @@ class CouplingSystem:
         return len(self.wake_nodes)
 
 
+def check_wake_inputs(n_wake, wake_length) -> None:
+    """Require at least two wake panels and a positive finite wake length [- or m]."""
+    try:
+        n = operator.index(n_wake)
+    except TypeError:
+        raise ValueError("n_wake must be an integer of at least 2.") from None
+    if isinstance(n_wake, (bool, np.bool_)) or n < 2:
+        raise ValueError("n_wake must be an integer of at least 2.")
+    if not np.isfinite(wake_length) or wake_length <= 0.0:
+        raise ValueError("wake_length must be positive and finite.")
+
+
+def check_flow_inputs(alpha_deg, height=None, pivot=None) -> None:
+    """Refuse non-finite angles [deg], height [m] and ground pivot [m]."""
+    if not np.all(np.isfinite(np.asarray(alpha_deg, dtype=float))):
+        raise ValueError("alpha_deg must be finite.")
+    if height is not None:
+        if not np.isfinite(float(height)):
+            raise ValueError("height must be a finite length.")
+        if pivot is not None:
+            sv._finite_pivot(pivot)
+
+
 def wake_spacing(first: float, total: float, n: int) -> np.ndarray:
     """Return n wake panel lengths that grow geometrically from ``first``.
 
@@ -160,13 +223,16 @@ def wake_spacing(first: float, total: float, n: int) -> np.ndarray:
     total : float
         Wake length [m].
     n : int
-        Number of panels.
+        Number of panels, an integer of at least 2.
 
     Returns
     -------
     np.ndarray
         Panel lengths [m], shape (n,).
     """
+    check_wake_inputs(n, total)
+    if not np.isfinite(first) or first <= 0.0:
+        raise ValueError("The first wake panel length must be positive and finite.")
     if first * n >= total:
         return np.full(n, total / n)
 
@@ -233,6 +299,12 @@ def _velocity_matrices(field, nodes, layout, wake_nodes, ground):
 
 def _vortex_velocity(points, nodes, layout, gamma, ground, v_inf):
     """Return the inviscid velocity at points (free stream plus the gamma sheets)."""
+    if _FAST and _vnb.HAVE_NUMBA and len(layout.node_ranges) == 1:
+        blunt = layout.te_panel[0] >= 0
+        out = [_vnb.sheet_velocity(float(p[0]), float(p[1]), nodes, gamma, float(layout.te_kv[0]),
+                                   float(layout.te_ks[0]), blunt, bool(ground), float(v_inf[0]), float(v_inf[1]))
+               for p in points]
+        return np.array(out, dtype=np.float64)
     vg, _ = _velocity_matrices(points, nodes, layout, np.array([[1.0, 0.0], [2.0, 0.0]]), ground)
     v = vg @ gamma
     return v + v_inf[None, :]
@@ -303,9 +375,12 @@ def build_coupling_system(body, alpha_deg: float, *, height=None, height_referen
     CouplingSystem
         The inviscid data.
     """
+    check_wake_inputs(n_wake, wake_length)
+    check_flow_inputs(alpha_deg, height, pivot)
     chord_ref, x_ref, quarter = sv.resolve_reference(body, chord_ref, moment_ref)
     b = sv._as_numpy(body)
     layout = sv.panel_layout([b])
+    b = sv.close_sharp_edges([b], layout)[0]
     # x/c: projection on the chord line of the reference geometry (the same
     # leading edge and trailing edge as the reference chord and the moment
     # point). The origin is the reference leading edge, not the most
@@ -330,8 +405,15 @@ def build_coupling_system(body, alpha_deg: float, *, height=None, height_referen
         rhs = np.cos(a) * (-nodes[:, 1]) + np.sin(a) * nodes[:, 0]
         e_drag = v_inf.copy()
     e_lift = np.array([-e_drag[1], e_drag[0]])
-    A = sv.system_matrix(nodes, layout, ground=ground)
-    lu = scipy.linalg.lu_factor(A)
+    if ground:
+        A = sv.system_matrix(nodes, layout, ground=ground)
+        lu = scipy.linalg.lu_factor(A)
+        psi_body = None
+    else:
+        lu, psi_body = _free_air_matrices(nodes, layout)
+        # The solve can change the pivot indices temporarily. Only the two
+        # successive solves of this case may share the same pivot buffer.
+        lu = (lu[0], lu[1].copy())
     n = layout.n_nodes
     gamma_inv = scipy.linalg.lu_solve(lu, sv.full_rhs(rhs, layout))[:n]
     ps, pe = sv.panel_ends(nodes, layout)
@@ -340,7 +422,7 @@ def build_coupling_system(body, alpha_deg: float, *, height=None, height_referen
     lengths = wake_spacing(first, wake_length * chord_ref, n_wake)
     wake = _trace_wake(nodes, layout, gamma_inv, ground, v_inf, lengths)
     psi_src = np.concatenate([
-        sv.body_source_stream_matrix(nodes, layout, ground=ground),
+        sv.body_source_stream_matrix(nodes, layout, ground=ground) if psi_body is None else psi_body,
         sv.wake_source_stream_matrix(nodes, wake, ground=ground),
     ], -1)
     gamma_src = scipy.linalg.lu_solve(lu, sv.full_rhs(-psi_src, layout, columns=True))[:n]

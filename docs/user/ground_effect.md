@@ -8,7 +8,60 @@ print(res.CL, res.CDi, res.Cl, res.h_min_over_c)
 ```
 
 - The ground is flat and rigid. The method of images makes the velocity normal to the ground zero. The wake leaves the trailing edge parallel to the ground.
-- `height_ref` sets the definition of h: `"ref"` (the moment reference point), `"min"` (the lowest edge point), `"qc"` or `"te"` (the root quarter-chord or trailing-edge point of the main surface).
+- Read `res.totals` for the same integrated results as `res.solver_result.totals`. This read-only property gives `Cl` and `Cn` in body axes. The fields `res.Cl` and `res.Cn` use stability axes.
 - Contact with the ground raises `GroundStrikeError`. The lifting-line solvers raise `ValidityError` below h_min/c = 1. Both are subclasses of `ValueError`.
+- The validity check and the trust score divide the smallest clearance by the largest physical chord. The result stores this ratio in `h_min_over_c`. The ratio `h_over_c` uses the specified height and the reference chord. A change to the reference chord does not change the clearance limit.
 - `GroundEffectSweep` runs grids of heights, angles of attack and bank angles. It uses one chordwise mesh for all cases. `compute_stability_derivatives()` gives the pitch and height aerodynamic centres and the Irodov margin `(x_alpha - x_h)/c` (stable if larger than 0; R. D. Irodov 1970). The criterion applies when the moment reference point is the centre of gravity: give it as `ref_point`. The height derivatives are differences on the height grid: when the height step is more than 0.1 of the smallest clearance, the result has a warning in `warnings` (see `h_step_over_clearance`). For the margin of one flight state with a small step, use `height_derivatives`.
-- `vt.analyze(..., condition=vt.FlightCondition(..., h=...))` uses the same convention: h is the height of the moment reference point.
+
+## Sweep order
+
+Give `heights` [m] and `alphas_deg` [deg] in strictly increasing or strictly
+decreasing order. You can choose the direction of each axis independently.
+The sweep keeps the input order in the result grids and in `result_at`.
+The stability derivatives use differences between adjacent grid points.
+If either axis changes direction or repeats a value, the sweep raises
+`InputError` before it solves any case. A single value on either axis is
+valid. The order of the bank angles `phis_deg` [deg] is unrestricted.
+
+## Height and ground contact
+
+By default, `height_ref="ref"` sets the height `h` [m] of the moment
+reference point. Use `"min"` to set the smallest clearance. Use `"qc"` for
+the root quarter chord or `"te"` for the root trailing edge of the main
+surface. Ventorum selects the surface with the largest planform area
+projected onto the x-y plane, including its mirror copies. For `"qc"` and
+`"te"`, the height point moves with a root flap if it lies aft of the
+effective hinge.
+
+With `height_ref="te"`, a banked wingtip or a lower tail can still strike
+the ground at a positive `h`. Check `res.h_min` [m] for the smallest
+clearance. Setting `compute_strike_limit=False` skips only the search for
+the bank angle at first contact. A single analysis still raises
+`GroundStrikeError`. A sweep still refuses the affected case and sets
+`is_strike`.
+
+Both `analyze_ground_effect` and `GroundEffectSweep` raise `ValidityError`
+for `solver="panel3d"`. For the [3D panel method](how_to_panel3d.md), use
+`vt.analyze(wing, condition=vt.FlightCondition(h=h), solver="panel3d")`.
+Here `h` [m] is the height of the moment reference point.
+
+## Mesh selection and refused cases
+
+With `n_chord=None`, the vortex lattice selects its chordwise count from the
+smallest ground gap. A ground-effect sweep uses one count for all cases, set
+by the most demanding clearance. Angle-of-attack sweeps and the stability
+tools also keep a common chordwise mesh, so a mesh change does not enter a
+finite-difference derivative.
+
+Ground-strike and refused cases in a sweep have NaN coefficients and the
+flags `is_strike` or `refused`. The `errors` field explains each failure.
+`GroundStrikeError` and `ValidityError` are available in `ventorum.core.errors`.
+The bank strike search stops at `ventorum.ground_effect.solver.MAX_BANK_DEG`. If it finds
+no contact up to that limit, `strike_limit_found` is False; the reported limit
+is not a measured contact angle.
+
+For a thin lattice, thickness-induced suction and three-dimensional viscous
+flow are not resolved. Small gaps reduce trust. Use the
+[3D panel method](how_to_panel3d.md) to include section thickness, and read
+its separate convergence and validity notes. For the thin-wing bank
+derivative, `Cl_phi < 0` is restoring.

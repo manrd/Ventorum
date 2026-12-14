@@ -2,7 +2,7 @@
 
 ## Model
 
-Ventorum-3DP solves steady, incompressible, inviscid potential flow around arbitrary three-dimensional lifting configurations and non-lifting bodies. The solver uses a low-order boundary element formulation with flat quadrilateral and triangular panels carrying constant distributions of sources and doublets (Morino and Kuo, 1974; Hess and Smith, 1967; Katz and Plotkin, 2001). The formulation enforces an internal Dirichlet boundary condition of zero perturbation potential inside the closed body. The linear aerodynamic influence matrix is factorized once per configuration (once for all free-air conditions) by LU decomposition and solved for six fundamental unit onset flow states (three translation velocities and three angular rotation rates). In ground effect on the CPU with the Morino Kutta condition, the default ground solve (`panel_ground_solver="auto"`) factorizes only one anchor configuration per ground offset and solves the other configurations with GMRES, preconditioned by the anchor LU (see *Krylov solve in ground effect*). Flight conditions at arbitrary angles of attack, sideslip, and rotation rates follow by linear superposition. The method supports Morino and iterative non-linear pressure Kutta conditions, planar symmetry folding, ground effect via the method of images, near-field pressure integration, far-field Trefftz-plane induced drag calculation, grid convergence analysis, and multi-backend execution on CPU (NumPy, Numba) and CUDA GPU (NVIDIA Warp, PyTorch).
+Ventorum-3DP solves steady, incompressible, inviscid potential flow around arbitrary three-dimensional lifting configurations and non-lifting bodies. The solver uses a low-order boundary element formulation with flat quadrilateral and triangular panels carrying constant distributions of sources and doublets (Morino and Kuo, 1974; Hess and Smith, 1967; Katz and Plotkin, 2001). The formulation enforces an internal Dirichlet boundary condition of zero perturbation potential inside the closed body. The linear aerodynamic influence matrix is factorized once per configuration (once for all free-air conditions) by LU decomposition and solved for six fundamental unit onset flow states (three translation velocities and three angular rotation rates). In ground effect on the CPU with the Morino Kutta condition, the default ground solve (`panel_ground_solver="auto"`) factorizes only one anchor configuration per reference-point ground height and solves the other configurations with GMRES, preconditioned by the anchor LU (see *Krylov solve in ground effect*). Flight conditions at arbitrary angles of attack, sideslip, and rotation rates follow by linear superposition. The method supports Morino and iterative non-linear pressure Kutta conditions, planar symmetry folding, ground effect via the method of images, near-field pressure integration, far-field Trefftz-plane induced drag calculation, grid convergence analysis, and multi-backend execution on CPU (NumPy, Numba) and CUDA GPU (NVIDIA Warp, PyTorch).
 
 ## Influence kernels
 
@@ -184,6 +184,11 @@ The section planes are normal to the span, except the root section of a symmetri
 
 ### Deflected plain control surfaces
 
+The [section fit](panel3d.md#section-resampling) uses a square-root coordinate at a rounded nose
+(Heletkanycz, Coder and Thurman, 2025) and monotone cubic Hermite segments
+(Fritsch and Carlson, 1980). It keeps separate slopes at detected corners, including adjacent corners.
+The lattice mean line and the two-dimensional panel nodes use separate geometry paths.
+
 Plain control surfaces deflect the section geometry inside the specified span range using `ventorum.airfoil.flap.deflect_plain_flap`. Positive deflection rotates the trailing edge downward. Chordwise node distributions insert a node at the hinge line, preserving the geometric corner. Trailing-edge points rotate about the hinge line to floating-point roundoff.
 
 At a lateral spanwise boundary of the control surface that borders an undeflected part, the deflection changes linearly over a transition of 0.2 local chords centred on the boundary (default `control_edge="transition"`), so the surface stays continuous. With `control_edge="gap"`, and at a boundary between two deflected controls, the mesh inserts two spanwise stations at the same span station $y$, one deflected and one undeflected, and flat side panels close the gap between the two curves. The gap closure leaves a window of fluid between the two outlines near the trailing edge, and the flapped wing does not converge with spanwise refinement; the [controls page](panel3d_controls.md) gives the reasons. Neither closure models gap leakage flow.
@@ -227,6 +232,12 @@ The source strengths $\sigma_j$ are known directly from the surface geometry and
 
 Lifting surfaces shed flat vortex sheets from their trailing edges, one strip of panels per trailing-edge panel pair. The default wake length is 50 times the largest streamwise chord of the mesh (the largest x extent of a section). In free air the wake panels extend downstream along the body $+x$ axis, so the influence matrix does not change with the flight condition and one factorization serves a whole sweep. The free-air wake does not turn with the free stream, so the Trefftz plane is normal to the body $x$ axis. The far-field drag is then the induced force along the body $x$ axis, not along the free stream. Its relative difference to the drag of a wake along the free stream is of order $\sin^2 \alpha$ (an estimate, not a measured value: about 1 % of $C_{D_i}$ at $\alpha = 6$ deg and 7 % at 15 deg). The solver has no option for a free-stream wake in free air. In ground effect the wake follows the free stream, parallel to the ground: the matrix depends on the attitude in ground effect anyway, and no wake panel goes below the ground plane.
 
+The aircraft solver uses the physical span of the main surface to check
+the wake length, including the default. It uses the automatic span even
+if the user changes `b_ref`. Below two spans the result includes a trust
+note because the short wake can reduce lift and induced drag. Below
+half a span the solver refuses the case.
+
 1. Morino Kutta condition (`kutta="morino"`):
 The doublet strength of each wake strip $\mu_w$ equals the difference between upper and lower surface doublet strengths at the trailing edge:
 
@@ -246,10 +257,10 @@ This yields the linear system:
 \mathbf{A} \boldsymbol{\mu} = -\mathbf{B} \boldsymbol{\sigma}.
 ```
 
-The Morino condition is linear, so the solve has no Kutta iteration. The result fields of the Morino condition are therefore fixed: `kutta_converged` is always True and `kutta_iters` is 0. The panel solver takes `SolverResult.converged` from `kutta_converged`, so with the Morino condition `converged` True means only that the linear solve finished. The condition sets the doublet jump at the trailing edge, not the pressure jump. The pressure jump that remains is in `kutta_residual`: the largest $|\Delta C_p|$ between the upper and the lower trailing-edge panels (`result.details["panel_result"].kutta_residual`, also `result.residual_history[0]`). At a thick trailing edge it does not go to zero. Read it to judge the Kutta condition, and use the pressure Kutta condition below to remove it. The trust function gives a note with this information and no penalty (`ventorum.core.trust.morino_kutta_note`, inputs `kutta` and `kutta_residual` of `evaluate_aerodynamic_trust`).
+The Morino condition is linear, so the solve has no Kutta iteration. The result fields of the Morino condition are therefore fixed: `kutta_converged` is always True and `kutta_iters` is 0. The panel solver takes `SolverResult.converged` from `kutta_converged`, so with the Morino condition `converged` True means only that the linear solve finished. The condition sets the doublet jump at the trailing edge, not the pressure jump. The pressure jump that remains is in `kutta_residual`: the largest $|\Delta C_p|$ between the upper and the lower trailing-edge panels (`result.details["panel_result"].kutta_residual`, also `result.residual_history[0]`). At a thick trailing edge it does not go to zero. The trust function gives a note with this information and no penalty (`ventorum.core.trust.morino_kutta_note`, inputs `kutta` and `kutta_residual` of `evaluate_aerodynamic_trust`).
 
 2. Iterative pressure Kutta condition (`kutta="pressure"`):
-At thick trailing edges, the Morino condition can leave a residual pressure jump. The pressure Kutta option computes wake strip correction doublets $\delta_s$ to eliminate the trailing-edge pressure jump:
+The pressure Kutta option computes wake strip corrections $\delta_s$ [m$^2$/s] to give equal pressure for the edge-reconstructed trailing-edge velocity at a common edge.
 
 ```{math}
 R_s = C_{p, \text{upper}(s)} - C_{p, \text{lower}(s)} = 0.
@@ -274,6 +285,36 @@ J_{s, t} = \frac{2 \left(\mathbf{V}_{\text{upper}(s)} \cdot \mathbf{g}_{t, \text
 ```
 
 where $\mathbf{g}_{t}$ is the surface gradient of sensitivity $\mathbf{z}_t$ (one sparse product for all columns). The iteration uses line-search backtracking and converges when $\max |R_s| < 10^{-6}$ (at most 20 steps). When the Jacobian is singular to round-off (its smallest singular value is at most $n\,\epsilon$ times its largest, with $n$ corrections and $\epsilon$ the float64 machine epsilon; Golub and Van Loan 2013, section 5.4.1), the step is the least-squares solution, and the result counts these steps (`PressureKuttaResult.lstsq_steps`). A degenerate trailing-edge pair gives such a Jacobian. The solver does not use an exact zero pivot of the LU factorization as the test, because that depends on the rounding of the BLAS kernel. On a half mesh, a symmetric condition has one correction per right strip (it also applies to the mirror strip); an asymmetric condition (sideslip, roll or yaw rate) has one correction per strip of the full wake, with the sensitivities $\frac{1}{2}(\mathbf{z}^{\text{sym}}_t \pm \mathbf{z}^{\text{asym}}_t)$ from the symmetric and the antisymmetric factorizations. No new factorization is needed.
+
+At a common edge the velocities and sensitivity gradients include the
+{ref}`edge potential fit <pressure-closure-at-a-wing-tip>`. Ventorum
+extends the auxiliary potential of Bose (1994) to three dimensions. Its
+side selection uses the larger attainable pressure at Morino. Near a
+change of sign of the transverse speed, the Newton row uses the
+{ref}`positive speed root <choice-of-the-outflow-root>` and its
+derivative. The convergence test still uses the pressure jump. The
+viscous Newton system also differentiates the fit for the incidence
+corrections. Only the wake corrections have a direct jump term.
+
+If a pair has separate trailing-edge corners, both solvers use the
+ordinary panel gradients for all strips and all conditions on that mesh.
+This retains the solid-base option for comparisons. The pressure jump
+and its ordinary panel diagnostic then agree.
+
+Read `result.details["panel_result"].kutta_residual` for the maximum
+absolute edge pressure jump. The same object gives
+`kutta_panel_residual` from the ordinary panel gradients at the corrected
+doublets. The trust note reports this second jump. A closed root with
+reverse flow or stagnation retains its loads. Its `reverse_flow_strips`
+give the zero-based indices in the full wake. The trust rating drops one
+level, with UNRELIABLE as the lower limit.
+
+If pressure closure fails, a single condition raises
+`ValidityError`. In a batch of two or more conditions,
+`PanelSolver.solve_conditions` records the refusal in `kutta_error` at
+the original index. That entry has `kutta_converged=False` and NaN loads
+and distributions. The other conditions keep their own results. This
+rule applies only to pressure closure. Ground strikes still raise.
 
 ## Six unit-onset superposition
 
@@ -354,7 +395,7 @@ The image panel vertex order is reversed to keep an outward-pointing unit normal
 \mu' = +\mu, \qquad \sigma' = +\sigma.
 ```
 
-The image wake is the reflection of the wake. The wake follows the free stream in ground effect, so it stays parallel to the ground and keeps the height of the trailing edge. The influence matrix depends on the attitude and the height; the solver groups the conditions by configuration (ground normal, offset and wake direction) and factorizes once per group with the direct solve. With the default Krylov ground solve on the CPU, only the anchor group of each ground offset is factorized, and GMRES solves the other groups (see *Krylov solve in ground effect*). An explicit ground plane can replace `condition.h`. Geometry or wake on or below the ground raises `GroundStrikeError`.
+The image wake is the reflection of the wake. The wake follows the free stream in ground effect, so it stays parallel to the ground and keeps the height of the trailing edge. The influence matrix depends on the attitude and the height; the solver groups the conditions by configuration (ground normal, offset and wake direction) and factorizes once per group with the direct solve. With the default Krylov ground solve on the CPU, only the anchor group of each reference-point ground height is factorized, and GMRES solves the other groups (see *Krylov solve in ground effect*). An explicit ground plane can replace `condition.h`. Geometry or wake on or below the ground raises `GroundStrikeError`.
 
 The solver builds the wake of one attitude once and shares it between heights while that attitude is cached.
 
@@ -370,7 +411,7 @@ On the outer surface of a closed body with zero internal perturbation potential,
 \mathbf{v}_{\text{pert}, t} = -\nabla_s \mu.
 ```
 
-The surface gradient is a sparse linear operator built once per mesh. Around each corner node, the group of a panel is the set of panels that it reaches through edges that are not cut; wake shedding edges are cut, and so are sharp edges (in a mesh with panel kinds, the edges between the surface, tip, base and side panels, which meet at about 90 deg; in a mesh with one kind, folds above 45 deg, a method choice). The folds between surface panels stay connected, because a coarse leading edge can fold by more than 90 deg on a smooth surface. On an interior panel (all corner groups closed), the doublet values are reconstructed at the corner nodes with a least-squares linear fit in the node tangent plane (Blazek, 2015), which is exact for a field that is linear in that plane on any mesh (also at nodes with three panels, planform kinks and cosine end strips). A degenerate group (fit of rank below 3, or a weight larger than 2 in magnitude) keeps inverse distance weights (Shepard, 1968). The Green-Gauss theorem on the panel polygon (Blazek, 2015) then gives
+The surface gradient is a sparse linear operator built once per mesh. Around each corner node, the group of a panel is the set of panels that it reaches through edges that are not cut; wake shedding edges are cut, and so are sharp edges (in a mesh with panel kinds, the edges between the surface, tip, base and side panels, which meet at about 90 deg; in a mesh with one kind, folds above 45 deg, a method choice). The folds between surface panels stay connected, because a coarse leading edge can fold by more than 90 deg on a smooth surface. On an interior panel (all corner groups closed), the doublet values are reconstructed at the corner nodes with a least-squares linear fit in the node tangent plane (Blazek, 2015), which is exact for a field that is linear in that plane on any mesh (also at nodes with three panels, planform kinks and cosine end strips). Only a group with a fit of rank below 3 keeps inverse-distance weights (Shepard, 1968). The Green-Gauss theorem on the panel polygon (Blazek, 2015) then gives
 
 ```{math}
 \nabla_s \mu_i = \frac{1}{A_i} \sum_{e = (a, b)} \frac{\mu_a + \mu_b}{2} \, (\mathbf{p}_b - \mathbf{p}_a) \times \hat{\mathbf{n}}_i.
@@ -381,6 +422,28 @@ The node values smooth the doublet error of the thin triangle fans at the poles 
 ```{math}
 \Delta \mathbf{r}_{ij, t} = \Delta \mathbf{r}_{ij} - (\Delta \mathbf{r}_{ij} \cdot \hat{\mathbf{n}}_i) \hat{\mathbf{n}}_i, \qquad \Delta \mathbf{r}_{ij, t} \cdot \nabla_s \mu_i \approx \mu_j - \mu_i.
 ```
+
+At a wide swept root the corner fit can extrapolate across the nose.
+The [directional gradient](panel3d.md#directional-gradient-at-a-swept-root)
+enters the Green-Gauss operator with a weight that rises linearly from zero to one
+as the half-strip leading-edge offset increases from 0.7 to 0.9 mesh nose radii
+(a Ventorum choice from a comparison with a fine-mesh reference at each panel centre).
+It covers only complete interior stencils in the first three rows with root edge midpoints within one radius.
+The span derivative uses the opposite half and the next strip at the same chord index
+(B. Maskew, NASA CR-4023, 1987, section 3.4, equations 48 and 49).
+The chord derivative uses five panel values along the strip.
+It uses a least-squares quadratic, as in [P. A. Gorry (1991)](https://doi.org/10.1021/ac00005a031).
+The two unit medians give the basis for the tangent-plane gradient.
+The blend can slightly increase the error for an odd span field compared with the full directional fit.
+The solver warns when the offset exceeds five input nose radii. The warning is about the rows aft
+of rows 0 to 2, where large errors can remain.
+Use a narrower root strip, for example the default cosine span spacing.
+
+At each panel of a wake pair the solver divides both sides by the
+in-plane centroid distance $\lVert\Delta\mathbf{r}_{ij,t}\rVert$
+(Blazek, 2015, chapter 5). This gives the chordwise neighbour its
+directional weight even at a trailing-edge kink with long spanwise
+offsets. A zero offset contributes no direction.
 
 The minimum-norm solution stays in the panel plane; displacement directions below $10^{-5}$ of the largest are treated as round-off. The anchored fit keeps the trailing-edge pressure sensitive to each wake strip, which the pressure Kutta iteration needs.
 
@@ -410,7 +473,7 @@ The potential is steady in the body frame. Thus at a point fixed in the earth fr
 C_p = \frac{p - p_\infty}{\frac{1}{2} \rho V_\infty^2} = \frac{\|\mathbf{V}_k(\mathbf{x})\|^2 - \|\mathbf{V}_{\text{surf}}\|^2}{V_\infty^2}.
 ```
 
-Without rates $\|\mathbf{V}_k\| = V_\infty$ and the two forms are the same. The solver keeps the first form in that case, so results without rates do not change. The kinematic term $\|\mathbf{V}_k\|^2 / V_\infty^2 - 1$ does not depend on the doublets, so the pressure Kutta Jacobian does not change; the pressure Kutta sets the jump of the full $C_p$ above to zero. The Morino batch path, the single-condition path, the pressure Kutta and the viscous strip coupling use this $C_p$, on the CPU and on the GPU. In ground effect the same quasi-steady formula applies; the model does not include the change of height and attitude in time.
+Without rates $\|\mathbf{V}_k\| = V_\infty$ and the two forms are the same. The solver keeps the first form in that case, so results without rates do not change. The kinematic term $\|\mathbf{V}_k\|^2 / V_\infty^2 - 1$ does not depend on the doublets. The pressure Kutta Jacobian keeps its form. The pressure equation uses this full $C_p$ with the reconstructed edge velocity. The Morino batch path, the single-condition path, the pressure Kutta and the viscous strip coupling use this $C_p$, on the CPU and on the GPU. In ground effect the same quasi-steady formula applies; the model does not include the change of height and attitude in time.
 
 Check (`tests/test_panel3d_rotation_pressure.py`): a sphere of radius $a$ flies a circle with the pitch rate $q$ (or the yaw rate $r$) about its centre. In the earth frame the flow is the flow of a translating sphere whose velocity turns, so the only force is the added-mass force $-m_a\, d\mathbf{U}/dt$. Here $m_a = \frac{2}{3} \pi \rho a^3$ (half the displaced mass) and the centripetal acceleration is $\|d\mathbf{U}/dt\| = \Omega V_\infty$. With $S_{\text{ref}} = \pi a^2$ the coefficient of the force towards the centre of the turn is $-\frac{4}{3} a \Omega / V_\infty$. A 16 x 32 mesh gives this value to 2.1 %. The former formula $1 - \|\mathbf{V}_{\text{surf}}\|^2 / V_\infty^2$ gave about three times this value ($-4 a \Omega / V_\infty$).
 
@@ -446,7 +509,25 @@ C_m = +\frac{M_y}{q_\infty S_{\text{ref}} c_{\text{ref}}}, \qquad
 C_n = -\frac{M_z}{q_\infty S_{\text{ref}} b_{\text{ref}}}.
 ```
 
-Spanwise strips. The panels of each spanwise strip $j$ (width $w_j$ in the $y$-$z$ plane, chord $c_j$ at the strip mid span fraction, area $S_j$ from the mean of the edge chords) give the strip lift $L_j = \mathbf{F}_j \cdot \hat{\mathbf{l}}_{\text{wind}}$ [N]. The strip outputs are:
+Spanwise strips. Each strip $j$ has width $w_j$ [m] in the $y$-$z$ plane,
+chord $c_j$ [m] at its mid span fraction and area $S_j$ [m$^2$] from the
+mean of the edge chords. The unit span axis $\hat{\mathbf e}_j$ is the
+normalized cross product of the strip normal and chord direction. On
+an inclined strip the section lift direction is normal to the onset in
+the section plane (Katz and Plotkin, 2001).
+
+```{math}
+\hat{\mathbf l}_j =
+\frac{\mathbf U_{qc,j} \times \hat{\mathbf e}_j}
+     {\lVert \mathbf U_{qc,j} \times \hat{\mathbf e}_j \rVert}, \qquad
+L_j = \mathbf F_j \cdot \hat{\mathbf l}_j .
+```
+
+A purely spanwise onset gives zero section lift on an inclined strip.
+Strips whose span axis is +y retain the aircraft lift direction, also with body
+rates. The total lift uses the aircraft lift direction on all panels.
+The stall check uses the strip lift coefficient. For strip lift $L_j$
+[N] the solver reports the following quantities.
 
 ```{math}
 C_{l, j} = \frac{L_j}{q_j S_j}, \qquad
@@ -456,11 +537,44 @@ L'_j = \frac{L_j}{w_j}, \qquad
 C_{l, j}^{\infty} = \frac{2 \Gamma_j}{V_\infty c_j} = \frac{L'_j}{q_\infty c_j}.
 ```
 
-$\mathbf{U}_{qc, j}$ is the onset velocity (the free stream and the velocity of the body rates about the moment reference point, without the induced velocity) at the strip quarter-chord point, the leading edge of the strip at its mid span fraction plus $c_j / 4$ in $x$. This is the rule of the lattice strip $C_l$ (see the [rotation rates page](rotation_rates.md)). Without body rates $q_j = q_\infty$. $C_{l, j}$ is `Cl`, and the effective angle $\alpha_{L0} + C_{l, j} / a_0$ uses it. $C_{l, j}^{\infty}$ is `Cl_freestream`, with the same rule as the lattice strips: `Cl_freestream * q_inf * c` is $\rho_\infty V_\infty \Gamma_j$. It stays on $q_\infty$ also with body rates. The strip `Cm_section` is the strip pressure moment $M_{y, j}$ about the strip quarter-chord point over $q_j S_j c_j$, on the same local dynamic pressure as $C_{l, j}$ (the lattice section moment also uses the local onset). The strip `Cd_i` stays on $q_\infty$ also with body rates: it is a part of the total induced drag, which uses $q_\infty$. With body rates $C_{l, j} = C_{l, j}^{\infty} \, (V_\infty / \lVert \mathbf{U}_{qc, j} \rVert)^2 \, w_j c_j / S_j$. A yaw rate changes $\lVert \mathbf{U}_{qc} \rVert$ to first order in $r y / V_\infty$, so the two coefficients then differ by a relative amount of about $2 \lvert r y \rvert / V_\infty$ at the span station $y$. Without body rates $C_{l, j}$ and $C_{l, j}^{\infty}$ differ only by $S_j / (w_j c_j)$: they are equal when the chord at the strip mid span fraction is the mean of the edge chords (constant chord, or a linear taper with uniform spacing). With a taper and a cosine spacing the strip mid span fraction is not the middle of the strip, and the two differ slightly (most at the tip strip): on a taper 0.4 wing with cosine spacing and 16 strips per semi-span the difference is 0.36 % at the tip strip. The difference is kept on purpose: $C_{l, j}$ is the pressure lift of the real strip area $S_j$, and $C_{l, j}^{\infty}$ keeps the identity `Cl_freestream * q_inf * c` $= \rho_\infty V_\infty \Gamma_j$ of the lattice strips.
+$\mathbf{U}_{qc, j}$ is the onset velocity (the free stream and the velocity of the body rates about the moment reference point, without the induced velocity) at the strip quarter-chord point, the leading edge of the strip at its mid span fraction plus $c_j / 4$ in $x$. This is the rule of the lattice strip $C_l$ (see the [rotation rates page](rotation_rates.md)). Without body rates $q_j = q_\infty$. $C_{l, j}$ is `Cl`, and the effective angle $\alpha_{L0} + C_{l, j} / a_0$ uses it. $C_{l, j}^{\infty}$ is `Cl_freestream`, with the same rule as the lattice strips: `Cl_freestream * q_inf * c` is $\rho_\infty V_\infty \Gamma_j$. It stays on $q_\infty$ also with body rates. The strip `Cm_section` is $\mathbf M_{qc,j} \cdot \hat{\mathbf e}_j / (q_j S_j c_j)$. The pressure moment $\mathbf M_{qc,j}$ [N m] is about the strip quarter chord. The local dynamic pressure is the same as for $C_{l,j}$. The strip `Cd_i` stays on $q_\infty$ also with body rates: it is a part of the total induced drag, which uses $q_\infty$. With body rates $C_{l, j} = C_{l, j}^{\infty} \, (V_\infty / \lVert \mathbf{U}_{qc, j} \rVert)^2 \, w_j c_j / S_j$. A yaw rate changes $\lVert \mathbf{U}_{qc} \rVert$ to first order in $r y / V_\infty$, so the two coefficients then differ by a relative amount of about $2 \lvert r y \rvert / V_\infty$ at the span station $y$. Without body rates $C_{l, j}$ and $C_{l, j}^{\infty}$ differ only by $S_j / (w_j c_j)$: they are equal when the chord at the strip mid span fraction is the mean of the edge chords (constant chord, or a linear taper with uniform spacing). With a taper and a cosine spacing the strip mid span fraction is not the middle of the strip, and the two differ slightly (most at the tip strip): on a taper 0.4 wing with cosine spacing and 16 strips per semi-span the difference is 0.36 % at the tip strip. The difference is kept on purpose: $C_{l, j}$ is the pressure lift of the real strip area $S_j$, and $C_{l, j}^{\infty}$ keeps the identity `Cl_freestream * q_inf * c` $= \rho_\infty V_\infty \Gamma_j$ of the lattice strips.
+
+#### Yaw damping from pressure
+
+At zero sideslip, let $\hat r = r_s b_{\rm ref}/(2 V_\infty)$ be the
+stability yaw rate. A prime denotes a derivative with respect to $\hat r$
+at zero rates. Apply $p=-r_s\sin\alpha$ and $r=r_s\cos\alpha$ in body
+axes. This is the rotation from stability axes to body axes about the
+lateral axis through $\alpha$ (B. Etkin and L. D. Reid, *Dynamics of
+Flight: Stability and Control*, 1996, chapter 4, stability axes; section
+number: to be checked). The component of the local onset along the free
+stream changes by $-r_s y$, where $y$ is the lateral arm of the panel
+centroid [m].
+The pressure equation then gives
+
+$$
+C'_p=-\frac{4y}{b_{\rm ref}}
+     -\frac{2}{V_\infty^2}\mathbf V_{\rm surf}\cdot\mathbf V'_{\rm surf}.
+$$
+
+Use the area centroid for the moment arm [m]. Let $x_s$ increase aft
+along the free stream. With $\mathbf F'_i=-q_\infty A_i C'_{p,i}\hat{\mathbf n}_i$
+[N], the near-field derivative is
+
+$$
+C_{n_r}=\frac{\sum_i(y_i F'_{x_s,i}-x_{s,i}F'_{y,i})}
+                   {q_\infty S_{\rm ref} b_{\rm ref}}.
+$$
+
+This is the derivative of $C_n\cos\alpha-C_l\sin\alpha$.
+It includes the side force on the tip caps. The derivative of
+`Cn_trefftz` below measures the yawing moment of the wake drag alone.
+Do not add it to the pressure moment. The two estimates can differ,
+especially on a swept wing with a long arm for the side force.
 
 ### Trefftz-plane induced drag
 
-Far-field induced drag is computed in the Trefftz plane, normal to the wake direction (the body $x$ axis in free air, the free stream in ground effect), from the trailing vortex sheet circulation $\Gamma_s = \mu_{w, s}$. Each strip trailing edge is projected on the plane; its ends carry 2D point vortices $\pm \Gamma_s$, with $+\Gamma_s$ at the end with the larger projection on $\hat{\mathbf{n}}_w \times \hat{\mathbf{d}}$ (strip normal on the upper side, wake direction). The strip ends at one trace node (a shared mesh node, or coincident ends) are merged into one vortex with the net circulation jump, as the trailing legs of a vortex lattice, and each node has one core radius $r_{c, v} = 0.01 \, \min l_s$ from the shortest strip adjacent to the node. Two vortices with different cores at one node do not cancel: next to a narrow strip (a control-surface edge of the mesh builder) they give a false wash proportional to the full strip circulation. In ground effect the image vortices (reflected nodes, opposite circulation, taking the core radius of their source node) add their normal wash. The normal wash $w_{n, s}$ at the control-point span fraction $\mathbf{q}_s = \mathbf{p}_{l, s} + f_s (\mathbf{p}_{r, s} - \mathbf{p}_{l, s})$ of each segment of length $l_s$ (the span fraction of the control points of the vortex lattice from the spacing parameter, or $0.5$ when no spacing metadata is present; a method choice for consistency with the lattice Trefftz rule, with a measured spanwise order between 1 and 2, see the [3D panel method chapter](panel3d.md)) follows from the 2D Biot-Savart law with the squared distance $r^2 + r_{c, v}^2$ (see the [3D panel method chapter](panel3d.md) for the node rule):
+Far-field induced drag is computed in the Trefftz plane, normal to the wake direction (the body $x$ axis in free air, the free stream in ground effect), from the trailing vortex sheet circulation $\Gamma_s = \mu_{w, s}$. Each strip trailing edge is projected on the plane; its ends carry 2D point vortices $\pm \Gamma_s$, with $+\Gamma_s$ at the end with the larger projection on $\hat{\mathbf{n}}_w \times \hat{\mathbf{d}}$ (strip normal on the upper side, wake direction). The strip ends at one trace node (a shared mesh node, or coincident ends) are merged into one vortex with the net circulation jump, as the trailing legs of a vortex lattice, and each node has one core radius $r_{c, v} = 0.01 \, \min l_s$ from the shortest strip adjacent to the node. For this core, $l_s$ is the 3D length of the trailing-edge segment of strip $s$ before projection. Two vortices with different cores at one node do not cancel: next to a narrow strip (a control-surface edge of the mesh builder) they give a false wash proportional to the full strip circulation. In ground effect the image vortices (reflected nodes, opposite circulation, taking the core radius of their source node) add their normal wash. The normal wash $w_{n, s}$ at the control-point span fraction $\mathbf{q}_s = \mathbf{p}_{l, s} + f_s (\mathbf{p}_{r, s} - \mathbf{p}_{l, s})$ of each projected segment (the span fraction of the control points of the vortex lattice from the spacing parameter, or $0.5$ when no spacing metadata is present; a method choice for consistency with the lattice Trefftz rule, with a measured spanwise order between 1 and 2, see the [3D panel method chapter](panel3d.md)) follows from the 2D Biot-Savart law with the squared distance $r^2 + r_{c, v}^2$ (see the [3D panel method chapter](panel3d.md) for the node rule):
 
 ```{math}
 D_i = -\frac{1}{2} \rho_\infty \sum_{s=1}^{N_{\text{strips}}} \Gamma_s \, w_{n, s} \, l_s, \qquad
@@ -497,32 +611,35 @@ Checks of `CY_farfield` (`tests/test_panel3d_trefftz_side_force.py`): the value 
 
 Float32 floor. On the GPU in float32, the doublets of a full-mesh solve are not symmetric to rounding. A case that is 0 in exact arithmetic then gives about $10^{-8}$ in `Cn_trefftz` and $10^{-7}$ in `CY_farfield`. Example: the planar NACA 0006 wing of aspect ratio 8 at $\beta = \pm 5$ deg (full mesh; `Cn_trefftz` is 0 in exact arithmetic, see above) gives $8.1 \times 10^{-8}$ for both signs of $\beta$ on the 24 x 24 mesh in float32, and about $2 \times 10^{-15}$ in float64 on the CPU and the GPU. The automatic backend can select the float32 GPU for this mesh size. These values are far below the floors of the near/far trust rule.
 
-Trust. The 3D panel trust score applies the near-field and far-field lateral rule of the lattice (`ventorum.core.trust.near_far_lateral_warnings`, see [Forces and moments](forces_and_moments.md)): `CY` against `CY_farfield` in wind axes, and the near-field `Cn` in stability axes against `Cn_trefftz`, with the same floors. The viscous coupling compares the side force only, as the lattice coupling: the section profile drag of the two wing halves differs in sideslip and with a yaw rate and gives a real near-field yawing moment that the inviscid far field cannot contain. On the NACA 0006 wing of aspect ratio 8 (16 x 16 mesh, alpha 4 deg) the rule does not fire for the yaw rates $\hat r = 0.01$ and $0.05$, for sideslip up to 5 deg on the planar wing, and for sideslip 5 deg and a yaw rate on the wing with 10 deg dihedral. On the planar wing in sideslip the body-axis Trefftz plane gives `Cn_trefftz` = 0 (see above), and the near-field `Cn` grows with $\beta$: at 5 deg the difference is 0.95 times the Cn floor, and at 8 deg the Cn warning fires, as for the lattice with either wake alignment. At 10 deg the near-field side force of the thick wing (0.00102) is above the `CY` floor, so the `CY` warning fires instead; the thin lattice stays below that floor. In sideslip the warning text says that this difference is expected on a planar wing. With a roll rate the near-field and far-field `Cn` have opposite signs in both solvers, and the Cn warning fires for both. The numbers come from a study script (not in the repository) that runs `vt.analyze` on these cases; the tests check the cases that must not fire.
+Trust. The 3D panel trust score applies the near-field and far-field lateral rule of the lattice (`ventorum.core.trust.near_far_lateral_warnings`, see [Forces and moments](forces_and_moments.md)): `CY` against `CY_farfield` in wind axes, and the near-field `Cn` in stability axes against `Cn_trefftz`, with the same floors. The viscous coupling compares the side force only, as the lattice coupling: the section profile drag of the two wing halves differs in sideslip and with a yaw rate and gives a real near-field yawing moment that the inviscid far field cannot contain. On the NACA 0006 wing of aspect ratio 8 (16 x 16 mesh, alpha 4 deg) the rule does not fire for the yaw rates $\hat r = 0.01$ and $0.05$, for sideslip up to 5 deg on the planar wing, and for sideslip 5 deg and a yaw rate on the wing with 10 deg dihedral. On the planar wing in sideslip the body-axis Trefftz plane gives `Cn_trefftz` = 0 (see above), and the near-field `Cn` grows with $\beta$: at 5 deg the difference is 0.95 times the Cn floor, and at 8 deg the Cn warning fires, as for the lattice with either wake alignment. At 10 deg the near-field side force of the thick wing (0.00102) is above the `CY` floor, so the `CY` warning fires instead; the thin lattice stays below that floor. In sideslip the warning text says that this difference is expected on a planar wing. With a roll rate the near-field and far-field `Cn` have opposite signs in both solvers, and the Cn warning fires for both. The numbers come from a study script (not in the repository) that runs `vt.analyze` on these cases; the tests check the cases that must not fire. The study values were measured on 2026-11-11.
+
+The viscous-coupling trust statement above predates the correction that added profile-drag moments to the viscous panel result. It has not been measured again after that correction.
 
 ## Computational backends
 
 Ventorum-3DP supports three computational backends:
-- `"numpy"` (default): Reference vectorised kernel evaluations and SciPy LAPACK LU solves on CPU.
-- `"numba"`: JIT-compiled CPU kernels executing identical formulas with multithreaded loops and SciPy LU factorizations.
+- `"numpy"`: Reference vectorised kernel evaluations and the selected CPU LU solver.
+- `"numba"`: JIT-compiled CPU kernels executing identical formulas with multithreaded loops and the selected CPU LU solver.
 - `"gpu"`: GPU pipeline using NVIDIA Warp kernels for matrix assembly (one thread per panel-target pair) and PyTorch `torch.linalg.lu_factor` / `lu_solve` on the device. Unit onset solves are batched in a single call. Matrix assembly runs in float64; the matrices are kept, factorized and solved in the selected precision (float32 or float64). The gpu backend does no factorization on the CPU and keeps no copy of the matrices on the host. Before each configuration the solver estimates the device memory of its body, mirror and image matrices, systems and factors, and refuses a solve that does not fit (no silent fallback).
 
 Float64 residual of the float32 solve. On the float32 path the system matrix is rounded to float32 after the float64 assembly, so the LU solve gives the solution of a nearby system. After the unit solve of each system, the solver measures the solution against the float64 system: it runs the float64 doublet pair kernels of the assembly again (body and mirror, and the ground image pair), one block of target rows at a time, multiplies each block by the solution in float64 and releases it, then adds the float64 wake strips through the trailing-edge fold. So it accumulates $A_{64} x$ without storing $A_{64}$. The right-hand sides $b = -R$ are the float64 source sums of the assembly. The dispatch record gives $\lVert b_k - A_{64} x_k \rVert_2 / \lVert b_k \rVert_2$ for each unit onset $k$ (`float64_relative_residuals`). The relative residual bounds the normwise backward error of the solution (Higham, 2002, *Accuracy and Stability of Numerical Algorithms*, 2nd ed., SIAM, chapter 7). The cost is about one more pass of the doublet kernel per system (no source kernel and no factorization) and one float64 block of rows (at most 64 MiB) of device memory, which the memory estimate already holds for the float32 assembly. The float64 GPU path and the CPU backends do not compute it. When a value is above 1e-4 (`FLOAT32_RESIDUAL_WARNING`, the same limit in free air and in ground effect) or is not finite, the trust of the result gets a warning, with no penalty: the float32 solution is then the exact solution of a system that differs from the float64 system by more than that relative amount, and the loads can have a relative error of that order times the condition number. The measured values of normal cases are 2.6e-7 to 1.65e-5 (the largest in ground effect), so the limit is about six times the largest measured value.
 
-The solver family layer selects the backend with `panel_backend="auto"` as the lattice solvers do (`ventorum.gpu`: device setting, CPU worker threads, and `use_gpu` with the work of the dense systems and the thresholds of the vortex lattice); the precision on the GPU is the selected precision. On the CPU, "auto" runs the compiled Numba kernels (they agree with the numpy reference kernels to round-off), or the numpy reference kernels when Numba is not installed; the dispatch reason names the CPU kernels.
+The solver family layer selects the backend with `panel_backend="auto"` as the lattice solvers do (`ventorum.gpu`: device setting, CPU worker threads, and `use_gpu` with the work of the dense systems and the panel-specific cost rule); the precision on the GPU is the selected precision. On the CPU, "auto" runs the compiled Numba kernels (they agree with the numpy reference kernels to round-off), or the numpy reference kernels when Numba is not installed; the dispatch reason names the CPU kernels.
 
 ## Mesh convergence and Richardson extrapolation
 
 The module `ventorum.panel3d.convergence` estimates the mesh error of the base mesh (the mesh of the user, $n_s$ spanwise and $n_c$ chordwise panels) with a refinement in each direction separately:
 - Chordwise refinement: the chordwise count is multiplied by a constant ratio $r$ (default 1.5) over three or four levels at the base spanwise count. Spanwise refinement: the spanwise count is multiplied by $r$ at the base chordwise count. The base mesh is the first level of both sequences.
 - Reason. On a thick wing the chordwise error and the spanwise error of the lift have opposite signs (too little lift from the chordwise discretization, too much from the spanwise one). When both counts grow together, the two errors partly cancel, and the sequence is often not monotonic: a refinement in both directions at once gives no reliable order or Richardson value. Each direction alone has one sign of error, so its sequence is monotonic once that direction is in its asymptotic range.
-- For each direction, the three finest levels go to the layer-1 numerical error bar of Ventorum (`ventorum.core.error_bars.coefficient_error_bar`, Roache 1998; Celik et al. 2008). It classifies the convergence (monotonic, oscillatory, divergent, round-off, order not found), computes the observed order $p$ by the fixed-point iteration of Celik et al. for non-constant ratios, the Richardson value (Richardson and Gaunt 1927)
+- For each direction, Ventorum classifies the three finest levels with `ventorum.core.error_bars.coefficient_error_bar` (Roache 1998, Celik et al. 2008). For monotonic convergence, it estimates the observed order $p$. For unequal refinement ratios it uses the fixed-point iteration of Celik et al.
+- The Richardson value (Richardson and Gaunt 1927) uses the fine value $f_1$, the medium value $f_2$ and their refinement ratio $r_{21}$. The solver limits the order $p_{\text{used}}$ in this formula to $[0.5, 4.0]$.
 
 ```{math}
-f_{\text{extrap}} = \frac{r_{21}^{p} f_1 - f_2}{r_{21}^{p} - 1},
+f_{\text{extrap}} = \frac{r_{21}^{p_{\text{used}}} f_1 - f_2}{r_{21}^{p_{\text{used}}} - 1}.
 ```
 
-and the bar of the finest level with the safety factor $F_s$ (1.25 inside the asymptotic range $p \in [0.5, 4.0]$; 3.0 outside it).
-- The error estimate of the base mesh in one direction is $e = F_s \, |f_{\text{extrap}} - f_0|$ for a monotonic convergence, and $|f_1 - f_0|$ plus the bar of the finest level in the other states with a bar. A divergent direction gives no estimate.
+- The grid convergence index (GCI) uses the safety factor $F_s = 1.25$ in the asymptotic range $p \in [0.5, 2.0]$. Below this range, it uses $p_{\text{used}} = 0.5$ and $F_s = 3.0$. In both cases the base mesh error estimate in that direction is $e = F_s \, |f_{\text{extrap}} - f_0|$.
+- Above the formal order of 2, the Richardson value is diagnostic only. The fine mesh error bar has a half-width of 3 times the largest adjacent difference among the three levels. Add this half-width to $|f_1 - f_0|$ to estimate the base mesh error. At round-off, or when the order cannot be found, add the half-width of the fine mesh error bar of that state to $|f_1 - f_0|$ (see `ventorum.core.error_bars.coefficient_error_bar`). Oscillatory and divergent sequences give no estimate.
 - Separable error model. The error is modelled as the sum of a spanwise and a chordwise term,
 
 ```{math}
@@ -536,7 +653,7 @@ The chordwise Richardson value is then $R_c = f(n_{s,0}, \infty)$ and the spanwi
 ## Solver interface
 
 `PanelMethodSolver` connects Ventorum-3DP to the standard solver API (`solver="panel3d"`):
-- Inputs: `Aircraft`, `FlightCondition` (or sequences for sweeps), `SolverSettings`, and an optional `GroundPlane` (keyword `ground`) that replaces `condition.h`. The panel fields of `SolverSettings` are `panel_kutta`, `panel_backend`, `panel_ground_solver` (`"auto"` by default), `panel_wake_length`, `panel_chord_spacing` (cosine by default), `panel_estimate_mesh_error`, `panel_scale_root_thickness` (True by default; the root section of a symmetric surface with dihedral keeps its thickness normal to the local surface, see the panel solver theory page) and `panel_cache` (True by default; keeps the mesh and the factorized systems of the last solves); `n_chord` is the chordwise panel count per surface (40 when None).
+- Inputs: `Aircraft`, `FlightCondition` (or sequences for sweeps), `SolverSettings`, and an optional `GroundPlane` (keyword `ground`) that replaces `condition.h`. The panel fields of `SolverSettings` are `panel_kutta`, `panel_backend`, `panel_ground_solver` (`"auto"` by default), `panel_wake_length`, `panel_chord_spacing` (cosine by default), `panel_estimate_mesh_error`, `panel_scale_root_thickness` (True by default; the root section of a symmetric surface with dihedral keeps its thickness normal to the local surface, see the panel solver theory page) and `panel_cache` (True by default; keeps the mesh and the factorized systems of the last solves); `n_chord` is the chordwise panel count per surface (at least 2, 40 when None).
 - Outputs: `SolverResult` containing `totals` (`IntegratedResult`), `spanwise` (`SpanwiseResult` strip loads, each panel assigned to the lattice strip whose station planes enclose its centroid, or by the strip index of the mesh builder), surface `cp` distribution, panel options (`details["panel"]`), trust score, and execution `dispatch` records with the counted factorizations.
 
 ### Krylov solve in ground effect
@@ -544,14 +661,14 @@ The chordwise Richardson value is then $R_c = f(n_{s,0}, \infty)$ and the spanwi
 The default `"auto"` uses Krylov for CPU ground configurations with Morino Kutta and direct LU elsewhere.
 The Krylov option uses
 right-preconditioned GMRES for CPU float64 configurations with Morino
-Kutta. The first configuration at each ground offset is a direct anchor.
+Kutta. The first configuration at each reference-point ground height is a direct anchor.
 Later configurations use that anchor LU as the right preconditioner and
 its corresponding unit-onset solution as the initial guess. Each system
 matrix is still assembled. The solver checks the final residual of the
 original system against its relative tolerance. A restart length and an
 inner iteration cap bound the solve. If any onset fails, the whole
-configuration uses direct LU and becomes the new anchor for that offset.
-The solver keeps only the current anchor factors at each offset. It drops
+configuration uses direct LU and becomes the new anchor for that reference-point ground height.
+The solver keeps only the current anchor factors at each reference-point ground height. It drops
 finished work matrices and keeps unit solutions for cached configurations.
 Free air, GPU backends and pressure Kutta use direct LU.
 
@@ -580,13 +697,42 @@ page and equation numbers for right preconditioning: to be checked.
 
 ## Envelope
 
-- Pre-stall flight conditions at Mach below 0.3.
+- Use pre-stall conditions at a speed of Mach 0.3 or less. The panel method refuses a positive `FlightCondition.mach`. See the [compressibility envelope](compressibility.md#envelope).
 - Closed, watertight surface meshes without self-intersections.
 - In ground effect, ground clearance of the body and the wake above zero (ground strikes raise `GroundStrikeError`, a `ValueError`).
 - No wake sheet touches or crosses another closed surface: the wake is rigid and flat, so a surface directly behind another surface at the same height is refused with `ValidityError` (see the panel solver chapter, section *Wake Through Another Surface*). The solver keeps this refusal. A wake that ends at a body and continues from it (the wake model of B. Maskew, "Program VSAERO theory document", NASA CR-4023, 1987) is not modelled.
-- **Chordwise bias.** The low-order scheme (constant-strength source and doublet panels) at a trailing edge with a finite angle gives a lift that is low by about $(55 \text{ to } 85)/n_\text{chord}$ percent, for $t/c$ from 6 to 24 %. At the default `n_chord` of 40 the measured bias is -1.5 to -2.1 %. The 2D panel scheme of the same kind has the same error, so it is a property of the method, not a defect. Each 3D panel result gets a trust note with the bias range for its `n_chord` (no penalty). The Richardson extrapolation in `n_chord` estimates the error of a mesh: see [Run the 3D panel method](../user/how_to_panel3d.md), section *Estimate the chordwise error*.
+- **Chordwise bias.** The low-order scheme (constant-strength source and doublet panels) at a trailing edge with a finite angle gives a lift that is low by about $(55 \text{ to } 85)/n_\text{chord}$ percent, for $t/c$ from 6 to 24 %. At the default `n_chord` of 40 the rule gives a lift 1.4 to 2.1 % low. The 2D panel scheme of the same kind has the same error, so it is a property of the method, not a defect. Each 3D panel result gets a trust note with the bias range for its `n_chord` (no penalty). The Richardson extrapolation in `n_chord` estimates the error of a mesh: see [Run the 3D panel method](../user/how_to_panel3d.md), section *Estimate the chordwise error*.
 - **Roll-rate side force.** The flat tip cap has one panel across the thickness and a chordwise-only surface gradient, so a planar wing gets $C_{Y_p} = 0$ by construction of the cap model, not by the physics (see [Body rates](rotation_rates.md), section *Envelope*).
-- **Coarse-mesh leading-edge speed.** The least-squares node values of the surface gradient (see *Tangential velocity and pressure coefficient*) are exact for a field that is linear in the node tangent plane. At the leading edge of a coarse cosine chord the doublet strength is strongly curved across the nose, and the node value on the leading-edge fold is too low for it. The first upper panel row (chord index 0) is then too slow. On the AR 8 rectangular NACA 0012 wing of the yaw-rate test (16 spanwise panels per semi-span, alpha 4 deg), the median speed error of that row against a 48-panel chord (interpolated at the same $x$ on the same station) is -9.6 % with 16 chordwise panels (-9.2 % at $y = 0.2$ m), -6.3 % with 24 and -1.1 % with 32. The error falls with chord refinement; span refinement alone does not remove it. Rows 1 and 2 are good. The error acts on the leading-edge suction, so it moves the near-field values of the axial pressure force on coarse wings, most of all the near-field yaw damping. The stability $C_{n_r}$ is -0.002537 on the 16 x 16 mesh against -0.001702 for the vortex lattice (a known limit, marked `xfail` in `tests/test_panel3d_rotation_pressure.py`). With chord refinement it moves towards about -0.0019 to -0.0020: -0.002277 on 24 x 24, -0.002164 on 32 x 32 and -0.002234 on 16 x 32. The far-field value from `Cn_trefftz` does not use the surface gradient: -0.001777 on 16 x 16, -0.001815 on 24 x 24 and -0.001836 on 32 x 32. Use the far-field $C_{n_r}$ on coarse meshes, or refine the chord. Source of the numbers: the row speeds come from `test_coarse_leading_edge_row_speed_converges_with_the_chord` in `tests/test_panel3d_rotation_pressure.py`; the derivatives come from central differences of `vt.analyze` in the stability yaw rate (the method of the yaw-rate tests in that file) on the listed meshes.
+- **Coarse-mesh leading-edge speed.** The least-squares node values of the surface gradient (see *Tangential velocity and pressure coefficient*) are exact for a field that is linear in the node tangent plane. At the leading edge of a coarse cosine chord the doublet strength is strongly curved across the nose, and the node value on the leading-edge fold is too low for it. The first upper panel row (chord index 0) is then too slow. On the AR 8 rectangular NACA 0012 wing of the yaw-rate test (16 spanwise panels per semi-span, alpha 4 deg), the median speed error of that row against a 48-panel chord (interpolated at the same $x$ on the same station) is -9.6 % with 16 chordwise panels (-9.2 % at $y = 0.2$ m), -6.3 % with 24 and -1.1 % with 32. The error falls with chord refinement; span refinement alone does not remove it. Rows 1 and 2 are good. The error acts on the leading-edge suction, so it moves the near-field values of the axial pressure force on coarse wings, most of all the near-field yaw damping.
+
+  :::{include} ../_measured.inc
+  :start-after: <!-- yaw-damping:start -->
+  :end-before: <!-- yaw-damping:end -->
+  :::
+
+  To isolate the effect of the node values, keep the solved doublets
+  fixed and change only the gradient operator. The pressure moment of
+  each panel row then shows which rows give the change in $C_{n_r}$
+  between the inverse-distance and least-squares fits. The node values
+  can change the base velocity and its rate derivative. With fixed
+  doublets, the kinematic term and the wake strengths do not change.
+  To compare two cosine meshes,
+  sum the pressure moments over the same chord interval on both sides
+  of the nose. The first row covers a smaller interval on the finer mesh.
+
+  Use the far-field derivative for the wake drag on coarse meshes.
+  For the pressure derivative, refine the chord and the span. Both the
+  coarse chord and the spanwise resolution contribute to the difference
+  from the lattice. With 16 spanwise panels per semi-span, chord
+  refinement alone levels off near the lattice tolerance.
+  The test `test_lateral_rate_derivatives_converge_with_the_chord` checks
+  the chordwise trend on rectangular and swept tapered wings. On the
+  rectangular wing it also refines the span and the chord together. It
+  checks that the difference from the lattice decreases on each step,
+  and that the finest of these meshes agrees with the lattice at the
+  original tolerance.
+  The row speeds come from `test_coarse_leading_edge_row_speed_converges_with_the_chord` in `tests/test_panel3d_rotation_pressure.py`. The script `validation/document_numbers.py` computes the derivatives with the central differences of the yaw-rate tests.
+
 - **Dihedral breaks.** At a dihedral break inside a surface (a gull wing), the peak of the strip lift at the break grows as the mesh is refined, so the strip loads next to the break are not converged. A break above `ventorum.core.trust.DIHEDRAL_BREAK_NOTE_DEG` (5 deg) gives a trust note (no penalty). Use the integrated loads.
 
 ## Implementation
@@ -629,6 +775,7 @@ The 3D panel method implementation is also verified by tests in the test suite:
 ## References
 
 - J. D. Anderson, *Fundamentals of Aerodynamics*, 5th ed., McGraw-Hill, New York, 2011.
+- B. Etkin and L. D. Reid, *Dynamics of Flight: Stability and Control*, 3rd ed., Wiley, New York, 1996, chapter 4.
 - I. B. Celik, U. Ghia, P. J. Roache, C. J. Freitas, H. Coleman and P. E. Raad, "Procedure for Estimation and Reporting of Uncertainty Due to Discretization in CFD Applications", *Journal of Fluids Engineering*, Vol. 130, No. 7, 078001, 2008.
 - M. Drela, *Flight Vehicle Aerodynamics*, MIT Press, Cambridge, MA, 2014.
 - J. Blazek, *Computational Fluid Dynamics: Principles and Applications*, 3rd ed., Butterworth-Heinemann, Oxford, 2015, chapter 5.
@@ -648,3 +795,631 @@ The 3D panel method implementation is also verified by tests in the test suite:
 - A. van Oosterom and J. Strackee, "The Solid Angle of a Plane Triangle", *IEEE Transactions on Biomedical Engineering*, Vol. BME-30, No. 2, 1983, pp. 125-126.
 - E. Trefftz, "Prandtlsche Tragflaechen- und Propeller-Theorie", *Zeitschrift fuer angewandte Mathematik und Mechanik*, Vol. 1, 1921.
 - C. Wieselsberger, "Wing Resistance Near the Ground", NACA TM-77, 1922; translated from *Zeitschrift fuer Flugtechnik und Motorluftschiffahrt*, Vol. 12, No. 10, 1921.
+
+## Time march in free air or over flat ground
+
+The public time functions select this method with
+`SolverSettings(solver_type="panel3d")`. The CPU stepper in
+`ventorum.panel3d.unsteady` and the CUDA stepper in
+`ventorum.gpu.panel_march` use fixed panel
+indices. The body can carry moving plain controls. The method follows
+L. Morino and C. C. Kuo (1974), L. Morino,
+L. T. Chen and E. O. Suciu (1975), and L. Morino and M. Gennaretti (1992).
+For time stepping and unsteady pressure, see J. Katz and B. Maskew (1988)
+and J. Katz and A. Plotkin (2001, chapter 13).
+
+### Body system and wake
+
+Let $R$ rotate body geometry axes into the mean flight frame. Translation
+inputs use the mean wind axes in free air. Over ground, the vertical
+axis follows the ground normal. The lateral axis follows its cross
+product with the mean stream. The 3-2-1 angles and angle rates use the
+convention of the [lattice time march](unsteady_time_domain.md).
+In body axes the onset velocity at displacement $\mathbf r$ [m] from the
+moving reference point is
+
+$$
+\mathbf V_k = R^T(\mathbf V_0+\mathbf v_g-\mathbf v_{\rm ref})
+              - (R^T\boldsymbol\omega)\times\mathbf r,\qquad
+\sigma=-\mathbf V_k\cdot\hat{\mathbf n}.
+$$
+
+The velocities and source strength $\sigma$ are in m/s. The angular
+velocity $\boldsymbol\omega$ is in rad/s. The stepper treats a uniform
+gust as the opposite rigid translation in the onset. It omits the
+background pressure gradient and thus the Froude-Krylov force, also
+on a thick body. In free air the gust convects the wake with the same
+relative displacement as that translation. Over ground a vertical
+gust does not change the height of the body or the wake.
+
+With fixed controls, the real body doublet matrix $C$, source operator
+$B$ and surface gradient are fixed. For rigid motion and uniform gusts the solver
+assembles the six columns of $-B\sigma$ for unit translations and
+rates once. In free air it factors $C$ once. Let $E$ take the upper
+minus lower doublet jump at each trailing edge. Let $D$ contain the
+influences of the attached wake row. With $b$ equal to the source
+right-hand side minus the potential of the older rows, the Morino
+condition gives
+
+$$
+(C + DE)\mu=b,\quad y=C^{-1}b,\quad Z=C^{-1}D,\quad
+(I+EZ)g=Ey,\quad \mu=y-Zg .
+$$
+
+This is the Woodbury identity. The small system has one unknown per
+strip. The new row carries $g=E\mu$ [m$^2$/s] at the current time.
+Each older row keeps its strength at release. A body without a
+trailing edge needs only the solve for $y$.
+
+Let $\mathbf e_n$ be a trailing-edge point [m] and let
+$\mathbf a_n$ be the wake displacement [m] over the last step.
+The attached row ends at the shed line
+
+$$
+\mathbf s_n = \mathbf e_n +
+f(\mathbf e_{n-1}+\mathbf a_n-\mathbf e_n),\qquad f=0.25 .
+$$
+
+For a fixed wing in a uniform stream the length is $V_\infty\Delta t/4$.
+This places the shed vorticity in the range given by Katz and Plotkin
+(2001, chapter 13). The same fraction sets the lattice closure when
+the last panel length equals the wake step. The row between
+$\mathbf s_n$ and $\mathbf s_{n-1}+\mathbf a_n$ carries $g_{n-1}$.
+Thus the change in circulation lies on the current shed line. Each
+older row moves with the free stream and the local gust. In free air,
+body alignment uses the same mean speed along the mean body $x$ axis.
+For a uniform gust, the stepper
+integrates the added displacement with Simpson's rule.
+There is no wake roll-up. The solver uses the steady flat-panel projection
+for each wake quadrilateral. Use motions for which the wake stays clear
+of the body. The steady starting sheet has a crossing check. The moving
+sheet has no general crossing check.
+
+An impulsive start has no wake at the first sample. The next sample
+has only the attached row. A steady start uses one panel per strip
+with the steady solver's wake length [m]. It follows the body axis
+in free air and the stream parallel to the ground over a plane. The stepper solves
+the mean condition without motion or gust. If a disturbance starts
+at time zero, this steady solution supplies the previous sample. The
+gust is zero before time zero, including at the preceding half step.
+While the wing stays at rest and convection is along that sheet, the
+stepper keeps the finite sheet compressed. This keeps its downstream
+end at the steady cut. At release the part aft of the initial shed line
+moves as one row. The initial shed line lies at most as far aft as the
+steady cut. In free air at nonzero incidence or sideslip, free-stream convection
+moves the initial sheet away from the body axis. The loads can then
+change even on a fixed wing. Use body alignment for a steady comparison.
+
+### Spatial gusts and wind shear
+
+The field uses the [lattice gust convention](unsteady_time_domain.md).
+It receives points in mean geometry axes [m] and time [s]. It returns
+one velocity vector [m/s] per point. The stepper binds the mean flow
+and plane to a gust object without changing the original object.
+It samples the gust at the moving pivot for the load report. At each
+body collocation point $\mathbf x_i$ the field gives a separate onset
+and source increment
+
+$$
+\sigma_{g,i}=-\hat{\mathbf n}_i\cdot R^T\mathbf v_g(\mathbf x_i,t).
+$$
+
+These increments need not lie in the span of the six unit sources.
+For a field the stepper retains $B$ and applies it to the total source
+vector. The local onset also enters both speeds in the pressure equation.
+A rotational shear is a prescribed velocity field. The method does
+not solve for the evolution of the vorticity in that shear.
+
+The stepper advances the previous trailing edge, the previous shed
+line and all older wake corners with the lattice march's fourth-order
+Runge-Kutta rule. Each stage samples the field at its own positions
+and time. The quarter-step construction above then uses the advected
+edge. In ground effect only the component of the gust parallel to the
+ground moves those points. The body receives the complete prescribed
+gust. The solver images the perturbation flow. A prescribed gust with
+a normal velocity at the plane can violate the ground boundary condition.
+Because the normal gust component does not move the wake over ground,
+a ground run does not approach the free-air run with the same gust
+as the height increases: the two wakes differ by the time integral of
+the normal gust velocity. This difference is second order in the
+ratio of gust speed to flight speed.
+
+### Moving ground images and symmetry
+
+Supply the fixed ground plane in mean geometry axes, as in the lattice
+stepper. Let the plane satisfy $\mathbf k\cdot\mathbf x=o$ with unit
+normal $\mathbf k$. Let $\mathbf p$ be the mean pivot and $\mathbf a$
+its displacement [m]. The plane in body axes has
+
+$$
+\mathbf k_b=R^T\mathbf k,\qquad
+o_b=o-\mathbf k\cdot(\mathbf p+\mathbf a)+\mathbf k_b\cdot\mathbf p .
+$$
+
+The stepper checks all body nodes before it samples a gust or changes
+the wake. Contact or penetration raises `GroundStrikeError`. Convection
+is parallel to the ground. The new shed line lies between the current
+edge and the advected old edge, so it also stays above the plane.
+
+Reflect each body panel and each wake panel in this plane. Reverse
+the corner order to keep the outward normal. The image has the same
+strength as the real panel (Katz and Plotkin, 2001, chapter 13).
+For each new relative pose the stepper assembles the image operators.
+The CPU factors $C+C_{\rm img}$ by direct LU. The CUDA solver can
+reuse an earlier factorization. Both use the source term
+$-(B+B_{\rm img})\sigma$ and subtracts both the real and image
+potentials of every shed row. The Woodbury solve uses $D+D_{\rm img}$
+for the attached row. Motion parallel to the plane leaves the body
+factors valid. The wake can still change.
+
+The private builder accepts a declaration of longitudinal motion
+because it receives future poses one at a time. For a symmetric
+aircraft, centred pivot, symmetric flow and symmetric controls, it
+can then fold the left body and wake onto the right half. The fold
+includes their ground images. The stepper checks gust symmetry on
+both sides at each sample. Lateral motion, roll, yaw and asymmetric
+gusts require a full mesh. The surface gradient uses the reconstructed
+doublets across the root. Pressure integration and strip lift cover
+both halves.
+
+### Pressure and loads
+
+The external perturbation potential is $-\mu$. The chain rule along a
+moving body point gives the pressure coefficient
+
+$$
+C_p=\frac{\|\mathbf V_k\|^2-\|\mathbf V_{\rm surf}\|^2+2\dot\mu}
+          {V_\infty^2}.
+$$
+
+Here $\mathbf V_{\rm surf}$ [m/s] is the tangential onset minus the
+surface gradient of $\mu$. The derivative follows the same panel.
+With no previous sample the derivative is zero. With one previous
+sample the stepper uses a backward difference. This includes a
+disturbance at time zero after a steady start. Later samples use
+$(3\mu_n-4\mu_{n-1}+\mu_{n-2})/(2\Delta t)$ [m$^2$/s$^2$].
+
+The pressure force acts at each panel's area centroid. The stepper
+rotates the net force [N] and moment [N m] about the moving reference
+point into the mean flight frame. It projects forces on the mean wind
+axes and moments on the mean body axes. Drag comes from pressure
+integration. The steady Trefftz construction does not include the
+energy of the shed spanwise vorticity.
+
+### Unsteady pressure Kutta condition
+
+The default `panel_kutta="morino"` gives the linear wake jump above.
+With `panel_kutta="pressure"`, the solver uses the iterative pressure
+condition of S. A. Kinnas and C. Y. Hsin (1992) at every sample. The
+attached row carries $g=E\mu+\delta$ [m$^2$/s]. Each older row keeps
+its corrected strength. With the same body and image factors as in the
+Morino solve, the response to the corrections is
+
+$$
+H=-(C+DE)^{-1}D=-Z(I+EZ)^{-1},\qquad
+\mu=\mu_{\rm Morino}+H\delta .
+$$
+
+Before the first row of an impulsive start, $D=0$. The body doublets
+then have zero sensitivity. The direct correction in the edge fit
+still acts on the velocity. The march stores no wake row at that sample.
+For a compressed steady sheet at rest the time derivative is zero.
+If motion starts at time zero, the corrected steady sheet supplies
+the previous doublets and the strength of the first material row.
+
+At a common edge use the {ref}`edge potential of N. Bose (1994) <pressure-closure-at-a-wing-tip>`
+with the same three-dimensional fit as in the steady solver. Choose
+the side with the higher attainable pressure at Morino. Include the
+current backward difference in that pressure. For a grid that slides
+over the material, let $\mathbf d=\mathbf w-\mathbf u$ [m/s] as in
+the control model below. Subtract $\mathbf d$ from both velocities in
+the pressure equation to include the grid correction when selecting
+the side. Keep the side fixed during Newton iteration.
+
+Let $\mathbf g_{it}$ [1/m] be the fitted gradient of column $t$ of
+$H$. The fit includes the direct derivative of the edge correction.
+The rate on a moving panel has derivative
+$aH_{it}-\mathbf d_i\cdot\mathbf g_{it}$ [1/s]. The coefficient $a$
+is zero without history, $1/\Delta t$ with one previous sample and
+$3/(2\Delta t)$ with two. For a rigid panel $\mathbf d=0$. With
+$[f]_s=f_{u(s)}-f_{l(s)}$, the jump and its Jacobian are
+
+$$
+R_s=[C_p]_s,\qquad
+J_{st}=\frac{2}{V_\infty^2}
+\left[(\mathbf V_{\rm surf}-\mathbf d)\cdot\mathbf g_t+aH_t\right]_s .
+$$
+
+Newton starts at zero correction. The {ref}`outflow root and line search <choice-of-the-outflow-root>`
+use the full unsteady jump. The test is $\max_s |R_s|<10^{-6}$.
+The final surface pressures and integrated loads use the fitted
+velocity. A failed step keeps the last iterate and adds a trust note.
+The trust score then gets the non-convergence penalty of the steady
+solver.
+Only accepted samples enter the diagnostics. A free-flight retry
+restores the corrected wake strength and both doublet histories.
+
+`tests/test_panel3d_unsteady_kutta.py` checks the Jacobian by central
+differences, compares a held sheet with the steady solver and checks
+the pressure jump on NACA 0012 and 0018 wings in pitch and heave.
+
+### Sealed moving controls
+
+The private aircraft builder takes the names of the controls that can
+move. The aircraft deflections give the trim angles [rad]. Each sample
+can supply an absolute angle [rad] and an angular rate [rad/s] for
+each name. The defaults are the trim angle and zero rate. Controls
+with the same name keep their own hinge lines. A command at time zero
+after a steady start releases the wake from the trim trailing edge.
+
+The rig uses the [steady plain flap](panel3d_controls.md) with the hinge
+at mid thickness (H. Glauert, 1927). Positive deflection lowers the
+trailing edge on a horizontal wing. A linear spanwise ramp seals each
+side edge over 0.2 local chords, subject to the steady limits on the
+available span. The ramp is a Ventorum approximation. It has no slot
+or separate side face. The flat caps close the tips.
+
+The steady builder normally omits neutral controls. On a private copy,
+the rig uses the smallest positive normal float64 angle at zero to
+retain the hinge station and both ends of every ramp. The resulting
+rotation is below mesh precision. The rig takes only the new node
+coordinates from subsequent steady meshes. It checks the panel and
+wake connectivity before it accepts a pose. The same panel index then
+identifies all samples for the backward difference, even across zero.
+
+At station $j$, let $\mathbf H_j$ [m] be the midpoint of the two neutral
+hinge nodes. The steady mesh rotates the trailing edge exactly. Its turn
+from neutral to a known positive angle gives a signed unit axis
+$\mathbf a_j$ and the local fraction $f_j$ of the command. This includes
+the ramp and the sign on the left wing. On the aft side of the hinge,
+the material velocity relative to the rigid body is
+
+$$
+\mathbf u_j=f_j\dot\delta\,\mathbf a_j\times(\mathbf x_j-\mathbf H_j).
+$$
+
+Use zero on the fixed side. Average the velocities at the distinct
+corners of a panel to obtain $\mathbf u$ [m/s]. This gives the hinge
+velocity at the collocation point for a rigid turn. It also interpolates
+the two station velocities across a transition.
+
+The steady section construction resamples the rotated outline. Thus the
+grid can slide over the material, especially at the hinge, the ramps
+and the closing panels. Let $\mathbf w$ [m/s] be the derivative of the
+collocation point in body axes. For each moving hinge, differentiate
+the corner positions with respect to its angle. Multiply by the rate,
+sum over hinges and average over the distinct corners. The centred
+difference uses an angular step of $\epsilon^{1/3}$ rad for float64
+machine precision $\epsilon$. This balances the second-order truncation
+error and the round-off error of the subtraction. At a travel limit
+use the second-order inward difference. This calculation needs no
+future sample and no additional flow solve.
+
+The resampled panels do not turn exactly as a rigid flap, mainly at
+the hinge notch. There the normal parts of $\mathbf w$ and the rigid
+hinge velocity differ by a few percent of the trailing-edge speed.
+Thus replace the normal part of the hinge velocity with that of the
+grid,
+
+$$
+\mathbf u\leftarrow\mathbf u+\mathbf n\,[(\mathbf w-\mathbf u)\cdot\mathbf n].
+$$
+
+The sources then match the normal velocity of the discrete moving
+surface. The tangential part of $\mathbf u$ stays the hinge velocity.
+Subtract $\mathbf u$ from the rigid onset to get $\mathbf V_k$ for the
+source strength and the two speeds in the pressure equation.
+
+The stepper does not calculate the rates from the commanded angles.
+The caller supplies rates that agree with the angle history. An angle
+change with a zero rate moves the surface without hinge velocity.
+
+The derivative along the grid is $\dot\mu_g$ [m$^2$/s$^2$]. Apply the
+chain rule to the external potential $-\mu$ (Morino and Gennaretti,
+1992, Katz and Plotkin, 2001). The pressure becomes
+
+$$
+C_p=\frac{\|\mathbf V_k\|^2-\|\mathbf V_{\rm surf}\|^2+
+  2\left[\dot\mu_g-(\mathbf w-\mathbf u)\cdot\nabla_s\mu\right]}
+  {V_\infty^2}.
+$$
+
+After the replacement $\mathbf w-\mathbf u$ is tangential. The correction
+vanishes where the grid follows the material. Use the collocation point
+for this derivative and the area centroid for the moment arm.
+
+The hinge rates require the full source operator $B$. For a change in
+angle, recompute the rows of $B$ and $C$ for panels with moved corners.
+Recompute their columns in the remaining rows. A symmetric full mesh
+can reuse real body entries under simultaneous reflection of target
+and source. The two sides still have independent unknowns. At a fixed
+ground plane in body axes, update the same blocks of the image matrices.
+If the plane also changes, rebuild the image matrices. The CPU factors
+the new system by direct LU. A change of rate alone leaves the factors valid.
+
+Update the sparse gradient rows of moved panels and their corner
+neighbours. Include the surrounding panels in each fit. Retain the
+complete root section for a swept nose stencil. The attached wake row
+follows the moved trailing edge. Rows already shed retain their own
+geometry and strength as they convect.
+
+Use separate control edges and $|\delta|\leq 30$ deg. Adjacent active
+controls and opposite deflections at a common root would need a gap
+closure whose triangle count can change. The moving rig refuses these
+cases. It also refuses two active controls on a surface if their
+facing transitions overlap, that is if the gap in span parameter is
+less than the sum of the two half transition widths. The steady builder
+shortens overlapping transitions to the gap, and a small gap gives
+sliver panels and incorrect loads. A declared antisymmetric control
+needs a full mesh even at neutral. The local rotation assumes a fixed section plane. The checks
+do not cover a fold guard that changes this plane during motion.
+The method assumes attached inviscid flow and a prescribed
+wake. The geometry range does not establish accuracy at large angles.
+
+### CUDA panel march
+
+The host prepares the mesh, control geometry and motion. The CUDA
+solver keeps the wake, source and doublet operators, sparse surface
+gradient and doublet histories on the device. It projects each shed
+quadrilateral onto its panel plane. It applies the solid angle of
+A. van Oosterom and J. Strackee (1983) and the same far expansion as
+the steady solver. It sums the potentials in blocks. Reflection of the
+target gives the image contribution without a second wake. Only the
+attached row needs a matrix of wake influences.
+
+The solver advances the wake with the same Runge-Kutta stages as the
+CPU. It evaluates the sharp front and the cosine pulse on the device
+at the wake nodes. Python gust functions receive host arrays. Their
+velocities return to the device for the integration. The solver computes
+the time difference, pressure, forces and moments on the device. The
+flight equations receive the integrated loads. A request for strengths
+also returns the final surface fields and wake. A device release during
+a march saves the state on the host until the next use.
+
+The Woodbury update (M. A. Woodbury, 1950) uses the current attached
+row at every step. When the body or its image changes, the solver
+uses the previous body LU and the new row as a right preconditioner
+for GMRES (Y. Saad and M. H. Schultz, 1986). It checks the true
+residual. If the iteration fails, it factors the current body system
+and repeats the direct solve.
+
+For pressure Kutta the device solves for the source column and the
+columns of $-D$ with the same factors. The host receives the rows of
+the edge gradient stencil and solves the small Newton system. The
+device applies the corrections to the body doublets, the surface
+gradient and the new wake row. The residual check includes each
+sensitivity column with its own right-hand side norm.
+
+The automatic device estimate counts one body configuration for rigid
+motion in free air. It allows one per sample for a moving control or
+ground images. If the device memory check fails, automatic selection
+uses the CPU in float64 and records the reason. An explicit GPU request
+retains the memory refusal. Both histories of an indicial difference
+use the same device.
+
+For a float32 LU, iterative refinement follows N. J. Higham
+(*Accuracy and Stability of Numerical Algorithms*, second edition,
+chapter 12). The direct solve uses two corrections. Each solves for
+the defect with the same factors. The original operator, right-hand
+side, residual and corrected doublets stay in float64. This limits
+the error that the time difference amplifies in the pressure.
+
+The check uses the largest relative Euclidean residual of the complete
+system $b-(C+DE)\mu$ over accepted samples. In ground effect the
+operators include their images. An indicial response uses both
+histories. The regression floor `ventorum.gpu.panel_march.REFINEMENT_FLOOR`
+allows a margin above the refined residuals in the CUDA march tests.
+It bounds the residual and gives no bound on the physical model error.
+A missed floor caps trust at MODERATE. A nonfinite residual or a
+residual above `REFINEMENT_RESIDUAL_UNRELIABLE` caps it at UNRELIABLE.
+The tests in `tests/test_panel3d_unsteady_gpu.py` check these limits and
+the effect of conditioning and time differencing on CPU and GPU parity.
+
+### Resolution and checks
+
+The step [s] is uniform. Its default is
+$\Delta t=\sum_s A_s/(V_\infty n_c\sum_s w_s)$, with strip areas
+$A_s$ [m$^2$], widths $w_s$ [m] and chordwise count $n_c$. Thus a cosine
+mesh uses the mean chordwise panel length. The step and strip lift use
+the actual mesh strips, including the strips at the ends of a deflected
+control. The last chordwise panel can be much shorter than the mean.
+The public functions multiply the nominal chord count (default 20)
+by `resolution` and round to the nearest integer. The step follows
+this count. A separate `dt` [s] overrides the step and gives a trust
+note if it changes the ratio. The second-order
+derivative on a smooth closed body does not imply second-order
+convergence of a shed wake.
+
+`tests/test_panel3d_unsteady.py` compares the body solution with a
+direct solve and the added mass and pressure with H. Lamb (1932,
+*Hydrodynamics*, articles 92 and 114). It also compares thin wings
+with the lattice time march and T. Theodorsen (1935, NACA Report 496).
+For the incidence step, each solver divides the midspan lift by its
+own steady value on the same finite wing. Tip relief reduces this
+denominator. The ratio can therefore exceed the two-dimensional
+Wagner curve (H. Wagner, 1925, as approximated by R. T. Jones, 1940,
+NACA Report 681). The tests report this bias separately.
+
+For harmonic motion, check the chord count and time step together.
+The linear Morino condition makes the potential jump continuous at
+the trailing edge. A pressure jump can remain there. A smaller time
+step alone can increase the error in the quarter-chord moment due to
+a change in incidence. The default cosine mesh meets the harmonic
+test bounds at its mean-length step. The same chord count with uniform
+spacing can miss them. Check convergence for the motion of interest.
+
+The incidence-rate moment remains sensitive to this choice. At the
+default chordwise count, the error in $C_{m_{\dot\alpha}}$ against
+$-\pi/4$ is larger than the error in the Theodorsen function $C(k)$.
+With the tied step, both errors decrease monotonically as the chord
+count increases. `test_theodorsen_heave_and_quarter_chord_moment` and
+`test_theodorsen_default_step_convergence` in
+`tests/test_panel3d_unsteady.py` measure these errors and print them.
+
+The public convergence test in `tests/test_panel3d_unsteady_convergence.py`
+also checks the Wagner response on a thin wing. The default is the
+coarser of the two grids that meet the 15 % incidence-rate moment
+bound in the harmonic test. This bound applies to that test case.
+
+### Coupling to free flight
+
+The pressure integral gives a force [N] and a moment [N m] about the
+moving reference point. The [rigid-body integrator](unsteady_time_domain.md#free-body-flight-coupling)
+transfers this moment to the centre of gravity with the same force.
+It uses the equations of Kane and Levinson (1985) and the relaxation
+of Kuttler and Wall (2008). Each trial starts from the last accepted
+surface geometry, two doublet histories and wake. Only the accepted
+trial advances the wake. A steady trim probe suppresses the gust and
+uses the commanded initial angles with zero rates. It then restores
+the start state. The contact test uses the minimum signed height [m]
+of the actual skin, including the proposed control deflections.
+It excludes a rejected trial from the load and Mach histories.
+
+The thin-wing check fits a damped sinusoid to a small pitch disturbance
+after trim. It compares the frequency and damping ratio with a lattice
+march and the linear dynamic-derivative model of Etkin and Reid (1996).
+Both marches use the same mass, inertia and trim. The frequency then
+changes only with the load distribution and the mesh of each method.
+The check allows 2 % between the two marches. The error in the
+incidence-rate moment acts on the damping. The check allows an absolute
+difference of 0.03 in the damping ratio. The linear model uses a
+harmonic wake for a decaying motion. Its limits are 8 % and 0.05
+respectively. These are cross-check tolerances
+for a thin attached-flow case.
+
+### Gust and ground checks
+
+`tests/test_panel3d_unsteady_ground.py` uses the following bounds.
+They apply to the specified grids and motions.
+
+- At $h/c=0.5$ the six-axis test solves a second free-air aircraft
+  with its own unknowns and wake history. It compares sources, doublets,
+  trailing-edge jumps, pressure and loads at every step. The limit is
+  $10^{-12}$ of the largest absolute reference value in each array,
+  with an absolute floor of $10^{-14}$. Only floating-point round-off
+  separates the two formulations. The folded and full solutions use
+  the same limit.
+- For the sharp edge on the aspect-ratio 40 wing, divide the midspan
+  lift increment by $2\pi w_g/V_\infty$. Compare at $s=2V_\infty t/c$
+  of 1, 2, 2.25, 5 and 10 with 16 and 32 steps per chord. Four uniform
+  chordwise panels enter the gust per step. This resolves the last part
+  of the chord before the pressure derivative samples the trailing edge.
+  At $s=2$ the front is at the trailing edge. There the panel lift has
+  a trailing-edge crossing transient: it is above the value at
+  $s=2.25$, so the curve is not monotonic at the crossing, and its
+  error converges more slowly than first order. During passage the
+  error against the Fourier integral of the Sears function must
+  decrease from 16 to 32 steps. The limits at 32 steps are measured
+  envelopes, not derived bounds: $0.06$ for the crossing transient at
+  $s=2$ and $0.02$ at $s=1$ and $2.25$. After passage the limit is the
+  thickness ratio ($0.04$) for the thin-wing limit. For the
+  two-exponential fit of Sears and Sparks (1941), add its approximation
+  error allowance of $0.041$ at the first station and $0.008$ at $s=2$,
+  5 and 10.
+- On the aspect-ratio 6 wing, compare the 1-cosine gust, linear shear
+  and plunge with the time-domain lattice at the same sample times.
+  Use the thin-wing motion limits of $0.12$ for total and midspan lift
+  and $0.04$ for quarter-chord moment, all relative to peak lattice
+  lift. The finite thickness, different chord spacing and different
+  trailing-edge closures affect the loads. The moment limit uses the
+  shorter quarter-chord lever arm. In the shear test the mean lift
+  dominates the peak. That test thus also applies the same limits to
+  the change from the initial value of each load, relative to the peak
+  change in lattice lift. It clusters spanwise strips at the dihedral
+  joint.
+- The plunge starts at $h/c=0.5$. After one chord of acceleration the
+  downward speed is $0.04 V_\infty$. Each solver repeats the same sink
+  history in free air. The ground increment of lift is the difference
+  between the two histories. Each solver also supplies its own steady
+  increment at the same gap and relative velocity, projected on the
+  mean vertical and scaled with the mean dynamic pressure. At two
+  through five chords of travel, both increments must rise. At two
+  chords the transient increment must be below the steady increment.
+  Its ratio to the steady increment must then rise, as the lag decays.
+  This is consistent with the trend of Nuhait and Mook (1989). It does
+  not fit a published load curve. The test does not require the
+  transient increment to stay below the steady one at later samples.
+
+### Moving control checks
+
+`tests/test_panel3d_unsteady_controls.py` checks closure, positive
+volume, fixed connectivity and self-influence $+1/2$ from $-30$ to
+$+30$ deg. A steady start at fixed deflection must reproduce the
+steady panel solution with the same backend and wake alignment. The
+test checks sources, doublets, wake jumps, surface velocity, pressure
+and coefficients. The bound on each array is the larger of $10^{-14}$
+and $10^{-12}$ times its largest absolute reference value. The same
+bound applies to the moving flap over ground at $h/c=0.5$. The reference
+solves for both aircraft and their wakes in free air at each step.
+
+For a full-span flap on a rectangular NACA 0004 wing of aspect ratio 6,
+compare the histories with the lattice time march. Both use the same
+sampled angles and rates. The hinge is at $x/c=0.75$. Use 16 steps per
+chord. Exclude the initial half chord after a step, as for the incidence
+step. For a sinusoid use the second cycle. Divide the maximum absolute
+difference in each history by the peak absolute lattice lift coefficient
+in that interval. The bounds are 12% for lift and 4% for moment.
+`test_thin_flap_against_time_rings` applies them and prints the
+measured errors.
+
+For aspect ratio 40, compare the midspan lift per radian with
+[T. Theodorsen (1935), NACA Report 496, equation X](https://ntrs.nasa.gov/api/citations/19930090935/downloads/19930090935.pdf).
+Let $d=2x_h/c-1$, $\theta=\arccos d$ and $b=\sqrt{1-d^2}$. For
+$\exp(i\omega t)$ and $k=\omega c/(2V_\infty)$, the flap terms give
+
+$$
+\begin{aligned}
+T_1&=d\theta-(2+d^2)b/3, & T_4&=db-\theta,\\
+T_{10}&=\theta+b, & T_{11}&=(1-2d)\theta+(2-d)b,\\
+\frac{\hat C_l}{\hat\delta}
+  &=k^2T_1-ikT_4+C(k)(2T_{10}+ikT_{11}).
+\end{aligned}
+$$
+
+Here $C(k)=H_1^{(2)}(k)/(H_1^{(2)}(k)+iH_0^{(2)}(k))$. The sinusoid
+has $k=4\pi/25$. The complex first harmonic includes the phase error.
+For a unit step the first two terms give impulses only at the jump.
+At positive time $s$ in semichords from the jump the regular response
+is $2T_{10}\Phi(s)+T_{11}\Phi'(s)$. Obtain the Wagner function by
+inversion,
+
+$$
+\Phi(s)=1+\frac{2}{\pi}\int_0^\infty
+   \frac{\operatorname{Im} C(k)}{k}\cos(ks)\,{\rm d}k .
+$$
+
+Differentiate the integral for $\Phi'$. The sampled jump lies halfway
+between the last zero and the first deflected sample. Interpolate the
+lift at $s=1,2,5,10$. Take the largest absolute relative error over
+these four points. For each motion this error must fall as the chord
+count and steps per chord double together, with 8, 16 and 32 panels
+per chord. `test_flap_limit_with_joint_refinement` applies this rule
+and prints the errors. Its fine-grid limits are 1.5% for the step and
+2% for the sinusoid. They are measured envelopes, rounded up to the
+next half percentage point. They are bounds on the agreement, not a
+proof of convergence to the theory.
+
+The envelopes apply only to these grids, the 0.005 rad command and the
+specified sampling intervals. Individual step samples can cross the
+theoretical curve during refinement. The fine-grid sinusoid gives the
+same result at aspect ratio 80, so the span is not the main cause of
+the remaining difference. This difference is mainly in magnitude, and
+it increases with the thickness ratio of the section. Theodorsen's
+theory applies to a flat plate. For the step, the finite span reduces
+the late samples. On the aspect-ratio 40 wing the steady midspan lift
+of the flap is below $2T_{10}$. Thus at $s=5$ and 10 the agreement
+includes a span effect opposite in sign to the thickness effect.
+
+### Additional sources for the time march
+
+- L. Morino, L. T. Chen and E. O. Suciu, "Steady and Oscillatory Subsonic and Supersonic Aerodynamics around Complex Configurations", *AIAA Journal*, 1975.
+- L. Morino and M. Gennaretti, "Boundary Integral Equation Methods for Aerodynamics", *Computational Nonlinear Mechanics in Aerospace Engineering*, AIAA, 1992.
+- J. Katz and B. Maskew, "Unsteady Low-Speed Aerodynamic Model for Complete Aircraft Configurations", *Journal of Aircraft*, 1988.
+- H. Wagner, "Uber die Entstehung des dynamischen Auftriebes von Tragflugeln", *ZAMM*, 1925.
+- R. T. Jones, "The Unsteady Lift of a Wing of Finite Aspect Ratio", NACA Report 681, 1940.
+- T. Theodorsen, "General Theory of Aerodynamic Instability and the Mechanism of Flutter", NACA Report 496, 1935.
+- H. G. Kussner, "Zusammenfassender Bericht uber den instationaren Auftrieb von Flugeln", *Luftfahrtforschung*, 1936.
+- W. R. Sears and B. O. Sparks, "On the Reaction of an Elastic Wing to Vertical Gusts", *Journal of the Aeronautical Sciences*, 1941.
+- R. L. Bisplinghoff, H. Ashley and R. L. Halfman, *Aeroelasticity*, 1955, chapter 5.
+- F. M. Hoblit, *Gust Loads on Aircraft: Concepts and Applications*, AIAA, 1988, chapter 2.
+- A. O. Nuhait and D. T. Mook, "[Numerical Simulation of Wings in Steady and Unsteady Ground Effects](https://doi.org/10.2514/3.45884)", *Journal of Aircraft*, 1989.

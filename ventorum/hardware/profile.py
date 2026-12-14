@@ -13,7 +13,7 @@ The profile is a JSON file in the user configuration folder:
 * macOS: ``~/Library/Application Support/Ventorum``;
 * other systems: ``$XDG_CONFIG_HOME/ventorum`` or ``~/.config/ventorum``.
 
-Set ``VENTORUM_DISABLE_AUTOTUNE=1`` to ignore the profile.
+Set ``VENTORUM_DISABLE_AUTOTUNE=1`` to ignore the profile and prevent tuning.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ import os
 import platform
 import tempfile
 import threading
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +47,7 @@ MEDIUM_MAX_PANELS = 2000
 _lock = threading.Lock()
 _cached: dict[str, Any] | None = None
 _cached_loaded = False
+_loaded_mtime_ns: int | None = None
 
 
 def size_class(n_panels: int | None) -> str:
@@ -121,10 +123,26 @@ def read_profile(path: str | Path | None = None) -> dict[str, Any] | None:
 
 def reset_profile_cache() -> None:
     """Forget the profile that this process loaded (the next call reads the file again)."""
-    global _cached, _cached_loaded
+    global _cached, _cached_loaded, _loaded_mtime_ns
     with _lock:
         _cached = None
         _cached_loaded = False
+        _loaded_mtime_ns = None
+
+
+def _profile_mtime_ns() -> int | None:
+    """Return the modification time [ns] of the profile file, or None if unavailable."""
+    try:
+        return profile_path().stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def _profile_file_newer() -> bool:
+    """Check the file only for a status request, never on a cached solve."""
+    with _lock:
+        current = _profile_mtime_ns()
+        return _cached_loaded and current is not None and (_loaded_mtime_ns is None or current > _loaded_mtime_ns)
 
 
 def active_profile() -> dict[str, Any] | None:
@@ -134,20 +152,31 @@ def active_profile() -> dict[str, Any] | None:
     not disabled, and its fingerprint matches this machine. The result is
     kept for the life of the process.
     """
-    global _cached, _cached_loaded
+    global _cached, _cached_loaded, _loaded_mtime_ns
     if autotune_disabled():
         return None
     with _lock:
         if _cached_loaded:
             return _cached
+        _loaded_mtime_ns = _profile_mtime_ns()
         data = read_profile()
-        if data is not None:
+        mismatch = False
+        if data is not None and data.get("schema") in ACCEPTED_SCHEMAS:
             from ventorum.hardware.detector import get_machine_fingerprint
 
-            ok = data.get("schema") in ACCEPTED_SCHEMAS and data.get("fingerprint") == get_machine_fingerprint()
-            data = data if ok else None
+            mismatch = data.get("fingerprint") != get_machine_fingerprint()
+            if mismatch:
+                data = None
+        else:
+            data = None
         _cached, _cached_loaded = data, True
-        return _cached
+    if mismatch:
+        warnings.warn(
+            "The machine profile has an old or different fingerprint. The fingerprint now includes the GPU name. "
+            "Ventorum uses the defaults. Run ventorum-tune once on a quiet machine to retune.",
+            RuntimeWarning, stacklevel=2,
+        )
+    return data
 
 
 def tuned_setting(*keys: str, default: Any = None) -> Any:

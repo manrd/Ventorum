@@ -30,6 +30,10 @@ def plot_convergence(
     -------
     Figure
     """
+    from ventorum.utils.validation import _check_type
+
+    _check_type("result", result, SolverResult)
+
     if ax is None:
         fig, ax = plt.subplots(figsize=(8, 5))
     else:
@@ -40,7 +44,7 @@ def plot_convergence(
                 ha="center", va="center", transform=ax.transAxes, fontsize=12)
         return fig
 
-    iterations = np.arange(1, len(result.residual_history) + 1)
+    iterations = np.arange(len(result.residual_history))
     residuals = np.array(result.residual_history)
 
     ax.semilogy(iterations, residuals, "o-", markersize=3, color="#2563eb",
@@ -55,7 +59,7 @@ def plot_convergence(
                    label=f"NOT converged: {residuals[-1]:.2e}")
 
     ax.set_xlabel("Iteration")
-    ax.set_ylabel("max |ΔΓ| [m²/s]")
+    ax.set_ylabel("Normalized residual [-]")
     ax.set_title(
         f"Nonlinear Solver Convergence - {result.iterations} iterations"
     )
@@ -100,6 +104,12 @@ def plot_mesh_convergence(
     matplotlib.figure.Figure
         The figure.
     """
+    from ventorum.utils.validation import _check_type
+
+    from ventorum.geometry.mesh_convergence import MeshConvergenceResult
+
+    _check_type("study", study, MeshConvergenceResult)
+
     fig, axes = plt.subplots(2, 2, figsize=figsize)
     plt.subplots_adjust(hspace=0.32, wspace=0.28)
 
@@ -186,7 +196,6 @@ def plot_mesh_convergence(
         ax2.semilogy(n_sp, max_err_sp, "o-", color=col, linewidth=1.8, markersize=5, label=f"{sp}")
 
     ax2.axhline(tol, color=c_red, linestyle="--", linewidth=1.5, label=f"Target Tolerance ({tol:.2f}%)")
-    ax2.axhline(study.generalization.recommended_n_panels, color=c_emerald, linestyle=":", alpha=0.0)
     ax2.axvline(rec.n_panels, color=c_emerald, linestyle="-.", alpha=0.7, label=f"Recommended N={rec.n_panels}")
 
     ax2.set_xlabel("Panels per Semi-Span N", fontweight="bold")

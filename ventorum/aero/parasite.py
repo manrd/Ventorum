@@ -73,6 +73,8 @@ def _cf_laminar(re: float) -> float:
 
 def _cf_turbulent(re: float) -> float:
     """Prandtl-Schlichting mean skin friction ``0.455 / (log10 Re)^2.58`` [-]."""
+    if re <= 1.0:
+        raise ValueError(f"Turbulent skin friction needs a Reynolds number above 1, got {re}.")
     return float(0.455 / np.log10(re) ** 2.58)
 
 
@@ -167,7 +169,8 @@ def flat_plate_cf(
     ------
     ValueError
         If *re* is not positive, *x_transition* is outside [0, 1], or
-        *roughness* is given without a positive *length*.
+        *roughness* is given without a positive *length*, or a turbulent
+        evaluation uses a Reynolds number at or below 1.
     """
     re = float(re)
     x_transition = float(x_transition)
@@ -209,15 +212,15 @@ def form_factor_lifting(
 ) -> float:
     """Return the form factor of a lifting surface section.
 
-    The ``"raymer"`` method (default) uses the wing form factor of Raymer
-    (2018), section 12.5, in the incompressible scope of this package:
-    the Mach factor ``1.34 M^0.18`` of Raymer is set to 1 (scope limit:
-    Mach below 0.3, no compressibility correction), and the sweep factor
-    is kept, so with the thickness ratio ``t/c`` [-], the position of
-    maximum thickness ``x_t`` [-] and the sweep of the maximum-thickness
-    line ``sweep_max_t`` [rad],
+    The ``"raymer"`` method (default) adapts the wing form factor of
+    D. P. Raymer (2018), section 12.5. The published formula multiplies
+    the full factor by ``1.34 M^0.18 (cos sweep_max_t)^0.28``.
+    For incompressible flow Ventorum sets the Mach factor to 1.
 
     ``FF = (1 + 0.6 / x_t * t/c + 100 (t/c)^4) (cos sweep_max_t)^0.28``.
+
+    A flat plate gives ``(cos sweep_max_t)^0.28``. The factor can also
+    be less than 1 for a thin swept section.
 
     The ``"torenbeek"`` method uses the wing form factor of Torenbeek
     (1982), appendix F, on the streamwise thickness ratio:
@@ -229,7 +232,8 @@ def form_factor_lifting(
     Parameters
     ----------
     t_c : float
-        Streamwise thickness ratio [-], in (0, 0.4].
+        Streamwise thickness ratio [-], in [0, 0.4] for Raymer and
+        (0, 0.4] for Torenbeek.
     x_t : float
         Chordwise position of maximum thickness [-], in (0, 1].
         Used only by ``method="raymer"``.
@@ -242,7 +246,7 @@ def form_factor_lifting(
     Returns
     -------
     float
-        Form factor [-], 1 for a flat plate, larger for thick sections.
+        Form factor [-].
 
     Raises
     ------
@@ -252,16 +256,16 @@ def form_factor_lifting(
     t_c = float(t_c)
     x_t = float(x_t)
     sweep_max_t = float(sweep_max_t)
-    if not np.isfinite(t_c) or not 0.0 < t_c <= TC_MAX:
-        raise ValueError(f"t_c must be in (0, {TC_MAX}], got {t_c}.")
+    if not 0.0 <= t_c <= TC_MAX or (t_c == 0.0 and method != "raymer"):
+        lower = "[0" if method == "raymer" else "(0"
+        raise ValueError(f"t_c must be in {lower}, {TC_MAX}], got {t_c}.")
     if not np.isfinite(x_t) or not 0.0 < x_t <= 1.0:
         raise ValueError(f"x_t must be in (0, 1], got {x_t}.")
     if not np.isfinite(sweep_max_t) or not 0.0 <= sweep_max_t < np.pi / 2.0:
         raise ValueError(f"sweep_max_t [rad] must be in [0, pi/2), got {sweep_max_t}.")
     if method == "raymer":
-        return float(
-            (1.0 + 0.6 / x_t * t_c + 100.0 * t_c**4) * np.cos(sweep_max_t) ** 0.28
-        )
+        unswept = 1.0 + 0.6 / x_t * t_c + 100.0 * t_c**4
+        return float(unswept * np.cos(sweep_max_t) ** 0.28)
     if method == "torenbeek":
         return float(1.0 + 2.7 * t_c + 100.0 * t_c**4)
     raise ValueError(f"Unknown lifting form-factor method {method!r}; use 'raymer' or 'torenbeek'.")
@@ -280,7 +284,8 @@ def form_factor_body(fineness: float, method: str = "raymer") -> float:
 
     ``FF = 1 + 1.5 (d/l)^1.5 + 7 (d/l)^3``.
 
-    Both factors fall with rising fineness.
+    The Hoerner factor falls with rising fineness. The Raymer factor falls up
+    to ``f = 72000**0.25`` (about 16.4) and rises slowly above it.
 
     Parameters
     ----------
@@ -325,7 +330,9 @@ class DragComponent:
         part, body length of a fuselage). Must be positive.
     form_factor : float
         Form factor [-] (see :func:`form_factor_lifting` and
-        :func:`form_factor_body`). Must be at least 1.
+        :func:`form_factor_body`). Must be finite and positive.
+        The Raymer factor for a flat plate is ``(cos sweep_max_t)^0.28``.
+        It is less than 1 for a swept plate.
     interference : float
         Interference factor [-] (1 for no interference; typical values
         1.0 to 1.3 for a wing-body junction, from Raymer (2018),
@@ -368,8 +375,8 @@ class DragComponent:
             raise ValueError(
                 f"reference_length [m] must be positive, got {self.reference_length}."
             )
-        if not np.isfinite(float(self.form_factor)) or float(self.form_factor) < 1.0:
-            raise ValueError(f"form_factor [-] must be at least 1, got {self.form_factor}.")
+        if not np.isfinite(float(self.form_factor)) or float(self.form_factor) <= 0.0:
+            raise ValueError(f"form_factor [-] must be finite and positive, got {self.form_factor}.")
         if not np.isfinite(float(self.interference)) or float(self.interference) <= 0.0:
             raise ValueError(f"interference [-] must be positive, got {self.interference}.")
         if not np.isfinite(float(self.laminar_fraction)) or not (
@@ -591,6 +598,7 @@ def parasite_drag(
         types.
     condition : FlightCondition
         Flight condition (uses ``V_inf`` [m/s] and ``rho`` [kg/m^3]).
+        The stated ``mach`` [-] must pass the package scope check.
     s_ref : float
         Reference area of the coefficients [m^2]. Must be positive.
     mu : float
@@ -608,7 +616,10 @@ def parasite_drag(
     ------
     ValueError
         If the component list is empty, contains an unknown component
-        type, two names match, or *s_ref* or *mu* is not positive.
+        type, two names match, *s_ref* or *mu* is not positive, or the
+        stated Mach number is invalid.
+    ventorum.core.errors.ValidityError
+        If the stated Mach number is at or above the package refusal limit.
     """
     comps = list(components)
     if not comps:
@@ -626,6 +637,11 @@ def parasite_drag(
         raise ValueError(f"s_ref [m^2] must be positive, got {s_ref}.")
     rho = float(condition.rho)
     v_inf = float(condition.V_inf)
+    from ventorum.core.trust import check_mach_scope
+    from ventorum.utils.validation import _check_mach_value
+
+    _check_mach_value(condition.mach)
+    check_mach_scope(condition)
     if not np.isfinite(rho) or rho <= 0.0:
         raise ValueError(f"condition.rho [kg/m^3] must be positive, got {rho}.")
     if not np.isfinite(v_inf) or v_inf <= 0.0:

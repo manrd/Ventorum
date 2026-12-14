@@ -10,9 +10,83 @@ of the production lattice.
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Iterator
 from typing import Any
 
 import numpy as np
+
+
+def _control_join_branches(aircraft: Any, lattice: Any, settings: Any,
+                           condition: Any) -> Iterator[tuple[str, Any]]:
+    """Yield the hinge geometry for each neutral control partial.
+
+    Parameters
+    ----------
+    aircraft : Aircraft
+        Aircraft at the base control deflections [rad].
+    lattice : VortexLattice
+        Base lattice, with lengths in m.
+    settings : SolverSettings
+        Settings of the base lattice.
+    condition : FlightCondition
+        Base flight condition, with velocity in m/s and angles in rad.
+
+    Yields
+    ------
+    name : str
+        Control input whose nonzero branch selects a different hinge.
+    active : Aircraft
+        Aircraft whose control selects that hinge, without a finite step.
+
+    Notes
+    -----
+    At a join between neutral controls, each partial uses the hinge of
+    the control that moves. A positive normal float marks that control as
+    active for the production mesh builder. It is only a branch selector,
+    not a difference step. The reference model evaluates the branch at
+    the limiting angles and differentiates its rotations analytically.
+    """
+    field = lattice.geom_cache.get("flap_field")
+    if field is None:
+        return
+    from ventorum.solvers.factory import make_solver, resolve_solver_type
+
+    # The strip mean can turn the control point about a blended hinge
+    # even if the only moving edge uses the control's own hinge. Use the
+    # same geometric fraction as the production builder for this test.
+    hinge_cp = field["hinge"]
+    if "edge_hinge" in field:
+        left, right = field["edge_hinge"].T
+        hinge_cp = left + lattice.cp_frac * (right - left)
+    candidates = set()
+    for entry in lattice.control_info:
+        name = entry["name"]
+        if entry["deflection_rad"] != 0.0:
+            continue
+        surface = next(s for s in lattice.surfaces if s.name == entry["surface"])
+        strips = surface.strips
+        hinge = entry["hinge_x_c_eff"]
+        if name in field["coef"]:
+            moving = np.any(field["coef"][name][strips] != 0.0, axis=1)
+            if np.any(moving & (field["hinge"][strips] != hinge)):
+                candidates.add(name)
+        mean = field["strip_coef"].get(name)
+        if mean is not None and np.any((mean[strips] != 0.0) & (hinge_cp[strips] != hinge)):
+            candidates.add(name)
+    for name in sorted(candidates):
+        active = aircraft.clone()
+        for surface in active.surfaces:
+            for control in surface.controls:
+                if control.name == name and control.deflection == 0.0:
+                    control.deflection = np.finfo(float).tiny
+        branch = make_solver(resolve_solver_type(settings.solver_type)).build(active, settings.clone(), condition)
+        selected = branch.geom_cache["flap_field"]
+        if (np.array_equal(field["hinge"], selected["hinge"], equal_nan=True)
+                and np.array_equal(
+                    field.get("edge_hinge", np.repeat(field["hinge"][:, None], 2, axis=1)),
+                    selected.get("edge_hinge", np.repeat(selected["hinge"][:, None], 2, axis=1)), equal_nan=True)):
+            continue
+        yield name, active
 
 
 @dataclasses.dataclass(frozen=True)

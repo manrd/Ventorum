@@ -8,6 +8,1306 @@ a minor version can change a public interface.
 
 ## [Unreleased]
 
+### Performance
+
+- The yaw-damping numbers of the documentation solve both lattice parities in one batch and the panel cases in one batch per mesh (fewer factorizations; same numbers to round-off).
+- Reduce the Ventorum-2D CPU Newton system to one unknown per station
+  above Re 1e5 in compiled float64 solves. Check the full equations and
+  use full LU if necessary. `NewtonResult.linear_solves` counts each
+  Newton direction once, including refinement and any full LU retry.
+  Each Levenberg-Marquardt trial adds one. The results agree with the
+  full LU within the Newton tolerance, not bit for bit. With the output
+  test below on both paths, a 284-point review grid (NACA 0012, 2412,
+  4412 and 0021; Re 1e5 to 6e6; free and forced transition, ground
+  effect and flaps) gives the same convergence flags and differences of
+  at most 1.5e-14 in Cl, Cd, Cm and transition x/c.
+- Reuse a failed angle probe when the cold attempt would reach the same
+  stop. This lowers the work counters on some failed angles. The solver
+  reserves the original allowance for that probe.
+- Run independent Ventorum-2D sequences in parallel with the
+  `panel2d_batch` setting from the full tuner. The default
+  `build_polar_table(workers=None)` uses this plan when available.
+  Set `workers=1` for serial calls.
+
+- Vectorize 3D panel mesh bookkeeping and strip maps. At 1584 full-wing panels,
+  mesh construction falls from 11.124 ms to 4.467 ms (2.49x);
+  strip mapping falls from 6.561 ms to 1.835 ms (3.58x).
+  At 6480 panels the stage speed-ups are 4.60x and 3.59x.
+  These are medians of seven interleaved warm runs with 12 CPU threads.
+  Mesh fields and CPU/GPU results keep their bits. Full-solve gains remain within the sample spread.
+
+- Drop the body influence cache before evicting a panel solver that exceeds
+  the host budget. Keep its solved unit fields when they fit. In a reduced-budget
+  experiment at 1584 full-wing panels, repeated Numba solves fall from
+  124.913 ms to 4.911 ms (25.44x).
+  These are medians of five warm runs with 12 CPU threads. Results keep their bits.
+
+- Read only the machine fingerprint inputs. Avoid the unrelated Windows
+  physical-core query. The unchanged hash takes 0.143 ms instead of
+  474.669 ms in five interleaved warm runs with 12 CPU threads.
+
+- Assemble only the system in the float64 gradient boundary check. On the
+  wing and tail case with 640 panels and six outputs, CPU Numba time falls
+  from 1.265 s to 0.530 s (2.39x). GPU Warp time falls from
+  0.439 s to 0.232 s (1.89x). The saved gradients are identical.
+  These are medians of five warm runs with 12 CPU threads and float32 gradients.
+
+- Memoize equal strip polar reads for one viscous call. A rectangular VLM
+  sweep with 160 full-wing strips and 20 angles falls from
+  1.048 s to 0.531 s (1.97x, CPU Numba, 12 threads).
+  These are medians of five warm runs. The saved numerical outputs are identical.
+
+- Reuse shared wake-ray pairs in cached CPU lattice assembly. For a
+  wing and tail sweep of 17 angles with 2560 panels and symmetry,
+  Numba falls from 2.187 s to 2.000 s (1.09x);
+  Cython falls from 2.251 s to 2.037 s (1.11x).
+  These are medians of five warm runs with 12 kernel threads. The
+  saved numerical outputs and the source addition order stay unchanged.
+
+- Reuse per-strip wake cores in Numba and GPU ring calls. For the measured
+  pitch march (512 bound rings, 200 steps), CPU float64 time falls from
+  26.945 s to 19.853 s (1.36x, 12 threads). Warp float32 time falls from
+  2.463 s to 1.975 s (1.25x). Each time is the median of three warm runs.
+  The NumPy reference and the summation order stay unchanged.
+
+### Documentation
+
+- Explain how to set up the Windows compiler, including Visual Studio 2026 Build Tools.
+- Show how to check both compiled kernel modules in `ventorum.aero` after installation.
+- Document the main-wing root height, the ground-strike check without a bank search, the geometries that the 3D panel method refuses, its body-fixed free-air wake, the first-call compile time and the restart after a re-tune.
+- Update the front page with current solver and analysis guides, a runnable
+  trust example, reproducible comparison figures, and benchmark data from a
+  quiet-machine run, with explicit accuracy and timing limits.
+- The verification report prints a percentage that rounds to zero as
+  "+0.000 %" on every platform.
+
+### Added
+
+- Slender bodies in the free-air vortex lattice and the linear and nonlinear lifting lines: the Munk moment with Multhopp's elliptic-section weighting and the slender-body side force are added to the totals, the loads per body are in `details["body_loads"]`, and surfaces clear of the body (for example a T-tail) get the body upwash and sidewash. Surfaces that cross a body stay continuous like the wing and get no body wash. Fourier, the 3D panel solver, the viscous alpha correction, the unsteady entry points and ground effect refuse bodies for now. Cases without bodies do not change.
+- An optional helper in `ventorum.viscous.polar_refinement` retries an
+  incomplete live section polar once on a finer section mesh. It keeps every
+  solved angle, accepts only a whole table with better coverage toward zero
+  lift, and never selects a mesh from measured forces. Defaults do not
+  change.
+- Optional Sheng-Galbraith-Coton deep dynamic stall model for the strip time march, the indicial response and free flight. It adds the leading-edge vortex lift and moment, fed from the lagged attachment, with a centre of pressure that moves aft only. The state carries through free flight and the GPU march. Warnings are given in ground effect, for an onset angle above the polar lift peak, and above a local Mach number of 0.3, which also lowers the trust score. The theory and user documents state the known limits.
+- Experimental strip integral boundary-layer coupling of the thick 3D panel wing (`coupling="v2_strip_ibl"` of `solve_viscous`). Each strip solves the Drela-Giles integral equations on the panel edge speeds, and the displacement returns to the panel solution as wall and wake sources. The option warns at each call, refuses quarter-chord sweep outside -5 to 20 deg, and gives NaN wing loads when it does not converge. The default coupling does not change.
+- The agent and MCP time-march tools accept the pressure Kutta condition for
+  the panel march, with its convergence diagnostics and trust; the airfoil
+  polar tool passes the `base_drag` option to Ventorum-2D (refused for
+  XFOIL). The docstrings of the time-domain functions describe the GPU panel
+  march, the device fallback and the lattice-only `polars` and
+  `dynamic_stall` inputs.
+- The unsteady 3D panel march accepts the pressure Kutta condition
+  (`panel_kutta="pressure"`) on the CPU and the GPU: a Newton iteration per
+  step drives the trailing-edge pressure jump of the unsteady Bernoulli
+  equation to zero, with the backward-difference doublet rate and the
+  tangential motion of the control grid in the Jacobian; it reduces to the
+  steady pressure Kutta condition in the steady limit. Morino stays the
+  default. With automatic device choice, a march that does not fit in GPU
+  memory now falls back to the CPU and records the reason. A failed
+  pressure Kutta step gets the same trust penalty as a steady solve that
+  does not converge.
+- The automatic device choice of the unsteady 3D panel march counts one
+  body configuration per sample in ground effect or with moving controls,
+  and one configuration for rigid motion in free air. Such marches, also
+  with Morino Kutta, can now run on a different device than before. The
+  results on a given device do not change.
+- Ventorum-2D gives one `TransitionResolutionWarning` per call (per
+  sequence in the batch solver) when the change of the shape factor H or
+  of the edge speed between stations near transition exceeds the panel
+  density guidance of the XFOIL user primer (Drela and Youngren) at one or
+  more angles. It lists the angles, the sides and the x/c intervals and
+  recommends a mesh check. The new result fields `transition_H_drop` and
+  `transition_ue_change` give the values of each angle. The class is
+  exported by `ventorum.panel2d`. The loads and distributions do not change.
+- The unsteady 3D panel march runs on the GPU for `time_response`,
+  `time_response_batch`, `indicial_response`, `free_flight`,
+  `free_flight_batch` and the agent tools, with the automatic device choice:
+  device-resident wake, doublet history and factors, a matrix-free sum of
+  the older wake rows, Woodbury updates of the moving first wake row and
+  GMRES with the previous factors after a control or ground change. Float32
+  solves use float64 residual refinement; a missed refinement floor caps the
+  trust rating. A CPU fallback records its reason.
+- The lattice time march accepts section polars and an optional
+  Goman-Khrabrov dynamic stall model (one attachment state per strip,
+  Goman and Khrabrov 1994, with the Leishman and Beddoes static inversion):
+  `time_response`, `time_response_batch`, `indicial_response`,
+  `free_flight`, `free_flight_batch` and the agent tools take `polars` and
+  `dynamic_stall`. The strip correction is solved by Newton at each step on
+  the CPU and the GPU; without these inputs the results do not change.
+  Trust warnings report stalled strips, the peak dynamic lift excess, the
+  uncalibrated constants and the use of free-air constants near the ground.
+- The viscous coupling (V1) runs its influence solves on the GPU for the
+  vortex lattice, the linear lifting line and the 3D panel coupling, with the
+  automatic device choice. The strip iteration and the polar reads stay on the
+  CPU. Float32 solves use float64 residual refinement. When the refinement
+  does not reach the floor of its method (1e-12 for the lattice, 1e-8 for
+  the panel coupling), the result gets a trust warning and a rating of at
+  most MODERATE, or UNRELIABLE above a residual of 1e-3. Memory limits give
+  a refusal.
+  Before, the panel coupling refused GPU requests.
+- The viscous coupling of the 3D panel solver has the option
+  `decambering="moment_only"`: it reads the section polar at the inviscid
+  section angle and adds only the change of the quarter-chord section couple
+  (Düssler and Palacios, AIAA Journal 2024), so the lift, the pressure load
+  and the wake stay inviscid. It is a published post-process, not a better
+  pitch prediction: no improvement against reference data is shown yet.
+  The default does not change.
+- `complete_post_stall` extends a section polar past its last point on both
+  sides with a Kirchhoff separation blend and the Viterna and Corrigan
+  post-stall branch (to 90 deg), with Cm from the Rayleigh pressure centre
+  where the input gives Cm. It is off by default. Completed points carry a
+  flag, and a wing result that reads them gets a trust note and a penalty
+  that grows with the share of span or lift on completed points.
+  The automatic flap shift keeps the flags. The stall limits of the
+  trust score use the input points only.
+- The unsteady 3D panel method is public: `time_response`,
+  `time_response_batch`, `indicial_response`, `free_flight` and
+  `free_flight_batch` accept `solver_type="panel3d"`, with the same agent and
+  MCP tools. The time step is tied to the chord mesh by one resolution
+  factor (default 20 chordwise panels from a convergence test); an explicit
+  step off the tie gets a trust note. It runs on the CPU in float64 with the
+  Morino Kutta condition, and the known incidence-rate moment error of the
+  thin-wing check is a stated limit.
+- The private unsteady 3D panel stepper moves sealed control surfaces on a fixed
+  panel mesh: hinge velocity in the onset with the normal velocity of the moving
+  grid, grid slip in the pressure, updates of the moved influence blocks and
+  gradient stencils, and the ground images. Controls with overlapping side
+  transitions are refused. A
+  static deflection equals the steady panel solver to round-off, and a moving
+  flap in ground effect equals an explicit mirror pair. There is no public API
+  yet.
+- The private unsteady 3D panel stepper supports spatially varying gusts (the
+  gust objects of the lattice march; a uniform gust has no Froude-Krylov term,
+  so it equals rigid motion) and flat-ground effect with images of the body and
+  the wake, a direct refactorization at each new relative pose, a ground-strike
+  check and symmetry folding for longitudinal runs. There is no public API yet.
+- `ventorum-tune --max-threads N` and `--no-gpu` cap the tuning load (for thin laptops); every progress line is flushed. The agent tool `ventorum_tune_machine` takes the same limits (`max_threads`, `no_gpu`).
+- The AVL comparison harness compares the rate derivatives in stability axes.
+- Multi-row VLM can hold the control points fixed and match the section lift
+  slope with a calibrated strip feedback instead of the control-point shift:
+  `VLMSettings(fixed_control_points=True)`, also from the top-level `ventorum`
+  package. For any slope ratio, the section keeps its zero-lift angle, its
+  moment at zero lift and its centre of incremental lift at the quarter chord.
+  With a Mach number, the stretched section gets the physical slope a0 / beta.
+  The CPU, Warp, PyTorch, adjoint, harmonic and time-domain paths support the
+  option. In ground effect, a case is refused when the feedback crosses a
+  singular system or amplifies a strip mode by more than 10, and an
+  amplification from 2 to 10 gives a trust warning and a penalty. A one-row
+  lattice keeps the shift and says so in a note. The default stays the shift.
+- The 3D panel trust notes give the chordwise count per side that puts three cosine panels within the fitted nose radius (76 for NACA 0006, 51 for 0009, 38 for 0012) when the mesh has fewer, so that thin sections get a resolved nose pressure; the default spacing and all results do not change.
+- The spanwise mesh-convergence study checks its reference level against the trend of the finest levels and says when the reference is a possible outlier, instead of advising more refinement.
+- The mesh-convergence study reports the chordwise counts it holds fixed and warns when they are below the solver guidance; it is a spanwise study only.
+- The mesh-convergence study accepts lateral coefficients and their sideslip derivatives as targets (Python API).
+- `GroundEffectResult.totals` returns the solver totals, so ground-effect and solver results share one interface.
+- Static derivative results name the moment reference point and say that the static margin is a CG margin only when that point is the CG.
+- Error bars flag an observed order clamped at its lower limit (`order_clamped_low`) and report the raw spread of the mesh values; the bar is unchanged.
+- Agent tools: a wing or section `shape` accepts airfoil coordinate text (Selig or Lednicer) as the 2D airfoil tools do; file paths are documented. The parser checks the outline of the text, so each solver refuses a bad outline with the same message.
+- Agent tools: the 3D panel analysis accepts the pressure Kutta condition, settings accept the spanwise spacing schemes of the Python API, and the panel analysis can return the node coordinates (rounded to 6 decimal places) and panel indices (`return_mesh`). `settings_used` repeats the spacing, with a note when the Fourier solver ignores it.
+- Agent tools: a null condition estimate comes with `condition_number_reason`; `get_tool_schemas` has a compact export for clients with a small context.
+- Estimate the work of dynamic derivatives, time histories and indicial responses before a solve (`estimate_only=True`).
+- Report completed frequencies and time steps of long unsteady solves through a callback or a flushed line on stderr (`progress=`).
+- Show a trailing-edge panel to wake row length ratio outside [0.8, 1.25] in the trust warnings of unsteady results.
+
+- `AirfoilShape.problems()` gives advisory notes for irregular leading-edge spacing, curvature sign changes and slope jumps, a reversal of x near the nose (in the surface-order note), and local oscillation of the mean line (with its ratio to the limit), so a bad coordinate file is seen before a polar sweep.
+- Add optional elliptic bodies to aircraft geometry, copies and JSON.
+  The new `ventorum.bodies` package computes isolated loads, ground clearance
+  and geometry inputs for parasite drag. Solver totals still cover the lifting
+  surfaces alone.
+- Add a private CPU time stepper for rigid 3D panel meshes in free air. It sheds
+  the new wake line a quarter step behind the trailing edge, as the lattice
+  time march does. Refine the time step together with the chord mesh: a
+  smaller step alone can increase the error.
+  It reuses the body factorization and sheds a prescribed Morino wake.
+  The public time-response and free-flight functions are unchanged.
+
+- Set `profile_drag=True` to include section drag and its moment in time
+  response, indicial response and free flight. Free-flight trim uses the
+  same option. Batch cases and agent tools accept it. The default is off.
+- Set `decambering="two_variable"` in `solve_viscous` to match section lift
+  and quarter-chord moment with a vortex lattice that has at least two
+  panels along the chord. The default still matches lift only.
+- Agent flight conditions accept optional `mach` where the Python path accepts it.
+  The solver correction, trust rating, scope refusal and speed mismatch note follow
+  Python. Tools without Mach support keep a refusal that states the reason.
+- Time histories report the peak local onset Mach number and its time. At or
+  above the incompressible limit, prescribed, free-flight, batch and indicial responses
+  give one warning and apply the steady compressibility trust rule. Loads
+  and coefficients are unchanged.
+- Set `base_drag=True` in `solve_viscous`, `solve_viscous_flapped`,
+  `ViscousCase` or the Ventorum-2D polar source to add the base pressure
+  loss of a blunt trailing edge (Hoerner; two-dimensional increment as
+  given by Grasso, 2014) to `Cd` and `Cd_pressure`. The moment transfer
+  to other reference points then uses the corrected pressure force. The
+  correlation is for a fully separated turbulent base and gives too much
+  drag for a gap thinner than the boundary layer. The default is off,
+  because the term made the drag agreement worse on the studied sets.
+  Default results do not change, so the solver revision stays the same.
+
+### Changed
+
+- The VLM Trefftz operator uses one core radius per physical wake node, set by the shortest adjacent strip, so opposite trailing vortices of equal circulation cancel on unequal strips. Induced drag and span efficiency change on cosine spacing (the cosine span efficiency no longer drifts with refinement); meshes whose strips all have equal width keep their results. Eleven verification rows change by 1e-5 to 1e-4.
+- The viscous alpha correction of the lifting line now restarts a failed post-stall solve. It tries trajectory-line start values first, then the stalled-section tags of Wu, Gopalarathnam and Kim, and accepts only roots without saw-tooth circulation or isolated strip spikes. A short continuation from the neighbouring angle reports branch changes. Roots that converged before do not change.
+- The agent and MCP work estimate of the unsteady panel march counts the
+  per-step work of the pressure Kutta condition (Newton iterations, singular
+  value check, strip sensitivities, edge updates and a dense bound on the
+  surface gradient), so a pressure run is refused before assembly when it
+  exceeds the budget. Morino estimates do not change.
+- The viscous 3D panel coupling inherits the closed-edge closure of the 2D
+  solver through its fine section lift reference: with a fixed polar, panel
+  V1 results of sharp-edged sections change by up to about 1 %. An AR 40
+  check of the section reference under mesh bisection guards this path.
+- The numerical lifting lines (linear, nonlinear, viscous coupling, CPU and
+  GPU, gradients) use Weissinger section points (three-quarter chord) on all
+  surfaces by default: the two-dimensional section velocity is removed once
+  and the loads stay on the physical bound line. Swept wings now converge
+  with the strip count and agree with the vortex lattice; straight wings
+  move toward the vortex lattice. The new option `section_point` of
+  `LLTSettings` selects "weissinger" (default), "quarter_chord" (the
+  classical Phillips and Snyder line, for elliptic-wing and Glauert checks)
+  or "auto" (Weissinger only above 1 deg of quarter-chord sweep). All
+  lifting-line results change; the verification report is regenerated (V4,
+  V5 and the lifting-line rows of later cases). Up to 45 deg of sweep the
+  trust limit becomes a note, and the error model does not apply its sweep
+  factor to Weissinger surfaces until a recalibration. `LLTSettings` is
+  available as `ventorum.LLTSettings`. The agent and MCP tools take the
+  rule as `settings.section_point` with solver "linear" or "nonlinear" and
+  echo it in `settings_used.section_point`. The mesh-convergence diagnosis
+  of a swept wing now names only the quarter-chord line.
+- The numerical lifting lines (linear, nonlinear, their GPU batches and the
+  viscous lifting-line coupling) rate a wing LOW or worse when one
+  quarter-chord segment of the main surface has more than 1 deg of sweep
+  (`ventorum.core.trust.LLT_MESH_SWEEP_DEG`). The warning says that the
+  method is not mesh convergent with sweep and names the vortex lattice.
+  Before, a slightly swept wing could be rated MODERATE although the loads
+  drift with the strip count. Dihedral and tail folds do not change the
+  rating. A direct call of `evaluate_aerodynamic_trust` with `surfaces`
+  takes this sweep from the quarter chord of the main surface.
+- Results carry a separate drag rating (`trust.drag_rating`) for CDi,
+  CD_total, L/D and other drag-derived outputs. When the trailing-edge gap
+  or the ground clearance is at most 0.10 chord, the drag rating is
+  UNRELIABLE and the CDi and L/D bands widen; lift and moment ratings and
+  all coefficients do not change by this rule. The trailing-edge clearance
+  warning (0.15 local chord) now applies to the 3D panel and viscous
+  coupling paths too, with the actual skin and wake trace, and appears in
+  the agent tools, MCP and JSON output. The warning now includes the limit
+  (0.15 or less, before: less than 0.15). The vortex lattice ratio now
+  divides the height of each trailing-edge end of a strip by the chord at
+  that end (before: the smaller end height divided by the strip mean
+  chord). Near 0.15 on tapered and anhedral wings, the warning can thus
+  appear or disappear. The unsteady results also report `drag_rating`.
+- The viscous coupling (VLM, lifting line and 3D panel) extends a section polar
+  that Ventorum built (Ventorum-2D polar sources and live polar tables) to the
+  angles each strip needs, with the same section settings, and keeps only
+  validated points. Tips that unload below the original table no longer read
+  held end values. The result lists the new knots in
+  `details["polar_extended"]` and has a note. For a fixed user table the
+  result reports the span and lift fractions held at table limits or inside
+  failed intervals. A held end value keeps the full trust range penalty; reads
+  inside failed intervals alone get a penalty that scales with their fraction.
+  A copy of a live table keeps its source link; a pickled or saved table is
+  fixed. Interior-only solutions are unchanged.
+- The 3D panel mesh fits each section side with a monotone cubic Hermite curve through the input points (square-root coordinate near the nose, split at corners and slope breaks) instead of straight segments, so a sparsely sampled section no longer gives a flat, badly shaped nose. On a 45 deg swept AR 5 NACA 0012 wing at 10 deg the first lower root Cp with a 25-point section was -11.0 and is now 0.54, the value of the analytic section; 21, 25 and 161 input points give the same loads to about 1e-5. Panel results of curved sections change between input knots; the changed stored values are listed in the tests.
+- The swept-leading-edge note of the 3D panel method appears only when, on a symmetric surface, the leading edge moves aft by more than 5 root nose radii across half of the root strip (for example wide uniform root strips). Wide root strips can give a false suction peak on the first root nose panels. A side of a section with a reversal of x keeps the polygon, and the other side keeps its fit. A small smooth turn near an inflection is no longer a corner.
+- Smooth the spanwise station shifts at chordwise vortex-lattice controls.
+  Use the area mean of the sealed join for the control point and its normal.
+  This reduces changes in lift and hinge moment between nearby strip counts.
+  The control adjoint uses the same weights. If a control cuts a strip,
+  hinge loads and their normalization use the covered width when the grid
+  resolves the hinge. Regenerate node displacements for the new stations.
+
+- Performance: reuse displaced-tail scalar quadrature across harmonic motions and identical
+  filaments. Keep the numpy reference, add a parallel Numba kernel, and reuse the CUDA
+  complex128 integrals. On the measured 512-ring wing and tail case with four frequencies,
+  the CPU speed-up is 2.38x to 4.84x; the GPU speed-up is 1.20x to 1.58x.
+  These ranges cover free air and ground effect, with and without an elevator.
+- Performance: solve direct pure pitch-rate responses as an extra harmonic right-hand side.
+  Reuse the wake-load matrices. On the same loaded ground-effect cases, this gives a further
+  CPU speed-up of 1.71x to 1.76x and GPU speed-up of 1.75x to 1.82x.
+- Performance: merge coincident harmonic load evaluation points when all targets share one
+  core group. Keep the original force, moment and strip-load weights. On a 512-ring single
+  wing in free air and ground effect, the CPU speed-up is 1.29x to 1.31x; the GPU speed-up
+  is 1.25x to 1.27x. All three changes retain results to round-off.
+- Performance: Ventorum-2D viscous polars (`solve_viscous`, `solve_viscous_batch`) compute the
+  boundary-layer equations, their exact Jacobians and the marches of the first estimate in compiled
+  (Numba) kernels with the order of operations of the numpy code, which stays the reference path.
+  The edge-velocity system is solved in its rank-2 form (Woodbury formula), the Newton matrix with
+  the LU factorization of torch on the CPU, and unchanged matrices are reused (free-air inviscid
+  matrix, coupling matrices, equation lists, Jacobian memory). The CPU batch in float64 runs on
+  numpy arrays; on a GPU and in float32 the equations run on the host and only the nonzero Jacobian
+  entries go to the device. The polars agree with the former code to round-off, with the same
+  convergence flags and Newton iteration counts. In float32 the equations are evaluated in float64
+  from the float32 state; at the default tolerance 1e-6 only part of the angles converge (the
+  tolerance is near the float32 round-off of the residual), and the converged angles agree with
+  float64. Use float64 for a full polar.
+- Performance: the float32 GPU kernels (vortex rings, steady wake and the fixed part of the
+  horseshoe lattice) compute the collinearity-sensitive cross product `(b - a) x (P - a)` of a
+  segment as a compensated float32 product of the float32 pairs (error-free transformations
+  TwoSum and TwoProduct with FMA; Dekker 1971; Ogita, Rump and Oishi 2005), and not in float64.
+  The ring steady-wake rays use compensated float32 products for `d x r` and `d . r`. Points
+  on segment lines keep the accuracy of the guard. The float64 kernels do not change.
+- Performance: fuse CPU ring velocity evaluation with circulation weighting in
+  the time march. Numba returns the summed velocity without a per-ring tensor.
+- Performance: the GPU time march sums the circulation-weighted ring velocities of the wake and the
+  bound rings in fused Warp kernels (float64 and float32). One launch covers all active wake rows and
+  all points, so the march makes no per-ring velocity tensor and has much less host overhead per step.
+  The wake normal velocity of the right-hand side is the normal component of the same fused sum, so
+  the march also makes no wake normal influence matrix.
+- Performance: the time-domain march reuses tiled wake core radii and their packed
+  squares across wake calls and ground images. CPU histories stay bit-identical.
+- Performance: batch chordwise flap rotations, hinge mean-line evaluations and leg-force fold checks
+  in the lattice build. Lattice arrays and warning text stay bit-identical.
+- Performance: the join search of the vortex-lattice leg-force rules tests all candidate leg pairs at once
+  (NumPy) instead of one pair at a time in Python. The rules are bit-identical. This step took most of the
+  lattice build time of aircraft with controls, and so of control and derivative sweeps.
+- Performance: the derivative matrix reuses one base solve for the derivative groups
+  of the lifting-line solvers.
+- CI also runs the two airfoil examples. The wheel test checks that both compiled kernel modules have OpenMP and
+  runs one vortex-lattice solve with the installed wheel.
+
+### Fixed
+
+- Ventorum-2D: a free-air section whose coupled solve stalls just above the
+  tolerance at full coupling (a flat residual window or an alternating
+  transition interval) gets one retry with the last straight panel split at
+  its midpoint. The retry has its own allowance of one angle work budget,
+  and the work fields include it. The new result field `edge_retry` marks
+  each angle that comes from the retry; its reason names the side and the
+  panel count. Loads and diagnostics use the solve mesh, and the surface
+  fields keep the input nodes unless `return_solve_mesh=True`. For free-air
+  NACA 0015 at Re 161000 (180 panels), single-angle solves at 6 and 8 deg
+  now converge; the former 6 deg solution was a false branch. In a sweep
+  from 0 to 10 deg at 1 deg steps, 6 deg converges but 8 and 9 deg still
+  fail: the probe after the warm path gets only the rest of the angle
+  budget and stops before it identifies the stall. In a batch of 4, 6 and
+  8 deg, 8 deg converges and 6 deg fails for the same reason. At 6 deg the lift
+  coefficient differs from XFOIL 6.99 by more than the comparison limit
+  (the known low-Re model difference). The solver revision changes.
+- A Ventorum-2D flap polar that returns no converged angle is solved again
+  once by deflection continuation from the clean section, with the same
+  height, references, transition and limits. Before, a 10 deg flap on NACA
+  4412 at zero angle could give an empty polar on the mesh that keeps the
+  clean nose. The polar name then ends with "; deflection continuation",
+  and the source keeps the first reason of the failed direct sweep in
+  `last_notes`.
+- VLM: at a joint between two surfaces with different mean lines (for
+  example a cambered wing and a flat or less cambered winglet), the larger
+  camber profile blends to the smaller one at the shared chord over a length
+  that scales with the height mismatch, so the vortex legs share the chord;
+  section slopes and ground clearance are kept and the planform gradients
+  include the blend. Before, such joints diverged with the strip count.
+  Matched profiles do not change. Above the winglet fold note angle the VLM
+  rating is at most MODERATE, because the joint approximation is not
+  verified. This also changes coplanar joins of two different profiles,
+  because the loads must be continuous in the fold angle. Before, the
+  shared chord used the mean of the two profiles. Now it uses the smaller
+  profile. The lift of such a split wing becomes a little smaller when the
+  larger profile is on the inner half.
+- VLM in sideslip: when the tip rays of a free-stream wake fold back over the
+  planform (faired, strongly tapered tips; geometry of Miranda, Elliot and
+  Baker, NASA CR-2865), the result has a trust note and its rating is at most
+  MODERATE, because the tip loads then depend on the mesh. Use the body-axis
+  wake or a relaxed wake. Before, such cases gave arbitrary loads rated HIGH
+  (CL -1289 on a faired tip of aspect ratio 0.9).
+- On narrow cambered tip strips, the camber height is reduced continuously
+  toward the chord plane over a spanwise window, with a factor from the loss
+  of normal influence (chord-plane approximation, Mason); section slopes and
+  inboard heights do not change. Faired tips now give mesh-converged loads
+  with the body wake (before: CL -108 at 80 strips). Results of such tips
+  change slightly (CL by 0.2 % or less in free air); ordinary wings are
+  unchanged. Planform gradients include the reduction factors.
+- The VLM strip-lift jump trust rule uses a limit that does not depend on the
+  mesh, so ordinary cosine meshes are no longer rated UNRELIABLE; a large jump
+  or an ill-conditioned solve still gives UNRELIABLE. A wake ray that passes
+  within one core radius of a control point gives a trust note.
+- The span axis of planar swept twisted sections no longer tilts (VLM and 3D
+  panel strip metadata), so a pure section moment adds no spurious roll or
+  yaw. A joined root with an acute opening (for example 80 deg dihedral with
+  incidence) is refused.
+- The GPU post-processing test of wide swept root strips no longer rebuilds
+  the pressure Kutta result on the trailing-edge panels from the body gradient
+  only. The edge potential corrects these panels, and this correction is host
+  code that both backends share. The test rebuilds all other panels from the
+  returned doublets and checks the pressure jump on the trailing-edge pairs. A
+  separate test compares the independent CPU and GPU solves with a bound from
+  the condition of the unit system. The strict round-off bound is a strict
+  expected failure.
+- Ventorum-2D on closed sharp trailing edges: the edge keeps one averaged
+  stream-function equation and extrapolates the mean outgoing speed with the
+  panel lengths, in the inviscid and the coupled solver alike; the wake
+  sensitivity adds the local source-difference term; a sharp-wake velocity
+  jump above twice the larger end speed is rejected as a candidate. After a
+  rejection, one retry warm-starts from a cold start at a smaller angle. A
+  gap inside the sharp-edge tolerance is closed at the mean end point. NACA
+  4412 at 0 deg and Re 1e6 now gives Cl 0.462 (XFOIL 0.4655; before: a false
+  branch at 0.341). Solver revision 2026-12-13.7.
+- The vortex lattice puts a chordwise panel edge exactly at every control hinge
+  and at the stored hinge station of a flapped section, for uniform and cosine
+  spacing, with the requested chord count. A hinge no longer snaps to the
+  nearest edge: on a NACA 0012 wing with a hinge at 0.85 chord and 16 uniform
+  panels the control flap derivative was 13 % low before. Control and shape
+  flaps now agree within about 3 % and converge with refinement. Results of
+  controls whose hinge was not on an edge change; clean wings and one-row
+  lattices do not. Where a set of flap strips with more than one hinge
+  meets a clean strip or a joined surface, each strip moves one node, so
+  that the legs at the strip edges coincide on cambered sections. Two hinge
+  rows on one strip closer than 0.25 times the local panel give an input
+  error with a chord count that resolves them. Short fitted panels, large
+  spanwise length jumps and long fitted panels in ground effect give
+  warnings.
+- The steady 3D panel mesh refuses two deflected controls on one surface whose
+  nominal transitions would overlap across a small positive gap, or leave a
+  strip narrower than a quarter of the smaller transition width between them;
+  the error names both controls and gives the minimum gap. Before, the
+  builder made a narrow sliver strip and could return loads wrong by orders
+  of magnitude. The moving-control rig applies the same minimum gap. Exactly
+  shared edges and explicit gap closures are unchanged.
+- Ventorum-2D predicts laminar onset inside the coupled transition interval
+  (Drela and Giles 1987; Drela 1989; Fidkowski 2022), so the interval no longer
+  alternates between two stations at a low critical amplification factor.
+- Ventorum-2D solves sparse or unevenly spaced coordinate files on an internal
+  spline mesh with curvature-based spacing when the input panels are too
+  uneven near the nose, and maps the results back to the input nodes. The
+  returned coordinates keep the input node count. A second, finer internal
+  mesh gives an uncertainty of the loads in the result details and reasons.
+  Public sections with 61 and 97 points that failed at every angle now
+  converge; dense clean sections are unchanged.
+- Two-variable decambering of the VLM viscous coupling matches the equivalent
+  airfoil moment (Stadlberger 2016) instead of the polar moment, so the free
+  wing tips can unload. It now converges with mesh refinement on rectangular,
+  tapered and swept wings with a polar Cm0, where it stopped at the tip guard
+  before. Interior strips of cases that converged before change by up to 0.008
+  in Cl and 0.015 in Cm. One-variable coupling does not change.
+
+- The planform adjoint differentiates the moving camber points through the strip
+  lift slope (it was 5 % to 18 % wrong on cambered wings whose section slope
+  varies along the span), and the nonlinear lifting-line adjoint uses the
+  circulation lift of polars that have it (gradients and input error bars
+  raised an error before).
+- The section twist axis of a symmetric wing or a mirrored pair blends from the
+  y axis at the root to the dihedral-tilted axis over a span distance derived in
+  the theory manual. A symmetric wing and the same wing built as a mirrored pair
+  now give the same loads to round-off, and the root strip no longer folds on
+  wings with dihedral and incidence or twist. A strip whose edges point in
+  opposite span directions is refused. Wings without dihedral or without twist
+  and incidence give bit-identical CPU results.
+- Steady control seals between touching controls use the hinge of each edge for
+  the control point, the normal, the leg bends and the leg forces, and the
+  normal of a panel turns with its control point when that point lies on the
+  flap. Results change where a flap side edge meets a seal (up to 7 % in CL on a
+  coarse test wing) and for plain flaps with a section slope above 3 pi per
+  radian. The unsteady control rig uses the same rule; its sealed flap slopes
+  agree with the steady difference to about 1e-3 (time march) and 4e-4
+  (harmonic limit).
+- One-row VLM pitch damping and section hinge moments scale with the
+  Prandtl-Glauert factor on all backends. The Warp float32 leg moment uses a
+  compensated cross product; GPU float32 results move toward the CPU float64
+  result by 6e-8 to 1e-5.
+- The lift-slope clamp warning is kept on cached lattices and reaches the trust
+  warnings.
+- Ground validity, the lifting-line ground refusal and the ground trust rules use
+  the largest physical chord, so a small reference chord no longer hides ground
+  proximity. The ground results keep h_over_c on the reference chord and report
+  the physical ratio in h_min_over_c.
+  For a tapered wing with the default reference chord (the mean aerodynamic
+  chord), the lifting-line refusal now uses the root chord and starts at a
+  larger height.
+- Two-variable decambering of the viscous coupling is bounded at the tip, and a
+  trust warning reports the remaining tip moment error when it grows with
+  refinement.
+- The viscous 3D panel coupling keeps the pressure moments when a polar has no
+  Cm data, follows the attached branch of the section curve near its peak, and
+  uses the actual main strip count for its trust checks.
+- The 3D panel time stepper includes the transition strips of part-span flaps
+  and starts a steady case from the converged solution.
+- The slender-body crossflow factor applies at every separation station, and
+  slender-body forces are reported in wind axes.
+- `AirfoilShape.max_camber()` returns the camber of largest magnitude with its
+  sign and position: an inverted section can give a negative value, and a
+  deflected flap can move the maximum aft.
+- The repanel tolerance scales with the chord. The 2D boundary-layer march gives
+  a transpiration value at each station and uses the onset of amplification
+  for free transition in the direct march.
+
+- Ventorum-2D detects an isolated coordinate error near the leading edge (a
+  displaced station) and corrects it locally before the solve, with an input
+  note. The outlier test is the studentized deleted residual of a local
+  least-squares fit. The check covers only one displaced point or a local
+  abscissa defect near the nose, and it skips a broadly irregular contour.
+  `check_input=False` on `solve_viscous` and `ViscousCase` turns it off. A
+  NACA 0009 with one nose station displaced by 0.13 % of the chord now
+  converges at every angle, in free air and in ground effect, with loads within
+  2e-6 of the clean section. Clean sections give the same results as before.
+- The tuner checks the free memory (and the free commit on Windows) before each batch trial and reduces or skips the trial instead of failing with a MemoryError; a MemoryError ends the larger trials and keeps the completed ones. Without a memory reading (macOS) it tries all worker counts.
+- The tuner self-check compares thread counts in interleaved pairs with a minimum sample time and a noise allowance (two noise standard deviations from the median absolute deviation, divided by the square root of the pair count), so timing noise at millisecond case times no longer drops good entries; the profile records the proposed, confirmed and kept counts.
+- A serial `run_cases` keeps the forced or tuned single-case thread count instead of the plan count.
+- A ground-effect sweep refuses heights or angles that are not in increasing or decreasing order, or that repeat, before solving: `np.gradient` over an unordered grid gave wrong height and angle derivatives without a warning.
+- The agent payload `max_alpha_eff_deg` gives the signed effective angle of largest magnitude (it took the signed maximum, wrong at negative incidence).
+- The mesh-convergence plot no longer draws the recommended panel count on the error axis; the sweep summary plot reads its angles from the results; the distribution plot title names the solver of the result.
+- The inviscid and viscous 3D panel solvers impose equal pressure for the edge-reconstructed trailing-edge velocity at a common edge. Ventorum extends the auxiliary potential of Bose (1994) to three dimensions. The Newton step uses the positive speed root near a reversal on the selected side. Near the ground, a tip strip can now converge on the outflow root instead of the reverse root: its wake strength changes, but CL and CDi change only slightly. Meshes with separate corners retain the ordinary panel gradients. The default Morino solution does not change.
+- The common-edge fit can change pressure Kutta lift by several percent on coarse meshes. Relative to the ordinary panel gradients, CL rose by 5.4 % in the 6 x 6 sideslip test. On the rectangular NACA 2412 wing in free air at 4 deg, the increase fell from 1.2 % on a 20 x 40 mesh to 0.33 % on a 40 x 80 mesh.
+- The result gives the ordinary panel-gradient jump separately. The viscous solver keeps this diagnostic in the trust notes. Reverse flow lowers the trust rating and gives a warning with the strip indices. A pressure refusal in a batch leaves the other conditions available.
+- Unsteady ring lattices keep both steady vortex legs at a sealed control join
+  where the edge hinge and the strip hinge differ, and use the same vortex core
+  on both copies of each sealed return leg, also when a hinge lies between
+  chordwise grid lines. Time-domain and harmonic control derivatives at
+  incidence now follow the steady VLM difference (before: CL_delta 0.74 instead
+  of 1.78, and Cm_delta with the wrong sign, for a flap at 6 deg on 6 chordwise
+  panels).
+- The harmonic solver adds the section quarter-chord couple (polar Cm0 and
+  dCm/dalpha) to the mean and perturbation moments. Rate, control and
+  finite-frequency moments change; forces and ring strengths do not.
+- The section stall checks of time, indicial and free-flight histories use the
+  criterion of Leishman and Beddoes (1989): the potential normal-force
+  coefficient (circulatory and apparent mass, at the local dynamic pressure)
+  passes through a first-order lag with the NACA 0012 time constant and is
+  compared with the static stall limits. A short gust can now pass without a
+  stall penalty; a note says when the nominal strip_cl alone crosses a limit.
+  Stall penalties, warnings and ratings can change. The forces and strip_cl do
+  not change.
+
+- Ventorum-2D checks its boundary-layer station set against the stagnation rule at full coupling and restores a dropped node when the converged state requires it, so the converged result no longer depends on the start path or the precision (station disagreements between converged paths: 46 of 255 to 0 of 245 on a survey grid; float32 and float64 Cd on NACA 0012 at Re 1e6 and 2 deg: 0.2 % apart before, equal now). Some converged values change; a few direct Newton paths that converged on an inconsistent station set now fail and fall back. Cold and warm starts keep their station set, and the next angle of a sweep starts from the state before a correction. A result whose own set passes the rule stays valid when the other set does not converge; the reason then states that the gap is unavailable. On a 284-point review grid (NACA 0012, 2412, 4412 and 0021; Re 1e5 to 6e6; free and forced transition, ground effect and flaps) no convergence flag changes. The largest changes on converged points are 3.9e-5 in Cl, 2.2e-6 in Cd, 2.3e-5 in Cm and 3.8e-4 in transition x/c; 38 of 250 change by more than 1e-6.
+- The vortex-lift trust penalty of low-aspect-ratio wings also applies above
+  55 deg of sweep and names leading-edge vortex lift. A negative stall warning
+  names Cl_min.
+- The Raymer wing form factor follows the published equation (section 12.5):
+  the sweep factor multiplies the whole factor, so a thin swept surface can have
+  a form factor below 1. `DragComponent` accepts any finite positive form
+  factor, and the Raymer method accepts zero thickness.
+- A flapped airfoil made with `with_flap` keeps the original section nodes ahead
+  of the hinge, the nose node included, in the default repaneling, and splits
+  its surfaces at the stored nose. The spurious camber and the divergent
+  first-panel tilt at the nose are gone. Flap loads and derivatives can change
+  slightly (dCL/ddelta 0.3 % on a NACA 0012 wing with a 25 % flap).
+- `with_flap` stores the hinge station in the reference geometry
+  (`SectionReference.hinge_x_c`, optional; JSON files and pickles without it
+  still load), and the vortex lattice uses it to map the flap chord. For
+  section points without a stored hinge, the corner search of the lattice also
+  finds a corner that a fine grid spreads over two nodes, and a deflected
+  section without a hinge gives a mesh warning in the trust notes. Before, a
+  large flap deflection on a fine grid could lose the hinge, and the lattice
+  then mapped only the last chord interval and gave much less flap lift.
+- A table blend keeps the circulation lift when only one table has it.
+- The mesh study with a supplied reference result solves the reference sweep,
+  builds counts below the reference, and states when the chosen mesh failed a
+  safety check.
+- Trim refuses non-finite alpha bounds. Control-derivative results record the
+  convergence of each case, and the derivative matrix reports CD_total when a
+  group uses it. A nonlinear restart replaces a non-finite first residual.
+
+- The GPU nonlinear lifting line uses the circulation lift and slope of a polar that has both lift definitions, as the CPU does; it used the pressure lift (1.6 % lower CL on the test wing).
+- The free-flight trim moment is transferred to the centre of gravity with the near-field drag in all cases, so it no longer depends on the aircraft reference point when profile drag is off.
+- A linear section next to a tabulated section gives its analytic lift to both the pressure and the circulation channel, so the blend keeps the circulation curve.
+- The private unsteady 3D panel stepper refuses a positive Mach number before the factorization, as the steady panel solver does.
+- The float32 GPU solve of the 3D panel method adds one step of mixed-precision iterative refinement with the same float32 factors. The residual uses the float64 system. The step applies to the unit onset solutions and to the wake strip sensitivities of the pressure Kutta condition. The surface gradient uses the refined float64 doublets before rounding. Against the float64 CPU solve the relative error of Cp falls from up to 3e-4 to below 4e-7 on an AR 8 wing and from up to 1e-5 to below 4e-7 on swept test wings. The relative error of mu, CL, Cm and both induced-drag values is below 1.3e-6. With the pressure Kutta condition the relative error of Cp on the AR 8 wing falls from 5e-4 to below 1e-9.
+- All panel kernels (numpy reference, Numba, Warp and PyTorch) regroup the denominator of the van Oosterom and Strackee solid angle when its terms cancel, for a target near a thin panel. The cancellation test uses the machine epsilon of the kernel arithmetic. On a set of thin rectangles the relative error of the float64 doublet potential falls from up to 3e-7 to below 1e-12. Float64 panel results change by at most 1e-10 relative, and the float64 GPU and CPU results now agree to 1e-11.
+- The 3D panel surface gradient on the first three nose rows of a wide swept root strip uses panel-centred directional differences along the grid (Maskew, NASA CR-4023, 1987; five-point quadratic fit along the chord arc), instead of a node fit that extrapolated the doublet strength across the nose. On a 45 deg swept AR 5 wing at 6 x 36 uniform panels the first root nose Cp was -19.0 / -13.9 and is now -0.86 / -0.26. Only those panels change. The directional rows enter with a weight that rises from 0 to 1 as half the leading-edge offset across the root strip increases from 0.7 to 0.9 nose radii. Meshes with narrow root strips (for example the default cosine span with 16 or more strips at 30 deg sweep) keep their results bit for bit; uniform meshes with many strips now also use the directional rows.
+- The two-variable viscous lattice coupling uses the clean control points for the second mode in both the section and the lattice, after Mukherjee and Gopalarathnam (2006); on flapped strips the lattice used the turned points, which added an onset change with no matching section term. The section chord at the control station is the projection of the clean edge vectors on the strip chord axis, so the linear identity holds to round-off on twisted wings (it held to about 1e-4).
+- Continue installation with Numba and numpy if compiler setup or the Cython kernel build fails.
+- Add the repository root to the pytest search path so tests can import `validation` from another folder.
+- Probe XFOIL before the runner and agent integration tests. Report missing or unusable polars with the XFOIL output.
+- A ground-effect sweep refuses the 3D panel and Fourier solvers before it starts, with the same message as a single case (it returned NaN with the message in its errors).
+- The viscous lattice coupling projects each strip section at its control station with one chord scale. On swept wings with non-uniform spanwise spacing the vortex and the control point were projected at different span fractions, which added a false chordwise offset and changed the section slope (up to 0.64 per rad on a 45 deg swept cosine mesh). Unswept and uniform meshes do not change.
+- The control schema gives `hinge_x_c` an exclusive maximum of 1, as the parser requires.
+- Each trim record in `surface_deflections` gives the zero-based `control_index` of the control in its surface. Two controls with the same name on one surface of the Python interface then give records that can be told apart.
+- The 3D panel theory manual and the compressibility page state the current GCI range and Mach limits.
+- Check the change in lift, drag, pitching moment and both transition
+  positions before Ventorum-2D accepts a Newton solution. A small
+  residual alone could give inconsistent lift near stall. An angle
+  that exhausts its attempts returns a failure reason and NaN loads.
+  The change of a damped or Levenberg-Marquardt step is scaled to the
+  full Newton correction, so a short step cannot confirm the test.
+  Converged loads change within the tolerance. On the 284-point review grid the flags do not
+  change, and the largest changes are 7.5e-7 in Cl, 1.2e-7 in Cd,
+  7.7e-8 in Cm and 1.9e-7 in transition x/c. The final Newton solve
+  takes one more iteration at 141 of 250 converged angles. NACA 2412
+  at Re 6e6 and 18 deg (120 panels) changes from Cl 1.73268302 to
+  1.73268271. The former solve stopped with a lift change of 4.6e-6
+  in its last step.
+- Use both mesh changes for numerical error bars above the formal order of
+  two. Give no interval when the three mesh values oscillate.
+- Use 400 odd terms in Glauert's monoplane reference to resolve the printed
+  lift slope of tapered wings.
+- Report fixed trim settings by surface when controls with the same name
+  have different deflections. Keep a single setting when they agree.
+- Check the dense LU work of Ventorum-2D polar calls against a separate
+  budget. Include retries, damping trials and continuation steps.
+- Tune independent cases through `run_cases`. Store a separate worker plan
+  for sweeps on one lattice. Limit automatic plans to the process affinity
+  mask and the Numba thread limit.
+- Include the GPU name in the machine fingerprint. Ventorum now ignores
+  old profiles and gives a reminder to retune once on a quiet machine.
+- Generate the README quick start, flight examples, 3D panel yaw damping
+  and spanwise convergence values with `validation/document_numbers.py`.
+  Use `--check` to detect stale results.
+- Resolve panel lift in the strip section plane and pitch about the strip
+  span axis. The stall check now sees the loads on fins and V tails.
+- Weight the trailing-edge gradient equations by inverse distance to reduce
+  the pressure Kutta error at a root kink.
+- Keep full-rank panel node fits to prevent pressure spikes at swept wing roots.
+- Report a panel wake below two main surface spans in the trust notes.
+  Refuse a wake below half a span because it can reduce lift and induced drag.
+- Include the zero-lift shift of both decambering modes in the section
+  angle and its derivative. A change in the polar moment alone could
+  cause a large error in lift, even on a straight wing.
+- Reject two-variable decambering for the lifting line and for a vortex
+  lattice with `n_chord=1`. Their single bound vortex cannot give the
+  section pitching moment about the quarter chord.
+- At severe stall risk, the steady viscous coupling now warns that a
+  linear section polar has no stall and the coupling over-predicts lift.
+  The penalty stays the same.
+- The steady viscous coupling now warns that the post-stall solution can
+  depend on the starting angles. It no longer recommends a change to the
+  nonlinear lifting line. All trust penalties stay the same.
+- The nonlinear lifting line matches the strip circulation to the circulation
+  lift of a polar that holds it (Ventorum-2D), in free air and in ground effect,
+  as the viscous coupling does.
+- Use surface pressure for Ventorum-2D lift in free air and in ground effect.
+  This changes free-air `Cl` in both `solve_inviscid` and `solve_viscous`.
+  Both solvers and their polars keep circulation lift separately.
+  The 3D panel viscous coupling now uses inviscid pressure lift for its
+  section reference curve in free air as it already did in ground effect.
+  For a NACA 0012 with 161 points at 4 deg, the free-air reference lift
+  decreases by 0.05 %.
+- Use circulation lift when available in the lifting-line and vortex-lattice
+  viscous couplings at all heights. This restores the free-air result and
+  removes the spurious lift increment far from the ground.
+- Check both 2D lift values against the exact Karman-Trefftz solution.
+  Compare pressure lift with circulation lift in the verification report.
+- Warn when a saved Ventorum-2D free-air table records an old solver
+  revision that used circulation lift for `Cl`. Rebuild it for pressure lift.
+- Explain failed trips when the last iterate has a low momentum-thickness
+  Reynolds number at forced transition. A trip at zero remains valid.
+  If the flap solver uses up its work budget at zero deflection, the
+  message now includes the original reason for the failure.
+- Warn below a chord Reynolds number of 1e5 in viscous section solves.
+  Keep the warning for converged angles in `ventorum_airfoil_polar`.
+  Give the measured convergence counts in the Ventorum-2D manual.
+- A clean section whose side ends just short of the chord (the lower side of a
+  cambered NACA section in the unturned frame) gets the same end mapping of the
+  mean line as a deflected flap; default 161-point designations do not change.
+- Keep the section angle and reference chord in the VLM mean line.
+  The zero-lift angle depends much less on the section point count.
+  Include the stored reference geometry in the lattice cache key.
+- Map each short side of a deflected section to the last panel edge.
+  Keep the forward part and hinge station fixed. This preserves the
+  flap drop and prevents a false slope reversal.
+- Sample both sides of a section on one grid and merge close stations.
+  Give the nose its own cubic on the resampled grid to limit oscillations
+  in the VLM mean-line height and slope.
+- Identify shared leg segments in gradients to avoid cancellation errors
+  on cambered wings.
+- Use at least 16 automatic chordwise panels for a VLM mean line.
+  Add a trust note when a smaller mesh can miss the camber moment.
+- Flag a control point shift that can change camber lift, flap effectiveness
+  or the aerodynamic centre on a chordwise lattice.
+- Clarify in the solver and compressibility guides that the penalty
+  starts above Mach 0.3. At the limit the rule gives no penalty.
+- Include profile drag in rate and height derivatives when it occurs
+  only at a stepped condition.
+- Check the effective lattice size before mesh construction. A large
+  unused spanwise default no longer prevents a small solve.
+
+- Reject unknown Ventorum-2D polar options before checking their values.
+  Only the flap solver accepts the continuation step.
+- Accept `double` and `float` again as batch precision names for float64 and float32.
+- Check the Newton tolerance and iteration limit in `finish_angle` and
+  `restart_false_branches`.
+- Describe the lattice, panel and Fourier memory checks in the solver guide.
+- Check the effective surface counts for panel and Fourier solves so a larger
+  unused default does not prevent a solve.
+- Allow a direct panel solve without a default spanwise count when every
+  surface supplies its own count.
+- Include the additional eigenvalue work matrix in the Fourier memory check.
+- Check the real lattice size after the automatic chordwise count, also for a cached lattice.
+- Keep the base flight condition of static, rate, height and dynamic derivatives
+  when the caller reuses the input.
+- Reuse section designations and unchanged shape files in the lattice cache.
+- Use the projected main-wing aspect ratio for trust in the 3D panel solver
+  and viscous coupling. Keep coefficient references unchanged.
+- Match viscous panel states to the input conditions before returning the
+  results with their own copies.
+- Keep the main-wing aspect ratio when a rigid transform moves the lattice.
+- Include profile drag in control derivatives when it occurs only on a step.
+- Give the peak Mach time in seconds as `peak_local_mach_time_s` in the
+  indicial response agent tool.
+- Give the actual step amplitude in the float32 indicial response note.
+- Describe the dispatch field `profile` as a boolean in both guides.
+- Report whether a machine profile was active in each 3D panel dispatch record.
+- Keep library paths out of GPU availability messages. Give the exception type.
+- Report positive zero for rounded airfoil moment reference coordinates.
+- Use the same ground input for the 3D panel solve and its result. A bank
+  angle near a rounding boundary could prevent a configuration lookup.
+- Check the size of the 3D panel mesh before dense assembly, including
+  surface counts, control panels, tips and symmetry.
+- Include the quadrature matrices and sine tables in the Fourier memory
+  check for the selected term count.
+- Use the free-air chordwise default in the automatic lattice size check.
+- Refuse a single chordwise panel on the 3D panel path. Stop the SciPy
+  solve on a zero pivot before it returns non-finite strengths.
+- Check settings and the moment reference point on direct 3D panel calls.
+- Keep the pressure force and moment coefficients when the reference
+  force is positive and very small.
+- Clarify the round-off agreement of cached ground solves with GMRES.
+- Refuse a panel kind count that differs from the surface panel count.
+- Describe the 3D trailing-edge length used for the Trefftz node core.
+- Report the device and precision in each 3D panel result so that trim
+  applies the float32 tolerance floor on the GPU.
+- Include the PyTorch work tensors in the panel GPU memory estimate.
+- Update the far-field yaw damping values for the current Trefftz rule.
+- Give the default lift bias from the chordwise panel rule in both manuals.
+- Keep a copy of the solved flight condition in each result. A later
+  change to the input no longer changes the moment axes or the summary.
+- Use the projected main wing for the aspect ratio in lattice and Fourier
+  trust checks. Keep the user references for coefficients and span efficiency.
+- Check the Fourier station lift and effective angle against each local
+  polar. Warn when the fitted lift law extends past stall or the table.
+- Integrate Fourier profile drag, its moments and the section moment
+  across changes in the tabulated law between wing sections.
+- Include the stated Mach number and the correction status in agent
+  condition records.
+- Reject invalid section outlines before the lattice uses their mean lines.
+- Use section coordinates in lattice cache keys so changes to a shape
+  file take effect on the next solve.
+- Blend linear and tabulated sections on the table angles along the span.
+- Keep the mean-line boundary condition in planform gradients for
+  symmetric sections with a flat mean line.
+- Explain that the strip angles on a mean line use the polar zero-lift angle.
+- Correct the description of round-off with the 3D panel ground solver cache.
+- Give the measured difference in induced drag of rectangular wings at
+  equal lift with the aspect ratios of the comparison.
+- Keep the bank angle and stated Mach number in each Fourier sweep result.
+- Reject repeated section span fractions before the Fourier sweep check.
+- Accept a single angle in a direct Fourier sweep.
+- Check instance inputs before type conversion. Check all instance objects
+  and worker settings before parallel execution.
+- Report GPU pipeline availability and the reason for a CPU fallback
+  separately from GPU detection. Warn once when `VENTORUM_DEVICE=gpu`
+  requests an unavailable GPU.
+- Report an active profile as a boolean in CPU and GPU lattice dispatch
+  records. Return only the profile file name from the tuning tool.
+- Refuse tuning when `VENTORUM_DISABLE_AUTOTUNE` prevents candidate
+  settings from taking effect.
+- Describe the loaded profile and its Ventorum version in the machine
+  report. Flag a newer file. Include detected GPUs in new profiles and
+  warn if a cost model belongs to a different GPU.
+- Correct the tuning duration guidance and remove the fixed speed ratio
+  for quick runs. Explain when tuning blocks the agent server.
+- Document profile schema 4 and the panel cost model. Include the bound
+  rings, image work and both LU factorisations in the agent work estimate.
+- Correct the float32 guidance for large lattices and sweeps. Explain why
+  a CPU restart past maximum lift can depend on the GPU precision.
+- Correct the panel plane tolerance and the GPU lattice cache estimate.
+  Document `VENTORUM_GPU_KERNELS`, optional Warp kernels and the GPU
+  choices that are independent of the CPU setting.
+- Record the macOS limits for XFOIL paths, memory checks, Accelerate,
+  core types, PyTorch wheels and the polar cache.
+- Keep the cached free-air LU factors and give each 2D case private pivot
+  indices. Concurrent polar calls now give the sequential values.
+- Refuse a singular trial in a float32 viscous batch. Keep the residual of
+  a failed case and continue the other cases.
+- Run the requested XFOIL angles and match the printed angles before
+  clipping the range. Check fractional grids with XFOIL and the test double.
+- Mark intervals across failed XFOIL angles on fresh and cached polars.
+- Check coordinate files before starting XFOIL. Use short local file names
+  and report a missing polar file separately from a convergence failure.
+- Map section points to unit chord without rotation in the XFOIL source.
+- Check XFOIL source conditions, angle dimensions and solver options before
+  a run. Accept coordinate file paths as Path objects and document the sweep.
+- Include the XFOIL runner revision in the polar cache key.
+- Report invalid polar archives with a ValueError that names the file.
+- Store numpy values in polar table metadata as plain JSON values.
+- Refuse multidimensional table axes and invalid source return types.
+- Explain how an empty table slice affects viscous coupling.
+- Keep the airfoil tool wake and transition fractions in section chords.
+  Check the physical wake length in single, flapped and batch solves.
+- Set the airfoil polar defaults from the normalized section before
+  repaneling. Check the tool against the viscous solver.
+- State the iteration limit per Newton solve in the airfoil tool and guide.
+- Read airfoil polar warnings from the solver rows so concurrent calls
+  keep their own warnings and leave the process warning settings intact.
+- Use the precision of each solve for the numerical error bars. Apply a
+  float32 round-off floor and identify mixed precision.
+- Check surface panel counts and use the main surface refinement ratios
+  when all surfaces override the spanwise count. Flag repeated meshes.
+- Validate error-bar inputs before mesh construction. Require three values
+  and three panel counts for a coefficient bar.
+- Limit the convergence warning to the three levels of the bar.
+- Export non-finite input variance shares as JSON null.
+- Describe the method used for each convergence state.
+- Document the directional panel bar states and the order of the levels.
+- Check error-bar coverage with the default spacing and test float32 bars.
+- Show narrow intervals in summaries. Document the automatic solver and
+  the spanwise error bar of the 3D panel solver.
+- Accept different surface mesh overrides when both error-bar layers
+  describe the same physical geometry.
+- Exclude the profile-drag moment for free-flight trim and the incidence
+  step response for every moment reference, so that the steady force and
+  moment describe one load.
+- Include hinge and intermediate chordwise nodes in each tip clearance.
+- Include profile drag in static drag derivatives when it occurs only
+  at a stepped condition.
+- Explain the amplification of float32 round-off in indicial responses.
+- Give the gust velocity and the time of peak local Mach number unit
+  suffixes in single and batch time-response and free-flight tool results.
+- Use the example incidence for the starting and steady lift coefficients
+  in the free-flight guide.
+
+- Check transition and Newton settings before 2D viscous solves and polar
+  cache lookups. Reject invalid batch precision and flap steps.
+- Check station data, Reynolds numbers and initial momentum thickness before
+  a direct boundary-layer march.
+- Clarify the 2D lift definitions, the meaning of separation flags after a
+  failed solve, batch execution and the laminar Newton step limit. Correct
+  the sources of the shear-stress lag equation and wake initialization.
+- Check both stagnation similarity Jacobians, the flap iteration count and
+  independent reference values for the boundary-layer closures.
+- Add polar section moments to each CPU and GPU time step when the strip has
+  no geometric camber. Free-flight trim and marching loads use the same term.
+- Match moving control geometry and velocities to the lattice builder at
+  transition seals between controls with different hinge fractions.
+- Clear stationary ground-image load caches when a time step is restored,
+  including the mean-pose trim probe in frozen free flight.
+- State the mean-attitude moment axes of harmonic incidence derivatives and
+  their roll and yaw offsets from derivatives on moving body axes.
+- State the free-air body-wake limit of harmonic pitch and plunge responses
+  and add the limit to the result notes.
+- Use a one-sided callable rate at the last time sample and report callable
+  failures as input errors with the input name and time.
+- Refuse a time march before allocation when its persistent wake buffers
+  exceed the documented memory limit.
+- Raise `GroundStrikeError` for a mean geometry in the ground in both single
+  and batch time-response calls.
+- Return the finite zero-frequency pure pitch response using the same
+  heave-rate limit as the dynamic derivatives.
+- Correct the free-air height axis in the shear guide and docstring.
+- Name the existing GPU ring kernels in the kernel module docstrings.
+- Count packed core-radius squares in the wake cache memory limit.
+- State that unsteady loads and their steady metadata use no compressibility
+  correction in the warning about a stated Mach number that differs from speed.
+- Viscous section-mode VLM keeps the Glauert flap shift once. A thin-airfoil
+  polar preserves the inviscid lift with one chordwise panel.
+- Viscous chordwise VLM adds only the polar moment departure from the
+  thin-airfoil flap moment already in the lattice forces.
+- Panel strip induced angles include local incidence, twist and onset from
+  body rates.
+- Panel meshes refuse clockwise sections and coordinates without a unit-chord
+  leading-edge and trailing-edge reference.
+- Control gradients resolve the automatic solver before a neutral-control join.
+- Ground-effect gradients use the same free-stream wake as the production solve
+  when the body-wake option is replaced.
+- Repeated surface names now give a clear gradient scope error before the solve.
+- Viscous VLM at nonzero Mach reports the missing section compressibility rule
+  in a runtime warning and the result trust notes. The coupling model is unchanged.
+- Viscous panel polars use partial control deflections at sealed transition strips.
+- With body rates the viscous panel residual, its response, polar Reynolds number, profile drag
+  and section moment use the local strip onset speed and dynamic pressure.
+- Proportional panel meshes give their actual strip counts to the trust error model.
+- Panel cache documentation states round-off agreement for ground GMRES solves.
+- Panel backend and ground-solver descriptions match the implementation.
+  Pressure-Kutta warnings give the actual completed iteration count.
+- Triangle doublet potentials skip the collapsed second triangle near a closing
+  edge in NumPy, Numba, PyTorch and Warp. Equivalent repeated-corner layouts use
+  the same triangle projection frame.
+- `mesh_aircraft(half=True)` refuses one-sided surfaces before it builds a mixed mesh.
+- Panel control geometry documentation allows a rotated trailing edge aft of unit chord.
+- Gradient solve-count and factorization descriptions match the implementation.
+  Coupling warnings give the actual completed iteration count. The panel coupling
+  docstring identifies the result keys that belong to lattice models only.
+- Refuse clockwise user sections and repeated consecutive points before 2D
+  panel assembly. Keep an explicit internal path for mathematical image bodies.
+- Select the boundary-layer march start for each batch row, on CPU and GPU.
+- Refuse invalid wake counts and lengths at every viscous 2D entry point.
+- Refuse non-finite viscous 2D angles and ground heights before assembly.
+- Refuse leading-edge sweep near 90 deg and solver counts whose estimated
+  dense influence matrix exceeds the stated memory limit.
+- Keep missing source angles as NaN in polar tables. Use an absolute angle
+  match tolerance instead of a fraction of the requested angle spacing.
+- Keep an empty source polar as a NaN table slice.
+- Refuse inconsistent Lednicer counts unless the points form a valid Selig
+  section. Keep Selig sections whose first point resembles a counts line.
+- Resolve relative coordinate paths before the external airfoil process starts.
+- Preserve the fitted lift slope when a section flap shifts a tabulated polar
+  without a zero-lift crossing.
+- Refuse conflicting flight-condition shorthand in solver instances.
+- Budget ground-effect trim for the largest chordwise count of any pass.
+- Warn when an atomic polar-cache replacement fails and keep the solved polar.
+- Mark unsolved stagnation-node momentum thickness and flat-plate leading-edge
+  skin friction as NaN.
+- Refresh the 2D cache revision. Document the march acceptance tolerance and
+  the two trailing-edge extrapolation rows in the node index.
+- Report a singular batch host warm start as a failed angle.
+- Accept odd requested panel counts for NACA section polars.
+- Refuse one-angle polars for interpolation. Keep single-angle source records
+  available to polar builders.
+- Place a flap hinge at the specified fraction of the section's own chord.
+- Preserve circulation lift when a section flap shifts a tabulated polar.
+- Check parallel worker requests before early returns. Reject invalid tuned
+  counts and divide kernel threads among the active workers.
+- Mark direct instance analyses and sweeps as completed for case selection.
+- Return the same polar row for repeated requests of the same angle.
+- Name time-response and free-flight control histories with radian units.
+- Use the shared control-deflection limit in the trim solver.
+
+- `time_response`, `time_response_batch`, `indicial_response`, `free_flight` and
+  `free_flight_batch` refuse a commanded control deflection above the limit of a built
+  deflection (30 deg, `MAX_CONTROL_DEFLECTION_DEG` of `ventorum.geometry.controls`) with
+  `InputError`. The check covers each physical control of the commanded name; an increment
+  input is checked after its addition to the built deflection, and a state-dependent
+  free-flight command when it is evaluated. Before, only the shape and the finiteness of a
+  command were checked, so a 31 deg or a 180 deg command gave loads with a HIGH trust
+  rating.
+
+- `dynamic_derivatives`, `time_response`, `indicial_response`, `free_flight` and their batch
+  variants solve their steady metadata (base state, free-flight steady imbalance, indicial
+  steady limits) without a compressibility correction when `condition.mach` is stated, as
+  their incompressible loads do. Before, a stated subcritical Mach number changed the
+  steady base and trim (2 % of the base CL at Mach 0.25) but not the marched or harmonic
+  loads, and in ground effect these tools raised `ValidityError`. The trust checks keep
+  the stated Mach number.
+
+- `AirfoilShape.max_thickness` and `AirfoilShape.max_camber` search over the chord of the
+  section (leading edge to trailing edge of its reference geometry) and give the station
+  as a chord fraction from the leading edge. Before, they searched x in [0, 1] of the
+  stored frame, so a section moved along x gave (0, 0). The values of a section with its
+  leading edge at the origin and a unit chord do not change.
+
+- The steady force and moment imbalance of `free_flight` and `free_flight_batch` are right
+  when two physical controls on one surface share a name and have different built
+  deflections. Before, the steady trim kept one built deflection per surface and name, so
+  the result depended on the list order (87 N in one case), and a command could give the
+  steady loads of the built geometry although one control changed.
+- The viscous vortex-lattice and lifting-line couplings use the local onset speed of each
+  strip with body rates, as the reported strip `Cl` does (`2 Gamma / (|U_qc| c)`). The
+  residual, the correction response, the Reynolds number of the polar and the output now
+  use the same onset. Before, the residual used the free-stream speed, so with a yaw rate
+  the reported `Cl` differed from the polar lift at the reported `alpha_eff` by up to about
+  9 % in a test case, although the coupling had converged. Results without body rates do
+  not change. This changes the viscous lattice results with body rates.
+
+- The viscous 3D panel coupling gives each strip of a one-sided `mirror_y` surface its own
+  panels, area, 2D section reference and polar. The panel strips of such a surface run from
+  the root to the tip and the lattice strips from the tip to the root; the coupling paired
+  them in the wrong order. Before, the exact mirror image of a one-sided wing changed CL,
+  CDi, Cm, Cl and Cn (Cl by about 0.016 in a test case) and reported the effective angles in
+  the wrong strip order. Now the mirror gives the reflected result to round-off.
+
+- The viscous 3D panel coupling uses the full mesh when a polar dict gives a strip and
+  its mirror strip different polars. Before, the automatic symmetry chose the half mesh
+  from the geometry and the flight condition only, and the left strips silently got the
+  polars of the right strips (CL 0.386 instead of 0.287 in a test case). The vortex-lattice
+  and lifting-line couplings already used the full system in this case.
+
+- The viscous 3D panel coupling (`solve_viscous(..., model="panel3d")`) adds the moment
+  of the profile-drag force to `Cl`, `Cm` and `Cn`. The force of each strip acts along the
+  free stream at the strip quarter chord, as in the lattice loads. Before, the profile drag
+  changed `CDp` only, so a moment reference point away from the quarter-chord line or an
+  unequal drag on the two wing halves gave wrong moments. `SpanwiseResult.Cd_profile` now
+  holds the strip profile drag; it was None. This changes the moments of viscous panel
+  results with profile drag.
+
+- `time_response` and the other time marches give the right loads when two physical
+  controls on one surface share a name and have different built deflections. Before, the
+  last control in the list set the baseline of both, so the result depended on the order.
+
+- The agent work estimate of a harmonic call in ground effect includes the image work
+  that grows with the chordwise panel count. It was up to 10 % below the counted work for a
+  short wake, so a call near the work budget could pass with an understated cost.
+
+- `read_airfoil` reads a named Selig file whose first point has both coordinates
+  above 1 (a shifted section written by `write_selig`). Before, it took that point for
+  Lednicer counts and refused the file.
+
+- The AVL output parsers of the validation tools refuse a number with an incomplete
+  exponent (for example `1.234E-` in a truncated file). Before, they read its first digits.
+
+- Blending two tabulated polars whose angles are Python lists no longer fails.
+  The VLM, linear and Fourier solves of a wing with different root and tip tables
+  failed with an `AttributeError`; list and array tables now give the same results.
+
+- The 2D inviscid panel solver refuses a NaN or infinite angle, ground height or
+  ground pivot with a `ValueError`. Before, it gave NaN coefficients with no error or
+  warning.
+
+- The trust score of a steady solve with body rates applies the Mach rule to the
+  largest local onset speed (free stream and rotation). A yaw or roll rate can raise
+  the local Mach number above 0.3 while the free stream is below it; such a case got
+  a HIGH rating and no warning. The lattice solvers take the largest speed over the
+  leading and trailing edges, so a pitch rate is included too.
+
+- The Fourier lifting line gives the rolling and yawing moments about a moment
+  reference point off the plane of symmetry (they were zero), and its moments
+  include the profile drag at the quarter chord along the free stream (Cm left it
+  out). The results agree with the linear lifting line.
+
+- The float32 check of the batched 3D panel conditions on the GPU compares each
+  scalar coefficient on the scale of the largest force or moment coefficient. A
+  coefficient that passes through zero no longer gets a bound below float32 rounding.
+
+- Tests compare float array reference moments within round-off bounds across
+  platforms. Array structure, discrete values and lattice metadata stay exact.
+  The neutral-control gradient check accounts for finite-difference round-off.
+
+- RESULT CHANGE. Seal a shared vortex-lattice edge between two deflected
+  controls. The open slit there did not converge with the mesh. The edge uses
+  fixed hinges: the mean of the two hinge fractions at a shared node, and the
+  hinge of each neighbour at the ends of a single gap strip. The hinges and
+  rotation axes do not switch when a deflection passes through zero, so the
+  geometry and the gradients are continuous. This also changes the neutral
+  seal next to a control with a different hinge. The change is small on
+  converged spanwise meshes and larger on coarse ones. Resolved gaps
+  retain their previous treatment. The seal does not model flow through a
+  physical slot.
+- History stall checks exclude the strips beside unresolved open control slits and name those strips in one
+  trust note. The other strips remain checked. Stored loads and steady results are unchanged.
+- RESULT CHANGE. Seal the vortex-lattice side edge between a deflected control and a control
+  at zero deflection with the control join field. The neutral control keeps its chordwise
+  and hinge nodes. Edges between two deflected controls keep their open-slit treatment.
+- Two controls whose gap or hinge positions differ only by round-off no longer make the lattice build search
+  without end; such a pair counts as touching (gap) or as one hinge. The advice searches are bounded.
+- When the stall check of a time history lowers the trust score, the uncertainty bands now follow the new score.
+- The wake core cache of the time march keeps only the full wake chunks and the partial chunk of the current
+  step, under the byte cap of the module caches. Before, a long march on a mesh with several surfaces could
+  hold a large amount of memory.
+
+- Trust change only: `time_response`, `free_flight`, their batch variants and `indicial_response` apply the steady
+  section-stall limits to the worst stored time step and name its time; coefficients are unchanged.
+- A control gap that closes on the spanwise mesh now gives a note and a `RuntimeWarning` with
+  both control names, the input gap and a computed panel count that resolves it with the same spacing.
+- Panel mesh studies count the solved pressure panels, including the closed surface.
+- System-matrix diagnostics refuse panel3d when its matrix is not available. Mesh studies report
+  an unknown condition number instead of the lifting-line condition number.
+- Flapped 2D viscous results count failed angle attempts and all Newton attempts of cold deflection steps.
+- A malformed thread count in the machine profile (for example `"many"`, infinity, NaN or a boolean in
+  `settings.single.<class>.threads` or `settings.batch_threads`) stopped a valid solve with `ValueError` or
+  `OverflowError`. It now gives one warning and the default (all cores), as the worker counts of the profile
+  already did. Valid counts are unchanged.
+- `hinge_moments`: look up each control by the index of its surface in the aircraft (`surface_index` in
+  `lattice.control_info`), not by the surface name. Before, when two surfaces shared a name (such as the
+  default `"Wing"`), a control on the later surface took the strips and hinge geometry of the first surface
+  with that name. The strip-jump diagnostic of the trust score on a cambered mean-line lattice had the same
+  defect (it left out the strips of the wrong control surface), and so had the built deflection of a moving
+  control in the time-domain solver (an absolute input then subtracted the deflection of the other surface). With
+  distinct surface names, every hinge
+  moment and trust value is bit-identical.
+- Add the airfoil, 2D panel, boundary-layer, viscous, 3D panel, unsteady and MDO
+  subpackages to the API reference. Fix docstring markup and duplicate object entries.
+- Refuse invalid physical values, mesh options, polar tables, helper inputs and solver boolean settings before calculation. Keep valid calculations unchanged.
+- RESULT CHANGE. The harmonic far-wake tail uses a graded real segment for
+  targets just upstream of its start, on CPU and GPU. This removes the large
+  contour error in short-wake wing-tail dynamic derivatives. Other upstream
+  pairs and the displaced steady tail retain their existing paths.
+- Aircraft JSON preserves the optional reference geometry of an airfoil shape. Old files still load.
+- The XFOIL polar cache separates executables by their resolved paths, including builds with the same banner.
+- XFOIL sweeps from zero request both end angles when the step does not reach them.
+- Flat-plate skin friction refuses undefined turbulent evaluations, including roughness cutoffs.
+- Parasite drag applies the flight-condition Mach scope check.
+- Nonlinear convergence plots label the normalized residual and start at iteration zero.
+- Component drag plots use the stored strip chord for profile drag, including surfaces with negative lift.
+- Span-loading root moments use the actual root of mirrored surfaces.
+- Span-loading plots and dashboards use solved stability-axis strip loads and the solver total lift.
+- Span-distribution plots use one reference half-span for every surface.
+- Geometry and planform plots draw the discretized leading and trailing edges.
+- Polar-table NPZ export returns the path of the file that was written, including an appended extension.
+- Ground-effect pressure plots label body-frame coordinates in metres.
+- Input error bars check the dimensionless correlation matrix, so an independent uncertainty with
+  different units cannot hide invalid correlations. A propagated variance that is negative beyond
+  round-off is refused.
+- Error-bar combination refuses different flight conditions or geometries (the meshes of the layers may differ). Each layer
+  keeps a snapshot of its case and the refusal names the part that differs.
+- Input and numerical error bars refuse production solves that did not converge. This includes
+  central-difference perturbations and every mesh level. The fallback for unsupported adjoint
+  configurations stays available.
+- `ventorum_airfoil_polar` keeps the validity warnings of the 2D viscous solver in its payload (for example a
+  converged angle on a probable false branch with too little circulation). Before, the payload had an empty
+  warning list and a tool client did not see the warning.
+- `ventorum_batch_evaluate` ranks the candidates by the unrounded objective. Before, rounded values could tie
+  and leave the winner to the input order.
+- The Gemini schema text of the control maps of the time-domain tools says that the waveform key `kind` is
+  required.
+- RESULT CHANGE (strip moments on non-parallelogram panels). The 3D panel solver uses the panel
+  area centroid for each strip force arm. Strip pitching moments now rebuild the total pitching
+  moment. Total loads do not change.
+- The low-level 3D panel solver uses the full mesh for roll or yaw rates about a reference point
+  outside the symmetry plane. The pressures and loads now include both onset symmetries.
+- The 3D panel wake check tests edges in both directions and includes coplanar overlap. It now
+  refuses a narrow wake that passes through the interiors of another component's panels.
+- Trust score: the fixed stall limits apply to each strip whose polar has no stall limit for its lift
+  sign. A positive stall limit no longer disables the fallback for negative lift.
+- Trust score: an absent optional section array on one surface or case no longer hides non-finite
+  values in that field on another surface or case. The warning names the affected surface and field.
+- The derivative matrix includes the control-step geometries when it selects the shared automatic
+  chordwise count. The agent tool uses the same probes for its mesh and work limits. Near the ground,
+  the matrix control column now agrees with the standalone control derivative on that mesh.
+- Trim keeps both Jacobian samples inside a narrow alpha interval and uses their actual separation.
+  A stencil outside the interval no longer causes a false ground-strike stop. Full-width stencils
+  keep their previous arithmetic.
+- The time-domain and free-flight solvers recover from GPU out-of-memory errors during the march.
+  They release device buffers and restart the march for one retry. After a second error, they
+  restart on the CPU in float64 and report the fallback in the warning and result notes.
+- The harmonic solver rebuilds its matrices, mean state, loaded terms and zero-frequency limits
+  on the CPU after two solve-stage GPU out-of-memory errors. A float32 GPU solve now falls back
+  to CPU float64 data as reported by the result precision.
+- The cambered-plate ground reference also checks its panel edges, so a plate whose trailing edge is below the
+  ground is refused instead of solved. The report comparator no longer accepts a finite number replaced by an
+  overflowed one (1e309).
+- An instance summary gives the solver and panel count of the last single run, not the configured ones, when
+  `analyze` ran with its own settings. The tuner stores the GPU batch crossover as the first case count where
+  the GPU wins (it rounded to the nearest integer), and a quick tuner run passes `quick` to the kernel step.
+- RESULT CHANGE (ground-effect cases with `height_ref="te"` and a deflected root control
+  on a swept or tapered wing, or an antisymmetric control from the root). `analyze_ground_effect` and
+  `place_ground` now place the ground from the actual rotated root trailing-edge node of the lattice (with
+  the join-field deflection and the symmetry-plane hinge axis). Before, `_probe_reference` rotated the root point by the nominal control
+  deflection about the hinge axis of the right-root strip alone. With `height_ref="qc"`, an antisymmetric
+  root control on a symmetric surface also keeps the quarter-chord point when the hinge is ahead of it:
+  the root join has zero rotation. Other quarter-chord placements and cases with no control at the root
+  stay bit-identical.
+- RESULT CHANGE (section-mode hinge moments with non-zero body rates `p`, `q`, `r` only). `hinge_moments` in
+  section mode now integrates each strip with its local onset dynamic pressure `q_loc = 0.5 rho |U_qc|^2` at
+  the quarter chord, matching the section loads (`Ch` stays referred to free-stream `q`). Before, section-mode
+  hinge moments always used the free-stream dynamic pressure. Cases with zero body rates stay bit-identical.
+- RESULT CHANGE (two touching chordwise controls that share a boundary strip).
+  The lattice now keeps both effective hinge nodes on the shared strip, independent of control list order.
+  If two distinct hinges need the same node, it raises `InputError` with both control names, the surface
+  name and a chordwise count that gives each hinge its own node. `hinge_moments` now keeps
+  each control's own flap panels and evaluates each control's own undeflected mean-surface hinge line on a
+  shared strip. Before, `flap_of[s]` kept only the last control in `surf.controls` and `_hinge_line` returned
+  the single stored `flap_hinges[s]`, so both controls used the wrong panels or hinge line and depended on
+  control list order. Cases with at most one control per strip stay bit-identical.
+- RESULT CHANGE (chordwise hinge moments at `Mach > 0` only). `hinge_moments` in chordwise mode now evaluates
+  the bound-vortex induced velocity with the Goethert mapping (`loads._near_field_velocity`), matching the
+  solve and near-field loads. Before, `_bound_forces` used the incompressible induced velocity with the
+  compressible circulation. Cases at `Mach = 0` stay bit-identical.
+
+### Documentation
+
+- Corrected statements that the code does not follow: the README scope (the vortex lattice has a
+  compressibility correction; the vortex-ring solvers model unsteady flow) and its list of agent tools and of
+  the Irodov rule; the free-air height derivative in the dynamic-derivative table; the trim probe of a steady
+  starting wake in the free-flight guide; the solver and the ranges of the Aerosonde example; the sweep
+  warning of the stall example; the moment axes of the time-domain and dynamic-derivative agent tools and of
+  the perturbed cases of the stability tool; the stale derivative-matrix example output of the agent guide;
+  the GPU condition of the CPU LU tuning step; the angle in the mesh-convergence caption of the verification
+  report (now taken from the case). The environment-variable reference now lists `VENTORUM_GPU_CACHE_BYTES`.
+- Release review: the README lists the 3D panel solver, the 2D viscous section solver and all examples, its
+  ground-effect block runs alone, its links are absolute (they also work on a package index page), and the
+  install commands quote the extras. The GPU guide lists the 3D panel and vortex-ring solvers. The
+  environment reference lists `PYTORCH_NO_CUDA_MEMORY_CACHING`. The package metadata has project URLs,
+  Python 3.13 and a description of all methods.
+- The parasite-drag theory page had a control character in place of the LaTeX approximation command (from a
+  correction in 0.7.2). A new test refuses control characters in tracked text files.
+- The lag-entrainment source now names its authors with the initials of the report (J. E. Green and D. J. Weeks),
+  and the airfoil overview says that only the hinge treatment "none" returns a copy at a zero flap deflection.
+- The verification report and the 2D panel theory page say that the node values next to a sharp trailing edge
+  converge to the zero-speed limit far too slowly for the meshes, not that they do not converge.
+
+## [0.7.2] - 2026-12-07
+
+Fixes from a review of the whole package by several reviewers (night of 2026-12-07). Each fix has a regression
+test that fails on the old code. The verification report does not change.
+
+### Added
+
+- Release setup: a wheel workflow (source distribution and wheels for Linux and Windows, CPython 3.11 to
+  3.13, built with cibuildwheel and tested; manual start or a version tag; no upload step), a Read the Docs
+  configuration, `CITATION.cff` and `.zenodo.json`.
+- A cross-solver consistency test matrix (wing, wing with tailplane, wing with tailplane and fin; several
+  control surfaces; free air and ground effect; steady and unsteady limits, superposition, symmetry, signs,
+  refusals at the ground).
+
+### Changed
+
+- The lattice solvers evaluate the trust score of a batch of cases in one call. The trust result of every
+  case is bit-identical to the case-by-case evaluation.
+
+### Fixed
+
+- The viscous alpha-correction coupling searches from the interior Cl minimum at negative stall and
+  reverses its branch seeds. Mirrored plateau polars now give mirrored branches and the same branch trust factor.
+- Airfoil surface properties keep the upper and lower surfaces of the Selig traversal. Unequal node
+  sampling on a cambered section no longer swaps the surfaces or reverses the thickness sign.
+- The 2D panel solver uses the geometric section chord to classify a trailing-edge gap. Section rotation
+  no longer changes the sharp-edge classification near the gap threshold.
+- `static_derivatives`, `height_derivatives`, `control_derivatives` and `derivative_matrix` refuse
+  `solver_type="panel3d"` with a `ValueError` that names the supported solvers. Before, the first three
+  stopped with an internal `AttributeError`, and `control_derivatives` said that the Fourier solver has no
+  control surfaces.
+- RESULT CHANGE (first time step only). `free_flight`: the first-step rate of a control that depends on the
+  state now includes the change through the initial motion. Before, the state was held fixed in the
+  difference, so a command such as `2 z(t)` got a zero initial rate while the equivalent time command got the
+  correct rate. The difference uses one control snapshot, moves the prescribed degrees of freedom with
+  their prescribed accelerations and the time-only controls with their rates. Commands that depend only on
+  time do not change.
+- Agent tool `ventorum_airfoil_polar`: each requested angle takes the closest solved angle, and a solved
+  angle serves one requested angle only. Before, two requested angles closer than 1e-4 deg got the result of
+  the first one.
+- Agent tool `ventorum_stability_derivatives`: the work budget and the automatic span fit use the shared
+  chordwise count of all the cases. Before, a call near a threshold of the automatic count could start its
+  solves above the budget.
+- `GroundPlane` with a normal that is not a unit vector: the normal is scaled to unit length and the offset
+  with it, so the plane stays the same plane. Before, the lattice solvers used the unscaled normal (heights
+  and image points scaled by its length) and the 3D panel solver scaled the normal but not the offset (the
+  plane moved). A unit normal gives the same bits as before.
+- RESULT CHANGE (spanwise results of `mirror_y` surfaces only). 3D panel solver: the strips of a
+  `mirror_y` surface (the mirror image of its geometry, position included) now lie at y < 0 and run from the
+  left tip to the root, as in the lattice. Before, they kept the +y stations of the unmirrored geometry: wrong
+  `y`, wrong quarter-chord arms of `Cm_section` and, with a yaw or roll rate, the strip dynamic pressure of
+  the opposite station. The totals do not change.
+- `combine_error_bars` refuses a layer 1 and a layer 2 of different solvers (the two results must come
+  from the same case).
+- Documents: the theory page of the time domain gives the full alpha-step input
+  `V_inf cos(beta) lift_direction(alpha) delta_alpha`; the OpenMDAO guide and docstring say that float32 is
+  the default precision also on a machine with no GPU.
+- RESULT CHANGE (`Cn_trefftz` only). The Trefftz yaw diagnostic `Cn_trefftz` of a symmetric flow was set to 0
+  also about a moment reference off the plane y = 0 (vortex lattice, lifting lines and the half mesh of the
+  3D panel solver, also its pressure Kutta and viscous paths). It now keeps the arm of the drag: `-y_ref CDi / b_ref` for a symmetric wing. The false
+  near-field and far-field note of those cases goes away.
+- The ground-effect helpers refuse `solver_type="panel3d"` before the solve with a message that names
+  `ventorum.analyze` with `FlightCondition(h=...)`. Before, they solved and then stopped with `KeyError`.
+- The Fourier and 3D panel solvers refuse a symmetric surface whose root is off the plane y = 0, as the
+  lattice solvers do.
+- `analyze_sweep` refuses an `n_panels` or `spacing` argument that differs from the given settings (the
+  settings are used), as `analyze` does.
+- The ground-strike check of the lattice solvers includes the nodes of the chordwise vortex legs of cambered
+  and flapped strips (`a_kink`, `b_kink`). Before, a case with such a node below the ground plane was solved
+  instead of refused. The reported clearance and the ground placement do not change.
+- RESULT CHANGE (only where the clearance is not monotonic in bank). The bank strike limit of the
+  ground-effect analysis is the first contact. Before, the search tested the end of the range first and
+  could report no contact up to the limit when a point below the pivot touched the ground at a small bank and
+  rose again. Cases with a monotonic clearance keep their value. The search now also includes the nodes of
+  the chordwise vortex legs of cambered and flapped strips (RESULT CHANGE for such strips: the limit can be
+  smaller), and a narrow contact between whole degrees is found from the closed form of the point heights.
+  A reference point below the ground (a high wing over a low reference point) no longer raises an error.
+- `Ventorum` instances copy the sweep angles they are given. Before, two instances made from one numpy array
+  shared it, so a change of the angles of one instance changed the next solve of the other.
+- RESULT CHANGE (polar dicts with different polars on the two halves only). `solve_viscous` solves the
+  full system when a strip and its mirror strip get different polars. Before, the automatic symmetry resolved
+  the right strips only and used their polars on both halves, with no warning.
+- Trust score (ratings and warnings only; no coefficient changes):
+  - the viscous alpha-correction coupling rates a case with the sweep of the main surface, as the inviscid
+    lattice does (before: the sweep of all surfaces, so an unswept tail made a swept wing look better);
+  - the viscous coupling passes the trailing-edge clearance, so a small clearance gives the CDi warning;
+  - an aspect ratio of NaN or infinity is treated as undefined (before: a perfect score).
+- `Ventorum2DPolarSource` maps each requested angle to the closest solved angle within 1e-6, and a solved
+  angle serves one requested angle only. Before, two requested angles closer than the relative tolerance of
+  np.isclose got the same row (a duplicate angle and a lost solution).
+- `ventorum.reference.analytic3d.prolate_spheroid_coefficients` uses the stable general form near a sphere
+  (`|a - b| < 1e-4 max(a, b)`). Before, the closed forms lost precision there (6 % error at a relative axis
+  difference of 1e-10, negative coefficients at 1e-12).
+- Ground-effect plots use the selected bank or angle of attack for the derivative panels, with the height data needed for the pivot correction. The ground-effect agent tool reports the lowest trust of the Irodov cases in each Irodov row and in the summary. It names lower-trust steps in the notes.
+- Input validation refuses non-boolean geometry and control flags, booleans in numeric fields, malformed surface positions, invalid changed Mach numbers, and non-positive or non-integer iteration limits. Direct solver calls apply the same settings checks as `analyze`. Errors name the field and the required form. Valid inputs keep the same results.
+- Agent work estimates: the dynamic-derivative estimate counts the work that does not shrink with the wake
+  length (bound matrices and mean-state derivatives), and the time-march estimate counts the steady start.
+  Before, a very short wake or a one-step steady start could be below the counted work. Some such calls
+  are now refused or get a coarser automatic mesh.
+
+### Documentation
+
+- Corrected statements that the code does not follow: the free-air height term of the dynamic derivatives
+  (zero only as k -> 0), the fineness trend of the Raymer body form factor, the shoelace area of an open
+  trailing edge, the unsteady capability in the solver overview, the GPU dispatch rule and the trust factors
+  of the 3D panel method, and the wake-array shapes of a steady starting wake.
+
 ## [0.7.1] - 2026-12-07
 
 ### Added

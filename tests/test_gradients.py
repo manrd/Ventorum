@@ -763,10 +763,16 @@ def test_check_zero_valued_sections(float64_precision) -> None:
     assert out["details"]["CD:sections.Wing[0].Cd0"]["mode"] == "relative"
 
 
-def test_check_has_no_absolute_floor(float64_precision, monkeypatch) -> None:
+@pytest.mark.parametrize("corrected", [False, True])
+def test_check_has_no_absolute_floor(float64_precision, monkeypatch, corrected) -> None:
     """A small derivative with a relative error above rtol fails (no absolute floor)."""
     from ventorum.sensitivity import adjoint
+    from ventorum.solvers.linear import LLTSettings
 
+    # Keep the original small derivative on the uncorrected line. The
+    # tapered wing has forward quarter-chord sweep. With Weissinger
+    # points its drag varies more with sideslip. Use a smaller sideslip
+    # for the second check to keep the same absolute error test.
     real = adjoint.gradients
 
     def perturbed(*args, **kwargs):  # type: ignore[no-untyped-def]
@@ -776,8 +782,8 @@ def test_check_has_no_absolute_floor(float64_precision, monkeypatch) -> None:
 
     monkeypatch.setattr(adjoint, "gradients", perturbed)
     ac = vt.Aircraft(surfaces=[_plain_wing()])
-    cond = vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0), beta=np.radians(3.0))
-    st = vt.SolverSettings(solver_type="linear", n_panels=12)
+    cond = vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0), beta=np.radians(0.1 if corrected else 3.0))
+    st = LLTSettings(solver_type="linear", n_panels=12, section_point="weissinger" if corrected else "quarter_chord")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         out = vt.check_gradients(ac, cond, st, outputs=("CL", "CD"), wrt=("beta",), rtol=1e-5)
@@ -1127,8 +1133,9 @@ def _gpu_case_io(case_id: str, cond: vt.FlightCondition) -> tuple[tuple, tuple]:
 
 
 @pytest.mark.gpu
-def test_gpu_kernels_equal_reference(gpu_device, restore_vjp_backend) -> None:
-    """On the GPU the Warp kernels give the gradients of the reference copy (float64 1e-12, float32 1e-4).
+@pytest.mark.parametrize("backend", ["warp", "torch_kernels"])
+def test_gpu_kernels_equal_reference(backend: str, gpu_device, restore_vjp_backend) -> None:
+    """On the GPU the kernels (Warp and PyTorch) give the gradients of the reference copy (float64 1e-12, float32 1e-4).
 
     Each output is compared relative to the largest component of its gradient
     over all inputs (the normalisation of the gradient gate). The VJP products
@@ -1141,9 +1148,10 @@ def test_gpu_kernels_equal_reference(gpu_device, restore_vjp_backend) -> None:
     1.03e-4 in float32 here; it is in the float32 gate test only.
     """
     K = restore_vjp_backend
-    if not K.available("warp", "cuda"):
-        pytest.skip("The Warp VJP kernels need warp-lang.")
-    K.set_vjp_backend(None)
+    if not K.available(backend, "cuda"):
+        pytest.skip(f"The {backend} VJP kernels cannot run on this machine.")
+    # The default GPU backend runs without a force, so the default selection is also checked.
+    K.set_vjp_backend(None if backend == K.default_backend("cuda") else backend)
     gpu.set_device("gpu")
     for case_id, ac, cond, st in _parity_cases() + _difficult_cases()[:1]:
         wrt, outputs = _gpu_case_io(case_id, cond)
@@ -1153,13 +1161,15 @@ def test_gpu_kernels_equal_reference(gpu_device, restore_vjp_backend) -> None:
                 warnings.simplefilter("ignore")
                 ref = vt.gradients(ac, cond, st, outputs=outputs, wrt=wrt, method="reference")
                 new = vt.gradients(ac, cond, st, outputs=outputs, wrt=wrt)
-            assert new.device == "cuda" and new.partials == "kernels:warp", (case_id, new.partials)
+            assert new.device == "cuda" and new.partials == f"kernels:{backend}", (case_id, new.partials)
             _assert_same_gradients_per_output(ref, new, outputs, tol, f"{case_id}:{prec}")
 
 
 @pytest.mark.gpu
-def test_gpu_float32_gate_against_float64(gpu_device, restore_vjp_backend) -> None:
-    """The Warp float32 gradients pass the 1e-3 gate against the Warp float64 gradients.
+@pytest.mark.parametrize("backend", ["warp", "torch_kernels"])
+def test_gpu_float32_gate_against_float64(backend: str, gpu_device, restore_vjp_backend) -> None:
+    """The float32 kernel gradients pass the 1e-3 gate against the float64 kernel gradients (Warp and PyTorch).
+
 
     Finite differences of a float32 production solve cannot resolve the node
     steps. The float32 gate on the GPU therefore compares the float32 kernel
@@ -1170,9 +1180,9 @@ def test_gpu_float32_gate_against_float64(gpu_device, restore_vjp_backend) -> No
     cases.
     """
     K = restore_vjp_backend
-    if not K.available("warp", "cuda"):
-        pytest.skip("The Warp VJP kernels need warp-lang.")
-    K.set_vjp_backend(None)
+    if not K.available(backend, "cuda"):
+        pytest.skip(f"The {backend} VJP kernels cannot run on this machine.")
+    K.set_vjp_backend(None if backend == K.default_backend("cuda") else backend)
     gpu.set_device("gpu")
     for case_id, ac, cond, st in _parity_cases() + _difficult_cases():
         wrt, outputs = _gpu_case_io(case_id, cond)
@@ -1182,7 +1192,7 @@ def test_gpu_float32_gate_against_float64(gpu_device, restore_vjp_backend) -> No
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 res[prec] = vt.gradients(ac, cond, st, outputs=outputs, wrt=wrt, method="kernels")
-            assert res[prec].partials == "kernels:warp", (case_id, res[prec].partials)
+            assert res[prec].partials == f"kernels:{backend}", (case_id, res[prec].partials)
             assert res[prec].precision_gradient == prec, case_id
         _assert_same_gradients_per_output(res["float64"], res["float32"], outputs, 1e-3, f"{case_id}:gate")
 

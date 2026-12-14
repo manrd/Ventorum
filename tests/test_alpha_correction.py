@@ -10,6 +10,7 @@ import warnings
 import numpy as np
 import pytest
 
+from ventorum import LLTSettings
 from ventorum.core.constants import MU_SL
 from ventorum.aero.polar_cache import PolarCache
 from ventorum.aero.polar_source import XfoilPolarSource
@@ -118,7 +119,8 @@ def test_reduced_slope_follows_lifting_line():
     alpha_deg = 5.0
     alpha_rad = np.radians(alpha_deg)
     cond = FlightCondition(V_inf=40.0, alpha=alpha_rad)
-    settings = SolverSettings()
+    # The Glauert reference is the classical theory with quarter-chord points.
+    settings = LLTSettings(section_point="quarter_chord")
 
     # Section slope reduced by 15 %
     a = 0.85 * (2.0 * np.pi)
@@ -622,7 +624,8 @@ def test_ventorum2d_source_works_in_the_coupling(monkeypatch, tmp_path):
 
     def fake_solve(bodies, alpha_deg, Re, **kwargs):
         a = np.atleast_1d(np.asarray(alpha_deg, dtype=float))
-        return SimpleNamespace(alpha=a, Cl=2.0 * np.pi * np.radians(a), Cd=np.full(a.shape, 0.01),
+        return SimpleNamespace(alpha=a, Cl=np.pi * np.radians(a), Cd=np.full(a.shape, 0.01),
+                               Cl_circulation=2.0 * np.pi * np.radians(a),
                                Cm=np.zeros(a.shape), converged=np.ones(a.shape, dtype=bool))
 
     monkeypatch.setattr(v2d, "solve_viscous", fake_solve)
@@ -631,7 +634,29 @@ def test_ventorum2d_source_works_in_the_coupling(monkeypatch, tmp_path):
     cond = FlightCondition(V_inf=40.0, alpha=np.radians(3.0))
     res = solve_viscous(wing, cond, SolverSettings(), source, model="llt")
     assert res.converged
+    assert np.all(res.details["strip_circulation_lift"])
     assert np.all(np.abs(res.details["delta"]) < 1e-8)
+
+
+def test_far_ground_lift_increment_with_ventorum2d_polars(monkeypatch):
+    """The lift increment tends to zero for an AR 8 wing far from the ground."""
+    import ventorum.viscous.alpha_correction as coupling
+    from ventorum.aero.polar_source_v2d import Ventorum2DPolarSource
+
+    monkeypatch.setattr(coupling, "SOURCE_ALPHAS_DEG", np.array([0.0, 2.0, 4.0, 6.0]))
+    source = Ventorum2DPolarSource(cache=False, n_panels=120)
+    wing = make_rectangular_wing(shape="0012")
+    settings = SolverSettings(n_panels=12, n_chord=1)
+
+    def solve(height):
+        cond = FlightCondition(V_inf=15.0, alpha=np.radians(4.0), h=height)
+        return solve_viscous(wing, cond, settings, source, model="llt")
+
+    free, far = solve(None), solve(1000.0)
+    assert free.converged and far.converged
+    assert abs(far.totals.CL - free.totals.CL) < 5e-5
+    for result in (free, far):
+        assert np.all(result.details["strip_circulation_lift"])
 
 
 # ── Branches and convergence ─────────────────────────────────────────────────
@@ -668,9 +693,9 @@ def _strip_cl_from_circulation(res):
 def test_known_double_solution_finds_both_branches():
     """Both converged branches are found and each one solves the coupled equations."""
     wing = make_rectangular_wing(aspect_ratio=8.0)
-    settings = SolverSettings(n_panels=2, min_panels=1, spacing="uniform")
+    settings = SolverSettings(n_panels=4, min_panels=1, spacing="uniform")
     polar = plateau_polar()
-    res = solve_viscous(wing, FlightCondition(V_inf=40.0, alpha=np.radians(16.0)), settings, polar)
+    res = solve_viscous(wing, FlightCondition(V_inf=40.0, alpha=np.radians(16.75)), settings, polar)
     assert res.converged
     assert res.details["non_unique"]
     branches = res.details["branches"]
@@ -698,9 +723,9 @@ def test_known_double_solution_finds_both_branches():
 def test_non_converged_primary_gives_no_branch_verdict():
     """Regression: a non-converged state formed branches and a non-unique verdict."""
     wing = make_rectangular_wing(aspect_ratio=8.0)
-    settings = SolverSettings(n_panels=2, min_panels=1, spacing="uniform")
+    settings = SolverSettings(n_panels=4, min_panels=1, spacing="uniform")
     with pytest.warns(RuntimeWarning, match="did not converge"):
-        res = solve_viscous(wing, FlightCondition(V_inf=40.0, alpha=np.radians(16.0)), settings,
+        res = solve_viscous(wing, FlightCondition(V_inf=40.0, alpha=np.radians(16.75)), settings,
                             plateau_polar(), max_iter=1, tol=1e-12)
     assert not res.converged
     assert "branches" not in res.details

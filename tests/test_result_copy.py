@@ -100,3 +100,48 @@ def test_to_dict_keeps_all_fields_of_the_condition():
     assert free["h"] is None and free["mach"] is None
     # The dict is plain data: a condition made from it is the same condition.
     assert vt.FlightCondition(**out) == cond
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_reuse_of_condition_preserves_wind_moments_and_summary(direct):
+    ac = _aircraft(4.0)
+    ac.ref_point = np.array([0.0, 0.75, 0.0])
+    st = vt.SolverSettings(n_panels=8, n_chord=2)
+    cond = vt.FlightCondition(alpha=0.08, V_inf=30.0)
+    solve = vt.VortexLatticeSolver().solve if direct else vt.analyze
+    result = solve(ac, cond, st)
+    moments = result.moments("wind")
+    summary = result.to_dict("summary")["condition"]
+    cond.alpha, cond.beta = 0.02, 0.1
+    next_result = solve(ac, cond, st)
+    assert next_result.condition == cond
+    assert result.moments("wind") == moments
+    assert result.to_dict("summary")["condition"] == summary
+    assert result.condition is not cond
+
+
+@pytest.mark.parametrize("solve", [vt.static_derivatives, vt.rate_derivatives,
+                                   vt.height_derivatives, vt.dynamic_derivatives])
+def test_derivative_base_keeps_the_solved_condition(solve):
+    ac = _aircraft(4.0)
+    ac.ref_point = np.array([0.0, 0.75, 0.0])
+    st = vt.SolverSettings(n_panels=6, n_chord=4, chord_spacing="uniform")
+    cond = vt.FlightCondition(alpha=0.08, V_inf=30.0, h=2.0 if solve is vt.height_derivatives else None)
+    base = solve(ac, cond, st).base
+    moments = base.moments("wind")
+    summary = base.to_dict("summary")["condition"]
+    cond.alpha, cond.beta = 0.02, 0.1
+    assert vt.analyze(ac, cond, st).condition == cond
+    assert base.moments("wind") == moments
+    assert base.to_dict("summary")["condition"] == summary
+    assert base.condition is not cond
+
+
+def test_spanwise_angle_documentation_identifies_the_zero_lift_reference():
+    angles = vt.SpanwiseResult.__doc__.split("alpha_eff, alpha_i :")[1].split("local_lift :")[0]
+    assert "mean line" in angles and "polar" in angles and "alpha_L0" in angles
+
+
+def test_panel_cache_documentation_allows_round_off():
+    cache = vt.SolverSettings.__doc__.split("panel_cache :")[1].split("panel_ground_solver :")[0]
+    assert "round-off" in cache and "same bits" not in " ".join(cache.split())

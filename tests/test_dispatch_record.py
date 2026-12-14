@@ -64,7 +64,9 @@ def _assert_dispatch(dispatch: dict, expected_device: str | None = None) -> None
         # The GPU record: the kernel groups that ran and no CPU thread plan.
         assert dispatch["backends"]["dense_solve"] == "torch"
         assert {"trefftz", "loads"} <= set(dispatch["backends"])
-        assert all(v == "warp" for k, v in dispatch["backends"].items() if k != "dense_solve")
+        # The kernel groups name the selected lattice kernel backend ("warp" or "torch").
+        kern = gpu.kernel_backend("lattice")
+        assert all(v == kern for k, v in dispatch["backends"].items() if k != "dense_solve")
         assert dispatch["threads"] is None
         assert dispatch["workers"] is None
         assert dispatch["plan_source"] is None
@@ -75,7 +77,7 @@ def _assert_dispatch(dispatch: dict, expected_device: str | None = None) -> None
         assert isinstance(dispatch["workers"], int)
         assert dispatch["workers"] >= 1
         assert dispatch["plan_source"] in ("user", "profile", "default", "nested")
-    assert dispatch["profile"] is None or isinstance(dispatch["profile"], str)
+    assert isinstance(dispatch["profile"], bool)
     assert isinstance(dispatch["reason"], str)
     assert len(dispatch["reason"]) > 0
 
@@ -369,11 +371,14 @@ def test_body_rates_on_gpu_record_gpu():
         gpu.set_device(old_dev)
 
 
-def test_profile_fingerprint_in_dispatch(monkeypatch):
-    """Active profile fingerprint appears in dispatch record when profile is active."""
+@pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)])
+def test_active_profile_in_dispatch(monkeypatch, device):
+    """Report an active profile without its fingerprint on both devices."""
+    if device == "gpu" and not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
     old_dev = gpu.get_device()
     try:
-        gpu.set_device("cpu")
+        gpu.set_device(device)
         monkeypatch.setattr(
             profile,
             "active_profile",
@@ -383,13 +388,17 @@ def test_profile_fingerprint_in_dispatch(monkeypatch):
         cond = FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
         st = SolverSettings(solver_type="vlm", n_panels=16)
         res = VortexLatticeSolver().solve(ac, cond, st)
-        assert res.details["dispatch"]["profile"] == "test-fp-12345"
+        assert res.details["dispatch"]["device"] == device
+        assert res.details["dispatch"]["profile"] is True
+        payload = wing_analysis(wing={"span_m": 10.0, "chord_m": 1.0}, settings={"n_panels": 8}, detail_level="full")
+        assert payload["dispatch"]["profile"] is True
+        assert "test-fp-12345" not in str(payload)
     finally:
         gpu.set_device(old_dev)
 
 
-def test_profile_none_when_autotune_disabled(monkeypatch):
-    """Profile is None when autotuning is disabled."""
+def test_inactive_profile_in_dispatch(monkeypatch):
+    """The profile flag is false when autotuning is disabled."""
     old_dev = gpu.get_device()
     try:
         gpu.set_device("cpu")
@@ -398,7 +407,7 @@ def test_profile_none_when_autotune_disabled(monkeypatch):
         cond = FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
         st = SolverSettings(solver_type="vlm", n_panels=16)
         res = VortexLatticeSolver().solve(ac, cond, st)
-        assert res.details["dispatch"]["profile"] is None
+        assert res.details["dispatch"]["profile"] is False
     finally:
         gpu.set_device(old_dev)
 
@@ -458,8 +467,9 @@ def test_gpu_solve_dispatch():
         _assert_dispatch(disp, expected_device="gpu")
         assert disp["device"] == "gpu"
         assert disp["precision"] == "float64"
-        assert disp["backends"] == {"influence": "warp", "induced": "warp", "trefftz": "warp",
-                                    "loads": "warp", "dense_solve": "torch"}
+        kern = gpu.kernel_backend("lattice")
+        assert disp["backends"] == {"influence": kern, "induced": kern, "trefftz": kern,
+                                    "loads": kern, "dense_solve": "torch"}
         # Existing top-level details keys stay intact
         assert res.details["device"] == "gpu"
         assert res.details["precision"] == "float64"
@@ -520,7 +530,7 @@ def test_single_solve_profile_threads_record_profile(monkeypatch):
         d = res.details["dispatch"]
         assert d["plan_source"] == "profile"
         assert d["workers"] == 1
-        assert d["profile"] == "fp-single"
+        assert d["profile"] is True
         expected = _expected_solve_threads(2)
         if expected is not None:
             assert d["threads"] == expected
@@ -883,11 +893,12 @@ def test_gpu_record_shape(solver_type):
     """A GPU result names the kernel groups of its family and has no CPU thread plan."""
     if not gpu.available():
         pytest.skip(f"GPU unavailable: {gpu.unavailable_reason()}")
+    kern = gpu.kernel_backend("lattice")
     expected = {
-        "vlm": {"influence": "warp", "induced": "warp", "trefftz": "warp", "loads": "warp",
+        "vlm": {"influence": kern, "induced": kern, "trefftz": kern, "loads": kern,
                 "dense_solve": "torch"},
-        "linear": {"tensor": "warp", "trefftz": "warp", "loads": "warp", "dense_solve": "torch"},
-        "nonlinear": {"tensor": "warp", "newton": "warp", "trefftz": "warp", "loads": "warp",
+        "linear": {"tensor": kern, "trefftz": kern, "loads": kern, "dense_solve": "torch"},
+        "nonlinear": {"tensor": kern, "newton": kern, "trefftz": kern, "loads": kern,
                       "dense_solve": "torch"},
     }[solver_type]
     old_dev = gpu.get_device()

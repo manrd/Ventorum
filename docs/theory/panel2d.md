@@ -15,6 +15,11 @@ Velocities follow from $u = \partial\psi/\partial y$, $v = -\partial\psi/\partia
 
 ## Panel influences
 
+User bodies must have finite coordinates, positive consecutive panel lengths,
+and positive signed area in Selig order. The solver refuses a clockwise body
+or a repeated consecutive point before assembly. An internal test route
+accepts clockwise mathematical ground images explicitly.
+
 Local panel frame: $\xi$ along the panel from its start point, $\eta$ along the left normal (for a body in Selig order the left normal points into the body), panel length $L$.
 
 **Linear vortex panel.** With $\gamma(t) = \gamma_1(1 - t/L) + \gamma_2\,t/L$ and $\psi = \frac{1}{4\pi}\int_0^L \gamma(t)\ln\big((\xi - t)^2 + \eta^2\big)\,dt$ (positive $\gamma$ turns clockwise). With the antiderivatives $F_0(u) = u\ln(u^2 + \eta^2) - 2u + 2\eta\arctan(u/\eta)$ and $F_1(u) = \tfrac12(u^2 + \eta^2)\big(\ln(u^2 + \eta^2) - 1\big)$, $I_0 = F_0(\xi) - F_0(\xi - L)$ and $\Delta F_1 = F_1(\xi) - F_1(\xi - L)$:
@@ -49,7 +54,40 @@ where $P_0 = \int_0^L \ln r^2\,dt$ and $P_1 = \int_0^L (t - L/2)\ln r^2\,dt$. Bo
 
 At each node $\psi = \psi_b$ (the constant of body $b$, an extra unknown). Kutta condition per body: $\gamma_{first} + \gamma_{last} = 0$.
 
-**Sharp trailing edge** (gap at or below $10^{-4}$ chord, `ventorum.panel2d.solver.SHARP_TE_GAP`): the first and last nodes coincide and their two stream-function equations would be the same. Both are replaced by linear extrapolation conditions, $\gamma_1 - 2\gamma_2 + \gamma_3 = 0$ and $\gamma_N - 2\gamma_{N-1} + \gamma_{N-2} = 0$: the trailing-edge values are the linear extrapolations of the next two nodes on each side, and the Kutta condition makes the extrapolated speeds equal. This keeps the symmetry of the problem and is well conditioned also for a cusped edge (a single replaced row is singular there: two coincident sheets of opposite strength at the cusp are invisible to the node conditions). Drela (1989) replaces the equation of the last node by an extrapolation of the mean vorticity; the form used here is the author's and is to be checked against that paper.
+**Sharp trailing edge**. The solver uses this condition for a gap at
+or below $10^{-4}$ chord ($\mathtt{SHARP\_TE\_GAP}$). A sharp edge has
+no gap panel. Thus the solver moves the two end nodes of a gap inside
+this tolerance to their mean point before the assembly
+(`ventorum.panel2d.solver.close_sharp_edges`). This changes the results
+only for nearly closed sections. A section with an exactly closed edge
+does not change, and the lift is continuous between a nearly closed
+section and the closed one. At a closed edge, the two end nodes give
+the same stream-function equation. Keep one copy. The assembly uses
+the mean of the two rows and of their right-hand sides, which are
+equal after the move of the end nodes. Replace only the duplicate, as in M. Drela (1989). Retain the
+Kutta sum for linear vortex panels (J. Katz and A. Plotkin, 2001,
+section 11.4.2). It makes the two outgoing speeds equal.
+
+Let $a$ denote an end node and $b,c$ the next two nodes on its side.
+Let $L_{ab},L_{bc}$ be the panel lengths [m]. Extrapolate the signed
+vortex strength from $b,c$ to $a$ and use one equation for the mean
+outgoing speed.
+
+$$
+E_a=\gamma_b+\frac{L_{ab}}{L_{bc}}(\gamma_b-\gamma_c),
+\qquad
+\gamma_1-\gamma_N=E_1-E_N .
+$$
+
+The lower surface has the opposite sign in contour order. For equal
+panel lengths this is the difference of the two second differences
+(see also W. Oosthuizen, 2023, equation 2.48). The length ratio is
+the Ventorum extension to unequal spacing. The equation fixes the
+strength difference even at a cusp where the two end sheets can
+nearly cancel. It does not force the two separate extrapolations
+to agree. The free stream and every body and wake source column
+use the same rows in free air and in ground effect. See also
+[](panel2d_viscous.md) for the wake check.
 
 **Blunt trailing edge**: a gap panel from the last node to the first node carries a constant vortex sheet $\gamma_{TE} = -\tfrac12(\gamma_{first} - \gamma_{last})(\hat s\cdot\hat t)$ and a constant source sheet $\sigma_{TE} = \tfrac12(\gamma_{first} - \gamma_{last})(\hat t\cdot\hat n_{out})$, where $\hat s$ is the unit vector along the gap panel, $\hat t$ the trailing-edge bisector and $\hat n_{out}$ the outer normal of the gap panel (Drela 1989; the signs follow from the jump conditions of this convention: the flow leaves the gap with the trailing-edge speed along the bisector). The gap panel is not a wall: it is not in the pressure integral.
 
@@ -61,7 +99,9 @@ Ground effect (flat ground $y = 0$): each body has a mirror image with opposite 
 
 ## Forces and moments
 
-In free air, $C_l$ is the circulation lift from Kutta-Joukowski ($2\Gamma/c$), including the gap-panel vortex. In ground effect, near a wall the Kutta-Joukowski relation does not hold; $C_l$ is the surface pressure lift ($C_{l,pressure}$, Coulliette and Plotkin 1996, eq. 30). The field $C_{l,circulation}$ keeps the circulation lift ($2\Gamma/c$) in both cases. Pressure forces: $C_p = 1 - \gamma^2$, integrated exactly over each wall panel for $\gamma$ linear on the panel (panel mean $1 - (\gamma_1^2 + \gamma_1\gamma_2 + \gamma_2^2)/3$). $C_m$ about the moment reference point in the body-0 frame before rotation, nose up positive.
+In free air and in ground effect, `Cl` is the surface pressure lift (`Cl_pressure`). Use this force at both heights to calculate a ground-effect increment. `Cl_circulation` gives $2\Gamma/c$ for unit free-stream speed and includes the gap-panel vortex. A finite mesh can give different values even in free air. Near a wall the total circulation alone does not give the force (Coulliette and Plotkin 1996, eq. 30).
+
+Pressure forces: $C_p = 1 - \gamma^2$, integrated exactly over each wall panel for $\gamma$ linear on the panel (panel mean $1 - (\gamma_1^2 + \gamma_1\gamma_2 + \gamma_2^2)/3$). $C_m$ about the moment reference point in the body-0 frame before rotation, nose up positive.
 
 Reference geometry: the chord line from the leading edge to the trailing-edge midpoint, and the reference chord $c$. Body 0 gives it (`section_reference`). An `AirfoilShape` can hold one; `AirfoilShape.with_flap` stores the one of the section before the deflection, the reference of thin-airfoil theory (Glauert 1927). Otherwise it is the one of body 0 as given: the leading edge is the point farthest from the trailing-edge midpoint (the definition of `ventorum.airfoil`), and $c$ is the distance between them (`section_chord`). A plain flap moves the trailing edge, so a deflected section given as an array is shorter than the section before the deflection and its chord line is tilted; give the flapped shape, or the explicit values.
 
@@ -77,14 +117,14 @@ Potential flow; the Kutta condition fixes the circulation. Ground effect is the 
 
 ## Verification
 
-[V15](../verification_report.md) in the verification report: Karman-Trefftz section (circle center (-0.07, 0.04), trailing-edge angle 10 deg), $C_l$ and $C_{l,pressure}$ against the exact solution, and the observed order of the largest $C_p$ error without the trailing-edge node.
+[V15](../verification_report.md) checks a Karman-Trefftz section with circle center (-0.07, 0.04) and trailing-edge angle 10 deg. It compares pressure lift and circulation lift with the exact lift and checks their ratio. It also gives the observed order of the largest $C_p$ error without the trailing-edge node.
 
 The exact $C_l$ uses the chord of the smooth section: the leading edge is the point of the mapped circle with the smallest $x$, found by a bounded 1D minimisation over the circle angle. Thus the exact $C_l$ does not depend on the number of contour points (`tests/test_karman_trefftz.py`). The section coordinates keep the unit chord of their own nodes.
 
 Tests in `tests/test_panel2d.py`, `tests/test_karman_trefftz.py`:
 
 - closed-form stream-function and velocity influences against composite Gauss quadrature (break points at $t = \xi$), 0.1 to 5 panel lengths away, 1e-10 relative; image source influences likewise;
-- Karman-Trefftz airfoil (10 deg trailing edge): $C_l$ within 0.5 % of exact at 200 panels, $C_l$ and $C_{l,pressure}$ within 1 %, $|C_{d,pressure}| < 10^{-3}$; the largest $C_p$ error over all nodes except the trailing-edge node decreases from 100 to 200 to 400 panels with an observed order of at least 1 (at a sharp edge of angle $\tau$ the exact speed is zero but rises as $r^{\tau/(2\pi - \tau)}$, here $r^{0.029}$, so no node value converges to it);
+- For the Karman-Trefftz airfoil with a 10 deg trailing edge, pressure and circulation lift must each be within 0.1 % of the exact lift at 200 panels. Their ratio must be within 1 % of unity and $|C_{d,pressure}| < 10^{-3}$. The largest $C_p$ error over all nodes except the trailing-edge node decreases from 100 to 200 to 400 panels with an observed order of at least 1. At a sharp edge of angle $\tau$ the exact speed is zero but rises as $r^{\tau/(2\pi - \tau)}$ away from the edge. The node values next to the edge converge too slowly on these meshes.
 - symmetric Joukowski section at $\alpha = 0$: $|C_l| < 10^{-10}$; superposition equals a direct solve to 1e-12;
 - prescribed sources against an independent dense assembly by quadrature (written in the test), in free air and in ground effect, sharp and blunt sections, 1e-10; a uniform source sheet on a circle leaves the surface speed unchanged;
 - ground effect against an explicit mirror body (1e-10), $h/c$ = 1000 against free air (1e-4), suction near the ground, geometry under the ground;
@@ -94,7 +134,8 @@ Tests in `tests/test_panel2d.py`, `tests/test_karman_trefftz.py`:
 ## References
 
 - J. Katz and A. Plotkin, Low-Speed Aerodynamics, 2nd ed., Cambridge University Press, 2001.
-- M. Drela, "XFOIL: An analysis and design system for low Reynolds number airfoils", in Low Reynolds Number Aerodynamics, Lecture Notes in Engineering 54, Springer, 1989, pp. 1-12.
+- M. Drela, [XFOIL: An analysis and design system for low Reynolds number airfoils](https://web.mit.edu/drela/Public/papers/xfoil_sv.pdf#page=3), in Low Reynolds Number Aerodynamics, Lecture Notes in Engineering 54, Springer, 1989, pp. 1-12.
+- W. Oosthuizen, [Improvement of XFOIL lift and drag predictions](https://repository.nwu.ac.za/server/api/core/bitstreams/d3f3200f-387f-4e29-b5eb-c88e22e4410a/content#page=28), North-West University, 2023, p. 16.
 - H. Glauert, "Theoretical relationships for an aerofoil with hinged flap", ARC R and M 1095, 1927.
 - L. M. Milne-Thomson, Theoretical Aerodynamics, 4th ed., Macmillan, 1958 (Karman-Trefftz reference).
 - C. Coulliette and A. Plotkin, "Aerofoil ground effect revisited", The Aeronautical Journal 100, 1996.

@@ -105,6 +105,7 @@ def test_all_distributions_has_four_axes(results):
     assert isinstance(fig, Figure)
     assert len(fig.axes) == 4
     assert [ax.get_ylabel() for ax in fig.axes] == ["Γ / Γ_max", "Cl", "Angle [°]", "Cd_i"]
+    assert results[1].solver_type.upper() in fig._suptitle.get_text()
 
 
 def test_drag_polar_plots_the_results(results):
@@ -123,6 +124,38 @@ def test_sweep_summary_has_two_axes(results):
     cl_line = fig.axes[0].get_lines()[0]
     np.testing.assert_allclose(cl_line.get_xdata(), ALPHAS_DEG, rtol=1e-12)
     np.testing.assert_allclose(cl_line.get_ydata(), [r.totals.CL for r in results], rtol=1e-12)
+
+
+def test_sweep_summary_reads_the_angles_from_the_results(results):
+    fig = plot_sweep_summary(results[::-1])
+    np.testing.assert_allclose(fig.axes[0].lines[0].get_xdata(), ALPHAS_DEG[::-1], rtol=1e-12)
+
+
+def test_mesh_error_limits_exclude_the_panel_count(results):
+    """The error axis contains the errors and tolerance in percent."""
+    from types import SimpleNamespace
+
+    from ventorum.geometry.mesh_convergence import MeshConvergencePoint, MeshConvergenceResult
+
+    result = results[1]
+
+    def point(n, error):
+        return MeshConvergencePoint(n, "uniform", 2 * n, 2 * n, result.totals.CL, result.totals.CDi,
+                                    error_cl_pct=error, result=result)
+
+    coarse, fine = point(8, 0.2), point(16, 0.01)
+    study = MeshConvergenceResult(
+        case_name="wing", points=[coarse, fine], minimal_mesh=coarse, recommended_mesh=fine,
+        recommended_settings=vt.SolverSettings(n_panels=16), reference_point=point(32, 0.0),
+        reference_result=result, tolerance_pct=0.5, target_metric="CL",
+        generalization=SimpleNamespace(recommended_n_panels=16), alpha_tested_deg=[4.0], geometry_summary={},
+    )
+    ax = vt.plot_mesh_convergence(study).axes[1]
+    assert ax.get_yscale() == "log"
+    low, high = ax.get_ylim()
+    assert 0.0 < low <= fine.error_cl_pct
+    assert study.tolerance_pct <= high < 1.0
+    assert any(np.all(np.asarray(line.get_xdata()) == fine.n_panels) for line in ax.lines)
 
 
 def test_geometry_plot_is_3d():

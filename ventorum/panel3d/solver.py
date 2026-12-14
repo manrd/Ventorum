@@ -20,6 +20,11 @@ Published sources
 * Kinnas, S. A. and Hsin, C. Y., 1992, Boundary element method for the
   analysis of the unsteady flow around extreme propeller geometries,
   AIAA Journal, Vol. 30, No. 3 (iterative pressure Kutta).
+* Carson, E. and Higham, N. J., 2018, Accelerating the solution of linear
+  systems by iterative refinement in three precisions, SIAM Journal on
+  Scientific Computing, 40(2), A817-A847, Algorithm 1.1.
+* Higham, N. J., 2002, Accuracy and Stability of Numerical Algorithms,
+  2nd ed., SIAM, chapter 12.
 
 Conventions
 -----------
@@ -30,7 +35,8 @@ Conventions
   (internal Dirichlet boundary condition).
 * Kutta condition: Constant doublet wake strips. Option "morino" sets
   mu_w = mu_upper - mu_lower. Option "pressure" adjusts the wake strengths
-  to zero the trailing-edge pressure jump.
+  to give equal pressure for the edge-reconstructed trailing-edge velocity
+  at a common edge. Separate corners use the ordinary panel gradients.
 
 Configurations and factorizations
 ---------------------------------
@@ -39,7 +45,9 @@ In free air the wake follows the body x axis, so one configuration (and one
 factorization of each system) serves all free-air conditions. In ground
 effect the wake follows the free stream, parallel to the ground, and the
 ground images depend on the attitude and the height, so each (attitude,
-height) group is one configuration with its own factorization. The free-air
+height) group is one configuration. Direct solves factorize each group.
+The default CPU Morino ground solve reuses an anchor LU at the same
+reference-point height and solves later groups with GMRES. The free-air
 wake does not turn with the free stream, so the Trefftz plane is normal to
 the body x axis. The far-field drag is then the induced force along the
 body x axis, not along the free stream: it has a relative term of order
@@ -65,20 +73,24 @@ Kutta options
 * "morino" (default): linear Morino condition.
 * "pressure": Newton iteration on the wake strip strengths with residual
   Cp_upper - Cp_lower at each trailing-edge pair, starting from Morino.
+  Use Ventorum's 3D extension and side selection for the auxiliary edge
+  potential of Bose (1994) on a common edge. Use ordinary panel gradients
+  for separate corners. Report a refusal if pressure cannot close.
 
 Backends
 --------
 * "numpy" (default): reference kernels and SciPy dense solves on the CPU.
 * "numba": compiled CPU kernels with the same formulas; SciPy solves.
 * "gpu": Warp kernel assembly on the CUDA device, ``torch.linalg``
-  factorization on the device, all unit onset right-hand sides in one
-  ``lu_solve`` call, array post-processing on the device, results
+  factorization on the device, all unit onset right-hand sides together
+  in each ``lu_solve`` call, array post-processing on the device, results
   returned as numpy. ``dtype=None`` follows the Ventorum precision
   selection (float32 on consumer GPUs is accepted). Assembly runs in
   float64; the matrices are kept, factorized and solved in the requested
-  dtype. The dense matrices must fit in the free device memory;
-  otherwise the solve is refused with a clear error that reports the
-  size. The gpu backend does no factorization on the CPU and keeps no
+  dtype. A float32 solve uses the same factors for one correction.
+  The residual and the update use float64. If the dense matrices do
+  not fit in free device memory, the solver reports the size and stops.
+  The gpu backend does no factorization on the CPU and keeps no
   copy of the matrices on the host.
 """
 
@@ -97,7 +109,7 @@ import scipy.sparse.linalg
 
 from ventorum.aero.system import freestream_direction, has_rates, rotation_velocity
 from ventorum.core.datatypes import FlightCondition
-from ventorum.core.errors import GroundStrikeError, ValidityError
+from ventorum.core.errors import GroundStrikeError, InputError, ValidityError
 from ventorum.panel3d.images import (
     _corner_limit,
     _repeated_corner,
@@ -113,7 +125,13 @@ from ventorum.panel3d.kernels import (
     influence_matrices,
     pair_system,
 )
-from ventorum.panel3d.kutta import solve_pressure_kutta, strip_influence_matrix
+from ventorum.panel3d.kutta import (
+    _EdgeGradient,
+    _edge_gradient,
+    _surface_cp,
+    solve_pressure_kutta,
+    strip_influence_matrix,
+)
 from ventorum.panel3d.mesh import PanelMesh
 from ventorum.panel3d.post import (
     _condition_arrays,
@@ -208,10 +226,11 @@ class PanelResult:
     kutta : str
         Kutta option used for this result ("morino" or "pressure").
     kutta_iters : int
-        Number of pressure Kutta Newton updates performed.
+        Number of pressure Kutta Newton steps.
     kutta_residual : float
-        Final max |delta Cp| at the trailing-edge pairs [-]: the pressure
-        jump between the upper and the lower trailing-edge panels. For the
+        Final ``max abs(delta Cp)`` at the trailing-edge pairs [-]: the pressure
+        jump with the reconstructed edge velocity for "pressure" on a
+        common edge. Separate corners use the panel gradients. For the
         "morino" option it is a diagnostic only: the Morino condition sets
         the doublet jump, not the pressure jump, so this value does not go
         to zero.
@@ -225,7 +244,16 @@ class PanelResult:
         solution because the Jacobian was singular. Zero for the Morino
         option.
     trust_note : str
-        Note on the trust of the result. Empty when converged.
+        Pressure closure diagnostics or the reason for a refusal.
+    kutta_panel_residual : float or None
+        Largest absolute pressure jump [-] from the ordinary panel
+        gradients of the corrected doublets. None without a pressure solve
+        on a lifting mesh.
+    reverse_flow_strips : tuple of int
+        Zero-based full-wake strips without outflow on both sides.
+    kutta_error : str or None
+        Reason for a refused pressure condition in a batch. Its loads
+        and distributions are NaN. None for a successful solve.
     mu_w : numpy.ndarray or None
         Wake strip strengths on the solved mesh with shape (Ns,) in m^2/s.
     Cn_trefftz : float or None
@@ -261,6 +289,31 @@ class PanelResult:
     kutta_lstsq_steps: int = 0
     Cn_trefftz: float | None = None
     CY_farfield: float | None = None
+    kutta_panel_residual: float | None = None
+    reverse_flow_strips: tuple[int, ...] = ()
+    kutta_error: str | None = None
+
+
+def _pressure_diagnostics(edge, panel_cp, velocity):
+    """Return the ordinary pressure jump [-] and check edge outflow [m/s]."""
+    residual = edge.panel_residual(panel_cp)
+    reverse = edge.reverse_strips(velocity)
+    method = (
+        "an auxiliary edge potential" if isinstance(edge, _EdgeGradient)
+        else "ordinary panel gradients because the mesh has separate trailing-edge corners"
+    )
+    note = (
+        f"Pressure Kutta uses {method}. "
+        f"The ordinary panel gradient gives max|delta Cp|={residual:.6g}. "
+        "Check the trailing-edge pressures and wake strengths with mesh refinement."
+    )
+    if reverse:
+        indices = ", ".join(map(str, reverse))
+        note = (
+            f"Pressure Kutta found reverse flow or stagnation on full-wake strips {indices} "
+            f"(zero-based). Attached flow is uncertain there. {note}"
+        )
+    return dict(kutta_panel_residual=residual, reverse_flow_strips=reverse, trust_note=note)
 
 
 @dataclass
@@ -279,7 +332,7 @@ class _Configuration:
 
     Iteration counts [-] and relative true residuals [-] use unit-onset
     indices (u, v, w, p, q, r). Direct solves have zero iterations.
-    Residuals are checked for eligible opt-in ground solves. Fallbacks
+    Residuals are checked for eligible automatic or explicit Krylov ground solves. Fallbacks
     keep the failed iterative attempt before the direct solve replaces it.
     Matrix passes [-] count lockstep products across all parity systems,
     including residual checks and failed attempts. Direct anchors use none.
@@ -428,7 +481,10 @@ def _as_ground(ground) -> tuple[np.ndarray, float] | None:
     k_norm = float(np.linalg.norm(k))
     if not np.isfinite(k_norm) or k_norm <= 0.0:
         raise ValueError(f"The ground normal must be a non-zero vector, got {normal}.")
-    return k / k_norm, float(offset)
+    # The offset [m] scales with the normal, so that the plane stays the same
+    # plane; a unit normal (to round-off) keeps its offset bit for bit.
+    off = float(offset) if abs(k_norm - 1.0) <= 1e-12 else float(offset) / k_norm
+    return k / k_norm, off
 
 
 class PanelSolver:
@@ -444,6 +500,7 @@ class PanelSolver:
     ----------
     mesh : PanelMesh
         Surface mesh containing nodes, panels, and wake shedding edges.
+        A lifting surface needs at least two panels along the chord on each side.
     wake_length : float or None, optional
         Length of the wake in m. If None, defaults to 50 times the largest
         streamwise chord of the mesh (see
@@ -462,7 +519,7 @@ class PanelSolver:
         Moment reference center with shape (3,) in m. Default is the origin.
     kutta : str, default="morino"
         Kutta condition option: "morino" (linear, default) or "pressure"
-        (iterative, removes the trailing-edge pressure jump).
+        (iterative, reconstructs the velocity if the edge is common).
     backend : str, default="numpy"
         Kernel backend: "numpy" (reference), "numba" (compiled CPU) or
         "gpu" (Warp assembly and torch solve on the CUDA device).
@@ -481,10 +538,6 @@ class PanelSolver:
 
     Attributes
     ----------
-    factorization_count : int
-        Number of dense LU factorizations done so far (CPU or device),
-        including the factorizations of the full-mesh solve that a half
-        mesh uses for asymmetric configurations in ground effect.
     wake_length : float
         Wake length in m.
     gradient_stencil_stats : dict
@@ -513,6 +566,12 @@ class PanelSolver:
         cpu_lu: str | None = None,
         _reuse_full_from: PanelSolver | None = None,
     ) -> None:
+        # The trailing-edge index is n_chord - 1. With one panel on
+        # each side, the two sides of a closed section coincide.
+        if mesh.chord_index is not None and len(mesh.wake_edges):
+            upper = np.asarray(mesh.wake_edges)[:, 0]
+            if np.any(np.asarray(mesh.chord_index)[upper] == 0):
+                raise InputError("n_chord must be at least 2 for the 3D panel method.")
         if kutta not in ("morino", "pressure"):
             raise ValueError(f"Unknown kutta option {kutta!r}; use 'morino' or 'pressure'.")
         key = str(backend).strip().lower()
@@ -720,7 +779,11 @@ class PanelSolver:
 
     @property
     def factorization_count(self) -> int:
-        """Number of dense LU factorizations done so far [-]."""
+        """Number of dense LU factorizations done so far (CPU or device) [-].
+
+        Include the factorizations of the full-mesh solve that a half mesh
+        uses for asymmetric configurations in ground effect.
+        """
         sub = self._full_solver.factorization_count if self._full_solver is not None else 0
         return int(self._own_factorizations + sub)
 
@@ -867,7 +930,12 @@ class PanelSolver:
             piv = torch.empty(t.shape[0], dtype=torch.int32, device=t.device)
             torch.linalg.lu_factor(t, out=(t, piv))
             return (t, piv)
-        return scipy.linalg.lu_factor(mat_a, overwrite_a=True)
+        # SciPy warns on a zero pivot and returns unusable factors.
+        # Stop before lu_solve, as the torch factorization does.
+        factors = scipy.linalg.lu_factor(mat_a, overwrite_a=True)
+        if np.any(factors[0].diagonal() == 0.0):
+            raise RuntimeError("The panel system is singular. The LU factorization has a zero pivot.")
+        return factors
 
     def _lu_solve(self, lu_info, rhs):
         """Solve with stored LU factors (numpy or torch right-hand sides)."""
@@ -899,7 +967,14 @@ class PanelSolver:
         return scipy.linalg.lu_solve(lu_info, rhs)
 
     def _solve_host(self, cfg: _Configuration, parity: str, rhs: np.ndarray) -> np.ndarray:
-        """Solve one stored system for host right-hand sides; return float64 numpy."""
+        """Solve one stored system for host right-hand sides; return float64 numpy.
+
+        The pressure Kutta uses this solve for the strip sensitivities.
+        On the float32 GPU path, apply one step of Carson and Higham
+        (2018), Algorithm 1.1, as for the unit solutions (see
+        :meth:`_unit_solutions`). The residual uses the original float64
+        system and the update stays in float64.
+        """
         lu_info = cfg.systems[parity]
         if self.backend != "gpu":
             if isinstance(lu_info[0], np.ndarray):
@@ -907,16 +982,42 @@ class PanelSolver:
             return self._lu_solve(lu_info, rhs)
         import torch
 
-        rhs_t = torch.as_tensor(
+        b64 = torch.as_tensor(
             np.ascontiguousarray(rhs, dtype=np.float64),
-            dtype=self._gpu_dtype,
+            dtype=torch.float64,
             device=self._gpu_device,
         )
-        squeeze = rhs_t.ndim == 1
+        squeeze = b64.ndim == 1
         if squeeze:
-            rhs_t = rhs_t.reshape(-1, 1)
-        sol = self._lu_solve(lu_info, rhs_t).to(torch.float64).cpu().numpy()
+            b64 = b64.reshape(-1, 1)
+        sol = self._lu_solve(lu_info, b64.to(self._gpu_dtype))
+        if self._float32_gpu:
+            image, image_m = self._ground_images(cfg)
+            # The defect takes the source sums R of b = -R.
+            residual = self._unit_defect(cfg, parity, -b64, sol, image, image_m)
+            correction = self._lu_solve(lu_info, residual.to(self._gpu_dtype))
+            sol = sol.to(torch.float64) + correction.to(torch.float64)
+        sol = sol.to(torch.float64).cpu().numpy()
         return sol.reshape(-1) if squeeze else sol
+
+    def _ground_images(self, cfg: _Configuration) -> tuple:
+        """Return the ground image panels of the body and of its mirror.
+
+        Returns
+        -------
+        tuple
+            ``(image, image_m)``: panel corners with shape (N, 4, 3) in m,
+            or None. Free air gives ``(None, None)``. A full mesh gives
+            ``image_m = None``.
+        """
+        if cfg.ground is None:
+            return None, None
+        normal, offset = cfg.ground
+        image = reflect_panels_plane(self.body_verts, normal, offset)
+        image_m = (
+            reflect_panels_plane(self._body_verts_m, normal, offset) if self.mesh.half else None
+        )
+        return image, image_m
 
     def _matrices(
         self, collocation: np.ndarray, panels: np.ndarray
@@ -1319,7 +1420,7 @@ class PanelSolver:
         src, dst, n_edges = crossing["crossing_pairs"][0]
         raise ValidityError(
             f"The wake of 3D panel component {src} touches or passes through component {dst} "
-            f"({n_edges} panel edges of component {dst} touch or cross the wake sheet; the "
+            f"({n_edges} body or wake edges touch or cross the other surface; the "
             "component index is the order of the surfaces in the aircraft). The 3D panel "
             "method sheds a rigid flat wake (along the body x axis in free air, along the free "
             "stream in ground effect). A wake sheet inside a closed surface makes the potential "
@@ -1711,7 +1812,10 @@ class PanelSolver:
             raise ValueError(
                 "Viscous panel coupling does not support asymmetric flow on a half mesh; use a full mesh."
             )
-        keep_factors = self.kutta == "pressure" or cfg.ground_anchor
+        # Transpiration needs arbitrary source columns after the unit onsets.
+        # CPU angle correction uses strip sums. The GPU has its own solve.
+        transpiration = self._viscous_evaluator is not None and self._viscous_strips is None and self.backend != "gpu"
+        keep_factors = self.kutta == "pressure" or cfg.ground_anchor or transpiration
         missing = [p for p in parities if p not in cfg.systems
                    or (keep_factors and cfg.systems[p] is None)]
         if not missing:
@@ -1732,12 +1836,7 @@ class PanelSolver:
         self._check_gpu_memory(half, in_ground, len(missing), body_cached)
         has_wake = len(cfg.wake.panels) > 0
         self._config_strips(cfg)
-        if in_ground:
-            normal, offset = cfg.ground
-            image = reflect_panels_plane(self.body_verts, normal, offset)
-            image_m = (
-                reflect_panels_plane(self._body_verts_m, normal, offset) if half else None
-            )
+        image, image_m = self._ground_images(cfg)
 
         if cfg.unit_mu is None:
             cfg.unit_mu = np.zeros((n_panels, 6), dtype=np.float64)
@@ -1763,13 +1862,7 @@ class PanelSolver:
             del mat_a
             cfg.systems[parity] = lu_info
             if self._viscous_strips is None:
-                self._unit_solutions(cfg, lu_info, rhs, cols, parity)
-                if self._float32_gpu:
-                    res =self._float64_unit_residuals(
-                        cfg, parity, rhs, cfg.unit_mu_t[:, list(cols)],
-                        image if in_ground else None, image_m if in_ground else None,
-                    )
-                    cfg.float64_residuals.update(zip(cols, res.tolist()))
+                self._unit_solutions(cfg, lu_info, rhs, cols, parity, image, image_m)
             elif parity in ("sym", "full"):
                 self._unit_solutions(cfg, lu_info, rhs[:, :len(cols)], cols, parity)
                 cfg.viscous_units = self._lu_solve(lu_info, -rhs[:, len(cols):])
@@ -1785,22 +1878,36 @@ class PanelSolver:
         if self.kutta == "morino":
             cfg.strips.clear()
 
-    def _unit_solutions(self, cfg, lu_info, rhs, cols, parity) -> None:
+    def _unit_solutions(self, cfg, lu_info, rhs, cols, parity, image=None, image_m=None) -> None:
         """Solve the unit onset right-hand sides of one system.
 
         *rhs* holds the source sums ``B @ sigma_unit[:, cols]`` with shape
-        (N, K) in m^2/s per unit onset; the right-hand sides are ``-rhs``.
+        (N, K) in m^2/s per unit onset. The right-hand sides are ``-rhs``.
+        For float32 LU, apply one step of Carson and Higham (2018),
+        Algorithm 1.1. Use the original float64 system for the residual.
+        Keep the update in float64 for the surface gradient. A difference
+        of rounded doublets loses accuracy on short trailing-edge panels.
         """
         if self.backend == "gpu":
             import torch
 
             sol = self._lu_solve(lu_info, (-rhs).to(self._gpu_dtype))
+            if self._float32_gpu:
+                residual = self._unit_defect(cfg, parity, rhs, sol, image, image_m)
+                correction = self._lu_solve(lu_info, residual.to(self._gpu_dtype))
+                updated = sol.to(torch.float64) + correction.to(torch.float64)
+                sol = updated.to(self._gpu_dtype)
+                # Report the residual of the final device field, after rounding.
+                res = self._float64_unit_residuals(cfg, parity, rhs, sol, image, image_m)
+                cfg.float64_residuals.update(zip(cols, res.tolist()))
+            else:
+                updated = sol
             if cfg.unit_mu_t is None:
                 cfg.unit_mu_t = torch.zeros(
                     (len(self.centroids), 6), dtype=self._gpu_dtype, device=self._gpu_device
                 )
             cfg.unit_mu_t[:, list(cols)] = sol
-            cfg.unit_mu[:, list(cols)] = sol.to(torch.float64).cpu().numpy()
+            cfg.unit_mu[:, list(cols)] = updated.cpu().numpy()
             return
         if parity == "full":
             # Keep the memory layout of the solve output: the superposition
@@ -1819,19 +1926,19 @@ class PanelSolver:
 
         return self._gpu_dtype == torch.float32
 
-    def _float64_unit_residuals(self, cfg, parity, rhs, x, image=None, image_m=None) -> np.ndarray:
-        """Return the float64 relative residuals of unit solutions of one system [-].
+    def _unit_defect(self, cfg, parity, rhs, x, image=None, image_m=None):
+        """Return the float64 residual vectors of solutions of one system on the device.
 
         The float32 GPU path rounds the system matrix to float32 before
-        the LU factorization. This check measures the error of the float32
-        solution against the float64 system: it runs the float64 doublet
-        pair kernels of the assembly again, one block of rows at a time
+        the LU factorization. Each call evaluates the original float64
+        doublet pair kernels again, one block of rows at a time
         (see :func:`ventorum.panel3d.gpu.doublet_pair_matvec_device`), and
         accumulates ``A64 x`` in float64 without storing ``A64``. The
         system is ``A64 = C_body + sign * C_mirror`` (+ the ground image
         pair) + the fold of the float64 wake strips on the trailing-edge
-        columns. The cost is about one more pass of the doublet kernel per
-        system (no source kernel, no factorization).
+        columns. Each call needs one pass per panel set. It reuses the
+        right-hand sides and does no factorization. The unit solutions
+        and the strip sensitivities of the pressure Kutta use it.
 
         Parameters
         ----------
@@ -1840,19 +1947,19 @@ class PanelSolver:
         parity : str
             ``"full"``, ``"sym"`` or ``"asym"``.
         rhs : torch.Tensor
-            Float64 source sums ``R`` with shape (N, K) in m^2/s per unit
-            onset; the right-hand sides are ``b = -R``.
+            Float64 sums ``R`` with shape (N, K); the right-hand sides are
+            ``b = -R``. Unit onsets give source sums in m^2/s per unit
+            onset. Strip sensitivities give strip influences [-].
         x : torch.Tensor
-            Unit solutions with shape (N, K) in m^2/s per unit onset.
+            Solutions with shape (N, K) in the units of ``R``.
         image, image_m : numpy.ndarray or None
             Ground image panels of the body and of its mirror with shape
             (N, 4, 3) in m, or None in free air.
 
         Returns
         -------
-        numpy.ndarray
-            ``||b_k - A64 x_k|| / ||b_k||`` per column k [-]. A column
-            with ``||b_k|| = 0`` gives ``||A64 x_k||``.
+        torch.Tensor
+            ``b - A64 x`` with shape (N, K) in the units of ``R``.
         """
         import torch
 
@@ -1876,9 +1983,19 @@ class PanelSolver:
             lo = torch.as_tensor(np.asarray(cfg.wake.wake_lo, dtype=np.int64), device=self._gpu_device)
             # The fold adds strip s to column up_s and subtracts it from column lo_s.
             ax += d64 @ (x64.index_select(0, up) - x64.index_select(0, lo))
-        b = -rhs.to(torch.float64)
-        norm_r = torch.linalg.vector_norm(b - ax, dim=0)
-        norm_b = torch.linalg.vector_norm(b, dim=0)
+        return -rhs.to(torch.float64) - ax
+
+    def _float64_unit_residuals(self, cfg, parity, rhs, x, image=None, image_m=None) -> np.ndarray:
+        """Return the float64 relative residuals of the unit solutions [-].
+
+        Use the inputs of :meth:`_unit_defect`. Divide each residual norm
+        by the norm of its right-hand side unless that norm is zero.
+        """
+        import torch
+
+        residual = self._unit_defect(cfg, parity, rhs, x, image, image_m)
+        norm_r = torch.linalg.vector_norm(residual, dim=0)
+        norm_b = torch.linalg.vector_norm(rhs.to(torch.float64), dim=0)
         rel = torch.where(norm_b > 0.0, norm_r / torch.where(norm_b > 0.0, norm_b, 1.0), norm_r)
         return rel.cpu().numpy()
 
@@ -1977,7 +2094,10 @@ class PanelSolver:
         cy = _trefftz_side_force(
             cfg.full_wake, mu_full, condition, self.S_ref, wake_dir=cfg.wake_dir, wake_gamma=wake_gamma,
         )
-        if self.mesh.half and not np.any(np.asarray(coeffs)[list(_ASYM_COLS)] != 0.0):
+        # A symmetric flow has no yaw moment only about a reference point on
+        # the plane y = 0 (off it, the drag has the arm y_ref).
+        if (self.mesh.half and not np.any(np.asarray(coeffs)[list(_ASYM_COLS)] != 0.0)
+                and float(self.ref_point[1]) == 0.0):
             cn = 0.0
             cy = 0.0
         return cdi, cn, cy
@@ -2163,7 +2283,10 @@ class PanelSolver:
         cy = _trefftz_side_batch(gamma, speed, lift, drag, self.S_ref, cfg.trefftz_segments)
         if self.mesh.half:
             symmetric = ~np.any(coeffs[:, list(_ASYM_COLS)] != 0.0, axis=1)
-            cn[symmetric] = 0.0
+            # The yaw moment of a symmetric flow is 0 only about a reference
+            # point on the plane y = 0 (off it, the drag has the arm y_ref).
+            if float(self.ref_point[1]) == 0.0:
+                cn[symmetric] = 0.0
             cy[symmetric] = 0.0
         up, lo = cfg.wake.wake_up, cfg.wake.wake_lo
         mu_w = mu[:, up] - mu[:, lo]
@@ -2220,6 +2343,29 @@ class PanelSolver:
             raise RuntimeError("The full wake of a half mesh must hold two strips per half strip.")
         return z_solve, z_full, up, lo, lambda d: d
 
+    def _pressure_refusal(self, condition, iterations=0, residual=None, lstsq_steps=0):
+        """Keep a failed condition in its slot without exposing unconverged loads."""
+        if residual is None:
+            residual = np.nan
+            reason = "The panel pair needs a common edge and a transverse distance on each side."
+        else:
+            reason = f"Final max|delta Cp|={residual:.3e}."
+        unit = "iteration" if iterations == 1 else "iterations"
+        msg = (
+            f"Pressure Kutta did not converge in {iterations} {unit}. {reason} "
+            "No closed pressure solution was found on this mesh. Check the trailing-edge mesh and outflow."
+        )
+        warnings.warn(msg, RuntimeWarning, stacklevel=3)
+        n = len(self.centroids)
+        return PanelResult(
+            CL=np.nan, CD_pressure=np.nan, CDi_trefftz=np.nan, CY=np.nan, Cl=np.nan, Cm=np.nan, Cn=np.nan,
+            Cn_trefftz=np.nan, CY_farfield=np.nan,
+            cp=np.full(n, np.nan), mu=np.full(n, np.nan), sigma=np.full(n, np.nan),
+            velocity=np.full((n, 3), np.nan), mu_w=np.full(len(self.wake.wake_up), np.nan),
+            condition=condition, kutta="pressure", kutta_converged=False, kutta_error=msg,
+            kutta_iters=iterations, kutta_residual=residual, kutta_lstsq_steps=lstsq_steps, trust_note=msg,
+        )
+
     def _evaluate_pressure_result(
         self, cfg: _Configuration, condition: FlightCondition
     ) -> PanelResult:
@@ -2249,6 +2395,19 @@ class PanelSolver:
                 self._pressure_solve_count += 1
             z_solve, z_full, up, lo, expand = cached
 
+        rates = has_rates(condition)
+        pairs = None
+        if len(up):
+            velocity, _ = _surface_cp(
+                self._grad_op, mu_full0, v_onset_full, self._full_geom.normal, v_inf, rates,
+            )
+            pairs = _edge_gradient(
+                self._full_mesh, self._full_geom, cfg.full_wake, expand(np.arange(len(up))),
+                velocity, v_onset_full, rates,
+            )
+            if pairs is None:
+                return self._pressure_refusal(condition)
+        edge = pairs if isinstance(pairs, _EdgeGradient) else None
         kres = solve_pressure_kutta(
             mu_full0,
             z_full,
@@ -2258,24 +2417,25 @@ class PanelSolver:
             self._full_geom.normal,
             v_onset_full,
             v_inf,
-            rates=has_rates(condition),
+            rates=rates, edge=edge,
         )
+        if not kres.converged:
+            return self._pressure_refusal(condition, kres.n_iters, kres.residual, kres.lstsq_steps)
+
         mu_solve = mu_solve0 + z_solve @ kres.delta
         mu_full = kres.mu_full
-
-        trust_note = ""
-        if not kres.converged:
-            msg = (
-                "Pressure Kutta did not converge in 20 iterations; "
-                f"final max|delta Cp|={kres.residual:.3e}. Treat the trailing edge with care."
-            )
-            warnings.warn(msg, RuntimeWarning, stacklevel=3)
-            trust_note = msg
-
         grad_full = surface_gradient(self._grad_op, mu_full)
+        if edge is not None:
+            _, panel_cp = compute_surface_velocity_and_cp(
+                v_onset_full, self._full_geom.normal, grad_full, v_inf, rates,
+            )
+            edge.apply(grad_full, kres.delta)
         v_surf_full, cp_full = compute_surface_velocity_and_cp(
-            v_onset_full, self._full_geom.normal, grad_full, v_inf, has_rates(condition)
+            v_onset_full, self._full_geom.normal, grad_full, v_inf, rates,
         )
+        diagnostics = {}
+        if pairs is not None:
+            diagnostics = _pressure_diagnostics(pairs, cp_full if edge is None else panel_cp, v_surf_full)
         forces = integrate_forces_and_moments(
             cp=cp_full,
             areas=self._full_geom.area,
@@ -2319,7 +2479,7 @@ class PanelSolver:
             kutta_residual=float(kres.residual),
             kutta_converged=bool(kres.converged),
             kutta_lstsq_steps=int(kres.lstsq_steps),
-            trust_note=trust_note,
+            **diagnostics,
             mu_w=np.array(gamma_full[:n_strips], dtype=float, copy=True),
             Cn_trefftz=cn_trefftz,
             CY_farfield=cy_farfield,
@@ -2388,8 +2548,10 @@ class PanelSolver:
         Conditions are grouped by configuration: all free-air conditions
         share one configuration; in ground effect each (attitude, height)
         group is one configuration. Each system of a configuration is
-        factorized once with the default direct option. The opt-in Krylov
-        ground option reuses one anchor per ground offset [m].
+        factorized once with the direct option. The default auto option
+        uses GMRES for eligible CPU Morino ground systems. It reuses one
+        anchor per reference-point ground height [m], as the explicit
+        Krylov option does. Other systems use direct solves.
 
         Parameters
         ----------
@@ -2405,7 +2567,21 @@ class PanelSolver:
         -------
         list of PanelResult
             List of solution results corresponding to each condition.
+            In a batch of two or more conditions a refused pressure
+            solution has a kutta_error and NaN loads and distributions.
+
+        Raises
+        ------
+        ValidityError
+            If the only requested pressure solution cannot close.
         """
+        results = self._solve_conditions(conditions, grounds)
+        if len(results) == 1 and results[0].kutta_error:
+            raise ValidityError(results[0].kutta_error)
+        return results
+
+    def _solve_conditions(self, conditions, grounds):
+        """Keep pressure refusals in place, even in a one-case full-mesh group."""
         conds = list(conditions)
         self._factors_dropped = 0
         self._configurations_evicted = 0
@@ -2435,17 +2611,27 @@ class PanelSolver:
         results: list[PanelResult | None] = [None] * len(conds)
         for key, indices in groups.items():
             wake_dir, gp = meta[key]
-            if self.mesh.half and not self._symmetric_config(wake_dir, gp):
-                # The wake or the ground breaks the y = 0 symmetry: full mesh.
+            full_indices = []
+            if self.mesh.half:
+                if not self._symmetric_config(wake_dir, gp):
+                    full_indices = indices
+                elif float(self.ref_point[1]) != 0.0:
+                    # Offset roll and yaw onsets contain both parities.
+                    # Use the existing full solve for these conditions only.
+                    full_indices = [i for i in indices if conds[i].p != 0.0 or conds[i].r != 0.0]
+            if full_indices:
                 sub = self._full_mesh_solver()
-                sub_res = sub.solve_conditions(
-                    [conds[i] for i in indices], grounds=[gp] * len(indices)
+                sub_res = sub._solve_conditions(
+                    [conds[i] for i in full_indices], grounds=[gp] * len(full_indices)
                 )
                 self._factors_dropped += sub._factors_dropped
                 self._configurations_evicted += sub._configurations_evicted
-                for idx, res in zip(indices, sub_res):
+                for idx, res in zip(full_indices, sub_res):
                     results[idx] = self._to_half(res)
-                continue
+                full_set = set(full_indices)
+                indices = [i for i in indices if i not in full_set]
+                if not indices:
+                    continue
             cfg = self._configs.get(key)
             if cfg is None:
                 cfg = self._new_config(key, wake_dir, gp)

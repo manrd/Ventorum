@@ -9,6 +9,7 @@ from ventorum.core.datatypes import Aircraft, NodeDisplacements, SolverSettings
 from ventorum.geometry.lattice import (
     _rotate,
     _surface_mesh_eta,
+    root_axis_pairs,
     surface_edge_geometry,
 )
 
@@ -37,7 +38,7 @@ def undeformed_nodes(
         Discretisation settings. Defaults are used if None.
     solver : str
         Solver name. All the names that ``SolverSettings.solver_type``
-        accepts are valid, except the Fourier solver. ``"vlm"`` uses the
+        accepts are valid, except the Fourier and 3D panel solvers. ``"vlm"`` uses the
         vortex-lattice collocation; ``"linear"`` and ``"nonlinear"`` use the
         lifting-line collocation (the ``"auto"`` spacing depends on it).
 
@@ -51,14 +52,15 @@ def undeformed_nodes(
     ------
     ValueError
         If surface names are not unique, if the solver name is unknown, or
-        if the solver is the Fourier solver.
+        if the solver does not accept node displacements.
     """
     from ventorum.solvers.factory import resolve_solver_type
 
     canonical = resolve_solver_type(solver)
     if canonical not in _COLLOCATION:
+        name = "Fourier" if canonical == "fourier" else canonical
         raise ValueError(
-            "The Fourier solver does not accept node displacements; use 'vlm', 'linear' or 'nonlinear'."
+            f"The {name} solver does not accept node displacements. Use 'vlm', 'linear' or 'nonlinear'."
         )
     collocation = _COLLOCATION[canonical]
 
@@ -70,9 +72,9 @@ def undeformed_nodes(
     ref_semi = max((s.semi_span for s in aircraft.surfaces), default=1.0)
     out: dict[str, dict[str, np.ndarray]] = {}
 
-    for surf in aircraft.surfaces:
+    for surf, paired in zip(aircraft.surfaces, root_axis_pairs(aircraft)):
         eta_e, _ = _surface_mesh_eta(surf, st, collocation, ref_semi)
-        geo = surface_edge_geometry(surf, eta_e)
+        geo = surface_edge_geometry(surf, eta_e, paired)
         out[surf.name] = {
             "eta": np.asarray(eta_e, dtype=float).copy(),
             "le": np.asarray(geo["le"], dtype=float).copy(),

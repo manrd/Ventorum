@@ -9,15 +9,21 @@ or tabulated airfoils.
 ## Model in one paragraph
 
 The residual of the linear solve is `R(G, x) = A(x) G - b(x)`, with the circulation `G`
-and the inputs `x`. The circulation comes from the normal production solve. One LU
-factor of `A` gives `G` and every adjoint vector `lambda_j` from `A^T lambda_j =
-df_j/dG`. The total derivative of the output `f_j` is the gradient of the Lagrangian
+and the inputs `x`. The circulation comes from the normal production solve. A separate
+solve of the reference matrix gives all adjoint vectors `lambda_j` from `A^T lambda_j =
+df_j/dG`. All adjoint right-hand sides share one factorization. The total derivative
+of the output `f_j` is the gradient of the Lagrangian
 `f_j(G*, x) - lambda_j . (A(x) G* - b(x))` at the fixed converged `G*`. No automatic
 differentiation runs through the linear solve. The nonlinear lifting line has a residual
 `R(G, x)` that is nonlinear in `G`; the same Lagrangian applies with the Newton Jacobian
 `J = dR/dG` at the converged state in place of `A` (see "Nonlinear lifting line" below).
 
 ## Equations
+
+Surface names must be unique. The node and planform inputs and their result
+dictionaries use these names as keys. Repeated names raise `GradientScopeError`
+before the production solve. In ground effect, `wake_alignment="body"` uses
+the free-stream wake in both production and reference systems.
 
 With the partial derivatives at the fixed `G*`:
 
@@ -49,6 +55,26 @@ below):
 The O(n) parts (lattice from the nodes, forces, coefficients) stay in PyTorch on both
 paths. Both paths give the same gradients to round-off.
 
+### Lifting-line section velocity
+
+Both adjoints use the [lifting-line receiver rule](numerical_lifting_line.md)
+of the production mesh. The choice stays fixed on each surface. For a
+Weissinger receiver the induced velocity per unit circulation [1/m] is
+
+```text
+P_i = Q_i + c_i a_i / 2
+v_ij = v_horseshoe,j(P_i) + delta_ij n_i / (pi c_i)
+```
+
+Here `Q_i` is the point [m] on the quarter chord, `c_i` is the chord [m],
+`a_i` is the chord direction and `n_i` is the section normal. The diagonal
+term removes the two-dimensional downwash (Cayon, Gaunaa and Schmehl,
+2023, equation 3). It occurs once, including in a folded or ground-effect
+system. A change of the nodes moves the receiver and changes the chord
+and normal in this term. The linear system uses the normal component of
+`v_ij`. The nonlinear residual and its Newton Jacobian use the vector.
+The force calculation uses the velocity at `Q_i` without the correction.
+
 ### Nonlinear lifting line
 
 The residual of strip `i` (Phillips and Snyder 2000, eq. 15 in dimensional form) is
@@ -75,7 +101,10 @@ copy gives `R` with its graph in the inputs (the induced velocity `W_i - U_i` co
 the kernel products, so both paths of the partials apply) and `J` without a graph. A test
 compares `J` with the automatic derivative of `R` (1e-12). The converged state has a
 residual of the order of the solver tolerance, and the gradient has an error of the same
-order. A solve that did not converge is refused. Where a section lift slope `Cl_i'` is
+order. For a nonlinear lifting line, `check_gradients` limits the Newton
+tolerance to 1e-12 for the adjoint state and all finite differences.
+The gradient comparison tolerance stays the same.
+A solve that did not converge is refused. Where a section lift slope `Cl_i'` is
 zero or negative inside the table (past the maximum lift) the gradient is local and the
 solution may not be unique; the result warns. An angle outside the table also has a zero
 slope (the polar keeps its end value); the note on the angles outside the table covers
@@ -98,9 +127,10 @@ of a control follow the rule of the mesh builder.
   the fit moves with the table, so `alpha_L0` changes by `-tau delta`.
 * Chordwise mode (vortex lattice with two or more chordwise panels): the normals of the
   panels aft of the effective hinge turn by the local deflection about the hinge line
-  (Rodrigues rotation), with the hinge line from the strip nodes. The flap panels are
-  the panels that the mesh builder turns: the panels whose leading node is the hinge node
-  or aft of it. The reference copy takes the chordwise fractions from the panel lengths
+  (Rodrigues rotation), with the hinge line from the strip nodes. The control point
+  and normal turn together if the point is aft of the interpolated hinge. On
+  a transition strip the two legs follow their own edge hinges, also for the
+  derivatives of the leg forces. The reference copy takes the chordwise fractions from the panel lengths
   of the lattice (`panel_length / chord`, summed from the leading edge) and then uses the
   exact fractions of the mesh builder (uniform or cosine, with the moved hinge node) when
   they agree within 1e-6 of the smallest panel fraction. The hinge node is the node
@@ -122,7 +152,9 @@ chord of each strip (span fraction of the control point) in the diagonal, the ri
 side and the residual; the loads use `U` at the force points, at the leg mid-points, and
 at the quarter chord for the profile drag and the section moment; with one chordwise
 panel the section moment has the thin-airfoil term `-(pi/8) k c / |U|` of the chordwise
-change `k` of the rotation velocity. The wake stays along the free stream. The reference
+change `k` of the rotation velocity. For a one-row vortex lattice the adjoint also
+differentiates the pressure factor `1/sqrt(1 - M^2)` that multiplies this term
+(Glauert 1928). The wake stays along the free stream. The reference
 point is an input (`"reference"`), so its gradient includes the move of the centre of
 rotation. The rates p and r are antisymmetric and use the full system; q keeps the fold.
 The notes give the nondimensional derivatives per unit `p b/(2V)`, `q c/(2V)`,
@@ -154,13 +186,15 @@ the production interpolant. A point on a table point takes the interval to its r
 one-sided derivative; both sides agree to round-off); a note names the strips there.
 Outside the table the derivative is zero; a note names those strips. The linear solvers
 take the profile drag and the section moment of a tabulated strip from the table at the
-effective angle `alpha_L0 + Cl / a0`; the nonlinear lifting line also takes the section
-lift from the table at the section angle of the solve.
+effective angle `alpha_L0 + Cl / a0`. The nonlinear lifting line takes the section
+lift from the table at the section angle of the solve. When the polar gives
+`Cl_circulation_data`, the residual uses the cubic for circulation lift and the
+Newton Jacobian uses its derivative. Otherwise both use the cubic for `Cl_data`.
 
 ### Lifting-line node gradients
 
-The force points and collocation points of a lifting line lie on the extended lines of
-the bound segments of the other strips, outside those segments. A core that acts on the
+The quarter-chord points of a lifting line can lie on the extended lines of
+other bound segments, outside those segments. A core that acts on the
 distance to the extended line of a filament gave these pairs a velocity factor
 `h^2 / (h^2 + rc^2)`, with a length scale of the core size, and node gradients with errors
 of order one against the exact law. The core acts on the distance to the finite filament
@@ -173,8 +207,8 @@ differences do not depend on the step from 1e-8 m to 1e-3 m
 ### Target points on a vortex segment
 
 Some target points lie on a vortex segment by the construction of the mesh: the load
-point of a panel on its own bound segment, the collocation point of a lifting-line strip
-on its own bound segment, and the leg mid-point of a panel on the legs of all panels that
+point of a panel on its own bound segment, a quarter-chord receiver on
+its own bound segment, and the leg mid-point of a panel on the legs of all panels that
 use the same edge line. These points stay on their segment for every node motion, so the
 induced velocity of such a pair is identically zero. The cored kernel gives zero there,
 but its partial derivatives are terms of order 1/rc^2 that cancel only in exact
@@ -342,10 +376,22 @@ results are equal to round-off.
   builder: edge geometry, station rule, strip interpolation of the section
   properties, control-point fractions and automatic reference values. The port
   reproduces the numpy builder to 1e-14.
-  Mean-line heights and slopes at each section are shape constants. Their
-  spanwise interpolation weights depend on the section span fractions and
-  the edge or control stations. The planform chain carries both dependencies,
-  including the averaged offsets at shared edges and the mean-line hinges.
+  For a symmetric surface or a mirror pair with its root on the symmetry
+  plane, the port differentiates the [twist axis](vortex_lattice.md#twist-axis-at-the-symmetry-plane)
+  through the distance along the span, root chord, twist, incidence and
+  dihedral. The choice of a root on the plane stays fixed. A change
+  that separates a joined pair changes the geometry rule.
+  Each section has a fixed mean-line spline. Its spanwise interpolation weights
+  depend on the section span fractions and the edge or control stations. The
+  planform chain includes the averaged offsets at shared edges and the
+  mean-line hinges. A change in the strip lift slope `a0` [1/rad] can also
+  move the control point along the chord. For a panel of chord fraction
+  `dx`, the change in control point fraction is `dxc = 0.5 dx dCLAF`.
+  The derivative of `CLAF = a0 / (2 pi)` is zero outside the clamp limits.
+  The mean-line height and slope thus change by `z'(xc) dxc` and
+  `z''(xc) dxc` at each section before spanwise interpolation. With fixed
+  control points, `dxc = 0`. The derivative of `a0` then enters the strip
+  correction rows of the [vortex lattice](vortex_lattice.md).
 * The station rule of the port is the rule of the mesh builder, also the limits:
   section breaks snap only when there are at most four interior sections and at
   most a third as many breaks as panels, and the automatic spacing follows the
@@ -479,12 +525,19 @@ unknowns, lifting lines up to 1000 unknowns). In float64, an angle error of 0.01
 one boundary condition is above the limit; float32 finds only large errors.
 
 In float32 the check above is coarse: the float32 data of `A` and `b` of the reference
-copy give a backward error of up to 2.4e-3 for a correct state, more than the 2.8e-5 of a
+copy give a backward error of up to 2.4e-3 for a correct state (measured on 2026-11-07), more than the 2.8e-5 of a
 0.01 deg angle error. So when the gradients or the production solve are in float32, a
 second check assembles `A` and `b` once in float64 from the geometry (on the device of
 the gradients), only for the check, and computes `omega` of the production circulation
 in this float64 system. Nothing is solved in float64: the gradients and the adjoint
 solves keep their precision. The result notes give both backward errors.
+
+This assembly stops after the system matrix and right-hand side. It skips
+the load points and the Trefftz plane. It uses the compiled row backend of
+the gradient call. A reference call uses the default compiled backend of
+its device for this check when one is available. It keeps the PyTorch
+fallback otherwise. The full PyTorch forward pass stays available
+as the parity reference.
 
 The limit of the float64 check comes from the round-off floor of the production state.
 By the theorem of Oettli and Prager, `omega` is the smallest componentwise relative
@@ -653,8 +706,15 @@ smaller finite-difference step.
   Algorithmic Differentiation", 2nd ed., SIAM, 2008.
 * W. F. Phillips and D. O. Snyder, "Modern adaptation of Prandtl's classic
   lifting-line theory", Journal of Aircraft 37(4), 2000, pp. 662-670.
+* J. Weissinger, [The Lift Distribution of Swept-Back Wings](https://ntrs.nasa.gov/citations/20030064148),
+  NACA TM 1120, 1947.
+* O. Cayon, M. Gaunaa and R. Schmehl,
+  [Fast Aero-Structural Model of a Leading-Edge Inflatable Kite](https://doi.org/10.3390/en16073061),
+  Energies 16, 3061, 2023.
 * H. Glauert, "The Elements of Aerofoil and Airscrew Theory", Cambridge University
   Press, 1926.
+* H. Glauert, "The Effect of Compressibility on the Lift of an Aerofoil",
+  Proceedings of the Royal Society of London, Series A, 118, 1928, pp. 113-119.
 * F. N. Fritsch and R. E. Carlson, "Monotone piecewise cubic interpolation", SIAM
   Journal on Numerical Analysis 17(2), 1980, pp. 238-246.
 * M. Drela, "Flight Vehicle Aerodynamics", MIT Press, 2014.

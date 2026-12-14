@@ -39,6 +39,19 @@ _CASES = {
 }
 
 
+def test_indicial_steady_moment_uses_the_same_drag_as_the_force():
+    """The steady limit excludes profile drag at an offset reference [m]."""
+    wing = _wing()
+    ac = vt.Aircraft(surfaces=[wing], ref_point=[0.25, 0.0, 0.5])
+    cond = vt.FlightCondition(alpha=0.08, V_inf=20.0)
+    settings = vt.SolverSettings(n_chord=4)
+    ref = vt.indicial_response(ac, cond, settings, kind="alpha", s_end=1.0)
+    for section in wing.sections:
+        section.airfoil = vt.LinearAirfoil(Cd0=0.02)
+    result = vt.indicial_response(ac, cond, settings, kind="alpha", s_end=1.0)
+    assert result.steady["Cm"] == pytest.approx(ref.steady["Cm"], rel=1e-12, abs=1e-14)
+
+
 @pytest.mark.parametrize("case", list(_CASES))
 def test_indicial_alpha_tends_to_its_steady_values(case):
     """At s = 80 the response is at the reported steady values."""

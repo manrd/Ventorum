@@ -6,14 +6,10 @@ source panels (prescribed strengths sigma, default zero) on one or more
 bodies. Boundary condition: constant stream function on each body, applied
 at the nodes (Dirichlet), with the stream-function constant of each body as
 an extra unknown. Kutta condition per body: gamma_first + gamma_last = 0.
-At a sharp trailing edge the first and last nodes coincide and their two
-stream-function equations are the same. Both equations are replaced by
-linear extrapolation conditions: the second difference of gamma at each
-trailing-edge end is zero (gamma_1 - 2 gamma_2 + gamma_3 = 0 and
-gamma_N - 2 gamma_N-1 + gamma_N-2 = 0). Drela (1989) replaces only the
-equation of the last node; this form is the author's (see
-``docs/theory/panel2d.md``). A blunt trailing edge is closed by a panel from
-the last node to the first node.
+At a sharp trailing edge keep one stream-function equation and replace
+its duplicate by extrapolation of the difference in signed strength
+between the two surfaces (M. Drela, 1989). A blunt trailing edge is
+closed by a panel from the last node to the first node.
 
 In free air the matrix does not depend on the angle of attack: it is
 factorized once and two right-hand sides (free stream along x and along y)
@@ -76,8 +72,8 @@ class Panel2DResult:
     alpha : float, np.ndarray, or torch.Tensor
         Angle of attack [deg].
     Cl : float, np.ndarray, or torch.Tensor
-        Lift coefficient [-] (in free air from the total circulation,
-        in ground effect from surface pressure integration).
+        Surface pressure lift coefficient [-] in free air and in ground
+        effect. This is the same value as ``Cl_pressure``.
     Cl_circulation : float, np.ndarray, or torch.Tensor
         Lift coefficient from the total circulation (Kutta-Joukowski,
         2 Gamma / c) [-].
@@ -175,13 +171,29 @@ class PanelLayout:
         return len(self.idx1)
 
 
-def panel_layout(bodies_np: list) -> PanelLayout:
+def _check_body_geometry(body, *, allow_clockwise=False) -> None:
+    """Check finite points [m], positive panel lengths and counterclockwise order."""
+    b = np.asarray(body, dtype=float)
+    if b.ndim != 2 or b.shape[1] != 2 or len(b) < 3 or not np.all(np.isfinite(b)):
+        raise ValueError("Each body must hold at least 3 finite (x, y) points [m].")
+    if np.any(np.hypot(*np.diff(b, axis=0).T) <= 0.0):
+        raise ValueError("Panel lengths must be positive: repeated consecutive body points.")
+    x, y = (b - b[0]).T
+    area = float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
+    if area == 0.0 or (area < 0.0 and not allow_clockwise):
+        raise ValueError("Body points must run counterclockwise in Selig order with positive area.")
+
+
+def panel_layout(bodies_np: list, *, _allow_clockwise=False) -> PanelLayout:
     """Return the panel index structure of a list of (N, 2) bodies.
 
     Parameters
     ----------
     bodies_np : list of np.ndarray
         Body coordinates in Selig order [m].
+    _allow_clockwise : bool
+        Internal path for mathematical image bodies. User sections must be
+        counterclockwise and every panel must have positive length [m].
 
     Returns
     -------
@@ -192,8 +204,9 @@ def panel_layout(bodies_np: list) -> PanelLayout:
     start = 0
     n_pan = 0
     for b_id, b in enumerate(bodies_np):
+        _check_body_geometry(b, allow_clockwise=_allow_clockwise)
         n = len(b)
-        chord = float(np.max(b[:, 0]) - np.min(b[:, 0]))
+        chord = section_chord(b)
         gap = float(np.hypot(*(b[0] - b[-1])))
         is_sharp = gap <= SHARP_TE_GAP * (chord if chord > 0.0 else 1.0)
         ranges.append((start, start + n))
@@ -222,6 +235,35 @@ def panel_layout(bodies_np: list) -> PanelLayout:
             ks.append(0.5 * float(t @ n_out))
         start += n
     return PanelLayout(ranges, sharp, np.concatenate(i1), np.concatenate(i2), np.concatenate(pb), te, kv, ks)
+
+
+def close_sharp_edges(bodies_np: list, layout: PanelLayout) -> list:
+    """Return the bodies with the two end nodes of each sharp trailing edge at their mean point.
+
+    A gap at or below SHARP_TE_GAP gives a sharp edge (see
+    :func:`panel_layout`). The solver then has no gap panel, so it moves
+    both end nodes to their mean point [m]. A section with an exactly
+    closed edge does not change.
+
+    Parameters
+    ----------
+    bodies_np : list of np.ndarray
+        Body coordinates in Selig order [m].
+    layout : PanelLayout
+        Index structure of the bodies.
+
+    Returns
+    -------
+    list of np.ndarray
+        The bodies. A body with a changed node is a copy.
+    """
+    out = []
+    for b, sharp in zip(bodies_np, layout.sharp):
+        if sharp and not np.array_equal(b[0], b[-1]):
+            b = np.array(b, dtype=np.float64)
+            b[0] = b[-1] = 0.5 * (b[0] + b[-1])
+        out.append(b)
+    return out
 
 
 def section_chord(body) -> float:
@@ -696,9 +738,12 @@ def system_matrix(nodes, layout: PanelLayout, ground: bool = False):
     """Return the influence matrix of the stream-function formulation.
 
     Unknowns: the nodal gamma (N values) and the stream-function constant of
-    each body. Rows: the stream-function condition at each node (the last
-    node of a body with a sharp trailing edge holds the extrapolation
-    condition instead), then the Kutta condition of each body.
+    each body. The Kutta rows follow the node rows. For a sharp edge use
+    the mean speed extrapolation of M. Drela (1989). On unequal panels
+    extrapolate each speed in arc length [m] before taking the mean.
+    Retain the common stream function at the edge as the mean of the
+    two copies. The copies are equal when the end nodes coincide (see
+    :func:`close_sharp_edges`).
 
     Parameters
     ----------
@@ -729,14 +774,16 @@ def system_matrix(nodes, layout: PanelLayout, ground: bool = False):
         A[..., nn + b, s] = 1.0
         A[..., nn + b, e - 1] = 1.0
         if layout.sharp[b]:
-            A[..., s, :] = 0.0
-            A[..., s, s] = 1.0
-            A[..., s, s + 1] = -2.0
-            A[..., s, s + 2] = 1.0
+            A[..., s, :] = 0.5 * (A[..., s, :] + A[..., e - 1, :])
             A[..., e - 1, :] = 0.0
-            A[..., e - 1, e - 1] = 1.0
-            A[..., e - 1, e - 2] = -2.0
-            A[..., e - 1, e - 3] = 1.0
+            for end, step in ((s, 1), (e - 1, -1)):
+                near, far = end + step, end + 2 * step
+                ab = nodes[..., end, :] - nodes[..., near, :]
+                bc = nodes[..., near, :] - nodes[..., far, :]
+                ratio = xp.hypot(ab[..., 0], ab[..., 1]) / xp.hypot(bc[..., 0], bc[..., 1])
+                A[..., e - 1, end] += step
+                A[..., e - 1, near] -= step * (1.0 + ratio)
+                A[..., e - 1, far] += step * ratio
     return A
 
 
@@ -755,9 +802,8 @@ def condition_rows(layout: PanelLayout) -> np.ndarray:
         edges, 1 elsewhere.
     """
     m = np.ones(layout.n_nodes)
-    for b, (s, e) in enumerate(layout.node_ranges):
-        if layout.sharp[b]:
-            m[s] = 0.0
+    for sharp, (_, e) in zip(layout.sharp, layout.node_ranges):
+        if sharp:
             m[e - 1] = 0.0
     return m
 
@@ -793,6 +839,13 @@ def full_rhs(psi_rhs, layout: PanelLayout, columns: bool = False):
         z_shape = tuple(psi_rhs.shape[:-1]) + (layout.n_bodies,)
         body = psi_rhs * mask
         axis = -1
+    for sharp, (s, e) in zip(layout.sharp, layout.node_ranges):
+        if sharp:
+            # Apply the same mean as in system_matrix to every source column.
+            if columns:
+                body[..., s, :] = 0.5 * (psi_rhs[..., s, :] + psi_rhs[..., e - 1, :])
+            else:
+                body[..., s] = 0.5 * (psi_rhs[..., s] + psi_rhs[..., e - 1])
     if xp is np:
         return np.concatenate([body, np.zeros(z_shape)], axis)
     return xp.cat([body, xp.zeros(z_shape, dtype=psi_rhs.dtype, device=psi_rhs.device)], axis)
@@ -845,6 +898,17 @@ def _body_list(bodies):
     raise TypeError("bodies must be an (N, 2) array, an AirfoilShape or a list of them.")
 
 
+def _finite_pivot(pivot) -> tuple[float, float]:
+    """Return the pivot as two finite coordinates [m], or raise ValueError."""
+    try:
+        px, py = (float(v) for v in pivot)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"pivot must be a point (x, y) of two finite numbers [m], got {pivot!r}.") from exc
+    if not (np.isfinite(px) and np.isfinite(py)):
+        raise ValueError(f"pivot must be a point (x, y) of two finite numbers [m], got {pivot!r}.")
+    return px, py
+
+
 def place_in_ground_effect(bodies_np, alpha_deg, height, height_reference, pivot):
     """Rotate bodies by alpha about the pivot and place them at the height.
 
@@ -870,10 +934,13 @@ def place_in_ground_effect(bodies_np, alpha_deg, height, height_reference, pivot
     Raises
     ------
     ValueError
-        If the geometry is under or touches the ground, or the reference is
-        unknown.
+        If the angle, the height or the pivot is not finite, the geometry is
+        under or touches the ground, or the reference is unknown.
     """
-    px, py = pivot
+    # A NaN height or pivot passes the ground-contact comparison, so check them first.
+    if not (np.isfinite(float(alpha_deg)) and np.isfinite(float(height))):
+        raise ValueError(f"alpha_deg and height must be finite, got {alpha_deg!r} and {height!r}.")
+    px, py = _finite_pivot(pivot)
     a = np.radians(alpha_deg)
     ca, sa = np.cos(a), np.sin(a)
     rot = []
@@ -914,7 +981,7 @@ def _sigma_vector(sigma, n_panels, xp, like=None):
 
 
 def _loads(xp, gamma, nodes, nodes_ref, layout, chord_ref, x_ref, alpha_rad, ground):
-    """Return Cl, Cl_pressure, Cd_pressure, Cm and the circulation per body.
+    """Return Cl_circulation, Cl_pressure, Cd_pressure, Cm, circulation per body and Cp.
 
     ``gamma`` has shape (..., N). ``nodes`` are the solved coordinates,
     ``nodes_ref`` the body-frame coordinates before rotation (moment).
@@ -1048,15 +1115,29 @@ def solve_inviscid(
     Raises
     ------
     ValueError
-        If the backend is unknown, ``chord_ref`` is not positive and
-        finite, ``moment_ref`` (or ``x_ref``) is not a point of two finite
-        numbers, or ``x_ref`` and ``moment_ref`` differ.
+        If the backend is unknown, an angle, the height or the ground pivot
+        is not finite, ``chord_ref`` is not positive and finite,
+        ``moment_ref`` (or ``x_ref``) is not a point of two finite numbers,
+        or ``x_ref`` and ``moment_ref`` differ. Also if a body does not have
+        positive signed area in Selig order or has a zero-length panel.
     """
+    return _solve_inviscid(
+        bodies, alpha_deg, height=height, height_reference=height_reference, pivot=pivot,
+        sigma=sigma, x_ref=x_ref, chord_ref=chord_ref, moment_ref=moment_ref,
+        backend=backend, device=device, dtype=dtype,
+    )
+
+
+def _solve_inviscid(bodies, alpha_deg, *, height=None, height_reference="pivot", pivot=None,
+                    sigma=None, x_ref=None, chord_ref=None, moment_ref=None,
+                    backend="numpy", device=None, dtype=None, _allow_clockwise=False):
+    """Solve after input checks; allow clockwise image bodies only for internal checks."""
     if backend not in ("numpy", "torch"):
         raise ValueError(f"Unknown backend '{backend}'. Supported backends: 'numpy', 'torch'.")
     blist = _body_list(bodies)
     bodies_np = [_as_numpy(b) for b in blist]
-    layout = panel_layout(bodies_np)
+    layout = panel_layout(bodies_np, _allow_clockwise=_allow_clockwise)
+    bodies_np = close_sharp_edges(bodies_np, layout)
     moment_ref = _moment_alias(x_ref, moment_ref)
     chord_ref, x_ref, quarter = resolve_reference(blist[0], chord_ref, moment_ref)
     if pivot is None:
@@ -1064,7 +1145,14 @@ def solve_inviscid(
     is_scalar = np.ndim(alpha_deg) == 0 if not _is_tensor(alpha_deg) else alpha_deg.ndim == 0
     alphas = np.atleast_1d(np.asarray(
         alpha_deg.detach().cpu().numpy() if _is_tensor(alpha_deg) else alpha_deg, dtype=np.float64))
+    # A NaN or infinite input has no physical solution; refuse it before assembly.
+    if not np.all(np.isfinite(alphas)):
+        raise ValueError(f"alpha_deg must be finite, got {alpha_deg!r}.")
     ground = height is not None
+    if ground and not np.isfinite(float(height)):
+        raise ValueError(f"height must be a finite length, got {height!r}.")
+    if ground:
+        pivot = _finite_pivot(pivot)
     nodes_ref = np.vstack(bodies_np)
     if ground:
         placed = [np.vstack(place_in_ground_effect(bodies_np, a, height, height_reference, pivot))
@@ -1161,7 +1249,7 @@ def _pack(xp, alphas, is_scalar, layout, cl, clp, cdp, cm, circ, cp, gamma, coor
         return Panel2DResult(
             alpha=float(alphas[0]) if xp is np else xp.as_tensor(alphas[0], dtype=gamma.dtype,
                                                                      device=gamma.device),
-            Cl=num(clp[0]) if ground else num(cl[0]),
+            Cl=num(clp[0]),
             Cl_circulation=num(cl[0]),
             Cl_pressure=num(clp[0]),
             Cd_pressure=num(cdp[0]),
@@ -1175,7 +1263,7 @@ def _pack(xp, alphas, is_scalar, layout, cl, clp, cdp, cm, circ, cp, gamma, coor
     alpha_out = alphas if xp is np else xp.as_tensor(alphas, dtype=gamma.dtype, device=gamma.device)
     return Panel2DResult(
         alpha=alpha_out,
-        Cl=clp if ground else cl,
+        Cl=clp,
         Cl_circulation=cl,
         Cl_pressure=clp,
         Cd_pressure=cdp,

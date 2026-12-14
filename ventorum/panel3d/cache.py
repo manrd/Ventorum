@@ -27,6 +27,8 @@ Rules (see ``docs/design/performance_architecture.md``, section "Caches"):
 * At most :data:`MAX_SOLVERS` solvers, at most :data:`MAX_BYTES` bytes of
   host memory in all cached solvers, and at most :data:`MAX_GPU_SOLVERS`
   solver with device arrays. The least recently used solver goes first.
+  A solver above the host budget first drops its body influence cache.
+  Its configurations and unit solutions stay if the solver then fits.
   An evicted solver drops its matrices, factorizations and device arrays.
   A call that builds a new device solver first evicts the cached device
   solvers, so that the new solve has the device memory.
@@ -35,8 +37,9 @@ Rules (see ``docs/design/performance_architecture.md``, section "Caches"):
   does not wait. The second solver is not cached.
 * The arrays of a cached mesh are read-only. The factory gives each call
   its own copies of the strip data and of the mesh statistics. The
-  results of a cached solve are bit-identical to those of an uncached
-  solve with the same thread settings.
+  results of a cached solve agree to round-off with an uncached solve
+  with the same thread settings. Ground GMRES can reuse a different
+  anchor and give a different last digit.
 * A solve that raises an error drops the solver that it used.
 
 :func:`clear_cache` (also ``ventorum.panel3d.clear_cache``) removes all
@@ -378,7 +381,15 @@ def _enforce_bounds(latest: _Entry) -> list[_Entry]:
     """
     evicted: list[_Entry] = []
     if latest.host_bytes > MAX_BYTES:
-        # A solver larger than the whole budget is not kept.
+        # A known configuration needs only its unit solutions. A new
+        # configuration can rebuild the body influences when needed.
+        solver = latest.solver
+        for part in (solver, getattr(solver, "_full_solver", None)):
+            if part is not None:
+                part._body_parts = None
+        latest.host_bytes, latest.device_bytes = solver_bytes(solver)
+    if latest.host_bytes > MAX_BYTES:
+        # The unit solutions and other retained data still exceed the budget.
         _remove(latest)
         return [latest]
     if latest.gpu:

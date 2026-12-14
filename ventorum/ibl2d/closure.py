@@ -8,14 +8,17 @@ from the published papers only:
 
 * M. Drela and M. B. Giles, "Viscous-inviscid analysis of transonic and low
   Reynolds number airfoils", AIAA Journal 25(10), 1987, pp. 1347-1355
-  (closure relations, lag equation, boundary-layer thickness).
+  (closure relations and boundary-layer thickness).
+* The shear-stress lag equation follows M. Drela (1989), eq. (23),
+  "XFOIL: An analysis and design system for low Reynolds number airfoils",
+  Lecture Notes in Engineering 54, Springer, pp. 1-12.
 * M. Drela, "Two-dimensional transonic aerodynamic design and analysis using
   the Euler equations", doctoral thesis, MIT Gas Turbine Laboratory Report
   187, 1986 (the same relations with their derivation).
 * T. J. Swafford, "Analytical approximation of two-dimensional separated
   turbulent boundary-layer velocity profiles", AIAA Journal 21(6), 1983,
   pp. 923-926 (the turbulent profile family behind the skin-friction fit).
-* P. D. Green, D. G. Weeks and J. W. F. Brooman, "Prediction of turbulent
+* J. E. Green, D. J. Weeks and J. W. F. Brooman, "Prediction of turbulent
   boundary layers and wakes in compressible flow by a lag-entrainment
   method", ARC R and M 3791, 1977 (the lag-entrainment idea).
 

@@ -55,6 +55,18 @@ def test_panel3d_guide_in_toctree() -> None:
     assert "how_to_panel3d" in text, "how_to_panel3d is not in docs/user/index.md"
 
 
+def test_panel3d_guide_contact_and_wake_rules() -> None:
+    """Check the contact limit and the two wake directions in the guide."""
+    from ventorum.panel3d.mesh import CONTACT_GAP_FRACTION
+
+    text = GUIDE_PATH.read_text(encoding="utf-8")
+    section = text.split("## Geometries the 3D panel method refuses")[1].split("## ")[0]
+    section = " ".join(section.lower().split())
+    assert all(term in section for term in ("winglet", "endplate", "fin", "centroid", "wake", "validityerror"))
+    assert f"{CONTACT_GAP_FRACTION:g} times the local panel size" in section
+    assert all(term in text.lower() for term in ("body-fixed", "+x", "incidence", "twist", "parallel to the ground"))
+
+
 def _extract_python_blocks() -> list[str]:
     """Extract all python code blocks from the user guide."""
     text = GUIDE_PATH.read_text(encoding="utf-8")
@@ -141,3 +153,13 @@ def test_panel3d_guide_numbers_match_the_code() -> None:
     assert f"default: {wake.DEFAULT_WAKE_CHORDS:.0f} times the largest streamwise chord" in text
     assert f"default: {panel3d._DEFAULT_N_CHORD} when None" in text
     assert f"default: {SolverSettings().n_panels})" in text
+
+
+def test_chordwise_bias_matches_the_trust_rule() -> None:
+    """The two pages give the lift bias of the default mesh in percent."""
+    from ventorum.core.trust import PANEL3D_CHORD_BIAS_COEFFICIENTS
+    from ventorum.solvers.panel3d import _DEFAULT_N_CHORD
+
+    lo, hi = (c / _DEFAULT_N_CHORD for c in PANEL3D_CHORD_BIAS_COEFFICIENTS)
+    for path in (GUIDE_PATH, DOCS_DIR.parent / "theory" / "ventorum_3dp.md"):
+        assert f"{lo:.1f} to {hi:.1f} % low" in path.read_text(encoding="utf-8")

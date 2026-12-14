@@ -35,7 +35,8 @@ def test_profile_is_used_only_on_its_own_machine(config_dir):
     assert prof.active_profile() is not None
     assert par.plan_parallel(8, 100).source == "profile"
     prof.save_profile(_profile("another-machine"))
-    assert prof.active_profile() is None
+    with pytest.warns(RuntimeWarning, match="retune"):
+        assert prof.active_profile() is None
     assert par.plan_parallel(8, 100).source == "default"
 
 
@@ -46,6 +47,36 @@ def test_profile_can_be_disabled(config_dir, monkeypatch):
     assert prof.active_profile() is None
 
 
+def test_disabled_tuner_refuses_before_measurements(config_dir, monkeypatch, capsys):
+    from ventorum.hardware import __main__, detector, tuner
+
+    monkeypatch.setenv("VENTORUM_DISABLE_AUTOTUNE", "1")
+    monkeypatch.setattr(detector, "scan_hardware", lambda **kwargs: pytest.fail("The tuner started."))
+    with pytest.raises(ValueError, match="VENTORUM_DISABLE_AUTOTUNE"):
+        tuner.tune_machine(save=False)
+    assert __main__.main(["tune", "--quick"]) != 0
+    assert "VENTORUM_DISABLE_AUTOTUNE" in capsys.readouterr().err
+    assert not prof.profile_path().exists()
+
+
+def test_tuner_and_profile_check_use_the_same_gpu(config_dir, monkeypatch):
+    from ventorum.hardware import detector, tuner
+
+    monkeypatch.setattr(detector, "_detect_gpu_capabilities", lambda: {
+        "available": True, "name": "Test GPU", "count": 1, "vram_gb": 8.0,
+        "cuda_version": None, "compute_capability": None,
+    })
+
+    def no_measurements(quick, say, hw, *args):
+        return tuner._make_profile(prof, {}, {}, hw, quick, 0.0, vt)
+
+    monkeypatch.setattr(tuner, "_tune_steps", no_measurements)
+    data = tuner.tune_machine(save=False, verbose=False)
+    assert data["hardware"]["gpu_available"] is True
+    assert data["hardware"]["gpu_name"] == "Test GPU"
+    assert data["fingerprint"] == get_machine_fingerprint()
+
+
 def test_profile_file_does_not_store_the_machine_identity(config_dir):
     from ventorum.hardware.detector import scan_hardware
 
@@ -54,14 +85,33 @@ def test_profile_file_does_not_store_the_machine_identity(config_dir):
 
 
 def test_plan_never_oversubscribes_the_cores(config_dir):
+    """Automatic plans keep workers times threads at or below the core count."""
     cores = par.cpu_cores()
-    for n_jobs in ("auto", 1, 2, -1, "max", 64):
+    for n_jobs in ("auto", -1, "max"):
         for n_panels in (None, 100, 1000, 5000):
             p = par.plan_parallel(50, n_panels, n_jobs)
-            assert 1 <= p.workers <= max(cores, 1) or n_jobs == 64
-            assert p.workers * p.threads_per_worker <= max(cores, p.workers)
+            assert 1 <= p.workers <= max(cores, 1)
+            assert p.workers * p.threads_per_worker <= max(cores, 1)
     with pytest.raises(ValueError):
         par.plan_parallel(4, 100, 0)
+
+
+@pytest.mark.parametrize("cores", [1, 2, 8])
+def test_explicit_worker_count_is_the_documented_exception(config_dir, monkeypatch, cores):
+    """An explicit n_jobs gives that many workers, at most one per task.
+
+    Up to the core count the product stays at or below the cores; above it
+    each worker gets one thread (the documented exception).
+    """
+    monkeypatch.setattr(par, "cpu_cores", lambda: cores)
+    for n_jobs in (1, 2, cores, cores + 1, 64):
+        for n_tasks in (1, 10, 100):
+            p = par.plan_parallel(n_tasks, 1000, n_jobs)
+            assert p.workers == min(n_jobs, n_tasks)
+            if p.workers <= cores:
+                assert p.workers * p.threads_per_worker <= cores
+            else:
+                assert p.threads_per_worker == 1
 
 
 def test_no_nested_pools_inside_a_worker(config_dir):
@@ -265,7 +315,7 @@ def test_tuner_uses_its_kernel_choices_without_a_file(config_dir, monkeypatch):
     monkeypatch.setattr(tuner, "_CASES", {"small": (6, 2), "medium": (8, 2), "large": (10, 2)})
     monkeypatch.setattr(tuner, "_REPEATS", {"small": 1, "medium": 1, "large": 1})
     numpy_everywhere = {k: "numpy" for k in V.KERNELS}
-    monkeypatch.setattr(tuner, "_measure_kernels", lambda cls, ac, st, cores: (dict(numpy_everywhere), {}))
+    monkeypatch.setattr(tuner, "_measure_kernels", lambda cls, ac, st, cores, quick=False: (dict(numpy_everywhere), {}))
     seen = []
     real = V.kernel_backend_for
 

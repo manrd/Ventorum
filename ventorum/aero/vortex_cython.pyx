@@ -58,6 +58,40 @@ def openmp_enabled():
 _NO_CHAIN = np.zeros(1, dtype=np.int8)
 
 
+def fold_wake_kernel(const double[:, ::1] table, const cnp.int64_t[::1] inverse,
+                     const double[::1] sign, const cnp.int64_t[::1] column,
+                     int n_unknowns, int num_threads):
+    """Fold a shared wake table [1/m] into unknown columns in source order.
+
+    Parameters
+    ----------
+    table : (m, n_pairs) array
+        Normal velocity per unit circulation [1/m].
+    inverse : (n_sources,) array
+        Pair index of each source.
+    sign : (n_sources,) array
+        Source circulation multiplier.
+    column : (n_sources,) array
+        Unknown index of each source.
+    n_unknowns : int
+        Number of unknown columns.
+    num_threads : int
+        Number of worker threads.
+
+    Returns
+    -------
+    (m, n_unknowns) array
+        Normal velocity per unit circulation [1/m].
+    """
+    cdef Py_ssize_t m = table.shape[0], n = inverse.shape[0], i, j
+    result = np.zeros((m, n_unknowns))
+    cdef double[:, ::1] out = result
+    for i in prange(m, num_threads=num_threads, nogil=True, schedule="static"):
+        for j in range(n):
+            out[i, column[j]] += table[i, inverse[j]] * sign[j]
+    return result
+
+
 def has_leg_chains():
     """Return True: the kernels of this build take the leg chains ``a_end``, ``b_end`` and ``leg_next``.
 

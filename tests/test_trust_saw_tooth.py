@@ -4,8 +4,10 @@
 The rule flags a spanwise circulation whose strip-to-strip step changes
 sign on three or more consecutive steps (the strips alternate up and down).
 This is the odd-even oscillation of an ill-conditioned system, for example
-the former mean-line lattice with straight horseshoe legs (an AR 8 NACA 6409
-wing with the default 80 spanwise panels gave CL 7.74 at alpha 0).
+the mean-line lattice with straight horseshoe legs (with the former mean line,
+an AR 8 NACA 6409 wing with the default 80 spanwise panels gave CL 7.74 at
+alpha 0; with the smooth mean line the same oscillation starts at a finer
+spanwise mesh).
 
 A former rule counted all local extrema of the circulation. Each part-span
 control adds physical extrema at its edges, so a smooth, mesh-converged
@@ -15,6 +17,7 @@ with the mesh. The tests below check that such solutions are not flagged.
 
 from __future__ import annotations
 
+import dataclasses
 import warnings
 
 import numpy as np
@@ -178,8 +181,12 @@ def straight_legs(monkeypatch):
 
 @pytest.mark.parametrize("shape,alpha", [("6409", 0.0), ("4412", 0.0), ("6409", 2.0)])
 def test_straight_legs_saw_tooth_is_flagged(straight_legs, shape, alpha):
-    """The former ill-conditioned mean-line lattice (default 80 panels) oscillates at the tips: flagged."""
-    res = _solve(_wing(shape=shape), "vlm", 80, alpha_deg=alpha)
+    """The lattice with straight legs on the mean line is ill-conditioned and oscillates at the tips: flagged.
+
+    With the smooth mean line (no turn at the trailing edge) the straight legs still oscillate at 160 spanwise
+    panels; at 80 panels they no longer do.
+    """
+    res = _solve(_wing(shape=shape), "vlm", 160, alpha_deg=alpha)
     assert res.details["lattice"].leg_next is None
     assert _flagged(res)
     assert res.totals.trust.factors["numerical"] >= 0.40
@@ -221,7 +228,7 @@ def test_batch_and_single_paths_agree_on_controls():
 
 
 def test_batch_and_single_paths_agree_on_a_saw_tooth(straight_legs):
-    out = _batch_and_single(_wing(shape="6409"), vt.SolverSettings(solver_type="vlm", n_panels=80), [0.0, 2.0])
+    out = _batch_and_single(_wing(shape="6409"), vt.SolverSettings(solver_type="vlm", n_panels=160), [0.0, 2.0])
     assert all(any(_KEY in w for w in t.warnings) for t in out)
 
 
@@ -531,27 +538,48 @@ def _zero_deflection_wing():
 
 @pytest.mark.slow
 def test_zero_deflection_control_edge_is_not_flagged():
-    """Regression: at 96 x 32 panels and alpha 6 deg the inner flap edge gives a run of 3; it is not flagged.
+    """A ripple of 1e-4 at the inner flap edge (96 x 32 panels, alpha 6 deg) is not flagged.
 
-    The circulation at the inner flap edge (eta 0.15) has a peak, a dip one
-    strip wide and a bump (about 1e-4 of the peak circulation) on each half:
-    three consecutive sign changes of the step. The steps are near a control
-    edge, so the rule does not count them.
+    The former station rule gave a peak, a dip one strip wide and a bump
+    (about 1e-4 of the peak circulation) at the inner flap edge (eta 0.15)
+    on each half: three consecutive sign changes of the step. The smooth
+    control-edge stations remove this oscillation (see
+    :func:`test_zero_deflection_control_edge_has_no_oscillation`). To keep
+    a check of the control-edge mask, add a sign-alternating ripple of the
+    same size to a copy of the solved circulation [m^2/s] on the strips of
+    the masked steps at that edge. The mask removes these steps from the
+    count. The real solve is not flagged.
     """
     res = _solve(_zero_deflection_wing(), "vlm", 96, alpha_deg=6.0, n_chord=32)
-    lat = res.details["lattice"]
-    g = res.spanwise[0].gamma
-    skip = lat.control_edge_step[:-1]
-    assert _sign_change_run(g) == 3
-    assert _sign_change_run(g, skip=skip) < _SAW_TOOTH_RUN
-    assert lattice_spanwise_stats(lat, res.spanwise)["sign_change_run"] < _SAW_TOOTH_RUN
     assert not _flagged(res)
     assert res.totals.trust.factors.get("numerical", 0.0) == 0.0
-    # The spanwise results alone (no control-edge mask) give the former warning.
+    lat = res.details["lattice"]
+    sw = res.spanwise[0]
+    g = np.array(sw.gamma, dtype=float)
+    skip = np.asarray(lat.control_edge_step[:-1], dtype=bool)
+    eta = lat.eta[:g.size]
+    steps = [k for k in np.flatnonzero(skip) if abs(abs(eta[k]) - 0.15) < 0.05]
+    assert len(steps) == 6
+    amplitude = 1e-4 * np.max(np.abs(g))
+    for k in steps:
+        g[k + 1] += amplitude * (-1.0) ** k
+    rippled = [dataclasses.replace(sw, gamma=g)]
+    assert _sign_change_run(g) >= 3
+    assert _sign_change_run(g, skip=skip) < _SAW_TOOTH_RUN
+    assert lattice_spanwise_stats(lat, rippled)["sign_change_run"] < _SAW_TOOTH_RUN
+    # The spanwise results alone (no control-edge mask) give the warning.
     t = res.totals
-    old = evaluate_aerodynamic_trust(AR=t.AR, condition=res.condition, spanwise_list=res.spanwise, CL=t.CL,
+    old = evaluate_aerodynamic_trust(AR=t.AR, condition=res.condition, spanwise_list=rippled, CL=t.CL,
                                      CDi=t.CDi, CD_total=t.CD_total, n_panels=96, solver_type="vlm", n_chord=32)
     assert any(_KEY in w for w in old.warnings)
+
+
+@pytest.mark.slow
+def test_zero_deflection_control_edge_has_no_oscillation():
+    """The smooth control-edge stations remove the former run of 3 at 96 x 32 panels and alpha 6 deg."""
+    res = _solve(_zero_deflection_wing(), "vlm", 96, alpha_deg=6.0, n_chord=32)
+    assert _sign_change_run(res.spanwise[0].gamma) < 3
+    assert not _flagged(res)
 
 
 @pytest.mark.gpu

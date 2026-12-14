@@ -22,7 +22,8 @@ a node at each active hinge, so both surfaces carry the kink of the flap.
 Forward of the hinge the stations stay at their chord fractions. Aft of the
 hinge the stations of each deflected surface are stretched linearly from the
 hinge to its rotated trailing edge, so no station falls beyond the trailing
-edge (the rotated trailing edge is forward of x = 1 for any deflection). The
+edge. On a cambered section the rotated trailing edge can lie aft of x = 1,
+so the stretch can also increase the station spacing. The
 trailing-edge nodes use the exact rotated trailing-edge point [chord units],
 so the rotation about the hinge line holds to round-off.
 
@@ -45,13 +46,27 @@ By default (`control_edge="transition"` of `mesh_lifting_surface`) the
 deflection of a control changes linearly over a spanwise transition centred
 on each side edge that borders an undeflected part of the span. The
 transition is `control_transition` local chords long (`CONTROL_TRANSITION`,
-0.2, a method choice). It is shortened where the control itself, the root,
-the tip or the transition of the next edge leave less room. Each end of the
-transition is a mesh station; the stations inside carry the deflection times
-the ramp factor (0 at the outer end, 1 at the inner end). The surface stays
-continuous: there is no side face and no gap, as for the camber step of a
-vortex lattice at a control edge. An edge between two deflected controls
-keeps the gap closure of the next section.
+0.2, a method choice). Each end of the transition is a mesh station. The
+stations inside carry the deflection times the ramp factor (0 at the outer
+end, 1 at the inner end). The surface stays continuous, as for the camber
+step of a vortex lattice at a control edge.
+
+For two deflected controls on one surface, the gap in span parameter
+`eta` [-] is the outer control's `eta_start` minus the inner control's
+`eta_end`. At each facing edge, divide the transition length [m] by the
+local length of the reference line per unit `eta` [m]. Limit this width
+to the span of that control in `eta`. A positive gap must be at least
+half the sum of these two nominal widths plus a strip of a quarter of the
+smaller width (`_MIN_GAP_STRIP`, 0.25, a method choice; the same
+quarter-width rule sets the smallest lattice row next to a hinge). The
+builder checks this limit before it shortens a transition at the root, the
+tip or the next edge. The moving-control rig uses the same limit.
+
+If the transitions overlap, shortening both to fit can produce very narrow
+strips and incorrect loads. A gap just above the two half widths leaves a
+narrow strip between the two transition ends, with the same result. The builder raises `InputError` and gives the
+control names and the minimum gap. Increase the gap or align the edges
+exactly. A shared edge keeps the gap closure of the next section.
 
 The reason is the flow through the side gap. Near the trailing edge of a gap
 edge the two section outlines cross: a flap down puts the flap upper surface
@@ -159,6 +174,8 @@ The model uses these assumptions:
 `tests/test_panel3d_controls.py` checks:
 
 - zero deflection gives the same mesh (and metadata) bit for bit;
+- the builder refuses overlapping transitions and keeps the stations for
+  separate transitions and the side closure at a shared edge;
 - with the default transition edges, a station lies at each end of each
   transition, there are no side panels, and every trailing-edge node is the
   trailing edge rotated about the hinge by the deflection times the ramp

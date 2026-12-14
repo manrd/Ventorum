@@ -9,9 +9,19 @@
 | Moments | As in AVL: `Cl > 0` right wing down, `Cm > 0` nose up, `Cn > 0` nose right. |
 | Moment reference point | `Aircraft.ref_point` (for example the centre of gravity), the origin if not set. |
 | Sideslip | `beta > 0` is wind from the right. Positive dihedral gives `Cl_beta < 0`. |
-| Mach number | Dimensionless, stored in `FlightCondition.mach`. Scope: $M < 0.3$. From 0.3 to below 0.7 an estimate rated UNRELIABLE; refused at 0.7 and above. Supported by VLM (`solver_type="vlm"`). |
+| Mach number | Dimensionless, stored in `FlightCondition.mach`. The penalty starts above 0.3. The VLM gives an estimate for $0.3 < M < 0.7$ and refuses $M \ge 0.7$. Supported by VLM (`solver_type="vlm"`). |
 | Wake | `wake_alignment="freestream"` (default) sends the wake along the free stream; `"body"` sends it along the x axis, as in AVL. With `mach > 0` both options apply: the solve uses the stretched image of the wake direction (see the compressibility theory page). |
 | Units | SI: m, m/s, kg/m^3, N. |
+
+Reference values that you do not set follow later changes of the geometry.
+The main surface includes its mirror copy. When projected areas tie, the
+first surface in the list is selected. A tail or fin therefore does not
+become the reference merely because it appears first in the list.
+
+Moments use `Aircraft.ref_point` in single analyses, sweeps and ground effect.
+With a body-axis wake in incompressible free air, the wake and system matrix
+do not change with angle of attack. The circulation is then a linear function
+of the free-stream components. See [the vortex-lattice theory](../theory/vortex_lattice.md).
 
 ## Moment axes
 
@@ -66,10 +76,18 @@ gives `(3, 2, -1)` in stability and wind axes. At `alpha = 0` and
 `ventorum.core.axes.transform_moments` applies these maps, and
 `SolverResult.moments(axes=...)` returns the stored body-axis moments in
 the selected system (`axes="all"` returns the three sets).
+Each `SolverResult` keeps a copy of the solved `FlightCondition`. If you
+change the input for a later solve, the first result keeps its moment
+axes and the condition in `to_dict("summary")`.
 
 ## Mach number and compressibility
 
-`FlightCondition` holds an optional `mach` field (`float | None = None`). When `mach` is `None` or `0.0`, the flow is incompressible. Scope: incompressible flow, Mach number below 0.3. With `FlightCondition.mach` from 0.3 to below 0.7, the vortex lattice applies the Prandtl-Glauert correction in the form of Goethert; the result is an estimate with the trust rating UNRELIABLE. A Mach number of 0.7 or more is refused with `ValidityError`. The constructor of `FlightCondition` accepts $0 \le M < 1$; the validity check of `analyze` and the solvers refuse $M \ge 0.7$.
+The indicial response agent tool (`ventorum_indicial_response`) gives
+`peak_local_mach_time_s` in seconds. This is the time of the peak local
+onset Mach number in the perturbed motion, before step normalization.
+The Python result stores the same time in `peak_local_mach_time` [s].
+
+`FlightCondition` holds an optional `mach` field (`float | None = None`). When `mach` is `None` or `0.0`, the flow is incompressible. The compressibility penalty starts above 0.3. At Mach 0.3 the rule gives no penalty. Above 0.3 and below 0.7 the VLM gives an estimate outside the valid range. The rating is normally UNRELIABLE. Just above the limit the score can round to 0.40 (LOW). A Mach number of 0.7 or more is refused with `ValidityError`. The constructor of `FlightCondition` accepts $0 \le M < 1$; the validity check of `analyze` and the solvers refuse $M \ge 0.7$.
 
 When `mach > 0`, `analyze` compares it with `V_inf / a`, where `a` is the ISA speed of sound at the flight-condition density `rho` (340.29 m/s at sea level), the same value as in the envelope check of the speed. If the two differ by more than 0.05, `analyze` gives a `RuntimeWarning` and the trust score gets a note. The correction always uses the stated Mach number; the trust score gives the compressibility penalty of the larger of the two Mach numbers.
 

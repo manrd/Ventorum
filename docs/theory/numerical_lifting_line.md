@@ -2,11 +2,23 @@
 
 ## Model
 
-The numerical lifting line (`solver_type="linear"` and `"nonlinear"`) is the method of W. F. Phillips and D. O. Snyder (2000). Each surface is cut into spanwise strips, and each strip carries one bent horseshoe vortex with its bound vortex on the quarter-chord line (see [Vortex filaments](vortex_kernels.md)). At one point on each bound vortex, the three-dimensional Kutta-Joukowski force is set equal to the lift of the section at its local angle of attack. The local velocity includes the velocity that all horseshoes induce. The method applies the Lanchester–Prandtl lifting-line theory to arbitrary planforms, dihedral, twist and several surfaces. The linear solver uses a linear section lift curve. The nonlinear solver takes the section lift from the section polar and solves the equations with Newton's method.
+The numerical lifting lines (`solver_type="linear"` and `"nonlinear"`) use
+the section equations of W. F. Phillips and D. O. Snyder (2000). Each strip
+carries one [horseshoe](vortex_kernels.md) with its bound vortex on the
+quarter chord. The linear solver uses a linear section lift curve. The
+nonlinear solver reads a polar and solves the equations with Newton's
+method. By default (`section_point="weissinger"`), every surface uses
+the section points of J. Weissinger (1947) and the velocity correction of
+O. Cayon, M. Gaunaa and R. Schmehl (2023). The option
+`section_point="quarter_chord"` keeps the classical points on the bound
+vortex: on straight surfaces this is the Lanchester–Prandtl lifting-line
+theory. The option `section_point="auto"` uses Weissinger points only on
+surfaces above the sweep threshold. See
+[Choose the section point](../user/solvers.md#choose-the-section-point).
 
 ## Equations
 
-Strip $i$ has the bound-vortex vector $\mathbf{dl}_i$ [m], the area $dA_i$ [m^2], the unit normal $\hat{\mathbf n}_i$ and the unit chord direction $\hat{\mathbf a}_i$. Let $\mathbf v_{ij}$ [1/m] be the velocity at the control point of strip $i$ from the horseshoe of strip $j$ with unit circulation. The local velocity [m/s] is
+Strip $i$ has the bound-vortex vector $\mathbf{dl}_i$ [m], the area $dA_i$ [m^2], the unit normal $\hat{\mathbf n}_i$ and the unit chord direction $\hat{\mathbf a}_i$. Let $\mathbf v_{ij}$ [1/m] be the section influence defined below, per unit circulation of strip $j$. The local velocity [m/s] is
 
 ```{math}
 \mathbf W_i = V_\infty \hat{\mathbf u} + \sum_j \mathbf v_{ij}\, \Gamma_j ,
@@ -54,19 +66,117 @@ The step is globalised as follows:
 
 The solve converges when $\max_i |R_i| / (V_\infty^2 dA_i)$, the largest error in the section lift coefficient, is below `SolverSettings.tolerance`. A solve that does not converge gives a warning, `converged=False`, and a trust penalty.
 
-### Control point on the bound vortex
+### Section points and swept lines
 
-The control point is on the bound vortex (the quarter chord), at the mid parameter of the spanwise spacing (see [Vortex-lattice method](vortex_lattice.md)). It is not at the three-quarter chord. The section polar already contains the two-dimensional effect of the bound vortex of its own section. A three-quarter-chord point would add that effect a second time. On its own bound vortex, the self-induced velocity of the straight bound segment is zero, so only the trailing legs and the other strips contribute.
+Let $Q_i$ [m] be the point on the quarter-chord vortex at the mid parameter
+of the spanwise spacing. With `section_point="quarter_chord"` the section influence is the
+horseshoe velocity per unit circulation at $Q_i$. The strip's own straight
+bound segment induces zero velocity there.
+
+Each row uses the same physical horseshoes. On a swept
+wing the trailing legs can leave the bound vortex at an oblique angle. At a
+break in the quarter-chord line the tangent changes abruptly. Near these
+points, the induced velocity on the line can depend on the strip width.
+Newton iteration reduces the residual on one mesh. It cannot remove this
+dependence.
+
+[J. T. Reid (2020)](https://digitalcommons.usu.edu/etd/7842/) and
+J. T. Reid and D. F. Hunsaker
+([2020](https://doi.org/10.2514/6.2020-1287), [2021](https://doi.org/10.2514/1.C035994))
+give two local conditions for mesh convergence. The effective line has
+zero curvature at the control point. The first part of each trailing leg
+leaves the effective line at a right angle.
+
+C. D. Goates and D. F. Hunsaker
+([2021, equation 7](https://doi.org/10.2514/6.2021-0118),
+[2023](https://doi.org/10.2514/1.C036748)) construct a different line
+for each receiving point $i$. Let $s$ be the span fraction, $\mathbf r(s)$
+the line position [m] and $\sigma>0$ the blending parameter [-]. With
+$\Delta s=s-s_i$ and $w=\exp[-\sigma (\Delta s)^2]$, their line is
+
+```{math}
+\widetilde{\mathbf r}_i(s)=(1-w)\mathbf r(s)
+  +w\left[\mathbf r(s_i)+\mathbf r'(s_i)\Delta s\right].
+```
+
+The tangent term dominates near $i$. Farther away the original geometry
+dominates. This construction changes the influence of a source from one
+row to the next. It also requires a consistent treatment of swept sections.
+
+Ventorum takes a different published approach.
+[J. Weissinger (1947, NACA TM 1120)](https://ntrs.nasa.gov/citations/20030064148)
+imposes flow tangency at the three-quarter chord. To use a section polar
+there, O. Cayon, M. Gaunaa and R. Schmehl
+([2023, equation 3](https://doi.org/10.3390/en16073061)) subtract the
+two-dimensional velocity of the section. The relative velocity [m/s] is
+
+```{math}
+\mathbf U_{\rm rel}=\mathbf U_\infty
+  +\mathbf u_{\rm ind,3D}(3c/4)-\mathbf u_{\rm ind,2D}(3c/4).
+```
+
+Use the streamwise section of chord $c_i$ [m]. An infinite positive section
+vortex gives downwash $-\Gamma_i/(\pi c_i)$ [m/s] at a distance $c_i/2$
+aft. Let $\mathbf H_j(P)$ [1/m] denote the physical horseshoe influence
+at $P$, including any mirror and ground images. For a corrected surface,
+
+```{math}
+P_i=Q_i+\tfrac12 c_i\hat{\mathbf a}_i,\qquad
+\mathbf v_{ij}=\mathbf H_j(P_i)+
+\delta_{ij}\frac{\hat{\mathbf n}_i}{\pi c_i}.
+```
+
+Apply the diagonal term once per physical section. This removes the
+two-dimensional part already in the polar. For a flat wing in axial flow
+with $a_0=2\pi$ per radian, it cancels the linear section diagonal.
+The remaining equation is Weissinger tangency for zero camber. The
+receiver stays a finite distance from the bound line as the mesh changes.
+This choice needs no joint length or blend parameter.
+
+On an infinite swept wing, the perpendicular distance from the receiver
+to the vortex is $d=c\cos\Lambda/2$ [m]. The downwash magnitude is
+$\Gamma/(2\pi d)$ [m/s]. Tangency at small incidence therefore gives
+$dC_l/d\alpha=2\pi\cos\Lambda$ per radian for a section of slope
+$2\pi$ per radian. The [vortex core](vortex_kernels.md) multiplies the
+downwash by $d^2/(d^2+r_c^2)$. The long-wing test checks the middle of
+each semi-span with the default core and in the zero-core limit.
+
+Use this influence in the linear equation, the nonlinear residual and its
+Jacobian. The method retains the Phillips and Snyder lift normalization.
+It uses equation 3 of Cayon et al. for the section velocity. Their full
+iteration and dynamic pressure law are different. With body rates, use
+the onset at $P_i$ in the section equation. The viscous correction still
+uses the streamwise section. Its lift coefficient is
+$2\Gamma_i/(|\mathbf U_{qc,i}| c_i)$, where $\mathbf U_{qc,i}$ [m/s]
+is the onset at the quarter-chord midpoint. The same speed sets the
+Reynolds number for the polar. The influence changes the response to
+incidence, while the polar keeps its two-dimensional slope.
+
+Recover the force direction at the bound vortex, as in section 2.2 of
+Cayon et al. Evaluate $\mathbf H_j(Q_i)$ again. Use this induced velocity
+with the local onset at $Q_i$ for the Kutta-Joukowski strip force [N] and
+its moment [N m]. Read section drag and moment at the section angle.
+Use the actual trailing edges and the solved circulations in the Trefftz
+plane. A converged far-field drag does not establish convergence of
+near-field drag or of lateral moments.
+
+The nominal planform of
+[D. Küchemann, J. Weber and G. G. Brebner, ARC R&M 2882, Part II](https://reports.aerade.cranfield.ac.uk/handle/1826.2/3441)
+shows the effect. It is a public case: a flat wing of aspect ratio 3 with
+45 deg of sweep and constant chord. The uncorrected line loses lift and
+its induced drag factor $C_{D_i}/C_L^2$ increases with refinement.
+`tests/test_swept_llt.py` reproduces that drift and checks the corrected
+solution separately against the [vortex lattice](vortex_lattice.md).
 
 ## Section polars
 
 A linear airfoil has the constants $a_0$, $\alpha_{L0}$, $C_{d0}$ and $C_{m0}$. A tabulated airfoil gives $C_l$, $C_d$ and (optionally) $C_m$ as functions of the angle of attack:
 
 - The tables are interpolated with a shape-preserving piecewise cubic Hermite interpolant (`scipy.interpolate.PchipInterpolator`; F. N. Fritsch and R. E. Carlson 1980; F. N. Fritsch and J. Butland 1984), so that $dC_l/d\alpha$ is continuous for Newton's method.
-- Outside the table the end values are used ($dC_l/d\alpha = 0$). The trust score marks such strips (see [Trust score](trust_score.md)).
+- A lookup outside the table uses the end values ($dC_l/d\alpha = 0$). A linear lift fit continues outside the table. The trust score checks the effective angle against the table limits (see [Trust score](trust_score.md)).
 - For the linear solvers (the linear lifting line, the vortex lattice and the classical lifting line), $a_0$ and $\alpha_{L0}$ come from a least-squares line through the table points near the zero-lift angle (`TabulatedAirfoil._compute_linear_fit`).
 - A polar can come from a file (`ventorum.aero.polars.load_xfoil_polar`, `load_csv_polar`) or from a run of XFOIL as a separate program (`ventorum.aero.xfoil_runner.run_xfoil`; M. Drela 1989). Ventorum takes the polar as given; its accuracy is that of its source.
-- Between two sections with different airfoils, linear data blend linearly along the span; two tabulated polars blend linearly on all the table angles of both polars inside the angle range that both cover, with a warning when the ranges differ (`ventorum.aero.polars.blend_tabulated`).
+- Between two linear sections, the solver interpolates each coefficient linearly along the span. For two tables, it blends the values at all angles in the common range. It gives a warning if the ranges differ (`ventorum.aero.polars.blend_tabulated`). For a linear section next to a table, the solver first samples the linear model at the table angles. It then blends the two tables. The linear model gives the same values for the pressure lift and the circulation lift, so a blend keeps the circulation lift when both ends have it. The nonlinear lifting line uses the circulation lift and its slope when the polar has them, on the CPU and the GPU.
 
 ## Assumptions
 
@@ -76,26 +186,28 @@ A linear airfoil has the constants $a_0$, $\alpha_{L0}$, $C_{d0}$ and $C_{m0}$. 
 
 ## Envelope
 
-- **Sweep.** With sweep, or with a kink of the quarter-chord line, the numerical lifting line is not grid convergent: the lift falls as panels are added ([V4](../verification_report.md), [V5](../verification_report.md)). A tapered wing with a straight leading edge has a swept quarter-chord line. A note is given above the mean sweep `ventorum.solvers.lattice_base.LLT_SWEEP_WARNING_DEG`, and the trust score lowers the rating. Use the vortex lattice for swept wings.
-- **Winglet kinks.** The lifting line is not verified at a kink of the lifting line. With a winglet (a joined surface, or a section of the same surface, with a fold above `ventorum.core.trust.WINGLET_KINK_NOTE_DEG`, 30 deg) the induced drag of a mesh study changed with the spanwise spacing and did not converge. The result gets a trust warning (no penalty), as for the sweep. Use the vortex lattice for winglets.
-- **Root dihedral.** As for the vortex lattice (see [Vortex lattice](vortex_lattice.md), Envelope), the near-field CL of a flat wing with root dihedral increases by about the same step at each doubling of the spanwise panel count, and the result gets a trust note.
-- **Ground effect.** One horseshoe per strip cannot follow the chordwise variation of the image flow. The lifting line is refused below `LLT_GE_MIN_H_OVER_C` (the smallest clearance divided by the reference chord) and gives a note below `LLT_GE_WARN_H_OVER_C` ([V7](../verification_report.md)).
+- **Sweep.** The default `section_point="weissinger"` uses Weissinger points on every surface. The [automatic rule](../user/solvers.md#choose-the-section-point) selects Weissinger points on an entire surface when any quarter-chord segment exceeds `LLT_MESH_SWEEP_DEG` (1 deg) in either direction. This keeps one rule across a crank. A swept tail does not move the points of a straight wing. The discrete change of method can cause a step in the result. Set `section_point="weissinger"` or `"quarter_chord"` to keep the same rule on all surfaces when taking gradients. The [trust rating](trust_score.md) remains LOW or worse above 45 deg of main-surface segment sweep with Weissinger points and above 1 deg with quarter-chord points.
+- **Kinks.** The lifting line is not verified at a winglet kink. A fold above `ventorum.core.trust.WINGLET_KINK_NOTE_DEG` inside a surface or at a joined edge (a winglet) gives a run-time warning without a penalty. In a winglet study the induced drag changed with the spanwise spacing and did not converge. Use the vortex lattice for winglets. Dihedral, a gull break and the folds of a tail do not limit the rating.
+- **Root dihedral.** As for the vortex lattice (see [Vortex lattice](vortex_lattice.md), Envelope), the near-field CL of a flat wing with root dihedral increases by about the same step at each doubling of the spanwise panel count. The result gets a trust note without a penalty.
+- **Ground effect.** One horseshoe per strip cannot follow the chordwise variation of the image flow. The lifting line is refused below `LLT_GE_MIN_H_OVER_C` (the smallest clearance divided by the largest physical chord) and gives a note below `LLT_GE_WARN_H_OVER_C` ([V7](../verification_report.md)).
 - **Stall.** Past the maximum lift the solution of equation {eq}`eq-llt-nonlinear` need not be unique. The nonlinear solver reports `converged=False` when Newton's method does not reach the tolerance. Results past the stall of a polar get a trust penalty.
 - **Low aspect ratio.** Chordwise effects are not modelled; the trust score lowers the rating at low aspect ratio.
-- **Tips with a finite chord.** Near a tip with a finite chord the load falls to zero over a region of about one chord, where strip theory does not hold. For such a wing the induced drag factor grows with the logarithm of the aspect ratio, $1/e = (\ln A + k)/4$ to leading order, and the lifting line and a lifting surface have different constants $k$. So the lifting-line induced drag of a rectangular wing stays a few percent above the vortex-lattice value at every aspect ratio: the difference in $1/e$ does not vanish as the aspect ratio grows, while the difference in lift does. The elliptic wing, which has no tip chord, shows no such difference. This result is derived here (the leading term is the induced drag of a vortex pair with a core of the size of the tip region); we did not find it stated in a source that we read. For a rectangular wing the lifting-line and the Fourier induced drag are 4 to 7 % above the lifting-surface value, and the difference in $e$ falls only like $1/\ln A$. A main surface with a tip chord above `ventorum.core.trust.FINITE_TIP_CHORD_RATIO` (0.1) times its largest chord gets a trust note (no penalty). Use the vortex lattice for the induced drag of wings with blunt tips.
+- **Tips with a finite chord.** Near a tip with a finite chord the load falls to zero over a region of about one chord, where strip theory does not hold. For a rectangular wing at equal $C_L$, the Fourier and linear lifting-line solvers gave more induced drag than the vortex lattice. The excess was 0.94 % at $A = 2$, 5.10 % at $A = 20$ and 5.30 % at $A = 30$. We computed $e$ at an angle of attack of 0.5 deg. We used 60 Fourier terms, 80 strips per semi-span for the linear lifting line and 80 by 16 panels per semi-span for the vortex lattice. At equal lift the ratio of the induced drags is $e_{\mathrm{VLM}}/e_{\mathrm{LL}}$. The elliptic wing has no tip chord and shows no such difference. A main surface with a tip chord above `ventorum.core.trust.FINITE_TIP_CHORD_RATIO` (0.1) times its largest chord gets a trust note (no penalty). Use the vortex lattice for the induced drag of wings with blunt tips.
 
 ## Implementation
 
 - `ventorum.solvers.linear.LinearLLTSolver` and `ventorum.solvers.nonlinear.NonlinearLLTSolver` (both on `ventorum.solvers.lattice_base.LatticeSolver`).
 - `ventorum.solvers.core`: `assemble_llt_linear`, `solve_llt_linear`, `solve_llt_linear_batch` (all angles of a sweep in one kernel call and one call of the dense solver), `solve_llt_nonlinear`.
-- The lattice is built with `collocation="llt"` (`ventorum.geometry.lattice.build_lattice`): one chordwise panel per strip and the control point on the bound vortex.
+- The lattice keeps `collocation="llt"`, one panel per strip and the physical point $Q_i$ in `lattice.cp`. The solver builds the section points separately. To assemble a matrix for a fixed rule, pass `LLTSettings` to `LinearLLTSolver.build` and pass its lattice to `assemble_llt_linear`. The generic `assemble_system_matrix` diagnostic uses the default section rule.
 - The GPU pipelines (`ventorum.gpu`) solve the same equations in float32 or float64.
 
 ## Verification
 
 - [V1](../verification_report.md): elliptic wing, both solvers.
 - [V2](../verification_report.md): rectangular and tapered wings against Glauert's solution.
-- [V4](../verification_report.md), [V5](../verification_report.md): the sweep limit.
+- [V4 and V5](../verification_report.md) check sweep and taper with automatic section points. V4 also measures the step at the switch.
+- `tests/test_analytical_verification.py` checks the infinite swept-wing lift slope with Weissinger points.
+- `tests/test_swept_llt.py` compares $C_L$ and $C_{D_i}/C_L^2$ under spanwise refinement with the vortex lattice. The cases include the nominal swept planform of [D. Küchemann, J. Weber and G. G. Brebner, ARC R&M 2882, Part II](https://reports.aerade.cranfield.ac.uk/handle/1826.2/3441), a tapered wing in free air and ground effect, and a cranked wing. A separate test checks the straight elliptic wing.
 - [V7](../verification_report.md): lift increment in ground effect against the vortex lattice.
 
 ## References

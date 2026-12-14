@@ -429,7 +429,8 @@ def test_too_large_displacement_is_refused():
 
 
 # 9. test_undeformed_nodes_match_the_lattice
-def test_undeformed_nodes_match_the_lattice():
+@pytest.mark.parametrize("n_chord", [1, 4, None])
+def test_undeformed_nodes_match_the_lattice(n_chord):
     wing = vt.LiftingSurface(
         name="Wing",
         semi_span=6.0,
@@ -451,11 +452,14 @@ def test_undeformed_nodes_match_the_lattice():
         ],
     )
     ac = vt.Aircraft(surfaces=[wing, tail])
-    st = vt.SolverSettings(proportional_panels=True, n_panels=40)
+    st = vt.SolverSettings(proportional_panels=True, n_panels=40, n_chord=n_chord)
 
     for solver, colloc in [("vlm", "vlm"), ("linear", "llt")]:
         nodes = undeformed_nodes(ac, st, solver=solver)
-        lat = vt.build_lattice(ac, st, collocation=colloc)
+        if colloc == "vlm" and n_chord is None:
+            lat = vt.VortexLatticeSolver().build(ac, st, vt.FlightCondition(V_inf=30.0))
+        else:
+            lat = vt.build_lattice(ac, st, collocation=colloc, n_chord=n_chord or 1)
         surf_slice = [s for s in lat.surfaces if s.name == "Wing"][0]
         n_edges_half = len(nodes["Wing"]["eta"])
         # The right half edge_le coordinates in the lattice slice
@@ -466,7 +470,7 @@ def test_undeformed_nodes_match_the_lattice():
         from ventorum.geometry.lattice import _surface_eta, resolve_spacing
         n_sp = compute_surface_n_panels(wing, base_n_panels=st.n_panels, reference_semi_span=6.0, min_panels=8)
         spacing = resolve_spacing(st.spacing, wing, colloc)
-        eta_expected, _ = _surface_eta(wing, n_sp, spacing)
+        eta_expected, _ = _surface_eta(wing, n_sp, spacing, smooth=colloc == "vlm" and n_chord != 1)
         assert np.max(np.abs(nodes["Wing"]["eta"] - eta_expected)) <= 1e-14
 
 
@@ -547,6 +551,14 @@ def test_station_check_refuses_the_mesh_of_another_solver():
     assert res_none.totals.CL == res.totals.CL
     assert res_none.totals.CDi == res.totals.CDi
     assert res_none.totals.Cm == res.totals.Cm
+
+
+@pytest.mark.parametrize("solver", ["panel3d", "3dp"])
+def test_undeformed_nodes_names_the_panel_solver(solver):
+    ac = vt.Aircraft(surfaces=[_sample_wing()])
+    with pytest.raises(ValueError, match="panel3d") as error:
+        undeformed_nodes(ac, solver=solver)
+    assert "Fourier" not in str(error.value)
 
 
 def test_undeformed_nodes_refuses_fourier():

@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 import scipy.linalg
 
+from ventorum.airfoil import airfoil
 from ventorum.core.datatypes import FlightCondition, LiftingSurface, WingSection
 from ventorum.panel3d.mesh import mesh_lifting_surface
 from ventorum.panel3d.solver import PanelSolver
@@ -86,6 +87,25 @@ def _te_jump(solver: PanelSolver, cp: np.ndarray) -> float:
     return float(np.max(np.abs(cp[up_idx] - cp[lo_idx])))
 
 
+def test_pressure_kutta_at_a_tapered_wing_root():
+    """A trailing-edge kink must not cause a large pressure jump or unload the root."""
+    wing = LiftingSurface(
+        semi_span=3.0,
+        sections=[WingSection(y_frac=0.0, chord=1.0, x_le=0.0),
+                  WingSection(y_frac=1.0, chord=0.4, x_le=0.0)],
+    )
+    mesh = mesh_lifting_surface(wing, airfoil("2412").coords, n_chord=12, n_span=6, half=True)
+    cond = FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
+    morino = PanelSolver(mesh, backend="numpy")
+    linear = morino.solve(cond)
+    pressure = PanelSolver(mesh, backend="numpy", kutta="pressure").solve(cond)
+    assert _te_jump(morino, linear.cp) < 0.05
+    assert pressure.kutta_converged
+    assert pressure.CL == pytest.approx(linear.CL, rel=0.04)
+    assert pressure.CDi_trefftz == pytest.approx(linear.CDi_trefftz, rel=0.08)
+    np.testing.assert_allclose(pressure.mu_w, linear.mu_w, rtol=0.05)
+
+
 # Default (Morino) run stored after the change to the node-based surface
 # gradient with sharp edges at the panel kind changes. The doublets and the
 # Trefftz drag equal the run of the first solver version; the pressure
@@ -101,17 +121,20 @@ def _te_jump(solver: PanelSolver, cp: np.ndarray) -> float:
 # (old: 0.004233828611102339). It was stored again after the merge of the
 # trailing vortices per trace node with one core per node from the
 # shortest adjacent strip (old: 0.004823228167026525).
+# The pressure and velocity values use the inverse-distance fit at
+# the trailing edge. Smooth section interpolation changes the mesh
+# between input stations, so the doublets and Trefftz drag also change.
 _STORED_MORINO = {
-    "CL": 0.3317867672685191,
-    "CD_pressure": 0.007978170567468013,
-    "CDi_trefftz": 0.004823340431486218,
-    "Cm": -0.07968338690585908,
-    "cp_sum": -32.93577724926796,
-    "cp_abs_sum": 68.0982534507028,
-    "cp_0": -0.9291652303547266,
-    "cp_100": -0.40772955528941224,
-    "mu_abs_sum": 783.0904197027365,
-    "velocity_abs_sum": 16296.597383994233,
+    "CL": 0.33177065331434835,
+    "CD_pressure": 0.008032930866348507,
+    "CDi_trefftz": 0.004823618722812586,
+    "Cm": -0.07969232033658903,
+    "cp_sum": -32.96724435758726,
+    "cp_abs_sum": 68.07946796355539,
+    "cp_0": -0.927502312096439,
+    "cp_100": -0.40749777704814605,
+    "mu_abs_sum": 783.1417036824207,
+    "velocity_abs_sum": 16302.441491172614,
 }
 
 
@@ -209,6 +232,10 @@ def test_symmetric_alpha_zero_matches_morino():
     """Verify pressure equals Morino to 1e-10 on a symmetric wing at alpha 0."""
     surf = _rectangular_wing_surface()
     coords = _naca0012_coordinates(61)
+    # The square-root floor lifts the single shared nose point [m].
+    # Put it on the symmetry plane for this identity only.
+    coords[len(coords) // 2, 1] = 0.0
+    np.testing.assert_array_equal(coords[:, 1], -coords[::-1, 1])
     mesh = mesh_lifting_surface(surf, coords, n_chord=8, n_span=8)
     cond = FlightCondition(V_inf=50.0, alpha=0.0)
 
@@ -221,6 +248,40 @@ def test_symmetric_alpha_zero_matches_morino():
     assert abs(res.CL - res_morino.CL) < 1e-10
     assert np.max(np.abs(res.cp - res_morino.cp)) < 1e-10
     assert np.max(np.abs(res.mu - res_morino.mu)) < 1e-10
+
+
+def test_alpha_zero_with_the_original_leading_edge_offset():
+    """Check the zero-step fit on the original, slightly asymmetric mesh."""
+    surf = _rectangular_wing_surface()
+    coords = _naca0012_coordinates(61)
+    assert coords[len(coords) // 2, 1] > 0.0
+    mesh = mesh_lifting_surface(surf, coords, n_chord=8, n_span=8)
+    cond = FlightCondition(V_inf=50.0, alpha=0.0)
+    solver = PanelSolver(mesh, far_ratio=np.inf, kutta="morino")
+    morino = solver.solve(cond)
+    result = PanelSolver(mesh, far_ratio=np.inf, kutta="pressure").solve(cond)
+    assert result.kutta_converged and result.kutta_iters == 0
+    np.testing.assert_allclose(result.mu, morino.mu, atol=1e-10, rtol=0)
+    assert result.kutta_panel_residual == pytest.approx(morino.kutta_residual, abs=1e-12)
+
+    # At zero correction the two extrapolated potential increments
+    # must agree. The edge runs along y. The centroid-to-edge vectors
+    # are transverse, so the other side fixes the transverse speed.
+    up, lo, a, b = mesh.wake_edges.T
+    vel = morino.velocity.copy()
+    for u, l, i, j in zip(up, lo, a, b):
+        target, other = (u, l) if abs(vel[u, 1]) <= abs(vel[l, 1]) else (l, u)
+        mid = (mesh.nodes[i] + mesh.nodes[j]) / 2
+        r = mid - solver.centroids[target]
+        s = mid - solver.centroids[other]
+        increment = cond.V_inf * s[0] - vel[other] @ s
+        transverse = cond.V_inf * r[0] - increment
+        vel[target] += (transverse - vel[target] @ r) * r / (r @ r)
+    cp = 1.0 - np.sum(vel**2, axis=1) / cond.V_inf**2
+    cl = -np.sum(cp * solver.areas * solver.normals[:, 2]) / solver.S_ref
+    assert abs(result.CL - cl) < 1e-10
+    assert np.max(np.abs(result.cp - cp)) < 1e-10
+    assert np.max(np.abs(result.cp - morino.cp)) > 1e-10
 
 
 def test_pressure_kutta_half_mesh():

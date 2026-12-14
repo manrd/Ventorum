@@ -52,11 +52,15 @@ The increment is zero below the cutoff, so $C_f$ is continuous across the cutoff
 
 ### Form factors
 
-Lifting sections use by default the wing form factor of Raymer (2018), section 12.5, in the incompressible scope above: the Mach factor is 1 and the sweep factor is kept. With the thickness ratio $t/c$ [-], the position of maximum thickness $x_t$ [-] and the sweep of the maximum-thickness line $\Lambda$ [rad]:
+The default lifting-section model adapts Raymer (2018), section 12.5. Raymer multiplies the full thickness factor by $1.34\,M^{0.18}(\cos\Lambda)^{0.28}$. See also D. Scholz, [Aircraft Design, Drag, equation (13.22)](https://www.fzt.haw-hamburg.de/pers/Scholz/HOOU/AircraftDesign_13_Drag.pdf#page=13). The angle $\Lambda$ [rad] is the sweep of the line of maximum thickness.
+
+Ventorum sets the Mach factor to 1 for incompressible flow. With thickness ratio $t/c$ [-] and maximum thickness at chord fraction $x_t$ [-], the form factor is
 
 ```{math}
 FF = \left[1 + \frac{0.6}{x_t}\,\frac{t}{c} + 100\,\left(\frac{t}{c}\right)^4\right]\,(\cos\Lambda)^{0.28} .
 ```
+
+For a flat plate ($t/c = 0$), Raymer's factor is $(\cos\Lambda)^{0.28}$. It is less than 1 for a swept plate. A thin swept section can also give a value below 1. `DragComponent` accepts any finite, positive form factor.
 
 The alternative is the wing form factor of E. Torenbeek, "Synthesis of Subsonic Airplane Design", Delft University Press, 1982, appendix F, on the streamwise thickness ratio:
 
@@ -78,7 +82,7 @@ The alternative is the streamlined-body form factor of S. F. Hoerner, "Fluid-Dyn
 FF = 1 + 1.5\,(d/l)^{3/2} + 7\,(d/l)^3 .
 ```
 
-Both body factors fall with rising fineness.
+The Hoerner factor falls with rising fineness for all $f$. The Raymer factor falls up to $f = 72000^{1/4} \approx 16.4$ (where its derivative $-180/f^4 + 1/400$ is zero) and rises slowly above it.
 
 ### Build-up
 

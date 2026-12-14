@@ -20,7 +20,8 @@ from typing import Literal
 
 import numpy as np
 
-from ventorum.aero.loads import compute_loads, compute_loads_batch
+from ventorum.aero import vortex
+from ventorum.aero.loads import compute_loads, compute_loads_batch, max_onset_speed
 from ventorum.aero.vortex import kernel_cache_scope
 from ventorum.aero.system import (
     GroundPlane,
@@ -39,6 +40,12 @@ from ventorum.core.datatypes import (
 )
 from ventorum.core.errors import ValidityError
 from ventorum.core.trust import (
+    _CAMBER_JOINT_NOTE,
+    _CAMBER_MISMATCH_NOTE,
+    _WAKE_CORE_PREFIX,
+    _WAKE_FOLD_NOTE,
+    _evaluate_aerodynamic_trust_batch,
+    _wake_core_warning,
     body_rate_note,
     control_chord_note,
     evaluate_aerodynamic_trust,
@@ -54,16 +61,24 @@ from ventorum.core.trust import (
     trailing_edge_clearance,
 )
 from ventorum.geometry import lattice_cache
-from ventorum.geometry.lattice import VortexLattice, build_lattice
+from ventorum.geometry.lattice import (
+    FITTED_GROUND_PANEL_MAX,
+    VortexLattice,
+    _check_lattice_size,
+    build_lattice,
+    fitted_panel_growth,
+)
 from ventorum.solvers.base import BaseSolver
 from ventorum.utils.parallel import solve_threads
 from ventorum.utils.validation import (
+    _check_dense_matrix_size,
     check_alpha_sweep_values,
     check_flight_condition_values,
     checked_conditions,
     condition_is_checked,
     validate_aircraft,
     validate_flight_condition,
+    validate_solver_settings,
 )
 
 # Out of ground effect, 4 chordwise panels put the aerodynamic centre within
@@ -81,18 +96,24 @@ MAX_AUTO_N_CHORD = 32
 # flap (hinge at 0.75 c), Glauert's tau is 0.6090 and the lattice gives
 # 0.549, 0.578, 0.595 and 0.603 at 4, 8, 16 and 32 chordwise panels (an
 # error of about 40/n_chord %). With 16 panels the error is about 2.5 %.
+# Use the control floor also for the pitching moment of a section mean line.
 CONTROL_MIN_AUTO_N_CHORD = 16
+
+# This limit on the control-point shift is advisory. It does not change a0.
+_CLAF_NOTE_DEVIATION = 0.05
 _CAMBER_GROUND_NOTE = (
     "camber modelled by a turned normal (no mean line given); near the ground the chordwise "
     "load and the camber height are approximate"
 )
 
-# Phillips & Snyder lifting line is not grid convergent when the quarter-chord
-# line has a kink (sweep): the lift keeps falling as the mesh is refined
-# (about -1.3 % from 20 to 160 panels at 5 deg sweep, -10 % at 30 deg). A
-# tapered wing with a straight leading edge has a forward-swept quarter-chord
-# line; at 2.4 deg (AR 8, taper 0.5) the lift slope is 0.5 % low with
-# half-cosine spacing.
+# Quarter-chord sweep [deg] above which the numerical lifting lines issue
+# their section-point note as a run-time warning. The Phillips and Snyder
+# line with quarter-chord section points (section_point="quarter_chord") is
+# not grid convergent when the quarter-chord line is swept: the lift keeps
+# falling as the mesh is refined. A tapered wing with a straight leading
+# edge has a forward-swept quarter-chord line. The Weissinger section points
+# (the default) converge with sweep. ``ventorum.solvers.linear`` gives the
+# note for the rule in use.
 LLT_SWEEP_WARNING_DEG = 2.5
 
 # Lifting line in ground effect: against the vortex lattice it under-predicts
@@ -108,6 +129,11 @@ LLT_GE_WARN_H_OVER_C = 2.0
 LARGE_ROTATION_FRACTION = 0.1
 
 
+def _ground_chord(lattice: VortexLattice) -> float:
+    """Return the largest physical chord [m], including the root and tip."""
+    return max(float(np.max(surface.edge_chord)) for surface in lattice.surfaces)
+
+
 def _has_control(aircraft: Aircraft) -> bool:
     """Return True if a surface of *aircraft* has a control surface (any deflection)."""
     return any(getattr(s, "controls", None) for s in aircraft.surfaces)
@@ -121,6 +147,60 @@ def _has_mean_line(aircraft: Aircraft) -> bool:
     :func:`ventorum.geometry.lattice.build_lattice`).
     """
     return any(s.sections and all(sec.shape is not None for sec in s.sections) for s in aircraft.surfaces)
+
+
+#: Note of a vortex-lattice result that asks for fixed control points on a
+#: one-row lattice: that lattice keeps the control-point shift.
+FIXED_POINTS_ONE_ROW_NOTE = (
+    "Fixed control points need n_chord > 1; the control-point shift was used."
+)
+
+
+def _section_margin(lattice: VortexLattice, condition, ground, wd, ref_point) -> float | None:
+    """Return the feedback margin [-] of a fixed-point lattice in ground effect, else None.
+
+    The assembly keeps the margin of each ground plane in the lattice cache.
+    If the case has no stored value, assemble the real full system again.
+    """
+    if not lattice.fixed_control_points or ground is None:
+        return None
+    from ventorum.aero.section_slope import check_ground, margin_key, steady_rows
+    from ventorum.solvers.core import assemble_vlm
+
+    key = margin_key(ground.normal, ground.offset)
+    value = lattice.geom_cache.get("section_feedback_margin", {}).get(key)
+    if value is None:
+        raw = dataclasses.replace(lattice, fixed_control_points=False)
+        matrix = assemble_vlm(raw, condition, ground, False, wd, ref_point)[0]
+        value = check_ground(matrix, steady_rows(lattice))
+        lattice.geom_cache.setdefault("section_feedback_margin", {})[key] = value
+    return float(value)
+
+
+def _chordwise_notes(lattice: VortexLattice) -> list[str]:
+    """Return trust notes for the mean-line mesh and the control-point shift."""
+    if lattice.collocation != "vlm" or lattice.n_chord < 2:
+        return []
+    controls = {info["surface_index"] for info in lattice.control_info if info["mode"] == "chordwise"}
+    notes = []
+    for surface in lattice.surfaces:
+        strips = surface.strips
+        shaped = lattice.geometric_camber is not None and np.any(lattice.geometric_camber[strips])
+        if shaped and lattice.n_chord < CONTROL_MIN_AUTO_N_CHORD:
+            notes.append(
+                f"[{surface.name}] The mean line has {lattice.n_chord} chordwise panels. "
+                f"Use at least {CONTROL_MIN_AUTO_N_CHORD} to resolve the camber moment. "
+                "The lattice replaces the polar Cm0 with the moment of the panel loads."
+            )
+        if not lattice.fixed_control_points and (shaped or surface.index in controls):
+            claf = lattice.a0[strips] / (2.0 * np.pi)
+            if np.any((claf < 1.0 - _CLAF_NOTE_DEVIATION) | (claf > 1.0 + _CLAF_NOTE_DEVIATION)):
+                notes.append(
+                    f"[{surface.name}] CLAF = a0/(2 pi) differs from 1 by more than {_CLAF_NOTE_DEVIATION:g}. "
+                    "The control point shift can change camber lift, flap effectiveness and the "
+                    "aerodynamic centre. Check the sensitivity to the section lift slope."
+                )
+    return notes
 
 
 def ground_probe_count(aircraft: Aircraft, settings: SolverSettings, chordwise: bool | None = None) -> int:
@@ -252,7 +332,7 @@ def _cpu_dispatch(n_panels: int, batch: int, reason: str | None, family: str | N
         "threads": threads,
         "workers": workers,
         "plan_source": plan_source,
-        "profile": prof.get("fingerprint") if isinstance(prof, dict) else None,
+        "profile": prof is not None,
         "reason": reason or "CPU path selected",
     }
 
@@ -321,8 +401,8 @@ def _batch_spanwise_stats(lattice: VortexLattice, loads: list) -> list:
     cases at once (the values that :func:`evaluate_aerodynamic_trust`
     computes from the spanwise results of each case, with the control-edge
     rule of :func:`ventorum.core.trust.lattice_spanwise_stats`). A case
-    whose results do not match the surfaces of the lattice gets None, and
-    the result build then uses the case alone.
+    whose results do not match the surfaces of the lattice or contain a
+    non-finite value gets None. The result build then uses the case alone.
     """
     surfaces = lattice.surfaces
     strips = [sf.strips for sf in surfaces]
@@ -332,13 +412,45 @@ def _batch_spanwise_stats(lattice: VortexLattice, loads: list) -> list:
                         or any(np.size(sw.gamma) != m for sw, m in zip(ld.spanwise, sizes)) for ld in loads):
         return [None] * len(loads)
     arrays: dict[str, np.ndarray | None] = {"control_edge_step": getattr(lattice, "control_edge_step", None)}
+    finite = np.ones(len(loads), dtype=bool)
     for name in ("gamma", "Cl", "Cd_i", "alpha_eff", "alpha_i", "local_lift", "Cd_profile", "Cm_section"):
         parts = [[getattr(sw, name) for sw in ld.spanwise] for ld in loads]
         if any(p is None for case in parts for p in case):
+            # Check each present array before this field is omitted from the batch.
+            finite &= [all(np.isfinite(p).all() for p in case if p is not None) for case in parts]
             arrays[name] = None
         else:
             arrays[name] = np.stack([np.concatenate(case) for case in parts])
-    return spanwise_stats_batch(strips, arrays)
+    return [stats if valid else None for stats, valid in zip(spanwise_stats_batch(strips, arrays), finite)]
+
+
+class _TrustBatch:
+    """Collect trust inputs while the CPU or GPU builds the result objects.
+
+    The adapter delegates the solve to the original solver. Only the
+    result builder gets a collector. No state is added to the solver or
+    lattice, so concurrent batches have separate inputs. A GPU retry can
+    leave discarded results in the collector; finish uses only the results
+    that the pipeline returns.
+    """
+
+    def __init__(self, solver):
+        self.solver = solver
+        self.inputs: dict[int, dict] = {}
+
+    def __getattr__(self, name):
+        return getattr(self.solver, name)
+
+    def _case_result(self, *args, **kwargs):
+        """Build one result and keep its trust inputs for the batch."""
+        return self.solver._case_result(*args, **kwargs, _trust_inputs=self.inputs)
+
+    def finish(self, results: list[SolverResult]) -> list[SolverResult]:
+        """Set the trust objects of the returned results in one batch call."""
+        trusts = _evaluate_aerodynamic_trust_batch([self.inputs[id(r.totals)] for r in results])
+        for result, trust in zip(results, trusts):
+            result.totals.trust = trust
+        return results
 
 
 class LatticeSolver(BaseSolver):
@@ -366,7 +478,8 @@ class LatticeSolver(BaseSolver):
         has a control surface (any deflection, zero included), the
         automatic count is at least ``CONTROL_MIN_AUTO_N_CHORD`` (16), for a
         flap effectiveness within about 2.5 % of the converged value and one
-        mesh for all cases of a control derivative.
+        mesh for all cases of a control derivative. A surface with a mean
+        line needs the same minimum count to resolve the camber moment.
 
         The automatic count is an integer, so CL(h) and the other results
         jump at the heights (and attitudes) where the count changes. For a
@@ -401,9 +514,12 @@ class LatticeSolver(BaseSolver):
             return max(1, int(settings.n_chord))
         # A control needs more chordwise panels for its flap effectiveness
         # (see CONTROL_MIN_AUTO_N_CHORD), also at zero deflection.
-        floor = CONTROL_MIN_AUTO_N_CHORD if _has_control(aircraft) else DEFAULT_N_CHORD
+        needs_resolution = _has_control(aircraft) or _has_mean_line(aircraft)
+        floor = CONTROL_MIN_AUTO_N_CHORD if needs_resolution else DEFAULT_N_CHORD
         if ground is None and condition.h is None:
             return floor
+        # Refuse an oversized minimum mesh before the ground probe.
+        _check_lattice_size(aircraft, settings, floor)
         # In ground effect a chordwise panel should not be longer than the gap.
         # The gap comes from the geometry of the solve: the mean line of
         # sections with a shape and the deflected controls.
@@ -429,6 +545,8 @@ class LatticeSolver(BaseSolver):
 
         The arguments are the same as for :meth:`resolve_n_chord`;
         *fingerprint* is the surfaces fingerprint if the caller computed it.
+        When the aircraft has bodies, the solver keeps a copy with this
+        lattice for :meth:`solve_lattice` and :meth:`solve_batch`.
         """
         n_chord = self.resolve_n_chord(aircraft, settings, condition, ground, ref_point,
                                        fingerprint=fingerprint)
@@ -437,10 +555,26 @@ class LatticeSolver(BaseSolver):
         # it for repeated solves (see ventorum.geometry.lattice_cache).
         key = lattice_cache.lattice_key(aircraft, settings, self.collocation, n_chord, chord_spacing,
                                         fingerprint=fingerprint)
-        return lattice_cache.get_or_build(key, lambda: build_lattice(
+        lattice = lattice_cache.get_or_build(key, lambda: build_lattice(
             aircraft, settings, collocation=self.collocation,
             n_chord=n_chord, chord_spacing=chord_spacing,
         ))
+        # The memory limit can be lower now than when the lattice was cached.
+        _check_dense_matrix_size(lattice.n_panels)
+        if aircraft.bodies:
+            from ventorum.bodies.lattice import bind_bodies
+
+            bind_bodies(lattice, aircraft)
+        if ground is not None or condition.h is not None:
+            # The ground clearance rule uses the base grid. A fitted hinge
+            # row can make a chord panel longer than the gap allows.
+            growth = fitted_panel_growth(lattice, chord_spacing)
+            if growth > FITTED_GROUND_PANEL_MAX:
+                warnings.warn(
+                    f"In ground effect, a fitted chord panel is {growth:.3g} times the longest base panel "
+                    f"(n_chord = {lattice.n_chord}). The chordwise count of the ground clearance rule does "
+                    "not include this. Use a larger n_chord.", RuntimeWarning, stacklevel=3)
+        return lattice
 
     # ------------------------------------------------------------------ solve
     def solve_circulation(
@@ -486,6 +620,8 @@ class LatticeSolver(BaseSolver):
         plane (the reference value). ``totals.CDi_nearfield`` comes from the
         surface forces; it is a diagnostic and is not reliable on swept wings.
         """
+        validate_solver_settings(settings)
+        _check_dense_matrix_size(lattice.n_panels)
         with solve_threads(lattice.n_panels):
             return self._solve_lattice(
                 lattice, condition, settings, S_ref, b_ref, c_ref,
@@ -554,6 +690,9 @@ class LatticeSolver(BaseSolver):
         """
         if not condition_is_checked(condition):
             check_flight_condition_values(condition)
+        model = lattice.geom_cache.get("body_model")
+        if model is not None and (ground is not None or condition.h is not None):
+            raise ValidityError("The lattice solvers support slender bodies only in free air.")
         if ground is None and condition.h is not None:
             ground = ground_plane_from_condition(lattice, condition, ref_point)
         if getattr(condition, "mach", None) is not None and condition.mach > 0.0:
@@ -566,28 +705,34 @@ class LatticeSolver(BaseSolver):
                     "Compressibility correction (mach > 0) is not supported in ground effect."
                 )
         h_min = check_ground_clearance(lattice, ground)
-        if self.collocation == "llt" and h_min is not None and c_ref:
-            hc = h_min / c_ref
+        hc = None
+        if self.collocation == "llt" and h_min is not None:
+            hc = h_min / _ground_chord(lattice)
             if hc < LLT_GE_MIN_H_OVER_C:
                 raise ValidityError(
                     f"Lifting-line solver '{self.name}' is not valid in ground effect below "
                     f"h_min/c = {LLT_GE_MIN_H_OVER_C} (here {hc:.3f}). Use solver='vlm'."
                 )
         notes: list[str] = list(lattice.join_warnings)
+        if model is not None:
+            notes.extend(model.warnings)
         # The mesh warnings (build_lattice issues them, and the lattice cache
         # again on a cached lattice) are notes of the trust score too.
         notes += [m for m in getattr(lattice, "mesh_warnings", ()) if m not in notes]
         if ground is not None and lattice.camber_fallback:
             notes.append(_CAMBER_GROUND_NOTE)
+        if (self.collocation == "vlm" and getattr(settings, "fixed_control_points", False)
+                and not lattice.fixed_control_points):
+            notes.append(FIXED_POINTS_ONE_ROW_NOTE)
         # A deflected control in chordwise mode with fewer panels than the
         # automatic minimum (only a count that the user set can be below it).
         if (self.collocation == "vlm" and 2 <= lattice.n_chord < CONTROL_MIN_AUTO_N_CHORD
                 and any(info["mode"] == "chordwise" and info["deflection_rad"] != 0.0
                         for info in lattice.control_info)):
             notes.append(control_chord_note(lattice.n_chord))
-        if self.collocation == "llt" and h_min is not None and c_ref and h_min / c_ref < LLT_GE_WARN_H_OVER_C:
+        if hc is not None and hc < LLT_GE_WARN_H_OVER_C:
             notes.append(
-                f"Lifting line in ground effect at h_min/c = {h_min / c_ref:.2f}: it under-predicts the "
+                f"Lifting line in ground effect at h_min/c = {hc:.2f}: it under-predicts the "
                 "ground-effect lift increment compared with the VLM (about 1 to 5 % of CL at "
                 "h_min/c 1 to 2)."
             )
@@ -605,6 +750,17 @@ class LatticeSolver(BaseSolver):
             if self.collocation == "vlm" and (float(condition.p) != 0.0 or float(condition.r) != 0.0):
                 notes.append(tip_edge_suction_note())
         wd = wake_direction(condition, ground, getattr(settings, "wake_alignment", "freestream"))
+        if self.collocation == "vlm":
+            # Keep the note with this case and its actual wake direction.
+            # The CPU and GPU share this setup. Other cases share only the lattice.
+            if wd[1] != 0.0:
+                try:
+                    vortex._check_wake_outflow(lattice.te_left, lattice.te_right, wd)
+                except ValidityError:
+                    notes.append(_WAKE_FOLD_NOTE)
+            note = _wake_core_warning(lattice, wd)
+            if note is not None:
+                notes.append(note)
         return ground, h_min, notes, wd
 
     @staticmethod
@@ -633,14 +789,14 @@ class LatticeSolver(BaseSolver):
         sweep_deg = quarter_chord_sweep_deg(lattice, main_surface)
         sweep_note = None
         if self.collocation == "llt" and sweep_deg > LLT_SWEEP_WARNING_DEG:
+            # A marker only: the numerical lifting lines replace it with the
+            # trust note of their section rule (ventorum.solvers.linear).
             sweep_note = (
                 f"Lifting line with {sweep_deg:.1f} deg mean quarter-chord sweep (a tapered wing with a "
-                "straight leading edge also has it): the method is not grid convergent with sweep, and "
-                "the lift falls as panels are added (lift-slope error measured against classical theory: "
-                "about -0.5 % at 2.4 deg and -4 % at 8.5 deg with 40 half-cosine panels). For linear "
-                "analysis use the VLM solver."
+                "straight leading edge also has it). Check lift and induced drag with more strips."
             )
         conv_notes, conv_warnings = lattice_convergence_notes(lattice, self.collocation == "llt", main_surface)
+        conv_notes.extend(_chordwise_notes(lattice))
         return {
             "sweep_deg": sweep_deg,
             "max_sweep_rad": np.radians(sweep_deg),
@@ -649,7 +805,7 @@ class LatticeSolver(BaseSolver):
             "quiet": frozenset([*conv_notes, body_rate_note(), tip_edge_suction_note()]),
             "polar_limits": polar_limits(lattice.airfoils),
             "main_strip_count": main_surface_strip_count(lattice, main_surface),
-            "max_chord": np.max(lattice.chord),
+            "max_chord": _ground_chord(lattice),
             "mean_line": mean_line_lattice(lattice),
             "error_inputs": lattice_error_inputs(lattice, main_surface),
         }
@@ -690,6 +846,7 @@ class LatticeSolver(BaseSolver):
         spanwise_stats: dict | None = None,
         ref_point: np.ndarray | None = None,
         dispatch: dict | None = None,
+        _trust_inputs: dict | None = None,
     ) -> SolverResult:
         """Return the result object of one case: trust score, details and warnings.
 
@@ -707,6 +864,10 @@ class LatticeSolver(BaseSolver):
         made once per batch (:func:`_cpu_dispatch` on the CPU, the GPU
         pipeline on the GPU). Each case gets its own copy. None makes a CPU
         record of a single case.
+
+        *_trust_inputs* collects the trust keyword arguments by the identity
+        of each totals object. The batch sets trust after result assembly.
+        None evaluates this case directly.
         """
         # The values that depend only on the lattice geometry: computed once per lattice.
         cst = self._cached(lattice, ("case_constants", self.collocation, main_surface),
@@ -718,7 +879,7 @@ class LatticeSolver(BaseSolver):
         # notes are trust notes only; the warnings are also run-time warnings.
         quiet = cst["quiet"]
         notes += [m for m in cst["convergence"] if m not in notes]
-        h_over_c = (h_min / c_ref) if (h_min is not None and c_ref) else None
+        h_over_c = None if h_min is None else h_min / cst["max_chord"]
         totals = loads.totals
         # Tabulated section polars: compare the section results with the
         # table range and the stall of each polar (None for linear sections).
@@ -731,8 +892,9 @@ class LatticeSolver(BaseSolver):
                 cl_strip[surf.strips] = sw.Cl
                 ae_strip[surf.strips] = sw.alpha_eff
             polar = polar_stats(limits, cl_strip, ae_strip)
-        totals.trust = evaluate_aerodynamic_trust(
-            AR=totals.AR,
+        margin = _section_margin(lattice, condition, ground, wd, ref_point)
+        trust_inputs = dict(
+            AR=lattice.geom_cache.get("main_aspect_ratio", totals.AR),
             surfaces=None,
             condition=condition,
             spanwise_list=loads.spanwise,
@@ -746,7 +908,6 @@ class LatticeSolver(BaseSolver):
             h_over_c=h_over_c,
             n_chord=lattice.n_chord,
             notes=notes,
-            max_chord_over_c=(float(cst["max_chord"]) / c_ref if c_ref else 1.0),
             spanwise_stats=(spanwise_stats if spanwise_stats is not None
                             else lattice_spanwise_stats(lattice, loads.spanwise)),
             polar=polar,
@@ -761,8 +922,16 @@ class LatticeSolver(BaseSolver):
             te_clearance=trailing_edge_clearance(lattice, ground),
             mean_line_jump=mean_line_strip_jump(lattice, loads.spanwise) if cst["mean_line"] else None,
             condition_number=getattr(info, "condition_number", None),
+            section_feedback_margin=margin,
+            # Body rates raise the local onset speed; the Mach rule uses the largest one.
+            local_speed_max=(max_onset_speed(lattice, condition, ref_point)
+                             if has_rates(condition) else None),
             **cst["error_inputs"],
         )
+        if _trust_inputs is None:
+            totals.trust = evaluate_aerodynamic_trust(**trust_inputs)
+        else:
+            _trust_inputs[id(totals)] = trust_inputs
         res = SolverResult(
             spanwise=loads.spanwise,
             totals=totals,
@@ -791,9 +960,16 @@ class LatticeSolver(BaseSolver):
             "ref_point": None if ref_point is None else np.asarray(ref_point, dtype=float),
             "dispatch": {**dispatch, "backends": dict(dispatch["backends"])},
         }
+        if "body_loads" in loads.extras:
+            res.details["body_loads"] = loads.extras["body_loads"]
+            # Report the selection separately from the trust warnings.
+            res.details["notes"] = [*notes, lattice.geom_cache["body_model"].wash_note]
+        if margin is not None:
+            res.details["section_feedback_margin"] = margin
         mesh = getattr(lattice, "mesh_warnings", ())
         for msg in notes:
-            if msg == _CAMBER_GROUND_NOTE or msg in quiet:
+            if (msg in (_CAMBER_GROUND_NOTE, _CAMBER_JOINT_NOTE, _CAMBER_MISMATCH_NOTE, _WAKE_FOLD_NOTE)
+                    or msg in quiet or msg.startswith(_WAKE_CORE_PREFIX)):
                 continue  # This is a result trust note, not a run-time warning.
             if msg in mesh:
                 continue  # Issued by build_lattice or by the lattice cache.
@@ -847,6 +1023,7 @@ class LatticeSolver(BaseSolver):
         ValueError
             The flight condition is not valid.
         """
+        validate_solver_settings(settings)
         if not _condition_checked:
             validate_flight_condition(condition)
         aircraft = as_aircraft(aircraft)
@@ -892,6 +1069,7 @@ class LatticeSolver(BaseSolver):
         (ValueError, for example for a zero or negative ``V_inf``) before
         the lattice is built.
         """
+        validate_solver_settings(settings)
         aircraft = as_aircraft(aircraft)
         validate_aircraft(aircraft)
         alphas = np.asarray(alpha_range, dtype=float)
@@ -984,8 +1162,10 @@ class LatticeSolver(BaseSolver):
             share of each case in the batch time.
         """
         t0 = time.perf_counter()
+        validate_solver_settings(settings)
         if not conditions:
             return []
+        _check_dense_matrix_size(lattice.n_panels)
         gpu_reason = None
         if not _cpu_only:
             gpu_results, gpu_reason = self._gpu_batch(
@@ -1014,13 +1194,15 @@ class LatticeSolver(BaseSolver):
             dispatch = _cpu_dispatch(lattice.n_panels, len(conditions), gpu_reason, self.name)
             share = (time.perf_counter() - t0) / len(conditions)
             stats = _batch_spanwise_stats(lattice, loads)
+            trust_batch = _TrustBatch(self)
             results = [
-                self._case_result(
+                trust_batch._case_result(
                     lattice, cond, ld, info, g, st[0], st[1], st[2], st[3], b_ref, c_ref, main_surface,
                     t0, execution_time=share, spanwise_stats=sw_stats, ref_point=ref_point, dispatch=dispatch,
                 )
                 for cond, ld, (g, _, info), st, sw_stats in zip(conditions, loads, sols, setups, stats)
             ]
+            trust_batch.finish(results)
             return _out_of_memory_note(_report_condition(results, [info for _, _, info in sols], settings),
                                        gpu_reason)
 
@@ -1068,8 +1250,9 @@ class LatticeSolver(BaseSolver):
             return (None, gpu._REASON_DEVICE_CPU) if return_reason else None
         from ventorum.gpu.pipeline import solve_batch as gpu_solve_batch
 
-        return gpu_solve_batch(
-            self,
+        trust_batch = _TrustBatch(self) if len(conditions) > 1 else None
+        outcome = gpu_solve_batch(
+            self if trust_batch is None else trust_batch,
             lattice,
             conditions,
             settings,
@@ -1084,6 +1267,10 @@ class LatticeSolver(BaseSolver):
             grounds=grounds,
             return_reason=return_reason,
         )
+        results = outcome[0] if return_reason else outcome
+        if trust_batch is not None and results is not None:
+            trust_batch.finish(results)
+        return outcome
 
     def solve_circulation_batch(
         self,
@@ -1149,6 +1336,8 @@ def assemble_system_matrix(
 
     The Fourier solver and the nonlinear lifting line report the matrix of the
     linear lifting line (the start of the Newton iteration).
+    The panel3d solver has no matrix builder for these inputs and raises
+    :class:`~ventorum.core.errors.ValidityError`.
     """
     from ventorum.solvers.core import assemble_llt_linear, assemble_vlm
     from ventorum.solvers.factory import resolve_solver_type
@@ -1156,15 +1345,31 @@ def assemble_system_matrix(
     aircraft = as_aircraft(aircraft)
     aircraft.compute_reference_values()
     canonical = resolve_solver_type(settings.solver_type)
+    if aircraft.bodies:
+        from ventorum.bodies import check_body_support
+
+        check_body_support(aircraft, canonical)
+    if canonical == "panel3d":
+        raise ValidityError(
+            "The panel3d system matrix is not available through assemble_system_matrix. "
+            "The panel3d solver has no matrix builder for an aircraft and flight condition."
+        )
     collocation = "vlm" if canonical == "vlm" else "llt"
     if collocation == "vlm":
         from ventorum.solvers.horseshoe import VortexLatticeSolver
         lattice = VortexLatticeSolver().build(aircraft, settings, condition)
     else:
         lattice = build_lattice(aircraft, settings, collocation="llt")
+        if aircraft.bodies:
+            from ventorum.bodies.lattice import bind_bodies
+
+            bind_bodies(lattice, aircraft)
     ground = ground_plane_from_condition(lattice, condition, aircraft.moment_reference()) if condition.h is not None else None
     wd = wake_direction(condition, ground, getattr(settings, "wake_alignment", "freestream"))
     use_sym = getattr(settings, "use_symmetry", True)
+    if aircraft.bodies:
+        assemble = assemble_vlm if collocation == "vlm" else assemble_llt_linear
+        return assemble(lattice, condition, ground, use_sym, wd, aircraft.moment_reference())[0]
     if collocation == "vlm":
         A, _, _ = assemble_vlm(lattice, condition, ground, use_sym, wd)
     else:

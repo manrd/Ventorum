@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import functools
 import os
+from dataclasses import replace
 import numpy as np
 import matplotlib.pyplot as plt
 
@@ -56,6 +57,27 @@ def _styled(func):
     return wrapper
 
 
+def _slice_derivatives(
+    sweep: GroundEffectSweepResult,
+    alpha_idx: int | None = None,
+    phi_idx: int | None = None,
+) -> dict:
+    """Compute plot derivatives on the selected angle slice with all heights.
+
+    Keep the clearance and pivot heights [m] on the same slice. The
+    derivative calculation needs them for the pivot-height corrections.
+    """
+    a = slice(None) if alpha_idx is None else slice(alpha_idx, alpha_idx + 1)
+    p = slice(None) if phi_idx is None else slice(phi_idx, phi_idx + 1)
+    arrays = {}
+    for name in ("CL", "Cm", "Cl", "Cn", "CY", "h_min", "h_ref_grid"):
+        value = getattr(sweep, name)
+        if value is not None and value.ndim == 3:
+            arrays[name] = value[:, a, p]
+    selected = replace(sweep, alphas_deg=sweep.alphas_deg[a], phis_deg=sweep.phis_deg[p], **arrays)
+    return selected.compute_stability_derivatives()
+
+
 @_styled
 def plot_height_sweep(
     sweep_result: GroundEffectSweepResult,
@@ -83,6 +105,10 @@ def plot_height_sweep(
     -------
     plt.Figure
     """
+    from ventorum.utils.validation import _check_type
+
+    _check_type("sweep_result", sweep_result, GroundEffectSweepResult)
+
     if alpha_deg is None:
         a_idx = len(sweep_result.alphas_deg) // 2
         alpha_val = float(sweep_result.alphas_deg[a_idx])
@@ -163,6 +189,10 @@ def plot_roll_effect(
     dpi : int
         Resolution of the saved figure.
     """
+    from ventorum.utils.validation import _check_type
+
+    _check_type("sweep_result", sweep_result, GroundEffectSweepResult)
+
     if alpha_deg is None:
         a_idx = int(np.argmin(np.abs(sweep_result.alphas_deg - 4.0))) if len(sweep_result.alphas_deg) > 0 else 0
         alpha_val = float(sweep_result.alphas_deg[a_idx])
@@ -190,7 +220,7 @@ def plot_roll_effect(
     axs[0].grid(True)
 
     # Subplot 2: Roll stability derivative Cl_phi vs h/c
-    derivs = sweep_result.compute_stability_derivatives()
+    derivs = _slice_derivatives(sweep_result, alpha_idx=a_idx)
     if "Cl_phi_deg" in derivs:
         stiff = -np.asarray(derivs["Cl_phi_deg"], dtype=float)
         ok = np.isfinite(stiff) & (stiff > 0)
@@ -239,6 +269,10 @@ def plot_pitch_stability(
     dpi : int
         Resolution of the saved figure.
     """
+    from ventorum.utils.validation import _check_type
+
+    _check_type("sweep_result", sweep_result, GroundEffectSweepResult)
+
     p0_idx = int(np.argmin(np.abs(sweep_result.phis_deg - phi_deg)))
     alphas = sweep_result.alphas_deg
     h_over_c = sweep_result.heights / sweep_result.c_ref if sweep_result.c_ref > 0 else sweep_result.heights
@@ -259,7 +293,7 @@ def plot_pitch_stability(
     axs[0].grid(True)
 
     # 2. Pitch and height aerodynamic centres (aft of the reference point) vs h/c
-    derivs = sweep_result.compute_stability_derivatives()
+    derivs = _slice_derivatives(sweep_result, phi_idx=p0_idx)
     c = sweep_result.c_ref if sweep_result.c_ref > 0 else 1.0
     a_mid = len(alphas) // 2
     if "x_alpha" in derivs and "x_h" in derivs:
@@ -321,6 +355,10 @@ def plot_asymmetric_distributions(
     The curves show the main surface and its mirror copies (for example two
     mirrored half wings), so that the two halves of the span show.
     """
+    from ventorum.utils.validation import _check_type
+
+    _check_type("result_banked", result_banked, GroundEffectResult)
+
     b_half = result_banked.b_ref / 2.0
     sw_banked = _reference_distribution(result_banked)
     y_norm = sw_banked["y"] / b_half
@@ -410,6 +448,10 @@ def plot_ground_effect_matrix(
     ValueError
         If *metric* is not a valid name, or if the grid is smaller than 2 x 2.
     """
+    from ventorum.utils.validation import _check_type
+
+    _check_type("sweep_result", sweep_result, GroundEffectSweepResult)
+
     if metric not in MATRIX_METRICS:
         raise ValueError(f"metric={metric!r} is not valid. Use one of: {', '.join(MATRIX_METRICS)}.")
     n_h, n_a = len(sweep_result.heights), len(sweep_result.alphas_deg)
@@ -465,6 +507,10 @@ def plot_clearance_envelope(
         If the sweep has no bank strike limits (for example a sweep with
         ``compute_strike_limit=False``).
     """
+    from ventorum.utils.validation import _check_type
+
+    _check_type("sweep_result", sweep_result, GroundEffectSweepResult)
+
     h_over_c = sweep_result.heights / sweep_result.c_ref if sweep_result.c_ref > 0 else sweep_result.heights
     # Take middle alpha
     a_idx = len(sweep_result.alphas_deg) // 2

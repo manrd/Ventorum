@@ -57,7 +57,10 @@ def _rect(AR: float = 6.0, chord: float = 1.0, **kw) -> vt.Aircraft:
     return vt.Aircraft(surfaces=[vt.LiftingSurface(semi_span=0.5 * AR * chord, sections=secs, **kw)])
 
 
-def _settings(solver: str, n_panels: int = 40, n_chord: int | None = None) -> vt.SolverSettings:
+def _settings(solver: str, n_panels: int = 40, n_chord: int | None = None,
+              section_point: str | None = None) -> vt.SolverSettings:
+    if section_point is not None:
+        return vt.LLTSettings(solver_type=solver, n_panels=n_panels, n_chord=n_chord, section_point=section_point)
     return vt.SolverSettings(solver_type=solver, n_panels=n_panels, n_chord=n_chord)
 
 
@@ -76,7 +79,9 @@ def test_elliptic_wing_matches_lifting_line_closed_forms(a0_factor):
     AR, a0 = 8.0, a0_factor * 2.0 * np.pi
     mu = a0 / (np.pi * AR)
     fc = vt.FlightCondition(V_inf=20.0, alpha=np.radians(4.0))
-    res = vt.rate_derivatives(_elliptic(AR, a0), fc, _settings("linear"), axes="stability")
+    # The closed forms are the classical theory with quarter-chord points.
+    res = vt.rate_derivatives(_elliptic(AR, a0), fc, _settings("linear", section_point="quarter_chord"),
+                              axes="stability")
     d, CL = res.derivatives, res.base.totals.CL
     assert d["Cl_p"] == pytest.approx(-a0 * np.pi * AR / (8.0 * (np.pi * AR + 2.0 * a0)), rel=5e-3)
     assert d["Cl_r"] == pytest.approx(CL / 8.0 * (1.0 + (1.0 + mu) / (1.0 + 2.0 * mu)), rel=5e-3)
@@ -116,7 +121,8 @@ def test_linear_lifting_line_roll_derivatives_differ_from_closed_forms_by_order_
 
     def errors(solver, alpha_deg):
         fc = vt.FlightCondition(V_inf=20.0, alpha=np.radians(alpha_deg))
-        res = vt.rate_derivatives(_elliptic(AR, a0), fc, _settings(solver), axes="stability")
+        res = vt.rate_derivatives(_elliptic(AR, a0), fc, _settings(solver, section_point="quarter_chord"),
+                                  axes="stability")
         d, CL = res.derivatives, res.base.totals.CL
         clp = -a0 * np.pi * AR / (8.0 * (np.pi * AR + 2.0 * a0))
         cnp = -CL / 8.0 * (1.0 - mu) / (1.0 + 2.0 * mu)
@@ -252,7 +258,8 @@ def test_ground_effect_increases_roll_damping():
     st = _settings("vlm", 16, 4)
     clp = [vt.rate_derivatives(_rect(6.0), vt.FlightCondition(V_inf=20.0, alpha=np.radians(2.0), h=h), st)
            .derivatives["Cl_p"] for h in (None, 1.0, 0.3)]
-    assert clp[0] < 0.0 and abs(clp[1]) > abs(clp[0]) and abs(clp[2]) > abs(clp[1])
+    assert all(c < 0.0 for c in clp), f"roll damping must be negative at every height: {clp}"
+    assert abs(clp[1]) > abs(clp[0]) and abs(clp[2]) > abs(clp[1])
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

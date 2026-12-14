@@ -13,6 +13,7 @@ import numpy as np
 import torch
 
 from ventorum.ibl2d import equations as eq
+from ventorum.ibl2d import march as mr
 from ventorum.ibl2d.dual import variables
 
 RE = 1e6
@@ -99,6 +100,40 @@ def test_transition_jacobian():
                                 np.full(12, 5.0))
     w = r[3].val
     assert np.all((w > 0.0) & (w < 1.0)), w
+
+
+def test_transition_with_onset_inside_the_interval():
+    """Use the laminar prediction at the downstream speed even when the endpoint is turbulent."""
+    dx = np.full(3, 0.02)
+    nc = np.full(3, 0.5)
+    wf = np.array([2.0, 0.3, 2.0])
+    x = [np.full(3, value) for value in (4e-4, 2.54 * 4e-4, 0.43, 1.0, 4.5e-4, 9e-4, 0.06, 0.992,
+                                        5e-4, 8e-4, 0.05, 0.99)]
+    x[1][2] = 2.52 * x[0][2]
+    start = tuple(x[:4])
+    assert np.all(eq.laminar_terms(*variables(start), RE)["exc"].val < 0.0)
+    _, _, n2, ok, _ = mr.station_newton(eq.LAMINAR, start, x[7], dx, RE, start[:3])
+    assert ok.all() and n2[0] > nc[0] and n2[2] < nc[2]
+    expected = mr._march_fraction(np, start, n2, dx, RE, nc, wf)
+    rate = eq.laminar_terms(*variables(start), RE)["rtil"].val
+    expected[2] = 1.0 + (nc[2] - n2[2]) / (dx[2] * rate[2])
+
+    def residuals(v):
+        a, b, c = tuple(v[:4]), tuple(v[4:8]), tuple(v[8:])
+        return (*eq.transition_residuals(a, b, dx, RE, nc, wf),
+                *eq.post_transition_residuals(a, b, c, dx, dx, RE, nc, wf))
+
+    v = variables(x)
+    result = residuals(v)
+    assert 0.0 < result[3].val[0] < 1.0
+    assert result[3].val[1] == wf[1] and result[3].val[2] > 1.0
+    assert result[3].der[0, 7] != 0.0
+    a, b, c = tuple(v[:4]), tuple(v[4:8]), tuple(v[8:])
+    direct = (*eq.transition_residuals(a, b, dx, RE, None, expected),
+              *eq.post_transition_residuals(a, b, c, dx, dx, RE, None, expected))
+    for r, ref in zip(result, direct):
+        np.testing.assert_allclose(r.val, ref.val, rtol=1e-12, atol=1e-14)
+    _fd_check(residuals, x)
 
 
 def test_post_transition_jacobian_and_continuity():

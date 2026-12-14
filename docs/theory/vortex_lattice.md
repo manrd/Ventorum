@@ -20,19 +20,254 @@ Each surface has `n_panels` strips per semi-span. The strip edges come from a sp
 
 Over the whole span of a symmetric wing, `half-cosine` is the cosine distribution $y = \tfrac{b}{2}\cos\theta$ with uniform steps in $\theta$, and the control points are at the $\theta$ midpoints. With these control points the planar elliptic wing gives $e = 1$ with few panels (the quasi-vortex-lattice method of C. E. Lan 1974 uses a related semicircle rule in the chordwise direction; R. M. James 1972 explains the accuracy of the vortex lattice with such point placements). The `auto` rule selects `half-cosine` for planar wings and `cosine` for a symmetric surface with a dihedral kink or high sweep at the root (`ventorum.geometry.discretization.determine_optimal_spacing`). The lifting line always uses `half-cosine`. The `auto` rule measures the dihedral and the sweep of the quarter-chord line over the inner 10 % of the span. It selects `cosine` when the dihedral is above 5 deg or the sweep is above 15 deg (the arguments `dihedral_threshold_deg` and `sweep_threshold_deg`). A surface that is not symmetric gets `half-cosine`. The two limits and the 10 % band are code settings, not values from a source.
 
-A section where the planform has a kink or the airfoil changes is put on a strip edge, so that no strip averages across the break. This applies only to surfaces with 3 to 6 sections, only when there are at most a third as many breaks as panels (at least one break is always allowed), and only when each neighbour strip keeps at least a quarter of its width. Control-surface span limits move to the nearest free edge with the same quarter-width rule, also on surfaces with more sections. These limits are code settings, not values from a source. The two strips next to a moved edge then have their control points at the mean of their edges.
+A section where the planform has a kink or the airfoil changes gets priority for a strip edge. This applies to surfaces with 3 to 6 sections and at most a third as many breaks as panels (at least one break is always allowed). Move the nearest free edge only if both adjacent strips retain at least a quarter of their widths. Then apply the same rule to each control limit, also on surfaces with more sections. These limits are Ventorum settings. Without a chordwise control, the two strips next to a moved edge use the mean of their edges for the control station.
+
+### Trailing-edge nodes
+
+The VLM identifies the physical wake nodes before it projects the
+trailing edge onto the Trefftz plane. On one surface, use the relative
+node tolerance of the 3D panel method. The length scale is the largest
+coordinate range of the trailing edges. This includes the root of a
+mirrored wing. At a join the two grids can move independently. Ends
+on different surfaces in the same core group share a radius while
+each end lies within the other's strip core in three dimensions.
+This keeps the connection under small changes of incidence or position.
+The vortex positions stay on their respective edges. Wakes that only
+cross in projection keep separate nodes.
+
+Each end uses the [core of its node](vortex_kernels.md#vlm-wake-nodes-in-the-trefftz-plane).
+The shortest adjacent strip sets this core. The two signed terms then
+give the circulation jump of J. Katz and A. Plotkin (2001, chapters 8
+and 12). A ground image keeps the radius of its source and reverses
+the circulation. A symmetry fold reduces only the set of targets.
+The adjoint keeps the node connections fixed and differentiates the
+minimum width. At a tie to round-off it distributes the derivative
+equally among the shortest strips. A change of the shortest strip can
+give a kink. Check the mesh again if a perturbation opens a join.
+
+### Twist axis at the symmetry plane
+
+Each section turns about its quarter chord. Let $\tau$ [rad] be the
+sum of twist and incidence and $\Gamma$ [rad] the local dihedral. The
+root chord of a joined pair must stay on the plane $y=0$. Thus a
+symmetric surface, and each copy of a mirror pair (see
+`LiftingSurface.mirrored`) with its root on $y=0$, use the axis
+$(0,1,0)$ at the root. The root is on the plane if
+$|y_0| \le 10^{-9} b$, with $y_0$ [m] the root position and $b$ [m]
+the semi-span. A single surface, an offset surface and a vertical fin
+keep their local span axis. A surface with $\cos\Gamma \le 0$ does
+not use the blend below. If it is symmetric, only its root section
+turns about the y axis.
+
+The axis turns smoothly towards $(0,\cos\Gamma,\sin\Gamma)$ over
+a length $L$ [m] along the span. Let $s$ [m] be the length of the
+reference line in the y-z plane from the root. Use the following
+angle in place of $\Gamma$ in the rotation axis.
+
+$$
+t=\min(s/L,1),\qquad \gamma=\Gamma\,t^2(3-2t).
+$$
+
+The cubic has zero slope at both ends. Let
+$\mathbf e=(0,\cos\Gamma,\sin\Gamma)$ be the in-plane span direction.
+A point at chord fraction $\xi$ moves along $\mathbf e$ by
+$(\xi-1/4)c\sin\tau\sin(\gamma-\Gamma)$ [m]. This is zero outside the
+blend. The longest arm is $3c/4$ at the trailing edge. The maximum slope
+of the cubic is $3/2$. Thus, for constant root chord $c_0$ [m],
+twist plus incidence $\tau_0$ and dihedral $\Gamma_0$, the change
+of this displacement per metre of $s$ is at most
+$9 c_0 |\sin(\tau_0)\,\Gamma_0|/(8 L)$. The reference line advances
+one metre along $\mathbf e$ per metre of $s$. A sufficient lower bound
+for positive span along $\mathbf e$ on both edges is therefore
+
+$$
+L > L_{\min}=\tfrac98 c_0 |\sin(\tau_0)\,\Gamma_0|.
+$$
+
+Ventorum uses $L=2L_{\min}$ to keep at least half the width under
+this turn, as for the camber offset. This geometric rule is independent
+of the mesh. The length along the span, not its y projection, keeps
+the blend short on a steep surface. If $L=0$, only the root uses the
+root axis. With explicit section heights the first segment sets
+$\Gamma_0$. Taper, changes in twist or dihedral, and node
+displacements can also change the span. The lattice rejects a strip
+if either edge has nonpositive span along the in-plane direction of
+its reference line, or if the two span vectors in the y-z plane have
+a nonpositive dot product. Exclude the chordwise increments because
+they can be large and opposite near an elliptic tip.
+
+For an undeformed planar wing the standard VLM uses the span direction of
+the reference line in the y-z plane for the strip section. The chord
+direction $\mathbf c$ and the section normal $\mathbf c\times\mathbf e_y$
+give the section moment axis $\mathbf e_y$. The swept quarter-chord
+vector has a component along x. Using it to define the section would
+tilt the moment axis when the section has twist. The flow-tangency
+condition still uses the normal of the swept surface. The optional
+fixed control points keep the swept normal for the section feedback
+in the system matrix. In that mode the reported strip normal can
+still give a tilted moment axis. The 3D panel solver also uses the
+reference span direction for planar strip metadata. Its physical
+panels and their boundary normals stay on the surface.
+
+### Close sides at a turned root
+
+At a symmetric root with an acute opening, the distance from a point
+on one reference ray to the opposite ray is $s\sin(2|\Gamma_0|)$ [m].
+As the opening decreases, the opposite vortex sheet acts at a distance
+smaller than the local strip width. The root chord turns about y.
+The incidence then loads the fold even on nearly vertical sides.
+The near-field bound-vortex load at the apex can grow with each mesh
+refinement. The two edges can also cross the symmetry plane for
+one sign of the turn.
+
+For nonzero total root incidence the VLM refuses the joined root when
+the opening is acute and this separation is less than $s/2$. This
+geometric limit uses the half-width margin of the root blend. It is a
+Ventorum validity check. It gives no guarantee of convergence outside
+the limit. A single fin has no opposite sheet. Zero total root
+incidence does not turn the root chord.
+
+### Stations and angles at a sealed control edge
+
+For a chordwise control, keep the strip count and the indices of the root, tip and accepted edges. Let $t_i$ be the inverse spacing function at fixed index $i$. Between fixed indices $i$ and $j$, interpolate $t$ with a cubic Hermite polynomial in the index. The secant is $(t_j-t_i)/(j-i)$. At an interior knot with adjacent secants $a$ and $b$, use the slope $2ab/(a+b)$. At each end use the adjacent secant. Apply the spacing function to this polynomial at integer indices for the edges and at half indices for the control points. This spreads the shift over the nearby strips. If no edge moves, keep the original stations. Apply the cubic only on a surface with a control limit that is not at the root or the tip. A control from the root to the tip has no side join, so its surface keeps the stations of a surface without controls. A neutral control uses the same mesh as a deflected control.
+
+The side join changes the angle linearly between adjacent commands. The edge nodes keep their local angles. This keeps the two legs on a shared edge together and attaches the wake to the turned trailing edge. Let $g_j(\eta)$ be the signed fraction of command $\delta_j$ [rad] in the join. A bend in the join can lie inside a strip. Interpolation between the two edge angles then gives an error in the integrated turn. Use the following angle for the control point and its boundary normal on strip $s$.
+
+$$
+w_{sj} = \frac{\int_s c(\eta)\,r(\eta)\,g_j(\eta)\,d\eta}{\int_s c(\eta)\,r(\eta)\,d\eta},
+\qquad \bar{\delta}_s = \sum_j w_{sj}\delta_j .
+$$
+
+Use the reference chord $c$ [m] before node displacements. The length of the reference line per unit span parameter is $r$ [m]. Split the integral at section stations and join limits. On each part the chord and gain are linear and $r$ is constant. Evaluate the gain at the area centroid and weight it by the area times $r$. On a strip with one part, $r$ cancels. This integrates their product exactly.
+
+In the steady lattice, interpolate the two edge hinge fractions at the
+control station. Turn the control point and its normal together if the
+point lies aft of that hinge. This applies also when the hinge crosses
+the panel. Each bound endpoint, leg bend and leg force normal uses the
+hinge of its own edge. Both strips at a common edge thus use the same
+hinge even when their control hinges differ. A control point aft of the
+hinge is on the flap, so it uses the flap normal also when its panel
+starts ahead of the hinge (for example with a large CLAF).
+
+The control point can depart from the surface interpolated between the edge nodes. The adjoint uses $w_{sj}$ for both turns and the local gains for edge motion. It adds the gains for controls with the same name. The planform derivative follows the cubic at fixed index assignments. The existing restriction on planform derivatives with deflected controls still applies.
+
+The time march and the harmonic solver use the same weights. The reference planform and join limits stay fixed during a command. Thus the mean rate is $\dot{\bar{\delta}}_s = \sum_j w_{sj}\dot{\delta}_j$ [rad/s]. For an absolute command, subtract the weighted built angle of each commanded control. For an increment, apply the weighted increment directly. Controls with one name can have different built angles. Add their signed contributions before the subtraction.
+
+Interpolate the hinge point $H_f$ [m] and the unit axis $\hat a_f$ at the geometric span fraction of the control point. Normalize the interpolated axis. At the moving point $P$ [m], the flap velocity is $\dot{\bar{\delta}}_s\,\hat a_f \times (P-H_f)$ [m/s]. For a unit harmonic command, the normal derivative is $w_{sj}\,\hat a_f \times n$ [1/rad] on the panels whose normals turn. The edge nodes and wake attachment still use their own gains. The adjoint checks the limiting hinge of a neutral control also when only the mean turns about a different hinge.
+
+For a small control derivative, subtraction in the production solve can hide the slope. If the first central differences do not resolve a nonzero slope in float64, the checker can use another level of [Richardson and Gaunt's extrapolation](https://doi.org/10.1098/rsta.1927.0008). Let $R(h)$ be the fourth-order estimate at angular step $h$ [rad]. The combination $(16R(h/2)-R(h))/15$ cancels its fourth-order term. The checker includes the correction magnitude, round-off and agreement with a neighbouring step in the error bound. The comparison limits stay the same.
+
+If the spanwise width guard prevents an edge move, a control can cover
+part of a strip. The chord grid includes each control hinge on that
+strip. For the hinge moment $H$ [N m], assume a constant bound moment
+per unit span. Multiply the moment, flap area and area-weighted flap
+chord sums by the same covered fraction. The control station still
+determines strip ownership for the geometry.
+
+M. R. Mendenhall and S. B. Spangler [align wing and flap columns](https://ntrs.nasa.gov/citations/19780022107) (NASA CR-3004). M. Drela and H. Youngren describe smooth spacing and control gains in the [AVL User Primer](https://web.mit.edu/drela/Public/web/avl/avl_doc.txt). A. V. Gomez discusses smoothing a control junction in [NASA CR-128588, section 2.7](https://ntrs.nasa.gov/citations/19750011106). D. E. Lehrian compares integrated loads on partial-span controls in [ARC R&M 3182, section 5](https://reports.aerade.cranfield.ac.uk/handle/1826.2/3750). The cubic and strip mean are Ventorum choices. The sealed sheet cannot represent the separate vortices at an exposed flap end measured by F. V. Hutcheson, D. J. Stead and D. M. Bremner in [NASA TM-2004-213240](https://ntrs.nasa.gov/citations/20040152074).
 
 With `SolverSettings.proportional_panels`, each surface without its own `n_panels` gets a panel count from its semi-span (`compute_surface_n_panels`): `n_panels` times the square root of the ratio of its semi-span to the semi-span of the reference surface (the ratio at least 0.01). A surface smaller than the reference surface gets at most `2 n_panels` times that ratio (in proportion to the semi-span), so its strips are not narrower than half the strips of the reference surface. The result is at least `min_panels` (8) and at most `max(500, 2 n_panels)`. These rules are code settings, not values from a source. A surface with `mirror_y=True` is the mirror image (y to -y) of its definition; it is a separate surface, not a symmetric one.
 
 ### Chordwise panels
 
-Each strip has `n_chord` panels, uniform or cosine-spaced in the chord. Out of ground effect the default is `ventorum.solvers.lattice_base.DEFAULT_N_CHORD`. In ground effect a panel should not be longer than the smallest gap $h_\text{min}$ [m] to the ground, so the default is
+Each strip has `n_chord` panels, uniform or cosine-spaced in the chord. In free air the automatic count is `DEFAULT_N_CHORD` (4) for a lattice without mean lines or controls. If any surface has a shape at every section or a control at any deflection, the minimum is `CONTROL_MIN_AUTO_N_CHORD` (16). The finer mesh resolves the camber moment and the flap load. An explicit count takes precedence. In ground effect a panel should not be longer than the smallest gap $h_\text{min}$ [m] to the ground, so the default is
 
 ```{math}
 n_\text{chord} = \left\lceil \frac{c_\text{max}}{h_\text{min}} \right\rceil,
 ```
 
-kept between `DEFAULT_N_CHORD` and `MAX_AUTO_N_CHORD` ($c_\text{max}$ [m] is the largest strip chord).
+kept between the applicable free-air minimum and `MAX_AUTO_N_CHORD` ($c_\text{max}$ [m] is the largest strip chord).
+
+A flap needs a fixed chord station. H. Glauert (1927) places the
+change of slope at the hinge. J. Katz and A. Plotkin (2001) impose
+the boundary condition at a point on each panel. A panel that spans
+the hinge can sample the slope on the wrong side for the flap load.
+Ventorum uses the following mesh rule for two or more chordwise panels.
+
+Start with the requested uniform or cosine fractions $x_i$. Keep the
+leading and trailing edges fixed. Assign each hinge an interior index,
+starting with the hinge closest to an original interior edge. Use the
+nearest free index that leaves at least one panel between each pair of
+successive fixed stations. For uniform spacing and a single hinge $h$,
+this gives the nearest integer to $n_\text{chord} h$ panels in front,
+with at least one panel on each side.
+
+On a cosine grid with a single hinge, give the panel that spans the
+hinge to the flap when there is room. Use its forward edge as the
+index. The cosine grid can have wide panels near the hinge and very
+short panels near the trailing edge. This choice retains all the
+panels that sample any part of the flap. The scaling below keeps the
+clustering at the leading and trailing edges.
+
+For consecutive assigned indices $a,b$ with target fractions $u,v$,
+use
+
+$$
+\xi_i = u + (v-u)\frac{x_i-x_a}{x_b-x_a},\qquad a\le i\le b.
+$$
+
+Set the endpoints to the specified fractions exactly. This scaling
+preserves the panel length ratios inside each interval. It distributes
+the displacement over the interval and keeps the panel count. The rule
+is a Ventorum mesh choice. An aligned hinge keeps the original grid
+to round-off. A strip with no flap or join keeps the original grid.
+
+For a single hinge next to a clean strip, use the nearest interior
+node for either spacing. Fix its two neighbours. Apply this local fit to
+the entire flap and its joins. Keep this rule for a part-span control
+even when its joins cover all clean strips of a coarse span mesh.
+Only the two panels next to the hinge
+change length. This keeps the other bound points coincident at the
+clean edge and limits the changes to the common leg chain. The nearest
+interior node always has the hinge between its neighbours.
+
+A set of contiguous flap strips meets another grid when it ends at a
+clean strip, when its controls do not cover the full span, or when its
+surface has a joint with another surface (an end section of one surface
+on a section of the other, within 1 % of the end chord). If such a set
+has more than one hinge station, fit each strip on its own. A strip
+with one hinge moves one node, as above. The legs at each strip edge
+then share their nodes with the legs of the neighbour strip. A common
+grid through such a set moves all rows. On a cambered section the legs
+at its edge then do not coincide, and the leg forces do not converge
+with the spanwise mesh.
+
+Otherwise use one set of fixed stations for contiguous flap strips when possible.
+Include the hinges of the controls, their side joins and the stored
+stations of the section shapes. When the grid needs a change, also
+include the fixed edge hinges of the transition seal if they fit.
+If the aft hinge then leaves only one panel on its flap, keep this
+panel length on the flap and on the neighbouring strip of the seal.
+The last panel length sets the wake closure offset of a vortex ring.
+To limit the effect on the other control, return the last interior
+row to its original station where that station lies aft of the
+previous row. Use the weight $t^2(3-2t)$, where $t$ is the distance
+in span fraction from the nearest fixed join strip centre divided by
+the greatest such distance in this group of free strips. This gives
+zero slope at both ends. Keep all required physical hinges fixed.
+
+If the common grid cannot hold the physical hinges, or two of its
+stations are too close (see below), use the stations of each strip
+separately. A strip needs one interior edge per distinct physical
+hinge. A smaller count gives `InputError`. If the extra seal station
+does not fit, the lattice gives a warning and retains the local hinge
+for rotation. A seal station closer than `HINGE_MIN_SPACING_FRACTION`
+(0.25) times the base panel length to a hinge is not fitted.
+
+Two hinge rows on one strip must be at least `HINGE_MIN_SPACING_FRACTION`
+(0.25) times the local base panel length apart. A closer pair gives
+`InputError`. The message names both controls (or the control and the
+section hinge) and gives the smallest `n_chord` that resolves them. The
+lattice does not change the requested mesh. The lattice warns when a
+fitted panel is shorter than `FITTED_PANEL_MIN_FRACTION` (0.25) times
+its base length, or when one panel row changes its length by more than
+`FITTED_SPAN_RATIO_MAX` (4) between adjacent strips. In ground effect
+the solver warns when the longest fitted panel exceeds
+`FITTED_GROUND_PANEL_MAX` (1.25) times the longest base panel, because
+the ground clearance count uses the base grid. These four limits are
+Ventorum mesh settings with no published source. The [control model](control_surfaces.md)
+defines the seal. The unsteady control rig and the adjoint use the
+exact fractions of the steady lattice.
 
 ### Control point and section lift slope
 
@@ -47,9 +282,108 @@ with CLAF limited to a fixed interval. For $\text{CLAF} = 1$ this is the three-q
 
 Derivation of the shift: consider one panel of chord $c$ in two-dimensional flow, with a point vortex $\Gamma$ at the quarter chord and the control point a distance $d$ behind it. Flow tangency for a flat plate at the angle $\alpha$ gives $\Gamma/(2\pi d) = V_\infty \alpha$. The lift coefficient is $C_l = 2\Gamma/(V_\infty c) = 4\pi (d/c)\, \alpha$. For $C_l = a_0 \alpha$ the distance must be $d = \tfrac{c}{2}\,\frac{a_0}{2\pi}$, which is the shift above. Ventorum applies the same shift to every chordwise panel. With one chordwise panel the derivation is exact in two-dimensional flow; with several panels it is a model choice.
 
+The shift also changes where each panel samples the mean-line slope and how it loads a flap. With several chordwise panels it can change the zero-lift angle, the flap effectiveness and the aerodynamic centre. On a parabolic mean line the lift due to camber can vary approximately with the square of CLAF. A large shift can put the last control point aft of the trailing edge. The VLM adds a trust note if a strip has $|\text{CLAF} - 1| > 0.05$ on a surface with a mean line or a chordwise control. This is an advisory threshold. It does not change the control point or the score.
+
+### Fixed control points and a specified section slope
+
+Use this option for attached flow on a multi-row lattice. For example, pass these settings to `analyze`, `analyze_sweep` or `check_gradients`.
+
+```python
+from ventorum.solvers.vlm_settings import VLMSettings
+
+settings = VLMSettings(solver_type="vlm", n_chord=8, fixed_control_points=True)
+```
+
+The default is the shift described above. A one-row lattice and the lifting lines retain their original collocation rules. The agent settings object accepts the same boolean key. Build a new lattice when you change the option.
+
+With fixed points, the vortex stays at one quarter and the control point stays at three quarters of each panel. The mean-line tangent and the flap turn use those points. Retain the actual section data, including the lift slope $a_0$ [1/rad]. Do not apply the position limits on CLAF to the slope.
+
+#### Calibrate a strip
+
+Use the change in incidence of [Gallay and Laurendeau (2015), equations 22 and 23](https://doi.org/10.2514/1.J053530). [Proulx-Cabana, Nguyen, Prothin, Michon and Laurendeau (2022), section 2.7](https://www.mdpi.com/2311-5521/7/2/81) apply the angle method on a multi-row lattice. The section tangent and linear elimination below are specific to Ventorum.
+
+Take the isolated free-air section at zero chord incidence. Use the **current** camber and flap shape. For each bound segment interpolate its endpoints at the span fraction of the control point. Project the result, the control point and the actual boundary normal into the clean strip chord and normal directions. Let $(d_x,d_z)$ [m] be the control point minus the vortex point, and $(n_x,n_z)$ the projected boundary normal. For unit onset speed the discrete vortex of Coulliette and Plotkin (1996, section 3.2) gives
+
+```{math}
+(A_2)_{ij}=\frac{n_{x,i}d_{z,ij}-n_{z,i}d_{x,ij}}
+                     {2\pi(d_{x,ij}^2+d_{z,ij}^2)},\qquad
+A_2 u=-n_z,\qquad a_*=\frac{2}{c}\sum_j u_j .
+```
+
+Here $u$ [m/rad] is the change of circulation per unit speed and angle. Use the clean strip chord $c$ [m] of the loads for both lift coefficients. The section has no core, legs or images. The slope $a_*$ [1/rad] is $2\pi$ for a planar plate of constant chord. It can change with camber, a flap turn or the projection of a tapered strip. The section solve must be nonsingular. Both slopes must be finite and positive.
+
+#### Eliminate the incidence change
+
+Let $\ell$ be the strip circulation lift coefficient. Use the same zero-lift angle $\alpha_z$ [rad] on both sides of the linear section law. The extra incidence $\delta$ [rad] to carry that load satisfies
+
+```{math}
+\alpha_z+\ell/a_*+\delta=\alpha_z+\ell/a_0,\qquad
+\delta=k\ell,\qquad k=1/a_0-1/a_* .
+```
+
+A positive $\delta$ reduces incidence. Freeze its direction at zero chord incidence. Let $V$ [m/s] be the reference speed. In strip $s$, let $L$ sum the panel circulations with weight $2/(V c_s)$. Let $B_{is}=V n_{z,i}$ on that strip and zero elsewhere. Write $K=\operatorname{diag}(k_s)$. With the physical boundary equation $A\Gamma=b$ below, the new equation is
+
+```{math}
+A\Gamma=b+B\delta,\qquad \delta=KL\Gamma,\qquad
+H\Gamma=b,\qquad H=A-BKL .
+```
+
+Thus each entry of row $i$ in its own strip block gets the same addition $-2n_{z,i}k_s/c_s$ [1/m]. The speed cancels. One linear wing solve includes all interactions. Folding a mirror changes the physical influence. Apply the strip block only once. The cache holds the geometry and the section terms separately from wake influences. The condition estimate, when requested, is for $H$.
+
+For the isolated section let $g_0=u\alpha+v$ be the uncorrected circulation divided by speed. Let $l(g)=2\sum g_j/c$. Substitution gives
+
+```{math}
+g=g_0-u k\ell,\qquad
+\ell=\frac{l(g_0)}{1+a_* k}=\frac{a_0}{a_*}l(g_0),\qquad
+g=v-\frac{u}{a_*}l(v)+\frac{u}{a_*}\ell .
+```
+
+The zero and its change with flap deflection are unchanged. So are the linearized moment at zero lift and the centre of incremental lift. The absolute lift increment of a flap can change. For a clean flat section, the thin-airfoil check of [Glauert (1927), equations 5 to 12](https://reports.aerade.cranfield.ac.uk/handle/1826.2/1412) gives $\alpha_z=-2m$ and $c_{m,c/4}=-\pi m$ for the parabolic camber $z/c=4m\xi(1-\xi)$. At a flap hinge $\xi_h=(1-\cos\theta_h)/2$ the angular effectiveness is $1-(\theta_h-\sin\theta_h)/\pi$. A finite mesh retains its discretization error.
+
+These invariants apply to the isolated linear section. With a trigonometric onset, the shape load has a factor $\cos\alpha$. Strips can carry load at zero total wing lift. Compute all forces, moments and Trefftz drag with the solved circulation and the physical flow. The existing profile lookup still uses the polar zero and the strip lift from the loads. A geometric mean line still replaces the added polar moment. The calibration is incompressible. With a Mach number, the solver uses the Prandtl-Glauert stretched lattice, which is an incompressible problem on the stretched geometry. Thus the calibration uses the stretched section: the stretched points and chord, the effective boundary normals and the stretched surface normal $(\beta n_x, n_y, n_z)$ in free-stream axes, normalized. The incidence residual stays physical, $n\cdot n_s$, because the right-hand side is physical. The target is the incompressible $a_0$ and the chord is the stretched chord. The physical section slope is then $a_0/\beta$, as with the shift. The method does not establish the accuracy of predictions with compressibility effects beyond this linear rule, large rates or separated flow.
+
+#### Ground images and singular feedback
+
+Retain the free-air calibration. The opposite images enter $A$ and the loads. In a scalar mode with uncorrected ground slope $a_g$, the corrected slope is $1/(1/a_g+k)$. An increase of $a_0$ can make the denominator vanish and then reverse its sign. A small residual can occur on either side of this pole.
+
+Write the signed update as $US=-BKL$, where $S$ sums the strengths in each strip. The determinant ratio along the path $A+tUS$ is $\det(I+tSA^{-1}U)$. The ground check solves $AX=U$ and tests the eigenvalues of $SX$. A real eigenvalue at or below $-1$ means a singularity for $0<t\leq1$. The test includes numerical uncertainty at the endpoint on the scale of the matrix precision. The CPU checks the even and odd systems for a folded lattice. The GPU checks the full system. A crossing raises `ValidityError`, even at zero load. The test costs extra solves in ground effect.
+
+Before the pole, the feedback amplifies a strip mode by $1/|1+\mu|$. Let the margin $m$ be the smallest $|1+\mu|$ over all eigenvalues $\mu$. The result stores it in `details["section_feedback_margin"]`. The rule is:
+
+- $m<0.1$ (an amplification above 10): the solve raises `ValidityError`, as for a crossing.
+- $0.1\leq m<0.5$ (an amplification from 2 to 10): the solve continues. The trust score gets the warning and the cap penalty `section_slope_feedback` (0.35, the size of the post-stall branch penalty). The result is then at most MODERATE.
+- $m\geq0.5$: no warning.
+
+These limits are not calibrated. They mark where the result changes much with $a_0$ and the clearance. For example, `tests/test_vlm_section_slope.py` checks a rectangular wing of aspect ratio 8 at $h/c=0.05$: it gets the warning for $a_0/(2\pi)=1.2$, the refusal for 1.3, and no warning for a ratio at or below 1. The ring solvers apply the same refusal limit. The margin gives no validated clearance limit and no bound on the gradient near a pole.
+
+#### Derivatives and other solvers
+
+For a result $F$ and parameter $p$, solve $H^T\lambda=F_\Gamma^T$. Then $dF/dp=F_p+\lambda^T(b_p-H_p\Gamma)$, with the sign convention of the [discrete adjoint](https://doi.org/10.2514/1.J052184) of Martins and Hwang (2013). Differentiate the projections, the section solve and the strip block. In particular, $A_2 u_p=-n_{z,p}-A_{2,p}u$ and $k_p=-a_{0,p}/a_0^2+a_{*,p}/a_*^2$. Keep these terms even when $k=0$. A change in ground height alone leaves the calibration fixed.
+
+The viscous coupling uses the raw fixed lattice. Its own angle correction, section reference and polar offsets supply the lift law. A second linear correction would count the slope twice. In the time march and the harmonic solver, ring strengths are cumulative along the chord. The last ring carries the strip sum. Add the strip term to its column. Recompute the section tangent when the flap turns and include its variation in the harmonic forcing. The pole check on the real systems does not test the stability of a time history.
+
 ### Camber
 
-When all defining sections give `WingSection.shape` and the vortex lattice has more than one chordwise panel, it uses the section mean lines. The shape is normalized to the chord from the leading edge to the trailing-edge midpoint. The mean-line height $z_c(\xi)$ [chord units] is the mean of the two surface ordinates at the same chord fraction. Heights at a fixed chord fraction are interpolated linearly between the defining spanwise sections.
+The lattice checks each supplied `WingSection.shape` with `AirfoilShape.validate()`. A point array must give both surfaces in Selig order with an interior leading edge. The lattice cache uses the coordinates and the stored reference geometry.
+
+When all defining sections give `WingSection.shape` and the vortex lattice has more than one chordwise panel, it uses the section mean lines. The lattice translates the reference leading edge to the origin and divides the coordinates by the reference chord (`AirfoilShape.to_unit_chord()`). It keeps the section angle. A flap made with `with_flap` keeps the clean reference chord (H. Glauert, 1927). Without a stored reference, `reference_geometry()` derives the origin and length from the points.
+
+The lattice maps each side that ends short of the last panel edge separately. For a plain flap it keeps the forward part and the hinge station fixed. If the hinge is at $h$ and the side ends at $e < 1$ in reference chord units, the panel station $\xi > h$ samples the outline at $h + (\xi - h)(e - h)/(1 - h)$. This preserves the flap drop without a flat extension. A side that reaches the panel edge keeps its original coordinates.
+
+A shape made with `with_flap` stores `SectionReference.hinge_x_c` as a
+fraction of the clean chord. The lattice fits that station even when
+neither side needs a chord map. The interpolation of two section
+splines at fixed chord fraction can contain the slope changes of both
+sections. The grid therefore includes both stored stations if they
+differ. The short-side map can still use the nearby outline corner.
+
+Without a stored hinge, the lattice uses the trailing-edge drop from the clean reference to identify the compressed side. It looks for the largest inward turn on that side. The turn must decrease when the corner is omitted from the angle calculation. For a point file the lattice measures the drop from the chord axis. It accepts only a turn larger than the inclination of the whole chord. These checks help distinguish the hinge from smooth camber. The cut can put the corner just ahead of the hinge. The first station at or after the corner on the stretched side gives the start of the flap arc.
+
+This estimate assumes a single plain flap with the corner retained, as in the default `with_flap` construction. Without an identifiable corner the lattice keeps the samples before a short end and maps the remaining interval. A tilted outline with no stored reference, no corner and both ends short keeps its projected chord map from the leading edge. Check the mean line if the outline has other corners or if smoothing removed the hinge.
+
+The lattice takes the mean of the two surface ordinates at one set of stations. It keeps a shared input grid. If the grids differ, it interpolates both sides linearly at cosine stations. The number of intervals is half the outline point count, rounded down. The lattice keeps both ends and merges stations within $10^{-6}$ chord.
+
+A cubic spline gives the height $z_c(\xi)$ [chord units]. Its derivative gives the slope. On a resampled grid with at least five stations, the first interval has its own cubic. The next two intervals share a cubic. This keeps a steep first secant at the nose from changing the slopes farther aft. The value and the first two derivatives remain continuous. Outside the chord the height stays at the end value and the slope is zero. Heights at a fixed chord fraction are interpolated linearly between the defining spanwise sections.
 
 The bound-vortex endpoints and the control points move from their chord-plane positions to
 
@@ -71,7 +405,15 @@ L = K\,\theta_h \max_\xi |c\, z_c|,
 b(t) = 3t^2 - 2t^3 \ (0 \le t \le 1),
 ```
 
-with $\theta_h$ the half fold angle, $d$ the span distance from the fold in the y-z plane, and $\max_\xi |c z_c|$ the largest mean-line height at the fold (of all the joined surfaces at a junction). The turn is a spherical interpolation between the bisector and the side direction. Where the next fold of the surface is nearer than $2L$, the length on that side is half the distance between the folds, and the lattice gets a warning if that is shorter than $1.5L/K$. $K$ is `CAMBER_FOLD_BLEND_FACTOR` = 3, a code setting with no published source. The length depends only on the geometry, not on the mesh.
+Here $\theta_h$ is the half fold angle and $d$ is the span distance from
+the fold in the y-z plane. Use the largest absolute height of the common
+mean line at the fold. For two different end profiles, use the smaller
+profile as described below. The turn is a spherical interpolation between
+the bisector and the side direction. Where the next fold on the surface
+is nearer than $2L$, limit the length on that side to half the distance
+between folds. A length below $1.5L/K$ gives a warning. $K$ is
+`CAMBER_FOLD_BLEND_FACTOR` = 3, a Ventorum setting. The length depends on the
+geometry and is independent of the strip count.
 
 The blend keeps every strip from turning over at every mesh. With $b' \le 1.5$, the offset direction turns at most at the rate $1.5\,\theta_h/L$, so the width of a strip at a chord station changes by at most $|c z_c| \cdot 1.5\,\theta_h / L \le 1.5/K$ of its reference width (plus the small terms of the change of chord and camber inside the blend). With $K = 3$ a strip keeps at least half its width. The earlier lattice took the bisector at the fold node and the side normal at the next node; the strip at the fold was then narrower by about $c z_c \sin\theta_h$ at each chord station and turned over when its width was smaller. `tests/test_camber_line_mesh.py` checks the strip widths down to root strips of $10^{-3}$ chord and fold angles up to 178 deg. For a typical dihedral the blend is short (a few hundredths of the chord), so a mesh with wider strips has only the fold node in it.
 
@@ -85,15 +427,65 @@ The normal of a panel follows the mean-line tangent at its control point, with t
 
 The spanwise change of the offset (taper, a change of section, the fold blend) does not enter $\hat{\mathbf n}_{bc}$.
 
-The slope is the exact slope of the piecewise linear section mean line between its knots. The panel count, chordwise spacing and CLAF collocation rule do not change. The chordwise legs follow the mean surface: the legs of a panel run from its bound points through the bound points of the panels aft of it on the same strip edge to the trailing edge, with one node on the mean surface between each two bound points, and one node between the last bound point and the trailing edge (see [Vortex kernels](vortex_kernels.md)). A straight leg from a bound point on the curved mean line to the trailing edge would leave the mean surface and pass close to the control points of narrow strips. The node of the last panel is half a panel length aft of its bound point: the middle chord fraction to the bound point that a next panel of the same length would have, which is the chord fraction of its control point when CLAF = 1. Without it the legs of the last panel ran straight to the trailing edge, off the curved mean line at its control point by the sagitta of the mean line over the panel. On a tip strip narrower than that offset, the influence of the own legs at the control point collapsed and the circulation of the panel grew with the spanwise count. `tests/test_camber_line_mesh.py` checks the convergence of CL and Cm up to 128 spanwise panels (NACA 4412 and 6409 sections, dihedral 0, 5 and 10 deg, cosine and default spacing) and the side force in sideslip. Flap panels retain the normal rotation about the hinge axis.
+The normal uses the spline slope at the actual control point. The chordwise legs follow the mean surface: the legs of a panel run from its bound points through the bound points of the panels aft of it on the same strip edge to the trailing edge, with one node on the mean surface between each two bound points, and one node between the last bound point and the trailing edge (see [Vortex kernels](vortex_kernels.md)). A straight leg from a bound point on the curved mean line to the trailing edge would leave the mean surface and pass close to the control points of narrow strips. The node of the last panel is half a panel length aft of its bound point: the middle chord fraction to the bound point that a next panel of the same length would have, which is the chord fraction of its control point when CLAF = 1. Without it the legs of the last panel ran straight to the trailing edge, off the curved mean line at its control point by the sagitta of the mean line over the panel. On a tip strip narrower than that offset, the influence of the own legs at the control point collapsed and the circulation of the panel grew with the spanwise count. `tests/test_camber_line_mesh.py` checks the convergence of CL and Cm up to 128 spanwise panels (NACA 4412 and 6409 sections, dihedral 0, 5 and 10 deg, cosine and default spacing) and the side force in sideslip. Flap panels retain the normal rotation about the hinge axis.
 
-The forces on a geometric mean surface already produce its camber moment. The CPU and GPU therefore exclude the section polar moment on these strips. A shape and a polar can still give different zero-lift angles. A difference greater than 0.5 deg gives one warning per defining section; the shape sets the inviscid boundary condition.
+The forces on a geometric mean surface already produce its camber moment. The CPU and GPU therefore exclude the section polar moment on these strips. A shape and a polar can still give different zero-lift angles. For this check the lattice integrates the spline slope on each knot interval with Gauss-Legendre quadrature. It uses the thin-airfoil relation of Katz and Plotkin (2001),
+
+```{math}
+\alpha_{L0} = \frac{1}{\pi}\int_0^\pi z'_c((1-\cos\theta)/2)(1-\cos\theta)\,d\theta.
+```
+
+A difference greater than 0.5 deg gives one warning per defining section. The shape sets the inviscid boundary condition. The zero-lift angle depends much less on the section point count when the lattice keeps the section angle. Sampling still affects the surface ordinates. The vertical mean can also differ from the analytic NACA mean line because NACA applies the thickness normal to that line (Abbott and von Doenhoff, 1959, sections 6.4 and 6.5).
 
 A surface with a missing section shape retains the zero-lift-line approximation over the whole surface. Its boundary-condition normal is the geometric normal of the strip turned nose up by $-\alpha_{L0}$ about the spanwise axis in the y-z plane. Its section pitching moment is still added. A mix of supplied and missing shapes adds a result note in free air and in ground effect. Lifting-line collocation and a vortex lattice with one chordwise panel retain this model, including their section-mode controls.
 
-At a joined edge, each distinct incident edge contributes its camber offset to one arithmetic mean. Vortex endpoints and the hinge line use that shared offset. A difference above the lower geometric join tolerance adds a warning. The mean changes the offset only; the chord reference points keep the existing join rule. Node displacements change the chord length and the local frame before the offset is applied. The control-point offset uses the chord at its span station.
+At a joined edge, each distinct incident edge contributes its camber offset to one arithmetic mean. Vortex endpoints and the hinge line use that shared offset. For equal end profiles the offsets are equal. For different end profiles, the blend below first makes the end offsets equal, so the mean is the offset of the smaller profile. A difference above the lower geometric join tolerance adds a warning. The chord reference points keep the existing join rule. Node displacements change the chord length and the local frame before the offset is applied. The control-point offset uses the chord at its span station.
 
-Mean-line camber offsets carry through the adjoint gradient chains (`nodes`, `planform`, `controls`) just like geometric flaps. The section pitching moment $C_{m0}$ is dropped on cambered strips because the camber line carries it. Surfaces where all sections have a shape given refuse the `sections` input with `GradientScopeError` until section shapes admit shape derivatives. Node and planform gradients remain available for the turned-normal fallback and for one-panel lattices. Their checks compare with differences of production results.
+**Different mean lines at a joint.** Consider a cambered wing and a
+winglet with less camber. An average at the joint alone leaves a step from the shared
+vortex to each surface. The strip widths decrease with refinement, but
+the step remains. The chordwise legs can then pass on the same side of
+a control point. A straight leg on the flat side can also depart from
+the curved leg on the wing. This changes the normal influence and can
+give oscillating strip loads even at zero sideslip.
+
+Compare the two physical end profiles before the tip correction.
+A missing mean line counts as flat. Let $z_1$ be the profile with the
+larger absolute peak and $z_2$ the other profile, both in chord units.
+Evaluate the difference on the union of the two sets of chord stations.
+Use the end chord $c$ [m] on the first side.
+
+$$
+\Delta H = c\max_\xi |z_1(\xi)-z_2(\xi)|.
+$$
+
+For $\Delta H=0$ keep the original lattice. Otherwise measure $d$ [m]
+from the joint along the quarter-chord line in the y-z plane. On the
+first side replace the local height $z(d,\xi)$ in chord units by
+
+$$
+z_{\rm lat}(d,\xi) = b(t)z(d,\xi) + [1-b(t)]z_2(\xi),
+\qquad t=\min\left(1,\frac{d}{K\Delta H}\right).
+$$
+
+The same cubic applies at zero dihedral. Its contribution to the height
+gradient for a constant section is at most $1.5/K$. A flat second side
+puts the shared row on the chord. The offset then needs no turn at the
+fold. An interior edge within the join tolerance keeps its local excess
+height. Apply the blend to vortex endpoints, leg nodes, hinge points and
+control points. Keep the full section slope for tangency and the physical
+mean line for clearance. The adjoint differentiates the span distances,
+the end chord and the offsets of both profiles.
+
+[W. H. Mason, *Applied Computational Aerodynamics* (1998), section 6.7,
+equations 6-91 to 6-97](https://archive.aoe.vt.edu/mason/Mason_f/CAtxtChap6.pdf#page=27)
+gives the general normal condition and the chord-plane approximation
+with the camber slope. The choice of joint and the local transition
+are Ventorum approximations. Check the lateral loads on successive
+meshes. Near the ground the height approximation also changes the
+induced velocity from the image.
+
+Mean-line camber offsets carry through the adjoint gradient chains (`nodes`, `planform`, `controls`) just like geometric flaps. A flat mean line also sets the boundary condition and replaces the polar pitching moment. The planform derivatives of lift and moment with respect to the polar zero-lift angle are then zero. Surfaces where all sections have a shape given refuse the `sections` input with `GradientScopeError` until section shapes admit shape derivatives. Node and planform gradients remain available for the turned-normal fallback and for one-panel lattices. Their checks compare with differences of production results.
 
 The mean-surface and lumped-vortex models follow J. Katz and A. Plotkin (2001). C. Coulliette and A. Plotkin (1996) apply discrete vortices on a real camber line in ground effect. The mean-plane approximation has additional limits near the ground (S. E. Widnall and T. M. Barrows, 1970). The independent two-dimensional reference in `ventorum.reference.cambered_plate` solves both the image-reduced system and an explicit two-plate system.
 
@@ -107,6 +499,119 @@ The left half of a symmetric surface and a mirror copy (`mirrored()`) get the mi
 
 The reference values $S_{\text{ref}}$, $b_{\text{ref}}$ and $c_{\text{ref}}$ stay on the undeformed geometry. In ground effect the height is measured from `Aircraft.ref_point` (the default), or from `Aircraft.root_point` (`height_ref='qc'` or `'te'`), which is computed on the undeformed geometry; with `height_ref='min'` it is the height of the lowest deformed node. The strip twist array keeps the undeformed (jig) twist; the displaced nodes and the normals hold the deformed shape. The wake leaves the deformed trailing edge along the free stream or the body axis, as for an undeformed surface.
 
+## Wake outflow in sideslip
+
+The bound legs follow the wing to the trailing edge. The free legs
+start there, as in the sideslip lattice of Miranda, Elliot and Baker
+(1977, figure 7). On a rounded tip the trailing edge can turn far
+enough for the projected wake to run back over the wing. To see this,
+let $\mathbf t$ [m] go from the left end to the right end of a
+trailing-edge segment. Let $\mathbf d$ be the unit wake direction.
+The signed transverse width in plan view, up to a positive scale, is
+
+$$
+w = d_x t_y - d_y t_x .
+$$
+
+For example, at a right tip in positive sideslip, $d_y<0$. The
+trailing edge moves forward towards the tip, so $t_x<0$. When
+$d_y t_x>d_x t_y$, a ray from the right end passes ahead of the
+trailing edge as it moves inboard. The transverse order of the rays
+reverses. A tip strip can then lose much of its normal influence.
+The circulation can be very sensitive to the mesh even with a small
+linear solve residual. The ray can pass above the surface in three
+dimensions. A test of core clearance alone cannot detect this fold.
+
+The CPU and GPU check the physical trailing edge once in each case
+setup. A resolved change from positive to nonpositive width, or the
+reverse, on connected segments of a curved edge gives a trust note.
+The case keeps the note in `details["notes"]`. The solve proceeds with
+the selected wake. The rigid free-stream wake then crosses the planform.
+This is a limit of the model, so the VLM rating is at most MODERATE.
+Use the body-axis wake or a relaxed wake for such a case. The
+[condition and strip checks](trust_score.md) can set the rating to
+UNRELIABLE independently of the fold.
+
+Check the tip load and the totals on successive meshes. In free air,
+compare with `wake_alignment="body"`. The body wake omits the lateral
+motion of the wake. A highly tapered cambered tip can give unstable
+loads even with a body wake or zero sideslip.
+
+### Camber at a strongly tapered tip
+
+At a rounded tip the chord can change much faster than the span
+coordinate. The two ends of a bound vortex then have very different
+camber heights, even for identical section profiles. The control point
+and a leg can be close in plan view but far apart in height. For a
+long streamwise filament at transverse distance $d$ [m] and height
+difference $h$ [m], the vertical velocity from the Biot-Savart law
+has a factor $d/(d^2+h^2)$. Relative to the coplanar value the factor
+is $d^2/(d^2+h^2)$. A height difference equal to the transverse
+distance halves that contribution. Weak normal influence on the tip
+can make a combination of chord rows nearly singular.
+
+[W. H. Mason, *Applied Computational Aerodynamics*, equations 6-91
+to 6-97 and section 6.8](https://archive.aoe.vt.edu/mason/Mason_f/CAtxtChap6.pdf#page=27)
+gives the reference-plane approximation with camber slope in the
+boundary condition. He also cautions against short span intervals
+at highly swept edges. The following continuous blend between the
+mean surface and the chord plane is a Ventorum approximation.
+It has no calibrated error bound.
+
+Use the input sections of the untwisted half wing. Write $w_i$ [m]
+for each interval length in the y-z plane and $s_i$ [m] for the
+distance from station $i$ to the tip along that line. Let $m_i$ be
+the largest absolute mean-line ordinate in chord units at the spline
+knots. Set $H=\max_i c_i m_i$ [m]. A flat profile needs no correction.
+
+Let $a$ be the positive part of the mean leading-edge slope
+$\Delta x_{LE}/\sum w_i$ from root to tip. Let $b$ be the positive
+part of $-\Delta x_{TE}/\sum w_i$. Estimate the part of the camber
+change due to both edges turning inwards, relative to the width, by
+
+$$
+q_i = 2\max(m_i,m_{i+1})\min\left(
+  \frac{\Delta x_{LE,i}}{w_i}-a,\,
+  -\frac{\Delta x_{TE,i}}{w_i}-b\right).
+$$
+
+The smaller of the two turns gives the common inward displacement.
+The factor two counts both edges. A straight leading or trailing edge
+needs no blend. Define $B(t)=u^2(3-2u)$ with $u$ clipped to $[0,1]$
+from $t$, and $P(d)=B((d-H)/(3H))$. This uses the same length factor
+as the camber blend at a fold. Use $q=\max_i q_i[1-P(s_{i+1})]$
+to exclude turns far from the tip.
+
+The long filament loses the fraction $L(q)=q^2/(1+q^2)$ of its
+coplanar normal influence. Start to reduce the height at a quarter
+width and reach the chord plane at one width. These limits correspond
+to losses of $1/17$ and $1/2$. For $q>1/4$, set
+
+$$
+A=B\left(\frac{L(q)-1/17}{1/2-1/17}\right),\qquad
+f_i=1-A\left[1-\max(P(s_i),P(w_{i-1}))\right].
+$$
+
+Keep $f=1$ at the root and use $f=1-A$ at the tip. Otherwise use
+$f=1$ everywhere when $q\leq1/4$. The width term keeps the physical
+height at a station that ends a wide inboard interval. The geometry
+of the input sections sets the blend independently of the mesh.
+
+Interpolate $f_i z_i(\xi)$ for the height at each edge, leg node and
+control point. Two legs at a shared edge use the same ordinate.
+Interpolate the original section slopes for the tangency equation.
+The ring lattice uses these same points and normals. Ground clearance
+uses samples of the physical profile as well. Compare results on
+different meshes in ground effect. Reduced height changes induction
+near the ground. It cannot prevent instability of a free wake that
+turns back over a strongly swept tip.
+
+The adjoint uses the reduced chordwise derivative of height and the
+original derivative of the boundary slope. For planform derivatives it
+also differentiates the section factors. It evaluates the same formula
+in PyTorch from the section stations, chords, leading-edge positions,
+span, sweep and dihedral. The section mean lines stay fixed data.
+
 ## Equations
 
 The flow-tangency condition at the control point $\mathbf P_i$ of panel $i$ is
@@ -119,7 +624,76 @@ The flow-tangency condition at the control point $\mathbf P_i$ of panel $i$ is
 
 where $\mathbf v_{ij}$ [1/m] is the velocity at $\mathbf P_i$ from the horseshoe $j$ with unit circulation, including its mirror and ground images when they apply (see [Symmetry](symmetry.md) and [Ground effect](ground_effect.md)). The system is solved with one dense LU factorisation (LAPACK through `numpy.linalg.solve`).
 
-With `SolverSettings.report_condition = True` (default False), the CPU solve uses the LU factorisation of `scipy.linalg.lu_factor` and estimates the 1-norm condition number $\kappa_1(A) = \|A\|_1 \|A^{-1}\|_1$ with the LAPACK routine `xGECON` (`ventorum.solvers.core.lu_solve_with_condition`). The routine uses the estimate of W. W. Hager (1984) as refined by N. J. Higham (1988): a lower bound of $\kappa_1$, normally within a factor of 3 of it. It costs a few solves with the LU factors, $O(n^2)$ against $O(n^3)$ for the factorisation. The estimate is in `SolveInfo.condition_number` and `result.details["condition_number"]`. The GPU pipelines do not give it. Thus the automatic device keeps a solve that asks for the estimate on the CPU; with the device "gpu" the value is None and a note says so. With the default the solve is `numpy.linalg.solve` and the results do not change. With the estimate, a value above $10^{10}$ (`ventorum.core.trust.CONDITION_NUMBER_WARNING`), or a value that is not finite, gives a trust warning (no penalty). The reason: the relative error of the solution of a backward-stable solve is bounded by about $\kappa u$, with $u = 1.1 \times 10^{-16}$ the unit round-off of float64 (N. J. Higham, *Accuracy and Stability of Numerical Algorithms*, 2nd ed., SIAM, 2002, chapter 7). At $\kappa = 10^{10}$ the bound is $10^{-6}$: about 10 of the 16 significant float64 digits of the circulation can be lost, and about 6 remain.
+With `SolverSettings.report_condition = True` (default False), the CPU solve uses the LU factorisation of `scipy.linalg.lu_factor` and estimates the 1-norm condition number $\kappa_1(A) = \|A\|_1 \|A^{-1}\|_1$ with the LAPACK routine `xGECON` (`ventorum.solvers.core.lu_solve_with_condition`). The routine uses the estimate of W. W. Hager (1984) as refined by N. J. Higham (1988): a lower bound of $\kappa_1$, normally within a factor of 3 of it. It costs a few solves with the LU factors, $O(n^2)$ against $O(n^3)$ for the factorisation. The estimate is in `SolveInfo.condition_number` and `result.details["condition_number"]`. The GPU pipelines do not give it. Thus the automatic device keeps a solve that asks for the estimate on the CPU; with the device "gpu" the value is None and a note says so. With the default the solve is `numpy.linalg.solve` and the results do not change. With the estimate, a value above $10^{10}$ (`ventorum.core.trust.CONDITION_NUMBER_WARNING`), or a value that is not finite, sets the VLM trust rating to UNRELIABLE and gives a warning. The numeric score stays the same. The relative error of the solution of a backward-stable solve is bounded by about $\kappa u$, with $u = 1.1 \times 10^{-16}$ the unit round-off of float64 (N. J. Higham, *Accuracy and Stability of Numerical Algorithms*, 2nd ed., SIAM, 2002, chapter 7). At $\kappa = 10^{10}$ the bound is $10^{-6}$: about 10 of the 16 significant float64 digits of the circulation can be lost, and about 6 remain.
+
+## Section moments with one chordwise panel
+
+With one row the lattice cannot resolve the chordwise load distribution.
+Use thin-airfoil theory for the pitch damping and the flap hinge moment.
+The [Prandtl-Glauert rule](compressibility.md) of H. Glauert (1928)
+multiplies each section pressure coefficient by $1/\beta$, where
+$\beta=\sqrt{1-M^2}$. The same factor applies to its moment integral.
+
+Let $k$ [1/s] be the chordwise gradient of the normal onset velocity
+from the body rates. Let $U_{3/4}$ [m/s] be the onset speed at the
+three-quarter chord and $c$ [m] the strip chord. The added quarter-chord
+moment coefficient and the section hinge-moment coefficient are
+
+```{math}
+\Delta c_{m,c/4}=-\frac{\pi k c}{8\beta U_{3/4}},
+\qquad
+c_h=\frac{c_{h\alpha}\alpha_{\mathrm{fp}}+c_{h\delta}\delta}{\beta}.
+```
+
+Use the incompressible [hinge derivatives](control_surfaces.md#thin-airfoil-section-hinge-moment) of
+H. Glauert (1927) and the flap deflection $\delta$ [rad]. The flat-plate
+angle ahead of the hinge is $\alpha_{\mathrm{fp}}=\beta c_l/a_0-\tau\delta$
+[rad] for the linear section law with lift slope $a_0$ [1/rad] and flap
+effectiveness $\tau$. This angle changes with the induced velocity.
+For two or more rows, the forces from the stretched lattice of
+B. H. Goethert (1946) already include the pressure correction.
+
+## Yaw due to aileron
+
+Use the near-field moment for yaw. The [Trefftz-plane diagnostic](forces_and_moments.md#far-field-lateral-diagnostics) `Cn_trefftz` gives the first moment of the wake drag distribution. Drela (2014, sections 6.4.4 and 6.5.5 to 6.5.6) uses the surface forces for moments and the wake for total forces. Katz and Plotkin (2001, section 12.1) give the two drag sums for a single lifting line. Two effects matter when the lattice has several chordwise rows.
+
+### Side forces
+
+At zero sideslip, take $x_s$ [m] downstream along the free stream and $y$ [m] to the right. Measure both from the moment reference point. Let $D$ and $Y$ [N] be the force components along these axes. Use the dynamic pressure $q_\infty$ [Pa], reference area $S$ [m$^2$] and reference span $b$ [m]. For the vortex forces alone, the stability-axis coefficient with positive yaw to the right is
+
+```{math}
+q_\infty S b\, C_{n,s} = \sum_i y_i D_i - \sum_i x_{s,i} Y_i .
+```
+
+The wake has no chordwise arm for the second sum. The side force includes the free tip loads and the loads on the tilted bound vortices at a sealed aileron join. The chordwise control moves the trailing edge, so the wake trace also turns at the join. For a comparison of drag moments, remove the side-force moment of every segment. Keep the drag of the free legs. See Lan (1981, sections 3.2 and 3.3) for the separate contributions of streamwise vorticity and edge suction to lateral loads.
+
+### Chordwise positions of the vortices
+
+Even the first sum can differ from the moment of the wake drag. Consider a flat rectangular lattice in free air. Keep the solved panel circulations $\Gamma_j$ [m$^2$/s]. Put the vortices in the plane of the undeformed wing and align the wake with its chord. Omit the core. This gives a small-angle estimate of the drag moment.
+
+Let the bound segment of source $j$ run from $a_j$ to $b_j$ in span at $x_j$. At the bound force point $(x_i,y_i)$ put $X=x_i-x_j$, $A=y_i-a_j$, $B=y_i-b_j$ and $R(t)=\sqrt{X^2+t^2}$, all in m. The [Biot-Savart law](vortex_kernels.md#biot-savart-law) gives the vertical velocity [m/s] from the bound segment and its two semi-infinite legs. In units of $\Gamma_j/(4\pi)$ the bound term is $(B/R(B)-A/R(A))/X$. The right leg gives $(1+X/R(B))/B$. Subtract the same expression with $A$ for the left leg. Thus
+
+```{math}
+w_{ij} = \frac{\Gamma_j}{4\pi}
+\left[\frac{1}{B}-\frac{1}{A}+K_{ij}\right],
+\qquad K_{ij} = \frac{R(B)/B-R(A)/A}{X}.
+```
+
+For $X=0$ set $K_{ij}=0$. The bound segment induces no velocity on its own line. The first two terms give half the Trefftz wash. They depend only on the strip circulation after summation over the source rows. The last term changes sign when the row order reverses. The wake trace loses this information.
+
+Munk's stagger theorem concerns total induced drag. To see why the moment differs, consider two elements separated in span. For a source of width $\mathrm{d}y'$ at $y'$, the last term is $X\,\mathrm{d}y'/[(y_i-y')^2 R(y_i-y')]$ to first order in the width. Exchanging source and target reverses the corresponding drag contribution. The pair cancels in total drag. In the moment it leaves the drag contribution times $y_i-y'$. Refining the mesh retains these interactions when the chordwise loading varies along the span.
+
+The chordwise legs in this planar model are parallel to the stream. Only the bound segments give drag. For air density $\rho$ [kg/m$^3$] and strip width $\Delta y_i$ [m], segment $i$ gives $D_i=-\rho\Gamma_i\Delta y_i\sum_j w_{ij}$ [N]. Subtracting the moment of the wake drag gives the estimate for the deflected wing
+
+```{math}
+C_{n,\mathrm{drag}}-C_{n,T}
+\simeq -\frac{\rho}{4\pi q_\infty S b}
+\sum_i y_i\,\Delta y_i\,\Gamma_i\sum_j K_{ij}\Gamma_j .
+```
+
+`tests/test_leg_forces.py` checks this estimate against the difference on the deflected wing. It uses the same span station as the wash for the drag arm. On a cosine mesh this station can differ from the strip midpoint.
+
+**Trust note.** A difference between the two yaw values can persist after mesh refinement. Check the near-field yaw derivative with finer spanwise and chordwise meshes. Check the side forces separately. Agreement of total drag alone cannot establish the accuracy of the yaw derivative or the tip suction.
 
 ## Assumptions
 
@@ -131,10 +705,10 @@ With `SolverSettings.report_condition = True` (default False), the CPU solve use
 
 - No stall: for the start of stall on an unswept wing use the nonlinear lifting line.
 - No leading-edge or side-edge vortex lift (E. C. Polhamus 1966; J. E. Lamar 1974). The trust score does not model this lift; its calibrated error model covers the measured sweep and aspect-ratio errors of attached flow (see [Trust score](trust_score.md)).
-- Compressibility: with `FlightCondition.mach` set, the vortex lattice applies the Prandtl-Glauert rule in the form of Goethert in free air, on the CPU and on the GPU (see [Compressibility correction](compressibility.md)). Ground effect refuses `mach > 0`. Above the Mach number `ventorum.core.constants.MACH_LIMIT_INCOMPRESSIBLE` (0.3) the case is outside the envelope and the trust rating is UNRELIABLE; a Mach number of 0.7 or more is refused.
+- Compressibility: with `FlightCondition.mach` set, the vortex lattice applies the Prandtl-Glauert rule in the form of Goethert in free air, on the CPU and on the GPU (see [Compressibility correction](compressibility.md)). Ground effect refuses `mach > 0`. Above the Mach number `ventorum.core.constants.MACH_LIMIT_INCOMPRESSIBLE` (0.3) the case is outside the envelope and the compressibility penalty applies. The solver refuses a Mach number of 0.7 or more.
 - Two surfaces that overlap are refused (`check_overlaps`): two control points of different surfaces are closer than the smaller of 1e-3 times the smaller local chord and 0.25 times the smaller local strip width of the two strips.
 - In ground effect, panels longer than the gap get a trust penalty.
-- **Winglet junctions.** At a joined edge of two surfaces with a fold above `ventorum.core.trust.WINGLET_KINK_NOTE_DEG` (30 deg), for example a wing with 90 deg winglets, the near-field loads converge slowly with the spanwise panel count. In a mesh study with the automatic spacing, which clusters the strips at the joined tip, CL was not monotone with the panel count and the sideslip rolling moment Cl drifted. Without the force on the chordwise legs at the junction the loads converged, so the cause is the leg force at the fold. The result gets a trust note (no penalty). Compare two spanwise panel counts, or uniform spacing, before you use the lateral values of such a geometry.
+- **Winglet junctions.** At a joined edge of two surfaces with a fold above `ventorum.core.trust.WINGLET_KINK_NOTE_DEG` (30 deg), for example a wing with 90 deg winglets, the near-field loads converge slowly with the spanwise panel count. In a mesh study with the automatic spacing, which clusters the strips at the joined tip, CL was not monotone with the panel count and the sideslip rolling moment Cl drifted. Without the force on the chordwise legs at the junction the loads converged, so the cause is the leg force at the fold. The angle alone gives a trust note with no penalty. Above this angle the joint approximation for different mean lines is unverified. It limits the rating to MODERATE. Compare two spanwise panel counts, or uniform spacing, before you use the lateral values of such a geometry.
 - **Root dihedral.** On a flat wing with root dihedral, the near-field CL increases by about the same step at each doubling of the spanwise panel count: about $10^{-4}$ at 10 deg dihedral. The cause is the force on the bound vortex at the root apex, not the leg forces. The Trefftz-plane induced drag is converged. The numerical lifting line has the same behaviour. A root fold above `ventorum.core.trust.DIHEDRAL_BREAK_NOTE_DEG` (5 deg, that is 2.5 deg of dihedral) gives a trust note (no penalty).
 
 ## Implementation
@@ -155,10 +729,13 @@ With `SolverSettings.report_condition = True` (default False), the CPU solve use
 
 ## References
 
+- L. R. Miranda, R. D. Elliot and W. M. Baker, [*A Generalized Vortex Lattice Method for Subsonic and Supersonic Flow Applications*](https://ntrs.nasa.gov/citations/19780008059), NASA CR-2865, 1977, figure 7.
 - V. M. Falkner, "The calculation of aerodynamic loading on surfaces of any shape", Aeronautical Research Council, R&M 1910, 1943.
 - E. Pistolesi, "Betrachtungen über die gegenseitige Beeinflussung von Tragflügelsystemen", *Gesammelte Vorträge der Hauptversammlung 1937 der Lilienthal-Gesellschaft für Luftfahrtforschung*, 1937.
-- J. Katz and A. Plotkin, *Low-Speed Aerodynamics*, 2nd ed., Cambridge University Press, 2001, sections 5.5 and 12.1.
-- M. Drela, *Flight Vehicle Aerodynamics*, MIT Press, 2014.
+- J. Katz and A. Plotkin, [*Low-Speed Aerodynamics*](https://www.cambridge.org/core/books/lowspeed-aerodynamics/077FAF851C4582F1B7593809752C44AE), 2nd ed., Cambridge University Press, 2001, sections 5.5 and 12.1.
+- M. Drela, [*Flight Vehicle Aerodynamics*](https://mitpress.mit.edu/9780262526449/flight-vehicle-aerodynamics/), MIT Press, 2014.
+- M. M. Munk, [*The Minimum Induced Drag of Aerofoils*](https://ntrs.nasa.gov/citations/19930091456), NACA Report 121, 1923.
+- C. E. Lan, [*Calculation of Lateral-Directional Stability Derivatives of Wings by a Nonplanar Quasi-Vortex-Lattice Method*](https://ntrs.nasa.gov/citations/19830022116), NASA CR-165659, 1981, sections 3.2 and 3.3.
 - R. M. James, "On the remarkable accuracy of the vortex lattice method", *Computer Methods in Applied Mechanics and Engineering* 1, 1972, pp. 59-79.
 - C. E. Lan, "A quasi-vortex-lattice method in thin wing theory", *Journal of Aircraft* 11(9), 1974, pp. 518-527.
 - E. C. Polhamus, "A concept of the vortex lift of sharp-edge delta wings based on a leading-edge-suction analogy", NASA TN D-3767, 1966.

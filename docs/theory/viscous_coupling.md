@@ -1,12 +1,19 @@
-# Viscous coupling: angle-of-attack correction and parasite drag
+# Viscous coupling and parasite drag
 
 ## Model
 
-Ventorum incorporates viscous aerodynamic effects into three-dimensional potential-flow solutions through two complementary methods:
-1. Viscous alpha-correction coupling (decambering): couples 3D potential-flow solvers (vortex-lattice method, linear lifting-line theory and, with `model="panel3d"`, the 3D panel method) with non-linear 2D section polars. The method modifies the boundary conditions of each spanwise strip using an effective angle-of-attack correction while keeping the 3D potential influence matrix unchanged.
-2. Parasite-drag component build-up: computes the zero-lift friction and form drag of non-lifting bodies (fuselages, nacelles, hulls, and struts) and provides independent profile-drag cross-checks for lifting surfaces using classical empirical form factors.
+Choose one coupling for the lifting surfaces.
 
-Both methods operate without altering the underlying linear matrix factorizations, preserving high computational speed and enabling honest physical trust estimation.
+* The default (V1) changes the strip incidence to match section polars.
+  It applies to the vortex lattice, linear Lanchester–Prandtl lifting-line
+  theory and thick panels.
+* Experimental [strip displacement feedback](#strip-displacement-feedback) (V2) uses
+  a boundary layer on each thick panel section. The displacement changes
+  the pressure on the whole wing.
+
+The separate parasite-drag method estimates skin friction and form drag
+on non-lifting bodies. For a wing it gives an independent check. Adding
+it to the same wing's profile drag would count the loss twice.
 
 ## Viscous alpha-correction coupling
 
@@ -14,7 +21,9 @@ Both methods operate without altering the underlying linear matrix factorization
 
 Linear potential-flow methods predict linear lift curves and neglect boundary-layer thickening, separation and stall. The viscous alpha-correction method (V1) couples the vortex-lattice method, the linear lifting line or the 3D panel method (`model="panel3d"`, which matches the pressure-integrated lift of each strip; see the detailed page, section *Thick-surface panel coupling*) with tabulated or analytical 2D section polars (Tseng and Lan, 1988; van Dam, Vander Kam and Paris, 2001; Gallay and Laurendeau, 2015; Mukherjee and Gopalarathnam, 2006). The detailed page is [Viscous alpha-correction coupling](viscous_alpha_correction.md); this section gives the model.
 
-Each spanwise strip $j$ gets one correction angle $\delta_j$ [rad]. The correction changes only the right-hand side of the strip (a uniform change of its angle of attack); the influence matrix does not change.
+By default, each spanwise strip $j$ gets one correction angle $\delta_j$ [rad].
+The correction changes only the right-hand side of the strip through a
+uniform change of its angle of attack. The influence matrix stays fixed.
 
 ### Inviscid strip response
 
@@ -65,6 +74,31 @@ With $\partial \alpha_{v,j}/\partial \delta_k = -D_{jk}/a_j + \delta_{jk}$, the 
 J = \frac{\partial \mathbf{r}}{\partial \boldsymbol{\delta}} = -\left(I - M \operatorname{diag}(a)^{-1}\right) D - M.
 ```
 
+### Two-variable vortex-lattice coupling
+
+With at least two panels along the chord and moment data on every
+strip, `decambering="two_variable"` adds a linear change of camber
+slope to the uniform turn. Both changes enter the section angle.
+Mukherjee and Gopalarathnam (2006) match a lift and a moment for
+each strip. A free tip must unload. A constant 2D moment imposed
+directly on the 3D tip strip can require a turn that grows with
+mesh refinement.
+
+Ventorum uses the moment correction of Stadlberger (2016) with its
+own lift-equivalent section angle. It adds the wing moment minus the
+expected 2D moment to the polar target. This gives the simultaneous
+residuals
+
+$$r_l=C_{l,\mathrm{wing}}-C_{l,\mathrm{target}},\qquad
+r_m=C_{m,\mathrm{expected}}-C_{m,\mathrm{target}}.$$
+
+The expected moment comes from the same 2D discrete section at the
+wing strip lift and the current camber. The targets include the mesh
+flap offsets. Both equations apply through the last strip. The wing
+moment comes from the vortex forces alone. See
+[Finite-wing moment and free tips](viscous_alpha_correction.md#finite-wing-moment-and-free-tips)
+for the Jacobian, result fields and limits.
+
 ### Numerical safeguards and continuation
 
 1. Line search and under-relaxation: the Newton step has an under-relaxation factor (input `relaxation`, default 1) and a backtracking line search on $\frac{1}{2}\|\mathbf{r}\|_2^2$; a damped fixed-point step follows when no Newton step lowers the residual.
@@ -94,6 +128,209 @@ The total drag is the sum:
 ```{math}
 C_D = C_{D_i} + C_{D_p}.
 ```
+
+## Strip displacement feedback
+
+This experimental option couples the [3D panel method](panel3d.md) to the
+[Ventorum-2D integral boundary layer](panel2d_viscous.md). Kjelgaard
+and Thomas (1979) describe streamwise strips on thick panel wings.
+Here the interaction includes the viscous wake. The potential field
+couples all strips. Each boundary layer transports momentum along its
+own section only.
+
+### Section geometry
+
+Cut the same mesh in the same clean section frame as in
+[V1](viscous_alpha_correction.md#thick-surface-panel-coupling).
+Follow the contour from the upper trailing edge through the nose to
+the lower trailing edge. Project the panel velocity onto the **negative**
+contour tangent. Keep the sign through the nose. The zero of this
+velocity locates stagnation on either side of the geometric nose.
+
+### Transfer to layer stations
+
+Coarse chord grids can miss the velocity changes near the nose and
+within a transition interval. For $N$ skin panels per side, split each
+panel into $k=\lceil 40/N\rceil$ equal intervals on the same straight
+edge. This numerical setting uses the default chord count as a lower
+bound on the layer resolution. It leaves every panel vertex in place.
+Interpolate the signed velocity in arc length from the panel centres
+to the interval centres. Hold the nearest sample outside the centre
+range. Refining this grid cannot recover a missing pressure peak.
+
+Apply one pass of the three-point filter of Shapiro (1970) before
+forming the velocity differences in the layer equations. Leave the
+two end samples unchanged. For an interior sample $g_i$ with distances
+$a,b$ [m] to its neighbours, use the following extension to unequal
+spacing.
+
+```{math}
+\tilde g_i=\frac12 g_i+\frac{b g_{i-1}+a g_{i+1}}{2(a+b)}.
+```
+
+This is the mean of the sample and the linear interpolant through its
+neighbours. It preserves a linear profile. On an equal grid the weights
+are $(1,2,1)/4$, which remove an alternating component. Linear interpolation
+gives $|\tilde g_i-g_i|\le ab\max |g''|/4$ for smooth data. The change
+therefore tends to zero under refinement. The interval derivative changes
+by at most order $h$ on a grid with bounded spacing ratios and maximum
+spacing $h$ [m]. This bound concerns the filter alone.
+
+Interpolate the filtered samples to the nodes in arc length. Apply the
+same linear map to the panel field and its Newton response. Averages
+of neighbouring speeds can hide a short change in displacement near
+transition. Retain the local effect of a source jump with the
+[logarithmic mean used in the sharp wake](panel2d_viscous.md#stations-and-edge-velocity).
+Let $q_i$ be the change in volume defect per unit width divided by
+interval length and free-stream speed. At interior node $i$, the
+singular part of the source velocity along the contour is
+$-(q_{i-1}-q_i)\log(|s|/c)/(2\pi)$ at distance $|s|$ [m]
+(Katz and Plotkin, 2001, chapter 10). The mean of $-\log(|s|/c)$
+from the node to a midpoint exceeds the midpoint value by one.
+The signed velocity points against the contour. Thus add
+$(q_i-q_{i-1})/(2\pi)$ to the signed nodal speed ratio. This local
+straight-strip approximation estimates the direct source contribution
+in two dimensions. It vanishes for constant sources and tends to zero
+for smooth source densities as the spacing decreases. A jump within
+one panel can disappear from its average. The three-dimensional
+doublet response stays at panel resolution. Use the original panel
+field for pressure.
+
+### Layer equations
+
+On each downstream path let $s$ [m] measure distance from stagnation.
+Let $u=U_e/V_\infty$ be the downstream edge speed ratio, $\theta$ [m]
+the momentum thickness and $\delta^*$ [m] the displacement thickness.
+Use the chord Reynolds number $Re_c=\rho V_\infty c/\mu$ with local
+chord $c$ [m] and dynamic viscosity `MU_SL` [Pa s]. The incompressible
+equations of Drela and Giles (1987) are
+
+```{math}
+\frac{d\theta}{ds}+(2+H)\frac{\theta}{u}\frac{du}{ds}=\frac{C_f}{2},
+\qquad
+\theta\frac{dH^*}{ds}+H^*(1-H)\frac{\theta}{u}\frac{du}{ds}
+=2C_{\mathrm{diss}}-H^*\frac{C_f}{2}.
+```
+
+Here $H=\delta^*/\theta$ and $H^*$ are the shape factors. The local
+skin friction $C_f$ and dissipation $C_{\mathrm{diss}}$ use the
+[2D closures](ibl2d_closure.md). The [2D station equations](ibl2d_march.md)
+advance the amplification exponent $N$ in laminar flow and the shear
+variable $\sqrt{C_\tau}$ in turbulent flow and the wake. Transition
+occurs at the earlier of $N=n_{\rm crit}$ and the specified trip.
+
+### Wall and wake sources
+
+The volume defect per unit width is $M=V_\infty u\delta^*$ [m²/s].
+For a strip with no lateral transport, the equivalent outward normal
+speed is $w=dM/ds$ [m/s] (Lighthill, 1958). On a skin panel of area
+$A_i$ [m²] in a strip of width $b_j$ [m], set
+$A_i w_i=b_j(M_{\rm out}-M_{\rm in})$. Both ends of an interval
+that contains stagnation are exits. Their contributions add. The
+surface sum equals the defect that leaves the trailing edge times
+the strip width. Sum the flux changes of all subintervals of a panel
+before dividing by its area. Equivalently, use the mean of their
+source densities on equal subintervals. In the wake, apply the same area rule. The area
+equals the streamwise interval length [m] times the width of the
+shedding edge projected onto the $y,z$ plane [m]. Twist can make
+this width different from $b_j$.
+
+Let $g_u,g_l$ be the signed projections at the last upper and lower
+panel centres, divided by $V_\infty$. The downstream values are
+$g_u$ and $-g_l$. Fit a common edge speed ratio
+$u_{\rm TE}=(g_u-g_l)/2$ to both. Retain their original difference
+$g_u+g_l$ as `te_speed_jump`. This reconstruction is an approximation
+for the layer. The 3D panel pressures keep the original velocities.
+
+Require the same positive speed at the two endpoints and the first
+wake station. Subscripts $u,l$ denote the upper and lower layers.
+The join uses the shear stress rule of Drela (1989, eq. 29).
+
+```{math}
+\theta_w=\theta_u+\theta_l,\qquad
+\delta^*_w=\delta^*_u+\delta^*_l,\qquad
+C_{\tau,w}=\frac{\theta_u C_{\tau,u}+\theta_l C_{\tau,l}}{\theta_w}.
+```
+
+Thus $M_w=M_u+M_l$. Downstream the wake has zero skin friction.
+Summing the wall and wake defect changes gives the defect at the
+last station. `flux_error` is the difference from this balance
+divided by $V_\infty c$. The short source sheet extends one chord
+along the body $+x$ axis in 30 intervals. It shares the shedding edge
+with the long lifting wake. The latter carries the Morino doublet jump.
+The fixed direction and one-chord cut limit the estimate. The sheet
+cannot follow a deflected streamline or resolve further wake growth.
+
+Use the displacement sources of Maskew (1987, eq. 12) with the
+Ventorum normalization. The kernels include $1/(4\pi)$.
+Let $A$ include the lifting wake in the body doublet matrix. Let $B_b$
+and $B_w$ map body and wake sources to potential. With outward normal
+$\mathbf n$ and body doublets $\boldsymbol\mu_b$ [m²/s], the system of
+Morino and Kuo (1974) becomes
+
+```{math}
+\sigma_b=-\mathbf n\cdot\mathbf V_\infty+w_b,\qquad
+A\boldsymbol\mu_b=-B_b\boldsymbol\sigma_b-B_w\mathbf w_w,\qquad
+\mathbf V_t=\mathbf V_{\infty,t}-\nabla_s\mu_b.
+```
+
+In the viscous wake, evaluate the axial velocity from the onset, the
+body and wake doublets and both source sheets. The normal jump across
+the sheet has zero axial component. The [sharp-edge wake rule](panel2d_viscous.md#stations-and-edge-velocity)
+maps midpoint speeds to stations. The 3D pressure uses the full
+tangential velocity, $C_p=1-|\mathbf V_t|^2/V_\infty^2$. The equivalent
+normal speed enters the boundary condition only. A common endpoint
+speed for the boundary layer does not enforce equal panel pressures.
+
+### Interaction and loads
+
+Write $E_j(\mathbf w)$ for the filtered edge speed ratios of strip $j$
+from the full field of panel sources. Let $R_j$ map the strip interval
+sources $\mathbf q_j$ to panel sources $\mathbf w_j$. Let $J_j$ give
+the local wall and wake source jump terms. At iteration $r$ the section
+Newton solve uses $L_j=\partial E_j/\partial\mathbf w_j$.
+
+```{math}
+\mathbf u_j=E_j(\mathbf w^r)
+       +L_j(R_j\mathbf q_j-\mathbf w_j^r)+J_j\mathbf q_j.
+```
+
+The second term accounts for a change in the strip's own sources
+during the solve (Veldman, 2005, eq. 9). At a fixed point this term
+vanishes. The local jump term stays in the station equations.
+Recompute the field with the new sources of **all** strips
+to test convergence. Require unchanged station structure and check
+the station residuals again in this field. The largest residual and
+the largest change in the edge speed ratios from the other strips
+must both be below `tol`.
+
+Use vector Aitken relaxation (Irons and Tuck, 1969) on the source
+correction $r_k$ of sweep $k$. With $d_k=r_k-r_{k-1}$, the candidate
+factor is $-\omega_{k-1} r_{k-1}^T d_k/(d_k^T d_k)$. Keep the previous
+factor when the correction does not change. The input `relaxation`
+sets the initial factor and its upper bound. The lower bound is the
+smaller of that input and the free-flight solver's lower limit of 0.05.
+If a source update prevents a strip solve, halve the update down to
+this limit and retry from the last complete state. After a failed
+cold start, a nearby section can supply a starting state. Each strip
+must still solve its own equations.
+
+Integrate the final pressure over the whole body, including tip caps,
+for lift and moments. Use the final doublet jumps for Trefftz drag.
+With $e$ the last viscous wake station and $S_j$ [m²] the planform
+area of strip $j$, the Squire and Young estimate gives
+
+```{math}
+c_{d,j}=\frac{2\theta_e}{c_j}u_e^{(H_e+5)/2},\qquad
+C_{D_p}=\frac{\sum_j S_j c_{d,j}}{S_{\rm ref}},\qquad
+C_D=C_{D_i}^{\rm Trefftz}+C_{D_p}.
+```
+
+This estimate assumes that each strip wake recovers independently
+to the free stream. It includes the loss from skin friction. Keep the
+friction and near-field pressure drag as separate diagnostics. V2 adds
+no polar force or moment. Use the pressure force to transfer the
+pressure moment to another reference point.
 
 ## Parasite-drag build-up
 
@@ -204,7 +441,23 @@ This estimate provides conceptual design drag levels and cross-checks profile-dr
 
 ## Envelope
 
-- Pre-stall and post-stall regimes up to moderate angles of attack; deep post-stall hysteresis is flagged with trust penalties.
+- V1 follows the section polars up to moderate angles of attack.
+  More than one post-stall branch lowers trust.
+- Use V2 for attached, incompressible flow in free air. It omits crossflow
+  transition, spanwise transport and mixing between wakes. Sweep, tips
+  and separation can invalidate the strip approximation. V2 refuses an
+  untwisted quarter-chord segment with signed sweep outside -5 to 20 deg.
+  This is a refusal threshold, not an operating envelope. A two-mesh
+  convergence screen on a swept rectangular wing at 2 deg incidence
+  only set it. It does not bound the errors on a finite wing.
+  Convergence can fail inside it. Later checks lost convergence on the
+  straight wing at 8 deg and at 20 deg sweep and 4 deg on the finer mesh.
+  A station with negative skin friction triggers one `strip_separation`
+  penalty on the wing. It uses the magnitude of the viscous branch
+  penalty, without asserting stall or multiple solutions. A stricter
+  mesh cap still applies. If the iteration fails, every wing load is
+  invalid and the solver returns NaN for each of them. See the
+  [V2 user guide](../user/how_to_panel3d.md#use-strip-boundary-layers).
 - Streamlined bodies with fineness ratios $f \ge 3$.
 - Clean and conventional aircraft geometries.
 
@@ -212,25 +465,45 @@ This estimate provides conceptual design drag levels and cross-checks profile-dr
 
 - Alpha-correction coupling: `ventorum.viscous.alpha_correction.solve_viscous`, `strip_reynolds_number`.
 - Parasite-drag build-up: `ventorum.aero.parasite.parasite_drag`, `DragComponent`, `flat_plate_cf`, `form_factor_lifting`, `form_factor_body`, `wetted_area_lifting_surface`.
-- The coupling runs on the CPU; a GPU path is planned for a later version.
+- V1 can solve the influence systems on the CPU or GPU. The CPU reads the section polars and solves the strip equations. See [V1 precision and refinement](viscous_alpha_correction.md#hardware).
+- V2 uses CPU float64 for both the panel response and the strip equations.
 
 ## Verification
 
 The methods in this chapter are verified by tests in the test suite:
 - Alpha-correction coupling (inviscid limit, lifting-line slope, flaps, branches, factorization count, profile drag): `tests/test_alpha_correction.py`.
+- `tests/test_viscous_decambering.py` checks the two moment definitions, free-tip unloading and spanwise mesh convergence.
+- `tests/test_strip_panel.py` checks the response to individual source
+  panels, zero displacement and mirror symmetry. `tests/test_strip_ibl.py`
+  checks the two-dimensional lift decrement, trip positions, drag
+  accounting, chord and span refinement, the filter error, panel
+  source balance, the Aitken step, sweep and failure handling.
 - Parasite drag relations and form factors: `tests/test_parasite_drag.py`.
 
 ## References
 
+- M. Drela and M. B. Giles, [Viscous-Inviscid Analysis of Transonic and Low Reynolds Number Airfoils](https://doi.org/10.2514/3.9789), *AIAA Journal* 25, 1987, pp. 1347-1355.
+- M. Drela, [XFOIL, an Analysis and Design System for Low Reynolds Number Airfoils](https://doi.org/10.1007/978-3-642-84010-4_1), *Lecture Notes in Engineering* 54, 1989, pp. 1-12.
+- S. O. Kjelgaard and J. L. Thomas, [Comparison of Three-Dimensional Panel Methods with Strip Boundary-Layer Simulations to Experiment](https://ntrs.nasa.gov/citations/19790022971), NASA TM-80088, 1979.
+- M. J. Lighthill, [On displacement thickness](https://doi.org/10.1017/S0022112058000525), *Journal of Fluid Mechanics* 4, 1958, pp. 383-392.
+- B. Maskew, [Program VSAERO Theory Document](https://ntrs.nasa.gov/citations/19900004884), NASA CR-4023, 1987, eq. (12).
+- L. Morino and C. C. Kuo, "Subsonic potential aerodynamics for complex configurations: A general theory", *AIAA Journal* 12, 1974, pp. 191-197.
+- H. B. Squire and A. D. Young, [The Calculation of the Profile Drag of Aerofoils](https://aerade.cranfield.ac.uk/handle/1826.2/1429), ARC R&M 1838, eq. (18).
+- A. E. P. Veldman, [Quasi-Simultaneous Viscous-Inviscid Interaction for Transonic Airfoil Flow](https://www.math.rug.nl/~veldman/preprints/AIAA2005-4801.pdf), AIAA 2005-4801.
+- R. Shapiro, [Smoothing, filtering, and boundary effects](https://doi.org/10.1029/RG008i002p00359), *Reviews of Geophysics* 8, 1970, pp. 359-387.
+
 - H. Blasius, "Grenzschichten in Fluessigkeiten mit kleiner Reibung", *Zeitschrift fuer Mathematik und Physik*, Vol. 56, 1908, pp. 1-37.
 - S. Gallay and E. Laurendeau, "Nonlinear Generalized Lifting-Line Coupling Algorithms for Pre/Poststall Flows", *AIAA Journal*, Vol. 53, No. 7, 2015, pp. 1784-1792.
 - H. Glauert, "Theoretical Relationships for an Aerofoil with Hinged Flap", ARC R&M 1095, 1927.
+- B. M. Irons and R. C. Tuck, "A version of the Aitken accelerator for computer iteration", *International Journal for Numerical Methods in Engineering* 1, 1969, pp. 275-277.
 - J. Katz and A. Plotkin, *Low-Speed Aerodynamics*, 2nd ed., Cambridge University Press, 2001.
 - ISO 2533:1975, Standard Atmosphere.
 - S. F. Hoerner, *Fluid-Dynamic Drag: Practical Information on Aerodynamic Drag and Hydrodynamic Resistance*, Published by the Author, Midland Park, NJ, 1965.
 - R. Mukherjee and A. Gopalarathnam, "Poststall Prediction of Multiple-Lifting-Surface Configurations Using a Decambering Approach", *Journal of Aircraft*, Vol. 43, No. 3, 2006, pp. 660-668.
 - D. P. Raymer, *Aircraft Design: A Conceptual Approach*, 6th ed., AIAA Education Series, Reston, VA, 2018.
 - H. Schlichting and K. Gersten, *Boundary-Layer Theory*, 9th ed., Springer-Verlag, Berlin, 2017.
+- K. F. Stadlberger, [Modelling and Performance Aspects of Coanda Flap Systems](https://mediatum.ub.tum.de/?id=1307255), doctoral dissertation, Technical University of Munich, 2016, mediaTUM 1307255, Sec. 3.5.2.
 - E. Torenbeek, *Synthesis of Subsonic Airplane Design*, Delft University Press, Kluwer Academic Publishers, Dordrecht, 1982.
 - J. B. Tseng and C. E. Lan, NASA TP-2828, 1988 (alpha-reduction coupling of a vortex lattice with section data).
+- E. O. Tuck, [Some accurate solutions of the lifting surface integral equation](https://doi.org/10.1017/S0334270000009097), *J. Austral. Math. Soc. Ser. B* 35, 1993, pp. 127-144.
 - C. P. van Dam, J. C. Vander Kam and P. C. Paris, "Design-Oriented High-Lift Methodology for General Aviation and Civil Transport Aircraft", *Journal of Aircraft*, Vol. 38, No. 6, 2001, pp. 1076-1084.

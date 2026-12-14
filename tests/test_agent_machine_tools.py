@@ -6,11 +6,14 @@ Tests of the agent machine-capability and tuning tools.
 from __future__ import annotations
 
 import json
+import os
+from dataclasses import replace
 
 import pytest
 
 from ventorum.agent import call_tool, handle_message
 from ventorum.agent import tools as agent_tools
+from ventorum.hardware import detector, tuner
 from ventorum.hardware import profile as prof
 
 
@@ -61,6 +64,44 @@ def test_capabilities_never_contain_the_machine_id(config_dir):
     assert hw.machine_guid and hw.machine_guid not in blob
 
 
+@pytest.mark.parametrize("usable", [False, True])
+def test_summary_distinguishes_gpu_detection_from_pipeline_support(config_dir, monkeypatch, usable):
+    hw = replace(detector.scan_hardware(detect_gpu=False), gpu_available=True, gpu_vendor="nvidia",
+                 gpu_name="Test GPU", gpu_count=1)
+    monkeypatch.setattr(detector, "scan_hardware", lambda: hw)
+    reason = None if usable else "PyTorch finds no GPU."
+    monkeypatch.setattr("ventorum.gpu.info", lambda: {"available": usable, "reason": reason,
+                                                     "device": "auto", "precision": "float32"})
+    p = call_tool("ventorum_machine_capabilities", {})
+    assert p["gpu"]["available"] is True
+    assert p["gpu_pipeline"]["available"] is usable
+    summary = p["executive_summary"]
+    if usable:
+        assert "GPU pipeline: available" in summary
+        assert "not usable" not in summary
+    else:
+        assert "not usable by PyTorch" in summary
+        assert "GPU pipeline: unavailable" in summary and reason in summary
+
+
+def test_tune_tool_reports_only_the_file_name(config_dir, monkeypatch):
+    monkeypatch.setattr(tuner, "tune_machine", lambda **kwargs: {"settings": {}, "tuning_seconds": 0.0})
+    p = call_tool("ventorum_tune_machine", {})
+    assert p["profile_path"] == prof.PROFILE_FILENAME
+    assert str(config_dir) not in str(p)
+    assert "profile_path" not in call_tool("ventorum_tune_machine", {"save": False})
+
+
+def test_tune_tool_refuses_disabled_autotune(config_dir, monkeypatch):
+    monkeypatch.setenv("VENTORUM_DISABLE_AUTOTUNE", "yes")
+    monkeypatch.setattr(detector, "scan_hardware", lambda **kwargs: pytest.fail("The tuner started."))
+    p = call_tool("ventorum_tune_machine", {})
+    assert_error(p, "invalid_input", "VENTORUM_DISABLE_AUTOTUNE")
+    assert not prof.profile_path().exists()
+    assert not agent_tools._TUNE_LOCK.locked()
+    assert not agent_tools._GATE_STATE["tuning"]
+
+
 @pytest.mark.slow
 def test_tune_tool_writes_a_profile_and_capabilities_see_it(config_dir, monkeypatch):
     from ventorum.hardware import tuner
@@ -89,6 +130,27 @@ def test_second_tuning_call_is_refused(config_dir):
     assert_error(p, "invalid_input", "a tuning run is in progress")
 
 
+def test_tune_tool_passes_the_load_limits(config_dir, monkeypatch):
+    seen = []
+
+    def fake(**kwargs):
+        seen.append(kwargs)
+        limits = {"threads": kwargs["max_threads"] or 4, "no_gpu": kwargs["no_gpu"]}
+        return {"settings": {}, "tuning_seconds": 0.0, "measurements": {"limits": limits}}
+
+    monkeypatch.setattr(tuner, "tune_machine", fake)
+    p = call_tool("ventorum_tune_machine", {"save": False, "max_threads": 2, "no_gpu": True})
+    assert p["status"] == "success", p
+    assert p["limits"] == {"threads": 2, "no_gpu": True}
+    p = call_tool("ventorum_tune_machine", {"save": False})
+    assert p["limits"] == {"threads": 4, "no_gpu": False}
+    assert [(k["max_threads"], k["no_gpu"]) for k in seen] == [(2, True), (None, False)]
+    for bad in (0, -1, 1.5, "2", True):
+        assert_error(call_tool("ventorum_tune_machine", {"max_threads": bad}), "invalid_input", "max_threads")
+    assert_error(call_tool("ventorum_tune_machine", {"no_gpu": "yes"}), "invalid_input", "no_gpu")
+    assert len(seen) == 2
+
+
 def test_tune_tool_refuses_non_boolean_inputs(config_dir):
     assert_error(call_tool("ventorum_tune_machine", {"quick": "yes"}), "invalid_input", "quick")
     assert_error(call_tool("ventorum_tune_machine", {"save": 1}), "invalid_input", "save")
@@ -105,7 +167,9 @@ def test_both_tools_are_listed_by_the_mcp_server():
     assert by_name["ventorum_machine_capabilities"]["inputSchema"]["additionalProperties"] is False
     tune = by_name["ventorum_tune_machine"]
     assert tune["inputSchema"]["additionalProperties"] is False
-    assert set(tune["inputSchema"]["properties"]) == {"quick", "save"}
+    assert set(tune["inputSchema"]["properties"]) == {"quick", "save", "max_threads", "no_gpu"}
+    assert tune["inputSchema"]["properties"]["max_threads"] == {
+        "type": "integer", "minimum": 1, "description": tune["inputSchema"]["properties"]["max_threads"]["description"]}
     strict_json(reply)
 
 
@@ -127,4 +191,28 @@ def test_profile_status_accepts_all_shared_schemas(config_dir):
     assert prof.active_profile() is None
     status_old, _ = agent_tools._profile_status(fp)
     assert status_old["status"] == "old schema"
+
+
+@pytest.mark.parametrize("loaded", [False, True])
+def test_profile_status_tracks_the_process_until_reload(config_dir, loaded):
+    fp = detector.get_machine_fingerprint()
+    data = {"schema": prof.SCHEMA_VERSION, "fingerprint": fp, "ventorum_version": "0.1.0", "quick": True}
+    path = prof.profile_path()
+    if loaded:
+        prof.save_profile(data)
+        os.utime(path, (1_600_000_000, 1_600_000_000))
+    active = prof.active_profile()
+    # Another process writes a profile without resetting this process.
+    path.write_text(json.dumps({**data, "ventorum_version": "0.2.0", "quick": False}), encoding="utf-8")
+    p = call_tool("ventorum_machine_capabilities", {})
+    assert p["profile"]["status"] == ("valid" if loaded else "none")
+    assert "newer" in p["advice"] and "restart" in p["advice"].lower()
+    assert prof.active_profile() is active
+    if loaded:
+        assert p["profile"]["ventorum_version"] == "0.1.0"
+        assert p["profile"]["quick"] is True
+    prof.reset_profile_cache()
+    status, advice = agent_tools._profile_status(fp)
+    assert status["status"] == "valid" and status["ventorum_version"] == "0.2.0"
+    assert status["quick"] is False and "newer" not in advice
 

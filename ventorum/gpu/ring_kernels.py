@@ -1,5 +1,5 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
-"""CUDA vortex-ring, steady-wake and far-wake tail kernels (NVIDIA Warp and PyTorch).
+"""GPU vortex-ring, steady-wake and far-wake tail kernels (NVIDIA Warp and PyTorch).
 
 This module provides the GPU counterparts of :mod:`ventorum.aero.vortex_ring`
 and :mod:`ventorum.unsteady.tail`:
@@ -7,12 +7,22 @@ and :mod:`ventorum.unsteady.tail`:
 * ``ring_velocity_gpu`` and ``ring_normal_influence_gpu``: unit-circulation
   velocity [1/m] and normal-velocity influence [1/m] of four-corner vortex
   rings and of rings with bent side polylines (camber or flap hinge nodes).
+* ``ring_velocity_sum_gpu``: strength-weighted sum of the ring velocities
+  [m/s] at each point, accumulated in float64 inside the kernel, without the
+  full influence tensor.
 * ``steady_wake_velocity_gpu`` and ``steady_wake_normal_influence_gpu``:
   unit-circulation velocity [1/m] and normal-velocity influence [1/m] of the
   semi-infinite steady trailing-edge wake closure.
 * ``harmonic_tail_velocity_gpu`` and ``harmonic_tail_normal_influence_gpu``:
   closed-form 3D semi-infinite harmonic far-wake tail on the GPU in
   complex128.
+
+The ring and steady-wake kernels have two backends with the same
+arguments: NVIDIA Warp (CUDA only, in this module) and PyTorch (any
+PyTorch GPU, :mod:`ventorum.gpu.ring_kernels_torch`). :func:`kernels`
+gives the kernels of the backend that :func:`ventorum.gpu.kernel_backend`
+selects for the family ``"ring"``. The far-wake tail is PyTorch code for
+both.
 
 Ground images are computed inside the kernels using the exact reflection
 identity of the Biot-Savart law: for a flat ground plane with unit normal
@@ -33,9 +43,15 @@ core regularisation and precision guards as :mod:`ventorum.gpu.kernels`:
 
 * ``"float64"`` matches the numpy reference kernels to round-off.
 * ``"float32"`` uses Dekker float32 pairs ``(hi, lo)`` for point-corner
-  differences (Dekker 1971) and float64 cross products ``(b - a) x (P - a)``
-  so points on segment lines, extended lines and at large coordinate offsets
-  retain single-precision accuracy.
+  differences (Dekker 1971). The collinearity-sensitive cross product
+  ``(b - a) x (P - a) = (P - a) x (P - b)`` of each segment, and the
+  products ``d x r`` and ``d . r`` of the steady wake rays, are compensated
+  float32 products of the double-float differences (error-free
+  transformations TwoSum and TwoProduct with FMA; Ogita, Rump and Oishi
+  2005; see :mod:`ventorum.gpu.compensated`). Points on segment lines,
+  extended lines and at large coordinate offsets so retain single-precision
+  accuracy without float64 arithmetic in the guard. The single-segment
+  kernel ``segment_vel`` (used only in float64) keeps the float64 product.
 
 Memory
 ------
@@ -55,6 +71,8 @@ References
   influence on rotor harmonic airloads", ASRL TR 178-1, MIT, 1975.
 * T. J. Dekker, "A floating-point technique for extending the available
   precision", Numerische Mathematik 18, 1971, pp. 224-242.
+* T. Ogita, S. M. Rump and S. Oishi, "Accurate sum and dot product", SIAM
+  Journal on Scientific Computing 26(6), 2005, pp. 1955-1988.
 """
 
 # No "from __future__ import annotations": Warp reads the type annotations of the
@@ -66,15 +84,23 @@ from types import SimpleNamespace
 
 import numpy as np
 import torch
-import warp as wp
 
 from ventorum.gpu import engine
 from ventorum.gpu import memory as gpu_memory
+from ventorum.gpu import ring_kernels_torch
 from ventorum.unsteady.tail import _n_wave_panels
+
+# NVIDIA Warp when it is installed, else the type tokens of the PyTorch kernels.
+wp = engine.wp
 
 _INV_4PI = 1.0 / (4.0 * math.pi)
 _FLOORS = {"float64": 1e-300, "float32": 1e-30}
 _TAIL_CHUNK_BYTES = 4_000_000
+# Fused ring sum: the rings are split into blocks so that a launch has about
+# this number of threads [-] when there are few points, and each block has at
+# least this number of rings [-].
+_SUM_TARGET_THREADS = 16384
+_SUM_MIN_RINGS_PER_BLOCK = 32
 
 _lock = threading.Lock()
 _built: dict = {}
@@ -256,8 +282,20 @@ class DeviceRingSet:
 # ---------------------------------------------------------------------------
 
 
+def _torch_backend() -> bool:
+    """Return True when the ring kernels of the PyTorch backend run (see :func:`ventorum.gpu.kernel_backend`)."""
+    from ventorum import gpu
+
+    return wp is engine.kernels_torch.TYPES or gpu.kernel_backend("ring") == "torch"
+
+
+def _view(t: torch.Tensor, dtype):
+    """Return the kernel argument of the tensor *t*: *t* for the PyTorch kernels, else its Warp view."""
+    return t if _torch_backend() else engine.warp_view(t, dtype)
+
+
 def kernels(precision: str) -> SimpleNamespace:
-    """Return the Warp ring kernels for *precision* (``"float32"`` or ``"float64"``).
+    """Return the ring kernels for *precision* (``"float32"`` or ``"float64"``) of the selected backend.
 
     Parameters
     ----------
@@ -267,8 +305,11 @@ def kernels(precision: str) -> SimpleNamespace:
     Returns
     -------
     types.SimpleNamespace
-        Compiled Warp kernel functions and type constants.
+        The kernel functions (compiled Warp kernels, or the PyTorch kernels
+        of :mod:`ventorum.gpu.ring_kernels_torch`) and type constants.
     """
+    if _torch_backend():
+        return ring_kernels_torch.kernels(precision)
     with _lock:
         ns = _built.get(precision)
         if ns is None:
@@ -282,6 +323,9 @@ def kernels(precision: str) -> SimpleNamespace:
 
 
 def _build(precision: str) -> SimpleNamespace:  # noqa: C901 - one Warp closure per precision
+    # Warp code: imported here, so that this module imports without Warp.
+    from ventorum.gpu.compensated import pair_cross3, pair_dot3, pair_sub3
+
     T = wp.float64 if precision == "float64" else wp.float32
     vec = wp.vec3d if precision == "float64" else wp.vec3f
     floor = _FLOORS[precision]
@@ -418,6 +462,28 @@ def _build(precision: str) -> SimpleNamespace:  # noqa: C901 - one Warp closure 
             return seg_c(c, r1, r2, tvec(r0_64), i1, i2, rc2)
 
     @wp.func(module=module)
+    def ring_seg_pair(
+        rah: wp.vec3f,
+        ral: wp.vec3f,
+        rbh: wp.vec3f,
+        rbl: wp.vec3f,
+        r1: vec,
+        r2: vec,
+        i1: T,
+        i2: T,
+        rc2: T,
+    ):
+        # float32 finite segment a -> b from the double-float differences
+        # ra = P - a and rb = P - b (float32 pairs). b - a = ra - rb, and the
+        # collinearity-sensitive cross product (b - a) x (P - a) = ra x rb is
+        # compensated (see ventorum.gpu.compensated). Zero-length segments
+        # give zero.
+        r0 = diff2(rah, ral, rbh, rbl)
+        if r0[0] == T(0.0) and r0[1] == T(0.0) and r0[2] == T(0.0):
+            return vec()
+        return seg_c(pair_cross3(rah, ral, rbh, rbl), r1, r2, r0, i1, i2, rc2)
+
+    @wp.func(module=module)
     def ring_vel_quad_one(
         P64: wp.vec3d,
         Ph: wp.vec3f,
@@ -428,33 +494,44 @@ def _build(precision: str) -> SimpleNamespace:  # noqa: C901 - one Warp closure 
         j: int,
         rc2: T,
     ):
-        c0 = corners[j, 0]
-        c1 = corners[j, 1]
-        c2 = corners[j, 2]
-        c3 = corners[j, 3]
-        r0 = vec()
-        r1 = vec()
-        r2 = vec()
-        r3 = vec()
         if wp.static(is64):
+            c0 = corners[j, 0]
+            c1 = corners[j, 1]
+            c2 = corners[j, 2]
+            c3 = corners[j, 3]
             r0 = P64 - c0
             r1 = P64 - c1
             r2 = P64 - c2
             r3 = P64 - c3
+            i0 = inv_norm(r0)
+            i1 = inv_norm(r1)
+            i2 = inv_norm(r2)
+            i3 = inv_norm(r3)
+            v = ring_seg(P64, c0, c1, r0, r1, i0, i1, rc2)
+            v = v + ring_seg(P64, c1, c2, r1, r2, i1, i2, rc2)
+            v = v + ring_seg(P64, c2, c3, r2, r3, i2, i3, rc2)
+            v = v + ring_seg(P64, c3, c0, r3, r0, i3, i0, rc2)
+            return v
         else:
+            # float32: double-float point-corner differences for the cross
+            # products, float32 differences for the rest of the formula.
+            h0, l0 = pair_sub3(Ph, Pl, Ch[j, 0], Cl[j, 0])
+            h1, l1 = pair_sub3(Ph, Pl, Ch[j, 1], Cl[j, 1])
+            h2, l2 = pair_sub3(Ph, Pl, Ch[j, 2], Cl[j, 2])
+            h3, l3 = pair_sub3(Ph, Pl, Ch[j, 3], Cl[j, 3])
             r0 = diff2(Ph, Pl, Ch[j, 0], Cl[j, 0])
             r1 = diff2(Ph, Pl, Ch[j, 1], Cl[j, 1])
             r2 = diff2(Ph, Pl, Ch[j, 2], Cl[j, 2])
             r3 = diff2(Ph, Pl, Ch[j, 3], Cl[j, 3])
-        i0 = inv_norm(r0)
-        i1 = inv_norm(r1)
-        i2 = inv_norm(r2)
-        i3 = inv_norm(r3)
-        v = ring_seg(P64, c0, c1, r0, r1, i0, i1, rc2)
-        v = v + ring_seg(P64, c1, c2, r1, r2, i1, i2, rc2)
-        v = v + ring_seg(P64, c2, c3, r2, r3, i2, i3, rc2)
-        v = v + ring_seg(P64, c3, c0, r3, r0, i3, i0, rc2)
-        return v
+            i0 = inv_norm(r0)
+            i1 = inv_norm(r1)
+            i2 = inv_norm(r2)
+            i3 = inv_norm(r3)
+            v = ring_seg_pair(h0, l0, h1, l1, r0, r1, i0, i1, rc2)
+            v = v + ring_seg_pair(h1, l1, h2, l2, r1, r2, i1, i2, rc2)
+            v = v + ring_seg_pair(h2, l2, h3, l3, r2, r3, i2, i3, rc2)
+            v = v + ring_seg_pair(h3, l3, h0, l0, r3, r0, i3, i0, rc2)
+            return v
 
     @wp.func(module=module)
     def ring_vel_poly_one(
@@ -471,79 +548,124 @@ def _build(precision: str) -> SimpleNamespace:  # noqa: C901 - one Warp closure 
         j: int,
         rc2: T,
     ):
-        c0 = corners[j, 0]
-        c1 = corners[j, 1]
-        c2 = corners[j, 2]
-        c3 = corners[j, 3]
-        r0 = vec()
-        r1 = vec()
-        r2 = vec()
-        r3 = vec()
         if wp.static(is64):
+            c0 = corners[j, 0]
+            c1 = corners[j, 1]
+            c2 = corners[j, 2]
+            c3 = corners[j, 3]
             r0 = P64 - c0
             r1 = P64 - c1
             r2 = P64 - c2
             r3 = P64 - c3
+            i0 = inv_norm(r0)
+            i1 = inv_norm(r1)
+            i2 = inv_norm(r2)
+            i3 = inv_norm(r3)
+
+            # Leading bound segment: c0 -> c1.
+            v = ring_seg(P64, c0, c1, r0, r1, i0, i1, rc2)
+
+            # Right side polyline: c1 -> sn[j, 0, 0..cr-1] -> c2.
+            cr = sc[j, 0]
+            if cr == 0:
+                v = v + ring_seg(P64, c1, c2, r1, r2, i1, i2, rc2)
+            else:
+                pa = c1
+                ra = r1
+                ia = i1
+                for k in range(cr):
+                    pb = sn[j, 0, k]
+                    rb = P64 - pb
+                    ib = inv_norm(rb)
+                    v = v + ring_seg(P64, pa, pb, ra, rb, ia, ib, rc2)
+                    pa = pb
+                    ra = rb
+                    ia = ib
+                v = v + ring_seg(P64, pa, c2, ra, r2, ia, i2, rc2)
+
+            # Trailing spanwise segment: c2 -> c3.
+            v = v + ring_seg(P64, c2, c3, r2, r3, i2, i3, rc2)
+
+            # Left side polyline: c3 -> sn[j, 1, 0..cl-1] -> c0.
+            cl = sc[j, 1]
+            if cl == 0:
+                v = v + ring_seg(P64, c3, c0, r3, r0, i3, i0, rc2)
+            else:
+                pa = c3
+                ra = r3
+                ia = i3
+                for k in range(cl):
+                    pb = sn[j, 1, k]
+                    rb = P64 - pb
+                    ib = inv_norm(rb)
+                    v = v + ring_seg(P64, pa, pb, ra, rb, ia, ib, rc2)
+                    pa = pb
+                    ra = rb
+                    ia = ib
+                v = v + ring_seg(P64, pa, c0, ra, r0, ia, i0, rc2)
+            return v
         else:
+            # float32: double-float point-node differences (h, l) for the
+            # cross products, float32 differences r for the rest.
+            h0, l0 = pair_sub3(Ph, Pl, Ch[j, 0], Cl[j, 0])
+            h1, l1 = pair_sub3(Ph, Pl, Ch[j, 1], Cl[j, 1])
+            h2, l2 = pair_sub3(Ph, Pl, Ch[j, 2], Cl[j, 2])
+            h3, l3 = pair_sub3(Ph, Pl, Ch[j, 3], Cl[j, 3])
             r0 = diff2(Ph, Pl, Ch[j, 0], Cl[j, 0])
             r1 = diff2(Ph, Pl, Ch[j, 1], Cl[j, 1])
             r2 = diff2(Ph, Pl, Ch[j, 2], Cl[j, 2])
             r3 = diff2(Ph, Pl, Ch[j, 3], Cl[j, 3])
-        i0 = inv_norm(r0)
-        i1 = inv_norm(r1)
-        i2 = inv_norm(r2)
-        i3 = inv_norm(r3)
+            i0 = inv_norm(r0)
+            i1 = inv_norm(r1)
+            i2 = inv_norm(r2)
+            i3 = inv_norm(r3)
 
-        # Leading bound segment: c0 -> c1.
-        v = ring_seg(P64, c0, c1, r0, r1, i0, i1, rc2)
+            # Leading bound segment: c0 -> c1.
+            v = ring_seg_pair(h0, l0, h1, l1, r0, r1, i0, i1, rc2)
 
-        # Right side polyline: c1 -> sn[j, 0, 0..cr-1] -> c2.
-        cr = sc[j, 0]
-        if cr == 0:
-            v = v + ring_seg(P64, c1, c2, r1, r2, i1, i2, rc2)
-        else:
-            pa = c1
-            ra = r1
-            ia = i1
-            for k in range(cr):
-                pb = sn[j, 0, k]
-                rb = vec()
-                if wp.static(is64):
-                    rb = P64 - pb
-                else:
+            # Right side polyline: c1 -> sn[j, 0, 0..cr-1] -> c2.
+            cr = sc[j, 0]
+            if cr == 0:
+                v = v + ring_seg_pair(h1, l1, h2, l2, r1, r2, i1, i2, rc2)
+            else:
+                ha = h1
+                la = l1
+                ra = r1
+                ia = i1
+                for k in range(cr):
+                    hb, lb = pair_sub3(Ph, Pl, SNh[j, 0, k], SNl[j, 0, k])
                     rb = diff2(Ph, Pl, SNh[j, 0, k], SNl[j, 0, k])
-                ib = inv_norm(rb)
-                v = v + ring_seg(P64, pa, pb, ra, rb, ia, ib, rc2)
-                pa = pb
-                ra = rb
-                ia = ib
-            v = v + ring_seg(P64, pa, c2, ra, r2, ia, i2, rc2)
+                    ib = inv_norm(rb)
+                    v = v + ring_seg_pair(ha, la, hb, lb, ra, rb, ia, ib, rc2)
+                    ha = hb
+                    la = lb
+                    ra = rb
+                    ia = ib
+                v = v + ring_seg_pair(ha, la, h2, l2, ra, r2, ia, i2, rc2)
 
-        # Trailing spanwise segment: c2 -> c3.
-        v = v + ring_seg(P64, c2, c3, r2, r3, i2, i3, rc2)
+            # Trailing spanwise segment: c2 -> c3.
+            v = v + ring_seg_pair(h2, l2, h3, l3, r2, r3, i2, i3, rc2)
 
-        # Left side polyline: c3 -> sn[j, 1, 0..cl-1] -> c0.
-        cl = sc[j, 1]
-        if cl == 0:
-            v = v + ring_seg(P64, c3, c0, r3, r0, i3, i0, rc2)
-        else:
-            pa = c3
-            ra = r3
-            ia = i3
-            for k in range(cl):
-                pb = sn[j, 1, k]
-                rb = vec()
-                if wp.static(is64):
-                    rb = P64 - pb
-                else:
+            # Left side polyline: c3 -> sn[j, 1, 0..cl-1] -> c0.
+            cl = sc[j, 1]
+            if cl == 0:
+                v = v + ring_seg_pair(h3, l3, h0, l0, r3, r0, i3, i0, rc2)
+            else:
+                ha = h3
+                la = l3
+                ra = r3
+                ia = i3
+                for k in range(cl):
+                    hb, lb = pair_sub3(Ph, Pl, SNh[j, 1, k], SNl[j, 1, k])
                     rb = diff2(Ph, Pl, SNh[j, 1, k], SNl[j, 1, k])
-                ib = inv_norm(rb)
-                v = v + ring_seg(P64, pa, pb, ra, rb, ia, ib, rc2)
-                pa = pb
-                ra = rb
-                ia = ib
-            v = v + ring_seg(P64, pa, c0, ra, r0, ia, i0, rc2)
-        return v
+                    ib = inv_norm(rb)
+                    v = v + ring_seg_pair(ha, la, hb, lb, ra, rb, ia, ib, rc2)
+                    ha = hb
+                    la = lb
+                    ra = rb
+                    ia = ib
+                v = v + ring_seg_pair(ha, la, h0, l0, ra, r0, ia, i0, rc2)
+            return v
 
     @wp.func(module=module)
     def steady_wake_vel_one(
@@ -557,34 +679,41 @@ def _build(precision: str) -> SimpleNamespace:  # noqa: C901 - one Warp closure 
         trh: wp.array(dtype=wp.vec3f),
         trl: wp.array(dtype=wp.vec3f),
         wd: wp.array(dtype=wp.vec3d),
+        wdh: wp.array(dtype=wp.vec3f),
+        wdl: wp.array(dtype=wp.vec3f),
         j: int,
         rc2: T,
     ):
-        pl64 = tl[j]
-        pr64 = tr[j]
-        d64 = wd[j]
-        rl = vec()
-        rr = vec()
         if wp.static(is64):
+            pl64 = tl[j]
+            pr64 = tr[j]
+            d64 = wd[j]
             rl = P64 - pl64
             rr = P64 - pr64
+            il = inv_norm(rl)
+            ir = inv_norm(rr)
+            v = ring_seg(P64, pl64, pr64, rl, rr, il, ir, rc2)
+            v = v + ray(rr, ir, d64, rc2) - ray(rl, il, d64, rc2)
+            return v
         else:
+            # float32: the bound segment as in the rings; the products d x r
+            # and d . r of the wake rays are compensated from the
+            # double-float differences r and the pair of d.
+            hl, ll = pair_sub3(Ph, Pl, tlh[j], tll[j])
+            hr, lr = pair_sub3(Ph, Pl, trh[j], trl[j])
             rl = diff2(Ph, Pl, tlh[j], tll[j])
             rr = diff2(Ph, Pl, trh[j], trl[j])
-        il = inv_norm(rl)
-        ir = inv_norm(rr)
-        v = ring_seg(P64, pl64, pr64, rl, rr, il, ir, rc2)
-        if wp.static(is64):
-            v = v + ray(rr, ir, d64, rc2) - ray(rl, il, d64, rc2)
-        else:
-            r64_r = P64 - pr64
-            r64_l = P64 - pl64
-            cr = tvec(wp.cross(d64, r64_r))
-            cl = tvec(wp.cross(d64, r64_l))
-            drr = T(wp.dot(d64, r64_r))
-            drl = T(wp.dot(d64, r64_l))
+            il = inv_norm(rl)
+            ir = inv_norm(rr)
+            v = ring_seg_pair(hl, ll, hr, lr, rl, rr, il, ir, rc2)
+            dh = wdh[j]
+            dl = wdl[j]
+            cr = pair_cross3(dh, dl, hr, lr)
+            cl = pair_cross3(dh, dl, hl, ll)
+            drr = pair_dot3(dh, dl, hr, lr)
+            drl = pair_dot3(dh, dl, hl, ll)
             v = v + ray_pre(cr, drr, T(1.0) / ir, rc2) - ray_pre(cl, drl, T(1.0) / il, rc2)
-        return v
+            return v
 
     @wp.func(module=module)
     def eval_quad_with_img(
@@ -658,6 +787,8 @@ def _build(precision: str) -> SimpleNamespace:  # noqa: C901 - one Warp closure 
         trh: wp.array(dtype=wp.vec3f),
         trl: wp.array(dtype=wp.vec3f),
         wd: wp.array(dtype=wp.vec3d),
+        wdh: wp.array(dtype=wp.vec3f),
+        wdl: wp.array(dtype=wp.vec3f),
         j: int,
         rc2: T,
         img_mode: int,
@@ -666,15 +797,15 @@ def _build(precision: str) -> SimpleNamespace:  # noqa: C901 - one Warp closure 
     ):
         v = vec()
         if img_mode != 2:
-            v = steady_wake_vel_one(P64, Ph, Pl, tl, tlh, tll, tr, trh, trl, wd, j, rc2)
+            v = steady_wake_vel_one(P64, Ph, Pl, tl, tlh, tll, tr, trh, trl, wd, wdh, wdl, j, rc2)
         if img_mode != 0:
             P_img = mirror_point(P64, gk, go)
             if wp.static(is64):
-                vi = steady_wake_vel_one(P_img, Ph, Pl, tl, tlh, tll, tr, trh, trl, wd, j, rc2)
+                vi = steady_wake_vel_one(P_img, Ph, Pl, tl, tlh, tll, tr, trh, trl, wd, wdh, wdl, j, rc2)
             else:
                 Pih = wp.vec3f(P_img)
                 Pil = wp.vec3f(P_img - wp.vec3d(Pih))
-                vi = steady_wake_vel_one(P_img, Pih, Pil, tl, tlh, tll, tr, trh, trl, wd, j, rc2)
+                vi = steady_wake_vel_one(P_img, Pih, Pil, tl, tlh, tll, tr, trh, trl, wd, wdh, wdl, j, rc2)
             v = v + mirror_dir(vi, tvec(gk))
         return v
 
@@ -694,7 +825,8 @@ def _build(precision: str) -> SimpleNamespace:  # noqa: C901 - one Warp closure 
         outT: wp.array2d(dtype=vec),
     ):
         j, i = wp.tid()
-        c2 = rc2[j, i] if rc_is_2d != 0 else rc2[j, 0]
+        k = j % rc2.shape[0]
+        c2 = rc2[k, i] if rc_is_2d != 0 else rc2[k, 0]
         ph = wp.vec3f()
         pl = wp.vec3f()
         if wp.static(not is64):
@@ -719,7 +851,8 @@ def _build(precision: str) -> SimpleNamespace:  # noqa: C901 - one Warp closure 
         outT: wp.array2d(dtype=T),
     ):
         j, i = wp.tid()
-        c2 = rc2[j, i] if rc_is_2d != 0 else rc2[j, 0]
+        k = j % rc2.shape[0]
+        c2 = rc2[k, i] if rc_is_2d != 0 else rc2[k, 0]
         ph = wp.vec3f()
         pl = wp.vec3f()
         if wp.static(not is64):
@@ -748,7 +881,8 @@ def _build(precision: str) -> SimpleNamespace:  # noqa: C901 - one Warp closure 
         outT: wp.array2d(dtype=vec),
     ):
         j, i = wp.tid()
-        c2 = rc2[j, i] if rc_is_2d != 0 else rc2[j, 0]
+        k = j % rc2.shape[0]
+        c2 = rc2[k, i] if rc_is_2d != 0 else rc2[k, 0]
         ph = wp.vec3f()
         pl = wp.vec3f()
         if wp.static(not is64):
@@ -779,7 +913,8 @@ def _build(precision: str) -> SimpleNamespace:  # noqa: C901 - one Warp closure 
         outT: wp.array2d(dtype=T),
     ):
         j, i = wp.tid()
-        c2 = rc2[j, i] if rc_is_2d != 0 else rc2[j, 0]
+        k = j % rc2.shape[0]
+        c2 = rc2[k, i] if rc_is_2d != 0 else rc2[k, 0]
         ph = wp.vec3f()
         pl = wp.vec3f()
         if wp.static(not is64):
@@ -789,6 +924,84 @@ def _build(precision: str) -> SimpleNamespace:  # noqa: C901 - one Warp closure 
             P[i], ph, pl, corners, Ch, Cl, sn, SNh, SNl, sc, j, c2, img_mode, gk, go,
         )
         outT[j, i] = wp.dot(v, N[i])
+
+    @wp.kernel(module=module)
+    def ring_vel_sum_quad(
+        P: wp.array(dtype=wp.vec3d),
+        Ph: wp.array(dtype=wp.vec3f),
+        Pl: wp.array(dtype=wp.vec3f),
+        corners: wp.array2d(dtype=wp.vec3d),
+        Ch: wp.array2d(dtype=wp.vec3f),
+        Cl: wp.array2d(dtype=wp.vec3f),
+        gamma: wp.array(dtype=wp.float64),
+        rc2: wp.array2d(dtype=T),
+        rc_is_2d: int,
+        img_mode: int,
+        gk: wp.vec3d,
+        go: wp.float64,
+        per_block: int,
+        outS: wp.array2d(dtype=wp.vec3d),
+    ):
+        # One thread per (ring block, point): sum gamma_j * v_j over the rings
+        # of the block in float64. The rings of a block are in ascending order.
+        b, i = wp.tid()
+        n = corners.shape[0]
+        j0 = b * per_block
+        j1 = wp.min(n, j0 + per_block)
+        P64 = P[i]
+        ph = wp.vec3f()
+        pl = wp.vec3f()
+        if wp.static(not is64):
+            ph = Ph[i]
+            pl = Pl[i]
+        acc = wp.vec3d()
+        for j in range(j0, j1):
+            k = j % rc2.shape[0]
+            c2 = rc2[k, i] if rc_is_2d != 0 else rc2[k, 0]
+            v = eval_quad_with_img(P64, ph, pl, corners, Ch, Cl, j, c2, img_mode, gk, go)
+            acc = acc + gamma[j] * wp.vec3d(v)
+        outS[b, i] = acc
+
+    @wp.kernel(module=module)
+    def ring_vel_sum_poly(
+        P: wp.array(dtype=wp.vec3d),
+        Ph: wp.array(dtype=wp.vec3f),
+        Pl: wp.array(dtype=wp.vec3f),
+        corners: wp.array2d(dtype=wp.vec3d),
+        Ch: wp.array2d(dtype=wp.vec3f),
+        Cl: wp.array2d(dtype=wp.vec3f),
+        sn: wp.array3d(dtype=wp.vec3d),
+        SNh: wp.array3d(dtype=wp.vec3f),
+        SNl: wp.array3d(dtype=wp.vec3f),
+        sc: wp.array2d(dtype=wp.int32),
+        gamma: wp.array(dtype=wp.float64),
+        rc2: wp.array2d(dtype=T),
+        rc_is_2d: int,
+        img_mode: int,
+        gk: wp.vec3d,
+        go: wp.float64,
+        per_block: int,
+        outS: wp.array2d(dtype=wp.vec3d),
+    ):
+        b, i = wp.tid()
+        n = corners.shape[0]
+        j0 = b * per_block
+        j1 = wp.min(n, j0 + per_block)
+        P64 = P[i]
+        ph = wp.vec3f()
+        pl = wp.vec3f()
+        if wp.static(not is64):
+            ph = Ph[i]
+            pl = Pl[i]
+        acc = wp.vec3d()
+        for j in range(j0, j1):
+            k = j % rc2.shape[0]
+            c2 = rc2[k, i] if rc_is_2d != 0 else rc2[k, 0]
+            v = eval_poly_with_img(
+                P64, ph, pl, corners, Ch, Cl, sn, SNh, SNl, sc, j, c2, img_mode, gk, go,
+            )
+            acc = acc + gamma[j] * wp.vec3d(v)
+        outS[b, i] = acc
 
     @wp.kernel(module=module)
     def steady_wake_vel(
@@ -802,6 +1015,8 @@ def _build(precision: str) -> SimpleNamespace:  # noqa: C901 - one Warp closure 
         trh: wp.array(dtype=wp.vec3f),
         trl: wp.array(dtype=wp.vec3f),
         wd: wp.array(dtype=wp.vec3d),
+        wdh: wp.array(dtype=wp.vec3f),
+        wdl: wp.array(dtype=wp.vec3f),
         rc2: wp.array2d(dtype=T),
         rc_is_2d: int,
         img_mode: int,
@@ -817,7 +1032,7 @@ def _build(precision: str) -> SimpleNamespace:  # noqa: C901 - one Warp closure 
             ph = Ph[i]
             pl = Pl[i]
         outT[j, i] = eval_wake_with_img(
-            P[i], ph, pl, tl, tlh, tll, tr, trh, trl, wd, j, c2, img_mode, gk, go,
+            P[i], ph, pl, tl, tlh, tll, tr, trh, trl, wd, wdh, wdl, j, c2, img_mode, gk, go,
         )
 
     @wp.kernel(module=module)
@@ -833,6 +1048,8 @@ def _build(precision: str) -> SimpleNamespace:  # noqa: C901 - one Warp closure 
         trh: wp.array(dtype=wp.vec3f),
         trl: wp.array(dtype=wp.vec3f),
         wd: wp.array(dtype=wp.vec3d),
+        wdh: wp.array(dtype=wp.vec3f),
+        wdl: wp.array(dtype=wp.vec3f),
         rc2: wp.array2d(dtype=T),
         rc_is_2d: int,
         img_mode: int,
@@ -848,7 +1065,7 @@ def _build(precision: str) -> SimpleNamespace:  # noqa: C901 - one Warp closure 
             ph = Ph[i]
             pl = Pl[i]
         v = eval_wake_with_img(
-            P[i], ph, pl, tl, tlh, tll, tr, trh, trl, wd, j, c2, img_mode, gk, go,
+            P[i], ph, pl, tl, tlh, tll, tr, trh, trl, wd, wdh, wdl, j, c2, img_mode, gk, go,
         )
         outT[j, i] = wp.dot(v, N[i])
 
@@ -881,6 +1098,8 @@ def _build(precision: str) -> SimpleNamespace:  # noqa: C901 - one Warp closure 
         ring_normal_quad=ring_normal_quad,
         ring_vel_poly=ring_vel_poly,
         ring_normal_poly=ring_normal_poly,
+        ring_vel_sum_quad=ring_vel_sum_quad,
+        ring_vel_sum_poly=ring_vel_sum_poly,
         steady_wake_vel=steady_wake_vel,
         steady_wake_normal=steady_wake_normal,
         segment_vel=segment_vel,
@@ -915,8 +1134,17 @@ def _broadcast_wake_dir(wake_dir, n: int) -> np.ndarray:
     raise ValueError(f"Expected wake_dir of shape (3,) or ({n}, 3), got {wd.shape}.")
 
 
+class _StripCore:
+    """Hold CUDA core radii [m] that repeat over complete wake strip rows."""
+
+    def __init__(self, radii: torch.Tensor) -> None:
+        self.radii = radii
+
+
 def _pack_rc2_gpu(rc, m: int, n: int, t_dtype: torch.dtype) -> tuple[torch.Tensor, int]:
-    """Pack squared core radius [m^2] on GPU as shape ``(n, 1)`` or ``(n, m)``."""
+    """Pack squared core radii [m^2] by ring, or by strip for internal wake calls."""
+    if isinstance(rc, _StripCore):
+        return _pack_rc2_gpu(rc.radii, m, int(rc.radii.shape[-1]), t_dtype)
     dev = engine._dev()
     if isinstance(rc, torch.Tensor):
         t = rc.to(device=dev, dtype=torch.float64)
@@ -945,12 +1173,19 @@ def _pack_rc2_gpu(rc, m: int, n: int, t_dtype: torch.dtype) -> tuple[torch.Tenso
     raise ValueError(f"Expected rc to be scalar, 1-D or 2-D, got shape {arr.shape}.")
 
 
-def _ground_params(ground, img_mode: int | None) -> tuple[int, wp.vec3d, float]:
-    """Return ``(img_mode, gk_vec3d, go_float)`` for a Warp kernel launch."""
+def _vec3d(x, y, z):
+    """Return a 3-vector kernel argument: a Warp vec3d, or a float tuple for the PyTorch kernels."""
+    if _torch_backend():
+        return (float(x), float(y), float(z))
+    return wp.vec3d(x, y, z)
+
+
+def _ground_params(ground, img_mode: int | None):
+    """Return ``(img_mode, gk, go_float)`` for a kernel launch (*gk* from :func:`_vec3d`)."""
     if ground is None:
         if img_mode is not None and img_mode != 0:
             raise ValueError("img_mode != 0 requires a ground plane.")
-        return 0, wp.vec3d(0.0, 0.0, 1.0), 0.0
+        return 0, _vec3d(0.0, 0.0, 1.0), 0.0
     mode = 1 if img_mode is None else int(img_mode)
     if isinstance(ground, tuple):
         gk_arr, go = ground
@@ -959,7 +1194,7 @@ def _ground_params(ground, img_mode: int | None) -> tuple[int, wp.vec3d, float]:
     else:
         gk_np = np.asarray(ground.normal, dtype=np.float64)
         go_f = float(ground.offset)
-    return mode, wp.vec3d(float(gk_np[0]), float(gk_np[1]), float(gk_np[2])), go_f
+    return mode, _vec3d(float(gk_np[0]), float(gk_np[1]), float(gk_np[2])), go_f
 
 
 def _pairs_or_dummy(t64: torch.Tensor, is32: bool) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1041,7 +1276,7 @@ def ring_velocity_gpu(
         ``0`` real only, ``1`` real plus ground image (default when *ground*
         is given), ``2`` ground image only (with circulation sign ``-1``).
     precision : {'float64', 'float32'}, optional
-        Warp kernel arithmetic precision (default ``"float64"``).
+        Kernel arithmetic precision (default ``"float64"``).
     out_tensor : bool, optional
         When True return a CUDA :class:`torch.Tensor` of shape ``(M, N, 3)``;
         when False (default) return a host float64 :class:`numpy.ndarray`.
@@ -1075,12 +1310,12 @@ def ring_velocity_gpu(
             k.ring_vel_poly,
             (n, m),
             [
-                engine.view(P64, wp.vec3d), engine.view(Ph, wp.vec3f), engine.view(Pl, wp.vec3f),
-                engine.view(C64, wp.vec3d), engine.view(Ch, wp.vec3f), engine.view(Cl, wp.vec3f),
-                engine.view(SN64, wp.vec3d), engine.view(SNh, wp.vec3f), engine.view(SNl, wp.vec3f),
-                engine.view(SC32, wp.int32),
-                engine.view(rc2, k.T), rc_is_2d, mode, gk, go,
-                engine.view(outT, k.vec),
+                _view(P64, wp.vec3d), _view(Ph, wp.vec3f), _view(Pl, wp.vec3f),
+                _view(C64, wp.vec3d), _view(Ch, wp.vec3f), _view(Cl, wp.vec3f),
+                _view(SN64, wp.vec3d), _view(SNh, wp.vec3f), _view(SNl, wp.vec3f),
+                _view(SC32, wp.int32),
+                _view(rc2, k.T), rc_is_2d, mode, gk, go,
+                _view(outT, k.vec),
             ],
         )
     else:
@@ -1088,15 +1323,117 @@ def ring_velocity_gpu(
             k.ring_vel_quad,
             (n, m),
             [
-                engine.view(P64, wp.vec3d), engine.view(Ph, wp.vec3f), engine.view(Pl, wp.vec3f),
-                engine.view(C64, wp.vec3d), engine.view(Ch, wp.vec3f), engine.view(Cl, wp.vec3f),
-                engine.view(rc2, k.T), rc_is_2d, mode, gk, go,
-                engine.view(outT, k.vec),
+                _view(P64, wp.vec3d), _view(Ph, wp.vec3f), _view(Pl, wp.vec3f),
+                _view(C64, wp.vec3d), _view(Ch, wp.vec3f), _view(Cl, wp.vec3f),
+                _view(rc2, k.T), rc_is_2d, mode, gk, go,
+                _view(outT, k.vec),
             ],
         )
 
     out = outT.transpose(0, 1)
     return out if out_tensor else out.double().cpu().numpy()
+
+
+def _sum_blocks(m: int, n: int) -> tuple[int, int]:
+    """Return ``(n_blocks, rings_per_block)`` of the fused ring sum for *m* points and *n* rings."""
+    want = max(1, -(-_SUM_TARGET_THREADS // m))
+    n_blocks = max(1, min(want, -(-n // _SUM_MIN_RINGS_PER_BLOCK)))
+    per_block = -(-n // n_blocks)
+    return -(-n // per_block), per_block
+
+
+def ring_velocity_sum_gpu(
+    P,
+    corners,
+    rc,
+    gamma,
+    *,
+    side_nodes=None,
+    side_counts=None,
+    ground=None,
+    img_mode: int | None = None,
+    precision: str = "float64",
+) -> torch.Tensor:
+    """Compute the strength-weighted sum of vortex-ring velocities [m/s] on the GPU.
+
+    The result is ``sum_j gamma_j v_j(P)``, with ``v_j`` the unit-circulation
+    velocity of :func:`ring_velocity_gpu` (Katz and Plotkin vortex rings,
+    Scully core, ground images inside the kernel). The kernel accumulates the
+    sum in float64 for each point and does not make the ``(M, N, 3)`` tensor.
+    The ring kernels use *precision*; the sum is always float64. The kernels
+    are those of the selected kernel backend (NVIDIA Warp or PyTorch).
+
+    Parameters
+    ----------
+    P : numpy.ndarray or torch.Tensor
+        Evaluation points [m], shape ``(M, 3)``.
+    corners : numpy.ndarray or torch.Tensor
+        Ring corner coordinates [m], shape ``(N, 4, 3)``.
+    rc : float, numpy.ndarray or torch.Tensor
+        Core radius [m], scalar, shape ``(N,)`` or shape ``(M, N)``.
+    gamma : numpy.ndarray or torch.Tensor
+        Ring circulations [m^2/s], shape ``(N,)``.
+    side_nodes : numpy.ndarray, torch.Tensor or None, optional
+        Padded intermediate bent side-edge nodes [m], shape ``(N, 2, K, 3)``.
+    side_counts : numpy.ndarray, torch.Tensor or None, optional
+        Active intermediate node counts per side edge [-], shape ``(N, 2)``.
+    ground : GroundPlane, tuple or None, optional
+        Flat ground plane (or ``(normal, offset)`` tuple) for ground images
+        inside the kernel.
+    img_mode : int or None, optional
+        ``0`` real only, ``1`` real plus ground image (default when *ground*
+        is given), ``2`` ground image only (with circulation sign ``-1``).
+    precision : {'float64', 'float32'}, optional
+        Ring kernel arithmetic precision (default ``"float64"``).
+
+    Returns
+    -------
+    torch.Tensor
+        Total induced velocity [m/s], CUDA float64, shape ``(M, 3)``.
+    """
+    P64 = _as_cuda_f64(P)
+    C64 = _as_cuda_f64(corners)
+    G64 = _as_cuda_f64(gamma)
+    if P64.ndim != 2 or P64.shape[1] != 3:
+        raise ValueError(f"Expected P of shape (M, 3), got {tuple(P64.shape)}.")
+    if C64.ndim != 3 or tuple(C64.shape[1:]) != (4, 3):
+        raise ValueError(f"Expected corners of shape (N, 4, 3), got {tuple(C64.shape)}.")
+    m, n = int(P64.shape[0]), int(C64.shape[0])
+    if tuple(G64.shape) != (n,):
+        raise ValueError(f"Expected gamma of shape ({n},), got {tuple(G64.shape)}.")
+    if m == 0 or n == 0:
+        return torch.zeros((m, 3), dtype=torch.float64, device=engine._dev())
+
+    k = kernels(precision)
+    t_dtype = engine.torch_dtype(precision)
+    is32 = precision == "float32"
+    Ph, Pl = _pairs_or_dummy(P64, is32)
+    Ch, Cl = _pairs_or_dummy(C64, is32)
+    rc2, rc_is_2d = _pack_rc2_gpu(rc, m, n, t_dtype)
+    mode, gk, go = _ground_params(ground, img_mode)
+    n_blocks, per_block = _sum_blocks(m, n)
+    outS = torch.empty((n_blocks, m, 3), dtype=torch.float64, device=engine._dev())
+
+    head = [
+        _view(P64, wp.vec3d), _view(Ph, wp.vec3f), _view(Pl, wp.vec3f),
+        _view(C64, wp.vec3d), _view(Ch, wp.vec3f), _view(Cl, wp.vec3f),
+    ]
+    tail = [
+        _view(G64, wp.float64), _view(rc2, k.T), rc_is_2d, mode, gk, go, per_block,
+        _view(outS, wp.vec3d),
+    ]
+    if _has_active_poly(n, side_nodes, side_counts):
+        SN64 = _as_cuda_f64(side_nodes)
+        SC32 = _as_cuda_i32(side_counts)
+        SNh, SNl = _pairs_or_dummy(SN64, is32)
+        poly = [
+            _view(SN64, wp.vec3d), _view(SNh, wp.vec3f), _view(SNl, wp.vec3f),
+            _view(SC32, wp.int32),
+        ]
+        engine.launch(k.ring_vel_sum_poly, (n_blocks, m), head + poly + tail)
+    else:
+        engine.launch(k.ring_vel_sum_quad, (n_blocks, m), head + tail)
+    return outS[0] if n_blocks == 1 else torch.sum(outS, dim=0)
 
 
 def ring_normal_influence_gpu(
@@ -1133,7 +1470,7 @@ def ring_normal_influence_gpu(
     img_mode : int or None, optional
         ``0`` real only, ``1`` real plus ground image, ``2`` ground image only.
     precision : {'float64', 'float32'}, optional
-        Warp kernel arithmetic precision (default ``"float64"``).
+        Kernel arithmetic precision (default ``"float64"``).
     out_tensor : bool, optional
         When True return a CUDA :class:`torch.Tensor` of shape ``(M, N)``;
         when False (default) return a host float64 :class:`numpy.ndarray`.
@@ -1168,13 +1505,13 @@ def ring_normal_influence_gpu(
             k.ring_normal_poly,
             (n, m),
             [
-                engine.view(P64, wp.vec3d), engine.view(Ph, wp.vec3f), engine.view(Pl, wp.vec3f),
-                engine.view(N_t, k.vec),
-                engine.view(C64, wp.vec3d), engine.view(Ch, wp.vec3f), engine.view(Cl, wp.vec3f),
-                engine.view(SN64, wp.vec3d), engine.view(SNh, wp.vec3f), engine.view(SNl, wp.vec3f),
-                engine.view(SC32, wp.int32),
-                engine.view(rc2, k.T), rc_is_2d, mode, gk, go,
-                engine.view(outT, k.T),
+                _view(P64, wp.vec3d), _view(Ph, wp.vec3f), _view(Pl, wp.vec3f),
+                _view(N_t, k.vec),
+                _view(C64, wp.vec3d), _view(Ch, wp.vec3f), _view(Cl, wp.vec3f),
+                _view(SN64, wp.vec3d), _view(SNh, wp.vec3f), _view(SNl, wp.vec3f),
+                _view(SC32, wp.int32),
+                _view(rc2, k.T), rc_is_2d, mode, gk, go,
+                _view(outT, k.T),
             ],
         )
     else:
@@ -1182,11 +1519,11 @@ def ring_normal_influence_gpu(
             k.ring_normal_quad,
             (n, m),
             [
-                engine.view(P64, wp.vec3d), engine.view(Ph, wp.vec3f), engine.view(Pl, wp.vec3f),
-                engine.view(N_t, k.vec),
-                engine.view(C64, wp.vec3d), engine.view(Ch, wp.vec3f), engine.view(Cl, wp.vec3f),
-                engine.view(rc2, k.T), rc_is_2d, mode, gk, go,
-                engine.view(outT, k.T),
+                _view(P64, wp.vec3d), _view(Ph, wp.vec3f), _view(Pl, wp.vec3f),
+                _view(N_t, k.vec),
+                _view(C64, wp.vec3d), _view(Ch, wp.vec3f), _view(Cl, wp.vec3f),
+                _view(rc2, k.T), rc_is_2d, mode, gk, go,
+                _view(outT, k.T),
             ],
         )
 
@@ -1223,7 +1560,7 @@ def steady_wake_velocity_gpu(
     img_mode : int or None, optional
         ``0`` real only, ``1`` real plus ground image, ``2`` ground image only.
     precision : {'float64', 'float32'}, optional
-        Warp kernel arithmetic precision (default ``"float64"``).
+        Kernel arithmetic precision (default ``"float64"``).
     out_tensor : bool, optional
         When True return a CUDA :class:`torch.Tensor` of shape ``(M, N_s, 3)``;
         when False (default) return a host float64 :class:`numpy.ndarray`.
@@ -1256,6 +1593,7 @@ def steady_wake_velocity_gpu(
     Ph, Pl = _pairs_or_dummy(P64, is32)
     tlh, tll = _pairs_or_dummy(tl64, is32)
     trh, trl = _pairs_or_dummy(tr64, is32)
+    wdh, wdl = _pairs_or_dummy(wd64, is32)
     rc2, rc_is_2d = _pack_rc2_gpu(rc, m, n, t_dtype)
     mode, gk, go = _ground_params(ground, img_mode)
     outT = torch.empty((n, m, 3), dtype=t_dtype, device=engine._dev())
@@ -1264,12 +1602,12 @@ def steady_wake_velocity_gpu(
         k.steady_wake_vel,
         (n, m),
         [
-            engine.view(P64, wp.vec3d), engine.view(Ph, wp.vec3f), engine.view(Pl, wp.vec3f),
-            engine.view(tl64, wp.vec3d), engine.view(tlh, wp.vec3f), engine.view(tll, wp.vec3f),
-            engine.view(tr64, wp.vec3d), engine.view(trh, wp.vec3f), engine.view(trl, wp.vec3f),
-            engine.view(wd64, wp.vec3d),
-            engine.view(rc2, k.T), rc_is_2d, mode, gk, go,
-            engine.view(outT, k.vec),
+            _view(P64, wp.vec3d), _view(Ph, wp.vec3f), _view(Pl, wp.vec3f),
+            _view(tl64, wp.vec3d), _view(tlh, wp.vec3f), _view(tll, wp.vec3f),
+            _view(tr64, wp.vec3d), _view(trh, wp.vec3f), _view(trl, wp.vec3f),
+            _view(wd64, wp.vec3d), _view(wdh, wp.vec3f), _view(wdl, wp.vec3f),
+            _view(rc2, k.T), rc_is_2d, mode, gk, go,
+            _view(outT, k.vec),
         ],
     )
     out = outT.transpose(0, 1)
@@ -1308,7 +1646,7 @@ def steady_wake_normal_influence_gpu(
     img_mode : int or None, optional
         ``0`` real only, ``1`` real plus ground image, ``2`` ground image only.
     precision : {'float64', 'float32'}, optional
-        Warp kernel arithmetic precision (default ``"float64"``).
+        Kernel arithmetic precision (default ``"float64"``).
     out_tensor : bool, optional
         When True return a CUDA :class:`torch.Tensor` of shape ``(M, N_s)``;
         when False (default) return a host float64 :class:`numpy.ndarray`.
@@ -1342,6 +1680,7 @@ def steady_wake_normal_influence_gpu(
     Ph, Pl = _pairs_or_dummy(P64, is32)
     tlh, tll = _pairs_or_dummy(tl64, is32)
     trh, trl = _pairs_or_dummy(tr64, is32)
+    wdh, wdl = _pairs_or_dummy(wd64, is32)
     rc2, rc_is_2d = _pack_rc2_gpu(rc, m, n, t_dtype)
     mode, gk, go = _ground_params(ground, img_mode)
     outT = torch.empty((n, m), dtype=t_dtype, device=engine._dev())
@@ -1350,13 +1689,13 @@ def steady_wake_normal_influence_gpu(
         k.steady_wake_normal,
         (n, m),
         [
-            engine.view(P64, wp.vec3d), engine.view(Ph, wp.vec3f), engine.view(Pl, wp.vec3f),
-            engine.view(N_t, k.vec),
-            engine.view(tl64, wp.vec3d), engine.view(tlh, wp.vec3f), engine.view(tll, wp.vec3f),
-            engine.view(tr64, wp.vec3d), engine.view(trh, wp.vec3f), engine.view(trl, wp.vec3f),
-            engine.view(wd64, wp.vec3d),
-            engine.view(rc2, k.T), rc_is_2d, mode, gk, go,
-            engine.view(outT, k.T),
+            _view(P64, wp.vec3d), _view(Ph, wp.vec3f), _view(Pl, wp.vec3f),
+            _view(N_t, k.vec),
+            _view(tl64, wp.vec3d), _view(tlh, wp.vec3f), _view(tll, wp.vec3f),
+            _view(tr64, wp.vec3d), _view(trh, wp.vec3f), _view(trl, wp.vec3f),
+            _view(wd64, wp.vec3d), _view(wdh, wp.vec3f), _view(wdl, wp.vec3f),
+            _view(rc2, k.T), rc_is_2d, mode, gk, go,
+            _view(outT, k.T),
         ],
     )
     out = outT.transpose(0, 1)
@@ -1369,7 +1708,7 @@ def steady_wake_normal_influence_gpu(
 
 
 def _segment_vel_gpu_f64(P64: torch.Tensor, A64: torch.Tensor, B64: torch.Tensor, rc2_T: torch.Tensor, rc_is_2d: int) -> torch.Tensor:
-    """Return float64 segment velocity ``(M, N, 3)`` on CUDA via Warp."""
+    """Return the float64 segment velocity ``(M, N, 3)`` on the GPU (ring kernel ``segment_vel``)."""
     m, n = int(P64.shape[0]), int(A64.shape[0])
     k = kernels("float64")
     outT = torch.empty((n, m, 3), dtype=torch.float64, device=engine._dev())
@@ -1377,8 +1716,8 @@ def _segment_vel_gpu_f64(P64: torch.Tensor, A64: torch.Tensor, B64: torch.Tensor
         k.segment_vel,
         (n, m),
         [
-            engine.view(P64, wp.vec3d), engine.view(A64, wp.vec3d), engine.view(B64, wp.vec3d),
-            engine.view(rc2_T, k.T), rc_is_2d, engine.view(outT, k.vec),
+            _view(P64, wp.vec3d), _view(A64, wp.vec3d), _view(B64, wp.vec3d),
+            _view(rc2_T, k.T), rc_is_2d, _view(outT, k.vec),
         ],
     )
     return outT.transpose(0, 1)
@@ -1545,6 +1884,58 @@ def _real_segment_integrals_gpu(
     return I_tr_R, I_tr_L, I_sp0, I_sp1
 
 
+def _upstream_integrals_gpu(
+    a_L: torch.Tensor,
+    a_R: torch.Tensor,
+    rho2_L: torch.Tensor,
+    rho2_R: torch.Tensor,
+    v0_sq: torch.Tensor,
+    v0_dot_v1: torch.Tensor,
+    v1_sq: torch.Tensor,
+    tL_0: torch.Tensor,
+    tR_0: torch.Tensor,
+    d_dot_us: torch.Tensor,
+    L_scale: torch.Tensor,
+    kappa: float,
+    quad: dict,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Resolve near-start upstream pairs with the CPU graded-segment rule.
+
+    The segment endpoint [m], zero added core and strict routing boundary
+    match :func:`ventorum.unsteady.tail._upstream_integrals`.
+    """
+    fields = (a_L, a_R, rho2_L, rho2_R, v0_sq, v0_dot_v1, v1_sq, tL_0, tR_0, d_dot_us)
+    a_min = torch.minimum(torch.minimum(a_L, a_R), -v0_dot_v1 / torch.clamp(v1_sq, min=1e-300))
+    selected = (a_min > 0.0) & (a_min < torch.sqrt(torch.maximum(rho2_L, rho2_R)))
+    if not bool(selected.any().item()):
+        return _contour_integrals_gpu(*fields, L_scale, kappa, quad)
+
+    result = [torch.empty(a_L.shape, dtype=torch.complex128, device=a_L.device) for _ in range(4)]
+    safe = ~selected
+    if bool(safe.any().item()):
+        values = _contour_integrals_gpu(*(f[safe] for f in fields), L_scale[safe], kappa, quad)
+        for dest, value in zip(result, values, strict=True):
+            dest[safe] = value
+
+    chosen = [f[selected] for f in fields]
+    rc2 = torch.zeros_like(chosen[0])
+    width = torch.abs(chosen[7] - chosen[8])
+    _, pad, centers, scales = _segment_layout_gpu(*chosen[:7], rc2, width)
+    n_wave = _n_wave_panels(kappa, pad.cpu().numpy())
+    batch = max(1, _TAIL_CHUNK_BYTES // (4 * 64 * (3 + n_wave) * 16))
+    indices = torch.nonzero(selected.reshape(-1), as_tuple=True)[0]
+    for start in range(0, int(indices.numel()), batch):
+        end = min(start + batch, int(indices.numel()))
+        f = [x[start:end] for x in chosen]
+        xi_0 = pad[start:end]
+        xi, weights = _graded_segment_nodes_gpu(xi_0, centers[start:end], scales[start:end], quad, kappa, n_wave)
+        first = _real_segment_integrals_gpu(*f, xi, weights, kappa, rc2[start:end])
+        last = _contour_integrals_gpu(*f, torch.clamp(xi_0, max=2.0 / kappa), kappa, quad, xi_shift=xi_0)
+        for dest, real, contour in zip(result, first, last, strict=True):
+            dest.view(-1)[indices[start:end]] = real + contour
+    return tuple(result)
+
+
 def _tail_velocity_single_gpu(
     P64: torch.Tensor,
     pl64: torch.Tensor,
@@ -1604,7 +1995,7 @@ def _tail_velocity_single_gpu(
         pos = a_min > 0.0
         if bool(pos.all().item()):
             L_scale = torch.clamp(a_min, max=2.0 / kappa)
-            I_tr_R, I_tr_L, I_sp0, I_sp1 = _contour_integrals_gpu(
+            I_tr_R, I_tr_L, I_sp0, I_sp1 = _upstream_integrals_gpu(
                 a_L, a_R, rho2_L, rho2_R, v0_sq, v0_dot_v1, v1_sq_2d,
                 tL_0, tR_0, dus_2d, L_scale, kappa, quad,
             )
@@ -1615,7 +2006,7 @@ def _tail_velocity_single_gpu(
             I_sp1 = torch.empty(a_L.shape, dtype=torch.complex128, device=dev)
             if bool(pos.any().item()):
                 L_p = torch.clamp(a_min[pos], max=2.0 / kappa)
-                rR, rL, s0, s1 = _contour_integrals_gpu(
+                rR, rL, s0, s1 = _upstream_integrals_gpu(
                     a_L[pos], a_R[pos], rho2_L[pos], rho2_R[pos],
                     v0_sq[pos], v0_dot_v1[pos], v1_sq_2d[pos],
                     tL_0[pos], tR_0[pos], dus_2d[pos], L_p, kappa, quad,

@@ -58,9 +58,12 @@ def _rectangular_wing_surface(semi_span: float = 3.0, chord: float = 1.0) -> Lif
 
 
 def _need_cuda():
-    """Skip the test when a CUDA GPU, PyTorch or Warp is missing."""
+    """Skip the test when PyTorch, a GPU or the panel kernels of the GPU are missing."""
     torch = pytest.importorskip("torch")
-    pytest.importorskip("warp")
+    from ventorum import gpu as _vgpu
+
+    if not _vgpu.has_kernels("panel3d"):
+        pytest.skip(_vgpu.kernels_reason("panel3d"))
     if not torch.cuda.is_available():
         pytest.skip("A CUDA GPU is not available.")
     return torch
@@ -150,8 +153,8 @@ def test_unknown_backend_raises() -> None:
         PanelSolver(mesh, backend="cuda-please")
 
 
-def test_required_bytes_reports_size() -> None:
-    """The memory estimate matches the documented terms of one configuration.
+def test_required_bytes_reports_size(monkeypatch) -> None:
+    """The Warp memory estimate matches the documented terms of one configuration.
 
     For N = 100 panels: the float64 assembly pair 2 N^2 8 = 160000 bytes;
     the kept body matrices (2 on a full mesh, 4 on a half mesh); the
@@ -160,8 +163,10 @@ def test_required_bytes_reports_size() -> None:
     is factorized, plus the LU of the other system; 2 N 6 per system for
     the right-hand sides and solutions.
     """
+    from ventorum import gpu
     from ventorum.panel3d.gpu import required_bytes
 
+    monkeypatch.setattr(gpu, "kernel_backend", lambda family: "warp")
     nn = 100 * 100
     # Full mesh, free air, float64.
     assert required_bytes(100, "float64") == 2 * nn * 8 + 2 * nn * 8 + 3 * nn * 8 + 2 * 100 * 6 * 8

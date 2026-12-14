@@ -1,8 +1,10 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
 """Tests of the GPU pipelines (:mod:`ventorum.gpu`).
 
-The parity tests need an NVIDIA CUDA GPU with PyTorch and NVIDIA Warp; they
-are marked ``gpu`` and are skipped without one. The tests of the selection
+The parity tests need a GPU that PyTorch can use (CUDA or ROCm); they run
+the selected kernel backend (NVIDIA Warp or PyTorch, see
+:func:`ventorum.gpu.kernel_backend`). They are marked ``gpu`` and are
+skipped without a GPU. The tests of the selection
 logic and of the batch helpers run everywhere.
 
 Tolerances: float64 results equal the CPU results to round-off (the order of
@@ -349,7 +351,7 @@ def test_gpu_batch_solve_equals_a_direct_solve(gpu_device, monkeypatch, dtype, m
     import torch
 
     from ventorum.gpu import engine
-    from ventorum.gpu.kernels import kernels
+    from ventorum.gpu.engine import kernels
 
     # min_n 0: the iterative solve (reference inverse and defect correction);
     # 128: the direct solve of small systems.
@@ -384,7 +386,7 @@ def test_gpu_batch_solve_raises_for_a_singular_case(gpu_device, dtype, singular)
     import torch
 
     from ventorum.gpu import engine
-    from ventorum.gpu.kernels import kernels
+    from ventorum.gpu.engine import kernels
 
     rng = np.random.default_rng(1)
     n, K = 200, 8
@@ -413,7 +415,7 @@ def test_gpu_float32_direct_solve_raises_for_a_singular_case(gpu_device):
     import torch
 
     from ventorum.gpu import engine
-    from ventorum.gpu.kernels import kernels
+    from ventorum.gpu.engine import kernels
 
     rng = np.random.default_rng(2)
     n = engine.DIRECT64_MAX_N + 8
@@ -436,7 +438,7 @@ def test_gpu_float32_direct_solve_deferred_check(gpu_device):
     import torch
 
     from ventorum.gpu import engine
-    from ventorum.gpu.kernels import kernels
+    from ventorum.gpu.engine import kernels
 
     rng = np.random.default_rng(3)
     n = engine.DIRECT64_MAX_N + 8
@@ -633,7 +635,7 @@ def test_gpu_kernels_equal_numpy_on_the_extended_leg_lines(precision, ground):
     import torch
 
     from ventorum.gpu import engine
-    from ventorum.gpu.kernels import kernels
+    from ventorum.gpu.engine import kernels
 
     rng = np.random.default_rng(11)
     a, b, a_te, b_te, P = _line_points(rng)
@@ -769,7 +771,6 @@ def test_gpu_kernel_set_without_leg_nodes_agrees_bit_for_bit(gpu_device, monkeyp
                                                              n_chord, h):
     """A lattice without leg nodes gets the same bits from the kernel set without the node code as from the full set."""
     from ventorum.gpu import engine
-    from ventorum.gpu import kernels as kmod
 
     wing = vt.LiftingSurface(name="kernel_set_probe", semi_span=4.0, dihedral=0.05, sections=[
         vt.WingSection(y_frac=0.0, chord=1.2), vt.WingSection(y_frac=1.0, chord=0.6)])
@@ -788,7 +789,7 @@ def test_gpu_kernel_set_without_leg_nodes_agrees_bit_for_bit(gpu_device, monkeyp
             return out
 
     used = []
-    real = kmod.kernels
+    real = engine.kernels
 
     def spy(precision, kinks=True):
         used.append(kinks)
@@ -823,7 +824,7 @@ def test_gpu_kernel_set_without_leg_nodes_agrees_bit_for_bit(gpu_device, monkeyp
 def test_gpu_lattice_with_leg_nodes_gets_the_full_kernel_set(gpu_device):
     """A deflected chordwise flap gives leg nodes: its device lattice uses the kernel set with the node code."""
     from ventorum.gpu import engine
-    from ventorum.gpu.kernels import kernels
+    from ventorum.gpu.engine import kernels
 
     flap = vt.LiftingSurface(name="kink_probe", semi_span=4.0, sections=[
         vt.WingSection(y_frac=0.0, chord=1.0), vt.WingSection(y_frac=1.0, chord=1.0)],
@@ -840,3 +841,50 @@ def test_gpu_lattice_with_leg_nodes_gets_the_full_kernel_set(gpu_device):
     prec = gpu.get_precision() if gpu.get_precision() in ("float32", "float64") else "float32"
     assert engine.device_lattice(lat_flap, prec).k is kernels(prec, True)
     assert engine.device_lattice(lat_clean, prec).k is kernels(prec, False)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("aileron_deg, beta_deg, dihedral_deg", [(2.0, 0.0, 0.0), (-2.0, 3.0, 0.0),
+                                                                 (2.0, 3.0, 5.0), (None, 3.0, 5.0)])
+def test_gpu_leg_forces_equal_cpu(gpu_device, aileron_deg, beta_deg, dihedral_deg):
+    """The GPU loads of the legs equal the CPU loads in float64: lateral totals and strip forces.
+
+    The GPU pipeline computes the leg forces in its own kernel, not with
+    :func:`ventorum.aero.loads.compute_loads_batch`. The cases have an
+    aileron (leg nodes and the edge rules of the legs), sideslip and
+    dihedral. The test compares ``CY``, ``Cl``, ``Cn`` and the drag of
+    each strip, the part of the strip force [N] along the free stream.
+    """
+    from ventorum.aero.system import freestream_direction
+
+    controls = []
+    if aileron_deg is not None:
+        controls.append(vt.ControlSurface(name="aileron", eta_start=0.6, eta_end=1.0, hinge_x_c=0.75,
+                                          deflection=np.radians(aileron_deg), symmetric=False))
+    wing = vt.LiftingSurface(name="wing", semi_span=4.0, dihedral=np.radians(dihedral_deg), controls=controls,
+                             sections=[vt.WingSection(y_frac=0.0, chord=1.0), vt.WingSection(y_frac=1.0, chord=1.0)])
+    ac = vt.Aircraft(name="leg_force_probe", surfaces=[wing], ref_point=np.array([0.25, 0.0, 0.0]))
+    ac.compute_reference_values()
+    st = vt.SolverSettings(solver_type="vlm", n_panels=24, n_chord=8, spacing="cosine")
+    gpu.set_precision("float64")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        gpu.set_device("cpu")
+        ref = vt.VortexLatticeSolver().solve_sweep(
+            ac, vt.FlightCondition(V_inf=30.0, beta=np.radians(beta_deg)), st, np.radians([0.0, 3.0, 6.0]))
+        gpu.set_device("gpu")
+        new = vt.VortexLatticeSolver().solve_sweep(
+            ac, vt.FlightCondition(V_inf=30.0, beta=np.radians(beta_deg)), st, np.radians([0.0, 3.0, 6.0]))
+    tol = TOL["float64"]
+    for r, s in zip(ref, new):
+        assert s.details["device"] == "gpu"
+        assert (r.details["lattice"].a_kink is not None) == (aileron_deg is not None)
+        cl_scale = max(abs(r.totals.CL), 1e-3)
+        for name in ("CL", "CY", "Cl", "Cn", "CDi_nearfield", "CDi"):
+            a, b = getattr(r.totals, name), getattr(s.totals, name)
+            assert abs(a - b) <= tol * max(abs(a), cl_scale), (name, a, b)
+        d = freestream_direction(r.condition.alpha, r.condition.beta)
+        f_ref, f_new = r.details["loads"].strip_force, s.details["loads"].strip_force
+        assert np.max(np.abs(f_ref - f_new)) <= tol * np.max(np.abs(f_ref))
+        drag_ref, drag_new = f_ref @ d, f_new @ d
+        assert np.max(np.abs(drag_ref - drag_new)) <= tol * np.max(np.abs(drag_ref))

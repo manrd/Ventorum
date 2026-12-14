@@ -119,6 +119,8 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
         return (None, gpu._REASON_DEVICE_CPU) if return_reason else None
     if solver.name not in ("linear", "nonlinear", "vlm"):
         return (None, f"solver '{solver.name}' is not supported on GPU") if return_reason else None
+    if "body_model" in getattr(lattice, "geom_cache", {}):
+        return (None, "Slender bodies require the CPU lattice solver.") if return_reason else None
     from ventorum.utils.parallel import _local as _par_local
 
     if gpu.get_device() == "auto" and getattr(_par_local, "worker_threads", None) is not None:
@@ -136,6 +138,11 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
     from ventorum.aero.system import is_symmetric_condition
     from ventorum.solvers.core import _unknown_map
     from ventorum.gpu import memory
+
+    if solver.name in ("linear", "nonlinear"):
+        from ventorum.solvers.linear import _section_lattice
+
+        lattice = _section_lattice(lattice, settings)
 
     # One more try after an out-of-memory error of the GPU, with the GPU data
     # of the cached lattices released (see ventorum.gpu.memory). A second
@@ -424,7 +431,10 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
                 unsettled[first:] = True
     g, alpha_u, W = out["g"], out["alpha"], out["W"]
     vinf = prep["Vinf"]
-    vp_sub = W - (vinf if vinf.dim() == 3 else vinf[:, None, :])
+    if "section" in md:
+        vp_sub = engine.llt_force_velocity(dl, md, cs, g)
+    else:
+        vp_sub = W - (vinf if vinf.dim() == 3 else vinf[:, None, :])
     G, vp = engine.to_panels(lattice, md, g, vp_sub)
     alpha_full = torch.empty((K, lattice.n_strips), dtype=torch.float64, device=g.device)
     alpha_full[:, md["strip"]] = alpha_u
@@ -478,12 +488,23 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
 # iterations of the nonlinear lifting line, engine.llt_nonlinear),
 # "trefftz" (Trefftz plane, engine.trefftz) and "loads" (engine.loads). The
 # dense solves (engine.batched_solve, engine.newton_solve) use the PyTorch
-# linear algebra (torch.linalg) on the GPU.
+# linear algebra (torch.linalg) on the GPU. The value "warp" is the kernel
+# backend: the dispatch record gives "torch" in its place when the PyTorch
+# kernels run (see ventorum.gpu.kernel_backend).
 GPU_BACKENDS = {
     "vlm": {"influence": "warp", "induced": "warp", "trefftz": "warp", "loads": "warp", "dense_solve": "torch"},
     "linear": {"tensor": "warp", "trefftz": "warp", "loads": "warp", "dense_solve": "torch"},
     "nonlinear": {"tensor": "warp", "newton": "warp", "trefftz": "warp", "loads": "warp", "dense_solve": "torch"},
 }
+
+
+
+def _backends(name: str) -> dict:
+    """Return the kernel backends of the solver *name* (GPU_BACKENDS, with the selected lattice kernel backend)."""
+    from ventorum.gpu import engine
+
+    kern = engine.backend()
+    return {step: (kern if value == "warp" else value) for step, value in GPU_BACKENDS[name].items()}
 
 
 def _results(solver, lattice, conditions, arrays: dict, setups: list, umap, b_ref: float, c_ref: float,
@@ -516,11 +537,11 @@ def _results(solver, lattice, conditions, arrays: dict, setups: list, umap, b_re
     dispatch = {
         "device": "gpu",
         "precision": precision,
-        "backends": dict(GPU_BACKENDS[solver.name]),
+        "backends": _backends(solver.name),
         "threads": None,
         "workers": None,
         "plan_source": None,
-        "profile": prof.get("fingerprint") if isinstance(prof, dict) else None,
+        "profile": prof is not None,
         "reason": dispatch_reason,
     }
     totals = arrays["totals"].tolist()

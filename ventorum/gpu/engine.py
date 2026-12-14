@@ -50,7 +50,6 @@ import threading
 
 import numpy as np
 import torch
-import warp as wp
 
 from ventorum.aero.system import (
     UnknownMap,
@@ -60,7 +59,12 @@ from ventorum.aero.system import (
     side_direction,
 )
 from ventorum.core.datatypes import LinearAirfoil, TabulatedAirfoil
-from ventorum.gpu.kernels import kernels
+from ventorum.gpu import kernels_torch
+
+try:  # NVIDIA Warp is optional: without it the PyTorch kernels run (see ventorum.gpu.kernel_backend).
+    import warp as wp
+except ImportError:  # pragma: no cover - depends on the installation
+    wp = kernels_torch.TYPES
 
 DEVICE = "cuda:0"
 _MIRROR = (1.0, -1.0, 1.0)
@@ -92,9 +96,35 @@ def _wp_stream():
     return s
 
 
+def backend() -> str:
+    """Return the kernel backend of the lattice pipelines: ``"warp"`` or ``"torch"``."""
+    from ventorum import gpu
+
+    return gpu.kernel_backend("lattice") or "torch"
+
+
+def kernels(precision: str, kinks: bool = False):
+    """Return the lattice kernels of *precision* of the selected backend (see :func:`backend`)."""
+    if backend() == "warp":
+        from ventorum.gpu.kernels import kernels as warp_kernels
+
+        return warp_kernels(precision, kinks=kinks)
+    return kernels_torch.kernels(precision, kinks=kinks)
+
+
 def launch(kernel, dim, inputs) -> None:
-    """Launch a Warp kernel on the current PyTorch stream."""
+    """Launch a kernel on the current PyTorch stream (a Warp kernel, or a PyTorch kernel of the same arguments)."""
+    if getattr(kernel, "ventorum_torch_kernel", False):
+        kernel(tuple(dim) if isinstance(dim, (tuple, list)) else (dim,), *inputs)
+        return
     wp.launch(kernel, dim=dim, inputs=inputs, device=DEVICE, stream=_wp_stream())
+
+
+def vec3(k, x):
+    """Return the 3-vector *x* as a kernel argument of the kernels *k* (a Warp vec3d or a float tuple)."""
+    if getattr(k, "backend", "warp") == "torch":
+        return tuple(float(c) for c in x)
+    return wp.vec3d(*x)
 
 
 _wp_device = None
@@ -102,6 +132,18 @@ _wp_types: dict = {}
 
 
 def view(t: torch.Tensor, dtype):
+    """Return the kernel argument of the CUDA tensor *t* for the lattice kernels (no copy).
+
+    With the Warp kernels (see :func:`backend`) the result is the Warp
+    array view of *t* (see :func:`warp_view`); with the PyTorch kernels it
+    is *t* itself.
+    """
+    if wp is kernels_torch.TYPES or backend() == "torch":
+        return t
+    return warp_view(t, dtype)
+
+
+def warp_view(t: torch.Tensor, dtype):
     """Return a Warp array view of the CUDA tensor *t* (no copy); the view keeps *t* alive.
 
     *dtype* is a Warp scalar type or a 3-vector type (then the last axis of
@@ -289,7 +331,9 @@ class DeviceLattice:
         # All panels of a strip with leg nodes take the node path of the
         # kernels (a straight leg has a zero aft segment there). Their legs
         # lie on the oblique lines of the deflected flap, so the float32
-        # kernels compute their cross products in float64.
+        # Warp kernels compute their cross products as compensated products
+        # of the float32 pairs (see ventorum.gpu.compensated); the float32
+        # PyTorch kernels compute them in float64.
         kink = np.isin(lattice.panel_strip, lattice.panel_strip[kink])
         # A lattice without leg nodes gets the kernel set without the node
         # code (the same arithmetic for its straight legs, fewer registers).
@@ -338,6 +382,13 @@ class DeviceLattice:
         self.t["kink"] = _i32(kink.astype(np.int32))
         self.t["nxt"] = _i32(nxt)
         self.t["Ah"], self.t["Al"] = split2(self.t["A"])
+        # Pairs of the other points of the compensated cross products of the
+        # float32 kernels (see ventorum.gpu.kernels); float64 does not read them.
+        for name in ("B", "AK", "BK", "AE", "BE"):
+            if precision == "float32":
+                self.t[name + "h"], self.t[name + "l"] = split2(self.t[name])
+            else:
+                self.t[name + "h"], self.t[name + "l"] = self.t["Ah"], self.t["Al"]
         self.TE = torch.stack([self.t["ATE"], self.t["BTE"]], dim=1)   # (n, 2, 3)
         k = self.k
         s = k.Sources()
@@ -345,6 +396,9 @@ class DeviceLattice:
             setattr(s, name, view(self.t[name], wp.vec3d))
         s.Ah = view(self.t["Ah"], wp.vec3f)
         s.Al = view(self.t["Al"], wp.vec3f)
+        for name in ("B", "AK", "BK", "AE", "BE"):
+            setattr(s, name + "h", view(self.t[name + "h"], wp.vec3f))
+            setattr(s, name + "l", view(self.t[name + "l"], wp.vec3f))
         for name in ("r0b", "r0a", "r0t", "r0ka", "r0kb", "r0ta", "r0tb"):
             setattr(s, name, view(self.t[name], k.vec))
         s.AK = view(self.t["AK"], wp.vec3d)
@@ -408,6 +462,9 @@ class DeviceLattice:
                 s = data["strip_np"]
                 p34 = lattice.cp[up] + 0.5 * lattice.chord[s][:, None] * lattice.chord_dir[s]
                 data["p34"] = _f64(p34)
+                if "section" in sd:
+                    data["section"] = PointSet(self, sd["section"], normals, tg.group, tg.rc, self.use_tg)
+                    data["self"] = _f64(sd["self"]).to(self.T)
             else:
                 data["cp"] = _f64(lattice.cp[up])
                 if self.mach_transform is not None:
@@ -419,16 +476,17 @@ class DeviceLattice:
             self._maps[key] = data
         return data or None
 
-    def fixed(self, md: dict, want_v: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    def fixed(self, md: dict, want_v: bool, *, section: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
         """Return the transposed velocity tensor (n, n, 3) (or a placeholder) and normal part (n, n) of the fixed legs.
 
         The bound vortices and the chordwise legs do not depend on the flight
         condition, so this part is computed once per unknown map (the GPU
         kernel cache). Entry (i, j) is at [j, i] (see :mod:`ventorum.gpu.kernels`).
         """
-        key = (md["symmetric"], want_v)
+        key = (md["symmetric"], want_v, section)
         out = self._fixed.get(key)
         if out is None:
+            pts = md["section"] if section else md["pts"]
             n = md["n"]
             k = self.k
             fv = torch.zeros((1, n, n, 3) if want_v else (1, 1, 1, 3), dtype=self.T, device=_dev())
@@ -436,10 +494,10 @@ class DeviceLattice:
             cs = CaseData(self, torch.zeros((1, 3), dtype=_F64, device=_dev()), [None])
             dummy = torch.zeros((1, 1, 3), dtype=self.T, device=_dev())
             if want_v:
-                launch(k.tensors[1], (1, n, n), [self.sources, md["pts"].struct, cs.struct(md["pts"]),
+                launch(k.tensors[1], (1, n, n), [self.sources, pts.struct, cs.struct(pts),
                                                  md["w_src_of"], view(dummy, k.vec), 1, view(fv, k.vec), view(fn, k.T)])
             else:
-                launch(k.normals[1], (1, n, n), [self.sources, md["pts"].struct, cs.struct(md["pts"]),
+                launch(k.normals[1], (1, n, n), [self.sources, pts.struct, cs.struct(pts),
                                                  md["w_src_of"], view(fn[0], k.T), view(fn, k.T)])
             out = (fv[0], fn[0])
             self._fixed[key] = out
@@ -472,13 +530,13 @@ def device_lattice(lattice, precision: str, mach_transform: MachTransform | None
     :func:`ventorum.gpu.release` removes them (see :mod:`ventorum.gpu.memory`).
     """
     if mach_transform is None:
-        key = ("gpu_lattice", DEVICE, precision)
+        key = ("gpu_lattice", DEVICE, precision, backend())
         dl = lattice.geom_cache.get(key)
         if dl is None:
             dl = DeviceLattice(lattice, precision)
             lattice.geom_cache[key] = dl
         return dl
-    key = ("gpu_lattice_mach", DEVICE, precision)
+    key = ("gpu_lattice_mach", DEVICE, precision, backend())
     held = lattice.geom_cache.get(key)
     if held is not None and held[0] == mach_transform.key:
         return held[1]
@@ -519,7 +577,8 @@ class CaseData:
             GK, GO = _f64(GKh), _f64(GOh)
         self.GK = GK
         self.GO = GO
-        self.pre = dl.precision != "float64"
+        # The float32 pair arrays are inputs of the Warp kernels only.
+        self.pre = dl.precision != "float64" and getattr(dl.k, "backend", "warp") == "warp"
         self.arr: dict[str, torch.Tensor] = {}
         if self.pre:
             a = self.arr
@@ -567,6 +626,8 @@ class CaseData:
         s.GK = self._w["GK"]
         s.GO = self._w["GO"]
         s.n_img = self.n_img
+        if getattr(k, "backend", "warp") == "torch":
+            s.D64 = self.D
         keep = []
         f32 = torch.float32
         z2v, z2s, z3v, z3s = _const("z2v"), _const("z2s"), _const("z3v"), _const("z3s")
@@ -704,6 +765,40 @@ def any_deferred_bad(pending: list) -> bool:
     return any(bool(m.any()) for m in pending)
 
 
+# Largest batch of one batched LU call with ROCm (HIP). The batched LU of
+# hipBLAS can fail with HIPBLAS_STATUS_ALLOC_FAILED for batches of more
+# systems of medium size (seen with ROCm 7.2 on Windows for n of 160 to 400
+# and 24 or more systems); batches of this size or fewer do not fail.
+HIP_LINALG_BATCH = 16
+
+
+def _linalg(fn, *args):
+    """Return ``fn(*args)`` for a batched torch.linalg function, in batches of HIP_LINALG_BATCH with ROCm.
+
+    The tensors in *args* have the batch on their first axis. The results
+    are the same as of one call (each system has its own factorisation).
+    """
+    K = args[0].shape[0]
+    if torch.version.hip is None or K <= HIP_LINALG_BATCH:
+        return fn(*args)
+    parts = [fn(*(a[k0:k0 + HIP_LINALG_BATCH] for a in args)) for k0 in range(0, K, HIP_LINALG_BATCH)]
+    if isinstance(parts[0], torch.Tensor):
+        return torch.cat(parts)
+    return tuple(torch.cat(p) for p in zip(*parts))
+
+
+def _solve(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
+    return _linalg(torch.linalg.solve, A, B)
+
+
+def _lu_factor_ex(A: torch.Tensor):
+    return _linalg(lambda a: tuple(torch.linalg.lu_factor_ex(a)), A)
+
+
+def _lu_solve(LU: torch.Tensor, piv: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
+    return _linalg(torch.linalg.lu_solve, LU, piv, B)
+
+
 def _direct(MT: torch.Tensor, rhs: torch.Tensor, diag64: torch.Tensor | None, kern) -> torch.Tensor:
     """Solve every case with its own factorisation (float64 LU; large float32 systems: LU and two refinements).
 
@@ -714,13 +809,13 @@ def _direct(MT: torch.Tensor, rhs: torch.Tensor, diag64: torch.Tensor | None, ke
     """
     if MT.dtype == torch.float64 or (MT.shape[-1] <= DIRECT64_MAX_N
                                      and MT.shape[0] * MT.shape[-1] ** 2 * 8 <= DIRECT64_MAX_BYTES):
-        return torch.linalg.solve(_system64(MT, diag64), rhs.unsqueeze(-1)).squeeze(-1)
+        return _solve(_system64(MT, diag64), rhs.unsqueeze(-1)).squeeze(-1)
     A = _system(MT, diag64)
-    LU, piv, info = torch.linalg.lu_factor_ex(A)
-    x = torch.linalg.lu_solve(LU, piv, rhs.to(torch.float32).unsqueeze(-1)).squeeze(-1).to(_F64)
+    LU, piv, info = _lu_factor_ex(A)
+    x = _lu_solve(LU, piv, rhs.to(torch.float32).unsqueeze(-1)).squeeze(-1).to(_F64)
     for _ in range(2):
         r = residual(MT, x, rhs, diag64, kern)
-        x = x + torch.linalg.lu_solve(LU, piv, r.to(torch.float32).unsqueeze(-1)).squeeze(-1).to(_F64)
+        x = x + _lu_solve(LU, piv, r.to(torch.float32).unsqueeze(-1)).squeeze(-1).to(_F64)
     # A zero pivot gives inf or NaN without an error: these cases get the float64 LU.
     bad_mask = (info != 0) | ~torch.isfinite(x).all(dim=1)
     pending = _DEFERRED_DIRECT.get()
@@ -729,7 +824,7 @@ def _direct(MT: torch.Tensor, rhs: torch.Tensor, diag64: torch.Tensor | None, ke
         return x
     bad = torch.nonzero(bad_mask).flatten()
     if bad.numel():
-        x[bad] = torch.linalg.solve(_system64(MT[bad], None if diag64 is None else diag64[bad]),
+        x[bad] = _solve(_system64(MT[bad], None if diag64 is None else diag64[bad]),
                                     rhs[bad].unsqueeze(-1)).squeeze(-1)
     return x
 
@@ -847,20 +942,45 @@ def batch_data(conditions: list, wds, grounds: list) -> dict:
 
 # --------------------------------------------------------------------------- lifting line
 def llt_tensors(dl: DeviceLattice, md: dict, cs: CaseData, k0: int, k1: int, want_v: bool = True):
-    """Return the transposed velocity tensor (K, n, n, 3) and normal part (K, n, n) for cases k0..k1.
+    """Return the physical force tensor and section normal influence [1/m].
 
-    Entry (i, j) (point i, unknown j) is at [k, j, i].
+    Linear and viscous solves contract the first tensor at the quarter
+    chord. The second tensor alone sets the section boundary condition.
     """
+    Vt, An = _llt_influence(dl, md, cs, k0, k1, want_v)
+    if "section" in md:
+        _, An = _llt_influence(dl, md, cs, k0, k1, False, section=True)
+    return Vt, An
+
+
+def _llt_influence(dl, md, cs, k0, k1, want_v=True, *, section=False):
+    """Evaluate physical or Weissinger points [m]. Store row i, column j at [k, j, i]."""
     k = dl.k
     K, n = k1 - k0, md["n"]
-    fv, fn = dl.fixed(md, want_v=True)
+    pts = md["section"] if section else md["pts"]
+    fv, fn = dl.fixed(md, want_v=True, section=section)
     sub = cs if (k0 == 0 and k1 == cs.K) else cs.subset(k0, k1)
     Vt = torch.empty((K, n, n, 3) if want_v else (1, 1, 1, 3), dtype=dl.T, device=_dev())
     An = torch.empty((K, n, n), dtype=dl.T, device=_dev())
-    st = sub.struct(md["pts"])
-    launch(k.tensors[2], (K, n, n), [dl.sources, md["pts"].struct, st, md["w_src_of"],
+    st = sub.struct(pts)
+    launch(k.tensors[2], (K, n, n), [dl.sources, pts.struct, st, md["w_src_of"],
                                      view(fv, k.vec), 1 if want_v else 0, view(Vt, k.vec), view(An, k.T)])
+    if section:
+        # Cayon, Gaunaa and Schmehl (2023), eq. 3. Only the direct
+        # diagonal contains the two-dimensional section contribution.
+        An.diagonal(dim1=1, dim2=2).add_((md["self"] * pts.N).sum(-1))
+        if want_v:
+            Vt.diagonal(dim1=1, dim2=2).add_(md["self"].T)
     return Vt, An
+
+
+def llt_force_velocity(dl, md, cs, g):
+    """Contract the physical tensor after a swept Newton solve. Return velocity [m/s]."""
+    K, n = g.shape
+    Vt, _ = _llt_influence(dl, md, cs, 0, K)
+    v = torch.empty((K, n, 3), dtype=_F64, device=_dev())
+    launch(dl.k.contract, (K, n), [view(Vt, dl.k.vec), view(g, wp.float64), view(v, wp.vec3d)])
+    return v
 
 
 def _subset(self: CaseData, k0: int, k1: int) -> CaseData:
@@ -907,7 +1027,7 @@ def llt_terms(dl: DeviceLattice, md: dict, Dfs: torch.Tensor, V: torch.Tensor,
         rp = np.zeros(3) if ref_point is None else np.asarray(ref_point, dtype=float)
         launch(dl.k.llt_rhs_rates, (K, n), [
             view(Dfs.contiguous(), wp.vec3d), view(V.contiguous(), wp.float64),
-            view(omega.contiguous(), wp.vec3d), wp.vec3d(*rp),
+            view(omega.contiguous(), wp.vec3d), vec3(dl.k, rp),
             cview(md, "p34", wp.vec3d), cview(md, "dl", wp.vec3d), cview(md, "normal", wp.vec3d),
             cview(md, "area", wp.float64), cview(md, "a0", wp.float64), cview(md, "alpha_L0", wp.float64),
             view(diag, wp.float64), view(rhs, wp.float64), view(scale, wp.float64),
@@ -955,11 +1075,11 @@ def newton_solve(JT: torch.Tensor, rhs: torch.Tensor, kern, refine: int | None =
     """
     if refine is None:
         refine = 2 if JT.dtype == torch.float64 else 0
-    LU, piv, info = torch.linalg.lu_factor_ex(JT.transpose(1, 2).to(torch.float32))
-    x = torch.linalg.lu_solve(LU, piv, rhs.to(torch.float32).unsqueeze(-1)).squeeze(-1).to(_F64)
+    LU, piv, info = _lu_factor_ex(JT.transpose(1, 2).to(torch.float32))
+    x = _lu_solve(LU, piv, rhs.to(torch.float32).unsqueeze(-1)).squeeze(-1).to(_F64)
     for _ in range(refine):
         r = residual(JT, x, rhs, None, kern)
-        x = x + torch.linalg.lu_solve(LU, piv, r.to(torch.float32).unsqueeze(-1)).squeeze(-1).to(_F64)
+        x = x + _lu_solve(LU, piv, r.to(torch.float32).unsqueeze(-1)).squeeze(-1).to(_F64)
     bad = (info != 0) | ~torch.isfinite(x).all(dim=1)
     return x, bad
 
@@ -989,20 +1109,23 @@ def _airfoil_token(airfoils: list) -> tuple:
     return (tuple(map(id, airfoils)), tuple(state)), refs
 
 
-def polar_struct(dl: DeviceLattice, airfoils: list, role=None):
+def polar_struct(dl: DeviceLattice, airfoils: list, role=None, *, circulation: bool = False):
     """Return the Warp struct of the section polars of *airfoils* (one per strip) and its tensors.
 
     With a *role* (a key of the list, for example ``"all"`` for
     ``lattice.airfoils``) the struct is kept on *dl* and made again only
     when the airfoils or their values change (:func:`_airfoil_token`).
+    With *circulation*, use the circulation lift and slope for the
+    nonlinear lifting line when the polar supplies them.
     """
     if role is not None:
         token, refs = _airfoil_token(airfoils)
-        hit = dl._cache.get(("polars", role))
+        key = ("polars", role, circulation)
+        hit = dl._cache.get(key)
         if hit is not None and hit[0] == token:
             return hit[2], hit[3]
-        st, t = polar_struct(dl, airfoils)
-        dl._cache[("polars", role)] = (token, refs, st, t)
+        st, t = polar_struct(dl, airfoils, circulation=circulation)
+        dl._cache[key] = (token, refs, st, t)
         return st, t
     k = dl.k
     n = len(airfoils)
@@ -1034,6 +1157,9 @@ def polar_struct(dl: DeviceLattice, airfoils: list, role=None):
     tables = {key: np.zeros((n_tab, n_max - 1, 4)) for key in ("Cl", "dCl", "Cd", "Cm")}
     for t, af in enumerate(tab_objs):
         f = af._pchip()
+        if circulation and af.has_circulation_lift:
+            # Keep the pressure curve in the shared airfoil interpolator.
+            f = {**f, "Cl": f["Clc"], "dCl": f["dClc"]}
         xa = af.tables()[0]
         x[t, :xa.size] = xa
         npts[t] = xa.size
@@ -1059,11 +1185,12 @@ def llt_nonlinear_prepare(dl: DeviceLattice, md: dict, cs: CaseData, lattice, Df
     K, n = cs.K, md["n"]
     k = dl.k
     T = dl.T
-    Vt, An = llt_tensors(dl, md, cs, 0, K)      # transposed: [k, j, i]
+    Vt, An = _llt_influence(dl, md, cs, 0, K, section="section" in md)
     adir = md["chord_dir"]
     Va = torch.einsum("kjic,ic->kji", Vt, adir.to(T)).contiguous()
     strips = md["strip_np"]
-    pol, pol_t = polar_struct(dl, [lattice.airfoils[s] for s in strips], role=("unknowns", md["symmetric"]))
+    pol, pol_t = polar_struct(dl, [lattice.airfoils[s] for s in strips],
+                              role=("unknowns", md["symmetric"]), circulation=True)
     diag, rhs, scale, vinf = llt_terms(dl, md, Dfs, V, omega=omega, ref_point=ref_point)
     g_lin = batched_solve(An, rhs, diag64=diag, kern=k)
     return {"dl": dl, "md": md, "K": K, "n": n, "Vt": Vt, "An": An, "Va": Va, "pol": pol, "pol_t": pol_t,
@@ -1232,7 +1359,69 @@ def to_panels(lattice, md: dict, g: torch.Tensor, v: torch.Tensor | None) -> tup
 
 
 # --------------------------------------------------------------------------- vortex lattice
+def check_section_ground(matrix: torch.Tensor, rows: torch.Tensor, *, rings: bool = False) -> float:
+    """Test the strip response of a real ground system [1/m] on its device.
+
+    As in :func:`ventorum.aero.section_slope.check_ground`, use the sum of
+    horseshoes or the last ring. Transfer only the reduced matrix for the
+    eigenvalue test. Return the feedback margin [-].
+    """
+    from ventorum.aero.section_slope import check_feedback
+    from ventorum.core.errors import ValidityError
+
+    ns, nc = rows.shape
+    forcing = rows.new_zeros((ns * nc, ns))
+    i = torch.arange(ns * nc, device=rows.device)
+    forcing[i, i // nc] = rows.flatten()
+    try:
+        u = torch.linalg.solve(matrix.to(_F64), forcing).reshape(ns, nc, ns)
+    except torch.linalg.LinAlgError as exc:
+        raise ValidityError("The ground system is singular before the section slope correction.") from exc
+    response = u[:, -1] if rings else u.sum(1)
+    return check_feedback(response.cpu().numpy(), torch.finfo(matrix.dtype).eps)
+
+
 def vlm_system(dl: DeviceLattice, md: dict, cs: CaseData, k0: int, k1: int, lattice=None) -> torch.Tensor:
+    """Return the transposed VLM systems [1/m] including the strip correction."""
+    matrix = _vlm_influence(dl, md, cs, k0, k1, lattice)
+    if lattice is None or not lattice.fixed_control_points:
+        return matrix
+    from ventorum.aero.section_slope import margin_key, record_margin, steady_rows, stretched_rows
+
+    rows = md.get("slope_rows")
+    if rows is None:
+        mt = dl.mach_transform
+        if mt is None:
+            host = steady_rows(lattice)
+        else:
+            # The stretched section has the incompressible target a0, as
+            # in the CPU assembly (ventorum.solvers.core.assemble_vlm).
+            host = stretched_rows(lattice.a, lattice.b, lattice.cp, lattice.normal_bc, lattice.cp_frac,
+                                  lattice.chord, lattice.chord_dir, lattice.normal, lattice.a0, np,
+                                  mt.to_s, mt.transform_normal, np.array([mt.beta * mt.beta, 1.0, 1.0]))
+        rows = md["slope_rows"] = _f64(host)
+    nc = rows.shape[1]
+    if cs.n_img:
+        # Check the full system, including antisymmetric modes. Transfer
+        # only the reduced response to the host for its eigenvalues.
+        from ventorum.aero.system import make_unknown_map
+
+        full = dl.unknown_map(lattice, make_unknown_map(lattice, False)) if md["symmetric"] else md
+        normals = cs.GK.cpu().numpy()
+        offsets = cs.GO.cpu().numpy()
+        for j in range(k0, k1):
+            raw = _vlm_influence(dl, full, cs, j, j + 1, lattice)[0] if md["symmetric"] else matrix[j - k0]
+            value = check_section_ground(raw.T, rows)
+            record_margin(lattice, margin_key(normals[j], offsets[j]), value)
+    # The kernels store A[i, j] at [j, i]. Each row couples to all
+    # strengths of its own strip, once, also on a folded lattice.
+    terms = rows.reshape(-1)[md["unknown_panels"]].reshape(-1, nc)
+    ids = torch.arange(md["n"], device=rows.device).reshape(-1, nc)
+    matrix[:, ids[:, :, None], ids[:, None, :]] += terms[:, None, :].to(matrix.dtype)
+    return matrix
+
+
+def _vlm_influence(dl: DeviceLattice, md: dict, cs: CaseData, k0: int, k1: int, lattice=None) -> torch.Tensor:
     """Return the transposed normal-velocity influence matrices (K, n, n) of the vortex lattice for cases k0..k1.
 
     The bound vortices and chordwise legs come from the GPU kernel cache;
@@ -1682,7 +1871,7 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
     if has_rates:
         launch(k.loads_strip_rates, (K, n_s), [
             view(G.contiguous(), wp.float64), view(vm, v3), view(vla, v3), view(vlb, v3), 1 if use_leg else 0,
-            w_D, w_V, w_rho, view(omega.contiguous(), wp.vec3d), wp.vec3d(*rp),
+            w_D, w_V, w_rho, view(omega.contiguous(), wp.vec3d), vec3(k, rp),
             cview(lt, "l_vec", v3), cview(lt, "mid", v3), cview(geo, "lega", v3), cview(geo, "legb", v3),
             cview(geo, "nlega", v3), cview(geo, "nlegb", v3),
             cview(geo, "lmida", v3), cview(geo, "lmidb", v3), int(n_c),
@@ -1694,7 +1883,7 @@ def loads(dl: DeviceLattice, lattice, G: torch.Tensor, v_points: list[torch.Tens
     else:
         launch(k.loads_strip, (K, n_s), [
             view(G.contiguous(), wp.float64), view(vm, v3), view(vla, v3), view(vlb, v3), 1 if use_leg else 0,
-            w_D, w_V, w_rho, wp.vec3d(*rp),
+            w_D, w_V, w_rho, vec3(k, rp),
             cview(lt, "l_vec", v3), cview(lt, "mid", v3), cview(geo, "lega", v3), cview(geo, "legb", v3),
             cview(geo, "nlega", v3), cview(geo, "nlegb", v3),
             cview(geo, "lmida", v3), cview(geo, "lmidb", v3), int(n_c),

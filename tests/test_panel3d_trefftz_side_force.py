@@ -385,9 +385,12 @@ def test_trust_rule_quiet_on_the_yaw_rate_and_sideslip_cases(dihedral_deg, condi
 # ---------------------------------------------------------------------------
 
 def _need_cuda():
-    """Skip the test when a CUDA GPU, PyTorch or Warp is missing."""
+    """Skip the test when PyTorch, a GPU or the panel kernels of the GPU are missing."""
     torch = pytest.importorskip("torch")
-    pytest.importorskip("warp")
+    from ventorum import gpu as _vgpu
+
+    if not _vgpu.has_kernels("panel3d"):
+        pytest.skip(_vgpu.kernels_reason("panel3d"))
     if not torch.cuda.is_available():
         pytest.skip("A CUDA GPU is not available.")
     return torch

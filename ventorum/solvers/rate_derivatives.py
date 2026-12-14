@@ -70,7 +70,7 @@ class RateDerivativesResult:
     step : float
         Step of the nondimensional rates in the differences [-].
     drag_basis : str
-        ``"CD_total"`` if the sections have profile drag, else ``"CDi"``.
+        ``"CD_total"`` if the base or any stepped case has profile drag, else ``"CDi"``.
     b_ref : float
         Reference span of the nondimensional rates p b/(2V), r b/(2V) [m].
     c_ref : float
@@ -169,6 +169,12 @@ def rate_axes_transform(
     numpy.ndarray
         Derivatives in the target axes, shape (6, 3).
     """
+    from ventorum.utils.validation import MIN_CHORD_M, MIN_SPAN_M, _check_array, _check_positive_length
+
+    _check_positive_length("b_ref", b_ref, MIN_SPAN_M)
+    _check_positive_length("c_ref", c_ref, MIN_CHORD_M)
+    _check_array("matrix_body [-]", matrix_body, (6, 3))
+    _check_array("rotation [-]", rotation, (3, 3))
     m = np.asarray(matrix_body, dtype=float)
     R = np.asarray(rotation, dtype=float)
     L = np.diag([float(b_ref), float(c_ref), float(b_ref)])
@@ -194,6 +200,7 @@ def rate_derivatives(
     *,
     step: float = 0.01,
     axes: str = "body",
+    _base: SolverResult | None = None,
 ) -> RateDerivativesResult:
     """Compute the derivatives of the force and moment coefficients per unit body rate.
 
@@ -269,6 +276,13 @@ def rate_derivatives(
             "For the 3D panel method, give the body rates p, q, r in the FlightCondition of analyze and take "
             "the differences."
         )
+    # Keep the VLM batch width. A smaller right-hand-side batch changes the
+    # last bits of its rate derivatives. Base reuse must preserve these bits.
+    if canonical == "vlm":
+        _base = None
+    from ventorum.utils.validation import _finite_value
+
+    _finite_value("step [-]", step)
     step = float(step)
     if not (math.isfinite(step) and 0.0 < step <= 0.1):
         raise ValueError(f"step must satisfy 0 < step <= 0.1, got {step}.")
@@ -294,13 +308,14 @@ def rate_derivatives(
             conds.append(dataclasses.replace(condition, **{name: base_rate + sgn * step * to_rate[name]}))
     # The rate cases share the wake direction: one influence matrix. The
     # results do not keep the kernel cache (see kernel_cache_scope).
+    solve_conds = conds if _base is None else conds[1:]
     with kernel_cache_scope(lattice):
-        results = solver.solve_batch(lattice, conds, settings, ac.S_ref, b_ref, c_ref, ref_point=rp,
+        results = solver.solve_batch(lattice, solve_conds, settings, ac.S_ref, b_ref, c_ref, ref_point=rp,
                                      main_surface=geo["main"], continuation=False)
-    for r, c in zip(results, conds):
-        r.condition = c
+    if _base is not None:
+        results.insert(0, _base)
     base = results[0]
-    use_cd_total = base.totals.CD_total is not None
+    use_cd_total = any(r.totals.CD_total is not None for r in results)
     coeffs = [_coefficients(r, use_cd_total) for r in results]
     body = np.empty((6, 3))
     for j in range(3):

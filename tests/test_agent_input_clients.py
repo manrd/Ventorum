@@ -225,7 +225,7 @@ def test_invented_key_hints():
         "method": "use solver in settings",
         "cg": "use x_cg_m (stability tool) or aircraft.ref_point_m",
         "cg_m": "use x_cg_m (stability tool) or aircraft.ref_point_m",
-        "mach": "Mach number is not an input (incompressible flow); give V_inf_m_s",
+        "mach": "'mach' belongs in 'flight_condition'",
         "wings": "use the 'aircraft' argument with 'surfaces'",
         "components": "use the 'aircraft' argument with 'surfaces'",
         "parts": "use the 'aircraft' argument with 'surfaces'",

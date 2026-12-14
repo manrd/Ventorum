@@ -1,0 +1,206 @@
+# Check an airfoil before a polar sweep
+
+Call `problems()` on the original points. Check each message before you
+repanel the section. The following example moves two points on a NACA 0009.
+It changes the mean line and keeps the thickness at every station.
+
+```python
+from ventorum.airfoil import AirfoilShape
+
+section = AirfoilShape.naca("0009", n_points=161)
+k = section.leading_edge_index
+section.coords[[k - 2, k + 2], 1] += 0.0013  # chord units
+for message in section.problems():
+    print(message)
+section.validate()
+```
+
+Messages that start with `note:` are warnings. The checks do not change
+the points. `validate()` raises `AirfoilGeometryError` for too few points,
+repeated consecutive points, clockwise order or self-intersection.
+The agent tool `ventorum_airfoil_geometry` returns the messages in
+`problems` for its output section. It normalizes the input first.
+Check the original file separately if its orientation matters.
+
+## Interpret the warnings
+
+The following limits are Ventorum screening criteria. They are independent
+of the unit of length. Point and panel indices start at zero. Panel `i`
+joins points `i` and `i + 1`.
+
+- **Point order.** The leading edge is the point farthest from the
+  trailing-edge midpoint. It has minimum x in chord axes. Rotation
+  can move the minimum x in the input file. A decrease of more than
+  1e-12 chord units in input x from nose to tail gives one note per
+  surface. If x also reverses near the nose in chord axes, the note
+  identifies the panel. Check its neighbours for a point out of order.
+- **Spacing.** Check for a missing or misplaced point if one panel is
+  more than four times as long as its neighbour.
+- **Curvature.** The signed angle between consecutive panels gives the
+  turn even at a vertical tangent. A turn above 2 deg and another below
+  -2 deg indicate a change in the sign of curvature.
+- **Slope.** A coarse mesh can give a large turn on a smooth nose.
+  Check for a kink if the turn exceeds 25 deg, the local curvature
+  exceeds twice the magnitude on each side and the curvature dips
+  next to the peak. The check uses the circle through each group of
+  three successive points.
+
+The spacing, reversal and turn checks use the first 5 percent of the
+normalized chord. A nose reversal requires both ends of the panel in
+this region. Rotation can also hide a reversal in the original file.
+
+## Check the mean line
+
+Check the original section before you call `with_flap()`. The mean-line
+check skips a deflected flap with a stored reference trailing edge.
+The slope change at the hinge is intentional. A coordinate file loses
+the reference. The nose checks still apply.
+
+Both surfaces must increase strictly in normalized x. The check uses
+each surface grid in turn. It interpolates the opposite surface and
+averages the two ordinates. It excludes the nose and the first station
+from the search for a peak. At each interior station it compares the
+camber with a straight line through its two neighbours.
+
+An oscillation changes the sign of this difference at the adjacent
+stations. The difference must exceed both 0.5 percent of the maximum
+thickness and 0.75 percent of the local thickness. The check reports
+the station with the largest relative excess. See
+{doc}`/theory/airfoil_geometry` for the basis of the limits.
+
+Inspect the original points near the reported station. Compare them with
+the section definition. `repanel()` redistributes points on a spline.
+It can retain a kink or change the peak. Check the new points and the
+convergence of each angle before you use the polar. An empty list of
+warnings does not guarantee convergence.
+
+## Check the section used for a viscous solve
+
+`solve_viscous` and `solve_viscous_batch` can smooth a local curvature
+error before the first boundary-layer march. They leave the input
+array intact. A warning gives the point indices and the largest shift
+in chord units. Each affected result also gives the warning in
+`reason`. The correction applies to the entire solution, including the
+loads. The original section still sets the reference chord and the
+moment and transition references.
+
+Use the section from the example above. In free air, compare the
+returned coordinates directly with the input.
+
+```python
+import numpy as np
+from ventorum.panel2d.viscous import solve_viscous
+
+result = solve_viscous(section, 0.0, 7.6e6)
+print(result.converged, result.reason)
+shift = np.linalg.norm(result.coordinates - section.coords, axis=1)
+print(np.flatnonzero(shift), shift.max() / section.chord)
+```
+
+In ground effect, the returned coordinates also include rotation and
+translation. Use the warning to check the change in shape. Check the
+original file if a moved point defines a real corner or local camber.
+A converged result describes the smoothed section. It cannot establish
+whether the original point was an error.
+
+The local check skips sections with a stored reference, including deflected
+flaps. It also skips a contour with more than two candidate peaks on
+one surface, because the error is then not isolated. A coarse mesh can
+also escape the check. The check corrects only a narrow class of
+errors near the nose; a clean result of the check does not prove that
+the file is correct. To solve the section exactly as given, use
+`solve_viscous(section, alpha, Re, check_input=False)` or
+`ViscousCase(..., check_input=False)`. The separate inviscid solver
+and `repanel()` keep their original input rules. See
+{doc}`/theory/panel2d_viscous` for the fit and its limits.
+
+## Check the panel spacing at transition
+
+A converged viscous solve can still have too few stations near
+transition. The viscous solvers then give one
+`TransitionResolutionWarning` per call. For `solve_viscous_batch`, they
+give one per sequence of angles. The warning lists the affected angles,
+and the largest change on each side with its angle and $x/c$ interval.
+The limits are the panel density guidance of the XFOIL user primer. The
+fields `transition_H_drop` and `transition_ue_change` of each result give
+the values of each angle on the upper and lower side (NaN for a side
+that stays laminar or an angle that did not converge).
+
+On the default mesh, many angles of a typical polar exceed this
+guidance. The warning is a request to check Cd on a finer mesh. It is
+not an error, and the solver does not change the result. Import the
+category from the package to filter or collect it:
+
+```python
+import warnings
+from ventorum.panel2d import TransitionResolutionWarning
+
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore", TransitionResolutionWarning)
+    result = solve_viscous(section, [0.0, 4.0], 1e6)
+print(result.transition_H_drop, result.transition_ue_change)
+```
+
+To check the drag, increase the panel count, for example with
+`section.repanel(n_panels=...)`, and compare Cd, Cl and both transition
+positions on successive meshes. See {doc}`/theory/panel2d_viscous` for
+the checks and their source.
+
+## Inspect a sparse section
+
+With the default input check, `solve_viscous` also looks for uneven
+spacing across the nose of a sparse section. If it redistributes the
+panels, a warning and each `reason` give both node counts. The default
+result still has one entry per input point in `coordinates`, `Cp`, `ue`,
+`theta`, `delta_star`, `H` and `Cf`. These samples can miss a pressure
+peak or a short region of negative skin friction.
+
+Use the solve mesh to inspect the stations that gave the loads.
+
+```python
+fine = solve_viscous(section, 0.0, 7.6e6, return_solve_mesh=True)
+print(fine.converged, fine.reason)
+if fine.converged:
+    print(len(fine.coordinates), fine.Cp.min())
+```
+
+The option changes only the returned surface arrays. Both views give
+the same integrated loads, transition positions, separation flags and
+wake. Use the reported loads directly. Integration of the sparse samples
+can give a different value.
+
+The internal mesh has a fixed resolution, and it is not mesh-converged
+for every section. In a review study on a section with a cusped
+trailing edge and high aft camber, lift and pitching moment changed
+noticeably as the internal mesh became finer. Convergence of an angle
+also changed with the panel count. The solver therefore solves a
+second internal mesh with 1.6 times the panel count. The reason of
+each converged angle and `details["internal_mesh"]` give the
+differences of Cl, Cd and Cm between the two meshes, or state that the
+second mesh did not converge.
+
+```python
+row = solve_viscous(section, 4.0, 2e6)
+print(row.details["internal_mesh"])
+```
+
+Treat these differences as an estimate of the discretization error,
+not a bound. To check sensitivity to the mesh, compare with an explicit
+`section.repanel()` at several panel counts and check convergence at
+each angle. Extra nodes cannot recover shape details absent from the
+file.
+
+The automatic redistribution and `return_solve_mesh` apply to
+`solve_viscous`. The batch solver retains its local correction and
+uses the supplied station count. Sections with a stored reference,
+including deflected flaps, keep their mesh.
+
+## Sources
+
+- R. L. Campbell, [An Approach to Constrained Aerodynamic Design with
+  Application to Airfoils](https://ntrs.nasa.gov/citations/19930003133),
+  NASA TP-3260, 1992. The method modifies surface curvature and
+  smooths the surface and the nose camber line.
+- W. Li and S. Krist, [Spline-Based Smoothing of Airfoil Curvatures](https://ntrs.nasa.gov/citations/20080048204),
+  NASA Tech Briefs, September 2008. The authors discuss curvature
+  oscillations near the ends of a section.

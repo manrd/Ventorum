@@ -22,6 +22,21 @@ Generated from the docstrings of the package (NumPy docstring standard).
    ventorum.utils
 ```
 
+```{eval-rst}
+.. autosummary::
+   :toctree: generated
+   :recursive:
+   :template: subpackage.rst
+
+   ventorum.airfoil
+   ventorum.panel2d
+   ventorum.ibl2d
+   ventorum.viscous
+   ventorum.panel3d
+   ventorum.unsteady
+   ventorum.mdo
+```
+
 ## Time-domain case batches
 
 ```{eval-rst}

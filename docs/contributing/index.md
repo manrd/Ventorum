@@ -11,7 +11,8 @@ agent_tasks
 
 CI has no GPU, and no self-hosted runner is used while the repository is
 public. So run the GPU checks by hand at each phase gate on a machine
-with an NVIDIA GPU:
+with a GPU (an NVIDIA GPU, and an AMD GPU with ROCm when the change
+touches the PyTorch kernels):
 
 ```bash
 python validation/gpu_gate.py <log.md> [--float64] [--example-timeout SECONDS] [--pytest-timeout SECONDS] [--allow-no-gpu]

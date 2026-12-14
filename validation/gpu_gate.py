@@ -27,8 +27,10 @@ without running them.
 
 The log holds the date and time (local, ISO 8601), the Ventorum version
 and the git commit (short hash), the Python, NumPy, Warp and PyTorch
-versions (or "not installed"), the GPU model name and the CUDA version
-when they are known, one table row per step (name, result, time [s],
+versions (or "not installed"), the GPU model name, the GPU vendor, the
+CUDA version of an NVIDIA build of PyTorch or the HIP and ROCm versions of
+an AMD (ROCm) build, the GPU driver version and the kernel backend of the
+GPU pipelines, when they are known, one table row per step (name, result, time [s],
 last output line), and a final "GPU gate: PASS" or "GPU gate: FAIL (n
 failures)" or "GPU gate: INCOMPLETE (n steps with skipped tests)" line. It holds no host name, no user name and no home path;
 paths are relative to the repository root.
@@ -244,19 +246,93 @@ def _package_version(distribution: str, module: str) -> str:
         return "not installed"
 
 
+def _rocm_version() -> str:
+    """Return the ROCm version: the ``rocm`` package of a ROCm wheel, else ``/opt/rocm/.info/version``."""
+    try:
+        return importlib.metadata.version("rocm")
+    except importlib.metadata.PackageNotFoundError:
+        pass
+    info = Path("/opt/rocm/.info/version")
+    try:
+        if info.is_file():
+            return info.read_text(encoding="utf-8").strip() or "unknown"
+    except OSError:
+        pass
+    return "unknown"
+
+
+def _driver_version(vendor: str, name: str) -> str:
+    """Return the version of the GPU driver, or "unknown".
+
+    NVIDIA: ``nvidia-smi``. AMD on Linux: the version of the amdgpu kernel
+    module. Windows: the driver version of the display adapter named
+    *name* (``Win32_VideoController``). Only the version goes to the log.
+    """
+    def run(argv: list[str]) -> str:
+        try:
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+
+    if vendor == "nvidia":
+        out = run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"])
+        if out:
+            return out.splitlines()[0].strip()
+    if sys.platform.startswith("win"):
+        query = ("Get-CimInstance Win32_VideoController | Where-Object { $_.Name -eq $env:VENTORUM_GATE_GPU } "
+                 "| Select-Object -First 1 -ExpandProperty DriverVersion")
+        try:
+            proc = subprocess.run(["powershell", "-NoProfile", "-Command", query], capture_output=True, text=True,
+                                  timeout=60, env={**os.environ, "VENTORUM_GATE_GPU": name})
+            out = proc.stdout.strip() if proc.returncode == 0 else ""
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+        if out:
+            return out.splitlines()[0].strip()
+    module = Path("/sys/module/amdgpu/version")
+    try:
+        if vendor == "amd" and module.is_file():
+            return module.read_text(encoding="utf-8").strip() or "unknown"
+    except OSError:
+        pass
+    return "unknown"
+
+
 def _gpu_lines() -> list[str]:
-    """Return the GPU model and CUDA lines of the log header."""
+    """Return the GPU lines of the log header: model, vendor, toolkit versions, driver and kernel backend."""
     if not gpu.available():
         return ["- GPU: not available"]
-    name = gpu.info().get("name") or "unknown"
+    info = gpu.info()
+    name = info.get("name") or "unknown"
     cuda = "unknown"
+    hip = None
     try:
         import torch
 
         cuda = torch.version.cuda or "unknown"
+        hip = getattr(torch.version, "hip", None)
     except Exception:  # noqa: BLE001 - torch may be missing or broken
         cuda = "not installed" if importlib.util.find_spec("torch") is None else "unknown"
-    return [f"- GPU: {name}", f"- CUDA (PyTorch build): {cuda}"]
+    vendor = "amd" if hip else "nvidia"
+    lines = [f"- GPU: {name}", f"- GPU vendor: {vendor}"]
+    if hip:
+        lines += [f"- HIP (PyTorch build): {hip}", f"- ROCm: {_rocm_version()}"]
+    else:
+        lines.append(f"- CUDA (PyTorch build): {cuda}")
+    lines.append(f"- GPU driver: {_driver_version(vendor, name)}")
+    lines.append(f"- GPU kernels: {gpu.kernel_backend('lattice') or 'none'}")
+    return lines
+
+
+def _ventorum_version() -> str:
+    """Return the Ventorum version (of the installed distribution, else of the imported package)."""
+    try:
+        return importlib.metadata.version("ventorum")
+    except importlib.metadata.PackageNotFoundError:
+        import ventorum
+
+        return getattr(ventorum, "__version__", "unknown")
 
 
 def _git_commit() -> str:
@@ -301,7 +377,7 @@ def header_lines() -> list[str]:
     lines = [
         f"# GPU gate log - {now}",
         "",
-        f"- Ventorum version: {importlib.metadata.version('ventorum')}",
+        f"- Ventorum version: {_ventorum_version()}",
         f"- Git commit: {_git_commit()}",
         f"- Python: {platform.python_version()}",
         f"- NumPy: {_numpy_version()}",

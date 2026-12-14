@@ -41,11 +41,16 @@ References
 - H. Glauert, "Theoretical relationships for an aerofoil with hinged
   flap", ARC R&M 1095, 1927 (the chord of the undeflected section is the
   reference chord of a flapped section).
+- R. L. Campbell, "An Approach to Constrained Aerodynamic Design with
+  Application to Airfoils", NASA TP-3260, 1992 (changes to surface
+  curvature and smoothing of the surface and nose camber line).
+- W. Li and S. Krist, "Spline-Based Smoothing of Airfoil Curvatures",
+  NASA Tech Briefs, September 2008 (curvature oscillations).
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -86,18 +91,26 @@ class SectionReference:
     chord_ref : float or None
         Reference chord [chord units], positive. None (default) sets the
         distance from the leading edge to the trailing-edge midpoint.
+    hinge_x_c : float or None
+        Hinge station of a deflected plain flap [-]: the projection of the
+        hinge point on the chord line, measured from the leading edge, as
+        a fraction of the reference chord. :meth:`AirfoilShape.with_flap`
+        sets it. The vortex lattice uses it to map the flap chord. None
+        (default): no stored hinge, and the lattice finds the hinge from
+        the corner of the outline.
 
     Raises
     ------
     AirfoilGeometryError
         If a point is not two finite numbers, the reference chord is not
-        positive and finite, or the two points coincide and no reference
-        chord is given.
+        positive and finite, the two points coincide and no reference
+        chord is given, or the hinge station is not in (0, 1).
     """
 
     leading_edge: tuple[float, float]
     trailing_edge: tuple[float, float]
     chord_ref: float | None = None
+    hinge_x_c: float | None = None
 
     def __post_init__(self) -> None:
         """Convert the points and the chord to floats and check them."""
@@ -117,6 +130,11 @@ class SectionReference:
         object.__setattr__(self, "leading_edge", le)
         object.__setattr__(self, "trailing_edge", te)
         object.__setattr__(self, "chord_ref", chord)
+        if self.hinge_x_c is not None:
+            hinge = float(self.hinge_x_c)
+            if not 0.0 < hinge < 1.0:
+                raise AirfoilGeometryError(f"hinge_x_c must be in (0, 1); got {self.hinge_x_c!r}.")
+            object.__setattr__(self, "hinge_x_c", hinge)
 
     @classmethod
     def from_coords(cls, coords: np.ndarray) -> SectionReference:
@@ -182,9 +200,23 @@ class SectionReference:
         -------
         SectionReference
             The mapped points and the reference chord divided by ``scale``.
+            The hinge station is a chord fraction, so it does not change.
         """
         pts = (np.array([self.leading_edge, self.trailing_edge]) - origin) @ np.asarray(rotation).T / scale
-        return SectionReference(leading_edge=pts[0], trailing_edge=pts[1], chord_ref=self.chord_ref / scale)
+        return SectionReference(leading_edge=pts[0], trailing_edge=pts[1], chord_ref=self.chord_ref / scale,
+                                hinge_x_c=self.hinge_x_c)
+
+    def hinge_station(self) -> float | None:
+        """Return the x coordinate of the stored hinge station [chord units], or None.
+
+        The point on the chord line at ``hinge_x_c`` of the reference
+        chord from the leading edge gives the station.
+        """
+        if self.hinge_x_c is None:
+            return None
+        le = np.asarray(self.leading_edge)
+        chord = np.asarray(self.trailing_edge) - le
+        return float(le[0] + self.hinge_x_c * self.chord_ref * chord[0] / np.hypot(*chord))
 
 
 @dataclass
@@ -344,20 +376,23 @@ class AirfoilShape:
         ref = None if self.reference is None else self.reference.mapped(origin, np.eye(2), scale)
         return AirfoilShape(name=self.name, coords=out, reference=ref)
 
+    def _surface_split_index(self) -> int:
+        """Use the node nearest the reference nose when a flap moves the trailing edge."""
+        if self.reference is None:
+            return self.leading_edge_index
+        return int(np.argmin(np.linalg.norm(self.coords - self.reference.leading_edge, axis=1)))
+
     def _split_surfaces(self) -> tuple[np.ndarray, np.ndarray]:
         """Split the polygon into upper and lower surfaces from the leading edge.
 
         Each branch runs from the leading edge to one trailing-edge point.
-        The branch with the larger mean y is the upper surface.
+        Selig order puts the upper surface before the leading edge and
+        the lower surface after it. Keep this identity at any node density.
         """
-        k = self.leading_edge_index
+        k = self._surface_split_index()
         branch_a = self.coords[: k + 1][::-1].copy()
         branch_b = self.coords[k:].copy()
-        mean_a = float(np.mean(branch_a[:, 1])) if branch_a.shape[0] else -np.inf
-        mean_b = float(np.mean(branch_b[:, 1])) if branch_b.shape[0] else np.inf
-        if mean_a >= mean_b:
-            return branch_a, branch_b
-        return branch_b, branch_a
+        return branch_a, branch_b
 
     def upper(self) -> np.ndarray:
         """Return the upper surface from the leading edge to the trailing edge.
@@ -447,35 +482,106 @@ class AirfoilShape:
         out = 0.5 * (yu + yl)
         return float(out[0]) if scalar else out
 
+    def _chord_search_stations(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Return the search stations of :meth:`max_thickness` and :meth:`max_camber`.
+
+        The stations run along x of the stored frame from the leading edge
+        to the trailing edge of the reference geometry
+        (:meth:`reference_geometry`). The shape is not rotated.
+
+        Returns
+        -------
+        fraction : numpy.ndarray
+            Chord fractions [-] from the leading edge, 2001 values in [0, 1].
+        x : numpy.ndarray
+            Stations [chord units] in the stored frame.
+        le : numpy.ndarray
+            Leading-edge point [chord units], shape (2,).
+        te : numpy.ndarray
+            Trailing-edge point [chord units], shape (2,).
+
+        Raises
+        ------
+        AirfoilGeometryError
+            If the leading edge and the trailing edge of the reference
+            geometry have the same x.
+        """
+        ref = self.reference_geometry()
+        le = np.array(ref.leading_edge, dtype=np.float64)
+        te = np.array(ref.trailing_edge, dtype=np.float64)
+        span = float(te[0] - le[0])
+        if span == 0.0:
+            raise AirfoilGeometryError(
+                "The leading edge and the trailing edge of the reference geometry have the same x: "
+                "the section has no chord along x."
+            )
+        fraction = np.linspace(0.0, 1.0, 2001)
+        return fraction, float(le[0]) + span * fraction, le, te
+
     def max_thickness(self) -> tuple[float, float]:
         """Return the largest thickness and its chord station.
 
+        The search runs along x of the stored frame over the chord of the
+        section: from the leading edge to the trailing edge of the reference
+        geometry (:meth:`reference_geometry`). Without a stored reference
+        geometry, these are the point farthest from the trailing-edge
+        midpoint and the trailing-edge midpoint. After :meth:`with_flap`,
+        they are those of the section before the deflection. The shape is
+        not rotated. A translated section (moved along x or y) gives the
+        same values as the section before the translation.
+
         Returns
         -------
         value : float
-            Largest thickness [chord units].
+            Largest thickness (upper y minus lower y) [chord units].
         x : float
-            Chord station of the largest thickness [-], in [0, 1].
+            Chord station of the largest thickness [-]: the x distance from
+            the leading edge over the x distance from the leading edge to
+            the trailing edge of the reference geometry, in [0, 1].
+
+        Raises
+        ------
+        AirfoilGeometryError
+            If the leading edge and the trailing edge of the reference
+            geometry have the same x.
         """
-        xfine = np.linspace(0.0, 1.0, 2001)
+        fraction, xfine, _, _ = self._chord_search_stations()
         t = np.asarray(self.thickness(xfine), dtype=float)
         k = int(np.argmax(t))
-        return float(t[k]), float(xfine[k])
+        return float(t[k]), float(fraction[k])
 
     def max_camber(self) -> tuple[float, float]:
-        """Return the largest camber and its chord station.
+        """Return the signed camber of largest magnitude and its chord station.
+
+        The search runs along x of the stored frame over the chord of the
+        section, as in :meth:`max_thickness`. The camber is the mean of the
+        upper and lower y minus the y of the chord line (the straight line
+        from the leading edge to the trailing edge of the reference
+        geometry) at the same x. A translated section (moved along x or y)
+        gives the same values as the section before the translation.
 
         Returns
         -------
         value : float
-            Largest camber [chord units].
+            Camber of largest magnitude [chord units]. The value is
+            negative if the peak lies below the chord line. Earlier
+            versions selected only the largest algebraic value.
         x : float
-            Chord station of the largest camber [-], in [0, 1].
+            Chord station of the largest camber [-]: the x distance from
+            the leading edge over the x distance from the leading edge to
+            the trailing edge of the reference geometry, in [0, 1].
+
+        Raises
+        ------
+        AirfoilGeometryError
+            If the leading edge and the trailing edge of the reference
+            geometry have the same x.
         """
-        xfine = np.linspace(0.0, 1.0, 2001)
-        c = np.asarray(self.camber(xfine), dtype=float)
-        k = int(np.argmax(c))
-        return float(c[k]), float(xfine[k])
+        fraction, xfine, le, te = self._chord_search_stations()
+        chord_line = float(le[1]) + float(te[1] - le[1]) * fraction
+        c = np.asarray(self.camber(xfine), dtype=float) - chord_line
+        k = int(np.argmax(np.abs(c)))
+        return float(c[k]), float(fraction[k])
 
     def area(self) -> float:
         """Return the signed polygon area [chord^2] (positive counterclockwise)."""
@@ -484,11 +590,21 @@ class AirfoilShape:
         return float(0.5 * np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
 
     def problems(self) -> list[str]:
-        """List the geometry defects of this shape (empty when the shape is good).
+        """List geometry defects and advisory notes without changing the points.
 
-        Checks: fewer than 10 points; repeated consecutive points; clockwise
-        order (negative area); self-intersection of the polygon; a surface
-        whose x is not monotonic (a note with the word monotonic, not an error).
+        Hard defects are fewer than 10 points, repeated consecutive points,
+        clockwise order and self-intersection. Notes cover non-monotonic x,
+        irregular spacing, order, curvature or slope at the leading edge
+        and local oscillations of the mean line. See Campbell (1992)
+        and Li and Krist (2008) on surface and camber smoothness.
+        The limits are Ventorum screening criteria. See
+        :doc:`/theory/airfoil_geometry` and :doc:`/user/how_to_check_airfoil`.
+
+        Returns
+        -------
+        list of str
+            One message per finding. Only messages that start with
+            ``note:`` are advisory. An empty list means no check found a defect.
         """
         out: list[str] = []
         n = self.n_points
@@ -504,19 +620,25 @@ class AirfoilShape:
         if pair is not None:
             i, j = pair
             out.append(f"self-intersection between segments {i}-{i + 1} and {j}-{j + 1}")
-        upper, lower = self._split_surfaces()
-        if upper.shape[0] >= 2 and np.any(np.diff(upper[:, 0]) < -1e-12):
-            out.append("note: non-monotonic x on the upper surface")
-        if lower.shape[0] >= 2 and np.any(np.diff(lower[:, 0]) < -1e-12):
-            out.append("note: non-monotonic x on the lower surface")
+        k = self.leading_edge_index
+        screen = n >= 10 and 0 < k < n - 1 and np.all(diffs > 1e-12)
+        coords = self.normalized().coords if screen else None
+        split = self._surface_split_index() if self.reference is not None else k
+        out.extend(_leading_edge_notes(self.coords[:, 0], split, k, coords))
+        # A deflected flap keeps the original trailing edge in the reference.
+        if coords is not None and (
+            self.reference is None
+            or np.linalg.norm(self._te_midpoint - self.reference.trailing_edge) <= 1e-12 * self.chord
+        ):
+            out.extend(_mean_line_notes(coords, k))
         return out
 
     def validate(self) -> None:
         """Raise AirfoilGeometryError when this shape has a hard defect.
 
-        The non-monotonic x notes of :meth:`problems` are not errors.
+        All notes from :meth:`problems` are advisory.
         """
-        hard = [m for m in self.problems() if "monotonic" not in m.lower()]
+        hard = [m for m in self.problems() if not m.startswith("note: ")]
         if hard:
             raise AirfoilGeometryError("Bad airfoil shape: " + "; ".join(hard))
 
@@ -644,10 +766,11 @@ class AirfoilShape:
         Parameters
         ----------
         x_hinge : float
-            Hinge chord station [chord units], in (0.05, 0.98).
+            Hinge station as a fraction of this section's chord [-], in
+            (0.05, 0.98). Translation and scale do not change the fraction.
         deflection : float
             Flap deflection [deg], positive when the trailing edge moves
-            down. Values satisfy |deflection| <= 60.
+            down. Values satisfy ``abs(deflection) <= 60``.
         y_hinge : float
             Hinge height as a fraction [-] of the local thickness at
             ``x_hinge``, from the lower surface (0) to the upper surface
@@ -678,7 +801,9 @@ class AirfoilShape:
             2D solvers then use the chord of the undeflected section as
             the reference chord and its quarter-chord point as the moment
             reference point, as thin-airfoil theory does (Glauert, R&M
-            1095, 1927).
+            1095, 1927). The reference geometry also stores the hinge
+            station (:attr:`SectionReference.hinge_x_c`), which the vortex
+            lattice uses to map the flap.
 
         Raises
         ------
@@ -688,9 +813,17 @@ class AirfoilShape:
         """
         from ventorum.airfoil.flap import deflect_plain_flap as _deflect_array
 
+        from ventorum.airfoil.flap import flap_hinge_point
+
         coords = _deflect_array(self.coords, x_hinge, deflection, y_hinge=y_hinge, n_arc=n_arc,
                                 hinge_treatment=hinge_treatment, n_panels=n_panels)
-        return AirfoilShape(name=self.name, coords=coords, reference=self.reference_geometry())
+        ref = self.reference_geometry()
+        # Store the hinge as a chord fraction of the reference chord line.
+        le = np.asarray(ref.leading_edge)
+        chord = np.asarray(ref.trailing_edge) - le
+        hinge = flap_hinge_point(self.coords, x_hinge, y_hinge) - le
+        station = float(hinge @ chord) / (float(np.hypot(*chord)) * ref.chord_ref)
+        return AirfoilShape(name=self.name, coords=coords, reference=replace(ref, hinge_x_c=station))
 
     def to_file(self, path: str | Path, fmt: str = "selig", precision: int = 6) -> None:
         """Write this shape in Selig or Lednicer format.
@@ -725,6 +858,148 @@ class AirfoilShape:
     def _self_intersection(self) -> tuple[int, int] | None:
         """Return the first pair of crossing segments, or None."""
         return polygon_self_intersection(self.coords)
+
+
+def _leading_edge_notes(stored_x: np.ndarray, split: int, k: int, coords: np.ndarray | None) -> list[str]:
+    """Check surface order and the spacing and turns near the leading edge.
+
+    Parameters
+    ----------
+    stored_x : numpy.ndarray
+        Input abscissas [chord units], shape (N,).
+    split : int
+        Index that separates the two surfaces in the input axes [-].
+    k : int
+        Index of the point farthest from the trailing-edge midpoint [-].
+    coords : numpy.ndarray or None
+        Normalized points [chord units], shape (N, 2). With None, check
+        only the order of the input abscissas.
+
+    Returns
+    -------
+    list of str
+        Advisory notes with zero-based point or panel indices [-].
+    """
+    order = {}
+    for side, xs in (("upper", stored_x[split::-1]), ("lower", stored_x[split:])):
+        if np.any(np.diff(xs) < -1e-12):
+            order[side] = f"note: non-monotonic x on the {side} surface"
+    if coords is None:
+        return list(order.values())
+
+    x = coords[:, 0]
+    nose = x <= 0.05
+    panels = np.diff(coords, axis=0)
+    dx = panels[:, 0].copy()
+    dx[:k] *= -1
+    reverse = nose[:-1] & nose[1:] & (dx < -1e-12)
+    for side, start, stop in (("upper", 0, k), ("lower", k, len(dx))):
+        if reverse[start:stop].any():
+            i = start + reverse[start:stop].argmax()
+            detail = f"leading-edge x reversal on panel {i}"
+            order[side] = f"{order[side]} ({detail})" if side in order else f"note: {detail}"
+
+    notes = []
+    lengths = np.linalg.norm(panels, axis=1)
+    short = np.minimum(lengths[:-1], lengths[1:])
+    long = np.maximum(lengths[:-1], lengths[1:])
+    uneven = nose[1:-1] & (long > 4.0 * short)
+    if uneven.any():
+        notes.append(f"note: irregular leading-edge spacing at point {uneven.argmax() + 1}")
+
+    # Signed turns give the curvature sign even at a vertical tangent.
+    vx, vy = panels.T
+    cross = vx[:-1] * vy[1:] - vy[:-1] * vx[1:]
+    dot = vx[:-1] * vx[1:] + vy[:-1] * vy[1:]
+    radians = np.arctan2(cross, dot)
+    turn = np.degrees(radians)
+    at_nose = nose[1:-1]
+    concave = at_nose & (turn < -2.0)
+    if concave.any() and np.any(at_nose & (turn > 2.0)):
+        notes.append(f"note: leading-edge curvature changes sign near point {concave.argmax() + 1}")
+
+    # The signed inverse radius of the circle through three points is
+    # 2 sin(turn) divided by the distance between the two outer points.
+    # A smooth nose can have a large peak. A kink also gives a dip in
+    # curvature beside the peak, where the displaced panel ends.
+    span = np.linalg.norm(coords[2:] - coords[:-2], axis=1)
+    curvature = np.divide(2 * np.sin(radians), span, out=np.zeros_like(span), where=span > 0)
+    dip = (curvature[1:-3] < curvature[:-4]) | (curvature[3:-1] < curvature[4:])
+    jump = (
+        at_nose[2:-2]
+        & (turn[2:-2] > 25.0)
+        & (curvature[2:-2] > 2 * np.maximum(abs(curvature[1:-3]), abs(curvature[3:-1])))
+        & dip
+    )
+    if jump.any():
+        i = jump.argmax() + 3
+        notes.append(f"note: leading-edge slope jump at point {i}")
+        # Rotation alone can move the minimum of the stored x. Give both
+        # locations only when a kink affects the split between surfaces.
+        raw_min = stored_x.argmin()
+        side = "upper" if raw_min < split else "lower"
+        if i == split and raw_min != split and side in order:
+            order[side] += f" (minimum x at point {raw_min} in input axes, {x.argmin()} in chord axes)"
+    return [*order.values(), *notes]
+
+
+def _mean_line_notes(coords: np.ndarray, k: int) -> list[str]:
+    """Check for an isolated departure from the local camber trend.
+
+    Parameters
+    ----------
+    coords : numpy.ndarray
+        Normalized points [chord units], shape (N, 2).
+    k : int
+        Leading-edge index [-].
+
+    Returns
+    -------
+    list of str
+        One note at the largest relative departure, with x/c [-] and
+        the ratio of the departure to the limit [-], or an empty list.
+    """
+    upper, lower = coords[k::-1], coords[k:]
+    if np.any(np.diff(upper[:, 0]) <= 0) or np.any(np.diff(lower[:, 0]) <= 0):
+        return []
+
+    # Keep the two grids separate. Two nearly coincident knots from
+    # opposite surfaces would give a poor estimate of the local trend.
+    first = max(upper[1, 0], lower[1, 0])
+    last = min(upper[-1, 0], lower[-1, 0])
+    peak = station = 0.0
+    for surface in (upper, lower):
+        x = surface[1:, 0]
+        # Do not use an ordinate interpolated across the opposite nose
+        # panel, even as a neighbour. Allow for rotation round-off.
+        x = x[(x >= first - 1e-12) & (x <= last)]
+        if len(x) < 4:
+            continue
+        yu = np.interp(x, upper[:, 0], upper[:, 1])
+        yl = np.interp(x, lower[:, 0], lower[:, 1])
+        thickness = yu - yl
+        if thickness.max() <= 0:
+            continue
+        camber = 0.5 * (yu + yl)
+        # A second difference for unequal intervals. A smooth bend has
+        # the same sign at adjacent stations. A local spike reverses it.
+        weight = (x[1:-1] - x[:-2]) / (x[2:] - x[:-2])
+        trend = camber[:-2] + weight * (camber[2:] - camber[:-2])
+        residual = camber[1:-1] - trend
+        residual[abs(residual) <= 1e-12] = 0.0
+        reversal = residual[1:] * residual[:-1] < 0
+        isolated = np.r_[True, reversal] & np.r_[reversal, True]
+        scale = np.maximum(0.005 * thickness.max(), 0.0075 * thickness[1:-1])
+        score = np.where(isolated, abs(residual) / scale, 0.0)
+        i = score.argmax()
+        if score[i] > peak:
+            peak, station = score[i], x[i + 1]
+    if peak > 1.0:
+        return [
+            f"note: mean-line oscillation near x/c = {station:.5g} is {peak:.2f} times the limit "
+            "(0.5% of the maximum or 0.75% of the local thickness)"
+        ]
+    return []
 
 
 def leading_edge_index(coords: np.ndarray) -> int:

@@ -261,19 +261,49 @@ def test_numba_far_field_parity(far_ratio):
 
 
 def _need_cuda():
+    """Skip the test when PyTorch, a GPU or the panel kernels of the selected backend are missing."""
+    from ventorum import gpu
+
     torch = pytest.importorskip("torch")
-    pytest.importorskip("warp")
     if not torch.cuda.is_available():
-        pytest.skip("CUDA is not available.")
+        pytest.skip("A GPU of PyTorch is not available.")
+    if not gpu.has_kernels("panel3d"):
+        pytest.skip(gpu.kernels_reason("panel3d"))
     return torch
 
 
+class _KernelModule:
+    """The panel kernel module of one backend; a ``*_warp`` name gives the function of that backend."""
+
+    def __init__(self, module, kb: str):
+        self._module = module
+        self._kb = kb
+
+    def __getattr__(self, name: str):
+        if name.endswith("_warp"):
+            name = name[: -len("_warp")] + "_" + self._kb
+        return getattr(self._module, name)
+
+
+def _need_kernels(kb: str):
+    """Return (torch, kernels) of the panel kernel backend *kb* ("warp" or "torch"); skip when it cannot run."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("A GPU of PyTorch is not available.")
+    if kb == "warp":
+        pytest.importorskip("warp")
+        from ventorum.panel3d import kernels_warp as module
+    else:
+        from ventorum.panel3d import kernels_torch as module
+    return torch, _KernelModule(module, kb)
+
+
 @pytest.mark.gpu
+@pytest.mark.parametrize("kb", ["warp", "torch"])
 @pytest.mark.parametrize("far_ratio", [1.0, 5.0])
-def test_warp_far_field_parity(far_ratio):
+def test_warp_far_field_parity(kb: str, far_ratio):
     """The Warp (GPU) kernels agree with the numpy reference to round-off with many far pairs."""
-    _need_cuda()
-    from ventorum.panel3d import kernels_warp as kw
+    _, kw = _need_kernels(kb)
 
     pans, mirror, pts, sigma = _random_panels()
     b_ref, c_ref = K.influence_matrices(pts, pans, far_ratio=far_ratio)
@@ -321,9 +351,12 @@ def test_gpu_solver_far_field_parity():
 #: CDi_trefftz was stored again after the merge of the trailing vortices
 #: per trace node with one core per node from the shortest adjacent strip
 #: (old: 0.008485552032604631 free air, 0.0060317342158080125 ground).
+#: CL and Cm now include the inverse-distance trailing-edge fit.
+#: The stations coincide with the input knots, so the smooth section
+#: fit does not change these values.
 _EXACT_STORED = {
-    None: (0.4068085517769171, -0.07038023749417746, 0.008485847403669873),
-    0.5: (0.49795371023247337, -0.09053863168037617, 0.006032239794437574),
+    None: (0.4057588947572763, -0.06931171606281748, 0.008485847403669873),
+    0.5: (0.4963111766160663, -0.08888453811592091, 0.006032239794437574),
 }
 
 

@@ -3,7 +3,7 @@
 
 Scans the CPU, the memory and the GPUs of the machine, and makes a
 fingerprint: a hash of the operating system, the machine identifier, the CPU,
-the core count and the memory. Ventorum uses the fingerprint to check that a
+the core count, the memory and the GPU name. Ventorum checks that a
 stored tuning profile belongs to this machine. The raw machine identifier and
 the computer name are not stored anywhere; only the hash is.
 
@@ -52,6 +52,12 @@ class HardwareInfo:
     # Cryptographic Hardware Fingerprint
     machine_guid: str
     fingerprint: str
+
+    # GPU vendor and the ROCm data (last, with defaults, so that older code
+    # that makes the class without them keeps working)
+    gpu_vendor: str | None = None
+    hip_version: str | None = None
+    gpu_arch: str | None = None
 
     def public_dict(self) -> dict[str, Any]:
         """Return the hardware data without the machine identifier, the computer name and the fingerprint."""
@@ -136,30 +142,80 @@ def _get_system_machine_id() -> str:
     return f"fallback:{platform.node()}:{node_mac}"
 
 
+class _MemoryStatus(ctypes.Structure):
+    """Windows MEMORYSTATUSEX. All memory sizes are in bytes."""
+
+    _fields_ = [
+        ("dwLength", ctypes.c_ulong),
+        ("dwMemoryLoad", ctypes.c_ulong),
+        ("ullTotalPhys", ctypes.c_ulonglong),
+        ("ullAvailPhys", ctypes.c_ulonglong),
+        ("ullTotalPageFile", ctypes.c_ulonglong),
+        ("ullAvailPageFile", ctypes.c_ulonglong),
+        ("ullTotalVirtual", ctypes.c_ulonglong),
+        ("ullAvailVirtual", ctypes.c_ulonglong),
+        ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+    ]
+
+
+def _windows_memory_status() -> _MemoryStatus | None:
+    """Read the current Windows memory limits."""
+    stat = _MemoryStatus()
+    stat.dwLength = ctypes.sizeof(stat)
+    try:
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+            return stat
+    except (AttributeError, OSError):
+        pass
+    return None
+
+
+def _available_memory_bytes() -> int | None:
+    """Return the available host memory [bytes], or None if unknown.
+
+    Windows gives the smaller of the available RAM and the remaining commit.
+    Linux gives ``MemAvailable`` of ``/proc/meminfo``. Other systems, and
+    Linux without that line, use the free pages of ``os.sysconf`` when the
+    system has them. macOS has no such reading, so it gives None.
+    """
+    system = platform.system()
+    if system == "Windows":
+        stat = _windows_memory_status()
+        if stat is not None:
+            # Windows limits new allocations by the remaining commit charge.
+            return min(stat.ullAvailPhys, stat.ullAvailPageFile)
+        return None
+    if system == "Linux":
+        try:
+            with open("/proc/meminfo", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("MemAvailable:"):
+                        return int(line.split()[1]) * 1024
+        except (OSError, ValueError, IndexError):
+            pass
+    return _sysconf_free_bytes()
+
+
+def _sysconf_free_bytes() -> int | None:
+    """Return the free physical memory of ``os.sysconf`` [bytes], or None."""
+    names = getattr(os, "sysconf_names", {})
+    if "SC_AVPHYS_PAGES" not in names or "SC_PAGE_SIZE" not in names:
+        return None
+    try:
+        pages = os.sysconf("SC_AVPHYS_PAGES")
+        size = os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError):
+        return None
+    return pages * size if pages >= 0 and size > 0 else None
+
+
 def _get_total_ram_gb() -> float:
     """Cross-platform physical RAM detection in gigabytes without external dependencies."""
     sys_name = platform.system().lower()
     if sys_name == "windows":
-        try:
-            class MEMORYSTATUSEX(ctypes.Structure):
-                _fields_ = [
-                    ("dwLength", ctypes.c_ulong),
-                    ("dwMemoryLoad", ctypes.c_ulong),
-                    ("ullTotalPhys", ctypes.c_ulonglong),
-                    ("ullAvailPhys", ctypes.c_ulonglong),
-                    ("ullTotalPageFile", ctypes.c_ulonglong),
-                    ("ullAvailPageFile", ctypes.c_ulonglong),
-                    ("ullTotalVirtual", ctypes.c_ulonglong),
-                    ("ullAvailVirtual", ctypes.c_ulonglong),
-                    ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
-                ]
-
-            stat = MEMORYSTATUSEX()
-            stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
-                return round(stat.ullTotalPhys / (1024**3), 2)
-        except Exception:
-            pass
+        stat = _windows_memory_status()
+        if stat is not None:
+            return round(stat.ullTotalPhys / (1024**3), 2)
 
     elif sys_name == "linux":
         try:
@@ -240,7 +296,14 @@ def _get_physical_cpu_cores(logical_cores: int) -> int:
 
 
 def _detect_gpu_capabilities() -> dict[str, Any]:
-    """Detect NVIDIA CUDA GPU presence and compute specifications."""
+    """Detect a GPU that PyTorch can use (NVIDIA CUDA, AMD ROCm or Apple MPS) and its specifications.
+
+    With ROCm, PyTorch shows the AMD GPU through ``torch.cuda``: then
+    ``"vendor"`` is ``"amd"``, ``"hip_version"`` is ``torch.version.hip``,
+    ``"arch"`` is the gfx architecture (for example ``"gfx1101"``) and
+    ``"cuda_version"`` is None. ``"compute_capability"`` is the value that
+    PyTorch gives for the device.
+    """
     gpu_info: dict[str, Any] = {
         "available": False,
         "name": None,
@@ -248,13 +311,16 @@ def _detect_gpu_capabilities() -> dict[str, Any]:
         "vram_gb": None,
         "cuda_version": None,
         "compute_capability": None,
+        "vendor": None,
+        "hip_version": None,
+        "arch": None,
     }
 
     try:
         import torch
         mps = getattr(getattr(torch, "backends", None), "mps", None)
         if not torch.cuda.is_available() and mps is not None and mps.is_available():
-            gpu_info.update(available=True, name="Apple MPS", count=1)
+            gpu_info.update(available=True, name="Apple MPS", count=1, vendor="apple")
             return gpu_info
         if torch.cuda.is_available():
             gpu_info["available"] = True
@@ -262,7 +328,11 @@ def _detect_gpu_capabilities() -> dict[str, Any]:
             gpu_info["name"] = torch.cuda.get_device_name(0)
             props = torch.cuda.get_device_properties(0)
             gpu_info["vram_gb"] = round(props.total_memory / (1024**3), 2)
-            gpu_info["cuda_version"] = str(torch.version.cuda)
+            hip = getattr(torch.version, "hip", None)
+            if hip is not None:
+                gpu_info.update(vendor="amd", hip_version=str(hip), arch=getattr(props, "gcnArchName", None))
+            else:
+                gpu_info.update(vendor="nvidia", cuda_version=str(torch.version.cuda))
             cap = torch.cuda.get_device_capability(0)
             gpu_info["compute_capability"] = (int(cap[0]), int(cap[1]))
             return gpu_info
@@ -283,6 +353,7 @@ def _detect_gpu_capabilities() -> dict[str, Any]:
             name = parts[0].strip()
             mem_mb = float(parts[1].strip()) if len(parts) > 1 else 0.0
             gpu_info["available"] = True
+            gpu_info["vendor"] = "nvidia"
             gpu_info["name"] = name
             gpu_info["count"] = len(lines)
             gpu_info["vram_gb"] = round(mem_mb / 1024.0, 2)
@@ -315,8 +386,8 @@ def generate_fingerprint(
     total_ram_gb : float
         Total system RAM. Bucketed to nearest whole GB to prevent false
         mismatches from dynamic OS memory reservations.
-    gpu_name : str or None
-        Primary GPU name, or 'none' if no GPU is active.
+    gpu_name : str or None, optional
+        Name of the detected GPU, or None if no GPU was found.
 
     Returns
     -------
@@ -331,7 +402,9 @@ def generate_fingerprint(
         "cpu_processor": cpu_processor.strip(),
         "logical_cores": int(logical_cores),
         "ram_gb": int(ram_bucket),
-        "gpu": (gpu_name or "none").strip().lower(),
+        # The previous "gpu" field was always "none". Change the key so a
+        # CPU-only machine also discards the old sweep-based batch plan.
+        "gpu_name": gpu_name.strip().lower() if gpu_name else None,
     }
     raw_str = json.dumps(canonical, sort_keys=True)
     return hashlib.sha256(raw_str.encode("utf-8")).hexdigest()[:32]
@@ -340,9 +413,8 @@ def generate_fingerprint(
 def scan_hardware(detect_gpu: bool = True) -> HardwareInfo:
     """Scan the machine and return a :class:`HardwareInfo`.
 
-    The fingerprint uses the CPU, the memory, the operating system and the
-    machine identifier only, so it is cheap to compute at each start (no GPU
-    library is imported). With ``detect_gpu=False`` the GPU fields are empty.
+    With ``detect_gpu=False`` the GPU fields are empty. The fingerprint
+    then describes a machine without a GPU. Use the full scan for tuning.
     """
     sys_name = platform.system()
     sys_release = platform.release()
@@ -356,7 +428,7 @@ def scan_hardware(detect_gpu: bool = True) -> HardwareInfo:
     ram_gb = _get_total_ram_gb()
     gpu_data = _detect_gpu_capabilities() if detect_gpu else {
         "available": False, "name": None, "count": 0, "vram_gb": None,
-        "cuda_version": None, "compute_capability": None,
+        "cuda_version": None, "compute_capability": None, "vendor": None, "hip_version": None, "arch": None,
     }
 
     raw_machine_id = _get_system_machine_id()
@@ -366,6 +438,7 @@ def scan_hardware(detect_gpu: bool = True) -> HardwareInfo:
         cpu_processor=cpu_proc,
         logical_cores=log_cores,
         total_ram_gb=ram_gb,
+        gpu_name=gpu_data["name"],
     )
 
     return HardwareInfo(
@@ -385,9 +458,26 @@ def scan_hardware(detect_gpu: bool = True) -> HardwareInfo:
         cuda_compute_capability=gpu_data["compute_capability"],
         machine_guid=raw_machine_id,
         fingerprint=fingerprint,
+        gpu_vendor=gpu_data.get("vendor"),
+        hip_version=gpu_data.get("hip_version"),
+        gpu_arch=gpu_data.get("arch"),
     )
 
 
 def get_machine_fingerprint() -> str:
-    """Return the fingerprint of this machine (no GPU library is imported)."""
-    return scan_hardware(detect_gpu=False).fingerprint
+    """Return the current fingerprint with the same GPU name as a full scan."""
+    # Physical cores and the other display fields do not enter the hash.
+    # Do not query them here: the Windows core query starts PowerShell.
+    sys_name = platform.system()
+    cpu_proc = platform.processor() or "Unknown CPU"
+    log_cores = os.cpu_count() or 1
+    ram_gb = _get_total_ram_gb()
+    raw_machine_id = _get_system_machine_id()
+    return generate_fingerprint(
+        system=sys_name,
+        machine_id=raw_machine_id,
+        cpu_processor=cpu_proc,
+        logical_cores=log_cores,
+        total_ram_gb=ram_gb,
+        gpu_name=_detect_gpu_capabilities()["name"],
+    )

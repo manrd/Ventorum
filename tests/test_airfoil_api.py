@@ -3,13 +3,14 @@
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 
 import numpy as np
 import pytest
 
 from ventorum.airfoil import AirfoilGeometryError, AirfoilShape, SectionReference, airfoil
-from ventorum.airfoil.flap import deflect_plain_flap
+from ventorum.airfoil.flap import deflect_plain_flap, flap_hinge_point
 from ventorum.airfoil.io import read_airfoil
 from ventorum.airfoil.naca import naca
 from ventorum.airfoil.paneling import repanel, repanel_cosine
@@ -266,12 +267,15 @@ def test_flap_stores_the_reference_geometry_of_the_undeflected_section():
     assert derived.chord_ref == clean.chord and abs(derived.chord_ref - 1.0) < 1e-15
     assert np.allclose(derived.quarter_chord, (0.25, 0.0), rtol=0.0, atol=1e-15)
     flapped = clean.with_flap(x_hinge=0.7, deflection=15.0)
-    assert flapped.reference == derived
+    assert dataclasses.replace(flapped.reference, hinge_x_c=None) == derived
+    # The flap stores its hinge station, a fraction of the reference chord.
+    assert derived.hinge_x_c is None and abs(flapped.reference.hinge_x_c - 0.7) < 1e-12
     # The deflected outline is shorter than the undeflected chord and its chord line is tilted.
     own = SectionReference.from_coords(flapped.coords)
     assert own.chord_ref < 0.99 * derived.chord_ref and own.trailing_edge[1] < -0.05
     twice = flapped.with_flap(x_hinge=0.5, deflection=-5.0)
-    assert twice.reference == derived
+    assert dataclasses.replace(twice.reference, hinge_x_c=None) == derived
+    assert twice.reference.hinge_x_c != flapped.reference.hinge_x_c
 
 
 def test_shape_methods_keep_or_map_the_reference_geometry(tmp_path):
@@ -296,6 +300,46 @@ def test_shape_methods_keep_or_map_the_reference_geometry(tmp_path):
     path = tmp_path / "flapped.dat"
     flapped.to_file(path)
     assert AirfoilShape.from_file(path).reference is None
+
+
+def test_flap_hinge_station_survives_copies_json_and_pickle():
+    """with_flap stores the hinge. Old JSON and old pickles without it still load."""
+    import json
+    import pickle
+
+    from ventorum.core.datatypes import (
+        Aircraft, LiftingSurface, WingSection, aircraft_from_json, aircraft_to_json,
+    )
+
+    clean = AirfoilShape.naca("4412", n_points=81)
+    flapped = clean.with_flap(x_hinge=0.75, deflection=10.0)
+    ref = flapped.reference
+    # The projection of the hinge point on the clean chord line, in reference chords.
+    hinge = flap_hinge_point(clean.coords, 0.75) - np.asarray(ref.leading_edge)
+    chord = np.asarray(ref.trailing_edge) - np.asarray(ref.leading_edge)
+    assert ref.hinge_x_c == pytest.approx(hinge @ chord / np.hypot(*chord) / ref.chord_ref, abs=1e-15)
+    assert abs(ref.hinge_x_c - 0.75) < 1e-4
+    for copy in (flapped.repanel(n_panels=60), flapped.normalized(), flapped.to_unit_chord(), airfoil(flapped)):
+        assert copy.reference.hinge_x_c == ref.hinge_x_c
+    assert flapped.to_unit_chord().reference.hinge_station() == pytest.approx(ref.hinge_x_c, abs=1e-12)
+    ac = Aircraft(surfaces=[LiftingSurface(sections=[WingSection(y, 1.0, shape=flapped) for y in (0.0, 1.0)])])
+    text = aircraft_to_json(ac)
+    loaded = aircraft_from_json(text).surfaces[0].sections[0].shape
+    assert loaded.reference == ref
+    # A file written before the field existed has no hinge key.
+    data = json.loads(text)
+    for section in data["surfaces"][0]["sections"]:
+        del section["shape"]["reference"]["hinge_x_c"]
+    old = aircraft_from_json(json.dumps(data)).surfaces[0].sections[0].shape
+    assert old.reference == dataclasses.replace(ref, hinge_x_c=None)
+    # A pickle written before the field existed has no hinge in its state.
+    state = SectionReference(leading_edge=(0.0, 0.0), trailing_edge=(1.0, 0.0))
+    vars(state).pop("hinge_x_c")
+    assert pickle.loads(pickle.dumps(state)).hinge_x_c is None
+    assert pickle.loads(pickle.dumps(ref)) == ref
+    for bad in (0.0, 1.0, float("nan")):
+        with pytest.raises(AirfoilGeometryError, match="hinge_x_c"):
+            SectionReference(leading_edge=(0.0, 0.0), trailing_edge=(1.0, 0.0), hinge_x_c=bad)
 
 
 def test_section_reference_checks_its_inputs():

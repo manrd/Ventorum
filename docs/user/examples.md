@@ -21,3 +21,8 @@ The `examples/` directory has these scripts:
 | `15_free_flight.py` | Free-body flight with the time-domain solver: a sine elevator doublet with and without a pitch damper, and a descent towards the ground, with z and pitch free and the mean state trimmed by the steady imbalance (saves plots to `examples/output/`) |
 | `airfoil_ground_effect.py` | 2D inviscid NACA 4412 in ground effect: Cl against h/c and Cp pictures, saved as PNG files |
 | `airfoil_naca_flap.py` | 2D inviscid NACA 2412 with a plain flap: geometry and Cp pictures against the clean section, saved as PNG files |
+
+Examples 08, 09, 14 and 15 write output to `examples/output/`, which git
+ignores. The two airfoil examples save PNG files. The other examples print
+their results. Run plot examples with a non-interactive matplotlib backend
+when no display is available.

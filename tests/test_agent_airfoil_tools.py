@@ -126,6 +126,7 @@ def test_airfoil_polar_ventorum2d_naca0012():
     assert res["status"] == "success", res
     assert res["source"] == "ventorum2d"
     assert "options" in res
+    assert res["options"]["base_drag"] is False
     assert "warnings" in res
     assert "alpha" not in res  # one key per output
     assert len(res["alpha_deg"]) == 5
@@ -138,6 +139,83 @@ def test_airfoil_polar_ventorum2d_naca0012():
     assert res["Cl"][4] > res["Cl"][0]
     assert res["transition_positions"] is not None
     assert len(res["transition_positions"]) == 5
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("base_drag", [False, True])
+def test_airfoil_polar_base_drag_matches_python_and_mcp(base_drag):
+    """Use an open edge and a moment reference away from the quarter chord."""
+    from ventorum.panel2d.viscous import solve_viscous
+
+    args = {"section": "0012", "Re": 1e6, "alphas_deg": [2.0], "n_panels": 120,
+            "moment_ref": [0.5, 0.1], "base_drag": base_drag}
+    shape = airfoil("0012").normalized().repanel(n_panels=120)
+    expected = solve_viscous(shape, [2.0], 1e6, chord_ref=1.0, moment_ref=(0.5, 0.1),
+                             tol=1e-4, base_drag=base_drag)
+    assert np.all(expected.converged)
+    name = "ventorum_airfoil_polar"
+    msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}
+    reply = json.loads(handle_message(json.dumps(msg)))["result"]
+    assert reply["isError"] is False, reply
+    for result in (call_tool(name, args), json.loads(reply["content"][0]["text"])):
+        strict_json(result)
+        assert result["status"] == "success", result
+        assert result["options"]["base_drag"] is base_drag
+        assert result["converged"] == [True]
+        for key, digits in (("Cl", 6), ("Cd", 7), ("Cm", 6)):
+            assert result[key] == [round(float(x), digits) for x in np.atleast_1d(getattr(expected, key))]
+
+
+def test_airfoil_base_drag_schema_and_validation(no_subprocess):
+    """Only Ventorum-2D can add base drag. Reject invalid requests before a solve."""
+    schemas = {s["name"]: s["inputSchema"]["properties"] for s in get_tool_schemas("mcp")}
+    name = "ventorum_airfoil_polar"
+    prop = schemas[name]["base_drag"]
+    assert prop["type"] == "boolean" and prop["default"] is False
+    assert "base_drag" not in schemas["ventorum_airfoil_geometry"]
+    args = {"section": "0012", "Re": 1e6, "alphas_deg": [2.0]}
+    for value in (1, "true", None):
+        result = call_tool(name, {**args, "base_drag": value})
+        assert result["error"]["type"] == "invalid_input"
+        assert "base_drag" in result["error"]["message"]
+    result = _mcp_call(name, {**args, "source": "xfoil", "base_drag": True})
+    assert result["error"]["type"] == "invalid_method"
+    assert "base_drag" in result["error"]["message"]
+    assert no_subprocess == []
+
+
+def test_airfoil_polar_limits_blas_for_probe_and_sweep(monkeypatch):
+    """The inviscid budget probe and the viscous sweep share one BLAS limit."""
+    from functools import wraps
+
+    from ventorum.panel2d import viscous
+    from ventorum.utils import parallel
+
+    controller = parallel._blas_controller()
+    if controller is None:
+        pytest.skip("No BLAS controller")
+    blas = controller.select(user_api="blas")
+    before = [lib["num_threads"] for lib in blas.info()]
+    calls = []
+
+    def checked(func):
+        @wraps(func)
+        def run(*args, **kwargs):
+            calls.append(func.__name__)
+            assert parallel._blas_depth > 0
+            assert all(lib["num_threads"] == 1 for lib in blas.info())
+            return func(*args, **kwargs)
+
+        return run
+
+    monkeypatch.setattr(viscous, "zero_lift_angle", checked(viscous.zero_lift_angle))
+    monkeypatch.setattr(viscous, "solve_viscous", checked(viscous.solve_viscous))
+    result = call_tool("ventorum_airfoil_polar", {
+        "section": "0012", "Re": 1e6, "alphas_deg": [0.0], "n_panels": 80,
+    })
+    assert result["status"] == "success", result
+    assert calls[:2] == ["zero_lift_angle", "solve_viscous"]
+    assert [lib["num_threads"] for lib in blas.info()] == before
 
 
 def test_airfoil_polar_range_input():
@@ -175,6 +253,88 @@ def test_airfoil_polar_with_flap_and_ground():
     strict_json(res)
     assert res["status"] == "success", res
     assert len(res["Cl"]) == 2
+    assert res["converged"] == [True, True], res
+    assert res["Cl"][1] > res["Cl"][0] > 0
+    assert all(cd > 0 for cd in res["Cd"])
+    assert res["h_c"] == 1.0 and res["flap"]["deflection_deg"] == 5.0
+
+
+@pytest.mark.parametrize("chord", [0.25, 2.0])
+def test_airfoil_polar_uses_section_chords_for_wake_and_transition(chord):
+    """Hold the physical flow fixed. Even a trip aft of chord_ref must apply."""
+    from ventorum.panel2d.viscous import solve_viscous
+
+    shape = airfoil("2412").normalized().repanel(n_panels=120)
+    angles = [0.0, 4.0]
+    direct = solve_viscous(shape, angles, 1e6, chord_ref=1.0, moment_ref=(0.25, 0.0),
+                           xtr=(0.4, 1.0), wake_length=1.0, tol=1e-4)
+    assert direct.converged.all()
+    result = call_tool("ventorum_airfoil_polar", {
+        "section": "2412", "Re": 1e6 * chord, "alphas_deg": angles, "chord_ref": chord,
+        "moment_ref": [0.25, 0.0], "xtr_top": 0.4, "n_panels": 120,
+    })
+    strict_json(result)
+    assert result["converged"] == [True, True], result
+    assert not any("wake length" in w for w in result["warnings"])
+    for key, scale, digits in (("Cl", chord, 6), ("Cd", chord, 7), ("Cm", chord**2, 6)):
+        np.testing.assert_allclose(result[key], getattr(direct, key) / scale, rtol=0, atol=0.5 * 10**-digits)
+    np.testing.assert_allclose(result["transition_positions"], direct.transition_positions, rtol=0, atol=5e-6)
+
+
+def test_overlapping_polar_calls_read_their_own_solver_notes(monkeypatch):
+    import threading
+    import warnings
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    from ventorum.panel2d import viscous
+
+    barrier = threading.Barrier(2, timeout=10)
+    filters = warnings.filters
+
+    def solve(shape, angles, re, **kwargs):
+        barrier.wait()
+        assert warnings.filters is filters
+        return SimpleNamespace(alpha=angles, Cl=[0.2], Cd=[0.01], Cm=[0.0], converged=[True],
+                               transition_positions=[(0.5, 0.5)],
+                               reason=[f"converged; near-wake sawtooth: check {re:g}; do not use its loads"])
+
+    monkeypatch.setattr(viscous, "solve_viscous", solve)
+
+    def call(re):
+        return call_tool("ventorum_airfoil_polar", {"section": "0012", "Re": re, "alphas_deg": [0.0]})
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(call, [500000, 600000]))
+    assert warnings.filters is filters
+    for result, re in zip(results, [500000, 600000]):
+        assert result["status"] == "success", result
+        assert len(result["warnings"]) == 1
+        assert f"check {re}; do not use its loads" in result["warnings"][0]
+
+
+def test_airfoil_polar_keeps_low_reynolds_warning_for_converged_angles():
+    """The payload gives the low chord Reynolds number warning at each angle."""
+    with pytest.warns(UserWarning, match="chord Re = 30000"):
+        result = call_tool("ventorum_airfoil_polar", {
+            "section": "0012", "Re": 3e4, "alphas_deg": [0.0, 2.0], "n_panels": 140,
+        })
+    assert result["status"] == "success", result
+    assert result["converged"] == [True, True]
+    for angle in result["alpha_deg"]:
+        note = f"alpha = {angle:g} deg: chord Re = 30000 is below 100000"
+        assert any(note in message and "Convergence is uncertain" in message for message in result["warnings"])
+
+
+def test_airfoil_polar_keeps_the_unused_trip_warning():
+    """A trip past the deflected section still gives a payload warning."""
+    with pytest.warns(UserWarning, match="downstream of the last station"):
+        result = call_tool("ventorum_airfoil_polar", {
+            "section": "0012", "Re": 1e6, "alphas_deg": [0.0], "n_panels": 120,
+            "flap": {"x_hinge": 0.75, "deflection_deg": 10.0}, "xtr_top": 0.9985,
+        })
+    assert result["status"] == "success", result
+    assert any("downstream of the last station" in message for message in result["warnings"])
 
 
 def test_airfoil_polar_budget_refusal():
@@ -213,8 +373,9 @@ def test_airfoil_polar_budget_refusal():
     assert "limit" in res_panels["error"]["message"].lower()
 
 
+@pytest.mark.usefixtures("supported_xfoil")
 def test_airfoil_polar_xfoil_skips_when_absent():
-    """XFOIL source runs when installed, or skips cleanly when absent."""
+    """The agent also needs a version banner from the working XFOIL build."""
     exe = resolve_xfoil_executable()
     ver = xfoil_version(exe)
     if ver == "unknown":
@@ -443,6 +604,48 @@ def test_xfoil_refuses_ground_height(monkeypatch):
     assert res["error"]["type"] == "invalid_method"
 
 
+def test_airfoil_work_allows_default_and_blocks_large_lu_before_solve(monkeypatch):
+    """Small Newton limits still allow many solves per angle."""
+    from ventorum.panel2d import viscous
+
+    calls = _recording_solver(monkeypatch)
+    args = {"section": "0012", "Re": 1e6, "alpha_start_deg": -15.0, "alpha_end_deg": 15.0,
+            "alpha_step_deg": 0.5}
+    default = call_tool("ventorum_airfoil_polar", args)
+    assert default["status"] == "success" and len(default["Cl"]) == 61
+    assert len(calls) == 1 and calls[0]["max_iter"] == 50
+    monkeypatch.setattr(viscous, "zero_lift_angle", lambda *_: pytest.fail("Unexpected inviscid probe"))
+    for limit in (3, 50):
+        large = call_tool("ventorum_airfoil_polar", dict(args, n_panels=1000, max_iter=limit))
+        assert len(calls) == 1
+        assert large["error"]["type"] == "invalid_input"
+        assert "LU" in large["error"]["message"] and "budget" in large["error"]["message"]
+
+    # The solver omits continuation if the ground cuts the section at a probe angle.
+    grounded = call_tool("ventorum_airfoil_polar", dict(args, h_c=0.05))
+    assert grounded["status"] == "success" and len(calls) == 2
+
+
+def test_airfoil_work_counts_newton_and_damped_solves(monkeypatch):
+    """Use the dense system size and the limits of both continuation paths."""
+    from ventorum.agent import tools
+    from ventorum.panel2d import vii, viscous
+
+    calls = _recording_solver(monkeypatch)
+    args = {"section": "0012", "Re": 1e6, "alphas_deg": [0.0, 4.0], "max_iter": 100}
+    # At 4 deg the symmetric section can need two continuation steps.
+    iters = 2 * viscous.WORK_BUDGET + 2 * (viscous.COLD_START_BUDGET + 2 * viscous.STEP_BUDGET)
+    lu = tools._lu_work(3 * (161 + 31))
+    work = int(np.ceil(2 * iters * (1 + vii.LM_TRIALS) * lu))
+    monkeypatch.setattr(tools, "MAX_AIRFOIL_CALL_WORK", work)
+    assert call_tool("ventorum_airfoil_polar", args)["status"] == "success"
+    monkeypatch.setattr(tools, "MAX_AIRFOIL_CALL_WORK", work - 1)
+    refused = call_tool("ventorum_airfoil_polar", args)
+    assert refused["error"]["type"] == "invalid_input"
+    assert str(work) in refused["error"]["message"]
+    assert len(calls) == 1
+
+
 def test_work_budget_counts_iterations_and_panels():
     res = call_tool("ventorum_airfoil_polar", {
         "section": "NACA 0012", "Re": 1e6, "alpha_start_deg": -15.0, "alpha_end_deg": 15.0,
@@ -450,8 +653,8 @@ def test_work_budget_counts_iterations_and_panels():
     assert res["status"] == "error"
     msg = res["error"]["message"]
     assert "budget" in msg and "split" in msg.lower()
-    # 2e8 / (200 * 400^2) = 6 angles per call.
-    assert "at most 6 angles" in msg
+    # The longest path has eight steps from zero lift.
+    assert "at most 18 angles" in msg
     too_low = call_tool("ventorum_airfoil_polar", {
         "section": "NACA 0012", "Re": 1e6, "alphas_deg": [0.0], "h_c": 0.01})
     assert too_low["status"] == "error" and "h_c" in too_low["error"]["message"]
@@ -477,7 +680,12 @@ def test_agent_guide_agrees_with_the_code():
     assert f"{schemas.MAX_AIRFOIL_ITER}" in section
     assert f"{schemas.MIN_AIRFOIL_H_C:g}" in section
     assert f"{int(schemas.MAX_CALL_WORK)}" in section
+    assert f"{int(schemas.MAX_AIRFOIL_CALL_WORK)}" in section
     assert f"{schemas.AIRFOIL_XFOIL_TIMEOUT_S:g} s" in section
+    assert "per Newton solve" in section
+    assert "per Newton solve" in schemas.AIRFOIL_POLAR_PROPS["max_iter"]["description"]
+    for key in ("xtr_top", "xtr_bottom"):
+        assert "section chord" in schemas.AIRFOIL_POLAR_PROPS[key]["description"]
     for key in list(schemas.AIRFOIL_POLAR_PROPS) + list(schemas.AIRFOIL_GEOMETRY_PROPS):
         assert f"`{key}`" in section, key
     for key in schemas.AIRFOIL_FLAP_PROPS:
@@ -567,8 +775,9 @@ def test_airfoil_polar_reports_and_forwards_the_reference_values(monkeypatch):
 
     res = call_tool("ventorum_airfoil_polar", base)
     assert res["status"] == "success", res
-    # The repaneled nose of the cambered section moves the leading edge by about 1e-3 chord.
-    chord, point, _ = resolve_reference(airfoil("NACA 2412").normalized().repanel(n_panels=160))
+    normalized = airfoil("NACA 2412").normalized()
+    chord, point, _ = resolve_reference(normalized)
+    assert res["chord_ref"] == 1.0 and res["moment_ref"] == [0.25, 0.0]
     assert res["chord_ref"] == pytest.approx(chord, abs=1e-7) and abs(chord - 1.0) < 1e-3
     assert res["moment_ref"] == pytest.approx(list(point), abs=1e-7)
     assert res["moment_ref"] == pytest.approx([0.25, 0.0], abs=2e-3)
@@ -580,12 +789,14 @@ def test_airfoil_polar_reports_and_forwards_the_reference_values(monkeypatch):
     assert res_flap["chord_ref"] == res["chord_ref"] and res_flap["moment_ref"] == res["moment_ref"]
     shape = calls[-1]["bodies"]
     assert isinstance(shape, AirfoilShape) and shape.reference is not None
-    assert shape.reference.chord_ref == pytest.approx(chord, abs=1e-12)
+    panel_chord, _, _ = resolve_reference(normalized.repanel(n_panels=160))
+    assert shape.reference.chord_ref == pytest.approx(panel_chord, abs=1e-12)
     given = call_tool("ventorum_airfoil_polar", {**base, "flap": flap, "chord_ref": 0.8, "moment_ref": [0.4, 0.02]})
     strict_json(given)
     assert given["status"] == "success", given
     assert given["chord_ref"] == 0.8 and given["moment_ref"] == [0.4, 0.02]
     assert calls[-1]["chord_ref"] == 0.8 and calls[-1]["moment_ref"] == (0.4, 0.02)
+    assert calls[-1]["wake_length"] == pytest.approx(1.0 / 0.8, abs=1e-12)
 
 
 def test_airfoil_polar_refuses_reference_values_out_of_bounds(monkeypatch):
@@ -610,6 +821,17 @@ def test_airfoil_polar_refuses_reference_values_out_of_bounds(monkeypatch):
     schema = schemas.AIRFOIL_POLAR_PROPS
     assert schema["chord_ref"]["minimum"] == schemas.MIN_AIRFOIL_CHORD_REF
     assert schema["moment_ref"]["minItems"] == schema["moment_ref"]["maxItems"] == 2
+
+
+def test_ground_polar_rounds_moment_reference_to_positive_zero(monkeypatch):
+    _recording_solver(monkeypatch)
+    res = call_tool("ventorum_airfoil_polar", {
+        "section": "NACA 2412", "Re": 1e6, "alphas_deg": [0.0, 2.0], "h_c": 1.0,
+        "moment_ref": [0.25, -1e-10],
+    })
+    assert res["status"] == "success", res
+    assert res["moment_ref"] == [0.25, 0.0]
+    assert not np.signbit(res["moment_ref"][1])
 
 
 def test_airfoil_geometry_reports_the_reference_values():

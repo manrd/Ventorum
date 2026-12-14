@@ -5,9 +5,9 @@
 Ventorum-2D provides two-dimensional airfoil analysis and section polar generation for the Ventorum aerodynamic solver suite. The system consists of six integrated parts:
 1. Airfoil geometry tools that read standard coordinate formats, generate analytical NACA 4-digit and 5-digit profiles, resample nodes with curvature-adapted splines, and deflect plain trailing-edge flaps.
 2. A potential-flow panel solver that uses a stream-function Dirichlet formulation with linear-strength vortex panels and constant-strength source panels. The solver models free-air flow by two-right-hand-side superposition and ground effect by the method of images.
-3. An integral boundary layer with the published closures of Drela and Giles (1987): the momentum and kinetic-energy integral equations, the shear-stress lag equation and the envelope $e^N$ transition model.
+3. An integral boundary layer with the momentum and kinetic-energy equations, the shear-stress lag equation and the envelope $e^N$ transition model (Drela and Giles 1987, Drela 1989).
 4. A fully simultaneous viscous-inviscid solver: one global Newton iteration on the boundary-layer variables of both surfaces and of the wake, with the edge velocity eliminated through the source sensitivities of the panel method (wall and wake transpiration, Lighthill 1958).
-5. A batched solver that runs the same equations for many cases with torch on the CPU or on a CUDA GPU.
+5. A batched solver that runs the same equations for many cases on a CPU or with a CUDA GPU.
 6. A polar pipeline that encapsulates section solvers behind a standard protocol and builds multidimensional interpolation tables over Reynolds number, flap deflection, ground height, and angle of attack.
 
 ## Coordinate convention and geometry
@@ -17,8 +17,10 @@ Ventorum-2D provides two-dimensional airfoil analysis and section polar generati
 An airfoil section is represented as a two-dimensional floating-point array of shape $(N, 2)$ in Selig order. The coordinates start at the trailing edge, progress along the upper surface forward to the leading edge, and return along the lower surface to the trailing edge. The node sequence is counterclockwise, so the signed shoelace area is positive:
 
 ```{math}
-A_{\text{poly}} = \frac{1}{2} \sum_{i=1}^{N-1} (x_i y_{i+1} - x_{i+1} y_i) > 0.
+A_{\text{poly}} = \frac{1}{2} \sum_{i=1}^{N} (x_i y_{i+1} - x_{i+1} y_i) > 0, \qquad (x_{N+1}, y_{N+1}) = (x_1, y_1).
 ```
+
+The last term closes the polygon from the last point to the first point (the trailing-edge gap of an open trailing edge); it is zero for a closed trailing edge.
 
 A closed trailing edge repeats the same coordinate pair at the first and last indices ($x_1 = x_N, y_1 = y_N$). An open trailing edge contains distinct upper and lower trailing-edge points separated by a finite gap.
 
@@ -45,14 +47,18 @@ Comment lines starting with `#` and blank lines are ignored. Files stored in clo
 
 ### Geometry validation
 
-The function `problems` checks candidate airfoil polygons for five geometric defects:
-1. Point count fewer than 10 nodes.
-2. Consecutive duplicated nodes with distance smaller than $10^{-12}$ chord units.
-3. Clockwise vertex ordering (negative signed area).
-4. Self-intersecting perimeter segments.
-5. Non-monotonic chordwise distributions along individual surfaces.
+`AirfoilShape.problems()` reports hard defects and advisory notes.
+`validate()` raises `AirfoilGeometryError` for fewer than 10 nodes,
+consecutive nodes at most $10^{-12}$ chord units apart, clockwise
+order or intersecting perimeter segments.
 
-The function `validate` raises an `AirfoilGeometryError` when any hard defect (1 to 4) is present. Non-monotonic chordwise points generate diagnostic notes because real leading edges can possess locally vertical tangents.
+A valid polygon can still have a kink that affects the viscous solution.
+Inspect notes about decreasing surface x, irregular nose spacing,
+changes in curvature sign, isolated slope jumps and local oscillations
+of the mean line. The checks leave the solver input unchanged.
+See {doc}`airfoil_geometry` for the limits and the sources on curvature
+and camber (Campbell 1992, Li and Krist 2008). See
+{doc}`/user/how_to_check_airfoil` for a section with a disturbed nose.
 
 ## NACA airfoils
 
@@ -198,14 +204,14 @@ The full description, with the closed-form influences, the branch cuts of the so
 - Exact closed forms of all influences, with an equivalent far-field form (log1p and atan2) that keeps float32 accuracy.
 - Free air: one LU factorization per geometry, two right-hand sides superposed for any angle. Sources add right-hand-side columns only.
 - Ground effect: the method of images about the flat ground $y = 0$ (mirror vortices of opposite sign, mirror sources of the same sign); the geometry is rotated about the pivot, and `height_reference="pivot"` places the pivot (default the quarter chord) at the given height.
-- $C_l$ by Kutta-Joukowski of the total circulation in free air, and by surface pressure integration in ground effect ($C_{l,circulation}$ keeps the circulation lift); pressure forces by exact integration of $C_p = 1 - \gamma^2$ over each wall panel.
+- The solver integrates $C_p = 1 - \gamma^2$ exactly over each wall panel. It reports pressure lift as `Cl` in free air and in ground effect. `Cl_circulation` gives the lift from the total circulation.
 - Reference values: the reference chord (`chord_ref`) and the moment reference point (`moment_ref`) are inputs of the solvers, the batch solver, the polar source and the agent tool. By default they come from the reference geometry of the section: the chord line from the leading edge to the trailing-edge midpoint of the section as given, its length, and the quarter-chord point on it. A flapped `AirfoilShape` holds the reference geometry of the section before the deflection, as in thin-airfoil theory (Glauert 1927); the polar source and the agent tool pass the flapped shape. The default pivot of the ground-effect placement is the same quarter-chord point.
 
 ## Integral boundary layer
 
 The closures are in [](ibl2d_closure.md) and the discrete equations, the start conditions and the direct march in [](ibl2d_march.md). Summary:
 
-- Momentum and kinetic-energy integral equations, the shear-stress lag equation in turbulent flow and in the wake (the lag-entrainment idea of Green, Weeks and Brooman 1977), and the envelope $e^N$ equation in laminar flow (Drela and Giles 1987; Drela 1986).
+- The momentum and kinetic-energy equations and the laminar $e^N$ envelope follow Drela and Giles (1987) and Drela (1986). Turbulent flow and the wake use the shear-stress lag equation of Drela (1989), eq. (23), based on the lag-entrainment concept of Green, Weeks and Brooman (1977).
 - Laminar closures of the Falkner-Skan family, turbulent closures of the Swafford profile family, wake closures with zero skin friction and doubled dissipation. Each closure returns analytic partial derivatives and runs with numpy or torch.
 - One implementation of the discrete equations (`ventorum/ibl2d/equations.py`) for the direct march and for the coupled solver: logarithmic differences, trapezoidal source terms with the logarithmic mean of $1/u_e$, a stagnation-point similarity start, a transition interval split at the transition point, and an amplification increase that integrates the switch of the published growth rate exactly.
 
@@ -216,19 +222,24 @@ The full description is in [](panel2d_viscous.md). Summary:
 - Wall and wake transpiration (Lighthill 1958): source panels of strength $\sigma = dm/d\xi$, $m = u_e\delta^*$, on the airfoil and on a wake line that follows the inviscid streamline from the trailing-edge bisector (one chord and 30 panels by default).
 - The edge velocity is eliminated: $u_e = u_{e,inv} + D\,m$, with $D$ built from the source sensitivities of the factorized inviscid system (with images in ground effect).
 - One global Newton iteration on $(\theta, m, c)$ at all stations of both sides and of the wake (fully simultaneous coupling; Drela and Giles 1987), with the exact Jacobian. The stagnation point and the transition intervals are updated between iterations.
+- The first station can return when the stagnation point moves on the same panel. The final station set must pass the distance test in [](panel2d_viscous.md). Near the cutoff, check `reason` for the load differences between the two station sets. Refine the mesh if these differences matter for the calculation.
 - The first wake station takes $\theta_w = \theta_u + \theta_l$ and $\delta^*_w = \delta^*_u + \delta^*_l + h_{TE}$ (Drela 1989).
-- Lift: `Cl` is the surface pressure lift (`Cl_pressure`) in ground effect, as in the inviscid solver (Coulliette and Plotkin 1996, eq. 30; see [](panel2d.md)). `Cl_circulation` keeps $2\Gamma/c$ in both solvers. In free air, the viscous `Cl` stays equal to `Cl_circulation`, with the same bits as before. The sequential and batched solvers use this rule.
-- Drag: Squire-Young at the wake end (Squire and Young 1938). The skin-friction drag and the surface-pressure drag are given separately as a check.
+- The initial wake shear-stress coefficient is the mean of the two surface values weighted by momentum thickness, $C_{\tau,w} = (\theta_u C_{\tau,u} + \theta_l C_{\tau,l}) / (\theta_u + \theta_l)$, from Drela (1989), eq. (29).
+- The sequential and batched solvers report surface pressure lift (`Cl_pressure`) as `Cl` at all heights. `Cl_circulation` keeps $2\Gamma/c$ for unit free-stream speed. The two values can differ even in free air. Use `Cl` in both terms of the ground-effect increment.
+- Drag: Squire-Young at the wake end (H. B. Squire and A. D. Young, 1938). The skin-friction drag and the surface-pressure drag are given separately as a check. The option `base_drag=True` adds the [base drag](panel2d_viscous.md#base-drag-option-off-by-default) of a blunt edge of S. F. Hoerner (1965) as applied by F. Grasso (2014) to both drag values; it is off by default.
 - A case that does not converge returns `converged=False`, its residual, its work counters and a reason; its loads and distributions are NaN (the last iterate is not a solution). A singular linear system gives a failed angle with a reason, not an exception. There are no result overrides and no fallback to other models.
+- Check `converged` for each angle before you use `separation_flags`. For a failed angle the pair `(False, False)` has no meaning. It gives no evidence of attached flow. See `reason` for the cause of failure.
 - One body only: more bodies raise `ValueError`. A plain flap is part of the single-element geometry.
 
 Only the quasi-simultaneous first estimate of a cold start may retry. The cold start at the zero-lift angle of an angle continuation does not retry: in the test sample no retry there converged, and each retry used its full stage limit. A retry requires a residual-window stagnation stop. It retries once from that state, with only the residual-window rule off. The retry retains the coupling factor, transition history, damping, equations and tolerance. The attempt and retry together use the same stage iteration limit and the remaining work budget of the angle. Direct first estimates, warm starts and angle-continuation stages keep their original stop rules. A failed line search with a failed Levenberg-Marquardt fallback, divergence or another failure does not start a retry. The reason names the first stop and the retry outcome. The iteration and linear-solve counts include all retry work. A stage that converges without this stop follows the same path and keeps the same result bits.
 
 ## Batched execution and angle continuation
 
-`ventorum.panel2d.viscous_batch.solve_viscous_batch` runs the same algorithm and the same equations with torch on the CPU or on CUDA. Cases with the same geometry and settings form angle sequences. Each pass solves one angle of each sequence, and the cases with equal node and wake counts share one batched Newton iteration (`torch.linalg.solve`). The first angle of a sequence and the failed first attempts use the fallback path of the sequential solver. In float64 the batch equals the sequential solver.
+`ventorum.panel2d.viscous_batch.solve_viscous_batch` groups cases with the same geometry and settings into angle sequences. With a measured CPU float64 plan, workers solve complete independent sequences in parallel. The full tuner checks bitwise agreement with serial results before it measures a plan. Without a plan, and on CUDA, each pass solves one angle of each sequence. Cases with equal node and wake counts share a batched Newton iteration. The first angle of a sequence and failed first attempts use the fallback path of the sequential solver.
 
-The sequential solver solves the angles $\ge 0$ upwards and the angles $< 0$ downwards, each from the converged state of the previous angle, with halved angle steps when needed. An angle without a converged neighbour first tries one solve at the angle from the quasi-simultaneous first estimate (the angle probe, see [](panel2d_viscous.md)); when that fails, it starts cold at the inviscid zero-lift angle and continues to the angle in steps of at most 2 deg.
+The compiled kernels evaluate the boundary-layer residuals and Jacobians on the host in float64. On CUDA, the solver copies the station values to the host. It sends the residuals and the nonzero Jacobian entries back to the device. The device assembles the dense matrices and computes the edge velocities and Newton steps. The station inputs share one transfer. The residuals and Jacobian values share the return transfer. The solver reuses the scatter indices and the host copy of the influence matrix while their inputs stay fixed. Above the low-Reynolds-number warning boundary the compiled float64 CPU path eliminates two local unknowns per station before the global solve (M. Drela 1989, section 3.3). See [](panel2d_viscous.md) for the linear residual check and fallback.
+
+The sequential solver solves the angles $\ge 0$ upwards and the angles $< 0$ downwards, each from the converged state of the previous angle, with halved angle steps when needed. An angle without a converged neighbour first tries one solve at the angle from the quasi-simultaneous first estimate (the angle probe, see [](panel2d_viscous.md)); when that fails, it starts cold at the inviscid zero-lift angle and continues to the angle in steps of at most 2 deg. The starting angle uses zero circulation in free air and zero pressure lift in ground effect. This choice keeps the continuation path unchanged.
 
 ## Polar sources and tables
 
@@ -241,6 +252,47 @@ The protocol `SectionPolarSource` defines the standard interface for 2D section 
 ```
 
 `Ventorum2DPolarSource` implements this protocol using the in-house viscous panel solver. It supports automated on-disk caching through `PolarCache`.
+
+The polar stores pressure lift in `Cl_data` and circulation lift in
+`Cl_circulation_data` for free air and ground effect. `PolarTable`
+interpolates `Cl` and `Cl_circulation` separately. The lifting-line and
+vortex-lattice viscous couplings use circulation lift at all heights when
+available. The thick-surface coupling uses pressure lift.
+
+Rebuild free-air polars and tables from before solver revision
+`2026-12-12.1` to use pressure lift in `Cl`. These files stored circulation
+lift in `Cl` alone. `PolarTable.from_npz` warns when the stored Ventorum-2D
+revision identifies such a table. It keeps the original values.
+An aircraft JSON file does not record the solver revision of a
+`TabulatedAirfoil`. Check the origin of these polars before use.
+The polar cache checks the solver revision automatically.
+
+Both sources translate section points to put the leading edge at the origin
+and scale them to unit chord. They keep the angle of the section axes.
+`XfoilPolarSource` copies a coordinate file as given. Supply a unit-chord file
+or pass the points as an array.
+
+The XFOIL source runs the requested angles. Its default sweep starts with
+the angles nearest zero and proceeds outwards on each side. The linear
+sweep runs in ascending order. A uniform grid that includes zero uses
+`ASEQ`. Other grids use one `ALFA` command per distinct angle. XFOIL prints
+angles to three decimal places. The source restores the requested angle
+within half a printed step before the table builder checks the grid.
+The source marks gaps on new polars and on cache hits. The cache key
+includes the runner revision.
+
+NACA names accept odd and even panel counts. The generator uses an odd point
+count and repanels to the requested panel count when needed. A failed atomic
+cache replacement gives a warning and leaves the solved polar available.
+
+A table builder accepts a source angle only within an absolute tolerance of
+1e-6 deg. Missing angles stay NaN, including every angle of an empty source
+polar. A table query drops these angles. One remaining finite angle is refused
+because it cannot define an interpolant. An empty slice returns an empty polar.
+Check that the slice has at least two finite angles before a wing solve.
+An empty slice can reach the interpolator in viscous coupling and cause a
+`ValueError`. Single-angle source records can still be loaded and collected
+into tables.
 
 Paneling. The source solves the section with `n_panels` panels (default 160). A NACA designation is generated with `n_panels + 1` points. A coordinate section with exactly `n_panels + 1` points is solved with its own nodes, at any node spacing. A coordinate section with another point count is repaneled (see [](airfoils.md)). Thus two coordinate sets of one shape can give different polars when only one of them has `n_panels + 1` points. To solve a coordinate section on repaneled nodes, repanel it first with `AirfoilShape.repanel(n_panels=...)`.
 
@@ -266,10 +318,30 @@ Gaps. An angle that does not converge is dropped from the polar, and the PCHIP i
 
 - Angles of attack within the attached and mildly separated pre-stall regime.
 - Mach number below 0.3.
-- Chord Reynolds numbers from $10^4$ to $10^8$.
+- Use chord Reynolds numbers from $10^5$ to $10^7$ as a guide for convergence. Check each angle. Below $10^5$ the solver warns and keeps the result. The table below gives the measured coverage.
+- A trip at or near the leading edge can give a low momentum-thickness Reynolds number at transition. See [](panel2d_viscous.md) for the failure reason.
+- After stall or at large flap deflections, the solver can converge with large boundary-layer shape factors. Check the separation flags and the shape factors before you use the loads. There is no automatic upper-limit check on the shape factors.
 - Any ground height where the geometry stays above the ground; there is no height limit. A wake line that reaches the ground stops the case with a reason.
-- Strongly flapped sections (10 deg or more) can have more than one converged solution: in a study of 72 angles one angle had a second solution with $|\Delta C_l|$ 2.6e-3, found only by a warm start from the higher angle. The start path decides which one the solver returns; there is no warning. See [](panel2d_viscous.md), "Multi-element and flaps".
-- Also without flaps, two start paths can end at two close converged solutions ($|\Delta C_l|$ up to 1.4e-5 measured in ground effect). A change of the start strategy can move a converged result by this amount. See [](panel2d_viscous.md), "Multi-element and flaps".
+- Strongly flapped sections (10 deg or more) can have more than one converged solution: in a study of 72 angles one angle had a second solution with $|\Delta C_l|$ 2.6e-3, found only by a warm start from the higher angle. The start path decides which one the solver returns; there is no warning. See [](panel2d_viscous.md), "Multi-element and flaps". The lift difference was measured on 2026-11-11.
+- Also without flaps, two start paths can end at two close converged solutions ($|\Delta C_l|$ up to 1.4e-5 in ground effect, measured on 2026-11-11). A change of the start strategy can move a converged result by this amount. See [](panel2d_viscous.md), "Multi-element and flaps".
+
+### Convergence by chord Reynolds number
+
+The free-air sweeps used the default viscous settings and repaneled sections.
+The first four rows cover NACA 0012, 2412 and 4412 from -2 to 8 deg in
+steps of 2 deg. The last two cover NACA 0012 at 0, 2 and 4 deg and NACA
+4412 at 0 and 4 deg. These counts measure numerical convergence only.
+A smaller angle step, a different panel count or a different section can
+change the outcome.
+
+| Chord $Re$ | Converged / requested | Panels |
+| ---: | ---: | ---: |
+| 1e4 | 0 / 18 | 160 |
+| 3e4 | 13 / 18 | 160 |
+| 1e5 | 17 / 18 | 160 |
+| 2e5 | 17 / 18 | 160 |
+| 1e7 | 5 / 5 | 140 |
+| 1e8 | 3 / 5 | 140 |
 
 ## Implementation
 
@@ -308,7 +380,7 @@ The methods in this chapter are also verified by tests in the repository test su
 - M. Drela and M. B. Giles, "Viscous-Inviscid Analysis of Transonic and Low Reynolds Number Airfoils", *AIAA Journal*, Vol. 25, No. 10, 1987, pp. 1347-1355.
 - H. Glauert, *The Elements of Aerofoil and Airscrew Theory*, Cambridge University Press, Cambridge, 1926.
 - H. Glauert, "Theoretical Relationships for an Aerofoil with Hinged Flap", Aeronautical Research Committee Reports and Memoranda, R&M 1095, 1927.
-- P. D. Green, D. G. Weeks and J. W. F. Brooman, "Prediction of Turbulent Boundary Layers and Wakes in Compressible Flow by a Lag-Entrainment Method", Aeronautical Research Council Reports and Memoranda, R&M 3791, 1977.
+- J. E. Green, D. J. Weeks and J. W. F. Brooman, "Prediction of Turbulent Boundary Layers and Wakes in Compressible Flow by a Lag-Entrainment Method", Aeronautical Research Council Reports and Memoranda, R&M 3791, 1977.
 - E. N. Jacobs and R. M. Pinkerton, "Tests in the Variable-Density Wind Tunnel of Related Airfoils Having the Maximum Camber Unusually Far Forward", NACA Report 537, 1935.
 - E. N. Jacobs, K. E. Ward and R. M. Pinkerton, "The Characteristics of 78 Related Airfoil Sections from Tests in the Variable-Density Wind Tunnel", NACA Report 460, 1933.
 - J. Katz and A. Plotkin, *Low-Speed Aerodynamics*, 2nd ed., Cambridge University Press, Cambridge, 2001.

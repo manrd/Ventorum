@@ -28,6 +28,7 @@ from ventorum.reference import (
     wing_sections_elliptic,
 )
 from ventorum.solvers.lattice_base import assemble_system_matrix
+from ventorum.solvers.linear import LLTSettings
 
 # No fixture hides warnings here. A test in this module must not emit a
 # warning; a test that expects one uses pytest.warns, and pytest.warns
@@ -67,11 +68,11 @@ def _ar(ac: vt.Aircraft) -> float:
 def _sweep_warning(solver: str):
     """Context manager that expects the sweep warning of the lifting-line solvers.
 
-    The lifting line is not grid convergent with sweep and warns about it.
+    The warning identifies the section points and asks for a mesh check.
     The VLM is grid convergent with sweep and must stay silent.
     """
     if solver in ("linear", "nonlinear"):
-        return pytest.warns(RuntimeWarning, match="not grid convergent")
+        return pytest.warns(RuntimeWarning, match="Weissinger.*Check lift and induced drag")
     return contextlib.nullcontext()
 
 
@@ -92,7 +93,8 @@ def test_elliptic_wing_lifting_line_matches_prandtl(solver, a0_factor):
     a0 = a0_factor * 2.0 * np.pi
     ac = _elliptic(8.0, airfoil=vt.LinearAirfoil(a0=a0))
     alpha = np.radians(2.0)
-    res = vt.analyze(ac, alpha_deg=2.0, solver=solver, n_panels=40)
+    settings = LLTSettings(solver_type=solver, n_panels=40, section_point="quarter_chord")
+    res = vt.analyze(ac, alpha_deg=2.0, settings=settings)
     cla = res.totals.CL / alpha
     assert abs(res.totals.e - 1.0) < tol_e
     assert abs(cla / elliptic_wing_cl_alpha(_ar(ac), a0) - 1.0) < tol_cla
@@ -108,6 +110,14 @@ def test_elliptic_wing_vlm_has_elliptic_loading():
 # 2. Glauert monoplane equation (independent solution), rectangular and tapered
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def test_glauert_reference_resolves_printed_digits():
+    """Double the reference term count for the most tapered wing at AR 10."""
+    reference = glauert_monoplane(10.0, 0.25)
+    refined = glauert_monoplane(10.0, 0.25, n_terms=800)
+    assert [f"{x:.4f}" for x in reference] == [f"{x:.4f}" for x in refined]
+    assert reference == pytest.approx(glauert_monoplane(10.0, 0.25, n_terms=400), rel=1e-12)
+
+
 @pytest.mark.parametrize("AR", [4.0, 6.0, 10.0])
 @pytest.mark.parametrize("taper", [1.0, 0.5, 0.25])
 def test_lifting_line_matches_glauert_monoplane(AR, taper):
@@ -115,7 +125,8 @@ def test_lifting_line_matches_glauert_monoplane(AR, taper):
     ac = _tapered(AR, taper, straight_qc=True)
     alpha = np.radians(2.0)
     four = vt.analyze(ac, alpha_deg=2.0, solver="fourier", n_panels=60).totals
-    ps = vt.analyze(ac, alpha_deg=2.0, solver="linear", n_panels=40).totals
+    settings = LLTSettings(solver_type="linear", n_panels=40, section_point="quarter_chord")
+    ps = vt.analyze(ac, alpha_deg=2.0, settings=settings).totals
     # Tolerances: about four times the largest measured error of the nine
     # cases (Fourier CL_alpha 1.3e-4, e 7.8e-5; lifting line 2.6e-4, 5.3e-4).
     assert abs(four.CL / alpha / cla_ref - 1.0) < 5e-4
@@ -123,6 +134,36 @@ def test_lifting_line_matches_glauert_monoplane(AR, taper):
     # The Phillips & Snyder system is linear in sin(alpha).
     assert abs(ps.CL / np.sin(alpha) / cla_ref - 1.0) < 1e-3
     assert abs(ps.e / e_ref - 1.0) < 2e-3
+
+
+@pytest.mark.parametrize("solver", ["linear", "nonlinear"])
+@pytest.mark.parametrize("sweep_deg", [-30.0, 45.0])
+def test_infinite_swept_wing(solver, sweep_deg, monkeypatch):
+    """Recover the lift slope 2 pi cos(sweep) [1/rad] far from the root and tip."""
+    from ventorum.geometry import lattice as lattice_module
+
+    sweep = np.radians(sweep_deg)
+    wing = vt.LiftingSurface(semi_span=1.0e4, sweep_le=sweep,
+                             sections=[vt.WingSection(y, 1.0) for y in (0.0, 1.0)])
+    settings = LLTSettings(solver_type=solver, section_point="weissinger", n_panels=20,
+                           spacing="uniform", wake_alignment="body", tolerance=1e-12)
+
+    def middle_slope():
+        with _sweep_warning(solver):
+            result = vt.analyze(wing, settings=settings, alpha_deg=0.01)
+        assert result.converged
+        strip = result.spanwise[0]
+        middle = np.argmin(abs(strip.y - 0.5 * wing.semi_span))
+        return strip.Cl[middle] / np.radians(0.01)
+
+    # These wide strips have a core radius proportional to the chord.
+    # The kernel multiplies the infinite vortex velocity by d^2 / (d^2 + rc^2).
+    distance_over_chord = 0.5 * np.cos(sweep)
+    factor = 1 + (lattice_module.CORE_RADIUS_FRACTION / distance_over_chord)**2
+    assert middle_slope() == pytest.approx(2 * np.pi * np.cos(sweep) * factor, rel=2e-4)
+    monkeypatch.setattr(lattice_module, "CORE_RADIUS_FRACTION", 0.0)
+    slope = middle_slope()
+    assert slope == pytest.approx(2 * np.pi * np.cos(sweep), rel=2e-4)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -144,10 +185,11 @@ def test_vlm_circular_wing_matches_kinner():
 
 
 @pytest.mark.parametrize("AR", [1.0, 2.0, 6.0, 20.0])
-def test_vlm_elliptic_wing_lift_slope_between_slender_wing_and_lifting_line(AR):
-    """Helmbold's formula is approximate (measured agreement 1 to 4 %); the VLM must
-    also stay below lifting-line theory and above zero-aspect-ratio slender-wing theory
-    at low aspect ratio."""
+def test_vlm_elliptic_wing_lift_slope_near_helmbold_and_below_lifting_line(AR):
+    """The VLM lift slope of an elliptic wing is within 5 % of Helmbold's formula (which is
+    approximate: measured agreement 1 to 4 %) and below Lanchester–Prandtl lifting-line theory.
+    No slender-wing lower bound is checked: at aspect ratio 1 and 2 the finite-angle VLM
+    slope is below the slender-wing value pi AR / 2."""
     ac = _elliptic(AR)
     res = vt.analyze(ac, settings=vt.SolverSettings(solver_type="vlm", n_panels=30, n_chord=8), alpha_deg=1.0)
     cla = res.totals.CL / np.sin(np.radians(1.0))

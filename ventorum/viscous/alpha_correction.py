@@ -6,11 +6,22 @@ two-dimensional section polars: the vortex-lattice method
 (``model="vlm"``), the linear lifting line (``model="llt"``) and the 3D
 panel method of the thick surface (``model="panel3d"``, strip lift from
 the surface pressure). The nonlinear lifting line is not a model of this
-coupling: it reads the section polars itself. One
+coupling: it reads the section polars itself. By default, one
 correction angle ``delta_j`` [rad] per spanwise strip changes the
 right-hand side of that strip (a uniform change of its section angle of
 attack: the onset turns about the span axis ``n x c`` of the strip, in
 the plane of its 2D section).
+The panel method also supports a moment-only correction at the
+inviscid effective angle (Düssler and Palacios 2024). It keeps the
+pressure forces and adds only the change in the section couple.
+For a vortex lattice with at least two panels along the chord,
+two-variable decambering also matches the quarter-chord moment
+of the equivalent section (Mukherjee and Gopalarathnam 2006, with
+the moment correction of Stadlberger 2016). It uses a linear camber
+slope (Glauert 1926) as the second mode. The finite wing keeps its
+own chordwise loading and can unload at a free tip (Tuck 1993).
+The lattice and the zero-lift shift use the same slope at the clean
+control point of each panel.
 The system matrix does not change, so its LU factorization is reused in
 every iteration, for the response matrix of the corrections, for the
 second branch of a post-stall case and for every condition of a sweep
@@ -29,7 +40,10 @@ airfoil of the lattice (its ``a0`` and ``alpha_L0``, with the Glauert flap
 shift on a deflected strip). The effective angle of strip j is then
 ``alpha_e,j = alpha0_j + cl_inv,j / a_j``, measured from the chord of the
 clean section, and the viscous polar of the strip (flapped when the strip
-has a deflected control) is read at ``alpha_v,j = alpha_e,j + delta_j``.
+has a deflected control) is read at ``alpha_v,j = alpha_e,j + delta_j``
+by default. With two modes, the zero-lift shift is
+``delta1_j + k_j delta2_j`` [rad]. Both polar reads include this shift
+(Mukherjee, Gopalarathnam and Kim 2003, Eq. 10).
 The flap is thus counted once: the lattice gives the inviscid flap effect
 in ``cl_inv``, and ``alpha0_j`` takes it out of the effective angle.
 
@@ -47,10 +61,10 @@ polar flap (hinge ``x_h`` [-], deflection ``phi_j`` [rad]) and, when the
 polar holds the ground height, the ground factor ``kappa_j`` of the flap
 shift from a converged 2D discrete-vortex section with images (1 in free
 air). The target lift is
-``cl_target = cl_visc(alpha_v) - a_j (alpha0_j - alpha0_TA,j)``. A polar
-that equals thin-airfoil theory then gives zero correction at any
-chordwise panel count, and the coupled result equals the inviscid lattice
-at the same panel count (the reference that the owner chose). Strips
+``cl_target = cl_visc(alpha_v) - a_j (alpha0_j - alpha0_TA,j)``. In the
+one-variable model a thin-airfoil polar then gives zero correction at
+any chordwise panel count. The two-variable model also requires the
+moment residual to vanish for this identity to hold. Strips
 without a deflected control and the lifting line (whose strip airfoil
 already has the Glauert shift) have ``alpha0_TA,j = alpha0_j``: no change.
 
@@ -69,20 +83,19 @@ free-air section data (a source runs without the height) and a section
 relation without images, with a trust note. A ground table has no
 free-air data, so a steep strip with a ground table is refused.
 
-Lift definitions in ground effect. The lift ``cl_inv`` of a lattice strip
+Lift definitions. The lift ``cl_inv`` of a lattice strip
 is its circulation lift ``2 Gamma / (V c)``, and the section relation and
 the ground factor ``kappa`` also come from circulations. Near a wall the
 force (pressure) lift of a section differs from its circulation lift
-(Coulliette and Plotkin 1996). So on a strip whose polar holds the ground
-height, the residual reads the circulation lift of the polar
-(``TabulatedAirfoil.Cl_circulation``) when the polar has it. A ground
-polar without circulation data is read with its ``Cl`` as before, and the
-result gets a trust note. In free air the two definitions are equal and
-the residual reads ``Cl``. The reported loads are the Kutta-Joukowski
+(Coulliette and Plotkin 1996). The two can differ even in free air.
+At all heights the lattice residual uses ``TabulatedAirfoil.Cl_circulation``
+when available. Otherwise it uses ``Cl``. A ground polar without
+circulation data also gives a trust note.
+The reported loads are the Kutta-Joukowski
 forces of the lattice with the local velocity, images included: the force
 on the wing.
 
-Residual and Newton iteration::
+Residual and Newton iteration for the one-variable model::
 
     cl_inv(delta) = cl_inv(0) - D delta
     alpha_v(delta) = alpha0 + cl_inv(delta) / a + delta
@@ -90,7 +103,12 @@ Residual and Newton iteration::
     J = -(I - diag(m / a)) D - diag(m),   m = dcl_visc / dalpha at alpha_v
 
 with a backtracking line search, an optional under-relaxation factor and
-a damped fixed-point step when the Newton step fails.
+a damped fixed-point step when the Newton step fails. If the lifting
+line fails past stall, first use the trajectory for Newton starts only.
+If these fail, use the stall tags of Wu, Gopalarathnam and Kim (2005,
+NASA NTRS 20050207439) to select the target crossing at each step.
+Test the strip equations, circulation and strip angles in both passes.
+Check a successful restart against continuation from the adjacent root.
 
 References
 ----------
@@ -105,6 +123,19 @@ References
 * R. Mukherjee and A. Gopalarathnam, "Poststall Prediction of
   Multiple-Lifting-Surface Configurations Using a Decambering Approach",
   Journal of Aircraft 43(3), 2006, pp. 660-668.
+* F. Wu, A. Gopalarathnam and S. Kim, "Post-Stall Aerodynamic Modeling
+  and Gain-Scheduled Control Design", AIAA 2005-6169, NASA NTRS
+  20050207439, pp. 2-3.
+* R. Mukherjee, A. Gopalarathnam and S. Kim, AIAA Paper 2003-1097,
+  Eq. 10 and the single-variable rule for methods without section moments.
+* K. F. Stadlberger, "Modelling and Performance Aspects of Coanda Flap
+  Systems", doctoral dissertation, Technical University of Munich,
+  2016, mediaTUM 1307255, Sec. 3.5.2 (finite-wing correction).
+* S. Düssler and R. Palacios, "Enhanced Unsteady Vortex Lattice
+  Aerodynamics for Nonlinear Flexible Aircraft Dynamic Simulation",
+  AIAA Journal, 2024, Eqs. 11, 12 and 15, doi:10.2514/1.J063174.
+* E. O. Tuck, "Some accurate solutions of the lifting surface integral
+  equation", J. Austral. Math. Soc. Ser. B 35, 1993, pp. 127-144.
 * H. Glauert, "Theoretical Relationships for an Aerofoil with Hinged
   Flap", ARC R&M 1095, 1927 (thin-airfoil flap shift).
 * H. Glauert, "The Elements of Aerofoil and Airscrew Theory", Cambridge
@@ -119,24 +150,23 @@ References
 
 from __future__ import annotations
 
-import concurrent.futures
 import dataclasses
 import hashlib
-import os
 import re
 import time
 import warnings
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, Literal
 
 import numpy as np
 import scipy.linalg
+from scipy.interpolate import PPoly
 
-from ventorum.aero.loads import compute_loads
+from ventorum.aero.loads import compute_loads, max_onset_speed
 from ventorum.core.constants import MU_SL
-from ventorum.aero.polar_table import PolarTable, source_supports_ground
+from ventorum.aero.polar_table import PolarTable, _SourcePolar, source_supports_ground
 from ventorum.aero.polars import blend_tabulated
-from ventorum.aero.system import GroundPlane, UnknownMap, freestream_direction, has_rates
+from ventorum.aero.system import GroundPlane, UnknownMap, freestream_direction, has_rates, rotation_velocity
 from ventorum.core.datatypes import (
     Aircraft,
     FlightCondition,
@@ -146,20 +176,32 @@ from ventorum.core.datatypes import (
     SolverSettings,
     TabulatedAirfoil,
     _LiftLookup,
+    _same_interpolation,
 )
+from ventorum.core.errors import InputError, ValidityError
 from ventorum.core.trust import (
+    FLOAT32_RESIDUAL_WARNING,
+    REFINEMENT_RESIDUAL_UNRELIABLE,
+    _SAW_TOOTH_RUN,
+    _sign_change_run,
+    cap_refinement_trust,
+    _llt_sweep_notes,
     evaluate_aerodynamic_trust,
     lattice_error_inputs,
     lattice_spanwise_stats,
+    polar_coverage_note,
     polar_gap_note,
     polar_limits,
     polar_stats,
+    trailing_edge_clearance,
 )
-from ventorum.geometry.controls import deflected_airfoil, flap_effectiveness
+from ventorum.geometry.controls import deflected_airfoil, flap_effectiveness, flap_moment_derivative
 from ventorum.geometry.lattice import (
     VortexLattice,
     _AirfoilBlender,
     _sorted_sections,
+    _surface_eta,
+    resolve_spacing,
     section_cl,
     section_cl_slope,
     section_cd,
@@ -168,16 +210,20 @@ from ventorum.geometry.lattice import (
 from ventorum.solvers.core import (
     _assemble_llt_linear,
     _llt_strip_data,
+    _unknown_map,
     assemble_vlm,
 )
 from ventorum.solvers.factory import make_solver
 from ventorum.solvers.lattice_base import (
+    _cpu_dispatch,
+    _ground_chord,
     as_aircraft,
     main_surface_strip_count,
     quarter_chord_sweep_deg,
 )
 from ventorum.utils.parallel import blas_single_thread, solve_threads
 from ventorum.utils.validation import validate_aircraft
+from ventorum.viscous.coverage import extend_sources, extension_note, new_knots, run_source_jobs, strip_coverage
 
 __all__ = [
     "BRANCH_CL_DIFFERENCE",
@@ -200,9 +246,10 @@ SOURCE_ALPHAS_DEG = np.arange(-15.0, 25.0 + 1e-9, 0.5)
 #: so two solutions of the same branch do not count as two branches.
 BRANCH_CL_DIFFERENCE = 1e-3
 
-#: The branch search starts once with every strip this angle [deg] above
-#: the angle of maximum Cl of its polar (stalled start) and once with every
-#: strip this angle below it (attached start). A code setting, not from a
+#: The branch search starts once with every strip this angle [deg] past
+#: the stall extremum of its polar (stalled start) and once with every
+#: strip this angle towards attachment (attached start). At negative stall
+#: the extremum is the Cl minimum and the directions reverse. A code setting, not from a
 #: source; no measurement in the code or its tests supports the value.
 STALL_START_MARGIN_DEG = 5.0
 
@@ -235,6 +282,12 @@ _GROUND_LIFT_NOTE = (
     "the coupling compares the circulation lift of the lattice with the Cl of the polar. "
     "When that Cl is the pressure lift, the two lift definitions differ near the ground "
     "(Coulliette and Plotkin 1996) and the coupled lift is too low at small h/c."
+)
+
+_SECTION_COMPRESSIBILITY_NOTE = (
+    "The viscous coupling has no section compressibility rule: the section relation "
+    "has no Prandtl-Glauert factor at nonzero Mach. The effective angle and polar "
+    "lookup can differ from the compressible inviscid section quantities."
 )
 
 #: Notes that warn once per call of :func:`solve_viscous`.
@@ -276,10 +329,11 @@ def strip_reynolds_number(
 def _strip_control(lattice: VortexLattice, aircraft: Aircraft, s: int) -> tuple[float, float | None]:
     """Return the flap deflection [deg] and the hinge [-] of strip *s* (0 and None without a control).
 
-    On a vortex lattice with chordwise controls the deflection is the one of
-    the lattice strip at the span fraction of its control point, so a strip
-    in the join at a control side edge has the partial deflection of the
-    join (see :class:`ventorum.geometry.controls.ControlJoinField`).
+    On a vortex lattice with chordwise controls the deflection is the
+    chord-weighted mean of the join over the strip, the angle that turns
+    the control point and its normal. A strip in the join at a control side
+    edge thus has a partial deflection (see
+    :class:`ventorum.geometry.controls.ControlJoinField`).
     """
     field = lattice.geom_cache.get("flap_field")
     if field is not None:
@@ -491,6 +545,14 @@ class _StripPolars:
         self._memo: dict[Any, TabulatedAirfoil] = {}
         self._source_dropped: dict[Any, int] = {}
         self._last_dropped: dict[int, int] = {}
+        self._table_memo: dict[Any, tuple[TabulatedAirfoil, bool, int]] = {}
+        self._deflected_memo: dict[Any, Any] = {}
+        self._memo_inputs: dict[int, Any] = {}
+        self._polar_counts: dict[int, int] = {}
+        self._extensions = {}
+        self._shifted = {}
+        self._blend_weights = {}
+        self.last_extended: list[dict[str, Any]] = []
         self._keys_checked = False
         self.last_fallback = np.zeros(0, dtype=bool)
         self.last_steep = np.zeros(0, dtype=bool)
@@ -545,6 +607,23 @@ class _StripPolars:
     def _candidate(self, lattice: VortexLattice, s: int) -> Any:
         return self._entry(lattice, s)[0]
 
+    def mirror_differs(self, lattice: VortexLattice) -> bool:
+        """Return True when a strip and its mirror strip get different polar entries.
+
+        Only a polar dict can give them different entries. The symmetric half
+        system resolves the right strips only, so it is valid only when every
+        left strip has the same entry (the same object) as its mirror strip.
+        """
+        if not isinstance(self.polars, dict):
+            return False
+        mirror = np.asarray(getattr(lattice, "strip_mirror", np.empty(0)), dtype=int)
+        right = np.asarray(lattice.strip_is_right, dtype=bool)
+        for s in np.flatnonzero(~right):
+            m = int(mirror[s]) if s < mirror.size else -1
+            if m >= 0 and self._entry(lattice, int(s))[0] is not self._entry(lattice, m)[0]:
+                return True
+        return False
+
     def fallback_note(self, lattice: VortexLattice, strips: np.ndarray) -> str | None:
         """Return the trust note of the strips of the last resolve without a dict entry, or None."""
         flags = self.last_fallback
@@ -568,6 +647,13 @@ class _StripPolars:
             "or in their section relation)."
         )
 
+    def gap_flags(self, alpha_v: np.ndarray) -> np.ndarray:
+        """Flag reads [rad] inside a gap of either component of a strip."""
+        return np.array([
+            any(getattr(p, "has_gaps", False) and p.in_gap(float(a)) for p in parts)
+            for parts, a in zip(self.last_components, alpha_v)
+        ], dtype=bool)
+
     def gap_note(self, alpha_v: np.ndarray) -> str | None:
         """Return the trust note of the strips that read a polar inside a bridged interval, or None.
 
@@ -588,13 +674,55 @@ class _StripPolars:
         polars = {id(p): p for parts in comps for p in parts}
         if not any(getattr(p, "has_gaps", False) for p in polars.values()):
             return None
-        reads = 0
-        for parts, a in zip(comps, np.atleast_1d(np.asarray(alpha_v, dtype=float))):
-            if any(getattr(p, "has_gaps", False) and bool(p.in_gap(float(a))) for p in parts):
-                reads += 1
-        dropped = sum(self._last_dropped.get(k, 0) for k in polars)
+        reads = int(self.gap_flags(alpha_v).sum())
+        # Equal memo inputs share an object. Keep the diagnostic count of
+        # the separate strip polars that these objects replace.
+        dropped = sum(self._last_dropped.get(k, 0) * self._polar_counts.get(k, 1) for k in polars)
         return polar_gap_note(reads, len(comps), dropped,
-                              sum(1 for p in polars.values() if getattr(p, "has_gaps", False)))
+                              sum(self._polar_counts.get(k, 1) for k, p in polars.items()
+                                  if getattr(p, "has_gaps", False)))
+
+    def extend(self, polars, alpha_v, *, circulation=False):
+        """Extend live inputs at uncovered strip angles [rad]. Rebuild affected blends."""
+        reads = {}
+        for parts, angle in zip(self.last_components, alpha_v):
+            for p in parts:
+                base = p
+                shift = 0.0
+                if id(p) in self._shifted:
+                    base, delta, hinge = self._shifted[id(p)]
+                    shift = flap_effectiveness(hinge) * delta
+                if isinstance(base, _SourcePolar) and base.provider is not None:
+                    reads.setdefault(id(base), (base, []))[1].append(angle + shift)
+        replacements = extend_sources(reads, SOURCE_ALPHAS_DEG, self._extensions, circulation)
+        if not replacements:
+            return False
+        # Record the new knots of each extended polar for the result.
+        for ident, (enlarged, _) in replacements.items():
+            base = reads[ident][0]
+            knots = [] if enlarged is base else new_knots(base, enlarged)
+            if knots:
+                self.last_extended.append({"polar": base.name, "Re": base.Re, "new_alpha_deg": knots})
+        for ident, (base, delta, hinge) in self._shifted.items():
+            if id(base) in replacements:
+                enlarged, dropped = replacements[id(base)]
+                if enlarged is not base:
+                    shifted = deflected_airfoil(enlarged, delta, hinge)
+                    if self._preserve_missing_cm and base.Cm_data is None:
+                        shifted = dataclasses.replace(shifted, Cm_data=None)
+                    replacements[ident] = shifted, dropped
+        changed = False
+        for i, parts in enumerate(self.last_components):
+            if not any(id(p) in replacements and replacements[id(p)][0] is not p for p in parts):
+                continue
+            for j, p in enumerate(parts):
+                if id(p) in replacements:
+                    parts[j], dropped = replacements[id(p)]
+                    self._last_dropped[id(parts[j])] = dropped
+                    self._polar_counts[id(parts[j])] = self._polar_counts.get(id(p), 1)
+                    changed |= parts[j] is not p
+            polars[i] = parts[0] if len(parts) == 1 else blend_tabulated(*parts, self._blend_weights[i])
+        return changed
 
     def resolve(
         self,
@@ -602,8 +730,19 @@ class _StripPolars:
         strips: np.ndarray,
         condition: FlightCondition,
         ground: GroundPlane | None,
+        speed: np.ndarray | None = None,
+        require_cm: bool = False,
+        preserve_missing_cm: bool = False,
     ) -> tuple[list[Any], np.ndarray, np.ndarray]:
         """Return the polar of each strip, the flags "polar uses the height" and the strip h/c [-].
+
+        The Reynolds number of a strip uses the speed ``condition.V_inf``
+        [m/s], or ``speed[i]`` [m/s] of strip ``strips[i]`` when *speed* is
+        given (the local onset speed with body rates).
+        With ``require_cm``, check for base moment data before the flap
+        shift can supply a constant flap moment on its own.
+        With ``preserve_missing_cm``, leave the moment data absent after
+        the shift. The 3D panel pressures already include the flap.
 
         A strip whose span axis is steeper than :data:`STEEP_STRIP_LIMIT_DEG`
         to the ground plane does not read a polar in ground effect: a source
@@ -623,6 +762,11 @@ class _StripPolars:
         self.last_steep = np.zeros(n, dtype=bool)
         self.last_components = [[] for _ in range(n)]
         self._last_dropped = {}
+        self._polar_counts = {}
+        self._shifted = {}
+        self._blend_weights = {}
+        self._preserve_missing_cm = preserve_missing_cm
+        self.last_extended = []
         steep = np.zeros(n, dtype=bool)
         tilt_deg = np.zeros(n)
         if ground is not None and n > 0:
@@ -642,7 +786,10 @@ class _StripPolars:
         h_read = h_over_c if ground is None else _polar_read_heights(lattice, np.asarray(strips), ground, h_over_c)
         for i, s in enumerate(strips):
             chord = float(lattice.chord[s])
-            re_s = strip_reynolds_number(condition, chord)
+            if speed is None:
+                re_s = strip_reynolds_number(condition, chord)
+            else:
+                re_s = float(condition.rho) * float(speed[i]) * chord / float(MU_SL)
             flap_deg, hinge = _strip_control(lattice, self.aircraft, s)
             cand, self.last_fallback[i] = self._entry(lattice, s)
             if isinstance(cand, PolarTable):
@@ -654,10 +801,38 @@ class _StripPolars:
                         f"this surface in the polar dict (strips steeper than {STEEP_STRIP_LIMIT_DEG:g} deg "
                         "do not read ground tables)."
                     )
-                out[i], uses_height[i] = self._from_table(cand, re_s, flap_deg, hinge, h_read[i], ground)
-                self._last_dropped[id(out[i])] = int(cand.last_dropped)
+                # Keep exact inputs. A free-air table does not read height.
+                height = None if cand.h_over_c is None else float(h_read[i])
+                key = (id(cand), re_s, flap_deg, hinge, height, ground is None)
+                if key not in self._table_memo:
+                    self._memo_inputs[id(cand)] = cand
+                    polar, uses = self._from_table(cand, re_s, flap_deg, hinge, h_read[i], ground)
+                    self._table_memo[key] = (polar, uses, int(cand.last_dropped))
+                out[i], uses_height[i], dropped = self._table_memo[key]
+                cand.last_dropped = dropped
+                ident = id(out[i])
+                self._last_dropped[ident] = dropped
+                self._polar_counts[ident] = self._polar_counts.get(ident, 0) + 1
             elif isinstance(cand, (TabulatedAirfoil, LinearAirfoil)):
-                out[i] = cand if flap_deg == 0.0 else deflected_airfoil(cand, np.radians(flap_deg), hinge)
+                if require_cm and isinstance(cand, TabulatedAirfoil) and cand.Cm_data is None:
+                    raise ValueError(f"Two-variable decambering needs Cm data on strip {s}.")
+                if flap_deg == 0.0:
+                    out[i] = cand
+                else:
+                    key = (id(cand), flap_deg, hinge, preserve_missing_cm)
+                    if key not in self._deflected_memo:
+                        # A blended section can be temporary. Keep it alive
+                        # so another section cannot reuse its identity.
+                        self._memo_inputs[id(cand)] = cand
+                        shifted = deflected_airfoil(cand, np.radians(flap_deg), hinge)
+                        if preserve_missing_cm and isinstance(cand, TabulatedAirfoil) and cand.Cm_data is None:
+                            shifted = dataclasses.replace(shifted, Cm_data=None)
+                        self._deflected_memo[key] = shifted
+                    out[i] = self._deflected_memo[key]
+                    ident = id(out[i])
+                    if isinstance(cand, _SourcePolar):
+                        self._shifted[ident] = cand, np.radians(flap_deg), hinge
+                    self._polar_counts[ident] = self._polar_counts.get(ident, 0) + 1
             elif callable(getattr(cand, "polar", None)):
                 with_height = ground is not None and source_supports_ground(cand)
                 if with_height and steep[i]:
@@ -685,6 +860,7 @@ class _StripPolars:
                 out[i] = self._memo[keys[0][0]]
             else:
                 (k1, _), (k2, w2) = keys
+                self._blend_weights[i] = w2
                 out[i] = blend_tabulated(self._memo[k1], self._memo[k2], w2)
             # The polars that the strip reads (before a blend): their gap masks give the trust note.
             self.last_components[i] = [self._memo[k] for k, _ in keys]
@@ -693,6 +869,8 @@ class _StripPolars:
         for i in range(n):
             if not self.last_components[i]:
                 self.last_components[i] = [out[i]]
+                if isinstance(out[i], _SourcePolar) and out[i].provider is not None:
+                    self._last_dropped[id(out[i])] = len(out[i].requested_deg) - len(out[i].alpha)
         return out, uses_height, h_over_c
 
     @staticmethod
@@ -731,15 +909,14 @@ class _StripPolars:
             kwargs: dict[str, Any] = {"flap": flap}
             if h_arg is not None:
                 kwargs["height"] = h_arg
-            return key, src.polar(section=section, Re=re_s, alphas_deg=SOURCE_ALPHAS_DEG, **kwargs)
+            inputs = dict(section=section, Re=re_s, **kwargs)
+            polar = src.polar(alphas_deg=SOURCE_ALPHAS_DEG, **inputs)
+            if type(polar) is TabulatedAirfoil:
+                polar = _SourcePolar.wrap(polar, src, SOURCE_ALPHAS_DEG, **inputs)
+            return key, polar
 
         items = list(jobs.items())
-        workers = max(1, min(len(items), (os.cpu_count() or 2) - 1))
-        if workers == 1:
-            results = [run(item) for item in items]
-        else:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-                results = list(pool.map(run, items))
+        results = run_source_jobs(run, items, all(_takes_shape(job[0]) for _, job in items))
         for key, polar in results:
             if len(np.asarray(polar.alpha)) < 2:
                 raise ValueError(
@@ -852,22 +1029,60 @@ def _polar_read_heights(
     return out
 
 
+def _clean_section_points(lattice: VortexLattice) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the bound endpoints and control points [m] before the flap turn."""
+    return lattice.geom_cache.get("flap_points_clean", (lattice.a, lattice.b, lattice.cp))
+
+
+def _control_chords(lattice: VortexLattice) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the clean leading edge [m], projected chord [m] and chord slope [-] at each control station."""
+    le = np.full_like(lattice.le_left, np.nan)
+    cut = np.full_like(le, np.nan)
+    for surface in lattice.surfaces:
+        strips = surface.strips
+        f = lattice.cp_frac[strips, None]
+        # Interpolate the clean chord vectors. Twist changes their direction.
+        start = surface.edge_le_chord if surface.edge_le_chord is not None else surface.edge_le
+        end = surface.edge_te_chord if surface.edge_te_chord is not None else surface.edge_te
+        edge = end - start
+        le[strips] = start[:-1] + f * np.diff(start, axis=0)
+        cut[strips] = edge[:-1] + f * np.diff(edge, axis=0)
+    if np.isnan(cut).any():
+        raise ValueError("Some lattice strips belong to no surface slice; the section chords are not defined.")
+    chord = np.sum(cut * lattice.chord_dir, axis=1)
+    slope = np.sum(cut * lattice.normal, axis=1) / chord
+    return le, chord, slope
+
+
 def _vlm_section_lines(
     lattice: VortexLattice,
     strips: np.ndarray,
     ground: GroundPlane | None,
     with_images: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
+    flap_cm: np.ndarray | None = None,
+    mode2_shift: np.ndarray | None = None,
+    section_moment: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return the lift slope [1/rad] and zero-lift angle [rad] of each VLM strip section.
 
     The chordwise bound vortices and control points of the strip form a 2D
-    discrete-vortex section (thin-airfoil theory, small angles). The
+    discrete-vortex section (Katz and Plotkin 2001, small angles). Take
+    the section at the span fraction of the control points. Express it
+    on the strip chord [m] for the lift and the ground images. The
     boundary normals give the panel angles ``theta_k`` (camber and flap).
     Two right-hand sides with one factorization give ``Gamma_alpha`` (unit
     angle) and ``Gamma_theta`` (the panel angles): the slope is
     ``a = 2 sum(Gamma_alpha) / c`` and the zero-lift angle is
     ``alpha0 = -sum(Gamma_theta) / sum(Gamma_alpha)``. With
     ``with_images`` the section has its image vortices in the ground plane.
+    If supplied, fill ``flap_cm`` with the change in the quarter-chord
+    moment coefficient [-] at zero incidence due to the flap.
+    If supplied, fill ``mode2_shift`` with the ratio of the lift responses
+    to a linear slope and a uniform turn [-]. Use the same section points
+    and images for both modes.
+    If supplied, fill the three columns of ``section_moment`` with the
+    quarter-chord moment at zero lift [-], its slope with lift [-] and
+    its slope with the second mode at fixed lift [1/rad].
 
     Returns
     -------
@@ -886,24 +1101,34 @@ def _vlm_section_lines(
     a_out = np.empty(len(strips))
     a0_out = np.empty(len(strips))
     clean_out = np.empty(len(strips))
-    clean = lattice.geom_cache.get("flap_points_clean")
+    second_mode = mode2_shift is not None or section_moment is not None
+    # Use the points before the flap turn. The boundary normals supply the turn.
+    pa, pb, pc = _clean_section_points(lattice)
+    le, chord_at_cp, slope = _control_chords(lattice)
     for i, s in enumerate(strips):
         pidx = np.flatnonzero(lattice.panel_strip == s)
         cdir = lattice.chord_dir[s]
         nrm = lattice.normal[s]
-        origin = 0.5 * (lattice.le_left[s] + lattice.le_right[s])
-        # The section is linear (thin-airfoil theory): the points before the
-        # turn of a chordwise flap, the flap in the boundary normals.
-        pa, pb, pc = clean if clean is not None else (lattice.a, lattice.b, lattice.cp)
-        q = 0.5 * (pa[pidx] + pb[pidx])
-        p = pc[pidx]
-
-        xq, zq = _section_frame(q, origin, cdir, nrm)
-        xp, zp = _section_frame(p, origin, cdir, nrm)
+        # A swept strip has a different leading edge at each span station.
+        # Take both offsets at the control station, then scale them together
+        # to the reference section of the strip polar and its ground images.
+        bound = pa[pidx] + lattice.cp_frac[s] * (pb[pidx] - pa[pidx])
+        chord = float(lattice.chord[s])
+        scale = chord / chord_at_cp[s]
+        # Measure camber from the clean cut. Its tilt relative to the
+        # strip chord is part of the twist and gives no camber.
+        xq, zq = _section_frame(bound, le[s], cdir, nrm)
+        xp, zp = _section_frame(pc[pidx], le[s], cdir, nrm)
+        zq = (zq - xq * slope[s]) * scale
+        zp = (zp - xp * slope[s]) * scale
+        xq *= scale
+        xp *= scale
         rx = xp[:, None] - xq[None, :]
         rz = zp[:, None] - zq[None, :]
         M = -rx / (2.0 * np.pi * (rx * rx + rz * rz))
         if ground is not None and with_images[i]:
+            origin = lattice.qc_mid[s] - 0.25 * chord * cdir
+            q = origin + xq[:, None] * cdir + zq[:, None] * nrm
             xi, zi = _section_frame(_section_images(ground, q, cdir, nrm), origin, cdir, nrm)
             rxi = xp[:, None] - xi[None, :]
             rzi = zp[:, None] - zi[None, :]
@@ -919,16 +1144,36 @@ def _vlm_section_lines(
         if on_mean_line:
             nb_c = lattice.normal_bc_clean[pidx]
             rhs.append(np.arctan2(-(nb_c @ cdir), nb_c @ nrm))
+        if second_mode:
+            # Apply x/c - 1/2 to the unit incidence column.
+            rhs.append(0.5 - xp / chord)
         # One factorization for all right-hand sides.
         g = np.linalg.solve(M, np.column_stack(rhs))
         g_alpha, g_theta = g[:, 0].sum(), g[:, 1].sum()
-        a_out[i] = 2.0 * g_alpha / float(lattice.chord[s])
+        if second_mode:
+            shift = g[:, -1].sum() / g_alpha
+            if mode2_shift is not None:
+                mode2_shift[i] = shift
+        a_out[i] = 2.0 * g_alpha / chord
         a0_out[i] = -g_theta / g_alpha
+        if section_moment is not None:
+            # At fixed lift a uniform turn cancels. The second mode
+            # includes the incidence that restores the same lift.
+            arm = -2.0 / chord * (xq / chord - 0.25)
+            moments = arm @ g
+            section_moment[i] = (
+                moments[1] + a0_out[i] * moments[0],
+                moments[0] / a_out[i],
+                shift * moments[0] - moments[-1],
+            )
         if on_mean_line:
             clean_out[i] = -g[:, 2].sum() / g_alpha
         else:
             nb_clean = lattice.normal_bc_strip[s]
             clean_out[i] = float(np.arctan2(-(nb_clean @ cdir), nb_clean @ nrm))
+        if flap_cm is not None:
+            g_clean = g[:, 2] if on_mean_line else -clean_out[i] * g[:, 0]
+            flap_cm[i] = -2.0 / chord * ((xq / chord - 0.25) @ (g[:, 1] - g_clean))
     return a_out, a0_out, clean_out
 
 
@@ -941,8 +1186,8 @@ def _section_flap_shift(
 ) -> float:
     """Return the zero-lift shift per unit flap angle of a converged 2D strip section.
 
-    The section is the undeflected chord line of strip *s* (from the mean
-    leading edge along the chord direction, one chord long) with
+    The section is the undeflected chord line of strip *s* (one chord
+    long, at the strip quarter-chord height) with
     *n_panels* lumped vortices (vortex at the quarter point and control
     point at the three-quarter point of each panel; thin-airfoil theory,
     Katz and Plotkin 2001), a panel edge at the hinge and a unit panel
@@ -982,9 +1227,9 @@ def _section_flap_shift(
     n1 = int(np.clip(round(n_panels * x_hinge), 1, n_panels - 1))
     edges = np.concatenate([np.linspace(0.0, x_hinge, n1 + 1), np.linspace(x_hinge, 1.0, n_panels - n1 + 1)[1:]])
     x0, dx = edges[:-1], np.diff(edges)
-    le = 0.5 * (lattice.le_left[s] + lattice.le_right[s])
     cdir = lattice.chord_dir[s]
     nrm = lattice.normal[s]
+    le = lattice.qc_mid[s] - 0.25 * float(lattice.chord[s]) * cdir
     # The section is on the undeflected chord line: the chord direction and
     # the chord of the strip before the flap turn. The flap is only in the
     # panel angles, as in the lattice section of _vlm_section_lines.
@@ -1109,7 +1354,9 @@ def _section_onset_derivative(direction: np.ndarray, axes: np.ndarray) -> np.nda
     Parameters
     ----------
     direction : numpy.ndarray
-        Unit free-stream direction [-], shape (3,).
+        Unit free-stream direction [-], shape (3,), or the unit local
+        onset direction of each strip [-], shape (n_strips, 3) (with body
+        rates).
     axes : numpy.ndarray
         Unit span axes of the strips [-], shape (n_strips, 3).
 
@@ -1121,6 +1368,9 @@ def _section_onset_derivative(direction: np.ndarray, axes: np.ndarray) -> np.nda
         the section lift direction.
     """
     direction = np.asarray(direction, dtype=float)
+    if direction.ndim == 2:
+        in_plane = direction - np.sum(axes * direction, axis=1)[:, None] * axes
+        return np.cross(in_plane, axes)
     in_plane = direction[None, :] - (axes @ direction)[:, None] * axes
     return np.cross(in_plane, axes)
 
@@ -1129,7 +1379,7 @@ def _rhs_derivative(
     lattice: VortexLattice,
     model: str,
     umap: UnknownMap,
-    V_inf: float,
+    V_inf: float | np.ndarray,
     u_strip: np.ndarray,
     strips: np.ndarray,
 ) -> np.ndarray:
@@ -1141,6 +1391,10 @@ def _rhs_derivative(
     ``u_s`` from :func:`_section_onset_derivative` (one row per strip of
     *strips*, [1/rad]; a single vector applies to all strips). The columns
     are ``d rhs / d delta_s``, shape (n_unknowns, n_strips).
+
+    *V_inf* is the free-stream speed [m/s], or with body rates an array
+    of the local onset speed of each strip of *strips* [m/s]: the
+    correction then turns the local onset of the strip.
     """
     u_strip = np.atleast_2d(np.asarray(u_strip, dtype=float))
     unk_strip = lattice.panel_strip[umap.unknown_panels]
@@ -1150,7 +1404,16 @@ def _rhs_derivative(
     else:
         n_vec = _llt_strip_data(lattice, umap)["normal"]
         sign = -1.0
-    if np.all(u_strip == u_strip[0]):
+    if np.ndim(V_inf) > 0:
+        # Local onset speed of each strip (body rates).
+        speed = np.asarray(V_inf, dtype=float)
+        col_of = np.full(lattice.n_strips, -1)
+        col_of[strips] = np.arange(len(strips))
+        cols = col_of[unk_strip]
+        w = np.zeros(len(unk_strip))
+        own = cols >= 0
+        w[own] = sign * speed[cols[own]] * np.sum(n_vec[own] * u_strip[cols[own]], axis=1)
+    elif np.all(u_strip == u_strip[0]):
         # One onset change for all strips (a planar configuration).
         w = sign * V_inf * (n_vec @ u_strip[0])
     else:
@@ -1178,6 +1441,8 @@ class _Factorization:
     matrix: np.ndarray | None = None
     lu: tuple | None = None
     count: int = 0
+    device_matrix: Any = None
+    device_lu: tuple | None = None
 
     def get(self, A: np.ndarray) -> tuple[tuple, bool]:
         """Return the LU factors of *A*; reuse them when *A* did not change."""
@@ -1189,12 +1454,78 @@ class _Factorization:
         return self.lu, True
 
 
+def _device_response(lattice, solver, model, condition, ground, wd, ref_point, use_sym, two_variable,
+                     n_cases, in_ground):
+    """Select the device for this batch and prepare the current lattice system."""
+    from ventorum import gpu
+    from ventorum.gpu import pipeline
+    from ventorum.hardware.profile import active_profile
+    from ventorum.utils.parallel import _local
+
+    n = lattice.n_panels
+    if gpu.get_device() == "auto" and getattr(_local, "worker_threads", None) is not None:
+        use, reason = False, "called inside a CPU worker thread"
+    else:
+        work = pipeline.work_estimate(lattice, n_cases, in_ground)
+        use, reason = gpu.use_gpu(work, solver.name, n_cases, n, return_reason=True)
+    if use:
+        from ventorum.gpu.viscous_lattice import prepare
+
+        precision = gpu.get_precision()
+        umap = _unknown_map(lattice, condition, ground, use_sym)
+        response = prepare(lattice, model, condition, ground, wd, ref_point, umap, precision, two_variable)
+        if response is not None:
+            return response, dict(device="gpu", precision=precision, reason=reason,
+                                  backends=pipeline._backends(solver.name), profile=active_profile() is not None,
+                                  threads=None, workers=None, plan_source=None)
+        reason = "The GPU needs the same number of sources for each unknown."
+        gpu.memory.trim()
+    return None, _cpu_dispatch(n, 1, reason, solver.name)
+
+
+#: Floors of the relative residual [-] after the float32 LU refinement with
+#: float64 residuals. They are design constants and regression bounds with a
+#: wide margin over the refined residuals that the GPU tests measure (see
+#: tests/test_viscous_gpu.py and the theory manual). The moment-only option
+#: uses the unit solutions of the inviscid panel solver. That solver rounds
+#: the refined solution to float32, so the option keeps the float32 limit of
+#: the inviscid panel solve (:data:`ventorum.core.trust.FLOAT32_RESIDUAL_WARNING`).
+REFINEMENT_FLOOR_LATTICE = 1.0e-12
+REFINEMENT_FLOOR_PANEL = 1.0e-8
+
+
+def _record_refinement(result, residual, floor):
+    """Report the largest relative defect [-] of the float32 solves.
+
+    A defect above *floor* [-] gives a trust note and a rating cap (see
+    :func:`ventorum.core.trust.cap_refinement_trust`).
+    """
+    if residual is None:
+        return
+    result.details["dispatch"]["refinement_residual"] = residual
+    result.details["dispatch"]["refinement_floor"] = floor
+    if not np.isfinite(residual) or residual > floor:
+        worst = "MODERATE" if residual <= REFINEMENT_RESIDUAL_UNRELIABLE else "UNRELIABLE"
+        note = (f"The float32 LU refinement missed the relative residual limit of {floor:g} "
+                f"(largest residual {residual:.3g}). The rating is at most {worst}. "
+                "Check the result in float64.")
+        result.details["notes"].append(note)
+        totals = result.totals
+        totals.trust = cap_refinement_trust(totals.trust, residual, floor, totals.CL, totals.CDi, totals.CD_total)
+        totals.trust.warnings.append(note)
+
+
 def _not_converged_note(sol: dict, max_iter: int, tol: float) -> str:
     """Return the warning text of a coupling that did not converge."""
+    coefficient = "Cl or Cm" if "delta2" in sol else "Cl"
+    history = sol.get("primary_residual_history", sol["hist"])
+    diagnostic = (" The first in-table saw-tooth root is shown for diagnosis only."
+                  if "primary_residual_history" in sol else "")
     return (
-        f"The alpha-correction coupling did not converge in {max_iter} iterations "
-        f"(largest strip Cl residual {sol['hist'][-1]:.2e}, tolerance {tol:.1e}). "
-        "The result is not reliable; no branch search was run."
+        f"The alpha-correction coupling did not converge in "
+        f"{sol.get('total_iterations', sol.get('primary_iterations', len(sol['hist']) - 1))} iterations "
+        f"(largest strip {coefficient} residual {history[-1]:.2e}, tolerance {tol:.1e}). "
+        "The result is not reliable; no branch search was run." + diagnostic
     )
 
 
@@ -1211,23 +1542,33 @@ def _polar_lift_table(polar: Any, circulation: bool = False) -> tuple[np.ndarray
     return alpha, cl
 
 
-def _alpha_cl_max(polar: Any, circulation: bool = False) -> float | None:
-    """Return the angle [rad] of the largest Cl of a tabulated polar, or None.
+def _alpha_cl_extremum(polar: Any, circulation: bool = False, *, negative: bool = False) -> float | None:
+    """Return the stall angle [rad] of a tabulated polar, or None.
 
-    With *circulation* the largest circulation lift is used. A maximum at
+    Use the Cl minimum at negative stall and the maximum otherwise.
+    With *circulation* the circulation lift is used. An extremum at
     an end of the table is not a stall (the table can stop before the
     stall, for example a ground polar that stops where the section touches
     the ground), so the function returns None for it, as
     :func:`ventorum.core.trust.polar_limits` does.
     """
-    table = _polar_lift_table(polar, circulation)
+    return _table_cl_extremum(_polar_lift_table(polar, circulation), negative)
+
+
+def _table_cl_extremum(table: tuple[np.ndarray, np.ndarray] | None, negative: bool) -> float | None:
+    """Return the angle [rad] of an interior lift extremum, if present."""
     if table is None:
         return None
     alpha, cl = table
-    k = int(np.argmax(cl))
+    k = int(np.argmin(cl) if negative else np.argmax(cl))
     if not 0 < k < alpha.size - 1:
         return None
     return float(alpha[k])
+
+
+def _alpha_cl_max(polar: Any, circulation: bool = False) -> float | None:
+    """Return the angle [rad] of the interior Cl maximum, or None."""
+    return _alpha_cl_extremum(polar, circulation)
 
 
 #: Flag of a strip whose section slope is zero or negative past a stall of its polar.
@@ -1297,19 +1638,495 @@ def _strip_flag_names(post_stall: np.ndarray, outside: np.ndarray) -> np.ndarray
     return np.where(post_stall, FLAG_POST_STALL, np.where(outside, FLAG_OUTSIDE_TABLE, FLAG_ATTACHED))
 
 
-def _uses_circulation_lift(polars: Sequence[Any], uses_height: np.ndarray) -> np.ndarray:
-    """Return True for the strips whose residual reads the circulation lift of the polar.
-
-    A strip reads the circulation lift when its polar holds the ground
-    height and has circulation lift data.
-    """
+def _uses_circulation_lift(polars: Sequence[Any]) -> np.ndarray:
+    """Select circulation lift for each lattice strip whose polar supplies it."""
     return np.array(
-        [
-            bool(h) and isinstance(p, TabulatedAirfoil) and p.has_circulation_lift
-            for p, h in zip(polars, uses_height)
-        ],
+        [isinstance(p, TabulatedAirfoil) and p.has_circulation_lift for p in polars],
         dtype=bool,
     )
+
+
+def _trajectory_start(
+    tables: Sequence[tuple[np.ndarray, np.ndarray] | None],
+    alpha0: np.ndarray,
+    slope: np.ndarray,
+    delta: np.ndarray,
+    cl: np.ndarray,
+    response: np.ndarray,
+    stalled: np.ndarray | None = None,
+) -> np.ndarray:
+    """Estimate a start correction [rad] on the selected branch.
+
+    Use the inclined trajectory of Wu, Gopalarathnam and Kim (2005,
+    scheme 2). A change h [rad] moves lift by -response * h [-] and
+    angle by (1 - response / slope) * h [rad]. Intersect the line with
+    the segments between polar knots. Only the start uses these segments.
+    The polar angles, zero-lift angles and corrections are in rad.
+    The slope and response are in 1/rad.
+    """
+    seed = delta.copy()
+    for i, table in enumerate(tables):
+        if table is None:
+            continue
+        angles, lift = table
+        # Eliminate h without dividing by the angle or lift response.
+        turn = angles - alpha0[i] - lift / slope[i]
+        gap = cl[i] - lift - response[i] * (turn - delta[i])
+        # Include a crossing at a knot even when the sign does not change.
+        j = np.flatnonzero((gap[:-1] * gap[1:] <= 0) & (gap[:-1] != gap[1:]))
+        if j.size:
+            fraction = gap[j] / (gap[j] - gap[j + 1])
+            crossings = angles[j] + fraction * (angles[j + 1] - angles[j])
+            distances = np.abs(crossings - alpha0[i])
+            k = np.argmax(distances) if stalled is not None and stalled[i] else np.argmin(distances)
+            left = j[k]
+            seed[i] = turn[left] + fraction[k] * (turn[left + 1] - turn[left])
+    return seed
+
+
+def _trajectory_starts(tables, alpha0, a_sec, cl0, D):
+    """Yield Newton starts [rad] from the crossings nearest zero lift.
+
+    Adapt the trajectory of Wu, Gopalarathnam and Kim (2005).
+    First change all strips together, then each strip alone. Next keep
+    the common estimate only on strips past stall. Move the boundary
+    towards the largest excess angle [rad]. These starts have no tags.
+    """
+    collective = _trajectory_start(tables, alpha0, a_sec, np.zeros_like(cl0), cl0, D.sum(axis=1))
+    yield _trajectory_start(tables, alpha0, a_sec, collective, cl0 - D @ collective, D.diagonal()), None
+    excess = np.zeros_like(cl0)
+    for i, angle in enumerate(alpha0 + cl0 / a_sec):
+        stall = _table_cl_extremum(tables[i], angle < 0)
+        if stall is not None:
+            excess[i] = stall - angle if angle < 0 else angle - stall
+    for threshold in np.unique(excess[excess > 0]):
+        yield np.where(excess >= threshold, collective, 0.), None
+
+
+def _stall_tags(previous, multiple, single, surfaces):
+    """Fill ambiguous attached runs between stalled strips on the same surface.
+
+    Keep the tags of multiple crossings from the previous step. A single
+    crossing sets its own tag (Wu, Gopalarathnam and Kim 2005,
+    NASA NTRS 20050207439, p. 3).
+    """
+    tags = np.where(multiple, previous, single)
+    stalled = np.flatnonzero(tags)
+    for left, right in zip(stalled, stalled[1:]):
+        if right > left + 1 and surfaces[left] == surfaces[right] and multiple[left + 1:right].all():
+            tags[left + 1:right] = True
+    return tags
+
+
+class _SectionTrajectory:
+    """Intersect a strip trajectory with the PCHIP lift curve at every step.
+
+    Use the trajectory of Wu, Gopalarathnam and Kim (2005) with the
+    local response d [1/rad]. Along it Cl + d delta is constant. At a
+    crossing, delta = alpha - alpha0 - Cl / slope [rad]. Thus a change
+    of the intercept only changes the right side of a cubic equation.
+    """
+
+    def __init__(self, polar, circulation, alpha0, slope, d):
+        self.lift = polar._pchip()["Clc" if circulation else "Cl"]
+        x = self.lift.x
+        coefficients = (1. - d / slope) * self.lift.c
+        coefficients[-2] += d
+        coefficients[-1] += d * (x[:-1] - alpha0)
+        self.curve = PPoly(coefficients, x, extrapolate=False)
+        # Only solve cubics whose range includes the intercept. Include
+        # interior extrema so that a grazing crossing is not lost.
+        y = self.curve(x)
+        self.low = np.minimum(y[1:], y[:-1])
+        self.high = np.maximum(y[1:], y[:-1])
+        extrema = self.curve.derivative().roots(extrapolate=False)
+        extrema = extrema[np.isfinite(extrema)]
+        j = np.clip(np.searchsorted(x, extrema) - 1, 0, len(x) - 2)
+        np.minimum.at(self.low, j, self.curve(extrema))
+        np.maximum.at(self.high, j, self.curve(extrema))
+        self.lower = _alpha_cl_extremum(polar, circulation, negative=True)
+        self.upper = _alpha_cl_extremum(polar, circulation)
+
+    def crossings(self, intercept):
+        """Return the crossing angles [rad] for the intercept Cl + d delta [-]."""
+        intervals = np.flatnonzero((self.low <= intercept) & (intercept <= self.high))
+        roots = []
+        for j in intervals:
+            part = PPoly.construct_fast(self.curve.c[:, j:j + 1], self.curve.x[j:j + 2], extrapolate=False)
+            roots.extend(part.solve(intercept, discontinuity=False))
+        roots = np.asarray(roots)
+        roots = roots[np.isfinite(roots)]
+        # Two adjacent segments can give the same root at a knot.
+        return roots[np.r_[True, np.diff(roots) > 1e-12]] if roots.size else roots
+
+    def stalled(self, angle):
+        """Test the angle [rad] against both interior lift extrema."""
+        return ((self.lower is not None and angle < self.lower)
+                or (self.upper is not None and angle > self.upper))
+
+
+def _has_strip_spike(
+    angles: np.ndarray, stalled: np.ndarray, angle_scale: np.ndarray, lattice: VortexLattice,
+) -> bool:
+    """Check for a one-strip stall region or a sharp turn in the strip angles [rad].
+
+    Use the full span. Ignore steps across surfaces and at control edges.
+    At a turn, compare both angle gradients [rad/m] with the angle range
+    of the linear section [rad] per local chord [m].
+    """
+    valid = np.diff(lattice.strip_surface) == 0
+    if lattice.control_edge_step is not None:
+        valid &= ~lattice.control_edge_step[:-1]
+    interior = valid[:-1] & valid[1:]
+    isolated = np.abs(np.diff(stalled.astype(int), n=2)) == 2
+    step = np.diff(angles)
+    spacing = 0.5 * (lattice.width[:-1] + lattice.width[1:])
+    limit = angle_scale[1:-1] / lattice.chord[1:-1]
+    turn = step[:-1] * step[1:] < 0
+    sharp = (np.abs(step[:-1]) > spacing[:-1] * limit) & (np.abs(step[1:]) > spacing[1:] * limit)
+    return bool(np.any(interior & (isolated | (turn & sharp))))
+
+
+def _continue_llt(newton: Callable, neighbour: SolverResult, strips: np.ndarray, cl0: np.ndarray, D: np.ndarray):
+    """Follow a neighbour to the current strip equations with four load increments.
+
+    Reconstruct its lift [-] from the section angles and corrections [rad].
+    Keep the new response D [1/rad] and polars fixed. Vary the intercept
+    of the lift law so that the final solve uses the unmodified equations.
+    """
+    data = neighbour.details
+    delta = data["delta"][strips]
+    previous_cl = data["lift_slope_section"][strips] * (
+        data["alpha_eff"][strips] - data["alpha0_section"][strips] - delta
+    )
+    shift = previous_cl - (cl0 - D @ delta)
+    # These are work limits for the branch check. A single full step
+    # can move Newton to a different root even on a smooth branch.
+    histories = []
+    for fraction in (0.75, 0.5, 0.25, 0.):
+        trial = newton(delta, 8, lift_shift=fraction * shift if fraction else None)
+        histories.append(trial["hist"])
+        if not trial["converged"]:
+            break
+        delta = trial["delta"]
+    return trial, histories
+
+
+def _recover_llt(
+    primary: dict,
+    newton: Callable,
+    max_iter: int,
+    polars: Sequence[Any],
+    use_circ: np.ndarray,
+    cl0: np.ndarray,
+    D: np.ndarray,
+    alpha0: np.ndarray,
+    a_sec: np.ndarray,
+    previous: SolverResult | None,
+    neighbour: SolverResult | None,
+    strips: np.ndarray,
+    lattice: VortexLattice,
+    loads_of: Callable,
+    full: Callable,
+    incidence: float,
+) -> dict:
+    """Try trajectory starts, then scheme 2 after a failed post-stall solve.
+
+    Only the second restart pass selects a crossing at each step
+    (Wu, Gopalarathnam and Kim 2005, NASA NTRS 20050207439). Each pass can use
+    max_iter steps. The response D and section slopes are in 1/rad.
+    Corrections and incidence are in rad.
+    """
+    if not max_iter or not np.any(_strip_stall_state(polars, primary["alpha_v"], primary["m"], use_circ)[0]):
+        return primary
+
+    tables = [_polar_lift_table(p, circ) for p, circ in zip(polars, use_circ)]
+    d = D.diagonal()
+    lines = [_SectionTrajectory(p, use_circ[i], alpha0[i], a_sec[i], d[i]) if _same_interpolation(p) else None
+             for i, p in enumerate(polars)]
+    # The centre of a symmetric wing is inside the surface. A run
+    # across the centre can have a stalled strip at each end.
+    index = full(np.arange(len(strips)), dtype=int)
+
+    def tags_at(angles):
+        return np.array([line is not None and line.stalled(a) for line, a in zip(lines, angles)])
+
+    def target(delta, tags, residual, slopes):
+        # The line through the present state has intercept Cl + d delta.
+        cl = cl0 - D @ delta
+        near = delta.copy()
+        far = delta.copy()
+        multiple = np.zeros(len(delta), dtype=bool)
+        single = tags.copy()
+        found = np.zeros_like(multiple)
+        for i, line in enumerate(lines):
+            if line is None or d[i] == 0.:
+                continue
+            roots = line.crossings(cl[i] + d[i] * delta[i])
+            if not roots.size:
+                continue
+            found[i] = True
+            if roots.size == 1:
+                single[i] = line.stalled(roots[0])
+                near[i] = far[i] = roots[0]
+            else:
+                multiple[i] = True
+                ordered = roots[np.argsort(np.abs(roots - alpha0[i]))]
+                near[i], far[i] = ordered[0], ordered[min(2, roots.size - 1)]
+        tags = _stall_tags(tags[index], multiple[index], single[index], lattice.strip_surface)[strips]
+        angle = np.where(tags, far, near)
+        r, m = residual.copy(), slopes.copy()
+        for i in np.flatnonzero(found):
+            lift = lines[i].lift
+            r[i] = cl[i] - lift(angle[i])
+            m[i] = lift(angle[i], nu=1)
+        # Differentiate the moving target. Scale the rows to use the
+        # usual Newton matrix with the slopes at the selected crossings.
+        mismatch = float(np.max(np.abs(r)))
+        r[found] *= 1. - m[found] / a_sec[found] + m[found] / d[found]
+        return r, m, tags, mismatch
+
+    zero = np.zeros_like(cl0)
+    inviscid = alpha0 + cl0 / a_sec
+    stalled = tags_at(inviscid)
+
+    def tagged_starts():
+        if previous is not None and previous.details["delta"].size == lattice.n_strips:
+            tags = previous.details.get("recovery_stall_tags")
+            prior = tags[strips] if tags is not None else tags_at(previous.details["alpha_eff"][strips])
+            yield previous.details["delta"][strips], prior
+        # Update the collective estimate with the coupled strip lifts.
+        common = D.sum(axis=1)
+        collective = _trajectory_start(tables, alpha0, a_sec, zero, cl0, common, stalled)
+        yield _trajectory_start(tables, alpha0, a_sec, collective, cl0 - D @ collective,
+                                common, stalled), stalled
+        # Use the same stall margin as the alternate branch search.
+        margin = np.radians(STALL_START_MARGIN_DEG)
+        seed = zero.copy()
+        uniform = zero.copy()
+        excess = np.zeros_like(cl0)
+        for i in np.flatnonzero(stalled):
+            line = lines[i]
+            negative = line.lower is not None and inviscid[i] < line.lower
+            excess[i] = line.lower - inviscid[i] if negative else inviscid[i] - line.upper
+            angle = line.lower - margin if negative else line.upper + margin
+            angle = np.clip(angle, line.lift.x[0], line.lift.x[-1])
+            seed[i] = angle - alpha0[i] - line.lift(angle) / a_sec[i]
+            a = np.clip(incidence, line.lift.x[0], line.lift.x[-1])
+            uniform[i] = a - alpha0[i] - line.lift(a) / a_sec[i]
+        thresholds = np.unique(excess[excess > 0])
+        # Try the wing incidence inside the inviscid stall boundary.
+        if thresholds.size:
+            interior = excess > thresholds[0]
+            yield np.where(interior, uniform, 0.), interior
+        # Move the stall boundary in both directions. In one family
+        # expand the stalled start into the collective estimate. In
+        # the other, contract the collective estimate towards zero.
+        for high, low in zip(thresholds[::-1], thresholds):
+            yield np.where(excess >= high, seed, collective), excess >= high
+            yield np.where(excess >= low, collective, 0.), excess >= low
+        yield seed, stalled
+        yield collective, stalled
+        yield collective, np.zeros_like(stalled)
+        yield zero, stalled
+        yield _trajectory_start(tables, alpha0, a_sec, collective, cl0 - D @ collective, d, stalled), stalled
+
+    histories = []
+    rejected = 0
+    spikes = 0
+    diagnostic = None
+    first = len(primary["hist"]) - 1
+    angle_scale = full(np.array([np.ptp(t[1]) if t is not None else np.inf for t in tables]) / a_sec)
+
+    def rejection(trial, loads, *, continuation=False):
+        nonlocal rejected, spikes, diagnostic
+        spanwise = loads[0].spanwise
+        stats = lattice_spanwise_stats(lattice, spanwise)
+        if stats is None:
+            scale = max(np.max(np.abs(sw.gamma)) for sw in spanwise)
+            run = max(_sign_change_run(sw.gamma, case_scale=scale) for sw in spanwise)
+        else:
+            run = stats["sign_change_run"]
+        post, outside = _strip_stall_state(polars, trial["alpha_v"], trial["m"], use_circ)
+        if run >= _SAW_TOOTH_RUN:
+            if not continuation:
+                rejected += 1
+            if not continuation and diagnostic is None and not outside.any():
+                # Keep the first closed solution for inspection. It
+                # cannot supply a branch or a continuation state.
+                diagnostic = dict(trial, converged=False, recovery_loads=loads,
+                                  primary_residual_history=primary["hist"])
+            return "saw-tooth circulation"
+        if outside.any():
+            return "a held polar endpoint"
+        if _has_strip_spike(full(trial["alpha_v"]), post[index], angle_scale, lattice):
+            if not continuation:
+                spikes += 1
+            return "a strip spike"
+        return None
+
+    def check_neighbour(trial):
+        if neighbour is None or not neighbour.converged or neighbour.details["delta"].size != lattice.n_strips:
+            return trial
+        other, runs = _continue_llt(newton, neighbour, strips, cl0, D)
+        trial["continuation_iterations"] = sum(len(run) - 1 for run in runs)
+        if not other["converged"]:
+            return trial
+        loads = loads_of(other)
+        trial["continuation_CL"] = loads[0].totals.CL
+        lift_difference = abs(loads[0].totals.CL - trial["recovery_loads"][0].totals.CL)
+        # Two different strip distributions can give the same total lift.
+        strip_difference = np.max(a_sec * np.abs(other["alpha_v"] - trial["alpha_v"]))
+        if max(lift_difference, strip_difference) <= BRANCH_CL_DIFFERENCE:
+            return trial
+        note = "Possible branch change. Newton continuation from the previous angle found a different root. "
+        reason = rejection(other, loads, continuation=True)
+        if reason:
+            trial["continuation_note"] = note + f"The solver rejected it for {reason}."
+            return trial
+        # Keep the original restart as a separate branch when its lift differs.
+        other.update(recovery_loads=loads, recovery_method=trial["recovery_method"], tags=tags_at(other["alpha_v"]),
+                     continuation_iterations=trial.pop("continuation_iterations"),
+                     continuation_CL=trial.pop("continuation_CL"),
+                     continuation_note=note + "The solver selected the continued root.")
+        if lift_difference > BRANCH_CL_DIFFERENCE:
+            original_loads = trial.pop("recovery_loads")
+            other["alternative"] = (trial, original_loads)
+        histories.extend(runs)
+        return other
+
+    starts = _trajectory_starts(tables, alpha0, a_sec, cl0, D)
+    for candidates, trajectory in ((starts, None), (tagged_starts(), target)):
+        remaining = max_iter
+        for seed, tags in candidates:
+            # The first residual counts the new start, even if no step succeeds.
+            trial = newton(seed, remaining - 1, trajectory, tags)
+            histories.append(trial["hist"])
+            remaining -= len(trial["hist"])
+            loads = loads_of(trial) if trial["converged"] else None
+            if loads is not None and not rejection(trial, loads):
+                trial["recovery_loads"] = loads
+                if trajectory is None:
+                    trial["tags"] = tags_at(trial["alpha_v"])
+                    trial["recovery_method"] = "trajectory starts"
+                else:
+                    trial["recovery_method"] = "stall tags"
+                trial = check_neighbour(trial)
+                trial["hist"] = primary["hist"] + [value for run in histories for value in run]
+                primary = trial
+                break
+            if remaining == 0:
+                break
+        if primary["converged"]:
+            break
+    if not primary["converged"] and diagnostic is not None:
+        primary = diagnostic
+    primary["primary_iterations"] = first
+    primary["total_iterations"] = first + sum(map(len, histories))
+    primary["recovery_residual_histories"] = histories
+    primary["rejected_sawtooth"] = rejected
+    primary["rejected_spikes"] = spikes
+    return primary
+
+
+def _chord_position(
+    lattice: VortexLattice, panels: np.ndarray, points: np.ndarray, *, at_control: bool = False
+) -> np.ndarray:
+    """Return x/c [-] at the control station or at the bound-vortex midpoint."""
+    s = lattice.panel_strip[panels]
+    if at_control:
+        le, chord, _ = _control_chords(lattice)
+    else:
+        le = 0.5 * (lattice.le_left + lattice.le_right)
+        chord = lattice.chord
+    return np.sum((points - le[s]) * lattice.chord_dir[s], axis=1) / chord[s]
+
+
+def _decambering_turn(delta: np.ndarray) -> np.ndarray:
+    """Return the largest absolute turn [rad] on each strip.
+
+    A linear change of slope reaches its extremes at the chord ends.
+    """
+    first, second = np.split(delta, 2)
+    return np.abs(first) + 0.5 * np.abs(second)
+
+
+def _two_mode_response(
+    lattice: VortexLattice,
+    panels: np.ndarray,
+    strips: np.ndarray,
+    gamma0: np.ndarray,
+    G: np.ndarray,
+    scale: np.ndarray,
+    cl0: np.ndarray,
+    D: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the strip Cl and Cm intercepts [-] and negative derivatives [1/rad].
+
+    Mukherjee and Gopalarathnam (2006) match lift and quarter-chord
+    moment. Integrate each bound vortex with its moment arm.
+    The columns of G give the change in circulation [m^2/s] per
+    radian. The scale is twice the inverse of speed times chord [s/m^2].
+    """
+    midpoint = 0.5 * (lattice.a[panels] + lattice.b[panels])
+    arm = _chord_position(lattice, panels, midpoint) - 0.25
+    cm0 = np.empty_like(cl0)
+    dm = np.empty_like(D)
+    panel_strip = lattice.panel_strip[panels]
+    for i, s in enumerate(strips):
+        mask = panel_strip == s
+        weight = scale[i] * arm[mask]
+        cm0[i] = -weight @ gamma0[mask]
+        dm[i] = weight @ G[mask]
+    return np.r_[cl0, cm0], np.vstack((D, dm))
+
+
+def _section_moment_response(
+    base: np.ndarray, D: np.ndarray, section: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the intercepts [-] and negative derivatives [1/rad] for section matching.
+
+    Adapt the moment correction of Stadlberger (2016, Sec. 3.5.2)
+    to the lift-equivalent incidence. The finite-wing moment
+    minus the expected 2D moment adds to the polar target. Cancel the
+    wing moment on both sides before the Newton solve. The expected
+    moment is affine in strip lift and the second angle [rad].
+    """
+    zero, slope, turn = section.T
+    n = len(section)
+    cm = zero + slope * base[:n]
+    dm = slope[:, None] * D[:n]
+    i = np.arange(n)
+    dm[i, n + i] -= turn
+    return np.r_[base[:n], cm], np.vstack((D[:n], dm))
+
+
+class _MomentLookup:
+    """Read each distinct moment polar once per iteration."""
+
+    def __init__(self, polars: Sequence[Any], strips: np.ndarray) -> None:
+        self.constant = np.zeros(len(polars))
+        groups = {}
+        for i, p in enumerate(polars):
+            if isinstance(p, LinearAirfoil):
+                self.constant[i] = p.Cm0
+            else:
+                if p.Cm_data is None:
+                    raise ValueError(f"Two-variable decambering needs Cm data on strip {strips[i]}.")
+                groups.setdefault(id(p), []).append(i)
+        self.groups = [(polars[idx[0]], np.asarray(idx)) for idx in groups.values()]
+
+    def __call__(self, alpha: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Return polar Cm [-] and its slope [1/rad] at the section angles [rad]."""
+        cm = self.constant.copy()
+        slope = np.zeros_like(cm)
+        for polar, idx in self.groups:
+            angles = alpha[idx]
+            cm[idx] = polar.Cm(angles)
+            knots = polar.tables()[0]
+            inside = (angles >= knots[0]) & (angles <= knots[-1])
+            slope[idx[inside]] = polar._pchip()["Cm"](angles[inside], nu=1)
+        return cm, slope
 
 
 def _solve_condition(
@@ -1327,6 +2144,11 @@ def _solve_condition(
     tol: float,
     relaxation: float,
     warned: set[str] | None = None,
+    two_variable: bool = False,
+    n_cases: int = 1,
+    in_ground: bool = False,
+    previous: SolverResult | None = None,
+    neighbour: SolverResult | None = None,
 ) -> SolverResult:
     """Solve one condition with the alpha-correction coupling."""
     t0 = time.perf_counter()
@@ -1334,34 +2156,77 @@ def _solve_condition(
     V_inf = float(condition.V_inf)
     lattice = solver.build(aircraft, settings, condition, None, ref_point)
     ground, h_min, notes, wd = solver._case_setup(lattice, condition, settings, c_ref, None, ref_point)
+    if condition.mach is not None and condition.mach > 0:
+        notes = [*notes, _SECTION_COMPRESSIBILITY_NOTE]
     use_sym = getattr(settings, "use_symmetry", True)
+    if use_sym and resolver.mirror_differs(lattice):
+        # Different polars on the two halves: the symmetric half system would
+        # use the right polars on both halves, so solve the full system.
+        use_sym = False
 
     with solve_threads(lattice.n_panels):
-        if model == "vlm":
-            A, rhs0, umap = assemble_vlm(lattice, condition, ground, use_sym, wd, ref_point)
+        response, dispatch = _device_response(
+            lattice, solver, model, condition, ground, wd, ref_point, use_sym, two_variable, n_cases, in_ground,
+        )
+        if response is not None:
+            umap = response.umap
+        elif model == "vlm":
+            # Keep the fixed points. The viscous residual supplies its own
+            # incidence correction, so it needs the raw influence matrix.
+            raw = dataclasses.replace(lattice, fixed_control_points=False) if lattice.fixed_control_points else lattice
+            A, rhs0, umap = assemble_vlm(raw, condition, ground, use_sym, wd, ref_point)
         else:
+            # The corrected normal matrix acts on the circulation. Keep
+            # the streamwise section reference and the physical force
+            # points below, also for a swept line (Cayon et al. 2023).
             A, rhs0, umap, _ = _assemble_llt_linear(lattice, condition, ground, use_sym, wd, ref_point)
-        lu, factorized = fact.get(A)
+        if response is None:
+            lu, factorized = fact.get(A)
         strips = np.flatnonzero(lattice.strip_is_right) if umap.symmetric else np.arange(lattice.n_strips)
         # The correction turns the onset in the section plane of each strip.
-        u_strip = _section_onset_derivative(
-            freestream_direction(condition.alpha, condition.beta), _strip_span_axes(lattice, strips),
-        )
-        B = _rhs_derivative(lattice, model, umap, V_inf, u_strip, strips)
-        G = scipy.linalg.lu_solve(lu, B)
-        gamma0 = scipy.linalg.lu_solve(lu, rhs0)
+        direction = freestream_direction(condition.alpha, condition.beta)
+        if has_rates(condition):
+            # Body rates: the onset of strip s is the local onset U_qc (free
+            # stream and rotation, no induced velocity) at its quarter-chord
+            # point, the onset of the reported strip Cl = 2 Gamma / (|U_qc| c)
+            # (compute_loads). The residual, the correction response, the
+            # Reynolds number of the polar and the output use its speed.
+            onset = V_inf * direction[None, :] + rotation_velocity(condition, lattice.qc_mid[strips], ref_point)
+            speed = np.linalg.norm(onset, axis=1)
+            u_strip = _section_onset_derivative(onset / speed[:, None], _strip_span_axes(lattice, strips))
+            B = _rhs_derivative(lattice, model, umap, speed, u_strip, strips)
+        else:
+            speed = None
+            u_strip = _section_onset_derivative(direction, _strip_span_axes(lattice, strips))
+            B = _rhs_derivative(lattice, model, umap, V_inf, u_strip, strips)
+        if two_variable:
+            # Invert the section law for the same mode that turns the 3D onset.
+            panels = umap.unknown_panels
+            pc = _clean_section_points(lattice)[2]
+            shape = _chord_position(lattice, panels, pc[panels], at_control=True) - 0.5
+            B = np.hstack((B, shape[:, None] * B))
+        if response is None:
+            G = scipy.linalg.lu_solve(lu, B)
+            gamma0 = scipy.linalg.lu_solve(lu, rhs0)
+        else:
+            gamma0, G, factorized = response.solve(B, fact)
 
     n_ind = len(strips)
     unk_strip = lattice.panel_strip[umap.unknown_panels]
-    scale = 2.0 / (V_inf * np.maximum(lattice.chord[strips], 1e-12))
+    scale = 2.0 / ((V_inf if speed is None else speed) * np.maximum(lattice.chord[strips], 1e-12))
     cl0 = np.array([np.sum(gamma0[unk_strip == s]) for s in strips]) * scale
     # cl_inv(delta) = cl0 - D delta: a correction lowers the lift of the strips.
     D = -np.array([np.sum(G[unk_strip == s, :], axis=0) for s in strips]) * scale[:, None]
+    base = cl0
+    if two_variable:
+        base, D = _two_mode_response(lattice, umap.unknown_panels, strips, gamma0, G, scale, cl0, D)
 
-    polars, uses_height, h_over_c = resolver.resolve(lattice, strips, condition, ground)
-    # Circulation with circulation: a ground polar is read with its
-    # circulation lift when it has one (see the module notes).
-    use_circ = _uses_circulation_lift(polars, uses_height)
+    polars, uses_height, h_over_c = resolver.resolve(
+        lattice, strips, condition, ground, speed=speed, require_cm=two_variable,
+    )
+    # Circulation with circulation: a polar with circulation lift is read
+    # with it, in free air and in ground effect (see the module notes).
+    use_circ = _uses_circulation_lift(polars)
     if np.any(uses_height & ~use_circ) and _GROUND_LIFT_NOTE not in notes:
         notes.append(_GROUND_LIFT_NOTE)
     fallback = resolver.fallback_note(lattice, strips)
@@ -1382,8 +2247,21 @@ def _solve_condition(
                             notes.append(_THICK_GROUND_FLAP_NOTE)
                         break
     if model == "vlm":
-        a_sec, alpha0, alpha0_clean = _vlm_section_lines(lattice, strips, ground, uses_height)
-        alpha0_ta = _thin_airfoil_zero_lift(lattice, aircraft, strips, alpha0, alpha0_clean, ground, uses_height)
+        flap_cm = np.empty(n_ind) if two_variable else None
+        mode2_shift = np.empty(n_ind) if two_variable else None
+        section_moment = np.empty((n_ind, 3)) if two_variable else None
+        a_sec, alpha0, alpha0_clean = _vlm_section_lines(
+            lattice, strips, ground, uses_height, flap_cm, mode2_shift, section_moment,
+        )
+        if two_variable:
+            # Keep the actual 3D response for reporting on every branch.
+            wing_cm, wing_dm = base[n_ind:], D[n_ind:]
+            base, D = _section_moment_response(base, D, section_moment)
+        if lattice.n_chord == 1:
+            # Section mode already includes the Glauert shift in its normal.
+            alpha0_ta = alpha0.copy()
+        else:
+            alpha0_ta = _thin_airfoil_zero_lift(lattice, aircraft, strips, alpha0, alpha0_clean, ground, uses_height)
     else:
         a_sec = np.maximum(lattice.a0[strips], 1e-6)
         alpha0 = lattice.alpha_L0[strips].astype(float)
@@ -1400,27 +2278,67 @@ def _solve_condition(
     # are those of the per-strip reads. The other strips read their polar.
     lookup = _LiftLookup(polars, use_circ)
     unhandled = np.flatnonzero(~lookup.handled)
+    if two_variable:
+        moment = _MomentLookup(polars, strips)
+        cm_offset = np.zeros(n_ind)
+        for i, s in enumerate(strips):
+            flap_deg, hinge = _strip_control(lattice, aircraft, int(s))
+            if flap_deg != 0.0 and hinge is not None:
+                tau = flap_effectiveness(hinge)
+                shift = (alpha0_clean[i] - alpha0_ta[i]) / tau if tau != 0.0 else 0.0
+                cm_offset[i] = flap_cm[i] - flap_moment_derivative(hinge) * shift
+        # Both polar slopes multiply the same derivative of the lookup angle.
+        d_alpha = np.eye(n_ind, 2 * n_ind) - D[:n_ind] / a_sec[:, None]
+        d_alpha[:, n_ind:] += np.diag(mode2_shift)
 
-    def evaluate(delta: np.ndarray):
-        cl_inv = cl0 - D @ delta
-        alpha_v = alpha0 + cl_inv / a_sec + delta
+    def evaluate(delta: np.ndarray, lift_shift=None):
+        values = base - D @ delta
+        if lift_shift is not None:
+            values += lift_shift
+        cl_inv = values[:n_ind]
+        alpha_v = alpha0 + cl_inv / a_sec + delta[:n_ind]
+        if two_variable:
+            alpha_v += mode2_shift * delta[n_ind:]
         cl_v, m = lookup(alpha_v)
         for i in unhandled:
             p, a = polars[i], alpha_v[i]
             cl_v[i] = float(p.Cl_circulation(a)) if use_circ[i] else float(section_cl(p, a))
             m[i] = float(p.Cl_circulation_slope(a)) if use_circ[i] else float(section_cl_slope(p, a))
-        return cl_inv - (cl_v - cl_offset), cl_inv, alpha_v, m
+        residual = cl_inv - (cl_v - cl_offset)
+        if two_variable:
+            cm_v, cm_slope = moment(alpha_v)
+            residual = np.r_[residual, values[n_ind:] - (cm_v + cm_offset)]
+            return residual, cm_slope, alpha_v, m
+        return residual, None, alpha_v, m
 
-    def newton(start: np.ndarray):
-        delta = start.copy()
-        r, cl_inv, alpha_v, m = evaluate(delta)
+    def newton(start: np.ndarray, restart_budget: int | None = None, trajectory=None, tags=None, *, lift_shift=None):
+        # A turn beyond the principal range cannot represent a signed
+        # rotation. In that case keep this solve in the forward half-plane.
+        # Scale the two modes together and test the original residuals.
+        def bounded(proposal, forward_only):
+            if not two_variable:
+                return proposal, False
+            turn = _decambering_turn(proposal)
+            if not forward_only and np.all(turn <= np.pi):
+                return proposal, False
+            scale = np.maximum(1.0, turn / (0.5 * np.pi))
+            return proposal / np.tile(scale, 2), True
+
+        delta, forward_only = bounded(start.copy(), False)
+        r, cm_slope, alpha_v, m = evaluate(delta, lift_shift)
         hist = [float(np.max(np.abs(r)))]
         conv = hist[-1] < tol
         it = 0
-        while not conv and it < max_iter:
+        limit = max_iter if restart_budget is None else restart_budget
+        while not conv and it < limit:
             it += 1
-            J = -(1.0 - (m / a_sec))[:, None] * D - np.diag(m)
             f0 = 0.5 * float(r @ r)
+            if trajectory is not None:
+                r, m, tags, _ = trajectory(delta, tags, r, m)
+            if two_variable:
+                J = -D - np.vstack((m[:, None] * d_alpha, cm_slope[:, None] * d_alpha))
+            else:
+                J = -(1.0 - (m / a_sec))[:, None] * D - np.diag(m)
             accepted = False
             try:
                 step = relaxation * np.linalg.solve(J, -r)
@@ -1429,15 +2347,18 @@ def _solve_condition(
             if step is not None and np.all(np.isfinite(step)):
                 lam = 1.0
                 while lam >= 1.0 / 1024.0:
-                    trial = evaluate(delta + lam * step)
+                    trial_delta, limited = bounded(delta + lam * step, forward_only)
+                    trial = evaluate(trial_delta, lift_shift)
                     if 0.5 * float(trial[0] @ trial[0]) <= (1.0 - 1e-4 * lam) * f0:
-                        delta = delta + lam * step
-                        r, cl_inv, alpha_v, m = trial
+                        delta, forward_only = trial_delta, limited
+                        r, cm_slope, alpha_v, m = trial
                         accepted = True
                         break
                     lam *= 0.5
-            if not accepted:
+            if not accepted and restart_budget is None:
                 # Damped fixed-point step on the inviscid response.
+                # At a restart, a failed line search tries the next
+                # stall boundary instead of repeating the fixed point.
                 try:
                     target = delta + np.linalg.solve(D, r)
                 except np.linalg.LinAlgError:
@@ -1447,38 +2368,72 @@ def _solve_condition(
                     # section slope, and the damping loop below cuts it more.
                     target = delta + 0.1 * r
                 for omega in (0.5, 0.25, 0.1, 0.05, 0.02):
-                    trial_delta = delta + omega * relaxation * (target - delta)
-                    trial = evaluate(trial_delta)
+                    trial_delta, limited = bounded(delta + omega * relaxation * (target - delta), forward_only)
+                    trial = evaluate(trial_delta, lift_shift)
                     if 0.5 * float(trial[0] @ trial[0]) < f0:
-                        delta = trial_delta
-                        r, cl_inv, alpha_v, m = trial
+                        delta, forward_only = trial_delta, limited
+                        r, cm_slope, alpha_v, m = trial
                         accepted = True
                         break
             if not accepted:
                 break
             hist.append(float(np.max(np.abs(r))))
             conv = hist[-1] < tol
-        return {"delta": delta, "alpha_v": alpha_v, "m": m, "hist": hist, "converged": bool(conv)}
+        if trajectory is not None and conv:
+            _, _, tags, mismatch = trajectory(delta, tags, r, m)
+            conv = mismatch < tol
+        sol = {"delta": delta, "alpha_v": alpha_v, "m": m, "hist": hist, "converged": bool(conv)}
+        if trajectory is not None:
+            sol["tags"] = tags
+        if two_variable:
+            sol["delta2"] = delta[n_ind:]
+            sol["cm"] = wing_cm - wing_dm @ delta
+            sol["cm_expected"] = base[n_ind:] - D[n_ind:] @ delta
+            sol["cm_target"] = sol["cm_expected"] - r[n_ind:]
+            sol["large_turn"] = np.any(_decambering_turn(delta) >= 0.5 * np.pi - 4 * np.finfo(float).eps)
+            sol["forward_only"] = forward_only
+        return sol
 
-    start = np.zeros(n_ind)
-    if delta0 is not None and np.asarray(delta0).shape == (n_ind,):
+    start = np.zeros(D.shape[1])
+    if delta0 is not None and np.asarray(delta0).shape == start.shape:
         start = np.asarray(delta0, dtype=float).copy()
     primary = newton(start)
-    gap_note = resolver.gap_note(primary["alpha_v"])
-    if gap_note is not None:
-        notes = [*notes, gap_note]
+    if resolver.extend(polars, primary["alpha_v"], circulation=True):
+        lookup = _LiftLookup(polars, use_circ)
+        unhandled = np.flatnonzero(~lookup.handled)
+        if two_variable:
+            moment = _MomentLookup(polars, strips)
+        primary = newton(start)
+    extended = list(resolver.last_extended)
 
-    # The airfoils change, so the cache starts empty, except the entries of
-    # the flap geometry: the leg-force rules of a lattice with chordwise
+    # The airfoils change. Keep the section rule and the flap geometry.
+    # The leg-force rules of a lattice with chordwise
     # controls come from the lattice before the flap turn and cannot be
     # found again from its points.
-    keep = ("flap_hinges", "flap_field", "flap_points_clean", "leg_force_rules")
+    keep = ("flap_hinges", "flap_field", "flap_points_clean", "leg_force_rules", "llt_section_point")
     loads_lattice = dataclasses.replace(
         lattice, airfoils=list(lattice.airfoils),
         geom_cache={k: lattice.geom_cache[k] for k in keep if k in lattice.geom_cache}, kernel_cache=None,
     )
+    if two_variable:
+        # The bound vortices now carry the whole section moment.
+        loads_lattice.geometric_camber = np.ones(lattice.n_strips, dtype=bool)
     for i, s in enumerate(strips):
-        loads_lattice.airfoils[s] = polars[i]
+        polar = polars[i]
+        if not two_variable and model == "vlm" and lattice.n_chord > 1:
+            flap_deg, hinge = _strip_control(lattice, aircraft, int(s))
+            if flap_deg != 0.0 and hinge is not None:
+                # Glauert (1927): add only the polar moment departure from
+                # the thin-airfoil flap moment already in the lattice forces.
+                tau = flap_effectiveness(hinge)
+                shift = (alpha0_clean[i] - alpha0_ta[i]) / tau if tau != 0.0 else 0.0
+                cm_flap = flap_moment_derivative(hinge) * shift
+                if isinstance(polar, TabulatedAirfoil):
+                    cm = 0.0 if polar.Cm_data is None else np.asarray(polar.Cm_data)
+                    polar = dataclasses.replace(polar, Cm_data=cm - cm_flap)
+                elif isinstance(polar, LinearAirfoil):
+                    polar = dataclasses.replace(polar, Cm0=polar.Cm0 - cm_flap)
+        loads_lattice.airfoils[s] = polar
     left = np.flatnonzero(~lattice.strip_is_right) if umap.symmetric else np.empty(0, dtype=int)
     for s in left:
         loads_lattice.airfoils[s] = loads_lattice.airfoils[lattice.strip_mirror[s]]
@@ -1491,27 +2446,41 @@ def _solve_condition(
         return out
 
     def loads_of(sol: dict):
+        if response is not None:
+            return response.loads(loads_lattice, sol["delta"], full(sol["alpha_v"]), S_ref, b_ref, c_ref)
         gamma_unk = gamma0 + G @ sol["delta"]
         return compute_loads(
             loads_lattice, gamma_unk[umap.panel_column], condition, S_ref, b_ref, c_ref,
             ground=ground, ref_point=ref_point, alpha_eff_strip=full(sol["alpha_v"]), wake_dir=wd,
         ), gamma_unk
 
-    primary_loads = loads_of(primary)
+    if model == "llt" and not primary["converged"]:
+        primary = _recover_llt(primary, newton, max_iter, polars, use_circ, cl0, D, alpha0, a_sec,
+                               previous, neighbour, strips, lattice, loads_of, full, condition.alpha)
+    gap_note = resolver.gap_note(primary["alpha_v"])
+    primary_loads = primary.pop("recovery_loads", None) or loads_of(primary)
     branches: list[tuple[dict, Any]] = []
+    if "alternative" in primary:
+        branches.append(primary.pop("alternative"))
     post_stall, _ = _strip_stall_state(polars, primary["alpha_v"], primary["m"], use_circ)
     if primary["converged"] and np.any(post_stall):
-        # The stalled start puts every strip past the angle of its Cl maximum,
-        # the attached start puts every strip below it.
+        # The stalled start puts every strip past its stall extremum.
+        # The attached start moves towards attachment. Reverse both
+        # directions at a negative stall.
         margin = np.radians(STALL_START_MARGIN_DEG)
-        up_shift = np.zeros(n_ind)
-        down_shift = np.zeros(n_ind)
+        up_shift = np.zeros_like(start)
+        down_shift = np.zeros_like(start)
         for i, p in enumerate(polars):
-            a_max = _alpha_cl_max(p, bool(use_circ[i]))
-            if a_max is not None:
-                a_v = float(primary["alpha_v"][i])
-                up_shift[i] = max(0.0, a_max + margin - a_v)
-                down_shift[i] = max(0.0, a_v - (a_max - margin))
+            a_v = float(primary["alpha_v"][i])
+            negative = a_v < 0.0
+            a_stall = _alpha_cl_extremum(p, bool(use_circ[i]), negative=negative)
+            if a_stall is not None:
+                if negative:
+                    up_shift[i] = -max(0.0, a_v - (a_stall - margin))
+                    down_shift[i] = -max(0.0, a_stall + margin - a_v)
+                else:
+                    up_shift[i] = max(0.0, a_stall + margin - a_v)
+                    down_shift[i] = max(0.0, a_v - (a_stall - margin))
         seeds = [primary["delta"] + up_shift, primary["delta"] - down_shift]
         for seed in seeds:
             if np.allclose(seed, primary["delta"], atol=1e-9):
@@ -1525,7 +2494,10 @@ def _solve_condition(
                 branches.append((other, other_loads))
     non_unique = bool(branches)
 
-    sweep_deg = quarter_chord_sweep_deg(lattice)
+    # The sweep of the main surface, as in the inviscid lattice result.
+    sweep_deg = quarter_chord_sweep_deg(lattice, main_surface)
+    # The mesh limit of the lifting line, as in the inviscid lattice result.
+    mesh_notes = _llt_sweep_notes(lattice, main_surface) if model == "llt" else []
     main_strips = main_surface_strip_count(lattice, main_surface)
     limits = polar_limits(loads_lattice.airfoils)
     solver_name = f"viscous_{model}"
@@ -1533,14 +2505,52 @@ def _solve_condition(
     def make_result(sol: dict, loads_gamma, is_primary: bool) -> SolverResult:
         loads, gamma_unk = loads_gamma
         totals = loads.totals
-        res_notes = list(notes)
+        res_notes = [*notes, *(m for m in mesh_notes if m not in notes)]
+        branch_note = gap_note if is_primary else resolver.gap_note(sol["alpha_v"])
+        if branch_note is not None:
+            res_notes.append(branch_note)
+        if extended:
+            res_notes.append(extension_note(extended))
+        if two_variable and (sol["large_turn"] or sol["forward_only"]):
+            reason = ("A trial turn exceeded 180 deg. Further trials use a 90 deg limit. "
+                      if sol["forward_only"] else "The onset turn reached or exceeded 90 deg. ")
+            res_notes.append(
+                "Two-variable decambering is outside the small-angle range. " + reason +
+                "Check the tip loads under mesh refinement and the section Cl and Cm residuals."
+            )
         if not sol["converged"]:
             res_notes.append(_not_converged_note(sol, max_iter, tol))
+        elif "recovery_residual_histories" in sol:
+            res_notes.append(
+                f"The lifting line converged after a post-stall restart with {sol['recovery_method']} "
+                f"in {sol['total_iterations']} iterations across all passes. "
+                "Other branches can exist. Check the strip angles and repeat with a finer mesh."
+            )
+        if sol.get("rejected_sawtooth"):
+            res_notes.append(f"The lifting line rejected {sol['rejected_sawtooth']} saw-tooth restart roots.")
+        if sol.get("rejected_spikes"):
+            res_notes.append(f"The lifting line rejected {sol['rejected_spikes']} restart roots with a strip spike.")
+        if "recovery_residual_histories" in sol and not sol["converged"]:
+            res_notes.append("No post-stall restart gave a usable root. Do not use these loads.")
         if non_unique:
             res_notes.append(
                 f"Non-unique post-stall solution: {len(branches) + 1} converged branches differ in CL by "
                 f"more than {BRANCH_CL_DIFFERENCE:g}; see details['branches']."
             )
+        sol_post, sol_outside = _strip_stall_state(polars, sol["alpha_v"], sol["m"], use_circ)
+        change = (model == "llt" and is_primary and sol["converged"] and neighbour is not None
+                  and neighbour.converged and not np.array_equal(neighbour.details["post_stall_strips"],
+                                                                 full(sol_post, dtype=bool)))
+        if change:
+            res_notes.append("Possible branch change. The post-stall strip pattern changed since the previous angle.")
+        if "continuation_note" in sol:
+            change = True
+            res_notes.append(sol["continuation_note"])
+        held = full(sol_outside, dtype=bool)
+        gap = full(resolver.gap_flags(sol["alpha_v"]), dtype=bool) & ~held
+        coverage = strip_coverage(lattice.width, loads.spanwise, held, gap)
+        if np.any(held | gap):
+            res_notes.append(polar_coverage_note(coverage))
         polar = None
         if limits is not None:
             cl_strip = np.empty(lattice.n_strips)
@@ -1549,8 +2559,10 @@ def _solve_condition(
                 cl_strip[surf.strips] = sw.Cl
                 ae_strip[surf.strips] = sw.alpha_eff
             polar = polar_stats(limits, cl_strip, ae_strip)
+            if polar is not None:
+                polar["coverage"] = coverage
         totals.trust = evaluate_aerodynamic_trust(
-            AR=totals.AR,
+            AR=lattice.geom_cache["main_aspect_ratio"],
             surfaces=None,
             condition=condition,
             spanwise_list=loads.spanwise,
@@ -1560,11 +2572,11 @@ def _solve_condition(
             converged=sol["converged"],
             n_panels=main_strips,
             max_sweep_rad=np.radians(sweep_deg),
-            solver_type="vlm" if model == "vlm" else "linear",
-            h_over_c=(h_min / c_ref) if (h_min is not None and c_ref) else None,
+            solver_type=solver_name,
+            h_over_c=None if h_min is None else h_min / _ground_chord(lattice),
+            te_clearance=trailing_edge_clearance(lattice, ground),
             n_chord=lattice.n_chord,
             notes=res_notes,
-            max_chord_over_c=float(np.max(lattice.chord) / c_ref) if c_ref else 1.0,
             spanwise_stats=lattice_spanwise_stats(lattice, loads.spanwise),
             polar=polar,
             CY=totals.CY,
@@ -1575,16 +2587,18 @@ def _solve_condition(
             Cl=totals.Cl,
             Cm=totals.Cm,
             Cn=totals.Cn,
+            # Body rates raise the local onset speed; the Mach rule uses the largest one.
+            local_speed_max=(max_onset_speed(lattice, condition, ref_point)
+                             if has_rates(condition) else None),
             **lattice_error_inputs(lattice, main_surface),
         )
-        sol_post, sol_outside = _strip_stall_state(polars, sol["alpha_v"], sol["m"], use_circ)
         flags = _strip_flag_names(sol_post, sol_outside)
         res = SolverResult(
             spanwise=loads.spanwise,
             totals=totals,
             solver_type=solver_name,
             converged=sol["converged"],
-            iterations=len(sol["hist"]) - 1,
+            iterations=sol.get("total_iterations", len(sol["hist"]) - 1),
             residual_history=list(sol["hist"]),
             condition=condition,
             execution_time=time.perf_counter() - t0,
@@ -1593,6 +2607,7 @@ def _solve_condition(
             c_ref=float(c_ref),
         )
         res.details = {
+            "dispatch": dict(dispatch),
             "lattice": loads_lattice,
             "loads": loads,
             "ground": ground,
@@ -1601,7 +2616,7 @@ def _solve_condition(
             "gamma": gamma_unk[umap.panel_column],
             "wake_dir": wd,
             "ref_point": np.asarray(ref_point, dtype=float),
-            "delta": full(sol["delta"]),
+            "delta": full(sol["delta"][:n_ind]),
             "alpha_eff": full(sol["alpha_v"]),
             "alpha0_section": full(alpha0),
             "alpha0_thin_airfoil": full(alpha0_ta),
@@ -1610,13 +2625,45 @@ def _solve_condition(
             "strip_circulation_lift": full(use_circ, dtype=bool),
             "post_stall": bool(np.any(sol_post)),
             "post_stall_strips": full(sol_post, dtype=bool),
-            "outside_table_strips": full(sol_outside, dtype=bool),
+            "outside_table_strips": held,
+            "polar_gap_strips": gap,
+            "polar_coverage": coverage,
+            "polar_extended": extended,
             "strip_flags": list(full(flags, dtype=object)),
             "non_unique": non_unique,
             "factorized": bool(factorized) if is_primary else False,
-            "viscous_iterations": len(sol["hist"]) - 1,
+            "viscous_iterations": res.iterations,
             "viscous_residual_history": list(sol["hist"]),
         }
+        if model == "llt":
+            res.details["branch_change"] = change
+        if "recovery_residual_histories" in sol:
+            histories = sol["recovery_residual_histories"]
+            res.details.update(recovery_runs=len(histories), recovery_residual_histories=histories,
+                               primary_iterations=sol["primary_iterations"], rejected_sawtooth=sol["rejected_sawtooth"],
+                               rejected_spikes=sol["rejected_spikes"])
+            for key in ("continuation_iterations", "continuation_CL"):
+                if key in sol:
+                    res.details[key] = sol[key]
+            if sol["converged"]:
+                res.details["recovery_stall_tags"] = full(sol["tags"], dtype=bool)
+            elif "primary_residual_history" in sol:
+                res.details["primary_residual_history"] = sol["primary_residual_history"]
+        if response is not None:
+            res.details.update(device="gpu", precision=dispatch["precision"])
+            if response.loads_reason:
+                from ventorum.aero.vortex import _kernel_backends_for
+
+                host = _kernel_backends_for(lattice.n_panels)
+                res.details["dispatch"]["loads_reason"] = response.loads_reason
+                res.details["dispatch"]["backends"].update(loads="cpu", induced=host["induced"], trefftz=host["trefftz"])
+            _record_refinement(res, response.refinement_residual, REFINEMENT_FLOOR_LATTICE)
+        if two_variable:
+            res.details.update(
+                delta2=full(sol["delta2"]), cm_inviscid=full(sol["cm"]),
+                cm_expected=full(sol["cm_expected"]),
+                cm_flap_offset=full(cm_offset), cm_viscous=full(sol["cm_target"]),
+            )
         return res
 
     result = make_result(primary, primary_loads, True)
@@ -1624,6 +2671,8 @@ def _solve_condition(
         warnings.warn(_not_converged_note(primary, max_iter, tol), RuntimeWarning, stacklevel=3)
     if non_unique:
         result.details["branches"] = [result] + [make_result(sol, bl, False) for sol, bl in branches]
+    if gap_note is not None:
+        notes = [*notes, gap_note]
     mesh = getattr(lattice, "mesh_warnings", ())
     for msg in notes:
         if msg in mesh:
@@ -1647,11 +2696,15 @@ def solve_viscous(
     polars: Any,
     *,
     model: Literal["vlm", "llt", "panel3d"] = "vlm",
+    coupling: Literal["v1", "v2_strip_ibl"] = "v1",
+    ncrit: float = 9.0,
+    xtr: tuple[float, float] = (1.0, 1.0),
+    decambering: Literal["one_variable", "two_variable", "moment_only"] = "one_variable",
     max_iter: int = 50,
     tol: float = 1e-6,
     relaxation: float = 1.0,
 ) -> SolverResult | list[SolverResult]:
-    """Solve the viscous-inviscid coupling by angle-of-attack correction.
+    """Solve the viscous-inviscid coupling of a lifting surface.
 
     Parameters
     ----------
@@ -1660,7 +2713,10 @@ def solve_viscous(
     conditions : FlightCondition or sequence of FlightCondition
         One condition or a sweep. The density [kg/m^3] and the speed [m/s]
         of each condition set the strip Reynolds numbers (dynamic
-        viscosity :data:`ventorum.core.constants.MU_SL` [Pa s]).
+        viscosity :data:`ventorum.core.constants.MU_SL` [Pa s]). With
+        body rates the vortex-lattice and lifting-line couplings use the
+        local onset speed [m/s] at the strip quarter chord instead of the
+        speed, in the Reynolds number and in the strip lift coefficient.
     settings : SolverSettings
         Discretisation settings of the lattice.
     polars : PolarTable, SectionPolarSource, TabulatedAirfoil, LinearAirfoil or dict
@@ -1678,17 +2734,65 @@ def solve_viscous(
     model : {"vlm", "llt", "panel3d"}
         Potential-flow solver. The panel method matches surface-pressure
         strip lift and also closes the pressure Kutta residual when selected.
+    coupling : {"v1", "v2_strip_ibl"}
+        Use the polar correction by default. With experimental ``"v2_strip_ibl"``,
+        solve the strip integral boundary layers on the thick panel mesh
+        and update the wall and wake sources. Give None for ``polars``.
+        This option requires Morino Kutta, sharp sections and steady
+        incompressible free air. It refuses a quarter-chord segment with
+        sweep outside -5 to 20 deg. This threshold comes from a screen
+        at 2 deg only and is not an operating envelope. It uses the CPU
+        in float64.
+    ncrit : float
+        Critical amplification exponent [-] for free transition in V2.
+    xtr : tuple of float
+        Forced upper and lower transition positions x/c [-] for V2.
+        A value of 1 leaves transition free on that side.
+    decambering : {"one_variable", "two_variable", "moment_only"}
+        By default, match strip lift only. With ``"two_variable"``, also
+        match the polar quarter-chord moment on the equivalent 2D
+        section at the strip lift. The wing keeps its 3D moment.
+        Supply section Cm data and use ``model="vlm"`` with at least
+        two panels along the chord.
+        A turn outside the principal range triggers a 90 deg limit.
+        If the limit prevents a match, the result reports the residual
+        and does not converge.
+        With ``"moment_only"`` and ``model="panel3d"``, keep the inviscid
+        pressure solution. Apply only the quarter-chord moment increment
+        at the inviscid effective angle [rad]. Skip the lift iteration
+        and the profile drag force. The Newton settings do not apply.
+        This is a published post-process that keeps the lift, not a
+        better pitch prediction: no improvement against reference data
+        is shown yet. A polar moment of zero counts as measured data, so
+        ``Cm0 = 0`` (the ``LinearAirfoil`` default) removes the inviscid
+        2D moment of a cambered section.
     max_iter : int
-        Largest number of Newton iterations per condition.
+        Largest number of primary Newton iterations per condition in V1.
+        Each of the two lifting-line restart methods has the same separate
+        limit. Each new start counts as one step. The result counts at most
+        three times this limit plus 36 steps if it uses a continued root.
+        It excludes the search for other branches. In V2 this limits the
+        outer updates and each section Newton solve.
     tol : float
-        Tolerance on the largest strip Cl residual [-].
+        Tolerance on the largest strip Cl residual [-] and, for two
+        variables, the largest strip Cm residual [-]. In V2 the limit
+        applies to the layer residuals and the edge speed mismatch [-].
     relaxation : float
         Under-relaxation factor of the Newton step, in (0, 1]. Default 1.
+        In V2 this sets the initial and maximum source relaxation.
 
     Returns
     -------
     SolverResult or list of SolverResult
-        One result per condition, in the input order. ``totals.CDp`` is the
+        One result per condition, in the input order. In V2 the pressure
+        sets lift and moment. The strip wake losses give ``totals.CDp``.
+        See ``details["strip_ibl"]`` for the stations of each strip and
+        ``details["CD_friction"]`` for the separate friction estimate [-].
+        If V2 fails to converge, every wing load is NaN: CL, CDi, CY,
+        Cl, Cm, Cn, span efficiency, profile drag, total drag and the
+        near-field and Trefftz diagnostics. Use the panel field for
+        diagnosis only.
+        The fields below describe V1. ``totals.CDp`` is the
         profile drag from the polars at the solved angles and ``totals.CDi``
         the induced drag. ``details`` holds ``delta`` [rad] and
         ``alpha_eff`` [rad] (the viscous section angle of each strip),
@@ -1697,70 +2801,140 @@ def solve_viscous(
         (the zero-lift angle of the thin-airfoil model of each strip; it
         differs from ``alpha0_section`` only on a vortex-lattice strip with
         a deflected control), ``strip_h_over_c`` [-],
-        ``strip_circulation_lift`` (True on a strip whose residual reads
-        the circulation lift of a ground-effect polar),
-        ``post_stall_strips``, ``outside_table_strips`` (True on a strip
-        whose angle is outside its polar table and not past a stall of the
-        table), ``strip_flags`` (``"post-stall, non-unique"``,
+        ``strip_circulation_lift`` (lattice models only: True on a strip
+        whose residual reads the circulation lift of its polar),
+        ``post_stall_strips``, ``outside_table_strips`` (the table holds an
+        end value), ``polar_gap_strips`` (the read bridges a failed angle),
+        ``polar_coverage`` (fractions of span and absolute lift [-] in
+        ``held_span``, ``held_lift``, ``gap_span`` and ``gap_lift``),
+        ``polar_extended`` (one dict for each live section polar that the
+        coupling extended: ``polar`` name, ``Re`` [-] and the new knots
+        ``new_alpha_deg`` [deg]; empty when no extension occurred),
+        ``strip_flags`` (``"post-stall, non-unique"``,
         ``"outside polar table"`` or ``"attached"``), ``non_unique``,
         ``branches`` (when a post-stall case has more than one converged
         solution), ``factorized`` (True when this condition needed a new
         factorization) and ``factorization_count`` (the number of LU
         factorizations of the system matrix in the whole call).
+        Two-variable results also give ``delta2`` [rad] (the linear
+        camber-slope coefficient), ``cm_inviscid`` [-] (the finite-wing
+        circulation moment), ``cm_expected`` and ``cm_viscous`` [-]
+        (the equivalent section moment and its target), and ``cm_flap_offset``
+        [-] (the mesh flap increment minus the thin-airfoil increment).
+        For ``"moment_only"``, ``CDp`` and ``Cd_profile`` stay None. The
+        convergence data refer to the panel solve. Instead of lift
+        matching data, ``details`` gives the strip mask ``moment_applied``
+        and the applied section increments ``delta_cm`` [-]. A skipped
+        strip keeps its pressure moment. See ``strip_flags`` for the reason.
 
     Notes
     -----
     A sweep runs from the angle nearest to zero upward and from there
-    downward; each condition starts from the corrections of its converged
-    neighbour. The factorization is reused when the system matrix does not
+    downward. A primary solve uses the last converged primary corrections.
+    After a post-stall failure the lifting line first tries Newton
+    from the polar crossings nearest zero lift. If necessary, it then
+    uses stall tags to select a target crossing at each step (Wu,
+    Gopalarathnam and Kim 2005, NASA NTRS 20050207439). It first tries the
+    last converged corrections, including a restart. Both passes reject
+    oscillating circulation, strip spikes and angles outside the polar.
+    The result notes identify the successful method. See
+    ``primary_iterations``, ``recovery_runs``, ``recovery_residual_histories``,
+    ``rejected_sawtooth`` and ``rejected_spikes`` in ``details`` after a restart.
+    A change of the post-stall mask between adjacent converged
+    lifting-line results sets ``branch_change``. A restart also sets
+    this flag if Newton
+    continuation from the adjacent solution finds a different root.
+    Prefer that root if it passes the same checks. See
+    ``continuation_iterations`` and, on convergence, ``continuation_CL`` [-].
+    The factorization is reused when the system matrix does not
     change between conditions (for example ``wake_alignment="body"`` out
     of ground effect). With the default free-stream wake the matrix
     depends on the angle of attack, so a sweep factorizes once per
-    condition. The method runs on the CPU.
+    condition. The device selection of :mod:`ventorum.gpu` applies to
+    the influence solve. The strip iteration and polar reads use the
+    CPU. See ``details["dispatch"]`` for the device and the reason.
+
+    On a fixed control point mesh, the viscous coupling uses the same
+    points as the steady lattice. The section polar sets the lift law.
+    The steady linear incidence correction would count the slope twice.
 
     For ``panel3d``, free-air conditions share the fixed panel wake and
     one body factorization. Strip lift comes from surface pressure. The
     section relation comes from a 2D Morino solve of the mesh section:
     the effective angle inverts its lift curve (the pitch curve in ground
-    effect). The polar is read relative to the converged inviscid 2D
+    effect). It follows the attached branch to its first lift extremum.
+    A polar without moment data leaves the strip pressure moment intact.
+    The polar is read relative to the converged inviscid 2D
     section (Ventorum-2D on the same cut section with 128 chordwise panels
     per side): the target lift is ``cl_visc - cl_conv + cl_mesh`` at the
     viscous angle, so a polar equal to the converged inviscid section gives
-    the inviscid 3D panel result at the same mesh. Ground ``auto`` uses a direct solve per configuration; explicit
-    ``krylov`` and GPU requests are refused. ``solve_count`` counts body
-    triangular-solve calls; ``solve_rhs_count`` counts their columns.
+    the inviscid 3D panel result at the same mesh. Ground ``auto`` uses
+    a direct solve per configuration for lift matching. The coupling
+    refuses explicit ``krylov``. The value of ``solve_count`` counts body
+    solves before refinement. The value of ``solve_rhs_count`` counts
+    their columns. The GPU solves all columns in one block.
 
     On a vortex-lattice strip with a deflected control the polar is read
     relative to its thin-airfoil model: the target lift is the polar lift
     minus ``lift_slope_section * (alpha0_section - alpha0_thin_airfoil)``.
-    A polar that follows thin-airfoil theory (slope 2 pi, Glauert flap
-    shift) then gives the inviscid vortex-lattice result at the same
-    chordwise panel count, not the mesh-converged flap effect.
+    In the default model, a polar that follows thin-airfoil theory
+    (slope 2 pi, Glauert flap shift) gives the inviscid vortex-lattice
+    lift at the same chordwise panel count. With two variables, both
+    polar reads include the zero-lift shift of both modes.
 
-    In ground effect the strip lift of the lattice is a circulation lift.
-    A polar that holds the ground height is read with its circulation lift
-    (``Cl_circulation_data``, which the in-house 2D source and its tables
-    give) when it has one. A ground polar without it is read with its
-    ``Cl``, and the result gets a trust note: the pressure lift of a
-    section near the ground is smaller than its circulation lift.
+    The lattice compares circulation lift with circulation lift in free
+    air and in ground effect. It uses ``Cl_circulation_data`` when the polar
+    supplies it. Otherwise it uses ``Cl``. A ground polar without circulation
+    data also gives a trust note. The thick-surface coupling uses ``Cl``.
 
     A strip steeper than :data:`STEEP_STRIP_LIMIT_DEG` to the ground plane
     (a fin) uses free-air section data, with a trust note. A steep strip
     whose polar is a table with a height axis raises ``ValueError``: give
     a free-air polar for its surface in the polar dict.
     """
+    if isinstance(aircraft, Aircraft) and aircraft.bodies:
+        raise ValidityError("The viscous solver does not support slender bodies.")
+    if coupling == "v2_strip_ibl":
+        warnings.warn("The V2 strip boundary-layer coupling is experimental. Check convergence and trust.",
+                      RuntimeWarning, stacklevel=2)
     model_str = str(model).lower()
     if model_str not in ("vlm", "llt", "panel3d"):
         raise ValueError(f"model must be 'vlm', 'llt' or 'panel3d', got {model!r}.")
+    if decambering not in ("one_variable", "two_variable", "moment_only"):
+        raise ValueError(f"decambering must be 'one_variable', 'two_variable' or 'moment_only', got {decambering!r}.")
+    if decambering == "moment_only" and model_str != "panel3d":
+        raise ValueError("The moment-only correction requires model='panel3d'.")
+    if model_str == "panel3d" and decambering == "two_variable":
+        raise ValueError("Two-variable decambering is not available for model='panel3d'.")
+    if decambering == "two_variable" and (model_str == "llt" or settings.n_chord == 1):
+        method = "model='llt'" if model_str == "llt" else "model='vlm', n_chord=1"
+        raise InputError(
+            f"Two-variable decambering requires a resolved chord. With {method}, a single bound vortex "
+            "cannot give the section pitching moment about the quarter chord. Use decambering='one_variable' "
+            "as in Mukherjee, Gopalarathnam and Kim (2003), or use model='vlm' with n_chord >= 2."
+        )
     if not 0.0 < float(relaxation) <= 1.0:
         raise ValueError(f"relaxation must lie in (0, 1], got {relaxation}.")
     if int(max_iter) < 0:
         raise ValueError(f"max_iter must not be negative, got {max_iter}.")
     if not float(tol) > 0.0:
         raise ValueError(f"tol must be positive, got {tol}.")
+    if coupling == "v2_strip_ibl":
+        if model_str != "panel3d" or decambering != "one_variable":
+            raise ValueError("V2 requires model='panel3d' with the default decambering setting.")
+        from ventorum.viscous.strip_ibl import solve_strip_ibl
+
+        return solve_strip_ibl(aircraft, conditions, settings, ncrit, xtr, max_iter, tol, relaxation)
+    if coupling != "v1":
+        raise ValueError(f"Unknown coupling {coupling!r}. Use 'v1' or 'v2_strip_ibl'.")
     if model_str == "panel3d":
         return _solve_panel_viscous(aircraft, conditions, settings, polars,
-                                    int(max_iter), float(tol), float(relaxation))
+                                    int(max_iter), float(tol), float(relaxation),
+                                    moment_only=decambering == "moment_only")
+
+    from ventorum.utils.validation import validate_solver_settings
+
+    validate_solver_settings(settings)
 
     aircraft_obj = as_aircraft(aircraft)
     validate_aircraft(aircraft_obj)
@@ -1776,44 +2950,63 @@ def solve_viscous(
     solver = make_solver("vlm" if model_str == "vlm" else "linear")
     resolver = _StripPolars(polars, aircraft_obj)
     fact = _Factorization()
+    in_ground = any(c.h is not None for c in cond_list)
     warned: set[str] = set()
     results: list[SolverResult | None] = [None] * len(cond_list)
     alphas = np.array([float(c.alpha) for c in cond_list])
     up = [int(i) for i in np.argsort(alphas, kind="stable") if alphas[i] >= 0.0]
     down = [int(i) for i in np.argsort(-alphas, kind="stable") if alphas[i] < 0.0]
 
-    def run(order: list[int], start: np.ndarray | None) -> np.ndarray | None:
+    def run(order: list[int], start: np.ndarray | None, previous=None) -> np.ndarray | None:
         delta = start
+        neighbour = previous
         for i in order:
             res = _solve_condition(
                 solver, model_str, aircraft_obj, cond_list[i], settings, resolver, fact, rp,
                 main_surface, delta, int(max_iter), float(tol), float(relaxation), warned,
+                decambering == "two_variable", len(cond_list), in_ground,
+                previous, neighbour,
             )
             results[i] = res
+            neighbour = res
             if res.converged:
+                previous = res
+            # A restart must not change the root of a later condition
+            # that converged from the last successful primary start.
+            if res.converged and not res.details.get("recovery_runs"):
                 delta = _independent(res)
         return delta
 
-    first_up = run(up[:1], None) if up else None
-    run(up[1:], first_up)
-    run(down, first_up)
+    try:
+        first_up = run(up[:1], None) if up else None
+        first = results[up[0]] if up and results[up[0]].converged else None
+        run(up[1:], first_up, first)
+        run(down, first_up, first)
+    finally:
+        if fact.device_matrix is not None:
+            from ventorum.gpu import memory
+
+            fact.device_matrix = fact.device_lu = None
+            memory.trim()
     for res in results:
-        res.details["factorization_count"] = fact.count  # type: ignore[union-attr]
+        for branch in res.details.get("branches", [res]):  # type: ignore[union-attr]
+            branch.details["factorization_count"] = fact.count
     return results if is_seq else results[0]  # type: ignore[return-value]
 
 
 def _independent(res: SolverResult) -> np.ndarray:
     """Return the corrections of the independent strips of a result."""
     lattice = res.details["lattice"]
-    delta = res.details["delta"]
-    if res.symmetry_used:
-        return np.asarray(delta[np.flatnonzero(lattice.strip_is_right)], dtype=float)
-    return np.asarray(delta, dtype=float)
+    idx = np.flatnonzero(lattice.strip_is_right) if res.symmetry_used else slice(None)
+    delta = np.asarray(res.details["delta"][idx], dtype=float)
+    if "delta2" in res.details:
+        return np.r_[delta, res.details["delta2"][idx]]
+    return delta
 
 
 def _panel_residual(x, velocity0, dv, speed, incidence, weights, area,
                     zero, slope, polars, offset, up, lo, pressure, onset_sq=None, curves=None,
-                    references=None):
+                    references=None, *, surface=None):
     """Return the coupled residual and its analytic Jacobian.
 
     Body velocities and their columns are in m/s; speed is in m/s. The
@@ -1839,14 +3032,19 @@ def _panel_residual(x, velocity0, dv, speed, incidence, weights, area,
     """
     ns = len(area)
     n = len(weights)
-    velocity = velocity0 + np.einsum("ijk,k->ij", dv, x)
-    if onset_sq is None:
-        cp = 1 - np.sum(velocity**2, axis=1) / speed**2
+    if surface is not None:
+        velocity, cp, cl, dc, jump_rows = surface.evaluate(x)
     else:
-        cp = (onset_sq - np.sum(velocity**2, axis=1)) / speed**2
-    dcp = -2 * np.einsum("ij,ijk->ik", velocity, dv) / speed**2
-    cl = (incidence @ (weights * cp[:n])) / area
-    dc = (incidence @ (weights[:, None] * dcp[:n])) / area[:, None]
+        velocity = velocity0 + np.einsum("ijk,k->ij", dv, x)
+        if onset_sq is None:
+            cp = 1 - np.sum(velocity**2, axis=1) / speed**2
+        else:
+            cp = (onset_sq - np.sum(velocity**2, axis=1)) / speed**2
+        dcp = -2 * np.einsum("ij,ijk->ik", velocity, dv) / speed**2
+        cl = (incidence @ (weights * cp[:n])) / area
+        dc = (incidence @ (weights[:, None] * dcp[:n])) / area[:, None]
+        if pressure:
+            jump_rows = dcp[up] - dcp[lo]
     alpha_e = zero + cl / slope
     local_slope = np.asarray(slope, dtype=float).copy()
     outside = np.zeros(ns, dtype=bool)
@@ -1867,24 +3065,26 @@ def _panel_residual(x, velocity0, dv, speed, incidence, weights, area,
         target = clv - cl_conv + cl_mesh
         target_slope = m - conv[:, 1] + mesh_slope
     residual = cl - target + offset
-    jac = (1 - target_slope / local_slope)[:, None] * dc
+    # At the limit use the derivative on the constant side of the inverse.
+    ratio = np.divide(target_slope, local_slope, out=np.zeros_like(local_slope), where=local_slope != 0)
+    jac = (1 - ratio)[:, None] * dc
     jac[np.arange(ns), np.arange(ns)] -= target_slope
     jump = cp[up] - cp[lo]
     if pressure:
         residual = np.concatenate([residual, jump])
-        jac = np.vstack([jac, dcp[up] - dcp[lo]])
-        dc = np.vstack([dc, dcp[up] - dcp[lo]])
+        jac = np.vstack([jac, jump_rows])
+        dc = np.vstack([dc, jump_rows])
     return dict(r=residual, jac=jac, dc=dc, cl=cl, alpha_e=alpha_e, alpha_v=alpha_v, m=m,
                 cp=cp, velocity=velocity, jump=jump, curve_outside=outside, cl_polar=clv,
                 cl_mesh=cl_mesh, cl_conv=cl_conv)
 
 
 def _ground_curve_note(count: int, total: int) -> str:
-    """Return the trust note of strips whose lift is outside their 2D ground pitch curve."""
+    """Return the trust note for lift outside the attached section branch."""
     return (
-        f"{count} of {total} strips have a lift outside the range of their 2D ground pitch curve "
-        "(attitudes between -90 and +90 deg at which the section clears the ground); their "
-        "effective angle is the tangent continuation from the last attitude of that range."
+        f"{count} of {total} strips have lift outside the attached branch of the 2D section curve. "
+        "The inversion holds the angle at the first lift extremum. At ground contact it uses "
+        "the last clear tangent or the section line if the tangent has no inverse."
     )
 
 
@@ -1894,11 +3094,14 @@ class _PanelCoupling:
     The onset change is the linear transpiration equivalent of an angle
     reduction (Lighthill 1958). Source and doublet responses use the Morino
     system (Katz and Plotkin 2001). Wake shifts enforce the pressure Kutta
-    condition of Kinnas and Hsin (1992). All angles are in rad.
+    condition of Kinnas and Hsin (1992). Use Ventorum's 3D extension of
+    the edge potential of Bose (1994) and its side selection. All angles
+    are in rad.
     """
 
-    def __init__(self, polars, max_iter, tol, relaxation):
+    def __init__(self, polars, max_iter, tol, relaxation, *, moment_only=False):
         self.polars = polars
+        self.moment_only = moment_only
         self.max_iter = max_iter
         self.tol = tol
         self.relaxation = relaxation
@@ -1907,6 +3110,84 @@ class _PanelCoupling:
         self.first_positive = None
         self.negative_started = False
         self.last_factorization_count = 0
+
+    @staticmethod
+    def _metadata_lattice(aircraft, settings):
+        """Return the lattice of one chordwise panel that holds the strip metadata."""
+        from ventorum.geometry import lattice_cache
+        from ventorum.geometry.lattice import _build_lattice
+        from ventorum.panel3d.mesh import CONTROL_TRANSITION, _active_controls, _transition_edge_lists
+
+        metadata_settings = dataclasses.replace(settings, n_chord=1)
+        chord_spacing = metadata_settings.chord_spacing
+        key = lattice_cache.lattice_key(aircraft, metadata_settings, "vlm", 1, chord_spacing)
+        lattice = lattice_cache.get_or_build(key, lambda: _build_lattice(
+            aircraft, metadata_settings, n_chord=1, chord_spacing=chord_spacing,
+        ))
+        # Keep the cached section-mode lattice intact. Only the panel
+        # metadata uses the sealed control transition of the thick mesh.
+        field = {"hinge": np.full(lattice.n_strips, np.nan),
+                 "hinge_x_c": np.full(lattice.n_strips, np.nan),
+                 "strip_angle": np.zeros(lattice.n_strips)}
+        for i, surf in enumerate(aircraft.surfaces):
+            controls = _active_controls(surf)
+            if not controls:
+                continue
+            ids = np.flatnonzero(lattice.strip_surface == i)
+            n_span = len(ids) // 2 if surf.is_symmetric else len(ids)
+            spacing = resolve_spacing(surf.spacing if surf.spacing is not None else settings.spacing, surf, "vlm")
+            edges, _ = _surface_eta(surf, n_span, spacing)
+            mid = 0.5 * (edges[:-1] + edges[1:])
+            if surf.is_symmetric:
+                eta = np.r_[mid[::-1], mid]
+            elif getattr(surf, "mirror_y", False):
+                eta = mid[::-1]
+            else:
+                eta = mid
+            sections = _sorted_sections(surf)
+            fr = [float(s.y_frac) for s in sections]
+            chords = [float(s.chord) for s in sections]
+            stations, entries, factors = _transition_edge_lists(
+                surf, np.r_[0.0, eta, 1.0], controls,
+                lambda e, fr=fr, chords=chords: float(np.interp(e, fr, chords)), CONTROL_TRANSITION,
+            )
+            for s, e in zip(ids, eta):
+                k = int(np.argmin(np.abs(stations - e)))
+                control = entries[k]
+                if control is None:
+                    continue
+                sign = (-1.0 if not control.symmetric and
+                        (getattr(surf, "mirror_y", False) or not lattice.strip_is_right[s]) else 1.0)
+                field["hinge"][s] = field["hinge_x_c"][s] = control.hinge_x_c
+                field["strip_angle"][s] = sign * control.deflection * factors[k]
+        return dataclasses.replace(lattice, geom_cache={**lattice.geom_cache, "flap_field": field})
+
+    @staticmethod
+    def _strip_order(meta, n):
+        """Return the permutation from the lattice strip order to the panel map order of one side.
+
+        The panel map of one side runs from the root to the tip. The
+        lattice strips of a one-sided ``mirror_y`` surface run from the tip
+        to the root (y increasing, as on the left half of a symmetric
+        surface). Thus strip k of such a surface has the map n - 1 - k.
+        The other surfaces keep the order.
+        """
+        if meta.get("mirror_y", False):
+            return np.arange(n)[::-1]
+        return np.arange(n)
+
+    def mirror_differs(self, aircraft, settings):
+        """Return True when a strip and its mirror strip get different polar entries.
+
+        The half mesh resolves the right strips only and mirrors their
+        state, so the panel solver must use the full mesh in that case, as
+        the lattice coupling does (:meth:`_StripPolars.mirror_differs`).
+        The panel solver calls this before it chooses the mesh.
+        """
+        if not isinstance(self.polars, dict):
+            return False
+        lattice = self._metadata_lattice(aircraft, settings)
+        return _StripPolars(self.polars, aircraft).mirror_differs(lattice)
 
     def prepare(self, solver, geometry, aircraft, settings, conditions):
         """Prepare strip metadata and 2D Morino references before assembly."""
@@ -1919,23 +3200,31 @@ class _PanelCoupling:
         # loads or section slopes. Its strips have the same reporting stations.
         # Spanwise panel count of the error model: the smallest per-semi-span count of the surfaces, as
         # in the inviscid 3D panel solve.
-        self.n_span = min(int(s.n_panels or settings.n_panels) for s in aircraft.surfaces)
-        self.lattice = make_solver("vlm").build(
-            aircraft, dataclasses.replace(settings, n_chord=1), conditions[0], None, solver.ref_point,
-        )
+        self.n_span = min(len(right) for right, _ in geometry.strip_maps)
+        # The panel solver has checked this geometry and its own mesh rules.
+        self.lattice = self._metadata_lattice(aircraft, settings)
         self.strips = (np.flatnonzero(self.lattice.strip_is_right) if solver.mesh.half
                        else np.arange(self.lattice.n_strips))
         self.maps = []
         areas = []
+        widths = []
         for (right, left), meta in zip(geometry.strip_maps, geometry.geom_meta):
-            self.maps.extend((left or []) + right)
+            order = self._strip_order(meta, len(right))
+            self.maps.extend((left or []) + [right[k] for k in order])
             areas.extend(np.concatenate([meta["area"][::-1], meta["area"]])
-                         if left is not None else meta["area"])
+                         if left is not None else np.asarray(meta["area"])[order])
+            widths.extend(np.concatenate([meta["width"][::-1], meta["width"]])
+                          if left is not None else np.asarray(meta["width"])[order])
         self.area = np.asarray(areas)
+        self.width = self.full(np.asarray(widths))
         self.slope, self.zero, self.moment, self.curves = _panel_section_lines(
             geometry.mesh, self.maps, self.lattice, self.strips, curves=True,
         )
         self.geometry = geometry
+        self.resolver = _StripPolars(self.polars, aircraft)
+        if self.moment_only:
+            # Keep the native panel solve. No strip response or lift target is needed.
+            return
         # The converged inviscid 2D reference: the same cut sections of a
         # mesh with SECTION_REFERENCE_PANELS cosine-spaced chordwise panels
         # (same spanwise mesh, controls and root treatment).
@@ -1943,14 +3232,16 @@ class _PanelCoupling:
                            for sec in s.sections] for s in aircraft.surfaces]
         fine = _build_geometry(aircraft, settings, section_coords, SECTION_REFERENCE_PANELS, "cosine",
                                solver.mesh.half, settings.panel_scale_root_thickness)
-        self.reference_maps = [ids for right, left in fine.strip_maps for ids in (left or []) + right]
+        self.reference_maps = [
+            ids for (right, left), meta in zip(fine.strip_maps, fine.geom_meta)
+            for ids in (left or []) + [right[k] for k in self._strip_order(meta, len(right))]
+        ]
         self.reference_mesh = fine.mesh
         self.reference_memo = {}
         # No thin-airfoil flap offset: the converged and the same-mesh
         # references are both the flapped cut section, so a polar equal to
         # the converged flapped section is the identity. The vortex-lattice
         # coupling keeps its offset (its reference is the thin lattice).
-        self.resolver = _StripPolars(self.polars, aircraft)
         self.aircraft = aircraft
         row = np.repeat(np.arange(len(self.maps)), [len(ids) for ids in self.maps])
         col = np.concatenate(self.maps)
@@ -1996,13 +3287,23 @@ class _PanelCoupling:
             result[left] = result[self.lattice.strip_mirror[left]]
         return result
 
+    def _section_curves(self, ground, uses_height):
+        """Return the strip lift curves and moment quadratics with the polar ground model."""
+        from ventorum.solvers.panel3d import _panel_section_lines
+
+        if np.any(uses_height):
+            return _panel_section_lines(
+                self.geometry.mesh, self.maps, self.lattice, self.strips, ground, uses_height, curves=True,
+            )
+        return self.slope, self.zero, self.moment, self.curves
+
     def evaluate(self, solver, cfg, condition):
         """Solve one condition with analytic Cp and strip-lift Jacobians."""
+        from ventorum.panel3d.kutta import _EdgeGradient, _edge_gradient
         from ventorum.panel3d.post import (
             compute_surface_velocity_and_cp, integrate_forces_and_moments, surface_gradient,
         )
-        from ventorum.panel3d.solver import PanelResult
-        from ventorum.solvers.panel3d import _panel_section_lines
+        from ventorum.panel3d.solver import PanelResult, _pressure_diagnostics
 
         ns = len(self.maps)
         n = len(solver.centroids)
@@ -2010,39 +3311,86 @@ class _PanelCoupling:
         self.last_factorization_count = solver.factorization_count
         speed = float(condition.V_inf)
         coeffs = solver._condition_coeffs(condition)
-        mu0 = cfg.unit_mu @ coeffs
-        mu_full0 = solver._reconstruct_full_mu(cfg.unit_mu, coeffs)
-        if self.lateral:
+        rated = has_rates(condition)
+        strip_speed = None
+        strip_onset = None
+        if rated:
+            strip_onset = solver._condition_velocity(condition, self.lattice.qc_mid[self.strips])
+            strip_speed = np.linalg.norm(strip_onset, axis=1)
+            u_strip = _section_onset_derivative(strip_onset / strip_speed[:, None], self.axes)
+            lift_strip = u_strip / np.maximum(np.linalg.norm(u_strip, axis=1)[:, None], 1e-300)
+            # _viscous_response uses V_inf; these directions give the local
+            # onset derivative |U_qc| u_strip of the lattice coupling.
+            response_direction = u_strip * (strip_speed / speed)[:, None]
+        elif self.lateral:
             # Section onset change and section lift direction of each strip.
             u_strip = _section_onset_derivative(freestream_direction(condition.alpha, condition.beta), self.axes)
             norm = np.linalg.norm(u_strip, axis=1)
             lift_strip = u_strip / np.where(norm > 1e-12, norm, np.inf)[:, None]
+            response_direction = u_strip
         else:
             u_strip = lift_strip = None
-        g = solver._viscous_response(cfg, condition, u_strip)
-        gf = np.vstack([g, g]) if solver.mesh.half else g
-        if solver.kutta == "pressure":
-            z, zf, up, lo, expand = solver._viscous_pressure_response(cfg, coeffs)
+            response_direction = None
+        surface = None
+        up, lo = cfg.wake.wake_up, cfg.wake.wake_lo
+
+        def expand(values):
+            return np.tile(values, 2) if solver.mesh.half else values
+
+        if solver.backend == "gpu":
+            from ventorum.gpu.viscous_panel import PanelSurface
+
+            surface = PanelSurface(solver, cfg, condition, coeffs, response_direction)
+            grad0 = surface.grad0
+            response = surface.response
+            dv = None
         else:
-            z, zf = np.zeros((n, 0)), np.zeros((len(mu_full0), 0))
-            up, lo = cfg.wake.wake_up, cfg.wake.wake_lo
-            def expand(values):
-                return values
-        response = np.column_stack([g, z])
-        response_full = np.column_stack([gf, zf])
-        dv = -surface_gradient(solver._grad_op, response_full)
+            mu0 = cfg.unit_mu @ coeffs
+            mu_full0 = solver._reconstruct_full_mu(cfg.unit_mu, coeffs)
+            g = solver._viscous_response(cfg, condition, response_direction)
+            gf = np.vstack([g, g]) if solver.mesh.half else g
+            if solver.kutta == "pressure":
+                z, zf, up, lo, expand = solver._viscous_pressure_response(cfg, coeffs)
+            else:
+                z, zf = np.zeros((n, 0)), np.zeros((len(mu_full0), 0))
+            response = np.column_stack([g, z])
+            response_full = np.column_stack([gf, zf])
+            grad0 = surface_gradient(solver._grad_op, mu_full0)
+            grad_response = surface_gradient(solver._grad_op, response_full)
         normal = solver._full_geom.normal
+        onset = solver._condition_velocity(condition, solver._full_geom.centroid)
+        pairs = None
+        if solver.kutta == "pressure":
+            morino, _ = compute_surface_velocity_and_cp(onset, normal, grad0, speed, rated)
+            pairs = _edge_gradient(
+                solver._full_mesh, solver._full_geom, cfg.full_wake, expand(np.arange(len(up))),
+                morino, onset, rated,
+            )
+            if pairs is None:
+                return solver._pressure_refusal(condition)
+        edge = pairs if isinstance(pairs, _EdgeGradient) else None
+        if edge is not None:
+            # The angle columns change the doublets but have no direct
+            # wake jump. Only the last columns carry a unit wake shift.
+            edge.apply(grad0, np.zeros(len(up)))
+            if surface is None:
+                edge.apply(grad_response, np.eye(len(up), response.shape[1], k=ns))
+        velocity0, _ = compute_surface_velocity_and_cp(onset, normal, grad0, speed, rated)
         owners = np.tile(self.owner, 2) if solver.mesh.half else self.owner
-        if self.lateral:
-            onset_delta = -speed * u_strip[owners]
+        if self.lateral or rated:
+            onset_delta = -speed * response_direction[owners]
             if solver.mesh.half:
                 # The mirrored panels have the mirrored onset change.
                 onset_delta[n:, 1] *= -1.0
             tangential = onset_delta - np.sum(normal * onset_delta, axis=1)[:, None] * normal
             # Strip lift along the section lift direction: in the section
             # plane, normal to the in-plane onset (the 2D section reference).
-            weights = -solver.areas * np.sum(solver.normals * lift_strip[self.owner], axis=1)
-            source_rate = speed * np.sum(solver.normals * u_strip[self.owner], axis=1)
+            if self.lateral:
+                weights = -solver.areas * np.sum(solver.normals * lift_strip[self.owner], axis=1)
+            else:
+                lift_axis = np.array([-np.sin(condition.alpha), 0, np.cos(condition.alpha)])
+                weights = -solver.areas * (solver.normals @ lift_axis)
+            source_rate = speed * np.sum(solver.normals * response_direction[self.owner], axis=1)
         else:
             ua = np.cos(condition.beta) * np.array([-np.sin(condition.alpha), 0, np.cos(condition.alpha)])
             onset_delta = -speed * ua
@@ -2050,31 +3398,35 @@ class _PanelCoupling:
             lift_axis = np.array([-np.sin(condition.alpha), 0, np.cos(condition.alpha)])
             weights = -solver.areas * (solver.normals @ lift_axis)
             source_rate = speed * (solver.normals @ ua)
-        dv[np.arange(len(owners)), :, owners] += tangential
-        onset = solver._condition_velocity(condition, solver._full_geom.centroid)
-        velocity0, _ = compute_surface_velocity_and_cp(
-            onset, normal, surface_gradient(solver._grad_op, mu_full0), speed,
-        )
-        onset_sq = np.sum(onset**2, axis=1) if has_rates(condition) else None
+        onset_sq = np.sum(onset**2, axis=1) if rated else None
         ground = None if cfg.ground is None else GroundPlane(*cfg.ground)
-        polars, uses_height, h_over_c = self.resolver.resolve(self.lattice, self.strips, condition, ground)
+        polars, uses_height, h_over_c = self.resolver.resolve(
+            self.lattice, self.strips, condition, ground, speed=strip_speed, preserve_missing_cm=True,
+        )
         fallback = [note for note in (self.resolver.fallback_note(self.lattice, self.strips),
                                       self.resolver.steep_note()) if note is not None]
-        slope, zero, moment = self.slope, self.zero, self.moment
-        curves = self.curves
-        if np.any(uses_height):
-            slope, zero, moment, curves = _panel_section_lines(
-                self.geometry.mesh, self.maps, self.lattice, self.strips, ground, uses_height, curves=True,
-            )
+        slope, zero, moment, curves = self._section_curves(ground, uses_height)
         # Every strip has the flapped cut section as its converged and
         # same-mesh reference: the flap offset is zero (see prepare).
         offset = np.zeros_like(slope)
         references = self.references(ground, uses_height, curves)
+        # Cp stays on q_inf. Strip Cl uses the local onset dynamic pressure,
+        # as in the public panel strip result and the lattice coupling.
+        residual_area = self.area if strip_speed is None else self.area * (strip_speed / speed)**2
+        if surface is not None:
+            dv_target = surface.prepare(velocity0, owners, tangential, edge, weights, residual_area, onset_sq)
+        else:
+            dv = np.negative(grad_response, out=grad_response)
+            dv[np.arange(len(owners)), :, owners] += tangential
+            if edge is not None:
+                dv_target = dv[edge.target[:len(up)]]
+
+        device_options = {} if surface is None else {"surface": surface}
 
         def evaluate(x):
-            return _panel_residual(x, velocity0, dv, speed, self.incidence, weights, self.area,
+            return _panel_residual(x, velocity0, dv, speed, self.incidence, weights, residual_area,
                                    zero, slope, polars, offset, up, lo, solver.kutta == "pressure",
-                                   onset_sq, curves, references)
+                                   onset_sq, curves, references, **device_options)
 
         def newton(start, budget=None):
             x = start.copy()
@@ -2085,9 +3437,18 @@ class _PanelCoupling:
                 if hist[-1] < target_tol:
                     break
                 accepted = False
+                rhs = state["r"]
+                if edge is not None:
+                    # Both Newton matrices have the same pressure rows.
+                    # Keep the actual Cp jump for the search and stopping test.
+                    jump, rows = edge.outflow_step(
+                        state["velocity"], dv_target, speed, state["jump"], state["jac"][ns:],
+                    )
+                    rhs = np.concatenate([rhs[:ns], jump])
+                    state["jac"][ns:] = state["dc"][ns:] = rows
                 for matrix in (state["jac"], state["dc"]):
                     try:
-                        step = self.relaxation * np.linalg.solve(matrix, -state["r"])
+                        step = self.relaxation * np.linalg.solve(matrix, -rhs)
                     except np.linalg.LinAlgError:
                         continue
                     if not np.all(np.isfinite(step)):
@@ -2113,15 +3474,27 @@ class _PanelCoupling:
             return state
 
         def panel_result(state):
-            mu = mu0 + response @ state["x"]
-            muf = mu_full0 + response_full @ state["x"]
+            if surface is None:
+                mu = mu0 + response @ state["x"]
+                muf = mu_full0 + response_full @ state["x"]
+            else:
+                mu, muf = surface.doublets(state["x"])
             force = integrate_forces_and_moments(
                 state["cp"], solver._full_geom.area, normal, solver._moment_points,
                 condition, solver.S_ref, solver.b_ref, solver.c_ref, solver.ref_point,
             )
             wake = muf[cfg.full_wake.wake_up] - muf[cfg.full_wake.wake_lo]
-            if solver.kutta == "pressure":
+            diagnostics = {}
+            if pairs is not None:
                 wake += expand(state["x"][ns:])
+                panel_cp = state["cp"]
+                if edge is not None:
+                    # Keep the incidence change and the original kinematic
+                    # term when measuring the ordinary panel-gradient jump.
+                    plain = surface_gradient(solver._grad_op, muf)
+                    plain -= tangential * state["x"][owners, None]
+                    _, panel_cp = compute_surface_velocity_and_cp(onset, normal, plain, speed, rated)
+                diagnostics = _pressure_diagnostics(pairs, panel_cp, state["velocity"])
             sigma = solver._unit_sigma @ coeffs + source_rate * state["x"][:ns][self.owner]
             # Trefftz drag, yawing moment (stability axes) and side force (wind
             # axes) of the coupled wake, with the rules of the inviscid solve.
@@ -2135,15 +3508,18 @@ class _PanelCoupling:
                 kutta_iters=state.get("primary_iterations", len(state["hist"]) - 1),
                 kutta_residual=float(np.max(np.abs(state["jump"]))), kutta_converged=state["converged"],
                 mu_w=wake[:len(cfg.wake.wake_up)],
+                **diagnostics,
             )
 
         def branch_seed(state, sign):
             seed = state["x"].copy()
             for j, polar in enumerate(polars):
-                maximum = _alpha_cl_max(polar)
-                if maximum is not None:
-                    shift = maximum + sign * np.radians(STALL_START_MARGIN_DEG) - state["alpha_v"][j]
-                    seed[j] += max(0, shift) if sign == 1 else min(0, shift)
+                negative = state["alpha_v"][j] < 0.0
+                extremum = _alpha_cl_extremum(polar, negative=negative)
+                direction = -sign if negative else sign
+                if extremum is not None:
+                    shift = extremum + direction * np.radians(STALL_START_MARGIN_DEG) - state["alpha_v"][j]
+                    seed[j] += max(0, shift) if direction == 1 else min(0, shift)
             return seed
 
         start = np.zeros(response.shape[1])
@@ -2153,6 +3529,9 @@ class _PanelCoupling:
         if self.previous is not None:
             start[:ns] = self.previous
         primary = newton(start)
+        if self.resolver.extend(polars, primary["alpha_v"]):
+            primary = newton(start)
+        extended = list(self.resolver.last_extended)
         # A sharp polar turnover can stop a mixed attached/stalled start
         # at a local residual minimum. Reuse the V1 branch seeds within
         # the remaining primary iteration budget. Failed attempts are
@@ -2175,6 +3554,10 @@ class _PanelCoupling:
         primary["recovery_residual_histories"] = recovery_histories
         primary["primary_iterations"] = used
         primary["factorized"] = factorized
+        if pairs is not None:
+            residual = float(np.max(np.abs(primary["jump"])))
+            if not residual < 1e-8:
+                return solver._pressure_refusal(condition, used, residual)
         primary["panel"] = panel_result(primary)
         branches = []
         branch_runs = 0
@@ -2192,21 +3575,125 @@ class _PanelCoupling:
                         if all(abs(other["panel"].CL - s["panel"].CL) > BRANCH_CL_DIFFERENCE
                                for s in [primary, *branches]):
                             branches.append(other)
-        gap_note = self.resolver.gap_note(primary["alpha_v"])
-        if gap_note is not None:
-            fallback = [*fallback, gap_note]
-        if np.any(primary["curve_outside"]):
-            fallback = [*fallback, _ground_curve_note(int(np.sum(primary["curve_outside"])), ns)]
         self.states[id(condition)] = (primary, branches, polars, offset, h_over_c, branch_runs, fallback)
         for state in [primary, *branches]:
+            state["gap_note"] = self.resolver.gap_note(state["alpha_v"])
+            state["gap"] = self.resolver.gap_flags(state["alpha_v"])
+            state["extended"] = extended
             state.pop("jac")
             state.pop("dc")
         return primary["panel"]
 
-    def finish_result(self, result, solver, geometry, aircraft):
-        """Add polar drag, the lumped moment correction, and branch reports."""
-        from ventorum.solvers.panel3d import _spanwise_results_batch
+    def _finish_moment_only(self, result, solver, aircraft):
+        """Add the section couple at the inviscid effective angle [rad].
 
+        Adapt Düssler and Palacios (2024, Eqs. 11, 12 and 15) to a
+        thick wing. Invert the same-mesh lift curve in place of the
+        thin-airfoil line. Their Eq. 15 adds the full polar moment.
+        Here, subtract the 2D inviscid moment already in the pressure
+        loads, as in the one-variable panel correction. This
+        subtraction is a Ventorum step. No improvement against
+        reference data is shown yet.
+        """
+        from ventorum.solvers.panel3d import _ground_of, _section_moment
+
+        condition = result.condition
+        ground = _ground_of(condition, None, solver.ref_point)
+        speed = None
+        q_ratio = 1.0
+        if has_rates(condition):
+            onset = solver._condition_velocity(condition, self.lattice.qc_mid)
+            speeds = np.linalg.norm(onset, axis=1)
+            speed = speeds[self.strips]
+            q_ratio = (speeds / condition.V_inf)**2
+        polars, uses_height, heights = self.resolver.resolve(
+            self.lattice, self.strips, condition, ground, speed=speed, preserve_missing_cm=True,
+        )
+        slope, zero, moment, curves = self._section_curves(ground, uses_height)
+        cl = np.concatenate([sw.Cl for sw in result.spanwise])
+        alpha = zero + cl[self.strips] / slope
+        outside_curve = np.zeros(len(alpha), dtype=bool)
+        for i, curve in enumerate(curves):
+            alpha[i], _, outside_curve[i] = curve.invert(cl[self.strips[i]], alpha[i], slope[i])
+
+        self.resolver.extend(polars, alpha)
+        gap = self.resolver.gap_flags(alpha)
+        m = np.array([float(section_cl_slope(p, a)) if not g else np.nan
+                      for p, a, g in zip(polars, alpha, gap)])
+        stalled, outside = _strip_stall_state(polars, alpha, m)
+        missing = np.array([isinstance(p, TabulatedAirfoil) and p.Cm_data is None for p in polars])
+        flags = _strip_flag_names(stalled, outside)
+        flags = np.where(gap, "polar gap", flags)
+        flags = np.where(missing, "missing Cm", flags)
+        flags = np.where(outside_curve, "outside attached section curve", flags)
+        if result.details["panel_result"].reverse_flow_strips:
+            flags[:] = "reverse flow at trailing edge"
+        applied = flags == FLAG_ATTACHED
+        inv = np.array([_section_moment(coeff, a) for coeff, a in zip(moment, alpha)])
+        increment = np.zeros_like(inv)
+        for i in np.flatnonzero(applied):
+            increment[i] = float(section_cm(polars[i], alpha[i])) - inv[i]
+
+        area = self.full(self.area)
+        delta_cm = self.full(increment)
+        pressure_cm = np.concatenate([sw.Cm_section for sw in result.spanwise])
+        effective = self.full(alpha)
+        for surf, sw in zip(self.lattice.surfaces, result.spanwise):
+            sw.Cm_section = sw.Cm_section + delta_cm[surf.strips]
+            geometric = sw.alpha_i + sw.alpha_eff
+            sw.alpha_eff = effective[surf.strips]
+            sw.alpha_i = geometric - sw.alpha_eff
+        axes = _strip_span_axes(self.lattice, np.arange(len(cl)))
+        # Cm_section uses the chord at the reporting station. On a curved
+        # planform this can differ from the mean of the edge chords.
+        chord = np.concatenate([sw.chord for sw in result.spanwise])
+        couple = np.sum((area * chord * delta_cm * q_ratio)[:, None] * axes, axis=0)
+        result.totals.Cl -= couple[0] / (aircraft.S_ref * aircraft.b_ref)
+        result.totals.Cm += couple[1] / (aircraft.S_ref * aircraft.c_ref)
+        result.totals.Cn -= couple[2] / (aircraft.S_ref * aircraft.b_ref)
+
+        held = self.full(outside)
+        gaps = self.full(gap) & ~held
+        result.solver_type = "viscous_panel3d"
+        result.details.update(
+            decambering="moment_only", delta=np.zeros_like(cl), alpha_eff=effective,
+            lift_slope_section=self.full(slope), alpha0_section=self.full(zero),
+            cl_inviscid=cl, strip_area=area, strip_h_over_c=self.full(heights),
+            cm_section_inviscid=self.full(inv), cm_section_pressure=pressure_cm,
+            delta_cm=delta_cm, moment_applied=self.full(applied), strip_flags=list(self.full(flags)),
+            outside_table_strips=held, polar_gap_strips=gaps, post_stall_strips=self.full(stalled),
+            post_stall=bool(np.any(stalled)), polar_extended=self.resolver.last_extended,
+            polar_coverage=strip_coverage(self.width, result.spanwise, held, gaps),
+            factorization_count=solver.factorization_count,
+        )
+        # Retain the inviscid trust assessment for the unchanged forces.
+        result.totals.trust.warnings.append(
+            "Moment-only correction. The pressure loads are inviscid. "
+            "The trust score does not assess the polar moment. Profile drag is absent."
+        )
+        notes = [self.resolver.fallback_note(self.lattice, self.strips), self.resolver.steep_note()]
+        if not np.all(applied):
+            reasons = ", ".join(np.unique(flags[~applied]))
+            notes.append(f"Kept the pressure moment on {np.count_nonzero(~self.full(applied))} "
+                         f"of {len(cl)} strips ({reasons}).")
+        for note in notes:
+            if note:
+                result.details["notes"].append(note)
+                result.totals.trust.warnings.append(note)
+
+    def finish_result(self, result, solver, geometry, aircraft, main_n_span, h_min_over_c, te_clearance):
+        """Add polar drag, the lumped moment correction, and branch reports."""
+        from ventorum.solvers.panel3d import _max_onset_speed, _spanwise_results_batch
+
+        if result.details["panel_result"].kutta_error:
+            result.solver_type = "viscous_panel3d"
+            # A refused pressure solve has no strip solution.
+            result.details.update(polar_coverage=None, outside_table_strips=None, polar_gap_strips=None,
+                                  polar_extended=None)
+            return
+        if self.moment_only:
+            self._finish_moment_only(result, solver, aircraft)
+            return
         primary, branches, polars, offset, heights, branch_runs, fallback = self.states[id(result.condition)]
         for note in fallback:
             if note not in result.details["notes"]:
@@ -2214,13 +3701,24 @@ class _PanelCoupling:
         area = self.full(self.area)
         chord = self.lattice.chord
         axis = np.cross(self.lattice.normal, self.lattice.chord_dir)
+        q_ratio = np.ones_like(chord)
+        profile_direction = freestream_direction(result.condition.alpha, result.condition.beta)
+        if has_rates(result.condition):
+            onset = solver._condition_velocity(result.condition, self.lattice.qc_mid)
+            speed = np.linalg.norm(onset, axis=1)
+            q_ratio = (speed / result.condition.V_inf)**2
+            profile_direction = onset / speed[:, None]
 
         def finish(res, state):
             slope, zero = state["section_slope"], state["section_zero"]
             alpha_e = state["alpha_e"]
             co, si = np.cos(alpha_e), np.sin(alpha_e)
             cm_inv = np.sum(state["section_moment"] * np.column_stack([np.ones_like(co), co**2, co * si, si**2]), axis=1)
-            cm_visc = np.array([float(section_cm(p, a)) for p, a in zip(polars, state["alpha_v"])])
+            # Without a measured moment, keep the full pressure moment.
+            cm_visc = np.array([
+                inv if isinstance(p, TabulatedAirfoil) and p.Cm_data is None else float(section_cm(p, a))
+                for p, a, inv in zip(polars, state["alpha_v"], cm_inv)
+            ])
             cd = np.array([float(section_cd(p, a)) for p, a in zip(polars, state["alpha_v"])])
             delta_cm = self.full(cm_visc - cm_inv)
             pressure_cm = np.concatenate([sw.Cm_section.copy() for sw in res.spanwise])
@@ -2228,14 +3726,36 @@ class _PanelCoupling:
             av = self.full(state["alpha_v"])
             for surf, sw in zip(self.lattice.surfaces, res.spanwise):
                 ids = surf.strips
-                sw.Cm_section = sw.Cm_section + delta_cm[ids] * axis[ids, 1]
+                # Cm_section is the moment about the strip span axis, so the
+                # section increment adds directly (also on fins and dihedral).
+                sw.Cm_section = sw.Cm_section + delta_cm[ids]
+                alpha_geo = sw.alpha_i + sw.alpha_eff
                 sw.alpha_eff = av[ids]
-                sw.alpha_i = res.condition.alpha - sw.alpha_eff
-            moment = np.sum((area * chord * delta_cm)[:, None] * axis, axis=0) / aircraft.S_ref
+                sw.alpha_i = alpha_geo - sw.alpha_eff
+                sw.Cd_profile = np.array(cd_full[ids], dtype=float)
+            moment = np.sum((area * chord * delta_cm * q_ratio)[:, None] * axis, axis=0) / aircraft.S_ref
+            # Profile drag at each strip quarter chord follows the free
+            # stream without rates, and the local onset with rates, as in
+            # the lattice loads (Katz and Plotkin 2001, chapter 12).
+            # Its moment r x F about the moment
+            # reference point is added in full. Units: m^2 per unit q,
+            # divided by S_ref below.
+            drag_dir = freestream_direction(res.condition.alpha, res.condition.beta)
+            profile_force = (area * cd_full * q_ratio)[:, None] * profile_direction
+            arm = self.lattice.qc_mid - np.asarray(solver.ref_point, dtype=float)[None, :]
+            moment = moment + np.sum(np.cross(arm, profile_force), axis=0) / aircraft.S_ref
             res.totals.Cl -= moment[0] / aircraft.b_ref
             res.totals.Cm += moment[1] / aircraft.c_ref
             res.totals.Cn -= moment[2] / aircraft.b_ref
-            res.totals.CDp = float(area @ cd_full / aircraft.S_ref)
+            res.totals.CDp = (float(area @ cd_full / aircraft.S_ref) if not has_rates(res.condition)
+                              else float(np.sum(profile_force @ drag_dir) / aircraft.S_ref))
+            if has_rates(res.condition):
+                # A drag force along the local onset can also have lift
+                # and side-force components in the aircraft wind axes.
+                lift_axis = np.array([-np.sin(res.condition.alpha), 0.0, np.cos(res.condition.alpha)])
+                side_axis = np.cross(lift_axis, drag_dir)
+                res.totals.CL += float(np.sum(profile_force @ lift_axis) / aircraft.S_ref)
+                res.totals.CY += float(np.sum(profile_force @ side_axis) / aircraft.S_ref)
             res.totals.CD_total = res.totals.CDi + res.totals.CDp
             res.totals.e = (res.totals.CL**2 / (np.pi * res.totals.AR * res.totals.CDi)
                             if res.totals.CDi > 1e-12 else float("nan"))
@@ -2244,6 +3764,15 @@ class _PanelCoupling:
             res.iterations = state.get("primary_iterations", len(state["hist"]) - 1)
             res.residual_history = state["hist"].copy()
             stall_post, stall_outside = _strip_stall_state(polars, state["alpha_v"], state["m"])
+            held = self.full(stall_outside)
+            gap = self.full(state["gap"]) & ~held
+            coverage = strip_coverage(self.width, res.spanwise, held, gap)
+            if np.any(held | gap):
+                res.details["notes"].append(polar_coverage_note(coverage))
+            if state["gap_note"] is not None:
+                res.details["notes"].append(state["gap_note"])
+            if state["extended"]:
+                res.details["notes"].append(extension_note(state["extended"]))
             res.details.update(
                 delta=self.full(state["x"][:len(self.maps)]), alpha_eff=av,
                 alpha0_section=self.full(zero), lift_slope_section=self.full(slope),
@@ -2256,7 +3785,8 @@ class _PanelCoupling:
                 cm_section_inviscid=self.full(cm_inv), cm_section_pressure=pressure_cm,
                 trailing_edge_pressure_jump=state["jump"].copy(),
                 post_stall=bool(np.any(stall_post)), post_stall_strips=self.full(stall_post),
-                outside_table_strips=self.full(stall_outside),
+                outside_table_strips=held, polar_gap_strips=gap, polar_coverage=coverage,
+                polar_extended=state["extended"],
                 strip_flags=list(self.full(_strip_flag_names(stall_post, stall_outside))),
                 non_unique=bool(branches), branch_search_runs=branch_runs,
                 recovery_runs=state.get("recovery_runs", 0),
@@ -2266,23 +3796,34 @@ class _PanelCoupling:
                 solve_rhs_count=solver._viscous_rhs_count,
                 viscous_iterations=res.iterations, viscous_residual_history=res.residual_history.copy(),
             )
+            outside = np.count_nonzero(state["curve_outside"])
+            if outside:
+                res.details["notes"].append(_ground_curve_note(outside, len(self.maps)))
             if not res.converged:
                 res.details["notes"].append(_not_converged_note(state, self.max_iter, self.tol))
             if branches:
                 res.details["notes"].append("Non-unique post-stall solution; see details['branches'].")
             limits = polar_limits(list(self.full(np.asarray(polars, dtype=object))))
+            stats = polar_stats(limits, self.full(state["cl"]), av)
+            if stats is not None:
+                stats["coverage"] = coverage
             res.totals.trust = evaluate_aerodynamic_trust(
-                AR=res.totals.AR, condition=res.condition, spanwise_list=res.spanwise,
+                AR=self.lattice.geom_cache["main_aspect_ratio"], condition=res.condition, spanwise_list=res.spanwise,
                 CL=res.totals.CL, CDi=res.totals.CDi, CD_total=res.totals.CD_total,
-                converged=res.converged, n_panels=len(self.maps), solver_type="panel3d",
+                converged=res.converged, n_panels=main_n_span,
+                solver_type=res.solver_type,
                 n_chord=res.details["panel"]["n_chord"], mesh_stats=geometry.mesh_stats,
-                h_over_c=None if res.details["h_min"] is None else res.details["h_min"] / aircraft.c_ref,
+                h_over_c=h_min_over_c,
+                te_clearance=te_clearance,
                 notes=res.details["notes"], CD_nearfield=res.totals.CDi_nearfield,
-                polar=None if limits is None else polar_stats(limits, self.full(state["cl"]), av),
+                polar=stats,
+                float32_residuals=res.details["dispatch"]["float64_relative_residuals"],
                 post_stall_branch=bool(branches), n_span=self.n_span,
+                reverse_flow_strips=res.details["panel_result"].reverse_flow_strips,
                 # Near-field and far-field side force, as in the lattice coupling
                 # (no near-field Cn in stability axes there either).
                 CY=res.totals.CY, CY_farfield=res.totals.CY_farfield, Cn_trefftz=res.totals.Cn_trefftz,
+                local_speed_max=_max_onset_speed(res.condition, solver),
                 CDp=res.totals.CDp, Cl=res.totals.Cl, Cm=res.totals.Cm, Cn=res.totals.Cn,
             )
             return res
@@ -2297,16 +3838,18 @@ class _PanelCoupling:
             sw = _spanwise_results_batch(solver, [panel], [result.condition], geometry.strip_maps, geometry.geom_meta)[0]
             details = {**result.details, "panel_result": panel, "cp": panel.cp, "panel_cp": panel.cp,
                        "notes": list(result.details["notes"])}
+            if panel.trust_note:
+                notes = details["notes"]
+                notes[notes.index(primary["panel"].trust_note)] = panel.trust_note
             branch_results.append(finish(dataclasses.replace(result, totals=totals, spanwise=sw, details=details), branch))
         finish(result, primary)
         if branch_results:
             result.details["branches"] = [result, *branch_results]
 
 
-def _solve_panel_viscous(aircraft, conditions, settings, polars, max_iter, tol, relaxation):
-    """Dispatch the CPU panel coupling with one LU per configuration."""
+def _solve_panel_viscous(aircraft, conditions, settings, polars, max_iter, tol, relaxation, *, moment_only=False):
+    """Dispatch the panel coupling with one LU per configuration."""
     from ventorum import gpu
-    from ventorum.solvers.panel3d import _auto_cpu_backend
 
     if settings.panel_estimate_mesh_error:
         raise ValueError(
@@ -2314,18 +3857,17 @@ def _solve_panel_viscous(aircraft, conditions, settings, polars, max_iter, tol, 
             "run the mesh study inviscid"
         )
     backend = str(settings.panel_backend).lower()
-    if backend == "gpu" or gpu.get_device() == "gpu":
-        raise ValueError("Viscous panel coupling requires a CPU backend; GPU is not supported.")
+    if backend == "gpu" and not (gpu.available() and gpu.has_kernels("panel3d")):
+        raise ValueError("Select a CPU panel backend. The GPU panel pipeline is unavailable.")
     if settings.panel_ground_solver == "krylov":
         raise ValueError("Viscous panel coupling needs one direct LU per configuration; Krylov is not supported.")
-    if backend == "auto":
-        backend = _auto_cpu_backend()[0]
-    settings = dataclasses.replace(settings, panel_backend=backend)
+    # The moment-only option keeps the float32 limit of the inviscid panel solve.
+    floor = FLOAT32_RESIDUAL_WARNING if moment_only else REFINEMENT_FLOOR_PANEL
     single = isinstance(conditions, FlightCondition)
     conds = [conditions] if single else list(conditions)
     if not conds:
         return []
-    coupling = _PanelCoupling(polars, max_iter, tol, relaxation)
+    coupling = _PanelCoupling(polars, max_iter, tol, relaxation, moment_only=moment_only)
     solver = make_solver("panel3d")
     solver._viscous_coupling = coupling
     up = sorted((i for i, c in enumerate(conds) if c.alpha >= 0), key=lambda i: conds[i].alpha)
@@ -2334,5 +3876,7 @@ def _solve_panel_viscous(aircraft, conditions, settings, polars, max_iter, tol, 
     solved = solver.solve(aircraft, [conds[i] for i in order], settings)
     results = [None] * len(conds)
     for i, result in zip(order, solved):
+        for branch in result.details.get("branches", [result]):
+            _record_refinement(branch, branch.details["dispatch"].get("refinement_residual"), floor)
         results[i] = result
     return results[0] if single else results

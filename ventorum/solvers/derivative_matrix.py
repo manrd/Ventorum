@@ -156,6 +156,59 @@ def mesh_probe_conditions(
     return conds
 
 
+def _mesh_probe_cases(
+    ac: Aircraft,
+    condition: FlightCondition,
+    settings: SolverSettings,
+    groups: list[str],
+    ref_point: np.ndarray,
+    controls: list[str],
+    *,
+    fingerprint: Any = None,
+) -> list[tuple[Aircraft, FlightCondition]]:
+    """Return the geometries and conditions that set the common mesh.
+
+    Static and height steps use the base aircraft. Control steps use the
+    same central or one-sided deflection plan as ``control_derivatives``
+    with its default step of 1 deg. Rate steps use the base geometry and
+    condition. Out of ground effect, control deflections do not change the
+    automatic chordwise count.
+
+    Parameters
+    ----------
+    ac : Aircraft
+        Base geometry with its reference values computed.
+    condition : FlightCondition
+        Base flight condition.
+    settings : SolverSettings
+        Solver settings.
+    groups : list of str
+        Effective derivative groups.
+    ref_point : numpy.ndarray
+        Moment reference point [m], shape (3,).
+    controls : list of str
+        Names of the controls to differentiate.
+    fingerprint : object, optional
+        Lattice-cache fingerprint of the base surfaces.
+
+    Returns
+    -------
+    list of tuple
+        Aircraft and flight condition of each mesh probe, with the base first.
+    """
+    from ventorum.solvers.control_derivatives import _deflections, _difference_plan, _shifted
+
+    cases = [(ac, fc) for fc in mesh_probe_conditions(
+        ac, condition, settings, groups, ref_point, fingerprint=fingerprint)]
+    if condition.h is not None and "control" in groups:
+        step_deg = 1.0
+        step = math.radians(step_deg)
+        for name in controls:
+            _, shifts = _difference_plan(_deflections(ac, name), step, step_deg, name)
+            cases.extend((_shifted(ac, name, shift), condition) for shift in shifts)
+    return cases
+
+
 def _json_float(value: float | None) -> float | None:
     """Return ``float(value)``, or None when the value is None or not finite."""
     if value is None:
@@ -196,7 +249,7 @@ class DerivativeMatrixResult:
     axes : str
         Moment axis system: ``"body"``, ``"stability"`` or ``"wind"``.
     drag_basis : str
-        ``"CD_total"`` if sections have profile drag, else ``"CDi"``.
+        ``"CD_total"`` if any group uses total drag, else ``"CDi"``.
     b_ref : float
         Reference span [m].
     c_ref : float
@@ -304,7 +357,7 @@ class DerivativeMatrixAllDict(dict):
     methods : tuple of str
         Finite-difference scheme and step per column.
     drag_basis : str
-        ``"CD_total"`` if sections have profile drag, else ``"CDi"``.
+        ``"CD_total"`` if any group uses total drag, else ``"CDi"``.
     b_ref : float
         Reference span [m].
     c_ref : float
@@ -463,6 +516,11 @@ def derivative_matrix(
     canonical = resolve_solver_type(settings.solver_type)
     if canonical == "fourier":
         raise ValueError("The Fourier solver has no derivative matrix. Use solver_type 'vlm', 'linear' or 'nonlinear'.")
+    if canonical not in ("vlm", "linear", "nonlinear"):
+        raise ValueError(
+            f"derivative_matrix supports solver_type 'vlm', 'linear' or 'nonlinear', got {settings.solver_type!r}. "
+            "For the 3D panel method, run analyze at the stepped conditions and take the differences."
+        )
 
     if axes not in _VALID_AXES:
         raise ValueError(f"'axes' must be one of {list(_VALID_AXES)}, got {axes!r}.")
@@ -492,8 +550,11 @@ def derivative_matrix(
     # Cost rule: resolve n_chord once so that all groups share the exact same mesh.
     if settings.n_chord is None and solver.collocation == "vlm":
         settings = settings.clone()
-        conds_probe = mesh_probe_conditions(ac, condition, settings, effective_groups, rp, fingerprint=fp)
-        settings.n_chord = max(solver.resolve_n_chord(ac, settings, c, None, rp, fingerprint=fp) for c in conds_probe)
+        cases_probe = _mesh_probe_cases(ac, condition, settings, effective_groups, rp, ctrl_names, fingerprint=fp)
+        settings.n_chord = max(
+            solver.resolve_n_chord(a, settings, c, None, rp, fingerprint=fp if a is ac else None)
+            for a, c in cases_probe
+        )
 
     # Solve the constituent groups in body axes
     body_columns: list[np.ndarray] = []
@@ -505,7 +566,7 @@ def derivative_matrix(
     devices: set[str] = set()
     precisions: set[str] = set()
     base_result: SolverResult | None = None
-    drag_basis = "CDi"
+    drag_bases: set[str] = set()
     stepped: list[tuple[str, dict[str, Any] | None]] = []
 
     # 1. Static and height groups. Without the height group, the static
@@ -525,7 +586,7 @@ def derivative_matrix(
         precisions.add(h_res.precision)
         stepped.append(("height", h_res.stepped_trust_min))
         base_result = h_res.base
-        drag_basis = h_res.drag_basis
+        drag_bases.add(h_res.drag_basis)
         notes.extend(h_res.notes)
         diagnostics["irodov_margin"] = h_res.irodov.get("margin")
         diagnostics["irodov"] = dict(h_res.irodov)
@@ -568,7 +629,7 @@ def derivative_matrix(
             precisions.add(s_res.precision)
             stepped.append(("static", s_res.stepped_trust_min))
             base_result = s_res.base
-            drag_basis = s_res.drag_basis
+            drag_bases.add(s_res.drag_basis)
             notes.extend(s_res.notes)
             diagnostics["static_margin"] = s_res.static_margin
             diagnostics["neutral_point_x"] = s_res.neutral_point_x
@@ -586,13 +647,15 @@ def derivative_matrix(
 
     # 2. Control group
     if "control" in effective_groups and ctrl_names:
-        c_res = control_derivatives(ac, condition, settings, controls=ctrl_names, axes="body", hinge_alpha=False)
+        # Keep the original VLM base arithmetic, also with shared wake directions.
+        c_res = control_derivatives(ac, condition, settings, controls=ctrl_names, axes="body", hinge_alpha=False,
+                                    _base=base_result if canonical != "vlm" else None)
         devices.add(c_res.device)
         precisions.add(c_res.precision)
         stepped.append(("control", c_res.stepped_trust_min))
         if base_result is None:
             base_result = c_res.base
-        drag_basis = c_res.drag_basis
+        drag_bases.add(c_res.drag_basis)
         notes.extend(c_res.notes)
 
         ctrl_diags: dict[str, Any] = {}
@@ -627,13 +690,13 @@ def derivative_matrix(
 
     # 3. Rate group
     if "rate" in effective_groups:
-        r_res = rate_derivatives(ac, condition, settings, axes="body")
+        r_res = rate_derivatives(ac, condition, settings, axes="body", _base=base_result)
         devices.add(r_res.device)
         precisions.add(r_res.precision)
         stepped.append(("rate", r_res.stepped_trust_min))
         if base_result is None:
             base_result = r_res.base
-        drag_basis = r_res.drag_basis
+        drag_bases.add(r_res.drag_basis)
         notes.extend(r_res.notes)
 
         for j, rate_name in enumerate(("p_hat", "q_hat", "r_hat")):
@@ -648,6 +711,7 @@ def derivative_matrix(
     else:
         matrix_body = np.empty((6, 0), dtype=float)
 
+    drag_basis = "CD_total" if "CD_total" in drag_bases else "CDi"
     stepped_min = _lowest_stepped_trust(stepped)
     dev_str = devices.pop() if len(devices) == 1 else "mixed"
     prec_str = precisions.pop() if len(precisions) == 1 else "mixed"

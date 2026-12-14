@@ -99,8 +99,8 @@ def rotation_matrix(
 def _transformed_cache(lattice: VortexLattice, points, directions) -> dict:
     """Return the cache entries of a lattice that a rigid transform keeps.
 
-    The entries are those of chordwise flaps and of mean-line (camber)
-    lattices.
+    A rigid transform keeps the main-wing aspect ratio. It also keeps
+    the data of chordwise flaps and of mean-line (camber) lattices.
 
     The hinge endpoints of the flap strips move with the lattice. The
     leg-force rules of such a lattice come from the lattice before the
@@ -126,7 +126,7 @@ def _transformed_cache(lattice: VortexLattice, points, directions) -> dict:
     frames = _transformed_camber_frames(lattice.geom_cache.get("camber_frames"), points, directions)
     if frames is not None:
         cache["camber_frames"] = frames
-    for key in ("mean_surfaces", "leg_mid_frac", "leg_mid_end"):
+    for key in ("main_aspect_ratio", "mean_surfaces", "leg_mid_frac", "leg_mid_end"):
         if key in lattice.geom_cache:
             cache[key] = lattice.geom_cache[key]
     return cache
@@ -360,4 +360,5 @@ def transform_lattice(
             getattr(lattice, "camber_frames", None), _transform_points, _transform_directions),
         control_edge_step=(None if getattr(lattice, "control_edge_step", None) is None
                            else lattice.control_edge_step.copy()),
+        fixed_control_points=lattice.fixed_control_points,
     )

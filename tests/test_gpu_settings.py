@@ -21,6 +21,33 @@ from ventorum import gpu
 from ventorum.hardware import profile as profile_mod
 
 
+@pytest.mark.parametrize("package", ["torch", "warp"])
+def test_unavailable_reason_omits_import_paths(monkeypatch, package):
+    import builtins
+    import importlib.util
+    from types import SimpleNamespace
+
+    original = builtins.__import__
+
+    def broken_import(name, *args, **kwargs):
+        if name == package:
+            raise ImportError("Missing library in /private/lib or C:\\private\\lib")
+        if name == "torch":
+            return SimpleNamespace(version=SimpleNamespace(hip=None))
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(gpu, "_status", None if package == "torch" else (True, None))
+    monkeypatch.setattr(gpu, "_warp_status", None)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(builtins, "__import__", broken_import)
+    if package == "torch":
+        reason = gpu.unavailable_reason()
+    else:
+        reason = gpu._check_warp()[1]
+    assert "ImportError" in reason
+    assert "private" not in reason and "Missing library" not in reason
+
+
 def _good_model(n=(100, 1000)):
     return {"n": list(n),
             "cpu": {"k": [1, 33], "t": [[1e-3, 3e-2], [1e-2, 3e-1]]},
@@ -56,6 +83,50 @@ def test_valid_cost_model_is_used(profile_settings):
         warnings.simplefilter("always")
         assert gpu.cost_model("vlm") == _good_model()
     assert not _runtime_warnings(record)
+
+
+@pytest.mark.parametrize("family", ["vlm", "panel3d"])
+def test_cost_model_warns_once_for_another_gpu(profile_settings, monkeypatch, family):
+    import torch
+
+    model = _good_model()
+    if family == "panel3d":
+        model = {"n": [100], "cpu": [0.01], "gpu": [0.02], "winner": ["cpu"], "crossover_panels": None}
+    settings = {"name": f"Previous GPU ({family})", "model": {"vlm": {"float32": model}}, "panel3d": {"float32": model}}
+    profile_settings["gpu"] = settings
+    monkeypatch.setattr(gpu, "available", lambda: True)
+    queries = []
+
+    def name(index):
+        queries.append(index)
+        return "Current GPU"
+
+    monkeypatch.setattr(torch.cuda, "get_device_name", name)
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        assert gpu.cost_model(family) is model
+        assert gpu.cost_model(family) is model
+    msgs = _runtime_warnings(record)
+    assert len(msgs) == 1 and "Previous GPU" in msgs[0] and "Current GPU" in msgs[0]
+    assert "ventorum-tune" in msgs[0]
+    assert queries == [0]
+
+
+def test_forced_gpu_warns_once_at_first_solve(profile_settings, monkeypatch):
+    monkeypatch.setenv("VENTORUM_DEVICE", "gpu")
+    monkeypatch.setattr(gpu, "_device", gpu._env("VENTORUM_DEVICE", gpu.DEVICES, "auto"))
+    monkeypatch.setattr(gpu, "_status", (False, "No test GPU."))
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        assert not gpu.available() and not gpu.info()["available"]
+        assert not _runtime_warnings(record)
+        use, reason = gpu.use_gpu(1.0, return_reason=True)
+        assert not use and "No test GPU." in reason
+        assert len(_runtime_warnings(record)) == 1
+        assert not gpu.use_gpu(2.0, "panel3d")
+    msgs = _runtime_warnings(record)
+    assert len(msgs) == 1
+    assert "VENTORUM_DEVICE=gpu" in msgs[0] and "No test GPU." in msgs[0] and "CPU" in msgs[0]
 
 
 @pytest.mark.parametrize("bad", [
@@ -137,3 +208,36 @@ def test_auto_precision_is_the_profile_precision(profile_settings, monkeypatch):
     monkeypatch.setattr(gpu, "_precision", "float32")
     profile_settings["gpu"] = {"precision": "float64"}
     assert gpu.get_precision() == "float32"
+
+
+def test_tuner_kernel_backend_step(monkeypatch):
+    """The tuner step of the GPU kernel backend: no GPU, no Warp, and the faster of two timed backends."""
+    from ventorum import gpu as gpu_mod
+    from ventorum.hardware import tuner
+
+    say = []
+    monkeypatch.setattr(gpu_mod, "available", lambda: False)
+    monkeypatch.setattr(gpu_mod, "unavailable_reason", lambda: "no GPU (test)")
+    assert tuner._measure_kernel_backend(True, say.append)[0] is None
+
+    monkeypatch.setattr(gpu_mod, "available", lambda: True)
+    monkeypatch.setattr(gpu_mod, "warp_available", lambda: False)
+    choice, meas = tuner._measure_kernel_backend(True, say.append)
+    assert choice == "torch" and "not measured" in meas["reason"]
+
+    # Both backends can run: the smaller sum of the times wins; Warp wins a tie.
+    times = {"warp": 1.0, "torch": 2.0}
+    state = {"kb": "auto", "dev": "cpu"}
+    monkeypatch.setattr(gpu_mod, "warp_available", lambda: True)
+    monkeypatch.setattr(gpu_mod, "get_device", lambda: state["dev"])
+    monkeypatch.setattr(gpu_mod, "set_device", lambda d: state.__setitem__("dev", d))
+    monkeypatch.setattr(gpu_mod, "get_kernel_backend", lambda: state["kb"])
+    monkeypatch.setattr(gpu_mod, "set_kernel_backend", lambda k: state.__setitem__("kb", k))
+    monkeypatch.setattr(tuner, "_time_warm", lambda fn, reps, warm=0.5: times[state["kb"]])
+    choice, meas = tuner._measure_kernel_backend(True, say.append)
+    assert choice == "warp" and set(meas["seconds"]) == {"warp", "torch"}
+    assert state == {"kb": "auto", "dev": "cpu"}
+    times = {"warp": 2.0, "torch": 1.0}
+    assert tuner._measure_kernel_backend(True, say.append)[0] == "torch"
+    times = {"warp": 1.02, "torch": 1.0}
+    assert tuner._measure_kernel_backend(True, say.append)[0] == "warp"

@@ -7,7 +7,8 @@ and the coupled viscous-inviscid Newton solver of
 :mod:`ventorum.panel2d.vii` call the same functions, so both solve the same
 equations with the same closures.
 
-Equations (incompressible, Drela and Giles 1987)::
+The incompressible equations follow M. Drela and M. B. Giles (1987).
+The shear-stress lag equation follows M. Drela (1989), eq. (23)::
 
     d(theta)/dxi + (2 + H) (theta/ue) due/dxi = Cf/2                      (momentum)
     theta dH*/dxi + H* (1 - H) (theta/ue) due/dxi = 2 CD - H* Cf/2        (kinetic energy)
@@ -37,7 +38,7 @@ from __future__ import annotations
 
 from ventorum.ibl2d import closure as cl
 from ventorum.ibl2d import transition as tr
-from ventorum.ibl2d.dual import Dual, constant, lift, where
+from ventorum.ibl2d.dual import Dual, constant, lift, variables, where
 
 __all__ = [
     "LAMINAR",
@@ -70,7 +71,7 @@ def _inv_log_mean(u1: Dual, u2: Dual) -> Dual:
     """Return ln(u2/u1) / (u2 - u1), the inverse logarithmic mean of u.
 
     The series ln(1 + x)/x = 1 - x/2 + x^2/3 - x^3/4 + x^4/5 is used for
-    |x| < 1e-3 with x = u2/u1 - 1.
+    ``abs(x) < 1e-3`` with ``x = u2/u1 - 1``.
     """
     xp = u1.xp
     a = u1.val
@@ -134,6 +135,7 @@ def laminar_terms(th: Dual, ds: Dual, nn: Dual, ue: Dual, re: float) -> dict:
 def turbulent_terms(th: Dual, ds: Dual, c: Dual, ue: Dual, re: float, wake: bool = False) -> dict:
     """Return the station terms of the turbulent or wake equations.
 
+    The lag term follows M. Drela (1989), eq. (23), with c = sqrt(Ctau).
     In the wake (``wake=True``) the skin friction is zero and the
     dissipation coefficient is doubled, because the wake has two shear
     layers (Drela and Giles 1987).
@@ -300,12 +302,11 @@ def _clip01(w: Dual) -> Dual:
 def transition_fraction(s1, dxi, re: float, ncrit, w_forced) -> Dual:
     """Return the fraction w of an interval at the transition point (not clipped).
 
-    For free transition N grows linearly from N1 by the increase of the
-    laminar N equation with the rate of station 1 (the whole interval grows
-    when Re_theta > Re_theta0 at station 1: the onset of amplification lies
-    upstream of the transition interval), so w = (ncrit - N1) / dN; w = 2
-    when N does not grow. For forced transition w is the given geometric
-    fraction; the smaller value applies.
+    In the direct march the laminar prediction gives the fraction before
+    the turbulent solve. It includes any onset inside the interval.
+    With only the upstream station, growth must already be active there.
+    The coupled residuals also supply the downstream speed to
+    :func:`_coupled_fraction` to test for onset inside the interval.
 
     Parameters
     ----------
@@ -315,22 +316,74 @@ def transition_fraction(s1, dxi, re: float, ncrit, w_forced) -> Dual:
         Interval length [m].
     re : float
         Reynolds number [-].
-    ncrit : array
-        Critical amplification exponent [-].
+    ncrit : array or None
+        Critical amplification exponent [-]. None selects the fraction
+        from the direct march.
     w_forced : array
-        Fraction of the forced transition point, or a value above 1.
+        Forced fraction, or a value above 1. For ncrit=None, the fraction
+        of the earlier of free and forced transition.
 
     Returns
     -------
     Dual
         The fraction w [-].
     """
+    return _coupled_fraction(s1, None, dxi, re, ncrit, w_forced)
+
+
+def _laminar_end_n(s1, u2, dx, re):
+    """Predict N2 [-] at the current downstream speed ratio u2 [-] over dx [m].
+
+    Eliminate the local laminar station from the Newton system. For its
+    residual F(y, x) = 0 with y = (theta2, delta_star2, N2), solve
+    F_y.T p = -e3. Then dN2/dx = p.T F_x. This is implicit differentiation
+    as in K. J. Fidkowski (2022), eq. (19). The global endpoint is turbulent.
+    """
+    from ventorum.ibl2d import march
+
+    xp = u2.xp
+    start = tuple(a.val for a in s1)
+    th, ds, nn, ok, _ = march.station_newton(LAMINAR, start, u2.val, dx, re, start[:3])
+    if not u2.der.shape[-1]:
+        return constant(nn, u2), ok
+    v = variables([*start, th, ds, nn, u2.val], xp=xp)
+    residual = interval_residuals(LAMINAR, tuple(v[:4]), tuple(v[4:]), dx, re)
+    jac = xp.stack([r.der for r in residual], -1)
+    zero = xp.zeros_like(nn)
+    rhs = xp.stack([zero, zero, xp.ones_like(nn)], -1)
+    p, regular = march._solve3(xp, jac[:, 4:7], rhs)
+    partials = (jac @ p[..., None])[..., 0]
+    return lift((nn, *(partials[:, j] for j in (0, 1, 2, 3, 7))), [*s1, u2]), ok & regular
+
+
+def _coupled_fraction(s1, u2, dxi, re, ncrit, w_forced, predict=True):
+    """Invert the discrete laminar amplification equation on the growing part.
+
+    M. Drela and M. B. Giles (1987), section IV, and M. Drela (1989)
+    couple the transition position to the boundary layer. With the
+    upstream rate of this discretization, count from N1 if growth has
+    started. Otherwise count back from the laminar prediction at u2.
+    """
     th1, ds1, n1, u1 = s1
+    if ncrit is None:
+        return constant(w_forced, th1)
     ta = laminar_terms(th1, ds1, n1, u1, re)
-    inc = where(ta["exc"].val > 0.0, dxi * ta["rtil"], constant(0.0, th1))
+    full = dxi * ta["rtil"]
+    inc = where(ta["exc"].val > 0.0, full, constant(0.0, th1))
     grows = inc.val > 0.0
     incs = where(grows, inc, constant(1.0, inc))
     w_free = where(grows, (ncrit - n1) / incs, constant(2.0, inc))
+    if u2 is not None:
+        # Even a full interval of growth must reach the threshold.
+        test = predict & (ta["exc"].val <= 0.0) & (full.val > 0.0) & (n1.val + full.val >= ncrit)
+        if bool(th1.xp.any(test)):
+            local_re = re[test] if getattr(re, "ndim", 0) else re
+            pred, ok = _laminar_end_n(tuple(a[test] for a in s1), u2[test], dxi[test], local_re)
+            nc = ncrit[test] if getattr(ncrit, "ndim", 0) else ncrit
+            w = 1.0 - (pred - nc) / full[test]
+            use = ok & (pred.val > n1.val[test])
+            w = where(use, w, w_free[test])
+            w_free.val[test], w_free.der[test] = w.val, w.der
     wf = constant(w_forced, w_free)
     return where(wf.val < w_free.val, wf, w_free)
 
@@ -363,7 +416,13 @@ def post_transition_residuals(s0, s1, s2, dxi0, dxi, re: float, ncrit, w_forced0
     tuple of Dual
         Momentum, kinetic-energy and lag residuals [-].
     """
-    wc = _clip01(transition_fraction(s0, dxi0, re, ncrit, w_forced0))
+    w = _coupled_fraction(s0, s1[3], dxi0, re, ncrit, w_forced0)
+    return _post_residuals(s1, s2, dxi, re, w)
+
+
+def _post_residuals(s1, s2, dxi, re, w):
+    """Weight the first turbulent interval with the transition fraction w [-]."""
+    wc = _clip01(w)
     t1 = turbulent_terms(*s1, re)
     t2 = turbulent_terms(*s2, re)
     return _pair(TURBULENT, t1, t2, s1, s2, dxi, wb=0.5 + 0.5 * wc)
@@ -374,15 +433,12 @@ def transition_residuals(s1, s2, dxi, re: float, ncrit, w_forced):
 
     Station 1 is laminar (third variable N), station 2 is turbulent (third
     variable sqrt(Ctau)). The transition point divides the interval at the
-    fraction w. For free transition, N grows linearly over the interval by
-    the increase of the laminar N equation (:func:`_amplification_increase`,
-    which uses the growth rate of station 1; the whole interval grows when
-    Re_theta > Re_theta0 at station 1), so w = (ncrit - N1) / dN;
-    the laminar state of station 2 does not enter, which keeps the coupled
-    Newton iteration stable when the transition point is close to station
-    2, and the transition point moves continuously between intervals. For
-    forced
-    transition, w is the given geometric fraction; the smaller value
+    fraction w. The direct march supplies w from its laminar prediction.
+    For coupled free transition, :func:`_coupled_fraction` uses the
+    growth rate of station 1 on the active part of the interval. When
+    growth starts inside it, the laminar prediction at the current
+    downstream speed gives the length of that part. For forced
+    transition, w is the given geometric fraction. The smaller value
     applies. w is clipped to [0, 1] (w = 0 when N1 already exceeds ncrit).
     The state at the transition point is the linear interpolation of theta,
     delta_star and ue. The laminar equations hold on the part before the
@@ -418,16 +474,22 @@ def transition_residuals(s1, s2, dxi, re: float, ncrit, w_forced):
         (Dual, not clipped; above 1 when N does not reach ncrit in the
         interval and the point is not forced).
     """
+    w = _coupled_fraction(s1, s2[3], dxi, re, ncrit, w_forced)
+    return _transition_parts(s1, s2, dxi, re, ncrit, w)
+
+
+def _transition_parts(s1, s2, dxi, re, ncrit, w):
+    """Add the laminar and turbulent residuals at fraction w [-]."""
     xp = s1[0].xp
     th1, ds1, n1, u1 = s1
     th2, ds2, c2, u2 = s2
-    w = transition_fraction(s1, dxi, re, ncrit, w_forced)
     wc = _clip01(w)
     tht = th1 + wc * (th2 - th1)
     dst = ds1 + wc * (ds2 - ds1)
     ut = u1 + wc * (u2 - u1)
     # Laminar part from station 1 to the transition point.
-    nt = constant(0.0, n1) + ncrit
+    # Only the first two residuals enter. Neither depends on N at transition.
+    nt = n1 if ncrit is None else constant(0.0, n1) + ncrit
     sa = (th1, ds1, n1, u1)
     sb = (tht, dst, nt, ut)
     ta = laminar_terms(*sa, re)
@@ -517,12 +579,10 @@ def trailing_edge_residuals(up, lo, wk, gap, re: float, up_turb, lo_turb):
     The wake starts with theta_w = theta_upper + theta_lower and
     delta_star_w = delta_star_upper + delta_star_lower + h, with h the
     trailing-edge gap normal to the bisector (Drela 1989). The initial
-    shear-stress coefficient of the wake is the theta-weighted mean of the
-    two sides; a side that is still laminar at the trailing edge enters
-    with TRANSITION_CTAU_FACTOR * Ctau_eq (it transitions at the edge).
-    The theta weighting is a code setting, not from a source: no source
-    for it is confirmed (docs/theory/panel2d_viscous.md: "to be checked
-    against the source").
+    shear-stress coefficient of the wake is the theta-weighted mean of
+    the two sides, as in M. Drela (1989), eq. (29). A side that is still
+    laminar at the trailing edge enters with
+    ``TRANSITION_CTAU_FACTOR * Ctau_eq`` (it transitions at the edge).
 
     Parameters
     ----------
@@ -558,7 +618,7 @@ def trailing_edge_residuals(up, lo, wk, gap, re: float, up_turb, lo_turb):
     cl_ = side_ctau(lo, lo_turb)
     thw, dsw, cw = wk
     th_sum = up[0] + lo[0]
-    # Theta-weighted mean of Ctau: a code setting, not from a source.
+    # Drela (1989), eq. (29), weights Ctau before the square root.
     cmix = ((up[0] * cu + lo[0] * cl_) / th_sum).sqrt()
     r1 = 1.0 - th_sum / thw
     r2 = 1.0 - (up[1] + lo[1] + gap) / dsw

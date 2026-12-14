@@ -10,14 +10,20 @@
 :func:`plan_parallel` decides how many workers to use and how many kernel
 threads each worker gets. It uses the tuned values of the machine profile
 (see :mod:`ventorum.hardware`) when one matches this machine, and the
-built-in defaults otherwise. The product of workers and threads per worker
-never exceeds the number of cores.
+built-in defaults otherwise. With ``n_jobs`` "auto", "max" or -1, the
+product of workers and threads per worker never exceeds the number of
+cores. An explicit integer ``n_jobs`` gives that many workers (at most one
+per task); up to the number of cores the same rule holds. A larger integer
+is the exception: each worker then gets one thread, and the product is
+larger than the number of cores.
 """
 
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import math
+import numbers
 import os
 import threading
 import warnings
@@ -27,6 +33,7 @@ from dataclasses import dataclass
 _controller = None
 _controller_lock = threading.Lock()
 _local = threading.local()
+_tuner_thread_limit: int | None = None
 # Keys of the profile warnings already given (one warning per key and process).
 _warned: set[str] = set()
 _warned_lock = threading.Lock()
@@ -71,12 +78,48 @@ def _profile_count(value, name: str) -> int | None:
     return int(number)
 
 
-def cpu_cores() -> int:
-    """Return the number of CPU cores that Ventorum may use."""
+def _affinity_count() -> int:
+    """Count the logical processors in the process mask, or use the system count."""
     try:
-        return max(1, len(os.sched_getaffinity(0)))
-    except AttributeError:  # not available on Windows and macOS
-        return max(1, os.cpu_count() or 1)
+        return len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        pass
+    try:
+        kernel = ctypes.windll.kernel32
+        process, system = ctypes.c_size_t(), ctypes.c_size_t()
+        handle = ctypes.c_void_p(kernel.GetCurrentProcess())
+        if kernel.GetProcessAffinityMask(handle, ctypes.byref(process), ctypes.byref(system)) and process.value:
+            return process.value.bit_count()
+    except (AttributeError, OSError):
+        pass
+    return os.cpu_count() or 1
+
+
+def cpu_cores() -> int:
+    """Return the CPU budget after affinity, the tuner cap and the Numba limit."""
+    cores = max(1, _affinity_count())
+    if _tuner_thread_limit is not None:
+        cores = min(cores, _tuner_thread_limit)
+    try:
+        limit = int(os.environ.get("NUMBA_NUM_THREADS", "0"))
+    except ValueError:
+        return cores
+    return min(cores, limit) if limit > 0 else cores
+
+
+@contextlib.contextmanager
+def _tuner_threads(limit: int):
+    """Limit the tuner and its workers without changing the Numba pool size."""
+    global _tuner_thread_limit
+    previous = _tuner_thread_limit
+    old = _set_kernel_threads(limit)
+    _tuner_thread_limit = limit
+    try:
+        yield
+    finally:
+        _tuner_thread_limit = previous
+        if old is not None:
+            _set_kernel_threads(old)
 
 
 def _blas_controller():
@@ -149,12 +192,12 @@ def _tuned_batch_threads(n_panels: int | None, family: str | None = None) -> int
 
     if family not in ("vlm", "linear", "nonlinear"):
         return None
-    try:
-        tuned = tuned_setting("batch_threads", family, size_class(n_panels), default=None)
-        value = int(tuned) if tuned is not None else 0
-    except (TypeError, ValueError):
+    cls = size_class(n_panels)
+    tuned = tuned_setting("batch_threads", family, cls, default=None)
+    if tuned is None:
         return None
-    if value < 1:
+    value = _profile_count(tuned, f"batch_threads.{family}.{cls}")
+    if value is None or value < 1:
         return None
     return max(1, min(value, cpu_cores()))
 
@@ -171,10 +214,24 @@ def single_case_threads(n_panels: int | None, batch: int = 1, family: str | None
         return int(_forced_single[0])
     if batch > 1:
         return _tuned_batch_threads(n_panels, family) or cpu_cores()
+    cores = cpu_cores()
+    return min(_tuned_single_threads(n_panels) or cores, cores)
+
+
+def _tuned_single_threads(n_panels: int | None) -> int | None:
+    """Return the valid tuned single-case thread count of the profile, or None.
+
+    A missing, malformed, zero or negative value gives None (with one
+    warning for a malformed value), so the caller uses its default.
+    """
     from ventorum.hardware.profile import size_class, tuned_setting
 
-    tuned = tuned_setting("single", size_class(n_panels), "threads")
-    return int(tuned) if tuned else cpu_cores()
+    cls = size_class(n_panels)
+    tuned = tuned_setting("single", cls, "threads")
+    if tuned is None:
+        return None
+    value = _profile_count(tuned, f"single.{cls}.threads")
+    return value if value is not None and value >= 1 else None
 
 
 _blas_lock = threading.Lock()
@@ -246,7 +303,14 @@ def solve_threads(n_panels: int | None = None, batch: int = 1, family: str | Non
     try:
         old_threads = None
         if get_kernel_backend() in ("numba", "cython") and getattr(_local, "worker_threads", None) is None:
-            old_threads = _set_kernel_threads(single_case_threads(n_panels, batch, family))
+            plan = getattr(_local, "plan", None)
+            if plan is not None and _forced_single[0] is None and batch == 1:
+                # A serial run_cases plan supplies a fallback for this solve.
+                tuned = _tuned_single_threads(n_panels)
+                threads = min(tuned, cpu_cores()) if tuned is not None else plan.threads_per_worker
+            else:
+                threads = single_case_threads(n_panels, batch, family)
+            old_threads = _set_kernel_threads(threads)
         try:
             # BLAS on one thread for every kernel backend: the dense solves of
             # Ventorum are small, and a multi-threaded OpenBLAS solve of 100 to
@@ -269,6 +333,135 @@ class ParallelPlan:
     source: str               # "user", "profile" or "default"
 
 
+def _panel2d_plan(n_tasks: int, workers: int | None = None) -> ParallelPlan:
+    """Select the measured split for independent viscous airfoil sequences.
+
+    The 2D solver uses dense CPU solves. A lattice plan does not predict
+    their cost. Keep the serial batch path until the full tuner measures
+    this workload. When fewer cases run, keep the measured thread count.
+
+    Parameters
+    ----------
+    n_tasks : int
+        Number of independent airfoil sequences.
+    workers : int or None
+        Requested worker count. With None, use the measured split if available.
+
+    Returns
+    -------
+    ParallelPlan
+        Worker count, kernel threads per worker and source of the plan.
+    """
+    from ventorum.hardware.profile import tuned_setting
+
+    if workers is not None:
+        plan = _plan_parallel(n_tasks, None, workers, "panel2d_batch")
+        # A table worker count alone has no measured row split.
+        return ParallelPlan(plan.workers, 1, "user") if plan.source == "user" else plan
+    inner = getattr(_local, "worker_threads", None)
+    if inner is not None:
+        return ParallelPlan(1, inner, "nested")
+    cores = cpu_cores()
+    default = ParallelPlan(1, cores, "default")
+    if n_tasks <= 1:
+        return default
+    entry = tuned_setting("panel2d_batch")
+    if not isinstance(entry, dict):
+        return default
+    w = _profile_count(entry.get("workers"), "panel2d_batch.workers")
+    t = _profile_count(entry.get("threads"), "panel2d_batch.threads")
+    if w is None or t is None:
+        return default
+    if w < 1 or t < 1:
+        _warn_once("panel2d_batch.counts", "The machine profile panel2d_batch counts must be positive. "
+                   "Ventorum uses the default.")
+        return default
+    w = min(w, cores, n_tasks)
+    return ParallelPlan(w, min(t, cores // w), "profile")
+
+
+_panel2d_lock = threading.Lock()
+
+
+@contextlib.contextmanager
+def _panel2d_lu():
+    """Keep torch CPU LU on one thread for bitwise agreement across case splits.
+
+    A multi-threaded LU can sum in a different order. An existing caller
+    can have its own OpenMP limit. Save and restore it on that same
+    thread, also when two callers finish in a different order.
+    """
+    try:
+        import torch
+    except ImportError:  # pragma: no cover - torch is a dependency
+        yield
+        return
+    with _panel2d_lock:
+        previous = torch.get_num_threads()
+        if previous != 1:
+            torch.set_num_threads(1)
+    try:
+        yield
+    finally:
+        if previous != 1:
+            with _panel2d_lock:
+                torch.set_num_threads(previous)
+
+
+def _panel2d_parallel_rows() -> bool:
+    """Return whether a viscous batch worker has several threads for independent rows."""
+    return getattr(_local, "panel2d_rows", False)
+
+
+def _run_panel2d_cases(func, items, plan: ParallelPlan) -> list:
+    """Run complete airfoil sequences in input order with one CPU thread policy.
+
+    Keep the LU thread limit for the life of the pool. Each worker
+    applies it to its local runtime. The measured thread count controls
+    independent rows of the Newton step.
+
+    Parameters
+    ----------
+    func : callable
+        Function that solves one sequence.
+    items : iterable
+        Independent sequence inputs.
+    plan : ParallelPlan
+        Worker and kernel thread counts for these sequences.
+
+    Returns
+    -------
+    list
+        One result from ``func`` per input, in input order.
+    """
+    if plan.source in ("nested", "default") or (plan.workers == 1 and plan.source == "user"):
+        return [func(item) for item in items]
+
+    import torch
+
+    def run(item):
+        with _panel2d_lock:
+            torch.init_num_threads()
+        _local.panel2d_rows = plan.threads_per_worker > 1
+        with _panel2d_lu():
+            return func(item)
+
+    with _panel2d_lu(), blas_single_thread():
+        if plan.workers > 1:
+            with case_executor(plan) as pool:
+                return list(pool.map(run, items))
+        old = _set_kernel_threads(plan.threads_per_worker)
+        _local.worker_threads = plan.threads_per_worker
+        _local.panel2d_rows = plan.threads_per_worker > 1
+        try:
+            return [func(item) for item in items]
+        finally:
+            _local.worker_threads = None
+            _local.panel2d_rows = False
+            if old is not None:
+                _set_kernel_threads(old)
+
+
 def _default_plan(n_tasks: int, n_panels: int | None, cores: int) -> tuple[int, int]:
     """Return the built-in plan (workers, threads per worker) for a machine with no profile.
 
@@ -288,7 +481,10 @@ def _default_plan(n_tasks: int, n_panels: int | None, cores: int) -> tuple[int, 
 
 
 def plan_parallel(n_tasks: int, n_panels: int | None = None, n_jobs: int | str | None = "auto") -> ParallelPlan:
-    """Return the parallel plan for *n_tasks* independent cases of about *n_panels* panels each.
+    """Return the plan for a sweep of *n_tasks* cases of about *n_panels* panels each.
+
+    A sweep can share a lattice and solve all angles as one batch.
+    :func:`run_cases` uses a separate plan for independent cases.
 
     Parameters
     ----------
@@ -299,12 +495,26 @@ def plan_parallel(n_tasks: int, n_panels: int | None = None, n_jobs: int | str |
     n_jobs : int, str or None
         ``"auto"`` (or None): the tuned plan of this machine, else the
         built-in default. A positive integer: that many workers. ``-1`` or
-        ``"max"``: one worker per core. ``1``: one case at a time. In every
-        case the kernel threads per worker are the cores divided by the
-        workers.
+        ``"max"``: one worker per core. ``1``: one case at a time. Explicit
+        and default plans divide the cores among the workers. A tuned plan
+        keeps its thread count unless the active worker count is reduced;
+        then the kernel threads per worker are the cores divided by the workers.
     """
+    return _plan_parallel(n_tasks, n_panels, n_jobs, "sweep")
+
+
+def _plan_parallel(n_tasks: int, n_panels: int | None, n_jobs: int | str | None, entry: str) -> ParallelPlan:
+    """Read the worker split for the requested workload and apply the process limits."""
     from ventorum.hardware.profile import size_class, tuned_setting
 
+    if n_jobs is not None:
+        if isinstance(n_jobs, str):
+            valid_jobs = n_jobs.lower() in ("auto", "max")
+        else:
+            valid_jobs = (not isinstance(n_jobs, bool) and isinstance(n_jobs, numbers.Integral)
+                          and (n_jobs == -1 or n_jobs >= 1))
+        if not valid_jobs:
+            raise ValueError(f"n_jobs={n_jobs!r} must be a positive integer, -1, 'auto' or 'max'.")
     cores = cpu_cores()
     inner = getattr(_local, "worker_threads", None)
     if inner is not None:
@@ -314,16 +524,28 @@ def plan_parallel(n_tasks: int, n_panels: int | None = None, n_jobs: int | str |
         return ParallelPlan(1, cores, "default")
     if n_jobs is None or (isinstance(n_jobs, str) and n_jobs.lower() == "auto"):
         cls = size_class(n_panels)
-        tuned = tuned_setting("batch", cls)
+        tuned = tuned_setting(entry, cls)
+        # Profiles with only the original batch entry have no separate sweep plan.
+        if entry == "sweep" and not isinstance(tuned, dict):
+            entry = "batch"
+            tuned = tuned_setting(entry, cls)
         if isinstance(tuned, dict) and tuned.get("workers") is not None:
             # A profile value that is not a finite number gives the default with one warning.
-            workers = _profile_count(tuned["workers"], f"batch.{cls}.workers")
-            if workers:
+            workers = _profile_count(tuned["workers"], f"{entry}.{cls}.workers")
+            threads = tuned.get("threads")
+            t_value = None if threads is None else _profile_count(threads, f"{entry}.{cls}.threads")
+            if (workers is not None and workers >= 1
+                    and (t_value is None or t_value >= 1)):
                 w = max(1, min(workers, n_tasks, cores))
-                threads = tuned.get("threads")
-                t_value = None if threads is None else _profile_count(threads, f"batch.{cls}.threads")
-                t = max(1, min(cores // w if t_value is None else t_value, cores // w))
+                # Fewer active workers need a new division of the core budget.
+                # Otherwise keep the valid tuned thread count.
+                t = max(1, cores // w if w < workers or t_value is None
+                        else min(t_value, cores // w))
                 return ParallelPlan(w, t, "profile")
+            if ((workers is not None and workers < 1)
+                    or (t_value is not None and t_value < 1)):
+                _warn_once(f"{entry}.{cls}.counts", f"The machine profile {entry} counts must be positive; "
+                           "Ventorum uses the default.")
         w, t = _default_plan(n_tasks, n_panels, cores)
         return ParallelPlan(w, t, "default")
     if isinstance(n_jobs, str):
@@ -384,10 +606,11 @@ def run_cases(func, items, n_panels: int | None = None, n_jobs: int | str | None
     When the plan runs the cases one at a time and comes from the user or
     the machine profile, the plan is kept in a thread-local variable while
     the cases run, so that the dispatch record of each result names it
-    (see :func:`_dispatch_plan`).
+    (see :func:`_dispatch_plan`). A forced or tuned single-case count
+    takes precedence over the thread count of this serial plan.
     """
     items = list(items)
-    plan = plan_parallel(len(items), n_panels, n_jobs)
+    plan = _plan_parallel(len(items), n_panels, n_jobs, "batch")
     if plan.workers <= 1:
         if plan.source not in ("user", "profile"):
             return [func(it) for it in items]
@@ -446,8 +669,9 @@ def _dispatch_plan(n_panels: int | None, batch: int = 1, family: str | None = No
         that run at the same time, *threads* the kernel threads of the
         calling thread and *source* the source of the plan: ``"user"``,
         ``"profile"``, ``"default"`` or ``"nested"``. In a worker of
-        :func:`case_executor` (or a serial :func:`run_cases` with a plan of
-        the user or the profile), the plan of the pool applies. In a worker
+        :func:`case_executor` the plan of the pool applies. A serial
+        :func:`run_cases` keeps the plan source and reports the actual
+        thread count of the solve. In a worker
         thread without a known plan, the source is ``"nested"``. A solve
         that runs alone has one worker; its thread count comes from the
         user (:func:`forced_single_threads`), from the tuned single-case
@@ -465,10 +689,7 @@ def _dispatch_plan(n_panels: int | None, batch: int = 1, family: str | None = No
         return 1, threads, "user"
     if batch > 1:
         return 1, threads, "profile" if _tuned_batch_threads(n_panels, family) else "default"
-    from ventorum.hardware.profile import size_class, tuned_setting
-
-    tuned = tuned_setting("single", size_class(n_panels), "threads")
-    return 1, threads, "profile" if tuned else "default"
+    return 1, threads, "profile" if _tuned_single_threads(n_panels) else "default"
 
 
 def resolve_workers(n_tasks: int, n_jobs: int | str | None = "auto", max_cap: int = 16) -> int:
@@ -478,4 +699,4 @@ def resolve_workers(n_tasks: int, n_jobs: int | str | None = "auto", max_cap: in
     :func:`plan_parallel` and :func:`case_executor`, which also set the
     kernel threads of each worker.
     """
-    return min(plan_parallel(n_tasks, None, n_jobs).workers, max(1, max_cap))
+    return min(_plan_parallel(n_tasks, None, n_jobs, "batch").workers, max(1, max_cap))

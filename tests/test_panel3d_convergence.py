@@ -146,6 +146,23 @@ def test_known_order_two_recovered():
     assert conv.base_abs_error == pytest.approx(1.25 * abs(values[0] - 1.0), rel=1e-6)
 
 
+def test_high_order_uses_both_changes_and_oscillation_has_no_estimate():
+    """Carry the finest interval to the base mesh in each direction."""
+    levels = [4, 8, 16]
+    values = [1.0, 1.08, 1.09]
+    conv = order_and_extrapolation(values, levels)
+    assert conv.observed_order == pytest.approx(3.0)
+    assert not conv.in_asymptotic_range
+    assert conv.abs_error == pytest.approx(3 * 0.08)
+    assert conv.base_abs_error == pytest.approx(0.09 + 3 * 0.08)
+    assert "formal order" in conv.note
+    est = directional_estimate(values, levels, [1.0, 0.9, 0.95], levels)
+    assert "formal order" in est.note
+    assert est.spanwise.state == "oscillatory"
+    assert est.spanwise.abs_error is None and est.spanwise.base_abs_error is None
+    assert est.state == "no_estimate" and est.base_abs_error is None
+
+
 def test_separable_errors_of_opposite_sign_are_recovered():
     """A separable function with opposite directional errors gives its limit and a bound.
 
@@ -261,7 +278,17 @@ def test_sphere_directional_estimate_against_the_exact_solution():
             [r[name] for r in lat_seq], lats, [r[name] for r in lon_seq], lons, quantity=name,
         )
         assert est.state == "monotonic", name
-        assert est.in_asymptotic_range, name
+        assert est.chordwise.in_asymptotic_range, name
+        if name == "C_front":
+            # The longitude order exceeds the formal order of two.
+            assert est.spanwise.observed_order > 2.0
+            assert not est.spanwise.in_asymptotic_range
+            assert not est.in_asymptotic_range, name
+            differences = np.diff([r[name] for r in lon_seq])
+            assert est.spanwise.abs_error == 3.0 * max(abs(differences))
+        else:
+            assert est.spanwise.in_asymptotic_range, name
+            assert est.in_asymptotic_range, name
         for conv in (est.chordwise, est.spanwise):
             assert 1.5 <= conv.observed_order <= 2.5, name
         base_error = abs(est.base_value - value)

@@ -79,7 +79,8 @@ class StaticDerivativesResult:
         Notes on the method and its limits.
     static_margin : float or None
         Static margin fraction ``-Cm_alpha / CL_alpha`` [-], using the
-        body-axis pitching moment derivative.
+        body-axis pitching moment derivative about ``ref_point``. This is
+        the CG margin only when that point is the centre of gravity.
     neutral_point_x : float or None
         Neutral point x position [m], geometry axes (x aft).
     case_converged : list[bool]
@@ -147,6 +148,9 @@ def _coefficients(res: SolverResult, use_cd_total: bool) -> np.ndarray:
 
 def _check_step(name: str, value: float) -> float:
     """Check a finite positive difference step [deg]."""
+    from ventorum.utils.validation import _finite_value
+
+    _finite_value(name + " [deg]", value)
     v = float(value)
     if not (math.isfinite(v) and 0.0 < v <= 10.0):
         raise ValueError(f"'{name}' must satisfy 0 < {name} <= 10, got {value!r}.")
@@ -204,6 +208,11 @@ def static_derivatives(
     canonical = resolve_solver_type(settings.solver_type)
     if canonical == "fourier":
         raise ValueError("The Fourier solver has no sideslip model. Use solver_type 'vlm', 'linear' or 'nonlinear'.")
+    if canonical not in ("vlm", "linear", "nonlinear"):
+        raise ValueError(
+            f"static_derivatives supports solver_type 'vlm', 'linear' or 'nonlinear', got {settings.solver_type!r}. "
+            "For the 3D panel method, run analyze at the stepped conditions and take the differences."
+        )
 
     d_alpha_deg = _check_step("alpha_step_deg", alpha_step_deg)
     d_beta_deg = _check_step("beta_step_deg", beta_step_deg)
@@ -238,10 +247,9 @@ def static_derivatives(
         lattice, conds, settings, ac.S_ref, b_ref, c_ref,
         ref_point=rp, main_surface=geo["main"], continuation=False,
     )
-    for r, c in zip(results, conds):
-        r.condition = c
     base = results[0]
-    use_cd_total = base.totals.CD_total is not None
+    # A zero profile drag at the base does not imply zero drag at both steps.
+    use_cd_total = any(r.totals.CD_total is not None for r in results)
     coeffs = [_coefficients(r, use_cd_total) for r in results]
 
     body = np.empty((6, 2))
@@ -277,6 +285,11 @@ def static_derivatives(
         "relative to the free stream.",
         "Static margin and neutral point use the body-axis Cm_alpha.",
     ]
+    if sm is not None:
+        notes.append(
+            f"The static margin is about ref_point = {rp.tolist()} m in geometry axes. "
+            "It is the CG margin only when ref_point is the centre of gravity (CG)."
+        )
     case_converged = [bool(r.converged) for r in results]
     labels = ("base", "alpha +", "alpha -", "beta +", "beta -")
     failed = [lab for lab, ok in zip(labels, case_converged) if not ok]

@@ -877,10 +877,10 @@ def test_strong_root_thickness_scaling_warns_above_60_deg():
                                                          rel=1e-12)
 
 
-def test_section_shape_does_not_refine_above_source_points():
-    """A NACA designation gives 161 points; the mesh shape stops refining at n_chord 80.
+def test_section_shape_refines_above_source_points():
+    """Check the former area plateau and refinement of the smooth section.
 
-    The mesh interpolates the section linearly at its chordwise stations. The
+    The reference interpolates the section linearly at its chordwise stations. The
     relative area error of NACA 0012 against the exact thickness law is
     (measured, cosine stations):
 
@@ -890,7 +890,7 @@ def test_section_shape_does_not_refine_above_source_points():
     """
     from ventorum.airfoil import airfoil
     from ventorum.airfoil.naca import naca4_thickness
-    from ventorum.panel3d.mesh import _resample_section, _target_x
+    from ventorum.panel3d.mesh import _resample_section, _resample_section_linear, _target_x
 
     coarse = airfoil("0012").coords
     fine = airfoil("0012").repanel(n_panels=2000).coords
@@ -898,9 +898,9 @@ def test_section_shape_does_not_refine_above_source_points():
     xs = np.linspace(0.0, 1.0, 200001)
     area_exact = np.trapezoid(2.0 * naca4_thickness(xs, 0.12), xs)
 
-    def err(coords, nc):
+    def err(coords, nc, sample=_resample_section_linear):
         xt = _target_x(nc, "cosine")
-        yu, yl = _resample_section(coords, xt)
+        yu, yl = sample(coords, xt)
         return np.trapezoid(yu - yl, xt) / area_exact - 1.0
 
     e80, e160, e320 = (err(coarse, nc) for nc in (80, 160, 320))
@@ -910,6 +910,10 @@ def test_section_shape_does_not_refine_above_source_points():
     f80, f160 = err(fine, 80), err(fine, 160)
     assert abs(f160) < 0.3 * abs(f80)
     assert abs(err(coarse, 40)) > 3.0 * abs(e80)
+    smooth = [err(coarse, nc, _resample_section) for nc in (80, 160, 320)]
+    assert abs(smooth[0] - e80) < 1e-14
+    assert abs(smooth[1]) < 0.3 * abs(smooth[0])
+    assert abs(smooth[2]) < 0.3 * abs(smooth[1])
 
 
 def _flapped_rect_wing(deflection_deg):

@@ -40,7 +40,8 @@ def _cpu():
 
 
 def _inverted_4412():
-    coords = airfoil("4412").coords.copy()
+    # Reverse the reflected polygon to keep Selig order.
+    coords = airfoil("4412").coords[::-1].copy()
     coords[:, 1] *= -1.0
     return coords
 
@@ -54,9 +55,22 @@ def _wing(shape) -> Aircraft:
 
 def _mean_line_depth() -> float:
     """Return the depth [m] of the mean line below the chord line (chord 1 m)."""
-    shape = airfoil(_inverted_4412()).normalized()
+    shape = airfoil(_inverted_4412()).to_unit_chord()
     x = np.linspace(0.0, 1.0, 2001)
     return -float(np.min(shape.camber(x)))
+
+
+def test_tip_height_includes_intermediate_mean_line_nodes():
+    """Check both tip edges [m] on the inverted camber line at zero incidence."""
+    result = analyze_ground_effect(
+        _wing(_inverted_4412()), h=0.5, alpha_deg=0.0, settings=SolverSettings(n_panels=8, n_chord=8),
+        compute_strike_limit=False,
+    )
+    points = result.solver_result.details["lattice"].all_points()
+    for y, gap in ((-4.0, result.h_tip_left), (4.0, result.h_tip_right)):
+        expected = 0.5 + np.min(points[np.isclose(points[:, 1], y), 2])
+        assert expected < 0.49
+        assert gap == pytest.approx(expected, abs=1e-12)
 
 
 def test_probe_count_rule():

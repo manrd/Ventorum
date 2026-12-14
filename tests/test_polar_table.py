@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import warnings
 
 import numpy as np
 import pytest
@@ -314,6 +315,57 @@ def test_workers_thread_path_matches_sequential():
         _std_table(source=_AnalyticSource(), workers=0)
 
 
+@pytest.mark.parametrize("tuned", [True, False])
+def test_ventorum2d_table_preserves_grid_order_and_drops(monkeypatch, tuned):
+    """Complete the first Reynolds number last. Keep the serial data and count."""
+    import threading
+    from types import SimpleNamespace
+
+    from ventorum.aero import polar_source_v2d
+    from ventorum.hardware import profile
+    from ventorum.utils import parallel
+
+    # With a profile, the tuned pair of workers overrides a default of one.
+    settings = {"panel2d_batch": {"workers": 2, "threads": 1}} if tuned else {}
+    monkeypatch.setattr(profile, "active_profile", lambda: {"settings": settings})
+    monkeypatch.setattr(parallel, "cpu_cores", lambda: 2)
+    monkeypatch.setattr(os, "cpu_count", lambda: 2 if tuned else 3)
+    source = polar_source_v2d.Ventorum2DPolarSource(cache=False, n_panels=80)
+    threads = set()
+    done = threading.Event()
+
+    def solve(shape, angles, re, *, height, **kwargs):
+        threads.add(threading.get_ident())
+        flapped = shape.reference is not None
+        lift = angles + re / 1e6 + height + float(flapped)
+        return SimpleNamespace(alpha=angles, Cl=lift, Cd=lift / 10, Cm=-lift, Cl_circulation=2 * lift,
+                               converged=[True, re < 1e6 or not flapped or height < 0.8])
+
+    monkeypatch.setattr(polar_source_v2d, "solve_viscous", solve)
+    grid = dict(source=source, alpha_deg=[0.0, 1.0], h_over_c=[0.5, 0.8])
+    expected = _std_table(**grid, workers=1)
+    assert threads == {threading.get_ident()}
+    assert source.last_dropped == 1
+    threads.clear()
+    polar = source.polar
+
+    def out_of_order(section, re, angles, *, flap, height):
+        if re == 5e5 and flap is None and height == 0.5:
+            assert done.wait(timeout=10)
+        result = polar(section, re, angles, flap=flap, height=height)
+        if re == 1e6 and flap is not None and height == 0.8:
+            done.set()
+        return result
+
+    monkeypatch.setattr(source, "polar", out_of_order)
+    actual = _std_table(**grid)
+    assert len(threads) == 2
+    assert source.last_dropped == 1
+    for field in ("Cl", "Cd", "Cm", "Cl_circulation"):
+        np.testing.assert_array_equal(getattr(actual, field), getattr(expected, field))
+    assert actual.source_info == expected.source_info
+
+
 def test_failed_pair_becomes_nan_slice():
     err = RuntimeError("XFOIL failed to converge for any point")
     source = _AnalyticSource(raise_for={(5e5, 10.0): err})
@@ -464,6 +516,61 @@ def test_from_npz_rejects_bad_input(tmp_path):
         PolarTable.from_npz(wrong)
 
 
+@pytest.mark.parametrize("defect", ["empty", "truncated", "npy", "metadata", "axis"])
+def test_bad_archive_names_the_file(tmp_path, defect):
+    path = _std_table(workers=1).to_npz(tmp_path / "bad_table.npz")
+    if defect == "empty":
+        path.write_bytes(b"")
+    elif defect == "truncated":
+        path.write_bytes(path.read_bytes()[:-10])
+    elif defect == "npy":
+        with path.open("wb") as stream:
+            np.save(stream, np.zeros(1))
+    else:
+        with np.load(path, allow_pickle=False) as stored:
+            data = dict(stored)
+        if defect == "metadata":
+            data["source_info"] = "null"
+        else:
+            data["Re"] = data["Re"][::-1]
+        np.savez(path, **data)
+    with pytest.raises(ValueError, match=path.name):
+        PolarTable.from_npz(path)
+
+
+def test_source_info_uses_plain_json_values(tmp_path):
+    import json
+
+    class Source(_AnalyticSource):
+        def describe(self):
+            return {"options": {"count": np.int64(30), "inputs": (np.float32(0.5), np.array([1, 2]))}}
+
+    table = _std_table(source=Source(), x_hinge=np.float32(0.75), workers=1)
+    info = table.source_info
+    assert info["options"]["inputs"] == [0.5, [1, 2]]
+    assert json.loads(json.dumps(info, allow_nan=False)) == info
+    assert PolarTable.from_npz(table.to_npz(tmp_path / "polar.npz")).source_info == info
+
+
+@pytest.mark.parametrize("axis", ["Re_values", "flap_deg", "alpha_deg", "h_over_c"])
+def test_build_refuses_matrix_axes_before_the_first_call(axis):
+    source = _AnalyticSource()
+    source.supports_ground = True
+    with pytest.raises(ValueError, match=axis):
+        _std_table(source=source, workers=1, **{axis: [[1.0, 2.0]]})
+    assert not source.calls
+
+
+@pytest.mark.parametrize("value", [None, object()])
+def test_build_refuses_invalid_source_results(value):
+    class Source(_AnalyticSource):
+        def polar(self, *args, **kwargs):
+            return value
+
+    with pytest.raises(TypeError, match="TabulatedAirfoil"):
+        _std_table(source=Source(), workers=1)
+
+
 def test_table_rejects_bad_axes():
     good = {
         "Re": np.array([5e5, 1e6]),
@@ -530,6 +637,7 @@ def test_xfoil_table_covers_range_and_shows_flap_and_reynolds_effects():
         list(range(-2, 9)),
         flap_deg=[0.0, 10.0],
         x_hinge=0.75,
+        workers=2,
     )
     cov = table.coverage()
     assert cov.shape == (2, 2)
@@ -540,6 +648,10 @@ def test_xfoil_table_covers_range_and_shows_flap_and_reynolds_effects():
     cd_low = table.at(5e5, 0.0).Cd(np.radians(2.0))
     cd_high = table.at(1e6, 0.0).Cd(np.radians(2.0))
     assert float(cd_low) > float(cd_high)
+    angles = [-2 / 3, 0.0, 1 / 3, 1.5]
+    fractional = build_polar_table(source, "naca 0012", [1e6], angles, workers=1)
+    np.testing.assert_array_equal(fractional.alpha_deg, angles)
+    assert np.isfinite(fractional.Cl).all()
 
 
 class _AnalyticGroundSource(_AnalyticSource):
@@ -708,6 +820,43 @@ def test_polar_table_at_validates_h_over_c():
         table_g.at(1e6, 0.0, h_over_c=0.8)
 
 
+def test_old_free_air_table_warns_about_circulation_lift_on_load(tmp_path, monkeypatch):
+    """An old Ventorum-2D table still loads with the original lift values."""
+    from ventorum import panel2d
+    from ventorum.aero.polar_source_v2d import Ventorum2DPolarSource
+
+    table = _std_table(workers=1)
+    monkeypatch.setattr(panel2d, "SOLVER_REVISION", "2026-12-11.1")
+    table.source_info = Ventorum2DPolarSource(cache=False).describe()
+    path = table.to_npz(tmp_path / "old.npz")
+    with pytest.warns(UserWarning, match=r"2026-12-11\.1.*circulation lift.*pressure lift") as caught:
+        loaded = PolarTable.from_npz(path)
+    assert len(caught) == 1
+    np.testing.assert_array_equal(loaded.Cl, table.Cl)
+    assert loaded.Cl_circulation is None
+    np.testing.assert_array_equal(loaded.at(1e6, 0.0).Cl_data, table.at(1e6, 0.0).Cl_data)
+
+
+@pytest.mark.parametrize("source,revision,ground,both", [
+    ("Ventorum2DPolarSource", "2026-12-12.1", False, False),
+    ("Ventorum2DPolarSource", "2026-12-12.10", False, False),
+    ("Ventorum2DPolarSource", "unknown", False, False),
+    ("Ventorum2DPolarSource", "2026-12-11.1", True, False),
+    ("Ventorum2DPolarSource", "2026-12-11.1", False, True),
+    ("OtherSource", "2026-12-11.1", False, False),
+])
+def test_table_load_does_not_infer_an_old_lift_definition(tmp_path, source, revision, ground, both):
+    table = (_std_table(source=_AnalyticGroundSource(), h_over_c=[0.5], workers=1)
+             if ground else _std_table(workers=1))
+    table.source_info = {"source": source, "version": f"ventorum 0.1, solver revision {revision}, fingerprint abc"}
+    if both:
+        table.Cl_circulation = table.Cl.copy()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        loaded = PolarTable.from_npz(table.to_npz(tmp_path / "table.npz"))
+    np.testing.assert_array_equal(loaded.Cl, table.Cl)
+
+
 def test_polar_table_npz_roundtrip_and_backward_compatibility(tmp_path):
     table_free = _std_table(workers=1)
     path_free = tmp_path / "free.npz"
@@ -837,3 +986,25 @@ def test_gap_mask_on_a_descending_alpha_axis():
     for order in ("descending", "sweep from zero"):
         for got, ref in zip(results[order], results["ascending"]):
             np.testing.assert_array_equal(got, ref)
+
+
+def test_viscous_table_keeps_the_original_lu_for_low_reynolds_jobs(monkeypatch):
+    """A mixed grid must not change the LU thread count for a sensitive polar."""
+    import torch
+
+    from ventorum.aero.polar_source_v2d import Ventorum2DPolarSource
+    from ventorum.hardware import profile
+
+    source = Ventorum2DPolarSource(cache=False)
+    jobs = [(re, None, None) for re in (1e6, 1e5, 2e6, 5e4)]
+    old = torch.get_num_threads()
+    monkeypatch.setattr(profile, "active_profile", lambda: {"settings": {"panel2d_batch": {"workers": 2, "threads": 1}}})
+    calls = {}
+
+    def run(job):
+        calls[job[0]] = torch.get_num_threads()
+        return None
+
+    assert source._run_panel2d_table(run, jobs, None, 1) == [None] * 4
+    assert calls == {1e6: 1, 1e5: old, 2e6: 1, 5e4: old}
+    assert torch.get_num_threads() == old

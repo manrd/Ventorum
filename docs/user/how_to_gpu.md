@@ -1,12 +1,13 @@
 # Run solves on the GPU
 
-Ventorum can solve the vortex lattice and the linear and nonlinear lifting lines on an NVIDIA CUDA GPU. The GPU pipelines solve a batch of flight conditions on one lattice together (the angles of a sweep, the cases of `solve_batch`), and also single solves of large lattices. The equations, the checks and the result objects are the same as on the CPU; see [Solvers](solvers.md).
+Ventorum can solve the vortex lattice and the linear and nonlinear lifting lines on a GPU that PyTorch can use: an NVIDIA GPU (CUDA) or an AMD GPU (ROCm). The GPU pipelines solve a batch of flight conditions on one lattice together (the angles of a sweep, the cases of `solve_batch`), and also single solves of large lattices. The equations, the checks and the result objects are the same as on the CPU; see [Solvers](solvers.md).
 
 ## Requirements
 
-* An NVIDIA GPU with a CUDA driver.
-* PyTorch with CUDA (a dependency of Ventorum; install the CUDA build of PyTorch).
-* NVIDIA Warp: `pip install "ventorum[gpu]"` (or `pip install warp-lang`).
+* A GPU that PyTorch can use, with its driver:
+  * an NVIDIA GPU with a CUDA driver and the CUDA build of PyTorch, or
+  * an AMD GPU with a ROCm build of PyTorch (ROCm on Linux, or the ROCm build of PyTorch for Windows). PyTorch shows a ROCm GPU as a `"cuda"` device.
+* NVIDIA Warp (optional, NVIDIA GPUs only): `pip install "ventorum[gpu]"` (or `pip install warp-lang`). Without Warp, the GPU pipelines use their PyTorch kernels.
 
 Check the machine:
 
@@ -17,7 +18,27 @@ print(gpu.available(), gpu.unavailable_reason())
 print(gpu.info())
 ```
 
-Without a GPU, or without these packages, every solve runs on the CPU and nothing changes.
+Without a GPU that PyTorch can use, automatic device selection uses the CPU.
+
+### AMD GPUs: use a ROCm build that contains your GPU
+
+A ROCm build of PyTorch contains code only for a list of GPU architectures. If the architecture of your GPU is not in the list, PyTorch shows no GPU (`torch.cuda.is_available()` is `False`), and Ventorum uses the CPU. To see the list of a build and the architecture of your GPU:
+
+```python
+import torch
+
+print(torch.cuda.get_arch_list())
+print(torch.cuda.get_device_properties(0).gcnArchName)  # only when PyTorch shows a GPU
+```
+
+AMD publishes the ROCm builds of PyTorch for Windows in two lines:
+
+* the release builds of each ROCm version, for the newer Radeon GPUs (for example, the Radeon RX 7000 series, gfx110x), and
+* the builds for one family of architectures, from the AMD TheRock project. For the Radeon RX 6000 series and the Ryzen graphics of the same generation (RDNA2, gfx1030 to gfx1036), use the `gfx103X-all` package index of AMD. Install the package versions that the AMD release notes give for that index, in a separate virtual environment.
+
+Ventorum needs no change for these builds. Install the build, then do the check above. When the machine has more than one AMD GPU (for example, a Radeon card and the Ryzen graphics), set `HIP_VISIBLE_DEVICES` to the index of the GPU that you want Ventorum to use.
+
+Most consumer Radeon GPUs calculate in float64 at a small fraction of their float32 speed. On such a GPU, some pipelines can be slower than on the CPU. Run `ventorum-tune`: it measures the CPU and the GPU and `"auto"` then selects the faster device (see [Select the device](#select-the-device)).
 
 ## Select the device
 
@@ -26,15 +47,60 @@ from ventorum import gpu
 
 gpu.set_device("auto")   # default: the GPU for large solves, the CPU for small ones
 gpu.set_device("gpu")    # the GPU for every solve that the GPU pipelines support
-gpu.set_device("cpu")    # never the GPU
+gpu.set_device("cpu")    # use the CPU for these pipelines
 ```
 
-The environment variable `VENTORUM_DEVICE` (`auto`, `cpu`, `gpu`) sets the start value. An unknown value gives a warning, and Ventorum uses `auto`. With `"auto"`, the choice depends on the solver family (`"vlm"`, `"linear"` or `"nonlinear"`), the panel count and the number of cases:
+Three choices can still use a GPU with `"cpu"`. An explicit `panel_backend="gpu"` selects the GPU for the 3D panel method. `solve_viscous_batch` defaults to CUDA when available. The `torch` vortex kernel backend follows `VENTORUM_TORCH_DEVICE` and defaults to CUDA when available.
+
+The environment variable `VENTORUM_DEVICE` (`auto`, `cpu`, `gpu`) sets the start value. An unknown value gives a warning, and Ventorum uses `auto`. When `VENTORUM_DEVICE=gpu` requests an unavailable GPU, the first lattice solve warns once and runs on the CPU. A direct call to `gpu.set_device("gpu")` raises `ValueError` if the GPU is unavailable.
+
+With `"auto"`, the choice depends on the solver family (`"vlm"`, `"linear"` or `"nonlinear"`), the panel count and the number of cases.
 
 * After `ventorum-tune` on a machine with a GPU, the profile holds a cost model of the machine: the times of batches of a few sizes, on the CPU and on the GPU, at a few panel counts. `"auto"` estimates the two times of the solve from the model and selects the faster device.
 * Without a cost model, a solve runs on the GPU when its work is at least `gpu.min_work(family)` horseshoe evaluations (the number of control points times the number of panels times the number of cases; twice that in ground effect), or when the batch has at least `gpu.min_cases(family)` cases.
 
 Small solves stay on the CPU: the time to start the GPU work is larger than the gain. A large batch of small cases goes to the GPU: each case has a fixed cost on the CPU. `gpu.info()` shows the active values and if a cost model is present.
+
+### Viscous coupling (V1)
+
+Use `gpu.set_device("gpu")` before you call
+`ventorum.viscous.alpha_correction.solve_viscous` to request GPU execution.
+Use `gpu.set_device("auto")` to let Ventorum choose. Both settings apply
+to single conditions and sweeps, in free air and in ground effect.
+
+| Model | GPU options | Automatic selection |
+| --- | --- | --- |
+| `"vlm"` | One-variable and two-variable decambering | Vortex lattice rules |
+| `"llt"` | One-variable decambering | Linear lifting line rules |
+| `"panel3d"` | Lift matching or `"moment_only"`, with Morino or pressure Kutta | 3D panel count and number of configurations |
+
+For `"panel3d"`, leave `panel_backend="auto"` to use the global device
+setting. An explicit `"numpy"` or `"numba"` backend selects the CPU.
+`panel_backend="gpu"` selects the GPU and raises `ValueError` if it is
+unavailable. The nonlinear lifting line reads its own section polars.
+Use `analyze(..., solver="nonlinear")` for that separate solver.
+
+Read `result.details["dispatch"]` for the device, precision and reason
+for the choice. For a float32 GPU solve, check `refinement_residual` and
+`refinement_floor` in that record. A residual above the floor adds a
+warning to `result.totals.trust` and caps the rating at MODERATE, or at
+UNRELIABLE above 1e-3. See
+[V1 precision and refinement](../theory/viscous_alpha_correction.md#hardware).
+If the dense system needs more GPU memory than is available, the coupling
+raises `MemoryError`. Use a coarser mesh or call `gpu.set_device("cpu")`
+with the default panel backend.
+
+## Select the kernel backend
+
+The GPU kernels have two backends with the same results to round-off: NVIDIA Warp (CUDA only) and PyTorch tensor code (any GPU of PyTorch, also AMD GPUs).
+
+```python
+gpu.set_kernel_backend("auto")    # default: the profile value, else Warp when it can run, else PyTorch
+gpu.set_kernel_backend("torch")   # the PyTorch kernels
+gpu.set_kernel_backend("warp")    # the Warp kernels (an error when Warp cannot run)
+```
+
+The environment variable `VENTORUM_GPU_KERNELS` (`auto`, `warp`, `torch`) sets the start value. With `"auto"`, the backend is the value that the tuner stored in the machine profile (key `gpu`, `kernels`): where Warp can run, `ventorum-tune` times sweeps with both backends and stores the faster one. `gpu.info()["kernels"]` shows the active backend, and `gpu.kernel_backend(family)` the backend of one kernel family (`"lattice"`, `"ring"`, `"vjp"`, `"panel3d"`).
 
 ## Select the precision
 
@@ -47,9 +113,11 @@ gpu.set_precision("auto")      # default: the profile precision, else float32
 The environment variable `VENTORUM_GPU_PRECISION` (`auto`, `float32`, `float64`) sets the start value. An unknown value gives a warning, and Ventorum uses `auto`. With `"auto"`, the precision is the value that the tuner stored in the machine profile (key `gpu`, `precision`). When the profile has no valid value (`float32` or `float64`), the precision is float32. A profile tuned with `VENTORUM_GPU_PRECISION=float64` therefore makes `"auto"` float64.
 
 * `float64` gives the results of the CPU solvers to round-off (the order of the sums differs).
-* `float32` computes the vortex kernels in single precision. The kernels keep the digits that matter in float64 (point differences, the distance of a wake leg to a point, a point on the line of a bound vortex). The linear systems are solved with float64 residuals until the error of the solve is far below the float32 error of the matrix; the Newton steps of the nonlinear lifting line use the float32 factorisation of the Jacobian (its entries have float32 errors of the same size). The relative error of the coefficients is of the order of 1e-7 to 1e-6, small against the errors of the methods. Consumer GPUs have much less float64 than float32 throughput, so `float32` is much faster there.
+* `float32` computes the vortex kernels in single precision. The kernels keep the digits that matter in float64 (point differences, the distance of a wake leg to a point, a point on the line of a bound vortex). The linear systems are solved with float64 residuals until the error of the solve is far below the float32 error of the matrix; the Newton steps of the nonlinear lifting line use the float32 factorisation of the Jacobian (its entries have float32 errors of the same size). With float32, relative differences are about 1e-7 to 1e-6 for small lattices, up to about 2e-5 on larger lattices and sweeps (the parity tolerance of the GPU tests). Consumer GPUs have much less float64 than float32 throughput, so `float32` is much faster there.
 
-Each result states its device and precision: `result.details["device"]` is `"gpu"` and `result.details["precision"]` is `"float32"` or `"float64"` for a GPU solve (the keys are absent for a CPU solve).
+An individual coefficient can have a larger relative difference than the test tolerance. Use `float64` when you need to compare a sweep with the CPU results to round-off.
+
+For a lattice solve on the GPU, `result.details["device"]` is `"gpu"` and `result.details["precision"]` is `"float32"` or `"float64"`. These keys are absent for a CPU solve. On both devices, `result.details["dispatch"]["profile"]` is a boolean that indicates whether a tuning profile was active.
 
 ## What runs on the GPU
 
@@ -59,8 +127,14 @@ Each result states its device and precision: `result.details["device"]` is `"gpu
 | Linear lifting line | yes | yes |
 | Nonlinear lifting line | yes | yes |
 | Fourier lifting line | no (CPU) | no (CPU) |
+| 3D panel method (`"panel3d"`) | see the guide | yes (assembly with the Warp or PyTorch kernels, dense solve with PyTorch; see [the 3D panel guide](how_to_panel3d)) |
+| Harmonic vortex rings (`dynamic_derivatives`) | the reduced frequencies of one call | yes (see [the dynamic-derivative guide](how_to_dynamic_derivatives)) |
+| Time-domain vortex rings (`time_response`, `free_flight`, `indicial_response`, the batch functions) | the cases of a batch run one after another | yes (see [the time-response guide](how_to_time_response)) |
+| Time-domain 3D panels (`solver_type="panel3d"`) | the GPU runs one case at a time | yes (CUDA and Warp for the wake, PyTorch for the solve and loads, see [the panel time response](how_to_time_response.md#use-the-3d-panel-method)) |
 
-All of them in free air and in ground effect, symmetric or with sideslip or bank, with linear or tabulated airfoils. A batch with different kinds of cases (symmetric and not, in and out of ground effect) is split into groups, and each group is one GPU batch; a nonlinear sweep with continuation and mixed cases runs on the CPU.
+The lattice and lifting-line rows hold in free air and in ground effect, symmetric or with sideslip or bank, with linear or tabulated airfoils. A batch with different kinds of cases (symmetric and not, in and out of ground effect) is split into groups, and each group is one GPU batch; a nonlinear sweep with continuation and mixed cases runs on the CPU.
+
+The GPU march of the time-domain 3D panels is not bit-reproducible. Two runs of the same case, or a run with a `ventorum.gpu.release()` during the march, can differ at round-off level.
 
 These pipelines use the GPU batches:
 
@@ -71,7 +145,7 @@ These pipelines use the GPU batches:
 
 A solve inside a pool of CPU workers (cases in parallel) stays on the CPU with the `"auto"` device: the pool was chosen for the CPU.
 
-The nonlinear lifting line on the GPU solves all cases together with the Newton method of the CPU solver. A sweep out of ground effect starts each case from the solution of the case before it (continuation); the GPU repeats the solves until no case changes its root, and the cases that do not settle or do not converge are solved on the CPU in order, with the restarts of the CPU solver. The results are therefore those of the CPU sweep.
+The nonlinear lifting line on the GPU solves all cases together with the Newton method of the CPU solver. A sweep out of ground effect starts each case from the solution of the case before it (continuation); the GPU repeats the solves until no case changes its root, and the cases that do not settle or do not converge are solved on the CPU in order, with the restarts of the CPU solver. Only a float64 sweep gives the CPU sweep results to round-off. Past maximum lift, a CPU restart can take its starting solution from the previous float32 GPU case. A small change in that solution can lead to a different root, even when the CPU repeats the solve in float64.
 
 ## Memory
 
@@ -104,4 +178,4 @@ The kernel cache of a CPU sweep (about 38 bytes per panel squared) belongs to th
 * A GPU that was idle runs at low clocks for the first part of the next work (on the test machine, about 0.3 s of GPU work). A short solve after an idle time can then take some times longer than the same solve in a series. The tuner measures a GPU in use.
 * A nonlinear sweep past the maximum lift gains little on the GPU: the cases that do not settle are solved on the CPU, in order (see above).
 
-The known speed limits of the GPU pipelines (nonlinear sweeps past the maximum lift, the host work of small cases, the batched LU of small systems) are entries PL-2 to PL-4 of [Known performance limits](performance_limits).
+The known speed limits of the GPU pipelines (nonlinear sweeps past the maximum lift, the host work of small cases, the batched LU of small systems) are entries PL-2 to PL-4 of [Known performance limits](performance_limits). The float64 guard product of the float32 PyTorch kernels and the kernel-backend choice of the tuner are entries PL-11 and PL-12.

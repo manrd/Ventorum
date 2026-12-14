@@ -44,10 +44,10 @@ from ventorum.solvers.panel3d import (
 from ventorum.viscous.alpha_correction import solve_viscous
 
 
-def _closed_section(n_points):
-    """Return a NACA 0012 polygon with a closed trailing edge, as on the panel mesh."""
+def _closed_section(n_points, shape="0012"):
+    """Return the section polygon with a closed trailing edge, as on the panel mesh."""
     x = _target_x(n_points, "cosine")
-    yu, yl = _resample_section(airfoil("0012").coords, x)
+    yu, yl = _resample_section(airfoil(shape).coords, x)
     yu, yl = _close_trailing_edge(x, yu, yl)
     return np.vstack([np.column_stack([x[::-1], yu[::-1]]), np.column_stack([x[1:], yl[1:]])])
 
@@ -56,6 +56,47 @@ def _ground_line(height, attitude):
     """Return the section ground line at the attitude [rad] and quarter-chord height [chord]."""
     normal = np.array([-np.sin(attitude), np.cos(attitude)])
     return normal, -0.25 * np.sin(attitude) - height
+
+
+@pytest.mark.parametrize("name", ["0012", "4412"])
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_inversion_follows_attached_branch_to_peak(name, sign):
+    """Follow the first monotone branch in either direction from zero incidence."""
+    from scipy.optimize import brentq
+
+    curve = panel3d._FreeSectionCurve(airfoil(name, n_points=81).coords)
+    peak = brentq(curve.slope, 0.0, sign * np.radians(55), xtol=1e-15)
+    cl = curve.lift(peak)
+    for start in (0.0, sign * np.radians(70)):
+        for fraction in (0.9, 0.98, 1 - 1e-9):
+            angle, slope, outside = curve.invert(cl * fraction, start, curve.slope(0.0))
+            assert not outside
+            assert 0 < sign * angle < sign * peak
+            assert slope > 0
+            assert curve.lift(angle) == pytest.approx(cl * fraction, abs=1e-12)
+        assert abs(peak - angle) < 1e-4
+        for fraction in (1.0, 1 + 1e-9, 1.05):
+            angle, slope, outside = curve.invert(cl * fraction, start, curve.slope(0.0))
+            assert angle == pytest.approx(peak, abs=1e-10)
+            assert abs(slope) < 1e-10
+            assert outside == (fraction > 1)
+
+
+def test_peak_limited_angle_has_finite_pressure_jacobian():
+    """Above the peak the inverse angle is constant, also in the Jacobian."""
+    from ventorum.viscous.alpha_correction import _ground_curve_note, _panel_residual
+
+    curve = panel3d._FreeSectionCurve(airfoil("0012", n_points=81).coords)
+    with np.errstate(divide="raise", invalid="raise"):
+        state = _panel_residual(
+            np.zeros(1), np.array([[2., 0., 0.]]), np.array([[[1.], [0.], [0.]]]),
+            1., np.eye(1), np.array([-1.]), np.ones(1), np.zeros(1),
+            np.array([curve.slope(0.)]), [LinearAirfoil()], np.zeros(1), [], [], False, curves=[curve],
+        )
+    assert state["curve_outside"][0]
+    assert state["jac"][0, 0] == pytest.approx(4.0 - 2 * np.pi)
+    assert "attached" in _ground_curve_note(1, 2)
+    assert "ground pitch curve" not in _ground_curve_note(1, 2)
 
 
 def _scan_root(curve, cl, lower, upper):
@@ -102,6 +143,45 @@ def test_inversion_equals_brute_force_scan(n_points, height):
             (curve.lift(root + 1e-4) - curve.lift(root - 1e-4)) / 2e-4, rel=1e-6)
 
 
+def test_pitch_curve_stays_continuous_at_the_last_peak_before_contact():
+    """The continuation must start at the peak even if the line crosses the ground."""
+    from scipy.optimize import brentq
+
+    polygon = _closed_section(17)
+    curve = _GroundPitchCurve(polygon, 0.1)
+    slope, zero, _ = _morino_section_ground_line(polygon, _ground_line(0.1, np.radians(2.0)))
+    contact = brentq(curve.clearance, 0.0, np.radians(10.0))
+    peak = brentq(curve.slope, np.radians(5.0), contact - 2 * panel3d.GROUND_CURVE_STEP)
+    cl = curve.lift(peak)
+    for change in (-1e-9, 0.0, 1e-9):
+        target = cl + change
+        angle, _, outside = curve.invert(target, zero + target / slope, slope)
+        assert angle == pytest.approx(peak, abs=1e-5)
+        # At exactly the peak lift the side is decided by round-off (it
+        # differs between the Windows builds), so only a clear excess counts.
+        if change != 0.0:
+            assert outside == (change > 0)
+    blocked = _GroundPitchCurve(polygon, 0.01)
+    assert blocked.invert(cl, 0.2, slope) == (0.2, slope, True)
+
+
+def test_inversion_without_attached_branch_is_flagged():
+    """A lift slope that is not positive at zero incidence gives the section line and the flag."""
+    curve = panel3d._FreeSectionCurve(airfoil("0012", n_points=81).coords)
+
+    class Falling(type(curve)):
+        def lift(self, angle):
+            return -super().lift(angle)
+
+        def slope(self, angle):
+            return -super().slope(angle)
+
+    falling = Falling(curve.polygon)
+    assert falling.slope(0.0) < 0.0
+    for cl in (-0.3, 0.3):
+        assert falling.invert(cl, 0.1, 6.0) == (0.1, 6.0, True)
+
+
 def test_inversion_outside_the_clear_attitudes_is_flagged():
     """A lift beyond the attitude of ground contact gives the tangent continuation and the flag."""
     polygon = _closed_section(17)
@@ -118,6 +198,10 @@ def test_inversion_outside_the_clear_attitudes_is_flagged():
     cl = curve.lift(np.radians(4.0))
     root, _, outside = curve.invert(cl, zero + cl / slope, slope)
     assert not outside
+    assert root == pytest.approx(np.radians(4.0), abs=1e-12)
+    # A blocked starting estimate must not hide an attached root.
+    root, local, outside = curve.invert(cl, np.radians(80.0), slope)
+    assert not outside and local > 0.0
     assert root == pytest.approx(np.radians(4.0), abs=1e-12)
 
 
@@ -249,6 +333,42 @@ def test_converged_reference_resolution(height):
     step = 1e-6
     slope = (coarse.evaluate(angle + step)[0] - coarse.evaluate(angle - step)[0]) / (2 * step)
     assert coarse.evaluate(angle)[1] == pytest.approx(slope, rel=1e-7)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("kutta", ["morino", "pressure"])
+def test_cambered_wing_section_references(kutta):
+    """Separate the two lift references on an AR 40 wing with a fixed polar.
+
+    The Morino curve of the actual cut gives the strip lift at the
+    inverted angle [rad]. Check the lift subtracted at the polar angle
+    [rad] against a direct solve with twice the reference resolution.
+    A polar made with the reference itself can hide an error at the
+    closed trailing edge.
+    """
+    wing = LiftingSurface(
+        semi_span=20.0, spacing="uniform",
+        sections=[WingSection(y, 1.0, shape="2412") for y in (0.0, 1.0)],
+    )
+    settings = _settings(10, 16)
+    settings.panel_kutta = kutta
+    condition = FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
+    result = solve_viscous(wing, condition, settings, LinearAirfoil(a0=4.0),
+                           model="panel3d", tol=1e-10)
+    assert result.converged
+    details = result.details
+    alpha_v = details["alpha_eff"]
+    alpha_e = alpha_v - details["delta"]
+    lift, _ = panel3d._morino_section_solution(_closed_section(settings.n_chord, "2412"))
+    np.testing.assert_allclose(result.spanwise[0].Cl, [lift(a) for a in alpha_e], rtol=0, atol=1e-12)
+    # Bisect the panels. A new cosine grid changes the polygon near
+    # the trailing edge of this cambered section.
+    cut = _closed_section(SECTION_REFERENCE_PANELS, "2412")
+    fine = np.empty((2 * len(cut) - 1, 2))
+    fine[::2] = cut
+    fine[1::2] = 0.5 * (cut[1:] + cut[:-1])
+    direct = solve_inviscid(fine, np.degrees(alpha_v), chord_ref=1.0, moment_ref=(0.25, 0.0))
+    np.testing.assert_allclose(details["cl_section_converged"], direct.Cl, rtol=0, atol=1e-4)
 
 
 def _identity_case(mesh, height):

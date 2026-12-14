@@ -416,7 +416,8 @@ class VentorumComponent(_VentorumBase):
     discrete adjoint (Martins and Hwang 2013). OpenMDAO (Gray et al. 2019)
     combines them into total derivatives. In float64 they agree with
     central differences to about 1e-6 relative or better; in float32 (the
-    default precision on the GPU) to about 1e-3.
+    default precision, also on a machine with no GPU) to about 1e-3. Use
+    ``ventorum.gpu.set_precision("float64")`` for the float64 partials.
     """
 
     def setup(self) -> None:
