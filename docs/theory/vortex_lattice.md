@@ -382,7 +382,15 @@ L = K\,\theta_h \max_\xi |c\, z_c|,
 b(t) = 3t^2 - 2t^3 \ (0 \le t \le 1),
 ```
 
-with $\theta_h$ the half fold angle, $d$ the span distance from the fold in the y-z plane, and $\max_\xi |c z_c|$ the largest mean-line height at the fold (of all the joined surfaces at a junction). The turn is a spherical interpolation between the bisector and the side direction. Where the next fold of the surface is nearer than $2L$, the length on that side is half the distance between the folds, and the lattice gets a warning if that is shorter than $1.5L/K$. $K$ is `CAMBER_FOLD_BLEND_FACTOR` = 3, a code setting with no published source. The length depends only on the geometry, not on the mesh.
+Here $\theta_h$ is the half fold angle and $d$ is the span distance from
+the fold in the y-z plane. Use the largest absolute height of the common
+mean line at the fold. For two different end profiles, use the smaller
+profile as described below. The turn is a spherical interpolation between
+the bisector and the side direction. Where the next fold on the surface
+is nearer than $2L$, limit the length on that side to half the distance
+between folds. A length below $1.5L/K$ gives a warning. $K$ is
+`CAMBER_FOLD_BLEND_FACTOR` = 3, a Ventorum setting. The length depends on the
+geometry and is independent of the strip count.
 
 The blend keeps every strip from turning over at every mesh. With $b' \le 1.5$, the offset direction turns at most at the rate $1.5\,\theta_h/L$, so the width of a strip at a chord station changes by at most $|c z_c| \cdot 1.5\,\theta_h / L \le 1.5/K$ of its reference width (plus the small terms of the change of chord and camber inside the blend). With $K = 3$ a strip keeps at least half its width. The earlier lattice took the bisector at the fold node and the side normal at the next node; the strip at the fold was then narrower by about $c z_c \sin\theta_h$ at each chord station and turned over when its width was smaller. `tests/test_camber_line_mesh.py` checks the strip widths down to root strips of $10^{-3}$ chord and fold angles up to 178 deg. For a typical dihedral the blend is short (a few hundredths of the chord), so a mesh with wider strips has only the fold node in it.
 
@@ -408,7 +416,51 @@ A difference greater than 0.5 deg gives one warning per defining section. The sh
 
 A surface with a missing section shape retains the zero-lift-line approximation over the whole surface. Its boundary-condition normal is the geometric normal of the strip turned nose up by $-\alpha_{L0}$ about the spanwise axis in the y-z plane. Its section pitching moment is still added. A mix of supplied and missing shapes adds a result note in free air and in ground effect. Lifting-line collocation and a vortex lattice with one chordwise panel retain this model, including their section-mode controls.
 
-At a joined edge, each distinct incident edge contributes its camber offset to one arithmetic mean. Vortex endpoints and the hinge line use that shared offset. A difference above the lower geometric join tolerance adds a warning. The mean changes the offset only; the chord reference points keep the existing join rule. Node displacements change the chord length and the local frame before the offset is applied. The control-point offset uses the chord at its span station.
+At a joined edge, each distinct incident edge contributes its camber offset to one arithmetic mean. Vortex endpoints and the hinge line use that shared offset. For equal end profiles the offsets are equal. For different end profiles, the blend below first makes the end offsets equal, so the mean is the offset of the smaller profile. A difference above the lower geometric join tolerance adds a warning. The chord reference points keep the existing join rule. Node displacements change the chord length and the local frame before the offset is applied. The control-point offset uses the chord at its span station.
+
+**Different mean lines at a joint.** Consider a cambered wing and a
+winglet with less camber. An average at the joint alone leaves a step from the shared
+vortex to each surface. The strip widths decrease with refinement, but
+the step remains. The chordwise legs can then pass on the same side of
+a control point. A straight leg on the flat side can also depart from
+the curved leg on the wing. This changes the normal influence and can
+give oscillating strip loads even at zero sideslip.
+
+Compare the two physical end profiles before the tip correction.
+A missing mean line counts as flat. Let $z_1$ be the profile with the
+larger absolute peak and $z_2$ the other profile, both in chord units.
+Evaluate the difference on the union of the two sets of chord stations.
+Use the end chord $c$ [m] on the first side.
+
+$$
+\Delta H = c\max_\xi |z_1(\xi)-z_2(\xi)|.
+$$
+
+For $\Delta H=0$ keep the original lattice. Otherwise measure $d$ [m]
+from the joint along the quarter-chord line in the y-z plane. On the
+first side replace the local height $z(d,\xi)$ in chord units by
+
+$$
+z_{\rm lat}(d,\xi) = b(t)z(d,\xi) + [1-b(t)]z_2(\xi),
+\qquad t=\min\left(1,\frac{d}{K\Delta H}\right).
+$$
+
+The same cubic applies at zero dihedral. Its contribution to the height
+gradient for a constant section is at most $1.5/K$. A flat second side
+puts the shared row on the chord. The offset then needs no turn at the
+fold. An interior edge within the join tolerance keeps its local excess
+height. Apply the blend to vortex endpoints, leg nodes, hinge points and
+control points. Keep the full section slope for tangency and the physical
+mean line for clearance. The adjoint differentiates the span distances,
+the end chord and the offsets of both profiles.
+
+[W. H. Mason, *Applied Computational Aerodynamics* (1998), section 6.7,
+equations 6-91 to 6-97](https://archive.aoe.vt.edu/mason/Mason_f/CAtxtChap6.pdf#page=27)
+gives the general normal condition and the chord-plane approximation
+with the camber slope. The choice of joint and the local transition
+are Ventorum approximations. Check the lateral loads on successive
+meshes. Near the ground the height approximation also changes the
+induced velocity from the image.
 
 Mean-line camber offsets carry through the adjoint gradient chains (`nodes`, `planform`, `controls`) just like geometric flaps. A flat mean line also sets the boundary condition and replaces the polar pitching moment. The planform derivatives of lift and moment with respect to the polar zero-lift angle are then zero. Surfaces where all sections have a shape given refuse the `sections` input with `GradientScopeError` until section shapes admit shape derivatives. Node and planform gradients remain available for the turned-normal fallback and for one-panel lattices. Their checks compare with differences of production results.
 
@@ -633,7 +685,7 @@ C_{n,\mathrm{drag}}-C_{n,T}
 - Compressibility: with `FlightCondition.mach` set, the vortex lattice applies the Prandtl-Glauert rule in the form of Goethert in free air, on the CPU and on the GPU (see [Compressibility correction](compressibility.md)). Ground effect refuses `mach > 0`. Above the Mach number `ventorum.core.constants.MACH_LIMIT_INCOMPRESSIBLE` (0.3) the case is outside the envelope and the compressibility penalty applies. The solver refuses a Mach number of 0.7 or more.
 - Two surfaces that overlap are refused (`check_overlaps`): two control points of different surfaces are closer than the smaller of 1e-3 times the smaller local chord and 0.25 times the smaller local strip width of the two strips.
 - In ground effect, panels longer than the gap get a trust penalty.
-- **Winglet junctions.** At a joined edge of two surfaces with a fold above `ventorum.core.trust.WINGLET_KINK_NOTE_DEG` (30 deg), for example a wing with 90 deg winglets, the near-field loads converge slowly with the spanwise panel count. In a mesh study with the automatic spacing, which clusters the strips at the joined tip, CL was not monotone with the panel count and the sideslip rolling moment Cl drifted. Without the force on the chordwise legs at the junction the loads converged, so the cause is the leg force at the fold. The result gets a trust note (no penalty). Compare two spanwise panel counts, or uniform spacing, before you use the lateral values of such a geometry.
+- **Winglet junctions.** At a joined edge of two surfaces with a fold above `ventorum.core.trust.WINGLET_KINK_NOTE_DEG` (30 deg), for example a wing with 90 deg winglets, the near-field loads converge slowly with the spanwise panel count. In a mesh study with the automatic spacing, which clusters the strips at the joined tip, CL was not monotone with the panel count and the sideslip rolling moment Cl drifted. Without the force on the chordwise legs at the junction the loads converged, so the cause is the leg force at the fold. The angle alone gives a trust note with no penalty. Above this angle the joint approximation for different mean lines is unverified. It limits the rating to MODERATE. Compare two spanwise panel counts, or uniform spacing, before you use the lateral values of such a geometry.
 - **Root dihedral.** On a flat wing with root dihedral, the near-field CL increases by about the same step at each doubling of the spanwise panel count: about $10^{-4}$ at 10 deg dihedral. The cause is the force on the bound vortex at the root apex, not the leg forces. The Trefftz-plane induced drag is converged. The numerical lifting line has the same behaviour. A root fold above `ventorum.core.trust.DIHEDRAL_BREAK_NOTE_DEG` (5 deg, that is 2.5 deg of dihedral) gives a trust note (no penalty).
 
 ## Implementation

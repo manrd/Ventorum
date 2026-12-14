@@ -616,7 +616,7 @@ class TorchReference:
                 return V * d + _w_rot(pts)
 
         # --- lattice from the edge nodes ------------------------------------
-        le_l, le_r, te_l, te_r, V_all, N_cp = self._strips(t)
+        le_l, le_r, te_l, te_r, V_all, N_cp, z_cp = self._strips(t)
         cd = t.get("camber_data", b.get("camber_data"))
         chord_le_l, chord_le_r = le_l, le_r
         chord_te_l, chord_te_r = te_l, te_r
@@ -726,7 +726,7 @@ class TorchReference:
             cp_chord = torch.linalg.norm(
                 (1.0 - frac[:, None]) * edge_vec_l + frac[:, None] * edge_vec_r, dim=1
             )
-            off_cp = (cp_chord[:, None] * cd["z_c"]).reshape(-1, 1) * N_cp[panel_strip]
+            off_cp = (cp_chord[:, None] * z_cp).reshape(-1, 1) * N_cp[panel_strip]
             cp = cp + off_cp
             te_l = te_l + cd["W_te_l"] @ V_all
             te_r = te_r + cd["W_te_r"] @ V_all
@@ -1377,13 +1377,15 @@ class TorchReference:
         return outputs, A, rhs
 
     def _strips(self, t: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
-                                        torch.Tensor | None, torch.Tensor | None]:
-        """Return (le_l, le_r, te_l, te_r, V_all, N_cp) of all strips from the node inputs.
+                                        torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        """Return the strip edges and camber data from the node inputs.
 
         With mean lines, ``V_all`` holds the chord times the unit offset
         normal of each edge node [m], shape (n_edges, 3), and ``N_cp`` the
         unit offset normal at the control point of each strip, shape
-        (n_strips, 3); both are None without mean lines.
+        (n_strips, 3). At a joint, weight the edge vectors for each
+        profile. Return the blended control-point heights [chord units]
+        separately. The boundary slope still uses the unit normal.
         """
         b = self.b
         le_parts, te_parts = [], []
@@ -1415,33 +1417,51 @@ class TorchReference:
         idx = b["strip_edges"]
         V_all = None
         N_cp = None
-        if b.get("camber_data") is not None:
+        cd = t.get("camber_data", b.get("camber_data"))
+        z_cp = None
+        if cd is not None:
             # Mean-line offset directions of the edge nodes and of the
             # control points from one span field with a blend at the folds
             # (production: geometry.lattice.camber_span_field).
-            from ventorum.geometry.lattice import camber_span_field
+            from ventorum.geometry.lattice import _joint_camber_factors, camber_span_field
 
             frac_parts, start = [], 0
             for fle in le_parts:
                 frac_parts.append(b["frac"][start:start + fle.shape[0] - 1])
                 start += fle.shape[0] - 1
-            s_node, s_cp, _ = camber_span_field(_TorchOps, le_parts, te_parts, frac_parts,
-                                                b.get("camber_folds") or [])
-            V_parts, N_parts = [], []
-            for fle, fte, sn, sc, fr in zip(le_parts, te_parts, s_node, s_cp, frac_parts):
+            folds = b.get("camber_folds") or []
+            s_node, s_cp, _ = camber_span_field(_TorchOps, le_parts, te_parts, frac_parts, folds)
+            V_parts, N_parts, V_targets = [], [], []
+            z_cp = cd["z_c"]
+            if any("joint_height" in f for f in folds):
+                z_cp = z_cp.clone()
+            start = 0
+            for si, (fle, fte, sn, sc, fr) in enumerate(zip(le_parts, te_parts, s_node, s_cp, frac_parts)):
                 edge_vec = fte - fle
                 edge_c = torch.linalg.norm(edge_vec, dim=1)
                 edge_dir = edge_vec / torch.clamp_min(edge_c[:, None], 1e-300)
                 normal = torch.linalg.cross(edge_dir, sn)
                 normal = normal / torch.clamp_min(torch.linalg.norm(normal, dim=1, keepdim=True), 1e-300)
+                targets = []
+                factors = _joint_camber_factors(_TorchOps, fle, fte, fr,
+                                                [f for f in folds if f["surface"] == si], targets)
+                if factors is not None:
+                    strips = slice(start, start + len(fr))
+                    height = cd["z_c"][strips] * factors[1][:, None]
+                    for k, (_, be, bc) in enumerate(targets):
+                        V_targets.append((edge_c * be)[:, None] * normal)
+                        height = height + bc[:, None] * cd["z_target"][si][k]
+                    z_cp[strips] = height
+                    edge_c = edge_c * factors[0]
+                start += len(fr)
                 V_parts.append(edge_c[:, None] * normal)
                 cp_vec = (1.0 - fr[:, None]) * edge_vec[:-1] + fr[:, None] * edge_vec[1:]
                 cp_dir = cp_vec / torch.clamp_min(torch.linalg.norm(cp_vec, dim=1, keepdim=True), 1e-300)
                 n_cp = torch.linalg.cross(cp_dir, sc)
                 N_parts.append(n_cp / torch.clamp_min(torch.linalg.norm(n_cp, dim=1, keepdim=True), 1e-300))
-            V_all = torch.cat(V_parts, dim=0)
+            V_all = torch.cat(V_parts + V_targets, dim=0)
             N_cp = torch.cat(N_parts, dim=0)
-        return edge_le[idx[:, 0]], edge_le[idx[:, 1]], edge_te[idx[:, 0]], edge_te[idx[:, 1]], V_all, N_cp
+        return edge_le[idx[:, 0]], edge_le[idx[:, 1]], edge_te[idx[:, 0]], edge_te[idx[:, 1]], V_all, N_cp, z_cp
 
     def _control_increments(self, t: dict) -> torch.Tensor | None:
         """Return the deflection changes [rad] per control name, or None without controls."""

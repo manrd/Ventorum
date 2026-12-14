@@ -347,6 +347,19 @@ a minor version can change a public interface.
   clean nose. The polar name then ends with "; deflection continuation",
   and the source keeps the first reason of the failed direct sweep in
   `last_notes`.
+- VLM: at a joint between two surfaces with different mean lines (for
+  example a cambered wing and a flat or less cambered winglet), the larger
+  camber profile blends to the smaller one at the shared chord over a length
+  that scales with the height mismatch, so the vortex legs share the chord;
+  section slopes and ground clearance are kept and the planform gradients
+  include the blend. Before, such joints diverged with the strip count.
+  Matched profiles do not change. Above the winglet fold note angle the VLM
+  rating is at most MODERATE, because the joint approximation is not
+  verified. This also changes coplanar joins of two different profiles,
+  because the loads must be continuous in the fold angle. Before, the
+  shared chord used the mean of the two profiles. Now it uses the smaller
+  profile. The lift of such a split wing becomes a little smaller when the
+  larger profile is on the inner half.
 - VLM in sideslip: when the tip rays of a free-stream wake fold back over the
   planform (faired, strongly tapered tips; geometry of Miranda, Elliot and
   Baker, NASA CR-2865), the result has a trust note and its rating is at most

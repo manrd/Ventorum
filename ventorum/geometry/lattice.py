@@ -43,7 +43,8 @@ spacing function (the "theta" midpoint for cosine spacing), not at the mean
 of the strip edges. See :mod:`ventorum.geometry.discretization`.
 
 Known section mean lines carry the vortex lattice and its local normals.
-At a sharply tapered rounded tip the lattice can use the chord plane
+At a sharply tapered rounded tip or a joint with different mean lines
+the lattice can reduce the height towards the chord plane
 with the mean-line slopes (W. H. Mason, Applied Computational
 Aerodynamics, 1998, sections 6.7 and 6.8).
 Sections without a shape keep the zero-lift line: the boundary-condition
@@ -2166,17 +2167,48 @@ def _mean_line_at(
     return (1.0 - w) * lo + w * hi
 
 
+def _edge_height(frame: dict, edge: int | slice, xi: np.ndarray) -> np.ndarray:
+    """Return lattice heights [m] at chord fractions *xi* on one or more edges."""
+    eta = np.abs(frame["eta"][edge])
+    chord = frame.get("offset_chord", frame["chord"])[edge]
+    if xi.ndim == 2:
+        eta, chord = eta[:, None], chord[:, None]
+    height = chord * _mean_line_at(frame["sections"], frame["lines"], eta, xi)
+    for line, weight, _ in frame.get("targets", ()):
+        scale = frame["chord"][edge] * weight[edge]
+        height += (scale[:, None] if xi.ndim == 2 else scale) * line.at(xi)
+    return height
+
+
 def _camber_edge_offset(frames: list[dict], surface: int, edge: int, xi: np.ndarray) -> np.ndarray:
     """Return a section mean-line offset [m] in the displaced edge frame."""
     f = frames[surface]
-    z = _mean_line_at(f["sections"], f["lines"], np.abs(f["eta"][edge]), np.asarray(xi))
-    return f["chord"][edge] * z[..., None] * f["normal"][edge]
+    return _edge_height(f, edge, np.asarray(xi))[..., None] * f["normal"][edge]
 
 
 def _joined_camber_offset(frames: list[dict], surface: int, edge: int, xi: np.ndarray) -> np.ndarray:
-    """Return the mean offset [m] of the distinct edges at a junction."""
+    """Share the common profile at a joint and keep the local height change [m]."""
     members = frames[surface]["joined"].get(edge, [(surface, edge)])
-    return np.mean([_camber_edge_offset(frames, s, e, xi) for s, e in members], axis=0)
+    offsets = []
+    local = None
+    for s, e in members:
+        offset = _camber_edge_offset(frames, s, e, xi)
+        frame = frames[s]
+        target = frame.get("interior_target", {}).get(e)
+        if target is not None:
+            # The tolerance can include an interior edge. Do not carry
+            # its growing excess camber back onto the shared end chord.
+            joint, other, end = target
+            f = frames[other]
+            z1 = _mean_line_at(frame["sections"], frame["lines"], np.abs(frame["eta"][joint]), xi)
+            z2 = _mean_line_at(f["sections"], f["lines"], np.abs(f["eta"][end]), xi)
+            excess = frame["offset_chord"][e] * (z1 - z2)[..., None] * frame["normal"][e]
+            offset = offset - excess
+            if (s, e) == (surface, edge):
+                local = excess
+        offsets.append(offset)
+    mean = np.mean(offsets, axis=0)
+    return mean if local is None else mean + local
 
 
 class _NumpyOps:
@@ -2306,6 +2338,10 @@ def camber_span_field(
     s_cp = list(u)
     lengths = []
     for f in folds:
+        if f.get("coplanar"):
+            # The height still changes. There is no turn to interpolate.
+            lengths.append((0., 0., 0.))
+            continue
         si, e = f["surface"], f["node"]
         (sl, jl, gl), (sr, jr, gr) = f["left"], f["right"]
         ul = gl * u[sl][jl]
@@ -2332,6 +2368,42 @@ def camber_span_field(
     return s_node, s_cp, lengths
 
 
+def _joint_camber_factors(
+    ops: Any, le: Any, te: Any, frac: Any, folds: list[dict], targets: list | None = None,
+) -> tuple | None:
+    """Return local profile weights [-] at edges and control points near a joint.
+
+    Keep the section slope as in the chord-plane approximation (W. H.
+    Mason, Applied Computational Aerodynamics, 1998, section 6.7). The
+    Ventorum transition spans K times the largest height difference [m].
+    Collect the complementary weights of nonzero profiles in *targets*.
+    Use the same field in numpy and torch.
+    """
+    joints = [f for f in folds if "joint_height" in f]
+    if not joints:
+        return None
+    q = le + 0.25 * (te - le)
+    width = ops.norm(ops.yz(q[1:] - q[:-1]))
+    edge = ops.cumsum0(width)
+    cp = edge[:-1] + frac * width
+
+    def blend(distance, length):
+        t = ops.clip(ops.abs(distance) / length, 0.0, 1.0)
+        return t * t * (3.0 - 2.0 * t)
+
+    node_factor = cp_factor = 1.0
+    for joint in joints:
+        e = joint["node"]
+        length = CAMBER_FOLD_BLEND_FACTOR * ops.norm(te[e] - le[e]) * joint["joint_height"]
+        be = blend(edge - edge[e], length)
+        bc = blend(cp - edge[e], length)
+        if targets is not None and "target" in joint:
+            targets.append((joint["target"], node_factor * (1. - be), cp_factor * (1. - bc)))
+        node_factor = node_factor * be
+        cp_factor = cp_factor * bc
+    return node_factor, cp_factor
+
+
 def _mean_line_height_max(frame: dict, edge: int) -> float:
     """Return the largest mean-line height [chord units] of a surface edge (0 without a mean line)."""
     lines = frame["lines"]
@@ -2355,6 +2427,9 @@ def _camber_folds(surfaces: list[SurfaceSlice], frames: list[dict], groups: list
     follow the span direction of the surface of the fold, the members
     ``(surface, edge, max |z|)`` of the edge, and the nodes of the folds
     before and after it on its surface (``"prev"``, ``"next"``, or None).
+    Include coplanar end joints with different mean lines in the height
+    blend only. Store the maximum difference in chord units on the side
+    with the larger camber for :func:`_joint_camber_factors`.
     """
     def fold_angle(d0: np.ndarray, d1: np.ndarray) -> float:
         return float(np.arctan2(np.linalg.norm(cross3(d0, d1)), float(np.dot(d0, d1))))
@@ -2376,6 +2451,23 @@ def _camber_folds(surfaces: list[SurfaceSlice], frames: list[dict], groups: list
         ends = [(s, e) for s, e in members if e in (0, surfaces[s].strip_span_def.shape[0])]
         if len({s for s, _ in members}) != 2 or len(ends) != 2 or ends[0][0] == ends[1][0]:
             continue
+        # Use the physical end profiles. A tapered tip can already have
+        # a reduced height on the lattice.
+        profiles = {}
+        for s, e in ends:
+            frame = frames[s]
+            line = frame["lines"][0 if frame["eta"][e] == 0.0 else -1]
+            profiles[s] = getattr(line, "profile", line)
+        heights = {s: 0.0 if p is None else float(np.max(np.abs(p.z))) for s, p in profiles.items()}
+        (large, _), (small, end) = sorted(ends, key=lambda pair: -heights[pair[0]])
+        if heights[small] == 0.0:
+            # Keep the join group as for a nearly flat profile, so that
+            # the lattice is continuous at the flat limit.
+            delta = heights[large]
+        else:
+            a, b = profiles[large], profiles[small]
+            xi = np.union1d(a.x, b.x)
+            delta = float(np.max(np.abs(a.at(xi) - b.at(xi))))
         for (s, e), (s2, e2) in (ends, ends[::-1]):
             last, last2 = surfaces[s].strip_span_def.shape[0], surfaces[s2].strip_span_def.shape[0]
             if e == last:
@@ -2384,17 +2476,45 @@ def _camber_folds(surfaces: list[SurfaceSlice], frames: list[dict], groups: list
                 left, right = ((s2, last2 - 1, 1.0) if e2 == last2 else (s2, 0, -1.0)), (s, 0, 1.0)
             d0 = left[2] * surfaces[left[0]].strip_span_def[left[1]]
             d1 = right[2] * surfaces[right[0]].strip_span_def[right[1]]
-            if fold_angle(d0, d1) > CAMBER_FOLD_TOL_RAD:
-                out[s].append({"surface": s, "node": e, "left": left, "right": right,
-                               "members": [(sm, em, _mean_line_height_max(frames[sm], em)) for sm, em in ends]})
+            angle = fold_angle(d0, d1)
+            if angle > CAMBER_FOLD_TOL_RAD or (delta and s == large):
+                fold = {"surface": s, "node": e, "left": left, "right": right}
+                if delta:
+                    # Only the common height turns through the fold.
+                    fold["members"] = [(small, end, _mean_line_height_max(frames[small], end))]
+                    if s == large:
+                        fold["joint_height"] = delta
+                        fold["angle"] = angle
+                        fold["coplanar"] = angle <= CAMBER_FOLD_TOL_RAD
+                        if heights[small]:
+                            fold["target"] = (small, end)
+                        # The tolerance can include an interior edge of
+                        # this side. It keeps its own excess height.
+                        for sm, em in members:
+                            if sm == s and em != e:
+                                frames[s].setdefault("interior_target", {})[em] = (e, small, end)
+                else:
+                    fold["members"] = [(sm, em, _mean_line_height_max(frames[sm], em)) for sm, em in ends]
+                out[s].append(fold)
     folds = []
     for entries in out:
         entries.sort(key=lambda f: f["node"])
-        for k, f in enumerate(entries):
-            f["prev"] = entries[k - 1]["node"] if k > 0 else None
-            f["next"] = entries[k + 1]["node"] if k + 1 < len(entries) else None
+        turns = [f for f in entries if not f.get("coplanar")]
+        for k, f in enumerate(turns):
+            f["prev"] = turns[k - 1]["node"] if k > 0 else None
+            f["next"] = turns[k + 1]["node"] if k + 1 < len(turns) else None
         folds.extend(entries)
     return folds
+
+
+def _store_profile_points(frame: dict) -> None:
+    """Keep the physical mean-line offsets [m] for clearance after projection."""
+    lines = frame["lines"]
+    xi = np.unique(np.concatenate([line.x for line in lines]))
+    fr = [s.y_frac for s in frame["sections"]]
+    heights = np.array([line.at(xi) for line in lines])
+    z = np.column_stack([np.interp(abs(frame["eta"]), fr, v) for v in heights.T])
+    frame["profile_points"] = (xi, frame["chord"][:, None] * z)
 
 
 def _camber_edge_frames(
@@ -2430,11 +2550,7 @@ def _camber_edge_frames(
         if factors is not None:
             # Keep the section profiles for clearance checks. Store the
             # offsets [m] in the local frame so they follow rigid motion.
-            xi = np.unique(np.concatenate([line.x for line in lines]))
-            fr = [s.y_frac for s in secs]
-            heights = np.array([line.at(xi) for line in lines])
-            z = np.column_stack([np.interp(abs(eta), fr, v) for v in heights.T])
-            frames[-1]["profile_points"] = (xi, edge_c[:, None] * z)
+            _store_profile_points(frames[-1])
             # Interpolate one height field at the edges and control points.
             # Both legs at a shared edge then use exactly the same profile.
             lines[:] = [_ChordPlaneLine(line, f) if f < 1. else line for line, f in zip(lines, factors)]
@@ -2461,11 +2577,11 @@ def _camber_edge_frames(
     for edge in parent:
         groups.setdefault(find(edge), []).append(edge)
     shared = [members for members in groups.values() if len(members) > 1]
+    folds = _camber_folds(surfaces, frames, shared)
     for members in shared:
         for s, e in members:
             frames[s]["joined"][e] = members
 
-    folds = _camber_folds(surfaces, frames, shared)
     frac = [np.asarray(strip_frac[sf.strips], dtype=float) for sf in surfaces]
     s_node, s_cp, lengths = camber_span_field(
         _NumpyOps, [f["le"] for f in frames], [f["te"] for f in frames], frac, folds)
@@ -2482,6 +2598,35 @@ def _camber_edge_frames(
         frame["normal"] = normal
         frame["cp_normal"] = cp_normal
         frame["folds"] = [f for f in folds if f["surface"] == si]
+        targets = []
+        factors = _joint_camber_factors(_NumpyOps, frame["le"], frame["te"], frac[si], frame["folds"], targets)
+        if factors is not None:
+            frame["offset_chord"] = frame["chord"] * factors[0]
+            frame["cp_factor"] = factors[1]
+            for (s, e), edge_weight, cp_weight in targets:
+                other = frames[s]
+                line = other["lines"][0 if other["eta"][e] == 0.0 else -1]
+                frame.setdefault("targets", []).append((line, edge_weight, cp_weight))
+            if "profile_points" not in frame:
+                _store_profile_points(frame)
+    for fold in folds:
+        if "joint_height" not in fold:
+            continue
+        from ventorum.core.trust import _CAMBER_JOINT_NOTE, _CAMBER_MISMATCH_NOTE, WINGLET_KINK_NOTE_DEG
+
+        if fold["angle"] > np.radians(WINGLET_KINK_NOTE_DEG):
+            note = _CAMBER_MISMATCH_NOTE if "target" in fold else _CAMBER_JOINT_NOTE
+            if note not in warnings_out:
+                warnings_out.append(note)
+        if "target" in fold:
+            s, e = fold["surface"], fold["node"]
+            other, _ = fold["target"]
+            gap = fold["joint_height"] * frames[s]["chord"][e]
+            if fold["joint_height"] > JOIN_TOL_CHORD_FRACTION:
+                warnings_out.append(
+                    f"Section camber offsets of surfaces {surfaces[s].name!r} and {surfaces[other].name!r} "
+                    f"differ by up to {gap:.6g} m. The VLM blends the larger profile into the smaller one."
+                )
     for f, (length, lo, hi) in zip(folds, lengths):
         # The limit by a near fold can make the blend shorter than the
         # length that keeps every strip from turning over (1.5 L / K).
@@ -3211,17 +3356,15 @@ def _build_lattice(
         # The strip chord remains the reference geometry. Its normals and
         # chord lengths carry the mean-line offset after node displacements.
         frame = camber_frames[si]
-        edge_c, edge_n, eta_full = frame["chord"], frame["normal"], frame["eta"]
+        edge_n, eta_full = frame["normal"], frame["eta"]
         p_idx = (idx[:, None] * n_chord + np.arange(n_chord)).ravel()
         x0, dx = strip_xi_arr[idx, :-1], np.diff(strip_xi_arr[idx], axis=1)
         xb = x0 + 0.25 * dx
         xc = xb + 0.5 * dx * claf[idx, None]
-        z_l = _mean_line_at(secs, lines, np.abs(eta_full[:-1, None]), xb)
-        z_r = _mean_line_at(secs, lines, np.abs(eta_full[1:, None]), xb)
         z_c = _mean_line_at(secs, lines, np.abs(cat["eta"][idx, None]), xc)
         slope = _mean_line_at(secs, lines, np.abs(cat["eta"][idx, None]), xc, derivative=True)
-        off_l = edge_c[:-1, None, None] * z_l[..., None] * edge_n[:-1, None, :]
-        off_r = edge_c[1:, None, None] * z_r[..., None] * edge_n[1:, None, :]
+        off_l = _edge_height(frame, slice(None, -1), xb)[..., None] * edge_n[:-1, None, :]
+        off_r = _edge_height(frame, slice(1, None), xb)[..., None] * edge_n[1:, None, :]
         for e in frame["joined"]:
             if e < len(idx):
                 off_l[e] = _joined_camber_offset(camber_frames, si, e, xb[e])
@@ -3239,10 +3382,8 @@ def _build_lattice(
             # fraction of the control point, as on the panels with uniform
             # chordwise spacing.
             xm = 0.5 * (xb + np.concatenate([xb[:, 1:], xb[:, -1:] + dx[:, -1:]], axis=1))
-            z_ml = _mean_line_at(secs, lines, np.abs(eta_full[:-1, None]), xm)
-            z_mr = _mean_line_at(secs, lines, np.abs(eta_full[1:, None]), xm)
-            off_ml = edge_c[:-1, None, None] * z_ml[..., None] * edge_n[:-1, None, :]
-            off_mr = edge_c[1:, None, None] * z_mr[..., None] * edge_n[1:, None, :]
+            off_ml = _edge_height(frame, slice(None, -1), xm)[..., None] * edge_n[:-1, None, :]
+            off_mr = _edge_height(frame, slice(1, None), xm)[..., None] * edge_n[1:, None, :]
             for e in frame["joined"]:
                 if e < len(idx):
                     off_ml[e] = _joined_camber_offset(camber_frames, si, e, xm[e])
@@ -3259,6 +3400,12 @@ def _build_lattice(
         f_mid = cat["frac"][idx, None]
         edge_vec = frame["te"] - frame["le"]
         cp_chord = np.linalg.norm((1.0 - f_mid) * edge_vec[:-1] + f_mid * edge_vec[1:], axis=1)
+        if "targets" in frame:
+            z_c *= frame["cp_factor"][:, None]
+            for line, _, weight in frame["targets"]:
+                z_c += weight[:, None] * line.at(xc)
+        elif "cp_factor" in frame:
+            cp_chord *= frame["cp_factor"]
         # The control points and their normals use the offset direction of
         # the same span field as the edge nodes (camber_span_field).
         cp_n = frame["cp_normal"]
@@ -3269,9 +3416,8 @@ def _build_lattice(
         use = np.repeat(known, n_chord)
         normal_bc[p_idx[use]] = nb[use]
         normal_bc_strip[idx[known]] = normal[idx[known]]
-        z_le = _mean_line_at(secs, lines, np.abs(eta_full), np.zeros_like(eta_full))
-        z_te = _mean_line_at(secs, lines, np.abs(eta_full), np.ones_like(eta_full))
-        off_le, off_te = edge_c[:, None] * z_le[:, None] * edge_n, edge_c[:, None] * z_te[:, None] * edge_n
+        off_le = _edge_height(frame, slice(None), np.zeros_like(eta_full))[:, None] * edge_n
+        off_te = _edge_height(frame, slice(None), np.ones_like(eta_full))[:, None] * edge_n
         for e in frame["joined"]:
             off_le[e] = _joined_camber_offset(camber_frames, si, e, np.array(0.0))
             off_te[e] = _joined_camber_offset(camber_frames, si, e, np.array(1.0))
@@ -3331,8 +3477,7 @@ def _build_lattice(
             if key not in hinge_points:
                 # Evaluate the former per-edge mean-line calls together.
                 # Keep the one-member mean and the joined-edge mean order.
-                z = _mean_line_at(frame["sections"], frame["lines"], np.abs(frame["eta"]), np.asarray(h))
-                offsets = frame["chord"][:, None] * z[:, None] * frame["normal"]
+                offsets = _edge_height(frame, slice(None), np.asarray(h))[:, None] * frame["normal"]
                 offsets = np.mean(offsets[None, ...], axis=0)
                 for edge in frame["joined"]:
                     offsets[edge] = _joined_camber_offset(camber_frames, si, edge, np.array(h))
