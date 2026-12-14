@@ -710,38 +710,23 @@ The bound applies to the doublets. On panels without the pressure
 Kutta edge correction, the change in surface velocity is
 $-\mathbf G\,\Delta\boldsymbol\mu$ for the same onset flow.
 A row of $\mathbf G$ divides differences by a local length.
-Short panels can thus amplify the error again. The pressure change
-is $-(\hat{\mathbf V}+\mathbf V)\cdot\Delta\mathbf V/V_\infty^2$.
+Short panels can thus amplify the error again. Without body rates,
+the pressure change is $-(\hat{\mathbf V}+\mathbf V)\cdot\Delta\mathbf V/V_\infty^2$.
 
-The table gives one float64 comparison of Numba and Warp on the swept
-wings of `test_wide_root_pressure_solve`. The systems use symmetry
-and the pressure Kutta condition. The doublet error and its bound are
-the maxima over the unit onsets after division by each $\|x\|_2$.
-The pressure error is the largest absolute difference divided by
-the largest absolute CPU pressure coefficient. The last digits depend
-on the hardware and libraries.
+On the swept wings of `test_wide_root_pressure_solve` (symmetry, pressure
+Kutta condition), the float64 Numba and Warp pressures differ by much more
+than the doublets. The bound above covers the doublet difference. When only
+the body doublet matrix differs between the backends, the pressure
+difference stays the same size. When only the LU factorization and solve
+differ, it is much smaller. The roll damping derivative $C_{l_p}$ of a
+rectangular NACA 0006 wing shows the same behaviour.
 
-| Strips | Sweep (deg) | $n$ | $\kappa_2(A)$ | Doublet error | Bound | Pressure error | $n\epsilon\,\kappa_2(A)$ |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| 6 | 45 | 468 | 1093 | 4.47e-13 | 1.60e-11 | 2.89e-11 | 1.14e-10 |
-| 11 | 33 | 828 | 1106 | 1.01e-13 | 9.18e-12 | 7.18e-12 | 2.03e-10 |
-
-On the first wing, changing only the body doublet matrix gave a
-pressure error of 2.87e-11. With the same matrix and right-hand sides,
-changing only the LU factorization and solve gave 7.61e-13.
-
-The same effect occurs in the stability-axis roll damping derivative
-$C_{l_p}$ on the rectangular NACA 0006 wing with aspect ratio 8.
-With 16 panels along the chord and 16 per semi-span at 4 deg angle of attack,
-the full system had $\kappa_2(A)=699$ to the nearest integer.
-Warp and NumPy gave a relative difference of 1.27e-12.
-Changing only the body doublet matrix gave 1.27e-12.
-Changing only the LU factorization and solve gave 1.33e-14.
-
-The tests in `tests/test_panel3d_float64_parity.py` check the assembly
-against NumPy, the pivoted factors against their input matrix and the
-residuals of the solves. They also check roll damping with the same
-doublets on both backends.
+The tests in `tests/test_panel3d_float64_parity.py` check each stage to
+$10^{-12}$ relative to the largest entry: the assembly against NumPy, the
+LU factors with the returned pivots against their input matrix, and the
+residuals of the solves. They also require that the bound above stays at
+the round-off scale $n\epsilon\,\kappa_2(A)\,\|x\|_2$ times a fixed factor.
+They also check roll damping with the same doublets on both backends.
 
 The strict $10^{-12}$ pressure comparison remains an expected failure.
 The regression check for pressure and velocity uses

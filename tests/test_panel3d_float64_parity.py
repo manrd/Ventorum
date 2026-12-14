@@ -54,8 +54,14 @@ def _host(array):
     return array if isinstance(array, np.ndarray) else array.cpu().numpy()
 
 
+# The perturbation bound has four round-off terms. Allow a factor 4 for
+# each term: the 2-norm adds the errors of n rows, and a half mesh adds
+# the mirror influences in a different order than the full mesh.
+_ROUND_OFF_FACTOR = 16
+
+
 def _check(actual, expected, stage):
-    """Check one array to round-off with an absolute floor for small values."""
+    """Check one array to 1e-12 relative to its largest entry, with a 1e-14 floor."""
     actual = _host(actual)
     assert actual.dtype == expected.dtype == np.float64
     assert actual.shape == expected.shape
@@ -65,9 +71,15 @@ def _check(actual, expected, stage):
 
 
 def _check_lu(factors, matrix):
-    """Apply the row exchanges in order and check P A = L U."""
+    """Check the factors with the returned row exchanges: P A = L U.
+
+    This check does not show that the backend exchanged rows. It shows
+    that the factors and the returned pivots are consistent. Partial
+    pivoting also gives multipliers with |L| <= 1.
+    """
     lu, pivots = map(_host, factors)
     assert lu.dtype == np.float64
+    assert np.max(np.abs(np.tril(lu, -1))) <= 1. + 1e-12
     if not isinstance(factors[0], np.ndarray):
         pivots = pivots - 1  # PyTorch numbers the rows from one.
     rows = np.arange(len(matrix))
@@ -78,7 +90,7 @@ def _check_lu(factors, matrix):
 
 
 def _check_solutions(a, b, x, matrix, rhs, unit):
-    """Bound the effect of the measured input differences on each column."""
+    """Check each solve stage, then bound the difference of the solutions per column."""
     for k in range(b.shape[1]):
         _check(a @ x[:, k], b[:, k], f"NumPy solve {k}")
         _check(rhs[:, k], b[:, k], f"right-hand side {k}")
@@ -87,13 +99,23 @@ def _check_solutions(a, b, x, matrix, rhs, unit):
     def norm(columns):
         return np.linalg.norm(columns, axis=0)
 
+    # The stage checks above are the protection against a wrong backend.
+    # The bound below explains the remaining difference of the solutions:
     # A (unit - x) = delta_b - delta_A unit + r_ref - r_backend.
-    # Use the smallest singular value of the reference system for all columns.
-    sigma_min = np.linalg.svd(a, compute_uv=False)[-1]
+    # The bound contains the residual of the backend solve, so a wrong
+    # solution also makes the bound large. Thus also require that the
+    # bound is at round-off scale: each of the four terms is the round-off
+    # of a float64 sum of n products, of order n eps ||A|| ||x||. Divided
+    # by sigma_min, each term is of order n eps kappa_2(A) ||x||.
+    # The factor of this scale is _ROUND_OFF_FACTOR.
+    singular = np.linalg.svd(a, compute_uv=False)
+    sigma_min = singular[-1]
     residuals = norm(b - a @ x) + norm(rhs - matrix @ unit)
     bound = (norm(rhs - b) + norm((matrix - a) @ unit) + residuals) / sigma_min
     assert np.all(np.isfinite(bound))
     assert np.all(norm(unit - x) <= np.maximum(1e-14, bound))
+    scale = len(a) * np.finfo(float).eps * singular[0] / sigma_min * norm(x)
+    assert np.all(bound <= _ROUND_OFF_FACTOR * scale)
 
 
 def _capture_systems(solver, cfg, parities, monkeypatch):

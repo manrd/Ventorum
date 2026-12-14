@@ -447,6 +447,7 @@ def test_wide_root_pressure_solve(precision, tol, ns, sweep):
         # this scale times cond_2(A) as a regression bound for the two solves.
         # See test_panel3d_float64_parity.py for the separate perturbation
         # bound on the doublets. It does not bound the surface gradients.
+        # Check it at the GPU gate.
         cfg, = cpu._configs.values()
         cpu._config_strips(cfg)
         body, _ = cpu._body_system("sym")
