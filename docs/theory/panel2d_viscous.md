@@ -479,14 +479,24 @@ The check uses the final boundary-layer stations on the solve mesh.
 It excludes the wake, any omitted stagnation node and sides that stay
 laminar. It applies to free and forced transition.
 
-If either limit is exceeded, a `TransitionResolutionWarning` gives the
-largest change above each limit on each affected side and its $x/c$
-interval. This category lets callers collect spacing notes separately
-from convergence warnings and floating-point errors.
+Each converged result gives the largest $H$ drop and the largest
+$U_e/V_\infty$ change of each side in the fields `transition_H_drop`
+and `transition_ue_change` (NaN for a side that stays laminar and for an
+angle that did not converge). If either limit is exceeded at one or more
+angles, one `TransitionResolutionWarning` per call (per sequence in the
+batch solver) lists these angles. For each side and check, it gives the
+largest value above the limit, its angle and its $x/c$ interval. This
+category, exported by `ventorum.panel2d`, lets callers collect spacing
+notes separately from convergence warnings and floating-point errors.
 The check leaves the solution and its convergence status unchanged.
+On the default mesh, many angles of a typical polar exceed the guidance.
 Increase the panel count or place more nodes around the reported
 intervals. Compare $C_d$, $C_l$ and both transition positions on
 successive meshes. A transition point can move when the mesh changes.
+In the tests of this check, a finer mesh of a NACA 0015 section cleared
+the warning at two angles, and $C_d$ changed less between the two finer
+meshes than between the two coarser meshes at one of them. These tests
+do not show that refinement clears the warning for all sections.
 Passing both checks alone does not establish mesh convergence.
 
 ## Newton step control
