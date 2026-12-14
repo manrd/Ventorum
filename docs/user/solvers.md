@@ -29,19 +29,49 @@ linear to tabulated.
 Use `linear` for a linear section law. Use `nonlinear` for tabulated lift
 or `solve_viscous(..., model="llt")` for viscous coupling. Check the
 quarter chord. Taper can give it sweep even with a straight leading edge.
-Above 1 deg of absolute sweep on any segment, the solver uses
-[Weissinger section points](../theory/numerical_lifting_line.md) on that
-whole surface. This includes both parts of a cranked wing. The solver
-keeps the original rule on a separate straight surface.
+
+### Choose the section point
+
+`LLTSettings` extends `SolverSettings`. Set the solver and the section
+point separately. The lifting lines use the same rule on the CPU and GPU,
+in batches, in the viscous coupling and for gradients.
+
+```python
+import ventorum as vt
+from ventorum.solvers.linear import LLTSettings
+
+settings = LLTSettings(solver_type="linear", section_point="weissinger")
+result = vt.analyze(wing, alpha_deg=4.0, settings=settings)
+```
+
+| `section_point` | Where the solver evaluates the induced velocity for the section |
+| --- | --- |
+| `"quarter_chord"` | On the bound line of every surface. Use this for classical elliptic-wing and Glauert checks. On a swept line, lift and drag can drift as you add strips. |
+| `"weissinger"` (default) | At the [three-quarter chord](../theory/numerical_lifting_line.md) of every surface. It converges with the strip count on swept and straight wings and has no step across sweep. |
+| `"auto"` | At the quarter chord unless any segment of that surface has more than 1 deg of absolute quarter-chord sweep. Then the whole surface uses Weissinger points, including both parts of a crank. A separate straight tail keeps its quarter-chord points. |
+
+**The automatic rule can give a step at 1 deg.** At exactly 1 deg it
+keeps the quarter chord. The two methods give different results even at
+zero sweep. Choose a fixed rule before taking differences or optimizing
+a wing across the threshold. Ordinary `SolverSettings` use the default
+`"weissinger"` rule for both numerical lifting lines, so they have no
+such step.
+
+:::{include} ../verification_report.md
+:start-after: <!-- section-point:start -->
+:end-before: <!-- section-point:end -->
+:::
+
+### Check the result
 
 Compare lift and $C_{D_i}/C_L^2$ at nonzero lift on successive meshes.
 Use the Trefftz value `CDi`. The flag `converged` checks the equations
-on one mesh. It cannot establish accuracy. A main-wing segment above
-45 deg of sweep limits the rating to LOW or worse. The error model can
-also limit the rating within this range. Compare with `solver="vlm"` for
+on one mesh. It cannot establish accuracy. The [trust rating](../theory/trust_score.md)
+is at most LOW if a main-wing segment exceeds 45 deg with Weissinger
+points or 1 deg with quarter-chord points. The error model can also
+limit the rating within these ranges. Compare with `solver="vlm"` for
 strong sweep, low aspect ratio or a crank. Prefer the vortex lattice for
-winglets or chordwise loads. Avoid a gradient step across the change of
-section points at 1 deg.
+winglets or chordwise loads.
 
 ## Old names
 

@@ -13,7 +13,8 @@ The system is solved by Newton's method with a backtracking line search,
 starting from the linear solution. Convergence is tested on the error of
 the section lift coefficient (``SolverSettings.tolerance``).
 
-Swept surfaces use the three-quarter-chord point of J. Weissinger (1947).
+The automatic rule uses the three-quarter-chord point of J. Weissinger
+(1947) on swept surfaces. See ``ventorum.solvers.linear.LLTSettings``.
 The polar already includes the two-dimensional bound vortex. Remove
 its velocity before the polar lookup (O. Cayon, M. Gaunaa and R. Schmehl
 2023, eq. 3). The forces still act on the quarter chord.
@@ -43,7 +44,7 @@ from ventorum.solvers.core import (
     llt_velocity_tensors,
     solve_llt_nonlinear,
 )
-from ventorum.solvers.linear import _NumericalLLTSolver
+from ventorum.solvers.linear import _NumericalLLTSolver, _section_lattice
 
 
 class NonlinearLLTSolver(_NumericalLLTSolver):
@@ -82,6 +83,7 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         """
         if getattr(condition, "mach", None) is not None and condition.mach > 0.0:
             raise ValidityError("Lifting-line solver 'nonlinear' does not support compressibility (mach > 0). Use solver='vlm'.")
+        lattice = _section_lattice(lattice, settings)
         use_sym = getattr(settings, "use_symmetry", True)
         umap = _unknown_map(lattice, condition, ground, use_sym)
         if wake_dir is None:
@@ -138,6 +140,7 @@ class NonlinearLLTSolver(_NumericalLLTSolver):
         Each case gets the same result, to the last bit, as
         :meth:`solve_circulation` with the same start value.
         """
+        lattice = _section_lattice(lattice, settings)
         use_sym = getattr(settings, "use_symmetry", True)
         umaps = [_unknown_map(lattice, c, g, use_sym) for c, g in zip(conditions, grounds)]
         if any(u is not umaps[0] for u in umaps):

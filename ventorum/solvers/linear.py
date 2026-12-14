@@ -13,7 +13,7 @@ for arbitrary planform, twist, camber, dihedral and several surfaces. With
 cosine spacing and control points at the mid parameter it gives ``e = 1``
 for the elliptic wing with 10 to 20 panels per semi-span.
 
-Above ``ventorum.core.trust.LLT_MESH_SWEEP_DEG`` of quarter-chord sweep
+With ``section_point="auto"``, above ``ventorum.core.trust.LLT_MESH_SWEEP_DEG`` of quarter-chord sweep
 on any segment, the surface uses J. Weissinger's three-quarter-chord
 points (NACA TM 1120, 1947). Subtract the two-dimensional self velocity
 there (O. Cayon, M. Gaunaa and R. Schmehl 2023, eq. 3). Evaluate forces
@@ -25,29 +25,91 @@ classic lifting-line theory", Journal of Aircraft 37(4), 2000, pp. 662-670.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, replace
+from functools import wraps
+from typing import Literal
+
 import numpy as np
 
 from ventorum.aero.system import GroundPlane
 from ventorum.core.datatypes import FlightCondition, SolverSettings
 from ventorum.core.errors import ValidityError
+from ventorum.core.trust import DEFAULT_LLT_SECTION_POINT, _llt_sweep_notes
+from ventorum.geometry import lattice_cache
 from ventorum.geometry.lattice import VortexLattice
 from ventorum.solvers.core import SolveInfo, solve_llt_linear, solve_llt_linear_batch
 from ventorum.solvers.lattice_base import LatticeSolver
 
 
+def _section_point(settings: SolverSettings) -> str:
+    """Check the rule again at each solve because settings are mutable."""
+    point = getattr(settings, "section_point", DEFAULT_LLT_SECTION_POINT)
+    if point not in ("auto", "quarter_chord", "weissinger"):
+        raise ValueError("section_point must be 'auto', 'quarter_chord' or 'weissinger'.")
+    return point
+
+
+@dataclass(slots=True)
+class LLTSettings(SolverSettings):
+    """Select the section point for the linear, nonlinear and viscous lifting lines.
+
+    Parameters
+    ----------
+    section_point : str
+        ``"quarter_chord"`` uses the Phillips and Snyder line on all surfaces.
+        ``"weissinger"`` uses the three-quarter chord on all surfaces.
+        ``"auto"`` uses Weissinger points on each surface with a quarter-chord
+        segment sweep above 1 deg in magnitude. Set ``solver_type`` separately.
+    """
+
+    section_point: Literal["auto", "quarter_chord", "weissinger"] = DEFAULT_LLT_SECTION_POINT
+
+    def __post_init__(self):
+        _section_point(self)
+
+
+def _section_lattice(lattice: VortexLattice, settings: SolverSettings) -> VortexLattice:
+    """Keep the geometry when a caller selects new points on a prebuilt lattice."""
+    point = _section_point(settings)
+    if lattice.geom_cache.get("llt_section_point", DEFAULT_LLT_SECTION_POINT) == point:
+        return lattice
+    # The mesh builder stores its geometry under string keys. Do not reuse
+    # the derived strip, device, influence or trust data of the other rule.
+    geometry = {k: v for k, v in lattice.geom_cache.items() if isinstance(k, str)}
+    geometry["llt_section_point"] = point
+    return replace(lattice, geom_cache=geometry, kernel_cache=None)
+
+
 class _NumericalLLTSolver(LatticeSolver):
-    """Give the two numerical lifting lines the same sweep warning."""
+    """Keep the same section points in the equations, loads, gradients and trust score."""
 
     collocation = "llt"
+
+    @wraps(LatticeSolver.build)
+    def build(self, aircraft, settings, condition, ground=None, ref_point=None, fingerprint=None):
+        point = _section_point(settings)
+        # The lattice cache shares geometry and device data between solves.
+        # Include the rule in its key before any backend prepares section data.
+        if fingerprint is None:
+            fingerprint = lattice_cache.surfaces_fingerprint(aircraft)
+        lattice = super().build(aircraft, settings, condition, ground, ref_point, (fingerprint, point))
+        lattice.geom_cache["llt_section_point"] = point
+        return lattice
+
+    @wraps(LatticeSolver.solve_lattice)
+    def solve_lattice(self, lattice, condition, settings, *args, **kwargs):
+        return super().solve_lattice(_section_lattice(lattice, settings), condition, settings, *args, **kwargs)
+
+    @wraps(LatticeSolver.solve_batch)
+    def solve_batch(self, lattice, conditions, settings, *args, **kwargs):
+        return super().solve_batch(_section_lattice(lattice, settings), conditions, settings, *args, **kwargs)
 
     def _case_constants(self, lattice: VortexLattice, main_surface: int) -> dict:
         constants = super()._case_constants(lattice, main_surface)
         if constants["sweep_note"] is not None:
-            constants["sweep_note"] = (
-                f"Lifting line with {constants['sweep_deg']:.1f} deg mean quarter-chord sweep. "
-                "The uncorrected lifting line is not grid convergent with sweep. "
-                "Check the Weissinger result against the VLM solver."
-            )
+            # Issue the existing method note once, at the usual warning threshold.
+            constants["sweep_note"] = None
+            constants["quiet"] = constants["quiet"].difference(_llt_sweep_notes(lattice, main_surface))
         return constants
 
 
@@ -82,6 +144,7 @@ class LinearLLTSolver(_NumericalLLTSolver):
         """
         if getattr(condition, "mach", None) is not None and condition.mach > 0.0:
             raise ValidityError("Lifting-line solver 'linear' does not support compressibility (mach > 0). Use solver='vlm'.")
+        lattice = _section_lattice(lattice, settings)
         gamma, info = solve_llt_linear(lattice, condition, ground,
                                        use_symmetry=getattr(settings, "use_symmetry", True), wake_dir=wake_dir,
                                        ref_point=ref_point,
@@ -106,6 +169,7 @@ class LinearLLTSolver(_NumericalLLTSolver):
         """
         if any(getattr(c, "mach", None) is not None and c.mach > 0.0 for c in conditions):
             raise ValidityError("Lifting-line solver 'linear' does not support compressibility (mach > 0). Use solver='vlm'.")
+        lattice = _section_lattice(lattice, settings)
         sols = solve_llt_linear_batch(lattice, conditions, grounds,
                                       getattr(settings, "use_symmetry", True), wake_dirs, ref_point,
                                       report_condition=bool(getattr(settings, "report_condition", False)))

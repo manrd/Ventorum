@@ -195,8 +195,12 @@ fold when the rest of the case allows it.
 The nonlinear lifting line solves a residual that is nonlinear in the circulation. The
 adjoint uses the Newton Jacobian of the residual at the converged state (Phillips and
 Snyder 2000), so one adjoint solve per output gives the gradients, as for the linear
-solvers. Use a tight `tolerance` (for example 1e-10) when you compare the gradients with
-differences: the converged state has a residual of the order of the tolerance.
+solvers. For a manual comparison with finite differences, use a tight
+Newton `tolerance`. A loose tolerance can let Newton stop at the linear
+start. For the nonlinear lifting line, `check_gradients` limits this
+tolerance to 1e-12 for both the adjoint state and the finite differences.
+It keeps a tighter user value and leaves the caller's settings unchanged.
+The gradient comparison still uses the usual `rtol`.
 
 * A solve that did not converge raises `GradientScopeError`: the gradient of a state
   that does not solve the equations is not defined.
@@ -216,8 +220,9 @@ For lifting-line node and planform gradients, keep the
 [receiver rule](../theory/numerical_lifting_line.md) fixed on each surface.
 The derivative includes the motion of the receiver and the change of the
 section velocity correction. It does not cover a switch between the
-quarter chord and the three-quarter chord. Check that a finite difference
-stays on the same side of the sweep limit.
+quarter chord and the three-quarter chord. If a step could cross the
+1 deg limit, set [`LLTSettings.section_point`](solvers.md#choose-the-section-point)
+to `"weissinger"` or `"quarter_chord"` for the whole comparison.
 
 The vortex core acts on the distance from a point to the finite filament
 (see [Vortex filaments](../theory/vortex_kernels.md)). Quarter-chord points

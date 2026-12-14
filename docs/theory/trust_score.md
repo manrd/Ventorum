@@ -14,8 +14,9 @@ Every result carries a trust score from 0 to 1 and a rating (HIGH, MODERATE, LOW
 The score is the smaller of the two, $\min(\text{score}(kE),\ 1 - \min(1, \sum \text{penalties}))$, and the rating follows from fixed bands of the score (HIGH from 0.85, MODERATE from 0.65, LOW from 0.40). A result of another solver has only the envelope rules.
 
 For the [numerical lifting lines](numerical_lifting_line.md) and their
-viscous coupling, the solver records the Weissinger correction above
-`LLT_MESH_SWEEP_DEG` (1 deg). With this record, the mesh limit applies
+viscous coupling, the solver records the section rule of the main wing.
+For quarter-chord points the mesh limit applies above `LLT_MESH_SWEEP_DEG`
+(1 deg). For Weissinger points the mesh limit applies
 only above the checked range of 45 deg of absolute quarter-chord sweep
 on any main-surface segment. A crank counts even at small mean sweep.
 A swept tail, dihedral, a gull break or a V-tail does not start the limit.
@@ -24,8 +25,15 @@ worse. It applies once even if the equation solve also fails. The warning
 names the vortex lattice. A direct call of `evaluate_aerodynamic_trust`
 without a correction record keeps the limit above 1 deg. It uses the
 main surface of `Aircraft.main_surface_index` or, without surfaces,
-`max_sweep_rad`. The error model retains its original calibration.
-The mesh checks do not recalibrate it for the new section points.
+`max_sweep_rad`.
+
+The sweep factor in the lifting-line error model comes from a fit to
+the quarter-chord method. When the main wing uses Weissinger points,
+the solver sets this factor to one. It keeps the aspect ratio and taper
+terms and the mesh refinement note. This also applies above the checked
+sweep range, where the LOW limit still applies. The reported sweep keeps
+its geometric value. The estimate uses the straight-wing part of the fit
+until the Weissinger method has its own calibration.
 
 The VLM can override the rating directly. With
 `report_condition=True`, the CPU reports an estimate of the 1-norm

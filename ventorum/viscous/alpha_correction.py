@@ -1992,11 +1992,11 @@ def _solve_condition(
     extended = list(resolver.last_extended)
     gap_note = resolver.gap_note(primary["alpha_v"])
 
-    # The airfoils change, so the cache starts empty, except the entries of
-    # the flap geometry: the leg-force rules of a lattice with chordwise
+    # The airfoils change. Keep the section rule and the flap geometry.
+    # The leg-force rules of a lattice with chordwise
     # controls come from the lattice before the flap turn and cannot be
     # found again from its points.
-    keep = ("flap_hinges", "flap_field", "flap_points_clean", "leg_force_rules")
+    keep = ("flap_hinges", "flap_field", "flap_points_clean", "leg_force_rules", "llt_section_point")
     loads_lattice = dataclasses.replace(
         lattice, airfoils=list(lattice.airfoils),
         geom_cache={k: lattice.geom_cache[k] for k in keep if k in lattice.geom_cache}, kernel_cache=None,

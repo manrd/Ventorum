@@ -192,13 +192,18 @@ a minor version can change a public interface.
 ### Changed
 
 - The numerical lifting lines (linear, nonlinear, viscous coupling, CPU and
-  GPU, gradients) use Weissinger section points on surfaces with a
-  quarter-chord segment sweep above 1 deg: the two-dimensional section
-  velocity is removed once and the loads stay on the physical bound line.
-  Swept wings now converge with the strip count; up to 45 deg of sweep the
-  trust limit becomes a note, above 45 deg the LOW limit stays. Straight
-  quarter-chord wings do not change. The swept rows of the verification
-  case V4 change for this reason.
+  GPU, gradients) use Weissinger section points (three-quarter chord) on all
+  surfaces by default: the two-dimensional section velocity is removed once
+  and the loads stay on the physical bound line. Swept wings now converge
+  with the strip count and agree with the vortex lattice; straight wings
+  move toward the vortex lattice. The new option `section_point` of
+  `LLTSettings` selects "weissinger" (default), "quarter_chord" (the
+  classical Phillips and Snyder line, for elliptic-wing and Glauert checks)
+  or "auto" (Weissinger only above 1 deg of quarter-chord sweep). All
+  lifting-line results change; the verification report is regenerated (V4,
+  V5 and the lifting-line rows of later cases). Up to 45 deg of sweep the
+  trust limit becomes a note, and the error model does not apply its sweep
+  factor to Weissinger surfaces until a recalibration.
 - The numerical lifting lines (linear, nonlinear, their GPU batches and the
   viscous lifting-line coupling) rate a wing LOW or worse when one
   quarter-chord segment of the main surface has more than 1 deg of sweep

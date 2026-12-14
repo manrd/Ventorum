@@ -17,6 +17,7 @@ from ventorum.geometry.lattice import build_lattice
 from ventorum.reference import elliptic_wing_cl_alpha, wing_sections_elliptic
 from ventorum.solvers.factory import make_solver
 from ventorum.solvers.lattice_base import quarter_chord_sweep_deg
+from ventorum.solvers.linear import LLTSettings
 from ventorum.viscous.alpha_correction import solve_viscous
 
 PATHS = ("linear", "nonlinear", "viscous_llt")
@@ -67,9 +68,10 @@ def _check_free(result):
     assert result.totals.trust.factors["numerical"] == 0
 
 
-def _solve(geometry, path, n_panels=24, alpha_deg=2.0):
+def _solve(geometry, path, n_panels=24, alpha_deg=2.0, section_point="auto"):
     condition = vt.FlightCondition(V_inf=30.0, alpha=np.radians(alpha_deg))
-    settings = vt.SolverSettings(n_panels=n_panels, solver_type="nonlinear" if path == "nonlinear" else "linear")
+    settings = LLTSettings(n_panels=n_panels, solver_type="nonlinear" if path == "nonlinear" else "linear",
+                           section_point=section_point)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         if path == "viscous_llt":
@@ -77,22 +79,82 @@ def _solve(geometry, path, n_panels=24, alpha_deg=2.0):
         return vt.analyze(geometry, condition, settings)
 
 
-@pytest.fixture
-def original_line(monkeypatch):
-    """Retain the drift and trust checks for the uncorrected Phillips and Snyder line."""
-    from ventorum.geometry import lattice_cache
+def test_section_point_settings():
+    """Keep the default and reject an unknown rule, also after an edit."""
+    settings = LLTSettings(solver_type="linear")
+    assert settings.section_point == "weissinger"
+    with pytest.raises(ValueError, match="section_point"):
+        LLTSettings(section_point="mid_chord")
+    settings.section_point = "mid_chord"
+    with pytest.raises(ValueError, match="section_point"):
+        vt.analyze(_rect(0.0), settings=settings)
 
-    lattice_cache.clear()
-    monkeypatch.setattr(trust_module, "_llt_weissinger_mask", lambda lat: np.zeros(lat.n_strips, dtype=bool))
-    yield
-    lattice_cache.clear()
+
+@pytest.mark.parametrize("path", PATHS)
+@pytest.mark.parametrize("angle", [0.0, 0.99, 1.0, 1.01, 35.0, 50.0])
+def test_section_point_choice(path, angle):
+    """Alternate rules on one geometry. Check the main-surface model and the switch."""
+    wing = _rect(angle, 6.0)
+    auto = _solve(wing, path)
+    aft = _solve(wing, path, section_point="weissinger")
+    bound = _solve(wing, path, section_point="quarter_chord")
+    repeated = _solve(wing, path)
+    assert np.all(trust_module._llt_weissinger_mask(aft.details["lattice"]))
+    assert not np.any(trust_module._llt_weissinger_mask(bound.details["lattice"]))
+    expected = aft if angle > 1.0 else bound
+    for result in (auto, repeated):
+        np.testing.assert_array_equal(result.spanwise[0].gamma, expected.spanwise[0].gamma)
+        assert result.totals.trust.factors == expected.totals.trust.factors
+    assert abs(aft.totals.CL - bound.totals.CL) > 1e-4
+    if angle > 1.0:
+        _check_limit(bound)
+    error = trust_module.lifting_line_error(aft.totals.AR, 0.0, 1.0)
+    assert aft.totals.trust.factors["error_model"] == pytest.approx(1 - trust_module.error_score(1.3 * error))
+    assert not any("grows with the sweep" in w or "sweep angle" in w for w in aft.totals.trust.warnings)
+    assert sum("Weissinger" in w for w in aft.totals.trust.warnings) == 1
+
+
+@pytest.mark.parametrize("solver", ["linear", "nonlinear"])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)])
+def test_section_point_on_prebuilt_lattice(solver, device, monkeypatch):
+    """Reuse one lattice across single cases and batches without reusing the wrong points."""
+    if device == "gpu" and not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    monkeypatch.setattr(gpu, "_device", device)
+    monkeypatch.setattr(gpu, "_precision", "float64")
+    aircraft = _no_sweep_cases()["swept_tail"]
+    aircraft.compute_reference_values()
+    refs = aircraft.S_ref, aircraft.b_ref, aircraft.c_ref
+    cond = vt.FlightCondition(V_inf=30.0, alpha=np.radians(3.0))
+    method = make_solver(solver)
+    st = LLTSettings(solver_type=solver, n_panels=12)
+    lattice = method.build(aircraft, st, cond)
+    for point in ("auto", "weissinger", "quarter_chord", "auto"):
+        st.section_point = point
+        direct = method.solve(aircraft, cond, st)
+        actual = method.solve_lattice(lattice, cond, st, *refs)
+        batch, = method.solve_batch(lattice, [cond], st, *refs)
+        results = [actual, batch]
+        if device == "gpu":
+            from ventorum.gpu import pipeline
+
+            # A caller can pass a prebuilt lattice directly to the pipeline.
+            results.extend(pipeline.solve_batch(method, lattice, [cond], st, *refs,
+                                                aircraft.moment_reference(), 0, False, 0.0))
+        mask = trust_module._llt_weissinger_mask(direct.details["lattice"])
+        expected = lattice.strip_surface == 1 if point == "auto" else np.full(mask.shape, point == "weissinger")
+        np.testing.assert_array_equal(mask, expected)
+        for result in results:
+            assert result.details["dispatch"]["device"] == device
+            np.testing.assert_allclose(result.details["gamma"], direct.details["gamma"], rtol=1e-12, atol=1e-14)
+            assert result.totals.trust.warnings == direct.totals.trust.warnings
 
 
 def _refine(wing, solver, height):
     condition = vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.1), h=height)
     results = []
     for n in (18, 36, 72):
-        settings = vt.SolverSettings(solver_type=solver, n_panels=n, n_chord=8)
+        settings = LLTSettings(solver_type=solver, n_panels=n, n_chord=8, section_point="quarter_chord")
         result = vt.analyze(wing, condition, settings)
         if solver == "vlm":
             assert not _mesh_note(result)
@@ -108,7 +170,7 @@ def _refine(wing, solver, height):
 ])
 @pytest.mark.filterwarnings("ignore:Lifting line with .*:RuntimeWarning")
 @pytest.mark.filterwarnings("ignore:Lifting line in ground effect .*:RuntimeWarning")
-def test_swept_refinement(case, height, original_line):
+def test_swept_refinement(case, height):
     """Compare lift and drag at equal lift as the strip count increases."""
     wing = _wing(case)
     vlm = _refine(wing, "vlm", height)
@@ -128,7 +190,8 @@ def test_straight_ellipse(solver):
     """Keep the Lanchester–Prandtl result for a straight quarter chord."""
     wing = vt.LiftingSurface(semi_span=4.0, sections=wing_sections_elliptic(4 / np.pi))
     for n in (20, 40, 80):
-        result = vt.analyze(wing, alpha_deg=2.0, solver=solver, n_panels=n)
+        settings = LLTSettings(solver_type=solver, n_panels=n, section_point="quarter_chord")
+        result = vt.analyze(wing, alpha_deg=2.0, settings=settings)
         assert not _mesh_note(result)
         assert result.totals.trust.factors["numerical"] == 0
         assert abs(result.totals.e - 1.0) < 5e-5
@@ -138,13 +201,13 @@ def test_straight_ellipse(solver):
 
 @pytest.mark.parametrize("path", PATHS)
 @pytest.mark.parametrize("sign", [1.0, -1.0])
-def test_sweep_threshold(path, sign, original_line):
+def test_sweep_threshold(path, sign):
     """Apply the limit just above the threshold, aft or forward, and not just below it."""
     # The threshold is a documented value: keep it fixed in the test.
     assert LLT_MESH_SWEEP_DEG == 1.0
-    below = _solve(_rect(sign * 0.9), path)
+    below = _solve(_rect(sign * 0.9), path, section_point="quarter_chord")
     _check_free(below)
-    above = _solve(_rect(sign * 1.1), path)
+    above = _solve(_rect(sign * 1.1), path, section_point="quarter_chord")
     # The error model alone keeps this wing at MODERATE or better.
     assert 1 - above.totals.trust.factors["error_model"] >= 0.65
     assert 1 - below.totals.trust.factors["error_model"] >= 0.65
@@ -152,13 +215,13 @@ def test_sweep_threshold(path, sign, original_line):
 
 
 @pytest.mark.parametrize("path", PATHS)
-def test_crank_with_small_mean_sweep(path, original_line):
+def test_crank_with_small_mean_sweep(path):
     """Use the largest segment sweep of the main surface, not the mean."""
     wing = _wing("crank_small")
     lattice = build_lattice(vt.Aircraft(surfaces=[wing]), vt.SolverSettings(n_panels=24), collocation="llt")
     assert quarter_chord_sweep_deg(lattice, 0) < LLT_MESH_SWEEP_DEG
     assert lattice_max_quarter_chord_sweep_deg(lattice, 0) > LLT_MESH_SWEEP_DEG
-    _check_limit(_solve(wing, path))
+    _check_limit(_solve(wing, path, section_point="quarter_chord"))
 
 
 def _no_sweep_cases():
@@ -240,13 +303,13 @@ def test_convergence_penalty_applies_once():
 @pytest.mark.parametrize("solver", ["linear", "nonlinear"])
 @pytest.mark.parametrize("precision", ["float32", "float64"])
 @pytest.mark.parametrize("case", ["tapered", "crank_small", "dihedral"])
-def test_swept_gpu_batch(solver, precision, case, original_line):
+def test_swept_gpu_batch(solver, precision, case):
     """Check the same warning, rating and loads on both devices."""
     if not gpu.available():
         pytest.skip(gpu.unavailable_reason())
     wing = _no_sweep_cases()["dihedral"] if case == "dihedral" else _wing(case)
     aircraft = vt.Aircraft(surfaces=[wing])
-    settings = vt.SolverSettings(solver_type=solver, n_panels=18)
+    settings = LLTSettings(solver_type=solver, n_panels=18, section_point="quarter_chord")
     old_device, old_precision = gpu.get_device(), gpu._precision
     try:
         gpu.set_precision(precision)
@@ -275,7 +338,7 @@ def test_swept_gpu_batch(solver, precision, case, original_line):
 @pytest.mark.parametrize("path", PATHS)
 @pytest.mark.parametrize("sign", [1.0, -1.0])
 def test_corrected_sweep_limit(path, sign):
-    """Use the verified range only on a corrected line. Keep the error model."""
+    """Use the verified range and the straight-wing error model on a corrected line."""
     for wing in (_rect(sign * 1.1), _wing("crank_small"), _rect(sign * 45.0, 4.0)):
         result = _solve(wing, path)
         _check_free(result)
@@ -405,6 +468,9 @@ def test_corrected_gpu_batch(solver, precision, backend):
             assert cpu.converged and cuda.converged
             _check_free(cuda)
             assert cpu.totals.trust.warnings == cuda.totals.trust.warnings
+            straight_error = trust_module.lifting_line_error(cpu.totals.AR, 0.0, 0.5)
+            assert cuda.totals.trust.factors["error_model"] == pytest.approx(
+                1.0 - trust_module.error_score(1.3 * straight_error))
             for field in ("CL", "CDi", "Cm"):
                 assert getattr(cuda.totals, field) == pytest.approx(
                     getattr(cpu.totals, field), rel=1e-5 if precision == "float32" else 1e-12, abs=1e-14)

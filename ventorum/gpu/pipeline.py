@@ -137,6 +137,11 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
     from ventorum.solvers.core import _unknown_map
     from ventorum.gpu import memory
 
+    if solver.name in ("linear", "nonlinear"):
+        from ventorum.solvers.linear import _section_lattice
+
+        lattice = _section_lattice(lattice, settings)
+
     # One more try after an out-of-memory error of the GPU, with the GPU data
     # of the cached lattices released (see ventorum.gpu.memory). A second
     # error sends the cases to the CPU path. The loop is in this function,

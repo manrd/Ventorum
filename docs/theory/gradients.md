@@ -101,7 +101,10 @@ copy gives `R` with its graph in the inputs (the induced velocity `W_i - U_i` co
 the kernel products, so both paths of the partials apply) and `J` without a graph. A test
 compares `J` with the automatic derivative of `R` (1e-12). The converged state has a
 residual of the order of the solver tolerance, and the gradient has an error of the same
-order. A solve that did not converge is refused. Where a section lift slope `Cl_i'` is
+order. For a nonlinear lifting line, `check_gradients` limits the Newton
+tolerance to 1e-12 for the adjoint state and all finite differences.
+The gradient comparison tolerance stays the same.
+A solve that did not converge is refused. Where a section lift slope `Cl_i'` is
 zero or negative inside the table (past the maximum lift) the gradient is local and the
 solution may not be unique; the result warns. An angle outside the table also has a zero
 slope (the polar keeps its end value); the note on the angles outside the table covers

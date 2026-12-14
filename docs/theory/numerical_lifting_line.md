@@ -7,9 +7,10 @@ the section equations of W. F. Phillips and D. O. Snyder (2000). Each strip
 carries one [horseshoe](vortex_kernels.md) with its bound vortex on the
 quarter chord. The linear solver uses a linear section lift curve. The
 nonlinear solver reads a polar and solves the equations with Newton's
-method. Straight surfaces retain the Lanchester–Prandtl lifting-line theory.
-Swept surfaces use the section points of J. Weissinger (1947) and the
-velocity correction of O. Cayon, M. Gaunaa and R. Schmehl (2023).
+method. With the automatic rule, straight surfaces retain the
+Lanchester–Prandtl lifting-line theory. Surfaces above the sweep threshold
+use the section points of J. Weissinger (1947) and the velocity
+correction of O. Cayon, M. Gaunaa and R. Schmehl (2023).
 
 ## Equations
 
@@ -64,7 +65,7 @@ The solve converges when $\max_i |R_i| / (V_\infty^2 dA_i)$, the largest error i
 ### Section points and swept lines
 
 Let $Q_i$ [m] be the point on the quarter-chord vortex at the mid parameter
-of the spanwise spacing. On a straight line the section influence is the
+of the spanwise spacing. With `section_point="quarter_chord"` the section influence is the
 horseshoe velocity per unit circulation at $Q_i$. The strip's own straight
 bound segment induces zero velocity there.
 
@@ -128,6 +129,14 @@ The remaining equation is Weissinger tangency for zero camber. The
 receiver stays a finite distance from the bound line as the mesh changes.
 This choice needs no joint length or blend parameter.
 
+On an infinite swept wing, the perpendicular distance from the receiver
+to the vortex is $d=c\cos\Lambda/2$ [m]. The downwash magnitude is
+$\Gamma/(2\pi d)$ [m/s]. Tangency at small incidence therefore gives
+$dC_l/d\alpha=2\pi\cos\Lambda$ per radian for a section of slope
+$2\pi$ per radian. The [vortex core](vortex_kernels.md) multiplies the
+downwash by $d^2/(d^2+r_c^2)$. The long-wing test checks the middle of
+each semi-span with the default core and in the zero-core limit.
+
 Use this influence in the linear equation, the nonlinear residual and its
 Jacobian. The method retains the Phillips and Snyder lift normalization.
 It uses equation 3 of Cayon et al. for the section velocity. Their full
@@ -173,7 +182,7 @@ A linear airfoil has the constants $a_0$, $\alpha_{L0}$, $C_{d0}$ and $C_{m0}$. 
 
 ## Envelope
 
-- **Sweep.** Use Weissinger points on an entire surface when any quarter-chord segment exceeds `LLT_MESH_SWEEP_DEG` (1 deg) in either direction. This keeps one rule across a crank. A swept tail does not move the points of a straight wing. At the threshold the original drift is small compared with the difference between the straight lifting line and the vortex lattice. The discrete change of method can cause a step in the result. Keep the same rule when taking gradients. The [trust rating](trust_score.md) remains LOW or worse above 45 deg of main-surface segment sweep. The error model can give a lower rating anywhere.
+- **Sweep.** The default `section_point="weissinger"` uses Weissinger points on every surface. The [automatic rule](../user/solvers.md#choose-the-section-point) selects Weissinger points on an entire surface when any quarter-chord segment exceeds `LLT_MESH_SWEEP_DEG` (1 deg) in either direction. This keeps one rule across a crank. A swept tail does not move the points of a straight wing. The discrete change of method can cause a step in the result. Set `section_point="weissinger"` or `"quarter_chord"` to keep the same rule on all surfaces when taking gradients. The [trust rating](trust_score.md) remains LOW or worse above 45 deg of main-surface segment sweep with Weissinger points and above 1 deg with quarter-chord points.
 - **Kinks.** The lifting line is not verified at a winglet kink. A fold above `ventorum.core.trust.WINGLET_KINK_NOTE_DEG` inside a surface or at a joined edge (a winglet) gives a run-time warning without a penalty. In a winglet study the induced drag changed with the spanwise spacing and did not converge. Use the vortex lattice for winglets. Dihedral, a gull break and the folds of a tail do not limit the rating.
 - **Root dihedral.** As for the vortex lattice (see [Vortex lattice](vortex_lattice.md), Envelope), the near-field CL of a flat wing with root dihedral increases by about the same step at each doubling of the spanwise panel count. The result gets a trust note without a penalty.
 - **Ground effect.** One horseshoe per strip cannot follow the chordwise variation of the image flow. The lifting line is refused below `LLT_GE_MIN_H_OVER_C` (the smallest clearance divided by the largest physical chord) and gives a note below `LLT_GE_WARN_H_OVER_C` ([V7](../verification_report.md)).
@@ -185,14 +194,15 @@ A linear airfoil has the constants $a_0$, $\alpha_{L0}$, $C_{d0}$ and $C_{m0}$. 
 
 - `ventorum.solvers.linear.LinearLLTSolver` and `ventorum.solvers.nonlinear.NonlinearLLTSolver` (both on `ventorum.solvers.lattice_base.LatticeSolver`).
 - `ventorum.solvers.core`: `assemble_llt_linear`, `solve_llt_linear`, `solve_llt_linear_batch` (all angles of a sweep in one kernel call and one call of the dense solver), `solve_llt_nonlinear`.
-- The lattice keeps `collocation="llt"`, one panel per strip and the physical point $Q_i$ in `lattice.cp`. The solver builds the section points separately.
+- The lattice keeps `collocation="llt"`, one panel per strip and the physical point $Q_i$ in `lattice.cp`. The solver builds the section points separately. To assemble a matrix for a fixed rule, pass `LLTSettings` to `LinearLLTSolver.build` and pass its lattice to `assemble_llt_linear`. The generic `assemble_system_matrix` diagnostic uses the default section rule.
 - The GPU pipelines (`ventorum.gpu`) solve the same equations in float32 or float64.
 
 ## Verification
 
 - [V1](../verification_report.md): elliptic wing, both solvers.
 - [V2](../verification_report.md): rectangular and tapered wings against Glauert's solution.
-- V4 and V5 of the verification script compare sweep and taper. The original [verification report](../verification_report.md) describes the uncorrected method.
+- [V4 and V5](../verification_report.md) check sweep and taper with automatic section points. V4 also measures the step at the switch.
+- `tests/test_analytical_verification.py` checks the infinite swept-wing lift slope with Weissinger points.
 - `tests/test_swept_llt.py` compares $C_L$ and $C_{D_i}/C_L^2$ under spanwise refinement with the vortex lattice. The cases include the nominal swept planform of [D. Küchemann, J. Weber and G. G. Brebner, ARC R&M 2882, Part II](https://reports.aerade.cranfield.ac.uk/handle/1826.2/3441), a tapered wing in free air and ground effect, and a cranked wing. A separate test checks the straight elliptic wing.
 - [V7](../verification_report.md): lift increment in ground effect against the vortex lattice.
 

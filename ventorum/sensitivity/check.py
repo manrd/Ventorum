@@ -269,7 +269,10 @@ def check_gradients(
     condition : FlightCondition
         Flight condition.
     settings : SolverSettings or None
-        Solver settings.
+        Solver settings. For the nonlinear lifting line, the check limits
+        the Newton tolerance on the section lift coefficient to 1e-12.
+        The adjoint and the finite differences use the same limit.
+        The check does not change the caller's settings.
     outputs : tuple of str
         Scalar outputs to check.
     wrt : tuple of str
@@ -384,13 +387,15 @@ def check_gradients(
     from ventorum.sensitivity.adjoint import _check_names, gradients
     from ventorum.sensitivity.errors import GradientScopeError
     from ventorum.solvers.factory import resolve_solver_type
+    from ventorum.utils.validation import validate_solver_settings
 
     outs, ins = _check_names(outputs, wrt)
-    st0 = settings.clone() if settings is not None else SolverSettings()
+    st = settings.clone() if settings is not None else SolverSettings()
+    validate_solver_settings(st)
+    canonical = resolve_solver_type(st.solver_type)
     mach = getattr(condition, "mach", None)
     mach_on = mach is not None and float(mach) > 0.0
     if mach_on:
-        canonical = resolve_solver_type(st0.solver_type)
         if canonical != "vlm":
             raise GradientScopeError(
                 f"check_gradients is not supported with compressibility correction "
@@ -399,7 +404,10 @@ def check_gradients(
             raise GradientScopeError(
                 "check_gradients is not supported with compressibility correction "
                 "(mach > 0) in ground effect.")
-    st = settings.clone() if settings is not None else SolverSettings()
+    if canonical == "nonlinear":
+        # The adjoint differentiates the converged equations. A loose
+        # tolerance can leave the finite differences on the linear start.
+        st.tolerance = min(st.tolerance, 1e-12)
     ac = Aircraft(name="SingleWing", surfaces=[geometry]) if isinstance(geometry, LiftingSurface) else geometry
     axes = "body"
     grad_res = gradients(ac, condition, st, outputs=outs, wrt=ins, axes=axes, method=method)
@@ -571,11 +579,11 @@ def check_gradients(
                 for o in outs:
                     details[f"{o}:controls.{name}"]["one_sided"] = side
     if "sections" in ins:
-        from ventorum.solvers.factory import make_solver, resolve_solver_type
+        from ventorum.solvers.factory import make_solver
 
         ac2 = ac.clone()
         ac2.compute_reference_values()
-        solver = make_solver(resolve_solver_type(st.solver_type))
+        solver = make_solver(canonical)
         lat0 = solver.build(ac2, st, condition)
         base_props = {
             "a0": np.asarray(lat0.a0, dtype=float),
@@ -639,12 +647,10 @@ def check_gradients(
             _record("reference", f"reference.ref_point[{k}]", grads, fd, float(ac2.c_ref))
     if "planform" in ins:
         from ventorum.sensitivity import planform as PF
-        from ventorum.solvers.factory import resolve_solver_type
 
         ac2 = ac.clone()
         ac2.compute_reference_values()
         c_ref = float(ac2.c_ref)
-        canonical = resolve_solver_type(st.solver_type)
         collocation = "vlm" if canonical == "vlm" else "llt"
         base_geom = PF.build_planform(ac, st, collocation)
         mirror_auto = set(base_geom.mirror_ref_auto)
@@ -697,9 +703,8 @@ def check_gradients(
             _record("planform", tgt["suffix"], grads, fd, tgt["scale"])
     if "nodes" in ins:
         from ventorum.geometry.deformation import undeformed_nodes
-        from ventorum.solvers.factory import resolve_solver_type
+
         ac2 = ac.clone()
-        canonical = resolve_solver_type(st.solver_type)
         solver_name = "vlm" if canonical == "vlm" else "linear"
         base_nodes = undeformed_nodes(ac2, st, solver=solver_name)
         disp0 = {s.name: (s.node_displacements.clone() if s.node_displacements is not None else None)

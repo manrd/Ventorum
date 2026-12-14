@@ -5,6 +5,7 @@ import pytest
 
 import ventorum as vt
 from ventorum import gpu
+from ventorum.solvers.linear import LLTSettings
 
 
 @pytest.fixture
@@ -21,18 +22,19 @@ def float64_cpu():
 
 
 @pytest.mark.parametrize("solver", ["linear", "nonlinear"])
+@pytest.mark.parametrize("sweep_deg", [0.0, 35.0])
 @pytest.mark.filterwarnings("ignore:Lifting line with .*:RuntimeWarning")
-def test_weissinger_lift_derivative(solver, float64_cpu):
+def test_weissinger_lift_derivative(solver, sweep_deg, float64_cpu):
     """Recover the one-row vortex lattice at zero incidence and slope 2 pi per radian."""
     wing = vt.LiftingSurface(
-        semi_span=3.0, sweep_le=np.radians(35.0),
+        semi_span=3.0, sweep_le=np.radians(sweep_deg),
         sections=[vt.WingSection(eta, 1.0) for eta in (0.0, 1.0)],
     )
     condition = vt.FlightCondition(V_inf=30.0, alpha=0.0)
 
     def slope(name):
-        settings = vt.SolverSettings(solver_type=name, n_panels=12, n_chord=1, spacing="uniform",
-                                     wake_alignment="body")
+        settings = LLTSettings(solver_type=name, n_panels=12, n_chord=1, spacing="uniform",
+                               wake_alignment="body", section_point="weissinger")
         grad = vt.gradients(wing, condition, settings, outputs=("CL",), wrt=("alpha",), method="reference")
         assert grad.symmetric
         return grad.jacobian["CL"]["alpha"]
@@ -42,6 +44,23 @@ def test_weissinger_lift_derivative(solver, float64_cpu):
     expected = slope("vlm")
     assert expected > 0.0
     assert slope(solver) == pytest.approx(expected, rel=1e-12, abs=1e-14)
+
+
+@pytest.mark.filterwarnings("ignore:Lifting line with .*:RuntimeWarning")
+def test_nonlinear_swept_check_default_tolerance(float64_cpu):
+    """Resolve the nonlinear slope when the linear start meets the usual lift tolerance."""
+    wing = vt.LiftingSurface(
+        semi_span=1.5, sweep_le=np.radians(45.0),
+        sections=[vt.WingSection(eta, 1.0) for eta in (0.0, 1.0)],
+    )
+    condition = vt.FlightCondition(V_inf=30.0, alpha=np.radians(0.2))
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=12)
+    tolerance = settings.tolerance
+    report = vt.check_gradients(wing, condition, settings, outputs=("CL", "CDi", "Cm"), wrt=("alpha",))
+    assert settings.tolerance == tolerance
+    assert report["rtol"] == 1e-6
+    assert report["compared"] == 3
+    assert report["pass"], report["reasons"]
 
 
 @pytest.mark.slow
