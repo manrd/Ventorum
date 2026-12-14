@@ -188,8 +188,9 @@ The study solves five meshes (three levels in each direction), so it costs about
 
 ## Use strip boundary layers
 
-Use `coupling="v2_strip_ibl"` to study how boundary-layer displacement
-changes the pressure on a thick wing. Start with a straight wing in
+The `coupling="v2_strip_ibl"` option is **experimental**. Each call
+issues a `RuntimeWarning`. Use it to study how boundary-layer displacement
+changes pressure on a thick wing. Start with a straight wing in
 attached flow. The default viscous coupling (`"v1"`) uses section
 polars. V2 solves the boundary layers on the panel sections, so pass
 `None` for the polars. Both options use `solve_viscous`.
@@ -204,6 +205,18 @@ Use free air (`h=None`), incompressible flow (`mach=None`), zero body
 rates and `panel_kutta="morino"`. Each strip must have one skin row
 and one shedding edge. A control that splits a strip into several
 rows can prevent a solve.
+
+Keep the quarter-chord sweep of **each segment** between 5 deg
+forward and 20 deg aft, inclusive. V2 checks the untwisted geometry,
+including taper and explicit section offsets. A short segment at a
+rounded tip can exceed the limit even if the main wing is straight.
+The limits come from convergence checks on two meshes at low incidence.
+They do not establish accuracy or guarantee convergence within the range.
+
+The viscous wake sheet follows body `+x` for one local chord. Its
+direction stays fixed at incidence. The cut ends the calculation of
+wake growth. Large wake deflection or further mixing can make the
+profile drag estimate inaccurate.
 
 This example uses a coarse span mesh. The speed sets the chord Reynolds
 number for a chord of 1 m and a density of 1 kg/m³.
@@ -238,13 +251,15 @@ places the trips at 5 % and 10 % chord. Natural transition can occur
 before a trip. The trip model omits the drag of the roughness itself.
 
 * Check `converged` and `totals.trust` first. A failed wake join on even
-  one strip gives `UNRELIABLE` and a note. Exclude unconverged conditions.
-  The solver returns NaN for their profile and total drag. Use the last
-  panel field only for diagnosis.
+  one strip gives `UNRELIABLE` and a note. If the coupling fails,
+  **CL and Cm are invalid**. The solver returns NaN for `totals.CL`,
+  `totals.Cm`, span efficiency, profile drag and total drag.
+  Use the last panel field and strip values only for diagnosis.
 * Read `details["x_transition"]` and `details["separated"]` in strip
   order, with upper then lower columns. Each entry of `details["strip_ibl"]`
   gives the local skin friction `Cf`, wake data and solution status.
   A negative friction coefficient at a station flags local reversal.
+  The `strip_separation` factor caps trust at MODERATE or lower.
   This flag alone cannot identify wing stall.
 * Check `te_speed_jump` in each strip entry. It gives the upper minus
   lower downstream speed at the last panel centres divided by `V_inf`.
@@ -264,7 +279,9 @@ before a trip. The trip model omits the drag of the roughness itself.
   `spanwise[0].Cd_profile` gives the first surface's strip estimates.
   Do not add `details["CD_friction"]` or the near-field pressure drag
   to this total.
-* Increase `n_chord` and `n_panels` separately. Compare transition,
+* Increase `n_chord` and `n_panels` separately. Coarse panels can contain
+  several layer intervals. Use the strip's `coordinates` to locate
+  its stations. Compare transition,
   pressure and loads at the same span fractions. The automatic inviscid
   mesh estimate does not apply. Check tip strips individually. V2 omits
   spanwise transport and crossflow transition. A converged result on a

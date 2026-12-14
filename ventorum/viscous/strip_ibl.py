@@ -15,9 +15,10 @@ import numpy as np
 
 from ventorum.aero.system import freestream_direction, has_rates
 from ventorum.airfoil import airfoil
+from ventorum.core import trust
 from ventorum.core.datatypes import FlightCondition
 from ventorum.core.errors import InputError
-from ventorum.core.trust import evaluate_aerodynamic_trust
+from ventorum.geometry.lattice import surface_reference_line
 from ventorum.panel2d import coupling, vii, viscous
 from ventorum.panel2d.solver import panel_layout
 from ventorum.solvers.factory import make_solver
@@ -27,6 +28,40 @@ from ventorum.viscous.alpha_correction import _PanelCoupling, strip_reynolds_num
 from ventorum.viscous.strip_panel import StripPanel
 
 _N_WAKE = 30  # Ventorum-2D default, over one reference chord.
+_MIN_INTERVALS = 40  # Layer intervals per side on the panel section.
+_SWEEP_RANGE_DEG = (-5.0, 20.0)  # Two-grid convergence check on a swept rectangular wing.
+
+
+def _check_sweep(surface):
+    """Check the signed quarter-chord sweep [deg] of each untwisted segment."""
+    sections = sorted(surface.sections, key=lambda section: section.y_frac)
+    eta = np.array([section.y_frac for section in sections])
+    chord = np.array([section.chord for section in sections])
+    x, y, z = surface_reference_line(surface, eta)
+    dx = np.diff(x + 0.25 * chord)
+    span = np.hypot(np.diff(y), np.diff(z))
+    angle = np.degrees(np.arctan2(dx, span))
+    low, high = _SWEEP_RANGE_DEG
+    # Allow round-off in the projection at the two limits.
+    if np.any((angle < low - 1e-12) | (angle > high + 1e-12)):
+        raise InputError(f"V2 requires quarter-chord sweep from {low:g} to {high:g} deg "
+                         f"on every segment of {surface.name}.")
+
+
+def _smooth_centres(length):
+    """Filter signed velocities [-] once on the arc grid [m].
+
+    Use the three-point filter of R. Shapiro (1970). For unequal
+    intervals, interpolate the two neighbours at the centre in arc
+    length. This preserves a linear velocity through stagnation.
+    """
+    d = 0.5 * (length[:-1] + length[1:])
+    f = np.eye(len(length))
+    i = np.arange(1, len(length) - 1)
+    f[i, i] = 0.5
+    f[i, i - 1] = 0.5 * d[1:] / (d[1:] + d[:-1])
+    f[i, i + 1] = 0.5 * d[:-1] / (d[1:] + d[:-1])
+    return f
 
 
 def _node_map(length):
@@ -59,24 +94,54 @@ class _Strip:
     wake_s: np.ndarray
     scale: np.ndarray
 
-    def bind(self, response):
-        """Extract the response of this strip to its own sources [-]."""
+    def bind(self, response, subdivisions=1):
+        """Map the local response [-] to the layer stations.
+
+        Keep every original vertex. Interpolate the signed speeds in
+        arc length [m] and hold the nearest value at either end. Use
+        the mean logarithmic source term of Katz and Plotkin (2001,
+        chapter 10) as in the sharp wake of Ventorum-2D. The signed
+        skin tangent points against increasing contour distance.
+        """
         self.block = response[np.ix_(self.ids, self.ids)]
-        self.nodes = _node_map(self.length)
+        self.n_skin = len(self.length)
+        self.subdivisions = subdivisions
+        local = self.block * self.scale
+        if subdivisions > 1:
+            mid = np.cumsum(self.length) - 0.5 * self.length
+            self.length = np.repeat(self.length / subdivisions, subdivisions)
+            fine = np.cumsum(self.length) - 0.5 * self.length
+            t = np.arange(len(self.length) + 1) / subdivisions
+            self.section = np.column_stack([np.interp(t, np.arange(len(x)), x) for x in self.section.T])
+            interpolate = np.column_stack([np.interp(fine, mid, col) for col in np.eye(self.n_skin)])
+            # A subinterval supplies its fraction of the parent source.
+            skin = np.repeat(local[:, :self.n_skin] / subdivisions, subdivisions, axis=1)
+            local = np.column_stack([skin, local[:, self.n_skin:]])
+        self.nodes = _node_map(self.length) @ _smooth_centres(self.length)
+        if subdivisions > 1:
+            self.nodes = self.nodes @ interpolate
         self.layout = panel_layout([self.section])
         if not self.layout.sharp[0]:
             raise InputError("V2 requires a sharp trailing edge on each panel section cut.")
-        n = len(self.length)
-        local = self.block * self.scale
-        self.gamma_src = self.nodes @ local[:n]
-        self.q_src = local[n:]
+        self.gamma_src = self.nodes @ local[:self.n_skin]
+        self.q_src = local[self.n_skin:]
+        j = np.arange(1, len(self.length))
+        self.gamma_src[j, j] += 1.0 / (2.0 * np.pi)
+        self.gamma_src[j, j - 1] -= 1.0 / (2.0 * np.pi)
+
+    def sources(self, sigma):
+        """Return area-scaled panel sources [-] from layer flux differences."""
+        if self.subdivisions > 1:
+            n = len(self.length)
+            sigma = np.r_[sigma[:n].reshape(self.n_skin, self.subdivisions).mean(axis=1), sigma[n:]]
+        return self.scale * sigma
 
     def setup(self, field, source, condition, ncrit, xtr):
         """Anchor the on-strip interaction to the current wing field [-]."""
         # Remove the current contribution of this strip before Newton
         # adds its new sources. The other strips retain their influence.
         base = field[self.ids] - self.block @ source[self.ids]
-        n = len(self.length)
+        n = self.n_skin
         direction = self.axes @ freestream_direction(condition.alpha, condition.beta)
         alpha = np.degrees(np.arctan2(direction[1], direction[0]))
         wake = self.section[0] + self.wake_s[:, None] * self.axes[:, 0]
@@ -189,7 +254,7 @@ def _iterate(rows, panel, condition, ncrit, xtr, tol, max_iter, relaxation):
                     layers[i] = (setup, result)
             if result.converged:
                 _, _, m = vii.host_edge(setup, result.state)
-                trial[row.ids] = row.scale * (vii._source_matrix(setup, result.state) @ m)
+                trial[row.ids] = row.sources(vii._source_matrix(setup, result.state) @ m)
         if not all(_wake_join(*layer) for layer in layers):
             history.append(np.inf)
             if last_step is not None and omega > lower and len(history) < max_iter:
@@ -243,7 +308,7 @@ def _diagnostics(row, setup, result, field):
     for key in ("Cp", "Cl_circulation", "Cd_pressure", "Cl_pressure"):
         data.pop(key)
     n = len(row.length)
-    projected = field[row.ids[:n]]
+    projected = field[row.ids[:row.n_skin]]
     data.update(wake_join=_wake_join(setup, result), Re=setup.re,
                 te_speed_jump=float(projected[0] + projected[-1]), flux_error=np.nan, momentum_error=np.nan)
     if result.converged:
@@ -254,6 +319,30 @@ def _diagnostics(row, setup, result, field):
         momentum = result.ue[i]**2 * result.state.x[i, 0]
         data["momentum_error"] = float((momentum[2] - momentum[1] - momentum[0]) / row.chord)
     return data
+
+
+def _separation_trust(totals, separated):
+    """Apply one viscous envelope penalty for any local flow reversal.
+
+    Use the magnitude of the existing viscous branch penalty. A local
+    reversal alone gives no evidence of multiple solution branches.
+    Keep the mesh score as a separate cap, as in the steady solver.
+    """
+    if not np.any(separated):
+        return
+    old = totals.trust
+    factors = {**old.factors, "strip_separation": trust.POST_STALL_BRANCH_PENALTY}
+    cap = 1.0 - sum(value for key, value in factors.items() if key != "error_model")
+    score = min(old.score, max(0.0, cap))
+    rating = "UNRELIABLE"
+    if score >= trust.RATING_SCORE_MODERATE:
+        rating = "MODERATE"
+    elif score >= trust.RATING_SCORE_LOW:
+        rating = "LOW"
+    rating = min(old.rating, rating, key=trust.TRUST_RATING_ORDER.index)
+    cl, cdi, ld = trust.uncertainty_bands(totals.CL, totals.CDi, totals.CD_total, score)
+    totals.trust = replace(old, factors=factors, rating=rating, score=score,
+                           uncertainty_CL=cl, uncertainty_CDi=cdi, uncertainty_LD=ld)
 
 
 class _StripCoupling(_PanelCoupling):
@@ -287,7 +376,8 @@ class _StripCoupling(_PanelCoupling):
         if self.operator is None:
             self.operator = StripPanel(solver, cfg, self.tangent, self.wake_s)
             for row in self.rows:
-                row.bind(self.operator.response)
+                subdivisions = int(np.ceil(2 * _MIN_INTERVALS / len(row.length)))
+                row.bind(self.operator.response, subdivisions)
         source, field, layers, history, backtracks = _iterate(
             self.rows, self.operator, condition, self.ncrit, self.xtr, self.tol, self.max_iter, self.relaxation,
         )
@@ -314,7 +404,9 @@ class _StripCoupling(_PanelCoupling):
                     if note:
                         notes.append(f"Strip {i}. {note}")
         if not result.converged:
-            notes.append("The V2 strip iteration did not converge. Use the last panel state for diagnostics only.")
+            totals.CL = totals.Cm = totals.e = np.nan
+            notes.append("The V2 strip iteration did not converge. CL and Cm are invalid. "
+                         "Use the last panel state for diagnostics only.")
         full = [dict(row) for row in self.full(np.asarray(data, dtype=object))]
         cd = np.array([r["Cd"] if result.converged else np.nan for r in full])
         friction = np.array([r["Cd_friction"] if result.converged else np.nan for r in full])
@@ -329,7 +421,7 @@ class _StripCoupling(_PanelCoupling):
                  x_transition=np.array([r["transition_positions"] for r in full]),
                  separated=np.array([r["separation_flags"] for r in full]))
         d["dispatch"]["reason"] = "V2 uses CPU float64. GPU strip coupling is unavailable. " + d["dispatch"]["reason"]
-        totals.trust = evaluate_aerodynamic_trust(
+        totals.trust = trust.evaluate_aerodynamic_trust(
             AR=self.lattice.geom_cache["main_aspect_ratio"], condition=result.condition, spanwise_list=result.spanwise,
             CL=totals.CL, CDi=totals.CDi, CD_total=totals.CD_total, converged=result.converged,
             n_panels=main_n_span, solver_type=result.solver_type, n_chord=d["panel"]["n_chord"],
@@ -338,6 +430,7 @@ class _StripCoupling(_PanelCoupling):
             CY_farfield=totals.CY_farfield, Cn_trefftz=totals.Cn_trefftz, CDp=totals.CDp,
             Cl=totals.Cl, Cm=totals.Cm, Cn=totals.Cn, kutta="morino", kutta_residual=d["panel_result"].kutta_residual,
         )
+        _separation_trust(totals, d["separated"])
 
 
 def solve_strip_ibl(aircraft, conditions, settings, ncrit, xtr, max_iter, tol, relaxation):
@@ -359,6 +452,7 @@ def solve_strip_ibl(aircraft, conditions, settings, ncrit, xtr, max_iter, tol, r
         if has_rates(condition):
             raise InputError("V2 requires zero body rates.")
     for surf in as_aircraft(aircraft).surfaces:
+        _check_sweep(surf)
         for sec in surf.sections:
             if sec.shape is None:
                 raise InputError(f"V2 needs a section shape on surface {surf.name}.")

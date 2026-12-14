@@ -2281,11 +2281,12 @@ def solve_viscous(
         Potential-flow solver. The panel method matches surface-pressure
         strip lift and also closes the pressure Kutta residual when selected.
     coupling : {"v1", "v2_strip_ibl"}
-        Use the polar correction by default. With ``"v2_strip_ibl"``,
+        Use the polar correction by default. With experimental ``"v2_strip_ibl"``,
         solve the strip integral boundary layers on the thick panel mesh
         and update the wall and wake sources. Give None for ``polars``.
         This option requires Morino Kutta, sharp sections and steady
-        incompressible free air. It uses the CPU in float64.
+        incompressible free air. Each quarter-chord segment must have
+        sweep from -5 to 20 deg. It uses the CPU in float64.
     ncrit : float
         Critical amplification exponent [-] for free transition in V2.
     xtr : tuple of float
@@ -2327,6 +2328,8 @@ def solve_viscous(
         sets lift and moment. The strip wake losses give ``totals.CDp``.
         See ``details["strip_ibl"]`` for the stations of each strip and
         ``details["CD_friction"]`` for the separate friction estimate [-].
+        If V2 fails to converge, CL, Cm, span efficiency, profile drag
+        and total drag are NaN. Use the panel field for diagnosis only.
         The fields below describe V1. ``totals.CDp`` is the
         profile drag from the polars at the solved angles and ``totals.CDi``
         the induced drag. ``details`` holds ``delta`` [rad] and
@@ -2412,6 +2415,9 @@ def solve_viscous(
     whose polar is a table with a height axis raises ``ValueError``: give
     a free-air polar for its surface in the polar dict.
     """
+    if coupling == "v2_strip_ibl":
+        warnings.warn("The V2 strip boundary-layer coupling is experimental. Check convergence and trust.",
+                      RuntimeWarning, stacklevel=2)
     model_str = str(model).lower()
     if model_str not in ("vlm", "llt", "panel3d"):
         raise ValueError(f"model must be 'vlm', 'llt' or 'panel3d', got {model!r}.")

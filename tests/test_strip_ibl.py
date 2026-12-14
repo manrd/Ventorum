@@ -9,6 +9,7 @@ from ventorum.airfoil import airfoil
 from ventorum.core.constants import MU_SL
 from ventorum.core.datatypes import FlightCondition, LiftingSurface, LinearAirfoil, SolverSettings, WingSection
 from ventorum.panel2d import viscous
+from ventorum.panel2d.solver import solve_inviscid
 from ventorum.solvers.factory import make_solver
 from ventorum.viscous.alpha_correction import solve_viscous
 
@@ -24,6 +25,37 @@ def _wing(ar=8, shape=SHARP, chord=1.0):
 
 def _solve(wing=None, flow=FLOW, settings=GRID, **kw):
     return solve_viscous(wing or _wing(), flow, settings, None, model="panel3d", coupling="v2_strip_ibl", **kw)
+
+
+def test_experimental_warning():
+    for _ in range(2):
+        with pytest.warns(RuntimeWarning, match="experimental"):
+            assert _solve(flow=[]) == []
+    with pytest.warns(RuntimeWarning, match="experimental"), pytest.raises(ValueError, match="relaxation"):
+        _solve(relaxation=0.)
+
+
+@pytest.mark.parametrize("sweep", [-5.01, 20.01, 45.0])
+def test_sweep_refusal(sweep):
+    with pytest.warns(RuntimeWarning, match="experimental"), pytest.raises(ValueError, match="quarter-chord sweep"):
+        _solve(replace(_wing(), sweep_le=np.radians(sweep)))
+
+
+def test_sweep_limits_and_crank():
+    """Check each segment, including explicit offsets and chord changes."""
+    from ventorum.viscous import strip_ibl
+
+    for angle in (-5., 20.):
+        strip_ibl._check_sweep(replace(_wing(), sweep_le=np.radians(angle)))
+    wing = _wing()
+    root, tip = wing.sections
+    # The first quarter chord moves forward despite a straight leading edge.
+    crank = replace(root, y_frac=0.1, chord=0.5)
+    with pytest.raises(ValueError, match="quarter-chord sweep"):
+        _solve(replace(wing, sections=[root, crank, tip]))
+    crank = replace(root, y_frac=0.1, x_le=0.2)
+    with pytest.raises(ValueError, match="quarter-chord sweep"):
+        _solve(replace(wing, sections=[root, crank, tip]))
 
 
 def test_scope_and_inputs():
@@ -70,11 +102,18 @@ def test_rectangular_limit(xtr):
     """Compare the first strip off the centreline with an independent 2D solve."""
     ref = viscous.solve_viscous(SHARP, FLOW.alpha_deg, 1e6, xtr=xtr)
     assert ref.converged, ref.reason
-    r = _solve(_wing(ar=40), settings=replace(GRID, n_panels=8, n_chord=80), xtr=xtr)
+    wing = _wing(ar=40)
+    grid = replace(GRID, n_panels=8, n_chord=80)
+    r = _solve(wing, settings=grid, xtr=xtr)
     assert r.converged, r.details["notes"]
     sw = r.spanwise[0]
     k = len(sw.y) // 2
-    assert abs(sw.Cl[k] - ref.Cl) < 0.03
+    assert abs(sw.Cl[k] - ref.Cl) < 0.01
+    inv = make_solver("panel3d").solve(wing, FLOW, grid)
+    delta = sw.Cl[k] - inv.spanwise[0].Cl[k]
+    delta_ref = ref.Cl - solve_inviscid(SHARP, FLOW.alpha_deg).Cl_pressure
+    assert delta_ref < 0
+    assert delta == pytest.approx(delta_ref, rel=0.15, abs=1e-14)
     assert abs(sw.Cm_section[k] - ref.Cm) < 0.0075
     assert abs(sw.Cd_profile[k] - ref.Cd) < 0.0015
     np.testing.assert_allclose(r.details["x_transition"][k], ref.x_transition, rtol=0, atol=0.08)
@@ -230,6 +269,8 @@ def test_iteration_limit():
     assert not r.converged
     assert r.totals.trust.rating == "UNRELIABLE"
     assert not np.isfinite(r.totals.CD_total)
+    assert np.isnan([r.totals.CL, r.totals.Cm, r.totals.e]).all()
+    assert np.isfinite(r.details["panel_result"].CL)
     assert any("converge" in note for note in r.details["notes"])
 
 
@@ -271,6 +312,7 @@ def test_failed_join(monkeypatch):
     assert not r.converged
     assert r.totals.trust.rating == "UNRELIABLE"
     assert not np.isfinite(r.totals.CDp)
+    assert np.isnan([r.totals.CL, r.totals.Cm]).all()
     assert sum(not row["wake_join"] for row in r.details["strip_ibl"]) == 2
     assert any("wake join" in note for note in r.details["notes"])
 
@@ -303,3 +345,153 @@ def test_fixed_outer_field_and_source_balance():
     # The signed projection needs one crossing. A second reversal fails.
     setup.sys.gamma_inv[2] = -1
     assert not strip_ibl._solve_layer(setup, None, 1e-6, 50).converged
+
+
+@pytest.mark.slow
+def test_coarse_free_transition():
+    """Resolve the lower layer before transition at 4 deg on a coarse wing."""
+    r = _solve(flow=replace(FLOW, alpha=np.radians(4.0)), settings=replace(GRID, n_panels=6, n_chord=48))
+    assert r.converged, r.details["notes"]
+    assert r.residual_history[-1] < 1e-6
+    assert all(row["wake_join"] for row in r.details["strip_ibl"])
+
+
+@pytest.mark.slow
+def test_swept_convergence():
+    wing = replace(_wing(), sweep_le=np.radians(15.0))
+    r = _solve(wing, settings=replace(GRID, n_panels=6, n_chord=48))
+    assert r.converged, r.details["notes"]
+    assert r.residual_history[-1] < 1e-6
+    assert np.isfinite([r.totals.CL, r.totals.Cm, r.totals.CDp]).all()
+    assert all(row["wake_join"] for row in r.details["strip_ibl"])
+
+
+def test_separation_cap():
+    """Apply one viscous penalty even when both sides have local reversal."""
+    from ventorum.core import trust
+    from ventorum.core.datatypes import IntegratedResult, TrustScore
+    from ventorum.viscous import strip_ibl
+
+    score = TrustScore(score=1.0, rating="HIGH", factors={"error_model": 0.0})
+    totals = IntegratedResult(CL=0.3, CDi=0.01, CD_total=0.02, trust=score)
+    strip_ibl._separation_trust(totals, np.array([[False, False]]))
+    assert totals.trust.score == 1.0
+    strip_ibl._separation_trust(totals, np.array([[True, True], [False, True]]))
+    assert totals.trust.score == 1.0 - trust.POST_STALL_BRANCH_PENALTY
+    assert totals.trust.rating == "MODERATE"
+    assert totals.trust.factors["strip_separation"] == trust.POST_STALL_BRANCH_PENALTY
+    assert totals.trust.uncertainty_CL == trust.uncertainty_bands(0.3, 0.01, 0.02, totals.trust.score)[0]
+    totals.trust = replace(score, score=0.25, rating="UNRELIABLE")
+    strip_ibl._separation_trust(totals, np.array([[True, False]]))
+    assert totals.trust.score <= 0.25
+    assert totals.trust.rating == "UNRELIABLE"
+
+
+def test_separation_reaches_wing_trust(monkeypatch):
+    """Inject one local reversal in an otherwise converged strip report."""
+    from ventorum.core import trust
+    from ventorum.viscous import strip_ibl
+
+    report = strip_ibl._diagnostics
+
+    def separated(*args):
+        row = report(*args)
+        row["separation_flags"] = (True, False)
+        return row
+
+    monkeypatch.setattr(strip_ibl, "_diagnostics", separated)
+    r = _solve(ncrit=8.)
+    assert r.converged
+    assert r.totals.trust.factors["strip_separation"] == trust.POST_STALL_BRANCH_PENALTY
+    assert r.totals.trust.factors["post_stall_branch"] == 0
+    assert any("negative skin friction" in note for note in r.totals.trust.warnings)
+
+
+def test_wake_source_and_aitken(monkeypatch):
+    """A wake-only defect with slope -2 needs an Aitken factor of 1/3."""
+    from types import SimpleNamespace
+
+    from ventorum.viscous import strip_ibl
+
+    # Only the last wake interval has a defect change. Couple its
+    # induced speed back to the layer with a known linear response.
+    nodes = SHARP.coords[::4]
+    lengths = np.linalg.norm(np.diff(nodes, axis=0), axis=1)
+    ids = np.arange(len(lengths) + 3)
+    row = strip_ibl._Strip(ids, nodes, np.eye(3)[[0, 2]], 1., lengths, np.array([0., 0.1, 0.5, 1.]), np.ones(len(ids)))
+    row.bind(np.zeros((len(ids), len(ids))))
+    panel = SimpleNamespace(baseline=lambda condition: np.zeros(len(ids)), response=np.eye(len(ids)))
+    fields = []
+
+    def layer(setup, previous, tol, max_iter):
+        fields.append(setup.sys.q_inv[-1])
+        state = strip_ibl.vii.CaseState(np.zeros((setup.n_st, 3)), setup.n // 2)
+        state.x[-1, 1] = (1 - 2 * fields[-1]) * setup.sys.wake_len[-1]
+        return strip_ibl.vii.NewtonResult(state, np.ones(setup.n_st), True, 1, 0., "")
+
+    monkeypatch.setattr(strip_ibl, "_solve_layer", layer)
+    monkeypatch.setattr(strip_ibl.vii, "host_edge", lambda setup, state: (None, None, state.x[:, 1]))
+    monkeypatch.setattr(strip_ibl.vii, "_residual_at_one", lambda setup, state: 0.)
+    monkeypatch.setattr(strip_ibl.vii, "_update_structure", lambda setup, state: False)
+    source, _, _, history, _ = strip_ibl._iterate([row], panel, FLOW, 9., (1., 1.), 1e-6, 3, 0.75)
+    np.testing.assert_allclose(fields, [0., 0.75, 1 / 3], rtol=1e-12, atol=1e-14)
+    assert history[-1] < 1e-6
+    assert source[-1] == pytest.approx(1 / 3)
+
+
+def test_signed_velocity_filter():
+    """Check linear precision and decay of the smoothing error in arc length."""
+    from ventorum.viscous import strip_ibl
+
+    errors = []
+    for n in (32, 64, 128):
+        length = np.diff(np.linspace(0., 1., n + 1)**1.5)
+        s = np.cumsum(length) - 0.5 * length
+        f = strip_ibl._smooth_centres(length)
+        np.testing.assert_allclose(f @ (s - 0.4), s - 0.4, rtol=1e-12, atol=1e-14)
+        error = f @ s**2 - s**2
+        np.testing.assert_allclose(error[1:-1], np.diff(s)[1:] * np.diff(s)[:-1] / 2, rtol=1e-12, atol=1e-14)
+        errors.append(max(abs(error)))
+    assert errors[2] < 0.27 * errors[1] < 0.27**2 * errors[0]
+    f = strip_ibl._smooth_centres(np.ones(10))
+    np.testing.assert_allclose((f @ (-1.)**np.arange(10))[1:-1], 0., atol=1e-14)
+
+
+def test_subpanel_sources_and_wall_jump():
+    """Integrate the interval sources and check the mean at each source jump."""
+    from ventorum.viscous import strip_ibl
+
+    nodes = SHARP.coords[::8]
+    length = np.linalg.norm(np.diff(nodes, axis=0), axis=1)
+    ids = np.arange(len(length) + 3)
+    row = strip_ibl._Strip(ids, nodes, np.eye(3)[[0, 2]], 1., length, np.array([0., 0.1, 0.5, 1.]), np.ones(len(ids)))
+    row.bind(np.zeros((len(ids), len(ids))), subdivisions=4)
+    np.testing.assert_allclose(row.section[::4], nodes, rtol=1e-12, atol=1e-14)
+    sigma = np.arange(len(row.length) + 3, dtype=float) / 10
+    applied = row.sources(sigma)
+    expected = np.r_[sigma[:-3].reshape(-1, 4).mean(axis=1), sigma[-3:]]
+    np.testing.assert_allclose(applied, expected, rtol=1e-12, atol=1e-14)
+    assert length @ applied[:-3] == pytest.approx(row.length @ sigma[:-3], rel=1e-12)
+    gamma = row.gamma_src @ sigma
+    np.testing.assert_allclose(gamma[1:-1], np.diff(sigma[:-3]) / (2 * np.pi), rtol=1e-12, atol=1e-14)
+    assert gamma[0] == gamma[-1] == 0
+    # The local Newton law and the complete panel update must use the
+    # same area factors and the same coarse source on each panel.
+    response = np.sin(np.outer(ids, ids))
+    scale = np.linspace(0.5, 1.5, len(ids))
+    other = strip_ibl._Strip(ids, nodes, row.axes, 1., length, row.wake_s, scale)
+    other.bind(response, subdivisions=4)
+    panel_field = response @ (scale * expected)
+    np.testing.assert_allclose(other.gamma_src @ sigma, row.nodes @ panel_field[:-3] + gamma, rtol=1e-12, atol=1e-13)
+    np.testing.assert_allclose(other.q_src @ sigma, panel_field[-3:], rtol=1e-12, atol=1e-13)
+
+
+@pytest.mark.slow
+def test_coarse_nose_and_wake_balance():
+    """Check the coarse skin grid at the speed of 30 m/s."""
+    r = _solve(flow=FlightCondition(V_inf=30., rho=1.225, alpha=np.radians(4.0)),
+               settings=replace(GRID, n_panels=6, n_chord=12))
+    assert r.converged, r.details["notes"]
+    for row in r.details["strip_ibl"]:
+        assert len(row["coordinates"]) > 2 * 12 + 1
+        assert row["wake_join"] and abs(row["flux_error"]) < 1e-6

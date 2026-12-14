@@ -7,7 +7,7 @@ Choose one coupling for the lifting surfaces.
 * The default (V1) changes the strip incidence to match section polars.
   It applies to the vortex lattice, linear Lanchester–Prandtl lifting-line
   theory and thick panels.
-* [Strip displacement feedback](#strip-displacement-feedback) (V2) uses
+* Experimental [strip displacement feedback](#strip-displacement-feedback) (V2) uses
   a boundary layer on each thick panel section. The displacement changes
   the pressure on the whole wing.
 
@@ -131,22 +131,72 @@ C_D = C_{D_i} + C_{D_p}.
 
 ## Strip displacement feedback
 
-This option couples the [3D panel method](panel3d.md) to the
+This experimental option couples the [3D panel method](panel3d.md) to the
 [Ventorum-2D integral boundary layer](panel2d_viscous.md). Kjelgaard
 and Thomas (1979) describe streamwise strips on thick panel wings.
 Here the interaction includes the viscous wake. The potential field
 couples all strips. Each boundary layer transports momentum along its
 own section only.
 
-### Section equations
+### Section geometry
 
 Cut the same mesh in the same clean section frame as in
 [V1](viscous_alpha_correction.md#thick-surface-panel-coupling).
 Follow the contour from the upper trailing edge through the nose to
 the lower trailing edge. Project the panel velocity onto the **negative**
-contour tangent. Interpolate the signed velocity in arc length from
-the panel centres to the interior nodes. Its zero locates stagnation,
-which can lie on either side of the geometric nose.
+contour tangent. Keep the sign through the nose. The zero of this
+velocity locates stagnation on either side of the geometric nose.
+
+### Transfer to layer stations
+
+Coarse chord grids can miss the velocity changes near the nose and
+within a transition interval. For $N$ skin panels per side, split each
+panel into $k=\lceil 40/N\rceil$ equal intervals on the same straight
+edge. This numerical setting uses the default chord count as a lower
+bound on the layer resolution. It leaves every panel vertex in place.
+Interpolate the signed velocity in arc length from the panel centres
+to the interval centres. Hold the nearest sample outside the centre
+range. Refining this grid cannot recover a missing pressure peak.
+
+Apply one pass of the three-point filter of Shapiro (1970) before
+forming the velocity differences in the layer equations. Leave the
+two end samples unchanged. For an interior sample $g_i$ with distances
+$a,b$ [m] to its neighbours, use the following extension to unequal
+spacing.
+
+```{math}
+\tilde g_i=\frac12 g_i+\frac{b g_{i-1}+a g_{i+1}}{2(a+b)}.
+```
+
+This is the mean of the sample and the linear interpolant through its
+neighbours. It preserves a linear profile. On an equal grid the weights
+are $(1,2,1)/4$, which remove an alternating component. Linear interpolation
+gives $|\tilde g_i-g_i|\le ab\max |g''|/4$ for smooth data. The change
+therefore tends to zero under refinement. The interval derivative changes
+by at most order $h$ on a grid with bounded spacing ratios and maximum
+spacing $h$ [m]. This bound concerns the filter alone.
+
+Interpolate the filtered samples to the nodes in arc length. Apply the
+same linear map to the panel field and its Newton response. Averages
+of neighbouring speeds can hide a short change in displacement near
+transition. Retain the local effect of a source jump with the
+[logarithmic mean used in the sharp wake](panel2d_viscous.md#stations-and-edge-velocity).
+Let $q_i$ be the change in volume defect per unit width divided by
+interval length and free-stream speed. At interior node $i$, the
+singular part of the source velocity along the contour is
+$-(q_{i-1}-q_i)\log(|s|/c)/(2\pi)$ at distance $|s|$ [m]
+(Katz and Plotkin, 2001, chapter 10). The mean of $-\log(|s|/c)$
+from the node to a midpoint exceeds the midpoint value by one.
+The signed velocity points against the contour. Thus add
+$(q_i-q_{i-1})/(2\pi)$ to the signed nodal speed ratio. This local
+straight-strip approximation estimates the direct source contribution
+in two dimensions. It vanishes for constant sources and tends to zero
+for smooth source densities as the spacing decreases. A jump within
+one panel can disappear from its average. The three-dimensional
+doublet response stays at panel resolution. Use the original panel
+field for pressure.
+
+### Layer equations
 
 On each downstream path let $s$ [m] measure distance from stagnation.
 Let $u=U_e/V_\infty$ be the downstream edge speed ratio, $\theta$ [m]
@@ -178,7 +228,9 @@ $A_i$ [m²] in a strip of width $b_j$ [m], set
 $A_i w_i=b_j(M_{\rm out}-M_{\rm in})$. Both ends of an interval
 that contains stagnation are exits. Their contributions add. The
 surface sum equals the defect that leaves the trailing edge times
-the strip width. In the wake, apply the same area rule. The area
+the strip width. Sum the flux changes of all subintervals of a panel
+before dividing by its area. Equivalently, use the mean of their
+source densities on equal subintervals. In the wake, apply the same area rule. The area
 equals the streamwise interval length [m] times the width of the
 shedding edge projected onto the $y,z$ plane [m]. Twist can make
 this width different from $b_j$.
@@ -206,6 +258,8 @@ last station. `flux_error` is the difference from this balance
 divided by $V_\infty c$. The short source sheet extends one chord
 along the body $+x$ axis in 30 intervals. It shares the shedding edge
 with the long lifting wake. The latter carries the Morino doublet jump.
+The fixed direction and one-chord cut limit the estimate. The sheet
+cannot follow a deflected streamline or resolve further wake growth.
 
 Use the displacement sources of Maskew (1987, eq. 12) with the
 Ventorum normalization. The kernels include $1/(4\pi)$.
@@ -230,19 +284,21 @@ speed for the boundary layer does not enforce equal panel pressures.
 
 ### Interaction and loads
 
-Write $E_j(\mathbf w)$ for the edge speed ratios of strip $j$ from
-the full field of wall and wake sources. At iteration $r$ the section
-Newton solve uses the local response
-$L_j=\partial E_j/\partial\mathbf w_j$ of that same field.
+Write $E_j(\mathbf w)$ for the filtered edge speed ratios of strip $j$
+from the full field of panel sources. Let $R_j$ map the strip interval
+sources $\mathbf q_j$ to panel sources $\mathbf w_j$. Let $J_j$ give
+the local wall and wake source jump terms. At iteration $r$ the section
+Newton solve uses $L_j=\partial E_j/\partial\mathbf w_j$.
 
 ```{math}
 \mathbf u_j=E_j(\mathbf w^r)
-       +L_j(\mathbf w_j-\mathbf w_j^r).
+       +L_j(R_j\mathbf q_j-\mathbf w_j^r)+J_j\mathbf q_j.
 ```
 
 The second term accounts for a change in the strip's own sources
 during the solve (Veldman, 2005, eq. 9). At a fixed point this term
-vanishes. Recompute the field with the new sources of **all** strips
+vanishes. The local jump term stays in the station equations.
+Recompute the field with the new sources of **all** strips
 to test convergence. Require unchanged station structure and check
 the station residuals again in this field. The largest residual and
 the largest change in the edge speed ratios from the other strips
@@ -389,7 +445,15 @@ This estimate provides conceptual design drag levels and cross-checks profile-dr
   More than one post-stall branch lowers trust.
 - Use V2 for attached, incompressible flow in free air. It omits crossflow
   transition, spanwise transport and mixing between wakes. Sweep, tips
-  and separation can invalidate the strip approximation. See the
+  and separation can invalidate the strip approximation. Each untwisted
+  quarter-chord segment must have signed sweep from -5 to 20 deg.
+  The limits describe convergence on a swept rectangular wing.
+  They do not bound the errors on a finite wing.
+  A station with negative skin friction triggers one `strip_separation`
+  penalty on the wing. It uses the magnitude of the viscous branch
+  penalty, without asserting stall or multiple solutions. A stricter
+  mesh cap still applies. If the iteration fails, CL and Cm are invalid
+  and the solver returns NaN for both. See the
   [V2 user guide](../user/how_to_panel3d.md#use-strip-boundary-layers).
 - Streamlined bodies with fineness ratios $f \ge 3$.
 - Clean and conventional aircraft geometries.
@@ -408,8 +472,9 @@ The methods in this chapter are verified by tests in the test suite:
 - `tests/test_viscous_decambering.py` checks the two moment definitions, free-tip unloading and spanwise mesh convergence.
 - `tests/test_strip_panel.py` checks the response to individual source
   panels, zero displacement and mirror symmetry. `tests/test_strip_ibl.py`
-  checks the two-dimensional limit, trip positions, drag accounting,
-  chord and span refinement, and a failed wake join.
+  checks the two-dimensional lift decrement, trip positions, drag
+  accounting, chord and span refinement, the filter error, panel
+  source balance, the Aitken step, sweep and failure handling.
 - Parasite drag relations and form factors: `tests/test_parasite_drag.py`.
 
 ## References
@@ -422,6 +487,7 @@ The methods in this chapter are verified by tests in the test suite:
 - L. Morino and C. C. Kuo, "Subsonic potential aerodynamics for complex configurations: A general theory", *AIAA Journal* 12, 1974, pp. 191-197.
 - H. B. Squire and A. D. Young, [The Calculation of the Profile Drag of Aerofoils](https://aerade.cranfield.ac.uk/handle/1826.2/1429), ARC R&M 1838, eq. (18).
 - A. E. P. Veldman, [Quasi-Simultaneous Viscous-Inviscid Interaction for Transonic Airfoil Flow](https://www.math.rug.nl/~veldman/preprints/AIAA2005-4801.pdf), AIAA 2005-4801.
+- R. Shapiro, [Smoothing, filtering, and boundary effects](https://doi.org/10.1029/RG008i002p00359), *Reviews of Geophysics* 8, 1970, pp. 359-387.
 
 - H. Blasius, "Grenzschichten in Fluessigkeiten mit kleiner Reibung", *Zeitschrift fuer Mathematik und Physik*, Vol. 56, 1908, pp. 1-37.
 - S. Gallay and E. Laurendeau, "Nonlinear Generalized Lifting-Line Coupling Algorithms for Pre/Poststall Flows", *AIAA Journal*, Vol. 53, No. 7, 2015, pp. 1784-1792.
