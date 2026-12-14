@@ -340,6 +340,8 @@ class NewtonResult:
     _first_stop: str = field(default="", init=False, repr=False, compare=False)
     _window_stop: bool = field(default=False, init=False, repr=False, compare=False)
     _station_solves: int = field(default=0, init=False, repr=False, compare=False)
+    #: True when the sharp-edge wake check rejected a candidate (see :func:`_sharp_branch_reason`).
+    _rejected: bool = field(default=False, init=False, repr=False, compare=False)
     #: First-pass state before a station correction (a start value only), or None.
     _seed: CaseState | None = field(default=None, init=False, repr=False, compare=False)
 
@@ -1997,7 +1999,9 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
 
     At a sharp trailing edge the solver also checks the normal velocity
     jump in the wake before it accepts a solution. An excessive jump
-    stops that attempt with status "stagnation".
+    stops that attempt with status "stagnation", and the result has
+    ``_rejected`` set. The status stays "stagnation" because the retry
+    logic of :mod:`ventorum.panel2d.viscous` reads it as a stop.
     Near the stagnation cutoff the solver checks the other station set
     with the remaining iterations. The counts include this work.
     """
@@ -2337,6 +2341,7 @@ def _newton_iterations(setups, states, *, tol, max_iter, xp, device, dtype, verb
                     results[i] = NewtonResult(states[i], ue_h[k], reason is None, it, float(res[k]),
                                               reason or "converged", int(n_lin[i]),
                                               "stagnation" if reason else "converged")
+                    results[i]._rejected = reason is not None
                     done.append(k)
                 elif not np.isfinite(res[k]):
                     results[i] = NewtonResult(states[i], ue_h[k], False, it, float(res[k]),

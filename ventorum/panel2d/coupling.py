@@ -380,6 +380,7 @@ def build_coupling_system(body, alpha_deg: float, *, height=None, height_referen
     chord_ref, x_ref, quarter = sv.resolve_reference(body, chord_ref, moment_ref)
     b = sv._as_numpy(body)
     layout = sv.panel_layout([b])
+    b = sv.close_sharp_edges([b], layout)[0]
     # x/c: projection on the chord line of the reference geometry (the same
     # leading edge and trailing edge as the reference chord and the moment
     # point). The origin is the reference leading edge, not the most

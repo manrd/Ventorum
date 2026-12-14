@@ -113,3 +113,64 @@ def test_sharp_branch_check(device):
     mass = w["ue"] * w["theta"] * w["H"]
     assert abs(mass[1] - mass[0]) < sys.wake_len[0] * w["ue"][0]
     assert w["H"][0] < 2.0
+
+
+@pytest.mark.parametrize("height", [None, 0.5])
+def test_gap_inside_the_sharp_tolerance(height):
+    """Move both end nodes to their mean point when the gap is inside the sharp-edge tolerance."""
+    closed = airfoil("4412", closed_te=True).coords
+    half = 0.4 * solver.SHARP_TE_GAP * solver.section_chord(closed)
+    gapped = closed.copy()
+    gapped[0, 1] += half
+    gapped[-1, 1] -= half
+    layout = solver.panel_layout([gapped])
+    assert layout.sharp[0]
+    snapped = solver.close_sharp_edges([gapped], layout)[0]
+    np.testing.assert_array_equal(snapped[0], snapped[-1])
+    assert solver.close_sharp_edges([closed], solver.panel_layout([closed]))[0] is closed
+    a = solver.solve_inviscid(closed, 4.0, height=height)
+    b = solver.solve_inviscid(gapped, 4.0, height=height)
+    np.testing.assert_allclose(b.Cl, a.Cl, rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(b.gamma, a.gamma, rtol=0.0, atol=1e-12)
+    sa = coupling.build_coupling_system(closed, 4.0, height=height)
+    sb = coupling.build_coupling_system(gapped, 4.0, height=height)
+    np.testing.assert_allclose(sb.gamma_inv, sa.gamma_inv, rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(sb.gamma_src, sa.gamma_src, rtol=0.0, atol=1e-12)
+
+
+@pytest.mark.parametrize("factor, rejected", [(0.99, False), (1.01, True)])
+def test_sharp_branch_threshold(factor, rejected):
+    """Reject a wake source just above twice the larger end speed and accept one just below it."""
+    sys = coupling.build_coupling_system(airfoil("0012", closed_te=True), 0.0)
+    setup = vii.CaseSetup(sys, 1e6, 9.0, (1.0, 1.0))
+    n, nw = setup.n, setup.nw
+    ue = np.ones(setup.n_st)
+    ue[n:] = np.linspace(0.9, 1.0, nw)
+    j = 3
+    m = np.full(nw, 1e-3)
+    jump = factor * 2.0 * max(ue[n + j], ue[n + j + 1]) * sys.wake_len[j]
+    m[j + 1:] -= jump
+    x = np.zeros((setup.n_st, 3))
+    x[n:, 1] = m
+    reason = vii._sharp_branch_reason(setup, vii.CaseState(x, n // 2), ue)
+    assert (reason is not None) == rejected
+    if rejected:
+        assert f"wake source {j + 1} " in reason
+
+
+@pytest.mark.slow
+def test_rejected_candidate_retry_at_a_single_angle():
+    """Regression: a sharp NACA 4412 at 8 deg as a single angle converges after a rejected candidate.
+
+    The cold starts at 8 deg converge on a candidate with an excessive
+    first wake source, and the cold start at the zero-lift angle fails.
+    The retry warm-starts from a cold start at a smaller angle. The result
+    is the value of a sweep from 0 deg.
+    """
+    shape = airfoil("4412", closed_te=True)
+    single = solve_viscous(shape, 8.0, 1e6)
+    assert single.converged, single.reason
+    sweep = solve_viscous(shape, [6.0, 8.0], 1e6)
+    assert np.all(sweep.converged)
+    assert abs(single.Cl - sweep.Cl[1]) < 1e-6
+    assert wake_sawtooth_index(single.wake["theta"]) < 0.05

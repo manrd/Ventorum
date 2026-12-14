@@ -275,7 +275,15 @@ u_{e,j}=\bar q_j+\frac{\sigma_{j-1}-\sigma_j}{2\pi}.
 $$
 
 This is a Ventorum approximation for a smooth wake line. The addition
-vanishes for constant source strength. Apply it to the sensitivities
+vanishes for constant source strength.
+
+The same logarithmic singularity occurs behind a blunt edge. The solver
+does not apply the addition there, so that the results of open sections
+do not change. This is an inconsistency between the two edge types. On
+an open NACA 4412 (160 panels, Re 1e6) the addition would change $C_l$
+by -0.0002 at 0 deg and by -0.0011 at 8 deg, and $C_d$ by +0.03 % and
++0.1 %. The choice will be evaluated against data in the planned work
+on 2D separated flow and the wake. Apply it to the sensitivities
 before the Newton solve, including the first interior node. The
 initial wake direction, geometric spacing and edge speed at the join
 stay the same. At the wake end use the last two midpoints and set
@@ -611,8 +619,25 @@ end speeds along the wake. The factor two follows from the triangle
 inequality. This is a Ventorum rejection rule. It cannot establish
 uniqueness. Reject the candidate before it can seed the next angle.
 The usual retries can then use another first estimate or a smaller
-angle step. If no admissible solution remains, report nonconvergence
-and withhold the loads. The existing momentum-thickness check below
+angle step. A rejected attempt has the status "stagnation". The
+retries treat it as a stop: a halving of the angle step ends after it
+at an intermediate angle, and its small residual does not end the
+cold start.
+
+The first estimate decides which discrete solution Newton finds. A
+cold start can converge on a rejected candidate at several nearby
+angles. Thus, after a rejection, the solver makes one more retry when
+the other attempts at the angle fail
+(`ventorum.panel2d.viscous._rejection_retry`). It tries a cold start at
+angles 2, 4 and 6 deg nearer to the zero-lift angle (only angles more
+than 2 deg from it). From the first converged start it continues to the
+angle in steps of 2 deg. Measured with a sharp NACA 4412 (160 panels,
+Re 1e6, 8 deg): the cold start at 6 deg is also rejected, and the
+retry from 4 deg gives the value of a sweep from 0 deg. A smaller
+coupling factor at the angle, or a restart from the rejected state
+with a reset wake, did not select the other solution reliably. If no
+admissible solution remains, report nonconvergence and withhold the
+loads. The existing momentum-thickness check below
 is independent of this test. Its historical measurements refer to
 the former end conditions.
 

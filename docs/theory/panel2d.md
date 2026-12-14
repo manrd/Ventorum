@@ -55,11 +55,16 @@ where $P_0 = \int_0^L \ln r^2\,dt$ and $P_1 = \int_0^L (t - L/2)\ln r^2\,dt$. Bo
 At each node $\psi = \psi_b$ (the constant of body $b$, an extra unknown). Kutta condition per body: $\gamma_{first} + \gamma_{last} = 0$.
 
 **Sharp trailing edge**. The solver uses this condition for a gap at
-or below $10^{-4}$ chord ($\mathtt{SHARP\_TE\_GAP}$). At a closed
-edge, the two end nodes give the same stream-function equation.
-Keep one copy. Use the mean of the two rows and of their right-hand
-sides so that a gap within the tolerance gives no preference to either
-side. Replace only the duplicate, as in M. Drela (1989). Retain the
+or below $10^{-4}$ chord ($\mathtt{SHARP\_TE\_GAP}$). A sharp edge has
+no gap panel. Thus the solver moves the two end nodes of a gap inside
+this tolerance to their mean point before the assembly
+(`ventorum.panel2d.solver.close_sharp_edges`). This changes the results
+only for nearly closed sections. A section with an exactly closed edge
+does not change, and the lift is continuous between a nearly closed
+section and the closed one. At a closed edge, the two end nodes give
+the same stream-function equation. Keep one copy. The assembly uses
+the mean of the two rows and of their right-hand sides, which are
+equal after the move of the end nodes. Replace only the duplicate, as in M. Drela (1989). Retain the
 Kutta sum for linear vortex panels (J. Katz and A. Plotkin, 2001,
 section 11.4.2). It makes the two outgoing speeds equal.
 

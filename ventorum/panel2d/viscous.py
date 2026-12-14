@@ -146,6 +146,11 @@ WAKE_SAWTOOTH_LIMIT = 0.3
 ANGLE_MATCH_DEG = 1e-9
 #: A failed quasi-simultaneous cold-start attempt that stops above this residual ends the cold start [-].
 COLD_SKIP_RESIDUAL = 1e-2
+#: Largest number of start angles of the retry after a rejected sharp-edge candidate (see
+#: :func:`_rejection_retry`) [-].
+REJECTION_RETRY_STARTS = 3
+REJECTION_RETRY_NOTE = ("sharp-edge retry: a candidate with an excessive wake source was rejected; the angle "
+                        "was solved by a warm start from a cold start at a smaller angle")
 
 
 @dataclass(frozen=True)
@@ -265,6 +270,7 @@ class _AngleWork:
         self.retry_notes = []
         self.best = None
         self.stage = None
+        self.rejected = False
 
     def _stage_of(self, alpha):
         """Return the stage that a solve at ``alpha`` [deg] is charged to, or None (the angle budget).
@@ -324,6 +330,7 @@ class _AngleWork:
             self.path_iterations += int(res.iterations)
         self.linear_solves += int(res.linear_solves)
         self.solves += 1 + bool(res._first_stop) + getattr(res, "_station_solves", 0)
+        self.rejected = self.rejected or getattr(res, "_rejected", False)
         if res._first_stop:
             self.retry_notes.append(f"stage at alpha = {setup.sys.alpha:g} deg: {res.reason}")
         # Only a solve of the discretisation of the solver can be the result of the angle: a solve of the
@@ -1416,6 +1423,13 @@ def finish_angle(body, alpha, re, prev, tol, max_iter, kw, bk=None, first=None, 
                     warm_from = None
         else:
             setup, res = _cold_path(body, alpha, re, tol, max_iter, kw, bk, ctl=ctl, cache=cache)
+        if not res.converged and ctl.rejected:
+            retry = _rejection_retry(body, alpha, re, tol, max_iter, kw, bk, ctl, cache)
+            if retry is not None and (retry[1].converged or retry[1].residual < res.residual):
+                setup, res = retry
+                warm_from = None
+                if res.converged:
+                    notes.append(REJECTION_RETRY_NOTE)
         if not res.converged:
             setup, res, used = _weight_continuation(body, alpha, re, prev, tol, max_iter, kw, bk, ctl, cache,
                                                     (setup, res))
@@ -1469,6 +1483,77 @@ WEIGHT_CONTINUATION_NOTE = ("wake-weight continuation: the solves with the lengt
 #: Start of the reason note of a false-branch restart (see :func:`finish_angle` and
 #: :func:`restart_false_branches`).
 RESTART_NOTE = "false-branch restart"
+
+
+def _rejection_retry(body, alpha, re, tol, max_iter, kw, bk, ctl, cache):
+    """Solve an angle once more after a rejected sharp-edge candidate; return (setup, result) or None.
+
+    The sharp-edge wake check (see :func:`ventorum.panel2d.vii.newton_solve`)
+    can reject the only candidate that the usual attempts find. The retry
+    tries a cold start at the angles CONTINUATION_STEP, 2 CONTINUATION_STEP
+    and so on nearer to the zero-lift angle, up to REJECTION_RETRY_STARTS
+    angles. It stops at the last angle more than one step from the
+    zero-lift angle. From the first converged start it continues to the
+    angle in steps of CONTINUATION_STEP (each step with the halving of
+    :func:`_warm_path`). Each cold start and each step
+    has the budget of its stage, as in :func:`_cold_path`. The solve at
+    the angle counts in the work budget of the angle. The retry runs at
+    most once per angle. None is returned when no start converges or the
+    angle is within one step of the zero-lift angle.
+
+    Reason: the first estimate decides which discrete solution Newton finds.
+    Measured with a sharp NACA 4412 (160 panels, Re 1e6, 8 deg): the cold
+    starts at 8 and 6 deg converge on rejected candidates, the cold start
+    at the zero-lift angle fails, and a cold start at 4 deg with a warm
+    path to 8 deg gives the sweep value. A smaller coupling factor at the
+    angle itself, or a restart from the rejected state with a reset wake,
+    did not select the other solution reliably. The selection of the cold
+    start is sensitive: a change of the reference chord in the fifth digit
+    changed it.
+    """
+    ctl.rejected = False
+    if "zero_lift" not in cache:
+        cache["zero_lift"] = zero_lift_angle(body, kw)
+    a0 = cache["zero_lift"]
+    step = math.copysign(CONTINUATION_STEP, alpha - a0)
+    if _continuation_steps(alpha, a0) < 2:
+        return None
+    rules = ctl.rules
+    for k in range(1, REJECTION_RETRY_STARTS + 1):
+        start = alpha - k * step
+        if _continuation_steps(start, a0) == 0:
+            break
+        name = f"sharp-edge retry: cold start at {start:.4g} deg"
+        _enter_stage(ctl, name, "cold-start", rules.cold_start_budget)
+        try:
+            s0 = prepare_case(body, start, re, **kw)
+            r0 = _cold_solve(s0, tol, max_iter, bk, ctl, retry=False)
+        except (_StageBudgetUsedUp, cp.WakeGroundError):
+            r0 = None
+        finally:
+            _leave_stage(ctl)
+        if r0 is None or not r0.converged:
+            continue
+        prev = (s0, r0.state)
+        setup, res = s0, r0
+        for j in range(k - 1, -1, -1):
+            a = alpha - j * step
+            if j > 0:
+                _enter_stage(ctl, f"sharp-edge retry: step to {a:.4g} deg", "continuation-step", rules.step_budget)
+            try:
+                setup, res = _warm_path(body, a, re, prev, tol, max_iter, kw, 0, bk, ctl=ctl)
+            except _StageBudgetUsedUp:
+                res = None
+            finally:
+                _leave_stage(ctl)
+            if res is None or not res.converged:
+                break
+            prev = (setup, res.state)
+        if res is not None and abs(setup.sys.alpha - alpha) <= ANGLE_MATCH_DEG:
+            return setup, res
+        break
+    ctl.note("sharp-edge retry: no warm start from a smaller angle reached the angle")
+    return None
 
 
 def _weight_continuation(body, alpha, re, prev, tol, max_iter, kw, bk, ctl, cache, failed):

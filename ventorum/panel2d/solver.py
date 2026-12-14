@@ -237,6 +237,35 @@ def panel_layout(bodies_np: list, *, _allow_clockwise=False) -> PanelLayout:
     return PanelLayout(ranges, sharp, np.concatenate(i1), np.concatenate(i2), np.concatenate(pb), te, kv, ks)
 
 
+def close_sharp_edges(bodies_np: list, layout: PanelLayout) -> list:
+    """Return the bodies with the two end nodes of each sharp trailing edge at their mean point.
+
+    A gap at or below SHARP_TE_GAP gives a sharp edge (see
+    :func:`panel_layout`). The solver then has no gap panel, so it moves
+    both end nodes to their mean point [m]. A section with an exactly
+    closed edge does not change.
+
+    Parameters
+    ----------
+    bodies_np : list of np.ndarray
+        Body coordinates in Selig order [m].
+    layout : PanelLayout
+        Index structure of the bodies.
+
+    Returns
+    -------
+    list of np.ndarray
+        The bodies. A body with a changed node is a copy.
+    """
+    out = []
+    for b, sharp in zip(bodies_np, layout.sharp):
+        if sharp and not np.array_equal(b[0], b[-1]):
+            b = np.array(b, dtype=np.float64)
+            b[0] = b[-1] = 0.5 * (b[0] + b[-1])
+        out.append(b)
+    return out
+
+
 def section_chord(body) -> float:
     """Return the chord of a section as given: the distance from the leading edge to the trailing-edge midpoint.
 
@@ -712,9 +741,9 @@ def system_matrix(nodes, layout: PanelLayout, ground: bool = False):
     each body. The Kutta rows follow the node rows. For a sharp edge use
     the mean speed extrapolation of M. Drela (1989). On unequal panels
     extrapolate each speed in arc length [m] before taking the mean.
-    Retain the common stream function at the edge. Average the two
-    copies to treat both sides equally even for a small gap within
-    the sharp-edge tolerance.
+    Retain the common stream function at the edge as the mean of the
+    two copies. The copies are equal when the end nodes coincide (see
+    :func:`close_sharp_edges`).
 
     Parameters
     ----------
@@ -1108,6 +1137,7 @@ def _solve_inviscid(bodies, alpha_deg, *, height=None, height_reference="pivot",
     blist = _body_list(bodies)
     bodies_np = [_as_numpy(b) for b in blist]
     layout = panel_layout(bodies_np, _allow_clockwise=_allow_clockwise)
+    bodies_np = close_sharp_edges(bodies_np, layout)
     moment_ref = _moment_alias(x_ref, moment_ref)
     chord_ref, x_ref, quarter = resolve_reference(blist[0], chord_ref, moment_ref)
     if pivot is None:
