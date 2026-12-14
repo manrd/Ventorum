@@ -293,6 +293,134 @@ def _lifting_line(point, angles, n=10, max_iter=50, relaxation=1.):
                          model="llt", tol=1e-10, max_iter=max_iter, relaxation=relaxation)
 
 
+@pytest.mark.slow
+@pytest.mark.filterwarnings("ignore:The alpha-correction coupling did not converge")
+@pytest.mark.parametrize("point", _POINTS)
+@pytest.mark.parametrize("n", [10, 20])
+def test_lifting_line_sweep_roundoff(monkeypatch, point, n):
+    """Perturb the strip lift input to every restart. Hold the primary path fixed."""
+    import ventorum.viscous.alpha_correction as coupling
+
+    recover = coupling._recover_llt
+
+    def perturb(primary, newton, limit, polars, use_circ, cl0, *args):
+        # Newton and the trajectory search share this array. Change both.
+        cl0 *= 1 + k * np.finfo(float).eps
+        return recover(primary, newton, limit, polars, use_circ, cl0, *args)
+
+    angles = np.arange(15., 31.)
+    reference = _lifting_line(point, angles, n, max_iter=150)
+    assert any(r.converged and r.details.get("recovery_runs") for r in reference)
+    monkeypatch.setattr(coupling, "_recover_llt", perturb)
+    for k in (-4, -1, 1, 4):
+        results = _lifting_line(point, angles, n, max_iter=150)
+        for angle, before, after in zip(angles, reference, results, strict=True):
+            case = f"{angle:g} deg, k={k}"
+            assert after.converged == before.converged, case
+            if before.converged:
+                for name in ("gamma", "alpha_eff", "delta"):
+                    expected = before.details[name]
+                    np.testing.assert_allclose(after.details[name], expected, rtol=0,
+                                               atol=1e-12 * np.max(abs(expected)), err_msg=case)
+                np.testing.assert_array_equal(after.details["post_stall_strips"], before.details["post_stall_strips"])
+                assert after.details["branch_change"] == before.details["branch_change"], case
+
+
+def test_restart_uses_only_clean_sweep_starts(monkeypatch):
+    """Keep the last clean tagged start. Do not continue an oscillating primary."""
+    import ventorum.viscous.alpha_correction as coupling
+
+    recover = coupling._recover_llt
+    starts = []
+
+    def observe(*args):
+        starts.append(args[9:11])
+        return recover(*args)
+
+    monkeypatch.setattr(coupling, "_recover_llt", observe)
+    clean, noisy, recovered = _lifting_line("quarter_chord", range(15, 22), max_iter=150)[-3:]
+    assert noisy.converged and any("Spanwise circulation oscillates" in w for w in noisy.totals.trust.warnings)
+    assert clean.converged and recovered.converged
+    assert starts[-1][0] is clean and starts[-1][1] is noisy
+    assert recovered.details["continuation_iterations"] == 0
+    assert "continuation_CL" not in recovered.details
+
+
+@pytest.mark.parametrize("k", [-4, 0, 4])
+def test_restart_crossing_and_boundary_ties(k):
+    """Keep equidistant crossings and simultaneous stall boundaries in a fixed order."""
+    from ventorum.viscous.alpha_correction import _crossing_order, _trajectory_start, _trajectory_starts
+
+    shift = k * np.finfo(float).eps
+    x = np.array([-0.5, 0., 0.5])
+    np.testing.assert_array_equal(_crossing_order(x, shift), [1, 0, 2])
+    table = (x, np.array([0., 1., 0.]))
+    # The horizontal line crosses at +/-0.25 rad. Prefer the lower angle.
+    near = _trajectory_start([table], np.array([shift]), np.array([4.]), np.zeros(1),
+                             np.array([0.5]), np.zeros(1))
+    assert near[0] == pytest.approx(-0.375 - shift, abs=1e-14)
+    # A line that grazes the middle knot has one crossing.
+    tangent = _trajectory_start([table], np.zeros(1), np.array([4.]), np.zeros(1),
+                                np.array([1. + shift]), np.zeros(1))
+    assert tangent[0] == pytest.approx(-0.25, abs=1e-14)
+    # Two strips enter stall together. A third is at the stall angle.
+    starts = list(_trajectory_starts([table] * 3, np.zeros(3), np.full(3, 4.),
+                                     np.array([0.5, 0.5 + shift, shift]), np.eye(3)))
+    assert len(starts) == 2
+    assert np.all(starts[1][0][:2] != 0.) and starts[1][0][2] == 0.
+
+
+@pytest.mark.parametrize("k", [-4, 0, 4])
+def test_restart_span_thresholds(k):
+    """Reject borderline turns and alternating steps on both sides of the cutoffs."""
+    from ventorum.viscous.alpha_correction import _has_strip_spike, _restart_oscillates
+
+    shift = k * np.finfo(float).eps
+    lattice = SimpleNamespace(width=np.ones(3), chord=np.ones(3), strip_surface=np.zeros(3, int),
+                              control_edge_step=None)
+    peak = np.array([0., 0.3 + shift, 0.])
+    assert _has_strip_spike(peak, np.zeros(3, bool), np.full(3, 0.3), lattice)
+    gamma = np.array([0., 1., 1. - 1e-6 + shift, 1., 0.])
+    assert _restart_oscillates(None, [SimpleNamespace(gamma=gamma)])
+    gamma[2] = 1. - 0.5e-6
+    assert not _restart_oscillates(None, [SimpleNamespace(gamma=gamma)])
+
+
+@pytest.mark.parametrize("k", [-4, 0, 4])
+def test_restart_branch_thresholds(k):
+    """Resolve round-off ties at stall and at the branch comparison threshold."""
+    from ventorum.viscous.alpha_correction import (
+        BRANCH_CL_DIFFERENCE, _distinct_restart, _SectionTrajectory, _restart_boundaries,
+    )
+
+    shift = k * np.finfo(float).eps
+    line = _SectionTrajectory(_complete(_section()), False, 0., 2 * np.pi, 1.)
+    assert not line.stalled(line.upper + shift)
+    assert not line.stalled(line.lower + shift)
+    assert line.stalled(line.lower - 1e-9)
+    assert not _distinct_restart(BRANCH_CL_DIFFERENCE + shift)
+    assert _distinct_restart(BRANCH_CL_DIFFERENCE + 1e-9)
+    table = (np.array([-0.5, 0., 0.5]), np.array([0., 1., 0.]))
+    post, edge = _restart_boundaries([table, table, None], np.array([shift, 0.5 + shift, 1.]),
+                                     np.array([shift >= 0., True, False]))
+    np.testing.assert_array_equal(post, [True, True, False])
+    assert edge
+
+
+@pytest.mark.slow
+def test_restart_excludes_held_and_spiked_primary_starts():
+    """The circulation check alone cannot qualify a primary start."""
+    from ventorum.viscous.alpha_correction import _clean_restart_start
+
+    held = _solve(_section(), "llt", 23.)
+    assert held.converged and held.details["outside_table_strips"].any()
+    assert not _clean_restart_start(held)
+    spiked = _lifting_line("weissinger", range(15, 25), n=20, max_iter=150)[-1]
+    assert spiked.converged and not spiked.details.get("recovery_runs")
+    assert not any("Spanwise circulation oscillates" in w for w in spiked.totals.trust.warnings)
+    assert not _clean_restart_start(spiked)
+
+
 def _check_strip_lift(result, polar):
     assert result.converged
     assert result.residual_history[-1] < 1e-10
@@ -490,15 +618,11 @@ def test_lifting_line_post_stall_sweep(point):
     """Check the branch notes, lift curvature and strip angles from 15 to 30 deg."""
     polar = _complete(_section())
     results = _lifting_line(point, range(15, 31), max_iter=150)
-    # Whether a restart candidate passes its acceptance tests can depend on
-    # round-off, and the sweep continuation carries a different root to the
-    # next angles. The set of failed angles thus differs between platforms:
-    # on the Windows reference machine Weissinger fails at 23, 25 to 28 and
-    # 30 deg and the quarter-chord points do not fail; on the Linux CI the
-    # quarter-chord points failed at 22 to 25 deg. The test checks the
-    # failure reports, not the count, and requires some converged angles.
+    # Incidence factors 1 + k eps for k = 0, +/-1, +/-2, +/-4, +/-8 gave
+    # five Weissinger failures. The quarter-chord primary at 22 deg can
+    # change the sweep start and leave 22 to 25 deg unresolved.
     failed = [angle for angle, result in zip(range(15, 31), results, strict=True) if not result.converged]
-    assert len(failed) <= 8, failed
+    assert len(failed) <= (5 if point == "weissinger" else 4), failed
     for result in results:
         if not result.converged:
             _check_failed_restart(result)
@@ -659,11 +783,21 @@ def test_lifting_line_parent_bits(point, angle, totals, gamma):
 
 
 @pytest.mark.parametrize("point", _POINTS)
-def test_lifting_line_keeps_converged_roots(monkeypatch, point):
+@pytest.mark.parametrize("n,k", [
+    (10, 0),
+    pytest.param(10, -1, marks=pytest.mark.slow),
+    pytest.param(10, 4, marks=pytest.mark.slow),
+    pytest.param(20, -1, marks=pytest.mark.slow),
+    pytest.param(20, 4, marks=pytest.mark.slow),
+])
+def test_lifting_line_keeps_converged_roots(monkeypatch, point, n, k):
     """A recovery must also keep later successes in the same sweep."""
     import ventorum.viscous.alpha_correction as coupling
 
     def cases():
+        if k:
+            angles = np.arange(15., 31.) * (1 + k * np.finfo(float).eps)
+            return _lifting_line(point, angles, n, max_iter=150)
         return [_lifting_line(point, [angle], max_iter=60)[0] for angle in (4, *_ANGLES)] + _lifting_line(
             point, range(15, 31), max_iter=150)
 
@@ -672,7 +806,19 @@ def test_lifting_line_keeps_converged_roots(monkeypatch, point):
         patch.setattr(coupling, "_recover_llt", lambda primary, *args: primary)
         original = cases()
     assert original[0].converged and any(r.converged and r.details["post_stall"] for r in original)
-    for before, after in zip(original, cases(), strict=True):
+    results = cases()
+    if k:
+        # The primary solve alone can change the start at a later angle.
+        # Compare the two methods at the same perturbed incidence.
+        bound = {"weissinger": {10: 5, 20: 6}, "quarter_chord": {10: 4, 20: 4}}
+        assert sum(not r.converged for r in results) <= bound[point][n]
+        assert any(r.converged and r.details.get("recovery_runs") for r in results)
+    for before, after in zip(original, results, strict=True):
+        if after.details.get("recovery_runs"):
+            if after.converged:
+                _check_strip_lift(after, _complete(_section()))
+            else:
+                _check_failed_restart(after)
         if before.converged:
             assert after.converged
             np.testing.assert_array_equal(after.residual_history, before.residual_history)

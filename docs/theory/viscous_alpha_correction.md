@@ -400,9 +400,10 @@ A sweep first runs up from the smallest non-negative angle. It then
 runs down through the negative angles. The first non-negative result,
 if it converged, starts both directions. Each primary iteration uses
 the last converged primary correction in its direction. The lifting
-line also saves the last converged correction from any pass for
-the restart with stall tags. A restart cannot change the start of
-a later primary solve.
+line also saves the last clean correction from either a primary solve
+or a restart for the pass with stall tags. A clean correction passes
+the restart range and span checks below. A restart cannot change the
+start of a later primary solve.
 
 ## Lifting-line restart past stall
 
@@ -440,7 +441,7 @@ method with its full budget.
 
 ### Second method. Stall tags
 
-Start with the last converged correction in this sweep direction,
+Start with the last clean correction in this sweep direction,
 if available. Reuse the stall tags of a tagged solution. For other
 solutions use the tags from their section angles. At each Newton step
 solve for the angle $\alpha_t$ [rad] where the individual strip
@@ -491,6 +492,23 @@ common, zero and individual strip estimates. Straight segments between
 polar knots only supply initial estimates. A successful result note
 says `stall tags`.
 
+### Round-off and start order
+
+The restart uses a margin of 64 times the machine epsilon of binary64.
+Row sums, interpolation and subtraction of similar values can lose
+several bits. The margin covers small differences in those operations
+on the scale of one radian or one lift coefficient. It does not change
+the polar, the Newton equations or the residual tolerance.
+
+For a straight segment, count a lift gap within the margin as zero
+at a knot. Resolve ties in distance from zero lift in order of
+increasing angle. Treat an angle within the margin of the stall angle
+as on the boundary when setting a start tag. Sort the positive excess
+angles above the margin. Group adjacent values within the margin
+and move the entire group at once. This keeps a tied group from
+consuming the budget in a different order. Keep the first acceptable
+start in the prescribed order, subject to the continuation check.
+
 ### Acceptance and work limit
 
 Both methods reject a held polar endpoint and a root that trips the
@@ -498,6 +516,14 @@ circulation oscillation rule of the trust score. That rule can miss
 an isolated strip. Ventorum also checks the resolution of each interior
 strip on the full span. Both steps to its neighbours must belong to
 one surface. Exclude steps at control edges as in the circulation rule.
+
+Use the conservative side of a tie. Exclude a restart within the
+round-off margin of either table end. Count a circulation step at
+the relative cutoff of the trust check as active, including steps
+within the margin below it. Keep the same integer run limit.
+Within the angular margin of an interior lift extremum, use the
+post-stall flag at the knot, where the interpolated slope is zero.
+Primary results retain their original flags and trust checks.
 
 **One-strip regions.** Let $s_j$ be the final post-stall flag, either
 zero or one. Reject the root if
@@ -528,18 +554,22 @@ a chord. A monotone change at the stall boundary can be steep on one
 side without triggering this test. A smooth extremum has smaller
 gradients as the mesh resolves it. A spike of fixed amplitude on a
 single strip gives larger gradients as the spacing decreases. Skip
-this gradient test when the centre strip has no lift table.
+this gradient test when the centre strip has no lift table. In the
+comparison of each angle step with $hG_j$ [rad], count a tie within
+the angular margin as a sharp step.
 
 These are Ventorum resolution checks. They can reject a real narrow
 stall region. They give no proof of physical accuracy. Apply them
-only to restart candidates and their continuation. After a rejection,
-try the next candidate. Keep the original equations and primary roots.
+to restart candidates, their continuation and the selection of a
+clean start. After a rejection, try the next candidate. Keep the
+original equations and primary roots.
 
 ### Continuation at a restart
 
-Check the first acceptable restart against the adjacent converged
-solution in the sweep direction. Do not cross a failed condition.
-The tagged start can still use an earlier converged solution. For
+Check the first acceptable restart against the adjacent clean
+solution in the sweep direction. Do not cross a failed condition
+or a primary solution that fails a range or span check.
+The tagged start can still use an earlier clean solution. For
 the check, keep the new response matrix $D$ and polars. Let
 $\delta_p$ [rad] and $C_p$ [-] be the previous correction and strip
 lift vectors. Reconstruct $C_p$ from the previous linear section law.
@@ -561,12 +591,14 @@ Compare the continued root with the restart at the **same** incidence.
 Use the larger of the absolute difference in wing lift coefficient
 and $\max_j a_j|\Delta\alpha_{v,j}|$. The latter compares strip angles
 in units of lift coefficient and detects differences that cancel in
-the total. If this measure exceeds `BRANCH_CL_DIFFERENCE`, set
+the total. Keep the restart on a tie within the round-off margin.
+If this measure exceeds `BRANCH_CL_DIFFERENCE` by more than the margin, set
 `branch_change` and report the comparison in the notes. Prefer the
 continued root if it passes all restart checks. Otherwise keep the
 restart and report why the continued root failed. If both pass and
-their wing lift coefficients differ by more than the branch threshold,
-include both in `branches`. The usual branch search runs separately.
+their wing lift coefficients differ by more than the branch threshold
+plus the margin, include both in `branches`. The usual branch search
+runs separately.
 
 The primary solve and each restart method have separate limits of
 `max_iter` steps. All starts of one method share its limit. A new start
@@ -605,11 +637,19 @@ of stall.
 The regression uses `make_rectangular_wing()` and the completed section
 in `tests/test_post_stall_polar.py`. With either section point, individual
 conditions and sweeps can fail past stall. Refinement can reveal
-isolated strips or steep turns. The start, sweep direction and numerical
-round-off can change which roots the solver finds. A round-off difference
-between platforms can decide whether a restart root passes, and the sweep
-then continues from that root, so the set of failed angles of one sweep
-can differ between machines.
+isolated strips or steep turns. With the primary path fixed, small
+perturbations of the uncorrected strip lift in the restart gave the
+same converged angles and roots on both test meshes.
+
+The primary Newton iteration can amplify round-off before a restart
+begins. On the coarse quarter-chord mesh, a few ulp of incidence
+can change whether the primary solve converges at 22 deg. The
+converged primary root has oscillating circulation and a strip spike.
+The restart checks exclude that root. If the primary solve fails,
+the sweep can then fail through 25 deg and reach different primary
+roots at higher angles. The restart does not change a converged
+primary result or the start of the next primary solve. Check the
+trust warnings even when all angles converge.
 
 In the Weissinger sweep, the roots at 23 and 24 deg are on different
 branches. Both are restart roots, both pass the circulation check and
