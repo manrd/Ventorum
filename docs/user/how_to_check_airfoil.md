@@ -114,6 +114,38 @@ the file is correct. To solve the section exactly as given, use
 and `repanel()` keep their original input rules. See
 {doc}`/theory/panel2d_viscous` for the fit and its limits.
 
+## Check the panel spacing at transition
+
+A converged viscous solve can still have too few stations near
+transition. The viscous solvers then give one
+`TransitionResolutionWarning` per call. For `solve_viscous_batch`, they
+give one per sequence of angles. The warning lists the affected angles,
+and the largest change on each side with its angle and $x/c$ interval.
+The limits are the panel density guidance of the XFOIL user primer. The
+fields `transition_H_drop` and `transition_ue_change` of each result give
+the values of each angle on the upper and lower side (NaN for a side
+that stays laminar or an angle that did not converge).
+
+On the default mesh, many angles of a typical polar exceed this
+guidance. The warning is a request to check Cd on a finer mesh. It is
+not an error, and the solver does not change the result. Import the
+category from the package to filter or collect it:
+
+```python
+import warnings
+from ventorum.panel2d import TransitionResolutionWarning
+
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore", TransitionResolutionWarning)
+    result = solve_viscous(section, [0.0, 4.0], 1e6)
+print(result.transition_H_drop, result.transition_ue_change)
+```
+
+To check the drag, increase the panel count, for example with
+`section.repanel(n_panels=...)`, and compare Cd, Cl and both transition
+positions on successive meshes. See {doc}`/theory/panel2d_viscous` for
+the checks and their source.
+
 ## Inspect a sparse section
 
 With the default input check, `solve_viscous` also looks for uneven

@@ -36,6 +36,9 @@ Newton iteration (see :mod:`ventorum.panel2d.vii`).
   not a solution), its residual and work counters are given. A singular
   linear system never raises an exception: the angle fails with a reason
   that names it.
+* A converged solution can still have large changes between stations at
+  transition. One warning per call gives the affected angles, sides and
+  chord intervals so the user can check the drag on a finer mesh.
 * Fail fast: a Newton solve stops early by stagnation or divergence (see
   :func:`ventorum.panel2d.vii.newton_solve`); an angle has a work budget
   in Newton iterations over all its attempts (WORK_BUDGET); a failed
@@ -87,7 +90,7 @@ from ventorum.utils.parallel import _panel2d_lu, blas_single_thread
 __all__ = ["ViscousResult", "StopRules", "solve_viscous", "solve_viscous_flapped", "trace_wake_streamline", "prepare_case", "warm_state",
            "finish_angle", "restart_false_branches", "row_from_result", "sweep_order", "check_chord_ref", "resolve_body", "wake_length_note",
            "warn_long_wake", "wake_sawtooth_index", "wake_sawtooth_note", "warn_wake_sawtooth",
-           "transition_rule_note", "warn_transition_rule",
+           "transition_rule_note", "warn_transition_rule", "TransitionResolutionWarning",
            "WAKE_LENGTH_LIMIT", "WAKE_SAWTOOTH_LIMIT", "WAKE_SAWTOOTH_STATIONS", "WORK_BUDGET", "COLD_START_BUDGET", "STEP_BUDGET"]
 
 #: Largest accepted tolerance for the Newton residual and output changes [-].
@@ -153,6 +156,10 @@ COLD_SKIP_RESIDUAL = 1e-2
 REJECTION_RETRY_STARTS = 3
 REJECTION_RETRY_NOTE = ("sharp-edge retry: a candidate with an excessive wake source was rejected; the angle "
                         "was solved by a warm start from a cold start at a smaller angle")
+
+
+class TransitionResolutionWarning(Warning):
+    """A converged solution has a large station change at or after transition."""
 
 
 @dataclass(frozen=True)
@@ -438,6 +445,16 @@ class ViscousResult:
         node counts of the solve mesh and of a finer check mesh, and the
         differences of Cl, Cd and Cm [-] (finer minus solve, NaN when the
         check did not converge).
+    transition_H_drop : tuple of float or list of tuple
+        Largest drop of the shape factor H between two successive stations
+        from the last laminar station to the trailing edge, on the upper
+        and lower side [-]. NaN when a side stays laminar or the angle did
+        not converge. The panel density guidance of the XFOIL user primer
+        is a drop of at most 1 per station.
+    transition_ue_change : tuple of float or list of tuple
+        Largest absolute change of ue/Vinf between two successive stations
+        in the same interval, on the upper and lower side [-]. NaN as for
+        ``transition_H_drop``. The guidance is at most 0.05 per station.
     """
 
     alpha: float | np.ndarray
@@ -466,6 +483,8 @@ class ViscousResult:
     newton_solves: int | np.ndarray = 0
     Cl_circulation: float | np.ndarray = 0.0
     details: dict | list = field(default_factory=dict)
+    transition_H_drop: tuple | list = (float("nan"), float("nan"))
+    transition_ue_change: tuple | list = (float("nan"), float("nan"))
 
     @property
     def reached_deflection(self):
@@ -973,6 +992,14 @@ def solve_viscous(
         Loads, distributions, convergence data and work counters per angle.
         The loads and distributions of an angle that did not converge are
         NaN.
+
+    Warns
+    -----
+    TransitionResolutionWarning
+        One warning per call lists the converged angles with large changes
+        in H or edge speed at transition on the solve mesh. The fields
+        ``transition_H_drop`` and ``transition_ue_change`` give the values
+        of each angle. Check Cd on a finer mesh.
     """
     _check_viscous_inputs(ncrit=ncrit, xtr=xtr, tol=tol, max_iter=max_iter)
     cp.check_wake_inputs(n_wake, wake_length)
@@ -1060,6 +1087,7 @@ def solve_viscous(
                       UserWarning, stacklevel=2)
     warn_wake_sawtooth(rows, "solve_viscous")
     warn_transition_rule(rows, "solve_viscous")
+    _warn_transition_resolution(rows, "solve_viscous")
     # Only the internal mesh path adds details. Other results keep the default.
     extra = {} if mesh is None else {"details": rows[0]["details"] if is_scalar else [r["details"] for r in rows]}
     if is_scalar:
@@ -1092,6 +1120,8 @@ def solve_viscous(
         newton_iterations=np.array([r["newton_iterations"] for r in rows], dtype=int),
         linear_solves=np.array([r["linear_solves"] for r in rows], dtype=int),
         newton_solves=np.array([r["newton_solves"] for r in rows], dtype=int),
+        transition_H_drop=[r["transition_H_drop"] for r in rows],
+        transition_ue_change=[r["transition_ue_change"] for r in rows],
     )
 
 
@@ -1235,6 +1265,88 @@ def warn_wake_sawtooth(rows, solver: str, stacklevel: int = 3):
                           stacklevel=stacklevel)
 
 
+#: Panel density guidance of the XFOIL user primer per station [-]: result field, label and limit.
+_RESOLUTION_CHECKS = (("transition_H_drop", "H drop", 1.0), ("transition_ue_change", "Ue/Vinf change", 0.05))
+
+
+def _transition_resolution(setup, state, h, ue) -> dict:
+    """Return the largest station changes at and after transition on each surface.
+
+    M. Drela and H. Youngren, XFOIL 6.9 User Primer, Numerical accuracy,
+    Panel density requirements. In incompressible flow Hk equals H [-].
+    Include the interval that contains transition. A coarse panel can
+    contain most of the drop. Use the station order of the final state
+    before any interpolation to the input nodes.
+
+    Returns
+    -------
+    dict
+        ``transition_H_drop`` and ``transition_ue_change``: the largest drop
+        of H and the largest absolute change of ue/Vinf between successive
+        stations, on the upper and lower side [-] (NaN for a side that
+        stays laminar). ``_transition_intervals``: the x/c interval of each
+        of these values [-] (None for a side that stays laminar).
+    """
+    values = {key: [np.nan, np.nan] for key, _, _ in _RESOLUTION_CHECKS}
+    intervals = {key: [None, None] for key, _, _ in _RESOLUTION_CHECKS}
+    for s, (nodes, last) in enumerate(zip(vii._sides(setup, state), state.itr)):
+        g = nodes[last:]
+        if len(g) < 2:
+            continue
+        for key, changes in (("transition_H_drop", -np.diff(h[g])), ("transition_ue_change", np.abs(np.diff(ue[g])))):
+            i = int(np.argmax(changes))
+            a, b = setup.sys.x_over_c[g[i:i + 2]]
+            values[key][s] = float(changes[i])
+            intervals[key][s] = (float(a), float(b))
+    out = {key: tuple(v) for key, v in values.items()}
+    out["_transition_intervals"] = intervals
+    return out
+
+
+def _transition_resolution_note(rows) -> str | None:
+    """Return one summary note of the converged rows that exceed the guidance, or None.
+
+    The note lists the affected angles and, for each side and check, the
+    largest value above its limit with its angle and x/c interval.
+    """
+    rows = list({id(r): r for r in rows}.values())
+    hits, worst = [], {}
+    for row in rows:
+        if not row.get("converged"):
+            continue
+        hit = False
+        for s, side in enumerate(("upper", "lower")):
+            for key, _, limit in _RESOLUTION_CHECKS:
+                value = row.get(key, (np.nan, np.nan))[s]
+                if value > limit:
+                    hit = True
+                    if (side, key) not in worst or value > worst[(side, key)][0]:
+                        worst[(side, key)] = (value, row["alpha"], row["_transition_intervals"][key][s])
+        if hit:
+            hits.append(row["alpha"])
+    if not hits:
+        return None
+    largest = []
+    for side in ("upper", "lower"):
+        for key, label, limit in _RESOLUTION_CHECKS:
+            if (side, key) in worst:
+                value, alpha, (a, b) = worst[(side, key)]
+                largest.append(f"{side} side {label} {value:.4g} (limit {limit:g}) at alpha = {alpha:g} deg, "
+                               f"x/c {a:.5g} to {b:.5g}")
+    angles = ", ".join(f"{a:g}" for a in sorted(hits))
+    return (f"transition resolution: {len(hits)} of {len(rows)} angles exceed the panel density guidance "
+            f"at alpha = {angles} deg. Largest values: " + "; ".join(largest)
+            + ". Cd can be sensitive to panel spacing. Refine these intervals and check Cd again. "
+            "The result fields transition_H_drop and transition_ue_change give the values of each angle.")
+
+
+def _warn_transition_resolution(rows, solver, stacklevel=3):
+    """Give one warning per call for the final mesh and solution of each angle after any retries."""
+    note = _transition_resolution_note(rows)
+    if note:
+        warnings.warn(f"{solver}: {note}", TransitionResolutionWarning, stacklevel=stacklevel)
+
+
 def transition_rule_note(fractions) -> str | None:
     """Return the note of a converged state whose transition point lies outside its interval, or None.
 
@@ -1323,7 +1435,7 @@ def sweep_order(alphas):
 _FIELDS = ("alpha", "Cl", "Cd", "Cd_friction", "Cd_pressure", "Cm", "transition_positions", "separation_flags",
            "Cp", "H", "theta", "Cf", "iterations", "residual", "converged", "coordinates", "reason",
            "Cl_pressure", "delta_star", "ue", "wake", "newton_iterations", "linear_solves", "newton_solves",
-           "Cl_circulation")
+           "Cl_circulation", "transition_H_drop", "transition_ue_change")
 
 
 def _warm_path(body, alpha, re, prev, tol, max_iter, kw, depth, bk=None, first=None, ctl=None, mid_step=False,
@@ -2127,6 +2239,7 @@ def row_from_result(setup, res, alpha) -> dict:
         "delta_star": o["delta_star"],
         "ue": o["ue"],
         "wake": {"x": o["wake_x"], "theta": o["wake_theta"], "H": o["wake_H"], "ue": o["wake_ue"]},
+        **_transition_resolution(setup, res.state, o["H"], o["ue"]),
     }
     for note in (wake_sawtooth_note(row), transition_rule_note(o["transition_fraction"])):
         if note is not None:
@@ -2165,6 +2278,7 @@ def _failed_row(alpha, body, reason, wake_x=None) -> dict:
         "theta": arr(), "Cf": arr(), "iterations": 0, "residual": nan, "converged": False,
         "coordinates": coords, "reason": reason, "Cl_pressure": nan, "delta_star": arr(), "ue": arr(), "wake": wake,
         "newton_iterations": 0, "linear_solves": 0, "newton_solves": 0,
+        "transition_H_drop": (nan, nan), "transition_ue_change": (nan, nan),
     }
 
 
@@ -2547,6 +2661,7 @@ def solve_viscous_flapped(
                       UserWarning, stacklevel=2)
     warn_wake_sawtooth(rows, "solve_viscous_flapped")
     warn_transition_rule(rows, "solve_viscous_flapped")
+    _warn_transition_resolution(rows, "solve_viscous_flapped")
     if is_scalar:
         r = rows[0]
         return ViscousResult(**{k: r[k] for k in _FIELDS}, details=r.get("details", {}))
@@ -2576,5 +2691,7 @@ def solve_viscous_flapped(
         newton_iterations=np.array([r["newton_iterations"] for r in rows], dtype=int),
         linear_solves=np.array([r["linear_solves"] for r in rows], dtype=int),
         newton_solves=np.array([r["newton_solves"] for r in rows], dtype=int),
+        transition_H_drop=[r["transition_H_drop"] for r in rows],
+        transition_ue_change=[r["transition_ue_change"] for r in rows],
         details=[r.get("details", {}) for r in rows],
     )

@@ -228,6 +228,16 @@ class ViscousBatchResult(list):
         return [r.transition_positions for r in self]
 
     @property
+    def transition_H_drop(self) -> list:
+        """Return the largest H drop per station at and after transition, upper and lower side [-]."""
+        return [r.transition_H_drop for r in self]
+
+    @property
+    def transition_ue_change(self) -> list:
+        """Return the largest ue/Vinf change per station at and after transition, upper and lower side [-]."""
+        return [r.transition_ue_change for r in self]
+
+    @property
     def separation_flags(self) -> list:
         """Return the separation flag pairs.
 
@@ -343,6 +353,10 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
         an angle that did not converge gives a UserWarning with its reason
         (one per angle of a sequence). The same input check applies once
         per sequence. A warning and each result reason report any smoothing.
+        A sequence with large changes in H or edge speed at transition
+        gives one TransitionResolutionWarning that lists its affected
+        angles. The fields ``transition_H_drop`` and
+        ``transition_ue_change`` of each result give the values.
     """
     if backend != "torch":
         raise ValueError(f"backend '{backend}' is not supported; solve_viscous_batch runs on 'torch'.")
@@ -416,6 +430,7 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
         vs._warn_low_re(p["rows"].values(), c.Re, "solve_viscous_batch")
         vs.warn_wake_sawtooth(p["rows"].values(), "solve_viscous_batch")
         vs.warn_transition_rule(p["rows"].values(), "solve_viscous_batch")
+        vs._warn_transition_resolution(p["rows"].values(), "solve_viscous_batch")
         for a in dict.fromkeys(float(parsed[i].alpha) for i in p["idx"]):
             r = p["rows"][a]
             if not r["converged"]:

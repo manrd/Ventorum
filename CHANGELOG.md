@@ -104,6 +104,14 @@ a minor version can change a public interface.
   and one configuration for rigid motion in free air. Such marches, also
   with Morino Kutta, can now run on a different device than before. The
   results on a given device do not change.
+- Ventorum-2D gives one `TransitionResolutionWarning` per call (per
+  sequence in the batch solver) when the change of the shape factor H or
+  of the edge speed between stations near transition exceeds the panel
+  density guidance of the XFOIL user primer (Drela and Youngren) at one or
+  more angles. It lists the angles, the sides and the x/c intervals and
+  recommends a mesh check. The new result fields `transition_H_drop` and
+  `transition_ue_change` give the values of each angle. The class is
+  exported by `ventorum.panel2d`. The loads and distributions do not change.
 - The unsteady 3D panel march runs on the GPU for `time_response`,
   `time_response_batch`, `indicial_response`, `free_flight`,
   `free_flight_batch` and the agent tools, with the automatic device choice:
