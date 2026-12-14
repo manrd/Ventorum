@@ -676,6 +676,66 @@ $O(N^3)$ work stays in float32.
 One correction does not guarantee convergence for an ill-conditioned
 system. A small residual alone does not bound the pressure error.
 
+#### Round-off in independent float64 solves
+
+The CPU and GPU can round a doublet influence differently near a thin
+trailing edge. The local coordinates and the terms of the solid angle
+enter sums that nearly cancel. A fused multiply-add can change the last
+digits. The source sums also depend on the order of addition.
+The two factorizations can therefore start with slightly different
+matrices and right-hand sides.
+
+Consider one unit onset or one wake strip. Let $A$ include the wake
+columns and let $b$ include the sign of the right-hand side. For a
+reference solution $x$ and a second solution $\hat x$, define
+$r=b-Ax$, $\hat r=\hat b-\hat A\hat x$, $\Delta b=\hat b-b$ and
+$\Delta A=\hat A-A$. Subtraction gives
+
+$$
+A(\hat x-x)=\Delta b-\Delta A\hat x+r-\hat r.
+$$
+
+For a nonsingular matrix, $\|A^{-1}\|_2=1/\sigma_{\min}(A)$.
+Thus the measured perturbations give the following bound
+(Higham, *Accuracy and Stability of Numerical Algorithms*, 2nd ed.,
+2002, chapters 7 and 9).
+
+$$
+\|\hat x-x\|_2 \le
+\frac{\|\Delta b\|_2+\|\Delta A\hat x\|_2+\|r\|_2+\|\hat r\|_2}
+     {\sigma_{\min}(A)}.
+$$
+
+The bound applies to the doublets. On panels without the pressure
+Kutta edge correction, the change in surface velocity is
+$-\mathbf G\,\Delta\boldsymbol\mu$ for the same onset flow.
+A row of $\mathbf G$ divides differences by a local length.
+Short panels can thus amplify the error again. Without body rates,
+the pressure change is $-(\hat{\mathbf V}+\mathbf V)\cdot\Delta\mathbf V/V_\infty^2$.
+
+On the swept wings of `test_wide_root_pressure_solve` (symmetry, pressure
+Kutta condition), the float64 Numba and Warp pressures differ by much more
+than the doublets. The bound above covers the doublet difference. When only
+the body doublet matrix differs between the backends, the pressure
+difference stays the same size. When only the LU factorization and solve
+differ, it is much smaller. The roll damping derivative $C_{l_p}$ of a
+rectangular NACA 0006 wing shows the same behaviour.
+
+The tests in `tests/test_panel3d_float64_parity.py` check each stage to
+$10^{-12}$ relative to the largest entry: the assembly against NumPy, the
+LU factors with the returned pivots against their input matrix, and the
+residuals of the solves. They also require that the bound above stays at
+the round-off scale $n\epsilon\,\kappa_2(A)\,\|x\|_2$ times a fixed factor.
+They also check roll damping with the same doublets on both backends.
+
+The strict $10^{-12}$ pressure comparison remains an expected failure.
+The regression check for pressure and velocity uses
+$n\epsilon\,\kappa_2(A)$, where $n$ is the system size and $\epsilon$
+is the float64 machine epsilon. This scale allows $n\epsilon/2$ for
+each solve and uses $\kappa_2(A)=\|A\|_2/\sigma_{\min}(A)$ for
+amplification. It gives no guarantee for the surface gradient or the
+nonlinear pressure iteration.
+
 ## Root Section of a Symmetric Surface with Dihedral
 
 The mesh builder (`ventorum.panel3d.mesh`) puts each section in the plane of the local chord direction and the local normal of the lattice surface, so the section thickness follows the dihedral. At the root of a symmetric surface the vortex lattice twists the section about the $y$ axis, so the root section lies in the plane $y = 0$ with the normal $z$: it is the cut of the two half wings at the plane of symmetry (a miter joint). The local surface of the first panel row has the normal $(0, -\sin\Gamma, \cos\Gamma)$, with $\Gamma$ the dihedral of that row. A thickness $t$ along $z$ is therefore only $t\cos\Gamma$ normal to the surface, and the half wing loses volume in its first panel row.
