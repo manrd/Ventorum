@@ -1,5 +1,7 @@
 """Physical wake nodes of the vortex-lattice Trefftz plane."""
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -81,6 +83,56 @@ def test_constant_sheet_has_only_two_tip_vortices(images):
             ref -= sign * dy / (2 * np.pi * (den + (2 * height)**2))
     _close(wash, ref)
     assert np.max(np.abs(_strip_wash(lat, gamma) - ref)) > 1e-4
+
+
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("plain", [False, True])
+def test_replaced_trailing_edge_uses_its_own_wake_cores(warm, plain):
+    """Move one end along x [m]. Its projection stays at the old node."""
+    lat = _lattice(_wing())
+    n = lat.n_strips
+    i = n - 2
+    assert lat.width[i] > lat.width[i + 1]
+    if warm:
+        _trefftz_core_data(lat, True, right_only=True)
+    right = lat.te_right.copy()
+    right[i, 0] += 0.1
+    cache = dict(lat.geom_cache) if plain else lat.geom_cache
+    moved = replace(lat, te_right=right, geom_cache=cache)
+
+    half = _trefftz_core_data(moved, True, right_only=True)
+    full = _trefftz_core_data(moved, True)
+    original = _trefftz_core_data(lat, True)[0].reshape(4, n)
+    assert original[0, i] == original[1, i + 1] == (CORE_RADIUS_FRACTION * lat.width[i + 1])**2
+    expected = original.copy()
+    expected[::2, i] = (CORE_RADIUS_FRACTION * lat.width[i])**2
+    assert np.array_equal(full[0].reshape(4, n), expected)
+    assert half[0] is full[0]
+    assert _trefftz_core_data(moved, True, right_only=True) is half
+
+
+def test_plain_cache_uses_the_panel_node_tolerance(monkeypatch):
+    """Use the same relative tolerance [-] for both Trefftz operators."""
+    from ventorum.panel3d import post
+
+    lat = _lattice(_wing())
+    i = lat.n_strips - 2
+    gap = 2 * post.TREFFTZ_NODE_TOLERANCE * np.ptp(lat.te_right[:, 1])
+    lat.te_right[i, 0] += gap
+    lat.geom_cache = {}
+    assert _trefftz_core_data(lat, False)[0][i] == (CORE_RADIUS_FRACTION * lat.width[i])**2
+    monkeypatch.setattr(post, "TREFFTZ_NODE_TOLERANCE", 4 * post.TREFFTZ_NODE_TOLERANCE)
+    lat.geom_cache = {}
+    assert _trefftz_core_data(lat, False)[0][i] == (CORE_RADIUS_FRACTION * lat.width[i + 1])**2
+
+
+def test_lifting_line_keeps_one_core_per_strip():
+    """Both ends and their images use the width [m] of their own strip."""
+    st = vt.SolverSettings(solver_type="linear", spacing="cosine")
+    lat = build_lattice(vt.Aircraft(surfaces=[_wing()]), st, collocation="llt")
+    assert np.ptp(lat.width) > 0
+    rc2 = _trefftz_core_data(lat, True)[0]
+    assert np.array_equal(rc2, np.tile((CORE_RADIUS_FRACTION * lat.width)**2, 4))
 
 
 def test_joined_surfaces_share_a_node_but_crossing_projections_do_not():
