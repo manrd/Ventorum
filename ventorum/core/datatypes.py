@@ -1705,6 +1705,12 @@ class TrustScore:
         Specific physics alerts explaining what aerodynamic limits were approached.
     recommendations : list[str]
         Engineering advice on alternative higher-order methods (e.g. VLM, CFD).
+
+    Attributes
+    ----------
+    drag_rating : str
+        Rating of CDi, total drag, L/D and other quantities that depend on
+        drag. It follows the overall rating unless ground clearance limits it.
     """
 
     score: float = 1.0
@@ -1715,6 +1721,12 @@ class TrustScore:
     factors: dict[str, float] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     recommendations: list[str] = field(default_factory=list)
+    _drag_limited: bool = field(default=False, repr=False)
+
+    @property
+    def drag_rating(self) -> Literal["HIGH", "MODERATE", "LOW", "UNRELIABLE"]:
+        """Return the drag rating, also after a change to the overall rating."""
+        return "UNRELIABLE" if self._drag_limited else self.rating
 
     def clone(self) -> TrustScore:
         """Fast explicit clone."""
@@ -1727,6 +1739,7 @@ class TrustScore:
             factors=dict(self.factors),
             warnings=list(self.warnings),
             recommendations=list(self.recommendations),
+            _drag_limited=self._drag_limited,
         )
 
     def __copy__(self) -> TrustScore:
@@ -1740,6 +1753,7 @@ class TrustScore:
         return {
             "score": round(float(self.score), 4),
             "rating": self.rating,
+            "drag_rating": self.drag_rating,
             "uncertainty_CL": round(float(self.uncertainty_CL), 4),
             "uncertainty_CDi": round(float(self.uncertainty_CDi), 6),
             "uncertainty_LD": round(float(self.uncertainty_LD), 2),
@@ -1751,8 +1765,9 @@ class TrustScore:
     def summary_str(self) -> str:
         """Concise one-line summary string for user interfaces and agent reasoning."""
         warn_str = f" | Warnings: {len(self.warnings)}" if self.warnings else " | No warnings"
+        drag = f" | Drag {self.drag_rating}" if self.drag_rating != self.rating else ""
         return (
-            f"Trust: {self.score:.2f} ({self.rating}) | "
+            f"Trust: {self.score:.2f} ({self.rating}){drag} | "
             f"heuristic band (not calibrated) CL +/- {self.uncertainty_CL:.3f}, CDi +/- {self.uncertainty_CDi:.5f}"
             f"{warn_str}"
         )

@@ -1165,7 +1165,7 @@ def polar_sweep(
     with one entry per row of ``polar_table``: the dispatch record of that
     angle, or None for a failed angle or a solver without a record.
 
-    Each row of ``polar_table`` gives ``trust_score``, ``trust_rating`` and
+    Each row of ``polar_table`` gives ``trust_score``, ``trust_rating``, ``drag_rating`` and
     ``warnings``, the short labels of its trust warnings (at most 3, the
     count of the others in ``warnings_not_shown``). ``polar_summary`` gives
     ``trust_rating_lowest``, ``trust_score_min``,
@@ -1286,6 +1286,7 @@ def polar_sweep(
             "L_over_D": m["L_over_D"], "Cm": cm_ax, "e": m["e"], "converged": m["converged"],
             "trust_score": rnd(tr.score, 3) if tr else None,
             "trust_rating": tr.rating if tr else None,
+            "drag_rating": tr.drag_rating if tr else None,
             "warnings": labels,
             "status": "ok", "device": device, "precision": precision}
         if n_more:
@@ -1354,6 +1355,7 @@ def polar_sweep(
         [(a, r.totals.trust.score, list(r.totals.trust.warnings)) for a, r in ok if r.totals.trust is not None],
         "alpha_deg")
     summary["trust_rating_lowest"] = low[1].rating if low else None
+    summary["drag_rating_lowest"] = min((t.drag_rating for _, t in rated), key=_RATING_ORDER.get, default=None)
     summary["trust_score_min"] = rnd(low[1].score, 3) if low else None
     summary["trust_alpha_deg_at_lowest"] = low[0] if low else None
     summary["warnings"] = union
@@ -1415,8 +1417,8 @@ def _k_factor(cl: float, cdi: float) -> float | None:
 _RATING_ORDER = {"UNRELIABLE": 0, "LOW": 1, "MODERATE": 2, "HIGH": 3}
 
 
-def _row_trust(res: Any) -> tuple[float | None, str | None, list[str], bool | None]:
-    """Return (trust_score, trust_rating, warnings, converged) of a ground-effect result.
+def _row_trust(res: Any) -> tuple[float | None, str | None, str | None, list[str], bool | None]:
+    """Return the score, overall and drag ratings, warnings and convergence of a ground-effect result.
 
     The trust comes from the solver result of *res*; the library computes it
     with the ground gap (h_min/c), so extreme proximity lowers the rating.
@@ -1424,8 +1426,8 @@ def _row_trust(res: Any) -> tuple[float | None, str | None, list[str], bool | No
     sol = getattr(res, "solver_result", None)
     trust = getattr(getattr(sol, "totals", None), "trust", None)
     if trust is None:
-        return None, None, [], bool(getattr(sol, "converged", False)) if sol is not None else None
-    return rnd(trust.score, 3), trust.rating, list(trust.warnings), bool(sol.converged)
+        return None, None, None, [], bool(getattr(sol, "converged", False)) if sol is not None else None
+    return rnd(trust.score, 3), trust.rating, trust.drag_rating, list(trust.warnings), bool(sol.converged)
 
 
 _IRODOV_DEFINITION = (
@@ -1746,7 +1748,7 @@ def ground_effect(
             info = error_info(err)
             row.update(status="ground_strike" if info["type"] == "ground_strike" else "refused",
                        message=info["message"],
-                       trust_score=None, trust_rating=None, warnings=[], converged=None)
+                       trust_score=None, trust_rating=None, drag_rating=None, warnings=[], converged=None)
             rows.append(row)
             continue
         k = _k_factor(res.CL, res.CDi)
@@ -1757,7 +1759,7 @@ def ground_effect(
             res.Cl_body, res.Cm_body, res.Cn_body, alpha, beta, ax,
             b_ref=b_ref, c_ref=c_ref)
         device, precision = result_device_precision(res)
-        t_score, t_rating, t_warn, t_conv = _row_trust(res)
+        t_score, t_rating, drag_rating, t_warn, t_conv = _row_trust(res)
         row.update(
             status="ok",
             h_min_m=rnd(res.h_min, 5),
@@ -1775,6 +1777,7 @@ def ground_effect(
             precision=precision,
             trust_score=t_score,
             trust_rating=t_rating,
+            drag_rating=drag_rating,
             warnings=t_warn,
             converged=t_conv,
         )
@@ -1810,6 +1813,8 @@ def ground_effect(
         "phi_strike_limit_deg_at_lowest": low_row["phi_strike_limit_deg"],
         "bank_strike_limit_found_at_lowest": low_row["bank_strike_limit_found"],
         "trust_rating_lowest": lowest["trust_rating"] if lowest else None,
+        "drag_rating_lowest": min((r["drag_rating"] for r in ok_rows if r["drag_rating"] is not None),
+                                  key=_RATING_ORDER.get, default=None),
         "trust_score_min": lowest["trust_score"] if lowest else None,
         "trust_h_m_at_lowest": lowest["h_m"] if lowest else None,
         "converged_all": bool(all(r.get("converged") for r in ok_rows)) if ok_rows else None,
@@ -1882,7 +1887,7 @@ def ground_effect(
         out["rows"] = [{k: r.get(k) for k in ("h_m", "status", "CL_ratio", "induced_drag_factor_ratio",
                                               "phi_strike_limit_deg", "bank_strike_limit_found", "message",
                                               "device", "precision",
-                                              "trust_score", "trust_rating", "warnings", "converged")
+                                              "trust_score", "trust_rating", "drag_rating", "warnings", "converged")
                         if k in r} for r in rows]
     else:
         out["geometry"] = geometry_payload(ac)
@@ -2393,6 +2398,7 @@ def batch_evaluate(
             "converged": bool(res.converged),
             "trust_score": rnd(tot.trust.score, 3) if tot.trust else None,
             "trust_rating": tot.trust.rating if tot.trust else None,
+            "drag_rating": tot.trust.drag_rating if tot.trust else None,
             "warnings": list(tot.trust.warnings) if tot.trust else [],
             "device": device, "precision": precision,
             # Unrounded objective values for the ranking (removed before the payload is returned).

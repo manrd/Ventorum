@@ -120,10 +120,13 @@ from ventorum.panel3d.images import (
 )
 from ventorum.panel3d.mesh import (
     CONTACT_GAP_FRACTION,
+    CONTROL_TRANSITION,
     PanelMesh,
+    _active_controls,
     _check_mesh,
     _check_no_node_displacements,
     _steep_root,
+    _transition_edge_lists,
     check_contact,
     combine_wake_cp_frac,
     mesh_lifting_surface,
@@ -186,7 +189,7 @@ _GEOMETRY_HELPERS = (
     "_build_geometry", "mesh_lifting_surface", "_check_mesh", "_surface_strip_maps", "_assign_strips",
     "_strip_metadata", "_combined_metadata", "_sorted_sections", "_surface_eta", "resolve_spacing",
     "surface_reference_line", "_AirfoilBlender", "airfoil_linear_properties", "_check_self_intersection",
-    "_steep_root",
+    "_steep_root", "_active_controls", "_transition_edge_lists",
 )
 
 
@@ -418,6 +421,23 @@ def _ground_of(condition: FlightCondition, ground: GroundPlane | None, ref_point
     if gp is None:
         return None
     return GroundPlane(normal=np.asarray(gp[0], dtype=float), offset=float(gp[1]))
+
+
+def _shedding_chords(mesh: PanelMesh, metadata: list[dict]) -> np.ndarray:
+    """Return the two endpoint chords [m] of each wake edge on the full mesh."""
+    edges = mesh.wake_edges
+    component = mesh.component[edges[:, 0]]
+    station = mesh.node_station[edges[:, 2:]]
+    chords = np.empty(station.shape)
+    for index, meta in enumerate(metadata):
+        local = component == index
+        rows = station[local]
+        chord = meta["edge_chord"]
+        if meta["is_symmetric"]:
+            # The full mesh numbers stations from the left tip to the right tip.
+            rows = np.abs(rows - (len(chord) - 1))
+        chords[local] = chord[rows]
+    return chords
 
 
 def _strip_metadata(mesh: PanelMesh) -> np.ndarray | None:
@@ -1220,6 +1240,14 @@ def _build_geometry(
         edge_ch = np.interp(eta_e, fr, chords_def)
         strip_area = 0.5 * (edge_ch[:-1] + edge_ch[1:]) * strip_width
 
+        # The skin has extra stations at the sides of a deflected control.
+        active = _active_controls(surf)
+        if active:
+            stations, _, _ = _transition_edge_lists(
+                surf, eta_e, active, lambda e, f=fr, c=chords_def: float(np.interp(e, f, c)), CONTROL_TRANSITION,
+            )
+            edge_ch = np.interp(stations, fr, chords_def)
+
         # Linear airfoil properties for alpha_eff
         blender = _AirfoilBlender(_sorted_sections(surf))
         afs = [blender.at(float(e)) for e in eta_mid]
@@ -1248,6 +1276,7 @@ def _build_geometry(
             "mirror_y": mirrored,
             "pos_mid": pos_mid,
             "chord": strip_chords,
+            "edge_chord": edge_ch,
             "width": strip_width,
             "area": strip_area,
             "a0": a0,
@@ -2250,13 +2279,16 @@ class PanelMethodSolver(BaseSolver):
                 solver, panel_results, cond_list, surface_strip_maps, surface_geom_meta,
             )
             clearance = {}
+            full_mesh = solver._full_mesh
             for gnd in grounds:
                 if gnd is not None:
                     key = (tuple(gnd.normal), gnd.offset)
                     if key not in clearance:
-                        clearance[key] = check_ground_clearance(
-                            solver._full_mesh.nodes, gnd.normal, gnd.offset,
-                        )
+                        if not clearance:
+                            endpoints = full_mesh.nodes[full_mesh.wake_edges[:, 2:]]
+                            chords = _shedding_chords(full_mesh, surface_geom_meta)
+                        h_min = check_ground_clearance(full_mesh.nodes, gnd.normal, gnd.offset)
+                        clearance[key] = h_min, float(np.min(gnd.height(endpoints) / chords))
             results: list[SolverResult] = []
             # Mesh convergence and local pressure limits give notes without a penalty.
             convergence_notes = panel3d_convergence_notes(ac.surfaces, int(n_chord))
@@ -2272,9 +2304,9 @@ class PanelMethodSolver(BaseSolver):
             for case_index, (cond, gnd, p_res) in enumerate(zip(cond_list, grounds, panel_results)):
 
                 # Ground clearance (a ground strike raises in the solve)
-                h_min = None
+                h_min = te_clearance = None
                 if gnd is not None:
-                    h_min = clearance[(tuple(gnd.normal), gnd.offset)]
+                    h_min, te_clearance = clearance[(tuple(gnd.normal), gnd.offset)]
 
                 spanwise_list = spanwise_batches[case_index]
 
@@ -2347,6 +2379,7 @@ class PanelMethodSolver(BaseSolver):
                     n_panels=int(main_surf_n_span),
                     solver_type="panel3d",
                     h_over_c=h_over_c,
+                    te_clearance=te_clearance,
                     n_chord=int(n_chord),
                     notes=all_notes,
                     mesh_stats=mesh_stats,
@@ -2420,7 +2453,7 @@ class PanelMethodSolver(BaseSolver):
                     snapshot = result.condition
                     result.condition = cond
                     try:
-                        coupling.finish_result(result, solver, geometry, ac, main_surf_n_span, h_over_c)
+                        coupling.finish_result(result, solver, geometry, ac, main_surf_n_span, h_over_c, te_clearance)
                     finally:
                         result.condition = snapshot
                 for msg in all_notes:

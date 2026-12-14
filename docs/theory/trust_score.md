@@ -114,9 +114,46 @@ The following checks add a warning without a penalty.
 - On a surface with a mean line or a chordwise control, a strip with $|a_0/(2\pi)-1| > 0.05$ gives a note about the control point shift. This shift can change camber lift, flap effectiveness and the aerodynamic centre.
 
 - The near-field side force and yawing moment are compared with the far-field values of the Trefftz plane (`CY_farfield`, `Cn_trefftz`). The rule and its reason are in [Forces and moments](forces_and_moments.md) (section *Far-field lateral diagnostics*).
-- Small trailing-edge clearance: the lattice solvers warn when the smallest trailing-edge height above the ground is below 0.15 of the local chord. At small trailing-edge clearance the Trefftz induced drag CDi depends on the height of the far wake.
 - Morino Kutta condition of the 3D panel method: the condition is linear, so the panel solve has no Kutta iteration (`kutta_converged` is always True and `kutta_iters` is 0) and the convergence flag refers only to the linear solve. The note gives the trailing-edge pressure jump (`kutta_residual`) when the result has it (`ventorum.core.trust.morino_kutta_note`, inputs `kutta` and `kutta_residual` of `evaluate_aerodynamic_trust`).
 - Mean-line lattice conditioning: on a vortex lattice on a cambered section mean line, straight horseshoe legs would leave the curved mean surface; with narrow strips they passed close to control points of other strips, and the solve was near-singular. The legs now follow the mean surface (see [Vortex kernels](vortex_kernels.md)). The rule stays as a diagnostic: the vortex lattice warns when the strip lift changes by more than 0.3 between neighbouring strips of such a surface (strips at a deflected control are left out).
+
+## Drag rating near the ground
+
+The rigid wake starts at the actual shedding edge. Its distance from the
+opposite image affects the Trefftz induced drag. A real wake can descend
+and roll up. The clearance check leaves the wake, the image, the half
+factor in the drag integral and all coefficients unchanged. See
+[Forces and moments](forces_and_moments.md).
+
+Let $H$ be the normal distance to the ground plane in m. For each shedding
+endpoint $i$, use its height $H_i$ and section chord $c_i$ in m. Use the
+strip chord if the endpoint chord is unavailable. Let $H_{\min}$ be the
+smallest clearance of the lattice or the complete panel skin in m, and
+let $c_{\max}$ be the largest physical chord in m. The two ratios are
+
+$$
+g_{\mathrm{TE}} = \min_i (H_i/c_i), \qquad
+g_{\mathrm{min}} = H_{\min}/c_{\max}.
+$$
+
+The VLM, the linear and nonlinear lifting lines, the 3D panel method
+(Morino and pressure Kutta) and their viscous couplings use the same
+rule for each case on the CPU and GPU. The lifting lines still refuse
+cases below their ground limit. Fourier has no ground model.
+
+At $g_{\mathrm{TE}} \le 0.15$ the solver warns about wake height.
+At $\min(g_{\mathrm{TE}},g_{\mathrm{min}}) \le 0.10$ it sets
+`drag_rating` to `UNRELIABLE` for CDi, total drag, L/D and quantities
+derived from drag. Only the heuristic bands of CDi and L/D use a score
+of zero in this case. The overall score, rating, penalties and CL band
+keep their usual rules, including the ground proximity penalty.
+Otherwise `drag_rating` follows the overall rating and all three bands
+use the overall score.
+
+The limit is a conservative use rule. The gap scale follows
+K. V. Rozhdestvensky, *Aerodynamics of a Lifting System in Extreme Ground
+Effect* (2000), chapters 2 to 4. Neither threshold guarantees accuracy
+at larger gaps.
 
 ## Saw-tooth rule
 

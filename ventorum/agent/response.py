@@ -113,6 +113,7 @@ def trust_payload(trust: TrustScore | None) -> dict[str, Any]:
     return {
         "score": rnd(trust.score, 4),
         "rating": trust.rating,
+        "drag_rating": getattr(trust, "drag_rating", trust.rating),
         "warnings": list(trust.warnings),
         "recommendations": list(trust.recommendations),
         "factors": {k: rnd(v, 4) for k, v in trust.factors.items()},
@@ -254,7 +255,7 @@ def compact_trust(trust: TrustScore | dict[str, Any] | None,
     Returns
     -------
     dict
-        ``score``, ``rating``, ``warnings`` (full texts, deduplicated, at
+        ``score``, ``rating``, ``drag_rating``, ``warnings`` (full texts, deduplicated, at
         most *cap*) and ``warnings_not_shown``; or ``available`` false when
         there is no trust assessment.
     """
@@ -262,12 +263,14 @@ def compact_trust(trust: TrustScore | dict[str, Any] | None,
         if "rating" not in trust:
             return dict(trust)
         score, rating, warns = trust.get("score"), trust["rating"], trust.get("warnings", [])
+        drag_rating = trust.get("drag_rating", rating)
     elif trust is None:
         return {"available": False, "note": "The solver gave no trust assessment."}
     else:
         score, rating, warns = trust.score, trust.rating, trust.warnings
+        drag_rating = getattr(trust, "drag_rating", rating)
     warns = list(dict.fromkeys(warns))
-    return {"score": rnd(score, 4), "rating": rating, "warnings": warns[:cap],
+    return {"score": rnd(score, 4), "rating": rating, "drag_rating": drag_rating, "warnings": warns[:cap],
             "warnings_not_shown": max(0, len(warns) - cap)}
 
 

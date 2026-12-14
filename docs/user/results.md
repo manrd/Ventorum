@@ -55,6 +55,28 @@ At `detail_level="full"`, each agent tool that runs a lattice solve gives the ke
 
 Each result has a `TrustScore` with a rating (`HIGH`, `MODERATE`, `LOW`, `UNRELIABLE`), warnings and recommendations.
 
+Check `result.totals.trust.drag_rating` before you use `CDi`, `CD_total`, L/D,
+span efficiency or a performance estimate that depends on drag. This rating
+normally equals `rating`. JSON, agent tools and MCP report `drag_rating` too.
+For a polar or height sweep, `drag_rating_lowest` gives the lowest drag
+rating of the aerodynamic results.
+
+In ground effect, check both gaps. The first is the height of each
+trailing-edge endpoint above the ground divided by its local chord. Use
+the smallest ratio on all surfaces. The second is the smallest clearance
+of the model divided by the largest physical chord. On a 3D panel mesh
+the lower skin can be closer to the ground than the trailing edge.
+
+- At a local trailing-edge ratio of 0.15 or less, a warning explains why
+  the assumed wake height matters for induced drag.
+- If either ratio is 0.10 or less, `drag_rating` is `UNRELIABLE`. The
+  coefficients remain available. Do not use them for quantitative drag
+  estimates. This rule leaves the overall rating for lift and moments
+  unchanged. Other ground limits still apply.
+
+At the drag limit the heuristic CDi and L/D bands use a score of zero.
+The CL band keeps the overall score.
+
 For `time_response`, `free_flight`, their batch variants and `indicial_response`, trust applies the steady section-stall limits to the worst stored load state and names its time (before step normalisation for indicial results).
 
 - Predicted error: for the lifting line, the vortex lattice and the 3D panel method, the rating comes from a calibrated error model. It predicts the error `E` of the result (the largest of the relative CL error, half the relative CDi error and the centre-of-pressure shift in reference chords) from the aspect ratio, the sweep, the taper, the panel counts, the ground clearance and the control deflections. The rating is the band of `k * E` (`k` is a calibrated safety factor): HIGH below 2 %, MODERATE below 5 %, LOW below 15 %, UNRELIABLE from 15 %. The factor `error_model` of the trust score gives its share. When `k * E` is 2 % or more, a warning gives the value and a recommendation names the input that controls it. The lifting line has a model error that falls only slowly with the aspect ratio, so most lifting-line results are rated LOW or below; use the vortex lattice for a smaller error. See [Trust score and error bars](../theory/trust_score).
@@ -65,7 +87,6 @@ For `time_response`, `free_flight`, their batch variants and `indicial_response`
 - For a wing with aspect ratio below 2, the vortex lattice lowers the rating when the absolute angle of attack exceeds 10 deg at any sweep. Potential flow omits vortex lift at the side edges (Lamar 1974) and leading-edge vortex lift at high sweep (Polhamus 1966).
 - Mach number: the speed of sound is the ISA value at the air density of the flight condition.
 - Near field and far field: a warning when the near-field `CY` (wind axes) or `Cn` (stability axes) differs from `CY_farfield` or `Cn_trefftz` by more than 5 % and more than a floor (0.001 for `CY`, 0.0002 for `Cn`). `Cn` is compared only when each available side force, near and far, is at or below the `CY` floor. The warning does not change the score. A probable cause is a junction of surfaces that the mesh does not resolve, or a deflected control (the Trefftz-plane trace does not include its trailing-edge displacement). See [Forces and moments](../theory/forces_and_moments.md).
-- Small trailing-edge clearance: the lattice solvers warn when the smallest trailing-edge height above the ground is below 0.15 of the local chord. At small trailing-edge clearance the Trefftz induced drag CDi depends on the height of the far wake. The warning does not change the score.
 - Thick flapped sections in ground effect: the viscous alpha-correction coupling (V1) warns when a thick section polar ($t/c > 0.04$) runs with a flap deflection in ground effect below $h/c = 0.30$. The ground factor of the flap increment is a thin-airfoil value; for thick sections below $h/c = 0.30$ it can differ by more than 2 % (about 0.1 to 0.2 deg of flap shift). The warning does not change the score.
 - Cambered mean-line lattice: the vortex lattice warns when the strip lift of a surface on a cambered section mean line changes by more than 0.3 between neighbouring strips. With narrow strips (for example the default 80 spanwise panels) the solve can be ill-conditioned and the loads, also the totals, can be wrong: compare with fewer, wider spanwise panels or a larger n_chord. The warning does not change the score.
 - Far-field kernel (3D panel method): with a finite `far_ratio` in ground effect, the note says that the default far-field kernel (a second-moment expansion about the panel centroid) agreed with exact integration within about 0.01 % in the tested cases; use `far_ratio=inf` for reference values. In free air, the note appears when the spanwise panel count exceeds 80. The note does not change the score.
