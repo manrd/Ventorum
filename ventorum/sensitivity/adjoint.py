@@ -940,6 +940,7 @@ def build_reference(
     strip_groups = np.asarray(lattice.strip_surface if g is None else g, dtype=np.int64)
     src_group = strip_groups[panel_strip]
     from ventorum.aero.system import panel_targets
+    from ventorum.geometry.lattice import _wake_nodes
 
     tg_u = panel_targets(lattice, unknown_panels)
     tg_p = panel_targets(lattice, np.arange(n_p))
@@ -1017,6 +1018,9 @@ def build_reference(
         "strip_of_unknown": _l(strip_of_unknown),
         "src_group": _l(src_group),
         "strip_groups": _l(strip_groups),
+        "wake_nodes": (_l(_wake_nodes(lattice.te_right, lattice.te_left, strip_groups,
+                                      lattice.strip_surface, lattice.width))
+                       if collocation == "vlm" else None),
         "tgt_group_unknown": _l(np.asarray(tg_u.group, dtype=np.int64)),
         "tgt_group_panels": _l(np.asarray(tg_p.group, dtype=np.int64)),
         "cp_frac_panel": _t("cpf", cp_frac_panel),

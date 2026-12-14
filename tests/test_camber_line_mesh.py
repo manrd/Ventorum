@@ -1381,13 +1381,13 @@ def test_sideslip_side_force_near_and_far_field_converge(dihedral_deg):
 def test_flat_and_symmetric_sections_keep_stored_results(h):
     """A flat plate and a symmetric section with dihedral keep their results bit for bit.
 
-    The stored values come from the lattice before the blend of the
-    mean-line offset and the last-panel leg node.
+    The near-field values precede the mean-line blend and the last-panel
+    leg node. The drag uses one Trefftz core per wake node.
     """
     stored = {
-        None: (0.3172042966423574, 0.00419988835862114, -0.0003302581649564726,
+        None: (0.3172042966423574, 0.004197762116440539, -0.0003302581649564726,
                -0.0017721514480607027, -0.008018982347403007, -0.0006578816935913857),
-        0.5: (0.37152570408440627, 0.0030724201405939277, -0.0055541827078806035,
+        0.5: (0.37152570408440627, 0.0030689874988399255, -0.0055541827078806035,
               -0.0022480709668625497, -0.009217386459386818, -0.0008229020856308123),
     }[h]
     results = []

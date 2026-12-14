@@ -501,6 +501,70 @@ class SurfaceSlice:
     edge_te_chord: np.ndarray | None = None
 
 
+def _wake_nodes(right: np.ndarray, left: np.ndarray, group: np.ndarray, surface: np.ndarray,
+                width: np.ndarray) -> np.ndarray:
+    """Index physical wake nodes in right-end then left-end order.
+
+    Match trailing-edge positions [m] before projection. Use the relative
+    position tolerance of the panel Trefftz operator (ventorum.panel3d.post)
+    on one surface. At a join, the two grids can move independently.
+    Keep the connection while each end lies inside the other's core.
+    Use the physical strip widths [m] for this test.
+    """
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    from scipy.spatial import cKDTree
+
+    ends = np.vstack((right, left))
+    groups = np.tile(group, 2)
+    tol = 1e-9 * np.max(np.ptp(ends, axis=0))
+    joined = np.unique(surface).size > np.unique(group).size
+    radius = max(tol, CORE_RADIUS_FRACTION * np.max(width)) if joined else tol
+    i, j = cKDTree(ends).query_pairs(radius, output_type="ndarray").T
+    same = groups[i] == groups[j]
+    if joined:
+        surfaces = np.tile(surface, 2)
+        core = CORE_RADIUS_FRACTION * np.tile(width, 2)
+        limit = np.where(surfaces[i] == surfaces[j], tol, np.minimum(core[i], core[j]))
+        same &= np.linalg.norm(ends[i] - ends[j], axis=1) <= limit
+    graph = coo_matrix((np.ones(np.count_nonzero(same)), (i[same], j[same])), shape=(len(ends), len(ends)))
+    return connected_components(graph, directed=False)[1]
+
+
+class _LatticeCache(dict):
+    """Prepare the VLM Trefftz cores on the first request from the load kernels.
+
+    The load cache has a common source entry for full and half evaluations.
+    Keep the physical geometry here so images use the same nodes and a
+    lattice built only for geometry needs no Trefftz arrays.
+    """
+
+    def _trefftz_cores(self, images: bool) -> tuple:
+        """Give each node the core [m] of its narrowest strip, as in the panel operator.
+
+        With one denominator the signed terms give the circulation
+        jump (J. Katz and A. Plotkin, 2001, chapters 8 and 12).
+        """
+        from ventorum.aero.vortex import Targets, trefftz_prepare
+
+        right, left, group, surface, width = self.wake_geometry
+        node = _wake_nodes(right, left, group, surface, width)
+        shortest = np.full(node.max() + 1, np.inf)
+        np.minimum.at(shortest, node, np.tile(width, 2))
+        rc = CORE_RADIUS_FRACTION * shortest[node]
+        if images:
+            rc = np.tile(rc, 2)
+        targets = Targets(group=group, rc=CROSS_SURFACE_CORE_FRACTION * width)
+        return trefftz_prepare(width.size, rc.size, rc, np.tile(group, 4 if images else 2), targets)
+
+    def get(self, key, default=None):
+        """Return a cached value. Prepare the full source set before any symmetry fold."""
+        if key not in self and isinstance(key, tuple) and len(key) == 2 and key[0] == "trefftz_core_data":
+            prep = self._trefftz_cores(key[1])
+            self[key] = self[(*key, False)] = prep
+        return super().get(key, default)
+
+
 @dataclass
 class VortexLattice:
     """Panels and strips of an aircraft, in body axes.
@@ -633,6 +697,13 @@ class VortexLattice:
     control_edge_step: np.ndarray | None = None
     # Apply the section lift slope in the system matrix on a fixed mesh.
     fixed_control_points: bool = False
+
+    def __post_init__(self) -> None:
+        """Keep the unprojected wake geometry with the VLM load cache."""
+        if self.collocation == "vlm" and not isinstance(self.geom_cache, _LatticeCache):
+            group = self.strip_surface if self.strip_core_group is None else self.strip_core_group
+            self.geom_cache = _LatticeCache(self.geom_cache)
+            self.geom_cache.wake_geometry = (self.te_right, self.te_left, group, self.strip_surface, self.width)
 
     @property
     def n_panels(self) -> int:
