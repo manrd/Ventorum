@@ -89,6 +89,9 @@ _GAMMA_R_AIR = 1.4 * 287.05287   # Ratio of specific heats times the gas constan
 #: Threshold for the trailing-edge clearance trust warning on Trefftz CDi [-].
 _CDI_TE_CLEARANCE = 0.15
 
+#: Limit on either clearance ratio for quantitative use of drag [-].
+_DRAG_CLEARANCE_LIMIT = 0.10
+
 #: Largest change of the strip lift between neighbouring strips of a mean-line lattice before the
 #: conditioning warning [-]. Converged cambered wings stay below about 0.25 (NACA 2412 to 6409).
 _MEAN_LINE_STRIP_JUMP = 0.3
@@ -941,9 +944,16 @@ def trailing_edge_clearance(lattice: VortexLattice | None, ground: GroundPlane |
         return None
     h_l = ground.height(lattice.te_left)
     h_r = ground.height(lattice.te_right)
-    h_min = np.minimum(h_l, h_r)
+    # Divide the height of each strip end by the chord at that end. A strip
+    # mean chord gives a wrong local ratio at a tapered tip.
+    if getattr(lattice, "surfaces", None):
+        return min(
+            float(np.min(height[s.strips] / np.maximum(chord, 1e-300)))
+            for s in lattice.surfaces
+            for height, chord in ((h_l, s.edge_chord[:-1]), (h_r, s.edge_chord[1:]))
+        )
     chord = np.maximum(np.asarray(lattice.chord, dtype=float), 1e-300)
-    return float(np.min(h_min / chord))
+    return float(np.min(np.minimum(h_l, h_r) / chord))
 
 
 def mean_line_lattice(lattice: VortexLattice | None) -> bool:
@@ -2737,7 +2747,7 @@ def cap_refinement_trust(trust: TrustScore, residual: float, floor: float, CL: f
         return trust
     score = min(trust.score, limit)
     factors = {**trust.factors, "float32_refinement": trust.score - score}
-    unc_cl, unc_cdi, unc_ld = uncertainty_bands(CL, CDi, CD_total, score)
+    unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, trust._drag_limited)
     return dataclasses.replace(trust, score=score, rating=cap, factors=factors, uncertainty_CL=unc_cl,
                                uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld,
                                warnings=list(trust.warnings), recommendations=list(trust.recommendations))
@@ -2902,8 +2912,15 @@ def uncertainty_bands(CL: float, CDi: float, CD_total: float | None, score: floa
     tuple of float
         Bands of CL, CDi and L/D [-].
     """
+    return _rated_bands(CL, CDi, CD_total, score, False)
+
+
+def _rated_bands(CL, CDi, CD_total, score, drag_limited):
+    """Return the bands [-]. Use zero score for drag alone at the clearance limit."""
     fidelity_factor = 1.0 - score
     unc_cl = max(0.015, abs(CL) * (0.03 + 0.20 * fidelity_factor) + 0.01 * fidelity_factor)
+    if drag_limited:
+        fidelity_factor = 1.0
     unc_cdi = max(0.0004, CDi * (0.05 + 0.35 * fidelity_factor) + 0.0003 * fidelity_factor)
     cd_tot = CD_total if CD_total is not None and CD_total > 0 else (CDi if CDi > 1e-6 else 0.02)
     ld_ratio = CL / cd_tot if cd_tot > 0 else 0.0
@@ -2923,6 +2940,7 @@ def _batch_uncertainties(cases: Sequence[dict], results: Sequence[TrustScore], i
     # argument of max(floor, value) when value is NaN, as Python does.
     with np.errstate(invalid="ignore", over="ignore", divide="ignore"):
         unc_cl = np.abs(cl) * (0.03 + 0.20 * fidelity) + 0.01 * fidelity
+        fidelity[[results[k]._drag_limited for k in indices]] = 1.0
         unc_cdi = cdi * (0.05 + 0.35 * fidelity) + 0.0003 * fidelity
         cd_tot = np.where(cd_total > 0.0, cd_total, np.where(cdi > 1e-6, cdi, 0.02))
         ld_ratio = cl / cd_tot
@@ -3136,7 +3154,10 @@ def evaluate_aerodynamic_trust(
         True if multiple post-stall equilibrium solution branches exist.
     te_clearance : float or None, optional
         Smallest trailing-edge height above the ground divided by the local
-        chord [-]. None in free air or when not evaluated.
+        chord [-]. None in free air or when not evaluated. At or below 0.15
+        the solver warns about wake height. If this ratio or *h_over_c* is
+        at most 0.10, the drag rating is UNRELIABLE. The CDi and L/D bands
+        then use a score of zero. The overall score and CL band do not change.
     mean_line_jump : float or None, optional
         Largest change of the strip lift coefficient between neighbouring
         strips of a mean-line lattice [-] (see :func:`mean_line_strip_jump`).
@@ -3511,10 +3532,21 @@ def _evaluate_aerodynamic_trust_case(
     penalties["ground_proximity"] = ground_pen
 
     # 5b. Trailing-edge ground clearance (Trefftz CDi far-wake height dependence)
-    if te_clearance is not None and _is_finite(te_clearance) and float(te_clearance) < _CDI_TE_CLEARANCE:
+    limits = []
+    if te_clearance is not None and _is_finite(te_clearance) and float(te_clearance) <= _CDI_TE_CLEARANCE:
         warnings.append(
-            f"Small trailing-edge clearance (h_te/c={float(te_clearance):.3f} < {_CDI_TE_CLEARANCE:g}): "
+            f"Small trailing-edge clearance (h_te/c={float(te_clearance):.3f} <= {_CDI_TE_CLEARANCE:g}): "
             "Trefftz CDi (and drag-derived outputs) depends on the height of the far wake."
+        )
+        if float(te_clearance) <= _DRAG_CLEARANCE_LIMIT:
+            limits.append(f"local trailing-edge gap h_te/c={float(te_clearance):.3f}")
+    if h_over_c is not None and _is_finite(h_over_c) and hc <= _DRAG_CLEARANCE_LIMIT:
+        limits.append(f"minimum ground clearance h_min/c_max={hc:.3f}")
+    if limits:
+        warnings.append(
+            f"Drag rating UNRELIABLE ({', '.join(limits)}). At or below {_DRAG_CLEARANCE_LIMIT:.2f}, "
+            "the prescribed wake height can make CDi, total drag, L/D and other drag estimates unreliable. "
+            "This rule does not affect the lift or moment ratings."
         )
 
     # 5c. Mean-line lattice conditioning (oscillating strip loads on the mean surface)
@@ -3683,11 +3715,12 @@ def _evaluate_aerodynamic_trust_case(
     # Heuristic bands (not calibrated against data).
     unc_cl = unc_cdi = unc_ld = 0.0
     if _batch_context is None or not _batch_context["defer_uncertainty"] or type(score) is not float:
-        unc_cl, unc_cdi, unc_ld = uncertainty_bands(CL, CDi, CD_total, score)
+        unc_cl, unc_cdi, unc_ld = _rated_bands(CL, CDi, CD_total, score, bool(limits))
 
     return TrustScore(
         score=score,
         rating=rating,
+        _drag_limited=bool(limits),
         uncertainty_CL=unc_cl,
         uncertainty_CDi=unc_cdi,
         uncertainty_LD=unc_ld,

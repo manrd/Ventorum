@@ -783,9 +783,9 @@ def _build_unsteady_trust(
             RATING_SCORE_HIGH,
             RATING_SCORE_LOW,
             RATING_SCORE_MODERATE,
+            _rated_bands,
             _section_stall_outcome,
             polar_limits,
-            uncertainty_bands,
             polar_stats,
         )
 
@@ -882,9 +882,10 @@ def _build_unsteady_trust(
                     if base_totals is not None:
                         # The bands follow the score (same rule as the steady trust).
                         (trust_copy.uncertainty_CL, trust_copy.uncertainty_CDi,
-                         trust_copy.uncertainty_LD) = uncertainty_bands(
+                         trust_copy.uncertainty_LD) = _rated_bands(
                             float(base_totals.CL), float(base_totals.CDi),
-                            getattr(base_totals, "CD_total", None), float(trust_copy.score))
+                            getattr(base_totals, "CD_total", None), float(trust_copy.score),
+                            trust_copy._drag_limited)
                 trust_copy.recommendations.extend(
                     msg for msg in worst_recommendations if msg not in trust_copy.recommendations
                 )
@@ -904,7 +905,7 @@ def _apply_local_mach_trust(trust_copy, trust_notes, base_totals, peak_local_mac
             RATING_SCORE_LOW,
             RATING_SCORE_MODERATE,
             _compressibility_penalty,
-            uncertainty_bands,
+            _rated_bands,
         )
 
         message = (
@@ -936,9 +937,10 @@ def _apply_local_mach_trust(trust_copy, trust_notes, base_totals, peak_local_mac
                     trust_copy.rating = "UNRELIABLE"
                 if base_totals is not None:
                     (trust_copy.uncertainty_CL, trust_copy.uncertainty_CDi,
-                     trust_copy.uncertainty_LD) = uncertainty_bands(
+                     trust_copy.uncertainty_LD) = _rated_bands(
                         float(base_totals.CL), float(base_totals.CDi),
-                        getattr(base_totals, "CD_total", None), float(trust_copy.score))
+                        getattr(base_totals, "CD_total", None), float(trust_copy.score),
+                        trust_copy._drag_limited)
 
 
 def dynamic_derivatives(

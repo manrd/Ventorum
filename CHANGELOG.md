@@ -200,6 +200,19 @@ a minor version can change a public interface.
   drift with the strip count. Dihedral and tail folds do not change the
   rating. A direct call of `evaluate_aerodynamic_trust` with `surfaces`
   takes this sweep from the quarter chord of the main surface.
+- Results carry a separate drag rating (`trust.drag_rating`) for CDi,
+  CD_total, L/D and other drag-derived outputs. When the trailing-edge gap
+  or the ground clearance is at most 0.10 chord, the drag rating is
+  UNRELIABLE and the CDi and L/D bands widen; lift and moment ratings and
+  all coefficients do not change by this rule. The trailing-edge clearance
+  warning (0.15 local chord) now applies to the 3D panel and viscous
+  coupling paths too, with the actual skin and wake trace, and appears in
+  the agent tools, MCP and JSON output. The warning now includes the limit
+  (0.15 or less, before: less than 0.15). The vortex lattice ratio now
+  divides the height of each trailing-edge end of a strip by the chord at
+  that end (before: the smaller end height divided by the strip mean
+  chord). Near 0.15 on tapered and anhedral wings, the warning can thus
+  appear or disappear. The unsteady results also report `drag_rating`.
 - The viscous coupling (VLM, lifting line and 3D panel) extends a section polar
   that Ventorum built (Ventorum-2D polar sources and live polar tables) to the
   angles each strip needs, with the same section settings, and keeps only

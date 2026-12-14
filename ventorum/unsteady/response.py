@@ -144,6 +144,7 @@ def _pack_trust(trust: TrustScore | None) -> dict[str, Any] | None:
     return {
         "score": _json_float(trust.score),
         "rating": str(trust.rating),
+        "drag_rating": str(trust.drag_rating),
         "warnings": list(trust.warnings),
         "recommendations": list(trust.recommendations),
     }

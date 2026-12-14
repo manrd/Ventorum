@@ -1592,7 +1592,8 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "ventorum_wing_analysis",
         "description": "Aerodynamic coefficients of a wing or a set of surfaces at one flight condition "
-                       "(vortex-lattice method by default). Moments are about the moment reference point: "
+                       "(vortex-lattice method by default). Check trust.drag_rating for CDi, CD and L/D. "
+                       "Moments are about the moment reference point: "
                        "Cl > 0 right wing down, Cm > 0 nose up, Cn > 0 nose right.",
         "parameters": {
             "type": "object",
@@ -1610,9 +1611,9 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "ventorum_polar_sweep",
         "description": "Sweep of the angle of attack: CL, CDi, CD, Cm and L/D per angle, the lift slope "
-                       "from a linear fit and the maximum L/D. Each row gives trust_score, trust_rating and "
+                       "from a linear fit and the maximum L/D. Each row gives trust_score, trust_rating, drag_rating and "
                        "the short labels of its warnings; polar_summary gives the lowest rating "
-                       "(trust_rating_lowest) and the warnings of the sweep, each once with the angles "
+                       "(trust_rating_lowest), drag_rating_lowest and the warnings of the sweep, each once with the angles "
                        "that have it (at most 6, the rest counted in warnings_not_shown). When every "
                        "angle fails, the top-level error copies the first row's error.",
         "parameters": {
@@ -1642,8 +1643,9 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                        "derivatives with a small step (height_derivatives, 9 solves per height), so the "
                        "spacing of heights_m does not change it; when the work budget is short, only the "
                        "lowest valid height gets a margin (irodov.computed_at). Each row carries "
-                       "trust_score, trust_rating, warnings and converged; the summary gives the lowest "
-                       "rating, including the Irodov cases. Each Irodov row gives trust_score, trust_rating "
+                       "trust_score, trust_rating, drag_rating, warnings and converged. The summary gives "
+                       "drag_rating_lowest for the aerodynamic rows and the lowest overall rating "
+                       "including the Irodov cases. Each Irodov row gives trust_score, trust_rating "
                        "and stepped_trust_min (null when no stepped case has lower trust than its base); "
                        "irodov.notes names each lower-trust step. Two heights closer than "
                        "1e-6 * c_ref are refused. Fourier solver and wake_alignment 'body' are not allowed.",
@@ -1714,6 +1716,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "ventorum_batch_evaluate",
         "description": "Analyse several candidate geometries at one flight condition and rank them. "
+                       "Each ranking gives drag_rating for CDi, CD and L/D. "
                        "Candidates with invalid input are listed with their error.",
         "parameters": {
             "type": "object",
@@ -1982,7 +1985,8 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "description": "Aerodynamic analysis with the 3D source-doublet potential-flow panel method "
                        "(Ventorum-3DP, Morino or pressure Kutta condition). Computes CL, CD (the Trefftz-plane CDi, "
                        "no profile drag), CD_pressure (the surface pressure integral), L_over_D = CL/CD, "
-                       "CY, Cl, Cm and Cn, the trust score, and the execution dispatch record. Ground effect "
+                       "CY, Cl, Cm and Cn, the trust score, and the execution dispatch record. "
+                       "Check trust.drag_rating for CDi, CD and L/D. Ground effect "
                        "is supported through flight_condition.h_m. Factorization work is N^3 / 3 operations "
                        f"for N solved panels (the full mesh with sideslip or an asymmetric surface). Refuses "
                        f"meshes above {MAX_PANEL_PANELS} half-mesh panels "

@@ -3159,7 +3159,7 @@ class _PanelCoupling:
                 result.details["notes"].append(note)
                 result.totals.trust.warnings.append(note)
 
-    def finish_result(self, result, solver, geometry, aircraft, main_n_span, h_min_over_c):
+    def finish_result(self, result, solver, geometry, aircraft, main_n_span, h_min_over_c, te_clearance):
         """Add polar drag, the lumped moment correction, and branch reports."""
         from ventorum.solvers.panel3d import _max_onset_speed, _spanwise_results_batch
 
@@ -3292,6 +3292,7 @@ class _PanelCoupling:
                 solver_type=res.solver_type,
                 n_chord=res.details["panel"]["n_chord"], mesh_stats=geometry.mesh_stats,
                 h_over_c=h_min_over_c,
+                te_clearance=te_clearance,
                 notes=res.details["notes"], CD_nearfield=res.totals.CDi_nearfield,
                 polar=stats,
                 float32_residuals=res.details["dispatch"]["float64_relative_residuals"],

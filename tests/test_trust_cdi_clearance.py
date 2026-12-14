@@ -38,12 +38,14 @@ def test_evaluate_aerodynamic_trust_te_clearance():
     # Warning only: no penalty in factors.
     assert "te_clearance" not in trust_warn.factors
 
-    # At or above threshold: no warning.
+    # The warning includes the limit. Check the next float above it too.
+    limit = evaluate_aerodynamic_trust(AR=8.0, CL=0.5, CDi=0.012, te_clearance=0.15)
+    assert any("trailing-edge clearance" in w.lower() for w in limit.warnings)
     trust_at = evaluate_aerodynamic_trust(
         AR=8.0,
         CL=0.5,
         CDi=0.012,
-        te_clearance=0.15,
+        te_clearance=np.nextafter(0.15, 1.0),
     )
     assert not any("trailing-edge clearance" in w.lower() for w in trust_at.warnings)
 
