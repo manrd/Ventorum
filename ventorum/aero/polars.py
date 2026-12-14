@@ -171,8 +171,6 @@ class CompletedPolar(TabulatedAirfoil):
 
     Attributes
     ----------
-    completed : numpy.ndarray
-        One flag per angle. True for a model value outside the input data.
     completion_model : numpy.ndarray
         One label per angle. An empty label identifies an input point.
     completion_source : str
@@ -185,7 +183,7 @@ class CompletedPolar(TabulatedAirfoil):
 
     @property
     def completed(self) -> np.ndarray:
-        """Return the flags of the model points in table order."""
+        """Return one flag per angle in table order; True for a model value outside the input data."""
         return self.completion_model != ""
 
     def clone(self) -> CompletedPolar:

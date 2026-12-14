@@ -138,6 +138,8 @@ $$J_{s, t} = \frac{2 \left( \mathbf{V}_{\text{upper}(s)} \cdot \mathbf{g}_{t, \t
 
 One sparse product gives the ordinary gradient of all sensitivity columns. At a common edge the fit below gives the $\mathbf{g}_t$ used in the Jacobian. The solver uses the iterative pressure condition of Kinnas and Hsin (1992). It computes the exact Jacobian at each step. The inviscid solver allows 20 Newton steps. The ordinary panel iteration tries up to five halvings before it takes the full step. The common-edge iteration allows ten halvings and accepts only a decrease in $\max |R_s|$. The convergence test is $\max |R_s| < 10^{-6}$. Within the same budget the common-edge iteration can reduce the residual further to below $10^{-10}$ to resolve small differences in the wake response. It keeps a closed root if no further step improves it.
 
+(pressure-closure-at-a-wing-tip)=
+
 #### Pressure closure at a wing tip
 
 The crossflow can be large near the end of the trailing edge. Chouliaras, Kaklis, Kostas, Ginnis and Politis (2021) discuss the tip singularity. The reference to section 4.2 has not been verified. The pressure jump contains the difference of two squared crossflow speeds. The two independent panel gradients can give a stationary pressure residual away from zero. A smaller Newton step alone cannot remove this error. Ground images and the change in wake direction can move a strip into this regime.
@@ -154,6 +156,8 @@ $$\mathbf g_i^*=\mathbf g_i+\epsilon_i\,\mathbf t_i\,\frac{e_s}{\mathbf t_i\cdot
 \qquad \epsilon_u=+1,\quad \epsilon_l=-1.$$
 
 The edge estimates now differ by exactly the wake strength. To select the panel, set the transverse speed to zero in Bernoulli's equation on each side at Morino. This gives the largest attainable $C_p$ for each fixed along-edge speed. Adjust the side with the larger maximum. It can match the other pressure with a real transverse speed at the initial state. Keep this choice fixed during Newton iteration. For Jacobian column $t$, apply the same formula to the gradients of $\mathbf z_t$ with $\partial\delta_s/\partial\delta_t$ equal to the identity matrix entry. The viscous strip coupling applies the same fit to the gradients of its incidence columns, with zero direct wake correction. It then adds the tangential onset change. The returned velocities, pressures and integrated loads use the fit.
+
+(choice-of-the-outflow-root)=
 
 #### Choice of the outflow root
 

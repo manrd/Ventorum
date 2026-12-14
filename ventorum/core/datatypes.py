@@ -1706,11 +1706,9 @@ class TrustScore:
     recommendations : list[str]
         Engineering advice on alternative higher-order methods (e.g. VLM, CFD).
 
-    Attributes
-    ----------
-    drag_rating : str
-        Rating of CDi, total drag, L/D and other quantities that depend on
-        drag. It follows the overall rating unless ground clearance limits it.
+    The property ``drag_rating`` gives the rating of CDi, total drag, L/D
+    and other quantities that depend on drag. It follows the overall rating
+    unless ground clearance limits it.
     """
 
     score: float = 1.0

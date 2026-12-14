@@ -15,7 +15,7 @@ import numpy as np
 from ventorum.core.errors import ValidityError
 
 
-#: Refuse a ground case when the smallest |1 + mu| of the strip feedback is
+#: Refuse a ground case when the smallest ``abs(1 + mu)`` of the strip feedback is
 #: below this value, so that the feedback amplifies a mode by more than 10.
 REFUSE_MARGIN = 0.1
 #: Give a trust warning and a penalty when the margin is below this value
@@ -114,7 +114,7 @@ def check_feedback(response: np.ndarray, eps: float) -> float:
     With the signed update U S, the determinant ratio at fraction t is
     det(I + t S A^-1 U). A real eigenvalue at or below -1 crosses a pole.
     Use the precision of the assembled matrix to resolve the endpoint.
-    The margin [-] is the smallest |1 + mu| of the eigenvalues mu. Its
+    The margin [-] is the smallest ``abs(1 + mu)`` of the eigenvalues mu. Its
     inverse is the largest amplification of a strip mode by the feedback.
     A margin below :data:`REFUSE_MARGIN` is also refused.
     """
