@@ -67,7 +67,7 @@ def _ar(ac: vt.Aircraft) -> float:
 def _sweep_warning(solver: str):
     """Context manager that expects the sweep warning of the lifting-line solvers.
 
-    The lifting line is not grid convergent with sweep and warns about it.
+    The warning explains why the uncorrected lifting line needs a correction.
     The VLM is grid convergent with sweep and must stay silent.
     """
     if solver in ("linear", "nonlinear"):

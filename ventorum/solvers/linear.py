@@ -2,8 +2,8 @@
 """
 Linear numerical lifting line (Phillips & Snyder 2000).
 
-One horseshoe per spanwise strip, on the quarter-chord line. At a point on
-each bound vortex the Kutta-Joukowski force is set equal to the section lift
+One horseshoe per spanwise strip, on the quarter-chord line.
+The Kutta-Joukowski force is set equal to the section lift
 ``a0 (alpha - alpha_L0)``::
 
     [2 |u x dl_i| / (a0_i dA_i)] G_i - sum_j (v_ij . n_i) G_j = V (u . n_i - alpha_L0_i)
@@ -13,11 +13,11 @@ for arbitrary planform, twist, camber, dihedral and several surfaces. With
 cosine spacing and control points at the mid parameter it gives ``e = 1``
 for the elliptic wing with 10 to 20 panels per semi-span.
 
-Limitation: with sweep the method is not grid convergent (the lift falls as
-strips are added). A small equation residual does not establish mesh
-convergence. If a quarter-chord segment of the main surface has more than
-``ventorum.core.trust.LLT_MESH_SWEEP_DEG`` of sweep, the trust rating is at
-most LOW. Use the vortex-lattice solver for swept wings.
+Above ``ventorum.core.trust.LLT_MESH_SWEEP_DEG`` of quarter-chord sweep
+on any segment, the surface uses J. Weissinger's three-quarter-chord
+points (NACA TM 1120, 1947). Subtract the two-dimensional self velocity
+there (O. Cayon, M. Gaunaa and R. Schmehl 2023, eq. 3). Evaluate forces
+on the original bound vortices.
 
 Reference: W. F. Phillips and D. O. Snyder, "Modern adaptation of Prandtl's
 classic lifting-line theory", Journal of Aircraft 37(4), 2000, pp. 662-670.
@@ -35,10 +35,25 @@ from ventorum.solvers.core import SolveInfo, solve_llt_linear, solve_llt_linear_
 from ventorum.solvers.lattice_base import LatticeSolver
 
 
-class LinearLLTSolver(LatticeSolver):
-    """Linear numerical lifting line (Phillips & Snyder)."""
+class _NumericalLLTSolver(LatticeSolver):
+    """Give the two numerical lifting lines the same sweep warning."""
 
     collocation = "llt"
+
+    def _case_constants(self, lattice: VortexLattice, main_surface: int) -> dict:
+        constants = super()._case_constants(lattice, main_surface)
+        if constants["sweep_note"] is not None:
+            constants["sweep_note"] = (
+                f"Lifting line with {constants['sweep_deg']:.1f} deg mean quarter-chord sweep. "
+                "The uncorrected lifting line is not grid convergent with sweep. "
+                "Check the Weissinger result against the VLM solver."
+            )
+        return constants
+
+
+class LinearLLTSolver(_NumericalLLTSolver):
+    """Linear numerical lifting line (Phillips & Snyder)."""
+
     name = "linear"
 
     def solve_circulation(

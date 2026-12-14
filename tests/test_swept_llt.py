@@ -7,6 +7,7 @@ import pytest
 
 import ventorum as vt
 from ventorum import gpu
+from ventorum.core import trust as trust_module
 from ventorum.core.trust import (
     LLT_MESH_SWEEP_DEG,
     evaluate_aerodynamic_trust,
@@ -76,6 +77,17 @@ def _solve(geometry, path, n_panels=24, alpha_deg=2.0):
         return vt.analyze(geometry, condition, settings)
 
 
+@pytest.fixture
+def original_line(monkeypatch):
+    """Retain the drift and trust checks for the uncorrected Phillips and Snyder line."""
+    from ventorum.geometry import lattice_cache
+
+    lattice_cache.clear()
+    monkeypatch.setattr(trust_module, "_llt_weissinger_mask", lambda lat: np.zeros(lat.n_strips, dtype=bool))
+    yield
+    lattice_cache.clear()
+
+
 def _refine(wing, solver, height):
     condition = vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.1), h=height)
     results = []
@@ -96,7 +108,7 @@ def _refine(wing, solver, height):
 ])
 @pytest.mark.filterwarnings("ignore:Lifting line with .*:RuntimeWarning")
 @pytest.mark.filterwarnings("ignore:Lifting line in ground effect .*:RuntimeWarning")
-def test_swept_refinement(case, height):
+def test_swept_refinement(case, height, original_line):
     """Compare lift and drag at equal lift as the strip count increases."""
     wing = _wing(case)
     vlm = _refine(wing, "vlm", height)
@@ -126,7 +138,7 @@ def test_straight_ellipse(solver):
 
 @pytest.mark.parametrize("path", PATHS)
 @pytest.mark.parametrize("sign", [1.0, -1.0])
-def test_sweep_threshold(path, sign):
+def test_sweep_threshold(path, sign, original_line):
     """Apply the limit just above the threshold, aft or forward, and not just below it."""
     # The threshold is a documented value: keep it fixed in the test.
     assert LLT_MESH_SWEEP_DEG == 1.0
@@ -140,7 +152,7 @@ def test_sweep_threshold(path, sign):
 
 
 @pytest.mark.parametrize("path", PATHS)
-def test_crank_with_small_mean_sweep(path):
+def test_crank_with_small_mean_sweep(path, original_line):
     """Use the largest segment sweep of the main surface, not the mean."""
     wing = _wing("crank_small")
     lattice = build_lattice(vt.Aircraft(surfaces=[wing]), vt.SolverSettings(n_panels=24), collocation="llt")
@@ -228,7 +240,7 @@ def test_convergence_penalty_applies_once():
 @pytest.mark.parametrize("solver", ["linear", "nonlinear"])
 @pytest.mark.parametrize("precision", ["float32", "float64"])
 @pytest.mark.parametrize("case", ["tapered", "crank_small", "dihedral"])
-def test_swept_gpu_batch(solver, precision, case):
+def test_swept_gpu_batch(solver, precision, case, original_line):
     """Check the same warning, rating and loads on both devices."""
     if not gpu.available():
         pytest.skip(gpu.unavailable_reason())
@@ -258,3 +270,151 @@ def test_swept_gpu_batch(solver, precision, case):
     finally:
         gpu.set_device(old_device)
         gpu.set_precision(old_precision)
+
+
+@pytest.mark.parametrize("path", PATHS)
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_corrected_sweep_limit(path, sign):
+    """Use the verified range only on a corrected line. Keep the error model."""
+    for wing in (_rect(sign * 1.1), _wing("crank_small"), _rect(sign * 45.0, 4.0)):
+        result = _solve(wing, path)
+        _check_free(result)
+        assert any("Weissinger" in w for w in result.totals.trust.warnings)
+    assert result.totals.trust.factors["error_model"] > 0.5
+    extreme = _solve(_rect(sign * 50.0, 4.0), path)
+    assert extreme.totals.trust.factors["numerical"] == 0.55
+    assert any("Weissinger" in w and "LOW" in w for w in _mesh_note(extreme))
+    for angle in (0.0, 0.9, 1.0):
+        straight = _solve(_rect(sign * angle), path)
+        _check_free(straight)
+        assert not any("Weissinger" in w for w in straight.totals.trust.warnings)
+
+
+@pytest.mark.parametrize(("case", "height"), [
+    ("weber", None), ("tapered", None), ("cranked", None), ("tapered", 0.2 * 12),
+    ("forward", None),
+])
+@pytest.mark.filterwarnings("ignore:Lifting line with .*:RuntimeWarning")
+@pytest.mark.filterwarnings("ignore:Lifting line in ground effect .*:RuntimeWarning")
+def test_corrected_refinement(case, height):
+    """Bound the change of lift and Trefftz drag factor on refined swept lines."""
+    wing = _rect(-45.0, 4.0) if case == "forward" else _wing(case)
+    vlm = _refine(wing, "vlm", height)
+    condition = vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.1), h=height)
+    for path in PATHS:
+        values = []
+        for n in (18, 36, 72, 144):
+            settings = vt.SolverSettings(n_panels=n, solver_type="nonlinear" if path == "nonlinear" else "linear")
+            if path == "viscous_llt":
+                result = solve_viscous(wing, condition, settings, vt.LinearAirfoil(), model="llt")
+            else:
+                result = vt.analyze(wing, condition, settings)
+            assert result.converged
+            _check_free(result)
+            t = result.totals
+            values.append([t.CL, t.CDi / t.CL**2])
+        assert np.all(np.array(values) > 0)
+        np.testing.assert_allclose(values[-1], values[-2], rtol=0.001)
+        np.testing.assert_allclose(values[-1], vlm[-1], rtol=0.025)
+
+
+@pytest.mark.parametrize("symmetric", [True, False])
+def test_weissinger_rows_and_loads(symmetric):
+    """Separate the infinite streamwise section vortex from the physical force velocity."""
+    from ventorum.aero.system import build_sources, freestream_direction, make_unknown_map, panel_targets
+    from ventorum.aero.vortex import velocity_tensor_unknowns
+    from ventorum.solvers.core import (
+        assemble_llt_linear,
+        llt_velocity_tensors,
+        solve_llt_linear,
+        solve_llt_nonlinear,
+    )
+
+    wing = _wing("cranked")
+    lat = build_lattice(vt.Aircraft(surfaces=[wing]), vt.SolverSettings(n_panels=14), collocation="llt")
+    cond = vt.FlightCondition(V_inf=30.0, alpha=np.radians(3.0))
+    umap = make_unknown_map(lat, symmetric)
+    up = umap.unknown_panels
+    d = freestream_direction(cond.alpha, cond.beta)
+    src = build_sources(lat, d, umap, None)
+    targets = panel_targets(lat, up)
+    force = velocity_tensor_unknowns(lat.cp[up], src, umap.n, targets)
+    p34 = lat.cp[up] + 0.5 * lat.chord[up, None] * lat.chord_dir[up]
+    raw = velocity_tensor_unknowns(p34, src, umap.n, targets)
+    idx = np.arange(umap.n)
+    expected = raw.copy()
+    expected[idx, idx] += lat.normal[up] / (np.pi * lat.chord[up, None])
+    tensor, = llt_velocity_tensors(lat, umap, d[None, :], [None])
+    np.testing.assert_allclose(tensor, expected, rtol=1e-12, atol=1e-14)
+    matrix, rhs, _ = assemble_llt_linear(lat, cond, use_symmetry=symmetric)
+    for solve in (solve_llt_linear, solve_llt_nonlinear):
+        gamma, *angles, info = solve(lat, cond, use_symmetry=symmetric)
+        assert info.converged
+        if angles:
+            reused, alpha_reused, reused_info = solve_llt_nonlinear(lat, cond, use_symmetry=symmetric, Vt=tensor)
+            np.testing.assert_array_equal(reused, gamma)
+            np.testing.assert_array_equal(alpha_reused, angles[0])
+            np.testing.assert_array_equal(reused_info.v_control, info.v_control)
+            w = cond.V_inf * d + np.einsum("ijk,j->ik", expected, gamma[up])
+            alpha = np.arctan2((w * lat.normal[up]).sum(1), (w * lat.chord_dir[up]).sum(1))
+            np.testing.assert_allclose(angles[0][up], alpha, rtol=1e-12, atol=1e-14)
+        else:
+            np.testing.assert_allclose(matrix @ gamma[up], rhs, rtol=1e-12, atol=1e-14)
+        np.testing.assert_allclose(info.v_control[up], np.einsum("ijk,j->ik", force, gamma[up]),
+                                   rtol=1e-12, atol=1e-14)
+    lat.kernel_cache = {}
+    for _ in range(2):
+        cached, _, _ = assemble_llt_linear(lat, cond, use_symmetry=symmetric)
+        np.testing.assert_allclose(cached, matrix, rtol=1e-12, atol=1e-14)
+        g, info = solve_llt_linear(lat, cond, use_symmetry=symmetric)
+        np.testing.assert_allclose(info.v_control[up], np.einsum("ijk,j->ik", force, g[up]),
+                                   rtol=1e-12, atol=1e-14)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("solver", ["linear", "nonlinear"])
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+@pytest.mark.parametrize("backend", ["warp", "torch"])
+@pytest.mark.filterwarnings("ignore:Lifting line with .*:RuntimeWarning")
+@pytest.mark.filterwarnings("ignore:Lifting line in ground effect .*:RuntimeWarning")
+def test_corrected_gpu_batch(solver, precision, backend):
+    """Compare physical forces, moments, drag, and section reads with ground images and pitch rate."""
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    if backend == "warp" and not gpu.warp_available():
+        pytest.skip("NVIDIA Warp is unavailable.")
+    aircraft = vt.Aircraft(surfaces=[_wing("cranked")])
+    settings = vt.SolverSettings(solver_type=solver, n_panels=18)
+    cond = vt.FlightCondition(V_inf=30.0, h=2.4, q=0.1)
+    old_device, old_precision = gpu.get_device(), gpu._precision
+    old_backend = gpu.get_kernel_backend()
+
+    def array(result, field):
+        loads = result.details["loads"]
+        return loads.extras[field] if field == "trefftz_normalwash" else getattr(loads, field)
+
+    try:
+        gpu.set_kernel_backend(backend)
+        gpu.set_precision(precision)
+        runs = []
+        for device in ("cpu", "gpu"):
+            gpu.set_device(device)
+            runs.append(make_solver(solver).solve_sweep(aircraft, cond, settings, np.radians([2.0, 4.0])))
+        for cpu, cuda in zip(*runs):
+            assert cuda.details["dispatch"]["device"] == "gpu"
+            assert cpu.converged and cuda.converged
+            _check_free(cuda)
+            assert cpu.totals.trust.warnings == cuda.totals.trust.warnings
+            for field in ("CL", "CDi", "Cm"):
+                assert getattr(cuda.totals, field) == pytest.approx(
+                    getattr(cpu.totals, field), rel=1e-5 if precision == "float32" else 1e-12, abs=1e-14)
+            for field in ("strip_force", "alpha_eff", "strip_gamma", "trefftz_normalwash"):
+                ref = array(cpu, field)
+                scale = np.max(np.abs(ref))
+                tol = 1e-5 if precision == "float32" else 1e-12
+                np.testing.assert_allclose(array(cuda, field), ref,
+                                           rtol=0.0, atol=max(1e-14, tol * scale))
+    finally:
+        gpu.set_device(old_device)
+        gpu.set_precision(old_precision)
+        gpu.set_kernel_backend(old_backend)

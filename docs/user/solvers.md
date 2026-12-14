@@ -4,8 +4,8 @@
 | --- | --- | --- | --- |
 | `"auto"` (default) | Always `"vlm"` | | |
 | `"vlm"` | Vortex lattice with horseshoe vortices; one or more chordwise panels; induced drag in the Trefftz plane | Any planform: sweep, dihedral, taper, twist, several surfaces, ground effect | Linear section data. A tabulated polar is used through its linear part, with a warning. |
-| `"linear"` | Numerical lifting line (Phillips and Snyder, 2000) | Unswept wings of moderate to high aspect ratio | Not grid convergent with sweep or a kinked quarter-chord line (a warning is given). Refused in ground effect below h_min/c = 1. |
-| `"nonlinear"` | The same lifting line, solved with Newton iteration on the section polars | Start of stall with tabulated polars on unswept wings | As `"linear"`. Far past the maximum lift a case can fail to converge; this is reported. |
+| `"linear"` | Numerical lifting line with Weissinger points on swept surfaces | Lift and span loads at moderate to high aspect ratio | Check the strip count and sweep limits below. Refused in ground effect below h_min/c = 1. |
+| `"nonlinear"` | The same lifting line with Newton iteration on the section polars | Onset of stall with tabulated polars | As `"linear"`. A case can fail to converge past maximum lift. |
 | `"fourier"` | Classical Fourier series (Glauert, 1926) | One symmetric, unswept, planar wing | No sideslip, no ground effect, no body rates (p, q, r), no deflected control, no compressibility (`mach > 0` is refused). |
 | `"panel3d"` | 3D potential-flow panel method with constant sources and doublets on the closed wing surface (Ventorum-3DP) | Thick wings: the section shape enters the solution; ground effect | Inviscid and incompressible: `mach > 0` is refused. Dense solve: the cost grows fast with the panel count. |
 
@@ -26,19 +26,22 @@ linear to tabulated.
 
 ## When to use the numerical lifting line
 
-Check the quarter-chord line. A tapered wing can have a straight leading
-edge and a swept quarter chord. Use `linear` or `nonlinear` for a straight,
-unswept quarter chord at moderate or high aspect ratio. Dihedral, a gull
-break and a tail do not start the sweep limit below. Use `solver="vlm"`
-for a swept or cranked wing or a winglet. For viscous coupling with section polars, select
-`model="vlm"` on these wings.
+Use `linear` for a linear section law. Use `nonlinear` for tabulated lift
+or `solve_viscous(..., model="llt")` for viscous coupling. Check the
+quarter chord. Taper can give it sweep even with a straight leading edge.
+Above 1 deg of absolute sweep on any segment, the solver uses
+[Weissinger section points](../theory/numerical_lifting_line.md) on that
+whole surface. This includes both parts of a cranked wing. The solver
+keeps the original rule on a separate straight surface.
 
-The numerical lifting lines and the lifting-line viscous coupling keep
-the result when one quarter-chord segment of the main surface has more
-than 1 deg of sweep (`ventorum.core.trust.LLT_MESH_SWEEP_DEG`). The trust
-rating is then at most LOW. Even with `converged=True`, lift and induced
-drag can change as you add strips. Compare lift and $C_{D_i}/C_L^2$ at
-nonzero lift on successive meshes.
+Compare lift and $C_{D_i}/C_L^2$ at nonzero lift on successive meshes.
+Use the Trefftz value `CDi`. The flag `converged` checks the equations
+on one mesh. It cannot establish accuracy. A main-wing segment above
+45 deg of sweep limits the rating to LOW or worse. The error model can
+also limit the rating within this range. Compare with `solver="vlm"` for
+strong sweep, low aspect ratio or a crank. Prefer the vortex lattice for
+winglets or chordwise loads. Avoid a gradient step across the change of
+section points at 1 deg.
 
 ## Old names
 

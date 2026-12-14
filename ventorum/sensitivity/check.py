@@ -29,10 +29,9 @@ _STEP_FACTORS = (1.0, 0.3, 0.1)
 _CONTROL_STEP = 1e-4  # rad
 
 # Base node step of the lifting line as a fraction of its smallest strip
-# width; the steps are this base step times _STEP_FACTORS. The lifting-line
-# control point lies on its bound vortex, at least half a strip width from
-# every trailing leg, so the core radius is not a length scale of the
-# solution and the strip width is. A step tied to the core radius (1e-2 of
+# width. The steps are this base step times _STEP_FACTORS. The section
+# point stays on its own bound vortex or moves aft by half a chord.
+# Keep the choice fixed across all steps. A step tied to the core radius (1e-2 of
 # the strip width) is so small that the noise of the solve hides the
 # derivative. This fraction is a code setting without a published source
 # or study; on a tapered test wing the Richardson values agree to about
@@ -357,9 +356,9 @@ def check_gradients(
     The vortex-lattice node step is 1e-3 of the smallest core radius of the
     lattice. A larger step crosses the core-radius length scale, where the
     differences do not converge. The lifting-line node steps are 1, 0.3 and
-    0.1 times 1e-2 of the smallest strip width: the lifting-line control
-    point lies on its bound vortex, so the core radius is not a length
-    scale of its solution. *node_step*, when given, replaces the base node
+    0.1 times 1e-2 of the smallest strip width. A step across the sweep
+    threshold changes the section equation and cannot check the derivative
+    on a fixed branch. *node_step*, when given, replaces the base node
     step of either solver. The other inputs use the steps 1, 0.3 and
     0.1 times the base step (1e-4 of the base value, angles 1e-4 rad, with
     an absolute floor per section property for a zero base value); each

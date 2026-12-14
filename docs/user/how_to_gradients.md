@@ -212,11 +212,18 @@ differences: the converged state has a residual of the order of the tolerance.
   note names those strips too.
 * The planform input needs linear airfoils (`GradientScopeError` otherwise).
 
-Lifting-line node gradients: the vortex core acts on the distance from a point to the
-finite filament (see [Vortex filaments](../theory/vortex_kernels.md)). The force points
-and the collocation points of a lifting line lie on the extended lines of the bound
-segments of the other strips; a core on the distance to the extended line changed their
-velocity there and gave node gradients with errors of order one. With the present core
+For lifting-line node and planform gradients, keep the
+[receiver rule](../theory/numerical_lifting_line.md) fixed on each surface.
+The derivative includes the motion of the receiver and the change of the
+section velocity correction. It does not cover a switch between the
+quarter chord and the three-quarter chord. Check that a finite difference
+stays on the same side of the sweep limit.
+
+The vortex core acts on the distance from a point to the finite filament
+(see [Vortex filaments](../theory/vortex_kernels.md)). Quarter-chord points
+can lie on the extended lines of other bound segments. A core based on
+the distance to the extended line changed the velocity at these points
+and gave node gradients with errors of order one. With the present core
 the node gradients agree with an exact-law reference within 2 %, and finite differences
 do not depend on the step from 1e-8 m to 1e-3 m (`tests/test_core_node_gradients.py`).
 A result note states the remaining limits of the lifting-line model when the lifting

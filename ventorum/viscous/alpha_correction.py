@@ -173,10 +173,8 @@ from ventorum.core.trust import (
     FLOAT32_RESIDUAL_WARNING,
     REFINEMENT_RESIDUAL_UNRELIABLE,
     cap_refinement_trust,
-    LLT_MESH_SWEEP_DEG,
-    LLT_MESH_SWEEP_NOTE,
+    _llt_sweep_notes,
     evaluate_aerodynamic_trust,
-    lattice_max_quarter_chord_sweep_deg,
     lattice_error_inputs,
     lattice_spanwise_stats,
     polar_coverage_note,
@@ -1774,6 +1772,9 @@ def _solve_condition(
             raw = dataclasses.replace(lattice, fixed_control_points=False) if lattice.fixed_control_points else lattice
             A, rhs0, umap = assemble_vlm(raw, condition, ground, use_sym, wd, ref_point)
         else:
+            # The corrected normal matrix acts on the circulation. Keep
+            # the streamwise section reference and the physical force
+            # points below, also for a swept line (Cayon et al. 2023).
             A, rhs0, umap, _ = _assemble_llt_linear(lattice, condition, ground, use_sym, wd, ref_point)
         if response is None:
             lu, factorized = fact.get(A)
@@ -2076,8 +2077,7 @@ def _solve_condition(
     # The sweep of the main surface, as in the inviscid lattice result.
     sweep_deg = quarter_chord_sweep_deg(lattice, main_surface)
     # The mesh limit of the lifting line, as in the inviscid lattice result.
-    mesh_notes = ([LLT_MESH_SWEEP_NOTE] if model == "llt"
-                  and lattice_max_quarter_chord_sweep_deg(lattice, main_surface) > LLT_MESH_SWEEP_DEG else [])
+    mesh_notes = _llt_sweep_notes(lattice, main_surface) if model == "llt" else []
     main_strips = main_surface_strip_count(lattice, main_surface)
     limits = polar_limits(loads_lattice.airfoils)
     solver_name = f"viscous_{model}"

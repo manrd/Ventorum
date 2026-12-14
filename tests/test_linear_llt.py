@@ -98,7 +98,7 @@ def test_linear_llt_airfoil_properties():
 
 
 def test_linear_llt_swept_wing():
-    """With sweep the lifting line is not grid convergent: it must say so.
+    """Warn about the uncorrected line and identify the swept method.
 
     The vortex lattice handles sweep; its swept/straight lift-slope ratio is
     compared with the Helmbold-Diederich (DATCOM) estimate.
@@ -126,6 +126,7 @@ def test_linear_llt_swept_wing():
 
     with pytest.warns(RuntimeWarning, match="not grid convergent"):
         res_swept = LinearLLTSolver().solve(wing_swept, cond, sett)
+    assert any("Weissinger" in note for note in res_swept.totals.trust.warnings)
     # The calibrated error model replaced the sweep rule (factor "sweep") of the lifting line. This AR 5
     # wing with 45 deg sweep has E = exp(-1.1) 5^-0.67 exp(0.063 * 45) = 192 %, so the score of the error
     # model is 0 (penalty 1.0).

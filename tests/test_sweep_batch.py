@@ -201,10 +201,20 @@ def test_batch_tensors_equal_single_tensors(backend, with_ground, monkeypatch):
     tg = panel_targets(lat, umap.unknown_panels)
     single = [V.velocity_tensor_unknowns(P, build_sources(lat, wds[k], umap, grounds[k]), umap.n, tg)
               for k in range(len(conds))]
+    up = umap.unknown_panels
+    p34 = P + 0.5 * lat.chord[up, None] * lat.chord_dir[up]
+    section = [V.velocity_tensor_unknowns(p34, build_sources(lat, wds[k], umap, grounds[k]), umap.n, tg)
+               for k in range(len(conds))]
+    idx = np.arange(umap.n)
+    for tensor in section:
+        tensor[idx, idx] += lat.normal[up] / (np.pi * lat.chord[up, None])
     for limit in (core._BATCH_TENSOR_BYTES, 1):   # one call, and one call per case
         monkeypatch.setattr(core, "_BATCH_TENSOR_BYTES", limit)
-        batch = core.llt_velocity_tensors(lat, umap, wds, grounds)
+        batch = core._llt_tensors_at(lat, umap, wds, grounds, P)
         for b, s in zip(batch, single):
+            assert np.array_equal(b, s)
+        batch = core.llt_velocity_tensors(lat, umap, wds, grounds)
+        for b, s in zip(batch, section, strict=True):
             assert np.array_equal(b, s)
 
 

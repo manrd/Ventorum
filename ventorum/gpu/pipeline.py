@@ -424,7 +424,10 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
                 unsettled[first:] = True
     g, alpha_u, W = out["g"], out["alpha"], out["W"]
     vinf = prep["Vinf"]
-    vp_sub = W - (vinf if vinf.dim() == 3 else vinf[:, None, :])
+    if "section" in md:
+        vp_sub = engine.llt_force_velocity(dl, md, cs, g)
+    else:
+        vp_sub = W - (vinf if vinf.dim() == 3 else vinf[:, None, :])
     G, vp = engine.to_panels(lattice, md, g, vp_sub)
     alpha_full = torch.empty((K, lattice.n_strips), dtype=torch.float64, device=g.device)
     alpha_full[:, md["strip"]] = alpha_u

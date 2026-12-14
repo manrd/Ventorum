@@ -191,6 +191,14 @@ a minor version can change a public interface.
 
 ### Changed
 
+- The numerical lifting lines (linear, nonlinear, viscous coupling, CPU and
+  GPU, gradients) use Weissinger section points on surfaces with a
+  quarter-chord segment sweep above 1 deg: the two-dimensional section
+  velocity is removed once and the loads stay on the physical bound line.
+  Swept wings now converge with the strip count; up to 45 deg of sweep the
+  trust limit becomes a note, above 45 deg the LOW limit stays. Straight
+  quarter-chord wings do not change. The swept rows of the verification
+  case V4 change for this reason.
 - The numerical lifting lines (linear, nonlinear, their GPU batches and the
   viscous lifting-line coupling) rate a wing LOW or worse when one
   quarter-chord segment of the main surface has more than 1 deg of sweep

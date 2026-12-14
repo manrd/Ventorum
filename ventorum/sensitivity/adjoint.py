@@ -1010,6 +1010,13 @@ def build_reference(
         "accum": accum,
         "origin": None,
     }
+    if collocation == "llt":
+        from ventorum.core.trust import _llt_weissinger_mask
+
+        # Fix the receiver rule on the production mesh. A three-quarter-chord
+        # point is off the bound segment, so its own segment induces velocity.
+        aft = _llt_weissinger_mask(lattice)[strip_of_unknown]
+        build["llt_own"] = _l(np.where(aft, -1, unknown_panels))
     # Strip edges of the flap strips whose hinge point is not a leg node
     # (geometry.lattice._leg_nodes), per panel, shape (n_panels, 2).
     off = (lattice.geom_cache.get("flap_field") or {}).get("hinge_off")
@@ -2059,11 +2066,10 @@ def _production_values(prep: dict) -> dict[str, float]:
 _TABLE_POINT_TOL = 1e-12
 
 LLT_NODE_NOTE = (
-    "Lifting-line node gradients: the vortex core acts on the distance to the finite filament, so "
-    "the bound segments of the strips on one line do not change the node sensitivity; the node "
-    "gradients of the linear lifting line agree with an exact-law reference within 2 % in the tests. It keeps "
-    "the limits of its model (one panel per strip; not grid convergent with sweep): for the "
-    "chordwise shape use the vortex lattice.")
+    "Lifting-line node gradients: the vortex core uses the distance to the finite filament. "
+    "The derivatives keep the choice of quarter-chord or three-quarter-chord points fixed "
+    "on each surface. They do not apply across a change of that choice. "
+    "Use the vortex lattice for chordwise shape changes.")
 
 
 def _unknown_strips(b: dict, unknowns: Any) -> list[int]:
