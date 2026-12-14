@@ -93,7 +93,7 @@ from ventorum.unsteady.timedomain import (
 from ventorum.utils.parallel import run_cases
 
 if TYPE_CHECKING:
-    from ventorum.unsteady.dynamic_stall import GomanKhrabrov
+    from ventorum.unsteady.dynamic_stall import GomanKhrabrov, ShengGalbraithCoton
 
 __all__ = [
     "IndicialResult",
@@ -264,12 +264,9 @@ def _uses_panels(settings, resolution, polars=None, dynamic_stall=None):
     if resolution != 1.0 or isinstance(resolution, (bool, np.bool_)):
         raise InputError("resolution is available only for solver_type='panel3d'.")
     if dynamic_stall is not None:
-        from ventorum.unsteady.dynamic_stall import GomanKhrabrov
+        from ventorum.unsteady.dynamic_stall import _validate_model
 
-        if polars is None:
-            raise InputError("dynamic_stall requires section polars.")
-        if not isinstance(dynamic_stall, GomanKhrabrov):
-            raise InputError("dynamic_stall must be a GomanKhrabrov instance or None.")
+        _validate_model(polars, dynamic_stall)
     return False
 
 
@@ -285,34 +282,48 @@ def _history_section_inputs(resp, lattice, condition):
 
 def _add_viscous_notes(
     trust: TrustScore | None, trust_notes: list[str], notes: list[str], base_totals: Any = None,
+    peak_local_mach: float = 0.0,
 ) -> None:
     """Include the strip diagnostics in the history and the trust report.
 
     A strip solve that did not converge gets the numerical penalty of a
     steady viscous coupling that did not converge. The penalty applies
     once. ``base_totals`` gives the CL [-] and drag [-] of the error bands.
+    When the low-Mach stall model reports a peak local Mach number
+    ``peak_local_mach`` [-] above 0.3, the compressibility factor gets
+    the penalty of the steady local-Mach envelope rule.
     """
     from ventorum.core.trust import (
         NOT_CONVERGED_PENALTY,
         RATING_SCORE_HIGH,
         RATING_SCORE_LOW,
         RATING_SCORE_MODERATE,
+        _compressibility_penalty,
         uncertainty_bands,
     )
-    from ventorum.unsteady.dynamic_stall import NOT_CONVERGED_NOTE
+    from ventorum.unsteady.dynamic_stall import LOCAL_MACH_NOTE, NOT_CONVERGED_NOTE
 
     for note in notes:
         if note not in trust_notes:
             trust_notes.append(note)
         if trust is not None and note not in trust.warnings:
             trust.warnings.append(note)
-    if trust is None or not any(note.startswith(NOT_CONVERGED_NOTE) for note in notes):
+    if trust is None:
         return
+    changed = False
+    if any(note.startswith(LOCAL_MACH_NOTE) for note in notes):
+        # Use the larger value, as the steady rule does for the local Mach number.
+        penalty = _compressibility_penalty(float(peak_local_mach))
+        if penalty > trust.factors.get("compressibility", 0.0):
+            trust.factors["compressibility"] = penalty
+            changed = True
     # The steady rule adds the penalty once for a solve that did not converge.
     applied = any("did not converge to the specified tolerance" in w for w in trust.warnings)
-    if applied:
+    if any(note.startswith(NOT_CONVERGED_NOTE) for note in notes) and not applied:
+        trust.factors["numerical"] = trust.factors.get("numerical", 0.0) + NOT_CONVERGED_PENALTY
+        changed = True
+    if not changed:
         return
-    trust.factors["numerical"] = trust.factors.get("numerical", 0.0) + NOT_CONVERGED_PENALTY
     cap = max(0.0, 1.0 - min(1.0, sum(
         value for name, value in trust.factors.items() if name != "error_model"
     )))
@@ -925,7 +936,7 @@ def _build_time_response_result(
         base_totals=base.totals,
         lattice=lattice,
     )
-    _add_viscous_notes(trust, trust_notes, resp.viscous_notes, base.totals)
+    _add_viscous_notes(trust, trust_notes, resp.viscous_notes, base.totals, resp.peak_local_mach)
 
     wake_note = _initial_wake_note(resp.initial_wake, resp.n_initial_wake, resp.initial_wake_length)
     if wake_note not in trust_notes:
@@ -1024,7 +1035,7 @@ def time_response(
     initial_wake_length: float | None = None,
     profile_drag: bool = False,
     polars: Any = None,
-    dynamic_stall: GomanKhrabrov | None = None,
+    dynamic_stall: GomanKhrabrov | ShengGalbraithCoton | None = None,
     estimate_only: bool = False,
     progress: bool | Callable[[int, int], None] = False,
 ) -> TimeResponseResult | int:
@@ -1113,7 +1124,7 @@ def time_response(
         Use section polars as in :func:`ventorum.viscous.alpha_correction.solve_viscous`
         to correct the lattice circulation. Include profile drag once, regardless
         of *profile_drag*. None keeps the original lattice march.
-    dynamic_stall : GomanKhrabrov or None, optional
+    dynamic_stall : GomanKhrabrov, ShengGalbraithCoton or None, optional
         Apply the separation lag to the lattice section data. Requires
         *polars*. None uses the static curve. The panel march refuses
         both *polars* and *dynamic_stall*.
@@ -1243,7 +1254,7 @@ def time_response_batch(
     resolution: float = 1.0,
     store: str = "loads",
     polars: Any = None,
-    dynamic_stall: GomanKhrabrov | None = None,
+    dynamic_stall: GomanKhrabrov | ShengGalbraithCoton | None = None,
     n_jobs: int | str | None = "auto",
 ) -> list[TimeResponseResult]:
     """Run many time-domain response cases of one aircraft and return results in case order.
@@ -1308,7 +1319,7 @@ def time_response_batch(
         Shared storage mode: ``"loads"`` (default) or ``"strengths"``.
     polars : airfoil, PolarTable, SectionPolarSource, dict or None, optional
         Shared section polars as in :func:`time_response`. Lattice only.
-    dynamic_stall : GomanKhrabrov or None, optional
+    dynamic_stall : GomanKhrabrov, ShengGalbraithCoton or None, optional
         Shared lattice separation model. Requires *polars*. Each case
         has its own state. The panel march refuses both inputs.
     n_jobs : int, str or None, optional
@@ -1499,7 +1510,7 @@ def indicial_response(
     control: str | None = None,
     profile_drag: bool = False,
     polars: Any = None,
-    dynamic_stall: GomanKhrabrov | None = None,
+    dynamic_stall: GomanKhrabrov | ShengGalbraithCoton | None = None,
     estimate_only: bool = False,
     progress: bool | Callable[[int, int], None] = False,
 ) -> IndicialResult | int:
@@ -1563,7 +1574,7 @@ def indicial_response(
     polars : airfoil, PolarTable, SectionPolarSource, dict or None, optional
         Section polars as in :func:`time_response` for both lattice marches.
         The steady reference excludes this correction.
-    dynamic_stall : GomanKhrabrov or None, optional
+    dynamic_stall : GomanKhrabrov, ShengGalbraithCoton or None, optional
         Apply the separation lag to the lattice section data. Requires
         *polars*. None uses the static curve. The panel march refuses
         both *polars* and *dynamic_stall*.
@@ -1782,7 +1793,7 @@ def indicial_response(
         base_totals=base.totals,
         lattice=lattice,
     )
-    _add_viscous_notes(trust, trust_notes, resp_pert.viscous_notes, base.totals)
+    _add_viscous_notes(trust, trust_notes, resp_pert.viscous_notes, base.totals, resp_pert.peak_local_mach)
 
     notes: list[str] = [
         f"Indicial response kind='{kind}' per unit step (amplitude={amp_val:g}), "

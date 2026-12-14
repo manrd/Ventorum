@@ -3062,12 +3062,9 @@ class _TimeDomainStepper:
         self.viscous_alpha = None
         self.viscous_airfoils = None
         if polars is not None or dynamic_stall is not None:
-            from ventorum.unsteady.dynamic_stall import GomanKhrabrov, _StripCoupling
+            from ventorum.unsteady.dynamic_stall import _StripCoupling, _validate_model
 
-            if polars is None:
-                raise InputError("dynamic_stall requires section polars.")
-            if dynamic_stall is not None and not isinstance(dynamic_stall, GomanKhrabrov):
-                raise InputError("dynamic_stall must be a GomanKhrabrov instance or None.")
+            _validate_model(polars, dynamic_stall)
             self._viscous = _StripCoupling(self, aircraft, polars, dynamic_stall)
             self.viscous_alpha = np.zeros_like(self.local_cl)
             self.viscous_airfoils = []
@@ -3796,6 +3793,7 @@ class _TimeDomainStepper:
         """Return the strip warnings through the last accepted step."""
         if self._viscous is None:
             return []
+        self._viscous.mach = float(np.max(self.local_mach[:last + 1]))
         return self._viscous.report(last, self.ground is not None, self.device == "gpu")
 
     @_gpu_step_scoped

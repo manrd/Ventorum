@@ -90,7 +90,7 @@ from ventorum.unsteady.timedomain import (
 )
 
 if TYPE_CHECKING:
-    from ventorum.unsteady.dynamic_stall import GomanKhrabrov
+    from ventorum.unsteady.dynamic_stall import GomanKhrabrov, ShengGalbraithCoton
 
 # Gimbal-lock pitch limit [rad] for the 3-2-1 Euler sequence (89 deg, 1 deg below singularity).
 _GIMBAL_LOCK_PITCH_RAD = math.radians(89.0)
@@ -735,7 +735,7 @@ def _solve_free_flight(
     profile_drag: bool = False,
     aircraft: Aircraft | None = None,
     polars: Any = None,
-    dynamic_stall: GomanKhrabrov | None = None,
+    dynamic_stall: GomanKhrabrov | ShengGalbraithCoton | None = None,
     panel: Any = None,
 ) -> _FreeFlightResponse:
     """Couple the time-domain vortex-ring solver to the six-DOF rigid-body equations of motion.
@@ -851,7 +851,7 @@ def _solve_free_flight(
         Geometry for the strip polar lookup.
     polars : airfoil, PolarTable, SectionPolarSource, dict or None, optional
         Section polars for the lattice correction.
-    dynamic_stall : GomanKhrabrov or None, optional
+    dynamic_stall : GomanKhrabrov, ShengGalbraithCoton or None, optional
         Separation lag for the section polars. None uses the static curve.
     panel : _PanelMarch, optional
         Source-doublet march. Supply None for the lattice when this is set.

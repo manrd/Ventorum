@@ -88,6 +88,7 @@ a minor version can change a public interface.
   solved angle, accepts only a whole table with better coverage toward zero
   lift, and never selects a mesh from measured forces. Defaults do not
   change.
+- Optional Sheng-Galbraith-Coton deep dynamic stall model for the strip time march, the indicial response and free flight. It adds the leading-edge vortex lift and moment, fed from the lagged attachment, with a centre of pressure that moves aft only. The state carries through free flight and the GPU march. Warnings are given in ground effect, for an onset angle above the polar lift peak, and above a local Mach number of 0.3, which also lowers the trust score. The theory and user documents state the known limits.
 - The agent and MCP time-march tools accept the pressure Kutta condition for
   the panel march, with its convergence diagnostics and trust; the airfoil
   polar tool passes the `base_drag` option to Ventorum-2D (refused for

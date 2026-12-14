@@ -223,7 +223,7 @@ to the polar moment with the V1 flap offset. This follows Mukherjee
 and Gopalarathnam (2006) with the section correction of Stadlberger
 (2016, section 3.5.2). Otherwise set $\delta_2=0$ and add the available
 moment difference as a quarter-chord couple. The polar drag acts
-along the local onset. Both drag and moment use the current static
+along the local onset. The static parts of drag and moment use the
 polar at $\alpha_v$. The pressure lag below remains a diagnostic.
 
 #### Goman-Khrabrov separation state
@@ -293,8 +293,138 @@ $\alpha_v$ and excludes a clamped endpoint without an interior peak.
 The GPU holds the packed section cubics, Newton matrices and attachment
 history. V1 resolves the tables, section geometry and source calls on
 the CPU. The quarter-chord force calculation also uses host arrays.
-The model has no leading-edge vortex state, spanwise boundary-layer
-transport or ground correction to the lag constants.
+The Goman-Khrabrov model has no leading-edge vortex state, spanwise
+boundary-layer transport or ground correction to the lag constants.
+
+#### Leading-edge vortex
+
+The optional Sheng-Galbraith-Coton model adds a leading-edge vortex
+to the same circulation solve. Sheng, Galbraith and Coton (2007, 2008)
+give a low-speed onset criterion and explicit vortex loads. The
+incompressible reduction of Hansen, Gaunaa and Aagaard Madsen (2004,
+p. 7) omits unsteady leading-edge separation. The lattice already
+supplies the attached-flow wake and apparent mass. This implementation
+uses only the separation and vortex parts of the low-speed model.
+
+Let $h=2U\Delta t/c$ be the step in semichord times and $r$ the
+kinematic angle change per semichord time [rad]. Use the same
+three-quarter-chord rate estimate as for Goman-Khrabrov. For the
+angle lag in Eq. 7 of Sheng et al. (2008), integrate a linear change
+in $\alpha_v$ [rad] exactly. With $q=h/T_\alpha$ and $w=1-e^{-q}$,
+
+$$
+\alpha'_n=\alpha'_{n-1}+w(\alpha_{v,n-1}-\alpha'_{n-1})
++(1-w/q)(\alpha_{v,n}-\alpha_{v,n-1}).
+$$
+
+On the outward stroke, use the shift in Eqs. 12 to 14. On the return
+stroke set the shift to zero. Use the signed extension about the polar
+zero-lift angle $\alpha_{0p}$ [rad].
+
+$$
+d=\alpha'-\operatorname{sign}(r)
+(\alpha_{\rm ds0}-\alpha_{\rm ss})\min(|r|/r_0,1),\qquad
+|d-\alpha_{0p}|\geq\alpha_{\rm ss}.
+$$
+
+At the end of a step, store the sign of the side that meets this
+criterion. Require an interior static lift extremum on that side.
+Use the stored flag for the next step. This freezes onset through
+Newton iterations and free-flight retries, even when the section
+table changes. Start the clock $\tau$ at onset and advance it by $h$.
+Keep the side fixed during the pulse. Wait for the angle to return
+below the threshold before another pulse. Initialise the lag and
+attachment at equilibrium. An initially stalled strip starts with
+a spent pulse. The step size limits the resolution of onset.
+
+Use the inverse Kirchhoff law above for $f=X_0(\alpha_v)$ and
+$f'=X_0(d)$. This substitutes the supplied static polar for the
+two exponential fits in Eq. 9. Before onset use $X=f'$ for loss of
+attachment. After onset apply the additional lag in Eq. 15.
+For increasing attachment use the return scale $T_r$ in an exponential
+recovery. This approximates the ramp-down process in Eqs. 18 and 19.
+It omits a separate constant-gradient convection interval.
+For either lag hold the target over the step and use
+
+$$
+X_n=X_{n-1}+(1-e^{-h/T})(f'-X_{n-1}),\qquad
+T=T_v\ \text{for loss},\quad T=T_r\ \text{for recovery}.
+$$
+
+Use $X_n$ in the lift difference above. On the return stroke the
+target $f'$ uses the lagged angle $\alpha'$, and the recovery then adds
+the lag $T_r$. This double lag is a known limit: reattachment can
+occur late in the cycle.
+
+For the additional loads in Eqs. 16 and 17, stop the pulse at the
+first zero of the decay. The feed is the lagged attachment $X_n$
+minus the static value $f$, as in $C_N^v=B_1(f''-f)V_x$ of Dyachuk
+and Goude (2015), Eqs. 10 to 13. With side $\sigma=\pm1$, use only
+excess attachment on that side.
+
+$$
+V_x=\begin{cases}
+\sin^{3/2}(\pi\tau/(2T_v)) & 0<\tau<T_v,\\
+\cos^2(\pi(\tau-T_v)/T_{vl}) & T_v\le\tau<T_v+T_{vl}/2,\\
+0 & \text{otherwise},
+\end{cases}
+$$
+$$
+\Delta C_N=\sigma B_1\max(X_n-f,0)V_x,\qquad
+\Delta C_m=B_2[1-\cos(\pi\min(\tau,T_v)/T_v)]\Delta C_N .
+$$
+
+The moment arm is the centre of pressure law of Leishman and Beddoes
+(1989), $x_{cp}=K_v[1-\cos(\pi\tau/T_{vl})]$ and
+$C_m^v=-x_{cp}C_N^v$, as given by Bangga, Lutz and Arnold (2020),
+Eqs. 26 and 27. There the phase stays in $[0,\pi]$ while the vortex
+crosses the chord. Here the pulse peaks at $T_v$, when the vortex
+reaches the trailing edge. Thus the arm grows to $2B_2$ at $T_v$ and
+holds until the pulse ends. The centre of pressure moves only aft.
+
+Set the feed to zero if the incidence crosses zero lift. Add
+$\Delta C_N\cos\alpha_v$ to the lift target and
+$\Delta C_N\sin\alpha_v$ to profile drag. Add $\Delta C_m$ to
+the second mode or the quarter-chord couple. Differentiate both
+targets with respect to the trial incidence. The stored state and
+its restore operation include the effective angle, lag, side and age
+on the CPU and GPU.
+
+The angle and recovery defaults come from the NACA 0012 row of
+Sheng et al. (2008), Table 1. The force gain comes from Dyachuk
+(2015), Table 3.1. The time scales and the sign and magnitude of
+the moment factor use Melani et al. (2024), Table 5 and Eq. A.37.
+These are empirical
+inputs. They do not give a calibration for another airfoil, Reynolds
+number or ground clearance. The strips have no
+spanwise transport of separated flow. The vortex changes the shed
+circulation through the strip solve. It has no separate wake grid.
+
+The trust notes warn when the peak local Mach number of the march is
+above 0.3, because the constants are for low Mach numbers. This
+warning also applies the compressibility penalty of the steady
+local-Mach envelope rule to the trust score. The trust notes also
+warn when $\alpha_{\rm ss}$ is more than 1 deg above the static lift
+peak of the supplied polar, because the onset can then be late. This
+warning does not change the trust score.
+
+Known limits. A comparison of the model with published NACA 0012
+oscillating-airfoil data gave these qualitative results. Use them
+when you interpret a result:
+
+- The model can underestimate the magnitude of the nose-down moment
+  peak in deep stall.
+- Reattachment on the return stroke can occur late in the cycle (see
+  the double lag above).
+- The light-stall phase and the light-stall reattachment are not
+  verified, because no resolved reattachment marker was available for
+  those cases.
+- On a finite wing the model captures the unloading from midspan to
+  the tip, but the section lift near a round tip can be too low.
+
+The return-stroke equations (Eqs. 18 and 19) and the moment phase of
+Sheng et al. (2008) are not confirmed against the full text of that
+paper.
 
 ### Pressure lag for the stall check
 
@@ -470,6 +600,13 @@ for the wake row count, step count and work of one or two marches.
 
 ## References
 
+- W. Sheng, R. A. McD. Galbraith and F. N. Coton, [Improved Dynamic-Stall-Onset Criterion at Low Mach Numbers](https://doi.org/10.2514/1.29163), *Journal of Aircraft* 44(3), 2007, pp. 1049-1052.
+- W. Sheng, R. A. McD. Galbraith and F. N. Coton, [A Modified Dynamic Stall Model for Low Mach Numbers](https://doi.org/10.1115/1.2931509), *Journal of Solar Energy Engineering* 130(3), 2008, 031013.
+- M. H. Hansen, M. Gaunaa and H. Aagaard Madsen, [A Beddoes-Leishman Type Dynamic Stall Model in State-Space and Indicial Formulations](https://backend.orbit.dtu.dk/ws/portalfiles/portal/7711084/ris_r_1354.pdf), Risø-R-1354(EN), 2004.
+- E. Dyachuk and A. Goude, [Simulating Dynamic Stall Effects for Vertical Axis Wind Turbines Applying a Double Multiple Streamtube Model](https://doi.org/10.3390/en8021353), *Energies* 8(2), 2015, pp. 1353-1372.
+- G. Bangga, T. Lutz and M. Arnold, [An improved second order dynamic stall model for wind turbine airfoils](https://doi.org/10.5194/wes-2020-75), *Wind Energy Science Discussions*, 2020, wes-2020-75.
+- E. Dyachuk, [Aerodynamics of Vertical Axis Wind Turbines](https://uu.diva-portal.org/smash/get/diva2%3A847672/FULLTEXT01.pdf), Uppsala University, 2015, p. 31.
+- P. F. Melani, N. Aryan, L. Greco and A. Bianchini, [The Beddoes-Leishman dynamic stall model](https://doi.org/10.1016/j.rser.2024.114677), *Renewable and Sustainable Energy Reviews* 202, 2024, 114677.
 - M. Goman and A. Khrabrov, [State-Space Representation of Aerodynamic Characteristics of an Aircraft at High Angles of Attack](https://doi.org/10.2514/3.46618), *Journal of Aircraft* 31(5), 1994, pp. 1109-1115.
 - R. Mukherjee and A. Gopalarathnam, [Poststall Prediction of Multiple-Lifting-Surface Configurations Using a Decambering Approach](https://doi.org/10.2514/1.15149), *Journal of Aircraft* 43(3), 2006, pp. 660-668.
 - K. F. Stadlberger, [Modelling and Performance Aspects of Coanda Flap Systems](https://mediatum.ub.tum.de/?id=1307255), Technical University of Munich, 2016, section 3.5.2.

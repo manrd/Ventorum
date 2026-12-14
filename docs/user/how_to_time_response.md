@@ -218,6 +218,50 @@ static section lift, table limits and convergence in `trust_notes`.
 The constants have no ground correction. See the
 [equations and limits](../theory/unsteady_time_domain.md#viscous-strip-coupling).
 
+### Deep dynamic stall on the lattice
+
+Use `ShengGalbraithCoton` to include the lift peak and nose-down moment
+from a leading-edge vortex. Use a section polar that extends past stall.
+For example, for a wing with a quarter-chord pivot and a mean angle
+of 15 deg, set the reduced frequency to 0.1.
+
+```python
+from ventorum.unsteady.dynamic_stall import ShengGalbraithCoton
+
+omega = 2 * cond.V_inf * 0.1 / aircraft.c_ref
+run = vt.time_response(
+    aircraft, cond, settings, n_steps=256, dt=2 * np.pi / (128 * omega),
+    polars=polar, dynamic_stall=ShengGalbraithCoton(),
+    motion={"pitch": lambda t: np.radians(10) * np.sin(omega * t)},
+    initial_wake="steady",
+)
+print(run.trust_notes)
+```
+
+Check the last complete cycle. Refine the time step until the peak lift,
+minimum pitch moment and phases change little. The trigger uses the last
+accepted strip state. A steady start above stall has no new vortex.
+A linear polar or a table without an interior peak on the relevant
+side of zero lift cannot trigger a vortex. Supply section moment data
+to include the static couple. The vortex adds its own couple in both modes.
+
+The defaults use NACA 0012 data and empirical vortex constants. Set
+`alpha_ss` and `alpha_ds0` in rad from the section zero-lift angle.
+Set `t_alpha`, `t_v`, `t_vl` and `t_r` in local semichord travel times.
+A warning tells you when `alpha_ss` is more than 1 deg above the static
+lift peak of your polar. Use below Mach 0.3. When the peak local Mach
+number is above 0.3, a warning tells you and the trust score gets the
+compressibility penalty. Check the number of strips
+with a vortex and the calibration warning. In ground effect, supply a
+`PolarTable` with `h_over_c` and `Cl_circulation`. The time constants
+still come from free air.
+
+Know these limits before you use a result. The model can underestimate
+the nose-down moment peak in deep stall. Reattachment on the return
+stroke can occur late. The light-stall phase is not verified. On a
+finite wing the lift near a round tip can be too low. See the
+[model limits](../theory/unsteady_time_domain.md#leading-edge-vortex).
+
 ## Ground effect
 
 Set `condition.h` [m] to run over a flat ground plane. The wing, deflected flaps and wake receive mirror images in the ground plane. A mean geometry that touches or crosses the ground raises `GroundStrikeError`, in both single and batch calls. If prescribed motion puts any wing, deflected flap or vortex ring node (the ring lattice extends aft of the trailing edge) at or below the ground, the call raises `InputError` naming the step and time.
