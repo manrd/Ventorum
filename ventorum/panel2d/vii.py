@@ -2484,6 +2484,20 @@ def _newton_iterations(setups, states, *, tol, max_iter, xp, device, dtype, verb
 # ---------------------------------------------------------------------------
 
 
+def _base_drag(gap, chord, cd_wake):
+    """Return the blunt-edge pressure loss as a drag coefficient [-].
+
+    S. F. Hoerner (1965, chapter III), as applied to airfoil polars by
+    F. Grasso (2014, AIAA 2014-0168, eq. 1). Use the gap normal to the
+    bisector [m], the reference chord [m] and the uncorrected wake drag
+    coefficient [-]. The wake momentum thickness excludes this loss.
+    """
+    if gap == 0.0:
+        return 0.0
+    h = gap / chord
+    return 0.135 * h ** (4.0 / 3.0) / np.cbrt(cd_wake)
+
+
 def case_outputs(setup: CaseSetup, st: CaseState, ue: np.ndarray, x_ref=None) -> dict:
     """Return the loads and the distributions of a solved case.
 
@@ -2502,15 +2516,16 @@ def case_outputs(setup: CaseSetup, st: CaseState, ue: np.ndarray, x_ref=None) ->
     Returns
     -------
     dict
-        Cl (surface pressure), Cl_pressure, Cl_circulation, Cd (Squire-Young at the wake end), Cd_friction,
-        Cd_pressure, Cm, transition x/c per side, the transition fraction
+        Cl (surface pressure), Cl_pressure, Cl_circulation, Cd (Squire-Young
+        plus base drag), Cd_friction, Cd_pressure (including base drag),
+        Cm, transition x/c per side, the transition fraction
         per side (``transition_fraction``: the unclipped position of the
         transition point in its interval, 0 at the upstream station and 1 at
         the downstream one; NaN when the side has no transition), separation
         flags (Cf < 0 at a station of the side) and node and wake
         distributions.
     """
-    from ventorum.panel2d.solver import _loads
+    from ventorum.panel2d.solver import _loads, reference_point
 
     s = setup.sys
     n = setup.n
@@ -2580,14 +2595,23 @@ def case_outputs(setup: CaseSetup, st: CaseState, ue: np.ndarray, x_ref=None) ->
     uew = ue[wk]
     hw = st.x[wk, 1] / (uew * thw)
     cd_sy = float(2.0 * thw[-1] * uew[-1] ** (0.5 * (hw[-1] + 5.0)) / c)
+    base = _base_drag(s.te_gap, c, cd_sy)
+    moment = float(cm[0])
+    if s.te_gap > 0.0:
+        # The polar correction changes drag only. Keep the pressure
+        # moment at the section quarter chord. Transfer the full force
+        # to other points in the body frame, also in ground effect.
+        qx, qy = reference_point(s.nodes_ref)
+        a = np.radians(s.alpha)
+        moment += base * ((x_ref[0] - qx) * np.sin(a) - (x_ref[1] - qy) * np.cos(a)) / c
     return {
         "Cl": float(clp[0]),
         "Cl_circulation": float(cl_[0]),
         "Cl_pressure": float(clp[0]),
-        "Cd": cd_sy,
+        "Cd": float(cd_sy + base),
         "Cd_friction": cdf,
-        "Cd_pressure": float(cdp[0]),
-        "Cm": float(cm[0]),
+        "Cd_pressure": float(cdp[0] + base),
+        "Cm": float(moment),
         "xtr": (xtr[0], xtr[1]),
         "transition_fraction": (wtr[0], wtr[1]),
         "separated": (sep[0], sep[1]),

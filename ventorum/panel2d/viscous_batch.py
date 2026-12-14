@@ -174,7 +174,7 @@ class ViscousBatchResult(list):
 
     @property
     def Cd(self) -> np.ndarray:
-        """Return the Squire-Young drag coefficients [-]."""
+        """Return the Squire-Young drag coefficients plus base drag [-]."""
         return self._arr("Cd")
 
     @property
@@ -184,7 +184,7 @@ class ViscousBatchResult(list):
 
     @property
     def Cd_pressure(self) -> np.ndarray:
-        """Return the pressure drag coefficients [-]."""
+        """Return the wall pressure drag coefficients plus base drag [-]."""
         return self._arr("Cd_pressure")
 
     @property

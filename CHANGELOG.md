@@ -183,6 +183,11 @@ a minor version can change a public interface.
 
 ### Changed
 
+- Ventorum-2D viscous drag includes the base pressure loss of a blunt
+  trailing edge (Hoerner; two-dimensional increment as given by Grasso,
+  2014), in the total and the pressure drag; sharp edges, wall pressure,
+  friction and lift do not change. The pressure moment transfer uses the
+  corrected pressure force. Solver revision 2026-12-13.8.
 - The numerical lifting lines (linear, nonlinear, their GPU batches and the
   viscous lifting-line coupling) rate a wing LOW or worse when one
   quarter-chord segment of the main surface has more than 1 deg of sweep

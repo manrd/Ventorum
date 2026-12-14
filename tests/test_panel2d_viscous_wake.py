@@ -39,13 +39,6 @@ def test_wake_line_turns_to_free_stream():
 
 
 @pytest.mark.slow
-@pytest.mark.xfail(
-    reason="At Re 1e6 and 2 deg the 0.5 % chord gap raises the surface pressure drag, but the Squire-Young "
-           "drag at the wake end falls: the momentum thickness at the trailing edge is smaller "
-           "than on the closed section, and the model has no base-drag term beyond the gap thickness in the "
-           "displacement thickness of the wake start (Drela 1989). The difference is of the same size as the "
-           "difference between the Squire-Young drag and the surface drag. No correction is applied.",
-    strict=True)
 def test_blunt_trailing_edge_drag():
     """A section with a 0.5 % chord trailing-edge gap converges and has more drag than the closed one."""
     closed = airfoil("0012", closed_te=True).repanel(n_panels=160).coords

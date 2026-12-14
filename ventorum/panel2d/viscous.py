@@ -12,10 +12,11 @@ Newton iteration (see :mod:`ventorum.panel2d.vii`).
   :mod:`ventorum.panel2d.coupling`), with the wake closures (no wall
   friction, doubled dissipation) and a start from the sum of the two
   trailing-edge layers plus the trailing-edge gap.
-* Drag: ``Cd`` is the Squire-Young drag at the wake end (Squire and Young
-  1938); ``Cd_friction`` (skin friction along the surface) and
-  ``Cd_pressure`` (surface pressure integration) are independent checks; no
-  value is replaced by another.
+* Drag: ``Cd`` uses the Squire-Young drag at the wake end (Squire and Young
+  1938). The sum of ``Cd_friction`` and ``Cd_pressure`` gives a separate
+  estimate from the wall loads. For a blunt edge, ``Cd`` and ``Cd_pressure``
+  each include the base loss of S. F. Hoerner (1965) as applied by
+  F. Grasso (2014, AIAA 2014-0168, eq. 1).
 * Ground effect: the image method of the inviscid solver; the image body
   carries the mirror image of the real boundary layer and wake (equal
   source strengths), and there is no boundary layer on the ground. There is
@@ -369,16 +370,17 @@ class ViscousResult:
     Cl_circulation : float or np.ndarray
         Lift coefficient from the total circulation (2 Gamma / c) [-].
     Cd : float or np.ndarray
-        Profile drag coefficient, Squire-Young at the wake end [-].
+        Profile drag coefficient, Squire-Young at the wake end plus base drag [-].
     Cd_friction : float or np.ndarray
         Skin-friction drag coefficient from the surface integration [-].
     Cd_pressure : float or np.ndarray
-        Pressure drag coefficient from the surface pressure integration [-].
+        Wall pressure drag coefficient plus base drag [-].
     Cm : float or np.ndarray
         Pitching moment coefficient about the moment reference point
         (pressure only) [-]: ``moment_ref`` of :func:`solve_viscous`, by
         default the quarter-chord point on the chord line of the
-        reference geometry.
+        reference geometry. The base drag changes only the transfer of
+        the moment from the quarter chord of the solved contour.
     transition_positions : tuple of float or list of tuple
         Transition x/c on the upper and lower side [-] (1.0 when the layer
         stays laminar to the trailing edge). x/c is the projection on the

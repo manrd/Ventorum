@@ -308,6 +308,18 @@ def test_no_angle_probe_without_a_path_or_with_the_mean_weights(monkeypatch, alp
     assert not [c for c in calls if c[0] != "cold"]
 
 
+def _drag_with_base(section, result, stored):
+    """Check the original wake drag values and add Hoerner's loss to them."""
+    from ventorum.panel2d.coupling import build_coupling_system
+
+    system = build_coupling_system(section, 0.0)
+    c = system.chord_ref
+    wakes = [result.wake] if np.ndim(result.Cd) == 0 else result.wake
+    sy = np.array([2 * w["theta"][-1] * w["ue"][-1] ** ((w["H"][-1] + 5) / 2) / c for w in wakes])
+    assert np.allclose(sy, stored, rtol=1e-5, atol=1e-9)
+    return np.asarray(stored) + 0.135 * (system.te_gap / c) ** (4 / 3) / np.cbrt(stored)
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("height,alphas,expected", [
     (0.5, 0.0, {
@@ -336,13 +348,16 @@ def test_unstopped_cold_and_warm_results_keep_their_values(height, alphas, expec
     # NACA 0012: 61 nodes, Re 1e6, default solver settings, one-thread environment.
     # Regenerate the free-air loads at 2 deg with both threads and the station check.
     # The old solution omitted node 30 after the stagnation point had moved away.
-    result = vs.solve_viscous(airfoil("0012", n_points=61), alphas, 1e6, height=height)
+    section = airfoil("0012", n_points=61)
+    result = vs.solve_viscous(section, alphas, 1e6, height=height)
     assert np.all(result.converged), result.reason
     if height is None:
         assert np.isfinite(result.theta[1][30])
     assert np.array_equal(result.Cl, result.Cl_pressure)
     for name, values in expected.items():
         got = np.asarray(getattr(result, name), dtype=float)
+        if name == "Cd":
+            values = _drag_with_base(section, result, values)
         if name in ("Cl", "Cl_circulation", "Cd", "Cm"):
             assert np.allclose(got, values, rtol=1e-5, atol=1e-9), name
         elif name == "newton_solves":
@@ -446,6 +461,7 @@ def test_ground_height_grid_converges(height, cl, cd, iterations):
         # BLAS builds (CI) take another Newton path: the loads agree to the
         # level of the convergence tolerance and the work differs by a few
         # iterations (up to 10 of about 120 seen on CI).
+        cd = _drag_with_base(airfoil("4412", n_points=161), result, cd)
         assert np.allclose([result.Cl, result.Cd], [cl, cd], rtol=1e-5, atol=1e-9)
 
 
