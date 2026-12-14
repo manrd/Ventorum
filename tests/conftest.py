@@ -144,3 +144,49 @@ def unsafe_float32_kernels(monkeypatch):
         yield
     finally:
         cm.__exit__(None, None, None)
+
+
+@pytest.fixture
+def former_sharp_edge(monkeypatch):
+    """Reproduce the former discrete equations of a sharp trailing edge in the 2D solvers.
+
+    Tests of the false-branch detector and of the restart paths need a
+    false branch. The current equations do not give one on the sections
+    of these tests (see tests/test_panel2d_sharp.py). The fixture puts
+    back the former two end rows (a zero second difference of gamma at
+    each end, no stream-function equation at the edge), the midpoint
+    velocities of the wake stations and the convergence test without the
+    wake source check. The real Newton solves stay. The fixture isolates
+    the free-air factorization cache, so neither formulation can use a
+    factor of the other.
+
+    Limits: the former matrix rows are set for a single body and an
+    unbatched node array (``matrix[[0, n - 1]]``). Use the fixture only
+    for one section in free air.
+    """
+    from collections import OrderedDict
+
+    import numpy as np
+
+    from ventorum.panel2d import coupling, solver, vii
+
+    assemble = solver.system_matrix
+
+    def former_matrix(nodes, layout, ground=False):
+        matrix = assemble(nodes, layout, ground)
+        n = layout.n_nodes
+        matrix[[0, n - 1]] = 0.0
+        matrix[0, :3] = (1.0, -2.0, 1.0)
+        matrix[n - 1, n - 3:n] = (1.0, -2.0, 1.0)
+        return matrix
+
+    def former_rhs(psi, layout, columns=False):
+        rhs = np.zeros((layout.n_nodes + 1, *psi.shape[1:]))
+        rhs[1:-2] = psi[1:-1]
+        return rhs
+
+    monkeypatch.setattr(coupling, "_free_air", OrderedDict())
+    monkeypatch.setattr(solver, "system_matrix", former_matrix)
+    monkeypatch.setattr(solver, "full_rhs", former_rhs)
+    monkeypatch.setattr(vii.CaseSetup, "_sharp_wake", lambda self: None)
+    monkeypatch.setattr(vii, "_sharp_branch_reason", lambda setup, state, ue: None)

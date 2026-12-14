@@ -234,41 +234,6 @@ def test_wake_sawtooth_note_only_on_converged_rows():
     assert wake_sawtooth_note({"converged": True, "wake": {}}) is None
 
 
-@pytest.fixture
-def former_sharp_edge(monkeypatch):
-    """Reproduce the old discrete solutions to test the detector and both restart paths.
-
-    Use the former two end rows, midpoint velocities and convergence
-    test. Keep the real Newton solves. Isolate the free-air factorization
-    cache so neither formulation can use a factor of the other.
-    The same sections with the current equations are in test_panel2d_sharp.
-    """
-    from collections import OrderedDict
-
-    from ventorum.panel2d import coupling, solver, vii
-
-    assemble = solver.system_matrix
-
-    def former_matrix(nodes, layout, ground=False):
-        matrix = assemble(nodes, layout, ground)
-        n = layout.n_nodes
-        matrix[[0, n - 1]] = 0.0
-        matrix[0, :3] = (1.0, -2.0, 1.0)
-        matrix[n - 1, n - 3:n] = (1.0, -2.0, 1.0)
-        return matrix
-
-    def former_rhs(psi, layout, columns=False):
-        rhs = np.zeros((layout.n_nodes + 1, *psi.shape[1:]))
-        rhs[1:-2] = psi[1:-1]
-        return rhs
-
-    monkeypatch.setattr(coupling, "_free_air", OrderedDict())
-    monkeypatch.setattr(solver, "system_matrix", former_matrix)
-    monkeypatch.setattr(solver, "full_rhs", former_rhs)
-    monkeypatch.setattr(vii.CaseSetup, "_sharp_wake", lambda self: None)
-    monkeypatch.setattr(vii, "_sharp_branch_reason", lambda setup, state, ue: None)
-
-
 @pytest.mark.slow
 def test_false_low_lift_branch_is_flagged(former_sharp_edge):
     """Regression: the false low-lift branch of a sharp NACA 0012 (200 panels, Re 1e6, 2 deg) gives a warning.
