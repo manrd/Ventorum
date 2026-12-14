@@ -1,8 +1,8 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
-"""Public free-body flight interface of the time-domain vortex-ring solver.
+"""Public free-body flight interface for lattice and panel marches.
 
-:func:`free_flight` couples the prescribed-wake time-domain vortex-ring
-lattice solver (:mod:`ventorum.unsteady.timedomain`) to the rigid-body
+:func:`free_flight` couples the prescribed-wake lattice or panel
+solver to the rigid-body
 equations of motion (:mod:`ventorum.unsteady.freeflight`). The aircraft moves
 freely in the degrees of freedom that the user selects, under the
 aerodynamic loads, gravity, a point thrust force and moment, and control
@@ -70,11 +70,13 @@ from ventorum.unsteady.response import (
     _initial_wake_note,
     _pack_1d,
     _pack_nd,
+    _pack_panel_fields,
     _pack_trust,
     _prepare_setup,
     _reraise_with_case_index,
     _solve_steady_base,
     _steady_moment_coefficients,
+    _uses_panels,
     _validate_batch_cases,
     _validate_n_jobs,
     _validate_n_steps,
@@ -118,6 +120,7 @@ _FREE_FLIGHT_SHARED_KEYS = frozenset({
     "t_end",
     "n_steps",
     "dt",
+    "resolution",
     "gravity",
     "store",
     "coupling_tol",
@@ -200,16 +203,14 @@ class FreeFlightResult:
     steady_force_imbalance, steady_moment_imbalance : numpy.ndarray
         Net force ``F_aero + F_grav`` [N] and net moment about the centre of
         gravity [N m] of the steady load of the mean state, without thrust,
-        in the inertial frame, shape ``(3,)``. With
-        ``initial_wake="impulsive"`` the steady load is the steady
-        vortex-lattice load with induced drag ``CDi``. With
-        ``profile_drag=True`` it also includes the profile drag and its
-        moment about the centre of gravity.
-        With ``initial_wake="steady"`` it is the steady load of the
-        ring march itself: the ``t = 0`` load at the mean pose with the
-        steady starting wake. The two differ by the model difference between
-        the steady horseshoe lattice and the ring lattice (small, of the order
-        of the mesh error).
+        in the inertial frame, shape ``(3,)``. For an impulsive start, the
+        panel solver uses steady pressure loads with near-field drag.
+        VLM uses the steady lattice load with induced drag ``CDi``.
+        With ``profile_drag=True``, VLM also includes the profile drag and
+        its moment about the centre of gravity. For a steady start, both
+        solvers use the initial load of the march at the mean pose.
+        The steady horseshoe and ring lattices can differ by a small
+        amount of the order of the mesh error.
     steady_force_imbalance_body, steady_moment_imbalance_body : numpy.ndarray
         The same steady net force [N] and moment [N m] in body axes at the
         mean pose, shape ``(3,)``. A constant thrust equal to minus these
@@ -236,7 +237,7 @@ class FreeFlightResult:
         Time step [s], default convective time step [s], wake row length [m]
         and mean trailing-edge panel length [m].
     n_steps, n_panels, n_strips, n_chord : int
-        Completed steps, bound rings, spanwise strips and chordwise panels.
+        Steps, bound rings or body panels, strips and chordwise panels [-].
     in_ground_effect : bool
         True when solved over a flat ground plane.
     h_m : float or None
@@ -264,11 +265,11 @@ class FreeFlightResult:
     rho : float
         Nominal air density [kg/m^3].
     base : SolverResult
-        Steady vortex-lattice result of the mean state.
+        Steady result of the mean state with the selected solver.
     trust : TrustScore or None
         Trust score of the mean state with the unsteady warnings added.
     peak_local_mach : float
-        Peak onset Mach number [-] over the stored steps and bound-ring
+        Peak onset Mach number [-] over the stored steps and surface
         control points. Includes gust and motion. Excludes induced velocity.
     peak_local_mach_time : float
         First time [s] of the peak local onset Mach number.
@@ -287,6 +288,13 @@ class FreeFlightResult:
     initial_wake_length : float or None
         Length ``L0`` [m] used to size the steady initial wake, or None for
         ``"impulsive"``.
+    solver_type : str
+        Aerodynamic method, "vlm" or "panel3d".
+    mu_body, mu_wake : numpy.ndarray or None
+        Final body and wake doublets [m^2/s] with panel strength storage.
+        Wake rows run from the trailing edge to the oldest row.
+    sigma_body, cp : numpy.ndarray or None
+        Final panel sources [m/s] and pressure coefficients [-].
     """
 
     time: np.ndarray
@@ -372,6 +380,11 @@ class FreeFlightResult:
     initial_wake_length: float | None = None
     peak_local_mach: float = 0.0
     peak_local_mach_time: float = 0.0
+    solver_type: str = "vlm"
+    mu_body: np.ndarray | None = None
+    sigma_body: np.ndarray | None = None
+    cp: np.ndarray | None = None
+    mu_wake: np.ndarray | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a strict JSON-compatible dictionary of the result."""
@@ -470,6 +483,7 @@ class FreeFlightResult:
             "trust_notes": list(self.trust_notes),
             "notes": list(self.notes),
         }
+        _pack_panel_fields(self, out)
         if self.store == "strengths" and self.gamma_bound is not None:
             out["gamma_bound"] = _pack_1d(self.gamma_bound)
             out["gamma_wake"] = _pack_nd(self.gamma_wake) if self.gamma_wake is not None else None
@@ -555,28 +569,32 @@ def _build_free_flight_result(
     ground: Any,
     base: SolverResult,
     store: str,
+    panel: Any = None,
 ) -> FreeFlightResult:
     """Build a :class:`FreeFlightResult` from a solved free-flight march."""
-    te_idx = np.arange(resp.n_strips, dtype=np.int64) * resp.n_chord + (resp.n_chord - 1)
-    dx_te = np.asarray(lattice.panel_length[te_idx], dtype=np.float64)
-    trust, trust_notes = _build_unsteady_trust(
-        base.totals.trust,
-        n_chord=resp.n_chord,
-        dx_te_ratio=dx_te / resp.dx_w,
-        k_values=np.array([0.0], dtype=np.float64),
-        wake_chords=MIN_TRUST_WAKE_CHORDS,
-        history_time=resp.time,
-        peak_local_mach=resp.peak_local_mach,
-        peak_local_mach_time=resp.peak_local_mach_time,
-        strip_cl=resp.local_cl,
-        force_cl=resp.strip_cl,
-        alpha_eff=lattice.alpha_L0 + resp.local_cl / (
-            np.maximum(lattice.a0, 1e-9) / prandtl_glauert_beta([condition])[0]
-        ),
-        airfoils=lattice.airfoils,
-        base_totals=base.totals,
-        lattice=lattice,
-    )
+    if panel is not None:
+        trust, trust_notes = panel.trust(base, resp.n_steps)
+    else:
+        te_idx = np.arange(resp.n_strips, dtype=np.int64) * resp.n_chord + (resp.n_chord - 1)
+        dx_te = np.asarray(lattice.panel_length[te_idx], dtype=np.float64)
+        trust, trust_notes = _build_unsteady_trust(
+            base.totals.trust,
+            n_chord=resp.n_chord,
+            dx_te_ratio=dx_te / resp.dx_w,
+            k_values=np.array([0.0], dtype=np.float64),
+            wake_chords=MIN_TRUST_WAKE_CHORDS,
+            history_time=resp.time,
+            peak_local_mach=resp.peak_local_mach,
+            peak_local_mach_time=resp.peak_local_mach_time,
+            strip_cl=resp.local_cl,
+            force_cl=resp.strip_cl,
+            alpha_eff=lattice.alpha_L0 + resp.local_cl / (
+                np.maximum(lattice.a0, 1e-9) / prandtl_glauert_beta([condition])[0]
+            ),
+            airfoils=lattice.airfoils,
+            base_totals=base.totals,
+            lattice=lattice,
+        )
 
     wake_note = _initial_wake_note(resp.initial_wake, resp.n_initial_wake, resp.initial_wake_length)
     if wake_note not in trust_notes:
@@ -590,7 +608,8 @@ def _build_free_flight_result(
         "The inertial frame translates at the mean flight velocity of condition; gravity acts along -z of "
         "this frame. Dimensional aerodynamic loads at the centre of gravity are in this frame.",
     ]
-    notes.extend(_device_execution_notes(resp.device, resp.precision, resp.notes))
+    if panel is None:
+        notes.extend(_device_execution_notes(resp.device, resp.precision, resp.notes))
     notes.extend(trust_notes)
     for note in resp.notes:
         if note not in notes:
@@ -650,7 +669,9 @@ def _build_free_flight_result(
         ground_contact_step=resp.ground_contact_step,
         gamma_bound=resp.gamma_bound if keep_str else None,
         gamma_wake=resp.gamma_wake if keep_str else None,
-        wake_corners=resp.wake_corners if keep_str else None,
+        solver_type="vlm" if panel is None else "panel3d",
+        **(panel.strengths(store) if panel is not None else
+           {"wake_corners": resp.wake_corners if keep_str else None}),
         store=store,
         dt=float(resp.dt),
         dt_default=float(resp.dt_default),
@@ -698,6 +719,7 @@ def free_flight(
     t_end: float | None = None,
     n_steps: int | None = None,
     dt: float | None = None,
+    resolution: float = 1.0,
     initial_state: Mapping[str, float] | None = None,
     motion: Mapping[str, Sequence[float] | np.ndarray | Callable[[float], float]] | None = None,
     controls: Mapping[str, Sequence[float] | np.ndarray | Callable[..., float]] | None = None,
@@ -712,10 +734,10 @@ def free_flight(
     initial_wake_length: float | None = None,
     profile_drag: bool = False,
 ) -> FreeFlightResult:
-    """Compute the free-body flight response with the time-domain vortex-ring solver.
+    """Compute free flight with a lattice or a closed panel mesh.
 
     The aircraft moves freely in the degrees of freedom *dofs* under the
-    aerodynamic loads of the prescribed-wake vortex-ring lattice, gravity, a
+    aerodynamic loads of the prescribed-wake solver, gravity, a
     point thrust force and moment, and the control deflections. The other
     degrees of freedom follow *motion* (default zero). Each step couples the
     loads and the rigid-body equations implicitly with sub-iterations. The
@@ -736,8 +758,14 @@ def free_flight(
         Mach <= 0.3. The body rates ``p``, ``q``, ``r`` must be 0; give
         initial rates through *initial_state*.
     settings : SolverSettings or None, optional
-        Solver settings (default :class:`SolverSettings`). Only the
-        vortex-lattice solver (``"vlm"`` or ``"auto"``) is supported.
+        Use "auto" or "vlm" for rings. Use "panel3d" for a closed
+        source-doublet surface with Morino Kutta on the CPU. Set
+        ``condition.mach`` to None or zero for the panel method.
+    resolution : float, optional
+        Positive factor [-] for the panel chord count (default 20).
+        Round to the nearest integer. The default panel step [s] is the
+        strip-width-weighted mean chord [m] divided by this count and
+        the mean speed [m/s]. An explicit dt overrides the tie.
     mass : float
         Mass [kg] (finite, ``> 0``).
     inertia : array_like
@@ -756,7 +784,7 @@ def free_flight(
         *n_steps*.
     dt : float or None, optional
         Time step [s] (``> 0``). None uses the solver default
-        ``dx_TE / V_inf`` [s].
+        ``dx_TE / V_inf`` for VLM or the mean panel step [s] for panel3d.
     initial_state : mapping of str to float or None, optional
         Initial displacements (keys ``'x'``, ..., ``'yaw'``) [m, rad] and
         rates (keys ``'x_dot'``, ..., ``'yaw_dot'``) [m/s, rad/s] of the
@@ -789,7 +817,7 @@ def free_flight(
         ``9.80665``.
     store : {'loads', 'strengths'}, optional
         ``"loads"`` (default) keeps the histories only. ``"strengths"`` also
-        keeps the final ring strengths and wake corners.
+        keeps the final ring strengths or panel fields and wake corners.
     coupling_tol : float, optional
         Relative state convergence tolerance of the implicit coupling
         sub-iterations [-]. Default ``1e-10``.
@@ -799,17 +827,18 @@ def free_flight(
         continues. Light bodies (large apparent-mass load compared with the
         inertia) can need more sub-iterations.
     initial_wake : {'impulsive', 'steady'}, optional
-        Start type of the wake. ``"impulsive"`` (default) starts with zero
-        wake rows at ``t = 0``. ``"steady"`` populates ``N0 = ceil(L0 / dx_w)``
-        steady initial wake rows at the mean pose (with the ``t = 0`` control
-        deflections) and the steady bound and wake circulations before step 1,
-        so a trimmed body stays at rest from ``t = 0``.
+        The default ``"impulsive"`` start has no wake at ``t = 0``.
+        The ``"steady"`` start uses the mean pose and the initial control
+        deflections. VLM fills ``ceil(L0 / dx_w)`` rows with steady circulation.
+        The panel solver keeps the starting sheet as one long row and
+        adds rows at the trailing edge.
     initial_wake_length : float or None, optional
         Length ``L0`` [m] of the steady initial wake (finite and ``> 0``).
         Allowed only with ``initial_wake="steady"``. None uses
-        ``max(20 * c_ref, 5 * b_ref)`` [m].
+        ``max(20 * c_ref, 5 * b_ref)`` [m] for VLM. Panels use
+        ``panel_wake_length`` or 50 times the largest streamwise chord.
     profile_drag : bool, optional
-        Include quasi-steady section drag and its moment in the march
+        For VLM, include section drag and its moment in the march
         and the steady imbalance. Use the same value for trim. Default False.
 
     Returns
@@ -824,7 +853,7 @@ def free_flight(
     InputError
         If both or neither of *t_end* and *n_steps* are given; if a mass,
         inertia, point, DOF, state, motion, control, thrust, gust or *store*
-        input is invalid; if ``settings.solver_type`` is not VLM; if
+        input is invalid; if the solver is unsupported; if
         Mach > 0.3; or if the pitch angle reaches the 3-2-1 gimbal-lock limit
         near 90 deg.
     GroundStrikeError
@@ -846,7 +875,7 @@ def free_flight(
     ``initial_wake="impulsive"``, the body moves a little during the starting
     transient and returns towards the mean state when the motion is stable.
     With ``initial_wake="steady"``, the march starts from the steady flow of
-    the mean state and the steady imbalance is that of the ring march itself,
+    the mean state and the steady imbalance is that of the march itself,
     so the trimmed body stays near rest from ``t = 0`` and a disturbance can
     start at ``t = 0``. A small drift remains: the far end of the finite
     starting wake moves aft with the march and changes the induced flow a
@@ -861,6 +890,18 @@ def free_flight(
     dt_val = None if dt is None else _validate_positive_float(dt, "dt")
     t_end_val = None if t_end is None else _validate_positive_float(t_end, "t_end")
     n_steps_val = None if n_steps is None else _validate_n_steps(n_steps)
+
+    if _uses_panels(settings, resolution):
+        from ventorum.unsteady._panel import solve_panel_case
+
+        return solve_panel_case(
+            geometry, condition, settings, resolution=resolution, n_steps=n_steps_val, t_end=t_end_val,
+            dt=dt_val, store=store, motion=motion, controls=controls, gust=gust, initial_wake=initial_wake,
+            initial_wake_length=initial_wake_length, profile_drag=profile_drag,
+            flight=dict(mass=mass, inertia=inertia, cg=cg, dofs=dofs, initial_state=initial_state,
+                        thrust=thrust, thrust_point=thrust_point, gravity=gravity, coupling_tol=coupling_tol,
+                        max_subiterations=max_subiterations),
+        )
 
     ac, sett, solver, geo, rp, lattice, ground = _prepare_setup(
         geometry, condition, settings, caller="free_flight",
@@ -931,6 +972,7 @@ def free_flight_batch(
     t_end: float | None = None,
     n_steps: int | None = None,
     dt: float | None = None,
+    resolution: float = 1.0,
     gravity: float = 9.80665,
     store: str = "loads",
     coupling_tol: float = 1.0e-10,
@@ -939,7 +981,7 @@ def free_flight_batch(
 ) -> list[FreeFlightResult]:
     """Run many free-body flight cases of one aircraft and return results in case order.
 
-    Validates the shared inputs and builds the vortex lattice once, then runs
+    Build the lattice once or a separate panel mesh per case. Run
     each case through the same solver path as :func:`free_flight`. Each result
     equals the corresponding single :func:`free_flight` call bit for bit.
 
@@ -947,7 +989,7 @@ def free_flight_batch(
     parallel plan of :mod:`ventorum.utils.parallel` (cases across workers and
     kernel threads per case from the plan). Because workers are threads,
     unpicklable Python callables in *cases* (``motion``, ``controls``,
-    ``thrust``, ``gust``) work without pickling. When the GPU device is active
+    ``thrust``, ``gust``) work without pickling. When the GPU device is active for VLM
     (``ventorum.gpu.get_device() == "gpu"``, or ``"auto"`` with at least
     :data:`ventorum.unsteady.timedomain.GPU_MIN_BOUND_RINGS` bound rings),
     cases run one after another on the GPU.
@@ -963,8 +1005,14 @@ def free_flight_batch(
         ``alpha`` [rad], ``beta`` [rad], and optional ground height ``h`` [m].
         Must satisfy Mach <= 0.3 with zero steady body rates.
     settings : SolverSettings or None, optional
-        Shared solver settings (default :class:`SolverSettings`). Only the
-        vortex-lattice solver (``"vlm"`` or ``"auto"``) is supported.
+        Use "auto" or "vlm" for rings. Use "panel3d" for a closed
+        source-doublet surface with Morino Kutta on the CPU. Set
+        ``condition.mach`` to None or zero for the panel method.
+    resolution : float, optional
+        Positive factor [-] for the panel chord count (default 20).
+        Round to the nearest integer. The default panel step [s] is the
+        strip-width-weighted mean chord [m] divided by this count and
+        the mean speed [m/s]. An explicit dt overrides the tie.
     cases : sequence of mapping
         Non-empty sequence of per-case keyword dicts. Each dict accepts only
         per-case keywords of :func:`free_flight`: ``dofs``, ``initial_state``
@@ -991,7 +1039,7 @@ def free_flight_batch(
         or *n_steps*.
     dt : float or None, optional
         Shared time step [s] (``> 0``). None uses the solver default
-        ``dx_TE / V_inf`` [s].
+        ``dx_TE / V_inf`` for VLM or the mean panel step [s] for panel3d.
     gravity : float, optional
         Shared gravitational acceleration [m/s^2] along ``-e_z``. Default
         ``9.80665``.
@@ -1045,6 +1093,15 @@ def free_flight_batch(
         shared_keys=_FREE_FLIGHT_SHARED_KEYS,
         caller="free_flight_batch",
     )
+
+    if _uses_panels(settings, resolution):
+        from ventorum.unsteady._panel import panel_batch
+
+        return panel_batch(
+            free_flight, geometry, condition, settings, case_list, n_jobs_val, resolution=resolution,
+            n_steps=n_steps_val, t_end=t_end_val, dt=dt_val, store=store, mass=mass, inertia=inertia,
+            cg=cg, gravity=gravity, coupling_tol=coupling_tol, max_subiterations=max_subiterations,
+        )
 
     ac, sett, solver, geo, rp, lattice, ground = _prepare_setup(
         geometry, condition, settings, caller="free_flight_batch",

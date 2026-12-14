@@ -83,6 +83,14 @@ a minor version can change a public interface.
 
 ### Added
 
+- The unsteady 3D panel method is public: `time_response`,
+  `time_response_batch`, `indicial_response`, `free_flight` and
+  `free_flight_batch` accept `solver_type="panel3d"`, with the same agent and
+  MCP tools. The time step is tied to the chord mesh by one resolution
+  factor (default 20 chordwise panels from a convergence test); an explicit
+  step off the tie gets a trust note. It runs on the CPU in float64 with the
+  Morino Kutta condition, and the known incidence-rate moment error of the
+  thin-wing check is a stated limit.
 - The private unsteady 3D panel stepper moves sealed control surfaces on a fixed
   panel mesh: hinge velocity in the onset with the normal velocity of the moving
   grid, grid slip in the pressure, updates of the moved influence blocks and

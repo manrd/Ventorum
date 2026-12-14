@@ -1,8 +1,8 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
 """Public time-domain unsteady response and indicial-response interfaces.
 
-:func:`time_response` marches the prescribed-wake time-domain vortex-ring
-lattice solver (:mod:`ventorum.unsteady.timedomain`) for six-axis rigid-body
+:func:`time_response` marches a vortex lattice or a closed panel mesh
+with a prescribed wake for six-axis rigid-body
 motion, moving control surfaces and arbitrary convected gust or wind-shear
 fields, in free air or in flat-ground effect.
 
@@ -119,6 +119,7 @@ _TIME_RESPONSE_SHARED_KEYS = frozenset({
     "t_end",
     "n_steps",
     "dt",
+    "resolution",
     "store",
     "n_jobs",
 })
@@ -248,6 +249,24 @@ def _validate_batch_cases(
     return validated
 
 
+def _uses_panels(settings, resolution):
+    """Keep the default lattice dispatch and limit refinement to the panel solver."""
+    if settings is not None and str(settings.solver_type).lower() in ("panel3d", "3dp"):
+        return True
+    if resolution != 1.0 or isinstance(resolution, (bool, np.bool_)):
+        raise InputError("resolution is available only for solver_type='panel3d'.")
+    return False
+
+
+def _pack_panel_fields(result, out):
+    """Keep the lattice payload unchanged. Add full panel fields on request."""
+    if result.solver_type == "panel3d":
+        out["solver_type"] = result.solver_type
+        if result.store == "strengths":
+            for key in ("mu_body", "sigma_body", "cp", "mu_wake", "wake_corners"):
+                out[key] = _pack_nd(getattr(result, key))
+
+
 def _prepare_setup(
     geometry: Aircraft | LiftingSurface,
     condition: FlightCondition,
@@ -273,7 +292,7 @@ def _prepare_setup(
     canonical = resolve_solver_type(sett.solver_type)
     if canonical != "vlm":
         raise InputError(
-            f"{caller} supports only solver_type='vlm' (or 'auto'), got {sett.solver_type!r}."
+            f"{caller} supports solver_type='vlm', 'auto' or 'panel3d', got {sett.solver_type!r}."
         )
 
     _check_incompressible_mach(condition)
@@ -442,14 +461,14 @@ class TimeResponseResult:
         ``(n_wake, n_strips)`` (``n_wake`` is ``n_steps`` plus the
         rows of a steady starting wake when ``initial_wake="steady"``) when ``store="strengths"``, else None.
     wake_corners : numpy.ndarray or None
-        Wake vortex-ring corner coordinates at the last step [m], shape
+        Wake corner coordinates at the last step [m], shape
         ``(n_wake, n_strips, 4, 3)`` when ``store="strengths"``, else None.
     store : str
         Storage mode used: ``"loads"`` or ``"strengths"``.
     dt : float
         Time step [s].
     dt_default : float
-        Default convective time step ``dx_te_mean / V_inf`` [s].
+        Default step [s] from the mean panel length or the lattice trailing edge.
     dx_w : float
         Wake row convective length ``V_inf * dt`` [m].
     dx_te_mean : float
@@ -457,7 +476,7 @@ class TimeResponseResult:
     n_steps : int
         Number of time steps marched [-].
     n_panels : int
-        Number of bound vortex rings [-].
+        Number of bound rings or full body panels [-].
     n_strips : int
         Number of spanwise strips [-].
     n_chord : int
@@ -479,11 +498,11 @@ class TimeResponseResult:
     rho : float
         Nominal air density of the mean flight condition [kg/m^3].
     base : SolverResult
-        Steady vortex-lattice result of the mean state.
+        Steady result of the mean state with the selected solver.
     trust : TrustScore or None
-        Mean-state trust with steady stall rules applied to the stored history.
+        Mean-state trust with the warnings from the stored history.
     peak_local_mach : float
-        Peak onset Mach number [-] over all bound-ring control points and
+        Peak onset Mach number [-] over all surface control points and
         stored steps. Includes gust and motion. Excludes induced velocity.
     peak_local_mach_time : float
         First time [s] of the peak local onset Mach number.
@@ -504,6 +523,13 @@ class TimeResponseResult:
     initial_wake_length : float or None
         Length ``L0`` [m] used to size the steady initial wake, or None for
         ``"impulsive"``.
+    solver_type : str
+        Aerodynamic method, "vlm" or "panel3d".
+    mu_body, mu_wake : numpy.ndarray or None
+        Final body and wake doublets [m^2/s] with panel strength storage.
+        Wake rows run from the trailing edge to the oldest row.
+    sigma_body, cp : numpy.ndarray or None
+        Final panel sources [m/s] and pressure coefficients [-].
     """
 
     time: np.ndarray
@@ -561,6 +587,11 @@ class TimeResponseResult:
     initial_wake_length: float | None = None
     peak_local_mach: float = 0.0
     peak_local_mach_time: float = 0.0
+    solver_type: str = "vlm"
+    mu_body: np.ndarray | None = None
+    sigma_body: np.ndarray | None = None
+    cp: np.ndarray | None = None
+    mu_wake: np.ndarray | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a strict JSON-compatible dictionary of the result."""
@@ -623,6 +654,7 @@ class TimeResponseResult:
             "trust_notes": list(self.trust_notes),
             "notes": list(self.notes),
         }
+        _pack_panel_fields(self, out)
         if self.store == "strengths" and self.gamma_bound is not None:
             out["gamma_bound"] = _pack_1d(self.gamma_bound)
             out["gamma_wake"] = _pack_nd(self.gamma_wake) if self.gamma_wake is not None else None
@@ -665,7 +697,7 @@ class IndicialResult:
         ``(n_steps + 1, n_strips)``.
     steady : dict[str, float] or None
         Steady final derivatives ``{CL, CD, CY, Cl, Cm, Cn}`` [1/rad] from the
-        steady VLM solver on the same lattice for ``kind="alpha"`` and
+        selected steady solver for ``kind="alpha"`` and
         ``kind="control"``; None for ``kind="gust"``. For ``kind="alpha"``
         they are the long-time limit of the step: the same onset at fixed
         geometry (and fixed ground), forces on the mean wind axes.
@@ -674,7 +706,7 @@ class IndicialResult:
     n_steps : int
         Number of time steps marched [-].
     n_panels : int
-        Number of bound vortex rings [-].
+        Number of bound rings or full body panels [-].
     n_strips : int
         Number of spanwise strips [-].
     n_chord : int
@@ -692,12 +724,12 @@ class IndicialResult:
     ref_point : numpy.ndarray
         Moment reference point [m], shape ``(3,)``.
     base : SolverResult
-        Steady vortex-lattice result of the mean state.
+        Steady result of the mean state with the selected solver.
     trust : TrustScore or None
-        Mean-state trust with steady stall rules applied before step normalisation.
+        Mean-state trust with warnings from the physical step before normalisation.
     peak_local_mach : float
         Peak onset Mach number [-] of the physical step before normalisation,
-        over all bound-ring control points. Includes gust and motion.
+        over all collocation points. Includes gust and motion.
         Excludes induced velocity.
     peak_local_mach_time : float
         First time [s] of the peak local onset Mach number.
@@ -709,6 +741,8 @@ class IndicialResult:
         Execution device (``"cpu"`` or ``"gpu"``).
     precision : str
         Floating-point precision (``"float64"`` or ``"float32"``).
+    solver_type : str
+        Aerodynamic method, "vlm" or "panel3d".
     """
 
     kind: str
@@ -743,10 +777,12 @@ class IndicialResult:
     precision: str = "float64"
     peak_local_mach: float = 0.0
     peak_local_mach_time: float = 0.0
+    solver_type: str = "vlm"
 
     def to_dict(self) -> dict[str, Any]:
         """Return a strict JSON-compatible dictionary of the result."""
         return {
+            **({"solver_type": self.solver_type} if self.solver_type == "panel3d" else {}),
             "kind": self.kind,
             "s": _pack_1d(self.s),
             "time": _pack_1d(self.time),
@@ -905,6 +941,7 @@ def time_response(
     t_end: float | None = None,
     n_steps: int | None = None,
     dt: float | None = None,
+    resolution: float = 1.0,
     motion: Mapping[str, Sequence[float] | np.ndarray | Callable[[float], float]] | None = None,
     controls: Mapping[str, Sequence[float] | np.ndarray | Callable[[float], float]] | None = None,
     gust: Callable[[np.ndarray, float], np.ndarray] | None = None,
@@ -915,7 +952,7 @@ def time_response(
     estimate_only: bool = False,
     progress: bool | Callable[[int, int], None] = False,
 ) -> TimeResponseResult | int:
-    """Compute the time-domain aerodynamic response using prescribed-wake vortex rings.
+    """Compute the prescribed-wake response of a lattice or closed panel mesh.
 
     Marches a lifting surface or aircraft in incompressible flow (Mach <= 0.3)
     in free air or over a flat ground plane (``condition.h`` set), with
@@ -934,8 +971,14 @@ def time_response(
         ``beta`` [rad], ``phi`` [rad], and optional ground height ``h`` [m].
         Must satisfy Mach <= 0.3. The body rates ``p``, ``q``, ``r`` must be 0.
     settings : SolverSettings or None, optional
-        Solver settings (default :class:`SolverSettings`). Only the
-        vortex-lattice solver (``"vlm"`` or ``"auto"``) is supported.
+        Use "auto" or "vlm" for rings. Use "panel3d" for a closed
+        source-doublet surface with Morino Kutta on the CPU. Set
+        ``condition.mach`` to None or zero for the panel method.
+    resolution : float, optional
+        Positive factor [-] for the panel chord count (default 20).
+        Round to the nearest integer. The default panel step [s] is the
+        strip-width-weighted mean chord [m] divided by this count and
+        the mean speed [m/s]. An explicit dt overrides the tie.
     t_end : float or None, optional
         End time [s] (must be ``> 0``). Give exactly one of *t_end* or
         *n_steps*.
@@ -944,7 +987,7 @@ def time_response(
         *t_end* or *n_steps*.
     dt : float or None, optional
         Time step [s] (must be ``> 0``). None uses the solver default
-        ``dx_TE / V_inf`` [s].
+        ``dx_TE / V_inf`` for VLM or the mean panel step [s] for panel3d.
     motion : mapping of str to array or callable, or None, optional
         Prescribed six-axis rigid-body displacements of ``ref_point``:
         ``'x'``, ``'y'``, ``'z'`` [m] along mean-flight axes and ``'roll'``,
@@ -964,18 +1007,22 @@ def time_response(
     store : {'loads', 'strengths'}, optional
         ``"loads"`` (default) stores time histories and ``strip_cl`` only.
         ``"strengths"`` also stores final ``gamma_bound`` [m^2/s],
-        ``gamma_wake`` [m^2/s] and ``wake_corners`` [m].
+        ``gamma_wake`` [m^2/s] and ``wake_corners`` [m]. The panel solver
+        stores ``mu_body``, ``mu_wake`` [m^2/s], ``sigma_body`` [m/s]
+        and ``cp`` [-] in place of the two circulation fields.
     initial_wake : {'impulsive', 'steady'}, optional
-        Start type of the wake. ``"impulsive"`` (default) starts with zero
-        wake rows at ``t = 0``. ``"steady"`` populates ``N0 = ceil(L0 / dx_w)``
-        steady initial wake rows at the mean pose (with the ``t = 0`` control
-        deflections) and the steady bound and wake circulations before step 1.
+        The default ``"impulsive"`` start has no wake at ``t = 0``.
+        The ``"steady"`` start uses the mean pose and the initial control
+        deflections. VLM fills ``ceil(L0 / dx_w)`` rows with steady circulation.
+        The panel solver keeps the starting sheet as one long row and
+        adds rows at the trailing edge.
     initial_wake_length : float or None, optional
         Length ``L0`` [m] of the steady initial wake (finite and ``> 0``).
         Allowed only with ``initial_wake="steady"``. None uses
-        ``max(20 * c_ref, 5 * b_ref)`` [m].
+        ``max(20 * c_ref, 5 * b_ref)`` [m] for VLM. Panels use
+        ``panel_wake_length`` or 50 times the largest streamwise chord.
     profile_drag : bool, optional
-        Include quasi-steady strip drag from the section polars and its
+        For VLM, include quasi-steady strip drag from the section polars and its
         moment about the moving reference point. Default False.
     estimate_only : bool, optional
         Return the agent work estimate in equivalent kernel pair evaluations
@@ -1000,7 +1047,7 @@ def time_response(
     InputError
         If both or neither of *t_end* and *n_steps* are given; if *dt*,
         *store*, *motion*, *controls* or *gust* are invalid; if
-        ``settings.solver_type`` is not VLM; if Mach > 0.3; or if the wing, a
+        the solver is unsupported; if Mach > 0.3; or if the wing, a
         deflected flap or a vortex ring corner (the ring lattice extends aft
         of the trailing edge) reaches or crosses the ground plane at any step.
     GroundStrikeError
@@ -1017,6 +1064,16 @@ def time_response(
     dt_val = None if dt is None else _validate_positive_float(dt, "dt")
     t_end_val = None if t_end is None else _validate_positive_float(t_end, "t_end")
     n_steps_val = None if n_steps is None else _validate_n_steps(n_steps)
+
+    if _uses_panels(settings, resolution):
+        from ventorum.unsteady._panel import solve_panel_case
+
+        return solve_panel_case(
+            geometry, condition, settings, resolution=resolution, n_steps=n_steps_val, t_end=t_end_val,
+            dt=dt_val, store=store, motion=motion, controls=controls, gust=gust, initial_wake=initial_wake,
+            initial_wake_length=initial_wake_length, profile_drag=profile_drag,
+            estimate_only=estimate_only, progress=progress,
+        )
 
     ac, sett, solver, geo, rp, lattice, ground = _prepare_setup(
         geometry, condition, settings, caller="time_response",
@@ -1087,12 +1144,13 @@ def time_response_batch(
     t_end: float | None = None,
     n_steps: int | None = None,
     dt: float | None = None,
+    resolution: float = 1.0,
     store: str = "loads",
     n_jobs: int | str | None = "auto",
 ) -> list[TimeResponseResult]:
     """Run many time-domain response cases of one aircraft and return results in case order.
 
-    Validates the shared inputs and builds the vortex lattice once, then runs
+    Build the lattice once or a separate panel mesh per case. Run
     each case through the same solver path as :func:`time_response`. Each
     result equals the corresponding single :func:`time_response` call bit for
     bit.
@@ -1101,7 +1159,7 @@ def time_response_batch(
     parallel plan of :mod:`ventorum.utils.parallel` (cases across workers and
     kernel threads per case from the plan). Because workers are threads,
     unpicklable Python callables in *cases* (``motion``, ``controls``,
-    ``gust``) work without pickling. When the GPU device is active
+    ``gust``) work without pickling. When the GPU device is active for VLM
     (``ventorum.gpu.get_device() == "gpu"``, or ``"auto"`` with at least
     :data:`ventorum.unsteady.timedomain.GPU_MIN_BOUND_RINGS` bound rings),
     cases run one after another on the GPU.
@@ -1116,8 +1174,14 @@ def time_response_batch(
         ``alpha`` [rad], ``beta`` [rad], ``phi`` [rad], and optional ground
         height ``h`` [m]. Must satisfy Mach <= 0.3 with zero steady body rates.
     settings : SolverSettings or None, optional
-        Shared solver settings (default :class:`SolverSettings`). Only the
-        vortex-lattice solver (``"vlm"`` or ``"auto"``) is supported.
+        Use "auto" or "vlm" for rings. Use "panel3d" for a closed
+        source-doublet surface with Morino Kutta on the CPU. Set
+        ``condition.mach`` to None or zero for the panel method.
+    resolution : float, optional
+        Positive factor [-] for the panel chord count (default 20).
+        Round to the nearest integer. The default panel step [s] is the
+        strip-width-weighted mean chord [m] divided by this count and
+        the mean speed [m/s]. An explicit dt overrides the tie.
     cases : sequence of mapping
         Non-empty sequence of per-case keyword dicts. Each dict accepts only
         per-case keywords of :func:`time_response`: ``motion`` [m, rad],
@@ -1134,7 +1198,7 @@ def time_response_batch(
         one of *t_end* or *n_steps*.
     dt : float or None, optional
         Shared time step [s] (must be ``> 0``). None uses the solver default
-        ``dx_TE / V_inf`` [s].
+        ``dx_TE / V_inf`` for VLM or the mean panel step [s] for panel3d.
     store : {'loads', 'strengths'}, optional
         Shared storage mode: ``"loads"`` (default) or ``"strengths"``.
     n_jobs : int, str or None, optional
@@ -1172,6 +1236,14 @@ def time_response_batch(
         shared_keys=_TIME_RESPONSE_SHARED_KEYS,
         caller="time_response_batch",
     )
+
+    if _uses_panels(settings, resolution):
+        from ventorum.unsteady._panel import panel_batch
+
+        return panel_batch(
+            time_response, geometry, condition, settings, case_list, n_jobs_val, resolution=resolution,
+            n_steps=n_steps_val, t_end=t_end_val, dt=dt_val, store=store,
+        )
 
     ac, sett, solver, geo, rp, lattice, ground = _prepare_setup(
         geometry, condition, settings, caller="time_response_batch",
@@ -1308,6 +1380,7 @@ def indicial_response(
     settings: SolverSettings | None = None,
     *,
     kind: str,
+    resolution: float = 1.0,
     s_end: float = 20.0,
     amplitude: float = 1.0e-4,
     control: str | None = None,
@@ -1319,7 +1392,7 @@ def indicial_response(
 
     Marches a small step perturbation from ``t = 0`` to
     ``t_end = s_end * c_ref / (2 * V_inf)`` [s] at the default convective time
-    step ``dt = dx_TE / V_inf`` [s] and divides the response (minus the
+    step [s] of the selected solver and divides the response (minus the
     unperturbed mean-state transient when the mean state is loaded) by
     *amplitude*.
 
@@ -1332,8 +1405,14 @@ def indicial_response(
         ``beta`` [rad], ``phi`` [rad], and optional ground height ``h`` [m].
         Must satisfy Mach <= 0.3. The body rates ``p``, ``q``, ``r`` must be 0.
     settings : SolverSettings or None, optional
-        Solver settings (default :class:`SolverSettings`). Only the
-        vortex-lattice solver (``"vlm"`` or ``"auto"``) is supported.
+        Use "auto" or "vlm" for rings. Use "panel3d" for a closed
+        source-doublet surface with Morino Kutta on the CPU. Set
+        ``condition.mach`` to None or zero for the panel method.
+    resolution : float, optional
+        Positive factor [-] for the panel chord count (default 20).
+        Round to the nearest integer. The default panel step [s] is the
+        strip-width-weighted mean chord [m] divided by this count and
+        the mean speed [m/s].
     kind : {'alpha', 'gust', 'control'}
         Indicial response kind:
 
@@ -1355,11 +1434,11 @@ def indicial_response(
         Control surface name. Required when ``kind="control"`` and refused for
         other kinds.
     profile_drag : bool, optional
-        Include quasi-steady strip drag and its moment in the perturbed
+        For VLM, include strip drag and its moment in the perturbed
         and mean marches. Default False.
     estimate_only : bool, optional
         Return the agent work estimate in equivalent kernel pair evaluations
-        [-] for two marches without a solve. An unloaded case needs only one.
+        [-] for two marches without a solve. An unloaded lattice can use one.
     progress : bool or callable, optional
         Call ``progress(completed, total)`` after each step. Count the
         perturbed march and any mean march together. Exclude the initial
@@ -1379,7 +1458,7 @@ def indicial_response(
     ------
     InputError
         If *kind*, *s_end*, *amplitude* or *control* are invalid; if
-        ``settings.solver_type`` is not VLM; or if Mach > 0.3.
+        the solver is unsupported; or if Mach > 0.3.
     """
     _validate_run_options(estimate_only, progress)
     _validate_profile_drag(profile_drag)
@@ -1392,6 +1471,15 @@ def indicial_response(
             raise InputError("kind='control' requires a non-empty 'control' name.")
     elif control is not None:
         raise InputError(f"control={control!r} is only accepted when kind='control'.")
+
+    if _uses_panels(settings, resolution):
+        from ventorum.unsteady._panel import panel_indicial
+
+        return panel_indicial(
+            geometry, condition, settings, resolution=resolution, kind=kind, control=control,
+            s_end=s_end_val, amplitude=amp_val, profile_drag=profile_drag,
+            estimate_only=estimate_only, progress=progress,
+        )
 
     ac, sett, solver, geo, rp, lattice, ground = _prepare_setup(
         geometry, condition, settings, caller="indicial_response",

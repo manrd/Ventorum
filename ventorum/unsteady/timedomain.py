@@ -1128,8 +1128,13 @@ def _sample_motion(
     dt: float,
     name: str,
     notes: list[str] | None = None,
+    *,
+    exact_hold: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Sample motion *motion* and its time derivative at *time* [s].
+
+    A panel control uses *exact_hold* to keep zero rates [rad/s] exact.
+    Otherwise round-off at an endpoint can release a steady wake.
 
     Callable motions are differentiated with tiny finite differences on the
     continuous function (one-sided second-order at both ends, central at
@@ -1168,7 +1173,8 @@ def _sample_motion(
                 h = eps_base
                 v1 = sample(tf + h)
                 v2 = sample(tf + 2.0 * h)
-                dots[i] = (-3.0 * v + 4.0 * v1 - v2) / (2.0 * h)
+                dots[i] = (0.0 if exact_hold and v == v1 == v2
+                           else (-3.0 * v + 4.0 * v1 - v2) / (2.0 * h))
             elif i == n_pts - 1:
                 h = min(eps_base, 0.25 * (tf - float(time[0])))
                 v1 = sample(tf - h)
@@ -1183,7 +1189,7 @@ def _sample_motion(
             raise InputError(f"Motion {name} returned non-finite values.")
         picked = _jump_points(vals, dots, dt)
         if picked.size:
-            dots[picked] = _grid_rates(vals, dt)[picked]
+            dots[picked] = _grid_rates(vals, dt, exact_hold=exact_hold)[picked]
             if notes is not None:
                 notes.append(
                     f"Motion {name}: the callable has a jump (or a change that the time step does not "
@@ -1194,7 +1200,7 @@ def _sample_motion(
         return vals, dots
 
     arr = _check_motion_array(motion, name, n_pts)
-    return arr.copy(), _grid_rates(arr, dt)
+    return arr.copy(), _grid_rates(arr, dt, exact_hold=exact_hold)
 
 
 def _check_motion_array(motion: Any, name: str, n_pts: int) -> np.ndarray:
@@ -1314,7 +1320,7 @@ def _check_prescribed_inputs(
             _check_motion_array(spec, f"controls[{raw_name!r}]", n_pts)
 
 
-def _grid_rates(arr: np.ndarray, dt: float) -> np.ndarray:
+def _grid_rates(arr: np.ndarray, dt: float, *, exact_hold: bool = False) -> np.ndarray:
     """Return the time derivative of the samples *arr* on a uniform grid of step *dt* [s].
 
     Second-order finite differences: one-sided at the two ends, central
@@ -1330,6 +1336,10 @@ def _grid_rates(arr: np.ndarray, dt: float) -> np.ndarray:
         dots[0] = (-3.0 * arr[0] + 4.0 * arr[1] - arr[2]) / (2.0 * dt)
         dots[1:-1] = (arr[2:] - arr[:-2]) / (2.0 * dt)
         dots[-1] = (3.0 * arr[-1] - 4.0 * arr[-2] + arr[-3]) / (2.0 * dt)
+        if exact_hold and arr[0] == arr[1] == arr[2]:
+            dots[0] = 0.0
+        if exact_hold and arr[-1] == arr[-2] == arr[-3]:
+            dots[-1] = 0.0
     return dots
 
 

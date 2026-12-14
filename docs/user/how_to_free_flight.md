@@ -1,6 +1,24 @@
 # Compute free-body flight with the time-domain solver
 
-`ventorum.free_flight` couples the prescribed-wake vortex-ring lattice solver of `ventorum.time_response` to the rigid-body equations of motion. The aircraft moves freely in the degrees of freedom that you select, under the aerodynamic loads, gravity, a point thrust force and moment, and control deflections that can depend on time or on the state. The run is in free air or over flat ground (`condition.h` set), in incompressible flow (Mach 0.3 or less). A stated Mach number (`condition.mach`) up to 0.3 gives no compressibility correction: the march and the steady imbalance are both incompressible, also in ground effect. The trust checks use the stated Mach number.
+`ventorum.free_flight` couples the lattice or panel march of `ventorum.time_response` to the rigid-body equations of motion. The aircraft moves freely in the degrees of freedom that you select, under the aerodynamic loads, gravity, a point thrust force and moment, and control deflections that can depend on time or on the state. The run is in free air or over flat ground (`condition.h` set), in incompressible flow (Mach 0.3 or less). On the lattice, a stated Mach number (`condition.mach`) up to 0.3 gives no compressibility correction: the march and the steady imbalance are both incompressible, also in ground effect. The trust checks use the stated Mach number.
+
+## Free flight with section thickness
+
+Use `SolverSettings(solver_type="panel3d")` for a closed surface. Choose
+`resolution` as in the [panel time response](how_to_time_response.md#use-the-3d-panel-method).
+It scales the chord mesh and the reciprocal time step together.
+Use the same mass, inertia tensor, state feedback, thrust, gust and
+`dofs` inputs. The panel march runs on the CPU in float64. Omit
+`profile_drag` and `mach`. For trim, set `initial_wake="steady"` and use
+the steady imbalance from this solver with the same resolution and
+control commands. Its drag comes from surface pressures.
+
+With `dofs=()`, the prescribed history gives the same loads as
+`time_response`. With free motion, the solver tests the trial pose of
+the thick skin, including the moving flap, before it applies the
+ground images. At contact it returns the last valid sample and sets
+`ground_contact_step` to the rejected step. A batch gives each case a
+separate wake and uses the same CPU thread plan as a lattice batch.
 
 ## Inputs
 
@@ -8,15 +26,15 @@
 - `mass` [kg] and `inertia` [kg m^2]: the inertia tensor about the centre of gravity in geometry axes, shape (3, 3), symmetric and positive definite.
 - `cg` [m]: the centre of gravity in geometry axes. The default is `Aircraft.ref_point`.
 - `dofs`: the free degrees of freedom, a subset of `("x", "y", "z", "roll", "pitch", "yaw")`. The default is all six. The other degrees of freedom follow `motion` (default zero).
-- `t_end` [s] or `n_steps`: give exactly one. `dt` [s] defaults to `dx_TE / V_inf`.
+- `t_end` [s] or `n_steps`: give exactly one. On the lattice, `dt` [s] defaults to `dx_TE / V_inf`.
 - `initial_state`: initial displacements (`"z"`, `"pitch"`, ...) [m, rad] and rates (`"z_dot"`, `"pitch_dot"`, ...) [m/s, rad/s] of the free degrees of freedom.
 - `controls`: control deflections [rad] keyed by control name, as arrays, callables `fn(t)` or callables `fn(t, state)`. The values are absolute deflections: they replace the geometry deflection from t = 0, and the steady imbalance uses the values at t = 0. A commanded deflection above the limit of a built deflection (`MAX_CONTROL_DEFLECTION_DEG`, 30 deg) raises `InputError`: a time history before the march, a state-dependent value when it is evaluated.
 - `thrust`: a callable `thrust(t)` or `thrust(t, state)` that returns `(force, moment)` in body axes [N, N m]. `thrust_point` [m] is the point of the force (default the centre of gravity).
 - `gust`: a gust field from `ventorum.unsteady.gusts`, as in `ventorum.time_response`.
-- Set `profile_drag=True` to include quasi-steady section drag and its moment in the motion and trim. The default is off. Specify `Cd0` on a linear section or supply a tabulated polar. The default linear section has zero drag.
+- On the lattice, set `profile_drag=True` to include quasi-steady section drag and its moment in the motion and trim. The default is off. Specify `Cd0` on a linear section or supply a tabulated polar. The default linear section has zero drag.
 - `gravity` [m/s^2]: default 9.80665.
-- `initial_wake`: `"impulsive"` (default, no wake at `t = 0`) or `"steady"` (starts from the steady flow of the mean state with `N0 = ceil(L0 / dx_w)` steady initial wake rows).
-- `initial_wake_length` [m]: optional length `L0` [m] of the steady initial wake (default `max(20 * c_ref, 5 * b_ref)` [m]); allowed only with `initial_wake="steady"`.
+- `initial_wake`: `"impulsive"` (default, no wake at `t = 0`) or `"steady"` (starts from the steady flow of the mean state on the lattice with `N0 = ceil(L0 / dx_w)` steady initial wake rows).
+- `initial_wake_length` [m]: optional length `L0` [m] of the steady initial wake (lattice default `max(20 * c_ref, 5 * b_ref)` [m]); allowed only with `initial_wake="steady"`.
 
 `state` is a `ventorum.FlightState`: the time `t`, the six displacements `x, y, z, roll, pitch, yaw`, the six rates `x_dot, ..., yaw_dot` and the current control deflections `controls`. Inside the coupling sub-iterations of a step, the record holds the current iterate.
 
@@ -140,9 +158,9 @@ With `condition.h` set, the mean state is over flat ground. When a wing, flap or
 
 - The coupling is implicit, with sub-iterations and Aitken relaxation. `coupling_tol` [-] (default 1e-10) is the relative state tolerance and `max_subiterations` (default 20) the limit per step. A step that does not reach the tolerance gets a note, and the run continues. Light bodies need more sub-iterations, because the apparent-mass load is large compared with the inertia: increase `max_subiterations` for them.
 - The rate of a time callable comes from a small central difference. A jump in a callable (a step input) has no finite rate. The solver finds a jump from the sampled values and rates, uses the grid rate of the sampled values next to it, as for an array input, and adds a note. The impulse of the jump is then spread over two time steps. For a defined input rate, give a smooth input (for example a sine doublet) or an array.
-- **Device and precision.** The solver runs on the CPU (float64) or on a CUDA GPU (`float64` or `float32`), controlled by `ventorum.gpu.set_device` (`VENTORUM_DEVICE`) and `ventorum.gpu.set_precision` (`VENTORUM_GPU_PRECISION`). On the GPU, wake buffers stay on the device across coupling sub-iterations (only the step loads return to the host) and are freed when the call ends. `res.device` and `res.precision` record what ran, and `res.notes` states the device or any fallback reason. A Python `gust` callable is evaluated on the host at every step and copies its velocities to the device, which adds a host cost per step.
-- Use at least 8 chordwise panels for the unsteady pitching moment; fewer panels give a trust warning.
-- The wake is prescribed: it convects with the free stream plus the gust, with no roll-up. Only the vortex-lattice solver is supported.
+- **Device and precision.** The lattice solver runs on the CPU (float64) or on a CUDA GPU (`float64` or `float32`), controlled by `ventorum.gpu.set_device` (`VENTORUM_DEVICE`) and `ventorum.gpu.set_precision` (`VENTORUM_GPU_PRECISION`). On the GPU, wake buffers stay on the device across coupling sub-iterations (only the step loads return to the host) and are freed when the call ends. `res.device` and `res.precision` record what ran, and `res.notes` states the device or any fallback reason. A Python `gust` callable is evaluated on the host at every step and copies its velocities to the device, which adds a host cost per step.
+- Use at least 8 chordwise lattice panels for the unsteady pitching moment; fewer panels give a trust warning.
+- Both methods convect the wake with the free stream plus the gust. They omit roll-up.
 
 :::{include} ../_measured.inc
 :start-after: <!-- free-flight:start -->

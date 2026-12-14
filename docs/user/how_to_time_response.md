@@ -1,6 +1,6 @@
 # Compute time-domain unsteady response and gusts
 
-`ventorum.time_response` marches a lifting surface or aircraft in the time domain with the prescribed-wake vortex-ring lattice solver, in free air or in flat-ground effect. It supports six-axis rigid-body motion, moving control surfaces and arbitrary convected gust or wind-shear fields. `ventorum.indicial_response` computes unit-step Wagner, Kussner and control-step responses as functions of distance travelled in semichords `s = 2 V_inf t / c_ref`.
+`ventorum.time_response` marches a lifting surface or aircraft in the time domain with a prescribed wake on a vortex lattice or a closed panel mesh, in free air or in flat-ground effect. It supports six-axis rigid-body motion, moving control surfaces and arbitrary convected gust or wind-shear fields. `ventorum.indicial_response` computes unit-step Wagner, Kussner and control-step responses as functions of distance travelled in semichords `s = 2 V_inf t / c_ref`.
 
 ## Basic usage: motion and moving controls
 
@@ -41,11 +41,53 @@ print("Cm range:", np.min(res.Cm), np.max(res.Cm))
 - `motion` maps any subset of `"x"`, `"y"`, `"z"` [m] (translations along the mean-flight basis) and `"roll"`, `"pitch"`, `"yaw"` [rad] (intrinsic 3-2-1 rotations about `ref_point`, AVL signs: `roll > 0` right wing down, `pitch > 0` nose up, `yaw > 0` nose right) to either a 1-D array of length `n_steps + 1` or a callable of time `t` [s].
 - `controls` maps control-surface names (`ControlSurface.name`) to deflection histories [rad] (1-D array of length `n_steps + 1` or callable of `t` [s]). Moving controls require a chordwise lattice (`n_chord >= 2`). A commanded deflection of each physical control must meet the limit of a built deflection (`MAX_CONTROL_DEFLECTION_DEG`, 30 deg, of `ventorum.geometry.controls`); a larger sampled value raises `InputError` before the march. For `indicial_response` with `kind="control"`, the built deflection plus the step is checked.
 - The rate of an array input comes from second-order differences on the time grid. The rate of a callable comes from a small central difference of the callable. A callable with a jump (a step input) has no finite rate: the solver finds the jump, uses the grid rate of the sampled values next to it (as for an array), and adds a note.
-- `dt` [s] defaults to `dx_TE / V_inf`, where `dx_TE` is the strip-width-weighted mean trailing-edge panel length. A user `dt` that differs from the default by more than 25 % adds a note to `res.notes`.
+- On the lattice, `dt` [s] defaults to `dx_TE / V_inf`, where `dx_TE` is the strip-width-weighted mean trailing-edge panel length. A user `dt` that differs from the default by more than 25 % adds a note to `res.notes`.
 - `res.CL`, `res.CD` and `res.CY` are in the mean wind axes. `res.Cl`, `res.Cm` and `res.Cn` are in the body axes of the mean state about the instantaneous reference point. All coefficients use the nominal `V_inf` and `rho` of `condition`.
-- `store="loads"` (default) keeps the motion, control and gust histories, the six coefficients and `strip_cl`. Set `store="strengths"` to also keep the final `gamma_bound`, `gamma_wake` and `wake_corners`.
-- `initial_wake="impulsive"` (default) starts with zero wake rows at `t = 0`. Set `initial_wake="steady"` to start from the steady flow of the mean pose (with the control deflections at `t = 0`), with `N0 = ceil(L0 / dx_w)` steady initial wake rows behind the wing (default `L0 = max(20 * c_ref, 5 * b_ref)` [m]). Use `initial_wake_length` [m] (allowed only with `initial_wake="steady"`) to set another `L0`. Moving flaps and gusts then start from the steady state, and `res.notes` and `res.trust.warnings` state the start type.
+- `store="loads"` (default) keeps the motion, control and gust histories, the six coefficients and `strip_cl`. For a lattice, set `store="strengths"` to also keep the final `gamma_bound`, `gamma_wake` and `wake_corners`.
+- `initial_wake="impulsive"` (default) starts with zero wake rows at `t = 0`. Set `initial_wake="steady"` to start from the steady flow of the mean pose (with the control deflections at `t = 0`), with `N0 = ceil(L0 / dx_w)` steady initial wake rows behind the lattice (default `L0 = max(20 * c_ref, 5 * b_ref)` [m]). Use `initial_wake_length` [m] (allowed only with `initial_wake="steady"`) to set another `L0`. Moving flaps and gusts then start from the steady state, and `res.notes` and `res.trust.warnings` state the start type.
 - `res.to_dict()` returns a strict JSON-compatible dictionary.
+
+## Use the 3D panel method
+
+Choose `solver_type="panel3d"` to include the section thickness. Set the
+`shape` of each wing section, for example `"0012"` (also the default).
+Keep the same motion, control angles [rad] and gust field [m/s].
+Use separate control edges so that the sealed transitions do not overlap.
+Use `mach=None` or zero. The march uses Morino Kutta, an inviscid pressure
+force and a prescribed wake. It refuses `profile_drag=True` and pressure
+Kutta. It runs on the CPU in float64 and gives the reason in `notes`.
+
+```python
+panels = vt.SolverSettings(solver_type="panel3d", n_panels=6)
+case = dict(t_end=0.04, controls={"flap": lambda t: 0.01 * math.sin(omega * t)},
+            gust=vt.one_minus_cosine(0.5, 2.0), initial_wake="steady")
+coarse = vt.time_response(aircraft, cond, panels, **case)
+fine = vt.time_response(aircraft, cond, panels, resolution=2, **case)
+```
+
+The nominal chord count is `settings.n_chord` or 20. The solver multiplies it
+by `resolution` (default 1) and rounds to the nearest integer, at least two.
+The default step [s] is the strip-width-weighted mean chord [m] divided by
+this count and `V_inf` [m/s]. Doubling the count halves the step. Keep
+`t_end` fixed when you refine. Use callables or resample input arrays.
+An explicit `dt` that breaks the tie adds a trust note. The same factor
+applies to `indicial_response`, `free_flight` and both batch functions.
+Pass it once for the batch. Each case has its own mesh and wake.
+
+For a steady start, the panel solver keeps a long initial sheet. Set its
+length [m] with `initial_wake_length`, then `settings.panel_wake_length`
+as the fallback. The default is 50 times the largest streamwise chord.
+`n_initial_wake` counts the rows at the initial sample, including the
+attached row when present. A short wake and small clearance of the moving
+skin above the ground give trust notes. Check both before you use a load
+history. See the [panel convergence checks](../theory/ventorum_3dp.md#resolution-and-checks)
+for the known error in the incidence-rate pitching moment.
+
+Panel `CD` is the near-field pressure drag. With `store="strengths"`, the
+last valid sample gives `cp` [-], `sigma_body` [m/s], `mu_body` and
+`mu_wake` [m^2/s], and `wake_corners` [m]. Wake rows start at the trailing
+edge. The columns follow `strip_cl`. The two lattice circulation fields are
+`None`. Panel results include `solver_type` in the JSON output.
 
 ## Gusts and horizontal wind shear
 
@@ -142,7 +184,12 @@ kussner = vt.indicial_response(aircraft, cond, settings, kind="gust", s_end=20.0
 flap_step = vt.indicial_response(aircraft, cond, settings, kind="control", control="flap", s_end=20.0)
 ```
 
-For `kind="alpha"` and `kind="control"`, `res.steady` gives the steady final derivatives from the steady VLM solver on the same lattice.
+For `kind="alpha"` and `kind="control"`, `res.steady` gives the derivatives
+from the selected steady solver. The panel method uses pressure forces in
+the fixed mean axes. It subtracts a mean march even at zero lift because
+the unperturbed pressure drag can be nonzero.
+
+The following profile drag options apply to the lattice.
 Use `profile_drag=True` in `indicial_response` to include the profile force
 and moment in both marches. Even at zero lift, the solver subtracts the
 mean drag before it divides by the step. The steady incidence derivative
@@ -157,7 +204,7 @@ expected error scale for the default step. Use float64 for small differences.
 
 `time_response`, `free_flight`, their batch variants and `indicial_response` report
 `peak_local_mach` [-] and `peak_local_mach_time` [s]. The peak covers all stored
-steps and all bound-ring control points. It uses the free stream plus gust
+steps and all bound-ring control points or body panel centres. It uses the free stream plus gust
 minus local surface velocity, without induced velocity, divided by the ISA
 speed of sound at `condition.rho`. At or above the incompressible Mach limit,
 the run gives one `RuntimeWarning` and a trust note with the peak and its time.
@@ -168,10 +215,12 @@ not receive a compressibility correction. For an indicial response, the peak
 describes the physical step before normalisation. In free flight, the peak
 excludes discarded coupling iterates and steps rejected after ground contact.
 
+The following limits and device choices apply to the lattice.
+
 - Use at least 8 chordwise panels (`n_chord >= 8`) for unsteady pitching-moment accuracy. Values below 8 add a warning to `res.trust.warnings` and `res.trust_notes` while preserving the steady trust score and rating of `res.base.totals.trust`.
 - **Device and precision.** The time-domain solver runs on the CPU (float64) or on a CUDA GPU (`float64` or `float32`). Select the device with `ventorum.gpu.set_device("auto" | "cpu" | "gpu")` (or `VENTORUM_DEVICE`) and the GPU precision with `ventorum.gpu.set_precision("auto" | "float32" | "float64")` (or `VENTORUM_GPU_PRECISION`). With `"auto"`, small marches stay on the CPU and larger marches run on the GPU. `res.device` and `res.precision` record what ran, and `res.notes` states the device (or the fallback reason if CUDA is unavailable or runs out of memory). On the GPU, a Python `gust` callable runs on the host at every step and copies its velocities to the device, so it adds a host cost per step. Device memory is freed when the call ends.
 - Wind shear is rotational flow. The potential-flow vortex-ring solver feels shear only as an onset velocity at wing and wake nodes; `res.notes` states this whenever `wind_shear` is used.
-- Only the vortex-lattice solver (`solver_type="vlm"` or `"auto"`) is supported. Lifting-line and Fourier solvers raise `InputError`.
+- Select `solver_type="vlm"` or `"auto"` for the lattice. The time marches refuse lifting-line and Fourier solvers.
 - Incompressible flow only: mean Mach numbers above 0.3 raise `InputError`. A stated Mach number (`condition.mach`) up to 0.3 gives no compressibility correction: the march and the steady metadata solves (the base state `res.base`, the free-flight steady imbalance and the indicial steady limits) are all incompressible, also in ground effect. The trust checks use the stated Mach number.
 - Prescribed wake only: wake rows convect with the local free-stream plus gust velocity without induced roll-up. No surface pressure coefficient (`Cp`) output is computed.
 
