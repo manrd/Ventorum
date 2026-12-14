@@ -1471,10 +1471,9 @@ def _device_response(lattice, solver, model, condition, ground, wd, ref_point, u
 
 
 #: Floors of the relative residual [-] after the float32 LU refinement with
-#: float64 residuals. They are regression bounds with margin over the
-#: measured refined residuals: about 4e-16 for the vortex lattice and the
-#: linear lifting line (margin above 1e3), and about 1e-10 for the strip and
-#: wake columns of the 3D panel coupling (margin 100). The moment-only option
+#: float64 residuals. They are design constants and regression bounds with a
+#: wide margin over the refined residuals that the GPU tests measure (see
+#: tests/test_viscous_gpu.py and the theory manual). The moment-only option
 #: uses the unit solutions of the inviscid panel solver. That solver rounds
 #: the refined solution to float32, so the option keeps the float32 limit of
 #: the inviscid panel solve (:data:`ventorum.core.trust.FLOAT32_RESIDUAL_WARNING`).

@@ -548,14 +548,22 @@ number of the system and $u_{32}\approx 6\times10^{-8}$ is the unit
 round-off of float32. Each step then reduces the error by a factor of
 about $\kappa(A)\,u_{32}$, until the residual reaches the float64
 round-off level of the stored solution (Carson and Higham, 2018). The
-floors are regression bounds with margin over the measured refined
-residuals:
+floors are design constants and regression bounds:
 
-| Path | Measured refined residual | Floor | Margin |
-| --- | --- | --- | --- |
-| Vortex lattice and linear lifting line | about $4\times10^{-16}$ | $10^{-12}$ | above $10^{3}$ |
-| 3D panel coupling (strip and wake columns) | about $10^{-10}$ | $10^{-8}$ | 100 |
-| 3D panel, `"moment_only"` | about $7\times10^{-7}$ | $10^{-4}$ | above 100 |
+| Path | Floor of the relative residual |
+| --- | --- |
+| Vortex lattice and linear lifting line | $10^{-12}$ |
+| 3D panel coupling (strip and wake columns) | $10^{-8}$ |
+| 3D panel, `"moment_only"` | $10^{-4}$ |
+
+The floors leave a wide margin over the refined residuals that the GPU
+tests measure. Without refinement, the float32 residual is above the
+floors of the lattice and of the panel coupling. The tests
+`test_batch_lu_and_responses`, `test_ground_flap_rates`,
+`test_auto_gpu_and_live_extension` and
+`test_lattice_refinement_reaches_its_floor` in
+`tests/test_viscous_gpu.py` assert that each float32 solve reaches the
+floor of its method.
 
 The moment-only option checks the unit solutions of the inviscid panel
 solver. That solver rounds the refined solution to float32, so the option

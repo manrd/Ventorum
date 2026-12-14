@@ -338,8 +338,8 @@ def test_refinement_note_on_strip_response(cuda, monkeypatch):
 @pytest.mark.gpu
 @pytest.mark.parametrize("model", ["vlm", "llt"])
 def test_lattice_refinement_reaches_its_floor(cuda, model):
-    # Without the refinement steps the float32 LU residual is about 1e-7,
-    # far above the floor. This catches a skipped or broken refinement.
+    # Without the refinement steps the float32 LU residual is far above
+    # the floor. This catches a skipped or broken refinement.
     gpu.set_precision("float32")
     result = solve_viscous(*_case(model), model=model)
     dispatch = result.details["dispatch"]
