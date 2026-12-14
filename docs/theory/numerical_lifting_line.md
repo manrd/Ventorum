@@ -106,6 +106,16 @@ Ventorum's numerical lifting lines use the quarter-chord equations above.
 Neither correction is active. For swept wings use the
 [vortex lattice](vortex_lattice.md).
 
+The nominal planform of
+[D. Küchemann, J. Weber and G. G. Brebner, ARC R&M 2882, Part II](https://reports.aerade.cranfield.ac.uk/handle/1826.2/3441)
+shows the effect. It is a public case: a flat wing of aspect ratio 3 with
+45 deg of sweep and constant chord. With more strips, the lift of the
+numerical lifting line falls and its induced drag factor $C_{D_i}/C_L^2$
+increases. Both move away from the vortex lattice. The vortex lattice
+stays almost constant on the same meshes. The equation solve converges on
+each mesh. `tests/test_swept_llt.py` checks this trend for this planform
+and for tapered and cranked wings.
+
 ## Section polars
 
 A linear airfoil has the constants $a_0$, $\alpha_{L0}$, $C_{d0}$ and $C_{m0}$. A tabulated airfoil gives $C_l$, $C_d$ and (optionally) $C_m$ as functions of the angle of attack:
@@ -124,9 +134,9 @@ A linear airfoil has the constants $a_0$, $\alpha_{L0}$, $C_{d0}$ and $C_{m0}$. 
 
 ## Envelope
 
-- **Sweep.** Lift can fall as the number of strips increases ([V4 and V5](../verification_report.md)). A tapered wing with a straight leading edge has a swept quarter-chord line. Any main-wing quarter-chord sweep above round-off limits the [trust rating](trust_score.md) to LOW or worse. The separate run-time warning starts above `ventorum.solvers.lattice_base.LLT_SWEEP_WARNING_DEG`.
-- **Kinks.** A dihedral break at the root, inside a surface or at a joined edge gives the same rating limit. A fold above `ventorum.core.trust.WINGLET_KINK_NOTE_DEG` inside a surface or at a winglet also gives a run-time warning. In a winglet study the induced drag changed with the spanwise spacing and did not converge. Use the vortex lattice for winglets.
-- **Root dihedral.** As for the vortex lattice (see [Vortex lattice](vortex_lattice.md), Envelope), the near-field CL of a flat wing with root dihedral increases by about the same step at each doubling of the spanwise panel count, and the result gets a trust note.
+- **Sweep.** Lift can fall as the number of strips increases ([V4 and V5](../verification_report.md)). A tapered wing with a straight leading edge has a swept quarter-chord line. If one quarter-chord segment of the main surface has more sweep than `ventorum.core.trust.LLT_MESH_SWEEP_DEG` (1 deg), the [trust rating](trust_score.md) is LOW or worse. The rule uses the largest segment sweep, so a crank with one swept segment counts also when the mean sweep is small. Reason for the threshold: the drift grows with the sweep angle. At the threshold, the drift of $C_{D_i}/C_L^2$ over an eightfold strip refinement is small compared with the difference between the lifting line and the vortex lattice on a straight wing (`tests/test_swept_llt.py` checks this). The separate run-time warning starts above `ventorum.solvers.lattice_base.LLT_SWEEP_WARNING_DEG` of mean sweep.
+- **Kinks.** The lifting line is not verified at a winglet kink. A fold above `ventorum.core.trust.WINGLET_KINK_NOTE_DEG` inside a surface or at a joined edge (a winglet) gives a run-time warning without a penalty. In a winglet study the induced drag changed with the spanwise spacing and did not converge. Use the vortex lattice for winglets. Dihedral, a gull break and the folds of a tail do not limit the rating.
+- **Root dihedral.** As for the vortex lattice (see [Vortex lattice](vortex_lattice.md), Envelope), the near-field CL of a flat wing with root dihedral increases by about the same step at each doubling of the spanwise panel count. The result gets a trust note without a penalty.
 - **Ground effect.** One horseshoe per strip cannot follow the chordwise variation of the image flow. The lifting line is refused below `LLT_GE_MIN_H_OVER_C` (the smallest clearance divided by the largest physical chord) and gives a note below `LLT_GE_WARN_H_OVER_C` ([V7](../verification_report.md)).
 - **Stall.** Past the maximum lift the solution of equation {eq}`eq-llt-nonlinear` need not be unique. The nonlinear solver reports `converged=False` when Newton's method does not reach the tolerance. Results past the stall of a polar get a trust penalty.
 - **Low aspect ratio.** Chordwise effects are not modelled; the trust score lowers the rating at low aspect ratio.

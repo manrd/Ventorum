@@ -167,11 +167,14 @@ a minor version can change a public interface.
 ### Changed
 
 - The numerical lifting lines (linear, nonlinear, their GPU batches and the
-  viscous lifting-line coupling) rate a swept or kinked wing LOW or worse,
-  with a warning that the method is not mesh convergent with sweep and that
-  the vortex lattice is the solver to use. Before, a slightly swept wing or
-  a dihedral break could be rated MODERATE although the loads drift with the
-  strip count.
+  viscous lifting-line coupling) rate a wing LOW or worse when one
+  quarter-chord segment of the main surface has more than 1 deg of sweep
+  (`ventorum.core.trust.LLT_MESH_SWEEP_DEG`). The warning says that the
+  method is not mesh convergent with sweep and names the vortex lattice.
+  Before, a slightly swept wing could be rated MODERATE although the loads
+  drift with the strip count. Dihedral and tail folds do not change the
+  rating. A direct call of `evaluate_aerodynamic_trust` with `surfaces`
+  takes this sweep from the quarter chord of the main surface.
 - The viscous coupling (VLM, lifting line and 3D panel) extends a section polar
   that Ventorum built (Ventorum-2D polar sources and live polar tables) to the
   angles each strip needs, with the same section settings, and keeps only

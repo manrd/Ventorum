@@ -1,14 +1,24 @@
 """Mesh refinement and trust of the numerical lifting lines."""
 
+import warnings
+
 import numpy as np
 import pytest
 
 import ventorum as vt
 from ventorum import gpu
-from ventorum.core.trust import evaluate_aerodynamic_trust, lattice_error_inputs, predicted_error
+from ventorum.core.trust import (
+    LLT_MESH_SWEEP_DEG,
+    evaluate_aerodynamic_trust,
+    lattice_max_quarter_chord_sweep_deg,
+)
+from ventorum.geometry.lattice import build_lattice
 from ventorum.reference import elliptic_wing_cl_alpha, wing_sections_elliptic
 from ventorum.solvers.factory import make_solver
+from ventorum.solvers.lattice_base import quarter_chord_sweep_deg
 from ventorum.viscous.alpha_correction import solve_viscous
+
+PATHS = ("linear", "nonlinear", "viscous_llt")
 
 
 def _wing(case):
@@ -20,8 +30,20 @@ def _wing(case):
     stations = [(0.0, 0.0, 1.2), (6.0, 6.0, 0.6)]
     if case == "cranked":
         stations = [(0.0, 0.0, 1.2), (3.0, 3.0, 0.9), (6.0, 3.0, 0.6)]
-    sections = [vt.WingSection(y / 6, c, x_le=x - 0.25 * c) for y, x, c in stations]
-    return vt.LiftingSurface(semi_span=6.0, sections=sections)
+    if case == "crank_small":
+        # A straight inner wing and one outer segment with 5 deg of sweep:
+        # the area-weighted mean sweep is below the limit.
+        tip_x = 2.0 * np.tan(np.radians(5.0))
+        stations = [(0.0, 0.0, 1.0), (18.0, 0.0, 1.0), (20.0, tip_x, 1.0)]
+    semi_span = stations[-1][0]
+    sections = [vt.WingSection(y / semi_span, c, x_le=x - 0.25 * c) for y, x, c in stations]
+    return vt.LiftingSurface(semi_span=semi_span, sections=sections)
+
+
+def _rect(sweep_deg, semi_span=20.0, **kw):
+    """Return a rectangular wing of chord 1 m with a quarter-chord sweep [deg]."""
+    return vt.LiftingSurface(semi_span=semi_span, sweep_le=np.radians(sweep_deg),
+                             sections=[vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)], **kw)
 
 
 def _mesh_note(result):
@@ -34,8 +56,24 @@ def _check_limit(result):
     assert trust.rating in ("LOW", "UNRELIABLE")
     assert trust.factors["numerical"] > 0
     note, = _mesh_note(result)
-    assert "CDi/CL^2" in note and "32 %" in note and "74 to 208 %" in note
+    assert "not mesh convergent with sweep" in note
     assert "vortex-lattice" in note and "solver='vlm'" in note
+    assert "%" not in note
+
+
+def _check_free(result):
+    assert not _mesh_note(result)
+    assert result.totals.trust.factors["numerical"] == 0
+
+
+def _solve(geometry, path, n_panels=24, alpha_deg=2.0):
+    condition = vt.FlightCondition(V_inf=30.0, alpha=np.radians(alpha_deg))
+    settings = vt.SolverSettings(n_panels=n_panels, solver_type="nonlinear" if path == "nonlinear" else "linear")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        if path == "viscous_llt":
+            return solve_viscous(geometry, condition, settings, vt.LinearAirfoil(), model="llt")
+        return vt.analyze(geometry, condition, settings)
 
 
 def _refine(wing, solver, height):
@@ -69,6 +107,8 @@ def test_swept_refinement(case, height):
         assert np.all(line > 0)
         assert np.all(np.abs(line[-1] - line[-2]) > np.abs(vlm[-1] - vlm[-2]))
         assert line[-1, 1] > vlm[-1, 1]
+        # Lift falls and the induced drag factor increases with each refinement.
+        assert np.all(np.diff(line[:, 0]) < 0) and np.all(np.diff(line[:, 1]) > 0)
 
 
 @pytest.mark.parametrize("solver", ["linear", "nonlinear"])
@@ -84,39 +124,95 @@ def test_straight_ellipse(solver):
         assert slope == pytest.approx(elliptic_wing_cl_alpha(result.totals.AR), rel=1.5e-3)
 
 
-@pytest.mark.parametrize("solver", ["linear", "nonlinear", "viscous_llt"])
-@pytest.mark.parametrize("kink", [False, True])
-def test_cap_without_large_predicted_error(solver, kink):
-    """A slight forward sweep or a pure dihedral break can escape the error model."""
-    sections = [vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)]
-    if kink:
-        sections = [vt.WingSection(0.0, 1.0, z_le=0.0), vt.WingSection(0.9, 1.0, z_le=0.0),
-                    vt.WingSection(1.0, 1.0, z_le=2.0)]
-    wing = vt.LiftingSurface(semi_span=20.0, sweep_le=0.0 if kink else np.radians(-1.0),
-                             sections=sections)
-    condition = vt.FlightCondition(V_inf=30.0, alpha=np.radians(2.0))
-    settings = vt.SolverSettings(n_panels=24, solver_type="nonlinear" if solver == "nonlinear" else "linear")
-    if solver == "viscous_llt":
-        result = solve_viscous(wing, condition, settings, vt.LinearAirfoil(), model="llt")
-    elif kink:
-        with pytest.warns(RuntimeWarning, match="winglet kink"):
-            result = vt.analyze(wing, condition, settings)
-    else:
-        result = vt.analyze(wing, condition, settings)
-    assert 1 - result.totals.trust.factors["error_model"] >= 0.65
-    _check_limit(result)
-    assert ("kink" if kink else "sweep") in _mesh_note(result)[0]
-    if kink:
-        # Keep the model inputs usable independently of the mesh warning.
-        inputs = lattice_error_inputs(result.details["lattice"])
-        model = predicted_error("linear", result.totals.AR, **inputs)
-        assert model == predicted_error("linear", result.totals.AR, taper=inputs["taper"])
-        assert result.details["notes"].count(_mesh_note(result)[0]) == 1
+@pytest.mark.parametrize("path", PATHS)
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_sweep_threshold(path, sign):
+    """Apply the limit just above the threshold, aft or forward, and not just below it."""
+    # The threshold is a documented value: keep it fixed in the test.
+    assert LLT_MESH_SWEEP_DEG == 1.0
+    below = _solve(_rect(sign * 0.9), path)
+    _check_free(below)
+    above = _solve(_rect(sign * 1.1), path)
+    # The error model alone keeps this wing at MODERATE or better.
+    assert 1 - above.totals.trust.factors["error_model"] >= 0.65
+    assert 1 - below.totals.trust.factors["error_model"] >= 0.65
+    _check_limit(above)
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_crank_with_small_mean_sweep(path):
+    """Use the largest segment sweep of the main surface, not the mean."""
+    wing = _wing("crank_small")
+    lattice = build_lattice(vt.Aircraft(surfaces=[wing]), vt.SolverSettings(n_panels=24), collocation="llt")
+    assert quarter_chord_sweep_deg(lattice, 0) < LLT_MESH_SWEEP_DEG
+    assert lattice_max_quarter_chord_sweep_deg(lattice, 0) > LLT_MESH_SWEEP_DEG
+    _check_limit(_solve(wing, path))
+
+
+def _no_sweep_cases():
+    """Return geometries with dihedral or tail folds and a straight main quarter chord."""
+    tail = dict(semi_span=1.5, position=np.array([6.0, 0.0, 0.0]),
+                sections=[vt.WingSection(0.0, 0.6), vt.WingSection(1.0, 0.6)])
+    return {
+        "dihedral": _rect(0.0, 4.0, dihedral=np.radians(5.0)),
+        "gull": vt.LiftingSurface(semi_span=4.0, sections=[
+            vt.WingSection(0.0, 1.0, z_le=0.0), vt.WingSection(0.5, 1.0, z_le=0.0),
+            vt.WingSection(1.0, 1.0, z_le=0.3)]),
+        "v_tail": vt.Aircraft(surfaces=[_rect(0.0, 4.0), vt.LiftingSurface(
+            name="tail", dihedral=np.radians(35.0), **tail)]),
+        "swept_tail": vt.Aircraft(surfaces=[_rect(0.0, 4.0), vt.LiftingSurface(
+            name="tail", sweep_le=np.radians(30.0), **tail)]),
+    }
+
+
+@pytest.mark.parametrize("path", PATHS)
+@pytest.mark.parametrize("case", ["dihedral", "gull", "v_tail", "swept_tail"])
+def test_no_limit_without_main_sweep(path, case):
+    """Do not limit the rating for dihedral, a gull break or tail folds."""
+    result = _solve(_no_sweep_cases()[case], path)
+    _check_free(result)
+    if case == "dihedral" and path != "viscous_llt":
+        # Root dihedral keeps its note without a penalty, as for the vortex lattice.
+        assert any(w.startswith("Root dihedral") for w in result.totals.trust.warnings)
+
+
+def test_threshold_drift_is_small():
+    """Keep the drift at the threshold small compared with the straight-wing model difference."""
+    def factor(sweep_deg, solver, n):
+        wing = _rect(sweep_deg, 4.0)
+        settings = vt.SolverSettings(solver_type=solver, n_panels=n, n_chord=8)
+        t = vt.analyze(wing, vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0)), settings).totals
+        return t.CDi / t.CL**2
+
+    drift = abs(factor(1.0, "linear", 144) / factor(1.0, "linear", 18) - 1)
+    model = abs(factor(0.0, "linear", 144) / factor(0.0, "vlm", 144) - 1)
+    assert drift < 0.25 * model
+
+
+def test_direct_call_uses_main_quarter_chord():
+    """Take the sweep of a direct call from the quarter chord of the main surface."""
+    root, tip, semi_span = 1.2, 0.4, 4.0
+    # A leading-edge sweep that keeps the quarter chord straight.
+    straight_qc = vt.LiftingSurface(semi_span=semi_span, sweep_le=np.arctan(0.25 * (root - tip) / semi_span),
+                                    sections=[vt.WingSection(0.0, root), vt.WingSection(1.0, tip)])
+    cases = {k: v.surfaces for k, v in _no_sweep_cases().items() if isinstance(v, vt.Aircraft)}
+    cases["straight_qc"] = [straight_qc]
+    for name, surfaces in cases.items():
+        trust = evaluate_aerodynamic_trust(AR=8.0, surfaces=surfaces, solver_type="linear")
+        assert trust.factors["numerical"] == 0, name
+    for surfaces in ([_wing("crank_small")], [_rect(0.0, 1.0), _wing("crank_small")]):
+        trust = evaluate_aerodynamic_trust(AR=8.0, surfaces=surfaces, solver_type="linear")
+        assert trust.factors["numerical"] == 0.55
+        assert trust.rating in ("LOW", "UNRELIABLE")
+    # The vortex lattice and the Fourier solver keep their rules.
+    for solver in ("vlm", "fourier"):
+        trust = evaluate_aerodynamic_trust(AR=8.0, surfaces=[_wing("crank_small")], solver_type=solver)
+        assert trust.factors["numerical"] == 0
 
 
 def test_convergence_penalty_applies_once():
     """Keep both warnings if the nonlinear solve also fails on a swept wing."""
-    kw = dict(AR=40.0, solver_type="nonlinear", max_sweep_rad=np.radians(1.0))
+    kw = dict(AR=40.0, solver_type="nonlinear", max_sweep_rad=np.radians(2.0))
     solved = evaluate_aerodynamic_trust(**kw)
     failed = evaluate_aerodynamic_trust(**kw, converged=False)
     assert solved.rating == failed.rating == "LOW"
@@ -124,16 +220,20 @@ def test_convergence_penalty_applies_once():
     assert any("Solver did not converge" in w for w in failed.warnings)
     assert any("Lifting-line mesh" in w for w in failed.warnings)
     assert not any("Solver did not converge" in w for w in solved.warnings)
+    below = evaluate_aerodynamic_trust(**{**kw, "max_sweep_rad": np.radians(0.9)})
+    assert below.factors["numerical"] == 0
 
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("solver", ["linear", "nonlinear"])
 @pytest.mark.parametrize("precision", ["float32", "float64"])
-def test_swept_gpu_batch(solver, precision):
+@pytest.mark.parametrize("case", ["tapered", "crank_small", "dihedral"])
+def test_swept_gpu_batch(solver, precision, case):
     """Check the same warning, rating and loads on both devices."""
     if not gpu.available():
         pytest.skip(gpu.unavailable_reason())
-    aircraft = vt.Aircraft(surfaces=[_wing("tapered")])
+    wing = _no_sweep_cases()["dihedral"] if case == "dihedral" else _wing(case)
+    aircraft = vt.Aircraft(surfaces=[wing])
     settings = vt.SolverSettings(solver_type=solver, n_panels=18)
     old_device, old_precision = gpu.get_device(), gpu._precision
     try:
@@ -141,12 +241,16 @@ def test_swept_gpu_batch(solver, precision):
         runs = []
         for device in ("cpu", "gpu"):
             gpu.set_device(device)
-            with pytest.warns(RuntimeWarning, match="not grid convergent"):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
                 runs.append(make_solver(solver).solve_sweep(
                     aircraft, vt.FlightCondition(V_inf=30.0), settings, np.radians([2.0, 4.0])))
         for cpu, cuda in zip(*runs):
             assert cuda.details["dispatch"]["device"] == "gpu"
-            _check_limit(cuda)
+            if case == "dihedral":
+                _check_free(cuda)
+            else:
+                _check_limit(cuda)
             assert _mesh_note(cuda) == _mesh_note(cpu)
             assert cuda.totals.trust.rating == cpu.totals.trust.rating
             np.testing.assert_allclose([cuda.totals.CL, cuda.totals.CDi], [cpu.totals.CL, cpu.totals.CDi],

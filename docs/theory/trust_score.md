@@ -14,12 +14,15 @@ Every result carries a trust score from 0 to 1 and a rating (HIGH, MODERATE, LOW
 The score is the smaller of the two, $\min(\text{score}(kE),\ 1 - \min(1, \sum \text{penalties}))$, and the rating follows from fixed bands of the score (HIGH from 0.85, MODERATE from 0.65, LOW from 0.40). A result of another solver has only the envelope rules.
 
 For the [numerical lifting lines](numerical_lifting_line.md) and their
-viscous coupling, the mesh limit applies to a nonzero mean absolute
-quarter-chord sweep of the main wing or a dihedral break on the lattice.
-The check ignores round-off in the angles. A straight main wing keeps its
-own sweep when the tail is swept. The numerical convergence penalty of
-0.55 limits the rating to LOW or worse. It applies once even if the
-equation solve also fails. The warning gives an example of mesh drift.
+viscous coupling, the mesh limit applies when one quarter-chord segment
+of the main surface has more sweep than `LLT_MESH_SWEEP_DEG` (1 deg). The
+reason for the threshold is in the Envelope of the numerical lifting line.
+A swept tail, dihedral, a gull break or a V-tail does not start the limit.
+The numerical convergence penalty of 0.55 limits the rating to LOW or
+worse. It applies once even if the equation solve also fails. The warning
+names the vortex lattice. A direct call of `evaluate_aerodynamic_trust`
+with `surfaces` uses the same rule on the main surface (the surface of
+`Aircraft.main_surface_index`). Without surfaces it uses `max_sweep_rad`.
 The calibrated error model and the solver's convergence flag stay separate.
 
 The VLM can override the rating directly. With

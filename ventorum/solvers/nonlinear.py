@@ -22,9 +22,11 @@ lift slope.
 Limitations
 -----------
 * Newton convergence measures the section lift error on one mesh. With
-  sweep or a kink of the quarter-chord line, lift and induced drag can
-  drift with the strip count. The trust rating is at most LOW. Use the
-  vortex-lattice solver for linear analysis of these wings.
+  sweep of the quarter-chord line, lift and induced drag can drift with
+  the strip count. If a quarter-chord segment of the main surface has
+  more than ``ventorum.core.trust.LLT_MESH_SWEEP_DEG`` of sweep, the trust
+  rating is at most LOW. Use the vortex-lattice solver for linear analysis
+  of these wings.
 * Past the maximum lift the solution may not be unique; the solver reports
   ``converged=False`` when Newton's method does not reach the tolerance.
 """
