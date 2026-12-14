@@ -197,9 +197,11 @@ class _PanelMarch:
         self.gust_fn = gust
         self.delta0_by_name = {c["name"]: c["deflection_rad"] for c in plan.control_info}
         self.backend, self.device, self.precision, reason = plan.dispatch() if dispatch is None else dispatch
+        # The dispatch reasons join clauses that can end with a full stop.
+        reason = " ".join(reason.split()).replace(".;", ";").rstrip(".")
         self.notes = [
             f"The source-doublet march ran on the {self.device.upper()} in {self.precision} "
-            f"({self.backend}). {reason.rstrip('.')}.",
+            f"({self.backend}). Device choice: {reason}.",
             "CD uses the near-field pressure force. The march is inviscid.",
         ]
         self.core = None

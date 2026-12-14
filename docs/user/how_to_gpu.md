@@ -134,6 +134,8 @@ For a lattice solve on the GPU, `result.details["device"]` is `"gpu"` and `resul
 
 The lattice and lifting-line rows hold in free air and in ground effect, symmetric or with sideslip or bank, with linear or tabulated airfoils. A batch with different kinds of cases (symmetric and not, in and out of ground effect) is split into groups, and each group is one GPU batch; a nonlinear sweep with continuation and mixed cases runs on the CPU.
 
+The GPU march of the time-domain 3D panels is not bit-reproducible. Two runs of the same case, or a run with a `ventorum.gpu.release()` during the march, can differ at round-off level.
+
 These pipelines use the GPU batches:
 
 * `solve_sweep` and `solve_batch` of the lattice solvers, and `alpha_sweep` (also `Ventorum.analyze_sweep`);

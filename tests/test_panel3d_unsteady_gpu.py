@@ -147,7 +147,8 @@ def test_march_parity(cuda, precision, case, monkeypatch):
     assert not any("float32 LU refinement" in s for s in result.trust_notes)
     # A thin section and the time difference amplify errors in the doublets.
     # Bound the absolute error of near-zero coefficients on a unit scale.
-    tol = 1e-12 if precision == "float64" else 1e-5
+    # The float64 residual refinement keeps float32 factors at the same level.
+    tol = 1e-12 if precision == "float64" else 1e-11
     errors = []
     for key in (*_COEFFS, "strip_cl", "mu_body", "sigma_body", "mu_wake", "cp", "wake_corners", "z", "z_dot"):
         expected = getattr(cpu, key)
@@ -244,12 +245,31 @@ def test_release_in_python_gust(cuda):
     _roundoff(result.CL, cpu.CL)
 
 
+def _high_base(monkeypatch):
+    """Give the steady reference a HIGH rating so that a cap can act."""
+    from ventorum.unsteady._panel import _Plan
+
+    steady = _Plan.steady
+
+    def high(self, *args, **kwargs):
+        base = steady(self, *args, **kwargs)
+        trust = base.totals.trust
+        trust.score, trust.rating = 0.95, "HIGH"
+        return base
+
+    monkeypatch.setattr(_Plan, "steady", high)
+
+
 @pytest.mark.parametrize("residual, rating", [(1e-6, "MODERATE"), (1.1e-3, "UNRELIABLE"), (np.nan, "UNRELIABLE")])
 def test_refinement_cap(cuda, monkeypatch, residual, rating):
-    from ventorum.core.trust import TRUST_RATING_ORDER
     from ventorum.gpu.panel_march_solve import PanelMarchSolve
 
     gpu.set_precision("float32")
+    _high_base(monkeypatch)
+    args = (_wing(n_span=4), vt.FlightCondition(V_inf=20, alpha=0.03), _settings())
+    clean = vt.time_response(*args, n_steps=2)
+    assert clean.trust.rating == "HIGH"
+    assert "float32_refinement" not in clean.trust.factors
     original = PanelMarchSolve.solve
 
     def miss(*args, **kwargs):
@@ -257,8 +277,9 @@ def test_refinement_cap(cuda, monkeypatch, residual, rating):
         return mu, r.new_tensor(residual)
 
     monkeypatch.setattr(PanelMarchSolve, "solve", miss)
-    r = vt.time_response(_wing(n_span=4), vt.FlightCondition(V_inf=20, alpha=0.03), _settings(), n_steps=2)
-    assert TRUST_RATING_ORDER.index(r.trust.rating) <= TRUST_RATING_ORDER.index(rating)
+    r = vt.time_response(*args, n_steps=2)
+    assert r.trust.rating == rating
+    assert r.trust.factors["float32_refinement"] > 0
     assert any("float32 LU refinement" in note for note in r.trust_notes)
     assert not any("float32 LU refinement" in note for note in r.base.totals.trust.warnings)
 
@@ -268,6 +289,7 @@ def test_indicial_trust_includes_mean(cuda, monkeypatch):
     from ventorum.gpu.panel_march import GPUPanelStepper
 
     gpu.set_precision("float32")
+    _high_base(monkeypatch)
     advance = GPUPanelStepper.advance
 
     def miss_mean(self, **kwargs):
@@ -279,6 +301,7 @@ def test_indicial_trust_includes_mean(cuda, monkeypatch):
     monkeypatch.setattr(GPUPanelStepper, "advance", miss_mean)
     result = vt.indicial_response(_wing(n_span=4), vt.FlightCondition(V_inf=20, alpha=0.03), _settings(), kind="alpha", s_end=1)
     assert result.trust.rating == "UNRELIABLE"
+    assert result.trust.factors["float32_refinement"] > 0
     assert any("float32 LU refinement" in s for s in result.trust_notes)
 
 
