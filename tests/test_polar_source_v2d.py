@@ -278,6 +278,7 @@ def test_failed_flap_sweep_uses_deflection_continuation(tmp_path, monkeypatch):
         calls.append((shape, angles, re, options))
         result = _fake_viscous_result(angles)
         result.converged[:] = False
+        result.reason = ["", "stagnation at the hinge", "", "budget"]
         return result
 
     def continuation(shape, angles, re, *, x_hinge, y_hinge, deflection_deg, **options):
@@ -304,10 +305,14 @@ def test_failed_flap_sweep_uses_deflection_continuation(tmp_path, monkeypatch):
     options = dict(flap=(0.7, 0.25, -8.0), height=0.4, tol=1e-5, ncrit=8.0,
                    xtr=(0.3, 0.6), chord_ref=2.4, moment_ref=(0.7, 0.2),
                    check_input=False, return_solve_mesh=True)
-    for _ in range(2):
+    for notes in (("direct flap sweep did not converge at alpha 1 deg: stagnation at the hinge",), ()):
         polar = source.polar(*args, **options)
         assert len(calls) == 2
         assert source.last_dropped == 2
+        # The polar states the retry. Only a solve gives the reason of the direct sweep.
+        assert polar.name.endswith("(2 of 4 alpha dropped); deflection continuation")
+        assert source.last_flap_continuation is True
+        assert source.last_notes == notes
         np.testing.assert_array_equal(polar.gap_mask, [True])
         expected = _fake_viscous_result([0.0, 3.0], height=0.4)
         np.testing.assert_array_equal(polar.alpha, np.radians(expected.alpha))
@@ -333,11 +338,52 @@ def test_flap_continuation_requires_a_failed_sweep_and_no_explicit_work_limit(mo
     monkeypatch.setattr(viscous, "solve_viscous_flapped", unexpected)
     source = Ventorum2DPolarSource(cache=False)
     flap = (0.75, 0.5, 10.0)
+    source.last_flap_continuation, source.last_notes = True, ("old",)
     for options in ({}, {"flap": (0.75, 0.5, 0.0)}, {"flap": flap, "work_budget": 1}):
         assert not source.polar("4412", 1e6, [0.0], **options).alpha.size
+        assert (source.last_flap_continuation, source.last_notes) == (False, ())
     assert not source.polar("4412", 1e6, [2.0], flap=flap).alpha.size
     partial = source.polar("4412", 1e6, [0.0, 1.0], flap=flap)
     np.testing.assert_array_equal(partial.alpha, np.radians([1.0]))
+    assert not partial.name.endswith("deflection continuation")
+    assert source.last_flap_continuation is False
+
+
+def test_old_empty_flap_polar_in_the_cache_does_not_prevent_the_retry(tmp_path, monkeypatch):
+    """An empty flap polar under the key without the continuation entry is not read back."""
+    import ventorum.aero.polar_source_v2d as module
+    from ventorum.core.datatypes import TabulatedAirfoil
+    from ventorum.panel2d import viscous
+
+    def failed(shape, angles, re, **options):
+        result = _fake_viscous_result(angles)
+        result.converged[:] = False
+        return result
+
+    retries = []
+
+    def continuation(shape, angles, re, **options):
+        retries.append(angles)
+        return _fake_viscous_result(angles)
+
+    monkeypatch.setattr(module, "solve_viscous", failed)
+    monkeypatch.setattr(viscous, "solve_viscous_flapped", continuation)
+    payloads = []
+    first = PolarCache(tmp_path / "first")
+    monkeypatch.setattr(first, "put", lambda payload, polar: payloads.append(dict(payload)))
+    args = ("4412", 1e6, [0.0, 2.0])
+    Ventorum2DPolarSource(cache=first).polar(*args, flap=(0.75, 0.5, 10.0))
+    assert len(retries) == 1 and payloads[0].pop("flap_continuation") is True
+
+    # The key of an older version holds an empty polar.
+    old = PolarCache(tmp_path / "old")
+    empty = np.array([])
+    old.put(payloads[0], TabulatedAirfoil(name="old empty", alpha=empty, Cl_data=empty, Cd_data=empty,
+                                          Cm_data=empty, Cl_circulation_data=empty))
+    assert old.get(payloads[0]) is not None
+    polar = Ventorum2DPolarSource(cache=old).polar(*args, flap=(0.75, 0.5, 10.0))
+    assert len(retries) == 2
+    np.testing.assert_array_equal(polar.alpha, np.radians([0.0, 2.0]))
 
 
 @pytest.mark.slow

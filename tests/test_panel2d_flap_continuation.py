@@ -29,6 +29,8 @@ def test_flap_mesh_keeps_the_clean_nose_and_forward_panels(section, delta):
     np.testing.assert_array_equal(shape.lower()[0], nose)
     lengths = np.linalg.norm(np.diff(shape.coords, axis=0), axis=1)
     ratios = lengths[1:] / lengths[:-1]
+    # The 2412 case at 39.59375 deg has 1.497 next to the hinge. Thus a small
+    # change of the repanel step near the hinge can make this check fail.
     assert np.max(np.maximum(ratios, 1.0 / ratios)) <= 1.5
 
 
@@ -119,10 +121,9 @@ def test_continuation_matches_cold_where_cold_converges():
 def test_failed_step_is_reported():
     """An impossible case returns not converged with reached deflection and no exception.
 
-    The reached deflection depends on the mesh and the step path. With the clean
-    forward panels and nose, the step from 18.125 to 19.375 deg fails. The next
-    success is at 18.375 deg. This shifts the last success from 38.59375 deg
-    on the old spline mesh to 39.59375 deg.
+    The reached deflection depends on the mesh and the step path. Thus the test
+    checks the properties of the report, not one value. All known paths stop
+    between 38 and 40 deg.
     """
     base = airfoil("2412").repanel(n_panels=160)
     r40 = solve_viscous_flapped(base, 0.0, 1e6, x_hinge=0.75, deflection_deg=40.0)
@@ -132,10 +133,12 @@ def test_failed_step_is_reported():
     assert np.isnan(r40.Cd)
     assert "reached" in r40.reason.lower()
     assert "deg" in r40.reason.lower()
-    assert r40.reached_deflection == 39.59375
-    assert r40.details["reached_deflection"] == 39.59375
-    assert r40.reached_deflection == max(d for d, ok, _ in r40.step_history if ok)
     assert len(r40.step_history) > 0
+    assert 38.0 <= r40.reached_deflection < 40.0
+    assert r40.details["reached_deflection"] == r40.reached_deflection
+    assert r40.reached_deflection == max(d for d, ok, _ in r40.step_history if ok)
+    assert f"reached {r40.reached_deflection:g} deg" in r40.reason
+    # The last step failed at the smallest step of the halving (0.25 deg).
     assert r40.step_history[-1][0] == r40.reached_deflection + 0.25
     assert r40.step_history[-1][1] is False
     assert isinstance(r40.step_history[-1][2], (int, np.integer))

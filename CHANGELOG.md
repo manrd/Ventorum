@@ -241,7 +241,9 @@ a minor version can change a public interface.
   once by deflection continuation from the clean section, with the same
   height, references, transition and limits. Before, a 10 deg flap on NACA
   4412 at zero angle could give an empty polar on the mesh that keeps the
-  clean nose.
+  clean nose. The polar name then ends with "; deflection continuation",
+  and the source keeps the first reason of the failed direct sweep in
+  `last_notes`.
 - VLM in sideslip: when the tip rays of a free-stream wake fold back over the
   planform (faired, strongly tapered tips; geometry of Miranda, Elliot and
   Baker, NASA CR-2865), the result has a trust note and its rating is at most
