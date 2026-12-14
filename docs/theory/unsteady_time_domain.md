@@ -401,10 +401,12 @@ spanwise transport of separated flow. The vortex changes the shed
 circulation through the strip solve. It has no separate wake grid.
 
 The trust notes warn when the peak local Mach number of the march is
-above 0.3, because the constants are for low Mach numbers. They also
+above 0.3, because the constants are for low Mach numbers. This
+warning also applies the compressibility penalty of the steady
+local-Mach envelope rule to the trust score. The trust notes also
 warn when $\alpha_{\rm ss}$ is more than 1 deg above the static lift
-peak of the supplied polar, because the onset can then be late. These
-warnings do not change the trust score.
+peak of the supplied polar, because the onset can then be late. This
+warning does not change the trust score.
 
 Known limits. A comparison of the model with published NACA 0012
 oscillating-airfoil data gave these qualitative results. Use them

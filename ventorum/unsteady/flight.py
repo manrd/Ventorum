@@ -598,7 +598,7 @@ def _build_free_flight_result(
             base_totals=base.totals,
             lattice=lattice,
         )
-        _add_viscous_notes(trust, trust_notes, resp.viscous_notes, base.totals)
+        _add_viscous_notes(trust, trust_notes, resp.viscous_notes, base.totals, resp.peak_local_mach)
 
     wake_note = _initial_wake_note(resp.initial_wake, resp.n_initial_wake, resp.initial_wake_length)
     if wake_note not in trust_notes:

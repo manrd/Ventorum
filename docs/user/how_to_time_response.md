@@ -249,8 +249,9 @@ The defaults use NACA 0012 data and empirical vortex constants. Set
 `alpha_ss` and `alpha_ds0` in rad from the section zero-lift angle.
 Set `t_alpha`, `t_v`, `t_vl` and `t_r` in local semichord travel times.
 A warning tells you when `alpha_ss` is more than 1 deg above the static
-lift peak of your polar. Use below Mach 0.3. A warning tells you when
-the peak local Mach number is above 0.3. Check the number of strips
+lift peak of your polar. Use below Mach 0.3. When the peak local Mach
+number is above 0.3, a warning tells you and the trust score gets the
+compressibility penalty. Check the number of strips
 with a vortex and the calibration warning. In ground effect, supply a
 `PolarTable` with `h_over_c` and `Cl_circulation`. The time constants
 still come from free air.

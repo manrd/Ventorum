@@ -36,6 +36,9 @@ from ventorum.viscous.alpha_correction import (
 #: Start of the warning for a strip solve that did not converge. The
 #: result builders apply the numerical trust penalty when they find it.
 NOT_CONVERGED_NOTE = "The strip Newton solve did not converge."
+#: Start of the warning for the low-Mach stall model above Mach 0.3. The
+#: result builders apply the compressibility penalty when they find it.
+LOCAL_MACH_NOTE = "The peak local Mach number"
 
 
 @dataclass(frozen=True, slots=True)
@@ -562,7 +565,7 @@ class _StripCoupling:
                              "The section constants are uncalibrated for this case.")
                 notes.append(f"At most {int(vortices[0])} strips had a leading-edge vortex at one step.")
                 if mach > MACH_LIMIT_INCOMPRESSIBLE:
-                    notes.append(f"The peak local Mach number {mach:.3g} is above {MACH_LIMIT_INCOMPRESSIBLE}. "
+                    notes.append(f"{LOCAL_MACH_NOTE} {mach:.3g} is above {MACH_LIMIT_INCOMPRESSIBLE}. "
                                  "The Sheng-Galbraith-Coton constants are for low Mach numbers only.")
             else:
                 notes.append(f"Goman-Khrabrov peak dynamic overshoot in section Cl is {peak:.6g}. "

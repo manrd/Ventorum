@@ -408,3 +408,40 @@ def test_late_onset_and_mach_warnings():
         coupling = SimpleNamespace(diagnostics=np.zeros((2, 6)), notes=[], model=model, mach=mach)
         notes = _StripCoupling.report(coupling, 1, False, False)
         assert any("local Mach" in n for n in notes) == expected
+
+
+def test_local_mach_note_lowers_trust_above_limit(monkeypatch):
+    """Apply the steady local-Mach penalty [-] at Mach 0.31 and not at 0.29."""
+    from ventorum.core.trust import _compressibility_penalty
+    from ventorum.unsteady import dynamic_stall
+    from ventorum.unsteady.response import _add_viscous_notes
+
+    model = ShengGalbraithCoton()
+    for mach, lowered in ((0.29, False), (0.31, True)):
+        coupling = SimpleNamespace(diagnostics=np.zeros((2, 6)), notes=[], model=model, mach=mach)
+        notes = _StripCoupling.report(coupling, 1, False, False)
+        trust = vt.TrustScore(score=0.9, rating="HIGH", factors={"numerical": 0.0}, warnings=[])
+        _add_viscous_notes(trust, [], notes, None, mach)
+        if lowered:
+            penalty = _compressibility_penalty(mach)
+            assert penalty > 0
+            assert trust.factors["compressibility"] == penalty
+            assert trust.score == pytest.approx(1.0 - penalty, abs=1e-15)
+            assert trust.score < 0.9
+        else:
+            assert "compressibility" not in trust.factors
+            assert trust.score == 0.9
+
+    # The march passes its own peak local Mach number. At 20 m/s it is far
+    # below 0.3, so a forced note gives no penalty.
+    options = dict(n_steps=2, polars=_polar(), initial_wake="steady", dynamic_stall=model)
+    reference = vt.time_response(*_case(), **options)
+    report = dynamic_stall._StripCoupling.report
+
+    def forced(self, last, ground, gpu):
+        return [*report(self, last, ground, gpu), f"{dynamic_stall.LOCAL_MACH_NOTE} 0.31 is above 0.3."]
+
+    monkeypatch.setattr(dynamic_stall._StripCoupling, "report", forced)
+    result = vt.time_response(*_case(), **options)
+    assert result.peak_local_mach < 0.3
+    assert result.trust.score == reference.trust.score
