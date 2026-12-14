@@ -307,11 +307,23 @@ def test_panel_estimate_covers_counted_work(panel_work, height, flap, baseline):
 
 @pytest.fixture
 def pressure_work(monkeypatch, panel_work):
-    """Count the sensitivity columns, Newton systems and every trial of the line search."""
+    """Count the sensitivity columns, Newton systems, SVDs, gradients and every line-search trial."""
     counts = panel_work
-    counts.update(newton=0.0, edge=0.0)
+    counts.update(newton=0.0, svd=0.0, edge=0.0, gradient=0.0)
     fits = []
     newton = pressure._newton_pressure
+    singular = pressure._numerically_singular
+    gradient = pressure.surface_gradient
+
+    def counted_singular(jac):
+        # Golub-Reinsch singular values of a square matrix: 8 n^3 / 3 flops.
+        counts["svd"] += 8 * len(jac) ** 3 / 3 / tools._RING_PAIR_FLOPS
+        return singular(jac)
+
+    def counted_gradient(operator, mu):
+        columns = 1 if np.ndim(mu) == 1 else np.shape(mu)[1]
+        counts["gradient"] += 2 * operator.nnz * columns / tools._RING_PAIR_FLOPS
+        return gradient(operator, mu)
 
     def counted_newton(mu, z, evaluate, g_z, up, lo, speed, limit, tol, edge, rate_z=None):
         # A trial updates the doublets. A march also updates the three
@@ -328,17 +340,21 @@ def pressure_work(monkeypatch, panel_work):
         # Two velocity dot products per entry, plus the unsteady rate difference.
         jac = 2 * s * s * g_z.shape[1] * 2 + (2 * s * s if rate_z is not None else 0)
         counts["newton"] += result.n_iters * (tools._lu_work(s) + (2 * s**2 + jac) / tools._RING_PAIR_FLOPS)
+        # A least-squares step costs at most a full SVD: 21 n^3 flops.
+        counts["svd"] += result.lstsq_steps * 21 * s**3 / tools._RING_PAIR_FLOPS
         if rate_z is not None:
             fits.append(result.n_iters)
         return result
 
     monkeypatch.setattr(pressure, "_newton_pressure", counted_newton)
+    monkeypatch.setattr(pressure, "_numerically_singular", counted_singular)
+    monkeypatch.setattr(pressure, "surface_gradient", counted_gradient)
     return counts, fits
 
 
 @pytest.mark.parametrize("case", ["free", "ground", "flap", "flight", "trim", "indicial"])
-def test_pressure_work_covers_newton_and_edge_updates(pressure_work, case):
-    """Check the budget against real solves on the full mesh."""
+def test_pressure_work_covers_newton_and_edge_updates(monkeypatch, pressure_work, case):
+    """Check the budget and each pressure part against real solves on the full mesh."""
     counts, fits = pressure_work
     flap = case in ("flap", "flight", "trim")
     ac = build_aircraft_from_spec(wing=FLAPPED if flap else WING)
@@ -347,10 +363,6 @@ def test_pressure_work_covers_newton_and_edge_updates(pressure_work, case):
                              panel_cache=False, panel_kutta="pressure")
     if case == "indicial":
         options = dict(kind="alpha", s_end=1.0)
-        estimate = vt.indicial_response(ac, fc, sett, estimate_only=True, **options)
-        assert estimate > 244276
-        result = vt.indicial_response(ac, fc, sett, **options)
-        assert len(fits) == 2 * len(result.time)
     else:
         options = dict(n_steps=2, initial_wake="impulsive" if case == "free" else "steady")
         if flap:
@@ -360,30 +372,58 @@ def test_pressure_work_covers_newton_and_edge_updates(pressure_work, case):
             if case == "trim":
                 options["gust"] = vt.one_minus_cosine(0.5, 2.0, "vertical")
             size = tools._panel_march_size(ac, sett, fc, ("flap",), 1.0)
-            estimate = iterations * tools._panel_march_work(
-                size, ground=True, moving=True, steady=True, n_steps=2, t_end_s=None, dt_s=None,
-                n_marches=1, coupled=True, panel_kutta=sett.panel_kutta,
-            )
-            result = vt.free_flight(ac, fc, sett, mass=250.0, inertia=np.diag([50.0, 75.0, 100.0]),
-                                    dofs=("z",), max_subiterations=iterations, **options)
-            assert len(fits) > len(result.time)
-            if case == "trim":
-                # Both the trim probe and step zero solve an initial sheet.
-                assert len(fits) == len(result.time) + 3
         else:
             options["motion"] = {"pitch": lambda t: 0.1 * t}
-            estimate = vt.time_response(ac, fc, sett, estimate_only=True, **options)
-            assert estimate == tools._time_march_work(
-                ac, sett, fc, n_steps=2, dt_s=None, t_end_s=None, initial_wake=options["initial_wake"],
-                controls=("flap",) if flap else (),
+
+    def estimate_of(kutta):
+        s = sett.clone()
+        s.panel_kutta = kutta
+        if case == "indicial":
+            return vt.indicial_response(ac, fc, s, estimate_only=True, **options)
+        if case in ("flight", "trim"):
+            return iterations * tools._panel_march_work(
+                size, ground=True, moving=True, steady=True, n_steps=2, t_end_s=None, dt_s=None,
+                n_marches=1, coupled=True, panel_kutta=kutta,
             )
-            assert sum(counts.values()) == 0
-            result = vt.time_response(ac, fc, sett, **options)
-            assert len(fits) == len(result.time) + int(options["initial_wake"] == "steady")
-    print("Pressure work", case, "iterations", fits, counts, "estimate", estimate)
+        return vt.time_response(ac, fc, s, estimate_only=True, **options)
+
+    estimate = estimate_of("pressure")
+    if case == "indicial":
+        assert estimate > 244276
+        result = vt.indicial_response(ac, fc, sett, **options)
+        assert len(fits) == 2 * len(result.time)
+    elif case in ("flight", "trim"):
+        result = vt.free_flight(ac, fc, sett, mass=250.0, inertia=np.diag([50.0, 75.0, 100.0]),
+                                dofs=("z",), max_subiterations=iterations, **options)
+        assert len(fits) > len(result.time)
+        if case == "trim":
+            # Both the trim probe and step zero solve an initial sheet.
+            assert len(fits) == len(result.time) + 3
+    else:
+        assert estimate == tools._time_march_work(
+            ac, sett, fc, n_steps=2, dt_s=None, t_end_s=None, initial_wake=options["initial_wake"],
+            controls=("flap",) if flap else (),
+        )
+        assert sum(counts.values()) == 0
+        result = vt.time_response(ac, fc, sett, **options)
+        assert len(fits) == len(result.time) + int(options["initial_wake"] == "steady")
+    counted = dict(counts)
+    print("Pressure work", case, "iterations", fits, counted, "estimate", estimate)
     assert sum(fits) > 0
-    assert all(value > 0 for value in counts.values())
-    assert sum(counts.values()) <= estimate
+    assert all(value > 0 for value in counted.values())
+    assert sum(counted.values()) <= estimate
+
+    # The Morino slack is much larger than the pressure work of these
+    # cases. Check each pressure part alone against its own count, so
+    # that a missing part fails.
+    morino = estimate_of("morino")
+    parts = tools._panel_pressure_work
+    for name in ("newton", "svd", "sensitivity", "edge", "gradient"):
+        with monkeypatch.context() as patch:
+            patch.setattr(tools, "_panel_pressure_work", lambda n, s, name=name: {name: parts(n, s)[name]})
+            reserved = estimate_of("pressure") - morino
+        # Each rounded estimate can lose one unit.
+        assert counted[name] <= reserved + 1, (name, counted[name], reserved)
 
 
 def test_newton_limit_applies_to_step_zero_sheet_and_both_histories(monkeypatch):
