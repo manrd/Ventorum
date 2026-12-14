@@ -32,15 +32,16 @@ quarter chord. Taper can give it sweep even with a straight leading edge.
 
 ### Choose the section point
 
-`LLTSettings` extends `SolverSettings`. Set the solver and the section
-point separately. The lifting lines use the same rule on the CPU and GPU,
+`LLTSettings` extends `SolverSettings`. Import it as `vt.LLTSettings`
+or from `ventorum.solvers.linear`. Set the solver and the section
+point separately. The agent and MCP tools take the same rule as
+`settings.section_point`. The lifting lines use the same rule on the CPU and GPU,
 in batches, in the viscous coupling and for gradients.
 
 ```python
 import ventorum as vt
-from ventorum.solvers.linear import LLTSettings
 
-settings = LLTSettings(solver_type="linear", section_point="weissinger")
+settings = vt.LLTSettings(solver_type="linear", section_point="weissinger")
 result = vt.analyze(wing, alpha_deg=4.0, settings=settings)
 ```
 

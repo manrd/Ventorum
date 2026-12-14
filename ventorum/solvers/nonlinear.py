@@ -13,8 +13,13 @@ The system is solved by Newton's method with a backtracking line search,
 starting from the linear solution. Convergence is tested on the error of
 the section lift coefficient (``SolverSettings.tolerance``).
 
-The automatic rule uses the three-quarter-chord point of J. Weissinger
-(1947) on swept surfaces. See ``ventorum.solvers.linear.LLTSettings``.
+By default (``section_point="weissinger"``) the section equations use
+the three-quarter-chord point of J. Weissinger (1947) on every surface.
+``LLTSettings.section_point="quarter_chord"`` keeps the classical
+quarter-chord line. ``"auto"`` uses Weissinger points only on surfaces
+with more than 1 deg of quarter-chord sweep. See
+``ventorum.solvers.linear.LLTSettings``.
+
 The polar already includes the two-dimensional bound vortex. Remove
 its velocity before the polar lookup (O. Cayon, M. Gaunaa and R. Schmehl
 2023, eq. 3). The forces still act on the quarter chord.

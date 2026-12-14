@@ -91,6 +91,51 @@ def test_settings_schema_exposes_report_condition():
         parse_settings({"report_condition": "true"})
 
 
+def test_section_point_parity():
+    """Pass the lifting-line section rule through the agent and MCP tools to the Python solver."""
+    import ventorum as vt
+    from ventorum.agent.schemas import parse_settings
+    from ventorum.agent.tools import InputError
+
+    prop = SETTINGS_PROPS["section_point"]
+    assert prop["enum"] == ["weissinger", "quarter_chord", "auto"] and prop["default"] == "weissinger"
+    assert isinstance(parse_settings({"solver": "linear", "section_point": "auto"}), vt.LLTSettings)
+    for bad in ({"section_point": "auto"}, {"solver": "vlm", "section_point": "auto"},
+                {"solver": "fourier", "section_point": "auto"},
+                {"solver": "linear", "section_point": "auto", "fixed_control_points": True},
+                {"solver": "linear", "section_point": "mid_chord"}):
+        with pytest.raises(InputError, match="section_point"):
+            parse_settings(bad)
+    march = next(t for t in AGENT_TOOL_DEFINITIONS if t["name"] == "ventorum_time_response")["parameters"]
+    assert "section_point" not in march["properties"]["settings"]["properties"]
+
+    listed = _rpc(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))["result"]["tools"]
+    tool = next(t for t in listed if t["name"] == "ventorum_wing_analysis")
+    assert "section_point" in tool["inputSchema"]["properties"]["settings"]["properties"]
+    wing = vt.LiftingSurface(semi_span=5.0, sections=[vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)])
+    for solver in ("linear", "nonlinear"):
+        cl = {}
+        for point in (None, "weissinger", "quarter_chord", "auto"):
+            settings = {"solver": solver, "n_panels": 8, **({} if point is None else {"section_point": point})}
+            call = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {"name": "ventorum_wing_analysis",
+                               "arguments": {"wing": RECT, "flight_condition": {"alpha_deg": 4.0},
+                                             "settings": settings}}}
+            out = json.loads(_rpc(json.dumps(call))["result"]["content"][0]["text"])
+            assert out["status"] == "success", out
+            assert out["settings_used"]["section_point"] == (point or "weissinger")
+            cl[point] = out["metrics"]["CL"]
+            if solver == "linear" and point is not None:
+                ref = vt.analyze(wing, alpha_deg=4.0, settings=vt.LLTSettings(
+                    solver_type="linear", n_panels=8, section_point=point)).totals.CL
+                assert cl[point] == pytest.approx(ref, abs=1e-6)
+        assert cl[None] == cl["weissinger"]
+        # The straight wing keeps quarter-chord points with the automatic rule.
+        assert cl["auto"] == cl["quarter_chord"] != cl["weissinger"]
+    vlm = wing_analysis(RECT, {"alpha_deg": 4.0}, FAST)
+    assert "section_point" not in vlm["settings_used"]
+
+
 def test_wing_analysis_reports_the_condition_number():
     """Verify that report_condition gives the condition estimate in the metrics; the default gives none."""
     from ventorum import gpu

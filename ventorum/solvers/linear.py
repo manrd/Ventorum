@@ -8,16 +8,24 @@ The Kutta-Joukowski force is set equal to the section lift
 
     [2 |u x dl_i| / (a0_i dA_i)] G_i - sum_j (v_ij . n_i) G_j = V (u . n_i - alpha_L0_i)
 
-For straight (unswept) lifting lines this is the Lanchester–Prandtl lifting-line theory
-for arbitrary planform, twist, camber, dihedral and several surfaces. With
-cosine spacing and control points at the mid parameter it gives ``e = 1``
-for the elliptic wing with 10 to 20 panels per semi-span.
+The option ``LLTSettings.section_point`` selects where the solver
+evaluates the induced velocity for the section equation:
 
-With ``section_point="auto"``, above ``ventorum.core.trust.LLT_MESH_SWEEP_DEG`` of quarter-chord sweep
-on any segment, the surface uses J. Weissinger's three-quarter-chord
-points (NACA TM 1120, 1947). Subtract the two-dimensional self velocity
-there (O. Cayon, M. Gaunaa and R. Schmehl 2023, eq. 3). Evaluate forces
-on the original bound vortices.
+* ``"weissinger"`` (the default, also for a plain ``SolverSettings``):
+  the three-quarter-chord points of J. Weissinger (NACA TM 1120, 1947)
+  on every surface. Subtract the two-dimensional self velocity there
+  (O. Cayon, M. Gaunaa and R. Schmehl 2023, eq. 3). Evaluate forces on
+  the original bound vortices. The result converges with the strip count
+  on straight and swept wings.
+* ``"quarter_chord"``: the classical points on the bound vortex. For
+  straight (unswept) lifting lines this is the Lanchester–Prandtl
+  lifting-line theory for arbitrary planform, twist, camber, dihedral and
+  several surfaces. With cosine spacing and control points at the mid
+  parameter it gives ``e = 1`` for the elliptic wing with 10 to 20 panels
+  per semi-span. On a swept line the result drifts with the strip count.
+* ``"auto"``: Weissinger points on each surface with more than
+  ``ventorum.core.trust.LLT_MESH_SWEEP_DEG`` of quarter-chord sweep on
+  any segment, quarter-chord points on the other surfaces.
 
 Reference: W. F. Phillips and D. O. Snyder, "Modern adaptation of Prandtl's
 classic lifting-line theory", Journal of Aircraft 37(4), 2000, pp. 662-670.

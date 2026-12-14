@@ -88,6 +88,44 @@ def test_section_point_settings():
     settings.section_point = "mid_chord"
     with pytest.raises(ValueError, match="section_point"):
         vt.analyze(_rect(0.0), settings=settings)
+    assert vt.LLTSettings is LLTSettings
+
+
+@pytest.mark.parametrize("solver", ["linear", "nonlinear"])
+def test_plain_settings_use_weissinger_points(solver):
+    """Plain SolverSettings and the analyze shorthand use Weissinger points on a straight wing."""
+    wing = _rect(0.0, 6.0)
+    condition = vt.FlightCondition(V_inf=30.0, alpha=np.radians(3.0))
+    plain = vt.analyze(wing, condition, vt.SolverSettings(solver_type=solver, n_panels=16))
+    shorthand = vt.analyze(wing, alpha_deg=3.0, V_inf=30.0, solver=solver, n_panels=16)
+    rules = {point: vt.analyze(wing, condition, LLTSettings(solver_type=solver, n_panels=16, section_point=point))
+             for point in ("weissinger", "quarter_chord")}
+    assert np.all(trust_module._llt_weissinger_mask(plain.details["lattice"]))
+    for result in (plain, shorthand):
+        np.testing.assert_array_equal(result.spanwise[0].gamma, rules["weissinger"].spanwise[0].gamma)
+        assert result.totals.CL == rules["weissinger"].totals.CL
+        assert result.totals.trust.factors == rules["weissinger"].totals.trust.factors
+    assert abs(plain.totals.CL - rules["quarter_chord"].totals.CL) > 1e-3 * abs(plain.totals.CL)
+
+
+@pytest.mark.parametrize("solver", ["linear", "nonlinear"])
+def test_lattice_without_section_rule(solver):
+    """A lattice built without a recorded rule uses the default Weissinger points."""
+    aircraft = _no_sweep_cases()["swept_tail"]
+    aircraft.compute_reference_values()
+    settings = vt.SolverSettings(solver_type=solver, n_panels=12)
+    lattice = build_lattice(aircraft, settings, collocation="llt")
+    assert "llt_section_point" not in lattice.geom_cache
+    # The tail is swept and the wing is straight: "auto" would differ.
+    assert np.all(trust_module._llt_weissinger_mask(lattice))
+    cond = vt.FlightCondition(V_inf=30.0, alpha=np.radians(3.0))
+    refs = aircraft.S_ref, aircraft.b_ref, aircraft.c_ref
+    method = make_solver(solver)
+    bare = method.solve_lattice(lattice, cond, settings, *refs)
+    rules = {point: method.solve(aircraft, cond, LLTSettings(solver_type=solver, n_panels=12, section_point=point))
+             for point in ("weissinger", "auto")}
+    np.testing.assert_allclose(bare.details["gamma"], rules["weissinger"].details["gamma"], rtol=1e-12, atol=1e-14)
+    assert np.max(np.abs(bare.details["gamma"] - rules["auto"].details["gamma"])) > 1e-6
 
 
 @pytest.mark.parametrize("path", PATHS)

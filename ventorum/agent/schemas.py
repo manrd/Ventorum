@@ -399,6 +399,15 @@ SETTINGS_PROPS: dict[str, dict[str, Any]] = {
                              "description": "Use a strip incidence correction for the section lift slope "
                                             "in multi-row VLM. Keep the control points at three quarters "
                                             "of each panel. Ground images can make this model singular."},
+    "section_point": {"type": "string", "enum": ["weissinger", "quarter_chord", "auto"],
+                      "default": "weissinger",
+                      "description": "Section point of the numerical lifting lines. Give it only with "
+                                     "solver 'linear' or 'nonlinear'. 'weissinger' (default) uses the "
+                                     "three-quarter chord on every surface. 'quarter_chord' uses the "
+                                     "classical Phillips and Snyder line, which drifts with the strip "
+                                     "count on a swept wing. 'auto' uses Weissinger points only on a "
+                                     "surface with more than 1 deg of quarter-chord sweep; the result can "
+                                     "step at 1 deg."},
     "report_condition": {"type": "boolean", "default": False,
                          "description": "Estimate the 1-norm condition number of the system matrix (LAPACK "
                                         "estimate, a lower bound within about 3x). Default false. Only the "
@@ -1123,7 +1132,21 @@ def parse_spacing(value: Any, where: str = "settings") -> str:
 def parse_settings(spec: Any, where: str = "settings") -> SolverSettings:
     """Parse a strict settings object into :class:`SolverSettings`."""
     d = check_keys({} if spec is None else spec, SETTINGS_PROPS, where)
-    if "fixed_control_points" in d:
+    if "section_point" in d:
+        from ventorum.solvers.linear import LLTSettings
+
+        # The rule applies only to the numerical lifting lines. Refuse it
+        # for other solvers instead of ignoring it.
+        solver = d.get("solver")
+        if solver not in ("linear", "nonlinear"):
+            raise InputError(f"'{where}.section_point' applies only to solver 'linear' or 'nonlinear'. "
+                             f"Set '{where}.solver' to one of them, or omit section_point.")
+        if "fixed_control_points" in d:
+            raise InputError(f"'{where}.fixed_control_points' applies only to the vortex lattice. "
+                             f"Do not give it with '{where}.section_point'.")
+        s = LLTSettings(section_point=string(d["section_point"], f"{where}.section_point",
+                                             SETTINGS_PROPS["section_point"]["enum"]))
+    elif "fixed_control_points" in d:
         from ventorum.solvers.vlm_settings import VLMSettings
 
         s = VLMSettings(fixed_control_points=boolean(d["fixed_control_points"], f"{where}.fixed_control_points"))
@@ -1298,7 +1321,7 @@ _PANEL_MARCH_PROPS = {
     "panel_wake_length_m": _num("Length of the steady panel wake [m].", exclusiveMinimum=0),
 }
 _MARCH_SETTINGS_SCHEMA = _obj({
-    **SETTINGS_PROPS,
+    **{key: prop for key, prop in SETTINGS_PROPS.items() if key != "section_point"},
     **_PANEL_MARCH_PROPS,
     "solver": {"type": "string", "enum": ["auto", "vlm", "panel3d"],
                "description": "Use 'vlm' (default with 'auto') or 'panel3d' (CPU, float64)."},

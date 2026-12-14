@@ -7,10 +7,14 @@ the section equations of W. F. Phillips and D. O. Snyder (2000). Each strip
 carries one [horseshoe](vortex_kernels.md) with its bound vortex on the
 quarter chord. The linear solver uses a linear section lift curve. The
 nonlinear solver reads a polar and solves the equations with Newton's
-method. With the automatic rule, straight surfaces retain the
-Lanchester–Prandtl lifting-line theory. Surfaces above the sweep threshold
-use the section points of J. Weissinger (1947) and the velocity
-correction of O. Cayon, M. Gaunaa and R. Schmehl (2023).
+method. By default (`section_point="weissinger"`), every surface uses
+the section points of J. Weissinger (1947) and the velocity correction of
+O. Cayon, M. Gaunaa and R. Schmehl (2023). The option
+`section_point="quarter_chord"` keeps the classical points on the bound
+vortex: on straight surfaces this is the Lanchester–Prandtl lifting-line
+theory. The option `section_point="auto"` uses Weissinger points only on
+surfaces above the sweep threshold. See
+[Choose the section point](../user/solvers.md#choose-the-section-point).
 
 ## Equations
 
