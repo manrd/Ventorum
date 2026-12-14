@@ -69,6 +69,9 @@ from ventorum.core.datatypes import (
 
 LIFTING_LINE_SOLVERS = ("linear", "linear_llt", "llt", "nonlinear", "fourier")
 
+# Ignore round-off in the direction of a straight quarter chord [deg].
+_LLT_ANGLE_TOL_DEG = math.degrees(1e-12)
+
 # ISA constants for the speed of sound from the air density.
 _ISA_T0 = 288.15                 # Sea-level temperature [K]
 _ISA_RHO_TROPOPAUSE = 0.36392    # Density at 11 000 m [kg/m^3]
@@ -1240,9 +1243,8 @@ def panel3d_mesh_checks(
 #: Mesh-convergence notes and warnings.
 #:
 #: The notes and the warnings below state convergence limits that a mesh
-#: study of the solvers measured. They do not change the score: they go to
-#: the trust warnings with no penalty (see the "Envelope" sections of the
-#: theory manual for the measured values).
+#: study of the solvers measured. The lifting-line mesh limit also caps
+#: the rating. See the "Envelope" sections of the theory manual.
 #:
 #: Fold angle [deg] at a joined edge between two surfaces (away from the
 #: symmetry plane) or between neighbouring strips of one surface, above
@@ -1445,6 +1447,21 @@ def surface_dihedral_break_deg(surface: LiftingSurface) -> float:
     return float(np.max(np.degrees(np.abs(np.arctan2(cross, dot)))))
 
 
+_LLT_MESH_LIMIT = (
+    "Lift and induced drag can drift as you add strips. In a swept-wing test from 18 to 144 strips, "
+    "CL fell by about 32 %. CDi/CL^2 exceeded the vortex-lattice value by about 74 to 208 %. "
+    "These errors apply to that test only. The rating is at most LOW. "
+    "Use the vortex-lattice solver (solver='vlm')."
+)
+_LLT_KINK_NOTE = "Lifting-line mesh with a kink on the quarter-chord line. " + _LLT_MESH_LIMIT
+_LLT_SWEEP_NOTE = "Lifting-line mesh with sweep on the quarter-chord line. " + _LLT_MESH_LIMIT
+
+
+def _llt_kink_notes(folds: dict[str, float]) -> list[str]:
+    """Return the mesh limit for a dihedral fold [deg] above round-off."""
+    return [_LLT_KINK_NOTE] if max(folds.values()) > _LLT_ANGLE_TOL_DEG else []
+
+
 def lattice_convergence_notes(
     lattice: VortexLattice | None,
     lifting_line: bool,
@@ -1453,7 +1470,7 @@ def lattice_convergence_notes(
     """Return the mesh-convergence notes and warnings of a lattice geometry.
 
     The notes are measured limits of the vortex lattice and of the
-    numerical lifting line. They do not change the score.
+    numerical lifting line. The lifting-line kink note limits the rating.
 
     * Vortex lattice, a joined junction with a fold above
       ``WINGLET_KINK_NOTE_DEG`` (a winglet): the junction legs make the
@@ -1462,6 +1479,8 @@ def lattice_convergence_notes(
     * Both solvers, a root fold above ``DIHEDRAL_BREAK_NOTE_DEG`` (a flat
       wing with root dihedral): the near-field CL drifts by a constant step
       per doubling of the spanwise panels.
+    * Lifting line, a fold above round-off at a root, junction or
+      interior edge: the mesh convergence limit.
     * Lifting line, a junction or an interior fold above
       ``WINGLET_KINK_NOTE_DEG``: a warning that the method is not verified
       at a winglet kink.
@@ -1508,6 +1527,7 @@ def lattice_convergence_notes(
             "converged."
         )
     if lifting_line:
+        notes.extend(_llt_kink_notes(folds))
         kink = max(folds["junction"], folds["interior"])
         if kink > WINGLET_KINK_NOTE_DEG:
             warns.append(
@@ -3352,8 +3372,19 @@ def _evaluate_aerodynamic_trust_case(
 
     # 6. Numerical health -------------------------------------------------------------------
     num_pen = 0.0
-    if not converged:
+    # Apply the convergence penalty once. A small equation residual
+    # cannot establish convergence with the number of strips.
+    mesh_limit = None
+    if is_llt and solver != "fourier":
+        if notes and _LLT_KINK_NOTE in notes:
+            mesh_limit = _LLT_KINK_NOTE
+        elif sweep_deg > _LLT_ANGLE_TOL_DEG:
+            mesh_limit = _LLT_SWEEP_NOTE
+    if mesh_limit is not None or not converged:
         num_pen += 0.55
+    if mesh_limit is not None:
+        warnings.append(mesh_limit)
+    if not converged:
         warnings.append("Solver did not converge to the specified tolerance.")
         recommendations.append("Increase max_iterations, or check for post-stall conditions.")
     if n_panels < 8:

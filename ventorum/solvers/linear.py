@@ -13,9 +13,10 @@ for arbitrary planform, twist, camber, dihedral and several surfaces. With
 cosine spacing and control points at the mid parameter it gives ``e = 1``
 for the elliptic wing with 10 to 20 panels per semi-span.
 
-Limitation: with sweep the method is not grid convergent (the lift falls as
-panels are added, because of the kink of the lifting line at the root).
-Use the vortex-lattice solver for swept wings.
+With sweep or a kink of the quarter-chord line, the solution can change
+as the strip count increases. A finite circulation does not establish
+mesh convergence. The trust rating is at most LOW. Use the vortex-lattice
+solver for these wings.
 
 Reference: W. F. Phillips and D. O. Snyder, "Modern adaptation of Prandtl's
 classic lifting-line theory", Journal of Aircraft 37(4), 2000, pp. 662-670.
@@ -28,6 +29,7 @@ import numpy as np
 from ventorum.aero.system import GroundPlane
 from ventorum.core.datatypes import FlightCondition, SolverSettings
 from ventorum.core.errors import ValidityError
+from ventorum.core.trust import _llt_kink_notes, lattice_fold_angles
 from ventorum.geometry.lattice import VortexLattice
 from ventorum.solvers.core import SolveInfo, solve_llt_linear, solve_llt_linear_batch
 from ventorum.solvers.lattice_base import LatticeSolver
@@ -38,6 +40,20 @@ class LinearLLTSolver(LatticeSolver):
 
     collocation = "llt"
     name = "linear"
+
+    def _case_setup(
+        self,
+        lattice: VortexLattice,
+        condition: FlightCondition,
+        settings: SolverSettings,
+        c_ref: float,
+        ground: GroundPlane | None,
+        ref_point: np.ndarray | None,
+    ) -> tuple[GroundPlane | None, float | None, list[str], np.ndarray]:
+        """Include the kink note for the viscous coupling, which builds its own results."""
+        ground, h_min, notes, wd = super()._case_setup(lattice, condition, settings, c_ref, ground, ref_point)
+        notes.extend(_llt_kink_notes(lattice_fold_angles(lattice)))
+        return ground, h_min, notes, wd
 
     def solve_circulation(
         self,

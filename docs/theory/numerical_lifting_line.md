@@ -58,6 +58,54 @@ The solve converges when $\max_i |R_i| / (V_\infty^2 dA_i)$, the largest error i
 
 The control point is on the bound vortex (the quarter chord), at the mid parameter of the spanwise spacing (see [Vortex-lattice method](vortex_lattice.md)). It is not at the three-quarter chord. The section polar already contains the two-dimensional effect of the bound vortex of its own section. A three-quarter-chord point would add that effect a second time. On its own bound vortex, the self-induced velocity of the straight bound segment is zero, so only the trailing legs and the other strips contribute.
 
+### Why the strip count matters on a swept wing
+
+Each row of the equations above uses the same set of horseshoes. On a swept
+wing the trailing legs can leave the bound vortex at an oblique angle. At a
+break in the quarter-chord line the tangent changes abruptly. Near these
+points, the induced velocity on the line can depend on the strip width.
+Newton iteration reduces the residual on one mesh. It cannot remove this
+dependence.
+
+[J. T. Reid (2020)](https://digitalcommons.usu.edu/etd/7842/) and
+J. T. Reid and D. F. Hunsaker
+([2020](https://doi.org/10.2514/6.2020-1287), [2021](https://doi.org/10.2514/1.C035994))
+give two local conditions for mesh convergence. The effective line has
+zero curvature at the control point. The first part of each trailing leg
+leaves the effective line at a right angle.
+
+C. D. Goates and D. F. Hunsaker
+([2021, equation 7](https://doi.org/10.2514/6.2021-0118),
+[2023](https://doi.org/10.2514/1.C036748)) construct a different line
+for each receiving point $i$. Let $s$ be the span fraction, $\mathbf r(s)$
+the line position [m] and $\sigma>0$ the blending parameter [-]. With
+$\Delta s=s-s_i$ and $w=\exp[-\sigma (\Delta s)^2]$, their line is
+
+```{math}
+\widetilde{\mathbf r}_i(s)=(1-w)\mathbf r(s)
+  +w\left[\mathbf r(s_i)+\mathbf r'(s_i)\Delta s\right].
+```
+
+The tangent term dominates near $i$. Farther away the original geometry
+dominates. This construction changes the influence of a source from one
+row to the next. It also requires a consistent treatment of swept sections.
+
+[J. Weissinger (1947, NACA TM 1120)](https://ntrs.nasa.gov/citations/20030064148)
+imposes flow tangency at the three-quarter chord. To use a section polar
+there, O. Cayon, M. Gaunaa and R. Schmehl
+([2023, equation 3](https://doi.org/10.3390/en16073061)) subtract the
+two-dimensional velocity of the section. The relative velocity [m/s] is
+
+```{math}
+\mathbf U_{\rm rel}=\mathbf U_\infty
+  +\mathbf u_{\rm ind,3D}(3c/4)-\mathbf u_{\rm ind,2D}(3c/4).
+```
+
+Moving the control point alone would count the section effect twice.
+Ventorum's numerical lifting lines use the quarter-chord equations above.
+Neither correction is active. For swept wings use the
+[vortex lattice](vortex_lattice.md).
+
 ## Section polars
 
 A linear airfoil has the constants $a_0$, $\alpha_{L0}$, $C_{d0}$ and $C_{m0}$. A tabulated airfoil gives $C_l$, $C_d$ and (optionally) $C_m$ as functions of the angle of attack:
@@ -76,8 +124,8 @@ A linear airfoil has the constants $a_0$, $\alpha_{L0}$, $C_{d0}$ and $C_{m0}$. 
 
 ## Envelope
 
-- **Sweep.** With sweep, or with a kink of the quarter-chord line, the numerical lifting line is not grid convergent: the lift falls as panels are added ([V4](../verification_report.md), [V5](../verification_report.md)). A tapered wing with a straight leading edge has a swept quarter-chord line. A note is given above the mean sweep `ventorum.solvers.lattice_base.LLT_SWEEP_WARNING_DEG`, and the trust score lowers the rating. Use the vortex lattice for swept wings.
-- **Winglet kinks.** The lifting line is not verified at a kink of the lifting line. With a winglet (a joined surface, or a section of the same surface, with a fold above `ventorum.core.trust.WINGLET_KINK_NOTE_DEG`, 30 deg) the induced drag of a mesh study changed with the spanwise spacing and did not converge. The result gets a trust warning (no penalty), as for the sweep. Use the vortex lattice for winglets.
+- **Sweep.** Lift can fall as the number of strips increases ([V4 and V5](../verification_report.md)). A tapered wing with a straight leading edge has a swept quarter-chord line. Any main-wing quarter-chord sweep above round-off limits the [trust rating](trust_score.md) to LOW or worse. The separate run-time warning starts above `ventorum.solvers.lattice_base.LLT_SWEEP_WARNING_DEG`.
+- **Kinks.** A dihedral break at the root, inside a surface or at a joined edge gives the same rating limit. A fold above `ventorum.core.trust.WINGLET_KINK_NOTE_DEG` inside a surface or at a winglet also gives a run-time warning. In a winglet study the induced drag changed with the spanwise spacing and did not converge. Use the vortex lattice for winglets.
 - **Root dihedral.** As for the vortex lattice (see [Vortex lattice](vortex_lattice.md), Envelope), the near-field CL of a flat wing with root dihedral increases by about the same step at each doubling of the spanwise panel count, and the result gets a trust note.
 - **Ground effect.** One horseshoe per strip cannot follow the chordwise variation of the image flow. The lifting line is refused below `LLT_GE_MIN_H_OVER_C` (the smallest clearance divided by the largest physical chord) and gives a note below `LLT_GE_WARN_H_OVER_C` ([V7](../verification_report.md)).
 - **Stall.** Past the maximum lift the solution of equation {eq}`eq-llt-nonlinear` need not be unique. The nonlinear solver reports `converged=False` when Newton's method does not reach the tolerance. Results past the stall of a polar get a trust penalty.
@@ -96,6 +144,7 @@ A linear airfoil has the constants $a_0$, $\alpha_{L0}$, $C_{d0}$ and $C_{m0}$. 
 - [V1](../verification_report.md): elliptic wing, both solvers.
 - [V2](../verification_report.md): rectangular and tapered wings against Glauert's solution.
 - [V4](../verification_report.md), [V5](../verification_report.md): the sweep limit.
+- `tests/test_swept_llt.py` compares $C_L$ and $C_{D_i}/C_L^2$ under spanwise refinement with the vortex lattice. The cases include the nominal swept planform of [D. Küchemann, J. Weber and G. G. Brebner, ARC R&M 2882, Part II](https://reports.aerade.cranfield.ac.uk/handle/1826.2/3441), a tapered wing in free air and ground effect, and a cranked wing. A separate test checks the straight elliptic wing.
 - [V7](../verification_report.md): lift increment in ground effect against the vortex lattice.
 
 ## References

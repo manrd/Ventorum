@@ -166,6 +166,12 @@ a minor version can change a public interface.
 
 ### Changed
 
+- The numerical lifting lines (linear, nonlinear, their GPU batches and the
+  viscous lifting-line coupling) rate a swept or kinked wing LOW or worse,
+  with a warning that the method is not mesh convergent with sweep and that
+  the vortex lattice is the solver to use. Before, a slightly swept wing or
+  a dihedral break could be rated MODERATE although the loads drift with the
+  strip count.
 - The viscous coupling (VLM, lifting line and 3D panel) extends a section polar
   that Ventorum built (Ventorum-2D polar sources and live polar tables) to the
   angles each strip needs, with the same section settings, and keeps only

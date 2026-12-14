@@ -24,6 +24,21 @@ and continuation from the preceding angle of a sweep. The nonlinear method
 must be selected explicitly. `auto` stays VLM when section data change from
 linear to tabulated.
 
+## When to use the numerical lifting line
+
+Check the quarter-chord line. A tapered wing can have a straight leading
+edge and a swept quarter chord. Use `linear` or `nonlinear` for a straight,
+unswept quarter chord at moderate or high aspect ratio. Use `solver="vlm"`
+for a swept or cranked wing or a winglet. For viscous coupling with section
+polars, select `model="vlm"` on these wings.
+
+The numerical lifting lines and the lifting-line viscous coupling keep
+the result when the main quarter chord sweeps or the line has a dihedral
+break. The trust rating is at most LOW. Even with `converged=True`, lift
+and induced drag can change as you add strips. Compare lift and
+$C_{D_i}/C_L^2$ at nonzero lift on successive meshes. The example errors
+in the trust warning apply to one swept wing.
+
 ## Old names
 
 | Old name | Canonical name | Status |
