@@ -180,14 +180,18 @@ a minor version can change a public interface.
   above the incompressible limit, prescribed, free-flight, batch and indicial responses
   give one warning and apply the steady compressibility trust rule. Loads
   and coefficients are unchanged.
+- Set `base_drag=True` in `solve_viscous`, `solve_viscous_flapped`,
+  `ViscousCase` or the Ventorum-2D polar source to add the base pressure
+  loss of a blunt trailing edge (Hoerner; two-dimensional increment as
+  given by Grasso, 2014) to `Cd` and `Cd_pressure`. The moment transfer
+  to other reference points then uses the corrected pressure force. The
+  correlation is for a fully separated turbulent base and gives too much
+  drag for a gap thinner than the boundary layer. The default is off,
+  because the term made the drag agreement worse on the studied sets.
+  Default results do not change, so the solver revision stays the same.
 
 ### Changed
 
-- Ventorum-2D viscous drag includes the base pressure loss of a blunt
-  trailing edge (Hoerner; two-dimensional increment as given by Grasso,
-  2014), in the total and the pressure drag; sharp edges, wall pressure,
-  friction and lift do not change. The pressure moment transfer uses the
-  corrected pressure force. Solver revision 2026-12-13.8.
 - The numerical lifting lines (linear, nonlinear, their GPU batches and the
   viscous lifting-line coupling) rate a wing LOW or worse when one
   quarter-chord segment of the main surface has more than 1 deg of sweep

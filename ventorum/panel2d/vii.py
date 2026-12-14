@@ -199,6 +199,11 @@ class CaseSetup:
         only a step of the path of a failed solve (see
         :func:`ventorum.panel2d.viscous.finish_angle`); a result is always
         a solution of the first map.
+    base_drag : bool
+        True adds the base pressure loss of a blunt trailing edge to the
+        reported drag (see :func:`case_outputs`). False (default) reports
+        the uncorrected drag. The option changes only the outputs, not
+        the solution.
     """
 
     sys: CouplingSystem
@@ -206,6 +211,7 @@ class CaseSetup:
     ncrit: float
     xtr: tuple
     wake_weights: str = "length"
+    base_drag: bool = False
 
     def __post_init__(self):
         s = self.sys
@@ -2517,8 +2523,9 @@ def case_outputs(setup: CaseSetup, st: CaseState, ue: np.ndarray, x_ref=None) ->
     -------
     dict
         Cl (surface pressure), Cl_pressure, Cl_circulation, Cd (Squire-Young
-        plus base drag), Cd_friction, Cd_pressure (including base drag),
-        Cm, transition x/c per side, the transition fraction
+        at the wake end; plus the base drag when ``setup.base_drag`` is
+        True), Cd_friction, Cd_pressure (wall pressure; plus the base drag
+        when ``setup.base_drag`` is True), Cm, transition x/c per side, the transition fraction
         per side (``transition_fraction``: the unclipped position of the
         transition point in its interval, 0 at the upstream station and 1 at
         the downstream one; NaN when the side has no transition), separation
@@ -2595,12 +2602,16 @@ def case_outputs(setup: CaseSetup, st: CaseState, ue: np.ndarray, x_ref=None) ->
     uew = ue[wk]
     hw = st.x[wk, 1] / (uew * thw)
     cd_sy = float(2.0 * thw[-1] * uew[-1] ** (0.5 * (hw[-1] + 5.0)) / c)
-    base = _base_drag(s.te_gap, c, cd_sy)
+    cd = cd_sy
+    cd_p = float(cdp[0])
     moment = float(cm[0])
-    if s.te_gap > 0.0:
+    if setup.base_drag and s.te_gap > 0.0:
         # The polar correction changes drag only. Keep the pressure
         # moment at the section quarter chord. Transfer the full force
         # to other points in the body frame, also in ground effect.
+        base = _base_drag(s.te_gap, c, cd_sy)
+        cd = float(cd_sy + base)
+        cd_p = float(cdp[0] + base)
         qx, qy = reference_point(s.nodes_ref)
         a = np.radians(s.alpha)
         moment += base * ((x_ref[0] - qx) * np.sin(a) - (x_ref[1] - qy) * np.cos(a)) / c
@@ -2608,9 +2619,9 @@ def case_outputs(setup: CaseSetup, st: CaseState, ue: np.ndarray, x_ref=None) ->
         "Cl": float(clp[0]),
         "Cl_circulation": float(cl_[0]),
         "Cl_pressure": float(clp[0]),
-        "Cd": float(cd_sy + base),
+        "Cd": cd,
         "Cd_friction": cdf,
-        "Cd_pressure": float(cdp[0] + base),
+        "Cd_pressure": cd_p,
         "Cm": float(moment),
         "xtr": (xtr[0], xtr[1]),
         "transition_fraction": (wtr[0], wtr[1]),

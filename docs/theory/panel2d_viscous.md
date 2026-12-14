@@ -573,16 +573,19 @@ How the defaults were chosen: a sample of NACA 0012, 2412 and 4415 sections, 120
 - Reference geometry: the chord line from the leading edge to the trailing-edge midpoint, and the reference chord, as in the inviscid solver ([](panel2d.md)). The section can be an array or an `AirfoilShape`; a flapped shape (`AirfoilShape.with_flap`) holds the reference geometry of the section before the deflection, as in thin-airfoil theory (Glauert 1927). For an array, the reference geometry is the one of the section as given: the leading edge is the point farthest from the trailing-edge midpoint (the definition of `ventorum.airfoil`). A plain flap moves the trailing edge, so a deflected section given as an array is shorter and its chord line is tilted.
 - Reference chord $c$ (argument `chord_ref`): the explicit value, else the reference chord of the reference geometry. The polar source and the agent tool pass the flapped shape, so a flapped section uses the chord of the undeflected section. All coefficients, the Reynolds number, the $x/c$ of transition and the wake length use $c$. The $x/c$ of a point $p$ (the forced transition `xtr` and the reported transition positions) is its projection on the chord line of the reference geometry, $x/c = (p - p_{LE})\cdot\hat e/c$, with $\hat e$ the unit vector from the leading edge $p_{LE}$ to the trailing-edge midpoint; it is the same for a rotated section. The divisor is the reference chord $c$, not $|p_{TE} - p_{LE}|$: the two are equal for the default reference chord, and with an explicit `chord_ref` the trailing-edge midpoint is at $x/c = |p_{TE} - p_{LE}|/c$. A flapped `AirfoilShape` uses the stored leading and trailing edges of the undeflected section; a deflected section given as an array uses its own leading edge and trailing-edge midpoint, so the same `xtr` can give another transition point for the two inputs.
 - Moment reference point (argument `moment_ref`, a point $(x, y)$ in the body frame): the explicit value, else the quarter-chord point on the chord line of the reference geometry, $x_{LE} + (x_{TE} - x_{LE})/4$. For a section with the leading edge at the origin and the trailing-edge midpoint at $(1, 0)$ it is $(0.25, 0)$, the former default; before, the point was $(x_{min} + c/4,\ 0)$ for every section. The same quarter-chord point is the default pivot in ground effect; an explicit `moment_ref` does not move the pivot. The moment point changes only $C_m$, not the solution.
-- In free air and in ground effect, $C_l = C_{l,pressure}$ (see [](panel2d.md)). $C_{l,circulation}$ keeps $2\Gamma/c$ from the total circulation, including the gap-panel vortex, in both cases. Wall pressure gives the lift and the moment at the quarter chord of the solved contour.
-- The wake gives $C_{d,w} = 2\,\theta_{end}\,u_{e,end}^{(H_{end} + 5)/2}/c$ (H. B. Squire and A. D. Young, 1938). The total is $C_d=C_{d,w}+\Delta C_{d,b}$.
+- In free air and in ground effect, $C_l = C_{l,pressure}$ (see [](panel2d.md)). $C_{l,circulation}$ keeps $2\Gamma/c$ from the total circulation, including the gap-panel vortex, in both cases. $C_{l,pressure}$ and $C_m$ come from the surface pressure on the wall panels. $C_m$ is about the moment reference point, pressure only. The moment transfer between two points is the one of [](panel2d.md) with $C_{l,pressure}$ and $C_{d,pressure}$.
+- The wake gives $C_{d,w} = 2\,\theta_{end}\,u_{e,end}^{(H_{end} + 5)/2}/c$ (H. B. Squire and A. D. Young, 1938). By default $C_d=C_{d,w}$. With the option `base_drag=True`, $C_d=C_{d,w}+\Delta C_{d,b}$ (see below).
 - $C_{d,friction}$: $\int C_f u_e^2\,(\hat t_{flow}\cdot\hat e_D)\,ds/c$ over both sides, from the stagnation point.
-- The pressure drag $C_{d,pressure}$ is the wall pressure integral (exact for linear $\gamma$ on each panel) plus $\Delta C_{d,b}$.
+- The pressure drag $C_{d,pressure}$ is the wall pressure integral (exact for linear $\gamma$ on each panel). With `base_drag=True` it also includes $\Delta C_{d,b}$.
 
-### Base drag
+### Base drag (option, off by default)
 
 The wake start includes the gap in the displacement thickness. A region
-of fluid at rest adds no momentum thickness. The pressure loss on the
-base is a separate contribution. Use the two-dimensional correlation of
+of fluid at rest adds no momentum thickness. The coupled solution thus
+does not contain the pressure loss on the base of a blunt edge. The
+option `base_drag=True` of `solve_viscous`, `solve_viscous_flapped`,
+`ViscousCase` and the polar source adds it as a separate contribution.
+It uses the two-dimensional correlation of
 S. F. Hoerner (1965, chapter III) in the form that F. Grasso
 ([2014, eq. 1](https://publications.tno.nl/publication/34631541/9j3t4X/m14002.pdf#page=4))
 applies to an uncorrected airfoil polar. With the gap $h_{TE}$ [m]
@@ -603,10 +606,21 @@ pressure force transfer of [](panel2d.md) with the full pressure drag.
 This includes a reference point on the original section before flap
 deflection. The correction does not change the wall pressure distribution.
 
-Hoerner's correlation represents a turbulent base wake. A thin gap
-inside thick boundary layers or unequal flow on the two sides can
-suppress vortex shedding. The estimate is uncertain in these conditions.
-It does not resolve the separated flow behind a flat base.
+Validity range. Hoerner's correlation is for a fully separated
+turbulent base wake. A gap that is smaller than the boundary-layer
+thickness at the trailing edge, or unequal flow on the two sides, can
+suppress vortex shedding. The correlation then gives too much drag.
+The default open NACA sections of `ventorum.airfoil` have such a thin
+gap. The option does not resolve the separated flow behind a flat base.
+
+Why the option is off by default. On the sections and conditions that
+were studied (open NACA 4-digit and 5-digit sections against XFOIL 6.99,
+and NACA 0012 against the wind-tunnel drag of Ladson with fixed
+transition), the term made the agreement of the drag worse. Only the
+free-transition set of Ladson moved closer. The rule of the solver is
+that a model change stays in the default only when it does not make the
+agreement with data worse. Use the option for sections with a thick,
+truly blunt trailing edge, where the base wake is fully separated.
 
 The airfoil polar tool takes the default chord and moment point from the
 normalized section before repaneling. It keeps the wake one section chord
@@ -616,8 +630,8 @@ The warning limit below uses the physical wake length divided by the
 distance from the leading edge to the trailing-edge midpoint of the
 undeflected section.
 
-Compare $C_{d,friction} + C_{d,pressure}$ with $C_d$. Both estimates
-include the same base term. Their difference checks the wall loads
+Compare $C_{d,friction} + C_{d,pressure}$ with $C_d$. With
+`base_drag=True` both estimates include the same base term. Their difference checks the wall loads
 against the wake momentum deficit. The wall estimate tends to fall
 below the wake estimate as lift increases. Mesh refinement alone does
 not remove the difference.
@@ -771,15 +785,17 @@ wake momentum deficit can be larger. Compare pressure recovery,
 wall shear and the wake before attributing a drag difference to
 transition. Check which estimate of pressure drag each code reports.
 
-Known limit for the open NACA 0012. The test
+Known limit (NACA 0012, Re 1e6). The test
 `tests/test_panel2d_viscous.py::test_against_xfoil` compares the
-solvers at 0 to 6 deg with 160 panels, ncrit 9 and free transition.
-The limits are 3 % (or 0.01) in lift and 10 % in drag. With the
-base term, the drag at small angles exceeds the limit at both Re 1e6
-and Re 3e6. The latter comparison was within the limits before the
-correction. At Re 1e6 some lift differences also exceed the limit.
-The test reports both cases as expected failures. The comparison
-does not isolate the force on the base.
+solvers at 0 to 6 deg with 160 panels, ncrit 9 and free transition,
+on the default path (no base drag). The limits are 3 % (or 0.01) in
+lift and 10 % in drag. At Re 1e6 the test is an expected failure: the
+drag at the smallest angles is above the drag limit, and the lift at
+some angles is just below the lift limit. At Re 3e6 all angles are
+inside the limits. With `base_drag=True` the drag of the open section
+moves away from XFOIL, because XFOIL does not add a base term. This
+comparison does not isolate the force on the base. The test limits
+stay as they are.
 
 ## Verification
 

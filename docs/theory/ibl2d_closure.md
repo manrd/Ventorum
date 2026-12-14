@@ -8,9 +8,7 @@ The relations follow Drela and Giles (1987) and Drela (1986, 1989). No program s
 
 The code is in `ventorum/ibl2d/closure.py` (labels C1 to C10) and `ventorum/ibl2d/transition.py` (labels E1 to E4). Each function returns the value and its analytic partial derivatives, and takes an `xp` argument (numpy or torch).
 
-The closure labels below refer to the implementation. See Verification
-for independent checks with Blasius and Falkner-Skan profiles and with
-the Ludwieg-Tillmann relation.
+**To be checked against the paper.** The equation numbers of Drela and Giles (1987) are not cited here, because they could not be checked against the printed paper; each relation is named instead. The constants below are the best reading of the paper by the author of the code. They agree with independent checks where such checks exist (Blasius, exact Falkner-Skan profiles, Ludwieg-Tillmann; see Verification).
 
 ## Laminar closures (Falkner-Skan family)
 
@@ -92,7 +90,7 @@ In the wake the skin friction is zero and the dissipation is doubled (two shear 
 
 ### Pressure recovery and separation
 
-M. Drela and M. B. Giles (1987, eqs. 14, 18 to 25) relate the turbulent
+M. Drela and M. B. Giles (1987) relate the turbulent
 skin friction, energy shape factor, dissipation and equilibrium stress.
 The lag equation above includes the pressure gradient. In the solver
 $c=\sqrt{C_\tau}$. Divide (C9) by $2\delta$ and move
@@ -148,7 +146,9 @@ The second form has no singular point where $\ell = 0$.
 (E4) Growth rate: $dN/d\xi = (dN/dRe_\theta)\,(m + 1)\ell/(2\theta)$ for $Re_\theta > Re_{\theta 0}$, and zero below. The switch is a jump of the published relation; the code keeps it. The discrete equations integrate it exactly inside an interval (see [](ibl2d_march.md)), so that the residuals stay continuous.
 
 At transition Ventorum sets $C_\tau = 0.7\,C_{\tau,EQ}$ with the
-turbulent closures at the transition point. This is a model choice.
+turbulent closures at the transition point (constant
+`TRANSITION_CTAU_FACTOR`). **This factor is the best reading of Drela
+and Giles (1987) and is to be checked against the paper.**
 R. Li et al. (2022, after eq. 23) apply the factor to $\sqrt{C_\tau}$
 instead. These starts differ even for a fixed trip.
 
