@@ -6,14 +6,10 @@ source panels (prescribed strengths sigma, default zero) on one or more
 bodies. Boundary condition: constant stream function on each body, applied
 at the nodes (Dirichlet), with the stream-function constant of each body as
 an extra unknown. Kutta condition per body: gamma_first + gamma_last = 0.
-At a sharp trailing edge the first and last nodes coincide and their two
-stream-function equations are the same. Both equations are replaced by
-linear extrapolation conditions: the second difference of gamma at each
-trailing-edge end is zero (gamma_1 - 2 gamma_2 + gamma_3 = 0 and
-gamma_N - 2 gamma_N-1 + gamma_N-2 = 0). Drela (1989) replaces only the
-equation of the last node; this form is the author's (see
-``docs/theory/panel2d.md``). A blunt trailing edge is closed by a panel from
-the last node to the first node.
+At a sharp trailing edge keep one stream-function equation and replace
+its duplicate by extrapolation of the difference in signed strength
+between the two surfaces (M. Drela, 1989). A blunt trailing edge is
+closed by a panel from the last node to the first node.
 
 In free air the matrix does not depend on the angle of attack: it is
 factorized once and two right-hand sides (free stream along x and along y)
@@ -713,9 +709,12 @@ def system_matrix(nodes, layout: PanelLayout, ground: bool = False):
     """Return the influence matrix of the stream-function formulation.
 
     Unknowns: the nodal gamma (N values) and the stream-function constant of
-    each body. Rows: the stream-function condition at each node (both end
-    nodes of a body with a sharp trailing edge hold extrapolation conditions
-    in the node index instead), then the Kutta condition of each body.
+    each body. The Kutta rows follow the node rows. For a sharp edge use
+    the mean speed extrapolation of M. Drela (1989). On unequal panels
+    extrapolate each speed in arc length [m] before taking the mean.
+    Retain the common stream function at the edge. Average the two
+    copies to treat both sides equally even for a small gap within
+    the sharp-edge tolerance.
 
     Parameters
     ----------
@@ -746,14 +745,16 @@ def system_matrix(nodes, layout: PanelLayout, ground: bool = False):
         A[..., nn + b, s] = 1.0
         A[..., nn + b, e - 1] = 1.0
         if layout.sharp[b]:
-            A[..., s, :] = 0.0
-            A[..., s, s] = 1.0
-            A[..., s, s + 1] = -2.0
-            A[..., s, s + 2] = 1.0
+            A[..., s, :] = 0.5 * (A[..., s, :] + A[..., e - 1, :])
             A[..., e - 1, :] = 0.0
-            A[..., e - 1, e - 1] = 1.0
-            A[..., e - 1, e - 2] = -2.0
-            A[..., e - 1, e - 3] = 1.0
+            for end, step in ((s, 1), (e - 1, -1)):
+                near, far = end + step, end + 2 * step
+                ab = nodes[..., end, :] - nodes[..., near, :]
+                bc = nodes[..., near, :] - nodes[..., far, :]
+                ratio = xp.hypot(ab[..., 0], ab[..., 1]) / xp.hypot(bc[..., 0], bc[..., 1])
+                A[..., e - 1, end] += step
+                A[..., e - 1, near] -= step * (1.0 + ratio)
+                A[..., e - 1, far] += step * ratio
     return A
 
 
@@ -772,9 +773,8 @@ def condition_rows(layout: PanelLayout) -> np.ndarray:
         edges, 1 elsewhere.
     """
     m = np.ones(layout.n_nodes)
-    for b, (s, e) in enumerate(layout.node_ranges):
-        if layout.sharp[b]:
-            m[s] = 0.0
+    for sharp, (_, e) in zip(layout.sharp, layout.node_ranges):
+        if sharp:
             m[e - 1] = 0.0
     return m
 
@@ -810,6 +810,13 @@ def full_rhs(psi_rhs, layout: PanelLayout, columns: bool = False):
         z_shape = tuple(psi_rhs.shape[:-1]) + (layout.n_bodies,)
         body = psi_rhs * mask
         axis = -1
+    for sharp, (s, e) in zip(layout.sharp, layout.node_ranges):
+        if sharp:
+            # Apply the same mean as in system_matrix to every source column.
+            if columns:
+                body[..., s, :] = 0.5 * (psi_rhs[..., s, :] + psi_rhs[..., e - 1, :])
+            else:
+                body[..., s] = 0.5 * (psi_rhs[..., s] + psi_rhs[..., e - 1])
     if xp is np:
         return np.concatenate([body, np.zeros(z_shape)], axis)
     return xp.cat([body, xp.zeros(z_shape, dtype=psi_rhs.dtype, device=psi_rhs.device)], axis)

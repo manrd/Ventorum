@@ -239,13 +239,53 @@ zero. The logarithmic differences in the next interval can then become
 ill-conditioned. The station rule below omits a node too close to stagnation
 and sets its mass defect to zero.
 
-Station edge velocities: $u_e = \pm\gamma$ at the airfoil nodes (sign of the side), $\gamma$ of the trailing-edge node at the first wake station (both trailing-edge speeds are equal by the Kutta condition), the linear interpolation of the two adjacent wake-panel midpoint velocities $q_{j-1}$ and $q_j$ at the interior wake stations and a linear extrapolation from the last two midpoints at the last one. The wake panel lengths grow geometrically, so the weights come from the lengths: wake node $j$ lies $L_{j-1}/2$ behind the midpoint of panel $j-1$ and $L_j/2$ ahead of the midpoint of panel $j$, which gives
+Use $u_e=\pm\gamma$ at the airfoil nodes, with the sign of the side.
+The first wake station uses the upper trailing-edge speed. The Kutta
+condition makes both outgoing speeds equal. For a sharp edge use
+the single stream-function equation and the mean speed from
+[](panel2d.md), also for the sensitivity to each wake source. The
+thickness sums at the join then conserve the mass defect.
+
+At an interior wake node $j$, interpolate the regular velocity between
+the adjacent panel midpoints. The two distances are $L_{j-1}/2$ and
+$L_j/2$ [m]. With midpoint speeds $q$ relative to the free stream,
+the initial estimate is
 
 ```{math}
-u_{e,j} = \frac{L_j}{L_{j-1} + L_j}\,q_{j-1} + \frac{L_{j-1}}{L_{j-1} + L_j}\,q_j .
+\bar q_j = \frac{L_j}{L_{j-1} + L_j}\,q_{j-1} + \frac{L_{j-1}}{L_{j-1} + L_j}\,q_j .
 ```
 
-At the last station (the wake end) the midpoints of the last two panels lie $L_{last}/2$ and $L_{last} + L_{prev}/2$ upstream, so $u_e = (1 + f)\,q_{last} - f\,q_{prev}$ with $f = L_{last}/(L_{last} + L_{prev})$. Both maps are exact for a velocity that is linear in the arc length along the wake (for equal lengths they reduce to the mean and to the weights 1.5 and -0.5). Source strengths: on an airfoil panel $\sigma L$ = ($m$ where the layer leaves the panel) - ($m$ where it enters), on the stagnation panel both ends are exits, on a wake panel $\sigma L = m_{down} - m_{up}$. The gap panel of a blunt edge carries no viscous source: the gap thickness is the displacement of its inviscid gap source. Together:
+For a blunt edge set $u_{e,j}=\bar q_j$. For a sharp edge account
+also for the velocity singularity at each source jump. K. J. Fidkowski
+(2022, sections II and III) uses continuous half-panel sources to avoid
+singular nodal velocities. Ventorum retains constant sources and uses
+the following local integral of the source kernel of J. Katz and
+A. Plotkin (2001, chapter 10).
+
+In the local tangent approximation, let $s$ be distance [m] from the
+node along the wake. The two adjacent logarithms have the common term
+$-(\sigma_{j-1}-\sigma_j)\log(|s|/c)/(2\pi)$, with chord $c$ [m].
+For either midpoint distance $a$ [m], the mean of $-\log(s/c)$ on
+$(0,a)$ is $1-\log(a/c)$. Replace the midpoint sample of this term by
+its mean on each half interval. Both samples need the same addition.
+The weights sum to one, so
+
+$$
+u_{e,j}=\bar q_j+\frac{\sigma_{j-1}-\sigma_j}{2\pi}.
+$$
+
+This is a Ventorum approximation for a smooth wake line. The addition
+vanishes for constant source strength. Apply it to the sensitivities
+before the Newton solve, including the first interior node. The
+initial wake direction, geometric spacing and edge speed at the join
+stay the same. At the wake end use the last two midpoints and set
+$u_e=(1+f)q_{last}-f q_{prev}$ with
+$f=L_{last}/(L_{last}+L_{prev})$.
+
+On an airfoil panel $\sigma L$ is the outgoing mass defect minus the
+incoming mass defect. Both ends of the stagnation panel are exits.
+On a wake panel $\sigma L=m_{down}-m_{up}$. The gap panel of a blunt
+edge carries no viscous source. The edge velocity is
 
 ```{math}
 u_e = u_{e,inv} + D\,m, \qquad D = P\,S\,B,
@@ -545,7 +585,36 @@ Wake length: the Squire-Young drag changes very little with the wake length. For
 
 ## Near-wake sawtooth check
 
-A converged solution can be a false branch. Its near wake holds an odd-even (sawtooth) pattern of $\theta$, $u_e$ and the wake sources behind the trailing edge, with a strong sink on the first wake panel. The sink lowers $u_e$ at the trailing edge and, through the Kutta condition, the circulation: $C_l$ is about half of the correct value, $C_m$ is too large and $C_{d,pressure}$ can be negative. The discrete equations accept the pattern, because $u_e$ alternates in phase with $H$ and each wake interval balances by itself. It is not a physical state: a near wake cannot change its momentum thickness by 30 % over a fraction of a percent of the chord and come back, and XFOIL 6.99 on the same nodes (black box) gives one smooth solution. Measured with a sharp NACA 0012 at Re 10^6 from 0 to 4 deg: the false branch appears at 240 panels at every angle from both start paths, and at 160 and 320 panels from a cold start at single angles. The source of the pattern in the discretisation is not known yet. These false-branch results were measured on 2026-11-04.
+The former end conditions discarded both stream-function equations.
+This removed the constraint on the streamline at the join. They also
+assigned equal increments of signed speed to unequal panel lengths.
+Changing the lengths alone leaves the missing constraint. In the wake,
+midpoint interpolation suppresses an alternating velocity. For equal
+lengths its weights cancel that component exactly. The source jump
+term above makes the station respond to alternating mass defects.
+The Kutta sum and both thickness sums alone do not test this mode.
+
+A second failure can have smooth momentum thickness but a strong
+first wake sink. A large change in displacement thickness can produce
+it even with a small residual. At full coupling check every sharp-edge
+wake panel before accepting a Newton solution. In the transpiration
+model (M. J. Lighthill, 1958 and M. Drela, 1989) the source is a jump
+in normal velocity. Use the following necessary check for a thin wake.
+
+$$
+\left|m_{j+1}-m_j\right| \le
+2 L_j \max(u_{e,j},u_{e,j+1}).
+$$
+
+If this fails, at least one side has a normal speed larger than both
+end speeds along the wake. The factor two follows from the triangle
+inequality. This is a Ventorum rejection rule. It cannot establish
+uniqueness. Reject the candidate before it can seed the next angle.
+The usual retries can then use another first estimate or a smaller
+angle step. If no admissible solution remains, report nonconvergence
+and withhold the loads. The existing momentum-thickness check below
+is independent of this test. Its historical measurements refer to
+the former end conditions.
 
 The solver detects the gross cases. The sawtooth index is the largest $|\theta_{i+1} - 2\theta_i + \theta_{i-1}|/\theta_i$ over the first `WAKE_SAWTOOTH_STATIONS` (10) wake stations (`wake_sawtooth_index`). Above `WAKE_SAWTOOTH_LIMIT` (0.3) a converged angle keeps its loads and its convergence flag, but its reason gets a note and the solver gives a `UserWarning`. Measured values: 0.004 to 0.009 on the correct solutions of the case above, 0.42 to 0.94 on the false ones, at most 0.08 with a blunt trailing edge. With a sharp trailing edge, values from 0.05 to 0.23 occur in free air and 0.39 in ground effect. Some of these solutions also have a lower $C_l$ (NACA 4412, 160 panels, 8 deg: index 0.11, $C_l$ about 5 % below the 240-panel value). The limit does not flag them. A blunt trailing edge or another panel count can avoid the false branch. The indices were measured on 2026-11-04.
 
@@ -621,7 +690,8 @@ Known limit (NACA 0012, Re 1e6). `tests/test_panel2d_viscous.py::test_against_xf
 - NPARC Alliance, [Examining Iterative Convergence](https://www.grc.nasa.gov/www/wind/valid/tutorial/iterconv.html), NASA Glenn Research Center, 2021.
 - G. H. Golub and C. F. Van Loan, "Matrix Computations", 4th ed., Johns Hopkins University Press, 2013.
 - M. J. Lighthill, "On displacement thickness", Journal of Fluid Mechanics 4, 1958, pp. 383-392.
-- M. Drela and M. B. Giles, "Viscous-inviscid analysis of transonic and low Reynolds number airfoils", AIAA Journal 25(10), 1987, pp. 1347-1355.
+- J. Katz and A. Plotkin, Low-Speed Aerodynamics, 2nd ed., Cambridge University Press, 2001, chapters 10 and 11.
+- M. Drela and M. B. Giles, [Viscous-inviscid analysis of transonic and low Reynolds number airfoils](https://people.maths.ox.ac.uk/~gilesm/files/aiaa87b.pdf), AIAA Journal 25(10), 1987, pp. 1347-1355.
 - M. Drela, "XFOIL: An analysis and design system for low Reynolds number airfoils", Lecture Notes in Engineering 54, Springer, 1989, pp. 1-12.
 - K. J. Fidkowski, [A Coupled Inviscid-Viscous Airfoil Analysis Solver, Revisited](https://websites.umich.edu/kfid/MYPUBS/Fidkowski_2021_AIAAJ.pdf#page=6), AIAA Journal 60(5), 2022, pp. 2961-2971, section IV.C.
 - P. J. Roache, "Verification and Validation in Computational Science and Engineering", Hermosa Publishers, 1998, chapter 5.

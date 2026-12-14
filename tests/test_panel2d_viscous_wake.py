@@ -234,8 +234,43 @@ def test_wake_sawtooth_note_only_on_converged_rows():
     assert wake_sawtooth_note({"converged": True, "wake": {}}) is None
 
 
+@pytest.fixture
+def former_sharp_edge(monkeypatch):
+    """Reproduce the old discrete solutions to test the detector and both restart paths.
+
+    Use the former two end rows, midpoint velocities and convergence
+    test. Keep the real Newton solves. Isolate the free-air factorization
+    cache so neither formulation can use a factor of the other.
+    The same sections with the current equations are in test_panel2d_sharp.
+    """
+    from collections import OrderedDict
+
+    from ventorum.panel2d import coupling, solver, vii
+
+    assemble = solver.system_matrix
+
+    def former_matrix(nodes, layout, ground=False):
+        matrix = assemble(nodes, layout, ground)
+        n = layout.n_nodes
+        matrix[[0, n - 1]] = 0.0
+        matrix[0, :3] = (1.0, -2.0, 1.0)
+        matrix[n - 1, n - 3:n] = (1.0, -2.0, 1.0)
+        return matrix
+
+    def former_rhs(psi, layout, columns=False):
+        rhs = np.zeros((layout.n_nodes + 1, *psi.shape[1:]))
+        rhs[1:-2] = psi[1:-1]
+        return rhs
+
+    monkeypatch.setattr(coupling, "_free_air", OrderedDict())
+    monkeypatch.setattr(solver, "system_matrix", former_matrix)
+    monkeypatch.setattr(solver, "full_rhs", former_rhs)
+    monkeypatch.setattr(vii.CaseSetup, "_sharp_wake", lambda self: None)
+    monkeypatch.setattr(vii, "_sharp_branch_reason", lambda setup, state, ue: None)
+
+
 @pytest.mark.slow
-def test_false_low_lift_branch_is_flagged():
+def test_false_low_lift_branch_is_flagged(former_sharp_edge):
     """Regression: the false low-lift branch of a sharp NACA 0012 (200 panels, Re 1e6, 2 deg) gives a warning.
 
     The solve converges on a false branch with an odd-even near wake (Cl about 0.13 instead of about
@@ -257,7 +292,7 @@ def test_false_low_lift_branch_is_flagged():
 
 
 @pytest.mark.slow
-def test_false_branch_restart_from_the_quasi_simultaneous_estimate():
+def test_false_branch_restart_from_the_quasi_simultaneous_estimate(former_sharp_edge):
     """A flagged angle is solved again from the quasi-simultaneous first estimate (sharp NACA 0012, 160 panels).
 
     At 0.5 deg and Re 1e6 the direct cold start converges on the false branch (Cl 0.028, sawtooth index
@@ -275,7 +310,7 @@ def test_false_branch_restart_from_the_quasi_simultaneous_estimate():
 
 
 @pytest.mark.slow
-def test_false_branch_restart_from_a_lower_angle():
+def test_false_branch_restart_from_a_lower_angle(former_sharp_edge):
     """A flagged angle of a sweep is solved again by a warm start from the nearest lower unflagged angle.
 
     Sharp NACA 0012, 200 panels, Re 1e6: the single-angle solve at 2 deg stays on the false branch (see
@@ -310,7 +345,7 @@ def test_false_branch_restart_from_a_lower_angle():
 
 
 @pytest.mark.slow
-def test_false_branch_restart_of_a_negative_angle_from_a_higher_angle():
+def test_false_branch_restart_of_a_negative_angle_from_a_higher_angle(former_sharp_edge):
     """A flagged negative angle is solved again by a warm start from the next angle closer to 0 deg.
 
     Mirror of test_false_branch_restart_from_a_lower_angle: the sharp NACA 0012 (200 panels, Re 1e6) is

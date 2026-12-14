@@ -222,6 +222,13 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Ventorum-2D on closed sharp trailing edges: the edge keeps one averaged
+  stream-function equation and extrapolates the mean outgoing speed with the
+  panel lengths, in the inviscid and the coupled solver alike; the wake
+  sensitivity adds the local source-difference term; a sharp-wake velocity
+  jump above twice the larger end speed is rejected as a candidate. NACA 4412
+  at 0 deg and Re 1e6 now gives Cl 0.462 (XFOIL 0.4655; before: a false
+  branch at 0.341). Solver revision 2026-12-13.7.
 - The vortex lattice puts a chordwise panel edge exactly at every control hinge
   and at the stored hinge station of a flapped section, for uniform and cosine
   spacing, with the requested chord count. A hinge no longer snaps to the
