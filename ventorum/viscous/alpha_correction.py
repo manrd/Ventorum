@@ -2242,12 +2242,15 @@ def solve_viscous(
     polars: Any,
     *,
     model: Literal["vlm", "llt", "panel3d"] = "vlm",
+    coupling: Literal["v1", "v2_strip_ibl"] = "v1",
+    ncrit: float = 9.0,
+    xtr: tuple[float, float] = (1.0, 1.0),
     decambering: Literal["one_variable", "two_variable", "moment_only"] = "one_variable",
     max_iter: int = 50,
     tol: float = 1e-6,
     relaxation: float = 1.0,
 ) -> SolverResult | list[SolverResult]:
-    """Solve the viscous-inviscid coupling by angle-of-attack correction.
+    """Solve the viscous-inviscid coupling of a lifting surface.
 
     Parameters
     ----------
@@ -2277,6 +2280,20 @@ def solve_viscous(
     model : {"vlm", "llt", "panel3d"}
         Potential-flow solver. The panel method matches surface-pressure
         strip lift and also closes the pressure Kutta residual when selected.
+    coupling : {"v1", "v2_strip_ibl"}
+        Use the polar correction by default. With experimental ``"v2_strip_ibl"``,
+        solve the strip integral boundary layers on the thick panel mesh
+        and update the wall and wake sources. Give None for ``polars``.
+        This option requires Morino Kutta, sharp sections and steady
+        incompressible free air. It refuses a quarter-chord segment with
+        sweep outside -5 to 20 deg. This threshold comes from a screen
+        at 2 deg only and is not an operating envelope. It uses the CPU
+        in float64.
+    ncrit : float
+        Critical amplification exponent [-] for free transition in V2.
+    xtr : tuple of float
+        Forced upper and lower transition positions x/c [-] for V2.
+        A value of 1 leaves transition free on that side.
     decambering : {"one_variable", "two_variable", "moment_only"}
         By default, match strip lift only. With ``"two_variable"``, also
         match the polar quarter-chord moment on the equivalent 2D
@@ -2296,17 +2313,28 @@ def solve_viscous(
         ``Cm0 = 0`` (the ``LinearAirfoil`` default) removes the inviscid
         2D moment of a cambered section.
     max_iter : int
-        Largest number of Newton iterations per condition.
+        Largest number of Newton iterations per condition in V1.
+        In V2 this limits the outer updates and each section Newton solve.
     tol : float
         Tolerance on the largest strip Cl residual [-] and, for two
-        variables, the largest strip Cm residual [-].
+        variables, the largest strip Cm residual [-]. In V2 the limit
+        applies to the layer residuals and the edge speed mismatch [-].
     relaxation : float
         Under-relaxation factor of the Newton step, in (0, 1]. Default 1.
+        In V2 this sets the initial and maximum source relaxation.
 
     Returns
     -------
     SolverResult or list of SolverResult
-        One result per condition, in the input order. ``totals.CDp`` is the
+        One result per condition, in the input order. In V2 the pressure
+        sets lift and moment. The strip wake losses give ``totals.CDp``.
+        See ``details["strip_ibl"]`` for the stations of each strip and
+        ``details["CD_friction"]`` for the separate friction estimate [-].
+        If V2 fails to converge, every wing load is NaN: CL, CDi, CY,
+        Cl, Cm, Cn, span efficiency, profile drag, total drag and the
+        near-field and Trefftz diagnostics. Use the panel field for
+        diagnosis only.
+        The fields below describe V1. ``totals.CDp`` is the
         profile drag from the polars at the solved angles and ``totals.CDi``
         the induced drag. ``details`` holds ``delta`` [rad] and
         ``alpha_eff`` [rad] (the viscous section angle of each strip),
@@ -2391,6 +2419,9 @@ def solve_viscous(
     whose polar is a table with a height axis raises ``ValueError``: give
     a free-air polar for its surface in the polar dict.
     """
+    if coupling == "v2_strip_ibl":
+        warnings.warn("The V2 strip boundary-layer coupling is experimental. Check convergence and trust.",
+                      RuntimeWarning, stacklevel=2)
     model_str = str(model).lower()
     if model_str not in ("vlm", "llt", "panel3d"):
         raise ValueError(f"model must be 'vlm', 'llt' or 'panel3d', got {model!r}.")
@@ -2413,6 +2444,14 @@ def solve_viscous(
         raise ValueError(f"max_iter must not be negative, got {max_iter}.")
     if not float(tol) > 0.0:
         raise ValueError(f"tol must be positive, got {tol}.")
+    if coupling == "v2_strip_ibl":
+        if model_str != "panel3d" or decambering != "one_variable":
+            raise ValueError("V2 requires model='panel3d' with the default decambering setting.")
+        from ventorum.viscous.strip_ibl import solve_strip_ibl
+
+        return solve_strip_ibl(aircraft, conditions, settings, ncrit, xtr, max_iter, tol, relaxation)
+    if coupling != "v1":
+        raise ValueError(f"Unknown coupling {coupling!r}. Use 'v1' or 'v2_strip_ibl'.")
     if model_str == "panel3d":
         return _solve_panel_viscous(aircraft, conditions, settings, polars,
                                     int(max_iter), float(tol), float(relaxation),
