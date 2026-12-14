@@ -707,6 +707,63 @@ The forced transition input does not model the drag of a grit strip.
 
 Wake length: the Squire-Young drag changes very little with the wake length. For NACA 4412 at Re 1e6 and 4 deg it changes by less than 0.1 % from a wake of 0.5 c to 1.5 c (`tests/test_panel2d_viscous_wake.py`). A much longer wake does not converge. The wake equations have no skin friction and an outer dissipation $2\,C_\tau(1 - U_s)$ that stays positive as $H$ approaches 1, and the lag equation relaxes $C_\tau$ more and more slowly because the layer thickness $\delta$ grows as $1/(H - 1)$. The wake shape factor thus reaches 1 at a finite distance behind the trailing edge, and past that point the station equations have no solution with $H > 1$. A finer wake mesh does not change this. Measured at Re 1e6 with the default settings (NACA 0012 and 4412 at 0, 4 and 8 deg, wakes up to 3 c), the distance where $H$ reaches 1 is about 1.8 c for NACA 4412 and 2.1 c for NACA 0012 at 4 deg, 2.3 to 2.7 c at 0 deg, and more than 3 c at 8 deg; a wake that goes past this distance does not converge (`test_wake_shape_factor_reaches_one_behind_the_limit` pins the 4 deg values). Use a wake of at most 1.5 c, which is below all these distances; the default wake of 1 c ends at $H \approx 1.03$ at 4 deg. A requested wake longer than 1.5 c (`WAKE_LENGTH_LIMIT`) is not refused: `solve_viscous`, `solve_viscous_flapped` and `solve_viscous_batch` give a `UserWarning`, and the reason of each angle gets a note with the limit and its cause.
 
+## Local refinement at a sharp trailing edge
+
+The common edge speed depends on the last two panels of each
+surface (see [](panel2d.md)). The kinetic energy equation of
+M. Drela and M. B. Giles (1987) couples the speed change over each
+panel to the change in energy shape factor. A coarse end panel can
+make this balance sensitive to the station spacing. Transition near
+the edge can also move back and forth across a station. Halving the
+angle step leaves these intervals unchanged.
+
+Ventorum permits one local refinement in the free-air angle probe
+with input checks on. The probe must reach its iteration limit at
+full coupling. The largest residual must be in the energy equation
+at one of the three nodes of the edge extrapolation on one surface.
+It must be at least the solve tolerance and at most
+`COLD_SKIP_RESIDUAL`. The transition intervals must alternate or
+the running minimum must fail the usual decrease over the stagnation
+window. This last check also detects a stall below the early-stop
+floor.
+
+If both end stations on that surface are turbulent, bisect its last
+panel. The midpoint stays on the straight panel. Interpolate the
+three station variables there. Rebuild the influence matrices and
+the wake on this polygon. Interpolate the wake start values by
+distance from the edge. Solve again at the same angle. This solve has
+its own allowance of one angle work budget. It does not use the
+budget of the angle, and the work fields of the result include its
+iterations. Keep the same stream-function equation, Kutta condition,
+wake source check, station checks and convergence limits. A failed
+retry or a near-wake sawtooth leaves the ordinary continuation path
+available within the rest of the angle budget.
+
+Only the angle probe with the length weights of the wake map can
+start the retry. The wake-weight continuation cannot start it,
+because its solution must be on the input mesh. In a sweep, the probe
+runs after the warm path and gets only the rest of the angle budget.
+The probe can then stop before it identifies the stall, and the angle
+fails as before. The retry thus does not recover every angle of a
+sweep where it recovers a single-angle solve.
+
+The result field `edge_retry` is True for each angle that comes from
+the retry. The reason of that angle identifies the surface and the new
+panel count. The loads, wake and transition checks use the refined
+solution. By default the surface fields omit the added
+midpoint. Use `return_solve_mesh=True` in `solve_viscous` to see it.
+The next angle starts on the original mesh. Use `check_input=False`
+to keep the given mesh throughout. A sparse section that already
+uses the internal spline mesh has its own refinement check.
+Check the loads on a finer mesh even when the retry converges.
+
+For free-air NACA 0015 with a sharp edge at Re 161000 and Ncrit 9
+(180 panels), the retry gives a converged solution at 6 and 8 deg.
+At 6 deg the lift coefficient differs from that of XFOIL 6.99 by more
+than the limit of `test_against_xfoil` (3 % or 0.01). This is the
+known difference of the low-Re model against XFOIL (see the xfail
+reason of that test). The drag coefficient is within its limit.
+
 ## Near-wake sawtooth check
 
 The former end conditions discarded both stream-function equations.

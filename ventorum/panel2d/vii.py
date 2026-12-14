@@ -348,6 +348,8 @@ class NewtonResult:
     _station_solves: int = field(default=0, init=False, repr=False, compare=False)
     #: True when the sharp-edge wake check rejected a candidate (see :func:`_sharp_branch_reason`).
     _rejected: bool = field(default=False, init=False, repr=False, compare=False)
+    #: Side with a stalled energy equation in the sharp edge stencil, or None.
+    _edge_stall: int | None = field(default=None, init=False, repr=False, compare=False)
     #: First-pass state before a station correction (a start value only), or None.
     _seed: CaseState | None = field(default=None, init=False, repr=False, compare=False)
 
@@ -2121,6 +2123,11 @@ def _sharp_branch_reason(setup, state, ue):
     return None
 
 
+def _alternating(history):
+    """Return True if the last four pairs of transition intervals alternate."""
+    return len(history) >= 4 and history[-4:-2] == history[-2:] and history[-1] != history[-2]
+
+
 def _newton_iterations(setups, states, *, tol, max_iter, xp, device, dtype, verbose, omega0, stall_window,
                        stall_factor, divergence_factor, lm_trials, retry_window, fixed_drop=None):
     """Run the Newton iteration. Only the companion solve specifies a node choice."""
@@ -2282,7 +2289,7 @@ def _newton_iterations(setups, states, *, tol, max_iter, xp, device, dtype, verb
                     # a two-cycle. Keep the choice fixed in the line search.
                     history = intervals[i]
                     history.append(tuple(states[i].itr))
-                    cycle = len(history) >= 4 and history[-4:-2] == history[-2:] and history[-1] != history[-2]
+                    cycle = _alternating(history)
                     if omega[i] == 1.0 and (last_res[i] < max(STRUCTURE_RESIDUAL, tol) or cycle):
                         predict[i] = True
                     changed[k] = update(setups[i], states[i], omega[i], transition=allow,
@@ -2367,6 +2374,17 @@ def _newton_iterations(setups, states, *, tol, max_iter, xp, device, dtype, verb
                                    else ". No valid output comparison across an accepted step")
                     results[i] = NewtonResult(states[i], ue_h[k], False, it, float(res[k]), reason,
                                               int(n_lin[i]), "max_iter")
+                    # A two-cycle resets the residual window at each switch.
+                    # A fixed structure can stall below the early-stop floor.
+                    # Identify the limiting equation only after the full solve.
+                    if at_one and res[k] >= tol and setups[i].sys.layout.sharp[0]:
+                        flat = (stall_window > 0 and len(lm) > stall_window
+                                and lm[-1] > stall_factor * lm[-1 - stall_window])
+                        if flat or _alternating(intervals[i]):
+                            node, eqn = divmod(int(np.argmax(abs(R_h[k]))), 3)
+                            n = setups[i].n
+                            if eqn == 1 and (node < 3 or n - 3 <= node < n):
+                                results[i]._edge_stall = int(node >= n - 3)
                     done.append(k)
                 changed_prev[i] = changed[k]
             keep = [k for k in range(len(active)) if k not in done]
