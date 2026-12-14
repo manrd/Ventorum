@@ -72,7 +72,13 @@ from ventorum.airfoil import airfoil
 from ventorum.airfoil.naca import is_naca_designation
 from ventorum.core.datatypes import TabulatedAirfoil
 from ventorum.panel2d.solver import check_point
-from ventorum.panel2d.viscous import _check_viscous_inputs, _warn_low_re, check_chord_ref, solve_viscous
+from ventorum.panel2d.viscous import (
+    _check_viscous_inputs,
+    _warn_low_re,
+    check_base_drag,
+    check_chord_ref,
+    solve_viscous,
+)
 
 #: Start texts of the notes of :func:`ventorum.panel2d.viscous.row_from_result` that
 #: mark a converged angle whose loads must not be used: a near-wake sawtooth (a
@@ -378,6 +384,12 @@ class Ventorum2DPolarSource:
             settings.pop("moment_ref", None)
         else:
             settings["moment_ref"] = check_point(settings["moment_ref"], "moment_ref")
+        # The base drag option: False is the default (left out of the key,
+        # so that the key of a default polar does not change).
+        base_drag = settings.pop("base_drag", False)
+        check_base_drag(base_drag)
+        if base_drag:
+            settings["base_drag"] = True
         return settings
 
     def describe(self, **options: object) -> dict[str, Any]:

@@ -88,6 +88,39 @@ In the wake the skin friction is zero and the dissipation is doubled (two shear 
 \delta = \theta\left(3.15 + \frac{1.72}{H - 1}\right) + \delta^*.
 ```
 
+### Pressure recovery and separation
+
+M. Drela and M. B. Giles (1987) relate the turbulent
+skin friction, energy shape factor, dissipation and equilibrium stress.
+The lag equation above includes the pressure gradient. In the solver
+$c=\sqrt{C_\tau}$. Divide (C9) by $2\delta$ and move
+$d\ln u_e/d\xi$ to the left. The derivative is then
+$d\ln(c u_e)/d\xi$. The constants are $K_C=5.6$, $A=6.7$ and
+$B=0.75$ (see also K. J. Fidkowski, 2022, appendix B, table 2).
+The factor $4/3$ is $1/B$.
+
+The slip parameter in (C6) is $H^*(4-H)/(6H)$. It can be negative.
+A lower bound of zero would change both the equilibrium stress and
+the dissipation. The skin friction in (C5) approaches a negative
+constant as $H$ increases. It gives no reliable measure of the
+strength of reverse flow in a large separated region.
+
+The output $C_f$ uses the local edge dynamic pressure. For comparison
+with a stress based on free-stream dynamic pressure, use
+$C_f(u_e/U_\infty)^2$ with dimensional speeds [m/s]. Check the last
+reversal that extends to the trailing edge separately from a closed
+separation bubble.
+
+Early separation can persist on a cambered section with the same
+upper transition position and a finer mesh. Differences in pressure
+recovery and shape factor start upstream of reversal. They affect the
+stress lag and the displacement seen by the outer flow. Matching the
+trip alone does not match this coupled solution. Other published
+closures differ. For example, K. J. Fidkowski (2022, eqs. 55, 62 to 68
+and 77 to 79) limits the layer thickness and uses different dissipation
+and equilibrium relations. See also M. Drela (2014, sections 4.7 and
+4.11) for the relation between dissipation and pressure recovery.
+
 ## Transition (envelope $e^N$ method)
 
 (E1) Critical momentum-thickness Reynolds number:
@@ -112,7 +145,12 @@ The second form has no singular point where $\ell = 0$.
 
 (E4) Growth rate: $dN/d\xi = (dN/dRe_\theta)\,(m + 1)\ell/(2\theta)$ for $Re_\theta > Re_{\theta 0}$, and zero below. The switch is a jump of the published relation; the code keeps it. The discrete equations integrate it exactly inside an interval (see [](ibl2d_march.md)), so that the residuals stay continuous.
 
-At the transition point the shear-stress coefficient starts at $C_\tau = 0.7\,C_{\tau,EQ}$, evaluated with the turbulent closures at the state of the transition point (constant `TRANSITION_CTAU_FACTOR`). **This factor is the best reading of Drela and Giles (1987) and is to be checked against the paper.**
+At transition Ventorum sets $C_\tau = 0.7\,C_{\tau,EQ}$ with the
+turbulent closures at the transition point (constant
+`TRANSITION_CTAU_FACTOR`). **This factor is the best reading of Drela
+and Giles (1987) and is to be checked against the paper.**
+R. Li et al. (2022, after eq. 23) apply the factor to $\sqrt{C_\tau}$
+instead. These starts differ even for a fixed trip.
 
 ## Assumptions
 
@@ -143,6 +181,9 @@ The relations are valid for $H > 1$ (all relations divide by $H - 1$), $Re_\thet
 
 ## References
 
+- M. Drela, *Flight Vehicle Aerodynamics*, MIT Press, 2014, chapters 3 and 4.
+- K. J. Fidkowski, [A Coupled Inviscid-Viscous Airfoil Analysis Solver, Revisited](https://websites.umich.edu/kfid/MYPUBS/Fidkowski_2021_AIAAJ.pdf), AIAA Journal 60(5), 2022, pp. 2961-2971.
+- R. Li et al., [A Separated-Flow Model for 2-D Viscous Flows around Bluff Bodies Using the Panel Method](https://doi.org/10.3390/app12199652), Applied Sciences 12, 2022, 9652.
 - M. Drela and M. B. Giles, "Viscous-inviscid analysis of transonic and low Reynolds number airfoils", AIAA Journal 25(10), 1987, pp. 1347-1355.
 - M. Drela, "XFOIL: An analysis and design system for low Reynolds number airfoils", Lecture Notes in Engineering 54, Springer, 1989, pp. 1-12.
 - M. Drela, "Two-dimensional transonic aerodynamic design and analysis using the Euler equations", doctoral thesis, MIT Gas Turbine Laboratory Report 187, 1986.

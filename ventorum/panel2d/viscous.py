@@ -13,9 +13,11 @@ Newton iteration (see :mod:`ventorum.panel2d.vii`).
   friction, doubled dissipation) and a start from the sum of the two
   trailing-edge layers plus the trailing-edge gap.
 * Drag: ``Cd`` is the Squire-Young drag at the wake end (Squire and Young
-  1938); ``Cd_friction`` (skin friction along the surface) and
-  ``Cd_pressure`` (surface pressure integration) are independent checks; no
-  value is replaced by another.
+  1938). The sum of ``Cd_friction`` and ``Cd_pressure`` gives a separate
+  estimate from the wall loads. The option ``base_drag=True`` adds the
+  base loss of a blunt edge of S. F. Hoerner (1965), as applied by
+  F. Grasso (2014, AIAA 2014-0168, eq. 1), to ``Cd`` and to
+  ``Cd_pressure``. It is off by default.
 * Ground effect: the image method of the inviscid solver; the image body
   carries the mirror image of the real boundary layer and wake (equal
   source strengths), and there is no boundary layer on the ground. There is
@@ -369,16 +371,20 @@ class ViscousResult:
     Cl_circulation : float or np.ndarray
         Lift coefficient from the total circulation (2 Gamma / c) [-].
     Cd : float or np.ndarray
-        Profile drag coefficient, Squire-Young at the wake end [-].
+        Profile drag coefficient, Squire-Young at the wake end [-]. With
+        ``base_drag=True`` it includes the base drag of a blunt edge.
     Cd_friction : float or np.ndarray
         Skin-friction drag coefficient from the surface integration [-].
     Cd_pressure : float or np.ndarray
-        Pressure drag coefficient from the surface pressure integration [-].
+        Wall pressure drag coefficient [-]. With ``base_drag=True`` it
+        includes the base drag of a blunt edge.
     Cm : float or np.ndarray
         Pitching moment coefficient about the moment reference point
         (pressure only) [-]: ``moment_ref`` of :func:`solve_viscous`, by
         default the quarter-chord point on the chord line of the
-        reference geometry.
+        reference geometry. With ``base_drag=True`` the base drag changes
+        only the transfer of the moment from the quarter chord of the
+        solved contour.
     transition_positions : tuple of float or list of tuple
         Transition x/c on the upper and lower side [-] (1.0 when the layer
         stays laminar to the trailing edge). x/c is the projection on the
@@ -579,6 +585,12 @@ def _finite_real(value):
         return False
 
 
+def check_base_drag(base_drag):
+    """Raise a TypeError when *base_drag* is not True or False."""
+    if not isinstance(base_drag, (bool, np.bool_)):
+        raise TypeError(f"base_drag must be True or False, got {base_drag!r}.")
+
+
 def _check_viscous_inputs(*, ncrit=9.0, xtr=(1.0, 1.0), tol=1e-6, max_iter=50, step_deg=2.5):
     """Check transition, Newton settings and the flap step [deg] before a solve."""
     if not _finite_real(ncrit) or ncrit <= 0:
@@ -603,7 +615,7 @@ class _UnitChordTransition(NamedTuple):
 
 
 def prepare_case(body, alpha, re, *, ncrit, xtr, height, height_reference, wake_length, n_wake, chord_ref=None,
-                 moment_ref=None, pivot=None, reference=None, wake_weights="length"):
+                 moment_ref=None, pivot=None, reference=None, wake_weights="length", base_drag=False):
     """Return the CaseSetup of one angle, or raise a ValueError with the reason.
 
     *reference* is the stored reference geometry of an AirfoilShape input
@@ -613,6 +625,8 @@ def prepare_case(body, alpha, re, *, ncrit, xtr, height, height_reference, wake_
     shape itself is given. *wake_weights* is the map of the interior wake
     stations (see :class:`ventorum.panel2d.vii.CaseSetup`); only the
     wake-weight continuation of :func:`finish_angle` uses "first_mean".
+    *base_drag* adds the base loss of a blunt edge to the outputs (see
+    :class:`ventorum.panel2d.vii.CaseSetup`).
     """
     _check_viscous_inputs(ncrit=ncrit, xtr=xtr)
     if reference is not None and not isinstance(body, AirfoilShape):
@@ -627,7 +641,7 @@ def prepare_case(body, alpha, re, *, ncrit, xtr, height, height_reference, wake_
         sys_.x_over_c *= sys_.chord_ref
     else:
         xtr = (float(xtr[0]), float(xtr[1]))
-    return vii.CaseSetup(sys_, float(re), float(ncrit), xtr, wake_weights=wake_weights)
+    return vii.CaseSetup(sys_, float(re), float(ncrit), xtr, wake_weights=wake_weights, base_drag=bool(base_drag))
 
 
 def _attempt_setup(body, alpha, re, kw, ctl):
@@ -801,6 +815,7 @@ def solve_viscous(
     moment_ref: tuple[float, float] | None = None,
     check_input: bool = True,
     return_solve_mesh: bool = False,
+    base_drag: bool = False,
 ) -> ViscousResult:
     """Solve 2D viscous flow with fully simultaneous boundary-layer coupling.
 
@@ -941,6 +956,16 @@ def solve_viscous(
         redistribution the solver also solves a finer internal mesh and
         reports the load differences as an uncertainty of the fixed
         internal mesh (``details`` and ``reason``).
+    base_drag : bool
+        True adds the base pressure loss of a blunt trailing edge to
+        ``Cd`` and ``Cd_pressure`` (S. F. Hoerner 1965, as applied by
+        F. Grasso 2014, eq. 1) and transfers this force to the moment
+        reference point. False (default) reports the uncorrected values.
+        The option does not change the solution. The correlation is for
+        a fully separated turbulent base. It can give too much drag for a
+        gap smaller than the boundary-layer thickness at the trailing
+        edge, as on the default open NACA sections. See the theory
+        manual.
 
     Returns
     -------
@@ -959,6 +984,7 @@ def solve_viscous(
                          "(solve_viscous_batch runs on torch).")
     if not isinstance(return_solve_mesh, (bool, np.bool_)):
         raise TypeError(f"return_solve_mesh must be True or False, got {return_solve_mesh!r}.")
+    check_base_drag(base_drag)
     if not np.isfinite(Re) or Re <= 0.0:
         raise ValueError(f"Reynolds number must be positive, got {Re}.")
     rules = StopRules(stall_window=stall_window, stall_factor=stall_factor, divergence_factor=divergence_factor,
@@ -982,7 +1008,7 @@ def solve_viscous(
     order_up, order_dn = sweep_order(alphas)
     kw = dict(ncrit=ncrit, xtr=xtr, height=height, height_reference=height_reference,
               wake_length=wake_length, n_wake=n_wake, chord_ref=chord_ref, moment_ref=moment_ref, pivot=pivot,
-              reference=reference)
+              reference=reference, base_drag=bool(base_drag))
 
     def sweep(nodes):
         """Solve all angles on one mesh and return the rows by angle."""
@@ -2194,7 +2220,7 @@ def solve_viscous_flapped(
     **options
         Options passed to :func:`solve_viscous` (such as ``tol``,
         ``max_iter``, ``ncrit``, ``xtr``, ``height``, ``chord_ref``,
-        ``moment_ref``, etc.).
+        ``moment_ref``, ``base_drag``, etc.).
         ``work_budget`` (int, default :data:`WORK_BUDGET`) sets the
         iteration budget per continuation step [-]. The whole continuation
         has a total cap of 20 times the per-step budget.
@@ -2243,6 +2269,8 @@ def solve_viscous_flapped(
     divergence_factor = options.pop("divergence_factor", vii.DIVERGENCE_FACTOR)
     work_budget = options.pop("work_budget", WORK_BUDGET)
     lm_trials = options.pop("lm_trials", vii.LM_RETRY_TRIALS)
+    base_drag = options.pop("base_drag", False)
+    check_base_drag(base_drag)
 
     if backend != "numpy":
         raise ValueError(f"backend '{backend}' is not supported by solve_viscous_flapped; use 'numpy'.")
@@ -2257,7 +2285,8 @@ def solve_viscous_flapped(
     # supports the factor 20.
     total_cap = 20 * work_budget if work_budget > 0 else 0
     kw = dict(ncrit=ncrit, xtr=xtr, height=height, height_reference=height_reference,
-              wake_length=wake_length, n_wake=n_wake, chord_ref=chord_ref, moment_ref=moment_ref, pivot=pivot)
+              wake_length=wake_length, n_wake=n_wake, chord_ref=chord_ref, moment_ref=moment_ref, pivot=pivot,
+              base_drag=bool(base_drag))
 
     yh = 0.5 if y_hinge is None else float(y_hinge)
 

@@ -129,6 +129,10 @@ class ViscousCase:
         True (default) corrects an isolated coordinate error near the
         leading edge before the solve; False solves the section as
         given. See :func:`ventorum.panel2d.viscous.solve_viscous`.
+    base_drag : bool
+        True adds the base drag of a blunt trailing edge to ``Cd`` and
+        ``Cd_pressure``; False (default) reports the uncorrected values.
+        See :func:`ventorum.panel2d.viscous.solve_viscous`.
     """
 
     coordinates: np.ndarray
@@ -151,6 +155,7 @@ class ViscousCase:
     moment_ref: tuple | None = None
     height_reference: str = "pivot"
     check_input: bool = True
+    base_drag: bool = False
 
 
 class ViscousBatchResult(list):
@@ -174,7 +179,7 @@ class ViscousBatchResult(list):
 
     @property
     def Cd(self) -> np.ndarray:
-        """Return the Squire-Young drag coefficients [-]."""
+        """Return the Squire-Young drag coefficients (plus base drag when the case asks for it) [-]."""
         return self._arr("Cd")
 
     @property
@@ -184,7 +189,7 @@ class ViscousBatchResult(list):
 
     @property
     def Cd_pressure(self) -> np.ndarray:
-        """Return the pressure drag coefficients [-]."""
+        """Return the wall pressure drag coefficients (plus base drag when the case asks for it) [-]."""
         return self._arr("Cd_pressure")
 
     @property
@@ -256,6 +261,7 @@ def _case(c) -> ViscousCase:
         raise ValueError(f"height_reference must be 'pivot' or 'trailing_edge', got {out.height_reference!r}.")
     if not isinstance(out.check_input, (bool, np.bool_)):
         raise TypeError(f"check_input must be True or False, got {out.check_input!r}.")
+    vs.check_base_drag(out.base_drag)
     _reference(out)
     _rules(out)
     return out
@@ -309,7 +315,7 @@ def _seq_key(c: ViscousCase):
     return (coords.tobytes(), coords.shape, float(c.Re), c.height, float(c.ncrit), xtr, float(c.wake_length),
             int(c.n_wake), int(c.max_iter), float(c.tol), int(c.stall_window), float(c.stall_factor),
             float(c.divergence_factor), int(c.work_budget), int(c.lm_trials), chord, moment, pivot,
-            c.height_reference, _reference_key(c), bool(c.check_input))
+            c.height_reference, _reference_key(c), bool(c.check_input), bool(c.base_drag))
 
 
 def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=None) -> ViscousBatchResult:
@@ -363,7 +369,7 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
             reference = vs.section_reference(original)
         kw = dict(ncrit=c0.ncrit, xtr=tuple(c0.xtr), height=c0.height, height_reference=c0.height_reference,
                   wake_length=c0.wake_length, n_wake=c0.n_wake, chord_ref=chord, moment_ref=moment, pivot=pivot,
-                  reference=reference)
+                  reference=reference, base_drag=bool(c0.base_drag))
         plans.append({"idx": idx, "up": up, "dn": dn, "kw": kw, "body": body, "case": c0, "prev": None,
                       "first": None, "rows": {}, "states": {}, "rules": _rules(c0),
                       "cache": {"smoothed": input_note is not None},
