@@ -178,7 +178,7 @@ from ventorum.core.datatypes import (
     _LiftLookup,
     _same_interpolation,
 )
-from ventorum.core.errors import InputError
+from ventorum.core.errors import InputError, ValidityError
 from ventorum.core.trust import (
     FLOAT32_RESIDUAL_WARNING,
     REFINEMENT_RESIDUAL_UNRELIABLE,
@@ -2892,6 +2892,8 @@ def solve_viscous(
     whose polar is a table with a height axis raises ``ValueError``: give
     a free-air polar for its surface in the polar dict.
     """
+    if isinstance(aircraft, Aircraft) and aircraft.bodies:
+        raise ValidityError("The viscous solver does not support slender bodies.")
     if coupling == "v2_strip_ibl":
         warnings.warn("The V2 strip boundary-layer coupling is experimental. Check convergence and trust.",
                       RuntimeWarning, stacklevel=2)

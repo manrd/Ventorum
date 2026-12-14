@@ -7,6 +7,7 @@ import pytest
 
 import ventorum as vt
 from ventorum import gpu
+from ventorum.aero.system import lift_direction
 from ventorum.bodies import SlenderBody, interference_factors, isolated_loads
 from ventorum.core.errors import InputError, ValidityError
 from ventorum.reference.analytic3d import prolate_spheroid_coefficients
@@ -121,6 +122,12 @@ def test_loads_and_reference_point(method):
     assert result.totals.CDi == clean.totals.CDi
     assert result.totals.CDp == clean.totals.CDp
     assert result.totals.CD_total == clean.totals.CD_total
+    assert result.totals.e == clean.totals.e
+    surface_cl = result.totals.CL - sum(load.CL for load in loads)
+    assert result.totals.e == pytest.approx(surface_cl**2 / (np.pi * result.totals.AR * result.totals.CDi))
+    # With only the closed body, the total lift is the surface lift.
+    result = vt.analyze(replace(ac, bodies=bodies[1:]), fc, st)
+    assert result.totals.CL == clean.totals.CL
     assert result.totals.e == pytest.approx(result.totals.CL**2 / (np.pi * result.totals.AR * result.totals.CDi))
 
 
@@ -145,10 +152,12 @@ def test_munk_spheroid(method):
 def test_tail_wash_and_limits(method):
     st = _settings(method)
     fc = vt.FlightCondition(alpha=0.06)
-    ac = vt.Aircraft(surfaces=[_tail(), vt.LiftingSurface()])
+    right = replace(_tail(), is_symmetric=False, position=np.array([4., 0.3, 0.]))
+    ac = vt.Aircraft(surfaces=[right, vt.LiftingSurface(), right.mirrored()])
     clean = vt.analyze(ac, fc, st)
     ac.bodies = [_body()]
     result = vt.analyze(ac, fc, st)
+    assert "Body wash on Aft, Aft (mirror)." in result.details["notes"]
     assert result.spanwise[0].local_lift.sum() > clean.spanwise[0].local_lift.sum()
     assert result.spanwise[0].gamma.sum() > clean.spanwise[0].gamma.sum()
     assert result.totals.CL > clean.totals.CL
@@ -164,12 +173,14 @@ def test_tail_wash_and_limits(method):
 @pytest.mark.parametrize("method", METHODS)
 def test_fin_sidewash_and_sideslip_symmetry(method):
     st = _settings(method)
-    ac = vt.Aircraft(surfaces=[vt.LiftingSurface(), _tail(vertical=True)])
+    fin = replace(_tail(vertical=True), position=np.array([4., 0., 0.2]))
+    ac = vt.Aircraft(surfaces=[vt.LiftingSurface(), fin])
     fc = vt.FlightCondition(alpha=0.04, beta=0.025)
     clean = vt.analyze(ac, fc, st)
     ac.bodies = [_body(), SlenderBody([-3, 0], [0, 0.25], [0, 0.35])]
     plus, zero, minus = _batch(ac, st, [fc, replace(fc, beta=0.), replace(fc, beta=-fc.beta)],
                                 continuation=False)
+    assert all("Body wash on Aft." in case.details["notes"] for case in (plus, zero, minus))
     assert abs(plus.spanwise[1].gamma.sum()) > abs(clean.spanwise[1].gamma.sum())
     for key in ("CY", "Cl", "Cn"):
         assert abs(getattr(zero.totals, key)) < 1e-14
@@ -191,6 +202,7 @@ def test_sweep_and_batch_match_single(method):
     for results in (sweep, _batch(ac, st, cases)):
         for actual, expected in zip(results, singles, strict=True):
             assert actual.converged and not actual.symmetry_used
+            assert "Body wash on Aft." in actual.details["notes"]
             np.testing.assert_allclose(actual.details["gamma"], expected.details["gamma"], rtol=1e-12, atol=1e-14)
             np.testing.assert_allclose(_values(actual), _values(expected), rtol=1e-12, atol=1e-14)
             assert actual.details["body_loads"][0].Cm == expected.details["body_loads"][0].Cm
@@ -214,6 +226,115 @@ def test_carry_over(method, span, band):
         joined = vt.Aircraft(surfaces=[vt.LiftingSurface(semi_span=span - r)], S_ref=ac.S_ref)
         reference = sum(interference_factors(tau)) * vt.analyze(joined, fc, st).totals.CL
         assert abs(result.totals.CL / reference - 1) < band
+
+
+def _tail_lift(result):
+    """Return the lift [N] of the second surface in wind axes."""
+    strips = result.details["lattice"].surfaces[1].strips
+    return result.details["loads"].strip_force[strips].sum(axis=0) @ lift_direction(result.condition.alpha)
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("span, band", [(4., 0.06), (2., 0.10)])
+def test_tail_carry_over(method, span, band):
+    # Isolate the tail from the main wing wake. Use the same chord [m],
+    # bands and joined exposed span as in the wing check (NACA 962 and 1307).
+    st = vt.SolverSettings(solver_type=method, n_panels=20, n_chord=4 if method == "vlm" else 1)
+    fc = vt.FlightCondition(alpha=0.04)
+    wing = vt.LiftingSurface(position=np.array([0., 0., 50.]))
+    tail = vt.LiftingSurface(name="Tail", semi_span=span, position=np.array([4., 0., 0.]))
+    clean = vt.analyze(vt.Aircraft(surfaces=[wing, tail]), fc, st)
+    for tau in np.arange(1, 7) / 20:
+        radius = tau * span
+        ac = vt.Aircraft(surfaces=[wing, tail], bodies=[_body(radius)])
+        result = vt.analyze(ac, fc, st)
+        assert result.totals.CL == clean.totals.CL
+        np.testing.assert_array_equal(result.details["gamma"], clean.details["gamma"])
+        assert "Body wash on no surfaces." in result.details["notes"]
+        joined = vt.Aircraft(surfaces=[wing, replace(tail, semi_span=span - radius)])
+        reference = sum(interference_factors(tau)) * _tail_lift(vt.analyze(joined, fc, st))
+        assert abs(_tail_lift(result) / reference - 1) < band
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("height", [0.4, 0.21])
+def test_t_tail_wash_convergence(method, height):
+    # Check both a high tail and a tail only 0.01 m above the cylinder.
+    tail = replace(_tail(), position=np.array([4., 0., height]))
+    ac = vt.Aircraft(surfaces=[vt.LiftingSurface(), tail])
+    fc = vt.FlightCondition(alpha=0.06)
+    increments = []
+    for count in (10, 20, 30, 40, 50, 60):
+        settings = replace(_settings(method), n_panels=count)
+        clean = vt.analyze(ac, fc, settings)
+        washed = vt.analyze(replace(ac, bodies=[_body()]), fc, settings)
+        assert "Body wash on Aft." in washed.details["notes"]
+        increments.append(_tail_lift(washed) - _tail_lift(clean))
+    if height == 0.4:
+        assert all(value < 0 for value in increments)
+    else:
+        # The coarsest mesh misses the downwash above the centre line.
+        assert increments[0] > 0
+        assert all(value < 0 for value in increments[1:])
+    changes = np.abs(np.diff(increments))
+    assert changes[-1] < changes[0]
+    assert changes[-1] < 0.001 * abs(increments[-1])
+    assert abs(increments[-1] - increments[-3]) < 0.001 * abs(increments[-1])
+
+
+@pytest.mark.parametrize("profile", ["linear", "spheroid"])
+def test_crossing_between_lattice_nodes(profile):
+    # Even a small body can enter a strip between the edge nodes.
+    tail = _tail()
+    wing = vt.LiftingSurface()
+    fc = vt.FlightCondition(alpha=0.04)
+    st = replace(_settings("linear"), n_panels=4, spacing="uniform")
+    size = [0., 0.06, 0.]
+    body = SlenderBody([4.1, 4.3, 4.5], size, size, position=[0., 0.25, 0.], profile=profile)
+    clean = vt.analyze(vt.Aircraft(surfaces=[wing, tail]), fc, st)
+    result = vt.analyze(vt.Aircraft(surfaces=[wing, tail], bodies=[body]), fc, st)
+    np.testing.assert_array_equal(result.details["gamma"], clean.details["gamma"])
+    assert "Body wash on no surfaces." in result.details["notes"]
+
+
+def test_body_wash_selection():
+    # Check the local frame, the elliptic height and the centre offset.
+    body = _body(width=[0., 0.8, 0.8, 0.], centerline_z=[0., 0.1, 0.1, 0.], roll=np.pi/2)
+    high = replace(_tail(), name="High", position=np.array([4., 0., 0.41]))
+    mid = replace(_tail(), name="Mid", position=np.array([4., 0., 0.3]))
+    close = replace(_tail(), name="Short", position=np.array([1.9, 0., 1.]))
+    forward = replace(_tail(), name="Canard", position=np.array([-3., 0., 1.]))
+    ac = vt.Aircraft(surfaces=[vt.LiftingSurface(), high, mid, close, forward], bodies=[body])
+    result = vt.analyze(ac, vt.FlightCondition(alpha=0.04), _settings("vlm"))
+    assert "Body wash on High." in result.details["notes"]
+    assert all("Body wash" not in msg for msg in result.totals.trust.warnings)
+
+
+def test_cross_section_inside_strip():
+    from types import SimpleNamespace
+
+    from ventorum.bodies.lattice import _crosses_body
+
+    # A strip normal to the body axis encloses a complete section.
+    face = SimpleNamespace(edge_le=np.array([[4., -1., -1.], [4., 1., -1.]]),
+                           edge_te=np.array([[4., -1., 1.], [4., 1., 1.]]))
+    assert _crosses_body(face, _body(position=[0., 0.5, -0.5]))
+    # The corner lies inside the bounding box but outside the ellipse.
+    assert not _crosses_body(face, _body(position=[0., 1.15, 1.15]))
+
+
+def test_tail_with_several_bodies():
+    tail = replace(_tail(), position=np.array([4., 0., 0.3]), dihedral=0.1)
+    surfaces = [vt.LiftingSurface(), tail]
+    clear = _body()
+    crossing = _body(position=[0., 0., 0.3])
+    st = _settings("linear")
+    fc = vt.FlightCondition(alpha=0.04)
+    clean = vt.analyze(vt.Aircraft(surfaces=surfaces), fc, st)
+    for bodies in ([clear, crossing], [crossing, clear]):
+        result = vt.analyze(vt.Aircraft(surfaces=surfaces, bodies=bodies), fc, st)
+        np.testing.assert_array_equal(result.details["gamma"], clean.details["gamma"])
+        assert "Body wash on no surfaces." in result.details["notes"]
 
 
 def test_validity_and_trust():
@@ -300,7 +421,8 @@ def test_matrix_and_strip_onset():
     from ventorum.aero.loads import strip_onset_speed
     from ventorum.solvers.core import assemble_llt_linear
 
-    ac = vt.Aircraft(surfaces=[vt.LiftingSurface(), _tail()], bodies=[_body()], ref_point=[1.5, 0, 0])
+    tail = replace(_tail(), position=np.array([4., 0., 0.4]))
+    ac = vt.Aircraft(surfaces=[vt.LiftingSurface(), tail], bodies=[_body()], ref_point=[1.5, 0, 0])
     st = _settings("linear")
     fc = vt.FlightCondition(alpha=0.04, q=0.12)
     result = vt.analyze(ac, fc, st)

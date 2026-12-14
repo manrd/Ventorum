@@ -73,9 +73,9 @@ def isolated_loads(
 ) -> BodyLoads:
     """Compute the isolated free-air loads by cross-flow momentum.
 
-    Use Munk's moment and the added mass of an elliptic section. The
-    vertical added mass gives Multhopp's width-squared integral. Integrate
-    by parts to retain the exact endpoint terms at a blunt base.
+    Use the Munk moment with Multhopp's elliptic-section weighting,
+    without the wing-induced upwash and downwash on the body.
+    Integrate by parts to retain the exact endpoint terms at a blunt base.
     For a spheroid, apply the finite-body factor to the potential
     cross force at every station. See H. J. Allen and E. W. Perkins
     (NACA Report 1048, equation 2) for the linear term and L. H. Jorgensen

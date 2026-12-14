@@ -1,7 +1,3 @@
----
-orphan: true
----
-
 # Add a slender body to a wing and tail
 
 Use `vlm`, `linear` or `nonlinear` in free air. Keep the wing continuous
@@ -21,7 +17,7 @@ from ventorum.bodies import SlenderBody
 
 wing = vt.LiftingSurface(name="Wing", semi_span=5.0)
 tail = vt.LiftingSurface(
-    name="Tail", semi_span=2.0, position=np.array([4.0, 0.0, 0.0]),
+    name="Tail", semi_span=2.0, position=np.array([4.0, 0.0, 0.7]),
     sections=[vt.WingSection(y_frac=eta, chord=0.7) for eta in (0.0, 1.0)],
 )
 body = SlenderBody(
@@ -34,6 +30,7 @@ result = vt.analyze(aircraft, alpha_deg=4.0, solver="vlm")
 for part, load in zip(aircraft.bodies, result.details["body_loads"]):
     print(part.name, load.CL, load.CY, load.Cm, load.Cn)
 print(result.totals.Cm, result.totals.trust.warnings)
+print(result.details["notes"])
 ```
 
 Set `position` in m and `roll`, `pitch` and `yaw` in rad to place a body.
@@ -41,13 +38,34 @@ Use `centerline_z` for section centre offsets in m. For twin floats, add
 both the original and its `mirrored()` copy. Only the lifting surfaces
 set the automatic reference area, span and chord.
 
-## Read the loads
+## Check which surfaces receive body wash
 
 The [C-light model](../theory/bodies.md) keeps the lift over the fuselage
-on the wing. The body changes the onset flow on exposed tail points.
-The solver treats a separate surface as a tail when its entire leading
-edge is aft of the main wing root trailing edge. A surface joined to the
-main wing stays part of that wing. Surface names do not select the tail.
+on the continuous surface. A surface that passes through a body section
+already carries this lift. The solver excludes the whole surface from
+direct body wash, including its exposed strips.
+
+Check `result.details["notes"]` for the names of the surfaces that
+receive body wash. The solver uses the geometry to select them. The
+main wing has the largest projected area. Its joined surfaces stay
+part of the wing. A separate surface receives wash only if its entire
+leading edge is aft of the main wing root trailing edge and it clears
+the interior of every body.
+
+| Configuration | How the rule applies |
+| --- | --- |
+| Canard | A forward surface receives no body wash. |
+| T-tail | The horizontal tail above the body receives wash. |
+| V-tail | A V-tail that crosses the body receives no wash. Separate panels clear of the body can receive wash. |
+| Fin | A fin that starts at the skin and extends above it receives wash. A fin that starts inside the body does not. |
+| Short-coupled tail | If any part of the leading edge overlaps the main wing root in x, the tail receives no wash. |
+| Tandem wings | The aft wing can receive wash if the forward wing is the main wing and the aft wing meets both geometric conditions. |
+
+For a gapped tail, give each exposed half as a separate surface.
+Near the body, refine the spanwise mesh until the change in tail lift
+with the body is stable. A coarse mesh can give the wrong sign.
+
+## Read the loads
 
 Each `BodyLoads` entry gives the direct contribution in input order.
 Its `force` [N] and `moment` [N m] use geometry axes. The moment is about
@@ -56,6 +74,8 @@ reference values as the totals. Positive `Cm` is nose up. Positive `Cn`
 is nose right. A closed, straight body in uniform flow can have a moment
 with zero net lift and side force. A finite base can give both forces.
 The change in tail lift appears in the surface results.
+The solver uses the Munk moment with Multhopp's elliptic-section weighting,
+without the wing-induced upwash and downwash on the body.
 
 Use `analyze_sweep` for several angles. With `solve_batch`, first call
 the solver's `build` method with the aircraft. It takes a copy of the
@@ -68,12 +88,14 @@ bodies. Build again after a geometry change. The low-level mesh builder
   fineness and the ratio of radius to wing semi-span.
 - The body is inviscid. The model does not predict afterbody separation,
   apply body wash to the wing or add an induced drag term for the body.
-  The tail circulation can change the induced drag. Compute
+  The tail circulation can change the induced drag. Span efficiency
+  `e` uses the lift of the surfaces only, including the effect of wash.
+  Compute
   [parasite drag](../theory/parasite_drag.md) separately.
 - Use free air only. The lattice solvers reject ground effect with bodies.
-  Fourier and 3D panel analyses do not support these bodies. Call
-  `ventorum.bodies.check_body_support(aircraft, solver_type)` before
-  selecting a solver to catch an unsupported method.
+  Fourier, 3D panel, viscous and unsteady analyses raise `ValidityError`
+  for aircraft with bodies. Agent tools report `invalid_method` for
+  this error.
 - Body cases run on the CPU. Check `result.details["dispatch"]` for the
   reason. Adjoint gradients raise `GradientScopeError`.
 

@@ -9,8 +9,10 @@ gives a pitching or yawing moment. This is the Munk moment.
 
 `ventorum.bodies.isolated_loads` gives the contribution of **one body in
 free air**. The vortex lattice and both numerical lifting lines add the
-loads of each body in `Aircraft.bodies`. They also apply body wash to the
-tail. See [how to add a body](../user/how_to_bodies.md).
+loads of each body in `Aircraft.bodies`. They use the Munk moment with
+Multhopp's elliptic-section weighting, without the wing-induced upwash
+and downwash on the body. They also apply body wash to separate tails
+clear of the body. See [how to add a body](../user/how_to_bodies.md).
 
 ## Geometry
 
@@ -172,6 +174,9 @@ $$
 `interference_factors` returns the wing factor first. Near $t=1$ it uses
 $\arctan(t)=\pi/4-\arctan((1-t)/(1+t))$ to avoid cancellation.
 Applying these factors to a continuous wing would count the root lift twice.
+The same rule applies to a continuous tail that passes through a body
+section. Adding wash to the outboard strips of that tail would also
+count part of its lift twice.
 
 For the check only, join the two exposed panels to make a wing of
 semi-span $s-R$ in m. Use the original reference area for both solves.
@@ -191,7 +196,10 @@ reported in the summary of [NACA Report 1307](https://ntrs.nasa.gov/citations/19
 That report compares its estimates with experiments. Here the bands
 apply to the relative difference from the interference estimate only.
 They give no error guarantee for other planforms or for the complete
-aircraft. A separate check requires the exact clean-wing circulation.
+aircraft. The tail check uses the same bands and the same joined-span
+estimate for the tail force. It puts the wing far above the tail to
+isolate the tail from the wing wake. Both checks require the exact
+circulation of the lifting surfaces without the body.
 
 ### Body wash on the tail
 
@@ -221,11 +229,15 @@ The vertical diameter gives sidewash $-V\beta R^2/z^2$.
 
 Integrate on the full centre line with Gauss quadrature. Subdivide long
 intervals near the targets. Transform the velocity to geometry axes.
-Only the lateral and vertical components enter the onset. A tail is a
-separate surface with its leading edge aft of the main root trailing
-edge. Exclude the main wing and its joined surfaces. Apply each body's
-external field only at points outside its sections. The lattice still
-spans the centre section of the tail.
+Only the lateral and vertical components enter the onset. Exclude the
+main wing and its joined surfaces. The entire leading edge of a tail
+must be aft of the main root trailing edge. Check the strip faces in
+each body's local axes. Split each strip between its leading and
+trailing edges into triangles. At each axial station a triangle cuts
+the section plane along a segment. If any point on such a segment
+satisfies $(y/a)^2+[(z-z_c)/b]^2<1$, exclude the whole surface from
+wash. This check includes crossings between lattice nodes. Contact
+at the skin alone permits wash. Evaluate the field at exterior points.
 
 With $\delta\mathbf u_T$ the sum of these two-component perturbations,
 the onset at a tail point is
@@ -242,6 +254,26 @@ at each bound vortex and surface leg. Add the direct body forces and
 moments about the same reference point to these surface loads. Keep the
 Trefftz plane calculation on the solved circulation. The body adds no
 induced drag term. A change in tail circulation can change the drag.
+Compute span efficiency from the surface lift before adding the direct
+body lift,
+
+$$
+e=\frac{C_{L,\rm surfaces}^2}{\pi\,AR\,C_{D_i}} .
+$$
+
+### Mesh sensitivity near the body
+
+The wash above a circular section changes sign across the span. A
+coarse spanwise mesh can miss the downwash closest to the centre line.
+The T-tail test in `tests/test_body_lattice.py` subtracts the tail lift
+without the body from the tail lift with the body on each mesh. It
+refines the mesh from 10 to 60 panels per semi-span. With a clearance
+of 0.01 m above a cylinder of radius 0.2 m, the coarsest mesh gives
+the opposite sign to the fine meshes. With a clearance of 0.2 m, the
+sign is the same on all meshes. For both clearances the test requires
+the changes from 40 to 60 and from 50 to 60 panels to stay below 0.1%
+of the final increment. All three solvers meet this check without a
+blend at the skin. Check convergence again for a different geometry.
 
 ### Isolated image check
 
@@ -258,7 +290,9 @@ exact for the complete body in uniform flow. Its use with rates or a
 prescribed separation station ahead of the tail is an approximation.
 The model excludes viscous cross-flow, base drag, a prediction of
 afterbody separation, direct body wash on the wing, wing wash on the
-body and ground loads. The line field is singular on the axis. Treat
+body and ground loads. Later stages will address Multhopp's wing-induced
+flow factor and the effect of wing downwash at the tail on the body
+cross-flow. The line field is singular on the axis. Treat
 values near the body surface with caution. A warning flags fineness
 below the smallest spheroid in the load checks or a ratio above the
 largest one in the carry-over check. The ratio uses the maximum width

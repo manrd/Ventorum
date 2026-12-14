@@ -2074,6 +2074,10 @@ class PanelMethodSolver(BaseSolver):
         """
         ac = as_aircraft(aircraft)
         validate_aircraft(ac)
+        if ac.bodies:
+            from ventorum.bodies import check_body_support
+
+            check_body_support(ac, self.name)
         _validate_solver_settings(settings, panel_surfaces=ac.surfaces)
         is_single = isinstance(condition, FlightCondition)
         cond_list: list[FlightCondition] = [condition] if is_single else list(condition)

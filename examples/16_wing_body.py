@@ -10,7 +10,7 @@ def main():
     """Show the body moment and the change in tail lift at positive incidence."""
     wing = vt.LiftingSurface(name="Wing", semi_span=5.0)
     tail = vt.LiftingSurface(
-        name="Tail", semi_span=2.0, position=np.array([4.0, 0.0, 0.0]),
+        name="Tail", semi_span=2.0, position=np.array([4.0, 0.0, 0.7]),
         sections=[vt.WingSection(y_frac=eta, chord=0.7) for eta in (0.0, 1.0)],
     )
     body = SlenderBody(
@@ -30,6 +30,8 @@ def main():
         print(f"{label:14} {t.CL:9.5f}  {t.CY:9.5f}  {t.Cm:9.5f}  {t.Cn:9.5f}  {t.CDi:9.5f}")
     load = result.details["body_loads"][0]
     print(f"Fuselage alone gives Cm = {load.Cm:.5f} and Cn = {load.Cn:.5f}.")
+    for note in result.details["notes"]:
+        print(note)
     delta = result.spanwise[1].local_lift - clean.spanwise[1].local_lift
     print(f"Change in local lift at the right tail tip strip = {delta[-1]:+.4f} N/m.")
 

@@ -29,6 +29,7 @@ how_to_sweeps
 how_to_mesh_convergence
 how_to_check_airfoil
 how_to_ground_effect
+how_to_bodies
 how_to_trim
 how_to_control_derivatives
 how_to_rate_derivatives

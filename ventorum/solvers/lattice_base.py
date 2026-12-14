@@ -962,6 +962,8 @@ class LatticeSolver(BaseSolver):
         }
         if "body_loads" in loads.extras:
             res.details["body_loads"] = loads.extras["body_loads"]
+            # Report the selection separately from the trust warnings.
+            res.details["notes"] = [*notes, lattice.geom_cache["body_model"].wash_note]
         if margin is not None:
             res.details["section_feedback_margin"] = margin
         mesh = getattr(lattice, "mesh_warnings", ())

@@ -52,6 +52,7 @@ from ventorum.core.errors import InputError
 from ventorum.unsteady.derivatives import (
     MIN_TRUST_WAKE_CHORDS,
     _build_unsteady_trust,
+    _check_unsteady_bodies,
     _json_float,
 )
 from ventorum.unsteady.freeflight import (
@@ -905,6 +906,7 @@ def free_flight(
     starting wake moves aft with the march and changes the induced flow a
     little. A longer ``initial_wake_length`` makes it smaller.
     """
+    _check_unsteady_bodies(geometry)
     if (t_end is None) == (n_steps is None):
         raise InputError("Give exactly one of t_end [s] or n_steps (not both and not neither).")
     if store not in _STORE_OPTIONS:
@@ -1113,6 +1115,7 @@ def free_flight_batch(
         If the mean geometry touches or crosses the ground plane when
         ``condition.h`` is set.
     """
+    _check_unsteady_bodies(geometry)
     if (t_end is None) == (n_steps is None):
         raise InputError("Give exactly one of t_end [s] or n_steps (not both and not neither).")
     if store not in _STORE_OPTIONS:

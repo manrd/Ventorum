@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
+from numpy.polynomial import Polynomial
 from scipy.spatial import cKDTree
 
 from ventorum.aero.system import freestream_direction, rotation_velocity
@@ -15,6 +16,83 @@ from ventorum.geometry.lattice import VortexLattice
 from ventorum.utils.validation import _check_type
 
 _NODES, _WEIGHTS = np.polynomial.legendre.leggauss(16)
+
+
+def _linear(values):
+    """Interpolate two end values on the unit interval."""
+    return Polynomial([values[0], values[1] - values[0]])
+
+
+def _crosses_sections(body, centres, x, start, end):
+    """Check a family of parallel segments against one body interval [m].
+
+    At each x the triangle cuts the section plane along a segment.
+    Its two ends vary linearly between the limits of the interval.
+    Contact without penetration leaves the surface exposed.
+    """
+    zc = np.interp(x, body.x, centres)
+    if body.profile == "spheroid":
+        station = _linear(x)
+        a2 = b2 = (body.width[1] / body.length)**2 * (station - body.x[0]) * (body.x[-1] - station)
+    else:
+        a2 = _linear(np.interp(x, body.x, body.width) / 2)**2
+        b2 = _linear(np.interp(x, body.x, body.height) / 2)**2
+
+    y, z = _linear(start[:, 0]), _linear(start[:, 1] - zc)
+    v, w = _linear(end[:, 0]), _linear(end[:, 1] - zc)
+    # A first crossing is at a segment end or at a tangent to its line.
+    # Test the extrema of both end residuals and the line residual.
+    # The line direction is constant, even when a segment shrinks to a point.
+    dy, dz = (end - start).sum(axis=0)
+    residuals = (b2*y*y + a2*z*z - a2*b2, b2*v*v + a2*w*w - a2*b2,
+                 (dz*y - dy*z)**2 - (dz*dz*a2 + dy*dy*b2))
+    candidates = [0., 1.]
+    for residual in residuals:
+        candidates.extend(r.real for r in residual.deriv().roots() if np.isreal(r) and 0 < r.real < 1)
+
+    # Clamp the closest point in the ellipse metric to the finite segment.
+    t = np.asarray(candidates)
+    aa, bb = a2(t), b2(t)
+    py, pz = y(t), z(t)
+    sy, sz = v(t) - py, w(t) - pz
+    length2 = bb*sy*sy + aa*sz*sz
+    u = np.clip(-(bb*py*sy + aa*pz*sz) / np.where(length2 > 0, length2, 1.), 0, 1)
+    return np.any((aa > 0) & (bb > 0) & (bb*(py + u*sy)**2 + aa*(pz + u*sz)**2 < aa*bb))
+
+
+def _crosses_body(surface, body):
+    """Check the full strip faces [m] in body axes, including gaps between lattice nodes."""
+    origin, axes = body._frame()
+    le = (surface.edge_le - origin) @ axes
+    te = (surface.edge_te - origin) @ axes
+    centres = np.zeros_like(body.x) if body.centerline_z is None else body.centerline_z
+    a, b = body.width.max() / 2, body.height.max() / 2
+    lower = [body.x[0], -a, centres.min() - b]
+    upper = [body.x[-1], a, centres.max() + b]
+    faces = np.stack((le[:-1], le[1:], te[1:], te[:-1]), axis=1)
+    overlap = np.all((faces.max(axis=1) > lower) & (faces.min(axis=1) < upper), axis=1)
+    for face in faces[overlap]:
+        for tri in (face[[0, 1, 2]], face[[0, 2, 3]]):
+            # Split at the middle vertex. Each half has a base at fixed x.
+            p, q, r = tri[np.argsort(tri[:, 0])]
+            if p[0] == r[0]:
+                halves = [(p, q, r)]
+            else:
+                mid = p + (r - p) * ((q[0] - p[0]) / (r[0] - p[0]))
+                halves = [(tip, q, mid) for tip in (p, r) if tip[0] != q[0]]
+            for tip, left, right in halves:
+                dx = left[0] - tip[0]
+                if dx == 0:
+                    cuts = np.array([0., 1.])
+                else:
+                    cuts = np.unique(np.clip((body.x - tip[0]) / dx, 0, 1))
+                for lo, hi in zip(cuts[:-1], cuts[1:]):
+                    t = np.array([lo, hi])
+                    start = tip[1:] + t[:, None] * (left[1:] - tip[1:])
+                    end = tip[1:] + t[:, None] * (right[1:] - tip[1:])
+                    if _crosses_sections(body, centres, tip[0] + t * dx, start, end):
+                        return True
+    return False
 
 
 def _quadrature(body, targets, z):
@@ -48,7 +126,7 @@ def _transverse_velocity(
     its transverse added mass divided by density (J. N. Newman, Marine
     Hydrodynamics, chapter 4). Use the local incidence [rad] of Munk's
     cross flow, including rotation about the moment reference point [m].
-    The external field applies only to the exposed part of the tail.
+    Only tails clear of all body sections receive this external field.
     """
     origin, axes = body._frame()
     local = (targets - origin) @ axes
@@ -99,6 +177,7 @@ class _BodyModel:
     tail: np.ndarray
     symmetric: bool
     warnings: tuple[str, ...]
+    wash_note: str
 
     def wash(self, points, strips, condition, ref_point):
         """Return the wash [m/s] at points [m] with their lattice strip indices."""
@@ -110,10 +189,12 @@ class _BodyModel:
         return velocity
 
     def add_loads(self, loads, condition, S_ref, b_ref, c_ref, ref_point):
-        """Add the Munk and Multhopp loads about the same reference point [m].
+        """Add the isolated loads about the same reference point [m].
 
-        Use the aircraft area [m^2], span and chord [m]. The continuous
-        wing carries the root lift. No body term enters the induced drag.
+        Use the Munk moment with Multhopp's elliptic-section weighting,
+        without the wing-induced upwash and downwash on the body.
+        Use the aircraft area [m^2], span and chord [m]. Keep the surface
+        span efficiency because the body adds no induced drag.
         """
         bodies = [isolated_loads(body, condition, S_ref, b_ref, c_ref, ref_point) for body in self.bodies]
         loads.extras["body_loads"] = bodies
@@ -126,8 +207,6 @@ class _BodyModel:
             totals.Cl += body.Cl
             totals.Cm += body.Cm
             totals.Cn += body.Cn
-        if totals.CDi > 1e-12:
-            totals.e = totals.CL**2 / (np.pi * totals.AR * totals.CDi)
 
 
 def bind_bodies(lattice: VortexLattice, aircraft: Aircraft) -> None:
@@ -151,10 +230,17 @@ def bind_bodies(lattice: VortexLattice, aircraft: Aircraft) -> None:
     wing = groups == groups[lattice.surfaces[main].strips.start]
     aft = aircraft.root_point("te")[0]
     tail = np.zeros(lattice.n_strips, dtype=bool)
+    names = []
     for surface in lattice.surfaces:
-        if not wing[surface.strips.start] and np.min(surface.edge_le[:, 0]) > aft:
-            tail[surface.strips] = True
+        if wing[surface.strips.start] or np.min(surface.edge_le[:, 0]) <= aft:
+            continue
+        # A continuous tail already carries the lift across the body.
+        if any(_crosses_body(surface, body) for body in aircraft.bodies):
+            continue
+        tail[surface.strips] = True
+        names.append(surface.name)
     bodies = tuple(body.clone() for body in aircraft.bodies)
     symmetric = not tail.any() or all(b.position[1] == b.roll == b.yaw == 0 for b in bodies)
-    model = _BodyModel(bodies, tail, symmetric, tuple(warnings))
+    note = "Body wash on " + (", ".join(names) or "no surfaces") + "."
+    model = _BodyModel(bodies, tail, symmetric, tuple(warnings), note)
     lattice.geom_cache = {**lattice.geom_cache, "body_model": model}
