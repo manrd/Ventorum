@@ -267,6 +267,79 @@ def test_nonconverged_points_are_absent():
     assert "2 of 2 alpha dropped" in polar.name
 
 
+def test_failed_flap_sweep_uses_deflection_continuation(tmp_path, monkeypatch):
+    """Retry from the clean section and apply the same checks to the new rows."""
+    import ventorum.aero.polar_source_v2d as module
+    from ventorum.panel2d import viscous
+
+    calls = []
+
+    def failed(shape, angles, re, **options):
+        calls.append((shape, angles, re, options))
+        result = _fake_viscous_result(angles)
+        result.converged[:] = False
+        return result
+
+    def continuation(shape, angles, re, *, x_hinge, y_hinge, deflection_deg, **options):
+        direct, requested, reynolds, settings = calls[0]
+        assert shape.reference is None
+        assert (x_hinge, y_hinge, deflection_deg) == (0.7, 0.25, -8.0)
+        target = shape.with_flap(x_hinge, deflection_deg, y_hinge)
+        np.testing.assert_array_equal(target.coords, direct.coords)
+        np.testing.assert_array_equal(angles, requested)
+        assert re == reynolds
+        assert settings.pop("check_input") is False
+        assert settings.pop("return_solve_mesh") is True
+        assert options == settings
+        calls.append((shape, angles, re, options))
+        result = _fake_viscous_result(angles, options["height"])
+        result.converged[1] = False
+        result.reason = ["converged", "stagnation", "converged; transition rule: invalid", "converged"]
+        return result
+
+    monkeypatch.setattr(module, "solve_viscous", failed)
+    monkeypatch.setattr(viscous, "solve_viscous_flapped", continuation)
+    source = Ventorum2DPolarSource(cache=PolarCache(tmp_path), n_panels=80)
+    args = (_scaled_4412(2.0, LE_OFFSET), 1e6, [3.0, 0.0, 1.0, 2.0])
+    options = dict(flap=(0.7, 0.25, -8.0), height=0.4, tol=1e-5, ncrit=8.0,
+                   xtr=(0.3, 0.6), chord_ref=2.4, moment_ref=(0.7, 0.2),
+                   check_input=False, return_solve_mesh=True)
+    for _ in range(2):
+        polar = source.polar(*args, **options)
+        assert len(calls) == 2
+        assert source.last_dropped == 2
+        np.testing.assert_array_equal(polar.gap_mask, [True])
+        expected = _fake_viscous_result([0.0, 3.0], height=0.4)
+        np.testing.assert_array_equal(polar.alpha, np.radians(expected.alpha))
+        for name in ("Cl", "Cd", "Cm", "Cl_circulation"):
+            np.testing.assert_array_equal(getattr(polar, name + "_data"), getattr(expected, name))
+
+
+def test_flap_continuation_requires_a_failed_sweep_and_no_explicit_work_limit(monkeypatch):
+    """Keep partial sweeps, flagged rows and explicit work limits on the direct path."""
+    import ventorum.aero.polar_source_v2d as module
+    from ventorum.panel2d import viscous
+
+    def direct(shape, angles, re, **options):
+        result = _fake_viscous_result(angles)
+        result.converged[:] = angles > 0.0
+        result.reason = ["converged; near-wake sawtooth" if a == 2.0 else "" for a in angles]
+        return result
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("The polar must keep the direct solve.")
+
+    monkeypatch.setattr(module, "solve_viscous", direct)
+    monkeypatch.setattr(viscous, "solve_viscous_flapped", unexpected)
+    source = Ventorum2DPolarSource(cache=False)
+    flap = (0.75, 0.5, 10.0)
+    for options in ({}, {"flap": (0.75, 0.5, 0.0)}, {"flap": flap, "work_budget": 1}):
+        assert not source.polar("4412", 1e6, [0.0], **options).alpha.size
+    assert not source.polar("4412", 1e6, [2.0], flap=flap).alpha.size
+    partial = source.polar("4412", 1e6, [0.0, 1.0], flap=flap)
+    np.testing.assert_array_equal(partial.alpha, np.radians([1.0]))
+
+
 @pytest.mark.slow
 def test_flap_deflection_adds_lift():
     """A 5 deg plain flap adds lift (thin-airfoil theory: Cl about 0.33 at alpha 0).
@@ -597,14 +670,14 @@ def test_section_at_chord_2_gives_the_unit_chord_polar_in_ground_and_with_a_flap
     """
     source = Ventorum2DPolarSource(cache=False)
     unit = airfoil("naca 4412", n_points=161).coords
-    # Angles that converge at unit chord: at 2 deg the solve stalls at h 0.3 and with the 10 deg flap.
+    # The flap can need deflection continuation at 0 deg with the clean forward panels.
     for kw, alphas in (({"height": 0.3}, [0.0, 4.0]), ({"flap": (0.75, 0.5, 10.0)}, [0.0])):
         ref = source.polar(unit, 1e6, alphas, **kw)
         assert np.asarray(ref.alpha).size == len(alphas)
         for given in (_scaled_4412(2.0), _scaled_4412(2.0, LE_OFFSET)):
             pol = source.polar(given, 1e6, alphas, **kw)
             np.testing.assert_allclose(pol.alpha, ref.alpha, rtol=0.0, atol=1e-12)
-            for name in ("Cl_data", "Cd_data", "Cm_data"):
+            for name in ("Cl_data", "Cd_data", "Cm_data", "Cl_circulation_data"):
                 np.testing.assert_allclose(getattr(pol, name), getattr(ref, name), rtol=0.0,
                                            atol=SCALED_SECTION_TOLERANCE)
 

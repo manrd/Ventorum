@@ -11,6 +11,27 @@ from ventorum.panel2d import solve_viscous_flapped
 from ventorum.panel2d.viscous import ViscousResult, solve_viscous
 
 
+@pytest.mark.parametrize("section, delta", [("4412", 10.0), ("2412", 19.375), ("2412", 39.59375)])
+def test_flap_mesh_keeps_the_clean_nose_and_forward_panels(section, delta):
+    """Check the meshes of the polar and the deflection path at hinge x/c 0.75."""
+    if section == "4412":
+        base = airfoil("4412", n_points=161).to_unit_chord()
+    else:
+        base = airfoil("2412").repanel(n_panels=160)
+    shape = base.with_flap(0.75, delta)
+    assert shape.coords.shape == base.coords.shape
+    fixed = base.coords[base.coords[:, 0] < 0.70]
+    np.testing.assert_array_equal(shape.coords[shape.coords[:, 0] < 0.70], fixed)
+    # At large deflections the farthest node from the trailing edge can change.
+    nose = base.coords[base.leading_edge_index]
+    np.testing.assert_array_equal(shape.reference.leading_edge, nose)
+    np.testing.assert_array_equal(shape.upper()[0], nose)
+    np.testing.assert_array_equal(shape.lower()[0], nose)
+    lengths = np.linalg.norm(np.diff(shape.coords, axis=0), axis=1)
+    ratios = lengths[1:] / lengths[:-1]
+    assert np.max(np.maximum(ratios, 1.0 / ratios)) <= 1.5
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("treatment", ["repanel", "merge", "none"])
 def test_zero_deflection_solves_the_section_with_the_hinge_node(treatment):
@@ -98,12 +119,10 @@ def test_continuation_matches_cold_where_cold_converges():
 def test_failed_step_is_reported():
     """An impossible case returns not converged with reached deflection and no exception.
 
-    The reached deflection is the largest converged deflection of the step path, so it depends on the
-    path. With the length weights of the interior wake stations the step from 18.125 to 19.375 deg
-    converges (it failed with the former plain mean), so the later steps fall on other deflections, and
-    the path stopped at 38.0859375 deg (before: 38.75 deg). The station recheck at convergence
-    changes the step path again. The path now stops at 38.59375 deg. All paths end between 38 and
-    40 deg.
+    The reached deflection depends on the mesh and the step path. With the clean
+    forward panels and nose, the step from 18.125 to 19.375 deg fails. The next
+    success is at 18.375 deg. This shifts the last success from 38.59375 deg
+    on the old spline mesh to 39.59375 deg.
     """
     base = airfoil("2412").repanel(n_panels=160)
     r40 = solve_viscous_flapped(base, 0.0, 1e6, x_hinge=0.75, deflection_deg=40.0)
@@ -113,10 +132,11 @@ def test_failed_step_is_reported():
     assert np.isnan(r40.Cd)
     assert "reached" in r40.reason.lower()
     assert "deg" in r40.reason.lower()
-    assert r40.reached_deflection == 38.59375
-    assert r40.details["reached_deflection"] == 38.59375
+    assert r40.reached_deflection == 39.59375
+    assert r40.details["reached_deflection"] == 39.59375
     assert r40.reached_deflection == max(d for d, ok, _ in r40.step_history if ok)
     assert len(r40.step_history) > 0
+    assert r40.step_history[-1][0] == r40.reached_deflection + 0.25
     assert r40.step_history[-1][1] is False
     assert isinstance(r40.step_history[-1][2], (int, np.integer))
 

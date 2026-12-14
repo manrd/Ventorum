@@ -420,7 +420,11 @@ class Ventorum2DPolarSource:
             Reynolds number [-].
         alphas_deg : sequence of float
             Angles of attack [deg]. The solver sweeps from 0 in both
-            directions with continuation (its own sweep rule).
+            directions with continuation. If no angle converges with a
+            nonzero flap deflection, the source retries the sweep with
+            :func:`~ventorum.panel2d.viscous.solve_viscous_flapped`.
+            This starts at zero deflection and uses the same target mesh.
+            An explicit positive ``work_budget`` prevents this extra solve.
         mach : float
             Mach number [-]. Must be 0.0.
         flap : tuple or None
@@ -498,6 +502,8 @@ class Ventorum2DPolarSource:
 
         flap_tup = check_flap(flap)
         settings = self._settings(dict(options))
+        # Deflection continuation has a separate work budget per step.
+        can_continue = flap_tup is not None and flap_tup[2] != 0.0 and not settings.get("work_budget")
 
         if isinstance(section, str) and is_naca_designation(section):
             # The generator needs an odd point count. The common repanel
@@ -546,6 +552,10 @@ class Ventorum2DPolarSource:
                 "n_panels": self._n_panels,
                 "options": {k: _json_value(v) for k, v in sorted(settings.items())},
             }
+            if can_continue:
+                # The solver fingerprint does not cover the polar source.
+                # An old empty polar must not prevent the retry.
+                payload["flap_continuation"] = True
             hit = self._cache.get(payload)
             # An old free-air entry can hold circulation lift in Cl_data.
             if hit is not None and hit.Cl_circulation_data is not None:
@@ -564,6 +574,7 @@ class Ventorum2DPolarSource:
 
         # The flapped shape holds the reference geometry of the section
         # before the deflection (reference chord and moment point).
+        clean = shape
         if flap_tup is not None:
             shape = shape.with_flap(
                 x_hinge=flap_tup[0],
@@ -579,6 +590,20 @@ class Ventorum2DPolarSource:
             height=h_val,
             **settings,
         )
+        # Without a converged angle the sweep has no warm start. Approach
+        # the same section in deflection, then apply the usual row checks.
+        if can_continue and not np.any(res.converged):
+            from ventorum.panel2d.viscous import solve_viscous_flapped
+
+            # These two options only affect input conditioning and output
+            # on a separate solve mesh. A stored flap reference excludes both.
+            retry = settings.copy()
+            retry.pop("check_input", None)
+            retry.pop("return_solve_mesh", None)
+            res = solve_viscous_flapped(
+                clean, unique_req, re_val, x_hinge=flap_tup[0], y_hinge=flap_tup[1],
+                deflection_deg=flap_tup[2], mach=0.0, height=h_val, **retry,
+            )
 
         res_alphas = np.atleast_1d(np.asarray(res.alpha, dtype=float))
         res_cls = np.atleast_1d(np.asarray(res.Cl, dtype=float))
