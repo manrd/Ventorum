@@ -108,7 +108,7 @@ line fails past stall, first use the trajectory for Newton starts only.
 If these fail, use the stall tags of Wu, Gopalarathnam and Kim (2005,
 NASA NTRS 20050207439) to select the target crossing at each step.
 Test the strip equations, circulation and strip angles in both passes.
-Check a successful restart against continuation from the adjacent root.
+Check a successful restart against continuation from a clean adjacent root.
 
 References
 ----------
@@ -1646,6 +1646,30 @@ def _uses_circulation_lift(polars: Sequence[Any]) -> np.ndarray:
     )
 
 
+# Row sums, polar interpolation and differences of nearly equal values
+# can lose several bits. Allow 64 binary64 epsilons on the unit scale
+# (angles in rad, lift coefficients and relative circulation steps).
+# This margin applies to restart decisions only. Keep the residual test.
+_RESTART_EPS = 64 * np.finfo(float).eps
+
+
+def _stall_thresholds(excess):
+    """Return one lower bound [rad] per group of tied positive stall excesses [rad]."""
+    values = np.sort(excess[excess > _RESTART_EPS])
+    return values[np.diff(values, prepend=-np.inf) > _RESTART_EPS]
+
+
+def _crossing_order(angles, zero):
+    """Order crossing angles [rad] by distance from zero lift [rad], then by angle."""
+    distance = np.abs(angles - zero)
+    order = np.argsort(distance, kind="stable")
+    steps = np.diff(distance[order])
+    if np.any(steps <= _RESTART_EPS):
+        groups = np.cumsum(np.r_[True, steps > _RESTART_EPS])
+        order = order[np.lexsort((angles[order], groups))]
+    return order
+
+
 def _trajectory_start(
     tables: Sequence[tuple[np.ndarray, np.ndarray] | None],
     alpha0: np.ndarray,
@@ -1673,12 +1697,18 @@ def _trajectory_start(
         turn = angles - alpha0[i] - lift / slope[i]
         gap = cl[i] - lift - response[i] * (turn - delta[i])
         # Include a crossing at a knot even when the sign does not change.
+        gap[np.abs(gap) <= _RESTART_EPS] = 0.
         j = np.flatnonzero((gap[:-1] * gap[1:] <= 0) & (gap[:-1] != gap[1:]))
         if j.size:
             fraction = gap[j] / (gap[j] - gap[j + 1])
             crossings = angles[j] + fraction * (angles[j + 1] - angles[j])
             distances = np.abs(crossings - alpha0[i])
-            k = np.argmax(distances) if stalled is not None and stalled[i] else np.argmin(distances)
+            # The knots are in increasing angle order. Keep the lower
+            # angle when two distances agree to round-off.
+            if stalled is not None and stalled[i]:
+                k = np.argmax(distances >= distances.max() - _RESTART_EPS)
+            else:
+                k = np.argmax(distances <= distances.min() + _RESTART_EPS)
             left = j[k]
             seed[i] = turn[left] + fraction[k] * (turn[left + 1] - turn[left])
     return seed
@@ -1699,7 +1729,7 @@ def _trajectory_starts(tables, alpha0, a_sec, cl0, D):
         stall = _table_cl_extremum(tables[i], angle < 0)
         if stall is not None:
             excess[i] = stall - angle if angle < 0 else angle - stall
-    for threshold in np.unique(excess[excess > 0]):
+    for threshold in _stall_thresholds(excess):
         yield np.where(excess >= threshold, collective, 0.), None
 
 
@@ -1761,8 +1791,8 @@ class _SectionTrajectory:
 
     def stalled(self, angle):
         """Test the angle [rad] against both interior lift extrema."""
-        return ((self.lower is not None and angle < self.lower)
-                or (self.upper is not None and angle > self.upper))
+        return ((self.lower is not None and angle < self.lower - _RESTART_EPS)
+                or (self.upper is not None and angle > self.upper + _RESTART_EPS))
 
 
 def _has_strip_spike(
@@ -1783,8 +1813,65 @@ def _has_strip_spike(
     spacing = 0.5 * (lattice.width[:-1] + lattice.width[1:])
     limit = angle_scale[1:-1] / lattice.chord[1:-1]
     turn = step[:-1] * step[1:] < 0
-    sharp = (np.abs(step[:-1]) > spacing[:-1] * limit) & (np.abs(step[1:]) > spacing[1:] * limit)
+    # Reject an unresolved turn even if round-off puts it just below the limit.
+    magnitude = np.abs(step) + _RESTART_EPS
+    sharp = (magnitude[:-1] >= spacing[:-1] * limit) & (magnitude[1:] >= spacing[1:] * limit)
     return bool(np.any(interior & (isolated | (turn & sharp))))
+
+
+def _restart_oscillates(lattice, spanwise):
+    """Apply the trust rule with a conservative margin on relative circulation steps."""
+    stats = lattice_spanwise_stats(lattice, spanwise)
+    if stats is not None and stats["sign_change_run"] >= _SAW_TOOTH_RUN:
+        return True
+    scale = max(np.max(np.abs(sw.gamma)) for sw in spanwise)
+    edges = lattice.control_edge_step if stats is not None else None
+    for i, sw in enumerate(spanwise):
+        # Use the same control edges as the trust check. Count a step
+        # tied with its 1e-6 cutoff as active, so a tie cannot hide a run.
+        skip = None if edges is None else edges[lattice.surfaces[i].strips][:-1]
+        if _sign_change_run(sw.gamma, rel_tol=1e-6 - _RESTART_EPS, skip=skip, case_scale=scale) >= _SAW_TOOTH_RUN:
+            return True
+    return False
+
+
+def _restart_boundaries(tables, angles, post):
+    """Resolve ties at lift extrema and flag angles [rad] near a held table end."""
+    post = post.copy()
+    edge = False
+    for i, table in enumerate(tables):
+        if table is None:
+            continue
+        x, lift = table
+        angle = angles[i]
+        if angle <= x[0] + _RESTART_EPS or angle >= x[-1] - _RESTART_EPS:
+            edge = True
+        # At an interior turn the PCHIP slope is zero. Use its exact
+        # stall flag if a few ulp could put the read on either side.
+        j = np.searchsorted(x, angle - _RESTART_EPS)
+        if 0 < j < x.size - 1 and x[j] <= angle + _RESTART_EPS:
+            if (lift[j] - lift[j - 1]) * (lift[j + 1] - lift[j]) <= 0.:
+                post[i] = True
+    return post, edge
+
+
+def _clean_restart_start(result):
+    """Test a converged root before it can supply tags or a continuation start."""
+    data = result.details
+    if data.get("recovery_runs"):
+        return True  # This root already passed all restart checks.
+    lattice = data["lattice"]
+    if data["outside_table_strips"].any() or _restart_oscillates(lattice, result.spanwise):
+        return False
+    tables = [_polar_lift_table(p, circ) for p, circ in zip(lattice.airfoils, data["strip_circulation_lift"])]
+    post, edge = _restart_boundaries(tables, data["alpha_eff"], data["post_stall_strips"])
+    ranges = np.array([np.ptp(t[1]) if t is not None else np.inf for t in tables])
+    return not edge and not _has_strip_spike(data["alpha_eff"], post, ranges / data["lift_slope_section"], lattice)
+
+
+def _distinct_restart(difference):
+    """Keep the first accepted root on a tie in equivalent lift coefficient [-]."""
+    return difference > BRANCH_CL_DIFFERENCE + _RESTART_EPS
 
 
 def _continue_llt(newton: Callable, neighbour: SolverResult, strips: np.ndarray, cl0: np.ndarray, D: np.ndarray):
@@ -1871,7 +1958,7 @@ def _recover_llt(
                 near[i] = far[i] = roots[0]
             else:
                 multiple[i] = True
-                ordered = roots[np.argsort(np.abs(roots - alpha0[i]))]
+                ordered = roots[_crossing_order(roots, alpha0[i])]
                 near[i], far[i] = ordered[0], ordered[min(2, roots.size - 1)]
         tags = _stall_tags(tags[index], multiple[index], single[index], lattice.strip_surface)[strips]
         angle = np.where(tags, far, near)
@@ -1914,10 +2001,10 @@ def _recover_llt(
             seed[i] = angle - alpha0[i] - line.lift(angle) / a_sec[i]
             a = np.clip(incidence, line.lift.x[0], line.lift.x[-1])
             uniform[i] = a - alpha0[i] - line.lift(a) / a_sec[i]
-        thresholds = np.unique(excess[excess > 0])
+        thresholds = _stall_thresholds(excess)
         # Try the wing incidence inside the inviscid stall boundary.
         if thresholds.size:
-            interior = excess > thresholds[0]
+            interior = excess >= thresholds[1] if thresholds.size > 1 else np.zeros_like(stalled)
             yield np.where(interior, uniform, 0.), interior
         # Move the stall boundary in both directions. In one family
         # expand the stalled start into the collective estimate. In
@@ -1940,15 +2027,8 @@ def _recover_llt(
 
     def rejection(trial, loads, *, continuation=False):
         nonlocal rejected, spikes, diagnostic
-        spanwise = loads[0].spanwise
-        stats = lattice_spanwise_stats(lattice, spanwise)
-        if stats is None:
-            scale = max(np.max(np.abs(sw.gamma)) for sw in spanwise)
-            run = max(_sign_change_run(sw.gamma, case_scale=scale) for sw in spanwise)
-        else:
-            run = stats["sign_change_run"]
         post, outside = _strip_stall_state(polars, trial["alpha_v"], trial["m"], use_circ)
-        if run >= _SAW_TOOTH_RUN:
+        if _restart_oscillates(lattice, loads[0].spanwise):
             if not continuation:
                 rejected += 1
             if not continuation and diagnostic is None and not outside.any():
@@ -1957,16 +2037,23 @@ def _recover_llt(
                 diagnostic = dict(trial, converged=False, recovery_loads=loads,
                                   primary_residual_history=primary["hist"])
             return "saw-tooth circulation"
-        if outside.any():
+        post, edge = _restart_boundaries(tables, trial["alpha_v"], post)
+        if outside.any() or edge:
             return "a held polar endpoint"
         if _has_strip_spike(full(trial["alpha_v"]), post[index], angle_scale, lattice):
             if not continuation:
                 spikes += 1
             return "a strip spike"
+        trial["restart_post"] = post
         return None
 
     def check_neighbour(trial):
         if neighbour is None or not neighbour.converged or neighbour.details["delta"].size != lattice.n_strips:
+            return trial
+        if neighbour is not previous:
+            # The adjacent solution failed a span or range check.
+            # Do not cross it to continue an older clean root.
+            trial["continuation_iterations"] = 0
             return trial
         other, runs = _continue_llt(newton, neighbour, strips, cl0, D)
         trial["continuation_iterations"] = sum(len(run) - 1 for run in runs)
@@ -1977,7 +2064,7 @@ def _recover_llt(
         lift_difference = abs(loads[0].totals.CL - trial["recovery_loads"][0].totals.CL)
         # Two different strip distributions can give the same total lift.
         strip_difference = np.max(a_sec * np.abs(other["alpha_v"] - trial["alpha_v"]))
-        if max(lift_difference, strip_difference) <= BRANCH_CL_DIFFERENCE:
+        if not _distinct_restart(max(lift_difference, strip_difference)):
             return trial
         note = "Possible branch change. Newton continuation from the previous angle found a different root. "
         reason = rejection(other, loads, continuation=True)
@@ -1989,7 +2076,7 @@ def _recover_llt(
                      continuation_iterations=trial.pop("continuation_iterations"),
                      continuation_CL=trial.pop("continuation_CL"),
                      continuation_note=note + "The solver selected the continued root.")
-        if lift_difference > BRANCH_CL_DIFFERENCE:
+        if _distinct_restart(lift_difference):
             original_loads = trial.pop("recovery_loads")
             other["alternative"] = (trial, original_loads)
         histories.extend(runs)
@@ -2463,6 +2550,7 @@ def _solve_condition(
     if "alternative" in primary:
         branches.append(primary.pop("alternative"))
     post_stall, _ = _strip_stall_state(polars, primary["alpha_v"], primary["m"], use_circ)
+    post_stall = primary.get("restart_post", post_stall)
     if primary["converged"] and np.any(post_stall):
         # The stalled start puts every strip past its stall extremum.
         # The attached start moves towards attachment. Reverse both
@@ -2538,6 +2626,7 @@ def _solve_condition(
                 f"more than {BRANCH_CL_DIFFERENCE:g}; see details['branches']."
             )
         sol_post, sol_outside = _strip_stall_state(polars, sol["alpha_v"], sol["m"], use_circ)
+        sol_post = sol.get("restart_post", sol_post)
         change = (model == "llt" and is_primary and sol["converged"] and neighbour is not None
                   and neighbour.converged and not np.array_equal(neighbour.details["post_stall_strips"],
                                                                  full(sol_post, dtype=bool)))
@@ -2835,7 +2924,7 @@ def solve_viscous(
     from the polar crossings nearest zero lift. If necessary, it then
     uses stall tags to select a target crossing at each step (Wu,
     Gopalarathnam and Kim 2005, NASA NTRS 20050207439). It first tries the
-    last converged corrections, including a restart. Both passes reject
+    last clean corrections, including a restart. Both passes reject
     oscillating circulation, strip spikes and angles outside the polar.
     The result notes identify the successful method. See
     ``primary_iterations``, ``recovery_runs``, ``recovery_residual_histories``,
@@ -2843,7 +2932,7 @@ def solve_viscous(
     A change of the post-stall mask between adjacent converged
     lifting-line results sets ``branch_change``. A restart also sets
     this flag if Newton
-    continuation from the adjacent solution finds a different root.
+    continuation from a clean adjacent solution finds a different root.
     Prefer that root if it passes the same checks. See
     ``continuation_iterations`` and, on convergence, ``continuation_CL`` [-].
     The factorization is reused when the system matrix does not
@@ -2957,10 +3046,14 @@ def solve_viscous(
     up = [int(i) for i in np.argsort(alphas, kind="stable") if alphas[i] >= 0.0]
     down = [int(i) for i in np.argsort(-alphas, kind="stable") if alphas[i] < 0.0]
 
-    def run(order: list[int], start: np.ndarray | None, previous=None) -> np.ndarray | None:
+    def run(order: list[int], start: np.ndarray | None, neighbour=None) -> np.ndarray | None:
         delta = start
-        neighbour = previous
+        previous = None
         for i in order:
+            # Keep the adjacent result for branch reporting, even if
+            # only an older solution qualifies for a tagged start.
+            if neighbour is not None and neighbour.converged and model_str == "llt" and _clean_restart_start(neighbour):
+                previous = neighbour
             res = _solve_condition(
                 solver, model_str, aircraft_obj, cond_list[i], settings, resolver, fact, rp,
                 main_surface, delta, int(max_iter), float(tol), float(relaxation), warned,
@@ -2969,8 +3062,6 @@ def solve_viscous(
             )
             results[i] = res
             neighbour = res
-            if res.converged:
-                previous = res
             # A restart must not change the root of a later condition
             # that converged from the last successful primary start.
             if res.converged and not res.details.get("recovery_runs"):
