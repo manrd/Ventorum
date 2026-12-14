@@ -9,6 +9,8 @@ from test_panel3d_unsteady_ground import _ground
 import ventorum as vt
 from ventorum.core.errors import GroundStrikeError
 from ventorum.panel3d.unsteady import _PanelStepper, _prepare_panel_mesh
+from ventorum.unsteady import _panel
+from ventorum.unsteady.gusts import one_minus_cosine
 from ventorum.unsteady.timedomain import _rotation_matrix_321
 
 
@@ -127,3 +129,42 @@ def test_ground_probe_uses_the_thick_moving_surface_without_advancing():
     assert loads.clearance == pytest.approx(distance)
     assert plane.height(point) == pytest.approx(distance)
     assert np.min(np.linalg.norm(world - point, axis=1)) < 1e-14
+
+
+@pytest.mark.parametrize("h", [None, 0.5])
+@pytest.mark.parametrize("start", ["impulsive", "steady"])
+def test_public_free_flight_ignores_restored_junk_trials(monkeypatch, h, start):
+    """Insert a restored trial before each advance. The history must not change."""
+    ac = _flapped(n_span=4, section="0012")
+    cond = vt.FlightCondition(V_inf=20, alpha=0.03, h=h)
+    settings = vt.SolverSettings(solver_type="panel3d", n_chord=6)
+
+    def run():
+        return vt.free_flight(
+            ac, cond, settings, n_steps=8, dofs=("z", "pitch"), initial_state={"pitch_dot": 0.3},
+            controls={"flap": lambda t, state: 0.02 - 0.2 * state.pitch}, gust=one_minus_cosine(0.5, 1.5),
+            initial_wake=start, store="strengths", mass=400.0, inertia=np.diag([80.0, 120.0, 180.0]),
+        )
+
+    plain = run()
+    advance = _panel._PanelMarch.advance
+    junk = []
+
+    def with_junk(self, *, dd_step=None, rate_step=None, **pose):
+        saved = self.save_state()
+        try:
+            advance(self, dd_step={k: v - 0.05 for k, v in (dd_step or {}).items()},
+                    rate_step={k: v + 1.0 for k, v in (rate_step or {}).items()},
+                    **{k: v + 0.03 for k, v in pose.items()})
+            junk.append(True)
+        except GroundStrikeError:
+            pass
+        self.restore_state(saved)
+        return advance(self, dd_step=dd_step, rate_step=rate_step, **pose)
+
+    monkeypatch.setattr(_panel._PanelMarch, "advance", with_junk)
+    trial = run()
+    assert len(junk) > plain.n_steps
+    for key in ("CL", "CD", "CY", "Cl", "Cm", "Cn", "strip_cl", "z", "pitch", "pitch_dot", "subiterations",
+                "mu_body", "cp", "mu_wake", "wake_corners"):
+        np.testing.assert_array_equal(getattr(trial, key), getattr(plain, key))

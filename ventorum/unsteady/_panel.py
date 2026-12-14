@@ -278,8 +278,8 @@ class _PanelMarch:
         """Check the actual accepted history, including a possible early stop."""
         trust = copy.deepcopy(base.totals.trust)
         notes = [
-            "Known limit: the thin-wing Cm_alpha_dot error was about 12 % at 20 chordwise panels "
-            "in the Theodorsen check. Refine the chord mesh and time step together.",
+            "Known limit: in the Theodorsen check, the default chordwise count does not fully resolve "
+            "the incidence-rate pitching moment Cm_alpha_dot. Refine the chord mesh and time step together.",
         ]
         if not math.isclose(self.dt, self.dt_default, rel_tol=1e-12):
             notes.append(f"Explicit dt = {self.dt:.6g} s breaks the mesh tie "

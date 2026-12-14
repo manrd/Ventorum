@@ -1075,19 +1075,13 @@ a change in incidence. The default cosine mesh meets the harmonic
 test bounds at its mean-length step. The same chord count with uniform
 spacing can miss them. Check convergence for the motion of interest.
 
-The incidence-rate moment remains sensitive to this choice.
-At 20 chordwise panels the relative error in $C_{m_{\dot\alpha}}$
-against $-\pi/4$ is 12.3 % with 100 samples per cycle. The tied-step
-check at $k=4\pi/25$ gives the following relative errors.
-The values come from `test_theodorsen_heave_and_quarter_chord_moment`
-and `test_theodorsen_default_step_convergence` in
-`tests/test_panel3d_unsteady.py`.
-
-| Chord count | Error in $C(k)$ [%] | Error in $C_{m_{\dot\alpha}}$ [%] |
-| ---: | ---: | ---: |
-| 16 | 6.0 | 16.3 |
-| 20 | 4.6 | 12.8 |
-| 32 | 2.5 | 6.7 |
+The incidence-rate moment remains sensitive to this choice. At the
+default chordwise count, the error in $C_{m_{\dot\alpha}}$ against
+$-\pi/4$ is larger than the error in the Theodorsen function $C(k)$.
+With the tied step, both errors decrease monotonically as the chord
+count increases. `test_theodorsen_heave_and_quarter_chord_moment` and
+`test_theodorsen_default_step_convergence` in
+`tests/test_panel3d_unsteady.py` measure these errors and print them.
 
 The public convergence test in `tests/test_panel3d_unsteady_convergence.py`
 also checks the Wagner response on a thin wing. The default is the
@@ -1111,12 +1105,13 @@ It excludes a rejected trial from the load and Mach histories.
 The thin-wing check fits a damped sinusoid to a small pitch disturbance
 after trim. It compares the frequency and damping ratio with a lattice
 march and the linear dynamic-derivative model of Etkin and Reid (1996).
-The frequency scales approximately with the square root of the
-restoring moment. The check allows 6 % between the two marches for a
-12 % difference in load. The damping ratio depends on the less accurate
-incidence-rate moment. The check allows an absolute difference of 0.03.
-The linear model uses a harmonic wake for a decaying motion. Its
-limits are 8 % and 0.05 respectively. These are cross-check tolerances
+Both marches use the same mass, inertia and trim. The frequency then
+changes only with the load distribution and the mesh of each method.
+The check allows 2 % between the two marches. The error in the
+incidence-rate moment acts on the damping. The check allows an absolute
+difference of 0.03 in the damping ratio. The linear model uses a
+harmonic wake for a decaying motion. Its limits are 8 % and 0.05
+respectively. These are cross-check tolerances
 for a thin attached-flow case.
 
 ### Gust and ground checks

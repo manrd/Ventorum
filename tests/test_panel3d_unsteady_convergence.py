@@ -89,12 +89,13 @@ def test_trimmed_panel_short_period():
 
     wd_vlm, zeta_vlm = free_mode(lattice)
     wd_panel, zeta_panel = free_mode(panel)
-    # Frequency scales with the square root of restoring moment. Allow
-    # 6 % for a 12 % load difference on the thin wing, plus 2 % for the
-    # harmonic approximation to a decaying mode. The damping ratio also
-    # depends on the less accurate incidence-rate moment. Allow 0.03 for
-    # the two discretisations and 0.02 more for the harmonic wake history.
-    assert wd_panel == pytest.approx(wd_vlm, rel=0.06)
+    # Both marches use the same mass, inertia and trim. The frequency then
+    # changes only with the load distribution and the mesh of each method.
+    # Allow 2 % between the two marches. The linear model uses harmonic
+    # derivatives at one frequency for a decaying mode. Allow 8 % for it.
+    # The error in the incidence-rate moment acts on the damping. Allow
+    # 0.03 between the two marches and 0.05 for the linear model.
+    assert wd_panel == pytest.approx(wd_vlm, rel=0.02)
     assert wd_panel == pytest.approx(wd, rel=0.08)
     assert zeta_panel == pytest.approx(zeta_vlm, abs=0.03)
     assert zeta_panel == pytest.approx(zeta, abs=0.05)
