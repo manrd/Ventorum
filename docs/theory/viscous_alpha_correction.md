@@ -18,7 +18,7 @@ vortex forces. Both models keep the same system matrix.
 1. J. B. Tseng and C. E. Lan, NASA TP-2828, 1988: alpha-reduction coupling of a vortex lattice with section data.
 2. C. P. van Dam, J. C. Vander Kam and P. C. Paris, "Design-Oriented High-Lift Methodology for General Aviation and Civil Transport Aircraft", *Journal of Aircraft*, 38(6), 2001, pp. 1076-1084.
 3. S. Gallay and E. Laurendeau, "Nonlinear Generalized Lifting-Line Coupling Algorithms for Pre/Poststall Flows", *AIAA Journal*, 53(7), 2015, pp. 1784-1792.
-4. R. Mukherjee and A. Gopalarathnam, ["Poststall Prediction of Multiple-Lifting-Surface Configurations Using a Decambering Approach"](https://doi.org/10.2514/1.15149), *Journal of Aircraft*, 43(3), 2006, pp. 660-668 (two-variable decambering and the simultaneous lift and moment residuals).
+4. R. Mukherjee and A. Gopalarathnam, ["Poststall Prediction of Multiple-Lifting-Surface Configurations Using a Decambering Approach"](https://doi.org/10.2514/1.15149), *Journal of Aircraft*, 43(3), 2006, pp. 660-668 (origin of the decambering method).
 5. H. Glauert, "Theoretical Relationships for an Aerofoil with Hinged Flap", ARC R&M 1095, 1927 (thin-airfoil flap shift); H. Glauert, *The Elements of Aerofoil and Airscrew Theory*, Cambridge University Press, 1926 (thin-airfoil theory, flap effectiveness).
 6. J. Katz and A. Plotkin, *Low-Speed Aerodynamics*, 2nd ed., Cambridge University Press, 2001 (discrete vortex method, method of images).
 7. ISO 2533:1975, Standard Atmosphere (dynamic viscosity of air at sea level).
@@ -191,16 +191,15 @@ least two panels along the chord. The default is
 `decambering="one_variable"`. The thick-surface solver keeps its own
 moment correction and rejects the two-variable option.
 
-Mukherjee and Gopalarathnam (2006) use two changes in the camber line
-to match section lift and moment at the same polar angle. They use a
-hinged aft segment. Ventorum uses the linear slope of a parabolic
+The two-variable method of Mukherjee and Gopalarathnam (2006) uses
+two changes in the camber line to match section lift and moment at
+the same polar angle. Ventorum uses the linear slope of a parabolic
 camber line (Glauert 1926, Katz and Plotkin 2001). This gives a second
 mode on any lattice with at least two panels along the chord.
 
 On each strip the first angle $\delta_1$ [rad] is the uniform correction.
 The second angle $\delta_2$ [rad] sets the change in slope along the
-chord. In steps 2 and 3 of Mukherjee and Gopalarathnam (2006, Eq. 12),
-the section angle follows from the lift law of the same decambered
+chord. The section angle follows from the lift law of the same decambered
 section that sets the lattice boundary condition. Thus the zero-lift
 shift must come from the slope applied to the panels.
 
@@ -258,8 +257,8 @@ $$k_j=\frac{\sum_{i\in j}\Gamma_{2,i}}{\sum_{i\in j}\Gamma_{\alpha,i}}.$$
 
 With Ventorum's sign for the onset turn, the change of section lift
 at fixed angle is $-a_j(\delta_{1,j}+k_j\delta_{2,j})$. Invert this
-section law as in Mukherjee, Gopalarathnam and Kim (2003, Eq. 10) and
-Mukherjee and Gopalarathnam (2006, Eq. 12). Both polar reads use
+section law as in Mukherjee, Gopalarathnam and Kim (2003, Eq. 10).
+Both polar reads use
 
 $$\alpha_{v,j}=\alpha_{0,j}+\frac{C_{l,\mathrm{inv},j}}{a_j}
 +\delta_{1,j}+k_j\delta_{2,j}.$$
@@ -285,8 +284,8 @@ chordwise flap.
 
 ### Finite-wing moment and free tips
 
-Mukherjee and Gopalarathnam (2006, steps 4 and 7) compare the wing
-strip moment directly with a polar moment. At a free tip of a
+Direct comparison of the wing strip moment with a polar moment
+can impose a finite moment at a free tip. At the tip of a
 rectangular wing, the pressure jump tends to zero. Tuck (1993, Sec. 5)
 finds a square-root dependence of circulation on distance to the tip
 in the large aspect ratio limit. The chordwise shape of the loading
@@ -409,10 +408,11 @@ a later primary solve.
 
 The line search can stop at a nonzero residual where the lift curve
 turns over. After a failed lifting-line solve with a post-stall strip,
-try two methods in order. Both use the single-variable trajectory of
-scheme 2 in
-[Mukherjee and Gopalarathnam (2006, Fig. 3a,b and steps 5 to 11)](https://doi.org/10.2514/1.15149)
-and [Wu, Gopalarathnam and Kim (2005, pp. 2-3, Fig. 2a,b)](https://ntrs.nasa.gov/citations/20050207439).
+try two methods in order. Both adapt the decambering method of
+[Mukherjee and Gopalarathnam (2006)](https://doi.org/10.2514/1.15149).
+[Wu, Gopalarathnam and Kim (2005, NASA NTRS 20050207439, pp. 2-3)](https://ntrs.nasa.gov/citations/20050207439)
+describe the inclined trajectory and the stall tags of scheme 2.
+The lifting line uses a single correction per strip.
 
 Let $c_j$ be the current strip lift coefficient, $a_j$ its inviscid
 slope [1/rad] and $d_j=D_{jj}$ [1/rad]. If only correction $j$ changes
@@ -457,6 +457,9 @@ including its interior extrema. Count a root at a shared knot once.
 Keep the ordinary lift residual on a strip if the law does not use
 PCHIP, the response is zero or the trajectory misses the table.
 
+Apply the tag and contiguity rules of Wu, Gopalarathnam and Kim (p. 3).
+Ventorum also handles negative stall and two crossings.
+
 1. A single intersection sets the strip tag. Mark it as stalled past
    the angle of maximum lift or below the angle of minimum lift. Only
    an interior extremum counts.
@@ -490,76 +493,135 @@ says `stall tags`.
 
 ### Acceptance and work limit
 
-Both methods reject a root with a held polar end value or a root
-that trips the circulation oscillation rule of the trust score.
-This rule uses the complete span load and excludes the steps at
-control edges. It can reject small ripples in a converged solution.
-It does not detect every irregular load. Continue with the next
-candidate after a rejection. The first acceptable root wins.
-The usual branch search then runs separately.
+Both methods reject a held polar endpoint and a root that trips the
+circulation oscillation rule of the trust score. That rule can miss
+an isolated strip. Ventorum also checks the resolution of each interior
+strip on the full span. Both steps to its neighbours must belong to
+one surface. Exclude steps at control edges as in the circulation rule.
+
+**One-strip regions.** Let $s_j$ be the final post-stall flag, either
+zero or one. Reject the root if
+$|s_{j-1}-2s_j+s_{j+1}|=2$. This is the largest possible second
+difference of a binary flag. It identifies a single stalled strip
+between attached strips or a single attached strip between stalled
+strips. There is no second sample inside the region to resolve its
+spanwise variation.
+
+**Angle spikes.** A peak or dip can also occur within one stall state.
+Let $w_j$ and $c_{j,\mathrm{chord}}$ be the strip width and chord [m].
+Use centre spacing $h_{j+1/2}=(w_j+w_{j+1})/2$ [m] and calculate
+
+$$
+ g_{j+1/2}=\frac{\alpha_{v,j+1}-\alpha_{v,j}}{h_{j+1/2}},
+ \qquad
+ G_j=\frac{\max P_j-\min P_j}{a_j c_{j,\mathrm{chord}}}
+ \quad [\mathrm{rad/m}].
+$$
+
+Here $P_j$ is the lift table used in the residual. Its full lift
+range divided by the linear section slope $a_j$ gives an equivalent
+angle range [rad]. Use one chord as the spanwise reference length.
+Reject a turn when the two gradients have opposite signs and
+$\min(|g_{j-1/2}|,|g_{j+1/2}|)>G_j$. On **both** sides the linear
+section would traverse its entire tabulated lift range in less than
+a chord. A monotone change at the stall boundary can be steep on one
+side without triggering this test. A smooth extremum has smaller
+gradients as the mesh resolves it. A spike of fixed amplitude on a
+single strip gives larger gradients as the spacing decreases. Skip
+this gradient test when the centre strip has no lift table.
+
+These are Ventorum resolution checks. They can reject a real narrow
+stall region. They give no proof of physical accuracy. Apply them
+only to restart candidates and their continuation. After a rejection,
+try the next candidate. Keep the original equations and primary roots.
+
+### Continuation at a restart
+
+Check the first acceptable restart against the adjacent converged
+solution in the sweep direction. Do not cross a failed condition.
+The tagged start can still use an earlier converged solution. For
+the check, keep the new response matrix $D$ and polars. Let
+$\delta_p$ [rad] and $C_p$ [-] be the previous correction and strip
+lift vectors. Reconstruct $C_p$ from the previous linear section law.
+The load offset $q=C_p-(C_0-D\delta_p)$ [-] restores that lift at
+$\delta_p$, where $C_0$ is the new uncorrected strip lift vector.
+Use ordinary Newton with the strip lift
+
+$$
+ C(\delta,t)=C_0-D\delta+(1-t)q,
+ \qquad t=1/4,\ 1/2,\ 3/4,\ 1 .
+$$
+
+Start each increment at the preceding solution. This approximates
+small steps in incidence without new lattice factorizations. The
+last increment solves the exact new equations. Stop the check if
+any increment fails. Retain the restart in that case.
+
+Compare the continued root with the restart at the **same** incidence.
+Use the larger of the absolute difference in wing lift coefficient
+and $\max_j a_j|\Delta\alpha_{v,j}|$. The latter compares strip angles
+in units of lift coefficient and detects differences that cancel in
+the total. If this measure exceeds `BRANCH_CL_DIFFERENCE`, set
+`branch_change` and report the comparison in the notes. Prefer the
+continued root if it passes all restart checks. Otherwise keep the
+restart and report why the continued root failed. If both pass and
+their wing lift coefficients differ by more than the branch threshold,
+include both in `branches`. The usual branch search runs separately.
 
 The primary solve and each restart method have separate limits of
-`max_iter` steps. All starts of one method share its limit. A new
-start costs one step. The result reports at most `3 * max_iter` steps.
-`iterations` and `details["viscous_iterations"]` count the primary
-steps, the starts and the accepted steps of every restart attempt.
-They exclude line search trials and the separate branch search.
-The branch search can run two more solves of up to `max_iter` steps
-each. If a live polar needs an extension, the primary solve runs
-again. Only the run with the extended polar counts in the result.
+`max_iter` steps. All starts of one method share its limit. A new start
+costs one step. The continuation check has four increments of at most
+eight Newton steps each. `continuation_iterations` gives the number of
+accepted Newton steps in the check. `continuation_CL` gives the final
+wing lift coefficient [-] if all increments converge, even if the
+continued root fails a span or range check.
 
-After a restart, see
-`primary_iterations`, `recovery_runs`, `recovery_residual_histories` and
-`rejected_sawtooth` in `details`. On success the main history includes
-all attempts. On failure the history describes the returned state.
-If the solver found an oscillating root inside the table, it shows
-the first such root for diagnosis only. In this case
-`primary_residual_history` gives the primary history and the warning
-reports the last primary residual. Otherwise the solver shows the
-failed primary iterate. Both failures have `converged=False` and the
-non-convergence penalty. The attempts retain their own histories. No rejected root
-supplies a sweep start. A change in `post_stall_strips` between
-adjacent converged conditions sets `branch_change` on the later solve.
-This is a warning of a possible branch change. It cannot distinguish
-a change of root from the progress of stall.
+`iterations` and `details["viscous_iterations"]` count the primary steps,
+the starts and the accepted steps of every restart attempt. If the
+continued root replaces the restart, include all four increments and
+their starts in the history and count. The upper bound is then
+`3 * max_iter + 36`. Otherwise the bound is `3 * max_iter`. The count
+excludes unused continuation checks, line search trials and the separate
+branch search. The branch search can run two more solves of up to
+`max_iter` steps each. If a live polar needs an extension, the primary
+solve runs again. Only the run with the extended polar counts.
+
+After a restart, see `primary_iterations`, `recovery_runs`,
+`recovery_residual_histories`, `rejected_sawtooth` and `rejected_spikes`
+in `details`. The rejection counts refer to restart attempts. Count
+a root with both defects under circulation. On failure the history
+describes the returned state. If the solver found an oscillating root
+inside the table, it shows the first such root for diagnosis only.
+In this case `primary_residual_history` gives the primary history and
+the warning reports the last primary residual. Otherwise the solver
+shows the failed primary iterate. Both failures have `converged=False`
+and the non-convergence penalty. No rejected root supplies a sweep
+start. A change in `post_stall_strips` between adjacent converged
+conditions also sets `branch_change`. This can indicate the progress
+of stall.
 
 ### Known limits on the rectangular wing
 
 The regression uses `make_rectangular_wing()` and the completed section
-in `tests/test_post_stall_polar.py`. The wing has aspect ratio 8. The
-speed is 30 m/s. The mesh uses cosine spacing. The strip tolerance
-is $10^{-10}$. Individual runs at 20, 23, 26 and 30 deg use the default
-limit of 50 steps per pass on the coarsest mesh and 150 on the others.
-The sweep uses 150 steps per pass from -30 to 30 deg in 1 deg steps.
-The table lists the angles where no usable root was found in these runs.
-The list can change with the start and numerical round-off.
+in `tests/test_post_stall_polar.py`. With either section point, individual
+conditions and sweeps can fail past stall. Refinement can reveal
+isolated strips or steep turns. The start, sweep direction and numerical
+round-off can change which roots the solver finds.
 
-| Section point | Panels per semi-span | Individual failures [deg] | Sweep failures [deg] |
-|---|---:|---|---|
-| `weissinger` | 10 | 26, 30 | -18, 25, 30 |
-| `quarter_chord` | 10 | none | 22 to 25 |
-| `weissinger` | 20 | 30 | -25 to -24, -22, -20 to -19, -14, 26 to 30 |
-| `quarter_chord` | 20 | 23, 26, 30 | -19 to -18, 22 to 25 |
-| `weissinger` | 40 | none | -27 to -25, -23 to -22, -20, -18, -14 |
-| `quarter_chord` | 40 | 30 | -26, -23 to -19, 27 to 30 |
-| `weissinger` | 80 | none | -28 to -23, -20, -18, -16 |
-| `quarter_chord` | 80 | 30 | -28 to -23, -19, -16, -14, 16, 30 |
-
-The separate positive sweep uses 10 panels per semi-span and 150 steps
-per pass. The Weissinger sweep from 15 to 30 deg failed at 25 to 28 and 30 deg.
-The quarter-chord sweep converged at every angle.
 In the Weissinger sweep, the roots at 23 and 24 deg are on different
 branches. Both are restart roots, both pass the circulation check and
-both have the same post-stall strip pattern. Thus `branch_change` is
-false. A continuation of the 23 deg root in small steps of incidence
-reaches a different root at 24 deg, and one strip angle moves in the
-opposite direction. The mask of post-stall strips cannot detect this
-type of branch change. Inspect the strip angles even when
-`branch_change` is false. The circulation check also accepts some
-roots in which single strips stall between attached strips. Compare
-lift only on meshes that have a solution.
-A failed search does not prove that a solution is absent. A small
-residual does not establish physical accuracy.
+both have the same post-stall strip pattern. A continuation of the
+23 deg root in small steps of incidence reaches a different root at
+24 deg, and one strip angle moves in the opposite direction. The mask
+of post-stall strips cannot detect this type of branch change. The
+continuation check reports it. The continued root fails the circulation
+check, so the solver retains the restart. Inspect the strip angles even
+when `branch_change` is false. Primary solves do not run this check,
+and a short continuation can fail or reach another branch.
+
+Compare lift only on meshes that have a solution. A failed search
+does not prove that a solution is absent. A small residual does not
+establish physical accuracy.
 
 ## Post-stall branches and honesty
 

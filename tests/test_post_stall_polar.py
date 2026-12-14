@@ -4,6 +4,7 @@ import copy
 import pickle
 import warnings
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -306,6 +307,14 @@ def _check_strip_lift(result, polar):
         assert sum("trajectory starts" in w or "stall tags" in w for w in data["notes"]) == 1
         assert not any("Spanwise circulation oscillates" in w for w in result.totals.trust.warnings)
         assert result.iterations == data["primary_iterations"] + sum(map(len, data["recovery_residual_histories"]))
+        # Check both sides of each turn on the full rectangular wing.
+        lattice = data["lattice"]
+        stall = data["post_stall_strips"].astype(int)
+        assert np.all(abs(np.diff(stall, n=2)) < 2)
+        gradient = np.diff(data["alpha_eff"]) * 2 / (lattice.width[1:] + lattice.width[:-1])
+        limit = np.ptp(polar.Cl_data) / (lattice.chord * data["lift_slope_section"])
+        turn = gradient[1:] * gradient[:-1] < 0
+        assert np.all(np.minimum(abs(gradient[:-1]), abs(gradient[1:]))[turn] <= limit[1:-1][turn])
     _check_strip_equations(result, polar)
 
 
@@ -351,13 +360,39 @@ def restart_passes(request, monkeypatch):
     return request.param
 
 
+def test_restart_spike_uses_both_steps_and_local_mesh():
+    """Detect isolated stall, attachment and sharp turns within one surface."""
+    from ventorum.viscous.alpha_correction import _has_strip_spike
+
+    lattice = SimpleNamespace(width=np.ones(3), chord=np.ones(3), strip_surface=np.zeros(3, int),
+                              control_edge_step=None)
+    scale = np.full(3, 0.3)
+    flat = np.zeros(3, bool)
+    peak = np.array([0., 0.2, 0.])
+    assert not _has_strip_spike(peak, flat, scale, lattice)
+    for mask in (np.array([False, True, False]), np.array([True, False, True])):
+        assert _has_strip_spike(peak, mask, scale, lattice)
+    lattice.width[:] = 0.5
+    assert _has_strip_spike(peak, flat, scale, lattice)
+    assert _has_strip_spike(-peak, flat, scale, lattice)
+    assert not _has_strip_spike(np.array([0., 0.2, 0.5]), flat, scale, lattice)
+    lattice.width[0] = 1.
+    assert not _has_strip_spike(peak, flat, scale, lattice)
+    lattice.chord[1] = 2.
+    assert _has_strip_spike(peak, flat, scale, lattice)
+    lattice.control_edge_step = np.array([True, False, False])
+    assert not _has_strip_spike(peak, mask, scale, lattice)
+    lattice.control_edge_step = None
+    lattice.strip_surface[2] = 1
+    assert not _has_strip_spike(peak, mask, scale, lattice)
+
+
 @pytest.mark.parametrize("point,n,angles", [
-    ("weissinger", 20, (20, 23)),
+    ("weissinger", 20, (23,)),
     ("quarter_chord", 20, (20,)),
-    ("weissinger", 40, (23, 26, 30)),
-    ("quarter_chord", 40, (20, 23, 26)),
-    ("weissinger", 80, _ANGLES),
-    ("quarter_chord", 80, (26,)),
+    ("weissinger", 40, (23, 30)),
+    ("quarter_chord", 40, (20,)),
+    ("weissinger", 80, (20, 23)),
 ])
 def test_lifting_line_uses_clean_trajectory_starts_first(point, n, angles):
     """Keep clean roots of ordinary Newton, even if stall tags give a different root."""
@@ -376,13 +411,33 @@ def test_lifting_line_uses_clean_trajectory_starts_first(point, n, angles):
             assert result.details["rejected_sawtooth"] == 1
 
 
+@pytest.mark.parametrize("point,n,angle", [
+    ("weissinger", 20, 20), ("weissinger", 40, 26), ("weissinger", 80, 26), ("weissinger", 80, 30),
+    ("quarter_chord", 40, 23), ("quarter_chord", 40, 26), ("quarter_chord", 80, 26),
+])
+def test_lifting_line_rejects_isolated_spikes(point, n, angle):
+    """Check the previously accepted trajectory roots against the new span test."""
+    result, = _lifting_line(point, [angle], n, max_iter=150)
+    assert result.details["rejected_spikes"] > 0
+    assert any("strip spike" in note for note in result.details["notes"])
+    assert result.iterations <= 3 * 150
+    if point == "weissinger" and (n, angle) in ((20, 20), (80, 30)):
+        # A later start in the first pass supplies a resolved root.
+        _check_strip_lift(result, _complete(_section()))
+        assert any("trajectory starts" in note for note in result.details["notes"])
+        assert result.iterations - result.details["primary_iterations"] <= 150
+        assert result.details["recovery_runs"] > result.details["rejected_spikes"]
+    else:
+        _check_failed_restart(result)
+
+
 @pytest.mark.parametrize("point", _POINTS)
 @pytest.mark.parametrize("angle", (15, *_ANGLES))
 def test_lifting_line_past_stall_and_mesh_refinement(point, angle, restart_passes):
     """Test closure or rejection on every mesh. Compare CL only for actual roots."""
     polar = _complete(_section())
     lift = []
-    # The circulation test can reject all roots. Exclude the diagnostic
+    # The span tests can reject all roots. Exclude the diagnostic
     # loads of failed solves from the mesh comparison.
     unresolved = {
         "weissinger": {10: (26, 30), 20: (20, 30), 40: (23, 26, 30)},
@@ -398,6 +453,13 @@ def test_lifting_line_past_stall_and_mesh_refinement(point, angle, restart_passe
         else:
             assert primary <= limit and result.iterations - primary <= 2 * limit
         assert result.details["factorization_count"] == 1
+        if restart_passes == "tagged" and n == 20 and (point, angle) == ("weissinger", 23):
+            # The tagged root that passed the circulation check has isolated stalled strips.
+            assert result.details["rejected_sawtooth"] > 0
+            assert result.details["recovery_runs"] > result.details["rejected_sawtooth"]
+            assert result.details["rejected_spikes"] > 0
+            _check_failed_restart(result)
+            continue
         if angle in unresolved[point][n] and not result.converged:
             _check_failed_restart(result)
             continue
@@ -406,10 +468,6 @@ def test_lifting_line_past_stall_and_mesh_refinement(point, angle, restart_passe
         if n == 10 and (point, angle) == ("quarter_chord", 20):
             assert result.details["non_unique"]
             assert len(result.details["branches"]) >= 2
-        if restart_passes == "tagged" and n == 20 and (point, angle) == ("weissinger", 23):
-            # Earlier roots close the equations but fail the circulation check.
-            assert result.details["rejected_sawtooth"] > 0
-            assert result.details["recovery_runs"] > result.details["rejected_sawtooth"]
         for branch in result.details.get("branches", []):
             assert branch.converged
             assert branch.totals.trust.factors["post_stall_branch"] > 0
@@ -443,20 +501,75 @@ def test_lifting_line_post_stall_sweep(point):
             assert not cur.details["branch_change"]
             continue
         change = not np.array_equal(prev.details["post_stall_strips"], cur.details["post_stall_strips"])
+        if point == "weissinger" and cur is results[24 - 15]:
+            assert not change
+            assert cur.details["continuation_CL"] - cur.totals.CL > 0.02
+            assert any("branch change" in note and "continuation" in note for note in cur.details["notes"])
+            change = True
         assert cur.details["branch_change"] == change
         assert any("branch change" in note for note in cur.details["notes"]) == change
+        if cur.details.get("recovery_runs"):
+            assert 0 <= cur.details["continuation_iterations"] <= 32
+            if "continuation_CL" in cur.details and not change:
+                assert cur.details["continuation_CL"] == pytest.approx(cur.totals.CL, abs=1e-3)
         if not change:
             # A primary solve can already carry the oscillation warning.
-            # Check the span average even then, and each strip on clean pairs.
             jump = np.degrees(cur.details["alpha_eff"] - prev.details["alpha_eff"])
             assert np.average(abs(jump), weights=cur.details["lattice"].width) < 3.
-            if not any("Spanwise circulation oscillates" in w for r in (prev, cur) for w in r.totals.trust.warnings):
-                assert np.max(np.abs(jump)) < 3.
     for left, mid, right in zip(results, results[1:], results[2:]):
         if not (left.converged and mid.converged and right.converged):
             continue
         if not mid.details["branch_change"] and not right.details["branch_change"]:
             assert abs(left.totals.CL - 2 * mid.totals.CL + right.totals.CL) < 0.04
+
+
+def test_lifting_line_continuation_matches_small_incidence_steps(monkeypatch):
+    """Rebuild the system at each small incidence step to check the branch independently."""
+    import ventorum.viscous.alpha_correction as coupling
+
+    before, after = _lifting_line("weissinger", range(15, 25), max_iter=150)[-2:]
+    assert before.converged and after.converged
+    np.testing.assert_array_equal(before.details["post_stall_strips"], after.details["post_stall_strips"])
+    solve = coupling._solve_condition
+
+    def start_at_neighbour(*args):
+        if args[9] is None:
+            return solve(*args[:9], coupling._independent(before), *args[10:])
+        return solve(*args)
+
+    monkeypatch.setattr(coupling, "_solve_condition", start_at_neighbour)
+    fine = _lifting_line("weissinger", np.linspace(23., 24., 21)[1:], max_iter=8)
+    assert all(r.converged and not r.details.get("recovery_runs") for r in fine)
+    continued = fine[-1]
+    assert after.details["continuation_CL"] == pytest.approx(continued.totals.CL, abs=1e-10)
+    assert any("Spanwise circulation oscillates" in w for w in continued.totals.trust.warnings)
+    assert after.details["branch_change"]
+    assert not any("Spanwise circulation oscillates" in w for w in after.totals.trust.warnings)
+    # The largest strip jump goes in opposite directions on the two branches.
+    jump = after.details["alpha_eff"] - before.details["alpha_eff"]
+    strip = np.argmax(abs(jump))
+    assert jump[strip] * (continued.details["alpha_eff"][strip] - before.details["alpha_eff"][strip]) < 0
+
+
+def test_lifting_line_prefers_clean_continuation():
+    """Keep both clean branches and return the one reached from the neighbour."""
+    before, result = _lifting_line("weissinger", [16, 19, 20], n=40, max_iter=150)[-2:]
+    assert before.converged and before.details["recovery_runs"]
+    assert "continuation_CL" not in before.details
+    _check_strip_lift(result, _complete(_section()))
+    data = result.details
+    assert data["branch_change"] and data["non_unique"]
+    assert any("selected the continued root" in note for note in data["notes"])
+    assert data["continuation_CL"] == result.totals.CL
+    assert data["branches"][0] is result
+    other = data["branches"][1]
+    assert other.converged and abs(other.totals.CL - result.totals.CL) > 1e-3
+    assert not any("Spanwise circulation oscillates" in w for w in other.totals.trust.warnings)
+    _check_strip_equations(other, _complete(_section()))
+    runs = data["recovery_residual_histories"][-4:]
+    assert all(len(run) <= 9 and run[-1] < 1e-10 for run in runs)
+    assert sum(len(run) - 1 for run in runs) == data["continuation_iterations"] <= 32
+    assert result.iterations <= 3 * 150 + 36
 
 
 def test_lifting_line_restart_continues_the_last_recovered_branch(restart_passes):

@@ -21,7 +21,7 @@ the moment correction of Stadlberger 2016). It uses a linear camber
 slope (Glauert 1926) as the second mode. The finite wing keeps its
 own chordwise loading and can unload at a free tip (Tuck 1993).
 The lattice and the zero-lift shift use the same slope at the clean
-control point of each panel (Mukherjee and Gopalarathnam 2006, Eq. 12).
+control point of each panel.
 The system matrix does not change, so its LU factorization is reused in
 every iteration, for the response matrix of the corrections, for the
 second branch of a post-stall case and for every condition of a sweep
@@ -104,11 +104,11 @@ Residual and Newton iteration for the one-variable model::
 
 with a backtracking line search, an optional under-relaxation factor and
 a damped fixed-point step when the Newton step fails. If the lifting
-line fails past stall, first use the trajectory of Mukherjee and
-Gopalarathnam (2006, scheme 2, Fig. 3) for Newton starts only. If
-these fail, use the stall tags of Wu, Gopalarathnam and Kim (2005,
-Fig. 2) to select the target crossing at each step. Test the original
-strip equations and the span load in both passes.
+line fails past stall, first use the trajectory for Newton starts only.
+If these fail, use the stall tags of Wu, Gopalarathnam and Kim (2005,
+NASA NTRS 20050207439) to select the target crossing at each step.
+Test the strip equations, circulation and strip angles in both passes.
+Check a successful restart against continuation from the adjacent root.
 
 References
 ----------
@@ -1657,7 +1657,7 @@ def _trajectory_start(
 ) -> np.ndarray:
     """Estimate a start correction [rad] on the selected branch.
 
-    Use the inclined trajectory of Mukherjee and Gopalarathnam (2006,
+    Use the inclined trajectory of Wu, Gopalarathnam and Kim (2005,
     scheme 2). A change h [rad] moves lift by -response * h [-] and
     angle by (1 - response / slope) * h [rad]. Intersect the line with
     the segments between polar knots. Only the start uses these segments.
@@ -1687,7 +1687,7 @@ def _trajectory_start(
 def _trajectory_starts(tables, alpha0, a_sec, cl0, D):
     """Yield Newton starts [rad] from the crossings nearest zero lift.
 
-    Adapt the trajectory of Mukherjee and Gopalarathnam (2006, Fig. 3a).
+    Adapt the trajectory of Wu, Gopalarathnam and Kim (2005).
     First change all strips together, then each strip alone. Next keep
     the common estimate only on strips past stall. Move the boundary
     towards the largest excess angle [rad]. These starts have no tags.
@@ -1707,7 +1707,8 @@ def _stall_tags(previous, multiple, single, surfaces):
     """Fill ambiguous attached runs between stalled strips on the same surface.
 
     Keep the tags of multiple crossings from the previous step. A single
-    crossing sets its own tag (Wu, Gopalarathnam and Kim 2005, Fig. 2b).
+    crossing sets its own tag (Wu, Gopalarathnam and Kim 2005,
+    NASA NTRS 20050207439, p. 3).
     """
     tags = np.where(multiple, previous, single)
     stalled = np.flatnonzero(tags)
@@ -1720,8 +1721,8 @@ def _stall_tags(previous, multiple, single, surfaces):
 class _SectionTrajectory:
     """Intersect a strip trajectory with the PCHIP lift curve at every step.
 
-    Use the local response d [1/rad] of Mukherjee and Gopalarathnam
-    (2006, Fig. 3a). Along this line Cl + d delta is constant. At a
+    Use the trajectory of Wu, Gopalarathnam and Kim (2005) with the
+    local response d [1/rad]. Along it Cl + d delta is constant. At a
     crossing, delta = alpha - alpha0 - Cl / slope [rad]. Thus a change
     of the intercept only changes the right side of a cubic equation.
     """
@@ -1764,6 +1765,53 @@ class _SectionTrajectory:
                 or (self.upper is not None and angle > self.upper))
 
 
+def _has_strip_spike(
+    angles: np.ndarray, stalled: np.ndarray, angle_scale: np.ndarray, lattice: VortexLattice,
+) -> bool:
+    """Check for a one-strip stall region or a sharp turn in the strip angles [rad].
+
+    Use the full span. Ignore steps across surfaces and at control edges.
+    At a turn, compare both angle gradients [rad/m] with the angle range
+    of the linear section [rad] per local chord [m].
+    """
+    valid = np.diff(lattice.strip_surface) == 0
+    if lattice.control_edge_step is not None:
+        valid &= ~lattice.control_edge_step[:-1]
+    interior = valid[:-1] & valid[1:]
+    isolated = np.abs(np.diff(stalled.astype(int), n=2)) == 2
+    step = np.diff(angles)
+    spacing = 0.5 * (lattice.width[:-1] + lattice.width[1:])
+    limit = angle_scale[1:-1] / lattice.chord[1:-1]
+    turn = step[:-1] * step[1:] < 0
+    sharp = (np.abs(step[:-1]) > spacing[:-1] * limit) & (np.abs(step[1:]) > spacing[1:] * limit)
+    return bool(np.any(interior & (isolated | (turn & sharp))))
+
+
+def _continue_llt(newton: Callable, neighbour: SolverResult, strips: np.ndarray, cl0: np.ndarray, D: np.ndarray):
+    """Follow a neighbour to the current strip equations with four load increments.
+
+    Reconstruct its lift [-] from the section angles and corrections [rad].
+    Keep the new response D [1/rad] and polars fixed. Vary the intercept
+    of the lift law so that the final solve uses the unmodified equations.
+    """
+    data = neighbour.details
+    delta = data["delta"][strips]
+    previous_cl = data["lift_slope_section"][strips] * (
+        data["alpha_eff"][strips] - data["alpha0_section"][strips] - delta
+    )
+    shift = previous_cl - (cl0 - D @ delta)
+    # These are work limits for the branch check. A single full step
+    # can move Newton to a different root even on a smooth branch.
+    histories = []
+    for fraction in (0.75, 0.5, 0.25, 0.):
+        trial = newton(delta, 8, lift_shift=fraction * shift if fraction else None)
+        histories.append(trial["hist"])
+        if not trial["converged"]:
+            break
+        delta = trial["delta"]
+    return trial, histories
+
+
 def _recover_llt(
     primary: dict,
     newton: Callable,
@@ -1775,6 +1823,7 @@ def _recover_llt(
     alpha0: np.ndarray,
     a_sec: np.ndarray,
     previous: SolverResult | None,
+    neighbour: SolverResult | None,
     strips: np.ndarray,
     lattice: VortexLattice,
     loads_of: Callable,
@@ -1784,7 +1833,7 @@ def _recover_llt(
     """Try trajectory starts, then scheme 2 after a failed post-stall solve.
 
     Only the second restart pass selects a crossing at each step
-    (Mukherjee and Gopalarathnam 2006, Fig. 3b). Each pass can use
+    (Wu, Gopalarathnam and Kim 2005, NASA NTRS 20050207439). Each pass can use
     max_iter steps. The response D and section slopes are in 1/rad.
     Corrections and incidence are in rad.
     """
@@ -1884,12 +1933,13 @@ def _recover_llt(
 
     histories = []
     rejected = 0
+    spikes = 0
     diagnostic = None
     first = len(primary["hist"]) - 1
+    angle_scale = full(np.array([np.ptp(t[1]) if t is not None else np.inf for t in tables]) / a_sec)
 
-    def acceptable(trial):
-        nonlocal rejected, diagnostic
-        loads = loads_of(trial)
+    def rejection(trial, loads, *, continuation=False):
+        nonlocal rejected, spikes, diagnostic
         spanwise = loads[0].spanwise
         stats = lattice_spanwise_stats(lattice, spanwise)
         if stats is None:
@@ -1897,19 +1947,53 @@ def _recover_llt(
             run = max(_sign_change_run(sw.gamma, case_scale=scale) for sw in spanwise)
         else:
             run = stats["sign_change_run"]
-        held = np.any(_strip_stall_state(polars, trial["alpha_v"], trial["m"], use_circ)[1])
+        post, outside = _strip_stall_state(polars, trial["alpha_v"], trial["m"], use_circ)
         if run >= _SAW_TOOTH_RUN:
-            rejected += 1
-            if diagnostic is None and not held:
+            if not continuation:
+                rejected += 1
+            if not continuation and diagnostic is None and not outside.any():
                 # Keep the first closed solution for inspection. It
                 # cannot supply a branch or a continuation state.
                 diagnostic = dict(trial, converged=False, recovery_loads=loads,
                                   primary_residual_history=primary["hist"])
-            return False
-        if held:
-            return False
-        trial["recovery_loads"] = loads
-        return True
+            return "saw-tooth circulation"
+        if outside.any():
+            return "a held polar endpoint"
+        if _has_strip_spike(full(trial["alpha_v"]), post[index], angle_scale, lattice):
+            if not continuation:
+                spikes += 1
+            return "a strip spike"
+        return None
+
+    def check_neighbour(trial):
+        if neighbour is None or not neighbour.converged or neighbour.details["delta"].size != lattice.n_strips:
+            return trial
+        other, runs = _continue_llt(newton, neighbour, strips, cl0, D)
+        trial["continuation_iterations"] = sum(len(run) - 1 for run in runs)
+        if not other["converged"]:
+            return trial
+        loads = loads_of(other)
+        trial["continuation_CL"] = loads[0].totals.CL
+        lift_difference = abs(loads[0].totals.CL - trial["recovery_loads"][0].totals.CL)
+        # Two different strip distributions can give the same total lift.
+        strip_difference = np.max(a_sec * np.abs(other["alpha_v"] - trial["alpha_v"]))
+        if max(lift_difference, strip_difference) <= BRANCH_CL_DIFFERENCE:
+            return trial
+        note = "Possible branch change. Newton continuation from the previous angle found a different root. "
+        reason = rejection(other, loads, continuation=True)
+        if reason:
+            trial["continuation_note"] = note + f"The solver rejected it for {reason}."
+            return trial
+        # Keep the original restart as a separate branch when its lift differs.
+        other.update(recovery_loads=loads, recovery_method=trial["recovery_method"], tags=tags_at(other["alpha_v"]),
+                     continuation_iterations=trial.pop("continuation_iterations"),
+                     continuation_CL=trial.pop("continuation_CL"),
+                     continuation_note=note + "The solver selected the continued root.")
+        if lift_difference > BRANCH_CL_DIFFERENCE:
+            original_loads = trial.pop("recovery_loads")
+            other["alternative"] = (trial, original_loads)
+        histories.extend(runs)
+        return other
 
     starts = _trajectory_starts(tables, alpha0, a_sec, cl0, D)
     for candidates, trajectory in ((starts, None), (tagged_starts(), target)):
@@ -1919,12 +2003,15 @@ def _recover_llt(
             trial = newton(seed, remaining - 1, trajectory, tags)
             histories.append(trial["hist"])
             remaining -= len(trial["hist"])
-            if trial["converged"] and acceptable(trial):
+            loads = loads_of(trial) if trial["converged"] else None
+            if loads is not None and not rejection(trial, loads):
+                trial["recovery_loads"] = loads
                 if trajectory is None:
                     trial["tags"] = tags_at(trial["alpha_v"])
                     trial["recovery_method"] = "trajectory starts"
                 else:
                     trial["recovery_method"] = "stall tags"
+                trial = check_neighbour(trial)
                 trial["hist"] = primary["hist"] + [value for run in histories for value in run]
                 primary = trial
                 break
@@ -1938,6 +2025,7 @@ def _recover_llt(
     primary["total_iterations"] = first + sum(map(len, histories))
     primary["recovery_residual_histories"] = histories
     primary["rejected_sawtooth"] = rejected
+    primary["rejected_spikes"] = spikes
     return primary
 
 
@@ -2112,8 +2200,7 @@ def _solve_condition(
             u_strip = _section_onset_derivative(direction, _strip_span_axes(lattice, strips))
             B = _rhs_derivative(lattice, model, umap, V_inf, u_strip, strips)
         if two_variable:
-            # Eq. 12 of Mukherjee and Gopalarathnam (2006) inverts the
-            # section law for the same mode that turns the 3D onset.
+            # Invert the section law for the same mode that turns the 3D onset.
             panels = umap.unknown_panels
             pc = _clean_section_points(lattice)[2]
             shape = _chord_position(lattice, panels, pc[panels], at_control=True) - 0.5
@@ -2204,8 +2291,10 @@ def _solve_condition(
         d_alpha = np.eye(n_ind, 2 * n_ind) - D[:n_ind] / a_sec[:, None]
         d_alpha[:, n_ind:] += np.diag(mode2_shift)
 
-    def evaluate(delta: np.ndarray):
+    def evaluate(delta: np.ndarray, lift_shift=None):
         values = base - D @ delta
+        if lift_shift is not None:
+            values += lift_shift
         cl_inv = values[:n_ind]
         alpha_v = alpha0 + cl_inv / a_sec + delta[:n_ind]
         if two_variable:
@@ -2222,7 +2311,7 @@ def _solve_condition(
             return residual, cm_slope, alpha_v, m
         return residual, None, alpha_v, m
 
-    def newton(start: np.ndarray, restart_budget: int | None = None, trajectory=None, tags=None):
+    def newton(start: np.ndarray, restart_budget: int | None = None, trajectory=None, tags=None, *, lift_shift=None):
         # A turn beyond the principal range cannot represent a signed
         # rotation. In that case keep this solve in the forward half-plane.
         # Scale the two modes together and test the original residuals.
@@ -2236,7 +2325,7 @@ def _solve_condition(
             return proposal / np.tile(scale, 2), True
 
         delta, forward_only = bounded(start.copy(), False)
-        r, cm_slope, alpha_v, m = evaluate(delta)
+        r, cm_slope, alpha_v, m = evaluate(delta, lift_shift)
         hist = [float(np.max(np.abs(r)))]
         conv = hist[-1] < tol
         it = 0
@@ -2259,7 +2348,7 @@ def _solve_condition(
                 lam = 1.0
                 while lam >= 1.0 / 1024.0:
                     trial_delta, limited = bounded(delta + lam * step, forward_only)
-                    trial = evaluate(trial_delta)
+                    trial = evaluate(trial_delta, lift_shift)
                     if 0.5 * float(trial[0] @ trial[0]) <= (1.0 - 1e-4 * lam) * f0:
                         delta, forward_only = trial_delta, limited
                         r, cm_slope, alpha_v, m = trial
@@ -2280,7 +2369,7 @@ def _solve_condition(
                     target = delta + 0.1 * r
                 for omega in (0.5, 0.25, 0.1, 0.05, 0.02):
                     trial_delta, limited = bounded(delta + omega * relaxation * (target - delta), forward_only)
-                    trial = evaluate(trial_delta)
+                    trial = evaluate(trial_delta, lift_shift)
                     if 0.5 * float(trial[0] @ trial[0]) < f0:
                         delta, forward_only = trial_delta, limited
                         r, cm_slope, alpha_v, m = trial
@@ -2367,10 +2456,12 @@ def _solve_condition(
 
     if model == "llt" and not primary["converged"]:
         primary = _recover_llt(primary, newton, max_iter, polars, use_circ, cl0, D, alpha0, a_sec,
-                               previous, strips, lattice, loads_of, full, condition.alpha)
+                               previous, neighbour, strips, lattice, loads_of, full, condition.alpha)
     gap_note = resolver.gap_note(primary["alpha_v"])
     primary_loads = primary.pop("recovery_loads", None) or loads_of(primary)
     branches: list[tuple[dict, Any]] = []
+    if "alternative" in primary:
+        branches.append(primary.pop("alternative"))
     post_stall, _ = _strip_stall_state(polars, primary["alpha_v"], primary["m"], use_circ)
     if primary["converged"] and np.any(post_stall):
         # The stalled start puts every strip past its stall extremum.
@@ -2437,6 +2528,8 @@ def _solve_condition(
             )
         if sol.get("rejected_sawtooth"):
             res_notes.append(f"The lifting line rejected {sol['rejected_sawtooth']} saw-tooth restart roots.")
+        if sol.get("rejected_spikes"):
+            res_notes.append(f"The lifting line rejected {sol['rejected_spikes']} restart roots with a strip spike.")
         if "recovery_residual_histories" in sol and not sol["converged"]:
             res_notes.append("No post-stall restart gave a usable root. Do not use these loads.")
         if non_unique:
@@ -2450,6 +2543,9 @@ def _solve_condition(
                                                                  full(sol_post, dtype=bool)))
         if change:
             res_notes.append("Possible branch change. The post-stall strip pattern changed since the previous angle.")
+        if "continuation_note" in sol:
+            change = True
+            res_notes.append(sol["continuation_note"])
         held = full(sol_outside, dtype=bool)
         gap = full(resolver.gap_flags(sol["alpha_v"]), dtype=bool) & ~held
         coverage = strip_coverage(lattice.width, loads.spanwise, held, gap)
@@ -2544,7 +2640,11 @@ def _solve_condition(
         if "recovery_residual_histories" in sol:
             histories = sol["recovery_residual_histories"]
             res.details.update(recovery_runs=len(histories), recovery_residual_histories=histories,
-                               primary_iterations=sol["primary_iterations"], rejected_sawtooth=sol["rejected_sawtooth"])
+                               primary_iterations=sol["primary_iterations"], rejected_sawtooth=sol["rejected_sawtooth"],
+                               rejected_spikes=sol["rejected_spikes"])
+            for key in ("continuation_iterations", "continuation_CL"):
+                if key in sol:
+                    res.details[key] = sol[key]
             if sol["converged"]:
                 res.details["recovery_stall_tags"] = full(sol["tags"], dtype=bool)
             elif "primary_residual_history" in sol:
@@ -2653,7 +2753,8 @@ def solve_viscous(
         Largest number of primary iterations per condition. Each of the
         two lifting-line restart methods has the same separate limit.
         Each new start counts as one step. The result counts at most
-        three times this limit, excluding the search for other branches.
+        three times this limit plus 36 steps if it uses a continued
+        root. It excludes the search for other branches.
     tol : float
         Tolerance on the largest strip Cl residual [-] and, for two
         variables, the largest strip Cm residual [-].
@@ -2704,15 +2805,19 @@ def solve_viscous(
     downward. A primary solve uses the last converged primary corrections.
     After a post-stall failure the lifting line first tries Newton
     from the polar crossings nearest zero lift. If necessary, it then
-    uses stall tags to select a target crossing at each step (Mukherjee
-    and Gopalarathnam 2006, Fig. 3). The tagged pass first tries the
+    uses stall tags to select a target crossing at each step (Wu,
+    Gopalarathnam and Kim 2005, NASA NTRS 20050207439). It first tries the
     last converged corrections, including a restart. Both passes reject
-    oscillating circulation and angles outside the polar. The result
-    notes identify the successful method. See
-    ``primary_iterations``, ``recovery_runs``, ``recovery_residual_histories``
-    and ``rejected_sawtooth`` in ``details`` after a restart. A change of
-    the post-stall mask between adjacent converged lifting-line results
-    sets ``branch_change``.
+    oscillating circulation, strip spikes and angles outside the polar.
+    The result notes identify the successful method. See
+    ``primary_iterations``, ``recovery_runs``, ``recovery_residual_histories``,
+    ``rejected_sawtooth`` and ``rejected_spikes`` in ``details`` after a restart.
+    A change of the post-stall mask between adjacent converged
+    lifting-line results sets ``branch_change``. A restart also sets
+    this flag if Newton
+    continuation from the adjacent solution finds a different root.
+    Prefer that root if it passes the same checks. See
+    ``continuation_iterations`` and, on convergence, ``continuation_CL`` [-].
     The factorization is reused when the system matrix does not
     change between conditions (for example ``wake_alignment="body"`` out
     of ground effect). With the default free-stream wake the matrix
