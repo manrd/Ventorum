@@ -262,6 +262,12 @@ class _AngleWork:
     the budget of their stage. The result gives the sum of the two actual
     counts. A reused solve reserves the same allowance as before, so it
     cannot give a later attempt more iterations.
+
+    ``edge_iterations`` counts the Newton iterations of the sharp-edge
+    retry (see :func:`_retry_edge`). While ``edge_active`` is True, a
+    solve uses the separate allowance of one angle work budget, and its
+    iterations do not use the budget of the angle. The work counters of
+    the result include them.
     """
 
     def __init__(self, alpha, rules: StopRules):
@@ -274,6 +280,8 @@ class _AngleWork:
         self.targets = {}
         self.probe = None
         self.edge_split = None
+        self.edge_active = False
+        self.edge_iterations = 0
         self.linear_solves = 0
         self.solves = 0
         self.notes = []
@@ -296,6 +304,8 @@ class _AngleWork:
         """Return the iteration limit of the next Newton solve (at ``alpha`` [deg], None: the angle)."""
         if self.rules.work_budget <= 0:
             return int(max_iter)
+        if self.edge_active:
+            return int(min(max_iter, self.rules.work_budget - self.edge_iterations))
         stage = self._stage_of(alpha)
         if stage is not None and stage.budget > 0:
             max_iter = min(max_iter, stage.budget - stage.iterations)
@@ -322,6 +332,15 @@ class _AngleWork:
     def add(self, setup, res, cap: int, max_iter: int):
         """Count a Newton solve; mark a stop at a limit below max_iter as a budget stop."""
         stage = self._stage_of(setup.sys.alpha)
+        if self.edge_active:
+            if res.status == "max_iter" and cap < max_iter:
+                res.status = "budget"
+                res.reason = (f"edge retry allowance of {self.rules.work_budget} Newton iterations used up. "
+                              f"{res.reason}")
+            self.edge_iterations += int(res.iterations)
+            self.linear_solves += int(res.linear_solves)
+            self.solves += 1 + bool(res._first_stop) + getattr(res, "_station_solves", 0)
+            return
         if res.status == "max_iter" and cap < max_iter:
             res.status = "budget"
             angle_limit = stage is None or (self.long_path and cap == self.remaining())
@@ -357,8 +376,8 @@ class _AngleWork:
 
     def counters(self) -> dict:
         """Return the work counters of the angle (continuation path included)."""
-        return {"newton_iterations": self.iterations + self.path_iterations, "linear_solves": self.linear_solves,
-                "newton_solves": self.solves}
+        return {"newton_iterations": self.iterations + self.path_iterations + self.edge_iterations,
+                "linear_solves": self.linear_solves, "newton_solves": self.solves}
 
 
 @dataclass
@@ -456,6 +475,11 @@ class ViscousResult:
         Largest absolute change of ue/Vinf between two successive stations
         in the same interval, on the upper and lower side [-]. NaN as for
         ``transition_H_drop``. The guidance is at most 0.05 per station.
+    edge_retry : bool or np.ndarray
+        True when the result of the angle comes from the sharp-edge retry
+        on a mesh with the last panel of one side bisected (see the
+        theory manual). The reason of the angle names the side and the
+        panel count. Check the loads of these angles on a finer mesh.
     """
 
     alpha: float | np.ndarray
@@ -486,6 +510,7 @@ class ViscousResult:
     details: dict | list = field(default_factory=dict)
     transition_H_drop: tuple | list = (float("nan"), float("nan"))
     transition_ue_change: tuple | list = (float("nan"), float("nan"))
+    edge_retry: bool | np.ndarray = False
 
     @property
     def reached_deflection(self):
@@ -1128,6 +1153,7 @@ def solve_viscous(
         newton_solves=np.array([r["newton_solves"] for r in rows], dtype=int),
         transition_H_drop=[r["transition_H_drop"] for r in rows],
         transition_ue_change=[r["transition_ue_change"] for r in rows],
+        edge_retry=np.array([r["edge_retry"] for r in rows], dtype=bool),
     )
 
 
@@ -1441,7 +1467,7 @@ def sweep_order(alphas):
 _FIELDS = ("alpha", "Cl", "Cd", "Cd_friction", "Cd_pressure", "Cm", "transition_positions", "separation_flags",
            "Cp", "H", "theta", "Cf", "iterations", "residual", "converged", "coordinates", "reason",
            "Cl_pressure", "delta_star", "ue", "wake", "newton_iterations", "linear_solves", "newton_solves",
-           "Cl_circulation", "transition_H_drop", "transition_ue_change")
+           "Cl_circulation", "transition_H_drop", "transition_ue_change", "edge_retry")
 
 
 def _warm_path(body, alpha, re, prev, tol, max_iter, kw, depth, bk=None, first=None, ctl=None, mid_step=False,
@@ -1618,6 +1644,7 @@ def finish_angle(body, alpha, re, prev, tol, max_iter, kw, bk=None, first=None, 
     seed = getattr(res, "_seed", None)
     if ctl.edge_split is not None:
         coarse, index = ctl.edge_split
+        row["edge_retry"] = True
         if not cache.get("return_solve_mesh"):
             for key in ("coordinates", "Cp", "ue", "H", "Cf", "theta", "delta_star"):
                 row[key] = np.delete(row[key], index, axis=0)
@@ -1975,8 +2002,18 @@ def _retry_edge(setup, failed, tol, max_iter, kw, bk, ctl):
     The common edge speed depends on the last two intervals of each
     side. Bisect the last panel on the affected side without changing
     the polygon. Retain the sharp-edge equations and all acceptance
-    checks. Only interpolate between two turbulent stations.
+    checks. Only interpolate between two turbulent stations. The solve
+    has its own allowance of one angle work budget (see
+    :class:`_AngleWork`), so a sweep that used the angle budget on its
+    warm path can still use the retry.
+
+    Only the angle probe of :func:`_cold_path` with the length weights
+    calls this function. The wake-weight continuation must not call it:
+    its solution starts a solve on the input mesh (see
+    :func:`warm_state`), which needs a state on the same mesh.
     """
+    if kw.get("wake_weights", "length") != "length":
+        return None
     side = failed._edge_stall
     state = failed.state
     nodes = vii._sides(setup, state)[side]
@@ -1985,14 +2022,19 @@ def _retry_edge(setup, failed, tol, max_iter, kw, bk, ctl):
     index = 1 if side == 0 else setup.n - 1
     xy = setup.sys.nodes_ref
     body = np.insert(xy, index, 0.5 * (xy[index - 1] + xy[index]), axis=0)
-    ctl.check(max_iter, setup.sys.alpha)
-    fine = prepare_case(body, setup.sys.alpha, setup.re, **kw)
-    start = _transfer_edge(setup, fine, state, index)
-    # Count this work. Do not report a failed iterate on another mesh
-    # as the best failed attempt on the input mesh.
+    # The retry has its own allowance of one angle work budget. Count
+    # this work. Do not report a failed iterate on another mesh as the
+    # best failed attempt on the input mesh.
     best = ctl.best
-    trial = _solve_one(fine, start, tol, max_iter, 1.0, bk, ctl)
-    ctl.best = best
+    ctl.edge_active = True
+    try:
+        ctl.check(max_iter, setup.sys.alpha)
+        fine = prepare_case(body, setup.sys.alpha, setup.re, **kw)
+        start = _transfer_edge(setup, fine, state, index)
+        trial = _solve_one(fine, start, tol, max_iter, 1.0, bk, ctl)
+    finally:
+        ctl.edge_active = False
+        ctl.best = best
     if not trial.converged or wake_sawtooth_index(trial.state.x[fine.n:, 0]) > WAKE_SAWTOOTH_LIMIT:
         return None
     ctl.edge_split = (setup, index)
@@ -2075,6 +2117,8 @@ def _cold_path(body, alpha, re, tol, max_iter, kw, bk=None, ctl=None, cache=None
         probe = _angle_probe(body, alpha, re, tol, max_iter, kw, bk, ctl)
         if probe is not None and probe[1].converged:
             return probe
+        # The probe and thus this retry run only with the length weights.
+        # The wake-weight continuation cannot get a solution on another mesh.
         if (probe is not None and ctl is not None and cache and cache.get("refine_edge")
                 and probe[1]._edge_stall is not None and probe[1].residual <= COLD_SKIP_RESIDUAL):
             retry = _retry_edge(*probe, tol, max_iter, kw, bk, ctl)
@@ -2324,6 +2368,7 @@ def row_from_result(setup, res, alpha) -> dict:
         "ue": o["ue"],
         "wake": {"x": o["wake_x"], "theta": o["wake_theta"], "H": o["wake_H"], "ue": o["wake_ue"]},
         **_transition_resolution(setup, res.state, o["H"], o["ue"]),
+        "edge_retry": False,
     }
     for note in (wake_sawtooth_note(row), transition_rule_note(o["transition_fraction"])):
         if note is not None:
@@ -2362,7 +2407,7 @@ def _failed_row(alpha, body, reason, wake_x=None) -> dict:
         "theta": arr(), "Cf": arr(), "iterations": 0, "residual": nan, "converged": False,
         "coordinates": coords, "reason": reason, "Cl_pressure": nan, "delta_star": arr(), "ue": arr(), "wake": wake,
         "newton_iterations": 0, "linear_solves": 0, "newton_solves": 0,
-        "transition_H_drop": (nan, nan), "transition_ue_change": (nan, nan),
+        "transition_H_drop": (nan, nan), "transition_ue_change": (nan, nan), "edge_retry": False,
     }
 
 
@@ -2777,5 +2822,6 @@ def solve_viscous_flapped(
         newton_solves=np.array([r["newton_solves"] for r in rows], dtype=int),
         transition_H_drop=[r["transition_H_drop"] for r in rows],
         transition_ue_change=[r["transition_ue_change"] for r in rows],
+        edge_retry=np.array([r["edge_retry"] for r in rows], dtype=bool),
         details=[r.get("details", {}) for r in rows],
     )

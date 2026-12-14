@@ -224,6 +224,11 @@ class ViscousBatchResult(list):
         return self._arr("linear_solves", int)
 
     @property
+    def edge_retry(self) -> np.ndarray:
+        """Return True for each case whose result comes from the sharp-edge retry."""
+        return self._arr("edge_retry", bool)
+
+    @property
     def transition_positions(self) -> list:
         """Return the transition x/c pairs [-]."""
         return [r.transition_positions for r in self]

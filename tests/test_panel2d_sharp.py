@@ -1,5 +1,7 @@
 """Closed trailing edges in the inviscid and coupled panel methods."""
 
+import warnings
+
 import numpy as np
 import pytest
 
@@ -9,24 +11,28 @@ from ventorum.panel2d.viscous import TransitionResolutionWarning, solve_viscous,
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("alpha, cl, cd, cm", [
-    (6.0, 0.778855, 0.017255, -0.016967),
-    (8.0, 0.870236, 0.020202, 0.004658),
+@pytest.mark.parametrize("alpha, cl, cd, cm, limits", [
+    # Converged 240-panel solution (a finer mesh) with the current edge conditions.
+    (6.0, 0.778855, 0.017255, -0.016967, (0.02, 0.03, 0.005)),
+    # Converged solution on this 180-panel mesh after the edge retry. It is
+    # not a mesh-refined value: it pins the result of this mesh.
+    (8.0, 0.885713, 0.0204666, 0.001517, (1e-4, 1e-3, 1e-4)),
 ])
-def test_closed_edge_low_re_transition(alpha, cl, cd, cm):
-    """Check cold starts against a finer mesh at 6 deg and the earlier solve at 8 deg.
+def test_closed_edge_low_re_transition(alpha, cl, cd, cm, limits):
+    """Check cold starts against a finer mesh at 6 deg and against this mesh at 8 deg.
 
-    The former 6 deg solution fails the wake source check. Use the
-    converged 240-panel solution with the current edge conditions.
+    The former 6 deg solution fails the wake source check. At 8 deg the
+    320-panel solve does not converge, so no refined value is available.
     """
     shape = airfoil("0015", closed_te=True, n_points=181).repanel(n_panels=180)
     with pytest.warns(TransitionResolutionWarning):
         result = solve_viscous(shape, alpha, 161000.0, ncrit=9.0, height_reference="trailing_edge")
     assert result.converged, result.reason
     assert result.residual < 1e-6
-    assert abs(result.Cl - cl) < 0.02
-    assert abs(result.Cd / cd - 1.0) < 0.03
-    assert abs(result.Cm - cm) < 0.005
+    assert result.edge_retry
+    assert abs(result.Cl - cl) < limits[0]
+    assert abs(result.Cd / cd - 1.0) < limits[1]
+    assert abs(result.Cm - cm) < limits[2]
     assert wake_sawtooth_index(result.wake["theta"]) < 0.05
     assert result.transition_H_drop[0] > 1.0
     assert result.transition_ue_change[0] > 0.05
@@ -40,13 +46,14 @@ def test_closed_edge_low_re_transition(alpha, cl, cd, cm):
 
 @pytest.mark.slow
 def test_closed_edge_retry_mesh_and_budget(monkeypatch):
-    """Keep the input nodes and count the extra solve in the angle budget."""
+    """Keep the input nodes and count the retry in its own allowance and in the work fields."""
     from ventorum.panel2d import viscous
 
     shape = airfoil("0015", closed_te=True, n_points=181).repanel(n_panels=180)
     with pytest.warns(TransitionResolutionWarning):
         result = solve_viscous(shape, 8.0, 161000.0, return_solve_mesh=True)
     assert result.converged, result.reason
+    assert result.edge_retry
     assert "upper" in result.reason and "bisected" in result.reason
     assert ".." not in result.reason
     np.testing.assert_array_equal(np.delete(result.coordinates, 1, axis=0), shape.coords)
@@ -64,15 +71,38 @@ def test_closed_edge_retry_mesh_and_budget(monkeypatch):
     monkeypatch.setattr(viscous, "_solve_one", record)
     for check, budget in ((True, 51), (False, 60)):
         attempts.clear()
-        with pytest.warns(UserWarning, match="did not converge"):
-            failed = solve_viscous(shape, 8.0, 161000.0, check_input=check, work_budget=budget)
-        assert not failed.converged and np.isnan(failed.Cl)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            run = solve_viscous(shape, 8.0, 161000.0, check_input=check, work_budget=budget)
+        assert any("did not converge" in str(w.message) for w in caught) == (not check)
+        retry = [it for _, n, it in attempts if n == 182]
         # The continuation steps at other angles have separate budgets.
-        limit = budget + sum(it for a, _, it in attempts if abs(a - 8.) > viscous.ANGLE_MATCH_DEG)
-        assert failed.newton_iterations <= limit
-        assert failed.newton_iterations == sum(it for _, _, it in attempts)
-        assert [it for _, n, it in attempts if n == 182] == ([1] if check else [])
-        np.testing.assert_array_equal(failed.coordinates, shape.coords)
+        at_angle = sum(it for a, n, it in attempts if n == 181 and abs(a - 8.) <= viscous.ANGLE_MATCH_DEG)
+        assert at_angle <= budget
+        assert run.newton_iterations == sum(it for _, _, it in attempts)
+        np.testing.assert_array_equal(run.coordinates, shape.coords)
+        if check:
+            # The probe leaves 1 iteration of the angle budget. The retry
+            # uses more than that from its own allowance of one budget.
+            assert len(retry) == 1 and budget - at_angle < retry[0] <= budget
+            assert run.converged and run.edge_retry
+        else:
+            assert retry == []
+            assert not run.converged and not run.edge_retry and np.isnan(run.Cl)
+
+
+@pytest.mark.slow
+def test_closed_edge_retry_after_warm_path():
+    """Use the retry allowance after the warm path used the angle budget."""
+    from ventorum.panel2d import viscous
+
+    shape = airfoil("0015", closed_te=True, n_points=181).repanel(n_panels=180)
+    with pytest.warns(TransitionResolutionWarning):
+        result = solve_viscous(shape, [5.0, 6.0], 161000.0)
+    assert np.all(result.converged), result.reason
+    np.testing.assert_array_equal(result.edge_retry, [False, True])
+    assert "lower" in result.reason[1] and "bisected" in result.reason[1]
+    assert result.newton_iterations[1] > viscous.StopRules().work_budget
 
 
 @pytest.mark.slow
@@ -91,6 +121,8 @@ def test_closed_edge_retry_sweep(device):
         results = solve_viscous_batch(cases, device=device, dtype=torch.float64)
     assert np.all(results.converged), results.reason
     assert "lower" in results[0].reason and "bisected" in results[0].reason
+    assert results.edge_retry[0]
+    assert all(r.edge_retry == ("bisected" in r.reason) for r in results)
     assert all(r.Cp.shape == (181,) for r in results)
     np.testing.assert_allclose(results.Cl, [0.778855, 0.830928], rtol=0.0, atol=0.01)
 

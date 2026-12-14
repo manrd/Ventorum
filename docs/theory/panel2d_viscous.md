@@ -731,20 +731,38 @@ If both end stations on that surface are turbulent, bisect its last
 panel. The midpoint stays on the straight panel. Interpolate the
 three station variables there. Rebuild the influence matrices and
 the wake on this polygon. Interpolate the wake start values by
-distance from the edge. Solve again at the same angle with the
-remaining angle budget. Keep the same stream-function equation,
-Kutta condition, wake source check, station checks and convergence
-limits. A failed retry or a near-wake sawtooth leaves the ordinary
-continuation path available within that budget.
+distance from the edge. Solve again at the same angle. This solve has
+its own allowance of one angle work budget. It does not use the
+budget of the angle, and the work fields of the result include its
+iterations. Keep the same stream-function equation, Kutta condition,
+wake source check, station checks and convergence limits. A failed
+retry or a near-wake sawtooth leaves the ordinary continuation path
+available within the rest of the angle budget.
 
-The reason of a successful retry identifies the surface and the
-new panel count. The loads, wake and transition checks use the
-refined solution. By default the surface fields omit the added
+Only the angle probe with the length weights of the wake map can
+start the retry. The wake-weight continuation cannot start it,
+because its solution must be on the input mesh. In a sweep, the probe
+runs after the warm path and gets only the rest of the angle budget.
+The probe can then stop before it identifies the stall, and the angle
+fails as before. The retry thus does not recover every angle of a
+sweep where it recovers a single-angle solve.
+
+The result field `edge_retry` is True for each angle that comes from
+the retry. The reason of that angle identifies the surface and the new
+panel count. The loads, wake and transition checks use the refined
+solution. By default the surface fields omit the added
 midpoint. Use `return_solve_mesh=True` in `solve_viscous` to see it.
 The next angle starts on the original mesh. Use `check_input=False`
 to keep the given mesh throughout. A sparse section that already
 uses the internal spline mesh has its own refinement check.
 Check the loads on a finer mesh even when the retry converges.
+
+For free-air NACA 0015 with a sharp edge at Re 161000 and Ncrit 9
+(180 panels), the retry gives a converged solution at 6 and 8 deg.
+At 6 deg the lift coefficient differs from that of XFOIL 6.99 by more
+than the limit of `test_against_xfoil` (3 % or 0.01). This is the
+known difference of the low-Re model against XFOIL (see the xfail
+reason of that test). The drag coefficient is within its limit.
 
 ## Near-wake sawtooth check
 

@@ -3,7 +3,7 @@
 
 #: Revision of the 2D inviscid and viscous solvers. It changes whenever a
 #: change of the solvers can change results (polar caches use it in their key).
-SOLVER_REVISION = "2026-12-14.1"
+SOLVER_REVISION = "2026-12-14.2"
 
 __all__ = ["SOLVER_REVISION", "TransitionResolutionWarning", "solve_viscous_flapped"]
 

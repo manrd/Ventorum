@@ -343,10 +343,19 @@ a minor version can change a public interface.
 - Ventorum-2D: a free-air section whose coupled solve stalls just above the
   tolerance at full coupling (a flat residual window or an alternating
   transition interval) gets one retry with the last straight panel split at
-  its midpoint; loads and diagnostics use the solve mesh, and the surface
-  fields keep the input nodes unless `return_solve_mesh=True`. This recovers
-  free-air NACA 0015 at Re 161000 at 6 and 8 deg; the former 6 deg solution
-  was a false branch. The solver revision changes.
+  its midpoint. The retry has its own allowance of one angle work budget,
+  and the work fields include it. The new result field `edge_retry` marks
+  each angle that comes from the retry; its reason names the side and the
+  panel count. Loads and diagnostics use the solve mesh, and the surface
+  fields keep the input nodes unless `return_solve_mesh=True`. For free-air
+  NACA 0015 at Re 161000 (180 panels), single-angle solves at 6 and 8 deg
+  now converge; the former 6 deg solution was a false branch. In a sweep
+  from 0 to 10 deg at 1 deg steps, 6 deg converges but 8 and 9 deg still
+  fail: the probe after the warm path gets only the rest of the angle
+  budget and stops before it identifies the stall. In a batch of 4, 6 and
+  8 deg, 8 deg converges and 6 deg fails for the same reason. At 6 deg the lift
+  coefficient differs from XFOIL 6.99 by more than the comparison limit
+  (the known low-Re model difference). The solver revision changes.
 - A Ventorum-2D flap polar that returns no converged angle is solved again
   once by deflection continuation from the clean section, with the same
   height, references, transition and limits. Before, a 10 deg flap on NACA
