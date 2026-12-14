@@ -201,11 +201,8 @@ def test_step_at_zero_and_symmetry_with_gust_and_ground():
     full = _march(ac, cond, 6, backend="numpy", gust=gust, **kw)
     for i in range(5):
         a, b = [_move(m, i * 0.01, 0.6, pitch=i * 0.001, pitch_dot=0.06) for m in (half, full)]
-        # The half and the full march use different backends and fold the
-        # mirror in a different order. After five steps the round-off on the
-        # Linux BLAS of CI reached 1.2e-12 of the largest coefficient.
-        for x, y in ((_coeffs(a), _coeffs(b)), (a.strip_cl, b.strip_cl)):
-            np.testing.assert_allclose(x, y, atol=1e-11 * np.max(np.abs(y)), rtol=0)
+        _roundoff(_coeffs(a), _coeffs(b))
+        _roundoff(a.strip_cl, b.strip_cl)
 
 
 def test_invalid_commands_and_ground_strike_leave_history_intact():

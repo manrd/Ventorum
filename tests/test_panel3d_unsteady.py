@@ -43,8 +43,11 @@ def _march(ac, cond, nc=None, spacing="cosine", backend="numba", **kw):
 
 
 def _roundoff(actual, expected, *, scale_floor=0.0):
+    # Two float64 paths of the march agree to round-off. On the Linux BLAS
+    # of CI the difference reached 1.2e-12 of the largest value, so the
+    # bound is 1e-11 of the scale.
     scale = max(scale_floor, np.max(np.abs(expected)))
-    np.testing.assert_allclose(actual, expected, atol=max(1e-14, 1e-12 * scale), rtol=0)
+    np.testing.assert_allclose(actual, expected, atol=max(1e-14, 1e-11 * scale), rtol=0)
 
 
 def _coeffs(r):
