@@ -4098,6 +4098,30 @@ def _panel_march_size(ac, sett, fc, controls, resolution):
     return setup.n_panels, setup.n_strips, setup.dt_default
 
 
+def _panel_pressure_work(n: int, strips: int) -> tuple[int, int]:
+    """Return three times the extra operation counts for one sample and one steady solve."""
+    from ventorum.panel3d.kutta import MAX_ITERATIONS
+
+    # _newton_pressure forms two velocity dot products per Jacobian entry.
+    # Allow the rate difference too. Factor the strip matrix and solve one RHS.
+    jacobian = 2 * (2 * 3 + 1) * strips**2
+    newton = strips**3 + 3 * (2 * strips**2 + jacobian)
+    # Allow the full step, ten halvings and the accepted update. Each trial
+    # updates doublets, three gradient components and rates on both sides.
+    updates = 1 + 10 + 1
+    edge = 2 * (2 * strips) * strips * (1 + 3 + 1)
+    body = 2 * n * strips
+    # _PanelStepper._solve already has the Morino body columns. Solve the
+    # strip system for the identity and multiply the body columns by it.
+    # Reserve this work at each iteration even when the columns are reused.
+    sensitivity = 2 * (strips + n) * strips**2
+    sample = MAX_ITERATIONS * (newton + 3 * (sensitivity + body + updates * edge))
+    # A steady probe solves one body RHS per strip once. Its trial
+    # doublets cover the full body instead of the two edge rows.
+    steady = 3 * n * body + MAX_ITERATIONS * (newton + 3 * updates * body)
+    return sample, steady
+
+
 def _panel_march_work(
     size: tuple[int, int, float],
     *,
@@ -4108,6 +4132,7 @@ def _panel_march_work(
     t_end_s: float | None,
     dt_s: float | None,
     n_marches: int,
+    panel_kutta: str = "morino",
     coupled: bool = False,
 ) -> int:
     """Count panel kernel pairs, factorizations and triangular solves in work units.
@@ -4148,7 +4173,15 @@ def _panel_march_work(
     # probe or the two steady perturbations of an indicial response.
     base = (1 + ground) * n * (n + strips) * unit + n**3 + 36 * n**2
     probes = 3 if n_marches == 2 else 1 + int(steady or (coupled and moving))
-    return (n_marches * march + probes * base + unit - 1) // unit
+    total = n_marches * march + probes * base
+    if panel_kutta == "pressure":
+        sample, probe = _panel_pressure_work(n, strips)
+        # The edge fit runs even at an impulsive step zero with no attached row.
+        # In free flight the steady trim probe uses the stepper. A gust
+        # field can require a separate initial sheet for that probe too.
+        trim = int(coupled and steady)
+        total += (n_marches * calls + 2 * trim) * sample + (probes - trim) * probe
+    return (total + unit - 1) // unit
 
 
 def _time_march_work(
@@ -4192,7 +4225,7 @@ def _time_march_work(
         return _panel_march_work(
             _panel_march_size(ac, sett, fc, controls, resolution),
             ground=fc.h is not None, moving=bool(controls), steady=initial_wake == "steady",
-            n_steps=n_steps, t_end_s=t_end_s, dt_s=dt_s, n_marches=n_marches,
+            n_steps=n_steps, t_end_s=t_end_s, dt_s=dt_s, n_marches=n_marches, panel_kutta=sett.panel_kutta,
         )
     n_strips = _strip_count(ac, sett)
     n_bound = _planned_panels(ac, sett, fc)
@@ -4279,7 +4312,8 @@ def _march_plan(
                 return count**2 + count**3 // (3 * int(_RING_PAIR_FLOPS))
             return iterations * sum(
                 _panel_march_work(size(s.n_panels, names), ground=fc.h is not None, coupled="dofs" in case,
-                                  moving=bool(names), steady=case.get("initial_wake") == "steady", **grid)
+                                  moving=bool(names), steady=case.get("initial_wake") == "steady",
+                                  panel_kutta=s.panel_kutta, **grid)
                 for case, names in zip(cases, controls)
             )
 

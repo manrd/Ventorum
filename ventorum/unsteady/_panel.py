@@ -489,7 +489,7 @@ def solve_panel_case(geometry, condition, settings, *, resolution, n_steps, t_en
         return _panel_march_work(
             (plan.n_panels, plan.n_strips, plan.dt_default), ground=plan.ground is not None,
             moving=bool(controls), steady=initial_wake == "steady", n_steps=n_steps,
-            t_end_s=None, dt_s=dt, n_marches=1,
+            t_end_s=None, dt_s=dt, n_marches=1, panel_kutta=plan.settings.panel_kutta,
         )
     base = plan.steady()
     with _PanelMarch(plan, n_steps, dt, gust, initial_wake, initial_wake_length) as march:
@@ -600,7 +600,7 @@ def panel_indicial(geometry, condition, settings, *, resolution, kind, control, 
 
         return _panel_march_work(
             (plan.n_panels, plan.n_strips, dt), ground=plan.ground is not None, moving=bool(names),
-            steady=False, n_steps=n_steps, t_end_s=None, dt_s=dt, n_marches=2,
+            steady=False, n_steps=n_steps, t_end_s=None, dt_s=dt, n_marches=2, panel_kutta=plan.settings.panel_kutta,
         )
     base = plan.steady()
     pert_plan = plan

@@ -45,6 +45,19 @@ height or attitude can change the image matrix. The estimate allows
 these changes at every step. Symmetry or a fixed pose can reduce the
 actual work.
 
+Morino sets the wake strength from the doublet jump. With
+`panel_kutta="pressure"`, the estimate also reserves the full Newton
+iteration limit at each sample, including time zero. Each iteration
+allows for the strip sensitivities, the pressure Jacobian solve and
+the trailing-edge updates during the line search. The solver can reuse
+the sensitivities and stop early.
+
+A disturbed steady start can require a separate pressure solve on the
+initial sheet. The estimate includes that solve and the steady reference
+work. The free-flight tools also allow for an initial sheet in the trim
+probe. For an indicial response the estimate counts Newton iterations
+in both histories and allows for the steady perturbations.
+
 At fixed end time, a larger `resolution` increases both the chord
 count and the number of steps. An explicit `dt` [s] sets the step
 independently and can give a trust note. The panel indicial response
