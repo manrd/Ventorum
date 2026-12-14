@@ -67,7 +67,16 @@ def test_different_camber_refinement(wing, winglet):
     assert np.max(np.abs(loads[-1] - loads[3])) < 0.001
 
 
-@pytest.mark.parametrize("base, sign, n", [(0., 1., 10), (0.04, -1., 10), (0.04, 1., 10), (0.04, -1., 20)])
+_LEG_RULE_TIE = (
+    "The first interior edge is one strip width from the joint, and the leg join tolerance is the same width. "
+    "Round-off then decides the leg force rule of that edge, so the loads can step at the flat limit."
+)
+
+
+@pytest.mark.parametrize("base, sign, n", [
+    (0., 1., 10), (0.04, -1., 10), (0.04, 1., 10), (0.04, -1., 20),
+    pytest.param(0., 1., 20, marks=pytest.mark.xfail(reason=_LEG_RULE_TIE)),
+])
 def test_camber_continuity(base, sign, n):
     """Vary the joint profile at fixed leg quadrature, including a flat root."""
     from ventorum.aero.loads import leg_force_rules
@@ -97,6 +106,25 @@ def test_camber_continuity(base, sign, n):
             x, y = (getattr(r.details["lattice"], name) for r in (ref, other))
             assert np.max(np.abs(x - y)) < 2. * delta
         assert np.max(np.abs(_loads(ref) - _loads(other))) < 2. * delta
+
+
+def test_flat_root_cosine_geometry():
+    """Keep the joint group and the lattice continuous at the flat limit on a cosine mesh."""
+    def build(height):
+        ac = _aircraft(80., 0.04, height)
+        tip = _aircraft(80., winglet=0.001)
+        for surface, other in zip(ac.surfaces[1:], tip.surfaces[1:]):
+            surface.sections[-1] = other.sections[-1]
+        return lattice.build_lattice(ac, _settings(20), n_chord=4)
+
+    ref = build(0.)
+    # This mesh puts the first interior winglet edge in the join group.
+    assert any(len(group) > 2 for group in ref.camber_frames[1]["joined"].values())
+    for delta in (1.e-8, 1.e-5, 1.e-3):
+        lat = build(delta)
+        assert [f["joined"] for f in lat.camber_frames] == [f["joined"] for f in ref.camber_frames]
+        for name in ("a", "b", "cp", "a_kink", "b_kink"):
+            assert np.max(np.abs(getattr(lat, name) - getattr(ref, name))) < 2. * delta
 
 
 @pytest.mark.parametrize("reverse", [False, True])

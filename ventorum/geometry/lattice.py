@@ -2461,11 +2461,9 @@ def _camber_folds(surfaces: list[SurfaceSlice], frames: list[dict], groups: list
         heights = {s: 0.0 if p is None else float(np.max(np.abs(p.z))) for s, p in profiles.items()}
         (large, _), (small, end) = sorted(ends, key=lambda pair: -heights[pair[0]])
         if heights[small] == 0.0:
+            # Keep the join group as for a nearly flat profile, so that
+            # the lattice is continuous at the flat limit.
             delta = heights[large]
-            if delta:
-                # The flat leg is straight. An interior edge that is also
-                # within the join tolerance must keep its own height.
-                members[:] = ends
         else:
             a, b = profiles[large], profiles[small]
             xi = np.union1d(a.x, b.x)
@@ -2490,9 +2488,11 @@ def _camber_folds(surfaces: list[SurfaceSlice], frames: list[dict], groups: list
                         fold["coplanar"] = angle <= CAMBER_FOLD_TOL_RAD
                         if heights[small]:
                             fold["target"] = (small, end)
-                            for sm, em in members:
-                                if sm == s and em != e:
-                                    frames[s].setdefault("interior_target", {})[em] = (e, small, end)
+                        # The tolerance can include an interior edge of
+                        # this side. It keeps its own excess height.
+                        for sm, em in members:
+                            if sm == s and em != e:
+                                frames[s].setdefault("interior_target", {})[em] = (e, small, end)
                 else:
                     fold["members"] = [(sm, em, _mean_line_height_max(frames[sm], em)) for sm, em in ends]
                 out[s].append(fold)

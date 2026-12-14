@@ -928,7 +928,7 @@ def _joined_cambered_surfaces():
     return Aircraft(surfaces=surfaces, ref_point=np.array([0.25, 0.0, 0.0]))
 
 
-def test_joined_edges_use_mean_camber_offset():
+def test_joined_edges_share_the_smaller_camber_offset():
     ac = _joined_cambered_surfaces()
     lat = build_lattice(ac, SolverSettings(n_panels=4), n_chord=5)
     inner, outer = lat.surfaces
