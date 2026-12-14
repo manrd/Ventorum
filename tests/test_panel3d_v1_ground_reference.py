@@ -44,10 +44,10 @@ from ventorum.solvers.panel3d import (
 from ventorum.viscous.alpha_correction import solve_viscous
 
 
-def _closed_section(n_points):
-    """Return a NACA 0012 polygon with a closed trailing edge, as on the panel mesh."""
+def _closed_section(n_points, shape="0012"):
+    """Return the section polygon with a closed trailing edge, as on the panel mesh."""
     x = _target_x(n_points, "cosine")
-    yu, yl = _resample_section(airfoil("0012").coords, x)
+    yu, yl = _resample_section(airfoil(shape).coords, x)
     yu, yl = _close_trailing_edge(x, yu, yl)
     return np.vstack([np.column_stack([x[::-1], yu[::-1]]), np.column_stack([x[1:], yl[1:]])])
 
@@ -330,6 +330,42 @@ def test_converged_reference_resolution(height):
     step = 1e-6
     slope = (coarse.evaluate(angle + step)[0] - coarse.evaluate(angle - step)[0]) / (2 * step)
     assert coarse.evaluate(angle)[1] == pytest.approx(slope, rel=1e-7)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("kutta", ["morino", "pressure"])
+def test_cambered_wing_section_references(kutta):
+    """Separate the two lift references on an AR 40 wing with a fixed polar.
+
+    The Morino curve of the actual cut gives the strip lift at the
+    inverted angle [rad]. Check the lift subtracted at the polar angle
+    [rad] against a direct solve with twice the reference resolution.
+    A polar made with the reference itself can hide an error at the
+    closed trailing edge.
+    """
+    wing = LiftingSurface(
+        semi_span=20.0, spacing="uniform",
+        sections=[WingSection(y, 1.0, shape="2412") for y in (0.0, 1.0)],
+    )
+    settings = _settings(10, 16)
+    settings.panel_kutta = kutta
+    condition = FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
+    result = solve_viscous(wing, condition, settings, LinearAirfoil(a0=4.0),
+                           model="panel3d", tol=1e-10)
+    assert result.converged
+    details = result.details
+    alpha_v = details["alpha_eff"]
+    alpha_e = alpha_v - details["delta"]
+    lift, _ = panel3d._morino_section_solution(_closed_section(settings.n_chord, "2412"))
+    np.testing.assert_allclose(result.spanwise[0].Cl, [lift(a) for a in alpha_e], rtol=0, atol=1e-12)
+    # Bisect the panels. A new cosine grid changes the polygon near
+    # the trailing edge of this cambered section.
+    cut = _closed_section(SECTION_REFERENCE_PANELS, "2412")
+    fine = np.empty((2 * len(cut) - 1, 2))
+    fine[::2] = cut
+    fine[1::2] = 0.5 * (cut[1:] + cut[:-1])
+    direct = solve_inviscid(fine, np.degrees(alpha_v), chord_ref=1.0, moment_ref=(0.25, 0.0))
+    np.testing.assert_allclose(details["cl_section_converged"], direct.Cl, rtol=0, atol=1e-4)
 
 
 def _identity_case(mesh, height):

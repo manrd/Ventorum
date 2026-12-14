@@ -241,22 +241,25 @@ def test_moment_only_uses_panel_coupling_backends(monkeypatch):
 
 
 def test_panel_default_matches_values_before_the_option():
-    """The default path keeps the results of the code before the moment-only option.
+    """Check the original one-variable path with the closed-edge lift reference.
 
-    The stored values come from the code before the moment-only option
-    was added (same case, NumPy backend, Morino Kutta condition).
+    The NumPy and Morino results include the common stream-function
+    equation at the sharp edge of the fine cut. With this equation the
+    lift agrees with a solve on the bisected polygon. Removing both
+    edge equations fails that check in test_cambered_wing_section_references.
+    The same-mesh Morino inversion and moment law stay the same.
     """
     ac, cond, settings = _case("2412")
     result = solve_viscous(ac, cond, settings, LinearAirfoil(a0=4.0, Cm0=-0.03, Cd0=0.015), model="panel3d")
     assert result.converged
-    totals = {"CL": 0.18036640819944086, "CDi": 0.0015664448121041473, "CDp": 0.015,
-              "CD_total": 0.016566444812104147, "Cm": -0.07307981669293526}
+    totals = {"CL": 0.1790031331137101, "CDi": 0.0015427406969624332, "CDp": 0.015,
+              "CD_total": 0.016542740696962432, "Cm": -0.07275372252371103}
     for key, value in totals.items():
         assert getattr(result.totals, key) == pytest.approx(value, rel=1e-12, abs=1e-14)
     half = {
-        "Cl": [0.16868939717518644, 0.18112224172114133, 0.191287585701995],
-        "Cm_section": [-0.02571212309226309, -0.028000014446378625, -0.02916967323500788],
-        "delta": [0.06469397910558883, 0.06618830131066755, 0.06740945393339816],
+        "Cl": [0.1675013424133632, 0.17971151225365423, 0.18979654467411272],
+        "Cm_section": [-0.025731435397579744, -0.0280153476296644, -0.029179157858835625],
+        "delta": [0.06501675951992697, 0.06648404046538696, 0.06769532454388925],
     }
     strips = result.spanwise[0]
     for key, values in half.items():

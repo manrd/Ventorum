@@ -748,9 +748,10 @@ Only one condition's velocity-response columns are formed at a time.
 ### The thick section reference
 
 The reporting section plane cuts the actual upper and lower mesh panels.
-The resulting polygon is expressed in the clean chord frame. A 2D Morino
-solve on this polygon supplies the pressure lift at zero and one degree,
-which define $a_{j,2D}$ [1/rad] and $\alpha_{0,j,2D}$ [rad]. This is a
+The resulting polygon is expressed in the clean chord frame. In free
+air a 2D Morino solve on this polygon gives the lift slope at zero
+incidence $a_{j,2D}$ [1/rad]. A Newton iteration on the pressure lift
+curve gives the zero-lift angle $\alpha_{0,j,2D}$ [rad]. This is a
 constant-source/doublet Dirichlet solve with the logarithmic 2D Green
 function and a semi-infinite wake. It does not use the slope of the
 viscous polar, a prescribed thin-airfoil slope, or a finite-span substitute.
@@ -797,6 +798,21 @@ at which the section clears the ground by 0.01 chord (and at most
 $C_l$ within $10^{-4}$ of 256 panels per side, and the interpolation is
 within $10^{-5}$ of a direct solve (NACA 0012, 10.25 deg, free air and
 $h/c$ = 0.5; `tests/test_panel3d_v1_ground_reference.py` checks both).
+
+Both 3D Kutta options use the same two section references. The Morino
+solve on the actual cut supplies the inverse lift curve and the moment
+about the quarter chord. Pressure Kutta adjusts the 3D wake. The fine
+cut supplies only the lift and its slope in the target and its Jacobian.
+At a closed edge, [Ventorum-2D](panel2d.md) keeps one stream-function
+equation and extrapolates the mean outgoing speed. A change to this
+condition can change the coupled loads even with a fixed polar. The
+moment-only option skips the fine cut.
+
+The resolution check for NACA 0012 applies to that section. On a
+cambered section, a new cosine grid can change the polygon near the
+trailing edge. To isolate the error of the lift solve,
+`test_cambered_wing_section_references` bisects each panel of the
+reference polygon and keeps all its corners.
 
 A polar that equals the converged inviscid 2D section then gives zero
 correction on any mesh, up to the difference between that polar and the
