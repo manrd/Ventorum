@@ -157,7 +157,10 @@ def test_pitch_curve_stays_continuous_at_the_last_peak_before_contact():
         target = cl + change
         angle, _, outside = curve.invert(target, zero + target / slope, slope)
         assert angle == pytest.approx(peak, abs=1e-5)
-        assert outside == (change > 0)
+        # At exactly the peak lift the side is decided by round-off (it
+        # differs between the Windows builds), so only a clear excess counts.
+        if change != 0.0:
+            assert outside == (change > 0)
     blocked = _GroundPitchCurve(polygon, 0.01)
     assert blocked.invert(cl, 0.2, slope) == (0.2, slope, True)
 

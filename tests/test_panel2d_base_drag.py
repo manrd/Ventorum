@@ -92,15 +92,16 @@ def test_default_path_keeps_the_former_loads(name):
     """Without the option the loads of default open sections do not change.
 
     On the machine that stored the values the agreement is exact; the
-    tolerance allows for other BLAS builds. The same solution with the
-    option on differs only by the base term.
+    tolerance allows for other BLAS builds (the converged Newton solution
+    in ground effect moved by more than 1e-12 on the Linux BLAS of CI). The
+    same solution with the option on differs only by the base term.
     """
     make, alpha, kw, (cd, cdp, cm) = _DEFAULT_CASES[name]
     result = _solve(make(), alpha, **kw)
     assert np.all(result.converged), result.reason
     got = [np.atleast_1d(np.asarray(getattr(result, k), dtype=float)) for k in ("Cd", "Cd_pressure", "Cm")]
     for g, ref in zip(got, (cd, cdp, cm)):
-        assert np.allclose(g, ref, rtol=1e-12, atol=1e-15)
+        assert np.allclose(g, ref, rtol=1e-9, atol=1e-15)
     with_base = _solve(make(), alpha, base_drag=True, **kw)
     assert np.array_equal(np.asarray(with_base.Cl), np.asarray(result.Cl))
     increment = np.asarray(with_base.Cd) - np.asarray(result.Cd)

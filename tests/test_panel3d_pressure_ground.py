@@ -513,11 +513,15 @@ def test_edge_potential_on_full_and_half_meshes(wing, roll, spacing):
         return result
 
     full, half = solve(False), solve(True)
+    # The half mesh folds the mirror image into a smaller system, so the two
+    # solves differ by round-off. On the Linux BLAS of CI the difference
+    # reached 5.5e-12 on values of order 5, so the bound is 1e-11 of the scale.
     for name in ("cp", "velocity", "mu", "mu_w"):
         values = getattr(half, name)
         expected = getattr(full, name)[:len(values)]
-        assert np.max(np.abs(values - expected)) <= 1e-12 * max(1.0, np.max(np.abs(expected))), name
+        scale = max(1.0, np.max(np.abs(expected)))
+        assert np.max(np.abs(values - expected)) <= 1e-11 * scale, name
         # Uniform span cells also permit a pointwise comparison of the
         # small spanwise components at the end of each row.
         if spacing == "uniform":
-            np.testing.assert_allclose(values, getattr(full, name)[:len(values)], rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(values, expected, rtol=1e-12, atol=1e-11 * scale)
