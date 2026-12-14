@@ -8,6 +8,7 @@ import pytest
 import ventorum as vt
 import ventorum.agent.tools as agent_tools
 from ventorum.aero.vortex import get_kernel_backend, set_kernel_backend
+from ventorum.core.errors import GroundStrikeError
 from ventorum.solvers.trimming import _automatic_ground_n_chord
 
 
@@ -20,12 +21,12 @@ def numpy_backend():
     set_kernel_backend(old)
 
 
-def _aircraft(semi_span=3.0):
+def _aircraft(semi_span=3.0, hinge_x_c=0.75):
     """Return a rectangular wing with a full-span flap (lengths in m)."""
     wing = vt.LiftingSurface(
         name="wing", semi_span=semi_span, n_panels=6,
         sections=[vt.WingSection(0.0, 1.0), vt.WingSection(1.0, 1.0)],
-        controls=[vt.ControlSurface("flap", 0.0, 1.0, 0.75)],
+        controls=[vt.ControlSurface("flap", 0.0, 1.0, hinge_x_c)],
     )
     return vt.Aircraft(surfaces=[wing], ref_point=np.array([0.25, 0.0, 0.0]))
 
@@ -126,7 +127,9 @@ def test_narrow_alpha_stencil_stays_inside_both_bounds(end, monkeypatch):
 
 def test_narrow_ground_interval_does_not_stop_on_false_strike(monkeypatch):
     """Valid endpoints must not lead to an alpha sample below the ground."""
-    ac = _aircraft(semi_span=2.0)
+    # Keep the original two-row grid. Its mid-chord hinge gives an upward
+    # flap step, so only an alpha sample outside the bounds can cause a strike.
+    ac = _aircraft(semi_span=2.0, hinge_x_c=0.5)
     settings = vt.SolverSettings(solver_type="vlm", n_panels=6, n_chord=2)
     bounds = (-1.001, -1.0)
     fc = vt.FlightCondition(V_inf=30.0, alpha=math.radians(bounds[1]), h=0.00438)
@@ -135,11 +138,50 @@ def test_narrow_ground_interval_does_not_stop_on_false_strike(monkeypatch):
         endpoint.alpha = math.radians(alpha)
         result = vt.analyze(ac, endpoint, settings)
         assert result.converged and result.details["h_min"] > 0.0
+    # The full stencil from the upper bound puts the leading edge below ground.
+    outside = fc.clone()
+    outside.alpha -= 2.0e-4
+    with pytest.raises(GroundStrikeError):
+        vt.analyze(ac, outside, settings)
     samples = _record_solves(monkeypatch)
     result = vt.trim(ac, fc, settings, CL_target=0.1, pitch_control="flap", alpha_bounds_deg=bounds)
     assert not any("ground" in note.lower() for note in result.notes), result.notes
+    assert set(map(math.radians, bounds)) <= {alpha for alpha, _, _ in samples}
     assert all(math.radians(bounds[0]) <= alpha <= math.radians(bounds[1]) for alpha, _, _ in samples)
     assert np.all(np.isfinite(result.jacobian))
+
+
+def test_fitted_flap_strikes_ground_on_first_newton_step(monkeypatch):
+    """The Jacobian samples clear the ground. The first Newton step lowers the flap too far."""
+    ac = _aircraft(semi_span=2.0, hinge_x_c=0.75)
+    settings = vt.SolverSettings(solver_type="vlm", n_panels=6, n_chord=2)
+    bounds = (-1.001, -1.0)
+    fc = vt.FlightCondition(V_inf=30.0, alpha=math.radians(bounds[1]), h=0.00438)
+    analyze = vt.analyze
+    strikes = []
+
+    def record(aircraft, condition, *args, **kwargs):
+        try:
+            return analyze(aircraft, condition, *args, **kwargs)
+        except GroundStrikeError:
+            strikes.append((condition.alpha, aircraft.surfaces[0].controls[0].deflection))
+            raise
+
+    monkeypatch.setattr(vt, "analyze", record)
+    result = vt.trim(ac, fc, settings, CL_target=0.1, pitch_control="flap", alpha_bounds_deg=bounds)
+    assert result.status == "not_converged" and result.iterations == 1
+    assert any("ground" in note.lower() for note in result.notes)
+    assert np.all(np.isfinite(result.jacobian))
+    assert result.alpha_deg == pytest.approx(bounds[1])
+    assert result.deflections_deg["flap"] == 0.0
+
+    (alpha, delta), = strikes
+    assert alpha == math.radians(bounds[0])
+    assert delta == pytest.approx(math.radians(5.0), abs=1e-14)
+    # The hinge is 0.5 m aft of the reference point. The flap chord is 0.25 m.
+    h_hinge = fc.h - 0.5 * math.sin(alpha)
+    assert h_hinge > 0.0
+    assert h_hinge - 0.25 * math.sin(alpha + delta) < 0.0
 
 
 def test_ordinary_matrix_keeps_fixed_mesh_bits():
