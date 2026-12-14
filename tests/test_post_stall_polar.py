@@ -13,6 +13,7 @@ from ventorum.aero.polars import blend_tabulated, complete_post_stall
 from ventorum.aero.polars import CompletedPolar
 from ventorum.core.datatypes import (ControlSurface, FlightCondition, LiftingSurface, LinearAirfoil, SolverSettings,
                                      SpanwiseResult, TabulatedAirfoil, WingSection, _LiftLookup)
+from ventorum import LLTSettings
 from ventorum.core.trust import evaluate_aerodynamic_trust, polar_limits, polar_stats
 from ventorum.geometry.controls import deflected_airfoil
 from ventorum.viscous.alpha_correction import solve_viscous
@@ -274,9 +275,16 @@ def test_reject_invalid_tables():
 
 
 def _solve(polar, model, angle):
+    # These cases check the polar completion, not the post-stall convergence
+    # of the alpha correction. That convergence depends on the angle for both
+    # section points, so the lifting line keeps the quarter-chord points for
+    # which the cases were set up.
+    if model == "llt":
+        settings = LLTSettings(n_panels=10, n_chord=4, spacing="cosine", section_point="quarter_chord")
+    else:
+        settings = SolverSettings(n_panels=10, n_chord=4, spacing="cosine")
     return solve_viscous(make_rectangular_wing(), FlightCondition(V_inf=30., alpha=np.radians(angle)),
-                         SolverSettings(n_panels=10, n_chord=4, spacing="cosine"), polar,
-                         model=model, tol=1e-10)
+                         settings, polar, model=model, tol=1e-10)
 
 
 @pytest.mark.parametrize("model", ["vlm", "llt"])
