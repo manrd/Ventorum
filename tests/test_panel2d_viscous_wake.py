@@ -235,7 +235,7 @@ def test_wake_sawtooth_note_only_on_converged_rows():
 
 
 @pytest.mark.slow
-def test_false_low_lift_branch_is_flagged():
+def test_false_low_lift_branch_is_flagged(former_sharp_edge):
     """Regression: the false low-lift branch of a sharp NACA 0012 (200 panels, Re 1e6, 2 deg) gives a warning.
 
     The solve converges on a false branch with an odd-even near wake (Cl about 0.13 instead of about
@@ -257,7 +257,7 @@ def test_false_low_lift_branch_is_flagged():
 
 
 @pytest.mark.slow
-def test_false_branch_restart_from_the_quasi_simultaneous_estimate():
+def test_false_branch_restart_from_the_quasi_simultaneous_estimate(former_sharp_edge):
     """A flagged angle is solved again from the quasi-simultaneous first estimate (sharp NACA 0012, 160 panels).
 
     At 0.5 deg and Re 1e6 the direct cold start converges on the false branch (Cl 0.028, sawtooth index
@@ -275,7 +275,7 @@ def test_false_branch_restart_from_the_quasi_simultaneous_estimate():
 
 
 @pytest.mark.slow
-def test_false_branch_restart_from_a_lower_angle():
+def test_false_branch_restart_from_a_lower_angle(former_sharp_edge):
     """A flagged angle of a sweep is solved again by a warm start from the nearest lower unflagged angle.
 
     Sharp NACA 0012, 200 panels, Re 1e6: the single-angle solve at 2 deg stays on the false branch (see
@@ -310,7 +310,7 @@ def test_false_branch_restart_from_a_lower_angle():
 
 
 @pytest.mark.slow
-def test_false_branch_restart_of_a_negative_angle_from_a_higher_angle():
+def test_false_branch_restart_of_a_negative_angle_from_a_higher_angle(former_sharp_edge):
     """A flagged negative angle is solved again by a warm start from the next angle closer to 0 deg.
 
     Mirror of test_false_branch_restart_from_a_lower_angle: the sharp NACA 0012 (200 panels, Re 1e6) is

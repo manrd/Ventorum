@@ -24,8 +24,14 @@ from ventorum.agent.schemas import build_aircraft_from_spec, build_flight_condit
 
 
 @pytest.mark.slow
-def test_airfoil_polar_keeps_the_false_branch_warning():
-    """A converged angle on a probable false branch keeps the solver warning in the payload."""
+def test_airfoil_polar_keeps_the_false_branch_warning(former_sharp_edge):
+    """A converged angle on a probable false branch keeps the solver warning in the payload.
+
+    The current sharp-edge equations give the correct solution for this
+    input (tests/test_panel2d_sharp.py, NACA 0012, 200 panels, 2 deg). The
+    fixture puts back the former equations, which give the false branch.
+    The full path from the solver to the payload of the tool stays real.
+    """
     from ventorum.airfoil import airfoil
 
     shape = airfoil("0012", closed_te=True)

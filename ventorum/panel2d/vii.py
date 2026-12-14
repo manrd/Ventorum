@@ -192,6 +192,8 @@ class CaseSetup:
         Edge velocity map of the interior wake stations. "length" (the
         discretisation of the solver): linear interpolation of the two
         adjacent wake-panel midpoint velocities with length weights.
+        For a sharp edge both maps also include the mean logarithmic
+        velocity of each source jump.
         "first_mean": the same, but the plain mean of the two midpoint
         velocities at the first interior wake station. The second map is
         only a step of the path of a failed solve (see
@@ -241,6 +243,30 @@ class CaseSetup:
         P[n + nw - 1, n + nw - 2] = 1.0 + f
         P[n + nw - 1, n + nw - 3] = -f
         self._p_wake = P
+        if s.layout.sharp[0]:
+            self._sharp_wake()
+
+    def _sharp_wake(self):
+        """Include the local logarithmic velocity of a wake source jump.
+
+        A constant source panel gives a logarithm at each end (J. Katz
+        and A. Plotkin, 2001, chapter 10). At a shared node the singular
+        term is -(sigma_left - sigma_right) log(|s| / c) / (2 pi), with
+        distance s [m] and chord c [m]. The mean of -log(|s| / c) from
+        the node to either midpoint exceeds the midpoint value by one.
+        Apply this difference to the two coefficients of each interior
+        node. Keep the regular part and the wake end as before.
+        """
+        n = self.n
+        weights = self._p_wake[n + 1:, n:]
+        # Store the projected rows once for all station sets and backends.
+        self.base[n:] = weights @ self.sys.q_inv
+        self.sens[n:] = weights @ self.sys.q_src
+        weights[:] = np.eye(self.nw - 1)
+        j = np.arange(self.nw - 2)
+        left = self.sys.layout.n_panels + j
+        self.sens[n + j, left] += 1.0 / (2.0 * np.pi)
+        self.sens[n + j, left + 1] -= 1.0 / (2.0 * np.pi)
 
 
 @dataclass
@@ -314,6 +340,8 @@ class NewtonResult:
     _first_stop: str = field(default="", init=False, repr=False, compare=False)
     _window_stop: bool = field(default=False, init=False, repr=False, compare=False)
     _station_solves: int = field(default=0, init=False, repr=False, compare=False)
+    #: True when the sharp-edge wake check rejected a candidate (see :func:`_sharp_branch_reason`).
+    _rejected: bool = field(default=False, init=False, repr=False, compare=False)
     #: First-pass state before a station correction (a start value only), or None.
     _seed: CaseState | None = field(default=None, init=False, repr=False, compare=False)
 
@@ -421,11 +449,10 @@ def _coupling_matrices(setup: CaseSetup, st: CaseState):
 
     Station edge velocities: sign * gamma at the airfoil nodes, gamma of
     the upper trailing-edge node at the first wake station (equal to the
-    lower one by the Kutta condition), the linear interpolation of the two
-    adjacent wake-panel midpoint velocities (weights from the panel
-    lengths) at the interior wake stations and a linear extrapolation from
-    the last two midpoints (weights from the panel lengths) at the last
-    one.
+    lower one by the Kutta condition), length-weighted interpolation
+    at the interior wake stations and extrapolation at the wake end.
+    For sharp edges :meth:`CaseSetup._sharp_wake` includes the mean
+    logarithmic velocity in the projected rows of the source matrix.
     """
     key = (st.i_s, st.drop)
     cache = setup.__dict__.setdefault("_coupling_cache", {})
@@ -1970,6 +1997,11 @@ def newton_solve(setups, states, *, tol=1e-6, max_iter=50, xp=np, device=None, d
     stops the cases that are not finished with status "singular". A
     singular matrix never raises an exception.
 
+    At a sharp trailing edge the solver also checks the normal velocity
+    jump in the wake before it accepts a solution. An excessive jump
+    stops that attempt with status "stagnation", and the result has
+    ``_rejected`` set. The status stays "stagnation" because the retry
+    logic of :mod:`ventorum.panel2d.viscous` reads it as a stop.
     Near the stagnation cutoff the solver checks the other station set
     with the remaining iterations. The counts include this work.
     """
@@ -2058,6 +2090,29 @@ def _check_stations(setup, res, remaining, controls):
     choice = "both sets pass the distance test" if valid and other_valid else "constrained comparison"
     sets = " and ".join("all nodes" if d < 0 else f"node {d} omitted" for d in compared)
     res.reason += f". Local station discretization uncertainty for {sets} ({choice}, {gaps}). Refine the mesh."
+
+
+def _sharp_branch_reason(setup, state, ue):
+    """Reject an excessive jump in normal velocity across a sharp-edge wake.
+
+    In the transpiration model (M. J. Lighthill, 1958, M. Drela, 1989)
+    the derivative of the mass defect [m] along the wake [m] gives the
+    source strength [-]. This is the jump in normal velocity relative
+    to the free stream. If its magnitude exceeds twice the larger end
+    speed, at least one normal speed exceeds both tangential speeds.
+    This violates the thin-layer assumption. This bound is a Ventorum
+    check. It is independent of the Newton residual.
+    """
+    if not setup.sys.layout.sharp[0]:
+        return None
+    wake = ue[setup.n:]
+    sigma = np.diff(state.x[setup.n:, 1]) / setup.sys.wake_len
+    bad = np.flatnonzero(abs(sigma) > 2.0 * np.maximum(wake[:-1], wake[1:]))
+    if bad.size:
+        j = bad[0]
+        return (f"sharp trailing edge: wake source {j + 1} has strength {sigma[j]:.4g}. "
+                "The normal velocity jump exceeds twice the larger edge speed")
+    return None
 
 
 def _newton_iterations(setups, states, *, tol, max_iter, xp, device, dtype, verbose, omega0, stall_window,
@@ -2282,8 +2337,11 @@ def _newton_iterations(setups, states, *, tol, max_iter, xp, device, dtype, verb
                     candidate = not update(setups[i], states[i].copy(), pre=(pre_ue[k], pre_ds[k], pre_gam[k]))
                 change = _output_change(setups[i], states[i], ue_h[k], previous[i]) if candidate else np.inf
                 if change < tol:
-                    results[i] = NewtonResult(states[i], ue_h[k], True, it, float(res[k]), "converged",
-                                              int(n_lin[i]), "converged")
+                    reason = _sharp_branch_reason(setups[i], states[i], ue_h[k])
+                    results[i] = NewtonResult(states[i], ue_h[k], reason is None, it, float(res[k]),
+                                              reason or "converged", int(n_lin[i]),
+                                              "stagnation" if reason else "converged")
+                    results[i]._rejected = reason is not None
                     done.append(k)
                 elif not np.isfinite(res[k]):
                     results[i] = NewtonResult(states[i], ue_h[k], False, it, float(res[k]),

@@ -54,7 +54,40 @@ where $P_0 = \int_0^L \ln r^2\,dt$ and $P_1 = \int_0^L (t - L/2)\ln r^2\,dt$. Bo
 
 At each node $\psi = \psi_b$ (the constant of body $b$, an extra unknown). Kutta condition per body: $\gamma_{first} + \gamma_{last} = 0$.
 
-**Sharp trailing edge** (gap at or below $10^{-4}$ chord, `ventorum.panel2d.solver.SHARP_TE_GAP`): the first and last nodes coincide and their two stream-function equations would be the same. Both are replaced by linear extrapolation conditions, $\gamma_1 - 2\gamma_2 + \gamma_3 = 0$ and $\gamma_N - 2\gamma_{N-1} + \gamma_{N-2} = 0$: the trailing-edge values are the linear extrapolations in the node index of the next two nodes on each side, and the Kutta condition makes the extrapolated speeds equal. This keeps the symmetry of the problem and is well conditioned also for a cusped edge (a single replaced row is singular there: two coincident sheets of opposite strength at the cusp are invisible to the node conditions). Drela (1989) replaces the equation of the last node by an extrapolation of the mean vorticity; the form used here is the author's and is to be checked against that paper.
+**Sharp trailing edge**. The solver uses this condition for a gap at
+or below $10^{-4}$ chord ($\mathtt{SHARP\_TE\_GAP}$). A sharp edge has
+no gap panel. Thus the solver moves the two end nodes of a gap inside
+this tolerance to their mean point before the assembly
+(`ventorum.panel2d.solver.close_sharp_edges`). This changes the results
+only for nearly closed sections. A section with an exactly closed edge
+does not change, and the lift is continuous between a nearly closed
+section and the closed one. At a closed edge, the two end nodes give
+the same stream-function equation. Keep one copy. The assembly uses
+the mean of the two rows and of their right-hand sides, which are
+equal after the move of the end nodes. Replace only the duplicate, as in M. Drela (1989). Retain the
+Kutta sum for linear vortex panels (J. Katz and A. Plotkin, 2001,
+section 11.4.2). It makes the two outgoing speeds equal.
+
+Let $a$ denote an end node and $b,c$ the next two nodes on its side.
+Let $L_{ab},L_{bc}$ be the panel lengths [m]. Extrapolate the signed
+vortex strength from $b,c$ to $a$ and use one equation for the mean
+outgoing speed.
+
+$$
+E_a=\gamma_b+\frac{L_{ab}}{L_{bc}}(\gamma_b-\gamma_c),
+\qquad
+\gamma_1-\gamma_N=E_1-E_N .
+$$
+
+The lower surface has the opposite sign in contour order. For equal
+panel lengths this is the difference of the two second differences
+(see also W. Oosthuizen, 2023, equation 2.48). The length ratio is
+the Ventorum extension to unequal spacing. The equation fixes the
+strength difference even at a cusp where the two end sheets can
+nearly cancel. It does not force the two separate extrapolations
+to agree. The free stream and every body and wake source column
+use the same rows in free air and in ground effect. See also
+[](panel2d_viscous.md) for the wake check.
 
 **Blunt trailing edge**: a gap panel from the last node to the first node carries a constant vortex sheet $\gamma_{TE} = -\tfrac12(\gamma_{first} - \gamma_{last})(\hat s\cdot\hat t)$ and a constant source sheet $\sigma_{TE} = \tfrac12(\gamma_{first} - \gamma_{last})(\hat t\cdot\hat n_{out})$, where $\hat s$ is the unit vector along the gap panel, $\hat t$ the trailing-edge bisector and $\hat n_{out}$ the outer normal of the gap panel (Drela 1989; the signs follow from the jump conditions of this convention: the flow leaves the gap with the trailing-edge speed along the bisector). The gap panel is not a wall: it is not in the pressure integral.
 
@@ -101,7 +134,8 @@ Tests in `tests/test_panel2d.py`, `tests/test_karman_trefftz.py`:
 ## References
 
 - J. Katz and A. Plotkin, Low-Speed Aerodynamics, 2nd ed., Cambridge University Press, 2001.
-- M. Drela, "XFOIL: An analysis and design system for low Reynolds number airfoils", in Low Reynolds Number Aerodynamics, Lecture Notes in Engineering 54, Springer, 1989, pp. 1-12.
+- M. Drela, [XFOIL: An analysis and design system for low Reynolds number airfoils](https://web.mit.edu/drela/Public/papers/xfoil_sv.pdf#page=3), in Low Reynolds Number Aerodynamics, Lecture Notes in Engineering 54, Springer, 1989, pp. 1-12.
+- W. Oosthuizen, [Improvement of XFOIL lift and drag predictions](https://repository.nwu.ac.za/server/api/core/bitstreams/d3f3200f-387f-4e29-b5eb-c88e22e4410a/content#page=28), North-West University, 2023, p. 16.
 - H. Glauert, "Theoretical relationships for an aerofoil with hinged flap", ARC R and M 1095, 1927.
 - L. M. Milne-Thomson, Theoretical Aerodynamics, 4th ed., Macmillan, 1958 (Karman-Trefftz reference).
 - C. Coulliette and A. Plotkin, "Aerofoil ground effect revisited", The Aeronautical Journal 100, 1996.
