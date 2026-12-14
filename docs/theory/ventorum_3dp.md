@@ -539,6 +539,39 @@ C_{l, j}^{\infty} = \frac{2 \Gamma_j}{V_\infty c_j} = \frac{L'_j}{q_\infty c_j}.
 
 $\mathbf{U}_{qc, j}$ is the onset velocity (the free stream and the velocity of the body rates about the moment reference point, without the induced velocity) at the strip quarter-chord point, the leading edge of the strip at its mid span fraction plus $c_j / 4$ in $x$. This is the rule of the lattice strip $C_l$ (see the [rotation rates page](rotation_rates.md)). Without body rates $q_j = q_\infty$. $C_{l, j}$ is `Cl`, and the effective angle $\alpha_{L0} + C_{l, j} / a_0$ uses it. $C_{l, j}^{\infty}$ is `Cl_freestream`, with the same rule as the lattice strips: `Cl_freestream * q_inf * c` is $\rho_\infty V_\infty \Gamma_j$. It stays on $q_\infty$ also with body rates. The strip `Cm_section` is $\mathbf M_{qc,j} \cdot \hat{\mathbf e}_j / (q_j S_j c_j)$. The pressure moment $\mathbf M_{qc,j}$ [N m] is about the strip quarter chord. The local dynamic pressure is the same as for $C_{l,j}$. The strip `Cd_i` stays on $q_\infty$ also with body rates: it is a part of the total induced drag, which uses $q_\infty$. With body rates $C_{l, j} = C_{l, j}^{\infty} \, (V_\infty / \lVert \mathbf{U}_{qc, j} \rVert)^2 \, w_j c_j / S_j$. A yaw rate changes $\lVert \mathbf{U}_{qc} \rVert$ to first order in $r y / V_\infty$, so the two coefficients then differ by a relative amount of about $2 \lvert r y \rvert / V_\infty$ at the span station $y$. Without body rates $C_{l, j}$ and $C_{l, j}^{\infty}$ differ only by $S_j / (w_j c_j)$: they are equal when the chord at the strip mid span fraction is the mean of the edge chords (constant chord, or a linear taper with uniform spacing). With a taper and a cosine spacing the strip mid span fraction is not the middle of the strip, and the two differ slightly (most at the tip strip): on a taper 0.4 wing with cosine spacing and 16 strips per semi-span the difference is 0.36 % at the tip strip. The difference is kept on purpose: $C_{l, j}$ is the pressure lift of the real strip area $S_j$, and $C_{l, j}^{\infty}$ keeps the identity `Cl_freestream * q_inf * c` $= \rho_\infty V_\infty \Gamma_j$ of the lattice strips.
 
+#### Yaw damping from pressure
+
+At zero sideslip, let $\hat r = r_s b_{\rm ref}/(2 V_\infty)$ be the
+stability yaw rate. A prime denotes a derivative with respect to $\hat r$
+at zero rates. Apply $p=-r_s\sin\alpha$ and $r=r_s\cos\alpha$ in body
+axes. This is the rotation from stability axes to body axes about the
+lateral axis through $\alpha$ (B. Etkin and L. D. Reid, *Dynamics of
+Flight: Stability and Control*, 1996, chapter 4, stability axes; section
+number: to be checked). The component of the local onset along the free
+stream changes by $-r_s y$, where $y$ is the lateral arm of the panel
+centroid [m].
+The pressure equation then gives
+
+$$
+C'_p=-\frac{4y}{b_{\rm ref}}
+     -\frac{2}{V_\infty^2}\mathbf V_{\rm surf}\cdot\mathbf V'_{\rm surf}.
+$$
+
+Use the area centroid for the moment arm [m]. Let $x_s$ increase aft
+along the free stream. With $\mathbf F'_i=-q_\infty A_i C'_{p,i}\hat{\mathbf n}_i$
+[N], the near-field derivative is
+
+$$
+C_{n_r}=\frac{\sum_i(y_i F'_{x_s,i}-x_{s,i}F'_{y,i})}
+                   {q_\infty S_{\rm ref} b_{\rm ref}}.
+$$
+
+This is the derivative of $C_n\cos\alpha-C_l\sin\alpha$.
+It includes the side force on the tip caps. The derivative of
+`Cn_trefftz` below measures the yawing moment of the wake drag alone.
+Do not add it to the pressure moment. The two estimates can differ,
+especially on a swept wing with a long arm for the side force.
+
 ### Trefftz-plane induced drag
 
 Far-field induced drag is computed in the Trefftz plane, normal to the wake direction (the body $x$ axis in free air, the free stream in ground effect), from the trailing vortex sheet circulation $\Gamma_s = \mu_{w, s}$. Each strip trailing edge is projected on the plane; its ends carry 2D point vortices $\pm \Gamma_s$, with $+\Gamma_s$ at the end with the larger projection on $\hat{\mathbf{n}}_w \times \hat{\mathbf{d}}$ (strip normal on the upper side, wake direction). The strip ends at one trace node (a shared mesh node, or coincident ends) are merged into one vortex with the net circulation jump, as the trailing legs of a vortex lattice, and each node has one core radius $r_{c, v} = 0.01 \, \min l_s$ from the shortest strip adjacent to the node. For this core, $l_s$ is the 3D length of the trailing-edge segment of strip $s$ before projection. Two vortices with different cores at one node do not cancel: next to a narrow strip (a control-surface edge of the mesh builder) they give a false wash proportional to the full strip circulation. In ground effect the image vortices (reflected nodes, opposite circulation, taking the core radius of their source node) add their normal wash. The normal wash $w_{n, s}$ at the control-point span fraction $\mathbf{q}_s = \mathbf{p}_{l, s} + f_s (\mathbf{p}_{r, s} - \mathbf{p}_{l, s})$ of each projected segment (the span fraction of the control points of the vortex lattice from the spacing parameter, or $0.5$ when no spacing metadata is present; a method choice for consistency with the lattice Trefftz rule, with a measured spanwise order between 1 and 2, see the [3D panel method chapter](panel3d.md)) follows from the 2D Biot-Savart law with the squared distance $r^2 + r_{c, v}^2$ (see the [3D panel method chapter](panel3d.md) for the node rule):
@@ -677,7 +710,28 @@ page and equation numbers for right preconditioning: to be checked.
   :end-before: <!-- yaw-damping:end -->
   :::
 
-  Use the far-field $C_{n_r}$ on coarse meshes, or refine the chord. The row speeds come from `test_coarse_leading_edge_row_speed_converges_with_the_chord` in `tests/test_panel3d_rotation_pressure.py`. The script `validation/document_numbers.py` computes the derivatives with the central differences of the yaw-rate tests.
+  To isolate the effect of the node values, keep the solved doublets
+  fixed and change only the gradient operator. The pressure moment of
+  each panel row then shows which rows give the change in $C_{n_r}$
+  between the inverse-distance and least-squares fits. The node values
+  can change the base velocity and its rate derivative. With fixed
+  doublets, the kinematic term and the wake strengths do not change.
+  To compare two cosine meshes,
+  sum the pressure moments over the same chord interval on both sides
+  of the nose. The first row covers a smaller interval on the finer mesh.
+
+  Use the far-field derivative for the wake drag on coarse meshes.
+  For the pressure derivative, refine the chord and the span. Both the
+  coarse chord and the spanwise resolution contribute to the difference
+  from the lattice. With 16 spanwise panels per semi-span, chord
+  refinement alone levels off near the lattice tolerance.
+  The test `test_lateral_rate_derivatives_converge_with_the_chord` checks
+  the chordwise trend on rectangular and swept tapered wings. On the
+  rectangular wing it also refines the span and the chord together. It
+  checks that the difference from the lattice decreases on each step,
+  and that the finest of these meshes agrees with the lattice at the
+  original tolerance.
+  The row speeds come from `test_coarse_leading_edge_row_speed_converges_with_the_chord` in `tests/test_panel3d_rotation_pressure.py`. The script `validation/document_numbers.py` computes the derivatives with the central differences of the yaw-rate tests.
 
 - **Dihedral breaks.** At a dihedral break inside a surface (a gull wing), the peak of the strip lift at the break grows as the mesh is refined, so the strip loads next to the break are not converged. A break above `ventorum.core.trust.DIHEDRAL_BREAK_NOTE_DEG` (5 deg) gives a trust note (no penalty). Use the integrated loads.
 
@@ -721,6 +775,7 @@ The 3D panel method implementation is also verified by tests in the test suite:
 ## References
 
 - J. D. Anderson, *Fundamentals of Aerodynamics*, 5th ed., McGraw-Hill, New York, 2011.
+- B. Etkin and L. D. Reid, *Dynamics of Flight: Stability and Control*, 3rd ed., Wiley, New York, 1996, chapter 4.
 - I. B. Celik, U. Ghia, P. J. Roache, C. J. Freitas, H. Coleman and P. E. Raad, "Procedure for Estimation and Reporting of Uncertainty Due to Discretization in CFD Applications", *Journal of Fluids Engineering*, Vol. 130, No. 7, 078001, 2008.
 - M. Drela, *Flight Vehicle Aerodynamics*, MIT Press, Cambridge, MA, 2014.
 - J. Blazek, *Computational Fluid Dynamics: Principles and Applications*, 3rd ed., Butterworth-Heinemann, Oxford, 2015, chapter 5.
