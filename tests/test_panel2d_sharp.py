@@ -5,7 +5,118 @@ import pytest
 
 from ventorum.airfoil import airfoil
 from ventorum.panel2d import coupling, solver, vii
-from ventorum.panel2d.viscous import solve_viscous, wake_sawtooth_index
+from ventorum.panel2d.viscous import TransitionResolutionWarning, solve_viscous, wake_sawtooth_index
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("alpha, cl, cd, cm", [
+    (6.0, 0.778855, 0.017255, -0.016967),
+    (8.0, 0.870236, 0.020202, 0.004658),
+])
+def test_closed_edge_low_re_transition(alpha, cl, cd, cm):
+    """Check cold starts against a finer mesh at 6 deg and the earlier solve at 8 deg.
+
+    The former 6 deg solution fails the wake source check. Use the
+    converged 240-panel solution with the current edge conditions.
+    """
+    shape = airfoil("0015", closed_te=True, n_points=181).repanel(n_panels=180)
+    with pytest.warns(TransitionResolutionWarning):
+        result = solve_viscous(shape, alpha, 161000.0, ncrit=9.0, height_reference="trailing_edge")
+    assert result.converged, result.reason
+    assert result.residual < 1e-6
+    assert abs(result.Cl - cl) < 0.02
+    assert abs(result.Cd / cd - 1.0) < 0.03
+    assert abs(result.Cm - cm) < 0.005
+    assert wake_sawtooth_index(result.wake["theta"]) < 0.05
+    assert result.transition_H_drop[0] > 1.0
+    assert result.transition_ue_change[0] > 0.05
+    np.testing.assert_array_equal(result.coordinates, shape.coords)
+    assert result.Cp.shape == result.H.shape == (181,)
+    wake = result.wake
+    speed = wake["ue"]
+    source = np.diff(speed * wake["theta"] * wake["H"]) / np.linalg.norm(np.diff(wake["x"], axis=0), axis=1)
+    assert np.all(abs(source) <= 2.0 * np.maximum(speed[:-1], speed[1:]))
+
+
+@pytest.mark.slow
+def test_closed_edge_retry_mesh_and_budget(monkeypatch):
+    """Keep the input nodes and count the extra solve in the angle budget."""
+    from ventorum.panel2d import viscous
+
+    shape = airfoil("0015", closed_te=True, n_points=181).repanel(n_panels=180)
+    with pytest.warns(TransitionResolutionWarning):
+        result = solve_viscous(shape, 8.0, 161000.0, return_solve_mesh=True)
+    assert result.converged, result.reason
+    assert "upper" in result.reason and "bisected" in result.reason
+    assert ".." not in result.reason
+    np.testing.assert_array_equal(np.delete(result.coordinates, 1, axis=0), shape.coords)
+    np.testing.assert_array_equal(result.coordinates[1], 0.5 * (shape.coords[0] + shape.coords[1]))
+    assert result.Cp.shape == result.H.shape == (182,)
+    assert result.newton_iterations == 50 + result.iterations
+    attempts = []
+    solve = viscous._solve_one
+
+    def record(setup, *args, **kwargs):
+        step = solve(setup, *args, **kwargs)
+        attempts.append((setup.sys.alpha, setup.n, step.iterations))
+        return step
+
+    monkeypatch.setattr(viscous, "_solve_one", record)
+    for check, budget in ((True, 51), (False, 60)):
+        attempts.clear()
+        with pytest.warns(UserWarning, match="did not converge"):
+            failed = solve_viscous(shape, 8.0, 161000.0, check_input=check, work_budget=budget)
+        assert not failed.converged and np.isnan(failed.Cl)
+        # The continuation steps at other angles have separate budgets.
+        limit = budget + sum(it for a, _, it in attempts if abs(a - 8.) > viscous.ANGLE_MATCH_DEG)
+        assert failed.newton_iterations <= limit
+        assert failed.newton_iterations == sum(it for _, _, it in attempts)
+        assert [it for _, n, it in attempts if n == 182] == ([1] if check else [])
+        np.testing.assert_array_equal(failed.coordinates, shape.coords)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_closed_edge_retry_sweep(device):
+    """Return the original mesh to the next angle after a local refinement."""
+    import torch
+
+    from ventorum.panel2d.viscous_batch import ViscousCase, solve_viscous_batch
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    shape = airfoil("0015", closed_te=True, n_points=181).repanel(n_panels=180)
+    cases = [ViscousCase(shape, angle, 161000.) for angle in (6., 6.5)]
+    with pytest.warns(TransitionResolutionWarning):
+        results = solve_viscous_batch(cases, device=device, dtype=torch.float64)
+    assert np.all(results.converged), results.reason
+    assert "lower" in results[0].reason and "bisected" in results[0].reason
+    assert all(r.Cp.shape == (181,) for r in results)
+    np.testing.assert_allclose(results.Cl, [0.778855, 0.830928], rtol=0.0, atol=0.01)
+
+
+@pytest.mark.parametrize("side", [0, 1])
+def test_edge_start_tracks_laminar_stations(side):
+    """Keep the last laminar node if transition moves across the midpoint."""
+    from ventorum.panel2d import viscous
+
+    xy = airfoil("0015", closed_te=True, n_points=61).coords
+    index = 1 if side == 0 else len(xy) - 1
+    mid = 0.5 * (xy[index - 1] + xy[index])
+    coarse, fine = [vii.CaseSetup(coupling.build_coupling_system(g, 0.), 161000., 9., (1., 1.))
+                    for g in (xy, np.insert(xy, index, mid, axis=0))]
+    state = vii.CaseState(np.ones((coarse.n_st, 3)), 29, drop=30, panel=29)
+    state.itr[side] = len(vii._sides(coarse, state)[side]) - 2
+    failed = vii.NewtonResult(state, None, False, 50, 1.e-4, "iteration limit")
+    failed._edge_stall = side
+    assert viscous._retry_edge(coarse, failed, 1.e-6, 50, {}, None, None) is None
+    state.itr[side] -= 1
+    start = viscous._transfer_edge(coarse, fine, state, index)
+    start.itr[side] = len(vii._sides(fine, start)[side]) - 2
+    back = viscous._transfer_edge(fine, coarse, start, index)
+    assert (back.i_s, back.panel, back.drop) == (29, 29, 30)
+    assert back.itr[side] == len(vii._sides(coarse, state)[side]) - 2
+    np.testing.assert_array_equal(back.x, state.x)
 
 
 @pytest.mark.slow

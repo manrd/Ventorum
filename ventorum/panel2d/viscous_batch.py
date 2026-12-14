@@ -127,7 +127,8 @@ class ViscousCase:
         :func:`ventorum.panel2d.viscous.solve_viscous`.
     check_input : bool
         True (default) corrects an isolated coordinate error near the
-        leading edge before the solve; False solves the section as
+        leading edge and permits a local sharp-edge bisection in free
+        air after an energy equation stall. False solves the section as
         given. See :func:`ventorum.panel2d.viscous.solve_viscous`.
     base_drag : bool
         True adds the base drag of a blunt trailing edge to ``Cd`` and
@@ -386,7 +387,7 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
                   reference=reference, base_drag=bool(c0.base_drag))
         plans.append({"idx": idx, "up": up, "dn": dn, "kw": kw, "body": body, "case": c0, "prev": None,
                       "first": None, "rows": {}, "states": {}, "rules": _rules(c0),
-                      "cache": {"smoothed": input_note is not None},
+                      "cache": {"smoothed": input_note is not None, "refine_edge": c0.check_input and c0.height is None},
                       "input_note": input_note})
     ordered = plans
     if bk["xp"] is np:

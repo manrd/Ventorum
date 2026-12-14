@@ -340,6 +340,13 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- Ventorum-2D: a free-air section whose coupled solve stalls just above the
+  tolerance at full coupling (a flat residual window or an alternating
+  transition interval) gets one retry with the last straight panel split at
+  its midpoint; loads and diagnostics use the solve mesh, and the surface
+  fields keep the input nodes unless `return_solve_mesh=True`. This recovers
+  free-air NACA 0015 at Re 161000 at 6 and 8 deg; the former 6 deg solution
+  was a false branch. The solver revision changes.
 - A Ventorum-2D flap polar that returns no converged angle is solved again
   once by deflection continuation from the clean section, with the same
   height, references, transition and limits. Before, a 10 deg flap on NACA

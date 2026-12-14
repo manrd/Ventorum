@@ -273,6 +273,7 @@ class _AngleWork:
         self.reused_iterations = 0
         self.targets = {}
         self.probe = None
+        self.edge_split = None
         self.linear_solves = 0
         self.solves = 0
         self.notes = []
@@ -965,10 +966,13 @@ def solve_viscous(
         True (default) checks the section for an isolated coordinate
         error near the leading edge and corrects it locally before the
         solve. It also checks sparse sections for uneven nose spacing
-        (see the theory manual). False solves the section as given.
+        (see the theory manual). In free air it permits one local
+        bisection if the energy equation stalls at a sharp trailing
+        edge. False solves the section as given.
     return_solve_mesh : bool
         True returns the coordinates and distributions on the solve
         mesh. By default the solver returns one value per input node.
+        After a trailing-edge bisection it omits the added midpoint.
         After redistribution it interpolates each surface field linearly
         in the spline parameter [m]. The loads, wake, transition and
         convergence data always come from the solve mesh. After
@@ -1040,7 +1044,9 @@ def solve_viscous(
     def sweep(nodes):
         """Solve all angles on one mesh and return the rows by angle."""
         rows_by_angle: dict[float, dict] = {}
-        cache: dict = {"smoothed": input_note is not None}
+        cache: dict = {"smoothed": input_note is not None,
+                       "refine_edge": check_input and mesh is None and height is None,
+                       "return_solve_mesh": return_solve_mesh}
         if mesh is not None and height is not None:
             cache["input_surface"] = surface
         states: dict = {}
@@ -1610,6 +1616,15 @@ def finish_angle(body, alpha, re, prev, tol, max_iter, kw, bk=None, first=None, 
     # (warm starts failed where the first-pass state converged). The result
     # of the next angle is checked again.
     seed = getattr(res, "_seed", None)
+    if ctl.edge_split is not None:
+        coarse, index = ctl.edge_split
+        if not cache.get("return_solve_mesh"):
+            for key in ("coordinates", "Cp", "ue", "H", "Cf", "theta", "delta_star"):
+                row[key] = np.delete(row[key], index, axis=0)
+        # The next angle starts on the input mesh. Only the start values
+        # return to that mesh. All loads and checks use the refined solve.
+        seed = _transfer_edge(setup, coarse, res.state if seed is None else seed, index)
+        return row, (coarse, seed)
     return row, (setup, res.state if seed is None else seed)
 
 
@@ -1924,6 +1939,70 @@ def zero_lift_angle(body, kw) -> float:
     return float(-a_hi * cl[0] / (cl[1] - cl[0]))
 
 
+def _transfer_edge(source, target, state, index):
+    """Transfer a Newton start across a bisection of the last turbulent panel.
+
+    Insert or remove the midpoint. The stagnation indices move with
+    the old nodes. The first wake length changes, so interpolate the
+    wake variables at the new distances [m] from the edge.
+    """
+    start = state.copy()
+    shift = target.n - source.n
+    if shift > 0:
+        mid = 0.5 * (state.x[index - 1] + state.x[index])
+        start.x = np.insert(state.x, index, mid, axis=0)
+    else:
+        start.x = np.delete(state.x, index, axis=0)
+        # The added midpoint can become laminar during the retry.
+        side = int(index != 1)
+        if state.itr[side] >= len(vii._sides(source, state)[side]) - 2:
+            start.itr[side] -= 1
+    if index == 1:
+        start.i_s += shift
+        start.panel += shift
+        if start.drop >= 0:
+            start.drop += shift
+    old = np.r_[0., np.cumsum(source.sys.wake_len)]
+    new = np.r_[0., np.cumsum(target.sys.wake_len)]
+    for j in range(3):
+        start.x[target.n:, j] = np.interp(new, old, state.x[source.n:, j])
+    return start
+
+
+def _retry_edge(setup, failed, tol, max_iter, kw, bk, ctl):
+    """Resolve the last panel on the side of a stalled sharp-edge energy equation.
+
+    The common edge speed depends on the last two intervals of each
+    side. Bisect the last panel on the affected side without changing
+    the polygon. Retain the sharp-edge equations and all acceptance
+    checks. Only interpolate between two turbulent stations.
+    """
+    side = failed._edge_stall
+    state = failed.state
+    nodes = vii._sides(setup, state)[side]
+    if state.itr[side] >= len(nodes) - 2:
+        return None
+    index = 1 if side == 0 else setup.n - 1
+    xy = setup.sys.nodes_ref
+    body = np.insert(xy, index, 0.5 * (xy[index - 1] + xy[index]), axis=0)
+    ctl.check(max_iter, setup.sys.alpha)
+    fine = prepare_case(body, setup.sys.alpha, setup.re, **kw)
+    start = _transfer_edge(setup, fine, state, index)
+    # Count this work. Do not report a failed iterate on another mesh
+    # as the best failed attempt on the input mesh.
+    best = ctl.best
+    trial = _solve_one(fine, start, tol, max_iter, 1.0, bk, ctl)
+    ctl.best = best
+    if not trial.converged or wake_sawtooth_index(trial.state.x[fine.n:, 0]) > WAKE_SAWTOOTH_LIMIT:
+        return None
+    ctl.edge_split = (setup, index)
+    surface = "upper" if side == 0 else "lower"
+    trial.reason = (f"{trial.reason.rstrip('.')}. The sharp-edge energy equation stalled. "
+                    f"The solver bisected the last {surface} panel and used {fine.n - 1} panels. "
+                    "Check the loads on a finer mesh.")
+    return fine, trial
+
+
 def _cold_path(body, alpha, re, tol, max_iter, kw, bk=None, ctl=None, cache=None):
     """Solve an angle without a converged neighbour.
 
@@ -1996,6 +2075,11 @@ def _cold_path(body, alpha, re, tol, max_iter, kw, bk=None, ctl=None, cache=None
         probe = _angle_probe(body, alpha, re, tol, max_iter, kw, bk, ctl)
         if probe is not None and probe[1].converged:
             return probe
+        if (probe is not None and ctl is not None and cache and cache.get("refine_edge")
+                and probe[1]._edge_stall is not None and probe[1].residual <= COLD_SKIP_RESIDUAL):
+            retry = _retry_edge(*probe, tol, max_iter, kw, bk, ctl)
+            if retry is not None:
+                return retry
     if n > 0 and ctl is not None and ctl.long_path and ctl.remaining() < n:
         _path_note(ctl, f"the work budget cannot cover {n} steps even at one Newton iteration per step")
         n = 0
