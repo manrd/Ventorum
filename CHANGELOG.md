@@ -224,6 +224,10 @@ a minor version can change a public interface.
 
 ### Changed
 
+- The viscous 3D panel coupling inherits the closed-edge closure of the 2D
+  solver through its fine section lift reference: with a fixed polar, panel
+  V1 results of sharp-edged sections change by up to about 1 %. An AR 40
+  check of the section reference under mesh bisection guards this path.
 - The numerical lifting lines (linear, nonlinear, their GPU batches and the
   viscous lifting-line coupling) rate a wing LOW or worse when one
   quarter-chord segment of the main surface has more than 1 deg of sweep
