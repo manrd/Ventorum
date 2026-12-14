@@ -1,6 +1,7 @@
 """Test the low-speed vortex model in the lattice time march."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -12,8 +13,10 @@ from ventorum.geometry.lattice import build_lattice
 from ventorum.unsteady.dynamic_stall import (
     GomanKhrabrov,
     ShengGalbraithCoton,
+    _kirchhoff,
     _onset_side,
     _sheng_target,
+    _StripCoupling,
     _vortex,
 )
 from ventorum.unsteady.gusts import one_minus_cosine
@@ -164,7 +167,8 @@ def test_light_and_deep_pitch_loops():
     gk = _pitch(GomanKhrabrov(), cycles=2)
     assert deep.CL[-80:].max() > light.CL[-80:].max() > _polar().Cl_data.max()
     assert deep.Cm[-80:].min() < min(light.Cm[-80:].min(), gk.Cm[-80:].min())
-    assert any("Mach" in n and "0.3" in n for n in deep.trust.warnings)
+    # The peak local Mach number stays far below 0.3 at 20 m/s.
+    assert not any("local Mach" in n for n in deep.trust.warnings)
     for start in (0, 80):
         lift = deep.CL[start:start + 81]
         peak = np.argmax(lift)
@@ -175,16 +179,24 @@ def test_light_and_deep_pitch_loops():
 
 
 @pytest.mark.slow
-def test_finite_wing_unloads_towards_tip():
-    """Check the spanwise trend of Piziali (1994), Fig. 45(a)."""
+def test_vortex_lift_falls_towards_tip():
+    """Check that the vortex part of the peak lift falls towards the tip.
+
+    Piziali (1994), Fig. 45(a), shows inboard dynamic stall and attached
+    flow near the tip. A wing without the vortex also unloads towards
+    the tip. Thus compare with b1 = 0 to isolate the vortex part.
+    """
     model = ShengGalbraithCoton(alpha_ss=np.radians(14.67), alpha_ds0=np.radians(17.81),
                                t_alpha=5.78, t_r=6.50, b1=0.50)
     case = _case(17.04, panels=10)
-    result = _pitch(model, case=case, amplitude=4.05, k=0.038, steps=128)
+    on = _pitch(model, case=case, amplitude=4.05, k=0.038, steps=128)
+    off = _pitch(replace(model, b1=0), case=case, amplitude=4.05, k=0.038, steps=128)
     lattice = build_lattice(case[0], case[2], collocation="vlm", n_chord=2)
     eta = np.abs(lattice.qc_mid[:, 1]) / 5
-    peak = result.strip_cl[1:].max(axis=0)
-    assert peak[eta > 0.9].max() < peak[(eta > 0.4) & (eta < 0.6)].min()
+    vortex = on.strip_cl[1:].max(axis=0) - off.strip_cl[1:].max(axis=0)
+    inboard = vortex[(eta > 0.4) & (eta < 0.6)].min()
+    assert inboard > 1e-2
+    assert vortex[eta > 0.9].max() < 0.25 * inboard
 
 
 @pytest.mark.slow
@@ -291,3 +303,108 @@ def test_vortex_gpu_parity(precision, tol):
     finally:
         gpu.set_device(old)
         gpu.set_precision(saved)
+
+
+def test_vortex_feed_uses_lagged_attachment():
+    """The vortex feed is B1 (f'' - f) V_x with the lagged attachment f''.
+
+    See E. Dyachuk and A. Goude (2015), Energies 8, 1353-1372, Eq. 13.
+    """
+    polar = _polar()
+    data = _pack([polar, polar], [[polar], [polar]])
+    model = ShengGalbraithCoton()
+    sign = np.array([-1.0, 1.0])
+    ds = np.ones(2)
+    old = np.radians(21.0) * sign
+    # A pulse near its peak with a high lagged attachment.
+    previous = (None, np.full(2, 0.9), old, old, old, old, np.radians(16) * sign, sign, (model.t_v - 1) * ds)
+    angle = np.radians(21.4) * sign
+    cl, slope = read_strips(data, angle)[:2]
+    *_, x, delayed, drag, cm, dcm, lag, age = _sheng_target(data, angle, cl, slope, previous, model, ds,
+                                                         sign * 0.005, np)
+    static = _kirchhoff(cl, slope, data["polar_slope"] * angle, data["polar_slope"], np)[0]
+    polar_cl, polar_slope = read_strips(data, delayed)[:2]
+    target = _kirchhoff(polar_cl, polar_slope, data["polar_slope"] * delayed, data["polar_slope"], np)[0]
+    gain, arm = _vortex(age, model, np)
+    normal = drag / np.sin(angle)
+    np.testing.assert_allclose(normal, sign * gain * (x - static), rtol=1e-12)
+    np.testing.assert_allclose(cm, arm * normal, rtol=1e-12)
+    # The lagged state keeps the feed above the shifted target form.
+    assert np.all(x - static > target - static + 0.05)
+
+
+def test_vortex_centre_of_pressure_moves_aft_only():
+    """The arm grows to 2 B2 at t_v and holds until the pulse ends."""
+    model = ShengGalbraithCoton()
+    age = np.linspace(0, model.t_v + 0.5 * model.t_vl, 400)
+    arm = _vortex(age, model, np)[1]
+    assert np.all(np.diff(arm) <= 0)
+    np.testing.assert_allclose(arm[age >= model.t_v], 2 * model.b2, rtol=1e-14)
+
+
+def test_attached_limit_matches_static_march():
+    """Below stall, the model gives the polar march to round-off over the history."""
+    case = _case(3, span=20)
+    options = dict(n_steps=40, dt=0.01, initial_wake="steady", initial_wake_length=10.0,
+                   motion={"pitch": np.radians(3) * np.sin(np.linspace(0, 2 * np.pi, 41))},
+                   polars=_polar(), store="strengths")
+    ref = vt.time_response(*case, **options)
+    result = vt.time_response(*case, **options, dynamic_stall=ShengGalbraithCoton(alpha_ss=np.radians(13.5)))
+    for name in ("CL", "CD", "Cm", "strip_cl", "gamma_wake"):
+        np.testing.assert_allclose(getattr(result, name), getattr(ref, name), rtol=0, atol=1e-12, err_msg=name)
+    assert result.trust.score == ref.trust.score
+    assert any("At most 0 strips" in n and "vortex" in n for n in result.trust_notes)
+
+
+def test_one_pulse_per_cycle():
+    """Each strip sheds at most one vortex per pitch cycle and rearms below the threshold."""
+    ac, fc, cfg = _case(15, span=40)
+    steps, k = 48, 0.10
+    n = np.arange(2 * steps + 1)
+    lattice = build_lattice(ac, cfg, collocation="vlm", n_chord=2)
+    march = _TimeDomainStepper.from_prescribed(
+        lattice, fc, S_ref=ac.S_ref, b_ref=ac.b_ref, c_ref=ac.c_ref, ref_point=ac.ref_point,
+        aircraft=ac, initial_wake="steady", polars=_polar(), dynamic_stall=ShengGalbraithCoton(),
+        n_steps=2 * steps, dt=np.pi / (fc.V_inf * steps * k), initial_wake_length=10,
+        theta=-np.radians(10) * np.cos(2 * np.pi * n / steps),
+    )
+    ages = []
+    try:
+        for _ in range(2 * steps):
+            march.advance_prescribed()
+            ages.append(np.array(march.save_state().viscous[-1], dtype=float))
+    finally:
+        march.release_gpu()
+    ages = np.array(ages)
+    onsets = (ages[1:] > 0) & (ages[:-1] <= 0)
+    for cycle in (slice(0, steps - 1), slice(steps - 1, None)):
+        count = onsets[cycle].sum(axis=0)
+        assert count.max() == 1
+    assert onsets.sum(axis=0).max() == 2
+
+
+@pytest.mark.slow
+def test_negative_incidence_mirrors_the_march():
+    """A mirrored pitch loop gives mirrored loads and a nose-up vortex couple."""
+    model = ShengGalbraithCoton()
+    positive = _pitch(model)
+    negative = _pitch(model, case=_case(-15, span=40), amplitude=-10)
+    off = _pitch(replace(model, b1=0), case=_case(-15, span=40), amplitude=-10)
+    for name in ("CL", "Cm"):
+        np.testing.assert_allclose(getattr(negative, name), -getattr(positive, name), rtol=0, atol=1e-9)
+    assert (negative.CL - off.CL).min() < -1e-3
+    assert (negative.Cm - off.Cm).max() > 1e-3
+
+
+def test_late_onset_and_mach_warnings():
+    """Warn when alpha_ss is far above the polar peak and above Mach 0.3 locally."""
+    options = dict(n_steps=2, polars=_polar(), initial_wake="steady")
+    default = vt.time_response(*_case(), **options, dynamic_stall=ShengGalbraithCoton())
+    late = vt.time_response(*_case(), **options, dynamic_stall=ShengGalbraithCoton(alpha_ss=np.radians(15.5)))
+    assert not any("alpha_ss" in n for n in default.trust.warnings)
+    assert any("alpha_ss" in n and "peak" in n for n in late.trust.warnings)
+    model = ShengGalbraithCoton()
+    for mach, expected in ((0.29, False), (0.31, True)):
+        coupling = SimpleNamespace(diagnostics=np.zeros((2, 6)), notes=[], model=model, mach=mach)
+        notes = _StripCoupling.report(coupling, 1, False, False)
+        assert any("local Mach" in n for n in notes) == expected

@@ -3793,6 +3793,7 @@ class _TimeDomainStepper:
         """Return the strip warnings through the last accepted step."""
         if self._viscous is None:
             return []
+        self._viscous.mach = float(np.max(self.local_mach[:last + 1]))
         return self._viscous.report(last, self.ground is not None, self.device == "gpu")
 
     @_gpu_step_scoped

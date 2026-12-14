@@ -21,6 +21,7 @@ import numpy as np
 from scipy import linalg as sl
 
 from ventorum.aero.system import GroundPlane
+from ventorum.core.constants import MACH_LIMIT_INCOMPRESSIBLE
 from ventorum.core.datatypes import LinearAirfoil, TabulatedAirfoil
 from ventorum.core.errors import InputError
 from ventorum.viscous._strip_reads import gap_flags, read_strips, resolve_strips
@@ -69,6 +70,9 @@ class ShengGalbraithCoton:
     130, 031013, Table 1 and Eqs. 7 to 19). Use the vortex strength of
     E. Dyachuk (2015, Table 3.1). Use the Beddoes-Leishman time scales
     and moment arm of P. F. Melani et al. (2024, Table 5 and Eq. A.37).
+    The vortex feed follows E. Dyachuk and A. Goude (2015, Energies 8,
+    1353-1372, Eq. 13). The arm law follows G. Bangga, T. Lutz and
+    M. Arnold (2020, wes-2020-75, Eqs. 26 and 27).
     These defaults need calibration for the section and flow.
 
     Parameters
@@ -194,12 +198,19 @@ def _vortex(age, model, xp):
 
     Stop at the first zero of the decay in Sheng et al. (2008), Eq. 16b.
     The squared cosine would otherwise give another pulse without onset.
+    The arm follows the centre of pressure law of Leishman and Beddoes
+    (1989) as given by G. Bangga, T. Lutz and M. Arnold (2020), Wind
+    Energy Science preprint wes-2020-75, Eqs. 26 and 27, p. 5. There
+    the cosine phase stays in [0, pi] while the vortex crosses the
+    chord. Here the pulse peaks at t_v, when the vortex reaches the
+    trailing edge. Hold the arm after t_v. Thus the centre of pressure
+    does not move forward again during the decay.
     """
     phase = math.pi * xp.clip(age / model.t_v, 0.0, 1.0)
     growth = xp.sin(0.5 * phase)**1.5
     decay = xp.cos(math.pi * xp.clip((age - model.t_v) / model.t_vl, 0.0, 0.5))**2
     gain = xp.where(age < model.t_v + 0.5 * model.t_vl, model.b1 * growth * decay, xp.zeros_like(age))
-    return gain, model.b2 * (1 - xp.cos(math.pi * age / model.t_v))
+    return gain, model.b2 * (1 - xp.cos(phase))
 
 
 def _sheng_target(data, alpha, cl, slope, previous, model, ds, rate, xp):
@@ -208,7 +219,9 @@ def _sheng_target(data, alpha, cl, slope, previous, model, ds, rate, xp):
     Follow Sheng et al. (2008), Eqs. 7 to 17. Invert the supplied lift
     curve for separation as in the Goman-Khrabrov path. Apply the return
     time to the recovery of attachment. Keep the trigger fixed during
-    all Newton iterations and free-flight trials of this step.
+    all Newton iterations and free-flight trials of this step. The
+    recovery target uses the lagged angle, and the recovery adds the
+    lag T_r. This double lag can give late reattachment.
     """
     a0, zero = data["polar_slope"], data["polar_zero"]
     linear = a0 * (alpha - zero)
@@ -244,18 +257,22 @@ def _sheng_target(data, alpha, cl, slope, previous, model, ds, rate, xp):
     loss = xp.where(age >= 0, -xp.expm1(-ds / model.t_v), xp.ones_like(ds))
     weight = xp.where(target > old_x, -xp.expm1(-ds / model.t_r), loss)
     x = old_x + weight * (target - old_x)
-    f, df = _factor(x, weight * d_target, xp)
+    dx = weight * d_target
+    f, df = _factor(x, dx, xp)
     f0, df0 = _factor(static, d_static, xp)
     lift = cl + linear * (f - f0)
     slope = slope + a0 * (f - f0) + linear * (df - df0)
 
-    # Project the vortex normal force into lift and drag. An adverse
-    # attachment difference cannot feed a vortex of the opposite sign.
+    # Project the vortex normal force into lift and drag. The feed is the
+    # lagged attachment minus the static value, C_N^v = B1 (f'' - f) V_x,
+    # of E. Dyachuk and A. Goude (2015), Energies 8, 1353-1372, Eqs. 10
+    # to 13. An adverse attachment difference cannot feed a vortex of
+    # the opposite sign.
     gain, arm = _vortex(age, model, xp)
-    feeding = (target > static) & (side * (alpha - zero) > 0)
+    feeding = (x > static) & (side * (alpha - zero) > 0)
     gain = xp.where(feeding, side * gain, xp.zeros_like(gain))
-    normal = gain * (target - static)
-    d_normal = gain * (d_target - d_static)
+    normal = gain * (x - static)
+    d_normal = gain * (dx - d_static)
     drag = normal * xp.sin(alpha)
     lift = lift + normal * xp.cos(alpha)
     slope = slope + d_normal * xp.cos(alpha) - drag
@@ -360,6 +377,34 @@ def _match(data, base, response, previous, model, ds, rate, xp):
     return delta, result, residual.max()
 
 
+#: Margin [rad] by which alpha_ss can exceed the static lift peak of the
+#: supplied polar before a warning. The value is 1 deg.
+ONSET_PEAK_MARGIN = math.radians(1.0)
+
+
+def _late_onset_note(data, model):
+    """Return a note if alpha_ss is above the polar lift peak of a strip, else None.
+
+    The cubic segments are monotone between the knots, so each interior
+    extremum of the static lift is at a knot. Measure the peak angles
+    [rad] from the polar zero-lift angle, on each side of zero lift.
+    """
+    starts = data["starts"]
+    valid = np.isfinite(starts)
+    lift = data["coeff"][:, :, 3, 0]
+    rows = np.arange(len(starts))
+    high = starts[rows, np.where(valid, lift, -np.inf).argmax(1)] - data["polar_zero"]
+    low = data["polar_zero"] - starts[rows, np.where(valid, lift, np.inf).argmin(1)]
+    late = (data["has_max"] & (model.alpha_ss > high + ONSET_PEAK_MARGIN)) | (
+        data["has_min"] & (model.alpha_ss > low + ONSET_PEAK_MARGIN))
+    if not late.any():
+        return None
+    peak = np.degrees(np.where(data["has_max"], high, np.inf).min())
+    return (f"alpha_ss is {math.degrees(model.alpha_ss):.4g} deg, more than 1 deg above the static lift peak "
+            f"of {int(late.sum())} strips (lowest positive peak {peak:.4g} deg from zero lift). "
+            "The vortex onset can be late. Set alpha_ss from the section polar.")
+
+
 class _StripCoupling:
     """Cache the strip response and the V1 reads for one time march."""
 
@@ -373,6 +418,7 @@ class _StripCoupling:
         self.cpu = {}
         self.diagnostics = np.zeros((march.n_steps + 1, 6 if isinstance(model, ShengGalbraithCoton) else 5))
         self.notes = []
+        self.mach = 0.0
         lattice = march.lattice
         panels = np.arange(lattice.n_panels)
         cp = _clean_section_points(lattice)[2]
@@ -407,6 +453,8 @@ class _StripCoupling:
             notes = [self.resolver.fallback_note(lattice, np.arange(lattice.n_strips)), self.resolver.steep_note()]
             if np.any(data["uses_height"] & ~data["use_circ"]):
                 notes.append(_GROUND_LIFT_NOTE)
+            if isinstance(self.model, ShengGalbraithCoton):
+                notes.append(_late_onset_note(data, self.model))
             for note in notes:
                 if note and note not in self.notes:
                     self.notes.append(note)
@@ -500,14 +548,22 @@ class _StripCoupling:
         return gamma + change @ delta
 
     def report(self, last, ground, gpu):
-        """Summarise only the accepted history through the last valid step."""
+        """Summarise only the accepted history through the last valid step.
+
+        The march sets ``mach``, the peak local onset Mach number [-] of
+        that history, before the call.
+        """
+        mach = getattr(self, "mach", 0.0)
         stalled, peak, outside, gaps, error, *vortices = self.diagnostics[:last + 1].max(axis=0)
         notes = [*self.notes, f"At most {int(stalled)} stalled strips at one step."]
         if self.model is not None:
             if vortices:
                 notes.append(f"Sheng-Galbraith-Coton peak dynamic overshoot in section Cl is {peak:.6g}. "
-                             "Use below Mach 0.3. The section constants are uncalibrated for this case.")
+                             "The section constants are uncalibrated for this case.")
                 notes.append(f"At most {int(vortices[0])} strips had a leading-edge vortex at one step.")
+                if mach > MACH_LIMIT_INCOMPRESSIBLE:
+                    notes.append(f"The peak local Mach number {mach:.3g} is above {MACH_LIMIT_INCOMPRESSIBLE}. "
+                                 "The Sheng-Galbraith-Coton constants are for low Mach numbers only.")
             else:
                 notes.append(f"Goman-Khrabrov peak dynamic overshoot in section Cl is {peak:.6g}. "
                              "The time constants are uncalibrated for this case.")

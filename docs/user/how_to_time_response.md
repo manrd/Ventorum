@@ -248,10 +248,18 @@ to include the static couple. The vortex adds its own couple in both modes.
 The defaults use NACA 0012 data and empirical vortex constants. Set
 `alpha_ss` and `alpha_ds0` in rad from the section zero-lift angle.
 Set `t_alpha`, `t_v`, `t_vl` and `t_r` in local semichord travel times.
-Use below Mach 0.3. Check the number of strips with a vortex and the
-calibration warning. In ground effect, supply a `PolarTable` with
-`h_over_c` and `Cl_circulation`. The time constants still come from
-free air. See the [model limits](../theory/unsteady_time_domain.md#leading-edge-vortex).
+A warning tells you when `alpha_ss` is more than 1 deg above the static
+lift peak of your polar. Use below Mach 0.3. A warning tells you when
+the peak local Mach number is above 0.3. Check the number of strips
+with a vortex and the calibration warning. In ground effect, supply a
+`PolarTable` with `h_over_c` and `Cl_circulation`. The time constants
+still come from free air.
+
+Know these limits before you use a result. The model can underestimate
+the nose-down moment peak in deep stall. Reattachment on the return
+stroke can occur late. The light-stall phase is not verified. On a
+finite wing the lift near a round tip can be too low. See the
+[model limits](../theory/unsteady_time_domain.md#leading-edge-vortex).
 
 ## Ground effect
 
