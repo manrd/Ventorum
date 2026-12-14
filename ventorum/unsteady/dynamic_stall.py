@@ -30,6 +30,11 @@ from ventorum.viscous.alpha_correction import (
 )
 
 
+#: Start of the warning for a strip solve that did not converge. The
+#: result builders apply the numerical trust penalty when they find it.
+NOT_CONVERGED_NOTE = "The strip Newton solve did not converge."
+
+
 @dataclass(frozen=True, slots=True)
 class GomanKhrabrov:
     """Set the Goman and Khrabrov (1994) separation lag.
@@ -349,7 +354,7 @@ class _StripCoupling:
         if gaps:
             notes.append(f"At most {int(gaps)} strips read across a gap in the polar.")
         if error >= 1e-12:
-            notes.append(f"The strip Newton solve did not converge. Peak residual is {error:.6g}.")
+            notes.append(f"{NOT_CONVERGED_NOTE} Peak residual is {error:.6g}.")
         if gpu:
             notes.append("The GPU solves the strip equations. The CPU resolves polar inputs and assembles "
                          "section loads because the V1 resolver and the quarter-chord loads use host arrays.")

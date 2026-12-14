@@ -6,6 +6,7 @@ import pytest
 import ventorum as vt
 from ventorum import gpu
 from ventorum.geometry.lattice import build_lattice
+from ventorum.unsteady import dynamic_stall
 from ventorum.unsteady.dynamic_stall import GomanKhrabrov, _integrate, _kirchhoff
 from ventorum.unsteady.timedomain import _TimeDomainStepper
 from ventorum.viscous.alpha_correction import solve_viscous
@@ -61,6 +62,36 @@ def test_kirchhoff_inversion_and_derivative():
     state, slope = _kirchhoff(cl, np.zeros(5), linear, np.ones(5), np)
     np.testing.assert_allclose(state, [0.36, 0.64, 0, 1, 1], atol=1e-14)
     np.testing.assert_allclose(slope, [0.96, -1.44, 0, 0, 0], atol=1e-14)
+
+
+def test_delay_sign_raises_attachment_on_the_upstroke(monkeypatch):
+    """Delay separation when the angle increases and reattachment when it decreases."""
+    a = np.radians(np.linspace(-40, 40, 161))
+    polar = _stall_polar()
+    data = {"polar_slope": 2 * np.pi, "polar_zero": 0.0, "lo": a[0], "hi": a[-1]}
+
+    def read(_, angle, xp):
+        lift = np.interp(angle, a, polar.Cl_data)
+        slope = np.interp(angle, a, np.gradient(polar.Cl_data, a))
+        return lift, slope
+
+    alpha = np.radians([14.0])
+    static_lift, static_slope = read(None, alpha, np)
+    static_state = _kirchhoff(static_lift, static_slope, 2 * np.pi * alpha, 2 * np.pi, np)[0]
+    model = GomanKhrabrov(tau1=0.0, tau2=9.0)
+    ds = np.array([0.1])
+    states = {}
+    monkeypatch.setattr(dynamic_stall, "read_strips", read)
+    for sign in (1.0, -1.0):
+        previous = (None, static_state, alpha, alpha, alpha)
+        rate = sign * np.radians([0.05])
+        lift, _, state, delayed = dynamic_stall._dynamic_target(
+            data, alpha, static_lift, static_slope, previous, model, ds, rate, np,
+        )
+        assert sign * (alpha - delayed)[0] > 0
+        states[sign] = (state[0], lift[0])
+    assert states[1.0][0] > static_state[0] > states[-1.0][0]
+    assert states[1.0][1] > static_lift[0] > states[-1.0][1]
 
 
 def test_parameters_and_inputs():
@@ -197,11 +228,23 @@ def test_oscillating_wing_hysteresis(mean, amplitude):
     cycle = np.array(cl[-period:])
     angle = pitch[-period:]
     # Positive signed area means counterclockwise in the (alpha, CL) plane.
-    # A deeper excursion can reverse the loop as the separation lag dominates.
-    if mean == 4:
-        assert np.sum(angle * np.roll(cycle, -1) - cycle * np.roll(angle, -1)) > 0
-    else:
+    # Past the static peak, delayed separation keeps the upstroke lift above
+    # the downstroke lift: the stall lobe is clockwise. In attached flow,
+    # the wake lag puts the upstroke below the downstroke: that lobe is
+    # counterclockwise. The 10 deg mean case has mostly the stall lobe.
+    if mean == 10:
         assert np.sum(angle * np.roll(cycle, -1) - cycle * np.roll(angle, -1)) < 0
+    # Compare the two strokes of the last cycle at the same angle [deg].
+    up = period + np.arange(1, period // 2)
+    down = 3 * period - up
+    np.testing.assert_allclose(pitch[up], pitch[down], rtol=0, atol=1e-12)
+    degrees = mean + np.degrees(pitch[up])
+    lift_excess = np.array(cl)[up] - np.array(cl)[down]
+    # The static polar leaves its linear part at 8 deg. On the downstroke
+    # the delayed angle is above the geometric angle, so the strokes cross
+    # slightly below 8 deg. Check the attached lobe below 7 deg.
+    assert np.all(lift_excess[degrees > 12.0] > 0)
+    assert np.all(lift_excess[degrees < 7.0] < 0)
     steady = solve_viscous(case[0], [_case(a)[1] for a in range(-8, 18)], case[2], _stall_polar(), model="vlm")
     assert np.degrees(stepper.viscous_alpha[-period:].max()) > 12.0
     assert max(cycle) > max(r.totals.CL for r in steady)

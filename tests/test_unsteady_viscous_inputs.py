@@ -7,9 +7,12 @@ import pytest
 
 import ventorum as vt
 from ventorum.core.errors import InputError
+from ventorum.core.trust import NOT_CONVERGED_PENALTY
+from ventorum.unsteady import dynamic_stall
 from ventorum.unsteady.derivatives import _build_unsteady_trust
 from ventorum.unsteady.dynamic_stall import GomanKhrabrov
 from ventorum.unsteady.gusts import one_minus_cosine
+from ventorum.unsteady.response import _add_viscous_notes
 
 _BODY = dict(mass=500.0, inertia=np.diag([100.0, 150.0, 200.0]))
 _LOADS = ("CL", "CD", "CY", "Cl", "Cm", "Cn", "strip_cl")
@@ -70,7 +73,7 @@ def test_profile_drag_is_counted_once_with_polars():
     off = vt.free_flight(*args, **kw)
     np.testing.assert_allclose(on.CD, 0.017, rtol=1e-12, atol=1e-14)
     np.testing.assert_array_equal(on.CD, off.CD)
-    assert any("steady imbalance excludes" in note for note in on.notes)
+    assert sum("steady imbalance excludes" in note for note in on.notes) == 1
 
 
 def test_post_stall_trust_distinguishes_the_steady_reference():
@@ -90,6 +93,33 @@ def test_post_stall_trust_distinguishes_the_steady_reference():
     assert trust.recommendations == ["Uncorrected steady reference. Base advice."]
     assert base.warnings == ["Base warning."]
     assert base.recommendations == ["Base advice."]
+
+
+def test_strip_non_convergence_lowers_trust_once(monkeypatch):
+    """Apply the steady non-convergence penalty [-] to a strip solve that did not converge."""
+    args = _case(12.0)
+    kw = dict(n_steps=3, polars=_polar(), dynamic_stall=GomanKhrabrov(), initial_wake="steady")
+    reference = vt.time_response(*args, **kw)
+    report = dynamic_stall._StripCoupling.report
+
+    def failed(self, last, ground, gpu):
+        return [*report(self, last, ground, gpu), f"{dynamic_stall.NOT_CONVERGED_NOTE} Peak residual is 0.01."]
+
+    monkeypatch.setattr(dynamic_stall._StripCoupling, "report", failed)
+    result = vt.time_response(*args, **kw)
+    old, new = reference.trust, result.trust
+    assert new.factors["numerical"] == pytest.approx(old.factors["numerical"] + NOT_CONVERGED_PENALTY, abs=1e-15)
+    assert new.score <= max(0.0, 1.0 - sum(v for k, v in new.factors.items() if k != "error_model")) + 1e-15
+    assert new.score < old.score
+    assert new.rating in ("LOW", "UNRELIABLE")
+    assert any(note.startswith(dynamic_stall.NOT_CONVERGED_NOTE) for note in new.warnings)
+
+    # A trust score that already has the penalty does not get it again.
+    trust = vt.TrustScore(score=0.4, rating="LOW", factors={"numerical": NOT_CONVERGED_PENALTY},
+                          warnings=["Solver did not converge to the specified tolerance."])
+    _add_viscous_notes(trust, [], [dynamic_stall.NOT_CONVERGED_NOTE])
+    assert trust.factors["numerical"] == NOT_CONVERGED_PENALTY
+    assert trust.score == 0.4
 
 
 @pytest.mark.parametrize("free", [False, True])

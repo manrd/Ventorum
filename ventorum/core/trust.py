@@ -301,6 +301,10 @@ RATING_SCORE_HIGH = 0.85
 RATING_SCORE_MODERATE = 0.65
 RATING_SCORE_LOW = 0.40
 
+#: Numerical penalty [-] of a solve that did not converge. The steady
+#: viscous coupling and the unsteady strip solve use the same value.
+NOT_CONVERGED_PENALTY = 0.55
+
 #: Error bands of the ratings [-, fraction]: HIGH below 2 %, MODERATE below
 #: 5 %, LOW below 15 %, UNRELIABLE at 15 % and above. The error is
 #: ``k * E`` of the calibrated error model (see :func:`predicted_error`).
@@ -3536,7 +3540,7 @@ def _evaluate_aerodynamic_trust_case(
     mesh_limit = is_llt and solver != "fourier" and (
         bool(notes and LLT_MESH_SWEEP_NOTE in notes) or llt_sweep_deg > LLT_MESH_SWEEP_DEG)
     if mesh_limit or not converged:
-        num_pen += 0.55
+        num_pen += NOT_CONVERGED_PENALTY
     if mesh_limit and LLT_MESH_SWEEP_NOTE not in warnings:
         warnings.append(LLT_MESH_SWEEP_NOTE)
     if not converged:

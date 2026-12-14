@@ -269,7 +269,22 @@ $$
 
 For $T_1=0$, use $X_0(d_n)$ directly. Newton iteration differentiates
 the update with respect to the trial angle and starts from the last
-accepted turns. Free-flight subiterations restore the stored turns,
+accepted turns. A backtracking line search accepts a step only if it
+decreases the squared residual. The iteration stops when the largest
+residual is below $10^{-12}$.
+
+The section tables are piecewise cubic, so the residual has continuous
+slopes but can have a local minimum near a sharp lift peak. There the
+line search can stop with a nonzero residual. In that case, restart
+Newton once. For each tabulated strip with a residual of at least half
+the largest residual, move the trial angle to its mirror image across
+the nearest table knot. Use the local derivative of the angle with
+respect to the strip turn for this move. Keep the restart result only
+if its largest residual is smaller. If the largest residual stays at
+or above $10^{-12}$, the result gives the warning "The strip Newton
+solve did not converge" with the peak residual. The trust score then
+gets the numerical penalty of a steady viscous coupling that did not
+converge, once per result. Free-flight subiterations restore the stored turns,
 attachment, delayed angle and rate history. The reported overshoot is
 the largest positive difference $C_{l,\mathrm{target}}-C_{l,s}$ across
 strips and steps. The stalled strip count uses the static slope at

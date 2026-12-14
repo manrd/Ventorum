@@ -1024,13 +1024,15 @@ def _solve_free_flight(
             dynamic_stall=dynamic_stall,
         )
 
+    # Add the note once. The GPU fallback can run the march again.
+    if polars is not None and stepper.initial_wake == "impulsive":
+        stepper.notes.append(
+            "The steady imbalance excludes the viscous strip correction. "
+            "Use initial_wake='steady' for a trim reference with the correction."
+        )
+
     def march() -> _FreeFlightResponse:
         """Restart the coupled history from t = 0 s on the current device."""
-        if polars is not None and stepper.initial_wake == "impulsive":
-            stepper.notes.append(
-                "The steady imbalance excludes the viscous strip correction. "
-                "Use initial_wake='steady' for a trim reference with the correction."
-            )
         return _run_free_flight_march(
             stepper,
             condition=condition,

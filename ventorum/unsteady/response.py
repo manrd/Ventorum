@@ -282,13 +282,52 @@ def _history_section_inputs(resp, lattice, condition):
     return dict(alpha_eff=alpha, airfoils=lattice.airfoils)
 
 
-def _add_viscous_notes(trust: TrustScore | None, trust_notes: list[str], notes: list[str]) -> None:
-    """Include the strip diagnostics in the history and the trust report."""
+def _add_viscous_notes(
+    trust: TrustScore | None, trust_notes: list[str], notes: list[str], base_totals: Any = None,
+) -> None:
+    """Include the strip diagnostics in the history and the trust report.
+
+    A strip solve that did not converge gets the numerical penalty of a
+    steady viscous coupling that did not converge. The penalty applies
+    once. ``base_totals`` gives the CL [-] and drag [-] of the error bands.
+    """
+    from ventorum.core.trust import (
+        NOT_CONVERGED_PENALTY,
+        RATING_SCORE_HIGH,
+        RATING_SCORE_LOW,
+        RATING_SCORE_MODERATE,
+        uncertainty_bands,
+    )
+    from ventorum.unsteady.dynamic_stall import NOT_CONVERGED_NOTE
+
     for note in notes:
         if note not in trust_notes:
             trust_notes.append(note)
         if trust is not None and note not in trust.warnings:
             trust.warnings.append(note)
+    if trust is None or not any(note.startswith(NOT_CONVERGED_NOTE) for note in notes):
+        return
+    # The steady rule adds the penalty once for a solve that did not converge.
+    applied = any("did not converge to the specified tolerance" in w for w in trust.warnings)
+    if applied:
+        return
+    trust.factors["numerical"] = trust.factors.get("numerical", 0.0) + NOT_CONVERGED_PENALTY
+    cap = max(0.0, 1.0 - min(1.0, sum(
+        value for name, value in trust.factors.items() if name != "error_model"
+    )))
+    trust.score = min(trust.score, cap)
+    if trust.score >= RATING_SCORE_HIGH:
+        trust.rating = "HIGH"
+    elif trust.score >= RATING_SCORE_MODERATE:
+        trust.rating = "MODERATE"
+    elif trust.score >= RATING_SCORE_LOW:
+        trust.rating = "LOW"
+    else:
+        trust.rating = "UNRELIABLE"
+    if base_totals is not None:
+        trust.uncertainty_CL, trust.uncertainty_CDi, trust.uncertainty_LD = uncertainty_bands(
+            float(base_totals.CL), float(base_totals.CDi),
+            getattr(base_totals, "CD_total", None), float(trust.score))
 
 
 def _pack_panel_fields(result, out):
@@ -885,7 +924,7 @@ def _build_time_response_result(
         base_totals=base.totals,
         lattice=lattice,
     )
-    _add_viscous_notes(trust, trust_notes, resp.viscous_notes)
+    _add_viscous_notes(trust, trust_notes, resp.viscous_notes, base.totals)
 
     wake_note = _initial_wake_note(resp.initial_wake, resp.n_initial_wake, resp.initial_wake_length)
     if wake_note not in trust_notes:
@@ -1712,7 +1751,7 @@ def indicial_response(
         base_totals=base.totals,
         lattice=lattice,
     )
-    _add_viscous_notes(trust, trust_notes, resp_pert.viscous_notes)
+    _add_viscous_notes(trust, trust_notes, resp_pert.viscous_notes, base.totals)
 
     notes: list[str] = [
         f"Indicial response kind='{kind}' per unit step (amplitude={amp_val:g}), "
