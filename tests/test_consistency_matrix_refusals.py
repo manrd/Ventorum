@@ -87,7 +87,13 @@ def test_fourier_refuses_outside_model(feature):
 @pytest.mark.parametrize("solver", ["linear", "nonlinear", "fourier", "panel3d"])
 @pytest.mark.parametrize("mode", UNSTEADY_MODES)
 def test_unsteady_refuses_non_vlm_method(solver, mode):
-    """The unsteady ring modes require the VLM solver setting."""
+    """The unsteady ring modes refuse the lifting-line and Fourier settings.
+
+    The 3D panel setting has its own time march, indicial response and
+    free flight, so only the harmonic mode refuses it.
+    """
+    if solver == "panel3d" and mode != "harmonic":
+        pytest.skip("The 3D panel setting runs this unsteady mode.")
     ac, cond, st = aircraft("C1", solver=solver), condition(), settings(solver)
     with pytest.raises(InputError, match="vlm"):
         if mode == "harmonic":

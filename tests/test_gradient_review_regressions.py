@@ -100,7 +100,8 @@ def test_auto_solver_resolves_neutral_control_join(end, n_panels, n_chord, monke
 @pytest.mark.parametrize("solver", ["vlm", "linear", "nonlinear"])
 def test_ground_body_wake_gradient_matches_production_replacement(solver):
     settings = vt.SolverSettings(solver_type=solver, n_panels=4, n_chord=2)
-    condition = vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0), h=2.0)
+    # The lifting lines need h_min/c >= 1 on the largest chord (2 m here).
+    condition = vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0), h=3.0)
     kwargs = dict(outputs=("CL", "Cm"), wrt=("alpha", "h"), method="reference")
     freestream = vt.gradients(_wing(), condition, settings, **kwargs)
     body = vt.gradients(_wing(), condition, replace(settings, wake_alignment="body"), **kwargs)
