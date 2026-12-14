@@ -606,7 +606,10 @@ The regression uses `make_rectangular_wing()` and the completed section
 in `tests/test_post_stall_polar.py`. With either section point, individual
 conditions and sweeps can fail past stall. Refinement can reveal
 isolated strips or steep turns. The start, sweep direction and numerical
-round-off can change which roots the solver finds.
+round-off can change which roots the solver finds. A round-off difference
+between platforms can decide whether a restart root passes, and the sweep
+then continues from that root, so the set of failed angles of one sweep
+can differ between machines.
 
 In the Weissinger sweep, the roots at 23 and 24 deg are on different
 branches. Both are restart roots, both pass the circulation check and
