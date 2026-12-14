@@ -540,11 +540,33 @@ The lattice uses the matrix from its vortex kernels. The panel method
 evaluates the original float64 influences in blocks of rows.
 
 For float32, `details["dispatch"]["refinement_residual"]` gives the
-largest relative residual of the checked columns. The moment-only option
-checks the rounded unit solutions of the inviscid panel solver. A value
-above $10^{-5}$ or a nonfinite value adds a trust warning without a score
-penalty. This check concerns the linear solve. It cannot bound the error
-in the loads or establish convergence of the strip iteration.
+largest relative residual $\|b-Ax\|/\|b\|$ of the checked columns, and
+`details["dispatch"]["refinement_floor"]` gives the floor of the method.
+Refinement with a float32 LU and float64 residuals converges when
+$\kappa(A)\,u_{32}$ is well below 1, where $\kappa(A)$ is the condition
+number of the system and $u_{32}\approx 6\times10^{-8}$ is the unit
+round-off of float32. Each step then reduces the error by a factor of
+about $\kappa(A)\,u_{32}$, until the residual reaches the float64
+round-off level of the stored solution (Carson and Higham, 2018). The
+floors are regression bounds with margin over the measured refined
+residuals:
+
+| Path | Measured refined residual | Floor | Margin |
+| --- | --- | --- | --- |
+| Vortex lattice and linear lifting line | about $4\times10^{-16}$ | $10^{-12}$ | above $10^{3}$ |
+| 3D panel coupling (strip and wake columns) | about $10^{-10}$ | $10^{-8}$ | 100 |
+| 3D panel, `"moment_only"` | about $7\times10^{-7}$ | $10^{-4}$ | above 100 |
+
+The moment-only option checks the unit solutions of the inviscid panel
+solver. That solver rounds the refined solution to float32, so the option
+keeps the float32 residual limit of the inviscid panel solve. A residual
+above the floor shows that refinement did not converge, for example
+because $\kappa(A)\,u_{32}$ is near 1. The result then gets a trust
+warning and the rating is at most MODERATE. A residual above $10^{-3}$, or
+a nonfinite residual, makes the rating UNRELIABLE. The factor
+`float32_refinement` of the trust score records the score change. This
+check concerns the linear solve. It cannot bound the error in the loads or
+establish convergence of the strip iteration.
 
 ## Thick-surface panel coupling
 

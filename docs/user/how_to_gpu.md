@@ -81,8 +81,10 @@ unavailable. The nonlinear lifting line reads its own section polars.
 Use `analyze(..., solver="nonlinear")` for that separate solver.
 
 Read `result.details["dispatch"]` for the device, precision and reason
-for the choice. For a float32 GPU solve, check `refinement_residual` in
-that record and the warnings in `result.totals.trust`. See
+for the choice. For a float32 GPU solve, check `refinement_residual` and
+`refinement_floor` in that record. A residual above the floor adds a
+warning to `result.totals.trust` and caps the rating at MODERATE, or at
+UNRELIABLE above 1e-3. See
 [V1 precision and refinement](../theory/viscous_alpha_correction.md#hardware).
 If the dense system needs more GPU memory than is available, the coupling
 raises `MemoryError`. Use a coarser mesh or call `gpu.set_device("cpu")`

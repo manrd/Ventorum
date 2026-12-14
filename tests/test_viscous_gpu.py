@@ -13,8 +13,9 @@ from ventorum.aero.polar_source_v2d import Ventorum2DPolarSource
 from ventorum.core.datatypes import (
     ControlSurface, FlightCondition, LiftingSurface, LinearAirfoil, SolverSettings, TabulatedAirfoil, WingSection,
 )
+from ventorum.core.trust import FLOAT32_RESIDUAL_WARNING
 from ventorum.panel3d import gpu as panel_gpu
-from ventorum.viscous.alpha_correction import solve_viscous
+from ventorum.viscous.alpha_correction import REFINEMENT_FLOOR_LATTICE, REFINEMENT_FLOOR_PANEL, solve_viscous
 
 
 def _case(model, flap=False):
@@ -76,7 +77,15 @@ def _compare(cpu, device, precision):
     assert a["factorization_count"] == b["factorization_count"]
     assert a["strip_flags"] == b["strip_flags"]
     if precision == "float32":
-        assert b["dispatch"]["refinement_residual"] <= 1e-5
+        if "panel_result" not in a:
+            floor = REFINEMENT_FLOOR_LATTICE
+        elif b.get("decambering") == "moment_only":
+            floor = FLOAT32_RESIDUAL_WARNING
+        else:
+            floor = REFINEMENT_FLOOR_PANEL
+        assert b["dispatch"]["refinement_floor"] == floor
+        assert b["dispatch"]["refinement_residual"] <= floor
+        assert "float32_refinement" not in device.totals.trust.factors
 
     def check(actual, reference):
         scale = np.max(np.abs(reference))
@@ -320,4 +329,50 @@ def test_refinement_note_on_strip_response(cuda, monkeypatch):
     monkeypatch.setattr(PanelSolver, "_float64_unit_residuals", missed)
     result = solve_viscous(*_case("panel3d"), model="panel3d")
     assert result.details["dispatch"]["refinement_residual"] == 2e-5
+    assert result.details["dispatch"]["refinement_floor"] == REFINEMENT_FLOOR_PANEL
     assert any("refinement" in note and "float32" in note for note in result.totals.trust.warnings)
+    # The case is LOW before the cap. A cap never raises a rating.
+    assert result.totals.trust.rating in ("LOW", "UNRELIABLE")
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("model", ["vlm", "llt"])
+def test_lattice_refinement_reaches_its_floor(cuda, model):
+    # Without the refinement steps the float32 LU residual is about 1e-7,
+    # far above the floor. This catches a skipped or broken refinement.
+    gpu.set_precision("float32")
+    result = solve_viscous(*_case(model), model=model)
+    dispatch = result.details["dispatch"]
+    assert dispatch["device"] == "gpu" and dispatch["precision"] == "float32"
+    assert dispatch["refinement_floor"] == REFINEMENT_FLOOR_LATTICE
+    assert dispatch["refinement_residual"] <= REFINEMENT_FLOOR_LATTICE
+    assert not any("refinement" in note for note in result.totals.trust.warnings)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("scale,rating", [(1.9, "UNRELIABLE"), (1.0 + 1e-3, "MODERATE")])
+def test_missed_lattice_refinement_caps_the_rating(cuda, monkeypatch, scale, rating):
+    import torch
+
+    gpu.set_precision("float32")
+    reference = solve_viscous(*_case("vlm"))
+    assert reference.totals.trust.rating == "HIGH"
+    solve = torch.linalg.lu_solve
+
+    def inexact(lu, pivots, b, **kwargs):
+        # Each solve with the float32 factors has a relative error of
+        # scale - 1, so two refinement steps cannot reach the floor.
+        x = solve(lu, pivots, b, **kwargs)
+        return x * scale if lu.is_cuda and lu.dtype == torch.float32 else x
+
+    monkeypatch.setattr(torch.linalg, "lu_solve", inexact)
+    result = solve_viscous(*_case("vlm"))
+    trust = result.totals.trust
+    residual = result.details["dispatch"]["refinement_residual"]
+    assert residual > REFINEMENT_FLOOR_LATTICE
+    assert (residual > 1e-3) == (rating == "UNRELIABLE")
+    assert trust.rating == rating
+    assert trust.score < reference.totals.trust.score
+    assert trust.factors["float32_refinement"] == pytest.approx(reference.totals.trust.score - trust.score)
+    assert any("refinement" in note and rating in note for note in trust.warnings)
+    assert any("refinement" in note for note in result.details["notes"])

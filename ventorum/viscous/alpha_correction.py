@@ -170,6 +170,9 @@ from ventorum.core.datatypes import (
 )
 from ventorum.core.errors import InputError
 from ventorum.core.trust import (
+    FLOAT32_RESIDUAL_WARNING,
+    REFINEMENT_RESIDUAL_UNRELIABLE,
+    cap_refinement_trust,
     evaluate_aerodynamic_trust,
     lattice_error_inputs,
     lattice_spanwise_stats,
@@ -1467,16 +1470,37 @@ def _device_response(lattice, solver, model, condition, ground, wd, ref_point, u
     return None, _cpu_dispatch(n, 1, reason, solver.name)
 
 
-def _record_refinement(result, residual):
-    """Report the largest relative defect [-] of the float32 solves."""
+#: Floors of the relative residual [-] after the float32 LU refinement with
+#: float64 residuals. They are regression bounds with margin over the
+#: measured refined residuals: about 4e-16 for the vortex lattice and the
+#: linear lifting line (margin above 1e3), and about 1e-10 for the strip and
+#: wake columns of the 3D panel coupling (margin 100). The moment-only option
+#: uses the unit solutions of the inviscid panel solver. That solver rounds
+#: the refined solution to float32, so the option keeps the float32 limit of
+#: the inviscid panel solve (:data:`ventorum.core.trust.FLOAT32_RESIDUAL_WARNING`).
+REFINEMENT_FLOOR_LATTICE = 1.0e-12
+REFINEMENT_FLOOR_PANEL = 1.0e-8
+
+
+def _record_refinement(result, residual, floor):
+    """Report the largest relative defect [-] of the float32 solves.
+
+    A defect above *floor* [-] gives a trust note and a rating cap (see
+    :func:`ventorum.core.trust.cap_refinement_trust`).
+    """
     if residual is None:
         return
     result.details["dispatch"]["refinement_residual"] = residual
-    if not np.isfinite(residual) or residual > 1e-5:
-        note = (f"The float32 LU refinement missed the relative residual limit of 1e-5 "
-                f"(largest residual {residual:.3g}). Check the result in float64.")
+    result.details["dispatch"]["refinement_floor"] = floor
+    if not np.isfinite(residual) or residual > floor:
+        worst = "MODERATE" if residual <= REFINEMENT_RESIDUAL_UNRELIABLE else "UNRELIABLE"
+        note = (f"The float32 LU refinement missed the relative residual limit of {floor:g} "
+                f"(largest residual {residual:.3g}). The rating is at most {worst}. "
+                "Check the result in float64.")
         result.details["notes"].append(note)
-        result.totals.trust.warnings.append(note)
+        totals = result.totals
+        totals.trust = cap_refinement_trust(totals.trust, residual, floor, totals.CL, totals.CDi, totals.CD_total)
+        totals.trust.warnings.append(note)
 
 
 def _not_converged_note(sol: dict, max_iter: int, tol: float) -> str:
@@ -2174,7 +2198,7 @@ def _solve_condition(
                 host = _kernel_backends_for(lattice.n_panels)
                 res.details["dispatch"]["loads_reason"] = response.loads_reason
                 res.details["dispatch"]["backends"].update(loads="cpu", induced=host["induced"], trefftz=host["trefftz"])
-            _record_refinement(res, response.refinement_residual)
+            _record_refinement(res, response.refinement_residual, REFINEMENT_FLOOR_LATTICE)
         if two_variable:
             res.details.update(
                 delta2=full(sol["delta2"]), cm_inviscid=full(sol["cm"]),
@@ -3309,6 +3333,8 @@ def _solve_panel_viscous(aircraft, conditions, settings, polars, max_iter, tol, 
         raise ValueError("Select a CPU panel backend. The GPU panel pipeline is unavailable.")
     if settings.panel_ground_solver == "krylov":
         raise ValueError("Viscous panel coupling needs one direct LU per configuration; Krylov is not supported.")
+    # The moment-only option keeps the float32 limit of the inviscid panel solve.
+    floor = FLOAT32_RESIDUAL_WARNING if moment_only else REFINEMENT_FLOOR_PANEL
     single = isinstance(conditions, FlightCondition)
     conds = [conditions] if single else list(conditions)
     if not conds:
@@ -3323,6 +3349,6 @@ def _solve_panel_viscous(aircraft, conditions, settings, polars, max_iter, tol, 
     results = [None] * len(conds)
     for i, result in zip(order, solved):
         for branch in result.details.get("branches", [result]):
-            _record_refinement(branch, branch.details["dispatch"].get("refinement_residual"))
+            _record_refinement(branch, branch.details["dispatch"].get("refinement_residual"), floor)
         results[i] = result
     return results[0] if single else results

@@ -850,3 +850,29 @@ def test_panel_solver_result_has_the_morino_note():
     from ventorum.core.trust import morino_kutta_note
 
     assert morino_kutta_note(float(residual)) in res.totals.trust.warnings
+
+
+@pytest.mark.parametrize("residual,rating,score", [
+    (1e-13, "HIGH", 0.9), (1e-12, "HIGH", 0.9), (2e-12, "MODERATE", 0.65), (1e-3, "MODERATE", 0.65),
+    (2e-3, "UNRELIABLE", 0.0), (float("nan"), "UNRELIABLE", 0.0),
+])
+def test_refinement_cap_of_float32_solves(residual, rating, score):
+    from ventorum.core.trust import cap_refinement_trust
+
+    trust = TrustScore(score=0.9, rating="HIGH", warnings=["w"])
+    capped = cap_refinement_trust(trust, residual, 1e-12, 0.5, 0.01, 0.02)
+    assert (capped.rating, capped.score) == (rating, score)
+    assert (capped is trust) == (rating == "HIGH")
+    if rating != "HIGH":
+        assert capped.factors["float32_refinement"] == pytest.approx(0.9 - score)
+        assert capped.uncertainty_CL > trust.uncertainty_CL
+    assert trust.rating == "HIGH" and trust.warnings == ["w"]
+
+
+def test_refinement_cap_never_raises_a_rating():
+    from ventorum.core.trust import cap_refinement_trust
+
+    low = TrustScore(score=0.5, rating="LOW")
+    assert cap_refinement_trust(low, 1e-6, 1e-12, 0.5, 0.01, None) is low
+    capped = cap_refinement_trust(low, 1.0, 1e-12, 0.5, 0.01, None)
+    assert (capped.rating, capped.score) == ("UNRELIABLE", 0.0)

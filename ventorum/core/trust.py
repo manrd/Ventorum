@@ -37,6 +37,7 @@ error bars in a report.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import math
 
@@ -2519,6 +2520,57 @@ def float32_residual_warnings(residuals: dict | None) -> list[str]:
         "Normal values are 1e-7 to 2e-5. Check the mesh for thin or nearly coincident panels; a float64 "
         "solve of the same case gives a reference."
     ]
+
+
+#: Relative residual [-] of a refined float32 GPU solve of the viscous
+#: coupling above which the result is UNRELIABLE. Between the floor of the
+#: method and this value, the rating is at most MODERATE. The value is a
+#: decision, not a calibration: at 1e-3 the solution can be wrong by about
+#: 0.1 % times the condition number of the system.
+REFINEMENT_RESIDUAL_UNRELIABLE = 1.0e-3
+
+
+def cap_refinement_trust(trust: TrustScore, residual: float, floor: float, CL: float, CDi: float,
+                         CD_total: float | None) -> TrustScore:
+    """Cap the trust of a result whose float32 LU refinement missed its floor.
+
+    A relative residual above *floor* gives at most MODERATE. A residual
+    above :data:`REFINEMENT_RESIDUAL_UNRELIABLE` or a nonfinite residual
+    gives UNRELIABLE. The score drops to the lower limit of the capped
+    band, as for the reverse-flow cap of the pressure Kutta condition.
+    The factor ``float32_refinement`` records the score change.
+
+    Parameters
+    ----------
+    trust : TrustScore
+        Trust of the result.
+    residual : float
+        Largest relative residual ``||b - A x|| / ||b||`` [-] after refinement.
+    floor : float
+        Floor of the relative residual of the method [-].
+    CL, CDi : float
+        Lift and induced-drag coefficients [-] of the uncertainty bands.
+    CD_total : float or None
+        Total drag coefficient [-], or None.
+
+    Returns
+    -------
+    TrustScore
+        The capped trust, or *trust* when the residual is at or below *floor*.
+    """
+    residual = float(residual)
+    if math.isfinite(residual) and residual <= floor:
+        return trust
+    unreliable = not math.isfinite(residual) or residual > REFINEMENT_RESIDUAL_UNRELIABLE
+    cap, limit = ("UNRELIABLE", 0.0) if unreliable else ("MODERATE", RATING_SCORE_MODERATE)
+    if TRUST_RATING_ORDER.index(trust.rating) <= TRUST_RATING_ORDER.index(cap):
+        return trust
+    score = min(trust.score, limit)
+    factors = {**trust.factors, "float32_refinement": trust.score - score}
+    unc_cl, unc_cdi, unc_ld = uncertainty_bands(CL, CDi, CD_total, score)
+    return dataclasses.replace(trust, score=score, rating=cap, factors=factors, uncertainty_CL=unc_cl,
+                               uncertainty_CDi=unc_cdi, uncertainty_LD=unc_ld,
+                               warnings=list(trust.warnings), recommendations=list(trust.recommendations))
 
 
 @functools.lru_cache(maxsize=512, typed=True)
