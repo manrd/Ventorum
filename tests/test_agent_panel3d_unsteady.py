@@ -29,12 +29,26 @@ def _mcp(tool, args):
 
 
 @pytest.mark.parametrize("tool", TOOLS)
-def test_panel_agent_and_mcp_match_python(tool):
+@pytest.mark.parametrize("kutta,backend", [
+    ("morino", "numpy"),
+    ("pressure", "numpy"),
+    pytest.param("pressure", "gpu", marks=pytest.mark.gpu),
+])
+def test_panel_agent_and_mcp_match_python(tool, kutta, backend, monkeypatch):
     """Use the same resolution, moving flap and gust through all three interfaces."""
-    args = {"wing": FLAPPED, "flight_condition": FC, "settings": SETTINGS, "resolution": 1.5}
+    if backend == "gpu":
+        from ventorum import gpu
+
+        if not gpu.available() or not gpu.warp_available():
+            pytest.skip("The panel march needs CUDA and Warp.")
+        monkeypatch.setattr(gpu, "_precision", "float64")
+    cfg = {**SETTINGS, "panel_backend": backend}
+    if kutta == "pressure":
+        cfg["panel_kutta"] = kutta
+    args = {"wing": FLAPPED, "flight_condition": FC, "settings": cfg, "resolution": 1.5}
     ac = build_aircraft_from_spec(wing=FLAPPED)
     fc = build_flight_condition_from_spec(FC)
-    settings = vt.SolverSettings(solver_type="panel3d", n_panels=4, n_chord=4, panel_backend="numpy")
+    settings = vt.SolverSettings(solver_type="panel3d", n_panels=4, n_chord=4, panel_backend=backend, panel_kutta=kutta)
     py = {"resolution": 1.5}
     if tool == "indicial_response":
         args.update(kind="control", control="flap", s_end=1.0)
@@ -55,8 +69,9 @@ def test_panel_agent_and_mcp_match_python(tool):
         if tool.startswith("free_flight"):
             args.update(BODY)
             py.update(mass=250.0, inertia=np.diag([50.0, 75.0, 100.0]))
-            case.update(dofs=[])
-            ref.update(dofs=())
+            dofs = ["z"] if kutta == "pressure" else []
+            case.update(dofs=dofs)
+            ref.update(dofs=tuple(dofs))
         if tool.endswith("_batch"):
             args.update(cases=[case], n_jobs=1)
             py.update(cases=[ref], n_jobs=1)
@@ -71,10 +86,24 @@ def test_panel_agent_and_mcp_match_python(tool):
         assert result["status"] == "success", result
         assert result["settings_used"]["solver_used"] == "panel3d"
         assert result["settings_used"]["n_chord_used"] == 6
+        assert result["settings_used"]["panel_kutta"] == kutta
         data = result["results"][0] if tool.endswith("_batch") else result
         assert data["solver_type"] == "panel3d"
-        assert data["device"] == "cpu"
+        if backend == "numpy":
+            assert data["device"] == "cpu"
+        else:
+            assert data["device"] == "gpu"
+        assert data["settings_used"]["panel_kutta"] == kutta
+        assert data["device"] == data["settings_used"]["device"] == expected.device
+        assert data["precision"] == data["settings_used"]["precision"] == expected.precision
         assert data["trust"] == tools.trust_payload(expected.trust)
+        assert data["trust_notes"] == expected.trust_notes
+        diagnostics = [note for note in data["trust_notes"] if "Pressure Kutta" in note]
+        histories = 2 if tool == "indicial_response" else 1
+        assert len(diagnostics) == (histories if kutta == "pressure" else 0)
+        for note in diagnostics:
+            assert "Maximum Newton iterations" in note and "Largest absolute edge pressure jump" in note
+            assert note in data["notes"] and note in data["trust"]["warnings"]
         for field in ("time", "CL", "CD", "CY", "Cl", "Cm", "Cn"):
             np.testing.assert_allclose(data[field], getattr(expected, field), rtol=1e-12, atol=1e-14)
         if tool != "indicial_response":
@@ -82,6 +111,23 @@ def test_panel_agent_and_mcp_match_python(tool):
             np.testing.assert_allclose(data["gust_velocity_m_s"], expected.gust_velocity, rtol=1e-12, atol=1e-14)
             for field in ("mu_body", "sigma_body", "cp", "mu_wake", "wake_corners"):
                 np.testing.assert_allclose(data[field], getattr(expected, field), rtol=1e-12, atol=1e-14)
+
+
+def test_pressure_nonconvergence_reaches_agent_and_mcp(monkeypatch):
+    """Keep the warning and the trust penalty when the pressure iteration fails."""
+    from ventorum.panel3d import kutta
+
+    monkeypatch.setattr(kutta, "MAX_ITERATIONS", 0)
+    cfg = {**SETTINGS, "panel_kutta": "pressure"}
+    args = dict(wing=WING, flight_condition=FC, settings=cfg, n_steps=2)
+    settings = vt.SolverSettings(solver_type="panel3d", panel_kutta="pressure", panel_backend="numpy",
+                                 n_panels=4, n_chord=4)
+    expected = vt.time_response(build_aircraft_from_spec(wing=WING), build_flight_condition_from_spec(FC),
+                                settings, n_steps=2)
+    assert any("Pressure Kutta did not converge" in note for note in expected.trust_notes)
+    for data in (call_tool("time_response", args), _mcp("time_response", args)):
+        assert data["trust_notes"] == expected.trust_notes
+        assert data["trust"] == tools.trust_payload(expected.trust)
 
 
 def test_only_time_march_schemas_add_panel_settings():
@@ -92,7 +138,7 @@ def test_only_time_march_schemas_add_panel_settings():
         assert ("panel3d" in settings["solver"]["enum"]) == (name in TOOLS)
         assert ("resolution" in props) == (name in TOOLS)
         if name in TOOLS:
-            assert settings["panel_kutta"]["enum"] == ["morino"]
+            assert settings["panel_kutta"]["enum"] == ["morino", "pressure"]
             assert props["resolution"]["exclusiveMinimum"] == 0
 
 
@@ -100,7 +146,9 @@ def test_only_time_march_schemas_add_panel_settings():
     {"resolution": False},
     {"resolution": 0.0},
     {"resolution": 1.0e9},
-    {"settings": {**SETTINGS, "panel_kutta": "pressure"}},
+    {"settings": {**SETTINGS, "panel_kutta": "unknown"}},
+    {"settings": {**SETTINGS, "panel_kutta": True}},
+    {"settings": {"solver": "vlm", "panel_kutta": "pressure"}},
     {"settings": {**SETTINGS, "fixed_control_points": True}},
     {"settings": {**SETTINGS, "panel_backend": "unavailable"}},
     {"settings": {"solver": "vlm", "panel_backend": "numpy"}},
@@ -139,12 +187,16 @@ def test_panel_extreme_step_is_a_budget_refusal(dt):
 
 
 @pytest.mark.parametrize("tool", TOOLS)
-def test_panel_budget_precedes_the_solve(monkeypatch, tool):
+@pytest.mark.parametrize("kutta", ["morino", "pressure"])
+def test_panel_budget_precedes_the_solve(monkeypatch, tool, kutta):
     """Count both indicial marches, every batch item and all coupling iterations."""
     args = {"wing": WING, "settings": SETTINGS, "flight_condition": FC, "resolution": 1.5}
     ac = build_aircraft_from_spec(wing=WING)
     fc = build_flight_condition_from_spec(FC)
     sett = vt.SolverSettings(solver_type="panel3d", n_panels=4, n_chord=4, panel_backend="numpy")
+    if kutta == "pressure":
+        args["settings"] = {**SETTINGS, "panel_kutta": kutta}
+        sett.panel_kutta = kutta
     if tool == "indicial_response":
         args.update(kind="alpha", s_end=1.0)
         limit = vt.indicial_response(ac, fc, sett, kind="alpha", s_end=1.0, resolution=1.5, estimate_only=True)

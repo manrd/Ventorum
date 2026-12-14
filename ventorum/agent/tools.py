@@ -4502,6 +4502,8 @@ def time_response(
         The panel method uses the length of the steady sheet.
     settings : dict or None
         Solver settings. Use ``"vlm"``, ``"auto"`` or ``"panel3d"``.
+        For panels, set ``panel_kutta`` to ``"morino"`` (default) or
+        ``"pressure"``. Check ``trust_notes`` for pressure Kutta convergence.
     detail_level : {'summary', 'standard', 'full'}
         Verbosity of the payload.
     resolution : float, optional
@@ -4615,6 +4617,8 @@ def time_response_batch(
         the GPU, where cases run one after another.
     settings : dict or None
         Shared solver settings. Use ``"vlm"``, ``"auto"`` or ``"panel3d"``.
+        For panels, set ``panel_kutta`` to ``"morino"`` (default) or
+        ``"pressure"``. Check ``trust_notes`` for pressure Kutta convergence.
     detail_level : {'summary', 'standard', 'full'}
         Verbosity of each per-case payload.
     resolution : float, optional
@@ -4756,6 +4760,8 @@ def indicial_response(
         Control surface name (required when ``kind='control'``).
     settings : dict or None
         Solver settings. Use ``"vlm"``, ``"auto"`` or ``"panel3d"``.
+        For panels, set ``panel_kutta`` to ``"morino"`` (default) or
+        ``"pressure"``. Check ``trust_notes`` for pressure Kutta convergence.
     detail_level : {'summary', 'standard', 'full'}
         Verbosity of the payload.
     resolution : float, optional
@@ -5126,6 +5132,8 @@ def free_flight(
         The panel method uses the length of the steady sheet.
     settings : dict or None
         Solver settings. Use ``"vlm"``, ``"auto"`` or ``"panel3d"``.
+        For panels, set ``panel_kutta`` to ``"morino"`` (default) or
+        ``"pressure"``. Check ``trust_notes`` for pressure Kutta convergence.
     detail_level : {'summary', 'standard', 'full'}
         Verbosity of the payload.
     resolution : float, optional
@@ -5279,6 +5287,8 @@ def free_flight_batch(
         the GPU, where cases run one after another.
     settings : dict or None
         Shared solver settings. Use ``"vlm"``, ``"auto"`` or ``"panel3d"``.
+        For panels, set ``panel_kutta`` to ``"morino"`` (default) or
+        ``"pressure"``. Check ``trust_notes`` for pressure Kutta convergence.
     detail_level : {'summary', 'standard', 'full'}
         Verbosity of each per-case payload.
     resolution : float, optional
@@ -5980,6 +5990,7 @@ def airfoil_polar(
     max_iter: int | None = None,
     chord_ref: float | None = None,
     moment_ref: list[float] | None = None,
+    base_drag: bool = False,
 ) -> dict[str, Any]:
     """Lift, drag and pitching moment polar of an airfoil section.
 
@@ -6024,6 +6035,10 @@ def airfoil_polar(
         normalized section. Default: the quarter-chord point on the chord
         line (with a flap, of the section before the deflection). Only
         with ``source="ventorum2d"``.
+    base_drag : bool, optional
+        Add the base pressure loss of a blunt trailing edge to ``Cd`` [-].
+        Transfer this force to ``moment_ref`` for ``Cm`` [-]. Default False.
+        Only with ``source="ventorum2d"``.
 
     Returns
     -------
@@ -6032,8 +6047,9 @@ def airfoil_polar(
         ``transition_positions``, ``converged``, ``source``, ``chord_ref``
         and ``moment_ref`` (the values used; null for XFOIL),
         ``options`` and ``warnings``.
-        Ventorum-2D uses one section chord for the wake. The transition
-        positions are fractions of the section chord before flap deflection.
+        Ventorum-2D reports ``options.base_drag`` and uses one section
+        chord for the wake. The transition positions are fractions of
+        the section chord before flap deflection.
     """
     from ventorum.aero.polar_cache import PolarCache
     from ventorum.aero.polar_source import XfoilPolarSource
@@ -6058,12 +6074,15 @@ def airfoil_polar(
         max_iter, "max_iter", props)
     chord_in = None if chord_ref is None else _prop_number(chord_ref, "chord_ref", props)
     moment_in = _parse_moment_ref(moment_ref, props)
+    base_drag = boolean(base_drag, "base_drag")
 
     n_solves = len(alphas)  # one flap and one height per call
     _check_airfoil_work(n_solves, iters, n_pan, source=src_name)
     shape = _parse_section(section).normalized()
 
     if src_name == "xfoil":
+        if base_drag:
+            raise ValidityError("base_drag applies to source='ventorum2d' only.")
         if h_val is not None:
             raise ValidityError("XFOIL has no ground effect (h_c). Use source='ventorum2d'.")
         if chord_in is not None or moment_in is not None:
@@ -6124,6 +6143,7 @@ def airfoil_polar(
                 height=h_val,
                 max_iter=iters,
                 tol=AIRFOIL_V2D_TOL,
+                base_drag=base_drag,
                 backend="numpy",
             )
         res_alpha = np.atleast_1d(np.asarray(res.alpha, dtype=float))
@@ -6150,6 +6170,7 @@ def airfoil_polar(
             "xtr_bottom": xtr_bottom_val,
             "max_iter": iters,
             "tol": AIRFOIL_V2D_TOL,
+            "base_drag": base_drag,
         }
         warns = _polar_solver_notes(res, res_alpha, res_conv)
 

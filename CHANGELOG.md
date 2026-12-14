@@ -83,6 +83,12 @@ a minor version can change a public interface.
 
 ### Added
 
+- The agent and MCP time-march tools accept the pressure Kutta condition for
+  the panel march, with its convergence diagnostics and trust; the airfoil
+  polar tool passes the `base_drag` option to Ventorum-2D (refused for
+  XFOIL). The docstrings of the time-domain functions describe the GPU panel
+  march, the device fallback and the lattice-only `polars` and
+  `dynamic_stall` inputs.
 - The unsteady 3D panel march accepts the pressure Kutta condition
   (`panel_kutta="pressure"`) on the CPU and the GPU: a Newton iteration per
   step drives the trailing-edge pressure jump of the unsteady Bernoulli
