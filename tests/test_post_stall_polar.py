@@ -15,7 +15,7 @@ from ventorum.aero.polars import CompletedPolar
 from ventorum.core.datatypes import (ControlSurface, FlightCondition, LiftingSurface, LinearAirfoil, SolverSettings,
                                      SpanwiseResult, TabulatedAirfoil, WingSection, _LiftLookup)
 from ventorum import LLTSettings
-from ventorum.core.trust import evaluate_aerodynamic_trust, polar_limits, polar_stats
+from ventorum.core.trust import NONCONVERGENCE_PENALTY, evaluate_aerodynamic_trust, polar_limits, polar_stats
 from ventorum.geometry.controls import deflected_airfoil
 from ventorum.viscous.alpha_correction import solve_viscous
 
@@ -285,11 +285,11 @@ _POINTS = ("weissinger", "quarter_chord")
 _ANGLES = (20, 23, 26, 30)
 
 
-def _lifting_line(point, angles, n=10, max_iter=50):
+def _lifting_line(point, angles, n=10, max_iter=50, relaxation=1.):
     settings = LLTSettings(n_panels=n, n_chord=4, spacing="cosine", section_point=point)
     conditions = [FlightCondition(V_inf=30., alpha=np.radians(angle)) for angle in angles]
     return solve_viscous(make_rectangular_wing(), conditions, settings, _complete(_section()),
-                         model="llt", tol=1e-10, max_iter=max_iter)
+                         model="llt", tol=1e-10, max_iter=max_iter, relaxation=relaxation)
 
 
 def _check_strip_lift(result, polar):
@@ -303,44 +303,172 @@ def _check_strip_lift(result, polar):
         assert data["recovery_runs"] == len(data["recovery_residual_histories"])
         assert data["recovery_residual_histories"][-1][-1] == result.residual_history[-1]
         assert any("post-stall restart" in w for w in result.totals.trust.warnings)
+        assert not any("Spanwise circulation oscillates" in w for w in result.totals.trust.warnings)
+        assert result.iterations == data["primary_iterations"] + sum(map(len, data["recovery_residual_histories"]))
+    _check_strip_equations(result, polar)
+
+
+def _check_strip_equations(result, polar):
+    """Check lift and angle closure even for a root rejected for its span load."""
+    data = result.details
     cl = 2 * data["gamma"] / (result.condition.V_inf * data["lattice"].chord)
     np.testing.assert_allclose(cl, polar.Cl(data["alpha_eff"]), rtol=0, atol=1e-10)
     np.testing.assert_allclose(data["alpha_eff"], data["alpha0_section"] + cl / data["lift_slope_section"]
                                + data["delta"], rtol=1e-12, atol=1e-14)
 
 
+def _check_failed_restart(result):
+    """An unresolved strip problem cannot supply loads or a branch verdict."""
+    assert not result.converged
+    data = result.details
+    assert not data["non_unique"] and "branches" not in data
+    assert data["recovery_runs"] == len(data["recovery_residual_histories"]) > 0
+    history = data.get("primary_residual_history", result.residual_history)
+    assert data["primary_iterations"] == len(history) - 1
+    assert history[-1] > 1e-10
+    if "primary_residual_history" in data:
+        assert result.residual_history[-1] < 1e-10
+        assert not data["outside_table_strips"].any()
+        _check_strip_equations(result, _complete(_section()))
+        assert any("Spanwise circulation oscillates" in w for w in result.totals.trust.warnings)
+        assert data["rejected_sawtooth"] > 0
+        assert any("diagnosis only" in note for note in data["notes"])
+    assert data["viscous_iterations"] == result.iterations
+    assert result.iterations == data["primary_iterations"] + sum(map(len, data["recovery_residual_histories"]))
+    assert result.totals.trust.factors["numerical"] >= NONCONVERGENCE_PENALTY
+    assert any("Do not use these loads" in note for note in data["notes"])
+    assert any(f"did not converge in {result.iterations} iterations" in note for note in data["notes"])
+
+
 @pytest.mark.parametrize("point", _POINTS)
-@pytest.mark.parametrize("angle", _ANGLES)
+@pytest.mark.parametrize("angle", (15, *_ANGLES))
 def test_lifting_line_past_stall_and_mesh_refinement(point, angle):
-    """Close the original strip equations and bound the CL spread on three cosine meshes."""
+    """Test closure or rejection on every mesh. Compare CL only for actual roots."""
     polar = _complete(_section())
     lift = []
+    # The circulation test can reject all roots. Exclude the diagnostic
+    # loads of failed solves from the mesh comparison.
+    unresolved = {
+        "weissinger": {10: (26, 30), 20: (20, 30), 40: (23, 26, 30)},
+        "quarter_chord": {10: (), 20: _ANGLES, 40: _ANGLES},
+    }
     for n in (10, 20, 40):
-        # Give the fine meshes room for a restart after a long first iteration.
+        # Each pass has the same limit.
         limit = 50 if n == 10 else 150
         result, = _lifting_line(point, [angle], n, limit)
-        _check_strip_lift(result, polar)
-        assert result.iterations <= limit
+        primary = result.details.get("primary_iterations", result.iterations)
+        assert primary <= limit and result.iterations - primary <= limit
         assert result.details["factorization_count"] == 1
+        if angle in unresolved[point][n] and not result.converged:
+            _check_failed_restart(result)
+            continue
+        _check_strip_lift(result, polar)
         lift.append(result.totals.CL)
         if n == 10 and (point, angle) == ("quarter_chord", 20):
             assert result.details["non_unique"]
             assert len(result.details["branches"]) >= 2
+        if n == 20 and (point, angle) == ("weissinger", 23):
+            # Earlier roots close the equations but fail the circulation check.
+            assert result.details["rejected_sawtooth"] > 0
+            assert result.details["recovery_runs"] > result.details["rejected_sawtooth"]
         for branch in result.details.get("branches", []):
             assert branch.converged
             assert branch.totals.trust.factors["post_stall_branch"] > 0
             assert any("Non-unique post-stall solution" in w for w in branch.totals.trust.warnings)
-    assert np.ptp(lift) < 0.08
+    if angle == 15:
+        assert len(lift) == 3
+    if len(lift) >= 2:
+        assert np.ptp(lift) < 0.08
 
 
 @pytest.mark.parametrize("point", _POINTS)
 def test_lifting_line_post_stall_sweep(point):
-    """Bound the CL change per degree from 15 to 30 deg, including restarts."""
+    """Check the branch notes, lift curvature and strip angles from 15 to 30 deg."""
     polar = _complete(_section())
     results = _lifting_line(point, range(15, 31), max_iter=150)
+    for angle, result in zip(range(15, 31), results, strict=True):
+        if not result.converged:
+            assert point == "weissinger" and angle in (23, 25, 26, 27, 28, 30)
+            _check_failed_restart(result)
+        else:
+            _check_strip_lift(result, polar)
+    assert any(r.converged and r.details.get("recovery_runs") for r in results)
+    for prev, cur in zip(results, results[1:]):
+        if not (prev.converged and cur.converged):
+            assert not cur.details["branch_change"]
+            continue
+        change = not np.array_equal(prev.details["post_stall_strips"], cur.details["post_stall_strips"])
+        assert cur.details["branch_change"] == change
+        assert any("branch change" in note for note in cur.details["notes"]) == change
+        if not change:
+            # A primary solve can already carry the oscillation warning.
+            # Check the span average even then, and each strip on clean pairs.
+            jump = np.degrees(cur.details["alpha_eff"] - prev.details["alpha_eff"])
+            assert np.average(abs(jump), weights=cur.details["lattice"].width) < 3.
+            if not any("Spanwise circulation oscillates" in w for r in (prev, cur) for w in r.totals.trust.warnings):
+                assert np.max(np.abs(jump)) < 3.
+    for left, mid, right in zip(results, results[1:], results[2:]):
+        if not (left.converged and mid.converged and right.converged):
+            continue
+        if not mid.details["branch_change"] and not right.details["branch_change"]:
+            assert abs(left.totals.CL - 2 * mid.totals.CL + right.totals.CL) < 0.04
+
+
+def test_lifting_line_restart_continues_the_last_recovered_branch():
+    """A repeated incidence needs only the new start. Follow each strip on this branch."""
+    polar = _complete(_section())
+    results = _lifting_line("quarter_chord", [20., 20., 20.01, 20.02])
     for result in results:
         _check_strip_lift(result, polar)
-    assert np.max(np.abs(np.diff([r.totals.CL for r in results]))) < 0.075
+        assert not result.details["branch_change"]
+    repeat = results[1]
+    assert repeat.details["recovery_runs"] == 1
+    assert repeat.iterations == repeat.details["primary_iterations"] + 1
+    np.testing.assert_array_equal(repeat.details["delta"], results[0].details["delta"])
+    angles = np.degrees([r.details["alpha_eff"] for r in results])
+    assert np.max(np.abs(np.diff(angles, axis=0))) < 0.1
+    steps = np.diff([r.totals.CL for r in results[1:]])
+    assert abs(steps[1] - steps[0]) < 0.01 * abs(steps[0])
+
+
+@pytest.mark.parametrize("point", _POINTS)
+def test_lifting_line_sweep_in_both_directions(point):
+    """Check the last converged neighbour separately on each side of zero."""
+    polar = _complete(_section())
+    angles = [0, 17, -17, 18, -18, 19, -19, 20, -20, 21, -21, 22, -22]
+    results = _lifting_line(point, angles, max_iter=60)
+    assert results[0].converged and not results[0].details["branch_change"]
+    for side in (results[1::2], results[2::2]):
+        previous = results[0]
+        for result in side:
+            if result.converged:
+                _check_strip_lift(result, polar)
+            else:
+                _check_failed_restart(result)
+            changed = not np.array_equal(previous.details["post_stall_strips"], result.details["post_stall_strips"])
+            assert result.details["branch_change"] == (previous.converged and result.converged and changed)
+            previous = result
+
+
+# Generated with the alpha_correction module from 06681c2, before the
+# restart. Run _lifting_line(point, [angle]) on the CPU and record the
+# four totals and the independent strip circulations [m^2/s] in order.
+@pytest.mark.parametrize("point,angle,totals,gamma", [
+    ("weissinger", 4, (0.35540324032945775, 0.005186062259795921, 0.012737451266748299, -0.12716887474984617),
+     [6.174352030837, 6.176991340641219, 6.1583449747478385, 6.094772896549224, 5.949492688666333,
+      5.665295316262655, 5.148815124829284, 4.263307654058331, 2.8791167778503413, 1.026009732418483]),
+    ("weissinger", 20, (1.07995792766192, 0.058764519716281015, 0.07131190940023693, -0.3325317200054135),
+     [18.103253494098205, 18.020689077240437, 17.277699097663827, 15.316270772551922, 15.147429545761486,
+      18.893744077704874, 18.792674625925592, 16.526563852650792, 11.399119908454482, 4.084368788922514]),
+    ("quarter_chord", 26, (0.9391372141562097, 0.05346061112431183, 0.1775018419358223, -0.34517572653559114),
+     [14.324093254662351, 14.28468293311398, 14.296187783909144, 14.30720053708039, 14.333655077121684,
+      14.391763358155025, 14.506056630522878, 15.358237253455384, 15.138762039692573, 6.390271830320282]),
+])
+def test_lifting_line_parent_bits(point, angle, totals, gamma):
+    result, = _lifting_line(point, [angle])
+    assert result.converged and not result.details.get("recovery_runs")
+    np.testing.assert_array_equal(result.details["gamma"][10:], gamma)
+    np.testing.assert_array_equal([getattr(result.totals, k) for k in ("CL", "CDi", "CDp", "Cm")], totals)
 
 
 @pytest.mark.parametrize("point", _POINTS)
@@ -372,18 +500,67 @@ def test_lifting_line_keeps_converged_roots(monkeypatch, point):
 
 @pytest.mark.parametrize("limit", [1, 12])
 def test_lifting_line_post_stall_iteration_limit(limit):
-    """Do not spend a second iteration budget or report a branch on failure."""
+    """Count both passes and do not report a branch on failure."""
     with pytest.warns(RuntimeWarning, match="did not converge"):
-        result, = _lifting_line("weissinger", [26], max_iter=limit)
-    assert not result.converged and result.iterations == limit
+        result, = _lifting_line("weissinger", [26], max_iter=limit, relaxation=0.1)
+    assert not result.converged and result.details["primary_iterations"] == limit
+    assert result.iterations == 2 * limit
+    assert result.totals.trust.factors["numerical"] >= NONCONVERGENCE_PENALTY
     assert not result.details["non_unique"] and "branches" not in result.details
     if limit == 12:
         assert result.details["recovery_runs"] == 1
         assert result.residual_history[-1] > 1e-10
+    with pytest.warns(RuntimeWarning, match="did not converge"):
+        direct, = _lifting_line("weissinger", [26], max_iter=limit)
+    _check_failed_restart(direct)
+    assert direct.iterations - direct.details["primary_iterations"] == limit
+
+
+@pytest.mark.parametrize("angle", [26, 30])
+def test_lifting_line_rejects_all_oscillating_roots(angle):
+    """Reject converged candidates when every root trips the circulation check."""
+    with pytest.warns(RuntimeWarning, match="did not converge"):
+        result, = _lifting_line("weissinger", [angle])
+    assert not result.converged
+    assert result.details["rejected_sawtooth"] >= 1
+    assert result.details["recovery_runs"] > 1
+    assert min(h[-1] for h in result.details["recovery_residual_histories"]) < 1e-10
+    assert any("saw-tooth" in s for s in result.details["notes"])
+    assert result.details["primary_residual_history"][-1] > 1e-10
+    assert result.residual_history[-1] < 1e-10
+    assert not result.details["outside_table_strips"].any()
+    cl = 2 * result.details["gamma"] / (result.condition.V_inf * result.details["lattice"].chord)
+    np.testing.assert_allclose(cl, _complete(_section()).Cl(result.details["alpha_eff"]), rtol=0, atol=1e-10)
+    assert result.totals.trust.factors["numerical"] >= NONCONVERGENCE_PENALTY
+    assert "branches" not in result.details
+
+
+def test_lifting_line_checks_circulation_without_lattice_statistics(monkeypatch):
+    """The trust check can use individual surface circulations instead of batch statistics."""
+    import ventorum.viscous.alpha_correction as coupling
+
+    monkeypatch.setattr(coupling, "lattice_spanwise_stats", lambda *_: None)
+    with pytest.warns(RuntimeWarning, match="did not converge"):
+        failed, = _lifting_line("weissinger", [26])
+    _check_failed_restart(failed)
+    assert failed.details["rejected_sawtooth"] > 0
+
+
+def test_stall_tags_fill_only_ambiguous_runs_on_one_surface():
+    """Single crossings reset a tag. Unambiguous strips and wing ends break runs."""
+    from ventorum.viscous.alpha_correction import _stall_tags
+
+    previous = np.array([0, 0, 0, 1, 0, 1, 0, 1, 0, 0], bool)
+    multiple = np.array([0, 1, 1, 1, 1, 0, 1, 1, 1, 0], bool)
+    single = np.array([1, 0, 0, 0, 0, 0, 0, 0, 0, 1], bool)
+    surfaces = np.array([0] * 9 + [1])
+    tags = _stall_tags(previous, multiple, single, surfaces)
+    np.testing.assert_array_equal(tags, [1, 1, 1, 1, 0, 0, 0, 1, 0, 1])
+    np.testing.assert_array_equal(previous, [0, 0, 0, 1, 0, 1, 0, 1, 0, 0])
 
 
 def test_trajectory_start_at_a_knot_and_on_a_negative_branch():
-    """A tangent at a knot counts. Prefer the crossing nearest the zero-lift angle."""
+    """A tangent at a knot counts. Reverse the order of the crossings at negative stall."""
     from ventorum.viscous.alpha_correction import _trajectory_start
 
     angles = np.array([-0.5, -0.25, 0.])
@@ -395,6 +572,30 @@ def test_trajectory_start_at_a_knot_and_on_a_negative_branch():
     start = _trajectory_start(tables, np.zeros(4), np.full(4, 4.), np.full(4, 0.1),
                               np.array([-0.5, -0.5, -0.5, 1.]), np.zeros(4))
     np.testing.assert_array_equal(start, [-0.125, 0., 0.1, 0.1])
+    stalled = _trajectory_start(tables, np.zeros(4), np.full(4, 4.), np.full(4, 0.1),
+                                np.array([-0.5, -0.5, -0.5, 1.]), np.zeros(4), np.ones(4, bool))
+    np.testing.assert_array_equal(stalled, [-0.125, -0.25, 0.1, 0.1])
+
+
+def test_trajectory_target_uses_the_cubic_and_updates_tags():
+    """Intersect the interpolated lift law at each new operating point."""
+    from ventorum.viscous.alpha_correction import _SectionTrajectory
+
+    polar = _complete(_section())
+    # With this response the inclined line crosses all three branches.
+    d = 1.
+    slope = 2 * np.pi
+    line = _SectionTrajectory(polar, False, 0., slope, d)
+    for angle in (13., 26., 5., 30.):
+        a = np.radians(angle)
+        c = polar.Cl(a)
+        turn = a - c / slope
+        roots = line.crossings(c + d * turn)
+        np.testing.assert_allclose(polar.Cl(roots) * (1 - d / slope) + d * roots, c + d * turn,
+                                   rtol=0, atol=1e-13)
+        assert np.min(abs(roots - a)) < 1e-13
+        if angle == 13.:
+            assert len(roots) == 3
 
 
 def test_negative_stall_restart_uses_the_circulation_curve():
@@ -402,7 +603,13 @@ def test_negative_stall_restart_uses_the_circulation_curve():
     p = _complete(_section())
     polar = TabulatedAirfoil(alpha=-p.alpha[::-1], Cl_data=-p.alpha[::-1] * 5.,
                              Cl_circulation_data=-p.Cl_data[::-1], Cd_data=p.Cd_data[::-1])
-    result = _solve(polar, "llt", -26.)
+    with pytest.warns(RuntimeWarning, match="did not converge"):
+        failed = _solve(polar, "llt", -26.)
+    assert not failed.converged and failed.details["strip_circulation_lift"].all()
+    assert failed.details["rejected_sawtooth"] > 0
+    cl = 2 * failed.details["gamma"] / (failed.condition.V_inf * failed.details["lattice"].chord)
+    np.testing.assert_allclose(cl, polar.Cl_circulation(failed.details["alpha_eff"]), rtol=0, atol=1e-10)
+    result = _solve(polar, "llt", -17.)
     assert result.converged and result.details["strip_circulation_lift"].all()
     assert result.details["recovery_runs"] >= 1
     cl = 2 * result.details["gamma"] / (result.condition.V_inf * result.details["lattice"].chord)
@@ -427,12 +634,18 @@ def test_off_keeps_the_fixed_table_and_the_wing_bits(model):
     assert inside.converged and "polar_completion" not in inside.totals.trust.factors
 
 
-@pytest.mark.parametrize("model", ["vlm", "llt"])
-def test_v1_past_stall_uses_final_span_and_absolute_lift(model):
+@pytest.mark.parametrize("model,angle", [("vlm", 26.), ("llt", 26.), ("llt", 17.)])
+def test_v1_past_stall_uses_final_span_and_absolute_lift(model, angle):
     raw = _section()
     p = _complete(raw)
-    result = _solve(p, model, 26.)
-    assert result.converged and not result.details["outside_table_strips"].any()
+    if model == "llt" and angle == 26.:
+        with pytest.warns(RuntimeWarning, match="did not converge"):
+            result = _solve(p, model, angle)
+        assert not result.converged and not result.details["outside_table_strips"].any()
+        assert result.details["rejected_sawtooth"] > 0
+    else:
+        result = _solve(p, model, angle)
+        assert result.converged and not result.details["outside_table_strips"].any()
     angles = result.details["alpha_eff"]
     flags = (angles > raw.alpha[-1]) | (angles < raw.alpha[0])
     assert flags.any() and not flags.all()
@@ -476,8 +689,8 @@ def test_trust_with_centres_only_and_zero_load():
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("model", ["vlm", "llt"])
-def test_gpu_completed_polar(monkeypatch, model):
+@pytest.mark.parametrize("model,angle", [("vlm", 26.), ("llt", 26.), ("llt", 17.)])
+def test_gpu_completed_polar(monkeypatch, model, angle):
     from ventorum.aero import vortex
 
     torch = pytest.importorskip("torch")
@@ -488,10 +701,14 @@ def test_gpu_completed_polar(monkeypatch, model):
     p = _complete(_section())
     try:
         vortex.set_kernel_backend("numpy")
-        cpu = _solve(p, model, 26.)
+        cpu = _solve(p, model, angle)
         vortex.set_kernel_backend("torch")
-        gpu = _solve(p, model, 26.)
-        assert cpu.converged and gpu.converged
+        gpu = _solve(p, model, angle)
+        if model == "llt" and angle == 26.:
+            assert not cpu.converged and not gpu.converged
+            assert cpu.details["rejected_sawtooth"] and gpu.details["rejected_sawtooth"]
+        else:
+            assert cpu.converged and gpu.converged
         assert gpu.totals.trust.factors["polar_completion"] == pytest.approx(
             cpu.totals.trust.factors["polar_completion"], rel=1e-12, abs=1e-14)
         for name in ("CL", "CDi", "CDp", "Cm"):

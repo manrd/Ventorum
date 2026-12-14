@@ -27,6 +27,7 @@ vortex forces. Both models keep the same system matrix.
 10. R. Mukherjee, A. Gopalarathnam and S. Kim, [AIAA Paper 2003-1097](https://ntrs.nasa.gov/citations/20040085758), 2003, Eq. 10 and the paragraph that follows it (the section angle and the single-variable rule).
 11. K. F. Stadlberger, [Modelling and Performance Aspects of Coanda Flap Systems](https://mediatum.ub.tum.de/?id=1307255), doctoral dissertation, Technical University of Munich, 2016, mediaTUM 1307255, Sec. 3.5.2 (finite-wing correction).
 12. E. O. Tuck, [Some accurate solutions of the lifting surface integral equation](https://doi.org/10.1017/S0334270000009097), *J. Austral. Math. Soc. Ser. B* 35, 1993, pp. 127-144, Secs. 1 and 5 (free-tip loading).
+13. F. Wu, A. Gopalarathnam and S. Kim, [Post-Stall Aerodynamic Modeling and Gain-Scheduled Control Design](https://ntrs.nasa.gov/citations/20050207439), AIAA 2005-6169, NASA NTRS 20050207439, pp. 2-3, Fig. 2 (trajectory residual and stall tags).
 
 ## Section plane of a strip
 
@@ -396,75 +397,127 @@ separate strip reads. The memo does not persist between viscous calls.
 
 Each condition assembles the system matrix of its lattice. When the matrix is the same as in the previous condition, its LU factors are used again; otherwise it is factorized. With the default free-stream wake the wake direction, and so the matrix, depends on the angle of attack: a sweep factorizes once per condition. With `wake_alignment="body"` out of ground effect the matrix does not change, and a sweep factorizes once. The result reports the real count (`details["factorization_count"]`, the number of factorizations of the whole call, and `details["factorized"]` per condition). Within one condition, the response matrix $D$, the iteration and the branch search use the same factors.
 
-A sweep runs from the angle nearest to zero upward and from there downward.
-Each condition starts from the corrections of its converged neighbour.
-For the lifting line, only the original iteration can supply the next
-start. A restart solves the failed condition but leaves the continuation
-state unchanged. This keeps the starting point of a later condition
-that already converges.
+A sweep first runs up from the smallest non-negative angle. It then
+runs down through the negative angles. The first non-negative result,
+if it converged, starts both directions. Each primary iteration uses
+the last converged primary correction in its direction. The lifting
+line also saves the last converged correction from either pass for
+the first restart. Thus a restart cannot change the start of a later
+primary solve.
 
 ## Lifting-line restart past stall
 
-When the lift slope falls below zero, the Jacobian can approach a
-singular matrix. The line search and the damped fixed-point step can
-both fail to lower the residual norm. This does not prove that the
-strip equations have no root. If a strip is post-stall and iterations
-remain, try a different set of initial angles.
+The line search can stop at a nonzero residual where the lift curve
+turns over. A failed lifting-line solve with a post-stall strip starts
+a second pass. It uses the single-variable form of scheme 2 in
+[Mukherjee and Gopalarathnam (2006, Fig. 3a,b and steps 5 to 11)](https://doi.org/10.2514/1.15149)
+and [Wu, Gopalarathnam and Kim (2005, pp. 2-3, Fig. 2a,b)](https://ntrs.nasa.gov/citations/20050207439).
 
-Use the inclined trajectory of [Mukherjee and Gopalarathnam (2006,
-scheme 2, Fig. 3)](https://doi.org/10.2514/1.15149) for one correction
-per strip. The following restart is a Ventorum adaptation. Let $c_j$
-be the current strip lift coefficient and $d_j$ the negative derivative
-of that lift with respect to a trial correction $h$ [rad]. Along the
-trajectory the lift is $c_j-d_j h$ and the lookup angle changes by
-$(1-d_j/a_j)h$ [rad]. At a polar knot $(\alpha,C_l)$, define
+Let $c_j$ be the current strip lift coefficient, $a_j$ its inviscid
+slope [1/rad] and $d_j=D_{jj}$ [1/rad]. If only correction $j$ changes
+by $h$ [rad], the lift becomes $c_j-d_j h$ and the lookup angle changes
+by $(1-d_j/a_j)h$ [rad]. This response is linear, so the diagonal of
+$D$ gives the trajectory without a numerical perturbation. At each
+restart step solve for the angle $\alpha_t$ [rad] where this line
+intersects the interpolated polar $P_j$.
 
 $$
-t_j = \alpha - \alpha_{0,j} - C_l/a_j,\qquad
-g_j = c_j - C_l - d_j(t_j-\delta_j).
+ (1-d_j/a_j)P_j(\alpha_t)+d_j(\alpha_t-\alpha_{0,j})
+ = c_j+d_j\delta_j .
 $$
 
-An intersection has $g_j=0$. Interpolate $t_j$ [rad] on each straight
-segment that brackets zero. Use the crossing closest in angle to the
-section zero-lift angle. Keep the current correction if there is no
-crossing or no table. These segments only set starting values.
+Use the same piecewise cubic and the same choice of circulation or
+pressure lift as the strip equation. Check the range of each cubic,
+including its interior extrema. Count a root at a shared knot once.
+Keep the ordinary lift residual on a strip if the law does not use
+PCHIP, the response is zero or the trajectory misses the table.
 
-1. Start with zero corrections. Use $d_j=\sum_k D_{jk}$ to estimate
-   each crossing for a common change of all corrections.
-2. Recompute the strip lifts at these estimates. Use $d_j=D_{jj}$ to
-   move each strip alone. Start Newton with these new corrections.
-3. If the line search fails, return to the estimates from step 1.
-   Compare the uncorrected section angle $\alpha_{0,j}+c_j(0)/a_j$
-   with the angle at the interior lift maximum. Keep the estimate
-   where the section angle is higher. At negative incidence, keep it
-   where the angle is below the angle at the interior lift minimum.
-   Start the other strips at zero correction. For each further start,
-   reset the corrections closest to the stall boundary to zero.
+1. A single intersection sets the strip tag. Mark it as stalled past
+   the angle of maximum lift or below the angle of minimum lift. Only
+   an interior extremum counts.
+2. For multiple intersections keep the previous tag. On each surface,
+   switch a run of attached strips to stalled if each has multiple
+   crossings and stalled strips bound the run on both sides. Include
+   the mirror strips when the solver uses symmetry.
+3. Count crossings from the zero-lift angle towards stall. This reverses
+   the order at negative stall. Use the first for an attached tag and
+   the third for a stalled tag. If only two exist, use the second for
+   a stalled tag. Carry the tags to the next step.
 
-Use the first start that satisfies the original tolerance on every
-strip. Newton uses the full response matrix, the original interpolated
-polar and its derivative. The lift law, factorization and load
-calculation stay the same. The usual search for other branches follows
-convergence. A local crossing alone cannot establish a second solution
-of the coupled system.
+Ventorum differentiates the selected target on its branch. With
+$m_t=P'_j(\alpha_t)$ [1/rad], the residual is $c_j-P_j(\alpha_t)$.
+Implicit differentiation of the intersection equation permits a row
+scaling by $1-m_t/a_j+m_t/d_j$. The scaled Jacobian is the ordinary
+strip Jacobian with $m_t$ in place of the slope at the current angle.
+Backtracking still tests the original strip residual. Both that
+residual and the unscaled trajectory residual must meet `tol`.
+The restart rejects a root with a held polar end value or a root
+that trips the circulation oscillation rule of the trust score.
+This rule uses the complete span load and excludes the steps at
+control edges. It can reject small ripples in a converged solution.
+It does not detect every irregular load.
 
-Each restart costs one step of the remaining `max_iter` budget.
-The residual can increase at a change of start. After a successful
-restart the history includes all attempts in order. If all attempts
-fail, return the original last iterate with its own history. The
-iteration count includes the attempts in both cases. When the solver
-tries a restart, `details["recovery_runs"]` gives the count and
-`details["recovery_residual_histories"]` gives each restart history.
+The first restart in a sweep uses the saved correction and tags.
+A primary root supplies its tags from its section angles. Further
+starts first estimate the effect of a common change of all corrections
+($d_j=\sum_k D_{jk}$). Update this estimate once with the coupled lifts.
+Also try the wing incidence inside the inviscid stall boundary. Order
+the strips by the angle past stall in the inviscid solution. Expand
+the stalled start from the largest excess angle, with the margin of
+the branch search. Alternate these starts with a contraction of the
+common estimate towards zero. The last starts use the full stalled,
+common, zero and individual strip estimates. Straight segments between
+polar knots only supply initial estimates. The first acceptable root
+wins. The usual branch search then runs separately.
 
-The rectangular-wing regression in `tests/test_post_stall_polar.py`
-uses the completed section polar, cosine spacing and both section
-points. At 20, 23, 26 and 30 deg it requires a strip residual below
-$10^{-10}$ and a spread in $C_L$ below 0.08 across 10, 20 and 40
-panels per semi-span. The 10-panel sweep from 15 to 30 deg limits
-each change in $C_L$ to 0.075 per 1 deg step. The individual 10-panel
-cases use 50 iterations at most. The finer meshes and sweep allow 150.
-These are regression limits for this polar. They give no accuracy
-estimate for a stalled wing.
+All restart attempts share a second `max_iter` budget. A new start
+costs one step. `iterations` and `details["viscous_iterations"]` count
+the primary steps, the starts and the accepted steps of every attempt.
+They exclude the separate branch search. After a restart, see
+`primary_iterations`, `recovery_runs`, `recovery_residual_histories` and
+`rejected_sawtooth` in `details`. On success the main history includes
+all attempts. On failure the history describes the returned state.
+If the solver found an oscillating root inside the table, it shows
+the first such root for diagnosis only. In this case
+`primary_residual_history` gives the primary history and the warning
+reports the last primary residual. Otherwise the solver shows the
+failed primary iterate. Both failures have `converged=False` and the
+non-convergence penalty. The attempts retain their own histories. No rejected root
+supplies a sweep start. A change in `post_stall_strips` between
+adjacent converged conditions sets `branch_change` on the later solve.
+This is a warning of a possible branch change. It cannot distinguish
+a change of root from the progress of stall.
+
+### Known limits on the rectangular wing
+
+The regression uses `make_rectangular_wing()` and the completed section
+in `tests/test_post_stall_polar.py`. The wing has aspect ratio 8. The
+speed is 30 m/s. The mesh uses cosine spacing. The strip tolerance
+is $10^{-10}$. Individual runs at 20, 23, 26 and 30 deg use the default
+limit of 50 steps per pass on the coarsest mesh and 150 on the others.
+The sweep uses 150 steps per pass from -30 to 30 deg in 1 deg steps.
+The table lists the angles where no usable root was found in these runs.
+The list can change with the start and numerical round-off.
+
+| Section point | Panels per semi-span | Individual failures [deg] | Sweep failures [deg] |
+|---|---:|---|---|
+| `weissinger` | 10 | 26, 30 | -18, 23, 25, 30 |
+| `quarter_chord` | 10 | none | 22 to 25 |
+| `weissinger` | 20 | 20, 30 | -25 to -24, -22, -20 to -18, -16, -14, 18 to 19, 21 to 22, 26 to 30 |
+| `quarter_chord` | 20 | 20, 23, 26, 30 | -19, -17, 21 to 25 |
+| `weissinger` | 40 | 23, 26, 30 | -29, -27 to -25, -23 to -18, -14, 19 to 21, 26 to 27, 29 to 30 |
+| `quarter_chord` | 40 | 20, 23, 26, 30 | -26 to -25, -23 to -17, 18 to 19, 21, 24 to 30 |
+| `weissinger` | 80 | 23, 26, 30 | -30 to -23, -20 to -18, -16, 17, 22 to 30 |
+| `quarter_chord` | 80 | 26, 30 | -30 to -23, -20 to -18, -16 to -14, 16, 19, 21 to 30 |
+
+For a separate sweep from 15 to 30 deg with 10 panels per semi-span
+and 150 steps per pass, the Weissinger failures were at 23, 25 to 28, 30 deg.
+The quarter-chord sweep converged at every angle. The tests check the
+second difference of lift and the changes in strip angles on the same
+branch. They also check that a restart can follow its own solution at
+close intervals. Compare the lift only on meshes that have a solution.
+A failed search does not prove that a solution is absent. A small
+residual does not establish physical accuracy.
 
 ## Post-stall branches and honesty
 
@@ -481,7 +534,12 @@ A tabulated polar gives its end values outside its table, so the slope there is 
 
 Only converged solutions form branches. When the main iteration does not converge, the result has `converged=False`, a warning and a note, no branch search and no branch verdict.
 
-**Policy when the coupling does not converge.** The coupling does not raise an error and does not fall back to the inviscid result. It returns the last iterate: the corrections $\boldsymbol{\delta}$ after the last accepted Newton or damped fixed-point step. Each accepted step lowers $\frac{1}{2}\|\mathbf{r}\|_2^2$, so the last iterate has the smallest residual norm of the iteration. The iteration stops after `max_iter` iterations, or earlier when no step lowers the residual. The result then has:
+**Policy when the coupling does not converge.** The coupling does not raise
+an error or fall back to the inviscid result. Except for the diagnostic
+lifting-line root above, it returns the last accepted iterate. Each
+accepted step lowers $\frac{1}{2}\|\mathbf{r}\|_2^2$. A pass stops at
+its iteration limit or when it cannot find a step that lowers the
+residual. The result has the following data.
 
 - `converged=False`, and the residual history in `details["viscous_residual_history"]`;
 - one `RuntimeWarning` and a note in `details["notes"]` that give the iteration count, the largest strip residual and the tolerance;

@@ -142,17 +142,35 @@ The factor is absent when no strip uses the completion. It can reduce
 trust even when Newton converges and all reads are inside the table.
 Check each solution branch separately.
 
-Past stall the section lift can fall as the angle increases. The
-iteration can stop before the strip lifts match. With `model="llt"`,
-the solver then uses the remaining iterations to try
-[new starting angles](../theory/viscous_alpha_correction.md#lifting-line-restart-past-stall).
-It keeps the first solution that meets `tol`. A restart does not set
-the start of the next condition in a sweep.
+Past stall the section lift can fall as the angle increases. If the
+lifting line (`model="llt"`) fails with a post-stall strip, it gets
+a second pass of up to `max_iter` steps. At every restart step the
+[strip trajectory and the polar](../theory/viscous_alpha_correction.md#lifting-line-restart-past-stall)
+set the target lift. Stall tags select the crossing. The solver tries
+the last converged sweep solution first, including a restart solution.
+Only primary solutions can start the next primary solve.
 
-Check `result.converged` at each angle. If the first attempt uses all
-of `max_iter`, no iterations remain for a restart. For example, the
-rectangular-wing sweep test allows `max_iter=150`. Check
-`result.details.get("recovery_runs", 0)` for the number of restarts.
+Check `result.converged` and the trust warnings at each angle. A
+restart must match the strip equations and pass the circulation
+oscillation check. If no restart qualifies, the solver can show an
+oscillating root for diagnosis. Otherwise it returns the failed primary
+iterate. In both cases `converged` is false. Do not use the loads, even
+if the last residual is small. A converged primary
+solution can still carry an oscillation warning. Inspect its strip
+angles before you use it. A change in the post-stall strip pattern
+between adjacent converged results sets `result.details["branch_change"]`.
+
+`result.iterations` counts both passes, including each change of
+start. It excludes the search for other branches. Check
+`result.details.get("recovery_runs", 0)` for the number of restart
+attempts. After a restart, `primary_iterations` gives the first
+pass count and `rejected_sawtooth` counts oscillating roots.
+
+For the rectangular wing with the completed polar, the default
+section point still fails at 26 and 30 deg on the 10-panel mesh.
+See the [mesh and sweep limits](../theory/viscous_alpha_correction.md#known-limits-on-the-rectangular-wing)
+before you use this model past stall.
+
 If `result.details["non_unique"]` is true, compare the lift and strip
 angles of each result in `result.details["branches"]`. Finding only
 one solution does not prove uniqueness. Repeat the solve with more
