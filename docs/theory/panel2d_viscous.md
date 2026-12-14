@@ -456,6 +456,39 @@ Convergence requires an unchanged structure. If the unclipped fraction
 of a converged row is outside $[-\epsilon_w,1+\epsilon_w]$, the solver
 adds a transition rule note to the reason and issues a warning.
 
+### Panel spacing at transition
+
+A converged Newton solution can still have too few stations to resolve
+a laminar separation bubble. A large drop in shape factor or a rapid
+change in edge speed can then affect drag. Mark Drela and Harold Youngren
+give two spacing checks in the [XFOIL 6.9 User Primer](https://web.mit.edu/drela/Public/web/xfoil/xfoil_doc.txt)
+under *Numerical accuracy*, *Panel density requirements*. For incompressible
+flow the kinematic shape factor $H_k$ equals $H$. For two successive
+stations in the direction of flow, the guidance is
+
+$$
+H_i-H_{i+1} \leq 1, \qquad
+\left| (U_e/V_\infty)_{i+1} - (U_e/V_\infty)_i \right| \leq 0.05.
+$$
+
+Ventorum starts with the interval that contains transition. A coarse
+mesh can place most of the change in this interval. It checks each
+surface separately up to the trailing edge, even if no station has
+negative skin friction. A short bubble can lie between stations.
+The check uses the final boundary-layer stations on the solve mesh.
+It excludes the wake, any omitted stagnation node and sides that stay
+laminar. It applies to free and forced transition.
+
+If either limit is exceeded, a `TransitionResolutionWarning` gives the
+largest change above each limit on each affected side and its $x/c$
+interval. This category lets callers collect spacing notes separately
+from convergence warnings and floating-point errors.
+The check leaves the solution and its convergence status unchanged.
+Increase the panel count or place more nodes around the reported
+intervals. Compare $C_d$, $C_l$ and both transition positions on
+successive meshes. A transition point can move when the mesh changes.
+Passing both checks alone does not establish mesh convergence.
+
 ## Newton step control
 
 These rules change the path, not the converged solution:

@@ -83,6 +83,11 @@ a minor version can change a public interface.
 
 ### Added
 
+- Ventorum-2D gives a `TransitionResolutionWarning` when the change of the
+  shape factor H or of the edge speed between stations near transition
+  exceeds the panel density guidance of the XFOIL user primer (Drela and
+  Youngren). It names the side and the x/c interval and recommends a mesh
+  check; results do not change.
 - The unsteady 3D panel march runs on the GPU for `time_response`,
   `time_response_batch`, `indicial_response`, `free_flight`,
   `free_flight_batch` and the agent tools, with the automatic device choice:

@@ -343,6 +343,8 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
         an angle that did not converge gives a UserWarning with its reason
         (one per angle of a sequence). The same input check applies once
         per sequence. A warning and each result reason report any smoothing.
+        A transition resolution warning identifies large changes in H or
+        edge speed for each affected angle of a sequence.
     """
     if backend != "torch":
         raise ValueError(f"backend '{backend}' is not supported; solve_viscous_batch runs on 'torch'.")
@@ -416,6 +418,7 @@ def solve_viscous_batch(cases, *, backend: str = "torch", device=None, dtype=Non
         vs._warn_low_re(p["rows"].values(), c.Re, "solve_viscous_batch")
         vs.warn_wake_sawtooth(p["rows"].values(), "solve_viscous_batch")
         vs.warn_transition_rule(p["rows"].values(), "solve_viscous_batch")
+        vs._warn_transition_resolution(p["rows"].values(), "solve_viscous_batch")
         for a in dict.fromkeys(float(parsed[i].alpha) for i in p["idx"]):
             r = p["rows"][a]
             if not r["converged"]:

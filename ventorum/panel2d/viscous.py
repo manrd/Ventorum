@@ -36,6 +36,9 @@ Newton iteration (see :mod:`ventorum.panel2d.vii`).
   not a solution), its residual and work counters are given. A singular
   linear system never raises an exception: the angle fails with a reason
   that names it.
+* A converged solution can still have large changes between stations at
+  transition. A warning gives the affected side and chord interval so the
+  user can check the drag on a finer mesh.
 * Fail fast: a Newton solve stops early by stagnation or divergence (see
   :func:`ventorum.panel2d.vii.newton_solve`); an angle has a work budget
   in Newton iterations over all its attempts (WORK_BUDGET); a failed
@@ -87,7 +90,7 @@ from ventorum.utils.parallel import _panel2d_lu, blas_single_thread
 __all__ = ["ViscousResult", "StopRules", "solve_viscous", "solve_viscous_flapped", "trace_wake_streamline", "prepare_case", "warm_state",
            "finish_angle", "restart_false_branches", "row_from_result", "sweep_order", "check_chord_ref", "resolve_body", "wake_length_note",
            "warn_long_wake", "wake_sawtooth_index", "wake_sawtooth_note", "warn_wake_sawtooth",
-           "transition_rule_note", "warn_transition_rule",
+           "transition_rule_note", "warn_transition_rule", "TransitionResolutionWarning",
            "WAKE_LENGTH_LIMIT", "WAKE_SAWTOOTH_LIMIT", "WAKE_SAWTOOTH_STATIONS", "WORK_BUDGET", "COLD_START_BUDGET", "STEP_BUDGET"]
 
 #: Largest accepted tolerance for the Newton residual and output changes [-].
@@ -153,6 +156,10 @@ COLD_SKIP_RESIDUAL = 1e-2
 REJECTION_RETRY_STARTS = 3
 REJECTION_RETRY_NOTE = ("sharp-edge retry: a candidate with an excessive wake source was rejected; the angle "
                         "was solved by a warm start from a cold start at a smaller angle")
+
+
+class TransitionResolutionWarning(Warning):
+    """A converged solution has a large station change at or after transition."""
 
 
 @dataclass(frozen=True)
@@ -973,6 +980,12 @@ def solve_viscous(
         Loads, distributions, convergence data and work counters per angle.
         The loads and distributions of an angle that did not converge are
         NaN.
+
+    Warns
+    -----
+    TransitionResolutionWarning
+        A transition resolution warning identifies large changes in H or
+        edge speed on the solve mesh. Check Cd on a finer mesh.
     """
     _check_viscous_inputs(ncrit=ncrit, xtr=xtr, tol=tol, max_iter=max_iter)
     cp.check_wake_inputs(n_wake, wake_length)
@@ -1060,6 +1073,7 @@ def solve_viscous(
                       UserWarning, stacklevel=2)
     warn_wake_sawtooth(rows, "solve_viscous")
     warn_transition_rule(rows, "solve_viscous")
+    _warn_transition_resolution(out.values(), "solve_viscous")
     # Only the internal mesh path adds details. Other results keep the default.
     extra = {} if mesh is None else {"details": rows[0]["details"] if is_scalar else [r["details"] for r in rows]}
     if is_scalar:
@@ -1233,6 +1247,40 @@ def warn_wake_sawtooth(rows, solver: str, stacklevel: int = 3):
         if r.get("converged") and "near-wake sawtooth" in r.get("reason", ""):
             warnings.warn(f"{solver}: alpha = {r['alpha']:g} deg: {wake_sawtooth_note(r)}.", UserWarning,
                           stacklevel=stacklevel)
+
+
+def _transition_resolution_note(setup, state, h, ue) -> str | None:
+    """Check station spacing at and after transition on each surface.
+
+    M. Drela and H. Youngren, XFOIL 6.9 User Primer, Numerical accuracy,
+    Panel density requirements. In incompressible flow Hk equals H [-].
+    Include the interval that contains transition. A coarse panel can
+    contain most of the drop. Use the station order of the final state
+    before any interpolation to the input nodes.
+    """
+    issues = []
+    for name, nodes, last in zip(("upper", "lower"), vii._sides(setup, state), state.itr):
+        g = nodes[last:]
+        if len(g) < 2:
+            continue
+        for label, changes, limit in (("H drop", -np.diff(h[g]), 1.0),
+                                      ("Ue/Vinf change", np.abs(np.diff(ue[g])), 0.05)):
+            i = np.argmax(changes)
+            if changes[i] > limit:
+                a, b = setup.sys.x_over_c[g[i:i + 2]]
+                issues.append(f"{name} side {label} {changes[i]:.4g} (limit {limit:g}) at x/c {a:.5g} to {b:.5g}")
+    if not issues:
+        return None
+    return ("transition resolution: " + ", ".join(issues)
+            + ". Cd can be sensitive to panel spacing. Refine these intervals and check Cd again.")
+
+
+def _warn_transition_resolution(rows, solver):
+    """Report only the final mesh and solution of each angle after any retries."""
+    for row in rows:
+        note = row.get("_transition_resolution")
+        if note:
+            warnings.warn(f"{solver}: alpha = {row['alpha']:g} deg: {note}", TransitionResolutionWarning, stacklevel=3)
 
 
 def transition_rule_note(fractions) -> str | None:
@@ -2127,6 +2175,7 @@ def row_from_result(setup, res, alpha) -> dict:
         "delta_star": o["delta_star"],
         "ue": o["ue"],
         "wake": {"x": o["wake_x"], "theta": o["wake_theta"], "H": o["wake_H"], "ue": o["wake_ue"]},
+        "_transition_resolution": _transition_resolution_note(setup, res.state, o["H"], o["ue"]),
     }
     for note in (wake_sawtooth_note(row), transition_rule_note(o["transition_fraction"])):
         if note is not None:
@@ -2547,6 +2596,7 @@ def solve_viscous_flapped(
                       UserWarning, stacklevel=2)
     warn_wake_sawtooth(rows, "solve_viscous_flapped")
     warn_transition_rule(rows, "solve_viscous_flapped")
+    _warn_transition_resolution(out.values(), "solve_viscous_flapped")
     if is_scalar:
         r = rows[0]
         return ViscousResult(**{k: r[k] for k in _FIELDS}, details=r.get("details", {}))
