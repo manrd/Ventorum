@@ -142,11 +142,67 @@ The factor is absent when no strip uses the completion. It can reduce
 trust even when Newton converges and all reads are inside the table.
 Check each solution branch separately.
 
-V1 solves past stall often do not converge, because the section lift
-falls with the angle. Such a result gets the non-convergence penalty
-in addition to the completion penalty. The stall rule uses the largest
-and smallest input Cl only, so a maximum at an input end counts as
-stall.
+Past stall the section lift can fall as the angle increases. If the
+lifting line (`model="llt"`) fails with a post-stall strip, it tries
+[two restart methods](../theory/viscous_alpha_correction.md#lifting-line-restart-past-stall)
+in order. Read `result.details["notes"]` to see which method found a root.
+
+1. With `trajectory starts`, the solver uses polar crossings nearest
+   the zero-lift angle to start Newton. It then solves the original
+   strip equations.
+2. If the first method fails, the solver uses `stall tags` to select
+   a target crossing at each Newton step. It first tries the last
+   converged sweep solution, including a restart solution.
+
+Only primary solutions can start the next primary solve. Each restart
+must match the strip equations and stay in the polar table. The solver
+rejects oscillating circulation, isolated stalled or attached strips,
+and sharp peaks or dips in strip angle. The
+[span checks](../theory/viscous_alpha_correction.md#acceptance-and-work-limit)
+use the local strip spacing and chord.
+
+If the adjacent sweep point converged, the solver checks the first
+usable restart by [Newton continuation](../theory/viscous_alpha_correction.md#continuation-at-a-restart)
+from that neighbour. If continuation finds a different root, the
+solver sets `result.details["branch_change"]`. It uses the continued
+root if it passes the same checks. Otherwise it keeps the restart.
+Read the notes to see which root the solver selected. A change in
+the post-stall strip pattern also sets this flag.
+
+Check `result.converged` and the trust warnings at each angle.
+If no restart qualifies,
+the solver shows the first oscillating root inside the table for
+diagnosis. If it found no such root, it returns the failed primary
+iterate. In both cases `converged` is false. Do not use the loads, even
+if the last residual is small. A converged primary solution can still
+carry an oscillation warning. Inspect its strip angles before you use it.
+
+Each of the three passes can use `max_iter` steps.
+`result.iterations` counts up to `3 * max_iter` steps, including each
+change of start. If the solver selects the continued root, it also
+counts up to 36 steps for continuation. It excludes other branch
+searches. In `result.details`, `primary_iterations` counts the first
+pass and `recovery_runs` counts restart attempts, including the
+increments of a selected continuation. See `rejected_sawtooth` and
+`rejected_spikes` for the rejection counts. If the solver checked
+continuation, `continuation_iterations` counts its accepted Newton
+steps. A reported `continuation_CL` can belong to a rejected root.
+
+On the rectangular wing with the completed polar, both section points
+can fail past stall. The result can change with the mesh and sweep.
+Two adjacent converged angles with the same stall pattern can be on
+different branches. A false `branch_change` does not guarantee continuity.
+See the [mesh and sweep limits](../theory/viscous_alpha_correction.md#known-limits-on-the-rectangular-wing)
+before you use this model past stall.
+
+If `result.details["non_unique"]` is true, compare the lift and strip
+angles of each result in `result.details["branches"]`. Finding only
+one solution does not prove uniqueness. Repeat the solve with more
+strips before you use the loads.
+
+A failed solve gets the non-convergence penalty in addition to any
+completion penalty. The stall rule uses the largest and smallest input
+Cl only, so a maximum at an input end counts as stall.
 
 The automatic flap shift keeps the completion labels at the shifted
 angles, so the penalty also applies on flapped strips.
