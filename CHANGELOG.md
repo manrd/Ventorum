@@ -245,6 +245,7 @@ a minor version can change a public interface.
 
 ### Changed
 
+- The VLM Trefftz operator uses one core radius per physical wake node, set by the shortest adjacent strip, so opposite trailing vortices of equal circulation cancel on unequal strips. Induced drag and span efficiency change on cosine spacing (the cosine span efficiency no longer drifts with refinement); meshes whose strips all have equal width keep their results. Eleven verification rows change by 1e-5 to 1e-4.
 - The viscous alpha correction of the lifting line now restarts a failed post-stall solve. It tries trajectory-line start values first, then the stalled-section tags of Wu, Gopalarathnam and Kim, and accepts only roots without saw-tooth circulation or isolated strip spikes. A short continuation from the neighbouring angle reports branch changes. Roots that converged before do not change.
 - The agent and MCP work estimate of the unsteady panel march counts the
   per-step work of the pressure Kutta condition (Newton iterations, singular

@@ -94,7 +94,7 @@ Elliptic wings (straight quarter-chord line). Helmbold: H. B. Helmbold, 'Der unv
 | 1 | 1.4539 | 1.4834 | -1.983 % | 2.0945 | 0.9990 |
 | 2 | 2.5024 | 2.6027 | -3.855 % | 3.1417 | 0.9973 |
 | 4 | 3.7317 | 3.8833 | -3.906 % | 4.1889 | 0.9972 |
-| 6 | 4.3894 | 4.5288 | -3.078 % | 4.7125 | 0.9978 |
+| 6 | 4.3894 | 4.5288 | -3.078 % | 4.7125 | 0.9977 |
 | 10 | 5.0529 | 5.1511 | -1.904 % | 5.2360 | 0.9986 |
 | 20 | 5.6398 | 5.6862 | -0.816 % | 5.7120 | 0.9993 |
 
@@ -141,8 +141,8 @@ Rectangular wing, aspect ratio 8, alpha = 0.5 deg; 10 / 20 / 40 / 80 / 160 panel
 
 | solver | spacing | CL_alpha | e | cond(A) |
 |---|---|---|---|---|
-| vlm | auto | 4.5846 / 4.5848 / 4.5845 / 4.5844 / 4.5844 | 0.9720 / 0.9722 / 0.9722 / 0.9722 / 0.9722 | 1.0e+04 |
-| vlm | cosine | 4.5839 / 4.5841 / 4.5838 / 4.5836 / 4.5836 | 0.9720 / 0.9718 / 0.9717 / 0.9716 / 0.9716 | 5.5e+03 |
+| vlm | auto | 4.5846 / 4.5848 / 4.5845 / 4.5844 / 4.5844 | 0.9720 / 0.9721 / 0.9722 / 0.9722 / 0.9722 | 1.0e+04 |
+| vlm | cosine | 4.5839 / 4.5841 / 4.5838 / 4.5836 / 4.5836 | 0.9723 / 0.9722 / 0.9722 / 0.9722 / 0.9722 | 5.5e+03 |
 | vlm | uniform | 4.7201 / 4.6549 / 4.6201 / 4.6024 / 4.5934 | 1.0207 / 0.9962 / 0.9841 / 0.9781 / 0.9752 | 9.2e+01 |
 | linear | auto | 4.5599 / 4.5596 / 4.5595 / 4.5594 / 4.5594 | 0.9742 / 0.9743 / 0.9743 / 0.9743 / 0.9743 | 1.1e+04 |
 | linear | cosine | 4.5593 / 4.5588 / 4.5587 / 4.5586 / 4.5586 | 0.9741 / 0.9739 / 0.9738 / 0.9738 / 0.9737 | 5.8e+03 |
@@ -180,15 +180,15 @@ Induced-drag ratio k_GE / k_free (k = CDi / CL^2) of planar elliptic wings paral
 | AR | h/b | VLM | image theory | difference |
 |---|---|---|---|---|
 | 10 | 0.5 | 0.90699 | 0.90649 | +0.055 % |
-| 10 | 0.3 | 0.81185 | 0.81136 | +0.060 % |
-| 10 | 0.2 | 0.70896 | 0.70946 | -0.070 % |
-| 10 | 0.1 | 0.50961 | 0.51580 | -1.199 % |
-| 10 | 0.05 | 0.32885 | 0.34353 | -4.274 % |
-| 6 | 0.5 | 0.90736 | 0.90649 | +0.096 % |
+| 10 | 0.3 | 0.81185 | 0.81136 | +0.061 % |
+| 10 | 0.2 | 0.70897 | 0.70946 | -0.069 % |
+| 10 | 0.1 | 0.50962 | 0.51580 | -1.197 % |
+| 10 | 0.05 | 0.32886 | 0.34353 | -4.271 % |
+| 6 | 0.5 | 0.90737 | 0.90649 | +0.096 % |
 | 6 | 0.3 | 0.81261 | 0.81136 | +0.154 % |
 | 6 | 0.2 | 0.71005 | 0.70946 | +0.083 % |
-| 6 | 0.1 | 0.51114 | 0.51580 | -0.902 % |
-| 6 | 0.05 | 0.33178 | 0.34353 | -3.420 % |
+| 6 | 0.1 | 0.51115 | 0.51580 | -0.901 % |
+| 6 | 0.05 | 0.33179 | 0.34353 | -3.417 % |
 
 Limits that verification cannot remove: the model is a thin, inviscid wing over a flat, rigid ground with a wake parallel to the ground. Thickness (suction under the wing), viscous effects and wake deformation are not modelled. Experimental validation is pending.
 
@@ -291,7 +291,7 @@ Zero-thickness extrapolation against the VLM:
 |---|---|---|---|
 | CL | -0.139 % | 1 % | pass |
 | Cm | -2.105 % | 3 % | pass |
-| CDi | +0.041 % | 3 % | pass |
+| CDi | +0.040 % | 3 % | pass |
 
 ## V14. 3D panel method: ground images
 
@@ -476,4 +476,4 @@ Rectangular AR 6 wing (8 panels per semi-span, 16 strips x 4 chordwise = 64 ring
 
 Tolerance: scaled complex difference |v_5 - v_40| / max(|v_40|, 1) below 5e-5, which bounds the discrete-to-continuous wake transition error between 5 and 40 chords when the 3D harmonic tail closes the wake.
 
-Run time: 112.2 s.
+Run time: 52.6 s.

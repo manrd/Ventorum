@@ -70,6 +70,35 @@ The two forms agree at the end points of the filament, where $D = \rho$. $D^2$ a
 
 The core of a horseshoe is a fixed fraction (`ventorum.geometry.lattice.CORE_RADIUS_FRACTION`) of the smaller panel dimension (strip width or chordwise panel length). The nearest control point of the same surface is half a panel dimension away, so at the control points this core changes the velocity very little; its task is to cap the velocity when a point comes close to a filament.
 
+## VLM wake nodes in the Trefftz plane
+
+J. Katz and A. Plotkin (2001, chapters 8 and 12) give the trailing
+vorticity from the change in circulation across the span. Let $s$ and
+$t$ be successive strips. The right end of $s$ and the left end of $t$
+give opposite contributions at their common node $j$. With one core
+radius $r_j$ [m], their sum at a point $\mathbf q$ [m] is
+
+$$
+\mathbf w_j =
+\frac{\Gamma_s-\Gamma_t}{2\pi}
+\frac{\hat{\mathbf d}\times(\mathbf q-\mathbf p_j)}
+     {|\mathbf q-\mathbf p_j|^2+r_j^2},
+\qquad
+r_j=f_c\min_{s\text{ at }j} w_s .
+$$
+
+Here $\mathbf p_j$ [m] is the projected node, $w_s$ [m] is the physical
+strip width and $f_c$ is `CORE_RADIUS_FRACTION`. Equal circulations
+[m$^2$/s] give zero velocity [m/s]. Different radii would leave two
+different denominators, even for equal circulation.
+
+The minimum is the Ventorum rule used in the
+[3D panel method](ventorum_3dp.md). It keeps the core within the
+resolution of the narrower strip. At a free tip the only adjacent
+strip sets the radius. For a target in another core group the same
+target term enters both denominators. The near-field horseshoes retain
+the panel core given above.
+
 ## Cross-surface core
 
 A trailing vortex of one surface can pass between the control points of another surface (for example a wing wake that meets a tail). Then the velocity at the nearest control point depends on where the filament falls between two control points, and the result is not grid convergent. Ventorum adds a core at the target point when the source and the target are on different surfaces:

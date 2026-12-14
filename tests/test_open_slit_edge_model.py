@@ -379,13 +379,14 @@ def test_two_gap_strips_share_the_hinge_of_the_join():
 
 
 # Use the local hinge of each edge and turn the normal at the control point.
+# The drag uses one Trefftz core per wake node.
 _PRESERVED = {
-    "resolved": [0.7391977561444562, 0.024605210778583866, -0.009732793631275948,
+    "resolved": [0.7391977561444562, 0.024605210479420946, -0.009732793631275948,
                  -0.28265544248807495, -2.453922253331014e-05],
     # The neutral edge between different hinges uses the fixed mean hinge.
-    "neutral": [0.7345661095396809, 0.0245498802534603, 2.188331416384971e-17,
+    "neutral": [0.7345661095396809, 0.02453008645203983, 2.188331416384971e-17,
                 -0.28113146696502317, 6.5687293928026e-19],
-    "single": [0.7347041722167201, 0.024548567682127063, -1.1980886429564627e-17,
+    "single": [0.7347041722167201, 0.024528772538872014, -1.1980886429564627e-17,
                -0.28115707599495565, 1.153019011419986e-18],
 }
 

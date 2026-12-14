@@ -1899,8 +1899,21 @@ class TorchReference:
         g_vort = torch.cat((sg, -sg), dim=0)
         groups = self.b["strip_groups"]
         src_group = torch.cat((groups, groups), dim=0)
-        rc = 0.01 * width
-        rc_vort = torch.cat((rc, rc), dim=0)
+        from ventorum.geometry.lattice import CORE_RADIUS_FRACTION
+
+        end_width = torch.cat((width, width))
+        node = self.b["wake_nodes"]
+        if node is not None:
+            # A symmetric pair of widths [m] can differ by round-off.
+            # Split the derivative at such a tie as in a central difference.
+            initial = torch.full_like(end_width, torch.inf)
+            minimum = initial.scatter_reduce(0, node, end_width.detach(), reduce="amin")[node]
+            tied = end_width <= minimum + 16 * torch.finfo(width.dtype).eps * width.max()
+            # Remove only the rounding offset. The derivative of each
+            # input stays one before the minimum distributes the weights.
+            roundoff = torch.where(tied, end_width.detach() - minimum, 0.0)
+            end_width = initial.scatter_reduce(0, node, end_width - roundoff, reduce="amin")[node]
+        rc_vort = CORE_RADIUS_FRACTION * end_width
         if normal_g is not None:
             def _refl(p: torch.Tensor) -> torch.Tensor:
                 hh = p @ normal_g - offset

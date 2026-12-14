@@ -22,6 +22,29 @@ Over the whole span of a symmetric wing, `half-cosine` is the cosine distributio
 
 A section where the planform has a kink or the airfoil changes gets priority for a strip edge. This applies to surfaces with 3 to 6 sections and at most a third as many breaks as panels (at least one break is always allowed). Move the nearest free edge only if both adjacent strips retain at least a quarter of their widths. Then apply the same rule to each control limit, also on surfaces with more sections. These limits are Ventorum settings. Without a chordwise control, the two strips next to a moved edge use the mean of their edges for the control station.
 
+### Trailing-edge nodes
+
+The VLM identifies the physical wake nodes before it projects the
+trailing edge onto the Trefftz plane. On one surface, use the relative
+node tolerance of the 3D panel method. The length scale is the largest
+coordinate range of the trailing edges. This includes the root of a
+mirrored wing. At a join the two grids can move independently. Ends
+on different surfaces in the same core group share a radius while
+each end lies within the other's strip core in three dimensions.
+This keeps the connection under small changes of incidence or position.
+The vortex positions stay on their respective edges. Wakes that only
+cross in projection keep separate nodes.
+
+Each end uses the [core of its node](vortex_kernels.md#vlm-wake-nodes-in-the-trefftz-plane).
+The shortest adjacent strip sets this core. The two signed terms then
+give the circulation jump of J. Katz and A. Plotkin (2001, chapters 8
+and 12). A ground image keeps the radius of its source and reverses
+the circulation. A symmetry fold reduces only the set of targets.
+The adjoint keeps the node connections fixed and differentiates the
+minimum width. At a tie to round-off it distributes the derivative
+equally among the shortest strips. A change of the shortest strip can
+give a kink. Check the mesh again if a perturbation opens a join.
+
 ### Twist axis at the symmetry plane
 
 Each section turns about its quarter chord. Let $\tau$ [rad] be the
