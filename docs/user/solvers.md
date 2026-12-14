@@ -88,6 +88,16 @@ The new polar is a fixed copy. It keeps the input points and gaps.
 It no longer requests extra angles from a live source. Read
 `extended.completed` and `extended.completion_model` in the order of
 `extended.alpha` [rad]. The input points have an empty model label.
+
+A live Ventorum-2D section polar can miss zero lift or have a failed
+interval. Then the outer strips can read held values. To retry the
+section once on a finer mesh, use
+`ventorum.viscous.polar_refinement.refine_polar_coverage(polar, n_panels=...)`.
+The function returns the finer polar only if it keeps every solved
+angle and improves the coverage. Otherwise it returns the input polar.
+The wing solver does not select this option automatically. The
+[acceptance rule](../theory/viscous_alpha_correction.md#optional-mesh-refinement-for-missing-section-data)
+gives the checks and the limits.
 `extended.completion_source` identifies the source and model settings.
 Past either 90 deg limit the lookup holds the last values.
 

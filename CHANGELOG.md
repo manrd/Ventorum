@@ -83,6 +83,11 @@ a minor version can change a public interface.
 
 ### Added
 
+- An optional helper in `ventorum.viscous.polar_refinement` retries an
+  incomplete live section polar once on a finer section mesh. It keeps every
+  solved angle, accepts only a whole table with better coverage toward zero
+  lift, and never selects a mesh from measured forces. Defaults do not
+  change.
 - The agent and MCP time-march tools accept the pressure Kutta condition for
   the panel march, with its convergence diagnostics and trust; the airfoil
   polar tool passes the `base_drag` option to Ventorum-2D (refused for

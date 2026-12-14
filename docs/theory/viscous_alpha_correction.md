@@ -622,6 +622,53 @@ alone give 0.30 times the larger of `gap_span` and `gap_lift`. There the
 value comes from an interpolation between two solved neighbours. A
 converged iteration can still have a coverage penalty.
 
+### Optional mesh refinement for missing section data
+
+If a section solve fails before its lift reaches zero, a finer section
+mesh can recover data for the outer strips. A held lift value changes
+the circulation. Thus the effect can appear in the Trefftz drag as well
+as in the integral of section drag. See [J. C. Sivells and R. H. Neely
+(1947), NACA Report 865](https://ntrs.nasa.gov/citations/19930091938)
+for the section loads and the profile drag integral.
+
+Supply a live polar from `Ventorum2DPolarSource`. Set `n_panels` to a
+larger section panel count. Use the retry for a polar that misses zero
+lift or when a strip reads inside a gap. Pass the result to the wing
+solver.
+
+```python
+from ventorum.viscous.polar_refinement import refine_polar_coverage
+
+polar = refine_polar_coverage(polar, n_panels=240)
+```
+
+The function checks the pressure lift and the circulation lift
+separately. For each lift coefficient it measures the distance from
+zero to the range of the solved values. If both ranges include zero
+and no interior gap exists, it returns the input without a solve.
+Otherwise it repeats the original angle requests on the finer mesh.
+It keeps the same Reynolds number, transition settings, flap and
+height. For a NACA designation, the retry generates the analytic shape
+at the finer count. For a coordinate section, the retry repanels the
+same points. The viscous
+section method follows [M. Drela and M. B. Giles
+(1987)](https://people.maths.ox.ac.uk/~gilesm/files/aiaa87b.pdf).
+
+The new polar must retain every solved angle. Neither lift range can
+lose coverage of zero. If a lift range misses zero, the new polar must
+add an angle on the side where the distance decreases. Otherwise it
+must recover a knot inside a gap. If the checks pass, all coefficients
+come from the finer mesh. Otherwise the function returns the original
+polar. Both polars keep their own source link and gap flags. To
+compare fixed grids without further source requests, use
+`dataclasses.replace(polar)`
+on each result before the wing solve.
+
+This is a coverage check only. A finer mesh can change the loads at
+angles that both meshes solve. It can also leave a hold or a gap.
+Compare the wing loads and the coverage fractions on both meshes.
+The wing solver does not select this option automatically.
+
 ## Hardware
 
 With [GPU execution](../user/how_to_gpu.md#viscous-coupling-v1), the
