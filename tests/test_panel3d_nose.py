@@ -431,7 +431,7 @@ def test_wide_root_gpu_post(kutta, precision, tol, ns, sweep):
     pytest.param("float64", None, id="float64-conditioned"),
     pytest.param("float64", 1e-12, marks=pytest.mark.xfail(
         strict=True, raises=AssertionError,
-        reason="Surface gradients amplify differences in the independent CPU and GPU unit doublets.",
+        reason="The unit system and the surface gradient amplify round-off in the doublet influences.",
     )),
 ])
 def test_wide_root_pressure_solve(precision, tol, ns, sweep):
@@ -445,8 +445,8 @@ def test_wide_root_pressure_solve(precision, tol, ns, sweep):
         # Measure the symmetric unit system with the wake in its edge columns.
         # Each dense solve has a round-off scale of n * eps / 2. Use twice
         # this scale times cond_2(A) as a regression bound for the two solves.
-        # This is not a rigorous bound for the surface gradients. On the
-        # 6-strip mesh the margin is about 4. Check it at the GPU gate.
+        # See test_panel3d_float64_parity.py for the separate perturbation
+        # bound on the doublets. It does not bound the surface gradients.
         cfg, = cpu._configs.values()
         cpu._config_strips(cfg)
         body, _ = cpu._body_system("sym")
