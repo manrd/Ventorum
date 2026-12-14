@@ -8,7 +8,10 @@ Use `SolverSettings(solver_type="panel3d")` for a closed surface. Choose
 `resolution` as in the [panel time response](how_to_time_response.md#use-the-3d-panel-method).
 It scales the chord mesh and the reciprocal time step together.
 Use the same mass, inertia tensor, state feedback, thrust, gust and
-`dofs` inputs. The panel march runs on the CPU in float64. Omit
+`dofs` inputs. The panel march uses the same device selection as
+`time_response`. On CUDA the solver saves the accepted wake and
+doublet history on the device. It restores them before each trial
+and discards the residual of a rejected trial. Omit
 `profile_drag` and `mach`. For trim, set `initial_wake="steady"` and use
 the steady imbalance from this solver with the same resolution and
 control commands. Its drag comes from surface pressures.

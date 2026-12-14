@@ -274,7 +274,10 @@ In Python the same choice is `SolverSettings(solver_type="panel3d")`.
 
 For a panel run, give the airfoil geometry in `shape`. The default is NACA
 0012. The panel method uses the Morino condition and a prescribed wake.
-It runs on the CPU in float64. A GPU request gives a CPU dispatch note.
+Set `settings.panel_backend` to `"gpu"` to request a CUDA march or
+`"auto"` to use the device setting and the panel cost model. Check
+`device` and `precision` on each result. The notes give the reason
+for a CPU fallback.
 Omit `profile_drag` and positive `mach`. The panel method accepts
 `settings.panel_backend`, `settings.panel_chord_spacing` (`"cosine"` or
 `"uniform"`), `settings.panel_kutta` (`"morino"`) and

@@ -53,8 +53,12 @@ def test_frozen_panel_flight(h, start):
     assert ac.surfaces[0].controls[0].deflection == 0
 
 
-def test_panel_tied_resolution_and_dispatch():
+def test_panel_tied_resolution_and_dispatch(monkeypatch):
     """Use the width-weighted mean of a taper. The caller keeps its settings."""
+    from ventorum import gpu
+
+    # Check the fallback even on a machine that can run the CUDA march.
+    monkeypatch.setattr(gpu, "available", lambda: False)
     ac = _wing(n_span=4, tip=0.6)
     cond = vt.FlightCondition(V_inf=20, alpha=0.03)
     settings = vt.SolverSettings(solver_type="panel3d", panel_backend="gpu")

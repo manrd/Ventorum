@@ -199,6 +199,8 @@ class _PanelStepper:
         Sealed controls on the mesh owned by the aircraft builder.
     """
 
+    _backends = ("numpy", "numba")
+
     def __init__(
         self,
         solver: PanelSolver,
@@ -213,8 +215,8 @@ class _PanelStepper:
         ground: GroundPlane | None = None,
         rig: _ControlRig | None = None,
     ) -> None:
-        if solver.backend == "gpu" or solver.kutta != "morino" or solver.n_wake != 1:
-            raise InputError("Use a CPU mesh with Morino Kutta and one starting panel per strip.")
+        if solver.backend not in self._backends or solver.kutta != "morino" or solver.n_wake != 1:
+            raise InputError("Use a compatible mesh with Morino Kutta and one starting panel per strip.")
         if condition.h is not None and ground is None:
             raise InputError("Supply the ground plane for a height or omit the height for free air.")
         if condition.p or condition.q or condition.r:
@@ -290,12 +292,22 @@ class _PanelStepper:
             raise InputError("Strip loads need panel strip indices.")
 
         self._dense_sources = self._field is not None or rig is not None
-        body, self._sources = self._system(solver.body_verts)
         self._plane = None
-        if ground is not None or rig is not None:
+        self._initialize_system()
+
+    def _initialize_system(self):
+        """Assemble the CPU source operator and the fixed body matrix."""
+        solver = self.solver
+        body, self._sources = self._system(solver.body_verts)
+        if self.ground is not None or self._rig is not None:
             self._body = body
-        if ground is None:
-            self._lu = solver._factorize(body.copy(order="F") if rig else np.asfortranarray(body))
+        if self.ground is None:
+            self._lu = solver._factorize(body.copy(order="F") if self._rig else np.asfortranarray(body))
+
+    @property
+    def n_rows(self):
+        """Number of shed wake rows, excluding the attached row [-]."""
+        return len(self._rows)
 
     @classmethod
     def from_aircraft(
@@ -315,7 +327,8 @@ class _PanelStepper:
         settings : SolverSettings
             Chord count, spacing and panel settings.
         backend : str
-            CPU kernel backend, "numpy" or "numba".
+            Kernel backend for this stepper. Use "numpy" or "numba" on
+            the CPU and "gpu" in the CUDA subclass.
         dt : float, optional
             Time step [s]. The default is the strip-width-weighted mean
             chord [m] divided by the chord count and mean speed [m/s].
@@ -337,8 +350,8 @@ class _PanelStepper:
         _PanelStepper
             Stepper at the start of the march.
         """
-        if backend not in ("numpy", "numba") or settings.panel_kutta != "morino":
-            raise InputError("The panel march needs CPU kernels and Morino Kutta.")
+        if backend not in cls._backends or settings.panel_kutta != "morino":
+            raise InputError("The panel march needs compatible kernels and Morino Kutta.")
         if prepared is None:
             prepared = _prepare_panel_mesh(
                 aircraft, condition, settings, longitudinal=longitudinal, ground=ground, moving_controls=moving_controls,
@@ -348,6 +361,8 @@ class _PanelStepper:
         solver = PanelSolver(
             prepared.mesh, backend=backend, S_ref=aircraft.S_ref, b_ref=aircraft.b_ref,
             c_ref=aircraft.c_ref, ref_point=aircraft.ref_point, wake_length=settings.panel_wake_length,
+            # Keep the original operator for the residual at either LU precision.
+            dtype="float64",
         )
         kwargs.setdefault("wake_alignment", settings.wake_alignment)
         march = cls(solver, condition, dt=dt, strip_area=prepared.strip_area, ground=ground, rig=prepared.rig, **kwargs)
@@ -770,6 +785,7 @@ class _PanelStepper:
         at_rest = (not np.any(gust) and not np.any(mid)
                    and not any((x, y, z, roll, pitch, yaw, x_dot, y_dot, z_dot, roll_dot, pitch_dot, yaw_dot)))
         centres = solver.centroids
+        material = grid = field = None
         if rig is not None:
             material, grid = rig.velocities(mesh, angles, controls_dot or {})
             at_rest = at_rest and angles == rig.trim and not np.any(material)
@@ -789,13 +805,21 @@ class _PanelStepper:
         if self._steady and self.step == 0 and (not at_rest or self._field is not None):
             self._start_steady(gust)
         moved = None
+        if rig is not None and mesh is not solver.mesh:
+            moved = _move_geometry(solver, mesh, full, geom)
+            self._te = mesh.nodes[mesh.wake_edges[:, 2:]]
+            rig.current = angles
+        return self._advance_sample(
+            rot, offset, shift, weights, gust, at_rest, plane, clearance, moved, material, grid, field,
+        )
+
+    def _advance_sample(self, rot, offset, shift, weights, gust, at_rest, plane, clearance, moved, material, grid, field):
+        """Apply the body motion and solve one sample on the CPU."""
+        solver, rig = self.solver, self._rig
         if rig is not None:
             self._grid_velocity = grid
-            if mesh is not solver.mesh:
-                moved = _move_geometry(solver, mesh, full, geom)
-                self._update_blocks(moved, solver.body_verts, self._body, self._sources)
-                self._te = mesh.nodes[mesh.wake_edges[:, 2:]]
-                rig.current = angles
+        if moved is not None:
+            self._update_blocks(moved, solver.body_verts, self._body, self._sources)
         self._set_ground(plane, moved)
         onset = np.einsum("i,ijk->jk", weights, solver._v_unit)
         if rig is not None:
