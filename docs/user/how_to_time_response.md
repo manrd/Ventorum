@@ -260,7 +260,7 @@ Know these limits before you use a result. The model can underestimate
 the nose-down moment peak in deep stall. Reattachment on the return
 stroke can occur late. The light-stall phase is not verified. On a
 finite wing the lift near a round tip can be too low. See the
-[model limits](../theory/unsteady_time_domain.md#leading-edge-vortex).
+{ref}`model limits <leading-edge-vortex-model>`.
 
 ## Ground effect
 

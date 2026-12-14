@@ -296,6 +296,7 @@ the CPU. The quarter-chord force calculation also uses host arrays.
 The Goman-Khrabrov model has no leading-edge vortex state, spanwise
 boundary-layer transport or ground correction to the lag constants.
 
+(leading-edge-vortex-model)=
 #### Leading-edge vortex
 
 The optional Sheng-Galbraith-Coton model adds a leading-edge vortex
