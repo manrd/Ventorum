@@ -545,6 +545,8 @@ class LatticeSolver(BaseSolver):
 
         The arguments are the same as for :meth:`resolve_n_chord`;
         *fingerprint* is the surfaces fingerprint if the caller computed it.
+        When the aircraft has bodies, the solver keeps a copy with this
+        lattice for :meth:`solve_lattice` and :meth:`solve_batch`.
         """
         n_chord = self.resolve_n_chord(aircraft, settings, condition, ground, ref_point,
                                        fingerprint=fingerprint)
@@ -559,6 +561,10 @@ class LatticeSolver(BaseSolver):
         ))
         # The memory limit can be lower now than when the lattice was cached.
         _check_dense_matrix_size(lattice.n_panels)
+        if aircraft.bodies:
+            from ventorum.bodies.lattice import bind_bodies
+
+            bind_bodies(lattice, aircraft)
         if ground is not None or condition.h is not None:
             # The ground clearance rule uses the base grid. A fitted hinge
             # row can make a chord panel longer than the gap allows.
@@ -684,6 +690,9 @@ class LatticeSolver(BaseSolver):
         """
         if not condition_is_checked(condition):
             check_flight_condition_values(condition)
+        model = lattice.geom_cache.get("body_model")
+        if model is not None and (ground is not None or condition.h is not None):
+            raise ValidityError("The lattice solvers support slender bodies only in free air.")
         if ground is None and condition.h is not None:
             ground = ground_plane_from_condition(lattice, condition, ref_point)
         if getattr(condition, "mach", None) is not None and condition.mach > 0.0:
@@ -705,6 +714,8 @@ class LatticeSolver(BaseSolver):
                     f"h_min/c = {LLT_GE_MIN_H_OVER_C} (here {hc:.3f}). Use solver='vlm'."
                 )
         notes: list[str] = list(lattice.join_warnings)
+        if model is not None:
+            notes.extend(model.warnings)
         # The mesh warnings (build_lattice issues them, and the lattice cache
         # again on a cached lattice) are notes of the trust score too.
         notes += [m for m in getattr(lattice, "mesh_warnings", ()) if m not in notes]
@@ -949,6 +960,8 @@ class LatticeSolver(BaseSolver):
             "ref_point": None if ref_point is None else np.asarray(ref_point, dtype=float),
             "dispatch": {**dispatch, "backends": dict(dispatch["backends"])},
         }
+        if "body_loads" in loads.extras:
+            res.details["body_loads"] = loads.extras["body_loads"]
         if margin is not None:
             res.details["section_feedback_margin"] = margin
         mesh = getattr(lattice, "mesh_warnings", ())
@@ -1330,6 +1343,10 @@ def assemble_system_matrix(
     aircraft = as_aircraft(aircraft)
     aircraft.compute_reference_values()
     canonical = resolve_solver_type(settings.solver_type)
+    if aircraft.bodies:
+        from ventorum.bodies import check_body_support
+
+        check_body_support(aircraft, canonical)
     if canonical == "panel3d":
         raise ValidityError(
             "The panel3d system matrix is not available through assemble_system_matrix. "
@@ -1341,9 +1358,16 @@ def assemble_system_matrix(
         lattice = VortexLatticeSolver().build(aircraft, settings, condition)
     else:
         lattice = build_lattice(aircraft, settings, collocation="llt")
+        if aircraft.bodies:
+            from ventorum.bodies.lattice import bind_bodies
+
+            bind_bodies(lattice, aircraft)
     ground = ground_plane_from_condition(lattice, condition, aircraft.moment_reference()) if condition.h is not None else None
     wd = wake_direction(condition, ground, getattr(settings, "wake_alignment", "freestream"))
     use_sym = getattr(settings, "use_symmetry", True)
+    if aircraft.bodies:
+        assemble = assemble_vlm if collocation == "vlm" else assemble_llt_linear
+        return assemble(lattice, condition, ground, use_sym, wd, aircraft.moment_reference())[0]
     if collocation == "vlm":
         A, _, _ = assemble_vlm(lattice, condition, ground, use_sym, wd)
     else:

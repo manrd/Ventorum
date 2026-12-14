@@ -1,0 +1,318 @@
+"""Check free-air body loads, carry-over and tail onset in the lattice solvers."""
+
+from dataclasses import fields, replace
+
+import numpy as np
+import pytest
+
+import ventorum as vt
+from ventorum import gpu
+from ventorum.bodies import SlenderBody, interference_factors, isolated_loads
+from ventorum.core.errors import InputError, ValidityError
+from ventorum.reference.analytic3d import prolate_spheroid_coefficients
+from ventorum.solvers.factory import make_solver
+
+METHODS = ("vlm", "linear", "nonlinear")
+COEFFICIENTS = ("CL", "CY", "Cl", "Cm", "Cn", "CDi")
+
+
+def _settings(method):
+    return vt.SolverSettings(solver_type=method, n_panels=10, n_chord=2 if method == "vlm" else 1,
+                             tolerance=1e-13, wake_alignment="body")
+
+
+def _body(radius=0.2, **changes):
+    sizes = [0, 2 * radius, 2 * radius, 0]
+    return SlenderBody(**(dict(x=[-4, -1, 6, 9], width=sizes, height=sizes) | changes))
+
+
+def _tail(vertical=False):
+    return vt.LiftingSurface(name="Aft", semi_span=2, position=np.array([4., 0., 0.]),
+                             is_symmetric=not vertical, dihedral=np.pi / 2 if vertical else 0,
+                             sections=[vt.WingSection(y_frac=y, chord=0.6) for y in (0, 1)])
+
+
+def _values(result):
+    return [getattr(result.totals, key) for key in COEFFICIENTS]
+
+
+def _batch(ac, st, conditions, **kwargs):
+    ac.compute_reference_values()
+    solver = make_solver(st.solver_type)
+    lattice = solver.build(ac, st, conditions[0])
+    return solver.solve_batch(lattice, conditions, st, ac.S_ref, ac.b_ref, ac.c_ref,
+                              ref_point=ac.moment_reference(), main_surface=ac.main_surface_index(), **kwargs)
+
+
+def _paths(ac, st):
+    conditions = [vt.FlightCondition(alpha=a) for a in np.radians([2., 4.])]
+    return [vt.analyze(ac, conditions[0], st),
+            *vt.analyze_sweep(ac, [2., 4.], settings=st),
+            *_batch(ac, st, conditions)]
+
+
+def _check_empty(method, device):
+    st = _settings(method)
+    legacy = vt.aircraft_from_json(vt.aircraft_to_json(vt.Aircraft(surfaces=[vt.LiftingSurface(), _tail()])))
+    explicit = vt.Aircraft(surfaces=[vt.LiftingSurface(), _tail()], bodies=[])
+    first = _paths(legacy, st)
+    # A solve on the same lifting surfaces must not change the cached clean lattice.
+    with_body = _paths(vt.Aircraft(surfaces=legacy.surfaces, bodies=[_body()]), st)
+    for case in with_body:
+        assert case.details["dispatch"]["device"] == "cpu"
+        if device == "gpu":
+            assert "bodies" in case.details["dispatch"]["reason"]
+        assert len(case.details["body_loads"]) == 1
+    for a, b in zip(first, _paths(explicit, st), strict=True):
+        assert a.details["dispatch"]["device"] == b.details["dispatch"]["device"] == device
+        assert "body_loads" not in a.details and "body_loads" not in b.details
+        assert a.totals == b.totals
+        assert np.array_equal(a.details["gamma"], b.details["gamma"])
+        for left, right in zip(a.spanwise, b.spanwise, strict=True):
+            for field in fields(left):
+                assert np.array_equal(getattr(left, field.name), getattr(right, field.name))
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_empty_bodies_cpu(method):
+    _check_empty(method, "cpu")
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+@pytest.mark.parametrize("method", METHODS)
+def test_empty_bodies_gpu_and_body_dispatch(method):
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    device, precision = gpu.get_device(), gpu._precision
+    try:
+        gpu.set_device("gpu")
+        gpu.set_precision("float64")
+        _check_empty(method, "gpu")
+    finally:
+        gpu.set_device(device)
+        gpu.set_precision(precision)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_loads_and_reference_point(method):
+    st = _settings(method)
+    fc = vt.FlightCondition(alpha=0.045, beta=0.03, q=0.07, r=0.04)
+    ref = np.array([1., 0., -0.2])
+    # Same labels. The first body has an elliptic base. The second is closed.
+    bodies = [SlenderBody([0, 5], [0, 0.7], [0, 0.4]), _body()]
+    ac = vt.Aircraft(bodies=bodies, S_ref=15, c_ref=1.25, b_ref=11, ref_point=ref)
+    clean = vt.analyze(replace(ac, bodies=[]), fc, st)
+    result = vt.analyze(ac, fc, st)
+    loads = result.details["body_loads"]
+    assert len(loads) == len(bodies)
+    for body, load in zip(bodies, loads, strict=True):
+        isolated = isolated_loads(body, fc, ac.S_ref, ac.b_ref, ac.c_ref, ref)
+        np.testing.assert_array_equal(load.force, isolated.force)
+        np.testing.assert_array_equal(load.moment, isolated.moment)
+    assert loads[0].CL > 0 and loads[0].CY < 0
+    for key in ("CL", "CY", "Cm", "Cn"):
+        delta = getattr(result.totals, key) - getattr(clean.totals, key)
+        assert delta == pytest.approx(sum(getattr(b, key) for b in loads), rel=1e-12, abs=1e-14)
+    for key, attr in (("force_total_body", "force"), ("moment_total_geometry_axes", "moment")):
+        expected = clean.details["loads"].extras[key] + sum(getattr(b, attr) for b in loads)
+        np.testing.assert_allclose(result.details["loads"].extras[key], expected, rtol=1e-12, atol=1e-14)
+    assert np.array_equal(result.details["gamma"], clean.details["gamma"])
+    assert result.totals.CDi == clean.totals.CDi
+    assert result.totals.CDp == clean.totals.CDp
+    assert result.totals.CD_total == clean.totals.CD_total
+    assert result.totals.e == pytest.approx(result.totals.CL**2 / (np.pi * result.totals.AR * result.totals.CDi))
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_munk_spheroid(method):
+    st = _settings(method)
+    a, r = 3., 0.4
+    body = SlenderBody([-a, 0, a], [0, 2*r, 0], [0, 2*r, 0], profile="spheroid")
+    fc = vt.FlightCondition(alpha=0.05, beta=0.03)
+    ac = vt.Aircraft(bodies=[body])
+    clean = vt.analyze(vt.Aircraft(), fc, st).totals
+    totals = vt.analyze(ac, fc, st).totals
+    axial, transverse, _ = prolate_spheroid_coefficients(a, r)
+    factor = transverse / (2 - transverse) - axial / (2 - axial)
+    slope = 2 * factor * (4 * np.pi * a * r**2 / 3) / ac.S_ref
+    assert totals.Cm - clean.Cm == pytest.approx(slope * fc.alpha / ac.c_ref, rel=1e-12, abs=1e-14)
+    assert totals.Cn - clean.Cn == pytest.approx(-slope * fc.beta / ac.b_ref, rel=1e-12, abs=1e-14)
+    assert totals.CL == clean.CL and totals.CY == clean.CY
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_tail_wash_and_limits(method):
+    st = _settings(method)
+    fc = vt.FlightCondition(alpha=0.06)
+    ac = vt.Aircraft(surfaces=[_tail(), vt.LiftingSurface()])
+    clean = vt.analyze(ac, fc, st)
+    ac.bodies = [_body()]
+    result = vt.analyze(ac, fc, st)
+    assert result.spanwise[0].local_lift.sum() > clean.spanwise[0].local_lift.sum()
+    assert result.spanwise[0].gamma.sum() > clean.spanwise[0].gamma.sum()
+    assert result.totals.CL > clean.totals.CL
+    np.testing.assert_allclose([result.totals.CY, result.totals.Cl, result.totals.Cn], 0, rtol=0, atol=1e-14)
+    ac.bodies = [_body(1e-10)]
+    tiny = vt.analyze(ac, fc, st)
+    np.testing.assert_allclose(_values(tiny), _values(clean), rtol=1e-12, atol=1e-14)
+    ac.bodies = [_body(position=[-1e5, 0, 0])]
+    far = vt.analyze(ac, fc, st)
+    np.testing.assert_allclose(far.details["gamma"], clean.details["gamma"], rtol=1e-12, atol=1e-14)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_fin_sidewash_and_sideslip_symmetry(method):
+    st = _settings(method)
+    ac = vt.Aircraft(surfaces=[vt.LiftingSurface(), _tail(vertical=True)])
+    fc = vt.FlightCondition(alpha=0.04, beta=0.025)
+    clean = vt.analyze(ac, fc, st)
+    ac.bodies = [_body(), SlenderBody([-3, 0], [0, 0.25], [0, 0.35])]
+    plus, zero, minus = _batch(ac, st, [fc, replace(fc, beta=0.), replace(fc, beta=-fc.beta)],
+                                continuation=False)
+    assert abs(plus.spanwise[1].gamma.sum()) > abs(clean.spanwise[1].gamma.sum())
+    for key in ("CY", "Cl", "Cn"):
+        assert abs(getattr(zero.totals, key)) < 1e-14
+        assert getattr(plus.totals, key) == pytest.approx(-getattr(minus.totals, key), rel=1e-12, abs=1e-14)
+    for key in ("CL", "Cm", "CDi"):
+        assert getattr(plus.totals, key) == pytest.approx(getattr(minus.totals, key), rel=1e-12, abs=1e-14)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_sweep_and_batch_match_single(method):
+    st = _settings(method)
+    body = _body(height=[0, 0.25, 0.25, 0], centerline_z=[0, 0, 0.02, 0.05],
+                 position=[0, 0.65, 0.35], pitch=0.01, roll=0.02)
+    ac = vt.Aircraft(surfaces=[vt.LiftingSurface(), _tail()], bodies=[body], ref_point=[1, 0, 0])
+    fc = vt.FlightCondition(alpha=0.04, q=0.08)
+    cases = [fc, replace(fc, alpha=0.07)]
+    singles = [vt.analyze(ac, c, st, use_symmetry=False) for c in cases]
+    sweep = make_solver(method).solve_sweep(ac, fc, st, np.array([c.alpha for c in cases]))
+    for results in (sweep, _batch(ac, st, cases)):
+        for actual, expected in zip(results, singles, strict=True):
+            assert actual.converged and not actual.symmetry_used
+            np.testing.assert_allclose(actual.details["gamma"], expected.details["gamma"], rtol=1e-12, atol=1e-14)
+            np.testing.assert_allclose(_values(actual), _values(expected), rtol=1e-12, atol=1e-14)
+            assert actual.details["body_loads"][0].Cm == expected.details["body_loads"][0].Cm
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("span, band", [(4., 0.06), (2., 0.10)])
+def test_carry_over(method, span, band):
+    # Semi-span [m], chord 2 m. Compare both wings on the same reference area.
+    # See the theory manual for the two bands and NACA Reports 962 and 1307.
+    st = vt.SolverSettings(solver_type=method, n_panels=20, n_chord=4 if method == "vlm" else 1)
+    fc = vt.FlightCondition(alpha=0.04)
+    ac = vt.Aircraft(surfaces=[vt.LiftingSurface(semi_span=span)])
+    clean = vt.analyze(ac, fc, st)
+    for tau in np.arange(1, 7) / 20:
+        r = span * tau
+        ac.bodies = [_body(r)]
+        result = vt.analyze(ac, fc, st)
+        assert result.totals.CL == clean.totals.CL
+        assert np.array_equal(result.details["gamma"], clean.details["gamma"])
+        joined = vt.Aircraft(surfaces=[vt.LiftingSurface(semi_span=span - r)], S_ref=ac.S_ref)
+        reference = sum(interference_factors(tau)) * vt.analyze(joined, fc, st).totals.CL
+        assert abs(result.totals.CL / reference - 1) < band
+
+
+def test_validity_and_trust():
+    ac = vt.Aircraft(bodies=[_body()])
+    st = _settings("vlm")
+    fc = vt.FlightCondition(alpha=0.04)
+    with pytest.raises(ValidityError, match="free air"):
+        vt.analyze(ac, replace(fc, h=6.), st)
+    with pytest.raises(ValidityError, match="free air"):
+        _batch(ac, st, [fc, fc], grounds=[None, vt.GroundPlane([0, 0, 1], -6.)])
+    ac.bodies[0].width[1] = -1
+    with pytest.raises(InputError, match="width"):
+        vt.analyze(ac, fc, st)
+    for label, body in [("fineness", SlenderBody([0, 1], [0, 1], [0, 1])), ("tau", _body(1.6))]:
+        ac.bodies = [body]
+        with pytest.warns(RuntimeWarning, match=label):
+            result = vt.analyze(ac, fc, st)
+        assert any(label in note for note in result.totals.trust.warnings)
+
+
+def test_no_body_gradients():
+    pytest.importorskip("torch")
+    ac = vt.Aircraft(bodies=[_body()])
+    for fn in (vt.gradients, vt.check_gradients, vt.gradient_vjp):
+        kwargs = {"seeds": {"CL": 1.}} if fn is vt.gradient_vjp else {"outputs": ("CL",)}
+        with pytest.raises(vt.GradientScopeError, match="bodies"):
+            fn(ac, vt.FlightCondition(alpha=0.05), _settings("vlm"), wrt=("alpha",), **kwargs)
+
+
+def test_elliptic_line_field():
+    from ventorum.bodies.lattice import _transverse_velocity
+
+    # Integrate the uniform line analytically on the two transverse axes.
+    length, a, b = 80., 0.3, 0.15
+    body = SlenderBody([-length, length], [2*a]*2, [2*b]*2)
+    fc = vt.FlightCondition(V_inf=31, alpha=0.04, beta=0.06)
+    d = np.array([0.35, 0.6, 1.3])
+    y = np.column_stack((np.zeros_like(d), d, np.zeros_like(d)))
+    z = y[:, [0, 2, 1]]
+    factor = fc.V_inf * length / (2 * d**2 * np.hypot(length, d))
+    up = _transverse_velocity(body, y, fc, None)
+    side = _transverse_velocity(body, z, fc, None)
+    np.testing.assert_allclose(up[:, 2], factor * (a+b) * a * fc.alpha, rtol=1e-12)
+    np.testing.assert_allclose(side[:, 1], -factor * (a+b) * b * fc.beta, rtol=1e-12)
+    assert np.all(up[:, 0] == 0)
+    assert np.all(_transverse_velocity(body, np.zeros((1, 3)), fc, None) == 0)
+
+
+def test_spheroid_source_and_doublet_field():
+    from scipy.integrate import quad
+
+    from ventorum.bodies.lattice import _transverse_velocity
+
+    body = SlenderBody([-3, 0, 3], [0, 1, 0], [0, 1, 0], profile="spheroid")
+    fc = vt.FlightCondition(alpha=0.06)
+    y = 0.8
+    actual = _transverse_velocity(body, np.array([[1., y, 0.]]), fc, None)[0]
+
+    def kernel(x):
+        return fc.V_inf / (4 * np.pi * ((1-x)**2 + y**2)**1.5)
+
+    side = quad(lambda x: kernel(x) * y * (-np.pi * x / 18), -3, 3)[0]
+    up = quad(lambda x: kernel(x) * fc.alpha * np.pi / 2 * (1-x**2/9), -3, 3)[0]
+    np.testing.assert_allclose(actual, [0, side, up], rtol=1e-12, atol=1e-14)
+
+
+def test_forward_surface_and_prebuilt_body_snapshot():
+    st = _settings("linear")
+    fc = vt.FlightCondition(alpha=0.06)
+    ac = vt.Aircraft(surfaces=[vt.LiftingSurface(), replace(_tail(), position=np.array([-2., 0., 0.]))])
+    clean = vt.analyze(ac, fc, st)
+    ac.bodies = [_body()]
+    solver = make_solver("linear")
+    lattice = solver.build(ac, st, fc)
+    expected = vt.analyze(ac, fc, st)
+    ac.bodies[0].height *= 2
+    ac.bodies[0].width *= 2
+    result = solver.solve_lattice(lattice, fc, st, ac.S_ref, ac.b_ref, ac.c_ref)
+    np.testing.assert_array_equal(clean.details["gamma"], result.details["gamma"])
+    assert result.totals.Cm == expected.totals.Cm != vt.analyze(ac, fc, st).totals.Cm
+
+
+def test_matrix_and_strip_onset():
+    from ventorum.aero.loads import strip_onset_speed
+    from ventorum.solvers.core import assemble_llt_linear
+
+    ac = vt.Aircraft(surfaces=[vt.LiftingSurface(), _tail()], bodies=[_body()], ref_point=[1.5, 0, 0])
+    st = _settings("linear")
+    fc = vt.FlightCondition(alpha=0.04, q=0.12)
+    result = vt.analyze(ac, fc, st)
+    lattice = result.details["lattice"]
+    rp = ac.moment_reference()
+    speed = strip_onset_speed(lattice, fc, rp)
+    for surface, span in zip(lattice.surfaces, result.spanwise, strict=True):
+        np.testing.assert_allclose(span.local_lift, fc.rho * speed[surface.strips] * span.gamma, rtol=1e-12)
+    expected, _, _ = assemble_llt_linear(lattice, fc, wake_dir=result.details["wake_dir"], ref_point=rp)
+    np.testing.assert_array_equal(vt.assemble_system_matrix(ac, fc, st), expected)
+    with pytest.raises(ValidityError, match="free air"):
+        assemble_llt_linear(lattice, replace(fc, h=8.))
+    for method in ("fourier", "panel3d"):
+        with pytest.raises(ValidityError, match="bodies"):
+            vt.assemble_system_matrix(ac, fc, vt.SolverSettings(solver_type=method))

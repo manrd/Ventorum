@@ -1196,7 +1196,10 @@ def compute_loads_batch(
     v_ind = v_all[0]
     Vd = V[:, None, None] * D[:, None, :]
     rated = [k for k in range(K) if has_rates(conditions[k])]
-    U_mid = Vd if not rated else _onset_at(conditions, rated, Vd, mid, rp)
+    model = lattice.geom_cache.get("body_model")
+    wash = model if model is not None and model.tail.any() else None
+    local = range(K) if wash is not None else rated
+    U_mid = Vd if not local else _onset_at(conditions, rated, Vd, mid, rp, wash, lattice.panel_strip)
     F_panel = rho[:, None, None] * G[:, :, None] * _cross(U_mid + v_ind, l_vec)
     M_geo = np.sum(_cross(mid - rp, F_panel), axis=1)
     if use_leg:
@@ -1210,7 +1213,7 @@ def compute_loads_batch(
         # velocity along the edge line, so no force. Free edge: the full
         # velocity (the side-edge force). The onset velocity includes the
         # body rates when a case has them.
-        U_leg = Vd if not rated else _onset_at(conditions, rated, Vd, leg_mid, rp)
+        U_leg = Vd if not local else _onset_at(conditions, rated, Vd, leg_mid, rp, wash, lattice.panel_strip)
         V_leg = U_leg + v_leg
         V_leg = V_leg - np.sum(V_leg * leg_normal, axis=-1)[:, :, None] * leg_normal
         F_leg = (rho[:, None, None] * (g_leg * leg_scale)[:, :, None]) * _cross(V_leg, leg_vec)
@@ -1231,7 +1234,7 @@ def compute_loads_batch(
     alpha_geom = np.empty((K, n_s))
     for k in range(K):
         alpha_geom[k] = np.arctan2(lattice.normal @ D[k], lattice.chord_dir @ D[k])
-    if rated:
+    if local:
         # Local onset of each strip: at the three-quarter chord for the
         # geometric angle, at the quarter chord for the profile drag and the
         # section moment (direction and dynamic pressure). The points are at
@@ -1240,9 +1243,9 @@ def compute_loads_batch(
         # control point instead, where its boundary condition applies. The
         # geometric angle here gives only the output alpha_i.
         p34 = lattice.qc_mid + 0.5 * chord[:, None] * lattice.chord_dir
-        U34 = _onset_at(conditions, rated, Vd, p34, rp)
-        U_qc = _onset_at(conditions, rated, Vd, lattice.qc_mid, rp)
-        for k in rated:
+        U34 = _onset_at(conditions, rated, Vd, p34, rp, wash)
+        U_qc = _onset_at(conditions, rated, Vd, lattice.qc_mid, rp, wash)
+        for k in local:
             alpha_geom[k] = np.arctan2(np.sum(lattice.normal * U34[k], axis=1),
                                        np.sum(lattice.chord_dir * U34[k], axis=1))
         # Section lift coefficient on the local dynamic pressure: 2 Gamma /
@@ -1253,7 +1256,7 @@ def compute_loads_batch(
         # lifting-line solve does with its local onset.
         Cl = Cl_ff.copy()
         speed_qc = np.linalg.norm(U_qc, axis=-1)
-        for k in rated:
+        for k in local:
             Cl[k] = 2.0 * strip_gamma[k] / (speed_qc[k] * chord)
     # Prandtl-Glauert factor beta = sqrt(1 - M^2) of each case (1 without a
     # Mach number, so the incompressible results do not change).
@@ -1301,7 +1304,7 @@ def compute_loads_batch(
 
     # Profile drag along the free stream (the local onset with body
     # rates), applied at the strip quarter chord.
-    if rated:
+    if local:
         speed = speed_qc
         D_loc = U_qc / speed[:, :, None]
         q_loc = 0.5 * rho[:, None] * speed * speed
@@ -1345,7 +1348,7 @@ def compute_loads_batch(
         sg = strip_gamma[k]
         rVk = float(rho[k]) * float(V[k])
         # Local lift rho |U_qc| Gamma [N/m]: the onset of the strip Cl.
-        lift_factor = rVk if k not in rated else float(rho[k]) * speed_qc[k]
+        lift_factor = rVk if k not in local else float(rho[k]) * speed_qc[k]
         out.append(loads_result(
             lattice, CL=CL, CDi=CDi, CDp=CDp, CD_total=CD_total if hp else None, e=e, AR=AR,
             Cl=-float(M[0]) / (qS * b_ref), Cm=float(M[1]) / (qS * c_ref), Cn=-float(M[2]) / (qS * b_ref),
@@ -1355,6 +1358,8 @@ def compute_loads_batch(
             force_total=F_total, moment_total=M,
             CY_farfield=float(CY_ff[k]), Cn_trefftz=float(Cn_tr[k]),
         ))
+        if model is not None:
+            model.add_loads(out[-1], conditions[k], S_ref, b_ref, c_ref, rp)
     return out
 
 
@@ -1364,15 +1369,23 @@ def _onset_at(
     Vd: np.ndarray,
     points: np.ndarray,
     rp: np.ndarray,
+    model=None,
+    strips: np.ndarray | None = None,
 ) -> np.ndarray:
     """Return the onset velocity [m/s] of K cases at *points* (m, 3), shape (K, m, 3).
 
     *Vd* (K, 1, 3) is the free-stream velocity of each case; the cases in
     *rated* (indices of the cases with body rates) add the rotation about *rp*.
+    With a body model, add the tail wash at the strip or panel points.
     """
     U = np.broadcast_to(Vd, (Vd.shape[0], points.shape[0], 3)).copy()
     for k in rated:
         U[k] += rotation_velocity(conditions[k], points, rp)
+    if model is not None:
+        # Each set of leg points has the same panel order as the bound vortices.
+        indices = slice(None) if strips is None else np.tile(strips, len(points) // len(strips))
+        for k, condition in enumerate(conditions):
+            U[k] += model.wash(points, indices, condition, rp)
     return U
 
 
@@ -1404,7 +1417,8 @@ def strip_onset_speed(
     """
     rp = np.zeros(3) if ref_point is None else np.asarray(ref_point, dtype=float)
     Vd = (float(condition.V_inf) * freestream_direction(condition.alpha, condition.beta)).reshape(1, 1, 3)
-    U = _onset_at([condition], [0] if has_rates(condition) else [], Vd, lattice.qc_mid, rp)
+    model = lattice.geom_cache.get("body_model")
+    U = _onset_at([condition], [0] if has_rates(condition) else [], Vd, lattice.qc_mid, rp, model)
     return np.linalg.norm(U[0], axis=-1)
 
 
