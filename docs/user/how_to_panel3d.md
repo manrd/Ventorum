@@ -18,7 +18,7 @@ The vortex-lattice method (VLM) models thin lifting surfaces with horseshoe vort
 
 ## Build a wing with section shapes
 
-A panel mesh requires cross-section coordinates. Define section shapes on `WingSection` objects using standard airfoil names (for example `"2412"`, `"0012"`) or coordinate arrays. If `shape` is omitted, the solver uses NACA 0012 and records a note in the trust score.
+A panel mesh requires cross-section coordinates. Define section shapes on `WingSection` objects using standard airfoil names (for example `"2412"`, `"0012"`) or coordinate arrays. If `shape` is omitted, the inviscid solver uses NACA 0012 and records a note in the trust score. The [strip boundary-layer option](#use-strip-boundary-layers) requires explicit shapes with sharp trailing edges.
 
 ```python
 import numpy as np
@@ -185,6 +185,97 @@ print(f"Estimated error of the given mesh: {cl.base_relative_error}")
 ```
 
 The study solves five meshes (three levels in each direction), so it costs about 30 base solves. `panel_estimate_mesh_error=True` in `SolverSettings` runs the same study inside `vt.analyze` and adds the estimate to the trust warnings. A Richardson value is given only when the levels converge monotonically; otherwise the value is None and the note of the direction gives the reason.
+
+## Use strip boundary layers
+
+Use `coupling="v2_strip_ibl"` to study how boundary-layer displacement
+changes the pressure on a thick wing. Start with a straight wing in
+attached flow. The default viscous coupling (`"v1"`) uses section
+polars. V2 solves the boundary layers on the panel sections, so pass
+`None` for the polars. Both options use `solve_viscous`.
+
+Supply a shape at every section. The V1 panel mesh automatically closes
+a trailing-edge gap. V2 checks the input coordinates **before** that
+step. It refuses a gap that Ventorum-2D classifies as blunt, even if a
+separate 2D solve can model the base. Use `closed_te=True` when you
+generate a NACA section. The name alone gives a finite gap.
+
+Use free air (`h=None`), incompressible flow (`mach=None`), zero body
+rates and `panel_kutta="morino"`. Each strip must have one skin row
+and one shedding edge. A control that splits a strip into several
+rows can prevent a solve.
+
+This example uses a coarse span mesh. The speed sets the chord Reynolds
+number for a chord of 1 m and a density of 1 kg/m³.
+
+```python
+from ventorum.airfoil import airfoil
+from ventorum.core.constants import MU_SL
+from ventorum.viscous.alpha_correction import solve_viscous
+
+sharp = airfoil("0012", closed_te=True)
+rectangular = LiftingSurface(
+    name="Wing",
+    semi_span=4.0,
+    sections=[WingSection(y_frac=y, chord=1.0, shape=sharp) for y in (0.0, 1.0)],
+)
+flow = FlightCondition(V_inf=1e6 * MU_SL, rho=1.0, alpha=np.radians(2.0))
+grid = SolverSettings(n_panels=3, n_chord=40, spacing="uniform")
+v2 = solve_viscous(
+    rectangular, flow, grid, None, model="panel3d",
+    coupling="v2_strip_ibl", ncrit=8.0, xtr=(1.0, 1.0),
+)
+print(v2.converged, v2.totals.trust.rating, v2.details["notes"])
+if v2.converged:
+    print(v2.details["x_transition"], v2.details["separated"])
+    print(v2.totals.CDi, v2.totals.CDp, v2.totals.CD_total)
+```
+
+`ncrit` sets the amplification threshold for free transition (default 9).
+`xtr` gives the upper and lower trip positions as fractions of chord.
+Use `1.0` on a side for free transition. For example, `xtr=(0.05, 0.10)`
+places the trips at 5 % and 10 % chord. Natural transition can occur
+before a trip. The trip model omits the drag of the roughness itself.
+
+* Check `converged` and `totals.trust` first. A failed wake join on even
+  one strip gives `UNRELIABLE` and a note. Exclude unconverged conditions.
+  The solver returns NaN for their profile and total drag. Use the last
+  panel field only for diagnosis.
+* Read `details["x_transition"]` and `details["separated"]` in strip
+  order, with upper then lower columns. Each entry of `details["strip_ibl"]`
+  gives the local skin friction `Cf`, wake data and solution status.
+  A negative friction coefficient at a station flags local reversal.
+  This flag alone cannot identify wing stall.
+* Check `te_speed_jump` in each strip entry. It gives the upper minus
+  lower downstream speed at the last panel centres divided by `V_inf`.
+  The layer uses a common speed at the edge. Both the centre difference
+  and the Morino pressure jump can remain nonzero. Check how each
+  changes on a finer mesh.
+  The entries `flux_error` and `momentum_error` give the signed
+  balance errors. The first compares the integrated wall and wake
+  sources to the defect at the wake cut, per unit width and divided
+  by $V_\infty c$. The second compares the outgoing and incoming
+  momentum defects at the join, divided by $V_\infty^2 c$ per unit
+  density and width. Both should be close to zero.
+* Use `details["cp"]` for the wing pressure and `spanwise` for its strip
+  loads. In a strip entry, `Cl` and `Cm` are the pressure lift and
+  quarter-chord moment of the strip. `totals.CD_total` adds
+  Trefftz induced drag (`CDi`) and the strip wake estimate (`CDp`).
+  `spanwise[0].Cd_profile` gives the first surface's strip estimates.
+  Do not add `details["CD_friction"]` or the near-field pressure drag
+  to this total.
+* Increase `n_chord` and `n_panels` separately. Compare transition,
+  pressure and loads at the same span fractions. The automatic inviscid
+  mesh estimate does not apply. Check tip strips individually. V2 omits
+  spanwise transport and crossflow transition. A converged result on a
+  swept wing can still have large errors. The panel trust score does
+  not bound the error in transition or profile drag. See the
+  [coupling equations and limits](../theory/viscous_coupling.md#strip-displacement-feedback).
+
+V2 runs on the CPU in float64. For a GPU request,
+`details["dispatch"]["reason"]` explains the CPU selection. Allow
+extra memory for a dense response matrix. Its row count and column
+count each equal the sum of the body and viscous wake panel counts.
 
 ## Choose the backend and device
 
