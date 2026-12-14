@@ -184,6 +184,103 @@ U(h) = U_\text{ref}\,\frac{\ln(h / z_0)}{\ln(z_\text{ref} / z_0)} \quad (h > z_0
 U(h) = 0 \quad (h \le z_0).
 ```
 
+### Viscous strip coupling
+
+With `polars`, solve the [V1 section equations](viscous_alpha_correction.md)
+inside each step. Use only the circulatory part of lift in this solve.
+For the known wake, let $A$ be the bound influence matrix [1/m] and $b$
+the uncorrected right-hand side [m/s]. A positive strip turn $\delta$
+[rad] reduces the incidence. The correction columns $B$ [m/s/rad]
+project the local onset derivative onto the panel normals. Thus
+
+$$
+\Gamma = A^{-1}b + G\delta,\qquad G=A^{-1}B,\qquad
+C_{l,j}=\frac{2\Gamma_{\mathrm{TE},j}}{U_j c_j}.
+$$
+
+Here $U_j$ [m/s] is the quarter-chord onset speed and $c_j$ [m] is
+the strip chord. The last ring strength [m²/s] equals the sum of
+the bound horseshoe strengths on that strip. Cache the response to
+the two in-plane onset components with the bound factorization.
+Rotate and scale those responses for the current onset. Use the
+corrected strengths for all forces, the time derivative of circulation
+and the next wake row. The steady initial wake uses the same residual
+with its wake influence added to $A$.
+
+With section slope $a$ [1/rad], zero-lift angle $\alpha_0$ [rad]
+and thin-airfoil zero-lift angle $\alpha_{0t}$ [rad], the lift equation is
+
+$$
+\alpha_v=\alpha_0+C_l/a+\delta_1+s_2\delta_2,\qquad
+R_l=C_l-C_{l,\mathrm{target}}(\alpha_v)+a(\alpha_0-\alpha_{0t})=0.
+$$
+
+Use the second mode $x/c-1/2$ only with at least two chordwise panels
+and moment data on all strips. The coefficient $s_2$ is the discrete
+section lift response to that mode divided by the response to a uniform
+turn. Match the equivalent section moment $m_0+m_l C_l+m_2\delta_2$
+to the polar moment with the V1 flap offset. This follows Mukherjee
+and Gopalarathnam (2006) with the section correction of Stadlberger
+(2016, section 3.5.2). Otherwise set $\delta_2=0$ and add the available
+moment difference as a quarter-chord couple. The polar drag acts
+along the local onset. Both drag and moment use the current static
+polar at $\alpha_v$. The pressure lag below remains a diagnostic.
+
+#### Goman-Khrabrov separation state
+
+Without lag, the target is the static polar. For dynamic separation,
+Goman and Khrabrov (1994) use the attached chord fraction $X$ [-].
+With time constants $T_1,T_2$ [s] the equation is
+
+$$
+T_1\dot X+X=X_0(\alpha_v-T_2\dot\alpha),\qquad
+T_i=\mathrm{tau}_i\,c/(2U).
+$$
+
+The default NACA 0015 ramp values are $T_1=0.52c/U$ and $T_2=4.5c/U$.
+Use the kinematic onset angle at the three-quarter chord for the rate
+[rad/s]. Use a backward difference on the first interval and a
+second-order backward difference thereafter. This keeps the rate
+independent of the trial circulation. Start at static equilibrium.
+
+Let $L=a_p(\alpha-\alpha_{0p})$ denote the linear fit of the section
+polar. Use circulation lift where the polar supplies it. Invert the
+static Kirchhoff law of Leishman and Beddoes (1989) on its physical
+branch. At zero linear lift take $X_0=1$.
+
+$$
+F(X)=\frac{(1+\sqrt X)^2}{4},\qquad
+X_0=\left(2\sqrt{\operatorname{clip}(C_{l,s}/L,1/4,1)}-1\right)^2,
+$$
+$$
+C_{l,\mathrm{target}}=C_{l,s}+L[F(X)-F(X_0)].
+$$
+
+The difference form retains the static polar even when the inversion
+clips. It adds no second attached-flow wake lag or apparent mass.
+For $r=\Delta t/T_1$, $w=1-\exp(-r)$ and delayed angle $d$, integrate
+the exponential kernel with four-point Gauss-Legendre quadrature in
+its cumulative weight. Interpolate $d$ between the two step endpoints.
+
+$$
+X_n=(1-w)X_{n-1}+w\int_0^1 X_0\left(d_{n-1}+
+\left[1+\frac{\log(1-u w)}{r}\right](d_n-d_{n-1})\right)\,du .
+$$
+
+For $T_1=0$, use $X_0(d_n)$ directly. Newton iteration differentiates
+the update with respect to the trial angle and starts from the last
+accepted turns. Free-flight subiterations restore the stored turns,
+attachment, delayed angle and rate history. The reported overshoot is
+the largest positive difference $C_{l,\mathrm{target}}-C_{l,s}$ across
+strips and steps. The stalled strip count uses the static slope at
+$\alpha_v$ and excludes a clamped endpoint without an interior peak.
+
+The GPU holds the packed section cubics, Newton matrices and attachment
+history. V1 resolves the tables, section geometry and source calls on
+the CPU. The quarter-chord force calculation also uses host arrays.
+The model has no leading-edge vortex state, spanwise boundary-layer
+transport or ground correction to the lag constants.
+
 ### Pressure lag for the stall check
 
 The CPU and GPU use the leading-edge pressure criterion of J. G. Leishman
@@ -316,7 +413,7 @@ On the CPU, the cases run across worker threads with the two-level parallel plan
 
 ## Assumptions
 
-- Incompressible, inviscid, attached potential flow (Mach $\le 0.3$).
+- Incompressible potential flow (Mach $\le 0.3$) with optional section polar corrections.
 - Thin lifting surfaces represented by quadrilateral vortex rings.
 - Prescribed wake without induced wake roll-up or vortex-sheet stretching.
 - In ground effect, the gust field is applied as given (not mirror-reflected); a gust with a ground-normal component does not satisfy ground impermeability by itself, and wake convection uses only the ground-parallel gust component.
@@ -357,6 +454,10 @@ for the wake row count, step count and work of one or two marches.
 - `tests/test_time_domain_batch.py`: bit-for-bit parity of 3-case `time_response_batch` (with `n_jobs=1` and `n_jobs=2`) and `free_flight_batch` against single calls; input validation (empty list, unknown key, shared key in a case, failed case index); `ventorum_time_response_batch` and `ventorum_free_flight_batch` parity, MCP, Gemini JSON-text controls and summed work-budget refusal; sequential GPU dispatch and GPU batch parity.
 
 ## References
+
+- M. Goman and A. Khrabrov, [State-Space Representation of Aerodynamic Characteristics of an Aircraft at High Angles of Attack](https://doi.org/10.2514/3.46618), *Journal of Aircraft* 31(5), 1994, pp. 1109-1115.
+- R. Mukherjee and A. Gopalarathnam, [Poststall Prediction of Multiple-Lifting-Surface Configurations Using a Decambering Approach](https://doi.org/10.2514/1.15149), *Journal of Aircraft* 43(3), 2006, pp. 660-668.
+- K. F. Stadlberger, [Modelling and Performance Aspects of Coanda Flap Systems](https://mediatum.ub.tum.de/?id=1307255), Technical University of Munich, 2016, section 3.5.2.
 
 - J. G. Leishman and T. S. Beddoes, [A Semi-Empirical Model for Dynamic Stall](https://doi.org/10.4050/JAHS.34.3.3), *Journal of the American Helicopter Society* 34(3), 1989, pp. 3-17.
 

@@ -135,7 +135,7 @@ from ventorum.aero.vortex_ring import (
     ring_normal_influence,
     ring_velocity,
 )
-from ventorum.core.datatypes import FlightCondition, LinearAirfoil
+from ventorum.core.datatypes import Aircraft, FlightCondition, LinearAirfoil
 from ventorum.core.errors import InputError
 from ventorum.core.trust import isa_speed_of_sound
 from ventorum.geometry.controls import MAX_CONTROL_DEFLECTION_DEG
@@ -936,6 +936,12 @@ class _TimeDomainResponse:
         induced velocity and includes gust and surface motion.
     peak_local_mach_time : float
         First time [s] at which the peak onset Mach number occurs.
+    viscous_notes : list of str
+        Warnings from the optional strip solve.
+    viscous_alpha : numpy.ndarray or None
+        Polar angles [rad] of the accepted steps.
+    viscous_airfoils : list or None
+        Resolved strip polars of the first step.
     """
 
     time: np.ndarray
@@ -987,6 +993,9 @@ class _TimeDomainResponse:
     initial_wake_length: float | None = None
     peak_local_mach: float = 0.0
     peak_local_mach_time: float = 0.0
+    viscous_notes: list[str] = field(default_factory=list)
+    viscous_alpha: np.ndarray | None = None
+    viscous_airfoils: list[Any] | None = None
 
 
 def _eval_gust(
@@ -2689,6 +2698,7 @@ class _StepperState:
     prev2_gamma: Any | None
     wake_l_nodes: Any | None
     wake_r_nodes: Any | None
+    viscous: tuple[Any, ...] | None = None
 
 
 class _TimeDomainStepper:
@@ -2736,6 +2746,9 @@ class _TimeDomainStepper:
         initial_wake: str = "impulsive",
         initial_wake_length: float | None = None,
         profile_drag: bool = False,
+        aircraft: Aircraft | None = None,
+        polars: Any = None,
+        dynamic_stall: Any = None,
     ) -> None:
         _validate_profile_drag(profile_drag)
         if isinstance(n_steps, bool) or not isinstance(n_steps, (int, np.integer)):
@@ -2806,7 +2819,7 @@ class _TimeDomainStepper:
         dt_default = dx_te_mean / V_inf
 
         notes: list[str] = []
-        if profile_drag:
+        if profile_drag and polars is None:
             notes.append("Profile drag uses the static section polars at the local effective angle. "
                          "It does not model dynamic stall.")
         if wake_alignment == "body" and ground is None:
@@ -3045,6 +3058,19 @@ class _TimeDomainStepper:
         self.rc_te_wake = rc_te_wake
         self._wake_core_cache = _WakeCoreCache(n_s, backend)
         self.strip_area = strip_area
+        self._viscous = None
+        self.viscous_alpha = None
+        self.viscous_airfoils = None
+        if polars is not None or dynamic_stall is not None:
+            from ventorum.unsteady.dynamic_stall import GomanKhrabrov, _StripCoupling
+
+            if polars is None:
+                raise InputError("dynamic_stall requires section polars.")
+            if dynamic_stall is not None and not isinstance(dynamic_stall, GomanKhrabrov):
+                raise InputError("dynamic_stall must be a GomanKhrabrov instance or None.")
+            self._viscous = _StripCoupling(self, aircraft, polars, dynamic_stall)
+            self.viscous_alpha = np.zeros_like(self.local_cl)
+            self.viscous_airfoils = []
         self._section_moment_groups = []
         self._section_drag_groups = []
         for airfoil, indices in group_strips_by_airfoil(lattice.airfoils):
@@ -3062,7 +3088,8 @@ class _TimeDomainStepper:
         self.b_b = b_b
         self.cp_b = cp_b
         self.normal_bc_b = normal_bc_b
-        self._slope_rows = _ring_slope_rows(lattice, (a_b, b_b, cp_b, normal_bc_b))
+        # As in steady V1, the strip residual supplies the incidence correction.
+        self._slope_rows = None if polars is not None else _ring_slope_rows(lattice, (a_b, b_b, cp_b, normal_bc_b))
         self.corners_b = corners_b
         self.te_left_b = te_left_b
         self.te_right_b = te_right_b
@@ -3544,6 +3571,9 @@ class _TimeDomainStepper:
         initial_wake: str = "impulsive",
         initial_wake_length: float | None = None,
         profile_drag: bool = False,
+        aircraft: Aircraft | None = None,
+        polars: Any = None,
+        dynamic_stall: Any = None,
     ) -> _TimeDomainStepper:
         """Build a :class:`_TimeDomainStepper` with pre-sampled prescribed motion and controls.
 
@@ -3709,6 +3739,9 @@ class _TimeDomainStepper:
             initial_wake=initial_wake,
             initial_wake_length=initial_wake_length,
             profile_drag=profile_drag,
+            aircraft=aircraft,
+            polars=polars,
+            dynamic_stall=dynamic_stall,
         )
         stepper.notes.extend(input_notes)
         return stepper
@@ -3759,6 +3792,12 @@ class _TimeDomainStepper:
         idx_min = int(np.argmin(heights))
         return float(heights[idx_min]), pts_s[idx_min].copy()
 
+    def viscous_notes(self, last: int) -> list[str]:
+        """Return the strip warnings through the last accepted step."""
+        if self._viscous is None:
+            return []
+        return self._viscous.report(last, self.ground is not None, self.device == "gpu")
+
     @_gpu_step_scoped
     def save_state(self) -> _StepperState:
         """Return a snapshot of the mutable time-marching state before the current step."""
@@ -3774,6 +3813,7 @@ class _TimeDomainStepper:
             p2g = st.get("prev2_gamma")
             return _StepperState(
                 step=s,
+                viscous=None if st.get("viscous") is None else tuple(v.clone() for v in st["viscous"]),
                 prev_base_l=None if pbl is None else pbl.clone(),
                 prev_base_r=None if pbr is None else pbr.clone(),
                 prev_gamma=None if pg is None else pg.clone(),
@@ -3781,8 +3821,10 @@ class _TimeDomainStepper:
                 wake_l_nodes=None if (wl is None or n_lines == 0) else wl[:n_lines].clone(),
                 wake_r_nodes=None if (wr is None or n_lines == 0) else wr[:n_lines].clone(),
             )
+        state = None if self._viscous is None else self._viscous.cpu.get("viscous")
         return _StepperState(
             step=s,
+            viscous=None if state is None else tuple(v.copy() for v in state),
             prev_base_l=None if self.prev_base_l is None else self.prev_base_l.copy(),
             prev_base_r=None if self.prev_base_r is None else self.prev_base_r.copy(),
             prev_gamma=None if self.prev_gamma is None else self.prev_gamma.copy(),
@@ -3809,6 +3851,8 @@ class _TimeDomainStepper:
         n_w = n0 + s - 1
         if self._gpu_state is not None:
             st = self._gpu_state.tensors
+            if self._viscous is not None:
+                st["viscous"] = None if saved.viscous is None else tuple(v.clone() for v in saved.viscous)
             st["V_bound_img_load_stat"] = None
             st["V_bound_img_te_stat"] = None
             st["prev_base_l"] = None if saved.prev_base_l is None else saved.prev_base_l.clone()
@@ -3831,6 +3875,8 @@ class _TimeDomainStepper:
                 shift_prev_g = float(s - 1) * st["wake_conv"]
                 wcc[:n_w] = st["wake_corners_earth"][:n_w] + shift_prev_g[None, :, None, :]
             return
+        if self._viscous is not None:
+            self._viscous.cpu["viscous"] = None if saved.viscous is None else tuple(v.copy() for v in saved.viscous)
         self.prev_base_l = None if saved.prev_base_l is None else saved.prev_base_l.copy()
         self.prev_base_r = None if saved.prev_base_r is None else saved.prev_base_r.copy()
         self.prev_gamma = None if saved.prev_gamma is None else saved.prev_gamma.copy()
@@ -3923,7 +3969,11 @@ class _TimeDomainStepper:
         A_steady[:, self.te_idx] += A_w_sum
         A_steady = _ring_system(A_steady, self._slope_rows, ground)
         rhs_steady = np.sum((-self.V_0[None, :]) * self.normal_bc_b, axis=1)
-        gamma_steady = sl.solve(A_steady, rhs_steady)
+        if self._viscous is None:
+            gamma_steady = sl.solve(A_steady, rhs_steady)
+        else:
+            lu = sl.lu_factor(A_steady)
+            gamma_steady = self._steady_strips(sl.lu_solve(lu, rhs_steady), lu)
         self.wake_gamma_buf[:n0] = gamma_steady[self.te_idx][None, :]
         self._steady_wake_ready = True
 
@@ -4043,7 +4093,11 @@ class _TimeDomainStepper:
         A_steady_g[:, te_idx_g] = A_steady_g[:, te_idx_g] + A_w_sum_g
         A_steady_g = _ring_system(A_steady_g, self._slope_rows, ground)
         rhs_steady_g = torch.sum((-st["V_0"][None, :]) * st["normal_bc_b"], dim=1)
-        gamma_steady_g = torch.linalg.solve(A_steady_g, rhs_steady_g)
+        if self._viscous is None:
+            gamma_steady_g = torch.linalg.solve(A_steady_g, rhs_steady_g)
+        else:
+            lu = torch.linalg.lu_factor(A_steady_g)
+            gamma_steady_g = self._steady_strips(torch.linalg.lu_solve(*lu, rhs_steady_g[:, None]).squeeze(1), lu)
         st["wake_gamma_buf"][:n0] = gamma_steady_g[te_idx_g].unsqueeze(0).expand(n0, -1)
         self._steady_wake_ready = True
 
@@ -4135,6 +4189,18 @@ class _TimeDomainStepper:
         deficiency = (previous - self.local_cl[i - 1]) * half**2 + (cn - previous) * half
         self.local_cl[i] = cn - deficiency
 
+    def _steady_strips(self, gamma, lu):
+        """Match the mean circulation [m^2/s] before filling the steady wake."""
+        onset = np.broadcast_to(self.V_0, (self.n_strips, 3))
+        speed = np.full(self.n_strips, self.V_inf)
+        angle = self._strip_angle(onset, None)
+        return self._viscous.correct(self, gamma, lu, onset, speed, None, self.rp, angle, steady=True)
+
+    def _strip_angle(self, onset, rotation):
+        """Return the kinematic angle [rad] in each moving section plane."""
+        body = onset if rotation is None else onset @ rotation
+        return np.arctan2(np.sum(body * self.lattice.normal, axis=1), np.sum(body * self.lattice.chord_dir, axis=1))
+
     def _section_flow(
         self,
         R: np.ndarray | None,
@@ -4155,6 +4221,15 @@ class _TimeDomainStepper:
             gust = _eval_gust(self.gust_fn, np.vstack((load_points, x_ref + arm)), time)
             onset += gust[-self.n_strips:]
             gust_load = gust[:-self.n_strips]
+        if self._viscous is not None:
+            # The pitch rate uses three-quarter-chord kinematics. Do not
+            # differentiate the circulation response inside strip Newton.
+            offset = 0.5 * self.lattice.chord[:, None] * self.lattice.chord_dir
+            arm_75 = arm + (offset if R is None else offset @ R.T)
+            velocity = self.V_0 - v_trans - cross3(omega[None, :], arm_75)
+            if self.gust_fn is not None:
+                velocity += _eval_gust(self.gust_fn, x_ref + arm_75, time)
+            self._kinematic = self._strip_angle(velocity, R)
         return arm, onset, np.linalg.norm(onset, axis=1), gust_load
 
     def _section_loads(
@@ -4209,18 +4284,24 @@ class _TimeDomainStepper:
         direction = onset / np.maximum(speed[:, None], 1e-300)
         alpha_eff = lattice.alpha_L0 + cl / np.maximum(lattice.a0, 1e-9)
         drag = None
-        if self._section_drag_groups:
-            cd = np.zeros(self.n_strips)
-            for airfoil, indices in self._section_drag_groups:
-                cd[indices] = section_cd(airfoil, alpha_eff[indices])
+        if self._section_drag_groups or self._viscous is not None:
+            if self._viscous is not None:
+                cd = self._viscous.cd
+            else:
+                cd = np.zeros(self.n_strips)
+                for airfoil, indices in self._section_drag_groups:
+                    cd[indices] = section_cd(airfoil, alpha_eff[indices])
             magnitude = 0.5 * self.rho * speed**2 * lattice.chord * lattice.width * cd
             drag = magnitude[:, None] * direction
             drag_moment = np.sum(cross3(arm, drag), axis=0)
-            if not self._section_moment_groups:
+            if not self._section_moment_groups and self._viscous is None:
                 return drag, drag_moment
-        cm = np.zeros(self.n_strips, dtype=np.float64)
-        for airfoil, indices in self._section_moment_groups:
-            cm[indices] = section_cm(airfoil, alpha_eff[indices])
+        if self._viscous is not None:
+            cm = self._viscous.cm
+        else:
+            cm = np.zeros(self.n_strips, dtype=np.float64)
+            for airfoil, indices in self._section_moment_groups:
+                cm[indices] = section_cm(airfoil, alpha_eff[indices])
         dl = np.asarray(lattice.dl)
         if R is not None:
             dl = dl @ R.T
@@ -4362,7 +4443,8 @@ class _TimeDomainStepper:
                     self.rc_ring,
                     backend=backend,
                 )
-                self._slope_rows = _ring_slope_rows(lattice, (self.a_b, self.b_b, self.cp_b, self.normal_bc_b))
+                if self._viscous is None:
+                    self._slope_rows = _ring_slope_rows(lattice, (self.a_b, self.b_b, self.cp_b, self.normal_bc_b))
                 if self._seal_b is not None:
                     self._seal_b = _seal_core_paths(
                         lattice, rings, self.corners_b, self.a_kink_b, self.b_kink_b, self.te_l_phys_b, self.te_r_phys_b,
@@ -4549,6 +4631,9 @@ class _TimeDomainStepper:
             )
         P_load_u = x_ref[None, :] + arm_u
         p_te = x_ref[None, :] + arm_te
+        arm_qc, onset, speed, gust_load = self._section_flow(R, x_ref, v_trans, omega_g, t_now, P_load_u)
+        if self._viscous is not None:
+            gamma_n = self._viscous.correct(self, gamma_n, self.lu_Abb, onset, speed, R, x_ref, self._kinematic)
 
         if self.V_bound_load_b is not None:
             v_real_b = self.V_bound_load_b.swapaxes(1, 2) @ gamma_n
@@ -4627,7 +4712,6 @@ class _TimeDomainStepper:
         v_surf_load = v_trans[None, :] + cross3(omega_g[None, :], arm_all)
         if v_fl_load is not None:
             v_surf_load = v_surf_load + v_fl_load
-        arm_qc, onset, speed, gust_load = self._section_flow(R, x_ref, v_trans, omega_g, t_now, P_load_u)
         v_onset_load = self.V_0[None, :] if gust_load is None else self.V_0[None, :] + gust_load[self.load_inv_idx]
         V_tot = v_onset_load - v_surf_load + v_ind_load
         V_eff = V_tot - np.sum(V_tot * seg_normal, axis=1, keepdims=True) * seg_normal
@@ -4644,7 +4728,7 @@ class _TimeDomainStepper:
         # The potential load excludes the polar drag. Each set of segments
         # has the same strip and chord order as the bound panels.
         strip_force = F_seg.reshape(-1, self.n_strips, rings.n_chord, 3).sum(axis=(0, 2))
-        if self._section_moment_groups or self._section_drag_groups:
+        if self._viscous is not None or self._section_moment_groups or self._section_drag_groups:
             drag, moment = self._section_loads(gamma_n[self.te_idx], R, arm_qc, onset, speed)
             M_tot += moment
             if drag is not None:
@@ -4910,7 +4994,8 @@ class _TimeDomainStepper:
                     st["rc_ring"],
                     precision=prec,
                 )
-                self._slope_rows = _ring_slope_rows(lattice, (self.a_b, self.b_b, self.cp_b, self.normal_bc_b))
+                if self._viscous is None:
+                    self._slope_rows = _ring_slope_rows(lattice, (self.a_b, self.b_b, self.cp_b, self.normal_bc_b))
                 if self._seal_b is not None:
                     self._seal_b = _seal_core_paths(
                         lattice, rings, self.corners_b, self.a_kink_b, self.b_kink_b, self.te_l_phys_b, self.te_r_phys_b,
@@ -5116,6 +5201,12 @@ class _TimeDomainStepper:
             )
         P_load_u_g = x_ref_g[None, :] + arm_u_g
         p_te_g = x_ref_g[None, :] + arm_te_g
+        arm_qc, onset, speed, gust_load = self._section_flow(
+            R, x_ref, v_trans, omega_g, t_now, None if gust_fn is None else P_load_u_g.cpu().numpy(),
+        )
+        if self._viscous is not None:
+            lu = st["lu_Abb"], st["piv_Abb"]
+            gamma_n_g = self._viscous.correct(self, gamma_n_g, lu, onset, speed, R, x_ref, self._kinematic)
 
         V_bound_load_b_g = st["V_bound_load_b"]
         if V_bound_load_b_g is not None:
@@ -5204,9 +5295,6 @@ class _TimeDomainStepper:
         )
         if v_fl_load_g is not None:
             v_surf_load_g = v_surf_load_g + v_fl_load_g
-        arm_qc, onset, speed, gust_load = self._section_flow(
-            R, x_ref, v_trans, omega_g, t_now, None if gust_fn is None else P_load_u_g.cpu().numpy(),
-        )
         if gust_load is None:
             v_onset_load_g = st["V_0"][None, :]
         else:
@@ -5230,7 +5318,7 @@ class _TimeDomainStepper:
         M_tot_g = torch.sum(torch.linalg.cross(arm_all_g, F_seg_g, dim=-1), dim=0)
         s_lift_g = _strip_sum_gpu(F_seg_g @ st["L_0"], st["eval_strip_gather"])
         strip_force_g = F_seg_g.reshape(-1, self.n_strips, rings.n_chord, 3).sum(dim=(0, 2))
-        polar_loads = bool(self._section_moment_groups or self._section_drag_groups)
+        polar_loads = bool(self._viscous is not None or self._section_moment_groups or self._section_drag_groups)
         if polar_loads:
             drag, moment = self._section_loads(
                 gamma_n_g[st["te_idx"]].cpu().numpy(), R, arm_qc, onset, speed,
@@ -5458,6 +5546,9 @@ def _solve_time_rings(
     initial_wake: str = "impulsive",
     initial_wake_length: float | None = None,
     profile_drag: bool = False,
+    aircraft: Aircraft | None = None,
+    polars: Any = None,
+    dynamic_stall: Any = None,
     progress: Callable[[int], None] | None = None,
 ) -> _TimeDomainResponse:
     """March the prescribed-wake time-domain vortex-ring solver for *n_steps* steps.
@@ -5604,6 +5695,9 @@ def _solve_time_rings(
         initial_wake=initial_wake,
         initial_wake_length=initial_wake_length,
         profile_drag=profile_drag,
+        aircraft=aircraft,
+        polars=polars,
+        dynamic_stall=dynamic_stall,
     )
 
     n_steps_int = stepper.n_steps
@@ -5697,4 +5791,7 @@ def _solve_time_rings(
         initial_wake_length=stepper.initial_wake_length,
         peak_local_mach=float(np.max(stepper.local_mach)),
         peak_local_mach_time=float(stepper.time[np.argmax(stepper.local_mach)]),
+        viscous_notes=stepper.viscous_notes(n_steps_int),
+        viscous_alpha=stepper.viscous_alpha,
+        viscous_airfoils=stepper.viscous_airfoils,
     )

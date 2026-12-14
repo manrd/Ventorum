@@ -80,6 +80,7 @@ from ventorum.agent.schemas import (
     parse_axes,
     parse_condition,
     parse_detail_level,
+    parse_march_polars,
     parse_march_settings,
     parse_settings,
     parse_spacing,
@@ -4445,6 +4446,8 @@ def time_response(
     detail_level: str = "standard",
     profile_drag: bool = False,
     resolution: float = 1.0,
+    polars: dict[str, Any] | None = None,
+    dynamic_stall: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute the time-domain aerodynamic response with vortex rings or source-doublet panels.
 
@@ -4492,6 +4495,10 @@ def time_response(
         Verbosity of the payload.
     resolution : float, optional
         Scale the panel chord count and its inverse time step. Default 1.
+    polars : dict, optional
+        VLM section polar with alpha_deg [deg], Cl, Cd and optional Cm and Cl_circulation [-].
+    dynamic_stall : dict, optional
+        Goman-Khrabrov constants tau1 and tau2 in units of c/(2 V) [-]. Requires polars.
     profile_drag : bool, optional
         Include section profile drag and its moment in the march. Default False.
 
@@ -4538,6 +4545,7 @@ def time_response(
         fc,
         case_sett,
         resolution=resolution,
+        **parse_march_polars(polars, dynamic_stall),
         t_end=t_end_val,
         n_steps=n_steps_val,
         dt=dt_val,
@@ -4562,6 +4570,8 @@ def time_response_batch(
     settings: dict[str, Any] | None = None,
     detail_level: str = "standard",
     resolution: float = 1.0,
+    polars: dict[str, Any] | None = None,
+    dynamic_stall: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run many time-domain response cases of one aircraft and return per-case outputs in case order.
 
@@ -4598,6 +4608,10 @@ def time_response_batch(
         Verbosity of each per-case payload.
     resolution : float, optional
         Scale the panel chord count and its inverse time step. Default 1.
+    polars : dict, optional
+        Shared VLM section polar with alpha_deg [deg], Cl, Cd and optional Cm and Cl_circulation [-].
+    dynamic_stall : dict, optional
+        Shared Goman-Khrabrov constants tau1 and tau2 in units of c/(2 V) [-]. Requires polars.
 
     Returns
     -------
@@ -4658,6 +4672,7 @@ def time_response_batch(
         fc,
         case_sett,
         resolution=resolution,
+        **parse_march_polars(polars, dynamic_stall),
         cases=parsed_cases,
         t_end=t_end_val,
         n_steps=n_steps_val,
@@ -4704,6 +4719,8 @@ def indicial_response(
     detail_level: str = "standard",
     profile_drag: bool = False,
     resolution: float = 1.0,
+    polars: dict[str, Any] | None = None,
+    dynamic_stall: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute unit-step indicial aerodynamic responses (Wagner, Kussner, control step).
 
@@ -4732,6 +4749,10 @@ def indicial_response(
         Verbosity of the payload.
     resolution : float, optional
         Scale the panel chord count and its inverse time step. Default 1.
+    polars : dict, optional
+        VLM section polar with alpha_deg [deg], Cl, Cd and optional Cm and Cl_circulation [-].
+    dynamic_stall : dict, optional
+        Goman-Khrabrov constants tau1 and tau2 in units of c/(2 V) [-]. Requires polars.
     profile_drag : bool, optional
         Include section profile drag and its moment in the step response. Default False.
 
@@ -4774,6 +4795,7 @@ def indicial_response(
         fc,
         case_sett,
         resolution=resolution,
+        **parse_march_polars(polars, dynamic_stall),
         kind=kind_val,
         s_end=s_end_val,
         amplitude=amp_val,
@@ -5027,6 +5049,8 @@ def free_flight(
     detail_level: str = "standard",
     profile_drag: bool = False,
     resolution: float = 1.0,
+    polars: dict[str, Any] | None = None,
+    dynamic_stall: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute the free-body flight response with vortex rings or source-doublet panels.
 
@@ -5095,6 +5119,10 @@ def free_flight(
         Verbosity of the payload.
     resolution : float, optional
         Scale the panel chord count and its inverse time step. Default 1.
+    polars : dict, optional
+        VLM section polar with alpha_deg [deg], Cl, Cd and optional Cm and Cl_circulation [-].
+    dynamic_stall : dict, optional
+        Goman-Khrabrov constants tau1 and tau2 in units of c/(2 V) [-]. Requires polars.
     profile_drag : bool, optional
         Include section profile drag and its moment in the march and the
         steady imbalance. Default False.
@@ -5159,6 +5187,7 @@ def free_flight(
         fc,
         case_sett,
         resolution=resolution,
+        **parse_march_polars(polars, dynamic_stall),
         mass=mass_val,
         inertia=inertia_val,
         t_end=t_end_val,
@@ -5193,6 +5222,8 @@ def free_flight_batch(
     settings: dict[str, Any] | None = None,
     detail_level: str = "standard",
     resolution: float = 1.0,
+    polars: dict[str, Any] | None = None,
+    dynamic_stall: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run many free-body flight cases of one aircraft and return per-case outputs in case order.
 
@@ -5241,6 +5272,10 @@ def free_flight_batch(
         Verbosity of each per-case payload.
     resolution : float, optional
         Scale the panel chord count and its inverse time step. Default 1.
+    polars : dict, optional
+        Shared VLM section polar with alpha_deg [deg], Cl, Cd and optional Cm and Cl_circulation [-].
+    dynamic_stall : dict, optional
+        Shared Goman-Khrabrov constants tau1 and tau2 in units of c/(2 V) [-]. Requires polars.
 
     Returns
     -------
@@ -5318,6 +5353,7 @@ def free_flight_batch(
         fc,
         case_sett,
         resolution=resolution,
+        **parse_march_polars(polars, dynamic_stall),
         cases=parsed_cases,
         mass=mass_val,
         inertia=inertia_val,

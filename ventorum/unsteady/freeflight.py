@@ -66,7 +66,7 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -76,7 +76,7 @@ from ventorum.aero.system import (
     lift_direction,
     side_direction,
 )
-from ventorum.core.datatypes import FlightCondition
+from ventorum.core.datatypes import Aircraft, FlightCondition
 from ventorum.core.errors import InputError
 from ventorum.geometry.lattice import VortexLattice
 from ventorum.unsteady.timedomain import (
@@ -88,6 +88,9 @@ from ventorum.unsteady.timedomain import (
     _TimeDomainStepper,
     _validate_initial_wake_args,
 )
+
+if TYPE_CHECKING:
+    from ventorum.unsteady.dynamic_stall import GomanKhrabrov
 
 # Gimbal-lock pitch limit [rad] for the 3-2-1 Euler sequence (89 deg, 1 deg below singularity).
 _GIMBAL_LOCK_PITCH_RAD = math.radians(89.0)
@@ -298,6 +301,12 @@ class _FreeFlightResponse:
     notes : list[str]
         Diagnostic notes (time-step ratio, gust notes, device fallback notes,
         non-converged steps, and ground contact).
+    viscous_notes : list[str]
+        Strip diagnostics from the accepted flight history.
+    viscous_alpha : numpy.ndarray or None
+        Viscous angle [rad] of each strip and accepted step.
+    viscous_airfoils : list or None
+        Initial section polars for the history stall check.
     device : str
         Execution device: ``"cpu"`` or ``"gpu"``.
     precision : str
@@ -395,6 +404,9 @@ class _FreeFlightResponse:
     initial_wake_length: float | None = None
     peak_local_mach: float = 0.0
     peak_local_mach_time: float = 0.0
+    viscous_notes: list[str] = field(default_factory=list)
+    viscous_alpha: np.ndarray | None = None
+    viscous_airfoils: list[Any] | None = None
 
 
 _FreeFlightResult = _FreeFlightResponse
@@ -721,6 +733,9 @@ def _solve_free_flight(
     initial_wake: str = "impulsive",
     initial_wake_length: float | None = None,
     profile_drag: bool = False,
+    aircraft: Aircraft | None = None,
+    polars: Any = None,
+    dynamic_stall: GomanKhrabrov | None = None,
     panel: Any = None,
 ) -> _FreeFlightResponse:
     """Couple the time-domain vortex-ring solver to the six-DOF rigid-body equations of motion.
@@ -832,6 +847,12 @@ def _solve_free_flight(
         ``max(20 * c_ref, 5 * b_ref)`` [m].
     profile_drag : bool, optional
         Include quasi-steady section drag and its moment. Default False.
+    aircraft : Aircraft or None, optional
+        Geometry for the strip polar lookup.
+    polars : airfoil, PolarTable, SectionPolarSource, dict or None, optional
+        Section polars for the lattice correction.
+    dynamic_stall : GomanKhrabrov or None, optional
+        Separation lag for the section polars. None uses the static curve.
     panel : _PanelMarch, optional
         Source-doublet march. Supply None for the lattice when this is set.
 
@@ -969,6 +990,9 @@ def _solve_free_flight(
             initial_wake=initial_wake,
             initial_wake_length=initial_wake_length,
             profile_drag=profile_drag,
+            aircraft=aircraft,
+            polars=polars,
+            dynamic_stall=dynamic_stall,
         )
     else:
         ctrl_names_list = [] if controls is None else list(controls.keys())
@@ -995,10 +1019,18 @@ def _solve_free_flight(
             initial_wake=initial_wake,
             initial_wake_length=initial_wake_length,
             profile_drag=profile_drag,
+            aircraft=aircraft,
+            polars=polars,
+            dynamic_stall=dynamic_stall,
         )
 
     def march() -> _FreeFlightResponse:
         """Restart the coupled history from t = 0 s on the current device."""
+        if polars is not None and stepper.initial_wake == "impulsive":
+            stepper.notes.append(
+                "The steady imbalance excludes the viscous strip correction. "
+                "Use initial_wake='steady' for a trim reference with the correction."
+            )
         return _run_free_flight_march(
             stepper,
             condition=condition,
@@ -1932,6 +1964,9 @@ def _run_free_flight_march(
         gravity=gravity_val,
         inertia=I_b.copy(),
         notes=list(stepper.notes),
+        viscous_notes=[] if is_panel else stepper.viscous_notes(last_valid_step),
+        viscous_alpha=None if is_panel or stepper.viscous_alpha is None else stepper.viscous_alpha[:end_idx].copy(),
+        viscous_airfoils=None if is_panel else stepper.viscous_airfoils,
         steady_force_imbalance=None if steady_imb is None else steady_imb[0],
         steady_moment_imbalance=None if steady_imb is None else steady_imb[1],
         steady_force_imbalance_body=None if steady_imb is None else steady_imb[2],

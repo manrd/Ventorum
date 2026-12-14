@@ -42,13 +42,14 @@ from ventorum.core.datatypes import (
     LiftingSurface,
     NodeDisplacements,
     SolverSettings,
+    TabulatedAirfoil,
     WingSection,
 )
 from ventorum.core.constants import MACH_LIMIT_INCOMPRESSIBLE, MACH_LIMIT_REFUSED, RHO_SL
 # The tool input does not agree with the schema: the package input error,
 # re-exported here so that the agent name stays valid.
 from ventorum.core.errors import InputError  # noqa: F401
-from ventorum.utils.validation import MIN_AREA_M2, MIN_CHORD_M, MIN_SPAN_M, MIN_SPEED_M_S
+from ventorum.utils.validation import MIN_AREA_M2, MIN_CHORD_M, MIN_SPAN_M, MIN_SPEED_M_S, validate_airfoil
 
 
 # Largest mesh that a tool solves: spanwise strips of all surfaces (both halves) x chordwise panels.
@@ -1459,9 +1460,77 @@ _PROFILE_DRAG_SCHEMA: dict[str, Any] = {
     "default": False,
     "description": (
         "VLM only. Include section profile drag from airfoil.cd0 and its moment in the march. "
-        "In free flight this also applies to the steady imbalance. Default false."
+        "In free flight this also applies to the steady imbalance. Default false. "
+        "With polars the march always includes their profile drag."
     ),
 }
+
+_MARCH_VISCOUS = {
+    "polars": {
+        "type": "object",
+        "description": (
+            "VLM only. One section polar for all strips and cases. Give arrays of equal length "
+            "with at least two distinct angles. The march uses the static polar unless you add dynamic_stall."
+        ),
+        "properties": {
+            name: {"type": "array", "items": item, "minItems": 2, "maxItems": MAX_AIRFOIL_INPUT_POINTS}
+            for name, item in {
+                "alpha_deg": _num("Angle of attack [deg]."),
+                "Cl": _num("Lift coefficient [-]."),
+                "Cd": _num("Profile drag coefficient [-].", minimum=0),
+                "Cm": _num("Pitching moment coefficient about the quarter chord [-]."),
+                "Cl_circulation": _num("Circulation lift coefficient [-]. VLM uses it when available."),
+            }.items()
+        },
+        "required": ["alpha_deg", "Cl", "Cd"],
+        "additionalProperties": False,
+    },
+    "dynamic_stall": {
+        "type": "object",
+        "description": (
+            "VLM only. Use the Goman-Khrabrov model with polars. Give {} for the published defaults. "
+            "The time constants apply to every case."
+        ),
+        "properties": {
+            "tau1": _num("Relaxation time in units of c/(2 V) [-].", minimum=0),
+            "tau2": _num("Delay time in units of c/(2 V) [-].", minimum=0),
+        },
+        "additionalProperties": False,
+    },
+}
+
+
+def parse_march_polars(polars: Any, dynamic_stall: Any) -> dict[str, Any]:
+    """Convert the shared section data from deg to rad and parse the optional time constants [-]."""
+    if polars is None:
+        if dynamic_stall is not None:
+            raise InputError("'dynamic_stall' requires 'polars'.")
+        return {}
+    schema = _MARCH_VISCOUS["polars"]
+    data = check_keys(polars, schema["properties"], "polars")
+    for key in schema["required"]:
+        if key not in data:
+            raise InputError(f"'polars.{key}' is required.")
+    for key, values in data.items():
+        prop = schema["properties"][key]
+        data[key] = np.asarray(number_list(values, f"polars.{key}", min_len=prop["minItems"],
+                                           max_len=prop["maxItems"], **_limits(prop["items"])))
+    polar = TabulatedAirfoil(
+        alpha=np.radians(data["alpha_deg"]), Cl_data=data["Cl"], Cd_data=data["Cd"],
+        Cm_data=data.get("Cm"), Cl_circulation_data=data.get("Cl_circulation"),
+    )
+    validate_airfoil(polar, "polars")
+    options: dict[str, Any] = {"polars": polar}
+    if dynamic_stall is not None:
+        from ventorum.unsteady.dynamic_stall import GomanKhrabrov
+
+        props = _MARCH_VISCOUS["dynamic_stall"]["properties"]
+        params = check_keys(dynamic_stall, props, "dynamic_stall")
+        options["dynamic_stall"] = GomanKhrabrov(**{
+            key: _num_key(params, key, props, "dynamic_stall") for key in params
+        })
+    return options
+
 
 _INITIAL_WAKE_SCHEMA: dict[str, Any] = {
     "type": "string",
@@ -2116,6 +2185,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "initial_wake_length_m": _INITIAL_WAKE_LENGTH_SCHEMA,
                 "settings": _MARCH_SETTINGS_SCHEMA,
                 "resolution": _MARCH_RESOLUTION,
+                **_MARCH_VISCOUS,
                 "detail_level": {**DETAIL_LEVEL, "default": "standard"},
             },
             "additionalProperties": False,
@@ -2239,6 +2309,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "initial_wake_length_m": _INITIAL_WAKE_LENGTH_SCHEMA,
                 "settings": _MARCH_SETTINGS_SCHEMA,
                 "resolution": _MARCH_RESOLUTION,
+                **_MARCH_VISCOUS,
                 "detail_level": {**DETAIL_LEVEL, "default": "standard"},
             },
             "required": ["mass_kg", "inertia_kg_m2"],
@@ -2284,6 +2355,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "profile_drag": _PROFILE_DRAG_SCHEMA,
                 "settings": _MARCH_SETTINGS_SCHEMA,
                 "resolution": _MARCH_RESOLUTION,
+                **_MARCH_VISCOUS,
                 "detail_level": {**DETAIL_LEVEL, "default": "standard"},
             },
             "required": ["kind"],
@@ -2331,6 +2403,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "n_jobs": _N_JOBS_SCHEMA,
                 "settings": _MARCH_SETTINGS_SCHEMA,
                 "resolution": _MARCH_RESOLUTION,
+                **_MARCH_VISCOUS,
                 "detail_level": {**DETAIL_LEVEL, "default": "standard"},
             },
             "required": ["cases"],
@@ -2392,6 +2465,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "n_jobs": _N_JOBS_SCHEMA,
                 "settings": _MARCH_SETTINGS_SCHEMA,
                 "resolution": _MARCH_RESOLUTION,
+                **_MARCH_VISCOUS,
                 "detail_level": {**DETAIL_LEVEL, "default": "standard"},
             },
             "required": ["mass_kg", "inertia_kg_m2", "cases"],

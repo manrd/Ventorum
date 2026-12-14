@@ -48,7 +48,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -92,6 +92,9 @@ from ventorum.unsteady.timedomain import (
 )
 from ventorum.utils.parallel import run_cases
 
+if TYPE_CHECKING:
+    from ventorum.unsteady.dynamic_stall import GomanKhrabrov
+
 __all__ = [
     "IndicialResult",
     "TimeResponseResult",
@@ -120,6 +123,8 @@ _TIME_RESPONSE_SHARED_KEYS = frozenset({
     "n_steps",
     "dt",
     "resolution",
+    "polars",
+    "dynamic_stall",
     "store",
     "n_jobs",
 })
@@ -249,13 +254,41 @@ def _validate_batch_cases(
     return validated
 
 
-def _uses_panels(settings, resolution):
-    """Keep the default lattice dispatch and limit refinement to the panel solver."""
+def _uses_panels(settings, resolution, polars=None, dynamic_stall=None):
+    """Reject options that do not apply to the selected solver."""
     if settings is not None and str(settings.solver_type).lower() in ("panel3d", "3dp"):
+        if polars is not None or dynamic_stall is not None:
+            raise InputError("polars and dynamic_stall apply only to the vortex lattice.")
         return True
     if resolution != 1.0 or isinstance(resolution, (bool, np.bool_)):
         raise InputError("resolution is available only for solver_type='panel3d'.")
+    if dynamic_stall is not None:
+        from ventorum.unsteady.dynamic_stall import GomanKhrabrov
+
+        if polars is None:
+            raise InputError("dynamic_stall requires section polars.")
+        if not isinstance(dynamic_stall, GomanKhrabrov):
+            raise InputError("dynamic_stall must be a GomanKhrabrov instance or None.")
     return False
+
+
+def _history_section_inputs(resp, lattice, condition):
+    """Use the solved viscous angles [rad] or the original linear reconstruction."""
+    if resp.viscous_alpha is not None:
+        return dict(alpha_eff=resp.viscous_alpha, airfoils=resp.viscous_airfoils, viscous=True)
+    alpha = lattice.alpha_L0 + resp.local_cl / (
+        np.maximum(lattice.a0, 1e-9) / prandtl_glauert_beta([condition])[0]
+    )
+    return dict(alpha_eff=alpha, airfoils=lattice.airfoils)
+
+
+def _add_viscous_notes(trust: TrustScore | None, trust_notes: list[str], notes: list[str]) -> None:
+    """Include the strip diagnostics in the history and the trust report."""
+    for note in notes:
+        if note not in trust_notes:
+            trust_notes.append(note)
+        if trust is not None and note not in trust.warnings:
+            trust.warnings.append(note)
 
 
 def _pack_panel_fields(result, out):
@@ -499,6 +532,7 @@ class TimeResponseResult:
         Nominal air density of the mean flight condition [kg/m^3].
     base : SolverResult
         Steady result of the mean state with the selected solver.
+        The lattice reference excludes the optional strip correction.
     trust : TrustScore or None
         Mean-state trust with the warnings from the stored history.
     peak_local_mach : float
@@ -700,7 +734,8 @@ class IndicialResult:
         selected steady solver for ``kind="alpha"`` and
         ``kind="control"``; None for ``kind="gust"``. For ``kind="alpha"``
         they are the long-time limit of the step: the same onset at fixed
-        geometry (and fixed ground), forces on the mean wind axes.
+        geometry (and fixed ground), forces on the mean wind axes. With
+        *polars* they give the uncorrected lattice reference only.
     dt : float
         Time step [s].
     n_steps : int
@@ -725,6 +760,7 @@ class IndicialResult:
         Moment reference point [m], shape ``(3,)``.
     base : SolverResult
         Steady result of the mean state with the selected solver.
+        The lattice reference excludes the optional strip correction.
     trust : TrustScore or None
         Mean-state trust with warnings from the physical step before normalisation.
     peak_local_mach : float
@@ -845,13 +881,11 @@ def _build_time_response_result(
         peak_local_mach_time=resp.peak_local_mach_time,
         strip_cl=resp.local_cl,
         force_cl=resp.strip_cl,
-        alpha_eff=lattice.alpha_L0 + resp.local_cl / (
-            np.maximum(lattice.a0, 1e-9) / prandtl_glauert_beta([condition])[0]
-        ),
-        airfoils=lattice.airfoils,
+        **_history_section_inputs(resp, lattice, condition),
         base_totals=base.totals,
         lattice=lattice,
     )
+    _add_viscous_notes(trust, trust_notes, resp.viscous_notes)
 
     wake_note = _initial_wake_note(resp.initial_wake, resp.n_initial_wake, resp.initial_wake_length)
     if wake_note not in trust_notes:
@@ -949,6 +983,8 @@ def time_response(
     initial_wake: str = "impulsive",
     initial_wake_length: float | None = None,
     profile_drag: bool = False,
+    polars: Any = None,
+    dynamic_stall: GomanKhrabrov | None = None,
     estimate_only: bool = False,
     progress: bool | Callable[[int, int], None] = False,
 ) -> TimeResponseResult | int:
@@ -1024,6 +1060,12 @@ def time_response(
     profile_drag : bool, optional
         For VLM, include quasi-steady strip drag from the section polars and its
         moment about the moving reference point. Default False.
+    polars : airfoil, PolarTable, SectionPolarSource, dict or None, optional
+        Use section polars as in :func:`ventorum.viscous.alpha_correction.solve_viscous`
+        to correct the lattice circulation. Include profile drag once, regardless
+        of *profile_drag*. None keeps the original lattice march.
+    dynamic_stall : GomanKhrabrov or None, optional
+        Apply the separation lag to *polars*. None uses the static curve.
     estimate_only : bool, optional
         Return the agent work estimate in equivalent kernel pair evaluations
         [-] without a solve. Check *motion*, *controls*, *gust* and the wake
@@ -1065,7 +1107,7 @@ def time_response(
     t_end_val = None if t_end is None else _validate_positive_float(t_end, "t_end")
     n_steps_val = None if n_steps is None else _validate_n_steps(n_steps)
 
-    if _uses_panels(settings, resolution):
+    if _uses_panels(settings, resolution, polars, dynamic_stall):
         from ventorum.unsteady._panel import solve_panel_case
 
         return solve_panel_case(
@@ -1120,6 +1162,9 @@ def time_response(
         initial_wake=initial_wake,
         initial_wake_length=initial_wake_length,
         profile_drag=profile_drag,
+        aircraft=ac if polars is not None else None,
+        polars=polars,
+        dynamic_stall=dynamic_stall,
         progress=_progress_callback(progress, "step", n_steps_val),
     )
 
@@ -1146,6 +1191,8 @@ def time_response_batch(
     dt: float | None = None,
     resolution: float = 1.0,
     store: str = "loads",
+    polars: Any = None,
+    dynamic_stall: GomanKhrabrov | None = None,
     n_jobs: int | str | None = "auto",
 ) -> list[TimeResponseResult]:
     """Run many time-domain response cases of one aircraft and return results in case order.
@@ -1201,6 +1248,10 @@ def time_response_batch(
         ``dx_TE / V_inf`` for VLM or the mean panel step [s] for panel3d.
     store : {'loads', 'strengths'}, optional
         Shared storage mode: ``"loads"`` (default) or ``"strengths"``.
+    polars : airfoil, PolarTable, SectionPolarSource, dict or None, optional
+        Shared section polars as in :func:`time_response`. Lattice only.
+    dynamic_stall : GomanKhrabrov or None, optional
+        Shared separation model for *polars*. Each case has its own state.
     n_jobs : int, str or None, optional
         Parallel worker count on the CPU (``"auto"``, ``"max"``, ``-1``, or a
         positive integer; see :func:`ventorum.utils.parallel.plan_parallel`).
@@ -1237,7 +1288,7 @@ def time_response_batch(
         caller="time_response_batch",
     )
 
-    if _uses_panels(settings, resolution):
+    if _uses_panels(settings, resolution, polars, dynamic_stall):
         from ventorum.unsteady._panel import panel_batch
 
         return panel_batch(
@@ -1280,6 +1331,9 @@ def time_response_batch(
                 initial_wake=case.get("initial_wake", "impulsive"),
                 initial_wake_length=case.get("initial_wake_length"),
                 profile_drag=case.get("profile_drag", False),
+                aircraft=ac if polars is not None else None,
+                polars=polars,
+                dynamic_stall=dynamic_stall,
             )
             return _build_time_response_result(
                 resp,
@@ -1385,6 +1439,8 @@ def indicial_response(
     amplitude: float = 1.0e-4,
     control: str | None = None,
     profile_drag: bool = False,
+    polars: Any = None,
+    dynamic_stall: GomanKhrabrov | None = None,
     estimate_only: bool = False,
     progress: bool | Callable[[int, int], None] = False,
 ) -> IndicialResult | int:
@@ -1436,6 +1492,11 @@ def indicial_response(
     profile_drag : bool, optional
         For VLM, include strip drag and its moment in the perturbed
         and mean marches. Default False.
+    polars : airfoil, PolarTable, SectionPolarSource, dict or None, optional
+        Section polars as in :func:`time_response` for both lattice marches.
+        The steady reference excludes this correction.
+    dynamic_stall : GomanKhrabrov or None, optional
+        Apply the separation lag to *polars*. None uses the static curve.
     estimate_only : bool, optional
         Return the agent work estimate in equivalent kernel pair evaluations
         [-] for two marches without a solve. An unloaded lattice can use one.
@@ -1472,7 +1533,7 @@ def indicial_response(
     elif control is not None:
         raise InputError(f"control={control!r} is only accepted when kind='control'.")
 
-    if _uses_panels(settings, resolution):
+    if _uses_panels(settings, resolution, polars, dynamic_stall):
         from ventorum.unsteady._panel import panel_indicial
 
         return panel_indicial(
@@ -1503,9 +1564,10 @@ def indicial_response(
 
     base, fixed_sett = _solve_steady_base(solver, lattice, condition, sett, ac, rp, geo["main"])
 
-    # A wing with zero circulation can still have a steady drag load.
+    # A wing with zero circulation can still have a profile force or moment.
     has_mean_load = bool(
-        (profile_drag and base.totals.CDp is not None)
+        polars is not None
+        or (profile_drag and base.totals.CDp is not None)
         or abs(float(base.totals.CL)) > 1.0e-13
         or abs(float(base.totals.Cm)) > 1.0e-13
         or abs(float(base.totals.CY)) > 1.0e-13
@@ -1572,6 +1634,8 @@ def indicial_response(
             "Cn": float(cd_ctrl.Cn),
         }
 
+    if polars is not None and steady_map is not None:
+        extra_notes.append("The steady derivatives are lattice references without the viscous strip correction.")
     total_steps = 2 * n_steps if has_mean_load else n_steps
     resp_pert = _solve_time_rings(
         lattice,
@@ -1587,6 +1651,9 @@ def indicial_response(
         wake_alignment=sett.wake_alignment,
         control_increments=True,
         profile_drag=profile_drag,
+        aircraft=ac if polars is not None else None,
+        polars=polars,
+        dynamic_stall=dynamic_stall,
         progress=_progress_callback(progress, "step", total_steps),
     )
 
@@ -1603,6 +1670,9 @@ def indicial_response(
             ground=ground,
             wake_alignment=sett.wake_alignment,
             profile_drag=profile_drag,
+            aircraft=ac if polars is not None else None,
+            polars=polars,
+            dynamic_stall=dynamic_stall,
             progress=_progress_callback(progress, "step", total_steps, offset=n_steps),
         )
         for note in resp_base.notes:
@@ -1638,13 +1708,11 @@ def indicial_response(
         peak_local_mach_time=resp_pert.peak_local_mach_time,
         strip_cl=resp_pert.local_cl,
         force_cl=resp_pert.strip_cl,
-        alpha_eff=lattice.alpha_L0 + resp_pert.local_cl / (
-            np.maximum(lattice.a0, 1e-9) / prandtl_glauert_beta([condition])[0]
-        ),
-        airfoils=lattice.airfoils,
+        **_history_section_inputs(resp_pert, lattice, condition),
         base_totals=base.totals,
         lattice=lattice,
     )
+    _add_viscous_notes(trust, trust_notes, resp_pert.viscous_notes)
 
     notes: list[str] = [
         f"Indicial response kind='{kind}' per unit step (amplitude={amp_val:g}), "

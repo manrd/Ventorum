@@ -272,6 +272,22 @@ The five time-domain tools accept `settings.solver` equal to `"auto"` or
 `"vlm"` for a vortex lattice, or `"panel3d"` for the 3D panel method.
 In Python the same choice is `SolverSettings(solver_type="panel3d")`.
 
+For a lattice run, all five tools accept the top-level inputs `polars` and
+`dynamic_stall`. A batch shares both inputs across its cases.
+
+- Give `polars` as one section polar for all strips. Use the `alpha_deg` [deg],
+  `Cl` and `Cd` [-] arrays from the converged rows of `ventorum_airfoil_polar`.
+  You can include `Cm` [-] about the quarter chord and `Cl_circulation` [-]
+  if available. Give arrays of equal length with at least two distinct angles.
+  Cover the expected range of strip angles. The march includes the polar
+  drag even when `profile_drag` is false.
+- Omit `dynamic_stall` for the static polar. To model delayed separation,
+  give `"dynamic_stall": {}` with `polars`. This selects the published
+  Goman-Khrabrov defaults. To override them, set `tau1` (relaxation) or
+  `tau2` (delay) in the object. Both are nonnegative multiples of the
+  semichord travel time `c/(2 V)` [s]. Check the trust warnings before
+  you use the loads. The defaults have no calibration for your case.
+
 For a panel run, give the airfoil geometry in `shape`. The default is NACA
 0012. The panel method uses the Morino condition and a prescribed wake.
 It runs on the CPU in float64. A GPU request gives a CPU dispatch note.

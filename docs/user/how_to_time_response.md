@@ -141,6 +141,51 @@ Strips without geometric camber add their polar section moment at each step. The
 
 In free air, the harmonic pitch response with `wake_alignment="body"` is not in general the periodic limit of this march. The two solvers use different steady-wake pitch geometry. Use `wake_alignment="freestream"` when comparing pitch or plunge motions.
 
+### Couple a polar to the wake
+
+Pass `polars` to change the lift and the circulation shed at each step.
+The lattice accepts the same section data as the
+[steady coupling](../theory/viscous_alpha_correction.md). Use a
+`TabulatedAirfoil`, a `LinearAirfoil`, a `PolarTable`, a section polar
+source or a dict keyed by strip, surface, airfoil or `"default"`.
+For example, let `polar` be a measured section table with angles in rad.
+
+```python
+from ventorum.unsteady.dynamic_stall import GomanKhrabrov
+
+run = vt.time_response(
+    aircraft, cond, settings, n_steps=64, initial_wake="steady",
+    polars=polar, dynamic_stall=GomanKhrabrov(),
+    motion={"pitch": lambda t: np.radians(6) * np.sin(4 * t)},
+)
+print(run.trust_notes)
+```
+
+Omit `dynamic_stall` for the static curve. Omit both inputs for the
+original march. With `polars`, the march includes profile drag once,
+even if `profile_drag` is false. Give quarter-chord moment data on all
+strips and use at least two chordwise panels to match lift and moment
+together. Otherwise the march matches lift and adds the available
+moment correction as a couple.
+
+The two inputs also apply to `indicial_response`, `free_flight` and
+both batch calls. Set them once for the batch. Each case has its own
+separation history. The panel solver refuses both inputs. The steady
+base result and the indicial steady derivatives remain references
+without the strip correction. The work estimate counts the lattice
+work and excludes the strip iterations.
+
+`GomanKhrabrov(tau1=1.04, tau2=9.0)` uses the NACA 0015 ramp constants
+in units of local semichord travel time. Supply nonnegative values
+from data for the section if available. Zero for both gives the static
+limit. The model describes trailing-edge separation. It cannot predict
+a leading-edge vortex or the associated sudden change in pitch moment.
+Provide both sides of the static lift peak and cover the delayed angle
+range. Check the maximum number of stalled strips, peak excess over
+static section lift, table limits and convergence in `trust_notes`.
+The constants have no ground correction. See the
+[equations and limits](../theory/unsteady_time_domain.md#viscous-strip-coupling).
+
 ## Ground effect
 
 Set `condition.h` [m] to run over a flat ground plane. The wing, deflected flaps and wake receive mirror images in the ground plane. A mean geometry that touches or crosses the ground raises `GroundStrikeError`, in both single and batch calls. If prescribed motion puts any wing, deflected flap or vortex ring node (the ring lattice extends aft of the trailing edge) at or below the ground, the call raises `InputError` naming the step and time.

@@ -36,11 +36,9 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-
-from ventorum.aero.loads import prandtl_glauert_beta
 
 from ventorum.core.datatypes import (
     Aircraft,
@@ -65,8 +63,10 @@ from ventorum.unsteady.freeflight import (
 )
 from ventorum.unsteady.response import (
     _STORE_OPTIONS,
+    _add_viscous_notes,
     _default_dt_for_lattice,
     _device_execution_notes,
+    _history_section_inputs,
     _initial_wake_note,
     _pack_1d,
     _pack_nd,
@@ -89,6 +89,9 @@ from ventorum.unsteady.timedomain import (
     _validate_profile_drag,
 )
 from ventorum.utils.parallel import run_cases
+
+if TYPE_CHECKING:
+    from ventorum.unsteady.dynamic_stall import GomanKhrabrov
 
 __all__ = [
     "FlightState",
@@ -121,6 +124,8 @@ _FREE_FLIGHT_SHARED_KEYS = frozenset({
     "n_steps",
     "dt",
     "resolution",
+    "polars",
+    "dynamic_stall",
     "gravity",
     "store",
     "coupling_tol",
@@ -266,6 +271,7 @@ class FreeFlightResult:
         Nominal air density [kg/m^3].
     base : SolverResult
         Steady result of the mean state with the selected solver.
+        The lattice reference excludes the optional strip correction.
     trust : TrustScore or None
         Trust score of the mean state with the unsteady warnings added.
     peak_local_mach : float
@@ -588,13 +594,11 @@ def _build_free_flight_result(
             peak_local_mach_time=resp.peak_local_mach_time,
             strip_cl=resp.local_cl,
             force_cl=resp.strip_cl,
-            alpha_eff=lattice.alpha_L0 + resp.local_cl / (
-                np.maximum(lattice.a0, 1e-9) / prandtl_glauert_beta([condition])[0]
-            ),
-            airfoils=lattice.airfoils,
+            **_history_section_inputs(resp, lattice, condition),
             base_totals=base.totals,
             lattice=lattice,
         )
+        _add_viscous_notes(trust, trust_notes, resp.viscous_notes)
 
     wake_note = _initial_wake_note(resp.initial_wake, resp.n_initial_wake, resp.initial_wake_length)
     if wake_note not in trust_notes:
@@ -733,6 +737,8 @@ def free_flight(
     initial_wake: str = "impulsive",
     initial_wake_length: float | None = None,
     profile_drag: bool = False,
+    polars: Any = None,
+    dynamic_stall: GomanKhrabrov | None = None,
 ) -> FreeFlightResult:
     """Compute free flight with a lattice or a closed panel mesh.
 
@@ -840,6 +846,13 @@ def free_flight(
     profile_drag : bool, optional
         For VLM, include section drag and its moment in the march
         and the steady imbalance. Use the same value for trim. Default False.
+    polars : airfoil, PolarTable, SectionPolarSource, dict or None, optional
+        Correct the lattice circulation and include profile drag once as
+        in :func:`ventorum.time_response`. Use a steady initial wake for a
+        trim imbalance that includes this correction.
+    dynamic_stall : GomanKhrabrov or None, optional
+        Apply the separation lag to *polars*. Each coupling trial starts
+        with the last accepted strip state. None uses the static curve.
 
     Returns
     -------
@@ -891,7 +904,7 @@ def free_flight(
     t_end_val = None if t_end is None else _validate_positive_float(t_end, "t_end")
     n_steps_val = None if n_steps is None else _validate_n_steps(n_steps)
 
-    if _uses_panels(settings, resolution):
+    if _uses_panels(settings, resolution, polars, dynamic_stall):
         from ventorum.unsteady._panel import solve_panel_case
 
         return solve_panel_case(
@@ -946,6 +959,9 @@ def free_flight(
         initial_wake=initial_wake,
         initial_wake_length=initial_wake_length,
         profile_drag=profile_drag,
+        aircraft=ac if polars is not None else None,
+        polars=polars,
+        dynamic_stall=dynamic_stall,
     )
 
     return _build_free_flight_result(
@@ -977,6 +993,8 @@ def free_flight_batch(
     store: str = "loads",
     coupling_tol: float = 1.0e-10,
     max_subiterations: int = 20,
+    polars: Any = None,
+    dynamic_stall: GomanKhrabrov | None = None,
     n_jobs: int | str | None = "auto",
 ) -> list[FreeFlightResult]:
     """Run many free-body flight cases of one aircraft and return results in case order.
@@ -1051,6 +1069,10 @@ def free_flight_batch(
     max_subiterations : int, optional
         Shared maximum coupling sub-iterations per step (``>= 1``). Default
         ``20``.
+    polars : airfoil, PolarTable, SectionPolarSource, dict or None, optional
+        Shared section polars as in :func:`free_flight`. Lattice only.
+    dynamic_stall : GomanKhrabrov or None, optional
+        Shared separation model for *polars*. Each case has its own state.
     n_jobs : int, str or None, optional
         Parallel worker count on the CPU (``"auto"``, ``"max"``, ``-1``, or a
         positive integer; see :func:`ventorum.utils.parallel.plan_parallel`).
@@ -1094,7 +1116,7 @@ def free_flight_batch(
         caller="free_flight_batch",
     )
 
-    if _uses_panels(settings, resolution):
+    if _uses_panels(settings, resolution, polars, dynamic_stall):
         from ventorum.unsteady._panel import panel_batch
 
         return panel_batch(
@@ -1155,6 +1177,9 @@ def free_flight_batch(
                 initial_wake=case.get("initial_wake", "impulsive"),
                 initial_wake_length=case.get("initial_wake_length"),
                 profile_drag=profile_drag,
+                aircraft=ac if polars is not None else None,
+                polars=polars,
+                dynamic_stall=dynamic_stall,
             )
             return _build_free_flight_result(
                 resp,
