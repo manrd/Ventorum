@@ -445,15 +445,18 @@ This estimate provides conceptual design drag levels and cross-checks profile-dr
   More than one post-stall branch lowers trust.
 - Use V2 for attached, incompressible flow in free air. It omits crossflow
   transition, spanwise transport and mixing between wakes. Sweep, tips
-  and separation can invalidate the strip approximation. Each untwisted
-  quarter-chord segment must have signed sweep from -5 to 20 deg.
-  The limits describe convergence on a swept rectangular wing.
-  They do not bound the errors on a finite wing.
+  and separation can invalidate the strip approximation. V2 refuses an
+  untwisted quarter-chord segment with signed sweep outside -5 to 20 deg.
+  This is a refusal threshold, not an operating envelope. A two-mesh
+  convergence screen on a swept rectangular wing at 2 deg incidence
+  only set it. It does not bound the errors on a finite wing.
+  Convergence can fail inside it. Later checks lost convergence on the
+  straight wing at 8 deg and at 20 deg sweep and 4 deg on the finer mesh.
   A station with negative skin friction triggers one `strip_separation`
   penalty on the wing. It uses the magnitude of the viscous branch
   penalty, without asserting stall or multiple solutions. A stricter
-  mesh cap still applies. If the iteration fails, CL and Cm are invalid
-  and the solver returns NaN for both. See the
+  mesh cap still applies. If the iteration fails, every wing load is
+  invalid and the solver returns NaN for each of them. See the
   [V2 user guide](../user/how_to_panel3d.md#use-strip-boundary-layers).
 - Streamlined bodies with fineness ratios $f \ge 3$.
 - Clean and conventional aircraft geometries.

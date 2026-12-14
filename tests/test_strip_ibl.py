@@ -408,25 +408,30 @@ def test_separation_reaches_wing_trust(monkeypatch):
 
 
 def test_wake_source_and_aitken(monkeypatch):
-    """A wake-only defect with slope -2 needs an Aitken factor of 1/3."""
+    """A wake-only defect split between the local and outer response needs Aitken."""
     from types import SimpleNamespace
 
     from ventorum.viscous import strip_ibl
 
     # Only the last wake interval has a defect change. Couple its
     # induced speed back to the layer with a known linear response.
+    # The local Newton block holds half of the unit self-influence.
+    # The outer iteration must supply the other half.
     nodes = SHARP.coords[::4]
     lengths = np.linalg.norm(np.diff(nodes, axis=0), axis=1)
     ids = np.arange(len(lengths) + 3)
     row = strip_ibl._Strip(ids, nodes, np.eye(3)[[0, 2]], 1., lengths, np.array([0., 0.1, 0.5, 1.]), np.ones(len(ids)))
-    row.bind(np.zeros((len(ids), len(ids))))
+    row.bind(0.5 * np.eye(len(ids)))
     panel = SimpleNamespace(baseline=lambda condition: np.zeros(len(ids)), response=np.eye(len(ids)))
     fields = []
 
     def layer(setup, previous, tol, max_iter):
+        # Solve q = q_inv + k sigma with the local law sigma = 1 - 2 q.
         fields.append(setup.sys.q_inv[-1])
+        k = setup.sys.q_src[-1, -1]
+        sigma = (1 - 2 * fields[-1]) / (1 + 2 * k)
         state = strip_ibl.vii.CaseState(np.zeros((setup.n_st, 3)), setup.n // 2)
-        state.x[-1, 1] = (1 - 2 * fields[-1]) * setup.sys.wake_len[-1]
+        state.x[-1, 1] = sigma * setup.sys.wake_len[-1]
         return strip_ibl.vii.NewtonResult(state, np.ones(setup.n_st), True, 1, 0., "")
 
     monkeypatch.setattr(strip_ibl, "_solve_layer", layer)
@@ -434,7 +439,9 @@ def test_wake_source_and_aitken(monkeypatch):
     monkeypatch.setattr(strip_ibl.vii, "_residual_at_one", lambda setup, state: 0.)
     monkeypatch.setattr(strip_ibl.vii, "_update_structure", lambda setup, state: False)
     source, _, _, history, _ = strip_ibl._iterate([row], panel, FLOW, 9., (1., 1.), 1e-6, 3, 0.75)
-    np.testing.assert_allclose(fields, [0., 0.75, 1 / 3], rtol=1e-12, atol=1e-14)
+    # The outer map has slope -1/2. Aitken gives the exact step 2/3
+    # on the second update, so the third sweep reaches 1/3.
+    np.testing.assert_allclose(fields, [0., 0.1875, 1 / 6], rtol=1e-12, atol=1e-14)
     assert history[-1] < 1e-6
     assert source[-1] == pytest.approx(1 / 3)
 

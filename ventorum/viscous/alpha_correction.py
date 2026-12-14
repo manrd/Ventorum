@@ -2285,8 +2285,10 @@ def solve_viscous(
         solve the strip integral boundary layers on the thick panel mesh
         and update the wall and wake sources. Give None for ``polars``.
         This option requires Morino Kutta, sharp sections and steady
-        incompressible free air. Each quarter-chord segment must have
-        sweep from -5 to 20 deg. It uses the CPU in float64.
+        incompressible free air. It refuses a quarter-chord segment with
+        sweep outside -5 to 20 deg. This threshold comes from a screen
+        at 2 deg only and is not an operating envelope. It uses the CPU
+        in float64.
     ncrit : float
         Critical amplification exponent [-] for free transition in V2.
     xtr : tuple of float
@@ -2328,8 +2330,10 @@ def solve_viscous(
         sets lift and moment. The strip wake losses give ``totals.CDp``.
         See ``details["strip_ibl"]`` for the stations of each strip and
         ``details["CD_friction"]`` for the separate friction estimate [-].
-        If V2 fails to converge, CL, Cm, span efficiency, profile drag
-        and total drag are NaN. Use the panel field for diagnosis only.
+        If V2 fails to converge, every wing load is NaN: CL, CDi, CY,
+        Cl, Cm, Cn, span efficiency, profile drag, total drag and the
+        near-field and Trefftz diagnostics. Use the panel field for
+        diagnosis only.
         The fields below describe V1. ``totals.CDp`` is the
         profile drag from the polars at the solved angles and ``totals.CDi``
         the induced drag. ``details`` holds ``delta`` [rad] and

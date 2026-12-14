@@ -29,11 +29,19 @@ from ventorum.viscous.strip_panel import StripPanel
 
 _N_WAKE = 30  # Ventorum-2D default, over one reference chord.
 _MIN_INTERVALS = 40  # Layer intervals per side on the panel section.
-_SWEEP_RANGE_DEG = (-5.0, 20.0)  # Two-grid convergence check on a swept rectangular wing.
+# Refusal threshold, not an operating envelope. A two-grid convergence
+# screen on a swept rectangular wing at 2 deg only set these limits.
+# Convergence can fail inside them at other incidences and on finer grids.
+_SWEEP_RANGE_DEG = (-5.0, 20.0)
 
 
 def _check_sweep(surface):
-    """Check the signed quarter-chord sweep [deg] of each untwisted segment."""
+    """Refuse a segment outside the quarter-chord sweep threshold [deg].
+
+    Check the signed sweep of each untwisted segment. The threshold
+    comes from a convergence screen at 2 deg incidence only. A segment
+    inside it can still fail to converge.
+    """
     sections = sorted(surface.sections, key=lambda section: section.y_frac)
     eta = np.array([section.y_frac for section in sections])
     chord = np.array([section.chord for section in sections])
@@ -404,8 +412,10 @@ class _StripCoupling(_PanelCoupling):
                     if note:
                         notes.append(f"Strip {i}. {note}")
         if not result.converged:
-            totals.CL = totals.Cm = totals.e = np.nan
-            notes.append("The V2 strip iteration did not converge. CL and Cm are invalid. "
+            # Every wing load comes from the invalid source field.
+            for name in ("CL", "CDi", "e", "Cl", "Cm", "Cn", "CY", "CDi_nearfield", "CY_farfield", "Cn_trefftz"):
+                setattr(totals, name, np.nan)
+            notes.append("The V2 strip iteration did not converge. All wing loads are invalid. "
                          "Use the last panel state for diagnostics only.")
         full = [dict(row) for row in self.full(np.asarray(data, dtype=object))]
         cd = np.array([r["Cd"] if result.converged else np.nan for r in full])

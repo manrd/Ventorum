@@ -206,12 +206,16 @@ rates and `panel_kutta="morino"`. Each strip must have one skin row
 and one shedding edge. A control that splits a strip into several
 rows can prevent a solve.
 
-Keep the quarter-chord sweep of **each segment** between 5 deg
-forward and 20 deg aft, inclusive. V2 checks the untwisted geometry,
-including taper and explicit section offsets. A short segment at a
-rounded tip can exceed the limit even if the main wing is straight.
-The limits come from convergence checks on two meshes at low incidence.
-They do not establish accuracy or guarantee convergence within the range.
+V2 refuses a wing with quarter-chord sweep outside 5 deg forward to
+20 deg aft on **any segment**. This is a refusal threshold, not an
+operating envelope. V2 checks the untwisted geometry, including taper
+and explicit section offsets. A short segment at a rounded tip can
+exceed the threshold even if the main wing is straight. The threshold
+comes from a convergence screen on two meshes at 2 deg incidence only.
+It does not establish accuracy or convergence inside the range. Later
+checks lost convergence inside it: on the straight AR 8 wing at 8 deg
+(6 x 64 mesh), and at 20 deg sweep and 4 deg on the 8 x 64 mesh.
+Expect more failures at higher incidence, higher sweep and finer meshes.
 
 The viscous wake sheet follows body `+x` for one local chord. Its
 direction stays fixed at incidence. The cut ends the calculation of
@@ -252,9 +256,11 @@ before a trip. The trip model omits the drag of the roughness itself.
 
 * Check `converged` and `totals.trust` first. A failed wake join on even
   one strip gives `UNRELIABLE` and a note. If the coupling fails,
-  **CL and Cm are invalid**. The solver returns NaN for `totals.CL`,
-  `totals.Cm`, span efficiency, profile drag and total drag.
-  Use the last panel field and strip values only for diagnosis.
+  **all wing loads are invalid**. The solver returns NaN for `totals.CL`,
+  `totals.CDi`, `totals.CY`, `totals.Cl`, `totals.Cm`, `totals.Cn`,
+  span efficiency, profile drag, total drag and the near-field and
+  Trefftz diagnostics. Use the last panel field and strip values only
+  for diagnosis.
 * Read `details["x_transition"]` and `details["separated"]` in strip
   order, with upper then lower columns. Each entry of `details["strip_ibl"]`
   gives the local skin friction `Cf`, wake data and solution status.
