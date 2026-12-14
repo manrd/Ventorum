@@ -177,8 +177,8 @@ pass count and `rejected_sawtooth` counts oscillating roots.
 
 For the rectangular wing with the completed polar, the default
 section point still fails at 26 and 30 deg with 10 panels per semi-span.
-Even two converged angles with the same stall pattern can show an
-abrupt change in a strip angle.
+Two adjacent converged angles with the same stall pattern can be on
+different branches. In this case `branch_change` stays false.
 See the [mesh and sweep limits](../theory/viscous_alpha_correction.md#known-limits-on-the-rectangular-wing)
 before you use this model past stall.
 

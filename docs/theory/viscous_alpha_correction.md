@@ -548,11 +548,16 @@ The list can change with the start and numerical round-off.
 The separate positive sweep uses 10 panels per semi-span and 150 steps
 per pass. The Weissinger sweep from 15 to 30 deg failed at 25 to 28 and 30 deg.
 The quarter-chord sweep converged at every angle.
-Between 23 and 24 deg, the largest change in a Weissinger strip angle
-was 3.174 deg. This exceeds the 3 deg continuity check in the test.
-Both roots passed the circulation check. The post-stall strip pattern
-did not change. Inspect the strip angles even when `branch_change`
-is false. Compare lift only on meshes that have a solution.
+In the Weissinger sweep, the roots at 23 and 24 deg are on different
+branches. Both are restart roots, both pass the circulation check and
+both have the same post-stall strip pattern. Thus `branch_change` is
+false. A continuation of the 23 deg root in small steps of incidence
+reaches a different root at 24 deg, and one strip angle moves in the
+opposite direction. The mask of post-stall strips cannot detect this
+type of branch change. Inspect the strip angles even when
+`branch_change` is false. The circulation check also accepts some
+roots in which single strips stall between attached strips. Compare
+lift only on meshes that have a solution.
 A failed search does not prove that a solution is absent. A small
 residual does not establish physical accuracy.
 
