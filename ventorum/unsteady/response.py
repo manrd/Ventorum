@@ -1047,9 +1047,18 @@ def time_response(
         ``beta`` [rad], ``phi`` [rad], and optional ground height ``h`` [m].
         Must satisfy Mach <= 0.3. The body rates ``p``, ``q``, ``r`` must be 0.
     settings : SolverSettings or None, optional
-        Use "auto" or "vlm" for rings. Use "panel3d" for a closed
-        source-doublet surface with Morino Kutta on the CPU. Set
-        ``condition.mach`` to None or zero for the panel method.
+        Use ``"auto"`` or ``"vlm"`` for the vortex lattice. For a closed
+        source-doublet surface, use ``"panel3d"`` with ``condition.mach``
+        set to None or zero. Choose ``panel_kutta="morino"`` (default)
+        or ``panel_kutta="pressure"`` on the CPU or GPU. Check
+        ``trust_notes`` for pressure Kutta convergence.
+
+        With ``panel_backend="auto"``, the march follows the device
+        setting. Use ``"numpy"`` or ``"numba"`` for the CPU, or ``"gpu"``
+        for CUDA. If CUDA or Warp is unavailable, the march uses the
+        CPU. If GPU memory is insufficient, automatic selection uses
+        the CPU and an explicit GPU request raises ``MemoryError``.
+        The result notes give the reason for the device choice.
     resolution : float, optional
         Positive factor [-] for the panel chord count (default 20).
         Round to the nearest integer. The default panel step [s] is the
@@ -1105,7 +1114,9 @@ def time_response(
         to correct the lattice circulation. Include profile drag once, regardless
         of *profile_drag*. None keeps the original lattice march.
     dynamic_stall : GomanKhrabrov or None, optional
-        Apply the separation lag to *polars*. None uses the static curve.
+        Apply the separation lag to the lattice section data. Requires
+        *polars*. None uses the static curve. The panel march refuses
+        both *polars* and *dynamic_stall*.
     estimate_only : bool, optional
         Return the agent work estimate in equivalent kernel pair evaluations
         [-] without a solve. Check *motion*, *controls*, *gust* and the wake
@@ -1247,9 +1258,7 @@ def time_response_batch(
     kernel threads per case from the plan). Because workers are threads,
     unpicklable Python callables in *cases* (``motion``, ``controls``,
     ``gust``) work without pickling. When the GPU device is active for VLM
-    (``ventorum.gpu.get_device() == "gpu"``, or ``"auto"`` with at least
-    :data:`ventorum.unsteady.timedomain.GPU_MIN_BOUND_RINGS` bound rings),
-    cases run one after another on the GPU.
+    or the panel method, cases run one after another on the GPU.
 
     Parameters
     ----------
@@ -1261,9 +1270,18 @@ def time_response_batch(
         ``alpha`` [rad], ``beta`` [rad], ``phi`` [rad], and optional ground
         height ``h`` [m]. Must satisfy Mach <= 0.3 with zero steady body rates.
     settings : SolverSettings or None, optional
-        Use "auto" or "vlm" for rings. Use "panel3d" for a closed
-        source-doublet surface with Morino Kutta on the CPU. Set
-        ``condition.mach`` to None or zero for the panel method.
+        Use ``"auto"`` or ``"vlm"`` for the vortex lattice. For a closed
+        source-doublet surface, use ``"panel3d"`` with ``condition.mach``
+        set to None or zero. Choose ``panel_kutta="morino"`` (default)
+        or ``panel_kutta="pressure"`` on the CPU or GPU. Check
+        ``trust_notes`` for pressure Kutta convergence.
+
+        With ``panel_backend="auto"``, the march follows the device
+        setting. Use ``"numpy"`` or ``"numba"`` for the CPU, or ``"gpu"``
+        for CUDA. If CUDA or Warp is unavailable, the march uses the
+        CPU. If GPU memory is insufficient, automatic selection uses
+        the CPU and an explicit GPU request raises ``MemoryError``.
+        The result notes give the reason for the device choice.
     resolution : float, optional
         Positive factor [-] for the panel chord count (default 20).
         Round to the nearest integer. The default panel step [s] is the
@@ -1291,7 +1309,8 @@ def time_response_batch(
     polars : airfoil, PolarTable, SectionPolarSource, dict or None, optional
         Shared section polars as in :func:`time_response`. Lattice only.
     dynamic_stall : GomanKhrabrov or None, optional
-        Shared separation model for *polars*. Each case has its own state.
+        Shared lattice separation model. Requires *polars*. Each case
+        has its own state. The panel march refuses both inputs.
     n_jobs : int, str or None, optional
         Parallel worker count on the CPU (``"auto"``, ``"max"``, ``-1``, or a
         positive integer; see :func:`ventorum.utils.parallel.plan_parallel`).
@@ -1501,9 +1520,18 @@ def indicial_response(
         ``beta`` [rad], ``phi`` [rad], and optional ground height ``h`` [m].
         Must satisfy Mach <= 0.3. The body rates ``p``, ``q``, ``r`` must be 0.
     settings : SolverSettings or None, optional
-        Use "auto" or "vlm" for rings. Use "panel3d" for a closed
-        source-doublet surface with Morino Kutta on the CPU. Set
-        ``condition.mach`` to None or zero for the panel method.
+        Use ``"auto"`` or ``"vlm"`` for the vortex lattice. For a closed
+        source-doublet surface, use ``"panel3d"`` with ``condition.mach``
+        set to None or zero. Choose ``panel_kutta="morino"`` (default)
+        or ``panel_kutta="pressure"`` on the CPU or GPU. Check
+        ``trust_notes`` for pressure Kutta convergence.
+
+        With ``panel_backend="auto"``, the march follows the device
+        setting. Use ``"numpy"`` or ``"numba"`` for the CPU, or ``"gpu"``
+        for CUDA. If CUDA or Warp is unavailable, the march uses the
+        CPU. If GPU memory is insufficient, automatic selection uses
+        the CPU and an explicit GPU request raises ``MemoryError``.
+        The result notes give the reason for the device choice.
     resolution : float, optional
         Positive factor [-] for the panel chord count (default 20).
         Round to the nearest integer. The default panel step [s] is the
@@ -1536,7 +1564,9 @@ def indicial_response(
         Section polars as in :func:`time_response` for both lattice marches.
         The steady reference excludes this correction.
     dynamic_stall : GomanKhrabrov or None, optional
-        Apply the separation lag to *polars*. None uses the static curve.
+        Apply the separation lag to the lattice section data. Requires
+        *polars*. None uses the static curve. The panel march refuses
+        both *polars* and *dynamic_stall*.
     estimate_only : bool, optional
         Return the agent work estimate in equivalent kernel pair evaluations
         [-] for two marches without a solve. An unloaded lattice can use one.

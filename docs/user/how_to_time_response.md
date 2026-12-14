@@ -54,7 +54,7 @@ Choose `solver_type="panel3d"` to include the section thickness. Set the
 Keep the same motion, control angles [rad] and gust field [m/s].
 Use separate control edges so that the sealed transitions do not overlap.
 Use `mach=None` or zero. The march uses an inviscid pressure force and a
-prescribed wake. It refuses `profile_drag=True`.
+prescribed wake. It refuses `profile_drag=True`, `polars` and `dynamic_stall`.
 
 The default `panel_kutta="morino"` sets the new wake strength from the
 upper and lower doublets. For equal pressure at the trailing edge, set
@@ -241,11 +241,11 @@ cases = [
 results = vt.time_response_batch(aircraft, cond, settings, cases=cases, n_steps=48, n_jobs="auto")
 ```
 
-- Shared arguments (`geometry`, `condition`, `settings`, `t_end` or `n_steps`, `dt`, `store`) are passed once at the top level.
+- Pass shared arguments once at the top level. These include `geometry`, `condition`, `settings`, `t_end` or `n_steps`, `dt` and `store`. Share `resolution` for panels or `polars` and `dynamic_stall` for the lattice.
 - Each dict in `cases` accepts `motion`, `controls`, `gust`, `profile_drag`, `initial_wake` and `initial_wake_length`. An empty `cases` list raises `InputError`. An unknown key or a shared key inside a case raises `InputError` naming the case index and key.
 - Results return in case order as `list[TimeResponseResult]`. If a case fails, its error is raised with `cases[i]` in the message (no partial list).
 - On the CPU, cases run in parallel worker threads via the two-level parallel plan of `ventorum.utils.parallel` (`n_jobs="auto"` by default, or `1`, `2`, `-1`, `"max"`). Because workers are threads, Python callables (such as lambdas and closures) work without pickling.
-- On the GPU (`ventorum.gpu.set_device("gpu")`, or `"auto"` at 256 or more bound rings), cases run one after another on the GPU.
+- GPU cases run one after another. In automatic mode the lattice solver selects an available GPU at 256 or more bound rings. The panel solver uses the panel cost model or the panel count.
 
 The `ventorum_time_response` and `ventorum_time_response_batch` tools report
 `gust_velocity_m_s` [m/s] and `peak_local_mach_time_s` [s] for each case.

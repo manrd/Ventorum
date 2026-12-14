@@ -126,6 +126,7 @@ def test_airfoil_polar_ventorum2d_naca0012():
     assert res["status"] == "success", res
     assert res["source"] == "ventorum2d"
     assert "options" in res
+    assert res["options"]["base_drag"] is False
     assert "warnings" in res
     assert "alpha" not in res  # one key per output
     assert len(res["alpha_deg"]) == 5
@@ -138,6 +139,49 @@ def test_airfoil_polar_ventorum2d_naca0012():
     assert res["Cl"][4] > res["Cl"][0]
     assert res["transition_positions"] is not None
     assert len(res["transition_positions"]) == 5
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("base_drag", [False, True])
+def test_airfoil_polar_base_drag_matches_python_and_mcp(base_drag):
+    """Use an open edge and a moment reference away from the quarter chord."""
+    from ventorum.panel2d.viscous import solve_viscous
+
+    args = {"section": "0012", "Re": 1e6, "alphas_deg": [2.0], "n_panels": 120,
+            "moment_ref": [0.5, 0.1], "base_drag": base_drag}
+    shape = airfoil("0012").normalized().repanel(n_panels=120)
+    expected = solve_viscous(shape, [2.0], 1e6, chord_ref=1.0, moment_ref=(0.5, 0.1),
+                             tol=1e-4, base_drag=base_drag)
+    assert np.all(expected.converged)
+    name = "ventorum_airfoil_polar"
+    msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}
+    reply = json.loads(handle_message(json.dumps(msg)))["result"]
+    assert reply["isError"] is False, reply
+    for result in (call_tool(name, args), json.loads(reply["content"][0]["text"])):
+        strict_json(result)
+        assert result["status"] == "success", result
+        assert result["options"]["base_drag"] is base_drag
+        assert result["converged"] == [True]
+        for key, digits in (("Cl", 6), ("Cd", 7), ("Cm", 6)):
+            assert result[key] == [round(float(x), digits) for x in np.atleast_1d(getattr(expected, key))]
+
+
+def test_airfoil_base_drag_schema_and_validation(no_subprocess):
+    """Only Ventorum-2D can add base drag. Reject invalid requests before a solve."""
+    schemas = {s["name"]: s["inputSchema"]["properties"] for s in get_tool_schemas("mcp")}
+    name = "ventorum_airfoil_polar"
+    prop = schemas[name]["base_drag"]
+    assert prop["type"] == "boolean" and prop["default"] is False
+    assert "base_drag" not in schemas["ventorum_airfoil_geometry"]
+    args = {"section": "0012", "Re": 1e6, "alphas_deg": [2.0]}
+    for value in (1, "true", None):
+        result = call_tool(name, {**args, "base_drag": value})
+        assert result["error"]["type"] == "invalid_input"
+        assert "base_drag" in result["error"]["message"]
+    result = _mcp_call(name, {**args, "source": "xfoil", "base_drag": True})
+    assert result["error"]["type"] == "invalid_method"
+    assert "base_drag" in result["error"]["message"]
+    assert no_subprocess == []
 
 
 def test_airfoil_polar_limits_blas_for_probe_and_sweep(monkeypatch):

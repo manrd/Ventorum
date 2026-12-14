@@ -289,15 +289,24 @@ For a lattice run, all five tools accept the top-level inputs `polars` and
   you use the loads. The defaults have no calibration for your case.
 
 For a panel run, give the airfoil geometry in `shape`. The default is NACA
-0012. The panel method uses the Morino condition and a prescribed wake.
+0012. The panel method uses a prescribed wake. The default
+`settings.panel_kutta="morino"` sets the wake strength from the doublet
+jump. Use `"pressure"` to match the pressures at the trailing edge.
+Both choices use the same work estimate. Check `settings_used.panel_kutta`
+and `trust_notes` on each result. For pressure Kutta, the notes give
+the maximum Newton iteration count and the largest absolute edge
+pressure jump. An indicial response reports both marches. If the iteration
+fails, the solver keeps the last iterate and reduces the trust score.
+
 Set `settings.panel_backend` to `"gpu"` to request a CUDA march or
-`"auto"` to use the device setting and the panel cost model. Check
-`device` and `precision` on each result. The notes give the reason
-for a CPU fallback.
-Omit `profile_drag` and positive `mach`. The panel method accepts
-`settings.panel_backend`, `settings.panel_chord_spacing` (`"cosine"` or
-`"uniform"`), `settings.panel_kutta` (`"morino"`) and
-`settings.panel_wake_length_m` [m].
+`"auto"` to use the device setting and the panel cost model. Use
+`"numpy"` or `"numba"` for the CPU. Check `device`, `precision` and
+`notes` on each result. If CUDA or Warp is unavailable, the march uses
+the CPU and gives the reason. If GPU memory is insufficient, automatic
+selection uses the CPU. An explicit GPU request fails in this case.
+Omit `polars`, `dynamic_stall`, `profile_drag` and positive `mach`.
+The panel method also accepts `settings.panel_chord_spacing` (`"cosine"`
+or `"uniform"`) and `settings.panel_wake_length_m` [m].
 
 All five tools accept the top-level `resolution` for a panel run.
 This positive factor (default 1) multiplies `settings.n_chord` (4 to 200,
@@ -341,6 +350,7 @@ keep their existing `controls` and `controls_dot` keys.
 - `ventorum_airfoil_polar`: lift, drag and pitching-moment polar of one airfoil section.
   - Give `section` and `Re`. Give the angles in `alphas_deg` or use the range keys `alpha_start_deg`, `alpha_end_deg` and `alpha_step_deg` [deg].
   - Select `source` as `"ventorum2d"` (default) or `"xfoil"`. The optional `flap` object is described below. For ground effect with Ventorum-2D, give `h_c`, the height of the quarter chord in chords (0.05 to 500). Omit it for free air.
+  - For Ventorum-2D, set `base_drag` to `true` to add the base pressure loss of a blunt trailing edge to `Cd`. The solver transfers the force to `moment_ref` for `Cm`. The default is `false`. Check `options.base_drag` in the result. The correction assumes a fully separated turbulent base. It can overestimate drag when the gap is smaller than the boundary-layer thickness. XFOIL refuses `base_drag=true` with `invalid_method`.
   - Set `n_panels` from 10 to 1000 (default 160) and `ncrit` from 1 to 20 (default 9). Set `xtr_top` and `xtr_bottom` as fractions of the section chord. The default 1 gives free transition.
   - Set `max_iter` from 1 to 200. Ventorum-2D uses this limit per Newton solve (default 50). One angle can require several solves for continuation or retries. XFOIL uses the limit per angle (default 100).
   - For Ventorum-2D, `chord_ref` (0.1 to 10 section chords) sets the reference for the coefficients and Reynolds number. Give `moment_ref` as `[x, y]` in section chords, each from -10 to 10. The defaults use the normalized section before repaneling or flap deflection. For a NACA designation they are 1 and `[0.25, 0]`. The wake stays one section chord long. The input and output transition fractions always use the section chord.

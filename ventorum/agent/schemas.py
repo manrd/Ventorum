@@ -187,6 +187,12 @@ AIRFOIL_POLAR_PROPS: dict[str, dict[str, Any]] = {
     "flap": _FLAP_PROP,
     "h_c": _num("Height of the quarter chord above the ground, in chords [-]. Omit for free air. "
                 "Only source 'ventorum2d'.", minimum=MIN_AIRFOIL_H_C, maximum=MAX_AIRFOIL_H_C),
+    "base_drag": {
+        "type": "boolean",
+        "default": False,
+        "description": "Add the base pressure loss of a blunt trailing edge to Cd and transfer the "
+                       "force to the moment reference point. Only source 'ventorum2d'.",
+    },
     "source": {
         "type": "string",
         "enum": ["ventorum2d", "xfoil"],
@@ -1292,8 +1298,9 @@ PANEL_SETTINGS_SCHEMA: dict[str, Any] = {
 
 _PANEL_MARCH_PROPS = {
     "panel_backend": {**PANEL_SETTINGS_PROPS["panel_backend"],
-                      "description": "Panel kernel choice. A GPU request uses the CPU and gives a note."},
-    "panel_kutta": {"type": "string", "enum": ["morino"], "description": "Use the Morino condition."},
+                      "description": "Use 'auto' (default) to select the CPU or GPU. Choose 'numpy' or 'numba' "
+                                     "for the CPU or 'gpu' for CUDA. The notes explain any CPU fallback."},
+    "panel_kutta": PANEL_SETTINGS_PROPS["panel_kutta"],
     "panel_chord_spacing": {"type": "string", "enum": ["cosine", "uniform"],
                             "description": "Chordwise panel spacing. Default 'cosine'."},
     "panel_wake_length_m": _num("Length of the steady panel wake [m].", exclusiveMinimum=0),
@@ -1302,11 +1309,12 @@ _MARCH_SETTINGS_SCHEMA = _obj({
     **SETTINGS_PROPS,
     **_PANEL_MARCH_PROPS,
     "solver": {"type": "string", "enum": ["auto", "vlm", "panel3d"],
-               "description": "Use 'vlm' (default with 'auto') or 'panel3d' (CPU, float64)."},
+               "description": "Use 'vlm' (default with 'auto') or 'panel3d'. Both support the CPU and GPU."},
     "n_chord": _int("Chordwise count before scaling. Use 1 to 64 for VLM or 4 to 200 for panel3d (default 20).",
                     minimum=1, maximum=200),
 }, "Time march settings. Only panel3d accepts panel_* keys. Only VLM accepts fixed_control_points "
-   "and report_condition. Use shape for the panel airfoil. Panel runs are inviscid. Omit mach and profile_drag.")
+   "and report_condition. Use shape for the panel airfoil. Panel runs are inviscid. Omit mach, profile_drag, "
+   "polars and dynamic_stall. For pressure Kutta, check trust_notes for convergence and the edge pressure jump.")
 _MARCH_RESOLUTION = _num("Positive factor for the panel chord count [-]. The default step scales inversely.",
                          exclusiveMinimum=0, default=1.0)
 _MARCH_DT = _num("Time step [s]. Divide the mean trailing-edge panel length (VLM) or mean chordwise "
@@ -2161,7 +2169,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "surfaces and convected gusts or horizontal wind shear. Give exactly one of t_end_s or "
             "n_steps. Use initial_wake='steady' to start from the mean flow. "
             "The work budget counts wake and body influences and dense solves. "
-            "VLM uses the CPU or GPU. Choose settings.solver='panel3d' for the CPU panel method."
+            "Choose settings.solver='panel3d' for the panel method. Both methods run on the CPU or GPU."
         ),
         "parameters": {
             "type": "object",
@@ -2211,8 +2219,8 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "of the mean state so a trimmed body stays at rest from t = 0. A run that reaches the "
             "ground stops with a note. Give exactly one of t_end_s or n_steps. Work estimate is "
             "max_subiterations (default 20, the worst-case coupling sub-iterations) times the time-march "
-            "estimate of ventorum_time_response. VLM uses the CPU or GPU. "
-            "Choose settings.solver='panel3d' for the CPU panel method."
+            "estimate of ventorum_time_response. Choose settings.solver='panel3d' for the panel method. "
+            "Both methods run on the CPU or GPU."
         ),
         "parameters": {
             "type": "object",
@@ -2327,7 +2335,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "'alpha' (Wagner incidence step), 'gust' (Kussner sharp-edged vertical gust at the leading edge), "
             "or 'control' (named control-surface step). Runs in free air or flat-ground effect. "
             "Returns peak_local_mach_time_s [s] for the time of the peak local Mach number. "
-            "VLM uses the CPU or GPU. Choose settings.solver='panel3d' for the CPU panel method."
+            "Choose settings.solver='panel3d' for the panel method. Both methods run on the CPU or GPU."
         ),
         "parameters": {
             "type": "object",
@@ -2370,7 +2378,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "ventorum_time_response_batch",
         "description": (
             "Run many time-domain aerodynamic response cases of one aircraft in one call, "
-            "in parallel on the CPU (panel3d or VLM) or sequentially on the GPU (VLM). Return the outputs "
+            "in parallel on the CPU or sequentially on the GPU with panel3d or VLM. Return the outputs "
             "in case order plus a short executive summary. Each result includes gust_velocity_m_s [m/s] "
             "and peak_local_mach_time_s [s]. Each item in 'cases' holds only "
             "per-case keys (motion, controls, gust, profile_drag, initial_wake, initial_wake_length_m). "
@@ -2418,7 +2426,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "ventorum_free_flight_batch",
         "description": (
             "Run many free-body flight cases of one aircraft in one call, in parallel on the CPU "
-            "or sequentially on the GPU (VLM only). Return the per-case outputs in case order plus a "
+            "or sequentially on the GPU with panel3d or VLM. Return the per-case outputs in case order plus a "
             "short executive summary. Each result includes gust_velocity_m_s [m/s] and peak_local_mach_time_s [s]. "
             "Each item in 'cases' holds only per-case keys (dofs, "
             "initial_state, motion, controls, thrust, gust, profile_drag, initial_wake, initial_wake_length_m). "

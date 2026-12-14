@@ -8,11 +8,19 @@ Use `SolverSettings(solver_type="panel3d")` for a closed surface. Choose
 `resolution` as in the [panel time response](how_to_time_response.md#use-the-3d-panel-method).
 It scales the chord mesh and the reciprocal time step together.
 Use the same mass, inertia tensor, state feedback, thrust, gust and
-`dofs` inputs. The panel march uses the same device selection as
-`time_response`. On CUDA the solver saves the accepted wake and
+`dofs` inputs. Use `panel_kutta="morino"` (default) or
+`panel_kutta="pressure"` on the CPU or GPU. Check `trust_notes` for
+pressure Kutta convergence at the accepted steps.
+
+The panel march uses the same device selection as `time_response`.
+If CUDA or Warp is unavailable, the solver uses the CPU. If GPU memory
+is insufficient, automatic selection uses the CPU and an explicit GPU
+request raises `MemoryError`. Check `notes` for the device choice.
+On CUDA the solver saves the accepted wake and
 doublet history on the device. It restores them before each trial
 and discards the residual of a rejected trial. Omit
-`profile_drag` and `mach`. For trim, set `initial_wake="steady"` and use
+`polars`, `dynamic_stall`, `profile_drag` and `mach`. For trim, set
+`initial_wake="steady"` and use
 the steady imbalance from this solver with the same resolution and
 control commands. Its drag comes from surface pressures.
 
@@ -21,7 +29,8 @@ With `dofs=()`, the prescribed history gives the same loads as
 the thick skin, including the moving flap, before it applies the
 ground images. At contact it returns the last valid sample and sets
 `ground_contact_step` to the rejected step. A batch gives each case a
-separate wake and uses the same CPU thread plan as a lattice batch.
+separate wake. CPU batches use the same thread plan as a lattice
+batch. GPU cases run one after another.
 
 ## Inputs
 
@@ -153,7 +162,7 @@ results = vt.free_flight_batch(
 )
 ```
 
-- Shared arguments (`geometry`, `condition`, `settings`, `mass`, `inertia`, `cg`, `t_end` or `n_steps`, `dt`, `gravity`, `store`, `coupling_tol`, `max_subiterations`) are passed once at the top level.
+- Pass shared arguments once at the top level. These include `geometry`, `condition`, `settings`, `mass`, `inertia`, `cg`, `t_end` or `n_steps`, `dt`, `gravity`, `store`, `coupling_tol` and `max_subiterations`. Share `resolution` for panels or `polars` and `dynamic_stall` for the lattice.
 - Each dict in `cases` accepts `dofs`, `initial_state`, `motion`, `controls`, `thrust`, `thrust_point`, `gust`, `profile_drag`, `initial_wake` and `initial_wake_length`. An empty `cases` list raises `InputError`. An unknown key or a shared key inside a case raises `InputError` naming the case index and key.
 - Results return in case order as `list[FreeFlightResult]`. If a case fails, its error is raised with `cases[i]` in the message (no partial list).
 - On the CPU, cases run in parallel worker threads (`n_jobs="auto"` by default), so Python callables (including state-dependent `controls` and `thrust` lambdas) work without pickling. On the GPU, cases run one after another.
