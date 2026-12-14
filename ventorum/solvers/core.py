@@ -5,8 +5,9 @@ Solver kernels shared by the public solver classes.
 * :func:`solve_vlm`: vortex-lattice method. Flow tangency at the control
   points: ``(V_inf + v) . n_bc = 0``.
 * :func:`solve_llt_linear`: linear numerical lifting line of Phillips &
-  Snyder (2000). At the middle of each bound vortex the Kutta-Joukowski lift
-  equals the section lift ``a0 (alpha - alpha_L0)``.
+  Snyder (2000). The Kutta-Joukowski lift equals the section lift
+  ``a0 (alpha - alpha_L0)``. Swept surfaces use the three-quarter-chord
+  point of Weissinger with the section correction of Cayon et al.
 * :func:`solve_llt_nonlinear`: the same lifting-line equations with the
   section lift taken from the polar, solved by Newton's method with a line
   search (Phillips & Snyder 2000, Phillips 2004).
@@ -15,6 +16,8 @@ References
 ----------
 W. F. Phillips and D. O. Snyder, "Modern adaptation of Prandtl's classic
 lifting-line theory", Journal of Aircraft 37(4), 2000, pp. 662-670.
+J. Weissinger, "The lift distribution of swept-back wings", NACA TM 1120, 1947.
+O. Cayon, M. Gaunaa and R. Schmehl, Energies 16, 3061, 2023, section 2.2, eq. 3.
 """
 
 from __future__ import annotations
@@ -39,7 +42,7 @@ from ventorum.aero.system import (
     rotation_velocity,
     side_direction,
 )
-from ventorum.aero.vortex import HorseshoeSet, influence_matrix, velocity_tensor_unknowns
+from ventorum.aero.vortex import HorseshoeSet, induced_velocity, influence_matrix, velocity_tensor_unknowns
 from ventorum.core.datatypes import FlightCondition, TabulatedAirfoil
 from ventorum.core.errors import ValidityError
 from ventorum.core.trust import check_mach_scope
@@ -450,6 +453,8 @@ def _llt_strip_data(lattice: VortexLattice, umap: UnknownMap) -> dict[str, np.nd
     key = ("llt_strip_data", umap.symmetric)
     sd = lattice.geom_cache.get(key)
     if sd is None:
+        from ventorum.core.trust import _llt_weissinger_mask
+
         s = lattice.panel_strip[umap.unknown_panels]
         sd = {
             "strip": s,
@@ -460,10 +465,27 @@ def _llt_strip_data(lattice: VortexLattice, umap: UnknownMap) -> dict[str, np.nd
             "a0": np.maximum(lattice.a0[s], 1e-6),
             "alpha_L0": lattice.alpha_L0[s],
         }
+        swept = _llt_weissinger_mask(lattice)[s]
+        if np.any(swept):
+            # J. Weissinger (1947) and O. Cayon, M. Gaunaa and R. Schmehl
+            # (2023), eq. 3. At half a chord behind a streamwise section's
+            # vortex, its 2D velocity per unit circulation is -n/(pi c).
+            # Remove it once, after the mirror and image sources are folded.
+            chord = lattice.chord[s, None]
+            sd["section"] = lattice.cp[umap.unknown_panels] + 0.5 * chord * sd["chord_dir"] * swept[:, None]
+            sd["self"] = sd["normal"] / (np.pi * chord) * swept[:, None]
         for arr in sd.values():
             arr.setflags(write=False)
         lattice.geom_cache[key] = sd
     return sd
+
+
+def _llt_force_velocity(lattice, umap, wd, ground, g):
+    """Induced velocity [m/s] at the physical bound vortices for circulation g [m^2/s]."""
+    up = umap.unknown_panels
+    src = build_sources(lattice, wd, umap, ground)
+    v = induced_velocity(lattice.cp[up], src, g, panel_targets(lattice, up))
+    return _panel_velocity(lattice, umap, v)
 
 
 def assemble_llt_linear(
@@ -566,25 +588,32 @@ def _llt_onset_terms(sd: dict, onset: np.ndarray) -> tuple[np.ndarray, np.ndarra
 def _assemble_llt_linear(lattice, condition, ground, use_symmetry, wake_dir, ref_point=None):
     """Linear lifting-line system, and the velocity tensor per unknown when it was computed.
 
-    Outside sweeps (no kernel cache) the system comes from the velocity
-    tensor per unknown, which the loads reuse for the induced velocity at
-    the control points (one kernel evaluation instead of two). In sweeps the
-    influence matrix with the kernel cache is used.
+    Return a reusable force tensor only when the section points coincide
+    with the bound vortices. In sweeps use the cached normal influence.
     """
     d = freestream_direction(condition.alpha, condition.beta)
     wd = d if wake_dir is None else np.asarray(wake_dir, dtype=float)
     umap = _unknown_map(lattice, condition, ground, use_symmetry)
     sd = _llt_strip_data(lattice, umap)
     src = build_sources(lattice, wd, umap, ground)
-    P = lattice.cp[umap.unknown_panels]
+    P = sd["section"] if "section" in sd else lattice.cp[umap.unknown_panels]
     tg = panel_targets(lattice, umap.unknown_panels)
     cache = lattice.kernel_cache if ground is None else None
     if cache is None:
         Vt = velocity_tensor_unknowns(P, src, umap.n, tg)
+        if "section" in sd:
+            i = np.arange(umap.n)
+            Vt[i, i] += sd["self"]
         A_ind = np.einsum("ijk,ik->ij", Vt, sd["normal"])
+        if "section" in sd:
+            Vt = None
     else:
         Vt = None
         A_ind = influence_matrix(P, sd["normal"], src, umap.n, tg, cache=cache, cache_key=("llt", umap.symmetric))
+        if "section" in sd:
+            A_ind = A_ind.copy()
+            i = np.arange(umap.n)
+            A_ind[i, i] += np.sum(sd["self"] * sd["normal"], axis=1)
     M, rhs = _linear_llt_matrix(lattice, condition, sd, A_ind, llt_onset(lattice, umap, condition, ref_point))
     return M, rhs, umap, Vt
 
@@ -614,6 +643,9 @@ def solve_llt_linear(
         info = direct_solve_info(g, symmetric=umap.symmetric)
     if Vt is not None:
         info.v_control = _panel_velocity(lattice, umap, np.einsum("ijk,j->ik", Vt, g))
+    elif "section" in _llt_strip_data(lattice, umap):
+        wd = freestream_direction(condition.alpha, condition.beta) if wake_dir is None else np.asarray(wake_dir)
+        info.v_control = _llt_force_velocity(lattice, umap, wd, ground, g)
     return g[umap.panel_column], info
 
 
@@ -628,14 +660,16 @@ def llt_velocity_tensors(
     wake_dirs: np.ndarray,
     grounds: list[GroundPlane | None],
 ) -> list[np.ndarray]:
-    """Velocity tensor per unknown of K lifting-line cases on the same lattice.
+    """Section velocity tensor per unknown of K lifting-line cases on the same lattice.
 
     The cases differ only in the wake direction and the ground plane (for
     example the angles of a sweep). Their source horseshoes are put into one
     set, and the unknowns of case ``k`` get the columns ``k * n + j``, so one
     kernel call gives all the tensors. Each column adds its own sources in the
     same order as a call for one case: the tensor of each case is the same,
-    to the last bit, as :func:`velocity_tensor_unknowns` for that case.
+    to the last bit, as a single evaluation at the same points. For a
+    swept surface this includes the two-dimensional self correction at
+    the three-quarter chord. Use the physical quarter chord for loads.
 
     Parameters
     ----------
@@ -656,9 +690,20 @@ def llt_velocity_tensors(
         with ``n = umap.n``. The arrays are views into the kernel output
         (each row is contiguous; the rows of one case are not adjacent).
     """
+    sd = _llt_strip_data(lattice, umap)
+    if "section" not in sd:
+        return _llt_tensors_at(lattice, umap, wake_dirs, grounds, lattice.cp[umap.unknown_panels])
+    tensors = _llt_tensors_at(lattice, umap, wake_dirs, grounds, sd["section"])
+    i = np.arange(umap.n)
+    for tensor in tensors:
+        tensor[i, i] += sd["self"]
+    return tensors
+
+
+def _llt_tensors_at(lattice, umap, wake_dirs, grounds, P):
+    """Evaluate the physical horseshoes of all cases at points P [m]."""
     wake_dirs = np.asarray(wake_dirs, dtype=float)
     K, n = wake_dirs.shape[0], umap.n
-    P = lattice.cp[umap.unknown_panels]
     tg = panel_targets(lattice, umap.unknown_panels)
     # Bytes per case: the tensor per source of the backends that fold after
     # the kernel (the fused kernels need less).
@@ -824,8 +869,11 @@ def solve_llt_linear_batch(
             g[k], conds[k] = lu_solve_with_condition(M[k], rhs[k])
     else:
         g = np.linalg.solve(M, rhs[:, :, None])[:, :, 0]
-    v_unknown = _map_cases(lambda k: np.einsum("ijk,j->ik", Vts[k], g[k]), K, n)
-    v_panel = _panel_velocity_batch(lattice, umap, np.array(v_unknown).reshape(K, n, 3))
+    if "section" in sd:
+        v_panel = [_llt_force_velocity(lattice, umap, wake_dirs[k], grounds[k], g[k]) for k in range(K)]
+    else:
+        v_unknown = _map_cases(lambda k: np.einsum("ijk,j->ik", Vts[k], g[k]), K, n)
+        v_panel = _panel_velocity_batch(lattice, umap, np.array(v_unknown).reshape(K, n, 3))
     out = []
     for k in range(K):
         info = direct_solve_info(g[k], symmetric=umap.symmetric, condition_number=conds[k])
@@ -878,14 +926,14 @@ def solve_llt_nonlinear(
 
         R_i = 2 |W_i x dl_i| G_i - V_inf^2 dA_i Cl_i(alpha_i)
 
-    with the local velocity ``W_i = V_inf + sum_j v_ij G_j`` at the middle of
-    the bound vortex and ``alpha_i = atan2(W_i . n_i, W_i . a_i)``.
+    with the local section velocity ``W_i = V_inf + sum_j v_ij G_j``
+    and ``alpha_i = atan2(W_i . n_i, W_i . a_i)``.
 
     The convergence test uses ``max_i |R_i| / (V_inf^2 dA_i)``, the error in
     the section lift coefficient.
 
     *Vt* is the velocity tensor per unknown of this case, shape (n, n, 3),
-    if the caller has it (for example from :func:`llt_velocity_tensors`);
+    if the caller has it (from :func:`llt_velocity_tensors`);
     otherwise it is computed here.
 
     With body rates, ``V_inf`` becomes the local onset ``U_i`` of each strip
@@ -907,9 +955,7 @@ def solve_llt_nonlinear(
     umap = _unknown_map(lattice, condition, ground, use_symmetry)
     sd = _llt_strip_data(lattice, umap)
     if Vt is None:
-        src = build_sources(lattice, wd, umap, ground)
-        P = lattice.cp[umap.unknown_panels]
-        Vt = velocity_tensor_unknowns(P, src, umap.n, panel_targets(lattice, umap.unknown_panels))  # (n, n, 3)
+        Vt = llt_velocity_tensors(lattice, umap, wd[None, :], [ground])[0]
     dl, dA, n_vec, a_vec = sd["dl"], sd["area"], sd["normal"], sd["chord_dir"]
     strips = sd["strip"]
     groups = llt_strip_groups(lattice, umap)
@@ -1045,5 +1091,8 @@ def solve_llt_nonlinear(
         left = np.flatnonzero(~lattice.strip_is_right)
         alpha_full[left] = alpha_full[lattice.strip_mirror[left]]
     info = SolveInfo(converged=converged, iterations=it, residual_history=history, symmetric=umap.symmetric)
-    info.v_control = _panel_velocity(lattice, umap, W - Vinf_rows)
+    if "section" in sd:
+        info.v_control = _llt_force_velocity(lattice, umap, wd, ground, g)
+    else:
+        info.v_control = _panel_velocity(lattice, umap, W - Vinf_rows)
     return gamma_full, alpha_full, info

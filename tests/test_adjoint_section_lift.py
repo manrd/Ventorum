@@ -81,7 +81,9 @@ def test_nonlinear_circulation_lift(condition):
         name="Wing", semi_span=5.0,
         sections=[vt.WingSection(y_frac=eta, chord=1.0, airfoil=polar) for eta in (0.0, 1.0)],
     )
-    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=20)
+    # check_gradients solves the nonlinear line to a Newton tolerance of at
+    # most 1e-12; the error bars must use the same converged solution.
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=20, tolerance=1e-12)
     report = vt.check_gradients(wing, condition, settings, outputs=("CL",), wrt=("alpha",))
     assert report["pass"], report["reasons"]
     entry = report["details"]["CL:alpha"]

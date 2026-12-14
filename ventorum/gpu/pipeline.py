@@ -137,6 +137,11 @@ def solve_batch(solver, lattice, conditions: list, settings, S_ref: float, b_ref
     from ventorum.solvers.core import _unknown_map
     from ventorum.gpu import memory
 
+    if solver.name in ("linear", "nonlinear"):
+        from ventorum.solvers.linear import _section_lattice
+
+        lattice = _section_lattice(lattice, settings)
+
     # One more try after an out-of-memory error of the GPU, with the GPU data
     # of the cached lattices released (see ventorum.gpu.memory). A second
     # error sends the cases to the CPU path. The loop is in this function,
@@ -424,7 +429,10 @@ def _nonlinear(solver, engine, dl, md, cs, lattice, conditions, settings, ground
                 unsettled[first:] = True
     g, alpha_u, W = out["g"], out["alpha"], out["W"]
     vinf = prep["Vinf"]
-    vp_sub = W - (vinf if vinf.dim() == 3 else vinf[:, None, :])
+    if "section" in md:
+        vp_sub = engine.llt_force_velocity(dl, md, cs, g)
+    else:
+        vp_sub = W - (vinf if vinf.dim() == 3 else vinf[:, None, :])
     G, vp = engine.to_panels(lattice, md, g, vp_sub)
     alpha_full = torch.empty((K, lattice.n_strips), dtype=torch.float64, device=g.device)
     alpha_full[:, md["strip"]] = alpha_u

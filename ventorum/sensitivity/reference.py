@@ -17,6 +17,9 @@ References
   and of a semi-infinite vortex, and the horseshoe vortex.
 * W. F. Phillips and D. O. Snyder, "Modern adaptation of Prandtl's classic
   lifting-line theory", Journal of Aircraft 37(4), 2000, pp. 662-670.
+* J. Weissinger, "The Lift Distribution of Swept-Back Wings", NACA TM 1120,
+  1947, and O. Cayon, M. Gaunaa and R. Schmehl, Energies 16, 3061, 2023,
+  eq. 3: the three-quarter-chord point and the section velocity correction.
 * M. Drela, "Flight Vehicle Aerodynamics", MIT Press, 2014: the
   Trefftz-plane induced drag and the near-field forces.
 * J. R. R. A. Martins and A. Ning, "Engineering Design Optimization",
@@ -1061,6 +1064,14 @@ class TorchReference:
 
         # --- system matrix and right-hand side -------------------------------
         alpha_u_nl = None
+        if b["collocation"] == "llt":
+            # The receiver moves with the strip. Remove the two-dimensional
+            # downwash once per unknown, also with a mirror or a ground image.
+            sou = b["strip_of_unknown"]
+            aft = b["llt_own"][:, None] < 0
+            p34 = cp_u + 0.5 * chord[sou, None] * cdir[sou]
+            cp_u = torch.where(aft, p34, cp_u)
+            correction = aft * normal[sou] / (math.pi * chord[sou, None])
         if b["collocation"] == "vlm":
             if mach_active:
                 P_s = _to_s(cp_u)
@@ -1101,7 +1112,7 @@ class TorchReference:
         elif b.get("solver") == "nonlinear":
             rhs_terms = None
             A, rhs, alpha_u_nl = self._nonlinear_system(
-                t, g_unknown, d, V, cp_u, dl, area, normal, cdir, chord, a0, aL0, shift_strip,
+                t, g_unknown, d, V, cp_u, p34, correction, dl, area, normal, cdir, a0, aL0, shift_strip,
                 s_a, s_b, s_ate, s_bte, s_wd, rc2_src, s_group, s_sign, s_col, n_u,
                 tg_group, tg_rc, h, _onset if rated else None)
         else:
@@ -1110,24 +1121,21 @@ class TorchReference:
             a0_u = a0[b["strip_of_unknown"]]
             aL0_u = aL0[b["strip_of_unknown"]]
             normal_u = normal[b["strip_of_unknown"]]
-            # The collocation point of a lifting-line strip lies on its own
-            # bound segment.
             if self._vjp_backend() is not None:
                 # Compiled kernels: the normal component per source, added
                 # per unknown (equal to the tensor path to round-off).
                 a_ind = self._normal_matrix(cp_u, normal_u, s_a, s_b, s_ate, s_bte, s_wd,
                                             rc2_src, s_group, s_sign, s_col, n_u,
-                                            tg_group, tg_rc, own=b["unknown_panels"])
+                                            tg_group, tg_rc, own=b["llt_own"])
             else:
                 Vt = self._tensor_unknowns(cp_u, s_a, s_b, s_ate, s_bte, s_wd,
                                            rc2_src, s_group, s_sign, s_col, n_u,
-                                           tg_group, tg_rc, own=b["unknown_panels"])
+                                           tg_group, tg_rc, own=b["llt_own"])
                 a_ind = torch.einsum("ijk,ik->ij", Vt, normal_u)
+            a_ind = a_ind + torch.diag((correction * normal_u).sum(-1))
             if rated:
                 # Local onset at the three-quarter chord of each strip, at
                 # the span fraction of the control point (as llt_onset).
-                sou = b["strip_of_unknown"]
-                p34 = cp_u + 0.5 * chord[sou][:, None] * cdir[sou]
                 onset_u = _onset(p34)
                 speed = torch.linalg.norm(onset_u, dim=1)
                 unit = onset_u / speed[:, None]
@@ -1535,8 +1543,8 @@ class TorchReference:
         return cl, slope
 
     def _nonlinear_system(self, t: dict, g_unknown: torch.Tensor, d: torch.Tensor, V: torch.Tensor,
-                          cp_u: torch.Tensor, dl: torch.Tensor, area: torch.Tensor,
-                          normal: torch.Tensor, cdir: torch.Tensor, chord: torch.Tensor,
+                          cp_u: torch.Tensor, p34: torch.Tensor, correction: torch.Tensor,
+                          dl: torch.Tensor, area: torch.Tensor, normal: torch.Tensor, cdir: torch.Tensor,
                           a0: torch.Tensor, aL0: torch.Tensor, shift: torch.Tensor | None,
                           s_a: torch.Tensor, s_b: torch.Tensor, s_ate: torch.Tensor,
                           s_bte: torch.Tensor, s_wd: torch.Tensor, rc2_src: torch.Tensor,
@@ -1550,7 +1558,9 @@ class TorchReference:
         with ``W_i = U_i + sum_j v_ij G_j`` at the control point,
         ``alpha_i = atan2(W_i . n_i, W_i . a_i)`` and ``s_i = |U_i|^2 dA_i``
         (``U_i`` the free stream, or the local onset at the three-quarter
-        chord with body rates). ``J = dR/dG`` is the Newton Jacobian of the
+        chord with body rates). At the three-quarter-chord receiver [m],
+        ``v_ii`` includes the section velocity correction [1/m].
+        ``J = dR/dG`` is the Newton Jacobian of the
         production solve, without a graph. The second value is
         ``J G - R``, so that ``J G - (J G - R) = R`` carries the graph of the
         residual in the inputs, and ``solve(J, J G - R)`` is the Newton step.
@@ -1563,7 +1573,6 @@ class TorchReference:
         normal_u = normal[sou]
         cdir_u = cdir[sou]
         if onset is not None:
-            p34 = cp_u + 0.5 * chord[sou][:, None] * cdir_u
             u_on = onset(p34)  # type: ignore[operator]
             scale = (u_on * u_on).sum(-1) * area_u
         else:
@@ -1572,8 +1581,8 @@ class TorchReference:
         g_panel = g_unknown[b["panel_column_full"]]
         g_src = g_panel * s_sign if h is None else torch.cat((g_panel, g_panel), dim=0) * s_sign
         v_u = self._induced(cp_u, s_a, s_b, s_ate, s_bte, s_wd, rc2_src, s_group, g_src,
-                            tg_group, tg_rc, own=b["unknown_panels"])
-        W = u_on + v_u
+                            tg_group, tg_rc, own=b["llt_own"])
+        W = u_on + v_u + correction * g_unknown[:, None]
         wx = torch.linalg.cross(W, dl_u)
         wxn = torch.linalg.norm(wx, dim=1)
         wn = (W * normal_u).sum(-1)
@@ -1586,7 +1595,8 @@ class TorchReference:
                                        s_bte.detach(), s_wd.detach(), rc2_src.detach(), s_group,
                                        s_sign, s_col, n_u, tg_group,
                                        None if tg_rc is None else tg_rc.detach(),
-                                       own=b["unknown_panels"])
+                                       own=b["llt_own"])
+            Vt.diagonal(dim1=0, dim2=1).add_(correction.T)
             g_d = g_unknown.detach()
             wxd, wxnd, wnd, wad = wx.detach(), wxn.detach(), wn.detach(), wa.detach()
             u = wxd / torch.clamp_min(wxnd, 1e-300)[:, None]

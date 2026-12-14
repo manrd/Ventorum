@@ -55,6 +55,26 @@ below):
 The O(n) parts (lattice from the nodes, forces, coefficients) stay in PyTorch on both
 paths. Both paths give the same gradients to round-off.
 
+### Lifting-line section velocity
+
+Both adjoints use the [lifting-line receiver rule](numerical_lifting_line.md)
+of the production mesh. The choice stays fixed on each surface. For a
+Weissinger receiver the induced velocity per unit circulation [1/m] is
+
+```text
+P_i = Q_i + c_i a_i / 2
+v_ij = v_horseshoe,j(P_i) + delta_ij n_i / (pi c_i)
+```
+
+Here `Q_i` is the point [m] on the quarter chord, `c_i` is the chord [m],
+`a_i` is the chord direction and `n_i` is the section normal. The diagonal
+term removes the two-dimensional downwash (Cayon, Gaunaa and Schmehl,
+2023, equation 3). It occurs once, including in a folded or ground-effect
+system. A change of the nodes moves the receiver and changes the chord
+and normal in this term. The linear system uses the normal component of
+`v_ij`. The nonlinear residual and its Newton Jacobian use the vector.
+The force calculation uses the velocity at `Q_i` without the correction.
+
 ### Nonlinear lifting line
 
 The residual of strip `i` (Phillips and Snyder 2000, eq. 15 in dimensional form) is
@@ -81,7 +101,10 @@ copy gives `R` with its graph in the inputs (the induced velocity `W_i - U_i` co
 the kernel products, so both paths of the partials apply) and `J` without a graph. A test
 compares `J` with the automatic derivative of `R` (1e-12). The converged state has a
 residual of the order of the solver tolerance, and the gradient has an error of the same
-order. A solve that did not converge is refused. Where a section lift slope `Cl_i'` is
+order. For a nonlinear lifting line, `check_gradients` limits the Newton
+tolerance to 1e-12 for the adjoint state and all finite differences.
+The gradient comparison tolerance stays the same.
+A solve that did not converge is refused. Where a section lift slope `Cl_i'` is
 zero or negative inside the table (past the maximum lift) the gradient is local and the
 solution may not be unique; the result warns. An angle outside the table also has a zero
 slope (the polar keeps its end value); the note on the angles outside the table covers
@@ -170,8 +193,8 @@ Newton Jacobian uses its derivative. Otherwise both use the cubic for `Cl_data`.
 
 ### Lifting-line node gradients
 
-The force points and collocation points of a lifting line lie on the extended lines of
-the bound segments of the other strips, outside those segments. A core that acts on the
+The quarter-chord points of a lifting line can lie on the extended lines of
+other bound segments, outside those segments. A core that acts on the
 distance to the extended line of a filament gave these pairs a velocity factor
 `h^2 / (h^2 + rc^2)`, with a length scale of the core size, and node gradients with errors
 of order one against the exact law. The core acts on the distance to the finite filament
@@ -184,8 +207,8 @@ differences do not depend on the step from 1e-8 m to 1e-3 m
 ### Target points on a vortex segment
 
 Some target points lie on a vortex segment by the construction of the mesh: the load
-point of a panel on its own bound segment, the collocation point of a lifting-line strip
-on its own bound segment, and the leg mid-point of a panel on the legs of all panels that
+point of a panel on its own bound segment, a quarter-chord receiver on
+its own bound segment, and the leg mid-point of a panel on the legs of all panels that
 use the same edge line. These points stay on their segment for every node motion, so the
 induced velocity of such a pair is identically zero. The cored kernel gives zero there,
 but its partial derivatives are terms of order 1/rc^2 that cancel only in exact
@@ -683,6 +706,11 @@ smaller finite-difference step.
   Algorithmic Differentiation", 2nd ed., SIAM, 2008.
 * W. F. Phillips and D. O. Snyder, "Modern adaptation of Prandtl's classic
   lifting-line theory", Journal of Aircraft 37(4), 2000, pp. 662-670.
+* J. Weissinger, [The Lift Distribution of Swept-Back Wings](https://ntrs.nasa.gov/citations/20030064148),
+  NACA TM 1120, 1947.
+* O. Cayon, M. Gaunaa and R. Schmehl,
+  [Fast Aero-Structural Model of a Leading-Edge Inflatable Kite](https://doi.org/10.3390/en16073061),
+  Energies 16, 3061, 2023.
 * H. Glauert, "The Elements of Aerofoil and Airscrew Theory", Cambridge University
   Press, 1926.
 * H. Glauert, "The Effect of Compressibility on the Lift of an Aerofoil",

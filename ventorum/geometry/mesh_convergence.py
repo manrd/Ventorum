@@ -1128,6 +1128,7 @@ def run_mesh_convergence_study(
     """
     from ventorum import analyze
     from ventorum.solvers.factory import resolve_solver_type
+    from ventorum.solvers.linear import _section_point
 
     # 1. Unpack case geometry, flight condition, and settings
     is_instance = hasattr(case, "aircraft") and hasattr(case, "settings")
@@ -1501,9 +1502,11 @@ def run_mesh_convergence_study(
         for s in aircraft.surfaces
     )
 
-    # Likely cause of a NOT CONVERGED study. A lifting-line solver on a
-    # swept wing is not grid convergent with sweep: the lift falls as
-    # panels are added, so no level meets the tolerance.
+    # Likely cause of a NOT CONVERGED study. A lifting line with
+    # quarter-chord section points (section_point="quarter_chord") is not
+    # grid convergent with sweep: the lift falls as panels are added, so no
+    # level meets the tolerance. The Weissinger points (the default, and
+    # the swept surfaces of section_point="auto") converge with sweep.
     diagnosis: str | None = None
     if not converged:
         limits = {}
@@ -1521,11 +1524,13 @@ def run_mesh_convergence_study(
             (abs(float(np.degrees(getattr(s, "sweep_le", 0.0)))) for s in aircraft.surfaces),
             default=0.0,
         )
-        if diagnosis is None and canonical in ("linear", "nonlinear") and (has_angled_junction or max_sweep_deg > 15.0):
+        quarter_chord = canonical in ("linear", "nonlinear") and _section_point(ref_settings) == "quarter_chord"
+        if diagnosis is None and quarter_chord and (has_angled_junction or max_sweep_deg > 15.0):
             diagnosis = (
-                f"the '{canonical}' lifting-line solver on a swept wing (max leading-edge "
-                f"sweep {max_sweep_deg:.1f} deg): the method is not grid convergent with sweep "
-                f"and the lift falls as panels are added. Repeat the study with solver='vlm'."
+                f"the '{canonical}' lifting-line solver with quarter-chord section points on a swept wing "
+                f"(max leading-edge sweep {max_sweep_deg:.1f} deg): this method is not grid convergent "
+                f"with sweep and the lift falls as panels are added. Repeat the study with "
+                f"section_point='weissinger' (the default) or with solver='vlm'."
             )
         elif diagnosis is None:
             smallest_diag_err = smallest_reached_error_pct(points, target_metric, do_sweep)

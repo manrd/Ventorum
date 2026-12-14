@@ -462,6 +462,9 @@ class DeviceLattice:
                 s = data["strip_np"]
                 p34 = lattice.cp[up] + 0.5 * lattice.chord[s][:, None] * lattice.chord_dir[s]
                 data["p34"] = _f64(p34)
+                if "section" in sd:
+                    data["section"] = PointSet(self, sd["section"], normals, tg.group, tg.rc, self.use_tg)
+                    data["self"] = _f64(sd["self"]).to(self.T)
             else:
                 data["cp"] = _f64(lattice.cp[up])
                 if self.mach_transform is not None:
@@ -473,16 +476,17 @@ class DeviceLattice:
             self._maps[key] = data
         return data or None
 
-    def fixed(self, md: dict, want_v: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    def fixed(self, md: dict, want_v: bool, *, section: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
         """Return the transposed velocity tensor (n, n, 3) (or a placeholder) and normal part (n, n) of the fixed legs.
 
         The bound vortices and the chordwise legs do not depend on the flight
         condition, so this part is computed once per unknown map (the GPU
         kernel cache). Entry (i, j) is at [j, i] (see :mod:`ventorum.gpu.kernels`).
         """
-        key = (md["symmetric"], want_v)
+        key = (md["symmetric"], want_v, section)
         out = self._fixed.get(key)
         if out is None:
+            pts = md["section"] if section else md["pts"]
             n = md["n"]
             k = self.k
             fv = torch.zeros((1, n, n, 3) if want_v else (1, 1, 1, 3), dtype=self.T, device=_dev())
@@ -490,10 +494,10 @@ class DeviceLattice:
             cs = CaseData(self, torch.zeros((1, 3), dtype=_F64, device=_dev()), [None])
             dummy = torch.zeros((1, 1, 3), dtype=self.T, device=_dev())
             if want_v:
-                launch(k.tensors[1], (1, n, n), [self.sources, md["pts"].struct, cs.struct(md["pts"]),
+                launch(k.tensors[1], (1, n, n), [self.sources, pts.struct, cs.struct(pts),
                                                  md["w_src_of"], view(dummy, k.vec), 1, view(fv, k.vec), view(fn, k.T)])
             else:
-                launch(k.normals[1], (1, n, n), [self.sources, md["pts"].struct, cs.struct(md["pts"]),
+                launch(k.normals[1], (1, n, n), [self.sources, pts.struct, cs.struct(pts),
                                                  md["w_src_of"], view(fn[0], k.T), view(fn, k.T)])
             out = (fv[0], fn[0])
             self._fixed[key] = out
@@ -938,20 +942,45 @@ def batch_data(conditions: list, wds, grounds: list) -> dict:
 
 # --------------------------------------------------------------------------- lifting line
 def llt_tensors(dl: DeviceLattice, md: dict, cs: CaseData, k0: int, k1: int, want_v: bool = True):
-    """Return the transposed velocity tensor (K, n, n, 3) and normal part (K, n, n) for cases k0..k1.
+    """Return the physical force tensor and section normal influence [1/m].
 
-    Entry (i, j) (point i, unknown j) is at [k, j, i].
+    Linear and viscous solves contract the first tensor at the quarter
+    chord. The second tensor alone sets the section boundary condition.
     """
+    Vt, An = _llt_influence(dl, md, cs, k0, k1, want_v)
+    if "section" in md:
+        _, An = _llt_influence(dl, md, cs, k0, k1, False, section=True)
+    return Vt, An
+
+
+def _llt_influence(dl, md, cs, k0, k1, want_v=True, *, section=False):
+    """Evaluate physical or Weissinger points [m]. Store row i, column j at [k, j, i]."""
     k = dl.k
     K, n = k1 - k0, md["n"]
-    fv, fn = dl.fixed(md, want_v=True)
+    pts = md["section"] if section else md["pts"]
+    fv, fn = dl.fixed(md, want_v=True, section=section)
     sub = cs if (k0 == 0 and k1 == cs.K) else cs.subset(k0, k1)
     Vt = torch.empty((K, n, n, 3) if want_v else (1, 1, 1, 3), dtype=dl.T, device=_dev())
     An = torch.empty((K, n, n), dtype=dl.T, device=_dev())
-    st = sub.struct(md["pts"])
-    launch(k.tensors[2], (K, n, n), [dl.sources, md["pts"].struct, st, md["w_src_of"],
+    st = sub.struct(pts)
+    launch(k.tensors[2], (K, n, n), [dl.sources, pts.struct, st, md["w_src_of"],
                                      view(fv, k.vec), 1 if want_v else 0, view(Vt, k.vec), view(An, k.T)])
+    if section:
+        # Cayon, Gaunaa and Schmehl (2023), eq. 3. Only the direct
+        # diagonal contains the two-dimensional section contribution.
+        An.diagonal(dim1=1, dim2=2).add_((md["self"] * pts.N).sum(-1))
+        if want_v:
+            Vt.diagonal(dim1=1, dim2=2).add_(md["self"].T)
     return Vt, An
+
+
+def llt_force_velocity(dl, md, cs, g):
+    """Contract the physical tensor after a swept Newton solve. Return velocity [m/s]."""
+    K, n = g.shape
+    Vt, _ = _llt_influence(dl, md, cs, 0, K)
+    v = torch.empty((K, n, 3), dtype=_F64, device=_dev())
+    launch(dl.k.contract, (K, n), [view(Vt, dl.k.vec), view(g, wp.float64), view(v, wp.vec3d)])
+    return v
 
 
 def _subset(self: CaseData, k0: int, k1: int) -> CaseData:
@@ -1156,7 +1185,7 @@ def llt_nonlinear_prepare(dl: DeviceLattice, md: dict, cs: CaseData, lattice, Df
     K, n = cs.K, md["n"]
     k = dl.k
     T = dl.T
-    Vt, An = llt_tensors(dl, md, cs, 0, K)      # transposed: [k, j, i]
+    Vt, An = _llt_influence(dl, md, cs, 0, K, section="section" in md)
     adir = md["chord_dir"]
     Va = torch.einsum("kjic,ic->kji", Vt, adir.to(T)).contiguous()
     strips = md["strip_np"]

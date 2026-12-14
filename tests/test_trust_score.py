@@ -19,6 +19,7 @@ from ventorum.core.trust import (
     evaluate_aerodynamic_trust,
     spanwise_stats_batch,
 )
+from ventorum.solvers.linear import LLTSettings
 
 
 def test_mach_boundary_and_user_manuals():
@@ -109,8 +110,9 @@ def test_trust_score_sweep_angle_penalty():
         ],
         sweep_le=np.radians(35.0),
     )
+    settings = LLTSettings(solver_type="linear", section_point="quarter_chord")
     with pytest.warns(RuntimeWarning):
-        result = vt.analyze(wing, alpha_deg=4.0, V_inf=40.0, solver="linear")
+        result = vt.analyze(wing, alpha_deg=4.0, V_inf=40.0, settings=settings)
 
     trust = result.totals.trust
     assert trust is not None

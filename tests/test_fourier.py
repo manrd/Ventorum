@@ -16,6 +16,7 @@ import pytest
 
 import ventorum as vt
 from ventorum.core.errors import InputError
+from ventorum.solvers.linear import LLTSettings
 
 ALPHA = np.radians(8.0)
 
@@ -28,8 +29,13 @@ def _wing(z: float = 0.0) -> vt.LiftingSurface:
 
 
 def _cm(geometry, solver: str) -> float:
-    r = vt.analyze(geometry, vt.FlightCondition(V_inf=30.0, alpha=ALPHA),
-                   vt.SolverSettings(solver_type=solver, n_panels=40))
+    # The Fourier solution is the classical lifting line, so the numerical
+    # line uses the classical quarter-chord section points for comparison.
+    if solver == "linear":
+        settings = LLTSettings(solver_type=solver, n_panels=40, section_point="quarter_chord")
+    else:
+        settings = vt.SolverSettings(solver_type=solver, n_panels=40)
+    r = vt.analyze(geometry, vt.FlightCondition(V_inf=30.0, alpha=ALPHA), settings)
     return r.totals.Cm
 
 

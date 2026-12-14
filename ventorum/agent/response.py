@@ -462,6 +462,9 @@ def settings_payload(s: Any, res: SolverResult | None = None) -> dict[str, Any]:
     ``spacing`` is the spanwise spacing of the settings. The Fourier
     solver has no spanwise panels. If it gets a spacing other than
     ``"auto"``, ``spacing_note`` says that the solver ignored it.
+
+    For the linear and nonlinear lifting lines, ``section_point`` gives
+    the section rule that the solver used (``"weissinger"`` by default).
     """
     spacing = getattr(s, "spacing", None) or "auto"
     out = {
@@ -479,6 +482,7 @@ def settings_payload(s: Any, res: SolverResult | None = None) -> dict[str, Any]:
     device, precision = result_device_precision(res)
     out["device"] = device
     out["precision"] = precision
+    lat = None
     if res is not None:
         target = res
         if not hasattr(target, "details") and hasattr(target, "solver_result"):
@@ -493,6 +497,14 @@ def settings_payload(s: Any, res: SolverResult | None = None) -> dict[str, Any]:
         if mesh:
             out["surface_mesh"] = mesh
     solver = str(out.get("solver_used", s.solver_type)).lower()
+    if solver in ("linear", "nonlinear"):
+        # Echo the section rule of the numerical lifting line. The solved
+        # lattice records the rule. Without a lattice, use the settings.
+        from ventorum.solvers.linear import _section_point
+
+        cache = getattr(lat, "geom_cache", None)
+        rule = cache.get("llt_section_point") if isinstance(cache, dict) else None
+        out["section_point"] = rule if rule is not None else _section_point(s)
     if solver == "fourier" and str(spacing).lower() != "auto":
         out["spacing_note"] = (f"The Fourier solver has no spanwise panels. It ignored the spacing "
                                f"{spacing!r}.")

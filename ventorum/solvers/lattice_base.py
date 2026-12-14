@@ -106,12 +106,14 @@ _CAMBER_GROUND_NOTE = (
     "load and the camber height are approximate"
 )
 
-# Phillips & Snyder lifting line is not grid convergent when the quarter-chord
-# line has a kink (sweep): the lift keeps falling as the mesh is refined
-# (about -1.3 % from 20 to 160 panels at 5 deg sweep, -10 % at 30 deg). A
-# tapered wing with a straight leading edge has a forward-swept quarter-chord
-# line; at 2.4 deg (AR 8, taper 0.5) the lift slope is 0.5 % low with
-# half-cosine spacing.
+# Quarter-chord sweep [deg] above which the numerical lifting lines issue
+# their section-point note as a run-time warning. The Phillips and Snyder
+# line with quarter-chord section points (section_point="quarter_chord") is
+# not grid convergent when the quarter-chord line is swept: the lift keeps
+# falling as the mesh is refined. A tapered wing with a straight leading
+# edge has a forward-swept quarter-chord line. The Weissinger section points
+# (the default) converge with sweep. ``ventorum.solvers.linear`` gives the
+# note for the rule in use.
 LLT_SWEEP_WARNING_DEG = 2.5
 
 # Lifting line in ground effect: against the vortex lattice it under-predicts
@@ -776,12 +778,11 @@ class LatticeSolver(BaseSolver):
         sweep_deg = quarter_chord_sweep_deg(lattice, main_surface)
         sweep_note = None
         if self.collocation == "llt" and sweep_deg > LLT_SWEEP_WARNING_DEG:
+            # A marker only: the numerical lifting lines replace it with the
+            # trust note of their section rule (ventorum.solvers.linear).
             sweep_note = (
                 f"Lifting line with {sweep_deg:.1f} deg mean quarter-chord sweep (a tapered wing with a "
-                "straight leading edge also has it): the method is not grid convergent with sweep, and "
-                "the lift falls as panels are added (lift-slope error measured against classical theory: "
-                "about -0.5 % at 2.4 deg and -4 % at 8.5 deg with 40 half-cosine panels). For linear "
-                "analysis use the VLM solver."
+                "straight leading edge also has it). Check lift and induced drag with more strips."
             )
         conv_notes, conv_warnings = lattice_convergence_notes(lattice, self.collocation == "llt", main_surface)
         conv_notes.extend(_chordwise_notes(lattice))

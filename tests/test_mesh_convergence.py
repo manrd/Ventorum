@@ -519,7 +519,7 @@ def test_single_angle_matching_condition_needs_no_extra_solve(planar_rectangular
 # ── No recommendation without convergence ────────────────────────────────────
 
 def _swept_wing() -> vt.LiftingSurface:
-    """Return a swept tapered wing on which the lifting-line method is not grid convergent."""
+    """Return a swept tapered wing on which the quarter-chord lifting line is not grid convergent."""
     return vt.LiftingSurface(
         name="SweptBenchWing",
         semi_span=5.0,
@@ -535,9 +535,14 @@ def _swept_wing() -> vt.LiftingSurface:
 
 def test_not_converged_gives_no_recommendation():
     """Without an accurate level there is no recommended level and no scaling guideline."""
+    from ventorum.solvers.linear import LLTSettings
+
     cond = vt.FlightCondition(V_inf=40.0, alpha=np.radians(5.0))
+    # Only the quarter-chord line has the sweep diagnosis.
+    case = vt.Ventorum(name="SweptBench", geometry=_swept_wing(), condition=cond,
+                       settings=LLTSettings(solver_type="linear", section_point="quarter_chord"))
     study = run_mesh_convergence_study(
-        case=_swept_wing(),
+        case=case,
         condition=cond,
         tolerance_pct=0.1,
         panel_counts=(10, 15, 20),
@@ -549,6 +554,7 @@ def test_not_converged_gives_no_recommendation():
     assert study.converged is False
     assert study.diagnosis is not None
     assert "lifting" in study.diagnosis.lower() and "sweep" in study.diagnosis.lower()
+    assert "quarter-chord" in study.diagnosis and "section_point='weissinger'" in study.diagnosis
     text = study.summary(as_markdown=False)
     assert "not converged within tolerance" in text.lower()
     assert "RECOMMENDED" not in text
@@ -582,7 +588,9 @@ def test_not_converged_gives_no_recommendation():
     assert res["converged"] is False
     assert res["minimal_mesh"] is None and res["recommended_mesh"] is None
     assert res["generalization"] is None
-    assert "sweep" in res["diagnosis"].lower()
+    # The tool uses the default Weissinger points: the coarse levels miss
+    # the tolerance, but the method converges with sweep.
+    assert res["diagnosis"] and "not grid convergent" not in res["diagnosis"]
     assert "not converged" in res["executive_summary"].lower()
     assert "RECOMMENDED" not in res["summary_markdown"]
     assert "Scaling Guideline" not in res["summary_markdown"]

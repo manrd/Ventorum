@@ -252,6 +252,23 @@ a minor version can change a public interface.
   solver through its fine section lift reference: with a fixed polar, panel
   V1 results of sharp-edged sections change by up to about 1 %. An AR 40
   check of the section reference under mesh bisection guards this path.
+- The numerical lifting lines (linear, nonlinear, viscous coupling, CPU and
+  GPU, gradients) use Weissinger section points (three-quarter chord) on all
+  surfaces by default: the two-dimensional section velocity is removed once
+  and the loads stay on the physical bound line. Swept wings now converge
+  with the strip count and agree with the vortex lattice; straight wings
+  move toward the vortex lattice. The new option `section_point` of
+  `LLTSettings` selects "weissinger" (default), "quarter_chord" (the
+  classical Phillips and Snyder line, for elliptic-wing and Glauert checks)
+  or "auto" (Weissinger only above 1 deg of quarter-chord sweep). All
+  lifting-line results change; the verification report is regenerated (V4,
+  V5 and the lifting-line rows of later cases). Up to 45 deg of sweep the
+  trust limit becomes a note, and the error model does not apply its sweep
+  factor to Weissinger surfaces until a recalibration. `LLTSettings` is
+  available as `ventorum.LLTSettings`. The agent and MCP tools take the
+  rule as `settings.section_point` with solver "linear" or "nonlinear" and
+  echo it in `settings_used.section_point`. The mesh-convergence diagnosis
+  of a swept wing now names only the quarter-chord line.
 - The numerical lifting lines (linear, nonlinear, their GPU batches and the
   viscous lifting-line coupling) rate a wing LOW or worse when one
   quarter-chord segment of the main surface has more than 1 deg of sweep
