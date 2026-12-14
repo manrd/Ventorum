@@ -800,7 +800,8 @@ The 3D panel method implementation is also verified by tests in the test suite:
 
 The public time functions select this method with
 `SolverSettings(solver_type="panel3d")`. The CPU stepper in
-`ventorum.panel3d.unsteady` uses fixed panel
+`ventorum.panel3d.unsteady` and the CUDA stepper in
+`ventorum.gpu.panel_march` use fixed panel
 indices. The body can carry moving plain controls. The method follows
 L. Morino and C. C. Kuo (1974), L. Morino,
 L. T. Chen and E. O. Suciu (1975), and L. Morino and M. Gennaretti (1992).
@@ -943,8 +944,9 @@ edge and the advected old edge, so it also stays above the plane.
 Reflect each body panel and each wake panel in this plane. Reverse
 the corner order to keep the outward normal. The image has the same
 strength as the real panel (Katz and Plotkin, 2001, chapter 13).
-For each new relative pose the stepper assembles the image operators
-and factors $C+C_{\rm img}$ by direct LU. It uses the source term
+For each new relative pose the stepper assembles the image operators.
+The CPU factors $C+C_{\rm img}$ by direct LU. The CUDA solver can
+reuse an earlier factorization. Both use the source term
 $-(B+B_{\rm img})\sigma$ and subtracts both the real and image
 potentials of every shed row. The Woodbury solve uses $D+D_{\rm img}$
 for the attached row. Motion parallel to the plane leaves the body
@@ -1075,8 +1077,8 @@ Recompute their columns in the remaining rows. A symmetric full mesh
 can reuse real body entries under simultaneous reflection of target
 and source. The two sides still have independent unknowns. At a fixed
 ground plane in body axes, update the same blocks of the image matrices.
-If the plane also changes, rebuild the image matrices. Factor the new
-system by direct LU. A change of rate alone leaves the factors valid.
+If the plane also changes, rebuild the image matrices. The CPU factors
+the new system by direct LU. A change of rate alone leaves the factors valid.
 
 Update the sparse gradient rows of moved panels and their corner
 neighbours. Include the surrounding panels in each fit. Retain the
@@ -1096,6 +1098,51 @@ needs a full mesh even at neutral. The local rotation assumes a fixed section pl
 do not cover a fold guard that changes this plane during motion.
 The method assumes attached inviscid flow, Morino Kutta and a prescribed
 wake. The geometry range does not establish accuracy at large angles.
+
+### CUDA panel march
+
+The host prepares the mesh, control geometry and motion. The CUDA
+solver keeps the wake, source and doublet operators, sparse surface
+gradient and doublet histories on the device. It projects each shed
+quadrilateral onto its panel plane. It applies the solid angle of
+A. van Oosterom and J. Strackee (1983) and the same far expansion as
+the steady solver. It sums the potentials in blocks. Reflection of the
+target gives the image contribution without a second wake. Only the
+attached row needs a matrix of wake influences.
+
+The solver advances the wake with the same Runge-Kutta stages as the
+CPU. It evaluates the sharp front and the cosine pulse on the device
+at the wake nodes. Python gust functions receive host arrays. Their
+velocities return to the device for the integration. The solver computes
+the time difference, pressure, forces and moments on the device. The
+flight equations receive the integrated loads. A request for strengths
+also returns the final surface fields and wake. A device release during
+a march saves the state on the host until the next use.
+
+The Woodbury update (M. A. Woodbury, 1950) uses the current attached
+row at every step. When the body or its image changes, the solver
+uses the previous body LU and the new row as a right preconditioner
+for GMRES (Y. Saad and M. H. Schultz, 1986). It checks the true
+residual. If the iteration fails, it factors the current body system
+and repeats the direct solve.
+
+For a float32 LU, iterative refinement follows N. J. Higham
+(*Accuracy and Stability of Numerical Algorithms*, second edition,
+chapter 12). The direct solve uses two corrections. Each solves for
+the defect with the same factors. The original operator, right-hand
+side, residual and corrected doublets stay in float64. This limits
+the error that the time difference amplifies in the pressure.
+
+The check uses the largest relative Euclidean residual of the complete
+system $b-(C+DE)\mu$ over accepted samples. In ground effect the
+operators include their images. An indicial response uses both
+histories. The regression floor `ventorum.gpu.panel_march.REFINEMENT_FLOOR`
+allows a margin above the refined residuals in the CUDA march tests.
+It bounds the residual and gives no bound on the physical model error.
+A missed floor caps trust at MODERATE. A nonfinite residual or a
+residual above `REFINEMENT_RESIDUAL_UNRELIABLE` caps it at UNRELIABLE.
+The tests in `tests/test_panel3d_unsteady_gpu.py` check these limits and
+the effect of conditioning and time differencing on CPU and GPU parity.
 
 ### Resolution and checks
 

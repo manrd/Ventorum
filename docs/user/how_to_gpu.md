@@ -130,8 +130,11 @@ For a lattice solve on the GPU, `result.details["device"]` is `"gpu"` and `resul
 | 3D panel method (`"panel3d"`) | see the guide | yes (assembly with the Warp or PyTorch kernels, dense solve with PyTorch; see [the 3D panel guide](how_to_panel3d)) |
 | Harmonic vortex rings (`dynamic_derivatives`) | the reduced frequencies of one call | yes (see [the dynamic-derivative guide](how_to_dynamic_derivatives)) |
 | Time-domain vortex rings (`time_response`, `free_flight`, `indicial_response`, the batch functions) | the cases of a batch run one after another | yes (see [the time-response guide](how_to_time_response)) |
+| Time-domain 3D panels (`solver_type="panel3d"`) | the GPU runs one case at a time | yes (CUDA and Warp for the wake, PyTorch for the solve and loads, see [the panel time response](how_to_time_response.md#use-the-3d-panel-method)) |
 
 The lattice and lifting-line rows hold in free air and in ground effect, symmetric or with sideslip or bank, with linear or tabulated airfoils. A batch with different kinds of cases (symmetric and not, in and out of ground effect) is split into groups, and each group is one GPU batch; a nonlinear sweep with continuation and mixed cases runs on the CPU.
+
+The GPU march of the time-domain 3D panels is not bit-reproducible. Two runs of the same case, or a run with a `ventorum.gpu.release()` during the march, can differ at round-off level.
 
 These pipelines use the GPU batches:
 

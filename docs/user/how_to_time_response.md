@@ -55,7 +55,23 @@ Keep the same motion, control angles [rad] and gust field [m/s].
 Use separate control edges so that the sealed transitions do not overlap.
 Use `mach=None` or zero. The march uses Morino Kutta, an inviscid pressure
 force and a prescribed wake. It refuses `profile_drag=True` and pressure
-Kutta. It runs on the CPU in float64 and gives the reason in `notes`.
+Kutta.
+
+Use `panel_backend="gpu"` to request CUDA for the march. With
+`panel_backend="auto"`, the solver follows `ventorum.gpu.set_device`.
+Automatic selection uses the panel cost model or the panel count
+crossover. Explicit `"numpy"` and `"numba"` select the CPU in float64.
+Check `device`, `precision` and `notes` on the result. If CUDA or Warp
+is unavailable, the solver records the reason for CPU fallback.
+If the system and wake exceed the available memory, use a coarser mesh
+or fewer steps.
+
+Use `ventorum.gpu.set_precision` to select the LU precision. With float32
+factors, the solver corrects the solution with float64 residuals before
+it computes the pressure. A residual above the tested limit reduces the
+maximum trust rating. See the [CUDA panel march](../theory/ventorum_3dp.md#cuda-panel-march).
+The steady reference for trim, trust and steady derivatives uses the
+CPU in float64.
 
 ```python
 panels = vt.SolverSettings(solver_type="panel3d", n_panels=6)

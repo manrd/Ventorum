@@ -17,7 +17,7 @@ import numpy as np
 from ventorum.aero.system import freestream_direction, lift_direction, side_direction
 from ventorum.core.datatypes import Aircraft, FlightCondition, SolverSettings
 from ventorum.core.errors import InputError, ValidityError
-from ventorum.core.trust import isa_speed_of_sound
+from ventorum.core.trust import REFINEMENT_RESIDUAL_UNRELIABLE, cap_refinement_trust, isa_speed_of_sound
 from ventorum.panel3d.mesh import _check_no_node_displacements
 from ventorum.panel3d.unsteady import (
     _DEFAULT_N_CHORD,
@@ -114,10 +114,26 @@ class _Plan:
 
     def steady(self, ac=None, condition=None):
         """Return the steady pressure solution at the fixed mean ground plane."""
+        # Keep the float64 reference for trust, trim and steady differences.
+        settings = self.settings.clone()
+        if settings.panel_backend in ("auto", "gpu"):
+            settings.panel_backend = _auto_cpu_backend()[0]
         return PanelMethodSolver().solve(
             self.ac if ac is None else ac, self.condition if condition is None else condition,
-            self.settings, ground=self.ground,
+            settings, ground=self.ground,
         )
+
+    def dispatch(self):
+        """Use the panel cost model with the number of solved panels [-]."""
+        from ventorum import gpu
+
+        choice = PanelMethodSolver()._resolve_backend(self.settings, n_panels=len(self.prepared.mesh.panels))
+        # The steady solver also supports PyTorch alone. The unsteady
+        # wake needs the matrix-free Warp kernel on a CUDA device.
+        if choice[1] == "gpu" and (not gpu.available() or not gpu.warp_available()):
+            reason = gpu.unavailable_reason() or "The panel wake needs NVIDIA Warp and CUDA."
+            return _auto_cpu_backend()[0], "cpu", "float64", f"GPU unavailable. {reason}"
+        return choice
 
 
 def prepare_panel(geometry, condition, settings, *, resolution=1.0, controls=(), profile_drag=False,
@@ -133,9 +149,7 @@ def prepare_panel(geometry, condition, settings, *, resolution=1.0, controls=(),
         raise InputError("The unsteady panel method needs Morino Kutta.")
     if sett.panel_chord_spacing not in ("uniform", "cosine"):
         raise InputError("Use panel_chord_spacing='uniform' or 'cosine'.")
-    if sett.panel_backend in ("auto", "gpu"):
-        sett.panel_backend = _auto_cpu_backend()[0]
-    if sett.panel_backend not in ("numba", "numpy"):
+    if sett.panel_backend not in ("auto", "gpu", "numba", "numpy"):
         raise InputError("Use panel_backend='auto', 'numpy', 'numba' or 'gpu'.")
     _check_incompressible_mach(condition)
     validate_flight_condition(condition)
@@ -169,11 +183,9 @@ def _deflected(ac, values):
 class _PanelMarch:
     """Supply the common motion, control and rigid-body march with panel loads."""
 
-    device = "cpu"
-    precision = "float64"
     te_correction = False
 
-    def __init__(self, plan, n_steps, dt, gust, initial_wake, initial_wake_length):
+    def __init__(self, plan, n_steps, dt, gust, initial_wake, initial_wake_length, *, dispatch=None):
         self.plan = plan
         self.n_steps = n_steps
         self.time = dt * np.arange(n_steps + 1)
@@ -184,11 +196,15 @@ class _PanelMarch:
         self.initial_wake_length = initial_wake_length
         self.gust_fn = gust
         self.delta0_by_name = {c["name"]: c["deflection_rad"] for c in plan.control_info}
+        self.backend, self.device, self.precision, reason = plan.dispatch() if dispatch is None else dispatch
+        # The dispatch reasons join clauses that can end with a full stop.
+        reason = " ".join(reason.split()).replace(".;", ";").rstrip(".")
         self.notes = [
-            f"The source-doublet march ran on the CPU in float64 ({plan.settings.panel_backend}). "
-            "The unsteady panel solver has no GPU implementation.",
+            f"The source-doublet march ran on the {self.device.upper()} in {self.precision} "
+            f"({self.backend}). Device choice: {reason}.",
             "CD uses the near-field pressure force. The march is inviscid.",
         ]
+        self.core = None
         self.last = None
         self.local_mach = np.zeros(n_steps + 1)
         self.clearance = np.full(n_steps + 1, np.inf)
@@ -205,6 +221,14 @@ class _PanelMarch:
         lengths = 2 * np.linalg.norm(edge.mean(axis=1) - upper.mean(axis=1), axis=1)
         self.dx_te_mean = float(np.average(lengths, weights=np.linalg.norm(edge[:, 1] - edge[:, 0], axis=1)))
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        if self.device == "gpu" and self.core is not None:
+            self.last = None
+            self.core.release_gpu(force=True)
+
     def initialize(self, controls0):
         """Build a steady start at the time-zero control angles [rad]."""
         plan = self.plan
@@ -219,9 +243,16 @@ class _PanelMarch:
                     _deflected(plan.ac, controls0), plan.condition, settings, ground=plan.ground,
                     longitudinal=prepared.mesh.half, moving_controls=tuple(controls0),
                 )
-        self.core = _PanelStepper.from_aircraft(
-            plan.ac, plan.condition, settings, prepared=prepared, backend=settings.panel_backend,
+        stepper, options = _PanelStepper, {}
+        if self.device == "gpu":
+            from ventorum.gpu.panel_march import GPUPanelStepper
+
+            stepper = GPUPanelStepper
+            options = dict(precision=self.precision, n_steps=self.n_steps)
+        self.core = stepper.from_aircraft(
+            plan.ac, plan.condition, settings, prepared=prepared, backend=self.backend,
             dt=self.dt, gust=self.gust_fn, ground=plan.ground, initial_wake=self.initial_wake,
+            **options,
         )
         self.gust_fn = self.core._field
         if self.initial_wake == "steady":
@@ -270,11 +301,15 @@ class _PanelMarch:
         if store != "strengths":
             return {"wake_corners": None}
         copies = 2 if self.core.solver.mesh.half else 1
-        return dict(mu_body=np.tile(self.last.mu, copies), sigma_body=np.tile(self.last.sigma, copies),
-                    cp=np.tile(self.last.cp, copies), mu_wake=self.core.wake_strengths(),
+        if self.device == "gpu":
+            mu, sigma, cp = self.core.surface_fields(self.last)
+        else:
+            mu, sigma, cp = self.last.mu, self.last.sigma, self.last.cp
+        return dict(mu_body=np.tile(mu, copies), sigma_body=np.tile(sigma, copies),
+                    cp=np.tile(cp, copies), mu_wake=self.core.wake_strengths(),
                     wake_corners=self.core.wake_corners())
 
-    def trust(self, base, n_steps):
+    def trust(self, base, n_steps, mean=None):
         """Check the actual accepted history, including a possible early stop."""
         trust = copy.deepcopy(base.totals.trust)
         notes = [
@@ -289,7 +324,7 @@ class _PanelMarch:
         else:
             # The finite starting sheet stays fixed until the first disturbance.
             length = self.initial_wake_length + max(
-                0, len(self.core._rows) + 1 - self.n_initial_wake,
+                0, self.core.n_rows + 1 - self.n_initial_wake,
             ) * self.dx_w
         if length < MIN_TRUST_WAKE_CHORDS * self.c_ref:
             notes.append(f"The short wake length ({length / self.c_ref:.4g} reference chords) is below "
@@ -299,6 +334,23 @@ class _PanelMarch:
         if gap < max(0.3, 1 / self.n_chord) * chord:
             notes.append(f"Minimum panel clearance was {gap:.5g} m ({gap / chord:.4g} of the largest chord). "
                          "Check gap resolution and viscous effects.")
+        if self.precision == "float32":
+            from ventorum.gpu.panel_march import REFINEMENT_FLOOR
+
+            residual = self.core.max_residual
+            if mean is not None:
+                # The indicial derivative uses both histories. Propagate NaN.
+                residual = np.maximum(residual, mean.core.max_residual)
+            if not math.isfinite(residual) or residual > REFINEMENT_FLOOR:
+                severe = not math.isfinite(residual) or residual > REFINEMENT_RESIDUAL_UNRELIABLE
+                limit = "UNRELIABLE" if severe else "MODERATE"
+                notes.append(f"The float32 LU refinement missed the relative residual limit "
+                             f"of {REFINEMENT_FLOOR:g} (largest residual {residual:.3g}). "
+                             f"The rating is at most {limit}. Check the result in float64.")
+                if trust is not None:
+                    totals = base.totals
+                    trust = cap_refinement_trust(trust, residual, REFINEMENT_FLOOR,
+                                                 totals.CL, totals.CDi, totals.CD_total)
         if trust is not None:
             trust.warnings.extend(notes)
         peak = int(np.argmax(self.local_mach[:n_steps + 1]))
@@ -337,13 +389,14 @@ def _history(march, motion, controls, report):
     return dict(**pose, **coeffs, strip_cl=strips, gust_velocity=gust, controls=angles, controls_dot=rates)
 
 
-def _metadata(march, base):
+def _metadata(march, base, mean=None):
     """Collect the public mesh, axes, units and trust of a prescribed history."""
     ac, cond = march.plan.ac, march.plan.condition
-    trust, notes = march.trust(base, march.n_steps)
+    trust, notes = march.trust(base, march.n_steps, mean)
     peak = int(np.argmax(march.local_mach))
     return dict(
-        solver_type="panel3d", time=march.time, s=(2 * cond.V_inf / ac.c_ref) * march.time,
+        solver_type="panel3d", device=march.device, precision=march.precision,
+        time=march.time, s=(2 * cond.V_inf / ac.c_ref) * march.time,
         n_steps=march.n_steps, dt=march.dt, n_chord=march.n_chord, n_panels=march.n_panels,
         n_strips=march.n_strips, S_ref=ac.S_ref, b_ref=ac.b_ref, c_ref=ac.c_ref,
         ref_point=ac.moment_reference().copy(), in_ground_effect=march.plan.ground is not None,
@@ -377,42 +430,43 @@ def solve_panel_case(geometry, condition, settings, *, resolution, n_steps, t_en
             t_end_s=None, dt_s=dt, n_marches=1,
         )
     base = plan.steady()
-    march = _PanelMarch(plan, n_steps, dt, gust, initial_wake, initial_wake_length)
-    ac = plan.ac
-    if flight is not None:
-        from ventorum.unsteady.flight import _build_free_flight_result
-        from ventorum.unsteady.freeflight import _solve_free_flight
+    with _PanelMarch(plan, n_steps, dt, gust, initial_wake, initial_wake_length) as march:
+        ac = plan.ac
+        if flight is not None:
+            from ventorum.unsteady.flight import _build_free_flight_result
+            from ventorum.unsteady.freeflight import _solve_free_flight
 
-        rp = ac.moment_reference()
-        resp = _solve_free_flight(
-            None, condition, panel=march, S_ref=ac.S_ref, b_ref=ac.b_ref, c_ref=ac.c_ref, ref_point=rp,
-            n_steps=n_steps, dt=dt, ground=plan.ground, motion=motion, controls=controls, gust=gust,
-            initial_wake=initial_wake, initial_wake_length=initial_wake_length,
-            steady_loads=lambda angles: march.steady_loads(base, angles), **flight,
-        )
-        return _build_free_flight_result(
-            resp, lattice=None, condition=condition, ac=ac, rp=rp, ground=plan.ground,
-            base=base, store=store, panel=march,
-        )
+            rp = ac.moment_reference()
+            resp = _solve_free_flight(
+                None, condition, panel=march, S_ref=ac.S_ref, b_ref=ac.b_ref, c_ref=ac.c_ref, ref_point=rp,
+                n_steps=n_steps, dt=dt, ground=plan.ground, motion=motion, controls=controls, gust=gust,
+                initial_wake=initial_wake, initial_wake_length=initial_wake_length,
+                steady_loads=lambda angles: march.steady_loads(base, angles), **flight,
+            )
+            return _build_free_flight_result(
+                resp, lattice=None, condition=condition, ac=ac, rp=rp, ground=plan.ground,
+                base=base, store=store, panel=march,
+            )
 
-    history = _history(march, motion, controls, _progress_callback(progress, "step", n_steps))
-    meta = _metadata(march, base)
-    wake_note = _initial_wake_note(initial_wake, march.n_initial_wake, march.initial_wake_length)
-    meta["notes"].append(wake_note)
-    meta["trust_notes"].append(wake_note)
-    if meta["trust"] is not None:
-        meta["trust"].warnings.append(wake_note)
-    return TimeResponseResult(
-        **history, **meta, V_inf=condition.V_inf, rho=condition.rho, dt_default=plan.dt_default,
-        dx_w=march.dx_w, dx_te_mean=march.dx_te_mean, store=store,
-        gamma_bound=None, gamma_wake=None, initial_wake=initial_wake,
-        n_initial_wake=march.n_initial_wake, initial_wake_length=march.initial_wake_length,
-        **march.strengths(store),
-    )
+        history = _history(march, motion, controls, _progress_callback(progress, "step", n_steps))
+        meta = _metadata(march, base)
+        wake_note = _initial_wake_note(initial_wake, march.n_initial_wake, march.initial_wake_length)
+        meta["notes"].append(wake_note)
+        meta["trust_notes"].append(wake_note)
+        if meta["trust"] is not None:
+            meta["trust"].warnings.append(wake_note)
+        return TimeResponseResult(
+            **history, **meta, V_inf=condition.V_inf, rho=condition.rho, dt_default=plan.dt_default,
+            dx_w=march.dx_w, dx_te_mean=march.dx_te_mean, store=store,
+            gamma_bound=None, gamma_wake=None, initial_wake=initial_wake,
+            n_initial_wake=march.n_initial_wake, initial_wake_length=march.initial_wake_length,
+            **march.strengths(store),
+        )
 
 
 def panel_batch(single, geometry, condition, settings, cases, n_jobs, **shared):
-    """Run independent panel cases with the CPU thread plan in input order."""
+    """Run GPU cases in order. Use the thread plan for CPU batches."""
+    from ventorum import gpu
     from ventorum.unsteady.response import _reraise_with_case_index
 
     def run_one(indexed):
@@ -424,6 +478,13 @@ def panel_batch(single, geometry, condition, settings, cases, n_jobs, **shared):
 
     # Use the actual surface size to plan the inner kernel thread count.
     plan = prepare_panel(geometry, condition, settings, resolution=shared["resolution"])
+    # A moving control can insert extra panels and cross the GPU threshold.
+    # Keep automatic dispatch outside CPU workers in that case.
+    if plan.dispatch()[1] == "gpu" or (
+        settings.panel_backend == "auto" and gpu.get_device() == "auto"
+        and any(case.get("controls") is not None for case in cases) and gpu.warp_available()
+    ):
+        return [run_one(item) for item in enumerate(cases)]
     return run_cases(run_one, list(enumerate(cases)), n_panels=plan.n_panels, n_jobs=n_jobs)
 
 
@@ -504,11 +565,16 @@ def panel_indicial(geometry, condition, settings, *, resolution, kind, control, 
         else:
             ac = _shifted(ac, control, amplitude)
         pert_plan = prepare_panel(ac, condition, plan.settings, controls=names, longitudinal=True)
-    pert = _PanelMarch(pert_plan, n_steps, dt, gust, "impulsive", None)
-    mean = _PanelMarch(plan, n_steps, dt, None, "impulsive", None)
-    high = _history(pert, None, controls, _progress_callback(progress, "step", 2 * n_steps))
-    low = _history(mean, None, mean_controls, _progress_callback(progress, "step", 2 * n_steps, offset=n_steps))
+    # Use the same arithmetic on both sides of the difference.
+    dispatch = plan.dispatch()
+    pert = _PanelMarch(pert_plan, n_steps, dt, gust, "impulsive", None, dispatch=dispatch)
+    mean = _PanelMarch(plan, n_steps, dt, None, "impulsive", None, dispatch=dispatch)
+    # Release the perturbed wake and factors before the mean history.
+    with pert:
+        high = _history(pert, None, controls, _progress_callback(progress, "step", 2 * n_steps))
+    with mean:
+        low = _history(mean, None, mean_controls, _progress_callback(progress, "step", 2 * n_steps, offset=n_steps))
     values = {key: (high[key] - low[key]) / amplitude for key in (*_COEFFS, "strip_cl")}
-    meta = _metadata(pert, base)
+    meta = _metadata(pert, base, mean)
     steady = None if kind == "gust" else _steady_derivatives(plan, control, base)
     return IndicialResult(**values, **meta, kind=kind, control=control, amplitude=amplitude, steady=steady)
