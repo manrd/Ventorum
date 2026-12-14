@@ -196,6 +196,13 @@ can fail past stall. The result can change with the mesh and sweep.
 Small changes in incidence can also change the primary Newton path.
 A primary solution that fails a span check can start another primary
 solve. The solver excludes it from tagged starts and restart continuation.
+The restart uses a small round-off margin and fixed tie rules. These
+protect against ties that can occur on other platforms. On the
+reference machine they do not change the response to small changes in
+incidence. There, the remaining differences come from the primary path.
+At an angle within this margin of an interior lift extremum of the
+polar, a restart can set the post-stall flag of the strip. This can
+set a false `branch_change`, but only at an exact tie.
 Two adjacent converged angles with the same stall pattern can be on
 different branches. A false `branch_change` does not guarantee continuity.
 See the [mesh and sweep limits](../theory/viscous_alpha_correction.md#known-limits-on-the-rectangular-wing)

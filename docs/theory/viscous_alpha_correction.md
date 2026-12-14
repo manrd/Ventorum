@@ -498,7 +498,10 @@ The restart uses a margin of 64 times the machine epsilon of binary64.
 Row sums, interpolation and subtraction of similar values can lose
 several bits. The margin covers small differences in those operations
 on the scale of one radian or one lift coefficient. It does not change
-the polar, the Newton equations or the residual tolerance.
+the polar, the Newton equations or the residual tolerance. The margin
+and the tie rules below protect against ties that can occur on other
+platforms or with other compilers and libraries. They do not change
+the restart roots of the test cases on the reference machine.
 
 For a straight segment, count a lift gap within the margin as zero
 at a knot. Resolve ties in distance from zero lift in order of
@@ -523,7 +526,12 @@ the relative cutoff of the trust check as active, including steps
 within the margin below it. Keep the same integer run limit.
 Within the angular margin of an interior lift extremum, use the
 post-stall flag at the knot, where the interpolated slope is zero.
-Primary results retain their original flags and trust checks.
+Primary results retain their original flags and trust checks. Thus
+at an exact tie with an interior lift-extremum knot, a restart root
+can have a post-stall flag that the primary rule does not set. The
+comparison with the adjacent mask can then set a false
+`branch_change`. This needs an angle within the margin of the knot,
+so the risk is low.
 
 **One-strip regions.** Let $s_j$ be the final post-stall flag, either
 zero or one. Reject the root if
@@ -637,9 +645,11 @@ of stall.
 The regression uses `make_rectangular_wing()` and the completed section
 in `tests/test_post_stall_polar.py`. With either section point, individual
 conditions and sweeps can fail past stall. Refinement can reveal
-isolated strips or steep turns. With the primary path fixed, small
-perturbations of the uncorrected strip lift in the restart gave the
-same converged angles and roots on both test meshes.
+isolated strips or steep turns. On the reference machine, a change
+of the incidence by a few ulp gives the same set of converged angles
+and the same roots with and without the round-off margins and tie
+rules above. All differences that remain come from the primary
+Newton path.
 
 The primary Newton iteration can amplify round-off before a restart
 begins. On the coarse quarter-chord mesh, a few ulp of incidence

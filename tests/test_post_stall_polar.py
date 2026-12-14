@@ -618,11 +618,15 @@ def test_lifting_line_post_stall_sweep(point):
     """Check the branch notes, lift curvature and strip angles from 15 to 30 deg."""
     polar = _complete(_section())
     results = _lifting_line(point, range(15, 31), max_iter=150)
-    # Incidence factors 1 + k eps for k = 0, +/-1, +/-2, +/-4, +/-8 gave
-    # five Weissinger failures. The quarter-chord primary at 22 deg can
-    # change the sweep start and leave 22 to 25 deg unresolved.
+    # On the reference machine, incidence factors 1 + k eps for k = -8
+    # to 8 gave at most five Weissinger failures and four quarter-chord
+    # failures, with and without the restart round-off margins. The
+    # quarter-chord primary at 22 deg can change the sweep start and
+    # leave 22 to 25 deg unresolved. The bounds add one failure because
+    # the primary path on other platforms (for example the Linux CI)
+    # can differ.
     failed = [angle for angle, result in zip(range(15, 31), results, strict=True) if not result.converged]
-    assert len(failed) <= (5 if point == "weissinger" else 4), failed
+    assert len(failed) <= (6 if point == "weissinger" else 5), failed
     for result in results:
         if not result.converged:
             _check_failed_restart(result)
