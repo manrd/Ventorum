@@ -83,6 +83,7 @@ a minor version can change a public interface.
 
 ### Added
 
+- Experimental strip integral boundary-layer coupling of the thick 3D panel wing (`coupling="v2_strip_ibl"` of `solve_viscous`). Each strip solves the Drela-Giles integral equations on the panel edge speeds, and the displacement returns to the panel solution as wall and wake sources. The option warns at each call, refuses quarter-chord sweep outside -5 to 20 deg, and gives NaN wing loads when it does not converge. The default coupling does not change.
 - The agent and MCP time-march tools accept the pressure Kutta condition for
   the panel march, with its convergence diagnostics and trust; the airfoil
   polar tool passes the `base_drag` option to Ventorum-2D (refused for
