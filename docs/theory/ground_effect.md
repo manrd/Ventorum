@@ -68,7 +68,11 @@ x_\alpha = -c\, \frac{\partial C_m/\partial\alpha}{\partial C_L/\partial\alpha},
 x_h = -c\, \frac{\partial C_m/\partial(h/c)}{\partial C_L/\partial(h/c)} .
 ```
 
-R. D. Irodov (1970) showed that longitudinal static stability in ground effect at constant speed needs the height aerodynamic centre upstream of the pitch aerodynamic centre (see also Rozhdestvensky 2006, who writes the criterion with the x axis upstream):
+At level trim, keep speed and controls fixed. Use the centre of gravity
+(CG) as the pivot. When lift increases with incidence and decreases with
+height, the coupled static condition of R. D. Irodov (1970) requires
+the height centre ahead of the pitch centre. K. V. Rozhdestvensky
+(2006, p. 243) uses an upstream x axis. In the aft-positive axes here,
 
 ```{math}
 x_h < x_\alpha, \qquad \text{irodov\_margin} = \frac{x_\alpha - x_h}{c} > 0 .
@@ -81,6 +85,61 @@ The criterion applies to the derivatives about the centre of gravity: the pitch 
 ```
 
 The bank derivatives $C_{l\phi}$, $C_{n\phi}$ and $C_{Y\phi}$ use the same rule. With `height_ref` = `min` the lowest point of a banked wing is a tip, so the reference point rises with $|\phi|$, and the bank columns of the grid are at constant height of the lowest point. Over the fit window the height of the reference point then changes by a large fraction of the clearance, and one local slope $\partial F / \partial h$ is not sufficient. The sweep uses the chain rule in its integral form along the height grid at constant $\phi$: each case moves to the height $h_\text{ref}(\phi_0)$ that the reference point has in the same grid row at the bank angle $\phi_0$ nearest to 0. The move is a piecewise-linear interpolation of $F = C_l, C_n, C_Y$ in $h_\text{ref}$, and a linear extrapolation from the end segment outside the grid. A failed case (a strike) stays out of the fit. The correction needs at least two heights. With one height, when the reference point changes its height with $\phi$ by at most `MAX_UNCORRECTED_PIVOT_MOVE_RATIO` (0.01) of the clearance, the sweep gives the plain bank fits and a warning; the error of the plain fit is then small. With a larger change, the bank derivatives are NaN and the result note gives the reason. A warning tells when the move is an extrapolation of more than `MAX_GRID_H_STEP_RATIO` of the clearance; for `height_ref` = `min`, add heights below the lowest height of the grid. With `height_ref` = `ref` the columns are already at constant height of the reference point. With `qc` and `te` on a symmetric wing the reference point changes its height with $\phi$ only a little, so the correction is small. `test_sweep_bank_derivatives_at_constant_pivot_height` in `tests/test_ground_effect.py` checks that the `ref`, `min` and `te` sweeps agree with each other and with `height_derivatives` at the same state.
+
+### Static checks at trim
+
+First verify straight, level, unbanked flight with balanced forces and
+zero pitch moment about the CG. Include propulsion in the balance.
+The aerodynamic tests below assume no change of thrust force normal
+to the path or thrust moment during a disturbance. Use the same speed,
+mesh, control settings and moment reference for all four partials.
+Do not differentiate a series of points with different trim settings.
+
+Let $H$ be upward CG height divided by the reference chord. Use local
+incidence derivatives per radian at fixed $H$ and height derivatives
+per unit $H$ at fixed incidence. For the lift and nose-up moment rows,
+
+```{math}
+\frac{\partial(C_L,C_m)}{\partial(\alpha,H)} =
+\begin{pmatrix} a & b \\ d & e \end{pmatrix}, \qquad
+J = ae-bd,\qquad
+F = \left.\frac{dC_L}{dH}\right|_{C_m=0} = -\frac{J}{d}.
+```
+
+Check the following signs separately.
+
+- $J < 0$ [1/rad] gives the coupled static condition. Compute $J$
+  before dividing by a slope. For resolved $a$ and $b$,
+  $J = ab (x_\alpha-x_h)/c$. A positive margin implies $J<0$ for
+  $a>0$ and $b<0$. If $ab>0$ the sign test reverses.
+- $d<0$ gives restoring pitch at fixed height. For $a>0$ this puts
+  the pitch centre aft of the CG. The IMO guidelines (2018, section
+  1.1.3.3) give this and the focus order as separate checks.
+- $b<0$ gives restoring lift at fixed attitude.
+- $F<0$ gives restoring lift along zero moment (Rozhdestvensky 2006).
+  For $d<0$ this agrees with $J<0$. When $d$ vanishes, $F$ can have a
+  pole while $J$ remains finite. A zero of a test quantity is a boundary.
+
+With both grid directions present, the sweep `note` gives ranges and
+sign counts at the bank nearest zero. It uses the local pivot correction
+above. The returned `CL_alpha` and `Cm_alpha` fits use a different
+angle window and can give a different determinant. Exclude failed
+states and nonfinite partials from the counts. Omit $F$ where
+$|d|$ does not exceed `MIN_CENTRE_SLOPE`. Check a small difference
+between $ae$ and $bd$ on another mesh and with smaller steps.
+The sweep neither finds trim nor tests damping. The single-state
+`irodov` verdict describes only the sign of the focus margin.
+
+In the fixed-speed heave and pitch equations the quartic constant
+term is proportional to $-J$ for positive mass and pitch inertia.
+An oscillating pair can lose damping while this term is positive.
+For a monic quartic with coefficients $1,A_1,A_2,A_3,A_4$, strict
+stability requires positive coefficients and a positive third Hurwitz
+minor $A_3(A_1 A_2-A_3)-A_1^2 A_4$. Check the real parts of all roots
+with a specified rate model. See S. M. Krivel (2026, Table 1) for
+examples of both boundaries. A change in speed during the disturbance
+adds a state. The first boundary depends on the trim path and the
+equations of motion.
 
 ### Derivatives of one flight state
 
@@ -170,5 +229,7 @@ The reference holds for an elliptic loading. A wing near the ground changes its 
 - C. Coulliette and A. Plotkin, ["Aerofoil ground effect revisited"](https://www.cambridge.org/core/journals/aeronautical-journal/article/abs/aerofoil-ground-effectrevisited/561E5C4DD13ED87435EF7B438859EE20), *The Aeronautical Journal* 100, 1996.
 - S. E. Widnall and T. M. Barrows, ["An analytic solution for two- and three-dimensional wings in ground effect"](https://doi.org/10.1017/S0022112070000915), *Journal of Fluid Mechanics* 41, 1970, pp. 769-792.
 - K. V. Rozhdestvensky, *Aerodynamics of a Lifting System in Extreme Ground Effect*, Springer, 2000.
-- K. V. Rozhdestvensky, "Wing-in-ground effect vehicles", *Progress in Aerospace Sciences* 42, 2006, pp. 211-283.
+- K. V. Rozhdestvensky, [Wing-in-ground effect vehicles](https://doi.org/10.1016/j.paerosci.2006.10.001), *Progress in Aerospace Sciences* 42, 2006, pp. 211-283.
+- International Maritime Organization, [Guidelines for wing-in-ground craft](https://wwwcdn.imo.org/localresources/en/OurWork/Safety/Documents/MSC.1-CIRC.1592.pdf), MSC.1/Circ.1592, 2018.
+- S. M. Krivel, [Criteria and conditions for static and dynamic stability of a wing-in-ground vehicle in longitudinal motion above the support surface](https://trudymai.ru/published.php?ID=187442), *Trudy MAI* 146, 2026 (in Russian).
 - R. D. Irodov, "Criteria of longitudinal stability of ekranoplan", *Uchenye Zapiski TsAGI* 1(4), 1970, pp. 63-72 (in Russian); English machine translation "Criteria of the longitudinal stability of the ekranoplan", Foreign Technology Division, 1974, DTIC AD-A002918.

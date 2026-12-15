@@ -17,6 +17,9 @@ calibrated):
 * With tabulated section polars, the stall limits come from each polar
   (its maximum Cl and the angle of that maximum), and a section angle
   outside the table (where the end values are used) lowers the score.
+* Sideslip above 5 deg in magnitude limits the score. The calibration
+  excludes side force, roll, yaw and their derivatives, even at zero
+  sideslip. See :func:`_sideslip_outcome`.
 * A wing of low aspect ratio at a high angle of attack can get vortex lift
   from its side edges or leading edges. Potential flow omits this lift.
   E. C. Polhamus, "A concept of the vortex lift of sharp-edge delta wings
@@ -799,6 +802,43 @@ def _negligible_side_force(CY: float | None, CY_farfield: float | None) -> bool:
         if v is not None and _is_finite(v) and abs(float(v)) > NEAR_FAR_FLOOR_CY:
             return False
     return True
+
+
+def _sideslip_outcome(beta: float, solver: str, ground: bool) -> tuple[float, str]:
+    """Return the envelope penalty and warning for nonzero sideslip [rad].
+
+    Goodman and Brewer (1948, NACA TN 1669) measured local roll slopes.
+    Poland et al. (2026, Figs. 11 and 13) and DeVoria and Mohseni (2017,
+    Fig. 10) show how the discrepancies depend on the load and the wing.
+    The steps are conservative rating limits. No experiment calibrates
+    these penalties.
+    """
+    angle = abs(beta)
+    penalty = 0.0
+    message = (
+        f"Sideslip (beta {math.degrees(beta):.3g} deg). Errors in side force CY, roll Cl, "
+        "yaw Cn and their sideslip derivatives are uncalibrated. "
+    )
+    if angle >= math.radians(20):
+        penalty = 0.65
+        message += "Large sideslip limits the rating to UNRELIABLE. Check the loads against measurements. "
+    elif angle > math.radians(5):
+        penalty = 0.20 if angle <= math.radians(10) else 0.40
+        message += (
+            f"Outside the local comparison range of +/-5 deg, the score is at most {1 - penalty:.2f}. "
+            "Check for flow separation. "
+        )
+    if solver in LIFTING_LINE_SOLVERS:
+        message += "The roll response of a planar wing can have the wrong sign. "
+    elif solver in ("panel3d", "3dp"):
+        message += ("The wake follows the flow parallel to the ground. " if ground else
+                    "The wake follows the body x axis. Check roll, yaw and induced drag. ")
+    elif solver == "vlm":
+        message += ("The wake follows the free stream. " if ground else
+                    "Check sensitivity to wake direction with the body and free-stream options. ")
+    if ground:
+        message += "Sideslip in ground effect has no separate validated range. Check bank and both tip gaps."
+    return penalty, message.rstrip()
 
 
 def near_far_lateral_warnings(
@@ -3763,9 +3803,9 @@ def _evaluate_aerodynamic_trust_case(
         warnings.append(morino_kutta_note(kutta_residual))
 
     # 7. Near-field and far-field lateral values (a warning only, no penalty) -------------------
+    beta = getattr(condition, "beta", None)
     warnings.extend(near_far_lateral_warnings(
-        CY, CY_farfield, Cn_stability, Cn_trefftz,
-        beta=None if condition is None else getattr(condition, "beta", None),
+        CY, CY_farfield, Cn_stability, Cn_trefftz, beta=beta,
     ))
 
     # 8. 3D panel method: mesh adequacy and discretization-error indicators -------------------
@@ -3793,6 +3833,12 @@ def _evaluate_aerodynamic_trust_case(
         if float(section_feedback_margin) < WARN_MARGIN:
             penalties["section_slope_feedback"] = SECTION_FEEDBACK_PENALTY
             warnings.append(feedback_warning(float(section_feedback_margin)))
+
+    # The sideslip limit also applies when both lateral loads are below the comparison floors.
+    if beta is not None and beta != 0.0 and _is_finite(beta) and solver != "fourier":
+        ground = h_over_c is not None or getattr(condition, "h", None) is not None
+        penalties["sideslip"], message = _sideslip_outcome(float(beta), solver, ground)
+        warnings.append(message)
 
     # 9. Calibrated error model -------------------------------------------------------------
     cap_penalty = min(1.0, sum(penalties.values()))

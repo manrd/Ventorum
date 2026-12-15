@@ -46,6 +46,8 @@ def test_pitch_panels_use_selected_bank(height_ref, phi_deg, selected_phi):
         np.testing.assert_allclose(fig.axes[1].lines[0].get_ydata(), xa)
         np.testing.assert_allclose(fig.axes[1].lines[1].get_ydata(), xh)
         np.testing.assert_allclose(fig.axes[2].lines[0].get_ydata(), xa - xh)
+        assert "stable if" not in fig.axes[2].get_title().lower()
+        assert "trim" in fig.axes[2].get_title().lower()
         np.testing.assert_array_equal(fig.axes[1].lines[0].get_xdata(), sweep.heights / sweep.c_ref)
         np.testing.assert_array_equal(sweep.CL, original)
     finally:
