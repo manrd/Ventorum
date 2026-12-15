@@ -135,14 +135,24 @@ thick, cambered section and an inverted image wing
 They measured incidence from the flat underside and height at the marked
 quarter chord. The comparison uses that mark as the moment origin.
 The report does not give a separate description of the moment reduction.
-At printed angles from 10 to 11.3 deg, the measured moment becomes
-less negative as $h/c$ increases from 0.167 to 1.0. The rigid-wake VLM
-and Ventorum-3DP predict the opposite change over the same interval.
+At printed angles from 10 to 11.3 deg, the measured $C_m$ shows
+a net increase from $h/c = 0.167$ to $h/c = 1.0$.
 
-The calculated change comes mainly from the aft load near the tips
-when the trailing edge is close to the ground. The image changes both
-the circulation and the velocity at the load points. B. Maskew discusses
-these competing effects on a sloping surface in
+The sign of the predicted change depends on mesh resolution. Mesh size
+gives the number of strips per semi-span and then the number of panels
+along the chord (per side of the section for Ventorum-3DP).
+With a rigid wake, the VLM ($24 \times 20$) and Ventorum-3DP
+($20 \times 20$) predict a net decrease in $C_m$ between these
+heights for all four wings. On a coarse $5 \times 8$ mesh,
+Ventorum-3DP predicts a net increase at $AR = 4$ and $AR = 6$.
+
+On the finer meshes, the aft load near the tips accounts for most of
+the predicted decrease when the trailing edge is close to the ground.
+This result does not prove the physical cause of the discrepancy with
+the measurements.
+
+The image changes both the circulation and the velocity at the load
+points. B. Maskew discusses these competing effects on a sloping surface in
 [ARC CP 1264](https://reports.aerade.cranfield.ac.uk/bitstream/handle/1826.2/1277/arc-cp-1264.pdf?isAllowed=y&sequence=1),
 sections 2.2 and 2.3. Integrated loads alone cannot separate the effects
 of the wake, viscous flow and vortex lift at the tips.
