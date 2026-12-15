@@ -85,6 +85,7 @@ a minor version can change a public interface.
 
 - Tests of the flap ground factor of the V1 coupling against Ventorum-2D in ground effect and the VLM, with the comparison in the theory manual.
 - A trust warning and a theory note for the pitch-moment change with height of low-aspect-ratio wings at high incidence, where the VLM and the 3D panel solver disagree in sign with the Fink and Lastinger data (NASA TN D-926).
+- An experimental relaxed wake for the 3D panel solver (PanelSolver.solve_relaxed), with both Kutta conditions, ground images, convergence checks and the wake geometry for plots. It is a sensitivity tool: the effect depends on where the wake sheet ends. The rigid wake stays the default.
 - Slender bodies in the free-air vortex lattice and the linear and nonlinear lifting lines: the Munk moment with Multhopp's elliptic-section weighting and the slender-body side force are added to the totals, the loads per body are in `details["body_loads"]`, and surfaces clear of the body (for example a T-tail) get the body upwash and sidewash. Surfaces that cross a body stay continuous like the wing and get no body wash. Fourier, the 3D panel solver, the viscous alpha correction, the unsteady entry points and ground effect refuse bodies for now. Cases without bodies do not change.
 - An optional helper in `ventorum.viscous.polar_refinement` retries an
   incomplete live section polar once on a finer section mesh. It keeps every

@@ -92,6 +92,80 @@ cond_ground = FlightCondition(V_inf=30.0, alpha=np.radians(4.0), h=0.8)
 res_ground = vt.analyze(aircraft, condition=cond_ground, settings=settings)
 ```
 
+## Try the experimental relaxed wake
+
+Use the low-level `PanelSolver` for a single steady inviscid condition.
+Leave `mach` unset or set it to zero. A positive Mach number raises
+`ValidityError`, even on a mesh without a wake.
+The regular `solve`, `solve_conditions` and `vt.analyze` calls keep their
+rigid wake. A relaxed solve needs a new factorization for each wake
+shape. The same solver can still reuse the rigid factors for a sweep.
+
+```python
+from ventorum.airfoil import airfoil
+from ventorum.panel3d.mesh import mesh_lifting_surface
+from ventorum.panel3d.solver import PanelSolver
+
+mesh = mesh_lifting_surface(wing, airfoil("2412").coords, n_span=4, n_chord=6, half=True)
+panel = PanelSolver(mesh, wake_length=4.0, n_wake=8, kutta="morino")
+rigid = panel.solve(cond_free)
+state = panel.solve_relaxed(cond_free)
+corners = state.wake.panels  # Full wake, four corners per face [m].
+print(state.result.trust_note)
+print(state.iterations, state.residual)
+if state.converged:
+    print(state.result.CL - rigid.CL)
+```
+
+Set `kutta="pressure"` to close the trailing-edge pressure at each
+step. Use `cond_ground` to include ground images. Both the body and
+the wake must stay above the ground. The ground plane stays fixed
+in body axes. The free stream must be tangent to the plane. Set the
+body rates to zero unless the rotation axis is normal to the plane.
+These limits also apply to an explicit ground plane.
+
+A half mesh gives right-side
+body distributions and a full wake for plotting. Use
+`state.wake.strip_panel_indices` to select the faces of one strip.
+Each face uses the diagonal from corner zero to corner two.
+The plot endpoints keep their order at release. A rolled tip can
+reverse their order in y. Do not use `state.wake` to compute drag.
+
+To repeat the exit drag calculation, pass `state.exit_trace` to
+`compute_trefftz_induced_drag` from `ventorum.panel3d.post`. This
+trace keeps the signed endpoints and control fractions. Use the
+same ground plane and initial wake direction as in the solve.
+For a full mesh, use `state.result.mu` and `wake_gamma=state.result.mu_w`.
+For symmetric flow on a half mesh, repeat each array twice. For
+asymmetric flow, use a full mesh to get the strengths on both sides.
+
+This free-air example continues the symmetric half-mesh calculation.
+
+```python
+from ventorum.panel3d.post import compute_trefftz_induced_drag
+
+if state.converged:
+    exit_drag = compute_trefftz_induced_drag(
+        state.exit_trace, np.tile(state.result.mu, 2),
+        cond_free.V_inf, cond_free.rho, panel.S_ref,
+        wake_gamma=np.tile(state.result.mu_w, 2),
+    )
+    np.testing.assert_allclose(exit_drag, state.result.CDi_trefftz, atol=1e-14, rtol=1e-12)
+```
+
+Check `state.converged` before using any coefficient. A failed update
+gives a warning and the last solved state for diagnosis. An invalid
+initial geometry or pressure refusal raises an exception. Repeat
+with a finer body mesh. Vary `n_wake` at fixed `wake_length` in m.
+Then change the length at fixed row spacing. One row cannot resolve
+curvature. The short sheet above only illustrates the call. The
+[wake residual and exit drag](../theory/panel3d.md#experimental-relaxed-wake)
+have different limits. Check both.
+
+Use the relaxed wake as an experimental sensitivity tool. Where the
+sheet ends can change the size and even the sign of the difference
+from the rigid result. The exit drag is too sensitive for design ranking.
+
 ## Read Cp, forces, trust, and dispatch records
 
 A `SolverResult` contains integrated aerodynamic totals, surface pressure coefficients, spanwise distributions, trust ratings, and execution dispatch metadata:

@@ -230,6 +230,10 @@ The source strengths $\sigma_j$ are known directly from the surface geometry and
 
 ### Wake model and Kutta options
 
+The following description applies to the default rigid wake.
+For an experimental steady calculation with a moving sheet, see
+[Experimental relaxed wake](panel3d.md#experimental-relaxed-wake).
+
 Lifting surfaces shed flat vortex sheets from their trailing edges, one strip of panels per trailing-edge panel pair. The default wake length is 50 times the largest streamwise chord of the mesh (the largest x extent of a section). In free air the wake panels extend downstream along the body $+x$ axis, so the influence matrix does not change with the flight condition and one factorization serves a whole sweep. The free-air wake does not turn with the free stream, so the Trefftz plane is normal to the body $x$ axis. The far-field drag is then the induced force along the body $x$ axis, not along the free stream. Its relative difference to the drag of a wake along the free stream is of order $\sin^2 \alpha$ (an estimate, not a measured value: about 1 % of $C_{D_i}$ at $\alpha = 6$ deg and 7 % at 15 deg). The solver has no option for a free-stream wake in free air. In ground effect the wake follows the free stream, parallel to the ground: the matrix depends on the attitude in ground effect anyway, and no wake panel goes below the ground plane.
 
 The aircraft solver uses the physical span of the main surface to check
@@ -706,7 +710,7 @@ page and equation numbers for right preconditioning: to be checked.
 ## Assumptions
 
 - Steady, incompressible, irrotational potential flow.
-- Thin vortex wake without roll-up, shed along the body axis in free air and along the free stream in ground effect.
+- By default, a thin rigid wake along the body axis in free air and along the free stream in ground effect.
 - Rigid aircraft geometry and rigid ground plane.
 - Attached potential flow without flow separation or stall.
 
@@ -715,7 +719,7 @@ page and equation numbers for right preconditioning: to be checked.
 - Use pre-stall conditions at a speed of Mach 0.3 or less. The panel method refuses a positive `FlightCondition.mach`. See the [compressibility envelope](compressibility.md#envelope).
 - Closed, watertight surface meshes without self-intersections.
 - In ground effect, ground clearance of the body and the wake above zero (ground strikes raise `GroundStrikeError`, a `ValueError`).
-- No wake sheet touches or crosses another closed surface: the wake is rigid and flat, so a surface directly behind another surface at the same height is refused with `ValidityError` (see the panel solver chapter, section *Wake Through Another Surface*). The solver keeps this refusal. A wake that ends at a body and continues from it (the wake model of B. Maskew, "Program VSAERO theory document", NASA CR-4023, 1987) is not modelled.
+- No wake sheet may touch or cross another closed surface. A surface directly behind another surface at the same height can make the initial sheet invalid. Both wake options refuse this case with `ValidityError` (see the panel solver chapter, section *Wake Through Another Surface*). A wake that ends at a body and continues from it (the wake model of B. Maskew, "Program VSAERO theory document", NASA CR-4023, 1987) is not modelled.
 - **Chordwise bias.** The low-order scheme (constant-strength source and doublet panels) at a trailing edge with a finite angle gives a lift that is low by about $(55 \text{ to } 85)/n_\text{chord}$ percent, for $t/c$ from 6 to 24 %. At the default `n_chord` of 40 the rule gives a lift 1.4 to 2.1 % low. The 2D panel scheme of the same kind has the same error, so it is a property of the method, not a defect. Each 3D panel result gets a trust note with the bias range for its `n_chord` (no penalty). The Richardson extrapolation in `n_chord` estimates the error of a mesh: see [Run the 3D panel method](../user/how_to_panel3d.md), section *Estimate the chordwise error*.
 - **Roll-rate side force.** The flat tip cap has one panel across the thickness and a chordwise-only surface gradient, so a planar wing gets $C_{Y_p} = 0$ by construction of the cap model, not by the physics (see [Body rates](rotation_rates.md), section *Envelope*).
 - **Pitching moment of a thin cambered wing.** Refine the chord for
