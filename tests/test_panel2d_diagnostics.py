@@ -98,6 +98,33 @@ def test_recovery_and_open_tail_can_coexist():
     assert full["open_tail"] and not full["closed_recovery"] and full["tail_length_over_c"] == 1.
 
 
+@pytest.mark.parametrize("error, reason", [
+    (None, "touches the ground"),
+    (np.linalg.LinAlgError(), "singular"),
+    (viscous._BudgetUsedUp(), "work budget"),
+    (viscous.cp.WakeGroundError("wake reaches the ground"), "wake reaches the ground"),
+])
+def test_finish_angle_keeps_requested_trips_on_early_failure(monkeypatch, error, reason):
+    """Keep both input positions when the angle fails before the first solve."""
+    shape = airfoil("0012", n_points=121)
+    xtr = (0.23, 0.47)
+    kw = dict(ncrit=9., xtr=xtr, height=0.05, height_reference="pivot", wake_length=1., n_wake=12)
+    if error is not None:
+        def fail(*args, **kwargs):
+            raise error
+
+        kw["height"] = None
+        monkeypatch.setattr(viscous, "_cold_path", fail)
+
+    row, state = viscous.finish_angle(shape, 8., 1e6, None, 1e-6, 50, kw)
+    assert state is None and not row["converged"] and reason in row["reason"]
+    assert row["load_suitability"] == {} and np.isnan(row["Cl"])
+    for side, requested in zip(("upper", "lower"), xtr):
+        trip = row["trip_diagnostics"][side]
+        assert trip["status"] == "failed" and np.isnan(trip["achieved"])
+        assert trip["requested"] == requested
+
+
 @pytest.mark.slow
 def test_failed_row_and_repeated_angles_keep_their_place():
     """Never treat a failed iterate as evidence of attached flow."""

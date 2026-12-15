@@ -1593,7 +1593,7 @@ def finish_angle(body, alpha, re, prev, tol, max_iter, kw, bk=None, first=None, 
             ctl.targets[first[0].wake_weights] = first[0]
     contact = ground_contact(body, alpha, kw)
     if contact is not None:
-        row = _failed_row(alpha, body, contact)
+        row = _failed_row(alpha, body, contact, xtr=kw.get("xtr"))
         row.update(ctl.counters())
         return row, None
     notes = []
@@ -1629,12 +1629,13 @@ def finish_angle(body, alpha, re, prev, tol, max_iter, kw, bk=None, first=None, 
         else:
             ctl.note(f"singular: a linear system of the angle setup is singular ({exc})")
         if ctl.best is None:
-            row = _failed_row(alpha, body, "; ".join(ctl.notes + ctl.retry_notes) + " before a solve at this angle")
+            reason = "; ".join(ctl.notes + ctl.retry_notes) + " before a solve at this angle"
+            row = _failed_row(alpha, body, reason, xtr=kw.get("xtr"))
             row.update(ctl.counters())
             return row, None
         setup, res = ctl.best
     except cp.WakeGroundError as exc:
-        row = _failed_row(alpha, body, str(exc))
+        row = _failed_row(alpha, body, str(exc), xtr=kw.get("xtr"))
         row.update(ctl.counters())
         return row, None
     row = row_from_result(setup, res, alpha)
@@ -2436,9 +2437,7 @@ def row_from_result(setup, res, alpha) -> dict:
     """
     if not res.converged:
         reason = _trip_failure_reason(setup, res, res.reason)
-        row = _failed_row(alpha, setup.sys.nodes, reason, wake_x=setup.sys.wake_nodes)
-        if hasattr(setup, "xtr"):
-            row["trip_diagnostics"] = _failed_trips(setup.xtr)
+        row = _failed_row(alpha, setup.sys.nodes, reason, wake_x=setup.sys.wake_nodes, xtr=getattr(setup, "xtr", None))
         row.update(iterations=int(res.iterations), residual=float(res.residual))
         _add_trip_notes(setup, row)
         return row
@@ -2492,11 +2491,12 @@ def _add_trip_notes(setup, row):
             add_note([row], note)
 
 
-def _failed_row(alpha, body, reason, wake_x=None) -> dict:
+def _failed_row(alpha, body, reason, wake_x=None, xtr=None) -> dict:
     """Return the output row of a failed angle: NaN loads and distributions.
 
     ``wake_x`` holds the wake line [m] when the case was set up; the wake
     distributions are then NaN arrays, else the wake dict is empty.
+    ``xtr`` gives the requested upper and lower trip positions x/c [-] when known.
     """
     nan = float("nan")
     coords = body.coords if hasattr(body, "coords") else body
@@ -2515,7 +2515,7 @@ def _failed_row(alpha, body, reason, wake_x=None) -> dict:
         "coordinates": coords, "reason": reason, "Cl_pressure": nan, "delta_star": arr(), "ue": arr(), "wake": wake,
         "newton_iterations": 0, "linear_solves": 0, "newton_solves": 0,
         "transition_H_drop": (nan, nan), "transition_ue_change": (nan, nan), "edge_retry": False,
-        "trip_diagnostics": _failed_trips((nan, nan)), "load_suitability": {},
+        "trip_diagnostics": _failed_trips((nan, nan) if xtr is None else xtr), "load_suitability": {},
     }
 
 
