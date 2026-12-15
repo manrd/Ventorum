@@ -35,6 +35,10 @@ SHENG = {
     "t_alpha": 2.5, "t_f": 2.0, "t_v": 4.0, "t_vl": 5.0, "t_r": 4.5, "b1": 0.55, "b2": -0.3,
 }
 TOOLS = ("time_response", "time_response_batch", "indicial_response", "free_flight", "free_flight_batch")
+FLAP = {"name": "flap", "eta_start": 0, "eta_end": 1, "hinge_x_c": 0.75, "deflection_deg": 0}
+MASS = {"mass_kg": 250, "inertia_kg_m2": {"xx": 50, "yy": 75, "zz": 100}}
+STEADY = {"initial_wake": "steady", "initial_wake_length_m": 1}
+LATER = {"kind": "ramp", "amplitude": 1, "duration_s": 0.1, "t_start_s": 0.2}
 
 
 @pytest.mark.parametrize("tool", TOOLS)
@@ -230,15 +234,96 @@ def test_prescribed_free_flight_keeps_span_and_loads(options, span):
         np.testing.assert_allclose(result[field], reference[field], rtol=1e-12, atol=1e-14)
 
 
-def _planned_span(settings, cases, polar, model):
+def _planned_span(settings, cases, polar, model, *, steps=18, limit=1, wing=None, condition=None):
     """Run the automatic fit and the fixed mesh guard at the work limit."""
-    ac = build_aircraft_from_spec(wing=ARGS["wing"])
-    fc = build_flight_condition_from_spec(ARGS["flight_condition"])
+    ac = build_aircraft_from_spec(wing=wing or ARGS["wing"])
+    fc = build_flight_condition_from_spec(condition or ARGS["flight_condition"])
     _, planned, _ = tools._march_plan(
         ac, fc, parse_march_settings(settings), settings, cases, viscous=parse_march_polars(polar, model),
-        n_steps=18, dt_s=None, t_end_s=None, resolution=1.0,
+        n_steps=steps, dt_s=None, t_end_s=None, resolution=1.0, iterations=limit,
     )
     return planned.n_panels
+
+
+@pytest.mark.parametrize("model", [None, {}], ids=["static", "goman"])
+@pytest.mark.parametrize("span", [{}, {"n_panels": 80}], ids=["automatic", "fixed"])
+def test_stationary_basis_keeps_span(model, span):
+    """An idle flap and a fixed pose in ground effect each use one strip basis."""
+    settings = {"solver": "vlm", "n_chord": 2, **span}
+    ground = {**ARGS["flight_condition"], "h_m": 1}
+    wing = {**ARGS["wing"], "controls": [FLAP]}
+    assert _planned_span(settings, [{}], POLAR, model, steps=15, condition=ground) == 80
+    assert _planned_span(settings, [{}], POLAR, model, steps=17, wing=wing) == 80
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("model", [None, {}], ids=["static", "goman"])
+@pytest.mark.parametrize("span", [{}, {"n_panels": 80}], ids=["automatic", "fixed"])
+def test_frozen_lattice_keeps_span_and_loads(model, span):
+    """Changing the trial cap cannot affect a frozen case at the budget boundary."""
+    args = {**ARGS, **MASS, "dofs": [], "n_steps": 8, "polars": POLAR,
+            "settings": {"solver": "vlm", "n_chord": 2, **span}}
+    if model is not None:
+        args["dynamic_stall"] = model
+    once, many = [call_tool("free_flight", {**args, "max_subiterations": cap}) for cap in (1, 20)]
+    for result in (once, many):
+        assert result["status"] == "success", result
+        assert result["settings_used"]["n_panels"] == 80
+    for field in ("CL", "CD", "Cm"):
+        assert np.asarray(once[field]).tobytes() == np.asarray(many[field]).tobytes()
+
+
+@pytest.mark.parametrize("model", [None, {}], ids=["static", "goman"])
+def test_mixed_flight_budget(model):
+    """Apply the full trial limit only to free axes in a batch."""
+    settings = {"solver": "vlm", "n_chord": 2, "n_panels": 80}
+    frozen, free = {"dofs": ()}, {"dofs": ("pitch",)}
+    assert _planned_span(settings, [frozen, free], POLAR, model, steps=1, limit=20) == 80
+    with pytest.raises(vt.InputError, match="budget"):
+        _planned_span(settings, [free], POLAR, model, steps=2, limit=20)
+
+
+def test_unresolved_motion_and_large_grid():
+    """Do not sample arbitrary callables or allocate an excessive grid before refusal."""
+    def opaque(t):
+        pytest.fail("The work estimate called an unknown function.")
+
+    settings = {"solver": "vlm", "n_chord": 2, "n_panels": 80}
+    case = {"dofs": (), "initial_wake": "steady", "initial_wake_length": 1, "motion": {"pitch": opaque}}
+    with pytest.raises(vt.InputError, match="budget"):
+        _planned_span(settings, [case], POLAR, {})
+    with pytest.raises(vt.InputError, match="budget"):
+        _planned_span(settings, [case], POLAR, {}, steps=10**9)
+    wing = {**ARGS["wing"], "controls": [FLAP]}
+    with pytest.raises(vt.InputError, match="budget"):
+        _planned_span(settings, [{"controls": {"flap": opaque}}], POLAR, {}, steps=17, wing=wing)
+
+
+def test_strip_step_uses_factor_and_modes():
+    """A mode change also invalidates the basis when the LU stays the same."""
+    plan = dynamic_stall._strip_step
+    for has_cm in (False, True):
+        initial = plan(0, GomanKhrabrov(), 2, has_cm, same_lu=False, previous_two=None)
+        assert initial.initial and initial.rebuild and initial.reads == 1
+        for same in (False, True):
+            for previous in (False, True):
+                trial = plan(1, GomanKhrabrov(), 2, has_cm, same_lu=same, previous_two=previous)
+                assert trial.two == has_cm
+                assert trial.rebuild == (not same or previous != has_cm)
+                assert not trial.initial and trial.reads == 5
+
+
+@pytest.mark.parametrize("wave", [{"kind": "step", "amplitude": 0}, LATER], ids=["zero", "later"])
+@pytest.mark.parametrize("model", [None, {}], ids=["static", "goman"])
+@pytest.mark.parametrize("span", [{}, {"n_panels": 80}], ids=["automatic", "fixed"])
+def test_named_motion_keeps_span(wave, model, span):
+    """The named motion and its samples both start at rest."""
+    ac = build_aircraft_from_spec(wing=ARGS["wing"])
+    settings = {"solver": "vlm", "n_chord": 2, **span}
+    values = wave["amplitude"] * np.clip((np.arange(19) * 0.025 - 0.2) / 0.1, 0, 1)
+    for history in (values.tolist(), wave):
+        case = tools._parse_free_flight_case(ac, dofs=[], motion={"pitch_deg": history}, **STEADY)
+        assert _planned_span(settings, [case], POLAR, model) == 80
 
 
 @pytest.mark.parametrize("model", [None, {}], ids=["static", "goman"])
@@ -274,19 +359,22 @@ def test_polar_reads_keep_span(model, knots, span):
 
 def test_steady_trim_rates(monkeypatch):
     """Check the first grid rate of each motion and control. Keep unresolved waveforms conservative."""
-    flap = {"name": "flap", "eta_start": 0, "eta_end": 1, "hinge_x_c": 0.75, "deflection_deg": 0}
-    ac = build_aircraft_from_spec(wing={**ARGS["wing"], "controls": [flap]})
+    ac = build_aircraft_from_spec(wing={**ARGS["wing"], "controls": [FLAP]})
     fc = build_flight_condition_from_spec(ARGS["flight_condition"])
-    settings = ARGS["settings"]
+    # Use an integer cost per LU and basis so case rounding cancels exactly.
+    settings = {**ARGS["settings"], "n_chord": 3, "n_panels": 10}
     estimates = []
     monkeypatch.setattr(tools, "_check_call_work", lambda work, hint: estimates.append(work))
 
-    def work(steps, *others, **kwargs):
+    def work(steps, *others, changes=0, **kwargs):
         cases = [tools._parse_free_flight_case(ac, initial_wake="steady", dofs=["z"], **case)
                  for case in (kwargs, *others)]
         tools._march_plan(ac, fc, parse_march_settings(settings), settings, cases, viscous=parse_march_polars(POLAR, {}),
                           n_steps=steps, t_end_s=None, dt_s=None, resolution=1.0)
-        return estimates[-1]
+        # Isolate the probe cost. Each flap movement replaces the LU
+        # and the two-mode basis once, including in a coupled step.
+        replacement = tools._lu_work(60) + 4 * 40 * 60**2 / 200
+        return estimates[-1] - changes * replacement
 
     for steps in (1, 3):
         base = work(steps)
@@ -294,15 +382,20 @@ def test_steady_trim_rates(monkeypatch):
         assert probe > base
         assert work(steps, gust={"kind": "sharp_edged", "amplitude_m_s": 1}) == probe
         assert work(steps, motion={"pitch_deg": {"kind": "step", "amplitude": 1}}) == probe
-        assert work(steps, controls={"flap": {"kind": "ramp", "amplitude": 1, "duration_s": 1}}) == probe
+        ramp = {"kind": "ramp", "amplitude": 1, "duration_s": 1}
+        assert work(steps, controls={"flap": ramp}, changes=steps) == probe
+        assert work(steps, controls={"flap": LATER}) == base
+        assert work(steps, motion={"pitch_deg": {"kind": "step", "amplitude": 1, "t_start_s": 0.005}}) == probe
+        assert work(steps, motion={"pitch_deg": {"kind": "harmonic", "frequency_hz": 1, "amplitude": 1}}) == probe
         rest = [0, 0] if steps == 1 else [0, 1, 4, 6]
         moving = [0, 1] if steps == 1 else [0, 0, 1, 1]
         assert work(steps, motion={"pitch_deg": {"kind": "samples", "values": rest}}) == base
         assert work(steps, motion={"pitch_deg": moving}) == probe
-        assert work(steps, controls={"flap": rest}) == base
-        assert work(steps, controls={"flap": moving}) == probe
+        assert work(steps, controls={"flap": rest}, changes=0 if steps == 1 else 3) == base
+        assert work(steps, controls={"flap": moving}, changes=1) == probe
         zero = {"pitch_deg": [0] * (steps + 1)}
-        assert work(steps, {"motion": zero, "controls": {"flap": moving}}, motion=zero) == base + probe
+        assert work(steps, {"motion": zero, "controls": {"flap": moving}}, motion=zero,
+                    changes=1) == base + probe
     assert work(1, controls={"flap": [2, 2]}) == work(1)
 
 
@@ -326,16 +419,133 @@ def test_free_flight_strip_counts(monkeypatch, ground, limit):
         tools._march_plan(ac, fc, sett, ARGS["settings"], cases, viscous=inputs, n_steps=2,
                           t_end_s=None, dt_s=None, resolution=1.0, iterations=limit)
 
-    # Count one basis for each initial sheet and each step zero. The
-    # bound LU can change at every later trial in ground effect.
-    counts = [(1, 2), (4, 2), (2, 2 * limit), (4, 2 * limit)]
+    # The two frozen cases keep the LU, even with a fixed pitch offset.
+    # Only the free axes can change the ground images on each trial.
+    changes = 2 * limit if ground else 0
+    counts = [(1, 2, 0), (4, 2, 0), (2, 2 * limit, changes), (4, 2 * limit, changes)]
     expected = sum(
         tools._strip_march_work(32, 8, start, start, viscous["polars"], None)
-        + tools._strip_march_work(32, 8, steps, steps if ground else 0, viscous["polars"], viscous["dynamic_stall"])
-        for start, steps in counts
+        + tools._strip_march_work(32, 8, steps, builds, viscous["polars"], viscous["dynamic_stall"])
+        for start, steps, builds in counts
     )
     # Each case estimate rounds up to a whole work unit.
     assert abs(estimates[1] - estimates[0] - expected) < len(cases)
+
+
+def _observe_march(monkeypatch):
+    """Record real basis changes, Newton evaluations and polar reads at each strip solve."""
+    events = []
+    coupling = dynamic_stall._StripCoupling
+    response = coupling._response
+
+    def record(self, march, lu, store, *args, **kwargs):
+        old = store.get("strip_basis")
+        new_lu = store.get("strip_lu") is not lu[0]
+        basis = response(self, march, lu, store, *args, **kwargs)
+        events.append(dict(step=march.step, rows=march.n_initial_wake, bound=march.n_panels,
+                           strips=march.n_strips, modes=basis.shape[1] // 2, build=basis is not old,
+                           new_lu=new_lu, device=march.device, evaluations=0, reads=0))
+        return basis
+
+    def count(fn, field):
+        def counted(*args, **kwargs):
+            events[-1][field] += 1
+            return fn(*args, **kwargs)
+        return counted
+
+    monkeypatch.setattr(coupling, "_response", record)
+    monkeypatch.setattr(dynamic_stall, "read_strips", count(dynamic_stall.read_strips, "reads"))
+    for name in ("_dynamic_target", "_sheng_target"):
+        monkeypatch.setattr(dynamic_stall, name, count(getattr(dynamic_stall, name), "evaluations"))
+    return events
+
+
+def _counted_work(events, ground, flap, knots):
+    """Price the executed steps with the full Newton limit, even on early convergence."""
+    first = events[0]
+    n, s, rows = first["bound"], first["strips"], first["rows"]
+    later = [e for e in events if e["step"]]
+    wake = rows + sum(rows + e["step"] for e in later)
+    # Bound velocities can still need kernels on a step that reuses the LU.
+    bound = 1 + (len(later) if ground or flap else 0)
+    pairs = (5 if flap else 3.5) * n * s * wake + 4 * n**2 * bound
+    if rows:
+        pairs += (22 if flap else 4) * n**2
+    work = (2.3 if ground else 1) * pairs + (1 + sum(e["new_lu"] for e in later)) * n**3 / 600
+    operations = 0
+    for event in events:
+        m = event["modes"]
+        reads, remainder = divmod(event["reads"], event["evaluations"])
+        assert remainder == 0 and reads >= 1
+        if event["build"]:
+            operations += 4 * m * n**2
+        # Count both attempts and all eleven trials, regardless of the residual.
+        operations += 100 * (m**3 / 3 + 2 * m**2) + 2 * n * m
+        operations += 1102 * (4 * s * m + 2 * m**2 + reads * s * knots)
+    return math.ceil(work + operations / 200)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(("ground", "flap", "model", "case"), [
+    (True, False, None, {}),
+    (True, False, {}, {"motion": {"pitch_deg": [0, 1, 1, 2]}}),
+    (False, True, {"tau1": 0}, {}),
+    (False, True, SHENG, {"controls": {"flap": [0, 1, 1, 0]}}),
+    (True, True, {}, {"controls": {"flap": [0, 1, 1, 0]}, "motion": {"z_m": [0, 0.1, 0.1, 0.1]}}),
+    (True, False, {"tau1": 0, "tau2": 0}, {"dofs": (), **STEADY, "motion": {"pitch_deg": [1] * 4}}),
+    (False, False, {}, {"dofs": (), **STEADY, "motion": {"pitch_deg": LATER}}),
+    (False, True, {}, {"dofs": (), **STEADY, "controls": {"flap": {"kind": "step", "amplitude": 0}}}),
+    (False, True, {}, {"dofs": (), **STEADY, "controls": {"flap": {"kind": "step", "amplitude": 1,
+                                                                  "t_start_s": 0.005}}}),
+    (False, True, SHENG, {"dofs": ("pitch",), "controls": {"flap": [0, 1, 1, 2]}}),
+    (True, False, None, {"dofs": ("pitch",)}),
+])
+def test_budget_equals_counted_march(monkeypatch, ground, flap, model, case):
+    """Count work independently of the planner on prescribed, frozen and coupled histories."""
+    events = _observe_march(monkeypatch)
+    estimates = []
+    check = tools._check_call_work
+
+    def capture(work, hint):
+        estimates.append(work)
+        check(work, hint)
+
+    monkeypatch.setattr(tools, "_check_call_work", capture)
+    args = {**ARGS, **case, "polars": POLAR, "n_steps": 3}
+    if model is not None:
+        args["dynamic_stall"] = model
+    if ground:
+        args["flight_condition"] = {**ARGS["flight_condition"], "h_m": 1}
+    if flap:
+        args["wing"] = {**ARGS["wing"], "controls": [FLAP]}
+    if "dofs" in case:
+        args.update(**MASS, max_subiterations=2, coupling_tol=1e-14)
+    result = call_tool("free_flight" if "dofs" in case else "time_response", args)
+    assert result["status"] == "success", result
+    assert sum(e["step"] > 0 for e in events) == (6 if case.get("dofs") else 3)
+    assert estimates == [_counted_work(events, ground, flap, len(POLAR["alpha_deg"]))]
+
+
+@pytest.mark.slow
+@pytest.mark.gpu
+def test_gpu_reuses_stationary_basis(monkeypatch):
+    """The GPU reuses the same basis for a fixed ground pose with an idle flap."""
+    if not vt.gpu.available() or not vt.gpu.has_kernels("ring"):
+        pytest.skip("The GPU ring kernels are unavailable.")
+    events = _observe_march(monkeypatch)
+    old = vt.gpu.get_device()
+    try:
+        vt.gpu.set_device("gpu")
+        result = call_tool("free_flight", {
+            **ARGS, **MASS, "polars": POLAR, "dofs": [], "n_steps": 3,
+            "flight_condition": {**ARGS["flight_condition"], "h_m": 1},
+            "wing": {**ARGS["wing"], "controls": [FLAP]},
+        })
+        assert result["status"] == "success", result
+        assert [e["device"] for e in events] == ["gpu"] * 4
+        assert [e["build"] for e in events] == [True, False, False, False]
+    finally:
+        vt.gpu.set_device(old)
 
 
 def test_strip_newton_budget(monkeypatch):

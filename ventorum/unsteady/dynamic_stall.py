@@ -147,6 +147,38 @@ _NODES, _WEIGHTS = np.polynomial.legendre.leggauss(4)
 _RULE = tuple(zip(0.5 * (1 + _NODES), 0.5 * _WEIGHTS, strict=True))
 
 
+def _delayed_reads(model, initial):
+    """Return the polar reads after the current lookup for one residual."""
+    if initial or model is None:
+        return 0
+    if isinstance(model, ShengGalbraithCoton):
+        return 1
+    return len(_RULE) if model.tau1 > 0 else int(model.tau2 > 0)
+
+
+@dataclass(frozen=True, slots=True)
+class _StripStep:
+    """Specify the basis and polar operations for one strip solve."""
+
+    two: bool
+    rebuild: bool
+    initial: bool
+    reads: int
+
+
+def _strip_step(step, model, n_chord, has_cm, *, same_lu, previous_two):
+    """Plan one solve from the step index, section data and bound factor.
+
+    A steady sheet, its load and a trim probe all use step zero.
+    A repeated later step reads the previous accepted state but can
+    reuse the basis of the last trial.
+    """
+    two = n_chord > 1 and has_cm
+    rebuild = not same_lu or previous_two != two
+    initial = step == 0
+    return _StripStep(two, rebuild, initial, 1 + _delayed_reads(model, initial))
+
+
 def _integrate(previous, ratio, forcing, xp):
     """Advance attachment [-] over dt/tau1 [-] with the exponential kernel.
 
@@ -184,7 +216,7 @@ def _dynamic_target(data, alpha, cl, slope, previous, model, ds, rate, xp):
     a0, zero = data["polar_slope"], data["polar_zero"]
     linear = a0 * (alpha - zero)
     static, d_static = _kirchhoff(cl, slope, linear, a0, xp)
-    if previous is None or model is None or (model.tau1 == 0 and model.tau2 == 0):
+    if not _delayed_reads(model, previous is None):
         return cl, slope, static, alpha
     delayed = alpha - (model.tau2 / ds) * rate
 
@@ -247,7 +279,7 @@ def _sheng_target(data, alpha, cl, slope, previous, model, ds, rate, xp):
     linear = a0 * (alpha - zero)
     static, d_static = _kirchhoff(cl, slope, linear, a0, xp)
     end = model.t_v + 0.5 * model.t_vl
-    if previous is None:
+    if not _delayed_reads(model, previous is None):
         # A steady start above the threshold has already shed its vortex.
         age = xp.where(xp.abs(alpha - zero) >= model.alpha_ss, end, -xp.ones_like(alpha))
         null = xp.zeros_like(alpha)
@@ -474,7 +506,7 @@ class _StripCoupling:
                 self.resolver, lattice, march.condition, ground, velocity,
                 references=march.viscous_airfoils if march.step == 0 else None,
             )
-            self.two = lattice.n_chord > 1 and bool(data["has_cm"].all())
+            self.has_cm = bool(data["has_cm"].all())
             notes = [self.resolver.fallback_note(lattice, np.arange(lattice.n_strips)), self.resolver.steep_note()]
             if np.any(data["uses_height"] & ~data["use_circ"]):
                 notes.append(_GROUND_LIFT_NOTE)
@@ -494,7 +526,11 @@ class _StripCoupling:
         Reuse both basis responses when only the onset velocity changes.
         The LU object changes with the controls or the ground images.
         """
-        if store.get("strip_lu") is not lu[0] or store.get("two_modes") != self.two:
+        self.plan = _strip_step(
+            march.step, self.model, march.n_chord, self.has_cm,
+            same_lu=store.get("strip_lu") is lu[0], previous_two=store.get("two_modes"),
+        )
+        if self.plan.rebuild:
             lattice = march.lattice
             strips = lattice.panel_strip
             normal = march.normal_bc_b
@@ -502,14 +538,14 @@ class _StripCoupling:
             rhs = []
             for vec in (lattice.normal, lattice.chord_dir):
                 block = np.sum(normal * vec[strips], axis=1)[:, None] * columns
-                if self.two:
+                if self.plan.two:
                     block = np.hstack((block, self.shape[:, None] * block))
                 rhs.append(block)
             basis = upload(np.hstack(rhs))
             change = sl.lu_solve(lu, basis) if xp is np else xp.linalg.lu_solve(*lu, basis)
             store["strip_basis"] = change
             store["strip_lu"] = lu[0]
-            store["two_modes"] = self.two
+            store["two_modes"] = self.plan.two
         return store["strip_basis"]
 
     def correct(self, march, gamma, lu, onset, speed, rotation, reference, kinematic, *, steady=False):
@@ -538,7 +574,7 @@ class _StripCoupling:
         scale = upload(2 / (speed * length))
         ds = upload(2 * speed * march.dt / length)
         te = slice(march.n_chord - 1, None, march.n_chord)
-        previous = None if march.step == 0 else store.get("viscous")
+        previous = None if self.plan.initial else store.get("viscous")
         current = upload(kinematic)
         rate = xp.zeros_like(current)
         if previous is not None:

@@ -3802,6 +3802,17 @@ _MOTION_AGENT_AXES: dict[str, tuple[str, float]] = {
 }
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class _NamedWaveform:
+    """Identify an agent waveform that the planner can sample without side effects."""
+
+    evaluate: Callable[[float], float]
+
+    def __call__(self, t: float) -> float:
+        """Return the displacement [m] or angle [rad] at time t [s]."""
+        return self.evaluate(t)
+
+
 def _parse_waveform(spec: Any, where: str, *, scale: float) -> np.ndarray | Callable[[float], float]:
     """Parse an explicit sample array or named waveform object into SI units."""
     if isinstance(spec, (list, tuple, np.ndarray)):
@@ -3845,7 +3856,7 @@ def _parse_waveform(spec: Any, where: str, *, scale: float) -> np.ndarray | Call
         def _harm(t: float, _o: float = offset, _a: float = amp, _w: float = omega, _p: float = phase) -> float:
             return _o + _a * math.sin(_w * t + _p)
 
-        return _harm
+        return _NamedWaveform(_harm)
 
     if kind == "step":
         for bad in ("frequency_hz", "phase_deg", "duration_s"):
@@ -3856,7 +3867,7 @@ def _parse_waveform(spec: Any, where: str, *, scale: float) -> np.ndarray | Call
         def _step(t: float, _o: float = offset, _a: float = amp, _ts: float = t_start) -> float:
             return _o + (_a if t >= _ts else 0.0)
 
-        return _step
+        return _NamedWaveform(_step)
 
     for bad in ("frequency_hz", "phase_deg"):
         if bad in d:
@@ -3873,7 +3884,7 @@ def _parse_waveform(spec: Any, where: str, *, scale: float) -> np.ndarray | Call
             return _o + _a
         return _o + _a * ((t - _ts) / _d)
 
-    return _ramp
+    return _NamedWaveform(_ramp)
 
 
 def _parse_gust_direction(raw: Any, default: str) -> str | np.ndarray:
@@ -4031,6 +4042,15 @@ def _has_controls(ac: Aircraft) -> bool:
     return any(getattr(srf, "controls", None) for srf in ac.surfaces)
 
 
+def _work_lattice(ac, sett, n_chord):
+    """Get the planned lattice for the time grid and control geometry."""
+    chord_spacing = getattr(sett, "chord_spacing", "uniform")
+    key = lattice_cache.lattice_key(ac, sett, "vlm", int(n_chord), chord_spacing)
+    return lattice_cache.get_or_build(key, lambda: build_lattice(
+        ac, sett, collocation="vlm", n_chord=int(n_chord), chord_spacing=chord_spacing,
+    ))
+
+
 def _mean_te_panel_length(ac: Aircraft, sett: SolverSettings, n_chord: int) -> float:
     """Return the strip-width-weighted mean trailing-edge panel length [m] of the planned lattice.
 
@@ -4039,11 +4059,7 @@ def _mean_te_panel_length(ac: Aircraft, sett: SolverSettings, n_chord: int) -> f
     """
     from ventorum.unsteady.rings import build_ring_lattice
 
-    chord_spacing = getattr(sett, "chord_spacing", "uniform")
-    key = lattice_cache.lattice_key(ac, sett, "vlm", int(n_chord), chord_spacing)
-    lat = lattice_cache.get_or_build(key, lambda: build_lattice(
-        ac, sett, collocation="vlm", n_chord=int(n_chord), chord_spacing=chord_spacing,
-    ))
+    lat = _work_lattice(ac, sett, n_chord)
     rings = build_ring_lattice(lat)
     dx_te = np.asarray(lat.panel_length[rings.te_indices], dtype=np.float64)
     width = np.asarray(rings.strip_width, dtype=np.float64)
@@ -4204,40 +4220,103 @@ def _panel_march_work(
     return (total + unit - 1) // unit
 
 
-def _strip_trim_probe(case: dict[str, Any], dt: float) -> bool:
-    """Check if a steady free-flight start can need a trim probe at time step dt [s]."""
-    from ventorum.unsteady.timedomain import _grid_rates
+@dataclasses.dataclass(frozen=True, slots=True)
+class _LatticeSteps:
+    """Count the startup solves, trials per later step and later LU replacements."""
 
-    if case.get("gust") is not None or any((case.get("initial_state") or {}).values()):
-        return True
-    # The probe uses the initial control deflections but zero rates.
-    # The first grid rate uses two or three samples. Do not call waveforms.
-    for name in ("motion", "controls"):
-        for history in (case.get(name) or {}).values():
-            if callable(history) or (name == "motion" and history[0] != 0.0):
-                return True
-            if _grid_rates(history[:3], dt)[0] != 0.0:
-                return True
-    return False
+    start: int
+    trials: int
+    changes: int
+
+
+def _lattice_steps(ac, sett, n_chord, ns, dt, ground, steady, case, coupled, iterations):
+    """Plan a case on the solver grid with time step dt [s].
+
+    The Python estimate without case data retains the bound for unknown
+    histories. Agent waveforms use the motion sampler of the march. This
+    includes the grid rates at jumps. Do not call an opaque function.
+    """
+    from ventorum.aero.loads import leg_force_rules
+    from ventorum.unsteady.rings import build_ring_lattice
+    from ventorum.unsteady.timedomain import _build_control_rig, _sample_motion
+
+    if case is not None:
+        coupled = bool(case.get("dofs"))
+    trials = iterations if coupled else 1
+    if case is None:
+        start = 1 if not steady else 2 * (1 + int(coupled))
+        return _LatticeSteps(start, trials, ns * trials if ground or _has_controls(ac) else 0)
+
+    trim = steady and "dofs" in case
+    disturbed = case.get("gust") is not None or any((case.get("initial_state") or {}).values())
+    motion = case.get("motion") or {}
+    controls = case.get("controls") or {}
+    # A free pose in ground effect can change on every coupling trial.
+    # A prescribed flap has the same deflection throughout a trial loop.
+    moving_ground = ground and coupled
+    changes = np.zeros(ns, dtype=bool)
+    time = np.arange(ns + 1, dtype=np.float64) * dt
+
+    def unresolved(history):
+        if callable(history):
+            return not isinstance(history, _NamedWaveform)
+        # A trial span can have a different grid from the selected mesh.
+        return len(history) != ns + 1
+
+    for axis, history in motion.items():
+        if unresolved(history):
+            disturbed = True
+            if ground:
+                changes[:] = True
+            continue
+        values, rates = _sample_motion(history, time, dt, axis)
+        disturbed |= bool(values[0] or rates[0])
+        if ground:
+            changes |= values[1:] != values[:-1]
+    # An indicial control is a constant increment in the first history.
+    # The second history has no command. Both keep the same LU.
+    if controls and isinstance(controls, dict):
+        if any(unresolved(history) for history in controls.values()):
+            disturbed = True
+            changes[:] = True
+        else:
+            lattice = _work_lattice(ac, sett, n_chord)
+            rig, _, rates = _build_control_rig(
+                lattice, build_ring_lattice(lattice), leg_force_rules(lattice)[0], controls, time, dt,
+            )
+            disturbed |= any(rate[0] != 0 for rate in rates.values())
+            if rig is not None and rig.deflections_vary:
+                changes |= np.any(rig.dd_edges[1:] != rig.dd_edges[:-1], axis=(1, 2))
+
+    start = 1 if not steady else 2 * (1 + int(trim and disturbed))
+    return _LatticeSteps(start, trials, ns * trials if moving_ground else int(np.count_nonzero(changes)))
 
 
 def _strip_march_work(n, strips, samples, factors, polar, model, *, start=0):
     """Estimate strip work in ring pairs. The first *start* samples have no previous state."""
-    from ventorum.unsteady.dynamic_stall import _MAX_HALVINGS, _NEWTON_ITERATIONS, GomanKhrabrov
+    from ventorum.unsteady.dynamic_stall import _MAX_HALVINGS, _NEWTON_ITERATIONS, _strip_step
 
     # Each mode has one unknown per strip. The chord and normal
     # responses each need a triangular solve pair per unknown and LU.
-    size = strips * (2 if n > strips and polar.Cm_data is not None else 1)
-    basis = factors * 2 * size * 2 * n**2
+    # The agent supplies one polar for all strips. The mode count is
+    # constant, so group the steps by startup and LU reuse.
+    chord = n // strips
+    has_cm = polar.Cm_data is not None
+    first = _strip_step(0, model, chord, has_cm, same_lu=False, previous_two=None)
+    changed = _strip_step(1, model, chord, has_cm, same_lu=False, previous_two=first.two)
+    held = _strip_step(1, model, chord, has_cm, same_lu=True, previous_two=first.two)
+    # A basis can also be priced on its own, without a Newton sample.
+    new = min(factors, samples)
+    groups = ((start, first), (new - start, changed), (samples - new, held))
+    size = strips * (1 + int(first.two))
+    builds = factors - new + sum(count for count, step in groups if step.rebuild)
+    basis = builds * 2 * size * 2 * n**2
     # Allow a restart, the first evaluation and every line search trial.
     solves = 2 * _NEWTON_ITERATIONS
     trials = 2 + solves * (1 + _MAX_HALVINGS)
     # Each trial reads the current polar. Only samples after startup
     # have a previous state for the delay or the relaxation quadrature.
-    delayed = int(model is not None)
-    if isinstance(model, GomanKhrabrov):
-        delayed = 4 if model.tau1 > 0 else int(model.tau2 > 0)
-    reads = samples + (samples - start) * delayed
+    reads = sum(count * step.reads for count, step in groups)
     lookup = reads * strips * len(polar.alpha)
     # Two matrix-vector products and the row scale and subtraction
     # for the Jacobian. Include the final bound strength correction.
@@ -4264,6 +4343,7 @@ def _time_march_work(
     coupled: bool = False,
     iterations: int = 1,
     free_flight_case: dict[str, Any] | None = None,
+    case: dict[str, Any] | None = None,
 ) -> int:
     """Estimate the work of a time march in budget units (kernel pair evaluations).
 
@@ -4275,12 +4355,12 @@ def _time_march_work(
     The sum over the steps is ``n_bound * n_strips * (ns * n0 +
     ns (ns + 1) / 2)``. Ground effect multiplies the pairs by
     ``_TIME_MARCH_GROUND_FACTOR`` (the images). A steady starting wake adds
-    its ``n0`` rows once. The bound influences (``_TIME_MARCH_BOUND_PAIRS``
-    pairs per bound ring pair) and the LU factorisation of the bound matrix
-    (:func:`_lu_work`) are made once, or at each step in ground effect or
-    with a control surface. With a polar, include the strip response
-    and Newton solves at every sample and each steady start. Only the
-    steps after time zero can repeat the strip solves in a coupled case.
+    its ``n0`` rows once. Bound velocity kernels can run at each sample
+    in ground effect or with a control surface. Reuse the bound LU and
+    strip basis until the control geometry or ground pose changes. With
+    a polar, include the strip response and Newton solves at every
+    sample and each steady start. Only the steps after time zero repeat
+    the wake and strip work in a coupled case.
     The result is for *n_marches* marches (two for an indicial response at a
     loaded mean state).
 
@@ -4307,42 +4387,38 @@ def _time_march_work(
     else:
         assert t_end_s is not None
         ns = max(1, int(math.ceil(float(t_end_s) / dt_est - 1.0e-12)))
-    n0 = 0
-    if initial_wake == "steady":
-        L0 = (
-            float(initial_wake_length_m)
-            if initial_wake_length_m is not None
-            else max(20.0 * float(ac.c_ref), 5.0 * float(ac.b_ref))
-        )
-        dx_w_est = float(fc.V_inf) * dt_est
-        n0 = max(1, int(math.ceil(L0 / dx_w_est)))
+    from ventorum.unsteady.timedomain import _resolve_initial_wake
+
+    _, n0, _ = _resolve_initial_wake(
+        initial_wake, initial_wake_length_m, c_ref=ac.c_ref, b_ref=ac.b_ref, dx_w=float(fc.V_inf) * dt_est,
+    )
     has_controls = _has_controls(ac)
     ground = fc.h is not None
     per_ring = _TIME_MARCH_PAIRS_PER_RING + (_TIME_MARCH_CONTROL_PAIRS if has_controls else 0.0)
     g = _TIME_MARCH_GROUND_FACTOR if ground else 1.0
-    wake_ring_steps = float(n_strips) * (float(ns) * n0 + 0.5 * float(ns) * (ns + 1))
-    n_lu = ns + 1 if (ground or has_controls) else 1
+    wake_ring_steps = n_strips * (ns * n0 + ns * (ns + 1) // 2)
+    # Reject an excessive grid before sampling a waveform or building
+    # control histories. Even a single trial per step exceeds the limit.
+    if case is None:
+        case = free_flight_case
+    minimum = math.ceil(n_marches * g * n_bound * per_ring * wake_ring_steps)
+    if case is not None and minimum > MAX_CALL_WORK:
+        return minimum
+    plan = _lattice_steps(ac, sett, n_chord, ns, dt_est, ground, bool(n0), case, coupled, iterations)
+    steps = ns * plan.trials
+    n_bound_loads = 1 + (steps if ground or has_controls else 0)
+    wake = plan.trials * wake_ring_steps + n0 * n_strips
     pairs = g * float(n_bound) * (
-        per_ring * (wake_ring_steps + float(n0) * n_strips) + _TIME_MARCH_BOUND_PAIRS * n_lu * float(n_bound)
+        per_ring * wake + _TIME_MARCH_BOUND_PAIRS * n_bound_loads * float(n_bound)
     )
     if initial_wake == "steady":
         steady_pairs = _TIME_MARCH_STEADY_START_PAIRS + (_TIME_MARCH_STEADY_START_CONTROL_PAIRS if has_controls else 0.0)
         pairs += g * steady_pairs * float(n_bound) ** 2
-    work = n_marches * (pairs + n_lu * _lu_work(n_bound))
-    if iterations > 1:
-        # Keep the previous lattice allowance, including its rounding.
-        work = iterations * math.ceil(work)
+    work = n_marches * (pairs + (1 + plan.changes) * _lu_work(n_bound))
     if polars is not None:
-        # Step zero and the initial sheet precede the coupling loop.
-        # Allow both again for a possible steady trim probe.
-        start = 1
-        if initial_wake == "steady":
-            probe = coupled if free_flight_case is None else _strip_trim_probe(free_flight_case, dt_est)
-            start = 2 + 2 * int(probe)
-        steps = ns * (iterations if coupled else 1)
-        # Reuse the basis until the bound LU changes.
-        factors = start + (steps if ground or has_controls else 0)
-        work += n_marches * _strip_march_work(n_bound, n_strips, start + steps, factors, polars, dynamic_stall, start=start)
+        work += n_marches * _strip_march_work(
+            n_bound, n_strips, plan.start + steps, plan.start + plan.changes, polars, dynamic_stall, start=plan.start,
+        )
     return math.ceil(work)
 
 
@@ -4418,8 +4494,8 @@ def _march_plan(
             for case in cases:
                 total += _time_march_work(
                     ac, s, fc, initial_wake=case.get("initial_wake", "impulsive"),
-                    initial_wake_length_m=case.get("initial_wake_length"), coupled=bool(case.get("dofs")),
-                    iterations=iterations, free_flight_case=case if "dofs" in case else None, **viscous, **grid,
+                    initial_wake_length_m=case.get("initial_wake_length"), case=case,
+                    iterations=iterations, **viscous, **grid,
                 )
             return total
 
