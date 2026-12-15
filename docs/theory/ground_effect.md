@@ -121,6 +121,39 @@ with $\varepsilon$ the machine epsilon of the solve precision (float32 also for 
 - The finite differences of the sweep derivatives depend on the grid of the sweep; the end points of the height grid are first order. `height_derivatives` uses central differences with fixed steps at one state.
 - The Irodov margin depends on the moment reference point; it is meaningful only about the centre of gravity.
 
+### Pitch change at high incidence
+
+Check the sign of the pitch change against measurements before you use
+$C_{mh}$ or $x_h$ for stability analysis. Agreement in the direction of
+the lift change alone cannot establish the direction of the pitch change.
+The ratio for $x_h$ can even have the expected sign when both slopes
+have the wrong sign.
+
+M. P. Fink and J. L. Lastinger tested bare rectangular wings with a
+thick, cambered section and an inverted image wing
+([NASA TN D-926](https://ntrs.nasa.gov/citations/19980231058), Figs. 1, 5 and 6).
+They measured incidence from the flat underside and height at the marked
+quarter chord. The comparison uses that mark as the moment origin.
+The report does not give a separate description of the moment reduction.
+At printed angles from 10 to 11.3 deg, the measured moment becomes
+less negative as $h/c$ increases from 0.167 to 1.0. The rigid-wake VLM
+and Ventorum-3DP predict the opposite change over the same interval.
+
+The calculated change comes mainly from the aft load near the tips
+when the trailing edge is close to the ground. The image changes both
+the circulation and the velocity at the load points. B. Maskew discusses
+these competing effects on a sloping surface in
+[ARC CP 1264](https://reports.aerade.cranfield.ac.uk/bitstream/handle/1826.2/1277/arc-cp-1264.pdf?isAllowed=y&sequence=1),
+sections 2.2 and 2.3. Integrated loads alone cannot separate the effects
+of the wake, viscous flow and vortex lift at the tips.
+
+The trust warning covers the VLM and Ventorum-3DP, including their
+viscous variants. It uses the largest aspect ratio in the experiment
+($AR \leq 6$), the high incidence threshold (solver $\alpha > 10$ deg)
+and the strong ground effect range ($h_{\min}/c_{\max} < 0.3$).
+These limits select cases for review. They do not define a validated
+boundary. The warning leaves the score and loads unchanged.
+
 ## Implementation
 
 - `ventorum.aero.system`: `ground_normal`, `GroundPlane`, `make_ground_plane`, `build_sources` (image horseshoes), `check_ground_clearance`.
