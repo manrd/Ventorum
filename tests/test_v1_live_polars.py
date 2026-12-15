@@ -12,6 +12,7 @@ from test_alpha_correction import make_rectangular_wing
 from ventorum import FlightCondition, SolverSettings, gpu
 from ventorum.aero import polar_source_v2d as v2d
 from ventorum.airfoil import airfoil
+from ventorum.core.datatypes import ControlSurface
 from ventorum.panel2d import viscous_batch
 from ventorum.viscous import alpha_correction as ac
 
@@ -320,3 +321,183 @@ def test_gpu_sections_match_sequential(monkeypatch):
     if not gpu.available():
         pytest.skip(gpu.unavailable_reason())
     _batch_parity(monkeypatch, "gpu")
+
+
+def _coupled(wing, settings, sources, model, **options):
+    """Record all warnings of a sweep at 1 and 2 deg and 30 m/s."""
+    cases = [FlightCondition(V_inf=30., alpha=np.radians(a), h=1.1 if model == "panel3d" else None)
+             for a in (1., 2.)]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        results = ac.solve_viscous(wing, cases, settings, sources, model=model, **options)
+    return results, [(w.category, str(w.message)) for w in caught]
+
+
+def _check_sweep(actual, expected):
+    """Compare both starts, the complete residual histories and the final diagnostics."""
+    for result, ref in zip(actual, expected, strict=True):
+        assert result.converged == ref.converged
+        assert result.iterations == ref.iterations
+        assert result.residual_history == ref.residual_history
+        assert result.totals.trust == ref.totals.trust
+        for key in ("CL", "CDp", "CDi", "CD_total", "Cm", "Cl", "Cn"):
+            assert getattr(result.totals, key) == getattr(ref.totals, key)
+        for key in ("viscous_residual_history", "viscous_iterations", "notes", "strip_flags",
+                    "polar_extended", "polar_coverage"):
+            assert result.details[key] == ref.details[key]
+        for key in ("delta", "alpha_eff", "post_stall_strips", "outside_table_strips", "polar_gap_strips"):
+            np.testing.assert_array_equal(result.details[key], ref.details[key])
+
+
+@pytest.mark.slow
+def test_identical_providers_keep_both_full_grid_warning_sets(monkeypatch):
+    """A shared 81-angle solution must give each provider its own failures and summary."""
+    monkeypatch.setattr(gpu, "_device", "cpu")
+    wing = make_rectangular_wing(shape="0012")
+    settings = SolverSettings(n_panels=6, n_chord=4, spacing="uniform", panel_backend="numpy", panel_cache=False)
+    sources = {key: v2d.Ventorum2DPolarSource(cache=False) for key in (0, "default")}
+    assert len(ac.SOURCE_ALPHAS_DEG) == 81
+    with monkeypatch.context() as direct:
+        direct.setattr(v2d, "_strip_batch", lambda *args, **kwargs: None)
+        direct.setattr(ac, "run_source_jobs", lambda run, jobs, shapes: list(map(run, jobs)))
+        reference, expected = _coupled(wing, settings, sources, "vlm")
+    assert len(expected) == 8 and expected[:4] == expected[4:]
+    assert expected[3][0] is v2d.TransitionResolutionWarning
+    for provider in sources.values():
+        provider.last_dropped = 0
+    actual, messages = _coupled(wing, settings, sources, "vlm")
+    assert messages == expected
+    assert all(provider.last_dropped == 3 for provider in sources.values())
+    _check_sweep(actual, reference)
+
+
+def test_shared_sequence_keeps_each_provider_and_the_next_section(monkeypatch):
+    """The third section has different transition inputs, a different gap and different warnings."""
+    monkeypatch.setattr(gpu, "_device", "cpu")
+    angles = np.arange(-2., 3.)
+    monkeypatch.setattr(ac, "SOURCE_ALPHAS_DEG", angles)
+    sources = [v2d.Ventorum2DPolarSource(cache=False, ncrit=n) for n in (9., 9., 7.)]
+    jobs = {i: (src, "0012", 1e6, None, None) for i, src in enumerate(sources)}
+    batches = []
+
+    def batch(cases, **kwargs):
+        batches.append([c.ncrit for c in cases])
+        rows = [_row(c.alpha, c.Re) for c in cases]
+        warnings.warn("Irregular leading-edge curvature.", UserWarning, stacklevel=2)
+        for c, row in zip(cases, rows, strict=True):
+            if c.ncrit == 9.:
+                row.reason = "Irregular leading-edge curvature."
+            elif c.alpha < 0:
+                row.reason = f"transition rule: check {c.alpha:g}"
+            if c.alpha == 0:
+                row.transition_H_drop = (1.2, 0.)
+                if c.ncrit == 7.:
+                    for a in (-1, -2):
+                        warnings.warn(f"solve_viscous_batch: alpha = {a} deg: transition rule: check {a}.",
+                                      UserWarning, stacklevel=2)
+                warnings.warn(f"solve_viscous_batch: transition resolution: {c.ncrit:g}",
+                              v2d.TransitionResolutionWarning, stacklevel=2)
+            if c.alpha == 1 and c.ncrit == 7.:
+                row.converged = False
+                row.reason = "budget"
+                warnings.warn("solve_viscous_batch: alpha = 1 deg did not converge: budget",
+                              UserWarning, stacklevel=2)
+        return viscous_batch.ViscousBatchResult(rows)
+
+    monkeypatch.setattr(viscous_batch, "solve_viscous_batch", batch)
+    resolver = ac._StripPolars(sources[0], None)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        resolver._run_jobs(jobs)
+    assert batches == [[9.] * len(angles) + [7.] * len(angles)]
+    assert [(w.category, str(w.message)) for w in caught] == [
+        (UserWarning, "Irregular leading-edge curvature."),
+        (v2d.TransitionResolutionWarning, "solve_viscous: transition resolution: 9"),
+        (UserWarning, "Irregular leading-edge curvature."),
+        (v2d.TransitionResolutionWarning, "solve_viscous: transition resolution: 9"),
+        (UserWarning, "solve_viscous: alpha = 1 deg did not converge: budget"),
+        (UserWarning, "solve_viscous: alpha = -2 deg: transition rule: check -2."),
+        (UserWarning, "solve_viscous: alpha = -1 deg: transition rule: check -1."),
+        (v2d.TransitionResolutionWarning, "solve_viscous: transition resolution: 7"),
+    ]
+    assert resolver._source_dropped == {0: 0, 1: 0, 2: 3}
+    for i, src in enumerate(sources):
+        polar = resolver._memo[i]
+        assert polar.provider is src and polar.inputs["ncrit"] == src._ncrit
+        assert src.last_dropped == resolver._source_dropped[i]
+    assert not np.shares_memory(resolver._memo[0].Cl_data, resolver._memo[1].Cl_data)
+
+
+def test_shared_cuda_retry_replays_the_direct_reason_once_per_request(monkeypatch):
+    """A failed device sequence needs one direct solution even with two providers."""
+    monkeypatch.setattr(gpu, "_device", "gpu")
+    monkeypatch.setattr(gpu, "available", lambda: True)
+    monkeypatch.setattr(ac, "SOURCE_ALPHAS_DEG", np.arange(-1., 2.))
+    sources = [v2d.Ventorum2DPolarSource(cache=False) for _ in range(2)]
+    jobs = {i: (src, "0012", 1e6, None, None) for i, src in enumerate(sources)}
+    calls = []
+
+    def batch(cases, **kwargs):
+        calls.append((kwargs["device"], len(cases)))
+        rows = [_row(c.alpha, c.Re) for c in cases]
+        rows[1].converged = False
+        rows[1].reason = "device retry"
+        warnings.warn("solve_viscous_batch: alpha = 0 deg did not converge: device retry",
+                      UserWarning, stacklevel=2)
+        return viscous_batch.ViscousBatchResult(rows)
+
+    def solve(shape, angles, re, **kwargs):
+        calls.append(("direct", len(angles)))
+        rows = [_row(a, re) for a in angles]
+        rows[1].converged = False
+        rows[1].reason = "budget"
+        warnings.warn("solve_viscous: alpha = 0 deg did not converge: budget", UserWarning, stacklevel=2)
+        return _sweep(rows)
+
+    monkeypatch.setattr(viscous_batch, "solve_viscous_batch", batch)
+    monkeypatch.setattr(v2d, "solve_viscous", solve)
+    resolver = ac._StripPolars(sources[0], None)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        resolver._run_jobs(jobs)
+    assert calls == [("cuda", 3), ("direct", 3)]
+    assert [(w.category, str(w.message)) for w in caught] == [
+        (UserWarning, "solve_viscous: alpha = 0 deg did not converge: budget"),
+    ] * 2
+    assert resolver._source_dropped == {0: 1, 1: 1}
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+@pytest.mark.parametrize("options", [{}, {"tol": 3.979626628236588e-10, "max_iter": 2}])
+def test_panel_sweep_keeps_serial_stopping_decisions(monkeypatch, caplog, options):
+    """Compare the CUDA panel solve with direct sections at the usual and boundary tolerances."""
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    monkeypatch.setattr(gpu, "_device", "gpu")
+    monkeypatch.setattr(gpu, "_precision", "float64")
+    monkeypatch.setattr(ac, "SOURCE_ALPHAS_DEG", np.array([-5., -2., 0., 2., 5.]))
+    wing = make_rectangular_wing(shape=airfoil("0012", n_points=121, closed_te=False))
+    wing.sections[-1].shape = "2412"
+    wing.controls = [ControlSurface("flap", 0., 1., 0.75, np.radians(3.))]
+    settings = SolverSettings(n_panels=3, n_chord=10, spacing="uniform", panel_backend="gpu", panel_cache=False)
+    source = v2d.Ventorum2DPolarSource(cache=False, n_panels=120)
+    with monkeypatch.context() as direct:
+        direct.setattr(v2d, "_strip_batch", lambda *args, **kwargs: None)
+        direct.setattr(ac, "run_source_jobs", lambda run, jobs, shapes: list(map(run, jobs)))
+        reference, expected = _coupled(wing, settings, source, "panel3d", **options)
+    devices = []
+    batch = viscous_batch.solve_viscous_batch
+
+    def record(cases, **kwargs):
+        devices.append(kwargs["device"])
+        return batch(cases, **kwargs)
+
+    monkeypatch.setattr(viscous_batch, "solve_viscous_batch", record)
+    with caplog.at_level("DEBUG", logger=v2d.__name__):
+        actual, messages = _coupled(wing, settings, source, "panel3d", **options)
+    assert all(r.details["dispatch"]["device"] == "gpu" for r in actual)
+    _check_sweep(actual, reference)
+    assert messages == expected
+    assert devices == ["cpu", "cpu"]
+    assert "V1 stopping decisions" in caplog.text

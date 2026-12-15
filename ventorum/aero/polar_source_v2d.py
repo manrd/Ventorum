@@ -59,8 +59,11 @@ import copy
 import functools
 import hashlib
 import inspect
+import logging
 import warnings
+from collections import defaultdict, deque
 from collections.abc import Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -305,35 +308,66 @@ def _kept_rows(requested, solved, usable):
     return np.asarray(kept, dtype=int)
 
 
+def _sequence_key(sweep: _Sweep) -> tuple:
+    """Identify one physical continuation on the common angle grid.
+
+    The prepared points and the stored reference set the chord, moment
+    point and pivot. The solver has no other geometry inputs here.
+    Keep the exact flow and solver settings. The name and the provider
+    belong to the request and do not affect the 2D equations.
+    """
+    ref = _reference_key(sweep.shape)
+    return (sweep.shape.coords.tobytes(), None if ref is None else tuple(ref),
+            sweep.inputs["Re"], sweep.inputs["height"], tuple(sweep.settings.items()))
+
+
 def _strip_warnings(groups, notes):
-    """Group the batch warnings in the order of the direct sweeps.
+    """Collect one set of warnings per distinct physical sequence.
 
     The batch reports the resolution summary before failed angles.
-    Match each kind of warning in sequence order. Only the original
-    warning has the station intervals of the resolution check.
+    Only the original warning has the station intervals of the
+    resolution check. The batch adds an input correction to each
+    row reason before it returns the results.
     """
-    failed = (i for i, rows in enumerate(groups) for r in rows if not r.converged)
-    flagged = (i for i, rows in enumerate(groups) for r in rows if r.converged
-               for part in r.reason.split("; ") if part.startswith(_UNUSABLE_NOTES))
-    summaries = (i for i, rows in enumerate(groups)
-                 if any(value > limit for r in rows if r.converged
-                        for key, _, limit in _RESOLUTION_CHECKS for value in getattr(r, key)))
-    output = [[] for _ in groups]
+    # Match angle warnings by type and angle. Sequences with the
+    # same warning at the same angle report it in submission order.
+    angles = defaultdict(deque)
+    summaries = deque()
+    inputs = defaultdict(deque)
+    prefix = "solve_viscous_batch: alpha = "
     for note in notes:
         text = str(note.message)
         if note.category is TransitionResolutionWarning:
-            index = next(summaries, None)
-        elif text.startswith("solve_viscous_batch: alpha = "):
-            index = next(failed if " did not converge:" in text else flagged, None)
+            summaries.append(note)
+        elif text.startswith(prefix):
+            angle, _, reason = text[len(prefix):].partition(" deg")
+            kind = ("failure" if reason.startswith(" did not converge:")
+                    else reason.removeprefix(": ").partition(":")[0])
+            angles[kind, angle].append(note)
         else:
-            index = None
-        if index is None:
+            inputs[text].append(note)
+
+    output = []
+    for rows in groups:
+        issued = [queue.popleft() for text, queue in inputs.items() if queue and text in rows[0].reason]
+        # The batch visits negative angles from zero downwards. The
+        # direct source reports each warning type in input angle order.
+        failures = (("failure", r) for r in rows if not r.converged)
+        wake = (("near-wake sawtooth", r) for r in rows if r.converged and "near-wake sawtooth" in r.reason)
+        transition = (("transition rule", r) for r in rows if r.converged
+                      for part in r.reason.split("; ") if part.startswith("transition rule:"))
+        for kind, row in (*failures, *wake, *transition):
+            queue = angles[kind, f"{row.alpha:g}"]
+            if queue:
+                issued.append(queue.popleft())
+        if summaries and any(value > limit for r in rows if r.converged
+                             for key, _, limit in _RESOLUTION_CHECKS for value in getattr(r, key)):
+            issued.append(summaries.popleft())
+        output.append(issued)
+    # Pass through warnings that do not belong to a result row.
+    for queue in (*inputs.values(), *angles.values(), summaries):
+        for note in queue:
             _source_warning(note)
-        else:
-            output[index].append(note)
-    for group in output:
-        group.sort(key=lambda note: (" did not converge:" not in str(note.message),
-                                     note.category is TransitionResolutionWarning))
     return output
 
 
@@ -341,6 +375,20 @@ def _source_warning(note):
     """Keep the category and public text of a direct source warning."""
     message = str(note.message).replace("solve_viscous_batch:", "solve_viscous:", 1)
     warnings.warn(message, note.category, stacklevel=3)
+
+
+@contextmanager
+def _capture_warnings():
+    """Keep the solver messages for replay. Report them immediately on an error."""
+    try:
+        with warnings.catch_warnings(record=True) as notes:
+            warnings.filterwarnings("always", message="^solve_viscous(_batch)?:")
+            warnings.filterwarnings("always", message="^Irregular .* curvature")
+            yield notes
+    except Exception:
+        for note in notes:
+            _source_warning(note)
+        raise
 
 
 def _strip_batch(jobs, angles) -> list[_SourcePolar] | None:
@@ -362,43 +410,57 @@ def _strip_batch(jobs, angles) -> list[_SourcePolar] | None:
     from ventorum import gpu
     from ventorum.panel2d.viscous_batch import ViscousCase, solve_viscous_batch
 
+    requests = []
+    indices = {}
     sweeps = []
     cases = []
     for src, section, re, flap, height in jobs:
         sweep = src._prepare(section, re, angles, 0.0, flap, height, {})
-        sweeps.append(sweep)
-        opts = sweep.settings.copy()
-        opts.pop("backend")
-        cases.extend(ViscousCase(sweep.shape, float(a), re, height=height, **opts) for a in sweep.angles)
+        key = _sequence_key(sweep)
+        if key not in indices:
+            indices[key] = len(sweeps)
+            sweeps.append(sweep)
+            opts = sweep.settings.copy()
+            opts.pop("backend")
+            cases.extend(ViscousCase(sweep.shape, float(a), re, height=height, **opts) for a in sweep.angles)
+        requests.append((src, sweep, indices[key]))
 
     device = "cuda" if gpu.get_device() == "gpu" and gpu.available() else "cpu"
-    try:
-        with warnings.catch_warnings(record=True) as notes:
-            warnings.filterwarnings("always", message="^solve_viscous_batch:")
-            rows = solve_viscous_batch(cases, device=device, dtype="float64")
-    except Exception:
-        for note in notes:
-            _source_warning(note)
-        raise
+    if device == "cuda" and any(flap is not None and height is not None for _, _, _, flap, height in jobs):
+        # Round-off in a converged flapped section near the ground can
+        # change the next start, even when every row passes the 2D checks.
+        logging.getLogger(__name__).debug(
+            "Use CPU float64 for flapped 2D sections in ground effect to preserve V1 stopping decisions."
+        )
+        device = "cpu"
+    with _capture_warnings() as notes:
+        rows = solve_viscous_batch(cases, device=device, dtype="float64")
 
-    polars = []
     size = len(sweeps[0].angles)
     groups = [rows[start:start + size] for start in range(0, len(rows), size)]
     messages = _strip_warnings(groups, notes)
-    for (src, *_), sweep, group, issued in zip(jobs, sweeps, groups, messages, strict=True):
+    results = []
+    for sweep, group, issued in zip(sweeps, groups, messages, strict=True):
         # CUDA round-off can change the retry path and the failure
         # reason. Only that sequence needs the direct continuation.
         if device == "cuda" and any(not r.converged or any(t in r.reason for t in _UNUSABLE_NOTES)
                                     for r in group):
-            res = solve_viscous(sweep.shape, sweep.angles, sweep.inputs["Re"], mach=0.0,
-                                height=sweep.inputs["height"], **sweep.settings)
+            with _capture_warnings() as issued:
+                res = solve_viscous(sweep.shape, sweep.angles, sweep.inputs["Re"], mach=0.0,
+                                    height=sweep.inputs["height"], **sweep.settings)
         else:
-            for note in issued:
-                _source_warning(note)
             res = SimpleNamespace(**{
                 name: [getattr(row, name) for row in group]
                 for name in ("alpha", "Cl", "Cl_circulation", "Cd", "Cm", "converged", "reason")
             })
+        results.append((res, issued))
+
+    # Each request keeps its own provider, input geometry and retry.
+    polars = []
+    for src, sweep, index in requests:
+        res, issued = results[index]
+        for note in issued:
+            _source_warning(note)
         polars.append(src._finish(sweep, res))
     return polars
 
