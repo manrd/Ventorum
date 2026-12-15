@@ -16,6 +16,7 @@ from ventorum.aero.loads import _near_field_velocity, strip_onset_speed
 from ventorum.aero.system import UnknownMap, build_sources, freestream_direction, make_ground_plane, panel_targets
 from ventorum.aero.vortex import induced_velocity
 from ventorum.airfoil import airfoil
+from ventorum.bodies import SlenderBody
 from ventorum.core.errors import InputError
 from ventorum.geometry.controls import flap_effectiveness, hinge_moment_derivatives
 from ventorum.geometry.lattice import build_lattice
@@ -198,6 +199,94 @@ def test_section_hinge_moments_use_local_dynamic_pressure_with_rates():
         H_exp, Ch_exp = _section_hinge_from_q_loc(r_pitch, item)
         np.testing.assert_allclose(item.H, H_exp, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(item.Ch, Ch_exp, rtol=1e-12, atol=1e-12)
+
+
+def _elevator_cases(height, method, n_chord, pitch_rate=0.0, *, alpha=0.06, wing_controls=()):
+    """Solve both cases at the same height [m], pitch rate [rad/s] and angle of attack [rad]."""
+    tail = vt.LiftingSurface(
+        name="Tail", semi_span=2.0, position=np.array([4.0, 0.0, height]),
+        sections=[vt.WingSection(0.0, 0.8), vt.WingSection(1.0, 0.8)],
+        controls=[vt.ControlSurface("elevator", 0.0, 0.25, hinge_x_c=0.75, deflection=0.08)],
+    )
+    sizes = [0.0, 0.4, 0.4, 0.0]
+    body = SlenderBody([-4.0, -1.0, 6.0, 9.0], sizes, sizes)
+    wing = vt.LiftingSurface(controls=list(wing_controls))
+    ac = vt.Aircraft(surfaces=[wing, tail], ref_point=[1.5, 0.0, 0.0], bodies=[])
+    cond = vt.FlightCondition(V_inf=25.0, alpha=alpha, q=pitch_rate)
+    settings = vt.SolverSettings(solver_type=method, n_panels=12, n_chord=n_chord,
+                                 spacing="uniform", chord_spacing="uniform", wake_alignment="body")
+    clean = vt.analyze(ac, cond, settings)
+    washed = vt.analyze(replace(ac, bodies=[body]), cond, settings)
+    return clean, washed
+
+
+@pytest.mark.parametrize("pitch_rate", [0.0, 0.12])
+def test_chordwise_elevator_body_wash(pitch_rate):
+    """Check the direct wash moment on the deflected T-tail at fixed circulation."""
+    clean, washed = _elevator_cases(0.6, "vlm", 16, pitch_rate)
+    lat = washed.details["lattice"]
+    cond = washed.condition
+    q = 0.5 * cond.rho * cond.V_inf**2
+    wash = lat.geom_cache["body_model"].wash(lat.force_points, lat.panel_strip, cond, washed.details["ref_point"])
+    force = cond.rho * washed.details["gamma"][:, None] * np.cross(wash, lat.b - lat.a)
+    arm = lat.force_points - [4.0 + 0.75 * 0.8, 0.0, 0.6]
+    moment = np.cross(arm, force)[:, 1]
+    strips = np.arange(lat.n_strips)[lat.surfaces[1].strips]
+    strips = strips[np.abs(lat.eta[strips]) < 0.25]
+    # Use the same solved circulation and wake on the lattice without the body.
+    fixed = replace(washed, details={**washed.details, "lattice": clean.details["lattice"]})
+    copies = hinge_moments(washed)
+    assert {item.side for item in copies} == {"right", "left"}
+    for item, base, ref in zip(copies, hinge_moments(clean), hinge_moments(fixed), strict=True):
+        # Downwash reduces the restoring moment of this inboard elevator.
+        assert base.H < item.H < 0.0
+        assert base.Ch < item.Ch < 0.0
+        # The last four of sixteen equal panels lie aft of the straight hinge.
+        side = strips[lat.strip_is_right[strips] == (item.side == "right")]
+        panels = np.arange(lat.n_panels).reshape(-1, 16)[side, 12:]
+        assert np.all(wash[panels, 2] < 0.0)
+        direct = moment[panels].sum()
+        assert direct < 0.0
+        assert item.H == pytest.approx(ref.H + direct, rel=1e-12, abs=1e-14)
+        assert item.Ch == pytest.approx(ref.Ch + direct / (q * item.S_f * item.c_f), rel=1e-12, abs=1e-14)
+
+
+@pytest.mark.parametrize("method", ["vlm", "linear", "nonlinear"])
+def test_section_elevator_body_wash(method):
+    """Use the local quarter-chord pressure on a T-tail even at zero body rates."""
+    clean, washed = _elevator_cases(0.6, method, 1)
+    copies = hinge_moments(washed)
+    assert {item.side for item in copies} == {"right", "left"}
+    for item, base in zip(copies, hinge_moments(clean), strict=True):
+        assert base.H < item.H < 0.0
+        assert base.Ch < item.Ch < 0.0
+        H, Ch = _section_hinge_from_q_loc(washed, item)
+        assert item.H == pytest.approx(H, rel=1e-12, abs=1e-14)
+        assert item.Ch == pytest.approx(Ch, rel=1e-12, abs=1e-14)
+
+
+@pytest.mark.parametrize("method,n_chord", [("vlm", 16), ("vlm", 1), ("linear", 1), ("nonlinear", 1)])
+def test_elevator_crossing_body_has_no_wash(method, n_chord):
+    """A tail through the body keeps the exact hinge moments of the body-free case."""
+    clean, crossing = _elevator_cases(0.0, method, n_chord)
+    assert "Body wash on no surfaces." in crossing.details["notes"]
+    assert hinge_moments(crossing) == hinge_moments(clean)
+
+
+def test_elevator_wash_preserves_wing_flap_pressure():
+    """Keep the exact free-stream pressure on the wing when only the tail receives wash."""
+    flap = vt.ControlSurface("flap", 0.0, 0.5, deflection=0.05)
+    clean, washed = _elevator_cases(0.6, "linear", 1, alpha=0.02, wing_controls=[flap])
+    # Hold the section angles fixed. The two surfaces exchange induced velocity.
+    fixed = replace(washed, details={**washed.details, "lattice": clean.details["lattice"]})
+    actual = hinge_moments(washed)
+    reference = hinge_moments(fixed)
+    assert {item.control for item in actual} == {"flap", "elevator"}
+    for item, ref in zip(actual, reference, strict=True):
+        if item.control == "flap":
+            assert item == ref
+        else:
+            assert item.H != ref.H
 
 
 # ---------------------------------------------------------------------------
