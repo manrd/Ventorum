@@ -1452,7 +1452,7 @@ class TorchReference:
             for fle in le_parts:
                 frac_parts.append(b["frac"][start:start + fle.shape[0] - 1])
                 start += fle.shape[0] - 1
-            folds = b.get("camber_folds") or []
+            folds = cd["folds"]
             s_node, s_cp, _ = camber_span_field(_TorchOps, le_parts, te_parts, frac_parts, folds)
             V_parts, N_parts, V_targets = [], [], []
             z_cp = cd["z_c"]

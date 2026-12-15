@@ -499,8 +499,16 @@ branch use $\theta_h=|\phi_i-\bar\phi|$ in the turn length and
 interpolation above. On a through surface use the larger of its two
 turn angles for the length. A branch along the mean needs no turn. The
 adjoint differentiates the common direction and each turn length.
-Check all six coefficients with mesh refinement. A common geometric
-offset alone does not verify the load model at a sharp junction.
+When a section moves, the interpolated peak on the lattice changes
+the turn length. The largest difference between the physical profiles
+changes the height blend length. The adjoint includes both effects for
+a fixed set of branches and a fixed choice of common profile.
+
+Refine the span and chord grids separately. Check the changes in
+rolling and yawing moment against the scale of each coefficient.
+A small absolute change can still be a large fraction of the moment.
+A common geometric offset alone does not verify the load model at a
+sharp junction.
 
 [W. H. Mason, *Applied Computational Aerodynamics* (1998), section 6.7,
 equations 6-91 to 6-97](https://archive.aoe.vt.edu/mason/Mason_f/CAtxtChap6.pdf#page=27)
@@ -705,13 +713,19 @@ T=\max(10^{-6}c,\min((1-0.1f_c)w,0.1c)),\qquad
 u=\operatorname{clip}\left(\frac{D/T-0.9}{0.1},0,1\right).
 $$
 
-If the join gives the interior leg a kink, multiply its tangential
-force by $b(u)=3u^2-2u^3$. The cubic joins zero force to full force
+While the ends stay joined, multiply the tangential force of every
+leg on this straight interior edge by $b(u)=3u^2-2u^3$. The chord
+distance does not bound the separation of the cambered legs. A test
+of individual segment matches could switch inside the blend and
+cause a load step. Select the whole edge from the joined ends for
+both upward and downward branches. Keep the fold rule at a real
+change of span direction. The cubic joins zero force to full force
 with zero slope at both limits. The last tenth of the tolerance
 confines the transition to the vicinity of the old switch. With
 several joined ends use the smallest weight. Both strips at the edge
 use the same rule, including the aft segments of curved legs. Use
-the chords before flap motion. The adjoint includes the changes in
+the chords before camber and flap motion. A rigid transform keeps
+the original strip widths. The adjoint includes the changes in
 the gap, width and chord. This is a Ventorum approximation for a
 fixed end connection. Opening a join or changing the mesh can still
 change the topology.

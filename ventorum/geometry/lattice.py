@@ -699,11 +699,16 @@ class VortexLattice:
     fixed_control_points: bool = False
 
     def __post_init__(self) -> None:
-        """Keep the unprojected wake geometry with the VLM load cache."""
+        """Keep the wake geometry and restore joined legs after rigid motion."""
         if self.collocation == "vlm" and not isinstance(self.geom_cache, _LatticeCache):
             group = self.strip_surface if self.strip_core_group is None else self.strip_core_group
             self.geom_cache = _LatticeCache(self.geom_cache)
             self.geom_cache.wake_geometry = (self.te_right, self.te_left, group, self.strip_surface, self.width)
+            # A rigid copy has the join flags and a new geometry cache.
+            # New builds and the temporary segment lattices start empty.
+            if self.geom_cache and any(isinstance(sf, SurfaceSlice) and sf.edge_joined is not None
+                                       and (sf.edge_joined[0] or sf.edge_joined[-1]) for sf in self.surfaces):
+                _restore_joint_legs(self)
 
     @property
     def n_panels(self) -> int:
@@ -1024,35 +1029,43 @@ def mark_joined_edges(surfaces: list[SurfaceSlice]) -> None:
     _mark_joins(surfaces)
 
 
-def _mark_joins(surfaces: list[SurfaceSlice]) -> list:
-    """Mark all joined edges and return the pairs of joined ends."""
+def _mark_joins(surfaces: list[SurfaceSlice], *, mark: bool = True) -> tuple[list, dict]:
+    """Return joined end pairs and edge-to-surface partners. Keep flags on a rigid copy."""
     ends = []
-    for sf in surfaces:
-        sf.edge_joined = np.zeros(np.asarray(sf.edge_le).shape[0], dtype=bool)
+    partners: dict[tuple[int, int], set[int]] = {}
+    if mark:
+        for sf in surfaces:
+            sf.edge_joined = np.zeros(np.asarray(sf.edge_le).shape[0], dtype=bool)
     for i in range(len(surfaces)):
         for j in range(i + 1, len(surfaces)):
             joined, _, info = _relate_surfaces(surfaces[i], surfaces[j])
             if joined:
                 for ei, ej in info["edges"]:
-                    surfaces[i].edge_joined[ei] = True
-                    surfaces[j].edge_joined[ej] = True
+                    if mark:
+                        surfaces[i].edge_joined[ei] = True
+                        surfaces[j].edge_joined[ej] = True
+                    partners.setdefault((i, ei), set()).add(j)
+                    partners.setdefault((j, ej), set()).add(i)
                     if ei in (0, len(surfaces[i].edge_le) - 1) and ej in (0, len(surfaces[j].edge_le) - 1):
                         ends.append(((i, ei), (j, ej)))
-    return ends
+    return ends, partners
 
 
-def _interior_leg_weight(ops, le, te, edge, end):
+def _interior_leg_weight(ops, le, te, edge, end, widths=None):
     """Return the tangential force fraction [-] next to a joined end.
 
     For the segment loads of Katz and Plotkin (2001), release a spurious
     kink on a straight interior edge over the last tenth of the tolerance.
-    Use the two chord endpoints [m] to bound the separation at every
-    common chord fraction. This cubic is a Ventorum approximation.
+    Use the distance between chord endpoints [m] before camber or flap
+    motion. Keep the original strip widths [m] under a rigid rotation.
+    This cubic is a Ventorum approximation.
     """
     s, i = edge
     r, j = end
 
     def width(si, a, b):
+        if widths is not None:
+            return widths[si][min(a, b)]
         dl = le[si][b] - le[si][a]
         dt = te[si][b] - te[si][a]
         return ops.norm(ops.yz(0.75 * dl + 0.25 * dt))
@@ -1067,36 +1080,65 @@ def _interior_leg_weight(ops, le, te, edge, end):
     return t * t * (3. - 2. * t)
 
 
-def _blend_joint_legs(lattice: VortexLattice, ends: list) -> None:
+def _blend_joint_legs(lattice: VortexLattice, ends: list, partners: dict | None = None) -> None:
     """Restore the interior rule smoothly when a tip passes a joined root."""
-    from ventorum.aero.loads import LEG_KINK, LEG_SHARED
+    from ventorum.aero.loads import LEG_KINK, LEG_KINK_ROUNDOFF_RAD, LEG_SHARED
 
     _, scale, kind = lattice.geom_cache["leg_force_rules"]
     surfaces = lattice.surfaces
-    le = [sf.edge_le_chord for sf in surfaces]
-    te = [sf.edge_te_chord for sf in surfaces]
+    le = [sf.edge_le if sf.edge_le_chord is None else sf.edge_le_chord for sf in surfaces]
+    te = [sf.edge_te if sf.edge_te_chord is None else sf.edge_te_chord for sf in surfaces]
+    widths = [lattice.width[sf.strips] for sf in surfaces]
     adjacent = {}
     for pair in ends:
         for (s, e), other in (pair, pair[::-1]):
             sd = surfaces[s].strip_span_def
             i = e - 1 if e else 1
-            if len(sd) > 1 and np.linalg.norm(sd[i] - sd[i - 1]) <= CAMBER_FOLD_TOL_RAD:
+            if sd is not None and len(sd) > 1 and np.linalg.norm(sd[i] - sd[i - 1]) <= LEG_KINK_ROUNDOFF_RAD:
                 adjacent.setdefault((s, i), []).append(other)
+    blends = []
     for (s, i), others in adjacent.items():
-        # Both strips use the same scale. A curved leg also has an aft part.
+        if partners and any(r not in {o[0] for o in others} for r in partners.get((s, i), ())):
+            continue
+        # The connected ends select the whole edge. A match of individual
+        # cambered segments can switch inside the chord transition.
         p = (surfaces[s].strips.start + i) * lattice.n_chord + np.arange(lattice.n_chord)
         rows = np.r_[p, lattice.n_panels + p - lattice.n_chord]
         if lattice.a_kink is not None:
             rows = np.r_[rows, rows + 2 * lattice.n_panels]
-        rows = rows[kind[rows] == LEG_KINK]
-        if not len(rows):
-            continue
-        weight = min(_interior_leg_weight(_NumpyOps, le, te, (s, i), other) for other in others)
-        if weight == 1.:
-            kind[rows] = LEG_SHARED
-        elif weight > 0.:
-            lattice.geom_cache.setdefault("leg_blends", []).append(((s, i), others, rows))
+        weight = min(_interior_leg_weight(_NumpyOps, le, te, (s, i), other, widths) for other in others)
+        kind[rows] = LEG_SHARED if weight == 1. else LEG_KINK
+        if 0. < weight < 1.:
+            blends.append(((s, i), others, rows))
         scale[rows] = weight
+    if blends:
+        lattice.geom_cache["leg_blends"] = blends
+    else:
+        lattice.geom_cache.pop("leg_blends", None)
+
+
+def _strip_frame(chord_dir: np.ndarray, dl: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return span and normal unit vectors from chord directions and quarter-chord segments [m]."""
+    span = dl / np.maximum(np.linalg.norm(dl, axis=1, keepdims=True), 1e-300)
+    normal = cross3(chord_dir, span)
+    normal /= np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-300)
+    return span, normal
+
+
+def _restore_joint_legs(lattice: VortexLattice) -> None:
+    """Rebuild joined leg rules on a rigid copy with the original strip widths [m]."""
+    from ventorum.aero.loads import leg_force_rules
+
+    ends, partners = _mark_joins(lattice.surfaces, mark=False)
+    if not ends:
+        return
+    if "leg_force_rules" not in lattice.geom_cache:
+        # The transform already turns the rules of a flap. Otherwise use
+        # the swept normal from before the planar section correction.
+        _, normal = _strip_frame(lattice.chord_dir, lattice.dl)
+        mesh = replace(lattice, normal=normal, geom_cache={}, join_warnings=[])
+        lattice.geom_cache["leg_force_rules"] = leg_force_rules(mesh)
+    _blend_joint_legs(lattice, ends, partners)
 
 
 def near_miss_warnings(surfaces: list[SurfaceSlice]) -> list[str]:
@@ -3461,9 +3503,7 @@ def _build_lattice(
     cdir = (te_l - le_l) / np.maximum(np.linalg.norm(te_l - le_l, axis=1, keepdims=True), 1e-300)
     cdir += (te_r - le_r) / np.maximum(np.linalg.norm(te_r - le_r, axis=1, keepdims=True), 1e-300)
     cdir /= np.maximum(np.linalg.norm(cdir, axis=1, keepdims=True), 1e-300)
-    s_hat = dl / np.maximum(np.linalg.norm(dl, axis=1, keepdims=True), 1e-300)
-    normal = cross3(cdir, s_hat)
-    normal /= np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-300)
+    s_hat, normal = _strip_frame(cdir, dl)
     # Zero-lift line: turn the normal nose-up by -alpha_L0 about the span axis in
     # the y-z plane, the same axis as the twist. The section data are defined in
     # streamwise sections, so camber then acts like the same incidence also on
@@ -3952,7 +3992,7 @@ def _build_lattice(
         # Bound points and control points before the flap turn (the linear
         # 2D section model of the viscous coupling uses them).
         lattice.geom_cache["flap_points_clean"] = (undeflected[0], undeflected[1], undeflected[4])
-    joined_ends = _mark_joins(surfaces)
+    joined_ends, join_partners = _mark_joins(surfaces)
     check_overlaps(lattice)
     if collocation == "vlm":
         # The leg-force rules depend only on the mesh; their warnings join the
@@ -3999,7 +4039,7 @@ def _build_lattice(
         else:
             leg_force_rules(lattice)
         if joined_ends:
-            _blend_joint_legs(lattice, joined_ends)
+            _blend_joint_legs(lattice, joined_ends, join_partners)
     if collocation == "vlm" and not lattice.fixed_control_points:
         # Flow tangency, the leg forces above and the fixed-point slope
         # correction use the swept normal. For the standard VLM the

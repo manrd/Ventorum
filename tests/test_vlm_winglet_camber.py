@@ -198,6 +198,135 @@ def test_tip_crossing_gradients(wing, winglet):
         gpu.set_precision(precision)
 
 
+def _overlap(angle, gap, wing="4412", winglet="2412"):
+    """Move the tip by gap [m] past a constant-chord winglet at angle [deg]."""
+    ac = _aircraft(angle, wing, winglet)
+    for surf in ac.surfaces[1:]:
+        surf.sections[-1].chord = 0.6
+    ac.surfaces[0].semi_span += gap
+    return ac
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("angle", [-45., 45.])
+@pytest.mark.parametrize("gap", [0.00222416918, 0.006396577532462095])
+def test_cambered_segment_crossing(angle, gap):
+    """Check both sides of the former segment switches at a connected tip."""
+    from ventorum.aero.loads import LEG_KINK, leg_force_rules
+
+    fc, st = _flow(5.), _settings(8)
+    outputs = ("CY", "CL", "Cm")
+
+    def loads(delta):
+        result = vt.analyze(_overlap(angle, gap + delta), fc, st)
+        lat = result.details["lattice"]
+        assert np.unique(lat.strip_core_group).size == 1
+        _, scale, kind = leg_force_rules(lat)
+        p = lat.surfaces[1].strips.start * 4 + np.arange(4)
+        assert np.all(kind[p] == LEG_KINK)
+        assert np.all(scale[p] == 0.)
+        rows = np.r_[p + 4, p + lat.n_panels]
+        rows = np.r_[rows, rows + 2 * lat.n_panels]
+        np.testing.assert_array_equal(scale[rows], scale[rows[0]])
+        return np.array([getattr(result.totals, name) for name in outputs])
+
+    precision = gpu._precision
+    try:
+        gpu.set_precision("float64")
+        jac = vt.gradients(_overlap(angle, gap), fc, st, wrt=("planform",), outputs=outputs).jacobian
+        grad = [jac[o]["planform"]["Wing"]["semi_span"] for o in outputs]
+        center = loads(0.)
+        for step in (1.e-6, 1.e-7):
+            lo, left, right, hi = [loads(i * step) for i in (-1., -0.5, 0.5, 1.)]
+            backward = (3. * center - 4. * left + lo) / step
+            forward = (4. * right - 3. * center - hi) / step
+            np.testing.assert_allclose(backward, forward, rtol=1.e-5, atol=1.e-8)
+            fd = (4. * (right - left) - 0.5 * (hi - lo)) / (3. * step)
+            np.testing.assert_allclose(grad, fd, rtol=1.e-6, atol=1.e-8)
+    finally:
+        gpu.set_precision(precision)
+
+
+def test_first_interior_fold_keeps_kink_rule():
+    """Keep the force constraint where the winglet changes direction."""
+    from ventorum.aero.loads import LEG_KINK, leg_force_rules
+
+    ac = _overlap(0., 0., None, None)
+    first = 0.5 * (1. - np.cos(np.pi / 8.))
+    for surf in ac.surfaces[1:]:
+        surf.sections = [vt.WingSection(eta, 0.6, z_le=z)
+                         for eta, z in ((0., 0.), (first, 0.), (1., -0.4))]
+    lat = lattice.build_lattice(ac, _settings(8), n_chord=4)
+    _, scale, kind = leg_force_rules(lat)
+    p = lat.surfaces[1].strips.start * 4 + np.arange(4)
+    rows = np.r_[p + 4, p + lat.n_panels]
+    assert np.all(kind[rows] == LEG_KINK)
+    assert np.all(scale[rows] == 0.)
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+def test_downward_leg_blend_gpu():
+    """Compare the partial force on a downward winglet on the CPU and GPU."""
+    if not gpu.available():
+        pytest.skip("No CUDA GPU.")
+    old, precision = gpu.get_device(), gpu._precision
+    try:
+        gpu.set_precision("float64")
+        loads = []
+        for device in ("cpu", "gpu"):
+            gpu.set_device(device)
+            result = vt.analyze(_overlap(-45., 0.00222416918), _flow(5.), _settings(8))
+            assert result.details.get("device", "cpu") == device
+            loads.append(_loads(result))
+        np.testing.assert_allclose(*loads, rtol=1.e-12, atol=1.e-14)
+    finally:
+        gpu.set_device(old)
+        gpu.set_precision(precision)
+
+
+@pytest.mark.parametrize("pitch", [0., 0.23])
+@pytest.mark.parametrize("profiles, flap", [((None, None), False), (("4412", "2412"), False),
+                                            (("4412", "2412"), True)])
+def test_partial_leg_transform(pitch, profiles, flap):
+    """Keep the leg weights and rotate the loads with and without a flap."""
+    from ventorum.aero.loads import compute_loads, leg_force_rules
+    from ventorum.geometry.transform import rotation_matrix, transform_lattice
+
+    gap = 0.08 * 0.4 * (1. - np.cos(np.pi / 8.))
+    fc = _flow(5.)
+    ac = _overlap(45., gap, *profiles)
+    if flap:
+        ac.surfaces[0].controls = [vt.ControlSurface("flap", 0., 0.5, hinge_x_c=0.75, deflection=0.1)]
+    result = vt.analyze(ac, fc, _settings(8))
+    lat, gamma = result.details["lattice"], result.details["gamma"]
+    rotation = rotation_matrix(pitch=pitch)
+    moved = transform_lattice(lat, rotation) if pitch else transform_lattice(lat)
+    base = compute_loads(lat, gamma, fc, 8.4, 8., 1.05)
+    flow = _flow(5.)
+    flow.alpha -= pitch
+    other = compute_loads(moved, gamma, flow, 8.4, 8., 1.05)
+    if not pitch:
+        assert _loads(other).tobytes() == _loads(base).tobytes()
+        assert other.strip_force.tobytes() == base.strip_force.tobytes()
+    for name in ("force_total_body", "moment_total_geometry_axes"):
+        np.testing.assert_allclose(other.extras[name], rotation @ base.extras[name],
+                                   rtol=1.e-12, atol=1.e-12)
+    normal, scale, kind = leg_force_rules(lat)
+    assert ("flap_field" in lat.geom_cache) == flap
+    assert np.any((scale > 0.) & (scale < 1.))
+    new_normal, new_scale, new_kind = leg_force_rules(moved)
+    if not pitch:
+        np.testing.assert_array_equal(new_normal, normal)
+        assert new_scale.tobytes() == scale.tobytes()
+    np.testing.assert_allclose(new_normal, normal @ rotation.T, rtol=1.e-12, atol=1.e-14)
+    np.testing.assert_allclose(new_scale, scale, rtol=1.e-12, atol=1.e-14)
+    np.testing.assert_array_equal(new_kind, kind)
+    for original, new in zip(lat.geom_cache["leg_blends"], moved.geom_cache["leg_blends"], strict=True):
+        assert original[:2] == new[:2]
+        np.testing.assert_array_equal(original[2], new[2])
+
+
 def _three_surfaces(third):
     """Attach a lower branch to the same tip as the upper winglet."""
     ac = _aircraft(80., "4412", "2412")
@@ -225,6 +354,46 @@ def test_three_surfaces_with_an_interior_station(flat):
     expected = 0. if flat else 0.5 * 0.6 * frame["lines"][-1].at(joint[:, 0] / 0.6)
     np.testing.assert_allclose(np.linalg.norm(joint[:, 1:] - [4., 0.], axis=1), expected,
                                rtol=1.e-12, atol=1.e-14)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("lower", ["4412", None])
+def test_through_wing_section_gradient(lower):
+    """Move the section that sets both blend lengths at the through wing."""
+    fc, st = _flow(5.), _settings(12)
+    outputs = ("CY", "CL", "Cm")
+
+    def aircraft(delta):
+        ac = _three_surfaces(lower)
+        wing = ac.surfaces[0]
+        wing.semi_span = 8.
+        wing.sections = [vt.WingSection(eta, 0.6, shape=shape, airfoil=vt.LinearAirfoil(alpha_L0=alpha))
+                         for eta, shape, alpha in ((0., "0012", 0.), (0.72 + delta, "2412", -0.035),
+                                                   (1., "2412", -0.035))]
+        return ac
+
+    def loads(delta):
+        result = vt.analyze(aircraft(delta), fc, st)
+        frames = result.details["lattice"].camber_frames
+        if lower is None:
+            assert "joint_height" in frames[0]["folds"][0]
+            assert "target" not in frames[0]["folds"][0]
+        else:
+            for si in (1, 3):
+                assert frames[si]["folds"][0]["target"] == (0, 18)
+        return np.array([getattr(result.totals, name) for name in outputs])
+
+    precision = gpu._precision
+    try:
+        gpu.set_precision("float64")
+        jac = vt.gradients(aircraft(0.), fc, st, wrt=("planform",), outputs=outputs).jacobian
+        grad = [jac[o]["planform"]["Wing"]["sections"][1]["y_frac"] for o in outputs]
+        step = 1.e-4
+        coarse = (loads(step) - loads(-step)) / (2. * step)
+        fine = (loads(step / 2.) - loads(-step / 2.)) / step
+        np.testing.assert_allclose(grad, (4. * fine - coarse) / 3., rtol=1.e-6, atol=2.e-8)
+    finally:
+        gpu.set_precision(precision)
 
 
 def test_three_surface_mean_direction():
@@ -297,6 +466,25 @@ def test_three_surface_refinement(third):
     assert np.all(loads[:, 2] < 0.)
     assert np.max(np.ptp(loads, axis=0)) < 0.02
     assert np.max(np.abs(loads[-1] - loads[-2])) < 0.001
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("third", [None, "2312", "2412"])
+def test_lateral_moment_chord_refinement(third):
+    """Check roll and yaw separately on three chord grids at fixed span resolution."""
+    moments = []
+    for nc in (4, 6, 8):
+        st = _settings(40)
+        st.n_chord = nc
+        result = vt.analyze(_three_surfaces(third), _flow(5.), st)
+        assert result.converged
+        assert result.totals.trust.rating != "HIGH"
+        moments.append([result.totals.Cl, result.totals.Cn])
+    coarse, fine = np.abs(np.diff(moments, axis=0))
+    assert fine[0] < coarse[0]
+    # Roll still depends on the chord grid. Use each fine moment as its
+    # own scale. Yaw changes little but need not approach monotonically.
+    assert np.all(fine <= np.array([0.11, 0.01]) * np.abs(moments[-1]) + 1.e-14)
 
 
 def test_flat_root_cosine_geometry():

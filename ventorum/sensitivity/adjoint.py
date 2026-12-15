@@ -649,7 +649,7 @@ def _camber_matrices(
 
     import torch
 
-    from ventorum.geometry.lattice import CLAF_MAX, CLAF_MIN, _ChordPlaneLine
+    from ventorum.geometry.lattice import CLAF_MAX, CLAF_MIN, _ChordPlaneLine, _joint_profile
     from ventorum.sensitivity.reference import _clamp_closed
 
     n_s = int(lattice.n_strips)
@@ -703,11 +703,12 @@ def _camber_matrices(
                 tip_factor[si] = _tip_camber_factors_torch(tr, pt.params[name],
                                                            camber_frames[si]["lines"])
 
-    def _mean_at(si: int, eta: Any, xi_val: Any, *, derivative: bool = False, dxi: Any = None) -> Any:
+    def _mean_at(si: int, eta: Any, xi_val: Any, *, derivative: bool = False, dxi: Any = None,
+                 physical: bool = False) -> Any:
         xi_arr = np.asarray(xi_val, dtype=float)
         lines = camber_frames[si]["lines"]
-        factor = tip_factor.get(si)
-        if factor is not None and not derivative:
+        factor = None if physical else tip_factor.get(si)
+        if physical or (factor is not None and not derivative):
             # Use the physical profile and the differentiable height factor.
             lines = [getattr(line, "profile", line) for line in lines]
         values = _tensor(np.array([
@@ -734,6 +735,34 @@ def _camber_matrices(
         lo = torch.gather(values, 0, j[None])[0]
         hi = torch.gather(values, 0, (j + 1)[None])[0]
         return (1.0 - w) * lo + w * hi
+
+    def _moving_fold(fold: dict) -> dict:
+        """Differentiate the profile peaks [chord units] at a fold or junction."""
+        if planform is None:
+            return fold
+        # Keep the choice of common profile. Its peak on the lattice
+        # sets the turn length. A through section moves with the planform.
+        members = []
+        for s, e, peak in fold["members"]:
+            if peak:
+                lines = camber_frames[s]["lines"]
+                knots = np.unique(np.concatenate([[0., 1.], *[line.x for line in lines]]))
+                peak = _mean_at(s, edge_eta[s][e], knots).abs().max()
+            members.append((s, e, peak))
+        moving = dict(fold, members=members)
+        if "joint_height" in fold:
+            # The height transition uses physical profiles before the
+            # tip correction. Sample the same knots as _camber_folds.
+            s, e = fold["surface"], fold["node"]
+            knots = _joint_profile(camber_frames[s], e, physical=True).x
+            target = 0.
+            if "target" in fold:
+                r, j = fold["target"]
+                knots = np.union1d(knots, _joint_profile(camber_frames[r], j, physical=True).x)
+                target = _mean_at(r, edge_eta[r][j], knots, physical=True)
+            own = _mean_at(s, edge_eta[s][e], knots, physical=True)
+            moving["joint_height"] = (own - target).abs().max()
+        return moving
 
     def _joined_offset_weights(si: int, e: int, xi_val: np.ndarray | float) -> Any:
         xi_arr = np.asarray(xi_val, dtype=float)
@@ -874,6 +903,7 @@ def _camber_matrices(
         "W_hfar1": W_hfar1,
         "z_c": torch.as_tensor(z_c, dtype=dtype, device=device),
         "z_target": z_target,
+        "folds": [_moving_fold(f) for frame in camber_frames for f in frame["folds"]],
         "slope": torch.as_tensor(slope, dtype=dtype, device=device),
         "strip_camber": torch.as_tensor(strip_camber, dtype=torch.bool, device=device),
         "camber_panel_mask": torch.as_tensor(camber_panel_mask, dtype=torch.bool, device=device),
@@ -1072,10 +1102,6 @@ def build_reference(
     build["ctrl_chord"] = chord_map
     camber_data = _camber_matrices(lattice, xi, chord_map, device, dtype)
     build["camber_data"] = camber_data
-    # Folds of the reference surfaces for the blend of the mean-line offset
-    # (geometry.lattice.camber_span_field); a property of the mesh.
-    frames = getattr(lattice, "camber_frames", None) or lattice.geom_cache.get("camber_frames") or []
-    build["camber_folds"] = [f for frame in frames for f in frame.get("folds", [])]
     if camber_data is not None:
         build["strip_camber"] = camber_data["strip_camber"]
     tables, lin_mask = _airfoil_tables(lattice, unknown_panels, device, dtype)
