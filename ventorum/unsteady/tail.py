@@ -102,6 +102,7 @@ References
 from __future__ import annotations
 
 import math
+from functools import partial
 
 import numpy as np
 
@@ -110,7 +111,7 @@ from ventorum.aero.vortex_ring import steady_wake_velocity
 from ventorum.utils.vec import cross3
 
 _INV_4PI = 1.0 / (4.0 * math.pi)
-# Target byte budget for temporary (chunk_m, n_strips, Q) complex arrays.
+# Target byte budget for each temporary complex array of quadrature nodes.
 _TAIL_CHUNK_BYTES = 4_000_000
 
 # 32-point Gauss-Legendre quadrature on [0, pi/2] (for contour u = L tan(theta))
@@ -203,19 +204,44 @@ def _contour_integrals(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Evaluate the four scalar tail integrals on ``xi = xi_shift - i u``."""
     fields = (a_L, a_R, rho2_L, rho2_R, v0_sq, v0_dot_v1, v1_sq, tL_0, tR_0, d_dot_us)
+    integrate = partial(_contour_batches, _integrate_contour_nodes, np.concatenate, _TAIL_CHUNK_BYTES)
     split = L_scale < 2.0 / kappa
     if np.all(split):
-        return _integrate_contour_nodes(fields, L_scale, kappa, xi_shift, _TAN_SPLIT, _SEC2_W_SPLIT)
+        return integrate(fields, L_scale, kappa, xi_shift, _TAN_SPLIT, _SEC2_W_SPLIT)
     if not np.any(split):
-        return _integrate_contour_nodes(fields, L_scale, kappa, xi_shift, _TAN_32, _SEC2_W_32)
+        return integrate(fields, L_scale, kappa, xi_shift, _TAN_32, _SEC2_W_32)
 
     result = [np.empty(L_scale.shape, dtype=np.complex128) for _ in range(4)]
     for mask, tan, weights in ((split, _TAN_SPLIT, _SEC2_W_SPLIT), (~split, _TAN_32, _SEC2_W_32)):
         shift = xi_shift[mask] if np.ndim(xi_shift) else xi_shift
-        values = _integrate_contour_nodes(tuple(f[mask] for f in fields), L_scale[mask], kappa, shift, tan, weights)
+        values = integrate(tuple(f[mask] for f in fields), L_scale[mask], kappa, shift, tan, weights)
         for dest, value in zip(result, values, strict=True):
             dest[mask] = value
     return tuple(result)
+
+
+def _contour_batches(integrate, concatenate, budget, fields, scale, kappa, shift, tan, weights):
+    """Limit each complex128 node array to the byte budget on CPU and CUDA.
+
+    Keep all nodes of each ray together. Split only the point-strip pairs
+    after the choice of wave cuts and contour rule. The scale and shift
+    [m] follow the same pair order as the geometry.
+    """
+    batch = max(1, budget // (len(tan) * 16))
+    pairs = math.prod(scale.shape)
+    if pairs <= batch:
+        return integrate(fields, scale, kappa, shift, tan, weights)
+
+    flat = tuple(f.reshape(-1) for f in fields)
+    lengths = scale.reshape(-1)
+    shifts = shift.reshape(-1) if getattr(shift, "ndim", 0) else None
+    results = []
+    for start in range(0, pairs, batch):
+        section = slice(start, start + batch)
+        group = tuple(f[section] for f in flat)
+        offset = shifts[section] if shifts is not None else shift
+        results.append(integrate(group, lengths[section], kappa, offset, tan, weights))
+    return tuple(concatenate(parts).reshape(scale.shape) for parts in zip(*results, strict=True))
 
 
 def _integrate_contour_nodes(fields, L_scale, kappa, xi_shift, tan, sec2_w):
@@ -517,8 +543,8 @@ def harmonic_tail_velocity(
     d_dot_us = np.einsum("si,si->s", wd, u_s)     # (n,)
 
     out = np.empty((m, n, 3), dtype=np.complex128)
-    # A chunk can contain both contour rules. Reserve space for the larger one.
-    step = max(1, min(m, _TAIL_CHUNK_BYTES // (n * _TAN_SPLIT.size * 16)))
+    # Keep the original point groups. Their longest real segment sets the wave cuts.
+    step = max(1, min(m, _TAIL_CHUNK_BYTES // (n * _TAN_32.size * 16)))
     span_pref = (-1j * kap) * _INV_4PI
 
     for i0 in range(0, m, step):

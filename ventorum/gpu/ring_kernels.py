@@ -80,6 +80,7 @@ References
 import math
 import threading
 import weakref
+from functools import partial
 from types import SimpleNamespace
 
 import numpy as np
@@ -95,6 +96,7 @@ from ventorum.unsteady.tail import (
     _TAN_SPLIT,
     _U01_32,
     _W01_32,
+    _contour_batches,
     _n_wave_panels,
 )
 
@@ -1742,18 +1744,17 @@ def _contour_integrals_gpu(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Use the CPU endpoint rule from :mod:`ventorum.unsteady.tail` on CUDA."""
     fields = (a_L, a_R, rho2_L, rho2_R, v0_sq, v0_dot_v1, v1_sq, tL_0, tR_0, d_dot_us)
+    integrate = partial(_contour_batches, _integrate_contour_nodes_gpu, torch.cat, _TAIL_CHUNK_BYTES)
     split = L_scale < 2.0 / kappa
     if split.all().item():
-        return _integrate_contour_nodes_gpu(
-            fields, L_scale, kappa, xi_shift, quad["tan_split"], quad["sec2_w_split"],
-        )
+        return integrate(fields, L_scale, kappa, xi_shift, quad["tan_split"], quad["sec2_w_split"])
     if not split.any().item():
-        return _integrate_contour_nodes_gpu(fields, L_scale, kappa, xi_shift, quad["tan"], quad["sec2_w"])
+        return integrate(fields, L_scale, kappa, xi_shift, quad["tan"], quad["sec2_w"])
 
     result = [torch.empty(L_scale.shape, dtype=torch.complex128, device=L_scale.device) for _ in range(4)]
     for mask, suffix in ((split, "_split"), (~split, "")):
         shift = xi_shift[mask] if xi_shift is not None else None
-        values = _integrate_contour_nodes_gpu(
+        values = integrate(
             tuple(f[mask] for f in fields), L_scale[mask], kappa, shift,
             quad["tan" + suffix], quad["sec2_w" + suffix],
         )
@@ -1983,8 +1984,8 @@ def _tail_velocity_single_gpu(
     d_dot_us = torch.sum(wd64 * u_s, dim=-1)
 
     out = torch.empty((m, n, 3), dtype=torch.complex128, device=dev)
-    # A chunk can contain both contour rules. Reserve space for the larger one.
-    step = max(1, min(m, _TAIL_CHUNK_BYTES // (n * quad["tan_split"].numel() * 16)))
+    # Keep the original point groups. Their longest real segment sets the wave cuts.
+    step = max(1, min(m, _TAIL_CHUNK_BYTES // (n * quad["tan"].numel() * 16)))
     span_pref = (-1j * kappa) * _INV_4PI
 
     for i0 in range(0, m, step):
