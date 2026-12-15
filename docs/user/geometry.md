@@ -80,6 +80,12 @@ The flap effectiveness of the vortex lattice converges slowly with the number of
 
 ## Deformed geometry
 
+Use a lattice solver for a displaced surface. The 3D panel method raises
+`InputError` if any value in `node_displacements.le` or `node_displacements.te`
+is non-zero. If both arrays contain only zeros, all solvers give the same
+results as for `node_displacements=None`. Lattice solvers still check the
+array shapes and the optional stations.
+
 `LiftingSurface.node_displacements` gives a deformed shape to a surface, for example the shape from a structural model. A `NodeDisplacements` holds the displacements [m] of the leading-edge node (`le`) and of the trailing-edge node (`te`) at each strip edge of the defining half of the surface, from the root to the tip. Each array has the shape `(n_edges, 3)`, in geometry axes (x aft, y right, z up).
 
 The number and the position of the strip edges depend on the mesh settings and on the solver. `ventorum.undeformed_nodes` gives the edge stations `eta` and the undeformed nodes `le` and `te` of each surface. Use the same settings and solver for `undeformed_nodes` and for the analysis. `displacements_from_section_motion` keeps the stations in `NodeDisplacements.eta`, and the solver then refuses displacements that were made for another mesh.
@@ -110,7 +116,7 @@ result = vt.analyze(aircraft, vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.
 print(f"CL = {result.totals.CL:.4f}, Cm = {result.totals.Cm:.4f}")
 ```
 
-The left half of a symmetric surface and a mirror copy get the mirror image of the displacements (y to -y). The reference values (`S_ref`, `b_ref`, `c_ref`) stay on the undeformed geometry. In ground effect the height is measured from `Aircraft.ref_point` (the default), or from `Aircraft.root_point` (`height_ref='qc'` or `'te'`), which is computed on the undeformed geometry; with `height_ref='min'` it is the height of the lowest deformed node. The Fourier solver does not accept node displacements. The [theory chapter](../theory/vortex_lattice.md) gives the rules.
+The left half of a symmetric surface and a mirror copy get the mirror image of the displacements (y to -y). The reference values (`S_ref`, `b_ref`, `c_ref`) stay on the undeformed geometry. In ground effect the height is measured from `Aircraft.ref_point` (the default), or from `Aircraft.root_point` (`height_ref='qc'` or `'te'`), which is computed on the undeformed geometry. With `height_ref='min'` it is the height of the lowest deformed node. The Fourier solver refuses non-zero displacements. The [theory chapter](../theory/vortex_lattice.md) gives the rules.
 
 ## Save and load
 

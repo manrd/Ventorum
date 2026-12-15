@@ -546,9 +546,17 @@ def _level_aircraft(aircraft: Aircraft, n_level: int, n_base: int) -> Aircraft:
     ``n_level / n_base`` (at least 4, the smallest count that the input
     check accepts). A surface with its own ``spacing`` keeps it.
     """
-    if all(s.n_panels is None for s in aircraft.surfaces):
+    from ventorum.geometry.lattice import _has_node_motion
+
+    # Error bars check the input arrays on the fine mesh. A coarser
+    # level has different stations but the same zero motion.
+    zero = [i for i, s in enumerate(aircraft.surfaces)
+            if n_level != n_base and s.node_displacements is not None and not _has_node_motion(s)]
+    if not zero and all(s.n_panels is None for s in aircraft.surfaces):
         return aircraft
     out = aircraft.clone()
+    for i in zero:
+        out.surfaces[i].node_displacements = None
     for surf in out.surfaces:
         if surf.n_panels is not None:
             surf.n_panels = _scaled_count(surf.n_panels, n_level, n_base)
@@ -1127,6 +1135,7 @@ def run_mesh_convergence_study(
         Comprehensive result container with points, minimal/recommended meshes, and guidelines.
     """
     from ventorum import analyze
+    from ventorum.geometry.lattice import _clear_zero_displacements
     from ventorum.solvers.factory import resolve_solver_type
     from ventorum.solvers.linear import _section_point
 
@@ -1172,6 +1181,7 @@ def run_mesh_convergence_study(
         raise ValueError("The Fourier solver has no sideslip model for lateral targets.")
     base_settings.use_symmetry = use_symmetry
     base_settings.proportional_panels = proportional_panels
+    _clear_zero_displacements(aircraft, base_settings)
 
     # Tolerances
     tol_cl = float(cl_tolerance_pct if cl_tolerance_pct is not None else tolerance_pct)

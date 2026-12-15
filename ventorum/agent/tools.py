@@ -92,7 +92,7 @@ from ventorum.core.datatypes import Aircraft, FlightCondition, LiftingSurface, S
 from ventorum.core.errors import GroundStrikeError, ValidityError
 from ventorum.ground_effect.solver import MAX_BANK_DEG
 from ventorum.geometry import lattice_cache
-from ventorum.geometry.lattice import build_lattice
+from ventorum.geometry.lattice import _clear_zero_displacements, _has_node_motion, build_lattice
 from ventorum.hardware.profile import size_class
 from ventorum.solvers.factory import resolve_solver_type
 from ventorum.solvers.lattice_base import DEFAULT_N_CHORD, MAX_AUTO_N_CHORD
@@ -324,14 +324,14 @@ def _span_is_automatic(ac: Aircraft, settings: Any) -> bool:
     key and at least one surface has no ``n_panels`` of its own. Such a
     surface uses the count of the settings, which :func:`_fit_span` can
     reduce. A surface with its own ``n_panels`` keeps it: :func:`_fit_span`
-    never changes a count that the caller set. A surface with
-    ``node_displacements`` also fixes the count: the displacements belong
+    never changes a count that the caller set. A surface with non-zero
+    node displacements also fixes the count. The displacements belong
     to the spanwise stations of the mesh that the caller got from
     ``ventorum_undeformed_nodes``, and a fitted mesh would not match them.
     """
     if isinstance(settings, dict) and "n_panels" in settings:
         return False
-    if any(getattr(s, "node_displacements", None) is not None for s in ac.surfaces):
+    if any(_has_node_motion(s) for s in ac.surfaces):
         return False
     return any(getattr(s, "n_panels", None) is None for s in ac.surfaces)
 
@@ -395,6 +395,10 @@ def _fit_span(
         The settings to use (a copy if the count was reduced, else *sett*)
         and the :class:`_SpanFit` record, or None if nothing changed.
     """
+    # The agent owns the parsed aircraft. Check its lattice stations before
+    # the first size probe, which can use a different grid from the solve.
+    if sett.solver_type != "panel3d":
+        _clear_zero_displacements(ac, sett)
     if not _span_is_automatic(ac, settings):
         return sett, None
     n0 = int(sett.n_panels)
@@ -2343,6 +2347,7 @@ def batch_evaluate(
                                      "(several surfaces, with 'surfaces').")
                 ac_i = build_aircraft_from_spec(**{key: geom}, where=f"{where}.{key}")
             _check_method(ac_i, sett.solver_type, sett.wake_alignment, in_ground)
+            _clear_zero_displacements(ac_i, sett)
             _strip_count(ac_i, sett)  # a geometry that gives no lattice fails here
             geoms.append((i, name, ac_i))
         except Exception as exc:  # noqa: BLE001
@@ -2560,6 +2565,8 @@ def mesh_convergence(
     from ventorum.geometry.mesh_convergence import _level_aircraft
 
     _n_base = 80
+    _clear_zero_displacements(ac, SolverSettings(solver_type=solver_type or "auto", n_panels=_n_base,
+                                                proportional_panels=True))
     _levels = list(dict.fromkeys(int(n) for n in _tested)) + [int(ref_n)]
     _level_panels: list[int] = []
     for _n_level in _levels:
@@ -2710,8 +2717,8 @@ def undeformed_nodes(
 
     Returns the ``eta`` stations and the leading-edge and trailing-edge node
     coordinates of the mesh that the solver builds with these settings, for
-    the ``node_displacements`` input. The Fourier solver takes no node
-    displacements and is refused. No solve runs, so the work budget does not
+    the ``node_displacements`` input. The Fourier solver has no lattice
+    nodes and is refused. No solve runs, so the work budget does not
     apply.
 
     Parameters
@@ -2729,8 +2736,9 @@ def undeformed_nodes(
     ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft)
     sett = parse_settings(settings)
     if resolve_solver_type(sett.solver_type) == "fourier":
-        raise ValidityError("The Fourier solver takes no node displacements. Use solver='vlm', 'linear' "
+        raise ValidityError("The Fourier solver has no lattice nodes. Use solver='vlm', 'linear' "
                             "or 'nonlinear'.")
+    _clear_zero_displacements(ac, sett)
     _check_mesh(ac, sett)
     nodes = _geom_undeformed_nodes(ac, sett, solver=sett.solver_type)
     surfaces: dict[str, Any] = {}
