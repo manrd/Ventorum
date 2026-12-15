@@ -4,6 +4,8 @@
 
 The matrix contains the sensitivity of the six force and moment coefficients (CL, CD, CY, Cl, Cm, Cn) to static variables (alpha, beta), height variables in ground effect (phi, h/c), control surface deflections, and body rotation rates (p_hat, q_hat, r_hat).
 
+The [trust score](../theory/trust_score.md#sideslip) gives no error estimate for CY, Cl, Cn or their sideslip derivatives. This also applies at zero sideslip and to analytical derivatives. For finite differences, check `stepped_trust_min` for a lower score on either side of the base condition.
+
 ## Example
 
 ```python

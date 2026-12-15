@@ -123,6 +123,7 @@ still set the reported aspect ratio and the coefficient references.
 | --- | --- | --- | --- |
 | `error_model` | lifting line, vortex lattice, 3D panel method | The calibrated error model (see above): $1 - \text{score}(kE)$. It replaced the former rules of the aspect ratio and of the sweep of the lifting line, the slender-wing rule of the vortex lattice, the penalty of the coarse spanwise mesh, the penalty of "chordwise panels longer than the ground gap", the chordwise-count rule of the 3D panel method and the penalty of its elongated-panel rule | this chapter |
 | `aspect_ratio` | all | Cap: a non-positive or undefined aspect ratio gives the full penalty | |
+| `sideslip` | steady methods that support sideslip | The magnitude of sideslip limits the score. The calibration excludes lateral loads. | [Sideslip](#sideslip) |
 | `stall_proximity` | all | Cap: linear sections have no stall. With tabulated polars, each polar gives its own lift limit and stall angle. The fixed limits apply only to strips without a polar stall limit for their lift sign | [Numerical lifting line](numerical_lifting_line.md) |
 | `polar_range` | tabulated polars | An effective angle lies outside the table. Table lookups use the end values. The Fourier solver extrapolates its fitted lift law. Any held end value gives the full penalty 0.30. In the viscous coupling, reads inside failed intervals alone give 0.30 times the larger of their fractions of span and absolute lift. | [Numerical lifting line](numerical_lifting_line.md), [Viscous coupling](viscous_alpha_correction.md#coverage-of-the-section-angles) |
 | `polar_completion` | tabulated polars with post-stall completion | A strip reads a model value of `complete_post_stall`: a blend shaped by the Kirchhoff relation into the Viterna and Corrigan branch, past the input data. The penalty is 0.30 times the larger of the fractions of span and absolute lift on such reads. It replaces `polar_range` inside the completed table (to 90 deg); a hold beyond 90 deg also gives `polar_range`. The Fourier solver is exempt: it reads drag and moment at zero lift. | [Viscous coupling](viscous_alpha_correction.md#optional-post-stall-completion) |
@@ -146,6 +147,48 @@ The following checks add a warning without a penalty.
 - The near-field side force and yawing moment are compared with the far-field values of the Trefftz plane (`CY_farfield`, `Cn_trefftz`). The rule and its reason are in [Forces and moments](forces_and_moments.md) (section *Far-field lateral diagnostics*).
 - Morino Kutta condition of the 3D panel method: the condition is linear, so the panel solve has no Kutta iteration (`kutta_converged` is always True and `kutta_iters` is 0) and the convergence flag refers only to the linear solve. The note gives the trailing-edge pressure jump (`kutta_residual`) when the result has it (`ventorum.core.trust.morino_kutta_note`, inputs `kutta` and `kutta_residual` of `evaluate_aerodynamic_trust`).
 - Mean-line lattice conditioning: on a vortex lattice on a cambered section mean line, straight horseshoe legs would leave the curved mean surface; with narrow strips they passed close to control points of other strips, and the solve was near-singular. The legs now follow the mean surface (see [Vortex kernels](vortex_kernels.md)). The rule stays as a diagnostic: the vortex lattice warns when the strip lift changes by more than 0.3 between neighbouring strips of such a surface (strips at a deflected control are left out).
+
+## Sideslip
+
+The calibration covers lift, Trefftz induced drag and pitching moment.
+Even a HIGH rating gives no error estimate for side force $C_Y$, roll
+$C_l$, yaw $C_n$ or their sideslip derivatives. This also applies to
+analytical and finite-difference derivatives at zero sideslip. Check
+their signs and magnitudes against data for the same geometry and
+attitude. On a planar wing, a lifting line can give the wrong sign of
+the roll response.
+
+For a nonzero sideslip angle $\beta$ the steady score gives a warning.
+The following rule uses $B = \lvert\beta\rvert$ in degrees. The code
+compares angles in radians without wrapping them.
+
+| Range [deg] | Penalty | Maximum score | Highest rating |
+| --- | --- | --- | --- |
+| $0 < B \le 5$ | 0 | 1.00 | HIGH |
+| $5 < B \le 10$ | 0.20 | 0.80 | MODERATE |
+| $B > 10$ | 0.40 | 0.60 | LOW |
+
+Add the penalty once to the other envelope penalties. Keep the lower
+of the envelope score and the calibrated score. The same 0.60 limit and
+warning apply at and above 20 deg. Sideslip alone cannot give UNRELIABLE.
+Other checks can still give that rating. At zero sideslip the
+rule adds no factor or warning. The near-field and far-field comparison
+has its own warning. A small absolute load can pass that comparison at
+large sideslip. The comparison does not test roll.
+
+The limits are engineering judgements. Goodman and Brewer (1948) used
+local yaw increments of 5 deg. Shah et al. (2025, Fig. 13 and Table 5)
+found differences in yaw even within their fit over ±5 deg.
+Poland et al. (2026, Figs. 11 and 13) found different trends for roll,
+pitch and yaw on a kite. DeVoria and Mohseni (2017, Fig. 10) found
+increasing roll discrepancies above 20 deg for their vortex model.
+These comparisons establish no universal failure angle or error percentage.
+
+In free air, compare the body and free-stream wake directions for the
+vortex lattice. The steady panel wake follows the body x axis there.
+In ground effect the wake stays parallel to the ground. Check bank,
+both tip clearances and possible separation. The height limits still
+apply. There is no separate calibrated sideslip range in ground effect.
 
 ## Drag rating near the ground
 
@@ -343,6 +386,11 @@ Until these layers exist, a result has only the trust score of this chapter plus
 The rules are tested in the test suite (for example the penalties at the limits of the polars and of the flow envelope). `tests/test_trust_error_model.py` checks the three formulas against hand-computed values, the score function, the continuity of the score, that every cap still lowers the rating, and that the GPU and the CPU paths give the same rating. The error model is calibrated against converged inviscid solutions; the score is not validated against experiments.
 
 ## References
+
+- A. Goodman and J. D. Brewer, [Investigation at low speeds of the effect of aspect ratio and sweep on static and yawing stability derivatives of untapered wings](https://ntrs.nasa.gov/citations/19930082295), NACA TN 1669, 1948.
+- H. Shah et al., [Aerodynamic performance evaluation of a small UAS using multi-fidelity numerical analyses](https://doi.org/10.2514/6.2025-0024), 2025.
+- J. A. W. Poland et al., [Wind tunnel load measurements of a leading-edge inflatable kite rigid-scale model](https://wes.copernicus.org/articles/11/911/2026/), *Wind Energy Science* 11, 2026.
+- A. C. DeVoria and K. Mohseni, [A vortex model for forces and moments on low-aspect-ratio wings in side-slip with experimental validation](https://doi.org/10.1098/rspa.2016.0760), *Proceedings of the Royal Society A* 473, 2017.
 
 - JCGM 100:2008 (GUM), *Evaluation of measurement data: Guide to the expression of uncertainty in measurement*, Joint Committee for Guides in Metrology, 2008.
 - W. L. Oberkampf and C. J. Roy, *Verification and Validation in Scientific Computing*, Cambridge University Press, 2010.

@@ -74,7 +74,19 @@ def _slice_derivatives(
         value = getattr(sweep, name)
         if value is not None and value.ndim == 3:
             arrays[name] = value[:, a, p]
-    selected = replace(sweep, alphas_deg=sweep.alphas_deg[a], phis_deg=sweep.phis_deg[p], **arrays)
+    # The grid summary checks the solver flags on the same slice as the loads.
+    alphas = sweep.alphas_deg[a]
+    phis = sweep.phis_deg[p]
+    results = []
+    if sweep.results:
+        shape = (len(sweep.heights), len(sweep.alphas_deg), len(sweep.phis_deg))
+        count = np.prod(shape)
+        if len(sweep.results) != count:
+            raise ValueError(f"Expected {count} solver records for grid {shape}, got {len(sweep.results)}.")
+        records = np.asarray(sweep.results, dtype=object).reshape(shape)
+        results = records[:, a, p].ravel().tolist()
+    selected = replace(sweep, alphas_deg=alphas, phis_deg=phis, results=results,
+                       grid_shape=(len(sweep.heights), len(alphas), len(phis)), **arrays)
     return selected.compute_stability_derivatives()
 
 
@@ -263,7 +275,7 @@ def plot_pitch_stability(
     sweep_result : GroundEffectSweepResult
         Sweep data.
     phi_deg : float
-        Bank angle of the plotted slice [deg].
+        Requested bank angle [deg]. The plot uses the nearest angle on the grid.
     save_path : str or None
         If given, the figure is saved to this path.
     dpi : int
@@ -274,11 +286,12 @@ def plot_pitch_stability(
     _check_type("sweep_result", sweep_result, GroundEffectSweepResult)
 
     p0_idx = int(np.argmin(np.abs(sweep_result.phis_deg - phi_deg)))
+    bank = sweep_result.phis_deg[p0_idx]
     alphas = sweep_result.alphas_deg
     h_over_c = sweep_result.heights / sweep_result.c_ref if sweep_result.c_ref > 0 else sweep_result.heights
 
     fig, axs = plt.subplots(1, 3, figsize=(15, 4.8), constrained_layout=True)
-    fig.suptitle(f"Longitudinal Static Stability in Ground Effect ($\\phi = {phi_deg:.1f}^\\circ$)", fontweight="bold")
+    fig.suptitle(f"Longitudinal Static Stability in Ground Effect ($\\phi = {bank:.1f}^\\circ$)", fontweight="bold")
 
     # 1. Cm vs alpha at each height
     for hi, h_c in enumerate(h_over_c):
@@ -308,14 +321,13 @@ def plot_pitch_stability(
     axs[1].set_title(f"Aerodynamic Centres ($\\alpha = {alphas[a_mid]:.1f}^\\circ$)")
     axs[1].grid(True)
 
-    # 3. Irodov margin (x_alpha - x_h)/c: must be positive for static stability
-    #    (valid when the moment reference point is the centre of gravity)
+    # 3. The focus order alone cannot establish pitch stability or damping.
     if "irodov_margin" in derivs:
         axs[2].plot(h_over_c, derivs["irodov_margin"][:, a_mid], "d-", color="#2ca02c", linewidth=2.0)
         axs[2].axhline(0.0, color="black", linestyle="--", linewidth=0.8)
         axs[2].set_xlabel("$h / c$ (Height / Mean Chord)")
         axs[2].set_ylabel("$(x_\\alpha - x_h) / c$")
-        axs[2].set_title("Irodov Margin about the reference point (stable if > 0)")
+        axs[2].set_title("Irodov margin (check trim and pitch separately)")
         axs[2].grid(True)
 
     if save_path:
