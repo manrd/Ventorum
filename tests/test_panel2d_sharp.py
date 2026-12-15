@@ -213,6 +213,40 @@ def test_closed_edge_stream_function(height):
                                rtol=0.0, atol=1e-10)
 
 
+@pytest.mark.slow
+@pytest.mark.parametrize("code, panels, alpha", [
+    ("4412", 160, 0.0),
+    ("2412", 160, 4.0),
+    ("0012", 240, 2.0),
+])
+def test_closed_edge_coupled_speed(code, panels, alpha):
+    """Recover the coupled speed from a standalone body solve and the wake sources."""
+    from ventorum.panel2d.viscous import _cold_solve, row_from_result
+
+    shape = airfoil(code, closed_te=True, n_points=panels + 1)
+    sys = coupling.build_coupling_system(shape, alpha)
+    setup = vii.CaseSetup(sys, 1e6, 9.0, (1.0, 1.0))
+    solved = _cold_solve(setup, 1e-6, 50)
+    row = row_from_result(setup, solved, alpha)
+    assert row["converged"], row["reason"]
+    state = solved.state
+    np.testing.assert_array_equal(row["coordinates"], sys.nodes)
+    # In contour order the upper mass defect flows towards smaller indices.
+    # A dropped stagnation station has zero mass defect.
+    mass = row["delta_star"] * row["ue"]
+    if state.drop >= 0:
+        mass[state.drop] = 0.0
+    mass[:state.i_s + 1] *= -1.0
+    sigma = np.diff(mass) / sys.panel_len
+    body = solver.solve_inviscid(shape, alpha, sigma=sigma)
+    wake = row["wake"]
+    wake_mass = wake["theta"] * wake["H"] * wake["ue"]
+    wake_sigma = np.diff(wake_mass) / sys.wake_len
+    gamma = body.gamma + sys.gamma_src[:, panels:] @ wake_sigma
+    np.testing.assert_allclose(abs(gamma), row["ue"], rtol=0.0, atol=1e-10)
+    np.testing.assert_allclose([gamma[0], -gamma[-1]], wake["ue"][0], rtol=0.0, atol=1e-10)
+
+
 @pytest.mark.parametrize("n_wake", [2, 30])
 def test_sharp_wake_source_jump(n_wake):
     """Recover the logarithmic contribution of a source jump at each interior wake node."""

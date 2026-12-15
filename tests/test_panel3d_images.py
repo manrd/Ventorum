@@ -20,6 +20,7 @@ import pytest
 import scipy.linalg
 
 from ventorum.aero.system import freestream_direction, ground_normal
+from ventorum.airfoil import airfoil
 from ventorum.core.datatypes import Aircraft, FlightCondition, LiftingSurface, SolverSettings, WingSection
 from ventorum.core.errors import GroundStrikeError
 from ventorum.panel3d.images import _reconstruct_full_mesh_reference, reconstruct_full_mesh
@@ -104,7 +105,11 @@ def test_half_mesh_symmetry_equals_full_mesh():
     assert np.max(np.abs(res_h_asym.mu - res_f_asym.mu[:n_half])) < 1.0e-10
 
 
-def test_ground_effect_equals_explicit_mirror():
+@pytest.mark.parametrize("section,semi_span,n_chord,alpha_deg,h_val,ref", [
+    ("0012", 2.0, 6, 4.0, 0.5, None),
+    ("2402", 4.0, 12, 5.0, 0.2, np.array([0.25, 0.0, 0.0])),
+])
+def test_ground_effect_equals_explicit_mirror(section, semi_span, n_chord, alpha_deg, h_val, ref):
     """Verify that image solve equals free-air solve of body plus explicit mirror to 1e-10.
 
     In ground effect the wake follows the free stream, so the explicit
@@ -113,15 +118,14 @@ def test_ground_effect_equals_explicit_mirror():
     Trefftz drag of the body and mirror pair (the mirror wake carries the
     same drag by symmetry).
     """
-    surf = _rectangular_wing_surface(semi_span=2.0, chord=1.0)
-    coords = _naca0012_coordinates(41)
-    mesh = mesh_lifting_surface(surf, coords, n_chord=6, n_span=6, half=False)
+    surf = _rectangular_wing_surface(semi_span=semi_span, chord=1.0)
+    coords = _naca0012_coordinates(41) if section == "0012" else airfoil(section).coords
+    mesh = mesh_lifting_surface(surf, coords, n_chord=n_chord, n_span=6, half=False)
 
-    alpha = np.radians(4.0)
-    h_val = 0.5  # chord is 1.0, so h/c = 0.5
+    alpha = np.radians(alpha_deg)
     cond = FlightCondition(V_inf=15.0, alpha=alpha, h=h_val)
 
-    solver_image = PanelSolver(mesh, far_ratio=np.inf)
+    solver_image = PanelSolver(mesh, far_ratio=np.inf, ref_point=ref)
     res_image = solver_image.solve(cond)
 
     # Build explicit mirror body in free air

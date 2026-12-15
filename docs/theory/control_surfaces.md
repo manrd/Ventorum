@@ -148,7 +148,24 @@ The hinge moment $H$ of a copy of a control is the aerodynamic moment about its 
 
 $$C_h = \frac{H}{q\, S_f\, \bar c_f}, \qquad S_f = \sum_i c_{f,i}\, w_i, \qquad \bar c_f = \frac{\sum_i c_{f,i}^2\, w_i}{S_f}$$
 
-with $q$ the dynamic pressure, $c_{f,i} = (1 - E_h)\, c_i$ the flap chord aft of the hinge and $w_i$ the width of strip $i$. With this mean chord of the flap ($\sum c_f^2 w / \sum c_f w$, the chord weighted by the flap area), $C_h$ is the $c_f^2 w$-weighted mean of the strip values, and a two-dimensional section gives the section coefficient ($H$ per unit span divided by $q\,c_f^2$, as in Glauert 1927). The reference area and chord of the control aft of the hinge follow Etkin and Reid (1996). `ventorum.hinge_moments(result)` gives the hinge moment of each copy of each control of a solved case: the right and left halves of a symmetric surface are separate items.
+Here $q = \tfrac12\rho V_\infty^2$ is the free-stream dynamic pressure in Pa.
+Both modes use this pressure to normalize $H$ (N m), even with body wash
+or rotation. The flap chord aft of the hinge is $c_{f,i} = (1 - E_h)c_i$
+in m. The strip width $w_i$ is in m. When each strip has the free-stream
+dynamic pressure, $C_h$ is the $c_f^2 w$-weighted mean of the strip
+coefficients. A two-dimensional section then gives the section coefficient
+($H$ per unit span divided by $q c_f^2$, as in Glauert 1927).
+The reference area and chord follow Etkin and Reid (1996).
+`ventorum.hinge_moments(result)` gives a separate result for each copy
+of a control. The right and left halves of a symmetric surface are separate
+copies.
+
+Both modes use the [exposed-tail rule](bodies.md#body-wash-on-the-tail).
+The transverse body wash $\delta\mathbf u_T$ (m/s) has only lateral and
+vertical components. It is zero on the main wing, its joined surfaces
+and any tail that crosses a body. The tail can still change the wing
+circulation through the induced flow. The [body rates](rotation_rates.md)
+give the velocity $\mathbf v_\Omega$ (m/s) about the moment reference point.
 
 ### Thin-airfoil section hinge moment
 
@@ -170,11 +187,54 @@ The lifting lines and the single-panel vortex lattice use the section hinge mome
 
 $$C_{h,i} = C_{h\alpha}\,\alpha_{fp,i} + C_{h\delta}\,\delta_i, \qquad \alpha_{fp,i} = \alpha_{\text{eff},i} - \alpha_{L0,i} - \tau\,\delta_i$$
 
-Here $\alpha_{L0,i}$ is the zero-lift angle of the deflected strip section and $\delta_i$ the local deflection. In the linear range, $\alpha_{fp,i} = C_{l,i}/a_0 - \tau\,\delta_i$: the flat-plate angle that gives the strip lift together with the flap. The camber of the base section enters only through the strip lift, as the equivalent flat-plate angle $-\alpha_{L0}$ of the base section. The hinge-moment term of the camber line itself is not modelled. With body rates, each strip uses the local onset dynamic pressure $q_{\text{loc},i} = \tfrac12 \rho |\mathbf{U}_{\text{qc},i}|^2$ at the quarter-chord mid-point, as in the section loads; $C_h$ stays referred to the free-stream dynamic pressure $q$.
+Here $\alpha_{L0,i}$ is the zero-lift angle of the deflected strip section
+and $\delta_i$ is the local deflection. In the linear range,
+$\alpha_{fp,i} = C_{l,i}/a_0 - \tau\,\delta_i$ is the flat-plate angle
+that gives the strip lift together with the flap. The camber of the base
+section enters only through the strip lift, as the equivalent flat-plate
+angle $-\alpha_{L0}$ of the base section. The model omits the hinge moment
+of the camber line itself.
+
+The solved effective angle already includes the effect of body wash.
+For the strip dynamic pressure, evaluate the onset at the quarter-chord
+midpoint $P_i$ of each strip, even at zero body rates.
+
+$$
+\mathbf U_{\mathrm{qc},i} = \mathbf V_\infty + \mathbf v_\Omega(P_i)
+                         + \delta\mathbf u_T(P_i), \qquad
+q_{\mathrm{loc},i} = \tfrac12 \rho |\mathbf U_{\mathrm{qc},i}|^2 .
+$$
+
+In incompressible flow the strip contributes
+$q_{\mathrm{loc},i}\,c_{f,i}^2 w_i C_{h,i}$ to $H$.
+The denominator of $C_h$ still uses $q$.
 
 ### Chordwise mode
 
-The vortex lattice with `n_chord >= 2` uses the panel loads. The force on the bound vortex of each flap panel is the Kutta-Joukowski force $\rho\,\Gamma\,(\mathbf V_\infty + \mathbf v_\Omega + \mathbf v) \times \mathbf l$ (Katz and Plotkin 2001), with the onset $\mathbf v_\Omega$ of the body rates about the moment reference point (see [Body rates](rotation_rates.md)) and the induced velocity $\mathbf v$ at the force point from all horseshoes, the ground images and the wake of the case (with the Goethert mapping at Mach > 0, as in the near-field loads). $H$ is the sum of the moments of these forces about the hinge line of each strip. This is the same axis on the mean surface that rotates the flap; it is not interpolated from the deflected trailing edge. When two touching controls share a boundary strip, the lattice keeps a node at each effective hinge. Each control integrates its own whole panels aft of its hinge about its own hinge line on the undeflected mean surface. The nodes and hinge moments do not depend on control list order. If two hinges are closest to the same row, the mesh assigns distinct rows. If the strip has too few interior edges, or two of its hinge rows are closer than 0.25 times the local base panel, the lattice raises `InputError`. The message gives the surface, the controls and the required count. The lattice keeps the requested panel count. The force points and bound segments belong to the deflected geometry. The forces on the chordwise legs are not included: the two legs of one horseshoe carry opposite vorticity over the same chordwise interval, so their moments about the hinge cancel, except for the difference of the induced velocity at the two legs.
+The vortex lattice with `n_chord >= 2` uses the Kutta-Joukowski force
+(Katz and Plotkin 2001) on the bound vortex of each flap panel.
+The force point $P$ on the deflected bound vortex has the same span
+fraction as the panel control point. The force in N is
+
+$$
+\mathbf F = \rho\,\Gamma\,\bigl(\mathbf V_\infty + \mathbf v_\Omega(P)
+            + \delta\mathbf u_T(P) + \mathbf v(P)\bigr)\times\mathbf l .
+$$
+
+Here $\Gamma$ is the panel circulation in m$^2$/s and $\mathbf l$ is the
+deflected bound segment vector in m. The induced velocity $\mathbf v(P)$
+in m/s includes all horseshoes, the ground images and the wake of the case.
+At Mach > 0 it uses the Goethert mapping, as in the near-field loads.
+
+Sum the moments of these forces about the hinge axis of each strip to
+get $H$. The flap turns about this axis on the undeflected mean surface.
+The lattice does not infer it from the deflected trailing edge.
+The hinge calculation omits the forces on the chordwise legs.
+This is an approximation. The two legs of a horseshoe carry opposite
+vorticity, but the body wash and induced velocity can differ between
+the legs. Their moments need not cancel.
+
+When two touching controls share a boundary strip, the lattice keeps a node at each effective hinge. Each control integrates its own whole panels aft of its hinge about its own hinge line on the undeflected mean surface. The nodes and hinge moments do not depend on control list order. If two hinges are closest to the same row, the mesh assigns distinct rows. If the strip has too few interior edges, or two of its hinge rows are closer than 0.25 times the local base panel, the lattice raises `InputError`. The message gives the surface, the controls and the required count. The lattice keeps the requested panel count.
 
 The thin-airfoil load is logarithmic at the hinge, so the lattice hinge moment converges slowly with the number of chordwise panels. On a rectangular wing of aspect ratio 40 (hinge 0.75, uniform chordwise panels, $\delta = 5$ deg, $\alpha = 3$ deg, 20 spanwise panels per half), the lattice value approaches the thin-airfoil value at the lift of each strip as the chordwise count increases. `test_vlm_hinge_moment_converges_to_thin_airfoil` in `tests/test_control_derivatives.py` computes this case and checks that the difference decreases.
 

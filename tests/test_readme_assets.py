@@ -7,6 +7,8 @@ import re
 import runpy
 import socket
 import sys
+from collections import Counter
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import unquote, urlsplit
@@ -161,6 +163,49 @@ def test_readme_distinguishes_stored_and_current_glauert_references():
         reference = glauert_monoplane(row["AR"], row["taper"], n_terms=int(terms[1]))
         np.testing.assert_allclose(reference, [row["slope_reference_per_rad"], row["e_reference"]],
                                    rtol=1e-12, atol=1e-14)
+
+
+@pytest.mark.slow
+def test_verification_collector_uses_the_classical_lifting_line():
+    """Check the lift slope [1/rad] and efficiency [-] against the verification cases."""
+    from validation import run_verification as verification
+    from validation.readme.run_readme_benchmarks import verification_data
+    from ventorum.reference import glauert_monoplane
+
+    rows = verification_data()
+    # Require one row for each case in the V1 and V2 verification grids.
+    expected = Counter(product(("elliptic",), (4.0, 8.0, 16.0), (1.0, 0.9), ("fourier", "linear", "nonlinear")))
+    expected.update(product(("glauert",), (4.0, 6.0, 8.0, 10.0), (1.0, 0.5, 0.25), ("fourier", "linear")))
+    cases = Counter()
+    for row in rows:
+        parameter = row["a0_fraction"] if row["reference"] == "elliptic" else row["taper"]
+        cases[row["reference"], row["AR"], parameter, row["solver"]] += 1
+    assert cases == expected
+
+    for row in rows:
+        if row["reference"] == "elliptic":
+            a0 = row["a0_fraction"] * 2 * np.pi
+            wing = verification.elliptic(row["AR"], a0=a0)
+            count = 40
+            slope = a0 / (1.0 + a0 / (np.pi * verification.ar_of(wing)))
+            np.testing.assert_allclose(
+                [row["slope_reference_per_rad"], row["e_reference"]],
+                [slope, 1.0], rtol=1e-12, atol=1e-14,
+            )
+        else:
+            assert row["reference"] == "glauert"
+            wing = verification.tapered(row["AR"], row["taper"], straight_qc=True)
+            count = 60 if row["solver"] == "fourier" else 40
+            np.testing.assert_allclose(
+                [row["slope_reference_per_rad"], row["e_reference"]],
+                glauert_monoplane(row["AR"], row["taper"]), rtol=1e-12, atol=1e-14,
+            )
+        totals = verification.run(wing, row["solver"], n=count, section_point="quarter_chord")
+        np.testing.assert_allclose(
+            [row["slope_per_rad"], row["e"]],
+            [verification.lift_slope(totals, row["solver"]), totals.e], rtol=1e-12, atol=1e-14,
+        )
+    assert {row["reference"] for row in rows} == {"elliptic", "glauert"}
 
 
 def test_public_measurements_are_complete_and_consistent():

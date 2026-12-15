@@ -593,6 +593,38 @@ class _Lists:
     coo: tuple | None = None
 
 
+def _case_lists(su, st):
+    """Build flat equations once. Keep views for the numpy and batch paths."""
+    sides = _sides(su, st)
+    up, lo = sides
+    s = su.sys.s
+    trips = [_forced_interval(su, side, nodes) for side, nodes in enumerate(sides)]
+    forced = tuple(-1 if j is None else j for j, _ in trips)
+    weights = tuple(float(w) for _, w in trips)
+    ends, interval = _vnb._case_intervals(sides, s, su.sys.wake_len, tuple(st.itr), forced, weights,
+                                          st._onset, su.ncrit)
+    keys = ("b", "g0", "g1", "g2", "dxi", "dxi0", "wf", "nc", "onset")
+    kinds = {}
+    start = 0
+    for k, end in enumerate(ends):
+        # The reference converts each empty list to float64.
+        kinds[k] = {key: col[start:end] if end > start else np.empty(0) for key, col in zip(keys, interval[1:])}
+        start = end
+    g = np.array([up[0], lo[0]])
+    if st.drop >= 0:
+        lengths = np.array([s[st.drop] - s[up[0]], s[lo[0]] - s[st.drop]])
+        sim = dict(b=np.zeros(2, int), g=g, gu=g, gl=g, cu=np.array([1., 0.]), cl=np.array([0., 1.]), ds=lengths)
+        drop = dict(b=np.array([0]), g=np.array([st.drop]))
+    else:
+        lengths = np.full(2, s[st.i_s + 1] - s[st.i_s])
+        sim = dict(b=np.zeros(2, int), g=g, gu=np.full(2, up[0]), gl=np.full(2, lo[0]),
+                   cu=np.ones(2), cl=np.ones(2), ds=lengths)
+        drop = dict(b=np.empty(0, int), g=np.empty(0, int))
+    te = dict(b=np.array([0]), gu=up[-1:], gl=lo[-1:], gw=np.array([su.n]), gap=np.array([su.sys.te_gap]),
+              tu=np.array([st.itr[0] < len(up) - 1]), tl=np.array([st.itr[1] < len(lo) - 1]))
+    return _Lists(kinds, sim, te, drop, flat=(interval, tuple(sim.values()), tuple(te.values())))
+
+
 def _build_lists(setups, states):
     """Return the equation index lists of a batch.
 
@@ -600,14 +632,14 @@ def _build_lists(setups, states):
     node, dropped node and transition intervals) in its setup and joined;
     the result is the same as a new build (:func:`_build_lists_reference`).
     """
-    if not _FAST:
+    if not (_FAST and _vnb.HAVE_NUMBA):
         return _build_lists_reference(setups, states)
     parts = []
     for su, st in zip(setups, states):
         cache = su.__dict__.setdefault("_lists_cache", {})
         key = (st.i_s, st.drop, tuple(int(v) for v in st.itr), st._onset)
         if key not in cache:
-            cache[key] = _build_lists_reference([su], [st])
+            cache[key] = _case_lists(su, st)
         parts.append(cache[key])
     if len(parts) == 1:
         return parts[0]
@@ -1042,11 +1074,10 @@ def _evaluate_device(be: _Backend, lists: _Lists, Xd, UE, re_b, need_jac: bool):
         return be.arr(R), None, None
     key = str(be.device)
     if lists.coo is None or lists.coo[0] != key:
-        jb, jr, jc, ub, ur, uc = _vnb.coo_indices(lists.flat)
-        j = ((jb * n3 + jr) * n3 + jc).ravel()
-        u = ((ub * n3 + ur) * nst + uc).ravel()
-        index = be.arr(np.concatenate((j, u)), integer=True)
-        lists.coo = (key, index[:j.size], index[j.size:])
+        offsets = _vnb._coo_offsets(lists.flat, nst)
+        cut = 9 * (offsets.size // 12)
+        index = be.arr(offsets, integer=True)
+        lists.coo = (key, index[:cut], index[cut:])
     _, j, u = lists.coo
     nr = nbat * n3
     cut = nr + j.numel()
@@ -1525,9 +1556,7 @@ def start_residual(setup: CaseSetup, st: CaseState) -> float:
 def _residual_at_one(setup: CaseSetup, st: CaseState) -> float:
     """Return the largest absolute residual of a state at omega = 1 (inf: not finite, ue <= 0, singular)."""
     try:
-        P, B = _p_and_b(setup, st)
-        ue_inv = P @ setup.base
-        D = P @ setup.sens @ B
+        ue_inv, D = _coupling_matrices(setup, st)
         S = _dstar_mask(setup, st).astype(float)
         lists = _build_lists([setup], [st])
         drop_b = np.array([0] if st.drop >= 0 else [], dtype=int)
@@ -1593,6 +1622,11 @@ def _drop_node(gamma, i_s, s):
 def _gamma_total(setup: CaseSetup, st: CaseState, omega: float = 1.0):
     """Return the total nodal gamma of the current state."""
     _, _, m = host_edge(setup, st, omega)
+    return _gamma_from_mass(setup, st, omega, m)
+
+
+def _gamma_from_mass(setup, st, omega, m):
+    """Return the nodal gamma [-] from the station mass defects [m]."""
     sigma = _source_matrix(setup, st) @ m
     return setup.sys.gamma_inv + omega * (setup.sys.gamma_src @ sigma)
 
@@ -1631,8 +1665,8 @@ def _update_structure(setup: CaseSetup, st: CaseState, omega: float = 1.0, trans
     """
     changed = False
     if pre is None:
-        ue, ds, _ = host_edge(setup, st, omega)
-        gam = _gamma_total(setup, st, omega)
+        ue, ds, mass = host_edge(setup, st, omega)
+        gam = _gamma_from_mass(setup, st, omega, mass)
     else:
         ue, ds, gam = pre
     panel = _find_stagnation(gam, st.panel)
@@ -1691,7 +1725,11 @@ def _update_structure(setup: CaseSetup, st: CaseState, omega: float = 1.0, trans
             possible = ~active & (growth > 0.0) & (xs[:stop, 2] + dxi[:stop] * growth >= setup.ncrit)
         jf, _ = _forced_interval(setup, side, nodes_idx)
         new = m - 1
-        for j in range(stop):
+        first = 0
+        if _FAST and _vnb.HAVE_NUMBA:
+            first = _vnb._first_transition(xs, dxi, rate, possible, itr, setup.ncrit, EPS_W,
+                                           -1 if jf is None else jf, check)
+        for j in range(first, stop):
             # The band EPS_W keeps the current interval at a tie (see EPS_W).
             band = (-EPS_W if j == itr else EPS_W) * dxi[j] * rate[j]
             if check and possible[j] and xs[j, 2] < setup.ncrit:
@@ -2558,14 +2596,14 @@ def case_outputs(setup: CaseSetup, st: CaseState, ue: np.ndarray, x_ref=None) ->
     re = setup.re_l
     if x_ref is None:
         x_ref = s.x_ref
-    gam = _gamma_total(setup, st)
+    _, ds_all, mass = host_edge(setup, st)
+    gam = _gamma_from_mass(setup, st, 1.0, mass)
     alpha = None if s.ground else np.array([np.radians(s.alpha)])
     cl_, clp, cdp, cm, _, cp = _loads(np, gam[None, :], s.nodes, s.nodes_ref, s.layout, c, x_ref, alpha, s.ground)
     up, lo = _sides(setup, st)
     mask = _station_mask(setup, st)
     th = st.x[:n, 0].copy()
     th[~mask[:n]] = np.nan
-    _, ds_all, _ = host_edge(setup, st)
     ds = np.where(mask[:n], ds_all[:n], np.nan)
     H = ds / th
     cf = np.full(n, np.nan)
