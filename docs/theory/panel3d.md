@@ -511,6 +511,38 @@ $$C_m = +\frac{M_y}{q_{\infty} S_{\text{ref}} c_{\text{ref}}} \quad (\text{nose 
 
 $$C_n = -\frac{M_z}{q_{\infty} S_{\text{ref}} b_{\text{ref}}} \quad (\text{nose right positive})$$
 
+### Quarter-chord moment of a thin cambered wing
+
+The pressure integral (Katz and Plotkin, 2001, chapter 12) gives
+$M_y=\sum_i [(z_i-z_{\rm ref}) F_{x,i}-(x_i-x_{\rm ref}) F_{z,i}]$.
+An upward force ahead of the reference gives a nose-up moment.
+The same force aft of the reference gives a nose-down moment.
+An error that moves load from one part of the chord to the other
+can have little effect on lift and a large effect on $C_m$.
+
+The check in `tests/test_camber_line_mesh.py` uses a rectangular
+NACA 2402 wing of aspect ratio 8 at 5 deg. It uses the quarter chord
+on the chord line for both the moment and the ground height.
+It sums the pressure forces at the centres of the rectangular wing's
+skin panels. The flat tip cap contributes only a side force.
+
+In free air and at $h/c=0.2$, refine the cosine chord at fixed span
+resolution. Compare the same intervals of $x/c$ on each grid.
+The nose gives less nose-up moment as the mesh gets finer.
+The aft part of the wing gives more nose-down moment even when the
+rows nearest the trailing edge are excluded. Both changes make
+$C_m$ more negative. The test also compares the result with the
+mean-line vortex lattice on the same wing.
+
+The two-dimensional section has no tips. In ground effect the
+finite wing retains a spanwise variation in load. Increasing the
+aspect ratio moves the panel moment toward the section value.
+Use the large-aspect-ratio limit of the lattice for the comparison
+with the two-dimensional references. The explicit mirror check in
+`tests/test_panel3d_images.py` tests the ground images separately.
+It solves for the wing and its reflection with independent unknowns
+and compares the pressure and moment on the real wing.
+
 ### Far-Field Trefftz Plane Induced Drag
 
 Near-field pressure drag integration on coarse meshes can suffer from numerical discretization noise. Ventorum-3DP also computes the induced drag in the downstream Trefftz plane, the plane normal to the wake direction (the body $x$ axis in free air, the free stream in ground effect).
