@@ -1001,7 +1001,7 @@ def _wake_core_rows(lattice: VortexLattice, forward: bool, groups: np.ndarray) -
 def _wake_core_selection(lattice: VortexLattice, forward: bool, groups: np.ndarray) -> tuple:
     """Reuse a row selection only while all its inputs have the same values."""
     cache = lattice.geom_cache
-    if not hasattr(cache, "wake_geometry"):
+    if not hasattr(cache, "__dict__"):
         return _wake_core_rows(lattice, forward, groups)
 
     # The owner of a read-only view can still edit its storage. Compare

@@ -534,6 +534,10 @@ def _wake_nodes(right: np.ndarray, left: np.ndarray, group: np.ndarray, surface:
     return connected_components(graph, directed=False)[1]
 
 
+class _GeomCache(dict):
+    """Plain geometry cache dict that also supports private side-car attributes."""
+
+
 @dataclass
 class VortexLattice:
     """Panels and strips of an aircraft, in body axes.
@@ -640,7 +644,7 @@ class VortexLattice:
     # Results that depend only on the lattice (airfoil groups, symmetry
     # geometry, Trefftz strip data). Shared by the shallow copies that the
     # lattice cache hands out, so they are computed once per geometry.
-    geom_cache: dict = field(default_factory=dict, repr=False, compare=False)
+    geom_cache: dict = field(default_factory=_GeomCache, repr=False, compare=False)
     control_info: list[dict] = field(default_factory=list)
     # Warnings about the mesh, the mean line and the section polar.
     # The cache issues them again when it returns a cached lattice. The
@@ -677,10 +681,10 @@ class VortexLattice:
         from ventorum.gpu.memory import GPU_KEYS
 
         local = ("trefftz_core_data", *GPU_KEYS)
-        self.geom_cache = {
+        self.geom_cache = _GeomCache({
             key: value for key, value in self.geom_cache.items()
             if not (isinstance(key, tuple) and key and key[0] in local)
-        }
+        })
 
     @property
     def n_panels(self) -> int:

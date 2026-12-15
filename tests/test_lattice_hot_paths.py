@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import warnings
+from copy import copy
 from dataclasses import replace
 
 import numpy as np
@@ -19,6 +20,14 @@ from ventorum.geometry.lattice import CROSS_SURFACE_CORE_FRACTION, build_lattice
 from ventorum.solvers import core, lattice_base
 from ventorum.solvers.factory import make_solver
 from ventorum.utils import validation
+
+
+def _share_copy(mesh, **updates):
+    """Return a shallow lattice copy that shares ``geom_cache`` like the lattice cache."""
+    cloned = copy(mesh)
+    for name, value in updates.items():
+        setattr(cloned, name, value)
+    return cloned
 
 
 def _wing():
@@ -141,7 +150,7 @@ def test_wake_selection_follows_core_size(sign, editable, field):
     assert trust._wake_core_warning(first, direction) == expected
     lengths[:lat.n_chord if field == "panel_length" else 1] = 1e-5
     lengths.flags.writeable = editable
-    changed = replace(first, **{field: lengths})
+    changed = _share_copy(first, **{field: lengths})
     assert changed.geom_cache is first.geom_cache
     assert _dense_warning(changed, direction) is None
     assert trust._wake_core_warning(changed, direction) is None
@@ -235,12 +244,12 @@ def test_wake_note_on_shared_lattice_copies(monkeypatch, backend, edited_first):
         edge = lat.te_left.copy()
         edge[0] = lat.cp[-1] - offset
         edge.flags.writeable = False
-        edited = replace(lat, te_left=edge)
+        edited = _share_copy(lat, te_left=edge)
     else:
         points = lat.cp.copy()
         points[-1] = lat.te_left[0] + offset
         points.flags.writeable = False
-        edited = replace(lat, cp=points)
+        edited = _share_copy(lat, cp=points)
     assert edited.geom_cache is lat.geom_cache
 
     if edited_first:
@@ -272,13 +281,13 @@ def test_wake_note_after_buffer_edit(monkeypatch, backend, precision, edit):
     lengths = lat.panel_length.copy()
     if edit == "panel_length":
         points[-1] = near
-    mesh = replace(lat, cp=points if edit == "refreeze" else points.view(), panel_length=lengths.view())
+    mesh = _share_copy(lat, cp=points if edit == "refreeze" else points.view(), panel_length=lengths.view())
     mesh.cp.flags.writeable = False
     mesh.panel_length.flags.writeable = False
 
     def check(hit):
         mesh.geom_cache.clear()
-        current = replace(mesh)
+        current = _share_copy(mesh)
         assert current.geom_cache is lat.geom_cache
         result = solve(current)
         if backend != "cpu":
@@ -330,8 +339,8 @@ def test_wake_rows_use_the_current_edges_and_groups(monkeypatch, sign):
     edge = lat.te_left.copy()
     groups = lat.strip_surface.copy()
     groups[-1] += 1
-    first = replace(lat, cp=points, te_left=edge.view(), strip_core_group=groups.view())
-    second = replace(first, te_left=edge.copy(), strip_core_group=groups.copy())
+    first = _share_copy(lat, cp=points, te_left=edge.view(), strip_core_group=groups.view())
+    second = _share_copy(first, te_left=edge.copy(), strip_core_group=groups.copy())
     for mesh in (first, second):
         mesh.cp.flags.writeable = False
         mesh.te_left.flags.writeable = False
