@@ -6,6 +6,10 @@ control deflections and the body rates, for the vortex lattice and the linear an
 nonlinear lifting lines, with linear or tabulated airfoils. One production solve and
 one adjoint computation give all gradients, without finite differences.
 
+A plain `import ventorum as vt` leaves PyTorch unloaded. Access to
+`vt.gradients`, `vt.gradient_vjp`, `vt.check_gradients` or `vt.GradientResult`
+loads the gradient code. A star import also loads it.
+
 ```python
 import numpy as np
 import ventorum as vt

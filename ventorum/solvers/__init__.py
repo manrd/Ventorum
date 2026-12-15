@@ -1,5 +1,5 @@
 # Author: Manuel Alejandro Rodriguez Diaz, PhD
-"""Solvers: vortex-lattice method, numerical lifting line and Fourier lifting line.
+"""Vortex-lattice, lifting-line and 3D panel solvers.
 
 The derivative functions (for example ``derivative_matrix``) live in their own
 modules of this package, which have the same names; they are exported from
@@ -17,12 +17,19 @@ __all__ = [
     "FourierSolver",
     "LinearLLTSolver",
     "NonlinearLLTSolver",
+    "PanelMethodSolver",
     "VortexLatticeSolver",
 ]
 
 
 def __getattr__(name: str):
-    """Return an old solver class name with a deprecation warning."""
+    """Load the panel solver on first access or warn about an old solver name."""
+    if name == "PanelMethodSolver":
+        from ventorum.solvers.panel3d import PanelMethodSolver
+
+        globals()[name] = PanelMethodSolver
+        return PanelMethodSolver
+
     from ventorum.utils.deprecation import DEPRECATED_CLASS_NAMES, warn_deprecated_class
 
     if name in DEPRECATED_CLASS_NAMES:
@@ -31,3 +38,8 @@ def __getattr__(name: str):
         warn_deprecated_class(name, DEPRECATED_CLASS_NAMES[name])
         return getattr(solvers, DEPRECATED_CLASS_NAMES[name])
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    """Include the panel solver without loading its module."""
+    return sorted(set(globals()) | set(__all__))

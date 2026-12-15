@@ -62,7 +62,11 @@ both the gap between bodies and the path of each wake.
 
 ## Run in free air and in ground effect
 
-Run the analysis with `solver="panel3d"`. In free air, the solver factorizes the system matrix once for the geometry. It solves unit onset flow states and superposes them for arbitrary flight conditions.
+Run the analysis with `solver="panel3d"`. To call the same solver directly,
+use `vt.PanelMethodSolver().solve(aircraft, condition, settings)`.
+You can also import `PanelMethodSolver` from `ventorum.solvers`.
+
+In free air, the solver factorizes the system matrix once for the geometry. It solves unit onset flow states and superposes them for arbitrary flight conditions.
 
 The free-air wake is body-fixed. It leaves each trailing-edge point along
 the body +x axis (aft). Its direction stays fixed as the angle of attack
