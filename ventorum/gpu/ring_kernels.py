@@ -88,7 +88,15 @@ import torch
 from ventorum.gpu import engine
 from ventorum.gpu import memory as gpu_memory
 from ventorum.gpu import ring_kernels_torch
-from ventorum.unsteady.tail import _n_wave_panels
+from ventorum.unsteady.tail import (
+    _SEC2_W_32,
+    _SEC2_W_SPLIT,
+    _TAN_32,
+    _TAN_SPLIT,
+    _U01_32,
+    _W01_32,
+    _n_wave_panels,
+)
 
 # NVIDIA Warp when it is installed, else the type tokens of the PyTorch kernels.
 wp = engine.wp
@@ -108,15 +116,6 @@ _built: dict = {}
 _registry_lock = threading.Lock()
 _holders: weakref.WeakSet = weakref.WeakSet()
 _tail_quad: dict = {}
-
-# 32-point Gauss-Legendre quadrature tables on host (same nodes as ventorum.unsteady.tail).
-_GL_X, _GL_W = np.polynomial.legendre.leggauss(32)
-_TH_32 = 0.25 * np.pi * (_GL_X + 1.0)
-_W_TH_32 = 0.25 * np.pi * _GL_W
-_TAN_32_NP = np.ascontiguousarray(np.tan(_TH_32), dtype=np.float64)
-_SEC2_W_32_NP = np.ascontiguousarray(_W_TH_32 / (np.cos(_TH_32) ** 2), dtype=np.float64)
-_U01_32_NP = np.ascontiguousarray(0.5 * (_GL_X + 1.0), dtype=np.float64)
-_W01_32_NP = np.ascontiguousarray(0.5 * _GL_W, dtype=np.float64)
 
 # 64-point Gauss-Legendre tables for the 45-degree contour of the displaced steady far wake.
 _GL64_X, _GL64_W = np.polynomial.legendre.leggauss(64)
@@ -180,10 +179,12 @@ def _get_tail_quad() -> dict:
     """Return cached CUDA float64 Gauss-Legendre quadrature tensors for the harmonic tail."""
     with _registry_lock:
         if not _tail_quad:
-            _tail_quad["tan"] = engine._f64(_TAN_32_NP)
-            _tail_quad["sec2_w"] = engine._f64(_SEC2_W_32_NP)
-            _tail_quad["u01"] = engine._f64(_U01_32_NP)
-            _tail_quad["w01"] = engine._f64(_W01_32_NP)
+            _tail_quad["tan"] = engine._f64(_TAN_32)
+            _tail_quad["sec2_w"] = engine._f64(_SEC2_W_32)
+            _tail_quad["tan_split"] = engine._f64(_TAN_SPLIT)
+            _tail_quad["sec2_w_split"] = engine._f64(_SEC2_W_SPLIT)
+            _tail_quad["u01"] = engine._f64(_U01_32)
+            _tail_quad["w01"] = engine._f64(_W01_32)
             _tail_quad["tan2_64"] = engine._f64(_TAN2_64_NP)
             _tail_quad["dtan2_w_64"] = engine._f64(_DTAN2_W_64_NP)
         return _tail_quad
@@ -1739,9 +1740,33 @@ def _contour_integrals_gpu(
     quad: dict,
     xi_shift: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Evaluate the four scalar contour-rotated tail integrals on CUDA in complex128."""
-    u = L_scale.unsqueeze(-1) * quad["tan"]
-    du_w = L_scale.unsqueeze(-1) * quad["sec2_w"]
+    """Use the CPU endpoint rule from :mod:`ventorum.unsteady.tail` on CUDA."""
+    fields = (a_L, a_R, rho2_L, rho2_R, v0_sq, v0_dot_v1, v1_sq, tL_0, tR_0, d_dot_us)
+    split = L_scale < 2.0 / kappa
+    if split.all().item():
+        return _integrate_contour_nodes_gpu(
+            fields, L_scale, kappa, xi_shift, quad["tan_split"], quad["sec2_w_split"],
+        )
+    if not split.any().item():
+        return _integrate_contour_nodes_gpu(fields, L_scale, kappa, xi_shift, quad["tan"], quad["sec2_w"])
+
+    result = [torch.empty(L_scale.shape, dtype=torch.complex128, device=L_scale.device) for _ in range(4)]
+    for mask, suffix in ((split, "_split"), (~split, "")):
+        shift = xi_shift[mask] if xi_shift is not None else None
+        values = _integrate_contour_nodes_gpu(
+            tuple(f[mask] for f in fields), L_scale[mask], kappa, shift,
+            quad["tan" + suffix], quad["sec2_w" + suffix],
+        )
+        for dest, value in zip(result, values, strict=True):
+            dest[mask] = value
+    return tuple(result)
+
+
+def _integrate_contour_nodes_gpu(fields, L_scale, kappa, xi_shift, tan, sec2_w):
+    """Integrate one group of rays with common dimensionless nodes and weights on CUDA."""
+    a_L, a_R, rho2_L, rho2_R, v0_sq, v0_dot_v1, v1_sq, tL_0, tR_0, d_dot_us = fields
+    u = L_scale.unsqueeze(-1) * tan
+    du_w = L_scale.unsqueeze(-1) * sec2_w
     exp_arg = torch.clamp(kappa * u, max=700.0)
     wt = (-1j) * du_w * torch.exp(-exp_arg)
     if xi_shift is not None:
@@ -1958,7 +1983,8 @@ def _tail_velocity_single_gpu(
     d_dot_us = torch.sum(wd64 * u_s, dim=-1)
 
     out = torch.empty((m, n, 3), dtype=torch.complex128, device=dev)
-    step = max(1, min(m, _TAIL_CHUNK_BYTES // max(1, n * 32 * 16)))
+    # A chunk can contain both contour rules. Reserve space for the larger one.
+    step = max(1, min(m, _TAIL_CHUNK_BYTES // (n * quad["tan_split"].numel() * 16)))
     span_pref = (-1j * kappa) * _INV_4PI
 
     for i0 in range(0, m, step):

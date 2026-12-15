@@ -58,7 +58,11 @@ square root never crosses its branch cut. Rotating the path to
 into the real decaying exponential ``exp(-kappa u) in (0, 1]``, eliminating
 oscillation and overflow at all reduced frequencies and ground heights. The
 substitution ``u = L tan(theta)`` with ``L = min(a_min, 2 / kappa)`` maps
-``[0, inf)`` to ``[0, pi/2)`` for 32-point Gauss-Legendre quadrature.
+``[0, inf)`` to ``[0, pi/2)`` [rad]. When the scale reaches the cap
+``2 / kappa``, the decay factor is independent of frequency. Use the
+original 32-point Gauss-Legendre rule there. Otherwise, split the
+angular interval near pi/2 to resolve the decay at low frequency.
+The same rule applies after a real segment.
 
 Analyticity alone does not ensure that this fixed rule resolves branch
 points near the contour. For ``0 < a_min < max(rho_L, rho_R)``, first
@@ -91,6 +95,8 @@ References
   vortex-ring wakes).
 * K. C. Hall, "Eigenanalysis of unsteady flows about airfoils, cascades, and
   wings", AIAA Journal 32(12), 1994, pp. 2426-2432 (harmonic wake relation).
+* N. M. Temme, "Numerical Methods", NIST DLMF, section 3.5(v)
+  (Gauss-Legendre quadrature).
 """
 
 from __future__ import annotations
@@ -116,6 +122,25 @@ _TAN_32 = np.tan(_TH_32)
 _SEC2_W_32 = _W_TH_32 / (np.cos(_TH_32) ** 2)
 _U01_32 = 0.5 * (_GL_X + 1.0)
 _W01_32 = 0.5 * _GL_W
+
+
+def _endpoint_rule() -> tuple[np.ndarray, np.ndarray]:
+    """Return nodes u/L and weights for du/L [-] on the full ray.
+
+    Near pi/2, tan(theta) is about 1 / (pi/2 - theta). The decay of
+    exp(-kappa L tan(theta)) occurs within an angle of order kappa L
+    [rad]. Quarter the remaining angle at each cut. Apply the
+    Gauss-Legendre rule of N. M. Temme (NIST DLMF 3.5(v)) on each panel.
+    """
+    gaps = (np.pi / 4) * 0.25 ** np.arange(8)
+    edges = np.r_[0.0, np.pi / 2 - gaps, np.pi / 2]
+    x, w = np.polynomial.legendre.leggauss(24)
+    half = 0.5 * np.diff(edges)[:, None]
+    theta = edges[:-1, None] + half * (1.0 + x)
+    return np.tan(theta).ravel(), (half * w / np.cos(theta) ** 2).ravel()
+
+
+_TAN_SPLIT, _SEC2_W_SPLIT = _endpoint_rule()
 
 # 64-point Gauss-Legendre quadrature on [0, pi/2] with u = L * tan(theta)^2
 # for the 45-degree contour xi = (1 - i) u of the displaced steady far wake.
@@ -177,8 +202,27 @@ def _contour_integrals(
     xi_shift: np.ndarray | float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Evaluate the four scalar tail integrals on ``xi = xi_shift - i u``."""
-    u = L_scale[..., None] * _TAN_32
-    du_w = L_scale[..., None] * _SEC2_W_32
+    fields = (a_L, a_R, rho2_L, rho2_R, v0_sq, v0_dot_v1, v1_sq, tL_0, tR_0, d_dot_us)
+    split = L_scale < 2.0 / kappa
+    if np.all(split):
+        return _integrate_contour_nodes(fields, L_scale, kappa, xi_shift, _TAN_SPLIT, _SEC2_W_SPLIT)
+    if not np.any(split):
+        return _integrate_contour_nodes(fields, L_scale, kappa, xi_shift, _TAN_32, _SEC2_W_32)
+
+    result = [np.empty(L_scale.shape, dtype=np.complex128) for _ in range(4)]
+    for mask, tan, weights in ((split, _TAN_SPLIT, _SEC2_W_SPLIT), (~split, _TAN_32, _SEC2_W_32)):
+        shift = xi_shift[mask] if np.ndim(xi_shift) else xi_shift
+        values = _integrate_contour_nodes(tuple(f[mask] for f in fields), L_scale[mask], kappa, shift, tan, weights)
+        for dest, value in zip(result, values, strict=True):
+            dest[mask] = value
+    return tuple(result)
+
+
+def _integrate_contour_nodes(fields, L_scale, kappa, xi_shift, tan, sec2_w):
+    """Integrate one group of rays with common dimensionless nodes and weights."""
+    a_L, a_R, rho2_L, rho2_R, v0_sq, v0_dot_v1, v1_sq, tL_0, tR_0, d_dot_us = fields
+    u = L_scale[..., None] * tan
+    du_w = L_scale[..., None] * sec2_w
     exp_arg = np.minimum(kappa * u, 700.0)
     wt = (-1j) * du_w * np.exp(-exp_arg)
     if np.ndim(xi_shift) > 0 or float(xi_shift) != 0.0:
@@ -473,7 +517,8 @@ def harmonic_tail_velocity(
     d_dot_us = np.einsum("si,si->s", wd, u_s)     # (n,)
 
     out = np.empty((m, n, 3), dtype=np.complex128)
-    step = max(1, min(m, _TAIL_CHUNK_BYTES // max(1, n * 32 * 16)))
+    # A chunk can contain both contour rules. Reserve space for the larger one.
+    step = max(1, min(m, _TAIL_CHUNK_BYTES // (n * _TAN_SPLIT.size * 16)))
     span_pref = (-1j * kap) * _INV_4PI
 
     for i0 in range(0, m, step):
