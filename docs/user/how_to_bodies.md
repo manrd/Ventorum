@@ -114,11 +114,11 @@ The [image model](../theory/bodies.md#slender-bodies-above-a-plane)
 uses one reflection. It cannot resolve flow in a narrow gap. Check
 clearance and mesh convergence before you use the result.
 
-`height_derivatives` checks the skin in every solve. Its step size
-comes from the probe points. The body points give the lowest sections
-for level ground. With a tilted plane the true gap can be smaller.
-Compare `h_min_m` with `base.details["h_min"]` and reduce
-`h_step` if necessary.
+`height_derivatives` uses the smaller of the surface probe clearance
+and the exact body skin clearance for `h_min_m`. The height step is
+`h_step` times this gap. Each change of attitude moves the lowest
+point on the skin. The solver checks the skin against each new plane,
+including when it checks the final surface mesh.
 
 ## Limits
 

@@ -337,14 +337,37 @@ def test_tail_with_several_bodies():
         assert "Body wash on no surfaces." in result.details["notes"]
 
 
+@pytest.mark.parametrize("method", METHODS)
+def test_body_ground_single_and_mixed_batch(method):
+    ac = vt.Aircraft(bodies=[_body()])
+    st = _settings(method)
+    fc = vt.FlightCondition(alpha=0.04)
+    plane = vt.GroundPlane([0, 0, 1], -6.)
+    tilted = vt.analyze(ac, replace(fc, h=6.), st)
+    assert tilted.converged
+    np.testing.assert_allclose(tilted.details["ground"].normal, lift_direction(fc.alpha), rtol=1e-12, atol=1e-14)
+    assert tilted.details["ground"].offset == plane.offset
+    assert tilted.details["body_loads"][0].CL < 0.
+
+    free, level = _batch(ac, st, [fc, fc], grounds=[None, plane])
+    assert free.details["ground"] is None
+    assert free.details["body_loads"][0].CL == 0.
+    np.testing.assert_array_equal(level.details["ground"].normal, plane.normal)
+    assert level.details["ground"].offset == plane.offset
+    assert level.details["body_loads"][0].CL < 0.
+    assert level.details["body_loads"][0].CL != tilted.details["body_loads"][0].CL
+    for result, ground in ((free, None), (level, plane)):
+        single = make_solver(method).solve(ac, fc, st, ground=ground)
+        assert single.converged and result.converged
+        np.testing.assert_allclose(result.details["gamma"], single.details["gamma"], rtol=1e-12, atol=1e-14)
+        np.testing.assert_allclose(_values(result), _values(single), rtol=1e-12, atol=1e-14)
+        assert result.details["body_loads"][0].CL == single.details["body_loads"][0].CL
+
+
 def test_validity_and_trust():
     ac = vt.Aircraft(bodies=[_body()])
     st = _settings("vlm")
     fc = vt.FlightCondition(alpha=0.04)
-    with pytest.raises(ValidityError, match="free air"):
-        vt.analyze(ac, replace(fc, h=6.), st)
-    with pytest.raises(ValidityError, match="free air"):
-        _batch(ac, st, [fc, fc], grounds=[None, vt.GroundPlane([0, 0, 1], -6.)])
     ac.bodies[0].width[1] = -1
     with pytest.raises(InputError, match="width"):
         vt.analyze(ac, fc, st)

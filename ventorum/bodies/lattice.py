@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import dataclass
 
 import numpy as np
@@ -195,7 +196,7 @@ def _body_velocity(body, targets, condition, ref_point, ground):
     """Return the full exterior velocity perturbation [m/s] at targets [m].
 
     Reflect the field point and then its velocity (Katz and Plotkin,
-    2001, section 6.6). This reflects each vector doublet and keeps
+    2001, section 6.8). This reflects each vector doublet and keeps
     each source sign. Project onto the transverse axes only at a tail.
     """
     origin, axes = body._frame()
@@ -289,4 +290,10 @@ def bind_bodies(lattice: VortexLattice, aircraft: Aircraft) -> None:
     symmetric = not tail.any() or all(b.position[1] == b.roll == b.yaw == 0 for b in bodies)
     note = "Body wash on " + (", ".join(names) or "no surfaces") + "."
     model = _BodyModel(bodies, tail, symmetric, tuple(warnings), note)
-    lattice.geom_cache = {**lattice.geom_cache, "body_model": model}
+    # A surface solve can supply node cores with or without images.
+    # Keep the corresponding cache so both wakes use those cores.
+    # A fresh body lattice keeps its free-air strip cores in both cases.
+    cache = lattice.geom_cache
+    prepared = ("trefftz_core_data", False) in cache or ("trefftz_core_data", True) in cache
+    lattice.geom_cache = copy(cache) if prepared else dict(cache)
+    lattice.geom_cache["body_model"] = model

@@ -290,7 +290,7 @@ R=I-2\mathbf n\mathbf n^T,\qquad
 s^*=s,\qquad \mathbf p^*=R\mathbf p .
 $$
 
-The source sign stays the same (Katz and Plotkin, section 6.6).
+The source sign stays the same (Katz and Plotkin, section 6.8).
 Equivalently, evaluate the real velocity at the reflected target and
 reflect that velocity. At a wall point the sum is $(I+R)\mathbf u$.
 Its normal component vanishes for each source and doublet separately.
@@ -413,7 +413,8 @@ velocities. `ventorum.bodies.lattice` supplies the tail flow and adds
 each body's loads. `ventorum.bodies.ground` evaluates the interaction.
 `tests/test_body_ground.py` checks the wall condition, the analytic
 spheroid source integral, the far-field suction and pitch moment,
-the finite cylinder image, the tail equations and ground strikes.
+the force and moment up to separation, the finite cylinder image,
+the tail equations, the free-air drag limit and ground strikes.
 `tests/test_body_lattice.py` checks the free-air
 solutions, including the two carry-over bands and the finite line field.
 For an independent free-air sum with reference values already set, use

@@ -233,6 +233,36 @@ def test_ground_fixed_points_and_truncated_body():
         vt.assemble_system_matrix(ac, replace(fc, h=0.1), st)
 
 
+def test_truncated_spheroid_image_force_and_moment():
+    from ventorum.bodies.ground import image_loads
+
+    body = _body(profile="spheroid", separation_x=0.5)
+    fc = vt.FlightCondition(alpha=0., h=1., V_inf=30., rho=1.2)
+    plane = ground_plane_from_condition(None, fc)
+    force, moment = image_loads(body, fc, np.zeros(3), plane)
+
+    # At zero incidence only the sources contribute to the incident field.
+    # Integrate the complete image and the attached part of the real line
+    # on separate intervals. Include the couple of the induced dipole.
+    a, radius = body.length / 2, body.width[1] / 2
+    t, w = np.polynomial.legendre.leggauss(64)
+    half = (body.separation_x + a) / 2
+    x = half * (1 + t) - a
+    area = np.pi * radius**2 * (1 - (x / a)**2)
+    slope = -2 * np.pi * radius**2 / a**2
+    dx = x[:, None] - a*t
+    dz = 2 * fc.h
+    kernel = fc.V_inf * slope * (a*t) * (a*w) / (4 * np.pi * np.hypot(dx, dz)**3)
+    ux = np.sum(dx * kernel, axis=1)
+    uz = dz * np.sum(kernel, axis=1)
+    source = fc.V_inf * slope * x
+    fx = -fc.rho * source * ux
+    fz = -fc.rho * source * uz
+    my = -x * fz + fc.rho * fc.V_inf * 2 * area * uz
+    np.testing.assert_allclose(force, half * np.array([w @ fx, 0., w @ fz]), rtol=1e-12, atol=1e-14)
+    np.testing.assert_allclose(moment, [0., half * (w @ my), 0.], rtol=1e-12, atol=1e-14)
+
+
 @pytest.mark.parametrize("method", METHODS)
 def test_surface_selection_and_load_sum(method):
     ac = _aircraft(0.)
@@ -280,6 +310,57 @@ def test_clear_tail_in_ground_batch(method):
 
 
 @pytest.mark.parametrize("method", METHODS)
+def test_direct_free_circulation_after_ground_solve(method):
+    ac = _aircraft(0.45)
+    st = _settings(method)
+    fc = vt.FlightCondition(alpha=0.035)
+    solver = make_solver(method)
+    free = solver.solve(ac, fc, st)
+    ground = solver.solve(ac, replace(fc, h=3.), st)
+    assert np.linalg.norm(ground.details["gamma"] - free.details["gamma"]) > 1e-6
+    for lattice in (solver.build(ac, st, fc), ground.details["lattice"]):
+        gamma, _, info = solver.solve_circulation(lattice, fc, st, None, free.details["wake_dir"])
+        assert info.converged
+        np.testing.assert_allclose(gamma, free.details["gamma"], rtol=1e-12, atol=1e-14)
+
+
+@pytest.mark.parametrize("prior", ["none", "free", "ground"])
+def test_vlm_body_free_air_limit(prior):
+    from ventorum.aero.loads import trefftz_induced_drag
+    from ventorum.geometry import lattice_cache
+
+    ac = _aircraft(0.45)
+    st = replace(_settings(), n_panels=10, n_chord=2)
+    fc = vt.FlightCondition(alpha=0.035)
+    # The surface cache can already contain the real or the image wake.
+    lattice_cache.clear()
+    if prior != "none":
+        clean = replace(ac, bodies=[])
+        vt.analyze(clean, fc if prior == "free" else replace(fc, h=3.), st)
+    free = vt.analyze(ac, fc, st)
+    lattice = free.details["lattice"]
+    assert np.ptp(lattice.width[lattice.surfaces[0].strips]) > 0.
+    h = 100 * ac.bodies[0].length
+    far = [vt.analyze(ac, replace(fc, h=h*factor), st) for factor in (1., 10., 100.)]
+    # At h/L = 100, use the free-air lattice with the actual circulation
+    # and its image. This isolates the core rule from the physical change.
+    details = far[0].details
+    induced, _, _ = trefftz_induced_drag(lattice, details["loads"].strip_gamma, details["wake_dir"],
+                                         fc.rho, details["ground"])
+    scale = 0.5 * fc.rho * fc.V_inf**2 * ac.S_ref
+    assert far[0].totals.CDi == pytest.approx(induced / scale, rel=1e-12, abs=1e-14)
+    for key in ("CL", "Cm", "CDi"):
+        delta = np.array([getattr(case.totals, key) - getattr(free.totals, key) for case in far])
+        assert np.all(np.abs(delta[1:]) < 0.02 * np.abs(delta[:-1]))
+    # At finite height the image wake still changes the induced drag.
+    # Extrapolate in 1/h. Cancel the terms of orders two and three.
+    drag = np.array([case.totals.CDi for case in far])
+    without_second = (10**2 * drag[1:] - drag[:-1]) / (10**2 - 1)
+    limit = (10**3 * without_second[1] - without_second[0]) / (10**3 - 1)
+    assert limit == pytest.approx(free.totals.CDi, rel=1e-12, abs=1e-14)
+
+
+@pytest.mark.parametrize("method", METHODS)
 @pytest.mark.parametrize("tail", [False, True])
 def test_body_first_strike(method, tail):
     body = _body(position=[0., 0., -0.3])
@@ -315,6 +396,25 @@ def test_probe_height_step_and_stepped_strike():
     ac.bodies = [_body(x=[-2., 0., 10.])]
     with pytest.raises(GroundStrikeError):
         vt.height_derivatives(ac, replace(fc, h=0.3), st, alpha_step_deg=2.)
+
+
+@pytest.mark.parametrize("near", [False, True])
+def test_tilted_spheroid_height_step(near):
+    ac = vt.Aircraft(bodies=[_body(profile="spheroid", position=[0., 0., -0.4])])
+    alpha = np.radians(5.)
+    contact = 0.4 * np.cos(alpha) + np.hypot(2 * np.sin(alpha), 0.2 * np.cos(alpha))
+    fc = vt.FlightCondition(alpha=alpha, h=contact + 0.002 if near else 1.)
+    gap = fc.h - contact
+    result = vt.height_derivatives(ac, fc, _settings(), alpha_step_deg=0.001,
+                                   beta_step_deg=0.001, phi_step_deg=0.001)
+    assert result.h_min_m == pytest.approx(gap, abs=1e-14)
+    assert result.base.details["h_min"] == pytest.approx(gap, abs=1e-14)
+    assert result.steps["h_m"] == pytest.approx(0.05 * gap, abs=1e-14)
+    assert all(result.case_converged)
+    assert not any("hinge nodes" in note for note in result.notes)
+    if near:
+        with pytest.raises(GroundStrikeError, match="case 'alpha \\+"):
+            vt.height_derivatives(ac, fc, _settings(), alpha_step_deg=0.5)
 
 
 def test_minimum_and_sweep():

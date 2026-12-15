@@ -672,20 +672,20 @@ class LatticeSolver(BaseSolver):
         """Solve one checked CPU case with its own image plane and body onset."""
         ground, h_min, notes, wd = setup
         model = lattice.geom_cache.get("body_model")
-        if model is not None and model.ground is not ground:
-            from ventorum.bodies.coupling import case_lattice
-
-            lattice = case_lattice(lattice, ground)
+        case = lattice
         if model is not None and ground is not None:
-            from ventorum.bodies.coupling import ground_circulation
+            from ventorum.bodies.coupling import case_lattice, ground_circulation
 
+            # Use the image for circulation and loads only. Keep the
+            # lattice in the result reusable for a direct free-air solve.
+            case = case_lattice(lattice, ground)
             gamma, alpha_eff, info = ground_circulation(
-                self, lattice, condition, settings, ground, wd, gamma0, ref_point)
+                self, case, condition, settings, ground, wd, gamma0, ref_point)
         else:
             gamma, alpha_eff, info = self.solve_circulation(lattice, condition, settings, ground, wd, gamma0=gamma0,
                                                             ref_point=ref_point)
         loads = compute_loads(
-            lattice, gamma, condition, S_ref, b_ref, c_ref,
+            case, gamma, condition, S_ref, b_ref, c_ref,
             ground=ground, ref_point=ref_point, alpha_eff_strip=alpha_eff, wake_dir=wd,
             v_control=getattr(info, "v_control", None),
         )

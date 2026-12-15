@@ -21,15 +21,12 @@ def surface_lattice(lattice):
 def case_lattice(lattice, ground):
     """Keep the image plane local to a case, including in mixed batches."""
     model = lattice.geom_cache["body_model"]
-    bound = replace(model, ground=ground)
-    cache = {**lattice.geom_cache, "body_model": bound}
-    if ground is None:
-        # Restore the free-air cache of bind_bodies. Constructing a VLM
-        # lattice again would select different Trefftz cores at joins.
-        free = copy(lattice)
-        free.geom_cache = cache
-        return free
-    return replace(lattice, geom_cache=cache)
+    # Preserve the free-air wake cores. The VLM initializer would
+    # select a different core at the join of two unequal strips.
+    case = copy(lattice)
+    case.geom_cache = copy(lattice.geom_cache)
+    case.geom_cache["body_model"] = replace(model, ground=ground)
+    return case
 
 
 def _llt_tensor(lattice, condition, settings, ground, wd):
