@@ -956,6 +956,71 @@ _WAKE_FOLD_NOTE = (
 )
 
 
+def _wake_core_rows(lattice: VortexLattice, forward: bool, groups: np.ndarray) -> tuple:
+    """Select possible target rows and keep the squared strip radii [m^2].
+
+    For a ray with non-negative x direction and zero y direction, the
+    y gap is constant. A negative x gap can only grow in magnitude.
+    Both give lower bounds on the distance. Keep complete rows so the
+    projection has the same shape along the strip axis as the full scan.
+    """
+    from ventorum.geometry.lattice import CROSS_SURFACE_CORE_FRACTION
+
+    source2 = lattice.rc.reshape(-1, lattice.n_chord).max(axis=1)**2
+    target2 = (CROSS_SURFACE_CORE_FRACTION * lattice.width)**2
+    batches = []
+    if forward:
+        # A straight wing often needs no pair tests at all.
+        gap = min(lattice.te_left[:, 0].min(), lattice.te_right[:, 0].min()) - lattice.cp[:, 0].max()
+        limit2 = source2.max()
+        if (groups != groups[0]).any():
+            limit2 += target2.max()
+        if gap > 0.0 and gap * gap >= limit2:
+            return source2, target2, batches
+
+    # Preserve the original block and side order even when rows drop out.
+    block = max(1, 65536 // lattice.n_strips)
+    for start in range(0, lattice.n_panels, block):
+        rows = np.arange(start, min(start + block, lattice.n_panels))
+        if forward:
+            strips = lattice.panel_strip[rows]
+            radius2 = source2 + (groups[strips, None] != groups) * target2[strips, None]
+            points = lattice.cp[rows]
+        for side, origins in enumerate((lattice.te_left, lattice.te_right)):
+            if forward:
+                dx = np.minimum(points[:, None, 0] - origins[:, 0], 0.0)
+                dy = points[:, None, 1] - origins[:, 1]
+                keep = ((dx * dx < radius2) & (dy * dy < radius2)).any(axis=1)
+                if keep.any():
+                    batches.append((rows[keep], side))
+            else:
+                batches.append((rows, side))
+    return source2, target2, batches
+
+
+def _wake_core_selection(lattice: VortexLattice, forward: bool, groups: np.ndarray) -> tuple:
+    """Reuse a row selection only while all its inputs have the same values."""
+    cache = lattice.geom_cache
+    if not hasattr(cache, "wake_geometry"):
+        return _wake_core_rows(lattice, forward, groups)
+
+    # The owner of a read-only view can still edit its storage. Compare
+    # exact bytes in logical order, including the type and shape of each array.
+    inputs = (lattice.cp, lattice.te_left, lattice.te_right, lattice.panel_strip,
+              lattice.panel_length, lattice.width, groups)
+    geometry = (lattice.n_chord, lattice.n_panels, lattice.n_strips,
+                [(a.shape, a.dtype, a.tobytes()) for a in inputs])
+    # Keep the selection outside stored histories. A clear of the mapping
+    # leaves these attributes in place, so check the contents on every use.
+    key = "_wake_rows_forward" if forward else "_wake_rows_general"
+    entry = getattr(cache, key, None)
+    if entry is not None and entry[0] == geometry:
+        return entry[1]
+    rows = _wake_core_rows(lattice, forward, groups)
+    setattr(cache, key, (geometry, rows))
+    return rows
+
+
 def _wake_core_warning(lattice: VortexLattice, direction: np.ndarray) -> str | None:
     """Return the VLM trust note for a control point inside a wake core.
 
@@ -964,32 +1029,27 @@ def _wake_core_warning(lattice: VortexLattice, direction: np.ndarray) -> str | N
     two rays. Check the largest source core and add the target core in
     quadrature only between different sheets, as in the velocity kernel.
     """
-    from ventorum.geometry.lattice import CROSS_SURFACE_CORE_FRACTION
-
-    source = lattice.rc.reshape(-1, lattice.n_chord).max(axis=1)
+    forward = direction[0] >= 0.0 and direction[1] == 0.0
+    # Equal copies can share the rows. Always project with this copy's edges and groups.
     groups = lattice.strip_core_group
     if groups is None:
         groups = lattice.strip_surface
-    # Limit the temporary arrays even for a lattice with many strips.
-    block = max(1, 65536 // lattice.n_strips)
-    for start in range(0, lattice.n_panels, block):
-        rows = slice(start, start + block)
+    source2, target2, batches = _wake_core_selection(lattice, forward, groups)
+    edges = (lattice.te_left, lattice.te_right)
+    for rows, side in batches:
         strips = lattice.panel_strip[rows]
-        other = groups[strips, None] != groups
-        target = CROSS_SURFACE_CORE_FRACTION * lattice.width[strips, None]
-        rc2 = source**2 + other * target**2
-        for origins in (lattice.te_left, lattice.te_right):
-            delta = lattice.cp[rows, None] - origins
-            delta -= np.maximum(delta @ direction, 0.0)[..., None] * direction
-            distance2 = np.einsum("ijk,ijk->ij", delta, delta)
-            hit = distance2 < rc2
-            if hit.any():
-                i, j = np.unravel_index(hit.argmax(), hit.shape)
-                return (
-                    f"{_WAKE_CORE_PREFIX}{j} passes within one core radius of control point "
-                    f"{start + i}. The gap is {math.sqrt(distance2[i, j]):.4g} m and the core "
-                    f"radius is {math.sqrt(rc2[i, j]):.4g} m. Check the loads on a second mesh."
-                )
+        rc2 = source2 + (groups[strips, None] != groups) * target2[strips, None]
+        delta = lattice.cp[rows, None] - edges[side]
+        delta -= np.maximum(delta @ direction, 0.0)[..., None] * direction
+        distance2 = np.einsum("ijk,ijk->ij", delta, delta)
+        hit = distance2 < rc2
+        if hit.any():
+            i, j = np.unravel_index(hit.argmax(), hit.shape)
+            return (
+                f"{_WAKE_CORE_PREFIX}{j} passes within one core radius of control point "
+                f"{rows[i]}. The gap is {math.sqrt(distance2[i, j]):.4g} m and the core "
+                f"radius is {math.sqrt(rc2[i, j]):.4g} m. Check the loads on a second mesh."
+            )
     return None
 
 
@@ -3148,11 +3208,11 @@ def _evaluate_aerodynamic_trust_batch(cases: Sequence[dict]) -> list[TrustScore]
         return []
     total_names = ("CL", "CY", "Cl", "Cm", "Cn", "Cn_stability", "CDi", "CDp", "CD_total")
     try:
-        values = np.array([[case.get(name, 0.0) for name in total_names] for case in cases], dtype=float)
-        # None has no check in the scalar path. Its conversion is NaN, so
-        # use a separate presence mask instead of dropping all NaNs.
-        present = np.array([[case.get(name) is not None for name in total_names] for case in cases])
-        finite = (np.isfinite(values) | ~present).all(axis=1)
+        # None has no scalar check. Replace only absent values, so a
+        # real NaN still selects the scalar diagnostic for its case.
+        values = np.array([[0.0 if (v := case.get(name)) is None else v for name in total_names]
+                           for case in cases], dtype=float)
+        finite = np.isfinite(values).all(axis=1)
     except (TypeError, ValueError, OverflowError):
         finite = np.zeros(len(cases), dtype=bool)
     geometry_cache: dict = {}
@@ -3175,10 +3235,12 @@ def _evaluate_aerodynamic_trust_batch(cases: Sequence[dict]) -> list[TrustScore]
         solver, _, sweep_deg, taper, control_values, _ = geometry
         condition = case.get("condition")
         local_speed = case.get("local_speed_max")
-        mach_values = (() if condition is None else
-                       (condition.V_inf, getattr(condition, "rho", RHO_SL), getattr(condition, "mach", None),
-                        local_speed))
-        mach_key = tuple((type(v), v) for v in mach_values)
+        mach_key = ()
+        if condition is not None:
+            speed = condition.V_inf
+            rho = getattr(condition, "rho", RHO_SL)
+            mach = getattr(condition, "mach", None)
+            mach_key = (type(speed), speed, type(rho), rho, type(mach), mach, type(local_speed), local_speed)
         if mach_key not in mach_cache:
             mach_cache[mach_key] = _compressibility_outcome(condition, local_speed)
         hc = case.get("h_over_c")
@@ -3188,8 +3250,9 @@ def _evaluate_aerodynamic_trust_batch(cases: Sequence[dict]) -> list[TrustScore]
             None if hc is None or not _is_finite(hc) else float(hc), control_values,
         )
         # Keep numpy scalar promotion rules for non-native inputs.
-        vector_bands = all(type(case.get(name, 0.0)) is float or case.get(name, 0.0) is None
-                           for name in ("CL", "CDi", "CD_total"))
+        cl, cdi, cd_total = case.get("CL"), case.get("CDi"), case.get("CD_total")
+        vector_bands = ((type(cl) is float or cl is None) and (type(cdi) is float or cdi is None)
+                        and (type(cd_total) is float or cd_total is None))
         context = {"geometry": geometry, "mach": mach_cache[mach_key], "model": model,
                    "finite_totals": bool(finite[k]), "defer_uncertainty": vector_bands}
         results.append(_evaluate_aerodynamic_trust_case(**case, _batch_context=context))
