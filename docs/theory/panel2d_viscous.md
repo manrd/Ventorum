@@ -251,15 +251,16 @@ join then conserve the mass defect.
 The standalone and coupled solvers use the same matrix. The free
 stream and each body and wake source satisfy the same edge conditions
 (K. J. Fidkowski, 2022, section III). To check the final coupled state,
-compute the body sources from the surface mass defects. Use them in
-the standalone solve. Add the response to the wake sources computed
+use the final boundary-layer stations. Set the mass defect to zero
+at each omitted station. Compute the body sources from the surface
+mass defects. Use them in the standalone solve. Add the response
+to the wake sources computed
 from the wake mass defects. The magnitude of this sum must give the
 coupled speed at each body node. At both ends it must also give the
 speed at the first wake station. This check tests consistency. It
 cannot distinguish two solutions of the same discrete equations.
-To check for this problem, compare a single angle with a sweep to
-that angle on the same mesh. Check the wake mass defect and the
-loads on a finer mesh if the two starts give different results.
+See [Branch ambiguity at a closed sharp trailing edge](#branch-ambiguity-at-a-closed-sharp-trailing-edge)
+for a comparison of two starts on the same mesh.
 
 At an interior wake node $j$, interpolate the regular velocity between
 the adjacent panel midpoints. The two distances are $L_{j-1}/2$ and
@@ -819,9 +820,10 @@ the other attempts at the angle fail
 (`ventorum.panel2d.viscous._rejection_retry`). It tries a cold start at
 angles 2, 4 and 6 deg nearer to the zero-lift angle (only angles more
 than 2 deg from it). From the first converged start it continues to the
-angle in steps of 2 deg. Measured with a sharp NACA 4412 (160 panels,
-Re 1e6, 8 deg): the cold start at 6 deg is also rejected, and the
-retry from 4 deg gives the value of a sweep from 0 deg. A smaller
+angle in steps of 2 deg. On the original mesh of a sharp NACA 4412
+(160 panels, Re 1e6, 8 deg), the solver also rejects the cold start
+at 6 deg. The retry from 4 deg gives the same lift coefficient as a
+sweep from 0 deg. A smaller
 coupling factor at the angle, or a restart from the rejected state
 with a reset wake, did not select the other solution reliably. If no
 admissible solution remains, report nonconvergence and withhold the
@@ -832,6 +834,30 @@ the former end conditions.
 The solver detects the gross cases. The sawtooth index is the largest $|\theta_{i+1} - 2\theta_i + \theta_{i-1}|/\theta_i$ over the first `WAKE_SAWTOOTH_STATIONS` (10) wake stations (`wake_sawtooth_index`). Above `WAKE_SAWTOOTH_LIMIT` (0.3) a converged angle keeps its loads and its convergence flag, but its reason gets a note and the solver gives a `UserWarning`. Measured values: 0.004 to 0.009 on the correct solutions of the case above, 0.42 to 0.94 on the false ones, at most 0.08 with a blunt trailing edge. With a sharp trailing edge, values from 0.05 to 0.23 occur in free air and 0.39 in ground effect. Some of these solutions also have a lower $C_l$ (NACA 4412, 160 panels, 8 deg: index 0.11, $C_l$ about 5 % below the 240-panel value). The limit does not flag them. A blunt trailing edge or another panel count can avoid the false branch. The indices were measured on 2026-11-04.
 
 Restart of a flagged angle: the false branch is a true discrete solution (a smoothing of the wake variables followed by Newton iterations returns to it), and it comes from the start path: the direct cold start, or a warm start from a false solution. So the solver solves a flagged angle again: (1) from the quasi-simultaneous first estimate with $\omega = 1$, at once (`finish_angle`); (2) if the angle is still flagged after the whole sweep, by a warm start (with the halved steps) from the converged, unflagged solution at the next angle of the same sweep in the direction of 0 deg: the nearest lower angle for an angle of 0 deg or more, the nearest higher angle for a negative angle, as in the warm starts of the sweep (`restart_false_branches`; angles in the order of the sweep, upwards from the first angle of 0 deg or more, then downwards from the first negative angle, so a replaced angle can start the next one; no restart when the flagged solution came from a warm start from that same angle). A restart replaces the flagged solution only when it converges without the sawtooth; the reason names the restart ("false-branch restart: ..."). When no restart removes the sawtooth, the flagged solution, its note and the warning stay, and the reason names the outcome of the restarts. Measured on single-angle solves of the sharp NACA 0012 (160 to 320 panels, 0.5 to 4 deg, Re 5e5 to 3e6), with the three plain quasi-simultaneous sweeps of the first estimate: the restart (1) removed 5 to 6 of about 20 false cases, the warm start from an unflagged angle 1 or 2 deg lower 13, both together about 2/3. A restart costs one to three solves, only for flagged angles; its work counts in the work counters of the angle, and the restart (2) has the work budget of one angle. The restart counts were measured on 2026-11-10.
+
+## Branch ambiguity at a closed sharp trailing edge
+
+A solve at one angle and a sweep to that angle can converge to
+different solutions on the same mesh. An independent review measured
+this effect on a closed NACA 4412 section in free air at Re 1 000 000.
+The review used `airfoil("4412", n_points=161, closed_te=True)`
+and redistributed the nodes with `repanel(n_panels=160)`.
+
+At 8 deg, the single-angle solve gave $C_l = 1.238290$.
+A sweep from 0 to 8 deg in steps of 2 deg gave $C_l = 1.146169$
+at the same angle. The surface and wake coordinates were identical.
+The difference in lift coefficient was $|\Delta C_l| = 0.092121$,
+even at a Newton tolerance of `1e-9`. Both solutions passed the wake
+source check and the near-wake sawtooth check. These checks cannot
+select a unique branch.
+
+Each result should show the actual mesh that the solver used to
+compute the loads. Set `return_solve_mesh=True` in both calls to
+`solve_viscous`. Compare the returned `coordinates` at the target
+angle. By default, the solver omits the midpoint that an edge retry
+adds. The default coordinates can thus hide a change of mesh.
+If the two starts give different loads on the same mesh, check the
+wake mass defect and the loads on a finer mesh.
 
 ## Transition near the leading edge
 
