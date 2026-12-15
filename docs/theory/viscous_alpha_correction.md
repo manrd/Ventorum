@@ -13,7 +13,7 @@ chord, the vortex lattice can also match the quarter-chord moment of
 the equivalent 2D section. The finite wing keeps the moment of its
 vortex forces. Both models keep the same system matrix.
 
-To keep the original forces and change only the section couple, use
+To keep the default one-variable forces and change only the section couple, use
 `decambering="fixed_lift"` with `model="panel3d"`, `"vlm"` or `"llt"`.
 This option uses the polar moment at the lift that the strip carries.
 The panel option `"moment_only"` uses the inviscid section angle instead.
@@ -394,23 +394,23 @@ estimates for other configurations.
 ## Section moment at fixed strip lift
 
 Use this option to study the effect of a section moment change on a
-given wing load. The lift equation of Gallay and Laurendeau (2015,
-Eqs. 19 to 21) changes the circulation to match the polar. The two
-angles of Mukherjee and Gopalarathnam (2006) can also change the
-chordwise loading. Neither operation is necessary for a pure couple.
-A lifting line has no chordwise loading to change.
+given wing load. First solve the default one-variable coupling. Use
+the same polar inputs, symmetry choice, Newton settings and sweep
+order. Different polar entries on the two halves require the full
+system in both modes. The force solution includes profile drag.
+The moment read leaves wing and strip lift unchanged, bit for bit
+on the same backend and at the same precision.
 
 [J. C. Sivells and R. H. Neely (1947), NACA Report 865, Eqs. 18 and
 19](https://ntrs.nasa.gov/api/citations/19930091938/downloads/19930091938.pdf#page=11)
 read the quarter-chord moment at the local lift coefficient after
 they solve for the span load. Their procedure separates this couple
-from the moment of the forces. Ventorum uses that read with the
-**inviscid** span load. It does not run their nonlinear lifting-line
-iteration. [S. Düssler and R. Palacios (2024), Eqs. 12 to
-15](https://doi.org/10.2514/1.J063174) also separate the section
-couple and allow the lift correction to be omitted.
+from the moment of the forces. Ventorum uses that read after the
+one-variable angle correction of Gallay and Laurendeau (2015,
+Eqs. 19 to 21). It does not run the nonlinear lifting-line iteration
+of Sivells and Neely.
 
-For each strip, let $C_l^*$ be the original pressure lift coefficient
+For each strip, let $C_l^*$ be the solved pressure lift coefficient
 of the panel method or the circulation lift coefficient of the lattice.
 Use the same polar lift definition as in the lift residual. Find the
 polar angle $\alpha_p$ [rad] and form the increment
@@ -429,17 +429,21 @@ The fixed-lift read and the subtraction together are a Ventorum choice.
 - **Panel method.** Invert the inviscid lift of the same cut and
   mesh at $C_l^*$. Evaluate its pressure moment at the resulting
   $\alpha_e$ [rad]. The 3D pressure moment stays in the result.
+  The cut uses Morino closure even with pressure Kutta on the wing.
+  The difference between closures can affect the actual strip
+  moment on a finite chordwise mesh, even at large aspect ratio.
 - **Vortex lattice.** Use the discrete 2D moment at $C_l^*$ with
   both correction angles zero. Include the static airfoil couple
-  that the load calculation applied. With a resolved mean line this
+  of the geometry. With a resolved mean line this
   separate couple is zero. The section calculation includes the flap.
 - **Lanchester–Prandtl lifting-line theory.** Use the static airfoil
   couple. For either lattice, keep the pitch damping of a single
   chordwise row.
 
-Add $\Delta C_m$ to `Cm_section`. On a lattice this field holds the
-separate couple. The moment of the vortex forces is in the wing
-totals. The change in body moment [N m] is
+Add $\Delta C_m$ to the pressure moment or the original static
+airfoil couple in `Cm_section`. This replaces the one-variable
+polar moment read. The wing totals include the moment of the vortex
+forces. The change relative to the uncorrected couple [N m] is
 
 $$
 \Delta\mathbf M=\sum_j q_j S_j c_j \Delta C_{m,j}\,\mathbf e_j .
@@ -449,9 +453,8 @@ Here $q_j$ [Pa] is the local onset dynamic pressure, $S_j$ [m$^2$]
 is the strip area and $c_j$ [m] is the reporting chord. The panel
 method uses the local span axis. The lattice uses its original
 section-couple axis, the direction of the bound segment projected
-normal to the local onset. All force arms, the wake and the induced
-drag stay fixed. The option adds no profile drag. A profile force
-already supplied by the lattice airfoil stays in the result.
+normal to the local onset. All force arms, the wake, the induced
+drag and the profile drag stay fixed.
 
 **Limit of the check.** In 2D the reference plus the increment gives
 the polar moment at the same lift. If the polar and the inviscid
@@ -462,17 +465,27 @@ between the wing and the 2D moment remains. A fixed lift can retain
 an error in the original lift. The correction does not predict
 separation or establish better agreement with experiment.
 
-Use attached flow. The solver inverts the rising part of the original
-polar interpolant at the inviscid angle. At an angle outside the table
-it tests the nearest end interval. It does not extrapolate lift or
-cross a stall. Check `details["alpha_polar"]` [rad] for the lookup angle
-(NaN if the inverse is unavailable). `alpha_eff` [rad] keeps the
-inviscid section angle. `delta` [rad] is zero. `cm_section_inviscid`
-and `delta_cm` give the reference and increment. Missing moment data,
-a polar gap at the read, an unavailable lift or a failed panel
-reference leave the original moment in place. A measured zero is
-valid. Check `moment_applied` and `strip_flags` before using the result.
-The convergence flag and trust score refer to the inviscid solution.
+Use attached flow. The solver checks the rising interval that contains
+the one-variable polar angle. If a table has a flat or falling interval,
+the rising branch must contain the only rising zero-lift crossing.
+The inverse stops at the first stall on each side. It checks the lift
+with the selected polar method, including custom pressure and
+circulation methods. The one-variable solve extends live tables.
+The moment read uses only the resulting knots. It does not request a
+second extension or extrapolate. The coverage masks describe the
+force solve. The moment check also tests gaps at the inverse angle.
+
+Check `details["alpha_polar"]` [rad] for the lookup angle
+(NaN if the inverse is unavailable). The one-variable values of
+`alpha_eff` and `delta` [rad] stay in the result. The equivalent
+section angle is their difference. The section relation has no
+compressibility correction at nonzero Mach. The fields
+`cm_section_inviscid` and `delta_cm` give the reference and increment.
+Missing or nonfinite moment data, a held end value, a gap, an
+unavailable lift or a failed panel reference prevent the correction.
+A measured zero is valid. Check `moment_applied` and `strip_flags`
+before using the result. The convergence flag and trust score refer
+to the force solve.
 See `tests/test_viscous_fixed_lift.py` for section and refinement checks.
 
 ## Factorizations and sweeps
@@ -1048,10 +1061,9 @@ With [GPU execution](../user/how_to_gpu.md#viscous-coupling-v1), the
 device assembles the influence matrix and solves the onset and strip
 right-hand sides. The strip Newton iteration, section polar reads and
 polar extension stay on the CPU. A new polar read uses the same wing
-response. The moment-only and fixed-lift options use the native
-inviscid solve and apply the section couple on the CPU. At fixed
-lift the lattice solves each condition with its own inviscid
-dispatch. No strip response matrix is necessary.
+response. Fixed lift uses the one-variable strip response and
+applies the section couple on the CPU. The moment-only panel
+option uses the inviscid solve without a strip response matrix.
 
 The GPU uses the selected precision for LU factorization. In float32,
 the solver forms the residual $r=b-Ax$ in float64, solves for a correction
@@ -1075,7 +1087,7 @@ floors are design constants and regression bounds:
 | --- | --- |
 | Vortex lattice and linear lifting line with strip responses | $10^{-12}$ |
 | 3D panel coupling (strip and wake columns) | $10^{-8}$ |
-| 3D panel, `"moment_only"` or `"fixed_lift"` | $10^{-4}$ |
+| 3D panel, `"moment_only"` | $10^{-4}$ |
 
 The floors leave a wide margin over the refined residuals that the GPU
 tests measure. Without refinement, the float32 residual is above the
@@ -1086,7 +1098,7 @@ floors of the lattice and of the panel coupling. The tests
 `tests/test_viscous_gpu.py` assert that each float32 solve reaches the
 floor of its method.
 
-Both options that keep the pressure forces check the unit solutions of the inviscid panel
+The moment-only option checks the unit solutions of the inviscid panel
 solver. That solver rounds the refined solution to float32, so the option
 keeps the float32 residual limit of the inviscid panel solve. A residual
 above the floor shows that refinement did not converge, for example

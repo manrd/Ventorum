@@ -16,7 +16,7 @@ inviscid effective angle (Düssler and Palacios 2024). It keeps the
 pressure forces and adds only the change in the section couple.
 All three models can instead read the section moment at fixed strip
 lift (Sivells and Neely 1947). Only the equivalent 2D couple changes.
-The wing keeps its inviscid forces and its finite-span moment increment.
+The wing keeps the one-variable forces and its finite-span moment increment.
 For a vortex lattice with at least two panels along the chord,
 two-variable decambering also matches the quarter-chord moment
 of the equivalent section (Mukherjee and Gopalarathnam 2006, with
@@ -2243,6 +2243,7 @@ def _solve_condition(
     in_ground: bool = False,
     previous: SolverResult | None = None,
     neighbour: SolverResult | None = None,
+    fixed_lift: bool = False,
 ) -> SolverResult:
     """Solve one condition with the alpha-correction coupling."""
     t0 = time.perf_counter()
@@ -2316,8 +2317,10 @@ def _solve_condition(
         base, D = _two_mode_response(lattice, umap.unknown_panels, strips, gamma0, G, scale, cl0, D)
 
     polars, uses_height, h_over_c = resolver.resolve(
-        lattice, strips, condition, ground, speed=speed, require_cm=two_variable,
+        lattice, strips, condition, ground, speed=speed, require_cm=two_variable, preserve_missing_cm=fixed_lift,
     )
+    if fixed_lift:
+        _exclude_invalid_moments(polars)
     # Circulation with circulation: a polar with circulation lift is read
     # with it, in free air and in ground effect (see the module notes).
     use_circ = _uses_circulation_lift(polars)
@@ -2509,12 +2512,13 @@ def _solve_condition(
         lattice, airfoils=list(lattice.airfoils),
         geom_cache={k: lattice.geom_cache[k] for k in keep if k in lattice.geom_cache}, kernel_cache=None,
     )
-    if two_variable:
-        # The bound vortices now carry the whole section moment.
+    if two_variable or fixed_lift:
+        # Omit the polar couple from the load integration. Two modes
+        # carry it on the vortices. Fixed lift adds it after the solve.
         loads_lattice.geometric_camber = np.ones(lattice.n_strips, dtype=bool)
     for i, s in enumerate(strips):
         polar = polars[i]
-        if not two_variable and model == "vlm" and lattice.n_chord > 1:
+        if not two_variable and not fixed_lift and model == "vlm" and lattice.n_chord > 1:
             flap_deg, hinge = _strip_control(lattice, aircraft, int(s))
             if flap_deg != 0.0 and hinge is not None:
                 # Glauert (1927): add only the polar moment departure from
@@ -2531,6 +2535,10 @@ def _solve_condition(
     left = np.flatnonzero(~lattice.strip_is_right) if umap.symmetric else np.empty(0, dtype=int)
     for s in left:
         loads_lattice.airfoils[s] = loads_lattice.airfoils[lattice.strip_mirror[s]]
+    # Keep the geometry flags in the reported lattice. The mask above
+    # applies only while the load kernel integrates the forces.
+    reported_lattice = (dataclasses.replace(loads_lattice, geometric_camber=lattice.geometric_camber)
+                        if fixed_lift else loads_lattice)
 
     def full(values: np.ndarray, dtype=float) -> np.ndarray:
         out = np.empty(lattice.n_strips, dtype=dtype)
@@ -2704,7 +2712,7 @@ def _solve_condition(
         )
         res.details = {
             "dispatch": dict(dispatch),
-            "lattice": loads_lattice,
+            "lattice": reported_lattice,
             "loads": loads,
             "ground": ground,
             "h_min": h_min,
@@ -2760,6 +2768,8 @@ def _solve_condition(
                 cm_expected=full(sol["cm_expected"]),
                 cm_flap_offset=full(cm_offset), cm_viscous=full(sol["cm_target"]),
             )
+        if fixed_lift:
+            _lattice_fixed_lift(res, model, aircraft, lattice, full(uses_height, bool), polars, strips, resolver, full)
         return res
 
     result = make_result(primary, primary_loads, True)
@@ -2773,7 +2783,7 @@ def _solve_condition(
     for msg in notes:
         if msg in mesh:
             continue  # Issued by build_lattice or by the lattice cache.
-        if warned is not None and msg in _ONCE_PER_CALL_NOTES:
+        if warned is not None and (msg in _ONCE_PER_CALL_NOTES or (fixed_lift and msg == _SECTION_COMPRESSIBILITY_NOTE)):
             if msg in warned:
                 continue
             warned.add(msg)
@@ -2785,43 +2795,85 @@ def _solve_condition(
 # Public API
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def _invalid_moment_data(polar):
+    """Return True for nonfinite section moment coefficients [-]."""
+    data = polar.Cm0 if isinstance(polar, LinearAirfoil) else polar.Cm_data
+    return data is not None and not np.isfinite(data).all()
+
+
+def _exclude_invalid_moments(polars):
+    """Keep a nonfinite moment column out of the shared lift and drag interpolator.
+
+    The resolver retains the original components for the strip flags.
+    """
+    for i, polar in enumerate(polars):
+        if _invalid_moment_data(polar):
+            if isinstance(polar, LinearAirfoil):
+                polars[i] = dataclasses.replace(polar, Cm0=0.0)
+            else:
+                polars[i] = dataclasses.replace(polar, Cm_data=None)
+
+
 def _fixed_lift_angles(polars, cl, alpha, circulation):
     """Find the attached polar angles [rad] at prescribed lift coefficients [-].
 
     Sivells and Neely (1947, NACA Report 865, Eqs. 18 and 19) read
-    the section moment at the given lift. Invert the original PCHIP
-    on the rising branch that contains the inviscid angle [rad].
-    Do not extrapolate or cross a stall to find another branch.
+    the section moment at the given lift. Stay on the rising branch
+    through zero lift. Check the actual lift law at the inverse.
     """
-    angles = np.full_like(alpha, np.nan)
+    angles = np.full_like(alpha, np.nan, dtype=float)
     outside = np.zeros(len(alpha), dtype=bool)
     for i, (polar, target, a, circ) in enumerate(zip(polars, cl, alpha, circulation)):
+        lift = polar.Cl_circulation if circ else polar.Cl
         if isinstance(polar, LinearAirfoil):
-            if polar.a0 > 0:
-                angles[i] = polar.alpha_L0 + target / polar.a0
-            continue
-        curve = polar._pchip()["Clc" if circ else "Cl"]
-        x = curve.x
-        y = curve(x)
-        # PCHIP preserves monotonicity between knots. A horizontal
-        # interval or a falling interval separates two rising branches.
-        k = np.clip(np.searchsorted(x, a, side="right") - 1, 0, len(x) - 2)
-        if y[k + 1] <= y[k]:
-            continue
-        breaks = np.flatnonzero(np.diff(y) <= 0)
-        split = np.searchsorted(breaks, k)
-        lo = breaks[split - 1] + 1 if split else 0
-        hi = breaks[split] if split < len(breaks) else len(x) - 1
-        if target < y[lo] or target > y[hi]:
-            outside[i] = (target < y[lo] and lo == 0) or (target > y[hi] and hi == len(x) - 1)
-            continue
-        j = np.searchsorted(y[lo:hi + 1], target) + lo
-        # Use an exact knot as is. A small rounding error can put it
-        # inside a neighbouring gap.
-        angle = x[j] if target == y[j] else brentq(
-            lambda t, f=curve, value=target: f(t) - value, x[j - 1], x[j], xtol=1e-15,
-        )
-        if curve(angle, nu=1) > 0:
+            slope = polar.a0
+            zero = polar.alpha_L0
+            if type(polar) is not LinearAirfoil:
+                # Recover the line from the public law. A subclass can
+                # change both the intercept and the slope.
+                value = float(lift(zero))
+                step = a - zero if a != zero else 1.0
+                slope = (float(lift(zero + step)) - value) / step
+                if slope > 0:
+                    zero -= value / slope
+            if not np.isfinite(slope) or slope <= 0:
+                continue
+            angle = zero + target / slope
+        else:
+            x = polar.tables()[0]
+            if _same_interpolation(polar):
+                curve = polar._pchip()["Clc" if circ else "Cl"]
+                y = curve(x)
+            else:
+                curve = lift
+                y = np.array([float(lift(t)) for t in x])
+            # A flat or falling interval separates rising branches.
+            # Reject a later rise even if it contains the solved angle.
+            k = np.clip(np.searchsorted(x, a, side="right") - 1, 0, len(x) - 2)
+            if not np.isfinite(y).all() or y[k + 1] <= y[k]:
+                continue
+            breaks = np.flatnonzero(np.diff(y) <= 0)
+            split = np.searchsorted(breaks, k)
+            lo = breaks[split - 1] + 1 if split else 0
+            hi = breaks[split] if split < len(breaks) else len(x) - 1
+            if breaks.size:
+                # Include an exact zero only once. Separate rising
+                # zero crossings do not identify a unique attached branch.
+                zeros = np.flatnonzero((y[:-1] <= 0) & (y[1:] > 0))
+                if len(zeros) != 1 or not lo <= zeros[0] < hi:
+                    continue
+            if target < y[lo] or target > y[hi]:
+                outside[i] = (target < y[lo] and lo == 0) or (target > y[hi] and hi == len(x) - 1)
+                continue
+            j = np.searchsorted(y[lo:hi + 1], target) + lo
+            # Keep exact knots out of adjacent gaps.
+            angle = x[j] if target == y[j] else brentq(
+                lambda t, f=curve, value=target: f(t) - value, x[j - 1], x[j], xtol=1e-15,
+            )
+            slope = polar.Cl_circulation_slope(angle) if circ else polar.Cl_slope(angle)
+            if not np.isfinite(slope) or slope <= 0:
+                continue
+        if np.isfinite(angle) and np.isclose(lift(angle), target, atol=1e-14, rtol=1e-12):
             angles[i] = angle
     return angles, ~np.isfinite(angles) & ~outside, outside
 
@@ -2836,98 +2888,99 @@ def _apply_couple(result, aircraft, area, chord, axes, q_ratio, delta_cm):
     result.totals.Cl -= couple[0] / (aircraft.S_ref * aircraft.b_ref)
     result.totals.Cm += couple[1] / (aircraft.S_ref * aircraft.c_ref)
     result.totals.Cn -= couple[2] / (aircraft.S_ref * aircraft.b_ref)
+    if "loads" in result.details:
+        condition = result.condition
+        result.details["loads"].extras["moment_total_geometry_axes"] += 0.5 * condition.rho * condition.V_inf**2 * couple
 
 
-_FIXED_LIFT_NOTE = (
-    "Section moment at fixed lift. The forces and convergence data refer to the inviscid solve. "
-    "The trust score does not assess the polar moment. The correction adds no profile drag."
-)
+def _fixed_lift_read(polars, components, cl, alpha, circ, inv, stalled, outside, gap, *,
+                     curve_outside=None, reverse=False):
+    """Read the polar couple at the solved strip lift (Sivells and Neely 1947).
+
+    The input angle [rad] and coverage masks describe the force
+    solution. Check both that read and the inverse angle [rad].
+    A held end value can otherwise appear to be an exact knot.
+    """
+    angles, post, held = _fixed_lift_angles(polars, cl, alpha, circ)
+    gaps = np.array([any(getattr(p, "has_gaps", False) and p.in_gap(a) for p in parts)
+                     for parts, a in zip(components, angles)])
+    flags = _moment_flags(polars, stalled | post, outside | held, gap | gaps)
+    invalid = [any(_invalid_moment_data(p) for p in parts) for parts in components]
+    flags = np.where(invalid, "nonfinite Cm", flags)
+    if curve_outside is not None:
+        flags = np.where(curve_outside, "outside attached section curve", flags)
+    if reverse:
+        flags[:] = "reverse flow at trailing edge"
+    change = np.zeros_like(inv)
+    for i in np.flatnonzero(flags == FLAG_ATTACHED):
+        cm = float(section_cm(polars[i], angles[i]))
+        if not np.isfinite(inv[i]):
+            flags[i] = "nonfinite reference Cm"
+        elif not np.isfinite(cm):
+            flags[i] = "nonfinite Cm"
+        else:
+            change[i] = cm - inv[i]
+    return angles, flags, change
 
 
-def _lattice_fixed_lift(solver, model, aircraft, condition, settings, resolver):
-    """Correct the quarter-chord couple at the original circulation lift [-].
+def _record_fixed_lift(result, angles, flags, change):
+    """Report the section moment read separately from convergence of the forces."""
+    applied = flags == FLAG_ATTACHED
+    result.details.update(decambering="fixed_lift", alpha_polar=angles, delta_cm=change,
+                          moment_applied=applied, strip_flags=list(flags))
+    result.totals.trust.warnings.append(
+        "Section moment at fixed lift. The forces and convergence data refer to the one-variable solve. "
+        "The trust score does not assess the polar moment."
+    )
+    if not np.all(applied):
+        reasons = ", ".join(np.unique(flags[~applied]))
+        note = f"Kept the original moment on {np.count_nonzero(~applied)} of {len(flags)} strips ({reasons})."
+        result.details["notes"].append(note)
+        result.totals.trust.warnings.append(note)
+        if "panel_result" not in result.details:
+            warnings.warn(note, RuntimeWarning, stacklevel=4)
+
+
+def _lattice_fixed_lift(result, model, aircraft, lattice, height, polars, strips, resolver, full):
+    """Correct the quarter-chord couple at the one-variable circulation lift [-].
 
     Use the strip read of Sivells and Neely (1947, Eqs. 18 and 19).
     Retain the finite-wing contribution as in Stadlberger (2016,
-    Sec. 3.5.2). Subtract the equivalent discrete section moment and
-    the static airfoil couple that the load calculation already added.
+    Sec. 3.5.2). The load integration already includes pitch damping
+    and the profile drag arm. Add the static couple only once.
     """
-    if settings.use_symmetry and isinstance(resolver.polars, dict):
-        mesh = solver.build(aircraft, settings, condition, None, aircraft.moment_reference())
-        if resolver.mirror_differs(mesh):
-            settings = dataclasses.replace(settings, use_symmetry=False)
-    result = solver.solve(aircraft, condition, settings)
     d = result.details
-    lattice = d["lattice"]
-    strips = np.arange(lattice.n_strips)
+    condition = result.condition
     cl = np.concatenate([sw.Cl for sw in result.spanwise])
+    beta = prandtl_glauert_beta([condition])[0]
+    static = np.array([af.Cm0 / beta if isinstance(af, LinearAirfoil) else float(section_cm(af, a))
+                       for af, a in zip(lattice.airfoils, d["alpha_eff"] - d["delta"])])
+    if lattice.geometric_camber is not None:
+        static[lattice.geometric_camber] = 0.0
+    inv = static.copy()
+    if model == "vlm":
+        section = np.empty((len(cl), 3))
+        _vlm_section_lines(lattice, np.arange(len(cl)), d["ground"], height, section_moment=section)
+        inv += section[:, 0] + section[:, 1] * cl
+    angles, flags, change = _fixed_lift_read(
+        polars, resolver.last_components, cl[strips], d["alpha_eff"][strips],
+        d["strip_circulation_lift"][strips], inv[strips], d["post_stall_strips"][strips],
+        d["outside_table_strips"][strips], d["polar_gap_strips"][strips],
+    )
+    change = full(change)
+    couple = np.where(np.isfinite(static), static, 0.0) + change
+    for surf, sw in zip(lattice.surfaces, result.spanwise):
+        sw.Cm_section = sw.Cm_section + couple[surf.strips]
     onset = condition.V_inf * freestream_direction(condition.alpha, condition.beta)
     if has_rates(condition):
         onset = onset + rotation_velocity(condition, lattice.qc_mid, d["ref_point"])
     speed = np.linalg.norm(onset, axis=-1)
-    polars, height, heights = resolver.resolve(
-        lattice, strips, condition, d["ground"], speed=speed if has_rates(condition) else None,
-        preserve_missing_cm=True,
-    )
-    # Cm_section holds the pure couple only. Keep the pitch damping
-    # of a single row of vortices when replacing the static couple.
-    inv = np.concatenate([sw.Cm_section for sw in result.spanwise])
-    if has_rates(condition) and lattice.n_chord == 1:
-        beta = prandtl_glauert_beta([condition])[0]
-        base_angles = np.concatenate([sw.alpha_eff for sw in result.spanwise])
-        inv = np.array([af.Cm0 / beta if isinstance(af, LinearAirfoil) else af.Cm(a)
-                        for af, a in zip(lattice.airfoils, base_angles)])
-    if model == "vlm":
-        section = np.empty((len(cl), 3))
-        slope, zero, _ = _vlm_section_lines(lattice, strips, d["ground"], height, section_moment=section)
-        inv += section[:, 0] + section[:, 1] * cl
-    else:
-        slope, zero = lattice.a0, lattice.alpha_L0
-    alpha = zero + cl / slope
-    resolver.extend(polars, alpha, circulation=True)
-    circ = _uses_circulation_lift(polars)
-    angles, stalled, outside = _fixed_lift_angles(polars, cl, alpha, circ)
-    gap = resolver.gap_flags(angles)
-    flags = _moment_flags(polars, stalled, outside, gap)
-    applied = flags == FLAG_ATTACHED
-    change = np.zeros_like(cl)
-    for i in np.flatnonzero(applied):
-        change[i] = section_cm(polars[i], angles[i]) - inv[i]
-    for surf, sw in zip(lattice.surfaces, result.spanwise):
-        sw.Cm_section = sw.Cm_section + change[surf.strips]
-        geometric = sw.alpha_i + sw.alpha_eff
-        sw.alpha_eff = alpha[surf.strips]
-        sw.alpha_i = geometric - sw.alpha_eff
-    # Use the same axis and dynamic pressure as the original section
-    # couple in compute_loads. The drag arm already belongs to the wing.
     axes = np.cross(np.cross(onset, lattice.dl), onset)
     axes /= np.maximum(np.linalg.norm(axes, axis=1)[:, None], 1e-300)
     area = lattice.width * lattice.chord
-    _apply_couple(result, aircraft, area, lattice.chord, axes, (speed / condition.V_inf)**2, change)
-    result.solver_type = f"viscous_{model}"
-    d.update(
-        decambering="fixed_lift", delta=np.zeros_like(cl), alpha_eff=alpha, alpha_polar=angles,
-        lift_slope_section=slope, alpha0_section=zero, cl_inviscid=cl, strip_area=area,
-        strip_h_over_c=heights, strip_circulation_lift=circ, cm_section_inviscid=inv,
-        delta_cm=change, moment_applied=applied, strip_flags=list(flags),
-        outside_table_strips=outside, polar_gap_strips=gap, post_stall_strips=stalled,
-        post_stall=bool(np.any(stalled)), polar_extended=resolver.last_extended,
-        polar_coverage=strip_coverage(lattice.width, result.spanwise, outside, gap),
-    )
-    result.totals.trust.warnings.append(_FIXED_LIFT_NOTE)
-    notes = [resolver.fallback_note(lattice, strips), resolver.steep_note()]
-    if np.any(height & ~circ):
-        notes.append("A ground polar has no circulation lift. Its pressure lift can give a different "
-                     "angle for the moment read. The lattice lift stays fixed.")
-    if not np.all(applied):
-        reasons = ", ".join(np.unique(flags[~applied]))
-        notes.append(f"Kept the lattice moment on {np.count_nonzero(~applied)} of {len(cl)} strips ({reasons}).")
-    for note in notes:
-        if note:
-            d["notes"].append(note)
-            result.totals.trust.warnings.append(note)
-            warnings.warn(note, RuntimeWarning, stacklevel=3)
-    return result
+    _apply_couple(result, aircraft, area, lattice.chord, axes, (speed / condition.V_inf)**2, couple)
+    d.update(cl_inviscid=cl, strip_area=area, cm_section_inviscid=inv)
+    _record_fixed_lift(result, full(angles), full(flags, object), change)
 
 
 def _moment_flags(polars, stalled, outside, gap):
@@ -3015,11 +3068,11 @@ def solve_viscous(
         is shown yet. A polar moment of zero counts as measured data, so
         ``Cm0 = 0`` (the ``LinearAirfoil`` default) removes the inviscid
         2D moment of a cambered section.
-        With ``"fixed_lift"``, all three models keep their inviscid
-        forces. Read the quarter-chord moment at the original strip
-        lift (Sivells and Neely 1947). Replace only the equivalent
-        static 2D couple. Use attached flow. The correction adds no
-        profile drag and does not use the Newton settings.
+        With ``"fixed_lift"``, all three models keep the forces of the
+        default one-variable coupling, including profile drag. Read
+        the quarter-chord moment at the solved strip lift (Sivells
+        and Neely 1947). Replace only the equivalent static 2D
+        couple. Use attached flow. The Newton settings apply.
     max_iter : int
         Largest number of primary Newton iterations per condition in V1.
         Each of the two lifting-line restart methods has the same separate
@@ -3083,7 +3136,7 @@ def solve_viscous(
         For ``"fixed_lift"``, the same mask and increments apply.
         ``alpha_polar`` [rad] gives the polar angle at fixed lift
         (NaN if the inversion failed). ``alpha_eff`` [rad] gives the
-        inviscid section angle. ``cm_section_inviscid`` [-] gives the
+        one-variable polar angle. ``cm_section_inviscid`` [-] gives the
         equivalent static moment before the correction.
 
     Notes
@@ -3209,9 +3262,6 @@ def solve_viscous(
 
     solver = make_solver("vlm" if model_str == "vlm" else "linear")
     resolver = _StripPolars(polars, aircraft_obj)
-    if decambering == "fixed_lift":
-        corrected = [_lattice_fixed_lift(solver, model_str, aircraft_obj, c, settings, resolver) for c in cond_list]
-        return corrected if is_seq else corrected[0]
     fact = _Factorization()
     in_ground = any(c.h is not None for c in cond_list)
     warned: set[str] = set()
@@ -3232,7 +3282,7 @@ def solve_viscous(
                 solver, model_str, aircraft_obj, cond_list[i], settings, resolver, fact, rp,
                 main_surface, delta, int(max_iter), float(tol), float(relaxation), warned,
                 decambering == "two_variable", len(cond_list), in_ground,
-                previous, neighbour,
+                previous, neighbour, decambering == "fixed_lift",
             )
             results[i] = res
             neighbour = res
@@ -3366,7 +3416,7 @@ class _PanelCoupling:
 
     def __init__(self, polars, max_iter, tol, relaxation, *, moment_only=False, fixed_lift=False):
         self.polars = polars
-        self.moment_only = moment_only or fixed_lift
+        self.moment_only = moment_only
         self.fixed_lift = fixed_lift
         self.max_iter = max_iter
         self.tol = tol
@@ -3669,6 +3719,8 @@ class _PanelCoupling:
         polars, uses_height, h_over_c = self.resolver.resolve(
             self.lattice, self.strips, condition, ground, speed=strip_speed, preserve_missing_cm=True,
         )
+        if self.fixed_lift:
+            _exclude_invalid_moments(polars)
         fallback = [note for note in (self.resolver.fallback_note(self.lattice, self.strips),
                                       self.resolver.steep_note()) if note is not None]
         slope, zero, moment, curves = self._section_curves(ground, uses_height)
@@ -3843,6 +3895,9 @@ class _PanelCoupling:
                             branches.append(other)
         self.states[id(condition)] = (primary, branches, polars, offset, h_over_c, branch_runs, fallback)
         for state in [primary, *branches]:
+            if self.fixed_lift:
+                # A sweep can resolve another set of polars before finish_result.
+                state["components"] = self.resolver.last_components
             state["gap_note"] = self.resolver.gap_note(state["alpha_v"])
             state["gap"] = self.resolver.gap_flags(state["alpha_v"])
             state["extended"] = extended
@@ -3851,7 +3906,7 @@ class _PanelCoupling:
         return primary["panel"]
 
     def _finish_moment_only(self, result, solver, aircraft):
-        """Add the section couple at the inviscid angle [rad] or lift [-].
+        """Add the section couple at the inviscid angle [rad].
 
         Adapt Düssler and Palacios (2024, Eqs. 11, 12 and 15) to a
         thick wing. Invert the same-mesh lift curve in place of the
@@ -3859,8 +3914,7 @@ class _PanelCoupling:
         Here, subtract the 2D inviscid moment already in the pressure
         loads, as in the one-variable panel correction. This
         subtraction is a Ventorum step. No improvement against
-        reference data is shown yet. At fixed lift use the polar
-        read of Sivells and Neely (1947, Eqs. 18 and 19).
+        reference data is shown yet.
         """
         from ventorum.solvers.panel3d import _ground_of, _section_moment
 
@@ -3884,18 +3938,11 @@ class _PanelCoupling:
             alpha[i], _, outside_curve[i] = curve.invert(cl[self.strips[i]], alpha[i], slope[i])
 
         self.resolver.extend(polars, alpha)
-        if self.fixed_lift:
-            angles, stalled, outside = _fixed_lift_angles(
-                polars, cl[self.strips], alpha, np.zeros_like(alpha, dtype=bool),
-            )
-            result.details["alpha_polar"] = self.full(angles)
-            gap = self.resolver.gap_flags(angles)
-        else:
-            angles = alpha
-            gap = self.resolver.gap_flags(alpha)
-            m = np.array([float(section_cl_slope(p, a)) if not g else np.nan
-                          for p, a, g in zip(polars, alpha, gap)])
-            stalled, outside = _strip_stall_state(polars, alpha, m)
+        angles = alpha
+        gap = self.resolver.gap_flags(alpha)
+        m = np.array([float(section_cl_slope(p, a)) if not g else np.nan
+                      for p, a, g in zip(polars, alpha, gap)])
+        stalled, outside = _strip_stall_state(polars, alpha, m)
         flags = _moment_flags(polars, stalled, outside, gap)
         flags = np.where(outside_curve, "outside attached section curve", flags)
         if result.details["panel_result"].reverse_flow_strips:
@@ -3925,7 +3972,7 @@ class _PanelCoupling:
         gaps = self.full(gap) & ~held
         result.solver_type = "viscous_panel3d"
         result.details.update(
-            decambering="fixed_lift" if self.fixed_lift else "moment_only",
+            decambering="moment_only",
             delta=np.zeros_like(cl), alpha_eff=effective,
             lift_slope_section=self.full(slope), alpha0_section=self.full(zero),
             cl_inviscid=cl, strip_area=area, strip_h_over_c=self.full(heights),
@@ -3938,7 +3985,6 @@ class _PanelCoupling:
         )
         # Retain the inviscid trust assessment for the unchanged forces.
         result.totals.trust.warnings.append(
-            _FIXED_LIFT_NOTE if self.fixed_lift else
             "Moment-only correction. The pressure loads are inviscid. "
             "The trust score does not assess the polar moment. Profile drag is absent."
         )
@@ -3961,6 +4007,8 @@ class _PanelCoupling:
             # A refused pressure solve has no strip solution.
             result.details.update(polar_coverage=None, outside_table_strips=None, polar_gap_strips=None,
                                   polar_extended=None)
+            if self.fixed_lift:
+                result.details.update(decambering="fixed_lift", moment_applied=None, alpha_polar=None, delta_cm=None)
             return
         if self.moment_only:
             self._finish_moment_only(result, solver, aircraft)
@@ -3985,13 +4033,23 @@ class _PanelCoupling:
             alpha_e = state["alpha_e"]
             co, si = np.cos(alpha_e), np.sin(alpha_e)
             cm_inv = np.sum(state["section_moment"] * np.column_stack([np.ones_like(co), co**2, co * si, si**2]), axis=1)
-            # Without a measured moment, keep the full pressure moment.
-            cm_visc = np.array([
-                inv if isinstance(p, TabulatedAirfoil) and p.Cm_data is None else float(section_cm(p, a))
-                for p, a, inv in zip(polars, state["alpha_v"], cm_inv)
-            ])
+            stall_post, stall_outside = _strip_stall_state(polars, state["alpha_v"], state["m"])
+            if self.fixed_lift:
+                cl = np.concatenate([sw.Cl for sw in res.spanwise])
+                angles, flags, increment = _fixed_lift_read(
+                    polars, state["components"], cl[self.strips], state["alpha_v"], np.zeros_like(stall_post),
+                    cm_inv, stall_post, stall_outside, state["gap"], curve_outside=state["curve_outside"],
+                    reverse=res.details["panel_result"].reverse_flow_strips,
+                )
+                delta_cm = self.full(increment)
+            else:
+                # Without a measured moment, keep the full pressure moment.
+                cm_visc = np.array([
+                    inv if isinstance(p, TabulatedAirfoil) and p.Cm_data is None else float(section_cm(p, a))
+                    for p, a, inv in zip(polars, state["alpha_v"], cm_inv)
+                ])
+                delta_cm = self.full(cm_visc - cm_inv)
             cd = np.array([float(section_cd(p, a)) for p, a in zip(polars, state["alpha_v"])])
-            delta_cm = self.full(cm_visc - cm_inv)
             pressure_cm = np.concatenate([sw.Cm_section.copy() for sw in res.spanwise])
             cd_full = self.full(cd)
             av = self.full(state["alpha_v"])
@@ -4034,7 +4092,6 @@ class _PanelCoupling:
             res.converged = state["converged"]
             res.iterations = state.get("primary_iterations", len(state["hist"]) - 1)
             res.residual_history = state["hist"].copy()
-            stall_post, stall_outside = _strip_stall_state(polars, state["alpha_v"], state["m"])
             held = self.full(stall_outside)
             gap = self.full(state["gap"]) & ~held
             coverage = strip_coverage(self.width, res.spanwise, held, gap)
@@ -4097,6 +4154,8 @@ class _PanelCoupling:
                 local_speed_max=_max_onset_speed(res.condition, solver),
                 CDp=res.totals.CDp, Cl=res.totals.Cl, Cm=res.totals.Cm, Cn=res.totals.Cn,
             )
+            if self.fixed_lift:
+                _record_fixed_lift(res, self.full(angles), self.full(flags), delta_cm)
             return res
 
         branch_results = []
@@ -4134,7 +4193,7 @@ def _solve_panel_viscous(aircraft, conditions, settings, polars, max_iter, tol, 
     if settings.panel_ground_solver == "krylov":
         raise ValueError("Viscous panel coupling needs one direct LU per configuration; Krylov is not supported.")
     # The moment-only option keeps the float32 limit of the inviscid panel solve.
-    floor = FLOAT32_RESIDUAL_WARNING if moment_only or fixed_lift else REFINEMENT_FLOOR_PANEL
+    floor = FLOAT32_RESIDUAL_WARNING if moment_only else REFINEMENT_FLOOR_PANEL
     single = isinstance(conditions, FlightCondition)
     conds = [conditions] if single else list(conditions)
     if not conds:

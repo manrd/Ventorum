@@ -6,10 +6,10 @@ import numpy as np
 import pytest
 
 from ventorum import gpu
+from ventorum.aero.polar_table import _SourcePolar
 from ventorum.core.datatypes import (
     Aircraft, FlightCondition, LiftingSurface, LinearAirfoil, SolverSettings, TabulatedAirfoil, WingSection,
 )
-from ventorum.solvers.factory import make_solver
 from ventorum.viscous.alpha_correction import _fixed_lift_angles, solve_viscous
 
 
@@ -40,20 +40,44 @@ def _fixed(model, args, polar):
     return solve_viscous(*args, polar, model=model, decambering="fixed_lift")
 
 
-def _base(model, args):
-    return make_solver("linear" if model == "llt" else model).solve(*args)
+def _base(model, args, polar):
+    return solve_viscous(*args, polar, model=model)
+
+
+def _same_bits(actual, expected):
+    actual, expected = np.asarray(actual), np.asarray(expected)
+    assert actual.shape == expected.shape and actual.dtype == expected.dtype
+    assert actual.tobytes() == expected.tobytes()
+
+
+def _same_lift(result, base):
+    """Check every surface, including the left tip of a full solve."""
+    assert result.symmetry_used == base.symmetry_used
+    _same_bits(result.totals.CL, base.totals.CL)
+    for sw, original in zip(result.spanwise, base.spanwise, strict=True):
+        _same_bits(sw.Cl, original.Cl)
 
 
 def _same_forces(result, base):
+    _same_lift(result, base)
     assert result.converged and base.converged
     for key in ("CL", "CY", "CDi", "CDi_nearfield", "CDp", "CD_total"):
         assert getattr(result.totals, key) == getattr(base.totals, key)
-    for key in ("gamma", "Cl", "local_lift", "Cd_i"):
-        np.testing.assert_array_equal(getattr(result.spanwise[0], key), getattr(base.spanwise[0], key))
+    for sw, original in zip(result.spanwise, base.spanwise, strict=True):
+        for key in ("gamma", "Cl", "local_lift", "Cd_i", "Cl_freestream", "Cd_profile"):
+            np.testing.assert_array_equal(getattr(sw, key), getattr(original, key))
+            if getattr(original, key) is not None:
+                _same_bits(getattr(sw, key), getattr(original, key))
     for key in ("gamma", "cp"):
         if key in base.details:
             np.testing.assert_array_equal(result.details[key], base.details[key])
-    np.testing.assert_array_equal(result.details["delta"], np.zeros_like(base.spanwise[0].Cl))
+    np.testing.assert_array_equal(result.details["delta"], base.details["delta"])
+    if "loads" in base.details:
+        _same_bits(result.details["loads"].strip_force, base.details["loads"].strip_force)
+        _same_bits(result.details["gamma"], base.details["gamma"])
+    else:
+        for key in ("cp", "mu", "sigma", "velocity", "mu_w"):
+            _same_bits(getattr(result.details["panel_result"], key), getattr(base.details["panel_result"], key))
 
 
 @pytest.mark.parametrize("model", MODELS)
@@ -61,7 +85,7 @@ def test_equivalent_section_matches_both_polar_coefficients(model):
     """Read the polar at the imposed lift, even when the section slopes differ."""
     args = _case(shape="2412" if model == "panel3d" else None, cm=-0.012)
     polar = _polar()
-    base = _base(model, args)
+    base = _base(model, args, polar)
     result = _fixed(model, args, polar)
     _same_forces(result, base)
     d = result.details
@@ -69,27 +93,33 @@ def test_equivalent_section_matches_both_polar_coefficients(model):
     np.testing.assert_array_equal(result.spanwise[0].alpha_eff, d["alpha_eff"])
     assert any("fixed lift" in note.lower() for note in result.totals.trust.warnings)
     angle = d["alpha_polar"]
-    assert np.max(abs(angle - d["alpha_eff"])) > 0.005
+    np.testing.assert_array_equal(d["alpha_eff"], base.details["alpha_eff"])
+    assert np.max(abs(angle - (d["alpha_eff"] - d["delta"]))) > 0.005
     lift = polar.Cl if model == "panel3d" else polar.Cl_circulation
     np.testing.assert_allclose(lift(angle), base.spanwise[0].Cl, atol=1e-14, rtol=1e-12)
     np.testing.assert_allclose(d["cm_section_inviscid"] + d["delta_cm"], polar.Cm(angle),
                                atol=1e-14, rtol=1e-12)
     if model == "panel3d":
+        np.testing.assert_array_equal(d["cm_section_inviscid"], base.details["cm_section_inviscid"])
         reference = solve_viscous(*args, polar, model=model, decambering="moment_only")
-        np.testing.assert_array_equal(d["cm_section_inviscid"], reference.details["cm_section_inviscid"])
         assert abs(result.totals.Cm - reference.totals.Cm) > 1e-3
     else:
         # A flat lattice carries the section airfoil couple once.
         np.testing.assert_allclose(d["cm_section_inviscid"], -0.012, atol=1e-14, rtol=0)
-    change = result.spanwise[0].Cm_section - base.spanwise[0].Cm_section
+    # Keep the same viscous forces. Use the original static couple for the subtraction.
+    original = _base(model, args, replace(polar, Cm_data=None if model == "panel3d" else -0.012))
+    _same_forces(result, original)
+    change = result.spanwise[0].Cm_section - original.spanwise[0].Cm_section
     np.testing.assert_allclose(change, d["delta_cm"], atol=1e-14, rtol=1e-12)
-    assert result.totals.Cm - base.totals.Cm == pytest.approx(np.mean(change), rel=1e-12, abs=1e-14)
+    assert result.totals.Cm - original.totals.Cm == pytest.approx(np.mean(change), rel=1e-12, abs=1e-14)
 
 
 @pytest.mark.parametrize("model", MODELS)
+@pytest.mark.slow
 def test_two_dimensional_limit(model):
     """The middle of a long straight wing approaches the isolated section."""
-    args = _case(half=100.0, n=20, shape="0012" if model == "panel3d" else None)
+    ac, cond, st = _case(half=100.0, n=20, shape="0012" if model == "panel3d" else None)
+    args = ac, replace(cond, alpha=np.radians(6.0)), st
     polar = _polar()
     result = _fixed(model, args, polar)
     sw = result.spanwise[0]
@@ -107,7 +137,9 @@ def test_two_dimensional_limit(model):
 def test_fixed_lift_mesh_convergence(model):
     """Refine the span. Check both wing coefficients and the integrated correction."""
     rows = []
-    for n in (12, 24, 48):
+    # Use equal refinement ratios. The coupled VLM pitch change first
+    # grows on coarser grids before it decreases.
+    for n in ((20, 40, 80) if model == "vlm" else (12, 24, 48)):
         args = _case(n=n, shape="0012" if model == "panel3d" else None)
         result = _fixed(model, args, _polar())
         assert result.converged and np.all(result.details["moment_applied"])
@@ -120,7 +152,6 @@ def test_fixed_lift_mesh_convergence(model):
 @pytest.mark.parametrize("model", MODELS)
 def test_zero_is_measured_and_missing_or_invalid_reads_leave_the_loads(model):
     args = _case(cm=-0.02, shape="2412" if model == "panel3d" else None)
-    base = _base(model, args)
     polar = replace(_polar(), Cl_circulation_data=None)
     polars = {
         "default": LinearAirfoil(a0=4.0, Cm0=0.0),
@@ -131,6 +162,8 @@ def test_zero_is_measured_and_missing_or_invalid_reads_leave_the_loads(model):
     }
     with pytest.warns(RuntimeWarning, match="missing Cm"):
         result = _fixed(model, args, polars)
+    base = _base(model, args, polars)
+    _same_lift(result, base)
     d = result.details
     assert not result.symmetry_used
     np.testing.assert_array_equal(d["moment_applied"], [False] * 4 + [True] * 8)
@@ -151,9 +184,11 @@ def test_local_dynamic_pressure_and_sweep_order(model):
     args = ac, cases, replace(settings, n_chord=12 if model == "panel3d" else 1)
     first = _fixed(model, args, LinearAirfoil(Cm0=0.0))
     second = _fixed(model, args, LinearAirfoil(Cm0=0.03))
-    for a, b, cond in zip(first, second, cases, strict=True):
+    bases = _base(model, args, LinearAirfoil(Cm0=0.03))
+    for a, b, cond, base in zip(first, second, cases, bases, strict=True):
         assert b.condition == cond
         _same_forces(b, a)
+        _same_forces(b, base)
         factor = np.cos(cond.alpha)**2 + (np.sin(cond.alpha) + cond.q * 0.25 / cond.V_inf)**2
         assert b.totals.Cm - a.totals.Cm == pytest.approx(0.03 * factor / ac.c_ref, rel=1e-12, abs=1e-14)
 
@@ -174,6 +209,248 @@ def test_fixed_lift_stays_on_the_attached_branch():
     np.testing.assert_allclose(polar.Cl(angles[~stalled]), cl[~stalled], rtol=1e-12, atol=1e-14)
 
 
+def test_later_rise_does_not_restore_attachment():
+    a = np.array([-0.2, 0., 0.035, 0.045, 0.12, 0.3])
+    polar = TabulatedAirfoil(alpha=a, Cl_data=np.array([-1., 0., 0.65, 0.2, 0.56, 0.60]),
+                            Cd_data=np.zeros_like(a), Cm_data=-0.02 + 0.2 * a)
+    angles, stalled, outside = _fixed_lift_angles(
+        [polar], np.array([0.4]), np.array([0.08]), np.array([False]),
+    )
+    assert stalled[0] and np.isnan(angles[0]) and not outside[0]
+
+
+def test_two_rising_zero_crossings_are_ambiguous():
+    a = np.array([-0.1, 0., 0.04, 0.08, 0.12])
+    polar = TabulatedAirfoil(alpha=a, Cl_data=np.array([-0.6, 0., 0.2, -0.1, 0.2]),
+                            Cd_data=a**2, Cm_data=-0.02)
+    angles, stalled, outside = _fixed_lift_angles(
+        [polar], np.array([0.05]), np.array([0.1]), np.array([False]),
+    )
+    assert stalled[0] and np.isnan(angles[0]) and not outside[0]
+
+
+def _asymmetric(model, args):
+    ac, cond, st = args
+    tilt = np.radians(16.)
+    ac = replace(ac, surfaces=[replace(ac.surfaces[0], dihedral=tilt)])
+    args = ac, cond, st
+    polars = {"default": _polar(), 0: LinearAirfoil(a0=3., Cm0=0.03, Cd0=0.01)}
+    base = _base(model, args, polars)
+    result = _fixed(model, args, polars)
+    assert not base.symmetry_used and base.spanwise[0].Cl[0] != base.spanwise[0].Cl[-1]
+    _same_forces(result, base)
+    d = result.details
+    assert d["moment_applied"].all()
+    cm = d["cm_section_inviscid"] + d["delta_cm"]
+    assert cm[0] == pytest.approx(0.03, abs=1e-14, rel=1e-12)
+    assert cm[-1] == pytest.approx(polars["default"].Cm(d["alpha_polar"][-1]), abs=1e-14, rel=1e-12)
+    # Change only the left tip couple. Its axis has a negative z component.
+    other = _fixed(model, args, {**polars, 0: replace(polars[0], Cm0=-0.03)})
+    _same_forces(other, base)
+    axis = np.array([0., np.cos(tilt), -np.sin(tilt)])
+    if model != "panel3d":
+        flow = np.array([np.cos(cond.alpha), 0., np.sin(cond.alpha)])
+        axis -= (axis @ flow) * flow
+        axis /= np.linalg.norm(axis)
+    moment = 0.06 * d["strip_area"][0] * axis
+    expected = moment / (ac.S_ref * np.array([-ac.b_ref, ac.c_ref, -ac.b_ref]))
+    actual = [getattr(result.totals, key) - getattr(other.totals, key) for key in ("Cl", "Cm", "Cn")]
+    np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-14)
+    if "loads" in d:
+        key = "moment_total_geometry_axes"
+        change = d["loads"].extras[key] - other.details["loads"].extras[key]
+        np.testing.assert_allclose(change, 0.5 * cond.rho * cond.V_inf**2 * moment, rtol=1e-12, atol=1e-14)
+
+
+@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize("auto", [True, False])
+def test_asymmetric_default_force_bytes(model, auto):
+    ac, cond, st = _case(n=4, shape="0012" if model == "panel3d" else None)
+    _asymmetric(model, (ac, cond, replace(st, use_symmetry=auto)))
+
+
+class _CustomTable(TabulatedAirfoil):
+    def Cl(self, alpha):
+        return super().Cl(alpha) / 2
+
+    def Cl_slope(self, alpha):
+        return super().Cl_slope(alpha) / 2
+
+    def Cl_circulation(self, alpha):
+        return 0.75 * super().Cl_circulation(alpha)
+
+    def Cl_circulation_slope(self, alpha):
+        return 0.75 * super().Cl_circulation_slope(alpha)
+
+
+class _CustomLine(LinearAirfoil):
+    def Cl(self, alpha):
+        return super().Cl(alpha) / 2
+
+    def Cm(self, alpha):
+        return -0.04 + 0.2 * np.asarray(alpha)
+
+
+@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize("kind", ["linear", "pressure", "circulation"])
+def test_inverse_uses_the_public_lift_law(model, kind):
+    args = _case(n=4, shape="0012" if model == "panel3d" else None)
+    a = np.linspace(-0.4, 0.4, 5)
+    polar = _CustomLine(a0=6.) if kind == "linear" else _CustomTable(
+        alpha=a, Cl_data=6 * a, Cl_circulation_data=5 * a if kind == "circulation" else None,
+        Cd_data=np.zeros_like(a), Cm_data=-0.04 + 0.2 * a,
+    )
+    result = _fixed(model, args, polar)
+    d = result.details
+    assert d["moment_applied"].all()
+    lift = polar.Cl_circulation if kind == "circulation" and model != "panel3d" else polar.Cl
+    np.testing.assert_allclose(lift(d["alpha_polar"]), result.spanwise[0].Cl, atol=1e-14, rtol=1e-12)
+    np.testing.assert_allclose(d["cm_section_inviscid"] + d["delta_cm"], polar.Cm(d["alpha_polar"]),
+                               atol=1e-14, rtol=1e-12)
+    _same_forces(result, _base(model, args, polar))
+
+
+@pytest.mark.parametrize("model", MODELS)
+def test_invalid_moments_keep_finite_loads(model):
+    class InvalidMoment(TabulatedAirfoil):
+        def Cm(self, alpha):
+            return np.full_like(alpha, np.nan, dtype=float)
+
+    args = _case(n=4, shape="2412" if model == "panel3d" else None, cm=-0.012)
+    a = np.linspace(-0.25, 0.25, 5)
+    polars = {"default": LinearAirfoil(Cm0=0.), 0: LinearAirfoil(Cm0=np.nan),
+              1: InvalidMoment(alpha=a, Cl_data=5 * a, Cd_data=a**2, Cm_data=0.)}
+    result = _fixed(model, args, polars)
+    d = result.details
+    assert d["strip_flags"][:2] == ["nonfinite Cm"] * 2
+    np.testing.assert_array_equal(d["moment_applied"], [False] * 2 + [True] * 6)
+    np.testing.assert_array_equal(d["delta_cm"][:2], 0.)
+    assert np.isfinite([result.totals.Cl, result.totals.Cm, result.totals.Cn]).all()
+    assert np.isfinite(result.spanwise[0].Cm_section).all()
+    expected = d["cm_section_pressure"][:2] if model == "panel3d" else -0.012
+    np.testing.assert_array_equal(result.spanwise[0].Cm_section[:2], expected)
+    assert any("nonfinite Cm" in note for note in result.totals.trust.warnings)
+
+
+@pytest.mark.parametrize("model", MODELS)
+def test_bad_moment_column_does_not_contaminate_the_lift_curve(model):
+    args = _case(n=4, shape="0012" if model == "panel3d" else None)
+    polar = _polar()
+    broken = replace(polar, Cm_data=np.full_like(polar.alpha, np.nan))
+    result = _fixed(model, args, broken)
+    _same_forces(result, _base(model, args, polar))
+    assert not result.details["moment_applied"].any()
+    assert set(result.details["strip_flags"]) == {"nonfinite Cm"}
+    assert np.isfinite(result.totals.Cm)
+
+
+def test_nonfinite_panel_reference_retains_pressure_moment(monkeypatch):
+    from ventorum.viscous.alpha_correction import _PanelCoupling
+
+    curves = _PanelCoupling._section_curves
+
+    def invalid(*args):
+        slope, zero, moment, lift = curves(*args)
+        return slope, zero, np.full_like(moment, np.nan), lift
+
+    monkeypatch.setattr(_PanelCoupling, "_section_curves", invalid)
+    result = _fixed("panel3d", _case(n=3, shape="0012"), _polar())
+    assert not result.details["moment_applied"].any()
+    assert set(result.details["strip_flags"]) == {"nonfinite reference Cm"}
+    np.testing.assert_array_equal(result.spanwise[0].Cm_section, result.details["cm_section_pressure"])
+    assert np.isfinite(result.totals.Cm)
+
+
+def test_refused_pressure_solution_has_no_moment_read():
+    ac, cond, st = _case(n=3, shape="0012")
+    args = ac, [cond, replace(cond, alpha=0.)], replace(st, panel_kutta="pressure")
+    with pytest.warns(RuntimeWarning, match="Pressure Kutta"):
+        refused, solved = solve_viscous(*args, LinearAirfoil(), model="panel3d",
+                                        decambering="fixed_lift", max_iter=0)
+    assert refused.details["panel_result"].kutta_error
+    assert refused.details["moment_applied"] is None and np.isnan(refused.totals.CL)
+    assert solved.details["moment_applied"].all()
+
+
+@pytest.mark.parametrize("model", MODELS)
+def test_held_polar_end_is_not_a_valid_moment(model):
+    args = _case(n=4, shape="0012" if model == "panel3d" else None)
+    a = np.linspace(-0.1, 0.01, 5)
+    polar = TabulatedAirfoil(alpha=a, Cl_data=4 * a, Cd_data=a**2, Cm_data=-0.02)
+    base = _base(model, args, polar)
+    result = _fixed(model, args, polar)
+    assert base.details["outside_table_strips"].all()
+    assert not result.details["moment_applied"].any()
+    assert set(result.details["strip_flags"]) == {"outside polar table"}
+    _same_lift(result, base)
+
+
+def test_fixed_lift_section_compressibility_warning():
+    ac, cond, st = _case()
+    cases = [replace(cond, mach=m) for m in (0.2, 0., 0.1)]
+    with pytest.warns(RuntimeWarning, match="section compressibility") as caught:
+        results = _fixed("vlm", (ac, cases, st), _polar())
+    assert sum("section compressibility" in str(w.message) for w in caught) == 1
+    for result, case in zip(results, cases, strict=True):
+        for notes in (result.details["notes"], result.totals.trust.warnings):
+            assert any("section compressibility" in note for note in notes) == bool(case.mach)
+
+
+@pytest.mark.parametrize("model", MODELS)
+def test_live_polar_covers_default_and_inverse_reads(model):
+    class Source:
+        def polar(self, *, alphas_deg):
+            a = np.radians(alphas_deg)
+            return TabulatedAirfoil(alpha=a, Cl_data=3 * a, Cd_data=0.01 + a**2, Cm_data=-0.04 + 0.2 * a)
+
+    ac, cond, st = _case(n=4, shape="0012")
+    args = ac, replace(cond, alpha=np.radians(8.)), st
+    source = Source()
+    grid = np.arange(-5., 6.)
+    polar = _SourcePolar.wrap(source.polar(alphas_deg=grid), source, grid)
+    result = _fixed(model, args, polar)
+    assert result.details["polar_extended"]
+    assert result.details["moment_applied"].all()
+    np.testing.assert_allclose(3 * result.details["alpha_polar"], result.spanwise[0].Cl, rtol=1e-12, atol=1e-14)
+    _same_forces(result, _base(model, args, polar))
+
+
+@pytest.mark.slow
+def test_inverse_does_not_extend_the_force_table_again():
+    """Limit the iteration to expose a lift beyond the live table at an interior angle."""
+    class Source:
+        def polar(self, **kwargs):
+            pytest.fail("The force lookup is inside the source grid.")
+
+    grid = np.arange(-5., 6.)
+    a = np.radians(grid)
+    polar = _SourcePolar.wrap(TabulatedAirfoil(alpha=a, Cl_data=3 * a, Cd_data=a**2, Cm_data=-0.02),
+                              Source(), grid)
+    args = _case()
+    with pytest.warns(RuntimeWarning, match="did not converge"):
+        base = solve_viscous(*args, polar, max_iter=0)
+        result = solve_viscous(*args, polar, max_iter=0, decambering="fixed_lift")
+    _same_lift(result, base)
+    assert not result.details["outside_table_strips"].any()
+    outside = result.spanwise[0].Cl > max(polar.Cl_data)
+    assert outside.any()
+    np.testing.assert_array_equal(result.details["moment_applied"], ~outside)
+    assert np.all(np.array(result.details["strip_flags"])[outside] == "outside polar table")
+
+
+@pytest.mark.slow
+def test_cambered_long_wing_pressure_moment():
+    ac, cond, st = _case(half=100., n=16, shape="2412")
+    args = ac, cond, replace(st, panel_kutta="pressure", panel_backend="numba")
+    polar = _polar()
+    result = _fixed("panel3d", args, polar)
+    _same_forces(result, _base("panel3d", args, polar))
+    sw = result.spanwise[0]
+    i = np.argmin(abs(sw.y))
+    assert result.details["moment_applied"][i]
+    assert sw.Cm_section[i] == pytest.approx(polar.Cm(result.details["alpha_polar"][i]), abs=0.001, rel=0)
+
+
 @pytest.mark.parametrize("model", ("vlm", "llt"))
 def test_replace_static_couple_preserves_pitch_damping_and_native_axes(model):
     """A new static couple must give the same moments as the lattice load law."""
@@ -184,7 +461,7 @@ def test_replace_static_couple_preserves_pitch_damping_and_native_axes(model):
     result = _fixed(model, (ac, cond, st), LinearAirfoil(Cm0=0.03))
     for section in ac.surfaces[0].sections:
         section.airfoil = LinearAirfoil(Cm0=0.03)
-    base = _base(model, (ac, cond, st))
+    base = _base(model, (ac, cond, st), LinearAirfoil(Cm0=0.03))
     _same_forces(result, base)
     assert np.max(abs(base.spanwise[0].Cm_section - 0.03)) > 1e-4
     np.testing.assert_allclose(result.spanwise[0].Cm_section, base.spanwise[0].Cm_section, rtol=1e-12, atol=1e-14)
@@ -196,12 +473,20 @@ def test_resolved_vlm_camber_counts_only_once():
     """The 2D lattice already carries the camber moment of the mean line."""
     args = _case(shape="2412")
     result = _fixed("vlm", args, LinearAirfoil(Cm0=0.0))
-    base = _base("vlm", args)
+    base = _base("vlm", args, LinearAirfoil(Cm0=0.0))
     _same_forces(result, base)
     np.testing.assert_array_equal(base.spanwise[0].Cm_section, np.zeros(12))
     assert np.all(result.details["cm_section_inviscid"] < -0.04)
     np.testing.assert_array_equal(result.details["delta_cm"], -result.details["cm_section_inviscid"])
     assert abs(result.totals.Cm) < 0.01
+
+
+def test_matching_flat_section_requires_no_lift_correction():
+    args = _case()
+    base = _base("vlm", args, LinearAirfoil())
+    result = _fixed("vlm", args, LinearAirfoil(Cm0=-0.04))
+    _same_forces(result, base)
+    np.testing.assert_array_equal(result.details["delta"], np.zeros_like(base.spanwise[0].Cl))
 
 
 def test_ground_source_without_circulation_preserves_the_lattice_lift():
@@ -216,7 +501,7 @@ def test_ground_source_without_circulation_preserves_the_lattice_lift():
     args = ac, replace(cond, h=1.0), st
     with pytest.warns(RuntimeWarning, match="circulation lift"):
         result = _fixed("vlm", args, Source())
-    _same_forces(result, _base("vlm", args))
+    _same_forces(result, _base("vlm", args, Source()))
     assert not np.any(result.details["strip_circulation_lift"])
     np.testing.assert_allclose(_polar().Cl(result.details["alpha_polar"]), result.spanwise[0].Cl,
                                rtol=1e-12, atol=1e-14)
@@ -225,15 +510,16 @@ def test_ground_source_without_circulation_preserves_the_lattice_lift():
 def test_fixed_lift_preserves_pressure_kutta_solution():
     ac, cond, settings = _case(shape="2412")
     args = ac, cond, replace(settings, panel_kutta="pressure", panel_backend="numba")
-    base = _base("panel3d", args)
     polar = _polar()
+    base = _base("panel3d", args, polar)
     result = _fixed("panel3d", args, polar)
     _same_forces(result, base)
     d = result.details
     assert d["panel_result"].kutta_residual < 1e-8
     assert np.all(d["moment_applied"])
     np.testing.assert_allclose(polar.Cl(d["alpha_polar"]), base.spanwise[0].Cl, rtol=1e-12, atol=1e-14)
-    assert abs(result.totals.Cm - base.totals.Cm) > 1e-3
+    pressure = _base("panel3d", args, replace(polar, Cm_data=None))
+    assert abs(result.totals.Cm - pressure.totals.Cm) > 1e-3
 
 
 @pytest.mark.gpu
@@ -251,6 +537,8 @@ def test_fixed_lift_cuda(model):
         gpu.set_device("gpu")
         result = _fixed(model, (ac, case, replace(st, panel_backend="gpu")), _polar())
         assert result.details["dispatch"]["device"] == "gpu"
+        _same_forces(result, _base(model, (ac, case, replace(st, panel_backend="gpu")), _polar()))
+        _asymmetric(model, (ac, case, replace(st, panel_backend="gpu")))
         for key in ("alpha_polar", "delta_cm"):
             np.testing.assert_allclose(result.details[key], cpu.details[key], rtol=1e-12, atol=1e-14)
         for key in ("CL", "Cm"):
@@ -259,6 +547,8 @@ def test_fixed_lift_cuda(model):
         single = _fixed(model, (ac, case, replace(st, panel_backend="gpu")), _polar())
         assert single.details["dispatch"]["device"] == "gpu"
         assert single.details["dispatch"]["precision"] == "float32"
+        _same_forces(single, _base(model, (ac, case, replace(st, panel_backend="gpu")), _polar()))
+        _asymmetric(model, (ac, case, replace(st, panel_backend="gpu")))
         for key in ("alpha_polar", "delta_cm"):
             np.testing.assert_allclose(single.details[key], cpu.details[key], rtol=0, atol=1e-5)
         for key in ("CL", "Cm"):
