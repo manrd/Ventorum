@@ -136,6 +136,11 @@ _SAW_TOOTH_RUN = 3
 LOW_AR_SIDE_EDGE_AR = 2.0
 LOW_AR_SIDE_EDGE_ALPHA_DEG = 10.0
 
+#: Largest aspect ratio in the rectangular wing tests of M. P. Fink and
+#: J. L. Lastinger (NASA TN D-926, 1961, Figs. 5 and 6). The pitch note
+#: uses the existing high incidence and strong ground effect limits.
+_GROUND_PITCH_MAX_AR = 6.0
+
 #: Near-field and far-field lateral comparison: relative limit [-] and the
 #: absolute floors of CY and Cn [-]. A warning needs both limits passed.
 NEAR_FAR_RELATIVE = 0.05
@@ -3645,6 +3650,13 @@ def _evaluate_aerodynamic_trust_case(
             ground_pen = 0.20
             warnings.append(
                 f"Strong ground effect (h_min/c={hc:.3f} < 0.3): thickness and viscous effects are not modelled."
+            )
+        if (hc < 0.3 and solver in ("vlm", "panel3d", "3dp") and 0.0 < AR <= _GROUND_PITCH_MAX_AR
+                and condition is not None and np.degrees(condition.alpha) > LOW_AR_SIDE_EDGE_ALPHA_DEG):
+            warnings.append(
+                "At high incidence near the ground, the predicted change in Cm with height can have "
+                "the wrong sign. Check measured pitch trends before you use this result for stability "
+                "analysis (Fink and Lastinger, 1961)."
             )
         if not is_llt and n_chord is not None and n_chord > 0 and (max_chord_over_c / n_chord) > hc:
             warnings.append(
