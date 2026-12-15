@@ -307,6 +307,31 @@ def _swept_start(row, setup, condition, tol, max_iter):
     return None
 
 
+def _retry_strip(i, rows, layers, accepted, condition, tol, max_iter):
+    """Try the original direct transfer before any swept-strip recovery."""
+    row = rows[i]
+    setup, result = layers[i]
+    # A direct transfer needs only the same station count. Keep strip
+    # order for ties, including a tie across the centreline at a root.
+    candidates = [j for j in accepted if layers[j][0].n_st == setup.n_st]
+    if candidates:
+        other, seed = layers[min(candidates, key=lambda j: abs(i - j))]
+        start = viscous.warm_state(setup, other, seed.state)
+        result = viscous._solve_one(setup, start, tol, max_iter, 1.0)
+    if result.converged or row.sweep_axis is None or row.sweep_axis[0] == 0.:
+        return result
+
+    retry = _swept_start(row, setup, condition, tol, max_iter)
+    if retry is None or not retry.converged:
+        # Continuation interpolates two strip operators. Keep both
+        # strips on the same half of the same surface.
+        local = [j for j in candidates if rows[j].half_surface == row.half_surface]
+        if local:
+            other, seed = layers[min(local, key=lambda j: abs(i - j))]
+            retry = _continue_strip(setup, other, seed.state, tol, max_iter)
+    return retry if retry is not None and retry.converged else result
+
+
 def _iterate(rows, panel, condition, ncrit, xtr, tol, max_iter, relaxation):
     """Solve the strip blocks and check the full wing residual after each sweep."""
     onset = panel.baseline(condition) / condition.V_inf
@@ -331,20 +356,7 @@ def _iterate(rows, panel, condition, ncrit, xtr, tol, max_iter, relaxation):
         accepted = [j for j, (_, r) in enumerate(layers) if r.converged]
         for i, (row, (setup, result)) in enumerate(zip(rows, layers)):
             if not result.converged and result.state is not None and previous[i] is None:
-                candidates = [j for j in accepted if layers[j][0].n_st == setup.n_st]
-                swept = row.sweep_axis is not None and row.sweep_axis[0] != 0.
-                if swept:
-                    candidates = [j for j in candidates if rows[j].half_surface == row.half_surface]
-                if candidates:
-                    other, seed = layers[min(candidates, key=lambda j: abs(i - j))]
-                    start = viscous.warm_state(setup, other, seed.state)
-                    result = viscous._solve_one(setup, start, tol, max_iter, 1.0)
-                if swept and not result.converged:
-                    retry = _swept_start(row, setup, condition, tol, max_iter)
-                    if (retry is None or not retry.converged) and candidates:
-                        retry = _continue_strip(setup, other, seed.state, tol, max_iter)
-                    if retry is not None and retry.converged:
-                        result = retry
+                result = _retry_strip(i, rows, layers, accepted, condition, tol, max_iter)
                 layers[i] = (setup, result)
             if result.converged:
                 _, _, m = vii.host_edge(setup, result.state)

@@ -1,6 +1,6 @@
 """Check the swept start and the final three-dimensional strip equations."""
 
-from dataclasses import replace
+from dataclasses import fields, is_dataclass, replace
 
 import numpy as np
 import pytest
@@ -21,6 +21,96 @@ def _wing(sweep):
 
 FLOW = FlightCondition(V_inf=1e6 * MU_SL, rho=1., alpha=np.radians(4.))
 GRID = SolverSettings(n_panels=8, n_chord=64, spacing="uniform", panel_backend="numba")
+
+
+def _assert_same_bits(actual, expected, name):
+    """Check each load and diagnostic, including signed zero and NaN bytes."""
+    if is_dataclass(expected):
+        for f in fields(expected):
+            _assert_same_bits(getattr(actual, f.name), getattr(expected, f.name), f"{name}.{f.name}")
+    elif isinstance(expected, dict):
+        assert actual.keys() == expected.keys(), name
+        for key in expected:
+            _assert_same_bits(actual[key], expected[key], f"{name}.{key}")
+    elif isinstance(expected, (list, tuple)):
+        for i, (a, b) in enumerate(zip(actual, expected, strict=True)):
+            _assert_same_bits(a, b, f"{name}[{i}]")
+    elif expected is None or isinstance(expected, str):
+        assert actual == expected, name
+    else:
+        a, b = np.asarray(actual), np.asarray(expected)
+        assert a.dtype == b.dtype and a.shape == b.shape, name
+        assert a.tobytes() == b.tobytes(), name
+
+
+@pytest.mark.slow
+def test_sideslip_keeps_direct_transfer(monkeypatch):
+    """Keep the full-wing solution at 1 deg incidence and 7 deg sideslip."""
+    condition = replace(FLOW, alpha=np.radians(1.), beta=np.radians(7.))
+    grid = replace(GRID, n_panels=3, n_chord=40, use_symmetry=False)
+    sections = strip_ibl._sections
+
+    def direct_only(*args):
+        # Keep the swept geometry and panel field. Remove only the metadata
+        # for the extra starts so the reference uses the original transfer.
+        rows, tangent, wake = sections(*args)
+        for row in rows:
+            row.sweep_axis = row.half_surface = None
+        return rows, tangent, wake
+
+    def solve():
+        with pytest.warns(RuntimeWarning, match="experimental"):
+            result = solve_viscous(_wing(20.), condition, grid, None, model="panel3d",
+                                   coupling="v2_strip_ibl", max_iter=120)
+        assert result.converged and not result.symmetry_used
+        assert result.residual_history[-1] < 1e-6
+        assert all(row["wake_join"] for row in result.details["strip_ibl"])
+        return result
+
+    actual = solve()
+    monkeypatch.setattr(strip_ibl, "_sections", direct_only)
+    reference = solve()
+    for key in ("totals", "spanwise", "residual_history", "iterations"):
+        _assert_same_bits(getattr(actual, key), getattr(reference, key), key)
+    for key in ("cp", "panel_result", "cd_profile", "x_transition", "separated", "strip_ibl",
+                "strip_area", "CD_friction", "source_backtracks", "notes"):
+        _assert_same_bits(actual.details[key], reference.details[key], key)
+
+
+@pytest.mark.parametrize("local", [(0, True), (1, True), (0, False)])
+def test_swept_retry_donors(monkeypatch, local):
+    """Break the direct tie by strip order. Restrict only the continuation."""
+    from types import SimpleNamespace
+
+    # Row 3 is the right root. Row 2 is on the left. Row 4 can supply
+    # the continuation only if it belongs to the right half of the wing.
+    halves = [(0, False)] * 3 + [(0, True), local]
+    rows = [SimpleNamespace(half_surface=half, sweep_axis=(0.3, 0.95, 0.)) for half in halves]
+    layers = [(SimpleNamespace(n_st=111, index=i), SimpleNamespace(state=i, converged=i != 3))
+              for i in range(len(rows))]
+    calls = []
+
+    def direct(target, start, *args):
+        calls.append(("direct", target.index, start))
+        return layers[3][1]
+
+    def normal(row, target, *args):
+        calls.append(("normal", target.index))
+
+    def continue_strip(target, other, state, *args):
+        assert other.index == state
+        calls.append(("continue", target.index, state))
+
+    monkeypatch.setattr(strip_ibl.viscous, "warm_state", lambda target, other, state: other.index)
+    monkeypatch.setattr(strip_ibl.viscous, "_solve_one", direct)
+    monkeypatch.setattr(strip_ibl, "_swept_start", normal)
+    monkeypatch.setattr(strip_ibl, "_continue_strip", continue_strip)
+    result = strip_ibl._retry_strip(3, rows, layers, [0, 1, 2, 4], FLOW, 1e-6, 50)
+    assert not result.converged
+    expected = [("direct", 3, 2), ("normal", 3)]
+    if local == (0, True):
+        expected.append(("continue", 3, 4))
+    assert calls == expected
 
 
 @pytest.mark.parametrize("sweep", [-5., 20.])

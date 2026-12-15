@@ -315,10 +315,11 @@ this limit and retry from the last complete state.
 
 ### Start a swept strip
 
-After a failed cold start, a nearby section with the same number of
-stations can supply a starting state. For a swept strip, select the
-nearest converged strip on the same side of the same surface. If the
-transfer fails or no such strip exists, try an infinite swept wing.
+After a failed cold start, try a direct transfer from the nearest
+converged strip with the same number of stations. Measure distance
+by strip index. For a tie, take the first strip in index order.
+This transfer can cross the centreline. For a swept strip, try an
+infinite swept wing if the transfer fails or no such strip exists.
 Use the independence principle of Jones (1947) and Cooke (1969,
 appendix 3) for this **initial estimate only**.
 
@@ -349,8 +350,10 @@ Near a root or tip, a single transfer can cross a large change in
 edge velocity. Coenen, Veldman and Patrianakos (2000) use a zero
 spanwise gradient at the symmetry plane and at an outflow tip.
 Here the neighbouring state supplies this estimate only at the start.
-If the direct and normal starts fail, continue from the neighbour
-to the target strip. In the quasi-simultaneous law of Veldman
+If the direct and normal starts fail, select the nearest converged
+strip with the same station count on the same half of the same
+surface. If such a strip exists, continue from it to the target
+strip. In the quasi-simultaneous law of Veldman
 (2009, eq. 13), write the local relation as $g=b+Kq$ for the
 edge speed ratios and the strip sources. In each intermediate solve,
 linearly interpolate both $b$ and $K$ for the skin and wake. Keep
