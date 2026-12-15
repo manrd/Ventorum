@@ -26,8 +26,23 @@ def _cases():
     return setups, states
 
 
-def test_case_lists_keep_order_and_trip_weights(monkeypatch):
+def _assert_list_column(actual, expected):
+    # On Windows, NumPy 1.x can use int32 for indices that the compiled builder stores as int64.
+    assert actual.shape == expected.shape
+    assert actual.dtype.kind == expected.dtype.kind
+    np.testing.assert_array_equal(actual, expected, strict=expected.dtype.kind not in "iu")
+
+
+@pytest.mark.parametrize("int32_nodes", [False, True], ids=["native", "int32"])
+def test_case_lists_keep_order_and_trip_weights(monkeypatch, int32_nodes):
     setups, states = _cases()
+    if int32_nodes:
+        sides = vii._sides
+
+        def sides32(su, st):
+            return tuple(side.astype(np.int32) for side in sides(su, st))
+
+        monkeypatch.setattr(vii, "_sides", sides32)
     ref = vii._build_lists_reference
     monkeypatch.setattr(vii, "_build_lists_reference", lambda *_: pytest.fail("rebuilt lists one interval at a time"))
     for st in states:
@@ -44,10 +59,10 @@ def test_case_lists_keep_order_and_trip_weights(monkeypatch):
             for a, b in groups:
                 assert list(a) == list(b)
                 for key in b:
-                    np.testing.assert_array_equal(a[key], b[key], strict=True)
+                    _assert_list_column(a[key], b[key])
             for a, b in zip(actual.flat or vnb.flat_lists(actual), vnb.flat_lists(expected)):
                 for x, y in zip(a, b):
-                    np.testing.assert_array_equal(x, y, strict=True)
+                    _assert_list_column(x, y)
 
 
 def _batch_inputs(setups, states):
@@ -102,6 +117,39 @@ def test_shared_station_terms_and_derivatives(monkeypatch):
         assert calls.count(k) == np.count_nonzero(interval[0] == k) + chains
 
 
+@pytest.mark.parametrize("device", ["numpy", "cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_station_terms_do_not_cross_case_boundary(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    setups = [_setup("0012", 0.), _setup("4412", 10., 2e6)]
+    states = [vii.initial_state(s) for s in setups]
+    # End the first lower laminar chain at the start index of the next upper chain.
+    lower = vii._sides(setups[0], states[0])[1]
+    upper = vii._sides(setups[1], states[1])[0]
+    states[0].itr = [10, np.flatnonzero(lower == upper[0]).item()]
+    states[1].itr = [10, 14]
+    lists = vii._build_lists(setups, states)
+    lam = lists.kinds[vnb.LAMINAR]
+    first = np.flatnonzero(lam["b"] == 1)[0]
+    assert first > 0 and lam["b"][first - 1] == 0
+    assert lam["g2"][first - 1] == lam["g1"][first]
+
+    x, ue, re = _batch_inputs(setups, states)
+    assert re[0] != re[1]
+    ue[0], ue[1] = 1., 0.87
+    # The float32 backend uses the device scatter path even on the CPU.
+    be = vii._Backend(np) if device == "numpy" else vii._Backend(torch, torch.device(device), torch.float32)
+    args = [be.arr(a) for a in (x, ue, re)]
+    batch = vii._evaluate(be, lists, *args, True)
+    trial = vii._evaluate(be, lists, *args, False)[0]
+    for i, (su, st) in enumerate(zip(setups, states)):
+        single = vii._build_lists([su], [st])
+        ref = vii._evaluate(be, single, *(a[i:i + 1] for a in args), True)
+        for a, b in zip(batch, ref):
+            np.testing.assert_array_equal(be.host(a)[i], be.host(b)[0])
+        np.testing.assert_array_equal(be.host(trial)[i], be.host(ref[0])[0])
+
+
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_device_scatter_matches_coordinate_indices(device, dtype, monkeypatch):
@@ -144,6 +192,39 @@ def test_start_and_output_reuse_the_same_edge_solution(monkeypatch):
     # here. A move to a different panel needs a new coupling product.
     assert not vii._update_structure(su, st, omega=0., transition=False, fixed_drop=st.drop)
     assert len(calls) == 2
+
+
+def test_viscous_pressure_from_station_mass_defects():
+    su = _setup()
+    st = vii.initial_state(su)
+    ue = vii.host_edge(su, st)[0]
+    out = vii.case_outputs(su, st, ue)
+
+    # The first station on each side stores displacement thickness [m].
+    # All other active stations store mass defect [m].
+    mass = st.x[:, 1].copy()
+    ds = np.full(su.n, np.nan)
+    signed = np.zeros(su.n)
+    for side, sign in zip(vii._sides(su, st), (1., -1.)):
+        ds[side[0]] = mass[side[0]]
+        ds[side[1:]] = mass[side[1:]] / ue[side[1:]]
+        mass[side[0]] *= ue[side[0]]
+        signed[side] = sign * mass[side]
+    np.testing.assert_array_equal(out["delta_star"], ds)
+
+    # Compute the sources from the signed mass differences. The gap has no source.
+    s = su.sys
+    lay = s.layout
+    sigma = np.zeros(su.n_src)
+    for p, (i, j) in enumerate(zip(lay.idx1, lay.idx2)):
+        if p not in lay.te_panel:
+            sigma[p] = (signed[i] - signed[j]) / s.panel_len[p]
+    sigma[lay.n_panels:] = np.diff(mass[su.n:]) / s.wake_len
+    gamma = s.gamma_inv + s.gamma_src @ sigma
+    cp = 1. - gamma**2
+    assert not np.allclose(cp, 1. - s.gamma_inv**2)
+    np.testing.assert_allclose(out["Cp"], cp, rtol=0., atol=1e-12)
+    np.testing.assert_allclose(out["gamma"], gamma, rtol=0., atol=1e-12)
 
 
 def test_transition_scan_keeps_onset_trips_and_ties():
