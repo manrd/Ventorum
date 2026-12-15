@@ -368,6 +368,7 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- The harmonic lattice derivatives resolve the wake-tail integrand near the contour endpoint on the CPU and the GPU: the low-frequency tail error falls from 2.6e-6 to 1.1e-13, and derivatives above 1e-6 change by at most 1.1e-3 relative. Wide batches are split by the memory budget.
 - Ventorum-2D: a free-air section whose coupled solve stalls just above the
   tolerance at full coupling (a flat residual window or an alternating
   transition interval) gets one retry with the last straight panel split at
