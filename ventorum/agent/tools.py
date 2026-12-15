@@ -4244,6 +4244,8 @@ def _time_march_work(
     polars: vt.TabulatedAirfoil | None = None,
     dynamic_stall: Any = None,
     coupled: bool = False,
+    iterations: int = 1,
+    trim_probe: bool | None = None,
 ) -> int:
     """Estimate the work of a time march in budget units (kernel pair evaluations).
 
@@ -4259,8 +4261,9 @@ def _time_march_work(
     pairs per bound ring pair) and the LU factorisation of the bound matrix
     (:func:`_lu_work`) are made once, or at each step in ground effect or
     with a control surface. With a polar, include the strip response
-    and Newton solves at every sample and each steady start. The
-    result is for *n_marches* marches (two for an indicial response at a
+    and Newton solves at every sample and each steady start. Only the
+    steps after time zero can repeat the strip solves in a coupled case.
+    The result is for *n_marches* marches (two for an indicial response at a
     loaded mean state).
 
     The default time step is the one of the solver: the strip-width-weighted
@@ -4307,12 +4310,21 @@ def _time_march_work(
     if initial_wake == "steady":
         steady_pairs = _TIME_MARCH_STEADY_START_PAIRS + (_TIME_MARCH_STEADY_START_CONTROL_PAIRS if has_controls else 0.0)
         pairs += g * steady_pairs * float(n_bound) ** 2
+    work = n_marches * (pairs + n_lu * _lu_work(n_bound))
+    if iterations > 1:
+        # Keep the previous lattice allowance, including its rounding.
+        work = iterations * math.ceil(work)
     if polars is not None:
-        # Step zero also solves the initial sheet for a steady start.
-        # A free-flight trim probe can repeat both solves.
-        extra = (1 + 2 * int(coupled)) if initial_wake == "steady" else 0
-        pairs += _strip_march_work(n_bound, n_strips, ns + 1 + extra, n_lu + extra, polars, dynamic_stall)
-    return int(math.ceil(int(n_marches) * (pairs + n_lu * _lu_work(n_bound))))
+        # Step zero and the initial sheet precede the coupling loop.
+        # Allow both again for a possible steady trim probe.
+        if trim_probe is None:
+            trim_probe = coupled
+        start = 2 + 2 * int(trim_probe) if initial_wake == "steady" else 1
+        steps = ns * (iterations if coupled else 1)
+        # Reuse the basis until the bound LU changes.
+        factors = start + (steps if ground or has_controls else 0)
+        work += n_marches * _strip_march_work(n_bound, n_strips, start + steps, factors, polars, dynamic_stall)
+    return math.ceil(work)
 
 
 def _march_plan(
@@ -4383,12 +4395,20 @@ def _march_plan(
             raise InputError("Use resolution with settings.solver='panel3d'.")
 
         def work(s):
-            return iterations * sum(
-                _time_march_work(ac, s, fc, initial_wake=case.get("initial_wake", "impulsive"),
-                                 initial_wake_length_m=case.get("initial_wake_length"), coupled="dofs" in case,
-                                 **viscous, **grid)
-                for case in cases
-            )
+            total = 0
+            for case in cases:
+                # Even a prescribed motion can start away from the trim
+                # pose. Bound the initial rates without sampling waveforms.
+                probe = "dofs" in case and (
+                    case.get("gust") is not None or any((case.get("initial_state") or {}).values())
+                    or bool(case.get("motion")) or bool(case.get("controls"))
+                )
+                total += _time_march_work(
+                    ac, s, fc, initial_wake=case.get("initial_wake", "impulsive"),
+                    initial_wake_length_m=case.get("initial_wake_length"), coupled=bool(case.get("dofs")),
+                    iterations=iterations, trim_probe=probe, **viscous, **grid,
+                )
+            return total
 
         sett, fit = _fit_span(ac, sett, settings, lambda s: _planned_panels(ac, s, fc, cap=False), work)
         case_sett = _case_settings(ac, sett, _check_mesh(ac, sett), fc)

@@ -75,8 +75,11 @@ class ShengGalbraithCoton:
     Use the NACA 0012 onset and return data of W. Sheng, R. A. McD.
     Galbraith and F. N. Coton (2007, 2008, J. Solar Energy Engineering
     130, 031013, Table 1 and Eqs. 7 to 19). Use the vortex strength of
-    E. Dyachuk (2015, Table 3.1). Use the Beddoes-Leishman time scales
-    and moment arm of P. F. Melani et al. (2024, Table 5 and Eq. A.37).
+    E. Dyachuk (2015, Table 3.1). The numerical defaults for t_v and
+    t_vl come from P. F. Melani et al. (2024, Table 5). In their
+    Beddoes-Leishman model these values set vortex decay and convection
+    time, respectively. Their Eq. A.37 gives the signed arm factor b2
+    and uses the convection time in the moment phase.
     The separation lag before onset and the vortex feed follow
     E. Dyachuk and A. Goude (2015, Energies 8, 1353-1372, Eqs. 10 to
     13). The arm law follows G. Bangga, T. Lutz and
@@ -91,10 +94,14 @@ class ShengGalbraithCoton:
     r0 : float
         Reduced pitch rate at the break in the onset fit [rad per
         semichord travel time].
-    t_alpha, t_v, t_vl, t_r : float
-        Angle lag, vortex growth, vortex decay scale and recovery lag
-        in units of c/(2 V) [-]. Use the local chord c [m] and speed
-        V [m/s]. The pulse ends at t_v + t_vl / 2.
+    t_alpha, t_r : float
+        Angle lag and recovery lag in units of c/(2 V) [-]. Use the
+        local chord c [m] and speed V [m/s].
+    t_v, t_vl : float
+        Time to the peak of the vortex pulse and scale of the squared
+        cosine decay in units of c/(2 V) [-]. Here t_v also sets the
+        moment phase and the time scale for loss of attachment.
+        The pulse ends at t_v + t_vl / 2.
     b1, b2 : float
         Vortex normal force gain [-] and signed moment arm factor [-].
         A negative b2 gives a nose-down moment at positive incidence.

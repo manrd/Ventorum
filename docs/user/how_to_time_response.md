@@ -208,8 +208,10 @@ without the strip correction. The Python work estimate excludes the
 strip iterations. The agent tools also budget for the strip response,
 polar lookups and both Newton attempts, including line search trials.
 They count each case, both indicial histories and the free-flight
-coupling trials. A steady start adds a strip solve for the initial
-wake. A free-flight trim probe can repeat the start.
+coupling trials. The strip solves at time zero, for a steady starting
+wake and for a possible trim probe occur before the coupling loop.
+Only later steps can repeat their strip solves. With `dofs=[]`, each
+later step runs once.
 
 `GomanKhrabrov(tau1=1.04, tau2=9.0)` uses the NACA 0015 ramp constants
 in units of local semichord travel time. Supply nonnegative values
@@ -259,6 +261,13 @@ This lag can change the loads before a vortex forms. A fully attached
 linear section still gives the static polar response. After onset,
 `t_v` controls the loss of attachment and `t_r` controls recovery.
 The separation lag uses `t_f` again when the trigger rearms.
+
+The vortex pulse reaches its peak at `t_v`. The moment arm then stays
+fixed while the pulse decays to zero over `t_vl / 2`. The numerical
+defaults come from Melani et al. (2024), Table 5. In that model the
+first constant controls vortex decay and the second gives the time
+for the vortex to cross the chord. Use the Ventorum definitions above
+when you set these parameters.
 
 A warning tells you when `alpha_ss` is more than 1 deg above the static
 lift peak of your polar. Use below Mach 0.3. When the peak local Mach

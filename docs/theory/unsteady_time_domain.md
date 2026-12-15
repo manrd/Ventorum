@@ -412,8 +412,19 @@ target, side and age on the CPU and GPU.
 
 The angle and recovery defaults come from the NACA 0012 row of
 Sheng et al. (2008), Table 1. The force gain comes from Dyachuk
-(2015), Table 3.1. The vortex time scales and the sign and magnitude
-of the moment factor use Melani et al. (2024), Table 5 and Eq. A.37.
+(2015), Table 3.1.
+
+Ventorum borrows the numerical defaults for the two vortex times
+from Melani et al. (2024), Table 5. In their Beddoes-Leishman model,
+$T_{v0}=6$ sets the baseline decay rate of vortex lift and
+$T_{vl}=7.5$ is the time for the vortex to cross the chord.
+Their Eq. A.37 uses the convection time in the moment phase and
+gives the signed arm factor $-0.25$. In Ventorum, $T_v=6$ sets the
+time to the peak of $V_x$, the arm phase and the time scale for loss
+of attachment. Here $T_{vl}=7.5$ sets the scale of the squared cosine
+decay. The decay lasts $T_{vl}/2$. All times use local semichord
+travel times.
+
 These empirical inputs do not give a calibration for another airfoil, Reynolds
 number or ground clearance. The strips have no
 spanwise transport of separated flow. The vortex changes the shed

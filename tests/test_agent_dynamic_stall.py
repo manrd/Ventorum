@@ -1,6 +1,7 @@
 """Check the section polar and dynamic stall inputs of the five lattice tools."""
 
 import json
+import math
 
 import numpy as np
 import pytest
@@ -13,6 +14,7 @@ from ventorum.agent.schemas import (
     parse_march_polars,
     parse_march_settings,
 )
+from ventorum.unsteady import dynamic_stall
 from ventorum.unsteady.dynamic_stall import GomanKhrabrov, ShengGalbraithCoton
 
 
@@ -132,6 +134,138 @@ def test_strict_stall_parameters(bad):
     """Reject mixed models, incorrect units and invalid numbers."""
     data = call_tool("time_response", {**ARGS, "n_steps": 1, "polars": POLAR, "dynamic_stall": bad})
     assert data["status"] == "error" and data["error"]["type"] == "invalid_input", data
+
+
+@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize(("fmt", "key"), [
+    ("openai", "parameters"), ("anthropic", "input_schema"), ("mcp", "inputSchema"), ("gemini", "parameters"),
+])
+def test_stall_schema_selects_one_model(fmt, key, compact):
+    """A missing selector must take the same branch as explicit Goman-Khrabrov."""
+    declarations = [item.get("function", item) for item in get_tool_schemas(fmt, compact=compact)]
+    by_name = {item["name"]: item for item in declarations}
+    for tool in TOOLS:
+        schema = by_name["ventorum_" + tool][key]["properties"]["dynamic_stall"]
+        if fmt == "gemini":
+            # This client accepts only a subset of OpenAPI. Keep the selector hint.
+            assert "sheng_galbraith_coton" in schema["description"]
+            assert "tau1" in schema["description"] and "tau2" in schema["description"]
+            continue
+        assert schema["properties"]["model"]["default"] == "goman_khrabrov"
+        assert schema["if"] == {"required": ["model"], "properties": {"model": {"const": SHENG["model"]}}}
+        assert schema["then"] == {"properties": {"tau1": False, "tau2": False}}
+        assert schema["else"] == {"properties": dict.fromkeys(SHENG.keys() - {"model"}, False)}
+
+
+@pytest.mark.parametrize(("params", "key", "required_model"), [
+    ({"model": SHENG["model"], "tau1": 1}, "tau1", "goman_khrabrov"),
+    ({"t_f": 3}, "t_f", SHENG["model"]),
+    ({"model": "goman_khrabrov", "b2": -1}, "b2", SHENG["model"]),
+])
+def test_mixed_stall_guidance(params, key, required_model):
+    """Name the selector that accepts the key, including when the caller omitted model."""
+    data = call_tool("time_response", {**ARGS, "n_steps": 1, "polars": POLAR, "dynamic_stall": params})
+    assert data["error"]["type"] == "invalid_input"
+    message = data["error"]["message"]
+    assert key in message and required_model in message and "dynamic_stall.model" in message
+    assert "belongs in 'dynamic_stall'" not in message
+
+
+@pytest.mark.parametrize("angles", [{"alpha_ss_deg": 19}, {"alpha_ds0_deg": 12},
+                                    {"alpha_ss_deg": 12, "alpha_ds0_deg": 11}])
+def test_stall_angle_guidance(angles):
+    """Use the public angle names and units even when one angle takes its default."""
+    params = {"model": SHENG["model"], **angles}
+    data = call_tool("time_response", {**ARGS, "n_steps": 1, "polars": POLAR, "dynamic_stall": params})
+    assert data["error"]["type"] == "invalid_input"
+    message = data["error"]["message"]
+    assert "alpha_ds0_deg" in message and "alpha_ss_deg" in message and "[deg]" in message
+    assert "[rad]" not in message
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("options", [{}, {"dynamic_stall": {}}], ids=["static", "goman"])
+@pytest.mark.parametrize("span", [{}, {"n_panels": 80}], ids=["automatic", "fixed"])
+def test_prescribed_free_flight_keeps_span_and_loads(options, span):
+    """A fixed aircraft has the same strip solves and loads as prescribed motion."""
+    settings = {"solver": "vlm", "n_chord": 2}
+    args = {**ARGS, "polars": POLAR, "n_steps": 1, "initial_wake": "impulsive", **options}
+    result = call_tool("free_flight", {
+        **args, "settings": {**settings, **span}, "dofs": [], "max_subiterations": 20,
+        "mass_kg": 250, "inertia_kg_m2": {"xx": 50, "yy": 75, "zz": 100},
+    })
+    assert result["status"] == "success", result
+    assert result["settings_used"]["n_panels"] == 80
+    reference = call_tool("time_response", {**args, "settings": {**settings, "n_panels": 80}})
+    assert reference["status"] == "success", reference
+    for field in ("CL", "CD", "Cm"):
+        np.testing.assert_allclose(result[field], reference[field], rtol=1e-12, atol=1e-14)
+
+
+@pytest.mark.parametrize("ground", [False, True])
+@pytest.mark.parametrize("limit", [1, 4])
+def test_free_flight_strip_counts(monkeypatch, ground, limit):
+    """Only coupled steps repeat. A steady trim probe can also occur with prescribed motion."""
+    ac = build_aircraft_from_spec(wing=ARGS["wing"])
+    fc = build_flight_condition_from_spec({**ARGS["flight_condition"], **({"h_m": 1.0} if ground else {})})
+    sett = parse_march_settings(ARGS["settings"])
+    cases = [
+        tools._parse_free_flight_case(ac, dofs=[]),
+        tools._parse_free_flight_case(ac, dofs=[], initial_wake="steady", motion={"pitch_deg": [1, 1, 1]}),
+        tools._parse_free_flight_case(ac, initial_wake="steady"),
+        tools._parse_free_flight_case(ac, initial_wake="steady", initial_state={"pitch_deg": 1}),
+    ]
+    viscous = parse_march_polars(POLAR, SHENG)
+    estimates = []
+    monkeypatch.setattr(tools, "_check_call_work", lambda work, hint: estimates.append(work))
+    for inputs in ({}, viscous):
+        tools._march_plan(ac, fc, sett, ARGS["settings"], cases, viscous=inputs, n_steps=2,
+                          t_end_s=None, dt_s=None, resolution=1.0, iterations=limit)
+
+    # Count one basis for each initial sheet and each step zero. The
+    # bound LU can change at every later trial in ground effect.
+    counts = [(1, 2), (4, 2), (2, 2 * limit), (4, 2 * limit)]
+    expected = sum(
+        tools._strip_march_work(32, 8, start + steps, start + (steps if ground else 0),
+                                viscous["polars"], viscous["dynamic_stall"])
+        for start, steps in counts
+    )
+    # Each case estimate rounds up to a whole work unit.
+    assert abs(estimates[1] - estimates[0] - expected) < len(cases)
+
+
+def test_strip_newton_budget(monkeypatch):
+    """Count the basis, both attempts and every line search trial separately."""
+    inputs = parse_march_polars(POLAR, SHENG)
+    n, strips, size = 32, 8, 16
+    basis = 2 * size * (2 * n**2)
+    solve = size**3 / 3 + 2 * size**2
+    evaluation = 4 * strips * size + 2 * size**2 + 2 * strips * len(POLAR["alpha_deg"])
+    correction = 2 * n * size
+
+    def work(samples, factors):
+        return tools._strip_march_work(n, strips, samples, factors, inputs["polars"], inputs["dynamic_stall"])
+
+    def sample(iterations, halvings):
+        attempt = evaluation + iterations * (solve + (1 + halvings) * evaluation)
+        return 2 * attempt + correction
+
+    full = (basis + 3 * sample(dynamic_stall._NEWTON_ITERATIONS, dynamic_stall._MAX_HALVINGS)) / tools._RING_PAIR_FLOPS
+    # Put the limit just below the full budget on the fixed mesh. Either
+    # a missing restart or a missing line search would admit this call.
+    ac = build_aircraft_from_spec(wing=ARGS["wing"])
+    fc = build_flight_condition_from_spec(ARGS["flight_condition"])
+    lattice = tools._time_march_work(ac, parse_march_settings(ARGS["settings"]), fc, n_steps=2, t_end_s=None, dt_s=None)
+    monkeypatch.setattr(tools, "MAX_CALL_WORK", lattice + math.floor(full) - 1)
+    data = call_tool("time_response", {**ARGS, "n_steps": 2, "polars": POLAR, "dynamic_stall": SHENG})
+    assert data["status"] == "error" and "budget" in data["error"]["message"], data
+    assert work(3, 1) == pytest.approx(full, rel=1e-12)
+
+    for iterations, halvings in ((1, 0), (2, 0), (2, 3)):
+        monkeypatch.setattr(dynamic_stall, "_NEWTON_ITERATIONS", iterations)
+        monkeypatch.setattr(dynamic_stall, "_MAX_HALVINGS", halvings)
+        assert work(0, 1) * tools._RING_PAIR_FLOPS == pytest.approx(basis, rel=1e-12)
+        assert work(1, 0) * tools._RING_PAIR_FLOPS == pytest.approx(sample(iterations, halvings), rel=1e-12)
 
 
 @pytest.mark.parametrize("tool", TOOLS)
