@@ -1,5 +1,6 @@
 """Physical wake nodes of the vortex-lattice Trefftz plane."""
 
+from copy import copy
 from dataclasses import replace
 
 import numpy as np
@@ -10,8 +11,11 @@ from ventorum import gpu
 from ventorum.aero import vortex
 from ventorum.aero.loads import _trefftz_core_data, trefftz_induced_drag
 from ventorum.aero.system import make_ground_plane
+from ventorum.bodies import SlenderBody
+from ventorum.geometry import lattice_cache
 from ventorum.geometry.lattice import CORE_RADIUS_FRACTION, CROSS_SURFACE_CORE_FRACTION, build_lattice
 from ventorum.reference import wing_sections_elliptic
+from ventorum.solvers.factory import make_solver
 
 AXIS = np.array([1.0, 0.0, 0.0])
 
@@ -109,6 +113,45 @@ def test_replaced_trailing_edge_uses_its_own_wake_cores(warm, plain):
     assert np.array_equal(full[0].reshape(4, n), expected)
     assert half[0] is full[0]
     assert _trefftz_core_data(moved, True, right_only=True) is half
+
+
+def test_replacement_discards_both_device_lattices():
+    """Only shallow copies of the same geometry share the device data."""
+    lat = _lattice(_wing())
+    keys = [("gpu_lattice", "cuda", "float64", "warp"), ("gpu_lattice_mach", "cuda", "float32", "torch")]
+    lat.geom_cache.update({key: object() for key in keys})
+    lat.geom_cache["body_model"] = object()
+    right = lat.te_right.copy()
+    right[-2, 0] += 0.1
+    moved = replace(lat, te_right=right)
+    assert copy(lat).geom_cache is lat.geom_cache
+    assert all(key in lat.geom_cache and key not in moved.geom_cache for key in keys)
+    assert moved.geom_cache["body_model"] is lat.geom_cache["body_model"]
+
+
+def _check_drag(result, reference):
+    assert result.totals.CDi == reference.totals.CDi
+    assert result.totals.e == reference.totals.e
+    for actual, expected in zip(result.spanwise, reference.spanwise, strict=True):
+        assert np.array_equal(actual.Cd_i, expected.Cd_i)
+
+
+@pytest.mark.parametrize("with_body", [False, True])
+def test_wing_drag_is_independent_of_cache_state(with_body):
+    """A prior wing solve must not change the wake of a wing with or without a closed body."""
+    wing = vt.Aircraft(surfaces=[_wing()])
+    sizes = [0.0, 0.4, 0.4, 0.0]
+    body = SlenderBody(x=[-4, -1, 6, 9], width=sizes, height=sizes)
+    aircraft = replace(wing, bodies=[body]) if with_body else wing
+    st = vt.SolverSettings(solver_type="vlm", n_chord=3, spacing="cosine", wake_alignment="body")
+    cond = vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
+    lattice_cache.clear()
+    cold = vt.analyze(aircraft, cond, st)
+    lattice_cache.clear()
+    clean = vt.analyze(wing, cond, st)
+    warm = vt.analyze(aircraft, cond, st)
+    _check_drag(cold, warm)
+    _check_drag(warm, clean)
 
 
 def test_plain_cache_uses_the_panel_node_tolerance(monkeypatch):
@@ -262,6 +305,52 @@ def test_gpu_wake_parity(backend, precision):
         got, _ = engine.trefftz(dl, lat, torch.as_tensor(strength[None], device="cuda"),
                                 torch.as_tensor(AXIS[None], device="cuda"), [plane], symmetric=symmetric)
         _close(got[0].cpu().numpy(), ref, 1e-12 if precision == "float64" else 1e-5)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("backend", ["warp", "torch"])
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.parametrize("original_first", [True, False])
+def test_gpu_replaced_trailing_edge_matches_fresh_solves(backend, precision, original_first):
+    """Check both solve orders after the original lattice has device data."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or (backend == "warp" and not gpu.warp_available()):
+        pytest.skip("The requested GPU backend is unavailable.")
+    from ventorum.gpu import engine
+
+    gpu.set_device("gpu")
+    gpu.set_kernel_backend(backend)
+    gpu.set_precision(precision)
+    solver = make_solver("vlm")
+    ac = vt.Aircraft(surfaces=[_wing()])
+    ac.compute_reference_values()
+    st = vt.SolverSettings(solver_type="vlm", n_chord=3, spacing="cosine", wake_alignment="body",
+                           use_symmetry=False)
+    cond = vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.0))
+
+    def solve(lattice):
+        result = solver.solve_lattice(lattice, cond, st, ac.S_ref, ac.b_ref, ac.c_ref)
+        dispatch = result.details["dispatch"]
+        assert dispatch["device"] == "gpu"
+        assert dispatch["precision"] == precision
+        assert dispatch["backends"]["trefftz"] == backend
+        return result
+
+    lat = build_lattice(ac, st, n_chord=st.n_chord)
+    device = engine.device_lattice(lat, precision)
+    if original_first:
+        original = solve(lat)
+    right = lat.te_right.copy()
+    right[-2, 0] += 0.1
+    moved = replace(lat, te_right=right)
+    changed = solve(moved)
+    if not original_first:
+        original = solve(lat)
+    _check_drag(original, solve(replace(lat, geom_cache={})))
+    _check_drag(changed, solve(replace(moved, geom_cache={})))
+    assert original.totals.CDi != changed.totals.CDi
+    assert engine.device_lattice(lat, precision) is device
+    assert engine.device_lattice(moved, precision) is not device
 
 
 @pytest.mark.slow

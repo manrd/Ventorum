@@ -668,15 +668,18 @@ class VortexLattice:
     fixed_control_points: bool = False
 
     def __post_init__(self) -> None:
-        """Keep Trefftz data local to the geometry that produced them.
+        """Keep Trefftz and device data local to the geometry that produced them.
 
         ``dataclasses.replace`` can pass the old cache with new trailing
-        edges. Copy the other entries so neither lattice can fill the
-        other's cache. Shallow copies from the lattice cache still share it.
+        edges. Each device lattice holds both the geometry and its wake.
+        Only shallow copies from the lattice cache can share these data.
         """
+        from ventorum.gpu.memory import GPU_KEYS
+
+        local = ("trefftz_core_data", *GPU_KEYS)
         self.geom_cache = {
             key: value for key, value in self.geom_cache.items()
-            if not (isinstance(key, tuple) and key[:1] == ("trefftz_core_data",))
+            if not (isinstance(key, tuple) and key and key[0] in local)
         }
 
     @property
