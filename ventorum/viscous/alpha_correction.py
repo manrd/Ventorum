@@ -537,11 +537,12 @@ class _StripPolars:
     :meth:`resolve` call, and :meth:`fallback_note` gives the trust note.
     """
 
-    def __init__(self, polars: Any, aircraft: Aircraft) -> None:
+    def __init__(self, polars: Any, aircraft: Aircraft, *, coupled: bool = False) -> None:
         if polars is None:
             raise ValueError("polars must be a PolarTable, a SectionPolarSource, an airfoil or a dict.")
         self.polars = polars
         self.aircraft = aircraft
+        self._coupled = coupled
         self._memo: dict[Any, TabulatedAirfoil] = {}
         self._source_dropped: dict[Any, int] = {}
         self._last_dropped: dict[int, int] = {}
@@ -778,6 +779,7 @@ class _StripPolars:
         uses_height = np.zeros(n, dtype=bool)
         h_over_c = np.full(n, np.nan)
         jobs: dict[Any, tuple[Any, Any, float, tuple | None, float | None]] = {}
+        mapped: dict[int, tuple[Any, str]] = {}
         pending: list[tuple[int, list[tuple[Any, float]]]] = []
         for i, s in enumerate(strips):
             if ground is not None:
@@ -842,8 +844,17 @@ class _StripPolars:
                 flap = None if flap_deg == 0.0 else (hinge, SOURCE_Y_HINGE, flap_deg)
                 h_arg = round(float(h_read[i]), 6) if with_height else None
                 keys = []
+                keep_reference = _takes_shape(cand)
                 for spec, w in _strip_sections(self.aircraft, lattice, s):
-                    section, skey = _source_section(spec, keep_reference=_takes_shape(cand))
+                    # The same wing section can bracket many strips. Map
+                    # its points once here. The polar memo still compares
+                    # the contents across sections and flight conditions.
+                    if keep_reference and not isinstance(spec, str):
+                        if id(spec) not in mapped:
+                            mapped[id(spec)] = _source_section(spec, keep_reference=True)
+                        section, skey = mapped[id(spec)]
+                    else:
+                        section, skey = _source_section(spec, keep_reference=keep_reference)
                     key = (id(cand), skey, round(re_s, 3), flap, h_arg)
                     if key not in self._memo:
                         jobs[key] = (cand, section, re_s, flap, h_arg)
@@ -904,6 +915,14 @@ class _StripPolars:
         if not jobs:
             return
 
+        from ventorum.aero.polar_source_v2d import _strip_batch, _warning_caller
+
+        # A solver callback can request another set of polars. Even a
+        # single direct job must bypass the outer warning recorder.
+        caller = _warning_caller.get()
+        if caller is not None:
+            return caller.copy().run(self._run_jobs, jobs)
+
         def run(item):
             key, (src, section, re_s, flap, h_arg) = item
             kwargs: dict[str, Any] = {"flap": flap}
@@ -915,8 +934,17 @@ class _StripPolars:
                 polar = _SourcePolar.wrap(polar, src, SOURCE_ALPHAS_DEG, **inputs)
             return key, polar
 
-        items = list(jobs.items())
-        results = run_source_jobs(run, items, all(_takes_shape(job[0]) for _, job in items))
+        # Angles far from the strip reads still set the stall limits,
+        # the gap counts and the transition resolution warning.
+        batch = None
+        shapes = all(_takes_shape(job[0]) for job in jobs.values())
+        if len(jobs) > 1 and shapes:
+            batch = _strip_batch(list(jobs.values()), SOURCE_ALPHAS_DEG, self._coupled)
+        if batch is None:
+            results = run_source_jobs(run, list(jobs.items()), shapes)
+        else:
+            results = zip(jobs, batch)
+        n_requested = np.unique(SOURCE_ALPHAS_DEG).size
         for key, polar in results:
             if len(np.asarray(polar.alpha)) < 2:
                 raise ValueError(
@@ -924,7 +952,7 @@ class _StripPolars:
                 )
             self._memo[key] = polar
             # The source computed SOURCE_ALPHAS_DEG: the angles it dropped (its last_dropped).
-            self._source_dropped[key] = int(np.unique(SOURCE_ALPHAS_DEG).size - np.unique(np.asarray(polar.alpha)).size)
+            self._source_dropped[key] = int(n_requested - np.unique(np.asarray(polar.alpha)).size)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -3037,7 +3065,7 @@ def solve_viscous(
         return []
 
     solver = make_solver("vlm" if model_str == "vlm" else "linear")
-    resolver = _StripPolars(polars, aircraft_obj)
+    resolver = _StripPolars(polars, aircraft_obj, coupled=True)
     fact = _Factorization()
     in_ground = any(c.h is not None for c in cond_list)
     warned: set[str] = set()
@@ -3312,7 +3340,9 @@ class _PanelCoupling:
             geometry.mesh, self.maps, self.lattice, self.strips, curves=True,
         )
         self.geometry = geometry
-        self.resolver = _StripPolars(self.polars, aircraft)
+        # The moment-only solve also uses the section coefficients in
+        # the final loads. Keep the same 2D arithmetic as the direct source.
+        self.resolver = _StripPolars(self.polars, aircraft, coupled=True)
         if self.moment_only:
             # Keep the native panel solve. No strip response or lift target is needed.
             return

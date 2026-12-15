@@ -59,8 +59,16 @@ import copy
 import functools
 import hashlib
 import inspect
+import logging
+import sys
+import warnings
+from collections import defaultdict, deque
 from collections.abc import Sequence
+from contextlib import contextmanager
+from contextvars import Context, ContextVar, copy_context
+from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -68,11 +76,13 @@ import numpy as np
 from ventorum.aero.polar_cache import PolarCache
 from ventorum.aero.polar_table import _SourcePolar
 from ventorum.aero.xfoil_runner import check_flap
-from ventorum.airfoil import airfoil
+from ventorum.airfoil import AirfoilShape, airfoil
 from ventorum.airfoil.naca import is_naca_designation
 from ventorum.core.datatypes import TabulatedAirfoil
 from ventorum.panel2d.solver import check_point
 from ventorum.panel2d.viscous import (
+    TransitionResolutionWarning,
+    _RESOLUTION_CHECKS,
     _check_viscous_inputs,
     _warn_low_re,
     check_base_drag,
@@ -97,6 +107,11 @@ _FINGERPRINT_PACKAGES = ("panel2d", "ibl2d", "airfoil")
 #: Inputs of the 2D solver that :meth:`Ventorum2DPolarSource.polar` sets
 #: itself; they are not accepted as options.
 _NAMED_SOLVER_INPUTS = frozenset({"bodies", "alpha_deg", "Re", "mach", "height"})
+
+# The public batch returns rows but emits its diagnostics as warnings.
+# A process-wide recorder can take warnings from any other thread.
+_CONTEXT_AWARE_WARNINGS = bool(getattr(sys.flags, "context_aware_warnings", False))
+_warning_caller: ContextVar[Context | None] = ContextVar("v2d_warning_caller", default=None)
 
 
 def _first_reason(result: Any) -> str:
@@ -219,7 +234,10 @@ def gap_mask(requested_deg: Sequence[float] | np.ndarray, kept_deg: Sequence[flo
     kept = np.unique(np.asarray(kept_deg, dtype=float))
     if kept.size < 2:
         return np.zeros(0, dtype=bool)
-    is_kept = np.array([bool(np.any(np.isclose(kept, a, rtol=0.0, atol=1e-6))) for a in req])
+    # The nearest kept knot is on one side of the insertion point.
+    pos = np.searchsorted(kept, req)
+    is_kept = np.isclose(kept[np.maximum(pos - 1, 0)], req, rtol=0.0, atol=1e-6)
+    is_kept |= np.isclose(kept[np.minimum(pos, kept.size - 1)], req, rtol=0.0, atol=1e-6)
     dropped = req[~is_kept]
     mask = np.zeros(kept.size - 1, dtype=bool)
     if dropped.size:
@@ -262,6 +280,273 @@ def _reference_key(shape: Any) -> list[float] | None:
     if ref is None:
         return None
     return [*ref.leading_edge, *ref.trailing_edge, float(ref.chord_ref)]
+
+
+@dataclass
+class _Sweep:
+    """Keep the clean and solved sections with the requested angles [deg]."""
+
+    clean: AirfoilShape
+    shape: AirfoilShape
+    angles: np.ndarray
+    inputs: dict[str, Any]
+    settings: dict[str, Any]
+    payload: dict[str, Any] | None
+    can_continue: bool
+
+
+def _kept_rows(requested, solved, usable):
+    """Match the requested angles [deg] to usable rows, at most once per row."""
+    # Both direct solvers return the input angles in order. Only a
+    # different grid needs the search for the closest unused row.
+    if np.array_equal(requested, solved):
+        return np.flatnonzero(usable)
+    used = set()
+    kept = []
+    for a in requested:
+        dist = np.abs(solved - a)
+        matches = np.flatnonzero(dist <= 1e-6)
+        matches = matches[[int(m) not in used for m in matches]] if matches.size else matches
+        if matches.size:
+            idx = int(matches[np.argmin(dist[matches])])
+            used.add(idx)
+            if usable[idx]:
+                kept.append(idx)
+    return np.asarray(kept, dtype=int)
+
+
+def _sequence_key(sweep: _Sweep) -> tuple:
+    """Identify one physical continuation on the common angle grid.
+
+    The prepared points and the stored reference set the chord, moment
+    point and pivot. The solver has no other geometry inputs here.
+    Keep the exact flow and solver settings. The name and the provider
+    belong to the request and do not affect the 2D equations.
+    """
+    ref = _reference_key(sweep.shape)
+    return (sweep.shape.coords.tobytes(), None if ref is None else tuple(ref),
+            sweep.inputs["Re"], sweep.inputs["height"], tuple(sweep.settings.items()))
+
+
+def _strip_warnings(groups, notes):
+    """Collect one set of warnings per distinct physical sequence.
+
+    The batch reports the resolution summary before failed angles.
+    Only the original warning has the station intervals of the
+    resolution check. The batch adds an input correction to each
+    row reason before it returns the results.
+    """
+    # Match angle warnings by type and angle. Sequences with the
+    # same warning at the same angle report it in submission order.
+    angles = defaultdict(deque)
+    summaries = deque()
+    inputs = defaultdict(deque)
+    prefix = "solve_viscous_batch: alpha = "
+    for note in notes:
+        text = str(note)
+        if isinstance(note, TransitionResolutionWarning):
+            summaries.append(note)
+        elif text.startswith(prefix):
+            angle, _, reason = text[len(prefix):].partition(" deg")
+            kind = ("failure" if reason.startswith(" did not converge:")
+                    else reason.removeprefix(": ").partition(":")[0])
+            angles[kind, angle].append(note)
+        else:
+            inputs[text].append(note)
+
+    output = []
+    for rows in groups:
+        issued = [queue.popleft() for text, queue in inputs.items() if queue and text in rows[0].reason]
+        # The batch visits negative angles from zero downwards. The
+        # direct source reports each warning type in input angle order.
+        failures = (("failure", r) for r in rows if not r.converged)
+        wake = (("near-wake sawtooth", r) for r in rows if r.converged and "near-wake sawtooth" in r.reason)
+        transition = (("transition rule", r) for r in rows if r.converged
+                      for part in r.reason.split("; ") if part.startswith("transition rule:"))
+        for kind, row in (*failures, *wake, *transition):
+            queue = angles[kind, f"{row.alpha:g}"]
+            if queue:
+                issued.append(queue.popleft())
+        if summaries and any(value > limit for r in rows if r.converged
+                             for key, _, limit in _RESOLUTION_CHECKS for value in getattr(r, key)):
+            issued.append(summaries.popleft())
+        output.append(issued)
+    # Keep any solver diagnostic that has no matching row.
+    for queue in (*inputs.values(), *angles.values(), summaries):
+        for note in queue:
+            _source_warning(note)
+    return output
+
+
+def _source_warning(note):
+    """Keep the category and public text of a direct source warning."""
+    message = str(note).replace("solve_viscous_batch:", "solve_viscous:", 1)
+    warnings.warn(message, type(note), stacklevel=2)
+
+
+class _SectionDiagnostics:
+    """Match the message and category of a 2D diagnostic in a local warning filter.
+
+    The warning filter calls the message pattern before the category
+    check. Save a message only when both parts match. In particular, a
+    different warning class can quote the text of a solver diagnostic.
+    """
+
+    def __init__(self, solver):
+        self.prefix = solver + ": "
+        self.notes = []
+        self.pending = None
+
+    def match(self, text):
+        """Select the messages of the solver that runs in this context."""
+        self.pending = None
+        if text.startswith(("Irregular leading-edge curvature.", "Irregular surface curvature.")):
+            self.pending = UserWarning(text)
+        elif text.startswith(self.prefix):
+            detail = text[len(self.prefix):]
+            if detail.startswith("transition resolution:"):
+                self.pending = TransitionResolutionWarning(text)
+            elif detail.startswith("alpha = ") and detail.partition(" deg")[2].startswith(
+                (" did not converge:", ": near-wake sawtooth:", ": transition rule:")
+            ):
+                self.pending = UserWarning(text)
+        return self.pending is not None
+
+    def __subclasscheck__(self, category):
+        pending = self.pending
+        self.pending = None
+        if type(pending) is not category:
+            return False
+        # A callback can quote a solver warning verbatim. Only the
+        # solver entry point and its 2D helpers own these diagnostics.
+        issuer = sys._getframe(1)
+        if ((issuer.f_back is None or issuer.f_back.f_code is not _strip_batch.__code__)
+                and not issuer.f_globals.get("__name__", "").startswith("ventorum.panel2d.")):
+            return False
+        self.notes.append(pending)
+        return True
+
+
+def _warning_filters():
+    """Return the active filter list on interpreters with local or global filters."""
+    get_filters = getattr(warnings, "_get_filters", None)
+    return get_filters() if get_filters is not None else warnings.filters
+
+
+@contextmanager
+def _capture_warnings(solver):
+    """Collect solver diagnostics without replacing the caller's warning handler."""
+    # A nested source call must deliver its warnings to the original
+    # caller, outside this batch's recorder.
+    token = _warning_caller.set(copy_context())
+    diagnostics = _SectionDiagnostics(solver)
+    try:
+        previous = _warning_filters()
+        with warnings.catch_warnings():
+            filters = _warning_filters()
+            if filters is previous:
+                # The interpreter does not expose the local filter list.
+                yield None
+                return
+            # Use the same object for the message and category checks.
+            # A non-match goes straight to the caller's filters and handler.
+            filters.insert(0, ("ignore", diagnostics, diagnostics, None, 0))
+            mutated = getattr(warnings, "_filters_mutated", None)
+            if mutated is not None:
+                mutated()
+            yield diagnostics.notes
+    except Exception:
+        for note in diagnostics.notes:
+            _source_warning(note)
+        raise
+    finally:
+        _warning_caller.reset(token)
+
+
+def _strip_batch(jobs, angles, coupled=False) -> list[_SourcePolar] | None:
+    """Solve independent live strip sweeps on the common grid [deg].
+
+    Keep each continuation sequence intact. The CPU batch uses the
+    measured panel2d worker plan. Use the direct sources if the
+    interpreter cannot record the warnings of this call in isolation.
+    V1 needs the reference arithmetic for strip residuals and moments.
+    """
+    from ventorum.panel2d import vii
+
+    # Respect custom polar methods and the disk cache. A section with
+    # at most 120 points can need a second solve mesh (see _sparse_mesh).
+    # Keep the direct solver for that check and for the low-Re LU order.
+    if any(type(src) is not Ventorum2DPolarSource or src._cache is not None
+           or src._n_panels < 120 or re <= vii._FULL_LU_RE for src, _, re, _, _ in jobs):
+        return None
+
+    from ventorum import gpu
+
+    device = "cuda" if gpu.get_device() == "gpu" and gpu.available() else "cpu"
+    if device == "cuda" and (coupled or any(flap is not None and height is not None
+                                            for _, _, _, flap, height in jobs)):
+        # Even a converged clean section can change which side of the
+        # tolerance a residual falls on. This also changes the next start.
+        logging.getLogger(__name__).debug(
+            "Use CPU float64 for live 2D sections to preserve V1 stopping decisions and section moments."
+        )
+        device = "cpu"
+    if not _CONTEXT_AWARE_WARNINGS:
+        logging.getLogger(__name__).debug(
+            "Use direct 2D sources because warning capture is process-wide."
+        )
+        return None
+
+    from ventorum.panel2d.viscous_batch import ViscousCase, solve_viscous_batch
+
+    requests = []
+    indices = {}
+    sweeps = []
+    cases = []
+    for src, section, re, flap, height in jobs:
+        sweep = src._prepare(section, re, angles, 0.0, flap, height, {})
+        key = _sequence_key(sweep)
+        if key not in indices:
+            indices[key] = len(sweeps)
+            sweeps.append(sweep)
+            opts = sweep.settings.copy()
+            opts.pop("backend")
+            cases.extend(ViscousCase(sweep.shape, float(a), re, height=height, **opts) for a in sweep.angles)
+        requests.append((src, sweep, indices[key]))
+
+    with _capture_warnings("solve_viscous_batch") as notes:
+        if notes is None:
+            logging.getLogger(__name__).debug("Use direct 2D sources because local warning filters are unavailable.")
+            return None
+        rows = solve_viscous_batch(cases, device=device, dtype="float64")
+
+    size = len(sweeps[0].angles)
+    groups = [rows[start:start + size] for start in range(0, len(rows), size)]
+    messages = _strip_warnings(groups, notes)
+    results = []
+    for sweep, group, issued in zip(sweeps, groups, messages, strict=True):
+        # CUDA round-off can change the retry path and the failure
+        # reason. Only that sequence needs the direct continuation.
+        if device == "cuda" and any(not r.converged or any(t in r.reason for t in _UNUSABLE_NOTES)
+                                    for r in group):
+            with _capture_warnings("solve_viscous") as issued:
+                res = solve_viscous(sweep.shape, sweep.angles, sweep.inputs["Re"], mach=0.0,
+                                    height=sweep.inputs["height"], **sweep.settings)
+        else:
+            res = SimpleNamespace(**{
+                name: [getattr(row, name) for row in group]
+                for name in ("alpha", "Cl", "Cl_circulation", "Cd", "Cm", "converged", "reason")
+            })
+        results.append((res, issued))
+
+    # Each request keeps its own provider, input geometry and retry.
+    polars = []
+    for src, sweep, index in requests:
+        res, issued = results[index]
+        for note in issued:
+            _source_warning(note)
+        polars.append(src._finish(sweep, res))
+    return polars
 
 
 class Ventorum2DPolarSource:
@@ -520,6 +805,17 @@ class Ventorum2DPolarSource:
             the pressure lift [-] and ``Cl_circulation_data`` holds the
             circulation lift ``2 Gamma / c`` [-].
         """
+        sweep = self._prepare(section, Re, alphas_deg, mach, flap, height, options)
+        if isinstance(sweep, _SourcePolar):
+            return sweep
+        res = solve_viscous(
+            sweep.shape, sweep.angles, sweep.inputs["Re"], mach=0.0,
+            height=sweep.inputs["height"], **sweep.settings,
+        )
+        return self._finish(sweep, res)
+
+    def _prepare(self, section, Re, alphas_deg, mach, flap, height, options) -> _Sweep | _SourcePolar:
+        """Check a request and return the cached polar or the inputs of the 2D sweep."""
         try:
             mach_val = float(mach)
         except (TypeError, ValueError):
@@ -577,14 +873,14 @@ class Ventorum2DPolarSource:
         origin, scale = shape.unit_chord_map()
         shape = shape.to_unit_chord()
         settings = _unit_chord_settings(settings, origin, scale)
-        if key_section is None:
+        if self._cache is not None and key_section is None:
             key_section = [
                 [round(float(v), 9) for v in row] for row in shape.coords
             ]
 
         # The key uses the original unit-chord points and the requested
         # panel count and flap. Only a cache miss needs the solved shape.
-        unique_req = np.sort(np.unique(alphas))
+        unique_req = np.unique(alphas)
         payload: dict[str, Any] | None = None
         if self._cache is not None:
             payload = {
@@ -635,17 +931,17 @@ class Ventorum2DPolarSource:
                 y_hinge=flap_tup[1],
             )
 
-        res = solve_viscous(
-            shape,
-            unique_req,
-            re_val,
-            mach=0.0,
-            height=h_val,
-            **settings,
-        )
+        return _Sweep(clean, shape, unique_req, inputs, settings, payload, can_continue)
+
+    def _finish(self, sweep: _Sweep, res: Any) -> _SourcePolar:
+        """Apply the flap retry and the same row checks to direct and batched solutions."""
+        inputs, settings, unique_req = sweep.inputs, sweep.settings, sweep.angles
+        re_val, h_val, flap_tup = inputs["Re"], inputs["height"], inputs["flap"]
+        self.last_flap_continuation = False
+        self.last_notes = ()
         # Without a converged angle the sweep has no warm start. Approach
         # the same section in deflection, then apply the usual row checks.
-        if can_continue and not np.any(res.converged):
+        if sweep.can_continue and not np.any(res.converged):
             from ventorum.panel2d.viscous import solve_viscous_flapped
 
             # These two options only affect input conditioning and output
@@ -656,7 +952,7 @@ class Ventorum2DPolarSource:
             self.last_flap_continuation = True
             self.last_notes = (_first_reason(res),)
             res = solve_viscous_flapped(
-                clean, unique_req, re_val, x_hinge=flap_tup[0], y_hinge=flap_tup[1],
+                sweep.clean, unique_req, re_val, x_hinge=flap_tup[0], y_hinge=flap_tup[1],
                 deflection_deg=flap_tup[2], mach=0.0, height=h_val, **retry,
             )
 
@@ -672,29 +968,8 @@ class Ventorum2DPolarSource:
         res_usable = res_conv & np.array([not any(note in r for note in _UNUSABLE_NOTES) for r in reasons],
                                          dtype=bool)
 
-        kept_alphas: list[float] = []
-        kept_cls: list[float] = []
-        kept_cds: list[float] = []
-        kept_cms: list[float] = []
-        kept_circ: list[float] = []
-
-        used: set[int] = set()
-        for a in unique_req:
-            # The closest solved angle within 1e-6 (no relative tolerance), and
-            # each solved row serves one requested angle only: two close
-            # requested angles never share one row.
-            dist = np.abs(res_alphas - a)
-            matches = np.flatnonzero(dist <= 1e-6)
-            matches = matches[[int(m) not in used for m in matches]] if matches.size else matches
-            if matches.size > 0:
-                idx = int(matches[np.argmin(dist[matches])])
-                used.add(idx)
-                if res_usable[idx]:
-                    kept_alphas.append(float(res_alphas[idx]))
-                    kept_cls.append(float(res_cls[idx]))
-                    kept_cds.append(float(res_cds[idx]))
-                    kept_cms.append(float(res_cms[idx]))
-                    kept_circ.append(float(res_circ[idx]))
+        keep = _kept_rows(unique_req, res_alphas, res_usable)
+        kept_alphas = res_alphas[keep]
 
         n_requested = unique_req.size
         dropped = n_requested - len(kept_alphas)
@@ -704,7 +979,7 @@ class Ventorum2DPolarSource:
         # The Newton tolerance of the solve is part of the provenance: a
         # polar can be computed with a tolerance other than the default (1e-6).
         name = (
-            f"Ventorum-2D {shape.name} Re={re_val:.6g} h={h_str} "
+            f"Ventorum-2D {sweep.shape.name} Re={re_val:.6g} h={h_str} "
             f"tol={float(settings['tol']):g} "
             f"({dropped} of {n_requested} alpha dropped)"
         )
@@ -712,16 +987,16 @@ class Ventorum2DPolarSource:
             name += _CONTINUATION_MARK
         polar = TabulatedAirfoil(
             name=name,
-            alpha=np.radians(np.asarray(kept_alphas, dtype=float)),
-            Cl_data=np.asarray(kept_cls, dtype=float),
-            Cd_data=np.asarray(kept_cds, dtype=float),
-            Cm_data=np.asarray(kept_cms, dtype=float),
+            alpha=np.radians(kept_alphas),
+            Cl_data=res_cls[keep],
+            Cd_data=res_cds[keep],
+            Cm_data=res_cms[keep],
             Re=re_val,
-            Cl_circulation_data=np.asarray(kept_circ, dtype=float),
+            Cl_circulation_data=res_circ[keep],
             gap_mask=gap_mask(unique_req, kept_alphas) if dropped else None,
         )
 
-        if payload is not None and self._cache is not None:
-            self._cache.put(payload, polar)
+        if sweep.payload is not None and self._cache is not None:
+            self._cache.put(sweep.payload, polar)
 
         return _SourcePolar.wrap(polar, self, unique_req, **inputs)
