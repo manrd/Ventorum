@@ -470,10 +470,27 @@ the one-variable polar angle. If a table has a flat or falling interval,
 the rising branch must contain the only rising zero-lift crossing.
 The inverse stops at the first stall on each side. It checks the lift
 with the selected polar method, including custom pressure and
-circulation methods. The one-variable solve extends live tables.
+circulation methods.
+
+The solver inverts the standard linear law analytically. A subclass
+can override `Cl` and supply a curved lift law. In that case the
+solver follows the public method from the force angle towards zero
+lift and the target lift. It checks for a rise at the force angle
+and at the root. Between these angles it samples the curve at the
+source grid spacing and solves for the target in a bracket.
+The search stays in the forward half-plane. Sampling cannot detect
+every turn between samples. The flag `inverse unavailable` means that
+the solver could not verify the inverse and found no evidence of stall.
+
+The one-variable solve extends live tables.
 The moment read uses only the resulting knots. It does not request a
 second extension or extrapolate. The coverage masks describe the
 force solve. The moment check also tests gaps at the inverse angle.
+Before a blend and after an extension, the fixed-lift option checks
+each component for nonfinite moment data. It excludes a bad moment
+column from the shared interpolation. It keeps the lift and drag
+data and reports `nonfinite Cm` on the affected strips. The original
+polar retains its data and calibration.
 
 Check `details["alpha_polar"]` [rad] for the lookup angle
 (NaN if the inverse is unavailable). The one-variable values of

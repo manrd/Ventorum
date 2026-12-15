@@ -1,6 +1,6 @@
 """Check the section moment at prescribed strip lift (Sivells and Neely 1947)."""
 
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 import pytest
@@ -10,7 +10,7 @@ from ventorum.aero.polar_table import _SourcePolar
 from ventorum.core.datatypes import (
     Aircraft, FlightCondition, LiftingSurface, LinearAirfoil, SolverSettings, TabulatedAirfoil, WingSection,
 )
-from ventorum.viscous.alpha_correction import _fixed_lift_angles, solve_viscous
+from ventorum.viscous.alpha_correction import _fixed_lift_angles, _fixed_lift_read, solve_viscous
 
 
 MODELS = ("panel3d", "vlm", "llt")
@@ -291,6 +291,190 @@ class _CustomLine(LinearAirfoil):
         return -0.04 + 0.2 * np.asarray(alpha)
 
 
+@dataclass
+class _CalibratedLine(LinearAirfoil):
+    scale: float = field(init=False, default=1.0)
+
+    def Cl(self, alpha):
+        return self.scale * super().Cl(alpha)
+
+
+class _SlopeOnly(LinearAirfoil):
+    def __init__(self, slope):
+        super().__init__(a0=slope, Cm0=np.nan)
+
+
+def _check_skipped_moment(result, model, static=-0.012):
+    d = result.details
+    assert not d["moment_applied"].any()
+    assert set(d["strip_flags"]) == {"nonfinite Cm"}
+    np.testing.assert_array_equal(d["delta_cm"], 0.)
+    assert np.isfinite([result.totals.Cl, result.totals.Cm, result.totals.Cn]).all()
+    expected = d["cm_section_pressure"] if model == "panel3d" else static
+    np.testing.assert_array_equal(result.spanwise[0].Cm_section, expected)
+
+
+@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize("kind", ["calibrated", "constructor", "finite"])
+def test_custom_polar_keeps_force_state(model, kind):
+    args = _case(half=3., n=4, shape="0012" if model == "panel3d" else None, cm=-0.012)
+    if kind == "constructor":
+        polar = _SlopeOnly(5.)
+    else:
+        polar = _CalibratedLine(a0=6., Cm0=-0.02 if kind == "finite" else np.nan)
+        polar.scale = 0.8
+    base = _base(model, args, polar)
+    result = _fixed(model, args, polar)
+    _same_forces(result, base)
+    if kind == "finite":
+        assert result.details["moment_applied"].all()
+        np.testing.assert_allclose(polar.Cl(result.details["alpha_polar"]), base.spanwise[0].Cl,
+                                   rtol=1e-12, atol=1e-14)
+    else:
+        assert np.isnan(polar.Cm0)
+        _check_skipped_moment(result, model)
+
+
+@pytest.mark.parametrize("model", MODELS)
+def test_invalid_custom_table_retains_lift_method(model):
+    class CalibratedTable(TabulatedAirfoil):
+        def __init__(self, scale, cm):
+            a = np.linspace(-0.3, 0.3, 7)
+            super().__init__(alpha=a, Cl_data=6 * a, Cd_data=a**2, Cm_data=cm)
+            self.scale = scale
+
+        def Cl(self, alpha):
+            return self.scale * super().Cl(alpha)
+
+        def Cl_slope(self, alpha):
+            return self.scale * super().Cl_slope(alpha)
+
+    args = _case(n=4, shape="0012" if model == "panel3d" else None, cm=-0.012)
+    polar = CalibratedTable(0.8, np.nan)
+    result = _fixed(model, args, polar)
+    _same_forces(result, _base(model, args, CalibratedTable(0.8, -0.02)))
+    _check_skipped_moment(result, model)
+    assert np.isnan(polar.Cm_data) and polar._interp is None
+
+
+@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize("extend", [False, True])
+def test_nonfinite_live_component_before_blend(model, extend, monkeypatch):
+    from ventorum.viscous import alpha_correction
+
+    class Source:
+        def __init__(self, bad):
+            self.bad = bad
+
+        def polar(self, *, section, alphas_deg, **kwargs):
+            a = np.radians(alphas_deg)
+            tip = section == "naca 0010"
+            cm = np.nan if self.bad and tip else -0.02
+            return TabulatedAirfoil(alpha=a, Cl_data=(5 if tip else 4) * a, Cd_data=0.01 + a**2, Cm_data=cm)
+
+    ac, cond, st = _case(half=3., n=4, shape="0012", cm=-0.012)
+    ac.surfaces[0].sections[-1].shape = "0010"
+    if extend:
+        monkeypatch.setattr(alpha_correction, "SOURCE_ALPHAS_DEG", np.arange(-5., 6.))
+        cond = replace(cond, alpha=np.radians(8.))
+    args = ac, cond, replace(st, n_chord=8)
+    base = _base(model, args, Source(False))
+    result = _fixed(model, args, Source(True))
+    assert bool(base.details["polar_extended"]) == extend
+    assert result.details["polar_extended"] == base.details["polar_extended"]
+    _same_forces(result, base)
+    # The multirow VLM resolves the supplied shapes on its mean surface.
+    # It has no separate static airfoil couple.
+    _check_skipped_moment(result, model, static=0. if model == "vlm" else -0.012)
+
+
+@pytest.mark.parametrize("model", MODELS)
+def test_new_invalid_component_after_extension(model, monkeypatch):
+    """Check the merged source tables before the resolver blends them again."""
+    from ventorum.viscous import alpha_correction
+
+    class Source:
+        def polar(self, *, alphas_deg, **kwargs):
+            a = np.radians(alphas_deg)
+            return TabulatedAirfoil(alpha=a, Cl_data=4 * a, Cd_data=0.01 + a**2, Cm_data=-0.02)
+
+    extend = alpha_correction.extend_sources
+
+    def damaged_extension(*args):
+        results = extend(*args)
+        for enlarged, _ in results.values():
+            enlarged.Cm_data = np.nan
+        return results
+
+    monkeypatch.setattr(alpha_correction, "SOURCE_ALPHAS_DEG", np.arange(-5., 6.))
+    ac, cond, st = _case(n=4, shape="0012", cm=-0.012)
+    args = ac, replace(cond, alpha=np.radians(8.)), replace(st, n_chord=8)
+    base = _base(model, args, Source())
+    monkeypatch.setattr(alpha_correction, "extend_sources", damaged_extension)
+    result = _fixed(model, args, Source())
+    assert result.details["polar_extended"] == base.details["polar_extended"] != []
+    _same_forces(result, base)
+    _check_skipped_moment(result, model, static=0. if model == "vlm" else -0.012)
+
+
+@pytest.mark.parametrize("model", MODELS)
+def test_curved_public_lift_is_attached(model):
+    class Curved(LinearAirfoil):
+        def Cl(self, alpha):
+            return 5.5 * alpha - 3 * alpha**3
+
+        def Cm(self, alpha):
+            return -0.05 + 0.13 * alpha
+
+    args = _case(half=3., n=4, shape="0012" if model == "panel3d" else None)
+    polar = Curved(a0=5.5)
+    base = _base(model, args, polar)
+    result = _fixed(model, args, polar)
+    _same_forces(result, base)
+    d = result.details
+    assert not d["post_stall_strips"].any()
+    assert set(d["strip_flags"]) == {"attached"}
+    assert d["moment_applied"].all()
+    angles = d["alpha_polar"]
+    assert np.all(5.5 - 9 * angles**2 > 0)
+    np.testing.assert_allclose(polar.Cl(angles), base.spanwise[0].Cl, rtol=1e-12, atol=1e-14)
+    np.testing.assert_allclose(d["cm_section_inviscid"] + d["delta_cm"], polar.Cm(angles),
+                               rtol=1e-12, atol=1e-14)
+
+
+def test_unavailable_inverse_is_not_stall():
+    class Jump(LinearAirfoil):
+        def Cl(self, alpha):
+            return 5 * alpha + (0.6 if alpha >= 0.03 else 0.)
+
+    polar = Jump(a0=5.)
+    clear = np.array([False])
+    angles, flags, change = _fixed_lift_read(
+        [polar], [[polar]], np.array([0.3]), np.array([0.06]), clear, np.array([-0.02]), clear, clear, clear,
+    )
+    assert np.isnan(angles[0]) and flags[0] == "inverse unavailable" and change[0] == 0.
+
+
+def test_custom_inverse_distinguishes_a_falling_law_from_a_limited_domain():
+    class Limited(LinearAirfoil):
+        def Cl(self, alpha):
+            return 5 * alpha if abs(alpha) < 0.07 else np.nan
+
+    class Falling(LinearAirfoil):
+        def Cl(self, alpha):
+            return 1 - 5 * alpha
+
+    polars = [Limited(), Falling()]
+    clear = np.zeros(2, dtype=bool)
+    angles, flags, change = _fixed_lift_read(
+        polars, [[p] for p in polars], np.array([0.4, 0.7]), np.full(2, 0.06), clear,
+        np.zeros(2), clear, clear, clear,
+    )
+    assert np.isnan(angles).all()
+    assert list(flags) == ["inverse unavailable", "post-stall, non-unique"]
+    np.testing.assert_array_equal(change, 0.)
+
+
 @pytest.mark.parametrize("model", MODELS)
 @pytest.mark.parametrize("kind", ["linear", "pressure", "circulation"])
 def test_inverse_uses_the_public_lift_law(model, kind):
@@ -520,6 +704,33 @@ def test_fixed_lift_preserves_pressure_kutta_solution():
     np.testing.assert_allclose(polar.Cl(d["alpha_polar"]), base.spanwise[0].Cl, rtol=1e-12, atol=1e-14)
     pressure = _base("panel3d", args, replace(polar, Cm_data=None))
     assert abs(result.totals.Cm - pressure.totals.Cm) > 1e-3
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+@pytest.mark.parametrize("model", MODELS)
+def test_calibrated_polar_cuda(model):
+    if not gpu.available():
+        pytest.skip(gpu.unavailable_reason())
+    device, precision = gpu.get_device(), gpu._precision
+    ac, case, st = _case(n=4, shape="0012" if model == "panel3d" else None, cm=-0.012)
+    args = ac, case, replace(st, panel_backend="gpu", n_chord=8)
+    polar = _CalibratedLine(a0=6., Cm0=np.nan)
+    polar.scale = 0.8
+    try:
+        gpu.set_device("gpu")
+        for kind in ("float64", "float32"):
+            gpu.set_precision(kind)
+            base = _base(model, args, polar)
+            result = _fixed(model, args, polar)
+            assert result.details["dispatch"]["device"] == "gpu"
+            assert result.details["dispatch"]["precision"] == kind
+            _same_forces(result, base)
+            _check_skipped_moment(result, model)
+    finally:
+        gpu.set_device(device)
+        gpu.set_precision(precision)
+        gpu.release()
 
 
 @pytest.mark.gpu

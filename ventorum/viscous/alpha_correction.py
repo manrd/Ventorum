@@ -544,11 +544,13 @@ class _StripPolars:
     :meth:`resolve` call, and :meth:`fallback_note` gives the trust note.
     """
 
-    def __init__(self, polars: Any, aircraft: Aircraft) -> None:
+    def __init__(self, polars: Any, aircraft: Aircraft, *, fixed_lift: bool = False) -> None:
         if polars is None:
             raise ValueError("polars must be a PolarTable, a SectionPolarSource, an airfoil or a dict.")
         self.polars = polars
         self.aircraft = aircraft
+        self._fixed_lift = fixed_lift
+        self._force_tables = {}
         self._memo: dict[Any, TabulatedAirfoil] = {}
         self._source_dropped: dict[Any, int] = {}
         self._last_dropped: dict[int, int] = {}
@@ -564,6 +566,37 @@ class _StripPolars:
         self.last_fallback = np.zeros(0, dtype=bool)
         self.last_steep = np.zeros(0, dtype=bool)
         self.last_components: list[list[Any]] = []
+
+    def _force_polar(self, i, polar):
+        """Keep the lift and drag laws when a moment coefficient is not finite."""
+        if not self._fixed_lift or not _invalid_moment_data(polar):
+            return polar
+        self.last_invalid_cm[i] = True
+        if isinstance(polar, LinearAirfoil):
+            # The force lookup does not use Cm0. Keep the original object.
+            return polar
+        # A table builds all interpolators together. Give the force lookup
+        # a separate cache without Cm. Keep subclass state and source links.
+        # The normal copy calls clone(), which can discard the subclass.
+        key = id(polar)
+        if key not in self._force_tables:
+            self._memo_inputs[key] = polar
+            view = object.__new__(type(polar))
+            attrs, slots = object.__getstate__(polar)
+            if attrs:
+                vars(view).update(attrs)
+            for name, value in slots.items():
+                object.__setattr__(view, name, value)
+            view.Cm_data = None
+            self._force_tables[key] = view
+        return self._force_tables[key]
+
+    def _combine(self, i):
+        """Blend the force tables after the first read or a live extension."""
+        parts = self.last_components[i]
+        if len(parts) == 1:
+            return parts[0]
+        return self._force_polar(i, blend_tabulated(*parts, self._blend_weights[i]))
 
     def check_keys(self, lattice: VortexLattice) -> None:
         """Refuse dict keys that match no strip, surface or airfoil name.
@@ -724,11 +757,12 @@ class _StripPolars:
                 continue
             for j, p in enumerate(parts):
                 if id(p) in replacements:
-                    parts[j], dropped = replacements[id(p)]
+                    enlarged, dropped = replacements[id(p)]
+                    parts[j] = self._force_polar(i, enlarged)
                     self._last_dropped[id(parts[j])] = dropped
                     self._polar_counts[id(parts[j])] = self._polar_counts.get(id(p), 1)
                     changed |= parts[j] is not p
-            polars[i] = parts[0] if len(parts) == 1 else blend_tabulated(*parts, self._blend_weights[i])
+            polars[i] = self._combine(i)
         return changed
 
     def resolve(
@@ -768,6 +802,7 @@ class _StripPolars:
         self.last_fallback = np.zeros(n, dtype=bool)
         self.last_steep = np.zeros(n, dtype=bool)
         self.last_components = [[] for _ in range(n)]
+        self.last_invalid_cm = np.zeros(n, dtype=bool)
         self._last_dropped = {}
         self._polar_counts = {}
         self._shifted = {}
@@ -816,11 +851,13 @@ class _StripPolars:
                     polar, uses = self._from_table(cand, re_s, flap_deg, hinge, h_read[i], ground)
                     self._table_memo[key] = (polar, uses, int(cand.last_dropped))
                 out[i], uses_height[i], dropped = self._table_memo[key]
+                out[i] = self._force_polar(i, out[i])
                 cand.last_dropped = dropped
                 ident = id(out[i])
                 self._last_dropped[ident] = dropped
                 self._polar_counts[ident] = self._polar_counts.get(ident, 0) + 1
             elif isinstance(cand, (TabulatedAirfoil, LinearAirfoil)):
+                cand = self._force_polar(i, cand)
                 if require_cm and isinstance(cand, TabulatedAirfoil) and cand.Cm_data is None:
                     raise ValueError(f"Two-variable decambering needs Cm data on strip {s}.")
                 if flap_deg == 0.0:
@@ -863,16 +900,14 @@ class _StripPolars:
                 )
         self._run_jobs(jobs)
         for i, keys in pending:
-            if len(keys) == 1:
-                out[i] = self._memo[keys[0][0]]
-            else:
-                (k1, _), (k2, w2) = keys
-                self._blend_weights[i] = w2
-                out[i] = blend_tabulated(self._memo[k1], self._memo[k2], w2)
             # The polars that the strip reads (before a blend): their gap masks give the trust note.
-            self.last_components[i] = [self._memo[k] for k, _ in keys]
+            if len(keys) == 2:
+                self._blend_weights[i] = keys[1][1]
             for k, _ in keys:
-                self._last_dropped[id(self._memo[k])] = self._source_dropped.get(k, 0)
+                part = self._force_polar(i, self._memo[k])
+                self.last_components[i].append(part)
+                self._last_dropped[id(part)] = self._source_dropped.get(k, 0)
+            out[i] = self._combine(i)
         for i in range(n):
             if not self.last_components[i]:
                 self.last_components[i] = [out[i]]
@@ -2319,8 +2354,6 @@ def _solve_condition(
     polars, uses_height, h_over_c = resolver.resolve(
         lattice, strips, condition, ground, speed=speed, require_cm=two_variable, preserve_missing_cm=fixed_lift,
     )
-    if fixed_lift:
-        _exclude_invalid_moments(polars)
     # Circulation with circulation: a polar with circulation lift is read
     # with it, in free air and in ground effect (see the module notes).
     use_circ = _uses_circulation_lift(polars)
@@ -2801,17 +2834,45 @@ def _invalid_moment_data(polar):
     return data is not None and not np.isfinite(data).all()
 
 
-def _exclude_invalid_moments(polars):
-    """Keep a nonfinite moment column out of the shared lift and drag interpolator.
+def _custom_lift_angle(lift, target, a):
+    """Bracket the prescribed lift [-] on the rising branch through angle a [rad].
 
-    The resolver retains the original components for the strip flags.
+    A custom Cl method need not have the slope or the zero of the
+    stored line. Follow the public curve from the force angle towards
+    both zero lift and the target. Use the source grid spacing [rad]
+    for the search. A missing bracket alone gives no evidence of stall.
     """
-    for i, polar in enumerate(polars):
-        if _invalid_moment_data(polar):
-            if isinstance(polar, LinearAirfoil):
-                polars[i] = dataclasses.replace(polar, Cm0=0.0)
-            else:
-                polars[i] = dataclasses.replace(polar, Cm_data=None)
+    step = np.radians(SOURCE_ALPHAS_DEG[1] - SOURCE_ALPHAS_DEG[0])
+    h = np.cbrt(np.finfo(float).eps)
+    value = float(lift(a))
+    if not np.isfinite(value):
+        return np.nan, False
+    angle = a if value == target else np.nan
+    for sign, limit in ((-1, min(0., target)), (1, max(0., target))):
+        x, y = a, value
+        # Check the local slope even when the force solve hit the target.
+        distance = h
+        while True:
+            t = x + sign * distance
+            if abs(t) > np.pi / 2:
+                return np.nan, False
+            z = float(lift(t))
+            if not np.isfinite(z):
+                return np.nan, False
+            rise = sign * (z - y)
+            if rise <= 0:
+                return np.nan, rise < 0
+            if sign * (target - y) > 0 and sign * (z - target) >= 0:
+                angle = brentq(lambda u: float(lift(u)) - target, min(t, x), max(t, x), xtol=1e-15)
+            if sign * (z - limit) >= 0:
+                break
+            x, y, distance = t, z, step
+    left, right = float(lift(angle - h)), float(lift(angle + h))
+    if not np.isfinite([left, right]).all():
+        return np.nan, False
+    if right <= left:
+        return np.nan, right < left
+    return angle, False
 
 
 def _fixed_lift_angles(polars, cl, alpha, circulation):
@@ -2823,22 +2884,23 @@ def _fixed_lift_angles(polars, cl, alpha, circulation):
     """
     angles = np.full_like(alpha, np.nan, dtype=float)
     outside = np.zeros(len(alpha), dtype=bool)
+    stalled = np.zeros(len(alpha), dtype=bool)
     for i, (polar, target, a, circ) in enumerate(zip(polars, cl, alpha, circulation)):
         lift = polar.Cl_circulation if circ else polar.Cl
+        if not np.isfinite(a) or not np.isfinite(target):
+            continue
         if isinstance(polar, LinearAirfoil):
-            slope = polar.a0
-            zero = polar.alpha_L0
-            if type(polar) is not LinearAirfoil:
-                # Recover the line from the public law. A subclass can
-                # change both the intercept and the slope.
-                value = float(lift(zero))
-                step = a - zero if a != zero else 1.0
-                slope = (float(lift(zero + step)) - value) / step
-                if slope > 0:
-                    zero -= value / slope
-            if not np.isfinite(slope) or slope <= 0:
-                continue
-            angle = zero + target / slope
+            if getattr(lift, "__func__", None) is LinearAirfoil.Cl:
+                if not np.isfinite(polar.a0) or polar.a0 <= 0:
+                    stalled[i] = np.isfinite(polar.a0) and polar.a0 <= 0
+                    continue
+                angle = polar.alpha_L0 + target / polar.a0
+            else:
+                try:
+                    angle, stalled[i] = _custom_lift_angle(lift, target, a)
+                except (ValueError, ArithmeticError):
+                    # The method can have a limited domain inside the search.
+                    continue
         else:
             x = polar.tables()[0]
             if _same_interpolation(polar):
@@ -2850,7 +2912,10 @@ def _fixed_lift_angles(polars, cl, alpha, circulation):
             # A flat or falling interval separates rising branches.
             # Reject a later rise even if it contains the solved angle.
             k = np.clip(np.searchsorted(x, a, side="right") - 1, 0, len(x) - 2)
-            if not np.isfinite(y).all() or y[k + 1] <= y[k]:
+            if not np.isfinite(y).all():
+                continue
+            if y[k + 1] <= y[k]:
+                stalled[i] = True
                 continue
             breaks = np.flatnonzero(np.diff(y) <= 0)
             split = np.searchsorted(breaks, k)
@@ -2861,9 +2926,11 @@ def _fixed_lift_angles(polars, cl, alpha, circulation):
                 # zero crossings do not identify a unique attached branch.
                 zeros = np.flatnonzero((y[:-1] <= 0) & (y[1:] > 0))
                 if len(zeros) != 1 or not lo <= zeros[0] < hi:
+                    stalled[i] = True
                     continue
             if target < y[lo] or target > y[hi]:
                 outside[i] = (target < y[lo] and lo == 0) or (target > y[hi] and hi == len(x) - 1)
+                stalled[i] = not outside[i]
                 continue
             j = np.searchsorted(y[lo:hi + 1], target) + lo
             # Keep exact knots out of adjacent gaps.
@@ -2872,10 +2939,11 @@ def _fixed_lift_angles(polars, cl, alpha, circulation):
             )
             slope = polar.Cl_circulation_slope(angle) if circ else polar.Cl_slope(angle)
             if not np.isfinite(slope) or slope <= 0:
+                stalled[i] = np.isfinite(slope) and slope <= 0
                 continue
         if np.isfinite(angle) and np.isclose(lift(angle), target, atol=1e-14, rtol=1e-12):
             angles[i] = angle
-    return angles, ~np.isfinite(angles) & ~outside, outside
+    return angles, stalled, outside
 
 
 def _apply_couple(result, aircraft, area, chord, axes, q_ratio, delta_cm):
@@ -2894,7 +2962,7 @@ def _apply_couple(result, aircraft, area, chord, axes, q_ratio, delta_cm):
 
 
 def _fixed_lift_read(polars, components, cl, alpha, circ, inv, stalled, outside, gap, *,
-                     curve_outside=None, reverse=False):
+                     invalid_cm=False, curve_outside=None, reverse=False):
     """Read the polar couple at the solved strip lift (Sivells and Neely 1947).
 
     The input angle [rad] and coverage masks describe the force
@@ -2905,8 +2973,8 @@ def _fixed_lift_read(polars, components, cl, alpha, circ, inv, stalled, outside,
     gaps = np.array([any(getattr(p, "has_gaps", False) and p.in_gap(a) for p in parts)
                      for parts, a in zip(components, angles)])
     flags = _moment_flags(polars, stalled | post, outside | held, gap | gaps)
-    invalid = [any(_invalid_moment_data(p) for p in parts) for parts in components]
-    flags = np.where(invalid, "nonfinite Cm", flags)
+    flags[(flags == FLAG_ATTACHED) & ~np.isfinite(angles)] = "inverse unavailable"
+    flags = np.where(invalid_cm, "nonfinite Cm", flags)
     if curve_outside is not None:
         flags = np.where(curve_outside, "outside attached section curve", flags)
     if reverse:
@@ -2966,6 +3034,7 @@ def _lattice_fixed_lift(result, model, aircraft, lattice, height, polars, strips
         polars, resolver.last_components, cl[strips], d["alpha_eff"][strips],
         d["strip_circulation_lift"][strips], inv[strips], d["post_stall_strips"][strips],
         d["outside_table_strips"][strips], d["polar_gap_strips"][strips],
+        invalid_cm=resolver.last_invalid_cm,
     )
     change = full(change)
     couple = np.where(np.isfinite(static), static, 0.0) + change
@@ -3135,7 +3204,10 @@ def solve_viscous(
         strip keeps its pressure moment. See ``strip_flags`` for the reason.
         For ``"fixed_lift"``, the same mask and increments apply.
         ``alpha_polar`` [rad] gives the polar angle at fixed lift
-        (NaN if the inversion failed). ``alpha_eff`` [rad] gives the
+        (NaN if the inversion failed). The strip flag
+        ``inverse unavailable`` indicates that the solver could not
+        verify a rising root without evidence of stall.
+        ``alpha_eff`` [rad] gives the
         one-variable polar angle. ``cm_section_inviscid`` [-] gives the
         equivalent static moment before the correction.
 
@@ -3261,7 +3333,7 @@ def solve_viscous(
         return []
 
     solver = make_solver("vlm" if model_str == "vlm" else "linear")
-    resolver = _StripPolars(polars, aircraft_obj)
+    resolver = _StripPolars(polars, aircraft_obj, fixed_lift=decambering == "fixed_lift")
     fact = _Factorization()
     in_ground = any(c.h is not None for c in cond_list)
     warned: set[str] = set()
@@ -3537,7 +3609,7 @@ class _PanelCoupling:
             geometry.mesh, self.maps, self.lattice, self.strips, curves=True,
         )
         self.geometry = geometry
-        self.resolver = _StripPolars(self.polars, aircraft)
+        self.resolver = _StripPolars(self.polars, aircraft, fixed_lift=self.fixed_lift)
         if self.moment_only:
             # Keep the native panel solve. No strip response or lift target is needed.
             return
@@ -3719,8 +3791,6 @@ class _PanelCoupling:
         polars, uses_height, h_over_c = self.resolver.resolve(
             self.lattice, self.strips, condition, ground, speed=strip_speed, preserve_missing_cm=True,
         )
-        if self.fixed_lift:
-            _exclude_invalid_moments(polars)
         fallback = [note for note in (self.resolver.fallback_note(self.lattice, self.strips),
                                       self.resolver.steep_note()) if note is not None]
         slope, zero, moment, curves = self._section_curves(ground, uses_height)
@@ -3898,6 +3968,7 @@ class _PanelCoupling:
             if self.fixed_lift:
                 # A sweep can resolve another set of polars before finish_result.
                 state["components"] = self.resolver.last_components
+                state["invalid_cm"] = self.resolver.last_invalid_cm
             state["gap_note"] = self.resolver.gap_note(state["alpha_v"])
             state["gap"] = self.resolver.gap_flags(state["alpha_v"])
             state["extended"] = extended
@@ -4038,7 +4109,8 @@ class _PanelCoupling:
                 cl = np.concatenate([sw.Cl for sw in res.spanwise])
                 angles, flags, increment = _fixed_lift_read(
                     polars, state["components"], cl[self.strips], state["alpha_v"], np.zeros_like(stall_post),
-                    cm_inv, stall_post, stall_outside, state["gap"], curve_outside=state["curve_outside"],
+                    cm_inv, stall_post, stall_outside, state["gap"], invalid_cm=state["invalid_cm"],
+                    curve_outside=state["curve_outside"],
                     reverse=res.details["panel_result"].reverse_flow_strips,
                 )
                 delta_cm = self.full(increment)
