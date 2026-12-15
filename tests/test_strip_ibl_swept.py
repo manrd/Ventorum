@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from ventorum.airfoil import airfoil
+from ventorum.core import trust
 from ventorum.core.constants import MU_SL
 from ventorum.core.datatypes import FlightCondition, LiftingSurface, SolverSettings, WingSection
 from ventorum.viscous import strip_ibl
@@ -260,6 +261,27 @@ def test_fine_swept_root(ns, nc):
         assert abs(row["flux_error"]) < 1e-6
         assert abs(row["momentum_error"]) < 1e-6
     assert any("crossflow" in note for note in r.details["notes"])
+
+    # Only the lower side of the root strip has reversed flow on these grids.
+    # Keep both entries of the symmetric wing in the local reversal flags.
+    flags = np.zeros((2 * ns, 2), dtype=bool)
+    flags[ns - 1:ns + 1, 1] = True
+    np.testing.assert_array_equal(r.details["separated"], flags)
+    root = r.details["strip_ibl"][ns]
+    assert root["separation_flags"] == (False, True)
+    assert np.nanmin(root["Cf"]) < 0.
+    if nc == 48:
+        assert root["Cf"][-1] < 0.
+        assert r.totals.trust.factors["strip_separation"] == trust.POST_STALL_BRANCH_PENALTY
+        label = "open separation"
+    else:
+        assert root["Cf"][-1] > 0.
+        assert "strip_separation" not in r.totals.trust.factors
+        label = "closed separation bubble"
+    for i in (ns - 1, ns):
+        assert any(note.startswith(f"Strip {i} ") and label in note for note in r.details["notes"])
+        assert any(note.startswith(f"Strip {i} ") and label in note for note in r.totals.trust.warnings)
+    assert r.totals.trust.factors["post_stall_branch"] == 0
 
 
 @pytest.mark.slow
