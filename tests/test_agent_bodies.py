@@ -107,6 +107,106 @@ def test_body_work_budget(monkeypatch):
 
 
 @pytest.mark.slow
+def test_refined_body_wash_sweep_budget(monkeypatch):
+    """Count the line pairs at one angle and refuse the projected sweep before solving."""
+    from ventorum.bodies import lattice
+
+    body = dict(x_m=[-2., 6.], width_m=[0.06, 0.06], height_m=[0.06, 0.06])
+    aircraft = dict(surfaces=[_WING, dict(_TAIL, chord_m=0.8, position_m=[4., 0., 0.07])],
+                    bodies=[dict(body, position_m=[0., 0.08 * (i - 9.5), 0.]) for i in range(20)])
+    args = dict(aircraft=aircraft, settings=dict(solver="vlm", n_panels=30, n_chord=4),
+                flight_condition={"beta_deg": 1.})
+    pairs = []
+    field = lattice.line_velocity
+
+    def count(targets, points, *sources):
+        pairs.append(len(targets) * len(points))
+        return field(targets, points, *sources)
+
+    monkeypatch.setattr(lattice, "line_velocity", count)
+    single = tools.wing_analysis(**args)
+    assert single["status"] == "success", single
+    projected = 61 * sum(pairs)
+    assert projected > tools.MAX_CALL_WORK
+    estimates = []
+    budget = tools._check_call_work
+
+    def record(work, hint):
+        estimates.append(work)
+        budget(work, hint)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("The sweep started before the tool refused the refined wash work.")
+
+    monkeypatch.setattr(tools, "_check_call_work", record)
+    monkeypatch.setattr(vt, "analyze", unexpected)
+    monkeypatch.setattr(vt, "analyze_sweep", unexpected)
+    monkeypatch.setattr(tools, "_batched_polar", unexpected)
+    monkeypatch.setattr(tools, "run_cases", unexpected)
+    monkeypatch.setattr(lattice, "line_velocity", unexpected)
+    result = tools.polar_sweep(**args, alpha_start_deg=0., alpha_end_deg=6., alpha_step_deg=0.1)
+    assert result["error"]["type"] == "invalid_input", result
+    assert "budget" in result["error"]["message"]
+    assert estimates[-1] >= projected
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("solver", ["vlm", "linear", "nonlinear"])
+def test_body_wash_budget_covers_batch_pairs(monkeypatch, solver):
+    """The charge covers every actual line evaluation in a small sweep."""
+    from ventorum.bodies import lattice
+
+    body = dict(x_m=[-2., 6.], width_m=[0.06, 0.06], height_m=[0.06, 0.06])
+    tail = dict(_TAIL, position_m=[4., 0., 0.07], controls=[dict(name="flap", hinge_x_c=0.7)])
+    aircraft = dict(surfaces=[_WING, tail], bodies=[body])
+    pairs = []
+    estimates = []
+    field, budget = lattice.line_velocity, tools._check_call_work
+
+    def count(targets, points, *sources):
+        pairs.append(len(targets) * len(points))
+        return field(targets, points, *sources)
+
+    def record(work, hint):
+        estimates.append(work)
+        budget(work, hint)
+
+    monkeypatch.setattr(lattice, "line_velocity", count)
+    monkeypatch.setattr(tools, "_check_call_work", record)
+    result = tools.polar_sweep(aircraft=aircraft, settings=dict(_SETTINGS, solver=solver),
+                               flight_condition={"beta_deg": 1.}, alpha_start_deg=1.,
+                               alpha_end_deg=3., alpha_step_deg=1.)
+    assert result["status"] == "success", result
+    assert 0 < sum(pairs) <= estimates[-1]
+
+
+def test_body_work_without_exposed_tail():
+    """Only the direct body loads add work when no strip receives wash."""
+    ac = build_aircraft_from_spec(aircraft=dict(surfaces=[_WING], bodies=[_BODY]))
+    st = tools.parse_settings(_SETTINGS)
+    panels = tools._planned_panels(ac, st)
+    assert tools._lattice_work(ac, panels, st) == panels**2 + 3 * (len(_BODY["x_m"]) - 1)
+
+
+def test_body_work_at_control_steps(monkeypatch):
+    """Plan both deflected tail meshes before the derivative solves."""
+    tail = dict(_TAIL, controls=[{"name": "elevator", "hinge_x_c": 0.7}])
+    deflections = []
+    work = tools._lattice_work
+
+    def record(ac, *args, **kwargs):
+        deflections.append(ac.surfaces[1].controls[0].deflection)
+        return work(ac, *args, **kwargs)
+
+    monkeypatch.setattr(tools, "_lattice_work", record)
+    monkeypatch.setattr(tools, "MAX_CALL_WORK", 1)
+    out = tools.derivative_matrix(aircraft=dict(_AC, surfaces=[_WING, tail]), settings=_SETTINGS,
+                                  groups=["control"])
+    assert "budget" in out["error"]["message"]
+    assert min(deflections) < 0 < max(deflections)
+
+
+@pytest.mark.slow
 def test_body_summaries_for_steady_tools():
     tail = dict(_TAIL, controls=[{"name": "elevator", "hinge_x_c": 0.7}])
     trim_ac = dict(_AC, surfaces=[_WING, tail], ref_point_m=[0.25, 0., 0.])
@@ -128,7 +228,8 @@ def test_body_station_budget_and_automatic_span(monkeypatch):
     spec = dict(_AC, bodies=[dict(_BODY, x_m=list(range(51)))])
     assert tools.wing_analysis(aircraft=spec, settings=_SETTINGS)["error"]["type"] == "invalid_input"
     ac = build_aircraft_from_spec(aircraft=_AC)
-    monkeypatch.setattr(tools, "MAX_CALL_WORK", tools._lattice_work(ac, 200))
+    mesh = vt.SolverSettings(n_panels=25, n_chord=2)
+    monkeypatch.setattr(tools, "MAX_CALL_WORK", tools._lattice_work(ac, 200, mesh))
     out = tools.wing_analysis(aircraft=_AC, settings={"n_chord": 2})
     assert out["status"] == "success", out
     assert "mesh_note" in out["settings_used"]

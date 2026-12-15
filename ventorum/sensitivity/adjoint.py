@@ -1046,15 +1046,6 @@ def build_reference(
         build["body_model"] = lattice.geom_cache["body_model"]
         build["body_panels"] = panel_strip
         build["body_unknowns"] = strip_of_unknown
-        if collocation == "vlm":
-            from ventorum.aero.loads import _trefftz_core_data
-            from ventorum.geometry.lattice import CORE_RADIUS_FRACTION
-
-            # The body snapshot can inherit the shared wake cores of a
-            # previous surface solve. A fresh snapshot uses strip cores.
-            rc2 = _trefftz_core_data(lattice, False)[0]
-            if np.array_equal(rc2, np.tile((CORE_RADIUS_FRACTION * lattice.width)**2, 2)):
-                build["wake_nodes"] = None
     if collocation == "llt":
         from ventorum.core.trust import _llt_weissinger_mask
 
@@ -1405,6 +1396,7 @@ def _prepare_case(geometry: Any, condition: Any, settings: Any, axes: str,
     output is symmetric.
     """
     from ventorum.core.datatypes import Aircraft, LiftingSurface
+    from ventorum.geometry import lattice as lattice_module
     from ventorum.solvers.factory import make_solver, resolve_solver_type
     from ventorum.utils.deprecation import canonical_settings
     from ventorum.utils.validation import (
@@ -1443,7 +1435,20 @@ def _prepare_case(geometry: Any, condition: Any, settings: Any, axes: str,
         raise ValueError(f"Flight condition has a non-finite height {condition.h!r}.")
     validate_aircraft(ac)
     solver = make_solver(canonical)
-    result = solver.solve(ac, condition, st)
+    # The old lattice cache prepares shared cores on lookup. A body
+    # snapshot is a plain dict. Record the rule before the solve fills
+    # it. With explicit VLM cores, keep the node map even at equal widths.
+    legacy = bool(ac.bodies) and canonical == "vlm" and hasattr(lattice_module, "_LatticeCache")
+    inherited = False
+    if legacy:
+        ac.compute_reference_values()
+        rp = ac.moment_reference()
+        lattice = solver.build(ac, st, condition, ref_point=rp)
+        inherited = ("trefftz_core_data", False) in lattice.geom_cache
+        result = solver.solve_lattice(lattice, condition, st, ac.S_ref, ac.b_ref, ac.c_ref,
+                                      ref_point=rp, main_surface=ac.main_surface_index())
+    else:
+        result = solver.solve(ac, condition, st)
     if canonical == "nonlinear" and not bool(result.converged):
         last = result.residual_history[-1] if result.residual_history else float("nan")
         raise GradientScopeError(
@@ -1462,6 +1467,8 @@ def _prepare_case(geometry: Any, condition: Any, settings: Any, axes: str,
     precision = _gradient_precision()
     precision_primal = str(result.details.get("precision", "float64"))
     model, base = build_reference(ac, condition, st, lattice, axes, device, precision, symmetric)
+    if legacy and not inherited:
+        model.b["wake_nodes"] = None
     if any(w in RATE_INPUTS for w in wrt):
         model.b["rates"] = True
     path, backend = resolve(method, device, int(lattice.n_panels))
@@ -1479,7 +1486,33 @@ def _prepare_case(geometry: Any, condition: Any, settings: Any, axes: str,
         "device": device, "precision": precision, "precision_primal": precision_primal,
         "symmetric": symmetric, "production_symmetric": production_symmetric,
         "g_unknown": g_unknown, "axes": axes, "partials": f"{path}:{backend}",
+        "body_node_branch": inherited and "nodes" in wrt and ("CD" in outputs or "CDi" in outputs),
     }
+
+
+def _body_node_case(prep: dict) -> dict:
+    """Evaluate the drag of a new body snapshot at the production circulation.
+
+    A node move changes the surface cache key. With the old cache the
+    two sides of a central difference thus use strip cores, even if the
+    base solve inherited shared cores. Only the Trefftz load changes.
+    Check that branch against the production load with a private cache.
+    """
+    from copy import copy
+    from dataclasses import replace
+
+    from ventorum.aero.loads import trefftz_induced_drag
+
+    lattice = copy(prep["lattice"])
+    lattice.geom_cache = {}
+    result = prep["result"]
+    fc = prep["condition"]
+    gamma = result.details["gamma"].reshape(lattice.n_strips, lattice.n_chord).sum(axis=1)
+    drag, _, _ = trefftz_induced_drag(lattice, gamma, result.details["wake_dir"], fc.rho)
+    cdi = drag / (0.5 * fc.rho * fc.V_inf**2 * prep["aircraft"].S_ref)
+    totals = replace(result.totals, CDi=cdi, CD_total=cdi + (result.totals.CDp or 0.0))
+    model = TorchReference({**prep["model"].b, "wake_nodes": None})
+    return {**prep, "model": model, "result": replace(result, totals=totals)}
 
 
 def _adjoint_solve(
@@ -1512,6 +1545,12 @@ def _adjoint_solve(
     """
     values, jacobian, worst, n_adj = _adjoint_pass(prep, wrt, make_targets, vectors)
     prep["control_join_solves"] = 0
+    if prep["body_node_branch"]:
+        _, jac_nodes, mismatch, count = _adjoint_pass(_body_node_case(prep), ("nodes",), make_targets, vectors)
+        worst = max(worst, mismatch)
+        n_adj += count
+        for name in jacobian:
+            jacobian[name]["nodes"] = jac_nodes[name]["nodes"]
     if "controls" in wrt:
         from ventorum.sensitivity.topology import _control_join_branches
 
@@ -2224,6 +2263,9 @@ def _case_notes(prep: dict, ins: tuple[str, ...]) -> list[str]:
     notes.extend(_table_notes(model))
     if "body_model" in model.b:
         notes.append("The body geometry and the set of surfaces that receive body wash stay fixed.")
+    if prep["body_node_branch"]:
+        notes.append("The base solve inherited shared wake cores. A node move gives a fresh body "
+                     "snapshot. The node derivatives use the strip cores of that snapshot.")
     if prep["canonical"] in ("linear", "nonlinear") and ("nodes" in ins or "planform" in ins):
         notes.append(LLT_NODE_NOTE)
     return notes

@@ -601,20 +601,53 @@ def _condition_max(rows: list[dict[str, Any]], axis: str) -> dict[str, Any]:
     return {"condition_number_max": None, key: None, "condition_number_reason": " ".join(reasons)}
 
 
-def _lattice_work(ac: Aircraft, panels: int) -> int:
-    """Estimate the kernel evaluations for one lattice solve with body loads.
+def _lattice_work(ac: Aircraft, panels: int, sett: SolverSettings, *, extra_onset: bool = False) -> int:
+    """Count assembly, body momentum samples and refined line pairs for one mesh.
 
-    Count three momentum samples per interval. For the line field count
-    the base quadrature at all potential targets before adaptive splits.
-    Allow one control point, one bound point, four leg points and both
-    strip points per panel. This also covers hinged panels.
+    The full mesh bounds the targets of a symmetry fold. Include all
+    points of exposed strips. Removing interior points can only reduce
+    the number of targets and the number of interval splits.
     """
-    if not ac.bodies:
-        return panels * panels
-    from ventorum.bodies.lattice import _NODES
+    work = panels * panels
+    if not ac.bodies or panels > MAX_TOTAL_PANELS:
+        # The mesh check rejects an oversized mesh before any solve.
+        return work
+    from ventorum.aero.loads import leg_segments
+    from ventorum.bodies.lattice import _quadrature, bind_bodies
 
-    intervals = sum(len(body.x) - 1 for body in ac.bodies)
-    return panels * panels + intervals * (3 + 8 * panels * len(_NODES))
+    solver = resolve_solver_type(sett.solver_type)
+    if solver not in ("vlm", "linear", "nonlinear"):
+        return work  # The solver rejects bodies.
+    chord = panels // _strip_count(ac, sett) if solver == "vlm" else 1
+    lattice = build_lattice(ac, sett, collocation="vlm" if solver == "vlm" else "llt",
+                            n_chord=chord, chord_spacing=sett.chord_spacing)
+    bind_bodies(lattice, ac)
+    model = lattice.geom_cache["body_model"]
+    work += 3 * sum(len(body.x) - 1 for body in model.bodies)
+    if not model.tail.any():
+        return work
+
+    strips = lattice.panel_strip
+    mask = model.tail[strips]
+    half_chord = 0.5 * lattice.chord[:, None] * lattice.chord_dir
+    control = lattice.cp if solver == "vlm" else lattice.cp + half_chord[strips]
+    # A batch or a separate matrix assembly can use the onset again.
+    # The nonlinear solve can also use a linear start and retry from
+    # the linear solution and four scaled solutions.
+    repeats = (8 if solver == "nonlinear" else 1) + int(extra_onset)
+    targets = [(control[mask], repeats), (lattice.force_points[mask], 1),
+               (lattice.qc_mid[model.tail], 1), ((lattice.qc_mid + half_chord)[model.tail], 1)]
+    if solver == "vlm":
+        start, end = leg_segments(lattice)
+        legs = 0.5 * (start + end)
+        targets.append((legs[np.tile(mask, len(legs) // len(mask))], 1))
+    for body in model.bodies:
+        origin, axes = body._frame()
+        centres = np.zeros_like(body.x) if body.centerline_z is None else body.centerline_z
+        for points, count in targets:
+            stations, _, _ = _quadrature(body, (points - origin) @ axes, centres)
+            work += count * len(points) * len(stations)
+    return work
 
 
 def _body_summary(ac: Aircraft, result: Any) -> dict[str, Any]:
@@ -703,11 +736,11 @@ def wing_analysis(
     fc = make_flight_condition(c)
     sett, fit = _fit_span(ac, sett, settings,
                           lambda s: _planned_panels(ac, s, fc, cap=False),
-                          lambda s: _lattice_work(ac, _planned_panels(ac, s, fc)))
+                          lambda s: _lattice_work(ac, _planned_panels(ac, s, fc), s))
     strips = _check_mesh(ac, sett)
 
     _check_call_work(
-        _lattice_work(ac, _planned_panels(ac, sett, fc)),
+        _lattice_work(ac, _planned_panels(ac, sett, fc), sett),
         "fewer panels (smaller n_panels or n_chord)")
     case_sett = _case_settings(ac, sett, strips, fc)
     res = vt.analyze(ac, fc, case_sett)
@@ -1257,7 +1290,7 @@ def polar_sweep(
         # Out of ground effect the automatic n_chord does not change with the
         # angle, but it depends on the controls: resolve it with a condition.
         panels = _planned_panels(ac, s, make_flight_condition(c, alpha_deg=alphas[0]))
-        return len(alphas) * _lattice_work(ac, panels)
+        return len(alphas) * _lattice_work(ac, panels, s, extra_onset=_uses_lattice_chord(ac, s))
 
     _mesh_alphas = alphas if c["h_m"] is not None else alphas[:1]
     sett, fit = _fit_span(
@@ -2076,7 +2109,7 @@ def stability_derivatives(
             ac, s, _strip_count(ac, s),
             [make_flight_condition(c, alpha_deg=aa, beta_deg=bb) for aa, bb in cases.values()])
         return ((5 + (HEIGHT_DERIVATIVE_SOLVES if in_ground else 0))
-                * _lattice_work(ac, _planned_panels(ac, s_case, make_flight_condition(c))))
+                * _lattice_work(ac, _planned_panels(ac, s_case, make_flight_condition(c)), s_case))
 
     sett, fit = _fit_span(
         ac, sett, settings,
@@ -2393,7 +2426,7 @@ def batch_evaluate(
             total = 0
             for _, _, ac_i in fixed_geoms:
                 try:
-                    total += _lattice_work(ac_i, _planned_panels(ac_i, sett, fc))
+                    total += _lattice_work(ac_i, _planned_panels(ac_i, sett, fc), sett)
                 except Exception:  # noqa: BLE001 - the candidate fails later with its own error
                     pass
             return total
@@ -2402,7 +2435,7 @@ def batch_evaluate(
         s_auto, fit = _fit_span(
             auto_geoms[0][2], sett, settings,
             lambda s: max(_planned_panels(g[2], s, fc, cap=False) for g in auto_geoms),
-            lambda s: _w_fixed + sum(_lattice_work(g[2], _planned_panels(g[2], s, fc)) for g in auto_geoms))
+            lambda s: _w_fixed + sum(_lattice_work(g[2], _planned_panels(g[2], s, fc), s) for g in auto_geoms))
     built: list[tuple[int, str, Any, int, SolverSettings]] = []
     for i, name, ac_i in geoms:
         s_i = s_auto if _span_is_automatic(ac_i, settings) else sett
@@ -2421,7 +2454,7 @@ def batch_evaluate(
 
     if built:
         _check_call_work(
-            sum(_lattice_work(ac_i, _planned_panels(ac_i, s_i, fc)) for _, _, ac_i, _, s_i in built),
+            sum(_lattice_work(ac_i, _planned_panels(ac_i, s_i, fc), s_i) for _, _, ac_i, _, s_i in built),
             "fewer candidates or fewer panels (smaller n_panels or n_chord)")
     outputs = []
     if built:
@@ -2596,7 +2629,7 @@ def mesh_convergence(
 
     _n_base = 80
     _levels = list(dict.fromkeys(int(n) for n in _tested)) + [int(ref_n)]
-    _level_panels: list[int] = []
+    _level_work = 0
     for _n_level in _levels:
         _lvl_ac = _level_aircraft(ac, int(_n_level), _n_base)
         _lvl_sett = SolverSettings(solver_type=solver_type or "auto", n_panels=int(_n_level),
@@ -2626,15 +2659,15 @@ def mesh_convergence(
                 f"The mesh at level N={_n_level} is too large: {_n_level_panels} panels. "
                 f"The limit is {MAX_TOTAL_PANELS} panels. Use a smaller ref_n_panels, "
                 "smaller panel_counts, or fewer surface n_panels.")
-        _level_panels.append(_n_level_panels)
+        for spacing in (("auto",) if _n_level == ref_n else schemes):
+            _lvl_sett.spacing = spacing
+            _level_work += _lattice_work(_lvl_ac, _n_level_panels, _lvl_sett, extra_onset=True)
     if alphas:
         _match = any(abs(float(a) - float(c["alpha_deg"])) < 1e-9 for a in alphas)
         _solves_per_level = len(alphas) if _match else len(alphas) + 1
     else:
         _solves_per_level = 1
-    _estimate = _solves_per_level * (
-        sum(_lattice_work(ac, n) for n in _level_panels[:-1] for _ in schemes)
-        + _lattice_work(ac, _level_panels[-1]))
+    _estimate = _solves_per_level * _level_work
     _check_call_work(
         _estimate,
         "fewer panel_counts levels, fewer spacing_schemes, fewer alpha_sweep_deg angles, "
@@ -2918,7 +2951,7 @@ def trim(
     def _trim_work(s: SolverSettings) -> int:
         # The passes depend only on an automatic n_chord, not on the spanwise count.
         n_here = _trim_planned_panels(ac, s, fc)
-        return _trim_solve_count(max_iter, n_unknowns, _trim_passes(ac, s, fc)) * _lattice_work(ac, n_here)
+        return _trim_solve_count(max_iter, n_unknowns, _trim_passes(ac, s, fc)) * _lattice_work(ac, n_here, s)
 
     sett, fit = _fit_span(ac, sett, settings, lambda s: _trim_planned_panels(ac, s, fc), _trim_work)
     strips = _check_mesh(ac, sett)
@@ -2928,7 +2961,7 @@ def trim(
         raise InputError(f"A trim pass can use {n_panels} panels; the limit is {MAX_TOTAL_PANELS}. "
                          "Use fewer spanwise panels or an explicit n_chord.")
     _check_call_work(
-        _trim_solve_count(max_iter, n_unknowns, _trim_passes(ac, case_sett, fc)) * _lattice_work(ac, n_panels),
+        _trim_solve_count(max_iter, n_unknowns, _trim_passes(ac, case_sett, fc)) * _lattice_work(ac, n_panels, case_sett),
         "fewer panels (smaller n_panels or n_chord) or a smaller max_iterations")
     tr = vt.trim(ac, fc, case_sett, CL_target=cl_t, pitch_control=pitch, roll_control=roll,
                  yaw_control=yaw, alpha_bounds_deg=(lo, hi), max_iterations=max_iter)
@@ -3165,14 +3198,14 @@ def error_bars(
             s_level = s_case.clone()
             s_level.n_panels = int(n_level)
             n_here = _planned_panels(ac, s_level, fc)
-            total += _lattice_work(ac, n_here)
+            total += _lattice_work(ac, n_here, s_level)
         if parsed_unc is not None:
             # Input layer: one production solve on the fine level, then the
             # gradients: the adjoint (a forward and an adjoint solve) or central
             # differences (two solves per flow input). The larger count is used.
             n_fine = _planned_panels(ac, s_case, fc)
             n_flow = sum(1 for k in parsed_unc if k != "sections")
-            total += (1 + 2 * max(1, n_flow)) * _lattice_work(ac, n_fine)
+            total += (1 + 2 * max(1, n_flow)) * _lattice_work(ac, n_fine, s_case)
         return total
 
     # The spanwise count is the fine level: it stays at or above the smallest fine level.
@@ -3574,16 +3607,28 @@ def derivative_matrix(
         return max(_planned_panels(a, s, cond, cap=False)
                    for a, cond in _mesh_probe_cases(ac, fc, s, eff_groups, rp_dm, ctrl_list))
 
-    def _dm_work(s: SolverSettings) -> int:
-        # One mesh for all the cases of the call (static, height, control and rate).
-        s_case, _ = _dm_settings(s)
-        return n_solves * _lattice_work(ac, _planned_panels(ac, s_case, fc))
+    def _dm_work(s: SolverSettings, s_case: SolverSettings | None = None) -> int:
+        # A control step can move a wash target on the common mesh.
+        if s_case is None:
+            s_case, _ = _dm_settings(s)
+        panels = _planned_panels(ac, s_case, fc)
+        base_work = _lattice_work(ac, panels, s_case, extra_onset=True)
+        if not ac.bodies or not ctrl_list:
+            return n_solves * base_work
+        from ventorum.solvers.control_derivatives import _deflections, _difference_plan, _shifted
+
+        total = (n_solves - 2 * len(ctrl_list)) * base_work
+        for name in ctrl_list:
+            _, steps = _difference_plan(_deflections(ac, name), math.radians(1.0), 1.0, name)
+            for step in steps:
+                total += _lattice_work(_shifted(ac, name, step), panels, s_case)
+        return total
 
     sett, fit = _fit_span(ac, sett, settings, _dm_panels, _dm_work)
     _check_mesh(ac, sett)
     case_sett, capped = _dm_settings(sett)
     _check_call_work(
-        n_solves * _lattice_work(ac, _planned_panels(ac, case_sett, fc)),
+        _dm_work(sett, case_sett),
         "fewer panels (smaller n_panels or n_chord), fewer groups or fewer controls",
     )
 

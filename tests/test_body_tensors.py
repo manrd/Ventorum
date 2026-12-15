@@ -8,6 +8,7 @@ import pytest
 import ventorum as vt
 from ventorum import gpu
 from ventorum.bodies import SlenderBody
+from ventorum.geometry import lattice_cache
 from ventorum.solvers.factory import make_solver
 
 _METHODS = ("linear", "nonlinear", "vlm")
@@ -138,6 +139,60 @@ def test_body_gradients_after_surface_solve(settings):
     assert check["pass"] and check["groups"]["alpha"]["compared"] == 2, check["reasons"]
 
 
+@pytest.mark.slow
+@pytest.mark.parametrize("warm", [False, True])
+def test_body_drag_node_gradients(settings, warm):
+    """Check the flight and mesh derivatives together after either cache history."""
+    pytest.importorskip("torch")
+    ac, fc, st = _case("vlm")
+    lattice_cache.clear()
+    if warm:
+        vt.analyze(replace(ac, bodies=[]), fc, st)
+    result = vt.analyze(ac, fc, st)
+    inputs = dict(outputs=("CDi", "Cm"), wrt=("alpha", "nodes"))
+    grad = vt.gradients(ac, fc, st, **inputs)
+    assert grad.values["CDi"] == result.totals.CDi
+    vjp = vt.gradient_vjp(ac, fc, st, seeds={"CD": 1., "CDp": -1.}, wrt=inputs["wrt"], method="reference")
+    _close(vjp["alpha"], grad.jacobian["CDi"]["alpha"], 1e-12)
+    for surface in ac.surfaces:
+        for edge in ("le", "te"):
+            _close(vjp["nodes"][surface.name][edge], grad.jacobian["CDi"]["nodes"][surface.name][edge], 1e-12)
+    check = vt.check_gradients(ac, fc, st, **inputs, rtol=1e-6, n_directions=2)
+    assert check["pass"], check["reasons"]
+    assert check["groups"]["alpha"]["compared"] == 2
+    for i in range(2):
+        assert check["details"][f"CDi:nodes.dir{i}"]["compared"], check["details"]
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("warm", [False, True])
+def test_body_uniform_shared_wake_gradients(settings, warm):
+    """A closed body without a tail leaves the shared-core drag derivative unchanged."""
+    pytest.importorskip("torch")
+    from ventorum.geometry import lattice
+
+    if hasattr(lattice, "_LatticeCache"):
+        pytest.skip("The explicit Trefftz core rule for plain body snapshots is absent.")
+    wing = vt.LiftingSurface(name="Wing", semi_span=4.,
+                             sections=[vt.WingSection(y, 1.) for y in (0., 1.)])
+    body = SlenderBody([-3., 0., 3.], [0., 0.2, 0.], [0., 0.2, 0.])
+    ac = vt.Aircraft(surfaces=[wing], bodies=[body])
+    fc = vt.FlightCondition(V_inf=30., alpha=0.093, beta=0.03)
+    st = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=2, spacing="uniform")
+    inputs = dict(outputs=("CDi",), wrt=("nodes",))
+    lattice_cache.clear()
+    bare = vt.gradients(replace(ac, bodies=[]), fc, st, **inputs)
+    if not warm:
+        lattice_cache.clear()
+    actual = vt.gradients(ac, fc, st, **inputs)
+    for edge in ("le", "te"):
+        _close(actual.jacobian["CDi"]["nodes"]["Wing"][edge],
+               bare.jacobian["CDi"]["nodes"]["Wing"][edge], 1e-12)
+    check = vt.check_gradients(ac, fc, st, **inputs, rtol=1e-6, n_directions=2)
+    assert check["pass"], check["reasons"]
+    assert check["groups"]["nodes"]["compared"] > 0
+
+
 def test_body_gradient_scope(settings):
     pytest.importorskip("torch")
     ac, fc, st = _case("linear")
@@ -164,14 +219,21 @@ def test_body_field_with_interior_targets(settings):
 
 @pytest.mark.gpu
 @pytest.mark.slow
-def test_body_cuda_adjoint(settings):
+@pytest.mark.parametrize("warm", [False, True])
+def test_body_cuda_adjoint(settings, warm):
     if not gpu.available():
         pytest.skip(gpu.unavailable_reason())
     ac, fc, st = _case("vlm")
     args = dict(outputs=_OUTPUTS, wrt=("alpha", "beta", "nodes"))
     gpu.set_device("cpu")
+    lattice_cache.clear()
+    if warm:
+        vt.analyze(replace(ac, bodies=[]), fc, st)
     cpu = vt.gradients(ac, fc, st, **args)
     gpu.set_device("gpu")
+    lattice_cache.clear()
+    if warm:
+        vt.analyze(replace(ac, bodies=[]), fc, st)
     actual = vt.gradients(ac, fc, st, **args)
     assert actual.device == "cuda"
     for out in _OUTPUTS:

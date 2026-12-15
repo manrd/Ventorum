@@ -105,10 +105,13 @@ Example with `aircraft`:
 ## Work budget
 
 For bodies, each lattice solve also counts the momentum samples at
-the ends and middle of each interval. The wash estimate uses the base
-quadrature on each interval before adaptive subdivision. It counts
-all panels as possible receivers and allows for the control point,
-bound segment, forward and aft legs and both strip stations.
+the ends and middle of each interval. Before the solve, the tool uses
+the solver's adaptive quadrature to count the sources for each set of
+wash targets. These sets include the control points, bound segments,
+chordwise legs and both strip stations on exposed surfaces. The estimate
+uses both halves of the mesh and allows for repeated evaluations of
+the onset velocity. An angle sweep uses the same count at each angle.
+Trim projects the work from the initial geometry.
 
 - **Work units.** One unit is one evaluation of an influence kernel for one target and one source element. One solve of a lattice with N panels costs N^2 units. The work of a call is the sum over all solves that the call will run (sweep angles, heights, mesh levels, batch candidates, derivative steps). The unsteady tools also count the wake kernel evaluations and the LU factorisations (an LU factorisation of N unknowns counts N^3 / 600 units, about 200 floating-point operations per kernel evaluation).
 - **Budget.** A call whose estimated work is above 200000000 units is refused with `error.type` `invalid_input` before any solve. The message gives the estimate, the budget and how to reduce the work: fewer angles (smaller range or larger `alpha_step_deg`), fewer heights, fewer mesh levels or spacing schemes, fewer candidates, or fewer panels (smaller `n_panels` or `n_chord`).
