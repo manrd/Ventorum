@@ -104,24 +104,42 @@ These factors are Ventorum choices.
 For $|z|\le t_p$ the kernel uses the body-side limit. Otherwise it
 evaluates the solid angle at the signed height.
 
-For the float32 in-plane test, project the coordinate uncertainty
-separately onto each local unit axis $\mathbf u$ in the panel plane.
-The target, centroid and local corners can round independently.
-Use the following bound in m for each local coordinate.
+For the float32 band, all backends transform the target and the
+projected corners to the panel frame in float64. This preserves a
+resolved displacement when the centroid lies between float32 values.
+Only the height floor uses absolute positions. The in-plane tests use
+differences from the panel centroid $\mathbf c$.
+
+Let $s_i=\max_k |p'_{ki}-c_i|$ in m, where $\mathbf p'_k$ is a
+projected corner. The band test uses $\max_i s_i$ as the coordinate
+scale in the repeated-corner test. A large translation along a long
+edge must not remove a short edge from the angle sum.
+
+Test for a vertex first. Both in-plane coordinate differences from
+that vertex must be at most $v=32\epsilon_{64}D$ in m. This test is
+independent of the uncertainty perpendicular to a side.
+
+Let $\mathbf l,\mathbf m$ be the local unit axes. For an active side
+with local components $(\Delta x,\Delta y)$ in m and length $L$ in m,
+let $\mathbf q=\Delta x\,\mathbf m-\Delta y\,\mathbf l$.
+Let $I$ contain the coordinate indices for which the projected ends
+of the side differ. A constant coordinate along the side has no
+rounding spread. For the vectors $\mathbf a,\mathbf b$ from the
+projected target to the two ends, use the straight-edge limit when
 
 $$
-t_u = \max\left(t_{64},\;32\epsilon_{32} A/D,\;
-       2\epsilon_{32}\sum_{i=1}^{3}|u_i|\max_k |p_{ki}|\right).
+\mathbf a\cdot\mathbf b\le 0,\qquad
+|\mathbf a\times\mathbf b|\le
+\max\left(vL,\;K\epsilon_{32}\sum_{i\in I}|q_i|s_i\right).
 $$
 
-Write $t_x,t_y$ for the two bounds. For an edge with local components
-$(\Delta x,\Delta y)$ in m, the error bound for the in-plane cross
-product is $|\Delta y|t_x+|\Delta x|t_y$ in m$^2$. Use this bound
-between the endpoints. At each endpoint test both coordinate
-differences against their own bounds. On a straight edge away from
-its endpoints use $\pi$ rad directly. This keeps a small offset from
-rounding out of the angles of the other edges. These tests apply only
-to the in-plane angle. They do not widen the height band.
+The cross product bound has units of m$^2$. Ventorum uses $K=2$.
+It uses $K=32$ within $32\epsilon_{32}D$ in m of the midpoint on
+both local axes. This allows for independent rounding of the midpoint
+and both ends of an inclined side. A small perpendicular offset in
+this range can be indistinguishable from rounding. The wider bound
+does not affect the vertex test or the height band. On a straight
+edge use $\pi$ rad directly.
 
 For the doublet velocity the CPU kernels retain the vortex segment
 cutoff $32\epsilon_p(D+\|\mathbf c\|)$ in m. They omit the singular

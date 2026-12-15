@@ -327,20 +327,24 @@ class _PanelGeometry:
     area: np.ndarray            # (M,) in m^2
     diameter: np.ndarray        # (M,) in m
     edge_active: np.ndarray     # (M, 4) bool, False for a degenerate edge
+    band_active: np.ndarray     # (M, 4) bool, active sides in the plane test
     segment_tol: np.ndarray     # (M,) in m, singular vortex segment cutoff
     plane_tol: np.ndarray       # (M,) in m, upper bound on the band half width
     plane_floor: np.ndarray | None  # (M,) in m, None for a fixed band
-    tangent_tol: np.ndarray | None  # (M, 2) in m, local x and y bounds for winding
+    tangent_tol: np.ndarray | None  # (M, 6) vertex and midpoint bounds [m], then four cross product bounds [m^2]
     far_centre: np.ndarray      # (M, 3) in m, area centroid (centre of the far-field expansion)
     q_xx: np.ndarray            # (M,) in m^4, second moment of area about far_centre, x x
     q_xy: np.ndarray            # (M,) in m^4, second moment of area about far_centre, x y
     q_yy: np.ndarray            # (M,) in m^4, second moment of area about far_centre, y y
 
     def plane_bounds(self) -> np.ndarray:
-        """Pack the height bounds and optional in-plane bounds [m] for Warp."""
+        """Pack the height bounds [m] and the optional float64 frame for Warp."""
         if self.plane_floor is None:
             return np.column_stack((self.plane_tol, self.plane_tol))
-        return np.column_stack((self.plane_tol, self.plane_floor, self.tangent_tol))
+        # Keep the frame for the band test separate from the float32 integrals.
+        return np.column_stack((self.plane_tol, self.plane_floor, self.tangent_tol,
+                                self.centroid, self.l_axis, self.m_axis, self.normal, self.x_loc, self.y_loc,
+                                np.where(self.band_active, self.edge_len, 0.0)))
 
 
 def _corner_tolerance(diameter, scale, eps: float):
@@ -465,6 +469,7 @@ def _precompute_geometry(panels: np.ndarray, eps: float | None = None) -> _Panel
 
     edge_len = np.hypot(dx, dy)
     edge_active = edge_len > tiny[:, None]
+    band_active = edge_active
     area = 0.5 * n_norm[:, 0]
     # The vortex core keeps the original cutoff, independent of the potential.
     segment_tol = _PLANE_TOL_FACTOR * float(eps) * (np.linalg.norm(centroid, axis=-1) + diameter)
@@ -472,18 +477,23 @@ def _precompute_geometry(panels: np.ndarray, eps: float | None = None) -> _Panel
     plane_floor = None
     tangent_tol = None
     if eps > _EPS64 and (factor := _local_band_factor(eps)):
-        # Project coordinate round-off separately on each frame axis.
-        # Only the normal component can change the height classification.
+        # Only the normal floor depends on the position of the panel.
         coord = np.max(np.abs(panels), axis=1)
         scale = np.sum(coord * np.abs(normal), axis=1)
         fixed = segment_tol * (_EPS64 / eps)
         width = factor * area / np.maximum(diameter, 1e-300)
         plane_floor = np.maximum(fixed, 2.0 * eps * scale)
         plane_tol = np.maximum(plane_floor, width)
-        tangent_tol = np.column_stack([
-            np.maximum(np.maximum(fixed, width), 2.0 * eps * np.sum(coord * np.abs(axis), axis=1))
-            for axis in (l_axis, m_axis)
-        ])
+        # Form the in-plane bounds from differences in the panel frame.
+        # A coordinate common to both endpoints cannot round independently
+        # along the side. Project only the other components on its normal.
+        span = np.max(np.abs(disp), axis=1)
+        local_tiny = _corner_tolerance(diameter, np.max(span, axis=1), eps)
+        band_active = edge_len > local_tiny[:, None]
+        side = np.roll(corners_p, -1, axis=1) - corners_p
+        perp = dx[:, :, None] * m_axis[:, None, :] - dy[:, :, None] * l_axis[:, None, :]
+        cross_tol = 2.0 * eps * np.sum(np.where(side != 0.0, np.abs(perp) * span[:, None, :], 0.0), axis=2)
+        tangent_tol = np.column_stack((_PLANE_TOL_FACTOR * _EPS64 * diameter, factor * diameter, cross_tol))
     far_centre, q_xx, q_xy, q_yy = _area_moments(x_loc, y_loc, centroid, l_axis, m_axis)
 
     return _PanelGeometry(
@@ -500,6 +510,7 @@ def _precompute_geometry(panels: np.ndarray, eps: float | None = None) -> _Panel
         area=area,
         diameter=diameter,
         edge_active=edge_active,
+        band_active=band_active,
         segment_tol=segment_tol,
         plane_tol=plane_tol,
         plane_floor=plane_floor,
@@ -566,11 +577,10 @@ def _plane_winding(
 
     The limit equals the in-plane angle [rad] that the panel subtends at the
     target: 2 pi inside, 0 outside, pi on an edge and the interior angle at
-    a corner. An edge that holds the target adds nothing. For float32,
-    bound the error of its cross product by |dy| tx + |dx| ty [m^2].
-    Test each endpoint against the same coordinate bounds tx and ty [m].
-    Use pi directly on a straight edge. An offset from rounding can
-    otherwise change the angles of the other edges.
+    a corner. An edge that holds the target adds nothing. In the float32
+    band, test vertex coincidence in float64. Allow for independent
+    rounding of an edge midpoint only in the perpendicular test.
+    Use pi directly on a straight edge.
 
     Parameters
     ----------
@@ -589,7 +599,8 @@ def _plane_winding(
     if geom.tangent_tol is None:
         tol = geom.plane_tol[j]
     else:
-        tx, ty = geom.tangent_tol[j].T
+        bounds = geom.tangent_tol[j]
+        vertex, midpoint = bounds[:, 0], bounds[:, 1]
         straight = np.zeros_like(x, dtype=bool)
     total = np.zeros_like(x)
     for k in range(4):
@@ -605,12 +616,14 @@ def _plane_winding(
             rb = np.hypot(bx, by)
             on_edge = ((np.abs(cr) <= tol * geom.edge_len[j, k]) & (dt <= 0.0)) | (ra <= tol) | (rb <= tol)
         else:
-            bound = np.abs(geom.dy[j, k]) * tx + np.abs(geom.dx[j, k]) * ty
-            at_a = (np.abs(ax) <= tx) & (np.abs(ay) <= ty)
-            at_b = (np.abs(bx) <= tx) & (np.abs(by) <= ty)
+            at_a = (np.abs(ax) <= vertex) & (np.abs(ay) <= vertex)
+            at_b = (np.abs(bx) <= vertex) & (np.abs(by) <= vertex)
+            mid = (np.abs(ax + bx) <= 2 * midpoint) & (np.abs(ay + by) <= 2 * midpoint)
+            bound = bounds[:, 2 + k] * np.where(mid, _PLANE_TOL_FACTOR / 2, 1.0)
+            bound = np.maximum(bound, vertex * geom.edge_len[j, k])
             on_edge = ((np.abs(cr) <= bound) & (dt <= 0.0)) | at_a | at_b
-            straight |= geom.edge_active[j, k] & on_edge & ~(at_a | at_b)
-        use = geom.edge_active[j, k] & ~on_edge
+            straight |= geom.band_active[j, k] & on_edge & ~(at_a | at_b)
+        use = geom.band_active[j, k] & ~on_edge
         total += np.where(use, np.arctan2(cr, dt), 0.0)
     if geom.tangent_tol is not None:
         total[straight] = np.pi
@@ -634,7 +647,7 @@ def _near_edge(x, y, height, j, geom):
         end_sq = np.minimum(ax * ax + ay * ay, bx * bx + by * by)
         between = ax * bx + ay * by <= end_sq
         close = np.abs(ax * by - ay * bx) < radius * geom.edge_len[j, k]
-        near |= geom.edge_active[j, k] & ((end_sq < radius * radius) | (between & close))
+        near |= geom.band_active[j, k] & ((end_sq < radius * radius) | (between & close))
     return near
 
 

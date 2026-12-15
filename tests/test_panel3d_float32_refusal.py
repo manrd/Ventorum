@@ -244,6 +244,72 @@ def test_float32_short_edge_limit(unsafe_float32_kernels, backend, offset):
     _check(got, np.full((2, 1), 0.25))
 
 
+@pytest.mark.slow
+@pytest.mark.parametrize("inputs", [np.float32, np.float64])
+def test_float32_translated_rectangle(unsafe_float32_kernels, backend, inputs, request):
+    """Keep the limits on and near all four sides of a translated 50 m by 1/16 m panel."""
+    panel = np.array([[-25., 0., 0.], [25., 0., 0.], [25., 1 / 16, 0.], [-25., 1 / 16, 0.]])
+    edge = np.roll(panel, -1, axis=0) - panel
+    middle = panel + edge / 2
+    # Sample each open segment near both vertices and at three interior positions.
+    step = np.sign(edge) * 2.0**-17
+    along = np.vstack([panel + step, panel + edge / 4, middle, middle + edge / 4, panel + edge - step])
+    # Resolve the two sides of each edge. Use smaller offsets across the long edges.
+    inward = np.array([[0., 2.0**-18, 0.], [-2.0**-17, 0., 0.],
+                       [0., -2.0**-18, 0.], [2.0**-17, 0., 0.]])
+    points = np.vstack([along, panel, middle + inward, middle - inward])
+    limits = np.repeat([0.25, 0.125, 0.5, 0.0], [len(along), 4, 4, 4])
+    gpu = request.node.get_closest_marker("gpu")
+    offsets = [(0., 0.), (26., 0.), (26., 20.), (-26., -20.)]
+    if gpu and inputs == np.float64:
+        # Rounding the world coordinates to float32 first would erase the offsets.
+        offsets.append((256., 128.))
+    for dx, dy in offsets:
+        shift = np.array([dx, dy, 0.])
+        x = (points + shift).astype(inputs)
+        p = (panel + shift).astype(inputs)
+        np.testing.assert_array_equal(x - shift, points)
+        np.testing.assert_array_equal(p - shift, panel)
+        _, influence = backend("influence_matrices", x, p[None])
+        wake, = backend("doublet_pair_matrix", x, p[None], None)
+        for values in (influence, wake):
+            assert values.dtype == (np.float32 if gpu else inputs)
+            np.testing.assert_allclose(values[:, 0], limits, rtol=1e-5, atol=1e-14,
+                                       err_msg=f"Panel offset in m: {shift}")
+
+
+@pytest.mark.slow
+def test_float32_translated_short_sides(unsafe_float32_kernels, backend):
+    """A shift in x must not remove a short side in y from the plane test."""
+    panel = np.array([[-25., 0., 0.], [25., 0., 0.], [25., 1 / 16, 0.], [-25., 1 / 16, 0.]])
+    middle = (panel + np.roll(panel, -1, axis=0)) / 2
+    points = np.vstack([middle, panel, panel.mean(axis=0)])
+    limits = np.repeat([0.25, 0.125, 0.5], [4, 4, 1])
+    for dx in (0., 2.0**16):
+        shift = [dx, 0., 0.]
+        x = (points + shift).astype(np.float32)
+        p = (panel[None] + shift).astype(np.float32)
+        _, influence = backend("influence_matrices", x, p)
+        wake, = backend("doublet_pair_matrix", x, p, None)
+        for values in (influence, wake):
+            _check(values[:, 0], limits)
+
+
+@pytest.mark.slow
+def test_float32_translated_midpoints(unsafe_float32_kernels, backend):
+    """Round each midpoint separately after rotation in rad and translation in m."""
+    for angle in (0.1, 0.35, 0.65):
+        c, s = np.cos(angle), np.sin(angle)
+        panel = _LONG_PANEL @ np.array([[c, s, 0.], [-s, c, 0.], [0., 0., 1.]])
+        for shift in ([0., 0., 0.], [0., 20., 0.], [256., 0., 0.]):
+            p = panel + shift
+            x = (p[0] + np.roll(p[0], -1, axis=0)) / 2
+            _, influence = backend("influence_matrices", x.astype(np.float32), p.astype(np.float32))
+            wake, = backend("doublet_pair_matrix", x.astype(np.float32), p.astype(np.float32), None)
+            for values in (influence, wake):
+                _check(values, np.full((4, 1), 0.25))
+
+
 def test_float32_tangential_rounding(unsafe_float32_kernels, backend):
     """A large x coordinate must not widen the height or the long-edge test in m."""
     panel = _LONG_PANEL + [256., 0., 0.]

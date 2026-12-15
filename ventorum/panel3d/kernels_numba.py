@@ -146,7 +146,8 @@ if HAVE_NUMBA:
         # Body-side limit in the on-plane band: in-plane angle of the panel.
         total = 0.0
         for k in range(4):
-            if act[k]:
+            active = act[k] if tol.size == 2 else elen[k] > tol[8]
+            if active:
                 kn = k + 1 if k < 3 else 0
                 ax = xl[k] - x
                 ay = yl[k] - y
@@ -159,11 +160,14 @@ if HAVE_NUMBA:
                     rb = math.hypot(bx, by)
                     on_edge = (abs(cr) <= tol[0] * elen[k] and dt <= 0.0) or ra <= tol[0] or rb <= tol[0]
                 else:
-                    tx, ty = tol[2], tol[3]
-                    bound = abs(yl[kn] - yl[k]) * tx + abs(xl[kn] - xl[k]) * ty
-                    at_a = abs(ax) <= tx and abs(ay) <= ty
-                    at_b = abs(bx) <= tx and abs(by) <= ty
+                    vertex, midpoint = tol[2], tol[3]
+                    at_a = abs(ax) <= vertex and abs(ay) <= vertex
+                    at_b = abs(bx) <= vertex and abs(by) <= vertex
                     on_edge = at_a or at_b
+                    bound = tol[4 + k]
+                    if abs(ax + bx) <= 2 * midpoint and abs(ay + by) <= 2 * midpoint:
+                        bound *= _PLANE_TOL_FACTOR / 2
+                    bound = max(bound, vertex * elen[k])
                     if not on_edge and abs(cr) <= bound and dt <= 0.0:
                         return math.pi
                 if not on_edge:
@@ -171,11 +175,11 @@ if HAVE_NUMBA:
         return total
 
     @njit(cache=True, inline="always")
-    def _near_edge(x, y, height, xl, yl, elen, act):
+    def _near_edge(x, y, height, xl, yl, elen, local_tiny):
         # Compare the distance to each finite segment with height / (32 eps).
         radius = height / _BAND32
         for k in range(4):
-            if act[k]:
+            if elen[k] > local_tiny:
                 kn = k + 1 if k < 3 else 0
                 ax, ay = xl[k] - x, yl[k] - y
                 bx, by = xl[kn] - x, yl[kn] - y
@@ -191,7 +195,7 @@ if HAVE_NUMBA:
         # Solid angle of the panel: triangles (0, 1, 2) and (0, 2, 3).
         # In the on-plane band the body-side limit holds.
         if abs(z) <= tol[0]:
-            if abs(z) <= tol[1] or not _near_edge(x, y, abs(z), xl, yl, elen, act):
+            if tol.size == 2 or abs(z) <= tol[1] or not _near_edge(x, y, abs(z), xl, yl, elen, tol[8]):
                 return _plane_winding(x, y, xl, yl, elen, act, tol)
         r0 = math.sqrt((x - xl[0]) ** 2 + (y - yl[0]) ** 2 + z * z)
         r1 = math.sqrt((x - xl[1]) ** 2 + (y - yl[1]) ** 2 + z * z)
@@ -535,8 +539,8 @@ if HAVE_NUMBA:
         cor = np.empty((nM, 4, 3), dtype=np.float64)
         area = np.empty(nM, dtype=np.float64)
         diam = np.empty(nM, dtype=np.float64)
-        # Height bounds, then local x and y bounds for float32 winding [m].
-        tol = np.empty((nM, 4 if factor else 2), dtype=np.float64)
+        # Height and point bounds [m], cross product bounds [m^2] and edge cutoff [m].
+        tol = np.empty((nM, 9 if factor else 2), dtype=np.float64)
         fc = np.empty((nM, 3), dtype=np.float64)
         qm = np.empty((nM, 3), dtype=np.float64)
         for j in range(nM):
@@ -546,21 +550,28 @@ if HAVE_NUMBA:
             lower = limit
             if factor:
                 scale = 0.0
-                sx = 0.0
-                sy = 0.0
+                tol[j, 2] = _PLANE_TOL_FACTOR * _EPS64 * diam[j]
+                tol[j, 3] = factor * diam[j]
+                tol[j, 8] = _DEGENERATE_EDGE * diam[j]
+                for k in range(4):
+                    tol[j, 4 + k] = 0.0
                 for c in range(3):
                     coord = 0.0
+                    span = 0.0
                     for k in range(4):
                         coord = max(coord, abs(panels[j, k, c]))
+                        span = max(span, abs(cor[j, k, c] - cen[j, c]))
                     scale += coord * abs(nor[j, c])
-                    sx += coord * abs(lax[j, c])
-                    sy += coord * abs(maxis[j, c])
+                    tol[j, 8] = max(tol[j, 8], _CORNER_ULP_FACTOR * eps * span)
+                    # A constant component along the edge has no rounding spread.
+                    for k in range(4):
+                        if cor[j, (k + 1) % 4, c] != cor[j, k, c]:
+                            perp = dx[j, k] * maxis[j, c] - dy[j, k] * lax[j, c]
+                            tol[j, 4 + k] += 2.0 * eps * abs(perp) * span
                 fixed = limit * (_EPS64 / eps)
                 width = factor * area[j] / max(diam[j], _FLOOR)
                 lower = max(fixed, 2.0 * eps * scale)
                 limit = max(lower, width)
-                tol[j, 2] = max(fixed, width, 2.0 * eps * sx)
-                tol[j, 3] = max(fixed, width, 2.0 * eps * sy)
             tol[j, 0], tol[j, 1] = limit, lower
         return cen, nor, lax, maxis, xl, yl, dx, dy, elen, act, cor, area, diam, tol, fc, qm
 
