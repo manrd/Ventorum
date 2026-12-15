@@ -4204,8 +4204,25 @@ def _panel_march_work(
     return (total + unit - 1) // unit
 
 
-def _strip_march_work(n, strips, samples, factors, polar, model):
-    """Estimate the strip work in ring pairs for one lattice march."""
+def _strip_trim_probe(case: dict[str, Any], dt: float) -> bool:
+    """Check if a steady free-flight start can need a trim probe at time step dt [s]."""
+    from ventorum.unsteady.timedomain import _grid_rates
+
+    if case.get("gust") is not None or any((case.get("initial_state") or {}).values()):
+        return True
+    # The probe uses the initial control deflections but zero rates.
+    # The first grid rate uses two or three samples. Do not call waveforms.
+    for name in ("motion", "controls"):
+        for history in (case.get(name) or {}).values():
+            if callable(history) or (name == "motion" and history[0] != 0.0):
+                return True
+            if _grid_rates(history[:3], dt)[0] != 0.0:
+                return True
+    return False
+
+
+def _strip_march_work(n, strips, samples, factors, polar, model, *, start=0):
+    """Estimate strip work in ring pairs. The first *start* samples have no previous state."""
     from ventorum.unsteady.dynamic_stall import _MAX_HALVINGS, _NEWTON_ITERATIONS, GomanKhrabrov
 
     # Each mode has one unknown per strip. The chord and normal
@@ -4215,17 +4232,18 @@ def _strip_march_work(n, strips, samples, factors, polar, model):
     # Allow a restart, the first evaluation and every line search trial.
     solves = 2 * _NEWTON_ITERATIONS
     trials = 2 + solves * (1 + _MAX_HALVINGS)
-    # One static read. Add the delayed read or the four quadrature
-    # reads for a Goman-Khrabrov relaxation. The CPU scans the knots.
-    reads = 1 + int(model is not None)
-    if isinstance(model, GomanKhrabrov) and model.tau1 > 0:
-        reads += 3
+    # Each trial reads the current polar. Only samples after startup
+    # have a previous state for the delay or the relaxation quadrature.
+    delayed = int(model is not None)
+    if isinstance(model, GomanKhrabrov):
+        delayed = 4 if model.tau1 > 0 else int(model.tau2 > 0)
+    reads = samples + (samples - start) * delayed
     lookup = reads * strips * len(polar.alpha)
     # Two matrix-vector products and the row scale and subtraction
     # for the Jacobian. Include the final bound strength correction.
-    trial = 4 * strips * size + 2 * size**2 + lookup
+    trial = 4 * strips * size + 2 * size**2
     sample = trials * trial + solves * (size**3 / 3 + 2 * size**2) + 2 * n * size
-    return (basis + samples * sample) / _RING_PAIR_FLOPS
+    return (basis + samples * sample + trials * lookup) / _RING_PAIR_FLOPS
 
 
 def _time_march_work(
@@ -4245,7 +4263,7 @@ def _time_march_work(
     dynamic_stall: Any = None,
     coupled: bool = False,
     iterations: int = 1,
-    trim_probe: bool | None = None,
+    free_flight_case: dict[str, Any] | None = None,
 ) -> int:
     """Estimate the work of a time march in budget units (kernel pair evaluations).
 
@@ -4317,13 +4335,14 @@ def _time_march_work(
     if polars is not None:
         # Step zero and the initial sheet precede the coupling loop.
         # Allow both again for a possible steady trim probe.
-        if trim_probe is None:
-            trim_probe = coupled
-        start = 2 + 2 * int(trim_probe) if initial_wake == "steady" else 1
+        start = 1
+        if initial_wake == "steady":
+            probe = coupled if free_flight_case is None else _strip_trim_probe(free_flight_case, dt_est)
+            start = 2 + 2 * int(probe)
         steps = ns * (iterations if coupled else 1)
         # Reuse the basis until the bound LU changes.
         factors = start + (steps if ground or has_controls else 0)
-        work += n_marches * _strip_march_work(n_bound, n_strips, start + steps, factors, polars, dynamic_stall)
+        work += n_marches * _strip_march_work(n_bound, n_strips, start + steps, factors, polars, dynamic_stall, start=start)
     return math.ceil(work)
 
 
@@ -4397,16 +4416,10 @@ def _march_plan(
         def work(s):
             total = 0
             for case in cases:
-                # Even a prescribed motion can start away from the trim
-                # pose. Bound the initial rates without sampling waveforms.
-                probe = "dofs" in case and (
-                    case.get("gust") is not None or any((case.get("initial_state") or {}).values())
-                    or bool(case.get("motion")) or bool(case.get("controls"))
-                )
                 total += _time_march_work(
                     ac, s, fc, initial_wake=case.get("initial_wake", "impulsive"),
                     initial_wake_length_m=case.get("initial_wake_length"), coupled=bool(case.get("dofs")),
-                    iterations=iterations, trim_probe=probe, **viscous, **grid,
+                    iterations=iterations, free_flight_case=case if "dofs" in case else None, **viscous, **grid,
                 )
             return total
 

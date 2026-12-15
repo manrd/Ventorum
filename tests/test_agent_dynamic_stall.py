@@ -136,6 +136,26 @@ def test_strict_stall_parameters(bad):
     assert data["status"] == "error" and data["error"]["type"] == "invalid_input", data
 
 
+def _accepts_stall_keys(schema, params):
+    """Apply the exported selector and key rules to parameters with valid numeric values."""
+    if not set(schema.get("required", ())) <= params.keys():
+        return False
+    fields = schema.get("properties", {})
+    for key, value in params.items():
+        field = fields.get(key, schema.get("additionalProperties", True))
+        if field is False:
+            return False
+        if isinstance(field, dict):
+            if "const" in field and value != field["const"]:
+                return False
+            if "enum" in field and value not in field["enum"]:
+                return False
+    if "if" in schema:
+        branch = "then" if _accepts_stall_keys(schema["if"], params) else "else"
+        return _accepts_stall_keys(schema[branch], params)
+    return True
+
+
 @pytest.mark.parametrize("compact", [False, True])
 @pytest.mark.parametrize(("fmt", "key"), [
     ("openai", "parameters"), ("anthropic", "input_schema"), ("mcp", "inputSchema"), ("gemini", "parameters"),
@@ -146,11 +166,19 @@ def test_stall_schema_selects_one_model(fmt, key, compact):
     by_name = {item["name"]: item for item in declarations}
     for tool in TOOLS:
         schema = by_name["ventorum_" + tool][key]["properties"]["dynamic_stall"]
+        for params in ({}, {"tau1": 0, "tau2": 2}, {"model": "goman_khrabrov"}, SHENG):
+            assert _accepts_stall_keys(schema, params), (tool, params)
+            model = parse_march_polars(POLAR, params)["dynamic_stall"]
+            assert isinstance(model, ShengGalbraithCoton if params == SHENG else GomanKhrabrov)
         if fmt == "gemini":
             # This client accepts only a subset of OpenAPI. Keep the selector hint.
             assert "sheng_galbraith_coton" in schema["description"]
             assert "tau1" in schema["description"] and "tau2" in schema["description"]
             continue
+        for params in ({"t_f": 3}, {"model": "goman_khrabrov", "b1": 1}, {**SHENG, "tau2": 0}, {"model": "other"}):
+            assert not _accepts_stall_keys(schema, params), (tool, params)
+            with pytest.raises(vt.InputError):
+                parse_march_polars(POLAR, params)
         assert schema["properties"]["model"]["default"] == "goman_khrabrov"
         assert schema["if"] == {"required": ["model"], "properties": {"model": {"const": SHENG["model"]}}}
         assert schema["then"] == {"properties": {"tau1": False, "tau2": False}}
@@ -202,6 +230,82 @@ def test_prescribed_free_flight_keeps_span_and_loads(options, span):
         np.testing.assert_allclose(result[field], reference[field], rtol=1e-12, atol=1e-14)
 
 
+def _planned_span(settings, cases, polar, model):
+    """Run the automatic fit and the fixed mesh guard at the work limit."""
+    ac = build_aircraft_from_spec(wing=ARGS["wing"])
+    fc = build_flight_condition_from_spec(ARGS["flight_condition"])
+    _, planned, _ = tools._march_plan(
+        ac, fc, parse_march_settings(settings), settings, cases, viscous=parse_march_polars(polar, model),
+        n_steps=18, dt_s=None, t_end_s=None, resolution=1.0,
+    )
+    return planned.n_panels
+
+
+@pytest.mark.parametrize("model", [None, {}], ids=["static", "goman"])
+@pytest.mark.parametrize("span", [{}, {"n_panels": 80}], ids=["automatic", "fixed"])
+def test_steady_zero_motion_keeps_span(model, span):
+    """Only a real initial offset needs a separate steady probe in these cases."""
+    ac = build_aircraft_from_spec(wing=ARGS["wing"])
+    settings = {"solver": "vlm", "n_chord": 2, **span}
+
+    def plan(motion):
+        case = tools._parse_free_flight_case(ac, dofs=[], initial_wake="steady", initial_wake_length_m=1, motion=motion)
+        return _planned_span(settings, [case], POLAR, model)
+
+    assert plan(None) == 80
+    assert plan({"pitch_deg": [0.0] * 19}) == 80
+    offset = {"pitch_deg": [1.0] * 19}
+    if span:
+        with pytest.raises(vt.InputError, match="budget"):
+            plan(offset)
+    else:
+        assert plan(offset) == 78
+
+
+@pytest.mark.parametrize(("model", "knots"), [({}, 35), ({"tau1": 0, "tau2": 0}, 85)])
+@pytest.mark.parametrize("span", [{}, {"n_panels": 80}], ids=["automatic", "fixed"])
+def test_polar_reads_keep_span(model, knots, span):
+    """The default and zero lag cases fit when only reachable reads count."""
+    alpha = np.linspace(-20, 20, knots)
+    polar = {"alpha_deg": alpha.tolist(), "Cl": (0.095 * alpha).tolist(), "Cd": [0.01] * knots, "Cm": [-0.02] * knots}
+    settings = {"solver": "vlm", "n_chord": 3, **span}
+    assert _planned_span(settings, [{}], polar, model) == 80
+
+
+def test_steady_trim_rates(monkeypatch):
+    """Check the first grid rate of each motion and control. Keep unresolved waveforms conservative."""
+    flap = {"name": "flap", "eta_start": 0, "eta_end": 1, "hinge_x_c": 0.75, "deflection_deg": 0}
+    ac = build_aircraft_from_spec(wing={**ARGS["wing"], "controls": [flap]})
+    fc = build_flight_condition_from_spec(ARGS["flight_condition"])
+    settings = ARGS["settings"]
+    estimates = []
+    monkeypatch.setattr(tools, "_check_call_work", lambda work, hint: estimates.append(work))
+
+    def work(steps, *others, **kwargs):
+        cases = [tools._parse_free_flight_case(ac, initial_wake="steady", dofs=["z"], **case)
+                 for case in (kwargs, *others)]
+        tools._march_plan(ac, fc, parse_march_settings(settings), settings, cases, viscous=parse_march_polars(POLAR, {}),
+                          n_steps=steps, t_end_s=None, dt_s=None, resolution=1.0)
+        return estimates[-1]
+
+    for steps in (1, 3):
+        base = work(steps)
+        probe = work(steps, initial_state={"z_dot_m_s": 1})
+        assert probe > base
+        assert work(steps, gust={"kind": "sharp_edged", "amplitude_m_s": 1}) == probe
+        assert work(steps, motion={"pitch_deg": {"kind": "step", "amplitude": 1}}) == probe
+        assert work(steps, controls={"flap": {"kind": "ramp", "amplitude": 1, "duration_s": 1}}) == probe
+        rest = [0, 0] if steps == 1 else [0, 1, 4, 6]
+        moving = [0, 1] if steps == 1 else [0, 0, 1, 1]
+        assert work(steps, motion={"pitch_deg": {"kind": "samples", "values": rest}}) == base
+        assert work(steps, motion={"pitch_deg": moving}) == probe
+        assert work(steps, controls={"flap": rest}) == base
+        assert work(steps, controls={"flap": moving}) == probe
+        zero = {"pitch_deg": [0] * (steps + 1)}
+        assert work(steps, {"motion": zero, "controls": {"flap": moving}}, motion=zero) == base + probe
+    assert work(1, controls={"flap": [2, 2]}) == work(1)
+
+
 @pytest.mark.parametrize("ground", [False, True])
 @pytest.mark.parametrize("limit", [1, 4])
 def test_free_flight_strip_counts(monkeypatch, ground, limit):
@@ -226,8 +330,8 @@ def test_free_flight_strip_counts(monkeypatch, ground, limit):
     # bound LU can change at every later trial in ground effect.
     counts = [(1, 2), (4, 2), (2, 2 * limit), (4, 2 * limit)]
     expected = sum(
-        tools._strip_march_work(32, 8, start + steps, start + (steps if ground else 0),
-                                viscous["polars"], viscous["dynamic_stall"])
+        tools._strip_march_work(32, 8, start, start, viscous["polars"], None)
+        + tools._strip_march_work(32, 8, steps, steps if ground else 0, viscous["polars"], viscous["dynamic_stall"])
         for start, steps in counts
     )
     # Each case estimate rounds up to a whole work unit.
@@ -256,10 +360,14 @@ def test_strip_newton_budget(monkeypatch):
     ac = build_aircraft_from_spec(wing=ARGS["wing"])
     fc = build_flight_condition_from_spec(ARGS["flight_condition"])
     lattice = tools._time_march_work(ac, parse_march_settings(ARGS["settings"]), fc, n_steps=2, t_end_s=None, dt_s=None)
-    monkeypatch.setattr(tools, "MAX_CALL_WORK", lattice + math.floor(full) - 1)
+    trials = 2 + 2 * dynamic_stall._NEWTON_ITERATIONS * (1 + dynamic_stall._MAX_HALVINGS)
+    initial_delay = trials * strips * len(POLAR["alpha_deg"]) / tools._RING_PAIR_FLOPS
+    monkeypatch.setattr(tools, "MAX_CALL_WORK", lattice + math.floor(full - initial_delay) - 1)
     data = call_tool("time_response", {**ARGS, "n_steps": 2, "polars": POLAR, "dynamic_stall": SHENG})
     assert data["status"] == "error" and "budget" in data["error"]["message"], data
     assert work(3, 1) == pytest.approx(full, rel=1e-12)
+    march = tools._strip_march_work(n, strips, 3, 1, inputs["polars"], inputs["dynamic_stall"], start=1)
+    assert march == pytest.approx(full - initial_delay, rel=1e-12)
 
     for iterations, halvings in ((1, 0), (2, 0), (2, 3)):
         monkeypatch.setattr(dynamic_stall, "_NEWTON_ITERATIONS", iterations)
@@ -315,6 +423,16 @@ def test_strip_work_counts_modes_and_histories():
     assert work > extra({k: v for k, v in POLAR.items() if k != "Cm"}) > 0
     assert extra(model={}) > work > extra(model=None)
     assert extra(model={"tau1": 0}) == work
+    assert extra(model={"tau1": 0, "tau2": 0}) == extra(model=None)
+    # Only the two steps after startup have a previous state. A steady
+    # sheet and a trim probe each start without a delayed polar read.
+    evaluations = 2 + 2 * dynamic_stall._NEWTON_ITERATIONS * (1 + dynamic_stall._MAX_HALVINGS)
+    delayed = 2 * evaluations * 8 * len(POLAR["alpha_deg"]) / tools._RING_PAIR_FLOPS
+    for start in ({}, {"initial_wake": "steady"}, {"initial_wake": "steady", "coupled": True}):
+        static = extra(model=None, **start)
+        assert extra(model={"tau1": 0, "tau2": 0}, **start) == static
+        for params, reads in ((SHENG, 1), ({"tau1": 0}, 1), ({}, 4), ({"tau2": 0}, 4)):
+            assert abs(extra(model=params, **start) - static - reads * delayed) < 1
     assert abs(extra(n_marches=2) - 2 * work) <= 1
     steady = extra(initial_wake="steady")
     assert extra(initial_wake="steady", coupled=True) > steady > work
