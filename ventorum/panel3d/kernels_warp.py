@@ -12,7 +12,8 @@ beyond ``far_ratio`` panel diameters).
 The on-plane band (the body-side limit of the doublet potential) uses a
 tolerance relative to the panel size and the coordinate magnitude, with the
 machine epsilon of the coarser of the input dtype and the kernel precision.
-So a float32 run keeps the self term +1/2 at the collocation points.
+The float32 band follows the nearest edge and keeps a round-off floor
+for the self term (see :func:`ventorum.panel3d.kernels._local_band_factor`).
 
 The pair kernels evaluate a panel and its mirror (or image) for the same
 target: :func:`doublet_pair_matrix_warp` returns ``C_a + sign * C_b`` and
@@ -35,7 +36,9 @@ References
 * J. L. Hess and A. M. O. Smith, "Calculation of potential flow about arbitrary
   bodies", Progress in Aeronautical Sciences 8 (1967) 1-138, Pergamon Press.
 * J. Katz and A. Plotkin, "Low-Speed Aerodynamics", 2nd ed., Cambridge University
-  Press, 2001, section 10.4 and chapter 12.
+  Press, 2001, section 10.4 and chapters 11 and 12.
+* B. Maskew, "Program VSAERO Theory Document", NASA CR-4023, 1987,
+  section 3.2.1.1 (near-field doublet and limiting values).
 * J. N. Newman, "Distributions of sources and normal dipoles over a quadrilateral
   panel", Journal of Engineering Mathematics 20 (1986) 113-126.
 * A. van Oosterom and J. Strackee, "The solid angle of a plane triangle", IEEE
@@ -49,7 +52,7 @@ import threading
 
 import numpy as np
 
-from ventorum.panel3d.kernels import MAX_RHS_COLUMNS, _angle_cancellation_ratio
+from ventorum.panel3d.kernels import MAX_RHS_COLUMNS, _BAND32, _angle_cancellation_ratio
 
 __all__ = [
     "influence_matrices_warp",
@@ -78,8 +81,7 @@ def _kernels(precision: str):
     """Build and cache the Warp kernels of one precision.
 
     Float32 arithmetic is refused outside the developer path
-    :func:`ventorum.panel3d.kernels.unsafe_float32_kernels` (the float32
-    on-plane band zeroes real influences near long panels).
+    :func:`ventorum.panel3d.kernels.unsafe_float32_kernels`.
     """
     import warp as wp
 
@@ -99,6 +101,7 @@ def _kernels(precision: str):
             wp.init()
             _initialised = True
         T = wp.float64 if precision == "float64" else wp.float32
+        single = precision == "float32"
         floor = 1e-300 if precision == "float64" else 1e-30
         # Cancellation threshold of the triangle solid angle in this precision.
         cancellation = _angle_cancellation_ratio(np.finfo(precision).eps)
@@ -200,9 +203,26 @@ def _kernels(precision: str):
             elen: wp.array2d(dtype=T),
             act: wp.array2d(dtype=int),
             tol: T,
+            plane_floor: T,
         ):
             om = T(0.0)
-            if wp.abs(z) <= tol:
+            on_plane = wp.abs(z) <= tol
+            if on_plane and wp.abs(z) > plane_floor:
+                # Compare with the finite segment, including both endpoints.
+                radius = wp.abs(z) / T(_BAND32)
+                for k in range(4):
+                    if act[j, k] != 0:
+                        kn = (k + 1) % 4
+                        ax = xloc[j, k] - x
+                        ay = yloc[j, k] - y
+                        bx = xloc[j, kn] - x
+                        by = yloc[j, kn] - y
+                        end_sq = wp.min(ax * ax + ay * ay, bx * bx + by * by)
+                        if end_sq < radius * radius:
+                            on_plane = False
+                        if ax * bx + ay * by <= end_sq and wp.abs(ax * by - ay * bx) < radius * elen[j, k]:
+                            on_plane = False
+            if on_plane:
                 om = plane_winding(x, y, j, xloc, yloc, elen, act, tol)
             else:
                 r0 = wp.sqrt((x - xloc[j, 0]) * (x - xloc[j, 0]) + (y - yloc[j, 0]) * (y - yloc[j, 0]) + z * z)
@@ -239,7 +259,16 @@ def _kernels(precision: str):
                 s = (cr * cr + z2 * dk * dk) / dd
             lk = T(0.0)
             if s > T(0.0):
-                lk = T(2.0) * wp.log(ra + rb + dk) - wp.log(T(2.0) * s)
+                if wp.static(single):
+                    # Hess and Smith (1967), equation 4.4.15. Evaluate
+                    # log(1 + u) without losing the short side in the sum.
+                    u = dk * (ra + rb + dk) / s
+                    v = T(1.0) + u
+                    lk = u
+                    if v > T(1.0):
+                        lk = wp.log(v) * (u / (v - T(1.0)))
+                else:
+                    lk = T(2.0) * wp.log(ra + rb + dk) - wp.log(T(2.0) * s)
             return lk
 
         @wp.func(module=module)
@@ -316,7 +345,7 @@ def _kernels(precision: str):
             act: wp.array2d(dtype=int),
             area: wp.array(dtype=T),
             diam: wp.array(dtype=T),
-            ptol: wp.array(dtype=T),
+            ptol: wp.array2d(dtype=T),
             far_ratio: T,
             use_far: int,
             B: wp.array2d(dtype=T),
@@ -342,7 +371,7 @@ def _kernels(precision: str):
                 x = rx * lax[j, 0] + ry * lax[j, 1] + rz * lax[j, 2]
                 y = rx * maxis[j, 0] + ry * maxis[j, 1] + rz * maxis[j, 2]
                 z = rx * nor[j, 0] + ry * nor[j, 1] + rz * nor[j, 2]
-                om = solid_angle(x, y, z, j, xloc, yloc, elen, act, ptol[j])
+                om = solid_angle(x, y, z, j, xloc, yloc, elen, act, ptol[j, 0], ptol[j, 1])
                 s = T(0.0)
                 for k in range(4):
                     if act[j, k] != 0:
@@ -379,7 +408,7 @@ def _kernels(precision: str):
             act: wp.array2d(dtype=int),
             area: wp.array(dtype=T),
             diam: wp.array(dtype=T),
-            ptol: wp.array(dtype=T),
+            ptol: wp.array2d(dtype=T),
             far_ratio: T,
             use_far: int,
         ):
@@ -402,7 +431,7 @@ def _kernels(precision: str):
                 x = rx * lax[j, 0] + ry * lax[j, 1] + rz * lax[j, 2]
                 y = rx * maxis[j, 0] + ry * maxis[j, 1] + rz * maxis[j, 2]
                 z = rx * nor[j, 0] + ry * nor[j, 1] + rz * nor[j, 2]
-                om = solid_angle(x, y, z, j, xloc, yloc, elen, act, ptol[j])
+                om = solid_angle(x, y, z, j, xloc, yloc, elen, act, ptol[j, 0], ptol[j, 1])
                 c = T(_INV_4PI) * om
             return c
 
@@ -426,7 +455,7 @@ def _kernels(precision: str):
             act: wp.array2d(dtype=int),
             area: wp.array(dtype=T),
             diam: wp.array(dtype=T),
-            ptol: wp.array(dtype=T),
+            ptol: wp.array2d(dtype=T),
             far_ratio: T,
             use_far: int,
         ):
@@ -449,7 +478,7 @@ def _kernels(precision: str):
                 x = rx * lax[j, 0] + ry * lax[j, 1] + rz * lax[j, 2]
                 y = rx * maxis[j, 0] + ry * maxis[j, 1] + rz * maxis[j, 2]
                 z = rx * nor[j, 0] + ry * nor[j, 1] + rz * nor[j, 2]
-                om = solid_angle(x, y, z, j, xloc, yloc, elen, act, ptol[j])
+                om = solid_angle(x, y, z, j, xloc, yloc, elen, act, ptol[j, 0], ptol[j, 1])
                 s = T(0.0)
                 for k in range(4):
                     if act[j, k] != 0:
@@ -482,7 +511,7 @@ def _kernels(precision: str):
             act_a: wp.array2d(dtype=int),
             ar_a: wp.array(dtype=T),
             di_a: wp.array(dtype=T),
-            tol_a: wp.array(dtype=T),
+            tol_a: wp.array2d(dtype=T),
             cen_b: wp.array2d(dtype=T),
             fc_b: wp.array2d(dtype=T),
             qm_b: wp.array2d(dtype=T),
@@ -495,7 +524,7 @@ def _kernels(precision: str):
             act_b: wp.array2d(dtype=int),
             ar_b: wp.array(dtype=T),
             di_b: wp.array(dtype=T),
-            tol_b: wp.array(dtype=T),
+            tol_b: wp.array2d(dtype=T),
             has_b: int,
             sign: T,
             far_ratio: T,
@@ -534,7 +563,7 @@ def _kernels(precision: str):
             act_a: wp.array2d(dtype=int),
             ar_a: wp.array(dtype=T),
             di_a: wp.array(dtype=T),
-            tol_a: wp.array(dtype=T),
+            tol_a: wp.array2d(dtype=T),
             cen_b: wp.array2d(dtype=T),
             fc_b: wp.array2d(dtype=T),
             qm_b: wp.array2d(dtype=T),
@@ -549,7 +578,7 @@ def _kernels(precision: str):
             act_b: wp.array2d(dtype=int),
             ar_b: wp.array(dtype=T),
             di_b: wp.array(dtype=T),
-            tol_b: wp.array(dtype=T),
+            tol_b: wp.array2d(dtype=T),
             has_b: int,
             sign: T,
             sigma: wp.array2d(dtype=T),
@@ -713,7 +742,7 @@ def influence_matrices_warp(
     w_act = wp.array(np.ascontiguousarray(geom.edge_active, dtype=np.int32), dtype=wp.int32, device=dev_str)
     w_area = _move(geom.area)
     w_diam = _move(geom.diameter)
-    w_tol = _move(geom.plane_tol)
+    w_tol = _move(geom.plane_bounds())
     w_b = wp.empty((n_targets, n_panels), dtype=warp_type, device=dev_str)
     w_c = wp.empty((n_targets, n_panels), dtype=warp_type, device=dev_str)
 
@@ -801,7 +830,7 @@ def _geometry_arrays(pans: np.ndarray, eps: float, numpy_dtype, dev_str: str) ->
                         device=dev_str),
         "area": _move(geom.area),
         "diam": _move(geom.diameter),
-        "tol": _move(geom.plane_tol),
+        "tol": _move(geom.plane_bounds()),
     }
 
 

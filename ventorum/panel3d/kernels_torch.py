@@ -21,7 +21,9 @@ run to run.
 
 All arithmetic is in the kernel precision, as in the Warp kernels. The
 on-plane band uses the machine epsilon of the coarser of the input dtype
-and the kernel precision. Float32 arithmetic is refused outside the
+and the kernel precision. The float32 band follows the nearest edge
+(see :func:`ventorum.panel3d.kernels._local_band_factor`).
+Float32 arithmetic is refused outside the
 developer path :func:`ventorum.panel3d.kernels.unsafe_float32_kernels`.
 
 References
@@ -29,7 +31,9 @@ References
 * J. L. Hess and A. M. O. Smith, "Calculation of potential flow about arbitrary
   bodies", Progress in Aeronautical Sciences 8 (1967) 1-138, Pergamon Press.
 * J. Katz and A. Plotkin, "Low-Speed Aerodynamics", 2nd ed., Cambridge University
-  Press, 2001, section 10.4 and chapter 12.
+  Press, 2001, section 10.4 and chapters 11 and 12.
+* B. Maskew, "Program VSAERO Theory Document", NASA CR-4023, 1987,
+  section 3.2.1.1 (near-field doublet and limiting values).
 * J. N. Newman, "Distributions of sources and normal dipoles over a quadrilateral
   panel", Journal of Engineering Mathematics 20 (1986) 113-126.
 * A. van Oosterom and J. Strackee, "The solid angle of a plane triangle", IEEE
@@ -42,7 +46,7 @@ import math
 
 import numpy as np
 
-from ventorum.panel3d.kernels import _angle_cancellation_ratio
+from ventorum.panel3d.kernels import _BAND32, _angle_cancellation_ratio
 
 __all__ = [
     "influence_matrices_torch",
@@ -180,6 +184,7 @@ class _Geometry:
         self.area = t(geom.area)
         self.diam = t(geom.diameter)
         self.tol = t(geom.plane_tol)
+        self.plane_floor = None if geom.plane_floor is None else t(geom.plane_floor)
 
 
 def _tri_omega(x, y, z, x0, y0, x1, y1, x2, y2, r0, r1, r2):
@@ -235,6 +240,10 @@ def _solid_angle(x, y, z, g: _Geometry):
 
     tol = g.tol[None, :]
     zero = torch.zeros_like(x)
+    on_plane = torch.abs(z) <= tol
+    if g.plane_floor is not None:
+        radius = torch.abs(z) / _BAND32
+        above_floor = torch.abs(z) > g.plane_floor[None, :]
     # Body-side limit in the on-plane band: the in-plane angle of the panel.
     wind = zero
     for k in range(4):
@@ -245,6 +254,11 @@ def _solid_angle(x, y, z, g: _Geometry):
         by = g.yl[None, :, kn] - y
         cr = ax * by - ay * bx
         dt = ax * bx + ay * by
+        if g.plane_floor is not None:
+            end_sq = torch.minimum(ax * ax + ay * ay, bx * bx + by * by)
+            close = (dt <= end_sq) & (torch.abs(cr) < radius * g.el[None, :, k])
+            near = (end_sq < radius * radius) | close
+            on_plane = on_plane & ~(above_floor & g.act[None, :, k] & near)
         ra = torch.sqrt(ax * ax + ay * ay)
         rb = torch.sqrt(bx * bx + by * by)
         on_edge = ((torch.abs(cr) <= tol * g.el[None, :, k]) & (dt <= 0.0)) | (ra <= tol) | (rb <= tol)
@@ -258,7 +272,7 @@ def _solid_angle(x, y, z, g: _Geometry):
     om = _tri_omega(x, y, z, xl[0], yl[0], xl[1], yl[1], xl[2], yl[2], r[0], r[1], r[2])
     om4 = _tri_omega(x, y, z, xl[0], yl[0], xl[2], yl[2], xl[3], yl[3], r[0], r[2], r[3])
     om = om + torch.where(g.act[None, :, 2] & g.act[None, :, 3], om4, zero)
-    return torch.where(torch.abs(z) <= tol, wind, om)
+    return torch.where(on_plane, wind, om)
 
 
 def _edge_sum(x, y, z, g: _Geometry, floor: float):
@@ -287,8 +301,13 @@ def _edge_sum(x, y, z, g: _Geometry, floor: float):
         # ln((ra + rb + dk) / (ra + rb - dk)) without cancellation.
         s = torch.where(dot >= 0.0, rr + dot, (cr * cr + z2 * dk * dk) / dd)
         pos = s > 0.0
-        lk = torch.where(pos, 2.0 * torch.log(ra + rb + dk) - torch.log(2.0 * torch.where(pos, s, 1.0 + zero)),
-                         zero)
+        safe_s = torch.where(pos, s, 1.0 + zero)
+        if x.dtype == torch.float32:
+            # Hess and Smith (1967), equation 4.4.15. For a short side
+            # the two logarithms nearly cancel. Form the excess over 1.
+            lk = torch.where(pos, torch.log1p(dk * (ra + rb + dk) / safe_s), zero)
+        else:
+            lk = torch.where(pos, 2.0 * torch.log(ra + rb + dk) - torch.log(2.0 * safe_s), zero)
         rperp = ((x - xa) * g.dy[None, :, k] - (y - ya) * g.dx[None, :, k]) / dk_safe
         s_tot = s_tot + torch.where(g.act[None, :, k], rperp * lk, zero)
     return s_tot

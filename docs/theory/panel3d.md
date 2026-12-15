@@ -60,6 +60,69 @@ Source panels exhibit continuous potential across the surface, giving a smooth s
 
 $$B_{ii} = \int_{S_i} -\frac{1}{4\pi \|\mathbf{c}_i - \mathbf{x}'\|} \, dS'$$
 
+#### On-plane limit of the influence kernels
+
+Let $z$ be the signed height of the target above the panel plane in m.
+Let $d$ be the distance in m from its projection to the nearest active
+edge. Use the perpendicular distance if the foot lies on the segment.
+Otherwise use the distance to the nearer endpoint. Ignore the zero-length
+edge of a triangle.
+
+[Hess and Smith (1967), equations 4.4.11 to 4.4.20](https://doi.org/10.1016/0376-0421(67)90003-6)
+use local edge coordinates and give the limiting normal influence.
+[Maskew (1987), NASA CR-4023, section 3.2.1.1](https://ntrs.nasa.gov/api/citations/19900004884/downloads/19900004884.pdf#page=49)
+gives the near-field doublet expression and its limits as the height
+tends to zero. See also Katz and Plotkin (2001) on
+[constant-strength panels](https://doi.org/10.1017/CBO9780511810329.012)
+and the [internal Dirichlet condition](https://doi.org/10.1017/CBO9780511810329.013).
+For the body-side limit Ventorum uses the in-plane angle divided by
+$4\pi$. This gives $1/2$ inside, $1/4$ on an edge, $\theta/(4\pi)$
+at a corner of interior angle $\theta$ in rad, and zero outside.
+
+Ventorum uses the following numerical test for this limit. Write $A$
+for projected area in m$^2$, $D$ for diameter in m and $\epsilon_p$
+for machine epsilon at precision $p$. The float64 band has half-width
+$t_{64}=32\epsilon_{64}(D+\|\mathbf c\|)$ in m.
+
+For float32 inputs or arithmetic, the developer path uses
+
+$$
+f = \max\left(t_{64},\;2\epsilon_{32}
+       \sum_{i=1}^{3}|n_i|\max_k |p_{ki}|\right),\qquad
+t_{32} = \max\left(f,\;32\epsilon_{32}\min(A/D,d)\right).
+$$
+
+Here $n_i$ is a component of the unit normal and $p_{ki}$ is the
+corresponding coordinate of corner $k$ in m. The floor $f$ allows for
+rounding of both the target and the panel in the normal direction.
+It protects the self term when the target and corners round separately.
+The length $A/D$ approaches the width of a long rectangular wake panel.
+Near an edge, the angle changes on the scale $|z|/d$. The factor $d$
+limits the error of replacing that angle by its plane value.
+These factors are Ventorum choices.
+
+For $|z|\le t_p$ the kernel uses the body-side limit. Otherwise it
+evaluates the solid angle at the signed height. In float32 the in-plane
+edge test uses the upper bound $\max(f,32\epsilon_{32} A/D)$.
+The floor cannot resolve two positions that round to the same coordinates.
+Float32 assembly remains restricted to developer tests. The solver uses
+float64 assembly even when it factors the matrix in float32.
+
+For the source integral a short edge of a long panel can give two nearly
+equal logarithms. Let $r_a$ and $r_b$ be the distances to its endpoints
+and $\ell$ its length, all in m. Write
+$2s=(r_a+r_b)^2-\ell^2$ in m$^2$. The float32 GPU kernels evaluate
+the logarithm in Hess and Smith (1967), equation 4.4.15, as
+
+$$
+\log\frac{r_a+r_b+\ell}{r_a+r_b-\ell}
+=\log(1+u),\qquad u=\ell(r_a+r_b+\ell)/s.
+$$
+
+PyTorch uses `log1p`. In Warp, let $v$ be the rounded sum $1+u$.
+Use $u$ when $v=1$. Otherwise multiply $\log(v)$ by $u/(v-1)$
+to correct for the rounding of the small increment.
+
 ### Far-Field Influence
 
 When a target is more than `far_ratio` panel diameters (default 5) from the area centroid of a panel, the influence of that panel comes from a multipole expansion about its area centroid instead of the exact integrals. The expansion keeps the area and the second moments of area of the panel (a Cartesian multipole expansion, Jackson 1999, section 4.1). Its relative error is $O((D / r)^3)$ for a general quadrilateral and $O((D / r)^4)$ for a parallelogram, with $D$ the panel diameter and $r$ the distance. The point source and point doublet alone have a relative error $O((D / r)^2)$, and $O(D / r)$ about the corner mean of a quadrilateral that is not a parallelogram; with them the lift did not converge with spanwise refinement. The collocation point stays at the corner mean. With `far_ratio = inf` the solver uses the exact integrals everywhere. The formulas and the error table are in the influence-kernel section of the [Ventorum-3DP chapter](ventorum_3dp.md).
