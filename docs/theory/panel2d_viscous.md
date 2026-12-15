@@ -241,10 +241,26 @@ and sets its mass defect to zero.
 
 Use $u_e=\pm\gamma$ at the airfoil nodes, with the sign of the side.
 The first wake station uses the upper trailing-edge speed. The Kutta
-condition makes both outgoing speeds equal. For a sharp edge use
-the single stream-function equation and the mean speed from
-[](panel2d.md), also for the sensitivity to each wake source. The
-thickness sums at the join then conserve the mass defect.
+condition makes both outgoing speeds equal. At a closed edge, keep one
+stream-function equation at the join. Replace its duplicate by the
+extrapolation of the mean outgoing speed (M. Drela, 1989 and
+W. Oosthuizen, 2023, eq. 2.48). For unequal panels, Ventorum uses
+the length ratios in [](panel2d.md). The two thickness sums at the
+join then conserve the mass defect.
+
+The standalone and coupled solvers use the same matrix. The free
+stream and each body and wake source satisfy the same edge conditions
+(K. J. Fidkowski, 2022, section III). To check the final coupled state,
+use the final boundary-layer stations. Set the mass defect to zero
+at each omitted station. Compute the body sources from the surface
+mass defects. Use them in the standalone solve. Add the response
+to the wake sources computed
+from the wake mass defects. The magnitude of this sum must give the
+coupled speed at each body node. At both ends it must also give the
+speed at the first wake station. This check tests consistency. It
+cannot distinguish two solutions of the same discrete equations.
+See [Branch ambiguity at a closed sharp trailing edge](#branch-ambiguity-at-a-closed-sharp-trailing-edge)
+for a comparison of two starts on the same mesh.
 
 At an interior wake node $j$, interpolate the regular velocity between
 the adjacent panel midpoints. The two distances are $L_{j-1}/2$ and
@@ -804,9 +820,10 @@ the other attempts at the angle fail
 (`ventorum.panel2d.viscous._rejection_retry`). It tries a cold start at
 angles 2, 4 and 6 deg nearer to the zero-lift angle (only angles more
 than 2 deg from it). From the first converged start it continues to the
-angle in steps of 2 deg. Measured with a sharp NACA 4412 (160 panels,
-Re 1e6, 8 deg): the cold start at 6 deg is also rejected, and the
-retry from 4 deg gives the value of a sweep from 0 deg. A smaller
+angle in steps of 2 deg. On the original mesh of a sharp NACA 4412
+(160 panels, Re 1e6, 8 deg), the solver also rejects the cold start
+at 6 deg. The retry from 4 deg gives the same lift coefficient as a
+sweep from 0 deg. A smaller
 coupling factor at the angle, or a restart from the rejected state
 with a reset wake, did not select the other solution reliably. If no
 admissible solution remains, report nonconvergence and withhold the
@@ -817,6 +834,30 @@ the former end conditions.
 The solver detects the gross cases. The sawtooth index is the largest $|\theta_{i+1} - 2\theta_i + \theta_{i-1}|/\theta_i$ over the first `WAKE_SAWTOOTH_STATIONS` (10) wake stations (`wake_sawtooth_index`). Above `WAKE_SAWTOOTH_LIMIT` (0.3) a converged angle keeps its loads and its convergence flag, but its reason gets a note and the solver gives a `UserWarning`. Measured values: 0.004 to 0.009 on the correct solutions of the case above, 0.42 to 0.94 on the false ones, at most 0.08 with a blunt trailing edge. With a sharp trailing edge, values from 0.05 to 0.23 occur in free air and 0.39 in ground effect. Some of these solutions also have a lower $C_l$ (NACA 4412, 160 panels, 8 deg: index 0.11, $C_l$ about 5 % below the 240-panel value). The limit does not flag them. A blunt trailing edge or another panel count can avoid the false branch. The indices were measured on 2026-11-04.
 
 Restart of a flagged angle: the false branch is a true discrete solution (a smoothing of the wake variables followed by Newton iterations returns to it), and it comes from the start path: the direct cold start, or a warm start from a false solution. So the solver solves a flagged angle again: (1) from the quasi-simultaneous first estimate with $\omega = 1$, at once (`finish_angle`); (2) if the angle is still flagged after the whole sweep, by a warm start (with the halved steps) from the converged, unflagged solution at the next angle of the same sweep in the direction of 0 deg: the nearest lower angle for an angle of 0 deg or more, the nearest higher angle for a negative angle, as in the warm starts of the sweep (`restart_false_branches`; angles in the order of the sweep, upwards from the first angle of 0 deg or more, then downwards from the first negative angle, so a replaced angle can start the next one; no restart when the flagged solution came from a warm start from that same angle). A restart replaces the flagged solution only when it converges without the sawtooth; the reason names the restart ("false-branch restart: ..."). When no restart removes the sawtooth, the flagged solution, its note and the warning stay, and the reason names the outcome of the restarts. Measured on single-angle solves of the sharp NACA 0012 (160 to 320 panels, 0.5 to 4 deg, Re 5e5 to 3e6), with the three plain quasi-simultaneous sweeps of the first estimate: the restart (1) removed 5 to 6 of about 20 false cases, the warm start from an unflagged angle 1 or 2 deg lower 13, both together about 2/3. A restart costs one to three solves, only for flagged angles; its work counts in the work counters of the angle, and the restart (2) has the work budget of one angle. The restart counts were measured on 2026-11-10.
+
+## Branch ambiguity at a closed sharp trailing edge
+
+A solve at one angle and a sweep to that angle can converge to
+different solutions on the same mesh. An independent review measured
+this effect on a closed NACA 4412 section in free air at Re 1 000 000.
+The review used `airfoil("4412", n_points=161, closed_te=True)`
+and redistributed the nodes with `repanel(n_panels=160)`.
+
+At 8 deg, the single-angle solve gave $C_l = 1.238290$.
+A sweep from 0 to 8 deg in steps of 2 deg gave $C_l = 1.146169$
+at the same angle. The surface and wake coordinates were identical.
+The difference in lift coefficient was $|\Delta C_l| = 0.092121$,
+even at a Newton tolerance of `1e-9`. Both solutions passed the wake
+source check and the near-wake sawtooth check. These checks cannot
+select a unique branch.
+
+Each result should show the actual mesh that the solver used to
+compute the loads. Set `return_solve_mesh=True` in both calls to
+`solve_viscous`. Compare the returned `coordinates` at the target
+angle. By default, the solver omits the midpoint that an edge retry
+adds. The default coordinates can thus hide a change of mesh.
+If the two starts give different loads on the same mesh, check the
+wake mass defect and the loads on a finer mesh.
 
 ## Transition near the leading edge
 
@@ -870,7 +911,26 @@ Without this entry the CPU batch keeps the pass order below. The table
 default also respects the CPU budget. CUDA and float32 keep the pass
 order with or without a profile.
 
-`solve_viscous_batch` (`ventorum/panel2d/viscous_batch.py`) runs the same algorithm with torch on the CPU or on CUDA. Cases with the same geometry, Reynolds number, height and transition settings form sequences; pass $p$ solves the $p$-th angle of every sequence; the cases of a pass with the same node and wake counts form one batched Newton iteration (the compiled kernels evaluate the residuals and Jacobians on the host in float64; the device assembles the dense matrices and computes $D$, the edge velocities and the Newton steps with `torch.linalg.solve`; converged cases leave the active set). Failed first attempts and the first angle of each sequence follow the sequential fallback path, one case at a time. In float64 the batch equals the sequential solver; in float32 the residual stops near the float32 round-off level, and a case that does not reach the tolerance is reported with its residual.
+`solve_viscous_batch` (`ventorum/panel2d/viscous_batch.py`) groups cases
+with the same geometry, Reynolds number, height and transition settings
+into sequences. Pass $p$ solves the $p$-th angle of each sequence.
+The first angle and the fallback attempts follow the sequential path.
+
+Warm starts can share a Newton iteration when the solver limits and the
+counts of body nodes, wake stations and source panels agree. A blunt
+edge adds a gap panel. Its viscous source is zero, but it still has a
+row in $B$ and a column in $S$. Thus a batch can contain sharp and
+blunt sections with the same node count. They use separate Newton
+groups on both the CPU and CUDA. Results keep the input order.
+
+The compiled kernels evaluate the residuals and Jacobians on the host
+in float64. The device assembles the dense matrices and computes $D$,
+the edge velocities and the Newton steps. The torch path uses
+`torch.linalg.solve`. The CPU path in float64 uses numpy arrays.
+Converged cases leave the active set. In float64 the batch agrees
+with the sequential solver.
+In float32 the residual can stop near the round-off level. The result
+reports the residual if a case fails to reach the tolerance.
 
 ## Comparison with XFOIL 6.99 (black box)
 
@@ -899,7 +959,7 @@ stay as they are.
 
 ## Verification
 
-`tests/test_panel2d_viscous.py`, `tests/test_panel2d_viscous_wake.py`, `tests/test_panel2d_base_drag.py`, `tests/test_panel2d_viscous_batch.py`, `tests/test_panel2d_flap_continuation.py`.
+`tests/test_panel2d_viscous.py`, `tests/test_panel2d_sharp.py`, `tests/test_panel2d_viscous_wake.py`, `tests/test_panel2d_base_drag.py`, `tests/test_panel2d_viscous_batch.py`, `tests/test_panel2d_flap_continuation.py`.
 
 ## References
 
@@ -911,8 +971,9 @@ stay as they are.
 - M. J. Lighthill, "On displacement thickness", Journal of Fluid Mechanics 4, 1958, pp. 383-392.
 - J. Katz and A. Plotkin, Low-Speed Aerodynamics, 2nd ed., Cambridge University Press, 2001, chapters 10 and 11.
 - M. Drela and M. B. Giles, [Viscous-inviscid analysis of transonic and low Reynolds number airfoils](https://people.maths.ox.ac.uk/~gilesm/files/aiaa87b.pdf), AIAA Journal 25(10), 1987, pp. 1347-1355.
-- M. Drela, "XFOIL: An analysis and design system for low Reynolds number airfoils", Lecture Notes in Engineering 54, Springer, 1989, pp. 1-12.
-- K. J. Fidkowski, [A Coupled Inviscid-Viscous Airfoil Analysis Solver, Revisited](https://websites.umich.edu/kfid/MYPUBS/Fidkowski_2021_AIAAJ.pdf#page=6), AIAA Journal 60(5), 2022, pp. 2961-2971, section IV.C.
+- M. Drela, [XFOIL: An analysis and design system for low Reynolds number airfoils](https://doi.org/10.1007/978-3-642-84010-4_1), Lecture Notes in Engineering 54, Springer, 1989, pp. 1-12.
+- W. Oosthuizen, [Improvement of XFOIL lift and drag predictions](https://repository.nwu.ac.za/server/api/core/bitstreams/d3f3200f-387f-4e29-b5eb-c88e22e4410a/content#page=28), North-West University, 2023, p. 16.
+- K. J. Fidkowski, [A Coupled Inviscid-Viscous Airfoil Analysis Solver, Revisited](https://websites.umich.edu/kfid/MYPUBS/Fidkowski_2021_AIAAJ.pdf#page=5), AIAA Journal 60(5), 2022, pp. 2961-2971, sections III and IV.C.
 - P. J. Roache, "Verification and Validation in Computational Science and Engineering", Hermosa Publishers, 1998, chapter 5.
 - H. B. Squire and A. D. Young, "The calculation of the profile drag of aerofoils", ARC R and M 1838, 1938.
 - K. Levenberg, "A method for the solution of certain non-linear problems in least squares", Quarterly of Applied Mathematics 2, 1944, pp. 164-168.
