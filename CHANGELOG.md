@@ -10,6 +10,7 @@ a minor version can change a public interface.
 
 ### Performance
 
+- Batch live Ventorum-2D section polars on CPU and GPU during V1 viscous coupling and reuse identical section mappings per call while preserving per-call warnings, caller module filters, serial stopping decisions and bit-identical results.
 - The yaw-damping numbers of the documentation solve both lattice parities in one batch and the panel cases in one batch per mesh (fewer factorizations; same numbers to round-off).
 - Reduce the Ventorum-2D CPU Newton system to one unknown per station
   above Re 1e5 in compiled float64 solves. Check the full equations and
