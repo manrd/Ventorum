@@ -101,6 +101,30 @@ class _Strip:
     length: np.ndarray
     wake_s: np.ndarray
     scale: np.ndarray
+    sweep_axis: np.ndarray | None = None
+    half_surface: tuple | None = None
+
+    def normal_section(self, condition, ncrit, xtr):
+        """Build a starting problem normal to the quarter-chord line.
+
+        Use the independence principle of R. T. Jones (1947, NACA
+        TN 1402) and J. C. Cooke (1969, ARC CP 1040, appendix 3).
+        Project both the chord [m] and the free stream [m/s]. The
+        parallel velocity does not enter this two-dimensional solve.
+        """
+        normal = np.cross(self.sweep_axis, self.axes[1])
+        chord_ratio = normal @ self.axes[0]
+        direction = freestream_direction(condition.alpha, condition.beta)
+        u, w = normal @ direction, self.axes[1] @ direction
+        if u <= 0:
+            return None
+        chord = chord_ratio * self.chord
+        re = strip_reynolds_number(condition, chord) * np.hypot(u, w)
+        system = coupling.build_coupling_system(
+            self.section * [chord_ratio, 1.0], np.degrees(np.arctan2(w, u)),
+            chord_ref=chord, n_wake=len(self.wake_s) - 1,
+        )
+        return vii.CaseSetup(system, re, ncrit, xtr)
 
     def bind(self, response, subdivisions=1):
         """Map the local response [-] to the layer stations.
@@ -201,7 +225,9 @@ def _sections(solver, maps, lattice, strips, widths):
         if wake_width <= 0:
             raise InputError("V2 requires a positive wake width at each shedding edge.")
         scale = np.r_[width * length / solver.areas[skin], np.full(_N_WAKE, width / wake_width)]
-        rows.append(_Strip(indices, section, axes, chord, length, wake_s[k], scale))
+        axis = lattice.dl[strip] / np.linalg.norm(lattice.dl[strip])
+        half_surface = (lattice.strip_surface[strip], lattice.strip_is_right[strip])
+        rows.append(_Strip(indices, section, axes, chord, length, wake_s[k], scale, axis, half_surface))
     return rows, tangent, wake_s
 
 
@@ -217,10 +243,15 @@ def _wake_join(setup, result):
                 and abs(theta[2] - theta[0] - theta[1]) <= setup.sys.chord_ref * result.residual + 1e-14)
 
 
+def _unique_stagnation(setup):
+    """Require one reversal of the signed velocity and downstream wake flow."""
+    gamma = setup.sys.gamma_inv
+    return gamma[0] > 0 and np.count_nonzero(np.diff(np.signbit(gamma))) == 1
+
+
 def _solve_layer(setup, previous, tol, max_iter):
     """Solve one strip at full local interaction with the Ventorum-2D march."""
-    gamma = setup.sys.gamma_inv
-    if gamma[0] <= 0 or np.count_nonzero(np.diff(np.signbit(gamma))) != 1:
+    if not _unique_stagnation(setup):
         return vii.NewtonResult(None, None, False, 0, np.inf, "No unique stagnation point or invalid wake join.")
     if previous is not None:
         start = viscous.warm_state(setup, *previous)
@@ -228,6 +259,77 @@ def _solve_layer(setup, previous, tol, max_iter):
         if result.converged:
             return result
     return viscous._cold_solve(setup, tol, max_iter)
+
+
+def _continue_strip(target, other, state, tol, max_iter):
+    """Continue the quasi-simultaneous law from a neighbour to a root or tip.
+
+    Start with zero spanwise gradient as at the ends in Coenen,
+    Veldman and Patrianakos (2000). Continue the interaction law
+    of A. E. P. Veldman (2009, Eq. 13) in both the external speed
+    ratios and their local source response. Use the Ventorum-2D
+    subdivision limit. Keep the target section, Reynolds number and
+    transition inputs at every step.
+    """
+    steps = 2**viscous.SUBSTEP_DEPTH
+    previous = other
+    for j in range(1, steps + 1):
+        setup = target
+        if j < steps:
+            fields = {}
+            for key in ("gamma_inv", "q_inv", "gamma_src", "q_src"):
+                a, b = getattr(other.sys, key), getattr(target.sys, key)
+                fields[key] = a + (j / steps) * (b - a)
+            setup = replace(target, sys=replace(target.sys, **fields))
+        if not _unique_stagnation(setup):
+            return None
+        start = viscous.warm_state(setup, previous, state)
+        result = viscous._solve_one(setup, start, tol, max_iter, 1.0)
+        if not _wake_join(setup, result):
+            return None
+        previous, state = setup, result.state
+    return result
+
+
+def _swept_start(row, setup, condition, tol, max_iter):
+    """Use the infinite swept wing only to start a failed finite-wing strip."""
+    # As in Ventorum-2D, halve the incidence step if the start fails.
+    # The full-wing solve always uses the requested incidence.
+    angles = (condition.alpha, condition.alpha / 2) if condition.alpha else (0.,)
+    for angle in angles:
+        normal = row.normal_section(replace(condition, alpha=angle), setup.ncrit, setup.xtr)
+        if normal is None:
+            return None
+        seed = _solve_layer(normal, None, tol, max_iter)
+        if _wake_join(normal, seed):
+            start = viscous.warm_state(setup, normal, seed.state)
+            return viscous._solve_one(setup, start, tol, max_iter, 1.0)
+    return None
+
+
+def _retry_strip(i, rows, layers, accepted, condition, tol, max_iter):
+    """Try the original direct transfer before any swept-strip recovery."""
+    row = rows[i]
+    setup, result = layers[i]
+    # A direct transfer needs only the same station count. Keep strip
+    # order for ties, including a tie across the centreline at a root.
+    candidates = [j for j in accepted if layers[j][0].n_st == setup.n_st]
+    if candidates:
+        other, seed = layers[min(candidates, key=lambda j: abs(i - j))]
+        start = viscous.warm_state(setup, other, seed.state)
+        result = viscous._solve_one(setup, start, tol, max_iter, 1.0)
+    if result.converged or row.sweep_axis is None or row.sweep_axis[0] == 0.:
+        return result
+
+    retry = _swept_start(row, setup, condition, tol, max_iter)
+    if retry is None or not retry.converged:
+        # Continuation interpolates two strip operators. Keep both
+        # strips on the same half of the same surface.
+        local = [j for j in candidates if rows[j].half_surface == row.half_surface]
+        if local:
+            other, seed = layers[min(local, key=lambda j: abs(i - j))]
+            retry = _continue_strip(setup, other, seed.state, tol, max_iter)
+    return retry if retry is not None and retry.converged else result
 
 
 def _iterate(rows, panel, condition, ncrit, xtr, tol, max_iter, relaxation):
@@ -254,12 +356,8 @@ def _iterate(rows, panel, condition, ncrit, xtr, tol, max_iter, relaxation):
         accepted = [j for j, (_, r) in enumerate(layers) if r.converged]
         for i, (row, (setup, result)) in enumerate(zip(rows, layers)):
             if not result.converged and result.state is not None and previous[i] is None:
-                candidates = [j for j in accepted if layers[j][0].n_st == setup.n_st]
-                if candidates:
-                    other, seed = layers[min(candidates, key=lambda j: abs(i - j))]
-                    start = viscous.warm_state(setup, other, seed.state)
-                    result = viscous._solve_one(setup, start, tol, max_iter, 1.0)
-                    layers[i] = (setup, result)
+                result = _retry_strip(i, rows, layers, accepted, condition, tol, max_iter)
+                layers[i] = (setup, result)
             if result.converged:
                 _, _, m = vii.host_edge(setup, result.state)
                 trial[row.ids] = row.sources(vii._source_matrix(setup, result.state) @ m)
