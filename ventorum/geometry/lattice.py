@@ -761,14 +761,16 @@ class VortexLattice:
 
 
 # Join rule for surfaces that share an edge (see ``core_groups``).
-# The tolerance is the smaller local strip width, within two limits that are
+# The tolerance is just below the smaller local strip width, with limits that are
 # fractions of the shorter edge segment. A cross-surface core between two
 # surfaces with a gap of a fraction g of the strip width lowers the lift of
 # a split wing by about 6.5 %, 2.7 % and 0.6 % at g = 0.1, 0.4 and 1 (40
 # strips; see the "Split surfaces" case of the verification report). A
 # tolerance of 0.25 strip width, as first planned, is too small. The upper
 # limit stops a coarse mesh from joining two real surfaces (a biplane).
-JOIN_TOL_STRIP_FRACTION = 1.0
+# Leave a tenth of a vortex core between the limit and the next strip.
+# This excludes a leg one width away even after coordinate subtraction.
+JOIN_TOL_STRIP_FRACTION = 1.0 - 0.1 * CORE_RADIUS_FRACTION
 JOIN_TOL_CHORD_FRACTION = 1e-6      # lower limit of the tolerance, as a fraction of the chord
 JOIN_TOL_CHORD_MAX_FRACTION = 0.1   # upper limit of the tolerance, as a fraction of the chord
 JOIN_MIN_OVERLAP = 0.5              # least overlap, as a fraction of the shorter edge segment
@@ -995,8 +997,8 @@ def core_groups(surfaces: list[SurfaceSlice]) -> np.ndarray:
     one section, after mirroring) lies on an edge segment of the other within
     a tolerance, over at least half of the shorter segment, and the chordwise
     grids of the two edges match (see :func:`_relate_surfaces`). The
-    tolerance is the smaller local strip width, with limits. The groups are
-    the connected sets of this relation.
+    tolerance is just below the smaller local strip width, with limits.
+    The groups are the connected sets of this relation.
     """
     n = len(surfaces)
     parent = list(range(n))
@@ -1019,6 +1021,12 @@ def mark_joined_edges(surfaces: list[SurfaceSlice]) -> None:
 
     The join rule is the one of :func:`core_groups` (see :func:`_relate_surfaces`).
     """
+    _mark_joins(surfaces)
+
+
+def _mark_joins(surfaces: list[SurfaceSlice]) -> list:
+    """Mark all joined edges and return the pairs of joined ends."""
+    ends = []
     for sf in surfaces:
         sf.edge_joined = np.zeros(np.asarray(sf.edge_le).shape[0], dtype=bool)
     for i in range(len(surfaces)):
@@ -1028,6 +1036,67 @@ def mark_joined_edges(surfaces: list[SurfaceSlice]) -> None:
                 for ei, ej in info["edges"]:
                     surfaces[i].edge_joined[ei] = True
                     surfaces[j].edge_joined[ej] = True
+                    if ei in (0, len(surfaces[i].edge_le) - 1) and ej in (0, len(surfaces[j].edge_le) - 1):
+                        ends.append(((i, ei), (j, ej)))
+    return ends
+
+
+def _interior_leg_weight(ops, le, te, edge, end):
+    """Return the tangential force fraction [-] next to a joined end.
+
+    For the segment loads of Katz and Plotkin (2001), release a spurious
+    kink on a straight interior edge over the last tenth of the tolerance.
+    Use the two chord endpoints [m] to bound the separation at every
+    common chord fraction. This cubic is a Ventorum approximation.
+    """
+    s, i = edge
+    r, j = end
+
+    def width(si, a, b):
+        dl = le[si][b] - le[si][a]
+        dt = te[si][b] - te[si][a]
+        return ops.norm(ops.yz(0.75 * dl + 0.25 * dt))
+
+    narrow = ops.minimum(width(s, i - 1, i), width(s, i, i + 1))
+    narrow = ops.minimum(narrow, width(r, j, j - 1 if j else 1))
+    chord = ops.minimum(ops.norm(te[s][i] - le[s][i]), ops.norm(te[r][j] - le[r][j]))
+    tol = ops.minimum(JOIN_TOL_STRIP_FRACTION * narrow, JOIN_TOL_CHORD_MAX_FRACTION * chord)
+    tol = ops.maximum(tol, JOIN_TOL_CHORD_FRACTION * chord)
+    gap = ops.maximum(ops.norm(le[s][i] - le[r][j]), ops.norm(te[s][i] - te[r][j]))
+    t = ops.clip((gap / tol - 0.9) / 0.1, 0., 1.)
+    return t * t * (3. - 2. * t)
+
+
+def _blend_joint_legs(lattice: VortexLattice, ends: list) -> None:
+    """Restore the interior rule smoothly when a tip passes a joined root."""
+    from ventorum.aero.loads import LEG_KINK, LEG_SHARED
+
+    _, scale, kind = lattice.geom_cache["leg_force_rules"]
+    surfaces = lattice.surfaces
+    le = [sf.edge_le_chord for sf in surfaces]
+    te = [sf.edge_te_chord for sf in surfaces]
+    adjacent = {}
+    for pair in ends:
+        for (s, e), other in (pair, pair[::-1]):
+            sd = surfaces[s].strip_span_def
+            i = e - 1 if e else 1
+            if len(sd) > 1 and np.linalg.norm(sd[i] - sd[i - 1]) <= CAMBER_FOLD_TOL_RAD:
+                adjacent.setdefault((s, i), []).append(other)
+    for (s, i), others in adjacent.items():
+        # Both strips use the same scale. A curved leg also has an aft part.
+        p = (surfaces[s].strips.start + i) * lattice.n_chord + np.arange(lattice.n_chord)
+        rows = np.r_[p, lattice.n_panels + p - lattice.n_chord]
+        if lattice.a_kink is not None:
+            rows = np.r_[rows, rows + 2 * lattice.n_panels]
+        rows = rows[kind[rows] == LEG_KINK]
+        if not len(rows):
+            continue
+        weight = min(_interior_leg_weight(_NumpyOps, le, te, (s, i), other) for other in others)
+        if weight == 1.:
+            kind[rows] = LEG_SHARED
+        elif weight > 0.:
+            lattice.geom_cache.setdefault("leg_blends", []).append(((s, i), others, rows))
+        scale[rows] = weight
 
 
 def near_miss_warnings(surfaces: list[SurfaceSlice]) -> list[str]:
@@ -2259,27 +2328,8 @@ def _camber_edge_offset(frames: list[dict], surface: int, edge: int, xi: np.ndar
 
 def _joined_camber_offset(frames: list[dict], surface: int, edge: int, xi: np.ndarray) -> np.ndarray:
     """Share the common profile at a joint and keep the local height change [m]."""
-    members = frames[surface]["joined"].get(edge, [(surface, edge)])
-    offsets = []
-    local = None
-    for s, e in members:
-        offset = _camber_edge_offset(frames, s, e, xi)
-        frame = frames[s]
-        target = frame.get("interior_target", {}).get(e)
-        if target is not None:
-            # The tolerance can include an interior edge. Do not carry
-            # its growing excess camber back onto the shared end chord.
-            joint, other, end = target
-            f = frames[other]
-            z1 = _mean_line_at(frame["sections"], frame["lines"], np.abs(frame["eta"][joint]), xi)
-            z2 = _mean_line_at(f["sections"], f["lines"], np.abs(f["eta"][end]), xi)
-            excess = frame["offset_chord"][e] * (z1 - z2)[..., None] * frame["normal"][e]
-            offset = offset - excess
-            if (s, e) == (surface, edge):
-                local = excess
-        offsets.append(offset)
-    mean = np.mean(offsets, axis=0)
-    return mean if local is None else mean + local
+    members = frames[surface]["offset_group"].get(edge, [(surface, edge)])
+    return np.mean([_camber_edge_offset(frames, s, e, xi) for s, e in members], axis=0)
 
 
 class _NumpyOps:
@@ -2315,6 +2365,8 @@ class _NumpyOps:
 
     atan2 = staticmethod(np.arctan2)
     sin = staticmethod(np.sin)
+    cos = staticmethod(np.cos)
+    stack = staticmethod(np.stack)
     where = staticmethod(np.where)
     clip = staticmethod(np.clip)
     abs = staticmethod(np.abs)
@@ -2342,7 +2394,15 @@ def _blend_span(ops: Any, s_half: Any, d: Any, lo: Any, hi: Any, bis: Any, theta
         t = ops.clip(ad / length, 0.0, 1.0)
         b = t * t * (3.0 - 2.0 * t)
     half = s_half / ops.norm(s_half)[..., None]
-    turned = ops.sin((1.0 - b) * theta)[..., None] * bis + ops.sin(b * theta)[..., None] * half
+    if theta is None:
+        # A through surface can have a different turn on each side.
+        theta = ops.atan2(ops.norm(ops.cross(half, bis)), (half * bis).sum(-1))
+    # A branch can point along the mean of three directions. Use the
+    # limiting weights there so that its angle can still change.
+    zero = ops.detach(theta) == 0.
+    a0 = ops.where(zero, 1. - b, ops.sin((1.0 - b) * theta))
+    a1 = ops.where(zero, b, ops.sin(b * theta))
+    turned = a0[..., None] * bis + a1[..., None] * half
     turned = turned / ops.norm(turned)[..., None]
     return ops.where(inside[..., None], turned, s_half)
 
@@ -2414,15 +2474,26 @@ def camber_span_field(
             lengths.append((0., 0., 0.))
             continue
         si, e = f["surface"], f["node"]
-        (sl, jl, gl), (sr, jr, gr) = f["left"], f["right"]
-        ul = gl * u[sl][jl]
-        ur = gr * u[sr][jr]
-        bis = ul + ur
-        bis = bis / ops.norm(bis)
-        theta = 0.5 * ops.atan2(ops.norm(ops.cross(ul, ur)), (ul * ur).sum())
+        if "branches" in f:
+            # The unit span directions follow the order of the edges
+            # (left to right). Their angles in the y-z plane do not wrap.
+            angles = [ops.atan2(u[s][j, 2], u[s][j, 1]) for s, j in f["branches"]]
+            mean = sum(angles) / len(angles)
+            bis = ops.stack((0. * mean, ops.cos(mean), ops.sin(mean)))
+            turns = [ops.abs(a - mean) for a, (s, j) in zip(angles, f["branches"])
+                     if s == si and j in (e - 1, e)]
+            theta = turns[0] if len(turns) == 1 else ops.maximum(*turns)
+        else:
+            (sl, jl, gl), (sr, jr, gr) = f["left"], f["right"]
+            ul = gl * u[sl][jl]
+            ur = gr * u[sr][jr]
+            bis = ul + ur
+            bis = bis / ops.norm(bis)
+            theta = 0.5 * ops.atan2(ops.norm(ops.cross(ul, ur)), (ul * ur).sum())
         flat = all(z == 0.0 for _, _, z in f["members"])
-        if flat:
+        if flat or ops.detach(theta) == 0.:
             length = lo = hi = 0.0
+            flat = True
         else:
             cz = None
             for sm, em, zm in f["members"]:
@@ -2432,6 +2503,8 @@ def camber_span_field(
             lo = length if f["prev"] is None else ops.minimum(length, 0.5 * (pos[si][e] - pos[si][f["prev"]]))
             hi = length if f["next"] is None else ops.minimum(length, 0.5 * (pos[si][f["next"]] - pos[si][e]))
         lengths.append((length, lo, hi))
+        if "branches" in f and 0 < e < len(u[si]):
+            theta = None
         d_node = pos[si] - pos[si][e]
         s_node[si] = _blend_span(ops, s_node[si], d_node, lo, hi, bis, theta, flat)
         d_cp = pos[si][:-1] + frac[si] * w[si] - pos[si][e]
@@ -2485,6 +2558,32 @@ def _mean_line_height_max(frame: dict, edge: int) -> float:
     return float(np.max(np.abs(z)))
 
 
+class _InteriorProfile:
+    """Interpolate the mean line where other surfaces meet a through surface."""
+
+    def __init__(self, sections, lines, eta):
+        self.sections, self.lines, self.eta = sections, lines, eta
+        self.x = np.unique(np.concatenate([line.x for line in lines]))
+        self.z = self.at(self.x)
+
+    def at(self, xi: np.ndarray) -> np.ndarray:
+        """Return the height in chord units at chord fractions *xi*."""
+        return _mean_line_at(self.sections, self.lines, self.eta, xi)
+
+
+def _joint_profile(frame: dict, edge: int, *, physical: bool):
+    """Get the profile at a junction before or after the tip correction."""
+    lines = frame["lines"]
+    if physical:
+        lines = [getattr(line, "profile", line) for line in lines]
+    eta = abs(frame["eta"][edge])
+    if eta == 0. or eta == 1.:
+        return lines[0 if eta == 0. else -1]
+    if any(line is None for line in lines):
+        return None
+    return _InteriorProfile(frame["sections"], lines, eta)
+
+
 def _camber_folds(surfaces: list[SurfaceSlice], frames: list[dict], groups: list[list[tuple]]) -> list[dict]:
     """Return the folds of the reference surfaces for the mean-line offset.
 
@@ -2492,8 +2591,9 @@ def _camber_folds(surfaces: list[SurfaceSlice], frames: list[dict], groups: list
     definition (``SurfaceSlice.strip_span_def``) of the two sides differ by
     more than ``CAMBER_FOLD_TOL_RAD``: an interior node of a surface (the
     root of a symmetric surface, a change of dihedral between sections) or
-    the common end node of two joined surfaces. A junction of three or more
-    surfaces gets no blend. Each fold names the two strips next to it as
+    the common end node of joined surfaces. For three or more ends use
+    the mean span angle and the smallest end profile. A pair of ends
+    names its strips as
     ``(surface, strip, sign)``, with the sign that makes their directions
     follow the span direction of the surface of the fold, the members
     ``(surface, edge, max |z|)`` of the edge, and the nodes of the folds
@@ -2517,55 +2617,58 @@ def _camber_folds(surfaces: list[SurfaceSlice], frames: list[dict], groups: list
     for members in groups:
         if any(surfaces[s].strip_span_def is None for s, _ in members):
             continue
-        # The junction is the end node of each of the two surfaces (the
-        # join tolerance can also put a near interior node in the group).
         ends = [(s, e) for s, e in members if e in (0, surfaces[s].strip_span_def.shape[0])]
-        if len({s for s, _ in members}) != 2 or len(ends) != 2 or ends[0][0] == ends[1][0]:
+        if len({s for s, _ in members}) > 2:
+            # A third surface can pass through the joint. Include its
+            # interpolated section. The joint replaces any local fold.
+            ends = members
+            for s, e in ends:
+                out[s] = [f for f in out[s] if f["node"] != e]
+        if len(ends) < 2 or (len(ends) == 2 and ends[0][0] == ends[1][0]):
             continue
         # Use the physical end profiles. A tapered tip can already have
         # a reduced height on the lattice.
-        profiles = {}
-        for s, e in ends:
-            frame = frames[s]
-            line = frame["lines"][0 if frame["eta"][e] == 0.0 else -1]
-            profiles[s] = getattr(line, "profile", line)
-        heights = {s: 0.0 if p is None else float(np.max(np.abs(p.z))) for s, p in profiles.items()}
-        (large, _), (small, end) = sorted(ends, key=lambda pair: -heights[pair[0]])
-        if heights[small] == 0.0:
-            # Keep the join group as for a nearly flat profile, so that
-            # the lattice is continuous at the flat limit.
-            delta = heights[large]
-        else:
-            a, b = profiles[large], profiles[small]
-            xi = np.union1d(a.x, b.x)
-            delta = float(np.max(np.abs(a.at(xi) - b.at(xi))))
-        for (s, e), (s2, e2) in (ends, ends[::-1]):
-            last, last2 = surfaces[s].strip_span_def.shape[0], surfaces[s2].strip_span_def.shape[0]
-            if e == last:
-                left, right = (s, last - 1, 1.0), ((s2, last2 - 1, -1.0) if e2 == last2 else (s2, 0, 1.0))
+        profiles = {(s, e): _joint_profile(frames[s], e, physical=True) for s, e in ends}
+        heights = {key: 0.0 if p is None else float(np.max(np.abs(p.z))) for key, p in profiles.items()}
+        small, end = min(reversed(ends), key=heights.get)
+        target = profiles[small, end]
+        differences = {}
+        for key, line in profiles.items():
+            if heights[small, end] == 0.0:
+                differences[key] = heights[key]
             else:
-                left, right = ((s2, last2 - 1, 1.0) if e2 == last2 else (s2, 0, -1.0)), (s, 0, 1.0)
-            d0 = left[2] * surfaces[left[0]].strip_span_def[left[1]]
-            d1 = right[2] * surfaces[right[0]].strip_span_def[right[1]]
-            angle = fold_angle(d0, d1)
-            if angle > CAMBER_FOLD_TOL_RAD or (delta and s == large):
-                fold = {"surface": s, "node": e, "left": left, "right": right}
-                if delta:
-                    # Only the common height turns through the fold.
-                    fold["members"] = [(small, end, _mean_line_height_max(frames[small], end))]
-                    if s == large:
-                        fold["joint_height"] = delta
-                        fold["angle"] = angle
-                        fold["coplanar"] = angle <= CAMBER_FOLD_TOL_RAD
-                        if heights[small]:
-                            fold["target"] = (small, end)
-                        # The tolerance can include an interior edge of
-                        # this side. It keeps its own excess height.
-                        for sm, em in members:
-                            if sm == s and em != e:
-                                frames[s].setdefault("interior_target", {})[em] = (e, small, end)
+                xi = np.union1d(line.x, target.x)
+                differences[key] = float(np.max(np.abs(line.at(xi) - target.at(xi))))
+        if any(differences.values()):
+            common = [(small, end, _mean_line_height_max(frames[small], end))]
+        else:
+            common = [(s, e, _mean_line_height_max(frames[s], e)) for s, e in ends]
+        if len(ends) > 2:
+            branches = list(dict.fromkeys((s, j) for s, e in ends for j in (e - 1, e)
+                                          if 0 <= j < len(surfaces[s].strip_span_def)))
+            spans = [surfaces[s].strip_span_def[j] for s, j in branches]
+            angle = max(fold_angle(a, b) for a in spans for b in spans)
+        for k, (s, e) in enumerate(ends):
+            delta = differences[s, e]
+            fold = {"surface": s, "node": e, "members": common}
+            if len(ends) > 2:
+                fold["branches"] = branches
+            else:
+                s2, e2 = ends[1 - k]
+                last, last2 = surfaces[s].strip_span_def.shape[0], surfaces[s2].strip_span_def.shape[0]
+                if e == last:
+                    left, right = (s, last - 1, 1.0), ((s2, last2 - 1, -1.0) if e2 == last2 else (s2, 0, 1.0))
                 else:
-                    fold["members"] = [(sm, em, _mean_line_height_max(frames[sm], em)) for sm, em in ends]
+                    left, right = ((s2, last2 - 1, 1.0) if e2 == last2 else (s2, 0, -1.0)), (s, 0, 1.0)
+                d0 = left[2] * surfaces[left[0]].strip_span_def[left[1]]
+                d1 = right[2] * surfaces[right[0]].strip_span_def[right[1]]
+                angle = fold_angle(d0, d1)
+                fold.update(left=left, right=right)
+            if delta:
+                fold.update(joint_height=delta, angle=angle, coplanar=angle <= CAMBER_FOLD_TOL_RAD)
+                if heights[small, end]:
+                    fold["target"] = (small, end)
+            if angle > CAMBER_FOLD_TOL_RAD or delta:
                 out[s].append(fold)
     folds = []
     for entries in out:
@@ -2593,8 +2696,9 @@ def _camber_edge_frames(
 ) -> tuple[list[dict] | None, list[str]]:
     """Build chord frames and shared-edge groups for mean-line offsets [m].
 
-    The existing surface join rule defines the groups. Each distinct edge
-    contributes once to the mean, including an edge with zero offset. The
+    The surface join rule defines the geometric groups. Each incident
+    chord contributes once to the shared offset. A nearby interior
+    sample of an end branch keeps its own offset. The
     offset normals of the edge nodes (``"normal"``) and of the control
     points of the strips (``"cp_normal"``) come from one span field with a
     blend at the folds (:func:`camber_span_field`); ``"folds"`` holds the
@@ -2614,7 +2718,7 @@ def _camber_edge_frames(
         else:
             eta = eta_e
         frames.append({"sections": secs, "lines": lines, "eta": eta, "chord": edge_c,
-                       "le": sf.edge_le.copy(), "te": sf.edge_te.copy(), "joined": {}})
+                       "le": sf.edge_le.copy(), "te": sf.edge_te.copy(), "joined": {}, "offset_group": {}})
         factors = None
         if all(line is not None for line in lines):
             factors = _tip_camber_factors(aircraft.surfaces[sf.index], secs, lines)
@@ -2648,10 +2752,22 @@ def _camber_edge_frames(
     for edge in parent:
         groups.setdefault(find(edge), []).append(edge)
     shared = [members for members in groups.values() if len(members) > 1]
-    folds = _camber_folds(surfaces, frames, shared)
+    offset_groups = []
     for members in shared:
         for s, e in members:
             frames[s]["joined"][e] = members
+        # The geometric tolerance can also include the next interior
+        # station. Keep its own profile and direction. Its membership
+        # must not move the offset of the common end chord.
+        ends = [(s, e) for s, e in members if e in (0, len(frames[s]["eta"]) - 1)]
+        end_surfaces = {s for s, _ in ends}
+        group = members
+        if len(ends) >= 2 or len({s for s, _ in members}) > 2:
+            group = ends + [(s, e) for s, e in members if s not in end_surfaces]
+        offset_groups.append(group)
+        for s, e in group:
+            frames[s]["offset_group"][e] = group
+    folds = _camber_folds(surfaces, frames, offset_groups)
 
     frac = [np.asarray(strip_frac[sf.strips], dtype=float) for sf in surfaces]
     s_node, s_cp, lengths = camber_span_field(
@@ -2675,8 +2791,7 @@ def _camber_edge_frames(
             frame["offset_chord"] = frame["chord"] * factors[0]
             frame["cp_factor"] = factors[1]
             for (s, e), edge_weight, cp_weight in targets:
-                other = frames[s]
-                line = other["lines"][0 if other["eta"][e] == 0.0 else -1]
+                line = _joint_profile(frames[s], e, physical=False)
                 frame.setdefault("targets", []).append((line, edge_weight, cp_weight))
             if "profile_points" not in frame:
                 _store_profile_points(frame)
@@ -2709,7 +2824,7 @@ def _camber_edge_frames(
                 f"near, so the blend of the mean-line offset is {short:.4g} m, shorter than {need:.4g} m. "
                 "Narrow strips there can turn over."
             )
-    for members in shared:
+    for members in offset_groups:
         knots = [np.array([0.0, 1.0])]
         for s, _e in members:
             knots.extend(line.x for line in frames[s]["lines"] if line is not None)
@@ -3837,7 +3952,7 @@ def _build_lattice(
         # Bound points and control points before the flap turn (the linear
         # 2D section model of the viscous coupling uses them).
         lattice.geom_cache["flap_points_clean"] = (undeflected[0], undeflected[1], undeflected[4])
-    mark_joined_edges(surfaces)
+    joined_ends = _mark_joins(surfaces)
     check_overlaps(lattice)
     if collocation == "vlm":
         # The leg-force rules depend only on the mesh; their warnings join the
@@ -3883,6 +3998,8 @@ def _build_lattice(
             lattice.geom_cache["leg_force_rules"] = (normal, scale, kind)
         else:
             leg_force_rules(lattice)
+        if joined_ends:
+            _blend_joint_legs(lattice, joined_ends)
     if collocation == "vlm" and not lattice.fixed_control_points:
         # Flow tangency, the leg forces above and the fixed-point slope
         # correction use the swept normal. For the standard VLM the

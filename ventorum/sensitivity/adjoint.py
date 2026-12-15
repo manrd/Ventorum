@@ -742,18 +742,10 @@ def _camber_matrices(
             xi_arr = xi_arr[None]
         K = xi_arr.shape[0]
         w = _zeros((K, E_total))
-        members = camber_frames[si]["joined"].get(e, [(si, e)])
+        members = camber_frames[si]["offset_group"].get(e, [(si, e)])
         scale = 1.0 / len(members)
         for s_m, e_m in members:
             z_m = _mean_at(s_m, edge_eta[s_m][e_m], xi_arr)
-            target = camber_frames[s_m].get("interior_target", {}).get(e_m)
-            if target is not None:
-                # Keep the excess height on this interior edge only.
-                joint, s, end = target
-                excess = _mean_at(s_m, edge_eta[s_m][joint], xi_arr) - _mean_at(s, edge_eta[s][end], xi_arr)
-                if (s_m, e_m) == (si, e):
-                    w[:, edge_start[s_m] + e_m] += excess
-                z_m = z_m - excess
             w[:, edge_start[s_m] + e_m] += scale * z_m
             for (s, end), start in targets.get(s_m, ()):
                 w[:, start + e_m] += scale * _mean_at(s, edge_eta[s][end], xi_arr)
@@ -984,8 +976,8 @@ def build_reference(
 
     # Leg-force rule of each chordwise leg (a-legs, then b-legs), as in the
     # production loads (ventorum.aero.loads.leg_force_rules). The rule is a
-    # property of the mesh topology; it does not change with the geometry
-    # inputs of the gradient.
+    # property of the mesh topology. At a joined tip the interior leg
+    # weights also depend on the moving chords and strip widths.
     from ventorum.aero.loads import LEG_FREE, leg_force_rules
 
     _, leg_scale, leg_kind = leg_force_rules(lattice)
@@ -1033,6 +1025,7 @@ def build_reference(
         "left_panels": _l(left_panels),
         "leg_keep_normal": _t("lkn", leg_keep_normal),
         "leg_scale": _t("lsc", np.asarray(leg_scale, dtype=float)),
+        "leg_blends": [(edge, ends, _l(rows)) for edge, ends, rows in lattice.geom_cache.get("leg_blends", ())],
         # Leg chains of the strips with geometric camber (VortexLattice.leg_next).
         "leg_next": (None if getattr(lattice, "leg_next", None) is None or not np.any(lattice.leg_next)
                      else torch.as_tensor(np.asarray(lattice.leg_next, dtype=bool), device=device)),

@@ -67,15 +67,9 @@ def test_different_camber_refinement(wing, winglet):
     assert np.max(np.abs(loads[-1] - loads[3])) < 0.001
 
 
-_LEG_RULE_TIE = (
-    "The first interior edge is one strip width from the joint, and the leg join tolerance is the same width. "
-    "Round-off then decides the leg force rule of that edge, so the loads can step at the flat limit."
-)
-
-
 @pytest.mark.parametrize("base, sign, n", [
     (0., 1., 10), (0.04, -1., 10), (0.04, 1., 10), (0.04, -1., 20),
-    pytest.param(0., 1., 20, marks=pytest.mark.xfail(reason=_LEG_RULE_TIE)),
+    (0., 1., 20),
 ])
 def test_camber_continuity(base, sign, n):
     """Vary the joint profile at fixed leg quadrature, including a flat root."""
@@ -106,6 +100,203 @@ def test_camber_continuity(base, sign, n):
             x, y = (getattr(r.details["lattice"], name) for r in (ref, other))
             assert np.max(np.abs(x - y)) < 2. * delta
         assert np.max(np.abs(_loads(ref) - _loads(other))) < 2. * delta
+
+
+def test_one_strip_from_joint():
+    """Keep both legs of the first interior edge on the tangential rule."""
+    from ventorum.aero.loads import LEG_KINK, LEG_SHARED, leg_force_rules
+
+    for gap in (-1.e-12, 0., 1.e-12):
+        ac = _aircraft(80., None, None)
+        ac.surfaces[0].semi_span += gap
+        lat = lattice.build_lattice(ac, _settings(20), n_chord=4)
+        _, scale, kind = leg_force_rules(lat)
+        first = lat.surfaces[1].strips.start
+        k = np.arange(first * 4, first * 4 + 4)
+        assert np.all(kind[k] == LEG_KINK)
+        assert np.all(scale[k] == 0.)
+        interior = np.r_[lat.n_panels + k, k + 4]
+        assert np.all(kind[interior] == LEG_SHARED)
+        assert np.all(scale[interior] == 1.)
+
+
+@pytest.mark.slow
+def test_interior_leg_blend_derivative():
+    """Differentiate the leg force inside the transition at a partial overlap."""
+    from ventorum.aero.loads import leg_force_rules
+
+    st, fc = _settings(8), _flow(5.)
+    outputs = ("CY", "CL", "Cm")
+
+    def aircraft(dy):
+        ac = _aircraft(45., None, None)
+        for surf in ac.surfaces[1:]:
+            surf.sections[-1].chord = 0.6
+        ac.surfaces[0].semi_span += 0.08 * 0.4 * (1. - np.cos(np.pi / 8.)) + dy
+        return ac
+
+    def loads(dy):
+        t = vt.analyze(aircraft(dy), fc, st).totals
+        return np.array([getattr(t, name) for name in outputs])
+
+    precision = gpu._precision
+    try:
+        gpu.set_precision("float64")
+        ac = aircraft(0.)
+        lat = lattice.build_lattice(ac, st, n_chord=4)
+        scale = leg_force_rules(lat)[1]
+        p = lat.surfaces[1].strips.start * 4
+        assert 0. < scale[p + 4] < 1.
+        assert scale[p + 4] == scale[lat.n_panels + p]
+        jac = vt.gradients(ac, fc, st, wrt=("planform",), outputs=outputs).jacobian
+        grad = [jac[o]["planform"]["Wing"]["semi_span"] for o in outputs]
+        step = 1.e-6
+        np.testing.assert_allclose(grad, (loads(step) - loads(-step)) / (2. * step),
+                                   rtol=1.e-6, atol=1.e-10)
+    finally:
+        gpu.set_precision(precision)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("wing, winglet", [
+    (None, None), ("0012", "0012"), ("4412", None), ("4412", "2412"),
+])
+def test_tip_crossing_gradients(wing, winglet):
+    """Compare the semi-span adjoint on both sides and across the old force step."""
+    fc, st = _flow(5.), _settings(8)
+    outputs = ("CY", "CL", "Cm")
+
+    def aircraft(gap):
+        ac = _aircraft(80., wing, winglet)
+        ac.surfaces[0].semi_span += gap
+        return ac
+
+    def loads(gap):
+        t = vt.analyze(aircraft(gap), fc, st).totals
+        return np.array([getattr(t, name) for name in outputs])
+
+    precision = gpu._precision
+    try:
+        gpu.set_precision("float64")
+        step = 1.e-5
+        values = np.array([loads(i * step) for i in (-1., -0.5, 0., 0.5, 1.)])
+        # Both one-sided slopes converge to the same derivative at contact.
+        left = (3. * values[2] - 4. * values[1] + values[0]) / step
+        right = (4. * values[3] - 3. * values[2] - values[4]) / step
+        np.testing.assert_allclose(left, right, rtol=1.e-5, atol=1.e-10)
+        gradients = []
+        for gap in (-step, 0., step):
+            jac = vt.gradients(aircraft(gap), fc, st, wrt=("planform",), outputs=outputs).jacobian
+            grad = np.array([jac[o]["planform"]["Wing"]["semi_span"] for o in outputs])
+            gradients.append(grad)
+            fine = (loads(gap + step / 2.) - loads(gap - step / 2.)) / step
+            coarse = (loads(gap + step) - loads(gap - step)) / (2. * step)
+            np.testing.assert_allclose(grad, (4. * fine - coarse) / 3., rtol=1.e-6, atol=1.e-10)
+        np.testing.assert_allclose(0.5 * (gradients[0] + gradients[2]), gradients[1],
+                                   rtol=1.e-4, atol=1.e-10)
+    finally:
+        gpu.set_precision(precision)
+
+
+def _three_surfaces(third):
+    """Attach a lower branch to the same tip as the upper winglet."""
+    ac = _aircraft(80., "4412", "2412")
+    lower = _aircraft(-55., winglet=third).surfaces[1]
+    lower.name = "Lower"
+    ac.surfaces.extend([lower, lower.mirrored()])
+    return ac
+
+
+@pytest.mark.parametrize("flat", [False, True])
+def test_three_surfaces_with_an_interior_station(flat):
+    """Use the interpolated profile where two ends meet a through surface."""
+    ac = _three_surfaces("4412")
+    through = ac.surfaces[0]
+    through.semi_span = 8.
+    through.sections = [vt.WingSection(0., 0.6, shape=None if flat else "0012"),
+                        vt.WingSection(1., 0.6, shape=None if flat else "2412")]
+    lat = lattice.build_lattice(ac, _settings(8), n_chord=4)
+    main, upper, _, lower, _ = lat.surfaces
+    joint = lat.a[12 * 4:13 * 4]
+    for sf in (upper, lower):
+        row = sf.strips.start * 4
+        np.testing.assert_allclose(lat.a[row:row + 4], joint, rtol=1.e-12, atol=1.e-14)
+    frame = lat.camber_frames[main.index]
+    expected = 0. if flat else 0.5 * 0.6 * frame["lines"][-1].at(joint[:, 0] / 0.6)
+    np.testing.assert_allclose(np.linalg.norm(joint[:, 1:] - [4., 0.], axis=1), expected,
+                               rtol=1.e-12, atol=1.e-14)
+
+
+def test_three_surface_mean_direction():
+    """The straight wing can point along the mean of the three branches."""
+    ac = _three_surfaces("2412")
+    for surf in ac.surfaces[3:]:
+        surf.dihedral = np.radians(-80.)
+    lat = lattice.build_lattice(ac, _settings(10), n_chord=4)
+    for frame in lat.camber_frames:
+        assert np.all(np.isfinite(frame["normal"]))
+    np.testing.assert_allclose(lat.camber_frames[0]["normal"][-1], [0., 0., 1.], atol=1.e-14)
+
+
+@pytest.mark.slow
+def test_three_surface_gradient():
+    """Check the common offset direction when one branch turns."""
+    ac, st, fc = _three_surfaces("2312"), _settings(12), _flow(5.)
+    outputs = ("CL", "CY", "Cm")
+
+    def loads(angle):
+        other = ac.clone()
+        other.surfaces[3].dihedral += angle
+        t = vt.analyze(other, fc, st).totals
+        return np.array([getattr(t, name) for name in outputs])
+
+    precision = gpu._precision
+    try:
+        gpu.set_precision("float64")
+        jac = vt.gradients(ac, fc, st, wrt=("planform",), outputs=outputs).jacobian
+        grad = [jac[o]["planform"]["Lower"]["dihedral"] for o in outputs]
+        step = 1.e-5
+        np.testing.assert_allclose(grad, (loads(step) - loads(-step)) / (2. * step),
+                                   rtol=1.e-6, atol=1.e-10)
+    finally:
+        gpu.set_precision(precision)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("third", [None, "2312", "2412"])
+def test_three_surface_refinement(third):
+    """The three branches meet on one mean line as the cosine strips narrow."""
+    ac = _three_surfaces(third)
+    loads = []
+    for n in (10, 20, 40, 80):
+        result = vt.analyze(ac, _flow(5.), _settings(n))
+        assert result.converged
+        loads.append(_loads(result))
+        lat = result.details["lattice"]
+        start = lat.surfaces[1].strips.start * 4
+        joint = lat.b[start - 4:start]
+        for index in (1, 3):
+            row = lat.surfaces[index].strips.start * 4
+            np.testing.assert_array_equal(lat.a[row:row + 4], joint)
+        if third is None:
+            np.testing.assert_array_equal(joint[:, 2], 0.)
+        else:
+            # The sampled peak depends on the camber station. Check
+            # every chord fraction against the smaller physical profile.
+            target = lat.camber_frames[3]["lines"][0]
+            height = 0.6 * target.at(joint[:, 0] / 0.6)
+            angle = np.radians((80. - 55.) / 3.)
+            direction = np.array([-np.sin(angle), np.cos(angle)])
+            np.testing.assert_allclose(joint[:, 1:] - [4., 0.], height[:, None] * direction,
+                                       rtol=1.e-12, atol=1.e-14)
+            if third == "2412":
+                assert np.max(np.linalg.norm(joint[:, 1:] - [4., 0.], axis=1)) > 0.01
+        assert result.totals.trust.rating != "HIGH"
+    loads = np.array(loads)
+    assert np.all(loads[:, 0] > 0.)
+    assert np.all(loads[:, 2] < 0.)
+    assert np.max(np.ptp(loads, axis=0)) < 0.02
+    assert np.max(np.abs(loads[-1] - loads[-2])) < 0.001
 
 
 def test_flat_root_cosine_geometry():
@@ -301,9 +492,9 @@ def test_one_sided_camber_trust():
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("winglet", [None, "2412"])
+@pytest.mark.parametrize("winglet", [None, "2412", "2312"])
 def test_one_sided_camber_gpu(winglet):
-    """Check the loads and the trust cap on the GPU."""
+    """Check the loads and trust cap at two and three branches on the GPU."""
     if not gpu.available():
         pytest.skip("No CUDA GPU.")
     old, precision = gpu.get_device(), gpu._precision
@@ -312,7 +503,8 @@ def test_one_sided_camber_gpu(winglet):
         loads = []
         for device in ("cpu", "gpu"):
             gpu.set_device(device)
-            result = vt.analyze(_aircraft(80., winglet=winglet), _flow(5.), _settings(20))
+            ac = _three_surfaces(winglet) if winglet == "2312" else _aircraft(80., winglet=winglet)
+            result = vt.analyze(ac, _flow(5.), _settings(20))
             assert result.details.get("device", "cpu") == device
             if winglet is None:
                 _check_trust(result)
