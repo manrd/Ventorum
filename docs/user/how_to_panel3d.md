@@ -220,10 +220,11 @@ quarter-chord line for an initial estimate. Near a root or tip, V2
 can also move in steps from a neighbouring strip's edge velocities
 and source response to those of the failed strip. Each strip must
 still converge in the full wing field at the requested incidence.
-Check the notes for the strip index and the failure reason. A Newton
-stagnation message means that the residual stopped decreasing. A
-message about a non-unique stagnation point refers to the number of
-flow reversals along the section.
+Check the notes for the strip index and the failure reason. Newton
+reports stagnation if it cannot reduce the residual or if the smallest
+residual decreases too slowly. A message about a non-unique stagnation
+point refers to the signed velocity along the section. This velocity
+must start positive and change sign exactly once.
 
 On the AR 8 wing with 20 deg of aft sweep, V2 converged at 2 and 4 deg
 incidence on the 6 x 48 and 8 x 64 meshes. At 8 deg incidence, it

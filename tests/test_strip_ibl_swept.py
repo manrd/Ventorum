@@ -142,8 +142,8 @@ def test_normal_section(sweep):
         replace(yaw, beta=-yaw.beta), 9., trip).re == pytest.approx(1e6 * c * np.cos(angle - yaw.beta))
 
 
-@pytest.mark.parametrize("fail", [False, True])
-def test_end_strip_continuation(monkeypatch, fail):
+@pytest.mark.parametrize("failure", [None, "newton", "wake_join"])
+def test_end_strip_continuation(monkeypatch, failure):
     """Use intermediate edge fields only to start the actual end strip."""
     from ventorum.panel2d import coupling, vii
 
@@ -157,14 +157,18 @@ def test_end_strip_continuation(monkeypatch, fail):
         assert (setup.re, setup.xtr, setup.ncrit) == (target.re, target.xtr, target.ncrit)
         assert (tol, max_iter, omega) == (1e-6, 50, 1.)
         solves.append(setup)
-        return vii.NewtonResult(start, np.ones(setup.n_st), not fail, 1, 0., "")
+        ue = np.ones(setup.n_st)
+        if failure == "wake_join" and len(solves) == 1:
+            # Only the first wake speed differs from both trailing-edge speeds.
+            ue[setup.n] = 0.8
+        return vii.NewtonResult(start, ue, failure != "newton", 1, 0., "")
 
     monkeypatch.setattr(strip_ibl.viscous, "_solve_one", solve)
     monkeypatch.setattr(strip_ibl.viscous, "warm_state", lambda setup, previous, old: old.copy())
     result = strip_ibl._continue_strip(target, first, state, 1e-6, 50)
     assert solves[0] is not target
     assert not np.array_equal(solves[0].base, first.base)
-    if fail:
+    if failure is not None:
         assert len(solves) == 1 and result is None
     else:
         assert result.converged and solves[-1] is target
