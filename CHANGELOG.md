@@ -368,6 +368,7 @@ a minor version can change a public interface.
 
 ### Fixed
 
+- solve_viscous_batch solves blunt and sharp sections of the same panel count in one batch on the CPU and the GPU. The theory manual states the branch ambiguity of closed sharp trailing edges.
 - Ventorum-2D: a free-air section whose coupled solve stalls just above the
   tolerance at full coupling (a flat residual window or an alternating
   transition interval) gets one retry with the last straight panel split at
