@@ -163,6 +163,34 @@ def test_readme_distinguishes_stored_and_current_glauert_references():
                                    rtol=1e-12, atol=1e-14)
 
 
+@pytest.mark.slow
+def test_verification_collector_uses_the_classical_lifting_line():
+    """Check the lift slope [1/rad] and efficiency [-] against the verification cases."""
+    from validation import run_verification as verification
+    from validation.readme.run_readme_benchmarks import verification_data
+    from ventorum.reference import glauert_monoplane
+
+    rows = verification_data()
+    for row in rows:
+        if row["reference"] == "elliptic":
+            wing = verification.elliptic(row["AR"], a0=row["a0_fraction"] * 2 * np.pi)
+            count = 40
+        else:
+            assert row["reference"] == "glauert"
+            wing = verification.tapered(row["AR"], row["taper"], straight_qc=True)
+            count = 60 if row["solver"] == "fourier" else 40
+            np.testing.assert_allclose(
+                [row["slope_reference_per_rad"], row["e_reference"]],
+                glauert_monoplane(row["AR"], row["taper"]), rtol=1e-12, atol=1e-14,
+            )
+        totals = verification.run(wing, row["solver"], n=count, section_point="quarter_chord")
+        np.testing.assert_allclose(
+            [row["slope_per_rad"], row["e"]],
+            [verification.lift_slope(totals, row["solver"]), totals.e], rtol=1e-12, atol=1e-14,
+        )
+    assert {row["reference"] for row in rows} == {"elliptic", "glauert"}
+
+
 def test_public_measurements_are_complete_and_consistent():
     for name in ("accuracy.json", "benchmarks.json"):
         data = json.loads((ASSETS / "data" / name).read_text(encoding="utf-8"))

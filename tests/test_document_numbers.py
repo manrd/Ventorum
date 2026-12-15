@@ -137,20 +137,41 @@ def test_yaw_damping_shares_one_mesh_and_matches_single_solves(method, fold, mon
     assert calls == [method]
 
 
+@pytest.mark.parametrize("span,sweep,taper", [(8.0, 0.0, 1.0), (5.0, 30.0, 1.0), (1.0, 0.0, 0.5)])
+def test_span_table_uses_the_same_trefftz_drag_as_the_factory(span, sweep, taper):
+    """Check the induced drag [-] before the table rounds it."""
+    from validation import document_numbers as numbers
+
+    vt = numbers.vt
+    root = 1.0 if taper == 1 else 2 * span / (8 * (1 + taper))
+    wing = vt.LiftingSurface(semi_span=span / 2, sweep_le=np.radians(sweep), sections=[
+        vt.WingSection(eta, chord, x_le=-0.25 * chord if taper != 1 else None, shape="0012")
+        for eta, chord in ((0.0, root), (1.0, root * taper))
+    ])
+    aircraft = vt.Aircraft(surfaces=[wing])
+    aircraft.compute_reference_values()
+    condition = vt.FlightCondition(alpha=np.radians(4.0))
+    settings = vt.SolverSettings(solver_type="panel3d", n_panels=8, n_chord=16, panel_backend="numba")
+    expected = vt.analyze(aircraft, condition, settings).totals.CDi
+    panel = numbers._panel_solver(aircraft, settings)
+    assert panel.mesh.half
+    assert panel.solve(condition).CDi_trefftz == expected
+
+
 def test_swept_wing_keeps_its_leading_edge_sweep(monkeypatch):
     """Explicit section offsets would override the sweep in the convergence table."""
     from validation import document_numbers as numbers
 
     sweeps = []
 
-    def solve(aircraft, condition, settings):
+    def panel_solver(aircraft, settings):
         wing = aircraft.surfaces[0]
         if wing.sweep_le:
             sweeps.append(wing.sweep_le)
             assert all(section.x_le is None for section in wing.sections)
-        return SimpleNamespace(totals=SimpleNamespace(CDi=1.0 / settings.n_panels))
+        return SimpleNamespace(solve=lambda condition: SimpleNamespace(CDi_trefftz=1.0 / settings.n_panels))
 
-    monkeypatch.setattr(numbers, "make_solver", lambda name: SimpleNamespace(solve=solve))
+    monkeypatch.setattr(numbers, "_panel_solver", panel_solver)
     assert "1.00, 1.00" in numbers._span_convergence()
     assert len(sweeps) == 4
 
