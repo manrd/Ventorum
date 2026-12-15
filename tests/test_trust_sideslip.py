@@ -25,8 +25,8 @@ def _trust(beta, solver="vlm", **kwargs):
 
 @pytest.mark.parametrize("sign", [-1, 1])
 @pytest.mark.parametrize("degrees, penalties", [
-    (5, (0.0, 0.0, 0.20)), (10, (0.20, 0.20, 0.40)), (20, (0.40, 0.65, 0.65)),
-    (35, (0.65,) * 3), (60, (0.65,) * 3), (86, (0.65,) * 3), (360, (0.65,) * 3),
+    (5, (0.0, 0.0, 0.20)), (10, (0.20, 0.20, 0.40)), (20, (0.40,) * 3),
+    (35, (0.40,) * 3), (60, (0.40,) * 3), (86, (0.40,) * 3), (360, (0.40,) * 3),
 ])
 def test_exact_sideslip_limits(sign, degrees, penalties):
     edge = math.radians(degrees)
@@ -35,23 +35,26 @@ def test_exact_sideslip_limits(sign, degrees, penalties):
         trust = _trust(sign * angle)
         assert trust.factors["sideslip"] == penalty
         assert trust.score == 1.0 - penalty
-        assert trust.rating == {0: "HIGH", 0.2: "MODERATE", 0.4: "LOW", 0.65: "UNRELIABLE"}[penalty]
+        assert trust.rating == {0: "HIGH", 0.2: "MODERATE", 0.4: "LOW"}[penalty]
         assert sum("uncalibrated" in w for w in trust.warnings) == 1
         assert any(f"beta {sign * degrees} deg" in w for w in trust.warnings)
         interval = {
             0.0: "0 < |beta| <= 5 deg",
             0.2: "5 < |beta| <= 10 deg",
-            0.4: "10 < |beta| < 20 deg",
-            0.65: "|beta| >= 20 deg",
+            0.4: "|beta| > 10 deg",
         }[penalty]
         assert any(interval in w and "uncalibrated" in w for w in trust.warnings)
+        if penalty:
+            assert any(f"score is at most {1 - penalty:.2f}" in w for w in trust.warnings)
+        assert not any("UNRELIABLE" in w for w in trust.warnings)
 
 
 @pytest.mark.parametrize("sign", [-1, 1])
 @pytest.mark.parametrize("degrees, interval", [
     (5.001, "5 < |beta| <= 10 deg"),
-    (10.01, "10 < |beta| < 20 deg"),
-    (19.99, "10 < |beta| < 20 deg"),
+    (10.01, "|beta| > 10 deg"),
+    (19.99, "|beta| > 10 deg"),
+    (20.01, "|beta| > 10 deg"),
 ])
 def test_sideslip_warning_near_a_step(sign, degrees, interval):
     trust = _trust(math.radians(sign * degrees))
@@ -93,10 +96,11 @@ def test_sideslip_adds_once_to_existing_penalties(extra):
     base = _trust(0, **extra)
     side = _trust(math.radians(20), **extra)
     assert {k: v for k, v in side.factors.items() if k != "sideslip"} == base.factors
-    cap = 1 - min(1, sum(v for k, v in base.factors.items() if k != "error_model") + 0.65)
+    cap = 1 - min(1, sum(v for k, v in base.factors.items() if k != "error_model") + 0.40)
     assert side.score == min(base.score, cap)
     assert sum("uncalibrated" in w for w in side.warnings) == 1
-    assert any("UNRELIABLE" in w for w in side.warnings)
+    assert any("uncalibrated" in w and "score is at most 0.60" in w and "UNRELIABLE" not in w
+               for w in side.warnings)
     if "Cn_trefftz" in extra:
         assert any(w.startswith("Near field") for w in side.warnings)
 
@@ -134,7 +138,8 @@ def test_large_sideslip_below_the_near_far_floors():
     st = vt.SolverSettings(solver_type="vlm", n_panels=24, n_chord=10, spacing="cosine")
     trust = vt.analyze(_wing(), _condition(math.radians(86)), st).totals.trust
     assert not any(w.startswith("Near field") for w in trust.warnings)
-    assert trust.rating == "UNRELIABLE"
+    assert trust.rating == "LOW"
+    assert trust.score == 0.60
     assert any("uncalibrated" in w for w in trust.warnings)
 
 
@@ -174,10 +179,10 @@ def test_mixed_sideslip_batch(device, wake):
         st = vt.SolverSettings(solver_type="vlm", n_panels=12, n_chord=6, wake_alignment=wake)
         ac = _wing()
         ac.compute_reference_values()
-        conditions = [_condition(math.radians(b)) for b in (0, 4, -8, 15, -20)]
+        conditions = [_condition(math.radians(b)) for b in (0, 4, -8, 15, -20, 35)]
         lattice = solver.build(ac, st, conditions[0], None, ac.ref_point)
         results = solver.solve_batch(lattice, conditions, st, ac.S_ref, ac.b_ref, ac.c_ref, ac.ref_point)
-        for result, penalty in zip(results, (0.0, 0.0, 0.2, 0.4, 0.65), strict=True):
+        for result, penalty in zip(results, (0.0, 0.0, 0.2, 0.4, 0.4, 0.4), strict=True):
             assert result.details["dispatch"]["device"] == device
             trust = result.totals.trust
             assert trust.factors.get("sideslip", 0.0) == penalty

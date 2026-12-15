@@ -15,6 +15,9 @@ print(res.CL, res.CDi, res.Cl, res.h_min_over_c)
 
 The `note` summarises the grid at the bank angle nearest zero. That angle
 can be nonzero. The counts can include different points for each sign.
+At each point, `F` gives the local lift slope with height at constant
+`Cm`. The moment can differ from zero. Use the zero-moment interpretation
+only at verified trim with `Cm = 0`.
 The summary excludes a point if the centre or a neighbour used for a
 difference has a missing or unconverged solution or nonfinite CL or Cm.
 This filter applies only to the summary. Check the solver flags before

@@ -121,8 +121,9 @@ def _trim_stability_note(
     The rows are lift and nose-up moment. The columns are incidence [rad]
     at fixed pivot height and upward pivot height over chord [-]. Use the
     determinant of R. D. Irodov (1970, Eq. 3a) before any division. The
-    lift slope along zero moment follows K. V. Rozhdestvensky (2006,
-    p. 243). The two focus tests in IMO MSC.1/Circ.1592 (2018, section
+    lift slope holds Cm at its local value. At zero moment this gives
+    the slope of K. V. Rozhdestvensky (2006, p. 243).
+    The two focus tests in IMO MSC.1/Circ.1592 (2018, section
     1.1.3.3) are separate from the test for damping.
     """
     valid = valid & np.isfinite(a) & np.isfinite(b) & np.isfinite(d) & np.isfinite(e)
@@ -160,7 +161,9 @@ def _trim_stability_note(
             f"direct height response CL_h < 0 at {np.count_nonzero(b < 0)} of {a.size} points. "
         )
         if available.size:
-            note += (f"Lift along zero moment F < 0 at {np.count_nonzero(available < 0)} of "
+            note += ("F is the local lift slope at constant Cm. "
+                     "It gives the zero-moment slope at verified trim with Cm = 0. "
+                     f"F < 0 at {np.count_nonzero(available < 0)} of "
                      f"{available.size} available points ({a.size - available.size} omitted). ")
         else:
             note += f"F available at 0 of {a.size} points ({a.size} omitted). "
@@ -444,7 +447,7 @@ class GroundEffectSweepResult:
               the centre of gravity.
             * ``note``: grid summary at the bank nearest zero. It gives
               ranges of local slopes, their determinant J [1/rad] and
-              the lift slope F per unit h/c along zero moment when both
+              the lift slope F per unit h/c at constant Cm when both
               grid directions have differences. Only the summary excludes
               points with failed samples in either difference. The sweep
               does not establish equilibrium or dynamic stability.
@@ -498,7 +501,7 @@ class GroundEffectSweepResult:
         out["pivot_point_m"] = None if self.ref_point is None else np.asarray(self.ref_point, dtype=float)
         out["warnings"] = []
         out["note"] = ("Local pitch slopes hold the height of the moment reference point fixed. "
-                       "The line fits hold the grid height fixed. Height derivatives "
+                       "The pitch line fits hold the grid height fixed. Height derivatives "
                        "are at constant alpha. End points of the height grid use one-sided (first-order) "
                        "differences. The Irodov criterion applies when the moment reference point is the "
                        "centre of gravity.")

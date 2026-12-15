@@ -60,8 +60,8 @@ def test_singular_slopes_and_boundaries(kwargs, jacobian, force):
     with np.errstate(divide="raise", invalid="raise"):
         result = _grid(**kwargs).compute_stability_derivatives()
     note = result["note"]
-    assert f"J [1/rad] = {jacobian}" in note
-    assert f"F = {force}" in note
+    assert f"J [1/rad] = {jacobian}, " in note
+    assert f"F = {force}. " in note
     if jacobian == "0":
         assert "boundary" in note
     if "a" in kwargs or "b" in kwargs:
@@ -145,6 +145,26 @@ def test_grid_summary_identifies_the_bank_and_the_local_trim_check():
     assert "verified" in note and "trim" in note and "speed and controls fixed" in note
     assert "ventorum.height_derivatives" in note and "four local partials" in note
     assert "does not verify trim or damping" in note
+
+
+def test_off_trim_lift_slope_holds_the_local_moment_fixed():
+    heights = np.array([0.5, 1.0, 1.5])
+    angles = np.array([-0.03125, 0.0, 0.03125])
+    h, alpha, _ = np.meshgrid(heights, angles, [0.0], indexing="ij")
+    sweep = GroundEffectSweepResult(
+        heights=heights, alphas_deg=np.degrees(angles), phis_deg=np.array([0.0]), c_ref=1.0,
+        CL=4 * alpha * (1 + alpha) - 0.54 * h, Cm=-alpha + h / 8,
+    )
+    assert np.all(sweep.Cm > 0)
+    # At h/c = 1 the zero-moment curve has alpha = 1/8 rad and positive slope.
+    alpha_zero_moment = heights[1] / 8
+    assert (4 + 8 * alpha_zero_moment) / 8 - 0.54 > 0
+    note = sweep.compute_stability_derivatives()["note"]
+    assert "Lift along zero moment" not in note
+    assert "local lift slope at constant Cm" in note
+    assert "zero-moment slope at verified trim with Cm = 0" in note
+    assert "F = -0.055625 to -0.024375. " in note
+    assert "F < 0 at 9 of 9 available points (0 omitted)" in note
 
 
 def test_negative_height_and_zero_moment_lift_counts_have_distinct_denominators():

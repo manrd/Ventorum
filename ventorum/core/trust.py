@@ -815,10 +815,8 @@ def _sideslip_outcome(beta: float, solver: str, ground: bool) -> tuple[float, st
     """
     angle = abs(beta)
     # Select the interval in radians before rounding the displayed angle.
-    if angle >= math.radians(20):
-        penalty, interval = 0.65, "|beta| >= 20 deg"
-    elif angle > math.radians(10):
-        penalty, interval = 0.40, "10 < |beta| < 20 deg"
+    if angle > math.radians(10):
+        penalty, interval = 0.40, "|beta| > 10 deg"
     elif angle > math.radians(5):
         penalty, interval = 0.20, "5 < |beta| <= 10 deg"
     else:
@@ -828,12 +826,10 @@ def _sideslip_outcome(beta: float, solver: str, ground: bool) -> tuple[float, st
         "Errors in side force CY, roll Cl, "
         "yaw Cn and their sideslip derivatives are uncalibrated. "
     )
-    if penalty == 0.65:
-        message += "Large sideslip limits the rating to UNRELIABLE. Check the loads against measurements. "
-    elif penalty > 0:
+    if penalty > 0:
         message += (
             f"Outside the local comparison range of +/-5 deg, the score is at most {1 - penalty:.2f}. "
-            "Check for flow separation. "
+            "Check for flow separation. Compare the loads with measurements. "
         )
     if solver in LIFTING_LINE_SOLVERS:
         message += "The roll response of a planar wing can have the wrong sign. "

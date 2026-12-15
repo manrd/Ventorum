@@ -15,7 +15,7 @@ from ventorum.ground_effect.state import GroundEffectCondition, GroundEffectResu
 from ventorum.ground_effect.sweep import GroundEffectSweepResult
 
 
-def _sweep(height_ref="ref", n_heights=3):
+def _sweep(height_ref="ref", n_heights=3, *, with_shape=True):
     """Make linear coefficients at known pivot heights [m]."""
     heights = np.arange(1.0, n_heights + 1.0)
     alphas = np.array([0.0, 4.0, 8.0])
@@ -25,12 +25,15 @@ def _sweep(height_ref="ref", n_heights=3):
     cl = (2.0 + 0.1 * p) * np.radians(a) - (0.3 + 0.02 * p) * pivot
     cm = -(0.5 + 0.03 * p) * np.radians(a) + (0.12 + 0.01 * p) * pivot
     roll = -(0.01 + 0.002 * a) * p + (0.03 + 0.001 * a) * pivot
-    return GroundEffectSweepResult(
+    sweep = GroundEffectSweepResult(
         heights=heights, alphas_deg=alphas, phis_deg=phis,
-        grid_shape=h.shape, CL=cl, Cm=cm, Cl=roll,
+        CL=cl, Cm=cm, Cl=roll,
         Cn=roll * 0.1, CY=roll * 0.2, h_min=h.copy(),
         c_ref=2.0, height_ref=height_ref, h_ref_grid=pivot,
     )
+    if with_shape:
+        sweep.grid_shape = h.shape
+    return sweep
 
 
 def test_pitch_slice_keeps_the_solver_flags_of_the_selected_bank():
@@ -45,6 +48,34 @@ def test_pitch_slice_keeps_the_solver_flags_of_the_selected_bank():
     assert "Grid summary at bank 4 deg" in note
 
 
+@pytest.mark.parametrize("plot", [plot_pitch_stability, plot_roll_effect])
+def test_plot_uses_the_axes_when_grid_shape_is_omitted(plot):
+    sweep = _sweep("min", with_shape=False)
+    sweep.results = [
+        GroundEffectResult(GroundEffectCondition(), solver_result=SolverResult()) for _ in range(sweep.CL.size)
+    ]
+    fig = plot(sweep)
+    try:
+        expected = 0.25 if plot is plot_pitch_stability else 0.018
+        np.testing.assert_allclose(fig.axes[1].lines[0].get_ydata(), expected)
+    finally:
+        plt.close(fig)
+    sweep.results[13] = None
+    assert "4 of 9 grid points" in _slice_derivatives(sweep, phi_idx=1)["note"]
+
+
+def test_plot_rejects_an_incomplete_list_of_solver_records():
+    sweep = _sweep()
+    sweep.results = [None] * (sweep.CL.size - 1)
+    with pytest.raises(ValueError, match="Expected 27 solver records.*got 26"):
+        _slice_derivatives(sweep, phi_idx=1)
+
+
+def test_grid_height_statement_applies_to_pitch_fits():
+    note = _sweep("min").compute_stability_derivatives()["note"]
+    assert "The pitch line fits hold the grid height fixed." in note
+
+
 @pytest.mark.parametrize("height_ref", ["ref", "min"])
 @pytest.mark.parametrize("phi_deg, selected_phi", [(0.0, 0.0), (4.0, 4.0), (3.0, 4.0)])
 def test_pitch_panels_use_selected_bank(height_ref, phi_deg, selected_phi):
@@ -52,6 +83,7 @@ def test_pitch_panels_use_selected_bank(height_ref, phi_deg, selected_phi):
     original = sweep.CL.copy()
     fig = plot_pitch_stability(sweep, phi_deg=phi_deg)
     try:
+        assert f"\\phi = {selected_phi:.1f}^\\circ" in fig.texts[0].get_text()
         p_idx = int(np.argmin(np.abs(sweep.phis_deg - phi_deg)))
         for hi in range(len(sweep.heights)):
             np.testing.assert_allclose(fig.axes[0].lines[hi].get_ydata(), sweep.Cm[hi, :, p_idx])

@@ -79,7 +79,11 @@ def _slice_derivatives(
     phis = sweep.phis_deg[p]
     results = []
     if sweep.results:
-        records = np.asarray(sweep.results, dtype=object).reshape(sweep.grid_shape)
+        shape = (len(sweep.heights), len(sweep.alphas_deg), len(sweep.phis_deg))
+        count = np.prod(shape)
+        if len(sweep.results) != count:
+            raise ValueError(f"Expected {count} solver records for grid {shape}, got {len(sweep.results)}.")
+        records = np.asarray(sweep.results, dtype=object).reshape(shape)
         results = records[:, a, p].ravel().tolist()
     selected = replace(sweep, alphas_deg=alphas, phis_deg=phis, results=results,
                        grid_shape=(len(sweep.heights), len(alphas), len(phis)), **arrays)
@@ -271,7 +275,7 @@ def plot_pitch_stability(
     sweep_result : GroundEffectSweepResult
         Sweep data.
     phi_deg : float
-        Bank angle of the plotted slice [deg].
+        Requested bank angle [deg]. The plot uses the nearest angle on the grid.
     save_path : str or None
         If given, the figure is saved to this path.
     dpi : int
@@ -282,11 +286,12 @@ def plot_pitch_stability(
     _check_type("sweep_result", sweep_result, GroundEffectSweepResult)
 
     p0_idx = int(np.argmin(np.abs(sweep_result.phis_deg - phi_deg)))
+    bank = sweep_result.phis_deg[p0_idx]
     alphas = sweep_result.alphas_deg
     h_over_c = sweep_result.heights / sweep_result.c_ref if sweep_result.c_ref > 0 else sweep_result.heights
 
     fig, axs = plt.subplots(1, 3, figsize=(15, 4.8), constrained_layout=True)
-    fig.suptitle(f"Longitudinal Static Stability in Ground Effect ($\\phi = {phi_deg:.1f}^\\circ$)", fontweight="bold")
+    fig.suptitle(f"Longitudinal Static Stability in Ground Effect ($\\phi = {bank:.1f}^\\circ$)", fontweight="bold")
 
     # 1. Cm vs alpha at each height
     for hi, h_c in enumerate(h_over_c):

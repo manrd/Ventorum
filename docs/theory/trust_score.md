@@ -162,15 +162,16 @@ For a nonzero sideslip angle $\beta$ the steady score gives a warning.
 The following rule uses $B = \lvert\beta\rvert$ in degrees. The code
 compares angles in radians without wrapping them.
 
-| Range [deg] | Penalty | Highest rating |
-| --- | --- | --- |
-| $0 < B \le 5$ | 0 | HIGH |
-| $5 < B \le 10$ | 0.20 | MODERATE |
-| $10 < B < 20$ | 0.40 | LOW |
-| $B \ge 20$ | 0.65 | UNRELIABLE |
+| Range [deg] | Penalty | Maximum score | Highest rating |
+| --- | --- | --- | --- |
+| $0 < B \le 5$ | 0 | 1.00 | HIGH |
+| $5 < B \le 10$ | 0.20 | 0.80 | MODERATE |
+| $B > 10$ | 0.40 | 0.60 | LOW |
 
 Add the penalty once to the other envelope penalties. Keep the lower
-of the envelope score and the calibrated score. At zero sideslip the
+of the envelope score and the calibrated score. The same 0.60 limit and
+warning apply at and above 20 deg. Sideslip alone cannot give UNRELIABLE.
+Other checks can still give that rating. At zero sideslip the
 rule adds no factor or warning. The near-field and far-field comparison
 has its own warning. A small absolute load can pass that comparison at
 large sideslip. The comparison does not test roll.

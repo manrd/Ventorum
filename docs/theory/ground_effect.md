@@ -122,7 +122,11 @@ Check the following signs separately.
 
 With both grid directions present, the sweep `note` gives ranges and
 sign counts at the bank nearest zero. It uses the local pivot correction
-above. The returned `CL_alpha` and `Cm_alpha` fits use a different
+above. At each grid point, $F$ is the local lift slope with respect to
+$H$ at constant $C_m$. The constraint $d\,\mathrm{d}\alpha + e\,\mathrm{d}H = 0$
+keeps the moment at its value at that point. This gives $F=b-ae/d$
+when $d\ne 0$. Only at $C_m=0$ does it give the zero-moment slope.
+The returned `CL_alpha` and `Cm_alpha` fits use a different
 angle window and can give a different determinant. The summary requires
 finite partials and finite lift and moment coefficients at the centre
 and each neighbour used in either difference. Each of these solves must
