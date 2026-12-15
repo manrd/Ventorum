@@ -81,6 +81,17 @@ def test_mesh_lifting_surface_refuses_nonzero_node_displacements(le_disp, te_dis
     assert "vortex lattice" in msg
 
 
+@pytest.mark.parametrize("edge", ["le", "te"])
+@pytest.mark.parametrize("axis", [0, 1, 2])
+@pytest.mark.parametrize("delta", [-1e-25, 1e-25])
+def test_mesh_refuses_tiny_motion_on_one_edge(edge, axis, delta):
+    """Reject a single non-zero displacement component [m] on a valid mesh."""
+    disp = NodeDisplacements(le=np.zeros((5, 3)), te=np.zeros((5, 3)))
+    getattr(disp, edge)[-1, axis] = delta
+    with pytest.raises(InputError, match="wing.*node_displacements"):
+        mesh_lifting_surface(_test_wing(disp), _coords(), n_chord=6, n_span=4)
+
+
 def test_mesh_aircraft_refuses_nonzero_node_displacements():
     """Reject non-zero displacements on any surface of the aircraft."""
     le = np.zeros((3, 3))
@@ -146,6 +157,17 @@ def test_unsteady_panel_refuses_node_displacements():
         time_response(_test_wing(_tip_bend()), _condition(), settings, n_steps=1)
 
 
+def test_zero_displacements_keep_panel_march():
+    """Keep the time grid [s], loads and pressure coefficients [-] unchanged."""
+    settings = dataclasses.replace(_settings(), solver_type="panel3d")
+    zeros = NodeDisplacements(le=np.zeros((5, 3)), te=np.zeros((5, 3)))
+    args = dict(n_steps=1, store="strengths")
+    ref = time_response(_test_wing(), _condition(), settings, **args)
+    result = time_response(_test_wing(zeros), _condition(), settings, **args)
+    for field in ("time", "CL", "CD", "CY", "Cl", "Cm", "Cn", "cp"):
+        np.testing.assert_array_equal(getattr(result, field), getattr(ref, field))
+
+
 def test_viscous_panel_refuses_node_displacements():
     """Reject a displaced wing before the polar correction."""
     with pytest.raises(InputError, match="wing.*node_displacements"):
@@ -160,6 +182,53 @@ def test_strip_ibl_refuses_node_displacements():
     with pytest.warns(RuntimeWarning, match="experimental"):
         with pytest.raises(InputError, match="wing.*node_displacements"):
             solve_viscous(wing, _condition(), _settings(), None, model="panel3d", coupling="v2_strip_ibl")
+
+
+@pytest.mark.parametrize("mode,backend", [
+    ("one_variable", "numpy"),
+    ("moment_only", "numpy"),
+    pytest.param("v2_strip_ibl", "numpy", marks=pytest.mark.slow),
+    pytest.param("one_variable", "gpu", marks=pytest.mark.gpu),
+    pytest.param("moment_only", "gpu", marks=pytest.mark.gpu),
+])
+def test_zero_displacements_keep_viscous_panel_loads(mode, backend, monkeypatch):
+    """Keep the strip frame and loads of a tapered wing with tip twist [rad]."""
+    if backend == "gpu":
+        from ventorum import gpu
+
+        if not gpu.available() or not gpu.warp_available():
+            pytest.skip("The panel solver needs CUDA and Warp.")
+        monkeypatch.setattr(gpu, "_device", "gpu")
+        monkeypatch.setattr(gpu, "_precision", "float64")
+
+    strip = mode == "v2_strip_ibl"
+    shape = airfoil("0012", closed_te=True) if strip else "0012"
+    wing = LiftingSurface(name="wing", semi_span=3.0, sections=[
+        WingSection(0.0, 1.0, shape=shape),
+        WingSection(1.0, 0.65, twist=0.03, shape=shape),
+    ])
+    settings = SolverSettings(n_panels=4, n_chord=40 if strip else 10, spacing="uniform",
+                              panel_backend=backend, panel_cache=False)
+
+    def solve(surface):
+        if strip:
+            with pytest.warns(RuntimeWarning, match="experimental"):
+                return solve_viscous(surface, _condition(), settings, None, model="panel3d",
+                                     coupling=mode, xtr=(0.1, 0.1))
+        polar = LinearAirfoil(a0=5.0, Cm0=-0.04, Cd0=0.011)
+        return solve_viscous(surface, _condition(), settings, polar, model="panel3d", decambering=mode)
+
+    ref = solve(wing)
+    zeros = NodeDisplacements(le=np.zeros((5, 3)), te=np.zeros((5, 3)))
+    wing.node_displacements = zeros
+    result = solve(wing)
+    assert wing.node_displacements is zeros
+    assert ref.converged and result.converged
+    if backend == "gpu":
+        assert ref.details["device"] == result.details["device"] == "gpu"
+    assert result.totals == ref.totals
+    np.testing.assert_array_equal(result.details["cp"], ref.details["cp"])
+    np.testing.assert_array_equal(result.spanwise[0].Cm_section, ref.spanwise[0].Cm_section)
 
 
 @pytest.mark.parametrize("tool", ["panel_analysis", "error_bars", "time_response"])

@@ -1883,7 +1883,7 @@ AGENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "description": "Strip-edge stations and undeformed lattice nodes of each surface: the eta stations "
                        "[-] and the leading-edge and trailing-edge node coordinates [m] of the mesh that "
                        "the solver builds with these settings. Use them to build node_displacements. "
-                       "The Fourier solver takes no node displacements and is refused with invalid_method. "
+                       "The Fourier solver has no lattice nodes and is refused with invalid_method. "
                        "No solve runs, so the work budget does not apply.",
         "parameters": {
             "type": "object",

@@ -427,7 +427,9 @@ check or change the solver cache limits.
 The 3D panel mesh builders and solvers raise `InputError` if any surface
 has a non-zero leading-edge or trailing-edge node displacement [m].
 This check also applies to cached solves, time marches and viscous coupling.
-All-zero displacements give the same mesh as `node_displacements=None`.
+All-zero displacements give the same mesh and results as
+`node_displacements=None`. This includes the strip normals and chord
+lengths that the viscous correction uses.
 Use the vortex lattice method to analyse the displaced surface.
 
 ## Acute VLM roots with incidence

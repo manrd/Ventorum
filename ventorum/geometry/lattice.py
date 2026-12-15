@@ -2812,6 +2812,57 @@ def _strip_join_terms(field: ControlJoinField, eta: np.ndarray, sections: list[W
     return terms
 
 
+def _has_node_motion(surf: LiftingSurface) -> bool:
+    """Return True if any displacement component [m] is non-zero."""
+    d = surf.node_displacements
+    return d is not None and bool(np.any(d.le) or np.any(d.te))
+
+
+def _check_displacement_grid(surf: LiftingSurface, eta_e: np.ndarray) -> None:
+    """Check both edge arrays [m] and the optional span stations [-]."""
+    d = surf.node_displacements
+    if d.eta is not None and (
+        d.eta.shape != eta_e.shape or float(np.max(np.abs(d.eta - eta_e))) > 1e-12
+    ):
+        raise ValueError(
+            f"[{surf.name}] node_displacements.eta does not match the spanwise stations of the "
+            f"mesh ({eta_e.size} edges). The displacements were made for another mesh or "
+            "solver. Use the same settings and solver for "
+            "ventorum.geometry.undeformed_nodes and for the analysis."
+        )
+    expected_shape = (len(eta_e), 3)
+    if d.le.shape != expected_shape:
+        raise ValueError(
+            f"[{surf.name}] node_displacements.le has shape {d.le.shape}, expected {expected_shape}. "
+            "Use ventorum.geometry.undeformed_nodes to get the node positions of the mesh."
+        )
+    if d.te.shape != expected_shape:
+        raise ValueError(
+            f"[{surf.name}] node_displacements.te has shape {d.te.shape}, expected {expected_shape}. "
+            "Use ventorum.geometry.undeformed_nodes to get the node positions of the mesh."
+        )
+
+
+def _clear_zero_displacements(aircraft: Aircraft, settings: SolverSettings) -> None:
+    """Check the original grid before a private copy changes mesh levels.
+
+    A zero vector field stays zero on every grid. Its arrays belong to the
+    original stations, so do not pass them to the next mesh.
+    """
+    from ventorum.solvers.factory import resolve_solver_type
+
+    for surf in aircraft.surfaces:
+        if surf.node_displacements is None or _has_node_motion(surf):
+            continue
+        solver = resolve_solver_type(settings.solver_type)
+        if solver in ("vlm", "linear", "nonlinear"):
+            collocation = "vlm" if solver == "vlm" else "llt"
+            ref_semi = max(s.semi_span for s in aircraft.surfaces)
+            eta_e, _ = _surface_mesh_eta(surf, settings, collocation, ref_semi)
+            _check_displacement_grid(surf, eta_e)
+        surf.node_displacements = None
+
+
 def _build_lattice(
     aircraft: Aircraft,
     settings: SolverSettings,
@@ -2872,6 +2923,7 @@ def _build_lattice(
 
     airfoils: list[AirfoilType] = []
     surfaces: list[SurfaceSlice] = []
+    displaced: set[int] = set()
     strip_offset = 0
     root_pairs = root_axis_pairs(aircraft)
 
@@ -2960,26 +3012,9 @@ def _build_lattice(
         geo = surface_edge_geometry(surf, eta_e, root_pairs[s_idx])
         d = getattr(surf, "node_displacements", None)
         if d is not None:
-            if d.eta is not None and (
-                d.eta.shape != eta_e.shape or float(np.max(np.abs(d.eta - eta_e))) > 1e-12
-            ):
-                raise ValueError(
-                    f"[{surf.name}] node_displacements.eta does not match the spanwise stations of the "
-                    f"mesh ({eta_e.size} edges). The displacements were made for another mesh or "
-                    "solver. Use the same settings and solver for "
-                    "ventorum.geometry.undeformed_nodes and for the analysis."
-                )
-            expected_shape = (len(eta_e), 3)
-            if d.le.shape != expected_shape:
-                raise ValueError(
-                    f"[{surf.name}] node_displacements.le has shape {d.le.shape}, expected {expected_shape}. "
-                    "Use ventorum.geometry.undeformed_nodes to get the node positions of the mesh."
-                )
-            if d.te.shape != expected_shape:
-                raise ValueError(
-                    f"[{surf.name}] node_displacements.te has shape {d.te.shape}, expected {expected_shape}. "
-                    "Use ventorum.geometry.undeformed_nodes to get the node positions of the mesh."
-                )
+            _check_displacement_grid(surf, eta_e)
+        if _has_node_motion(surf):
+            displaced.add(s_idx)
             if not np.all(np.isfinite(d.le)):
                 raise ValueError(f"[{surf.name}] node_displacements.le contains non-finite values.")
             if not np.all(np.isfinite(d.te)):
@@ -3891,8 +3926,7 @@ def _build_lattice(
         # chords to avoid round-off in their heights.
         for surface in surfaces:
             sl = surface.strips
-            if (aircraft.surfaces[surface.index].node_displacements is None
-                    and np.all(surface.strip_span_def[:, 2] == 0.0)):
+            if surface.index not in displaced and np.all(surface.strip_span_def[:, 2] == 0.0):
                 lattice.normal[sl] = cross3(cdir[sl], surface.strip_span_def)
     # The viscous panel method also builds its strip metadata here.
     # Trust uses the projected wing before deformation or control motion.
