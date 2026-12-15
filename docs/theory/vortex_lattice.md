@@ -617,9 +617,12 @@ test. Peak leakage is a fraction of flight speed.
 | Free air | 30 | -0.0020500 | -0.0010562 | 51.2% |
 
 With 12 strips per half-span, the peak in ground effect reached
-259.3% of flight speed. At 30 deg flap deflection in ground effect,
-none of the 9 cases converged. The 4-chord run with the smaller
-flap deflection and the 1-chord run in free air also failed.
+259.3% of flight speed.
+
+Only 10 of 21 flap comparisons converged.
+None of the 9 cases with a 30 deg flap in ground effect converged.
+The 4-chord run with the smaller flap deflection and the 1-chord run
+in free air also failed.
 The results do not establish a reliable load correction.
 
 ## Wake outflow in sideslip

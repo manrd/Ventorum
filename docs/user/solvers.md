@@ -96,6 +96,9 @@ with a 30 deg flap in free air, the change in `Cm` from the rigid value
 was -0.0010562 at 2 chords and +0.0004162 at 4 chords.
 Both runs converged. The sign of the pitch change is unresolved.
 
+Only 10 of 21 flap comparisons converged.
+None of the 9 cases with a 30 deg flap in ground effect converged.
+
 See the [wake equations and stopping rules](../theory/vortex_lattice.md#experimental-steady-wake).
 
 ## When to use the numerical lifting line

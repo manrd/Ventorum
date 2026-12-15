@@ -8,7 +8,7 @@ import pytest
 
 import ventorum as vt
 from ventorum import gpu
-from ventorum.aero import system, vortex
+from ventorum.aero import loads, system, vortex
 from ventorum.aero._wake_paths import Paths
 from ventorum.geometry.lattice import CORE_RADIUS_FRACTION
 from ventorum.solvers.relaxed_wake import _Iteration, _edges, _relax, relax_wake
@@ -118,6 +118,67 @@ def test_ray_reassembly_and_changed_aft_load(solver):
 def test_flap_force_with_rigid_rays(h):
     rigid = _solve(alpha=4.0, beta=4.0, sweep=20.0, flap=8.0, h=h)
     _check_rigid_rays(rigid, _Iteration(rigid, 1.0, 0.2))
+
+
+def test_twisted_tapered_wing_with_rigid_rays():
+    # The mesh sets the leg force directions before it updates the strip normals.
+    wing = vt.LiftingSurface(
+        semi_span=6.0,
+        sections=[vt.WingSection(0.0, 2.0, twist=np.deg2rad(2.0)), vt.WingSection(1.0, 1.0, twist=np.deg2rad(-2.0))],
+    )
+    settings = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=4, spacing="uniform", use_symmetry=False)
+    rigid = vt.analyze(wing, alpha_deg=6.0, settings=settings)
+    _check_rigid_rays(rigid, _Iteration(rigid, 2.0, 0.125))
+
+
+def test_flap_loads_on_displaced_sheet():
+    rigid = _solve(alpha=4.0, beta=4.0, sweep=20.0, flap=8.0)
+    lat, stream = rigid.details["lattice"], rigid.details["wake_dir"]
+    wake = relax_wake(rigid, length=1.0, step=0.2)
+    assert wake.converged
+    w = wake.nodes[0]
+    assert np.max(abs(np.cross(w[2:] - w[1], stream))) > 1e-5
+
+    # Keep the solved circulation fixed. Replace the original rays of each
+    # horseshoe by the finite segments and exit rays in the NumPy field.
+    start, end = loads.leg_segments(lat)
+    points = np.vstack((lat.force_points, (start + end) / 2))
+    sources = system.build_sources(lat, stream, system.make_unknown_map(lat, False))
+    straight = rigid.condition.V_inf * stream + np.einsum("ijk,j->ik", vortex._horseshoe_block(points, sources), wake.gamma)
+    bent = straight.copy()
+    for edge, sign in ((lat.panel_strip, -1), (lat.panel_strip + 1, 1)):
+        path = w[:, edge]
+        change = vortex.ray_velocity(points, path[-1], sources.wake_dir, lat.rc)
+        change -= vortex.ray_velocity(points, path[0], sources.wake_dir, lat.rc)
+        for a, b in zip(path[:-1], path[1:]):
+            change += vortex.segment_velocity(points, a, b, lat.rc)
+        bent += sign * np.einsum("ijk,j->ik", change, wake.gamma)
+
+    # Use the turned normals and scales from the rigid mesh for both fields.
+    n = lat.n_panels
+    normal, scale, _ = loads.leg_force_rules(lat)
+    leg = np.tile(loads.leg_strength(lat, wake.gamma), len(start) // n)
+    strength = np.r_[wake.gamma, leg * scale]
+    elements = np.vstack((lat.b - lat.a, end - start))
+    flow = rigid.condition
+    qs = 0.5 * flow.rho * flow.V_inf**2 * rigid.b_ref**2 / rigid.totals.AR
+
+    def integrate(velocity):
+        tangent = velocity.copy()
+        tangent[n:] -= np.einsum("ij,ij->i", velocity[n:], normal)[:, None] * normal
+        force = flow.rho * strength[:, None] * np.cross(tangent, elements)
+        strips = np.zeros((lat.n_strips, 3))
+        np.add.at(strips, np.tile(lat.panel_strip, len(points) // n), force)
+        arm = points - rigid.details["ref_point"]
+        pitch = arm[:, 2] @ force[:, 0] - arm[:, 0] @ force[:, 2]
+        return strips, pitch / (qs * rigid.c_ref)
+
+    strips, cm = integrate(bent)
+    straight_strips, straight_cm = integrate(straight)
+    assert np.max(abs(strips - straight_strips)) > 1e-3
+    assert abs(cm - straight_cm) > 1e-6
+    np.testing.assert_allclose(wake.strip_force, strips, rtol=1e-12, atol=1e-12)
+    assert wake.totals.Cm == pytest.approx(cm, rel=1e-12, abs=1e-14)
 
 
 def test_symmetric_flap_loads_with_rigid_rays():
