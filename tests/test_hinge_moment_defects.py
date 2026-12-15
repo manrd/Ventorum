@@ -201,12 +201,12 @@ def test_section_hinge_moments_use_local_dynamic_pressure_with_rates():
         np.testing.assert_allclose(item.Ch, Ch_exp, rtol=1e-12, atol=1e-12)
 
 
-def _elevator_cases(height, method, n_chord, pitch_rate=0.0, *, alpha=0.06, wing_controls=()):
+def _elevator_cases(height, method, n_chord, pitch_rate=0.0, *, alpha=0.06, wing_controls=(), elevator_span=(0.0, 0.25)):
     """Solve both cases at the same height [m], pitch rate [rad/s] and angle of attack [rad]."""
     tail = vt.LiftingSurface(
         name="Tail", semi_span=2.0, position=np.array([4.0, 0.0, height]),
         sections=[vt.WingSection(0.0, 0.8), vt.WingSection(1.0, 0.8)],
-        controls=[vt.ControlSurface("elevator", 0.0, 0.25, hinge_x_c=0.75, deflection=0.08)],
+        controls=[vt.ControlSurface("elevator", *elevator_span, hinge_x_c=0.75, deflection=0.08)],
     )
     sizes = [0.0, 0.4, 0.4, 0.0]
     body = SlenderBody([-4.0, -1.0, 6.0, 9.0], sizes, sizes)
@@ -221,9 +221,18 @@ def _elevator_cases(height, method, n_chord, pitch_rate=0.0, *, alpha=0.06, wing
 
 
 @pytest.mark.parametrize("pitch_rate", [0.0, 0.12])
-def test_chordwise_elevator_body_wash(pitch_rate):
+@pytest.mark.parametrize(
+    "elevator_span, wash_sign, with_flap",
+    [
+        pytest.param((0.0, 0.25), -1, False, id="inboard"),
+        pytest.param((0.5, 0.75), 1, False, id="outboard"),
+        pytest.param((0.0, 0.25), -1, True, id="wing-flap"),
+    ],
+)
+def test_chordwise_elevator_body_wash(pitch_rate, elevator_span, wash_sign, with_flap):
     """Check the direct wash moment on the deflected T-tail at fixed circulation."""
-    clean, washed = _elevator_cases(0.6, "vlm", 16, pitch_rate)
+    wing_controls = [vt.ControlSurface("flap", 0.0, 0.5, deflection=0.05)] if with_flap else []
+    clean, washed = _elevator_cases(0.6, "vlm", 16, pitch_rate, wing_controls=wing_controls, elevator_span=elevator_span)
     lat = washed.details["lattice"]
     cond = washed.condition
     q = 0.5 * cond.rho * cond.V_inf**2
@@ -232,21 +241,30 @@ def test_chordwise_elevator_body_wash(pitch_rate):
     arm = lat.force_points - [4.0 + 0.75 * 0.8, 0.0, 0.6]
     moment = np.cross(arm, force)[:, 1]
     strips = np.arange(lat.n_strips)[lat.surfaces[1].strips]
-    strips = strips[np.abs(lat.eta[strips]) < 0.25]
+    eta = np.abs(lat.eta[strips])
+    strips = strips[(eta > elevator_span[0]) & (eta < elevator_span[1])]
     # Use the same solved circulation and wake on the lattice without the body.
     fixed = replace(washed, details={**washed.details, "lattice": clean.details["lattice"]})
     copies = hinge_moments(washed)
-    assert {item.side for item in copies} == {"right", "left"}
+    controls = {"flap", "elevator"} if with_flap else {"elevator"}
+    expected = {(name, side) for name in controls for side in ("right", "left")}
+    assert {(item.control, item.side) for item in copies} == expected
     for item, base, ref in zip(copies, hinge_moments(clean), hinge_moments(fixed), strict=True):
-        # Downwash reduces the restoring moment of this inboard elevator.
+        assert item.mode == "chordwise"
+        if item.control == "flap":
+            # The wing gets no direct wash. Its circulation can change between solves.
+            assert item == ref
+            continue
+        # The total change includes the new circulation. It is positive at both spans.
         assert base.H < item.H < 0.0
         assert base.Ch < item.Ch < 0.0
         # The last four of sixteen equal panels lie aft of the straight hinge.
         side = strips[lat.strip_is_right[strips] == (item.side == "right")]
         panels = np.arange(lat.n_panels).reshape(-1, 16)[side, 12:]
-        assert np.all(wash[panels, 2] < 0.0)
+        # At fixed circulation the direct change follows the sign of the vertical wash.
+        assert np.all(wash_sign * wash[panels, 2] > 0.0)
         direct = moment[panels].sum()
-        assert direct < 0.0
+        assert wash_sign * direct > 0.0
         assert item.H == pytest.approx(ref.H + direct, rel=1e-12, abs=1e-14)
         assert item.Ch == pytest.approx(ref.Ch + direct / (q * item.S_f * item.c_f), rel=1e-12, abs=1e-14)
 
