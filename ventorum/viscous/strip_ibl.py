@@ -427,14 +427,35 @@ def _diagnostics(row, setup, result, field):
     return data
 
 
-def _separation_trust(totals, separated):
-    """Apply one viscous envelope penalty for any local flow reversal.
+def _strip_separation(setup, state, cf):
+    """Return the closed bubble and open separation flags for one strip.
+
+    Use the sign of the skin-friction coefficient [-] of M. Drela and
+    M. B. Giles (1987). A change from negative to positive indicates
+    reattachment (S. Hosseinverdi and H. F. Fasel, 2019, section 3.2).
+    Check each side in flow order. A later reversal can stay open.
+    """
+    closed = open_tail = False
+    for nodes in vii._sides(setup, state):
+        side = cf[nodes]
+        reverse = np.flatnonzero(side < 0.)
+        if not reverse.size:
+            continue
+        positive = np.flatnonzero(side > 0.)
+        last_positive = positive[-1] if positive.size else -1
+        closed |= reverse[0] < last_positive
+        open_tail |= reverse[-1] > last_positive
+    return bool(closed), bool(open_tail)
+
+
+def _separation_trust(totals, open_tail):
+    """Apply one viscous envelope penalty for open separation on the wing.
 
     Use the magnitude of the existing viscous branch penalty. A local
     reversal alone gives no evidence of multiple solution branches.
     Keep the mesh score as a separate cap, as in the steady solver.
     """
-    if not np.any(separated):
+    if not np.any(open_tail):
         return
     old = totals.trust
     factors = {**old.factors, "strip_separation": trust.POST_STALL_BRANCH_PENALTY}
@@ -488,12 +509,16 @@ class _StripCoupling(_PanelCoupling):
             self.rows, self.operator, condition, self.ncrit, self.xtr, self.tol, self.max_iter, self.relaxation,
         )
         data = [_diagnostics(row, *layer, field) for row, layer in zip(self.rows, layers)]
-        self.states[id(condition)] = (data, history, backtracks)
+        separation = [
+            _strip_separation(setup, layer.state, row["Cf"]) if row["wake_join"] else (False, False)
+            for row, (setup, layer) in zip(data, layers)
+        ]
+        self.states[id(condition)] = (data, history, backtracks, separation)
         return self.operator.result(condition, source * condition.V_inf)
 
     def finish_result(self, result, solver, geometry, aircraft, main_n_span, h_min_over_c, te_clearance):
         """Add the Squire-Young profile drag once and keep pressure moments."""
-        data, history, backtracks = self.states[id(result.condition)]
+        data, history, backtracks, separation = self.states[id(result.condition)]
         d, totals = result.details, result.totals
         result.solver_type = "viscous_panel3d"
         result.iterations = len(history)
@@ -503,12 +528,15 @@ class _StripCoupling(_PanelCoupling):
         for i, row in zip(self.strips, data):
             if not row["wake_join"]:
                 notes.append(f"Strip {i} has no valid sharp wake join. {row['reason']}")
-            elif any(row["separation_flags"]):
-                notes.append(f"Strip {i} has negative skin friction. Check for separation.")
             if row["converged"]:
                 for note in (viscous._transition_resolution_note([row]), viscous.wake_sawtooth_note(row)):
                     if note:
                         notes.append(f"Strip {i}. {note}")
+        closed, open_tail = self.full(separation).T
+        for i in np.flatnonzero(closed):
+            notes.append(f"Strip {i} has a closed separation bubble. Skin friction becomes positive again downstream.")
+        for i in np.flatnonzero(open_tail):
+            notes.append(f"Strip {i} has open separation. No reattachment follows the last negative skin friction value.")
         if not result.converged:
             # Every wing load comes from the invalid source field.
             for name in ("CL", "CDi", "e", "Cl", "Cm", "Cn", "CY", "CDi_nearfield", "CY_farfield", "Cn_trefftz"):
@@ -538,7 +566,7 @@ class _StripCoupling(_PanelCoupling):
             CY_farfield=totals.CY_farfield, Cn_trefftz=totals.Cn_trefftz, CDp=totals.CDp,
             Cl=totals.Cl, Cm=totals.Cm, Cn=totals.Cn, kutta="morino", kutta_residual=d["panel_result"].kutta_residual,
         )
-        _separation_trust(totals, d["separated"])
+        _separation_trust(totals, open_tail)
 
 
 def solve_strip_ibl(aircraft, conditions, settings, ncrit, xtr, max_iter, tol, relaxation):

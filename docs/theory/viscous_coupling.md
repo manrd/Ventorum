@@ -386,6 +386,24 @@ friction and near-field pressure drag as separate diagnostics. V2 adds
 no polar force or moment. Use the pressure force to transfer the
 pressure moment to another reference point.
 
+### Separation and reattachment on a strip
+
+V2 checks the skin-friction coefficient $C_f$ from the
+[closures of M. Drela and M. B. Giles (1987)](ibl2d_closure.md).
+It uses the change in sign of wall shear to identify reattachment
+(S. Hosseinverdi and H. F. Fasel, 2019, section 3.2). On each side
+of the strip, the check follows the active surface stations from
+stagnation to the trailing edge. It excludes the wake and any
+stagnation node that the solver dropped.
+
+A station with $C_f<0$ indicates local reversal. A later station
+with $C_f>0$ on the same side indicates a closed separation bubble.
+A zero value alone gives no evidence of recovery. If the last
+negative value has no later positive value, the separation stays
+open. Thus a side can have both a closed bubble near transition
+and open separation farther downstream. These station checks
+affect the notes and trust only. They leave the loads unchanged.
+
 ## Parasite-drag build-up
 
 ### Component build-up method
@@ -507,8 +525,9 @@ This estimate provides conceptual design drag levels and cross-checks profile-dr
   Convergence can fail inside it. In particular, laminar separation
   and large changes in the edge velocity near an end can prevent
   convergence even with a unique stagnation point.
-  A station with negative skin friction triggers one `strip_separation`
-  penalty on the wing. It uses the magnitude of the viscous branch
+  A closed separation bubble gives a note with the strip index.
+  Open separation on either side of any strip triggers one
+  `strip_separation` penalty on the wing. It uses the magnitude of the viscous branch
   penalty, without asserting stall or multiple solutions. A stricter
   mesh cap still applies. If the iteration fails, every wing load is
   invalid and the solver returns NaN for each of them. See the
@@ -532,9 +551,11 @@ The methods in this chapter are verified by tests in the test suite:
   panels, zero displacement and mirror symmetry. `tests/test_strip_ibl.py`
   checks the two-dimensional lift decrement, trip positions, drag
   accounting, chord and span refinement, the filter error, panel
-  source balance, the Aitken step, sweep and failure handling.
+  source balance, the Aitken step, sweep, separation, load invariance
+  and failure handling.
   `tests/test_strip_ibl_swept.py` checks the normal section, the transfer
-  at the tip, the swept root on two grids and the rejection of failed starts.
+  at the tip, closed and open separation at the swept root on two grids
+  and the rejection of failed starts.
 - Parasite drag relations and form factors: `tests/test_parasite_drag.py`.
 
 ## References
@@ -544,6 +565,7 @@ The methods in this chapter are verified by tests in the test suite:
 - E. G. M. Coenen, A. E. P. Veldman and G. Patrianakos, [Quasi-Simultaneous Viscous-Inviscid Interaction for Three-Dimensional Turbulent Wing Flow](https://www.math.rug.nl/~veldman/preprints/ICAS-CPV.pdf), ICAS 2000, paper 731.
 - A. E. P. Veldman, [A simple interaction law for viscous–inviscid interaction](https://doi.org/10.1007/s10665-009-9320-0), *Journal of Engineering Mathematics* 65, 2009, pp. 367-383.
 - M. Drela and M. B. Giles, [Viscous-Inviscid Analysis of Transonic and Low Reynolds Number Airfoils](https://doi.org/10.2514/3.9789), *AIAA Journal* 25, 1987, pp. 1347-1355.
+- S. Hosseinverdi and H. F. Fasel, [Numerical investigation of laminar–turbulent transition in laminar separation bubbles: the effect of free-stream turbulence](https://doi.org/10.1017/jfm.2018.809), *Journal of Fluid Mechanics* 858, 2019, pp. 714-759, section 3.2.
 - M. Drela, [XFOIL, an Analysis and Design System for Low Reynolds Number Airfoils](https://doi.org/10.1007/978-3-642-84010-4_1), *Lecture Notes in Engineering* 54, 1989, pp. 1-12.
 - S. O. Kjelgaard and J. L. Thomas, [Comparison of Three-Dimensional Panel Methods with Strip Boundary-Layer Simulations to Experiment](https://ntrs.nasa.gov/citations/19790022971), NASA TM-80088, 1979.
 - M. J. Lighthill, [On displacement thickness](https://doi.org/10.1017/S0022112058000525), *Journal of Fluid Mechanics* 4, 1958, pp. 383-392.

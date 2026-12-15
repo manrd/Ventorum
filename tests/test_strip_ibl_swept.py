@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from ventorum.airfoil import airfoil
+from ventorum.core import trust
 from ventorum.core.constants import MU_SL
 from ventorum.core.datatypes import FlightCondition, LiftingSurface, SolverSettings, WingSection
 from ventorum.viscous import strip_ibl
@@ -246,11 +247,15 @@ def test_normal_start_halves_incidence_once(monkeypatch):
 
 @pytest.mark.slow
 @pytest.mark.parametrize("ns,nc", [(6, 48), (8, 64)])
-def test_fine_swept_root(ns, nc):
+def test_fine_swept_root(ns, nc, monkeypatch):
     """Solve the root strip that failed to start at 4 deg."""
-    with pytest.warns(RuntimeWarning, match="experimental"):
-        grid = replace(GRID, n_panels=ns, n_chord=nc)
-        r = solve_viscous(_wing(20.), FLOW, grid, None, model="panel3d", coupling="v2_strip_ibl")
+    grid = replace(GRID, n_panels=ns, n_chord=nc)
+
+    def solve():
+        with pytest.warns(RuntimeWarning, match="experimental"):
+            return solve_viscous(_wing(20.), FLOW, grid, None, model="panel3d", coupling="v2_strip_ibl")
+
+    r = solve()
     assert r.converged, r.details["notes"]
     assert r.residual_history[-1] < 1e-6
     assert np.isfinite([r.totals.CL, r.totals.CDp, r.totals.Cm]).all()
@@ -260,6 +265,41 @@ def test_fine_swept_root(ns, nc):
         assert abs(row["flux_error"]) < 1e-6
         assert abs(row["momentum_error"]) < 1e-6
     assert any("crossflow" in note for note in r.details["notes"])
+
+    # Only the lower side of the root strip has reversed flow on these grids.
+    # Keep both entries of the symmetric wing in the local reversal flags.
+    flags = np.zeros((2 * ns, 2), dtype=bool)
+    flags[ns - 1:ns + 1, 1] = True
+    np.testing.assert_array_equal(r.details["separated"], flags)
+    root = r.details["strip_ibl"][ns]
+    assert root["separation_flags"] == (False, True)
+    assert np.nanmin(root["Cf"]) < 0.
+    if nc == 48:
+        assert root["Cf"][-1] < 0.
+        assert r.totals.trust.factors["strip_separation"] == trust.POST_STALL_BRANCH_PENALTY
+        label = "open separation"
+    else:
+        assert root["Cf"][-1] > 0.
+        assert "strip_separation" not in r.totals.trust.factors
+        label = "closed separation bubble"
+    for i in (ns - 1, ns):
+        assert any(note.startswith(f"Strip {i} ") and label in note for note in r.details["notes"])
+        assert any(note.startswith(f"Strip {i} ") and label in note for note in r.totals.trust.warnings)
+    assert r.totals.trust.factors["post_stall_branch"] == 0
+
+    if nc == 64:
+        # Keep the computed skin friction and local reversal flags.
+        # Suppress only the separation classification in the reference solve.
+        assert not any("open separation" in note for note in r.details["notes"])
+        monkeypatch.setattr(strip_ibl, "_strip_separation", lambda *args: (False, False))
+        reference = solve()
+        assert reference.converged, reference.details["notes"]
+        assert not any("closed separation bubble" in note for note in reference.details["notes"])
+        assert r.totals.trust.score == reference.totals.trust.score
+        _assert_same_bits(replace(r.totals, trust=None), replace(reference.totals, trust=None), "totals")
+        _assert_same_bits(r.spanwise, reference.spanwise, "spanwise")
+        for key in ("cp", "cd_profile", "CD_friction", "strip_ibl", "separated", "x_transition"):
+            _assert_same_bits(r.details[key], reference.details[key], key)
 
 
 @pytest.mark.slow
