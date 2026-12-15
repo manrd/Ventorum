@@ -185,11 +185,8 @@ def test_wake_selection_follows_both_edges_and_groups(lateral):
             assert trust._wake_core_warning(lat, direction) is None
 
 
-@pytest.mark.parametrize("edited_first", [False, True])
-@pytest.mark.parametrize("backend", ["cpu", pytest.param("torch", marks=pytest.mark.gpu),
-                                     pytest.param("warp", marks=pytest.mark.gpu)])
-def test_wake_note_on_shared_lattice_copies(monkeypatch, backend, edited_first):
-    """An edit to a frozen copy must affect only the solve that uses it."""
+def _wake_solver(monkeypatch, backend, report_condition=False):
+    """Build a uniform wing and solve copies of its lattice at zero incidence [rad]."""
     if backend != "cpu":
         if not gpu.available() or (backend == "warp" and not gpu.warp_available()):
             pytest.skip("The selected GPU kernels are unavailable.")
@@ -200,9 +197,39 @@ def test_wake_note_on_shared_lattice_copies(monkeypatch, backend, edited_first):
     ac = vt.Aircraft(surfaces=[vt.LiftingSurface("Wing", semi_span=4., sections=[
         vt.WingSection(0., 1.), vt.WingSection(1., 1.)])])
     ac.compute_reference_values()
-    st = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=4, spacing="uniform")
+    st = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=4, spacing="uniform",
+                           report_condition=report_condition)
     flow = vt.FlightCondition(alpha=0.)
     lat = solver.build(ac, st, flow)
+
+    def solve(mesh):
+        return solver.solve_lattice(mesh, flow, st, ac.S_ref, ac.b_ref, ac.c_ref,
+                                    ref_point=ac.moment_reference())
+
+    return lat, solve, lambda: vt.analyze(ac, flow, st)
+
+
+def _check_wake_result(result, mesh, solve, backend, hit):
+    """Compare the wake note with the full scan and the solve with an empty cache."""
+    if backend != "cpu":
+        assert result.details["dispatch"]["backends"]["loads"] == backend
+    note = _dense_warning(mesh, result.details["wake_dir"])
+    assert (note is not None) == hit
+    assert [m for m in result.details["notes"] if "VLM wake ray" in m] == ([] if note is None else [note])
+    fresh = solve(replace(mesh, geom_cache={}))
+    # The span efficiency is undefined at zero lift.
+    np.testing.assert_equal(result.totals.to_dict(), fresh.totals.to_dict())
+    np.testing.assert_array_equal(result.details["gamma"], fresh.details["gamma"])
+    assert result.details["notes"] == fresh.details["notes"]
+    assert result.totals.trust == fresh.totals.trust
+
+
+@pytest.mark.parametrize("edited_first", [False, True])
+@pytest.mark.parametrize("backend", ["cpu", pytest.param("torch", marks=pytest.mark.gpu),
+                                     pytest.param("warp", marks=pytest.mark.gpu)])
+def test_wake_note_on_shared_lattice_copies(monkeypatch, backend, edited_first):
+    """An edit to a frozen copy must affect only the solve that uses it."""
+    lat, solve, analyze = _wake_solver(monkeypatch, backend)
     offset = np.array([1., 0., 0.001])
     if edited_first:
         edge = lat.te_left.copy()
@@ -216,30 +243,111 @@ def test_wake_note_on_shared_lattice_copies(monkeypatch, backend, edited_first):
         edited = replace(lat, cp=points)
     assert edited.geom_cache is lat.geom_cache
 
-    def solve(mesh):
-        return solver.solve_lattice(mesh, flow, st, ac.S_ref, ac.b_ref, ac.c_ref,
-                                    ref_point=ac.moment_reference())
-
     if edited_first:
         changed = solve(edited)
-        normal = vt.analyze(ac, flow, st)
+        normal = analyze()
     else:
-        normal = vt.analyze(ac, flow, st)
+        normal = analyze()
         lat.geom_cache.clear()
         changed = solve(edited)
     assert normal.details["lattice"].geom_cache is lat.geom_cache
     for result, mesh in ((normal, lat), (changed, edited)):
+        _check_wake_result(result, mesh, solve, backend, mesh is edited)
+
+
+@pytest.mark.parametrize("edit", ["cp", "panel_length", "refreeze"])
+@pytest.mark.parametrize("backend, precision", [
+    ("cpu", "float64"),
+    pytest.param("torch", "float32", marks=pytest.mark.gpu),
+    pytest.param("torch", "float64", marks=pytest.mark.gpu),
+    pytest.param("warp", "float32", marks=pytest.mark.gpu),
+    pytest.param("warp", "float64", marks=pytest.mark.gpu),
+])
+def test_wake_note_after_buffer_edit(monkeypatch, backend, precision, edit):
+    """A read-only view can change when the owner edits its storage."""
+    monkeypatch.setattr(gpu, "_precision", precision)
+    lat, solve, _ = _wake_solver(monkeypatch, backend)
+    points = lat.cp.copy()
+    near = lat.te_left[0] + [1., 0., 0.001]
+    lengths = lat.panel_length.copy()
+    if edit == "panel_length":
+        points[-1] = near
+    mesh = replace(lat, cp=points if edit == "refreeze" else points.view(), panel_length=lengths.view())
+    mesh.cp.flags.writeable = False
+    mesh.panel_length.flags.writeable = False
+
+    def check(hit):
+        mesh.geom_cache.clear()
+        current = replace(mesh)
+        assert current.geom_cache is lat.geom_cache
+        result = solve(current)
         if backend != "cpu":
-            assert result.details["dispatch"]["backends"]["loads"] == backend
-        note = _dense_warning(mesh, result.details["wake_dir"])
-        assert (note is not None) == (mesh is edited)
-        assert [m for m in result.details["notes"] if "VLM wake ray" in m] == ([] if note is None else [note])
-        fresh = solve(replace(mesh, geom_cache={}))
-        # The span efficiency is undefined at zero lift.
-        np.testing.assert_equal(result.totals.to_dict(), fresh.totals.to_dict())
-        np.testing.assert_array_equal(result.details["gamma"], fresh.details["gamma"])
-        assert result.details["notes"] == fresh.details["notes"]
-        assert result.totals.trust == fresh.totals.trust
+            assert result.details["dispatch"]["precision"] == precision
+        _check_wake_result(result, current, solve, backend, hit)
+
+    check(edit == "panel_length")
+    if edit == "panel_length":
+        lengths[:lat.n_chord] = 1e-5
+    elif edit == "refreeze":
+        points.flags.writeable = True
+        points[-1] = near
+        check(True)
+        points.flags.writeable = False
+    else:
+        points[-1] = near
+    check(edit != "panel_length")
+
+
+def test_ill_conditioned_wake_warning_after_buffer_edit(monkeypatch):
+    """Keep both trust warnings when a point moves inside the wake core."""
+    lat, solve, _ = _wake_solver(monkeypatch, "cpu", report_condition=True)
+    points = lat.cp.copy()
+    points[-3] = points[-2] + [1e-12, 0., 0.]
+    mesh = replace(lat, cp=points.view())
+    mesh.cp.flags.writeable = False
+    for hit in (False, True):
+        if hit:
+            points[-1] = lat.te_left[0] + [1., 0., 0.001]
+            mesh.geom_cache.clear()
+        result = solve(mesh)
+        score = result.totals.trust
+        assert score.rating == "UNRELIABLE"
+        assert any("Ill-conditioned system matrix" in m for m in score.warnings)
+        assert len(score.warnings) == (2 if hit else 1)
+        assert [m for m in score.warnings if "VLM wake ray" in m] == [
+            m for m in result.details["notes"] if "VLM wake ray" in m
+        ]
+        _check_wake_result(result, mesh, solve, "cpu", hit)
+
+
+@pytest.mark.parametrize("sign", [1., -1.])
+def test_wake_rows_use_the_current_edges_and_groups(monkeypatch, sign):
+    """Reuse the selection for equal arrays even if the first copy changes later."""
+    lat, _, _ = _wake_solver(monkeypatch, "cpu")
+    direction = np.array([sign, 0., 0.])
+    points = lat.cp.copy()
+    points[-1] = lat.te_left[0] + direction + [0., 0., 0.01]
+    edge = lat.te_left.copy()
+    groups = lat.strip_surface.copy()
+    groups[-1] += 1
+    first = replace(lat, cp=points, te_left=edge.view(), strip_core_group=groups.view())
+    second = replace(first, te_left=edge.copy(), strip_core_group=groups.copy())
+    for mesh in (first, second):
+        mesh.cp.flags.writeable = False
+        mesh.te_left.flags.writeable = False
+        mesh.strip_core_group.flags.writeable = False
+    expected = _dense_warning(first, direction)
+    assert expected is not None
+    assert trust._wake_core_warning(first, direction) == expected
+    edge[0, 2] += 1.
+    groups[-1] = groups[0]
+    assert _dense_warning(first, direction) is None
+
+    def unexpected(*args):
+        pytest.fail("Equal geometry must reuse the wake rows.")
+
+    monkeypatch.setattr(trust, "_wake_core_rows", unexpected)
+    assert trust._wake_core_warning(second, direction) == expected
 
 
 def test_upstream_wing_needs_no_ray_projection(monkeypatch):

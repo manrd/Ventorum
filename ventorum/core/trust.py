@@ -908,7 +908,7 @@ _WAKE_FOLD_NOTE = (
 )
 
 
-def _wake_core_rows(lattice: VortexLattice, forward: bool) -> tuple:
+def _wake_core_rows(lattice: VortexLattice, forward: bool, groups: np.ndarray) -> tuple:
     """Select possible target rows and keep the squared strip radii [m^2].
 
     For a ray with non-negative x direction and zero y direction, the
@@ -918,9 +918,6 @@ def _wake_core_rows(lattice: VortexLattice, forward: bool) -> tuple:
     """
     from ventorum.geometry.lattice import CROSS_SURFACE_CORE_FRACTION
 
-    groups = lattice.strip_core_group
-    if groups is None:
-        groups = lattice.strip_surface
     source2 = lattice.rc.reshape(-1, lattice.n_chord).max(axis=1)**2
     target2 = (CROSS_SURFACE_CORE_FRACTION * lattice.width)**2
     batches = []
@@ -931,7 +928,7 @@ def _wake_core_rows(lattice: VortexLattice, forward: bool) -> tuple:
         if (groups != groups[0]).any():
             limit2 += target2.max()
         if gap > 0.0 and gap * gap >= limit2:
-            return groups, source2, target2, batches
+            return source2, target2, batches
 
     # Preserve the original block and side order even when rows drop out.
     block = max(1, 65536 // lattice.n_strips)
@@ -941,44 +938,38 @@ def _wake_core_rows(lattice: VortexLattice, forward: bool) -> tuple:
             strips = lattice.panel_strip[rows]
             radius2 = source2 + (groups[strips, None] != groups) * target2[strips, None]
             points = lattice.cp[rows]
-        for origins in (lattice.te_left, lattice.te_right):
+        for side, origins in enumerate((lattice.te_left, lattice.te_right)):
             if forward:
                 dx = np.minimum(points[:, None, 0] - origins[:, 0], 0.0)
                 dy = points[:, None, 1] - origins[:, 1]
                 keep = ((dx * dx < radius2) & (dy * dy < radius2)).any(axis=1)
                 if keep.any():
-                    batches.append((rows[keep], origins))
+                    batches.append((rows[keep], side))
             else:
-                batches.append((rows, origins))
-    return groups, source2, target2, batches
+                batches.append((rows, side))
+    return source2, target2, batches
 
 
-def _wake_core_selection(lattice: VortexLattice, forward: bool) -> tuple:
-    """Reuse a row selection only for the same read-only geometry."""
+def _wake_core_selection(lattice: VortexLattice, forward: bool, groups: np.ndarray) -> tuple:
+    """Reuse a row selection only while all its inputs have the same values."""
     cache = lattice.geom_cache
     if not hasattr(cache, "wake_geometry"):
-        return _wake_core_rows(lattice, forward)
-    groups = lattice.strip_core_group
-    if groups is None:
-        groups = lattice.strip_surface
+        return _wake_core_rows(lattice, forward, groups)
+
+    # The owner of a read-only view can still edit its storage. Compare
+    # exact bytes in logical order, including the type and shape of each array.
     inputs = (lattice.cp, lattice.te_left, lattice.te_right, lattice.panel_strip,
               lattice.panel_length, lattice.width, groups)
-    for array in inputs:
-        if array.flags.writeable:
-            return _wake_core_rows(lattice, forward)
-
-    # Shallow copies can replace an array and still share the cache.
-    # Keep the input references and rows together, outside stored histories.
+    geometry = (lattice.n_chord, lattice.n_panels, lattice.n_strips,
+                [(a.shape, a.dtype, a.tobytes()) for a in inputs])
+    # Keep the selection outside stored histories. A clear of the mapping
+    # leaves these attributes in place, so check the contents on every use.
     key = "_wake_rows_forward" if forward else "_wake_rows_general"
     entry = getattr(cache, key, None)
-    if entry is not None and entry[0] == lattice.n_chord:
-        for current, saved in zip(inputs, entry[1], strict=True):
-            if current is not saved:
-                break
-        else:
-            return entry[2]
-    rows = _wake_core_rows(lattice, forward)
-    setattr(cache, key, (lattice.n_chord, inputs, rows))
+    if entry is not None and entry[0] == geometry:
+        return entry[1]
+    rows = _wake_core_rows(lattice, forward, groups)
+    setattr(cache, key, (geometry, rows))
     return rows
 
 
@@ -991,11 +982,16 @@ def _wake_core_warning(lattice: VortexLattice, direction: np.ndarray) -> str | N
     quadrature only between different sheets, as in the velocity kernel.
     """
     forward = direction[0] >= 0.0 and direction[1] == 0.0
-    groups, source2, target2, batches = _wake_core_selection(lattice, forward)
-    for rows, origins in batches:
+    # Equal copies can share the rows. Always project with this copy's edges and groups.
+    groups = lattice.strip_core_group
+    if groups is None:
+        groups = lattice.strip_surface
+    source2, target2, batches = _wake_core_selection(lattice, forward, groups)
+    edges = (lattice.te_left, lattice.te_right)
+    for rows, side in batches:
         strips = lattice.panel_strip[rows]
         rc2 = source2 + (groups[strips, None] != groups) * target2[strips, None]
-        delta = lattice.cp[rows, None] - origins
+        delta = lattice.cp[rows, None] - edges[side]
         delta -= np.maximum(delta @ direction, 0.0)[..., None] * direction
         distance2 = np.einsum("ijk,ijk->ij", delta, delta)
         hit = distance2 < rc2
