@@ -168,6 +168,86 @@ The constant $a_j(\alpha_{0,j} - \alpha_{0,\text{TA},j})$ is the flap lift that 
 
 `details["alpha0_thin_airfoil"]` holds $\alpha_{0,\text{TA},j}$ [rad] per strip, next to `alpha0_section` ($\alpha_{0,j}$) and `lift_slope_section` ($a_j$).
 
+**Checks of the flap factor.** Use the zero of the circulation lift.
+Let $D(h)$ be the clean zero-lift angle minus the flapped zero-lift
+angle [rad] at the same quarter-chord height $h$ [m]. Compare
+$D(h)/D(\infty)$ for the same flap deflection. Subtract the clean
+zero even on a symmetric thick section. Near the ground it can move
+away from zero. For an infinitesimal flap on a horizontal plate,
+$D/\phi$ is the ratio of the circulation derivatives with respect
+to flap angle and incidence. The incidence derivative removes the
+change in lift slope.
+
+The following checks use `tests/test_v1_flap_ground_factor.py`.
+The reference plate is horizontal at $h/c=0.25$. Ventorum-2D pitches
+a NACA 0002 section with 241 points about the clean quarter chord.
+The flap turns down 2 deg. The VLM uses a flat rectangular wing of
+aspect ratio 80 with six uniform strips per semi-span and a full-span
+flap. Use the circulation of the strip nearest midspan. Take centred
+differences at zero with a step of 0.05 deg in each angle. The VLM
+columns give the number of uniform chordwise panels. All ratios are
+dimensionless.
+
+| Flap chord / chord | V1 | Ventorum-2D inviscid | VLM 4 | VLM 32 |
+|---:|---:|---:|---:|---:|
+| 0.40 | 0.93001 | 0.92952 | 0.91475 | 0.92841 |
+| 0.25 | 0.89058 | 0.89057 | 0.87199 | 0.88855 |
+| 0.10 | 0.84374 | 0.84493 | 0.83083 | 0.84129 |
+
+The factor decreases as the flap chord decreases. In each case the
+coarse lattice gives a lower value than V1. Refinement reduces this
+difference. The V1 reference stays fixed when the lattice changes.
+A separate check at $h/c=0.20$ with 4 deg incidence and 5 deg flap
+down uses uniform and cosine spacing with 4, 16 and 64 chordwise panels. The strip ratios
+approach the ratio of a 1024-panel reference. The default reference
+differs from that ratio by at most 0.00040 in these cases.
+
+For a flap of chord $0.25c$ at 2 deg down and $h/c=0.25$,
+viscous Ventorum-2D on NACA 0012 gives 0.8396
+(121 points, $Re=10^6$). This check includes thickness, the change
+in attitude between the two zeros and the boundary layer. A repeat
+with 241 points gives 0.8409.
+Both meshes give a transition resolution warning. Use these values
+only to compare shifts.
+
+An independent limiting check follows from
+[K. V. Rozhdestvensky (2001), *Basics of Aerodynamics in Extreme Ground Effect*, Eqs. 51 and 52](https://www.ssg-aero.com/uploads/5/0/3/3/50331395/05-rozhdestvensky1.pdf).
+With no side leakage, the pressure coefficient in the gap is
+$1-(g_{\mathrm{TE}}/g)^2$, where $g$ is the local gap [m].
+Let $u$ measure distance upstream from the trailing edge in chords
+and let $f=1-x_h$. For a hinged plate,
+$(g-g_{\mathrm{TE}})/c=\alpha u+\phi\min(u,f)$ to first order.
+Take the angle derivatives at zero before reducing the height.
+The linear pressure integral is proportional to circulation in this
+limit. The ratio of the two integrals gives
+
+$$\lim_{h/c\to 0}\kappa =
+\frac{\int_0^1\min(u,f)\,du}{\tau(x_h)\int_0^1 u\,du}
+= \frac{1-x_h^2}{\tau(x_h)}.$$
+
+The computed factors approach this limit as $h/c$ decreases from
+0.25 to 0.05 and 0.005. A finite flap turn at this last height can
+put the trailing edge below the ground. The check uses a derivative
+on the undeflected line.
+
+**Limits of the published comparisons.**
+[M. I. Goldhammer, J. P. Crowder and D. N. Smyth (1975), NASA CR-137766, Figs. 1 to 4](https://ntrs.nasa.gov/citations/19760005984)
+show how a flap changes the effect of the image on a hinged plate.
+The image can induce downwash over the forward part of an aft-loaded
+plate. Their nonlinear calculation also moves the flap and includes
+the tangential velocity of the image.
+[V. Tremblay Dionne and T. Lee (2018), Fig. 6](https://doi.org/10.15406/fmrij.2018.02.00015)
+report a 90 % increase in pressure lift over the free-air value on
+NACA 0015 at 4 deg incidence, 5 deg flap down, $f=0.25$,
+$Re=161000$ and deflected trailing-edge clearance $0.025c$.
+The corresponding hinged line has $h/c=0.0990$ at the quarter chord
+and $\kappa=0.8313$. With the slope $a$ of a 128-panel strip,
+the thin reference gives a circulation lift increase of 137.7 %
+from $a(h)(\alpha+\kappa\tau\phi)/[a(\infty)(\alpha+\tau\phi)]-1$.
+The slope increases as the flap factor decreases. This comparison
+has different lift definitions and section thicknesses. The experiment
+does not give the four circulation zeros needed to measure $\kappa$.
+
 ## Residual and Newton iteration
 
 In the one-variable model the residual of strip $j$ is
