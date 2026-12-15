@@ -71,11 +71,11 @@ from ventorum.core.datatypes import Aircraft, FlightCondition, LiftingSurface, S
 from ventorum.core.errors import GroundStrikeError, InputError, ValidityError
 from ventorum.utils.jsonsafe import json_safe
 from ventorum.utils.parallel import estimate_panels, run_cases
-from ventorum.aero.system import make_ground_plane
 from ventorum.core.constants import MIN_CENTRE_SLOPE, RHO_SL
 from ventorum.ground_effect.solver import (
     MAX_BANK_DEG,
     _as_aircraft,
+    _probe_plane,
     _probe_reference,
     _refuse_panel3d,
     analyze_ground_effect,
@@ -915,10 +915,16 @@ def _cpu_batch(
         # solvers check): group the cases by their map. The symmetric map
         # has about half the unknowns. The groups keep the order of the cases.
         use_sym = getattr(sett, "use_symmetry", True)
+        surface = lattice
+        if ac.bodies:
+            from ventorum.bodies.coupling import surface_lattice
+
+            surface = surface_lattice(lattice)
+            use_sym = use_sym and lattice.geom_cache["body_model"].symmetric
         groups: dict[int, list[int]] = {}
         n_of_group: dict[int, int] = {}
         for idx, (_, p) in enumerate(prepared):
-            umap = _unknown_map(lattice, p["condition"], p["ground"], use_sym)
+            umap = _unknown_map(surface, p["condition"], p["ground"], use_sym)
             groups.setdefault(id(umap), []).append(idx)
             n_of_group[id(umap)] = umap.n
         all_results: list[Any] = [None] * len(prepared)
@@ -990,9 +996,12 @@ def _fixed_n_chord(
     for hv in heights:
         for av in alphas_deg:
             for pv in phis_deg:
-                gp = make_ground_plane(probe, float(hv), np.radians(av), 0.0, np.radians(pv),
-                                       ref_point=p_plane, height_ref=mode)
+                gp = _probe_plane(probe, float(hv), np.radians(av), 0.0, np.radians(pv), p_plane, mode)
                 gap = float(np.min(gp.height(pts)))
+                if aircraft.bodies:
+                    from ventorum.bodies.clearance import probe_gap
+
+                    gap = probe_gap(probe, gp, gap)
                 if 0.0 < gap < best_gap:
                     best_gap, best_gp = gap, gp
     if best_gp is None:

@@ -238,21 +238,32 @@ def check_body_support(aircraft: Aircraft, solver_type: str) -> None:
         raise ValidityError(f"The {solver_type} solver does not support slender bodies.")
 
 
-def check_body_clearance(body: SlenderBody, ground: GroundPlane | None) -> float | None:
-    """Return the minimum clearance [m]. Raise GroundStrikeError on contact."""
-    if ground is None:
-        return None
-    validate_body(body)
+def _clearance_sections(body):
+    """Return the centres and principal radii [m] that set the ground clearance."""
+    if body.profile == "spheroid":
+        return body.centers()[1:2], np.array([[body.length, body.width[1], body.height[1]]]) / 2
+    # Between stations the centre height is linear and the support
+    # radius is convex. The minimum clearance is at one of the ends.
+    return body.centers(), np.column_stack((np.zeros_like(body.x), body.width, body.height)) / 2
+
+
+def _body_gap(body, ground):
+    """Return the signed distance [m] of the lowest skin point from the plane."""
     _, axes = body._frame()
     nx, ny, nz = ground.normal @ axes
     heights = ground.height(body.centers())
     if body.profile == "spheroid":
         extent = np.hypot(body.length * nx, body.width[1] * np.hypot(ny, nz)) / 2
-        clearance = float(heights[1] - extent)
-    else:
-        # Between stations the centre height is linear and the support
-        # radius is convex. The minimum clearance is at one of the ends.
-        clearance = float(np.min(heights - np.hypot(body.width * ny, body.height * nz) / 2))
+        return float(heights[1] - extent)
+    return float(np.min(heights - np.hypot(body.width * ny, body.height * nz) / 2))
+
+
+def check_body_clearance(body: SlenderBody, ground: GroundPlane | None) -> float | None:
+    """Return the minimum clearance [m]. Raise GroundStrikeError on contact."""
+    if ground is None:
+        return None
+    validate_body(body)
+    clearance = _body_gap(body, ground)
     if clearance <= 0:
         raise GroundStrikeError(f"Body '{body.name}' touches or crosses the ground. Minimum clearance {clearance:g} m.")
     return clearance

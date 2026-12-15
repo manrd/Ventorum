@@ -1,0 +1,106 @@
+"""Combine the surface influence of the ground with the body onset at a clear tail."""
+
+from __future__ import annotations
+
+import warnings
+from copy import copy
+from dataclasses import replace
+
+import numpy as np
+
+from ventorum.bodies.geometry import check_body_clearance
+from ventorum.solvers import core
+
+
+def surface_lattice(lattice):
+    """Return a shallow copy for the influence of the lifting surfaces alone."""
+    cache = {key: value for key, value in lattice.geom_cache.items() if key != "body_model"}
+    return replace(lattice, geom_cache=cache)
+
+
+def case_lattice(lattice, ground):
+    """Keep the image plane local to a case, including in mixed batches."""
+    model = lattice.geom_cache["body_model"]
+    bound = replace(model, ground=ground)
+    cache = {**lattice.geom_cache, "body_model": bound}
+    if ground is None:
+        # Restore the free-air cache of bind_bodies. Constructing a VLM
+        # lattice again would select different Trefftz cores at joins.
+        free = copy(lattice)
+        free.geom_cache = cache
+        return free
+    return replace(lattice, geom_cache=cache)
+
+
+def _llt_tensor(lattice, condition, settings, ground, wd):
+    """Assemble the lifting-line tensor with the real and image vortices."""
+    symmetric = settings.use_symmetry and lattice.geom_cache["body_model"].symmetric
+    umap = core._unknown_map(surface_lattice(lattice), condition, ground, symmetric)
+    tensor = core.llt_velocity_tensors(lattice, umap, wd[None, :], [ground])[0]
+    return tensor, umap
+
+
+def ground_system(lattice, condition, settings, ground, wd, ref_point):
+    """Return the ground matrix, right-hand side and map with the local body onset.
+
+    The ground plane sets the surface influence and symmetry. The body
+    changes the onset only. Use the same equations as the core solvers.
+    """
+    model = lattice.geom_cache["body_model"]
+    if lattice.collocation == "vlm":
+        matrix, rhs, umap = core.assemble_vlm(surface_lattice(lattice), condition, ground,
+                                               settings.use_symmetry and model.symmetric, wd, ref_point)
+        if model.tail.any():
+            rhs = core._vlm_rhs(lattice, umap, condition, ref_point)
+        return matrix, rhs, umap
+    tensor, umap = _llt_tensor(lattice, condition, settings, ground, wd)
+    strips = core._llt_strip_data(lattice, umap)
+    influence = np.einsum("ijk,ik->ij", tensor, strips["normal"])
+    onset = core.llt_onset(lattice, umap, condition, ref_point)
+    matrix, rhs = core._linear_llt_matrix(lattice, condition, strips, influence, onset)
+    return matrix, rhs, umap
+
+
+def ground_matrix(lattice, condition, settings, ground, wd, ref_point):
+    """Return the ground matrix for the condition estimate after the body strike check."""
+    for body in lattice.geom_cache["body_model"].bodies:
+        check_body_clearance(body, ground)
+    if lattice.collocation == "llt":
+        from ventorum.solvers.linear import _section_lattice
+
+        lattice = _section_lattice(lattice, settings)
+    return ground_system(case_lattice(lattice, ground), condition, settings, ground, wd, ref_point)[0]
+
+
+def ground_circulation(solver, lattice, condition, settings, ground, wd, gamma0, ref_point):
+    """Solve the ground equations with the body wash at each exposed tail.
+
+    Use the surface solver unchanged if no tail receives wash. Otherwise
+    assemble the surface influence separately from the onset. The core
+    assembly accepts a body onset only without an explicit image system.
+    """
+    if not lattice.geom_cache["body_model"].tail.any():
+        return solver.solve_circulation(surface_lattice(lattice), condition, settings, ground, wd,
+                                        gamma0=gamma0, ref_point=ref_point)
+    if solver.name == "nonlinear":
+        # The supplied tensor already includes the image. The body model
+        # holds the plane for the onset. Keep the ground symmetry decision
+        # for every Newton start. Recompute the forces with the real plane.
+        tensor, umap = _llt_tensor(lattice, condition, settings, ground, wd)
+        local = settings.clone()
+        local.use_symmetry = umap.symmetric
+        gamma, alpha, info = solver.solve_circulation(
+            lattice, replace(condition, h=None), local, None, wd, gamma0=gamma0, Vt=tensor, ref_point=ref_point)
+        info.v_control = None
+        return gamma, alpha, info
+    if solver.name == "vlm" and lattice.has_tabulated:
+        warnings.warn("The VLM uses the linear part of the tabulated polars. Stall is not modelled.",
+                      RuntimeWarning, stacklevel=4)
+    matrix, rhs, umap = ground_system(lattice, condition, settings, ground, wd, ref_point)
+    estimate = None
+    if settings.report_condition:
+        g, estimate = core.lu_solve_with_condition(matrix, rhs)
+    else:
+        g = np.linalg.solve(matrix, rhs)
+    info = core.direct_solve_info(g, symmetric=umap.symmetric, condition_number=estimate)
+    return g[umap.panel_column], None, info
