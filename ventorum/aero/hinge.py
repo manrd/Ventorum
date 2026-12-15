@@ -6,7 +6,8 @@ Two models, the same as the two control modes of the lattice
 
 * Chordwise mode (vortex lattice with ``n_chord >= 2``): the hinge moment is
   the moment about the hinge line of the Kutta-Joukowski forces on the bound
-  vortices of the flap panels, ``F = rho * Gamma * (V_inf + v) x l``.
+  vortices of the flap panels, ``F = rho * Gamma * (U + v) x l``, with
+  the local onset ``U`` and the induced velocity ``v`` [m/s].
 * Section mode (lifting lines, vortex lattice with ``n_chord = 1``): each
   strip gets the thin-airfoil section hinge moment
   ``Ch = (Ch_alpha * alpha_fp + Ch_delta * delta) / beta``
@@ -27,7 +28,9 @@ References
 ----------
 * J. Katz and A. Plotkin, Low-Speed Aerodynamics, 2nd ed., Cambridge
   University Press, 2001: the Kutta-Joukowski force on the bound vortex of
-  a lattice panel.
+  a lattice panel and the source and doublet field of a slender body.
+* J. N. Newman, Marine Hydrodynamics, 40th anniversary ed., MIT Press,
+  2018, sections 4.14 and 4.15: the dipole strength of a body section.
 * H. Glauert, The Elements of Aerofoil and Airscrew Theory, Cambridge
   University Press, 1926, chapter VII: thin aerofoil theory.
 * H. Glauert, "Theoretical relationships for an aerofoil with hinged
@@ -186,6 +189,9 @@ def _bound_forces(result: SolverResult, panels: np.ndarray) -> tuple[np.ndarray,
     w_rot = rotation_velocity(cond, P, d.get("ref_point"))
     if w_rot is not None:
         U = U + w_rot   # body rates: the onset at each force point
+    model = lattice.geom_cache.get("body_model")
+    if model is not None and model.tail.any():
+        U = U + model.wash(P, lattice.panel_strip[panels], cond, d.get("ref_point"))
     l_vec = lattice.b[panels] - lattice.a[panels]
     F = float(cond.rho) * gamma[panels, None] * cross3(U + v, l_vec)
     return P, F
@@ -245,17 +251,17 @@ def hinge_moments(result: SolverResult) -> list[HingeMoment]:
     Notes
     -----
     Chordwise mode: the force on the bound vortex of each flap panel is
-    ``rho Gamma (U + v) x l``, with the onset ``U`` (the free stream, plus
-    the rotation about the moment reference point with body rates) and the
-    induced velocity ``v`` from a new
-    evaluation of the kernel at the force points (as the loads, with the
+    ``rho Gamma (U + v) x l``. The onset ``U`` [m/s] includes the free stream,
+    rotation about the moment reference point and body wash on the tails
+    selected by the solver. Evaluate the wash and the induced velocity
+    ``v`` [m/s] at the flap force points. The vortex kernel uses the
     ground images, the wake and, at Mach > 0, the Goethert mapping of the
-    case). The forces on the chordwise
-    legs are left out: the two legs of one horseshoe carry opposite
-    vorticity over the same chordwise interval, so their moments about the
-    hinge cancel except for the difference of the induced velocity at the
-    two legs. The hinge moment converges slowly with the number of
-    chordwise panels (the thin-airfoil load is logarithmic at the hinge).
+    case. Omit the forces on the chordwise legs. The two legs of one
+    horseshoe carry opposite vorticity over the same chordwise interval.
+    Their moments about the hinge cancel except for the difference of
+    the induced velocity at the two legs. The hinge moment converges slowly
+    with the number of chordwise panels. The thin-airfoil load is
+    logarithmic at the hinge.
 
     When a control limit cuts a strip, use the fraction of its width
     inside the control for both the moment and the area sums. This assumes
@@ -265,9 +271,9 @@ def hinge_moments(result: SolverResult) -> list[HingeMoment]:
 
     Section mode: ``alpha_fp = alpha_eff - alpha_L0 - tau delta`` per strip,
     with ``alpha_L0`` the zero-lift angle of the deflected strip section and
-    ``tau`` the flap effectiveness. With body rates, each strip uses its
-    local onset dynamic pressure ``0.5 rho |U_qc|^2`` at the quarter chord,
-    matching the section loads. In the linear range ``alpha_fp`` is
+    ``tau`` the flap effectiveness. With body rates or body wash, each strip
+    uses the local onset dynamic pressure ``0.5 rho |U_qc|^2`` [Pa] at the
+    quarter chord, as in the section loads. In the linear range ``alpha_fp`` is
     ``Cl beta / a0 - tau delta``. The Prandtl-Glauert pressure rule
     (H. Glauert, Proc. R. Soc. Lond. A 118, 1928) scales the section
     hinge moment by ``1 / beta`` at that angle. The camber of the base
@@ -324,9 +330,14 @@ def hinge_moments(result: SolverResult) -> list[HingeMoment]:
     if any(info["mode"] == "section" for info in infos):
         alpha_eff = np.asarray(d["loads"].alpha_eff, dtype=float)
         pg_beta = float(prandtl_glauert_beta([cond])[0])
-        if has_rates(cond):
+        model = lattice.geom_cache.get("body_model")
+        rated = has_rates(cond)
+        if rated or (model is not None and model.tail.any()):
             speed = strip_onset_speed(lattice, cond, d.get("ref_point"))
             q_strip = 0.5 * float(cond.rho) * speed * speed
+            if not rated:
+                # Keep the exact free-stream pressure on strips without wash.
+                q_strip[~model.tail] = q
 
     out: list[HingeMoment] = []
     for p_idx, (info, side, strips, weights) in enumerate(plan):
