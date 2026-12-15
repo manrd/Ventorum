@@ -3642,15 +3642,19 @@ def _evaluate_aerodynamic_trust_case(
         hc = float(h_over_c)
         if hc < 0.1:
             ground_pen = 0.45
-            warnings.append(
-                f"Extreme ground proximity (h_min/c={hc:.3f} < 0.1): thin-wing theory without thickness "
-                "or viscous effects; real thick sections can lose lift here."
-            )
+            proximity = f"Extreme ground proximity (h_min/c_max={hc:.3f} < 0.1)."
         elif hc < 0.3:
             ground_pen = 0.20
-            warnings.append(
-                f"Strong ground effect (h_min/c={hc:.3f} < 0.3): thickness and viscous effects are not modelled."
-            )
+            proximity = f"Strong ground effect (h_min/c_max={hc:.3f} < 0.3)."
+        if ground_pen:
+            if solver in ("panel3d", "3dp"):
+                limit = ("The 3D panel method includes section thickness. It does not model viscous flow "
+                         "in the gap. Check the loads with a finer mesh near the ground.")
+            else:
+                limit = "The ground model uses thin-wing theory without thickness or viscous effects in the gap."
+            if hc < 0.1:
+                limit += " Real thick sections can lose lift here."
+            warnings.append(f"{proximity} {limit}")
         if (hc < 0.3 and solver in ("vlm", "panel3d", "3dp") and 0.0 < AR <= _GROUND_PITCH_MAX_AR
                 and condition is not None and np.degrees(condition.alpha) > LOW_AR_SIDE_EDGE_ALPHA_DEG):
             warnings.append(
@@ -3661,7 +3665,7 @@ def _evaluate_aerodynamic_trust_case(
         if not is_llt and n_chord is not None and n_chord > 0 and (max_chord_over_c / n_chord) > hc:
             warnings.append(
                 f"Chordwise panels ({n_chord} on the largest chord) are longer "
-                f"than the ground gap (h_min/c={hc:.3f})."
+                f"than the ground gap (h_min/c_max={hc:.3f})."
             )
             recommendations.append("Increase n_chord so that c/n_chord < h_min.")
     penalties["ground_proximity"] = ground_pen

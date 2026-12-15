@@ -319,8 +319,8 @@ Gaps. An angle that does not converge is dropped from the polar, and the PCHIP i
 - Angles of attack within the attached and mildly separated pre-stall regime.
 - Mach number below 0.3.
 - Use chord Reynolds numbers from $10^5$ to $10^7$ as a guide for convergence. Check each angle. Below $10^5$ the solver warns and keeps the result. The table below gives the measured coverage.
-- A trip at or near the leading edge can give a low momentum-thickness Reynolds number at transition. See [](panel2d_viscous.md) for the failure reason.
-- After stall or at large flap deflections, the solver can converge with large boundary-layer shape factors. Check the separation flags and the shape factors before you use the loads. There is no automatic upper-limit check on the shape factors.
+- A trip near the leading edge can move to the first available position or give a low momentum-thickness Reynolds number. Check `trip_diagnostics` on both sides.
+- Numerical convergence alone cannot establish the accuracy of the loads. Check `load_suitability` for recovery after separation, reversal at the trailing edge, displacement thickness and sensitivity to the start or mesh. See [](panel2d_viscous.md). The solver sets no upper limit on the shape factor.
 - Any ground height where the geometry stays above the ground; there is no height limit. A wake line that reaches the ground stops the case with a reason.
 - Strongly flapped sections (10 deg or more) can have more than one converged solution: in a study of 72 angles one angle had a second solution with $|\Delta C_l|$ 2.6e-3, found only by a warm start from the higher angle. The start path decides which one the solver returns; there is no warning. See [](panel2d_viscous.md), "Multi-element and flaps". The lift difference was measured on 2026-11-11.
 - Also without flaps, two start paths can end at two close converged solutions ($|\Delta C_l|$ up to 1.4e-5 in ground effect, measured on 2026-11-11). A change of the start strategy can move a converged result by this amount. See [](panel2d_viscous.md), "Multi-element and flaps".
@@ -388,5 +388,5 @@ The methods in this chapter are also verified by tests in the repository test su
 - M. J. Lighthill, "On Displacement Thickness", *Journal of Fluid Mechanics*, Vol. 4, No. 4, 1958, pp. 383-392.
 - M. S. Selig, J. J. Guglielmo, A. P. Broeren and P. Giguere, *Summary of Low-Speed Airfoil Data*, Vol. 1, SoarTech Publications, Virginia Beach, VA, 1995.
 - H. B. Squire and A. D. Young, "The Calculation of the Profile Drag of Aerofoils", Aeronautical Research Committee Reports and Memoranda, R&M 1838, 1938.
-- T. J. Swafford, "Analytical Approximation of Two-Dimensional Separated Turbulent Boundary-Layer Velocity Profiles", *AIAA Journal*, Vol. 21, No. 6, 1983, pp. 923-926.
+- T. W. Swafford, [Analytical Approximation of Two-Dimensional Separated Turbulent Boundary-Layer Velocity Profiles](https://doi.org/10.2514/3.8177), *AIAA Journal*, Vol. 21, No. 6, 1983, pp. 923-926.
 - C. Wieselsberger, "Wing Resistance Near the Ground", NACA TM-77, 1922; translated from *Zeitschrift fuer Flugtechnik und Motorluftschiffahrt*, Vol. 12, No. 10, 1921.

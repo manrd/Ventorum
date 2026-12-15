@@ -480,6 +480,18 @@ class ViscousResult:
         on a mesh with the last panel of one side bisected (see the
         theory manual). The reason of the angle names the side and the
         panel count. Check the loads of these angles on a finer mesh.
+    trip_diagnostics : dict or list of dict
+        For each side (upper, lower), requested and achieved x/c, side_min,
+        last_station and raw_fraction [-]. The status is free, forced,
+        displaced, earlier_natural, unused or failed. The achieved position
+        and fraction are NaN without transition or on failure.
+    load_suitability : dict or list of dict
+        Evidence for load checks on the solve mesh. An empty dict means
+        failure. See reason. Each side gives recovery, open tail extent,
+        displacement thickness over chord and local Re_theta [-]. The row
+        also gives wake Re_theta [-], the warm start angle [deg] and the
+        available history, station and mesh comparisons of Cl, Cd, Cm [-].
+        An empty comparison means that no difference is available.
     """
 
     alpha: float | np.ndarray
@@ -511,6 +523,8 @@ class ViscousResult:
     transition_H_drop: tuple | list = (float("nan"), float("nan"))
     transition_ue_change: tuple | list = (float("nan"), float("nan"))
     edge_retry: bool | np.ndarray = False
+    trip_diagnostics: dict | list = field(default_factory=dict)
+    load_suitability: dict | list = field(default_factory=dict)
 
     @property
     def reached_deflection(self):
@@ -1154,6 +1168,8 @@ def solve_viscous(
         transition_H_drop=[r["transition_H_drop"] for r in rows],
         transition_ue_change=[r["transition_ue_change"] for r in rows],
         edge_retry=np.array([r["edge_retry"] for r in rows], dtype=bool),
+        trip_diagnostics=[r["trip_diagnostics"] for r in rows],
+        load_suitability=[r["load_suitability"] for r in rows],
     )
 
 
@@ -1467,7 +1483,8 @@ def sweep_order(alphas):
 _FIELDS = ("alpha", "Cl", "Cd", "Cd_friction", "Cd_pressure", "Cm", "transition_positions", "separation_flags",
            "Cp", "H", "theta", "Cf", "iterations", "residual", "converged", "coordinates", "reason",
            "Cl_pressure", "delta_star", "ue", "wake", "newton_iterations", "linear_solves", "newton_solves",
-           "Cl_circulation", "transition_H_drop", "transition_ue_change", "edge_retry")
+           "Cl_circulation", "transition_H_drop", "transition_ue_change", "edge_retry",
+           "trip_diagnostics", "load_suitability")
 
 
 def _warm_path(body, alpha, re, prev, tol, max_iter, kw, depth, bk=None, first=None, ctl=None, mid_step=False,
@@ -1576,7 +1593,7 @@ def finish_angle(body, alpha, re, prev, tol, max_iter, kw, bk=None, first=None, 
             ctl.targets[first[0].wake_weights] = first[0]
     contact = ground_contact(body, alpha, kw)
     if contact is not None:
-        row = _failed_row(alpha, body, contact)
+        row = _failed_row(alpha, body, contact, xtr=kw.get("xtr"))
         row.update(ctl.counters())
         return row, None
     notes = []
@@ -1612,12 +1629,13 @@ def finish_angle(body, alpha, re, prev, tol, max_iter, kw, bk=None, first=None, 
         else:
             ctl.note(f"singular: a linear system of the angle setup is singular ({exc})")
         if ctl.best is None:
-            row = _failed_row(alpha, body, "; ".join(ctl.notes + ctl.retry_notes) + " before a solve at this angle")
+            reason = "; ".join(ctl.notes + ctl.retry_notes) + " before a solve at this angle"
+            row = _failed_row(alpha, body, reason, xtr=kw.get("xtr"))
             row.update(ctl.counters())
             return row, None
         setup, res = ctl.best
     except cp.WakeGroundError as exc:
-        row = _failed_row(alpha, body, str(exc))
+        row = _failed_row(alpha, body, str(exc), xtr=kw.get("xtr"))
         row.update(ctl.counters())
         return row, None
     row = row_from_result(setup, res, alpha)
@@ -1627,6 +1645,8 @@ def finish_angle(body, alpha, re, prev, tol, max_iter, kw, bk=None, first=None, 
         warm_from = None if note.startswith(RESTART_NOTE + ": the first") else warm_from
     row.update(ctl.counters())
     row["_warm_from"] = warm_from
+    if warm_from is not None and row["converged"]:
+        row["load_suitability"]["warm_from_deg"] = warm_from
     row["_reused_iterations"] = ctl.reused_iterations
     retry_notes = [n for n in ctl.retry_notes if res.reason not in n or not res._first_stop]
     if retry_notes:
@@ -1769,6 +1789,14 @@ def _weight_continuation(body, alpha, re, prev, tol, max_iter, kw, bk, ctl, cach
     return (*failed, False)
 
 
+def _restart_difference(first, restart):
+    """Record the change of loads [-] between two converged starts at one angle."""
+    difference = {"d" + k: restart[k] - first[k] for k in ("Cl", "Cd", "Cm")}
+    # Either solution can be the one that the solver keeps.
+    first["load_suitability"]["history"] = difference
+    restart["load_suitability"]["history"] = difference
+
+
 def _qs_restart(setup, res, row, alpha, tol, max_iter, bk, ctl):
     """Solve a flagged angle again from the quasi-simultaneous first estimate; return (setup, res, row, note).
 
@@ -1784,6 +1812,7 @@ def _qs_restart(setup, res, row, alpha, tol, max_iter, bk, ctl):
         new = None
     if new is not None and new.converged:
         new_row = row_from_result(setup, new, alpha)
+        _restart_difference(row, new_row)
         if wake_sawtooth_note(new_row) is None:
             note = (f"{RESTART_NOTE}: the first converged solution was flagged (sawtooth index {idx:.2f}, "
                     f"Cl {row['Cl']:.4g}); the solve from the quasi-simultaneous first estimate replaced it")
@@ -1845,6 +1874,9 @@ def restart_false_branches(rows, states, body, re, tol, max_iter, kw, bk=None, r
     up, down = sweep_order(angles)
     for a in up + down:
         row = rows[a]
+        if not row["converged"] and "xtr" in kw:
+            # A failed setup has no Newton result. Keep its input in batch rows too.
+            row["trip_diagnostics"] = _failed_trips(kw["xtr"])
         if wake_sawtooth_note(row) is None:
             continue
         # The start is the nearest angle on the side of 0 deg: lower for a >= 0, higher for a < 0.
@@ -1863,6 +1895,7 @@ def restart_false_branches(rows, states, body, re, tol, max_iter, kw, bk=None, r
         new_row = None
         if res is not None and res.converged:
             new_row = row_from_result(setup, res, a)
+            _restart_difference(row, new_row)
             if wake_sawtooth_note(new_row) is not None:
                 new_row = None
         if new_row is None:
@@ -1874,6 +1907,7 @@ def restart_false_branches(rows, states, body, re, tol, max_iter, kw, bk=None, r
         for k, v in work.items():
             new_row[k] = row[k] + v
         new_row["_warm_from"] = b
+        new_row["load_suitability"]["warm_from_deg"] = b
         new_row["reason"] += (f"; {RESTART_NOTE}: the first converged solution was flagged (sawtooth index "
                               f"{idx:.2f}, Cl {row['Cl']:.4g}); the warm start from {b:g} deg replaced it")
         if "details" in row:
@@ -2309,6 +2343,7 @@ def _internal_mesh_check(out, surface, n_nodes, sweep):
                     f"of the internal mesh is unknown. {advice}")
         row["details"] = {"internal_mesh": info}
         if row["converged"]:
+            row["load_suitability"]["mesh"] = info.copy()
             add_note([row], note)
 
 
@@ -2328,6 +2363,69 @@ def _trip_failure_reason(setup, res, reason: str) -> str:
     return f'{trip}. The solver reported "{reason}"' if trip else reason
 
 
+def _failed_trips(xtr):
+    """Keep the input x/c [-] without a position from the last iterate."""
+    return {name: dict(requested=float(x), achieved=np.nan, side_min=np.nan, last_station=np.nan,
+                       raw_fraction=np.nan, status="failed") for name, x in zip(("upper", "lower"), xtr)}
+
+
+def _side_diagnostics(setup, res, out, side, nodes):
+    """Report trip placement and load checks in flow order on the final surface.
+
+    Use the station equations of M. Drela and M. B. Giles (1987). As in
+    the transition residual, interpolate theta [m] and edge speed ratio
+    [-] separately at onset. Only the turbulent stations use closure C4.
+    All output quantities are dimensionless.
+    """
+    last = res.state.itr[side]
+    x = setup.sys.x_over_c[nodes]
+    minimum = float(x.min())
+    xf = float(setup.xtr[side])
+    w = out["transition_fraction"][side]
+    jf, wf = vii._forced_interval(setup, side, nodes)
+    if xf >= 1.:
+        status = "free"
+    elif jf is None:
+        status = "unused"
+    elif last < jf or (last == jf and w < wf):
+        status = "earlier_natural"
+    else:
+        status = "displaced" if xf < minimum else "forced"
+    trip = dict(requested=xf, achieved=out["xtr"][side] if np.isfinite(w) else np.nan,
+                side_min=minimum, last_station=float(x[-1]), raw_fraction=w, status=status)
+
+    # A positive Cf after reversal indicates recovery. Another reversal
+    # can extend to the trailing edge. Do not infer recovery from H alone.
+    cf = out["Cf"][nodes]
+    reverse = np.flatnonzero(cf < 0.)
+    positive = np.flatnonzero(cf > 0.)
+    recovered = bool(reverse.size and positive.size and reverse[0] < positive[-1])
+    tail = reverse[reverse > positive[-1]] if positive.size else reverse
+    start, length = np.nan, 0.
+    if tail.size:
+        start = float(x[tail[0]])
+        s = setup.sys.s
+        length = float(abs(s[nodes[-1]] - s[nodes[tail[0]]]) / setup.sys.chord_ref)
+
+    theta = out["theta"][nodes]
+    ue = res.ue[nodes]
+    rt = ue * theta * setup.re_l
+    turbulent = np.arange(len(nodes)) > last
+    onset = rt_min = np.nan
+    if last + 1 < len(nodes):
+        wc = min(max(w, 0.), 1.)
+        th = theta[last] + wc * (theta[last + 1] - theta[last])
+        u = ue[last] + wc * (ue[last + 1] - ue[last])
+        onset = float(u * th * setup.re_l)
+        rt_min = float(rt[turbulent].min())
+    delta = out["delta_star"][nodes] / setup.sys.chord_ref
+    loads = dict(closed_recovery=recovered, open_tail=bool(tail.size), tail_start=start, tail_length_over_c=length,
+                 x_over_c=x, delta_star_over_c=delta, max_delta_star_over_c=float(delta.max()),
+                 te_delta_star_over_c=float(delta[-1]), Re_theta=rt, turbulent=turbulent,
+                 onset_Re_theta=onset, min_turbulent_Re_theta=rt_min)
+    return trip, loads
+
+
 def row_from_result(setup, res, alpha) -> dict:
     """Return the output row of a Newton result.
 
@@ -2339,11 +2437,17 @@ def row_from_result(setup, res, alpha) -> dict:
     """
     if not res.converged:
         reason = _trip_failure_reason(setup, res, res.reason)
-        row = _failed_row(alpha, setup.sys.nodes, reason, wake_x=setup.sys.wake_nodes)
+        row = _failed_row(alpha, setup.sys.nodes, reason, wake_x=setup.sys.wake_nodes, xtr=getattr(setup, "xtr", None))
         row.update(iterations=int(res.iterations), residual=float(res.residual))
         _add_trip_notes(setup, row)
         return row
     o = vii.case_outputs(setup, res.state, res.ue)
+    trips = {}
+    loads = dict(wake_Re_theta=o["wake_ue"] * o["wake_theta"] * setup.re_l, warm_from_deg=np.nan,
+                 history={}, mesh={}, station_gap=res._station_gap.copy())
+    for side, nodes in enumerate(vii._sides(setup, res.state)):
+        name = ("upper", "lower")[side]
+        trips[name], loads[name] = _side_diagnostics(setup, res, o, side, nodes)
     row = {
         "alpha": float(alpha),
         "Cl": o["Cl"],
@@ -2353,6 +2457,8 @@ def row_from_result(setup, res, alpha) -> dict:
         "Cd_pressure": o["Cd_pressure"],
         "Cm": o["Cm"],
         "transition_positions": o["xtr"],
+        "trip_diagnostics": trips,
+        "load_suitability": loads,
         "separation_flags": o["separated"],
         "Cp": o["Cp"],
         "H": o["H"],
@@ -2385,11 +2491,12 @@ def _add_trip_notes(setup, row):
             add_note([row], note)
 
 
-def _failed_row(alpha, body, reason, wake_x=None) -> dict:
+def _failed_row(alpha, body, reason, wake_x=None, xtr=None) -> dict:
     """Return the output row of a failed angle: NaN loads and distributions.
 
     ``wake_x`` holds the wake line [m] when the case was set up; the wake
     distributions are then NaN arrays, else the wake dict is empty.
+    ``xtr`` gives the requested upper and lower trip positions x/c [-] when known.
     """
     nan = float("nan")
     coords = body.coords if hasattr(body, "coords") else body
@@ -2408,6 +2515,7 @@ def _failed_row(alpha, body, reason, wake_x=None) -> dict:
         "coordinates": coords, "reason": reason, "Cl_pressure": nan, "delta_star": arr(), "ue": arr(), "wake": wake,
         "newton_iterations": 0, "linear_solves": 0, "newton_solves": 0,
         "transition_H_drop": (nan, nan), "transition_ue_change": (nan, nan), "edge_retry": False,
+        "trip_diagnostics": _failed_trips((nan, nan) if xtr is None else xtr), "load_suitability": {},
     }
 
 
@@ -2823,5 +2931,7 @@ def solve_viscous_flapped(
         transition_H_drop=[r["transition_H_drop"] for r in rows],
         transition_ue_change=[r["transition_ue_change"] for r in rows],
         edge_retry=np.array([r["edge_retry"] for r in rows], dtype=bool),
+        trip_diagnostics=[r["trip_diagnostics"] for r in rows],
+        load_suitability=[r["load_suitability"] for r in rows],
         details=[r.get("details", {}) for r in rows],
     )

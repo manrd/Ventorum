@@ -107,8 +107,10 @@ def test_two_admissible_sets_have_one_choice_and_a_measured_gap():
             result = vs._solve_one(setup, root.state.copy(), 1e-10, 50, 1.0)
             assert result.converged and result.state.drop == 61
             assert "both sets pass" in result.reason
+            loads = vs.row_from_result(setup, result, 2.004)["load_suitability"]
             for name in ("Cl", "Cd", "Cm"):
                 gap = abs(outputs[0][name] - outputs[1][name])
+                assert loads["station_gap"][name] == pytest.approx(gap, rel=1e-5, abs=1e-14)
                 measured = float(result.reason.split(f"|d{name}| = ")[1].split(",")[0].split(")")[0])
                 assert measured == pytest.approx(gap, rel=1e-5, abs=1e-14)
             np.testing.assert_allclose(result.ue, roots[1].ue, rtol=0.0, atol=1e-10)

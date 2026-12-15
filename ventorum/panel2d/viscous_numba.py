@@ -409,7 +409,11 @@ def _h0(Rt):
 
 @njit(cache=True)
 def separation_shape_factor(Rt):
-    """Return the turbulent shape factor H0 at the minimum of H* (C4)."""
+    """Return the turbulent branch point H0 of H* (C4).
+
+    H0 is a strict minimum only for Rt > (1.6 / 0.165)**2.
+    See :func:`ventorum.ibl2d.closure.separation_shape_factor`.
+    """
     return _h0(Rt)[0]
 
 
