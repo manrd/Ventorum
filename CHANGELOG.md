@@ -246,6 +246,7 @@ a minor version can change a public interface.
 
 ### Changed
 
+- Refuse nonzero `LiftingSurface.node_displacements` (including small trailing-edge displacements) with a clear `InputError` across 3D panel entry points and agent tools, while keeping all-zero displacements bit-identical to `None` across solvers and automatic mesh fitting.
 - The post-stall restart of the lifting-line alpha correction breaks ties in a fixed order and uses a small round-off margin for its acceptance decisions, so other platforms or libraries do not flip which restart root it accepts. Results on the reference machine do not change.
 - The VLM Trefftz operator uses one core radius per physical wake node, set by the shortest adjacent strip, so opposite trailing vortices of equal circulation cancel on unequal strips. Induced drag and span efficiency change on cosine spacing (the cosine span efficiency no longer drifts with refinement); meshes whose strips all have equal width keep their results. Eleven verification rows change by 1e-5 to 1e-4.
 - The viscous alpha correction of the lifting line now restarts a failed post-stall solve. It tries trajectory-line start values first, then the stalled-section tags of Wu, Gopalarathnam and Kim, and accepts only roots without saw-tooth circulation or isolated strip spikes. A short continuation from the neighbouring angle reports branch changes. Roots that converged before do not change.
