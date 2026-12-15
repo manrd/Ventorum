@@ -212,10 +212,24 @@ operating envelope. V2 checks the untwisted geometry, including taper
 and explicit section offsets. A short segment at a rounded tip can
 exceed the threshold even if the main wing is straight. The threshold
 comes from a convergence screen on two meshes at 2 deg incidence only.
-It does not establish accuracy or convergence inside the range. Later
-checks lost convergence inside it: on the straight AR 8 wing at 8 deg
-(6 x 64 mesh), and at 20 deg sweep and 4 deg on the 8 x 64 mesh.
+It does not establish accuracy or convergence inside the range.
 Expect more failures at higher incidence, higher sweep and finer meshes.
+
+If a swept strip fails to start, V2 can use a section normal to the
+quarter-chord line for an initial estimate. Near a root or tip, V2
+can also move in steps from a neighbouring strip's edge velocities
+and source response to those of the failed strip. Each strip must
+still converge in the full wing field at the requested incidence.
+Check the notes for the strip index and the failure reason. A Newton
+stagnation message means that the residual stopped decreasing. A
+message about a non-unique stagnation point refers to the number of
+flow reversals along the section.
+
+On the AR 8 wing with 20 deg of aft sweep, V2 converged at 2 and 4 deg
+incidence on the 6 x 48 and 8 x 64 meshes. At 8 deg incidence, it
+failed on both meshes. These checks used a closed NACA 0012 section
+and free transition. The mesh counts give the number of strips per
+semi-span and the number of chordwise panels per side.
 
 The viscous wake sheet follows body `+x` for one local chord. Its
 direction stays fixed at incidence. The cut ends the calculation of

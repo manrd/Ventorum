@@ -311,9 +311,60 @@ factor when the correction does not change. The input `relaxation`
 sets the initial factor and its upper bound. The lower bound is the
 smaller of that input and the free-flight solver's lower limit of 0.05.
 If a source update prevents a strip solve, halve the update down to
-this limit and retry from the last complete state. After a failed
-cold start, a nearby section can supply a starting state. Each strip
-must still solve its own equations.
+this limit and retry from the last complete state.
+
+### Start a swept strip
+
+After a failed cold start, a nearby section with the same number of
+stations can supply a starting state. For a swept strip, select the
+nearest converged strip on the same side of the same surface. If the
+transfer fails or no such strip exists, try an infinite swept wing.
+Use the independence principle of Jones (1947) and Cooke (1969,
+appendix 3) for this **initial estimate only**.
+
+Let $\mathbf a$ be the unit vector along the local quarter chord,
+$\mathbf n$ the section normal and $\mathbf t$ the chord direction.
+The unit chord direction in the normal plane is
+$\mathbf p=\mathbf a\times\mathbf n$. The component
+$V_\parallel=\mathbf V_\infty\cdot\mathbf a$ [m/s] is constant on
+the infinite wing. The two-dimensional panel solve uses only the
+remaining components $u=\mathbf V_\infty\cdot\mathbf p$ and
+$w=\mathbf V_\infty\cdot\mathbf n$ [m/s]. For $u>0$, set
+
+```{math}
+c_\perp=c\,\mathbf t\cdot\mathbf p,\qquad
+\alpha_\perp=\operatorname{atan2}(w,u),\qquad
+Re_\perp=\frac{\rho c_\perp\sqrt{u^2+w^2}}{\mu}.
+```
+
+Scale the section abscissae by $c_\perp/c$ and retain the ordinates.
+For a flat wing at zero incidence and sideslip, the chord and speed
+each have the factor $\cos\Lambda$ for sweep $\Lambda$. Keep the
+specified transition inputs. If the normal solve fails, try once
+at half the aircraft incidence. Transfer thicknesses and the
+transition state to the original strip. Recompute the volume defect
+and the stagnation position in its own field.
+
+Near a root or tip, a single transfer can cross a large change in
+edge velocity. Coenen, Veldman and Patrianakos (2000) use a zero
+spanwise gradient at the symmetry plane and at an outflow tip.
+Here the neighbouring state supplies this estimate only at the start.
+If the direct and normal starts fail, continue from the neighbour
+to the target strip. In the quasi-simultaneous law of Veldman
+(2009, eq. 13), write the local relation as $g=b+Kq$ for the
+edge speed ratios and the strip sources. In each intermediate solve,
+linearly interpolate both $b$ and $K$ for the skin and wake. Keep
+the target geometry, Reynolds number, trips and amplification limit.
+Use equal steps up to the Ventorum-2D subdivision limit. This
+continuation is a numerical choice in Ventorum.
+
+Require a single signed crossing, a converged layer and a valid wake
+join along the path. Only the unmodified target equations can supply
+the strip sources. Check the full wing residual as above. The
+independence principle does not justify a turbulent drag correction
+or a crossflow transition prediction on a finite wing.
+
+### Wing loads
 
 Integrate the final pressure over the whole body, including tip caps,
 for lift and moments. Use the final doublet jumps for Trefftz drag.
@@ -450,8 +501,9 @@ This estimate provides conceptual design drag levels and cross-checks profile-dr
   This is a refusal threshold, not an operating envelope. A two-mesh
   convergence screen on a swept rectangular wing at 2 deg incidence
   only set it. It does not bound the errors on a finite wing.
-  Convergence can fail inside it. Later checks lost convergence on the
-  straight wing at 8 deg and at 20 deg sweep and 4 deg on the finer mesh.
+  Convergence can fail inside it. In particular, laminar separation
+  and large changes in the edge velocity near an end can prevent
+  convergence even with a unique stagnation point.
   A station with negative skin friction triggers one `strip_separation`
   penalty on the wing. It uses the magnitude of the viscous branch
   penalty, without asserting stall or multiple solutions. A stricter
@@ -478,10 +530,16 @@ The methods in this chapter are verified by tests in the test suite:
   checks the two-dimensional lift decrement, trip positions, drag
   accounting, chord and span refinement, the filter error, panel
   source balance, the Aitken step, sweep and failure handling.
+  `tests/test_strip_ibl_swept.py` checks the normal section, the transfer
+  at the tip, the swept root on two grids and the rejection of failed starts.
 - Parasite drag relations and form factors: `tests/test_parasite_drag.py`.
 
 ## References
 
+- R. T. Jones, [Effects of Sweepback on Boundary Layer and Separation](https://ntrs.nasa.gov/citations/19930080788), NACA TN 1402, 1947.
+- J. C. Cooke, [The Drag of Infinite Swept Wings with an Addendum](https://reports.aerade.cranfield.ac.uk/handle/1826.2/1053), ARC CP 1040, 1969, section 1 and appendix 3.
+- E. G. M. Coenen, A. E. P. Veldman and G. Patrianakos, [Quasi-Simultaneous Viscous-Inviscid Interaction for Three-Dimensional Turbulent Wing Flow](https://www.math.rug.nl/~veldman/preprints/ICAS-CPV.pdf), ICAS 2000, paper 731.
+- A. E. P. Veldman, [A simple interaction law for viscous–inviscid interaction](https://doi.org/10.1007/s10665-009-9320-0), *Journal of Engineering Mathematics* 65, 2009, pp. 367-383.
 - M. Drela and M. B. Giles, [Viscous-Inviscid Analysis of Transonic and Low Reynolds Number Airfoils](https://doi.org/10.2514/3.9789), *AIAA Journal* 25, 1987, pp. 1347-1355.
 - M. Drela, [XFOIL, an Analysis and Design System for Low Reynolds Number Airfoils](https://doi.org/10.1007/978-3-642-84010-4_1), *Lecture Notes in Engineering* 54, 1989, pp. 1-12.
 - S. O. Kjelgaard and J. L. Thomas, [Comparison of Three-Dimensional Panel Methods with Strip Boundary-Layer Simulations to Experiment](https://ntrs.nasa.gov/citations/19790022971), NASA TM-80088, 1979.
