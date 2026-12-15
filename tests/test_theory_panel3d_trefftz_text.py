@@ -6,6 +6,19 @@ from pathlib import Path
 DOCS = Path(__file__).resolve().parents[1] / "docs" / "theory"
 
 
+def test_relaxed_wake_ring_sources_and_exit_limits():
+    """Identify the ring equations and the limit on the exit drag estimate."""
+    from ventorum.panel3d import relaxation
+
+    text = (DOCS / "panel3d.md").read_text(encoding="utf-8").split("### Experimental relaxed wake")[1]
+    text = " ".join(text.split("### Morino Kutta Condition")[0].split())
+    for source in (text, relaxation.__doc__):
+        assert "Katz" in source and "Plotkin" in source
+        assert "10.4.3" in source and "10.4.6" in source
+    assert "experimental sensitivity tool" in text
+    assert "too sensitive for design ranking" in text
+
+
 def test_panel3d_trefftz_text_does_not_claim_second_order():
     text = (DOCS / "panel3d.md").read_text(encoding="utf-8")
     assert "from second order to first order" not in text

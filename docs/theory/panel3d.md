@@ -111,6 +111,15 @@ Ventorum uses a midpoint velocity for each interval and updates all
 lines together. The trailing edge stays fixed. Adjacent strips share
 one path at a common node.
 
+Use an incompressible condition with `mach=None` or `mach=0`. In
+ground effect the plane is fixed in the body frame. The free stream
+must be tangent to it. Any angular velocity must be parallel to its
+normal. These conditions make the normal onset velocity zero at
+every point on the plane. The images cancel only the normal velocity
+from the body and wake. The solver checks both conditions for an
+explicit plane and for a plane set by height. It refuses an incompatible
+onset before it solves the initial sheet.
+
 Let $d$ be the unit direction of the initial wake. The axial interval
 is $s=L/n_{\rm wake}$ in m. The solver splits each quadrilateral along
 the diagonal from corner zero to corner two. This keeps the edges of
@@ -124,10 +133,13 @@ At each streamwise edge midpoint the velocity $V_i$ in m/s is the
 sum of onset, body source, body doublet and wake doublet velocities.
 In ground effect each source and doublet also has a reflected panel.
 The solver reflects the current sheet and reverses its corner order.
-It retains equal strengths. For the doublet velocity it uses the vortex
-ring of J. Katz and A. Plotkin, *Low-Speed Aerodynamics* (2001),
-chapters 9 and 12. The finite part excludes the singular segment at
-the midpoint. The other segments of that line still induce velocity.
+It retains equal strengths. J. Katz and A. Plotkin,
+[*Low-Speed Aerodynamics*](https://doi.org/10.1017/CBO9780511810329)
+(2001), derive the equivalent vortex ring of a constant doublet panel
+in section 10.4.3 and give the ring sum in section 10.4.6.
+The midpoint and the finite part on an edge are numerical choices
+in Ventorum. The finite part excludes the singular segment at the
+midpoint. The other segments of that line still induce velocity.
 The two rings on an internal diagonal cancel there. This treatment
 adds no viscous core. Close passes can give large velocities.
 
@@ -156,11 +168,19 @@ The solver then raises the corresponding exception.
 
 The Trefftz calculation uses the displaced strip ends at the last row
 and the initial plane normal $d$. Connectivity sets the circulation
-sign even when a tip rolls past vertical. This exit estimate assumes
-parallel downstream filaments. It can depend strongly on wake length
-and row spacing. Treat it as a diagnostic. The pressure integral uses
+sign even when a tip rolls past vertical. The signed `state.exit_trace`
+has no faces. If the sign requires an exchange of endpoints, the
+control fraction changes from $f$ to $1-f$ to keep the same point.
+Use `state.wake` only for plotting. The rigid rule infers orientation
+from the first face and the exit tangent. It can reverse a rolled strip.
+
+The relaxed wake is an experimental sensitivity tool. The size and
+sometimes the sign of a load change depend on where the sheet ends.
+The exit estimate assumes parallel downstream filaments. The exit
+drag is too sensitive for design ranking. The pressure integral uses
 the real body panels. Compare both estimates under independent mesh
-and wake refinement.
+and wake refinement. A closed wake iteration does not establish an
+accuracy gain.
 
 ### Morino Kutta Condition
 

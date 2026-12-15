@@ -2,10 +2,10 @@
 
 B. Maskew, Program VSAERO Theory Document, NASA CR-4023 (1987), section
 3.5, aligns wake edges with the local velocity and updates the potential
-system. Here a midpoint gives the velocity over each interval. J. Katz
-and A. Plotkin, Low-Speed Aerodynamics (2001), chapters 9 and 12, give
-the equivalent vortex ring of a doublet panel. Use its finite part on a
-wake edge. Retain the contributions of the rest of the same wake line.
+system. J. Katz and A. Plotkin, Low-Speed Aerodynamics (2001), give the
+equivalent vortex ring of a doublet panel in section 10.4.3 and the ring
+sum in section 10.4.6. The midpoint and the finite part on a wake edge
+are numerical choices here. Only the coincident segment is excluded.
 
 Each solve uses the jump of L. Morino and C. C. Kuo (1974), or the
 pressure iteration of S. A. Kinnas and C. Y. Hsin (1992) with the edge
@@ -14,17 +14,20 @@ potential of N. Bose (1994), as in the rigid solver.
 
 from __future__ import annotations
 
+import re
 import warnings
 from copy import deepcopy
 from dataclasses import dataclass, replace
 
 import numpy as np
 
+from ventorum.aero.system import freestream_direction, rotation_vector
 from ventorum.core.errors import GroundStrikeError, ValidityError
 from ventorum.panel3d.images import check_ground_clearance, mirror_panels_y, reflect_panels_plane
 from ventorum.panel3d.kernels import doublet_velocity, source_velocity
 from ventorum.panel3d.solver import PanelResult, PanelSolver, _Configuration
 from ventorum.panel3d.wake import PanelWake, _wake_body_contact, _wake_triangles
+from ventorum.utils.validation import check_flight_condition_values
 
 
 @dataclass(slots=True)
@@ -36,7 +39,13 @@ class RelaxedWakeResult:
     result : PanelResult
         Loads and distributions on the requested mesh.
     wake : PanelWake
-        Full sheet [m] for plotting. The trace endpoints are at the exit.
+        Full sheet [m] for plotting only. The left and right endpoints
+        follow the order at release, even if their exit y order changes.
+        Do not pass this sheet to the rigid Trefftz calculation.
+    exit_trace : PanelWake
+        Signed exit endpoints [m] and control fractions [-] for the
+        Trefftz calculation. The trace has no faces. Use the full strip
+        strengths [m^2/s] and the initial wake direction [-].
     iterations : int
         Number of accepted geometry updates [-].
     residual : float
@@ -48,6 +57,7 @@ class RelaxedWakeResult:
 
     result: PanelResult
     wake: PanelWake
+    exit_trace: PanelWake
     iterations: int
     residual: float
     converged: bool
@@ -122,15 +132,23 @@ def _solve_sheet(solver, condition, direction, ground, wake, full):
     try:
         solver._ensure_direct(cfg, ["sym" if solver.mesh.half else "full"])
     except RuntimeError as exc:
-        if "singular" not in str(exc).lower():
+        # The SciPy path checks the LU diagonal. PyTorch on CPU and
+        # CUDA reports the diagonal index in its factorization error.
+        pivot = "The panel system is singular. The LU factorization has a zero pivot."
+        if solver.backend == "gpu" or solver.cpu_lu == "torch":
+            zero = re.match(r"torch\.linalg\.lu_factor: U\[(\d+),\s*\1\] is zero\b", str(exc))
+        else:
+            zero = str(exc) == pivot
+        if not zero:
             raise
-        raise ValidityError(str(exc)) from exc
+        raise ValidityError(pivot) from exc
     if solver.kutta == "pressure":
         result = solver._evaluate_pressure_result(cfg, condition)
         if result.kutta_error:
             raise ValidityError(result.kutta_error)
-        return result
-    return solver._evaluate_result(cfg, condition)
+    else:
+        result = solver._evaluate_result(cfg, condition)
+    return result, cfg.full_wake
 
 
 def _velocity(solver, points, result, wake, ground):
@@ -181,18 +199,34 @@ def _update(solver, lines, result, full, ground, axis, step):
 
 def solve_relaxed(solver: PanelSolver, condition, ground, tol, max_iter) -> RelaxedWakeResult:
     """Solve one wake with the controls of :meth:`PanelSolver.solve_relaxed`."""
+    check_flight_condition_values(condition)
+    if condition.mach is not None and float(condition.mach) > 0.0:
+        raise ValidityError("The 3D panel method does not support compressibility. Use mach=None or mach=0.")
     if not np.isfinite(tol) or tol <= 0.0:
         raise ValueError("The wake tolerance must be positive and finite.")
     if not isinstance(max_iter, (int, np.integer)) or max_iter < 1:
         raise ValueError("The wake iteration limit must be a positive integer.")
-    _, direction, plane = solver._config_key(condition, ground)
+    plane = solver._ground_of(condition, ground)
+    direction = None
     if plane is not None:
+        normal, offset = plane
+        if not np.isfinite(offset):
+            raise ValidityError("The ground offset must be finite.")
+        # Match the angle precision of the onset and the height-based plane.
+        direction = freestream_direction(float(condition.alpha), float(condition.beta))
+        # Images cancel only the perturbation. The onset must be tangent
+        # at every point of the fixed plane, including the rotational term.
+        if abs(direction @ normal) > 1e-12:
+            raise ValidityError("The free stream must be tangent to the stationary ground plane.")
+        omega = rotation_vector(condition)
+        if np.linalg.norm(np.cross(omega, normal)) > 1e-12 * np.linalg.norm(omega):
+            raise ValidityError("Rotation must be about the stationary ground plane normal.")
         check_ground_clearance(solver._full_mesh.nodes, *plane)
     note = "The relaxed wake is experimental. Check the mesh and wake resolution."
     if not len(solver.wake.wake_up):
         result = solver.solve(condition, ground)
         result.trust_note = f"{result.trust_note} {note}".strip()
-        return RelaxedWakeResult(result, deepcopy(solver._full_wake), 0, 0.0, True)
+        return RelaxedWakeResult(result, deepcopy(solver._full_wake), deepcopy(solver._full_wake), 0, 0.0, True)
 
     # Only a symmetric flow can have a mirrored wake. At sideslip or
     # with asymmetric rates, solve both sides even in free air.
@@ -216,13 +250,13 @@ def solve_relaxed(solver: PanelSolver, condition, ground, tol, max_iter) -> Rela
     for iteration in range(max_iter + 1):
         wake, full = _sheet(solver, lines, edges, reverse)
         try:
-            result = _solve_sheet(solver, condition, direction, plane, wake, full)
+            result, trace = _solve_sheet(solver, condition, direction, plane, wake, full)
         except (GroundStrikeError, ValidityError, np.linalg.LinAlgError) as exc:
             if previous is None:
                 raise
             reason = f"The wake update failed for {solver.kutta} Kutta. {exc}"
             break
-        previous = RelaxedWakeResult(result, full, iteration, np.inf, False)
+        previous = RelaxedWakeResult(result, full, trace, iteration, np.inf, False)
         try:
             delta, previous.residual = _update(solver, lines, result, full, plane, axis, step)
         except ValidityError as exc:
@@ -243,4 +277,5 @@ def solve_relaxed(solver: PanelSolver, condition, ground, tol, max_iter) -> Rela
     # A plot may change the arrays or strip lists. Keep the cached rigid
     # connectivity private to the solver.
     previous.wake = deepcopy(previous.wake)
+    previous.exit_trace = deepcopy(previous.exit_trace)
     return previous
