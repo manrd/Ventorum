@@ -92,6 +92,45 @@ cond_ground = FlightCondition(V_inf=30.0, alpha=np.radians(4.0), h=0.8)
 res_ground = vt.analyze(aircraft, condition=cond_ground, settings=settings)
 ```
 
+## Try the experimental relaxed wake
+
+Use the low-level `PanelSolver` for a single steady inviscid condition.
+The regular `solve`, `solve_conditions` and `vt.analyze` calls keep their
+rigid wake. A relaxed solve needs a new factorization for each wake
+shape. The same solver can still reuse the rigid factors for a sweep.
+
+```python
+from ventorum.airfoil import airfoil
+from ventorum.panel3d.mesh import mesh_lifting_surface
+from ventorum.panel3d.solver import PanelSolver
+
+mesh = mesh_lifting_surface(wing, airfoil("2412").coords, n_span=4, n_chord=6, half=True)
+panel = PanelSolver(mesh, wake_length=4.0, n_wake=8, kutta="morino")
+rigid = panel.solve(cond_free)
+state = panel.solve_relaxed(cond_free)
+corners = state.wake.panels  # Full wake, four corners per face [m].
+print(state.result.trust_note)
+print(state.iterations, state.residual)
+if state.converged:
+    print(state.result.CL - rigid.CL)
+```
+
+Set `kutta="pressure"` to close the trailing-edge pressure at each
+step. Use `cond_ground` to include ground images. Both the body and
+the wake must stay above the ground. A half mesh gives right-side
+body distributions and a full wake for plotting. Use
+`state.wake.strip_panel_indices` to select the faces of one strip.
+Each face uses the diagonal from corner zero to corner two.
+
+Check `state.converged` before using any coefficient. A failed update
+gives a warning and the last solved state for diagnosis. An invalid
+initial geometry or pressure refusal raises an exception. Repeat
+with a finer body mesh. Vary `n_wake` at fixed `wake_length` in m.
+Then change the length at fixed row spacing. One row cannot resolve
+curvature. The short sheet above only illustrates the call. The
+[wake residual and exit drag](../theory/panel3d.md#experimental-relaxed-wake)
+have different limits. Check both.
+
 ## Read Cp, forces, trust, and dispatch records
 
 A `SolverResult` contains integrated aerodynamic totals, surface pressure coefficients, spanwise distributions, trust ratings, and execution dispatch metadata:

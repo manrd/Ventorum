@@ -80,6 +80,9 @@ The source strengths are known directly from the onset flow and surface geometry
 
 ### Wake Geometry
 
+This section describes the default rigid wake. The low-level solver
+also has an [experimental relaxed wake](#experimental-relaxed-wake).
+
 Each lifting surface sheds a flat vortex sheet from its trailing edge. The wake is discretized into strips of quadrilateral panels, one strip per trailing-edge panel pair. Each strip contains $n_{\text{wake}}$ panels ($n_{\text{wake}} = 1$ by default). The default wake length is 50 times the largest streamwise chord of the mesh: the largest x extent of a section, where a section is the set of nodes of one component in the station plane of a trailing-edge node (`ventorum.panel3d.wake.largest_streamwise_chord`). A node is in the station plane when its distance from the plane is at most a quarter of the width of the wake strip; this band is a code setting, not from a source. Without wake edges, or when no section is found, the chord is the x extent of the mesh. The option `wake_length` sets another length in m.
 
 The aircraft solver checks the resolved length against the automatic
@@ -97,6 +100,67 @@ In ground effect the wake follows the free stream, parallel to the ground (owner
 The wake is a rigid flat sheet of constant doublet strength. It does not deflect around a surface behind it. When the wake of one surface passes through another closed surface (for example a tandem wing at the height of the front wing), the potential of the sheet jumps by the wake strength inside that surface. The internal Dirichlet condition (zero perturbation potential inside each body) then has no solution, and the discrete system gives loads that are wrong by orders of magnitude and change sign with the mesh. A wake that passes near a surface without touching it is not a problem: the potential of the sheet is continuous on each side of the sheet.
 
 For each configuration (the free-air wake, and each attitude in ground effect) the solver therefore checks the wake of each component against the panels of the other components (`ventorum.panel3d.wake.check_wake_crossing`). A panel edge that touches or crosses a wake panel (tolerance $10^{-9}$ times the mesh size) makes the solver raise `ValidityError`. The check does not use a margin around the sheet, because tandem wings with the wake below the rear wing by much less than one panel size gave the same lift as with a larger gap (`tests/test_panel3d_wake_crossing.py`). In ground effect the wake follows the free stream, so the same geometry can pass at one angle of attack and be refused at another.
+
+### Experimental relaxed wake
+
+`PanelSolver.solve_relaxed` solves one steady inviscid condition.
+The initial sheet is the rigid wake. The method follows B. Maskew,
+[*Program VSAERO Theory Document*, NASA CR-4023](https://ntrs.nasa.gov/citations/19900004884)
+(1987), section 3.5. Each update aligns wake edges with the local flow.
+Ventorum uses a midpoint velocity for each interval and updates all
+lines together. The trailing edge stays fixed. Adjacent strips share
+one path at a common node.
+
+Let $d$ be the unit direction of the initial wake. The axial interval
+is $s=L/n_{\rm wake}$ in m. The solver splits each quadrilateral along
+the diagonal from corner zero to corner two. This keeps the edges of
+the doublet sheet connected when a face twists. Each triangle carries
+the strip strength. For each shape the solver assembles the new strip
+columns and factors the system again. It applies the Morino condition
+or closes the pressure condition below. The corrected pressure wake
+strengths enter both the velocity and the exit calculation.
+
+At each streamwise edge midpoint the velocity $V_i$ in m/s is the
+sum of onset, body source, body doublet and wake doublet velocities.
+In ground effect each source and doublet also has a reflected panel.
+The solver reflects the current sheet and reverses its corner order.
+It retains equal strengths. For the doublet velocity it uses the vortex
+ring of J. Katz and A. Plotkin, *Low-Speed Aerodynamics* (2001),
+chapters 9 and 12. The finite part excludes the singular segment at
+the midpoint. The other segments of that line still induce velocity.
+The two rings on an internal diagonal cancel there. This treatment
+adds no viscous core. Close passes can give large velocities.
+
+For each line, let $X_i$ denote its nodes in m, starting at the pinned
+node $X_0$. Form the dimensionless slope error
+
+$$e_i = \frac{V_i}{V_i\cdot d} - \frac{X_{i+1}-X_i}{s}.$$
+
+The undamped correction is $D_j=s\sum_{i<j}e_i$ in m. The next
+trial uses $X_j + D_j/2$. The residual is the larger of the maximum
+$\|e_i\|$ and the maximum $\|D_j\|/c_{\rm ref}$ over all lines.
+The stopping limit is `tol` (default $10^{-5}$). The default cap is
+200 updates. These are numerical controls. A small residual measures
+edge alignment only. It gives no bound on the velocity normal to a
+face interior or on the error in a load.
+
+The solver checks both directions of edge against triangle contact
+on each trial, including the shedding body. It excludes a narrow band
+at the pinned edge. It checks ground clearance at every corner.
+The checks apply to the discrete sheets. They do not certify the
+motion between trials or detect all wake self-intersections.
+A failed trial leaves the last solved sheet and its loads together.
+The result includes a warning and a trust note. An invalid initial
+sheet or a refused initial pressure solution has no previous solution.
+The solver then raises the corresponding exception.
+
+The Trefftz calculation uses the displaced strip ends at the last row
+and the initial plane normal $d$. Connectivity sets the circulation
+sign even when a tip rolls past vertical. This exit estimate assumes
+parallel downstream filaments. It can depend strongly on wake length
+and row spacing. Treat it as a diagnostic. The pressure integral uses
+the real body panels. Compare both estimates under independent mesh
+and wake refinement.
 
 ### Morino Kutta Condition
 
