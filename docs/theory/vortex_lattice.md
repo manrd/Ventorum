@@ -579,9 +579,16 @@ side force coefficient, both induced drag coefficients and all three
 moment coefficients. Require three successive updates. The default
 limit is 200 updates. These are numerical controls in Ventorum.
 
-Only the real surfaces receive loads. Use the displaced exit trace
-for the [Trefftz sum](forces_and_moments.md). The rays and the pinned
-segment have no alignment test. At each free face centre, take the
+Only the real surfaces receive loads. For the VLM, keep the
+[leg force rules](forces_and_moments.md#leg-forces-derivation) of the
+rigid lattice. The leg type and scale come from the mesh before flap
+deflection. On shared legs aft of the hinge, use only the velocity
+tangent to the deflected flap. With the original rays and no finite
+wake segments, the strip forces and moments must match the rigid solve.
+
+Use the displaced exit trace for the [Trefftz sum](forces_and_moments.md).
+The rays and the pinned segment have no alignment test.
+At each free face centre, take the
 absolute normal component of the total velocity and divide by flight
 speed. `face_residual` is the maximum of these ratios. It measures local
 leakage between paths and does not enter the stopping test.
@@ -593,6 +600,27 @@ per half-span and 8 chordwise panels. Both meshes met the stopping test.
 These peaks are local values for this case. Convergence of the paths
 alone does not establish a force-free sheet, a converged exit trace or
 better accuracy. Check sensitivity to spacing and free length independently.
+
+### Sensitivity to a deflected flap
+
+Consider a rectangular wing with 4 m span, 1 m chord and 45 deg sweep.
+The full-span flap has a hinge at 0.75 chord. Use 10 deg incidence and
+take moments about the point 1.25 m aft of the root leading edge.
+In ground effect, the height of this point is 0.6 m. Use 8 uniform
+strips per half-span, 4 chordwise panels and a free length of 2 chords.
+The changes below are relaxed minus rigid. Both runs met the stopping
+test. Peak leakage is a fraction of flight speed.
+
+| Condition | Flap [deg] | ΔCL | ΔCm | Peak leakage |
+| --- | ---: | ---: | ---: | ---: |
+| Ground effect | 10 | +0.0001724 | -0.0012014 | 49.3% |
+| Free air | 30 | -0.0020500 | -0.0010562 | 51.2% |
+
+With 12 strips per half-span, the peak in ground effect reached
+259.3% of flight speed. At 30 deg flap deflection in ground effect,
+none of the 9 cases converged. The 4-chord run with the smaller
+flap deflection and the 1-chord run in free air also failed.
+The results do not establish a reliable load correction.
 
 ## Wake outflow in sideslip
 

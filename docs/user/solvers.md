@@ -90,6 +90,12 @@ with the square of the number of wake segments.
    `max_iterations` can help if the residual still decreases. Neither
    control corrects a poor mesh or an invalid wake direction.
 
+Check the sign of each change when you vary the free length. In a
+[swept wing example](../theory/vortex_lattice.md#sensitivity-to-a-deflected-flap)
+with a 30 deg flap in free air, the change in `Cm` from the rigid value
+was -0.0010562 at 2 chords and +0.0004162 at 4 chords.
+Both runs converged. The sign of the pitch change is unresolved.
+
 See the [wake equations and stopping rules](../theory/vortex_lattice.md#experimental-steady-wake).
 
 ## When to use the numerical lifting line

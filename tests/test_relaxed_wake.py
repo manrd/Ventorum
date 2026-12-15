@@ -90,15 +90,21 @@ def test_flat_elliptic_wing_and_figure():
         plt.close(fig)
 
 
-@pytest.mark.parametrize("solver", ["vlm", "linear", "nonlinear"])
-def test_ray_reassembly_and_changed_aft_load(solver):
-    rigid = _solve(solver, tail=True, beta=2.0, sweep=6.0)
-    trial = _Iteration(rigid, 1.0, 0.2)
+def _check_rigid_rays(rigid, trial):
+    # A single row starts the original rays without any finite wake legs.
     ray = trial.solve(tuple(w[:1] for w in trial.straight))
     np.testing.assert_allclose(ray.gamma, rigid.details["gamma"], rtol=1e-12, atol=1e-14)
     np.testing.assert_allclose(ray.strip_force, rigid.details["loads"].strip_force, rtol=1e-12, atol=1e-12)
     for key in ("CL", "CDi", "CDi_nearfield", "Cm", "Cl", "Cn", "CY"):
         assert getattr(ray.totals, key) == pytest.approx(getattr(rigid.totals, key), rel=1e-12, abs=1e-14)
+    return ray
+
+
+@pytest.mark.parametrize("solver", ["vlm", "linear", "nonlinear"])
+def test_ray_reassembly_and_changed_aft_load(solver):
+    rigid = _solve(solver, tail=True, beta=2.0, sweep=6.0)
+    trial = _Iteration(rigid, 1.0, 0.2)
+    ray = _check_rigid_rays(rigid, trial)
     wake = relax_wake(rigid, length=1.0, step=0.2)
     assert wake.converged
     assert len(wake.nodes) == 2
@@ -106,6 +112,28 @@ def test_ray_reassembly_and_changed_aft_load(solver):
     assert abs((wake.strip_force - ray.strip_force)[tail, 2].sum()) > 1e-5
     assert abs(wake.totals.Cn - ray.totals.Cn) > 1e-9
     np.testing.assert_allclose(trial.solve(wake.nodes).gamma, wake.gamma, rtol=1e-12, atol=1e-14)
+
+
+@pytest.mark.parametrize("h", [None, 0.6])
+def test_flap_force_with_rigid_rays(h):
+    rigid = _solve(alpha=4.0, beta=4.0, sweep=20.0, flap=8.0, h=h)
+    _check_rigid_rays(rigid, _Iteration(rigid, 1.0, 0.2))
+
+
+def test_symmetric_flap_loads_with_rigid_rays():
+    # The rigid load integral can mirror the leg velocities even when
+    # the circulation solve uses both halves of the wing.
+    wing = vt.LiftingSurface(
+        semi_span=2.0,
+        sweep_le=np.deg2rad(45.0),
+        sections=[vt.WingSection(y, 1.0) for y in (0.0, 1.0)],
+        controls=[vt.ControlSurface(hinge_x_c=0.75, deflection=np.deg2rad(30.0))],
+    )
+    aircraft = vt.Aircraft(surfaces=[wing], ref_point=np.array([1.25, 0.0, 0.0]))
+    settings = vt.SolverSettings(solver_type="vlm", n_panels=6, n_chord=4, spacing="uniform", use_symmetry=False)
+    flow = vt.FlightCondition(V_inf=50.0, alpha=np.deg2rad(10.0), h=0.6)
+    rigid = vt.analyze(aircraft, flow, settings)
+    _check_rigid_rays(rigid, _Iteration(rigid, 2.0, 0.125))
 
 
 def test_tangent_follows_flap():
@@ -239,9 +267,20 @@ def test_no_load_and_iteration_limit():
 
 @pytest.mark.parametrize("change", ["circulation", "tail_lift"])
 def test_load_change_resets_stable_updates(monkeypatch, change):
-    trial = _Iteration(_solve(alpha=0.0, tail=True), 0.5, 0.25)
+    rigid = _solve(tail=True)
+    trial = _Iteration(rigid, 0.5, 0.25)
     original = trial.solve
     solved = []
+    component_start = 7  # The aircraft coefficients precede the surface lifts.
+    if change == "tail_lift":
+        initial = original(trial.initial)
+        flow = rigid.condition
+        up = np.array([-np.sin(flow.alpha), 0.0, np.cos(flow.alpha)])
+        qs = 0.5 * flow.rho * flow.V_inf**2 * rigid.b_ref**2 / rigid.totals.AR
+        lift = np.bincount(trial.lat.strip_surface, weights=initial.strip_force @ up) / qs
+        assert lift.shape == (2,) and np.all(abs(lift) > 1e-7)
+        assert initial.outputs.shape == (component_start + len(lift),)
+        np.testing.assert_allclose(initial.outputs[component_start:], lift, rtol=1e-12, atol=1e-14)
 
     def controlled(nodes):
         # After two stable updates, change only one quantity. Keep the
@@ -251,7 +290,7 @@ def test_load_change_resets_stable_updates(monkeypatch, change):
             if change == "circulation":
                 state.gamma[: trial.lat.n_chord] += 2e-5 * trial.flow.V_inf * trial.c / trial.lat.n_chord
             else:
-                state.outputs[-1] += 2e-7
+                state.outputs[component_start + 1] += 2e-7
         solved.append(state)
         return state
 

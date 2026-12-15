@@ -148,8 +148,9 @@ class _Iteration:
         self.q = 0.5 * self.flow.rho * self.flow.V_inf**2
         self.qs = self.q * self.b**2 / self.ar
         self.ref = np.zeros(3) if data.get("ref_point") is None else data["ref_point"]
-        # Do not fill or reuse a solve cache on the caller's lattice.
-        cache = {"llt_section_point": lat.geom_cache["llt_section_point"]} if "llt_section_point" in lat.geom_cache else {}
+        # Keep mesh data only. The leg normals turn with the flap and
+        # cannot be recovered from the deflected segments alone.
+        cache = {key: lat.geom_cache[key] for key in ("llt_section_point", "leg_force_rules") if key in lat.geom_cache}
         self.lat = lat = replace(lat, kernel_cache=None, geom_cache=cache)
         self.paths = Paths(lat, self.e, self.ground)
         self.umap = system.make_unknown_map(lat, False)
@@ -172,6 +173,7 @@ class _Iteration:
         self.points = np.vstack(points)
         self.repeat = len(self.points) // lat.n_panels
         self.load_targets = system.panel_targets(lat, np.tile(np.arange(lat.n_panels), self.repeat))
+        self.has_flap = self.method == "vlm" and "flap_field" in data["lattice"].geom_cache
         self.straight, self.initial, self.solids, self.widths = [], [], [], []
         cut = max((lat.te_left @ self.e).max(), (lat.te_right @ self.e).max()) + length * self.c
         memory = _dense_matrix_limit()
@@ -230,7 +232,17 @@ class _Iteration:
 
     def velocity(self, nodes, gamma, points, targets):
         """Return total velocity [m/s] at points [m] for the current wake and images."""
-        rigid = vortex.induced_velocity(points, self.sources, gamma, targets)
+        if self.has_flap and points is self.points:
+            # Match the rigid load integral on a flap. It can mirror the
+            # leg velocities even for a full circulation solve. Apply the
+            # curved wake correction to both halves independently.
+            sets = list(points.reshape(self.repeat, self.lat.n_panels, 3))
+            swap = [0, 2, 1, 4, 3][: self.repeat]
+            rigid = np.empty_like(points)
+            out = list(rigid.reshape(self.repeat, self.lat.n_panels, 3))
+            loads._near_field_velocity(self.lat, gamma, self.flow, self.ground, self.e, sets, swap, True, out)
+        else:
+            rigid = vortex.induced_velocity(points, self.sources, gamma, targets)
         return self.flow.V_inf * self.e + rigid + self.paths.correction(nodes, points, targets, gamma)
 
     def solve(self, nodes):
