@@ -5,8 +5,30 @@ import pytest
 
 import ventorum as vt
 from ventorum.core.errors import ValidityError
+from ventorum.core.trust import evaluate_aerodynamic_trust
 from ventorum.ground_effect import analyze_ground_effect
 from ventorum.viscous.alpha_correction import solve_viscous
+
+
+@pytest.mark.parametrize("model", ["vlm", "panel3d", "3dp", "viscous_panel3d"])
+@pytest.mark.parametrize("gap, penalty, prefix", [(0.08, 0.45, "Extreme ground proximity"),
+                                                 (0.2, 0.20, "Strong ground effect")])
+def test_thickness_warning_uses_the_ground_model(model, gap, penalty, prefix):
+    """Keep the physical gap scale, panel advice and separate drag limitation."""
+    trust = evaluate_aerodynamic_trust(AR=8., CL=0.5, CDi=0.012, solver_type=model, h_over_c=gap,
+                                       n_chord=4, te_clearance=0.12)
+    assert trust.factors["ground_proximity"] == penalty
+    note, = [w for w in trust.warnings if w.startswith(prefix)]
+    assert f"h_min/c_max={gap:.3f}" in note and "viscous" in note
+    if model == "vlm":
+        assert "thin-wing" in note and "without thickness" in note
+    else:
+        assert "includes section thickness" in note and "thin-wing" not in note
+        assert "mesh" in note
+    assert any("longer than the ground gap" in w for w in trust.warnings)
+    assert any("Increase n_chord" in r for r in trust.recommendations)
+    assert any("Trefftz CDi" in w and "far wake" in w for w in trust.warnings)
+    assert any("Drag rating UNRELIABLE" in w for w in trust.warnings) == (gap <= 0.1)
 
 
 def _wing(c_ref):

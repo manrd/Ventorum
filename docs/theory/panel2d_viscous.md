@@ -707,6 +707,59 @@ The forced transition input does not model the drag of a grit strip.
 
 Wake length: the Squire-Young drag changes very little with the wake length. For NACA 4412 at Re 1e6 and 4 deg it changes by less than 0.1 % from a wake of 0.5 c to 1.5 c (`tests/test_panel2d_viscous_wake.py`). A much longer wake does not converge. The wake equations have no skin friction and an outer dissipation $2\,C_\tau(1 - U_s)$ that stays positive as $H$ approaches 1, and the lag equation relaxes $C_\tau$ more and more slowly because the layer thickness $\delta$ grows as $1/(H - 1)$. The wake shape factor thus reaches 1 at a finite distance behind the trailing edge, and past that point the station equations have no solution with $H > 1$. A finer wake mesh does not change this. Measured at Re 1e6 with the default settings (NACA 0012 and 4412 at 0, 4 and 8 deg, wakes up to 3 c), the distance where $H$ reaches 1 is about 1.8 c for NACA 4412 and 2.1 c for NACA 0012 at 4 deg, 2.3 to 2.7 c at 0 deg, and more than 3 c at 8 deg; a wake that goes past this distance does not converge (`test_wake_shape_factor_reaches_one_behind_the_limit` pins the 4 deg values). Use a wake of at most 1.5 c, which is below all these distances; the default wake of 1 c ends at $H \approx 1.03$ at 4 deg. A requested wake longer than 1.5 c (`WAKE_LENGTH_LIMIT`) is not refused: `solve_viscous`, `solve_viscous_flapped` and `solve_viscous_batch` give a `UserWarning`, and the reason of each angle gets a note with the limit and its cause.
 
+### Checks before use of section loads
+
+Read `converged` and `reason` for each angle. A failed row keeps its
+place and its reason. Its loads are NaN and `load_suitability` is
+empty. A converged row can still have extensive separation or a large
+displacement thickness. The following checks describe that solution.
+They do not remove polar points or change the convergence test.
+
+For a single angle, read `result.load_suitability["upper"]` and
+`result.load_suitability["lower"]`. For a sweep, select the angle
+index first, as in `result.load_suitability[i]["upper"]`. For a batch,
+select the case first. The arrays follow the flow on the final solve
+mesh, before any interpolation back to the input points. They omit
+the dropped stagnation node.
+
+- `closed_recovery` means that a station with $C_f<0$ has a later
+  station with $C_f>0$. A large $H$ can occur in a closed separation
+  bubble. There is no hard limit on $H$.
+- `open_tail` means that at least one station with $C_f<0$ has no
+  later station with $C_f>0$. Both flags can be true on one side.
+  `tail_start` gives $x/c$ at the first such station.
+  `tail_length_over_c` gives the surface distance from there to the
+  trailing edge divided by the reference chord. A single reversed
+  station at the edge gives zero length. With no open tail the start
+  is NaN and the length is zero. These are station estimates.
+- Inspect `delta_star_over_c` against `x_over_c`. The maximum and
+  trailing-edge values are `max_delta_star_over_c` and
+  `te_delta_star_over_c`. A large displacement relative to the chord
+  calls the thin boundary-layer assumption into question.
+- `Re_theta` gives $R=(u_e/U_\infty)\theta Re/c$ at each station.
+  The mask `turbulent` selects the stations that use the turbulent
+  closure. `min_turbulent_Re_theta` gives their minimum. At onset,
+  `onset_Re_theta` uses the product of the separately interpolated
+  speed and momentum thickness at the clipped transition fraction.
+  Both scalars are NaN on a laminar side. Check the low-$R$ branch of
+  (C4) in [](ibl2d_closure.md). The row also gives `wake_Re_theta`.
+
+Check the dependence of $C_l$, $C_d$ and $C_m$ on the numerical path.
+The following entries belong to `load_suitability` for the whole angle.
+An empty comparison gives no evidence of independence.
+
+- `warm_from_deg` gives the source angle of a warm start in the sweep
+  [deg], or NaN. `history` gives `dCl`, `dCd` and `dCm` for the last
+  converged near-wake restart minus the first converged solution.
+  Check `reason` to see which solution the solver kept.
+- `station_gap` gives the absolute differences in `Cl`, `Cd` and `Cm`
+  for two converged stagnation station sets on one mesh.
+- `mesh` gives the internal mesh check for sparse input. Check
+  `check_converged` before you use its differences (finer minus solve).
+  Also check `edge_retry` and the transition resolution fields of the
+  result. Repeat the calculation with another start or a finer mesh
+  if the loads are sensitive or the comparisons are missing.
+
 ## Local refinement at a sharp trailing edge
 
 The common edge speed depends on the last two panels of each
@@ -821,7 +874,30 @@ Restart of a flagged angle: the false branch is a true discrete solution (a smoo
 ## Transition near the leading edge
 
 A value of zero in `xtr` requests a trip at the leading edge on that side.
-The solver tries the specified trip. At low $Re_\theta$ the coefficient
+Check `trip_diagnostics` for each side and angle in the same order as
+`load_suitability`. Compare the `requested` position with the
+`achieved` transition position, `side_min` and `last_station` (all
+$x/c$). The minimum is over the active stations of that side. The
+search for a forced interval starts there. The `status` distinguishes
+the following cases.
+
+| Status | Meaning |
+| --- | --- |
+| `forced` | The trip sets transition at the requested position, including an exact match at the side minimum. |
+| `displaced` | The request is before the side minimum. The solver puts the trip at that minimum. |
+| `earlier_natural` | Free transition occurs before the trip in flow order, possibly in the same interval. |
+| `unused` | The side has no interval for the request beyond the last station. Free transition applies. |
+| `free` | The input value of one specifies free transition. |
+| `failed` | The angle has no solution. See `reason`. |
+
+`raw_fraction` gives the transition fraction in the selected interval
+before clipping. An upstream endpoint gives zero, also for a displaced
+trip. A downstream endpoint gives one. Without transition, `achieved`
+and `raw_fraction` are NaN. The existing `transition_positions` still
+uses one for a side that stays laminar. A polar builder can check
+`status` without an arbitrary tolerance on the position.
+
+At low $Re_\theta$ the coefficient
 $0.165 - 1.6/\sqrt{Re_\theta}$ in the turbulent energy shape factor
 can become nonpositive (Drela and Giles 1987, eq. 18, see [](ibl2d_closure.md)).
 The turbulent layer can then fail to converge.
