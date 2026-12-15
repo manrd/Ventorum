@@ -74,7 +74,15 @@ def _slice_derivatives(
         value = getattr(sweep, name)
         if value is not None and value.ndim == 3:
             arrays[name] = value[:, a, p]
-    selected = replace(sweep, alphas_deg=sweep.alphas_deg[a], phis_deg=sweep.phis_deg[p], **arrays)
+    # The grid summary checks the solver flags on the same slice as the loads.
+    alphas = sweep.alphas_deg[a]
+    phis = sweep.phis_deg[p]
+    results = []
+    if sweep.results:
+        records = np.asarray(sweep.results, dtype=object).reshape(sweep.grid_shape)
+        results = records[:, a, p].ravel().tolist()
+    selected = replace(sweep, alphas_deg=alphas, phis_deg=phis, results=results,
+                       grid_shape=(len(sweep.heights), len(alphas), len(phis)), **arrays)
     return selected.compute_stability_derivatives()
 
 

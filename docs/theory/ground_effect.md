@@ -123,9 +123,14 @@ Check the following signs separately.
 With both grid directions present, the sweep `note` gives ranges and
 sign counts at the bank nearest zero. It uses the local pivot correction
 above. The returned `CL_alpha` and `Cm_alpha` fits use a different
-angle window and can give a different determinant. Exclude failed
-states and nonfinite partials from the counts. Omit $F$ where
-$|d|$ does not exceed `MIN_CENTRE_SLOPE`. Check a small difference
+angle window and can give a different determinant. The summary requires
+finite partials and finite lift and moment coefficients at the centre
+and each neighbour used in either difference. Each of these solves must
+converge. The filter leaves the returned arrays unchanged. The count for
+$F$ uses only the points with a finite $F$ and $|d|$ above
+`MIN_CENTRE_SLOPE`. The summary gives the number omitted from that
+count. At verified trim, use `height_derivatives` for all four local
+partials at the same state. Check a small difference
 between $ae$ and $bd$ on another mesh and with smaller steps.
 The sweep neither finds trim nor tests damping. The single-state
 `irodov` verdict describes only the sign of the focus margin.

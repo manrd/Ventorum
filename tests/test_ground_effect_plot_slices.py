@@ -9,7 +9,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 
-from ventorum.ground_effect.plotting import plot_pitch_stability, plot_roll_effect
+from ventorum.core.datatypes import SolverResult
+from ventorum.ground_effect.plotting import _slice_derivatives, plot_pitch_stability, plot_roll_effect
+from ventorum.ground_effect.state import GroundEffectCondition, GroundEffectResult
 from ventorum.ground_effect.sweep import GroundEffectSweepResult
 
 
@@ -29,6 +31,18 @@ def _sweep(height_ref="ref", n_heights=3):
         Cn=roll * 0.1, CY=roll * 0.2, h_min=h.copy(),
         c_ref=2.0, height_ref=height_ref, h_ref_grid=pivot,
     )
+
+
+def test_pitch_slice_keeps_the_solver_flags_of_the_selected_bank():
+    sweep = _sweep()
+    sweep.results = [
+        GroundEffectResult(GroundEffectCondition(), solver_result=SolverResult()) for _ in range(sweep.CL.size)
+    ]
+    sweep.result_at(1, 1, 2).solver_result.converged = False
+    assert "9 of 9 grid points" in sweep.compute_stability_derivatives()["note"]
+    note = _slice_derivatives(sweep, phi_idx=2)["note"]
+    assert "4 of 9 grid points" in note
+    assert "Grid summary at bank 4 deg" in note
 
 
 @pytest.mark.parametrize("height_ref", ["ref", "min"])
@@ -62,6 +76,14 @@ def test_pitch_single_height_fallback_uses_selected_bank(phi_deg):
         np.testing.assert_allclose(fig.axes[1].lines[0].get_ydata(), (0.5 + 0.03 * 4) / (2 + 0.1 * 4))
     finally:
         plt.close(fig)
+
+
+def test_single_height_roll_slice_needs_no_pitch_data():
+    sweep = _sweep(n_heights=1)
+    sweep.CL = sweep.Cm = np.empty(0)
+    result = _slice_derivatives(sweep, alpha_idx=1)
+    # The roll moment slope is negative. The plot shows its negative as stiffness.
+    np.testing.assert_allclose(result["Cl_phi_deg"], -0.018)
 
 
 @pytest.mark.parametrize("height_ref", ["ref", "min"])

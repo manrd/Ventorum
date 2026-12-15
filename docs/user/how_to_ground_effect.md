@@ -27,7 +27,14 @@ out = sweep.run_sweep(heights=[0.4, 0.6, 1.0], alphas_deg=[2.0, 4.0, 6.0], phis_
 deriv = out.compute_stability_derivatives()
 ```
 
-`run_sweep` accepts `V_inf`, `rho`, `ref_point`, `height_ref`, `compute_strike_limit` and `progress`. `compute_stability_derivatives()` gives the pitch and height aerodynamic centres and the Irodov margin `(x_alpha - x_h)/c`. Set `ref_point` to the centre of gravity. Read `note` for the [static checks at trim](../theory/ground_effect.md#static-checks-at-trim). A positive margin alone cannot establish pitch stability or damping. Check `warnings` when the height step exceeds 0.1 of the smallest clearance (see `h_step_over_clearance`). For the margin of one flight state with a small step, use `height_derivatives`. Plot helpers (`plot_height_sweep`, `plot_roll_effect`, `plot_pitch_stability`, `plot_ground_effect_matrix`) draw the grids.
+`run_sweep` accepts `V_inf`, `rho`, `ref_point`, `height_ref`, `compute_strike_limit` and `progress`. `compute_stability_derivatives()` gives the pitch and height aerodynamic centres and the Irodov margin `(x_alpha - x_h)/c`. Set `ref_point` to the centre of gravity. Check `warnings` when the height step exceeds 0.1 of the smallest clearance (see `h_step_over_clearance`). Plot helpers (`plot_height_sweep`, `plot_roll_effect`, `plot_pitch_stability`, `plot_ground_effect_matrix`) draw the grids.
+
+Read `deriv["note"]` for the grid summary at the bank nearest zero.
+The counts cannot identify the signs at a particular trim. At verified
+level trim, keep speed and controls fixed. Use
+[`height_derivatives`](how_to_height_derivatives.md) for the four local
+partials in the [static checks at trim](../theory/ground_effect.md#static-checks-at-trim).
+A positive margin alone cannot establish pitch stability or damping.
 
 ## Background
 

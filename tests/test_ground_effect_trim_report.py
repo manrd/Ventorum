@@ -5,6 +5,8 @@ import pytest
 
 import ventorum as vt
 from ventorum import gpu
+from ventorum.core.datatypes import SolverResult
+from ventorum.ground_effect.state import GroundEffectCondition, GroundEffectResult
 from ventorum.ground_effect.sweep import GroundEffectSweep, GroundEffectSweepResult
 
 
@@ -79,6 +81,86 @@ def test_invalid_centre_is_not_a_valid_state_even_with_finite_neighbours():
     sweep.CL[1, 1, 0] = np.nan
     result = sweep.compute_stability_derivatives()
     assert "4 of 9" in result["note"]
+
+
+@pytest.mark.slow
+def test_unconverged_nonlinear_grid_gives_no_sign_counts():
+    angles = np.radians(np.arange(-15.0, 21.0))
+    foil = vt.TabulatedAirfoil(name="test", alpha=angles, Cl_data=1.2 * np.tanh(5 * angles),
+                              Cd_data=0.01 + 0.02 * angles**2)
+    wing = vt.LiftingSurface(name="wing", semi_span=3.0, sections=[
+        vt.WingSection(y, 1.0, airfoil=foil) for y in (0.0, 1.0)
+    ])
+    settings = vt.SolverSettings(solver_type="nonlinear", n_panels=12, max_iterations=1, tolerance=1e-15)
+    with pytest.warns(RuntimeWarning, match="did not converge"):
+        sweep = GroundEffectSweep(wing, settings=settings, backend="serial").run_sweep(
+            [1.75, 1.8, 1.85], [4.0, 5.0, 6.0], ref_point=[0.2, 0.0, 0.0], compute_strike_limit=False,
+        )
+    assert np.isfinite(sweep.CL).all() and np.isfinite(sweep.Cm).all()
+    assert all(not r.solver_result.converged for r in sweep.results)
+    note = sweep.compute_stability_derivatives()["note"]
+    assert "Local slopes at 0 of 9 grid points (9 excluded)" in note
+    assert "J [1/rad] = unavailable, F = unavailable." in note
+    assert all(f"{key} < 0 at" not in note for key in ("J", "Cm_alpha", "CL_h", "F"))
+
+
+@pytest.mark.parametrize("failure", ["unconverged", "missing", "no_solver"])
+@pytest.mark.parametrize("index, remaining", [(4, 4), (0, 6)])
+def test_failed_sample_excludes_only_its_difference_stencils(failure, index, remaining):
+    sweep = _grid(shift=0.5)
+    sweep.results = [
+        GroundEffectResult(GroundEffectCondition(), solver_result=SolverResult()) for _ in range(9)
+    ]
+    before = sweep.compute_stability_derivatives()
+    assert "9 of 9 grid points" in before["note"]
+    if failure == "missing":
+        sweep.results[index] = None
+    elif failure == "no_solver":
+        sweep.results[index].solver_result = None
+    else:
+        sweep.results[index].solver_result.converged = False
+    after = sweep.compute_stability_derivatives()
+    for key, value in before.items():
+        if isinstance(value, np.ndarray):
+            np.testing.assert_array_equal(after[key], value)
+    assert f"Local slopes at {remaining} of 9 grid points ({9 - remaining} excluded)" in after["note"]
+    for key in ("J", "Cm_alpha", "CL_h", "F"):
+        assert f"{key} < 0 at {remaining} of {remaining} " in after["note"]
+
+
+def test_nonfinite_moment_excludes_the_centre_and_its_neighbours():
+    sweep = _grid()
+    sweep.Cm[1, 1, 0] = np.nan
+    note = sweep.compute_stability_derivatives()["note"]
+    assert "Local slopes at 4 of 9 grid points (5 excluded)" in note
+    assert "F < 0 at 4 of 4 available points (0 omitted)" in note
+
+
+def test_grid_summary_identifies_the_bank_and_the_local_trim_check():
+    sweep = _grid()
+    sweep.phis_deg = np.array([-2.5])
+    note = sweep.compute_stability_derivatives()["note"]
+    assert "Grid summary at bank -2.5 deg" in note
+    assert "F < 0 at 9 of 9 available points (0 omitted)" in note
+    assert "verified" in note and "trim" in note and "speed and controls fixed" in note
+    assert "ventorum.height_derivatives" in note and "four local partials" in note
+    assert "does not verify trim or damping" in note
+
+
+def test_negative_height_and_zero_moment_lift_counts_have_distinct_denominators():
+    heights = np.arange(1.0, 5.0)
+    angles = np.array([-0.125, 0.0, 0.125])
+    # CL_h by row is -2, -1.5, 0, 1. Cm_alpha by column is -1, -0.5, 0.
+    # CL_alpha = 1 and Cm_h = 0.75. Add 0.75 or 1.5 to CL_h to get F
+    # in the first two columns. F is unavailable in the last column.
+    sweep = GroundEffectSweepResult(
+        heights=heights, alphas_deg=np.degrees(angles), phis_deg=np.array([0.0]), c_ref=1.0,
+        CL=np.array([0.0, -2.0, -3.0, -2.0])[:, None, None] + angles[None, :, None],
+        Cm=0.75 * heights[:, None, None] + np.array([0.125, 0.0, 0.0])[None, :, None],
+    )
+    note = sweep.compute_stability_derivatives()["note"]
+    assert "CL_h < 0 at 6 of 12 points" in note  # Three positive and three zero.
+    assert "F < 0 at 3 of 8 available points (4 omitted)" in note  # Four positive and one zero.
 
 
 def test_nonuniform_stability_uses_local_slopes_not_the_line_fit():

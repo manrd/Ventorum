@@ -38,6 +38,24 @@ def test_exact_sideslip_limits(sign, degrees, penalties):
         assert trust.rating == {0: "HIGH", 0.2: "MODERATE", 0.4: "LOW", 0.65: "UNRELIABLE"}[penalty]
         assert sum("uncalibrated" in w for w in trust.warnings) == 1
         assert any(f"beta {sign * degrees} deg" in w for w in trust.warnings)
+        interval = {
+            0.0: "0 < |beta| <= 5 deg",
+            0.2: "5 < |beta| <= 10 deg",
+            0.4: "10 < |beta| < 20 deg",
+            0.65: "|beta| >= 20 deg",
+        }[penalty]
+        assert any(interval in w and "uncalibrated" in w for w in trust.warnings)
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+@pytest.mark.parametrize("degrees, interval", [
+    (5.001, "5 < |beta| <= 10 deg"),
+    (10.01, "10 < |beta| < 20 deg"),
+    (19.99, "10 < |beta| < 20 deg"),
+])
+def test_sideslip_warning_near_a_step(sign, degrees, interval):
+    trust = _trust(math.radians(sign * degrees))
+    assert any(f"beta {sign * degrees} deg" in w and interval in w for w in trust.warnings)
 
 
 @pytest.mark.parametrize("beta", [None, 0.0, -0.0, math.nan, math.inf])
