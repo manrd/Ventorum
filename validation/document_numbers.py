@@ -157,8 +157,8 @@ def _yaw_rates(aircraft, condition, settings) -> tuple[float, float]:
     return near, far
 
 
-def _tip_lift() -> str:
-    """Compare the tip lift coefficients [-] without body rates at 4 deg."""
+def _tip_lift_ratio() -> float:
+    """Return Cl_freestream / Cl [-] on the tip strip at 4 deg with zero body rates."""
     wing = vt.LiftingSurface(semi_span=3.0, sections=[
         vt.WingSection(eta, chord, shape="0012") for eta, chord in ((0.0, 1.0), (1.0, 0.4))
     ])
@@ -167,10 +167,18 @@ def _tip_lift() -> str:
     condition = vt.FlightCondition(V_inf=30.0, alpha=math.radians(4.0))
     strips = vt.analyze(wing, condition=condition, settings=settings).spanwise[0]
     tip = np.argmax(strips.y)
-    difference = 100.0 * (strips.Cl_freestream[tip] / strips.Cl[tip] - 1.0)
+    if not strips.Cl[tip] > 0.0:
+        raise ValueError("The tip lift example requires positive strip lift.")
+    return strips.Cl_freestream[tip] / strips.Cl[tip]
+
+
+def _tip_lift() -> str:
+    """Compare the tip lift coefficients [-] for positive strip lift."""
+    difference = 100.0 * (_tip_lift_ratio() - 1.0)
     return (
-        "For a linear taper ratio of 0.4 and 16 cosine strips per semi-span, "
-        f"`Cl_freestream` exceeds `Cl` by {difference:.2f} % on the tip strip without body rates."
+        "The wing has a linear taper ratio of 0.4 and 16 cosine strips per semi-span. "
+        "With positive strip lift and zero body rates, "
+        f"`Cl_freestream` exceeds `Cl` by {difference:.2f} % on the tip strip."
     )
 
 

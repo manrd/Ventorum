@@ -13,7 +13,7 @@ In `examples/15_free_flight.py`, the wing-tail aircraft has a mass of 80 kg and 
 <!-- free-flight:end -->
 
 <!-- tip-lift:start -->
-For a linear taper ratio of 0.4 and 16 cosine strips per semi-span, `Cl_freestream` exceeds `Cl` by 0.36 % on the tip strip without body rates.
+The wing has a linear taper ratio of 0.4 and 16 cosine strips per semi-span. With positive strip lift and zero body rates, `Cl_freestream` exceeds `Cl` by 0.36 % on the tip strip.
 <!-- tip-lift:end -->
 
 <!-- row-speed:start -->

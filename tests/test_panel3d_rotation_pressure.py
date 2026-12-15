@@ -568,6 +568,7 @@ def test_coarse_leading_edge_row_speed_converges_with_the_chord():
     assert np.all(coarse < 0.0) and np.all(medium < 0.0)
     assert -0.12 < np.median(coarse) < -0.07
     assert abs(np.median(medium)) < 0.75 * abs(np.median(coarse))
+    assert np.median(fine) < 0.0
     assert abs(np.median(fine)) < abs(np.median(medium))
 
 

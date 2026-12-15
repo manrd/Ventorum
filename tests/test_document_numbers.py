@@ -53,8 +53,23 @@ def test_tip_lift_difference_uses_the_tapered_strip_area():
 
     mean = (chord(np.pi - step) + chord(np.pi)) / 2.0
     middle = chord(np.pi - step / 2.0)
-    difference = 100.0 * (mean / middle - 1.0)
-    assert f"{difference:.2f} %" in numbers._tip_lift()
+    ratio = mean / middle
+    assert numbers._tip_lift_ratio() == pytest.approx(ratio, rel=1e-12, abs=1e-14)
+    difference = 100.0 * (ratio - 1.0)
+    text = numbers._tip_lift()
+    assert "positive strip lift" in text
+    assert f"`Cl_freestream` exceeds `Cl` by {difference:.2f} %" in text
+
+
+@pytest.mark.parametrize("cl", [0.0, -1.0])
+def test_tip_lift_requires_positive_strip_lift(monkeypatch, cl):
+    """Reject zero or negative tip lift before division."""
+    from validation import document_numbers as numbers
+
+    strips = SimpleNamespace(y=[0.5, 1.0], Cl=[1.0, cl], Cl_freestream=[1.0, cl])
+    monkeypatch.setattr(numbers.vt, "analyze", lambda *args, **kwargs: SimpleNamespace(spanwise=[strips]))
+    with pytest.raises(ValueError, match="positive strip lift"):
+        numbers._tip_lift()
 
 
 def test_panel_manual_uses_the_formal_order_for_the_grid_convergence_index():
