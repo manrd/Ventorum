@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import threading
 import warnings
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from types import SimpleNamespace
 
 import numpy as np
@@ -69,7 +72,17 @@ def _jobs(source):
             1: (source, "2412", 2e6, None, 1.5)}
 
 
-def test_live_batch_matches_direct_coupling_and_reuses_both_sections(monkeypatch):
+@pytest.fixture
+def isolated_batch(monkeypatch):
+    """Exercise the batch in a single calling context even on older Python builds.
+
+    Only use this fixture when no other caller can issue warnings.
+    The overlap tests use the interpreter's own warning mode.
+    """
+    monkeypatch.setattr(v2d, "_CONTEXT_AWARE_WARNINGS", True)
+
+
+def test_live_batch_matches_direct_coupling_and_reuses_both_sections(monkeypatch, isolated_batch):
     """Two sections and three conditions need one batch. Keep the direct solver bits."""
     class Direct(v2d.Ventorum2DPolarSource):
         def polar(self, *args, **kwargs):
@@ -114,7 +127,7 @@ def test_live_batch_matches_direct_coupling_and_reuses_both_sections(monkeypatch
             np.testing.assert_array_equal(a.details[key], b.details[key])
 
 
-def test_batch_keeps_flap_retry_local(monkeypatch):
+def test_batch_keeps_flap_retry_local(monkeypatch, isolated_batch):
     from ventorum.panel2d import viscous
 
     source = v2d.Ventorum2DPolarSource(cache=False)
@@ -149,7 +162,7 @@ def test_batch_keeps_flap_retry_local(monkeypatch):
 
 
 @pytest.mark.parametrize("fail", [False, True])
-def test_batch_keeps_input_warning_even_on_error(monkeypatch, fail):
+def test_batch_keeps_input_warning_even_on_error(monkeypatch, isolated_batch, fail):
     source = v2d.Ventorum2DPolarSource(cache=False)
 
     def batch(cases, **kwargs):
@@ -179,7 +192,67 @@ def test_reordered_rows_keep_the_nearest_unused_angle(monkeypatch):
     assert source.last_dropped == 1
 
 
-def test_batch_maps_rows_and_replays_warnings(monkeypatch):
+def test_gap_mask_keeps_both_neighbours_of_a_knot():
+    """An angle within 1e-6 deg of either end of an interval does not mark a gap."""
+    np.testing.assert_array_equal(v2d.gap_mask([0., 1e-7, 2.], [0., 2.]), [False])
+    requested = [0., 1. - 1e-7, 1., 1. + 1e-7, 2., 2.5, 3.]
+    np.testing.assert_array_equal(v2d.gap_mask(requested, [0., 1., 2., 3.]), [False, False, True])
+
+
+@pytest.mark.parametrize("panels, re, cached", [(119, 1e6, False), (120, 1e5, False), (120, 1e6, True)])
+def test_mixed_jobs_keep_the_direct_source_path(monkeypatch, isolated_batch, tmp_path, panels, re, cached):
+    """One sparse, low-Re or cached request keeps the complete list on the source path."""
+    angles = np.arange(-1., 2.)
+    monkeypatch.setattr(ac, "SOURCE_ALPHAS_DEG", angles)
+    monkeypatch.setattr(ac, "run_source_jobs", lambda run, jobs, shapes: list(map(run, jobs)))
+    source = v2d.Ventorum2DPolarSource(cache=False, n_panels=120)
+    cache = v2d.PolarCache(tmp_path) if cached else False
+    other = v2d.Ventorum2DPolarSource(cache=cache, n_panels=panels)
+    jobs = {0: (source, "0012", 2e6, None, None), 1: (other, "2412", re, None, None)}
+    calls = []
+
+    def solve(shape, angles, re, **kwargs):
+        calls.append((len(shape.coords) - 1, re))
+        rows = [_row(a, re) for a in angles]
+        rows[1].converged = False
+        return _sweep(rows)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("An ineligible section reached the batch.")
+
+    monkeypatch.setattr(v2d, "solve_viscous", solve)
+    monkeypatch.setattr(viscous_batch, "solve_viscous_batch", unexpected)
+    if cached:
+        other.polar("2412", re, angles)
+        calls.clear()
+    resolver = ac._StripPolars(source, None)
+    resolver._run_jobs(jobs)
+    assert calls == [(120, 2e6)] + ([] if cached else [(panels, re)])
+    assert resolver._source_dropped == {0: 1, 1: 1}
+    for i, provider in enumerate((source, other)):
+        polar = resolver._memo[i]
+        assert polar.provider is provider and provider.last_dropped == 1
+        np.testing.assert_array_equal(polar.gap_mask, [True])
+        np.testing.assert_array_equal(polar.alpha, np.radians([-1., 1.]))
+
+
+def test_first_eligible_reynolds_number_uses_batch(monkeypatch, isolated_batch):
+    """The low-Re exclusion ends just above 1e5 at 120 panels."""
+    source = v2d.Ventorum2DPolarSource(cache=False, n_panels=120)
+    re = np.nextafter(1e5, np.inf)
+    jobs = [(source, section, re, None, None) for section in ("0012", "2412")]
+    batches = []
+
+    def batch(cases, **kwargs):
+        batches.append([c.Re for c in cases])
+        return viscous_batch.ViscousBatchResult([_row(c.alpha, c.Re) for c in cases])
+
+    monkeypatch.setattr(viscous_batch, "solve_viscous_batch", batch)
+    assert len(v2d._strip_batch(jobs, np.array([0., 1.]))) == 2
+    assert batches == [[re] * 4]
+
+
+def test_batch_maps_rows_and_replays_warnings(monkeypatch, isolated_batch):
     """Keep source settings, row order, gap counts and the sequential warning text."""
     source = v2d.Ventorum2DPolarSource(cache=False, ncrit=7., xtr=(0.8, 0.9))
     angles = np.array([-1., 0., 1., 2.])
@@ -228,7 +301,7 @@ def test_batch_maps_rows_and_replays_warnings(monkeypatch):
 
 
 @pytest.mark.parametrize("device", ["cpu", "gpu"])
-def test_failure_warning_precedes_summary_and_keeps_direct_reason(monkeypatch, device):
+def test_failure_warning_precedes_summary_and_keeps_direct_reason(monkeypatch, isolated_batch, device):
     """Only the failed GPU sequence needs the direct continuation and its reason."""
     from ventorum.panel2d.viscous import TransitionResolutionWarning
 
@@ -311,21 +384,21 @@ def _batch_parity(monkeypatch, device):
 
 
 @pytest.mark.slow
-def test_cpu_sections_match_sequential(monkeypatch):
+def test_cpu_sections_match_sequential(monkeypatch, isolated_batch):
     _batch_parity(monkeypatch, "cpu")
 
 
 @pytest.mark.gpu
 @pytest.mark.slow
-def test_gpu_sections_match_sequential(monkeypatch):
+def test_gpu_sections_match_sequential(monkeypatch, isolated_batch):
     if not gpu.available():
         pytest.skip(gpu.unavailable_reason())
     _batch_parity(monkeypatch, "gpu")
 
 
-def _coupled(wing, settings, sources, model, **options):
+def _coupled(wing, settings, sources, model, *, height=1.1, **options):
     """Record all warnings of a sweep at 1 and 2 deg and 30 m/s."""
-    cases = [FlightCondition(V_inf=30., alpha=np.radians(a), h=1.1 if model == "panel3d" else None)
+    cases = [FlightCondition(V_inf=30., alpha=np.radians(a), h=height if model == "panel3d" else None)
              for a in (1., 2.)]
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -350,7 +423,7 @@ def _check_sweep(actual, expected):
 
 
 @pytest.mark.slow
-def test_identical_providers_keep_both_full_grid_warning_sets(monkeypatch):
+def test_identical_providers_keep_both_full_grid_warning_sets(monkeypatch, isolated_batch):
     """A shared 81-angle solution must give each provider its own failures and summary."""
     monkeypatch.setattr(gpu, "_device", "cpu")
     wing = make_rectangular_wing(shape="0012")
@@ -371,7 +444,7 @@ def test_identical_providers_keep_both_full_grid_warning_sets(monkeypatch):
     _check_sweep(actual, reference)
 
 
-def test_shared_sequence_keeps_each_provider_and_the_next_section(monkeypatch):
+def test_shared_sequence_keeps_each_provider_and_the_next_section(monkeypatch, isolated_batch):
     """The third section has different transition inputs, a different gap and different warnings."""
     monkeypatch.setattr(gpu, "_device", "cpu")
     angles = np.arange(-2., 3.)
@@ -428,7 +501,7 @@ def test_shared_sequence_keeps_each_provider_and_the_next_section(monkeypatch):
     assert not np.shares_memory(resolver._memo[0].Cl_data, resolver._memo[1].Cl_data)
 
 
-def test_shared_cuda_retry_replays_the_direct_reason_once_per_request(monkeypatch):
+def test_shared_cuda_retry_replays_the_direct_reason_once_per_request(monkeypatch, isolated_batch):
     """A failed device sequence needs one direct solution even with two providers."""
     monkeypatch.setattr(gpu, "_device", "gpu")
     monkeypatch.setattr(gpu, "available", lambda: True)
@@ -467,11 +540,165 @@ def test_shared_cuda_retry_replays_the_direct_reason_once_per_request(monkeypatc
     assert resolver._source_dropped == {0: 1, 1: 1}
 
 
+def test_nested_source_uses_the_context_outside_the_recorder(monkeypatch, isolated_batch):
+    """A nested direct job must run outside the context that records the outer batch."""
+    marker = ContextVar("recorder", default=False)
+    source = v2d.Ventorum2DPolarSource(cache=False)
+    monkeypatch.setattr(ac, "SOURCE_ALPHAS_DEG", np.arange(-1., 2.))
+    direct = []
+
+    def solve(shape, angles, re, **kwargs):
+        direct.append(marker.get())
+        return _sweep([_row(a, re) for a in angles])
+
+    def batch(cases, **kwargs):
+        token = marker.set(True)
+        try:
+            ac._StripPolars(source, None)._run_jobs({0: _jobs(source)[0]})
+            assert marker.get()
+        finally:
+            marker.reset(token)
+        return viscous_batch.ViscousBatchResult([_row(c.alpha, c.Re) for c in cases])
+
+    monkeypatch.setattr(v2d, "solve_viscous", solve)
+    monkeypatch.setattr(viscous_batch, "solve_viscous_batch", batch)
+    ac._StripPolars(source, None)._run_jobs(_jobs(source))
+    assert direct == [False]
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("nested", [False, True], ids=["overlap", "nested"])
+def test_provider_warnings_stay_with_the_call(monkeypatch, nested):
+    """Interleave two real sweeps. Each provider must receive its own direct summary."""
+    angles = np.array([-5., -2., 0., 2., 5.])
+    monkeypatch.setattr(ac, "SOURCE_ALPHAS_DEG", angles)
+    monkeypatch.setattr(gpu, "_device", "cpu")
+    monkeypatch.setattr(ac, "run_source_jobs", lambda run, jobs, shapes: list(map(run, jobs)))
+    providers = [[v2d.Ventorum2DPolarSource(cache=False, n_panels=120, ncrit=n) for _ in range(2)]
+                 for n in (9., 7.)]
+    expected = {}
+    for pair in providers:
+        with warnings.catch_warnings(record=True) as notes:
+            warnings.simplefilter("always")
+            pair[0].polar("0012", 1e6, angles)
+        assert len(notes) == 1 and notes[0].category is v2d.TransitionResolutionWarning
+        for src in pair:
+            expected[src] = [(notes[0].category, str(notes[0].message))]
+    assert expected[providers[0][0]] != expected[providers[1][0]]
+
+    pending = []
+    received = {}
+    markers = []
+    finish = v2d.Ventorum2DPolarSource._finish
+    solve = v2d.solve_viscous
+    batch = viscous_batch.solve_viscous_batch
+    entered = [threading.Event(), threading.Event()]
+    done = threading.Event()
+
+    def display(message, category, *args, **kwargs):
+        if category is UserWarning:
+            markers.append(str(message))
+        else:
+            pending.append((category, str(message)))
+
+    def record(src, sweep, result):
+        # Only one solver emits at a time. Its warnings precede its own polar.
+        received[src] = pending.copy()
+        pending.clear()
+        return finish(src, sweep, result)
+
+    def run(i):
+        jobs = {k: (src, "0012", 1e6, None, None) for k, src in enumerate(providers[i])}
+        resolver = ac._StripPolars(providers[i][0], None)
+        resolver._run_jobs(jobs)
+        for key, src in enumerate(providers[i]):
+            assert resolver._memo[key].provider is src
+
+    def enter(ncrit):
+        i = 0 if ncrit == 9. else 1
+        if entered[i].is_set():
+            return
+        entered[i].set()
+        if i == 0:
+            if nested:
+                run(1)
+            else:
+                assert entered[1].wait(240)
+            warnings.warn("during solve", UserWarning, stacklevel=2)
+        elif not nested:
+            assert done.wait(240)
+
+    def direct(*args, **kwargs):
+        enter(kwargs["ncrit"])
+        return solve(*args, **kwargs)
+
+    def grouped(cases, **kwargs):
+        enter(cases[0].ncrit)
+        return batch(cases, **kwargs)
+
+    def second():
+        assert entered[0].wait(240)
+        run(1)
+
+    monkeypatch.setattr(v2d.Ventorum2DPolarSource, "_finish", record)
+    monkeypatch.setattr(v2d, "solve_viscous", direct)
+    monkeypatch.setattr(viscous_batch, "solve_viscous_batch", grouped)
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        warnings.showwarning = display
+        if nested:
+            run(0)
+        else:
+            # A enters, B enters, A exits, B exits.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(second)
+                try:
+                    run(0)
+                finally:
+                    done.set()
+                future.result()
+        warnings.warn("after solve", UserWarning, stacklevel=2)
+        assert warnings.showwarning is display
+    assert markers == ["during solve", "after solve"]
+    assert received == expected
+    assert pending == []
+
+
 @pytest.mark.gpu
 @pytest.mark.slow
 @pytest.mark.parametrize("options", [{}, {"tol": 3.979626628236588e-10, "max_iter": 2}])
-def test_panel_sweep_keeps_serial_stopping_decisions(monkeypatch, caplog, options):
+def test_panel_sweep_keeps_serial_stopping_decisions(monkeypatch, isolated_batch, caplog, options):
     """Compare the CUDA panel solve with direct sections at the usual and boundary tolerances."""
+    devices = _panel_sweep(monkeypatch, caplog, options, flap=True)
+    assert devices == ["cpu", "cpu"]
+    assert "V1 stopping decisions" in caplog.text
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+def test_clean_panel_sweep_keeps_serial_stopping_decisions(monkeypatch, isolated_batch, caplog):
+    """Probe the free-air residual between the two float64 results at the iteration limit."""
+    options = {"tol": 1.300320962016599e-12, "max_iter": 2}
+    devices = _panel_sweep(monkeypatch, caplog, options, flap=False)
+    assert devices == ["cpu"]
+    assert "V1 stopping decisions" in caplog.text
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+def test_clean_panel_sweep_with_native_warning_mode(monkeypatch, caplog):
+    """Exercise the actual interpreter dispatch at the same boundary."""
+    monkeypatch.setattr(ac, "run_source_jobs", lambda run, jobs, shapes: list(map(run, jobs)))
+    devices = _panel_sweep(monkeypatch, caplog, {"tol": 1.300320962016599e-12, "max_iter": 2}, flap=False)
+    assert "V1 stopping decisions" in caplog.text
+    if v2d._CONTEXT_AWARE_WARNINGS:
+        assert devices == ["cpu"]
+    else:
+        assert devices == []
+        assert "warning" in caplog.text
+
+
+def _panel_sweep(monkeypatch, caplog, options, *, flap):
     if not gpu.available():
         pytest.skip(gpu.unavailable_reason())
     monkeypatch.setattr(gpu, "_device", "gpu")
@@ -479,9 +706,19 @@ def test_panel_sweep_keeps_serial_stopping_decisions(monkeypatch, caplog, option
     monkeypatch.setattr(ac, "SOURCE_ALPHAS_DEG", np.array([-5., -2., 0., 2., 5.]))
     wing = make_rectangular_wing(shape=airfoil("0012", n_points=121, closed_te=False))
     wing.sections[-1].shape = "2412"
-    wing.controls = [ControlSurface("flap", 0., 1., 0.75, np.radians(3.))]
+    if flap:
+        wing.controls = [ControlSurface("flap", 0., 1., 0.75, np.radians(3.))]
+    options = dict(options, height=1.1 if flap else None)
     settings = SolverSettings(n_panels=3, n_chord=10, spacing="uniform", panel_backend="gpu", panel_cache=False)
     source = v2d.Ventorum2DPolarSource(cache=False, n_panels=120)
+    starts = []
+    evaluate = ac._PanelCoupling.evaluate
+
+    def record_start(coupling, *args, **kwargs):
+        starts.append(None if coupling.previous is None else coupling.previous.copy())
+        return evaluate(coupling, *args, **kwargs)
+
+    monkeypatch.setattr(ac._PanelCoupling, "evaluate", record_start)
     with monkeypatch.context() as direct:
         direct.setattr(v2d, "_strip_batch", lambda *args, **kwargs: None)
         direct.setattr(ac, "run_source_jobs", lambda run, jobs, shapes: list(map(run, jobs)))
@@ -498,6 +735,7 @@ def test_panel_sweep_keeps_serial_stopping_decisions(monkeypatch, caplog, option
         actual, messages = _coupled(wing, settings, source, "panel3d", **options)
     assert all(r.details["dispatch"]["device"] == "gpu" for r in actual)
     _check_sweep(actual, reference)
+    assert len(starts) == 4 and starts[0] is starts[2] is None
+    np.testing.assert_array_equal(starts[3], starts[1])
     assert messages == expected
-    assert devices == ["cpu", "cpu"]
-    assert "V1 stopping decisions" in caplog.text
+    return devices

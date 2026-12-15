@@ -537,11 +537,12 @@ class _StripPolars:
     :meth:`resolve` call, and :meth:`fallback_note` gives the trust note.
     """
 
-    def __init__(self, polars: Any, aircraft: Aircraft) -> None:
+    def __init__(self, polars: Any, aircraft: Aircraft, *, coupled: bool = False) -> None:
         if polars is None:
             raise ValueError("polars must be a PolarTable, a SectionPolarSource, an airfoil or a dict.")
         self.polars = polars
         self.aircraft = aircraft
+        self._coupled = coupled
         self._memo: dict[Any, TabulatedAirfoil] = {}
         self._source_dropped: dict[Any, int] = {}
         self._last_dropped: dict[int, int] = {}
@@ -914,6 +915,14 @@ class _StripPolars:
         if not jobs:
             return
 
+        from ventorum.aero.polar_source_v2d import _strip_batch, _warning_caller
+
+        # A solver callback can request another set of polars. Even a
+        # single direct job must bypass the outer warning recorder.
+        caller = _warning_caller.get()
+        if caller is not None:
+            return caller.copy().run(self._run_jobs, jobs)
+
         def run(item):
             key, (src, section, re_s, flap, h_arg) = item
             kwargs: dict[str, Any] = {"flap": flap}
@@ -930,9 +939,7 @@ class _StripPolars:
         batch = None
         shapes = all(_takes_shape(job[0]) for job in jobs.values())
         if len(jobs) > 1 and shapes:
-            from ventorum.aero.polar_source_v2d import _strip_batch
-
-            batch = _strip_batch(list(jobs.values()), SOURCE_ALPHAS_DEG)
+            batch = _strip_batch(list(jobs.values()), SOURCE_ALPHAS_DEG, self._coupled)
         if batch is None:
             results = run_source_jobs(run, list(jobs.items()), shapes)
         else:
@@ -3058,7 +3065,7 @@ def solve_viscous(
         return []
 
     solver = make_solver("vlm" if model_str == "vlm" else "linear")
-    resolver = _StripPolars(polars, aircraft_obj)
+    resolver = _StripPolars(polars, aircraft_obj, coupled=True)
     fact = _Factorization()
     in_ground = any(c.h is not None for c in cond_list)
     warned: set[str] = set()
@@ -3333,7 +3340,7 @@ class _PanelCoupling:
             geometry.mesh, self.maps, self.lattice, self.strips, curves=True,
         )
         self.geometry = geometry
-        self.resolver = _StripPolars(self.polars, aircraft)
+        self.resolver = _StripPolars(self.polars, aircraft, coupled=not self.moment_only)
         if self.moment_only:
             # Keep the native panel solve. No strip response or lift target is needed.
             return

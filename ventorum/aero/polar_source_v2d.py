@@ -60,10 +60,12 @@ import functools
 import hashlib
 import inspect
 import logging
+import sys
 import warnings
 from collections import defaultdict, deque
 from collections.abc import Sequence
 from contextlib import contextmanager
+from contextvars import Context, ContextVar, copy_context
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -105,6 +107,11 @@ _FINGERPRINT_PACKAGES = ("panel2d", "ibl2d", "airfoil")
 #: Inputs of the 2D solver that :meth:`Ventorum2DPolarSource.polar` sets
 #: itself; they are not accepted as options.
 _NAMED_SOLVER_INPUTS = frozenset({"bodies", "alpha_deg", "Re", "mach", "height"})
+
+# The public batch returns rows but emits its diagnostics as warnings.
+# A process-wide recorder can take warnings from any other thread.
+_CONTEXT_AWARE_WARNINGS = bool(getattr(sys.flags, "context_aware_warnings", False))
+_warning_caller: ContextVar[Context | None] = ContextVar("v2d_warning_caller", default=None)
 
 
 def _first_reason(result: Any) -> str:
@@ -380,6 +387,9 @@ def _source_warning(note):
 @contextmanager
 def _capture_warnings():
     """Keep the solver messages for replay. Report them immediately on an error."""
+    # A nested source call must deliver its warnings to the original
+    # caller, outside this batch's recorder.
+    token = _warning_caller.set(copy_context())
     try:
         with warnings.catch_warnings(record=True) as notes:
             warnings.filterwarnings("always", message="^solve_viscous(_batch)?:")
@@ -389,14 +399,17 @@ def _capture_warnings():
         for note in notes:
             _source_warning(note)
         raise
+    finally:
+        _warning_caller.reset(token)
 
 
-def _strip_batch(jobs, angles) -> list[_SourcePolar] | None:
+def _strip_batch(jobs, angles, coupled=False) -> list[_SourcePolar] | None:
     """Solve independent live strip sweeps on the common grid [deg].
 
     Keep each continuation sequence intact. The CPU batch uses the
-    measured panel2d worker plan. Use float64 also on an explicit GPU
-    request because these rows set the slopes of the strip equations.
+    measured panel2d worker plan. Use the direct sources if the
+    interpreter cannot record the warnings of this call in isolation.
+    Coupled solves need the reference arithmetic for the strip residual.
     """
     from ventorum.panel2d import vii
 
@@ -408,6 +421,22 @@ def _strip_batch(jobs, angles) -> list[_SourcePolar] | None:
         return None
 
     from ventorum import gpu
+
+    device = "cuda" if gpu.get_device() == "gpu" and gpu.available() else "cpu"
+    if device == "cuda" and (coupled or any(flap is not None and height is not None
+                                            for _, _, _, flap, height in jobs)):
+        # Even a converged clean section can change which side of the
+        # tolerance a residual falls on. This also changes the next start.
+        logging.getLogger(__name__).debug(
+            "Use CPU float64 for live 2D sections to preserve V1 stopping decisions."
+        )
+        device = "cpu"
+    if not _CONTEXT_AWARE_WARNINGS:
+        logging.getLogger(__name__).debug(
+            "Use direct 2D sources because warning capture is process-wide."
+        )
+        return None
+
     from ventorum.panel2d.viscous_batch import ViscousCase, solve_viscous_batch
 
     requests = []
@@ -425,14 +454,6 @@ def _strip_batch(jobs, angles) -> list[_SourcePolar] | None:
             cases.extend(ViscousCase(sweep.shape, float(a), re, height=height, **opts) for a in sweep.angles)
         requests.append((src, sweep, indices[key]))
 
-    device = "cuda" if gpu.get_device() == "gpu" and gpu.available() else "cpu"
-    if device == "cuda" and any(flap is not None and height is not None for _, _, _, flap, height in jobs):
-        # Round-off in a converged flapped section near the ground can
-        # change the next start, even when every row passes the 2D checks.
-        logging.getLogger(__name__).debug(
-            "Use CPU float64 for flapped 2D sections in ground effect to preserve V1 stopping decisions."
-        )
-        device = "cpu"
     with _capture_warnings() as notes:
         rows = solve_viscous_batch(cases, device=device, dtype="float64")
 
