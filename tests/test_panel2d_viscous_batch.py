@@ -124,6 +124,29 @@ def test_batch_cpu_float64_equals_sequential():
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_batch_mixed_trailing_edges(device):
+    """Keep the source matrices of sharp and blunt sections separate on a warm start."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    shapes = [airfoil("2412", closed_te=closed) for closed in (False, True)]
+    angles = [0.0, 2.0]
+    cases = [ViscousCase(shape, a, 1e6, tol=TOL) for a in angles for shape in shapes]
+    batch = solve_viscous_batch(cases, device=device, dtype=torch.float64)
+    assert np.all(batch.converged), batch.reason
+    for i, shape in enumerate(shapes):
+        sweep = solve_viscous(shape, angles, 1e6, tol=TOL)
+        assert np.all(sweep.converged), sweep.reason
+        for j, a in enumerate(angles):
+            row = batch[j * len(shapes) + i]
+            assert row.alpha == a
+            np.testing.assert_array_equal(row.coordinates, shape.coords)
+            for name in ("Cl", "Cd", "Cm", "transition_positions", "Cp", "ue"):
+                np.testing.assert_allclose(getattr(row, name), getattr(sweep, name)[j], rtol=0.0, atol=1e-8)
+            np.testing.assert_allclose(row.wake["ue"], sweep.wake[j]["ue"], rtol=0.0, atol=1e-8)
+
+
+@pytest.mark.slow
 def test_batch_reports_failures():
     """A case that cannot converge is reported per case (converged False, reason, residual)."""
     coords = airfoil("0012").repanel(n_panels=80).coords

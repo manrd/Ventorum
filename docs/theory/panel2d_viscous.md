@@ -241,10 +241,25 @@ and sets its mass defect to zero.
 
 Use $u_e=\pm\gamma$ at the airfoil nodes, with the sign of the side.
 The first wake station uses the upper trailing-edge speed. The Kutta
-condition makes both outgoing speeds equal. For a sharp edge use
-the single stream-function equation and the mean speed from
-[](panel2d.md), also for the sensitivity to each wake source. The
-thickness sums at the join then conserve the mass defect.
+condition makes both outgoing speeds equal. At a closed edge, keep one
+stream-function equation at the join. Replace its duplicate by the
+extrapolation of the mean outgoing speed (M. Drela, 1989 and
+W. Oosthuizen, 2023, eq. 2.48). For unequal panels, Ventorum uses
+the length ratios in [](panel2d.md). The two thickness sums at the
+join then conserve the mass defect.
+
+The standalone and coupled solvers use the same matrix. The free
+stream and each body and wake source satisfy the same edge conditions
+(K. J. Fidkowski, 2022, section III). To check the final coupled state,
+compute the body sources from the surface mass defects. Use them in
+the standalone solve. Add the response to the wake sources computed
+from the wake mass defects. The magnitude of this sum must give the
+coupled speed at each body node. At both ends it must also give the
+speed at the first wake station. This check tests consistency. It
+cannot distinguish two solutions of the same discrete equations.
+To check for this problem, compare a single angle with a sweep to
+that angle on the same mesh. Check the wake mass defect and the
+loads on a finer mesh if the two starts give different results.
 
 At an interior wake node $j$, interpolate the regular velocity between
 the adjacent panel midpoints. The two distances are $L_{j-1}/2$ and
@@ -870,7 +885,26 @@ Without this entry the CPU batch keeps the pass order below. The table
 default also respects the CPU budget. CUDA and float32 keep the pass
 order with or without a profile.
 
-`solve_viscous_batch` (`ventorum/panel2d/viscous_batch.py`) runs the same algorithm with torch on the CPU or on CUDA. Cases with the same geometry, Reynolds number, height and transition settings form sequences; pass $p$ solves the $p$-th angle of every sequence; the cases of a pass with the same node and wake counts form one batched Newton iteration (the compiled kernels evaluate the residuals and Jacobians on the host in float64; the device assembles the dense matrices and computes $D$, the edge velocities and the Newton steps with `torch.linalg.solve`; converged cases leave the active set). Failed first attempts and the first angle of each sequence follow the sequential fallback path, one case at a time. In float64 the batch equals the sequential solver; in float32 the residual stops near the float32 round-off level, and a case that does not reach the tolerance is reported with its residual.
+`solve_viscous_batch` (`ventorum/panel2d/viscous_batch.py`) groups cases
+with the same geometry, Reynolds number, height and transition settings
+into sequences. Pass $p$ solves the $p$-th angle of each sequence.
+The first angle and the fallback attempts follow the sequential path.
+
+Warm starts can share a Newton iteration when the solver limits and the
+counts of body nodes, wake stations and source panels agree. A blunt
+edge adds a gap panel. Its viscous source is zero, but it still has a
+row in $B$ and a column in $S$. Thus a batch can contain sharp and
+blunt sections with the same node count. They use separate Newton
+groups on both the CPU and CUDA. Results keep the input order.
+
+The compiled kernels evaluate the residuals and Jacobians on the host
+in float64. The device assembles the dense matrices and computes $D$,
+the edge velocities and the Newton steps. The torch path uses
+`torch.linalg.solve`. The CPU path in float64 uses numpy arrays.
+Converged cases leave the active set. In float64 the batch agrees
+with the sequential solver.
+In float32 the residual can stop near the round-off level. The result
+reports the residual if a case fails to reach the tolerance.
 
 ## Comparison with XFOIL 6.99 (black box)
 
@@ -899,7 +933,7 @@ stay as they are.
 
 ## Verification
 
-`tests/test_panel2d_viscous.py`, `tests/test_panel2d_viscous_wake.py`, `tests/test_panel2d_base_drag.py`, `tests/test_panel2d_viscous_batch.py`, `tests/test_panel2d_flap_continuation.py`.
+`tests/test_panel2d_viscous.py`, `tests/test_panel2d_sharp.py`, `tests/test_panel2d_viscous_wake.py`, `tests/test_panel2d_base_drag.py`, `tests/test_panel2d_viscous_batch.py`, `tests/test_panel2d_flap_continuation.py`.
 
 ## References
 
@@ -911,8 +945,9 @@ stay as they are.
 - M. J. Lighthill, "On displacement thickness", Journal of Fluid Mechanics 4, 1958, pp. 383-392.
 - J. Katz and A. Plotkin, Low-Speed Aerodynamics, 2nd ed., Cambridge University Press, 2001, chapters 10 and 11.
 - M. Drela and M. B. Giles, [Viscous-inviscid analysis of transonic and low Reynolds number airfoils](https://people.maths.ox.ac.uk/~gilesm/files/aiaa87b.pdf), AIAA Journal 25(10), 1987, pp. 1347-1355.
-- M. Drela, "XFOIL: An analysis and design system for low Reynolds number airfoils", Lecture Notes in Engineering 54, Springer, 1989, pp. 1-12.
-- K. J. Fidkowski, [A Coupled Inviscid-Viscous Airfoil Analysis Solver, Revisited](https://websites.umich.edu/kfid/MYPUBS/Fidkowski_2021_AIAAJ.pdf#page=6), AIAA Journal 60(5), 2022, pp. 2961-2971, section IV.C.
+- M. Drela, [XFOIL: An analysis and design system for low Reynolds number airfoils](https://doi.org/10.1007/978-3-642-84010-4_1), Lecture Notes in Engineering 54, Springer, 1989, pp. 1-12.
+- W. Oosthuizen, [Improvement of XFOIL lift and drag predictions](https://repository.nwu.ac.za/server/api/core/bitstreams/d3f3200f-387f-4e29-b5eb-c88e22e4410a/content#page=28), North-West University, 2023, p. 16.
+- K. J. Fidkowski, [A Coupled Inviscid-Viscous Airfoil Analysis Solver, Revisited](https://websites.umich.edu/kfid/MYPUBS/Fidkowski_2021_AIAAJ.pdf#page=5), AIAA Journal 60(5), 2022, pp. 2961-2971, sections III and IV.C.
 - P. J. Roache, "Verification and Validation in Computational Science and Engineering", Hermosa Publishers, 1998, chapter 5.
 - H. B. Squire and A. D. Young, "The calculation of the profile drag of aerofoils", ARC R and M 1838, 1938.
 - K. Levenberg, "A method for the solution of certain non-linear problems in least squares", Quarterly of Applied Mathematics 2, 1944, pp. 164-168.
