@@ -3340,7 +3340,9 @@ class _PanelCoupling:
             geometry.mesh, self.maps, self.lattice, self.strips, curves=True,
         )
         self.geometry = geometry
-        self.resolver = _StripPolars(self.polars, aircraft, coupled=not self.moment_only)
+        # The moment-only solve also uses the section coefficients in
+        # the final loads. Keep the same 2D arithmetic as the direct source.
+        self.resolver = _StripPolars(self.polars, aircraft, coupled=True)
         if self.moment_only:
             # Keep the native panel solve. No strip response or lift target is needed.
             return

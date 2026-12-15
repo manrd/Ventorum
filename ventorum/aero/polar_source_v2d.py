@@ -343,8 +343,8 @@ def _strip_warnings(groups, notes):
     inputs = defaultdict(deque)
     prefix = "solve_viscous_batch: alpha = "
     for note in notes:
-        text = str(note.message)
-        if note.category is TransitionResolutionWarning:
+        text = str(note)
+        if isinstance(note, TransitionResolutionWarning):
             summaries.append(note)
         elif text.startswith(prefix):
             angle, _, reason = text[len(prefix):].partition(" deg")
@@ -371,7 +371,7 @@ def _strip_warnings(groups, notes):
                              for key, _, limit in _RESOLUTION_CHECKS for value in getattr(r, key)):
             issued.append(summaries.popleft())
         output.append(issued)
-    # Pass through warnings that do not belong to a result row.
+    # Keep any solver diagnostic that has no matching row.
     for queue in (*inputs.values(), *angles.values(), summaries):
         for note in queue:
             _source_warning(note)
@@ -380,23 +380,83 @@ def _strip_warnings(groups, notes):
 
 def _source_warning(note):
     """Keep the category and public text of a direct source warning."""
-    message = str(note.message).replace("solve_viscous_batch:", "solve_viscous:", 1)
-    warnings.warn(message, note.category, stacklevel=3)
+    message = str(note).replace("solve_viscous_batch:", "solve_viscous:", 1)
+    warnings.warn(message, type(note), stacklevel=2)
+
+
+class _SectionDiagnostics:
+    """Match the message and category of a 2D diagnostic in a local warning filter.
+
+    The warning filter calls the message pattern before the category
+    check. Save a message only when both parts match. In particular, a
+    different warning class can quote the text of a solver diagnostic.
+    """
+
+    def __init__(self, solver):
+        self.prefix = solver + ": "
+        self.notes = []
+        self.pending = None
+
+    def match(self, text):
+        """Select the messages of the solver that runs in this context."""
+        self.pending = None
+        if text.startswith(("Irregular leading-edge curvature.", "Irregular surface curvature.")):
+            self.pending = UserWarning(text)
+        elif text.startswith(self.prefix):
+            detail = text[len(self.prefix):]
+            if detail.startswith("transition resolution:"):
+                self.pending = TransitionResolutionWarning(text)
+            elif detail.startswith("alpha = ") and detail.partition(" deg")[2].startswith(
+                (" did not converge:", ": near-wake sawtooth:", ": transition rule:")
+            ):
+                self.pending = UserWarning(text)
+        return self.pending is not None
+
+    def __subclasscheck__(self, category):
+        pending = self.pending
+        self.pending = None
+        if type(pending) is not category:
+            return False
+        # A callback can quote a solver warning verbatim. Only the
+        # solver entry point and its 2D helpers own these diagnostics.
+        issuer = sys._getframe(1)
+        if ((issuer.f_back is None or issuer.f_back.f_code is not _strip_batch.__code__)
+                and not issuer.f_globals.get("__name__", "").startswith("ventorum.panel2d.")):
+            return False
+        self.notes.append(pending)
+        return True
+
+
+def _warning_filters():
+    """Return the active filter list on interpreters with local or global filters."""
+    get_filters = getattr(warnings, "_get_filters", None)
+    return get_filters() if get_filters is not None else warnings.filters
 
 
 @contextmanager
-def _capture_warnings():
-    """Keep the solver messages for replay. Report them immediately on an error."""
+def _capture_warnings(solver):
+    """Collect solver diagnostics without replacing the caller's warning handler."""
     # A nested source call must deliver its warnings to the original
     # caller, outside this batch's recorder.
     token = _warning_caller.set(copy_context())
+    diagnostics = _SectionDiagnostics(solver)
     try:
-        with warnings.catch_warnings(record=True) as notes:
-            warnings.filterwarnings("always", message="^solve_viscous(_batch)?:")
-            warnings.filterwarnings("always", message="^Irregular .* curvature")
-            yield notes
+        previous = _warning_filters()
+        with warnings.catch_warnings():
+            filters = _warning_filters()
+            if filters is previous:
+                # The interpreter does not expose the local filter list.
+                yield None
+                return
+            # Use the same object for the message and category checks.
+            # A non-match goes straight to the caller's filters and handler.
+            filters.insert(0, ("ignore", diagnostics, diagnostics, None, 0))
+            mutated = getattr(warnings, "_filters_mutated", None)
+            if mutated is not None:
+                mutated()
+            yield diagnostics.notes
     except Exception:
-        for note in notes:
+        for note in diagnostics.notes:
             _source_warning(note)
         raise
     finally:
@@ -409,7 +469,7 @@ def _strip_batch(jobs, angles, coupled=False) -> list[_SourcePolar] | None:
     Keep each continuation sequence intact. The CPU batch uses the
     measured panel2d worker plan. Use the direct sources if the
     interpreter cannot record the warnings of this call in isolation.
-    Coupled solves need the reference arithmetic for the strip residual.
+    V1 needs the reference arithmetic for strip residuals and moments.
     """
     from ventorum.panel2d import vii
 
@@ -428,7 +488,7 @@ def _strip_batch(jobs, angles, coupled=False) -> list[_SourcePolar] | None:
         # Even a converged clean section can change which side of the
         # tolerance a residual falls on. This also changes the next start.
         logging.getLogger(__name__).debug(
-            "Use CPU float64 for live 2D sections to preserve V1 stopping decisions."
+            "Use CPU float64 for live 2D sections to preserve V1 stopping decisions and section moments."
         )
         device = "cpu"
     if not _CONTEXT_AWARE_WARNINGS:
@@ -454,7 +514,10 @@ def _strip_batch(jobs, angles, coupled=False) -> list[_SourcePolar] | None:
             cases.extend(ViscousCase(sweep.shape, float(a), re, height=height, **opts) for a in sweep.angles)
         requests.append((src, sweep, indices[key]))
 
-    with _capture_warnings() as notes:
+    with _capture_warnings("solve_viscous_batch") as notes:
+        if notes is None:
+            logging.getLogger(__name__).debug("Use direct 2D sources because local warning filters are unavailable.")
+            return None
         rows = solve_viscous_batch(cases, device=device, dtype="float64")
 
     size = len(sweeps[0].angles)
@@ -466,7 +529,7 @@ def _strip_batch(jobs, angles, coupled=False) -> list[_SourcePolar] | None:
         # reason. Only that sequence needs the direct continuation.
         if device == "cuda" and any(not r.converged or any(t in r.reason for t in _UNUSABLE_NOTES)
                                     for r in group):
-            with _capture_warnings() as issued:
+            with _capture_warnings("solve_viscous") as issued:
                 res = solve_viscous(sweep.shape, sweep.angles, sweep.inputs["Re"], mach=0.0,
                                     height=sweep.inputs["height"], **sweep.settings)
         else:

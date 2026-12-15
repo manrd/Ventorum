@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import threading
 import warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -179,6 +180,128 @@ def test_batch_keeps_input_warning_even_on_error(monkeypatch, isolated_batch, fa
                 resolver._run_jobs(_jobs(source))
         else:
             resolver._run_jobs(_jobs(source))
+
+
+def test_batch_leaves_observer_warnings_at_their_original_sites(monkeypatch, isolated_batch):
+    """The default filter must see both lines before the batch returns."""
+    class ObserverWarning(UserWarning):
+        pass
+
+    source = v2d.Ventorum2DPolarSource(cache=False)
+    monkeypatch.setattr(ac, "SOURCE_ALPHAS_DEG", np.arange(-1., 2.))
+    sites = []
+
+    def batch(cases, **kwargs):
+        first = sys._getframe().f_lineno + 1
+        warnings.warn("observer", ObserverWarning, stacklevel=1)
+        warnings.warn("observer", ObserverWarning, stacklevel=1)
+        sites.extend([first, first + 1])
+        assert len(caught) == 2
+        return viscous_batch.ViscousBatchResult([_row(c.alpha, c.Re) for c in cases])
+
+    monkeypatch.setattr(viscous_batch, "solve_viscous_batch", batch)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("default")
+        ac._StripPolars(source, None)._run_jobs(_jobs(source))
+        sites.append(sys._getframe().f_lineno + 1)
+        warnings.warn("observer", ObserverWarning, stacklevel=1)
+    assert len(sites) == 3
+    assert [(w.filename, w.lineno, w.category, str(w.message)) for w in caught] == [
+        (__file__, line, ObserverWarning, "observer") for line in sites
+    ]
+
+
+def test_batch_only_records_its_own_diagnostics(monkeypatch, isolated_batch):
+    """Keep the original category and filters even when a message resembles a solver note."""
+    source = v2d.Ventorum2DPolarSource(cache=False)
+    text = "solve_viscous_batch: alpha = 0 deg did not converge: test"
+
+    def observer():
+        warnings.warn(text, UserWarning, stacklevel=1)
+
+    def batch(cases, **kwargs):
+        observer()
+        warnings.warn(text, RuntimeWarning, stacklevel=1)
+        warnings.warn("solve_viscous_batch: observer", UserWarning, stacklevel=1)
+        warnings.warn("solve_viscous_batch: alpha = 0 deg did not converge: budget", UserWarning, stacklevel=2)
+        raise ValueError("invalid section")
+
+    monkeypatch.setattr(viscous_batch, "solve_viscous_batch", batch)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="invalid section"):
+            ac._StripPolars(source, None)._run_jobs(_jobs(source))
+    assert [(w.category, str(w.message)) for w in caught] == [
+        (UserWarning, text), (RuntimeWarning, text), (UserWarning, "solve_viscous_batch: observer"),
+        (UserWarning, "solve_viscous: alpha = 0 deg did not converge: budget"),
+    ]
+    assert caught[0].filename == caught[1].filename == __file__
+    assert caught[2].filename == __file__
+    assert caught[3].filename == v2d.__file__
+
+
+def test_hidden_local_filters_keep_direct_sources(monkeypatch, isolated_batch):
+    """Never install a recorder in a filter list shared with the caller."""
+    shared = warnings.filters.copy()
+    monkeypatch.setattr(v2d, "_warning_filters", lambda: shared)
+    monkeypatch.setattr(ac, "run_source_jobs", lambda run, jobs, shapes: list(map(run, jobs)))
+    monkeypatch.setattr(ac, "SOURCE_ALPHAS_DEG", np.arange(-1., 2.))
+    source = v2d.Ventorum2DPolarSource(cache=False)
+    calls = []
+
+    def solve(shape, angles, re, **kwargs):
+        calls.append(re)
+        return _sweep([_row(a, re) for a in angles])
+
+    monkeypatch.setattr(v2d, "solve_viscous", solve)
+    ac._StripPolars(source, None)._run_jobs(_jobs(source))
+    assert calls == [1e6, 2e6]
+    assert shared == warnings.filters
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("action", ["always", "ignore", "error"])
+def test_resolver_respects_source_warning_filter(monkeypatch, isolated_batch, action):
+    """Apply the caller's module filter to the real summaries of both providers."""
+    monkeypatch.setattr(gpu, "_device", "cpu")
+    monkeypatch.setattr(ac, "SOURCE_ALPHAS_DEG", np.array([-5., -2., 0., 2., 5.]))
+    monkeypatch.setattr(ac, "run_source_jobs", lambda run, jobs, shapes: list(map(run, jobs)))
+    sources = [v2d.Ventorum2DPolarSource(cache=False, n_panels=120, ncrit=n) for n in (9., 7.)]
+    jobs = {i: (src, "0012", 1e6, None, None) for i, src in enumerate(sources)}
+    batches = []
+    batch = viscous_batch.solve_viscous_batch
+
+    def record(cases, **kwargs):
+        batches.append(len(cases))
+        return batch(cases, **kwargs)
+
+    def resolve():
+        resolver = ac._StripPolars(sources[0], None, coupled=True)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            warnings.filterwarnings(action, category=v2d.TransitionResolutionWarning,
+                                    module=r"^ventorum\.aero\.polar_source_v2d$")
+            error = None
+            if action == "error":
+                with pytest.raises(v2d.TransitionResolutionWarning) as exc:
+                    resolver._run_jobs(jobs)
+                error = exc.type, str(exc.value)
+            else:
+                resolver._run_jobs(jobs)
+        return error, [(w.filename, w.category, str(w.message)) for w in caught]
+
+    with monkeypatch.context() as direct:
+        direct.setattr(v2d, "_strip_batch", lambda *args, **kwargs: None)
+        expected = resolve()
+    if action == "always":
+        assert len(expected[1]) == 2
+        assert all(filename == v2d.__file__ and category is v2d.TransitionResolutionWarning
+                   for filename, category, _ in expected[1])
+    else:
+        assert expected[1] == []
+    monkeypatch.setattr(viscous_batch, "solve_viscous_batch", record)
+    assert resolve() == expected
+    assert batches == [2 * len(ac.SOURCE_ALPHAS_DEG)]
 
 
 def test_reordered_rows_keep_the_nearest_unused_angle(monkeypatch):
@@ -698,6 +821,37 @@ def test_clean_panel_sweep_with_native_warning_mode(monkeypatch, caplog):
         assert "warning" in caplog.text
 
 
+@pytest.mark.gpu
+@pytest.mark.slow
+def test_moment_only_keeps_direct_sections_and_couples(monkeypatch, isolated_batch, caplog):
+    """Keep the CPU section bits when the pressure loads come from CUDA."""
+    devices = _panel_sweep(monkeypatch, caplog, {"decambering": "moment_only"}, flap=False)
+    assert devices == ["cpu"]
+    assert "section moments" in caplog.text
+
+
+def _check_moment_only(actual, expected):
+    """Compare pressure loads, local couples and integrated moments at each condition."""
+    for result, ref in zip(actual, expected, strict=True):
+        assert result.converged == ref.converged
+        assert result.iterations == ref.iterations
+        assert result.totals.trust == ref.totals.trust
+        for key in ("CL", "CY", "CDi", "CDi_nearfield", "CDp", "CD_total", "Cm", "Cl", "Cn"):
+            assert getattr(result.totals, key) == getattr(ref.totals, key)
+        for key in ("notes", "strip_flags", "polar_extended", "polar_coverage"):
+            assert result.details[key] == ref.details[key]
+        for key in ("cp", "mu", "sigma", "mu_w", "velocity"):
+            np.testing.assert_array_equal(getattr(result.details["panel_result"], key),
+                                          getattr(ref.details["panel_result"], key))
+        assert np.any(ref.details["moment_applied"]) and np.any(ref.details["delta_cm"])
+        for key in ("moment_applied", "alpha_eff", "post_stall_strips", "outside_table_strips",
+                    "polar_gap_strips", "cm_section_pressure", "cm_section_inviscid", "delta_cm"):
+            np.testing.assert_array_equal(result.details[key], ref.details[key])
+        for surface, base in zip(result.spanwise, ref.spanwise, strict=True):
+            for key in ("Cl", "local_lift", "gamma", "Cd_i", "Cm_section"):
+                np.testing.assert_array_equal(getattr(surface, key), getattr(base, key))
+
+
 def _panel_sweep(monkeypatch, caplog, options, *, flap):
     if not gpu.available():
         pytest.skip(gpu.unavailable_reason())
@@ -734,6 +888,10 @@ def _panel_sweep(monkeypatch, caplog, options, *, flap):
     with caplog.at_level("DEBUG", logger=v2d.__name__):
         actual, messages = _coupled(wing, settings, source, "panel3d", **options)
     assert all(r.details["dispatch"]["device"] == "gpu" for r in actual)
+    if options.get("decambering") == "moment_only":
+        assert len(actual) == 2 and messages == expected
+        _check_moment_only(actual, reference)
+        return devices
     _check_sweep(actual, reference)
     assert len(starts) == 4 and starts[0] is starts[2] is None
     np.testing.assert_array_equal(starts[3], starts[1])
