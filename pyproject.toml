@@ -59,6 +59,13 @@ study = ["jax[cpu]>=0.4,<1"]
 # OpenMDAO components (ventorum.mdo): OpenMDAO (Apache-2.0).
 mdo = ["openmdao>=3.30,<4"]
 
+[tool.setuptools]
+# The source archive also needs generated C files. Keep them out of the wheel.
+include-package-data = false
+
+[tool.setuptools.package-data]
+"ventorum.aero" = ["*.pyx"]
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["ventorum*"]
