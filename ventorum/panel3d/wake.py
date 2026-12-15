@@ -33,7 +33,7 @@ Conventions
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -87,6 +87,56 @@ class PanelWake:
     p_right: np.ndarray
     wake_edges: np.ndarray
     cp_frac: np.ndarray | None = None
+
+
+def _wake_triangles(wake: PanelWake) -> PanelWake:
+    """Split each wake face [m] on diagonal 0 to 2 for the potential kernels.
+
+    A bent face need not be planar. A projection of the four corners can
+    open a gap between two strips. Both triangles have the same strength.
+    The two contributions of their common edge cancel in the velocity.
+    """
+    triangles = wake.panels[:, [[0, 1, 2, 2], [0, 2, 3, 3]]].reshape(-1, 4, 3)
+    indices = [[j for i in strip for j in (2 * i, 2 * i + 1)] for strip in wake.strip_panel_indices]
+    return replace(wake, panels=triangles, strip_panel_indices=indices)
+
+
+def _wake_body_contact(body, faces, n_wake, node_b):
+    """Check both directions of contact on the triangulated surfaces [m].
+
+    Include the shedding body. Exclude only a narrow band at the attached
+    edge of the first row. Use the same diagonal as the doublet integral.
+    """
+    tol = 1e-9 * max(float(np.ptp(body.reshape(-1, 3), axis=0).max()), 1.0)
+    free = faces.copy()
+    first = free[::n_wake]
+    # Corner 0 is pinned. Its pinned neighbour is either 1 or 3.
+    pinned = np.where(np.all(first[:, 1] == node_b, axis=1), 1, 3)
+    rows = np.arange(len(first))
+    for k, end in ((0, 4 - pinned), (pinned, 2)):
+        step = first[rows, end] - first[rows, k]
+        first[rows, k] += step * (8 * tol / np.linalg.norm(step, axis=1))[:, None]
+    # On an isolated rectangular wing all body panels end upstream.
+    keep = np.all((body.max(axis=1) >= free.min(axis=(0, 1)) - tol)
+                  & (body.min(axis=1) <= free.max(axis=(0, 1)) + tol), axis=1)
+    if not keep.any():
+        return False
+    triangles = body[keep][:, [[0, 1, 2], [0, 2, 3]]].reshape(-1, 3, 3)
+    lo, hi = triangles.min(axis=1) - tol, triangles.max(axis=1) + tol
+    wake = free[:, [[0, 1, 2], [0, 2, 3]]].reshape(-1, 3, 3)
+    for start in range(0, len(wake), 32):
+        block = wake[start:start + 32]
+        i, j = np.nonzero(np.all(
+            (block.max(axis=1)[:, None] >= lo) & (block.min(axis=1)[:, None] <= hi), axis=2,
+        ))
+        if not len(i):
+            continue
+        a, b = block[i], triangles[j]
+        for edges, targets in ((a, b), (b, a)):
+            for k in range(3):
+                if np.any(_segment_triangle_hits(edges[:, k - 1], edges[:, k], targets, tol)):
+                    return True
+    return False
 
 
 def largest_streamwise_chord(
