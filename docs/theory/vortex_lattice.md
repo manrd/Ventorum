@@ -562,8 +562,12 @@ The default displacement fraction $\lambda$ is one half. S. C. Smith
 uses simultaneous midpoint updates and permits temporary residual
 growth. If a trial fails the solve or geometry checks, halve the
 fraction up to eight times. Check ground contact, local face orientation
-and possible contact with a different surface or sheet. The latter
-check uses swept face bounds. It can refuse a close pass. These tests
+and possible contact with a different surface or sheet. Check the initial
+sheet and the region swept by each face during an update. For each strip
+of another surface, bound the leading and deflected trailing edges,
+bound and control points, both sets of leg nodes, flap hinges and any
+stored physical mean-line points. The convex hull of these points can
+include empty space, so the test can refuse a close pass. These tests
 cannot certify separation from the parent or exclude all self-contact.
 
 Use the largest undamped slope defect
@@ -577,10 +581,18 @@ limit is 200 updates. These are numerical controls in Ventorum.
 
 Only the real surfaces receive loads. Use the displaced exit trace
 for the [Trefftz sum](forces_and_moments.md). The rays and the pinned
-segment have no alignment test. A separate face-centre normal speed
-checks leakage between the free paths. Convergence of the paths alone
-does not establish a force-free sheet, a converged exit trace or better
-accuracy. Check sensitivity to spacing and free length independently.
+segment have no alignment test. At each free face centre, take the
+absolute normal component of the total velocity and divide by flight
+speed. `face_residual` is the maximum of these ratios. It measures local
+leakage between paths and does not enter the stopping test.
+
+In a VLM case with a raised tail in ground effect, the peak reached
+10.4% of flight speed with 8 main wing strips and 4 tail strips per
+half-span and 4 chordwise panels. It reached 30.5% with 16 and 8 strips
+per half-span and 8 chordwise panels. Both meshes met the stopping test.
+These peaks are local values for this case. Convergence of the paths
+alone does not establish a force-free sheet, a converged exit trace or
+better accuracy. Check sensitivity to spacing and free length independently.
 
 ## Wake outflow in sideslip
 

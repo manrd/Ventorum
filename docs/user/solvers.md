@@ -33,8 +33,11 @@ solves the circulation and loads again as the wake moves.
 :::{warning}
 The relaxed wake is experimental. Use it to inspect geometry and load
 sensitivity. The rigid trust score and uncertainty estimates do not apply.
-Even a converged path can give a poor estimate of induced drag. Check the
-flow through the sheet and the effect of mesh and wake refinement.
+Even a converged path can give a poor estimate of induced drag.
+Flow can still cross the sheet between paths. In a case with a raised
+tail in ground effect, peak leakage rose from 10.4% to 30.5% of flight
+speed on a finer mesh. Both runs converged. Check `wake.face_residual`
+on each mesh before you interpret a load change.
 :::
 
 ```python
@@ -73,7 +76,8 @@ with the square of the number of wake segments.
 1. Inspect `wake.converged` first. On failure the function issues a warning
    and returns the last solved iterate for diagnosis. An invalid initial
    sheet or an unsolvable initial system can raise an error before there
-   is an iterate.
+   is an iterate. For example, the initial sheet can touch a flap hinge
+   even when the bound points and the trailing edge are clear.
 2. Check `wake.residual_history` and `wake.face_residual`. The latter
    measures the peak normal speed between free paths as a fraction of
    flight speed. Inspect close passes and possible crossings in the plot.

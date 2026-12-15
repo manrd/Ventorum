@@ -80,6 +80,33 @@ def _faces(w):
     return np.stack((w[:-1, :-1], w[:-1, 1:], w[1:, 1:], w[1:, :-1]), axis=-2).reshape(-1, 4, 3)
 
 
+def _strip_hulls(lat, surf):
+    """Return the vertices [m] of a conservative contact hull for each strip."""
+    sl = surf.strips
+    # Keep the four corners first for the projection axis in _overlap.
+    # Use the deflected trailing edge. Adjacent strips can have different
+    # leg nodes at a flap edge, so keep both sides of each strip.
+    corners = np.stack((lat.le_left[sl], lat.le_right[sl], lat.te_right[sl], lat.te_left[sl]), axis=1)
+    parts = [corners]
+    for points in (lat.a, lat.b, lat.cp, lat.a_kink, lat.b_kink):
+        if points is not None:
+            parts.append(points.reshape(lat.n_strips, lat.n_chord, 3)[sl])
+
+    # A common leg chain can omit a hinge at a control edge. A projected
+    # tip keeps its physical mean line separately for clearance checks.
+    hinges = lat.geom_cache.get("flap_hinges", {})
+    if hinges:
+        parts.append(np.array([hinges.get(s, corners[i, :2]) for i, s in enumerate(range(sl.start, sl.stop))]))
+    if lat.camber_frames is not None:
+        frame = lat.camber_frames[surf.index]
+        if "profile_points" in frame:
+            xi, height = frame["profile_points"]
+            chord = frame["te"] - frame["le"]
+            profile = frame["le"][:, None] + xi[None, :, None] * chord[:, None] + height[..., None] * frame["normal"][:, None]
+            parts.extend((profile[:-1], profile[1:]))
+    return np.concatenate(parts, axis=1)
+
+
 def _overlap(a, b):
     # Screen the convex hulls of the old and new faces. Disjoint boxes or
     # disjoint projections on a face normal prove a safe pass. A possible
@@ -175,11 +202,7 @@ class _Iteration:
             self.initial.append(np.vstack((w[:1], release[None] + (w[1:] - w[1]))))
             width = self.targets.rc[last]
             self.widths.append(np.r_[width[0], np.minimum(width[:-1], width[1:]), width[-1]])
-            rows = [_edges(lat.le_left[sl], lat.le_right[sl])]
-            for k in range(lat.n_chord):
-                panel = last - lat.n_chord + 1 + k
-                rows.append(_edges(lat.a[panel], lat.b[panel]))
-            self.solids.append(_faces(np.array([*rows, te])))
+            self.solids.append(_strip_hulls(data["lattice"], surf))
 
     def check(self, nodes, old):
         hulls = []
@@ -412,9 +435,13 @@ def _relax(trial, damping, max_iterations):
         else:
             break
         reason = "Iteration limit."
+    leakage = trial.retrace(state, faces=True)[1]
     note = (
         "Experimental relaxed wake. Check mesh, step, free length and face leakage. "
-        "Convergence tests the free paths and loads only. The rigid trust score does not apply."
+        "Convergence tests the free paths and loads only. "
+        f"Peak face leakage in this run is {100 * leakage:.3g}% of flight speed. "
+        "In a converged case with a raised tail in ground effect, peak leakage rose "
+        "from 10.4% to 30.5% of flight speed with mesh refinement. The rigid trust score does not apply."
     )
     if good < 3:
         note += f" Wake did not converge. {reason} Returning the last iterate."
@@ -432,7 +459,7 @@ def _relax(trial, damping, max_iterations):
         good >= 3,
         len(history) - 1,
         history,
-        trial.retrace(state, faces=True)[1],
+        leakage,
         note,
         dispatch,
     )
