@@ -202,6 +202,8 @@ def solve_relaxed(solver: PanelSolver, condition, ground, tol, max_iter) -> Rela
     check_flight_condition_values(condition)
     if condition.mach is not None and float(condition.mach) > 0.0:
         raise ValidityError("The 3D panel method does not support compressibility. Use mach=None or mach=0.")
+    if not np.isfinite(solver.c_ref) or solver.c_ref <= 0.0:
+        raise ValueError("The reference chord c_ref [m] must be positive and finite.")
     if not np.isfinite(tol) or tol <= 0.0:
         raise ValueError("The wake tolerance must be positive and finite.")
     if not isinstance(max_iter, (int, np.integer)) or max_iter < 1:

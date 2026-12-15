@@ -16,7 +16,7 @@ from ventorum.panel3d.post import _trefftz_ordered_strips, compute_trefftz_induc
 from ventorum.panel3d.solver import PanelSolver
 
 
-def _solver(half=True, tail=None, n_wake=4, **kwargs):
+def _solver(half=True, tail=None, n_wake=4, c_ref=1.0, **kwargs):
     surfaces = [
         LiftingSurface(
             name="Wing", semi_span=2.0,
@@ -29,7 +29,7 @@ def _solver(half=True, tail=None, n_wake=4, **kwargs):
         Aircraft(surfaces=surfaces), [airfoil("0012").coords] * len(surfaces),
         n_span=3, n_chord=5, half=half, spacing="uniform",
     )
-    return PanelSolver(mesh, S_ref=4.0, c_ref=1.0, b_ref=4.0, n_wake=n_wake, wake_length=2.0, **kwargs)
+    return PanelSolver(mesh, S_ref=4.0, c_ref=c_ref, b_ref=4.0, n_wake=n_wake, wake_length=2.0, **kwargs)
 
 
 def _condition(**kwargs):
@@ -95,6 +95,14 @@ def _check_solution(solver, state):
     path = np.linalg.norm(traced - lines[:, 1:], axis=2) / solver.c_ref
     assert max(defect.max(), path.max()) <= state.residual + 1e-12
     assert state.residual == pytest.approx(max(defect.max(), path.max()), abs=1e-12)
+
+
+@pytest.mark.parametrize("c_ref", [0.0, -1.0, np.nan, np.inf, -np.inf])
+def test_relaxed_wake_requires_a_positive_finite_reference_chord(c_ref):
+    solver = _solver(c_ref=c_ref)
+    with pytest.raises(ValueError, match="reference chord"):
+        solver.solve_relaxed(_condition())
+    assert solver.factorization_count == 0
 
 
 @pytest.mark.parametrize("alternating", [True, False])
@@ -238,6 +246,38 @@ def test_rolled_tip_drag_uses_release_connectivity():
     np.testing.assert_array_equal(state.exit_trace.p_left, trace.p_left)
     np.testing.assert_array_equal(state.exit_trace.p_right, trace.p_right)
     np.testing.assert_allclose(state.exit_trace.cp_frac, trace.cp_frac, atol=1e-14, rtol=0)
+
+
+def test_vertical_strips_keep_the_control_point_when_endpoints_swap():
+    """Rotate a full wing about x so each strip starts at a single y value [m]."""
+    mesh = _solver(half=False).mesh
+    nodes = mesh.nodes[:, [0, 2, 1]] * [1, -1, 1]
+    fraction = np.linspace(0.3, 0.45, len(mesh.wake_edges))
+    vertical = replace(mesh, nodes=nodes, wake_cp_frac=fraction)
+    solver = PanelSolver(vertical, S_ref=4.0, c_ref=1.0, b_ref=4.0, n_wake=4, wake_length=2.0)
+    cond = FlightCondition(V_inf=20.0, alpha=0.0, beta=np.radians(4.0))
+    state = solver.solve_relaxed(cond)
+    assert state.converged
+
+    a, b = _strip_paths(solver, state.wake)
+    np.testing.assert_array_equal(a[:, 0, 1], b[:, 0, 1])
+    trace = state.exit_trace
+    swapped = np.all(trace.p_left == state.wake.p_right, axis=1)
+    assert np.any(swapped)
+    np.testing.assert_array_equal(trace.p_right[swapped], state.wake.p_left[swapped])
+    # The mesh fraction runs from the first pinned path to the second.
+    expected = a[:, -1] + fraction[:, None] * (b[:, -1] - a[:, -1])
+    _, _, control, _ = _trefftz_ordered_strips(trace, None)
+    np.testing.assert_allclose(control, expected, atol=1e-14, rtol=0)
+
+    def replay(sheet):
+        return compute_trefftz_induced_drag(
+            sheet, state.result.mu, cond.V_inf, cond.rho, solver.S_ref, wake_gamma=state.result.mu_w,
+        )
+
+    assert replay(trace) == pytest.approx(state.result.CDi_trefftz, abs=1e-14)
+    uncorrected = replace(trace, cp_frac=state.wake.cp_frac)
+    assert abs(replay(uncorrected) - state.result.CDi_trefftz) > 1e-6
 
 
 @pytest.mark.parametrize("explicit", [False, True])
