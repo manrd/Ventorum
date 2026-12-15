@@ -92,12 +92,19 @@ strip width and $f_c$ is `CORE_RADIUS_FRACTION`. Equal circulations
 [m$^2$/s] give zero velocity [m/s]. Different radii would leave two
 different denominators, even for equal circulation.
 
-The minimum is the Ventorum rule used in the
-[3D panel method](ventorum_3dp.md). It keeps the core within the
-resolution of the narrower strip. At a free tip the only adjacent
-strip sets the radius. For a target in another core group the same
-target term enters both denominators. The near-field horseshoes retain
-the panel core given above.
+The VLM matches the trailing-edge points before projection. On one
+surface it uses the same relative position tolerance as the
+[3D panel method](ventorum_3dp.md),
+`ventorum.panel3d.post.TREFFTZ_NODE_TOLERANCE`. At a join between
+surfaces in the same core group, each end must lie within the core
+of the other strip. Points in different core groups stay separate.
+
+The load calculation uses the minimum width at each node. At a free
+tip the only adjacent strip sets the radius. Ground images use the
+same radii as the physical wake. For a target in another core group
+the same target term enters both denominators. The numerical lifting
+line uses each strip's own width at both ends. The near-field
+horseshoes retain the panel core given above.
 
 ## Cross-surface core
 

@@ -515,9 +515,12 @@ def _wake_nodes(right: np.ndarray, left: np.ndarray, group: np.ndarray, surface:
     from scipy.sparse.csgraph import connected_components
     from scipy.spatial import cKDTree
 
+    # Import here because the panel operator imports the lattice core fraction.
+    from ventorum.panel3d.post import TREFFTZ_NODE_TOLERANCE
+
     ends = np.vstack((right, left))
     groups = np.tile(group, 2)
-    tol = 1e-9 * np.max(np.ptp(ends, axis=0))
+    tol = TREFFTZ_NODE_TOLERANCE * np.max(np.ptp(ends, axis=0))
     joined = np.unique(surface).size > np.unique(group).size
     radius = max(tol, CORE_RADIUS_FRACTION * np.max(width)) if joined else tol
     i, j = cKDTree(ends).query_pairs(radius, output_type="ndarray").T
@@ -529,40 +532,6 @@ def _wake_nodes(right: np.ndarray, left: np.ndarray, group: np.ndarray, surface:
         same &= np.linalg.norm(ends[i] - ends[j], axis=1) <= limit
     graph = coo_matrix((np.ones(np.count_nonzero(same)), (i[same], j[same])), shape=(len(ends), len(ends)))
     return connected_components(graph, directed=False)[1]
-
-
-class _LatticeCache(dict):
-    """Prepare the VLM Trefftz cores on the first request from the load kernels.
-
-    The load cache has a common source entry for full and half evaluations.
-    Keep the physical geometry here so images use the same nodes and a
-    lattice built only for geometry needs no Trefftz arrays.
-    """
-
-    def _trefftz_cores(self, images: bool) -> tuple:
-        """Give each node the core [m] of its narrowest strip, as in the panel operator.
-
-        With one denominator the signed terms give the circulation
-        jump (J. Katz and A. Plotkin, 2001, chapters 8 and 12).
-        """
-        from ventorum.aero.vortex import Targets, trefftz_prepare
-
-        right, left, group, surface, width = self.wake_geometry
-        node = _wake_nodes(right, left, group, surface, width)
-        shortest = np.full(node.max() + 1, np.inf)
-        np.minimum.at(shortest, node, np.tile(width, 2))
-        rc = CORE_RADIUS_FRACTION * shortest[node]
-        if images:
-            rc = np.tile(rc, 2)
-        targets = Targets(group=group, rc=CROSS_SURFACE_CORE_FRACTION * width)
-        return trefftz_prepare(width.size, rc.size, rc, np.tile(group, 4 if images else 2), targets)
-
-    def get(self, key, default=None):
-        """Return a cached value. Prepare the full source set before any symmetry fold."""
-        if key not in self and isinstance(key, tuple) and len(key) == 2 and key[0] == "trefftz_core_data":
-            prep = self._trefftz_cores(key[1])
-            self[key] = self[(*key, False)] = prep
-        return super().get(key, default)
 
 
 @dataclass
@@ -699,11 +668,19 @@ class VortexLattice:
     fixed_control_points: bool = False
 
     def __post_init__(self) -> None:
-        """Keep the unprojected wake geometry with the VLM load cache."""
-        if self.collocation == "vlm" and not isinstance(self.geom_cache, _LatticeCache):
-            group = self.strip_surface if self.strip_core_group is None else self.strip_core_group
-            self.geom_cache = _LatticeCache(self.geom_cache)
-            self.geom_cache.wake_geometry = (self.te_right, self.te_left, group, self.strip_surface, self.width)
+        """Keep Trefftz and device data local to the geometry that produced them.
+
+        ``dataclasses.replace`` can pass the old cache with new trailing
+        edges. Each device lattice holds both the geometry and its wake.
+        Only shallow copies from the lattice cache can share these data.
+        """
+        from ventorum.gpu.memory import GPU_KEYS
+
+        local = ("trefftz_core_data", *GPU_KEYS)
+        self.geom_cache = {
+            key: value for key, value in self.geom_cache.items()
+            if not (isinstance(key, tuple) and key and key[0] in local)
+        }
 
     @property
     def n_panels(self) -> int:
