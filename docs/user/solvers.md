@@ -152,7 +152,8 @@ in order. Read `result.details["notes"]` to see which method found a root.
    strip equations.
 2. If the first method fails, the solver uses `stall tags` to select
    a target crossing at each Newton step. It first tries the last
-   converged sweep solution, including a restart solution.
+   converged sweep solution that passed the restart range and span
+   checks. This can be a primary solution or a restart solution.
 
 Only primary solutions can start the next primary solve. Each restart
 must match the strip equations and stay in the polar table. The solver
@@ -161,11 +162,13 @@ and sharp peaks or dips in strip angle. The
 [span checks](../theory/viscous_alpha_correction.md#acceptance-and-work-limit)
 use the local strip spacing and chord.
 
-If the adjacent sweep point converged, the solver checks the first
-usable restart by [Newton continuation](../theory/viscous_alpha_correction.md#continuation-at-a-restart)
+If the adjacent sweep point converged and passed these checks, the
+solver compares the first usable restart with
+[Newton continuation](../theory/viscous_alpha_correction.md#continuation-at-a-restart)
 from that neighbour. If continuation finds a different root, the
 solver sets `result.details["branch_change"]`. It uses the continued
 root if it passes the same checks. Otherwise it keeps the restart.
+On a tie within round-off, it keeps the first acceptable restart.
 Read the notes to see which root the solver selected. A change in
 the post-stall strip pattern also sets this flag.
 
@@ -190,6 +193,16 @@ steps. A reported `continuation_CL` can belong to a rejected root.
 
 On the rectangular wing with the completed polar, both section points
 can fail past stall. The result can change with the mesh and sweep.
+Small changes in incidence can also change the primary Newton path.
+A primary solution that fails a span check can start another primary
+solve. The solver excludes it from tagged starts and restart continuation.
+The restart uses a small round-off margin and fixed tie rules. These
+protect against ties that can occur on other platforms. On the
+reference machine they do not change the response to small changes in
+incidence. There, the remaining differences come from the primary path.
+At an angle within this margin of an interior lift extremum of the
+polar, a restart can set the post-stall flag of the strip. This can
+set a false `branch_change`, but only at an exact tie.
 Two adjacent converged angles with the same stall pattern can be on
 different branches. A false `branch_change` does not guarantee continuity.
 See the [mesh and sweep limits](../theory/viscous_alpha_correction.md#known-limits-on-the-rectangular-wing)
