@@ -71,7 +71,10 @@ finite-difference derivative.
 
 Ground-strike and refused cases in a sweep have NaN coefficients and the
 flags `is_strike` or `refused`. The `errors` field explains each failure.
-`GroundStrikeError` and `ValidityError` are available in `ventorum.core.errors`.
+Import `GroundStrikeError` and `ValidityError` from `ventorum` or
+`ventorum.core.errors`. Catch `ventorum.VentorumError` to handle both errors
+and `ventorum.InputError` in the same handler.
+
 The bank strike search stops at `ventorum.ground_effect.solver.MAX_BANK_DEG`. If it finds
 no contact up to that limit, `strike_limit_found` is False; the reported limit
 is not a measured contact angle.
