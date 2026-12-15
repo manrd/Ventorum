@@ -1496,6 +1496,25 @@ _PROFILE_DRAG_SCHEMA: dict[str, Any] = {
     ),
 }
 
+_GOMAN_PARAMS = {
+    "tau1": _num("Relaxation time in units of c/(2 V) [-].", minimum=0),
+    "tau2": _num("Delay time in units of c/(2 V) [-].", minimum=0),
+}
+
+_SHENG_PARAMS = {
+    "alpha_ss_deg": _num("Static stall angle from zero lift [deg].", exclusiveMinimum=0),
+    "alpha_ds0_deg": _num("Fast ramp intercept from zero lift [deg]. At least alpha_ss_deg.", exclusiveMinimum=0),
+    "r0": _num("Reduced pitch rate at the break in the onset fit [rad per semichord travel time].",
+               exclusiveMinimum=0),
+    "t_alpha": _num("Angle lag in units of c/(2 V) [-].", exclusiveMinimum=0),
+    "t_f": _num("Separation lag before onset in units of c/(2 V) [-].", exclusiveMinimum=0),
+    "t_v": _num("Vortex growth time in units of c/(2 V) [-].", exclusiveMinimum=0),
+    "t_vl": _num("Vortex decay scale in units of c/(2 V) [-].", exclusiveMinimum=0),
+    "t_r": _num("Recovery lag in units of c/(2 V) [-].", exclusiveMinimum=0),
+    "b1": _num("Vortex normal force gain [-].", minimum=0),
+    "b2": _num("Signed moment arm factor [-]. A negative value gives nose-down pitch at positive incidence."),
+}
+
 _MARCH_VISCOUS = {
     "polars": {
         "type": "object",
@@ -1519,12 +1538,15 @@ _MARCH_VISCOUS = {
     "dynamic_stall": {
         "type": "object",
         "description": (
-            "VLM only. Use the Goman-Khrabrov model with polars. Give {} for the published defaults. "
-            "The time constants apply to every case."
+            "VLM only. Requires polars. Give {} for Goman-Khrabrov or set model to sheng_galbraith_coton "
+            "for a leading-edge vortex. Only Goman-Khrabrov accepts tau1 and tau2. All other constants "
+            "require Sheng-Galbraith-Coton. Share the model and constants across all cases."
         ),
         "properties": {
-            "tau1": _num("Relaxation time in units of c/(2 V) [-].", minimum=0),
-            "tau2": _num("Delay time in units of c/(2 V) [-].", minimum=0),
+            "model": {"type": "string", "enum": ["goman_khrabrov", "sheng_galbraith_coton"],
+                      "default": "goman_khrabrov"},
+            **_GOMAN_PARAMS,
+            **_SHENG_PARAMS,
         },
         "additionalProperties": False,
     },
@@ -1553,13 +1575,20 @@ def parse_march_polars(polars: Any, dynamic_stall: Any) -> dict[str, Any]:
     validate_airfoil(polar, "polars")
     options: dict[str, Any] = {"polars": polar}
     if dynamic_stall is not None:
-        from ventorum.unsteady.dynamic_stall import GomanKhrabrov
+        from ventorum.unsteady.dynamic_stall import GomanKhrabrov, ShengGalbraithCoton
 
         props = _MARCH_VISCOUS["dynamic_stall"]["properties"]
         params = check_keys(dynamic_stall, props, "dynamic_stall")
-        options["dynamic_stall"] = GomanKhrabrov(**{
-            key: _num_key(params, key, props, "dynamic_stall") for key in params
-        })
+        selector = props["model"]
+        model = string(params.pop("model", selector["default"]), "dynamic_stall.model", selector["enum"])
+        sheng = model == "sheng_galbraith_coton"
+        fields = _SHENG_PARAMS if sheng else _GOMAN_PARAMS
+        check_keys(params, fields, f"dynamic_stall ({model})")
+        values = {}
+        for key, value in params.items():
+            v = number(value, f"dynamic_stall.{key}", **_limits(fields[key]))
+            values[key.removesuffix("_deg")] = math.radians(v) if key.endswith("_deg") else v
+        options["dynamic_stall"] = ShengGalbraithCoton(**values) if sheng else GomanKhrabrov(**values)
     return options
 
 

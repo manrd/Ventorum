@@ -40,6 +40,10 @@ NOT_CONVERGED_NOTE = "The strip Newton solve did not converge."
 #: result builders apply the compressibility penalty when they find it.
 LOCAL_MACH_NOTE = "The peak local Mach number"
 
+# The agent reserves both Newton attempts and all line search trials.
+_NEWTON_ITERATIONS = 50
+_MAX_HALVINGS = 10
+
 
 @dataclass(frozen=True, slots=True)
 class GomanKhrabrov:
@@ -73,8 +77,9 @@ class ShengGalbraithCoton:
     130, 031013, Table 1 and Eqs. 7 to 19). Use the vortex strength of
     E. Dyachuk (2015, Table 3.1). Use the Beddoes-Leishman time scales
     and moment arm of P. F. Melani et al. (2024, Table 5 and Eq. A.37).
-    The vortex feed follows E. Dyachuk and A. Goude (2015, Energies 8,
-    1353-1372, Eq. 13). The arm law follows G. Bangga, T. Lutz and
+    The separation lag before onset and the vortex feed follow
+    E. Dyachuk and A. Goude (2015, Energies 8, 1353-1372, Eqs. 10 to
+    13). The arm law follows G. Bangga, T. Lutz and
     M. Arnold (2020, wes-2020-75, Eqs. 26 and 27).
     These defaults need calibration for the section and flow.
 
@@ -93,6 +98,9 @@ class ShengGalbraithCoton:
     b1, b2 : float
         Vortex normal force gain [-] and signed moment arm factor [-].
         A negative b2 gives a nose-down moment at positive incidence.
+    t_f : float
+        Separation time before onset in units of c/(2 V) [-].
+        Dyachuk and Goude (2015) use 3 for this time constant.
     """
 
     alpha_ss: float = math.radians(14.95)
@@ -104,9 +112,10 @@ class ShengGalbraithCoton:
     t_r: float = 5.82
     b1: float = 0.75
     b2: float = -0.25
+    t_f: float = 3.0
 
     def __post_init__(self) -> None:
-        for name in ("alpha_ss", "alpha_ds0", "r0", "t_alpha", "t_v", "t_vl", "t_r", "b1", "b2"):
+        for name in ("alpha_ss", "alpha_ds0", "r0", "t_alpha", "t_v", "t_vl", "t_r", "b1", "b2", "t_f"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value):
                 raise InputError(f"{name} must be a finite number.")
@@ -220,8 +229,9 @@ def _sheng_target(data, alpha, cl, slope, previous, model, ds, rate, xp):
     """Return trial loads [-], section slopes [1/rad] and the vortex state.
 
     Follow Sheng et al. (2008), Eqs. 7 to 17. Invert the supplied lift
-    curve for separation as in the Goman-Khrabrov path. Apply the return
-    time to the recovery of attachment. Keep the trigger fixed during
+    curve for separation as in the Goman-Khrabrov path. Before onset
+    use E. Dyachuk and A. Goude (2015), Eqs. 10 to 12. After onset apply
+    the return time to recovery. Keep the trigger fixed during
     all Newton iterations and free-flight trials of this step. The
     recovery target uses the lagged angle, and the recovery adds the
     lag T_r. This double lag can give late reattachment.
@@ -234,9 +244,9 @@ def _sheng_target(data, alpha, cl, slope, previous, model, ds, rate, xp):
         # A steady start above the threshold has already shed its vortex.
         age = xp.where(xp.abs(alpha - zero) >= model.alpha_ss, end, -xp.ones_like(alpha))
         null = xp.zeros_like(alpha)
-        return cl, slope, static, alpha, null, null, null, alpha, age
+        return cl, slope, static, alpha, null, null, null, alpha, static, age
 
-    _, old_x, _, _, _, old_alpha, old_lag, side, old_age = previous
+    _, old_x, _, _, _, old_alpha, old_lag, old_target, side, old_age = previous
     # Negative age arms the trigger. A spent pulse stays at its end
     # until the accepted incidence drops below the threshold.
     elapsed = xp.clip(old_age, 0.0, end) + ds
@@ -255,11 +265,16 @@ def _sheng_target(data, alpha, cl, slope, previous, model, ds, rate, xp):
     target, d_target = _kirchhoff(polar, m, a0 * (delayed - zero), a0, xp)
     d_target = d_target * d_lag
 
-    # The vortex delays the loss of attachment. Continue the exponential
-    # recovery after the pulse, also when the next trigger is armed.
-    loss = xp.where(age >= 0, -xp.expm1(-ds / model.t_v), xp.ones_like(ds))
-    weight = xp.where(target > old_x, -xp.expm1(-ds / model.t_r), loss)
-    x = old_x + weight * (target - old_x)
+    # Before onset, D = f' - X decays for a full step. The change
+    # in f' contributes at midstep. Write X as a weighted sum to
+    # retain small increments and keep X in [0, 1].
+    before = age < 0
+    half_weight = -xp.expm1(-0.5 * ds / model.t_f)
+    after_weight = xp.where(target > old_x, -xp.expm1(-ds / model.t_r), -xp.expm1(-ds / model.t_v))
+    weight = xp.where(before, half_weight, after_weight)
+    change = target - old_x
+    change = xp.where(before, change + (1 - half_weight) * (old_target - old_x), change)
+    x = old_x + weight * change
     dx = weight * d_target
     f, df = _factor(x, dx, xp)
     f0, df0 = _factor(static, d_static, xp)
@@ -279,7 +294,7 @@ def _sheng_target(data, alpha, cl, slope, previous, model, ds, rate, xp):
     drag = normal * xp.sin(alpha)
     lift = lift + normal * xp.cos(alpha)
     slope = slope + d_normal * xp.cos(alpha) - drag
-    return lift, slope, x, delayed, drag, arm * normal, arm * d_normal, lag, age
+    return lift, slope, x, delayed, drag, arm * normal, arm * d_normal, lag, target, age
 
 
 def _match(data, base, response, previous, model, ds, rate, xp):
@@ -307,10 +322,10 @@ def _match(data, base, response, previous, model, ds, rate, xp):
         polar, m, cd, cm, dcm, stalled, outside = read_strips(data, alpha, xp)
         extra = ()
         if isinstance(model, ShengGalbraithCoton):
-            lift, slope, x, delayed, drag, vortex_cm, derivative, lag, age = _sheng_target(
+            lift, slope, x, delayed, drag, vortex_cm, derivative, lag, target, age = _sheng_target(
                 data, alpha, polar, m, previous, model, ds, rate, xp,
             )
-            extra = (alpha, lag, age)
+            extra = (alpha, lag, target, age)
             cd, cm, dcm = cd + drag, cm + vortex_cm, dcm + derivative
         else:
             lift, slope, x, delayed = _dynamic_target(data, alpha, polar, m, previous, model, ds, rate, xp)
@@ -329,7 +344,7 @@ def _match(data, base, response, previous, model, ds, rate, xp):
     def newton(delta):
         residual, jac, result = evaluate(delta)
         forward_only = False
-        for _ in range(50):
+        for _ in range(_NEWTON_ITERATIONS):
             if float(xp.abs(residual).max()) < 1e-12:
                 break
             try:
@@ -338,7 +353,7 @@ def _match(data, base, response, previous, model, ds, rate, xp):
                 break
             cost = residual @ residual
             weight = 1.0
-            while weight >= 1 / 1024:
+            while weight >= 1 / (1 << _MAX_HALVINGS):
                 trial = delta + weight * step
                 limited = forward_only
                 if two:
@@ -528,12 +543,12 @@ class _StripCoupling:
         )
         alpha, x, delayed, cd, cm, stalled, outside, overshoot, extra = result
         if extra:
-            _, lag, age = extra
+            _, lag, target, age = extra
             active = (age > 0) & (age < self.model.t_v + 0.5 * self.model.t_vl)
             side = _onset_side(data, delayed, self.model, xp)
             if previous is not None:
                 side = xp.where(active, previous[-2], side)
-            extra = (alpha, lag, side, age)
+            extra = (alpha, lag, target, side, age)
         store["viscous"] = (delta, x, delayed, current, current if previous is None else previous[3], *extra)
         if not steady:
             outside = outside | (delayed < data["lo"]) | (delayed > data["hi"])

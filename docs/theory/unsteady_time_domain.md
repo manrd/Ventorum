@@ -340,28 +340,46 @@ a spent pulse. The step size limits the resolution of onset.
 
 Use the inverse Kirchhoff law above for $f=X_0(\alpha_v)$ and
 $f'=X_0(d)$. This substitutes the supplied static polar for the
-two exponential fits in Eq. 9. Before onset use $X=f'$ for loss of
-attachment. After onset apply the additional lag in Eq. 15.
-For increasing attachment use the return scale $T_r$ in an exponential
-recovery. This approximates the ramp-down process in Eqs. 18 and 19.
-It omits a separate constant-gradient convection interval.
-For either lag hold the target over the step and use
+two exponential fits in Eq. 9 of Sheng et al. (2008).
+The boundary layer also takes time to respond to the change in $f'$.
+Dyachuk and Goude (2015), Eqs. 10 to 12, use the dynamic separation
+point $f''$ in the force law even before vortex onset. While the
+trigger is armed, use their update with $T_f=3$ semichord times by
+default. Let $D_n=f'_n-X_n$ and initialise $D_0=0$.
+
+$$
+D_n=e^{-h/T_f}D_{n-1}+e^{-h/(2T_f)}(f'_n-f'_{n-1}),\qquad
+X_n=f''_n=f'_n-D_n .
+$$
+
+Store the accepted $f'_{n-1}$ because the polar can change between
+steps. With $p=e^{-h/(2T_f)}$, the weights of $X_{n-1}$, $f'_{n-1}$
+and $f'_n$ are $p^2$, $p(1-p)$ and $1-p$. They keep $X_n$ in $[0,1]$.
+The Newton derivative is $(1-p)\,\partial f'_n/\partial\alpha_{v,n}$.
+In fully attached flow both static fractions stay at unity. The lift
+correction then vanishes. For a smooth polar the correction also
+tends to zero as the pitch rate tends to zero.
+
+After onset, keep the loss scale of Sheng et al. (2008), Eq. 15,
+and the return scale from their ramp-down fit, Eqs. 18 and 19.
+Hold the target over the step and use
 
 $$
 X_n=X_{n-1}+(1-e^{-h/T})(f'-X_{n-1}),\qquad
 T=T_v\ \text{for loss},\quad T=T_r\ \text{for recovery}.
 $$
 
-Use $X_n$ in the lift difference above. On the return stroke the
-target $f'$ uses the lagged angle $\alpha'$, and the recovery then adds
-the lag $T_r$. This double lag is a known limit: reattachment can
-occur late in the cycle.
+Use $X_n$ in the lift difference above in both phases. Use $T_f$
+again when the trigger rearms. The exponential recovery approximates
+the return process. It omits the constant-gradient convection interval
+of Sheng et al. The angle lag and the separation lag both act on the
+return stroke. This can delay reattachment.
 
 For the additional loads in Eqs. 16 and 17, stop the pulse at the
-first zero of the decay. The feed is the lagged attachment $X_n$
-minus the static value $f$, as in $C_N^v=B_1(f''-f)V_x$ of Dyachuk
-and Goude (2015), Eqs. 10 to 13. With side $\sigma=\pm1$, use only
-excess attachment on that side.
+first zero of the decay. Sheng et al. use $f'-f$ in Eq. 17a.
+Ventorum uses $X_n-f$ as in $C_N^v=B_1(f''-f)V_x$ of Dyachuk and
+Goude (2015), Eq. 13. With side $\sigma=\pm1$, use only excess
+attachment on that side.
 
 $$
 V_x=\begin{cases}
@@ -375,8 +393,9 @@ $$
 \Delta C_m=B_2[1-\cos(\pi\min(\tau,T_v)/T_v)]\Delta C_N .
 $$
 
-The moment arm is the centre of pressure law of Leishman and Beddoes
-(1989), $x_{cp}=K_v[1-\cos(\pi\tau/T_{vl})]$ and
+The cosine in Eq. 17b of Sheng et al. uses the vortex travel time
+$T_v$. Ventorum limits this phase with the centre of pressure law of
+Leishman and Beddoes (1989), $x_{cp}=K_v[1-\cos(\pi\tau/T_{vl})]$ and
 $C_m^v=-x_{cp}C_N^v$, as given by Bangga, Lutz and Arnold (2020),
 Eqs. 26 and 27. There the phase stays in $[0,\pi]$ while the vortex
 crosses the chord. Here the pulse peaks at $T_v$, when the vortex
@@ -388,15 +407,14 @@ $\Delta C_N\cos\alpha_v$ to the lift target and
 $\Delta C_N\sin\alpha_v$ to profile drag. Add $\Delta C_m$ to
 the second mode or the quarter-chord couple. Differentiate both
 targets with respect to the trial incidence. The stored state and
-its restore operation include the effective angle, lag, side and age
-on the CPU and GPU.
+its restore operation include the effective angle, lag, separation
+target, side and age on the CPU and GPU.
 
 The angle and recovery defaults come from the NACA 0012 row of
 Sheng et al. (2008), Table 1. The force gain comes from Dyachuk
-(2015), Table 3.1. The time scales and the sign and magnitude of
-the moment factor use Melani et al. (2024), Table 5 and Eq. A.37.
-These are empirical
-inputs. They do not give a calibration for another airfoil, Reynolds
+(2015), Table 3.1. The vortex time scales and the sign and magnitude
+of the moment factor use Melani et al. (2024), Table 5 and Eq. A.37.
+These empirical inputs do not give a calibration for another airfoil, Reynolds
 number or ground clearance. The strips have no
 spanwise transport of separated flow. The vortex changes the shed
 circulation through the strip solve. It has no separate wake grid.
@@ -409,23 +427,20 @@ warn when $\alpha_{\rm ss}$ is more than 1 deg above the static lift
 peak of the supplied polar, because the onset can then be late. This
 warning does not change the trust score.
 
-Known limits. A comparison of the model with published NACA 0012
-oscillating-airfoil data gave these qualitative results. Use them
-when you interpret a result:
+Known limits. The earlier comparisons with published NACA 0012
+oscillating-airfoil data predate the separation lag before onset.
+The attached-flow and slow-ramp
+checks do not validate the loads in dynamic stall. Keep these limits
+in mind when you interpret a result.
 
 - The model can underestimate the magnitude of the nose-down moment
   peak in deep stall.
-- Reattachment on the return stroke can occur late in the cycle (see
-  the double lag above).
+- The two lags on the return stroke can delay reattachment.
 - The light-stall phase and the light-stall reattachment are not
   verified, because no resolved reattachment marker was available for
   those cases.
 - On a finite wing the model captures the unloading from midspan to
   the tip, but the section lift near a round tip can be too low.
-
-The return-stroke equations (Eqs. 18 and 19) and the moment phase of
-Sheng et al. (2008) are not confirmed against the full text of that
-paper.
 
 ### Pressure lag for the stall check
 

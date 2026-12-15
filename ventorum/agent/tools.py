@@ -4204,6 +4204,30 @@ def _panel_march_work(
     return (total + unit - 1) // unit
 
 
+def _strip_march_work(n, strips, samples, factors, polar, model):
+    """Estimate the strip work in ring pairs for one lattice march."""
+    from ventorum.unsteady.dynamic_stall import _MAX_HALVINGS, _NEWTON_ITERATIONS, GomanKhrabrov
+
+    # Each mode has one unknown per strip. The chord and normal
+    # responses each need a triangular solve pair per unknown and LU.
+    size = strips * (2 if n > strips and polar.Cm_data is not None else 1)
+    basis = factors * 2 * size * 2 * n**2
+    # Allow a restart, the first evaluation and every line search trial.
+    solves = 2 * _NEWTON_ITERATIONS
+    trials = 2 + solves * (1 + _MAX_HALVINGS)
+    # One static read. Add the delayed read or the four quadrature
+    # reads for a Goman-Khrabrov relaxation. The CPU scans the knots.
+    reads = 1 + int(model is not None)
+    if isinstance(model, GomanKhrabrov) and model.tau1 > 0:
+        reads += 3
+    lookup = reads * strips * len(polar.alpha)
+    # Two matrix-vector products and the row scale and subtraction
+    # for the Jacobian. Include the final bound strength correction.
+    trial = 4 * strips * size + 2 * size**2 + lookup
+    sample = trials * trial + solves * (size**3 / 3 + 2 * size**2) + 2 * n * size
+    return (basis + samples * sample) / _RING_PAIR_FLOPS
+
+
 def _time_march_work(
     ac: Aircraft,
     sett: SolverSettings,
@@ -4217,6 +4241,9 @@ def _time_march_work(
     n_marches: int = 1,
     controls: tuple[str, ...] = (),
     resolution: float = 1.0,
+    polars: vt.TabulatedAirfoil | None = None,
+    dynamic_stall: Any = None,
+    coupled: bool = False,
 ) -> int:
     """Estimate the work of a time march in budget units (kernel pair evaluations).
 
@@ -4231,7 +4258,8 @@ def _time_march_work(
     its ``n0`` rows once. The bound influences (``_TIME_MARCH_BOUND_PAIRS``
     pairs per bound ring pair) and the LU factorisation of the bound matrix
     (:func:`_lu_work`) are made once, or at each step in ground effect or
-    with a control surface. The
+    with a control surface. With a polar, include the strip response
+    and Newton solves at every sample and each steady start. The
     result is for *n_marches* marches (two for an indicial response at a
     loaded mean state).
 
@@ -4279,6 +4307,11 @@ def _time_march_work(
     if initial_wake == "steady":
         steady_pairs = _TIME_MARCH_STEADY_START_PAIRS + (_TIME_MARCH_STEADY_START_CONTROL_PAIRS if has_controls else 0.0)
         pairs += g * steady_pairs * float(n_bound) ** 2
+    if polars is not None:
+        # Step zero also solves the initial sheet for a steady start.
+        # A free-flight trim probe can repeat both solves.
+        extra = (1 + 2 * int(coupled)) if initial_wake == "steady" else 0
+        pairs += _strip_march_work(n_bound, n_strips, ns + 1 + extra, n_lu + extra, polars, dynamic_stall)
     return int(math.ceil(int(n_marches) * (pairs + n_lu * _lu_work(n_bound))))
 
 
@@ -4295,6 +4328,7 @@ def _march_plan(
     resolution: float,
     n_marches: int = 1,
     iterations: int = 1,
+    viscous: dict[str, Any],
 ) -> tuple[SolverSettings, SolverSettings, _SpanFit | None]:
     """Fit an automatic span count and check the total work before any solve."""
     _check_unsteady_bodies(ac)
@@ -4351,7 +4385,8 @@ def _march_plan(
         def work(s):
             return iterations * sum(
                 _time_march_work(ac, s, fc, initial_wake=case.get("initial_wake", "impulsive"),
-                                 initial_wake_length_m=case.get("initial_wake_length"), **grid)
+                                 initial_wake_length_m=case.get("initial_wake_length"), coupled="dofs" in case,
+                                 **viscous, **grid)
                 for case in cases
             )
 
@@ -4566,7 +4601,9 @@ def time_response(
     polars : dict, optional
         VLM section polar with alpha_deg [deg], Cl, Cd and optional Cm and Cl_circulation [-].
     dynamic_stall : dict, optional
-        Goman-Khrabrov constants tau1 and tau2 in units of c/(2 V) [-]. Requires polars.
+        Goman-Khrabrov (default) or Sheng-Galbraith-Coton model with polars.
+        Give stall angles in deg, reduced rate in rad per semichord time
+        and time constants in units of c/(2 V) [-].
     profile_drag : bool, optional
         Include section profile drag and its moment in the march. Default False.
 
@@ -4602,8 +4639,10 @@ def time_response(
     )
 
     fc = make_flight_condition(c)
+    viscous = parse_march_polars(polars, dynamic_stall)
     sett, case_sett, fit = _march_plan(
         ac, fc, sett, settings, [case_kwargs],
+        viscous=viscous,
         n_steps=n_steps_val, t_end_s=t_end_val, dt_s=dt_val,
         resolution=resolution,
     )
@@ -4613,7 +4652,7 @@ def time_response(
         fc,
         case_sett,
         resolution=resolution,
-        **parse_march_polars(polars, dynamic_stall),
+        **viscous,
         t_end=t_end_val,
         n_steps=n_steps_val,
         dt=dt_val,
@@ -4681,7 +4720,9 @@ def time_response_batch(
     polars : dict, optional
         Shared VLM section polar with alpha_deg [deg], Cl, Cd and optional Cm and Cl_circulation [-].
     dynamic_stall : dict, optional
-        Shared Goman-Khrabrov constants tau1 and tau2 in units of c/(2 V) [-]. Requires polars.
+        Shared Goman-Khrabrov (default) or Sheng-Galbraith-Coton model with polars.
+        Give stall angles in deg, reduced rate in rad per semichord time
+        and time constants in units of c/(2 V) [-].
 
     Returns
     -------
@@ -4731,8 +4772,10 @@ def time_response_batch(
         parsed_cases.append(case_kwargs)
 
     fc = make_flight_condition(c)
+    viscous = parse_march_polars(polars, dynamic_stall)
     sett, case_sett, fit = _march_plan(
         ac, fc, sett, settings, parsed_cases,
+        viscous=viscous,
         n_steps=n_steps_val, t_end_s=t_end_val, dt_s=dt_val,
         resolution=resolution,
     )
@@ -4742,7 +4785,7 @@ def time_response_batch(
         fc,
         case_sett,
         resolution=resolution,
-        **parse_march_polars(polars, dynamic_stall),
+        **viscous,
         cases=parsed_cases,
         t_end=t_end_val,
         n_steps=n_steps_val,
@@ -4824,7 +4867,9 @@ def indicial_response(
     polars : dict, optional
         VLM section polar with alpha_deg [deg], Cl, Cd and optional Cm and Cl_circulation [-].
     dynamic_stall : dict, optional
-        Goman-Khrabrov constants tau1 and tau2 in units of c/(2 V) [-]. Requires polars.
+        Goman-Khrabrov (default) or Sheng-Galbraith-Coton model with polars.
+        Give stall angles in deg, reduced rate in rad per semichord time
+        and time constants in units of c/(2 V) [-].
     profile_drag : bool, optional
         Include section profile drag and its moment in the step response. Default False.
 
@@ -4856,8 +4901,10 @@ def indicial_response(
     ac.compute_reference_values()
 
     fc = make_flight_condition(c)
+    viscous = parse_march_polars(polars, dynamic_stall)
     sett, case_sett, fit = _march_plan(
         ac, fc, sett, settings, [{"controls": (ctrl_val,) if ctrl_val is not None else ()}],
+        viscous=viscous,
         n_steps=None, t_end_s=s_end_val * float(ac.c_ref) / (2.0 * float(fc.V_inf)), dt_s=None,
         resolution=resolution, n_marches=2,
     )
@@ -4867,7 +4914,7 @@ def indicial_response(
         fc,
         case_sett,
         resolution=resolution,
-        **parse_march_polars(polars, dynamic_stall),
+        **viscous,
         kind=kind_val,
         s_end=s_end_val,
         amplitude=amp_val,
@@ -5196,7 +5243,9 @@ def free_flight(
     polars : dict, optional
         VLM section polar with alpha_deg [deg], Cl, Cd and optional Cm and Cl_circulation [-].
     dynamic_stall : dict, optional
-        Goman-Khrabrov constants tau1 and tau2 in units of c/(2 V) [-]. Requires polars.
+        Goman-Khrabrov (default) or Sheng-Galbraith-Coton model with polars.
+        Give stall angles in deg, reduced rate in rad per semichord time
+        and time constants in units of c/(2 V) [-].
     profile_drag : bool, optional
         Include section profile drag and its moment in the march and the
         steady imbalance. Default False.
@@ -5250,8 +5299,10 @@ def free_flight(
     )
 
     fc = make_flight_condition(c)
+    viscous = parse_march_polars(polars, dynamic_stall)
     sett, case_sett, fit = _march_plan(
         ac, fc, sett, settings, [case_kwargs],
+        viscous=viscous,
         n_steps=n_steps_val, t_end_s=t_end_val, dt_s=dt_val,
         resolution=resolution, iterations=max_sub_val,
     )
@@ -5261,7 +5312,7 @@ def free_flight(
         fc,
         case_sett,
         resolution=resolution,
-        **parse_march_polars(polars, dynamic_stall),
+        **viscous,
         mass=mass_val,
         inertia=inertia_val,
         t_end=t_end_val,
@@ -5351,7 +5402,9 @@ def free_flight_batch(
     polars : dict, optional
         Shared VLM section polar with alpha_deg [deg], Cl, Cd and optional Cm and Cl_circulation [-].
     dynamic_stall : dict, optional
-        Shared Goman-Khrabrov constants tau1 and tau2 in units of c/(2 V) [-]. Requires polars.
+        Shared Goman-Khrabrov (default) or Sheng-Galbraith-Coton model with polars.
+        Give stall angles in deg, reduced rate in rad per semichord time
+        and time constants in units of c/(2 V) [-].
 
     Returns
     -------
@@ -5418,8 +5471,10 @@ def free_flight_batch(
         parsed_cases.append(case_kwargs)
 
     fc = make_flight_condition(c)
+    viscous = parse_march_polars(polars, dynamic_stall)
     sett, case_sett, fit = _march_plan(
         ac, fc, sett, settings, parsed_cases,
+        viscous=viscous,
         n_steps=n_steps_val, t_end_s=t_end_val, dt_s=dt_val,
         resolution=resolution, iterations=max_sub_val,
     )
@@ -5429,7 +5484,7 @@ def free_flight_batch(
         fc,
         case_sett,
         resolution=resolution,
-        **parse_march_polars(polars, dynamic_stall),
+        **viscous,
         cases=parsed_cases,
         mass=mass_val,
         inertia=inertia_val,

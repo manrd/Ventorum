@@ -69,11 +69,12 @@ def test_parameters_and_vortex_lifetime():
     assert model.alpha_ss == pytest.approx(np.radians(14.95))
     assert model.alpha_ds0 == pytest.approx(np.radians(18.73))
     assert model.t_alpha == 3.9 and model.r0 == 0.01
-    for name in ("t_alpha", "r0", "alpha_ss", "alpha_ds0", "t_v", "t_vl", "t_r", "b1", "b2"):
+    assert model.t_f == 3.0
+    for name in ("t_alpha", "r0", "alpha_ss", "alpha_ds0", "t_v", "t_vl", "t_r", "b1", "b2", "t_f"):
         for bad in (True, "a", np.nan, np.inf):
             with pytest.raises(ValueError, match=name):
                 replace(model, **{name: bad})
-    for name in ("t_alpha", "r0", "alpha_ss", "t_v", "t_vl", "t_r"):
+    for name in ("t_alpha", "r0", "alpha_ss", "t_v", "t_vl", "t_r", "t_f"):
         with pytest.raises(ValueError, match=name):
             replace(model, **{name: 0})
     with pytest.raises(ValueError, match="alpha_ds0"):
@@ -104,7 +105,7 @@ def test_frozen_onset_and_section_derivatives():
     # Last accepted shifted incidence lies on opposite sides of the trigger.
     shifted = sign * (model.alpha_ss + 1e-6 * sign)
     side = _onset_side(data, shifted, model, np)
-    history = (None, np.full(2, 0.8), shifted, old, old, old, old, side, -ds)
+    history = (None, np.full(2, 0.8), shifted, old, old, old, old, np.full(2, 0.7), side, -ds)
 
     def target(angle, previous, rate):
         cl, slope = read_strips(data, angle)[:2]
@@ -115,11 +116,11 @@ def test_frozen_onset_and_section_derivatives():
         *_, age = target(trial, history, sign * 0.01)
         np.testing.assert_array_equal(age, [-1, 1])
     data["polar_zero"] = np.zeros(2)
-    previous = (*history[:6], np.radians(16) * sign, sign, (model.t_v - 1) * ds)
+    previous = (*history[:6], np.radians(16) * sign, history[7], sign, (model.t_v - 1) * ds)
     angle = np.radians(21.4) * sign
     for rate in (0.005, 0.02):
         result = target(angle, previous, sign * rate)
-        lift, slope, x, delayed, drag, cm, dcm, lag, age = result
+        lift, slope, x, delayed, drag, cm, dcm, lag, _, age = result
         w = -np.expm1(-1 / model.t_alpha)
         expected = previous[6] + w * (old - previous[6]) + (1 - w * model.t_alpha) * (angle - old)
         np.testing.assert_allclose(lag, expected, rtol=1e-13)
@@ -260,14 +261,21 @@ def test_restore_during_vortex(device):
         n_steps=30, theta=np.linspace(0, 0.35, 31), initial_wake_length=10,
     )
     try:
+        previous = None
+        lagged = False
         for _ in range(30):
             march.advance_prescribed()
             saved = march.save_state()
             age = saved.viscous[-1]
+            if previous is not None and bool((age < 0).all()):
+                x, target = saved.viscous[1], saved.viscous[-3]
+                lagged |= bool(((target < previous[1]) & (x > target + 1e-5)).any())
+            previous = saved.viscous
             if bool(((age > 0) & (age < 4)).any()):
                 break
         else:
             pytest.fail("No vortex in the pitch ramp.")
+        assert lagged
         if device == "gpu":
             assert all(v.is_cuda for v in saved.viscous)
         a = march.advance_prescribed()
@@ -317,11 +325,12 @@ def test_vortex_feed_uses_lagged_attachment():
     ds = np.ones(2)
     old = np.radians(21.0) * sign
     # A pulse near its peak with a high lagged attachment.
-    previous = (None, np.full(2, 0.9), old, old, old, old, np.radians(16) * sign, sign, (model.t_v - 1) * ds)
+    previous = (None, np.full(2, 0.9), old, old, old, old, np.radians(16) * sign,
+                np.full(2, 0.8), sign, (model.t_v - 1) * ds)
     angle = np.radians(21.4) * sign
     cl, slope = read_strips(data, angle)[:2]
-    *_, x, delayed, drag, cm, dcm, lag, age = _sheng_target(data, angle, cl, slope, previous, model, ds,
-                                                         sign * 0.005, np)
+    *_, x, delayed, drag, cm, dcm, lag, _, age = _sheng_target(data, angle, cl, slope, previous, model, ds,
+                                                            sign * 0.005, np)
     static = _kirchhoff(cl, slope, data["polar_slope"] * angle, data["polar_slope"], np)[0]
     polar_cl, polar_slope = read_strips(data, delayed)[:2]
     target = _kirchhoff(polar_cl, polar_slope, data["polar_slope"] * delayed, data["polar_slope"], np)[0]
@@ -331,6 +340,80 @@ def test_vortex_feed_uses_lagged_attachment():
     np.testing.assert_allclose(cm, arm * normal, rtol=1e-12)
     # The lagged state keeps the feed above the shifted target form.
     assert np.all(x - static > target - static + 0.05)
+    np.testing.assert_allclose(x, target + (previous[1] - target) * np.exp(-ds / model.t_v), rtol=0, atol=1e-14)
+    recovering = (None, np.full(2, 0.3), *previous[2:])
+    recovery = _sheng_target(data, angle, cl, slope, recovering, model, ds, sign * 0.005, np)
+    assert np.all(target > recovering[1])
+    np.testing.assert_allclose(recovery[2], target + (recovering[1] - target) * np.exp(-ds / model.t_r),
+                               rtol=0, atol=1e-14)
+
+
+@pytest.mark.parametrize("t_f", [3.0, 1.5])
+@pytest.mark.parametrize("recover", [False, True])
+def test_separation_lag_before_onset(t_f, recover):
+    """Check Dyachuk and Goude (2015), Eqs. 10 to 12, on both sides of zero lift."""
+    polar = _polar()
+    data = _pack([polar, polar], [[polar], [polar]])
+    model = ShengGalbraithCoton(t_f=t_f)
+    sign = np.array([-1.0, 1.0])
+    ds = np.array([0.4, 1.0])
+    old = np.radians(14.2) * sign
+    old_x = np.full(2, 0.7 if recover else 0.98)
+    old_target = np.full(2, 0.75 if recover else 0.95)
+    history = (None, old_x, old, old, old, old, old, old_target, np.zeros(2), -np.ones(2))
+
+    def evaluate(angle):
+        cl, slope = read_strips(data, angle)[:2]
+        return _sheng_target(data, angle, cl, slope, history, model, ds, np.zeros(2), np)
+
+    angle = np.radians(14.6) * sign
+    lift, slope, x, delayed, drag, cm, _, _, target, age = evaluate(angle)
+    assert np.all(np.abs(delayed) < model.alpha_ss) and np.all(age < 0)
+    assert np.all(drag == 0) and np.all(cm == 0)
+    a0 = data["polar_slope"]
+    expected = _kirchhoff(*read_strips(data, delayed)[:2], a0 * delayed, a0, np)[0]
+    np.testing.assert_array_equal(target, expected)
+    deficiency = ((old_target - old_x) * np.exp(-ds / t_f)
+                  + (target - old_target) * np.exp(-ds / (2 * t_f)))
+    np.testing.assert_allclose(x, target - deficiency, rtol=0, atol=1e-14)
+    if recover:
+        assert np.all((old_x < x) & (x < target))
+    else:
+        assert np.all((target < x) & (x < old_x))
+    np.testing.assert_allclose(lift, a0 * angle * ((1 + np.sqrt(x)) / 2)**2, rtol=0, atol=1e-14)
+    eps = 1e-7
+    fd = (evaluate(angle + eps)[0] - evaluate(angle - eps)[0]) / (2 * eps)
+    np.testing.assert_allclose(slope, fd, rtol=1e-7, atol=1e-8)
+
+
+@pytest.mark.slow
+def test_slow_ramp_converges_to_static_polar():
+    """Reduce the pitch rate [rad per semichord time] through the static lift peak."""
+    polar = _polar()
+    data = _pack([polar], [[polar]])
+    model = ShengGalbraithCoton()
+    ds = np.ones(1)
+
+    def ramp(steps):
+        angles = np.linspace(np.radians(12), np.radians(16), steps + 1)
+        previous = None
+        errors = []
+        for angle in angles:
+            alpha = np.array([angle])
+            cl, slope = read_strips(data, alpha)[:2]
+            rate = (angles[1] - angles[0]) * ds
+            lift, _, x, delayed, _, _, _, lag, target, age = _sheng_target(
+                data, alpha, cl, slope, previous, model, ds, rate, np,
+            )
+            side = _onset_side(data, delayed, model, np)
+            previous = (None, x, delayed, alpha, alpha, alpha, lag, target, side, age)
+            errors.append(abs(lift[0] - cl[0]))
+        assert age[0] > 0
+        return max(errors)
+
+    fast, medium, slow = map(ramp, (80, 320, 1280))
+    assert 0 < slow < medium / 2 < fast / 4
+    assert slow < 0.01 * polar.Cl_data.max()
 
 
 def test_vortex_centre_of_pressure_moves_aft_only():
@@ -342,15 +425,16 @@ def test_vortex_centre_of_pressure_moves_aft_only():
     np.testing.assert_allclose(arm[age >= model.t_v], 2 * model.b2, rtol=1e-14)
 
 
-def test_attached_limit_matches_static_march():
+@pytest.mark.parametrize("model", [ShengGalbraithCoton(alpha_ss=np.radians(13.5)), ShengGalbraithCoton()])
+def test_attached_limit_matches_static_march(model):
     """Below stall, the model gives the polar march to round-off over the history."""
     case = _case(3, span=20)
     options = dict(n_steps=40, dt=0.01, initial_wake="steady", initial_wake_length=10.0,
                    motion={"pitch": np.radians(3) * np.sin(np.linspace(0, 2 * np.pi, 41))},
                    polars=_polar(), store="strengths")
     ref = vt.time_response(*case, **options)
-    result = vt.time_response(*case, **options, dynamic_stall=ShengGalbraithCoton(alpha_ss=np.radians(13.5)))
-    for name in ("CL", "CD", "Cm", "strip_cl", "gamma_wake"):
+    result = vt.time_response(*case, **options, dynamic_stall=model)
+    for name in ("CL", "CD", "Cm", "strip_cl", "gamma_wake", "gamma_bound"):
         np.testing.assert_allclose(getattr(result, name), getattr(ref, name), rtol=0, atol=1e-12, err_msg=name)
     assert result.trust.score == ref.trust.score
     assert any("At most 0 strips" in n and "vortex" in n for n in result.trust_notes)
