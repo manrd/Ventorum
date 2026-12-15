@@ -110,6 +110,19 @@ def _flight_examples() -> dict[str, str]:
     }
 
 
+def _panel_solver(aircraft, settings) -> PanelSolver:
+    """Build the free-air panel solver for a single wing in the manual."""
+    (wing,) = aircraft.surfaces
+    mesh = mesh_lifting_surface(
+        wing, [airfoil(section.shape).coords for section in wing.sections],
+        n_chord=settings.n_chord, n_span=settings.n_panels, spacing=settings.spacing,
+        chord_spacing=settings.panel_chord_spacing, half=settings.use_symmetry,
+    )
+    return PanelSolver(mesh, S_ref=aircraft.S_ref, b_ref=aircraft.b_ref, c_ref=aircraft.c_ref,
+                       ref_point=aircraft.moment_reference(), kutta=settings.panel_kutta,
+                       backend=settings.panel_backend)
+
+
 def _yaw_rates(aircraft, condition, settings) -> tuple[float, float]:
     """Return near-field and Trefftz yaw damping [-] in stability axes.
 
@@ -123,21 +136,13 @@ def _yaw_rates(aircraft, condition, settings) -> tuple[float, float]:
     axes = [(1, 0), (0, 1), (-math.sin(condition.alpha), math.cos(condition.alpha))]
     states = [replace(condition, p=sign * p * rate, r=sign * r * rate)
               for p, r in axes for sign in (1, -1)]
-    rp = aircraft.moment_reference()
     if settings.solver_type == "panel3d":
         # The wing and free-air wake are symmetric. PanelSolver solves
         # both parities on the half mesh, including the roll and yaw rates.
-        (wing,) = aircraft.surfaces
-        mesh = mesh_lifting_surface(
-            wing, [airfoil(section.shape).coords for section in wing.sections],
-            n_chord=settings.n_chord, n_span=settings.n_panels, spacing=settings.spacing,
-            chord_spacing=settings.panel_chord_spacing, half=settings.use_symmetry,
-        )
-        panel = PanelSolver(mesh, S_ref=aircraft.S_ref, b_ref=aircraft.b_ref, c_ref=aircraft.c_ref,
-                            ref_point=rp, kutta=settings.panel_kutta, backend=settings.panel_backend)
-        totals = panel.solve_conditions(states)
+        totals = _panel_solver(aircraft, settings).solve_conditions(states)
     else:
         # All six right-hand sides share one vortex-lattice matrix.
+        rp = aircraft.moment_reference()
         solver = make_solver(settings.solver_type)
         lattice = solver.build(aircraft, settings, condition, ref_point=rp)
         with kernel_cache_scope(lattice):
@@ -281,7 +286,8 @@ def _span_convergence() -> str:
         for count in (8, 16, 32, 64):
             settings = vt.SolverSettings(solver_type="panel3d", n_panels=count, n_chord=16,
                                          panel_kutta="morino", panel_backend="numba")
-            drag.append(make_solver("panel3d").solve(aircraft, condition, settings).totals.CDi)
+            # The table needs only the Trefftz drag. Avoid the strip loads and trust report.
+            drag.append(_panel_solver(aircraft, settings).solve(condition).CDi_trefftz)
         increments = np.diff(drag)
         orders = np.log2(increments[:-1] / increments[1:])
         values = " / ".join(f"{value:.7f}" for value in drag)
