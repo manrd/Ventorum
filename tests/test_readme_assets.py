@@ -7,6 +7,8 @@ import re
 import runpy
 import socket
 import sys
+from collections import Counter
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import unquote, urlsplit
@@ -171,10 +173,25 @@ def test_verification_collector_uses_the_classical_lifting_line():
     from ventorum.reference import glauert_monoplane
 
     rows = verification_data()
+    # Require one row for each case in the V1 and V2 verification grids.
+    expected = Counter(product(("elliptic",), (4.0, 8.0, 16.0), (1.0, 0.9), ("fourier", "linear", "nonlinear")))
+    expected.update(product(("glauert",), (4.0, 6.0, 8.0, 10.0), (1.0, 0.5, 0.25), ("fourier", "linear")))
+    cases = Counter()
+    for row in rows:
+        parameter = row["a0_fraction"] if row["reference"] == "elliptic" else row["taper"]
+        cases[row["reference"], row["AR"], parameter, row["solver"]] += 1
+    assert cases == expected
+
     for row in rows:
         if row["reference"] == "elliptic":
-            wing = verification.elliptic(row["AR"], a0=row["a0_fraction"] * 2 * np.pi)
+            a0 = row["a0_fraction"] * 2 * np.pi
+            wing = verification.elliptic(row["AR"], a0=a0)
             count = 40
+            slope = a0 / (1.0 + a0 / (np.pi * verification.ar_of(wing)))
+            np.testing.assert_allclose(
+                [row["slope_reference_per_rad"], row["e_reference"]],
+                [slope, 1.0], rtol=1e-12, atol=1e-14,
+            )
         else:
             assert row["reference"] == "glauert"
             wing = verification.tapered(row["AR"], row["taper"], straight_qc=True)
