@@ -748,7 +748,8 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
     # ----------------------------------------------------------------------- loads
     def _strip_loads(dim, G, vmid, vla, vlb, use_leg, D, V, rho, omega, rp, lvec, mid, lega, legb, nla, nlb,
                      lmida, lmidb, n_c, chord, width, nrm, cdir, dl, qc, a0, aL0, ae_in, has_ae, pol, pgb, wn,
-                     segl, span, sforce, part, use_aft, vlc, vld, legc, legd, nlc, nld, lmidc, lmidd, GL):
+                     segl, span, sforce, part, use_aft, vlc, vld, legc, legd, nlc, nld, lmidc, lmidd, GL,
+                     washed=0, qc_wash=None, aft_wash=None):
         # The loads of strip s of case k (the equations of compute_loads_batch);
         # omega None: without body rates.
         K, n_s = int(dim[0]), int(dim[1])
@@ -797,10 +798,14 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
                 ag = torch.atan2(_dot(nrm[None], d), _dot(cdir[None], d))
             else:
                 u_qc = onset(qc)
+                if washed:
+                    u_qc = u_qc + qc_wash
                 speed = torch.linalg.vector_norm(u_qc, dim=-1)
                 cl = 2.0 * sg / (speed * c)
                 p34 = qc + 0.5 * chord[:, None] * cdir
                 u34 = onset(p34)
+                if washed:
+                    u34 = u34 + aft_wash
                 ag = torch.atan2(_dot(nrm[None], u34), _dot(cdir[None], u34))
             ae = aL0[None] + cl / (torch.clamp(a0[None], min=1e-9) / pgb)
             if has_ae:
@@ -853,11 +858,13 @@ def _build(precision: str, kinks: bool) -> SimpleNamespace:  # noqa: C901 - one 
     @_torch_kernel
     def loads_strip_rates(dim, G, vmid, vla, vlb, use_leg, D, V, rho, omega, rp, lvec, mid, lega, legb, nla, nlb,
                           lmida, lmidb, n_c, chord, width, nrm, cdir, dl, qc, a0, aL0, ae_in, has_ae, pol, pgb, wn,
-                          segl, span, sforce, part, use_aft, vlc, vld, legc, legd, nlc, nld, lmidc, lmidd, GL):
+                          segl, span, sforce, part, use_aft, vlc, vld, legc, legd, nlc, nld, lmidc, lmidd, GL,
+                          washed, qc_wash, aft_wash):
         # The loads of strip s of case k with body rates (see the Warp kernel loads_strip_rates).
         _strip_loads(dim, G, vmid, vla, vlb, use_leg, D, V, rho, omega, rp, lvec, mid, lega, legb, nla, nlb, lmida,
                      lmidb, n_c, chord, width, nrm, cdir, dl, qc, a0, aL0, ae_in, has_ae, pol, pgb, wn, segl, span,
-                     sforce, part, use_aft, vlc, vld, legc, legd, nlc, nld, lmidc, lmidd, GL)
+                     sforce, part, use_aft, vlc, vld, legc, legd, nlc, nld, lmidc, lmidd, GL,
+                     washed, qc_wash, aft_wash)
 
     def _sign_change_run(gam, edge, s0, s1, gmax):
         # Longest run of consecutive sign changes of the strip-to-strip step

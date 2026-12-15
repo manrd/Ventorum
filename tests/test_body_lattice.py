@@ -60,9 +60,11 @@ def _check_empty(method, device):
     # A solve on the same lifting surfaces must not change the cached clean lattice.
     with_body = _paths(vt.Aircraft(surfaces=legacy.surfaces, bodies=[_body()]), st)
     for case in with_body:
-        assert case.details["dispatch"]["device"] == "cpu"
         if device == "gpu":
-            assert "bodies" in case.details["dispatch"]["reason"]
+            assert case.details["dispatch"]["device"] == "gpu"
+            assert "bodies" not in case.details["dispatch"]["reason"]
+        else:
+            assert case.details["dispatch"]["device"] == "cpu"
         assert len(case.details["body_loads"]) == 1
     for a, b in zip(first, _paths(explicit, st), strict=True):
         assert a.details["dispatch"]["device"] == b.details["dispatch"]["device"] == device
@@ -355,13 +357,35 @@ def test_validity_and_trust():
         assert any(label in note for note in result.totals.trust.warnings)
 
 
-def test_no_body_gradients():
+def test_no_body_gradients_in_ground_effect():
     pytest.importorskip("torch")
     ac = vt.Aircraft(bodies=[_body()])
     for fn in (vt.gradients, vt.check_gradients, vt.gradient_vjp):
         kwargs = {"seeds": {"CL": 1.}} if fn is vt.gradient_vjp else {"outputs": ("CL",)}
         with pytest.raises(vt.GradientScopeError, match="bodies"):
-            fn(ac, vt.FlightCondition(alpha=0.05), _settings("vlm"), wrt=("alpha",), **kwargs)
+            fn(ac, vt.FlightCondition(alpha=0.05, h=6.), _settings("vlm"), wrt=("alpha",), **kwargs)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_body_cpu_fallback(method):
+    if gpu.available():
+        pytest.skip("Run with CUDA hidden to check the CPU fallback.")
+    device = gpu.get_device()
+    try:
+        ac = vt.Aircraft(surfaces=[vt.LiftingSurface(), replace(_tail(), position=[4., 0., 0.5])],
+                         bodies=[_body()])
+        fc = vt.FlightCondition(alpha=0.05)
+        expected = vt.analyze(ac, fc, _settings(method))
+        gpu.set_device("auto")
+        case = vt.analyze(ac, fc, _settings(method))
+        assert case.details["dispatch"]["device"] == "cpu"
+        assert "bodies" in case.details["dispatch"]["reason"]
+        assert "GPU is not available" in case.details["dispatch"]["reason"]
+        np.testing.assert_array_equal(case.details["gamma"], expected.details["gamma"])
+        np.testing.assert_array_equal(_values(case), _values(expected))
+        assert case.details["body_loads"][0].Cm == expected.details["body_loads"][0].Cm
+    finally:
+        gpu.set_device(device)
 
 
 def test_elliptic_line_field():

@@ -45,6 +45,21 @@ The schema has no `anyOf` for `wing` and `aircraft`, because some clients drop i
 
 If you give both `wing` and `aircraft` or omit both, the tool returns `invalid_input`.
 
+For steady lattice solves in free air, add [slender bodies](../user/how_to_bodies.md)
+in `aircraft.bodies`. Each object requires increasing `x_m` stations and
+the full dimensions `width_m` and `height_m`. Use `z_center_m` for vertical
+offsets. All station arrays must have the same length. The limits on the
+body count and station count match those on surfaces and sections.
+Optional keys are `name`, `position_m`, `roll_deg`, `pitch_deg`, `yaw_deg`,
+`mirror_y`, `separation_x_m` and `profile` (`linear` or `spheroid`).
+
+`body_loads` gives the isolated loads in input order. Each row gives
+`force_N` and `moment_N_m` in geometry axes, `CL` and `CY` in wind axes,
+and `Cl`, `Cm` and `Cn` in body axes for every choice of `axes`.
+`body_wash` names the surfaces that receive wash. Sweeps and batches
+give this information in each successful row. An empty list gives the
+same output as an omitted list.
+
 Use `ventorum_wing_analysis` for the vortex-lattice and lifting-line solvers.
 Use `ventorum_panel_analysis` for the 3D panel method.
 Both tools accept `settings.spacing` for the spanwise panel distribution.
@@ -88,6 +103,12 @@ Example with `aircraft`:
 ```
 
 ## Work budget
+
+For bodies, each lattice solve also counts the momentum samples at
+the ends and middle of each interval. The wash estimate uses the base
+quadrature on each interval before adaptive subdivision. It counts
+all panels as possible receivers and allows for the control point,
+bound segment, forward and aft legs and both strip stations.
 
 - **Work units.** One unit is one evaluation of an influence kernel for one target and one source element. One solve of a lattice with N panels costs N^2 units. The work of a call is the sum over all solves that the call will run (sweep angles, heights, mesh levels, batch candidates, derivative steps). The unsteady tools also count the wake kernel evaluations and the LU factorisations (an LU factorisation of N unknowns counts N^3 / 600 units, about 200 floating-point operations per kernel evaluation).
 - **Budget.** A call whose estimated work is above 200000000 units is refused with `error.type` `invalid_input` before any solve. The message gives the estimate, the budget and how to reduce the work: fewer angles (smaller range or larger `alpha_step_deg`), fewer heights, fewer mesh levels or spacing schemes, fewer candidates, or fewer panels (smaller `n_panels` or `n_chord`).

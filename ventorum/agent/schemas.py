@@ -351,12 +351,41 @@ SURFACE_PROPS: dict[str, dict[str, Any]] = {
                              "The panel solver defaults to NACA 0012."},
 }
 
+def _body_stations(desc: str, *, dimension: bool = False) -> dict[str, Any]:
+    """Use the section table limits for the body station arrays [m]."""
+    sections = SURFACE_PROPS["sections"]
+    return {"type": "array", "minItems": sections["minItems"], "maxItems": sections["maxItems"],
+            "items": {"type": "number", **({"minimum": 0} if dimension else {})}, "description": desc}
+
+
+BODY_PROPS: dict[str, dict[str, Any]] = {
+    "name": {"type": "string", "description": "Body name. Default Body."},
+    "x_m": _body_stations("Strictly increasing local stations from nose to tail [m]."),
+    "width_m": _body_stations("Full width along local y at each station [m].", dimension=True),
+    "height_m": _body_stations("Full height along local z at each station [m].", dimension=True),
+    "z_center_m": _body_stations("Vertical offset of each section centre [m]. Default zero."),
+    "position_m": _vec3("Local origin in geometry axes [m]. Default [0, 0, 0]."),
+    "roll_deg": _num("Body roll [deg]. Default zero."),
+    "pitch_deg": _num("Body pitch [deg]. Default zero."),
+    "yaw_deg": _num("Body yaw [deg]. Default zero."),
+    "mirror_y": {"type": "boolean", "description": "Reflect this body across y = 0. Default false."},
+    "separation_x_m": _num("Last local station of the load integral [m]. Default tail."),
+    "profile": {"type": "string", "enum": ["linear", "spheroid"],
+                "description": "Linear dimensions (default) or a spheroid with tips and a circular middle section."},
+}
+_BODY_REQUIRED = ["x_m", "width_m", "height_m"]
+
 AIRCRAFT_PROPS: dict[str, dict[str, Any]] = {
     "name": {"type": "string", "description": "Configuration name."},
     "surfaces": {"type": "array", "minItems": 1, "maxItems": 20,
                  "items": {"type": "object", "properties": SURFACE_PROPS, "additionalProperties": False},
                  "description": "Lifting surfaces. The surface with the largest projected planform area "
                                 "is the main wing (reference values)."},
+    "bodies": {"type": "array", "maxItems": 20,
+               "items": {"type": "object", "properties": BODY_PROPS, "additionalProperties": False,
+                         "required": _BODY_REQUIRED},
+               "description": "Slender bodies for steady free-air lattice solves. Use equal station counts "
+                              "for all arrays and at least one section with positive width and height."},
     "ref_point_m": _vec3("Moment reference point [x, y, z] in metres, geometry axes. Default [0, 0, 0]."),
     "S_ref_m2": _num("Reference area [m^2]. Default: from the main wing.", minimum=MIN_AREA_M2),
     "b_ref_m": _num("Reference span [m]. Default: from the main wing.", minimum=MIN_SPAN_M),
@@ -995,6 +1024,43 @@ def _parse_sections(val: Any, where: str, default_af: LinearAirfoil, default_sha
     return out
 
 
+def _parse_bodies(value: Any, where: str) -> list:
+    """Read the body station tables [m] and convert the attitudes from deg to rad."""
+    from ventorum.bodies import SlenderBody
+
+    limit = AIRCRAFT_PROPS["bodies"]["maxItems"]
+    if not isinstance(value, list) or len(value) > limit:
+        raise InputError(f"'{where}' must be a list of at most {limit} body objects.")
+    bodies = []
+    for i, item in enumerate(value):
+        path = f"{where}[{i}]"
+        d = check_keys(item, BODY_PROPS, path)
+        for key in _BODY_REQUIRED:
+            if key not in d:
+                raise InputError(f"{path} requires '{key}'.")
+        arrays = {}
+        for key in (*_BODY_REQUIRED, "z_center_m"):
+            if key in d:
+                spec = BODY_PROPS[key]
+                arrays[key] = number_list(d[key], f"{path}.{key}", min_len=spec["minItems"],
+                                          max_len=spec["maxItems"], **_limits(spec["items"]))
+        angles = {axis: math.radians(_num_key(d, f"{axis}_deg", BODY_PROPS, path, 0.))
+                  for axis in ("roll", "pitch", "yaw")}
+        try:
+            bodies.append(SlenderBody(
+                x=arrays["x_m"], width=arrays["width_m"], height=arrays["height_m"],
+                centerline_z=arrays.get("z_center_m"), name=string(d.get("name", "Body"), f"{path}.name"),
+                position=vector3(d.get("position_m", [0., 0., 0.]), f"{path}.position_m"),
+                mirror_y=boolean(d.get("mirror_y", False), f"{path}.mirror_y"),
+                separation_x=_num_key(d, "separation_x_m", BODY_PROPS, path),
+                profile=string(d.get("profile", "linear"), f"{path}.profile", BODY_PROPS["profile"]["enum"]),
+                **angles,
+            ))
+        except InputError as exc:
+            raise InputError(f"{path} is invalid. {exc}") from exc
+    return bodies
+
+
 def build_aircraft_from_spec(
     wing: Any = None,
     aircraft: Any = None,
@@ -1033,6 +1099,7 @@ def build_aircraft_from_spec(
             ac = Aircraft(
                 name=string(d["name"], f"{w_name}.name") if "name" in d else "Aircraft",
                 surfaces=surfaces,
+                bodies=_parse_bodies(d["bodies"], f"{w_name}.bodies") if "bodies" in d else [],
                 S_ref=_num_key(d, "S_ref_m2", AIRCRAFT_PROPS, w_name),
                 b_ref=_num_key(d, "b_ref_m", AIRCRAFT_PROPS, w_name),
                 c_ref=_num_key(d, "c_ref_m", AIRCRAFT_PROPS, w_name),

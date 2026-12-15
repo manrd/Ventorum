@@ -181,8 +181,11 @@ def _refuse_configuration(ac: Any, condition: Any, settings: Any, canonical: str
     """
     from ventorum.core.datatypes import TabulatedAirfoil
 
-    if ac.bodies:
-        raise GradientScopeError("Adjoint gradients do not support slender bodies.")
+    if ac.bodies and condition.h is not None:
+        raise GradientScopeError("Adjoint gradients with slender bodies require free air.")
+    if ac.bodies and any(key not in (*SCALAR_INPUTS, "nodes") for key in wrt):
+        raise GradientScopeError(
+            "Adjoint gradients with slender bodies support flight conditions and lifting-surface nodes only.")
 
     names = [surface.name for surface in ac.surfaces]
     if len(set(names)) != len(names):
@@ -1039,6 +1042,19 @@ def build_reference(
         "accum": accum,
         "origin": None,
     }
+    if "body_model" in lattice.geom_cache:
+        build["body_model"] = lattice.geom_cache["body_model"]
+        build["body_panels"] = panel_strip
+        build["body_unknowns"] = strip_of_unknown
+        if collocation == "vlm":
+            from ventorum.aero.loads import _trefftz_core_data
+            from ventorum.geometry.lattice import CORE_RADIUS_FRACTION
+
+            # The body snapshot can inherit the shared wake cores of a
+            # previous surface solve. A fresh snapshot uses strip cores.
+            rc2 = _trefftz_core_data(lattice, False)[0]
+            if np.array_equal(rc2, np.tile((CORE_RADIUS_FRACTION * lattice.width)**2, 2)):
+                build["wake_nodes"] = None
     if collocation == "llt":
         from ventorum.core.trust import _llt_weissinger_mask
 
@@ -2206,6 +2222,8 @@ def _case_notes(prep: dict, ins: tuple[str, ...]) -> list[str]:
                 "antisymmetric control moves the opposite way.")
     notes.extend(_nonlinear_notes(model))
     notes.extend(_table_notes(model))
+    if "body_model" in model.b:
+        notes.append("The body geometry and the set of surfaces that receive body wash stay fixed.")
     if prep["canonical"] in ("linear", "nonlinear") and ("nodes" in ins or "planform" in ins):
         notes.append(LLT_NODE_NOTE)
     return notes

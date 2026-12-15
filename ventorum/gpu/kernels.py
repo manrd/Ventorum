@@ -1285,7 +1285,8 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
                           legc: wp.array(dtype=wp.vec3d), legd: wp.array(dtype=wp.vec3d),
                           nlc: wp.array(dtype=wp.vec3d), nld: wp.array(dtype=wp.vec3d),
                           lmidc: wp.array(dtype=wp.vec3d), lmidd: wp.array(dtype=wp.vec3d),
-                    GL: wp.array2d(dtype=wp.float64)):
+                          GL: wp.array2d(dtype=wp.float64), washed: int,
+                          qc_wash: wp.array2d(dtype=wp.vec3d), aft_wash: wp.array2d(dtype=wp.vec3d)):
         # The loads of strip s of case k with body rates (the equations of compute_loads_batch).
         k, s = wp.tid()
         d = D[k]
@@ -1334,10 +1335,14 @@ def _build(precision: str, kinks: bool = True) -> SimpleNamespace:  # noqa: C901
         # Section lift coefficient on the local dynamic pressure: the onset
         # (free stream and body rates) at the quarter-chord mid-point.
         u_qc = Vd - wp.cross(om, qc[s] - rp)
+        if washed != 0:
+            u_qc = u_qc + qc_wash[k, s]
         speed = wp.length(u_qc)
         cl = wp.float64(2.0) * sg / (speed * c)
         p34 = qc[s] + wp.float64(0.5) * c * cdir[s]
         u34 = Vd - wp.cross(om, p34 - rp)
+        if washed != 0:
+            u34 = u34 + aft_wash[k, s]
         ag = wp.atan2(wp.dot(nrm[s], u34), wp.dot(cdir[s], u34))
         ae = aL0[s] + cl / (wp.max(a0[s], wp.float64(1e-9)) / pgb)
         if has_ae != 0:
