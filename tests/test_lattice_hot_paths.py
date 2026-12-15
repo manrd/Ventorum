@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import warnings
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -13,6 +14,7 @@ from ventorum import gpu
 from ventorum.aero import vortex
 from ventorum.aero.system import build_sources, panel_targets
 from ventorum.core import trust
+from ventorum.geometry import lattice_cache
 from ventorum.geometry.lattice import CROSS_SURFACE_CORE_FRACTION, build_lattice
 from ventorum.solvers import core, lattice_base
 from ventorum.solvers.factory import make_solver
@@ -108,6 +110,136 @@ def test_wake_selection_stays_out_of_stored_history(monkeypatch):
         assert trust._wake_core_warning(other, direction) == _dense_warning(other, direction)
         assert set(other.geom_cache) == keys
     assert calls == [1]
+    for angle in (0.1, 0.2):
+        other = solver.build(ac, settings, vt.FlightCondition(beta=angle))
+        direction = np.array([np.cos(angle), -np.sin(angle), 0.])
+        assert trust._wake_core_warning(other, direction) == _dense_warning(other, direction)
+        assert set(other.geom_cache) == keys
+    assert calls == [1, 1]
+    other.geom_cache = {}
+    assert trust._wake_core_warning(other, direction) == _dense_warning(other, direction)
+    assert other.geom_cache == {}
+    assert calls == [1, 1, 1]
+
+
+@pytest.mark.parametrize("sign", [1., -1.])
+@pytest.mark.parametrize("editable", [False, True])
+@pytest.mark.parametrize("field", ["panel_length", "width"])
+def test_wake_selection_follows_core_size(sign, editable, field):
+    """A smaller source core [m] must remove the hit with fixed control points."""
+    st = vt.SolverSettings(n_panels=8, n_chord=4, spacing="uniform")
+    lat = make_solver("vlm").build(vt.Aircraft(surfaces=[_wing()]), st, vt.FlightCondition())
+    direction = np.array([sign, 0., 0.])
+    points = lat.cp.copy()
+    points[-1] = lat.te_left[0] + direction + [0., 0., 0.001]
+    points.flags.writeable = False
+    original = getattr(lat, field)
+    lengths = original.copy()
+    first = replace(lat, cp=points, geom_cache={}, **{field: lengths if editable else original})
+    expected = _dense_warning(first, direction)
+    assert expected is not None
+    assert trust._wake_core_warning(first, direction) == expected
+    lengths[:lat.n_chord if field == "panel_length" else 1] = 1e-5
+    lengths.flags.writeable = editable
+    changed = replace(first, **{field: lengths})
+    assert changed.geom_cache is first.geom_cache
+    assert _dense_warning(changed, direction) is None
+    assert trust._wake_core_warning(changed, direction) is None
+
+
+@pytest.mark.parametrize("lateral", [0., 0.01])
+def test_wake_selection_follows_both_edges_and_groups(lateral):
+    """Check both ray origins and the target core when the sheet changes."""
+    st = vt.SolverSettings(n_panels=8, n_chord=4, spacing="uniform")
+    lat = make_solver("vlm").build(vt.Aircraft(surfaces=[_wing()]), st, vt.FlightCondition())
+    lat = replace(lat, geom_cache={})
+    direction = np.array([np.cos(lateral), np.sin(lateral), 0.])
+    assert trust._wake_core_warning(lat, direction) is None
+    for name in ("te_left", "te_right"):
+        edge = getattr(lat, name).copy()
+        edge[0] = lat.cp[-1] - direction - [0., 0., 0.001]
+        edge.flags.writeable = False
+        near = replace(lat, **{name: edge})
+        expected = _dense_warning(near, direction)
+        assert expected is not None
+        assert trust._wake_core_warning(near, direction) == expected
+        edge = edge.copy()
+        edge[0] = lat.cp[-1] - direction - [0., 0., 0.01]
+        edge.flags.writeable = False
+        other = replace(lat, **{name: edge})
+        assert trust._wake_core_warning(other, direction) is None
+        groups = lat.strip_surface.copy()
+        groups[-1] += 1
+        groups.flags.writeable = False
+        for grouped in (replace(other, strip_core_group=groups),
+                        replace(other, strip_core_group=None, strip_surface=groups)):
+            expected = _dense_warning(grouped, direction)
+            assert expected is not None
+            assert trust._wake_core_warning(grouped, direction) == expected
+            strips = lat.panel_strip.copy()
+            strips[-lat.n_chord:] = 0
+            strips.flags.writeable = False
+            same_sheet = replace(grouped, panel_strip=strips)
+            assert _dense_warning(same_sheet, direction) is None
+            assert trust._wake_core_warning(same_sheet, direction) is None
+            assert trust._wake_core_warning(lat, direction) is None
+
+
+@pytest.mark.parametrize("edited_first", [False, True])
+@pytest.mark.parametrize("backend", ["cpu", pytest.param("torch", marks=pytest.mark.gpu),
+                                     pytest.param("warp", marks=pytest.mark.gpu)])
+def test_wake_note_on_shared_lattice_copies(monkeypatch, backend, edited_first):
+    """An edit to a frozen copy must affect only the solve that uses it."""
+    if backend != "cpu":
+        if not gpu.available() or (backend == "warp" and not gpu.warp_available()):
+            pytest.skip("The selected GPU kernels are unavailable.")
+        monkeypatch.setattr(gpu, "_device", "gpu")
+        monkeypatch.setattr(gpu, "_kernels", backend)
+    lattice_cache.clear()
+    solver = make_solver("vlm")
+    ac = vt.Aircraft(surfaces=[vt.LiftingSurface("Wing", semi_span=4., sections=[
+        vt.WingSection(0., 1.), vt.WingSection(1., 1.)])])
+    ac.compute_reference_values()
+    st = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=4, spacing="uniform")
+    flow = vt.FlightCondition(alpha=0.)
+    lat = solver.build(ac, st, flow)
+    offset = np.array([1., 0., 0.001])
+    if edited_first:
+        edge = lat.te_left.copy()
+        edge[0] = lat.cp[-1] - offset
+        edge.flags.writeable = False
+        edited = replace(lat, te_left=edge)
+    else:
+        points = lat.cp.copy()
+        points[-1] = lat.te_left[0] + offset
+        points.flags.writeable = False
+        edited = replace(lat, cp=points)
+    assert edited.geom_cache is lat.geom_cache
+
+    def solve(mesh):
+        return solver.solve_lattice(mesh, flow, st, ac.S_ref, ac.b_ref, ac.c_ref,
+                                    ref_point=ac.moment_reference())
+
+    if edited_first:
+        changed = solve(edited)
+        normal = vt.analyze(ac, flow, st)
+    else:
+        normal = vt.analyze(ac, flow, st)
+        lat.geom_cache.clear()
+        changed = solve(edited)
+    assert normal.details["lattice"].geom_cache is lat.geom_cache
+    for result, mesh in ((normal, lat), (changed, edited)):
+        if backend != "cpu":
+            assert result.details["dispatch"]["backends"]["loads"] == backend
+        note = _dense_warning(mesh, result.details["wake_dir"])
+        assert (note is not None) == (mesh is edited)
+        assert [m for m in result.details["notes"] if "VLM wake ray" in m] == ([] if note is None else [note])
+        fresh = solve(replace(mesh, geom_cache={}))
+        # The span efficiency is undefined at zero lift.
+        np.testing.assert_equal(result.totals.to_dict(), fresh.totals.to_dict())
+        np.testing.assert_array_equal(result.details["gamma"], fresh.details["gamma"])
+        assert result.details["notes"] == fresh.details["notes"]
+        assert result.totals.trust == fresh.totals.trust
 
 
 def test_upstream_wing_needs_no_ray_projection(monkeypatch):
@@ -170,14 +302,22 @@ def test_vlm_batch_uses_each_rhs_once(monkeypatch, body):
         calls.append(args[2].alpha)
         return original(*args)
 
-    monkeypatch.setattr(core, "_vlm_rhs", record)
     st = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=4,
                            wake_alignment="body" if body else "freestream")
     angles = [-2.0, 5.0, 0.0, 5.0]
+    singles = [vt.analyze(_aircraft(), alpha_deg=a, settings=st) for a in angles]
+    monkeypatch.setattr(core, "_vlm_rhs", record)
     results = vt.analyze_sweep(_aircraft(), angles, settings=st)
     assert sorted(calls) == sorted(np.radians(angles))
     _same(results[1], results[3])
-    for r in results:
+    for r, single in zip(results, singles, strict=True):
+        # A shared matrix uses one factorisation with several right-hand sides.
+        gamma = single.details["gamma"]
+        np.testing.assert_allclose(r.details["gamma"], gamma, rtol=0., atol=1e-12 * np.max(np.abs(gamma)))
+        for name in ("CL", "CDi", "Cm"):
+            assert getattr(r.totals, name) == pytest.approx(getattr(single.totals, name), rel=1e-12, abs=1e-14)
+        assert r.details["notes"] == single.details["notes"]
+        assert r.totals.trust.warnings == single.totals.trust.warnings
         expected = _dense_warning(r.details["lattice"], r.details["wake_dir"])
         assert [m for m in r.details["notes"] if "VLM wake ray" in m] == ([] if expected is None else [expected])
 
@@ -271,18 +411,42 @@ def test_linear_polars_keep_the_nonlinear_history(monkeypatch):
     _same(result, vt.analyze(wing, flow, st))
 
 
+def _gpu_reference(wing, settings):
+    """Solve the full system with the independent PyTorch model on the GPU."""
+    import torch
+
+    from ventorum.sensitivity import adjoint
+
+    ac = vt.Aircraft(surfaces=[wing])
+    ac.compute_reference_values()
+    flow = vt.FlightCondition(V_inf=50., alpha=np.radians(4.))
+    lat = make_solver("vlm").build(ac, settings, flow)
+    model, base = adjoint.build_reference(ac, flow, settings, lat, "body", "cuda", "float64", symmetric=False)
+    inputs = adjoint.make_input_tensors(model, base, (), "cuda", "float64")
+    with torch.no_grad():
+        zero = torch.zeros(lat.n_panels, device="cuda", dtype=torch.float64)
+        _, matrix, rhs = model.forward(inputs, zero, system_only=True)
+        gamma = torch.linalg.solve(matrix, rhs)
+        outputs, _, _ = model.forward(inputs, gamma)
+    return outputs
+
+
 @pytest.mark.gpu
+@pytest.mark.slow
 @pytest.mark.parametrize("backend", ["torch", "warp"])
-def test_device_views_keep_the_selected_backend(monkeypatch, backend):
-    """Check repeated solves and count backend selections for tensor arguments."""
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_device_views_keep_the_selected_backend(monkeypatch, backend, precision):
+    """Compare the GPU loads with the reference model and count backend selections."""
     if not gpu.available() or (backend == "warp" and not gpu.warp_available()):
         pytest.skip("The selected GPU kernels are unavailable.")
     from ventorum.gpu import engine
 
     monkeypatch.setattr(gpu, "_device", "gpu")
     monkeypatch.setattr(gpu, "_kernels", backend)
+    monkeypatch.setattr(gpu, "_precision", precision)
     wing = _wing()
     st = vt.SolverSettings(solver_type="vlm", n_panels=8, n_chord=4)
+    expected = _gpu_reference(wing, st)
     reference = vt.analyze(wing, alpha_deg=4., settings=st)
     assert reference.details["dispatch"]["backends"]["loads"] == backend
     original = engine.backend
@@ -296,3 +460,6 @@ def test_device_views_keep_the_selected_backend(monkeypatch, backend):
     result = vt.analyze(wing, alpha_deg=4., settings=st)
     _same(result, reference)
     assert len(calls) < 10
+    tol = 1e-5 if precision == "float32" else 1e-12
+    for name in ("CL", "CDi", "Cm"):
+        assert getattr(result.totals, name) == pytest.approx(expected[name].item(), rel=tol, abs=1e-14)

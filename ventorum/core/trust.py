@@ -953,6 +953,35 @@ def _wake_core_rows(lattice: VortexLattice, forward: bool) -> tuple:
     return groups, source2, target2, batches
 
 
+def _wake_core_selection(lattice: VortexLattice, forward: bool) -> tuple:
+    """Reuse a row selection only for the same read-only geometry."""
+    cache = lattice.geom_cache
+    if not hasattr(cache, "wake_geometry"):
+        return _wake_core_rows(lattice, forward)
+    groups = lattice.strip_core_group
+    if groups is None:
+        groups = lattice.strip_surface
+    inputs = (lattice.cp, lattice.te_left, lattice.te_right, lattice.panel_strip,
+              lattice.panel_length, lattice.width, groups)
+    for array in inputs:
+        if array.flags.writeable:
+            return _wake_core_rows(lattice, forward)
+
+    # Shallow copies can replace an array and still share the cache.
+    # Keep the input references and rows together, outside stored histories.
+    key = "_wake_rows_forward" if forward else "_wake_rows_general"
+    entry = getattr(cache, key, None)
+    if entry is not None and entry[0] == lattice.n_chord:
+        for current, saved in zip(inputs, entry[1], strict=True):
+            if current is not saved:
+                break
+        else:
+            return entry[2]
+    rows = _wake_core_rows(lattice, forward)
+    setattr(cache, key, (lattice.n_chord, inputs, rows))
+    return rows
+
+
 def _wake_core_warning(lattice: VortexLattice, direction: np.ndarray) -> str | None:
     """Return the VLM trust note for a control point inside a wake core.
 
@@ -962,18 +991,7 @@ def _wake_core_warning(lattice: VortexLattice, direction: np.ndarray) -> str | N
     quadrature only between different sheets, as in the velocity kernel.
     """
     forward = direction[0] >= 0.0 and direction[1] == 0.0
-    # The VLM cache shares geometry between frozen copies. Keep the
-    # selection with its private attributes, outside the array records
-    # of stored histories. Recheck editable meshes and plain mappings.
-    cache = lattice.geom_cache
-    reuse = not lattice.cp.flags.writeable and hasattr(cache, "wake_geometry")
-    key = "_wake_rows_forward" if forward else "_wake_rows_general"
-    data = getattr(cache, key, None) if reuse else None
-    if data is None:
-        data = _wake_core_rows(lattice, forward)
-        if reuse:
-            setattr(cache, key, data)
-    groups, source2, target2, batches = data
+    groups, source2, target2, batches = _wake_core_selection(lattice, forward)
     for rows, origins in batches:
         strips = lattice.panel_strip[rows]
         rc2 = source2 + (groups[strips, None] != groups) * target2[strips, None]
