@@ -25,7 +25,7 @@ def case_lattice(lattice, ground):
     # select a different core at the join of two unequal strips.
     case = copy(lattice)
     case.geom_cache = copy(lattice.geom_cache)
-    case.geom_cache["body_model"] = replace(model, ground=ground)
+    case.geom_cache["body_model"] = model.for_ground(ground)
     return case
 
 

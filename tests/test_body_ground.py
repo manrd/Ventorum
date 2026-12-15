@@ -324,6 +324,99 @@ def test_direct_free_circulation_after_ground_solve(method):
         np.testing.assert_allclose(gamma, free.details["gamma"], rtol=1e-12, atol=1e-14)
 
 
+def _check_replayed_loads(actual, result):
+    expected = result.details["loads"]
+    np.testing.assert_allclose(actual.strip_force, expected.strip_force, rtol=1e-12, atol=1e-14)
+    body, = actual.extras["body_loads"]
+    reference, = result.details["body_loads"]
+    np.testing.assert_allclose(body.force, reference.force, rtol=1e-12, atol=1e-14)
+    np.testing.assert_allclose(body.moment, reference.moment, rtol=1e-12, atol=1e-14)
+    np.testing.assert_allclose(_coefficients(actual), _coefficients(result), rtol=1e-12, atol=1e-14)
+    for strip, target in zip(actual.spanwise, result.spanwise, strict=True):
+        np.testing.assert_allclose(strip.alpha_i, target.alpha_i, rtol=1e-12, atol=1e-14)
+        np.testing.assert_allclose(strip.local_lift, target.local_lift, rtol=1e-12, atol=1e-14)
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("tail", [False, True])
+def test_public_loads_on_ground_result(method, tail):
+    ac = vt.Aircraft(bodies=[_body(profile="spheroid")])
+    if tail:
+        ac.surfaces.append(vt.LiftingSurface(
+            name="Tail", position=[2.5, 0., 0.35], semi_span=1.5,
+            sections=[vt.WingSection(y_frac=y, chord=0.6) for y in (0., 1.)]))
+    h = 0.7 if method == "vlm" and not tail else 3.
+    fc = vt.FlightCondition(V_inf=30., rho=1.2, alpha=0., h=h)
+    result = vt.analyze(ac, fc, _settings(method))
+    d = result.details
+    assert d["body_loads"][0].force[2] < 0.
+    if tail:
+        assert "Body wash on Tail." in d["notes"]
+    loads = vt.compute_loads(
+        d["lattice"], d["gamma"], result.condition, ac.S_ref, ac.b_ref, ac.c_ref,
+        ground=d["ground"], ref_point=d["ref_point"], wake_dir=d["wake_dir"],
+        alpha_eff_strip=d["loads"].alpha_eff)
+    _check_replayed_loads(loads, result)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_mixed_body_loads_on_ground_result(method):
+    from ventorum.aero.loads import compute_loads_batch
+    from ventorum.bodies.coupling import case_lattice
+
+    ac = _aircraft(0.45)
+    fc = vt.FlightCondition(alpha=0.035, q=0.02)
+    st = _settings(method)
+    solver = make_solver(method)
+    planes = [vt.GroundPlane([0, 0, 1], -3.), None, vt.GroundPlane([0, 0, 1], -4.)]
+    results = [solver.solve(ac, fc, st, ground=plane) for plane in planes]
+    details = [r.details for r in results]
+    lattice = details[0]["lattice"]
+    # Use one condition for all rows. The specified plane must also
+    # override a plane that the circulation solve has already set.
+    for lat in (lattice, case_lattice(lattice, planes[0])):
+        batch = compute_loads_batch(
+            lat, np.stack([d["gamma"] for d in details]), [fc] * len(planes),
+            ac.S_ref, ac.b_ref, ac.c_ref, grounds=planes, ref_point=details[0]["ref_point"],
+            wake_dirs=np.stack([d["wake_dir"] for d in details]),
+            alpha_eff_strips=np.stack([d["loads"].alpha_eff for d in details]))
+        for loads, result in zip(batch, results, strict=True):
+            _check_replayed_loads(loads, result)
+    assert lattice.geom_cache["body_model"].ground is None
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "Cold body lattices use strip cores. Remove this mark when the explicit VLM wake node cores merge."
+))
+@pytest.mark.parametrize("prior", ["free", "ground", "both"])
+@pytest.mark.parametrize("tail_z", [0., 0.45])
+def test_vlm_body_ground_cache_order(tail_z, prior):
+    from ventorum.geometry import lattice_cache
+
+    ac = _aircraft(tail_z)
+    clean = replace(ac, bodies=[])
+    st = replace(_settings(), n_panels=10, n_chord=2)
+    fc = vt.FlightCondition(alpha=0.035, h=3.)
+    lattice_cache.clear()
+    cold = vt.analyze(ac, fc, st)
+    if prior in ("free", "both"):
+        vt.analyze(clean, replace(fc, h=None), st)
+    if prior in ("ground", "both"):
+        vt.analyze(clean, fc, st)
+    warm = vt.analyze(ac, fc, st)
+    reused = make_solver("vlm").solve_lattice(
+        cold.details["lattice"], fc, st, ac.S_ref, ac.b_ref, ac.c_ref, ref_point=cold.details["ref_point"])
+    cases = [reused, warm]
+    if tail_z == 0.:
+        # The tail crosses the body. The body adds no wash or induced drag.
+        cases.append(vt.analyze(clean, fc, st))
+    for case in cases:
+        np.testing.assert_array_equal(case.details["gamma"], cold.details["gamma"])
+        np.testing.assert_array_equal(case.details["loads"].extras["trefftz_normalwash"],
+                                      cold.details["loads"].extras["trefftz_normalwash"])
+        assert case.totals.CDi == cold.totals.CDi
+
+
 @pytest.mark.parametrize("prior", ["none", "free", "ground"])
 def test_vlm_body_free_air_limit(prior):
     from ventorum.aero.loads import trefftz_induced_drag

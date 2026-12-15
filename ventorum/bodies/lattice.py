@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 from numpy.polynomial import Polynomial
@@ -219,6 +219,10 @@ class _BodyModel:
     warnings: tuple[str, ...]
     wash_note: str
     ground: GroundPlane | None = None
+
+    def for_ground(self, ground: GroundPlane | None) -> _BodyModel:
+        """Use the plane of one case. Keep the shared model unchanged."""
+        return self if ground is self.ground else replace(self, ground=ground)
 
     def wash(self, points, strips, condition, ref_point):
         """Return the wash [m/s] at points [m] with their lattice strip indices."""
