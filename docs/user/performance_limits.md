@@ -424,7 +424,11 @@ check or change the solver cache limits.
 
 ## Panel mesh node displacements
 
-The 3D panel mesh builders and factory refuse non-zero node displacements with `ValueError`; the vortex lattice supports them.
+The 3D panel mesh builders and solvers raise `InputError` if any surface
+has a non-zero leading-edge or trailing-edge node displacement [m].
+This check also applies to cached solves, time marches and viscous coupling.
+All-zero displacements give the same mesh as `node_displacements=None`.
+Use the vortex lattice method to analyse the displaced surface.
 
 ## Acute VLM roots with incidence
 

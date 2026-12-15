@@ -8,17 +8,22 @@ import dataclasses
 import numpy as np
 import pytest
 
+from ventorum.agent import call_tool
 from ventorum.airfoil import airfoil
 from ventorum.core.datatypes import (
     Aircraft,
     FlightCondition,
     LiftingSurface,
+    LinearAirfoil,
     NodeDisplacements,
     SolverSettings,
     WingSection,
 )
+from ventorum.core.errors import InputError
 from ventorum.panel3d.mesh import mesh_aircraft, mesh_lifting_surface
 from ventorum.solvers.panel3d import PanelMethodSolver
+from ventorum.unsteady import time_response
+from ventorum.viscous.alpha_correction import solve_viscous
 
 
 def _test_wing(displacements: NodeDisplacements | None = None) -> LiftingSurface:
@@ -50,18 +55,25 @@ def _condition() -> FlightCondition:
     return FlightCondition(V_inf=30.0, alpha=float(np.radians(3.0)))
 
 
+def _tip_bend() -> NodeDisplacements:
+    """Move both tip nodes up by 0.01 m on the four-strip mesh."""
+    delta = np.zeros((5, 3))
+    delta[-1, 2] = 0.01
+    return NodeDisplacements(le=delta, te=delta.copy())
+
+
 @pytest.mark.parametrize("le_disp,te_disp", [
     (np.array([[0.0, 0.0, 0.01], [0.0, 0.0, 0.01]]), np.zeros((2, 3))),
     (np.zeros((2, 3)), np.array([[0.0, 0.0, 0.01], [0.0, 0.0, 0.01]])),
     (np.array([[0.01, 0.0, 0.0], [0.0, 0.0, 0.0]]), np.array([[0.0, 0.0, 0.0], [0.0, 0.01, 0.0]])),
 ])
 def test_mesh_lifting_surface_refuses_nonzero_node_displacements(le_disp, te_disp):
-    """mesh_lifting_surface raises ValueError when a surface has non-zero displacements."""
+    """Reject a displacement of either edge and identify the surface."""
     disp = NodeDisplacements(le=le_disp, te=te_disp)
     surf = _test_wing(disp)
     coords = _coords()
 
-    with pytest.raises(ValueError) as excinfo:
+    with pytest.raises(InputError, match="wing.*node_displacements") as excinfo:
         mesh_lifting_surface(surf, coords, n_chord=6, n_span=4)
 
     msg = str(excinfo.value)
@@ -70,14 +82,14 @@ def test_mesh_lifting_surface_refuses_nonzero_node_displacements(le_disp, te_dis
 
 
 def test_mesh_aircraft_refuses_nonzero_node_displacements():
-    """mesh_aircraft raises ValueError when any surface has non-zero displacements."""
+    """Reject non-zero displacements on any surface of the aircraft."""
     le = np.zeros((3, 3))
     te = np.zeros((3, 3))
     te[1, 2] = 0.02
     disp = NodeDisplacements(le=le, te=te)
     ac = Aircraft(name="plane", surfaces=[_test_wing(disp)])
 
-    with pytest.raises(ValueError) as excinfo:
+    with pytest.raises(InputError) as excinfo:
         mesh_aircraft(ac, {"wing": _coords()}, n_chord=6, n_span=4)
 
     msg = str(excinfo.value)
@@ -86,7 +98,7 @@ def test_mesh_aircraft_refuses_nonzero_node_displacements():
 
 
 def test_factory_refuses_nonzero_node_displacements():
-    """PanelMethodSolver.solve raises ValueError for non-zero node displacements."""
+    """Reject non-zero displacements in a single solve."""
     le = np.zeros((3, 3))
     te = np.zeros((3, 3))
     le[2, 0] = 0.01
@@ -94,7 +106,7 @@ def test_factory_refuses_nonzero_node_displacements():
     ac = Aircraft(name="plane", surfaces=[_test_wing(disp)])
     solver = PanelMethodSolver()
 
-    with pytest.raises(ValueError) as excinfo:
+    with pytest.raises(InputError) as excinfo:
         solver.solve(ac, _condition(), _settings())
 
     msg = str(excinfo.value)
@@ -103,7 +115,7 @@ def test_factory_refuses_nonzero_node_displacements():
 
 
 def test_factory_solve_sweep_refuses_nonzero_node_displacements():
-    """PanelMethodSolver.solve_sweep raises ValueError for non-zero node displacements."""
+    """Reject non-zero displacements in a sweep."""
     le = np.zeros((3, 3))
     te = np.zeros((3, 3))
     te[0, 2] = 0.01
@@ -111,12 +123,62 @@ def test_factory_solve_sweep_refuses_nonzero_node_displacements():
     ac = Aircraft(name="plane", surfaces=[_test_wing(disp)])
     solver = PanelMethodSolver()
 
-    with pytest.raises(ValueError) as excinfo:
+    with pytest.raises(InputError) as excinfo:
         solver.solve_sweep(ac, _condition(), _settings(), np.radians([0.0, 2.0]))
 
     msg = str(excinfo.value)
     assert "3D panel method does not yet support" in msg
     assert "vortex lattice" in msg
+
+
+def test_mesh_aircraft_names_displaced_second_surface():
+    """Check every surface before the mesh builder reads the section coordinates."""
+    tail = dataclasses.replace(_test_wing(_tip_bend()), name="tail")
+    ac = Aircraft(name="plane", surfaces=[_test_wing(), tail])
+    with pytest.raises(InputError, match="tail.*node_displacements"):
+        mesh_aircraft(ac, {}, n_chord=6, n_span=4)
+
+
+def test_unsteady_panel_refuses_node_displacements():
+    """Reject a displaced wing before the panel time march."""
+    settings = dataclasses.replace(_settings(), solver_type="panel3d")
+    with pytest.raises(InputError, match="wing.*node_displacements"):
+        time_response(_test_wing(_tip_bend()), _condition(), settings, n_steps=1)
+
+
+def test_viscous_panel_refuses_node_displacements():
+    """Reject a displaced wing before the polar correction."""
+    with pytest.raises(InputError, match="wing.*node_displacements"):
+        solve_viscous(_test_wing(_tip_bend()), _condition(), _settings(), LinearAirfoil(), model="panel3d")
+
+
+def test_strip_ibl_refuses_node_displacements():
+    """Reject a displaced wing before the strip boundary-layer calculation."""
+    wing = _test_wing(_tip_bend())
+    for section in wing.sections:
+        section.shape = airfoil("0012", closed_te=True)
+    with pytest.warns(RuntimeWarning, match="experimental"):
+        with pytest.raises(InputError, match="wing.*node_displacements"):
+            solve_viscous(wing, _condition(), _settings(), None, model="panel3d", coupling="v2_strip_ibl")
+
+
+@pytest.mark.parametrize("tool", ["panel_analysis", "error_bars", "time_response"])
+def test_panel_agent_refuses_node_displacements(tool):
+    """Return the input error to the caller of each panel tool path."""
+    disp = _tip_bend()
+    wing = {"name": "wing", "span_m": 4.0, "chord_m": 1.0,
+            "node_displacements": {"le_m": disp.le.tolist(), "te_m": disp.te.tolist()}}
+    settings = {"n_chord": 6, "n_panels": 4, "panel_backend": "numpy"}
+    args = {
+        "panel_analysis": {"settings": settings},
+        "error_bars": {"method": "panel3d", "panel_settings": settings},
+        "time_response": {"settings": {**settings, "solver": "panel3d"}, "n_steps": 1},
+    }
+    result = call_tool(tool, {"wing": wing, **args[tool]})
+    assert result["status"] == "error"
+    assert result["error"]["type"] == "invalid_input"
+    assert "wing" in result["error"]["message"]
+    assert "node_displacements" in result["error"]["message"]
 
 
 def test_mesh_builders_accept_all_zero_node_displacements():

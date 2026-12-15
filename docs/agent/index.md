@@ -149,6 +149,7 @@ Tuning blocks the agent server and is outside the work budget. The tool returns 
 
 ## Node displacements and undeformed nodes
 
+- Tools that use the 3D panel method return `invalid_input` if any value in `le_m` or `te_m` is non-zero. Use the vortex lattice method for a displaced surface.
 - A surface object takes an optional `node_displacements` key with `le_m` and `te_m` (leading-edge and trailing-edge node displacements in metres, one `[dx, dy, dz]` triple per strip edge of the defining half, from root to tip) and the optional key `eta` (span stations as fractions of the semi-span, no unit). `le_m` and `te_m` must have the same length. The number of items must equal the number of strip edges of the defining half for the solver and settings of the call.
 - `ventorum_undeformed_nodes` (`wing` or `aircraft`, `settings`): returns the `eta` stations (no unit) and the `le_m` and `te_m` node coordinates (metres) of each surface, with `n_edges`. Use it to build `node_displacements`. The Fourier solver takes no node displacements and is refused with `invalid_method`. No solve runs, so this tool is outside the work budget.
 

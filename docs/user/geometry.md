@@ -80,6 +80,10 @@ The flap effectiveness of the vortex lattice converges slowly with the number of
 
 ## Deformed geometry
 
+Use a lattice solver for a displaced surface. The 3D panel method raises
+`InputError` if any value in `node_displacements.le` or `node_displacements.te`
+is non-zero.
+
 `LiftingSurface.node_displacements` gives a deformed shape to a surface, for example the shape from a structural model. A `NodeDisplacements` holds the displacements [m] of the leading-edge node (`le`) and of the trailing-edge node (`te`) at each strip edge of the defining half of the surface, from the root to the tip. Each array has the shape `(n_edges, 3)`, in geometry axes (x aft, y right, z up).
 
 The number and the position of the strip edges depend on the mesh settings and on the solver. `ventorum.geometry.undeformed_nodes` gives the edge stations `eta` and the undeformed nodes `le` and `te` of each surface. Use the same settings and solver for `undeformed_nodes` and for the analysis. `displacements_from_section_motion` keeps the stations in `NodeDisplacements.eta`, and the solver then refuses displacements that were made for another mesh.
