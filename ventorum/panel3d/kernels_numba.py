@@ -154,9 +154,18 @@ if HAVE_NUMBA:
                 by = yl[kn] - y
                 cr = ax * by - ay * bx
                 dt = ax * bx + ay * by
-                ra = math.hypot(ax, ay)
-                rb = math.hypot(bx, by)
-                on_edge = (abs(cr) <= tol * elen[k] and dt <= 0.0) or ra <= tol or rb <= tol
+                if tol.size == 2:
+                    ra = math.hypot(ax, ay)
+                    rb = math.hypot(bx, by)
+                    on_edge = (abs(cr) <= tol[0] * elen[k] and dt <= 0.0) or ra <= tol[0] or rb <= tol[0]
+                else:
+                    tx, ty = tol[2], tol[3]
+                    bound = abs(yl[kn] - yl[k]) * tx + abs(xl[kn] - xl[k]) * ty
+                    at_a = abs(ax) <= tx and abs(ay) <= ty
+                    at_b = abs(bx) <= tx and abs(by) <= ty
+                    on_edge = at_a or at_b
+                    if not on_edge and abs(cr) <= bound and dt <= 0.0:
+                        return math.pi
                 if not on_edge:
                     total += math.atan2(cr, dt)
         return total
@@ -183,7 +192,7 @@ if HAVE_NUMBA:
         # In the on-plane band the body-side limit holds.
         if abs(z) <= tol[0]:
             if abs(z) <= tol[1] or not _near_edge(x, y, abs(z), xl, yl, elen, act):
-                return _plane_winding(x, y, xl, yl, elen, act, tol[0])
+                return _plane_winding(x, y, xl, yl, elen, act, tol)
         r0 = math.sqrt((x - xl[0]) ** 2 + (y - yl[0]) ** 2 + z * z)
         r1 = math.sqrt((x - xl[1]) ** 2 + (y - yl[1]) ** 2 + z * z)
         r2 = math.sqrt((x - xl[2]) ** 2 + (y - yl[2]) ** 2 + z * z)
@@ -526,8 +535,8 @@ if HAVE_NUMBA:
         cor = np.empty((nM, 4, 3), dtype=np.float64)
         area = np.empty(nM, dtype=np.float64)
         diam = np.empty(nM, dtype=np.float64)
-        # Band upper bound and coordinate round-off floor [m].
-        tol = np.empty((nM, 2), dtype=np.float64)
+        # Height bounds, then local x and y bounds for float32 winding [m].
+        tol = np.empty((nM, 4 if factor else 2), dtype=np.float64)
         fc = np.empty((nM, 3), dtype=np.float64)
         qm = np.empty((nM, 3), dtype=np.float64)
         for j in range(nM):
@@ -537,13 +546,21 @@ if HAVE_NUMBA:
             lower = limit
             if factor:
                 scale = 0.0
+                sx = 0.0
+                sy = 0.0
                 for c in range(3):
                     coord = 0.0
                     for k in range(4):
                         coord = max(coord, abs(panels[j, k, c]))
                     scale += coord * abs(nor[j, c])
-                lower = max(limit * (_EPS64 / eps), 2.0 * eps * scale)
-                limit = max(lower, factor * area[j] / max(diam[j], _FLOOR))
+                    sx += coord * abs(lax[j, c])
+                    sy += coord * abs(maxis[j, c])
+                fixed = limit * (_EPS64 / eps)
+                width = factor * area[j] / max(diam[j], _FLOOR)
+                lower = max(fixed, 2.0 * eps * scale)
+                limit = max(lower, width)
+                tol[j, 2] = max(fixed, width, 2.0 * eps * sx)
+                tol[j, 3] = max(fixed, width, 2.0 * eps * sy)
             tol[j, 0], tol[j, 1] = limit, lower
         return cen, nor, lax, maxis, xl, yl, dx, dy, elen, act, cor, area, diam, tol, fc, qm
 
@@ -578,9 +595,9 @@ if HAVE_NUMBA:
                 V[i, j, 2] = gz
 
     @njit(cache=True, parallel=True, fastmath=False)
-    def _doublet_vel_nb(P, panels, V, far_ratio, use_far, eps, factor):
-        # Doublet velocities: prange over the target points.
-        geo = _geometry_nb(panels, eps, factor)
+    def _doublet_vel_nb(P, panels, V, far_ratio, use_far, eps):
+        # The vortex segments use the original fixed cutoff in both precisions.
+        geo = _geometry_nb(panels, eps)
         cen, nor, lax, maxis, xl, yl, dx, dy, elen, act, cor, area, diam, tol, fc, qm = geo
         nM = panels.shape[0]
         for i in prange(P.shape[0]):
@@ -826,7 +843,7 @@ def doublet_velocity_numba(
     if pts.shape[0] == 0 or pans.shape[0] == 0:
         return out.astype(target_dtype)
     use_far = not np.isinf(far_ratio)
-    _doublet_vel_nb(pts, pans, out, float(far_ratio), use_far, eps, kernels._local_band_factor(eps))
+    _doublet_vel_nb(pts, pans, out, float(far_ratio), use_far, eps)
     return out.astype(target_dtype)
 
 

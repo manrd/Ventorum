@@ -185,6 +185,7 @@ class _Geometry:
         self.diam = t(geom.diameter)
         self.tol = t(geom.plane_tol)
         self.plane_floor = None if geom.plane_floor is None else t(geom.plane_floor)
+        self.tangent_tol = None if geom.tangent_tol is None else t(geom.tangent_tol)
 
 
 def _tri_omega(x, y, z, x0, y0, x1, y1, x2, y2, r0, r1, r2):
@@ -244,6 +245,8 @@ def _solid_angle(x, y, z, g: _Geometry):
     if g.plane_floor is not None:
         radius = torch.abs(z) / _BAND32
         above_floor = torch.abs(z) > g.plane_floor[None, :]
+        tx, ty = g.tangent_tol[None, :, 0], g.tangent_tol[None, :, 1]
+        straight = torch.zeros_like(on_plane)
     # Body-side limit in the on-plane band: the in-plane angle of the panel.
     wind = zero
     for k in range(4):
@@ -259,11 +262,20 @@ def _solid_angle(x, y, z, g: _Geometry):
             close = (dt <= end_sq) & (torch.abs(cr) < radius * g.el[None, :, k])
             near = (end_sq < radius * radius) | close
             on_plane = on_plane & ~(above_floor & g.act[None, :, k] & near)
-        ra = torch.sqrt(ax * ax + ay * ay)
-        rb = torch.sqrt(bx * bx + by * by)
-        on_edge = ((torch.abs(cr) <= tol * g.el[None, :, k]) & (dt <= 0.0)) | (ra <= tol) | (rb <= tol)
+            # Bound the in-plane cross product independently of the height.
+            bound = torch.abs(g.dy[None, :, k]) * tx + torch.abs(g.dx[None, :, k]) * ty
+            at_a = (torch.abs(ax) <= tx) & (torch.abs(ay) <= ty)
+            at_b = (torch.abs(bx) <= tx) & (torch.abs(by) <= ty)
+            on_edge = ((torch.abs(cr) <= bound) & (dt <= 0.0)) | at_a | at_b
+            straight = straight | (g.act[None, :, k] & on_edge & ~(at_a | at_b))
+        else:
+            ra = torch.sqrt(ax * ax + ay * ay)
+            rb = torch.sqrt(bx * bx + by * by)
+            on_edge = ((torch.abs(cr) <= tol * g.el[None, :, k]) & (dt <= 0.0)) | (ra <= tol) | (rb <= tol)
         use = g.act[None, :, k] & ~on_edge
         wind = wind + torch.where(use, torch.atan2(cr, dt), zero)
+    if g.plane_floor is not None:
+        wind = torch.where(straight, math.pi, wind)
     z2 = z * z
     r = [torch.sqrt((x - g.xl[None, :, k]) * (x - g.xl[None, :, k])
                     + (y - g.yl[None, :, k]) * (y - g.yl[None, :, k]) + z2) for k in range(4)]

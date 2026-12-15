@@ -166,7 +166,7 @@ def _kernels(precision: str):
             yloc: wp.array2d(dtype=T),
             elen: wp.array2d(dtype=T),
             act: wp.array2d(dtype=int),
-            tol: T,
+            ptol: wp.array2d(dtype=T),
         ):
             # Body-side limit in the on-plane band: in-plane angle of the panel.
             total = T(0.0)
@@ -181,13 +181,26 @@ def _kernels(precision: str):
                     by = yloc[j, kn] - y
                     cr = ax * by - ay * bx
                     dt = ax * bx + ay * by
-                    ra = wp.sqrt(ax * ax + ay * ay)
-                    rb = wp.sqrt(bx * bx + by * by)
                     on_edge = False
-                    if wp.abs(cr) <= tol * elen[j, k] and dt <= T(0.0):
-                        on_edge = True
-                    if ra <= tol or rb <= tol:
-                        on_edge = True
+                    if ptol.shape[1] == 2:
+                        tol = ptol[j, 0]
+                        ra = wp.sqrt(ax * ax + ay * ay)
+                        rb = wp.sqrt(bx * bx + by * by)
+                        if wp.abs(cr) <= tol * elen[j, k] and dt <= T(0.0):
+                            on_edge = True
+                        if ra <= tol or rb <= tol:
+                            on_edge = True
+                    else:
+                        # Project the in-plane rounding bounds on this edge.
+                        tx = ptol[j, 2]
+                        ty = ptol[j, 3]
+                        bound = wp.abs(yloc[j, kn] - yloc[j, k]) * tx + wp.abs(xloc[j, kn] - xloc[j, k]) * ty
+                        if wp.abs(ax) <= tx and wp.abs(ay) <= ty:
+                            on_edge = True
+                        if wp.abs(bx) <= tx and wp.abs(by) <= ty:
+                            on_edge = True
+                        if not on_edge and wp.abs(cr) <= bound and dt <= T(0.0):
+                            return T(math.pi)
                     if not on_edge:
                         total = total + wp.atan2(cr, dt)
             return total
@@ -202,12 +215,11 @@ def _kernels(precision: str):
             yloc: wp.array2d(dtype=T),
             elen: wp.array2d(dtype=T),
             act: wp.array2d(dtype=int),
-            tol: T,
-            plane_floor: T,
+            ptol: wp.array2d(dtype=T),
         ):
             om = T(0.0)
-            on_plane = wp.abs(z) <= tol
-            if on_plane and wp.abs(z) > plane_floor:
+            on_plane = wp.abs(z) <= ptol[j, 0]
+            if on_plane and wp.abs(z) > ptol[j, 1]:
                 # Compare with the finite segment, including both endpoints.
                 radius = wp.abs(z) / T(_BAND32)
                 for k in range(4):
@@ -223,7 +235,7 @@ def _kernels(precision: str):
                         if ax * bx + ay * by <= end_sq and wp.abs(ax * by - ay * bx) < radius * elen[j, k]:
                             on_plane = False
             if on_plane:
-                om = plane_winding(x, y, j, xloc, yloc, elen, act, tol)
+                om = plane_winding(x, y, j, xloc, yloc, elen, act, ptol)
             else:
                 r0 = wp.sqrt((x - xloc[j, 0]) * (x - xloc[j, 0]) + (y - yloc[j, 0]) * (y - yloc[j, 0]) + z * z)
                 r1 = wp.sqrt((x - xloc[j, 1]) * (x - xloc[j, 1]) + (y - yloc[j, 1]) * (y - yloc[j, 1]) + z * z)
@@ -371,7 +383,7 @@ def _kernels(precision: str):
                 x = rx * lax[j, 0] + ry * lax[j, 1] + rz * lax[j, 2]
                 y = rx * maxis[j, 0] + ry * maxis[j, 1] + rz * maxis[j, 2]
                 z = rx * nor[j, 0] + ry * nor[j, 1] + rz * nor[j, 2]
-                om = solid_angle(x, y, z, j, xloc, yloc, elen, act, ptol[j, 0], ptol[j, 1])
+                om = solid_angle(x, y, z, j, xloc, yloc, elen, act, ptol)
                 s = T(0.0)
                 for k in range(4):
                     if act[j, k] != 0:
@@ -431,7 +443,7 @@ def _kernels(precision: str):
                 x = rx * lax[j, 0] + ry * lax[j, 1] + rz * lax[j, 2]
                 y = rx * maxis[j, 0] + ry * maxis[j, 1] + rz * maxis[j, 2]
                 z = rx * nor[j, 0] + ry * nor[j, 1] + rz * nor[j, 2]
-                om = solid_angle(x, y, z, j, xloc, yloc, elen, act, ptol[j, 0], ptol[j, 1])
+                om = solid_angle(x, y, z, j, xloc, yloc, elen, act, ptol)
                 c = T(_INV_4PI) * om
             return c
 
@@ -478,7 +490,7 @@ def _kernels(precision: str):
                 x = rx * lax[j, 0] + ry * lax[j, 1] + rz * lax[j, 2]
                 y = rx * maxis[j, 0] + ry * maxis[j, 1] + rz * maxis[j, 2]
                 z = rx * nor[j, 0] + ry * nor[j, 1] + rz * nor[j, 2]
-                om = solid_angle(x, y, z, j, xloc, yloc, elen, act, ptol[j, 0], ptol[j, 1])
+                om = solid_angle(x, y, z, j, xloc, yloc, elen, act, ptol)
                 s = T(0.0)
                 for k in range(4):
                     if act[j, k] != 0:

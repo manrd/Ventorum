@@ -327,17 +327,20 @@ class _PanelGeometry:
     area: np.ndarray            # (M,) in m^2
     diameter: np.ndarray        # (M,) in m
     edge_active: np.ndarray     # (M, 4) bool, False for a degenerate edge
+    segment_tol: np.ndarray     # (M,) in m, singular vortex segment cutoff
     plane_tol: np.ndarray       # (M,) in m, upper bound on the band half width
     plane_floor: np.ndarray | None  # (M,) in m, None for a fixed band
+    tangent_tol: np.ndarray | None  # (M, 2) in m, local x and y bounds for winding
     far_centre: np.ndarray      # (M, 3) in m, area centroid (centre of the far-field expansion)
     q_xx: np.ndarray            # (M,) in m^4, second moment of area about far_centre, x x
     q_xy: np.ndarray            # (M,) in m^4, second moment of area about far_centre, x y
     q_yy: np.ndarray            # (M,) in m^4, second moment of area about far_centre, y y
 
     def plane_bounds(self) -> np.ndarray:
-        """Pack the upper and lower bounds of the band [m] for Warp."""
-        lower = self.plane_tol if self.plane_floor is None else self.plane_floor
-        return np.column_stack((self.plane_tol, lower))
+        """Pack the height bounds and optional in-plane bounds [m] for Warp."""
+        if self.plane_floor is None:
+            return np.column_stack((self.plane_tol, self.plane_tol))
+        return np.column_stack((self.plane_tol, self.plane_floor, self.tangent_tol))
 
 
 def _corner_tolerance(diameter, scale, eps: float):
@@ -463,14 +466,24 @@ def _precompute_geometry(panels: np.ndarray, eps: float | None = None) -> _Panel
     edge_len = np.hypot(dx, dy)
     edge_active = edge_len > tiny[:, None]
     area = 0.5 * n_norm[:, 0]
-    plane_tol = _PLANE_TOL_FACTOR * float(eps) * (np.linalg.norm(centroid, axis=-1) + diameter)
+    # The vortex core keeps the original cutoff, independent of the potential.
+    segment_tol = _PLANE_TOL_FACTOR * float(eps) * (np.linalg.norm(centroid, axis=-1) + diameter)
+    plane_tol = segment_tol
     plane_floor = None
+    tangent_tol = None
     if eps > _EPS64 and (factor := _local_band_factor(eps)):
-        # Project coordinate round-off on the normal. A large coordinate
-        # parallel to the panel cannot change the height of a target.
-        scale = np.sum(np.max(np.abs(panels), axis=1) * np.abs(normal), axis=1)
-        plane_floor = np.maximum(plane_tol * (_EPS64 / eps), 2.0 * eps * scale)
-        plane_tol = np.maximum(plane_floor, factor * area / np.maximum(diameter, 1e-300))
+        # Project coordinate round-off separately on each frame axis.
+        # Only the normal component can change the height classification.
+        coord = np.max(np.abs(panels), axis=1)
+        scale = np.sum(coord * np.abs(normal), axis=1)
+        fixed = segment_tol * (_EPS64 / eps)
+        width = factor * area / np.maximum(diameter, 1e-300)
+        plane_floor = np.maximum(fixed, 2.0 * eps * scale)
+        plane_tol = np.maximum(plane_floor, width)
+        tangent_tol = np.column_stack([
+            np.maximum(np.maximum(fixed, width), 2.0 * eps * np.sum(coord * np.abs(axis), axis=1))
+            for axis in (l_axis, m_axis)
+        ])
     far_centre, q_xx, q_xy, q_yy = _area_moments(x_loc, y_loc, centroid, l_axis, m_axis)
 
     return _PanelGeometry(
@@ -487,8 +500,10 @@ def _precompute_geometry(panels: np.ndarray, eps: float | None = None) -> _Panel
         area=area,
         diameter=diameter,
         edge_active=edge_active,
+        segment_tol=segment_tol,
         plane_tol=plane_tol,
         plane_floor=plane_floor,
+        tangent_tol=tangent_tol,
         far_centre=far_centre,
         q_xx=q_xx,
         q_xy=q_xy,
@@ -551,8 +566,11 @@ def _plane_winding(
 
     The limit equals the in-plane angle [rad] that the panel subtends at the
     target: 2 pi inside, 0 outside, pi on an edge and the interior angle at
-    a corner. An edge that holds the target (within the on-plane band) adds
-    nothing.
+    a corner. An edge that holds the target adds nothing. For float32,
+    bound the error of its cross product by |dy| tx + |dx| ty [m^2].
+    Test each endpoint against the same coordinate bounds tx and ty [m].
+    Use pi directly on a straight edge. An offset from rounding can
+    otherwise change the angles of the other edges.
 
     Parameters
     ----------
@@ -568,7 +586,11 @@ def _plane_winding(
     numpy.ndarray
         Body-side limit of the solid angle with shape (K,) in steradians.
     """
-    tol = geom.plane_tol[j]
+    if geom.tangent_tol is None:
+        tol = geom.plane_tol[j]
+    else:
+        tx, ty = geom.tangent_tol[j].T
+        straight = np.zeros_like(x, dtype=bool)
     total = np.zeros_like(x)
     for k in range(4):
         kn = (k + 1) % 4
@@ -578,11 +600,20 @@ def _plane_winding(
         by = geom.y_loc[j, kn] - y
         cr = ax * by - ay * bx
         dt = ax * bx + ay * by
-        ra = np.hypot(ax, ay)
-        rb = np.hypot(bx, by)
-        on_edge = ((np.abs(cr) <= tol * geom.edge_len[j, k]) & (dt <= 0.0)) | (ra <= tol) | (rb <= tol)
+        if geom.tangent_tol is None:
+            ra = np.hypot(ax, ay)
+            rb = np.hypot(bx, by)
+            on_edge = ((np.abs(cr) <= tol * geom.edge_len[j, k]) & (dt <= 0.0)) | (ra <= tol) | (rb <= tol)
+        else:
+            bound = np.abs(geom.dy[j, k]) * tx + np.abs(geom.dx[j, k]) * ty
+            at_a = (np.abs(ax) <= tx) & (np.abs(ay) <= ty)
+            at_b = (np.abs(bx) <= tx) & (np.abs(by) <= ty)
+            on_edge = ((np.abs(cr) <= bound) & (dt <= 0.0)) | at_a | at_b
+            straight |= geom.edge_active[j, k] & on_edge & ~(at_a | at_b)
         use = geom.edge_active[j, k] & ~on_edge
         total += np.where(use, np.arctan2(cr, dt), 0.0)
+    if geom.tangent_tol is not None:
+        total[straight] = np.pi
     return total
 
 
@@ -1248,7 +1279,7 @@ def doublet_velocity(
             active = geom.edge_active[None, :, k]
             p_start = geom.corners_proj[None, :, k, :]
             p_end = geom.corners_proj[None, :, (k + 1) % 4, :]
-            v_seg = _segment_velocity_chunk(pts_chunk[:, None, :], p_start, p_end, geom.plane_tol[None, :])
+            v_seg = _segment_velocity_chunk(pts_chunk[:, None, :], p_start, p_end, geom.segment_tol[None, :])
             v_ring += np.where(active[..., None], v_seg, 0.0)
 
         # V_D = +grad Phi_D = v_ring

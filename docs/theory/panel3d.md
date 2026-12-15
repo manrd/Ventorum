@@ -102,9 +102,32 @@ limits the error of replacing that angle by its plane value.
 These factors are Ventorum choices.
 
 For $|z|\le t_p$ the kernel uses the body-side limit. Otherwise it
-evaluates the solid angle at the signed height. In float32 the in-plane
-edge test uses the upper bound $\max(f,32\epsilon_{32} A/D)$.
-The floor cannot resolve two positions that round to the same coordinates.
+evaluates the solid angle at the signed height.
+
+For the float32 in-plane test, project the coordinate uncertainty
+separately onto each local unit axis $\mathbf u$ in the panel plane.
+The target, centroid and local corners can round independently.
+Use the following bound in m for each local coordinate.
+
+$$
+t_u = \max\left(t_{64},\;32\epsilon_{32} A/D,\;
+       2\epsilon_{32}\sum_{i=1}^{3}|u_i|\max_k |p_{ki}|\right).
+$$
+
+Write $t_x,t_y$ for the two bounds. For an edge with local components
+$(\Delta x,\Delta y)$ in m, the error bound for the in-plane cross
+product is $|\Delta y|t_x+|\Delta x|t_y$ in m$^2$. Use this bound
+between the endpoints. At each endpoint test both coordinate
+differences against their own bounds. On a straight edge away from
+its endpoints use $\pi$ rad directly. This keeps a small offset from
+rounding out of the angles of the other edges. These tests apply only
+to the in-plane angle. They do not widen the height band.
+
+For the doublet velocity the CPU kernels retain the vortex segment
+cutoff $32\epsilon_p(D+\|\mathbf c\|)$ in m. They omit the singular
+segment and keep the finite contributions from the other segments.
+
+Rounding can erase a displacement on input or during the change of frame.
 Float32 assembly remains restricted to developer tests. The solver uses
 float64 assembly even when it factors the matrix in float32.
 

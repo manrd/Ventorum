@@ -14,7 +14,7 @@ from ventorum.panel3d.kernels import (
     influence_matrices,
     unsafe_float32_kernels,
 )
-from ventorum.panel3d.kernels_numba import influence_matrices_numba
+from ventorum.panel3d.kernels_numba import doublet_velocity_numba, influence_matrices_numba
 
 #: One long wake-like panel: 50 m streamwise, 0.05 m wide [m].
 _LONG_PANEL = np.array([[[1.0, 0.0, 0.0], [51.0, 0.0, 0.0], [51.0, 0.05, 0.0], [1.0, 0.05, 0.0]]])
@@ -199,6 +199,130 @@ def test_float32_local_width_and_self_limit(unsafe_float32_kernels, backend):
     # A small positive rounding error at the centre stays in the band.
     centre = np.array([[26., 0.025, 2.0**-25]], dtype=np.float32)
     _, got = backend("influence_matrices", centre, panel)
+    _check(got, np.array([[0.5]]))
+
+
+def _rotated_wake():
+    """Rotate the 50 m wake and both long-edge midpoints about +z by 0.65 rad."""
+    c, s = np.cos(0.65), np.sin(0.65)
+    rotation = np.array([[c, s, 0.], [-s, c, 0.], [0., 0., 1.]])
+    points = np.array([[26., 0., 0.], [26., 0.05, 0.]])
+    return points @ rotation, _LONG_PANEL @ rotation
+
+
+@pytest.mark.parametrize("inputs", [np.float32, np.float64])
+@pytest.mark.parametrize("position", ["original", "translated", "rotated"])
+def test_float32_edge_limit(unsafe_float32_kernels, backend, position, inputs, request):
+    """Both long edges give +1/4 after a translation in m or an in-plane rotation."""
+    if position == "rotated":
+        points, panel = _rotated_wake()
+    else:
+        y = 20.0 if position == "translated" else 0.0
+        # At y = 20 m the binary width leaves the centroid halfway
+        # between float32 values. Both edges are exactly representable.
+        width = 26215 * 2.0**-19 if inputs == np.float32 else 0.05
+        panel = _LONG_PANEL.copy()
+        panel[0, :, 1] = [y, y, y + width, y + width]
+        points = np.array([[26., y, 0.], [26., y + width, 0.]])
+    x, p = points.astype(inputs), panel.astype(inputs)
+    # The GPU runs in float32 also when the input coordinates are float64.
+    _, got = backend("influence_matrices", x, p)
+    wake, = backend("doublet_pair_matrix", x, p, None)
+    for values in (got, wake):
+        assert values.dtype == (np.float32 if request.node.get_closest_marker("gpu") else inputs)
+        assert values.shape == (2, 1)
+        assert np.all(np.abs(values - 0.25) <= 1e-5 * 0.25)
+
+
+@pytest.mark.parametrize("offset", [[0., 20., 0.], [256., 0., 0.]])
+def test_float32_short_edge_limit(unsafe_float32_kernels, backend, offset):
+    """The two short edges keep the straight-edge limit after rotation and translation."""
+    _, panel = _rotated_wake()
+    panel += offset
+    points = panel[0, [[1, 2], [3, 0]]].mean(axis=1)
+    _, got = backend("influence_matrices", points.astype(np.float32), panel.astype(np.float32))
+    _check(got, np.full((2, 1), 0.25))
+
+
+def test_float32_tangential_rounding(unsafe_float32_kernels, backend):
+    """A large x coordinate must not widen the height or the long-edge test in m."""
+    panel = _LONG_PANEL + [256., 0., 0.]
+    points = np.array([[282., 2.0**-18, 0.], [282., 0.025, 2.0**-19], [282., 0.0125, 2.0**-19]])
+    # Require exact translation invariance, also over the triangle diagonal.
+    original = (points - [256., 0., 0.]).astype(np.float32)
+    _, expected = backend("influence_matrices", original, _LONG_PANEL.astype(np.float32))
+    _, got = backend("influence_matrices", points.astype(np.float32), panel.astype(np.float32))
+    assert got[0, 0] > 0.25
+    assert got[1, 0] < 0
+    np.testing.assert_array_equal(got, expected)
+    # Check the plane limit and the off-plane formula away from the diagonal.
+    _, expected = influence_matrices(points[::2], panel)
+    got = got[::2]
+    _check(got, expected)
+
+
+@pytest.mark.parametrize("velocity", [kernels.doublet_velocity, doublet_velocity_numba])
+def test_float32_singular_segment(unsafe_float32_kernels, velocity):
+    """Omit the singular segment after independent rounding of its midpoint [m]."""
+    points, panel = _rotated_wake()
+    expected = kernels.doublet_velocity(points[:1], panel)
+    got = velocity(points[:1].astype(np.float32), panel.astype(np.float32))
+    _check(got, expected)
+
+
+@pytest.mark.parametrize("velocity", [kernels.doublet_velocity, doublet_velocity_numba])
+def test_float64_singular_segment(velocity):
+    """Check the finite part and the resolved vortex velocity on a 50 m side."""
+    diameter = np.linalg.norm(_LONG_PANEL[0, 2] - _LONG_PANEL[0, 0])
+    tol = 32 * np.finfo(float).eps * (diameter + np.linalg.norm(_LONG_PANEL.mean(axis=1)))
+    points = np.array([[26., tol / 2, 0.], [26., 2 * tol, 0.]])
+    v = velocity(points, _LONG_PANEL)
+    # Sum the Biot-Savart contributions on the symmetry line. Only
+    # the second target receives the term from the side at y = 0 m.
+    a, y = 25., points[:, 1]
+    d = 0.05 - y
+    expected = (np.hypot(a, d) / d + y / np.hypot(a, y)) / (2 * np.pi * a)
+    expected[1] += a / (2 * np.pi * y[1] * np.hypot(a, y[1]))
+    assert v.dtype == np.float64
+    np.testing.assert_allclose(v[:, 0, 2], expected, rtol=1e-12, atol=1e-14)
+
+
+def test_float32_nearest_vertex(unsafe_float32_kernels, backend):
+    """The projection is beyond both finite sides of a 1 m square."""
+    panel = np.array([[[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]]])
+    point = np.array([[-1 / 32, -1 / 32, 2.0**-22]])
+    _, expected = influence_matrices(point, panel)
+    _, got = backend("influence_matrices", point.astype(np.float32), panel.astype(np.float32))
+    assert got[0, 0] < 0
+    _check(got, expected)
+
+
+def test_float32_side_extension(unsafe_float32_kernels, backend):
+    """The nearest endpoint is 1/4 m away, even on the line of the side."""
+    panel = np.array([[[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]]])
+    cutoff = np.float32(2.0**-20)
+    above = np.nextafter(cutoff, np.float32(np.inf))
+    points = np.array([[-0.25, 0., h] for h in (2.0**-21, cutoff, above)])
+    _, got = backend("influence_matrices", points.astype(np.float32), panel.astype(np.float32))
+    _check(got[:2], np.zeros((2, 1)))
+    _, expected = influence_matrices(points[2:], panel)
+    assert got[2, 0] < 0
+    _check(got[2:], expected)
+
+
+@pytest.mark.parametrize("inclined", [False, True])
+def test_float32_coordinate_floor(unsafe_float32_kernels, backend, inclined):
+    """The normal coordinate floor alone protects the body-side limit."""
+    if inclined:
+        # Rotate about +y by 0.55 rad. Round the centre independently.
+        c, s = np.cos(0.55), np.sin(0.55)
+        panel = _LONG_PANEL @ np.array([[c, 0., -s], [0., 1., 0.], [s, 0., c]])
+        centre = panel.mean(axis=1)
+    else:
+        # One float32 step above z = 16 m exceeds the width cutoff.
+        panel = _LONG_PANEL + [0., 0., 16.]
+        centre = panel.mean(axis=1) + [0., 0., 2.0**-19]
+    _, got = backend("influence_matrices", centre.astype(np.float32), panel.astype(np.float32))
     _check(got, np.array([[0.5]]))
 
 
