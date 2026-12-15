@@ -157,13 +157,79 @@ def _yaw_rates(aircraft, condition, settings) -> tuple[float, float]:
     return near, far
 
 
-def _yaw_damping() -> str:
-    """Compare yaw damping [-] at 4 deg on the NACA 0012 wing of span 8 m."""
+def _tip_lift() -> str:
+    """Compare the tip lift coefficients [-] without body rates at 4 deg."""
+    wing = vt.LiftingSurface(semi_span=3.0, sections=[
+        vt.WingSection(eta, chord, shape="0012") for eta, chord in ((0.0, 1.0), (1.0, 0.4))
+    ])
+    settings = vt.SolverSettings(solver_type="panel3d", n_panels=16, n_chord=8,
+                                 spacing="cosine", panel_backend="numba")
+    condition = vt.FlightCondition(V_inf=30.0, alpha=math.radians(4.0))
+    strips = vt.analyze(wing, condition=condition, settings=settings).spanwise[0]
+    tip = np.argmax(strips.y)
+    difference = 100.0 * (strips.Cl_freestream[tip] / strips.Cl[tip] - 1.0)
+    return (
+        "For a linear taper ratio of 0.4 and 16 cosine strips per semi-span, "
+        f"`Cl_freestream` exceeds `Cl` by {difference:.2f} % on the tip strip without body rates."
+    )
+
+
+def _yaw_wing() -> vt.Aircraft:
+    """Return the NACA 0012 wing of span 8 m for the yaw and speed checks."""
     wing = vt.LiftingSurface(semi_span=4.0, sections=[
         vt.WingSection(eta, 1.0, x_le=-0.25, shape="0012") for eta in (0.0, 1.0)
     ])
     aircraft = vt.Aircraft(surfaces=[wing])
     aircraft.compute_reference_values()
+    return aircraft
+
+
+def _upper_row_speed_errors(counts: tuple[int, ...], reference: int) -> dict[int, np.ndarray]:
+    """Return relative speed errors [-] on the first upper row at 4 deg.
+
+    Interpolate the reference speed ratio at the same x [m] on each
+    span station. All meshes use the same 16 strips per semi-span.
+    """
+    aircraft = _yaw_wing()
+    condition = vt.FlightCondition(V_inf=30.0, alpha=math.radians(4.0))
+
+    def upper(n_chord):
+        settings = vt.SolverSettings(solver_type="panel3d", n_panels=16, n_chord=n_chord)
+        result = vt.analyze(aircraft, condition=condition, settings=settings)
+        mesh = result.details["mesh"]
+        centroid = mesh.nodes[mesh.panels].mean(axis=1)
+        keep = (np.asarray(mesh.kind) == "surface") & (np.asarray(mesh.side) == 1)
+        speed = np.sqrt(1.0 - np.asarray(result.details["cp"]))
+        return centroid[keep], speed[keep], np.asarray(mesh.chord_index)[keep]
+
+    fine_c, fine_v, _ = upper(reference)
+    errors = {}
+    for count in counts:
+        c, v, ci = upper(count)
+        row = []
+        for k in np.flatnonzero((ci == 0) & (c[:, 1] > 0.0)):
+            station = np.flatnonzero(np.abs(fine_c[:, 1] - c[k, 1]) < 1e-6)
+            station = station[np.argsort(fine_c[station, 0])]
+            row.append(v[k] / np.interp(c[k, 0], fine_c[station, 0], fine_v[station]) - 1.0)
+        errors[count] = np.array(row)
+    return errors
+
+
+def _row_speed() -> str:
+    """Return the median speed errors [-] of the yaw-rate wing without rotation."""
+    errors = _upper_row_speed_errors((16, 24, 32), reference=48)
+    values = [f"{100 * np.median(row):.1f} % with {n}" for n, row in errors.items()]
+    return (
+        "On the rectangular NACA 0012 wing of aspect ratio 8 at 4 deg, use 16 strips per semi-span "
+        "and zero body rates. Interpolate the speed on a 48-panel reference chord at the same "
+        "streamwise position and span station. The median relative speed error of the first upper "
+        f"row is {values[0]}, {values[1]} and {values[2]} chordwise panels."
+    )
+
+
+def _yaw_damping() -> str:
+    """Compare yaw damping [-] at 4 deg on the NACA 0012 wing of span 8 m."""
+    aircraft = _yaw_wing()
     condition = vt.FlightCondition(V_inf=30.0, alpha=math.radians(4.0))
     lattice = vt.SolverSettings(solver_type="vlm", n_panels=40, n_chord=8)
     vlm_near, vlm_far = _yaw_rates(aircraft, condition, lattice)
@@ -217,7 +283,13 @@ def _span_convergence() -> str:
 
 def measurements() -> dict[str, str]:
     """Return the sections of the manual include file."""
-    return {**_flight_examples(), "yaw-damping": _yaw_damping(), "span-convergence": _span_convergence()}
+    return {
+        **_flight_examples(),
+        "tip-lift": _tip_lift(),
+        "row-speed": _row_speed(),
+        "yaw-damping": _yaw_damping(),
+        "span-convergence": _span_convergence(),
+    }
 
 
 def main(argv: list[str] | None = None) -> int:

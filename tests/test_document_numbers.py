@@ -16,6 +16,8 @@ DOCS = ROOT / "docs"
     ("user/how_to_time_response", "time-response"),
     ("user/how_to_free_flight", "start-load"),
     ("user/how_to_free_flight", "free-flight"),
+    ("theory/ventorum_3dp", "tip-lift"),
+    ("theory/ventorum_3dp", "row-speed"),
     ("theory/ventorum_3dp", "yaw-damping"),
     ("theory/panel3d", "span-convergence"),
 ])
@@ -37,6 +39,22 @@ def test_quick_start_matches_the_cpu_solve():
     assert numbers.update_readme(readme, numbers.quick_start()) == readme
     with pytest.raises(ValueError, match="quickstart-output"):
         numbers.update_readme(readme.replace("quickstart-output:end", "missing"), "example")
+
+
+def test_tip_lift_difference_uses_the_tapered_strip_area():
+    """Check the lift ratio [-] from the cosine stations of the last strip."""
+    from validation import document_numbers as numbers
+
+    # The last strip extends from theta = pi - step to pi.
+    step = np.pi / 16
+
+    def chord(angle):
+        return 1.0 - 0.6 * (1.0 - np.cos(angle)) / 2.0
+
+    mean = (chord(np.pi - step) + chord(np.pi)) / 2.0
+    middle = chord(np.pi - step / 2.0)
+    difference = 100.0 * (mean / middle - 1.0)
+    assert f"{difference:.2f} %" in numbers._tip_lift()
 
 
 def test_panel_manual_uses_the_formal_order_for_the_grid_convergence_index():
