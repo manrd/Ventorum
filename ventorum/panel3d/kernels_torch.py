@@ -19,9 +19,11 @@ source sums ``(B_a + sign * B_b) @ sigma`` are a product of each block
 with *sigma* (no atomic additions), so the result does not change from
 run to run.
 
-All arithmetic is in the kernel precision, as in the Warp kernels. The
-on-plane band uses the machine epsilon of the coarser of the input dtype
-and the kernel precision. Float32 arithmetic is refused outside the
+The integrals use the kernel precision. The band test uses float64
+panel coordinates. It uses the machine epsilon of the coarser of the input dtype
+and the kernel precision. The float32 band follows the nearest edge
+(see :func:`ventorum.panel3d.kernels._local_band_factor`).
+Float32 arithmetic is refused outside the
 developer path :func:`ventorum.panel3d.kernels.unsafe_float32_kernels`.
 
 References
@@ -29,7 +31,9 @@ References
 * J. L. Hess and A. M. O. Smith, "Calculation of potential flow about arbitrary
   bodies", Progress in Aeronautical Sciences 8 (1967) 1-138, Pergamon Press.
 * J. Katz and A. Plotkin, "Low-Speed Aerodynamics", 2nd ed., Cambridge University
-  Press, 2001, section 10.4 and chapter 12.
+  Press, 2001, section 10.4 and chapters 11 and 12.
+* B. Maskew, "Program VSAERO Theory Document", NASA CR-4023, 1987,
+  section 3.2.1.1 (near-field doublet and limiting values).
 * J. N. Newman, "Distributions of sources and normal dipoles over a quadrilateral
   panel", Journal of Engineering Mathematics 20 (1986) 113-126.
 * A. van Oosterom and J. Strackee, "The solid angle of a plane triangle", IEEE
@@ -42,7 +46,7 @@ import math
 
 import numpy as np
 
-from ventorum.panel3d.kernels import _angle_cancellation_ratio
+from ventorum.panel3d.kernels import _BAND32, _PLANE_TOL_FACTOR, _angle_cancellation_ratio
 
 __all__ = [
     "influence_matrices_torch",
@@ -152,7 +156,20 @@ def _block_rows(n_rows: int, n_panels: int, item: int, dev) -> int:
     return max(1, min(n_rows, rows))
 
 
-class _Geometry:
+class _Frame:
+    """Panel axes, origin and local vertices [m] on the device."""
+
+    def __init__(self, geom, move):
+        self.cen = move(geom.centroid)
+        self.nor = move(geom.normal)
+        self.lax = move(geom.l_axis)
+        self.max = move(geom.m_axis)
+        self.xl = move(geom.x_loc)
+        self.yl = move(geom.y_loc)
+        self.el = move(geom.edge_len)
+
+
+class _Geometry(_Frame):
     """Panel geometry of one panel set on the device, in the kernel precision."""
 
     def __init__(self, pans: np.ndarray, eps: float, dtype, dev):
@@ -162,24 +179,29 @@ class _Geometry:
 
         geom = _precompute_geometry(pans, eps)
 
-        def t(x):
-            return torch.as_tensor(np.ascontiguousarray(x, dtype=np.float64), device=dev).to(dtype)
+        def full(x):
+            return torch.as_tensor(np.ascontiguousarray(x, dtype=np.float64), device=dev)
 
-        self.cen = t(geom.centroid)
+        def t(x):
+            return full(x).to(dtype)
+
+        super().__init__(geom, t)
         self.fc = t(geom.far_centre)
         self.qxx, self.qxy, self.qyy = t(geom.q_xx), t(geom.q_xy), t(geom.q_yy)
-        self.nor = t(geom.normal)
-        self.lax = t(geom.l_axis)
-        self.max = t(geom.m_axis)
-        self.xl = t(geom.x_loc)
-        self.yl = t(geom.y_loc)
         self.dx = t(geom.dx)
         self.dy = t(geom.dy)
-        self.el = t(geom.edge_len)
         self.act = torch.as_tensor(np.ascontiguousarray(geom.edge_active) != 0, device=dev)
+        self.band_act = self.act
         self.area = t(geom.area)
         self.diam = t(geom.diameter)
-        self.tol = t(geom.plane_tol)
+        self.plane_floor = None if geom.plane_floor is None else full(geom.plane_floor)
+        if self.plane_floor is not None:
+            self.tol = full(geom.plane_tol)
+            self.band_act = torch.as_tensor(geom.band_active, device=dev)
+            self.band = _Frame(geom, full)
+            self.tangent_tol = full(geom.tangent_tol)
+        else:
+            self.tol = t(geom.plane_tol)
 
 
 def _tri_omega(x, y, z, x0, y0, x1, y1, x2, y2, r0, r1, r2):
@@ -219,7 +241,7 @@ def _tri_omega(x, y, z, x0, y0, x1, y1, x2, y2, r0, r1, r2):
     return torch.where(use, 2.0 * torch.atan2(num * inv, den_u), omega)
 
 
-def _local(px, py, pz, g: _Geometry):
+def _local(px, py, pz, g: _Frame):
     """Return the local coordinates (x, y, z) (R, M) of the targets in the panel frames."""
     rx = px - g.cen[None, :, 0]
     ry = py - g.cen[None, :, 1]
@@ -230,26 +252,54 @@ def _local(px, py, pz, g: _Geometry):
     return x, y, z
 
 
-def _solid_angle(x, y, z, g: _Geometry):
+def _solid_angle(x, y, z, g: _Geometry, points=None):
     import torch
 
     tol = g.tol[None, :]
     zero = torch.zeros_like(x)
+    frame = g
+    u, v, h = x, y, z
+    if g.plane_floor is not None:
+        # Transform the original targets before either point or origin rounds.
+        frame = g.band
+        u, v, h = _local(points[:, None, 0], points[:, None, 1], points[:, None, 2], frame)
+        radius = torch.abs(h) / _BAND32
+        above_floor = torch.abs(h) > g.plane_floor[None, :]
+        vertex, midpoint = g.tangent_tol[None, :, 0], g.tangent_tol[None, :, 1]
+        straight = torch.zeros_like(x, dtype=torch.bool)
+    on_plane = torch.abs(h) <= tol
     # Body-side limit in the on-plane band: the in-plane angle of the panel.
-    wind = zero
+    zero_w = torch.zeros_like(u)
+    wind = zero_w
     for k in range(4):
         kn = (k + 1) % 4
-        ax = g.xl[None, :, k] - x
-        ay = g.yl[None, :, k] - y
-        bx = g.xl[None, :, kn] - x
-        by = g.yl[None, :, kn] - y
+        ax = frame.xl[None, :, k] - u
+        ay = frame.yl[None, :, k] - v
+        bx = frame.xl[None, :, kn] - u
+        by = frame.yl[None, :, kn] - v
         cr = ax * by - ay * bx
         dt = ax * bx + ay * by
-        ra = torch.sqrt(ax * ax + ay * ay)
-        rb = torch.sqrt(bx * bx + by * by)
-        on_edge = ((torch.abs(cr) <= tol * g.el[None, :, k]) & (dt <= 0.0)) | (ra <= tol) | (rb <= tol)
-        use = g.act[None, :, k] & ~on_edge
-        wind = wind + torch.where(use, torch.atan2(cr, dt), zero)
+        if g.plane_floor is not None:
+            end_sq = torch.minimum(ax * ax + ay * ay, bx * bx + by * by)
+            close = (dt <= end_sq) & (torch.abs(cr) < radius * frame.el[None, :, k])
+            near = (end_sq < radius * radius) | close
+            on_plane = on_plane & ~(above_floor & g.band_act[None, :, k] & near)
+            at_a = (torch.abs(ax) <= vertex) & (torch.abs(ay) <= vertex)
+            at_b = (torch.abs(bx) <= vertex) & (torch.abs(by) <= vertex)
+            mid = (torch.abs(ax + bx) <= 2 * midpoint) & (torch.abs(ay + by) <= 2 * midpoint)
+            bound = g.tangent_tol[None, :, 2 + k]
+            bound = torch.where(mid, bound * (_PLANE_TOL_FACTOR / 2), bound)
+            bound = torch.maximum(bound, vertex * frame.el[None, :, k])
+            on_edge = ((torch.abs(cr) <= bound) & (dt <= 0.0)) | at_a | at_b
+            straight = straight | (g.band_act[None, :, k] & on_edge & ~(at_a | at_b))
+        else:
+            ra = torch.sqrt(ax * ax + ay * ay)
+            rb = torch.sqrt(bx * bx + by * by)
+            on_edge = ((torch.abs(cr) <= tol * g.el[None, :, k]) & (dt <= 0.0)) | (ra <= tol) | (rb <= tol)
+        use = g.band_act[None, :, k] & ~on_edge
+        wind = wind + torch.where(use, torch.atan2(cr, dt), zero_w)
+    if g.plane_floor is not None:
+        wind = torch.where(straight, math.pi, wind).to(x.dtype)
     z2 = z * z
     r = [torch.sqrt((x - g.xl[None, :, k]) * (x - g.xl[None, :, k])
                     + (y - g.yl[None, :, k]) * (y - g.yl[None, :, k]) + z2) for k in range(4)]
@@ -258,7 +308,7 @@ def _solid_angle(x, y, z, g: _Geometry):
     om = _tri_omega(x, y, z, xl[0], yl[0], xl[1], yl[1], xl[2], yl[2], r[0], r[1], r[2])
     om4 = _tri_omega(x, y, z, xl[0], yl[0], xl[2], yl[2], xl[3], yl[3], r[0], r[2], r[3])
     om = om + torch.where(g.act[None, :, 2] & g.act[None, :, 3], om4, zero)
-    return torch.where(torch.abs(z) <= tol, wind, om)
+    return torch.where(on_plane, wind, om)
 
 
 def _edge_sum(x, y, z, g: _Geometry, floor: float):
@@ -287,8 +337,13 @@ def _edge_sum(x, y, z, g: _Geometry, floor: float):
         # ln((ra + rb + dk) / (ra + rb - dk)) without cancellation.
         s = torch.where(dot >= 0.0, rr + dot, (cr * cr + z2 * dk * dk) / dd)
         pos = s > 0.0
-        lk = torch.where(pos, 2.0 * torch.log(ra + rb + dk) - torch.log(2.0 * torch.where(pos, s, 1.0 + zero)),
-                         zero)
+        safe_s = torch.where(pos, s, 1.0 + zero)
+        if x.dtype == torch.float32:
+            # Hess and Smith (1967), equation 4.4.15. For a short side
+            # the two logarithms nearly cancel. Form the excess over 1.
+            lk = torch.where(pos, torch.log1p(dk * (ra + rb + dk) / safe_s), zero)
+        else:
+            lk = torch.where(pos, 2.0 * torch.log(ra + rb + dk) - torch.log(2.0 * safe_s), zero)
         rperp = ((x - xa) * g.dy[None, :, k] - (y - ya) * g.dx[None, :, k]) / dk_safe
         s_tot = s_tot + torch.where(g.act[None, :, k], rperp * lk, zero)
     return s_tot
@@ -323,9 +378,10 @@ def _panel_block(P, g: _Geometry, far_ratio: float, use_far: bool, floor: float,
     """Return (B, C) (R, M) of the target points P (R, 3) and one panel set (None for an output not wanted)."""
     import torch
 
-    px, py, pz = P[:, None, 0], P[:, None, 1], P[:, None, 2]
+    pts = P.to(g.cen.dtype)
+    px, py, pz = pts[:, None, 0], pts[:, None, 1], pts[:, None, 2]
     x, y, z = _local(px, py, pz, g)
-    om = _solid_angle(x, y, z, g)
+    om = _solid_angle(x, y, z, g, P)
     far = _far_mask(px, py, pz, g, far_ratio, use_far)
     if far is not None:
         rx, ry, rz, r, a, q = _far_frame(px, py, pz, g, floor)
@@ -364,7 +420,8 @@ class _PairSetup:
             self.precision = _resolve_precision(dtype, None, None)
         _require_precision(self.precision)
         self.torch_dtype = torch.float32 if self.precision == "float32" else torch.float64
-        self.item = 4 if self.precision == "float32" else 8
+        # Include the float64 coordinates of the band test in the block budget.
+        self.item = 8
         self.floor = 1e-300 if self.precision == "float64" else 1e-30
         self.n_targets = int(pts.shape[0])
         self.n_panels = int(pa.shape[0])
@@ -377,7 +434,7 @@ class _PairSetup:
         # The on-plane band follows the coarser of the input and the kernel precision.
         np_dtype = np.float32 if self.precision == "float32" else np.float64
         eps = max(in_eps, float(np.finfo(np_dtype).eps))
-        self.pts = torch.as_tensor(np.ascontiguousarray(pts, dtype=np.float64), device=self.dev).to(self.torch_dtype)
+        self.pts = torch.as_tensor(np.ascontiguousarray(pts, dtype=np.float64), device=self.dev)
         self.geom_a = _Geometry(pa, eps, self.torch_dtype, self.dev)
         self.geom_b = _Geometry(pb, eps, self.torch_dtype, self.dev) if self.has_b else None
 
@@ -474,10 +531,10 @@ def influence_matrices_torch(collocation, panels, far_ratio: float = 5.0, device
         return B, C
     eps = max(_input_eps(collocation, panels), float(np.finfo(np_dtype).eps))
     g = _Geometry(pans, eps, tdt, dev)
-    P = torch.as_tensor(pts, device=dev).to(tdt)
+    P = torch.as_tensor(pts, device=dev)
     floor = 1e-300 if precision == "float64" else 1e-30
     use_far = not np.isinf(far_ratio)
-    rows = _block_rows(n_t, n_m, 4 if precision == "float32" else 8, dev)
+    rows = _block_rows(n_t, n_m, 8, dev)
     with torch.no_grad():
         for r0 in range(0, n_t, rows):
             r1 = min(r0 + rows, n_t)

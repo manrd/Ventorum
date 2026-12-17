@@ -123,6 +123,80 @@ def flat_lists(lists):
     return interval, sim, tes
 
 
+@njit(cache=True, inline="always")
+def _interval_kind(j, t):
+    """Return the equation kind at interval j for transition at t."""
+    if j < t:
+        return LAMINAR
+    if j == t:
+        return TRANSITION
+    return POST if j == t + 1 else TURBULENT
+
+
+@njit(cache=True, nogil=True)
+def _case_intervals(sides, s, wake_len, itr, forced, weights, onset, ncrit):
+    """Group the intervals of one case in the order of :func:`flat_lists`.
+
+    The surface coordinate s and the wake panel lengths are in m. The
+    two sides run from stagnation to the trailing edge. Keep this order
+    within each group, also for the interval after a forced transition.
+    """
+    counts = np.zeros(5, dtype=np.int64)
+    for side in range(2):
+        for j in range(len(sides[side]) - 1):
+            counts[_interval_kind(j, itr[side])] += 1
+    counts[WAKE] = len(wake_len)
+    ends = np.cumsum(counts)
+    pos = ends - counts
+    size = ends[-1]
+    kind = np.empty(size, dtype=np.int64)
+    g0 = np.empty_like(kind)
+    g1 = np.empty_like(kind)
+    g2 = np.empty_like(kind)
+    dx = np.empty(size)
+    dx0 = np.empty(size)
+    wf = np.full(size, 2.0)
+    predict = np.zeros(size, dtype=np.bool_)
+    for side in range(2):
+        nodes = sides[side]
+        t = itr[side]
+        for j in range(len(nodes) - 1):
+            k = _interval_kind(j, t)
+            p = pos[k]
+            pos[k] += 1
+            kind[p] = k
+            g0[p], g1[p], g2[p] = nodes[max(j - 1, 0)], nodes[j], nodes[j + 1]
+            dx[p] = abs(s[g2[p]] - s[g1[p]])
+            dx0[p] = abs(s[g1[p]] - s[g0[p]]) if j else dx[p]
+            if forced[side] == (t if k == POST else j):
+                wf[p] = weights[side]
+            predict[p] = onset[side]
+    for j in range(len(wake_len)):
+        p = pos[WAKE] + j
+        kind[p] = WAKE
+        g0[p] = g1[p] = len(s) + j
+        g2[p] = len(s) + j + 1
+        dx[p] = dx0[p] = wake_len[j]
+    return ends, (kind, np.zeros_like(kind), g0, g1, g2, dx, dx0, wf, np.full(size, ncrit), predict)
+
+
+@njit(cache=True, nogil=True)
+def _first_transition(x, dx, rate, possible, itr, ncrit, eps, trip, check):
+    """Find the first interval that needs a transition check on one side.
+
+    Use the numpy growth rates [1/m] and lengths [m] from the structure
+    update. Keep the tie band at the current interval. A possible onset
+    still needs the local laminar prediction of Drela and Giles (1987).
+    """
+    for j in range(len(rate)):
+        band = (-eps if j == itr else eps) * dx[j] * rate[j]
+        if check and possible[j] and x[j, 2] < ncrit:
+            return j
+        if x[j, 2] + dx[j] * rate[j] >= ncrit + band or j == trip:
+            return j
+    return len(rate)
+
+
 # ---------------------------------------------------------------------------
 # Dual-number arithmetic (the chain rule of ventorum.ibl2d.dual.Dual)
 # ---------------------------------------------------------------------------
@@ -335,7 +409,11 @@ def _h0(Rt):
 
 @njit(cache=True)
 def separation_shape_factor(Rt):
-    """Return the turbulent shape factor H0 at the minimum of H* (C4)."""
+    """Return the turbulent branch point H0 of H* (C4).
+
+    H0 is a strict minimum only for Rt > (1.6 / 0.165)**2.
+    See :func:`ventorum.ibl2d.closure.separation_shape_factor`.
+    """
     return _h0(Rt)[0]
 
 
@@ -827,7 +905,32 @@ def evaluate(interval, sim, te, Xd, UE, re_b, R, J, Ju, need_jac):
     need_jac : bool
         Fill J and Ju.
     """
+    _interval_rows(interval, Xd, UE, re_b, R, J, Ju, need_jac, False)
+    evaluate_tail(sim, te, Xd, UE, re_b, R, J, Ju, need_jac)
+
+
+@njit(cache=True, inline="always")
+def _upstream(term):
+    """Exchange the two four-variable seeds of a shared station."""
+    value, d = term
+    return value, (d[4], d[5], d[6], d[7], d[0], d[1], d[2], d[3], d[8], d[9], d[10], d[11])
+
+
+@njit(cache=True)
+def _interval_rows(interval, Xd, UE, re_b, R, J, Ju, need_jac, coo):
+    """Evaluate adjacent intervals with one closure per shared station.
+
+    The terms of Drela and Giles (1987) depend on the local station only.
+    Its four independent variables move from the downstream seed to the
+    upstream seed of the next interval. Exchange their derivative slots
+    without arithmetic. Never reuse terms across cases or flow regimes.
+    The dense and coordinate formats use the same residuals and seeds.
+    """
     kind, ib, ig0, ig1, ig2, idxi, idxi0, iwf, inc, onset = interval
+    zero = (0.0, _Z)
+    lam = (zero, zero, zero, zero, zero, zero, zero)
+    turb = (zero, zero, zero, zero, zero)
+    half = (0.5, _Z)
     # Each interval writes its own rows (those of its downstream station).
     for e in range(kind.shape[0]):
         b = ib[e]
@@ -838,19 +941,45 @@ def evaluate(interval, sim, te, Xd, UE, re_b, R, J, Ju, need_jac):
         k = kind[e]
         s1 = _station(Xd, UE, b, g1, 0)
         s2 = _station(Xd, UE, b, g2, 4)
+        shared = e > 0 and k == kind[e - 1] and b == ib[e - 1] and g1 == ig2[e - 1]
         if k == POST:
             s0 = _station(Xd, UE, b, g0, 8)
             r1, r2, r3 = post_transition_residuals(s0, s1, s2, idxi0[e], idxi[e], re, inc[e], iwf[e], onset[e])
         elif k == TRANSITION:
             r1, r2, r3, _w = transition_residuals(s1, s2, idxi[e], re, inc[e], iwf[e], onset[e])
+        elif k == LAMINAR:
+            if shared:
+                left = (_upstream(lam[0]), _upstream(lam[1]), _upstream(lam[2]), _upstream(lam[3]),
+                        _upstream(lam[4]), _upstream(lam[5]), _upstream(lam[6]))
+            else:
+                left = laminar_terms(s1[0], s1[1], s1[2], s1[3], re)
+            lam = laminar_terms(s2[0], s2[1], s2[2], s2[3], re)
+            r1, r2, r3 = _pair_laminar(left, lam, s1, s2, (idxi[e], _Z), False)
         else:
-            r1, r2, r3 = interval_residuals(k, s1, s2, idxi[e], re)
+            wake = k == WAKE
+            if shared:
+                up = (_upstream(turb[0]), _upstream(turb[1]), _upstream(turb[2]), _upstream(turb[3]),
+                      _upstream(turb[4]))
+            else:
+                up = turbulent_terms(s1[0], s1[1], s1[2], s1[3], re, wake)
+            turb = turbulent_terms(s2[0], s2[1], s2[2], s2[3], re, wake)
+            r1, r2, r3 = _pair_turbulent(up, turb, s1, s2, (idxi[e], _Z), False, half, half, False)
         for q in range(3):
             r = r1 if q == 0 else (r2 if q == 1 else r3)
             row = 3 * g2 + q
             R[b, row] = r[0]
             if need_jac:
                 d = r[1]
+                if coo:
+                    slot = 3 * e + q
+                    for j in range(3):
+                        J[0, slot, j] = d[j]
+                        J[0, slot, 3 + j] = d[4 + j]
+                        J[0, slot, 6 + j] = d[8 + j] if k == POST else 0.0
+                    Ju[0, slot, 0] = d[3]
+                    Ju[0, slot, 1] = d[7]
+                    Ju[0, slot, 2] = d[11] if k == POST else 0.0
+                    continue
                 for j in range(3):
                     J[b, row, 3 * g1 + j] += d[j]
                     J[b, row, 3 * g2 + j] += d[4 + j]
@@ -860,7 +989,6 @@ def evaluate(interval, sim, te, Xd, UE, re_b, R, J, Ju, need_jac):
                     for j in range(3):
                         J[b, row, 3 * g0 + j] += d[8 + j]
                     Ju[b, row, g0] += d[11]
-    evaluate_tail(sim, te, Xd, UE, re_b, R, J, Ju, need_jac)
 
 
 @njit(cache=True)
@@ -921,25 +1049,8 @@ def evaluate_residuals(interval, sim, te, Xd, UE, re_b, R):
     the Jacobian (the line search and the Levenberg-Marquardt trials need
     the residuals only).
     """
-    kind, ib, ig0, ig1, ig2, idxi, idxi0, iwf, inc, onset = interval
-    for e in range(kind.shape[0]):
-        b = ib[e]
-        g2 = ig2[e]
-        re = re_b[b]
-        k = kind[e]
-        s1 = _station(Xd, UE, b, ig1[e], 0)
-        s2 = _station(Xd, UE, b, g2, 4)
-        if k == POST:
-            s0 = _station(Xd, UE, b, ig0[e], 8)
-            r1, r2, r3 = post_transition_residuals(s0, s1, s2, idxi0[e], idxi[e], re, inc[e], iwf[e], onset[e])
-        elif k == TRANSITION:
-            r1, r2, r3, _w = transition_residuals(s1, s2, idxi[e], re, inc[e], iwf[e], onset[e])
-        else:
-            r1, r2, r3 = interval_residuals(k, s1, s2, idxi[e], re)
-        R[b, 3 * g2] = r1[0]
-        R[b, 3 * g2 + 1] = r2[0]
-        R[b, 3 * g2 + 2] = r3[0]
     dummy = np.zeros((1, 1, 1))
+    _interval_rows(interval, Xd, UE, re_b, R, dummy, dummy, False, False)
     evaluate_tail(sim, te, Xd, UE, re_b, R, dummy, dummy, False)
 
 
@@ -965,35 +1076,8 @@ def evaluate_coo(interval, sim, te, Xd, UE, re_b, R, Jv, Juv):
     Jv, Juv : np.ndarray
         Jacobian entries, shape (K, 9) and (K, 3), K = 3 (number of equations).
     """
-    kind, ib, ig0, ig1, ig2, idxi, idxi0, iwf, inc, onset = interval
-    n_int = kind.shape[0]
-    for e in range(n_int):
-        b = ib[e]
-        g1 = ig1[e]
-        g2 = ig2[e]
-        re = re_b[b]
-        k = kind[e]
-        s1 = _station(Xd, UE, b, g1, 0)
-        s2 = _station(Xd, UE, b, g2, 4)
-        if k == POST:
-            s0 = _station(Xd, UE, b, ig0[e], 8)
-            r1, r2, r3 = post_transition_residuals(s0, s1, s2, idxi0[e], idxi[e], re, inc[e], iwf[e], onset[e])
-        elif k == TRANSITION:
-            r1, r2, r3, _ = transition_residuals(s1, s2, idxi[e], re, inc[e], iwf[e], onset[e])
-        else:
-            r1, r2, r3 = interval_residuals(k, s1, s2, idxi[e], re)
-        for q in range(3):
-            r = r1 if q == 0 else (r2 if q == 1 else r3)
-            R[b, 3 * g2 + q] = r[0]
-            d = r[1]
-            row = 3 * e + q
-            for j in range(3):
-                Jv[row, j] = d[j]
-                Jv[row, 3 + j] = d[4 + j]
-                Jv[row, 6 + j] = d[8 + j] if k == POST else 0.0
-            Juv[row, 0] = d[3]
-            Juv[row, 1] = d[7]
-            Juv[row, 2] = d[11] if k == POST else 0.0
+    n_int = interval[0].size
+    _interval_rows(interval, Xd, UE, re_b, R, Jv[None], Juv[None], True, True)
     sb, sg, sgu, sgl, scu, scl, sds = sim
     n_sim = sb.shape[0]
     for e in range(n_sim):
@@ -1075,6 +1159,48 @@ def coo_indices(flat):
     b9 = np.repeat(bb[:, None], 9, 1)
     r9 = np.repeat(rr[:, None], 9, 1)
     return b9, r9, jc, b9[:, :3], r9[:, :3], ju
+
+
+@njit(cache=True, nogil=True)
+def _coo_offsets(flat, n):
+    """Pack the two scatter maps of :func:`coo_indices` for n stations per case.
+
+    Write the nine station columns per row first, then the three velocity
+    columns. Keep the repeated indices of zero entries for accumulation.
+    """
+    interval, sim, te = flat
+    ni, ns, nt = len(interval[0]), len(sim[0]), len(te[0])
+    rows = 3 * (ni + ns + nt)
+    offsets = np.empty(12 * rows, dtype=np.int64)
+    for e in range(ni + ns + nt):
+        if e < ni:
+            b, g = interval[1][e], interval[4][e]
+            a = interval[3][e]
+            post = interval[0][e] == POST
+            c = interval[2][e] if post else a
+            stations = (a, g, c)
+            velocities = stations
+            used = 3 if post else 2
+        elif e < ni + ns:
+            i = e - ni
+            b, g = sim[0][i], sim[1][i]
+            stations = (g, g, g)
+            velocities = (sim[2][i], sim[3][i], sim[2][i])
+            used = 1
+        else:
+            i = e - ni - ns
+            b, g = te[0][i], te[3][i]
+            stations = (te[1][i], te[2][i], g)
+            velocities = (te[1][i], te[2][i], te[1][i])
+            used = 3
+        for q in range(3):
+            r = 3 * e + q
+            base = (3 * (b * n + g) + q) * n
+            for k in range(3):
+                offsets[9 * rows + 3 * r + k] = base + velocities[k]
+                for j in range(3):
+                    offsets[9 * r + 3 * k + j] = 3 * (base + stations[k]) + (j if k < used else 0)
+    return offsets
 
 
 @njit(cache=True, nogil=True)

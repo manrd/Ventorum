@@ -80,14 +80,19 @@ The flap effectiveness of the vortex lattice converges slowly with the number of
 
 ## Deformed geometry
 
+Use a lattice solver for a displaced surface. The 3D panel method raises
+`InputError` if any value in `node_displacements.le` or `node_displacements.te`
+is non-zero. If both arrays contain only zeros, all solvers give the same
+results as for `node_displacements=None`. Lattice solvers still check the
+array shapes and the optional stations.
+
 `LiftingSurface.node_displacements` gives a deformed shape to a surface, for example the shape from a structural model. A `NodeDisplacements` holds the displacements [m] of the leading-edge node (`le`) and of the trailing-edge node (`te`) at each strip edge of the defining half of the surface, from the root to the tip. Each array has the shape `(n_edges, 3)`, in geometry axes (x aft, y right, z up).
 
-The number and the position of the strip edges depend on the mesh settings and on the solver. `ventorum.geometry.undeformed_nodes` gives the edge stations `eta` and the undeformed nodes `le` and `te` of each surface. Use the same settings and solver for `undeformed_nodes` and for the analysis. `displacements_from_section_motion` keeps the stations in `NodeDisplacements.eta`, and the solver then refuses displacements that were made for another mesh.
+The number and the position of the strip edges depend on the mesh settings and on the solver. `ventorum.undeformed_nodes` gives the edge stations `eta` and the undeformed nodes `le` and `te` of each surface. Use the same settings and solver for `undeformed_nodes` and for the analysis. `displacements_from_section_motion` keeps the stations in `NodeDisplacements.eta`, and the solver then refuses displacements that were made for another mesh.
 
 ```python
 import numpy as np
 import ventorum as vt
-from ventorum.geometry import displacements_from_section_motion, undeformed_nodes
 
 wing = vt.LiftingSurface(
     name="Wing",
@@ -98,11 +103,11 @@ aircraft = vt.Aircraft(name="flexible", surfaces=[wing])
 settings = vt.SolverSettings(solver_type="vlm", n_panels=20)
 
 # The undeformed nodes of the mesh that this solver builds with these settings.
-nodes = undeformed_nodes(aircraft, settings, solver="vlm")["Wing"]
+nodes = vt.undeformed_nodes(aircraft, settings, solver="vlm")["Wing"]
 
 # Tip bending of 0.25 m up (parabolic in eta) and a tip twist of 1 deg nose down.
 eta = nodes["eta"]
-disp = displacements_from_section_motion(
+disp = vt.displacements_from_section_motion(
     nodes, heave=0.25 * eta**2, twist=np.radians(-1.0) * eta, pivot_x_c=0.25,
 )
 wing.node_displacements = disp
@@ -111,15 +116,19 @@ result = vt.analyze(aircraft, vt.FlightCondition(V_inf=30.0, alpha=np.radians(4.
 print(f"CL = {result.totals.CL:.4f}, Cm = {result.totals.Cm:.4f}")
 ```
 
-The left half of a symmetric surface and a mirror copy get the mirror image of the displacements (y to -y). The reference values (`S_ref`, `b_ref`, `c_ref`) stay on the undeformed geometry. In ground effect the height is measured from `Aircraft.ref_point` (the default), or from `Aircraft.root_point` (`height_ref='qc'` or `'te'`), which is computed on the undeformed geometry; with `height_ref='min'` it is the height of the lowest deformed node. The Fourier solver does not accept node displacements. The [theory chapter](../theory/vortex_lattice.md) gives the rules.
+The left half of a symmetric surface and a mirror copy get the mirror image of the displacements (y to -y). The reference values (`S_ref`, `b_ref`, `c_ref`) stay on the undeformed geometry. In ground effect the height is measured from `Aircraft.ref_point` (the default), or from `Aircraft.root_point` (`height_ref='qc'` or `'te'`), which is computed on the undeformed geometry. With `height_ref='min'` it is the height of the lowest deformed node. The Fourier solver refuses non-zero displacements. The [theory chapter](../theory/vortex_lattice.md) gives the rules.
 
 ## Save and load
 
 ```python
-from ventorum.core.config import save_aircraft_to_json, load_aircraft_from_json
+from ventorum import save_aircraft_to_json, load_aircraft_from_json
 
 save_aircraft_to_json(aircraft, "my_plane.json")
 aircraft = load_aircraft_from_json("my_plane.json")
 ```
+
+For a JSON string, use `vt.aircraft_to_json(aircraft)` and
+`vt.aircraft_from_json(text)`. The file functions are also available
+in `ventorum.core.config`.
 
 The file is strict JSON. It keeps all fields of the airfoils, also the circulation lift (`Cl_circulation_data`), the gap mask (`gap_mask`) and a scalar `Cm_data`. A non-finite number is written as the object `{"__nonfinite__": "nan"}` (or `"inf"`, `"-inf"`), because strict JSON has no NaN or infinity.

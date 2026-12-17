@@ -21,6 +21,7 @@ from __future__ import annotations
 import numpy as np
 
 # --- re-export public API ----------------------------------------------------
+from ventorum.core.config import load_aircraft_from_json, save_aircraft_to_json
 from ventorum.core.datatypes import (  # noqa: F401
     Aircraft,
     ControlSurface,
@@ -109,7 +110,7 @@ from ventorum.unsteady import (  # noqa: F401
 # The gradient functions load PyTorch: the module __getattr__ (end of this
 # file) gives them on first access, so that ``import ventorum`` stays light.
 from ventorum.sensitivity.errors import GradientScopeError  # noqa: F401
-from ventorum.core.errors import InputError  # noqa: F401
+from ventorum.core.errors import GroundStrikeError, InputError, ValidityError, VentorumError
 from ventorum.aero.polars import (  # noqa: F401
     load_xfoil_polar,
     load_csv_polar,
@@ -125,6 +126,7 @@ from ventorum.aero.system import (  # noqa: F401
     freestream_direction,
     ground_normal,
 )
+from ventorum.geometry.deformation import displacements_from_section_motion, undeformed_nodes
 from ventorum.geometry.lattice import (  # noqa: F401
     VortexLattice,
     build_lattice,
@@ -494,8 +496,171 @@ __version__ = "0.7.2"
 _LAZY_SENSITIVITY = ("GradientResult", "check_gradients", "gradient_vjp", "gradients")
 
 
+__all__ = [
+    "Aircraft",
+    "BaseSolver",
+    "ControlDerivatives",
+    "ControlDerivativesResult",
+    "ControlSurface",
+    "DerivativeMatrixAllDict",
+    "DerivativeMatrixResult",
+    "DiscretizedSurface",
+    "DynamicDerivativesResult",
+    "ErrorBar",
+    "ErrorBarResult",
+    "FlightCondition",
+    "FlightState",
+    "FourierSolver",
+    "FreeFlightResult",
+    "GeneralizationGuideline",
+    "GradientScopeError",
+    "GroundEffectCondition",
+    "GroundEffectResult",
+    "GroundEffectSweep",
+    "GroundEffectSweepResult",
+    "GroundPlane",
+    "GroundStrikeError",
+    "HeightDerivativesResult",
+    "HingeMoment",
+    "HingeMomentDerivatives",
+    "IndicialResult",
+    "InputError",
+    "IntegratedResult",
+    "LLTSettings",
+    "LiftingSurface",
+    "LinearAirfoil",
+    "LinearLLTSolver",
+    "MeshConvergencePoint",
+    "MeshConvergenceResult",
+    "NodeDisplacements",
+    "NonlinearLLTSolver",
+    "PanelMethodSolver",
+    "RateDerivativesResult",
+    "SolverResult",
+    "SolverSettings",
+    "SpanwiseResult",
+    "StaticDerivativesResult",
+    "TabulatedAirfoil",
+    "TimeResponseResult",
+    "TrimResult",
+    "TrustScore",
+    "VLMSettings",
+    "ValidityError",
+    "Ventorum",
+    "VentorumCaseManager",
+    "VentorumError",
+    "VentorumInstance",
+    "VortexLattice",
+    "VortexLatticeSolver",
+    "WingSection",
+    "aircraft_from_json",
+    "aircraft_to_json",
+    "alpha_sweep",
+    "analyze",
+    "analyze_ground_effect",
+    "analyze_sweep",
+    "assemble_system_matrix",
+    "batch_evaluate",
+    "blend_tabulated",
+    "build_lattice",
+    "call_tool",
+    "combine_error_bars",
+    "compute_loads",
+    "compute_surface_n_panels",
+    "control_derivatives",
+    "cosine_spacing",
+    "derivative_matrix",
+    "determine_optimal_spacing",
+    "discretize_aircraft_surfaces",
+    "discretize_surface",
+    "displacements_from_section_motion",
+    "dynamic_derivatives",
+    "evaluate_aerodynamic_trust",
+    "free_flight",
+    "free_flight_batch",
+    "freestream_direction",
+    "get_spacing",
+    "get_tool_schemas",
+    "ground_effect",
+    "ground_normal",
+    "half_cosine_spacing",
+    "height_derivatives",
+    "hinge_moments",
+    "indicial_response",
+    "input_error_bars",
+    "linear_shear",
+    "load_aircraft_from_json",
+    "load_csv_polar",
+    "load_xfoil_polar",
+    "logarithmic_shear",
+    "make_ground_plane",
+    "numerical_error_bars",
+    "one_minus_cosine",
+    "plot_aircraft_dashboard",
+    "plot_airfoil_polar",
+    "plot_all_distributions",
+    "plot_alpha_distribution",
+    "plot_asymmetric_distributions",
+    "plot_cl_distribution",
+    "plot_cl_vs_alpha",
+    "plot_clearance_envelope",
+    "plot_component_breakdown",
+    "plot_convergence",
+    "plot_drag_polar",
+    "plot_efficiency_curves",
+    "plot_fourier_spectrum",
+    "plot_geometry",
+    "plot_ground_effect_matrix",
+    "plot_height_sweep",
+    "plot_induced_drag_distribution",
+    "plot_lift_distribution",
+    "plot_mesh_convergence",
+    "plot_panel_results",
+    "plot_pitch_stability",
+    "plot_pitching_moment",
+    "plot_planform_2d",
+    "plot_roll_effect",
+    "plot_span_loading",
+    "plot_surface_results",
+    "plot_sweep_summary",
+    "plot_trefftz_plane",
+    "plot_vortex_wake",
+    "polar_sweep",
+    "power_spacing",
+    "rate_axes_transform",
+    "rate_derivatives",
+    "root_cosine_spacing",
+    "run_mesh_convergence_study",
+    "run_parallel_instances",
+    "run_xfoil",
+    "save_aircraft_to_json",
+    "sharp_edged",
+    "stability_derivatives",
+    "static_derivatives",
+    "sweep_alpha",
+    "sweep_height",
+    "sweep_roll",
+    "time_response",
+    "time_response_batch",
+    "trefftz_induced_drag",
+    "trim",
+    "tune_machine",
+    "undeformed_nodes",
+    "uniform_spacing",
+    "wind_shear",
+    "wing_analysis",
+    *_LAZY_SENSITIVITY,
+]
+
+
 def __getattr__(name: str):
-    """Return a lazy gradient name, or an old solver class name with a deprecation warning."""
+    """Load a public name on first access or warn about an old solver name."""
+    if name == "PanelMethodSolver":
+        from ventorum.solvers import PanelMethodSolver
+
+        globals()[name] = PanelMethodSolver
+        return PanelMethodSolver
+
     if name in _LAZY_SENSITIVITY:
         import ventorum.sensitivity as sensitivity
 
@@ -514,5 +679,5 @@ def __getattr__(name: str):
 
 
 def __dir__() -> list[str]:
-    """Return the module names, with the lazy gradient names included."""
-    return sorted(set(globals()) | set(_LAZY_SENSITIVITY))
+    """Include the lazy exports without loading their modules."""
+    return sorted(set(globals()) | set(__all__))

@@ -13,10 +13,12 @@ reference point, in metres)::
     x_alpha = -c * (dCm/dalpha) / (dCL/dalpha)   (pitch aerodynamic centre)
     x_h     = -c * (dCm/dh)     / (dCL/dh)       (height aerodynamic centre)
 
-Longitudinal static stability at constant speed needs the height centre
-upstream of (ahead of) the pitch centre::
+At level trim and constant speed, when lift increases with incidence and
+decreases with height, the coupled static test requires::
 
     x_h < x_alpha,   so   irodov_margin = (x_alpha - x_h) / c > 0.
+
+This test alone cannot establish restoring pitch or dynamic stability.
 
 The criterion applies to the derivatives about the centre of gravity: the
 pitch derivative is a rotation about the moment reference point, and the
@@ -108,6 +110,73 @@ def _nan_slope(x: np.ndarray, y: np.ndarray) -> float:
     if np.sum(ok) < 2:
         return float("nan")
     return float(np.polyfit(x[ok], y[ok], 1)[0])
+
+
+def _trim_stability_note(
+    a: np.ndarray, b: np.ndarray, d: np.ndarray, e: np.ndarray, valid: np.ndarray,
+    bank_deg: float,
+) -> str:
+    """Summarise local static tests at the selected bank [deg] and fixed speed.
+
+    The rows are lift and nose-up moment. The columns are incidence [rad]
+    at fixed pivot height and upward pivot height over chord [-]. Use the
+    determinant of R. D. Irodov (1970, Eq. 3a) before any division. The
+    lift slope holds Cm at its local value. At zero moment this gives
+    the slope of K. V. Rozhdestvensky (2006, p. 243).
+    The two focus tests in IMO MSC.1/Circ.1592 (2018, section
+    1.1.3.3) are separate from the test for damping.
+    """
+    valid = valid & np.isfinite(a) & np.isfinite(b) & np.isfinite(d) & np.isfinite(e)
+    a, b, d, e = (slope[valid] for slope in (a, b, d, e))
+    jacobian = a * e - b * d
+    force = np.full_like(jacobian, np.nan)
+    np.divide(-jacobian, d, out=force, where=np.abs(d) > MIN_CENTRE_SLOPE)
+    available = force[np.isfinite(force)]
+
+    def span(values: np.ndarray) -> str:
+        finite = values[np.isfinite(values)]
+        if not finite.size:
+            return "unavailable"
+        low, high = float(finite.min()), float(finite.max())
+        first = f"{low:g}" if low else "0"
+        last = f"{high:g}" if high else "0"
+        return first if first == last else f"{first} to {last}"
+
+    note = (
+        f" Grid summary at bank {bank_deg:g} deg. "
+        f"Local slopes at {a.size} of {valid.size} grid points ({valid.size - a.size} excluded). "
+    )
+    if a.size < valid.size:
+        note += ("Each point needs finite slopes and finite loads at the centre and its neighbours. "
+                 "All solves used for the differences must converge. ")
+    note += (
+        f"CL_alpha [1/rad] = {span(a)}, CL_h = {span(b)}, "
+        f"Cm_alpha [1/rad] = {span(d)}, Cm_h = {span(e)}. "
+        f"J [1/rad] = {span(jacobian)}, F = {span(available)}. "
+    )
+    if a.size:
+        note += (
+            f"Coupled response J < 0 at {np.count_nonzero(jacobian < 0)} of {a.size} points, "
+            f"pitch Cm_alpha < 0 at {np.count_nonzero(d < 0)} of {a.size} points, "
+            f"direct height response CL_h < 0 at {np.count_nonzero(b < 0)} of {a.size} points. "
+        )
+        if available.size:
+            note += ("F is the local lift slope at constant Cm. "
+                     "It gives the zero-moment slope at verified trim with Cm = 0. "
+                     f"F < 0 at {np.count_nonzero(available < 0)} of "
+                     f"{available.size} available points ({a.size - available.size} omitted). ")
+        else:
+            note += f"F available at 0 of {a.size} points ({a.size} omitted). "
+        note += "Zero is a boundary. "
+    note += ("The sweep does not verify trim or damping. At verified level trim, use "
+             "ventorum.height_derivatives to check the four local partials about the centre "
+             "of gravity with speed and controls fixed.")
+    if np.any((a <= MIN_CENTRE_SLOPE) | (b >= -MIN_CENTRE_SLOPE)):
+        note += (" Some slopes are outside the resolved range CL_alpha > 0 and CL_h < 0. "
+                 "Use J directly there. The sign of the Irodov margin can mislead.")
+    if np.any(np.abs(d) <= MIN_CENTRE_SLOPE):
+        note += " F is unavailable where Cm_alpha is too small for division."
+    return note
 
 
 @dataclass
@@ -329,6 +398,27 @@ class GroundEffectSweepResult:
                 "(for height_ref='min', heights below the lowest height), or use height_ref='ref'.")
         return moved
 
+    def _valid_stencils(self, p0: int) -> np.ndarray:
+        """Select points with valid samples for both differences in the grid summary."""
+        sample = np.isfinite(self.CL[:, :, p0]) & np.isfinite(self.Cm[:, :, p0])
+        # Data-only grids have no solver records. In a sweep, a missing
+        # record or a failed solve invalidates even a finite load.
+        if self.results:
+            converged = np.zeros_like(sample)
+            for i, result in enumerate(self.results[p0::len(self.phis_deg)]):
+                if result is not None and result.solver_result is not None:
+                    converged.flat[i] = result.solver_result.converged
+            sample &= converged
+
+        # numpy.gradient uses adjacent samples on each axis and one
+        # neighbour at an end. Always require the centre as well.
+        valid = sample.copy()
+        valid[1:, :] &= sample[:-1, :]
+        valid[:-1, :] &= sample[1:, :]
+        valid[:, 1:] &= sample[:, :-1]
+        valid[:, :-1] &= sample[:, 1:]
+        return valid
+
     def compute_stability_derivatives(self) -> dict[str, Any]:
         """Compute the derivatives, the aerodynamic centres and the Irodov margin.
 
@@ -348,12 +438,19 @@ class GroundEffectSweepResult:
               (n_h, n_alpha).
             * ``x_alpha``, ``x_h``: local pitch and height aerodynamic
               centres [m], shape (n_h, n_alpha).
-            * ``irodov_margin``: (x_alpha - x_h)/c. It must be > 0 for
-              static stability in ground effect (Irodov criterion). Both
+            * ``irodov_margin``: (x_alpha - x_h)/c. With positive local
+              lift slope in pitch and negative lift slope in height,
+              a positive margin gives the Irodov static test J < 0. Both
               centres are about the moment reference point
               (``pivot_point_m``) with its height held fixed, for every
               ``height_ref``. The criterion applies only when that point is
               the centre of gravity.
+            * ``note``: grid summary at the bank nearest zero. It gives
+              ranges of local slopes, their determinant J [1/rad] and
+              the lift slope F per unit h/c at constant Cm when both
+              grid directions have differences. Only the summary excludes
+              points with failed samples in either difference. The sweep
+              does not establish equilibrium or dynamic stability.
             * ``h_step_over_clearance``: height step of the differences
               over the smallest clearance of each case, shape (n_h,
               n_alpha). The height derivatives are differences on the
@@ -403,8 +500,8 @@ class GroundEffectSweepResult:
         out.update(heights=h_vals, h_over_c=h_over_c, alphas_deg=self.alphas_deg, phis_deg=self.phis_deg)
         out["pivot_point_m"] = None if self.ref_point is None else np.asarray(self.ref_point, dtype=float)
         out["warnings"] = []
-        out["note"] = ("Pitch and height derivatives are about the moment reference point, with the height "
-                       "of that point held fixed (also when height_ref is not 'ref'). Height derivatives "
+        out["note"] = ("Local pitch slopes hold the height of the moment reference point fixed. "
+                       "The pitch line fits hold the grid height fixed. Height derivatives "
                        "are at constant alpha. End points of the height grid use one-sided (first-order) "
                        "differences. The Irodov criterion applies when the moment reference point is the "
                        "centre of gravity.")
@@ -476,6 +573,9 @@ class GroundEffectSweepResult:
                     x_alpha = np.where(np.abs(CL_al) > MIN_CENTRE_SLOPE, -Cm_al / CL_al * c, np.nan)
                 out["x_alpha"] = x_alpha
                 out["irodov_margin"] = (x_alpha - x_h) / c
+                out["note"] += _trim_stability_note(
+                    CL_al, CL_h, Cm_al, Cm_h, self._valid_stencils(p0), self.phis_deg[p0],
+                )
         return out
 
     def to_dict(self) -> dict[str, Any]:

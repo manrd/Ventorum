@@ -1070,11 +1070,14 @@ class LatticeSolver(BaseSolver):
         aircraft.compute_reference_values(auto=geo["auto_ref"])
         rp = aircraft.moment_reference() if ref_point is None else np.asarray(ref_point, dtype=float)
         lattice = self.build(aircraft, settings, condition, ground, rp, fingerprint=fp)
-        return self.solve_lattice(
-            lattice, condition, settings,
-            aircraft.S_ref, aircraft.b_ref, aircraft.c_ref,
-            ground=ground, ref_point=rp, main_surface=geo["main"],
-        )
+        # This entry point or analyze already checked the condition.
+        # Share that check with case setup and loads as in a sweep.
+        with checked_conditions((condition,)):
+            return self.solve_lattice(
+                lattice, condition, settings,
+                aircraft.S_ref, aircraft.b_ref, aircraft.c_ref,
+                ground=ground, ref_point=rp, main_surface=geo["main"],
+            )
 
     def solve_sweep(
         self,

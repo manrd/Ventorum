@@ -44,7 +44,26 @@ Beyond row $N_{wx}$ (distance $L_w = N_{wx}\Delta x_w$), the discarded semi-infi
 2. Two semi-infinite oscillatory trailing vortex filaments along $+\hat{\mathbf d}_s$ from $\mathbf p_{R,s}$ ($+e^{-\mathrm i \kappa \xi}$) and $\mathbf p_{L,s}$ ($-e^{-\mathrm i \kappa \xi}$).
 3. A continuous oscillatory shed vorticity sheet of density $\gamma_\text{shed}(\xi) = -\mathrm i \kappa\,e^{-\mathrm i \kappa \xi}$ integrated analytically across the span at fixed $\xi$.
 
-When the tail start lies downstream of the evaluation point along $\hat{\mathbf d}_s$, all poles and branch points lie strictly in the left half-plane $\mathrm{Re}(\xi) < 0$. Rotating the integration contour to $\xi = -\mathrm i u$ ($u \in [0, \infty)$) converts the oscillatory factor $e^{-\mathrm i \kappa \xi}$ into the real decaying exponential $e^{-\kappa u} \in (0, 1]$, which is integrated by 32-point Gauss-Legendre quadrature under $u = L \tan\theta$. At $k = 0$ ($\kappa = 0$), the tail reduces identically to the semi-infinite steady wake closure.
+When the tail start lies downstream of the evaluation point along $\hat{\mathbf d}_s$, all poles and branch points lie strictly in the left half-plane $\mathrm{Re}(\xi) < 0$. Rotating the integration contour to $\xi = -\mathrm i u$ ($u \in [0, \infty)$) converts the oscillatory factor $e^{-\mathrm i \kappa \xi}$ into the real decaying exponential $e^{-\kappa u} \in (0, 1]$. At $k = 0$ ($\kappa = 0$), the tail reduces identically to the semi-infinite steady wake closure.
+
+#### Quadrature at the end of the ray
+
+The substitution $u = L \tan\theta$ maps the full ray to
+$0 \le \theta < \pi/2$ [rad]. The scale $L$ [m] is the smaller of
+the upstream distance and $2/\kappa$. If a real segment precedes the
+ray, use its geometric pad in place of the upstream distance.
+Near the endpoint, $\tan\theta \simeq 1/(\pi/2-\theta)$. At low
+frequency the decay of $\exp(-\kappa L \tan\theta)$ thus occurs in
+a narrow interval of angular width of order $\kappa L$.
+
+When $L < 2/\kappa$, the CPU and GPU divide the angular interval at
+$\pi/2 - (\pi/4)4^{-j}$ for $j=0,\ldots,7$. Each interval uses
+24 Gauss-Legendre nodes. The weights include the Jacobian
+$L\sec^2\theta$ [m]. When $L = 2/\kappa$, the decay scale is fixed
+and the original 32-point rule covers the entire interval.
+The panel locations follow from the endpoint behaviour of this wake
+integral. The quadrature formula is from
+[N. M. Temme, NIST DLMF, section 3.5(v)](https://dlmf.nist.gov/3.5#v).
 
 #### Quadrature near the tail start
 
@@ -81,9 +100,8 @@ the nearly singular quadrature principle discussed by P. R. Johnston and
 D. Elliott (2005), "A sinh transformation for evaluating nearly singular
 boundary element integrals", *International Journal for Numerical Methods
 in Engineering* 62, pp. 564-578. The repository uses a logarithmic map,
-not that paper's sinh map. The routing boundary is an implementation rule,
-not a published physical threshold. This change retains the contour order;
-it does not remove all low-frequency contour discretisation error.
+not that paper's sinh map. The routing boundary is an implementation rule.
+Both routes use the same quadrature selection on the ray.
 
 ### Rank-$n_s$ Woodbury frequency solve
 
@@ -194,7 +212,7 @@ Here $C_h$ is per unit $h / c_\text{ref}$, $C_{\dot h}$ is per unit $(\mathrm dz
 The stored `H_pureq` at zero frequency also holds its finite real limit. For the combined motion this is $C_\alpha(0)+s C_{\dot h}(0)$, with the same heave scale $s$ and small-frequency heave-rate probe used for the derivative output. The direct pitch-rate solve has zero response at zero frequency. Thus a loaded mean state can have a nonzero real `H_pureq` at zero frequency, although the pitch rate itself tends to zero.
 
 - $C_\alpha(0)$, $C_q(0)$ and $C_h(0)$ come from the exact real $k = 0$ solves of the harmonic ring system (`k0_pitch`, `k0_pitch_rate`, `k0_heave`). At a loaded mean state in free air, the straight-wake solve `k0_pitch_rate` does not hold the loaded-mean-state wake terms of the combination, so $C_q(0)$ is the combination at the small-frequency probe $k_\text{probe}$ below. Thus $C_q$ and $C_{\dot\alpha}$ are continuous at $k = 0$.
-- $C_{\dot\alpha}(0)$ and $C_{\dot h}(0)$ are evaluated at the small-frequency probe $k_\text{probe} = 10^{-3}$ (`K_ZERO_PROBE`), where the 32-point far-wake tail quadrature stays well conditioned even at high aspect ratio.
+- $C_{\dot\alpha}(0)$ and $C_{\dot h}(0)$ are evaluated at the small-frequency probe $k_\text{probe} = 10^{-3}$ (`K_ZERO_PROBE`) with the endpoint quadrature described above.
 - $C_{\dot h,\text{ground}}(0) = C_{\dot h}(0) + C_\alpha(0)$. In free air at zero mean load, $C_h = 0$ and $C_{\dot h} + C_\alpha = 0$ as $k \to 0$.
 
 **Stability axes.** With `axes="stability"`, forces remain relative to the mean free stream and moments rotate by the mean angle of attack $\alpha$ about the body $y$ axis via `ventorum.solvers.rate_derivatives.rate_axes_transform`. Because the rotation is about $y$, the pitch rate $q$ and pitching moment $C_m$ are invariant, while $(C_l, C_n)$ rotate by $\alpha$.

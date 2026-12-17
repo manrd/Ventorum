@@ -92,7 +92,7 @@ from ventorum.core.datatypes import Aircraft, FlightCondition, LiftingSurface, S
 from ventorum.core.errors import GroundStrikeError, ValidityError
 from ventorum.ground_effect.solver import MAX_BANK_DEG
 from ventorum.geometry import lattice_cache
-from ventorum.geometry.lattice import build_lattice
+from ventorum.geometry.lattice import _clear_zero_displacements, _has_node_motion, build_lattice
 from ventorum.hardware.profile import size_class
 from ventorum.solvers.factory import resolve_solver_type
 from ventorum.solvers.lattice_base import DEFAULT_N_CHORD, MAX_AUTO_N_CHORD
@@ -324,14 +324,14 @@ def _span_is_automatic(ac: Aircraft, settings: Any) -> bool:
     key and at least one surface has no ``n_panels`` of its own. Such a
     surface uses the count of the settings, which :func:`_fit_span` can
     reduce. A surface with its own ``n_panels`` keeps it: :func:`_fit_span`
-    never changes a count that the caller set. A surface with
-    ``node_displacements`` also fixes the count: the displacements belong
+    never changes a count that the caller set. A surface with non-zero
+    node displacements also fixes the count. The displacements belong
     to the spanwise stations of the mesh that the caller got from
     ``ventorum_undeformed_nodes``, and a fitted mesh would not match them.
     """
     if isinstance(settings, dict) and "n_panels" in settings:
         return False
-    if any(getattr(s, "node_displacements", None) is not None for s in ac.surfaces):
+    if any(_has_node_motion(s) for s in ac.surfaces):
         return False
     return any(getattr(s, "n_panels", None) is None for s in ac.surfaces)
 
@@ -395,6 +395,10 @@ def _fit_span(
         The settings to use (a copy if the count was reduced, else *sett*)
         and the :class:`_SpanFit` record, or None if nothing changed.
     """
+    # The agent owns the parsed aircraft. Check its lattice stations before
+    # the first size probe, which can use a different grid from the solve.
+    if sett.solver_type != "panel3d":
+        _clear_zero_displacements(ac, sett)
     if not _span_is_automatic(ac, settings):
         return sett, None
     n0 = int(sett.n_panels)
@@ -2343,6 +2347,7 @@ def batch_evaluate(
                                      "(several surfaces, with 'surfaces').")
                 ac_i = build_aircraft_from_spec(**{key: geom}, where=f"{where}.{key}")
             _check_method(ac_i, sett.solver_type, sett.wake_alignment, in_ground)
+            _clear_zero_displacements(ac_i, sett)
             _strip_count(ac_i, sett)  # a geometry that gives no lattice fails here
             geoms.append((i, name, ac_i))
         except Exception as exc:  # noqa: BLE001
@@ -2560,6 +2565,8 @@ def mesh_convergence(
     from ventorum.geometry.mesh_convergence import _level_aircraft
 
     _n_base = 80
+    _clear_zero_displacements(ac, SolverSettings(solver_type=solver_type or "auto", n_panels=_n_base,
+                                                proportional_panels=True))
     _levels = list(dict.fromkeys(int(n) for n in _tested)) + [int(ref_n)]
     _level_panels: list[int] = []
     for _n_level in _levels:
@@ -2710,8 +2717,8 @@ def undeformed_nodes(
 
     Returns the ``eta`` stations and the leading-edge and trailing-edge node
     coordinates of the mesh that the solver builds with these settings, for
-    the ``node_displacements`` input. The Fourier solver takes no node
-    displacements and is refused. No solve runs, so the work budget does not
+    the ``node_displacements`` input. The Fourier solver has no lattice
+    nodes and is refused. No solve runs, so the work budget does not
     apply.
 
     Parameters
@@ -2729,8 +2736,9 @@ def undeformed_nodes(
     ac = build_aircraft_from_spec(wing=wing, aircraft=aircraft)
     sett = parse_settings(settings)
     if resolve_solver_type(sett.solver_type) == "fourier":
-        raise ValidityError("The Fourier solver takes no node displacements. Use solver='vlm', 'linear' "
+        raise ValidityError("The Fourier solver has no lattice nodes. Use solver='vlm', 'linear' "
                             "or 'nonlinear'.")
+    _clear_zero_displacements(ac, sett)
     _check_mesh(ac, sett)
     nodes = _geom_undeformed_nodes(ac, sett, solver=sett.solver_type)
     surfaces: dict[str, Any] = {}
@@ -3802,6 +3810,17 @@ _MOTION_AGENT_AXES: dict[str, tuple[str, float]] = {
 }
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class _NamedWaveform:
+    """Identify an agent waveform that the planner can sample without side effects."""
+
+    evaluate: Callable[[float], float]
+
+    def __call__(self, t: float) -> float:
+        """Return the displacement [m] or angle [rad] at time t [s]."""
+        return self.evaluate(t)
+
+
 def _parse_waveform(spec: Any, where: str, *, scale: float) -> np.ndarray | Callable[[float], float]:
     """Parse an explicit sample array or named waveform object into SI units."""
     if isinstance(spec, (list, tuple, np.ndarray)):
@@ -3845,7 +3864,7 @@ def _parse_waveform(spec: Any, where: str, *, scale: float) -> np.ndarray | Call
         def _harm(t: float, _o: float = offset, _a: float = amp, _w: float = omega, _p: float = phase) -> float:
             return _o + _a * math.sin(_w * t + _p)
 
-        return _harm
+        return _NamedWaveform(_harm)
 
     if kind == "step":
         for bad in ("frequency_hz", "phase_deg", "duration_s"):
@@ -3856,7 +3875,7 @@ def _parse_waveform(spec: Any, where: str, *, scale: float) -> np.ndarray | Call
         def _step(t: float, _o: float = offset, _a: float = amp, _ts: float = t_start) -> float:
             return _o + (_a if t >= _ts else 0.0)
 
-        return _step
+        return _NamedWaveform(_step)
 
     for bad in ("frequency_hz", "phase_deg"):
         if bad in d:
@@ -3873,7 +3892,7 @@ def _parse_waveform(spec: Any, where: str, *, scale: float) -> np.ndarray | Call
             return _o + _a
         return _o + _a * ((t - _ts) / _d)
 
-    return _ramp
+    return _NamedWaveform(_ramp)
 
 
 def _parse_gust_direction(raw: Any, default: str) -> str | np.ndarray:
@@ -4031,6 +4050,15 @@ def _has_controls(ac: Aircraft) -> bool:
     return any(getattr(srf, "controls", None) for srf in ac.surfaces)
 
 
+def _work_lattice(ac, sett, n_chord):
+    """Get the planned lattice for the time grid and control geometry."""
+    chord_spacing = getattr(sett, "chord_spacing", "uniform")
+    key = lattice_cache.lattice_key(ac, sett, "vlm", int(n_chord), chord_spacing)
+    return lattice_cache.get_or_build(key, lambda: build_lattice(
+        ac, sett, collocation="vlm", n_chord=int(n_chord), chord_spacing=chord_spacing,
+    ))
+
+
 def _mean_te_panel_length(ac: Aircraft, sett: SolverSettings, n_chord: int) -> float:
     """Return the strip-width-weighted mean trailing-edge panel length [m] of the planned lattice.
 
@@ -4039,11 +4067,7 @@ def _mean_te_panel_length(ac: Aircraft, sett: SolverSettings, n_chord: int) -> f
     """
     from ventorum.unsteady.rings import build_ring_lattice
 
-    chord_spacing = getattr(sett, "chord_spacing", "uniform")
-    key = lattice_cache.lattice_key(ac, sett, "vlm", int(n_chord), chord_spacing)
-    lat = lattice_cache.get_or_build(key, lambda: build_lattice(
-        ac, sett, collocation="vlm", n_chord=int(n_chord), chord_spacing=chord_spacing,
-    ))
+    lat = _work_lattice(ac, sett, n_chord)
     rings = build_ring_lattice(lat)
     dx_te = np.asarray(lat.panel_length[rings.te_indices], dtype=np.float64)
     width = np.asarray(rings.strip_width, dtype=np.float64)
@@ -4204,6 +4228,111 @@ def _panel_march_work(
     return (total + unit - 1) // unit
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class _LatticeSteps:
+    """Count the startup solves, trials per later step and later LU replacements."""
+
+    start: int
+    trials: int
+    changes: int
+
+
+def _lattice_steps(ac, sett, n_chord, ns, dt, ground, steady, case, coupled, iterations):
+    """Plan a case on the solver grid with time step dt [s].
+
+    The Python estimate without case data retains the bound for unknown
+    histories. Agent waveforms use the motion sampler of the march. This
+    includes the grid rates at jumps. Do not call an opaque function.
+    """
+    from ventorum.aero.loads import leg_force_rules
+    from ventorum.unsteady.rings import build_ring_lattice
+    from ventorum.unsteady.timedomain import _build_control_rig, _sample_motion
+
+    if case is not None:
+        coupled = bool(case.get("dofs"))
+    trials = iterations if coupled else 1
+    if case is None:
+        start = 1 if not steady else 2 * (1 + int(coupled))
+        return _LatticeSteps(start, trials, ns * trials if ground or _has_controls(ac) else 0)
+
+    trim = steady and "dofs" in case
+    disturbed = case.get("gust") is not None or any((case.get("initial_state") or {}).values())
+    motion = case.get("motion") or {}
+    controls = case.get("controls") or {}
+    # A free pose in ground effect can change on every coupling trial.
+    # A prescribed flap has the same deflection throughout a trial loop.
+    moving_ground = ground and coupled
+    changes = np.zeros(ns, dtype=bool)
+    time = np.arange(ns + 1, dtype=np.float64) * dt
+
+    def unresolved(history):
+        if callable(history):
+            return not isinstance(history, _NamedWaveform)
+        # A trial span can have a different grid from the selected mesh.
+        return len(history) != ns + 1
+
+    for axis, history in motion.items():
+        if unresolved(history):
+            disturbed = True
+            if ground:
+                changes[:] = True
+            continue
+        values, rates = _sample_motion(history, time, dt, axis)
+        disturbed |= bool(values[0] or rates[0])
+        if ground:
+            changes |= values[1:] != values[:-1]
+    # An indicial control is a constant increment in the first history.
+    # The second history has no command. Both keep the same LU.
+    if controls and isinstance(controls, dict):
+        if any(unresolved(history) for history in controls.values()):
+            disturbed = True
+            changes[:] = True
+        else:
+            lattice = _work_lattice(ac, sett, n_chord)
+            rig, _, rates = _build_control_rig(
+                lattice, build_ring_lattice(lattice), leg_force_rules(lattice)[0], controls, time, dt,
+            )
+            disturbed |= any(rate[0] != 0 for rate in rates.values())
+            if rig is not None and rig.deflections_vary:
+                changes |= np.any(rig.dd_edges[1:] != rig.dd_edges[:-1], axis=(1, 2))
+
+    start = 1 if not steady else 2 * (1 + int(trim and disturbed))
+    return _LatticeSteps(start, trials, ns * trials if moving_ground else int(np.count_nonzero(changes)))
+
+
+def _strip_march_work(n, strips, samples, factors, polar, model, *, start=0):
+    """Estimate strip work in ring pairs. The first *start* samples have no previous state."""
+    from ventorum.unsteady.dynamic_stall import _MAX_HALVINGS, _NEWTON_ITERATIONS, _strip_step
+
+    # Each mode has one unknown per strip. The chord and normal
+    # responses each need a triangular solve pair per unknown and LU.
+    # The agent supplies one polar for all strips. The mode count is
+    # constant, so group the steps by startup and LU reuse.
+    chord = n // strips
+    has_cm = polar.Cm_data is not None
+    first = _strip_step(0, model, chord, has_cm, same_lu=False, previous_two=None)
+    changed = _strip_step(1, model, chord, has_cm, same_lu=False, previous_two=first.two)
+    held = _strip_step(1, model, chord, has_cm, same_lu=True, previous_two=first.two)
+    # A basis can also be priced on its own, without a Newton sample.
+    new = min(factors, samples)
+    groups = ((start, first), (new - start, changed), (samples - new, held))
+    size = strips * (1 + int(first.two))
+    builds = factors - new + sum(count for count, step in groups if step.rebuild)
+    basis = builds * 2 * size * 2 * n**2
+    # Allow a restart, the first evaluation and every line search trial.
+    solves = 2 * _NEWTON_ITERATIONS
+    trials = 2 + solves * (1 + _MAX_HALVINGS)
+    # Each trial reads the current polar. Only samples after startup
+    # have a previous state for the delay or the relaxation quadrature.
+    reads = sum(count * step.reads for count, step in groups)
+    lookup = reads * strips * len(polar.alpha)
+    # Two matrix-vector products and the row scale and subtraction
+    # for the Jacobian. Include the final bound strength correction.
+    trial = 4 * strips * size + 2 * size**2
+    sample = trials * trial + solves * (size**3 / 3 + 2 * size**2) + 2 * n * size
+    return (basis + samples * sample + trials * lookup) / _RING_PAIR_FLOPS
+
+
 def _time_march_work(
     ac: Aircraft,
     sett: SolverSettings,
@@ -4217,6 +4346,12 @@ def _time_march_work(
     n_marches: int = 1,
     controls: tuple[str, ...] = (),
     resolution: float = 1.0,
+    polars: vt.TabulatedAirfoil | None = None,
+    dynamic_stall: Any = None,
+    coupled: bool = False,
+    iterations: int = 1,
+    free_flight_case: dict[str, Any] | None = None,
+    case: dict[str, Any] | None = None,
 ) -> int:
     """Estimate the work of a time march in budget units (kernel pair evaluations).
 
@@ -4228,11 +4363,13 @@ def _time_march_work(
     The sum over the steps is ``n_bound * n_strips * (ns * n0 +
     ns (ns + 1) / 2)``. Ground effect multiplies the pairs by
     ``_TIME_MARCH_GROUND_FACTOR`` (the images). A steady starting wake adds
-    its ``n0`` rows once. The bound influences (``_TIME_MARCH_BOUND_PAIRS``
-    pairs per bound ring pair) and the LU factorisation of the bound matrix
-    (:func:`_lu_work`) are made once, or at each step in ground effect or
-    with a control surface. The
-    result is for *n_marches* marches (two for an indicial response at a
+    its ``n0`` rows once. Bound velocity kernels can run at each sample
+    in ground effect or with a control surface. Reuse the bound LU and
+    strip basis until the control geometry or ground pose changes. With
+    a polar, include the strip response and Newton solves at every
+    sample and each steady start. Only the steps after time zero repeat
+    the wake and strip work in a coupled case.
+    The result is for *n_marches* marches (two for an indicial response at a
     loaded mean state).
 
     The default time step is the one of the solver: the strip-width-weighted
@@ -4258,28 +4395,39 @@ def _time_march_work(
     else:
         assert t_end_s is not None
         ns = max(1, int(math.ceil(float(t_end_s) / dt_est - 1.0e-12)))
-    n0 = 0
-    if initial_wake == "steady":
-        L0 = (
-            float(initial_wake_length_m)
-            if initial_wake_length_m is not None
-            else max(20.0 * float(ac.c_ref), 5.0 * float(ac.b_ref))
-        )
-        dx_w_est = float(fc.V_inf) * dt_est
-        n0 = max(1, int(math.ceil(L0 / dx_w_est)))
+    from ventorum.unsteady.timedomain import _resolve_initial_wake
+
+    _, n0, _ = _resolve_initial_wake(
+        initial_wake, initial_wake_length_m, c_ref=ac.c_ref, b_ref=ac.b_ref, dx_w=float(fc.V_inf) * dt_est,
+    )
     has_controls = _has_controls(ac)
     ground = fc.h is not None
     per_ring = _TIME_MARCH_PAIRS_PER_RING + (_TIME_MARCH_CONTROL_PAIRS if has_controls else 0.0)
     g = _TIME_MARCH_GROUND_FACTOR if ground else 1.0
-    wake_ring_steps = float(n_strips) * (float(ns) * n0 + 0.5 * float(ns) * (ns + 1))
-    n_lu = ns + 1 if (ground or has_controls) else 1
+    wake_ring_steps = n_strips * (ns * n0 + ns * (ns + 1) // 2)
+    # Reject an excessive grid before sampling a waveform or building
+    # control histories. Even a single trial per step exceeds the limit.
+    if case is None:
+        case = free_flight_case
+    minimum = math.ceil(n_marches * g * n_bound * per_ring * wake_ring_steps)
+    if case is not None and minimum > MAX_CALL_WORK:
+        return minimum
+    plan = _lattice_steps(ac, sett, n_chord, ns, dt_est, ground, bool(n0), case, coupled, iterations)
+    steps = ns * plan.trials
+    n_bound_loads = 1 + (steps if ground or has_controls else 0)
+    wake = plan.trials * wake_ring_steps + n0 * n_strips
     pairs = g * float(n_bound) * (
-        per_ring * (wake_ring_steps + float(n0) * n_strips) + _TIME_MARCH_BOUND_PAIRS * n_lu * float(n_bound)
+        per_ring * wake + _TIME_MARCH_BOUND_PAIRS * n_bound_loads * float(n_bound)
     )
     if initial_wake == "steady":
         steady_pairs = _TIME_MARCH_STEADY_START_PAIRS + (_TIME_MARCH_STEADY_START_CONTROL_PAIRS if has_controls else 0.0)
         pairs += g * steady_pairs * float(n_bound) ** 2
-    return int(math.ceil(int(n_marches) * (pairs + n_lu * _lu_work(n_bound))))
+    work = n_marches * (pairs + (1 + plan.changes) * _lu_work(n_bound))
+    if polars is not None:
+        work += n_marches * _strip_march_work(
+            n_bound, n_strips, plan.start + steps, plan.start + plan.changes, polars, dynamic_stall, start=plan.start,
+        )
+    return math.ceil(work)
 
 
 def _march_plan(
@@ -4295,6 +4443,7 @@ def _march_plan(
     resolution: float,
     n_marches: int = 1,
     iterations: int = 1,
+    viscous: dict[str, Any],
 ) -> tuple[SolverSettings, SolverSettings, _SpanFit | None]:
     """Fit an automatic span count and check the total work before any solve."""
     _check_unsteady_bodies(ac)
@@ -4349,11 +4498,14 @@ def _march_plan(
             raise InputError("Use resolution with settings.solver='panel3d'.")
 
         def work(s):
-            return iterations * sum(
-                _time_march_work(ac, s, fc, initial_wake=case.get("initial_wake", "impulsive"),
-                                 initial_wake_length_m=case.get("initial_wake_length"), **grid)
-                for case in cases
-            )
+            total = 0
+            for case in cases:
+                total += _time_march_work(
+                    ac, s, fc, initial_wake=case.get("initial_wake", "impulsive"),
+                    initial_wake_length_m=case.get("initial_wake_length"), case=case,
+                    iterations=iterations, **viscous, **grid,
+                )
+            return total
 
         sett, fit = _fit_span(ac, sett, settings, lambda s: _planned_panels(ac, s, fc, cap=False), work)
         case_sett = _case_settings(ac, sett, _check_mesh(ac, sett), fc)
@@ -4566,7 +4718,9 @@ def time_response(
     polars : dict, optional
         VLM section polar with alpha_deg [deg], Cl, Cd and optional Cm and Cl_circulation [-].
     dynamic_stall : dict, optional
-        Goman-Khrabrov constants tau1 and tau2 in units of c/(2 V) [-]. Requires polars.
+        Goman-Khrabrov (default) or Sheng-Galbraith-Coton model with polars.
+        Give stall angles in deg, reduced rate in rad per semichord time
+        and time constants in units of c/(2 V) [-].
     profile_drag : bool, optional
         Include section profile drag and its moment in the march. Default False.
 
@@ -4602,8 +4756,10 @@ def time_response(
     )
 
     fc = make_flight_condition(c)
+    viscous = parse_march_polars(polars, dynamic_stall)
     sett, case_sett, fit = _march_plan(
         ac, fc, sett, settings, [case_kwargs],
+        viscous=viscous,
         n_steps=n_steps_val, t_end_s=t_end_val, dt_s=dt_val,
         resolution=resolution,
     )
@@ -4613,7 +4769,7 @@ def time_response(
         fc,
         case_sett,
         resolution=resolution,
-        **parse_march_polars(polars, dynamic_stall),
+        **viscous,
         t_end=t_end_val,
         n_steps=n_steps_val,
         dt=dt_val,
@@ -4681,7 +4837,9 @@ def time_response_batch(
     polars : dict, optional
         Shared VLM section polar with alpha_deg [deg], Cl, Cd and optional Cm and Cl_circulation [-].
     dynamic_stall : dict, optional
-        Shared Goman-Khrabrov constants tau1 and tau2 in units of c/(2 V) [-]. Requires polars.
+        Shared Goman-Khrabrov (default) or Sheng-Galbraith-Coton model with polars.
+        Give stall angles in deg, reduced rate in rad per semichord time
+        and time constants in units of c/(2 V) [-].
 
     Returns
     -------
@@ -4731,8 +4889,10 @@ def time_response_batch(
         parsed_cases.append(case_kwargs)
 
     fc = make_flight_condition(c)
+    viscous = parse_march_polars(polars, dynamic_stall)
     sett, case_sett, fit = _march_plan(
         ac, fc, sett, settings, parsed_cases,
+        viscous=viscous,
         n_steps=n_steps_val, t_end_s=t_end_val, dt_s=dt_val,
         resolution=resolution,
     )
@@ -4742,7 +4902,7 @@ def time_response_batch(
         fc,
         case_sett,
         resolution=resolution,
-        **parse_march_polars(polars, dynamic_stall),
+        **viscous,
         cases=parsed_cases,
         t_end=t_end_val,
         n_steps=n_steps_val,
@@ -4824,7 +4984,9 @@ def indicial_response(
     polars : dict, optional
         VLM section polar with alpha_deg [deg], Cl, Cd and optional Cm and Cl_circulation [-].
     dynamic_stall : dict, optional
-        Goman-Khrabrov constants tau1 and tau2 in units of c/(2 V) [-]. Requires polars.
+        Goman-Khrabrov (default) or Sheng-Galbraith-Coton model with polars.
+        Give stall angles in deg, reduced rate in rad per semichord time
+        and time constants in units of c/(2 V) [-].
     profile_drag : bool, optional
         Include section profile drag and its moment in the step response. Default False.
 
@@ -4856,8 +5018,10 @@ def indicial_response(
     ac.compute_reference_values()
 
     fc = make_flight_condition(c)
+    viscous = parse_march_polars(polars, dynamic_stall)
     sett, case_sett, fit = _march_plan(
         ac, fc, sett, settings, [{"controls": (ctrl_val,) if ctrl_val is not None else ()}],
+        viscous=viscous,
         n_steps=None, t_end_s=s_end_val * float(ac.c_ref) / (2.0 * float(fc.V_inf)), dt_s=None,
         resolution=resolution, n_marches=2,
     )
@@ -4867,7 +5031,7 @@ def indicial_response(
         fc,
         case_sett,
         resolution=resolution,
-        **parse_march_polars(polars, dynamic_stall),
+        **viscous,
         kind=kind_val,
         s_end=s_end_val,
         amplitude=amp_val,
@@ -5196,7 +5360,9 @@ def free_flight(
     polars : dict, optional
         VLM section polar with alpha_deg [deg], Cl, Cd and optional Cm and Cl_circulation [-].
     dynamic_stall : dict, optional
-        Goman-Khrabrov constants tau1 and tau2 in units of c/(2 V) [-]. Requires polars.
+        Goman-Khrabrov (default) or Sheng-Galbraith-Coton model with polars.
+        Give stall angles in deg, reduced rate in rad per semichord time
+        and time constants in units of c/(2 V) [-].
     profile_drag : bool, optional
         Include section profile drag and its moment in the march and the
         steady imbalance. Default False.
@@ -5250,8 +5416,10 @@ def free_flight(
     )
 
     fc = make_flight_condition(c)
+    viscous = parse_march_polars(polars, dynamic_stall)
     sett, case_sett, fit = _march_plan(
         ac, fc, sett, settings, [case_kwargs],
+        viscous=viscous,
         n_steps=n_steps_val, t_end_s=t_end_val, dt_s=dt_val,
         resolution=resolution, iterations=max_sub_val,
     )
@@ -5261,7 +5429,7 @@ def free_flight(
         fc,
         case_sett,
         resolution=resolution,
-        **parse_march_polars(polars, dynamic_stall),
+        **viscous,
         mass=mass_val,
         inertia=inertia_val,
         t_end=t_end_val,
@@ -5351,7 +5519,9 @@ def free_flight_batch(
     polars : dict, optional
         Shared VLM section polar with alpha_deg [deg], Cl, Cd and optional Cm and Cl_circulation [-].
     dynamic_stall : dict, optional
-        Shared Goman-Khrabrov constants tau1 and tau2 in units of c/(2 V) [-]. Requires polars.
+        Shared Goman-Khrabrov (default) or Sheng-Galbraith-Coton model with polars.
+        Give stall angles in deg, reduced rate in rad per semichord time
+        and time constants in units of c/(2 V) [-].
 
     Returns
     -------
@@ -5418,8 +5588,10 @@ def free_flight_batch(
         parsed_cases.append(case_kwargs)
 
     fc = make_flight_condition(c)
+    viscous = parse_march_polars(polars, dynamic_stall)
     sett, case_sett, fit = _march_plan(
         ac, fc, sett, settings, parsed_cases,
+        viscous=viscous,
         n_steps=n_steps_val, t_end_s=t_end_val, dt_s=dt_val,
         resolution=resolution, iterations=max_sub_val,
     )
@@ -5429,7 +5601,7 @@ def free_flight_batch(
         fc,
         case_sett,
         resolution=resolution,
-        **parse_march_polars(polars, dynamic_stall),
+        **viscous,
         cases=parsed_cases,
         mass=mass_val,
         inertia=inertia_val,

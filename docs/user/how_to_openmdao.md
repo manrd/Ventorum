@@ -80,7 +80,7 @@ give with `set_val`, `add_design_var` and connections.
 * The node inputs are the displacements of the leading-edge and trailing-edge
   nodes of the defining half of each surface, as `vt.NodeDisplacements`. Their
   default value is the displacement of the geometry (zero when it has none).
-  `vt.geometry.undeformed_nodes(aircraft, settings)` gives the node positions and
+  `vt.undeformed_nodes(aircraft, settings)` gives the node positions and
   the number of edges. The mesh topology is fixed.
 * With the vortex lattice and an automatic chordwise count (`n_chord=None`), the
   component resolves the count once at `setup` from the base design (the

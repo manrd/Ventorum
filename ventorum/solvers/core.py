@@ -42,8 +42,14 @@ from ventorum.aero.system import (
     rotation_velocity,
     side_direction,
 )
-from ventorum.aero.vortex import HorseshoeSet, induced_velocity, influence_matrix, velocity_tensor_unknowns
-from ventorum.core.datatypes import FlightCondition, TabulatedAirfoil
+from ventorum.aero.vortex import (
+    HorseshoeSet,
+    _induced_uniform_batch,
+    induced_velocity,
+    influence_matrix,
+    velocity_tensor_unknowns,
+)
+from ventorum.core.datatypes import FlightCondition, LinearAirfoil, TabulatedAirfoil
 from ventorum.core.errors import ValidityError
 from ventorum.core.trust import check_mach_scope
 from ventorum.geometry.lattice import VortexLattice, section_cl, section_cl_slope
@@ -286,8 +292,7 @@ def assemble_vlm(
         A = influence_matrix(P_s, n_eff, src, umap.n, tg)
         return A, _vlm_rhs(lattice, umap, condition, ref_point), umap
 
-    d = freestream_direction(condition.alpha, condition.beta)
-    wd = d if wake_dir is None else np.asarray(wake_dir, dtype=float)
+    wd = freestream_direction(condition.alpha, condition.beta) if wake_dir is None else np.asarray(wake_dir, dtype=float)
     umap = _unknown_map(lattice, condition, ground, use_symmetry)
     src = build_sources(lattice, wd, umap, ground)
     P = lattice.cp[umap.unknown_panels]
@@ -423,11 +428,15 @@ def solve_vlm_batch(
     rhs = np.empty((K, n))
     groups: dict[tuple, list[int]] = {}
     for k, (cond, ground) in enumerate(zip(conditions, grounds)):
-        rhs[k] = _vlm_rhs(lattice, umap, cond, ref_point)
-        groups.setdefault(_vlm_matrix_key(cond, ground, wake_dirs[k]), []).append(k)
+        group = groups.setdefault(_vlm_matrix_key(cond, ground, wake_dirs[k]), [])
+        if group:
+            rhs[k] = _vlm_rhs(lattice, umap, cond, ref_point)
+        group.append(k)
 
     def matrix(k: int) -> np.ndarray:
-        return assemble_vlm(lattice, conditions[k], grounds[k], use_symmetry, wake_dirs[k], ref_point)[0]
+        # Assembly gives the right-hand side of the first case of this group.
+        A, rhs[k], _ = assemble_vlm(lattice, conditions[k], grounds[k], use_symmetry, wake_dirs[k], ref_point)
+        return A
 
     g = np.empty((K, n))
     if report_condition:
@@ -495,6 +504,18 @@ def _llt_force_velocity(lattice, umap, wd, ground, g):
     src = build_sources(lattice, wd, umap, ground)
     v = induced_velocity(lattice.cp[up], src, g, panel_targets(lattice, up))
     return _panel_velocity(lattice, umap, v)
+
+
+def _llt_force_velocity_batch(lattice, umap, wake_dirs, grounds, g):
+    """Evaluate the force velocities [m/s] at the physical quarter chord."""
+    if all(ground is None for ground in grounds):
+        up = umap.unknown_panels
+        src = build_sources(lattice, wake_dirs[0], umap)
+        v = _induced_uniform_batch(lattice.cp[up], src, wake_dirs, g, panel_targets(lattice, up))
+        if v is not None:
+            return _panel_velocity_batch(lattice, umap, v)
+    return [_llt_force_velocity(lattice, umap, wd, ground, gamma)
+            for wd, ground, gamma in zip(wake_dirs, grounds, g)]
 
 
 def assemble_llt_linear(
@@ -604,8 +625,7 @@ def _assemble_llt_linear(lattice, condition, ground, use_symmetry, wake_dir, ref
     Return a reusable force tensor only when the section points coincide
     with the bound vortices. In sweeps use the cached normal influence.
     """
-    d = freestream_direction(condition.alpha, condition.beta)
-    wd = d if wake_dir is None else np.asarray(wake_dir, dtype=float)
+    wd = freestream_direction(condition.alpha, condition.beta) if wake_dir is None else np.asarray(wake_dir, dtype=float)
     umap = _unknown_map(lattice, condition, ground, use_symmetry)
     sd = _llt_strip_data(lattice, umap)
     src = build_sources(lattice, wd, umap, ground)
@@ -883,7 +903,7 @@ def solve_llt_linear_batch(
     else:
         g = np.linalg.solve(M, rhs[:, :, None])[:, :, 0]
     if "section" in sd:
-        v_panel = [_llt_force_velocity(lattice, umap, wake_dirs[k], grounds[k], g[k]) for k in range(K)]
+        v_panel = _llt_force_velocity_batch(lattice, umap, wake_dirs, grounds, g)
     else:
         v_unknown = _map_cases(lambda k: np.einsum("ijk,j->ik", Vts[k], g[k]), K, n)
         v_panel = _panel_velocity_batch(lattice, umap, np.array(v_unknown).reshape(K, n, 3))
@@ -976,6 +996,17 @@ def solve_llt_nonlinear(
     # One airfoil on all strips (the usual case): no gather and scatter.
     single_af = groups[0][0] if len(groups) == 1 and groups[0][1].size == umap.n else None
 
+    # Interpolation can give each strip a different linear airfoil.
+    # Read the current coefficients once per solve. The lower bound on
+    # the slope in the linear start does not apply to the Newton steps.
+    slopes = None
+    if single_af is None and all(type(af) is LinearAirfoil for af, _ in groups):
+        slopes = np.empty(umap.n)
+        zero_lift = np.empty(umap.n)
+        for af, idx in groups:
+            slopes[idx] = af.a0
+            zero_lift[idx] = af.alpha_L0
+
     # The lifting line matches the strip circulation to the section lift.
     # A polar that also holds the circulation lift (Ventorum-2D) gives that
     # lift here, in free air and in ground effect, so that the circulation
@@ -991,6 +1022,8 @@ def solve_llt_nonlinear(
                 else section_cl_slope(af, alpha))
 
     def section_cl_all(alpha: np.ndarray) -> np.ndarray:
+        if slopes is not None:
+            return slopes * (alpha - zero_lift)
         if single_af is not None:
             return _cl(single_af, alpha)
         cl = np.empty_like(alpha)
@@ -999,6 +1032,8 @@ def solve_llt_nonlinear(
         return cl
 
     def cl_and_slope(alpha: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        if slopes is not None:
+            return section_cl_all(alpha), slopes
         if single_af is not None:
             return _cl(single_af, alpha), _dcl(single_af, alpha)
         cl = np.empty_like(alpha)

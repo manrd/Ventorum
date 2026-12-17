@@ -11,7 +11,23 @@ print(res.CL, res.CDi, res.Cl, res.h_min_over_c)
 - Read `res.totals` for the same integrated results as `res.solver_result.totals`. This read-only property gives `Cl` and `Cn` in body axes. The fields `res.Cl` and `res.Cn` use stability axes.
 - Contact with the ground raises `GroundStrikeError`. The lifting-line solvers raise `ValidityError` below h_min/c = 1. Both are subclasses of `ValueError`.
 - The validity check and the trust score divide the smallest clearance by the largest physical chord. The result stores this ratio in `h_min_over_c`. The ratio `h_over_c` uses the specified height and the reference chord. A change to the reference chord does not change the clearance limit.
-- `GroundEffectSweep` runs grids of heights, angles of attack and bank angles. It uses one chordwise mesh for all cases. `compute_stability_derivatives()` gives the pitch and height aerodynamic centres and the Irodov margin `(x_alpha - x_h)/c` (stable if larger than 0; R. D. Irodov 1970). The criterion applies when the moment reference point is the centre of gravity: give it as `ref_point`. The height derivatives are differences on the height grid: when the height step is more than 0.1 of the smallest clearance, the result has a warning in `warnings` (see `h_step_over_clearance`). For the margin of one flight state with a small step, use `height_derivatives`.
+- `GroundEffectSweep` runs grids of heights, angles of attack and bank angles. It uses one chordwise mesh for all cases. `compute_stability_derivatives()` gives the pitch and height aerodynamic centres and the Irodov margin `(x_alpha - x_h)/c`. Set `ref_point` to the centre of gravity. Check `warnings` when the height step exceeds 0.1 of the smallest clearance (see `h_step_over_clearance`).
+
+The `note` summarises the grid at the bank angle nearest zero. That angle
+can be nonzero. The counts can include different points for each sign.
+At each point, `F` gives the local lift slope with height at constant
+`Cm`. The moment can differ from zero. Use the zero-moment interpretation
+only at verified trim with `Cm = 0`.
+The summary excludes a point if the centre or a neighbour used for a
+difference has a missing or unconverged solution or nonfinite CL or Cm.
+This filter applies only to the summary. Check the solver flags before
+you use the derivative arrays.
+
+At verified level trim, use [`height_derivatives`](how_to_height_derivatives.md)
+to get the four local partials `CL_alpha`, `CL_h`, `Cm_alpha` and `Cm_h`.
+Keep the speed and controls fixed. Apply the
+[static checks at trim](../theory/ground_effect.md#static-checks-at-trim)
+to those values. A positive margin alone cannot establish pitch stability or damping.
 
 ## Sweep order
 
@@ -55,7 +71,10 @@ finite-difference derivative.
 
 Ground-strike and refused cases in a sweep have NaN coefficients and the
 flags `is_strike` or `refused`. The `errors` field explains each failure.
-`GroundStrikeError` and `ValidityError` are available in `ventorum.core.errors`.
+Import `GroundStrikeError` and `ValidityError` from `ventorum` or
+`ventorum.core.errors`. Catch `ventorum.VentorumError` to handle both errors
+and `ventorum.InputError` in the same handler.
+
 The bank strike search stops at `ventorum.ground_effect.solver.MAX_BANK_DEG`. If it finds
 no contact up to that limit, `strike_limit_found` is False; the reported limit
 is not a measured contact angle.
