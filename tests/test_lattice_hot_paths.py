@@ -201,6 +201,11 @@ def _wake_solver(monkeypatch, backend, report_condition=False):
             pytest.skip("The selected GPU kernels are unavailable.")
         monkeypatch.setattr(gpu, "_device", "gpu")
         monkeypatch.setattr(gpu, "_kernels", backend)
+    return _build_wake_solver(report_condition=report_condition)
+
+
+def _build_wake_solver(report_condition=False):
+    """Build a uniform wing and solve copies of its lattice at zero incidence [rad]."""
     lattice_cache.clear()
     solver = make_solver("vlm")
     ac = vt.Aircraft(surfaces=[vt.LiftingSurface("Wing", semi_span=4., sections=[
@@ -309,7 +314,7 @@ def test_wake_note_after_buffer_edit(monkeypatch, backend, precision, edit):
 
 def test_ill_conditioned_wake_warning_after_buffer_edit(monkeypatch):
     """Keep both trust warnings when a point moves inside the wake core."""
-    lat, solve, _ = _wake_solver(monkeypatch, "cpu", report_condition=True)
+    lat, solve, _ = _build_wake_solver(report_condition=True)
     points = lat.cp.copy()
     points[-3] = points[-2] + [1e-12, 0., 0.]
     mesh = replace(lat, cp=points.view())
@@ -332,7 +337,7 @@ def test_ill_conditioned_wake_warning_after_buffer_edit(monkeypatch):
 @pytest.mark.parametrize("sign", [1., -1.])
 def test_wake_rows_use_the_current_edges_and_groups(monkeypatch, sign):
     """Reuse the selection for equal arrays even if the first copy changes later."""
-    lat, _, _ = _wake_solver(monkeypatch, "cpu")
+    lat, _, _ = _build_wake_solver()
     direction = np.array([sign, 0., 0.])
     points = lat.cp.copy()
     points[-1] = lat.te_left[0] + direction + [0., 0., 0.01]
